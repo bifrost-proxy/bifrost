@@ -2445,11 +2445,15 @@ impl SyncManager {
             .filter(|env| env.user_id != user.user_id && !env.id.is_empty())
             .map(|env| env.id.clone())
             .collect();
-        let (ambiguous_rules, remote_rules): (Vec<_>, Vec<_>) = listed_rules
+        // Imports resolve by account and name even when an ID is unsafe to sync.
+        let account_rules: Vec<_> = listed_rules
             .into_iter()
             .filter(|env| {
                 env.user_id == user.user_id && !RulesStorage::is_default_rule_name(&env.name)
             })
+            .collect();
+        let (ambiguous_rules, syncable_rules): (Vec<_>, Vec<_>) = account_rules
+            .iter()
             .partition(|env| foreign_ids.contains(&env.id));
         let rules_storage = self.config_manager.rules_storage().await;
         let local_rules = rules_storage
@@ -2469,20 +2473,21 @@ impl SyncManager {
         tracing::debug!(
             target: "bifrost_sync::manager",
             local_rules = local_rules.len(),
-            remote_rules = remote_rules.len(),
+            remote_rules = syncable_rules.len(),
             user_id = %user.user_id,
             "starting rules sync"
         );
 
         let state_snapshot = self.state.lock().clone();
 
-        let remote_by_id: HashMap<&str, &RemoteEnv> = remote_rules
+        let remote_by_id: HashMap<&str, &RemoteEnv> = syncable_rules
             .iter()
+            .copied()
             .map(|env| (env.id.as_str(), env))
             .collect();
         // A duplicate name cannot identify an existing import.
         let mut remote_by_name: HashMap<&str, Option<&RemoteEnv>> = HashMap::new();
-        for env in &remote_rules {
+        for &env in &syncable_rules {
             remote_by_name
                 .entry(&env.name)
                 .and_modify(|found| *found = None)
@@ -2598,7 +2603,7 @@ impl SyncManager {
                     }
                     RuleSyncStatus::Synced => {
                         let normalized_remote_content =
-                            normalize_remote_rule(remote_env, &remote_rules);
+                            normalize_remote_rule(remote_env, &account_rules);
                         let remote_hash = content_hash(&normalized_remote_content);
                         let remote_changed = local_rule.sync.remote_updated_at.as_deref()
                             != Some(remote_env.update_time.as_str())
@@ -2634,7 +2639,7 @@ impl SyncManager {
             }
         }
 
-        for remote_env in &remote_rules {
+        for remote_env in syncable_rules {
             if consumed_remote_ids.contains(remote_env.id.as_str())
                 || conflicting_names.contains(remote_env.name.as_str())
             {
@@ -2803,7 +2808,7 @@ impl SyncManager {
                         &rules_storage,
                         &current,
                         &remote_env,
-                        &remote_rules,
+                        &account_rules,
                     )?;
                     pulled_remote = true;
                     local_storage_changed = true;
@@ -2818,7 +2823,7 @@ impl SyncManager {
                         )));
                         continue;
                     }
-                    let remote_content = normalize_remote_rule(&remote_env, &remote_rules);
+                    let remote_content = normalize_remote_rule(&remote_env, &account_rules);
                     let mut remote_placeholder = RuleFile {
                         name: remote_env.name.clone(),
                         content: remote_content,

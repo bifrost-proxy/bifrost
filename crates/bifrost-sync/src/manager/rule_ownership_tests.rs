@@ -585,6 +585,46 @@ async fn manual_sync_keeps_a_bound_rule_when_its_id_is_listed_for_another_accoun
 }
 
 #[tokio::test]
+async fn sync_rules_preserves_expanded_import_when_its_remote_id_is_ambiguous() {
+    let server = MockServer::start().await;
+    let (_temp, cm, manager) = sync_manager_for_remote(&server.uri()).await;
+    let storage = cm.rules_storage().await;
+    let main = re("main-id", "main", "@user-1/shared", "2026-01-01T00:00:00Z");
+    let shared = re(
+        "shared-id",
+        "shared",
+        "example.test host://127.0.0.1",
+        &main.update_time,
+    );
+    mock_rule_list(&server, &[main.clone(), shared.clone()]).await;
+    sync_test_rules(&manager).await.unwrap();
+    let before = storage.load("main").unwrap();
+    assert!(before.content.contains(&shared.rule));
+    assert_eq!(
+        before.sync.last_synced_content_hash,
+        Some(content_hash(&before.content))
+    );
+
+    server.reset().await;
+    let foreign = RemoteEnv {
+        user_id: "other-user".into(),
+        rule: "foreign.test host://127.0.0.1".into(),
+        ..shared.clone()
+    };
+    mock_rule_list(&server, &[main, shared, foreign]).await;
+    let error = sync_test_rules(&manager).await.unwrap_err().to_string();
+    assert!(error.contains("shared-id"), "{error}");
+    let after = storage.load("main").unwrap();
+    assert_eq!(after.content, before.content);
+    assert_eq!(
+        after.sync.last_synced_content_hash,
+        before.sync.last_synced_content_hash
+    );
+    assert_eq!(after.sync.rule_id, before.sync.rule_id);
+    assert_eq!(after.sync.remote_id.as_deref(), Some("main-id"));
+}
+
+#[tokio::test]
 async fn sync_rules_skips_pending_writes_for_ids_listed_under_both_accounts() {
     let server = MockServer::start().await;
     let (_temp, cm, manager) = sync_manager_for_remote(&server.uri()).await;
@@ -597,6 +637,13 @@ async fn sync_rules_skips_pending_writes_for_ids_listed_under_both_accounts() {
     let removed = re("delete-id", "removed", "# Deleted", &owned.update_time);
     let tombstone = local_owner(&removed);
     manager.record_deleted_rule(&tombstone).await.unwrap();
+    manager
+        .state
+        .lock()
+        .deleted_rules
+        .get_mut(&tombstone.sync.rule_id)
+        .unwrap()
+        .deleted_at = (Utc::now() - ChronoDuration::days(8)).to_rfc3339();
     let foreign = |row: &RemoteEnv| RemoteEnv {
         user_id: "other-user".into(),
         ..row.clone()
