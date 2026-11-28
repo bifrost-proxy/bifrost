@@ -2439,14 +2439,18 @@ impl SyncManager {
         token: &str,
         user: &RemoteUser,
     ) -> Result<()> {
-        let remote_rules = client
-            .search_envs(config, token, &user.user_id)
-            .await?
+        let listed_rules = client.search_envs(config, token, &user.user_id).await?;
+        let foreign_ids: HashSet<_> = listed_rules
+            .iter()
+            .filter(|env| env.user_id != user.user_id && !env.id.is_empty())
+            .map(|env| env.id.clone())
+            .collect();
+        let (ambiguous_rules, remote_rules): (Vec<_>, Vec<_>) = listed_rules
             .into_iter()
             .filter(|env| {
                 env.user_id == user.user_id && !RulesStorage::is_default_rule_name(&env.name)
             })
-            .collect::<Vec<_>>();
+            .partition(|env| foreign_ids.contains(&env.id));
         let rules_storage = self.config_manager.rules_storage().await;
         let local_rules = rules_storage
             .load_all()?
@@ -2484,6 +2488,9 @@ impl SyncManager {
                 .and_modify(|found| *found = None)
                 .or_insert(Some(env));
         }
+        for env in &ambiguous_rules {
+            remote_by_name.insert(&env.name, None);
+        }
 
         let tombstones: Vec<_> = state_snapshot
             .deleted_rules
@@ -2508,8 +2515,24 @@ impl SyncManager {
                 .insert(&t.rule_id, &t.rule_name);
         }
 
-        let mut rule_sync_errors = Vec::new();
-        let mut blocked_ids = HashSet::new();
+        // A foreign row for a bound ID is not evidence that its owner deleted it.
+        let mut blocked_ids: HashSet<_> =
+            ambiguous_rules.iter().map(|env| env.id.as_str()).collect();
+        blocked_ids.extend(
+            owners
+                .keys()
+                .copied()
+                .filter(|id| foreign_ids.contains(*id)),
+        );
+        let mut rule_sync_errors: Vec<_> = blocked_ids
+            .iter()
+            .map(|id| {
+                BifrostError::Rule(format!(
+                    "remote rule '{id}' was listed for another account during sync for '{}'",
+                    user.user_id
+                ))
+            })
+            .collect();
         for (&id, rules) in &owners {
             if rules.len() > 1 {
                 let mut names: Vec<_> = rules.values().copied().collect();
@@ -2642,6 +2665,7 @@ impl SyncManager {
             .chain(remote_by_id.keys())
             .map(|id| (*id).to_owned())
             .collect();
+        reserved_ids.extend(foreign_ids.iter().cloned());
         for step in plan {
             match step {
                 SyncPlanStep::DeleteLocal { tombstone } => {
@@ -2844,7 +2868,8 @@ impl SyncManager {
         let mut current_state = self.state.lock();
         for tombstone in tombstones {
             let deleted_rule_id = &tombstone.rule_id;
-            if owners[tombstone.remote_id.as_str()].len() > 1
+            if foreign_ids.contains(&tombstone.remote_id)
+                || owners[tombstone.remote_id.as_str()].len() > 1
                 || local_rules.iter().any(|rule| {
                     rule.sync.rule_id == *deleted_rule_id && rules_storage.exists(&rule.name)
                 })

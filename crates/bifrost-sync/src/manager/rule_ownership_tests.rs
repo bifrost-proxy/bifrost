@@ -127,6 +127,7 @@ async fn manual_sync_preserves_rename_rejections_from_the_bound_account() {
         ("renamed", 200, Some(1), false),
         ("renamed", 404, Some(-10002), false),
         ("renamed", 400, None, false),
+        ("renamed", 409, Some(-1), false),
         ("renamed", 422, None, false),
         ("renamed", 404, None, true),
         ("renamed", 503, Some(1), true),
@@ -541,6 +542,89 @@ async fn sync_rules_conflicts_on_unbound_rules_with_the_same_name() {
     let rule = storage.load("draft").unwrap();
     assert!(rule.sync.remote_id.is_none());
     assert_eq!(rule.content, "# Local");
+}
+
+#[tokio::test]
+async fn manual_sync_keeps_a_bound_rule_when_its_id_is_listed_for_another_account() {
+    let server = MockServer::start().await;
+    let (_temp, cm, manager) = sync_manager_for_remote(&server.uri()).await;
+    manager.state.lock().token = Some("token".into());
+    mock_logged_in_account(&server, "user-1").await;
+    let storage = cm.rules_storage().await;
+    let owner = re("bound-id", "owned", "# Mine", "2026-01-01T00:00:00Z");
+    let local = local_owner(&owner);
+    storage.save(&local).unwrap();
+    let removed = re("gone-id", "removed", "# Removed", &owner.update_time);
+    storage.save(&local_owner(&removed)).unwrap();
+    let foreign = RemoteEnv {
+        user_id: "other-user".into(),
+        name: "foreign".into(),
+        rule: "# Not mine".into(),
+        ..owner
+    };
+    let other = re("other-id", "other", "# Independent", &foreign.update_time);
+    mock_rule_list(&server, &[foreign, other]).await;
+
+    let result = manager.sync_once().await.unwrap();
+    assert!(
+        storage.exists("owned"),
+        "foreign account row caused deletion of the synced local rule"
+    );
+    let saved = storage.load("owned").unwrap();
+    assert_eq!(saved.sync.rule_id, local.sync.rule_id);
+    assert_eq!(saved.sync.remote_id, local.sync.remote_id);
+    assert_eq!(saved.sync.remote_user_id, local.sync.remote_user_id);
+    assert_eq!(saved.sync.status, RuleSyncStatus::Synced);
+    assert_eq!(saved.content, local.content);
+    assert!(!result.success);
+    assert_eq!(result.user.unwrap().user_id, "user-1");
+    assert!(result.message.contains("bound-id"), "{}", result.message);
+    assert!(!storage.exists("foreign"));
+    assert!(!storage.exists("removed"));
+    assert_eq!(storage.load("other").unwrap().content, "# Independent");
+}
+
+#[tokio::test]
+async fn sync_rules_skips_pending_writes_for_ids_listed_under_both_accounts() {
+    let server = MockServer::start().await;
+    let (_temp, cm, manager) = sync_manager_for_remote(&server.uri()).await;
+    let storage = cm.rules_storage().await;
+    let owned = re("edit-id", "edit", "# Original", "2026-01-01T00:00:00Z");
+    let mut edited = local_owner(&owned);
+    edited.content = "# Local edit".into();
+    edited.touch_local_change();
+    storage.save(&edited).unwrap();
+    let removed = re("delete-id", "removed", "# Deleted", &owned.update_time);
+    let tombstone = local_owner(&removed);
+    manager.record_deleted_rule(&tombstone).await.unwrap();
+    let foreign = |row: &RemoteEnv| RemoteEnv {
+        user_id: "other-user".into(),
+        ..row.clone()
+    };
+    mock_rule_list(
+        &server,
+        &[foreign(&owned), owned, removed.clone(), foreign(&removed)],
+    )
+    .await;
+
+    let error = sync_test_rules(&manager).await.unwrap_err().to_string();
+    let requests = server.received_requests().await.unwrap();
+    let methods: Vec<_> = requests
+        .iter()
+        .map(|request| request.method.as_str())
+        .collect();
+    assert_eq!(methods, ["GET"]);
+    assert!(error.contains("edit-id"), "{error}");
+    assert!(error.contains("delete-id"), "{error}");
+    let saved = storage.load("edit").unwrap();
+    assert_eq!(saved.sync.rule_id, edited.sync.rule_id);
+    assert_eq!(saved.sync.status, RuleSyncStatus::Modified);
+    assert_eq!(saved.content, edited.content);
+    assert!(manager
+        .state
+        .lock()
+        .deleted_rules
+        .contains_key(&tombstone.sync.rule_id));
 }
 
 #[tokio::test]
