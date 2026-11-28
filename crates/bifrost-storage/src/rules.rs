@@ -1,3 +1,4 @@
+use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io::Write;
 use std::path::PathBuf;
@@ -615,20 +616,25 @@ impl RulesStorage {
         expected.content = normalize_rule_content(&expected.content);
         let create_target = !self.exists(&renamed.name);
         if create_target {
-            let content =
-                BifrostFileWriter::write_rules(&expected.to_bifrost_meta(), &expected.content);
-            let mut temp = tempfile::NamedTempFile::new_in(&self.base_dir)?;
-            temp.write_all(content.as_bytes())?;
-            temp.persist_noclobber(self.rule_path(&expected.name))
+            self.stage_remote_rename(&expected)?
+                .persist_noclobber(self.rule_path(&expected.name))
                 .map_err(|error| BifrostError::Io(error.error))?;
         } else {
-            // A prior attempt may have installed the target before removing the source.
-            // A case-only collision on a case-insensitive volume still has the old name.
             let target = self.load(&renamed.name)?;
-            expected
-                .sync
-                .last_synced_at
-                .clone_from(&target.sync.last_synced_at);
+            // A prior attempt may have installed the target before removing the source.
+            if target.name == expected.name {
+                expected
+                    .sync
+                    .last_synced_at
+                    .clone_from(&target.sync.last_synced_at);
+            }
+            if let Some(spelling) = self.case_entry_spelling(&source.name, &expected.name)? {
+                if self.rule_path(&source.name).is_file()
+                    && self.rule_path(&expected.name).is_file()
+                {
+                    return self.update_case_alias(source, &expected, &target, &spelling);
+                }
+            }
             if target != expected {
                 return Err(BifrostError::AlreadyExists(renamed.name.clone()));
             }
@@ -649,6 +655,100 @@ impl RulesStorage {
         Err(current
             .err()
             .unwrap_or_else(|| BifrostError::Rule("source rule changed during rename".into())))
+    }
+
+    fn stage_remote_rename(&self, target: &RuleFile) -> Result<tempfile::NamedTempFile> {
+        let content = BifrostFileWriter::write_rules(&target.to_bifrost_meta(), &target.content);
+        let mut temp = tempfile::NamedTempFile::new_in(&self.base_dir)?;
+        temp.write_all(content.as_bytes())?;
+        Ok(temp)
+    }
+
+    fn update_case_alias(
+        &self,
+        source: &RuleFile,
+        expected: &RuleFile,
+        target: &RuleFile,
+        spelling: &OsStr,
+    ) -> Result<()> {
+        if target != source && target != expected {
+            return Err(BifrostError::AlreadyExists(expected.name.clone()));
+        }
+        if source.sync.status != RuleSyncStatus::Synced
+            || source.sync.rule_id != expected.sync.rule_id
+            || source.sync.remote_id.as_deref().is_none_or(str::is_empty)
+            || source.sync.remote_id != expected.sync.remote_id
+            || source
+                .sync
+                .remote_user_id
+                .as_ref()
+                .is_some_and(|user| Some(user) != expected.sync.remote_user_id.as_ref())
+        {
+            return Err(BifrostError::Rule(
+                "rule binding changed during rename".into(),
+            ));
+        }
+        let new = self.rule_path(&expected.name);
+        if target == expected && Some(spelling) == new.file_name() {
+            return Ok(());
+        }
+        let temp = self.stage_remote_rename(expected)?;
+        // Rename the actual directory entry first. If writing the new contents
+        // fails, the old metadata still identifies the source on the next pull.
+        if Some(spelling) != new.file_name() {
+            if self
+                .case_entry_spelling(&source.name, &expected.name)?
+                .as_deref()
+                != Some(spelling)
+                || self.load(&source.name)? != *target
+            {
+                return Err(BifrostError::Rule(
+                    "source rule changed during rename".into(),
+                ));
+            }
+            fs::rename(self.rule_path(&source.name), &new)?;
+        }
+        if self
+            .case_entry_spelling(&source.name, &expected.name)?
+            .as_deref()
+            != new.file_name()
+            || self.load(&expected.name)? != *target
+        {
+            return Err(BifrostError::Rule(
+                "source rule changed during rename".into(),
+            ));
+        }
+        temp.persist(&new)
+            .map_err(|error| BifrostError::Io(error.error))?;
+        Ok(())
+    }
+
+    fn case_entry_spelling(&self, source: &str, target: &str) -> Result<Option<OsString>> {
+        if !source.eq_ignore_ascii_case(target) {
+            return Ok(None);
+        }
+        let old = self.rule_path(source);
+        let new = self.rule_path(target);
+        let (Some(from), Some(to)) = (old.file_name(), new.file_name()) else {
+            return Ok(None);
+        };
+        // Inode identity alone also matches two distinct hard links. Require one
+        // regular directory entry for both spellings and keep its exact on-disk case.
+        let mut spelling = None;
+        for entry in fs::read_dir(&self.base_dir)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            if name.eq_ignore_ascii_case(from) {
+                if spelling.is_some()
+                    || (name != from && name != to)
+                    || !entry.file_type()?.is_file()
+                {
+                    return Ok(None);
+                }
+                spelling = Some(name);
+            }
+        }
+        Ok(spelling)
     }
 
     pub fn list(&self) -> Result<Vec<String>> {
@@ -1281,6 +1381,49 @@ mod tests {
         storage.save_remote_rename(&source, &renamed).unwrap();
         assert!(!storage.exists("draft"));
         assert_eq!(storage.load("renamed").unwrap(), renamed);
+    }
+
+    #[test]
+    fn case_only_rename_resumes_after_the_directory_entry_has_moved() {
+        let (_temp_dir, storage) = setup();
+        let mut source = RuleFile::new("draft", "# Original").with_sort_order(7);
+        source.mark_synced("remote-A", "user", "created", "original");
+        storage.save(&source).unwrap();
+        let mut expected = source.clone();
+        expected.name = "Draft".into();
+        expected.content = "# Remote update".into();
+        expected.mark_synced("remote-A", "user", "created", "updated");
+
+        // Interrupt between moving the sole on-disk entry and publishing its new header.
+        fs::rename(
+            storage.rule_path(&source.name),
+            storage.rule_path(&expected.name),
+        )
+        .unwrap();
+        let spelling = storage
+            .case_entry_spelling(&source.name, &expected.name)
+            .unwrap()
+            .unwrap();
+        assert_eq!(spelling, "Draft.bifrost");
+        let snapshot = storage.load("Draft").unwrap();
+        assert_eq!(snapshot, source);
+        let mut wrong_binding = expected.clone();
+        wrong_binding.sync.remote_id = Some("remote-B".into());
+        assert!(storage
+            .update_case_alias(&source, &wrong_binding, &snapshot, &spelling)
+            .is_err());
+        assert_eq!(storage.load("Draft").unwrap(), source);
+
+        storage
+            .update_case_alias(&source, &expected, &snapshot, &spelling)
+            .unwrap();
+        let installed = storage.load("Draft").unwrap();
+        assert_eq!(installed, expected);
+        storage
+            .update_case_alias(&source, &expected, &installed, &spelling)
+            .unwrap();
+        assert_eq!(storage.list().unwrap(), ["Draft"]);
+        assert_eq!(storage.load("Draft").unwrap(), expected);
     }
 
     #[test]

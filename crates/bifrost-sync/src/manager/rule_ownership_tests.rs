@@ -1026,3 +1026,104 @@ async fn sync_rules_quarantines_duplicate_owners_and_their_tombstones() {
             .all(|req| req.method.as_str() == "GET"));
     }
 }
+
+#[tokio::test]
+async fn sync_rules_pulls_a_case_only_rename_and_pushes_under_the_new_spelling() {
+    let server = MockServer::start().await;
+    let (_temp, cm, manager) = sync_manager_for_remote(&server.uri()).await;
+    let storage = cm.rules_storage().await;
+    let original = re("env-a", "rules", "# Original", "2026-01-01T00:00:00Z");
+    let owner = local_owner(&original)
+        .with_enabled(false)
+        .with_sort_order(7);
+    storage.save(&owner).unwrap();
+    let renamed = RemoteEnv {
+        name: "Rules".into(),
+        rule: "# From remote".into(),
+        update_time: "2026-01-02T00:00:00Z".into(),
+        ..original
+    };
+    mock_rule_list(&server, std::slice::from_ref(&renamed)).await;
+    sync_test_rules(&manager).await.unwrap();
+
+    // list() reads the directory entries. Both paths can resolve to one file.
+    let spellings: Vec<_> = storage
+        .list()
+        .unwrap()
+        .into_iter()
+        .filter(|name| name.eq_ignore_ascii_case("rules"))
+        .collect();
+    assert_eq!(spellings, ["Rules"]);
+    let mut saved = storage.load("Rules").unwrap();
+    assert_eq!(saved.name, renamed.name);
+    assert_eq!(saved.content, renamed.rule);
+    assert_eq!(saved.sync.rule_id, owner.sync.rule_id);
+    assert_eq!(saved.sync.remote_id.as_deref(), Some("env-a"));
+    assert_eq!(saved.sync.remote_user_id, owner.sync.remote_user_id);
+    assert_eq!(
+        saved.sync.remote_updated_at.as_deref(),
+        Some(renamed.update_time.as_str())
+    );
+    assert_eq!(saved.sync.status, RuleSyncStatus::Synced);
+    assert_eq!(saved.created_at, owner.created_at);
+    assert!(!saved.enabled);
+    assert_eq!(saved.sort_order, 7);
+
+    saved.content = "# Edited locally".into();
+    saved.touch_local_change();
+    storage.save(&saved).unwrap();
+    let updated = RemoteEnv {
+        rule: saved.content.clone(),
+        ..renamed
+    };
+    Mock::given(method("PATCH"))
+        .and(path("/v4/env/env-a"))
+        .and(body_partial_json(
+            serde_json::json!({"name": "Rules", "rule": "# Edited locally"}),
+        ))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "code": 0, "message": "ok", "data": updated
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    sync_test_rules(&manager).await.unwrap();
+    assert_eq!(
+        storage.load("Rules").unwrap().sync.status,
+        RuleSyncStatus::Synced
+    );
+}
+
+#[tokio::test]
+async fn sync_rules_preserves_a_distinct_case_only_rename_target() {
+    let server = MockServer::start().await;
+    let (_temp, cm, manager) = sync_manager_for_remote(&server.uri()).await;
+    let storage = cm.rules_storage().await;
+    let original = re("env-a", "rules", "# Original", "2026-01-01T00:00:00Z");
+    let owner = local_owner(&original);
+    storage.save(&owner).unwrap();
+    if storage.exists("Rules") {
+        // An independently occupied destination requires a case-sensitive volume.
+        return;
+    }
+    let occupied = local_owner(&RemoteEnv {
+        id: "env-b".into(),
+        user_id: "other-user".into(),
+        name: "Rules".into(),
+        rule: "# Independent".into(),
+        ..original.clone()
+    });
+    storage.save(&occupied).unwrap();
+    let renamed = RemoteEnv {
+        name: "Rules".into(),
+        rule: "# From remote".into(),
+        update_time: "2026-01-02T00:00:00Z".into(),
+        ..original
+    };
+    mock_rule_list(&server, &[renamed]).await;
+    let error = sync_test_rules(&manager).await.unwrap_err();
+    assert!(matches!(error, BifrostError::Rule(_)), "{error}");
+    assert_eq!(storage.load("rules").unwrap(), owner);
+    assert_eq!(storage.load("Rules").unwrap(), occupied);
+    assert_eq!(server.received_requests().await.unwrap().len(), 1);
+}
