@@ -352,6 +352,119 @@ async fn sync_rules_rename_then_reuse_old_name_in_either_order() {
 }
 
 #[tokio::test]
+async fn manual_sync_pulls_a_remote_rename_before_importing_the_reused_name() {
+    let server = MockServer::start().await;
+    let (_temp, cm, manager) = sync_manager_for_remote(&server.uri()).await;
+    manager.state.lock().token = Some("token".into());
+    let storage = cm.rules_storage().await;
+    let old = re("env-a", "draft", "# Original", "2026-01-01T00:00:00Z");
+    let owner = local_owner(&old).with_enabled(false).with_sort_order(7);
+    storage.save(&owner).unwrap();
+    let renamed = RemoteEnv {
+        name: "renamed".into(),
+        ..old
+    };
+    // Older clients could mark a local-only rename as synced with these same timestamps.
+    mock_rule_list(&server, std::slice::from_ref(&renamed)).await;
+    sync_test_rules(&manager).await.unwrap();
+    assert_eq!(
+        storage.load("draft").unwrap().sync.rule_id,
+        owner.sync.rule_id
+    );
+    assert!(!storage.exists("renamed"));
+    server.reset().await;
+
+    // The other device's new rule now independently claims the old name.
+    mock_logged_in_account(&server, "user-1").await;
+    let second = re("env-b", "draft", "# New rule", &renamed.update_time);
+    mock_rule_list(&server, &[second, renamed.clone()]).await;
+
+    let result = manager.sync_once().await.unwrap();
+    assert!(result.success, "{}", result.message);
+    let mut saved = storage.load("renamed").unwrap();
+    assert_eq!(saved.sync.rule_id, owner.sync.rule_id);
+    assert_eq!(saved.sync.remote_id.as_deref(), Some("env-a"));
+    assert_eq!(saved.sync.status, RuleSyncStatus::Synced);
+    assert_eq!(saved.content, owner.content);
+    assert!(!saved.enabled);
+    assert_eq!(saved.sort_order, 7);
+    let new = storage.load("draft").unwrap();
+    assert_ne!(new.sync.rule_id, owner.sync.rule_id);
+    assert_eq!(new.sync.remote_id.as_deref(), Some("env-b"));
+    assert_eq!(new.content, "# New rule");
+
+    saved.content = "# Edited".into();
+    saved.touch_local_change();
+    storage.save(&saved).unwrap();
+    let updated = RemoteEnv {
+        rule: saved.content.clone(),
+        ..renamed
+    };
+    Mock::given(method("PATCH"))
+        .and(path("/v4/env/env-a"))
+        .and(body_partial_json(
+            serde_json::json!({"name": "renamed", "rule": "# Edited"}),
+        ))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "code": 0, "message": "ok", "data": updated
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let result = manager.sync_once().await.unwrap();
+    assert!(result.success, "{}", result.message);
+    assert_eq!(
+        storage.load("draft").unwrap().sync.rule_id,
+        new.sync.rule_id
+    );
+}
+
+#[tokio::test]
+async fn sync_rules_retries_a_remote_rename_after_its_local_target_is_freed() {
+    let server = MockServer::start().await;
+    let (_temp, cm, manager) = sync_manager_for_remote(&server.uri()).await;
+    let storage = cm.rules_storage().await;
+    let old = re("env-a", "draft", "# Original", "2026-01-01T00:00:00Z");
+    let owner = local_owner(&old);
+    storage.save(&owner).unwrap();
+    let occupied = local_owner(&RemoteEnv {
+        id: "other-id".into(),
+        user_id: "other-user".into(),
+        name: "renamed".into(),
+        rule: "# Keep".into(),
+        ..old.clone()
+    });
+    storage.save(&occupied).unwrap();
+    let renamed = RemoteEnv {
+        name: "renamed".into(),
+        rule: "# Updated".into(),
+        update_time: "2026-01-02T00:00:00Z".into(),
+        ..old
+    };
+    mock_rule_list(&server, &[renamed]).await;
+
+    let error = sync_test_rules(&manager).await.unwrap_err();
+    assert!(matches!(error, BifrostError::Rule(_)), "{error}");
+    assert!(error.to_string().contains("renamed"), "{error}");
+    for expected in [&owner, &occupied] {
+        let saved = storage.load(&expected.name).unwrap();
+        assert_eq!(saved.sync.rule_id, expected.sync.rule_id);
+        assert_eq!(saved.sync.remote_id, expected.sync.remote_id);
+        assert_eq!(saved.content, expected.content);
+    }
+    storage.rename("renamed", "keep").unwrap();
+    sync_test_rules(&manager).await.unwrap();
+    assert!(!storage.exists("draft"));
+    let saved = storage.load("renamed").unwrap();
+    assert_eq!(saved.sync.rule_id, owner.sync.rule_id);
+    assert_eq!(saved.content, "# Updated");
+    assert_eq!(
+        storage.load("keep").unwrap().sync.rule_id,
+        occupied.sync.rule_id
+    );
+}
+
+#[tokio::test]
 async fn queued_pull_cannot_write_to_a_reused_local_name() {
     let server = MockServer::start().await;
     let (_temp, cm, manager) = sync_manager_for_remote(&server.uri()).await;

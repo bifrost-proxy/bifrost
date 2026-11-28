@@ -152,6 +152,7 @@ enum SyncPlanStep {
     UpdateLocal {
         local_rule: RuleFile,
         remote_env: RemoteEnv,
+        apply_rename: bool,
     },
     CreateLocal {
         remote_env: RemoteEnv,
@@ -2618,14 +2619,33 @@ impl SyncManager {
                         let normalized_remote_content =
                             normalize_remote_rule(remote_env, &account_rules);
                         let remote_hash = content_hash(&normalized_remote_content);
+                        // Older clients could acknowledge a local rename without sending it.
+                        // A newer server snapshot or a different ID reusing the old name
+                        // distinguishes a remote rename from an unchanged local alias.
+                        let apply_rename = server_remote_id.is_some()
+                            && local_rule.name != remote_env.name
+                            && (local_rule
+                                .sync
+                                .remote_updated_at
+                                .as_ref()
+                                .is_some_and(|time| time != &remote_env.update_time)
+                                || remote_by_name
+                                    .get(local_rule.name.as_str())
+                                    .copied()
+                                    .flatten()
+                                    .is_some_and(|other| {
+                                        other.id != remote_env.id
+                                            && !blocked_ids.contains(other.id.as_str())
+                                    }));
                         let remote_changed = local_rule.sync.remote_updated_at.as_deref()
                             != Some(remote_env.update_time.as_str())
                             || local_rule.sync.last_synced_content_hash.as_deref()
                                 != Some(remote_hash.as_str());
-                        if remote_changed {
+                        if remote_changed || apply_rename {
                             plan.push(SyncPlanStep::UpdateLocal {
                                 local_rule: local_rule.clone(),
                                 remote_env: remote_env.clone(),
+                                apply_rename,
                             });
                         }
                     }
@@ -2808,23 +2828,26 @@ impl SyncManager {
                 SyncPlanStep::UpdateLocal {
                     local_rule,
                     remote_env,
+                    apply_rename,
                 } => {
-                    if !rules_storage.exists(&local_rule.name) {
-                        continue;
-                    }
-                    let current = rules_storage.load(&local_rule.name)?;
-                    if current.sync.rule_id != local_rule.sync.rule_id
-                        || current.sync.remote_id != local_rule.sync.remote_id
-                        || current.sync.status != RuleSyncStatus::Synced
-                    {
-                        continue;
-                    }
-                    self.save_remote_as_local(
+                    match self.save_remote_as_local(
                         &rules_storage,
-                        &current,
+                        &local_rule,
                         &remote_env,
                         &account_rules,
-                    )?;
+                        apply_rename,
+                    ) {
+                        Ok(true) => {}
+                        Ok(false) => continue,
+                        Err(error) if apply_rename => {
+                            rule_sync_errors.push(BifrostError::Rule(format!(
+                                "cannot apply remote rename '{}' to '{}': {error}",
+                                local_rule.name, remote_env.name
+                            )));
+                            continue;
+                        }
+                        Err(error) => return Err(error),
+                    }
                     pulled_remote = true;
                     local_storage_changed = true;
                 }
@@ -3168,12 +3191,36 @@ impl SyncManager {
     fn save_remote_as_local(
         &self,
         rules_storage: &RulesStorage,
-        existing_rule: &RuleFile,
+        planned: &RuleFile,
         remote_env: &RemoteEnv,
         remote_envs: &[RemoteEnv],
-    ) -> Result<()> {
-        let rule = merge_remote_into_local_rule(existing_rule, remote_env, remote_envs);
-        rules_storage.save(&rule)
+        apply_rename: bool,
+    ) -> Result<bool> {
+        let current = match rules_storage.load(&planned.name) {
+            Ok(rule) => Some(rule),
+            Err(BifrostError::NotFound(_)) => None,
+            Err(error) => return Err(error),
+        };
+        let Some(current) = current.filter(|rule| {
+            rule.name == planned.name
+                && rule.sync.rule_id == planned.sync.rule_id
+                && rule.sync.remote_id == planned.sync.remote_id
+                && rule.sync.remote_user_id == planned.sync.remote_user_id
+                && rule.sync.status == RuleSyncStatus::Synced
+        }) else {
+            if apply_rename {
+                return Err(BifrostError::Rule("local rule changed during sync".into()));
+            }
+            return Ok(false);
+        };
+        let mut merged = merge_remote_into_local_rule(&current, remote_env, remote_envs);
+        if apply_rename {
+            merged.name.clone_from(&remote_env.name);
+            rules_storage.save_remote_rename(&current, &merged)?;
+        } else {
+            rules_storage.save(&merged)?;
+        }
+        Ok(true)
     }
 
     fn persist_state(&self, state: &SyncStateFile) -> Result<()> {

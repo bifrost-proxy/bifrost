@@ -1,4 +1,5 @@
 use std::fs;
+use std::io::Write;
 use std::path::PathBuf;
 
 use bifrost_core::bifrost_file::{
@@ -47,7 +48,7 @@ impl From<BifrostRuleSyncStatus> for RuleSyncStatus {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RuleSyncMetadata {
     #[serde(default)]
     pub rule_id: String,
@@ -82,7 +83,7 @@ impl Default for RuleSyncMetadata {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RuleFile {
     pub name: String,
     pub content: String,
@@ -600,6 +601,54 @@ impl RulesStorage {
         }
         fs::write(&path, content)?;
         Ok(())
+    }
+
+    /// Install a fully synced rename without overwriting an occupied filename.
+    pub fn save_remote_rename(&self, source: &RuleFile, renamed: &RuleFile) -> Result<()> {
+        if source.name == renamed.name
+            || self.is_protected_default_rule(&source.name)
+            || self.is_protected_default_rule(&renamed.name)
+        {
+            return Err(BifrostError::Rule("invalid remote rename".into()));
+        }
+        let mut expected = renamed.clone();
+        expected.content = normalize_rule_content(&expected.content);
+        let create_target = !self.exists(&renamed.name);
+        if create_target {
+            let content =
+                BifrostFileWriter::write_rules(&expected.to_bifrost_meta(), &expected.content);
+            let mut temp = tempfile::NamedTempFile::new_in(&self.base_dir)?;
+            temp.write_all(content.as_bytes())?;
+            temp.persist_noclobber(self.rule_path(&expected.name))
+                .map_err(|error| BifrostError::Io(error.error))?;
+        } else {
+            // A prior attempt may have installed the target before removing the source.
+            // A case-only collision on a case-insensitive volume still has the old name.
+            let target = self.load(&renamed.name)?;
+            expected
+                .sync
+                .last_synced_at
+                .clone_from(&target.sync.last_synced_at);
+            if target != expected {
+                return Err(BifrostError::AlreadyExists(renamed.name.clone()));
+            }
+        }
+        if self.load(&expected.name)? != expected {
+            return Err(BifrostError::Rule(
+                "target rule changed during rename".into(),
+            ));
+        }
+        let current = self.load(&source.name);
+        if current.as_ref().is_ok_and(|rule| rule == source) {
+            return self.delete(&source.name);
+        }
+        // Only undo the file installed by this call if it still has our exact snapshot.
+        if create_target && self.load(&expected.name).is_ok_and(|rule| rule == expected) {
+            fs::remove_file(self.rule_path(&expected.name))?;
+        }
+        Err(current
+            .err()
+            .unwrap_or_else(|| BifrostError::Rule("source rule changed during rename".into())))
     }
 
     pub fn list(&self) -> Result<Vec<String>> {
@@ -1205,6 +1254,33 @@ mod tests {
         let rule = storage.load("new_name").unwrap();
         assert_eq!(rule.name, "new_name");
         assert_eq!(rule.content, "content");
+    }
+
+    #[test]
+    fn remote_rename_rolls_back_only_its_own_target_when_the_source_changed() {
+        let (_temp_dir, storage) = setup();
+        let mut source = RuleFile::new("draft", "# Original");
+        source.mark_synced("remote-A", "user", "created", "original");
+        let mut renamed = source.clone();
+        renamed.name = "renamed".into();
+        renamed.mark_synced("remote-A", "user", "created", "updated");
+        let replacement = RuleFile::new("draft", "# Replacement");
+        storage.save(&replacement).unwrap();
+
+        assert!(storage.save_remote_rename(&source, &renamed).is_err());
+        assert!(!storage.exists("renamed"));
+        assert_eq!(storage.load("draft").unwrap(), replacement);
+
+        storage.save(&renamed).unwrap();
+        assert!(storage.save_remote_rename(&source, &renamed).is_err());
+        assert_eq!(storage.load("renamed").unwrap(), renamed);
+        assert_eq!(storage.load("draft").unwrap(), replacement);
+
+        // Retry after a partial installation with the original source still in place.
+        storage.save(&source).unwrap();
+        storage.save_remote_rename(&source, &renamed).unwrap();
+        assert!(!storage.exists("draft"));
+        assert_eq!(storage.load("renamed").unwrap(), renamed);
     }
 
     #[test]
