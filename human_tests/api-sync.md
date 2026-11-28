@@ -816,6 +816,19 @@ Bifrost Sync API 提供云端同步管理功能，包括同步状态查询、配
 - 2026-10-05：真实 CLI/API 回归通过。使用 04:36 UTC 从包含本地生产修复 `ff6f4bd0` 与测试加固 `36f0e357` 的 Rust 源码构建的 debug CLI；验证时本地工作区 HEAD 为 `2ee0fdd2`，这些 hash 仅标识本地验证修订。动态 Admin/mock 端口和独立临时数据目录下，依次执行正常服务、同 URL HTTP 503、同会话恢复和监听 socket 关闭四个阶段。聚合与 Bifrost Cloud Provider 均返回 `ready / unreachable / ready / unreachable`，对应 `reachable`、`authorized` 为 `true / false / true / false`；全过程 `has_session=true`、`connected=true`，恢复后的用户仍为 `ui-sync-user`。测试实例、mock 与临时目录已清理，未修改系统代理或系统证书信任。
 - 浏览器 UI 回归仍待验证。相关 Playwright 场景为 `Settings Sync 支持登录、同步、更新覆盖与断网重连`；本条执行记录仅确认上述真实 API 行为，不把 API 通过计作浏览器验证通过。
 
+---
+
+### TC-ASN-41 规则重命名后复用旧名
+
+1. 使用独立数据目录与两个随机回环端口，启动本地模拟同步服务和当前源码构建的 Bifrost CLI。开启自动同步，使用测试会话，并禁用托盘、登录弹窗、证书检查和系统代理。模拟服务应能记录每次规则写入的方法、ID 和名称。
+2. 通过 `POST /_bifrost/api/rules` 创建 `mock`，内容为 `# first rule`。等待状态为 `synced`，记录远端 ID。通过 `PUT /_bifrost/api/rules/mock/rename` 将它改名为 `mock response`。等远端同一 ID 的名称更新后，保存这条远端记录。
+3. 创建新的 `mock`，内容为 `# second rule`。等待同步，检查其远端 ID 与第一条不同。将新规则内容改为 `# edited second rule`，确认远端更新后删除它，再触发 `POST /_bifrost/api/sync/run`。
+4. 检查远端写入记录。旧名被复用后，创建、编辑和删除都应指向第二个 ID。第一条远端记录的名称、内容、更新时间应与步骤 2 一致，本地仍能按新名称读取第一条，按旧名称读取应返回 404。
+
+**执行记录**
+
+2026-11-28 使用本地模拟同步服务和 debug CLI 验证通过。远端按顺序记录 `POST R1`、`PATCH R1`、`POST R2`、`PATCH R2`、`DELETE R2`。再次同步后，第一条规则仍绑定 `R1` 且内容为 `# first rule`，第二条已从两端删除。
+
 ## 清理
 
 测试完成后清理临时数据：

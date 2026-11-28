@@ -1,6 +1,8 @@
 // Legacy manager exceeds the file-size guideline. Extract provider status first; follow-up
 // refactoring will split sync orchestration, persistence, and their tests by responsibility.
 mod provider_status;
+#[cfg(test)]
+mod rule_ownership_tests;
 
 use provider_status::build_provider_statuses;
 
@@ -1259,7 +1261,15 @@ impl SyncManager {
             .map(|env| (env.name.as_str(), env))
             .collect();
 
-        let state_snapshot = self.state.lock().clone();
+        let mut state_snapshot = self.state.lock().clone();
+        // Server deletions survive reuse of a name until the server consumes
+        // them. A fallback Gist sync must leave the replacement alone.
+        state_snapshot.deleted_rules.retain(|_, tombstone| {
+            is_github_gist_remote_id(&tombstone.remote_id)
+                || !local_rules.iter().any(|rule| {
+                    rule.name == tombstone.rule_name && rule.sync.rule_id != tombstone.rule_id
+                })
+        });
         let mut pushed = false;
         let mut pulled = false;
         let mut local_storage_changed = false;
@@ -1631,11 +1641,22 @@ impl SyncManager {
     }
 
     pub async fn clear_deleted_rule(&self, rule_name: &str) -> Result<()> {
+        let storage = self.config_manager.rules_storage().await;
+        let current_id = if storage.exists(rule_name) {
+            Some(storage.load(rule_name)?.sync.rule_id)
+        } else {
+            None
+        };
         let mut state = self.state.lock();
         let before = state.deleted_rules.len();
-        state
-            .deleted_rules
-            .retain(|_, tombstone| tombstone.rule_name != rule_name);
+        state.deleted_rules.retain(|_, tombstone| {
+            // A new file can reuse the name before the old object's DELETE is sent.
+            tombstone.rule_name != rule_name
+                || (!is_github_gist_remote_id(&tombstone.remote_id)
+                    && current_id
+                        .as_ref()
+                        .is_some_and(|id| id != &tombstone.rule_id))
+        });
         if state.deleted_rules.len() != before {
             self.persist_state(&state)?;
         }
@@ -1902,7 +1923,19 @@ impl SyncManager {
                     let mut state = self.state.lock();
                     record_provider_sync_error(&mut state, provider_id, error.to_string());
                     self.persist_state(&state)?;
-                    last_server_failure = Some(message.clone());
+                    // Other providers can assign new bindings. Leave a conflicting
+                    // server rule pending for this account until its owner is resolved.
+                    if matches!(error, BifrostError::Rule(_)) {
+                        return Ok(SyncOnceResult {
+                            success: false,
+                            message,
+                            action: state.last_sync_action,
+                            user: Some(user),
+                            local_rules: local_count,
+                            remote_rules: synced_count,
+                        });
+                    }
+                    last_server_failure = Some(message);
                 }
             }
         }
@@ -2406,17 +2439,27 @@ impl SyncManager {
         token: &str,
         user: &RemoteUser,
     ) -> Result<()> {
+        let remote_rules = client
+            .search_envs(config, token, &user.user_id)
+            .await?
+            .into_iter()
+            .filter(|env| {
+                env.user_id == user.user_id && !RulesStorage::is_default_rule_name(&env.name)
+            })
+            .collect::<Vec<_>>();
         let rules_storage = self.config_manager.rules_storage().await;
         let local_rules = rules_storage
             .load_all()?
             .into_iter()
             .filter(|rule| !RulesStorage::is_default_rule_name(&rule.name))
-            .collect::<Vec<_>>();
-        let remote_rules = client
-            .search_envs(config, token, &user.user_id)
-            .await?
-            .into_iter()
-            .filter(|rule| !RulesStorage::is_default_rule_name(&rule.name))
+            .filter(|rule| {
+                server_remote_id_for_rule(rule).is_none()
+                    || rule
+                        .sync
+                        .remote_user_id
+                        .as_deref()
+                        .is_none_or(|id| id == user.user_id)
+            })
             .collect::<Vec<_>>();
         let now = Utc::now();
         tracing::debug!(
@@ -2433,81 +2476,96 @@ impl SyncManager {
             .iter()
             .map(|env| (env.id.as_str(), env))
             .collect();
-        let remote_name_counts: HashMap<&str, usize> =
-            remote_rules.iter().fold(HashMap::new(), |mut counts, env| {
-                *counts.entry(env.name.as_str()).or_default() += 1;
-                counts
-            });
-        let remote_by_unique_name: HashMap<&str, &RemoteEnv> = remote_rules
-            .iter()
-            .filter(|env| remote_name_counts.get(env.name.as_str()) == Some(&1))
-            .map(|env| (env.name.as_str(), env))
-            .collect();
+        // A duplicate name cannot identify an existing import.
+        let mut remote_by_name: HashMap<&str, Option<&RemoteEnv>> = HashMap::new();
+        for env in &remote_rules {
+            remote_by_name
+                .entry(&env.name)
+                .and_modify(|found| *found = None)
+                .or_insert(Some(env));
+        }
 
-        let tombstone_remote_ids: HashSet<String> = state_snapshot
+        let tombstones: Vec<_> = state_snapshot
             .deleted_rules
             .values()
-            .filter(|t| !is_github_gist_remote_id(&t.remote_id))
-            .map(|t| t.remote_id.clone())
+            .filter(|t| !is_github_gist_remote_id(&t.remote_id) && t.remote_user_id == user.user_id)
             .collect();
-        let tombstone_names: HashSet<String> = state_snapshot
-            .deleted_rules
-            .values()
-            .filter(|t| !is_github_gist_remote_id(&t.remote_id))
-            .map(|t| t.rule_name.clone())
-            .collect();
+        // Include pending deletions. A deleted sibling still claims its old ID
+        // until the deletion has been reconciled.
+        let mut owners: HashMap<&str, HashMap<&str, &str>> = HashMap::new();
+        for rule in &local_rules {
+            if let Some(id) = server_remote_id_for_rule(rule) {
+                owners
+                    .entry(id)
+                    .or_default()
+                    .insert(&rule.sync.rule_id, &rule.name);
+            }
+        }
+        for t in &tombstones {
+            owners
+                .entry(&t.remote_id)
+                .or_default()
+                .insert(&t.rule_id, &t.rule_name);
+        }
+
+        let mut rule_sync_errors = Vec::new();
+        let mut blocked_ids = HashSet::new();
+        for (&id, rules) in &owners {
+            if rules.len() > 1 {
+                let mut names: Vec<_> = rules.values().copied().collect();
+                names.sort_unstable();
+                rule_sync_errors.push(BifrostError::Rule(format!(
+                    "remote rule '{id}' is claimed by multiple local rules ({}); choose which rule keeps the binding before retrying",
+                    names.join(", ")
+                )));
+                blocked_ids.insert(id);
+            }
+        }
 
         let mut plan = Vec::new();
-        let mut blocked_remote_ids: HashSet<String> = HashSet::new();
-        let mut blocked_names: HashSet<String> = HashSet::new();
-
-        for tombstone in state_snapshot
-            .deleted_rules
-            .values()
-            .filter(|tombstone| !is_github_gist_remote_id(&tombstone.remote_id))
-        {
-            blocked_remote_ids.insert(tombstone.remote_id.clone());
-            blocked_names.insert(tombstone.rule_name.clone());
-
-            if rules_storage.exists(&tombstone.rule_name) {
+        for &tombstone in &tombstones {
+            if !blocked_ids.insert(&tombstone.remote_id) {
+                continue;
+            }
+            if local_rules.iter().any(|rule| {
+                rule.name == tombstone.rule_name
+                    && rule.sync.rule_id == tombstone.rule_id
+                    && server_remote_id_for_rule(rule) == Some(&tombstone.remote_id)
+            }) {
                 plan.push(SyncPlanStep::DeleteLocal {
                     tombstone: tombstone.clone(),
                 });
             }
-
-            let matching_remote_envs: Vec<&RemoteEnv> = remote_rules
-                .iter()
-                .filter(|env| env.id == tombstone.remote_id || env.name == tombstone.rule_name)
-                .collect();
-
-            for remote_env in matching_remote_envs {
-                blocked_remote_ids.insert(remote_env.id.clone());
+            if let Some(remote_env) = remote_by_id.get(tombstone.remote_id.as_str()) {
                 plan.push(SyncPlanStep::DeleteRemote {
                     tombstone: tombstone.clone(),
-                    remote_env: remote_env.clone(),
+                    remote_env: (*remote_env).clone(),
                 });
             }
         }
 
-        let mut consumed_remote_ids = blocked_remote_ids.clone();
+        let mut consumed_remote_ids = blocked_ids.clone();
+        let mut conflicting_names = HashSet::new();
         for local_rule in &local_rules {
-            if blocked_names.contains(&local_rule.name) {
+            let server_remote_id = server_remote_id_for_rule(local_rule);
+            if server_remote_id.is_some_and(|id| blocked_ids.contains(id)) {
                 continue;
             }
-
-            let server_remote_id = server_remote_id_for_rule(local_rule);
-            let remote_env = server_remote_id
-                .and_then(|remote_id| remote_by_id.get(remote_id).copied())
-                .or_else(|| {
-                    if server_remote_id.is_some() {
-                        None
-                    } else {
-                        remote_by_unique_name.get(local_rule.name.as_str()).copied()
-                    }
-                });
+            let remote_env = if let Some(id) = server_remote_id {
+                remote_by_id.get(id).copied()
+            } else if local_rule.sync.remote_id.is_some() {
+                // Preserve Gist-to-server adoption of a unique, unclaimed name.
+                remote_by_name
+                    .get(local_rule.name.as_str())
+                    .copied()
+                    .flatten()
+                    .filter(|env| !owners.contains_key(env.id.as_str()))
+            } else {
+                None
+            };
 
             if let Some(remote_env) = remote_env {
-                consumed_remote_ids.insert(remote_env.id.clone());
+                consumed_remote_ids.insert(remote_env.id.as_str());
                 match local_rule.sync.status {
                     RuleSyncStatus::Modified | RuleSyncStatus::LocalOnly => {
                         plan.push(SyncPlanStep::UpdateRemote {
@@ -2540,18 +2598,12 @@ impl SyncManager {
                     "synced rule disappeared from remote, deleting local copy"
                 );
                 rules_storage.delete(&local_rule.name)?;
-            } else if server_remote_id.is_some()
-                && local_rule.sync.status == RuleSyncStatus::Modified
-            {
-                tracing::debug!(
-                    target: "bifrost_sync::manager",
-                    name = %local_rule.name,
-                    remote_id = ?local_rule.sync.remote_id,
-                    "modified rule's remote disappeared, re-creating on remote"
-                );
-                plan.push(SyncPlanStep::CreateRemote {
-                    local_rule: local_rule.clone(),
-                });
+            } else if remote_by_name.contains_key(local_rule.name.as_str()) {
+                conflicting_names.insert(local_rule.name.as_str());
+                rule_sync_errors.push(BifrostError::Rule(format!(
+                    "cannot sync local rule '{}': remote name already exists; rename the rule or retry after the name is free",
+                    local_rule.name
+                )));
             } else {
                 plan.push(SyncPlanStep::CreateRemote {
                     local_rule: local_rule.clone(),
@@ -2560,19 +2612,9 @@ impl SyncManager {
         }
 
         for remote_env in &remote_rules {
-            if consumed_remote_ids.contains(&remote_env.id) {
-                continue;
-            }
-
-            if tombstone_names.contains(remote_env.name.as_str())
-                || tombstone_remote_ids.contains(remote_env.id.as_str())
+            if consumed_remote_ids.contains(remote_env.id.as_str())
+                || conflicting_names.contains(remote_env.name.as_str())
             {
-                tracing::debug!(
-                    target: "bifrost_sync::manager",
-                    name = %remote_env.name,
-                    remote_id = %remote_env.id,
-                    "skipping remote rule blocked by tombstone"
-                );
                 continue;
             }
 
@@ -2595,11 +2637,18 @@ impl SyncManager {
         let mut tombstone_deleted_remote_count: usize = 0;
         let mut tombstone_deleted_local_count: usize = 0;
         let mut tombstone_delete_failed_count: usize = 0;
-        let mut rule_sync_errors = Vec::new();
+        let mut reserved_ids: HashSet<String> = owners
+            .keys()
+            .chain(remote_by_id.keys())
+            .map(|id| (*id).to_owned())
+            .collect();
         for step in plan {
             match step {
                 SyncPlanStep::DeleteLocal { tombstone } => {
-                    if rules_storage.exists(&tombstone.rule_name) {
+                    if rules_storage.exists(&tombstone.rule_name)
+                        && rules_storage.load(&tombstone.rule_name)?.sync.rule_id
+                            == tombstone.rule_id
+                    {
                         rules_storage.delete(&tombstone.rule_name)?;
                         tracing::debug!(
                             target: "bifrost_sync::manager",
@@ -2650,14 +2699,16 @@ impl SyncManager {
                     remote_env,
                 } => {
                     let updated_remote = match client
-                        .update_env(config, token, &remote_env, &local_rule.content)
+                        .update_env(
+                            config,
+                            token,
+                            &remote_env,
+                            &local_rule.name,
+                            &local_rule.content,
+                        )
                         .await
-                        .map_err(|error| {
-                            BifrostError::Network(format!(
-                                "failed to update remote rule '{}': {error}",
-                                local_rule.name
-                            ))
-                        }) {
+                        .map_err(|error| rule_write_error("update", &local_rule.name, error))
+                    {
                         Ok(updated_remote) => updated_remote,
                         Err(error) => {
                             tracing::warn!(
@@ -2667,20 +2718,13 @@ impl SyncManager {
                                 error = %error,
                                 "failed to update remote rule, continuing sync plan"
                             );
-                            rule_sync_errors.push(error.to_string());
+                            rule_sync_errors.push(error);
                             continue;
                         }
                     };
-                    let mut synced_rule = local_rule.clone();
-                    synced_rule.mark_synced(
-                        updated_remote.id.clone(),
-                        updated_remote.user_id.clone(),
-                        updated_remote.create_time.clone(),
-                        updated_remote.update_time.clone(),
-                    );
-                    rules_storage.save(&synced_rule)?;
                     pushed_local = true;
-                    local_storage_changed = true;
+                    local_storage_changed |=
+                        save_server_binding(&rules_storage, &local_rule, &updated_remote)?;
                 }
                 SyncPlanStep::CreateRemote { local_rule } => {
                     let created = match client
@@ -2692,12 +2736,8 @@ impl SyncManager {
                             &local_rule.content,
                         )
                         .await
-                        .map_err(|error| {
-                            BifrostError::Network(format!(
-                                "failed to create remote rule '{}': {error}",
-                                local_rule.name
-                            ))
-                        }) {
+                        .map_err(|error| rule_write_error("create", &local_rule.name, error))
+                    {
                         Ok(created) => created,
                         Err(error) => {
                             tracing::warn!(
@@ -2706,28 +2746,38 @@ impl SyncManager {
                                 error = %error,
                                 "failed to create remote rule, continuing sync plan"
                             );
-                            rule_sync_errors.push(error.to_string());
+                            rule_sync_errors.push(error);
                             continue;
                         }
                     };
-                    let mut synced_rule = local_rule.clone();
-                    synced_rule.mark_synced(
-                        created.id.clone(),
-                        created.user_id.clone(),
-                        created.create_time.clone(),
-                        created.update_time.clone(),
-                    );
-                    rules_storage.save(&synced_rule)?;
+                    if !reserved_ids.insert(created.id.clone()) {
+                        rule_sync_errors.push(BifrostError::Rule(format!(
+                            "cannot bind local rule '{}': create returned existing remote ID '{}'",
+                            local_rule.name, created.id
+                        )));
+                        continue;
+                    }
                     pushed_local = true;
-                    local_storage_changed = true;
+                    local_storage_changed |=
+                        save_server_binding(&rules_storage, &local_rule, &created)?;
                 }
                 SyncPlanStep::UpdateLocal {
                     local_rule,
                     remote_env,
                 } => {
+                    if !rules_storage.exists(&local_rule.name) {
+                        continue;
+                    }
+                    let current = rules_storage.load(&local_rule.name)?;
+                    if current.sync.rule_id != local_rule.sync.rule_id
+                        || current.sync.remote_id != local_rule.sync.remote_id
+                        || current.sync.status != RuleSyncStatus::Synced
+                    {
+                        continue;
+                    }
                     self.save_remote_as_local(
                         &rules_storage,
-                        &local_rule,
+                        &current,
                         &remote_env,
                         &remote_rules,
                     )?;
@@ -2735,6 +2785,15 @@ impl SyncManager {
                     local_storage_changed = true;
                 }
                 SyncPlanStep::CreateLocal { remote_env } => {
+                    // Rule filenames are keyed by name. Even an unconsumed
+                    // remote ID must never overwrite an independent local file.
+                    if rules_storage.exists(&remote_env.name) {
+                        rule_sync_errors.push(BifrostError::Rule(format!(
+                            "cannot pull remote rule '{}': local name already in use",
+                            remote_env.name
+                        )));
+                        continue;
+                    }
                     let remote_content = normalize_remote_rule(&remote_env, &remote_rules);
                     let mut remote_placeholder = RuleFile {
                         name: remote_env.name.clone(),
@@ -2774,9 +2833,22 @@ impl SyncManager {
             );
         }
 
+        let binding_conflict = rule_sync_errors
+            .iter()
+            .any(|error| matches!(error, BifrostError::Rule(_)));
+        let error_details = rule_sync_errors
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join("; ");
         let mut current_state = self.state.lock();
-        for (deleted_rule_id, tombstone) in &state_snapshot.deleted_rules {
-            if rules_storage.exists(&tombstone.rule_name) {
+        for tombstone in tombstones {
+            let deleted_rule_id = &tombstone.rule_id;
+            if owners[tombstone.remote_id.as_str()].len() > 1
+                || local_rules.iter().any(|rule| {
+                    rule.sync.rule_id == *deleted_rule_id && rules_storage.exists(&rule.name)
+                })
+            {
                 continue;
             }
 
@@ -2787,9 +2859,7 @@ impl SyncManager {
                 .map(|deleted_at| (now - deleted_at).num_seconds())
                 .unwrap_or(0);
 
-            let remote_has_matching = remote_rules
-                .iter()
-                .any(|env| env.id == tombstone.remote_id || env.name == tombstone.rule_name);
+            let remote_has_matching = remote_by_id.contains_key(tombstone.remote_id.as_str());
 
             if tombstone_age > TOMBSTONE_MAX_AGE_SECS {
                 tracing::debug!(
@@ -2842,11 +2912,7 @@ impl SyncManager {
                 Some(sync_action),
             );
             if !rule_sync_errors.is_empty() {
-                record_provider_sync_error(
-                    &mut current_state,
-                    provider_id,
-                    rule_sync_errors.join("; "),
-                );
+                record_provider_sync_error(&mut current_state, provider_id, error_details.clone());
             }
         }
         if sync_action != SyncAction::NoChange {
@@ -2875,11 +2941,15 @@ impl SyncManager {
         if rule_sync_errors.is_empty() {
             Ok(())
         } else {
-            Err(BifrostError::Network(format!(
-                "rules sync completed with {} error(s): {}",
-                rule_sync_errors.len(),
-                rule_sync_errors.join("; ")
-            )))
+            let message = format!(
+                "rules sync completed with {} error(s): {error_details}",
+                rule_sync_errors.len()
+            );
+            Err(if binding_conflict {
+                BifrostError::Rule(message)
+            } else {
+                BifrostError::Network(message)
+            })
         }
     }
 
@@ -3073,6 +3143,56 @@ impl SyncManager {
         }
         Ok(())
     }
+}
+
+fn rule_write_error(operation: &str, name: &str, error: BifrostError) -> BifrostError {
+    let message = format!("failed to {operation} remote rule '{name}': {error}");
+    match error {
+        BifrostError::Rule(_) => BifrostError::Rule(message),
+        _ => BifrostError::Network(message),
+    }
+}
+
+// A rename or edit can finish while the HTTP request is in flight. Attach its
+// acknowledgement to the originating rule, even if the old name was reused.
+fn save_server_binding(
+    storage: &RulesStorage,
+    sent: &RuleFile,
+    remote: &RemoteEnv,
+) -> Result<bool> {
+    let current = if storage.exists(&sent.name) {
+        Some(storage.load(&sent.name)?)
+    } else {
+        None
+    };
+    let mut current = match current {
+        Some(rule) if rule.sync.rule_id == sent.sync.rule_id => rule,
+        _ => {
+            let Some(renamed) = storage
+                .load_all()?
+                .into_iter()
+                .find(|rule| rule.sync.rule_id == sent.sync.rule_id)
+            else {
+                return Ok(false);
+            };
+            renamed
+        }
+    };
+    if current.sync.remote_id != sent.sync.remote_id {
+        return Ok(false);
+    }
+    current.mark_synced(
+        &remote.id,
+        &remote.user_id,
+        &remote.create_time,
+        &remote.update_time,
+    );
+    if current.name != sent.name || current.content != sent.content {
+        current.sync.status = RuleSyncStatus::Modified;
+        current.sync.last_synced_content_hash = Some(content_hash(&sent.content));
+    }
+    storage.save(&current)?;
+    Ok(true)
 }
 
 fn merge_remote_into_local_rule(
@@ -3278,7 +3398,7 @@ mod tests {
         (format!("http://{addr}"), hits)
     }
 
-    async fn sync_manager_for_remote(
+    pub(super) async fn sync_manager_for_remote(
         remote_base_url: &str,
     ) -> (TempDir, Arc<ConfigManager>, SyncManager) {
         let temp_dir = TempDir::new().unwrap();
@@ -3296,7 +3416,7 @@ mod tests {
         (temp_dir, config_manager, manager)
     }
 
-    fn test_user(user_id: &str) -> RemoteUser {
+    pub(super) fn test_user(user_id: &str) -> RemoteUser {
         RemoteUser {
             user_id: user_id.to_string(),
             nickname: user_id.to_string(),
@@ -5222,9 +5342,11 @@ mod tests {
                         format!(r#"{{"code":0,"message":"ok","data":{{"list":[{list}]}}}}"#)
                     } else if path.starts_with("/v4/env") && method == "POST" {
                         // create_env returns a fresh env.
-                        r#"{"code":0,"message":"ok","data":{"id":"new-remote","user_id":"user-1","name":"created","rule":"r","create_time":"2026-01-01T00:00:00Z","update_time":"2026-01-01T00:00:00Z"}}"#.to_string()
+                        r#"{"code":0,"message":"ok","data":{"id":"new-remote","user_id":"user-1","name":"local-rule","rule":"a.example.com host://127.0.0.1:3000","create_time":"2026-01-01T00:00:00Z","update_time":"2026-01-01T00:00:00Z"}}"#.to_string()
                     } else if path.starts_with("/v4/env") && method == "PATCH" {
-                        r#"{"code":0,"message":"ok","data":{"id":"upd-remote","user_id":"user-1","name":"updated","rule":"r","create_time":"2026-01-01T00:00:00Z","update_time":"2026-01-02T00:00:00Z"}}"#.to_string()
+                        let id = path.trim_start_matches("/v4/env/");
+                        let env = api.envs.iter().find(|env| env.id == id).unwrap();
+                        serde_json::json!({"code": 0, "message": "ok", "data": env}).to_string()
                     } else {
                         // DELETE and everything else: empty envelope.
                         r#"{"code":0,"message":"ok","data":null}"#.to_string()
@@ -5242,7 +5364,7 @@ mod tests {
         (format!("http://{addr}"), hits)
     }
 
-    fn re(id: &str, name: &str, rule: &str, update: &str) -> RemoteEnv {
+    pub(super) fn re(id: &str, name: &str, rule: &str, update: &str) -> RemoteEnv {
         RemoteEnv {
             id: id.into(),
             user_id: "user-1".into(),
@@ -6652,9 +6774,9 @@ mod tests {
         {
             let mut state = manager.state.lock();
             state.deleted_rules.insert(
-                "rule-id-1".to_string(),
+                rule.sync.rule_id.clone(),
                 DeletedRuleTombstone {
-                    rule_id: "rule-id-1".to_string(),
+                    rule_id: rule.sync.rule_id.clone(),
                     rule_name: "tombstoned".to_string(),
                     remote_id: "env-2".to_string(),
                     remote_user_id: "user-1".to_string(),
