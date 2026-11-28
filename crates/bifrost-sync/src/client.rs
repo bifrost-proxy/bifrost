@@ -22,6 +22,7 @@ struct ApiEnvelope<T> {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum RequestKind {
     Other,
+    RuleCreate,
     RuleWrite,
     RuleRename,
 }
@@ -50,10 +51,9 @@ impl ApiEnvelope<RemoteEnv> {
                 "sync server rejected rule '{}' (code {}): {}",
                 name, self.code, self.message
             );
-            return Err(if kind == RequestKind::RuleRename {
-                BifrostError::Rule(message)
-            } else {
-                BifrostError::Network(message)
+            return Err(match kind {
+                RequestKind::RuleCreate | RequestKind::RuleRename => BifrostError::Rule(message),
+                RequestKind::Other | RequestKind::RuleWrite => BifrostError::Network(message),
             });
         }
         let env = self.data.ok_or_else(|| {
@@ -274,10 +274,10 @@ impl SyncHttpClient {
                     name,
                     rule,
                 }),
-                RequestKind::RuleWrite,
+                RequestKind::RuleCreate,
             )
             .await?;
-        let created = response.confirmed_env(user_id, name, RequestKind::RuleWrite)?;
+        let created = response.confirmed_env(user_id, name, RequestKind::RuleCreate)?;
         // An idempotent POST can return an existing rule without changing it.
         if created.rule != rule {
             return Err(BifrostError::Rule(format!(

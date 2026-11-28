@@ -76,11 +76,15 @@ async fn manual_sync_stops_provider_fallback_on_binding_conflict() {
     let wrong_name = ResponseTemplate::new(200).set_body_json(serde_json::json!({
         "code": 0, "message": "ok", "data": other
     }));
-    for (response, binding_conflict) in [
-        (wrong_name, true),
-        (ResponseTemplate::new(409), true),
-        (ResponseTemplate::new(422), false),
-        (ResponseTemplate::new(503), false),
+    let rejected_create = ResponseTemplate::new(200).set_body_json(serde_json::json!({
+        "code": 1, "message": "name already exists", "data": null
+    }));
+    for (response, expected_conflict) in [
+        (wrong_name, Some("draft")),
+        (rejected_create, Some("name already exists")),
+        (ResponseTemplate::new(409), Some("draft")),
+        (ResponseTemplate::new(422), None),
+        (ResponseTemplate::new(503), None),
     ] {
         let _create = Mock::given(method("POST"))
             .and(path("/v4/env"))
@@ -91,16 +95,18 @@ async fn manual_sync_stops_provider_fallback_on_binding_conflict() {
         let result = manager.sync_once().await.unwrap();
         assert!(!result.success);
         let attempts = alternate.received_requests().await.unwrap();
-        if binding_conflict {
-            assert!(attempts.is_empty(), "a second provider was contacted");
-            assert!(result.message.contains("draft"), "{}", result.message);
+        if let Some(message) = expected_conflict {
+            assert!(attempts.is_empty(), "fell back after {message}");
+            assert!(result.message.contains(message), "{}", result.message);
             assert_eq!(result.user.unwrap().user_id, "user-1");
             assert_eq!(storage.load("other").unwrap().content, "# Other");
         } else {
             assert_eq!(attempts.len(), 1);
             assert_eq!(attempts[0].url.path(), "/v4/sso/check");
         }
-        assert!(storage.load("draft").unwrap().sync.remote_id.is_none());
+        let draft = storage.load("draft").unwrap();
+        assert!(draft.sync.remote_id.is_none());
+        assert_eq!(draft.content, "# New rule");
         alternate.reset().await;
     }
 }

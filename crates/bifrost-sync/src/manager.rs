@@ -3412,7 +3412,8 @@ mod tests {
             })
             .await
             .unwrap();
-        let manager = SyncManager::new(config_manager.clone(), 9900).unwrap();
+        // Remote-sync tests do not serve a local login callback.
+        let manager = SyncManager::new(config_manager.clone(), 0).unwrap();
         (temp_dir, config_manager, manager)
     }
 
