@@ -14,6 +14,27 @@ async fn mock_rule_list(server: &MockServer, envs: &[RemoteEnv]) {
         .await;
 }
 
+async fn mock_rule_create(server: &MockServer, env: &RemoteEnv) {
+    Mock::given(method("POST"))
+        .and(path("/v4/env"))
+        .and(body_partial_json(
+            serde_json::json!({"name": env.name, "rule": env.rule}),
+        ))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "code": 0, "message": "ok", "data": env
+        })))
+        .expect(1)
+        .mount(server)
+        .await;
+}
+
+async fn record_aged_deletion(manager: &SyncManager, rule: &RuleFile, age: ChronoDuration) {
+    manager.record_deleted_rule(rule).await.unwrap();
+    let mut state = manager.state.lock();
+    let intent = state.deleted_rules.get_mut(&rule.sync.rule_id).unwrap();
+    intent.deleted_at = (Utc::now() - age).to_rfc3339();
+}
+
 async fn sync_test_rules(manager: &SyncManager) -> Result<()> {
     let config = manager.config_manager.config().await.sync.clone();
     let client = SyncHttpClient::new(&config).unwrap();
@@ -495,6 +516,132 @@ async fn sync_rules_never_deletes_a_replacement_with_the_tombstoned_name() {
     let rule = storage.load("draft").unwrap();
     assert_eq!(rule.sync.remote_id.as_deref(), Some("new-id"));
     assert_eq!(rule.content, "# Replacement");
+}
+
+#[tokio::test]
+async fn sync_rules_deletes_a_renamed_owner_without_deleting_its_replacement() {
+    let server = MockServer::start().await;
+    let (_temp, cm, manager) = sync_manager_for_remote(&server.uri()).await;
+    let storage = cm.rules_storage().await;
+    let old = re("old-id", "remote-name", "# Old", "2026-01-01T00:00:00Z");
+    storage.save(&local_owner(&old)).unwrap();
+    storage.rename("remote-name", "draft").unwrap();
+    let deleted = storage.load("draft").unwrap();
+    record_aged_deletion(&manager, &deleted, ChronoDuration::minutes(5)).await;
+    // Another rename wins the race with deletion of the original filename.
+    storage.rename("draft", "survivor").unwrap();
+    assert!(storage.delete("draft").is_err());
+    let replacement = RuleFile::new("draft", "# Replacement");
+    storage.save(&replacement).unwrap();
+    manager.clear_deleted_rule("draft").await.unwrap();
+    let new = re("new-id", "draft", "# Replacement", &old.update_time);
+    mock_rule_list(&server, &[old]).await;
+    Mock::given(method("DELETE"))
+        .and(path("/v4/env/old-id"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "code": 0, "message": "ok", "data": {}
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    mock_rule_create(&server, &new).await;
+
+    sync_test_rules(&manager).await.unwrap();
+    assert!(
+        !storage.exists("survivor"),
+        "deleted owner survived under its new name"
+    );
+    server.verify().await;
+    server.reset().await;
+    mock_rule_list(&server, &[new]).await;
+    sync_test_rules(&manager).await.unwrap();
+    assert!(!storage.exists("survivor"));
+    assert!(!manager
+        .state
+        .lock()
+        .deleted_rules
+        .contains_key(&deleted.sync.rule_id));
+    assert_eq!(server.received_requests().await.unwrap().len(), 1);
+    let saved = storage.load("draft").unwrap();
+    assert_eq!(saved.sync.rule_id, replacement.sync.rule_id);
+    assert_eq!(saved.sync.remote_id.as_deref(), Some("new-id"));
+    assert_eq!(saved.content, replacement.content);
+}
+
+#[tokio::test]
+async fn sync_rules_clears_a_tombstone_after_the_same_local_rule_is_unbound_or_rebound() {
+    for rebound in [false, true] {
+        let server = MockServer::start().await;
+        let (_temp, cm, manager) = sync_manager_for_remote(&server.uri()).await;
+        let storage = cm.rules_storage().await;
+        let old = re("old-id", "draft", "# Old", "2026-01-01T00:00:00Z");
+        let owner = local_owner(&old);
+        record_aged_deletion(&manager, &owner, ChronoDuration::minutes(5)).await;
+        let new = re("new-id", "restored", "# Restored", &old.update_time);
+        let mut restored = if rebound {
+            mock_rule_list(&server, std::slice::from_ref(&new)).await;
+            local_owner(&new)
+        } else {
+            mock_rule_list(&server, &[]).await;
+            mock_rule_create(&server, &new).await;
+            RuleFile::new(&new.name, &new.rule)
+        };
+        restored.sync.rule_id = owner.sync.rule_id.clone();
+        storage.save(&restored).unwrap();
+
+        sync_test_rules(&manager).await.unwrap();
+        assert!(
+            !manager
+                .state
+                .lock()
+                .deleted_rules
+                .contains_key(&owner.sync.rule_id),
+            "old binding still blocks cleanup (rebound={rebound})"
+        );
+        let saved = storage.load("restored").unwrap();
+        assert_eq!(saved.sync.rule_id, owner.sync.rule_id);
+        assert_eq!(saved.sync.remote_id.as_deref(), Some("new-id"));
+        assert_eq!(saved.content, restored.content);
+    }
+}
+
+#[tokio::test]
+async fn sync_rules_keeps_a_newer_deletion_recorded_during_remote_delete() {
+    let server = MockServer::start().await;
+    let (_temp, _cm, manager) = sync_manager_for_remote(&server.uri()).await;
+    let manager = Arc::new(manager);
+    let old = re("old-id", "draft", "# Old", "2026-01-01T00:00:00Z");
+    let owner = local_owner(&old);
+    record_aged_deletion(&manager, &owner, ChronoDuration::days(8)).await;
+    mock_rule_list(&server, &[old]).await;
+    let recording = Arc::clone(&manager);
+    let id = owner.sync.rule_id;
+    let recording_id = id.clone();
+    Mock::given(method("DELETE"))
+        .and(path("/v4/env/old-id"))
+        .respond_with(move |_: &wiremock::Request| {
+            // The same local rule was rebound and deleted while its old DELETE was in flight.
+            let mut state = recording.state.lock();
+            let intent = state.deleted_rules.get_mut(&recording_id).unwrap();
+            intent.remote_id = "new-id".into();
+            intent.deleted_at = Utc::now().to_rfc3339();
+            ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "code": 0, "message": "ok", "data": {}
+            }))
+        })
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    sync_test_rules(&manager).await.unwrap();
+    let state = manager.state.lock();
+    assert_eq!(
+        state
+            .deleted_rules
+            .get(&id)
+            .map(|intent| intent.remote_id.as_str()),
+        Some("new-id")
+    );
 }
 
 #[tokio::test]

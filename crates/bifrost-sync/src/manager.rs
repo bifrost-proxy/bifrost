@@ -51,7 +51,7 @@ const SERVER_AUTO_SYNC_ERROR_BACKOFF_SECS: i64 = 60;
 
 pub type SharedSyncManager = Arc<SyncManager>;
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 struct DeletedRuleTombstone {
     rule_id: String,
     rule_name: String,
@@ -60,6 +60,18 @@ struct DeletedRuleTombstone {
     base_remote_updated_at: Option<String>,
     base_content_hash: Option<String>,
     deleted_at: String,
+}
+
+impl DeletedRuleTombstone {
+    fn matches_local_binding(&self, rule: &RuleFile) -> bool {
+        rule.sync.rule_id == self.rule_id
+            && rule.sync.remote_id.as_ref() == Some(&self.remote_id)
+            && rule
+                .sync
+                .remote_user_id
+                .as_ref()
+                .is_none_or(|id| id == &self.remote_user_id)
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -124,6 +136,7 @@ struct GitHubUser {
 enum SyncPlanStep {
     DeleteLocal {
         tombstone: DeletedRuleTombstone,
+        local_name: String,
     },
     DeleteRemote {
         tombstone: DeletedRuleTombstone,
@@ -2555,13 +2568,13 @@ impl SyncManager {
             if !blocked_ids.insert(&tombstone.remote_id) {
                 continue;
             }
-            if local_rules.iter().any(|rule| {
-                rule.name == tombstone.rule_name
-                    && rule.sync.rule_id == tombstone.rule_id
-                    && server_remote_id_for_rule(rule) == Some(&tombstone.remote_id)
-            }) {
+            for rule in local_rules
+                .iter()
+                .filter(|rule| tombstone.matches_local_binding(rule))
+            {
                 plan.push(SyncPlanStep::DeleteLocal {
                     tombstone: tombstone.clone(),
+                    local_name: rule.name.clone(),
                 });
             }
             if let Some(remote_env) = remote_by_id.get(tombstone.remote_id.as_str()) {
@@ -2673,15 +2686,17 @@ impl SyncManager {
         reserved_ids.extend(foreign_ids.iter().cloned());
         for step in plan {
             match step {
-                SyncPlanStep::DeleteLocal { tombstone } => {
-                    if rules_storage.exists(&tombstone.rule_name)
-                        && rules_storage.load(&tombstone.rule_name)?.sync.rule_id
-                            == tombstone.rule_id
+                SyncPlanStep::DeleteLocal {
+                    tombstone,
+                    local_name,
+                } => {
+                    if rules_storage.exists(&local_name)
+                        && tombstone.matches_local_binding(&rules_storage.load(&local_name)?)
                     {
-                        rules_storage.delete(&tombstone.rule_name)?;
+                        rules_storage.delete(&local_name)?;
                         tracing::debug!(
                             target: "bifrost_sync::manager",
-                            name = %tombstone.rule_name,
+                            name = %local_name,
                             rule_id = %tombstone.rule_id,
                             "deleted local rule via tombstone"
                         );
@@ -2870,14 +2885,21 @@ impl SyncManager {
             .map(ToString::to_string)
             .collect::<Vec<_>>()
             .join("; ");
+        // A rule can be renamed again while the sync plan is executing.
+        let remaining_rules = if tombstones.is_empty() {
+            Vec::new()
+        } else {
+            rules_storage.load_all()?
+        };
         let mut current_state = self.state.lock();
         for tombstone in tombstones {
             let deleted_rule_id = &tombstone.rule_id;
-            if foreign_ids.contains(&tombstone.remote_id)
+            if current_state.deleted_rules.get(deleted_rule_id) != Some(tombstone)
+                || foreign_ids.contains(&tombstone.remote_id)
                 || owners[tombstone.remote_id.as_str()].len() > 1
-                || local_rules.iter().any(|rule| {
-                    rule.sync.rule_id == *deleted_rule_id && rules_storage.exists(&rule.name)
-                })
+                || remaining_rules
+                    .iter()
+                    .any(|rule| tombstone.matches_local_binding(rule))
             {
                 continue;
             }
