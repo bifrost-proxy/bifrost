@@ -19,13 +19,42 @@ struct ApiEnvelope<T> {
     data: Option<T>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RequestKind {
+    Other,
+    RuleWrite,
+    RuleRename,
+}
+
+impl RequestKind {
+    fn is_rule_rejection(self, status: reqwest::StatusCode, body: &str) -> bool {
+        use reqwest::StatusCode;
+
+        match status {
+            StatusCode::CONFLICT => self != Self::Other,
+            StatusCode::BAD_REQUEST | StatusCode::UNPROCESSABLE_ENTITY => self == Self::RuleRename,
+            // Some rule servers return name-validation errors with HTTP 404.
+            StatusCode::NOT_FOUND if self == Self::RuleRename => {
+                serde_json::from_str::<ApiEnvelope<serde_json::Value>>(body)
+                    .is_ok_and(|reply| reply.code != 0)
+            }
+            _ => false,
+        }
+    }
+}
+
 impl ApiEnvelope<RemoteEnv> {
-    fn confirmed_env(self, user_id: &str, name: &str) -> Result<RemoteEnv> {
+    fn confirmed_env(self, user_id: &str, name: &str, kind: RequestKind) -> Result<RemoteEnv> {
         if self.code != 0 {
-            return Err(BifrostError::Network(format!(
+            let message = format!(
                 "sync server rejected rule '{}' (code {}): {}",
                 name, self.code, self.message
-            )));
+            );
+            return Err(if kind == RequestKind::RuleRename {
+                BifrostError::Rule(message)
+            } else {
+                BifrostError::Network(message)
+            });
         }
         let env = self.data.ok_or_else(|| {
             BifrostError::Network(format!("sync server returned empty data for rule '{name}'"))
@@ -219,7 +248,7 @@ impl SyncHttpClient {
                 token,
                 None::<&()>,
                 None::<&()>,
-                BifrostError::Network,
+                RequestKind::Other,
             )
             .await?;
         Ok(response.data.map(|data| data.list).unwrap_or_default())
@@ -245,10 +274,10 @@ impl SyncHttpClient {
                     name,
                     rule,
                 }),
-                BifrostError::Rule,
+                RequestKind::RuleWrite,
             )
             .await?;
-        let created = response.confirmed_env(user_id, name)?;
+        let created = response.confirmed_env(user_id, name, RequestKind::RuleWrite)?;
         // An idempotent POST can return an existing rule without changing it.
         if created.rule != rule {
             return Err(BifrostError::Rule(format!(
@@ -271,6 +300,11 @@ impl SyncHttpClient {
             config.remote_base_url.trim_end_matches('/'),
             env.id
         );
+        let kind = if name == env.name {
+            RequestKind::RuleWrite
+        } else {
+            RequestKind::RuleRename
+        };
         let response: ApiEnvelope<RemoteEnv> = self
             .request_json(
                 reqwest::Method::PATCH,
@@ -283,10 +317,10 @@ impl SyncHttpClient {
                     name,
                     rule,
                 }),
-                BifrostError::Rule,
+                kind,
             )
             .await?;
-        let updated = response.confirmed_env(&env.user_id, name)?;
+        let updated = response.confirmed_env(&env.user_id, name, kind)?;
         if updated.id != env.id {
             return Err(BifrostError::Rule(format!(
                 "sync update expected id '{}', received id '{}'",
@@ -372,7 +406,7 @@ impl SyncHttpClient {
                     update_list,
                     delete_list: Vec::new(),
                 }),
-                BifrostError::Network,
+                RequestKind::Other,
             )
             .await?;
         response.data.ok_or_else(|| {
@@ -430,7 +464,7 @@ impl SyncHttpClient {
         token: &str,
         query: Option<&Q>,
         body: Option<&B>,
-        on_conflict: fn(String) -> BifrostError,
+        kind: RequestKind,
     ) -> Result<T>
     where
         Q: Serialize + ?Sized,
@@ -476,8 +510,8 @@ impl SyncHttpClient {
                 "sync request returned non-success status"
             );
             let message = format!("sync request failed with status {status} (method={method_str} url={url}): {preview}");
-            return Err(if status == reqwest::StatusCode::CONFLICT {
-                on_conflict(message)
+            return Err(if kind.is_rule_rejection(status, &response_text) {
+                BifrostError::Rule(message)
             } else {
                 BifrostError::Network(message)
             });

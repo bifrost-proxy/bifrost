@@ -33,35 +33,41 @@ fn local_owner(remote: &RemoteEnv) -> RuleFile {
     rule
 }
 
+fn set_manual_sync_tokens(manager: &SyncManager, alternate: &MockServer) {
+    let mut state = manager.state.lock();
+    state.token = Some("primary-token".into());
+    state.provider_sessions.insert(
+        "bytedance_internal".into(),
+        SyncProviderSession {
+            token: "alternate-token".into(),
+            remote_base_url: alternate.uri(),
+            user: None,
+        },
+    );
+}
+
+async fn mock_logged_in_account(server: &MockServer, user: &str) {
+    Mock::given(method("GET"))
+        .and(path("/v4/sso/check"))
+        .respond_with(ResponseTemplate::new(200))
+        .mount(server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/v4/sso/info"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "code": 0, "message": "ok", "data": test_user(user)
+        })))
+        .mount(server)
+        .await;
+}
+
 #[tokio::test]
 async fn manual_sync_stops_provider_fallback_on_binding_conflict() {
     let primary = MockServer::start().await;
     let alternate = MockServer::start().await;
     let (_temp, cm, manager) = sync_manager_for_remote(&primary.uri()).await;
-    {
-        let mut state = manager.state.lock();
-        state.token = Some("primary-token".into());
-        state.provider_sessions.insert(
-            "bytedance_internal".into(),
-            SyncProviderSession {
-                token: "alternate-token".into(),
-                remote_base_url: alternate.uri(),
-                user: None,
-            },
-        );
-    }
-    Mock::given(method("GET"))
-        .and(path("/v4/sso/check"))
-        .respond_with(ResponseTemplate::new(200))
-        .mount(&primary)
-        .await;
-    Mock::given(method("GET"))
-        .and(path("/v4/sso/info"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-            "code": 0, "message": "ok", "data": test_user("user-1")
-        })))
-        .mount(&primary)
-        .await;
+    set_manual_sync_tokens(&manager, &alternate);
+    mock_logged_in_account(&primary, "user-1").await;
     let other = re("other-id", "other", "# Other", "2026-01-01T00:00:00Z");
     mock_rule_list(&primary, std::slice::from_ref(&other)).await;
     let storage = cm.rules_storage().await;
@@ -96,6 +102,66 @@ async fn manual_sync_stops_provider_fallback_on_binding_conflict() {
         }
         assert!(storage.load("draft").unwrap().sync.remote_id.is_none());
         alternate.reset().await;
+    }
+}
+
+#[tokio::test]
+async fn manual_sync_preserves_rename_rejections_from_the_bound_account() {
+    let primary = MockServer::start().await;
+    let alternate = MockServer::start().await;
+    let (_temp, cm, manager) = sync_manager_for_remote(&primary.uri()).await;
+    set_manual_sync_tokens(&manager, &alternate);
+    mock_logged_in_account(&primary, "user-1").await;
+    mock_logged_in_account(&alternate, "other").await;
+    let remote = re("R", "draft", "# A", "2026-01-01T00:00:00Z");
+    mock_rule_list(&primary, std::slice::from_ref(&remote)).await;
+    mock_rule_list(&alternate, &[]).await;
+    let storage = cm.rules_storage().await;
+    for (name, status, code, expect_fallback) in [
+        ("renamed", 200, Some(1), false),
+        ("renamed", 404, Some(-10002), false),
+        ("renamed", 400, None, false),
+        ("renamed", 422, None, false),
+        ("renamed", 404, None, true),
+        ("renamed", 503, Some(1), true),
+        ("draft", 200, Some(1), true),
+        ("draft", 404, Some(-10002), true),
+    ] {
+        let mut local = local_owner(&remote);
+        local.content = "# Edited".into();
+        local.touch_local_change();
+        storage.save(&local).unwrap();
+        if name != "draft" {
+            storage.rename("draft", name).unwrap();
+        }
+        let mut response = ResponseTemplate::new(status);
+        if let Some(code) = code {
+            response = response.set_body_json(serde_json::json!({
+                "code": code, "message": "rule name rejected", "data": null
+            }));
+        }
+        let _patch = Mock::given(method("PATCH"))
+            .and(path("/v4/env/R"))
+            .and(body_partial_json(serde_json::json!({"name": name})))
+            .respond_with(response)
+            .expect(1)
+            .mount_as_scoped(&primary)
+            .await;
+        let prior_attempts = alternate.received_requests().await.unwrap().len();
+        let result = manager.sync_once().await.unwrap();
+        assert_eq!(
+            result.success, expect_fallback,
+            "{name} {status}: {result:?}"
+        );
+        let attempts = alternate.received_requests().await.unwrap().len();
+        assert_eq!(attempts > prior_attempts, expect_fallback);
+        let user = if expect_fallback { "other" } else { "user-1" };
+        assert_eq!(result.user.unwrap().user_id, user);
+        let saved = storage.load(name).unwrap();
+        assert_eq!(saved.sync.status, RuleSyncStatus::Modified);
+        assert_eq!(saved.sync.remote_id.as_deref(), Some("R"));
+        assert_eq!(saved.content, "# Edited");
+        storage.delete(name).unwrap();
     }
 }
 
