@@ -11,3 +11,6 @@ mod ws_handshake;
 pub use handler::*;
 pub use tunnel::*;
 pub use websocket::*;
+
+#[cfg(test)]
+mod test_upstream;

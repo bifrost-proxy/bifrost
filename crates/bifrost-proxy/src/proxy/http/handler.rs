@@ -6314,6 +6314,14 @@ mod coverage_boost {
         rules: Arc<dyn RulesResolver>,
         request: Request<Empty<Bytes>>,
     ) -> Response<Incoming> {
+        run_handle_http_request(rules, request, None).await
+    }
+
+    async fn run_handle_http_request(
+        rules: Arc<dyn RulesResolver>,
+        request: Request<Empty<Bytes>>,
+        admin_state: Option<Arc<AdminState>>,
+    ) -> Response<Incoming> {
         let (client_io, server_io) = tokio::io::duplex(16 * 1024);
         let client_io = TokioIo::new(client_io);
         let server_io = TokioIo::new(server_io);
@@ -6332,6 +6340,7 @@ mod coverage_boost {
         let rules_clone = rules.clone();
         let service = service_fn(move |req: Request<Incoming>| {
             let rules = rules_clone.clone();
+            let admin_state = admin_state.clone();
             async move {
                 let ctx = RequestContext::new();
                 let resp = handle_http_request(
@@ -6343,7 +6352,7 @@ mod coverage_boost {
                     8 * 1024,
                     false, // inject_bifrost_badge
                     &ctx,
-                    None,
+                    admin_state,
                     None,
                     None,
                 )
@@ -7147,6 +7156,43 @@ mod coverage_boost {
                 ..Default::default()
             }
         }
+    }
+
+    #[tokio::test]
+    async fn http_rule_share_redirects_to_local_confirmation_before_resolving_rules() {
+        let content = "example.test status://201";
+        let payload = RuleSharePayload {
+            version: RULE_SHARE_PROTOCOL_VERSION,
+            name: "confirm-http-share".into(),
+            content: content.into(),
+            mode: Default::default(),
+            exclusive_scope: Default::default(),
+            content_hash_algorithm: RULE_SHARE_CONTENT_HASH_ALGORITHM.into(),
+            content_hash: content_sha256(content),
+        };
+        let target = "http://example.test/share?filter=a%2Bb&next=%2Fpath";
+        let shared_url = append_rule_share_query(target, &payload).unwrap();
+        let request = Request::builder()
+            .uri(&shared_url)
+            .body(Empty::new())
+            .unwrap();
+        let (rules, last_url) = RecordingResolver::new_arc();
+        let admin_port = 19483;
+        let response =
+            run_handle_http_request(rules, request, Some(Arc::new(AdminState::new(admin_port))))
+                .await;
+        assert_eq!(response.status(), StatusCode::FOUND);
+        let location = Url::parse(response.headers()[header::LOCATION].to_str().unwrap()).unwrap();
+        assert_eq!(location.host_str(), Some("127.0.0.1"));
+        assert_eq!(location.port(), Some(admin_port));
+        assert_eq!(location.path(), format!("{ADMIN_PATH_PREFIX}/share/rule"));
+        let query: HashMap<_, _> = location.query_pairs().collect();
+        assert_eq!(query["target"], target);
+        let confirmed =
+            bifrost_core::rule_share::decode_rule_share_payload(&query["payload"]).unwrap();
+        assert_eq!(confirmed.name, payload.name);
+        assert_eq!(confirmed.content, payload.content);
+        assert!(last_url.lock().is_none());
     }
 
     #[tokio::test]
@@ -8835,6 +8881,36 @@ mod coverage_90_wave {
             false,
         )
         .await
+    }
+
+    #[tokio::test]
+    async fn http_binary_response_retries_over_http1_and_surfaces_retry_failure() {
+        use crate::proxy::http::test_upstream::{H2FallbackUpstream, FALLBACK_BODY};
+
+        for fail_fallback in [false, true] {
+            let mut upstream = H2FallbackUpstream::start(fail_fallback).await;
+
+            let uri = format!("https://{}/binary?mode=test", upstream.address());
+            let request = Request::builder()
+                .uri(uri)
+                .body(Full::new(Bytes::new()))
+                .unwrap();
+            let rules = ResolvedRules {
+                upstream_unsafe_ssl: true,
+                ..Default::default()
+            };
+            let response = run_full_request(rules, None, request, 32, 16, false).await;
+
+            if fail_fallback {
+                assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+            } else {
+                assert_eq!(response.status(), StatusCode::OK);
+                assert_eq!(response.headers()["x-test-protocol"], "http1");
+                let body = response.into_body().collect().await.unwrap().to_bytes();
+                assert_eq!(body.as_ref(), FALLBACK_BODY);
+            }
+            upstream.assert_retried().await;
+        }
     }
 
     async fn run_full_request_config<B>(
