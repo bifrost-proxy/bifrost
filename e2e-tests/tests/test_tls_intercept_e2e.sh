@@ -157,25 +157,28 @@ class LoggingHandler(http.server.SimpleHTTPRequestHandler):
         intercepted = headers_dict.get("X-Intercepted", "not-set")
         print(f"  X-Intercepted header: {intercepted}", flush=True)
         
-        self.send_response(200)
-        self.send_header("X-Mock-Server", "https")
         if self.path == "/test/domain-priority":
-            self.send_header("Content-type", "text/html; charset=utf-8")
-            self.end_headers()
-            self.wfile.write(b"<!doctype html><html><body>domain-priority-original</body></html>")
+            content_type = "text/html; charset=utf-8"
+            body = b"<!doctype html><html><body>domain-priority-original</body></html>"
         else:
-            self.send_header("Content-type", "application/json")
-            self.end_headers()
-            response = {
+            content_type = "application/json"
+            body = json.dumps({
                 "server": "mock-https",
                 "path": self.path,
                 "method": "GET",
                 "tls": True,
                 "headers_received": headers_dict,
                 "intercepted_header": intercepted
-            }
-            self.wfile.write(json.dumps(response, indent=2).encode())
-    
+            }, indent=2).encode("utf-8")
+
+        # Delimit the HTTP response without using TLS EOF as the body boundary.
+        self.send_response(200)
+        self.send_header("X-Mock-Server", "https")
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
     def log_message(self, format, *args):
         pass
 
@@ -538,9 +541,13 @@ test_domain_passthrough_over_app_force_intercept() {
     fi
 
     local response
-    response=$(env NO_PROXY="" no_proxy="" curl -sS -k "${CURL_COMMON_ARGS[@]}" \
+    response=$(env NO_PROXY="" no_proxy="" curl -fsS -k "${CURL_COMMON_ARGS[@]}" \
         -x "http://127.0.0.1:$PROXY_PORT" \
-        "https://127.0.0.1:$MOCK_HTTPS_PORT/test/domain-priority")
+        "https://127.0.0.1:$MOCK_HTTPS_PORT/test/domain-priority") || {
+        log_fail "The domain-passthrough HTTPS request failed (exit $?)"
+        tail -30 /tmp/proxy_server.log
+        return 1
+    }
 
     if ! echo "$response" | grep -q "domain-priority-original"; then
         log_fail "Domain passthrough did not return the original HTTPS response"

@@ -22,6 +22,10 @@ const MAX_STREAM_OUTPUTS_PER_CALLBACK: usize = 1024;
 const MAX_STREAM_OUTPUT_BYTES_PER_CALLBACK: usize = 16 * 1024 * 1024;
 const MAX_RETAINED_SCRIPT_LOG_ENTRIES: usize = 1024;
 
+fn quick_js_error(error: rquickjs::Error) -> ScriptError {
+    ScriptError::QuickJsError(error.to_string())
+}
+
 fn stream_js_error(error: rquickjs::Error) -> ScriptError {
     ScriptError::ExecutionFailed(error.to_string())
 }
@@ -293,7 +297,7 @@ pub struct Sandbox {
 
 impl Sandbox {
     pub fn new(config: SandboxConfig) -> Result<Self> {
-        let runtime = Runtime::new().map_err(|e| ScriptError::QuickJsError(e.to_string()))?;
+        let runtime = Runtime::new().map_err(quick_js_error)?;
         runtime.set_memory_limit(config.max_memory);
 
         if let Some(ref root) = config.file_root {
@@ -307,8 +311,7 @@ impl Sandbox {
             interrupt_state_clone.check_timeout()
         })));
 
-        let context =
-            Context::full(&runtime).map_err(|e| ScriptError::QuickJsError(e.to_string()))?;
+        let context = Context::full(&runtime).map_err(quick_js_error)?;
 
         debug!(
             target: "bifrost::script",
@@ -640,15 +643,12 @@ impl Sandbox {
                 Rc::new(RefCell::new(response.status)),
                 Rc::new(RefCell::new(response.status_text.clone())),
             )?;
-            let stream = Object::new(js_ctx.clone())
-                .map_err(|e| ScriptError::QuickJsError(e.to_string()))?;
-            stream
-                .set("mode", "transform")
-                .map_err(|e| ScriptError::QuickJsError(e.to_string()))?;
+            let stream = Object::new(js_ctx.clone()).map_err(quick_js_error)?;
+            stream.set("mode", "transform").map_err(quick_js_error)?;
             js_ctx
                 .globals()
                 .set("stream", stream)
-                .map_err(|e| ScriptError::QuickJsError(e.to_string()))?;
+                .map_err(quick_js_error)?;
             self.remove_dangerous_globals(&js_ctx)?;
             js_ctx
                 .eval::<(), _>(script)
@@ -691,18 +691,10 @@ impl Sandbox {
         self.reset_interrupt_state();
         self.context.with(|js_ctx| {
             let globals = js_ctx.globals();
-            let ctx_obj: Object = globals
-                .get("ctx")
-                .map_err(|e| ScriptError::QuickJsError(e.to_string()))?;
-            ctx_obj
-                .set("phase", phase)
-                .map_err(|e| ScriptError::QuickJsError(e.to_string()))?;
-            let stream: Object = globals
-                .get("stream")
-                .map_err(|e| ScriptError::QuickJsError(e.to_string()))?;
-            let function: Option<Function> = stream
-                .get(callback)
-                .map_err(|e| ScriptError::QuickJsError(e.to_string()))?;
+            let ctx_obj: Object = globals.get("ctx").map_err(quick_js_error)?;
+            ctx_obj.set("phase", phase).map_err(quick_js_error)?;
+            let stream: Object = globals.get("stream").map_err(quick_js_error)?;
+            let function: Option<Function> = stream.get(callback).map_err(quick_js_error)?;
             let Some(function) = function else {
                 return Ok(StreamScriptStep::default());
             };
@@ -783,7 +775,7 @@ impl Sandbox {
                 js_ctx
                     .globals()
                     .set("response", Value::new_null(js_ctx.clone()))
-                    .map_err(|e| ScriptError::QuickJsError(e.to_string()))?;
+                    .map_err(quick_js_error)?;
             }
 
             self.setup_file_object(&js_ctx)?;
@@ -848,8 +840,7 @@ impl Sandbox {
         script_name: String,
         request_id: String,
     ) -> Result<()> {
-        let log =
-            Object::new(js_ctx.clone()).map_err(|e| ScriptError::QuickJsError(e.to_string()))?;
+        let log = Object::new(js_ctx.clone()).map_err(quick_js_error)?;
 
         for level in ["log", "debug", "info", "warn", "error"] {
             let logs_clone = logs.clone();
@@ -928,19 +919,14 @@ impl Sandbox {
                     });
                 }
             })
-            .map_err(|e| ScriptError::QuickJsError(e.to_string()))?;
+            .map_err(quick_js_error)?;
 
-            log.set(level, func)
-                .map_err(|e| ScriptError::QuickJsError(e.to_string()))?;
+            log.set(level, func).map_err(quick_js_error)?;
         }
 
         let globals = js_ctx.globals();
-        globals
-            .set("log", log.clone())
-            .map_err(|e| ScriptError::QuickJsError(e.to_string()))?;
-        globals
-            .set("console", log)
-            .map_err(|e| ScriptError::QuickJsError(e.to_string()))?;
+        globals.set("log", log.clone()).map_err(quick_js_error)?;
+        globals.set("console", log).map_err(quick_js_error)?;
 
         Ok(())
     }
@@ -951,60 +937,50 @@ impl Sandbox {
         script_ctx: &ScriptContext,
         phase: &str,
     ) -> Result<()> {
-        let ctx_obj =
-            Object::new(js_ctx.clone()).map_err(|e| ScriptError::QuickJsError(e.to_string()))?;
+        let ctx_obj = Object::new(js_ctx.clone()).map_err(quick_js_error)?;
 
         ctx_obj
             .set("requestId", script_ctx.request_id.clone())
-            .map_err(|e| ScriptError::QuickJsError(e.to_string()))?;
+            .map_err(quick_js_error)?;
         ctx_obj
             .set("scriptName", script_ctx.script_name.clone())
-            .map_err(|e| ScriptError::QuickJsError(e.to_string()))?;
+            .map_err(quick_js_error)?;
         ctx_obj
             .set("scriptType", script_ctx.script_type.to_string())
-            .map_err(|e| ScriptError::QuickJsError(e.to_string()))?;
+            .map_err(quick_js_error)?;
 
         ctx_obj
             .set("phase", phase.to_string())
-            .map_err(|e| ScriptError::QuickJsError(e.to_string()))?;
+            .map_err(quick_js_error)?;
 
-        let values_obj =
-            Object::new(js_ctx.clone()).map_err(|e| ScriptError::QuickJsError(e.to_string()))?;
+        let values_obj = Object::new(js_ctx.clone()).map_err(quick_js_error)?;
         for (k, v) in &script_ctx.values {
             values_obj
                 .set(k.as_str(), v.clone())
-                .map_err(|e| ScriptError::QuickJsError(e.to_string()))?;
+                .map_err(quick_js_error)?;
         }
-        ctx_obj
-            .set("values", values_obj)
-            .map_err(|e| ScriptError::QuickJsError(e.to_string()))?;
+        ctx_obj.set("values", values_obj).map_err(quick_js_error)?;
 
-        let rules_array = rquickjs::Array::new(js_ctx.clone())
-            .map_err(|e| ScriptError::QuickJsError(e.to_string()))?;
+        let rules_array = rquickjs::Array::new(js_ctx.clone()).map_err(quick_js_error)?;
         for (i, rule) in script_ctx.matched_rules.iter().enumerate() {
-            let rule_obj = Object::new(js_ctx.clone())
-                .map_err(|e| ScriptError::QuickJsError(e.to_string()))?;
+            let rule_obj = Object::new(js_ctx.clone()).map_err(quick_js_error)?;
             rule_obj
                 .set("pattern", rule.pattern.clone())
-                .map_err(|e| ScriptError::QuickJsError(e.to_string()))?;
+                .map_err(quick_js_error)?;
             rule_obj
                 .set("protocol", rule.protocol.clone())
-                .map_err(|e| ScriptError::QuickJsError(e.to_string()))?;
+                .map_err(quick_js_error)?;
             rule_obj
                 .set("value", rule.value.clone())
-                .map_err(|e| ScriptError::QuickJsError(e.to_string()))?;
-            rules_array
-                .set(i, rule_obj)
-                .map_err(|e| ScriptError::QuickJsError(e.to_string()))?;
+                .map_err(quick_js_error)?;
+            rules_array.set(i, rule_obj).map_err(quick_js_error)?;
         }
         ctx_obj
             .set("matchedRules", rules_array)
-            .map_err(|e| ScriptError::QuickJsError(e.to_string()))?;
+            .map_err(quick_js_error)?;
 
         let globals = js_ctx.globals();
-        globals
-            .set("ctx", ctx_obj)
-            .map_err(|e| ScriptError::QuickJsError(e.to_string()))?;
+        globals.set("ctx", ctx_obj).map_err(quick_js_error)?;
 
         Ok(())
     }
@@ -1017,46 +993,40 @@ impl Sandbox {
         _body: Rc<RefCell<Option<String>>>,
         _method: Rc<RefCell<String>>,
     ) -> Result<()> {
-        let req =
-            Object::new(js_ctx.clone()).map_err(|e| ScriptError::QuickJsError(e.to_string()))?;
+        let req = Object::new(js_ctx.clone()).map_err(quick_js_error)?;
 
         req.set("url", request.url.clone())
-            .map_err(|e| ScriptError::QuickJsError(e.to_string()))?;
+            .map_err(quick_js_error)?;
         req.set("host", request.host.clone())
-            .map_err(|e| ScriptError::QuickJsError(e.to_string()))?;
+            .map_err(quick_js_error)?;
         req.set("path", request.path.clone())
-            .map_err(|e| ScriptError::QuickJsError(e.to_string()))?;
+            .map_err(quick_js_error)?;
         req.set("protocol", request.protocol.clone())
-            .map_err(|e| ScriptError::QuickJsError(e.to_string()))?;
+            .map_err(quick_js_error)?;
         req.set("clientIp", request.client_ip.clone())
-            .map_err(|e| ScriptError::QuickJsError(e.to_string()))?;
+            .map_err(quick_js_error)?;
         req.set("clientApp", request.client_app.clone())
-            .map_err(|e| ScriptError::QuickJsError(e.to_string()))?;
+            .map_err(quick_js_error)?;
         req.set("method", request.method.clone())
-            .map_err(|e| ScriptError::QuickJsError(e.to_string()))?;
+            .map_err(quick_js_error)?;
 
-        let headers_obj =
-            Object::new(js_ctx.clone()).map_err(|e| ScriptError::QuickJsError(e.to_string()))?;
+        let headers_obj = Object::new(js_ctx.clone()).map_err(quick_js_error)?;
         for (k, v) in &request.headers {
             headers_obj
                 .set(k.as_str(), v.clone())
-                .map_err(|e| ScriptError::QuickJsError(e.to_string()))?;
+                .map_err(quick_js_error)?;
         }
-        req.set("headers", headers_obj)
-            .map_err(|e| ScriptError::QuickJsError(e.to_string()))?;
+        req.set("headers", headers_obj).map_err(quick_js_error)?;
 
         if let Some(b) = &request.body {
-            req.set("body", b.clone())
-                .map_err(|e| ScriptError::QuickJsError(e.to_string()))?;
+            req.set("body", b.clone()).map_err(quick_js_error)?;
         } else {
             req.set("body", Value::new_null(js_ctx.clone()))
-                .map_err(|e| ScriptError::QuickJsError(e.to_string()))?;
+                .map_err(quick_js_error)?;
         }
 
         let globals = js_ctx.globals();
-        globals
-            .set("request", req)
-            .map_err(|e| ScriptError::QuickJsError(e.to_string()))?;
+        globals.set("request", req).map_err(quick_js_error)?;
 
         Ok(())
     }
@@ -1070,75 +1040,63 @@ impl Sandbox {
         _status: Rc<RefCell<u16>>,
         _status_text: Rc<RefCell<String>>,
     ) -> Result<()> {
-        let res =
-            Object::new(js_ctx.clone()).map_err(|e| ScriptError::QuickJsError(e.to_string()))?;
+        let res = Object::new(js_ctx.clone()).map_err(quick_js_error)?;
 
-        res.set("status", response.status)
-            .map_err(|e| ScriptError::QuickJsError(e.to_string()))?;
+        res.set("status", response.status).map_err(quick_js_error)?;
         res.set("statusText", response.status_text.clone())
-            .map_err(|e| ScriptError::QuickJsError(e.to_string()))?;
+            .map_err(quick_js_error)?;
 
-        let headers_obj =
-            Object::new(js_ctx.clone()).map_err(|e| ScriptError::QuickJsError(e.to_string()))?;
+        let headers_obj = Object::new(js_ctx.clone()).map_err(quick_js_error)?;
         for (k, v) in &response.headers {
             headers_obj
                 .set(k.as_str(), v.clone())
-                .map_err(|e| ScriptError::QuickJsError(e.to_string()))?;
+                .map_err(quick_js_error)?;
         }
-        res.set("headers", headers_obj)
-            .map_err(|e| ScriptError::QuickJsError(e.to_string()))?;
+        res.set("headers", headers_obj).map_err(quick_js_error)?;
 
         if let Some(b) = &response.body {
-            res.set("body", b.clone())
-                .map_err(|e| ScriptError::QuickJsError(e.to_string()))?;
+            res.set("body", b.clone()).map_err(quick_js_error)?;
         } else {
             res.set("body", Value::new_null(js_ctx.clone()))
-                .map_err(|e| ScriptError::QuickJsError(e.to_string()))?;
+                .map_err(quick_js_error)?;
         }
 
-        let req_obj =
-            Object::new(js_ctx.clone()).map_err(|e| ScriptError::QuickJsError(e.to_string()))?;
+        let req_obj = Object::new(js_ctx.clone()).map_err(quick_js_error)?;
         req_obj
             .set("url", response.request.url.clone())
-            .map_err(|e| ScriptError::QuickJsError(e.to_string()))?;
+            .map_err(quick_js_error)?;
         req_obj
             .set("method", response.request.method.clone())
-            .map_err(|e| ScriptError::QuickJsError(e.to_string()))?;
+            .map_err(quick_js_error)?;
         req_obj
             .set("host", response.request.host.clone())
-            .map_err(|e| ScriptError::QuickJsError(e.to_string()))?;
+            .map_err(quick_js_error)?;
         req_obj
             .set("path", response.request.path.clone())
-            .map_err(|e| ScriptError::QuickJsError(e.to_string()))?;
+            .map_err(quick_js_error)?;
 
-        let req_headers_obj =
-            Object::new(js_ctx.clone()).map_err(|e| ScriptError::QuickJsError(e.to_string()))?;
+        let req_headers_obj = Object::new(js_ctx.clone()).map_err(quick_js_error)?;
         for (k, v) in &response.request.headers {
             req_headers_obj
                 .set(k.as_str(), v.clone())
-                .map_err(|e| ScriptError::QuickJsError(e.to_string()))?;
+                .map_err(quick_js_error)?;
         }
         req_obj
             .set("headers", req_headers_obj)
-            .map_err(|e| ScriptError::QuickJsError(e.to_string()))?;
+            .map_err(quick_js_error)?;
 
         if let Some(b) = &response.request.body {
-            req_obj
-                .set("body", b.clone())
-                .map_err(|e| ScriptError::QuickJsError(e.to_string()))?;
+            req_obj.set("body", b.clone()).map_err(quick_js_error)?;
         } else {
             req_obj
                 .set("body", Value::new_null(js_ctx.clone()))
-                .map_err(|e| ScriptError::QuickJsError(e.to_string()))?;
+                .map_err(quick_js_error)?;
         }
 
-        res.set("request", req_obj)
-            .map_err(|e| ScriptError::QuickJsError(e.to_string()))?;
+        res.set("request", req_obj).map_err(quick_js_error)?;
 
         let globals = js_ctx.globals();
-        globals
-            .set("response", res)
-            .map_err(|e| ScriptError::QuickJsError(e.to_string()))?;
+        globals.set("response", res).map_err(quick_js_error)?;
 
         Ok(())
     }
@@ -1150,33 +1108,30 @@ impl Sandbox {
         body_bytes: &[u8],
         max_inline_bytes: usize,
     ) -> Result<()> {
-        let req =
-            Object::new(js_ctx.clone()).map_err(|e| ScriptError::QuickJsError(e.to_string()))?;
+        let req = Object::new(js_ctx.clone()).map_err(quick_js_error)?;
 
         req.set("url", request.url.clone())
-            .map_err(|e| ScriptError::QuickJsError(e.to_string()))?;
+            .map_err(quick_js_error)?;
         req.set("host", request.host.clone())
-            .map_err(|e| ScriptError::QuickJsError(e.to_string()))?;
+            .map_err(quick_js_error)?;
         req.set("path", request.path.clone())
-            .map_err(|e| ScriptError::QuickJsError(e.to_string()))?;
+            .map_err(quick_js_error)?;
         req.set("protocol", request.protocol.clone())
-            .map_err(|e| ScriptError::QuickJsError(e.to_string()))?;
+            .map_err(quick_js_error)?;
         req.set("clientIp", request.client_ip.clone())
-            .map_err(|e| ScriptError::QuickJsError(e.to_string()))?;
+            .map_err(quick_js_error)?;
         req.set("clientApp", request.client_app.clone())
-            .map_err(|e| ScriptError::QuickJsError(e.to_string()))?;
+            .map_err(quick_js_error)?;
         req.set("method", request.method.clone())
-            .map_err(|e| ScriptError::QuickJsError(e.to_string()))?;
+            .map_err(quick_js_error)?;
 
-        let headers_obj =
-            Object::new(js_ctx.clone()).map_err(|e| ScriptError::QuickJsError(e.to_string()))?;
+        let headers_obj = Object::new(js_ctx.clone()).map_err(quick_js_error)?;
         for (k, v) in &request.headers {
             headers_obj
                 .set(k.as_str(), v.clone())
-                .map_err(|e| ScriptError::QuickJsError(e.to_string()))?;
+                .map_err(quick_js_error)?;
         }
-        req.set("headers", headers_obj)
-            .map_err(|e| ScriptError::QuickJsError(e.to_string()))?;
+        req.set("headers", headers_obj).map_err(quick_js_error)?;
 
         let (body_hex, body_hex_truncated) = bytes_to_hex_limited(body_bytes, max_inline_bytes);
         let body_text =
@@ -1184,26 +1139,22 @@ impl Sandbox {
                 .to_string();
         let body_text_truncated = body_bytes.len() > max_inline_bytes;
 
-        req.set("body", body_text)
-            .map_err(|e| ScriptError::QuickJsError(e.to_string()))?;
+        req.set("body", body_text).map_err(quick_js_error)?;
         req.set("bodySize", body_bytes.len() as u64)
-            .map_err(|e| ScriptError::QuickJsError(e.to_string()))?;
-        req.set("bodyHex", body_hex)
-            .map_err(|e| ScriptError::QuickJsError(e.to_string()))?;
+            .map_err(quick_js_error)?;
+        req.set("bodyHex", body_hex).map_err(quick_js_error)?;
         req.set(
             "bodyBase64",
             base64::engine::general_purpose::STANDARD.encode(body_bytes),
         )
-        .map_err(|e| ScriptError::QuickJsError(e.to_string()))?;
+        .map_err(quick_js_error)?;
         req.set("bodyHexTruncated", body_hex_truncated)
-            .map_err(|e| ScriptError::QuickJsError(e.to_string()))?;
+            .map_err(quick_js_error)?;
         req.set("bodyTextTruncated", body_text_truncated)
-            .map_err(|e| ScriptError::QuickJsError(e.to_string()))?;
+            .map_err(quick_js_error)?;
 
         let globals = js_ctx.globals();
-        globals
-            .set("request", req)
-            .map_err(|e| ScriptError::QuickJsError(e.to_string()))?;
+        globals.set("request", req).map_err(quick_js_error)?;
 
         Ok(())
     }
@@ -1213,51 +1164,43 @@ impl Sandbox {
         js_ctx: &Ctx,
         request: &RequestData,
     ) -> Result<()> {
-        let req =
-            Object::new(js_ctx.clone()).map_err(|e| ScriptError::QuickJsError(e.to_string()))?;
+        let req = Object::new(js_ctx.clone()).map_err(quick_js_error)?;
 
         req.set("url", request.url.clone())
-            .map_err(|e| ScriptError::QuickJsError(e.to_string()))?;
+            .map_err(quick_js_error)?;
         req.set("host", request.host.clone())
-            .map_err(|e| ScriptError::QuickJsError(e.to_string()))?;
+            .map_err(quick_js_error)?;
         req.set("path", request.path.clone())
-            .map_err(|e| ScriptError::QuickJsError(e.to_string()))?;
+            .map_err(quick_js_error)?;
         req.set("protocol", request.protocol.clone())
-            .map_err(|e| ScriptError::QuickJsError(e.to_string()))?;
+            .map_err(quick_js_error)?;
         req.set("clientIp", request.client_ip.clone())
-            .map_err(|e| ScriptError::QuickJsError(e.to_string()))?;
+            .map_err(quick_js_error)?;
         req.set("clientApp", request.client_app.clone())
-            .map_err(|e| ScriptError::QuickJsError(e.to_string()))?;
+            .map_err(quick_js_error)?;
         req.set("method", request.method.clone())
-            .map_err(|e| ScriptError::QuickJsError(e.to_string()))?;
+            .map_err(quick_js_error)?;
 
-        let headers_obj =
-            Object::new(js_ctx.clone()).map_err(|e| ScriptError::QuickJsError(e.to_string()))?;
+        let headers_obj = Object::new(js_ctx.clone()).map_err(quick_js_error)?;
         for (k, v) in &request.headers {
             headers_obj
                 .set(k.as_str(), v.clone())
-                .map_err(|e| ScriptError::QuickJsError(e.to_string()))?;
+                .map_err(quick_js_error)?;
         }
-        req.set("headers", headers_obj)
-            .map_err(|e| ScriptError::QuickJsError(e.to_string()))?;
+        req.set("headers", headers_obj).map_err(quick_js_error)?;
 
         req.set("body", Value::new_null(js_ctx.clone()))
-            .map_err(|e| ScriptError::QuickJsError(e.to_string()))?;
-        req.set("bodySize", 0u64)
-            .map_err(|e| ScriptError::QuickJsError(e.to_string()))?;
-        req.set("bodyHex", "".to_string())
-            .map_err(|e| ScriptError::QuickJsError(e.to_string()))?;
+            .map_err(quick_js_error)?;
+        req.set("bodySize", 0u64).map_err(quick_js_error)?;
+        req.set("bodyHex", "".to_string()).map_err(quick_js_error)?;
         req.set("bodyBase64", "".to_string())
-            .map_err(|e| ScriptError::QuickJsError(e.to_string()))?;
-        req.set("bodyHexTruncated", false)
-            .map_err(|e| ScriptError::QuickJsError(e.to_string()))?;
+            .map_err(quick_js_error)?;
+        req.set("bodyHexTruncated", false).map_err(quick_js_error)?;
         req.set("bodyTextTruncated", false)
-            .map_err(|e| ScriptError::QuickJsError(e.to_string()))?;
+            .map_err(quick_js_error)?;
 
         let globals = js_ctx.globals();
-        globals
-            .set("request", req)
-            .map_err(|e| ScriptError::QuickJsError(e.to_string()))?;
+        globals.set("request", req).map_err(quick_js_error)?;
 
         Ok(())
     }
@@ -1269,23 +1212,19 @@ impl Sandbox {
         body_bytes: &[u8],
         max_inline_bytes: usize,
     ) -> Result<()> {
-        let res =
-            Object::new(js_ctx.clone()).map_err(|e| ScriptError::QuickJsError(e.to_string()))?;
+        let res = Object::new(js_ctx.clone()).map_err(quick_js_error)?;
 
-        res.set("status", response.status)
-            .map_err(|e| ScriptError::QuickJsError(e.to_string()))?;
+        res.set("status", response.status).map_err(quick_js_error)?;
         res.set("statusText", response.status_text.clone())
-            .map_err(|e| ScriptError::QuickJsError(e.to_string()))?;
+            .map_err(quick_js_error)?;
 
-        let headers_obj =
-            Object::new(js_ctx.clone()).map_err(|e| ScriptError::QuickJsError(e.to_string()))?;
+        let headers_obj = Object::new(js_ctx.clone()).map_err(quick_js_error)?;
         for (k, v) in &response.headers {
             headers_obj
                 .set(k.as_str(), v.clone())
-                .map_err(|e| ScriptError::QuickJsError(e.to_string()))?;
+                .map_err(quick_js_error)?;
         }
-        res.set("headers", headers_obj)
-            .map_err(|e| ScriptError::QuickJsError(e.to_string()))?;
+        res.set("headers", headers_obj).map_err(quick_js_error)?;
 
         let (body_hex, body_hex_truncated) = bytes_to_hex_limited(body_bytes, max_inline_bytes);
         let body_text =
@@ -1293,64 +1232,57 @@ impl Sandbox {
                 .to_string();
         let body_text_truncated = body_bytes.len() > max_inline_bytes;
 
-        res.set("body", body_text)
-            .map_err(|e| ScriptError::QuickJsError(e.to_string()))?;
+        res.set("body", body_text).map_err(quick_js_error)?;
         res.set("bodySize", body_bytes.len() as u64)
-            .map_err(|e| ScriptError::QuickJsError(e.to_string()))?;
-        res.set("bodyHex", body_hex)
-            .map_err(|e| ScriptError::QuickJsError(e.to_string()))?;
+            .map_err(quick_js_error)?;
+        res.set("bodyHex", body_hex).map_err(quick_js_error)?;
         res.set(
             "bodyBase64",
             base64::engine::general_purpose::STANDARD.encode(body_bytes),
         )
-        .map_err(|e| ScriptError::QuickJsError(e.to_string()))?;
+        .map_err(quick_js_error)?;
         res.set("bodyHexTruncated", body_hex_truncated)
-            .map_err(|e| ScriptError::QuickJsError(e.to_string()))?;
+            .map_err(quick_js_error)?;
         res.set("bodyTextTruncated", body_text_truncated)
-            .map_err(|e| ScriptError::QuickJsError(e.to_string()))?;
+            .map_err(quick_js_error)?;
 
-        let req_obj =
-            Object::new(js_ctx.clone()).map_err(|e| ScriptError::QuickJsError(e.to_string()))?;
+        let req_obj = Object::new(js_ctx.clone()).map_err(quick_js_error)?;
         req_obj
             .set("url", response.request.url.clone())
-            .map_err(|e| ScriptError::QuickJsError(e.to_string()))?;
+            .map_err(quick_js_error)?;
         req_obj
             .set("method", response.request.method.clone())
-            .map_err(|e| ScriptError::QuickJsError(e.to_string()))?;
+            .map_err(quick_js_error)?;
         req_obj
             .set("host", response.request.host.clone())
-            .map_err(|e| ScriptError::QuickJsError(e.to_string()))?;
+            .map_err(quick_js_error)?;
         req_obj
             .set("path", response.request.path.clone())
-            .map_err(|e| ScriptError::QuickJsError(e.to_string()))?;
+            .map_err(quick_js_error)?;
         req_obj
             .set("protocol", response.request.protocol.clone())
-            .map_err(|e| ScriptError::QuickJsError(e.to_string()))?;
+            .map_err(quick_js_error)?;
         req_obj
             .set("clientIp", response.request.client_ip.clone())
-            .map_err(|e| ScriptError::QuickJsError(e.to_string()))?;
+            .map_err(quick_js_error)?;
         req_obj
             .set("clientApp", response.request.client_app.clone())
-            .map_err(|e| ScriptError::QuickJsError(e.to_string()))?;
+            .map_err(quick_js_error)?;
 
-        let req_headers_obj =
-            Object::new(js_ctx.clone()).map_err(|e| ScriptError::QuickJsError(e.to_string()))?;
+        let req_headers_obj = Object::new(js_ctx.clone()).map_err(quick_js_error)?;
         for (k, v) in &response.request.headers {
             req_headers_obj
                 .set(k.as_str(), v.clone())
-                .map_err(|e| ScriptError::QuickJsError(e.to_string()))?;
+                .map_err(quick_js_error)?;
         }
         req_obj
             .set("headers", req_headers_obj)
-            .map_err(|e| ScriptError::QuickJsError(e.to_string()))?;
+            .map_err(quick_js_error)?;
 
-        res.set("request", req_obj)
-            .map_err(|e| ScriptError::QuickJsError(e.to_string()))?;
+        res.set("request", req_obj).map_err(quick_js_error)?;
 
         let globals = js_ctx.globals();
-        globals
-            .set("response", res)
-            .map_err(|e| ScriptError::QuickJsError(e.to_string()))?;
+        globals.set("response", res).map_err(quick_js_error)?;
 
         Ok(())
     }
@@ -1391,7 +1323,7 @@ impl Sandbox {
             let globals = js_ctx.globals();
             globals
                 .set("__bifrost_decode_output", v)
-                .map_err(|e| ScriptError::QuickJsError(e.to_string()))?;
+                .map_err(quick_js_error)?;
             js_ctx
                 .eval::<String, _>("JSON.stringify(__bifrost_decode_output)")
                 .map_err(|e| ScriptError::ExecutionFailed(e.to_string()))?
@@ -1437,13 +1369,10 @@ impl Sandbox {
     }
 
     fn setup_file_object(&self, js_ctx: &Ctx) -> Result<()> {
-        let file_obj =
-            Object::new(js_ctx.clone()).map_err(|e| ScriptError::QuickJsError(e.to_string()))?;
+        let file_obj = Object::new(js_ctx.clone()).map_err(quick_js_error)?;
 
         let enabled = self.config.file_root.is_some() || !self.config.file_allowed_dirs.is_empty();
-        file_obj
-            .set("enabled", enabled)
-            .map_err(|e| ScriptError::QuickJsError(e.to_string()))?;
+        file_obj.set("enabled", enabled).map_err(quick_js_error)?;
 
         let file_root = self.config.file_root.clone();
         let file_allowed_dirs = self.config.file_allowed_dirs.clone();
@@ -1470,7 +1399,7 @@ impl Sandbox {
         );
         file_obj
             .set("readText", read_text)
-            .map_err(|e| ScriptError::QuickJsError(e.to_string()))?;
+            .map_err(quick_js_error)?;
 
         let file_root = self.config.file_root.clone();
         let file_allowed_dirs = self.config.file_allowed_dirs.clone();
@@ -1499,7 +1428,7 @@ impl Sandbox {
         );
         file_obj
             .set("writeText", write_text)
-            .map_err(|e| ScriptError::QuickJsError(e.to_string()))?;
+            .map_err(quick_js_error)?;
 
         let file_root = self.config.file_root.clone();
         let file_allowed_dirs = self.config.file_allowed_dirs.clone();
@@ -1537,7 +1466,7 @@ impl Sandbox {
         );
         file_obj
             .set("appendText", append_text)
-            .map_err(|e| ScriptError::QuickJsError(e.to_string()))?;
+            .map_err(quick_js_error)?;
 
         let file_root = self.config.file_root.clone();
         let file_allowed_dirs = self.config.file_allowed_dirs.clone();
@@ -1550,9 +1479,7 @@ impl Sandbox {
                 Ok(full.exists())
             },
         );
-        file_obj
-            .set("exists", exists)
-            .map_err(|e| ScriptError::QuickJsError(e.to_string()))?;
+        file_obj.set("exists", exists).map_err(quick_js_error)?;
 
         let file_root = self.config.file_root.clone();
         let file_allowed_dirs = self.config.file_allowed_dirs.clone();
@@ -1570,9 +1497,7 @@ impl Sandbox {
                 Ok(true)
             },
         );
-        file_obj
-            .set("remove", remove)
-            .map_err(|e| ScriptError::QuickJsError(e.to_string()))?;
+        file_obj.set("remove", remove).map_err(quick_js_error)?;
 
         let file_root = self.config.file_root.clone();
         let file_allowed_dirs = self.config.file_allowed_dirs.clone();
@@ -1593,25 +1518,20 @@ impl Sandbox {
                 Ok(out)
             },
         );
-        file_obj
-            .set("listDir", list_dir)
-            .map_err(|e| ScriptError::QuickJsError(e.to_string()))?;
+        file_obj.set("listDir", list_dir).map_err(quick_js_error)?;
 
         let globals = js_ctx.globals();
-        globals
-            .set("file", file_obj)
-            .map_err(|e| ScriptError::QuickJsError(e.to_string()))?;
+        globals.set("file", file_obj).map_err(quick_js_error)?;
 
         Ok(())
     }
 
     fn setup_net_object(&self, js_ctx: &Ctx) -> Result<()> {
-        let net_obj =
-            Object::new(js_ctx.clone()).map_err(|e| ScriptError::QuickJsError(e.to_string()))?;
+        let net_obj = Object::new(js_ctx.clone()).map_err(quick_js_error)?;
 
         net_obj
             .set("enabled", self.config.allow_network)
-            .map_err(|e| ScriptError::QuickJsError(e.to_string()))?;
+            .map_err(quick_js_error)?;
 
         let allow_network = self.config.allow_network;
         let allow_private_network = self.config.allow_private_network;
@@ -1749,21 +1669,15 @@ impl Sandbox {
             },
         );
 
-        net_obj
-            .set("fetch", fetch)
-            .map_err(|e| ScriptError::QuickJsError(e.to_string()))?;
+        net_obj.set("fetch", fetch).map_err(quick_js_error)?;
         // alias
-        let fetch_alias: Function = net_obj
-            .get("fetch")
-            .map_err(|e| ScriptError::QuickJsError(e.to_string()))?;
+        let fetch_alias: Function = net_obj.get("fetch").map_err(quick_js_error)?;
         net_obj
             .set("request", fetch_alias)
-            .map_err(|e| ScriptError::QuickJsError(e.to_string()))?;
+            .map_err(quick_js_error)?;
 
         let globals = js_ctx.globals();
-        globals
-            .set("net", net_obj)
-            .map_err(|e| ScriptError::QuickJsError(e.to_string()))?;
+        globals.set("net", net_obj).map_err(quick_js_error)?;
 
         Ok(())
     }
@@ -1866,6 +1780,20 @@ mod tests {
     fn test_sandbox_creation() {
         let sandbox = Sandbox::new(SandboxConfig::default());
         assert!(sandbox.is_ok());
+    }
+
+    #[test]
+    fn quick_js_setup_error_preserves_the_runtime_diagnostic() {
+        let runtime = Runtime::new().unwrap();
+        let context = Context::full(&runtime).unwrap();
+        context.with(|ctx| {
+            let frozen: Object = ctx.eval("Object.freeze({ status: 200 })").unwrap();
+            let err = frozen.set("status", 201).unwrap_err();
+            let expected = err.to_string();
+            assert!(
+                matches!(quick_js_error(err), ScriptError::QuickJsError(message) if message == expected)
+            );
+        });
     }
 
     fn stream_test_response() -> ResponseData {
