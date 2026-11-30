@@ -14,10 +14,59 @@ fn truncate_for_log(s: &str, max_len: usize) -> String {
 #[derive(Debug, Deserialize)]
 struct ApiEnvelope<T> {
     code: i32,
-    #[serde(rename = "message")]
-    _message: String,
+    message: String,
     #[serde(default)]
     data: Option<T>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RequestKind {
+    Other,
+    RuleCreate,
+    RuleWrite,
+    RuleRename,
+}
+
+impl RequestKind {
+    fn is_rule_rejection(self, status: reqwest::StatusCode, body: &str) -> bool {
+        use reqwest::StatusCode;
+
+        match status {
+            StatusCode::CONFLICT => self != Self::Other,
+            StatusCode::BAD_REQUEST | StatusCode::UNPROCESSABLE_ENTITY => self == Self::RuleRename,
+            // Some rule servers return name-validation errors with HTTP 404.
+            StatusCode::NOT_FOUND if self == Self::RuleRename => {
+                serde_json::from_str::<ApiEnvelope<serde_json::Value>>(body)
+                    .is_ok_and(|reply| reply.code != 0)
+            }
+            _ => false,
+        }
+    }
+}
+
+impl ApiEnvelope<RemoteEnv> {
+    fn confirmed_env(self, user_id: &str, name: &str, kind: RequestKind) -> Result<RemoteEnv> {
+        if self.code != 0 {
+            let message = format!(
+                "sync server rejected rule '{}' (code {}): {}",
+                name, self.code, self.message
+            );
+            return Err(match kind {
+                RequestKind::RuleCreate | RequestKind::RuleRename => BifrostError::Rule(message),
+                RequestKind::Other | RequestKind::RuleWrite => BifrostError::Network(message),
+            });
+        }
+        let env = self.data.ok_or_else(|| {
+            BifrostError::Network(format!("sync server returned empty data for rule '{name}'"))
+        })?;
+        if env.id.is_empty() || env.user_id != user_id || env.name != name {
+            return Err(BifrostError::Rule(format!(
+                "sync server did not confirm rule '{name}' for user '{user_id}': received id '{}' for user '{}' with name '{}'",
+                env.id, env.user_id, env.name
+            )));
+        }
+        Ok(env)
+    }
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -193,7 +242,14 @@ impl SyncHttpClient {
             urlencoding::encode(user_id)
         );
         let response: ApiEnvelope<EnvList> = self
-            .request_json(reqwest::Method::GET, &url, token, None::<&()>, None::<&()>)
+            .request_json(
+                reqwest::Method::GET,
+                &url,
+                token,
+                None::<&()>,
+                None::<&()>,
+                RequestKind::Other,
+            )
             .await?;
         Ok(response.data.map(|data| data.list).unwrap_or_default())
     }
@@ -218,11 +274,17 @@ impl SyncHttpClient {
                     name,
                     rule,
                 }),
+                RequestKind::RuleCreate,
             )
             .await?;
-        response
-            .data
-            .ok_or_else(|| BifrostError::Network("sync create env returned empty data".to_string()))
+        let created = response.confirmed_env(user_id, name, RequestKind::RuleCreate)?;
+        // An idempotent POST can return an existing rule without changing it.
+        if created.rule != rule {
+            return Err(BifrostError::Rule(format!(
+                "cannot bind '{name}': the remote rule has different content; choose another name"
+            )));
+        }
+        Ok(created)
     }
 
     pub async fn update_env(
@@ -230,6 +292,7 @@ impl SyncHttpClient {
         config: &SyncConfig,
         token: &str,
         env: &RemoteEnv,
+        name: &str,
         rule: &str,
     ) -> Result<RemoteEnv> {
         let url = format!(
@@ -237,6 +300,11 @@ impl SyncHttpClient {
             config.remote_base_url.trim_end_matches('/'),
             env.id
         );
+        let kind = if name == env.name {
+            RequestKind::RuleWrite
+        } else {
+            RequestKind::RuleRename
+        };
         let response: ApiEnvelope<RemoteEnv> = self
             .request_json(
                 reqwest::Method::PATCH,
@@ -246,14 +314,20 @@ impl SyncHttpClient {
                 Some(&UpdateEnvRequest {
                     id: &env.id,
                     user_id: &env.user_id,
-                    name: &env.name,
+                    name,
                     rule,
                 }),
+                kind,
             )
             .await?;
-        response
-            .data
-            .ok_or_else(|| BifrostError::Network("sync update env returned empty data".to_string()))
+        let updated = response.confirmed_env(&env.user_id, name, kind)?;
+        if updated.id != env.id {
+            return Err(BifrostError::Rule(format!(
+                "sync update expected id '{}', received id '{}'",
+                env.id, updated.id
+            )));
+        }
+        Ok(updated)
     }
 
     pub async fn delete_env_by_id(
@@ -332,6 +406,7 @@ impl SyncHttpClient {
                     update_list,
                     delete_list: Vec::new(),
                 }),
+                RequestKind::Other,
             )
             .await?;
         response.data.ok_or_else(|| {
@@ -389,6 +464,7 @@ impl SyncHttpClient {
         token: &str,
         query: Option<&Q>,
         body: Option<&B>,
+        kind: RequestKind,
     ) -> Result<T>
     where
         Q: Serialize + ?Sized,
@@ -433,9 +509,12 @@ impl SyncHttpClient {
                 response_body = %preview,
                 "sync request returned non-success status"
             );
-            return Err(BifrostError::Network(format!(
-                "sync request failed with status {status} (method={method_str} url={url}): {preview}"
-            )));
+            let message = format!("sync request failed with status {status} (method={method_str} url={url}): {preview}");
+            return Err(if kind.is_rule_rejection(status, &response_text) {
+                BifrostError::Rule(message)
+            } else {
+                BifrostError::Network(message)
+            });
         }
 
         serde_json::from_str::<T>(&response_text).map_err(|e| {
@@ -569,6 +648,33 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn create_env_requires_a_confirmed_remote_binding() {
+        let client = client();
+        for (body, message) in [
+            (r#"{"code":0,"message":"ok","data":null}"#, "empty data"),
+            (
+                r#"{"code":0,"message":"ok","data":{"user_id":"u","name":"draft"}}"#,
+                "received id ''",
+            ),
+            (
+                r#"{"code":0,"message":"ok","data":{"id":"R","user_id":"other","name":"draft"}}"#,
+                "for user 'other'",
+            ),
+            (
+                r#"{"code":1,"message":"name already exists","data":null}"#,
+                "name already exists",
+            ),
+        ] {
+            let base = spawn_canned_server("200 OK", body).await;
+            let error = client
+                .create_env(&config_for(&base), "tok", "u", "draft", "# New rule")
+                .await
+                .unwrap_err();
+            assert!(error.to_string().contains(message));
+        }
+    }
+
+    #[tokio::test]
     async fn update_env_errors_on_connection_failure() {
         let client = client();
         let env = RemoteEnv {
@@ -578,10 +684,54 @@ mod tests {
             ..RemoteEnv::default()
         };
         let err = client
-            .update_env(&unreachable_config(), "tok", &env, "rule")
+            .update_env(&unreachable_config(), "tok", &env, "new-name", "rule")
             .await
             .unwrap_err();
         assert!(matches!(err, BifrostError::Network(_)));
+    }
+
+    #[tokio::test]
+    async fn update_env_requires_confirmation_of_the_requested_rename() {
+        use wiremock::matchers::{body_json, method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let env = RemoteEnv {
+            id: "e1".into(),
+            user_id: "u1".into(),
+            name: "draft".into(),
+            ..RemoteEnv::default()
+        };
+        let server = MockServer::start().await;
+        let config = config_for(&server.uri());
+        let client = client();
+        for (code, id, user_id, name, expected_error) in [
+            (0, "e1", "u1", "rule-a", None),
+            (0, "e1", "u1", "draft", Some("with name 'draft'")),
+            (0, "e2", "u1", "rule-a", Some("received id 'e2'")),
+            (0, "e1", "u2", "rule-a", Some("for user 'u2'")),
+            (1, "e1", "u1", "rule-a", Some("name already exists")),
+        ] {
+            let _mock = Mock::given(method("PATCH"))
+                .and(path("/v4/env/e1"))
+                .and(body_json(serde_json::json!({
+                    "id": "e1", "user_id": "u1", "name": "rule-a", "rule": "body A"
+                })))
+                .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "code": code,
+                    "message": if code == 0 { "ok" } else { "name already exists" },
+                    "data": {"id": id, "user_id": user_id, "name": name}
+                })))
+                .expect(1)
+                .mount_as_scoped(&server)
+                .await;
+            let result = client
+                .update_env(&config, "tok", &env, "rule-a", "body A")
+                .await;
+            match expected_error {
+                Some(message) => assert!(result.unwrap_err().to_string().contains(message)),
+                None => assert_eq!(result.unwrap().name, "rule-a"),
+            }
+        }
     }
 
     #[tokio::test]

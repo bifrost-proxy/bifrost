@@ -23,7 +23,7 @@ Bifrost 的规则同步（`crates/bifrost-sync/src/manager.rs`）需要在远端
 
 - 本地稳定 `rule_id` 作为逻辑主键；rename 不变。
 - 同步主键优先使用 `remote_id`（而不是 `name`）。
-- 删除意图写在 `sync-state.json::deleted_rules` 的 tombstone 中，tombstone 不清理就不允许把同 `remote_id` / 同 `rule_name` 对象拉回。
+- 删除意图写在 `sync-state.json::deleted_rules` 的 tombstone 中，按当前账号和 `remote_id` 阻止该对象被拉回。
 - 本地 `modified` 一律 push；本地 `synced` 才允许 pull。
 - 本地新建 `local_only` 一律 create 到远端；失败时保持 `local_only` 等待重试。
 - `sync_envs_to_local` 幂等：同一远端 env 第二次同步不写盘、不刷新 `last_synced_at`。
@@ -122,27 +122,26 @@ remote_updated_at = "2026-03-25T10:00:00Z"
 
 ### 同步语义（保守但明确）
 
-1. **删除优先**：只要某个 `rule_id` 有 tombstone → 优先删远端；未清除前不允许拉回同 `remote_id` / 同名对象。
+1. 同一远端 ID 只有一个本地归属时，优先执行该规则的待同步删除，阻止同一 ID 被拉回。多个本地 ID 共同声明该对象时，暂停涉及它的推送、下拉和删除。
 2. **本地修改优先**：`modified` → 直接 push 覆盖远端；成功后回到 `synced`。
 3. **本地未修改时接受远端覆盖**：`synced` 且远端内容变化 → 直接 pull 覆盖本地，更新同步快照。
 4. **本地新建直接 create**：`local_only` → 直接 create；成功后写回 `remote_id` 和快照；同名冲突时报错让用户改名。
 
 ### 同步流程
 
-1. 加载本地 rule 文件。
-2. 加载 tombstone。
-3. 拉取远端规则。
+1. 拉取当前账号的远端规则。
+2. 加载本地 rule 文件。
+3. 汇总规则和待同步删除记录对远端 ID 的归属。
 4. 优先处理 tombstone。
 5. 再处理活规则。
 6. 持久化状态。
 
 #### 第一步：处理 tombstone
 
-- 远端不再存在按 `remote_id` 或 `rule_name` 匹配的对象，且 tombstone 至少存在 `TOMBSTONE_MIN_AGE_SECS`（当前 120 秒）→ 清除 tombstone。
-- 远端对象存在（`env.id == tombstone.remote_id || env.name == tombstone.rule_name`）→ 请求删除。
+- 远端不再存在按 `remote_id` 匹配的对象，且 tombstone 至少存在 `TOMBSTONE_MIN_AGE_SECS`（当前 120 秒）→ 清除 tombstone。
+- 远端对象存在（`env.id == tombstone.remote_id`）→ 请求删除。
 - 删除失败保留 tombstone，等待下次重试。
-- 超过 `TOMBSTONE_MAX_AGE_SECS`（当前 7 天）自动过期清除。
-- 严格收敛为“只按 `remote_id` 精确匹配”仍未落地（planned as of 2026-07-02）。
+- 无归属冲突的 tombstone 超过 `TOMBSTONE_MAX_AGE_SECS`（当前 7 天）后过期。
 
 #### 第二步：处理活规则
 
@@ -154,8 +153,9 @@ remote_updated_at = "2026-03-25T10:00:00Z"
 
 本地存在、远端也存在：
 
-- `modified` → 直接 update 远端。
+- `modified` → 按绑定 ID 提交本地名称和正文，远端确认 ID、账号和名称后标为已同步。
 - `synced` → 远端 hash 或更新时间变化 → pull 覆盖本地。
+- 已绑定规则的远端更新时间变化，或另一条独立远端规则复用了本地旧名时，拉取采用该绑定的新名称，保留本地 `rule_id` 和启用状态。目标名被独立本地规则占用时，保留两条规则并报告冲突。旧版客户端可能只在本地完成了改名，缺少上述证据时保留该名称。
 - `local_only`（未绑 `remote_id`）→ 直接 create；若因异常已有 `remote_id` → 按 `modified` 处理。
 
 本地不存在、远端存在：
@@ -174,12 +174,12 @@ remote_updated_at = "2026-03-25T10:00:00Z"
 - 本方案不新增 CLI 命令；同步走后台任务与 `bifrost login` / `bifrost sync now`（现有命令）。
 - Rule 编辑页顶部展示：Sync status、Created at、Updated at、Last synced at、Remote updated at。
 - Sync 面板展示：pending tombstone 数量、最近一次同步时间、最近一次同步动作。
-- 不展示 conflict，因为没有 conflict。
+- 独立规则争用同一对象时，Sync 的错误详情列出规则名称和远端 ID。
 - Admin API `GET /api/rules/{name}` 返回的 `sync` 字段包含 `status` / `remote_id` / `remote_updated_at` / `last_synced_content_hash` 等；WebUI 直接消费即可。
 
 ## Sync 边界（本方案自身的自我约束）
 
-- 同一台设备的规则文件删除 → tombstone；tombstone 存在期间禁止拉回同 remote_id / 同 name 对象。
+- 同一台设备的规则文件删除 → tombstone；tombstone 存在期间禁止拉回同 remote_id 对象。
 - Group 规则和 My Rules 分别处理：Group 走 group handler + `sync_envs_to_local`，My Rules 走 `SyncManager` 主循环。
 - 若同名冲突（远端已有同名对象），客户端直接报错让用户改名，不做自动合并。
 - Startup 自动登录只提示一次，通过 `startup_login_prompt.prompted_at` 去重。
@@ -238,21 +238,25 @@ remote_updated_at = "2026-03-25T10:00:00Z"
 - 本地 `modified` → 重新 create 到远端。
 - 本地也删了且有 tombstone → 保持删除语义。
 
-### Tombstone 匹配
+### 存量重复绑定的恢复
 
-- 当前按 `remote_id` 或 `rule_name` 任一命中匹配远端对象。
-- 同名拉取阻断：tombstone 中的 `rule_name` 阻止从远端拉回同名规则。
-- 严格收敛为“只按 `remote_id` 精确匹配”以减少误删其他端同名新规则的风险（planned as of 2026-07-02）。
+当错误详情列出共享同一远端 ID 的规则时，该对象的自动同步会暂停，其他独立规则继续处理。可以保留各条规则原有的本地 ID，手动选定哪条继续绑定远端对象。
+
+1. 暂停相关设备的自动同步。从远端读取并备份该 ID 当前的名称和正文，退出本机 Bifrost，将各份 `rules/*.bifrost` 复制到数据目录以外。核对备份中的 `rule_id`、`remote_id` 和各自的正文。此前已被覆盖的版本需要从历史备份取回。
+2. 保留所选规则的绑定。如果要用其本地正文和名称更新远端，在该文件的 `[meta.sync]` 中设置 `status = "modified"`。如果要接受远端正文，将已备份的远端正文填入该文件，并保留绑定，设置 `status = "synced"`。
+3. 对需要独立绑定的规则，将其 `[meta.sync]` 段缩减为原来的 `rule_id` 和 `status = "local_only"` 两项。保留该段以外的元数据和正文。如果错误详情中的另一条规则已经被删除，先备份 `sync-state.json`，仅移除 `deleted_rules` 中对应已删除本地 `rule_id` 且指向该共享远端 ID 的删除记录，以取消对保留对象的删除。
+4. 启动 Bifrost 并手动同步。如果新规则的名称仍被占用，在规则页改用可用名称后重试。核对每个本地 ID 的正文和远端 ID，确认绑定已分开，再恢复自动同步。
 
 ### Tombstone 生命周期管理
 
 - 远端再也找不到匹配对象，且 tombstone ≥ `TOMBSTONE_MIN_AGE_SECS`（120 秒）后清除，避免在同一轮里把刚 commit 的 tombstone 立刻清掉。
-- Tombstone 超过 `TOMBSTONE_MAX_AGE_SECS`（7 天）自动过期清除，避免永久累积。
+- 超过 7 天的无冲突删除记录会过期。共享 ID 的删除记录在归属分开后再处理。
 
 ## 失败处理
 
 - **创建失败**：网络错误保留 `local_only` 下次重试；同名冲突直接报错，不自动合并。
 - **更新失败**：网络错误保留 `modified`，下次继续重试。
+- 已绑定规则的新名称未通过服务端校验时，手动同步返回原账号的错误，保留该规则的远端 ID、正文和 `modified` 状态，供用户修改名称后重试。
 - **删除失败**：保留 tombstone，下次继续删。
 - **远端返回异常数据**：跳过本轮对象，保留本地状态，记录日志。
 
@@ -294,7 +298,6 @@ remote_updated_at = "2026-03-25T10:00:00Z"
 ## 风险与决策
 
 - **同名冲突不做自动合并**：让用户改名是最简单可控的语义；引入自动 rename 会牵扯 UI 提示、rule_id 迁移，得不偿失。
-- **Tombstone 按 `rule_name` 命中的误伤风险**：如果其他端在同名 slot 上新建了完全不同的规则，可能被 tombstone 误删。收敛为“只按 `remote_id`”前，运营侧需要在同名场景下慎重（planned as of 2026-07-02）。
 - **7 天过期是否偏长**：过短会让离线设备恢复后立即拉回已删除对象；7 天在多端离线场景下更稳。
 - **Group 同步的自激环**：`RulesChanged` 事件必须带来源（`LocalApi` / `Filesystem` / `RemoteSync`）；`RemoteSync` 触发的 reload 不能反过来唤醒 Sync，否则会形成写盘 → filesystem watcher → sync 循环。这一约束由 rules-filesystem-hot-reload 模块保障。
 - **不做冲突分支**：本方案的核心决策就是不引入 `conflict` 状态；后续若产品必须支持人工合并，需要重构同步状态机，不建议在当前策略上打补丁。

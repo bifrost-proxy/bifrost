@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeAll, afterAll } from 'vitest';
+import { describe, it, expect, beforeAll, afterAll, vi } from 'vitest';
 import http from 'http';
 import fs from 'fs';
 import path from 'path';
@@ -1228,6 +1228,49 @@ describe('Group Env Management - Permission & Rules', () => {
       const data = res.data.data as { result_list: { status: number }[] };
       expect(data.result_list[0].status).toBe(0);
     });
+  });
+});
+
+describe('Env rename conflicts', () => {
+  const userId = 'env_rename_test';
+  let token: string;
+
+  beforeAll(async () => {
+    token = await registerUser(userId, 'password123');
+  });
+
+  it('returns 409 for an occupied name and leaves both rules intact', async () => {
+    const foo = await server.storage.env.create({ user_id: userId, name: 'foo', rule: '# Foo' });
+    const bar = await server.storage.env.create({ user_id: userId, name: 'bar', rule: '# Bar' });
+    const res = await req('PATCH', `/v4/env/${bar.id}`, { name: 'foo', rule: '# Changed' }, token);
+
+    expect(res.status).toBe(409);
+    expect(res.data.code).not.toBe(0);
+    expect(res.data.message).toContain('foo');
+    expect(await server.storage.env.findById(foo.id)).toEqual(foo);
+    expect(await server.storage.env.findById(bar.id)).toEqual(bar);
+
+    // The SQLite schema distinguishes 'Foo' from 'foo'.
+    const retry = await req('PATCH', `/v4/env/${bar.id}`, { name: 'Foo', rule: '# Changed' }, token);
+    expect(retry.status).toBe(200);
+    expect(retry.data.data).toMatchObject({ id: bar.id, name: 'Foo', rule: '# Changed' });
+  });
+
+  it.each([
+    ['ER_DUP_ENTRY', 409],
+    ['ER_LOCK_DEADLOCK', 500],
+    ['SQLITE_CONSTRAINT_NOTNULL', 500],
+  ] as const)('maps database error %s to HTTP %i', async (code, status) => {
+    const env = await server.storage.env.create({ user_id: userId, name: code });
+    const update = vi.spyOn(server.storage.env, 'update').mockRejectedValueOnce(
+      Object.assign(new Error('database write failed'), { code }),
+    );
+    try {
+      const res = await req('PATCH', `/v4/env/${env.id}`, { name: 'taken' }, token);
+      expect(res.status).toBe(status);
+    } finally {
+      update.mockRestore();
+    }
   });
 });
 

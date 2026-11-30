@@ -178,7 +178,18 @@ async function handleUpdate(ctx: RequestContext, storage: IStorage): Promise<boo
     return true;
   }
 
-  const env = await storage.env.update(id, body);
+  let env;
+  try {
+    env = await storage.env.update(id, body);
+  } catch (error) {
+    // The update preserves the primary key, so only (user_id, name) can conflict.
+    if (typeof error === 'object' && error !== null && 'code' in error &&
+        (error.code === 'SQLITE_CONSTRAINT_UNIQUE' || error.code === 'ER_DUP_ENTRY')) {
+      sendError(ctx.res, 409, `rule name "${body.name ?? existing.name}" already exists`);
+      return true;
+    }
+    throw error;
+  }
   sendJson(ctx.res, 200, { code: 0, message: 'ok', data: env });
   return true;
 }
