@@ -1180,19 +1180,63 @@ mod tests {
             "POST|example.test|8443|/p|?q=1|10.0.0.1|8443|header|cookie|query|${literal}|7|0"
         ));
 
-        for (shortcut, expected) in [
-            ("html", "text/html"),
-            ("jpeg", "image/jpeg"),
-            ("woff2", "font/woff2"),
-            ("gzip", "application/gzip"),
-            ("form", "application/x-www-form-urlencoded"),
-            ("custom/type", "custom/type"),
-        ] {
-            assert_eq!(expand_content_type_shortcut(shortcut), expected);
-        }
         assert_eq!(extract_filename_from_url("/path/"), "download");
         assert_eq!(extract_filename_from_url("/path/no-extension"), "download");
         assert_eq!(encode_content_disposition_filename("a b.txt"), "a%20b.txt");
+    }
+
+    #[test]
+    fn response_type_rules_expand_documented_shortcuts_and_preserve_literal_types() {
+        let ctx = RequestContext::new();
+        for (aliases, expected) in [
+            ("html htm", "text/html"),
+            ("css", "text/css"),
+            ("js javascript mjs", "application/javascript"),
+            ("json", "application/json"),
+            ("xml", "application/xml"),
+            ("txt text", "text/plain"),
+            ("png", "image/png"),
+            ("jpg jpeg", "image/jpeg"),
+            ("gif", "image/gif"),
+            ("svg", "image/svg+xml"),
+            ("webp", "image/webp"),
+            ("ico", "image/x-icon"),
+            ("woff", "font/woff"),
+            ("woff2", "font/woff2"),
+            ("ttf", "font/ttf"),
+            ("eot", "application/vnd.ms-fontobject"),
+            ("pdf", "application/pdf"),
+            ("zip", "application/zip"),
+            ("gz gzip", "application/gzip"),
+            ("mp3", "audio/mpeg"),
+            ("mp4", "video/mp4"),
+            ("webm", "video/webm"),
+            ("wasm", "application/wasm"),
+            ("form", "application/x-www-form-urlencoded"),
+            ("multipart", "multipart/form-data"),
+            ("application/x-custom", "application/x-custom"),
+        ] {
+            for alias in aliases.split_whitespace() {
+                for value in [alias.to_string(), alias.to_ascii_uppercase()] {
+                    let mut parts = create_test_parts();
+                    parts.headers.insert(
+                        hyper::header::CONTENT_TYPE,
+                        HeaderValue::from_static("application/octet-stream"),
+                    );
+                    let rules = ResolvedRules {
+                        res_type: Some(value.clone()),
+                        ..Default::default()
+                    };
+                    apply_res_rules(&mut parts, &rules, false, &ctx, None);
+                    let expected = if alias == "application/x-custom" {
+                        &value
+                    } else {
+                        expected
+                    };
+                    assert_eq!(parts.headers[hyper::header::CONTENT_TYPE], expected);
+                }
+            }
+        }
     }
 
     #[test]

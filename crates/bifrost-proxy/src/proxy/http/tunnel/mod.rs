@@ -10898,6 +10898,108 @@ mod coverage_90_wave {
     }
 
     #[tokio::test]
+    async fn intercepted_binary_response_retries_over_http1_and_surfaces_retry_failure() {
+        use crate::proxy::http::test_upstream::{H2FallbackUpstream, FALLBACK_BODY};
+
+        for fail_fallback in [false, true] {
+            let mut upstream = H2FallbackUpstream::start(fail_fallback).await;
+
+            let request = Request::builder()
+                .uri("/binary?mode=test")
+                .body(Empty::new())
+                .unwrap();
+            let address = upstream.address();
+            let response = run_intercepted_request_config(
+                ResolvedRules::default(),
+                None,
+                request,
+                32,
+                16,
+                false,
+                &address.ip().to_string(),
+                address.port(),
+                false,
+            )
+            .await;
+
+            if fail_fallback {
+                assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+            } else {
+                assert_eq!(response.status(), StatusCode::OK);
+                assert_eq!(response.headers()["x-test-protocol"], "http1");
+                let body = response.into_body().collect().await.unwrap().to_bytes();
+                assert_eq!(body.as_ref(), FALLBACK_BODY);
+            }
+            upstream.assert_retried().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn intercepted_rule_share_requires_local_confirmation_and_preserves_target() {
+        use bifrost_core::rule_share::{
+            append_rule_share_query, content_sha256, decode_rule_share_payload, RuleSharePayload,
+            RULE_SHARE_CONTENT_HASH_ALGORITHM, RULE_SHARE_PROTOCOL_VERSION, RULE_SHARE_QUERY_PARAM,
+        };
+
+        let content = "source.test status://201";
+        let payload = RuleSharePayload {
+            version: RULE_SHARE_PROTOCOL_VERSION,
+            name: "confirm-https-share".into(),
+            content: content.into(),
+            mode: Default::default(),
+            exclusive_scope: Default::default(),
+            content_hash_algorithm: RULE_SHARE_CONTENT_HASH_ALGORITHM.into(),
+            content_hash: content_sha256(content),
+        };
+        let target = "https://source.test/share?filter=a%2Bb&next=%2Fpath";
+        let shared_url = append_rule_share_query(target, &payload).unwrap();
+        let admin_port = 19484;
+        for (url, state, expected_status) in [
+            (
+                shared_url.clone(),
+                Some(Arc::new(AdminState::new(admin_port))),
+                StatusCode::FOUND,
+            ),
+            (shared_url, None, StatusCode::BAD_REQUEST),
+            (
+                format!("https://source.test/share?{RULE_SHARE_QUERY_PARAM}=invalid!"),
+                Some(Arc::new(AdminState::new(admin_port))),
+                StatusCode::BAD_REQUEST,
+            ),
+        ] {
+            let url = url::Url::parse(&url).unwrap();
+            let path = format!("{}?{}", url.path(), url.query().unwrap());
+            let request = Request::builder().uri(path).body(Empty::new()).unwrap();
+            // A matching direct status would return 201 if the confirmation guard fell through.
+            let rules = ResolvedRules {
+                status_code: Some(201),
+                ..Default::default()
+            };
+            let response = run_intercepted_request(rules, state, request, 1024, 64, false).await;
+            assert_eq!(response.status(), expected_status);
+            if expected_status == StatusCode::FOUND {
+                let location =
+                    url::Url::parse(response.headers()[header::LOCATION].to_str().unwrap())
+                        .unwrap();
+                assert_eq!(location.host_str(), Some("127.0.0.1"));
+                assert_eq!(location.port(), Some(admin_port));
+                assert_eq!(location.path(), format!("{ADMIN_PATH_PREFIX}/share/rule"));
+                let query: HashMap<_, _> = location.query_pairs().collect();
+                assert_eq!(query["target"], target);
+                let confirmed = decode_rule_share_payload(&query["payload"]).unwrap();
+                assert_eq!(confirmed.name, payload.name);
+                assert_eq!(confirmed.content, payload.content);
+            } else {
+                assert!(!response.headers().contains_key(header::LOCATION));
+                let body = response.into_body().collect().await.unwrap().to_bytes();
+                assert!(
+                    String::from_utf8_lossy(&body).contains("Unable to apply shared Bifrost rule")
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn connect_breakpoint_rule_enables_nonstandard_scoped_tls_interception() {
         use bifrost_admin::breakpoint::BreakpointSettings;
 

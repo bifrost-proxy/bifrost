@@ -376,6 +376,96 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn loopback_http3_preserves_request_body_and_response_headers() {
+        ensure_crypto_provider();
+
+        let host = "localhost";
+        let ca = Arc::new(bifrost_tls::generate_root_ca().unwrap());
+        let mut roots = RootCertStore::empty();
+        roots.add(ca.certificate_der().unwrap()).unwrap();
+        let server_tls = bifrost_tls::SniResolver::new(ca)
+            .resolve_server_config_with_alpn(host, &[b"h3".to_vec()])
+            .unwrap();
+        let server_config = quinn::crypto::rustls::QuicServerConfig::try_from(server_tls).unwrap();
+        let server = Endpoint::server(
+            quinn::ServerConfig::with_crypto(Arc::new(server_config)),
+            "127.0.0.1:0".parse().unwrap(),
+        )
+        .unwrap();
+        let addr = server.local_addr().unwrap();
+
+        // Trust only the ephemeral local CA for this client. No global trust changes.
+        let mut client_tls = tokio_rustls::rustls::ClientConfig::builder()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        client_tls.alpn_protocols = vec![b"h3".to_vec()];
+        let client_config = quinn::crypto::rustls::QuicClientConfig::try_from(client_tls).unwrap();
+        let mut client = Http3Client::new().unwrap();
+        client
+            .endpoint
+            .set_default_client_config(ClientConfig::new(Arc::new(client_config)));
+
+        let upstream = async {
+            let quic = server.accept().await.unwrap().await.unwrap();
+            let mut h3 =
+                h3::server::Connection::<_, Bytes>::new(h3_quinn::Connection::new(quic.clone()))
+                    .await
+                    .unwrap();
+            let (request, mut stream) = h3
+                .accept()
+                .await
+                .unwrap()
+                .unwrap()
+                .resolve_request()
+                .await
+                .unwrap();
+            assert_eq!(request.method(), hyper::Method::POST);
+            assert_eq!(
+                request.uri().path_and_query().unwrap().as_str(),
+                "/echo?q=1"
+            );
+            assert_eq!(request.headers()["content-type"], "text/plain");
+            let mut received = Vec::new();
+            while let Some(mut chunk) = stream.recv_data().await.unwrap() {
+                let len = chunk.remaining();
+                received.extend_from_slice(&chunk.copy_to_bytes(len));
+            }
+            assert_eq!(received, b"hello HTTP/3");
+            stream
+                .send_response(
+                    Response::builder()
+                        .status(201)
+                        .header("x-test-upstream", "h3")
+                        .body(())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            for chunk in [Bytes::from_static(b"first "), Bytes::from_static(b"second")] {
+                stream.send_data(chunk).await.unwrap();
+            }
+            stream.finish().await.unwrap();
+            quic.closed().await;
+        };
+
+        let request = Request::builder()
+            .uri(format!("https://localhost:{}/echo?q=1", addr.port()))
+            .method(hyper::Method::POST)
+            .header("content-type", "text/plain")
+            .body(Bytes::from_static(b"hello HTTP/3"))
+            .unwrap();
+        let (response, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(client.request_to_addr(host, addr, request), upstream)
+        })
+        .await
+        .expect("HTTP/3 fixture round trip timed out");
+        let response = response.unwrap();
+        assert_eq!(response.status(), 201);
+        assert_eq!(response.headers()["x-test-upstream"], "h3");
+        assert_eq!(response.into_body(), Bytes::from_static(b"first second"));
+    }
+
+    #[tokio::test]
     #[ignore]
     async fn test_http3_client_xiaohongshu() {
         let client = Http3Client::new().unwrap();

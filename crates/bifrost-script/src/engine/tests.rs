@@ -2013,3 +2013,110 @@ async fn test_execute_response_script_runtime_error() {
     assert!(!result.success);
     assert!(result.error.unwrap().to_lowercase().contains("rboom"));
 }
+
+#[tokio::test]
+async fn response_preview_reports_no_changes_or_a_script_error() {
+    let dir = TempDir::new().unwrap();
+    let engine = mk_engine(dir.path());
+    let ctx = mk_ctx("preview", ScriptType::Response);
+    let response = ResponseData::default();
+
+    let unchanged = engine
+        .test_script(
+            ScriptType::Response,
+            "console.info('unchanged');",
+            None,
+            Some(&response),
+            &ctx,
+        )
+        .await;
+    assert!(unchanged.success, "{:?}", unchanged.error);
+    assert!(unchanged.response_modifications.is_none());
+    assert_eq!(unchanged.logs[0].message, "unchanged");
+
+    let failed = engine
+        .test_script(
+            ScriptType::Response,
+            "response.status = 201; throw new Error('preview rejected');",
+            None,
+            Some(&response),
+            &ctx,
+        )
+        .await;
+    assert!(!failed.success);
+    assert!(failed.error.unwrap().contains("preview rejected"));
+    assert!(failed.response_modifications.is_none());
+}
+
+#[tokio::test]
+async fn response_script_timeout_does_not_apply_partial_changes() {
+    let dir = TempDir::new().unwrap();
+    let engine = ScriptEngine::new(ScriptEngineConfig {
+        scripts_dir: dir.path().to_path_buf(),
+        timeout_ms: 100,
+        ..Default::default()
+    });
+    engine
+        .save_script(
+            ScriptType::Response,
+            "timeout",
+            "response.status = 201; while (true) {}",
+        )
+        .await
+        .unwrap();
+    let mut response = stream_test_response();
+    let ctx = mk_ctx("timeout", ScriptType::Response);
+    let result = engine
+        .execute_response_script("timeout", &mut response, &ctx)
+        .await;
+
+    assert!(!result.success);
+    assert!(result.error.unwrap().contains("timeout"));
+    assert_eq!(response.status, 200);
+}
+
+#[tokio::test]
+async fn loading_an_oversized_script_from_disk_returns_a_size_error() {
+    let dir = TempDir::new().unwrap();
+    let engine = mk_engine(dir.path());
+    engine.init().await.unwrap();
+    let path = engine.get_script_path(ScriptType::Decode, "large");
+    let file = std::fs::File::create(path).unwrap();
+    file.set_len(MAX_SCRIPT_FILE_BYTES + 1).unwrap();
+    let error = engine
+        .load_script(ScriptType::Decode, "large")
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("script file"), "{error}");
+    assert!(error.to_string().contains("too large"), "{error}");
+}
+
+#[test]
+fn parser_references_keep_user_parameters_but_not_checksum_metadata() {
+    let fragment = "https://example.test/parser.js?mode=inspect#source=local&checksum=ABC123";
+    assert_eq!(
+        ScriptEngine::expected_sha_from_remote_ref(fragment).as_deref(),
+        Some("abc123")
+    );
+    let query = "https://example.test/parser.js?mode=inspect&sha256=ABC123#checksum=ignored";
+    assert_eq!(
+        ScriptEngine::expected_sha_from_remote_ref(query).as_deref(),
+        Some("abc123")
+    );
+    assert_eq!(
+        ScriptEngine::remote_download_url(query),
+        "https://example.test/parser.js?mode=inspect"
+    );
+    assert_eq!(
+        ScriptEngine::expected_sha_from_remote_ref("https://example.test/parser.js#source=local"),
+        None
+    );
+    assert_eq!(
+        ScriptEngine::local_parser_script_name("parser#local"),
+        "parser"
+    );
+    assert_eq!(
+        ScriptEngine::local_parser_script_name("parser?mode=inspect#local"),
+        "parser"
+    );
+}
