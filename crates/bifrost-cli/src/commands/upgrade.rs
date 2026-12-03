@@ -3,6 +3,7 @@ use behavior::*;
 mod desktop_companion;
 mod external_worker;
 mod install_method;
+mod integrity;
 mod local_assets;
 mod tuning;
 #[cfg(any(target_os = "macos", target_os = "windows"))]
@@ -13,6 +14,7 @@ pub(crate) use desktop_companion::{
     shutdown_running_desktop_for_app_upgrade,
 };
 use install_method::*;
+use integrity::{load_release_checksums, verify_release_archive_checksum, ReleaseChecksums};
 use local_assets::*;
 use tuning::DownloadTuning;
 #[cfg(test)]
@@ -927,32 +929,46 @@ fn unique_pending_binary_path(target_path: &Path) -> PathBuf {
 mod download;
 pub(crate) use download::download_progress_line;
 use download::*;
+
+enum CliUpgradeAssets {
+    LocalArchive(PathBuf, &'static str),
+    VerifiedRelease(ReleaseChecksums),
+}
+
 fn download_and_install(
     target: &str,
     version: &str,
     target_path: &Path,
     temp_dir: &tempfile::TempDir,
+    assets: &CliUpgradeAssets,
 ) -> Result<UpgradeInstallOutcome, BifrostError> {
     let tuning = DownloadTuning::from_env();
     let release_tag = make_release_tag(version);
     let mut last_error = None;
+    let mut last_checksum_error = None;
     let mut selected_archive_path = None;
     let mut selected_archive_ext = None;
 
-    if let Some((archive_path, archive_ext)) = test_upgrade_archive_override()? {
+    if let CliUpgradeAssets::LocalArchive(archive_path, archive_ext) = assets {
         println!(
             "{} {}",
             "Using local test archive:".bright_cyan(),
             archive_path.display()
         );
-        validate_downloaded_archive(&archive_path, archive_ext)?;
-        selected_archive_path = Some(archive_path);
-        selected_archive_ext = Some(archive_ext);
+        validate_downloaded_archive(archive_path, archive_ext)?;
+        selected_archive_path = Some(archive_path.clone());
+        selected_archive_ext = Some(*archive_ext);
     }
 
-    if selected_archive_path.is_none() {
+    if let CliUpgradeAssets::VerifiedRelease(checksums) = assets {
         for archive_ext in release_archive_ext_candidates() {
             let archive_name = format!("bifrost-v{}-{}.{}", version, target, archive_ext);
+            let Some(expected_sha256) = checksums.get(&archive_name) else {
+                last_error = Some(BifrostError::NotFound(format!(
+                    "No exact SHA-256 entry for {archive_name} in the official release checksums"
+                )));
+                continue;
+            };
             let archive_github_path = format!(
                 "bifrost-proxy/bifrost/releases/download/{}/{}",
                 release_tag, archive_name
@@ -984,6 +1000,16 @@ fn download_and_install(
 
                 match download_file_with_progress(&download_url, &archive_path, tuning) {
                     Ok(()) => {
+                        if let Err(error) = verify_release_archive_checksum(
+                            &archive_path,
+                            &archive_name,
+                            expected_sha256,
+                        ) {
+                            let _ = fs::remove_file(&archive_path);
+                            println!("{} {}", "Integrity check failed:".bright_yellow(), error);
+                            last_checksum_error = Some(error);
+                            continue;
+                        }
                         if let Err(error) = validate_downloaded_archive(&archive_path, archive_ext)
                         {
                             let _ = fs::remove_file(&archive_path);
@@ -1033,7 +1059,7 @@ fn download_and_install(
     }
 
     let archive_path = selected_archive_path.ok_or_else(|| {
-        last_error.unwrap_or_else(|| {
+        last_checksum_error.or(last_error).unwrap_or_else(|| {
             BifrostError::Network("Failed to download release archive".to_string())
         })
     })?;
@@ -1123,11 +1149,28 @@ fn upgrade_manual(
         BifrostError::Config("Unsupported platform for automatic upgrade".to_string())
     })?;
 
+    let assets = match test_upgrade_archive_override()? {
+        Some((archive, extension)) => CliUpgradeAssets::LocalArchive(archive, extension),
+        None => {
+            println!("{}", "Fetching official release checksums...".bright_cyan());
+            let checksums = load_release_checksums(version, DownloadTuning::from_env())?;
+            CliUpgradeAssets::VerifiedRelease(checksums)
+        }
+    };
+    upgrade_manual_with_assets(target, target_path, version, &assets)
+}
+
+fn upgrade_manual_with_assets(
+    target: &str,
+    target_path: &Path,
+    version: &str,
+    assets: &CliUpgradeAssets,
+) -> Result<UpgradeInstallOutcome, BifrostError> {
     let temp_dir = tempfile::tempdir().map_err(|e| BifrostError::Io(std::io::Error::other(e)))?;
 
     let mut effective_target = target.to_string();
 
-    let install_result = download_and_install(target, version, target_path, &temp_dir);
+    let install_result = download_and_install(target, version, target_path, &temp_dir, assets);
 
     let needs_musl_fallback = match &install_result {
         Ok(UpgradeInstallOutcome::Installed) => !verify_binary(target_path),
@@ -1153,10 +1196,12 @@ fn upgrade_manual(
             );
 
             let fallback_result =
-                match download_and_install(&musl_target, version, target_path, &temp_dir) {
+                match download_and_install(&musl_target, version, target_path, &temp_dir, assets) {
                     Ok(outcome) => outcome,
                     Err(error) => {
-                        restore_binary_backup_best_effort(target_path);
+                        if install_result.is_ok() || !target_path.exists() {
+                            restore_binary_backup_best_effort(target_path);
+                        }
                         return Err(error);
                     }
                 };
@@ -1174,7 +1219,11 @@ fn upgrade_manual(
             println!("{}", "✓ musl fallback succeeded".bright_green());
             fallback_result
         } else if let Err(e) = install_result {
-            restore_binary_backup_best_effort(target_path);
+            // A download or integrity failure does not replace the installed
+            // binary. Do not consume a stale backup in that case.
+            if !target_path.exists() {
+                restore_binary_backup_best_effort(target_path);
+            }
             return Err(e);
         } else {
             restore_binary_backup_best_effort(target_path);
