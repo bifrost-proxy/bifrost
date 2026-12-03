@@ -80,6 +80,23 @@ fn normalize_registration_session_token(token: Option<String>) -> Option<String>
         .filter(|value| !value.is_empty())
 }
 
+fn log_call_open_execution(call_id: &str, grant_id: &str, command: &RemoteCommand) {
+    // Keep decrypted command content out of process logs, including any
+    // caller-supplied command title or arguments used by the call history UI.
+    info!(
+        call_id = %call_id,
+        grant_id = %grant_id,
+        command_kind = command.kind.as_str(),
+        args_json_bytes = command.args_json.as_deref().map_or(0, str::len),
+        has_query = command.query.is_some(),
+        "executing remote command via call_open"
+    );
+}
+
+#[cfg(test)]
+#[path = "worker/logging_tests.rs"]
+mod logging_tests;
+
 struct TimestampedPairing {
     request: PairingRequest,
     received_at: u64,
@@ -2938,7 +2955,7 @@ impl RemoteInvokeWorker {
                 warn!(
                     call_id = %call_id,
                     grant_id = %grant_id,
-                    error = %error,
+                    command_kind = command_kind.as_str(),
                     "failed to decrypt call_open command payload"
                 );
                 self.send_call_exit(&call_id, -2, Some(error.to_string()), None, None, 0)
@@ -2986,7 +3003,7 @@ impl RemoteInvokeWorker {
             warn!(
                 call_id = %call_id,
                 grant_id = %grant_id,
-                %reason,
+                command_kind = command_kind.as_str(),
                 "SECURITY: shell command rejected by grant policy binding"
             );
             self.send_call_exit(&call_id, -2, Some(reason), None, None, 0)
@@ -3005,14 +3022,7 @@ impl RemoteInvokeWorker {
                 .unwrap_or_default()
         };
 
-        info!(
-            call_id = %call_id,
-            grant_id = %grant_id,
-            command = %command.summary_label(),
-            args_json = ?command.args_json,
-            query = ?command.query,
-            "executing remote command via call_open"
-        );
+        log_call_open_execution(&call_id, &grant_id, &command);
 
         // P0-2: enforce `max_active_calls`. Each in-flight call spawns a task
         // that holds a 64 MiB session ring plus per-stream buffers and a child
@@ -3407,7 +3417,12 @@ impl RemoteInvokeWorker {
                         active_calls.write().remove(&cid);
                         return;
                     }
-                    error!(error = %e, call_id = %cid, "remote command execution failed");
+                    error!(
+                        call_id = %cid,
+                        command_kind = command_kind_for_stream.as_str(),
+                        duration_ms,
+                        "remote command execution failed"
+                    );
                     // PR#8-followup: the success branch already finalizes the
                     // session ring on Done; the error branch previously skipped
                     // finalize, leaking the 128 MiB ring forever. Close it now

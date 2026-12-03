@@ -343,7 +343,7 @@ impl RemoteInvokeExecutor {
                     if !is_allowed_command(&command_label) {
                         let stderr = format!("command '{}' is not allowed", command_label);
                         warn!(
-                            command = %command_label,
+                            command_kind = command.kind.as_str(),
                             "remote invoke rejected: command not in whitelist"
                         );
                         Err(BifrostError::Config(stderr))
@@ -385,7 +385,7 @@ impl RemoteInvokeExecutor {
             Ok(body) => {
                 let stdout_digest = (!body.is_empty()).then(|| sha1_hex(&body));
                 debug!(
-                    command = %command.summary_label(),
+                    command_kind = command.kind.as_str(),
                     duration_ms,
                     body_len = body.len(),
                     "remote invoke completed"
@@ -403,9 +403,9 @@ impl RemoteInvokeExecutor {
             Err(e) => {
                 let stderr = e.to_string();
                 warn!(
-                    command = %command.summary_label(),
+                    command_kind = command.kind.as_str(),
                     duration_ms,
-                    error = %stderr,
+                    error_bytes = stderr.len(),
                     "remote invoke failed"
                 );
                 Ok(RemoteInvokeResponse {
