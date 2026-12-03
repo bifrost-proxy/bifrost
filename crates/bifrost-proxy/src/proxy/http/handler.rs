@@ -30,7 +30,7 @@ use url::Url;
 
 use crate::dns::DnsResolver;
 #[cfg(feature = "http3")]
-use crate::http3::Http3Client;
+use crate::http3::{response_size_error_response, Http3Client};
 use crate::protocol::ProtocolDetector;
 
 use super::tunnel::{
@@ -3073,6 +3073,10 @@ pub async fn handle_http_request(
                         Some((resp, start.elapsed().as_millis() as u64))
                     }
                     Err(err) => {
+                        if let Some(response) = response_size_error_response(&err) {
+                            warn!("[{}] {}", ctx.id_str(), err);
+                            return Ok(response);
+                        }
                         warn!(
                             "[{}] Upstream HTTP/3 attempt failed for {}:{}: {}, falling back to HTTP/1.1/2",
                             ctx.id_str(),

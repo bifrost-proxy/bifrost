@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 
 use crate::ensure_crypto_provider;
 #[cfg(feature = "http3")]
-use crate::http3::Http3Client;
+use crate::http3::{response_size_error_response, Http3Client};
 use crate::protocol::{HttpResponse, ProtocolDetector, TransportProtocol};
 use bifrost_admin::{
     AdminRouter, AdminState, ConnectionInfo, RequestTiming, SharedPushManager, TrafficRecord,
@@ -3482,6 +3482,10 @@ async fn handle_intercepted_request_with_protocol(
                         Some((resp, start.elapsed().as_millis() as u64))
                     }
                     Err(err) => {
+                        if let Some(response) = response_size_error_response(&err) {
+                            warn!("[{}] {}", req_id, err);
+                            return Ok(response);
+                        }
                         warn!(
                             "[{}] Upstream HTTP/3 attempt failed for {}:{}: {}, falling back to HTTP/1.1/2",
                             req_id,

@@ -1,9 +1,11 @@
+use std::io;
 use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
 use std::sync::Arc;
 use std::time::Duration;
 
 use crate::dns::DnsResolver;
 use crate::ensure_crypto_provider;
+use crate::server::{full_body, BoxBody};
 use bifrost_core::{BifrostError, Result};
 use bytes::{Buf, Bytes};
 use h3::client::SendRequest;
@@ -14,10 +16,51 @@ use tokio_rustls::rustls::client::danger::{
 };
 use tokio_rustls::rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use tokio_rustls::rustls::{DigitallySignedStruct, RootCertStore, SignatureScheme};
-use tracing::{debug, info, warn};
+use tracing::{debug, info};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_RESPONSE_SIZE: usize = 100 * 1024 * 1024;
+
+#[derive(Debug, thiserror::Error)]
+#[error("Upstream HTTP/3 response body exceeds the {limit}-byte limit")]
+struct ResponseBodyTooLarge {
+    limit: usize,
+}
+
+fn append_response_data(body: &mut Vec<u8>, mut data: impl Buf, limit: usize) -> Result<()> {
+    let required = body
+        .len()
+        .checked_add(data.remaining())
+        .filter(|&size| size <= limit)
+        .ok_or_else(|| io::Error::other(ResponseBodyTooLarge { limit }))?;
+
+    // Preserve amortized growth without requesting more than the body budget.
+    if required > body.capacity() {
+        let capacity = required.max(body.capacity().saturating_mul(2)).min(limit);
+        body.reserve_exact(capacity - body.len());
+    }
+
+    while data.has_remaining() {
+        let chunk = data.chunk();
+        body.extend_from_slice(chunk);
+        data.advance(chunk.len());
+    }
+    Ok(())
+}
+
+pub(crate) fn response_size_error_response(err: &BifrostError) -> Option<Response<BoxBody>> {
+    let BifrostError::Io(err) = err else {
+        return None;
+    };
+    let limit_error = err.get_ref()?.downcast_ref::<ResponseBodyTooLarge>()?;
+    let mut response = Response::new(full_body(limit_error.to_string()));
+    *response.status_mut() = hyper::StatusCode::BAD_GATEWAY;
+    response.headers_mut().insert(
+        "x-bifrost-error",
+        hyper::header::HeaderValue::from_static("UPSTREAM_HTTP3_RESPONSE_TOO_LARGE"),
+    );
+    Some(response)
+}
 
 pub struct Http3Client {
     endpoint: Endpoint,
@@ -204,23 +247,14 @@ impl Http3Client {
         );
 
         let mut body_data = Vec::new();
-        while let Some(mut data) = stream
+        while let Some(data) = stream
             .recv_data()
             .await
             .map_err(|e| BifrostError::Network(format!("Failed to receive H3 body: {}", e)))?
         {
-            while data.has_remaining() {
-                let chunk = data.chunk();
-                body_data.extend_from_slice(chunk);
-                data.advance(chunk.len());
-
-                if body_data.len() > MAX_RESPONSE_SIZE {
-                    warn!(
-                        "[HTTP/3 Client] Response body too large, truncating at {} bytes",
-                        MAX_RESPONSE_SIZE
-                    );
-                    break;
-                }
+            if let Err(err) = append_response_data(&mut body_data, data, MAX_RESPONSE_SIZE) {
+                stream.stop_sending(h3::error::Code::H3_REQUEST_CANCELLED);
+                return Err(err);
             }
         }
 
@@ -373,6 +407,43 @@ mod tests {
             .await
             .is_err());
         assert!(!Http3Client::check_h3_support("127.0.0.1", 9).await.unwrap());
+    }
+
+    #[test]
+    fn response_body_budget_accepts_exact_limit_and_rejects_next_chunk() {
+        let mut body = Vec::new();
+        let limit = 6;
+        append_response_data(&mut body, &b"abc"[..], limit).unwrap();
+        append_response_data(&mut body, (&b"d"[..]).chain(&b"ef"[..]), limit).unwrap();
+        assert_eq!(body, b"abcdef");
+        assert_eq!(body.capacity(), limit);
+
+        append_response_data(&mut body, &b""[..], limit).unwrap();
+        assert!(append_response_data(&mut body, &b"g"[..], limit).is_err());
+        assert_eq!(body, b"abcdef");
+    }
+
+    #[tokio::test]
+    async fn response_body_budget_error_maps_to_bad_gateway() {
+        use http_body_util::BodyExt;
+
+        let mut body = b"abc".to_vec();
+        let err = append_response_data(&mut body, (&b"de"[..]).chain(&b"fg"[..]), 6).unwrap_err();
+        assert_eq!(body, b"abc");
+
+        let response = response_size_error_response(&err).unwrap();
+        assert_eq!(response.status(), hyper::StatusCode::BAD_GATEWAY);
+        assert_eq!(
+            response.headers()["x-bifrost-error"],
+            "UPSTREAM_HTTP3_RESPONSE_TOO_LARGE"
+        );
+        assert_eq!(
+            response.into_body().collect().await.unwrap().to_bytes(),
+            Bytes::from_static(b"Upstream HTTP/3 response body exceeds the 6-byte limit")
+        );
+
+        assert!(response_size_error_response(&BifrostError::Network("connect".into())).is_none());
+        assert!(response_size_error_response(&io::Error::other("unrelated").into()).is_none());
     }
 
     #[tokio::test]
