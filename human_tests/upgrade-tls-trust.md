@@ -2,56 +2,53 @@
 
 ## 功能模块说明
 
-验证 `bifrost version-check` / `bifrost upgrade` / `bifrost install-skill` / Sync / AI provider / ASR 资源下载 / 脚本 fetch / 规则远程 URL 等外部 HTTPS 请求，能兼容系统 CA、私有 CA bundle、常见沙箱 CA 环境变量，并在受控环境中提供 unsafe SSL 最终兜底。
+验证外部 HTTPS 请求使用对应的信任配置，以及 `bifrost upgrade` 的手动/脚本安装模式会在替换前校验发布归档。归档传输和升级授权是两个边界：镜像连接可使用受控的 CA 设置；正式升级的 SHA-256 清单只能从官方 GitHub 发布通过严格 HTTPS 取得，不使用镜像、私有 CA 或 unsafe SSL 设置。
 
 ## 前置条件
 
 - 在仓库根目录执行。
-- 本机安装 `openssl`、`python3`、`tar`、`rustc`。
-- 使用临时数据目录与临时复制的 Bifrost binary，不修改当前真实安装路径。
-- 如果 `target/release/bifrost` 不存在，测试脚本会先构建 release binary。
+- 在隔离的 Unix 测试环境安装 `openssl`、`python3`、`tar`、`curl` 和 Cargo/Rust，允许绑定临时环回端口。
+- TC-UTT-01–03 只测试下载与摘要校验组件，不安装程序。
+- TC-UTT-09–11 使用编译时仅存在于 Rust 测试二进制的清单输入和环回下载源，执行与正式二进制同一套 CLI 参数解析、`upgrade` 命令分发与安装逻辑。只使用临时数据目录、旧 CLI 测试替身和自己生成的正常归档，不下载或安装线上构件，不修改任何真实安装路径或证书信任设置。
 
 ## 测试用例列表
 
-### TC-UTT-01：私有 CA mirror 未配置时 upgrade 失败
+### TC-UTT-01：归档下载组件默认不信任私有 CA 镜像
 
 操作步骤：
 
 1. 执行 `bash e2e-tests/tests/test_upgrade_tls_trust_e2e.sh`。
-2. 脚本生成私有 CA、HTTPS mirror 和临时 Bifrost binary。
-3. 观察第一段未设置额外 CA 的 `bifrost upgrade` 输出。
+2. 脚本生成私有 CA、环回 HTTPS 镜像、只含文本的归档，以及单独存放的测试摘要清单。
+3. 查看 `mirrored_release_archive_transport_with_independent_trust_fixture` 的第一项断言。
 
 预期结果：
 
-- 第一段 upgrade 非 0 退出。
-- 输出包含 `certificate`、`tls`、`ssl`、`UnknownIssuer` 或 `invalid peer` 之一。
-- 未替换真实安装路径，只影响临时复制的 binary。
+- 未配置该 CA 时，归档下载组件返回证书验证错误；断言通过时小测试整体 0 退出。
+- 没有调用 CLI `upgrade`，没有替换任何二进制。
 
-### TC-UTT-02：`BIFROST_GITHUB_CA_BUNDLE` 允许 upgrade 下载私有 CA mirror
+### TC-UTT-02：显式 `BIFROST_GITHUB_CA_BUNDLE` 仅允许归档传输
 
 操作步骤：
 
 1. 继续执行 `bash e2e-tests/tests/test_upgrade_tls_trust_e2e.sh`。
-2. 观察设置 `BIFROST_GITHUB_CA_BUNDLE=<ca.pem>` 的 upgrade 阶段。
+2. 查看设置测试 CA 后的归档下载、独立摘要比对及压缩包读取断言。
 
 预期结果：
 
-- upgrade 0 退出。
-- 输出包含 `Upgrade completed successfully`。
-- 证明 GitHub/version-check/upgrade 链路能读取显式私有 CA bundle。
+- 下载成功，下载内容必须匹配单独提供的 SHA-256，归档可读。
+- 这不是 `Upgrade completed successfully`，不证明正式官方清单客户端接受私有 CA。
 
-### TC-UTT-03：`BIFROST_UPGRADE_UNSAFE_SSL=1` 可作为最终兜底
+### TC-UTT-03：`BIFROST_UPGRADE_UNSAFE_SSL=1` 只影响受控归档传输
 
 操作步骤：
 
 1. 继续执行 `bash e2e-tests/tests/test_upgrade_tls_trust_e2e.sh`。
-2. 观察设置 `BIFROST_UPGRADE_UNSAFE_SSL=1` 的 upgrade 阶段。
+2. 查看仅在测试进程中设置 `BIFROST_UPGRADE_UNSAFE_SSL=1` 后的下载和摘要比对断言。
 
 预期结果：
 
-- upgrade 0 退出。
-- 输出包含 `Upgrade completed successfully`。
-- 该 unsafe 开关只作用 GitHub/upgrade HTTP client，不要求设置 `BIFROST_REMOTE_UNSAFE_SSL`。
+- 归档可下载且仍必须匹配与 TC-UTT-02 相同的独立摘要。
+- 不需要 `BIFROST_REMOTE_UNSAFE_SSL`；不会因此跳过归档完整性检查，正式官方清单客户端也不接受该开关。
 
 ### TC-UTT-04：使用说明包含 scoped/global CA 与 unsafe 排障入口
 
@@ -142,15 +139,50 @@
 - 不出现 `curl_ca_args[@]: unbound variable`、`wget_ca_args[@]: unbound variable` 或 `aria2_ca_args[@]: unbound variable`。
 - 证明 GitHub mirror probe、latest redirect、API 和下载工具参数桥接在无自定义 CA 时仍兼容 macOS bash 3.2 / `set -u`。
 
+### TC-UTT-09：清单不可得时升级命令停止，不访问归档源
+
+操作步骤：运行：
+
+```bash
+cargo test --locked -p bifrost-cli --bin bifrost cli_upgrade_checksum_acceptance::missing_manifest -- --nocapture
+```
+
+预期结果：测试子进程调用同一个 CLI `upgrade -y` 命令入口。独立清单读取失败时，命令非 0 退出，提示无法取得校验清单；环回下载端没有收到请求，临时已安装 CLI 的原始内容和备份状态不变。测试不尝试替代正式 GitHub 的信任锚。
+
+### TC-UTT-10：摘要匹配时升级命令替换临时已安装 CLI
+
+操作步骤：运行：
+
+```bash
+cargo test --locked -p bifrost-cli --bin bifrost cli_upgrade_checksum_acceptance::matching_archive -- --nocapture
+```
+
+预期结果：独立测试清单给出精确版本、目标平台和归档名的 SHA-256。当环回源返回匹配的正常归档时，`upgrade -y` 子进程 0 退出，输出 `Upgrade completed successfully`。临时目标字节等于归档内生成的 CLI 测试替身，`--version` 返回目标版本，安装成功后无遗留备份。
+
+### TC-UTT-11：摘要不匹配时升级命令保留临时已安装 CLI
+
+操作步骤：运行：
+
+```bash
+cargo test --locked -p bifrost-cli --bin bifrost cli_upgrade_checksum_acceptance::nonmatching_archive -- --nocapture
+```
+
+预期结果：唯一归档源返回另一份正常的本地测试归档，不符合独立清单的预期摘要。`upgrade -y` 子进程非 0 退出，报告 `SHA-256 mismatch`，未进入解包或成功安装；临时已安装 CLI 内容及 `--version` 保持原样，没有产生备份。
+
 ## 清理步骤
 
 - `test_upgrade_tls_trust_e2e.sh` 通过 `trap` 自动停止本地 HTTPS mirror 并删除临时目录。
+- TC-UTT-09–11 的测试进程使用临时目录和环回监听，退出后自动清理。
 - 无需清理系统代理或真实 Bifrost 数据目录。
 
 ## 执行记录
 
+2026-07 的记录对应旧版脚本；当前 TC-UTT-01–03 不执行 CLI 安装，由 TC-UTT-09–11 单独验证命令行为。
+
 | 日期 | 用例 | 结果 | 证据 |
 | --- | --- | --- | --- |
+| 2026-12-04 | TC-UTT-01 / TC-UTT-02 / TC-UTT-03 | 通过 | 云端 Linux 使用 `test_upgrade_tls_trust_e2e.sh` 的环回夹具和已编译的 Rust CLI 测试二进制，独立私有 CA 传输测试 1/1 通过；默认拒绝证书，显式测试 CA 或 transport-only unsafe 配置下可下载且均通过独立摘要校验；未安装归档内容。 |
+| 2026-12-04 | TC-UTT-09 / TC-UTT-10 / TC-UTT-11 | 通过 | 云端 Linux、Rust 1.95，执行三个 CLI 命令场景，3/3 通过：无清单不访问归档源；匹配归档替换临时 CLI 并核对版本；另一正常归档摘要不匹配，禁止解包且原 CLI 的内容与版本均不变。正式 GitHub 清单网络请求未参与。 |
 | 2026-07-18 | TC-UTT-01 / TC-UTT-02 / TC-UTT-03 | 通过 | 执行 `BIFROST_BIN=target/release/bifrost bash e2e-tests/tests/test_upgrade_tls_trust_e2e.sh`。私有 CA mirror 在随机端口 `50699` 启动；归档内 CLI 的 `--version` 精确报告目标 `99.99.99-test`。无 CA 路径因证书信任失败，`BIFROST_GITHUB_CA_BUNDLE` 与 `BIFROST_UPGRADE_UNSAFE_SSL=1` 均下载 tar.gz、完成安装并通过目标版本强校验；最终 `Passed: 3`、`Failed: 0`。 |
 | 2026-07-02 | TC-UTT-01 / TC-UTT-02 / TC-UTT-03 | 通过 | 执行 `bash e2e-tests/tests/test_upgrade_tls_trust_e2e.sh`。脚本构建当前 release binary，生成私有 CA HTTPS mirror `https://127.0.0.1:64244`，未配置 CA 的 upgrade 下载因证书信任失败；设置 `BIFROST_GITHUB_CA_BUNDLE=<ca.pem>` 后 upgrade 成功；设置 `BIFROST_UPGRADE_UNSAFE_SSL=1` 后 upgrade 成功。最终输出 `Passed: 3`、`Failed: 0`。 |
 | 2026-07-02 | TC-UTT-04 | 通过 | 执行 `rg -n "BIFROST_GITHUB_CA_BUNDLE\|BIFROST_UPGRADE_CA_BUNDLE\|BIFROST_CA_BUNDLE\|BIFROST_UNSAFE_SSL\|BIFROST_REMOTE_UNSAFE_SSL" README.md SKILL.md skill_remote.md design/upgrade-tls-trust.md`，README、SKILL、skill_remote 与 design 文档均包含 scoped/global CA 与 unsafe 说明。 |

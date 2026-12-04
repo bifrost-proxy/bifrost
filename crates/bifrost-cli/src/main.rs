@@ -203,6 +203,10 @@ fn main() {
 }
 
 fn run_cli_main() {
+    run_cli_main_with_parser(Cli::parse);
+}
+
+fn run_cli_main_with_parser(parse_cli: impl FnOnce() -> Cli) {
     #[cfg(target_os = "macos")]
     if bifrost_core::system_proxy::run_macos_proxy_restore_helper() {
         return;
@@ -216,7 +220,7 @@ fn run_cli_main() {
     install_panic_hook();
     init_crypto_provider();
 
-    let cli = Cli::parse();
+    let cli = parse_cli();
 
     // Offline verification must not initialize logs/storage or run update checks.
     if let Some(Commands::Rule {
@@ -867,6 +871,9 @@ fn run_cli_main() {
         std::process::exit(1);
     }
 }
+
+#[cfg(test)]
+mod cli_upgrade_checksum_acceptance;
 
 #[cfg(test)]
 mod tests {

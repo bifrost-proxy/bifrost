@@ -8,6 +8,11 @@ pub(super) fn upgrade_manual(
         BifrostError::Config("Unsupported platform for automatic upgrade".to_string())
     })?;
 
+    #[cfg(test)]
+    if let Some(fixture) = super::acceptance_fixture::take() {
+        return fixture.upgrade(target, target_path, version);
+    }
+
     let assets = resolve_upgrade_assets(
         version,
         test_upgrade_archive_override()?,

@@ -1437,4 +1437,7 @@ pub(crate) use restart::handle_windows_upgrade_handoff;
 use restart::*;
 
 #[cfg(test)]
+pub mod acceptance_fixture;
+
+#[cfg(test)]
 mod tests;

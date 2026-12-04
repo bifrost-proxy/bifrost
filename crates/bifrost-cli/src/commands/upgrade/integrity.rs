@@ -148,6 +148,16 @@ fn read_release_checksums(reader: impl Read) -> Result<ReleaseChecksums, Bifrost
     Ok(checksums)
 }
 
+#[cfg(test)]
+pub(super) fn read_acceptance_checksums(path: &Path) -> Result<ReleaseChecksums, BifrostError> {
+    let file = File::open(path).map_err(|error| {
+        BifrostError::Network(format!(
+            "Could not fetch release checksums (test fixture): {error}"
+        ))
+    })?;
+    read_release_checksums(file)
+}
+
 pub(super) fn verify_release_archive_checksum(
     path: &Path,
     filename: &str,
