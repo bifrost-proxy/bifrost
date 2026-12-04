@@ -49,9 +49,19 @@ pub(super) fn load_release_checksums(
     tuning: DownloadTuning,
 ) -> Result<ReleaseChecksums, BifrostError> {
     let url = official_manifest_url(version)?;
+    let response = official_manifest_client(tuning)?
+        .get(url)
+        .send()
+        .map_err(official_manifest_error)?;
+    checksums_from_response(response.status(), response)
+}
+
+fn official_manifest_client(
+    tuning: DownloadTuning,
+) -> Result<reqwest::blocking::Client, BifrostError> {
     // The configured download mirror and opt-in TLS overrides are transport
     // settings. Neither may influence the authorization to install an archive.
-    let client = bifrost_core::direct_blocking_reqwest_client_builder()
+    bifrost_core::direct_blocking_reqwest_client_builder()
         .https_only(true)
         .tls_built_in_root_certs(true)
         .tls_built_in_webpki_certs(true)
@@ -59,27 +69,30 @@ pub(super) fn load_release_checksums(
         .connect_timeout(Duration::from_secs(tuning.connect_timeout_secs))
         .timeout(Duration::from_secs(tuning.download_timeout_secs))
         .redirect(reqwest::redirect::Policy::custom(|attempt| {
-            if attempt.previous().len() > MAX_REDIRECTS || !is_official_manifest_host(attempt.url())
-            {
-                attempt.error("redirect from official release checksum source not allowed")
-            } else {
+            if allow_manifest_redirect(attempt.previous().len(), attempt.url()) {
                 attempt.follow()
+            } else {
+                attempt.error("redirect from official release checksum source not allowed")
             }
         }))
         .build()
-        .map_err(official_manifest_error)?;
-    let response = client
-        .get(url)
-        .send()
-        .and_then(reqwest::blocking::Response::error_for_status)
-        .map_err(official_manifest_error)?;
-    if response.status() != reqwest::StatusCode::OK {
+        .map_err(official_manifest_error)
+}
+
+fn allow_manifest_redirect(history_len: usize, url: &reqwest::Url) -> bool {
+    history_len <= MAX_REDIRECTS && is_official_manifest_host(url)
+}
+
+fn checksums_from_response(
+    status: reqwest::StatusCode,
+    body: impl Read,
+) -> Result<ReleaseChecksums, BifrostError> {
+    if status != reqwest::StatusCode::OK {
         return Err(BifrostError::Network(format!(
-            "Could not fetch official release checksums: HTTP {}",
-            response.status()
+            "Could not fetch official release checksums: HTTP {status}"
         )));
     }
-    read_release_checksums(response)
+    read_release_checksums(body)
 }
 
 fn official_manifest_error(error: reqwest::Error) -> BifrostError {
@@ -135,6 +148,35 @@ fn read_release_checksums(reader: impl Read) -> Result<ReleaseChecksums, Bifrost
     Ok(checksums)
 }
 
+pub(super) fn verify_release_archive_checksum(
+    path: &Path,
+    filename: &str,
+    expected_sha256: &str,
+) -> Result<(), BifrostError> {
+    let mut file = File::open(path)?;
+    let mut context = Context::new(&SHA256);
+    let mut buffer = [0_u8; 64 * 1024];
+    loop {
+        let count = file.read(&mut buffer)?;
+        if count == 0 {
+            break;
+        }
+        context.update(&buffer[..count]);
+    }
+    let actual = context
+        .finish()
+        .as_ref()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<String>();
+    if actual != expected_sha256 {
+        return Err(BifrostError::Parse(format!(
+            "SHA-256 mismatch against the official release checksums for {filename}"
+        )));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -168,6 +210,8 @@ mod tests {
         assert!(read_release_checksums(b"not a checksum".as_slice()).is_err());
         let oversized = vec![b' '; MAX_MANIFEST_BYTES + 1];
         assert!(read_release_checksums(oversized.as_slice()).is_err());
+        let unreadable = std::io::repeat(255).take(1);
+        assert!(read_release_checksums(unreadable).is_err());
     }
 
     #[test]
@@ -184,7 +228,7 @@ mod tests {
     #[test]
     fn missing_platform_digest_leaves_the_current_cli_and_backup_untouched() {
         use crate::commands::upgrade::{
-            binary_backup_path, upgrade_manual_with_assets, CliUpgradeAssets,
+            binary_backup_path, manual::upgrade_manual_with_assets, CliUpgradeAssets,
         };
         let temp = tempfile::tempdir().unwrap();
         let target = temp.path().join("bifrost");
@@ -197,11 +241,29 @@ mod tests {
 
         // A different architecture has no usable entry even if the archive
         // extension or the GNU/musl variant changes. No download is attempted.
-        let result =
-            upgrade_manual_with_assets("aarch64-unknown-linux-gnu", &target, "0.0.205", &assets);
+        for platform in ["aarch64-unknown-linux-gnu", "aarch64-apple-darwin"] {
+            let result =
+                upgrade_manual_with_assets(platform, &target, "0.0.205", &assets, &|_, _| {
+                    panic!("missing digest must not cause network requests")
+                });
+            assert!(matches!(result, Err(BifrostError::NotFound(_))));
+            assert_eq!(fs::read(&target).unwrap(), b"current CLI");
+            assert_eq!(fs::read(&backup).unwrap(), b"older private backup");
+        }
+
+        // If the destination was already absent, existing recovery still
+        // restores the locally held backup, not a downloaded artifact.
+        fs::remove_file(&target).unwrap();
+        let result = upgrade_manual_with_assets(
+            "aarch64-apple-darwin",
+            &target,
+            "0.0.205",
+            &assets,
+            &|_, _| panic!("missing digest must not cause network requests"),
+        );
         assert!(matches!(result, Err(BifrostError::NotFound(_))));
-        assert_eq!(fs::read(&target).unwrap(), b"current CLI");
-        assert_eq!(fs::read(&backup).unwrap(), b"older private backup");
+        assert_eq!(fs::read(&target).unwrap(), b"older private backup");
+        assert!(!backup.exists());
     }
 
     #[test]
@@ -225,6 +287,34 @@ mod tests {
         ] {
             assert!(!is_official_manifest_host(&url.parse().unwrap()));
         }
+
+        let official = "https://release-assets.githubusercontent.com/"
+            .parse()
+            .unwrap();
+        assert!(allow_manifest_redirect(MAX_REDIRECTS, &official));
+        assert!(!allow_manifest_redirect(MAX_REDIRECTS + 1, &official));
+    }
+
+    #[test]
+    fn official_manifest_transport_rejects_plain_http_and_non_200_metadata() {
+        let client = official_manifest_client(DownloadTuning::default()).unwrap();
+        let error = client.get("http://localhost/").send().unwrap_err();
+        let reason = official_manifest_error(error).to_string();
+        assert!(reason.contains("official release checksums"));
+        assert!(!reason.contains("http://localhost/"));
+
+        let manifest = format!("{ABC_SHA256}  {ARCHIVE}\n");
+        for status in [
+            reqwest::StatusCode::NOT_FOUND,
+            reqwest::StatusCode::PARTIAL_CONTENT,
+            reqwest::StatusCode::NO_CONTENT,
+        ] {
+            let error = checksums_from_response(status, manifest.as_bytes()).unwrap_err();
+            assert!(error.to_string().contains(status.as_str()));
+        }
+        let entries =
+            checksums_from_response(reqwest::StatusCode::OK, manifest.as_bytes()).unwrap();
+        assert_eq!(entries.get(ARCHIVE).map(String::as_str), Some(ABC_SHA256));
     }
 
     #[test]
@@ -261,33 +351,4 @@ mod tests {
         validate_downloaded_archive(&output, "tar.gz").unwrap();
         env::remove_var("BIFROST_UPGRADE_UNSAFE_SSL");
     }
-}
-
-pub(super) fn verify_release_archive_checksum(
-    path: &Path,
-    filename: &str,
-    expected_sha256: &str,
-) -> Result<(), BifrostError> {
-    let mut file = File::open(path)?;
-    let mut context = Context::new(&SHA256);
-    let mut buffer = [0_u8; 64 * 1024];
-    loop {
-        let count = file.read(&mut buffer)?;
-        if count == 0 {
-            break;
-        }
-        context.update(&buffer[..count]);
-    }
-    let actual = context
-        .finish()
-        .as_ref()
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect::<String>();
-    if actual != expected_sha256 {
-        return Err(BifrostError::Parse(format!(
-            "SHA-256 mismatch against the official release checksums for {filename}"
-        )));
-    }
-    Ok(())
 }
