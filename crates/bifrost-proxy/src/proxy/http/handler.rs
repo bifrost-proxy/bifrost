@@ -54,7 +54,7 @@ use crate::transform::{
     compress_body, maybe_inject_bifrost_badge_html, try_decompress_body_with_limit,
     ContentInjectionEncoding, Phase,
 };
-use crate::utils::bounded::{read_body_bounded, BoundedBody};
+use crate::utils::bounded::{read_body_bounded, read_body_with_trailers_bounded, BoundedBody};
 use crate::utils::http_size::{
     calculate_request_size, calculate_response_headers_size, calculate_response_size,
 };
@@ -3623,6 +3623,7 @@ pub async fn handle_http_request(
     #[rustfmt::skip] let response_breakpoint_can_buffer_body = response_breakpoint_can_buffer_body(response_breakpoint_enabled, is_websocket, is_sse, skip_binary_recording, breakpoint_capture_length, breakpoint_max_body_bytes) && !breakpoint_probe_exceeded;
     let response_breakpoint_header_only =
         response_breakpoint_enabled && !is_websocket && !response_breakpoint_can_buffer_body;
+    let h3_body_rule = h3_response && needs_body_processing(&response_resolved);
     let needs_processing = base_needs_processing || response_breakpoint_can_buffer_body;
     let has_res_body_override = response_resolved.res_body.is_some();
     let needs_res_body_read = needs_processing && !has_res_body_override;
@@ -3657,7 +3658,9 @@ pub async fn handle_http_request(
             } else {
                 let receive_start = Instant::now();
                 let body = res_body_stream.take().unwrap();
-                let limit = if response_breakpoint_can_buffer_body {
+                let limit = if h3_body_rule {
+                    max_body_buffer_size
+                } else if response_breakpoint_can_buffer_body {
                     breakpoint_max_body_bytes.min(max_body_buffer_size)
                 } else if !is_likely_text_content_type(&res_content_type) {
                     let probe = max_body_probe_size.min(max_body_buffer_size);
@@ -3670,7 +3673,14 @@ pub async fn handle_http_request(
                     max_body_buffer_size
                 };
                 res_body_limit = limit;
-                match if response_breakpoint_enabled || h3_response {
+                match if h3_body_rule {
+                    read_body_with_trailers_bounded(body, limit, None)
+                        .await
+                        .map(|(body, trailers)| {
+                            breakpoint_response_trailers = trailers;
+                            body
+                        })
+                } else if response_breakpoint_enabled || h3_response {
                     super::breakpoint::read_breakpoint_body_bounded(body, limit)
                         .await
                         .map(|(body, trailers)| {
@@ -3699,7 +3709,9 @@ pub async fn handle_http_request(
         } else {
             let receive_start = Instant::now();
             let body = res_body_stream.take().unwrap();
-            let limit = if !is_likely_text_content_type(&res_content_type) {
+            let limit = if h3_body_rule {
+                max_body_buffer_size
+            } else if !is_likely_text_content_type(&res_content_type) {
                 let probe = max_body_probe_size.min(max_body_buffer_size);
                 if probe == 0 {
                     max_body_buffer_size
@@ -3710,7 +3722,14 @@ pub async fn handle_http_request(
                 max_body_buffer_size
             };
             res_body_limit = limit;
-            match if h3_response {
+            match if h3_body_rule {
+                read_body_with_trailers_bounded(body, limit, None)
+                    .await
+                    .map(|(body, trailers)| {
+                        breakpoint_response_trailers = trailers;
+                        body
+                    })
+            } else if h3_response {
                 super::breakpoint::read_breakpoint_body_bounded(body, limit)
                     .await
                     .map(|(body, trailers)| {
@@ -3745,11 +3764,7 @@ pub async fn handle_http_request(
         || !needs_processing
         || (res_body_too_large && needs_res_body_read);
 
-    if h3_response
-        && needs_res_body_read
-        && res_body_too_large
-        && needs_body_processing(&response_resolved)
-    {
+    if h3_body_rule && needs_res_body_read && res_body_too_large {
         return Ok(build_conn_error_and_record(
             "HTTP3_RESPONSE_RULE_BODY_BUDGET",
             "An explicit response rule requires a complete body within the configured buffer budget".into(),

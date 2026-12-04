@@ -93,7 +93,7 @@ use crate::transform::{
 };
 use crate::transform::{apply_req_rules, apply_res_rules};
 use crate::transform::{compress_body, maybe_inject_bifrost_badge_html};
-use crate::utils::bounded::{read_body_bounded, BoundedBody};
+use crate::utils::bounded::{read_body_bounded, read_body_with_trailers_bounded, BoundedBody};
 use crate::utils::http_size::{
     calculate_request_size, calculate_response_headers_size, calculate_response_size,
 };
@@ -4066,12 +4066,11 @@ async fn handle_intercepted_request_with_protocol(
         .as_ref()
         .map(|state| state.get_binary_traffic_performance_mode())
         .unwrap_or(false);
-    let mut skip_binary_recording =
-        should_use_binary_performance_mode(&res_parts, binary_traffic_performance_mode)
-            && !is_websocket
-            && !is_sse
-            && !(h3_response && needs_body_rules_processing);
-    skip_binary_recording &= !response_breakpoint_enabled;
+    let h3_body_rule = h3_response && needs_body_rules_processing;
+    let binary_recording_can_be_skipped = !(is_websocket || is_sse || h3_body_rule);
+    let skip_binary_recording = binary_recording_can_be_skipped
+        && !response_breakpoint_enabled
+        && should_use_binary_performance_mode(&res_parts, binary_traffic_performance_mode);
     let breakpoint_capture_length =
         if super::body_metadata::is_no_body_response(res_parts.status, &method_str) {
             Some(0)
@@ -4126,7 +4125,9 @@ async fn handle_intercepted_request_with_protocol(
             } else {
                 let receive_start = Instant::now();
                 let body = res_body_stream.take().unwrap();
-                let limit = if response_breakpoint_can_buffer_body {
+                let limit = if h3_body_rule {
+                    max_body_buffer_size
+                } else if response_breakpoint_can_buffer_body {
                     breakpoint_max_body_bytes.min(max_body_buffer_size)
                 } else if !is_likely_text_content_type(&res_content_type) {
                     let probe = max_body_probe_size.min(max_body_buffer_size);
@@ -4139,7 +4140,14 @@ async fn handle_intercepted_request_with_protocol(
                     max_body_buffer_size
                 };
                 res_body_limit = limit;
-                match if response_breakpoint_enabled || h3_response {
+                match if h3_body_rule {
+                    read_body_with_trailers_bounded(body, limit, None)
+                        .await
+                        .map(|(body, trailers)| {
+                            breakpoint_response_trailers = trailers;
+                            body
+                        })
+                } else if response_breakpoint_enabled || h3_response {
                     super::breakpoint::read_breakpoint_body_bounded(body, limit)
                         .await
                         .map(|(body, trailers)| {
@@ -4169,7 +4177,9 @@ async fn handle_intercepted_request_with_protocol(
         } else {
             let receive_start = Instant::now();
             let body = res_body_stream.take().unwrap();
-            let limit = if !is_likely_text_content_type(&res_content_type) {
+            let limit = if h3_body_rule {
+                max_body_buffer_size
+            } else if !is_likely_text_content_type(&res_content_type) {
                 let probe = max_body_probe_size.min(max_body_buffer_size);
                 if probe == 0 {
                     max_body_buffer_size
@@ -4180,7 +4190,14 @@ async fn handle_intercepted_request_with_protocol(
                 max_body_buffer_size
             };
             res_body_limit = limit;
-            match if h3_response {
+            match if h3_body_rule {
+                read_body_with_trailers_bounded(body, limit, None)
+                    .await
+                    .map(|(body, trailers)| {
+                        breakpoint_response_trailers = trailers;
+                        body
+                    })
+            } else if h3_response {
                 super::breakpoint::read_breakpoint_body_bounded(body, limit)
                     .await
                     .map(|(body, trailers)| {
@@ -4216,7 +4233,7 @@ async fn handle_intercepted_request_with_protocol(
         || !needs_processing
         || (res_body_too_large && needs_res_body_read);
 
-    if h3_response && needs_res_body_read && res_body_too_large && needs_body_rules_processing {
+    if h3_body_rule && needs_res_body_read && res_body_too_large {
         return Ok(build_conn_error_record_and_response(
             "HTTP3_RESPONSE_RULE_BODY_BUDGET",
             "An explicit response rule requires a complete body within the configured buffer budget".into(),

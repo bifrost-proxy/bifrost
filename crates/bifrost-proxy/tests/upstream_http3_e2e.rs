@@ -63,6 +63,7 @@ struct StreamingFixture {
     include_length: bool,
     close_before_headers: bool,
     close_after_first: bool,
+    pause_after_first: Option<Duration>,
     sample_bytes: usize,
     lifetime: Option<OriginLifetime>,
 }
@@ -180,6 +181,7 @@ async fn start_h3_origin_with_host(
             include_length: _,
             close_before_headers: _,
             close_after_first,
+            pause_after_first,
             sample_bytes,
             lifetime: hold,
         }) = streaming_fixture.take()
@@ -203,6 +205,9 @@ async fn start_h3_origin_with_host(
                         .expect("client did not see the shutdown");
                 }
                 continue;
+            }
+            if let Some(delay) = pause_after_first {
+                tokio::time::sleep(delay).await;
             }
             if sample_bytes > 0 {
                 let chunk = Bytes::from(vec![b'z'; (32 * 1024).min(sample_bytes)]);
@@ -550,6 +555,7 @@ async fn two_paused_clients_resume_complete_downloads_through_the_same_proxy() {
                     include_length: true,
                     close_before_headers: false,
                     close_after_first: false,
+                    pause_after_first: None,
                     sample_bytes: SAMPLE_BYTES,
                     lifetime: Some(OriginLifetime {
                         sent: sent.clone(),
@@ -612,12 +618,20 @@ async fn two_paused_clients_resume_complete_downloads_through_the_same_proxy() {
 enum ResponseCheck {
     Stream,
     Appended,
+    SlowAppended { include_length: bool },
     BudgetRejected,
     OriginClosed,
     InterruptedBody,
 }
 
 impl ResponseCheck {
+    fn appends(self) -> bool {
+        matches!(
+            self,
+            Self::Appended | Self::SlowAppended { .. } | Self::BudgetRejected
+        )
+    }
+
     fn is_stream(self) -> bool {
         matches!(self, Self::Stream)
     }
@@ -648,6 +662,20 @@ impl ProxyRulesResolver for CapturedResponseRule {
 async fn http3_body_rule_applies_to_an_ordinary_response_without_content_length() {
     for intercepted in [false, true] {
         streaming_egress(intercepted, 0, ResponseCheck::Appended).await;
+    }
+}
+
+#[tokio::test]
+async fn http3_body_rule_accepts_slow_responses_with_and_without_content_length() {
+    for (intercepted, include_length) in
+        [(false, false), (true, true), (true, false), (false, true)]
+    {
+        streaming_egress(
+            intercepted,
+            0,
+            ResponseCheck::SlowAppended { include_length },
+        )
+        .await;
     }
 }
 
@@ -693,9 +721,18 @@ async fn streaming_egress(intercepted: bool, sample_bytes: usize, check: Respons
                         || matches!(check, ResponseCheck::InterruptedBody))
                     .then_some(first_rx),
                     include_length: check.is_stream()
-                        || matches!(check, ResponseCheck::InterruptedBody),
+                        || matches!(
+                            check,
+                            ResponseCheck::InterruptedBody
+                                | ResponseCheck::SlowAppended {
+                                    include_length: true
+                                }
+                        ),
                     close_before_headers: matches!(check, ResponseCheck::OriginClosed),
                     close_after_first: matches!(check, ResponseCheck::InterruptedBody),
+                    // The response is small, but arrives after the interactive capture budget.
+                    pause_after_first: matches!(check, ResponseCheck::SlowAppended { .. })
+                        .then_some(Duration::from_millis(2600)),
                     sample_bytes,
                     lifetime: Some(OriginLifetime {
                         sent: Arc::new(AtomicBool::new(false)),
@@ -717,17 +754,14 @@ async fn streaming_egress(intercepted: bool, sample_bytes: usize, check: Respons
                 })
             } else {
                 Arc::new(CapturedResponseRule {
-                    append: matches!(
-                        check,
-                        ResponseCheck::Appended | ResponseCheck::BudgetRejected
-                    ),
+                    append: check.appends(),
                 })
             };
             let budget = match check {
                 ResponseCheck::Stream
                 | ResponseCheck::OriginClosed
                 | ResponseCheck::InterruptedBody => ProxyConfig::default().max_body_buffer_size,
-                ResponseCheck::Appended => 64,
+                ResponseCheck::Appended | ResponseCheck::SlowAppended { .. } => 64,
                 ResponseCheck::BudgetRejected => 4,
             };
             let capture = (!check.is_stream()).then(|| {
@@ -834,7 +868,7 @@ async fn streaming_egress(intercepted: bool, sample_bytes: usize, check: Respons
                 .await
                 .expect("traffic must have a completed record");
                 match check {
-                    ResponseCheck::Appended => {
+                    ResponseCheck::Appended | ResponseCheck::SlowAppended { .. } => {
                         assert_eq!(record.status, 200);
                         assert!(record.error_message.is_none());
                     }
@@ -904,7 +938,7 @@ async fn expect_response<T>(
     }
     let body = response.into_body().collect().await.unwrap().to_bytes();
     match check {
-        ResponseCheck::Appended => {
+        ResponseCheck::Appended | ResponseCheck::SlowAppended { .. } => {
             assert_eq!(status, 200);
             assert_eq!(body.as_ref(), b"firsttail+rule");
         }
