@@ -5,6 +5,7 @@ use std::task::{Context, Poll};
 use bytes::{Bytes, BytesMut};
 use http_body_util::BodyExt;
 use hyper::body::{Body, Frame};
+use hyper::HeaderMap;
 
 pub enum BoundedBody<B> {
     Complete(Bytes),
@@ -26,18 +27,19 @@ impl<B> PrefixReplayBody<B> {
 
     pub fn boxed(self) -> crate::server::BoxBody
     where
-        B: Body<Data = Bytes, Error = hyper::Error> + Send + Sync + 'static,
+        B: Body<Data = Bytes> + Send + Sync + 'static,
+        B::Error: Into<crate::server::BodyError>,
     {
-        http_body_util::BodyExt::boxed(self)
+        crate::server::box_proxy_body(self)
     }
 }
 
 impl<B> Body for PrefixReplayBody<B>
 where
-    B: Body<Data = Bytes, Error = hyper::Error>,
+    B: Body<Data = Bytes>,
 {
     type Data = Bytes;
-    type Error = hyper::Error;
+    type Error = B::Error;
 
     fn poll_frame(
         mut self: Pin<&mut Self>,
@@ -73,12 +75,9 @@ where
     }
 }
 
-pub async fn read_body_bounded<B>(
-    mut body: B,
-    max_bytes: usize,
-) -> Result<BoundedBody<B>, hyper::Error>
+pub async fn read_body_bounded<B>(mut body: B, max_bytes: usize) -> Result<BoundedBody<B>, B::Error>
 where
-    B: Body<Data = Bytes, Error = hyper::Error> + Unpin + Send + Sync + 'static,
+    B: Body<Data = Bytes> + Unpin,
 {
     let mut frames: VecDeque<Frame<Bytes>> = VecDeque::new();
     let mut seen: usize = 0;
@@ -103,6 +102,63 @@ where
     Ok(BoundedBody::Complete(buf.freeze()))
 }
 
+/// Collect bytes and trailers without dropping frames on overflow. The optional
+/// deadline is for interactive capture, never for mandatory response rewriting.
+pub async fn read_body_with_trailers_bounded<B>(
+    mut body: B,
+    max_bytes: usize,
+    deadline: Option<tokio::time::Instant>,
+) -> Result<(BoundedBody<B>, Option<HeaderMap>), B::Error>
+where
+    B: Body<Data = Bytes> + Unpin,
+{
+    let mut frames = VecDeque::new();
+    let mut seen = 0usize;
+    loop {
+        let next = if let Some(deadline) = deadline {
+            match tokio::time::timeout_at(deadline, body.frame()).await {
+                Ok(next) => next,
+                Err(_) => {
+                    return Ok((
+                        BoundedBody::Exceeded(PrefixReplayBody::new(frames, body)),
+                        None,
+                    ));
+                }
+            }
+        } else {
+            body.frame().await
+        };
+        let Some(frame) = next else { break };
+        let frame = frame?;
+        if let Some(data) = frame.data_ref() {
+            seen = seen.saturating_add(data.len());
+        }
+        frames.push_back(frame);
+        if seen > max_bytes {
+            return Ok((
+                BoundedBody::Exceeded(PrefixReplayBody::new(frames, body)),
+                None,
+            ));
+        }
+    }
+    let mut bytes = bytes::BytesMut::with_capacity(seen);
+    let mut trailers = HeaderMap::new();
+    for frame in frames {
+        match frame.into_data() {
+            Ok(data) => bytes.extend_from_slice(&data),
+            Err(frame) => {
+                if let Ok(fields) = frame.into_trailers() {
+                    for (name, value) in fields.iter() {
+                        trailers.append(name.clone(), value.clone());
+                    }
+                }
+            }
+        }
+    }
+    let trailers = (!trailers.is_empty()).then_some(trailers);
+    Ok((BoundedBody::Complete(bytes.freeze()), trailers))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -112,6 +168,28 @@ mod tests {
     use std::collections::VecDeque;
     use std::pin::Pin;
     use std::task::{Context, Poll};
+
+    #[tokio::test]
+    async fn generic_replay_preserves_frames_and_the_terminal_error() {
+        let body = http_body_util::StreamBody::new(futures_util::stream::iter([
+            Ok(Frame::data(Bytes::from_static(b"abc"))),
+            Ok(Frame::data(Bytes::from_static(b"def"))),
+            Err("fixture stream ended early"),
+        ]));
+        let BoundedBody::Exceeded(mut replay) = read_body_bounded(body, 2).await.unwrap() else {
+            panic!("expected replayable prefix");
+        };
+        for expected in [b"abc", b"def"] {
+            assert_eq!(
+                &replay.frame().await.unwrap().unwrap().into_data().unwrap()[..],
+                expected
+            );
+        }
+        assert_eq!(
+            replay.frame().await.unwrap().unwrap_err(),
+            "fixture stream ended early"
+        );
+    }
 
     #[derive(Debug)]
     struct TestBody {

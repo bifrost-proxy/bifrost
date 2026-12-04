@@ -64,7 +64,7 @@ impl ThrottledBoxBody {
     fn poll_pending_data(
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
-    ) -> Poll<Option<Result<Frame<Bytes>, hyper::Error>>> {
+    ) -> Poll<Option<Result<Frame<Bytes>, crate::server::BodyError>>> {
         let Some(mut data) = self.pending_data.take() else {
             return Poll::Pending;
         };
@@ -99,7 +99,7 @@ impl ThrottledBoxBody {
 
 impl Body for ThrottledBoxBody {
     type Data = Bytes;
-    type Error = hyper::Error;
+    type Error = crate::server::BodyError;
 
     fn poll_frame(
         mut self: Pin<&mut Self>,

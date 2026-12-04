@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 
 use crate::ensure_crypto_provider;
 #[cfg(feature = "http3")]
-use crate::http3::Http3Client;
+use crate::http3::{H3RequestError, Http3Client};
 use crate::protocol::{HttpResponse, ProtocolDetector, TransportProtocol};
 use bifrost_admin::{
     AdminRouter, AdminState, ConnectionInfo, RequestTiming, SharedPushManager, TrafficRecord,
@@ -93,7 +93,7 @@ use crate::transform::{
 };
 use crate::transform::{apply_req_rules, apply_res_rules};
 use crate::transform::{compress_body, maybe_inject_bifrost_badge_html};
-use crate::utils::bounded::{read_body_bounded, BoundedBody};
+use crate::utils::bounded::{read_body_bounded, read_body_with_trailers_bounded, BoundedBody};
 use crate::utils::http_size::{
     calculate_request_size, calculate_response_headers_size, calculate_response_size,
 };
@@ -729,10 +729,19 @@ async fn try_send_http3_upstream(
     unsafe_ssl: bool,
     dns_resolver: &DnsResolver,
     dns_servers: &[String],
-) -> Result<Response<Bytes>> {
-    let addr = Http3Client::resolve_target_addr(host, port, dns_resolver, dns_servers).await?;
-    let client = Http3Client::new_with_options(unsafe_ssl)?;
-    client.request_to_addr(host, addr, req).await
+) -> std::result::Result<Response<BoxBody>, H3RequestError> {
+    let addr = Http3Client::resolve_target_addr(host, port, dns_resolver, dns_servers)
+        .await
+        .map_err(H3RequestError::BeforeSend)?;
+    let client = Http3Client::new_with_options(unsafe_ssl).map_err(H3RequestError::BeforeSend)?;
+    client
+        .request_stream_to_addr(host, addr, req)
+        .await
+        .map(|mut res| {
+            // Hyper serializes for the downstream connection, not the QUIC origin.
+            *res.version_mut() = hyper::Version::HTTP_11;
+            res.map(crate::server::box_proxy_body)
+        })
 }
 
 fn build_tls_intercept_server_builder(
@@ -1900,8 +1909,10 @@ fn rewrite_intercepted_virtual_host_request(req: Request<Incoming>) -> Request<I
     Request::from_parts(parts, body)
 }
 
-fn convert_intercepted_admin_response(resp: Response<BoxBody>) -> Response<BoxBody> {
-    resp
+fn convert_intercepted_admin_response(
+    resp: Response<http_body_util::combinators::BoxBody<Bytes, hyper::Error>>,
+) -> Response<BoxBody> {
+    resp.map(crate::server::box_proxy_body)
 }
 
 fn is_websocket_upgrade_request(req: &Request<Incoming>) -> bool {
@@ -2128,7 +2139,9 @@ async fn handle_intercepted_request_with_protocol(
             return Ok(build_redirect_response(302, &clean_url));
         }
         InterceptedRuleShareAction::Invalid(error) => {
-            return Ok(bifrost_admin::rule_share_error_response(&error));
+            return Ok(
+                bifrost_admin::rule_share_error_response(&error).map(crate::server::box_proxy_body)
+            );
         }
     }
 
@@ -2522,7 +2535,7 @@ async fn handle_intercepted_request_with_protocol(
                     streaming_body = Some(tee_body);
                     req_body_capture = Some(capture);
                 } else {
-                    streaming_body = Some(body.boxed());
+                    streaming_body = Some(crate::server::box_proxy_body(body));
                 }
                 Vec::new()
             } else {
@@ -2660,7 +2673,7 @@ async fn handle_intercepted_request_with_protocol(
             streaming_body = Some(tee_body);
             req_body_capture = Some(capture);
         } else {
-            streaming_body = Some(body.boxed());
+            streaming_body = Some(crate::server::box_proxy_body(body));
         }
         Vec::new()
     };
@@ -3481,7 +3494,14 @@ async fn handle_intercepted_request_with_protocol(
                         );
                         Some((resp, start.elapsed().as_millis() as u64))
                     }
-                    Err(err) => {
+                    Err(H3RequestError::SendStarted(err)) => {
+                        return Ok(build_conn_error_record_and_response(
+                            "REQUEST_HTTP3_FAILED",
+                            err.to_string(),
+                            None,
+                        ));
+                    }
+                    Err(H3RequestError::BeforeSend(err)) => {
                         warn!(
                             "[{}] Upstream HTTP/3 attempt failed for {}:{}: {}, falling back to HTTP/1.1/2",
                             req_id,
@@ -3528,9 +3548,14 @@ async fn handle_intercepted_request_with_protocol(
         &resolved_rules,
     );
     #[cfg(feature = "http3")]
+    let h3_response = h3_attempt.is_some();
+    #[cfg(not(feature = "http3"))]
+    let h3_response = false;
+
+    #[cfg(feature = "http3")]
     let upstream_result = if let Some((response, wait_ms)) = h3_attempt {
         let (parts, body) = response.into_parts();
-        (parts, None, None, wait_ms, Some(body))
+        (parts, Some(body), None, wait_ms, None)
     } else {
         let send_start = Instant::now();
         let response = match send_pooled_request(
@@ -3706,7 +3731,8 @@ async fn handle_intercepted_request_with_protocol(
         (parts, Some(body), None, wait_ms, None)
     };
 
-    let (mut res_parts, mut res_body, tls_ms, mut wait_ms, mut h3_buffered_body) = upstream_result;
+    let (mut res_parts, mut res_body, tls_ms, mut wait_ms, mut probed_response_body) =
+        upstream_result;
 
     let response_breakpoint_enabled = admin_state.as_ref().is_some_and(|state| {
         state.breakpoint_manager.is_enabled()
@@ -3718,7 +3744,7 @@ async fn handle_intercepted_request_with_protocol(
     let mut breakpoint_response_trailers = None;
     let mut breakpoint_probe_exceeded = false;
 
-    if h3_buffered_body.is_none() {
+    if !h3_response && probed_response_body.is_none() {
         let early_content_type = res_parts
             .headers
             .get(hyper::header::CONTENT_TYPE)
@@ -3757,7 +3783,7 @@ async fn handle_intercepted_request_with_protocol(
                 read_body_bounded(body, max_body_buffer_size).await
             } {
                 Ok(BoundedBody::Complete(bytes)) => {
-                    h3_buffered_body = Some(bytes);
+                    probed_response_body = Some(bytes);
                 }
                 Ok(BoundedBody::Exceeded(replay_body)) => {
                     breakpoint_probe_exceeded = response_breakpoint_enabled;
@@ -4040,11 +4066,11 @@ async fn handle_intercepted_request_with_protocol(
         .as_ref()
         .map(|state| state.get_binary_traffic_performance_mode())
         .unwrap_or(false);
-    let mut skip_binary_recording =
-        should_use_binary_performance_mode(&res_parts, binary_traffic_performance_mode)
-            && !is_websocket
-            && !is_sse;
-    skip_binary_recording &= !response_breakpoint_enabled;
+    let h3_body_rule = h3_response && needs_body_rules_processing;
+    let binary_recording_can_be_skipped = !(is_websocket || is_sse || h3_body_rule);
+    let skip_binary_recording = binary_recording_can_be_skipped
+        && !response_breakpoint_enabled
+        && should_use_binary_performance_mode(&res_parts, binary_traffic_performance_mode);
     let breakpoint_capture_length =
         if super::body_metadata::is_no_body_response(res_parts.status, &method_str) {
             Some(0)
@@ -4066,7 +4092,7 @@ async fn handle_intercepted_request_with_protocol(
     let mut res_body_incoming = res_body;
     let mut res_body_stream: Option<BoxBody> = None;
     if !is_sse {
-        if let Some(ref body) = h3_buffered_body {
+        if let Some(ref body) = probed_response_body {
             res_body_stream = Some(super::breakpoint::replay_breakpoint_body(
                 body.clone(),
                 breakpoint_response_trailers.clone(),
@@ -4077,7 +4103,7 @@ async fn handle_intercepted_request_with_protocol(
     }
 
     let mut pre_read_res: Option<(Vec<u8>, u64)> = None;
-    if let Some(body) = h3_buffered_body.clone() {
+    if let Some(body) = probed_response_body.clone() {
         pre_read_res = Some((body.to_vec(), 0));
     }
     if needs_res_body_read
@@ -4087,14 +4113,21 @@ async fn handle_intercepted_request_with_protocol(
         && pre_read_res.is_none()
         && !breakpoint_probe_exceeded
     {
-        if let Some(len) = res_content_length {
+        let capture_length = if h3_response {
+            breakpoint_capture_length
+        } else {
+            res_content_length
+        };
+        if let Some(len) = capture_length {
             if len > max_body_buffer_size {
                 res_body_too_large = true;
                 res_body_limit = max_body_buffer_size;
             } else {
                 let receive_start = Instant::now();
                 let body = res_body_stream.take().unwrap();
-                let limit = if response_breakpoint_can_buffer_body {
+                let limit = if h3_body_rule {
+                    max_body_buffer_size
+                } else if response_breakpoint_can_buffer_body {
                     breakpoint_max_body_bytes.min(max_body_buffer_size)
                 } else if !is_likely_text_content_type(&res_content_type) {
                     let probe = max_body_probe_size.min(max_body_buffer_size);
@@ -4107,7 +4140,14 @@ async fn handle_intercepted_request_with_protocol(
                     max_body_buffer_size
                 };
                 res_body_limit = limit;
-                match if response_breakpoint_enabled {
+                match if h3_body_rule {
+                    read_body_with_trailers_bounded(body, limit, None)
+                        .await
+                        .map(|(body, trailers)| {
+                            breakpoint_response_trailers = trailers;
+                            body
+                        })
+                } else if response_breakpoint_enabled || h3_response {
                     super::breakpoint::read_breakpoint_body_bounded(body, limit)
                         .await
                         .map(|(body, trailers)| {
@@ -4125,6 +4165,13 @@ async fn handle_intercepted_request_with_protocol(
                         res_body_too_large = true;
                         res_body_stream = Some(replay_body.boxed());
                     }
+                    Err(_) if h3_response => {
+                        return Ok(build_conn_error_record_and_response(
+                            "HTTP3_RESPONSE_BODY_READ_FAILED",
+                            "Upstream HTTP/3 response ended before completion".into(),
+                            None,
+                        ));
+                    }
                     Err(e) => {
                         error!("[{}] Failed to read response body: {}", req_id, e);
                         return Ok(Response::builder()
@@ -4137,7 +4184,9 @@ async fn handle_intercepted_request_with_protocol(
         } else {
             let receive_start = Instant::now();
             let body = res_body_stream.take().unwrap();
-            let limit = if !is_likely_text_content_type(&res_content_type) {
+            let limit = if h3_body_rule {
+                max_body_buffer_size
+            } else if !is_likely_text_content_type(&res_content_type) {
                 let probe = max_body_probe_size.min(max_body_buffer_size);
                 if probe == 0 {
                     max_body_buffer_size
@@ -4148,7 +4197,23 @@ async fn handle_intercepted_request_with_protocol(
                 max_body_buffer_size
             };
             res_body_limit = limit;
-            match read_body_bounded(body, limit).await {
+            match if h3_body_rule {
+                read_body_with_trailers_bounded(body, limit, None)
+                    .await
+                    .map(|(body, trailers)| {
+                        breakpoint_response_trailers = trailers;
+                        body
+                    })
+            } else if h3_response {
+                super::breakpoint::read_breakpoint_body_bounded(body, limit)
+                    .await
+                    .map(|(body, trailers)| {
+                        breakpoint_response_trailers = trailers;
+                        body
+                    })
+            } else {
+                read_body_bounded(body, limit).await
+            } {
                 Ok(BoundedBody::Complete(bytes)) => {
                     let receive_ms = receive_start.elapsed().as_millis() as u64;
                     pre_read_res = Some((bytes.to_vec(), receive_ms));
@@ -4156,6 +4221,13 @@ async fn handle_intercepted_request_with_protocol(
                 Ok(BoundedBody::Exceeded(replay_body)) => {
                     res_body_too_large = true;
                     res_body_stream = Some(replay_body.boxed());
+                }
+                Err(_) if h3_response => {
+                    return Ok(build_conn_error_record_and_response(
+                        "HTTP3_RESPONSE_BODY_READ_FAILED",
+                        "Upstream HTTP/3 response ended before completion".into(),
+                        None,
+                    ));
                 }
                 Err(e) => {
                     error!("[{}] Failed to read response body: {}", req_id, e);
@@ -4174,6 +4246,14 @@ async fn handle_intercepted_request_with_protocol(
         || is_sse
         || !needs_processing
         || (res_body_too_large && needs_res_body_read);
+
+    if h3_body_rule && needs_res_body_read && res_body_too_large {
+        return Ok(build_conn_error_record_and_response(
+            "HTTP3_RESPONSE_RULE_BODY_BUDGET",
+            "An explicit response rule requires a complete body within the configured buffer budget".into(),
+            None,
+        ));
+    }
 
     if needs_res_body_read && res_body_too_large {
         let size_display = res_content_length

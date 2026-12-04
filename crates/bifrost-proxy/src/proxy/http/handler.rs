@@ -30,7 +30,7 @@ use url::Url;
 
 use crate::dns::DnsResolver;
 #[cfg(feature = "http3")]
-use crate::http3::Http3Client;
+use crate::http3::{H3RequestError, Http3Client};
 use crate::protocol::ProtocolDetector;
 
 use super::tunnel::{
@@ -54,7 +54,7 @@ use crate::transform::{
     compress_body, maybe_inject_bifrost_badge_html, try_decompress_body_with_limit,
     ContentInjectionEncoding, Phase,
 };
-use crate::utils::bounded::{read_body_bounded, BoundedBody};
+use crate::utils::bounded::{read_body_bounded, read_body_with_trailers_bounded, BoundedBody};
 use crate::utils::http_size::{
     calculate_request_size, calculate_response_headers_size, calculate_response_size,
 };
@@ -658,7 +658,7 @@ async fn send_request_via_upstream_proxy(
     sender
         .send_request(Request::from_parts(parts, outgoing_body))
         .await
-        .map(|response| response.map(|body| body.boxed()))
+        .map(|response| response.map(crate::server::box_proxy_body))
         .map_err(|e| BifrostError::Network(format!("Upstream proxy request failed: {}", e)))
 }
 
@@ -727,10 +727,19 @@ async fn try_send_http3_upstream(
     unsafe_ssl: bool,
     dns_resolver: &DnsResolver,
     dns_servers: &[String],
-) -> Result<Response<Bytes>> {
-    let addr = Http3Client::resolve_target_addr(host, port, dns_resolver, dns_servers).await?;
-    let client = Http3Client::new_with_options(unsafe_ssl)?;
-    client.request_to_addr(host, addr, req).await
+) -> std::result::Result<Response<BoxBody>, H3RequestError> {
+    let addr = Http3Client::resolve_target_addr(host, port, dns_resolver, dns_servers)
+        .await
+        .map_err(H3RequestError::BeforeSend)?;
+    let client = Http3Client::new_with_options(unsafe_ssl).map_err(H3RequestError::BeforeSend)?;
+    client
+        .request_stream_to_addr(host, addr, req)
+        .await
+        .map(|mut res| {
+            // Hyper serializes for the downstream connection, not the QUIC origin.
+            *res.version_mut() = hyper::Version::HTTP_11;
+            res.map(crate::server::box_proxy_body)
+        })
 }
 
 pub fn needs_body_processing(rules: &ResolvedRules) -> bool {
@@ -1673,7 +1682,9 @@ pub async fn handle_http_request(
             return Ok(build_redirect_response(302, &clean_url));
         }
         RuleShareProxyAction::Invalid(error) => {
-            return Ok(bifrost_admin::rule_share_error_response(&error));
+            return Ok(
+                bifrost_admin::rule_share_error_response(&error).map(crate::server::box_proxy_body)
+            );
         }
     };
 
@@ -2292,7 +2303,7 @@ pub async fn handle_http_request(
                     streaming_body = Some(tee_body);
                     req_body_capture = Some(capture);
                 } else {
-                    streaming_body = Some(body.boxed());
+                    streaming_body = Some(crate::server::box_proxy_body(body));
                 }
                 (Bytes::new(), Bytes::new())
             } else {
@@ -2500,7 +2511,7 @@ pub async fn handle_http_request(
             streaming_body = Some(tee_body);
             req_body_capture = Some(capture);
         } else {
-            streaming_body = Some(body.boxed());
+            streaming_body = Some(crate::server::box_proxy_body(body));
         }
         (Bytes::new(), Bytes::new())
     };
@@ -3031,9 +3042,9 @@ pub async fn handle_http_request(
     #[cfg(feature = "http3")]
     let req_headers_for_h3: Vec<(String, String)> = headers_to_pairs(&parts.headers);
 
-    #[cfg(feature = "http3")]
     let use_upstream_proxy = should_use_upstream_proxy(&resolved_rules);
 
+    #[cfg(feature = "http3")]
     let should_try_http3_upstream = use_tls
         && resolved_rules.upstream_http3
         && resolved_rules.res_stream_scripts.is_empty()
@@ -3072,7 +3083,14 @@ pub async fn handle_http_request(
                         );
                         Some((resp, start.elapsed().as_millis() as u64))
                     }
-                    Err(err) => {
+                    Err(H3RequestError::SendStarted(err)) => {
+                        return Ok(build_conn_error_and_record(
+                            "REQUEST_HTTP3_FAILED",
+                            err.to_string(),
+                            None,
+                        ));
+                    }
+                    Err(H3RequestError::BeforeSend(err)) => {
                         warn!(
                             "[{}] Upstream HTTP/3 attempt failed for {}:{}: {}, falling back to HTTP/1.1/2",
                             ctx.id_str(),
@@ -3102,6 +3120,11 @@ pub async fn handle_http_request(
     let outgoing_req = Request::from_parts(parts, outgoing_body);
     let pool_partition =
         build_upstream_pool_partition(&original_host, &host, port, use_tls, &resolved_rules);
+
+    #[cfg(feature = "http3")]
+    let h3_response = h3_attempt.is_some();
+    #[cfg(not(feature = "http3"))]
+    let h3_response = false;
 
     #[cfg(feature = "http3")]
     let upstream_result =
@@ -3140,13 +3163,7 @@ pub async fn handle_http_request(
             (parts, Some(body), None, None, wait_ms)
         } else if let Some((res, wait_ms)) = h3_attempt {
             let (parts, body) = res.into_parts();
-            (
-                parts,
-                None,
-                Some(full_body(body.clone())),
-                Some((body, 0)),
-                wait_ms,
-            )
+            (parts, None, Some(body), None, wait_ms)
         } else {
             let send_start = Instant::now();
             let res = match send_pooled_request(
@@ -3606,8 +3623,9 @@ pub async fn handle_http_request(
     #[rustfmt::skip] let response_breakpoint_can_buffer_body = response_breakpoint_can_buffer_body(response_breakpoint_enabled, is_websocket, is_sse, skip_binary_recording, breakpoint_capture_length, breakpoint_max_body_bytes) && !breakpoint_probe_exceeded;
     let response_breakpoint_header_only =
         response_breakpoint_enabled && !is_websocket && !response_breakpoint_can_buffer_body;
+    let h3_body_rule = h3_response && needs_body_processing(&response_resolved);
     let needs_processing = base_needs_processing || response_breakpoint_can_buffer_body;
-    let has_res_body_override = resolved_rules.res_body.is_some();
+    let has_res_body_override = response_resolved.res_body.is_some();
     let needs_res_body_read = needs_processing && !has_res_body_override;
     let metrics_only_forwarding = should_use_metrics_only_forwarding_mode(
         skip_binary_recording,
@@ -3619,7 +3637,7 @@ pub async fn handle_http_request(
     let mut res_body_too_large = breakpoint_probe_exceeded;
     let mut res_body_limit = max_body_buffer_size;
     if !is_sse && res_body_stream.is_none() {
-        res_body_stream = Some(res_body_incoming.take().unwrap().boxed());
+        res_body_stream = res_body_incoming.take().map(crate::server::box_proxy_body);
     }
     if needs_res_body_read
         && needs_processing
@@ -3628,14 +3646,21 @@ pub async fn handle_http_request(
         && pre_read_res.is_none()
         && !breakpoint_probe_exceeded
     {
-        if let Some(len) = res_content_length {
+        let capture_length = if h3_response {
+            breakpoint_capture_length
+        } else {
+            res_content_length
+        };
+        if let Some(len) = capture_length {
             if len > max_body_buffer_size {
                 res_body_too_large = true;
                 res_body_limit = max_body_buffer_size;
             } else {
                 let receive_start = Instant::now();
                 let body = res_body_stream.take().unwrap();
-                let limit = if response_breakpoint_can_buffer_body {
+                let limit = if h3_body_rule {
+                    max_body_buffer_size
+                } else if response_breakpoint_can_buffer_body {
                     breakpoint_max_body_bytes.min(max_body_buffer_size)
                 } else if !is_likely_text_content_type(&res_content_type) {
                     let probe = max_body_probe_size.min(max_body_buffer_size);
@@ -3648,7 +3673,14 @@ pub async fn handle_http_request(
                     max_body_buffer_size
                 };
                 res_body_limit = limit;
-                match if response_breakpoint_enabled {
+                match if h3_body_rule {
+                    read_body_with_trailers_bounded(body, limit, None)
+                        .await
+                        .map(|(body, trailers)| {
+                            breakpoint_response_trailers = trailers;
+                            body
+                        })
+                } else if response_breakpoint_enabled || h3_response {
                     super::breakpoint::read_breakpoint_body_bounded(body, limit)
                         .await
                         .map(|(body, trailers)| {
@@ -3666,6 +3698,13 @@ pub async fn handle_http_request(
                         res_body_too_large = true;
                         res_body_stream = Some(replay_body.boxed());
                     }
+                    Err(_) if h3_response => {
+                        return Ok(build_conn_error_and_record(
+                            "HTTP3_RESPONSE_BODY_READ_FAILED",
+                            "Upstream HTTP/3 response ended before completion".into(),
+                            None,
+                        ));
+                    }
                     Err(e) => {
                         return Err(BifrostError::Network(format!(
                             "Failed to read response body: {}",
@@ -3677,7 +3716,9 @@ pub async fn handle_http_request(
         } else {
             let receive_start = Instant::now();
             let body = res_body_stream.take().unwrap();
-            let limit = if !is_likely_text_content_type(&res_content_type) {
+            let limit = if h3_body_rule {
+                max_body_buffer_size
+            } else if !is_likely_text_content_type(&res_content_type) {
                 let probe = max_body_probe_size.min(max_body_buffer_size);
                 if probe == 0 {
                     max_body_buffer_size
@@ -3688,7 +3729,23 @@ pub async fn handle_http_request(
                 max_body_buffer_size
             };
             res_body_limit = limit;
-            match read_body_bounded(body, limit).await {
+            match if h3_body_rule {
+                read_body_with_trailers_bounded(body, limit, None)
+                    .await
+                    .map(|(body, trailers)| {
+                        breakpoint_response_trailers = trailers;
+                        body
+                    })
+            } else if h3_response {
+                super::breakpoint::read_breakpoint_body_bounded(body, limit)
+                    .await
+                    .map(|(body, trailers)| {
+                        breakpoint_response_trailers = trailers;
+                        body
+                    })
+            } else {
+                read_body_bounded(body, limit).await
+            } {
                 Ok(BoundedBody::Complete(bytes)) => {
                     let receive_ms = receive_start.elapsed().as_millis() as u64;
                     pre_read_res = Some((bytes, receive_ms));
@@ -3696,6 +3753,13 @@ pub async fn handle_http_request(
                 Ok(BoundedBody::Exceeded(replay_body)) => {
                     res_body_too_large = true;
                     res_body_stream = Some(replay_body.boxed());
+                }
+                Err(_) if h3_response => {
+                    return Ok(build_conn_error_and_record(
+                        "HTTP3_RESPONSE_BODY_READ_FAILED",
+                        "Upstream HTTP/3 response ended before completion".into(),
+                        None,
+                    ));
                 }
                 Err(e) => {
                     return Err(BifrostError::Network(format!(
@@ -3713,6 +3777,14 @@ pub async fn handle_http_request(
         || is_sse
         || !needs_processing
         || (res_body_too_large && needs_res_body_read);
+
+    if h3_body_rule && needs_res_body_read && res_body_too_large {
+        return Ok(build_conn_error_and_record(
+            "HTTP3_RESPONSE_RULE_BODY_BUDGET",
+            "An explicit response rule requires a complete body within the configured buffer budget".into(),
+            None,
+        ));
+    }
 
     if needs_res_body_read && res_body_too_large {
         let size_display = res_content_length
@@ -3944,7 +4016,9 @@ pub async fn handle_http_request(
         }
 
         if is_sse {
-            let mut res_body = res_body_incoming.take().unwrap().boxed();
+            let mut res_body = res_body_stream.take().unwrap_or_else(|| {
+                crate::server::box_proxy_body(res_body_incoming.take().unwrap())
+            });
             if response_breakpoint_enabled && !response_breakpoint_header_only {
                 match super::breakpoint::read_breakpoint_body_bounded(
                     res_body,
@@ -4981,7 +5055,11 @@ async fn handle_http_websocket(
     {
         if let Some(state) = admin_state.clone() {
             let peer_addr = peer_addr_from_client_ip(&ctx.client_ip);
-            return Ok(AdminRouter::handle(req, state, push_manager.clone(), peer_addr).await);
+            return Ok(
+                AdminRouter::handle(req, state, push_manager.clone(), peer_addr)
+                    .await
+                    .map(crate::server::box_proxy_body),
+            );
         }
     }
 
@@ -4989,7 +5067,11 @@ async fn handle_http_websocket(
         if let (Some(state), Some(push_manager)) = (admin_state.clone(), push_manager.clone()) {
             let req = rewrite_local_admin_websocket_request(req, &host);
             let peer_addr = peer_addr_from_client_ip(&ctx.client_ip);
-            return Ok(AdminRouter::handle(req, state, Some(push_manager), peer_addr).await);
+            return Ok(
+                AdminRouter::handle(req, state, Some(push_manager), peer_addr)
+                    .await
+                    .map(crate::server::box_proxy_body),
+            );
         }
     }
 

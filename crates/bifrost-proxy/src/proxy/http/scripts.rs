@@ -449,7 +449,7 @@ fn encode_stream_output(output: StreamScriptOutput) -> Bytes {
 }
 
 async fn send_stream_step(
-    tx: &mpsc::Sender<Result<Frame<Bytes>, hyper::Error>>,
+    tx: &mpsc::Sender<Result<Frame<Bytes>, crate::server::BodyError>>,
     step: StreamScriptStep,
 ) -> bool {
     if tx.is_closed() {
@@ -474,7 +474,7 @@ async fn send_stream_step(
 }
 
 async fn send_stream_script_error(
-    tx: &mpsc::Sender<Result<Frame<Bytes>, hyper::Error>>,
+    tx: &mpsc::Sender<Result<Frame<Bytes>, crate::server::BodyError>>,
     error: impl std::fmt::Display,
 ) {
     let data = serde_json::json!({
@@ -496,7 +496,7 @@ pub(in crate::proxy::http) fn create_response_stream_script_body(
     mut upstream: Option<BoxBody>,
     mut worker: StreamScriptWorker,
 ) -> BoxBody {
-    let (tx, rx) = mpsc::channel::<Result<Frame<Bytes>, hyper::Error>>(8);
+    let (tx, rx) = mpsc::channel::<Result<Frame<Bytes>, crate::server::BodyError>>(8);
 
     tokio::spawn(async move {
         if !send_stream_step(&tx, worker.take_initial_step()).await {

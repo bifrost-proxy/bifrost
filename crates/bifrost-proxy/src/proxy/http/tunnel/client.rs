@@ -14,7 +14,6 @@ use crate::ensure_crypto_provider;
 use crate::server::BoxBody;
 use crate::utils::upstream_stability::begin_network_attempt;
 use bytes::Bytes;
-use http_body_util::BodyExt;
 use hyper::body::{Body, Frame};
 use hyper::Request;
 use hyper_util::client::legacy::connect::dns::Name;
@@ -569,7 +568,9 @@ async fn send_pooled_request_with_protocol(
     match response {
         Ok(response) => {
             network_attempt.record_success();
-            Ok(response.map(|body| UpstreamPermitBody::new(body, permit, client).boxed()))
+            Ok(response.map(|body| {
+                crate::server::box_proxy_body(UpstreamPermitBody::new(body, permit, client))
+            }))
         }
         Err(error) => {
             let source_text = collect_error_source_chain(&error).join(" | ");

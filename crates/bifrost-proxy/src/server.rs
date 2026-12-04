@@ -1464,12 +1464,10 @@ async fn handle_request(
     }
 
     if is_trust_probe_proxy_configured_request(&req) {
-        return Ok(handle_trust_probe_proxy_configured_request(
-            req,
-            peer_addr,
-            push_manager.as_ref(),
-        )
-        .await);
+        return Ok(convert_admin_response(
+            handle_trust_probe_proxy_configured_request(req, peer_addr, push_manager.as_ref())
+                .await,
+        ));
     }
 
     if is_proxy_request_to_trust_probe_direct_target(&req) {
@@ -1792,7 +1790,24 @@ async fn handle_request(
     }
 }
 
-pub type BoxBody = http_body_util::combinators::BoxBody<Bytes, hyper::Error>;
+#[derive(Debug, thiserror::Error)]
+pub enum BodyError {
+    #[error(transparent)]
+    Hyper(#[from] hyper::Error),
+    #[error(transparent)]
+    Upstream(#[from] bifrost_core::BifrostError),
+}
+
+pub type BoxBody = http_body_util::combinators::BoxBody<Bytes, BodyError>;
+
+pub fn box_proxy_body<B>(body: B) -> BoxBody
+where
+    B: hyper::body::Body<Data = Bytes> + Send + Sync + 'static,
+    B::Error: Into<BodyError>,
+{
+    use http_body_util::BodyExt;
+    body.map_err(Into::into).boxed()
+}
 
 pub fn empty_body() -> BoxBody {
     use http_body_util::{BodyExt, Empty};
@@ -2151,7 +2166,7 @@ fn convert_admin_response(
     response: Response<http_body_util::combinators::BoxBody<Bytes, hyper::Error>>,
 ) -> Response<BoxBody> {
     let (parts, body) = response.into_parts();
-    Response::from_parts(parts, body)
+    Response::from_parts(parts, box_proxy_body(body))
 }
 
 #[cfg(test)]

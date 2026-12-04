@@ -1,5 +1,7 @@
 use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
-use std::sync::Arc;
+use std::pin::Pin;
+use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll};
 use std::time::Duration;
 
 use crate::dns::DnsResolver;
@@ -7,6 +9,8 @@ use crate::ensure_crypto_provider;
 use bifrost_core::{BifrostError, Result};
 use bytes::{Buf, Bytes};
 use h3::client::SendRequest;
+use http_body_util::{combinators::UnsyncBoxBody, BodyExt, StreamBody};
+use hyper::body::{Body, Frame};
 use hyper::{Request, Response};
 use quinn::{ClientConfig, Endpoint};
 use tokio_rustls::rustls::client::danger::{
@@ -14,10 +18,65 @@ use tokio_rustls::rustls::client::danger::{
 };
 use tokio_rustls::rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use tokio_rustls::rustls::{DigitallySignedStruct, RootCertStore, SignatureScheme};
-use tracing::{debug, info, warn};
+use tracing::{debug, info};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_RESPONSE_SIZE: usize = 100 * 1024 * 1024;
+// Flow control limits bytes in flight, not the total size of a download.
+const STREAM_RECEIVE_WINDOW_BYTES: u32 = 2 * 1024 * 1024;
+const CONNECTION_RECEIVE_WINDOW_BYTES: u32 = 4 * 1024 * 1024;
+
+#[derive(Debug, thiserror::Error)]
+pub enum H3RequestError {
+    #[error(transparent)]
+    BeforeSend(BifrostError),
+    #[error(transparent)]
+    SendStarted(BifrostError),
+}
+
+impl H3RequestError {
+    fn into_inner(self) -> BifrostError {
+        match self {
+            Self::BeforeSend(error) | Self::SendStarted(error) => error,
+        }
+    }
+}
+
+/// Supply Sync for Hyper's response body without queueing or prefetching.
+/// Only the downstream's exclusive poll accesses the inner body.
+pub struct StreamingResponseBody(Mutex<Option<UnsyncBoxBody<Bytes, BifrostError>>>);
+
+impl Body for StreamingResponseBody {
+    type Data = Bytes;
+    type Error = BifrostError;
+
+    fn poll_frame(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Bytes>>>> {
+        let inner = self.get_mut().0.get_mut().expect("body cannot be poisoned");
+        let Some(body) = inner.as_mut() else {
+            return Poll::Ready(None);
+        };
+        let result = Pin::new(body).poll_frame(cx);
+        if matches!(result, Poll::Ready(None | Some(Err(_)))) {
+            *inner = None;
+        }
+        result
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.0.lock().expect("body cannot be poisoned").is_none()
+    }
+}
+
+struct DriverTask(tokio::task::JoinHandle<()>);
+
+impl Drop for DriverTask {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
 
 pub struct Http3Client {
     endpoint: Endpoint,
@@ -57,6 +116,9 @@ impl Http3Client {
         let mut transport_config = quinn::TransportConfig::default();
         transport_config.max_idle_timeout(Some(Duration::from_secs(30).try_into().unwrap()));
         transport_config.keep_alive_interval(Some(Duration::from_secs(10)));
+        transport_config
+            .stream_receive_window(STREAM_RECEIVE_WINDOW_BYTES.into())
+            .receive_window(CONNECTION_RECEIVE_WINDOW_BYTES.into());
         client_config.transport_config(Arc::new(transport_config));
 
         let mut endpoint = Endpoint::client("[::]:0".parse().unwrap())
@@ -91,6 +153,31 @@ impl Http3Client {
         addr: SocketAddr,
         req: Request<Bytes>,
     ) -> Result<Response<Bytes>> {
+        let (parts, mut body) = self
+            .request_stream_to_addr(host, addr, req)
+            .await
+            .map_err(H3RequestError::into_inner)?
+            .into_parts();
+        let mut bytes = Vec::new();
+        while let Some(frame) = body.frame().await {
+            if let Ok(chunk) = frame?.into_data() {
+                if chunk.len() > MAX_RESPONSE_SIZE.saturating_sub(bytes.len()) {
+                    return Err(BifrostError::Network(
+                        "HTTP/3 buffered response exceeded its byte budget".into(),
+                    ));
+                }
+                bytes.extend_from_slice(&chunk);
+            }
+        }
+        Ok(Response::from_parts(parts, Bytes::from(bytes)))
+    }
+
+    pub async fn request_stream_to_addr(
+        &self,
+        host: &str,
+        addr: SocketAddr,
+        req: Request<Bytes>,
+    ) -> std::result::Result<Response<StreamingResponseBody>, H3RequestError> {
         info!("[HTTP/3 Client] Connecting to {} ({}) via QUIC", host, addr);
 
         let connection = tokio::time::timeout(CONNECT_TIMEOUT, async {
@@ -101,7 +188,12 @@ impl Http3Client {
                 .map_err(|e| BifrostError::Network(format!("QUIC connection failed: {}", e)))
         })
         .await
-        .map_err(|_| BifrostError::Network(format!("Connection timeout to {}", host)))??;
+        .map_err(|_| {
+            H3RequestError::BeforeSend(BifrostError::Network(format!(
+                "Connection timeout to {host}"
+            )))
+        })?
+        .map_err(H3RequestError::BeforeSend)?;
 
         info!(
             "[HTTP/3 Client] QUIC connection established to {} (RTT: {:?})",
@@ -110,23 +202,18 @@ impl Http3Client {
         );
 
         let quinn_conn = h3_quinn::Connection::new(connection);
-        let (mut driver, send_request) = h3::client::new(quinn_conn)
-            .await
-            .map_err(|e| BifrostError::Network(format!("H3 handshake failed: {}", e)))?;
+        let (mut driver, send_request) = h3::client::new(quinn_conn).await.map_err(|e| {
+            H3RequestError::BeforeSend(BifrostError::Network(format!("H3 handshake failed: {e}")))
+        })?;
 
         info!("[HTTP/3 Client] HTTP/3 connection ready to {}", host);
 
-        let response = Self::send_request(send_request, req.clone()).await?;
-        driver.wait_idle().await;
-
-        info!(
-            "[HTTP/3 Client] Response from {}: {} {}",
-            host,
-            response.status(),
-            req.uri()
-        );
-
-        Ok(response)
+        let driver = DriverTask(tokio::spawn(async move {
+            driver.wait_idle().await;
+        }));
+        Self::send_request(send_request, req, driver, self.endpoint.clone())
+            .await
+            .map_err(H3RequestError::SendStarted)
     }
 
     pub async fn resolve_target_addr(
@@ -155,90 +242,57 @@ impl Http3Client {
     async fn send_request(
         mut send_request: SendRequest<h3_quinn::OpenStreams, Bytes>,
         req: Request<Bytes>,
-    ) -> Result<Response<Bytes>> {
-        let uri = req.uri().clone();
-        let method = req.method().clone();
-        let body = req.body().clone();
-
-        debug!(
-            "[HTTP/3 Client] Sending request: {} {} (body: {} bytes)",
-            method,
-            uri,
-            body.len()
-        );
-
-        let (parts, _) = req.into_parts();
-        let h3_req = Request::from_parts(parts, ());
-
+        driver: DriverTask,
+        endpoint: Endpoint,
+    ) -> Result<Response<StreamingResponseBody>> {
+        let (parts, body) = req.into_parts();
         let mut stream = send_request
-            .send_request(h3_req)
+            .send_request(Request::from_parts(parts, ()))
             .await
-            .map_err(|e| BifrostError::Network(format!("Failed to send H3 request: {}", e)))?;
-
+            .map_err(|e| BifrostError::Network(format!("Failed to send H3 request: {e}")))?;
         if !body.is_empty() {
             stream
                 .send_data(body)
                 .await
-                .map_err(|e| BifrostError::Network(format!("Failed to send H3 body: {}", e)))?;
+                .map_err(|e| BifrostError::Network(format!("Failed to send H3 body: {e}")))?;
         }
-
         stream
             .finish()
             .await
-            .map_err(|e| BifrostError::Network(format!("Failed to finish H3 request: {}", e)))?;
-
-        debug!("[HTTP/3 Client] Request sent, waiting for response...");
-
+            .map_err(|e| BifrostError::Network(format!("Failed to finish H3 request: {e}")))?;
         let response = stream
             .recv_response()
             .await
-            .map_err(|e| BifrostError::Network(format!("Failed to receive H3 response: {}", e)))?;
-
-        let status = response.status();
-        let headers = response.headers().clone();
-
-        debug!(
-            "[HTTP/3 Client] Received response headers: {} (headers: {})",
-            status,
-            headers.len()
-        );
-
-        let mut body_data = Vec::new();
-        while let Some(mut data) = stream
-            .recv_data()
-            .await
-            .map_err(|e| BifrostError::Network(format!("Failed to receive H3 body: {}", e)))?
-        {
-            while data.has_remaining() {
-                let chunk = data.chunk();
-                body_data.extend_from_slice(chunk);
-                data.advance(chunk.len());
-
-                if body_data.len() > MAX_RESPONSE_SIZE {
-                    warn!(
-                        "[HTTP/3 Client] Response body too large, truncating at {} bytes",
-                        MAX_RESPONSE_SIZE
-                    );
-                    break;
+            .map_err(|e| BifrostError::Network(format!("Failed to receive H3 response: {e}")))?;
+        let state = (stream, send_request, driver, endpoint, false);
+        let frames = futures_util::stream::try_unfold(state, |mut state| async move {
+            if state.4 {
+                return Ok(None);
+            }
+            loop {
+                match state.0.recv_data().await {
+                    Ok(Some(mut data)) if data.has_remaining() => {
+                        let len = data.remaining();
+                        return Ok(Some((Frame::data(data.copy_to_bytes(len)), state)));
+                    }
+                    Ok(Some(_)) => continue,
+                    Ok(None) => break,
+                    Err(e) => {
+                        return Err(BifrostError::Network(format!(
+                            "Failed to receive H3 body: {e}"
+                        )))
+                    }
                 }
             }
-        }
-
-        debug!(
-            "[HTTP/3 Client] Received response body: {} bytes",
-            body_data.len()
-        );
-
-        let mut builder = Response::builder().status(status);
-        for (key, value) in headers.iter() {
-            builder = builder.header(key, value);
-        }
-
-        let response = builder
-            .body(Bytes::from(body_data))
-            .map_err(|e| BifrostError::Parse(format!("Failed to build response: {}", e)))?;
-
-        Ok(response)
+            let trailers = state.0.recv_trailers().await.map_err(|e| {
+                BifrostError::Network(format!("Failed to receive H3 trailers: {e}"))
+            })?;
+            state.4 = true;
+            Ok(trailers.map(|trailers| (Frame::trailers(trailers), state)))
+        });
+        Ok(response.map(|()| {
+            StreamingResponseBody(Mutex::new(Some(StreamBody::new(frames).boxed_unsync())))
+        }))
     }
 
     pub async fn check_h3_support(host: &str, port: u16) -> Result<bool> {
@@ -405,6 +459,7 @@ mod tests {
             .endpoint
             .set_default_client_config(ClientConfig::new(Arc::new(client_config)));
 
+        let (first_read, wait_for_first_read) = tokio::sync::oneshot::channel();
         let upstream = async {
             let quic = server.accept().await.unwrap().await.unwrap();
             let mut h3 =
@@ -441,9 +496,19 @@ mod tests {
                 )
                 .await
                 .unwrap();
-            for chunk in [Bytes::from_static(b"first "), Bytes::from_static(b"second")] {
-                stream.send_data(chunk).await.unwrap();
-            }
+            stream
+                .send_data(Bytes::from_static(b"first "))
+                .await
+                .unwrap();
+            wait_for_first_read.await.unwrap();
+            stream
+                .send_data(Bytes::from_static(b"second"))
+                .await
+                .unwrap();
+            let mut trailers = hyper::HeaderMap::new();
+            trailers.append("x-test-trailer", "complete".parse().unwrap());
+            trailers.append("x-test-trailer", "second-value".parse().unwrap());
+            stream.send_trailers(trailers).await.unwrap();
             stream.finish().await.unwrap();
             quic.closed().await;
         };
@@ -454,15 +519,40 @@ mod tests {
             .header("content-type", "text/plain")
             .body(Bytes::from_static(b"hello HTTP/3"))
             .unwrap();
-        let (response, ()) = tokio::time::timeout(Duration::from_secs(5), async {
-            tokio::join!(client.request_to_addr(host, addr, request), upstream)
+        let downstream = async {
+            let mut response = client
+                .request_stream_to_addr(host, addr, request)
+                .await
+                .unwrap();
+            assert_eq!(response.status(), 201);
+            assert_eq!(response.headers()["x-test-upstream"], "h3");
+            let mut prefix = Vec::new();
+            while prefix.len() < 6 {
+                let data = response
+                    .body_mut()
+                    .frame()
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .into_data()
+                    .unwrap();
+                prefix.extend_from_slice(&data);
+            }
+            assert_eq!(prefix, b"first ");
+            first_read.send(()).unwrap();
+            let rest = response.into_body().collect().await.unwrap();
+            let trailers = rest.trailers().unwrap().get_all("x-test-trailer");
+            assert_eq!(
+                trailers.iter().collect::<Vec<_>>(),
+                vec!["complete", "second-value"]
+            );
+            assert_eq!(rest.to_bytes(), Bytes::from_static(b"second"));
+        };
+        tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(downstream, upstream)
         })
         .await
         .expect("HTTP/3 fixture round trip timed out");
-        let response = response.unwrap();
-        assert_eq!(response.status(), 201);
-        assert_eq!(response.headers()["x-test-upstream"], "h3");
-        assert_eq!(response.into_body(), Bytes::from_static(b"first second"));
     }
 
     #[tokio::test]

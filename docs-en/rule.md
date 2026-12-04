@@ -18,6 +18,10 @@ internal-api.example.test https://10.37.102.138:8080 upstreamUnsafeSsl://true
 api.example.com/v1/users tlsIntercept:// host://127.0.0.1:3000
 ```
 
+## Upstream HTTP/3
+
+For matching traffic, `http3://` (also `h3://`) lets Bifrost try HTTP/3 to the origin. Responses stream by default without a total download size limit. Optional body capture can stop buffering and continue forwarding the original response. Explicit rules that need a complete body report a failure if the body cannot be buffered within the configured budget. Bifrost can fall back to HTTP/1.1 or HTTP/2 before it starts sending the upstream request, not after.
+
 ## Rule Types
 
 - Routing operations such as `host://`, `proxy://`, `http://`, `https://`, `ws://`, and `wss://` decide where traffic goes.
