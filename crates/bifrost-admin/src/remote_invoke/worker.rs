@@ -56,6 +56,8 @@ use super::types::{
 };
 use crate::state::SharedAdminState;
 
+use super::audit_log::{worker_failed, worker_opened, worker_policy_denied, worker_undecodable};
+
 const HEARTBEAT_INTERVAL_SECS: u64 = 25;
 const SSE_IDLE_TIMEOUT_MULTIPLIER: u64 = 3;
 const INITIAL_RECONNECT_DELAY_MS: u64 = 1000;
@@ -79,6 +81,20 @@ fn normalize_registration_session_token(token: Option<String>) -> Option<String>
         .map(|value| value.trim().to_string())
         .filter(|value| !value.is_empty())
 }
+
+fn log_call_open_execution(call_id: &str, grant_id: &str, command: &RemoteCommand) {
+    worker_opened(
+        call_id,
+        command.kind,
+        grant_id,
+        command.args_json.as_deref().map_or(0, str::len),
+        command.query.is_some(),
+    );
+}
+
+#[cfg(test)]
+#[path = "worker/logging_tests.rs"]
+mod logging_tests;
 
 struct TimestampedPairing {
     request: PairingRequest,
@@ -2935,12 +2951,7 @@ impl RemoteInvokeWorker {
         ) {
             Ok(command) => command,
             Err(error) => {
-                warn!(
-                    call_id = %call_id,
-                    grant_id = %grant_id,
-                    error = %error,
-                    "failed to decrypt call_open command payload"
-                );
+                worker_undecodable(&call_id, &grant_id, command_kind);
                 self.send_call_exit(&call_id, -2, Some(error.to_string()), None, None, 0)
                     .await;
                 return;
@@ -2983,12 +2994,7 @@ impl RemoteInvokeWorker {
             &grant_id,
             &self.executor,
         ) {
-            warn!(
-                call_id = %call_id,
-                grant_id = %grant_id,
-                %reason,
-                "SECURITY: shell command rejected by grant policy binding"
-            );
+            worker_policy_denied(&call_id, &grant_id, command_kind);
             self.send_call_exit(&call_id, -2, Some(reason), None, None, 0)
                 .await;
             return;
@@ -3005,14 +3011,7 @@ impl RemoteInvokeWorker {
                 .unwrap_or_default()
         };
 
-        info!(
-            call_id = %call_id,
-            grant_id = %grant_id,
-            command = %command.summary_label(),
-            args_json = ?command.args_json,
-            query = ?command.query,
-            "executing remote command via call_open"
-        );
+        log_call_open_execution(&call_id, &grant_id, &command);
 
         // P0-2: enforce `max_active_calls`. Each in-flight call spawns a task
         // that holds a 64 MiB session ring plus per-stream buffers and a child
@@ -3407,7 +3406,7 @@ impl RemoteInvokeWorker {
                         active_calls.write().remove(&cid);
                         return;
                     }
-                    error!(error = %e, call_id = %cid, "remote command execution failed");
+                    worker_failed(&cid, command_kind_for_stream, duration_ms);
                     // PR#8-followup: the success branch already finalizes the
                     // session ring on Done; the error branch previously skipped
                     // finalize, leaking the 128 MiB ring forever. Close it now

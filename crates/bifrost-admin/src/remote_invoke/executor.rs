@@ -20,6 +20,7 @@ use tracing::{debug, info, warn};
 use crate::query_service::AdminQueryService;
 use crate::state::SharedAdminState;
 
+use super::audit_log::{log_executor, ExecutorEvent};
 use super::types::{is_allowed_command, RemoteCommand, RemoteInvokeResponse, ShellExecMode};
 
 const MAX_ID_LEN: usize = 20;
@@ -342,10 +343,7 @@ impl RemoteInvokeExecutor {
                     let command_label = command.summary_label().to_string();
                     if !is_allowed_command(&command_label) {
                         let stderr = format!("command '{}' is not allowed", command_label);
-                        warn!(
-                            command = %command_label,
-                            "remote invoke rejected: command not in whitelist"
-                        );
+                        log_executor(command.kind, ExecutorEvent::NotAllowlisted);
                         Err(BifrostError::Config(stderr))
                     } else if let Some(query) = &command.query {
                         self.validate_query(query)?;
@@ -384,11 +382,12 @@ impl RemoteInvokeExecutor {
         match query_result {
             Ok(body) => {
                 let stdout_digest = (!body.is_empty()).then(|| sha1_hex(&body));
-                debug!(
-                    command = %command.summary_label(),
-                    duration_ms,
-                    body_len = body.len(),
-                    "remote invoke completed"
+                log_executor(
+                    command.kind,
+                    ExecutorEvent::Completed {
+                        duration_ms,
+                        body_len: body.len(),
+                    },
                 );
                 Ok(RemoteInvokeResponse {
                     exit_code: 0,
@@ -402,11 +401,12 @@ impl RemoteInvokeExecutor {
             }
             Err(e) => {
                 let stderr = e.to_string();
-                warn!(
-                    command = %command.summary_label(),
-                    duration_ms,
-                    error = %stderr,
-                    "remote invoke failed"
+                log_executor(
+                    command.kind,
+                    ExecutorEvent::Failed {
+                        duration_ms,
+                        error_bytes: stderr.len(),
+                    },
                 );
                 Ok(RemoteInvokeResponse {
                     exit_code: -1,
