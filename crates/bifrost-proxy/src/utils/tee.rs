@@ -14,7 +14,7 @@ use hyper::body::{Body, Frame, Incoming};
 use memchr::memchr;
 use tokio::time::Sleep;
 
-use crate::server::BoxBody;
+use crate::server::{box_proxy_body, BodyError, BoxBody};
 mod buffered_response_store;
 mod openai_like;
 mod socket_summary;
@@ -71,6 +71,7 @@ struct TeeBodyDropGuard {
     total_bytes: usize,
     pending_traffic_bytes: usize,
     finished: bool,
+    upstream_failed: bool,
     buffer: BytesMut,
     max_body_size: usize,
     content_encoding: Option<String>,
@@ -158,11 +159,16 @@ impl TeeBodyDropGuard {
                 StoredResponseBodies::default()
             };
 
+            let upstream_failed = self.upstream_failed;
             let body_bytes = self.total_bytes;
             let total_bytes = body_bytes + self.response_headers_size;
             state.update_traffic_by_id(&self.record_id, move |record| {
                 record.response_size = total_bytes;
                 record.download_bytes = body_bytes;
+                if upstream_failed && record.error_message.is_none() {
+                    record.error_message =
+                        Some("Upstream HTTP/3 response ended before completion".into());
+                }
                 if let Some(ref mut timing) = record.timing {
                     if timing.first_byte_ms.is_none() {
                         timing.first_byte_ms = Some(record.duration_ms);
@@ -230,6 +236,7 @@ impl<B> TeeBody<B> {
                 total_bytes: 0,
                 pending_traffic_bytes: 0,
                 finished: false,
+                upstream_failed: false,
                 buffer: BytesMut::with_capacity(8192),
                 max_body_size: max_size,
                 content_encoding: options.content_encoding,
@@ -243,7 +250,7 @@ impl<B> TeeBody<B> {
 
     pub fn boxed(self) -> BoxBody
     where
-        B: Body<Data = Bytes, Error = hyper::Error> + Send + Sync + 'static,
+        B: Body<Data = Bytes, Error = BodyError> + Send + Sync + 'static,
     {
         BodyExt::boxed(self)
     }
@@ -251,10 +258,10 @@ impl<B> TeeBody<B> {
 
 impl<B> Body for TeeBody<B>
 where
-    B: Body<Data = Bytes, Error = hyper::Error>,
+    B: Body<Data = Bytes, Error = BodyError>,
 {
     type Data = Bytes;
-    type Error = hyper::Error;
+    type Error = BodyError;
 
     fn poll_frame(
         mut self: Pin<&mut Self>,
@@ -315,6 +322,7 @@ where
                 Poll::Ready(Some(Ok(frame)))
             }
             Poll::Ready(Some(Err(e))) => {
+                self.guard.upstream_failed = matches!(&e, BodyError::Upstream(_));
                 self.guard.finished = true;
                 self.guard.store_body_and_update_record();
                 Poll::Ready(Some(Err(e)))
@@ -338,7 +346,7 @@ where
 }
 
 pub fn create_tee_body_with_store(
-    body: impl Body<Data = Bytes, Error = hyper::Error> + Send + Sync + 'static,
+    body: impl Body<Data = Bytes, Error = BodyError> + Send + Sync + 'static,
     admin_state: Option<Arc<AdminState>>,
     record_id: String,
     options: TeeBodyCaptureOptions,
@@ -410,7 +418,7 @@ impl<B> MetricsBody<B> {
 
     fn boxed(self) -> BoxBody
     where
-        B: Body<Data = Bytes, Error = hyper::Error> + Send + Sync + 'static,
+        B: Body<Data = Bytes, Error = BodyError> + Send + Sync + 'static,
     {
         BodyExt::boxed(self)
     }
@@ -418,10 +426,10 @@ impl<B> MetricsBody<B> {
 
 impl<B> Body for MetricsBody<B>
 where
-    B: Body<Data = Bytes, Error = hyper::Error>,
+    B: Body<Data = Bytes, Error = BodyError>,
 {
     type Data = Bytes;
-    type Error = hyper::Error;
+    type Error = BodyError;
 
     fn poll_frame(
         mut self: Pin<&mut Self>,
@@ -460,7 +468,7 @@ where
 }
 
 pub fn create_metrics_body(
-    body: impl Body<Data = Bytes, Error = hyper::Error> + Send + Sync + 'static,
+    body: impl Body<Data = Bytes, Error = BodyError> + Send + Sync + 'static,
     admin_state: Option<Arc<AdminState>>,
     traffic_type: Option<TrafficType>,
 ) -> BoxBody {
@@ -552,13 +560,13 @@ impl Drop for RequestTeeBodyDropGuard {
 }
 
 pub struct RequestTeeBody {
-    inner: Pin<Box<dyn Body<Data = Bytes, Error = hyper::Error> + Send + Sync>>,
+    inner: Pin<Box<dyn Body<Data = Bytes, Error = BodyError> + Send + Sync>>,
     guard: RequestTeeBodyDropGuard,
 }
 
 impl Body for RequestTeeBody {
     type Data = Bytes;
-    type Error = hyper::Error;
+    type Error = BodyError;
 
     fn poll_frame(
         mut self: Pin<&mut Self>,
@@ -601,12 +609,17 @@ impl Body for RequestTeeBody {
     }
 }
 
-pub fn create_request_tee_body(
-    body: impl Body<Data = Bytes, Error = hyper::Error> + Send + Sync + 'static,
+pub fn create_request_tee_body<B>(
+    body: B,
     admin_state: Option<Arc<AdminState>>,
     record_id: String,
     content_encoding: Option<String>,
-) -> (BoxBody, BodyCaptureHandle) {
+) -> (BoxBody, BodyCaptureHandle)
+where
+    B: Body<Data = Bytes> + Send + Sync + 'static,
+    B::Error: Into<BodyError>,
+{
+    let body = box_proxy_body(body);
     let capture = BodyCaptureHandle {
         state: Arc::new(Mutex::new(BodyCaptureState {
             body_ref: None,
@@ -880,7 +893,7 @@ pub struct SseTeeOptions {
 
 impl<B> SseTeeBody<B>
 where
-    B: Body<Data = Bytes, Error = hyper::Error> + Unpin + Send + Sync + 'static,
+    B: Body<Data = Bytes, Error = BodyError> + Unpin + Send + Sync + 'static,
 {
     pub fn new(
         inner: B,
@@ -978,10 +991,10 @@ where
 
 impl<B> Body for SseTeeBody<B>
 where
-    B: Body<Data = Bytes, Error = hyper::Error> + Unpin + Send + Sync + 'static,
+    B: Body<Data = Bytes, Error = BodyError> + Unpin + Send + Sync + 'static,
 {
     type Data = Bytes;
-    type Error = hyper::Error;
+    type Error = BodyError;
 
     fn poll_frame(
         mut self: Pin<&mut Self>,
@@ -1075,7 +1088,7 @@ pub fn create_sse_tee_body<B>(
     mut options: SseTeeOptions,
 ) -> SseTeeBody<B>
 where
-    B: Body<Data = Bytes, Error = hyper::Error> + Unpin + Send + Sync + 'static,
+    B: Body<Data = Bytes, Error = BodyError> + Unpin + Send + Sync + 'static,
 {
     options.max_buffer_size = options
         .max_buffer_size
@@ -1152,6 +1165,7 @@ mod tests {
             total_bytes: 128,
             pending_traffic_bytes: 64,
             finished: false,
+            upstream_failed: false,
             buffer: BytesMut::new(),
             max_body_size: DEFAULT_MAX_BODY_BUFFER_SIZE,
             content_encoding: None,
@@ -1174,6 +1188,7 @@ mod tests {
             total_bytes: 128,
             pending_traffic_bytes: 64,
             finished: false,
+            upstream_failed: false,
             buffer: BytesMut::new(),
             max_body_size: DEFAULT_MAX_BODY_BUFFER_SIZE,
             content_encoding: None,

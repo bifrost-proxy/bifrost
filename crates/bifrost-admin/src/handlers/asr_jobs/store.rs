@@ -1731,13 +1731,10 @@ fn summarize_task_records(
 fn cleanable_source_audio_totals(task: &AsrDirectoryTask, store: &FileStore) -> (usize, u64) {
     store
         .files
-        .values()
-        .filter(|record| is_cleanable_source_audio_record(task, record))
-        .fold((0usize, 0u64), |(count, bytes), record| {
-            (
-                count + 1,
-                bytes + source_size(&record.source_path).or(record.source_size).unwrap_or(0),
-            )
+        .iter()
+        .filter_map(|(key, record)| cleanable_source_audio_size(task, key, record))
+        .fold((0usize, 0u64), |(count, bytes), size| {
+            (count + 1, bytes + size)
         })
 }
 
@@ -1804,18 +1801,53 @@ fn path_matches_recorded_identity(
         })
 }
 
-fn is_cleanable_source_audio_record(task: &AsrDirectoryTask, record: &FileRecord) -> bool {
-    record.status == FileStatus::Success
-        && record.source_path.is_file()
-        && source_path_is_under_audio_dir(&task.audio_dir, &record.source_path)
-        && record
+fn cleanable_source_audio_size(
+    task: &AsrDirectoryTask,
+    key: &str,
+    record: &FileRecord,
+) -> Option<u64> {
+    if record.status != FileStatus::Success
+        || !record
             .output_text_path
             .as_ref()
             .is_some_and(|path| path.is_file())
-        && record
+        || !record
             .output_timeline_path
             .as_ref()
             .is_some_and(|path| path.is_file())
+    {
+        return None;
+    }
+
+    let recorded_size = record.source_size?;
+    let recorded_modified_ms = record.source_modified_ms?;
+    let source = record.source_path.canonicalize().ok()?;
+    if !source.starts_with(task.audio_dir.canonicalize().ok()?) {
+        return None;
+    }
+
+    let metadata = std::fs::symlink_metadata(&record.source_path).ok()?;
+    if !metadata.is_file() || metadata.len() != recorded_size {
+        return None;
+    }
+    let modified_ms = metadata
+        .modified()
+        .ok()?
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?
+        .as_millis() as u64;
+
+    // Compression keeps the recording's original mtime in the record for
+    // chronology; the store key binds the actual FLAC file's mtime instead.
+    match &record.source_compression {
+        Some(compression) if compression.compressed_size_bytes != recorded_size => return None,
+        None if modified_ms != recorded_modified_ms => return None,
+        _ => {}
+    }
+    if key != source_key_from_identity(&source, Some(recorded_size), Some(modified_ms)) {
+        return None;
+    }
+    Some(recorded_size)
 }
 
 fn source_path_is_under_audio_dir(audio_dir: &Path, source_path: &Path) -> bool {
@@ -1829,25 +1861,21 @@ fn cleanup_task_source_audio(task: &AsrDirectoryTask) -> CleanupSourceAudioRespo
     let store = load_file_store(&task.id);
     let mut deleted_files = 0usize;
     let mut deleted_bytes = 0u64;
-    let mut skipped_files = 0usize;
-    let mut skipped_bytes = 0u64;
+    let mut skipped = BTreeMap::<&Path, u64>::new();
     let mut failed_files = Vec::new();
 
-    for record in store.files.values() {
-        if !record.source_path.exists() {
-            continue;
-        }
-        let size = source_size(&record.source_path)
-            .or(record.source_size)
-            .unwrap_or(0);
-        if !is_cleanable_source_audio_record(task, record) {
-            if record.source_path.is_file() && is_audio_file(&record.source_path) {
-                skipped_files += 1;
-                skipped_bytes += size;
+    for (key, record) in &store.files {
+        let path = record.source_path.as_path();
+        let Some(size) = cleanable_source_audio_size(task, key, record) else {
+            if path.is_file() && is_audio_file(path) {
+                skipped.insert(path, source_size(path).unwrap_or(0));
             }
             continue;
-        }
-        match std::fs::remove_file(&record.source_path) {
+        };
+        // A stale historical record for this path may have been encountered
+        // before its current record. Count the file only once.
+        skipped.remove(path);
+        match std::fs::remove_file(path) {
             Ok(()) => {
                 deleted_files += 1;
                 deleted_bytes += size;
@@ -1874,8 +1902,8 @@ fn cleanup_task_source_audio(task: &AsrDirectoryTask) -> CleanupSourceAudioRespo
         ok,
         deleted_files,
         deleted_bytes,
-        skipped_files,
-        skipped_bytes,
+        skipped_files: skipped.len(),
+        skipped_bytes: skipped.values().sum(),
         failed_files,
         summary,
         message,
@@ -1990,12 +2018,16 @@ fn file_record_from_info(task_id: &str, path: &Path, source_info: &SourceAudioIn
 
 fn source_key(path: &Path) -> String {
     let absolute = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    source_key_from_identity(&absolute, source_size(path), source_modified_ms(path))
+}
+
+fn source_key_from_identity(path: &Path, size: Option<u64>, modified_ms: Option<u64>) -> String {
     let mut hasher = Sha1::new();
-    hasher.update(absolute.to_string_lossy().as_bytes());
-    if let Some(size) = source_size(path) {
+    hasher.update(path.to_string_lossy().as_bytes());
+    if let Some(size) = size {
         hasher.update(size.to_le_bytes());
     }
-    if let Some(modified_ms) = source_modified_ms(path) {
+    if let Some(modified_ms) = modified_ms {
         hasher.update(modified_ms.to_le_bytes());
     }
     format!("{:x}", hasher.finalize())

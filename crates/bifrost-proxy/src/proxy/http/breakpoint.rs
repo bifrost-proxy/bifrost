@@ -107,9 +107,9 @@ pub fn body_limit(state: &Option<Arc<AdminState>>, enabled: bool, fallback: usiz
 pub async fn read_breakpoint_body_bounded<B>(
     mut body: B,
     max_bytes: usize,
-) -> Result<(crate::utils::bounded::BoundedBody<B>, Option<HeaderMap>), hyper::Error>
+) -> Result<(crate::utils::bounded::BoundedBody<B>, Option<HeaderMap>), B::Error>
 where
-    B: hyper::body::Body<Data = Bytes, Error = hyper::Error> + Unpin + Send + Sync + 'static,
+    B: hyper::body::Body<Data = Bytes> + Unpin,
 {
     use crate::utils::bounded::{BoundedBody, PrefixReplayBody};
     use http_body_util::BodyExt;
@@ -162,7 +162,7 @@ pub fn replay_breakpoint_body(bytes: Bytes, trailers: Option<HeaderMap>) -> BoxB
     use http_body_util::{BodyExt, StreamBody};
     if let Some(trailers) = trailers {
         let frames = vec![
-            Ok::<_, hyper::Error>(hyper::body::Frame::data(bytes)),
+            Ok::<_, crate::server::BodyError>(hyper::body::Frame::data(bytes)),
             Ok(hyper::body::Frame::trailers(trailers)),
         ];
         StreamBody::new(futures_util::stream::iter(frames)).boxed()

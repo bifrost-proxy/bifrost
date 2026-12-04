@@ -1,5 +1,6 @@
 #![cfg(feature = "http3")]
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -8,6 +9,8 @@ use bifrost_proxy::{
 };
 use bifrost_tls::{generate_root_ca, init_crypto_provider, DynamicCertGenerator, TlsConfig};
 use bytes::Bytes;
+use http_body_util::{BodyExt, Empty};
+use hyper_util::rt::TokioIo;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::sync::oneshot;
@@ -52,7 +55,21 @@ fn pick_udp_port() -> u16 {
 }
 
 async fn start_h3_origin(port: u16, expected_connections: usize, ready_tx: oneshot::Sender<()>) {
-    start_h3_origin_with_host(port, expected_connections, ready_tx, None).await;
+    start_h3_origin_with_host(port, expected_connections, ready_tx, None, None).await;
+}
+
+struct StreamingFixture {
+    first_read: Option<oneshot::Receiver<()>>,
+    include_length: bool,
+    close_before_headers: bool,
+    close_after_first: bool,
+    sample_bytes: usize,
+    lifetime: Option<OriginLifetime>,
+}
+
+struct OriginLifetime {
+    sent: Arc<AtomicBool>,
+    client_drained: oneshot::Receiver<()>,
 }
 
 async fn start_h3_origin_with_host(
@@ -60,6 +77,7 @@ async fn start_h3_origin_with_host(
     expected_connections: usize,
     ready_tx: oneshot::Sender<()>,
     expected_host: Option<&str>,
+    mut streaming_fixture: Option<StreamingFixture>,
 ) {
     init_crypto_provider();
 
@@ -92,9 +110,10 @@ async fn start_h3_origin_with_host(
             .expect("timed out waiting for QUIC connection")
             .expect("expected one QUIC connection");
         let connection = incoming.await.expect("failed to accept QUIC connection");
-        let mut h3_conn = h3::server::Connection::new(h3_quinn::Connection::new(connection))
-            .await
-            .expect("failed to create H3 server connection");
+        let mut h3_conn =
+            h3::server::Connection::new(h3_quinn::Connection::new(connection.clone()))
+                .await
+                .expect("failed to create H3 server connection");
 
         let resolver = tokio::time::timeout(Duration::from_secs(10), h3_conn.accept())
             .await
@@ -119,24 +138,100 @@ async fn start_h3_origin_with_host(
             assert_eq!(req.uri().authority().unwrap().as_str(), expected);
         }
 
-        let response = hyper::Response::builder()
+        if streaming_fixture
+            .as_ref()
+            .is_some_and(|fixture| fixture.close_before_headers)
+        {
+            // A routine origin shutdown after accepting a valid GET, before headers.
+            connection.close(0u32.into(), b"fixture origin shutdown");
+            if let Some(lifetime) = streaming_fixture
+                .take()
+                .and_then(|fixture| fixture.lifetime)
+            {
+                lifetime
+                    .client_drained
+                    .await
+                    .expect("client did not see the shutdown");
+            }
+            continue;
+        }
+        let length = streaming_fixture
+            .as_ref()
+            .map_or(14, |fixture| 9 + fixture.sample_bytes);
+        let mut response = hyper::Response::builder()
             .status(200)
             .header("content-type", "text/plain")
-            .header("content-length", "14")
-            .header("x-bifrost-upstream", "h3")
-            .body(())
-            .unwrap();
+            .header("x-bifrost-upstream", "h3");
+        if streaming_fixture
+            .as_ref()
+            .is_none_or(|fixture| fixture.include_length)
+        {
+            response = response.header("content-length", length.to_string());
+        }
+        let response = response.body(()).unwrap();
 
         stream
             .send_response(response)
             .await
             .expect("failed to send H3 response headers");
-        stream
-            .send_data(Bytes::from_static(b"upstream-h3-ok"))
-            .await
-            .expect("failed to send H3 response body");
+        let mut lifetime = None;
+        if let Some(StreamingFixture {
+            first_read,
+            include_length: _,
+            close_before_headers: _,
+            close_after_first,
+            sample_bytes,
+            lifetime: hold,
+        }) = streaming_fixture.take()
+        {
+            lifetime = hold;
+            stream
+                .send_data(Bytes::from_static(b"first"))
+                .await
+                .unwrap();
+            if let Some(first_read) = first_read {
+                first_read
+                    .await
+                    .expect("downstream did not read the first bytes");
+            }
+            if close_after_first {
+                connection.close(0u32.into(), b"fixture origin shutdown");
+                if let Some(lifetime) = lifetime {
+                    lifetime
+                        .client_drained
+                        .await
+                        .expect("client did not see the shutdown");
+                }
+                continue;
+            }
+            if sample_bytes > 0 {
+                let chunk = Bytes::from(vec![b'z'; (32 * 1024).min(sample_bytes)]);
+                let mut left = sample_bytes;
+                while left > 0 {
+                    let n = left.min(chunk.len());
+                    stream.send_data(chunk.slice(..n)).await.unwrap();
+                    left -= n;
+                }
+            }
+            stream.send_data(Bytes::from_static(b"tail")).await.unwrap();
+        } else {
+            stream
+                .send_data(Bytes::from_static(b"upstream-h3-ok"))
+                .await
+                .expect("failed to send H3 response body");
+        }
         stream.finish().await.expect("failed to finish H3 stream");
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        if let Some(lifetime) = lifetime {
+            lifetime.sent.store(true, Ordering::Release);
+            // FIN queues QUIC bytes; it does not wait for them to reach the reader.
+            // Keep the fixture endpoint alive through the client's successful drain.
+            lifetime
+                .client_drained
+                .await
+                .expect("downstream did not finish");
+        } else {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
     }
 }
 
@@ -331,6 +426,7 @@ async fn breakpoint_host_edit_reaches_actual_http3_peer_once() {
             1,
             ready_tx,
             Some("edited-host.test"),
+            None,
         ));
         ready_rx.await.unwrap();
         let state = Arc::new(bifrost_admin::AdminState::new(proxy_port));
@@ -395,4 +491,501 @@ async fn breakpoint_host_edit_reaches_actual_http3_peer_once() {
     })
     .await
     .expect("bounded breakpoint HTTP/3 regression timed out");
+}
+
+#[tokio::test]
+async fn first_chunk_streams_through_regular_http_proxy() {
+    streaming_egress(false, 0, ResponseCheck::Stream).await;
+}
+
+#[tokio::test]
+async fn first_chunk_streams_through_intercepted_connect() {
+    streaming_egress(true, 0, ResponseCheck::Stream).await;
+}
+
+#[tokio::test]
+async fn slow_regular_download_larger_than_old_limit_is_fully_streamed() {
+    streaming_egress(false, 101 * 1024 * 1024, ResponseCheck::Stream).await;
+}
+
+struct ReaderPause {
+    ready: oneshot::Sender<()>,
+    resume: oneshot::Receiver<()>,
+}
+
+#[tokio::test]
+async fn two_paused_clients_resume_complete_downloads_through_the_same_proxy() {
+    let _guard = UPSTREAM_HTTP3_E2E_LOCK.lock().await;
+    tokio::time::timeout(Duration::from_secs(45), async {
+        init_crypto_provider();
+        let proxy_port = pick_tcp_port().await;
+        let proxy = ProxyServer::new(ProxyConfig {
+            host: "127.0.0.1".into(),
+            port: proxy_port,
+            unsafe_ssl: true,
+            enable_socks: false,
+            ..Default::default()
+        })
+        .with_rules(Arc::new(StaticRulesResolver {
+            enable_upstream_http3: true,
+        }));
+        let proxy_task = tokio::spawn(async move { proxy.run().await.unwrap() });
+        let mut downloads = Vec::new();
+        const SAMPLE_BYTES: usize = 32 * 1024 * 1024;
+        for _ in 0..2 {
+            let origin_port = pick_udp_port();
+            let (ready_tx, ready_rx) = oneshot::channel();
+            let (first_tx, first_rx) = oneshot::channel();
+            let (paused_tx, paused_rx) = oneshot::channel();
+            let (resume_tx, resume_rx) = oneshot::channel();
+            let (drained_tx, drained_rx) = oneshot::channel();
+            let sent = Arc::new(AtomicBool::new(false));
+            let origin = tokio::spawn(start_h3_origin_with_host(
+                origin_port,
+                1,
+                ready_tx,
+                None,
+                Some(StreamingFixture {
+                    first_read: Some(first_rx),
+                    include_length: true,
+                    close_before_headers: false,
+                    close_after_first: false,
+                    sample_bytes: SAMPLE_BYTES,
+                    lifetime: Some(OriginLifetime {
+                        sent: sent.clone(),
+                        client_drained: drained_rx,
+                    }),
+                }),
+            ));
+            ready_rx.await.unwrap();
+            let client = tokio::spawn(async move {
+                let socket = loop {
+                    match TcpStream::connect(("127.0.0.1", proxy_port)).await {
+                        Ok(socket) => break socket,
+                        Err(_) => tokio::time::sleep(Duration::from_millis(10)).await,
+                    }
+                };
+                let authority = format!("127.0.0.1:{origin_port}");
+                expect_stream(
+                    socket,
+                    &format!("https://{authority}/upstream-h3"),
+                    &authority,
+                    first_tx,
+                    SAMPLE_BYTES,
+                    Some(ReaderPause {
+                        ready: paused_tx,
+                        resume: resume_rx,
+                    }),
+                )
+                .await;
+                drained_tx.send(()).unwrap();
+            });
+            downloads.push((origin, client, paused_rx, resume_tx, sent));
+        }
+        for (_, _, paused, _, _) in &mut downloads {
+            paused.await.unwrap();
+        }
+        // Both readers have stopped at their first chunk. Give the ordinary
+        // senders time to hit flow control, before either client resumes.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(downloads
+            .iter()
+            .all(|(_, _, _, _, sent)| !sent.load(Ordering::Acquire)));
+        let completions: Vec<_> = downloads
+            .into_iter()
+            .map(|(origin, client, _, resume, _)| {
+                resume.send(()).unwrap();
+                (origin, client)
+            })
+            .collect();
+        for (origin, client) in completions {
+            client.await.unwrap();
+            origin.await.unwrap();
+        }
+        proxy_task.abort();
+    })
+    .await
+    .expect("both paused clients should be able to complete their downloads");
+}
+
+#[derive(Clone, Copy)]
+enum ResponseCheck {
+    Stream,
+    Appended,
+    BudgetRejected,
+    OriginClosed,
+    InterruptedBody,
+}
+
+impl ResponseCheck {
+    fn is_stream(self) -> bool {
+        matches!(self, Self::Stream)
+    }
+}
+
+struct CapturedResponseRule {
+    append: bool,
+}
+impl ProxyRulesResolver for CapturedResponseRule {
+    fn resolve_with_context(
+        &self,
+        _url: &str,
+        _method: &str,
+        _headers: &std::collections::HashMap<String, String>,
+        _cookies: &std::collections::HashMap<String, String>,
+    ) -> ResolvedRules {
+        ResolvedRules {
+            upstream_http3: true,
+            tls_intercept: Some(true), // Fixture CA; test on a non-standard loopback port.
+            upstream_unsafe_ssl: true, // Private CA on this loopback test origin only.
+            res_append: self.append.then(|| Bytes::from_static(b"+rule")),
+            ..ResolvedRules::default()
+        }
+    }
+}
+
+#[tokio::test]
+async fn http3_body_rule_applies_to_an_ordinary_response_without_content_length() {
+    for intercepted in [false, true] {
+        streaming_egress(intercepted, 0, ResponseCheck::Appended).await;
+    }
+}
+
+#[tokio::test]
+async fn explicit_http3_body_rule_reports_an_over_budget_response_in_both_routes() {
+    for intercepted in [false, true] {
+        streaming_egress(intercepted, 0, ResponseCheck::BudgetRejected).await;
+    }
+}
+
+#[tokio::test]
+async fn ordinary_http3_origin_shutdown_finishes_the_record_in_both_routes() {
+    for intercepted in [false, true] {
+        streaming_egress(intercepted, 0, ResponseCheck::OriginClosed).await;
+    }
+}
+
+#[tokio::test]
+async fn interrupted_http3_body_keeps_the_status_and_records_the_stream_failure() {
+    for intercepted in [false, true] {
+        streaming_egress(intercepted, 0, ResponseCheck::InterruptedBody).await;
+    }
+}
+
+async fn streaming_egress(intercepted: bool, sample_bytes: usize, check: ResponseCheck) {
+    let _guard = UPSTREAM_HTTP3_E2E_LOCK.lock().await;
+    tokio::time::timeout(
+        Duration::from_secs(if sample_bytes == 0 { 20 } else { 60 }),
+        async {
+            init_crypto_provider();
+            let origin_port = pick_udp_port();
+            let proxy_port = pick_tcp_port().await;
+            let (ready_tx, ready_rx) = oneshot::channel();
+            let (first_tx, first_rx) = oneshot::channel();
+            let (drained_tx, drained_rx) = oneshot::channel();
+            let origin = tokio::spawn(start_h3_origin_with_host(
+                origin_port,
+                1,
+                ready_tx,
+                None,
+                Some(StreamingFixture {
+                    first_read: (check.is_stream()
+                        || matches!(check, ResponseCheck::InterruptedBody))
+                    .then_some(first_rx),
+                    include_length: check.is_stream()
+                        || matches!(check, ResponseCheck::InterruptedBody),
+                    close_before_headers: matches!(check, ResponseCheck::OriginClosed),
+                    close_after_first: matches!(check, ResponseCheck::InterruptedBody),
+                    sample_bytes,
+                    lifetime: Some(OriginLifetime {
+                        sent: Arc::new(AtomicBool::new(false)),
+                        client_drained: drained_rx,
+                    }),
+                }),
+            ));
+            ready_rx.await.unwrap();
+            let ca = Arc::new(generate_root_ca().unwrap());
+            let proxy_tls = Arc::new(bifrost_proxy::TlsConfig {
+                ca_cert: Some(ca.certificate_pem().as_bytes().to_vec()),
+                ca_key: Some(ca.key_pair.serialize_pem().into_bytes()),
+                cert_generator: Some(Arc::new(DynamicCertGenerator::new(ca.clone()))),
+                sni_resolver: None,
+            });
+            let rules: Arc<dyn ProxyRulesResolver> = if check.is_stream() {
+                Arc::new(StaticRulesResolver {
+                    enable_upstream_http3: true,
+                })
+            } else {
+                Arc::new(CapturedResponseRule {
+                    append: matches!(
+                        check,
+                        ResponseCheck::Appended | ResponseCheck::BudgetRejected
+                    ),
+                })
+            };
+            let budget = match check {
+                ResponseCheck::Stream
+                | ResponseCheck::OriginClosed
+                | ResponseCheck::InterruptedBody => ProxyConfig::default().max_body_buffer_size,
+                ResponseCheck::Appended => 64,
+                ResponseCheck::BudgetRejected => 4,
+            };
+            let capture = (!check.is_stream()).then(|| {
+                bifrost_admin::test_support::TestAdminState::builder()
+                    .port(proxy_port)
+                    .build()
+            });
+            let mut proxy = ProxyServer::new(ProxyConfig {
+                host: "127.0.0.1".into(),
+                port: proxy_port,
+                unsafe_ssl: true,
+                intercept_include: intercepted
+                    .then(|| "127.0.0.1".to_owned())
+                    .into_iter()
+                    .collect(),
+                enable_socks: false,
+                max_body_buffer_size: budget,
+                ..Default::default()
+            })
+            .with_tls_config(proxy_tls)
+            .with_rules(rules);
+            if let Some(capture) = &capture {
+                proxy = proxy.with_admin_state_shared(Arc::new(
+                    bifrost_admin::AdminState::new(proxy_port)
+                        .with_traffic_db_store_shared(capture.traffic_db.clone())
+                        .with_max_body_buffer_size(budget),
+                ));
+            }
+            let proxy_task = tokio::spawn(async move {
+                proxy.run().await.unwrap();
+            });
+            let mut sok = loop {
+                match TcpStream::connect(("127.0.0.1", proxy_port)).await {
+                    Ok(sok) => break sok,
+                    Err(_) => tokio::time::sleep(Duration::from_millis(10)).await,
+                }
+            };
+            let authority = format!("127.0.0.1:{origin_port}");
+            if intercepted {
+                sok.write_all(
+                    format!("CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\n\r\n").as_bytes(),
+                )
+                .await
+                .unwrap();
+                let mut response = Vec::new();
+                while !response.ends_with(b"\r\n\r\n") {
+                    assert!(response.len() < 4096);
+                    response.push(sok.read_u8().await.unwrap());
+                }
+                let response = String::from_utf8(response).unwrap();
+                assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+                let mut roots = tokio_rustls::rustls::RootCertStore::empty();
+                roots.add(ca.certificate_der().unwrap()).unwrap();
+                let config = tokio_rustls::rustls::ClientConfig::builder()
+                    .with_root_certificates(roots)
+                    .with_no_client_auth();
+                let tls = tokio_rustls::TlsConnector::from(Arc::new(config))
+                    .connect("127.0.0.1".try_into().unwrap(), sok)
+                    .await
+                    .unwrap();
+                expect_response(
+                    tls,
+                    "/upstream-h3",
+                    &authority,
+                    first_tx,
+                    sample_bytes,
+                    check,
+                )
+                .await;
+            } else {
+                expect_response(
+                    sok,
+                    &format!("https://{authority}/upstream-h3"),
+                    &authority,
+                    first_tx,
+                    sample_bytes,
+                    check,
+                )
+                .await;
+            }
+            drained_tx.send(()).unwrap();
+            origin.await.unwrap();
+            if let Some(capture) = &capture {
+                let expected_url = format!("https://{authority}/upstream-h3");
+                let record = tokio::time::timeout(Duration::from_secs(3), async {
+                    loop {
+                        let recent = capture.traffic_db.query_latest_window(16);
+                        if let Some(record) = recent
+                            .records
+                            .iter()
+                            .filter_map(|summary| capture.traffic_db.get_by_id(&summary.id))
+                            .find(|record| {
+                                record.url == expected_url
+                                    && record.status != 0
+                                    && (!matches!(check, ResponseCheck::InterruptedBody)
+                                        || record.error_message.is_some())
+                            })
+                        {
+                            break record;
+                        }
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                    }
+                })
+                .await
+                .expect("traffic must have a completed record");
+                match check {
+                    ResponseCheck::Appended => {
+                        assert_eq!(record.status, 200);
+                        assert!(record.error_message.is_none());
+                    }
+                    ResponseCheck::BudgetRejected => {
+                        assert_eq!(record.status, 502);
+                        assert!(record
+                            .error_message
+                            .as_deref()
+                            .is_some_and(|reason| reason.contains("buffer budget")));
+                    }
+                    ResponseCheck::OriginClosed => {
+                        assert_eq!(record.status, 502);
+                        assert!(record.error_message.as_deref().is_some_and(|reason| reason
+                            .contains("H3")
+                            || reason.contains("HTTP/3")));
+                    }
+                    ResponseCheck::InterruptedBody => {
+                        assert_eq!(record.status, 200);
+                        assert_eq!(record.download_bytes, 5);
+                        assert_eq!(
+                            record.error_message.as_deref(),
+                            Some("Upstream HTTP/3 response ended before completion")
+                        );
+                    }
+                    ResponseCheck::Stream => unreachable!(),
+                }
+            }
+            proxy_task.abort();
+        },
+    )
+    .await
+    .expect("origin must wait for actual downstream delivery of the first chunk");
+}
+
+async fn expect_response<T>(
+    io: T,
+    uri: &str,
+    authority: &str,
+    first_tx: oneshot::Sender<()>,
+    sample_bytes: usize,
+    check: ResponseCheck,
+) where
+    T: AsyncReadExt + AsyncWriteExt + Unpin + Send + 'static,
+{
+    if check.is_stream() {
+        expect_stream(io, uri, authority, first_tx, sample_bytes, None).await;
+        return;
+    }
+    let (response, driver) = request_proxy_response(io, uri, authority).await;
+    let status = response.status();
+    if matches!(check, ResponseCheck::InterruptedBody) {
+        assert_eq!(status, 200);
+        let mut body = response.into_body();
+        let mut first = Vec::new();
+        while first.len() < 5 {
+            first.extend_from_slice(&body.frame().await.unwrap().unwrap().into_data().unwrap());
+        }
+        assert_eq!(first, b"first");
+        first_tx.send(()).unwrap();
+        assert!(body
+            .frame()
+            .await
+            .expect("expected truncated response error")
+            .is_err());
+        driver.abort();
+        return;
+    }
+    let body = response.into_body().collect().await.unwrap().to_bytes();
+    match check {
+        ResponseCheck::Appended => {
+            assert_eq!(status, 200);
+            assert_eq!(body.as_ref(), b"firsttail+rule");
+        }
+        ResponseCheck::BudgetRejected | ResponseCheck::OriginClosed => {
+            assert_eq!(status, 502, "{}", String::from_utf8_lossy(&body));
+        }
+        ResponseCheck::Stream | ResponseCheck::InterruptedBody => unreachable!(),
+    }
+    driver.abort();
+}
+
+async fn request_proxy_response<T>(
+    io: T,
+    uri: &str,
+    authority: &str,
+) -> (
+    hyper::Response<hyper::body::Incoming>,
+    tokio::task::JoinHandle<Result<(), hyper::Error>>,
+)
+where
+    T: AsyncReadExt + AsyncWriteExt + Unpin + Send + 'static,
+{
+    let (mut sender, connection) =
+        hyper::client::conn::http1::handshake::<_, Empty<Bytes>>(TokioIo::new(io))
+            .await
+            .unwrap();
+    let driver = tokio::spawn(connection);
+    let response = sender
+        .send_request(
+            hyper::Request::builder()
+                .uri(uri)
+                .header("host", authority)
+                .body(Empty::new())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    (response, driver)
+}
+
+async fn expect_stream<T>(
+    io: T,
+    uri: &str,
+    authority: &str,
+    first_tx: oneshot::Sender<()>,
+    sample_bytes: usize,
+    reader_pause: Option<ReaderPause>,
+) where
+    T: AsyncReadExt + AsyncWriteExt + Unpin + Send + 'static,
+{
+    let (response, driver) = request_proxy_response(io, uri, authority).await;
+    assert_eq!(response.status(), 200);
+    assert_eq!(response.headers()["x-bifrost-upstream"], "h3");
+    let mut body = response.into_body();
+    let mut first = Vec::new();
+    while first.len() < 5 {
+        first.extend_from_slice(&body.frame().await.unwrap().unwrap().into_data().unwrap());
+    }
+    assert_eq!(first, b"first");
+    first_tx.send(()).unwrap();
+    if let Some(pause) = reader_pause {
+        pause.ready.send(()).unwrap();
+        pause.resume.await.unwrap();
+    } else if sample_bytes > 0 {
+        // A normal downstream can pause reading while the origin is still sending.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    let mut sample_left = sample_bytes;
+    let mut tail = Vec::with_capacity(4);
+    while let Some(frame) = body.frame().await {
+        let chunk = frame.unwrap().into_data().unwrap();
+        let sample_len = sample_left.min(chunk.len());
+        assert!(chunk[..sample_len].iter().all(|byte| *byte == b'z'));
+        sample_left -= sample_len;
+        assert!(chunk.len() - sample_len <= 4 - tail.len());
+        tail.extend_from_slice(&chunk[sample_len..]);
+    }
+    assert_eq!(
+        sample_left, 0,
+        "stream ended before the whole sample arrived"
+    );
+    assert_eq!(tail, b"tail");
+    driver.abort();
 }

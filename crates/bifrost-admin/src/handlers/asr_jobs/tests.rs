@@ -5480,6 +5480,179 @@ mod tests {
         assert_eq!(result.summary.cleanable_source_file_count, 0);
     }
 
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn cleanup_source_audio_route_requires_current_recorded_identity() {
+        use hyper::server::conn::http1;
+        use hyper::service::service_fn;
+        use hyper_util::rt::TokioIo;
+        use tokio::net::TcpListener;
+
+        let _lock = test_data_dir_lock();
+        let temp = TempDir::new().unwrap();
+        let _env = EnvGuard::set_data_dir(temp.path());
+        let audio_dir = temp.path().join("audio");
+        std::fs::create_dir_all(&audio_dir).unwrap();
+        let task = test_directory_task("cleanup-recorded-identity", audio_dir.clone());
+        save_tasks(&TaskStore {
+            version: TASK_STORE_VERSION,
+            tasks: vec![task.clone()],
+        })
+        .unwrap();
+
+        let unchanged = audio_dir.join("unchanged.wav");
+        let changed = audio_dir.join("changed.wav");
+        let legacy = audio_dir.join("legacy.wav");
+        for path in [&unchanged, &changed, &legacy] {
+            std::fs::write(path, b"audio").unwrap();
+        }
+        let completed_record = |path: &Path| {
+            let (text, _, timeline) = output_paths_in(temp.path(), &task.id, path, &audio_dir);
+            std::fs::create_dir_all(text.parent().unwrap()).unwrap();
+            std::fs::write(&text, "transcript").unwrap();
+            std::fs::write(&timeline, "{}").unwrap();
+            let mut record = pending_record(&task.id, path);
+            record.status = FileStatus::Success;
+            record.output_text_path = Some(text);
+            record.output_timeline_path = Some(timeline);
+            record
+        };
+        let unchanged_record = completed_record(&unchanged);
+        let unchanged_text = unchanged_record.output_text_path.clone().unwrap();
+        let unchanged_timeline = unchanged_record.output_timeline_path.clone().unwrap();
+        let mut legacy_record = completed_record(&legacy);
+        legacy_record.source_size = None;
+
+        let old_time = std::time::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&changed)
+            .unwrap()
+            .set_modified(old_time)
+            .unwrap();
+        let first_history = (source_key(&changed), completed_record(&changed));
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&changed)
+            .unwrap()
+            .set_modified(old_time + Duration::from_secs(1))
+            .unwrap();
+        let second_history = (source_key(&changed), completed_record(&changed));
+        std::fs::write(&changed, b"fresh").unwrap();
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&changed)
+            .unwrap()
+            .set_modified(old_time + Duration::from_secs(2))
+            .unwrap();
+        let current = (source_key(&changed), pending_record(&task.id, &changed));
+        let store = FileStore {
+            version: TASK_STORE_VERSION,
+            files: BTreeMap::from([
+                (source_key(&unchanged), unchanged_record),
+                first_history,
+                second_history,
+                current,
+                (source_key(&legacy), legacy_record),
+            ]),
+        };
+        save_file_store(&task.id, &store).unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            for _ in 0..2 {
+                let (stream, _) = listener.accept().await.unwrap();
+                let service = service_fn(|request: Request<Incoming>| async move {
+                    let path = request.uri().path().to_string();
+                    Ok::<_, hyper::Error>(handle_asr_tasks(request, &path).await)
+                });
+                http1::Builder::new()
+                    .serve_connection(TokioIo::new(stream), service)
+                    .await
+                    .unwrap();
+            }
+        });
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let url = format!("http://{address}/api/asr/tasks/{}", task.id);
+        let detail: serde_json::Value = client
+            .get(&url)
+            .header(reqwest::header::CONNECTION, "close")
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(detail["summary"]["cleanable_source_file_count"], 1);
+        assert_eq!(detail["summary"]["cleanable_source_bytes"], 5);
+        let result: serde_json::Value = client
+            .post(format!("{url}/cleanup-source-audio"))
+            .query(&[("confirm_name", &task.name)])
+            .header(reqwest::header::CONNECTION, "close")
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        server.await.unwrap();
+
+        assert_eq!(result["ok"], true);
+        assert_eq!(result["deleted_files"], 1);
+        assert_eq!(result["deleted_bytes"], 5);
+        assert_eq!(result["skipped_files"], 2);
+        assert_eq!(result["skipped_bytes"], 10);
+        assert!(!unchanged.exists());
+        assert!(unchanged_text.is_file());
+        assert!(unchanged_timeline.is_file());
+        assert_eq!(std::fs::read(&changed).unwrap(), b"fresh");
+        assert_eq!(std::fs::read(&legacy).unwrap(), b"audio");
+    }
+
+    #[test]
+    fn cleanup_source_audio_matches_compressed_file_key_not_original_mtime() {
+        let temp = TempDir::new().unwrap();
+        let task = test_directory_task("cleanup-compressed-identity", temp.path().to_path_buf());
+        let flac = temp.path().join("recording.flac");
+        let text = temp.path().join("recording.txt");
+        let timeline = temp.path().join("recording.timeline.json");
+        std::fs::write(&flac, b"audio").unwrap();
+        std::fs::write(&text, "transcript").unwrap();
+        std::fs::write(&timeline, "{}").unwrap();
+        let mut record = pending_record(&task.id, &flac);
+        let actual_modified_ms = record.source_modified_ms.unwrap();
+        let original_modified_ms = actual_modified_ms - 1000;
+        record.status = FileStatus::Success;
+        record.output_text_path = Some(text);
+        record.output_timeline_path = Some(timeline);
+        record.source_modified_ms = Some(original_modified_ms);
+        record.source_compression = Some(SourceAudioCompressionRecord {
+            codec: "flac".to_string(),
+            original_source_path: flac.with_extension("wav"),
+            original_size_bytes: 10,
+            original_modified_ms: Some(original_modified_ms),
+            compressed_size_bytes: 5,
+            saved_bytes: 5,
+            pcm_sha256: None,
+            compressed_at_ms: now_ms(),
+        });
+
+        let key = source_key(&flac);
+        assert_eq!(cleanable_source_audio_size(&task, &key, &record), Some(5));
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&flac)
+            .unwrap()
+            .set_modified(std::time::UNIX_EPOCH + Duration::from_millis(actual_modified_ms + 1000))
+            .unwrap();
+        assert_eq!(cleanable_source_audio_size(&task, &key, &record), None);
+    }
+
     #[test]
     fn cleanup_source_audio_response_requires_exact_task_name_confirmation() {
         let _lock = test_data_dir_lock();
