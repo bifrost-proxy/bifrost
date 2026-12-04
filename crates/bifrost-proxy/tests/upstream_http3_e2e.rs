@@ -196,6 +196,9 @@ async fn start_h3_origin_with_host(
                     .await
                     .expect("downstream did not read the first bytes");
             }
+            if let Some(delay) = pause_after_first {
+                tokio::time::sleep(delay).await;
+            }
             if close_after_first {
                 connection.close(0u32.into(), b"fixture origin shutdown");
                 if let Some(lifetime) = lifetime {
@@ -205,9 +208,6 @@ async fn start_h3_origin_with_host(
                         .expect("client did not see the shutdown");
                 }
                 continue;
-            }
-            if let Some(delay) = pause_after_first {
-                tokio::time::sleep(delay).await;
             }
             if sample_bytes > 0 {
                 let chunk = Bytes::from(vec![b'z'; (32 * 1024).min(sample_bytes)]);
@@ -392,6 +392,19 @@ async fn test_http_proxy_to_h3_origin_enabled_by_rule() {
         .expect("upstream H3 rule-enabled E2E timed out");
 }
 
+fn request_breakpoint_rule() -> bifrost_proxy::RuleValue {
+    bifrost_proxy::RuleValue {
+        pattern: "127.0.0.1".into(),
+        protocol: bifrost_core::Protocol::Breakpoint,
+        value: "request".into(),
+        options: Default::default(),
+        rule_name: None,
+        raw: None,
+        line: None,
+        auto_tls_intercept: false,
+    }
+}
+
 struct BreakpointH3Rules;
 impl ProxyRulesResolver for BreakpointH3Rules {
     fn resolve_with_context(
@@ -404,16 +417,7 @@ impl ProxyRulesResolver for BreakpointH3Rules {
         ResolvedRules {
             upstream_http3: true,
             upstream_unsafe_ssl: true,
-            rules: vec![bifrost_proxy::RuleValue {
-                pattern: "127.0.0.1".into(),
-                protocol: bifrost_core::Protocol::Breakpoint,
-                value: "request".into(),
-                options: Default::default(),
-                rule_name: None,
-                raw: None,
-                line: None,
-                auto_tls_intercept: false,
-            }],
+            rules: vec![request_breakpoint_rule()],
             ..Default::default()
         }
     }
@@ -620,6 +624,7 @@ enum ResponseCheck {
     Appended,
     SlowAppended { include_length: bool },
     BudgetRejected,
+    RewriteInterrupted { include_length: bool },
     OriginClosed,
     InterruptedBody,
 }
@@ -628,7 +633,19 @@ impl ResponseCheck {
     fn appends(self) -> bool {
         matches!(
             self,
-            Self::Appended | Self::SlowAppended { .. } | Self::BudgetRejected
+            Self::Appended
+                | Self::SlowAppended { .. }
+                | Self::BudgetRejected
+                | Self::RewriteInterrupted { .. }
+        )
+    }
+
+    fn pauses_request(self) -> bool {
+        matches!(
+            self,
+            Self::RewriteInterrupted {
+                include_length: true
+            }
         )
     }
 
@@ -639,6 +656,7 @@ impl ResponseCheck {
 
 struct CapturedResponseRule {
     append: bool,
+    pause_request: bool,
 }
 impl ProxyRulesResolver for CapturedResponseRule {
     fn resolve_with_context(
@@ -653,6 +671,11 @@ impl ProxyRulesResolver for CapturedResponseRule {
             tls_intercept: Some(true), // Fixture CA; test on a non-standard loopback port.
             upstream_unsafe_ssl: true, // Private CA on this loopback test origin only.
             res_append: self.append.then(|| Bytes::from_static(b"+rule")),
+            rules: self
+                .pause_request
+                .then(request_breakpoint_rule)
+                .into_iter()
+                .collect(),
             ..ResolvedRules::default()
         }
     }
@@ -683,6 +706,20 @@ async fn http3_body_rule_accepts_slow_responses_with_and_without_content_length(
 async fn explicit_http3_body_rule_reports_an_over_budget_response_in_both_routes() {
     for intercepted in [false, true] {
         streaming_egress(intercepted, 0, ResponseCheck::BudgetRejected).await;
+    }
+}
+
+#[tokio::test]
+async fn interrupted_http3_rewrite_finishes_traffic_in_both_routes() {
+    for intercepted in [false, true] {
+        for include_length in [false, true] {
+            streaming_egress(
+                intercepted,
+                0,
+                ResponseCheck::RewriteInterrupted { include_length },
+            )
+            .await;
+        }
     }
 }
 
@@ -727,12 +764,24 @@ async fn streaming_egress(intercepted: bool, sample_bytes: usize, check: Respons
                                 | ResponseCheck::SlowAppended {
                                     include_length: true
                                 }
+                                | ResponseCheck::RewriteInterrupted {
+                                    include_length: true
+                                }
                         ),
                     close_before_headers: matches!(check, ResponseCheck::OriginClosed),
-                    close_after_first: matches!(check, ResponseCheck::InterruptedBody),
-                    // The response is small, but arrives after the interactive capture budget.
-                    pause_after_first: matches!(check, ResponseCheck::SlowAppended { .. })
-                        .then_some(Duration::from_millis(2600)),
+                    close_after_first: matches!(
+                        check,
+                        ResponseCheck::InterruptedBody | ResponseCheck::RewriteInterrupted { .. }
+                    ),
+                    pause_after_first: match check {
+                        // Give the proxy time to receive a normal response prefix before shutdown.
+                        ResponseCheck::RewriteInterrupted { .. } => {
+                            Some(Duration::from_millis(250))
+                        }
+                        // Arrive after the interactive capture deadline without exceeding the byte cap.
+                        ResponseCheck::SlowAppended { .. } => Some(Duration::from_millis(2600)),
+                        _ => None,
+                    },
                     sample_bytes,
                     lifetime: Some(OriginLifetime {
                         sent: Arc::new(AtomicBool::new(false)),
@@ -755,13 +804,16 @@ async fn streaming_egress(intercepted: bool, sample_bytes: usize, check: Respons
             } else {
                 Arc::new(CapturedResponseRule {
                     append: check.appends(),
+                    pause_request: check.pauses_request(),
                 })
             };
             let budget = match check {
                 ResponseCheck::Stream
                 | ResponseCheck::OriginClosed
                 | ResponseCheck::InterruptedBody => ProxyConfig::default().max_body_buffer_size,
-                ResponseCheck::Appended | ResponseCheck::SlowAppended { .. } => 64,
+                ResponseCheck::Appended
+                | ResponseCheck::SlowAppended { .. }
+                | ResponseCheck::RewriteInterrupted { .. } => 64,
                 ResponseCheck::BudgetRejected => 4,
             };
             let capture = (!check.is_stream()).then(|| {
@@ -783,13 +835,19 @@ async fn streaming_egress(intercepted: bool, sample_bytes: usize, check: Respons
             })
             .with_tls_config(proxy_tls)
             .with_rules(rules);
-            if let Some(capture) = &capture {
-                proxy = proxy.with_admin_state_shared(Arc::new(
+            let resume_request = if let Some(capture) = &capture {
+                let state = Arc::new(
                     bifrost_admin::AdminState::new(proxy_port)
                         .with_traffic_db_store_shared(capture.traffic_db.clone())
                         .with_max_body_buffer_size(budget),
-                ));
-            }
+                );
+                proxy = proxy.with_admin_state_shared(state.clone());
+                check.pauses_request().then(|| {
+                    tokio::spawn(resume_pending_request(state, capture.traffic_db.clone()))
+                })
+            } else {
+                None
+            };
             let proxy_task = tokio::spawn(async move {
                 proxy.run().await.unwrap();
             });
@@ -844,6 +902,11 @@ async fn streaming_egress(intercepted: bool, sample_bytes: usize, check: Respons
             }
             drained_tx.send(()).unwrap();
             origin.await.unwrap();
+            let pending_id = if let Some(resume_request) = resume_request {
+                Some(resume_request.await.unwrap())
+            } else {
+                None
+            };
             if let Some(capture) = &capture {
                 let expected_url = format!("https://{authority}/upstream-h3");
                 let record = tokio::time::timeout(Duration::from_secs(3), async {
@@ -855,6 +918,7 @@ async fn streaming_egress(intercepted: bool, sample_bytes: usize, check: Respons
                             .filter_map(|summary| capture.traffic_db.get_by_id(&summary.id))
                             .find(|record| {
                                 record.url == expected_url
+                                    && pending_id.as_ref().is_none_or(|id| &record.id == id)
                                     && record.status != 0
                                     && (!matches!(check, ResponseCheck::InterruptedBody)
                                         || record.error_message.is_some())
@@ -885,6 +949,13 @@ async fn streaming_egress(intercepted: bool, sample_bytes: usize, check: Respons
                             .contains("H3")
                             || reason.contains("HTTP/3")));
                     }
+                    ResponseCheck::RewriteInterrupted { .. } => {
+                        assert_eq!(record.status, 502);
+                        assert_eq!(
+                            record.error_message.as_deref(),
+                            Some("Upstream HTTP/3 response ended before completion")
+                        );
+                    }
                     ResponseCheck::InterruptedBody => {
                         assert_eq!(record.status, 200);
                         assert_eq!(record.download_bytes, 5);
@@ -903,6 +974,37 @@ async fn streaming_egress(intercepted: bool, sample_bytes: usize, check: Respons
     .expect("origin must wait for actual downstream delivery of the first chunk");
 }
 
+async fn resume_pending_request(
+    state: Arc<bifrost_admin::AdminState>,
+    traffic: Arc<bifrost_admin::traffic_db::TrafficDbStore>,
+) -> String {
+    state
+        .breakpoint_manager
+        .update_settings(bifrost_admin::breakpoint::BreakpointSettings {
+            enabled: true,
+            max_body_bytes: 64,
+        });
+    let pending = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Some(pending) = state.breakpoint_manager.pending().into_iter().next() {
+                if let Some(record) = traffic.get_by_id(&pending.request_id) {
+                    assert_eq!(record.status, 0);
+                    break pending;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the normal request breakpoint should create a pending traffic record");
+    assert!(state
+        .breakpoint_manager
+        .resume(&pending.request_id, "request", Default::default())
+        .is_ok());
+
+    pending.request_id
+}
+
 async fn expect_response<T>(
     io: T,
     uri: &str,
@@ -919,6 +1021,12 @@ async fn expect_response<T>(
     }
     let (response, driver) = request_proxy_response(io, uri, authority).await;
     let status = response.status();
+    if matches!(check, ResponseCheck::RewriteInterrupted { .. }) {
+        assert_eq!(
+            response.headers()["x-bifrost-error"],
+            "HTTP3_RESPONSE_BODY_READ_FAILED"
+        );
+    }
     if matches!(check, ResponseCheck::InterruptedBody) {
         assert_eq!(status, 200);
         let mut body = response.into_body();
@@ -942,7 +1050,9 @@ async fn expect_response<T>(
             assert_eq!(status, 200);
             assert_eq!(body.as_ref(), b"firsttail+rule");
         }
-        ResponseCheck::BudgetRejected | ResponseCheck::OriginClosed => {
+        ResponseCheck::BudgetRejected
+        | ResponseCheck::OriginClosed
+        | ResponseCheck::RewriteInterrupted { .. } => {
             assert_eq!(status, 502, "{}", String::from_utf8_lossy(&body));
         }
         ResponseCheck::Stream | ResponseCheck::InterruptedBody => unreachable!(),

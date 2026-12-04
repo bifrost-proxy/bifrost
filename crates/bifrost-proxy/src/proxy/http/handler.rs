@@ -3698,6 +3698,13 @@ pub async fn handle_http_request(
                         res_body_too_large = true;
                         res_body_stream = Some(replay_body.boxed());
                     }
+                    Err(_) if h3_response => {
+                        return Ok(build_conn_error_and_record(
+                            "HTTP3_RESPONSE_BODY_READ_FAILED",
+                            "Upstream HTTP/3 response ended before completion".into(),
+                            None,
+                        ));
+                    }
                     Err(e) => {
                         return Err(BifrostError::Network(format!(
                             "Failed to read response body: {}",
@@ -3746,6 +3753,13 @@ pub async fn handle_http_request(
                 Ok(BoundedBody::Exceeded(replay_body)) => {
                     res_body_too_large = true;
                     res_body_stream = Some(replay_body.boxed());
+                }
+                Err(_) if h3_response => {
+                    return Ok(build_conn_error_and_record(
+                        "HTTP3_RESPONSE_BODY_READ_FAILED",
+                        "Upstream HTTP/3 response ended before completion".into(),
+                        None,
+                    ));
                 }
                 Err(e) => {
                     return Err(BifrostError::Network(format!(

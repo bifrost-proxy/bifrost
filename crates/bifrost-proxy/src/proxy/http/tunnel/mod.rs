@@ -4165,6 +4165,13 @@ async fn handle_intercepted_request_with_protocol(
                         res_body_too_large = true;
                         res_body_stream = Some(replay_body.boxed());
                     }
+                    Err(_) if h3_response => {
+                        return Ok(build_conn_error_record_and_response(
+                            "HTTP3_RESPONSE_BODY_READ_FAILED",
+                            "Upstream HTTP/3 response ended before completion".into(),
+                            None,
+                        ));
+                    }
                     Err(e) => {
                         error!("[{}] Failed to read response body: {}", req_id, e);
                         return Ok(Response::builder()
@@ -4214,6 +4221,13 @@ async fn handle_intercepted_request_with_protocol(
                 Ok(BoundedBody::Exceeded(replay_body)) => {
                     res_body_too_large = true;
                     res_body_stream = Some(replay_body.boxed());
+                }
+                Err(_) if h3_response => {
+                    return Ok(build_conn_error_record_and_response(
+                        "HTTP3_RESPONSE_BODY_READ_FAILED",
+                        "Upstream HTTP/3 response ended before completion".into(),
+                        None,
+                    ));
                 }
                 Err(e) => {
                     error!("[{}] Failed to read response body: {}", req_id, e);
