@@ -1,3 +1,4 @@
+mod audit_log;
 pub mod call_history_store;
 pub mod config;
 pub mod executor;

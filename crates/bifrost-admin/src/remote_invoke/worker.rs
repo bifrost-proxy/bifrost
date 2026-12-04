@@ -56,6 +56,8 @@ use super::types::{
 };
 use crate::state::SharedAdminState;
 
+use super::audit_log::{worker_failed, worker_opened, worker_policy_denied, worker_undecodable};
+
 const HEARTBEAT_INTERVAL_SECS: u64 = 25;
 const SSE_IDLE_TIMEOUT_MULTIPLIER: u64 = 3;
 const INITIAL_RECONNECT_DELAY_MS: u64 = 1000;
@@ -81,15 +83,12 @@ fn normalize_registration_session_token(token: Option<String>) -> Option<String>
 }
 
 fn log_call_open_execution(call_id: &str, grant_id: &str, command: &RemoteCommand) {
-    // Keep decrypted command content out of process logs, including any
-    // caller-supplied command title or arguments used by the call history UI.
-    info!(
-        call_id = %call_id,
-        grant_id = %grant_id,
-        command_kind = command.kind.as_str(),
-        args_json_bytes = command.args_json.as_deref().map_or(0, str::len),
-        has_query = command.query.is_some(),
-        "executing remote command via call_open"
+    worker_opened(
+        call_id,
+        command.kind,
+        grant_id,
+        command.args_json.as_deref().map_or(0, str::len),
+        command.query.is_some(),
     );
 }
 
@@ -2952,12 +2951,7 @@ impl RemoteInvokeWorker {
         ) {
             Ok(command) => command,
             Err(error) => {
-                warn!(
-                    call_id = %call_id,
-                    grant_id = %grant_id,
-                    command_kind = command_kind.as_str(),
-                    "failed to decrypt call_open command payload"
-                );
+                worker_undecodable(&call_id, &grant_id, command_kind);
                 self.send_call_exit(&call_id, -2, Some(error.to_string()), None, None, 0)
                     .await;
                 return;
@@ -3000,12 +2994,7 @@ impl RemoteInvokeWorker {
             &grant_id,
             &self.executor,
         ) {
-            warn!(
-                call_id = %call_id,
-                grant_id = %grant_id,
-                command_kind = command_kind.as_str(),
-                "SECURITY: shell command rejected by grant policy binding"
-            );
+            worker_policy_denied(&call_id, &grant_id, command_kind);
             self.send_call_exit(&call_id, -2, Some(reason), None, None, 0)
                 .await;
             return;
@@ -3417,12 +3406,7 @@ impl RemoteInvokeWorker {
                         active_calls.write().remove(&cid);
                         return;
                     }
-                    error!(
-                        call_id = %cid,
-                        command_kind = command_kind_for_stream.as_str(),
-                        duration_ms,
-                        "remote command execution failed"
-                    );
+                    worker_failed(&cid, command_kind_for_stream, duration_ms);
                     // PR#8-followup: the success branch already finalizes the
                     // session ring on Done; the error branch previously skipped
                     // finalize, leaking the 128 MiB ring forever. Close it now
