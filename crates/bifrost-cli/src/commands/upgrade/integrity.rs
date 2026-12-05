@@ -365,14 +365,17 @@ mod tests {
     #[test]
     fn manifest_retry_uses_configured_proxy_only_for_connection_errors() {
         use std::net::TcpListener;
-        let local = TcpListener::bind("127.0.0.1:0").unwrap();
-        let address = local.local_addr().unwrap();
-        drop(local);
         let client = bifrost_core::direct_blocking_reqwest_client_builder()
-            .timeout(Duration::from_secs(2))
+            .timeout(Duration::from_millis(250))
             .build()
             .unwrap();
-        let direct_error = || client.get(format!("http://{address}")).send().unwrap_err();
+        let direct_error = || {
+            // Hold a listener open without sending any response. Unlike a
+            // released port this cannot be picked up by another CI test.
+            let local = TcpListener::bind("127.0.0.1:0").unwrap();
+            let address = local.local_addr().unwrap();
+            client.get(format!("http://{address}")).send().unwrap_err()
+        };
         let configured = || parse_forwarding_proxy("http://127.0.0.1:8080", None);
         let mut attempts = Vec::new();
         let value = with_forwarding_proxy(
@@ -398,7 +401,7 @@ mod tests {
             || None,
         )
         .unwrap_err();
-        assert!(error.is_connect());
+        assert!(error.is_connect() || error.is_timeout(), "{error:?}");
         let error = with_forwarding_proxy::<()>(
             |proxy| {
                 assert!(proxy.is_none());
