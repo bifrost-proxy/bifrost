@@ -260,5 +260,5 @@ pub fn outbound_blocking_reqwest_client_builder() -> reqwest::blocking::ClientBu
 - **CA env 数量**:同时支持 11 个文件型 + 4 个目录型环境变量看似冗余,但每一个都是不同工具链(pip / npm / gRPC / AWS SDK / git)约定俗成的路径,企业 CA 部署脚本往往只设置其中之一;全部支持避免了“Bifrost 特立独行”的痛苦。
 - **规则远程 URL 独立线程**:在 async runtime 内直接调用 blocking reqwest 会触发 nested runtime drop panic;必须走独立线程 + 传值/传引用回来,不能省这层。
 - **install-binary.sh bash 3.2 兼容**:macOS 系统 bash 仍是 3.2.57,`"${arr[@]}"` 在空数组 + `set -u` 下报错;必须使用 `"${arr[@]+"${arr[@]}"}"` 或先判 `[ ${#arr[@]} -gt 0 ]` 的 pattern。
-- **`no_proxy()` 默认**:更新链路默认不读取 shell 代理,避免被 `HTTP_PROXY` / `HTTPS_PROXY` 意外劫持;用户需要显式使用 mirror 变量或自建代理 env。
+- **更新先直连**：归档仍可由 mirror 提供。官方 SHA-256 清单首选直连，只在连接错误或超时后通过显式的 `HTTPS_PROXY` 或 `https_proxy` 重试，遵循 `NO_PROXY`。转发代理只提供 CONNECT 隧道，两条路径均使用同样的公有根证书、边界检查和归档摘要验证。无可信清单就不替换现有 CLI。
 - **无变化的 API 表面**:选择在 core 侧下沉 trust profile 而非在每个 handler 新增 CA 参数,保持用户接口稳定,升级零迁移成本。

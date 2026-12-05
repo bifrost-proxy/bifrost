@@ -5,6 +5,7 @@ on:
     paths:
       - '.github/workflows/cli-upgrade-chain.yml'
       - 'scripts/ci/verify-cli-upgrade-chain-linux.sh'
+      - 'scripts/ci/fixtures/github-checksum-connect.py'
       - 'crates/bifrost-cli/src/commands/upgrade.rs'
       - 'crates/bifrost-cli/src/commands/upgrade/**'
   workflow_dispatch:
@@ -84,7 +85,7 @@ jobs:
             curl -fsSL --retry 2 --max-time 180 "$base/$archive" -o "$archive"
             awk -v filename="$archive" '$2 == filename' "$manifest" | sha256sum -c
           done
-      - name: Verify two actual installs and checksum outage recovery
+      - name: Verify two actual installs, outage recovery and forward-proxy-only access
         run: |
           bash scripts/ci/verify-cli-upgrade-chain-linux.sh \
             bifrost-v0.0.203-x86_64-unknown-linux-gnu.tar.gz \

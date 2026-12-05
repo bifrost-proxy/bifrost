@@ -177,6 +177,8 @@ cargo test --locked -p bifrost-cli --bin bifrost cli_upgrade_checksum_acceptance
 2. 让刚装上的 v0.0.204 执行网络升级。测试只在这个进程内让 GitHub 域名解析失败，并验证镜像仍可达。应在下载归档前非零退出，安装文件和旧版本仍可用。
 3. 恢复解析后执行同一升级命令。必须通过正常官方 HTTPS 取清单、在镜像下载 v0.0.205、安装并运行正确版本，安装字节与官方包一致，临时数据不丢失。不允许关闭 TLS 验证或使用 Apple Developer 证书、公证或签名账号。
 
+4. 在仍不能直连 GitHub 的情况下给 CLI 设置 HTTPS_PROXY 指向透明 CONNECT 转发代理，再执行相同网络升级。代理只建立隧道，不替换 TLS 证书。必须观察到官方主机 CONNECT，且安装文件与正式发布包一致。
+
 该用例的网络路径需要可直连 GitHub 的 Linux x86_64 GNU runner。仅证明指定真实二进制和历史资产间的连续升级，不替代 macOS/Windows 原生升级、未来正式发布制品或长期只可通过代理访问 GitHub 的验收。
 
 ## 清理步骤

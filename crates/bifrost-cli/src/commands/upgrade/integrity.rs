@@ -49,19 +49,77 @@ pub(super) fn load_release_checksums(
     tuning: DownloadTuning,
 ) -> Result<ReleaseChecksums, BifrostError> {
     let url = official_manifest_url(version)?;
-    let response = official_manifest_client(tuning)?
-        .get(url)
-        .send()
-        .map_err(official_manifest_error)?;
+    let response = fetch_manifest_response(&url, tuning)?;
     checksums_from_response(response.status(), response)
+}
+
+fn fetch_manifest_response(
+    url: &str,
+    tuning: DownloadTuning,
+) -> Result<reqwest::blocking::Response, BifrostError> {
+    // Prefer direct connections so local TLS interception does not break
+    // working upgrades. A configured forwarding proxy is only a retry
+    // transport; it never supplies release metadata or certificate roots.
+    with_forwarding_proxy(
+        |proxy| official_manifest_client(tuning, proxy)?.get(url).send(),
+        official_manifest_proxy,
+    )
+    .map_err(official_manifest_error)
+}
+
+fn with_forwarding_proxy<T>(
+    mut request: impl FnMut(Option<reqwest::Proxy>) -> Result<T, reqwest::Error>,
+    configured_proxy: impl FnOnce() -> Option<reqwest::Proxy>,
+) -> Result<T, reqwest::Error> {
+    match request(None) {
+        Err(error) if error.is_connect() || error.is_timeout() => {
+            if let Some(proxy) = configured_proxy() {
+                request(Some(proxy))
+            } else {
+                Err(error)
+            }
+        }
+        result => result,
+    }
+}
+
+fn official_manifest_proxy() -> Option<reqwest::Proxy> {
+    let value = ["https_proxy", "HTTPS_PROXY"]
+        .into_iter()
+        .find_map(|name| {
+            std::env::var(name)
+                .ok()
+                .filter(|value| !value.trim().is_empty())
+        })?;
+    parse_forwarding_proxy(value.trim(), reqwest::NoProxy::from_env())
+}
+
+fn parse_forwarding_proxy(
+    value: &str,
+    no_proxy: Option<reqwest::NoProxy>,
+) -> Option<reqwest::Proxy> {
+    let route = reqwest::Url::parse(value).ok()?;
+    if !matches!(route.scheme(), "http" | "https") || route.host_str().is_none() {
+        return None;
+    }
+    reqwest::Proxy::https(route)
+        .ok()
+        .map(|proxy| proxy.no_proxy(no_proxy))
 }
 
 fn official_manifest_client(
     tuning: DownloadTuning,
-) -> Result<reqwest::blocking::Client, BifrostError> {
+    proxy: Option<reqwest::Proxy>,
+) -> Result<reqwest::blocking::Client, reqwest::Error> {
     // The configured download mirror and opt-in TLS overrides are transport
     // settings. Neither may influence the authorization to install an archive.
-    bifrost_core::direct_blocking_reqwest_client_builder()
+    let builder = bifrost_core::direct_blocking_reqwest_client_builder();
+    let builder = if let Some(proxy) = proxy {
+        builder.proxy(proxy)
+    } else {
+        builder
+    };
+    builder
         .https_only(true)
         .tls_built_in_root_certs(true)
         .tls_built_in_webpki_certs(true)
@@ -76,7 +134,6 @@ fn official_manifest_client(
             }
         }))
         .build()
-        .map_err(official_manifest_error)
 }
 
 fn allow_manifest_redirect(history_len: usize, url: &reqwest::Url) -> bool {
@@ -306,8 +363,150 @@ mod tests {
     }
 
     #[test]
+    fn manifest_retry_uses_configured_proxy_only_for_connection_errors() {
+        use std::net::TcpListener;
+        let local = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = local.local_addr().unwrap();
+        drop(local);
+        let client = bifrost_core::direct_blocking_reqwest_client_builder()
+            .timeout(Duration::from_secs(2))
+            .build()
+            .unwrap();
+        let direct_error = || client.get(format!("http://{address}")).send().unwrap_err();
+        let configured = || parse_forwarding_proxy("http://127.0.0.1:8080", None);
+        let mut attempts = Vec::new();
+        let value = with_forwarding_proxy(
+            |proxy| {
+                attempts.push(proxy.is_some());
+                if proxy.is_some() {
+                    Ok("second route")
+                } else {
+                    Err(direct_error())
+                }
+            },
+            configured,
+        )
+        .unwrap();
+        assert_eq!(value, "second route");
+        assert_eq!(attempts, [false, true]);
+
+        let error = with_forwarding_proxy::<()>(
+            |proxy| {
+                assert!(proxy.is_none());
+                Err(direct_error())
+            },
+            || None,
+        )
+        .unwrap_err();
+        assert!(error.is_connect());
+        let error = with_forwarding_proxy::<()>(
+            |proxy| {
+                assert!(proxy.is_none());
+                Err(client.get("invalid URL").send().unwrap_err())
+            },
+            || panic!("invalid requests must not attempt proxy fallback"),
+        )
+        .unwrap_err();
+        assert!(error.is_builder());
+        assert_eq!(
+            with_forwarding_proxy(
+                |proxy| {
+                    assert!(proxy.is_none());
+                    Ok("direct")
+                },
+                || panic!("working direct connections must not use the proxy"),
+            )
+            .unwrap(),
+            "direct"
+        );
+    }
+
+    #[test]
+    fn manifest_transport_connects_via_proxy_in_an_isolated_process() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::net::TcpListener;
+        use std::process::Command;
+        use std::sync::mpsc;
+        use std::thread;
+        const CHILD: &str = "BIFROST_TEST_MANIFEST_PROXY_CHILD";
+        if env::var_os(CHILD).is_none() {
+            let result = Command::new(env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "commands::upgrade::integrity::tests::manifest_transport_connects_via_proxy_in_an_isolated_process",
+                ])
+                .env(CHILD, "1")
+                .env_remove("https_proxy")
+                .env_remove("HTTPS_PROXY")
+                .env_remove("no_proxy")
+                .env_remove("NO_PROXY")
+                .output()
+                .unwrap();
+            assert!(
+                result.status.success(),
+                "{}{}",
+                String::from_utf8_lossy(&result.stdout),
+                String::from_utf8_lossy(&result.stderr)
+            );
+            return;
+        }
+
+        let unused = TcpListener::bind("127.0.0.1:0").unwrap();
+        let origin = unused.local_addr().unwrap();
+        drop(unused);
+        let proxy = TcpListener::bind("127.0.0.1:0").unwrap();
+        env::set_var(
+            "HTTPS_PROXY",
+            format!("http://{}", proxy.local_addr().unwrap()),
+        );
+        let (sender, receiver) = mpsc::channel();
+        thread::spawn(move || {
+            let (mut connection, _) = proxy.accept().unwrap();
+            connection
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            let mut request = String::new();
+            BufReader::new(&connection).read_line(&mut request).unwrap();
+            sender.send(request).unwrap();
+            // An unavailable tunnel is an error, never substitute release data.
+            connection
+                .write_all(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n")
+                .unwrap();
+        });
+
+        let tuning = DownloadTuning {
+            connect_timeout_secs: 2,
+            download_timeout_secs: 4,
+            ..Default::default()
+        };
+        let error = fetch_manifest_response(&format!("https://{origin}/"), tuning).unwrap_err();
+        assert!(error
+            .to_string()
+            .contains("Could not fetch official release checksums"));
+        let request = receiver.recv_timeout(Duration::from_secs(3)).unwrap();
+        assert!(
+            request.starts_with(&format!("CONNECT {origin} ")),
+            "{request}"
+        );
+    }
+
+    #[test]
+    fn checksum_forwarding_proxy_allows_http_connect_transports_only() {
+        for value in ["http://127.0.0.1:8080", "https://proxy.example.com"] {
+            assert!(parse_forwarding_proxy(value, None).is_some());
+        }
+        for value in [
+            "not a uri",
+            "file:///tmp/socket",
+            "socks5://proxy.example.com",
+        ] {
+            assert!(parse_forwarding_proxy(value, None).is_none());
+        }
+    }
+
+    #[test]
     fn official_manifest_transport_rejects_plain_http_and_non_200_metadata() {
-        let client = official_manifest_client(DownloadTuning::default()).unwrap();
+        let client = official_manifest_client(DownloadTuning::default(), None).unwrap();
         let error = client.get("http://localhost/").send().unwrap_err();
         let reason = official_manifest_error(error).to_string();
         assert!(reason.contains("official release checksums"));

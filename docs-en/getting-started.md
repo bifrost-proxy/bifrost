@@ -22,6 +22,8 @@ curl -fsSL https://raw.githubusercontent.com/bifrost-proxy/bifrost/main/install-
 
 The script always installs the `bifrost` CLI. On macOS and Windows it then uses that CLI to install the matching desktop app version; platforms without desktop release assets, such as Linux, remain CLI-only. It also performs first-run setup: it installs and trusts the Bifrost CA certificate, installs supported Bifrost AI skills, and starts Bifrost as a background service. Bash and PowerShell installers probe GitHub direct access and built-in mirrors, then use the fastest available release source. In restricted networks, set `BIFROST_GITHUB_MIRROR` or tune `BIFROST_MIRROR_PROBE_TIMEOUT`.
 
+When the manually or script-installed CLI runs `bifrost upgrade`, the archive can come from a mirror, but the SHA-256 manifest must come from the official GitHub release. If the direct connection fails, the CLI can retry the manifest request via the HTTPS tunnel configured in `HTTPS_PROXY`, respecting `NO_PROXY`. The proxy must not replace GitHub’s TLS certificate. If no trusted manifest is available, the installed CLI stays unchanged.
+
 Common options:
 
 ```bash
