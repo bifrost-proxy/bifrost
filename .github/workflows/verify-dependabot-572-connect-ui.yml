@@ -1,4 +1,4 @@
-name: Verify PR 572 CONNECT process attribution
+name: Verify PR 572 Traffic UI shard
 on:
   push:
     branches: [verify/dependabot-572-connect-ui]
@@ -6,15 +6,15 @@ permissions:
   contents: read
   actions: read
 jobs:
-  connect-ui:
+  traffic-ui:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 35
     steps:
       - uses: actions/checkout@v4
         with:
           ref: 5a7995e574b7385d7d3b3e8376fe8092dd0af3ec
           persist-credentials: false
-      - name: Confirm the exact PR integration commit
+      - name: Confirm exact PR integration commit
         run: test "$(git rev-parse HEAD)" = "5a7995e574b7385d7d3b3e8376fe8092dd0af3ec"
       - uses: pnpm/action-setup@v4
       - uses: actions/setup-node@v4
@@ -32,11 +32,13 @@ jobs:
           run-id: 47543185633
           github-token: ${{ github.token }}
           path: target/release
-      - name: Verify CONNECT attribution with the exact CI binary
+      - name: Run all 50 tests in the final shard without filtering
         working-directory: web
         env:
           BIFROST_UI_TEST_PREBUILT_BINARY: ${{ github.workspace }}/target/release/bifrost
           BIFROST_UI_TEST_SERVE_BUILT_FRONTEND: "1"
         run: |
           chmod u+x "$BIFROST_UI_TEST_PREBUILT_BINARY"
-          pnpm exec playwright test tests/ui/traffic-push.spec.ts:536
+          mkdir -p ../.bifrost-ui-target/debug
+          ln -s "$BIFROST_UI_TEST_PREBUILT_BINARY" ../.bifrost-ui-target/debug/bifrost
+          pnpm exec playwright test --shard=4/4
