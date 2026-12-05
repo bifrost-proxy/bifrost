@@ -21,6 +21,6 @@
   },
   "dependencies": {
     "vitepress": "latest",
-    "vue": "latest"
+    "vue": "~3.5.42"
   }
 }

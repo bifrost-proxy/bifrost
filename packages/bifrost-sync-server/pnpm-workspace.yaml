@@ -1,6 +1,8 @@
 overrides:
+  source-map-js: ^1.2.2
+  postcss: ^8.5.18
   esbuild: ^0.28.1
-  vite: ^8.0.16
+  vite: ^8.1.6
 
 onlyBuiltDependencies:
   - better-sqlite3
