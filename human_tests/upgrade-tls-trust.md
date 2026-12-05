@@ -169,6 +169,16 @@ cargo test --locked -p bifrost-cli --bin bifrost cli_upgrade_checksum_acceptance
 
 预期结果：唯一归档源返回另一份正常的本地测试归档，不符合独立清单的预期摘要。`upgrade -y` 子进程非 0 退出，报告 `SHA-256 mismatch`，未进入解包或成功安装；临时已安装 CLI 内容及 `--version` 保持原样，没有产生备份。
 
+### TC-UTT-12：用真实 CLI 连升两次，校验清单失败后原命令可恢复
+
+执行 [CLI Upgrade Chain](../.github/workflows/cli-upgrade-chain.yml) 中的 Linux 真实升级任务。它下载并独立核对历史正式包，使用仅在隔离构建中改版本号的 PR 二进制作为中间版本，不发布测试版本。
+
+1. 在临时安装目录用真实 v0.0.203 的显式本地归档入口安装候选 v0.0.204；核对已安装文件字节、版本及其命令入口。
+2. 让刚装上的 v0.0.204 执行网络升级。测试只在这个进程内让 GitHub 域名解析失败，并验证镜像仍可达。应在下载归档前非零退出，安装文件和旧版本仍可用。
+3. 恢复解析后执行同一升级命令。必须通过正常官方 HTTPS 取清单、在镜像下载 v0.0.205、安装并运行正确版本，安装字节与官方包一致，临时数据不丢失。不允许关闭 TLS 验证或使用 Apple Developer 证书、公证或签名账号。
+
+该用例的网络路径需要可直连 GitHub 的 Linux x86_64 GNU runner。仅证明指定真实二进制和历史资产间的连续升级，不替代 macOS/Windows 原生升级、未来正式发布制品或长期只可通过代理访问 GitHub 的验收。
+
 ## 清理步骤
 
 - `test_upgrade_tls_trust_e2e.sh` 通过 `trap` 自动停止本地 HTTPS mirror 并删除临时目录。

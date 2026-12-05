@@ -1,0 +1,92 @@
+name: CLI Upgrade Chain
+
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/cli-upgrade-chain.yml'
+      - 'scripts/ci/verify-cli-upgrade-chain-linux.sh'
+      - 'crates/bifrost-cli/src/commands/upgrade.rs'
+      - 'crates/bifrost-cli/src/commands/upgrade/**'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  linux-upgrade-chain:
+    name: Linux real CLI upgrade, outage and retry
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    env:
+      CARGO_PROFILE_DEV_DEBUG: '0'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: pnpm
+          cache-dependency-path: web/pnpm-lock.yaml
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Install frontend dependencies
+        run: pnpm install --frozen-lockfile
+        working-directory: web
+      - name: Build the candidate with an isolated acceptance version
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          import re
+          import tomllib
+
+          manifest = Path("Cargo.toml")
+          contents = manifest.read_text()
+          workspace = tomllib.loads(contents)["workspace"]
+          original = workspace["package"]["version"]
+          acceptance = "0.0.204"
+          inherited = {
+              package["name"]
+              for path in workspace["members"]
+              for package in [tomllib.loads((Path(path) / "Cargo.toml").read_text())["package"]]
+              if package.get("version") == {"workspace": True}
+          }
+          assert "bifrost-cli" in inherited
+          replacement, count = re.subn(
+              r'(\[workspace\.package\]\nversion = )"[^"]+"',
+              rf'\g<1>"{acceptance}"', contents, count=1,
+          )
+          assert count == 1 and tomllib.loads(replacement)["workspace"]["package"]["version"] == acceptance
+          manifest.write_text(replacement)
+          lock = Path("Cargo.lock")
+          blocks = lock.read_text().split("\n[[package]]\n")
+          matched = set()
+          for i, block in enumerate(blocks[1:], 1):
+              pkg = tomllib.loads(block)
+              if pkg["name"] in inherited and "source" not in pkg:
+                  assert pkg["version"] == original
+                  blocks[i] = block.replace(f'version = "{original}"\n', f'version = "{acceptance}"\n', 1)
+                  matched.add(pkg["name"])
+          assert inherited == matched
+          lock.write_text("\n[[package]]\n".join(blocks))
+          PY
+          cargo build --locked -p bifrost-cli --bin bifrost
+      - name: Download and verify published Linux fixtures
+        shell: bash
+        run: |
+          for version in 0.0.203 0.0.205; do
+            base="https://github.com/bifrost-proxy/bifrost/releases/download/v$version"
+            archive="bifrost-v$version-x86_64-unknown-linux-gnu.tar.gz"
+            manifest="bifrost-v$version-checksums.txt"
+            curl -fsSL --retry 2 --max-time 180 "$base/$manifest" -o "$manifest"
+            curl -fsSL --retry 2 --max-time 180 "$base/$archive" -o "$archive"
+            awk -v filename="$archive" '$2 == filename' "$manifest" | sha256sum -c
+          done
+      - name: Verify two actual installs and checksum outage recovery
+        run: |
+          bash scripts/ci/verify-cli-upgrade-chain-linux.sh \
+            bifrost-v0.0.203-x86_64-unknown-linux-gnu.tar.gz \
+            target/debug/bifrost \
+            bifrost-v0.0.205-x86_64-unknown-linux-gnu.tar.gz
