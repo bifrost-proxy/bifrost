@@ -1,42 +1,16 @@
 #!/usr/bin/env bash
 #
-# Bifrost upgrade GitHub TLS trust E2E.
-# Verifies release archive downloads through a private-CA HTTPS mirror.
+# Verifies release archive downloads through a private-CA HTTPS mirror and
+# checks their bytes against an independently prepared fixture manifest.
+# Only the test binary receives the fixture; production has no manifest override.
 
 set -euo pipefail
 
-: "${BIFROST_SYNC_DISABLE_AUTO_LOGIN_PROMPT:=1}"
-: "${BIFROST_DISABLE_TRAY:=1}"
-export BIFROST_SYNC_DISABLE_AUTO_LOGIN_PROMPT
-export BIFROST_DISABLE_TRAY
-
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-PROJECT_DIR="$(cd "${SCRIPT_DIR}/../.." && pwd)"
-if [[ -n "${BIFROST_BIN:-}" ]]; then
-    SHOULD_BUILD=0
-else
-    BIFROST_BIN="${PROJECT_DIR}/target/release/bifrost"
-    SHOULD_BUILD=1
-fi
-if [[ ! -x "$BIFROST_BIN" && -f "${BIFROST_BIN}.exe" ]]; then
-    BIFROST_BIN="${BIFROST_BIN}.exe"
-fi
-
-PASSED=0
-FAILED=0
+PROJECT_DIR="$(cd "$SCRIPT_DIR/../.." && pwd)"
 TMP_DIR=""
 SERVER_PID=""
 SERVER_LOG=""
-
-pass() {
-    echo "  ✓ $1"
-    PASSED=$((PASSED + 1))
-}
-
-fail() {
-    echo "  ✗ $1"
-    FAILED=$((FAILED + 1))
-}
 
 cleanup() {
     if [[ -n "$SERVER_PID" ]]; then
@@ -54,30 +28,6 @@ require_tool() {
         echo "missing required tool: $1" >&2
         exit 1
     fi
-}
-
-target_triple() {
-    local host
-    host="$(rustc -vV | awk '/^host:/ {print $2}')"
-    case "$host" in
-        x86_64-unknown-linux-gnu)
-            if ldd --version 2>&1 | python3 -c 'import re,sys; text=sys.stdin.read(); m=re.search(r"(\d+)\.(\d+)", text); sys.exit(0 if (not m or (int(m.group(1)), int(m.group(2))) < (2,39)) else 1)'; then
-                echo "x86_64-unknown-linux-musl"
-            else
-                echo "$host"
-            fi
-            ;;
-        aarch64-unknown-linux-gnu)
-            if ldd --version 2>&1 | python3 -c 'import re,sys; text=sys.stdin.read(); m=re.search(r"(\d+)\.(\d+)", text); sys.exit(0 if (not m or (int(m.group(1)), int(m.group(2))) < (2,39)) else 1)'; then
-                echo "aarch64-unknown-linux-musl"
-            else
-                echo "$host"
-            fi
-            ;;
-        *)
-            echo "$host"
-            ;;
-    esac
 }
 
 start_https_server() {
@@ -105,60 +55,26 @@ PY
     SERVER_PID=$!
 }
 
-run_upgrade() {
-    local bin="$1"
-    shift
-    env \
-        BIFROST_DATA_DIR="$TMP_DIR/data" \
-        BIFROST_GITHUB_MIRROR="$MIRROR_URL" \
-        BIFROST_UPGRADE_TEST_ALLOW_RELEASE_OVERRIDES=1 \
-        BIFROST_UPGRADE_TEST_LATEST_VERSION="$TEST_VERSION" \
-        BIFROST_DOWNLOAD_TRIES=1 \
-        BIFROST_DOWNLOAD_CONNECT_TIMEOUT=2 \
-        BIFROST_DOWNLOAD_TIMEOUT=8 \
-        BIFROST_MIRROR_PROBE_TIMEOUT=2 \
-        "$@" \
-        "$bin" upgrade
-}
-
-require_tool rustc
+require_tool cargo
 require_tool python3
 require_tool openssl
 require_tool tar
 require_tool curl
 
-if [[ "$SHOULD_BUILD" == "1" || ! -x "$BIFROST_BIN" ]]; then
-    echo "building release bifrost binary..."
-    (cd "$PROJECT_DIR" && cargo build --release --bin bifrost)
-fi
-
 TMP_DIR="$(mktemp -d)"
-mkdir -p "$TMP_DIR/bin" "$TMP_DIR/mirror" "$TMP_DIR/data"
-
-TEST_VERSION="99.99.99-test"
-TARGET="$(target_triple)"
-ARCHIVE_DIR="$TMP_DIR/mirror/bifrost-proxy/bifrost/releases/download/v${TEST_VERSION}/bifrost-v${TEST_VERSION}-${TARGET}"
-mkdir -p "$ARCHIVE_DIR"
-# The production upgrader verifies the installed binary reports the exact pinned
-# target. Build a fixture executable that reports TEST_VERSION for --version and
-# delegates every other command to the real release binary.
-python3 - "$ARCHIVE_DIR/bifrost" "$BIFROST_BIN" "$TEST_VERSION" <<'PY'
+mkdir -p "$TMP_DIR/source" "$TMP_DIR/mirror"
+printf '%s\n' 'harmless archive fixture' > "$TMP_DIR/source/content.txt"
+ARCHIVE="bifrost-v0.0.205-x86_64-unknown-linux-gnu.tar.gz"
+tar -C "$TMP_DIR/source" -czf "$TMP_DIR/mirror/$ARCHIVE" content.txt
+# Keep the checksum out of the mirror's web root.
+python3 - "$TMP_DIR/mirror/$ARCHIVE" "$TMP_DIR/fixture-checksums.txt" <<'PY'
+import hashlib
 import pathlib
-import shlex
 import sys
 
-fixture_path, source_binary, version = sys.argv[1:4]
-pathlib.Path(fixture_path).write_text(
-    "#!/bin/sh\n"
-    "if [ \"${1:-}\" = \"--version\" ]; then\n"
-    f"    printf '%s\\n' 'bifrost {version}'\n"
-    "    exit 0\n"
-    "fi\n"
-    f"exec {shlex.quote(source_binary)} \"$@\"\n"
-)
+archive, manifest = map(pathlib.Path, sys.argv[1:3])
+manifest.write_text(f"{hashlib.sha256(archive.read_bytes()).hexdigest()}  {archive.name}\n")
 PY
-chmod +x "$ARCHIVE_DIR/bifrost"
-tar -C "$(dirname "$ARCHIVE_DIR")" -czf "$(dirname "$ARCHIVE_DIR")/bifrost-v${TEST_VERSION}-${TARGET}.tar.gz" "$(basename "$ARCHIVE_DIR")"
 
 cat > "$TMP_DIR/openssl.cnf" <<'EOF'
 [ req ]
@@ -240,50 +156,12 @@ if ! env NO_PROXY="*" no_proxy="*" curl --cacert "$TMP_DIR/ca.pem" \
     exit 1
 fi
 
-NO_CA_BIN="$TMP_DIR/bin/bifrost-no-ca"
-CA_BIN="$TMP_DIR/bin/bifrost-ca"
-UNSAFE_BIN="$TMP_DIR/bin/bifrost-unsafe"
-cp "$BIFROST_BIN" "$NO_CA_BIN"
-cp "$BIFROST_BIN" "$CA_BIN"
-cp "$BIFROST_BIN" "$UNSAFE_BIN"
-chmod +x "$NO_CA_BIN" "$CA_BIN" "$UNSAFE_BIN"
-
 echo "Test mirror: $MIRROR_URL"
-echo "Target triple: $TARGET"
-
-set +e
-NO_CA_OUTPUT="$(run_upgrade "$NO_CA_BIN" 2>&1)"
-NO_CA_STATUS=$?
-set -e
-if [[ $NO_CA_STATUS -ne 0 ]] && echo "$NO_CA_OUTPUT" | grep -Eiq 'certificate|tls|ssl|UnknownIssuer|invalid peer'; then
-    pass "upgrade download fails against private-CA mirror without extra trust"
-else
-    fail "upgrade without CA should fail on certificate trust; status=$NO_CA_STATUS output=$NO_CA_OUTPUT"
-fi
-
-set +e
-CA_OUTPUT="$(run_upgrade "$CA_BIN" BIFROST_GITHUB_CA_BUNDLE="$TMP_DIR/ca.pem" 2>&1)"
-CA_STATUS=$?
-set -e
-if [[ $CA_STATUS -eq 0 ]] && echo "$CA_OUTPUT" | grep -qi 'Upgrade completed successfully'; then
-    pass "BIFROST_GITHUB_CA_BUNDLE lets upgrade download from private-CA mirror"
-else
-    fail "upgrade with BIFROST_GITHUB_CA_BUNDLE failed; status=$CA_STATUS output=$CA_OUTPUT"
-fi
-
-set +e
-UNSAFE_OUTPUT="$(run_upgrade "$UNSAFE_BIN" BIFROST_UPGRADE_UNSAFE_SSL=1 2>&1)"
-UNSAFE_STATUS=$?
-set -e
-if [[ $UNSAFE_STATUS -eq 0 ]] && echo "$UNSAFE_OUTPUT" | grep -qi 'Upgrade completed successfully'; then
-    pass "BIFROST_UPGRADE_UNSAFE_SSL lets upgrade download from private-CA mirror as fallback"
-else
-    fail "upgrade with BIFROST_UPGRADE_UNSAFE_SSL failed; status=$UNSAFE_STATUS output=$UNSAFE_OUTPUT"
-fi
-
-echo ""
-echo "Passed: $PASSED"
-echo "Failed: $FAILED"
-if [[ $FAILED -ne 0 ]]; then
-    exit 1
-fi
+cd "$PROJECT_DIR"
+env -u BIFROST_GITHUB_UNSAFE_SSL -u BIFROST_UPGRADE_UNSAFE_SSL -u BIFROST_UNSAFE_SSL \
+    UPGRADE_TLS_FIXTURE_MIRROR="$MIRROR_URL" \
+    UPGRADE_TLS_FIXTURE_MANIFEST="$TMP_DIR/fixture-checksums.txt" \
+    UPGRADE_TLS_FIXTURE_CA="$TMP_DIR/ca.pem" \
+    cargo test --locked -p bifrost-cli --lib \
+    commands::upgrade::integrity::tests::mirrored_release_archive_transport_with_independent_trust_fixture \
+    -- --exact --ignored --nocapture

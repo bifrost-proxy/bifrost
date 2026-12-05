@@ -26,6 +26,8 @@ curl -fsSL https://raw.githubusercontent.com/bifrost-proxy/bifrost/main/install-
 
 Bash 与 PowerShell 安装脚本都会自动探测 GitHub 直连和内置镜像源，优先使用最快可用的 release 下载地址；受限网络中可以设置 `BIFROST_GITHUB_MIRROR` 指定优先镜像，也可以用 `BIFROST_MIRROR_PROBE_TIMEOUT` 调整镜像探测超时。
 
+手动或脚本安装的 CLI 运行 `bifrost upgrade` 时，升级包可以走镜像，但 SHA-256 清单仍来自 GitHub 官方发布。直连失败时，清单可通过环境变量 `HTTPS_PROXY` 指定的 HTTPS 隧道重试，遵循 `NO_PROXY`。代理不得替换 GitHub 的 TLS 证书；拿不到可信清单时不会替换现有 CLI。
+
 可选参数：
 
 ```bash

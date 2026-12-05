@@ -46,6 +46,8 @@ mod whitelist;
 
 #[cfg(test)]
 pub(crate) static UPGRADE_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+#[cfg(test)]
+pub use upgrade::acceptance_fixture as upgrade_acceptance_fixture;
 
 use colored::Colorize;
 use serde_json::Value;

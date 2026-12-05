@@ -3,7 +3,9 @@ use behavior::*;
 mod desktop_companion;
 mod external_worker;
 mod install_method;
+mod integrity;
 mod local_assets;
+mod manual;
 mod tuning;
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 pub(crate) use desktop_companion::DESKTOP_UPGRADE_SHUTDOWN_ARG;
@@ -13,7 +15,9 @@ pub(crate) use desktop_companion::{
     shutdown_running_desktop_for_app_upgrade,
 };
 use install_method::*;
+use integrity::{verify_release_archive_checksum, ReleaseChecksums};
 use local_assets::*;
+use manual::upgrade_manual;
 use tuning::DownloadTuning;
 #[cfg(test)]
 use tuning::{parse_positive_u64, parse_positive_usize};
@@ -927,39 +931,54 @@ fn unique_pending_binary_path(target_path: &Path) -> PathBuf {
 mod download;
 pub(crate) use download::download_progress_line;
 use download::*;
+
+enum CliUpgradeAssets {
+    LocalArchive(PathBuf, &'static str),
+    VerifiedRelease(ReleaseChecksums),
+}
+
 fn download_and_install(
     target: &str,
     version: &str,
     target_path: &Path,
     temp_dir: &tempfile::TempDir,
+    assets: &CliUpgradeAssets,
+    download_bases: &impl Fn(&str, DownloadTuning) -> Vec<String>,
 ) -> Result<UpgradeInstallOutcome, BifrostError> {
     let tuning = DownloadTuning::from_env();
     let release_tag = make_release_tag(version);
     let mut last_error = None;
+    let mut last_checksum_error = None;
     let mut selected_archive_path = None;
     let mut selected_archive_ext = None;
 
-    if let Some((archive_path, archive_ext)) = test_upgrade_archive_override()? {
+    if let CliUpgradeAssets::LocalArchive(archive_path, archive_ext) = assets {
         println!(
             "{} {}",
             "Using local test archive:".bright_cyan(),
             archive_path.display()
         );
-        validate_downloaded_archive(&archive_path, archive_ext)?;
-        selected_archive_path = Some(archive_path);
-        selected_archive_ext = Some(archive_ext);
+        validate_downloaded_archive(archive_path, archive_ext)?;
+        selected_archive_path = Some(archive_path.clone());
+        selected_archive_ext = Some(*archive_ext);
     }
 
-    if selected_archive_path.is_none() {
+    if let CliUpgradeAssets::VerifiedRelease(checksums) = assets {
         for archive_ext in release_archive_ext_candidates() {
             let archive_name = format!("bifrost-v{}-{}.{}", version, target, archive_ext);
+            let Some(expected_sha256) = checksums.get(&archive_name) else {
+                last_error = Some(BifrostError::NotFound(format!(
+                    "No exact SHA-256 entry for {archive_name} in the official release checksums"
+                )));
+                continue;
+            };
             let archive_github_path = format!(
                 "bifrost-proxy/bifrost/releases/download/{}/{}",
                 release_tag, archive_name
             );
             let archive_path = temp_dir.path().join(&archive_name);
 
-            for (attempt, base) in ordered_download_bases(&archive_github_path, tuning)
+            for (attempt, base) in download_bases(&archive_github_path, tuning)
                 .into_iter()
                 .enumerate()
             {
@@ -984,6 +1003,16 @@ fn download_and_install(
 
                 match download_file_with_progress(&download_url, &archive_path, tuning) {
                     Ok(()) => {
+                        if let Err(error) = verify_release_archive_checksum(
+                            &archive_path,
+                            &archive_name,
+                            expected_sha256,
+                        ) {
+                            let _ = fs::remove_file(&archive_path);
+                            println!("{} {}", "Integrity check failed:".bright_yellow(), error);
+                            last_checksum_error = Some(error);
+                            continue;
+                        }
                         if let Err(error) = validate_downloaded_archive(&archive_path, archive_ext)
                         {
                             let _ = fs::remove_file(&archive_path);
@@ -1033,7 +1062,7 @@ fn download_and_install(
     }
 
     let archive_path = selected_archive_path.ok_or_else(|| {
-        last_error.unwrap_or_else(|| {
+        last_checksum_error.or(last_error).unwrap_or_else(|| {
             BifrostError::Network("Failed to download release archive".to_string())
         })
     })?;
@@ -1113,86 +1142,6 @@ fn download_and_install(
     );
 
     install_binary_atomically(&new_binary, target_path, version)
-}
-
-fn upgrade_manual(
-    target_path: &Path,
-    version: &str,
-) -> Result<UpgradeInstallOutcome, BifrostError> {
-    let target = get_target_triple().ok_or_else(|| {
-        BifrostError::Config("Unsupported platform for automatic upgrade".to_string())
-    })?;
-
-    let temp_dir = tempfile::tempdir().map_err(|e| BifrostError::Io(std::io::Error::other(e)))?;
-
-    let mut effective_target = target.to_string();
-
-    let install_result = download_and_install(target, version, target_path, &temp_dir);
-
-    let needs_musl_fallback = match &install_result {
-        Ok(UpgradeInstallOutcome::Installed) => !verify_binary(target_path),
-        #[cfg(windows)]
-        Ok(UpgradeInstallOutcome::DeferredWindows(_)) => false,
-        Err(_) => true,
-    };
-
-    let install_outcome = if needs_musl_fallback {
-        if let Some(musl_target) = get_musl_fallback_triple(target) {
-            let reason = if install_result.is_err() {
-                "download/install failed"
-            } else {
-                "binary failed to run — likely a glibc version mismatch"
-            };
-            println!(
-                "{}",
-                format!("⚠ {} binary {}", target, reason).bright_yellow()
-            );
-            println!(
-                "{}",
-                format!("  Retrying with musl build: {}", musl_target).bright_cyan()
-            );
-
-            let fallback_result =
-                match download_and_install(&musl_target, version, target_path, &temp_dir) {
-                    Ok(outcome) => outcome,
-                    Err(error) => {
-                        restore_binary_backup_best_effort(target_path);
-                        return Err(error);
-                    }
-                };
-
-            if matches!(fallback_result, UpgradeInstallOutcome::Installed)
-                && !verify_binary(target_path)
-            {
-                restore_binary_backup_best_effort(target_path);
-                return Err(BifrostError::Config(
-                    "Fallback musl binary also failed to run. Try installing manually with:\n  curl -fsSL https://raw.githubusercontent.com/bifrost-proxy/bifrost/main/install-binary.sh | bash".to_string(),
-                ));
-            }
-
-            effective_target = musl_target;
-            println!("{}", "✓ musl fallback succeeded".bright_green());
-            fallback_result
-        } else if let Err(e) = install_result {
-            restore_binary_backup_best_effort(target_path);
-            return Err(e);
-        } else {
-            restore_binary_backup_best_effort(target_path);
-            return Err(BifrostError::Config(
-                "Installed binary failed verification (`bifrost --version` returned non-zero). Try installing manually with:\n  curl -fsSL https://raw.githubusercontent.com/bifrost-proxy/bifrost/main/install-binary.sh | bash".to_string(),
-            ));
-        }
-    } else {
-        install_result?
-    };
-
-    println!(
-        "{}",
-        format!("✓ Upgrade completed successfully! ({})", effective_target)
-            .bright_green()
-            .bold()
-    );
-    Ok(install_outcome)
 }
 
 pub(crate) fn handle_background_upgrade(
@@ -1486,6 +1435,9 @@ mod restart;
 #[cfg_attr(not(windows), allow(unused_imports))]
 pub(crate) use restart::handle_windows_upgrade_handoff;
 use restart::*;
+
+#[cfg(test)]
+pub mod acceptance_fixture;
 
 #[cfg(test)]
 mod tests;
