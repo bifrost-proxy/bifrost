@@ -1051,7 +1051,7 @@ fn install_moss_runtime_archive(archive: &Path, destination: &Path) -> Result<()
             .by_index(index)
             .map_err(|error| format!("read MOSS runtime archive entry: {error}"))?;
         let enclosed = entry.enclosed_name().ok_or_else(|| {
-            format!("unsafe MOSS runtime archive entry {}", entry.name())
+            format!("unsafe MOSS runtime archive entry at index {index}")
         })?;
         let Ok(relative) = enclosed.strip_prefix(archive_root) else {
             continue;
