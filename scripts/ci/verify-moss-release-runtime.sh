@@ -26,6 +26,8 @@ import re
 import ssl
 import sys
 import certifi
+import filelock
+from importlib.metadata import version
 
 match = re.search(r"^certifi==([0-9]+\.[0-9]+\.[0-9]+)$", Path(sys.argv[1]).read_text(), re.MULTILINE)
 assert match is not None, "missing exact certifi pin"
@@ -33,6 +35,11 @@ expected = match.group(1)
 assert tuple(map(int, expected.split("."))) >= (2026, 10, 18), "vulnerable certifi pin"
 assert certifi.__version__ == expected, (certifi.__version__, expected)
 site_packages = Path(sys.argv[2]).resolve()
+filelock_pin = re.search(r"^filelock==([0-9]+\.[0-9]+\.[0-9]+)$", Path(sys.argv[1]).read_text(), re.MULTILINE)
+assert filelock_pin is not None, "missing exact filelock pin"
+assert version("filelock") == filelock_pin.group(1), (version("filelock"), filelock_pin.group(1))
+assert Path(filelock.__file__).resolve().is_relative_to(site_packages), "filelock imported outside archive"
+print(f"PASS: extracted filelock {filelock_pin.group(1)}")
 assert Path(certifi.__file__).resolve().is_relative_to(site_packages), "certifi imported outside archive"
 bundle = Path(certifi.where()).resolve()
 assert bundle.is_relative_to(site_packages), "CA bundle is outside archive"
