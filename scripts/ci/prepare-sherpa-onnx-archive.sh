@@ -5,12 +5,12 @@ target="${1:-}"
 link_mode="${2:-static}"
 stage_link_dir="${3:-}"
 
-if [[ -z "${target}" || ( -n "${stage_link_dir}" && "${stage_link_dir}" != "--stage-link-dir" ) || "$#" -gt 3 ]]; then
+if [[ -z "${target}" || (-n "${stage_link_dir}" && "${stage_link_dir}" != "--stage-link-dir") || "$#" -gt 3 ]]; then
   echo "usage: $0 <rust-target-triple> [static|shared] [--stage-link-dir]" >&2
   exit 2
 fi
 
-if [[ -n "${stage_link_dir}" && ( "${link_mode}:${target}" != "static:aarch64-apple-darwin" || -z "${GITHUB_ENV:-}" ) ]]; then
+if [[ -n "${stage_link_dir}" && ("${link_mode}:${target}" != "static:aarch64-apple-darwin" || -z "${GITHUB_ENV:-}") ]]; then
   echo "--stage-link-dir requires a static Apple Silicon GitHub Actions build" >&2
   exit 2
 fi
@@ -35,10 +35,10 @@ if [[ -z "${version}" ]]; then
 fi
 
 case "${link_mode}:${target}" in
-  static:x86_64-unknown-linux-gnu|static:x86_64-unknown-linux-musl)
+  static:x86_64-unknown-linux-gnu | static:x86_64-unknown-linux-musl)
     archive_name="sherpa-onnx-v${version}-linux-x64-static-lib.tar.bz2"
     ;;
-  static:aarch64-unknown-linux-gnu|static:aarch64-unknown-linux-musl)
+  static:aarch64-unknown-linux-gnu | static:aarch64-unknown-linux-musl)
     archive_name="sherpa-onnx-v${version}-linux-aarch64-static-lib.tar.bz2"
     ;;
   static:x86_64-apple-darwin)
@@ -50,10 +50,10 @@ case "${link_mode}:${target}" in
   static:x86_64-pc-windows-msvc)
     archive_name="sherpa-onnx-v${version}-win-x64-static-MT-Release-lib.tar.bz2"
     ;;
-  shared:x86_64-unknown-linux-gnu|shared:x86_64-unknown-linux-musl)
+  shared:x86_64-unknown-linux-gnu | shared:x86_64-unknown-linux-musl)
     archive_name="sherpa-onnx-v${version}-linux-x64-shared-lib.tar.bz2"
     ;;
-  shared:aarch64-unknown-linux-gnu|shared:aarch64-unknown-linux-musl)
+  shared:aarch64-unknown-linux-gnu | shared:aarch64-unknown-linux-musl)
     archive_name="sherpa-onnx-v${version}-linux-aarch64-shared-cpu-lib.tar.bz2"
     ;;
   shared:x86_64-apple-darwin)
@@ -75,7 +75,7 @@ archive_dir="${SHERPA_ONNX_ARCHIVE_DIR:-${repo_root}/.ci-cache/sherpa-onnx}"
 mkdir -p "${archive_dir}"
 
 if [[ -n "${GITHUB_ENV:-}" ]]; then
-  echo "SHERPA_ONNX_ARCHIVE_DIR=${archive_dir}" >> "${GITHUB_ENV}"
+  echo "SHERPA_ONNX_ARCHIVE_DIR=${archive_dir}" >>"${GITHUB_ENV}"
 fi
 
 archive_path="${archive_dir}/${archive_name}"
@@ -98,7 +98,7 @@ stage_libs_for_cargo() {
     return 1
   fi
 
-  printf 'SHERPA_ONNX_LIB_DIR=%s\n' "${lib_dir}" >> "${GITHUB_ENV}"
+  printf 'SHERPA_ONNX_LIB_DIR=%s\n' "${lib_dir}" >>"${GITHUB_ENV}"
   echo "Prepared sherpa-onnx native static link directory: ${lib_dir}"
 }
 
