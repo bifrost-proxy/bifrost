@@ -1182,7 +1182,7 @@ jobs:
       - name: Prepare sherpa-onnx archive
         # Keep ASR runtime preparation target-gated to aarch64-apple-darwin.
         shell: bash
-        run: bash scripts/ci/prepare-sherpa-onnx-archive.sh aarch64-apple-darwin
+        run: bash scripts/ci/prepare-sherpa-onnx-archive.sh aarch64-apple-darwin static --stage-link-dir
       - name: Download release binary
         uses: actions/download-artifact@v4
         with:

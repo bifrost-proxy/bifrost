@@ -3,9 +3,15 @@ set -euo pipefail
 
 target="${1:-}"
 link_mode="${2:-static}"
+stage_link_dir="${3:-}"
 
-if [[ -z "${target}" ]]; then
-  echo "usage: $0 <rust-target-triple> [static|shared]" >&2
+if [[ -z "${target}" || ( -n "${stage_link_dir}" && "${stage_link_dir}" != "--stage-link-dir" ) || "$#" -gt 3 ]]; then
+  echo "usage: $0 <rust-target-triple> [static|shared] [--stage-link-dir]" >&2
+  exit 2
+fi
+
+if [[ -n "${stage_link_dir}" && ( "${link_mode}:${target}" != "static:aarch64-apple-darwin" || -z "${GITHUB_ENV:-}" ) ]]; then
+  echo "--stage-link-dir requires a static Apple Silicon GitHub Actions build" >&2
   exit 2
 fi
 
@@ -73,9 +79,33 @@ if [[ -n "${GITHUB_ENV:-}" ]]; then
 fi
 
 archive_path="${archive_dir}/${archive_name}"
+
+stage_libs_for_cargo() {
+  if [[ -z "${stage_link_dir}" ]]; then
+    return 0
+  fi
+
+  # Upstream sherpa-onnx-sys reuses a target-cache lib directory without
+  # checking its contents. Cargo's partial cache can leave that directory
+  # present but omit native archives. Stage from the separately prepared
+  # archive and let the upstream build script use this explicit library path.
+  local staging_dir lib_dir
+  staging_dir="$(mktemp -d "${RUNNER_TEMP:-${archive_dir}}/sherpa-onnx-link.XXXXXXXX")"
+  tar -xjf "${archive_path}" -C "${staging_dir}"
+  lib_dir="${staging_dir}/${archive_name%.tar.bz2}/lib"
+  if [[ ! -s "${lib_dir}/libsherpa-onnx-c-api.a" ]]; then
+    echo "sherpa-onnx archive is missing the native static C API library: ${lib_dir}" >&2
+    return 1
+  fi
+
+  printf 'SHERPA_ONNX_LIB_DIR=%s\n' "${lib_dir}" >> "${GITHUB_ENV}"
+  echo "Prepared sherpa-onnx native static link directory: ${lib_dir}"
+}
+
 if [[ -f "${archive_path}" ]]; then
   if tar -tjf "${archive_path}" >/dev/null 2>&1; then
     echo "Using cached sherpa-onnx archive: ${archive_path}"
+    stage_libs_for_cargo
     exit 0
   fi
   echo "Cached sherpa-onnx archive is invalid; redownloading: ${archive_path}" >&2
@@ -104,3 +134,4 @@ curl --fail --location --show-error \
 tar -tjf "${tmp_path}" >/dev/null
 mv "${tmp_path}" "${archive_path}"
 echo "Prepared sherpa-onnx archive: ${archive_path}"
+stage_libs_for_cargo
