@@ -63,7 +63,7 @@ flate2 = "1"
 tar = "0.4"
 brotli = "7"
 zstd = "0.13"
-zip = { version = "2", default-features = false, features = ["deflate"] }
+zip = { version = "9.0.5", default-features = false, features = ["deflate"] }
 reqwest = { version = "0.12", default-features = false, features = [
   "json",
   "multipart",

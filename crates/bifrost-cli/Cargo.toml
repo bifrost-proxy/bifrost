@@ -52,7 +52,7 @@ ureq.workspace = true
 chrono.workspace = true
 colored = "2"
 tempfile = "3"
-zip = { version = "2", default-features = false, features = ["deflate"] }
+zip = { version = "9.0.5", default-features = false, features = ["deflate"] }
 ratatui = { version = "0.30.1", features = ["crossterm_0_28"] }
 crossterm = "0.28"
 tokio-tungstenite = "0.26"

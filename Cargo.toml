@@ -84,4 +84,5 @@ ureq = { version = "2", default-features = false, features = [
 ] }
 
 [patch.crates-io]
+candle-core = { path = "vendor/candle-core" }
 sysproxy = { path = "vendor/sysproxy" }

@@ -104,6 +104,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
+          fetch-depth: 0
           persist-credentials: false
       - name: Confirm Apple Silicon runner
         shell: bash
@@ -131,8 +132,10 @@ jobs:
           curl --fail --location --retry 3 --output "published-runtime/$asset" "$url/$asset"
           curl --fail --location --retry 3 --output "published-runtime/$asset.sha256" "$url/$asset.sha256"
           printf '%s  %s\n' "$PUBLISHED_RUNTIME_SHA256" "published-runtime/$asset" | shasum -a 256 --check
+          # The immutable published 1.0.1 archive predates the candidate dependency lock.
+          git show 22f053ac714d5545432ad076fbc5961cd4e3a9de:scripts/asr/moss-mlx-requirements.txt > published-runtime/requirements.txt
           bash scripts/ci/verify-moss-release-runtime.sh \
-            "$PWD/published-runtime/$asset" scripts/asr/moss-mlx-requirements.txt \
+            "$PWD/published-runtime/$asset" published-runtime/requirements.txt \
             --transcription-smoke 2>&1 | tee dist/published-runtime-verification.log
       - name: Preserve runtime build and verification evidence
         if: always()
@@ -148,7 +151,7 @@ jobs:
 
   moss-published-initialization:
     name: Initialize and Upgrade Published MOSS Runtime (ARM64)
-    needs: [moss-runtime-changes, build-cli-macos-aarch64]
+    needs: [moss-runtime-changes, moss-runtime-build, build-cli-macos-aarch64]
     if: needs.moss-runtime-changes.outputs.changed == 'true'
     runs-on: macos-15
     timeout-minutes: 30
@@ -162,11 +165,17 @@ jobs:
         with:
           name: bifrost-release-aarch64-apple-darwin
           path: initializer-bin
-      - name: Check public clean install and real 1.0.0 runtime upgrade
+      - uses: actions/download-artifact@v4
+        with:
+          name: moss-runtime-build-only-${{ github.sha }}
+          path: candidate-runtime
+      - name: Check candidate clean install and real 1.0.1 runtime upgrade
         shell: bash
         run: |
           chmod +x initializer-bin/bifrost
-          python3 e2e-tests/tests/test_moss_published_initializer.py initializer-bin/bifrost
+          version="$(tr -d '[:space:]' < scripts/asr/moss-runtime-version.txt)"
+          python3 e2e-tests/tests/test_moss_published_initializer.py initializer-bin/bifrost \
+            "candidate-runtime/moss-joint-runtime-v${version}-aarch64-apple-darwin.zip"
 
   release-contract:
     name: MOSS Runtime Release Contract (macOS)
