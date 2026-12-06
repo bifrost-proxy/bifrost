@@ -24,5 +24,10 @@
   "devDependencies": {
     "@google/design.md": "^0.3.0",
     "@tauri-apps/cli": "^2.0.0"
+  },
+  "pnpm": {
+    "overrides": {
+      "@google/design.md>zod": "^4.6.6"
+    }
   }
 }

@@ -2,9 +2,18 @@ packages:
   - .
 
 overrides:
-  dompurify: ^3.4.11
-  postcss: ^8.5.15
-  undici: ^7.28.0
+  "zod@4": ^4.6.6
+  "follow-redirects@1": ^1.16.2
+  "cross-spawn@7": ^7.1.1
+  browserslist: ^4.28.7
+  "brace-expansion@2": ^2.1.6
+  "brace-expansion@1": ^1.1.20
+  "js-yaml@4": ^4.3.2
+  source-map-js: ^1.2.2
+  "nanoid@3": ^3.3.18
+  dompurify: ^3.5.0
+  postcss: ^8.5.18
+  undici: ^7.30.1
 
 onlyBuiltDependencies:
   - esbuild
