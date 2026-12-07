@@ -1,13 +1,8 @@
 name: Full UI E2E Audit
 
 on:
-  workflow_dispatch:
-  pull_request:
-    branches: [main]
-    paths:
-      - ".github/workflows/ui-e2e-full.yml"
-  schedule:
-    - cron: "15 20 * * 6"
+  push:
+    branches: [verify/im-schedule-full-ui-d96f412]
 
 permissions:
   contents: read
@@ -27,6 +22,13 @@ jobs:
       BIFROST_E2E_SUITE_TIMEOUT: "3600"
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: d96f412e812b589bf9a9cb41e6d4da6bec7e1902
+          persist-credentials: false
+      - name: Verify exact audit candidate
+        run: |
+          test "$(git rev-parse HEAD)" = "d96f412e812b589bf9a9cb41e6d4da6bec7e1902"
+          echo "Audited commit: $(git rev-parse HEAD)" >> "$GITHUB_STEP_SUMMARY"
       - uses: pnpm/action-setup@v4
       - uses: actions/setup-node@v4
         with:
