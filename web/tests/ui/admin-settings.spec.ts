@@ -2782,7 +2782,6 @@ test("IM Schedule 先预览确认再创建，并在亮暗主题下展示可靠�
     updated_at: 1,
   };
   let previewPayload: Record<string, unknown> | null = null;
-  let createPayload: Record<string, unknown> | null = null;
   let createAttempts = 0;
 
   await page.route("**/_bifrost/api/im-gateway/providers", async (route) => {
@@ -2835,7 +2834,6 @@ test("IM Schedule 先预览确认再创建，并在亮暗主题下展示可靠�
   await page.route("**/_bifrost/api/im-gateway/schedules", async (route) => {
     if (route.request().method() === "POST") {
       createAttempts += 1;
-      createPayload = route.request().postDataJSON();
       if (createAttempts === 1) {
         await route.fulfill({ status: 409, json: { error: "schedule conflict" } });
         return;
@@ -2879,7 +2877,7 @@ test("IM Schedule 先预览确认再创建，并在亮暗主题下展示可靠�
   await expect(confirmation).toContainText("Weekday agent summary");
   await expect(confirmation).toContainText("Traex");
   await expect(confirmation).toContainText("Schedule Provider · configured_target");
-  expect(createPayload).toBeNull();
+  expect(createAttempts).toBe(0);
   expect(previewPayload).toMatchObject({
     name: "Weekday agent summary",
     enabled: true,
@@ -2900,10 +2898,19 @@ test("IM Schedule 先预览确认再创建，并在亮暗主题下展示可靠�
   await expect(confirmation).toBeVisible();
   expect(createAttempts).toBe(1);
 
-  await confirmation.getByRole("button", { name: "Confirm and create" }).click();
-  await expect.poll(() => createPayload).toEqual(previewedSchedule);
-  expect(createAttempts).toBe(2);
+  // Wait for the retry itself; the first attempt sends the same payload.
+  const [retryResponse] = await Promise.all([
+    page.waitForResponse(
+      (response) =>
+        response.request().method() === "POST" &&
+        new URL(response.url()).pathname === "/_bifrost/api/im-gateway/schedules",
+    ),
+    confirmation.getByRole("button", { name: "Confirm and create" }).click(),
+  ]);
+  expect(retryResponse.status()).toBe(200);
+  expect(retryResponse.request().postDataJSON()).toEqual(previewedSchedule);
   await waitForToast(page, "Schedule created");
+  expect(createAttempts).toBe(2);
 
   await page.getByTestId("theme-toggle").click();
   await expect(page.locator("html")).toHaveAttribute("data-theme", "dark");
