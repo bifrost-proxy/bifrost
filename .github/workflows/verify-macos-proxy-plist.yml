@@ -1,0 +1,227 @@
+name: "#577 macOS private preferences API contract"
+
+on:
+  push:
+    branches: [verify/macos-proxy-577-plist-a616440]
+
+permissions:
+  contents: read
+
+jobs:
+  private-plist:
+    name: Non-root | synthetic plist | no network changes
+    runs-on: macos-26
+    if: github.repository == 'bifrost-proxy/bifrost'
+    timeout-minutes: 25
+    env:
+      CARGO_TERM_COLOR: never
+      CARGO_NET_RETRY: "5"
+      CARGO_HTTP_MULTIPLEXING: "false"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+      CARGO_INCREMENTAL: "0"
+      SKIP_FRONTEND_BUILD: "1"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: a6164407bb2df8eafe3a5aa878872997b1acea66
+          persist-credentials: false
+      - name: Private copy with a test-only child module (no production changes)
+        run: |
+          set -euo pipefail
+          umask 077
+          test "$(git rev-parse HEAD)" = "a6164407bb2df8eafe3a5aa878872997b1acea66"
+          test "$(git rev-parse HEAD^{tree})" = "9776de7dc0de1e586dc9304d1b7bf55496838565"
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          test "$RUNNER_OS" = macOS
+          test "$(uname -m)" = arm64
+          test "$(id -u)" != 0
+          mkdir "$RUNNER_TEMP/isolated-core"
+          git archive HEAD | tar -xf - -C "$RUNNER_TEMP/isolated-core"
+          cd "$RUNNER_TEMP/isolated-core"
+          # Apple's SCPreferences.h: absolute non-null prefsID means the exact named file.
+          # No system-wide preferences file, authorization, Commit, Apply or staged changes.
+          python3 -I - <<'PY'
+          from pathlib import Path
+          import os, plistlib, secrets, uuid
+          root=Path(os.environ['RUNNER_TEMP']).resolve()
+          assert root.is_absolute() and os.geteuid()!=0
+          private=root/'bifrost-574-plist'
+          private.mkdir(mode=0o700, exist_ok=False)
+          def uid(i):
+              return f'9AE7EEE7-D809-47EC-B163-{i:012d}'
+          for n in [1,4,12,24]:
+              set_id=str(uuid.uuid4()).upper()
+              assert set_id != uid(1)
+              data={'ProbeID':secrets.token_hex(32), 'CurrentSet':f'/Sets/{set_id}', 'NetworkServices':{}, 'Sets':{}}
+              loc={'UserDefinedName':'Isolated fixture','Network':{'Global':{'IPv4':{'ServiceOrder':[]}},'Service':{}}}
+              data['Sets'][set_id]=loc
+              for i in range(1,n+1):
+                  key=uid(i)
+                  name=f'Bifrost fixture {i:02d}'
+                  net={'UserDefinedName':name,'Interface':{'Hardware':'Ethernet','Type':'Ethernet','DeviceName':f'en{500+i}','UserDefinedName':f'Synthetic Ethernet {i}'}}
+                  net['Proxies']={'HTTPEnable':0,'HTTPSEnable':0,'ExceptionsList':['*.invalid','127.0.0.1'],
+                                  'ProxyAutoConfigEnable':0,'ProxyAutoConfigURLString':'https://pac.invalid/disabled.pac',
+                                  'SOCKSEnable':0,'SOCKSProxy':'socks.invalid','SOCKSPort':1088,
+                                  'Unrelated':[2,'do-not-touch',{'opaque':b'raw','typed':True}]}
+                  if i==2:
+                      net['Proxies']['HTTPProxyUser']=''
+                  if i==3:
+                      net['Proxies']['ProxyAutoConfigEnable']=1
+                  if i==4:
+                      net['Proxies']['SOCKSEnable']=1
+                  if i==5:
+                      net['Proxies']['__INACTIVE__']=1
+                  data['NetworkServices'][key]=net
+                  loc['Network']['Service'][key]={'__LINK__':f'/NetworkServices/{key}'}
+                  loc['Network']['Global']['IPv4']['ServiceOrder'].append(key)
+              with (private/f'{n}.plist').open('xb') as f: plistlib.dump(data,f)
+              (private/f'{n}.nonce').write_text(data['ProbeID'])
+          print('Created four isolated private plist fixtures; no live service was created.')
+          from pathlib import Path
+          root=Path('crates/bifrost-core/src/system_proxy')
+          prefs=root/'macos_preferences.rs'
+          s=prefs.read_text()
+          needle='#[cfg(all(target_os = "macos", not(any(test, bifrost_proxy_test_io))))]\nmod native;'
+          assert s.count(needle)==1
+          s=s.replace(needle,'#[cfg(all(target_os = "macos", not(bifrost_proxy_test_io)))]\n#[allow(dead_code)]\nmod native;')
+          prefs.write_text(s)
+          test=root/'macos_preferences/native/transaction.rs'
+          test.write_text(test.read_text()+r"""
+          #[cfg(test)]
+          mod detached_plist_checks {
+              use super::*;
+              use crate::system_proxy::macos_owned::inventory::Selection;
+              use std::{fs,os::unix::fs::MetadataExt};
+
+              #[link(name = "CoreFoundation", kind = "framework")]
+              unsafe extern "C" {
+                  fn CFEqual(lhs: Ref, rhs: Ref) -> Boolean;
+                  fn CFArrayGetTypeID() -> usize;
+              }
+
+              fn probe(n: usize) -> Result<()> {
+                  let uid = unsafe { libc::geteuid() };
+                  assert_ne!(uid, 0);
+                  assert_eq!(std::env::var("RUNNER_ENVIRONMENT").unwrap(), "github-hosted");
+                  assert_eq!(std::env::var("GITHUB_REPOSITORY").unwrap(), "bifrost-proxy/bifrost");
+                  let tmp = fs::canonicalize(std::env::var("RUNNER_TEMP").unwrap())?;
+                  let dir = tmp.join("bifrost-574-plist");
+                  assert_eq!(dir.canonicalize()?, dir);
+                  let meta = fs::symlink_metadata(&dir)?;
+                  assert!(meta.is_dir() && meta.uid() == uid && meta.mode() & 0o077 == 0);
+                  let file = dir.join(format!("{n}.plist"));
+                  let m = fs::symlink_metadata(&file)?;
+                  assert!(m.is_file() && m.nlink()==1 && m.uid()==uid);
+                  assert!(file.is_absolute() && file.canonicalize()? == file);
+                  let nonce = fs::read_to_string(dir.join(format!("{n}.nonce")))?;
+                  assert_eq!(nonce.len(), 64);
+                  let before = fs::read(&file)?;
+                  let id = string(file.to_str().unwrap())?;
+                  let name = string("Bifrost isolated plist review")?;
+                  assert!(!id.0.is_null() && read_string(id.0)? == file.to_str().unwrap());
+                  assert!(read_string(id.0)?.starts_with('/'));
+                  // Absolute non-null prefsID only. Never Session::new (default preferences).
+                  let prefs = Owned::new(unsafe { SCPreferencesCreate(ptr::null(), name.0, id.0) }, "open private plist")?;
+                  let key = string("ProbeID")?;
+                  let witness = unsafe { SCPreferencesGetValue(prefs.0, key.0) };
+                  assert_eq!(read_string(witness)?, nonce);
+                  let mut session = Session {
+                      preferences: prefs, locked: false, deadline_millis: monotonic_millis()?+30_000,
+                      owner: process_identity(std::process::id())?,
+                  };
+                  let names = (1..=n).map(|i| Service { name: format!("Bifrost fixture {i:02}"), enabled: true }).collect();
+                  let selection = Selection::Listed(names);
+                  let observed = selection.finish(session.inventory(&selection)?)?;
+                  observed.validate_native()?;
+                  assert_eq!(observed.services.len(), n);
+                  assert_eq!(observed.all_ids.len(), n);
+                  let root_key=string("NetworkServices")?;
+                  let root = plain_dictionary(unsafe {SCPreferencesGetValue(session.preferences.0,root_key.0)})?;
+                  let mut copies=0;
+                  for (index,entry) in observed.services.iter().enumerate() {
+                      let i = index+1;
+                      let key = format!("9AE7EEE7-D809-47EC-B163-{i:012}");
+                      assert_eq!(entry.id.as_ref(),Some(&key));
+                      assert_eq!(entry.name,format!("Bifrost fixture {i:02}"));
+                      assert!(entry.enabled);
+                      assert_eq!(entry.competing, matches!(i,3|4));
+                      assert_eq!(entry.protected, i==5);
+                      let settings = entry.settings.as_ref().unwrap();
+                      assert!(!settings.http.enabled && !settings.https.enabled);
+                      assert_eq!(settings.authenticated(), i==2);
+                      assert_eq!(settings.bypass, ["*.invalid","127.0.0.1"]);
+                      if entry.protected || entry.competing || settings.authenticated() { continue }
+                      let source = plain_dictionary(get(plain_dictionary(get(root,&key)?)?,"Proxies")?)?;
+                      let copy = Owned::new(unsafe {
+                          CFDictionaryCreateMutableCopy(ptr::null(),0,source)
+                      },"copy private dict")?;
+                      let desired = Protocol {enabled:true,host:"127.0.0.1".to_string(),port:18889,authenticated:false};
+                      set_protocol(copy.0,"HTTP",&settings.http,&desired)?;
+                      set_protocol(copy.0,"HTTPS",&settings.https,&desired)?;
+                      let bypass = ["localhost".to_string(),"*.example.invalid".to_string()];
+                      set_bypass(copy.0,&bypass)?;
+                      for field in [Field::Http,Field::Https] {
+                          assert_eq!(inspect_protocol(field,|k|inventory::proxy_property(copy.0,k))?,desired);
+                      }
+                      let array=get(copy.0,"ExceptionsList")?;
+                      assert!(!array.is_null());
+                      assert_eq!(unsafe{CFGetTypeID(array)},unsafe{CFArrayGetTypeID()});
+                      assert_eq!(unsafe{CFArrayGetCount(array)},2);
+                      for (index,expected) in bypass.iter().enumerate() {
+                          assert_eq!(&read_string(unsafe{CFArrayGetValueAtIndex(array,index as isize)})?,expected);
+                      }
+                      for kept in ["Unrelated","ProxyAutoConfigEnable","ProxyAutoConfigURLString","SOCKSEnable","SOCKSProxy","SOCKSPort"] {
+                          let old=get(source,kept)?;
+                          let new=get(copy.0,kept)?;
+                          assert!(!old.is_null() && !new.is_null());
+                          assert_ne!(unsafe{CFEqual(old,new)},0);
+                      }
+                      set_protocol(copy.0,"HTTP",&desired,&settings.http)?;
+                      set_protocol(copy.0,"HTTPS",&desired,&settings.https)?;
+                      set_bypass(copy.0,&settings.bypass)?;
+                      assert_ne!(unsafe{CFEqual(source,copy.0)},0);
+                      copies+=1;
+                  }
+                  let guard=Selection::Guard("9AE7EEE7-D809-47EC-B163-000000000001".into());
+                  let subset=guard.finish(session.inventory(&guard)?)?;
+                  assert_eq!(subset.services.len(),1);
+                  assert_eq!(subset.all_ids.len(),n);
+                  assert_eq!(copies, n - (n.min(5)-1));
+                  // Query permission only. No staging, Commit or Apply, even on unexpected success.
+                  match Preferences::lock(&mut session) {
+                      Ok(()) => {
+                          Preferences::unlock(&mut session)?;
+                          panic!("unexpected lock admission; no write attempted");
+                      }
+                      Err(e)=>assert!(e.to_string().contains("(1003)"),"wrong denial: {e}"),
+                  }
+                  drop(session);
+                  assert_eq!(fs::read(&file)?,before);
+                  println!("private plist: {n} synthetic records; {copies} memory-only roundtrips; lock denied 1003; file unchanged");
+                  Ok(())
+              }
+
+              #[test]
+              fn read_private_dictionary_only() -> Result<()> {
+                  for n in [1,4,12,24] { probe(n)? }
+                  Ok(())
+              }
+          }
+          """)
+          PY
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Real Apple APIs on isolated synthetic data (not an activation benchmark)
+        run: |
+          set -euo pipefail
+          umask 077
+          cd "$RUNNER_TEMP/isolated-core"
+          cargo test --locked -p bifrost-core --all-features --lib \
+            system_proxy::macos_preferences::native::transaction::detached_plist_checks::read_private_dictionary_only \
+            -- --exact --nocapture --test-threads=1 | tee "$RUNNER_TEMP/API.log"
+          grep -F 'test result: ok. 1 passed; 0 failed;' "$RUNNER_TEMP/API.log"
+          for n in 1 4 12 24; do
+            grep -F "private plist: $n synthetic records;" "$RUNNER_TEMP/API.log" | grep -F 'lock denied 1003; file unchanged'
+          done
+          cd "$GITHUB_WORKSPACE"
+          git diff --exit-code
+          git diff --cached --exit-code
