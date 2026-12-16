@@ -1,13 +1,8 @@
 name: Layered E2E Coverage
 
 on:
-  schedule:
-    - cron: "30 18 * * 0"
-  workflow_dispatch:
-  pull_request:
-    branches: [main]
-    paths:
-      - ".github/workflows/coverage-e2e.yml"
+  push:
+    branches: [verify/macos-proxy-577-full-a616440]
 
 permissions:
   contents: read
@@ -33,6 +28,14 @@ jobs:
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: a6164407bb2df8eafe3a5aa878872997b1acea66
+          persist-credentials: false
+      - name: Verify exact proxy candidate
+        run: |
+          test "$(git rev-parse HEAD)" = "a6164407bb2df8eafe3a5aa878872997b1acea66"
+          test "$(git rev-parse HEAD^{tree})" = "9776de7dc0de1e586dc9304d1b7bf55496838565"
+          echo "Audited commit: $(git rev-parse HEAD)" >> "$GITHUB_STEP_SUMMARY"
       - uses: pnpm/action-setup@v4
       - uses: actions/setup-node@v4
         with:
