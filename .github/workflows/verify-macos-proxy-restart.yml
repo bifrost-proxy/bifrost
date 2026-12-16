@@ -1,0 +1,159 @@
+name: Verify isolated restart and changed lines
+on:
+  push:
+    branches: ['verify/macos-proxy-577-preflight-6607a61']
+permissions:
+  contents: read
+env:
+  CARGO_INCREMENTAL: "0"
+  CARGO_HTTP_MULTIPLEXING: "false"
+  CARGO_HTTP_TIMEOUT: "120"
+  CARGO_NET_RETRY: "8"
+  BIFROST_DISABLE_TRAY: "1"
+  BIFROST_SYNC_DISABLE_AUTO_LOGIN_PROMPT: "1"
+  BIFROST_SYSTEM_PROXY_DISABLE_LAUNCHD_INSTALL: "1"
+jobs:
+  incremental:
+    name: Linux changed-crate preflight
+    runs-on: ubuntu-latest
+    timeout-minutes: 80
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: '6607a61a1e952ad20e5f1486aa2577a65d9f9e5f'
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify pinned source
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          test "$(git rev-parse HEAD)" = "6607a61a1e952ad20e5f1486aa2577a65d9f9e5f"
+          test "$(git rev-parse 'HEAD^{tree}')" = "e4ccd7c81e83e57c11130bccb477ffba5ff49009"
+          git rev-parse origin/main
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: llvm-tools-preview,rustfmt
+      - uses: taiki-e/install-action@cargo-llvm-cov
+      - name: Formatting and host tools
+        shell: bash
+        run: |
+          cargo fmt --all -- --check
+          if ! command -v ffmpeg >/dev/null || ! command -v rg >/dev/null; then
+            sudo apt-get update
+            sudo apt-get install --yes --no-install-recommends ffmpeg ripgrep
+          fi
+      - name: Unfiltered changed-crate coverage (no exclusions)
+        shell: bash
+        env:
+          CARGO_PROFILE_DEV_DEBUG: "0"
+          CARGO_PROFILE_TEST_DEBUG: "0"
+          BIFROST_DATA_DIR: ${{ runner.temp }}/bifrost-r8
+        run: make coverage-changed
+      - name: Preserve exact preflight status and missing macOS paths
+        if: always()
+        shell: bash
+        run: |
+          test -f target/coverage-changed/changed-lines.json
+          cat target/coverage-changed/changed-lines.json
+  restart:
+    name: macOS arm64 real restart and isolated abort
+    runs-on: macos-15
+    timeout-minutes: 80
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: '6607a61a1e952ad20e5f1486aa2577a65d9f9e5f'
+          persist-credentials: false
+      - name: Check immutable source and hosted sandbox
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          test "$GITHUB_REPOSITORY" = bifrost-proxy/bifrost
+          test "$(id -u)" != 0
+          test "$(uname -m)" = arm64
+          test "$(git rev-parse HEAD)" = '6607a61a1e952ad20e5f1486aa2577a65d9f9e5f'
+          test "$(git rev-parse 'HEAD^{tree}')" = 'e4ccd7c81e83e57c11130bccb477ffba5ff49009'
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "pnpm"
+          cache-dependency-path: web/pnpm-lock.yaml
+      - name: Install frontend dependencies
+        run: pnpm install --frozen-lockfile
+        working-directory: web
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: cli-build-aarch64-apple-darwin
+          save-if: ${{ false }}
+      - uses: actions/cache/restore@v4
+        with:
+          path: .ci-cache/sherpa-onnx
+          key: sherpa-onnx-${{ hashFiles('Cargo.lock') }}-aarch64-apple-darwin
+      - name: Prepare native build dependencies
+        run: bash scripts/ci/prepare-sherpa-onnx-archive.sh aarch64-apple-darwin
+      - name: Build release first and preserve it separately
+        shell: bash
+        run: |
+          cargo build --locked -p bifrost-cli --release --target aarch64-apple-darwin
+          mkdir -p target/release target/proxy-test-io
+          cp target/aarch64-apple-darwin/release/bifrost target/release/bifrost
+          bash scripts/ci/check-macos-release-core-payload.sh target/release/bifrost
+      - name: Build fixture-only image
+        shell: bash
+        env:
+          BIFROST_BUILD_PROXY_TEST_IO: "1"
+        run: |
+          cargo build --locked -p bifrost-cli --release --target aarch64-apple-darwin
+          cp target/aarch64-apple-darwin/release/bifrost target/proxy-test-io/bifrost
+      - name: Run no-proxy restart and separate managed abort
+        shell: bash
+        env:
+          SKIP_BUILD: "true"
+        run: |
+          set -euo pipefail
+          export BIFROST_BIN="$PWD/target/release/bifrost"
+          export BIFROST_PROXY_TEST_BIN="$PWD/target/proxy-test-io/bifrost"
+          chmod +x "$BIFROST_BIN" "$BIFROST_PROXY_TEST_BIN"
+          shasum -a 256 "$BIFROST_BIN" "$BIFROST_PROXY_TEST_BIN"
+          ! LC_ALL=C grep -aFq 'BIFROST_PROXY_TEST_IO_CAPABILITY_V1' "$BIFROST_BIN" || exit 2
+          LC_ALL=C grep -aFq 'BIFROST_PROXY_TEST_IO_CAPABILITY_V1' "$BIFROST_PROXY_TEST_BIN"
+          /usr/sbin/scutil --proxy > "$RUNNER_TEMP/proxy-before"
+          if grep -Eq 'Enable[[:space:]]*:[[:space:]]*1' "$RUNNER_TEMP/proxy-before"; then exit 2; fi
+          exitcode=0
+          for suite in test_cli_proxy_environment_e2e test_stop_restart_shutdown_marker; do
+            result=0
+            bash "e2e-tests/tests/$suite.sh" > "$RUNNER_TEMP/$suite.log" 2>&1 || result=$?
+            echo "$suite exit=$result"
+            if [ "$result" -ne 0 ]; then exitcode=1; fi
+            grep -E 'FAIL:|\[FAIL\]|orphan started|snapshot: old_pid|PASS:|\[PASS\]' "$RUNNER_TEMP/$suite.log" | cut -c1-180 || true
+            /usr/sbin/scutil --proxy > "$RUNNER_TEMP/proxy-after"
+            cmp -s "$RUNNER_TEMP/proxy-before" "$RUNNER_TEMP/proxy-after" || exit 2
+          done
+          python3 - <<'PY'
+          import json, pathlib, re
+          reports = pathlib.Path.home() / 'Library/Logs/DiagnosticReports'
+          for path in sorted(reports.glob('bifrost*.ips')):
+              payload = path.read_text(errors='replace')
+              try:
+                  obj = json.loads(payload.split('\n', 1)[1])
+              except (IndexError, json.JSONDecodeError):
+                  print('unparsed crash report')
+                  continue
+              print('crash type:', obj.get('exception',{}).get('type'),
+                    'fork diagnostics:', bool(re.search(r'fork\(\)|crashed on child side of fork|MUST_EXEC',payload,re.I)))
+              for t in obj.get('threads',[]):
+                  if not t.get('triggered'): continue
+                  for frame in t.get('frames',[])[:40]:
+                      symbol = frame.get('symbol','')
+                      if re.search(r'fork|dispatch|SCPreferences|CFNetwork|SystemConfiguration|thread|proxy|abort|restart|forked|objc',symbol,re.I):
+                          print('frame:',re.sub(r'[^a-zA-Z0-9_:.<>-]', '',symbol)[:200])
+          PY
+          if grep -q "performForkChildInitialize" "$HOME"/Library/Logs/DiagnosticReports/bifrost*.ips 2>/dev/null; then exit 3; fi
+          exit "$exitcode"
+
