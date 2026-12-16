@@ -11,10 +11,13 @@
   电源策略、冷暖策略、编译 profile 与同一对产物；保留这些信息、运行 URL、
   源码与构建证明，确认 main 仍是最新提交，候选是 PR head 而不是临时 merge。
   采集器核对全长 SHA 的格式、产物摘要及运行前后的稳定性，不证明产物来自该提交。
-- 按 **当前网络位置实际启用** 的 1、4、12、24 个服务分别在预置环境采集；
-  服务数量不符就停止，不在共享系统造服务，不把一个服务循环 N 次当成 N 个服务。
-  校验稳定 ID 集合和前后完整代理配置。备用 preferences、测试 I/O 二进制、
-  Linux mock、CLI status、独立浏览器 Web UI、真实桌面分别列证，不可互相换算。
+- 按 **当前网络位置、可由现有命令路径操作的启用服务** 1、4、12、24 分别采集。
+  `networksetup -listallnetworkservices` 的名称和启用位必须与 SystemConfiguration
+  逐一精确匹配；仅列表中已启用者计入目标，按列表顺序记录稳定 ID 摘要。
+  不把未列出的系统服务算进目标，不在共享系统临时造服务，数量不符就停止。
+  采样前后比较所有当前网络位置的原始代理配置（包括未列出、已禁用服务），
+  激活时这些非目标也必须保持原状；备用 preferences、测试 I/O 二进制、
+  Linux mock、CLI status、独立浏览器 Web UI、真实桌面分别列证，不可换算。
 - 每个服务数量、动作、授权路径均独立采样。默认 30 对：奇数轮 main → candidate，
   偶数轮 candidate → main。每次恢复初始状态后再继续，不能另起一组只挑快样本。
   Direct、Sudo、GUI 不混合。实际执行路径分 legacy / batch-read / batch-write /
@@ -36,6 +39,8 @@ python3 -I "$bench" status --main "$BASE_BIN" --main-sha "$BASE_SHA" \
   --rounds 30 --out "status-$COUNT.jsonl"
 ```
 
+inventory 输出 `enabled_services`（测量目标数）、`sc_service_count`（当前网络位置
+全部服务数）和按目标顺序计算的 ID 摘要。原始数据采用 v2 模式，旧模式不接受。
 每次均以独立临时 HOME / 数据目录运行 `system-proxy status`，从启动到退出计时；
 CPU 是该次 `RUSAGE_CHILDREN` 用户态与内核态增量，只含进程及其已等待且计入的子进程，
 不含系统 configd、未等待的进程或测试端额外探针。没有完整进程计数就不填 0。
@@ -72,7 +77,9 @@ JSONL 不是签名证据；报告必须连同原始日志、逐样本可追溯�
 3. 从点击起并行观察实际生效状态，不等 UI 动画结束；实际激活后立即调用一次
    `confirm_active(test_port)`。采集器通过 SystemConfiguration 核对逐服务 HTTP/HTTPS、
    未管理字段和 [当前有效代理](https://developer.apple.com/documentation/systemconfiguration/scdynamicstorecopyproxies(_:))，
-   再取单调时钟为 `wall_us` 终点。只收到 Commit/Apply 成功不能确认生效。
+   再取单调时钟为 `wall_us` 终点。SystemConfiguration 使用采集开始时已验证的
+   稳定 ID；不在计时区间内重复调用 `networksetup`，每轮恢复后才复核原始列表。
+   只收到 Commit/Apply 成功不能确认生效。
    用独立 `scutil --proxy` 及本次连接的 HTTP/HTTPS 路由证据交叉检查。不得将回放、
    调用命令耗时或发出请求时刻当作 UI 结果。
 4. 逐次记录真正的授权弹窗显示到操作完成的区间（相对点击，微秒、已排序且不重叠）。

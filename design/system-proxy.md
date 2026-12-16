@@ -124,9 +124,10 @@ pub enum ProxyOwnership { OwnedByBifrost, OwnedByOther, Disabled }
 先降低只读查询成本，再压缩可证明安全的写事务。两者不用跨操作缓存。每次捕获、验证或生成计划都在本进程新建一个限时只读工作线程，在一个 SCPreferences 会话内通过
 [SCNetworkSetCopyCurrent / CopyServices](https://developer.apple.com/documentation/systemconfiguration/scnetworksetcopycurrent(_:))、
 [SCNetworkService / SCNetworkProtocol](https://developer.apple.com/documentation/systemconfiguration/scnetworkconfiguration)
-取得当前网络位置的服务、启用状态、服务顺序和 Proxies。对照原始字典，拒绝链接、重复或不完整身份和不安全的认证字段。仅供独立核验的私有只读模式在常规 CLI/Desktop 初始化前分流，单元及 fixture 二进制拒绝原生调用。
+取得当前网络位置的服务、启用状态、稳定 ID 和 Proxies。对照原始字典，拒绝链接、重复或不完整身份和不安全的认证字段。仅供独立核验的私有只读模式在常规 CLI/Desktop 初始化前分流，单元及 fixture 二进制拒绝原生调用。
 
-- **身份与边界**：journal 仍兼容 schema 3，`macos_services[].service_id` 可缺省；新记录以稳定 ID 为准，名字仅用于显示和旧记录首次匹配。只读检查绝不迁移。重命名不重新拍基线；同名但不同 ID 不复用旧归属。仅当非空且完整的系统服务集合也不含该 ID 时才确认删除；离开当前网络位置不算删除。历史无 ID 的退役记录不能给有 ID 的新服务提供恢复基线。
+- **可见范围与顺序**：系统 API 可能额外列出同样已启用、已排序、具有活动 Proxies 的服务。不能按以太网类型、是否在线或协议是否存在猜测可写范围。每次面向业务的清单仅执行一次只读 `networksetup -listallnetworkservices`（不提权）确定原适配器支持的名称、顺序和启用状态，再用同一份 SC 快照核对、补全稳定 ID 及所有字段。名称歧义、截断、状态不一致均停止，正常名称不作为授权提示解析；未列出的服务不解码代理字典、不接管，仍保留全局 ID，不能误判为删除。Direct 在 journal 持久化后、SC 锁之前复核一次清单，持锁对照相同 ID、状态和字段；不在 SC 锁内调用命令。旧命令适配器在每次写前重核可见性，已选 ID 的普通读回只用 SC。共用相同授权边界，不承诺旧路径的写入性能。
+- **身份与边界**：journal 仍兼容 schema 3，`macos_services[].service_id` 可缺省；新记录以稳定 ID 为准，名字仅用于显示和旧记录首次匹配。只读检查绝不迁移。重命名不重新拍基线；同名但不同 ID 不复用旧归属。仅当非空且完整的系统服务集合也不含该 ID 时才确认删除；离开当前网络位置不算删除。历史无 ID 的退役记录不能给有 ID 的新服务提供恢复基线；降级后较新的同名无 ID 记录会遮蔽更旧的基线，不能跳过较新的冲突记录。
 - **外部代理**：无人值守获取先检查完整快照，不能因过滤已认证服务而误认无代理。已启用 PAC、WPAD、SOCKS 时不新接管；已有归属仍可撤回未被改动的 HTTP(S) 和 bypass，保留其他字典项。有认证提示（包括空用户名）的服务不新接管；接管后才出现认证时，保留该协议及共享 bypass，只恢复仍有归属的另一个协议。不活动或缺少 Proxies 的服务不写。仅比较并变更自有字段；未知键和 `__INACTIVE__` 不重建、不规范化。
 - **两把锁**：仍由原 manager 在 `.system_proxy.lock` 内检查 generation、用户意图及授权抑制。符合条件的 Direct 工作线程持有同一 flock 打开描述的副本，再取得非阻塞 SCPreferences 锁。快照和事务不会按路径重新执行当前程序；写入没有可从命令行调用的新入口。无常驻组件、无 setuid、无可指定的写入文件路径，不修改已有 lifecycle helper / LaunchDaemon 安装、升级与清理流程。
 

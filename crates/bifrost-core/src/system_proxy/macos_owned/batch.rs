@@ -28,6 +28,8 @@ pub(in crate::system_proxy) enum Outcome {
     Confirmed,
     /// No Commit or Apply was attempted, including failed preconditions.
     Rejected,
+    /// The pre-lock roster timed out. No SystemConfiguration write started.
+    RosterTimeout,
     /// No reliable outcome after entering Commit / Apply. Do not try another
     /// backend or propagate an error string that might trigger elevation.
     Uncertain,
@@ -250,11 +252,17 @@ pub(super) fn transition(
         // boundary. No worker may start until the entire write-ahead succeeds.
         persist(&next)?;
         match backend.commit_batch(&batch) {
-            Outcome::Rejected => {
+            cause @ (Outcome::Rejected | Outcome::RosterTimeout) => {
                 // A concurrent actor may now have written exactly our desired
                 // value. New intents never took effect; do not claim it later.
                 // Restore any older barriers rather than clearing those too.
                 persist(state)?;
+                if cause == Outcome::RosterTimeout {
+                    // Only the existing bounded recovery policy may re-observe.
+                    return Err(BifrostError::Config(
+                        "networksetup membership timeout before transaction".into(),
+                    ));
+                }
                 return Err(invalid());
             }
             Outcome::Uncertain => {

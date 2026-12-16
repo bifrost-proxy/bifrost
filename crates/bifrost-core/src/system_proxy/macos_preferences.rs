@@ -151,11 +151,12 @@ fn inspect_protocol(
     }
     let host = text(get(&format!("{prefix}Proxy"))?)?;
     let port = u16::try_from(number(get(&format!("{prefix}Port"))?)?).map_err(|_| invalid())?;
-    // Credential values never cross the process boundary; even an empty
-    // credential key makes BOTH protocols and the shared bypass unavailable.
+    // Never copy credential values. Even an empty key vetoes acquisition.
+    // On rollback preserve this protocol and the shared bypass verbatim.
     let mut authenticated = auth != 0;
     for suffix in [
         "User",
+        "Password",
         "ProxyUser",
         "ProxyUsername",
         "ProxyPassword",
@@ -227,7 +228,7 @@ pub(super) fn restore(api: &mut impl Preferences, request: &Request) -> Result<O
 }
 
 #[cfg(all(target_os = "macos", not(any(test, bifrost_proxy_test_io))))]
-pub(super) use transaction::{commit_batch, read_inventory};
+pub(super) use transaction::{commit_batch, read_guard, read_inventory};
 
 #[cfg(any(test, all(target_os = "macos", not(bifrost_proxy_test_io))))]
 mod transaction;

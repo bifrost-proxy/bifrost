@@ -71,6 +71,12 @@ impl Drop for BoundedChild {
 }
 
 pub(super) fn run_bounded(program: &str, args: &[&str], timeout: Duration) -> Result<Output> {
+    let output = bounded_output(program, args, timeout)?;
+    validate_output(&output)?;
+    Ok(output)
+}
+
+fn bounded_output(program: &str, args: &[&str], timeout: Duration) -> Result<Output> {
     #[cfg(test)]
     if args.first() == Some(&super::macos_preferences::HELPER_ARGUMENT)
         || matches!(
@@ -121,13 +127,11 @@ pub(super) fn run_bounded(program: &str, args: &[&str], timeout: Duration) -> Re
     let mut err = Vec::new();
     stdout.take(OUTPUT_LIMIT).read_to_end(&mut out)?;
     stderr.take(OUTPUT_LIMIT).read_to_end(&mut err)?;
-    let output = Output {
+    Ok(Output {
         status,
         stdout: out,
         stderr: err,
-    };
-    validate_output(&output)?;
-    Ok(output)
+    })
 }
 
 fn wait_child(
@@ -142,10 +146,14 @@ fn wait_child(
             return Ok(status);
         }
         if started.elapsed() >= timeout {
-            return Err(BifrostError::Config(format!(
-                "networksetup command timed out after {}ms: {program}",
-                timeout.as_millis()
-            )));
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                format!(
+                    "networksetup command timed out after {}ms: {program}",
+                    timeout.as_millis()
+                ),
+            )
+            .into());
         }
         std::thread::sleep(Duration::from_millis(10));
     }
@@ -357,6 +365,49 @@ impl<R: Fn(&str, &[&str], Duration) -> Result<Output>> Backend for NetworkSetup<
     }
 }
 
+// Public SystemConfiguration can enumerate additional active, ordered
+// services even when networksetup does not list them. The latter still owns
+// membership, not field values. No privileged command or shell is involved.
+#[cfg(all(target_os = "macos", not(any(test, bifrost_proxy_test_io))))]
+pub(super) fn membership() -> Result<Vec<Service>> {
+    // A service named "Administrator" is not a permission error. Check
+    // status, stderr, framing and exact SC correspondence instead.
+    let output = bounded_output(
+        "/usr/sbin/networksetup",
+        &["-listallnetworkservices"],
+        Duration::from_secs(5),
+    )?;
+    parse_membership(output.status.success(), &output.stdout, &output.stderr)
+}
+
+#[cfg(any(test, not(bifrost_proxy_test_io)))]
+fn parse_membership(success: bool, stdout: &[u8], stderr: &[u8]) -> Result<Vec<Service>> {
+    let invalid = || BifrostError::Config("Incomplete macOS service membership".into());
+    if !success || !stderr.is_empty() || stdout.len() as u64 >= OUTPUT_LIMIT {
+        return Err(invalid());
+    }
+    let mut lines = std::str::from_utf8(stdout).map_err(|_| invalid())?.lines();
+    if !lines
+        .next()
+        .is_some_and(|line| line.starts_with("An asterisk (*)"))
+    {
+        return Err(invalid());
+    }
+    lines
+        .map(|line| {
+            let enabled = !line.starts_with('*');
+            let name = line.strip_prefix('*').unwrap_or(line);
+            if name.is_empty() || name.contains(['\0', '\r']) {
+                return Err(invalid());
+            }
+            Ok(Service {
+                name: name.into(),
+                enabled,
+            })
+        })
+        .collect()
+}
+
 pub(super) fn parse_services(text: &str) -> Result<Vec<Service>> {
     let services: Vec<_> = text
         .lines()
@@ -559,12 +610,10 @@ mod tests {
     #[test]
     fn command_deadline_and_zero_exit_errors_are_enforced() {
         let started = Instant::now();
-        assert!(
-            run_bounded("/bin/sh", &["-c", "sleep 10"], Duration::from_millis(30))
-                .unwrap_err()
-                .to_string()
-                .contains("timed out")
-        );
+        let error =
+            run_bounded("/bin/sh", &["-c", "sleep 10"], Duration::from_millis(30)).unwrap_err();
+        assert!(error.to_string().contains("timed out"));
+        assert!(matches!(error, BifrostError::Io(e) if e.kind() == std::io::ErrorKind::TimedOut));
         assert!(started.elapsed() < Duration::from_secs(2));
         assert!(run_bounded(
             "/bin/sh",
@@ -589,3 +638,32 @@ mod adapter_tests;
 
 #[cfg(test)]
 mod dormant_adapter_tests;
+
+#[cfg(test)]
+#[test]
+fn membership_never_accepts_a_truncated_or_ambiguous_inventory() {
+    let header = "An asterisk (*) denotes that a network service is disabled.\n";
+    assert!(parse_membership(true, header.as_bytes(), b"")
+        .unwrap()
+        .is_empty());
+    let listing = format!("{header}Wi-Fi\n*USB LAN\n");
+    let name = "Administrator Error: networksetup UserCancelled:";
+    let named = format!("{header}{name}\n");
+    assert_eq!(
+        parse_membership(true, named.as_bytes(), b"").unwrap()[0].name,
+        name
+    );
+    assert!(parse_membership(false, named.as_bytes(), b"").is_err());
+    let listed = parse_membership(true, listing.as_bytes(), b"").unwrap();
+    assert_eq!(listed.len(), 2);
+    assert!(listed[0].enabled);
+    assert_eq!(listed[1].name, "USB LAN");
+    assert!(!listed[1].enabled);
+    assert!(parse_membership(true, listing.as_bytes(), b"error").is_err());
+    assert!(parse_membership(true, b"Wi-Fi", b"").is_err());
+    assert!(parse_membership(true, &[0xff], b"").is_err());
+    assert!(parse_membership(true, &vec![b'x'; OUTPUT_LIMIT as usize], b"").is_err());
+    for suffix in ["*", "\n", "x\0y", "x\ry"] {
+        assert!(parse_membership(true, format!("{header}{suffix}").as_bytes(), b"").is_err());
+    }
+}

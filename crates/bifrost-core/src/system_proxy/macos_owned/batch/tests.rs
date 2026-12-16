@@ -81,9 +81,23 @@ impl Backend for Adapter {
             "claim" => first.settings = Some(batch.patches[0].desired.clone()),
             "auth" => first.protected = true,
             "disabled" => first.enabled = false,
+            "unlisted" => {
+                let listed = self
+                    .disk
+                    .services
+                    .iter()
+                    .skip(1)
+                    .map(|s| Service {
+                        name: s.name.clone(),
+                        enabled: s.enabled,
+                    })
+                    .collect::<Vec<_>>();
+                self.disk = self.disk.clone().listed(&listed).unwrap();
+            }
             "pac" => first.competing = true,
             "other_id" => first.id = Some("replacement".into()),
             "rename" => first.name = "USB renamed".into(),
+            "roster_timeout" => return Outcome::RosterTimeout,
             "timeout" => return Outcome::Uncertain,
             _ => {}
         }
@@ -238,6 +252,7 @@ fn failures_before_commit_do_not_leave_new_authority_or_partial_effects() {
         "claim",
         "deadline",
         "not_started",
+        "unlisted",
     ] {
         let mut api = Adapter::new(4);
         let mut state = journal(&mut api);
@@ -256,7 +271,7 @@ fn failures_before_commit_do_not_leave_new_authority_or_partial_effects() {
         );
         assert_eq!(pending(&durable), 0);
         assert_eq!(
-            api.disk.services[1].settings,
+            api.disk.services[usize::from(failure != "unlisted")].settings,
             fixture(4).inventory.services[1].settings
         );
         if matches!(failure, "claim" | "not_started") {
@@ -269,6 +284,38 @@ fn failures_before_commit_do_not_leave_new_authority_or_partial_effects() {
                 .all(|f| f.relinquished));
             assert_eq!(api.calls.commits, 0);
         }
+    }
+}
+
+#[test]
+fn prelock_timeout_restores_durable_state_and_keeps_older_apply_barriers() {
+    for prior_commit in [false, true] {
+        let mut api = Adapter::new(4);
+        let mut state = journal(&mut api);
+        if prior_commit {
+            api.fail = "after";
+            assert!(api.cycle(&mut state, Intent::Apply).is_err());
+        }
+        let prior = serde_json::to_vec(&state.macos_services).unwrap();
+        let mut durable = reload(&state);
+        api.fail = "roster_timeout";
+        let error = super::super::transition(&mut state, &mut api, Intent::Apply, |next| {
+            durable = reload(next);
+            Ok(())
+        })
+        .unwrap_err();
+        assert!(crate::system_proxy_recovery::is_retryable_recovery_error(
+            &error
+        ));
+        assert!(!crate::system_proxy_recovery::is_network_services_not_ready_error(&error));
+        assert!(!error.to_string().contains("RequiresAdmin"));
+        assert_eq!(serde_json::to_vec(&durable.macos_services).unwrap(), prior);
+        assert_eq!(api.calls.commits, usize::from(prior_commit));
+        assert_eq!(api.calls.applies, 0);
+        api.fail = "";
+        api.cycle(&mut durable, Intent::Apply).unwrap();
+        assert_eq!((api.calls.commits, api.calls.applies), (1, 1));
+        assert_eq!(pending(&durable), 0);
     }
 }
 

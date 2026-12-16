@@ -84,6 +84,37 @@ pub(super) fn valid_id(id: &str) -> bool {
     !id.is_empty() && id.len() <= 256 && id != "." && id != ".." && !id.contains(['/', '\0'])
 }
 
+/// Filter by identity *before* examining protocol dictionaries. A hidden
+/// service can have a linked or unsupported layout which must not break
+/// reads or prevent cleanup of other, independently eligible services.
+#[cfg(any(test, all(target_os = "macos", not(bifrost_proxy_test_io))))]
+pub(in crate::system_proxy) enum Selection {
+    Listed(Vec<Service>),
+    Guard(String),
+}
+
+#[cfg(any(test, all(target_os = "macos", not(bifrost_proxy_test_io))))]
+impl Selection {
+    pub fn includes(&self, id: &str, name: &str) -> bool {
+        match self {
+            Self::Listed(services) => services.iter().any(|s| s.name == name),
+            Self::Guard(expected) => id == expected,
+        }
+    }
+
+    pub fn finish(&self, inventory: Inventory) -> Result<Inventory> {
+        match self {
+            Self::Listed(eligible) => inventory.listed(eligible),
+            Self::Guard(id) => {
+                if inventory.services.len() != 1 || inventory.services[0].id.as_ref() != Some(id) {
+                    return Err(invalid());
+                }
+                Ok(inventory)
+            }
+        }
+    }
+}
+
 impl Inventory {
     pub fn from_names(services: Vec<Service>) -> Result<Self> {
         let mut names = HashSet::new();
@@ -137,6 +168,36 @@ impl Inventory {
         Ok(())
     }
 
+    /// Match the legacy eligibility boundary exactly, in its original order.
+    /// A hidden SC service is not a new acquisition candidate, but remains in
+    /// all_ids: if previously owned, absence is NOT evidence of deletion.
+    #[cfg(any(test, all(target_os = "macos", not(bifrost_proxy_test_io))))]
+    pub fn listed(mut self, eligible: &[Service]) -> Result<Self> {
+        if eligible.is_empty() {
+            self.services.clear();
+            return Ok(self);
+        }
+        if self.services.is_empty() {
+            // A nonempty listing with no corresponding SC services is a
+            // transient disagreement, not proof of an empty network set.
+            return Err(invalid());
+        }
+        self.validate_native()?;
+        let mut by_name: std::collections::HashMap<_, _> = self
+            .services
+            .drain(..)
+            .map(|s| (s.name.clone(), s))
+            .collect();
+        for service in eligible {
+            let observed = by_name.remove(&service.name).ok_or_else(invalid)?;
+            if observed.enabled != service.enabled {
+                return Err(invalid());
+            }
+            self.services.push(observed);
+        }
+        Ok(self)
+    }
+
     pub fn readable(self) -> impl Iterator<Item = Observation> {
         self.services
             .into_iter()
@@ -175,10 +236,11 @@ impl Inventory {
                 result.ownership_changed = true;
                 return Ok(false);
             }
-            return Err(BifrostError::Config(format!(
-                "networksetup owned service unavailable: {}",
-                owned.name
-            )));
+            // Keep the existing bounded retry class without injecting an
+            // arbitrary service name into permission/readiness classification.
+            return Err(BifrostError::Config(
+                "networksetup owned service unavailable".into(),
+            ));
         };
         let auth = service.settings.as_ref().filter(|cfg| cfg.authenticated());
         if service.protected
@@ -206,8 +268,22 @@ impl Inventory {
     }
 }
 
-/// Re-resolve the ID and both protocol guards immediately before each legacy
-/// command, even if the ownership journal originally predated stable IDs.
+/// A field may still have an active proxy protocol in SCPreferences after
+/// disappearing from the supported list. Recheck membership *after* fsync
+/// before each legacy command. Ordinary readback never enumerates processes.
+pub(super) fn authorize(
+    backend: &mut impl Backend,
+    expected: &Observation,
+    field: Field,
+) -> Result<Value> {
+    if expected.id.is_none() {
+        return backend.read(&expected.name, field);
+    }
+    let current = backend.inventory()?;
+    checked(backend, expected, field, current)
+}
+
+/// Re-read an already selected identity without broadening the eligible set.
 pub(super) fn live(
     backend: &mut impl Backend,
     expected: &Observation,
@@ -216,7 +292,17 @@ pub(super) fn live(
     let Some(id) = &expected.id else {
         return backend.read(&expected.name, field);
     };
-    let current = backend.inventory()?;
+    let current = backend.guard_inventory(id)?;
+    checked(backend, expected, field, current)
+}
+
+fn checked(
+    backend: &mut impl Backend,
+    expected: &Observation,
+    field: Field,
+    current: Inventory,
+) -> Result<Value> {
+    let id = expected.id.as_ref().ok_or_else(invalid)?;
     let observed = current
         .services
         .iter()

@@ -602,9 +602,8 @@ fn renamed_service_is_reported_unresolved_without_claiming_the_new_name() {
         fake.values.insert(key("Renamed Wi-Fi", field), value);
     }
     let error = run(&mut state, &mut fake, Intent::Restore).unwrap_err();
-    assert!(error
-        .to_string()
-        .contains("owned service unavailable: Wi-Fi"));
+    assert!(error.to_string().contains("owned service unavailable"));
+    assert!(!error.to_string().contains("Wi-Fi"));
     assert_eq!(state.phase(), ManagedSystemProxyPhase::Restoring);
     assert_eq!(state.generation, "generation-one");
     assert_eq!(state.macos_services[0].name, "Wi-Fi");

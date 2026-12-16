@@ -63,6 +63,10 @@ impl Backend for MacosBackend {
         #[cfg(any(test, bifrost_proxy_test_io))]
         macos_owned::Inventory::from_names(self.services()?)
     }
+    #[cfg(all(target_os = "macos", not(any(test, bifrost_proxy_test_io))))]
+    fn guard_inventory(&mut self, id: &str) -> Result<macos_owned::Inventory> {
+        macos_preferences::read_guard(id)
+    }
     fn read(&mut self, service: &str, field: Field) -> Result<Value> {
         match self {
             Self::Native(os) => os.read(service, field),

@@ -123,6 +123,11 @@ pub(super) trait Backend {
     fn inventory(&mut self) -> Result<Inventory> {
         Inventory::from_names(self.services()?)
     }
+    /// Recheck a previously authorized ID and name only; this is not a source
+    /// of new service membership for the legacy setter.
+    fn guard_inventory(&mut self, _: &str) -> Result<Inventory> {
+        self.inventory()
+    }
     fn supports_batch(&self) -> bool {
         false
     }
@@ -588,6 +593,7 @@ fn sequential(
             }
             let field = entry.field;
             let desired = desired(entry, &state.target, intent);
+            let mut stop_after_dispatch = false;
             let attempt = (|| -> Result<()> {
                 // Endpoint, enable and bypass operations each have their own
                 // durable intent. Bound the loop against surprising OS behavior.
@@ -645,7 +651,7 @@ fn sequential(
                                 result.incomplete_baseline = true;
                             } else {
                                 return Err(BifrostError::Config(format!(
-                                    "Proxy baseline is not representable for {service} {field:?}"
+                                    "Proxy baseline is not representable for {field:?}"
                                 )));
                             }
                         }
@@ -662,7 +668,7 @@ fn sequential(
                     // do not assume no effect. Recovery reconciles the intent.
                     // Recheck after fsync, narrowing the race with System
                     // Settings/corporate agents (networksetup has no CAS API).
-                    let before_write = match inventory::live(backend, observed, field) {
+                    let before_write = match inventory::authorize(backend, observed, field) {
                         Ok(value) => value,
                         Err(error) => {
                             // Nothing was dispatched. Do not claim an equal external
@@ -707,10 +713,40 @@ fn sequential(
                             persist(state)?;
                             return Ok(());
                         }
+                        if observed.id.is_some() {
+                            // A command timeout, unknown exit or lost receipt stops
+                            // the operation. Never let earlier permission failures
+                            // hide a later unconfirmed write from the caller.
+                            stop_after_dispatch = true;
+                            if let BifrostError::Config(message) = &error {
+                                if message == "UserCancelled: User cancelled authorization" {
+                                    // Cancellation suppresses further prompts. The
+                                    // textual wrapper did not prove non-dispatch.
+                                    return Err(error);
+                                }
+                                if message.starts_with("RequiresAdmin: networksetup failed (code ")
+                                    && inventory::live(backend, observed, field)
+                                        .is_ok_and(|verified| verified.equivalent(&before_write))
+                                {
+                                    // No effect independently verified on the same
+                                    // service; only then allow existing authorization.
+                                    state.macos_services[service_index].fields[field_index] = prior;
+                                    persist(state)?;
+                                    return Err(BifrostError::Config(
+                                        "RequiresAdmin: system proxy write permission denied"
+                                            .into(),
+                                    ));
+                                }
+                            }
+                            return Err(batch::uncertain());
+                        }
                         return Err(error);
                     }
                     result.changed = true;
-                    let actual = inventory::live(backend, observed, field)?;
+                    let actual = inventory::live(backend, observed, field).map_err(|_| {
+                        stop_after_dispatch = true;
+                        batch::uncertain()
+                    })?;
                     let entry = &mut state.macos_services[service_index].fields[field_index];
                     let confirmed = entry.pending.as_ref().is_some_and(|pending| {
                         pending
@@ -719,6 +755,7 @@ fn sequential(
                             .any(|value| actual.equivalent(value))
                     });
                     if !confirmed {
+                        stop_after_dispatch = true;
                         if !entry
                             .pending
                             .as_ref()
@@ -729,7 +766,7 @@ fn sequential(
                         }
                         persist(state)?;
                         return Err(BifrostError::Config(format!(
-                            "networksetup write read-back mismatch for {service} {field:?}"
+                            "ProxyTransactionUnconfirmed: write read-back mismatch for {field:?}"
                         )));
                     }
                     entry.pending = None;
@@ -737,7 +774,7 @@ fn sequential(
                     persist(state)?;
                 }
                 Err(BifrostError::Config(format!(
-                    "networksetup transition did not converge for {service} {field:?}"
+                    "Proxy transition did not converge for {field:?}"
                 )))
             })();
             if let Err(error) = attempt {
@@ -752,7 +789,7 @@ fn sequential(
                     }
                     return Err(error);
                 }
-                if matches!(error, BifrostError::Io(_)) {
+                if stop_after_dispatch || matches!(error, BifrostError::Io(_)) {
                     return Err(error);
                 }
                 first_error.get_or_insert(error);

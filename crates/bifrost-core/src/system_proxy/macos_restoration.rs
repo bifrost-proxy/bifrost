@@ -23,16 +23,21 @@ impl IncompleteRestores {
     ) -> Option<&FieldOwnership> {
         // A disabled service can be absent from a newer acquisition. Use its
         // newest recorded evidence, never an older value after a newer conflict.
-        self.records.iter().rev().find_map(|record| {
+        // A later downgrade may leave only a name. That evidence can
+        // shadow an older baseline, but cannot itself grant a known ID a
+        // baseline. Prefer an exact ID within the same generation.
+        let (exact, evidence) = self.records.iter().rev().find_map(|record| {
             record
                 .macos_services
                 .iter()
-                .find(|entry| {
-                    entry.matches(id, service)
-                        && (permit_legacy_suppression || entry.service_id.as_deref() == id)
+                .filter(|entry| entry.matches(id, service))
+                .filter_map(|entry| {
+                    let evidence = entry.fields.iter().find(|f| f.field == field)?;
+                    Some((entry.service_id.as_deref() == id, evidence))
                 })
-                .and_then(|entry| entry.fields.iter().find(|entry| entry.field == field))
-        })
+                .max_by_key(|(exact, _)| *exact)
+        })?;
+        (permit_legacy_suppression || exact).then_some(evidence)
     }
 }
 

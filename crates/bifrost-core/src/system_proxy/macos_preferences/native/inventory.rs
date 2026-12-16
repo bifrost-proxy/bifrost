@@ -3,7 +3,7 @@
 //! protocol configuration must not hide links or credential metadata.
 use super::*;
 use crate::system_proxy::macos_owned::{
-    inventory::{Observation, Settings},
+    inventory::{Observation, Selection, Settings},
     Inventory,
 };
 
@@ -17,7 +17,6 @@ unsafe extern "C" {
 
 #[link(name = "SystemConfiguration", kind = "framework")]
 unsafe extern "C" {
-    fn SCNetworkSetGetServiceOrder(set: Ref) -> Ref;
     fn SCNetworkServiceGetEnabled(service: Ref) -> Boolean;
     fn SCNetworkProtocolGetConfiguration(protocol: Ref) -> Ref;
     fn SCNetworkProtocolGetEnabled(protocol: Ref) -> Boolean;
@@ -87,7 +86,10 @@ fn all_service_ids(root: Ref) -> Result<Vec<String>> {
 }
 
 impl Session {
-    pub(in crate::system_proxy::macos_preferences) fn inventory(&mut self) -> Result<Inventory> {
+    pub(in crate::system_proxy::macos_preferences) fn inventory(
+        &mut self,
+        selection: &Selection,
+    ) -> Result<Inventory> {
         self.check_deadline()?;
         let mut result = Inventory {
             services: vec![],
@@ -114,11 +116,20 @@ impl Session {
                 self.check_deadline()?;
                 let service = CFArrayGetValueAtIndex(services.0, index);
                 let id = read_string(SCNetworkServiceGetServiceID(service))?;
+                let raw_name = SCNetworkServiceGetName(service);
+                if raw_name.is_null() {
+                    // finish() still requires every selected name/ID to match.
+                    continue;
+                }
+                let name = read_string(raw_name)?;
+                if !selection.includes(&id, &name) {
+                    continue;
+                }
                 let raw = plain_dictionary(get(root, &id)?)?;
                 let values = get(raw, "Proxies")?;
                 let mut entry = Observation {
                     id: Some(id),
-                    name: read_string(SCNetworkServiceGetName(service))?,
+                    name,
                     enabled: SCNetworkServiceGetEnabled(service) != 0,
                     protected: true,
                     competing: false,
@@ -151,25 +162,8 @@ impl Session {
                 }
                 result.services.push(entry);
             }
-            // CopyServices is unordered. Preserve the configured service
-            // priority for status/first endpoint selection; stable ID breaks
-            // ties for services absent from the order list.
-            let order = SCNetworkSetGetServiceOrder(set.0);
-            let mut priority = std::collections::HashMap::new();
-            if !order.is_null() {
-                for index in 0..CFArrayGetCount(order) {
-                    priority.insert(read_string(CFArrayGetValueAtIndex(order, index))?, index);
-                }
-            }
-            result.services.sort_by_key(|s| {
-                (
-                    s.id.as_ref()
-                        .and_then(|id| priority.get(id))
-                        .copied()
-                        .unwrap_or(isize::MAX),
-                    s.id.clone(),
-                )
-            });
+            // The caller resolves public eligibility and service ordering
+            // separately. The raw SC order is not stable and not authoritative.
         }
         Ok(result)
     }

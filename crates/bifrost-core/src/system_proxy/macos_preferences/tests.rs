@@ -372,6 +372,7 @@ fn structured_observations_are_strict_and_do_not_carry_credentials() {
     }
     for key in [
         "HTTPProxyUser",
+        "HTTPPassword",
         "HTTPProxyPassword",
         "HTTPUser",
         "HTTPProxyUsername",

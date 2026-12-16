@@ -827,3 +827,38 @@ fn archived_baselines_follow_stable_id_and_not_a_name_only_predecessor() {
         .unwrap();
     assert_eq!(captured[0].fields[0].before, protocol(false, "", 0));
 }
+
+#[test]
+fn later_name_only_retirement_shadows_earlier_known_id_even_at_the_same_value() {
+    let (_dir, mut manager, mut state) = fixture();
+    retire_incomplete(&mut manager, &mut state);
+    let mut os = manager.macos_backend(Privilege::Direct).unwrap();
+    let mut captured = macos_owned::capture(&mut os).unwrap();
+    captured[0].service_id = Some("stable".into());
+    let before = captured.clone();
+    let mut history = manager.incomplete_restores().unwrap();
+    let mut newer = history.records[0].clone();
+    let current = &mut history.records[0].macos_services[0];
+    current.service_id = Some("stable".into());
+    let same_generation = current.clone();
+    newer.generation = "downgraded".into();
+    newer.macos_services[0].fields[0].relinquished = true;
+    history.records.push(newer);
+    std::fs::write(
+        manager.incomplete_restores_path(),
+        serde_json::to_vec(&history).unwrap(),
+    )
+    .unwrap();
+    manager
+        .reuse_incomplete_restore_baselines(&mut captured)
+        .unwrap();
+    assert_eq!(captured[0].fields[0], before[0].fields[0]);
+    manager.relinquish_archived_fields(&mut captured).unwrap();
+    assert!(captured[0].fields[0].relinquished);
+    history.records[1].macos_services.push(same_generation);
+    let exact = history
+        .latest_field(Some("stable"), &before[0].name, Field::Http, false)
+        .unwrap();
+    assert!(!exact.relinquished);
+    assert_eq!(exact.before, protocol(false, "", 0));
+}

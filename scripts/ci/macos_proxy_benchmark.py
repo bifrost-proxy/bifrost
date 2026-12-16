@@ -19,11 +19,19 @@ import sys
 import tempfile
 import time
 from pathlib import Path
+from typing import NamedTuple
 
 COUNTS = (1, 4, 12, 24)
 ROLES = ("main", "candidate")
 LIMIT_US = 300_000_000
 TARGET = {"p50": 1_000_000, "p95": 2_000_000}
+
+
+class Service(NamedTuple):
+    name: str
+    enabled: bool
+    proxy_active: bool
+    config: dict | None
 
 
 class AuthorizationCancelled(Exception):
@@ -48,7 +56,7 @@ def check_runner():
 
 
 def snapshot():
-    """Current-set enabled IDs and proxy dictionaries; never save raw values."""
+    """All current-set IDs and raw proxy dictionaries, including non-targets."""
     import ctypes as c
     import plistlib
     from contextlib import ExitStack
@@ -69,12 +77,16 @@ def snapshot():
     serialize = bind(cf, "CFPropertyListCreateData", ptr, ptr, ptr, idx, idx, ptr)
     length = bind(cf, "CFDataGetLength", idx, ptr)
     data = bind(cf, "CFDataGetBytePtr", ptr, ptr)
+    dictionary = bind(cf, "CFDictionaryGetTypeID", c.c_ulong)
+    get_type = bind(cf, "CFGetTypeID", c.c_ulong, ptr)
+    get = bind(cf, "CFDictionaryGetValue", ptr, ptr, ptr)
     count = bind(cf, "CFArrayGetCount", idx, ptr)
     item = bind(cf, "CFArrayGetValueAtIndex", ptr, ptr, idx)
     enabled = bind(sc, "SCNetworkServiceGetEnabled", c.c_ubyte, ptr)
     identifier = bind(sc, "SCNetworkServiceGetServiceID", ptr, ptr)
+    service_name = bind(sc, "SCNetworkServiceGetName", ptr, ptr)
     protocol = bind(sc, "SCNetworkServiceCopyProtocol", ptr, ptr, ptr)
-    configured = bind(sc, "SCNetworkProtocolGetConfiguration", ptr, ptr)
+    value = bind(sc, "SCPreferencesGetValue", ptr, ptr, ptr)
     active = bind(sc, "SCNetworkProtocolGetEnabled", c.c_ubyte, ptr)
     with ExitStack() as resources:
         def owned(ref):
@@ -89,55 +101,150 @@ def snapshot():
             require(0 < size <= 1024 * 1024 and data(blob), "invalid native snapshot")
             return plistlib.loads(c.string_at(data(blob), size))
 
-        name = owned(make_str(None, b"Bifrost benchmark", 0x08000100))
+        def string(value):
+            return owned(make_str(None, value.encode("utf-8"), 0x08000100))
+
+        def lookup(ref, key):
+            require(ref and get_type(ref) == dictionary(), "invalid proxy preference dictionary")
+            return get(ref, key)
+
+        name = string("Bifrost benchmark")
         prefs = owned(bind(sc, "SCPreferencesCreate", ptr, ptr, ptr, ptr)(None, name, None))
         current = owned(bind(sc, "SCNetworkSetCopyCurrent", ptr, ptr)(prefs))
         services = owned(bind(sc, "SCNetworkSetCopyServices", ptr, ptr)(current))
         proxy_type = ptr.in_dll(sc, "kSCNetworkProtocolTypeProxies")
+        raw = value(prefs, string("NetworkServices"))
+        proxies = string("Proxies")
         result = {}
         for i in range(count(services)):
             service = item(services, i)
             require(service, "missing service")
-            if not enabled(service):
-                continue
             service_id = read(identifier(service))
-            require(type(service_id) is str and service_id and service_id not in result,
-                    "missing or duplicate service ID")
-            proxy = owned(protocol(service, proxy_type))
-            config = configured(proxy)
-            result[service_id] = (bool(active(proxy)), read(config) if config else None)
+            require(type(service_id) is str and 0 < len(service_id.encode()) <= 256
+                    and service_id not in (".", "..") and "/" not in service_id
+                    and "\0" not in service_id and service_id not in result, "invalid service ID")
+            config = lookup(lookup(raw, string(service_id)), proxies)
+            state = read(config) if config else None
+            require(state is None or type(state) is dict, "invalid raw proxy dictionary")
+            proxy = protocol(service, proxy_type)
+            proxy_active = bool(active(owned(proxy))) if proxy else False
+            result[service_id] = Service(read(service_name(service)), bool(enabled(service)),
+                                         proxy_active, state)
         effective = owned(bind(sc, "SCDynamicStoreCopyProxies", ptr, ptr)(None))
         return result, read(effective)
 
 
-def fingerprint(services):
-    return hashlib.sha256(json.dumps(sorted(services)).encode()).hexdigest()
+def list_membership():
+    """A single read-only legacy lookup; kept out of the active stopwatch."""
+    result = subprocess.run(
+        ["/usr/sbin/networksetup", "-listallnetworkservices"], capture_output=True,
+        stdin=subprocess.DEVNULL, timeout=5, check=True,
+        env={"PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "LC_ALL": "C"},
+    )
+    return parse_membership(result.stdout, result.stderr)
 
 
-def clean_fixture(services, effective):
-    for cfg in [effective] + [cfg or {} for _, cfg in services.values()]:
-        require(not any(cfg.get(key) for key in (
-            "HTTPEnable", "HTTPSEnable", "SOCKSEnable", "ProxyAutoConfigEnable",
-            "ProxyAutoDiscoveryEnable", "HTTPUser", "HTTPSUser")),
-            "pre-existing routing or identity; refusing UI driver")
+def parse_membership(stdout, stderr=b""):
+    require(not stderr and 0 < len(stdout) < 65536, "invalid service listing")
+    lines = stdout.decode("utf-8").replace("\r\n", "\n").removesuffix("\n").split("\n")
+    require(lines[0].startswith("An asterisk (*)"), "invalid service listing header")
+    roster = {}
+    for line in lines[1:]:
+        name = line.removeprefix("*")
+        require(name and not any(c in name for c in "\r\0")
+                and not line.startswith(("** Error", "Error:")) and name not in roster,
+                "invalid or duplicate listed name")
+        roster[name] = not line.startswith("*")
+    require(roster, "empty legacy service listing")
+    return tuple(roster.items())
 
 
-def verify_active(services, effective, before, port):
-    """A successful Apply request alone does not prove configd activation."""
+def eligible_ids(services, roster):
+    by_name = {}
+    for service_id, observed in services.items():
+        name = observed.name
+        require(type(name) is str and name and len(name.encode()) <= 4096
+                and not any(c in name for c in "\n\r\0") and name not in by_name,
+                "invalid or duplicate SystemConfiguration name")
+        by_name[name] = service_id
+    seen = set()
+    target = []
+    for name, enabled in roster:
+        require(name in by_name and name not in seen
+                and services[by_name[name]].enabled is enabled, "mismatched service membership")
+        seen.add(name)
+        if enabled:
+            target.append(by_name[name])
+    require(target, "no eligible enabled services")
+    return tuple(target)
+
+
+def fingerprint(ids):
+    # Input order is intentional: legacy acquisition order affects the result.
+    return hashlib.sha256(json.dumps(list(ids)).encode()).hexdigest()
+
+
+def same_plist(a, b):
+    # Python compares 0 == False; these are different SystemConfiguration values.
+    if type(a) is not type(b):
+        return False
+    if type(a) is dict:
+        return a.keys() == b.keys() and all(same_plist(a[key], b[key]) for key in a)
+    if type(a) in (list, tuple, Service):
+        return len(a) == len(b) and all(same_plist(x, y) for x, y in zip(a, b))
+    return a == b
+
+
+def clean_fixture(services, effective, targets):
+    def inspect(cfg):
+        if type(cfg) is list:
+            for entry in cfg:
+                inspect(entry)
+        if type(cfg) is not dict:
+            return
+        for key in ("HTTPEnable", "HTTPSEnable", "SOCKSEnable", "ProxyAutoConfigEnable",
+                    "ProxyAutoDiscoveryEnable", "HTTPProxyAuthenticated", "HTTPSProxyAuthenticated"):
+            require(key not in cfg or type(cfg[key]) is int and cfg[key] == 0,
+                    "pre-existing routing or authentication; refusing UI driver")
+        for scheme in ("HTTP", "HTTPS", "SOCKS"):
+            require(not any(scheme + suffix in cfg for suffix in (
+                "User", "Password", "ProxyUser", "ProxyUsername", "ProxyPassword",
+                "ProxyAuth", "ProxyAuthType",
+            )), "pre-existing authentication hint; refusing UI driver")
+        for entry in cfg.values():
+            inspect(entry)
+
+    inspect(effective)
+    for observed in services.values():
+        inspect(observed.config)
+    require(all(services[k].proxy_active and services[k].config is not None
+                and not {"__INACTIVE__", "__LINK__"} & services[k].config.keys() for k in targets),
+            "eligible service does not have a usable proxy protocol")
+
+
+def verify_active(services, effective, before, targets, port):
+    """Verify only the target IDs changed, and configd activated their new route."""
     require(type(port) is int and 1024 <= port <= 65535 and port != 9900, "invalid test port")
-    require(services.keys() == before.keys(), "active service IDs changed")
+    require(services.keys() == before.keys(), "current service IDs changed")
     managed = {"HTTPEnable", "HTTPProxy", "HTTPPort", "HTTPSEnable", "HTTPSProxy", "HTTPSPort",
                "ExceptionsList"}
-    for service_id, (_, cfg) in services.items():
-        old = before[service_id][1] or {}
-        require({k: v for k, v in (cfg or {}).items() if k not in managed}
-                == {k: v for k, v in old.items() if k not in managed},
+    target_set = set(targets)
+    for service_id, now in services.items():
+        old = before[service_id]
+        if service_id not in target_set:
+            require(same_plist(now, old), "out-of-scope service changed")
+            continue
+        require(now[:3] == old[:3] and now.proxy_active and type(now.config) is dict,
+                "eligible proxy identity or availability changed")
+        require(same_plist({k: v for k, v in now.config.items() if k not in managed},
+                          {k: v for k, v in old.config.items() if k not in managed}),
                 "untouched proxy fields changed")
-    for config in [effective] + [cfg if active else None for active, cfg in services.values()]:
+    for config in [effective] + [services[k].config for k in targets]:
         for scheme in ("HTTP", "HTTPS"):
-            require(isinstance(config, dict) and config.get(scheme + "Enable") == 1
-                    and config.get(scheme + "Proxy") == "127.0.0.1"
-                    and config.get(scheme + "Port") == port, "routing not active")
+            require(isinstance(config, dict) and type(config.get(scheme + "Enable")) is int
+                    and config[scheme + "Enable"] == 1 and config.get(scheme + "Proxy") == "127.0.0.1"
+                    and type(config.get(scheme + "Port")) is int and config[scheme + "Port"] == port,
+                    "routing not active")
 
 
 def status(binary):
@@ -183,11 +290,12 @@ def hex_value(value, size):
 
 def validate_header(h):
     require(set(h) == {"schema", "kind", "auth", "services", "rounds", "ids_sha256",
-                       "macos", "arch", "run_id", *ROLES}, "unknown header")
-    require(h["schema"] == "bifrost-macos-current-set/1" and h["kind"] in ("status", "web", "desktop")
+                       "macos", "arch", "run_id", "sc_service_count", *ROLES}, "unknown header")
+    require(h["schema"] == "bifrost-macos-current-set/2" and h["kind"] in ("status", "web", "desktop")
             and h["auth"] in (("none",) if h["kind"] == "status" else ("direct", "sudo", "gui")),
             "invalid source or authorization mode")
     require(type(h["services"]) is int and h["services"] in COUNTS
+            and type(h["sc_service_count"]) is int and h["services"] <= h["sc_service_count"]
             and type(h["rounds"]) is int and 30 <= h["rounds"] <= 1000
             and hex_value(h["ids_sha256"], 64), "invalid service inventory or round count")
     require(re.fullmatch(r"[0-9]+(?:\.[0-9]+){1,2}", h["macos"])
@@ -253,12 +361,14 @@ def collect(output, builds, services, rounds=30, *, kind="status", auth="none", 
     """builds: role -> (absolute binary Path, full SHA). driver runs one UI cycle."""
     check_runner()
     require((kind == "status") == (driver is None), "wrong driver for capture")
+    roster = list_membership()
     initial = snapshot()
+    targets = eligible_ids(initial[0], roster)
     if driver is not None:
-        clean_fixture(*initial)
-    require(len(initial[0]) == services, "wrong actual enabled service count")
-    h = {"schema": "bifrost-macos-current-set/1", "services": services, "rounds": rounds,
-         "ids_sha256": fingerprint(initial[0]), "kind": kind, "auth": auth,
+        clean_fixture(*initial, targets)
+    require(len(targets) == services, "wrong actual eligible service count")
+    h = {"schema": "bifrost-macos-current-set/2", "services": services, "rounds": rounds,
+         "ids_sha256": fingerprint(targets), "sc_service_count": len(initial[0]), "kind": kind, "auth": auth,
          "run_id": os.environ["GITHUB_RUN_ID"], "macos": platform.mac_ver()[0],
          "arch": platform.machine(), **{r: binary_identity(*builds[r]) for r in ROLES}}
     validate_header(h)
@@ -270,7 +380,7 @@ def collect(output, builds, services, rounds=30, *, kind="status", auth="none", 
         completed = 0
         try:
             for i, role in order(rounds):
-                require(snapshot() == initial, "fixture drift before attempt")
+                require(same_plist(snapshot(), initial), "fixture drift before attempt")
                 started = time.monotonic_ns()
                 clicked = observed = None
 
@@ -282,7 +392,7 @@ def collect(output, builds, services, rounds=30, *, kind="status", auth="none", 
                 def confirm_active(port):
                     nonlocal observed
                     require(clicked is not None and observed is None, "missing or repeated UI attempt")
-                    verify_active(*snapshot(), initial[0], port)
+                    verify_active(*snapshot(), initial[0], targets, port)
                     observed = time.monotonic_ns()
 
                 binary = builds[role][0]
@@ -294,7 +404,8 @@ def collect(output, builds, services, rounds=30, *, kind="status", auth="none", 
                             "missing activation witness")
                     measurement["wall_us"] = (observed - clicked) // 1000
                 finished = time.monotonic_ns()
-                require(snapshot() == initial, "fixture not restored after attempt")
+                require(same_plist(snapshot(), initial), "fixture not restored after attempt")
+                require(list_membership() == roster, "service membership changed after attempt")
                 row = {"round": i, "role": role, "sha": h[role]["sha"],
                        "ids_sha256": h["ids_sha256"], "sample": measurement}
                 validate_sample(h, row, (i, role), paths)
@@ -329,7 +440,7 @@ def report(files):
             validate_header(h)
             count = h["services"]
             require(count not in shards, "duplicate shard")
-            identity = {k: v for k, v in h.items() if k not in ("services", "ids_sha256", "run_id")}
+            identity = {k: v for k, v in h.items() if k not in ("services", "ids_sha256", "run_id", "sc_service_count")}
             common = common or identity
             require(common == identity, "mixed host/build/mode")
             paths, metrics = {}, {r: {} for r in ROLES}
@@ -352,7 +463,7 @@ def report(files):
                     "failed or incomplete shard")
             shards[count] = {"run_id": h["run_id"], "rounds_per_build": h["rounds"],
                              "failed_attempts": 0, "timeouts": 0, "cancelled": 0,
-                             "ids_sha256": h["ids_sha256"],
+                             "ids_sha256": h["ids_sha256"], "sc_service_count": h["sc_service_count"],
                              "paths": paths if h["kind"] != "status" else {},
                              **{r: {k: percentiles(v) for k, v in metrics[r].items()} for r in ROLES}}
     require(set(shards) == set(COUNTS), "need 1/4/12/24 actual services")
@@ -382,9 +493,12 @@ def main():
     try:
         if args["mode"] == "inventory":
             check_runner()
+            roster = list_membership()
             services, _ = snapshot()
-            require(services, "empty current set")
-            print(json.dumps({"enabled_services": len(services), "ids_sha256": fingerprint(services)}))
+            targets = eligible_ids(services, roster)
+            require(list_membership() == roster, "service membership changed during inventory")
+            print(json.dumps({"enabled_services": len(targets), "sc_service_count": len(services),
+                              "ids_sha256": fingerprint(targets)}))
             return 0
         if args["mode"] == "status":
             builds = {r: (args[r].resolve(strict=True), args[r + "_sha"]) for r in ROLES}

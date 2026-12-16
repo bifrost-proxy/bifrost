@@ -27,7 +27,8 @@ def fixture(count, active=False):
         for protocol in ("HTTP", "HTTPS"):
             cfg.update({protocol + "Enable": 1, protocol + "Proxy": "127.0.0.1",
                         protocol + "Port": 18889})
-    return {str(i): (True, cfg.copy()) for i in range(count)}, cfg.copy()
+    return {str(i): B.Service(f"service {i}", True, True, cfg.copy())
+            for i in range(count)}, cfg.copy()
 
 
 class BenchmarkTests(unittest.TestCase):
@@ -46,6 +47,8 @@ class BenchmarkTests(unittest.TestCase):
         stack.enter_context(patch.object(B.platform, "mac_ver", return_value=("15.0", "", "")))
         self.guard = stack.enter_context(patch.object(B, "check_runner"))
         self.snapshot = stack.enter_context(patch.object(B, "snapshot", return_value=fixture(1)))
+        self.membership = stack.enter_context(patch.object(B, "list_membership", side_effect=lambda: tuple(
+            (s.name, s.enabled) for s in self.snapshot.return_value[0].values())))
         self.sequence = 0
         self.clock = 0
         stack.enter_context(patch.object(B.time, "monotonic_ns", side_effect=lambda: self.clock))
@@ -219,13 +222,90 @@ class BenchmarkTests(unittest.TestCase):
             elif change == "effective":
                 effective["HTTPEnable"] = 0
             elif change == "unknown":
-                services["0"][1].pop("Custom")
+                services["0"].config.pop("Custom")
             elif change == "https":
-                services["0"][1]["HTTPSPort"] += 1
+                services["0"].config["HTTPSPort"] += 1
             else:
-                services["0"] = (False, services["0"][1])
+                services["0"] = services["0"]._replace(proxy_active=False)
             with self.subTest(change=change), self.assertRaises(ValueError):
-                B.verify_active(services, effective, old, 18889)
+                B.verify_active(services, effective, old, ("0",), 18889)
+
+    def test_eight_sc_enabled_services_but_four_targets_in_legacy_order(self):
+        before, effective = fixture(9)
+        before["8"] = before["8"]._replace(enabled=False)
+        roster = ((before["8"].name, False), *((before[str(i)].name, True) for i in (2, 0, 6, 4)))
+        self.membership.side_effect = None
+        self.membership.return_value = roster
+        self.snapshot.return_value = before, effective
+        target = B.eligible_ids(before, roster)
+        self.assertEqual(target, ("2", "0", "6", "4"))
+        self.assertEqual(sum(service.enabled for service in before.values()), 8)
+        with patch.object(B, "status", return_value={"wall_us": 10, "cpu_us": 8,
+                                                     "live_sha256": "a" * 64}):
+            out = self.root / "native-roster"
+            B.collect(out, self.builds, 4)
+        header = json.loads(out.read_text().splitlines()[0])
+        self.assertEqual(header["sc_service_count"], 9)
+        self.assertEqual(header["ids_sha256"], B.fingerprint(target))
+
+    def test_membership_reconciliation_fails_for_missing_disabled_mismatch_or_ambiguity(self):
+        before, _ = fixture(2)
+        for roster in ((("missing", True),), (("service 0", False), ("service 1", True)),
+                       (("service 0", True), ("service 0", True))):
+            with self.subTest(roster=roster), self.assertRaisesRegex(ValueError, "membership"):
+                B.eligible_ids(before, roster)
+        before["1"] = before["1"]._replace(name="service 0")
+        with self.assertRaisesRegex(ValueError, "duplicate SystemConfiguration"):
+            B.eligible_ids(before, (("service 0", True),))
+
+    def test_membership_parser_preserves_exact_names_and_disabled_bit(self):
+        prefix = b"An asterisk (*) denotes that a network service is disabled.\n"
+        self.assertEqual(B.parse_membership(prefix + b" Wi-Fi \n*USB LAN\n"),
+                         ((" Wi-Fi ", True), ("USB LAN", False)))
+        for bad in (b"", b"A\n*A\n", b"A\n\n", b"A\0\n", b"** Error: deny\n",
+                    b"Enabled?\n\xff\n", b"A" * 65536):
+            with self.subTest(bad=bad[:25]), self.assertRaises(ValueError):
+                B.parse_membership(prefix + bad)
+        with self.assertRaises(ValueError):
+            B.parse_membership(prefix + b"Wi-Fi\n", b"permission denied")
+
+    def test_roster_change_after_attempt_aborts_without_successful_row(self):
+        self.membership.side_effect = [(("service 0", True),), (("service 0", False),)]
+        out = self.root / "changed"
+        with patch.object(B, "status", return_value={"wall_us": 10, "cpu_us": 8,
+                                                     "live_sha256": "a" * 64}), \
+                self.assertRaisesRegex(ValueError, "membership changed"):
+            B.collect(out, self.builds, 1)
+        self.assertEqual(len(out.read_text().splitlines()), 2)
+        self.assertEqual(json.loads(out.read_text().splitlines()[-1])["accepted"], 0)
+
+    def test_unlisted_enabled_and_disabled_configs_must_not_drift_during_activation(self):
+        before, _ = fixture(5)
+        before["4"] = before["4"]._replace(enabled=False)
+        activated, effective = fixture(5, True)
+        targets = ("0", "1")
+        clean = {k: activated[k] if k in targets else before[k] for k in before}
+        B.verify_active(clean, effective, before, targets, 18889)
+        for service_id in ("2", "4"):
+            for config in ({"SOCKSEnable": False, "Custom": ["preserved"]},
+                           activated[service_id].config):
+                now = {**clean, service_id: clean[service_id]._replace(config=config)}
+                with self.subTest(service_id=service_id, config=config), \
+                        self.assertRaisesRegex(ValueError, "out-of-scope"):
+                    B.verify_active(now, effective, before, targets, 18889)
+
+    def test_fixture_rejects_empty_auth_hints_and_occupied_pac_even_on_unlisted_services(self):
+        for key, value in (("HTTPProxyAuthenticated", 1), ("HTTPSProxyUser", ""),
+                           ("HTTPProxyAuthType", ""), ("SOCKSPassword", ""),
+                           ("ProxyAutoConfigEnable", 1), ("ProxyAutoDiscoveryEnable", 1)):
+            before, effective = fixture(2)
+            before["1"].config[key] = value
+            with self.subTest(key=key), self.assertRaisesRegex(ValueError, "pre-existing"):
+                B.clean_fixture(before, effective, ("0",))
+        before, effective = fixture(1)
+        effective["__SCOPED__"] = {"en0": {"ProxyAutoConfigEnable": 1}}
+        with self.assertRaisesRegex(ValueError, "pre-existing"):
+            B.clean_fixture(before, effective, ("0",))
 
     @unittest.skipIf(sys.platform == "win32", "Darwin resource module unavailable")
     def test_status_refuses_zero_exit_without_readback(self):

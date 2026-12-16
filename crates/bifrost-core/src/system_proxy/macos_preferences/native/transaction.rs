@@ -1,7 +1,11 @@
 //! Mutation surface: only HTTP(S) flag/host/port and ExceptionsList. The
 //! current raw dictionary is copied under the same lock as the batch CAS.
 use super::*;
-use crate::system_proxy::macos_owned::batch::{Patch, Transaction};
+use crate::system_proxy::macos_owned::{
+    batch::{Batch, Outcome as BatchOutcome, Patch, Transaction},
+    inventory::Selection,
+    Service,
+};
 
 #[link(name = "CoreFoundation", kind = "framework")]
 unsafe extern "C" {
@@ -83,28 +87,46 @@ fn set_bypass(values: Ref, list: &[String]) -> Result<()> {
     Ok(())
 }
 
-impl Transaction for Session {
+struct ListedSession<'a> {
+    session: &'a mut Session,
+    scope: Selection,
+}
+
+impl Session {
+    pub(in crate::system_proxy::macos_preferences) fn execute_listed(
+        &mut self,
+        batch: &Batch,
+        listed: Vec<Service>,
+    ) -> BatchOutcome {
+        batch.execute(&mut ListedSession {
+            session: self,
+            scope: Selection::Listed(listed),
+        })
+    }
+}
+
+impl Transaction for ListedSession<'_> {
     fn lock(&mut self) -> Result<()> {
-        Preferences::lock(self)
+        Preferences::lock(self.session)
     }
     fn unlock(&mut self) -> Result<()> {
-        Preferences::unlock(self)
+        Preferences::unlock(self.session)
     }
     fn check_deadline(&self) -> Result<()> {
-        Session::check_deadline(self)
+        self.session.check_deadline()
     }
     fn commit(&mut self) -> Result<()> {
-        Preferences::commit(self)
+        Preferences::commit(self.session)
     }
     fn apply(&mut self) -> Result<()> {
-        Preferences::apply(self)
+        Preferences::apply(self.session)
     }
     fn synchronize(&mut self) {
-        Preferences::synchronize(self)
+        Preferences::synchronize(self.session)
     }
 
     fn inventory(&mut self) -> Result<crate::system_proxy::macos_owned::Inventory> {
-        Session::inventory(self)
+        self.scope.finish(self.session.inventory(&self.scope)?)
     }
 
     fn stage(&mut self, patch: &Patch) -> Result<()> {
@@ -114,7 +136,10 @@ impl Transaction for Session {
         // SAFETY: validate each raw ancestor, rejecting __LINK__. Copy before
         // staging; no borrowed GetValue references survive a preference edit.
         let values = unsafe {
-            let root = plain_dictionary(SCPreferencesGetValue(self.preferences.0, root_key.0))?;
+            let root = plain_dictionary(SCPreferencesGetValue(
+                self.session.preferences.0,
+                root_key.0,
+            ))?;
             let service = plain_dictionary(get(root, &patch.id)?)?;
             let raw = plain_dictionary(get(service, "Proxies")?)?;
             Owned::new(
@@ -134,7 +159,7 @@ impl Transaction for Session {
         }
         // SAFETY: preferences is still locked and path/values are owned.
         checked(
-            unsafe { SCPreferencesPathSetValue(self.preferences.0, path.0, values.0) },
+            unsafe { SCPreferencesPathSetValue(self.session.preferences.0, path.0, values.0) },
             "stage proxy settings",
         )
     }
