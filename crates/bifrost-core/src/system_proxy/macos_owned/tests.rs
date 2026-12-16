@@ -661,3 +661,17 @@ fn new_explicit_disable_allows_approved_cleanup_after_cancelled_enable() {
 mod edge_cases;
 
 mod dormant_tests;
+
+#[test]
+fn name_only_backend_preserves_unattended_guard_and_rejects_injected_batches() {
+    let mut fake = Fake::fixture();
+    assert!(capture_for_acquisition(&mut fake, true).unwrap().is_none());
+    assert!(!fake.supports_batch());
+    assert!(fake
+        .commit_batch(&batch::Batch {
+            generation: "hidden".into(),
+            patches: vec![]
+        })
+        .is_err());
+    assert!(fake.writes.is_empty());
+}

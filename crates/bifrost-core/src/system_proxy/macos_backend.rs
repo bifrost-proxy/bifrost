@@ -41,6 +41,31 @@ impl Backend for MacosBackend {
             Self::Mock { state, .. } => with_mock(state, |os| Ok(os.services.clone())),
         }
     }
+    #[cfg(all(target_os = "macos", not(any(test, bifrost_proxy_test_io))))]
+    fn supports_batch(&self) -> bool {
+        // Adapters wrapping a command in sudo/osascript cannot demonstrate
+        // that fd 0 remains the same open description. Select legacy before
+        // dispatch, never as a retry after Commit or an ambiguous response.
+        matches!(self, Self::Native(os) if os.supports_dormant_restore() && unsafe { libc::getuid() } == 0)
+    }
+    #[cfg(all(target_os = "macos", not(any(test, bifrost_proxy_test_io))))]
+    fn commit_batch(
+        &mut self,
+        batch: &macos_owned::batch::Batch,
+    ) -> Result<macos_owned::batch::Outcome> {
+        if !self.supports_batch() {
+            return Ok(macos_owned::batch::Outcome::Rejected);
+        }
+        macos_preferences::commit_batch(batch)
+    }
+    fn inventory(&mut self) -> Result<macos_owned::Inventory> {
+        #[cfg(all(target_os = "macos", not(any(test, bifrost_proxy_test_io))))]
+        {
+            macos_preferences::read_inventory()
+        }
+        #[cfg(any(test, bifrost_proxy_test_io))]
+        macos_owned::Inventory::from_names(self.services()?)
+    }
     fn read(&mut self, service: &str, field: Field) -> Result<Value> {
         match self {
             Self::Native(os) => os.read(service, field),
@@ -248,6 +273,7 @@ pub(super) fn mock_services_for_state(
         &state.original
     };
     vec![ServiceOwnership {
+        service_id: None,
         name: MockMacosState::SERVICE.into(),
         fields: [Field::Http, Field::Https, Field::Bypass]
             .into_iter()

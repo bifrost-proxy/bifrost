@@ -1,0 +1,215 @@
+//! One operation-local, immutable observation. Never use a pre-fsync snapshot
+//! to authorize a name-based write or as evidence of a successful mutation.
+use super::*;
+use std::collections::HashSet;
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(in crate::system_proxy) struct Settings {
+    pub http: Protocol,
+    pub https: Protocol,
+    pub bypass: Vec<String>,
+}
+
+impl Settings {
+    pub fn value(&self, field: Field) -> Value {
+        match field {
+            Field::Http => Value::Protocol(self.http.clone()),
+            Field::Https => Value::Protocol(self.https.clone()),
+            Field::Bypass => Value::Bypass(self.bypass.clone()),
+        }
+    }
+
+    pub fn authenticated(&self) -> bool {
+        self.http.authenticated || self.https.authenticated
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(in crate::system_proxy) struct Observation {
+    pub id: Option<String>,
+    pub name: String,
+    pub enabled: bool,
+    /// A missing Proxies protocol cannot be added implicitly. Other protected
+    /// services retain their real endpoint values for read-only status queries.
+    pub protected: bool,
+    /// PAC, WPAD and SOCKS prevent new acquisitions but must not strand a
+    /// previously owned HTTP(S) loopback during suspend or restore.
+    pub competing: bool,
+    pub settings: Option<Settings>,
+}
+
+impl Observation {
+    pub fn read(&self, backend: &mut impl Backend, field: Field) -> Result<Value> {
+        match &self.settings {
+            Some(value) => Ok(value.value(field)),
+            None if self.id.is_none() => backend.read(&self.name, field),
+            None => Err(invalid()),
+        }
+    }
+}
+
+impl ServiceOwnership {
+    pub fn matches(&self, id: Option<&str>, name: &str) -> bool {
+        match self.service_id.as_deref() {
+            Some(recorded) => Some(recorded) == id,
+            None => self.name == name,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(in crate::system_proxy) struct Inventory {
+    pub services: Vec<Observation>,
+    /// IDs across locations, not just the active network set. A service absent
+    /// from this set may still return when the network location changes.
+    pub all_ids: Vec<String>,
+}
+
+fn invalid() -> BifrostError {
+    BifrostError::Config("Incomplete or ambiguous SystemConfiguration service snapshot".into())
+}
+
+pub(super) fn valid_id(id: &str) -> bool {
+    !id.is_empty() && id.len() <= 256 && id != "." && id != ".." && !id.contains(['/', '\0'])
+}
+
+impl Inventory {
+    pub fn from_names(services: Vec<Service>) -> Result<Self> {
+        let mut names = HashSet::new();
+        if services
+            .iter()
+            .any(|s| s.name.is_empty() || !names.insert(&s.name))
+        {
+            return Err(invalid());
+        }
+        Ok(Self {
+            services: services
+                .into_iter()
+                .map(|service| Observation {
+                    id: None,
+                    name: service.name,
+                    enabled: service.enabled,
+                    protected: false,
+                    competing: false,
+                    settings: None,
+                })
+                .collect(),
+            all_ids: vec![],
+        })
+    }
+
+    pub fn validate_native(&self) -> Result<()> {
+        if self.services.is_empty() {
+            return Err(BifrostError::Config(
+                "No enabled macOS network services are available".into(),
+            ));
+        }
+        let all: HashSet<_> = self.all_ids.iter().collect();
+        if all.len() != self.all_ids.len() || all.iter().any(|id| !valid_id(id)) {
+            return Err(invalid());
+        }
+        let mut names = HashSet::new();
+        let mut ids = HashSet::new();
+        for service in &self.services {
+            let id = service.id.as_ref().ok_or_else(invalid)?;
+            if !ids.insert(id)
+                || !all.contains(id)
+                || !names.insert(&service.name)
+                || service.name.is_empty()
+                || service.name.contains('\0')
+                || service.name.len() > 4096
+                || (!service.protected
+                    && service
+                        .settings
+                        .as_ref()
+                        .is_none_or(Settings::authenticated))
+            {
+                return Err(invalid());
+            }
+        }
+        Ok(())
+    }
+
+    pub fn readable(self) -> impl Iterator<Item = Observation> {
+        self.services
+            .into_iter()
+            .filter(|s| s.id.is_none() || s.settings.is_some())
+    }
+
+    pub fn resolve(&self, owned: &ServiceOwnership) -> Option<&Observation> {
+        self.services
+            .iter()
+            .find(|entry| owned.matches(entry.id.as_deref(), &entry.name))
+    }
+
+    pub fn align(
+        &self,
+        owned: &mut ServiceOwnership,
+        result: &mut TransitionResult,
+        intent: Intent,
+    ) -> Result<bool> {
+        if owned.fields.iter().all(|field| field.relinquished) {
+            result.ownership_changed = true;
+            return Ok(false);
+        }
+        let Some(service) = self.resolve(owned) else {
+            if !self.all_ids.is_empty()
+                && owned
+                    .service_id
+                    .as_ref()
+                    .is_some_and(|id| !self.all_ids.contains(id))
+            {
+                // Proved deletion, not a location change or empty boot snapshot.
+                // Do not transfer ownership to a same-name replacement.
+                for field in &mut owned.fields {
+                    field.pending = None;
+                    field.relinquished = true;
+                }
+                result.ownership_changed = true;
+                return Ok(false);
+            }
+            return Err(BifrostError::Config(format!(
+                "networksetup owned service unavailable: {}",
+                owned.name
+            )));
+        };
+        if service.protected
+            || (service.competing && matches!(intent, Intent::Apply | Intent::Resume))
+        {
+            return Err(BifrostError::Config(
+                "Protected proxy service changed; retaining original journal".into(),
+            ));
+        }
+        owned.name.clone_from(&service.name);
+        owned.service_id.clone_from(&service.id);
+        Ok(true)
+    }
+}
+
+/// Re-resolve the ID and both protocol guards immediately before each legacy
+/// command, even if the ownership journal originally predated stable IDs.
+pub(super) fn live(
+    backend: &mut impl Backend,
+    expected: &Observation,
+    field: Field,
+) -> Result<Value> {
+    let Some(id) = &expected.id else {
+        return backend.read(&expected.name, field);
+    };
+    let current = backend.inventory()?;
+    let observed = current
+        .services
+        .iter()
+        .find(|s| {
+            s.id.as_ref() == Some(id)
+                && s.name == expected.name
+                && !s.protected
+                && s.enabled == expected.enabled
+                && s.competing == expected.competing
+        })
+        .ok_or_else(invalid)?;
+    observed.read(backend, field)
+}

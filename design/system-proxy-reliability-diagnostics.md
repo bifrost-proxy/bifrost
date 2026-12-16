@@ -360,6 +360,21 @@ trigger 枚举：`power_notification` / `scheduler_gap`。
 - `bifrost doctor system-proxy` bundle。
 - WebUI Settings / StatusBar 风险模型。
 
+## macOS 事务诊断与恢复边界（#574）
+
+以[系统代理 ownership 设计](./system-proxy.md)为准。诊断记录不授予写权限，watcher 回调仍不执行阻塞 I/O。读取是一次新的当前网络位置快照，不能由 `scutil --proxy` 的单一值推断 service 是否归属 Bifrost。
+
+| 观察 | 处置与证据 |
+|---|---|
+| 唤醒时无当前 set / 空服务 | 原 readiness 策略继续等待；不是删除，也不能用空值覆盖原始字段。 |
+| 切换网络位置，一个服务暂时消失 | 已确认且可恢复的服务先撤回；缺席 ID 仍存在于全局配置时保留其 pending 和活动 journal，返回未完成，不退役。 |
+| 明确的比较冲突，未进入 Commit | 不修改系统；还原本次新增的写入意图，保留先前 Apply 屏障。下一次比较才决定逐字段退出。 |
+| Commit / Apply / 解锁 / 收包结果不明 | `ProxyTransactionUnconfirmed`，无自动授权或命令重试标记。记录阶段与 generation；先独立读回，再按字段处理。授权取消沿用 `authorization_suppressed`。 |
+| 同一 generation 仍有待 Apply 字段 | 仅已具备完整锁条件的 Direct 路径处理。相同的落盘值不能充当激活成功；不因重启或切换为旧适配器而清空屏障。 |
+| 用户重启、升级或高负载 fail-open | 既有保留模式、监听器验证、PID + 启动身份、generation fence 优先。暂停不改用户配置意图，恢复不认领新服务或手工修改过的字段。 |
+
+只记录状态分类，不能把包含企业主机、认证、PAC、bypass 或未知键的原始快照写入公共日志。`Apply` 返回真表示系统接受激活请求；不等同于动态代理、真实网络请求、UI 渲染都已经收敛。原生验收必须在测试清理前取样，分别核对独立读回、健康 canary 和 UI；参见[隔离测试](../human_tests/system-proxy-reconcile-stability.md)。
+
 ## 测试方案
 
 ### 单元测试（已落地）

@@ -1,6 +1,9 @@
 //! Minimal public Apple C API bindings. No authorization object or installed
 //! privileged helper: the parent supplies its existing bounded privilege mode.
 use super::*;
+
+mod inventory;
+mod transaction;
 use std::ffi::{c_char, c_void};
 use std::ptr;
 
@@ -254,7 +257,7 @@ pub(super) struct Dictionary {
 }
 impl Session {
     pub(super) fn new(deadline_millis: u64, owner: ProcessIdentity) -> Result<Self> {
-        let name = string("Bifrost dormant proxy restoration")?;
+        let name = string("Bifrost system proxy")?;
         // SAFETY: inputs are live CFString/default allocator/default preferences.
         let preferences = Owned::new(
             unsafe { SCPreferencesCreate(ptr::null(), name.0, ptr::null()) },
@@ -352,7 +355,18 @@ impl Preferences for Session {
         }
     }
     fn protocol(&self, dictionary: &Dictionary, field: Field) -> Result<Protocol> {
-        protocol_from_properties(field, |key| property(dictionary.values.0, key))
+        // Reject authentication metadata on either protocol, even when only
+        // a single disabled endpoint is being restored by the legacy adapter.
+        let other = match field {
+            Field::Http => Field::Https,
+            _ => Field::Http,
+        };
+        protocol_from_properties(other, |key| {
+            inventory::proxy_property(dictionary.values.0, key)
+        })?;
+        protocol_from_properties(field, |key| {
+            inventory::proxy_property(dictionary.values.0, key)
+        })
     }
 
     fn replace_endpoint(

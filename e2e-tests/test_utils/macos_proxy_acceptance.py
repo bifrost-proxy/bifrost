@@ -80,6 +80,40 @@ def capture(read=native_read) -> dict:
             for name in services}
 
 
+def check_snapshot(binary: Path, expected: dict, journal: dict | None = None) -> None:
+    """Independent networksetup vs. product SC readback. Never print payloads."""
+    response = subprocess.run([str(binary), "__bifrost_proxy_snapshot"], check=True,
+                              capture_output=True, timeout=10)
+    if len(response.stdout) > 1024 * 1024:
+        raise AssertionError("oversized native proxy snapshot")
+    data = json.loads(response.stdout)
+    records = [item for item in data["services"] if item["enabled"] is True]
+    indexed = {item["name"]: item for item in records}
+    ids = {item["id"] for item in records}
+    if (not ids or len(ids) != len(records) or len(indexed) != len(records)
+            or indexed.keys() != expected.keys() or not ids.issubset(data["all_ids"])
+            or not all(isinstance(i, str) and i for i in ids)):
+        raise AssertionError("SC service inventory differs from independent readback")
+    for name, item in indexed.items():
+        if item["protected"] or item["competing"]:
+            raise AssertionError("native runner has a protected proxy service; refusing mutation")
+        now = item["settings"]
+        for field in ("http", "https"):
+            observed = dict(now[field])
+            observed["server"] = observed.pop("host")
+            if observed != expected[name][field]:
+                raise AssertionError("SC endpoint differs from independent readback")
+        if now["bypass"] != expected[name]["bypass"]:
+            raise AssertionError("SC bypass differs from independent readback")
+    if journal is not None:
+        services = journal["macos_services"]
+        if ({s.get("service_id") for s in services} != ids or len(services) != len(ids)
+                or any(s.get("service_id") != indexed[s["name"]]["id"] for s in services)
+                or any(f.get("pending") for s in services for f in s["fields"])):
+            raise AssertionError("native stable IDs or completed activation differ from the journal")
+    print(f"PASS: SC readback matches independent settings for {len(records)} stable service IDs")
+
+
 def opaque_readback(text: str) -> str:
     reject_native_errors(text)
     if not text.strip():
@@ -141,7 +175,7 @@ def lease_identity(path: Path) -> dict:
     if not state.get("generation") or not state.get("macos_services"):
         raise AssertionError("native recovery lost its active ownership journal")
     return {"generation": state["generation"],
-            "baselines": [{"name": service["name"], "fields": [
+            "baselines": [{"identity": service.get("service_id") or service["name"], "fields": [
                 {"field": field["field"], "before": field["before"]}
                 for field in service["fields"]]} for service in state["macos_services"]]}
 
@@ -228,12 +262,15 @@ def control_owned_core(data: Path, pid: int, expected: str, action: str, *,
 
 def main() -> None:
     parser = argparse.ArgumentParser()
-    parser.add_argument("mode", choices=("capture", "disabled", "nonroot-suspended", "active", "intent", "check-intent", "restore-bypass", "lease", "check-lease", "pause-core", "retire-core"))
+    parser.add_argument("mode", choices=("capture", "snapshot", "disabled", "nonroot-suspended", "active", "intent", "check-intent", "restore-bypass", "lease", "check-lease", "pause-core", "retire-core"))
     parser.add_argument("paths", nargs="+")
     args = parser.parse_args()
     paths = [Path(path) for path in args.paths]
     if args.mode == "capture":
         paths[0].write_text(json.dumps(capture(), indent=2) + "\n")
+    elif args.mode == "snapshot":
+        check_snapshot(paths[0], json.loads(paths[1].read_text()),
+                       json.loads(paths[2].read_text()) if len(paths) == 3 else None)
     elif args.mode in ("disabled", "nonroot-suspended", "active"):
         before, after = (json.loads(path.read_text()) for path in paths[:2])
         if args.mode == "active":

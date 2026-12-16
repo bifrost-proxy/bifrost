@@ -332,6 +332,7 @@ if awk -F'|' '$2 == "Yes" || $5 == "1" || $6 == "Yes" || $9 == "1" { found = 1 }
     echo "SKIP: existing enabled or authenticated system proxy must not be replaced by this test"
     exit 0
 fi
+"$BIFROST_NATIVE_PYTHON" "$READBACK" snapshot "$BIFROST_BIN" "$NATIVE_SNAPSHOT"
 if lsof -nP -iTCP:"$PROXY_PORT" -sTCP:LISTEN >/dev/null 2>&1; then
     echo "proxy port $PROXY_PORT is already in use"
     exit 1
@@ -363,6 +364,7 @@ wait_stable_canary() {
 exercise_native_fail_open_resume() {
     wait_stable_canary
     "$BIFROST_NATIVE_PYTHON" "$READBACK" capture "$TEST_ROOT/product-active.json"
+    "$BIFROST_NATIVE_PYTHON" "$READBACK" snapshot "$BIFROST_BIN" "$TEST_ROOT/product-active.json" "$BIFROST_DATA_DIR/proxy_state.json"
     "$BIFROST_NATIVE_PYTHON" "$READBACK" active "$NATIVE_SNAPSHOT" "$TEST_ROOT/product-active.json" "$PROXY_PORT"
     "$BIFROST_NATIVE_PYTHON" "$READBACK" lease "$BIFROST_DATA_DIR/proxy_state.json" "$TEST_ROOT/lease-before.json"
     local started_at
@@ -427,6 +429,7 @@ PYHELPER
         sleep 0.2
     done
     "$BIFROST_NATIVE_PYTHON" "$READBACK" capture "$TEST_ROOT/product-suspended.json"
+    "$BIFROST_NATIVE_PYTHON" "$READBACK" snapshot "$BIFROST_BIN" "$TEST_ROOT/product-suspended.json" "$BIFROST_DATA_DIR/proxy_state.json"
     local suspended_assertion=disabled
     if [[ "$NATIVE_MODE" == nonroot-recovery ]]; then suspended_assertion=nonroot-suspended; fi
     "$BIFROST_NATIVE_PYTHON" "$READBACK" "$suspended_assertion" "$NATIVE_SNAPSHOT" "$TEST_ROOT/product-suspended.json"
