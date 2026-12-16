@@ -373,6 +373,8 @@ trigger 枚举：`power_notification` / `scheduler_gap`。
 | 确认未启动、写前读取失败或明确的比较冲突，未进入 Commit | 不修改系统；还原本次新增的写入意图，保留先前 Apply 屏障。下一次比较才决定逐字段退出。 |
 | Commit / Apply / 解锁 / 等待结果不明 | `ProxyTransactionUnconfirmed`，无自动授权或命令重试标记。记录阶段与 generation；先独立读回，再按字段处理。授权取消沿用 `authorization_suppressed`。 |
 | 同一 generation 仍有待 Apply 字段 | 仅已具备完整锁条件的 Direct 路径处理。相同的落盘值不能充当激活成功；不因重启或切换为旧适配器而清空屏障。 |
+| macOS restart 卡在 `orphan started`，未记 `snapshot: old_pid` | [旧版隔离复现](https://github.com/bifrost-proxy/bifrost/actions/runs/49864497117/job/153657897319)中，即便未启用系统代理，两个用例均出现 `SCPreferencesGetValue` / `performForkChildInitialize` / `EXC_CRASH`。检查首个 exec 已完成且快照日志与所返回的 worker PID 一致。不能以延长超时、禁用 Objective-C 安全检查或仅运行 fixture 替代。 |
+| 重启第二次启动失败 / 就绪未知 | 已知未生成替代进程或已退出，才允许比较旧 PID / 启动时间、代理代际和本次 marker；不匹配或新实例还可能启动则保留状态，不触发无条件 cleanup。已验证可恢复时，用 lifecycle 的同一退出检查，不依赖 helper 一定存活。 |
 | 用户重启、升级或高负载 fail-open | 既有保留模式、监听器验证、PID + 启动身份、generation fence 优先。暂停不改用户配置意图，恢复不认领新服务或手工修改过的字段。 |
 
 只记录状态分类，不能把包含企业主机、认证、PAC、bypass 或未知键的原始快照写入公共日志。`Apply` 返回真表示系统接受激活请求；不等同于动态代理、真实网络请求、UI 渲染都已经收敛。原生验收必须在测试清理前取样，分别核对独立读回、健康 canary 和 UI；参见[隔离测试](../human_tests/system-proxy-reconcile-stability.md)。

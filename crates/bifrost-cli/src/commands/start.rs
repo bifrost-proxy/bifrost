@@ -754,30 +754,10 @@ fn preserve_listener_after_transfer(
 mod listener_retirement;
 use listener_retirement::RetiredProxyListeners;
 
-fn recover_proxy_state_before_start(bifrost_dir: &std::path::Path) {
-    tracing::info!(
-        target: "bifrost_cli::startup",
-        data_dir = %bifrost_dir.display(),
-        "checking for stale system proxy state before startup"
-    );
-    if let Err(error) = bifrost_core::SystemProxyManager::recover_from_crash(bifrost_dir) {
-        eprintln!("Failed to recover system proxy from previous crash: {error}");
-        tracing::warn!(
-            error = %error,
-            data_dir = %bifrost_dir.display(),
-            "[SYSTEM_PROXY] Failed to recover system proxy before startup"
-        );
-    }
-
-    if let Err(error) = bifrost_core::ShellProxyManager::recover_from_crash(bifrost_dir) {
-        eprintln!("Failed to recover CLI proxy from previous crash: {error}");
-        tracing::warn!(
-            error = %error,
-            data_dir = %bifrost_dir.display(),
-            "Failed to recover CLI proxy before startup"
-        );
-    }
-}
+mod startup_recovery;
+use startup_recovery::{
+    finish_restart_handoff, recover_proxy_state_before_start, verify_restart_admission,
+};
 
 struct RestartHandoffStartupGuard {
     bifrost_dir: PathBuf,
@@ -868,10 +848,7 @@ impl Drop for RestartHandoffStartupGuard {
             }
         }
         if self.still_owns_handoff().unwrap_or(false) {
-            let _ = bifrost_core::system_proxy_launchd::consume_system_proxy_shutdown_mode_if(
-                &self.bifrost_dir,
-                bifrost_core::SystemProxyShutdownMode::PreserveForRestart,
-            );
+            let _ = finish_restart_handoff(&self.bifrost_dir);
         }
     }
 }
@@ -1241,7 +1218,8 @@ pub fn run_start(
     let bifrost_dir = get_bifrost_dir()?;
     set_data_dir(bifrost_dir.clone());
     let automatic_recovery = automatic_proxy_recovery_launch();
-    prepare_proxy_startup_markers(&bifrost_dir, automatic_recovery)?;
+    let scheduled = verify_restart_admission(&bifrost_dir, true)?;
+    prepare_proxy_startup_markers(&bifrost_dir, automatic_recovery || scheduled)?;
     let desktop_startup_session_id = std::env::var(DESKTOP_STARTUP_SESSION_ENV).unwrap_or_default();
     tracing::info!(
         target: "bifrost_cli::startup",
@@ -1264,6 +1242,11 @@ pub fn run_start(
     let mut stale_pid_to_remove = None;
     if let Some(pid) = read_pid() {
         if is_process_running(pid) {
+            if scheduled {
+                return Err(bifrost_core::BifrostError::Config(
+                    "Restart superseded by a live daemon".into(),
+                ));
+            }
             if let Some(runtime) = live_desktop_runtime_for_pid(pid) {
                 return handle_live_desktop_runtime_before_start(&runtime, port);
             }
@@ -1280,7 +1263,7 @@ pub fn run_start(
                 println!("Start cancelled.");
                 return Ok(());
             }
-        } else if preserve_restart_runtime {
+        } else if preserve_restart_runtime || scheduled {
             tracing::info!(
                 target: "bifrost_cli::startup",
                 pid,
@@ -1296,7 +1279,7 @@ pub fn run_start(
     // bind-based port check. The proxy listener enables socket reuse on some
     // platforms, so a second bind probe can appear to succeed even while the
     // live Bifrost listener is serving requests.
-    if let Some(runtime) = crate::process::recover_bifrost_runtime(port) {
+    if let Some(runtime) = crate::process::resolve_bifrost_runtime(port, !scheduled) {
         println!(
             "Bifrost proxy is already running (PID: {}, port {}). Reusing the live service; CLI start will not stop it.",
             runtime.pid, runtime.port
@@ -1325,7 +1308,7 @@ pub fn run_start(
     log_startup_phase("certificate.preflight", phase_started_at);
 
     let phase_started_at = begin_startup_phase("port_conflict.preflight");
-    check_and_resolve_port_conflict(&host, port, yes)?;
+    check_and_resolve_port_conflict(&host, port, yes && !scheduled)?;
     log_startup_phase("port_conflict.preflight", phase_started_at);
 
     let phase_started_at = begin_startup_phase("shell_completions.install");
@@ -1555,6 +1538,7 @@ pub fn run_start(
         }
     }
 
+    verify_restart_admission(&bifrost_dir, true)?;
     let defer_startup_recovery_for_restart_handoff =
         should_defer_startup_proxy_recovery_for_restart_handoff(&bifrost_dir, enable_system_proxy)
             || std::env::var_os("BIFROST_SYSTEM_PROXY_RECOVERY_GENERATION_INTERNAL").is_some();
@@ -1562,10 +1546,13 @@ pub fn run_start(
         bifrost_core::read_system_proxy_shutdown_mode(&bifrost_dir),
         Some(bifrost_core::SystemProxyShutdownMode::PreserveForRestart)
     );
-    let mut restart_handoff_guard =
-        restart_handoff_requested.then(|| RestartHandoffStartupGuard::new(bifrost_dir.clone()));
+    // Scheduled starts already have a supervisor fenced to the *original*
+    // runtime and generation. Never recapture or suspend a newer lease on Drop.
+    let mut restart_handoff_guard = (restart_handoff_requested && !scheduled)
+        .then(|| RestartHandoffStartupGuard::new(bifrost_dir.clone()));
     if !defer_startup_recovery_for_restart_handoff {
-        recover_proxy_state_before_start(&bifrost_dir);
+        verify_restart_admission(&bifrost_dir, true)?;
+        recover_proxy_state_before_start(&bifrost_dir)?;
     }
     let disconnect_on_config_change = if no_disconnect_on_config_change {
         false
@@ -1680,6 +1667,7 @@ pub fn run_foreground(
     let tls_config = load_tls_config(&config)?;
 
     let bifrost_dir = config_manager.data_dir().to_path_buf();
+    verify_restart_admission(&bifrost_dir, false)?;
     let system_proxy_manager = std::sync::Arc::new(tokio::sync::RwLock::new(
         bifrost_core::SystemProxyManager::new(bifrost_dir.clone()),
     ));
@@ -2219,6 +2207,7 @@ pub fn run_foreground(
             let base_config = config.clone();
             let phase_started_at = begin_startup_phase("proxy_listener.bind");
             ensure_automatic_recovery_not_stopped(&bifrost_dir, automatic_recovery)?;
+            verify_restart_admission(&bifrost_dir, false)?;
             let mut listener_task = spawn_managed_proxy_task(
                 config.clone(),
                 resolver.clone(),
@@ -2239,8 +2228,11 @@ pub fn run_foreground(
             .with_system_proxy_config_revision(system_proxy_config_revision)
             .with_health_port(health_port);
             ensure_automatic_recovery_not_stopped(&bifrost_dir, automatic_recovery)?;
-            write_runtime_info(&runtime_info)?;
-            let _ = bifrost_core::system_proxy_launchd::consume_system_proxy_shutdown_mode_if(&bifrost_dir, bifrost_core::SystemProxyShutdownMode::PreserveForRestart);
+            crate::process::write_runtime_info_guarded(&runtime_info, || {
+                verify_restart_admission(&bifrost_dir, false)?;
+                Ok(true)
+            })?;
+            finish_restart_handoff(&bifrost_dir)?;
             #[cfg(target_os = "macos")]
             spawn_system_proxy_launchd_install_task(bifrost_dir.clone(), enable_system_proxy);
             log_startup_phase("proxy_listener.bind", phase_started_at);
@@ -2787,9 +2779,11 @@ fn detached_daemon_ready_timeout() -> Duration {
 }
 
 #[cfg(any(unix, windows))]
+mod daemon_launch;
+#[cfg(any(unix, windows))]
 mod daemon_readiness;
 #[cfg(any(unix, windows))]
-use daemon_readiness::wait_for_detached_daemon_ready;
+pub(super) use daemon_launch::spawn_detached_daemon;
 
 #[cfg(any(unix, windows))]
 fn configure_detached_daemon_environment(command: &mut std::process::Command, data_dir: &Path) {
@@ -2811,32 +2805,11 @@ fn run_daemon_via_exec(
     log_dir: &Path,
     log_retention_days: u32,
 ) -> bifrost_core::Result<()> {
-    use std::process::{Command, Stdio};
+    use std::process::Command;
 
     use crate::process::get_pid_file;
 
     let bifrost_dir = config_manager.data_dir().to_path_buf();
-    std::fs::create_dir_all(&bifrost_dir)?;
-    let err_retention_days = std::cmp::min(log_retention_days, 7);
-    if let Err(e) = bifrost_core::rotate_daemon_err_log(log_dir, err_retention_days) {
-        eprintln!("Warning: Failed to rotate daemon err log: {}", e);
-    }
-    std::fs::create_dir_all(log_dir)?;
-    let stdout = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(log_dir.join("bifrost.log"))
-        .map_err(|e| {
-            bifrost_core::BifrostError::Config(format!("Failed to open daemon log file: {e}"))
-        })?;
-    let stderr = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(log_dir.join("bifrost.err"))
-        .map_err(|e| {
-            bifrost_core::BifrostError::Config(format!("Failed to open daemon error log file: {e}"))
-        })?;
-
     println!("Starting Bifrost proxy in daemon mode...");
     if config.enable_socks {
         println!(
@@ -2856,55 +2829,15 @@ fn run_daemon_via_exec(
 
     let exe = std::env::current_exe().map_err(bifrost_core::BifrostError::Io)?;
     let mut command = Command::new(exe);
-    command
-        .args(std::env::args_os().skip(1))
-        .current_dir(&bifrost_dir)
-        .stdin(Stdio::null())
-        .stdout(Stdio::from(stdout))
-        .stderr(Stdio::from(stderr));
-    configure_detached_daemon_environment(&mut command, &bifrost_dir);
-
-    #[cfg(test)]
-    if std::env::var_os("BIFROST_TEST_CONFIGURE_DAEMON_ONLY").is_some() {
-        return Ok(());
-    }
-
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-
-        // SAFETY: keep the replacement process detached like the legacy fork daemon
-        // path; the pre-exec closure only calls async-signal-safe libc::setsid.
-        unsafe {
-            command.pre_exec(|| {
-                if libc::setsid() < 0 {
-                    return Err(std::io::Error::last_os_error());
-                }
-                Ok(())
-            });
-        }
-    }
-
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-
-        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
-        const DETACHED_PROCESS: u32 = 0x0000_0008;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        command.creation_flags(CREATE_NEW_PROCESS_GROUP | DETACHED_PROCESS | CREATE_NO_WINDOW);
-    }
-
-    let runtime_file = crate::process::get_runtime_file()?;
-    let previous_runtime = std::fs::read(&runtime_file).ok();
-    let mut child = command.spawn().map_err(bifrost_core::BifrostError::Io)?;
-    wait_for_detached_daemon_ready(
-        &mut child,
+    command.args(std::env::args_os().skip(1));
+    spawn_detached_daemon(
+        command,
+        &bifrost_dir,
+        log_dir,
+        log_retention_days,
         &config.host,
         config.port,
-        &runtime_file,
-        previous_runtime.as_deref(),
-        detached_daemon_ready_timeout(),
+        None,
     )
 }
 
@@ -4613,6 +4546,40 @@ mod tests {
         result.expect("configure detached daemon command");
         assert!(log_dir.join("bifrost.log").is_file());
         assert!(log_dir.join("bifrost.err").is_file());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn restart_launch_differentiates_exec_error_exit_and_superseded_runtime() {
+        let _guard = data_dir_test_lock();
+        let temp_dir = tempfile::tempdir().unwrap();
+        let _scoped_data_dir = scoped_data_dir(&temp_dir);
+        let dir = temp_dir.path();
+        let runtime = RuntimeInfo::new(
+            std::process::id(),
+            18345,
+            None,
+            None,
+            RuntimeStartMode::Daemon,
+        );
+        assert!(!crate::process::write_runtime_info_guarded(&runtime, || Ok(false)).unwrap());
+        assert!(!dir.join("runtime.json").exists());
+        let mut admitted = None;
+        for image in [dir.join("missing"), PathBuf::from("/usr/bin/false")] {
+            let result = spawn_detached_daemon(
+                std::process::Command::new(&image),
+                dir,
+                &dir.join("logs"),
+                7,
+                "127.0.0.1",
+                runtime.port,
+                Some(&mut admitted),
+            );
+            assert!(result.is_err());
+            assert_eq!(admitted.is_some(), image.is_file());
+        }
+        assert!(admitted.is_some());
+        assert!(!dir.join("runtime.json").exists());
     }
 
     #[test]

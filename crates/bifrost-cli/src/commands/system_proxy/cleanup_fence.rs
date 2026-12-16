@@ -21,6 +21,10 @@ impl RuntimeCleanupFence {
         ) {
             return Ok(false);
         }
+        self.dead_runtime(data_dir)
+    }
+
+    pub(super) fn dead_runtime(&self, data_dir: &std::path::Path) -> bifrost_core::Result<bool> {
         if let Some(current) = read_runtime_info_from_checked(data_dir)? {
             if !matches!(
                 inspect_process_identity(current.pid, current.started_at_ms),
@@ -55,16 +59,29 @@ pub(super) fn cleanup_owned_proxy_after_exit(
     data_dir: &std::path::Path,
     fence: &RuntimeCleanupFence,
 ) -> bifrost_core::Result<()> {
+    cleanup_after_exit_guarded(data_dir, fence, || fence.permits_cleanup(data_dir))?;
+    if fence.permits_cleanup(data_dir)? {
+        bifrost_core::consume_system_proxy_shutdown_mode_if(
+            data_dir,
+            bifrost_core::SystemProxyShutdownMode::BackgroundCleanup,
+        );
+    }
+    Ok(())
+}
+
+// A scheduled restart keeps its own exact receipt while restoring. It must
+// never run the lifecycle helper's final BackgroundCleanup consumption.
+pub(super) fn cleanup_after_exit_guarded(
+    data_dir: &std::path::Path,
+    fence: &RuntimeCleanupFence,
+    permitted: impl Fn() -> bifrost_core::Result<bool>,
+) -> bifrost_core::Result<()> {
     let system_proxy_result = if let Some(generation) = fence.generation.as_deref() {
         let mut manager = bifrost_core::SystemProxyManager::new(data_dir.to_path_buf());
         let result = bifrost_core::retry_with_policy(
             bifrost_core::RECOVERY_RETRY_WINDOW,
             bifrost_core::RECOVERY_RETRY_INTERVAL,
-            |_| {
-                manager.restore_managed_if_generation_guarded(generation, || {
-                    fence.permits_cleanup(data_dir)
-                })
-            },
+            |_| manager.restore_managed_if_generation_guarded(generation, &permitted),
         );
         manager.detach();
         result.map(|transition| {
@@ -83,17 +100,10 @@ pub(super) fn cleanup_owned_proxy_after_exit(
             data_dir,
             runtime_system_proxy_host(runtime.host.as_deref()),
             runtime.port,
-            || fence.permits_cleanup(data_dir),
+            permitted,
         )
     } else {
         Ok(Vec::new())
     };
-    combine_proxy_cleanup_results(system_proxy_result, cli_proxy_result)?;
-    if fence.permits_cleanup(data_dir)? {
-        bifrost_core::consume_system_proxy_shutdown_mode_if(
-            data_dir,
-            bifrost_core::SystemProxyShutdownMode::BackgroundCleanup,
-        );
-    }
-    Ok(())
+    combine_proxy_cleanup_results(system_proxy_result, cli_proxy_result).map(|_| ())
 }

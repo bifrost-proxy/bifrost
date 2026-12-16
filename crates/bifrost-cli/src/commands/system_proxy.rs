@@ -655,6 +655,10 @@ fn print_launchd_status(status: &bifrost_core::SystemProxyLaunchdStatus) {
 
 mod explicit_command;
 use explicit_command::*;
+#[cfg(any(target_os = "macos", all(unix, test)))]
+mod restart_handoff;
+#[cfg(target_os = "macos")]
+pub(super) use restart_handoff::{RestartAdmission, RestartHandoff};
 mod cleanup_fence;
 use cleanup_fence::*;
 mod readiness;
