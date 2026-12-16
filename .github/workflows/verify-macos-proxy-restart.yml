@@ -1,0 +1,114 @@
+name: Verify isolated Intel restart
+on:
+  push:
+    branches: ['verify/macos-proxy-577-intel-4ce7384']
+permissions:
+  contents: read
+env:
+  CARGO_INCREMENTAL: "0"
+  CARGO_HTTP_MULTIPLEXING: "false"
+  CARGO_HTTP_TIMEOUT: "120"
+  CARGO_NET_RETRY: "8"
+  BIFROST_DISABLE_TRAY: "1"
+  BIFROST_SYNC_DISABLE_AUTO_LOGIN_PROMPT: "1"
+  BIFROST_SYSTEM_PROXY_DISABLE_LAUNCHD_INSTALL: "1"
+jobs:
+  restart:
+    name: macOS x86_64 real restart and isolated abort
+    runs-on: macos-26-intel
+    timeout-minutes: 80
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: '4ce7384ae982d6861eb2a75f4713c0896dc281d6'
+          persist-credentials: false
+      - name: Check immutable source and hosted sandbox
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          test "$GITHUB_REPOSITORY" = bifrost-proxy/bifrost
+          test "$(id -u)" != 0
+          test "$(uname -m)" = x86_64
+          test "$(git rev-parse HEAD)" = '4ce7384ae982d6861eb2a75f4713c0896dc281d6'
+          test "$(git rev-parse 'HEAD^{tree}')" = '00dfa47fd6e8bead28973bc55ed8b3c8865635b4'
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "pnpm"
+          cache-dependency-path: web/pnpm-lock.yaml
+      - name: Install frontend dependencies
+        run: pnpm install --frozen-lockfile
+        working-directory: web
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-apple-darwin
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: cli-build-x86_64-apple-darwin
+          save-if: ${{ false }}
+      - name: Build release first and preserve it separately
+        shell: bash
+        run: |
+          cargo build --locked -p bifrost-cli --release --target x86_64-apple-darwin
+          mkdir -p target/release target/proxy-test-io
+          cp target/x86_64-apple-darwin/release/bifrost target/release/bifrost
+          bash scripts/ci/check-macos-release-core-payload.sh target/release/bifrost
+      - name: Build fixture-only image
+        shell: bash
+        env:
+          BIFROST_BUILD_PROXY_TEST_IO: "1"
+        run: |
+          cargo build --locked -p bifrost-cli --release --target x86_64-apple-darwin
+          cp target/x86_64-apple-darwin/release/bifrost target/proxy-test-io/bifrost
+      - name: Run no-proxy and markerless restarts plus isolated managed abort
+        shell: bash
+        env:
+          SKIP_BUILD: "true"
+        run: |
+          set -euo pipefail
+          export BIFROST_BIN="$PWD/target/release/bifrost"
+          export BIFROST_PROXY_TEST_BIN="$PWD/target/proxy-test-io/bifrost"
+          chmod +x "$BIFROST_BIN" "$BIFROST_PROXY_TEST_BIN"
+          shasum -a 256 "$BIFROST_BIN" "$BIFROST_PROXY_TEST_BIN"
+          ! LC_ALL=C grep -aFq 'BIFROST_PROXY_TEST_IO_CAPABILITY_V1' "$BIFROST_BIN" || exit 2
+          LC_ALL=C grep -aFq 'BIFROST_PROXY_TEST_IO_CAPABILITY_V1' "$BIFROST_PROXY_TEST_BIN"
+          /usr/sbin/scutil --proxy > "$RUNNER_TEMP/proxy-before"
+          if grep -Eq 'Enable[[:space:]]*:[[:space:]]*1' "$RUNNER_TEMP/proxy-before"; then exit 2; fi
+          exitcode=0
+          for suite in test_cli_proxy_environment_e2e test_stop_restart_shutdown_marker test_status_runtime_discovery_e2e; do
+            result=0
+            bash "e2e-tests/tests/$suite.sh" > "$RUNNER_TEMP/$suite.log" 2>&1 || result=$?
+            echo "$suite exit=$result"
+            if [ "$result" -ne 0 ]; then exitcode=1; fi
+            grep -E 'FAIL:|\[FAIL\]|orphan started|snapshot: old_pid|PASS:|\[PASS\]' "$RUNNER_TEMP/$suite.log" | cut -c1-180 || true
+            /usr/sbin/scutil --proxy > "$RUNNER_TEMP/proxy-after"
+            cmp -s "$RUNNER_TEMP/proxy-before" "$RUNNER_TEMP/proxy-after" || exit 2
+          done
+          python3 - <<'PY'
+          import json, pathlib, re
+          reports = pathlib.Path.home() / 'Library/Logs/DiagnosticReports'
+          for path in sorted(reports.glob('bifrost*.ips')):
+              payload = path.read_text(errors='replace')
+              try:
+                  obj = json.loads(payload.split('\n', 1)[1])
+              except (IndexError, json.JSONDecodeError):
+                  print('unparsed crash report')
+                  continue
+              print('crash type:', obj.get('exception',{}).get('type'),
+                    'fork diagnostics:', bool(re.search(r'fork\(\)|crashed on child side of fork|MUST_EXEC',payload,re.I)))
+              for t in obj.get('threads',[]):
+                  if not t.get('triggered'): continue
+                  for frame in t.get('frames',[])[:40]:
+                      symbol = frame.get('symbol','')
+                      if re.search(r'fork|dispatch|SCPreferences|CFNetwork|SystemConfiguration|thread|proxy|abort|restart|forked|objc',symbol,re.I):
+                          print('frame:',re.sub(r'[^a-zA-Z0-9_:.<>-]', '',symbol)[:200])
+          PY
+          if grep -q "performForkChildInitialize" "$HOME"/Library/Logs/DiagnosticReports/bifrost*.ips 2>/dev/null; then exit 3; fi
+          exit "$exitcode"
+
+      - name: Verify independent read-only SystemConfiguration inventory
+        env:
+          BIFROST_NATIVE_PROXY_CI: "1"
+        run: python3 -I scripts/ci/macos_proxy_benchmark.py inventory
