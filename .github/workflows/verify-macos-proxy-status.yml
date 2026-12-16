@@ -1,0 +1,137 @@
+name: "#577 read-only macOS status pairing"
+
+on:
+  push:
+    branches: [verify/macos-proxy-577-observe-arm64-4ce7384]
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  status:
+    name: "Status only | real hosted macOS | no writes or elevation"
+    if: github.repository == 'bifrost-proxy/bifrost'
+    runs-on: macos-26
+    timeout-minutes: 15
+    env:
+      BIFROST_NATIVE_PROXY_CI: "1"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 4ce7384ae982d6861eb2a75f4713c0896dc281d6
+          persist-credentials: false
+      - name: Pin source and inventory
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "4ce7384ae982d6861eb2a75f4713c0896dc281d6"
+          test "$(git rev-parse HEAD^{tree})" = "00dfa47fd6e8bead28973bc55ed8b3c8865635b4"
+          test "$(id -u)" != '0'
+          test "$(uname -m)" = arm64
+          python3 -I scripts/ci/macos_proxy_benchmark.py inventory > "$RUNNER_TEMP/eligible.json"
+          python3 -I - "$RUNNER_TEMP/eligible.json" <<'PY'
+          import json,sys
+          data=json.load(open(sys.argv[1]))
+          assert data["enabled_services"] in (1,4,12,24)
+          print("Legacy-eligible enabled count",data['enabled_services'],"total SC",data['sc_service_count'])
+          PY
+      - name: Verify matching desktop artifacts from trusted CI jobs
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const fs=require("node:fs"), path=require("node:path"), crypto=require("node:crypto")
+            const info=context.repo
+            const current=(await github.rest.repos.getBranch({...info, branch:"main"})).data
+            const pr=(await github.rest.pulls.get({...info,pull_number:577})).data
+            if (current.commit.sha!=="6c392481b229565188e930e217403974ba4e2b6d"||pr.head.sha!=="a6164407bb2df8eafe3a5aa878872997b1acea66"||!pr.draft||pr.state!=="open") throw Error("base or draft changed")
+            const diff=(await github.rest.repos.compareCommitsWithBasehead({...info,basehead:"4ce7384ae982d6861eb2a75f4713c0896dc281d6...a6164407bb2df8eafe3a5aa878872997b1acea66"})).data
+            if (diff.ahead_by!==1||diff.behind_by!==0||diff.files.map(f=>f.filename).sort().join(",")!=="e2e-tests/tests/test_im_gateway_live_model_switch.sh,e2e-tests/tests/test_upgrade_restart_e2e.sh") throw Error("unexpected product change")
+            core.info("This is a supplementary comparison against 4ce7384ae982d6861eb2a75f4713c0896dc281d6; current PR differs only in two shell tests, not a measurement of a new build.")
+            const builds=[
+              ["main", 47958269588, 16124959243, "6c392481b229565188e930e217403974ba4e2b6d", "sha256:774fc6eea85b71dcdd88a04f6c2634eb2ef2ce13105e3902ce5d19ed292bf407", "push"],
+              ["candidate", 49874228773, 17038994542, "4ce7384ae982d6861eb2a75f4713c0896dc281d6", "sha256:8eab62d5c29278b8020989ec321954e19052ab92be06950c0f5e507da648635e", "pull_request"],
+            ]
+            for (const [role,id,aid,sha,digest,event] of builds) {
+              const run=(await github.rest.actions.getWorkflowRun({...info,run_id:id})).data
+              const a=(await github.rest.actions.getArtifact({...info,artifact_id:aid})).data
+              if (run.path!==".github/workflows/ci.yml"||run.head_sha!==sha||run.event!==event||
+                  a.workflow_run.id!==id||a.workflow_run.head_sha!==sha||a.expired||
+                  a.workflow_run.repository_id!==1168971737||a.workflow_run.head_repository_id!==1168971737||
+                  a.name!=="bifrost-desktop-aarch64-apple-darwin"||a.digest!==digest) throw Error("unverified build")
+              const jobs=await github.paginate(github.rest.actions.listJobsForWorkflowRun,{...info,run_id:id,per_page:100})
+              if (!jobs.some(j=>j.name==="Bundle macOS (aarch64-apple-darwin)"&&j.conclusion==="success")) throw Error("bundle not verified")
+              const {data}=await github.rest.actions.downloadArtifact({...info,artifact_id:aid,archive_format:"zip"})
+              const buf=Buffer.from(data)
+              if ("sha256:"+crypto.createHash("sha256").update(buf).digest("hex")!==digest) throw Error("invalid ZIP digest")
+              fs.writeFileSync(path.join(process.env.RUNNER_TEMP,role+".zip"),buf,{flag:"wx",mode:0o600})
+              core.info([role,sha,id,aid,digest].join(" "))
+            }
+      - name: Extract verified same-architecture sidecars from read-only images
+        run: |
+          set -euo pipefail
+          umask 077
+          for role in main candidate; do
+            zip="$RUNNER_TEMP/$role.zip"
+            image="$RUNNER_TEMP/$role.dmg"
+            mount="$RUNNER_TEMP/$role-mounted"
+            expected="bifrost-desktop-aarch64-apple-darwin.dmg"
+            test "$(unzip -Z1 "$zip")" = "$expected"
+            unzip -p "$zip" "$expected" > "$image"
+            mkdir "$mount"
+            hdiutil attach -quiet -readonly -nobrowse -noautoopen -mountpoint "$mount" "$image"
+            trap 'hdiutil detach -quiet "$mount"' EXIT
+            app="$mount/Bifrost.app"
+            test -d "$app"
+            test ! -L "$app"
+            codesign --verify --deep --strict "$app"
+            bash scripts/validate-macos-desktop-architectures.sh "$app" aarch64-apple-darwin
+            sidecar="$app/Contents/Resources/resources/bin/bifrost"
+            test -f "$sidecar"
+            test ! -L "$sidecar"
+            test ! -u "$sidecar"
+            test ! -g "$sidecar"
+            test -x "$sidecar"
+            python3 -I -c 'import pathlib,sys; root=pathlib.Path(sys.argv[1]).resolve(); assert pathlib.Path(sys.argv[2]).resolve()==root/"Bifrost.app/Contents/Resources/resources/bin/bifrost"' "$mount" "$sidecar"
+            cp "$sidecar" "$RUNNER_TEMP/$role"
+            cmp "$sidecar" "$RUNNER_TEMP/$role"
+            hdiutil detach -quiet "$mount"
+            trap - EXIT
+          done
+      - name: Interleave thirty main and candidate pairs with exact independent readback
+        run: |
+          set -euo pipefail
+          count=$(python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["enabled_services"])' "$RUNNER_TEMP/eligible.json")
+          out="$RUNNER_TEMP/status.jsonl"
+          python3 -I scripts/ci/macos_proxy_benchmark.py status \
+            --main "$RUNNER_TEMP/main" --main-sha 6c392481b229565188e930e217403974ba4e2b6d \
+            --candidate "$RUNNER_TEMP/candidate" --candidate-sha 4ce7384ae982d6861eb2a75f4713c0896dc281d6 \
+            --services "$count" --rounds 30 --out "$out"
+          python3 -I - "$out" "$RUNNER_TEMP/eligible.json" <<'PY'
+          import json,sys,runpy
+          api=runpy.run_path("scripts/ci/macos_proxy_benchmark.py")
+          records=[json.loads(line) for line in open(sys.argv[1])]
+          inventory=json.load(open(sys.argv[2]))
+          assert len(records)==62 and records[-1]=={"complete":True}
+          h,*rows,_=records
+          api["validate_header"](h)
+          assert h["kind"]=="status" and h["rounds"]==30 and h["arch"]=="arm64"
+          assert h["services"]==inventory["enabled_services"] and h["ids_sha256"]==inventory["ids_sha256"]
+          assert h["sc_service_count"]==inventory["sc_service_count"]
+          assert h["main"]["sha"]=="6c392481b229565188e930e217403974ba4e2b6d" and h["candidate"]["sha"]=="4ce7384ae982d6861eb2a75f4713c0896dc281d6"
+          paths={}
+          for pair,row in zip(api["order"](30),rows):
+              api["validate_sample"](h,row,pair,paths)
+          print("verified all 60 read-only status observations on",h["macos"],h["arch"],h["services"],"eligible network services; no UI, mutation or process-count claim")
+          for role in ("main","candidate"):
+              measurements=[x["sample"] for x in rows if x["role"]==role]
+              assert len(measurements)==30
+              print("status-only",role,json.dumps({key:api["percentiles"]([m[key] for m in measurements]) for key in ("wall_us","cpu_us")}))
+          PY
+      - name: Keep only redacted evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: status-readonly-4ce7384
+          path: ${{ runner.temp }}/status.jsonl
+          if-no-files-found: warn
+          retention-days: 14
