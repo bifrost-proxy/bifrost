@@ -368,8 +368,8 @@ trigger 枚举：`power_notification` / `scheduler_gap`。
 |---|---|
 | 唤醒时无当前 set / 空服务 | 原 readiness 策略继续等待；不是删除，也不能用空值覆盖原始字段。 |
 | 切换网络位置，一个服务暂时消失 | 已确认且可恢复的服务先撤回；缺席 ID 仍存在于全局配置时保留其 pending 和活动 journal，返回未完成，不退役。 |
-| 明确的比较冲突，未进入 Commit | 不修改系统；还原本次新增的写入意图，保留先前 Apply 屏障。下一次比较才决定逐字段退出。 |
-| Commit / Apply / 解锁 / 收包结果不明 | `ProxyTransactionUnconfirmed`，无自动授权或命令重试标记。记录阶段与 generation；先独立读回，再按字段处理。授权取消沿用 `authorization_suppressed`。 |
+| 确认未启动、写前读取失败或明确的比较冲突，未进入 Commit | 不修改系统；还原本次新增的写入意图，保留先前 Apply 屏障。下一次比较才决定逐字段退出。 |
+| Commit / Apply / 解锁 / 等待结果不明 | `ProxyTransactionUnconfirmed`，无自动授权或命令重试标记。记录阶段与 generation；先独立读回，再按字段处理。授权取消沿用 `authorization_suppressed`。 |
 | 同一 generation 仍有待 Apply 字段 | 仅已具备完整锁条件的 Direct 路径处理。相同的落盘值不能充当激活成功；不因重启或切换为旧适配器而清空屏障。 |
 | 用户重启、升级或高负载 fail-open | 既有保留模式、监听器验证、PID + 启动身份、generation fence 优先。暂停不改用户配置意图，恢复不认领新服务或手工修改过的字段。 |
 

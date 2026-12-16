@@ -126,8 +126,8 @@ pub(super) trait Backend {
     fn supports_batch(&self) -> bool {
         false
     }
-    fn commit_batch(&mut self, _: &batch::Batch) -> Result<batch::Outcome> {
-        Err(BifrostError::Config("Unsupported proxy transaction".into()))
+    fn commit_batch(&mut self, _: &batch::Batch) -> batch::Outcome {
+        batch::Outcome::Rejected
     }
     fn read(&mut self, service: &str, field: Field) -> Result<Value>;
     fn write(&mut self, service: &str, operation: &Operation) -> Result<()>;
@@ -189,7 +189,8 @@ pub(super) fn capture_for_acquisition(
     }
     let captured = services
         .into_iter()
-        .filter(|service| service.enabled && !service.protected && !service.competing)
+        .filter(|service| service.enabled && !service.protected && !service.competing
+            && !service.settings.as_ref().is_some_and(inventory::Settings::authenticated))
         .map(|service| {
             let mut fields = Vec::new();
             for field in [Field::Http, Field::Https, Field::Bypass] {
@@ -593,6 +594,7 @@ fn sequential(
                 for _ in 0..5 {
                     let current = inventory::live(backend, observed, field)?;
                     let entry = &mut state.macos_services[service_index].fields[field_index];
+                    let prior = entry.clone();
                     let retry_apply = entry.pending.as_ref().is_some_and(|pending| {
                         pending.needs_apply
                             && pending
@@ -660,7 +662,16 @@ fn sequential(
                     // do not assume no effect. Recovery reconciles the intent.
                     // Recheck after fsync, narrowing the race with System
                     // Settings/corporate agents (networksetup has no CAS API).
-                    let before_write = inventory::live(backend, observed, field)?;
+                    let before_write = match inventory::live(backend, observed, field) {
+                        Ok(value) => value,
+                        Err(error) => {
+                            // Nothing was dispatched. Do not claim an equal external
+                            // write on recovery or discard an older activation barrier.
+                            state.macos_services[service_index].fields[field_index] = prior;
+                            persist(state)?;
+                            return Err(error);
+                        }
+                    };
                     let entry = &mut state.macos_services[service_index].fields[field_index];
                     if !entry
                         .pending

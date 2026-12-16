@@ -145,7 +145,7 @@ impl Session {
                         https: inspect_protocol(Field::Https, |key| proxy_property(values, key))?,
                         bypass: exceptions(values)?,
                     };
-                    entry.protected = !active || inactive || settings.authenticated();
+                    entry.protected = !active || inactive;
                     entry.competing = external_proxy(values)?;
                     entry.settings = Some(settings);
                 }

@@ -20,6 +20,14 @@ impl Settings {
         }
     }
 
+    pub fn protects(&self, field: Field) -> bool {
+        match field {
+            Field::Http => self.http.authenticated,
+            Field::Https => self.https.authenticated,
+            Field::Bypass => self.authenticated(),
+        }
+    }
+
     pub fn authenticated(&self) -> bool {
         self.http.authenticated || self.https.authenticated
     }
@@ -121,11 +129,7 @@ impl Inventory {
                 || service.name.is_empty()
                 || service.name.contains('\0')
                 || service.name.len() > 4096
-                || (!service.protected
-                    && service
-                        .settings
-                        .as_ref()
-                        .is_none_or(Settings::authenticated))
+                || (!service.protected && service.settings.is_none())
             {
                 return Err(invalid());
             }
@@ -176,12 +180,25 @@ impl Inventory {
                 owned.name
             )));
         };
+        let auth = service.settings.as_ref().filter(|cfg| cfg.authenticated());
         if service.protected
-            || (service.competing && matches!(intent, Intent::Apply | Intent::Resume))
+            || ((service.competing || auth.is_some())
+                && matches!(intent, Intent::Apply | Intent::Resume))
         {
             return Err(BifrostError::Config(
                 "Protected proxy service changed; retaining original journal".into(),
             ));
+        }
+        // An external authentication change owns that protocol and the shared
+        // bypass. Still restore an untouched sibling, never a dead loopback.
+        if let Some(settings) = auth {
+            for field in &mut owned.fields {
+                if settings.protects(field.field) {
+                    field.relinquished = true;
+                    field.pending = None;
+                    result.ownership_changed = true;
+                }
+            }
         }
         owned.name.clone_from(&service.name);
         owned.service_id.clone_from(&service.id);
@@ -209,6 +226,14 @@ pub(super) fn live(
                 && !s.protected
                 && s.enabled == expected.enabled
                 && s.competing == expected.competing
+                && s.settings
+                    .as_ref()
+                    .zip(expected.settings.as_ref())
+                    .is_some_and(|(now, before)| {
+                        !now.protects(field)
+                            && now.http.authenticated == before.http.authenticated
+                            && now.https.authenticated == before.https.authenticated
+                    })
         })
         .ok_or_else(invalid)?;
     observed.read(backend, field)

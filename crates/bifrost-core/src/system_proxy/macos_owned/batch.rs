@@ -1,11 +1,12 @@
 //! Shared transaction plan, write-ahead journal and compare-under-lock protocol.
-//! The child never reads a caller-supplied path or decides which fields we own.
+//! The worker never reads a caller-supplied path or decides which fields we own.
 use super::inventory::{valid_id, Settings};
 use super::*;
 use std::collections::HashSet;
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Clone, Debug)]
+// Native dispatch is compiled out of the dedicated command fixture.
+#[cfg_attr(all(bifrost_proxy_test_io, not(test)), allow(dead_code))]
 pub(in crate::system_proxy) struct Patch {
     pub id: String,
     pub enabled: bool,
@@ -14,15 +15,15 @@ pub(in crate::system_proxy) struct Patch {
     pub desired: Settings,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Clone, Debug)]
 pub(in crate::system_proxy) struct Batch {
     pub generation: String,
     pub patches: Vec<Patch>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+// Native dispatch is compiled out of the dedicated command fixture.
+#[cfg_attr(all(bifrost_proxy_test_io, not(test)), allow(dead_code))]
 pub(in crate::system_proxy) enum Outcome {
     Confirmed,
     /// No Commit or Apply was attempted, including failed preconditions.
@@ -37,6 +38,7 @@ pub(in crate::system_proxy) trait Transaction {
     fn lock(&mut self) -> Result<()>;
     fn inventory(&mut self) -> Result<Inventory>;
     fn stage(&mut self, patch: &Patch) -> Result<()>;
+    fn check_deadline(&self) -> Result<()>;
     fn commit(&mut self) -> Result<()>;
     fn apply(&mut self) -> Result<()>;
     fn synchronize(&mut self);
@@ -56,11 +58,10 @@ fn invalid() -> BifrostError {
 
 fn valid_settings(settings: &Settings) -> bool {
     let valid_text = |s: &str| s.len() <= 4096 && !s.contains('\0');
-    !settings.authenticated()
-        && [&settings.http, &settings.https]
-            .iter()
-            .all(|p| valid_text(&p.host) && (!p.enabled || (!p.host.is_empty() && p.port != 0)))
-        && settings.bypass.len() <= 4096
+    [&settings.http, &settings.https].iter().all(|p| {
+        valid_text(&p.host)
+            && (p.authenticated || !p.enabled || (!p.host.is_empty() && p.port != 0))
+    }) && settings.bypass.len() <= 4096
         && settings.bypass.iter().all(|entry| valid_text(entry))
 }
 
@@ -76,6 +77,12 @@ impl Batch {
                     || !ids.insert(&patch.id)
                     || !valid_settings(&patch.expected)
                     || !valid_settings(&patch.desired)
+                    || [Field::Http, Field::Https, Field::Bypass]
+                        .into_iter()
+                        .any(|field| {
+                            (patch.expected.protects(field) || patch.desired.protects(field))
+                                && patch.expected.value(field) != patch.desired.value(field)
+                        })
             })
         {
             return Err(invalid());
@@ -121,6 +128,7 @@ impl Batch {
                     changed = true;
                 }
             }
+            api.check_deadline()?;
             boundary = Outcome::Uncertain;
             if changed {
                 api.commit()?;
@@ -239,9 +247,9 @@ pub(super) fn transition(
     if !batch.patches.is_empty() {
         batch.validate()?;
         // All fields, including shared bypass, become durable in one fsync
-        // boundary. No child may start until the entire write-ahead succeeds.
+        // boundary. No worker may start until the entire write-ahead succeeds.
         persist(&next)?;
-        match backend.commit_batch(&batch).unwrap_or(Outcome::Uncertain) {
+        match backend.commit_batch(&batch) {
             Outcome::Rejected => {
                 // A concurrent actor may now have written exactly our desired
                 // value. New intents never took effect; do not claim it later.

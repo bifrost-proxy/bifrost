@@ -100,6 +100,8 @@ def check_snapshot(binary: Path, expected: dict, journal: dict | None = None) ->
         now = item["settings"]
         for field in ("http", "https"):
             observed = dict(now[field])
+            if observed["authenticated"] is not False:
+                raise AssertionError("native runner has proxy authentication; refusing mutation")
             observed["server"] = observed.pop("host")
             if observed != expected[name][field]:
                 raise AssertionError("SC endpoint differs from independent readback")

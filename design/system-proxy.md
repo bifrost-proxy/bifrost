@@ -121,23 +121,25 @@ pub enum ProxyOwnership { OwnedByBifrost, OwnedByOther, Disabled }
 
 ### macOS 批量读取与有限写入（[#574](https://github.com/bifrost-proxy/bifrost/issues/574)）
 
-先降低只读查询成本，再压缩可证明安全的写事务。两者不用跨操作缓存。每次捕获、验证或生成计划都新建一个限时的同程序只读子进程，在一个 SCPreferences 会话内通过
+先降低只读查询成本，再压缩可证明安全的写事务。两者不用跨操作缓存。每次捕获、验证或生成计划都在本进程新建一个限时只读工作线程，在一个 SCPreferences 会话内通过
 [SCNetworkSetCopyCurrent / CopyServices](https://developer.apple.com/documentation/systemconfiguration/scnetworksetcopycurrent(_:))、
 [SCNetworkService / SCNetworkProtocol](https://developer.apple.com/documentation/systemconfiguration/scnetworkconfiguration)
-取得当前网络位置的服务、启用状态、服务顺序和 Proxies。对照原始字典，拒绝链接、重复或不完整身份和不安全的认证字段。私有模式在常规 CLI/Desktop 初始化前分流，单元及 fixture 二进制拒绝原生调用。
+取得当前网络位置的服务、启用状态、服务顺序和 Proxies。对照原始字典，拒绝链接、重复或不完整身份和不安全的认证字段。仅供独立核验的私有只读模式在常规 CLI/Desktop 初始化前分流，单元及 fixture 二进制拒绝原生调用。
 
 - **身份与边界**：journal 仍兼容 schema 3，`macos_services[].service_id` 可缺省；新记录以稳定 ID 为准，名字仅用于显示和旧记录首次匹配。只读检查绝不迁移。重命名不重新拍基线；同名但不同 ID 不复用旧归属。仅当非空且完整的系统服务集合也不含该 ID 时才确认删除；离开当前网络位置不算删除。历史无 ID 的退役记录不能给有 ID 的新服务提供恢复基线。
-- **外部代理**：无人值守获取先检查完整快照，不能因过滤已认证服务而误认无代理。已启用 PAC、WPAD、SOCKS 时不新接管；已有归属仍可撤回未被改动的 HTTP(S) 和 bypass，保留其他字典项。任何协议的认证提示（包括空用户名）、不活动或缺少 Proxies 的服务不写。仅比较并变更自有字段；未知键和 `__INACTIVE__` 不重建、不规范化。
-- **两把锁**：仍由原 manager 在 `.system_proxy.lock` 内检查 generation、用户意图及授权抑制。符合条件的同程序子进程继承同一 flock 打开描述，并验证设备号、inode、父 PID/启动时间和绝对截止时间；请求经匿名文件而非命令行传输。子进程再取得非阻塞 SCPreferences 锁。无常驻组件、无 setuid、无可指定的写入文件路径，不修改已有 lifecycle helper / LaunchDaemon 安装、升级与清理流程。
+- **外部代理**：无人值守获取先检查完整快照，不能因过滤已认证服务而误认无代理。已启用 PAC、WPAD、SOCKS 时不新接管；已有归属仍可撤回未被改动的 HTTP(S) 和 bypass，保留其他字典项。有认证提示（包括空用户名）的服务不新接管；接管后才出现认证时，保留该协议及共享 bypass，只恢复仍有归属的另一个协议。不活动或缺少 Proxies 的服务不写。仅比较并变更自有字段；未知键和 `__INACTIVE__` 不重建、不规范化。
+- **两把锁**：仍由原 manager 在 `.system_proxy.lock` 内检查 generation、用户意图及授权抑制。符合条件的 Direct 工作线程持有同一 flock 打开描述的副本，再取得非阻塞 SCPreferences 锁。快照和事务不会按路径重新执行当前程序；写入没有可从命令行调用的新入口。无常驻组件、无 setuid、无可指定的写入文件路径，不修改已有 lifecycle helper / LaunchDaemon 安装、升级与清理流程。
 
 | 路径 | 本次处理 | 为什么 |
 |---|---|---|
-| 已是 root 的 Direct，持有当前操作锁 | 一次批量 CAS；一次 Commit（仅有变更时）、一次 Apply、同步后逐服务读回 | 能直接传递同一锁描述、核对父进程且不提权 |
+| 已是 root 的 Direct，持有当前操作锁 | 一次批量 CAS；一次 Commit（仅有变更时）、一次 Apply、同步后逐服务读回 | 同一进程、同一锁描述，无需提权 |
 | 非 root Direct | 读快照 + 原命令逐字段写入和重读 | 不自动提权，也不假定有全局偏好写权限 |
 | Sudo / GUI | 保留既有 `sudo -n` / `osascript` 授权；写前选原适配器 | 包装层不能证明锁继承和父进程退出语义；不通过该授权执行有特权的应用副本 |
 | 单元 / 专用 fixture | 内存或显式 fake 命令 | 禁止回落到真实系统 I/O |
 
-**写入与恢复**：整个候选向量在一次原子文件替换中持久化，再启动写入。每个字段仍保留 `before / last_written / pending / relinquished`；禁用、启用和 bypass 都可以携带 `needs_apply`。持 SC 锁先校验整个写集合，再只改当前原字典中的 HTTP(S) Enable/Proxy/Port 和 ExceptionsList。不再把认证密码、PAC 或 SOCKS 内容带入请求。已知未触及 Commit/Apply 的拒绝恢复原 journal；若另一个程序碰巧写入同一目标，下一次协调不能据此认领。进入 [Commit](https://developer.apple.com/documentation/systemconfiguration/scpreferencescommitchanges(_:)) 后的错误、子进程超时、断联、读回不符均保留 pending，不自动重发，不从错误文本升级授权。后续独立的 generation-fenced 协调重新取值；已落盘且命中当前意图时只执行 [Apply](https://developer.apple.com/documentation/systemconfiguration/scpreferencesapplychanges(_:)) 和验证，外部改动只放弃对应字段。无法证明安全时保留证据，不以命令回退掩盖未确认的 Apply。
+**写入与恢复**：整个候选向量在一次原子文件替换中持久化，再启动写入。每个字段仍保留 `before / last_written / pending / relinquished`；禁用、启用和 bypass 都可以携带 `needs_apply`。持 SC 锁先校验整个写集合，再只改当前原字典中的 HTTP(S) Enable/Proxy/Port 和 ExceptionsList。不再把认证密码、PAC 或 SOCKS 内容带入请求。已知未触及 Commit/Apply 的拒绝恢复原 journal；若另一个程序碰巧写入同一目标，下一次协调不能据此认领。进入 [Commit](https://developer.apple.com/documentation/systemconfiguration/scpreferencescommitchanges(_:)) 后的错误、工作线程超时、结果丢失、读回不符均保留 pending，不自动重发，不从错误文本升级授权。后续独立的 generation-fenced 协调重新取值；已落盘且命中当前意图时只执行 [Apply](https://developer.apple.com/documentation/systemconfiguration/scpreferencesapplychanges(_:)) 和验证，外部改动只放弃对应字段。无法证明安全时保留证据，不以命令回退掩盖未确认的 Apply。
+
+**超时与执行边界**：只读上限四个、写入上限一个在途工作线程。饱和、无法取得同一锁副本或创建线程失败视为未开始，撤回新意图。工作线程在持锁校验和 Commit/Apply 前检查来源进程身份及 8 秒单调截止时间，调用方最多等待结果 10 秒。已经进入系统框架的阻塞调用无法安全抢占；超时不表示取消，工作线程保留锁直到真正退出，迟到的结果无权改写 journal。进程退出时线程一并消失。若系统框架永久阻塞，进程内后续写入会被拒绝，不能另开一次写入绕过。
 
 **性能与真实证据**：见[配对采集协议](../scripts/ci/macos_proxy_benchmark.md)和[隔离验收](../human_tests/system-proxy-reconcile-stability.md)。1、4、12、24 服务分别按授权路径、动作、构建交替采集至少 30 对。12 服务目标为剔除人工等待后的真实桌面 P50 ≤ 1 s / P95 ≤ 2 s。保留 P99、CPU、子进程计数、完整等待、API 至读回和真实渲染耗时；30 次的 P99 只是接近最大观察值。Linux 模拟、交叉编译、状态命令和贡献者历史数据都不是本分支的原生性能实测。受限回退不承诺批量写入延迟。
 

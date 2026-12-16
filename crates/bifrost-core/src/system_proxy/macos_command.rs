@@ -73,7 +73,6 @@ impl Drop for BoundedChild {
 pub(super) fn run_bounded(program: &str, args: &[&str], timeout: Duration) -> Result<Output> {
     #[cfg(test)]
     if args.first() == Some(&super::macos_preferences::HELPER_ARGUMENT)
-        || args.first() == Some(&super::macos_preferences::SNAPSHOT_ARGUMENT)
         || matches!(
             program,
             "/usr/sbin/networksetup" | "/usr/sbin/scutil" | "/usr/bin/osascript" | "/usr/bin/sudo"
@@ -120,9 +119,6 @@ pub(super) fn run_bounded(program: &str, args: &[&str], timeout: Duration) -> Re
     stderr.seek(SeekFrom::Start(0))?;
     let mut out = Vec::new();
     let mut err = Vec::new();
-    if args.first() == Some(&super::macos_preferences::SNAPSHOT_ARGUMENT) {
-        return read_snapshot_output(status, stdout);
-    }
     stdout.take(OUTPUT_LIMIT).read_to_end(&mut out)?;
     stderr.take(OUTPUT_LIMIT).read_to_end(&mut err)?;
     let output = Output {
@@ -132,72 +128,6 @@ pub(super) fn run_bounded(program: &str, args: &[&str], timeout: Duration) -> Re
     };
     validate_output(&output)?;
     Ok(output)
-}
-
-#[cfg(all(target_os = "macos", not(any(test, bifrost_proxy_test_io))))]
-pub(super) fn run_transaction(payload: std::fs::File) -> Result<Vec<u8>> {
-    use std::os::fd::AsRawFd;
-    use std::os::unix::process::CommandExt;
-    let mut stdout = tempfile::tempfile()?;
-    let mut command = Command::new(std::env::current_exe()?);
-    let fd = payload.as_raw_fd();
-    if fd <= 2 {
-        return Err(BifrostError::Config(
-            "Invalid proxy payload descriptor".into(),
-        ));
-    }
-    command
-        .arg(super::macos_preferences::BATCH_ARGUMENT)
-        .arg(fd.to_string())
-        .stdin(Stdio::from(super::macos_operation_lock::clone_current()?))
-        .stdout(stdout.try_clone()?)
-        .stderr(Stdio::null())
-        .process_group(0);
-    // SAFETY: the parent keeps payload alive until spawn returns. fcntl is
-    // async-signal-safe; clear CLOEXEC in this child only. Do not overwrite
-    // another descriptor (notably the exec-error pipe) or run a shell.
-    unsafe {
-        command.pre_exec(move || {
-            if libc::fcntl(fd, libc::F_SETFD, 0) == -1 {
-                return Err(std::io::Error::last_os_error());
-            }
-            Ok(())
-        });
-    }
-    let child = BoundedChild::new(command.spawn()?);
-    let status = wait_child(
-        child,
-        "Direct proxy transaction",
-        COMMAND_TIMEOUT,
-        BoundedChild::try_wait,
-    )?;
-    stdout.rewind()?;
-    let mut bytes = Vec::new();
-    stdout.take(257).read_to_end(&mut bytes)?;
-    if !status.success() || bytes.len() > 256 {
-        return Err(BifrostError::Config(
-            "Invalid proxy transaction response".into(),
-        ));
-    }
-    Ok(bytes)
-}
-
-fn read_snapshot_output(status: ExitStatus, stdout: impl Read) -> Result<Output> {
-    // Never search structured data (service names, bypass lists) for textual
-    // error strings or print the response to logs on malformed input.
-    const LIMIT: u64 = 1024 * 1024;
-    let mut bytes = Vec::new();
-    stdout.take(LIMIT + 1).read_to_end(&mut bytes)?;
-    if !status.success() || bytes.len() > LIMIT as usize {
-        return Err(BifrostError::Config(
-            "Failed to read SystemConfiguration snapshot".into(),
-        ));
-    }
-    Ok(Output {
-        status,
-        stdout: bytes,
-        stderr: Vec::new(),
-    })
 }
 
 fn wait_child(
@@ -571,26 +501,6 @@ pub(super) fn parse_scutil_proxy(text: &str) -> Option<super::ProxyBackup> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[cfg(unix)]
-    #[test]
-    fn snapshot_responses_are_bounded_and_not_parsed_as_shell_messages() {
-        use std::os::unix::process::ExitStatusExt;
-        let valid = b"administrator ** Error: RequiresAdmin:";
-        assert_eq!(
-            read_snapshot_output(ExitStatus::from_raw(0), valid.as_slice())
-                .unwrap()
-                .stdout,
-            valid
-        );
-        assert!(read_snapshot_output(ExitStatus::from_raw(256), valid.as_slice()).is_err());
-        assert!(read_snapshot_output(ExitStatus::from_raw(0), std::io::repeat(1)).is_err());
-        assert!(run_bounded(
-            "test",
-            &[super::super::macos_preferences::SNAPSHOT_ARGUMENT],
-            COMMAND_TIMEOUT
-        )
-        .is_err());
-    }
     #[test]
     fn disabled_services_remain_visible_for_cleanup() {
         assert_eq!(

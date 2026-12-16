@@ -667,11 +667,12 @@ fn name_only_backend_preserves_unattended_guard_and_rejects_injected_batches() {
     let mut fake = Fake::fixture();
     assert!(capture_for_acquisition(&mut fake, true).unwrap().is_none());
     assert!(!fake.supports_batch());
-    assert!(fake
-        .commit_batch(&batch::Batch {
+    assert_eq!(
+        fake.commit_batch(&batch::Batch {
             generation: "hidden".into(),
             patches: vec![]
-        })
-        .is_err());
+        }),
+        batch::Outcome::Rejected
+    );
     assert!(fake.writes.is_empty());
 }

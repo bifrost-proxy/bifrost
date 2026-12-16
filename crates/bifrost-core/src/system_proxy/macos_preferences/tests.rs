@@ -364,13 +364,6 @@ fn unrelated_non_utf8_arguments_are_untouched_and_helper_payload_is_rejected() {
 
 #[test]
 fn structured_observations_are_strict_and_do_not_carry_credentials() {
-    let input = br#"{"services":[{"id":"X","name":"administrator ** Error: networksetup","enabled":true,"protected":true,"competing":false,"settings":null}],"all_ids":["X"]}"#;
-    assert_eq!(decode_inventory(input).unwrap().services.len(), 1);
-    assert!(decode_inventory(&input[..input.len() - 1]).is_err());
-    assert!(decode_inventory(br#"{"services":[],"all_ids":[]}"#)
-        .unwrap_err()
-        .to_string()
-        .contains("No enabled"));
     for args in [
         vec![SNAPSHOT_ARGUMENT.into()],
         vec![SNAPSHOT_ARGUMENT.into(), "bad".into()],
@@ -397,10 +390,6 @@ fn structured_observations_are_strict_and_do_not_carry_credentials() {
 }
 
 #[test]
-fn privileged_transaction_cannot_be_dispatched_by_fixtures() {
-    assert!(dispatch([BATCH_ARGUMENT.into(), "5".into()])
-        .unwrap()
-        .unwrap_err()
-        .to_string()
-        .contains("forbidden"));
+fn batch_transactions_have_no_privileged_command_line_entry_point() {
+    assert!(dispatch(["__bifrost_proxy_transaction".into(), "5".into()]).is_none());
 }

@@ -1,10 +1,9 @@
 //! A narrowly scoped SystemConfiguration compare-and-restore transaction.
-//! Native calls run only in a bounded, one-shot child of the existing binary.
+//! The legacy dormant-only helper is separate from in-process snapshot and batch work.
 use super::macos_owned::{Field, Protocol};
 use crate::{BifrostError, Result};
 use serde::{Deserialize, Serialize};
 
-pub(super) const BATCH_ARGUMENT: &str = "__bifrost_proxy_transaction";
 pub(super) const SNAPSHOT_ARGUMENT: &str = "__bifrost_proxy_snapshot";
 pub(super) const HELPER_ARGUMENT: &str = "__bifrost_restore_dormant_proxy";
 
@@ -228,35 +227,15 @@ pub(super) fn restore(api: &mut impl Preferences, request: &Request) -> Result<O
 }
 
 #[cfg(all(target_os = "macos", not(any(test, bifrost_proxy_test_io))))]
-pub(super) fn read_inventory() -> Result<super::macos_owned::Inventory> {
-    let executable = std::env::current_exe()?;
-    let output = super::macos_command::run_bounded(
-        executable
-            .to_str()
-            .ok_or_else(|| BifrostError::Config("Invalid application path".into()))?,
-        &[SNAPSHOT_ARGUMENT],
-        std::time::Duration::from_secs(10),
-    )?;
-    decode_inventory(&output.stdout)
-}
+pub(super) use transaction::{commit_batch, read_inventory};
 
-#[cfg(any(test, not(bifrost_proxy_test_io)))]
-fn decode_inventory(bytes: &[u8]) -> Result<super::macos_owned::Inventory> {
-    let inventory: super::macos_owned::Inventory = serde_json::from_slice(bytes).map_err(|_| {
-        BifrostError::Config("Invalid SystemConfiguration snapshot response".into())
-    })?;
-    inventory.validate_native()?;
-    Ok(inventory)
-}
+#[cfg(any(test, all(target_os = "macos", not(bifrost_proxy_test_io))))]
+mod transaction;
 
 fn snapshot_response() -> Result<String> {
     #[cfg(all(target_os = "macos", not(any(test, bifrost_proxy_test_io))))]
     {
-        let mut session = native::Session::new(
-            monotonic_millis()?.saturating_add(8000),
-            originating_process()?,
-        )?;
-        Ok(serde_json::to_string(&session.inventory()?)?)
+        Ok(serde_json::to_string(&read_inventory()?)?)
     }
     #[cfg(any(not(target_os = "macos"), test, bifrost_proxy_test_io))]
     Err(BifrostError::Config(
@@ -271,9 +250,6 @@ pub(super) fn dispatch(
 ) -> Option<Result<String>> {
     let mut args = args.into_iter();
     let mode = args.next()?;
-    if mode == BATCH_ARGUMENT {
-        return Some(dispatch_batch(args));
-    }
     if mode == SNAPSHOT_ARGUMENT {
         return Some(if args.next().is_some() {
             Err(BifrostError::Config(
@@ -336,18 +312,12 @@ fn verify_process_identity(expected: &ProcessIdentity, actual: &ProcessIdentity)
 #[cfg(all(target_os = "macos", not(any(test, bifrost_proxy_test_io))))]
 fn execute_native(request: &Request) -> Result<Outcome> {
     let _ownership_lock = native::inherited_lock(&request.lock)?;
-    let deadline = watch_parent(&request.owner, request.deadline_millis)?;
-    restore(
-        &mut native::Session::new(deadline, request.owner.clone())?,
-        request,
-    )
-}
-
-#[cfg(all(target_os = "macos", not(any(test, bifrost_proxy_test_io))))]
-fn watch_parent(owner: &ProcessIdentity, deadline_millis: u64) -> Result<u64> {
-    let deadline = bounded_deadline(monotonic_millis()?, deadline_millis)?;
-    native::check_owner(owner)?;
-    let owner = owner.clone();
+    let now = monotonic_millis()?;
+    let deadline = bounded_deadline(now, request.deadline_millis)?;
+    native::check_owner(&request.owner)?;
+    // An unelevated parent cannot kill a root child reliably. Independently
+    // enforce the deadline and detect a dead/replaced originating process.
+    let owner = request.owner.clone();
     std::thread::Builder::new()
         .name("proxy-restore-deadline".into())
         .spawn(move || loop {
@@ -359,23 +329,11 @@ fn watch_parent(owner: &ProcessIdentity, deadline_millis: u64) -> Result<u64> {
             }
             std::thread::sleep(std::time::Duration::from_millis(25));
         })?;
-    Ok(deadline)
+    restore(
+        &mut native::Session::new(deadline, request.owner.clone())?,
+        request,
+    )
 }
-
-#[cfg(any(not(target_os = "macos"), test, bifrost_proxy_test_io))]
-fn dispatch_batch(_: impl Iterator<Item = std::ffi::OsString>) -> Result<String> {
-    Err(BifrostError::Config(
-        "Native proxy transaction forbidden in test/fixture builds".into(),
-    ))
-}
-
-#[cfg(all(target_os = "macos", not(any(test, bifrost_proxy_test_io))))]
-mod transaction;
-
-#[cfg(all(target_os = "macos", not(any(test, bifrost_proxy_test_io))))]
-pub(super) use transaction::commit_batch;
-#[cfg(all(target_os = "macos", not(any(test, bifrost_proxy_test_io))))]
-use transaction::dispatch_batch;
 
 pub(super) fn monotonic_millis() -> Result<u64> {
     #[cfg(unix)]

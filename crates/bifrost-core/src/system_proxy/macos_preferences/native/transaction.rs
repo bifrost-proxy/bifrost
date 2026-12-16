@@ -90,6 +90,9 @@ impl Transaction for Session {
     fn unlock(&mut self) -> Result<()> {
         Preferences::unlock(self)
     }
+    fn check_deadline(&self) -> Result<()> {
+        Session::check_deadline(self)
+    }
     fn commit(&mut self) -> Result<()> {
         Preferences::commit(self)
     }

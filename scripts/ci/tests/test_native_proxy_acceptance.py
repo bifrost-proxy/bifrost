@@ -54,6 +54,12 @@ class NativeReadbackTests(unittest.TestCase):
                 self.assertTrue(run.call_args.kwargs["check"])
                 self.assertEqual(run.call_args.kwargs["timeout"], 10)
         verify([entry], journal)
+        expected["Wi-Fi"]["http"]["authenticated"] = True
+        settings["http"]["authenticated"] = True
+        with self.assertRaisesRegex(AssertionError, "authentication"):
+            verify([entry])
+        expected["Wi-Fi"]["http"]["authenticated"] = False
+        settings["http"]["authenticated"] = False
         for variant in ([], [entry, entry], [{**entry, "name": "wrong"}], [{**entry, "competing": True}],
                         [{**entry, "protected": True}], [{**entry, "settings": {**settings, "bypass": []}}],
                         [{**entry, "settings": {**settings, "https": {**settings["https"], "enabled": True}}}]):

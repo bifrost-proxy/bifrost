@@ -3,7 +3,7 @@ use super::*;
 
 #[derive(Default)]
 struct Counters {
-    children: usize,
+    dispatches: usize,
     staged: usize,
     commits: usize,
     applies: usize,
@@ -70,27 +70,28 @@ impl Backend for Adapter {
     fn inventory(&mut self) -> Result<Inventory> {
         Adapter::inventory(self)
     }
-    fn commit_batch(&mut self, batch: &Batch) -> Result<Outcome> {
-        self.calls.children += 1;
-        // Same round trip as the bounded, one-shot transport.
-        let bytes = serde_json::to_vec(batch).unwrap();
-        let batch: Batch = serde_json::from_slice(&bytes).unwrap();
+    fn commit_batch(&mut self, batch: &Batch) -> Outcome {
+        self.calls.dispatches += 1;
         let first = &mut self.disk.services[0];
         match self.fail {
+            "not_started" => {
+                first.settings = Some(batch.patches[0].desired.clone());
+                return Outcome::Rejected;
+            }
             "claim" => first.settings = Some(batch.patches[0].desired.clone()),
             "auth" => first.protected = true,
             "disabled" => first.enabled = false,
             "pac" => first.competing = true,
             "other_id" => first.id = Some("replacement".into()),
             "rename" => first.name = "USB renamed".into(),
-            "timeout" => return Err(injected()),
+            "timeout" => return Outcome::Uncertain,
             _ => {}
         }
         let status = batch.execute(self);
         if self.fail == "lost" {
-            return Err(injected());
+            return Outcome::Uncertain;
         }
-        Ok(status)
+        status
     }
 }
 
@@ -131,6 +132,12 @@ impl Transaction for Adapter {
         Ok(())
     }
 
+    fn check_deadline(&self) -> Result<()> {
+        if self.fail == "deadline" {
+            return Err(injected());
+        }
+        Ok(())
+    }
     fn commit(&mut self) -> Result<()> {
         self.calls.commits += 1;
         if self.fail == "before" {
@@ -206,9 +213,9 @@ fn one_transaction_per_intent_including_repeated_pressure_cycles() {
                 assert_eq!(pending(&state), 0);
                 assert!(!api.cycle(&mut state, intent).unwrap().changed);
             }
-            assert_eq!(api.calls.children, (round + 1) * 4);
-            assert_eq!(api.calls.commits, api.calls.children);
-            assert_eq!(api.calls.applies, api.calls.children);
+            assert_eq!(api.calls.dispatches, (round + 1) * 4);
+            assert_eq!(api.calls.commits, api.calls.dispatches);
+            assert_eq!(api.calls.applies, api.calls.dispatches);
             assert_eq!(api.calls.locks, api.calls.unlocks);
             assert_eq!(api.calls.staged, api.calls.commits * count);
             for (now, before) in api.disk.services.iter().zip(&original.services) {
@@ -221,7 +228,16 @@ fn one_transaction_per_intent_including_repeated_pressure_cycles() {
 #[test]
 fn failures_before_commit_do_not_leave_new_authority_or_partial_effects() {
     for failure in [
-        "lock", "stage", "read", "auth", "disabled", "other_id", "pac", "claim",
+        "lock",
+        "stage",
+        "read",
+        "auth",
+        "disabled",
+        "other_id",
+        "pac",
+        "claim",
+        "deadline",
+        "not_started",
     ] {
         let mut api = Adapter::new(4);
         let mut state = journal(&mut api);
@@ -234,13 +250,16 @@ fn failures_before_commit_do_not_leave_new_authority_or_partial_effects() {
         assert!(result.is_err());
         assert_eq!(api.calls.commits, 0);
         assert_eq!(api.calls.applies, 0);
-        assert_eq!(api.calls.unlocks, usize::from(failure != "lock"));
+        assert_eq!(
+            api.calls.unlocks,
+            usize::from(!matches!(failure, "lock" | "not_started"))
+        );
         assert_eq!(pending(&durable), 0);
         assert_eq!(
             api.disk.services[1].settings,
             fixture(4).inventory.services[1].settings
         );
-        if failure == "claim" {
+        if matches!(failure, "claim" | "not_started") {
             api.fail = "";
             let result = api.cycle(&mut durable, Intent::Restore).unwrap();
             assert!(result.ownership_changed);
@@ -269,12 +288,12 @@ fn ambiguous_commit_apply_transport_or_readback_cannot_trigger_elevation_or_reco
         for token in ["RequiresAdmin", "UserCancelled", "private"] {
             assert!(!message.contains(token));
         }
-        assert_eq!(api.calls.children, 1);
+        assert_eq!(api.calls.dispatches, 1);
         assert_eq!(pending(&state), 12);
         api.fail = "";
         api.direct = false;
         assert!(api.cycle(&mut state, Intent::Apply).is_err());
-        assert_eq!(api.calls.children, 1);
+        assert_eq!(api.calls.dispatches, 1);
         assert_eq!(pending(&state), 12);
         api.direct = true;
         let mut recovered = reload(&state);
@@ -354,7 +373,7 @@ fn no_dispatch_on_persistence_failure_cancel_or_empty_wake_snapshot() {
         Ok(())
     });
     assert!(failure.is_err());
-    assert_eq!(api.calls.children, 0);
+    assert_eq!(api.calls.dispatches, 0);
     api.fail = "wake";
     let error = api.cycle(&mut state, Intent::Apply).unwrap_err();
     assert!(crate::system_proxy_recovery::is_network_services_not_ready_error(&error));
@@ -366,7 +385,7 @@ fn no_dispatch_on_persistence_failure_cancel_or_empty_wake_snapshot() {
         .unwrap_err()
         .to_string()
         .contains("UserCancelled"));
-    assert_eq!(api.calls.children, 0);
+    assert_eq!(api.calls.dispatches, 0);
     api.direct = true;
     api.fail = "rename";
     api.cycle(&mut state, Intent::Apply).unwrap();
@@ -436,7 +455,7 @@ fn apply_refuses_unresolved_services_and_never_reactivates_replacements() {
     let mut state = journal(&mut api);
     api.disk.services[0].competing = true;
     assert!(api.cycle(&mut state, Intent::Apply).is_err());
-    assert_eq!(api.calls.children, 0);
+    assert_eq!(api.calls.dispatches, 0);
     api.disk.services.remove(0);
     api.disk.all_ids.remove(0);
     assert!(
@@ -449,4 +468,37 @@ fn apply_refuses_unresolved_services_and_never_reactivates_replacements() {
         .iter()
         .all(|f| f.relinquished));
     assert_eq!(api.calls.staged, 1);
+}
+
+#[test]
+fn post_enable_auth_never_strands_the_other_owned_protocol() {
+    for guarded in [Field::Http, Field::Https] {
+        let mut api = Adapter::new(1);
+        let mut state = journal(&mut api);
+        let baseline = api.disk.services[0].settings.clone().unwrap();
+        api.cycle(&mut state, Intent::Apply).unwrap();
+        let settings = api.disk.services[0].settings.as_mut().unwrap();
+        let (edited, sibling) = if guarded == Field::Http {
+            (&mut settings.http, Field::Https)
+        } else {
+            (&mut settings.https, Field::Http)
+        };
+        *edited = protocol("enterprise", 9000);
+        edited.enabled = true;
+        edited.authenticated = true;
+        let external = settings.clone();
+        assert!(capture(&mut api).unwrap().is_empty());
+        assert!(api.cycle(&mut state, Intent::Resume).is_err());
+        let result = api.cycle(&mut state, Intent::Restore).unwrap();
+        assert!(result.ownership_changed);
+        let after = api.disk.services[0].settings.as_ref().unwrap();
+        assert_eq!(after.value(guarded), external.value(guarded));
+        assert_eq!(after.value(sibling), baseline.value(sibling));
+        assert_eq!(after.bypass, external.bypass);
+        assert_eq!(api.calls.commits, 2);
+        assert!(state.macos_services[0]
+            .fields
+            .iter()
+            .all(|f| f.relinquished == (f.field != sibling)));
+    }
 }

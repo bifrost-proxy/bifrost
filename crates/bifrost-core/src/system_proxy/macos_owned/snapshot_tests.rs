@@ -5,6 +5,7 @@ pub(super) struct SnapshotBackend {
     pub inventory: Inventory,
     pub snapshots: usize,
     pub writes: usize,
+    fail_at_snapshot: Option<usize>,
 }
 
 pub(super) fn protocol(host: &str, port: u16) -> Protocol {
@@ -37,6 +38,7 @@ pub(super) fn fixture(count: usize) -> SnapshotBackend {
         },
         snapshots: 0,
         writes: 0,
+        fail_at_snapshot: None,
     }
 }
 
@@ -46,6 +48,9 @@ impl Backend for SnapshotBackend {
     }
     fn inventory(&mut self) -> Result<Inventory> {
         self.snapshots += 1;
+        if self.fail_at_snapshot == Some(self.snapshots) {
+            return Err(BifrostError::Config("stale snapshot".into()));
+        }
         self.inventory.validate_native()?;
         Ok(self.inventory.clone())
     }
@@ -176,7 +181,9 @@ fn protected_missing_disabled_and_malformed_entries_never_authorize_a_write() {
         .unwrap()
         .https
         .authenticated = true;
-    assert!(invalid.validate_native().is_err());
+    // A credential hint protects only its protocol and shared bypass
+    // during rollback, not a previously-owned sibling.
+    invalid.validate_native().unwrap();
     invalid.services[0].protected = true;
     invalid.validate_native().unwrap();
     invalid.services[1].name.clone_from(&clean.services[0].name);
@@ -193,7 +200,6 @@ fn protected_missing_disabled_and_malformed_entries_never_authorize_a_write() {
 fn protected_enabled_corporate_proxy_vetoes_unattended_acquisition() {
     let mut os = fixture(2);
     let corp = &mut os.inventory.services[1];
-    corp.protected = true;
     let proxy = &mut corp.settings.as_mut().unwrap().http;
     proxy.enabled = true;
     proxy.authenticated = true;
@@ -202,4 +208,45 @@ fn protected_enabled_corporate_proxy_vetoes_unattended_acquisition() {
     assert_eq!(capture(&mut os).unwrap().len(), 1);
     os.inventory.services[1].enabled = false;
     assert!(capture_for_acquisition(&mut os, true).unwrap().is_some());
+}
+
+#[test]
+fn failure_between_durable_intent_and_legacy_dispatch_cannot_claim_an_external_write() {
+    let mut os = fixture(1);
+    let mut state = journal(&mut os);
+    state.macos_services[0].fields.truncate(1);
+    // Initial operation snapshot, field refresh, then post-fsync guard.
+    os.fail_at_snapshot = Some(os.snapshots + 3);
+    let mut durable = state.clone();
+    assert!(transition(&mut state, &mut os, Intent::Apply, |s| {
+        durable = s.clone();
+        Ok(())
+    })
+    .is_err());
+    assert!(durable.macos_services[0].fields[0].pending.is_none());
+    assert_eq!(os.writes, 0);
+    let mut external = protocol(&state.target.host, state.target.port);
+    external.enabled = true;
+    os.inventory.services[0].settings.as_mut().unwrap().http = external;
+    let result = transition(&mut durable, &mut os, Intent::Restore, |_| Ok(())).unwrap();
+    assert!(result.ownership_changed);
+    assert!(durable.macos_services[0].fields[0].relinquished);
+    assert_eq!(os.writes, 0);
+}
+
+#[test]
+fn legacy_guard_checks_sibling_authentication_without_losing_rollback() {
+    let mut os = fixture(1);
+    let before = os.inventory.services[0].clone();
+    os.inventory.services[0]
+        .settings
+        .as_mut()
+        .unwrap()
+        .http
+        .authenticated = true;
+    assert!(inventory::live(&mut os, &before, Field::Https).is_err());
+    let next = os.inventory.services[0].clone();
+    assert!(inventory::live(&mut os, &next, Field::Https).is_ok());
+    assert!(inventory::live(&mut os, &next, Field::Http).is_err());
+    assert!(inventory::live(&mut os, &next, Field::Bypass).is_err());
 }

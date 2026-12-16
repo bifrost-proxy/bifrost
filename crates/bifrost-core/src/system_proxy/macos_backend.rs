@@ -43,18 +43,15 @@ impl Backend for MacosBackend {
     }
     #[cfg(all(target_os = "macos", not(any(test, bifrost_proxy_test_io))))]
     fn supports_batch(&self) -> bool {
-        // Adapters wrapping a command in sudo/osascript cannot demonstrate
-        // that fd 0 remains the same open description. Select legacy before
-        // dispatch, never as a retry after Commit or an ambiguous response.
+        // No in-process elevated identity for sudo/osascript. Select the
+        // existing command path before writing, never after an uncertain Commit.
+        // SAFETY: getuid reads the real UID and changes no credentials.
         matches!(self, Self::Native(os) if os.supports_dormant_restore() && unsafe { libc::getuid() } == 0)
     }
     #[cfg(all(target_os = "macos", not(any(test, bifrost_proxy_test_io))))]
-    fn commit_batch(
-        &mut self,
-        batch: &macos_owned::batch::Batch,
-    ) -> Result<macos_owned::batch::Outcome> {
+    fn commit_batch(&mut self, batch: &macos_owned::batch::Batch) -> macos_owned::batch::Outcome {
         if !self.supports_batch() {
-            return Ok(macos_owned::batch::Outcome::Rejected);
+            return macos_owned::batch::Outcome::Rejected;
         }
         macos_preferences::commit_batch(batch)
     }
