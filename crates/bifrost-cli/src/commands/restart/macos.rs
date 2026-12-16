@@ -1,0 +1,253 @@
+//! macOS restart has two existing image launches. The first must precede
+//! *all* Objective-C/framework work, including the failure/recovery path.
+use super::{BifrostResult, RestartOptions};
+use crate::process::RuntimeInfo;
+use bifrost_core::BifrostError;
+use std::ffi::{OsStr, OsString};
+use std::os::unix::process::CommandExt;
+use std::path::Path;
+use std::process::{Command, Stdio};
+
+const WORKER: &str = "bifrost-restart-worker:";
+
+// argv[0] only selects process geometry, not authority. The worker re-enters
+// the public restart command (including desktop and data-directory checks).
+// Never inherit an environment switch which could turn a later start into stop.
+fn worker_name(pid: Option<u32>, runtime: Option<&RuntimeInfo>) -> String {
+    format!(
+        "{WORKER}{pid:?}:{:?}:{:?}",
+        runtime.and_then(|r| r.started_at_ms),
+        runtime.map(|r| r.port)
+    )
+}
+
+fn worker_command(exe: &Path, role: &str, opts: &RestartOptions) -> Command {
+    let mut command = Command::new(exe);
+    command
+        .arg0(role)
+        .arg("restart")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    if let Some(port) = opts.port {
+        command.arg(format!("--port={port}"));
+    }
+    if let Some(host) = &opts.host {
+        command.arg(format!("--host={host}"));
+    }
+    if let Some(level) = &opts.log_level {
+        command.arg(format!("--log-level={level}"));
+    }
+    if opts.force {
+        command.arg("--force");
+    }
+
+    // Compute the bound in the original process. Do not close Command's
+    // internal exec-error pipe: it must still report failed exec to the caller.
+    // SAFETY: sysconf has no pointer arguments. After fork, only setsid and
+    // fcntl are called; FD_CLOEXEC drops shell descriptors on successful exec.
+    let max_fd = unsafe { libc::sysconf(libc::_SC_OPEN_MAX) };
+    let max_fd = if max_fd <= 0 {
+        1024
+    } else {
+        max_fd.min(4096) as i32
+    };
+    unsafe {
+        command.pre_exec(move || {
+            if libc::setsid() < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            for fd in 3..max_fd {
+                libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
+            }
+            Ok(())
+        });
+    }
+    command
+}
+
+#[cfg(target_os = "macos")]
+pub(super) fn is_worker() -> bool {
+    std::env::args_os()
+        .next()
+        .is_some_and(|name| name.as_encoded_bytes().starts_with(WORKER.as_bytes()))
+}
+
+#[cfg(target_os = "macos")]
+pub(super) fn still_scheduled(pid: Option<u32>, runtime: Option<&RuntimeInfo>) -> bool {
+    let name = std::env::args_os().next().unwrap_or_default();
+    !name.as_encoded_bytes().starts_with(WORKER.as_bytes())
+        || name == OsStr::new(&worker_name(pid, runtime))
+}
+
+#[cfg(target_os = "macos")]
+pub(super) fn detach_or_run(
+    opts: &RestartOptions,
+    pid: Option<u32>,
+    runtime: Option<&RuntimeInfo>,
+) -> BifrostResult<Option<u32>> {
+    let exe = std::env::current_exe()?;
+    let role = worker_name(pid, runtime);
+    if is_worker() {
+        if !still_scheduled(pid, runtime) {
+            return Err(BifrostError::Config(
+                "Restart superseded before worker admission".into(),
+            ));
+        }
+        super::orphan_log(
+            &super::orphan_log_path(),
+            "macOS restart worker entered after exec",
+        );
+        super::run_orphan_work(super::ForwardedRestart {
+            self_exe: exe,
+            port: opts.port,
+            host: opts.host.clone(),
+            log_level: opts.log_level.clone(),
+            force: opts.force,
+        });
+        return Ok(None);
+    }
+
+    // No sudo, helper or privilege transition. A failed spawn/exec returns
+    // before the old daemon has been signalled or any handoff marker written.
+    let pid = worker_command(&exe, &role, opts)
+        .env("BIFROST_DATA_DIR", crate::config::get_bifrost_dir()?)
+        .spawn()?
+        .id();
+    Ok(Some(pid))
+}
+
+fn replacement_command(
+    argv: &[OsString],
+    revision: u64,
+) -> BifrostResult<(Command, String, u16, u32)> {
+    use crate::cli::{Cli, Commands};
+    use clap::Parser;
+
+    let parsed = Cli::try_parse_from(argv)
+        .map_err(|_| BifrostError::Config("Invalid restart launch arguments".into()))?;
+    let Some(Commands::Start {
+        daemon: true,
+        host,
+        port,
+        ..
+    }) = parsed.command
+    else {
+        return Err(BifrostError::Config(
+            "Expected daemon start for restart".into(),
+        ));
+    };
+    let mut command = Command::new(&argv[0]);
+    command.args(&argv[1..]).env(
+        "BIFROST_SYSTEM_PROXY_INTENT_REVISION_INTERNAL",
+        revision.to_string(),
+    );
+    Ok((
+        command,
+        host.unwrap_or(parsed.host),
+        port.unwrap_or(parsed.port),
+        parsed.log_retention_days,
+    ))
+}
+
+#[cfg(target_os = "macos")]
+pub(super) fn start_replacement(
+    argv: &[OsString],
+    revision: u64,
+    admitted: &mut Option<u32>,
+) -> BifrostResult<()> {
+    let data_dir = crate::config::get_bifrost_dir()?;
+    let (command, host, port, retention) = replacement_command(argv, revision)?;
+    super::super::start::spawn_detached_daemon(
+        command,
+        &data_dir,
+        &data_dir.join("logs"),
+        retention,
+        &host,
+        port,
+        Some(admitted),
+    )
+}
+
+pub(super) fn replacement_may_be_live(admitted: Option<u32>) -> bool {
+    use crate::process::{inspect_process_identity, ProcessIdentityStatus};
+    admitted.is_some_and(|pid| {
+        !matches!(
+            inspect_process_identity(pid, None),
+            ProcessIdentityStatus::Exited
+        )
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn timeout_with_live_or_unknown_child_is_not_an_abort() {
+        assert!(super::replacement_may_be_live(Some(std::process::id())));
+        assert!(super::replacement_may_be_live(Some(0)));
+        assert!(!super::replacement_may_be_live(None));
+    }
+    use super::*;
+
+    #[test]
+    fn detached_worker_forwards_only_restart_and_exec_failure_is_synchronous() {
+        let role = worker_name(Some(123), None);
+        let opts = RestartOptions {
+            port: Some(18222),
+            host: Some("127.0.0.1".into()),
+            log_level: Some("debug".into()),
+            force: true,
+        };
+        let mut command = worker_command(Path::new("/no-such-bifrost-executable"), &role, &opts);
+        assert_eq!(
+            command.get_args().collect::<Vec<_>>(),
+            [
+                "restart",
+                "--port=18222",
+                "--host=127.0.0.1",
+                "--log-level=debug",
+                "--force"
+            ]
+        );
+        assert_eq!(
+            command.spawn().unwrap_err().kind(),
+            std::io::ErrorKind::NotFound
+        );
+        assert!(worker_command(
+            Path::new("/usr/bin/true"),
+            &role,
+            &RestartOptions::default()
+        )
+        .status()
+        .unwrap()
+        .success());
+    }
+
+    #[test]
+    fn replacement_keeps_intent_revision_and_uses_normal_start_defaults() {
+        let mut argv: Vec<OsString> = [
+            "bifrost",
+            "start",
+            "--daemon",
+            "--yes",
+            "--skip-cert-check",
+            "--port",
+            "11444",
+            "--no-system-proxy",
+            "--proxy-bypass",
+            "",
+        ]
+        .map(Into::into)
+        .to_vec();
+        let (cmd, host, port, retention) = replacement_command(&argv, 69).unwrap();
+        assert_eq!((host.as_str(), port, retention), ("0.0.0.0", 11444, 7));
+        assert!(cmd.get_args().eq(argv[1..].iter()));
+        assert!(cmd.get_envs().any(|(key, val)| key
+            == "BIFROST_SYSTEM_PROXY_INTENT_REVISION_INTERNAL"
+            && val == Some(OsStr::new("69"))));
+        argv.extend(["--host".into(), "127.0.0.1".into()]);
+        assert_eq!(replacement_command(&argv, 1).unwrap().1, "127.0.0.1");
+        assert!(replacement_command(&["bifrost".into(), "restart".into()], 1).is_err());
+        assert!(replacement_command(&["bifrost".into(), "invalid".into()], 1).is_err());
+    }
+}

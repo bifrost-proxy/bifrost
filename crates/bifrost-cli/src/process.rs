@@ -350,6 +350,12 @@ pub fn discover_any_bifrost_runtime(port: u16) -> Option<RuntimeInfo> {
 /// authoritative; otherwise the requested listener must pass the same
 /// fail-closed Admin/PID identity checks used by `status` and `start`.
 pub fn recover_bifrost_runtime(port: u16) -> Option<RuntimeInfo> {
+    resolve_bifrost_runtime(port, true)
+}
+
+/// Rechecking a scheduled macOS restart must not adopt a replacement runtime
+/// by repairing stale metadata in the detached worker.
+pub(crate) fn resolve_bifrost_runtime(port: u16, repair: bool) -> Option<RuntimeInfo> {
     let recorded = read_runtime_info();
     if let Some(recorded) = recorded.as_ref() {
         if inspect_process_identity(recorded.pid, recorded.started_at_ms)
@@ -369,6 +375,9 @@ pub fn recover_bifrost_runtime(port: u16) -> Option<RuntimeInfo> {
 
     let discovered =
         preserve_recorded_runtime_metadata(discover_bifrost_runtime(port)?, recorded.as_ref());
+    if !repair {
+        return Some(discovered);
+    }
     if let Err(error) = write_runtime_info(&discovered) {
         tracing::warn!(
             target: "bifrost_cli::process",
@@ -391,17 +400,31 @@ fn write_pid_unlocked(pid: u32) -> bifrost_core::Result<()> {
 }
 
 pub fn write_runtime_info(info: &RuntimeInfo) -> bifrost_core::Result<()> {
-    with_runtime_marker_lock(|| {
+    write_runtime_info_guarded(info, || Ok(true)).map(|_| ())
+}
+
+/// Check and publish under the same runtime marker lock as normal startup.
+pub(crate) fn write_runtime_info_guarded(
+    info: &RuntimeInfo,
+    current: impl FnOnce() -> bifrost_core::Result<bool>,
+) -> bifrost_core::Result<bool> {
+    let written = with_runtime_marker_lock(|| {
+        if !current()? {
+            return Ok(false);
+        }
         let runtime_file = get_runtime_file()?;
         if let Some(parent) = runtime_file.parent() {
             std::fs::create_dir_all(parent)?;
         }
         let json = serde_json::to_string_pretty(info).map_err(std::io::Error::other)?;
         std::fs::write(&runtime_file, json)?;
-        write_pid_unlocked(info.pid)
+        write_pid_unlocked(info.pid)?;
+        Ok(true)
     })?;
-    persist_runtime_lifecycle_diagnostics(info);
-    Ok(())
+    if written {
+        persist_runtime_lifecycle_diagnostics(info);
+    }
+    Ok(written)
 }
 
 fn persist_runtime_lifecycle_diagnostics(info: &RuntimeInfo) {

@@ -131,6 +131,9 @@ pub enum ProxyOwnership { OwnedByBifrost, OwnedByOther, Disabled }
 - **外部代理**：无人值守获取先检查完整快照，不能因过滤已认证服务而误认无代理。已启用 PAC、WPAD、SOCKS 时不新接管；已有归属仍可撤回未被改动的 HTTP(S) 和 bypass，保留其他字典项。有认证提示（包括空用户名）的服务不新接管；接管后才出现认证时，保留该协议及共享 bypass，只恢复仍有归属的另一个协议。不活动或缺少 Proxies 的服务不写。仅比较并变更自有字段；未知键和 `__INACTIVE__` 不重建、不规范化。
 - **两把锁**：仍由原 manager 在 `.system_proxy.lock` 内检查 generation、用户意图及授权抑制。符合条件的 Direct 工作线程持有同一 flock 打开描述的副本，再取得非阻塞 SCPreferences 锁。快照和事务不会按路径重新执行当前程序；写入没有可从命令行调用的新入口。无常驻组件、无 setuid、无可指定的写入文件路径，不修改已有 lifecycle helper / LaunchDaemon 安装、升级与清理流程。
 
+- **macOS restart 的进程边界**：普通 status、快照和事务不启动特权应用副本。显式 `restart` 沿用两次同权限启动，把第一次 exec 移到停止旧实例与调用系统框架之前。在新的会话中重入现有 `restart` 命令，承接原数据目录、PID / 启动时间 / 端口检查；完成停止和保留后，复用普通 `start` 的真实 detached daemon 启动与就绪检查。fork 到 exec 之间只做异步信号安全的会话及描述符操作。既不能在这个窗口启动 SC 线程，也不能在启动失败时从未 exec 的子进程调用清理。
+- **精确交接回执**：显式 macOS restart 的停止路径在原 shutdown marker 锁下原子发布 `preserve_for_restart`、LF 与 128 个空格/制表符（UUID 各比特，空格 0、Tab 1）。旧版本按 `trim()` 识别原模式，旧写者截断写回同模式也会撤销该回执。它仅作并发比较，不授予权限。若已有 stop / restart 待处理则不覆盖。重发旧 runtime 前在原 runtime 锁中比较，abort 只按完整回执消费；先释放 marker 锁，再用已有的 generation 与退出身份保护清理。新进程已生成但尚可能在运行时不得将就绪超时解释为启动失败，不补发启动。
+
 | 路径 | 本次处理 | 为什么 |
 |---|---|---|
 | 已是 root 的 Direct，持有当前操作锁 | 一次批量 CAS；一次 Commit（仅有变更时）、一次 Apply、同步后逐服务读回 | 同一进程、同一锁描述，无需提权 |

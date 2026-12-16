@@ -1,6 +1,12 @@
 //! `bifrost restart` — v3: fork-orphan-and-return, remote-invoke safe.
 //!
-//! # Design (v3)
+//! # Design
+//!
+//! On macOS, running SystemConfiguration in a fork child before exec can
+//! abort the process in Objective-C initialization. Reorder the existing two
+//! launches: first exec the detached restart worker, then spawn the detached
+//! start child directly via the normal launcher. This covers snapshot and
+//! abort cleanup alike. Only other Unix targets use the fork sequence below.
 //!
 //! The one-and-only responsibility of `run_restart` running in the caller's
 //! shell.exec-attached process is:
@@ -63,14 +69,19 @@ use bifrost_core::Result as BifrostResult;
 #[cfg(unix)]
 use crate::process::{
     capture_runtime_system_proxy_snapshot, is_process_running, read_pid, read_runtime_info,
-    recover_bifrost_runtime, runtime_system_proxy_host, wait_for_port_released, write_runtime_info,
+    runtime_system_proxy_host, wait_for_port_released,
 };
+
+#[cfg(all(unix, not(target_os = "macos")))]
+use crate::process::recover_bifrost_runtime;
+#[cfg(all(unix, any(test, not(target_os = "macos"))))]
+use crate::process::write_runtime_info;
 
 #[cfg(unix)]
 const ORPHAN_STARTUP_GRACE_MS: u64 = 200;
 #[cfg(unix)]
 const PORT_RELEASE_TIMEOUT_SECS: u64 = 10;
-#[cfg(unix)]
+#[cfg(all(unix, not(target_os = "macos")))]
 const PARENT_SYNC_READ_TIMEOUT_MS: u64 = 500;
 #[cfg(unix)]
 const DEFAULT_PORT_FALLBACK: u16 = 9900;
@@ -88,7 +99,11 @@ pub fn run_restart(opts: RestartOptions) -> BifrostResult<()> {
     #[cfg(unix)]
     {
         let requested_port = opts.port.unwrap_or(DEFAULT_PORT_FALLBACK);
-        if recover_bifrost_runtime(requested_port).is_none() {
+        #[cfg(target_os = "macos")]
+        let repair = !macos::is_worker();
+        #[cfg(not(target_os = "macos"))]
+        let repair = true;
+        if crate::process::resolve_bifrost_runtime(requested_port, repair).is_none() {
             if let Some(runtime) = crate::process::discover_any_bifrost_runtime(requested_port) {
                 return Err(bifrost_core::BifrostError::Config(format!(
                     "Port {} is serving Bifrost PID {} from a different data directory (or an older markerless runtime). Refusing to restart it.",
@@ -120,6 +135,9 @@ pub fn run_restart(opts: RestartOptions) -> BifrostResult<()> {
     }
 }
 
+#[cfg(any(target_os = "macos", all(unix, test)))]
+mod macos;
+
 #[cfg(unix)]
 fn run_restart_unix(opts: RestartOptions) -> BifrostResult<()> {
     // Snapshot old daemon state for logging. The orphan will re-read
@@ -128,7 +146,12 @@ fn run_restart_unix(opts: RestartOptions) -> BifrostResult<()> {
     let old_runtime = read_runtime_info();
     let old_port = old_runtime.as_ref().map(|r| r.port);
 
-    // Fork the orphan and return immediately.
+    #[cfg(target_os = "macos")]
+    let orphan_pid = match macos::detach_or_run(&opts, old_pid, old_runtime.as_ref())? {
+        Some(pid) => pid,
+        None => return Ok(()),
+    };
+    #[cfg(not(target_os = "macos"))]
     let orphan_pid = spawn_orphan_and_return(&opts)?;
 
     let version = option_env!("CARGO_PKG_VERSION").unwrap_or("unknown");
@@ -157,7 +180,7 @@ fn run_restart_unix(opts: RestartOptions) -> BifrostResult<()> {
 /// Fork a detached orphan process and return its pid. The parent returns as
 /// soon as the orphan has confirmed (via sync pipe) it has left the caller's
 /// process group.
-#[cfg(unix)]
+#[cfg(all(unix, not(target_os = "macos")))]
 fn spawn_orphan_and_return(opts: &RestartOptions) -> BifrostResult<u32> {
     use nix::sys::wait::{waitpid, WaitPidFlag};
     use nix::unistd::{fork, pipe, ForkResult};
@@ -336,11 +359,33 @@ fn run_orphan_work_with_proxy_snapshot(
     // but gives the caller a clean exit.
     std::thread::sleep(Duration::from_millis(ORPHAN_STARTUP_GRACE_MS));
 
+    #[cfg(not(target_os = "macos"))]
     let _ = recover_bifrost_runtime(forwarded.port.unwrap_or(DEFAULT_PORT_FALLBACK));
 
     // Snapshot old port.
     let old_pid = read_pid();
     let old_runtime = read_runtime_info();
+    #[cfg(target_os = "macos")]
+    if !macos::still_scheduled(old_pid, old_runtime.as_ref()) {
+        orphan_log(
+            &log,
+            "restart superseded before snapshot; leaving runtime unchanged",
+        );
+        return;
+    }
+    #[cfg(target_os = "macos")]
+    let handoff = match crate::config::get_bifrost_dir().and_then(|directory| {
+        super::system_proxy::RestartHandoff::capture(directory, old_runtime.as_ref())
+    }) {
+        Ok(handoff) => handoff,
+        Err(error) => {
+            orphan_log(
+                &log,
+                &format!("restart ownership unavailable before stop: {error}"),
+            );
+            return;
+        }
+    };
     let system_proxy_snapshot = capture_proxy_snapshot(old_runtime.as_ref());
     let (system_proxy_desired, system_proxy_intent_revision) =
         match crate::config::get_bifrost_dir()
@@ -371,20 +416,35 @@ fn run_orphan_work_with_proxy_snapshot(
         &format!("snapshot: old_pid={:?} old_port={}", old_pid, old_port),
     );
 
+    let abort = |reason: &str| {
+        #[cfg(target_os = "macos")]
+        {
+            orphan_log(&log, &format!("aborting restart handoff: {reason}"));
+            match handoff.abort() {
+                Ok(true) => orphan_log(&log, "generation-fenced restart cleanup finished"),
+                Ok(false) => orphan_log(&log, &format!("restart cleanup not owned: preserved_system_proxy={} old_runtime_still_alive={}", system_proxy_snapshot.is_some(), old_pid.is_some_and(is_process_running))),
+                Err(error) => orphan_log(&log, &format!("restart cleanup remains incomplete: {error}")),
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        abort_restart_handoff(&log, reason, old_pid, system_proxy_snapshot.is_some());
+    };
     // Stop.
     match old_pid {
         Some(pid) if is_process_running(pid) => {
-            match super::stop::run_stop_for_restart_on_port(old_port) {
+            #[cfg(target_os = "macos")]
+            let stopped = super::stop::stop_for_scheduled_restart(old_port, &|dir, pid| {
+                handoff.reserve(dir, pid)
+            });
+            #[cfg(not(target_os = "macos"))]
+            let stopped = super::stop::run_stop_for_restart_on_port(old_port);
+            match stopped {
                 Ok(()) => orphan_log(&log, "run_stop ok"),
                 Err(e) => {
                     orphan_log(&log, &format!("run_stop failed: {}", e));
-                    if !forwarded.force {
-                        abort_restart_handoff(
-                            &log,
-                            "stop failed before restart handoff",
-                            old_pid,
-                            system_proxy_snapshot.is_some(),
-                        );
+                    // Force may relax the port wait, never macOS identity/authorization.
+                    if cfg!(target_os = "macos") || !forwarded.force {
+                        abort("stop failed before restart handoff");
                         return;
                     }
                     orphan_log(
@@ -420,15 +480,32 @@ fn run_orphan_work_with_proxy_snapshot(
                 old_port, PORT_RELEASE_TIMEOUT_SECS
             ),
         );
-        abort_restart_handoff(
-            &log,
-            "port did not release before restart handoff",
-            old_pid,
-            system_proxy_snapshot.is_some(),
-        );
+        abort("port did not release before restart handoff");
         return;
     }
 
+    #[cfg(target_os = "macos")]
+    {
+        let admitted = match old_runtime.as_ref() {
+            Some(runtime) => {
+                crate::process::write_runtime_info_guarded(runtime, || handoff.can_launch())
+            }
+            None => handoff.can_launch(),
+        };
+        match admitted {
+            Ok(true) => {}
+            Ok(false) => {
+                abort("replacement or shutdown superseded restart");
+                return;
+            }
+            Err(error) => {
+                orphan_log(&log, &format!("could not verify handoff: {error}"));
+                abort("runtime marker verification failed");
+                return;
+            }
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
     if let Some(runtime) = old_runtime.as_ref() {
         if let Err(error) = write_runtime_info(runtime) {
             orphan_log(
@@ -478,37 +555,52 @@ fn run_orphan_work_with_proxy_snapshot(
         argv.push(socks5_port.to_string().into());
     }
     if let Some(lvl) = forwarded.log_level.as_deref() {
-        argv.push("--log-level".into());
-        argv.push(lvl.into());
+        // Log level is a top-level argument, not a start subcommand argument.
+        argv.insert(1, "--log-level".into());
+        argv.insert(2, lvl.into());
     }
     append_system_proxy_start_args(&mut argv, &system_proxy_desired);
-    std::env::set_var(
-        "BIFROST_SYSTEM_PROXY_INTENT_REVISION_INTERNAL",
-        system_proxy_intent_revision.to_string(),
-    );
-
     orphan_log(&log, &format!("execvp argv: {:?}", argv));
+    #[cfg(target_os = "macos")]
+    {
+        let mut admitted = None;
+        match macos::start_replacement(&argv, system_proxy_intent_revision, &mut admitted) {
+            Ok(()) => return,
+            Err(error) => {
+                orphan_log(&log, &format!("replacement launch failed: {error}"));
+                if macos::replacement_may_be_live(admitted) {
+                    orphan_log(
+                        &log,
+                        "replacement readiness unknown; preserving handoff, no retry",
+                    );
+                    return;
+                }
+            }
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        std::env::set_var(
+            "BIFROST_SYSTEM_PROXY_INTENT_REVISION_INTERNAL",
+            system_proxy_intent_revision.to_string(),
+        );
 
-    // Convert to CStrings.
-    let argv_c: Vec<std::ffi::CString> = argv
-        .iter()
-        .map(|s| {
-            use std::os::unix::ffi::OsStrExt;
-            std::ffi::CString::new(s.as_os_str().as_bytes())
-                .unwrap_or_else(|_| std::ffi::CString::new("").unwrap())
-        })
-        .collect();
-    let argv_ref: Vec<&std::ffi::CStr> = argv_c.iter().map(|c| c.as_c_str()).collect();
+        // Convert to CStrings.
+        let argv_c: Vec<std::ffi::CString> = argv
+            .iter()
+            .map(|s| {
+                use std::os::unix::ffi::OsStrExt;
+                std::ffi::CString::new(s.as_os_str().as_bytes())
+                    .unwrap_or_else(|_| std::ffi::CString::new("").unwrap())
+            })
+            .collect();
+        let argv_ref: Vec<&std::ffi::CStr> = argv_c.iter().map(|c| c.as_c_str()).collect();
 
-    // execvp — if it returns, it failed.
-    let _ = nix::unistd::execvp(argv_ref[0], &argv_ref);
+        // execvp — if it returns, it failed.
+        let _ = nix::unistd::execvp(argv_ref[0], &argv_ref);
+    }
     orphan_log(&log, "execvp returned (failed)");
-    abort_restart_handoff(
-        &log,
-        "execvp failed after restart handoff",
-        old_pid,
-        system_proxy_snapshot.is_some(),
-    );
+    abort("execvp failed after restart handoff");
 }
 
 #[cfg(unix)]
@@ -520,7 +612,7 @@ struct ForwardedRestart {
     force: bool,
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, not(target_os = "macos")))]
 fn close_fds_except(keep: std::os::unix::io::RawFd) {
     // Best-effort. We want to close 3..=max_fd, except `keep`.
     let max = unsafe { libc::sysconf(libc::_SC_OPEN_MAX) };
@@ -536,7 +628,7 @@ fn close_fds_except(keep: std::os::unix::io::RawFd) {
     }
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, not(target_os = "macos")))]
 fn redirect_stdio_to_devnull() {
     use std::os::unix::io::AsRawFd;
     if let Ok(devnull) = std::fs::OpenOptions::new()
@@ -565,7 +657,7 @@ fn append_system_proxy_start_args(argv: &mut Vec<std::ffi::OsString>, desired: &
     argv.push(desired.1.clone().into());
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, not(target_os = "macos")))]
 fn abort_restart_handoff(
     log: &std::path::Path,
     reason: &str,
@@ -598,7 +690,7 @@ fn abort_restart_handoff(
     }
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, any(test, not(target_os = "macos"))))]
 fn read_byte_with_timeout(fd: &std::os::unix::io::OwnedFd, timeout: std::time::Duration) -> bool {
     use std::os::unix::io::AsRawFd;
     use std::time::Instant;

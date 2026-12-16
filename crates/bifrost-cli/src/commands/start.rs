@@ -2787,9 +2787,11 @@ fn detached_daemon_ready_timeout() -> Duration {
 }
 
 #[cfg(any(unix, windows))]
+mod daemon_launch;
+#[cfg(any(unix, windows))]
 mod daemon_readiness;
 #[cfg(any(unix, windows))]
-use daemon_readiness::wait_for_detached_daemon_ready;
+pub(super) use daemon_launch::spawn_detached_daemon;
 
 #[cfg(any(unix, windows))]
 fn configure_detached_daemon_environment(command: &mut std::process::Command, data_dir: &Path) {
@@ -2811,32 +2813,11 @@ fn run_daemon_via_exec(
     log_dir: &Path,
     log_retention_days: u32,
 ) -> bifrost_core::Result<()> {
-    use std::process::{Command, Stdio};
+    use std::process::Command;
 
     use crate::process::get_pid_file;
 
     let bifrost_dir = config_manager.data_dir().to_path_buf();
-    std::fs::create_dir_all(&bifrost_dir)?;
-    let err_retention_days = std::cmp::min(log_retention_days, 7);
-    if let Err(e) = bifrost_core::rotate_daemon_err_log(log_dir, err_retention_days) {
-        eprintln!("Warning: Failed to rotate daemon err log: {}", e);
-    }
-    std::fs::create_dir_all(log_dir)?;
-    let stdout = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(log_dir.join("bifrost.log"))
-        .map_err(|e| {
-            bifrost_core::BifrostError::Config(format!("Failed to open daemon log file: {e}"))
-        })?;
-    let stderr = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(log_dir.join("bifrost.err"))
-        .map_err(|e| {
-            bifrost_core::BifrostError::Config(format!("Failed to open daemon error log file: {e}"))
-        })?;
-
     println!("Starting Bifrost proxy in daemon mode...");
     if config.enable_socks {
         println!(
@@ -2856,55 +2837,15 @@ fn run_daemon_via_exec(
 
     let exe = std::env::current_exe().map_err(bifrost_core::BifrostError::Io)?;
     let mut command = Command::new(exe);
-    command
-        .args(std::env::args_os().skip(1))
-        .current_dir(&bifrost_dir)
-        .stdin(Stdio::null())
-        .stdout(Stdio::from(stdout))
-        .stderr(Stdio::from(stderr));
-    configure_detached_daemon_environment(&mut command, &bifrost_dir);
-
-    #[cfg(test)]
-    if std::env::var_os("BIFROST_TEST_CONFIGURE_DAEMON_ONLY").is_some() {
-        return Ok(());
-    }
-
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-
-        // SAFETY: keep the replacement process detached like the legacy fork daemon
-        // path; the pre-exec closure only calls async-signal-safe libc::setsid.
-        unsafe {
-            command.pre_exec(|| {
-                if libc::setsid() < 0 {
-                    return Err(std::io::Error::last_os_error());
-                }
-                Ok(())
-            });
-        }
-    }
-
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-
-        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
-        const DETACHED_PROCESS: u32 = 0x0000_0008;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        command.creation_flags(CREATE_NEW_PROCESS_GROUP | DETACHED_PROCESS | CREATE_NO_WINDOW);
-    }
-
-    let runtime_file = crate::process::get_runtime_file()?;
-    let previous_runtime = std::fs::read(&runtime_file).ok();
-    let mut child = command.spawn().map_err(bifrost_core::BifrostError::Io)?;
-    wait_for_detached_daemon_ready(
-        &mut child,
+    command.args(std::env::args_os().skip(1));
+    spawn_detached_daemon(
+        command,
+        &bifrost_dir,
+        log_dir,
+        log_retention_days,
         &config.host,
         config.port,
-        &runtime_file,
-        previous_runtime.as_deref(),
-        detached_daemon_ready_timeout(),
+        None,
     )
 }
 
