@@ -32,8 +32,7 @@ fn get_https_client() -> &'static HttpsClient {
     HTTPS_CLIENT.get_or_init(|| {
         ensure_crypto_provider();
 
-        let mut root_store = rustls::RootCertStore::empty();
-        root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+        let root_store = bifrost_tls::TlsConfig::build_root_cert_store();
 
         let config = rustls::ClientConfig::builder()
             .with_root_certificates(root_store)
@@ -1114,5 +1113,11 @@ mod tests {
             mock_template: Some("(tpl)".to_string()),
             ..ResolvedRules::default()
         }));
+    }
+    #[test]
+    fn test_get_https_client_initializes_shared_client() {
+        let first = get_https_client();
+        let second = get_https_client();
+        assert!(std::ptr::eq(first, second));
     }
 }

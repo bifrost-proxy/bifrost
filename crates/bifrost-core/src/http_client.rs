@@ -543,11 +543,29 @@ fn remote_relay_ca_dir_paths_from_env() -> Vec<(String, PathBuf)> {
     ca_dir_paths_from_env(REMOTE_RELAY_TRUST_PROFILE)
 }
 
-fn ca_file_paths_from_env(profile: TlsTrustProfile) -> Vec<(String, PathBuf)> {
+/// Returns existing CA bundle file paths configured through outbound environment variables
+/// (`BIFROST_CA_BUNDLE`, `SSL_CERT_FILE`, `NODE_EXTRA_CA_CERTS`, etc.), without probing the OS
+/// trust store (which is already loaded via [`crate::native_certificates_der`]).
+pub fn outbound_env_ca_file_paths() -> Vec<(String, PathBuf)> {
+    env_ca_file_paths(OUTBOUND_TRUST_PROFILE)
+}
+
+/// Returns existing CA directory paths configured through outbound environment variables
+/// (`BIFROST_CA_DIR`, `SSL_CERT_DIR`), without probing the OS trust store.
+pub fn outbound_env_ca_dir_paths() -> Vec<(String, PathBuf)> {
+    env_ca_dir_paths(OUTBOUND_TRUST_PROFILE)
+}
+
+fn env_ca_file_paths(profile: TlsTrustProfile) -> Vec<(String, PathBuf)> {
     let mut paths = Vec::new();
     for env_name in profile.ca_file_envs {
         paths.extend(paths_from_env_var(env_name));
     }
+    dedup_existing_paths(paths)
+}
+
+fn ca_file_paths_from_env(profile: TlsTrustProfile) -> Vec<(String, PathBuf)> {
+    let mut paths = env_ca_file_paths(profile);
     paths.extend(system_ca_file_paths());
     dedup_existing_paths(paths)
 }
@@ -562,11 +580,16 @@ fn paths_from_env_var(env_name: &str) -> Vec<(String, PathBuf)> {
         .collect()
 }
 
-fn ca_dir_paths_from_env(profile: TlsTrustProfile) -> Vec<(String, PathBuf)> {
+fn env_ca_dir_paths(profile: TlsTrustProfile) -> Vec<(String, PathBuf)> {
     let mut paths = Vec::new();
     for env_name in profile.ca_dir_envs {
         paths.extend(paths_from_env_var(env_name));
     }
+    dedup_existing_paths(paths)
+}
+
+fn ca_dir_paths_from_env(profile: TlsTrustProfile) -> Vec<(String, PathBuf)> {
+    let mut paths = env_ca_dir_paths(profile);
     paths.extend(system_ca_dir_paths());
     dedup_existing_paths(paths)
 }
@@ -730,14 +753,15 @@ mod tests {
         github_blocking_reqwest_client_builder, github_ca_file_paths_from_env,
         github_reqwest_client_builder, github_unsafe_ssl_from_env, load_reqwest_certificate,
         load_reqwest_certificate_bundle, outbound_blocking_reqwest_client_builder,
-        outbound_ca_file_paths_from_env, outbound_reqwest_client_builder,
-        outbound_unsafe_ssl_from_env, parse_native_root_certificates, parse_remote_relay_headers,
-        proxied_reqwest_client_builder, remote_relay_ca_file_paths_from_env,
-        remote_relay_reqwest_client_builder, remote_relay_unsafe_ssl_from_env,
-        SharedHttpClientCache, BIFROST_CA_BUNDLE_ENV, BIFROST_CA_DIR_ENV, BIFROST_UNSAFE_SSL_ENV,
-        COMMON_CA_DIR_ENVS, COMMON_CA_FILE_ENVS, GITHUB_CA_BUNDLE_ENV, GITHUB_CA_DIR_ENV,
-        GITHUB_UNSAFE_SSL_ENV, REMOTE_RELAY_CA_BUNDLE_ENV, REMOTE_RELAY_HEADERS_ENV,
-        REMOTE_UNSAFE_SSL_ENV, UPGRADE_CA_BUNDLE_ENV, UPGRADE_CA_DIR_ENV, UPGRADE_UNSAFE_SSL_ENV,
+        outbound_ca_file_paths_from_env, outbound_env_ca_dir_paths, outbound_env_ca_file_paths,
+        outbound_reqwest_client_builder, outbound_unsafe_ssl_from_env,
+        parse_native_root_certificates, parse_remote_relay_headers, proxied_reqwest_client_builder,
+        remote_relay_ca_file_paths_from_env, remote_relay_reqwest_client_builder,
+        remote_relay_unsafe_ssl_from_env, SharedHttpClientCache, BIFROST_CA_BUNDLE_ENV,
+        BIFROST_CA_DIR_ENV, BIFROST_UNSAFE_SSL_ENV, COMMON_CA_DIR_ENVS, COMMON_CA_FILE_ENVS,
+        GITHUB_CA_BUNDLE_ENV, GITHUB_CA_DIR_ENV, GITHUB_UNSAFE_SSL_ENV, REMOTE_RELAY_CA_BUNDLE_ENV,
+        REMOTE_RELAY_HEADERS_ENV, REMOTE_UNSAFE_SSL_ENV, UPGRADE_CA_BUNDLE_ENV, UPGRADE_CA_DIR_ENV,
+        UPGRADE_UNSAFE_SSL_ENV,
     };
     use std::io::{Read, Write};
     use std::net::TcpListener;
@@ -1291,5 +1315,34 @@ mod tests {
             .unwrap();
 
         assert_eq!(request.headers().get("x-use-ppe").unwrap(), "1");
+    }
+    #[test]
+    fn outbound_env_ca_helpers_return_configured_file_and_dir_only() {
+        let _guard = proxy_env_lock()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let temp_dir = tempfile::tempdir().unwrap();
+        let ca_file = temp_dir.path().join("corp-ca.pem");
+        std::fs::write(&ca_file, "placeholder").unwrap();
+        let ca_dir = temp_dir.path().join("certs");
+        std::fs::create_dir(&ca_dir).unwrap();
+
+        with_ca_envs_cleared(|| {
+            assert!(outbound_env_ca_file_paths().is_empty());
+            assert!(outbound_env_ca_dir_paths().is_empty());
+
+            std::env::set_var(BIFROST_CA_BUNDLE_ENV, &ca_file);
+            std::env::set_var(BIFROST_CA_DIR_ENV, &ca_dir);
+
+            let files = outbound_env_ca_file_paths();
+            assert_eq!(files.len(), 1);
+            assert!(env_name_matches(&files[0].0, BIFROST_CA_BUNDLE_ENV));
+            assert_eq!(files[0].1, ca_file);
+
+            let dirs = outbound_env_ca_dir_paths();
+            assert_eq!(dirs.len(), 1);
+            assert!(env_name_matches(&dirs[0].0, BIFROST_CA_DIR_ENV));
+            assert_eq!(dirs[0].1, ca_dir);
+        });
     }
 }

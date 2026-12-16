@@ -242,9 +242,7 @@ where
 }
 
 fn build_root_cert_store() -> RootCertStore {
-    let mut root_store = RootCertStore::empty();
-    root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-    root_store
+    bifrost_tls::TlsConfig::build_root_cert_store()
 }
 
 impl ProxyDnsResolver {
@@ -1157,5 +1155,86 @@ mod tests {
 
         assert!(Arc::ptr_eq(&returned, &original));
         assert_eq!(cache.entries.len(), 1);
+    }
+    #[tokio::test]
+    async fn upstream_tls_trusts_custom_ca_from_bifrost_ca_bundle() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::{TcpListener, TcpStream};
+        use tokio_rustls::{TlsAcceptor, TlsConnector};
+
+        static CA_ENV_LOCK: Mutex<()> = Mutex::new(());
+        ensure_crypto_provider();
+
+        let ca = Arc::new(bifrost_tls::generate_root_ca().unwrap());
+        let generator = bifrost_tls::DynamicCertGenerator::new(Arc::clone(&ca));
+        let certified_key = generator
+            .generate_for_domain("internal.proxy.test")
+            .unwrap();
+        let server_config = bifrost_tls::TlsConfig::build_server_config(&certified_key).unwrap();
+        let acceptor = TlsAcceptor::from(server_config);
+
+        let (untrusted_config, trusted_config) = {
+            let _guard = CA_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let prev_bundle = std::env::var_os(bifrost_core::BIFROST_CA_BUNDLE_ENV);
+            std::env::remove_var(bifrost_core::BIFROST_CA_BUNDLE_ENV);
+            let untrusted = get_tls_client_config_without_alpn(false);
+
+            let bundle_path =
+                std::env::temp_dir().join(format!("bifrost-ca-test-{}.pem", uuid::Uuid::new_v4()));
+            std::fs::write(&bundle_path, ca.certificate_pem()).unwrap();
+            std::env::set_var(bifrost_core::BIFROST_CA_BUNDLE_ENV, &bundle_path);
+            let trusted = get_tls_client_config_without_alpn(false);
+
+            match prev_bundle {
+                Some(val) => std::env::set_var(bifrost_core::BIFROST_CA_BUNDLE_ENV, val),
+                None => std::env::remove_var(bifrost_core::BIFROST_CA_BUNDLE_ENV),
+            }
+            let _ = std::fs::remove_file(&bundle_path);
+            (untrusted, trusted)
+        };
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server_task = tokio::spawn(async move {
+            for _ in 0..2 {
+                let (stream, _) = listener.accept().await.unwrap();
+                let acceptor = acceptor.clone();
+                tokio::spawn(async move {
+                    if let Ok(mut tls_stream) = acceptor.accept(stream).await {
+                        let _ = tls_stream.write_all(b"ok").await;
+                        let _ = tls_stream.shutdown().await;
+                    }
+                });
+            }
+        });
+
+        let server_name =
+            tokio_rustls::rustls::pki_types::ServerName::try_from("internal.proxy.test").unwrap();
+
+        // Without the custom CA in BIFROST_CA_BUNDLE, strict verification rejects the connection.
+        let untrusted_connector = TlsConnector::from(untrusted_config);
+        let tcp = TcpStream::connect(addr).await.unwrap();
+        let err = untrusted_connector
+            .connect(server_name.clone(), tcp)
+            .await
+            .expect_err("untrusted custom CA must be rejected");
+        assert!(
+            err.to_string().contains("UnknownIssuer")
+                || err.to_string().contains("invalid peer certificate"),
+            "unexpected TLS error: {err}"
+        );
+
+        let trusted_connector = TlsConnector::from(trusted_config);
+        let tcp = TcpStream::connect(addr).await.unwrap();
+        let mut tls_stream = trusted_connector
+            .connect(server_name, tcp)
+            .await
+            .expect("custom CA in BIFROST_CA_BUNDLE should be trusted");
+        let mut buf = Vec::new();
+        tls_stream.read_to_end(&mut buf).await.unwrap();
+        assert_eq!(buf, b"ok");
+
+        server_task.await.unwrap();
     }
 }
