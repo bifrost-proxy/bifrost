@@ -1,13 +1,8 @@
 name: Full UI E2E Audit
 
 on:
-  workflow_dispatch:
-  pull_request:
-    branches: [main]
-    paths:
-      - ".github/workflows/ui-e2e-full.yml"
-  schedule:
-    - cron: "15 20 * * 6"
+  push:
+    branches: [verify/macos-proxy-577-full-4ce7384]
 
 permissions:
   contents: read
@@ -27,6 +22,14 @@ jobs:
       BIFROST_E2E_SUITE_TIMEOUT: "3600"
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: 4ce7384ae982d6861eb2a75f4713c0896dc281d6
+          persist-credentials: false
+      - name: Verify exact proxy candidate
+        run: |
+          test "$(git rev-parse HEAD)" = "4ce7384ae982d6861eb2a75f4713c0896dc281d6"
+          test "$(git rev-parse HEAD^{tree})" = "00dfa47fd6e8bead28973bc55ed8b3c8865635b4"
+          echo "Audited commit: $(git rev-parse HEAD)" >> "$GITHUB_STEP_SUMMARY"
       - uses: pnpm/action-setup@v4
       - uses: actions/setup-node@v4
         with:
