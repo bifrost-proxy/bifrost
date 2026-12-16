@@ -441,6 +441,12 @@ bifrost ca export -o ca.crt
 bifrost ca info
 ```
 
+#### Linux：区分两条证书链路
+
+- **客户端信任 Bifrost**：`bifrost ca info` 用当前 CA 的 DER 对比系统生成的 TLS 证书包。同名 CA、软链接或仅复制到锚点目录都不能证明已受信任。此状态不读取进程级覆盖，也不能代表浏览器、Java 或容器内的独立证书库。
+- **Bifrost 验证上游**：Linux HTTPS/HTTP3 转发在原有 WebPKI 公共根上增加 native 根，排除当前数据目录的抓包 CA。它不是仅使用操作系统根的策略，不会因管理员删除系统中的某个公共根而从 WebPKI 集合删除它。设置 `SSL_CERT_FILE` 或 `SSL_CERT_DIR` 会替换 native 根的默认探测；修改证书后请重启代理，已有连接池和客户端可能保留旧配置。
+- **系统安装**：`bifrost ca install` 会修改系统信任库，只在确认需要时执行。Debian、Ubuntu、Alpine 用 `/usr/local/share/ca-certificates`，SUSE 用 `/etc/pki/trust/anchors`，均由 `update-ca-certificates` 刷新。RHEL/Fedora 用 `/etc/pki/ca-trust/source/anchors`，Arch 用 `/etc/ca-certificates/trust-source/anchors`，均用 `update-ca-trust extract`。请先安装 ca-certificates 和系统工具；NixOS、OSTree 或未知布局请使用系统管理配置。若刷新失败，已复制的证书可能仍在锚点目录，应由管理员检查后再刷新。
+
 ### 规则管理
 
 ```bash

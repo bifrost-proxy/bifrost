@@ -308,6 +308,16 @@
 
 ---
 
+### TC-CCA-13：Linux CA 轮换与系统信任隔离
+
+仅在临时测试目录执行，不使用上文的启动流程，不修改主机信任库。Debian 13 可使用 `update-ca-certificates --sysroot`；先确认工具支持该参数，在临时根下准备独立的 CA 配置文件、证书目录与空钩子目录。
+
+1. 生成两份同名、不同密钥的测试根 A/B，把 A 放入临时根的本地 CA 目录，刷新该临时根。用 `openssl verify -CAfile` 指向临时导出包，应接受 A，拒绝 B。
+2. 用 B 替换 A，刷新后验证导出包包含 B，且不再含 A。仅存在同名文件或符号链接不能作为通过证据。
+3. 运行 `cargo test -p bifrost-tls --lib install::linux` 以及 `cargo test -p bifrost-proxy --lib upstream_roots`。确认空刷新不报告成功、私有根正确验证、错误主机名和当前抓包 CA 均被拒绝。覆盖其他发行版的目录与命令选择使用隔离夹具，不代表真机验证。
+
+---
+
 ## 清理
 
 测试完成后清理临时数据和导出文件：

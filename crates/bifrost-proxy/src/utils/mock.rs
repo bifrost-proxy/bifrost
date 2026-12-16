@@ -32,11 +32,8 @@ fn get_https_client() -> &'static HttpsClient {
     HTTPS_CLIENT.get_or_init(|| {
         ensure_crypto_provider();
 
-        let mut root_store = rustls::RootCertStore::empty();
-        root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-
         let config = rustls::ClientConfig::builder()
-            .with_root_certificates(root_store)
+            .with_root_certificates(crate::upstream_roots::upstream_roots())
             .with_no_client_auth();
 
         let https_connector = hyper_rustls::HttpsConnectorBuilder::new()

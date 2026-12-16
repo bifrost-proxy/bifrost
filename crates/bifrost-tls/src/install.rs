@@ -1,6 +1,10 @@
 use bifrost_core::error::{BifrostError, Result};
 use std::path::{Path, PathBuf};
+#[cfg(any(target_os = "macos", target_os = "windows"))]
 use std::process::Command;
+
+#[cfg(target_os = "linux")]
+mod linux;
 
 #[cfg(target_os = "macos")]
 use security_framework::authorization::{
@@ -118,7 +122,7 @@ impl CertInstaller {
         return self.check_status_macos();
 
         #[cfg(target_os = "linux")]
-        return self.check_status_linux();
+        return self.get_detailed_status_linux().map(|info| info.status);
 
         #[cfg(target_os = "windows")]
         return self.check_status_windows();
@@ -186,14 +190,7 @@ impl CertInstaller {
         );
 
         #[cfg(target_os = "linux")]
-        return format!(
-            "To manually install the certificate on Linux:\n\
-             1. Copy the certificate:\n\
-                sudo cp {} /usr/local/share/ca-certificates/bifrost-ca.crt\n\
-             2. Update CA certificates:\n\
-                sudo update-ca-certificates",
-            self.cert_path.display()
-        );
+        return self.linux_instructions();
 
         #[cfg(target_os = "windows")]
         return format!(
@@ -347,117 +344,6 @@ impl CertInstaller {
         run_macos_security_add_trusted_cert_gui(&self.cert_path)?;
         println!("✓ CA certificate installed and trusted successfully.");
         Ok(())
-    }
-
-    #[cfg(target_os = "linux")]
-    fn check_status_linux(&self) -> Result<CertStatus> {
-        let system_cert_path = Path::new("/usr/local/share/ca-certificates/bifrost-ca.crt");
-        let trusted_cert_link = Path::new("/etc/ssl/certs/bifrost-ca.pem");
-
-        if system_cert_path.exists() {
-            if trusted_cert_link.exists() || self.check_cert_in_bundle_linux() {
-                Ok(CertStatus::InstalledAndTrusted)
-            } else {
-                Ok(CertStatus::InstalledNotTrusted)
-            }
-        } else {
-            Ok(CertStatus::NotInstalled)
-        }
-    }
-
-    #[cfg(target_os = "linux")]
-    fn check_cert_in_bundle_linux(&self) -> bool {
-        let ca_bundle = Path::new("/etc/ssl/certs/ca-certificates.crt");
-        if ca_bundle.exists() {
-            if let Ok(content) = std::fs::read_to_string(ca_bundle) {
-                return content.contains("Bifrost CA");
-            }
-        }
-        false
-    }
-
-    #[cfg(target_os = "linux")]
-    fn get_detailed_status_linux(&self) -> Result<CertSystemInfo> {
-        let system_cert_path = PathBuf::from("/usr/local/share/ca-certificates/bifrost-ca.crt");
-        let trusted_cert_link = Path::new("/etc/ssl/certs/bifrost-ca.pem");
-
-        if system_cert_path.exists() {
-            let is_trusted = trusted_cert_link.exists() || self.check_cert_in_bundle_linux();
-            Ok(CertSystemInfo {
-                status: if is_trusted {
-                    CertStatus::InstalledAndTrusted
-                } else {
-                    CertStatus::InstalledNotTrusted
-                },
-                keychain_location: Some("System CA Store".to_string()),
-                system_cert_path: Some(system_cert_path),
-                fingerprint_match: Some(true),
-            })
-        } else {
-            Ok(CertSystemInfo {
-                status: CertStatus::NotInstalled,
-                keychain_location: None,
-                system_cert_path: None,
-                fingerprint_match: None,
-            })
-        }
-    }
-
-    #[cfg(target_os = "linux")]
-    fn install_linux(&self) -> Result<()> {
-        if !self.cert_path.exists() {
-            return Err(BifrostError::NotFound(format!(
-                "Certificate file not found: {}",
-                self.cert_path.display()
-            )));
-        }
-
-        println!("Installing CA certificate to system trust store...");
-        println!("This requires administrator privileges.");
-
-        let copy_status = Command::new("sudo")
-            .args([
-                "cp",
-                self.cert_path.to_str().unwrap_or(""),
-                "/usr/local/share/ca-certificates/bifrost-ca.crt",
-            ])
-            .status();
-
-        match copy_status {
-            Ok(status) if status.success() => {}
-            Ok(_) => {
-                return Err(BifrostError::Tls(
-                    "Failed to copy certificate to system directory".to_string(),
-                ))
-            }
-            Err(e) => {
-                return Err(BifrostError::Tls(format!(
-                    "Failed to execute copy command: {}",
-                    e
-                )))
-            }
-        }
-
-        let update_status = Command::new("sudo")
-            .args(["update-ca-certificates"])
-            .status();
-
-        match update_status {
-            Ok(status) => {
-                if status.success() {
-                    println!("✓ CA certificate installed and trusted successfully.");
-                    Ok(())
-                } else {
-                    Err(BifrostError::Tls(
-                        "Failed to update CA certificates".to_string(),
-                    ))
-                }
-            }
-            Err(e) => Err(BifrostError::Tls(format!(
-                "Failed to execute update-ca-certificates: {}",
-                e
-            ))),
-        }
     }
 
     #[cfg(target_os = "windows")]
@@ -1114,52 +1000,6 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn test_check_status_linux_not_installed() {
-        // A fresh installer pointed at a non-existent cert in a temp dir; the
-        // system CA path /usr/local/share/ca-certificates/bifrost-ca.crt does
-        // not contain our temp cert, so status resolves to NotInstalled unless
-        // the host happens to have a real bifrost CA installed.
-        let dir = tempdir().expect("Failed to create temp dir");
-        let cert_path = dir.path().join("bifrost-ca.crt");
-        std::fs::write(&cert_path, "dummy").unwrap();
-        let installer = CertInstaller::new(&cert_path);
-        // Just assert it returns Ok and a well-formed status (don't assume host
-        // state — CI runners shouldn't have bifrost CA installed system-wide).
-        let status = installer.check_status().unwrap();
-        assert!(matches!(
-            status,
-            CertStatus::NotInstalled
-                | CertStatus::InstalledNotTrusted
-                | CertStatus::InstalledAndTrusted
-        ));
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn test_get_detailed_status_linux() {
-        let dir = tempdir().expect("Failed to create temp dir");
-        let cert_path = dir.path().join("bifrost-ca.crt");
-        std::fs::write(&cert_path, "dummy").unwrap();
-        let installer = CertInstaller::new(&cert_path);
-        let info = installer.get_detailed_status().unwrap();
-        // status field is always populated; on a clean runner this is NotInstalled.
-        assert!(info.status.is_installed() || !info.status.is_installed());
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn test_check_cert_in_bundle_linux_helper() {
-        let dir = tempdir().expect("Failed to create temp dir");
-        let cert_path = dir.path().join("bifrost-ca.crt");
-        let installer = CertInstaller::new(&cert_path);
-        // The real /etc/ssl/certs/ca-certificates.crt likely won't contain the
-        // "Bifrost CA" marker on a CI runner, so this returns false. Either way
-        // it must return a bool without panicking.
-        let _ = installer.check_cert_in_bundle_linux();
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
     fn test_install_linux_missing_cert_errors() {
         // install_and_trust dispatches to install_linux on Linux. With a missing
         // cert file it should return NotFound before invoking sudo.
@@ -1225,92 +1065,5 @@ mod tests {
             parse_windows_certutil_thumbprint("  Cert Hash(sha1): aa bb  "),
             None
         );
-    }
-
-    #[test]
-    #[cfg(target_os = "linux")]
-    fn test_check_status_linux_smoke() {
-        let dir = tempdir().expect("Failed to create temp dir");
-        let cert_path = dir.path().join("dummy.crt");
-        let installer = CertInstaller::new(&cert_path);
-
-        let status = installer
-            .check_status()
-            .expect("check_status should not fail on Linux");
-        match status {
-            CertStatus::NotInstalled
-            | CertStatus::InstalledNotTrusted
-            | CertStatus::InstalledAndTrusted => {}
-        }
-    }
-
-    #[test]
-    #[cfg(target_os = "linux")]
-    fn test_get_detailed_status_linux_smoke() {
-        let dir = tempdir().expect("Failed to create temp dir");
-        let cert_path = dir.path().join("dummy.crt");
-        let installer = CertInstaller::new(&cert_path);
-
-        let info = installer
-            .get_detailed_status()
-            .expect("get_detailed_status should not fail on Linux");
-        match info.status {
-            CertStatus::NotInstalled
-            | CertStatus::InstalledNotTrusted
-            | CertStatus::InstalledAndTrusted => {}
-        }
-    }
-
-    #[test]
-    #[cfg(target_os = "linux")]
-    fn test_install_linux_uses_sudo_stub_and_succeeds() {
-        use std::env;
-        use std::fs;
-        use std::os::unix::fs::PermissionsExt;
-
-        let dir = tempdir().expect("Failed to create temp dir");
-        let cert_path = dir.path().join("bifrost-ca.crt");
-        let sudo_path = dir.path().join("sudo");
-        let log_path = dir.path().join("sudo.log");
-
-        // 准备一个假的 sudo，可记录调用参数并总是返回成功。
-        fs::write(
-            &sudo_path,
-            "#!/bin/sh\n".to_string() + "echo \"$@\" >> \"$BIFROST_TEST_SUDO_LOG\"\n" + "exit 0\n",
-        )
-        .expect("failed to write sudo stub");
-        let mut perms = fs::metadata(&sudo_path)
-            .expect("failed to stat sudo stub")
-            .permissions();
-        perms.set_mode(0o755);
-        fs::set_permissions(&sudo_path, perms).expect("failed to chmod sudo stub");
-
-        // 写入一个假的证书文件，避免 NotFound 早退。
-        fs::write(&cert_path, "dummy cert").expect("failed to write dummy cert");
-
-        let old_path = env::var_os("PATH");
-        let mut new_path = std::ffi::OsString::from(dir.path());
-        if let Some(ref old) = old_path {
-            new_path.push(":");
-            new_path.push(old);
-        }
-        env::set_var("PATH", &new_path);
-        env::set_var("BIFROST_TEST_SUDO_LOG", &log_path);
-
-        let installer = CertInstaller::new(&cert_path);
-        let result = installer.install_and_trust();
-
-        // 还原环境变量。
-        match old_path {
-            Some(old) => env::set_var("PATH", old),
-            None => env::remove_var("PATH"),
-        }
-        env::remove_var("BIFROST_TEST_SUDO_LOG");
-
-        // 期望逻辑路径执行成功，且我们的 sudo stub 被调用过。
-        result.expect("install_and_trust with sudo stub should succeed");
-        let log = fs::read_to_string(&log_path).expect("sudo stub log should exist");
-        assert!(log.contains("cp"));
-        assert!(log.contains("update-ca-certificates"));
     }
 }
