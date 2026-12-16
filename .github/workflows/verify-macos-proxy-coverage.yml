@@ -1,0 +1,366 @@
+name: "#577 supplemental macOS native changed-line coverage"
+
+on:
+  push:
+    branches: [verify/macos-proxy-577-coverage-a616440]
+
+permissions:
+  contents: read
+  actions: read
+  pull-requests: read
+
+jobs:
+  coverage:
+    name: "Apple production executable + immutable Linux evidence | distinct source lines"
+    if: github.repository == 'bifrost-proxy/bifrost'
+    runs-on: macos-26
+    timeout-minutes: 74
+    env:
+      BASE: 6c392481b229565188e930e217403974ba4e2b6d
+      SOURCE: a6164407bb2df8eafe3a5aa878872997b1acea66
+      SOURCE_TREE: 9776de7dc0de1e586dc9304d1b7bf55496838565
+      SKIP_FRONTEND_BUILD: "1"
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_BUILD_JOBS: "3"
+      CARGO_NET_RETRY: "6"
+      CARGO_HTTP_MULTIPLEXING: "false"
+      BIFROST_DISABLE_TRAY: "1"
+      BIFROST_SYSTEM_PROXY_DISABLE_LAUNCHD_INSTALL: "1"
+      BIFROST_SYNC_DISABLE_AUTO_LOGIN_PROMPT: "1"
+      TARGET: aarch64-apple-darwin
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: a6164407bb2df8eafe3a5aa878872997b1acea66
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Check the hosted runner and exact production sources
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$SOURCE"
+          test "$(git rev-parse HEAD^{tree})" = "$SOURCE_TREE"
+          test "$(git merge-base "$SOURCE" "$BASE")" = "$BASE"
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          test "$RUNNER_OS" = macOS
+          test "$GITHUB_REPOSITORY" = bifrost-proxy/bifrost
+          test "$(uname -m)" = arm64
+          test "$(id -u)" != 0
+          test -z "$(git status --porcelain --untracked-files=no)"
+          OUT="$RUNNER_TEMP/production-line-check"
+          mkdir -p "$OUT"/{profiles,private,reports}
+          echo "OUT=$OUT" >> "$GITHUB_ENV"
+          sw_vers
+      - name: Authenticate the exact PR coverage archive
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const fs=require("node:fs"), path=require("node:path"), crypto=require("node:crypto")
+            const info=context.repo
+            const current=(await github.rest.repos.getBranch({...info, branch:"main"})).data
+            const pr=(await github.rest.pulls.get({...info,pull_number:577})).data
+            if (current.commit.sha!=="6c392481b229565188e930e217403974ba4e2b6d"||pr.head.sha!=="a6164407bb2df8eafe3a5aa878872997b1acea66"||pr.base.sha!=="6c392481b229565188e930e217403974ba4e2b6d"||pr.merge_commit_sha!=="cc3ed9b3e443d3fe593207ee6863230f6d5020e5"||!pr.draft||pr.state!=="open") throw Error("base or draft changed")
+            const id=49887816478, aid=17044555367
+            const digest="sha256:7341e154f1576dc24e73d6de38b65322421dd3022ec28b879c0575607b51c12c"
+            const run=(await github.rest.actions.getWorkflowRun({...info,run_id:id})).data
+            const a=(await github.rest.actions.getArtifact({...info,artifact_id:aid})).data
+            if (run.head_repository.id!==1168971737||run.repository.id!==1168971737||
+                run.path!==".github/workflows/ci.yml"||run.head_sha!==pr.head.sha||
+                run.event!=="pull_request"||run.conclusion!=="success"||
+                a.workflow_run.id!==id||a.workflow_run.head_sha!==pr.head.sha||a.expired||
+                a.workflow_run.repository_id!==1168971737||a.workflow_run.head_repository_id!==1168971737||
+                a.name!=="coverage-report-linux"||a.digest!==digest) throw Error("unverified upstream Linux coverage")
+            const {data}=await github.rest.actions.downloadArtifact({...info,artifact_id:aid,archive_format:"zip"})
+            const buf=Buffer.from(data)
+            if ("sha256:"+crypto.createHash("sha256").update(buf).digest("hex")!==digest) throw Error("invalid ZIP digest")
+            fs.writeFileSync(path.join(process.env.OUT,"linux.zip"),buf,{flag:"wx",mode:0o600})
+            core.info([pr.head.sha,id,aid,digest].join(" "))
+      - name: Independently replay the Linux 90 percent diff gate
+        shell: bash
+        run: |
+          set -euo pipefail
+          unzip -p "$OUT/linux.zip" lcov.info > "$OUT/linux.info"
+          unzip -p "$OUT/linux.zip" changed-lines.json > "$OUT/linux-ci.json"
+          python3 -I -B scripts/ci/coverage-diff.py "$OUT/linux.info" --base-ref "$BASE" --threshold 90 --json-output "$OUT/reports/linux.json"
+          python3 -I -B - <<'PY'
+          import json, os, pathlib
+          d=pathlib.Path(os.environ['OUT'])
+          data=json.loads((d/'reports/linux.json').read_text())
+          assert data==json.loads((d/'linux-ci.json').read_text()), 'Linux official replay mismatch'
+          assert (data['covered'],data['total'])==(767,820)
+          prefix='crates/bifrost-core/src/system_proxy/'
+          assert set(data['unmeasured_files']) == {prefix+p for p in (
+              'macos_manager.rs','macos_preferences/native.rs',
+              'macos_preferences/native/inventory.rs','macos_preferences/native/transaction.rs')}
+          print('Linux official LCOV replay matches, 4 missing files require native measurements.')
+          PY
+      - name: Pin rustc 1.100.1 and matching LLVM coverage tools
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! command -v rustup >/dev/null 2>&1; then
+            curl --proto '=https' --tlsv1.2 --retry 10 --retry-connrefused --location --silent --show-error --fail https://sh.rustup.rs | sh -s -- --default-toolchain none -y
+            echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+            export PATH="$HOME/.cargo/bin:$PATH"
+          fi
+          for i in 1 2 3; do
+            if rustup toolchain install 1.100.1 --target "$TARGET" --profile minimal --component llvm-tools-preview --no-self-update; then break; fi
+            test "$i" -lt 3
+            sleep "$((i*18))"
+          done
+          export RUSTUP_TOOLCHAIN=1.100.1
+          rustc -Vv | tee "$OUT/reports/toolchain.txt"
+          grep -Fx 'host: aarch64-apple-darwin' "$OUT/reports/toolchain.txt"
+          grep -Fx 'release: 1.100.1' "$OUT/reports/toolchain.txt"
+          LLVM="$(rustc --print sysroot)/lib/rustlib/$TARGET/bin"
+          "$LLVM/llvm-cov" --version
+          "$LLVM/llvm-profdata" --version
+          echo "RUSTUP_TOOLCHAIN=1.100.1" >> "$GITHUB_ENV"
+          echo "LLVM=$LLVM" >> "$GITHUB_ENV"
+      - name: Prepare native dependencies using the CI preparation script
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash scripts/ci/prepare-sherpa-onnx-archive.sh "$TARGET" static --stage-link-dir
+      - name: Build the real CLI without fixture I/O or test cfg
+        shell: bash
+        run: |
+          set -euo pipefail
+          cat > "$OUT/instrument" <<'SH'
+          #!/bin/bash
+          set -euo pipefail
+          case " $* " in
+            *" --crate-name bifrost_core "*|*" --crate-name bifrost_cli "*|*" --crate-name bifrost "*) exec "$@" -C instrument-coverage ;;
+            *) exec "$@" ;;
+          esac
+          SH
+          chmod 700 "$OUT/instrument"
+          export RUSTC_WORKSPACE_WRAPPER="$OUT/instrument"
+          cargo build --locked -p bifrost-cli --bin bifrost --target "$TARGET"
+          bin="$GITHUB_WORKSPACE/target/$TARGET/debug/bifrost"
+          test -x "$bin"
+          if LC_ALL=C grep -aFq 'BIFROST_PROXY_TEST_IO_CAPABILITY_V1' "$bin"; then exit 1; fi
+          test -z "$(git status --porcelain --untracked-files=no)"
+          echo "BIFROST_BIN=$bin" >> "$GITHUB_ENV"
+          shasum -a 256 "$bin" > "$OUT/executable.sha256"
+          cut -d' ' -f1 "$OUT/executable.sha256" | tee "$OUT/reports/executable.sha256"
+      - name: Freeze all instrumentable changed production lines before exercising tested code
+        shell: bash
+        run: |
+          set -euo pipefail
+          cat > "$OUT/export" <<'SH'
+          #!/bin/bash
+          set -euo pipefail
+          phase="$1"
+          dir="$OUT/profiles/$phase"
+          shasum -a 256 -c "$OUT/executable.sha256" >/dev/null
+          count="$(find "$dir" -maxdepth 1 -type f -name '*.profraw' | wc -l | tr -d ' ')"
+          echo "$phase: $count raw profile files"
+          test "$count" -gt 0
+          if [[ "$phase" == direct ]]; then
+            test "$(find "$dir" -maxdepth 1 -user root -type f -name '*.profraw' | wc -l | tr -d ' ')" = "$count"
+          fi
+          "$LLVM/llvm-profdata" merge -sparse --failure-mode=all "$dir"/*.profraw -o "$OUT/$phase.profdata" 2>"$OUT/$phase-profdata.log"
+          "$LLVM/llvm-cov" export "$BIFROST_BIN" -instr-profile="$OUT/$phase.profdata" -format=lcov -skip-functions >"$OUT/$phase.info" 2>"$OUT/$phase-cov.log"
+          warnings="$(cat "$OUT/$phase-profdata.log" "$OUT/$phase-cov.log" | wc -l | tr -d ' ')"
+          echo "$phase $count profiles $warnings diagnostic-lines" | tee -a "$OUT/reports/collection.txt"
+          if [[ "$warnings" != 0 ]]; then echo "::warning::Check for missing or malformed $phase profiles, no credit for unavailable hits"; fi
+          SH
+          cat > "$OUT/check.py" <<'PY'
+          import hashlib, json, os, pathlib, runpy, sys
+          p=pathlib.Path
+          out=p(os.environ['OUT'])
+          reports=out/'reports'
+          gate=runpy.run_path('scripts/ci/coverage-diff.py')
+          base=os.environ['BASE']
+          linux=json.loads((reports/'linux.json').read_text())
+          missing=set(linux['unmeasured_files'])
+          all_changes=gate['parse_diff'](gate['git_diff'](base))
+          changed,_=gate['exclude_unchanged_moved_blocks'](all_changes,gate['changed_base_sources'](base))
+          changed=gate['exclude_non_executable_rust_lines'](gate['exclude_inline_test_modules'](changed))
+          changed={f:v for f,v in changed.items() if gate['is_production_rust_path'](f)}
+          assert sorted(changed)==linux['changed_production_files']
+          changes={f:v for f,v in changed.items() if v}
+          assert len(changes)==25
+          def dump(name,data):
+              (reports/(name+'.json')).write_text(json.dumps(data,sort_keys=True,indent=2)+'\n')
+          def load(name):
+              data=gate['parse_lcov']((out/(name+'.info')).read_text())
+              return {f:{n:v for n,v in data.get(f,{}).items() if n in ns} for f,ns in changes.items()}
+          def mask(data):
+              return {f:sorted(v) for f,v in data.items()}
+          def combine(*maps):
+              result={f:{} for f in changes}
+              for values in maps:
+                  for f,lines in values.items():
+                      for n,hits in lines.items():
+                          result[f][n]=max(result[f].get(n,0),int(hits>0))
+              return result
+          def emit(name,data):
+              with (reports/(name+'.info')).open('w') as dst:
+                  for f,lines in sorted(data.items()):
+                      if lines:
+                          print('SF:'+f,file=dst)
+                          for n,v in sorted(lines.items()):
+                              print('DA:'+str(n)+','+str(int(v>0)),file=dst)
+                          print('end_of_record',file=dst)
+              result=gate['evaluate_changed_coverage'](changes,data)
+              native=gate['evaluate_changed_coverage']({f:changes[f] for f in missing},data)
+              dump(name+'-detail',dict(full=result,apple_four=native))
+              print(name,'all',result['covered'],result['total'],'native four',native['covered'],native['total'])
+              for row in native['files']:
+                  print(name,row['file'],row['covered'],row['total'],'misses',row['missed_lines'])
+              return result
+          def count(data):
+              return sum(map(len,data.values()))
+          lin=load('linux')
+          apple=load('freeze')
+          assert count(lin)==linux['total']
+          assert {f for f in missing if apple[f]}==missing, 'an Apple-only file was not instrumented'
+          frozen=combine(lin,apple)
+          assert all(frozen[f] for f in missing)
+          assert count(frozen)>count(lin)
+          identity=dict(base=base,head=os.environ['SOURCE'],tree=os.environ['SOURCE_TREE'],
+                        linux_archive=17044555367,binary=(reports/'executable.sha256').read_text().strip())
+          denom=dict(identity,linux=mask(lin),apple=mask(apple),unique=mask(frozen),
+                     not_instrumentable={f:sorted(changes[f]-v.keys()) for f,v in frozen.items()})
+          if sys.argv[1]=='freeze':
+              dump('denominator',denom)
+              print('FROZEN before testing: Linux, Apple, used by both, union, Apple four:',
+                    count(lin),count(apple),count(lin)+count(apple)-count(frozen),count(frozen),sum(len(apple[f]) for f in missing))
+              print('No bootstrap hits carried forward.')
+              sys.exit(0)
+          assert json.loads((reports/'denominator.json').read_text())==denom
+          emit('linux-subset',lin)
+          phases={}
+          for name in sys.argv[2:]:
+              phases[name]=load(name)
+              assert mask(phases[name])==mask(apple), name+' instrumentable line drift'
+              emit(name,phases[name])
+          native=combine(*phases.values())
+          union=combine(lin,native)
+          assert mask(union)==mask(frozen)
+          emit('apple',native)
+          result=emit('union',union)
+          assert result['total']==count(frozen)
+          assert sum(v>0 for m in union.values() for v in m.values())==result['covered']
+          print('Unique Linux + Apple result: %.2f%% (%d/%d)'%(result['percent'],result['covered'],result['total']))
+          # Do not assume line hits prove exact call counts, serializability or elapsed time.
+          direct=gate['parse_lcov']((out/'direct.info').read_text())
+          checks={}
+          for fname,needles in (
+            ('macos_preferences/native.rs',('unsafe { SCPreferencesCommitChanges(self.preferences.0)','unsafe { SCPreferencesApplyChanges(self.preferences.0)')),
+            ('macos_preferences/native/transaction.rs',('self.scope.finish(self.session.inventory','unsafe { SCPreferencesPathSetValue(self.session.preferences','set_bypass(values.0,'))):
+              path='crates/bifrost-core/src/system_proxy/'+fname
+              lines=p(path).read_text().splitlines()
+              for needle in needles:
+                  idx,=[i for i,line in enumerate(lines,1) if needle in line]
+                  checks[fname+':'+str(idx)]=direct[path].get(idx,0)>0
+          print('Direct sentinel lines reached:',checks)
+          dump('direct-observations',checks)
+          assert all(checks.values()), 'missing Direct path coverage'
+          PY
+          mkdir -p "$OUT/profiles/freeze"
+          BIFROST_DATA_DIR="$OUT/private/version" LLVM_PROFILE_FILE="$OUT/profiles/freeze/%p-%m.profraw" "$BIFROST_BIN" --version
+          bash "$OUT/export" freeze
+          python3 -I -B "$OUT/check.py" freeze
+          shasum -a 256 "$OUT/reports/denominator.json" | tee "$OUT/frozen.sha256"
+          cut -d' ' -f1 "$OUT/frozen.sha256" > "$OUT/reports/denominator.sha256"
+      - name: Genuine Direct and non-root acceptance on a disposable runner only
+        shell: bash
+        env:
+          BIFROST_NATIVE_PROXY_CI: "1"
+          PROXY_PORT: "18889"
+        run: |
+          set -euo pipefail
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          test "$RUNNER_OS" = macOS
+          test "$GITHUB_REPOSITORY" = bifrost-proxy/bifrost
+          test "$(id -u)" != 0
+          python3 -I -B scripts/ci/macos_proxy_benchmark.py inventory > "$OUT/inventory.json"
+          python3 -I -B - <<'PY'
+          import json, os, pathlib
+          inv=json.loads((pathlib.Path(os.environ['OUT'])/'inventory.json').read_text())
+          assert inv['enabled_services']==1, 'unexpected topology, stopping'
+          print('Disposable real runner: one eligible target; no UI latency measurement')
+          PY
+          export BIFROST_E2E_REPORT_DIR="$OUT/private"
+          for phase in direct nonroot; do
+            test -z "$(git status --porcelain --untracked-files=no)"
+            shasum -a 256 -c "$OUT/executable.sha256" >/dev/null
+            script=test_system_proxy_reconcile_stability.sh
+            if [[ "$phase" == nonroot ]]; then script=test_system_proxy_nonroot_recovery.sh; fi
+            # Keep the stock script's clean environment and privilege boundaries.
+            # Direct uses LLVM's default profile filename in the phase directory.
+            dir="$OUT/profiles/$phase"
+            mkdir "$dir"
+            log="$OUT/private/$phase.log"
+            if ! (cd "$dir" && LLVM_PROFILE_FILE="$dir/%p-%m.profraw" /bin/bash "$GITHUB_WORKSPACE/e2e-tests/tests/$script") >"$log" 2>&1; then
+              echo "Native $phase failed; not retried."
+              grep -E '^PASS: (SC readback|real unhealthy|stable healthy|product stopped|ordinary non-root)' "$log" || true
+              exit 1
+            fi
+            test "$(grep -c '^PASS: SC readback matches independent settings' "$log")" = 3
+            grep '^PASS: real unhealthy core' "$log"
+            grep '^PASS: stable healthy core' "$log"
+            grep '^PASS: converged system proxy' "$log"
+            if [[ "$phase" == direct ]]; then
+              grep '^PASS: product stopped routing' "$log"
+            else
+              grep '^PASS: ordinary non-root product' "$log"
+              grep '^PASS: privileged fixture cleanup' "$log"
+              if grep -q 'INCOMPLETE RESTORATION' "$log"; then echo 'Non-root: dormant endpoint residue before fixture cleanup'; fi
+            fi
+            bash "$OUT/export" "$phase"
+          done
+      - name: Real no-proxy detached restart and markerless discovery
+        shell: bash
+        run: |
+          set -euo pipefail
+          for phase in cli_proxy_environment status_runtime_discovery; do
+            shasum -a 256 -c "$OUT/executable.sha256" >/dev/null
+            dir="$OUT/profiles/$phase"
+            mkdir "$dir"
+            log="$OUT/private/$phase.log"
+            if ! (cd "$dir" && LLVM_PROFILE_FILE="$dir/%p-%m.profraw" /bin/bash "$GITHUB_WORKSPACE/e2e-tests/tests/test_${phase}_e2e.sh") >"$log" 2>&1; then
+              echo "Failed: $phase"
+              exit 1
+            fi
+            if [[ "$phase" == cli_proxy_environment ]]; then
+              grep 'PASS: cli-proxy environment covers' "$log"
+            else
+              grep -q 'stop terminated the recovered daemon' "$log"
+              echo 'PASS: markerless discovery and stop'
+            fi
+            bash "$OUT/export" "$phase"
+          done
+      - name: Merge by source line, verify freeze and apply unchanged 90 percent gate
+        shell: bash
+        run: |
+          set -euo pipefail
+          shasum -a 256 -c "$OUT/frozen.sha256"
+          shasum -a 256 -c "$OUT/executable.sha256"
+          test -z "$(git status --porcelain --untracked-files=no)"
+          python3 -I -B "$OUT/check.py" collect direct nonroot cli_proxy_environment status_runtime_discovery
+          python3 -I -B scripts/ci/coverage-diff.py "$OUT/reports/union.info" --base-ref "$BASE" --threshold 90 --json-output "$OUT/reports/union.json"
+          python3 -I -B - <<'PY'
+          import json, os, pathlib
+          p=pathlib.Path(os.environ['OUT'])/'reports'
+          actual=json.loads((p/'union.json').read_text())
+          derived=json.loads((p/'union-detail.json').read_text())['full']
+          assert not actual['unmeasured_files']
+          assert actual['total']>820 and actual['percent']>=90
+          assert all(actual[k]==v for k,v in derived.items())
+          assert all(row.endswith(' 0 diagnostic-lines') for row in (p/'collection.txt').read_text().splitlines())
+          print('All changed production Rust files measured in the union; this is not a GUI, performance or per-file gate.')
+          PY
+      - name: Upload only source line maps, summaries and checksums
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: macos-production-coverage-577-a616440
+          path: ${{ runner.temp }}/production-line-check/reports/
+          if-no-files-found: error
+          retention-days: 14
