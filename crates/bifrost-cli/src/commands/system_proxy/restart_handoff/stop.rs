@@ -58,28 +58,34 @@ fn stop_until_exit(
     elapsed: impl Fn() -> Duration,
     wait: impl Fn(Duration),
 ) -> Result<()> {
-    let mut signal = Some(Signal::SIGTERM);
+    let mut sent_term = false;
     let mut escalated = false;
     loop {
-        let time = elapsed();
-        if signal.is_none() && time >= Duration::from_secs(25) && !escalated {
-            signal = Some(Signal::SIGKILL);
-            escalated = true;
-        }
-        match inspect()? {
+        let identity = inspect()?;
+        match identity {
             ProcessIdentityStatus::Exited => return Ok(()),
-            ProcessIdentityStatus::Alive => {}
-            ProcessIdentityStatus::Reused | ProcessIdentityStatus::Unknown => {
-                return Err(invalid_owner())
-            }
+            ProcessIdentityStatus::Reused => return Err(invalid_owner()),
+            ProcessIdentityStatus::Unknown if !sent_term => return Err(invalid_owner()),
+            ProcessIdentityStatus::Alive | ProcessIdentityStatus::Unknown => {}
         }
+        let time = elapsed();
         if time >= Duration::from_secs(30) {
             return Err(BifrostError::Config(
                 "Timed out waiting for verified restart owner to exit".into(),
             ));
         }
-        if let Some(signal) = signal.take() {
-            send(signal)?;
+        // macOS kill(pid, 0) may succeed on a zombie while the live-only
+        // start-time read returns nothing. Once TERM has been sent, an
+        // inconclusive observation can only wait for confirmation. Never
+        // treat it as an exit or use it to send a signal.
+        if identity == ProcessIdentityStatus::Alive {
+            if !sent_term {
+                send(Signal::SIGTERM)?;
+                sent_term = true;
+            } else if !escalated && time >= Duration::from_secs(25) {
+                send(Signal::SIGKILL)?;
+                escalated = true;
+            }
         }
         wait(Duration::from_millis(
             if time < Duration::from_millis(200) {
@@ -118,6 +124,86 @@ mod tests {
             } else {
                 assert_eq!(signals, [Signal::SIGTERM]);
             }
+        }
+    }
+
+    fn run_stop_timeline(
+        samples: &[(u64, Option<ProcessIdentityStatus>)],
+    ) -> (Result<()>, Vec<(u64, Signal)>, usize) {
+        let time = Cell::new(0);
+        let observed = Cell::new(0);
+        let mut signals = Vec::new();
+        let result = stop_until_exit(
+            || {
+                let (millis, status) = samples[observed.get()];
+                observed.set(observed.get() + 1);
+                time.set(millis);
+                status.ok_or_else(invalid_owner)
+            },
+            |signal| {
+                signals.push((time.get(), signal));
+                Ok(())
+            },
+            || Duration::from_millis(time.get()),
+            |_| {},
+        );
+        (result, signals, observed.get())
+    }
+
+    #[test]
+    fn observed_exit_after_transient_unknown_can_complete_graceful_stop() {
+        let (result, signals, checked) =
+            run_stop_timeline(&[(0, Some(Alive)), (5, Some(Unknown)), (10, Some(Exited))]);
+        assert!(result.is_ok(), "{result:?}");
+        assert_eq!(signals, [(0, Signal::SIGTERM)]);
+        assert_eq!(checked, 3);
+    }
+
+    #[test]
+    fn consecutive_unknown_after_term_cannot_escalate_or_prove_exit() {
+        let (result, signals, checked) = run_stop_timeline(&[
+            (0, Some(Alive)),
+            (24_999, Some(Unknown)),
+            (25_000, Some(Unknown)),
+            (29_999, Some(Unknown)),
+            (30_000, Some(Unknown)),
+        ]);
+        assert!(result.unwrap_err().to_string().contains("Timed out"));
+        assert_eq!(signals, [(0, Signal::SIGTERM)]);
+        assert_eq!(checked, 5);
+    }
+
+    #[test]
+    fn only_a_fresh_exact_match_allows_escalation_after_unknown() {
+        let (result, signals, checked) = run_stop_timeline(&[
+            (0, Some(Alive)),
+            (25_000, Some(Unknown)),
+            (25_100, Some(Alive)),
+            (25_200, Some(Unknown)),
+            (25_300, Some(Exited)),
+        ]);
+        assert!(result.is_ok(), "{result:?}");
+        assert_eq!(signals, [(0, Signal::SIGTERM), (25_100, Signal::SIGKILL)]);
+        assert_eq!(checked, 5);
+    }
+
+    #[test]
+    fn no_signal_before_verified_term_or_after_reuse_or_supersession() {
+        let (result, signals, checked) = run_stop_timeline(&[(0, Some(Unknown)), (5, Some(Alive))]);
+        assert!(result.is_err());
+        assert!(signals.is_empty());
+        assert_eq!(checked, 1);
+
+        for status in [Some(Reused), None] {
+            let (result, signals, checked) = run_stop_timeline(&[
+                (0, Some(Alive)),
+                (25_000, Some(Unknown)),
+                (25_100, status),
+                (25_200, Some(Exited)),
+            ]);
+            assert!(result.is_err(), "{status:?}");
+            assert_eq!(signals, [(0, Signal::SIGTERM)]);
+            assert_eq!(checked, 3);
         }
     }
 

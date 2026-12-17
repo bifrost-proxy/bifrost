@@ -553,18 +553,19 @@ test_restart_without_system_proxy_cross_platform() {
         return
     fi
 
-    local new_pid=""
+    local new_pid="" replacement_ready=0
     for _ in $(seq 1 250); do
         new_pid="$(read_runtime_pid)"
         if [[ -n "${new_pid}" && "${new_pid}" != "${old_pid}" ]] \
             && kill -0 "${new_pid}" 2>/dev/null \
             && curl -fsS "http://127.0.0.1:${PROXY_PORT}/_bifrost/api/proxy/address" >/dev/null 2>&1; then
+            replacement_ready=1
             break
         fi
         sleep 0.2
     done
 
-    if [[ -n "${new_pid}" && "${new_pid}" != "${old_pid}" ]]; then
+    if [[ "${replacement_ready}" == 1 ]]; then
         _log_pass "bifrost restart without system proxy starts a fresh daemon"
     else
         _log_fail "bifrost restart without system proxy starts a fresh daemon" "new runtime pid and ready Admin API" "old_pid=${old_pid}; new_pid=${new_pid}; output=${restart_output}; restart_log=$(tail -n 160 "${TEST_DATA_DIR}/logs/restart.log" 2>/dev/null || true)"
@@ -576,10 +577,11 @@ test_restart_without_system_proxy_cross_platform() {
         worker_pid="$(printf '%s' "$restart_output" | sed -nE 's/.*orphan_pid=([0-9]+).*/\1/p' | head -1)"
         if [[ -n "$worker_pid" && "$worker_pid" != "$new_pid" ]] \
             && grep -Fq "pid=$worker_pid macOS restart worker entered after exec" "$TEST_DATA_DIR/logs/restart.log" \
-            && grep -Fq "pid=$worker_pid snapshot: old_pid=Some($old_pid)" "$TEST_DATA_DIR/logs/restart.log"; then
+            && grep -Fq "pid=$worker_pid snapshot: old_pid=Some($old_pid)" "$TEST_DATA_DIR/logs/restart.log" \
+            && grep -Fq "pid=$worker_pid run_stop ok" "$TEST_DATA_DIR/logs/restart.log"; then
             _log_pass "macOS restart snapshot belongs to a fresh detached exec"
         else
-            _log_fail "pre-snapshot restart admission" "same fresh worker PID for admission and snapshot" "$restart_output"
+            _log_fail "pre-snapshot restart admission" "same fresh worker PID for admission, snapshot and confirmed stop" "$restart_output"
         fi
     fi
 

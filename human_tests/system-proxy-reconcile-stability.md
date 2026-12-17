@@ -117,6 +117,12 @@ lsof -nP -iTCP:18889 -sTCP:LISTEN || true
 
 **重启专项回归（隔离 macOS）**：先记录有效代理，使用正常二进制原样跑 `test_cli_proxy_environment_e2e.sh` 和 `test_stop_restart_shutdown_marker.sh`。检查 `Restart scheduled` 在旧 daemon 停止前返回，worker 的 exec 与快照记录 PID 相同，替代进程 PID 不同且监听就绪；前后有效代理未改变、无 `performForkChildInitialize` 崩溃。另用明确启用测试 I/O 的专用副本，在关闭 lifecycle helper 后仅对 fixture 持有代理，观察阶段移走临时副本令第二次 exec 失败，核对旧进程已退出、同一代的 HTTP/HTTPS/绕过字段精确恢复且无残留 handoff。第一阶段就不能 exec 时旧实例必须存活。另测延迟启动、同代新 PID / 旧 PID 被重用、更新的同名重启及显式停止标记：拒绝旧 worker 清理或覆盖。专门在第二次 exec 后、发布新 runtime 前替换为同 revision 和 generation 的不同回执；要求不能继承、消费或清理。停止进入升级窗口后模拟 PID 复用、启动时间不明与 30 秒仍未退出，不得对未验证进程发信号、删除标记或报告成功。另以 --force 指向已占用的不同端口，原实例与无关监听均须保留。无标记重启须通过 test_status_runtime_discovery_e2e.sh，拒绝仅凭取整 uptime 向进程发信号。模拟关闭旧系统代理时授权拒绝、读回不明或归属已变，不得消费回执、补写、发布新 runtime 或报告接管成功。fixture 不能替代真实代理写入、GUI、机器重启或升级验收。
 
+#### 已验证旧实例正在退出时的重启交接
+
+在隔离 macOS runner 使用独立数据目录、loopback 测试端口和 `--no-system-proxy` 启动后台 CLI。执行 `bifrost restart`，等待新 PID 的 Admin API 就绪并确认旧 PID 退出；不得只依赖命令返回“已调度”。可使用 `e2e-tests/tests/test_stop_restart_shutdown_marker.sh` 的同名真实用例。
+
+单元回归 `restart_handoff::stop::tests` 验证退出观察不可判定的场景：第一次信号前仍须通过精确身份核验；TERM 后短暂不可判定只等待，既不视为退出，也不能据此发送 KILL。持续不可判定按原 30 秒上限失败；凭证失效或 PID 已复用立即停止。只有在原 25 秒宽限后再次精确验证旧实例，才可发送 KILL；拿到旧实例退出证明才允许推进交接。
+
 ### TC-SPRS-10：成对桌面性能矩阵
 
 **操作**：见[配对基准脚本及输入要求](../scripts/ci/macos_proxy_benchmark.md)。按 1/4/12/24 个真实启用服务、每动作每授权路径至少 30 对，在相同隔离环境轮换 main 和候选；授权等待单列，不混用 CLI、Web 和桌面。保留脱敏原始记录。
