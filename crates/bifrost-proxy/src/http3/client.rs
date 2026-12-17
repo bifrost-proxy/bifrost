@@ -17,7 +17,7 @@ use tokio_rustls::rustls::client::danger::{
     HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier,
 };
 use tokio_rustls::rustls::pki_types::{CertificateDer, ServerName, UnixTime};
-use tokio_rustls::rustls::{DigitallySignedStruct, RootCertStore, SignatureScheme};
+use tokio_rustls::rustls::{DigitallySignedStruct, SignatureScheme};
 use tracing::{debug, info};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -90,9 +90,6 @@ impl Http3Client {
     pub fn new_with_options(unsafe_ssl: bool) -> Result<Self> {
         ensure_crypto_provider();
 
-        let mut roots = RootCertStore::empty();
-        roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-
         let mut crypto = if unsafe_ssl {
             tokio_rustls::rustls::ClientConfig::builder()
                 .dangerous()
@@ -100,7 +97,7 @@ impl Http3Client {
                 .with_no_client_auth()
         } else {
             tokio_rustls::rustls::ClientConfig::builder()
-                .with_root_certificates(roots)
+                .with_root_certificates(crate::upstream_roots::upstream_roots())
                 .with_no_client_auth()
         };
 
@@ -435,7 +432,7 @@ mod tests {
 
         let host = "localhost";
         let ca = Arc::new(bifrost_tls::generate_root_ca().unwrap());
-        let mut roots = RootCertStore::empty();
+        let mut roots = rustls::RootCertStore::empty();
         roots.add(ca.certificate_der().unwrap()).unwrap();
         let server_tls = bifrost_tls::SniResolver::new(ca)
             .resolve_server_config_with_alpn(host, &[b"h3".to_vec()])

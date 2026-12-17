@@ -23,7 +23,7 @@ use hyper_util::client::legacy::Error as ClientError;
 use hyper_util::rt::{TokioExecutor, TokioTimer};
 use pin_project_lite::pin_project;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
-use tokio_rustls::rustls::{ClientConfig, RootCertStore};
+use tokio_rustls::rustls::ClientConfig;
 use tower::Service;
 
 pub(super) type PooledHttpsConnector =
@@ -241,12 +241,6 @@ where
     }
 }
 
-fn build_root_cert_store() -> RootCertStore {
-    let mut root_store = RootCertStore::empty();
-    root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-    root_store
-}
-
 impl ProxyDnsResolver {
     fn new(dns_servers: Vec<String>) -> Self {
         Self {
@@ -362,7 +356,7 @@ fn build_https_client(
             .with_no_client_auth()
     } else {
         ClientConfig::builder()
-            .with_root_certificates(build_root_cert_store())
+            .with_root_certificates(crate::upstream_roots::upstream_roots())
             .with_no_client_auth()
     };
 
@@ -740,7 +734,7 @@ pub(super) fn get_tls_client_config(unsafe_ssl: bool) -> Arc<ClientConfig> {
             .with_no_client_auth()
     } else {
         ClientConfig::builder()
-            .with_root_certificates(build_root_cert_store())
+            .with_root_certificates(crate::upstream_roots::upstream_roots())
             .with_no_client_auth()
     };
 
@@ -758,7 +752,7 @@ pub(super) fn get_tls_client_config_http1_only(unsafe_ssl: bool) -> Arc<ClientCo
             .with_no_client_auth()
     } else {
         ClientConfig::builder()
-            .with_root_certificates(build_root_cert_store())
+            .with_root_certificates(crate::upstream_roots::upstream_roots())
             .with_no_client_auth()
     };
 
@@ -776,7 +770,7 @@ pub(super) fn get_tls_client_config_without_alpn(unsafe_ssl: bool) -> Arc<Client
             .with_no_client_auth()
     } else {
         ClientConfig::builder()
-            .with_root_certificates(build_root_cert_store())
+            .with_root_certificates(crate::upstream_roots::upstream_roots())
             .with_no_client_auth()
     };
 

@@ -40,7 +40,7 @@
 | [search-jsonpath.md](./search-jsonpath.md) | Search JSONPath/Header/时间窗/NDJSON | 9 | 根/数组/通配路径、null、header 等值与范围、时间窗、非法参数拒绝及无关键词过滤 |
 | [search-include-body.md](./search-include-body.md) | Search Include Body/Headers 与 Traffic Batch Get | 8 | 五种搜索格式、body 截断、批量 ID/序号与缺失项、显式 json-pretty、非法 include |
 | [traffic-replay.md](./traffic-replay.md) | Traffic Export 与 Replay | 8 | `traffic export` 导出 curl/HAR，`traffic replay` 支持 JSON Patch、refresh-auth、旧字段兼容，并验证 admin `success:false` 时 CLI 非 0 退出、压缩 JSON Patch 后重压，以及 WebUI 导入压缩请求后按明文语义发送 |
-| [cli-ca-cert.md](./cli-ca-cert.md) | CLI CA 证书管理 | 12 | ca generate/export/info/install 命令，含强制重新生成、指定路径导出、证书格式验证 |
+| [cli-ca-cert.md](./cli-ca-cert.md) | CLI CA 证书管理 | 13 | Linux CA 轮换与信任隔离， ca generate/export/info/install 命令，含强制重新生成、指定路径导出、证书格式验证 |
 | [cli-values-scripts.md](./cli-values-scripts.md) | CLI Values 与 Scripts | 32 | value/script 完整生命周期、运行态 CLI→Admin API 即时同步、异常 fail-closed、离线兼容和资源消耗回归 |
 | [cli-whitelist.md](./cli-whitelist.md) | CLI 白名单管理 | 31 | whitelist 全子命令：list/add/remove/allow-lan/status/mode/pending/approve/reject/clear-pending/add-temporary/remove-temporary |
 | [cli-admin.md](./cli-admin.md) | CLI Admin 管理 | 14 | admin remote status/enable/disable、admin passwd、admin revoke-all、admin audit |

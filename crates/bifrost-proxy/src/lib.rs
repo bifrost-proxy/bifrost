@@ -8,6 +8,7 @@ mod proxy;
 mod server;
 pub mod transform;
 mod unified;
+mod upstream_roots;
 pub mod utils;
 
 #[cfg(feature = "http3")]
