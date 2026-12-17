@@ -258,6 +258,11 @@ command_log="${BIFROST_FAKE_SYSTEM_PROXY_COMMAND_LOG:-}"
 if [[ -n "$command_log" ]]; then
     printf '%s pid=%s ppid=%s scutil %s\n' "$(date +%s.%N)" "$$" "$PPID" "$*" >>"$command_log"
 fi
+# Synthetic, private copy only. The worker already exec'd; hide its image
+# during snapshot to force ENOENT at the second launch, not before admission.
+if [[ "${BIFROST_FIXTURE_RESTART_ABORT:-}" == "1" && -f "${state_file}.restart-copy" ]]; then
+    mv "${state_file}.restart-copy" "${state_file}.hidden"
+fi
 # shellcheck disable=SC1090
 source "$state_file"
 web_enable=0
@@ -451,6 +456,67 @@ test_restart_handoff_with_fake_system_proxy() {
     ensure_pid_stopped "${new_pid}"
 }
 
+# Exercise a real same-UID launch failure using fixture I/O, not system setters.
+# No lifecycle helper is present to mask a broken worker-side abort.
+test_aborted_restart_with_fake_system_proxy() {
+    [[ "$(uname -s)" == "Darwin" ]] || return 0
+    if [[ -n "$TEST_DATA_DIR" && -d "$TEST_DATA_DIR" ]]; then
+        cleanup
+        set -e
+    fi
+    TEST_DATA_DIR="$(mktemp -d)"
+    PROXY_PORT="$(free_port)"
+    export BIFROST_DATA_DIR="$TEST_DATA_DIR"
+    setup_fake_macos_system_proxy
+    require_fake_proxy_capability
+    cat > "$FAKE_PROXY_STATE" <<'EOF'
+WEB_ENABLED=No
+WEB_HOST=before.invalid
+WEB_PORT=3128
+SECURE_ENABLED=No
+SECURE_HOST=before.invalid
+SECURE_PORT=3129
+BYPASS=before.invalid
+EOF
+    cp "$FAKE_PROXY_STATE" "${FAKE_PROXY_STATE}.before"
+    local copy="${FAKE_PROXY_STATE}.restart-copy" log="$TEST_DATA_DIR/logs/restart.log"
+    cp "$FAKE_PROXY_TEST_BINARY" "$copy"
+    chmod +x "$copy"
+    local -a fixture_env=(
+        "BIFROST_PROXY_TEST_IO_DIR=$FAKE_PROXY_BIN"
+        "BIFROST_FAKE_SYSTEM_PROXY_STATE=$FAKE_PROXY_STATE"
+        "BIFROST_FAKE_SYSTEM_PROXY_COMMAND_LOG=$FAKE_PROXY_COMMAND_LOG"
+        "BIFROST_SYSTEM_PROXY_DISABLE_LIFECYCLE_HELPER=1"
+    )
+    FAKE_PROXY_STARTED=1
+    env "${fixture_env[@]}" "$FAKE_PROXY_TEST_BINARY" start -p "$PROXY_PORT" -H 127.0.0.1 \
+        --daemon --skip-cert-check --system-proxy --no-intercept --proxy-bypass localhost \
+        >"$TEST_DATA_DIR/abort-start.log" 2>&1
+    wait_until_ready
+    local old_pid
+    old_pid="$(read_runtime_pid)"
+    if [[ -z "$old_pid" ]] || ! wait_fake_proxy_points_to_bifrost; then
+        _log_fail "restart abort fixture ready" "managed proxy and live daemon" "not ready"
+        return
+    fi
+    env "${fixture_env[@]}" BIFROST_FIXTURE_RESTART_ABORT=1 "$copy" restart --log-level debug \
+        >"$TEST_DATA_DIR/abort-scheduled.log" 2>&1
+    for _ in $(seq 1 250); do
+        if grep -q 'generation-fenced restart cleanup finished' "$log" 2>/dev/null; then break; fi
+        sleep 0.2
+    done
+    if [[ -f "${FAKE_PROXY_STATE}.hidden" && ! -e "$TEST_DATA_DIR/.system_proxy_shutdown_mode" ]] \
+        && grep -q 'macOS restart worker entered after exec' "$log" \
+        && grep -q 'replacement launch failed:' "$log" \
+        && grep -q 'generation-fenced restart cleanup finished' "$log" \
+        && ! kill -0 "$old_pid" 2>/dev/null \
+        && cmp -s "$FAKE_PROXY_STATE" "${FAKE_PROXY_STATE}.before"; then
+        _log_pass "failed replacement restores exact owned fake settings without a lifecycle helper"
+    else
+        _log_fail "failed restart must restore before-state" "dead old process, own marker consumed and exact fixture baseline" "$(tail -n 40 "$log" 2>/dev/null || true)"
+    fi
+}
+
 test_restart_without_system_proxy_cross_platform() {
     if [[ -n "${TEST_DATA_DIR}" && -d "${TEST_DATA_DIR}" ]]; then
         BIFROST_DATA_DIR="${TEST_DATA_DIR}" "${BIFROST_BIN}" stop >/dev/null 2>&1 || true
@@ -503,6 +569,18 @@ test_restart_without_system_proxy_cross_platform() {
     else
         _log_fail "bifrost restart without system proxy starts a fresh daemon" "new runtime pid and ready Admin API" "old_pid=${old_pid}; new_pid=${new_pid}; output=${restart_output}; restart_log=$(tail -n 160 "${TEST_DATA_DIR}/logs/restart.log" 2>/dev/null || true)"
         return
+    fi
+
+    if [[ "$(uname -s)" == "Darwin" ]]; then
+        local worker_pid
+        worker_pid="$(printf '%s' "$restart_output" | sed -nE 's/.*orphan_pid=([0-9]+).*/\1/p' | head -1)"
+        if [[ -n "$worker_pid" && "$worker_pid" != "$new_pid" ]] \
+            && grep -Fq "pid=$worker_pid macOS restart worker entered after exec" "$TEST_DATA_DIR/logs/restart.log" \
+            && grep -Fq "pid=$worker_pid snapshot: old_pid=Some($old_pid)" "$TEST_DATA_DIR/logs/restart.log"; then
+            _log_pass "macOS restart snapshot belongs to a fresh detached exec"
+        else
+            _log_fail "pre-snapshot restart admission" "same fresh worker PID for admission and snapshot" "$restart_output"
+        fi
     fi
 
     if grep -q -- "--system-proxy" "${TEST_DATA_DIR}/logs/restart.log" 2>/dev/null; then
@@ -576,6 +654,7 @@ main() {
 
     test_restart_without_system_proxy_cross_platform
     test_restart_handoff_with_fake_system_proxy
+    test_aborted_restart_with_fake_system_proxy
 
     print_test_summary || exit 1
 }

@@ -5,6 +5,10 @@ use super::{ManagedProxyState, ManagedSystemProxyPhase, ProxyBackup};
 use crate::{BifrostError, Result};
 use serde::{Deserialize, Serialize};
 
+pub(super) mod batch;
+pub(super) mod inventory;
+pub(super) use inventory::Inventory;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(super) enum Field {
@@ -68,6 +72,9 @@ pub(super) struct FieldOwnership {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) struct ServiceOwnership {
+    /// Absent in older journals and in the name-only fixture backend.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service_id: Option<String>,
     pub name: String,
     pub fields: Vec<FieldOwnership>,
 }
@@ -113,6 +120,20 @@ pub(super) trait Backend {
     }
     /// Include disabled services: an owned disabled service still needs cleanup.
     fn services(&mut self) -> Result<Vec<Service>>;
+    fn inventory(&mut self) -> Result<Inventory> {
+        Inventory::from_names(self.services()?)
+    }
+    /// Recheck a previously authorized ID and name only; this is not a source
+    /// of new service membership for the legacy setter.
+    fn guard_inventory(&mut self, _: &str) -> Result<Inventory> {
+        self.inventory()
+    }
+    fn supports_batch(&self) -> bool {
+        false
+    }
+    fn commit_batch(&mut self, _: &batch::Batch) -> batch::Outcome {
+        batch::Outcome::Rejected
+    }
     fn read(&mut self, service: &str, field: Field) -> Result<Value>;
     fn write(&mut self, service: &str, operation: &Operation) -> Result<()>;
 }
@@ -143,19 +164,42 @@ pub(super) fn bypass_domains(value: &str) -> Vec<String> {
 }
 
 pub(super) fn capture(backend: &mut impl Backend) -> Result<Vec<ServiceOwnership>> {
-    let services = backend.services()?;
+    capture_for_acquisition(backend, false)?
+        .ok_or_else(|| BifrostError::Config("Proxy acquisition refused".into()))
+}
+
+pub(super) fn capture_for_acquisition(
+    backend: &mut impl Backend,
+    only_unmanaged: bool,
+) -> Result<Option<Vec<ServiceOwnership>>> {
+    let services = backend.inventory()?.services;
+    // Check the complete snapshot BEFORE filtering out protected services.
+    // An authenticated corporate proxy must veto unattended acquisition even
+    // when another interface would be eligible for an explicit user request.
+    if only_unmanaged
+        && services.iter().any(|s| {
+            s.enabled
+                && (s.competing
+                    || s.settings
+                        .as_ref()
+                        .is_some_and(|cfg| cfg.http.enabled || cfg.https.enabled))
+        })
+    {
+        return Ok(None);
+    }
     if !services.iter().any(|service| service.enabled) {
         return Err(BifrostError::Config(
             "No enabled macOS network services were returned by networksetup".into(),
         ));
     }
-    services
+    let captured = services
         .into_iter()
-        .filter(|service| service.enabled)
+        .filter(|service| service.enabled && !service.protected && !service.competing
+            && !service.settings.as_ref().is_some_and(inventory::Settings::authenticated))
         .map(|service| {
             let mut fields = Vec::new();
             for field in [Field::Http, Field::Https, Field::Bypass] {
-                let before = backend.read(&service.name, field)?;
+                let before = service.read(backend, field)?;
                 // Passwords and enabled empty/zero endpoints cannot be faithfully
                 // restored by this adapter. Preserve these existing owners; an
                 // invalid enabled proxy may intentionally block direct traffic.
@@ -177,11 +221,21 @@ pub(super) fn capture(backend: &mut impl Backend) -> Result<Vec<ServiceOwnership
                 }
             }
             Ok(ServiceOwnership {
+                service_id: service.id,
                 name: service.name,
                 fields,
             })
         })
-        .collect()
+        .collect::<Result<Vec<_>>>()?;
+    if only_unmanaged
+        && captured
+            .iter()
+            .flat_map(|s| &s.fields)
+            .any(|f| matches!(&f.before, Value::Protocol(p) if p.enabled))
+    {
+        return Ok(None);
+    }
+    Ok(Some(captured))
 }
 
 /// If state was lost while the Bifrost endpoint remained enabled, recording it
@@ -203,27 +257,30 @@ pub(super) fn legacy_journal(
     os: &mut impl Backend,
     target: &ProxyBackup,
 ) -> Result<Vec<ServiceOwnership>> {
-    os.services()?.into_iter().map(|service| {
+    os.inventory()?.services.into_iter().filter(|service| !service.protected).map(|service| {
         let mut fields = Vec::new();
         for field in [Field::Http, Field::Https, Field::Bypass] {
-            let current = os.read(&service.name, field)?;
+            let current = service.read(os, field)?;
             let owned = matches!(&current, Value::Protocol(proxy)
                 if !proxy.authenticated && proxy.port == target.port && super::proxy_hosts_match(&proxy.host, &target.host));
             let mut before = current.clone();
             if owned { if let Value::Protocol(proxy) = &mut before { proxy.enabled = false; } }
             fields.push(FieldOwnership { field, before, last_written: current, pending: None, relinquished: !owned });
         }
-        Ok(ServiceOwnership { name: service.name, fields })
+        Ok(ServiceOwnership { service_id: service.id, name: service.name, fields })
     }).collect()
 }
 
 pub(super) fn observed_owned(state: &ManagedProxyState, os: &mut impl Backend) -> Result<bool> {
-    let services = os.services()?;
+    let inventory = os.inventory()?;
     let mut has_owner = false;
     for service in &state.macos_services {
-        if !services.iter().any(|entry| entry.name == service.name) {
-            return Ok(false);
+        if service.fields.iter().all(|field| field.relinquished) {
+            continue;
         }
+        let Some(observed) = inventory.resolve(service).filter(|entry| !entry.protected) else {
+            return Ok(false);
+        };
         for field in service.fields.iter().filter(|field| !field.relinquished) {
             if let Value::Protocol(proxy) = &field.last_written {
                 has_owner = true;
@@ -236,8 +293,8 @@ pub(super) fn observed_owned(state: &ManagedProxyState, os: &mut impl Backend) -
                 }
             }
             if field.pending.is_some()
-                || !os
-                    .read(&service.name, field.field)?
+                || !observed
+                    .read(os, field.field)?
                     .equivalent(&field.last_written)
             {
                 return Ok(false);
@@ -274,12 +331,14 @@ pub(super) fn refresh_explicit_acquisition(
         let Some(existing) = state
             .macos_services
             .iter_mut()
-            .find(|service| service.name == snapshot.name)
+            .find(|service| service.matches(snapshot.service_id.as_deref(), &snapshot.name))
         else {
             state.macos_services.push(snapshot);
             renewed = true;
             continue;
         };
+        existing.name = snapshot.name;
+        existing.service_id = snapshot.service_id;
         let authenticated = snapshot.fields.iter().any(|field| field.relinquished);
         for observed in snapshot.fields {
             let Some(field) = existing
@@ -459,8 +518,8 @@ pub(super) fn transition(
     if state.authorization_suppressed && backend.requires_authorization() {
         return Err(BifrostError::Config("UserCancelled: Authorization is suppressed for this proxy generation until a new explicit enable request".into()));
     }
-    let services = backend.services()?;
-    if services.is_empty() {
+    let inventory = backend.inventory()?;
+    if inventory.services.is_empty() {
         return Err(BifrostError::Config(
             "No enabled macOS network services were returned by networksetup".into(),
         ));
@@ -473,18 +532,59 @@ pub(super) fn transition(
     };
     state.set_phase(phase);
     persist(state)?;
+    let result = if backend.supports_batch() {
+        batch::transition(state, backend, &inventory, intent, &mut persist)?
+    } else {
+        // Never downgrade an outstanding native activation into a sequence
+        // of name-based commands. The old disabled-only helper has no safe
+        // way to activate an enabled endpoint or a bypass-only transaction.
+        if state.macos_services.iter().any(|s| {
+            s.service_id.is_some()
+                && s.fields.iter().any(|f| {
+                    f.pending
+                        .as_ref()
+                        .is_some_and(|pending| pending.needs_apply)
+                })
+        }) {
+            return Err(batch::uncertain());
+        }
+        sequential(state, backend, &inventory, intent, &mut persist)?
+    };
+    state.set_phase(match intent {
+        Intent::Apply | Intent::Resume => ManagedSystemProxyPhase::Applied,
+        Intent::Suspend => ManagedSystemProxyPhase::Suspended,
+        Intent::Restore => ManagedSystemProxyPhase::Restoring,
+    });
+    persist(state)?;
+    Ok(result)
+}
+
+fn sequential(
+    state: &mut ManagedProxyState,
+    backend: &mut impl Backend,
+    inventory: &Inventory,
+    intent: Intent,
+    mut persist: impl FnMut(&ManagedProxyState) -> Result<()>,
+) -> Result<TransitionResult> {
     let mut result = TransitionResult::default();
     let mut first_error = None;
     for service_index in 0..state.macos_services.len() {
-        let service = state.macos_services[service_index].name.clone();
-        // Removed/renamed services may reappear. Preserve the journal and retry;
-        // disabled services are still present and always eligible for cleanup.
-        if !services.iter().any(|entry| entry.name == service) {
-            first_error.get_or_insert_with(|| {
-                BifrostError::Config(format!("networksetup owned service unavailable: {service}"))
-            });
-            continue;
+        let owned = &mut state.macos_services[service_index];
+        match inventory.align(owned, &mut result, intent) {
+            Ok(true) => {}
+            Ok(false) => {
+                persist(state)?;
+                continue;
+            }
+            Err(error) => {
+                first_error.get_or_insert(error);
+                continue;
+            }
         }
+        let service = owned.name.clone();
+        let observed = inventory
+            .resolve(owned)
+            .ok_or_else(|| BifrostError::Config("Missing proxy service".into()))?;
         for field_index in 0..state.macos_services[service_index].fields.len() {
             let entry = &state.macos_services[service_index].fields[field_index];
             if entry.relinquished {
@@ -493,12 +593,14 @@ pub(super) fn transition(
             }
             let field = entry.field;
             let desired = desired(entry, &state.target, intent);
+            let mut stop_after_dispatch = false;
             let attempt = (|| -> Result<()> {
                 // Endpoint, enable and bypass operations each have their own
                 // durable intent. Bound the loop against surprising OS behavior.
                 for _ in 0..5 {
-                    let current = backend.read(&service, field)?;
+                    let current = inventory::live(backend, observed, field)?;
                     let entry = &mut state.macos_services[service_index].fields[field_index];
+                    let prior = entry.clone();
                     let retry_apply = entry.pending.as_ref().is_some_and(|pending| {
                         pending.needs_apply
                             && pending
@@ -549,7 +651,7 @@ pub(super) fn transition(
                                 result.incomplete_baseline = true;
                             } else {
                                 return Err(BifrostError::Config(format!(
-                                    "Proxy baseline is not representable for {service} {field:?}"
+                                    "Proxy baseline is not representable for {field:?}"
                                 )));
                             }
                         }
@@ -566,17 +668,38 @@ pub(super) fn transition(
                     // do not assume no effect. Recovery reconciles the intent.
                     // Recheck after fsync, narrowing the race with System
                     // Settings/corporate agents (networksetup has no CAS API).
-                    let before_write = backend.read(&service, field)?;
+                    let before_write = match inventory::authorize(backend, observed, field) {
+                        Ok(value) => value,
+                        Err(error) => {
+                            // Nothing was dispatched. Do not claim an equal external
+                            // write on recovery or discard an older activation barrier.
+                            state.macos_services[service_index].fields[field_index] = prior;
+                            persist(state)?;
+                            return Err(error);
+                        }
+                    };
                     let entry = &mut state.macos_services[service_index].fields[field_index];
                     if !entry
                         .pending
                         .as_ref()
                         .is_some_and(|pending| before_write.equivalent(&pending.before))
                     {
-                        reconcile(entry, &before_write);
-                        result.ownership_changed |= entry.relinquished;
+                        if matches!(operation, Operation::DormantEndpoint { .. }) {
+                            // The older SC adapter can observe a persisted
+                            // dormant value before activation. Keep its Apply
+                            // barrier and allow an equal-value Apply only.
+                            reconcile(entry, &before_write);
+                            result.ownership_changed |= entry.relinquished;
+                            persist(state)?;
+                            continue;
+                        }
+                        // We have not dispatched this command. Even a value
+                        // equal to our intent belongs to the external writer.
+                        entry.pending = None;
+                        entry.relinquished = true;
+                        result.ownership_changed = true;
                         persist(state)?;
-                        continue;
+                        return Ok(());
                     }
                     if let Err(error) = backend.write(&service, &operation) {
                         if matches!(operation, Operation::DormantEndpoint { .. })
@@ -590,10 +713,40 @@ pub(super) fn transition(
                             persist(state)?;
                             return Ok(());
                         }
+                        if observed.id.is_some() {
+                            // A command timeout, unknown exit or lost receipt stops
+                            // the operation. Never let earlier permission failures
+                            // hide a later unconfirmed write from the caller.
+                            stop_after_dispatch = true;
+                            if let BifrostError::Config(message) = &error {
+                                if message == "UserCancelled: User cancelled authorization" {
+                                    // Cancellation suppresses further prompts. The
+                                    // textual wrapper did not prove non-dispatch.
+                                    return Err(error);
+                                }
+                                if message.starts_with("RequiresAdmin: networksetup failed (code ")
+                                    && inventory::live(backend, observed, field)
+                                        .is_ok_and(|verified| verified.equivalent(&before_write))
+                                {
+                                    // No effect independently verified on the same
+                                    // service; only then allow existing authorization.
+                                    state.macos_services[service_index].fields[field_index] = prior;
+                                    persist(state)?;
+                                    return Err(BifrostError::Config(
+                                        "RequiresAdmin: system proxy write permission denied"
+                                            .into(),
+                                    ));
+                                }
+                            }
+                            return Err(batch::uncertain());
+                        }
                         return Err(error);
                     }
                     result.changed = true;
-                    let actual = backend.read(&service, field)?;
+                    let actual = inventory::live(backend, observed, field).map_err(|_| {
+                        stop_after_dispatch = true;
+                        batch::uncertain()
+                    })?;
                     let entry = &mut state.macos_services[service_index].fields[field_index];
                     let confirmed = entry.pending.as_ref().is_some_and(|pending| {
                         pending
@@ -602,6 +755,7 @@ pub(super) fn transition(
                             .any(|value| actual.equivalent(value))
                     });
                     if !confirmed {
+                        stop_after_dispatch = true;
                         if !entry
                             .pending
                             .as_ref()
@@ -612,7 +766,7 @@ pub(super) fn transition(
                         }
                         persist(state)?;
                         return Err(BifrostError::Config(format!(
-                            "networksetup write read-back mismatch for {service} {field:?}"
+                            "ProxyTransactionUnconfirmed: write read-back mismatch for {field:?}"
                         )));
                     }
                     entry.pending = None;
@@ -620,7 +774,7 @@ pub(super) fn transition(
                     persist(state)?;
                 }
                 Err(BifrostError::Config(format!(
-                    "networksetup transition did not converge for {service} {field:?}"
+                    "Proxy transition did not converge for {field:?}"
                 )))
             })();
             if let Err(error) = attempt {
@@ -635,7 +789,7 @@ pub(super) fn transition(
                     }
                     return Err(error);
                 }
-                if matches!(error, BifrostError::Io(_)) {
+                if stop_after_dispatch || matches!(error, BifrostError::Io(_)) {
                     return Err(error);
                 }
                 first_error.get_or_insert(error);
@@ -645,14 +799,11 @@ pub(super) fn transition(
     if let Some(error) = first_error {
         return Err(error);
     }
-    state.set_phase(match intent {
-        Intent::Apply | Intent::Resume => ManagedSystemProxyPhase::Applied,
-        Intent::Suspend => ManagedSystemProxyPhase::Suspended,
-        Intent::Restore => ManagedSystemProxyPhase::Restoring,
-    });
-    persist(state)?;
     Ok(result)
 }
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod snapshot_tests;

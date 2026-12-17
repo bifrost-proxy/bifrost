@@ -1,9 +1,10 @@
 //! A narrowly scoped SystemConfiguration compare-and-restore transaction.
-//! Native calls run only in a bounded, one-shot child of the existing binary.
+//! The legacy dormant-only helper is separate from in-process snapshot and batch work.
 use super::macos_owned::{Field, Protocol};
 use crate::{BifrostError, Result};
 use serde::{Deserialize, Serialize};
 
+pub(super) const SNAPSHOT_ARGUMENT: &str = "__bifrost_proxy_snapshot";
 pub(super) const HELPER_ARGUMENT: &str = "__bifrost_restore_dormant_proxy";
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -111,6 +112,20 @@ pub(super) enum Property {
 #[cfg(any(test, not(bifrost_proxy_test_io)))]
 pub(super) fn protocol_from_properties(
     field: Field,
+    get: impl FnMut(&str) -> Result<Property>,
+) -> Result<Protocol> {
+    let protocol = inspect_protocol(field, get)?;
+    if protocol.authenticated {
+        return Err(BifrostError::Config(
+            "Unsupported SystemConfiguration proxy authentication metadata; original snapshot retained".into(),
+        ));
+    }
+    Ok(protocol)
+}
+
+#[cfg(any(test, not(bifrost_proxy_test_io)))]
+fn inspect_protocol(
+    field: Field,
     mut get: impl FnMut(&str) -> Result<Property>,
 ) -> Result<Protocol> {
     let prefix = match field {
@@ -136,25 +151,25 @@ pub(super) fn protocol_from_properties(
     }
     let host = text(get(&format!("{prefix}Proxy"))?)?;
     let port = u16::try_from(number(get(&format!("{prefix}Port"))?)?).map_err(|_| invalid())?;
-    // Stronger metadata than networksetup's captured bool is unsupported,
-    // not proof of a new owner. Retain the journal on any credential hint,
-    // including an empty string; never log or journal its contents.
-    for suffix in ["User", "ProxyUser", "ProxyUsername", "ProxyPassword"] {
-        if !matches!(get(&format!("{prefix}{suffix}"))?, Property::Missing) {
-            return Err(BifrostError::Config("Unsupported SystemConfiguration proxy authentication metadata; original snapshot retained".into()));
-        }
-    }
-    if auth != 0 {
-        return Err(BifrostError::Config(
-            "Unsupported SystemConfiguration authenticated proxy; original snapshot retained"
-                .into(),
-        ));
+    // Never copy credential values. Even an empty key vetoes acquisition.
+    // On rollback preserve this protocol and the shared bypass verbatim.
+    let mut authenticated = auth != 0;
+    for suffix in [
+        "User",
+        "Password",
+        "ProxyUser",
+        "ProxyUsername",
+        "ProxyPassword",
+        "ProxyAuth",
+        "ProxyAuthType",
+    ] {
+        authenticated |= !matches!(get(&format!("{prefix}{suffix}"))?, Property::Missing);
     }
     Ok(Protocol {
         enabled: enabled == 1,
         host,
         port,
-        authenticated: false,
+        authenticated,
     })
 }
 
@@ -212,13 +227,40 @@ pub(super) fn restore(api: &mut impl Preferences, request: &Request) -> Result<O
     }
 }
 
+#[cfg(all(target_os = "macos", not(any(test, bifrost_proxy_test_io))))]
+pub(super) use transaction::{commit_batch, read_guard, read_inventory};
+
+#[cfg(any(test, all(target_os = "macos", not(bifrost_proxy_test_io))))]
+mod transaction;
+
+fn snapshot_response() -> Result<String> {
+    #[cfg(all(target_os = "macos", not(any(test, bifrost_proxy_test_io))))]
+    {
+        Ok(serde_json::to_string(&read_inventory()?)?)
+    }
+    #[cfg(any(not(target_os = "macos"), test, bifrost_proxy_test_io))]
+    Err(BifrostError::Config(
+        "Native snapshot forbidden in test/fixture builds".into(),
+    ))
+}
+
 /// Dispatch only the exact private mode, before either CLI or desktop startup.
 /// Fixture and unit binaries refuse the mode, including direct invocation.
 pub(super) fn dispatch(
     args: impl IntoIterator<Item = std::ffi::OsString>,
 ) -> Option<Result<String>> {
     let mut args = args.into_iter();
-    if args.next().as_deref() != Some(std::ffi::OsStr::new(HELPER_ARGUMENT)) {
+    let mode = args.next()?;
+    if mode == SNAPSHOT_ARGUMENT {
+        return Some(if args.next().is_some() {
+            Err(BifrostError::Config(
+                "Unexpected proxy snapshot arguments".into(),
+            ))
+        } else {
+            snapshot_response()
+        });
+    }
+    if mode != HELPER_ARGUMENT {
         return None;
     }
     Some((|| {

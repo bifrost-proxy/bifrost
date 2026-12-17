@@ -361,3 +361,36 @@ fn unrelated_non_utf8_arguments_are_untouched_and_helper_payload_is_rejected() {
         .to_string()
         .contains("not UTF-8"));
 }
+
+#[test]
+fn structured_observations_are_strict_and_do_not_carry_credentials() {
+    for args in [
+        vec![SNAPSHOT_ARGUMENT.into()],
+        vec![SNAPSHOT_ARGUMENT.into(), "bad".into()],
+    ] {
+        assert!(dispatch(args).unwrap().is_err());
+    }
+    for key in [
+        "HTTPProxyUser",
+        "HTTPPassword",
+        "HTTPProxyPassword",
+        "HTTPUser",
+        "HTTPProxyUsername",
+        "HTTPProxyAuthType",
+    ] {
+        let result = inspect_protocol(Field::Http, |name| {
+            Ok(if key == name {
+                Property::Text(String::new())
+            } else {
+                Property::Missing
+            })
+        })
+        .unwrap();
+        assert!(result.authenticated);
+    }
+}
+
+#[test]
+fn batch_transactions_have_no_privileged_command_line_entry_point() {
+    assert!(dispatch(["__bifrost_proxy_transaction".into(), "5".into()]).is_none());
+}

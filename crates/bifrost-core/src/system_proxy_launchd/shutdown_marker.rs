@@ -95,22 +95,36 @@ fn open_marker(data_dir: &Path, write: bool) -> std::io::Result<File> {
     }
     #[cfg(unix)]
     {
-        use std::os::fd::AsRawFd;
         use std::os::unix::fs::MetadataExt;
         if metadata.nlink() != 1 {
             return Err(std::io::Error::other(
                 "Refusing hard-linked shutdown marker",
             ));
         }
-        if write && unsafe { libc::geteuid() } == 0 {
-            let owner = std::fs::metadata(data_dir)?;
-            if unsafe { libc::fchown(file.as_raw_fd(), owner.uid(), owner.gid()) } != 0 {
-                return Err(std::io::Error::last_os_error());
-            }
+        if write {
+            set_marker_owner(&file, data_dir)?;
         }
     }
     Ok(file)
 }
+
+#[cfg(unix)]
+fn set_marker_owner(file: &File, data_dir: &Path) -> std::io::Result<()> {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::MetadataExt;
+    if unsafe { libc::geteuid() } == 0 {
+        let owner = std::fs::metadata(data_dir)?;
+        if unsafe { libc::fchown(file.as_raw_fd(), owner.uid(), owner.gid()) } != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+mod receipt;
+#[cfg(unix)]
+pub use receipt::RestartHandoffReceipt;
 
 fn write_locked(data_dir: &Path, mode: SystemProxyShutdownMode) -> Result<()> {
     use std::io::Write;

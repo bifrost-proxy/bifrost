@@ -55,7 +55,25 @@ cleanup() {
   if [[ "${KEEP_TEST_DIR:-false}" == "true" ]]; then
     echo "[im-live-model] kept test directory: $TEST_DIR" >&2
   else
-    rm -rf "$TEST_DIR"
+    # A final atomic write from an exiting worker can race directory removal.
+    # Retry only this fixture's mktemp directory. Persistent failure is fatal.
+    if [[ "${TEST_DIR%/*}" != "$REPO_DIR" || "${TEST_DIR##*/}" != .bifrost-e2e-live-model.?????? ]]; then
+      echo "[im-live-model] refusing unexpected cleanup path" >&2
+      return 1
+    fi
+    local attempt
+    for attempt in {1..10}; do
+      if rm -rf -- "$TEST_DIR"; then
+        sleep 0.1
+        if [[ ! -e "$TEST_DIR" && ! -L "$TEST_DIR" ]]; then
+          return 0
+        fi
+      else
+        sleep 0.1
+      fi
+    done
+    echo "[im-live-model] cleanup failed after $attempt attempts: $TEST_DIR" >&2
+    return 1
   fi
 }
 trap cleanup EXIT

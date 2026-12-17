@@ -1,9 +1,7 @@
 use bifrost_storage::set_data_dir;
 
 use crate::config::get_bifrost_dir;
-use crate::process::{
-    is_process_running, read_pid, read_runtime_info, recover_bifrost_runtime, remove_pid,
-};
+use crate::process::{is_process_running, read_pid, read_runtime_info, remove_pid};
 
 pub(crate) const STOP_INVOKED_BY_TRAY_ENV: &str = "BIFROST_TRAY_INVOKED_STOP";
 pub(crate) const DESKTOP_AUTHORIZED_STOP_ENV: &str = "BIFROST_DESKTOP_AUTHORIZED_STOP_INTERNAL";
@@ -264,9 +262,27 @@ fn run_stop_with_system_proxy_mode(
     system_proxy_mode: StopSystemProxyMode,
     recovery_port: u16,
 ) -> bifrost_core::Result<()> {
+    stop_with_admission(system_proxy_mode, recovery_port, None)
+}
+
+type RestartAdmission<'a> = dyn Fn(&std::path::Path, u32) -> bifrost_core::Result<()> + 'a;
+
+#[cfg(target_os = "macos")]
+pub(super) fn stop_for_scheduled_restart(
+    port: u16,
+    admit: &RestartAdmission<'_>,
+) -> bifrost_core::Result<()> {
+    stop_with_admission(StopSystemProxyMode::PreserveForRestart, port, Some(admit))
+}
+
+fn stop_with_admission(
+    system_proxy_mode: StopSystemProxyMode,
+    recovery_port: u16,
+    admit: Option<&RestartAdmission<'_>>,
+) -> bifrost_core::Result<()> {
     let bifrost_dir = get_bifrost_dir()?;
     set_data_dir(bifrost_dir.clone());
-    let recovered_runtime = recover_bifrost_runtime(recovery_port);
+    let recovered_runtime = crate::process::resolve_bifrost_runtime(recovery_port, admit.is_none());
     reject_live_desktop_owned_runtime()?;
 
     let pid = if let Some(runtime) = recovered_runtime {
@@ -289,7 +305,11 @@ fn run_stop_with_system_proxy_mode(
     // it, the replacement process can interpret the abrupt exit as a terminal
     // shutdown and restore the system proxy before immediately applying it
     // again.
-    if system_proxy_mode.marker_write_must_succeed() {
+    if let Some(stop_reserved) = admit {
+        // A scheduled restart keeps the old daemon's runtime markers for
+        // guarded republish. Do not perform generic PID-only cleanup.
+        return stop_reserved(&bifrost_dir, pid);
+    } else if system_proxy_mode.marker_write_must_succeed() {
         write_shutdown_marker_for_stop(&bifrost_dir, system_proxy_mode)?;
     }
 

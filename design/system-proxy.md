@@ -115,9 +115,37 @@ pub enum ProxyOwnership { OwnedByBifrost, OwnedByOther, Disabled }
 
 ### 跨平台差异
 
-- **macOS**：`networksetup -getwebproxy/-getsecurewebproxy` 逐 network service 归属判定；`.system_proxy.lock` 保护写入；GUI 授权走 `osascript ... with administrator privileges`；network service 读取并发、写入按 service 有界并行（默认 4）。
+- **macOS**：按下面的 #574 路径选择操作级快照、已授权 Direct 事务或原命令适配器；全局有效代理仍独立查询，不把聚合值当成逐服务归属。
 - **Windows**：`sysproxy` / 注册表；helper 用 `CREATE_NEW_PROCESS_GROUP | DETACHED_PROCESS`；不需要 file lock。
 - **Linux**：`is_supported() = false`；仅 CI 跑 `bifrost restart` 无系统代理链路，保证除系统代理外行为对齐。
+
+### macOS 批量读取与有限写入（[#574](https://github.com/bifrost-proxy/bifrost/issues/574)）
+
+先降低只读查询成本，再压缩可证明安全的写事务。两者不用跨操作缓存。每次捕获、验证或生成计划都在本进程新建一个限时只读工作线程，在一个 SCPreferences 会话内通过
+[SCNetworkSetCopyCurrent / CopyServices](https://developer.apple.com/documentation/systemconfiguration/scnetworksetcopycurrent(_:))、
+[SCNetworkService / SCNetworkProtocol](https://developer.apple.com/documentation/systemconfiguration/scnetworkconfiguration)
+取得当前网络位置的服务、启用状态、稳定 ID 和 Proxies。对照原始字典，拒绝链接、重复或不完整身份和不安全的认证字段。仅供独立核验的私有只读模式在常规 CLI/Desktop 初始化前分流，单元及 fixture 二进制拒绝原生调用。
+
+- **可见范围与顺序**：系统 API 可能额外列出同样已启用、已排序、具有活动 Proxies 的服务。不能按以太网类型、是否在线或协议是否存在猜测可写范围。每次面向业务的清单仅执行一次只读 `networksetup -listallnetworkservices`（不提权）确定原适配器支持的名称、顺序和启用状态，再用同一份 SC 快照核对、补全稳定 ID 及所有字段。名称歧义、截断、状态不一致均停止，正常名称不作为授权提示解析；未列出的服务不解码代理字典、不接管，仍保留全局 ID，不能误判为删除。Direct 在 journal 持久化后、SC 锁之前复核一次清单，持锁对照相同 ID、状态和字段；不在 SC 锁内调用命令。旧命令适配器在每次写前重核可见性，已选 ID 的普通读回只用 SC。共用相同授权边界，不承诺旧路径的写入性能。
+- **身份与边界**：journal 仍兼容 schema 3，`macos_services[].service_id` 可缺省；新记录以稳定 ID 为准，名字仅用于显示和旧记录首次匹配。只读检查绝不迁移。重命名不重新拍基线；同名但不同 ID 不复用旧归属。仅当非空且完整的系统服务集合也不含该 ID 时才确认删除；离开当前网络位置不算删除。历史无 ID 的退役记录不能给有 ID 的新服务提供恢复基线；降级后较新的同名无 ID 记录会遮蔽更旧的基线，不能跳过较新的冲突记录。
+- **外部代理**：无人值守获取先检查完整快照，不能因过滤已认证服务而误认无代理。已启用 PAC、WPAD、SOCKS 时不新接管；已有归属仍可撤回未被改动的 HTTP(S) 和 bypass，保留其他字典项。有认证提示（包括空用户名）的服务不新接管；接管后才出现认证时，保留该协议及共享 bypass，只恢复仍有归属的另一个协议。不活动或缺少 Proxies 的服务不写。仅比较并变更自有字段；未知键和 `__INACTIVE__` 不重建、不规范化。
+- **两把锁**：仍由原 manager 在 `.system_proxy.lock` 内检查 generation、用户意图及授权抑制。符合条件的 Direct 工作线程持有同一 flock 打开描述的副本，再取得非阻塞 SCPreferences 锁。快照和事务不会按路径重新执行当前程序；写入没有可从命令行调用的新入口。无常驻组件、无 setuid、无可指定的写入文件路径，不修改已有 lifecycle helper / LaunchDaemon 安装、升级与清理流程。
+
+- **macOS restart 的进程边界**：普通 status、快照和事务不启动特权应用副本。显式 `restart` 沿用两次同权限启动，把第一次 exec 移到停止旧实例与调用系统框架之前。在新的会话中重入现有 `restart` 命令，承接原数据目录、PID / 启动时间 / 端口检查；完成停止和保留后，复用普通 `start` 的真实 detached daemon 启动与就绪检查。fork 到 exec 之间只做异步信号安全的会话及描述符操作。既不能在这个窗口启动 SC 线程，也不能在启动失败时从未 exec 的子进程调用清理。切换到另一端口时先检查占用；启动替代进程不传自动接受终止其他监听器的 `--yes`，`--force` 也不能跳过身份验证。
+- **精确交接回执**：显式 macOS restart 的停止路径在原 shutdown marker 锁下原子发布 `preserve_for_restart`、LF 与 128 个空格/制表符（UUID 各比特，空格 0、Tab 1）。旧版本按 `trim()` 识别原模式，旧写者截断写回同模式也会撤销该回执。它仅作并发比较，不授予权限。若已有 stop / restart 待处理则不覆盖。发停止信号前复核回执与精确启动时刻；25 秒升级前再次核实，30 秒后进程仍在则停止交接并报超时，不执行仅按 PID 删除。重发旧 runtime 前在原 runtime 锁中比较。替代进程只接受创建它时指定的回执（或明确的空槽）、原运行实例与 generation；成功和失败均不能消费更新的同模式回执。abort 清理时保留回执，系统代理及 CLI 写入持各自原锁复核旧进程已退出和精确回执，结束时只消费该回执；不持 marker 锁等候其他锁，也不消费后来写入的后台 stop。无标记发现必须用同数据目录 Admin 指纹、真实监听 PID 与内核启动时间互证，不能用秒级 uptime 反算值发信号。替代实例需要先关闭旧代理时，恢复前临时轮换回执，只有同代恢复已确认、活动 journal 已退役才交回；拒绝、读回失败、崩溃或结果不明均保留待核实标记，禁止父进程补写或确认接管。新进程已生成但尚可能在运行时不得将就绪超时解释为启动失败，不补发启动。
+
+| 路径 | 本次处理 | 为什么 |
+|---|---|---|
+| 已是 root 的 Direct，持有当前操作锁 | 一次批量 CAS；一次 Commit（仅有变更时）、一次 Apply、同步后逐服务读回 | 同一进程、同一锁描述，无需提权 |
+| 非 root Direct | 读快照 + 原命令逐字段写入和重读 | 不自动提权，也不假定有全局偏好写权限 |
+| Sudo / GUI | 保留既有 `sudo -n` / `osascript` 授权；写前选原适配器 | 包装层不能证明锁继承和父进程退出语义；不通过该授权执行有特权的应用副本 |
+| 单元 / 专用 fixture | 内存或显式 fake 命令 | 禁止回落到真实系统 I/O |
+
+**写入与恢复**：整个候选向量在一次原子文件替换中持久化，再启动写入。每个字段仍保留 `before / last_written / pending / relinquished`；禁用、启用和 bypass 都可以携带 `needs_apply`。持 SC 锁先校验整个写集合，再只改当前原字典中的 HTTP(S) Enable/Proxy/Port 和 ExceptionsList。不再把认证密码、PAC 或 SOCKS 内容带入请求。已知未触及 Commit/Apply 的拒绝恢复原 journal；若另一个程序碰巧写入同一目标，下一次协调不能据此认领。进入 [Commit](https://developer.apple.com/documentation/systemconfiguration/scpreferencescommitchanges(_:)) 后的错误、工作线程超时、结果丢失、读回不符均保留 pending，不自动重发，不从错误文本升级授权。后续独立的 generation-fenced 协调重新取值；已落盘且命中当前意图时只执行 [Apply](https://developer.apple.com/documentation/systemconfiguration/scpreferencesapplychanges(_:)) 和验证，外部改动只放弃对应字段。无法证明安全时保留证据，不以命令回退掩盖未确认的 Apply。
+
+**超时与执行边界**：只读上限四个、写入上限一个在途工作线程。饱和、无法取得同一锁副本或创建线程失败视为未开始，撤回新意图。工作线程在持锁校验和 Commit/Apply 前检查来源进程身份及 8 秒单调截止时间，调用方最多等待结果 10 秒。已经进入系统框架的阻塞调用无法安全抢占；超时不表示取消，工作线程保留锁直到真正退出，迟到的结果无权改写 journal。进程退出时线程一并消失。若系统框架永久阻塞，进程内后续写入会被拒绝，不能另开一次写入绕过。
+
+**性能与真实证据**：见[配对采集协议](../scripts/ci/macos_proxy_benchmark.md)和[隔离验收](../human_tests/system-proxy-reconcile-stability.md)。1、4、12、24 服务分别按授权路径、动作、构建交替采集至少 30 对。12 服务目标为剔除人工等待后的真实桌面 P50 ≤ 1 s / P95 ≤ 2 s。保留 P99、CPU、子进程计数、完整等待、API 至读回和真实渲染耗时；30 次的 P99 只是接近最大观察值。Linux 模拟、交叉编译、状态命令和贡献者历史数据都不是本分支的原生性能实测。受限回退不承诺批量写入延迟。
 
 ## CLI + Web + Admin API
 
@@ -257,7 +285,7 @@ bifrost system-proxy launchd status|install|uninstall
 ## 风险与决策
 
 - **helper 路径漂移**：`current_exe()` 在开发环境 rebuild 后可能失效；实现使用 `argv[0]` fallback，并支持 `BIFROST_SYSTEM_PROXY_LIFECYCLE_HELPER_PROGRAM` 显式指定。
-- **多网卡 macOS**：service 级 enable/restore 有界并行（默认 4），GUI 授权仍串行避免并发弹窗。
+- **多网卡 macOS**：同一位置只生成一份读快照；具备条件时合并待变更服务到一个事务。受限路径仍串行逐字段确认，尤其不能并发弹出授权框。
 - **network service list 空**：视为 readiness 持续重试，禁止退回 `scutil --proxy` 聚合状态后清理证据。
 - **PID 复用**：任何跳过 cleanup 的判断必须同时校验 PID alive + start_time 匹配 + listener alive；缺一都执行 guarded crash recovery。
 - **restart 断网窗口**：`--system-proxy` 追加 + `preserve_for_restart` marker + fresh daemon 跳过启动前 recovery，三者缺一都可能造成 disable→enable 断网。

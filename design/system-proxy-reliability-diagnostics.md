@@ -360,6 +360,25 @@ trigger 枚举：`power_notification` / `scheduler_gap`。
 - `bifrost doctor system-proxy` bundle。
 - WebUI Settings / StatusBar 风险模型。
 
+## macOS 事务诊断与恢复边界（#574）
+
+以[系统代理 ownership 设计](./system-proxy.md)为准。诊断记录不授予写权限，watcher 回调仍不执行阻塞 I/O。读取是一次新的当前网络位置快照，不能由 `scutil --proxy` 的单一值推断 service 是否归属 Bifrost。
+
+| 观察 | 处置与证据 |
+|---|---|
+| 唤醒时无当前 set / 空服务 | 原 readiness 策略继续等待；不是删除，也不能用空值覆盖原始字段。 |
+| 普通读取失败或 SC 拒绝读取 | 不把系统错误描述或服务名当作授权/重试指令。仅完整配对后确认的空清单走未就绪路径。清单查询的明确超时、只读工作线程饱和、清单与系统 API 暂时不一致仅使用原有有界重查窗口；格式错误不重试。持久化后第二次清单查询明确超时、尚未开始 SC 事务时，先持久化撤回新意图并保留旧 Apply 屏障，再允许有界重查。写后无法确认一律归入下方结果不明。 |
+| 旧命令路径权限不足 / 取消 / 收据丢失 | 只有权限错误且重新核实同 ID 与写前状态一致时沿用原授权途径。取消时持久化授权抑制，不依赖包装层文本断言命令未启动。写后超时、读回失败或不符则立即停止；保留待核实证据，不让较早错误掩盖不确定结果。 |
+| 切换网络位置，一个服务暂时消失 | 已确认且可恢复的服务先撤回；缺席 ID 仍存在于全局配置时保留其 pending 和活动 journal，返回未完成，不退役。 |
+| 确认未启动、写前读取失败或明确的比较冲突，未进入 Commit | 不修改系统；还原本次新增的写入意图，保留先前 Apply 屏障。下一次比较才决定逐字段退出。 |
+| Commit / Apply / 解锁 / 等待结果不明 | `ProxyTransactionUnconfirmed`，无自动授权或命令重试标记。记录阶段与 generation；先独立读回，再按字段处理。授权取消沿用 `authorization_suppressed`。 |
+| 同一 generation 仍有待 Apply 字段 | 仅已具备完整锁条件的 Direct 路径处理。相同的落盘值不能充当激活成功；不因重启或切换为旧适配器而清空屏障。 |
+| macOS restart 卡在 `orphan started`，未记 `snapshot: old_pid` | [旧版隔离复现](https://github.com/bifrost-proxy/bifrost/actions/runs/49864497117/job/153657897319)中，即便未启用系统代理，两个用例均出现 `SCPreferencesGetValue` / `performForkChildInitialize` / `EXC_CRASH`。检查首个 exec 已完成且快照日志与所返回的 worker PID 一致。不能以延长超时、禁用 Objective-C 安全检查或仅运行 fixture 替代。 |
+| 重启第二次启动失败 / 就绪未知 | 已知未生成替代进程或已退出，才允许比较旧 PID / 启动时间、代理代际和本次 marker；不匹配或新实例还可能启动则保留状态，不触发无条件 cleanup。已验证可恢复时，用 lifecycle 的同一退出检查，不依赖 helper 一定存活。 |
+| 用户重启、升级或高负载 fail-open | 既有保留模式、监听器验证、PID + 启动身份、generation fence 优先。暂停不改用户配置意图，恢复不认领新服务或手工修改过的字段。 |
+
+只记录状态分类，不能把包含企业主机、认证、PAC、bypass 或未知键的原始快照写入公共日志。`Apply` 返回真表示系统接受激活请求；不等同于动态代理、真实网络请求、UI 渲染都已经收敛。原生验收必须在测试清理前取样，分别核对独立读回、健康 canary 和 UI；参见[隔离测试](../human_tests/system-proxy-reconcile-stability.md)。
+
 ## 测试方案
 
 ### 单元测试（已落地）

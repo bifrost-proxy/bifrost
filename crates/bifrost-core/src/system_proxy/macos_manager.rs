@@ -113,15 +113,13 @@ impl SystemProxyManager {
             }
             state
         } else {
-            let mut services = macos_owned::capture(&mut os)?;
-            if acquisition == Acquisition::IfUnmanaged
-                && services
-                    .iter()
-                    .flat_map(|service| &service.fields)
-                    .any(|field| matches!(&field.before, Value::Protocol(proxy) if proxy.enabled))
-            {
+            let Some(mut services) = macos_owned::capture_for_acquisition(
+                &mut os,
+                acquisition == Acquisition::IfUnmanaged,
+            )?
+            else {
                 return Ok(GuardedSystemProxyTransition::OwnershipChanged);
-            }
+            };
             self.reuse_incomplete_restore_baselines(&mut services)?;
             macos_owned::sanitize_original_targets(&mut services, &target);
             let original = services
@@ -747,9 +745,9 @@ pub(super) fn macos_services_match_with_backend(
     host: &str,
     port: u16,
 ) -> Result<bool> {
-    for service in os.services()? {
+    for service in os.inventory()?.readable() {
         for field in [Field::Http, Field::Https] {
-            if let Value::Protocol(proxy) = os.read(&service.name, field)? {
+            if let Value::Protocol(proxy) = service.read(os, field)? {
                 if proxy.enabled && proxy.port == port && proxy_hosts_match(&proxy.host, host) {
                     return Ok(true);
                 }
@@ -761,9 +759,9 @@ pub(super) fn macos_services_match_with_backend(
 
 #[cfg(test)]
 pub(super) fn macos_any_service_proxy_enabled(os: &mut impl Backend) -> Result<bool> {
-    for service in os.services()? {
+    for service in os.inventory()?.readable() {
         for field in [Field::Http, Field::Https] {
-            if matches!(os.read(&service.name, field)?, Value::Protocol(proxy) if proxy.enabled) {
+            if matches!(service.read(os, field)?, Value::Protocol(proxy) if proxy.enabled) {
                 return Ok(true);
             }
         }
@@ -773,9 +771,9 @@ pub(super) fn macos_any_service_proxy_enabled(os: &mut impl Backend) -> Result<b
 
 pub(super) fn macos_stored_proxy_endpoint() -> Option<(String, u16)> {
     let mut os = backend(Privilege::Direct);
-    for service in os.services().ok()? {
+    for service in os.inventory().ok()?.readable() {
         for field in [Field::Http, Field::Https] {
-            if let Value::Protocol(proxy) = os.read(&service.name, field).ok()? {
+            if let Value::Protocol(proxy) = service.read(&mut os, field).ok()? {
                 if !proxy.host.is_empty() && proxy.port != 0 {
                     return Some((proxy.host, proxy.port));
                 }

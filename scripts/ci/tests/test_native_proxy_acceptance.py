@@ -38,6 +38,40 @@ def baseline():
 
 
 class NativeReadbackTests(unittest.TestCase):
+    def test_batch_snapshot_parity_includes_identity_and_ownership(self):
+        expected = baseline()
+        settings = {k: copy.deepcopy(expected["Wi-Fi"][k]) for k in ("http", "https", "bypass")}
+        for key in ("http", "https"):
+            settings[key]["host"] = settings[key].pop("server")
+        entry = {"id": "stable", "enabled": True, "name": "Wi-Fi", "protected": False,
+                 "competing": False, "settings": settings}
+        journal = {"macos_services": [{"name": "Wi-Fi", "service_id": "stable", "fields": []}]}
+        def verify(records, lease=None):
+            payload = json.dumps({"services": records, "all_ids": ["stable"]}).encode()
+            with patch.object(MODULE.subprocess, "run", return_value=SimpleNamespace(stdout=payload)) as run:
+                MODULE.check_snapshot(Path("bifrost"), expected, lease)
+                self.assertEqual(run.call_args.args[0], ["bifrost", "__bifrost_proxy_snapshot"])
+                self.assertTrue(run.call_args.kwargs["check"])
+                self.assertEqual(run.call_args.kwargs["timeout"], 10)
+        verify([entry], journal)
+        expected["Wi-Fi"]["http"]["authenticated"] = True
+        settings["http"]["authenticated"] = True
+        with self.assertRaisesRegex(AssertionError, "authentication"):
+            verify([entry])
+        expected["Wi-Fi"]["http"]["authenticated"] = False
+        settings["http"]["authenticated"] = False
+        for variant in ([], [entry, entry], [{**entry, "name": "wrong"}], [{**entry, "competing": True}],
+                        [{**entry, "protected": True}], [{**entry, "settings": {**settings, "bypass": []}}],
+                        [{**entry, "settings": {**settings, "https": {**settings["https"], "enabled": True}}}]):
+            with self.assertRaises(AssertionError):
+                verify(variant)
+        journal["macos_services"][0]["fields"] = [{"pending": {"needs_apply": True}}]
+        with self.assertRaises(AssertionError):
+            verify([entry], journal)
+        journal["macos_services"][0] = {"name": "Wi-Fi", "fields": [], "service_id": "wrong"}
+        with self.assertRaises(AssertionError):
+            verify([entry], journal)
+
     def test_disabled_endpoint_is_not_erased(self):
         self.assertEqual(MODULE.parse_protocol("Enabled: No\nServer: corp.example\nPort: 8080\nAuthenticated Proxy Enabled: 0\n"), protocol())
 

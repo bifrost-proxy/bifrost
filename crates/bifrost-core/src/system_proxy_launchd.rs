@@ -451,6 +451,8 @@ pub fn consume_stop_restore_suppression(data_dir: &Path) -> bool {
 }
 
 mod shutdown_marker;
+#[cfg(unix)]
+pub use shutdown_marker::RestartHandoffReceipt;
 pub use shutdown_marker::{
     consume_system_proxy_shutdown_mode, consume_system_proxy_shutdown_mode_if,
     read_system_proxy_shutdown_mode, read_system_proxy_shutdown_mode_checked,

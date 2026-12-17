@@ -14,16 +14,30 @@ struct IncompleteRestores {
 }
 
 impl IncompleteRestores {
-    fn latest_field(&self, service: &str, field: Field) -> Option<&FieldOwnership> {
+    fn latest_field(
+        &self,
+        id: Option<&str>,
+        service: &str,
+        field: Field,
+        permit_legacy_suppression: bool,
+    ) -> Option<&FieldOwnership> {
         // A disabled service can be absent from a newer acquisition. Use its
         // newest recorded evidence, never an older value after a newer conflict.
-        self.records.iter().rev().find_map(|record| {
+        // A later downgrade may leave only a name. That evidence can
+        // shadow an older baseline, but cannot itself grant a known ID a
+        // baseline. Prefer an exact ID within the same generation.
+        let (exact, evidence) = self.records.iter().rev().find_map(|record| {
             record
                 .macos_services
                 .iter()
-                .find(|entry| entry.name == service)
-                .and_then(|entry| entry.fields.iter().find(|entry| entry.field == field))
-        })
+                .filter(|entry| entry.matches(id, service))
+                .filter_map(|entry| {
+                    let evidence = entry.fields.iter().find(|f| f.field == field)?;
+                    Some((entry.service_id.as_deref() == id, evidence))
+                })
+                .max_by_key(|(exact, _)| *exact)
+        })?;
+        (permit_legacy_suppression || exact).then_some(evidence)
     }
 }
 
@@ -53,7 +67,12 @@ impl SystemProxyManager {
         let records = self.incomplete_restores()?;
         for service in captured {
             for field in &mut service.fields {
-                let Some(old) = records.latest_field(&service.name, field.field) else {
+                let Some(old) = records.latest_field(
+                    service.service_id.as_deref(),
+                    &service.name,
+                    field.field,
+                    false,
+                ) else {
                     continue;
                 };
                 // The archived record grants no write authority. Its baseline
@@ -75,7 +94,15 @@ impl SystemProxyManager {
         let records = self.incomplete_restores()?;
         for service in fields {
             for field in &mut service.fields {
-                if records.latest_field(&service.name, field.field).is_some() {
+                if records
+                    .latest_field(
+                        service.service_id.as_deref(),
+                        &service.name,
+                        field.field,
+                        true,
+                    )
+                    .is_some()
+                {
                     // Retirement ends this field's ownership. A stale runtime
                     // marker must not turn a later manual re-enable into a new
                     // legacy lease. Only a fresh acquisition can claim it again.
