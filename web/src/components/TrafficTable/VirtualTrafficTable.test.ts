@@ -1,9 +1,18 @@
-import { describe, expect, it } from "vitest";
+import { act, createElement } from "react";
+import { MemoryRouter } from "react-router-dom";
+import { createRoot } from "react-dom/client";
+import { describe, expect, it, vi } from "vitest";
 
 import type { TrafficSummary } from "../../types";
-import { areTrafficRowPropsEqual } from "./VirtualTrafficTable";
+import { defaultColumns } from "./trafficColumns";
+import { useTrafficColumnStore } from "../../stores/useTrafficColumnStore";
+import VirtualTrafficTable, {
+  areTrafficRowPropsEqual,
+} from "./VirtualTrafficTable";
 
-const createRecord = (overrides: Partial<TrafficSummary> = {}): TrafficSummary => ({
+const createRecord = (
+  overrides: Partial<TrafficSummary> = {},
+): TrafficSummary => ({
   id: "REQ-1",
   sequence: 1,
   timestamp: 1710000000,
@@ -28,6 +37,7 @@ const createRecord = (overrides: Partial<TrafficSummary> = {}): TrafficSummary =
 
 const createRowProps = (record: TrafficSummary) => ({
   record,
+  columns: defaultColumns,
   liveNow: 1710000001,
   isSelected: false,
   isMultiSelected: false,
@@ -49,6 +59,16 @@ const createRowProps = (record: TrafficSummary) => ({
 });
 
 describe("areTrafficRowPropsEqual", () => {
+  it("redraws a memoized row after changing the visible columns", () => {
+    const prev = createRowProps(createRecord());
+    expect(
+      areTrafficRowPropsEqual(prev, {
+        ...prev,
+        columns: defaultColumns.slice(1),
+      }),
+    ).toBe(false);
+  });
+
   it("returns false when listener_port changes", () => {
     const prev = createRowProps(createRecord({ listener_port: 8801 }));
     const next = createRowProps(createRecord({ listener_port: 8802 }));
@@ -64,11 +84,55 @@ describe("areTrafficRowPropsEqual", () => {
   });
 
   it("returns false when breakpoint phase or theme warning token changes", () => {
-    const prev = { ...createRowProps(createRecord()), breakpointPhase: "request" as const };
+    const prev = {
+      ...createRowProps(createRecord()),
+      breakpointPhase: "request" as const,
+    };
     const resumed = createRowProps(createRecord());
     const darkTheme = { ...prev, breakpointBg: "#2b2111" };
 
     expect(areTrafficRowPropsEqual(prev, resumed)).toBe(false);
     expect(areTrafficRowPropsEqual(prev, darkTheme)).toBe(false);
   });
+});
+
+it("keeps embedded DevTools lists on defaults when Network has custom columns", async () => {
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  const { setColumns } = useTrafficColumnStore.getState();
+  const container = document.createElement("div");
+  const root = createRoot(container);
+  try {
+    setColumns(
+      defaultColumns.map((c) => ({ ...c, visible: c.key === "path" })),
+    );
+    const renderHeader = async (configurable: boolean) => {
+      await act(async () =>
+        root.render(
+          createElement(
+            MemoryRouter,
+            null,
+            createElement(VirtualTrafficTable, {
+              data: [],
+              onOpenColumnSettings: configurable ? () => {} : undefined,
+            }),
+          ),
+        ),
+      );
+      return container.querySelector('[data-testid="traffic-header"]')!;
+    };
+    const network = await renderHeader(true);
+    expect(network.children).toHaveLength(1);
+    expect(
+      network.querySelector('[data-testid="traffic-resize-path"]'),
+    ).not.toBeNull();
+    const embedded = await renderHeader(false);
+    expect(embedded.children).toHaveLength(16);
+    expect(
+      embedded.querySelector('[draggable="true"], [role="separator"]'),
+    ).toBeNull();
+  } finally {
+    await act(async () => root.unmount());
+    setColumns(defaultColumns);
+    vi.unstubAllGlobals();
+  }
 });

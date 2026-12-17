@@ -14,6 +14,14 @@ const en = {
   "page.openPerformanceSettings": "Open Performance Settings",
 
   // Traffic table columns
+  "columns.settings": "Column settings",
+  "columns.restore": "Restore defaults",
+  "columns.sequence": "Request number",
+  "columns.indicator": "Status indicator",
+  "columns.reorder": "Drag to reorder",
+  "columns.resize": "Resize {column}",
+  "columns.hint": "Drag to reorder. Drag a header edge to resize.",
+
   "column.protocol": "Protocol",
   "column.method": "Method",
   "column.status": "Status",
