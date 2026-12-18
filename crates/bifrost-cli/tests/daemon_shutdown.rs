@@ -312,6 +312,9 @@ mod unix_tests {
                     assert!(account(&args).status.success());
                     assert!(!account(&args).status.success());
                     assert_eq!(std::fs::read_to_string(&out).unwrap(), cert.ca_pem);
+                    let stream = account(&["--protocol", "trojan", "--output", "-"]);
+                    assert!(stream.status.success());
+                    assert_eq!(stream.stdout, cert.ca_pem.as_bytes());
                     let digest = bifrost_tls::parse_cert_info(&out)
                         .unwrap()
                         .fingerprint_sha256

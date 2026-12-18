@@ -351,6 +351,7 @@ const zhCN: Record<keyof typeof en, string> = {
   "access.certificateLoadError": "无法获取代理证书，请刷新重试。",
   "access.noProxyCertificates": "当前未启用 HTTPS 代理或 Trojan 监听端口。",
   "access.downloadProxyCa": "下载公开 CA",
+  "access.httpsTrustHint": "首次访问请通过 SSH 转发打开管理页。在服务器上运行下方命令，核对下载文件的 SHA-256 后，再在浏览器中信任此 CA。仅信任你管理的服务器。自动续签和重启无需重新安装，更换根证书后需重新验证。",
   "access.viewProxyCa": "查看 PEM 证书",
   "access.userPassHint": "当基于 IP 的访问校验未通过时，已配置的账号仍可通过 HTTP 和 SOCKS5 认证。",
   "access.account": "账号",

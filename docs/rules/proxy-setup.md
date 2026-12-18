@@ -86,7 +86,19 @@ bifrost -p 9900 account certificates --protocol trojan --output ./trojan-ca.crt
 openssl x509 -in ./trojan-ca.crt -outform DER | openssl dgst -sha256
 ```
 
-`--output` 仅创建新文件，`--json` 可读取完整列表及公开 PEM。离线时，在数据目录（默认 `~/.bifrost`，可用 `BIFROST_DATA_DIR` 指定）下分别读取 `https-proxy/ca.crt` 和 `trojan/ca.crt`。不要发送 `ca.key`。通过可信渠道核对 DER 证书的 SHA-256 指纹，确保其 64 位十六进制值与 CLI 输出一致。第三方客户端可在对应代理配置中信任该 CA。不要把代理 CA 安装为系统根证书。抓包用的 `bifrost ca export` 是另一套证书。
+### 首次验证 HTTPS WebUI
+
+先核对 SSH 主机身份。可以通过 SSH 转发访问回环管理页面下载 HTTPS 根证书，也可在本机运行第一条命令直接保存证书。下方的 9900 是服务器的主端口。请按实际配置替换。
+
+```bash
+ssh user@server 'bifrost -p 9900 account certificates --protocol https --output -' > bifrost-https-ca.crt
+ssh user@server 'bifrost -p 9900 account certificates --protocol https --pin-only'
+openssl x509 -in bifrost-https-ca.crt -outform DER | openssl dgst -sha256
+```
+
+核对后两条命令中的 64 位十六进制指纹。仅在一致时，将此 CA 导入专用浏览器配置的证书库并信任其签发的网站证书。根证书可为其他网站签名，仅信任自己管理的服务器。打开 `https://<BIFROST_HTTPS_NAME>:<HTTPS 端口>/_bifrost/`，使用证书中的 IP 或域名。远程管理仍需启用并登录。保留数据目录后，重启或自动续签无需重新导入。更换 CA 时移除旧信任并重新核对。
+
+`--output -` 向标准输出写入 PEM。指定路径时，`--output` 仅创建新文件，`--json` 可读取完整列表及公开 PEM。离线时，在数据目录（默认 `~/.bifrost`，可用 `BIFROST_DATA_DIR` 指定）下分别读取 `https-proxy/ca.crt` 和 `trojan/ca.crt`。不要发送 `ca.key`。通过可信渠道核对 DER 证书的 SHA-256 指纹，确保其 64 位十六进制值与 CLI 输出一致。第三方客户端可在对应代理配置中信任该 CA。不要把代理 CA 安装为系统根证书。抓包用的 `bifrost ca export` 是另一套证书。
 
 服务端首次启动自动生成独立 CA，之后每 24 小时轮换叶证书和私钥。使用 CA 指纹的客户端无需随叶证书轮换更新。更换 CA 后需重新分发对应指纹。使用固定叶证书指纹 `pin-sha256=` 时，每次换证都要重新核对。
 

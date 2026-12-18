@@ -2418,7 +2418,7 @@ pub enum AccountCommands {
     Certificates {
         #[arg(long, value_parser = ["https", "trojan"], help = "Select a listener protocol")]
         protocol: Option<String>,
-        #[arg(long, requires = "protocol", conflicts_with_all = ["json", "pin_only"], help = "Save the public CA to a new PEM file without installing it")]
+        #[arg(long, requires = "protocol", conflicts_with_all = ["json", "pin_only"], help = "Save the public CA to a new PEM file or use - for stdout")]
         output: Option<PathBuf>,
         #[arg(
             long,

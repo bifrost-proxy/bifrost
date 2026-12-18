@@ -117,6 +117,10 @@ fn show_certificates(
     } else {
         for cert in certificates {
             if let Some(path) = output {
+                if path == std::path::Path::new("-") {
+                    std::io::stdout().lock().write_all(cert.ca_pem.as_bytes())?;
+                    continue;
+                }
                 std::fs::File::create_new(path)?.write_all(cert.ca_pem.as_bytes())?;
                 println!(
                     "Saved the public {} CA to {}",

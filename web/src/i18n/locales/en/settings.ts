@@ -349,6 +349,7 @@ const en = {
   "access.certificateLoadError": "Unable to load proxy certificates. Refresh to retry.",
   "access.noProxyCertificates": "No active HTTPS proxy or Trojan listener.",
   "access.downloadProxyCa": "Download public CA",
+  "access.httpsTrustHint": "For first use, open the admin page through SSH forwarding. Run this command on the server and verify the downloaded certificate’s SHA-256 before trusting the CA in your browser. Only trust servers you control. Reinstall only if the CA changes.",
   "access.viewProxyCa": "View PEM certificate",
   "access.userPassHint": "When IP-based access does not pass, configured accounts can still authenticate over HTTP and SOCKS5.",
   "access.account": "Account",

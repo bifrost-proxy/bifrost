@@ -93,7 +93,19 @@ bifrost -p 9900 account certificates --protocol trojan --output ./trojan-ca.crt
 openssl x509 -in ./trojan-ca.crt -outform DER | openssl dgst -sha256
 ```
 
-`--output` creates a new file only. `--json` lists the public PEMs and pins. Offline, read `https-proxy/ca.crt` and `trojan/ca.crt` under the data directory, which defaults to `~/.bifrost` and can be set with `BIFROST_DATA_DIR`. Never share `ca.key`. Verify the SHA-256 digest of the DER certificate through a trusted channel. Its 64 hex digits should match the CLI output. Third-party clients can trust the appropriate CA within their proxy profile. Avoid installing proxy CAs as system roots. The interception certificate exported by `bifrost ca export` serves a separate purpose.
+### First HTTPS WebUI visit
+
+Verify the SSH host identity first. Download the HTTPS CA through the loopback admin page over SSH forwarding, or run the first command locally to save the CA directly. Replace 9900 with the server’s main port.
+
+```bash
+ssh user@server 'bifrost -p 9900 account certificates --protocol https --output -' > bifrost-https-ca.crt
+ssh user@server 'bifrost -p 9900 account certificates --protocol https --pin-only'
+openssl x509 -in bifrost-https-ca.crt -outform DER | openssl dgst -sha256
+```
+
+Compare the 64 hex digits from the last two commands. Only if they match, trust this CA for websites in a dedicated browser profile with a separate trust store. Only trust servers you control, since a CA can sign certificates for other sites. Open `https://<BIFROST_HTTPS_NAME>:<HTTPS port>/_bifrost/` with the IP or DNS name on the certificate. Remote administration still requires enabling access and signing in. Restarts with the same data directory and leaf renewals preserve trust. Remove old trust and verify again when the CA changes.
+
+`--output -` writes the PEM to stdout. A file path creates a new file only. `--json` lists the public PEMs and pins. Offline, read `https-proxy/ca.crt` and `trojan/ca.crt` under the data directory, which defaults to `~/.bifrost` and can be set with `BIFROST_DATA_DIR`. Never share `ca.key`. Verify the SHA-256 digest of the DER certificate through a trusted channel. Its 64 hex digits should match the CLI output. Third-party clients can trust the appropriate CA within their proxy profile. Avoid installing proxy CAs as system roots. The interception certificate exported by `bifrost ca export` serves a separate purpose.
 
 Bifrost creates independent CAs on first start and rotates leaf certificates and keys every 24 hours. CA pins survive leaf rotation. If a CA changes, redistribute its verified pin. A fixed leaf pin with `pin-sha256=` requires a new check after each rotation.
 

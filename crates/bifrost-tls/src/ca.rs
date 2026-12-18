@@ -57,10 +57,14 @@ impl CertificateAuthority {
 }
 
 pub fn generate_root_ca() -> Result<CertificateAuthority> {
+    generate_named_root_ca("Bifrost CA")
+}
+
+pub fn generate_named_root_ca(common_name: &str) -> Result<CertificateAuthority> {
     let mut params = CertificateParams::default();
     params
         .distinguished_name
-        .push(DnType::CommonName, "Bifrost CA");
+        .push(DnType::CommonName, common_name);
     params
         .distinguished_name
         .push(DnType::OrganizationName, "Bifrost Proxy");

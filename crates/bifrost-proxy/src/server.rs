@@ -682,7 +682,6 @@ pub struct ProxyServer {
     tls_config: Arc<TlsConfig>,
     admin_state: Option<Arc<AdminState>>,
     push_manager: Option<SharedPushManager>,
-    admin_security_config: AdminSecurityConfig,
     access_control: Arc<RwLock<ClientAccessControl>>,
     dns_resolver: Arc<DnsResolver>,
     udp_relay_addr: Arc<RwLock<Option<SocketAddr>>>,
@@ -693,7 +692,6 @@ pub struct ProxyServer {
 
 impl ProxyServer {
     pub fn new(config: ProxyConfig) -> Self {
-        let admin_security_config = AdminSecurityConfig::new(config.port);
         let access_config = AccessControlConfig {
             mode: config.access_mode,
             whitelist: config.client_whitelist.clone(),
@@ -710,7 +708,6 @@ impl ProxyServer {
             tls_config: Arc::new(TlsConfig::default()),
             admin_state: None,
             push_manager: None,
-            admin_security_config,
             access_control,
             dns_resolver,
             udp_relay_addr: Arc::new(RwLock::new(None)),
@@ -946,6 +943,7 @@ impl ProxyServer {
         listener: TcpListener,
         acceptor: Option<tokio_rustls::TlsAcceptor>,
     ) -> Result<()> {
+        let listener_security = AdminSecurityConfig::new(listener.local_addr()?.port());
         const MAX_CONNECTIONS: usize = 10000;
         const EMFILE_BACKOFF_MS: u64 = 2000;
         const GENERAL_BACKOFF_MS: u64 = 500;
@@ -1073,7 +1071,7 @@ impl ProxyServer {
             let proxy_config = self.config.clone();
             let admin_state = self.admin_state.clone();
             let push_manager = self.push_manager.clone();
-            let admin_security_config = self.admin_security_config.clone();
+            let admin_security_config = listener_security.clone();
             let dns_resolver = Arc::clone(&self.dns_resolver);
             let access_control = Arc::clone(&self.access_control);
             let initial_generation = {

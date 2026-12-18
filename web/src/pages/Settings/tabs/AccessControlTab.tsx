@@ -232,6 +232,14 @@ function ProxyCertificates() {
             >
               {cert.ca_pin}
             </Typography.Paragraph>
+            {cert.protocol === "https" && (
+              <Space direction="vertical" size={4} style={{ marginBottom: 8 }}>
+                <Text type="secondary">{t("settings.access.httpsTrustHint")}</Text>
+                <Text code copyable>
+                  bifrost account certificates --protocol https --pin-only
+                </Text>
+              </Space>
+            )}
             <details>
               <summary style={{ cursor: "pointer" }}>{t("settings.access.viewProxyCa")}</summary>
               <Typography.Paragraph

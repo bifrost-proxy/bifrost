@@ -1,7 +1,8 @@
 use super::*;
 use crate::proxy::encrypted::{ss, trojan};
 use bifrost_tls::{
-    generate_root_ca, load_root_ca, save_root_ca, CertificateAuthority, DynamicCertGenerator,
+    ca::generate_named_root_ca, load_root_ca, save_root_ca, CertificateAuthority,
+    DynamicCertGenerator,
 };
 use rustls::{
     server::{ClientHello, ResolvesServerCert},
@@ -76,7 +77,7 @@ impl HttpsListener {
                 builder.mode(0o700);
             }
             builder.create(dir)?;
-            let ca = generate_root_ca()?;
+            let ca = generate_named_root_ca(&format!("Bifrost TLS CA ({name})"))?;
             save_root_ca(&cert, &key, &ca)?;
             ca
         };
@@ -417,8 +418,11 @@ mod tests {
     #[test]
     fn failed_rotation_keeps_identity_and_retries_in_five_minutes() {
         crate::ensure_crypto_provider();
-        let mut identity =
-            Identity::new("localhost".into(), Arc::new(generate_root_ca().unwrap())).unwrap();
+        let mut identity = Identity::new(
+            "localhost".into(),
+            Arc::new(bifrost_tls::generate_root_ca().unwrap()),
+        )
+        .unwrap();
         let old = identity.current.read().unwrap().clone();
         identity.name = "非ASCII".into();
         assert_eq!(identity.rotate_and_next_delay(), Duration::from_secs(300));
@@ -465,14 +469,38 @@ mod tests {
             Sha256::digest(initial.identity.ca.certificate_der().unwrap().as_ref())
         );
         let first_port = initial.listener.local_addr().unwrap().port();
-        let unconfigured = tokio::spawn(async move {
-            initial
-                .serve(&ProxyServer::new(ProxyConfig::default()))
-                .await
-        });
+        let state = Arc::new(bifrost_admin::AdminState::new(first_port));
+        let unconfigured_proxy =
+            ProxyServer::new(ProxyConfig::default()).with_admin_state_shared(state.clone());
+        let listeners = ExtraListeners {
+            https: Some(initial),
+            ..Default::default()
+        };
+        let unconfigured = tokio::spawn(async move { listeners.serve(&unconfigured_proxy).await });
         let endpoint = format!("https://127.0.0.1:{first_port}?ca-sha256={hash}");
         let denied = tunnel(&endpoint, "localhost", 443).await.unwrap_err();
         assert!(denied.to_string().contains("407"), "{denied}");
+        // Verify the actual WebUI listener with just the public CA exported by the API.
+        let public = state.proxy_certificates.read()[0].clone();
+        assert_eq!(public.ca_pin, format!("ca-sha256={hash}"));
+        use rustls::pki_types::{pem::PemObject, CertificateDer};
+        let mut roots = rustls::RootCertStore::empty();
+        roots
+            .add(CertificateDer::from_pem_slice(public.ca_pem.as_bytes()).unwrap())
+            .unwrap();
+        let client = rustls::ClientConfig::builder()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        let connector = tokio_rustls::TlsConnector::from(Arc::new(client));
+        let tcp = TcpStream::connect(("127.0.0.1", first_port)).await.unwrap();
+        let mut tls = connector
+            .connect("127.0.0.1".try_into().unwrap(), tcp)
+            .await
+            .unwrap();
+        tls.write_all(format!("GET /_bifrost/api/cert/proxy HTTP/1.1\r\nHost: 127.0.0.1:{first_port}\r\nConnection: close\r\n\r\n").as_bytes()).await.unwrap();
+        let mut status = [0; 12];
+        tls.read_exact(&mut status).await.unwrap();
+        assert_eq!(&status, b"HTTP/1.1 200");
         unconfigured.abort();
         let _ = unconfigured.await;
         let https = bind().await.unwrap();
