@@ -1,11 +1,9 @@
 //! Trojan CONNECT and UDP ASSOCIATE inside an authenticated TLS transport.
-use super::{target as address, Downstream, UdpFlow};
-use crate::proxy::http::{
-    connect_via_upstream_http_proxy_tunnel, format_connection_endpoint, proxy_transport,
+use super::{
+    routing::{self, DatagramRouter, MAX_UDP_PEERS},
+    target as address, UdpFlow,
 };
-use crate::proxy::socks::EncryptedFlows;
 use crate::server::RulesResolver;
-use crate::utils::upstream_stability::connect_tcp;
 use sha2::{Digest, Sha224};
 use shadowsocks::relay::socks5::Address;
 use std::{
@@ -29,7 +27,6 @@ const UDP_ASSOCIATE: u8 = 3;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const UDP_IDLE: Duration = Duration::from_secs(120);
 const MAX_CONNECTIONS: usize = 512;
-const MAX_UDP_PEERS: usize = 256;
 
 fn token(password: &str) -> io::Result<String> {
     if password.is_empty() {
@@ -168,64 +165,13 @@ async fn receive(socket: &Option<UdpSocket>, buf: &mut [u8]) -> io::Result<(usiz
     }
 }
 
-// Match the same scheme and authority as SOCKS, before any local DNS lookup.
-// The Trojan address is untrusted and may also become an HTTP CONNECT authority.
-fn upstream(
-    rules: &dyn RulesResolver,
-    target: &mut Address,
-    udp: bool,
-) -> io::Result<Option<String>> {
-    let host = target.host();
-    if matches!(target, Address::DomainNameAddress(..))
-        && (host.is_empty()
-            || !host
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_')))
-    {
-        return Err(ErrorKind::InvalidInput.into());
-    }
-    let port = target.port();
-    let scheme = if port == 443 { "https" } else { "http" };
-    let endpoint = format_connection_endpoint(&host, port);
-    let resolved = rules.resolve(
-        &format!("{scheme}://{endpoint}/"),
-        if udp { "GET" } else { "CONNECT" },
-    );
-    if resolved.ignored.all {
-        return Ok(None);
-    }
-    if let Some(value) = resolved.host.filter(|_| !resolved.ignored.host) {
-        let (name, override_port, _) =
-            crate::proxy::http::parse_host_rule(&value).ok_or(ErrorKind::InvalidInput)?;
-        *target = address(&name, override_port.unwrap_or(port))?;
-        return Ok(None);
-    }
-    Ok(resolved.proxy)
-}
-
-async fn dial(
-    rules: &dyn RulesResolver,
-    mut target: Address,
-) -> io::Result<proxy_transport::ProxyStream> {
-    let rule = upstream(rules, &mut target, false)?;
-    let host = target.host();
-    match rule {
-        Some(rule) => connect_via_upstream_http_proxy_tunnel(&rule, &host, target.port())
-            .await
-            .map_err(io::Error::other),
-        None => connect_tcp((host, target.port()))
-            .await
-            .map(tokio_util::either::Either::Left),
-    }
-}
-
 async fn relay_udp(
     stream: impl AsyncRead + AsyncWrite + Unpin,
     rules: &dyn RulesResolver,
+    dns: &crate::dns::DnsResolver,
     client: SocketAddr,
 ) -> io::Result<()> {
-    let mut flows = EncryptedFlows::default();
-    let (tx, mut replies) = tokio::sync::mpsc::channel::<(Address, Vec<u8>)>(16);
+    let mut router = DatagramRouter::new();
     let (mut reader, mut writer) = tokio::io::split(stream);
     let mut sockets = [None, None];
     let mut peers = HashSet::new();
@@ -235,10 +181,10 @@ async fn relay_udp(
         // A reply can arrive partway through a frame. Keep the read future alive across replies.
         let next = read_packet(&mut reader);
         tokio::pin!(next);
-        let (mut target, data) = loop {
+        let (target, data) = loop {
             let (received, buf) = tokio::select! {
                 packet = &mut next => break packet?,
-                Some((peer, data)) = replies.recv() => {
+                Some((peer, data)) = router.replies.recv() => {
                     timeout(HANDSHAKE_TIMEOUT, write_packet(&mut writer, &peer, &data)).await??;
                     continue;
                 }
@@ -255,18 +201,10 @@ async fn relay_udp(
                 .await??;
             }
         };
-        if let Some(rule) = upstream(rules, &mut target, true)? {
-            // HTTP CONNECT cannot carry datagrams. Never leak these to a direct socket.
-            if proxy_transport::is_tunnel(&rule) {
-                flows.forward(client, rule, target.host(), target.port(), &data, |rx| {
-                    UdpFlow {
-                        rx,
-                        downstream: Downstream::Trojan(tx.clone()),
-                    }
-                });
-            }
+        let Some((target, held)) = router.direct(rules, dns, client, target, &data).await? else {
             continue;
-        }
+        };
+        let packets = held.iter().chain(std::iter::once(&data));
         let peer = timeout(HANDSHAKE_TIMEOUT, resolve(target)).await??;
         if peers.insert(peer) && peers.len() > MAX_UDP_PEERS {
             return Err(io::Error::new(ErrorKind::InvalidData, "Too many UDP peers"));
@@ -283,7 +221,9 @@ async fn relay_udp(
                 .await?,
             ),
         };
-        socket.send_to(&data, peer).await?;
+        for packet in packets {
+            socket.send_to(packet, peer).await?;
+        }
     }
 }
 
@@ -292,7 +232,9 @@ pub(crate) async fn serve(
     acceptor: TlsAcceptor,
     passwords: Vec<String>,
     rules: Arc<dyn RulesResolver>,
+    dns: Arc<crate::dns::DnsResolver>,
 ) -> io::Result<()> {
+    let rules = routing::listener_rules(rules, "trojan://", listener.local_addr()?);
     let expected: Arc<[String]> = passwords
         .into_iter()
         .map(|password| token(&password))
@@ -311,6 +253,7 @@ pub(crate) async fn serve(
                 let (tcp, client) = incoming?;
                 let _ = tcp.set_nodelay(true);
                 let rules = rules.clone();
+                let dns = dns.clone();
                 let acceptor = acceptor.clone();
                 let expected = expected.clone();
                 sessions.spawn(async move {
@@ -320,10 +263,11 @@ pub(crate) async fn serve(
                         Ok::<_, io::Error>((tls, command, target))
                     }).await??;
                     if command == UDP_ASSOCIATE {
-                        return relay_udp(tls, rules.as_ref(), client).await;
+                        return relay_udp(tls, rules.as_ref(), &dns, client).await;
                     }
-                    let mut upstream = timeout(HANDSHAKE_TIMEOUT, dial(rules.as_ref(), target)).await??;
-                    copy_bidirectional(&mut tls, &mut upstream).await?;
+                    let (mut upstream, prefix) = routing::connect(&mut tls, rules.as_ref(), &dns, target, "trojan").await?;
+                    let (sent, received) = copy_bidirectional(&mut tls, &mut upstream).await?;
+                    tracing::debug!(protocol="trojan", uploaded=sent+prefix, downloaded=received, "encrypted relay finished");
                     Ok(())
                 });
             }
@@ -333,6 +277,10 @@ pub(crate) async fn serve(
 
 #[cfg(test)]
 mod tests {
+    use super::super::{
+        routing::{dial, upstream},
+        Downstream,
+    };
     use super::*;
     use bifrost_tls::{generate_root_ca, DynamicCertGenerator, TlsConfig};
     use tokio::net::TcpStream;
@@ -471,6 +419,7 @@ mod tests {
             acceptor,
             users.map(String::from).into(),
             Arc::new(crate::server::NoOpRulesResolver),
+            Arc::new(crate::dns::DnsResolver::new(false)),
         ));
         let connect = || async {
             let stream = TcpStream::connect(addr).await.unwrap();
@@ -567,6 +516,7 @@ mod tests {
 
     #[tokio::test]
     async fn routing_uses_authority_and_never_retries_direct_after_proxy_error() {
+        let dns = crate::dns::DnsResolver::new(false);
         let mut rules = Route(
             "https://chat.example:443/",
             crate::server::ResolvedRules {
@@ -576,30 +526,58 @@ mod tests {
         );
         let target = address("chat.example", 443).unwrap();
         assert_eq!(
-            upstream(&rules, &mut target.clone(), true).unwrap(),
+            upstream(&rules, &dns, &mut target.clone(), true, None)
+                .await
+                .unwrap(),
             rules.1.proxy
         );
-        assert!(dial(&rules, target.clone()).await.is_err());
+        assert!(dial(&rules, &dns, target.clone(), None).await.is_err());
         let mut rewritten = target.clone();
         rules.1.host = Some("other.example:9000".into());
-        assert_eq!(upstream(&rules, &mut rewritten, false).unwrap(), None);
+        assert_eq!(
+            upstream(&rules, &dns, &mut rewritten, false, None)
+                .await
+                .unwrap(),
+            None
+        );
         assert_eq!(rewritten, address("other.example", 9000).unwrap());
         rules.1.host = Some("invalid host".into());
-        assert!(upstream(&rules, &mut target.clone(), false).is_err());
+        assert!(upstream(&rules, &dns, &mut target.clone(), false, None)
+            .await
+            .is_err());
         rules.1.ignored.host = true;
         assert_eq!(
-            upstream(&rules, &mut target.clone(), false).unwrap(),
+            upstream(&rules, &dns, &mut target.clone(), false, None)
+                .await
+                .unwrap(),
             rules.1.proxy
         );
         rules.1.ignored.all = true;
-        assert_eq!(upstream(&rules, &mut target.clone(), false).unwrap(), None);
+        assert_eq!(
+            upstream(&rules, &dns, &mut target.clone(), false, None)
+                .await
+                .unwrap(),
+            None
+        );
         rules.0 = "http://[::1]:8080/";
         assert_eq!(
-            upstream(&rules, &mut address("::1", 8080).unwrap(), false).unwrap(),
+            upstream(
+                &rules,
+                &dns,
+                &mut address("::1", 8080).unwrap(),
+                false,
+                None
+            )
+            .await
+            .unwrap(),
             None
         );
         for host in ["a@b", "a/b", "a\r\nb", "a:443"] {
-            assert!(upstream(&rules, &mut address(host, 443).unwrap(), true).is_err());
+            assert!(
+                upstream(&rules, &dns, &mut address(host, 443).unwrap(), true, None)
+                    .await
+                    .is_err()
+            );
         }
     }
 
@@ -607,7 +585,7 @@ mod tests {
     async fn udp_reply_channel_preserves_address_and_closes_with_ingress() {
         let (tx, mut replies) = tokio::sync::mpsc::channel(1);
         let flow = UdpFlow {
-            downstream: Downstream::Trojan(tx),
+            downstream: Downstream::Encrypted(tx),
             rx: tokio::sync::mpsc::channel(1).1,
         };
         let dest = address("chat.example", 443).unwrap();
@@ -642,7 +620,9 @@ mod tests {
             write_packet(&mut client, &dest, b"drop").await.unwrap();
             client.shutdown().await.unwrap();
 
-            let err = relay_udp(server, &rules, addr).await.unwrap_err();
+            let err = relay_udp(server, &rules, &crate::dns::DnsResolver::new(false), addr)
+                .await
+                .unwrap_err();
             assert_eq!(err.kind(), ErrorKind::UnexpectedEof);
             assert_eq!(
                 target.try_recv(&mut [0; 8]).unwrap_err().kind(),
@@ -654,11 +634,15 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn idle_udp_association_closes() {
         let (_client, server) = tokio::io::duplex(64);
-        let server_task = tokio::spawn(relay_udp(
-            server,
-            &crate::server::NoOpRulesResolver,
-            "127.0.0.1:12345".parse().unwrap(),
-        ));
+        let server_task = tokio::spawn(async move {
+            relay_udp(
+                server,
+                &crate::server::NoOpRulesResolver,
+                &crate::dns::DnsResolver::new(false),
+                "127.0.0.1:12345".parse().unwrap(),
+            )
+            .await
+        });
         let (flow, _tx, _replies) = super::super::test_flow().await;
         let (client, _server) = tokio::io::duplex(128);
         let client_task = tokio::spawn(associate(client, "demo", "127.0.0.1", 53, flow));

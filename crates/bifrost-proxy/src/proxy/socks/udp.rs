@@ -62,7 +62,13 @@ impl EncryptedFlows {
         let (_, host, port, rule) = key;
         self.workers.spawn(async move {
             if let Err(err) = proxy_transport::associate(&rule, &host, port, flow).await {
-                debug!("Encrypted UDP association closed: {err}");
+                let category = match err {
+                    BifrostError::Config(_) | BifrostError::Parse(_) => "configuration",
+                    BifrostError::Tls(_) => "tls",
+                    BifrostError::Io(_) => "io",
+                    _ => "upstream",
+                };
+                debug!(stage="udp_associate", destination=?host, port, category, "Encrypted UDP association closed");
             }
         });
     }

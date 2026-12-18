@@ -18,10 +18,12 @@ The client sends the target during connection setup. A Shadowsocks 2022 header w
 
 First review the framing, nonce check, origin policy and UDP session key with the proxy library tests. Then run TC-EPI-11 and TC-EPI-12, the sing-box matrix and the rule suites, checking failed credentials and both address families. Update the routing references, run rust-project-validate and make coverage-changed, then check the 90% changed-line gate in CI.
 
-## Trojan ingress routing
+## Encrypted ingress routing
 
 Resolve the authenticated destination before looking it up locally. Use the same synthetic HTTP or HTTPS authority as SOCKS, with CONNECT for streams and GET for UDP packets. Port 443 selects HTTPS. An active host override takes priority over a proxy. Keep the destination domain for the next hop. No payload inspection or certificate interception is needed.
 
-The TCP path shares the upstream CONNECT dialer. Each Trojan UDP association owns a bounded set of encrypted workers keyed by destination and upstream, plus a bounded reply queue. Only the association loop writes the downstream stream, preserving partially read frames when replies arrive. Dropping the association cancels its workers. A failed upstream never triggers a direct retry. HTTP CONNECT cannot carry datagrams, so discard UDP matching an HTTP upstream.
+The TCP path shares the upstream CONNECT dialer. Each encrypted UDP association owns a bounded set of encrypted workers keyed by destination and upstream, plus a bounded reply queue. Only the association loop writes the downstream stream, preserving partially read frames when replies arrive. Dropping the association cancels its workers. A failed upstream never triggers a direct retry. HTTP CONNECT cannot carry datagrams, so discard UDP matching an HTTP upstream.
 
-Use the loopback routing test to check selective forwarding, including a bad second-hop password and an unmatched direct destination. For IP-only requests use IP rules, as this path does not infer names from TLS or QUIC.
+Use the loopback routing test to check selective forwarding, including a bad second-hop password and an unmatched direct destination. For IP-only TCP 80/443 buffer a bounded prefix for up to 500 ms, then replay every byte. IP-only UDP 443 uses the visible name in QUIC Initial packets. Reassemble CRYPTO fragments by destination and client DCID, cap pending destinations at eight per association, and release the original datagrams in arrival order. Incomplete handshakes expire on subsequent traffic after three seconds. The destination hint is scoped to the association and address. It cannot distinguish concurrent connections to the same address within a single association or recover ECH inner names.
+
+Use the server DNS resolver only on a direct route with configured servers. Treat an upstream pointing to the listener itself as a completed hop. Record the protocol, route source, timing and relay counts without logging profile URLs or payloads.

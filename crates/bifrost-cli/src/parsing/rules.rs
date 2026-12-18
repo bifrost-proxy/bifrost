@@ -407,7 +407,7 @@ fn resolve_rules_with_response_impl(
 }
 
 pub(crate) fn display_rule_value(protocol: Protocol, value: &str) -> &str {
-    if protocol == Protocol::Proxy && value.contains('@') {
+    if protocol == Protocol::Proxy && (value.contains('@') || value.contains("?env=")) {
         "[redacted]"
     } else {
         value
@@ -417,7 +417,7 @@ pub(crate) fn display_rule_value(protocol: Protocol, value: &str) -> &str {
 // The same raw line is attached to every operation, including non-proxy
 // operations that share a line with proxy credentials.
 fn display_raw_rule(raw: &str) -> Option<String> {
-    if raw.contains('@') {
+    if raw.contains('@') || raw.contains("?env=") {
         let lower = raw.to_ascii_lowercase();
         if ["proxy://", "proxy-https://", "trojan://", "shadowsocks://"]
             .iter()
@@ -1173,6 +1173,11 @@ mod tests {
                 &HashMap::new(),
                 &HashMap::new(),
             );
+            assert!(!result.rules.is_empty());
+            for matched in &result.rules {
+                assert_eq!(matched.value, "[redacted]");
+                assert!(matched.raw.is_none());
+            }
             assert_eq!(
                 result.proxy.unwrap(),
                 format!("{prefix}proxy.test:8080?env=SG")

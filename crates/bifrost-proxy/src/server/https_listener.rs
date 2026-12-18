@@ -277,12 +277,27 @@ impl ExtraListeners {
             tasks.push(https.serve(server).boxed());
         }
         if let Some(ss) = self.shadowsocks {
-            tasks.push(async move { Ok(ss.serve().await?) }.boxed());
+            tasks.push(
+                async move {
+                    Ok(ss
+                        .with_rules(server.rules.clone(), server.dns_resolver.clone())
+                        .serve()
+                        .await?)
+                }
+                .boxed(),
+            );
         }
         if let Some((tls, passwords)) = self.trojan {
             tasks.push(
                 tls.run(|listener, acceptor| async move {
-                    Ok(trojan::serve(listener, acceptor, passwords, server.rules.clone()).await?)
+                    Ok(trojan::serve(
+                        listener,
+                        acceptor,
+                        passwords,
+                        server.rules.clone(),
+                        server.dns_resolver.clone(),
+                    )
+                    .await?)
                 })
                 .boxed(),
             );
@@ -412,6 +427,46 @@ mod tests {
             std::fs::read(dir.join("https-proxy/ca.crt")).unwrap(),
             std::fs::read(dir.join("trojan/ca.crt")).unwrap()
         );
+        // Exercise the same listener fan-out used by the CLI, including both
+        // encrypted tasks, and verify a real client can relay through it.
+        let tls = &listeners.trojan.as_ref().unwrap().0;
+        let addr = tls.listener.local_addr().unwrap();
+        let connector = tokio_rustls::TlsConnector::from(
+            bifrost_tls::TlsConfig::build_client_config_with_custom_ca(vec![tls
+                .identity
+                .ca
+                .certificate_der()
+                .unwrap()])
+            .unwrap(),
+        );
+        let server = ProxyServer::new(ProxyConfig::default());
+        let task = tokio::spawn(async move { listeners.serve(&server).await });
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let tcp = TcpStream::connect(addr).await.unwrap();
+            let mut client = connector
+                .connect("localhost".try_into().unwrap(), tcp)
+                .await
+                .unwrap();
+            trojan::handshake(
+                &mut client,
+                "trojan-test",
+                "127.0.0.1",
+                origin.local_addr().unwrap().port(),
+                false,
+            )
+            .await
+            .unwrap();
+            let mut peer = origin.accept().await.unwrap().0;
+            peer.write_all(b"ok").await.unwrap();
+            let mut data = [0; 2];
+            client.read_exact(&mut data).await.unwrap();
+            assert_eq!(&data, b"ok");
+        })
+        .await
+        .unwrap();
+        task.abort();
+        let _ = task.await;
         std::fs::remove_dir_all(dir).unwrap();
     }
 

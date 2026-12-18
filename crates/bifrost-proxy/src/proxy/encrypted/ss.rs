@@ -43,8 +43,9 @@ use tokio::{
     time::{sleep, timeout},
 };
 
+use super::routing::{self, DatagramRouter};
 use super::target;
-use crate::utils::upstream_stability::connect_tcp;
+use crate::server::RulesResolver;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_SESSIONS: usize = 512;
@@ -294,6 +295,8 @@ pub(crate) struct Listener {
     udp: UdpSocket,
     context: SharedContext,
     config: ServerConfig,
+    rules: Arc<dyn RulesResolver>,
+    dns: Arc<crate::dns::DnsResolver>,
 }
 
 pub(crate) async fn bind(
@@ -337,6 +340,8 @@ pub(crate) async fn bind(
         tcp,
         udp,
         context: context(ServerType::Server),
+        rules: Arc::new(crate::server::NoOpRulesResolver),
+        dns: Arc::new(crate::dns::DnsResolver::new(false)),
         config,
     })
 }
@@ -358,7 +363,18 @@ impl Default for UdpReplies {
 }
 
 impl Listener {
-    pub(crate) async fn serve(self) -> io::Result<()> {
+    pub(crate) fn with_rules(
+        mut self,
+        rules: Arc<dyn RulesResolver>,
+        dns: Arc<crate::dns::DnsResolver>,
+    ) -> Self {
+        self.dns = dns;
+        self.rules = rules;
+        self
+    }
+
+    pub(crate) async fn serve(mut self) -> io::Result<()> {
+        self.rules = routing::listener_rules(self.rules, "shadowsocks://", self.tcp.local_addr()?);
         let server = Arc::new(self);
         let mut tasks = JoinSet::new();
         let mut flows = HashMap::<_, mpsc::Sender<Vec<u8>>>::new();
@@ -368,6 +384,7 @@ impl Listener {
             tokio::select! {
                 accepted = server.tcp.accept(), if tasks.len() < MAX_SESSIONS => {
                     let (stream, _) = accepted?;
+                    let _ = stream.set_nodelay(true);
                     tasks.spawn(server.clone().relay_tcp(stream));
                 }
                 received = server.udp.recv_from(&mut packet) => {
@@ -394,8 +411,10 @@ impl Listener {
                     }
                 }
                 Some(result) = tasks.join_next(), if !tasks.is_empty() => {
-                    if let Err(error) = result {
-                        tracing::warn!("Shadowsocks relay task failed: {error}");
+                    match result {
+                        Ok(Ok(())) => {}
+                        Ok(Err(error)) => tracing::debug!(kind=?error.kind(), "Shadowsocks session closed"),
+                        Err(error) => tracing::warn!("Shadowsocks relay task failed: {error}"),
                     }
                 }
             }
@@ -413,11 +432,23 @@ impl Listener {
         let dst = timeout(CONNECT_TIMEOUT, inbound.handshake())
             .await?
             .map_err(|_| io::Error::other("Shadowsocks handshake rejected"))?;
-        let mut outbound =
-            timeout(CONNECT_TIMEOUT, connect_tcp((dst.host(), dst.port()))).await??;
+        let (mut outbound, prefix) = routing::connect(
+            &mut inbound,
+            self.rules.as_ref(),
+            &self.dns,
+            dst,
+            "shadowsocks",
+        )
+        .await?;
         // The cipher buffers a frame across pending writes. Use the Shadowsocks
         // copier so that a retry cannot include extra bytes from a later read.
-        copy_bidirectional(&mut inbound, &mut outbound).await?;
+        let (sent, received) = copy_bidirectional(&mut inbound, &mut outbound).await?;
+        tracing::debug!(
+            protocol = "shadowsocks",
+            uploaded = sent + prefix,
+            downloaded = received,
+            "encrypted relay finished"
+        );
         Ok(())
     }
 
@@ -429,8 +460,8 @@ impl Listener {
         replies: Arc<UdpReplies>,
         mut rx: mpsc::Receiver<Vec<u8>>,
     ) -> io::Result<()> {
-        let socket = connected_udp((dst.host(), dst.port())).await?;
-        let address = socket.peer_addr()?;
+        let mut direct: Option<(Address, UdpSocket)> = None;
+        let mut router = DatagramRouter::new();
         // EIH uses the server key for identity lookup only. The authenticated
         // user's key protects the response.
         let key = control
@@ -441,20 +472,44 @@ impl Listener {
         let mut buf = vec![0; MAXIMUM_UDP_PAYLOAD_SIZE];
         let mut reply = BytesMut::new();
         loop {
-            tokio::select! {
-                Some(payload) = rx.recv() => { socket.send(&payload).await?; }
-                n = socket.recv(&mut buf) => {
-                    let n = n?;
-                    reply.clear();
-                    control.packet_id = replies.next_packet.fetch_add(1, Ordering::Relaxed);
-                    encrypt_server_payload(
-                        &self.context, self.config.method(), key, &address.into(),
-                        &control, &buf[..n], &mut reply,
-                    );
-                    self.udp.send_to(&reply, peer).await?;
+            let (address, data) = tokio::select! {
+                Some(payload) = rx.recv() => {
+                    let Some((target, held)) = router.direct(self.rules.as_ref(), &self.dns, peer, dst.clone(), &payload).await? else { continue; };
+                    if direct.as_ref().is_none_or(|(previous, _)| *previous != target) {
+                        let socket = connected_udp((target.host(), target.port())).await?;
+                        direct = Some((target, socket));
+                    }
+                    if let Some((_, socket)) = &direct {
+                        for packet in held.iter().chain(std::iter::once(&payload)) {
+                            socket.send(packet).await?;
+                        }
+                    }
+                    continue;
                 }
+                Some(packet) = router.replies.recv() => packet,
+                packet = async {
+                    match &direct {
+                        Some((_, socket)) => {
+                            let n = socket.recv(&mut buf).await?;
+                            Ok::<_, io::Error>((Address::SocketAddress(socket.peer_addr()?), buf[..n].to_vec()))
+                        }
+                        None => std::future::pending().await,
+                    }
+                } => packet?,
                 _ = sleep(UDP_IDLE) => return Ok(()),
-            }
+            };
+            reply.clear();
+            control.packet_id = replies.next_packet.fetch_add(1, Ordering::Relaxed);
+            encrypt_server_payload(
+                &self.context,
+                self.config.method(),
+                key,
+                &address,
+                &control,
+                &data,
+                &mut reply,
+            );
+            self.udp.send_to(&reply, peer).await?;
         }
     }
 }

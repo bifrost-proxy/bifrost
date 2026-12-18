@@ -73,7 +73,7 @@ def running(directory, command, port, **variables):
                     time.sleep(0.05)
             else:
                 raise TimeoutError(f"{command[0]} did not listen on {port}")
-            yield
+            yield log
             if proc.poll() is not None:
                 raise RuntimeError(f"{command[0]} exited during the test")
         finally:
@@ -86,9 +86,9 @@ def running(directory, command, port, **variables):
                     proc.wait()
 
 
-def bifrost(directory, binary, port, *args, **env):
+def bifrost(directory, binary, port, *args, log_level="info", **env):
     command = [
-        binary, "start", "--port", str(port), "--host", HOST, "--access-mode", "local_only",
+        binary, "--log-level", log_level, "--log-output", "console,file", "start", "--port", str(port), "--host", HOST, "--access-mode", "local_only",
         "--no-system-proxy", "--no-intercept", "--skip-cert-check", "--no-tray", *args,
     ]
     return running(

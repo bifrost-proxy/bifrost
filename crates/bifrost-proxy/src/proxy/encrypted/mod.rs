@@ -1,3 +1,5 @@
+mod routing;
+mod sniff;
 pub(crate) mod ss;
 pub(crate) mod trojan;
 
@@ -26,7 +28,7 @@ fn target(host: &str, port: u16) -> io::Result<Address> {
 
 pub(crate) enum Downstream {
     Socks(Box<UdpSession>, Option<Arc<AdminState>>),
-    Trojan(mpsc::Sender<(Address, Vec<u8>)>),
+    Encrypted(mpsc::Sender<(Address, Vec<u8>)>),
 }
 
 pub(crate) struct UdpFlow {
@@ -62,7 +64,7 @@ impl UdpFlow {
             ));
         }
         let (session, admin) = match &self.downstream {
-            Downstream::Trojan(tx) => {
+            Downstream::Encrypted(tx) => {
                 return tx
                     .send((from.clone(), data.to_vec()))
                     .await

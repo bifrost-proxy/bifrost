@@ -83,12 +83,11 @@ Use an isolated self-signed HTTPS origin via Shadowsocks and Trojan. Send an abs
 
 Use a single SOCKS5 UDP association with no upstream rule. Alternate IPv4 and IPv6 loopback echo destinations, then send to localhost with both echo sockets listening. Check the source address, port and payload in each reply. Repeat on a dedicated SOCKS5 port.
 
-## TC-EPI-13 — Select a second hop at a Trojan listener
+## TC-EPI-13 — Selective routing across multiple processes
 
-Set BIFROST_BIN and SING_BOX_BIN to the two executables. Run
+Set BIFROST_BIN and SING_BOX_BIN to the two executables and run
 `python3 -B e2e-tests/tests/test_trojan_routing.py` on a dual-stack machine.
-The test starts a sing-box SOCKS client and two Bifrost Trojan listeners with
-independent passwords and CA pins. Only localhost matches the ingress rule.
-With an invalid exit password, neither TCP nor UDP may reach the domain target.
-With the correct password, both must echo. The unmatched IPv4 target must echo
-in both runs. Expect four PASS lines.
+
+1. The first scenario starts four Bifrost processes, one client, one entry and two exits. Each exit rewrites the destination to a different loopback origin. Keep both connections open and verify each origin receives only its own hostname, reading the replies in reverse order.
+2. Repeat all four Trojan and Shadowsocks entry and exit combinations with a sing-box client. With an invalid exit password, neither TCP nor UDP may reach the domain target. With the correct password both must echo. Unmatched IPv4 traffic must echo in both runs.
+3. For IP-only targets verify a real TLS ClientHello and an HTTP request select the hostname rule and preserve the original bytes. Verify route diagnostics include timing and identification source without exposing passwords or profile URLs. Expect 26 PASS lines and a successful exit.
