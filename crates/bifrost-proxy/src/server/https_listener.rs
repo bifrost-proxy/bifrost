@@ -28,6 +28,17 @@ impl Identity {
             current: std::sync::RwLock::new(Arc::new(key)),
         })
     }
+
+    fn rotate_and_next_delay(&self) -> Duration {
+        match self.rotate() {
+            Ok(()) => ROTATE_AFTER,
+            Err(err) => {
+                error!("HTTPS proxy certificate rotation failed: {err}");
+                Duration::from_secs(300)
+            }
+        }
+    }
+
     fn rotate(&self) -> Result<()> {
         let next = DynamicCertGenerator::issue_proxy_identity(self.ca.clone(), &self.name)?;
         *self.current.write().expect("proxy identity lock") = Arc::new(next);
@@ -87,22 +98,16 @@ impl HttpsListener {
             identity,
             acceptor,
         } = self;
-        let renew = async move {
+        let renew = async {
             let mut delay = ROTATE_AFTER;
             loop {
                 tokio::time::sleep(delay).await;
-                delay = match identity.rotate() {
-                    Ok(()) => ROTATE_AFTER,
-                    Err(err) => {
-                        error!("HTTPS proxy certificate rotation failed: {err}");
-                        Duration::from_secs(300)
-                    }
-                };
+                delay = identity.rotate_and_next_delay();
             }
         };
         tokio::select! {
-            result=server.serve_transport(listener,Some(acceptor))=>result,
-            result=renew=>result,
+            result = server.serve_transport(listener, Some(acceptor)) => result,
+            result = renew => result,
         }
     }
 }
@@ -116,6 +121,20 @@ mod tests {
     use crate::proxy::http::connect_via_upstream_http_proxy_tunnel as tunnel;
     use sha2::{Digest, Sha256};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[test]
+    fn failed_rotation_keeps_identity_and_retries_in_five_minutes() {
+        crate::ensure_crypto_provider();
+        let mut identity =
+            Identity::new("localhost".into(), Arc::new(generate_root_ca().unwrap())).unwrap();
+        let old = identity.current.read().unwrap().clone();
+        identity.name = "非ASCII".into();
+        assert_eq!(identity.rotate_and_next_delay(), Duration::from_secs(300));
+        assert!(Arc::ptr_eq(&old, &identity.current.read().unwrap()));
+        identity.name = "localhost".into();
+        assert_eq!(identity.rotate_and_next_delay(), ROTATE_AFTER);
+        assert!(!Arc::ptr_eq(&old, &identity.current.read().unwrap()));
+    }
 
     #[tokio::test(start_paused = true)]
     async fn listener_rotates_every_24_hours() {
@@ -153,7 +172,17 @@ mod tests {
             "{:x}",
             Sha256::digest(initial.identity.ca.certificate_der().unwrap().as_ref())
         );
-        drop(initial);
+        let first_port = initial.listener.local_addr().unwrap().port();
+        let unconfigured = tokio::spawn(async move {
+            initial
+                .serve(&ProxyServer::new(ProxyConfig::default()))
+                .await
+        });
+        let endpoint = format!("https://127.0.0.1:{first_port}?ca-sha256={hash}");
+        let denied = tunnel(&endpoint, "localhost", 443).await.unwrap_err();
+        assert!(denied.to_string().contains("407"), "{denied}");
+        unconfigured.abort();
+        let _ = unconfigured.await;
         let https = bind().await.unwrap();
         let identity = https.identity.clone();
         let port = https.listener.local_addr().unwrap().port();
@@ -178,6 +207,8 @@ mod tests {
             .await
             .unwrap_err();
         assert!(err.to_string().contains("407"), "{err}");
+        let bad_pin = rule.replace(&hash, &"0".repeat(64));
+        assert!(tunnel(&bad_pin, "127.0.0.1", target).await.is_err());
         let mut first = tunnel(&rule, "127.0.0.1", target).await.unwrap();
         let (mut peer, _) = origin.accept().await.unwrap();
         let previous = identity
@@ -198,6 +229,8 @@ mod tests {
         first.write_u8(42).await.unwrap();
         first.flush().await.unwrap();
         assert_eq!(peer.read_u8().await.unwrap(), 42);
+        drop(origin);
+        assert!(tunnel(&rule, "127.0.0.1", target).await.is_err());
         server.abort();
         std::fs::remove_dir_all(dir).unwrap();
     }
