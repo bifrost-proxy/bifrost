@@ -180,6 +180,9 @@ where
                 break;
             }
             target_write.write_all(&buf[..n]).await?;
+            // TLS can accept plaintext while the socket is backpressured.
+            // Deliver the pending record before waiting for another request.
+            target_write.flush().await?;
             total_sent += n as u64;
 
             if let Some(ref state) = admin_state_clone {
@@ -207,6 +210,7 @@ where
                 break;
             }
             client_write.write_all(&buf[..n]).await?;
+            client_write.flush().await?;
             total_received += n as u64;
 
             if let Some(ref state) = admin_state_clone2 {
@@ -366,6 +370,34 @@ mod tests {
         assert_eq!(received, b"target-data");
         assert_eq!(stats.bytes_received, 11);
         assert!(!stats.cancelled);
+    }
+
+    #[tokio::test]
+    async fn buffered_tunnel_flushes_both_directions_before_eof() {
+        let (mut client_peer, client) = tokio::io::duplex(128);
+        let (target, mut target_peer) = tokio::io::duplex(128);
+        let (cancel_tx, cancel_rx) = oneshot::channel();
+        let relay = tunnel_bidirectional_with_cancel_io(
+            tokio::io::BufWriter::new(client),
+            tokio::io::BufWriter::new(target),
+            false,
+            "REQ-buffered",
+            None,
+            cancel_rx,
+        );
+        let exchange = async {
+            client_peer.write_u8(1).await.unwrap();
+            assert_eq!(target_peer.read_u8().await.unwrap(), 1);
+            target_peer.write_u8(2).await.unwrap();
+            assert_eq!(client_peer.read_u8().await.unwrap(), 2);
+            cancel_tx.send(()).unwrap();
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            let (result, ()) = tokio::join!(relay, exchange);
+            assert!(result.unwrap().cancelled);
+        })
+        .await
+        .expect("a buffered peer must see each write without closing the tunnel");
     }
 
     #[tokio::test]

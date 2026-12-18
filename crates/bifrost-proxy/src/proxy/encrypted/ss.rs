@@ -3,7 +3,12 @@ use std::{
     collections::{HashMap, HashSet},
     io,
     net::SocketAddr,
-    sync::{Arc, LazyLock},
+    pin::Pin,
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc, LazyLock,
+    },
+    task::{Context as TaskContext, Poll},
     time::Duration,
 };
 
@@ -13,7 +18,7 @@ use shadowsocks::{
     context::{Context, SharedContext},
     relay::{
         socks5::Address,
-        tcprelay::proxy_stream::ProxyServerStream,
+        tcprelay::{proxy_stream::ProxyServerStream, utils::copy_bidirectional},
         udprelay::{
             crypto_io::{
                 decrypt_client_payload, decrypt_server_payload, encrypt_client_payload,
@@ -26,7 +31,7 @@ use shadowsocks::{
     ProxyClientStream, ServerAddr, ServerConfig,
 };
 use tokio::{
-    io::{copy_bidirectional, AsyncWriteExt},
+    io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf},
     net::{lookup_host, TcpListener, TcpStream, UdpSocket},
     sync::mpsc,
     task::JoinSet,
@@ -80,7 +85,54 @@ fn config(addr: impl Into<ServerAddr>, method: &str, password: &str) -> io::Resu
     Ok(cfg)
 }
 
-pub(crate) type ClientStream = ProxyClientStream<TcpStream>;
+#[derive(Debug)]
+pub(crate) struct ClientStream {
+    inner: ProxyClientStream<TcpStream>,
+    write_limit: usize,
+}
+
+impl ClientStream {
+    pub(crate) fn get_ref(&self) -> &TcpStream {
+        self.inner.get_ref()
+    }
+}
+
+impl AsyncRead for ClientStream {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for ClientStream {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        if buf.is_empty() {
+            return Poll::Ready(Ok(0));
+        }
+        // The cipher remembers a pending frame. A caller such as Hyper may
+        // append more data before retrying, but only that frame was encrypted.
+        self.write_limit = self.write_limit.min(buf.len());
+        let frame = &buf[..self.write_limit];
+        let written = std::task::ready!(Pin::new(&mut self.inner).poll_write(cx, frame))?;
+        self.write_limit = usize::MAX;
+        Poll::Ready(Ok(written))
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
 
 pub(crate) async fn client(
     stream: TcpStream,
@@ -97,7 +149,12 @@ pub(crate) async fn client(
     if !config.method().is_aead_2022() {
         let _ = timeout(CONNECT_TIMEOUT, proxy.write(&[])).await??;
     }
-    Ok(proxy)
+    // The first AEAD 2022 frame must fit the destination header and the
+    // entire first application write in a single 16-bit payload.
+    Ok(ClientStream {
+        inner: proxy,
+        write_limit: 16 * 1024,
+    })
 }
 
 async fn connected_udp(endpoint: impl tokio::net::ToSocketAddrs) -> io::Result<UdpSocket> {
@@ -249,11 +306,28 @@ pub(crate) async fn bind(
     })
 }
 
+// SS2022 clients track server sessions across destinations. All workers for
+// one authenticated client session must share both the ID and nonce sequence.
+struct UdpReplies {
+    session_id: u64,
+    next_packet: AtomicU64,
+}
+
+impl Default for UdpReplies {
+    fn default() -> Self {
+        Self {
+            session_id: rand::random(),
+            next_packet: AtomicU64::new(0),
+        }
+    }
+}
+
 impl Listener {
     pub(crate) async fn serve(self) -> io::Result<()> {
         let server = Arc::new(self);
         let mut tasks = JoinSet::new();
         let mut flows = HashMap::<_, mpsc::Sender<Vec<u8>>>::new();
+        let mut replies = HashMap::<_, Arc<UdpReplies>>::new();
         let mut packet = vec![0; MAXIMUM_UDP_PAYLOAD_SIZE];
         loop {
             tokio::select! {
@@ -267,7 +341,8 @@ impl Listener {
                         continue;
                     };
                     let user = control.user.as_deref().map(ServerUser::clone_identity_hash);
-                    let key = (peer, user, control.client_session_id, dst.clone());
+                    let session = (user, control.client_session_id);
+                    let key = (peer, session.clone(), dst.clone());
                     if let Some(tx) = flows.get(&key).filter(|tx| !tx.is_closed()) {
                         let _ = tx.try_send(packet[..n].to_vec());
                         continue;
@@ -277,7 +352,10 @@ impl Listener {
                         let (tx, rx) = mpsc::channel(8);
                         let _ = tx.try_send(packet[..n].to_vec());
                         flows.insert(key, tx);
-                        tasks.spawn(server.clone().relay_udp(peer, dst, control, rx));
+                        // Only live destination workers retain the sequence after UDP_IDLE.
+                        replies.retain(|_, state| Arc::strong_count(state) > 1);
+                        let state = replies.entry(session).or_default().clone();
+                        tasks.spawn(server.clone().relay_udp(peer, dst, control, state, rx));
                     }
                 }
                 Some(result) = tasks.join_next(), if !tasks.is_empty() => {
@@ -302,6 +380,8 @@ impl Listener {
             .map_err(|_| io::Error::other("Shadowsocks handshake rejected"))?;
         let mut outbound =
             timeout(CONNECT_TIMEOUT, connect_tcp((dst.host(), dst.port()))).await??;
+        // The cipher buffers a frame across pending writes. Use the Shadowsocks
+        // copier so that a retry cannot include extra bytes from a later read.
         copy_bidirectional(&mut inbound, &mut outbound).await?;
         Ok(())
     }
@@ -311,31 +391,32 @@ impl Listener {
         peer: SocketAddr,
         dst: Address,
         mut control: UdpSocketControlData,
+        replies: Arc<UdpReplies>,
         mut rx: mpsc::Receiver<Vec<u8>>,
     ) -> io::Result<()> {
         let socket = connected_udp((dst.host(), dst.port())).await?;
         let address = socket.peer_addr()?;
         // EIH uses the server key for identity lookup only. The authenticated
-        // user's key protects the response, with an independent packet counter.
+        // user's key protects the response.
         let key = control
             .user
             .as_deref()
             .map_or(self.config.key(), ServerUser::key);
-        control.packet_id = 0;
-        control.server_session_id = rand::random();
+        control.server_session_id = replies.session_id;
         let mut buf = vec![0; MAXIMUM_UDP_PAYLOAD_SIZE];
         let mut reply = BytesMut::new();
         loop {
             tokio::select! {
                 Some(payload) = rx.recv() => { socket.send(&payload).await?; }
                 n = socket.recv(&mut buf) => {
+                    let n = n?;
                     reply.clear();
+                    control.packet_id = replies.next_packet.fetch_add(1, Ordering::Relaxed);
                     encrypt_server_payload(
                         &self.context, self.config.method(), key, &address.into(),
-                        &control, &buf[..n?], &mut reply,
+                        &control, &buf[..n], &mut reply,
                     );
                     self.udp.send_to(&reply, peer).await?;
-                    control.packet_id += 1;
                 }
                 _ = sleep(UDP_IDLE) => return Ok(()),
             }
@@ -353,6 +434,86 @@ mod tests {
     const KEY_128: &str = "AAECAwQFBgcICQoLDA0ODw==";
     const KEY_256: &str = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=";
     const LOCAL: &str = "127.0.0.1:0";
+
+    #[tokio::test]
+    async fn large_first_write_arrives_intact_with_the_address_header() -> io::Result<()> {
+        let listener = bind(
+            LOCAL.parse().unwrap(),
+            "2022-blake3-aes-256-gcm",
+            KEY_256,
+            &[],
+        )
+        .await?;
+        let addr = listener.tcp.local_addr()?;
+        let server = tokio::spawn(listener.serve());
+        let origin = TcpListener::bind(LOCAL).await?;
+        let stream = TcpStream::connect(addr).await?;
+        let mut proxy = client(
+            stream,
+            "2022-blake3-aes-256-gcm",
+            KEY_256,
+            "127.0.0.1",
+            origin.local_addr()?.port(),
+        )
+        .await?;
+        let body: Vec<u8> = (0..1_048_613).map(|i| (i % 251) as u8).collect();
+        let send = async {
+            proxy.write_all(&body).await?;
+            proxy.shutdown().await
+        };
+        let receive = async {
+            let (mut peer, _) = origin.accept().await?;
+            let mut received = Vec::new();
+            peer.read_to_end(&mut received).await?;
+            assert_eq!(received.len(), body.len());
+            assert!(received == body);
+            io::Result::Ok(())
+        };
+        timeout(CONNECT_TIMEOUT, async { tokio::try_join!(send, receive) }).await??;
+        server.abort();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn pending_encrypted_write_preserves_the_next_response_chunk() -> io::Result<()> {
+        let cfg = config(
+            LOCAL.parse::<SocketAddr>().unwrap(),
+            "2022-blake3-aes-128-gcm",
+            KEY_128,
+        )?;
+        let (client, server) = tokio::io::duplex(256);
+        let mut client =
+            ProxyClientStream::from_stream(CLIENT.clone(), client, &cfg, target("127.0.0.1", 80)?);
+        let mut server = ProxyServerStream::from_stream(
+            context(ServerType::Server),
+            server,
+            cfg.method(),
+            cfg.key(),
+        );
+        tokio::try_join!(client.write_all(b"x"), server.handshake())?;
+        assert_eq!(server.read_u8().await?, b'x');
+        client.shutdown().await?;
+
+        let (mut plain, mut origin) = tokio::io::duplex(2048);
+        let relay = copy_bidirectional(&mut server, &mut plain);
+        tokio::pin!(relay);
+        // The first frame fills the encrypted socket. A second chunk arrives
+        // before the client drains it and the first write can complete.
+        origin.write_all(&[1; 1024]).await?;
+        assert!(futures_util::poll!(&mut relay).is_pending());
+        origin.write_all(b"tail").await?;
+        origin.shutdown().await?;
+        assert!(futures_util::poll!(&mut relay).is_pending());
+        let mut received = Vec::new();
+        timeout(CONNECT_TIMEOUT, async {
+            tokio::try_join!(relay, client.read_to_end(&mut received))
+        })
+        .await??;
+        assert_eq!(received.len(), 1028);
+        assert_eq!(&received[..1024], &[1; 1024]);
+        assert_eq!(&received[1024..], b"tail");
+        Ok(())
+    }
 
     #[tokio::test]
     async fn tcp_udp_and_replay_for_supported_methods() {
@@ -538,36 +699,48 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn udp_association_keeps_source_port_and_rejects_replayed_packets() -> io::Result<()> {
+    async fn udp_replies_share_one_session_and_packet_counter_across_targets() -> io::Result<()> {
         let method = "2022-blake3-aes-128-gcm";
         let listener = bind(LOCAL.parse().unwrap(), method, KEY_128, &[]).await?;
         let addr = listener.udp.local_addr()?;
-        let origin = UdpSocket::bind(LOCAL).await?;
-        let dst = origin.local_addr()?;
+        let origins = [
+            UdpSocket::bind(LOCAL).await?,
+            UdpSocket::bind(LOCAL).await?,
+            UdpSocket::bind(LOCAL).await?,
+        ];
         let cfg = config(addr, method, KEY_128)?;
         let peer = ProxySocket::connect(CLIENT.clone(), &cfg).await?;
         let mut ctrl = UdpSocketControlData::default();
-        ctrl.client_session_id = rand::random();
         let server = tokio::spawn(listener.serve());
         let mut data = [0; 512];
-        let mut association = None;
-        for id in 0..2 {
-            if id == 1 {
-                peer.send_with_ctrl(&dst.into(), &ctrl, b"replay").await?;
+        let mut sessions = HashSet::new();
+        for _ in 0..2 {
+            ctrl.client_session_id = rand::random();
+            let mut sources = HashMap::new();
+            let mut session = None;
+            for (id, origin) in origins.iter().cycle().take(6).enumerate() {
+                let dst = origin.local_addr()?;
+                if id == 1 {
+                    peer.send_with_ctrl(&dst.into(), &ctrl, b"replay").await?;
+                }
+                ctrl.packet_id = id as u64;
+                peer.send_with_ctrl(&dst.into(), &ctrl, b"ping").await?;
+                let (n, src) = timeout(CONNECT_TIMEOUT, origin.recv_from(&mut data)).await??;
+                assert_eq!(&data[..n], b"ping");
+                assert_eq!(*sources.entry(dst).or_insert(src), src);
+                origin.send_to(b"pong", src).await?;
+                let (n, _, _, reply) =
+                    timeout(CONNECT_TIMEOUT, peer.recv_with_ctrl(&mut data)).await??;
+                let reply = reply.unwrap();
+                assert_eq!(&data[..n], b"pong");
+                assert_eq!(reply.client_session_id, ctrl.client_session_id);
+                assert_eq!(
+                    *session.get_or_insert(reply.server_session_id),
+                    reply.server_session_id
+                );
+                assert_eq!(reply.packet_id, id as u64);
             }
-            ctrl.packet_id = id;
-            peer.send_with_ctrl(&dst.into(), &ctrl, b"ping").await?;
-            let (n, src) = timeout(CONNECT_TIMEOUT, origin.recv_from(&mut data)).await??;
-            assert_eq!(&data[..n], b"ping");
-            origin.send_to(b"pong", src).await?;
-            let (n, _, _, reply) =
-                timeout(CONNECT_TIMEOUT, peer.recv_with_ctrl(&mut data)).await??;
-            let reply = reply.unwrap();
-            assert_eq!(&data[..n], b"pong");
-            assert_eq!(reply.client_session_id, ctrl.client_session_id);
-            assert_eq!(reply.packet_id, id);
-            let identity = (src, reply.server_session_id);
-            assert_eq!(*association.get_or_insert(identity), identity);
+            assert!(sessions.insert(session.unwrap()));
         }
         server.abort();
         Ok(())

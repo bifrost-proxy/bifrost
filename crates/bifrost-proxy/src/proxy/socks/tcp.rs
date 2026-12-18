@@ -1580,6 +1580,7 @@ impl SocksHandler {
                 client_write.write_all(&buf[..n]).await?;
                 client_write.flush().await?;
             }
+            client_write.shutdown().await?;
             Ok::<_, std::io::Error>(())
         };
 
@@ -3427,6 +3428,38 @@ mod coverage_boost_v2 {
         let error = server.await.unwrap().unwrap_err();
         assert!(error.to_string().contains("cert generator not configured"));
         target_task.abort();
+    }
+
+    #[tokio::test]
+    async fn relay_raw_propagates_half_close_and_keeps_reverse_direction_open() {
+        for target_first in [true, false] {
+            let (mut handler, client) = make_handler_with_opts(false, None, None, 30, None).await;
+            let (stream, target, _) = make_connected_pair().await;
+            let (mut first, mut second) = if target_first {
+                (target, client)
+            } else {
+                (client, target)
+            };
+            let relay =
+                handler.relay_raw(tokio_util::either::Either::Left(stream), "relay.test", 80);
+            let exchange = async {
+                first.write_u8(1).await.unwrap();
+                first.shutdown().await.unwrap();
+                assert_eq!(second.read_u8().await.unwrap(), 1);
+                assert_eq!(second.read(&mut [0]).await.unwrap(), 0);
+
+                second.write_u8(2).await.unwrap();
+                second.shutdown().await.unwrap();
+                assert_eq!(first.read_u8().await.unwrap(), 2);
+                assert_eq!(first.read(&mut [0]).await.unwrap(), 0);
+            };
+            tokio::time::timeout(Duration::from_secs(3), async {
+                let (result, ()) = tokio::join!(relay, exchange);
+                result.unwrap();
+            })
+            .await
+            .expect("the peer must receive EOF before closing its own write half");
+        }
     }
 
     #[tokio::test]

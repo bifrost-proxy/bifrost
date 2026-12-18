@@ -1,6 +1,6 @@
 # Native Shadowsocks and Trojan interoperability
 
-Verify both Bifrost roles against an independent sing-box process using loopback TCP and UDP echo targets.
+Verify Bifrost against either a second Bifrost process or an independent sing-box process using loopback TCP and UDP echo targets.
 
 ## Prerequisites
 
@@ -41,6 +41,26 @@ On Linux, build the CLI and use two loopback instances with separate temporary d
 1. Start a local HTTPS responder with a certificate for `localhost`. Trust its test issuer only in the client process via `SSL_CERT_FILE`. Send `GET https://localhost:<port>/check?q=1 HTTP/1.1` to the HTTP proxy. The responder must see TLS with SNI `localhost`, then `GET /check?q=1 HTTP/1.1`. Check that the response body reaches the caller.
 2. Through SOCKS5 UDP ASSOCIATE send two three-byte payloads to a loopback UDP responder. Return six bytes for each. While the association is open, check `/_bifrost/api/traffic?limit=100` for one `socks5-udp` entry with six bytes up and twelve down. Check that the SOCKS5 counters in `/_bifrost/api/metrics` increased by two requests, six bytes sent and twelve received. Allow for the metrics cache to refresh.
 3. Stop both instances and the local responders. Remove their temporary data directories.
+
+## TC-EPI-08 — Two clients against Bifrost servers
+
+Use a dual-stack host. Run the same acceptance checks with Bifrost on both ends, then repeat with the official sing-box client. The pair mode requires only the Bifrost executable. Each process uses a separate temporary profile. Neither mode changes system proxy settings.
+
+```sh
+for role in pair server; do
+    python3 e2e-tests/tests/test_sing_box_encrypted.py --role "$role" --matrix --dual-stack
+    python3 e2e-tests/tests/test_sing_box_encrypted.py --role "$role" --multi-user --dual-stack
+done
+```
+
+Expect 96 single-user and 66 multi-user checks per client. Confirm that each valid request reaches the intended target and only the expected replies reach the client. Wrong credentials must never reach the target.
+
+## TC-EPI-09 — Multiple destinations, large transfers and disconnects
+
+1. Send datagrams through a single SOCKS5 UDP association to at least three distinct loopback ports, then revisit each port. Repeat for each Shadowsocks 2022 method. Check the source address, payload and association lifetime for each reply.
+2. Send a POST larger than 1 MiB through the HTTP proxy with two independent Shadowsocks 2022 users. Compare the body digests at the application and origin. Check for successful responses from both users.
+3. Through both SOCKS5 and HTTP CONNECT, send 8 MiB to a loopback echo server. Pause before reading the response, then compare all bytes. Repeat with parallel connections using Shadowsocks and Trojan. Verify that the response arrives before closing the write side.
+4. Stop the Bifrost server during an established TCP exchange. Verify that the application observes EOF or a connection error. Restart the server on the same ports and repeat the exchange without restarting the client. Reopen any UDP association whose SOCKS5 control connection closed.
 
 ## Cleanup
 

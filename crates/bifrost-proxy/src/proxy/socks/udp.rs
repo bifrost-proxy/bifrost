@@ -968,6 +968,7 @@ mod tests {
         let harness = bifrost_admin::test_support::TestAdminState::builder()
             .port(19510)
             .build();
+        let state = harness.state();
         let rules: Option<Arc<dyn RulesResolver>> = Some(Arc::new(StaticRules(ResolvedRules {
             host: Some(format!("127.0.0.1:{}", echo_addr.port())),
             dns_servers: vec!["1.1.1.1".to_string()],
@@ -987,7 +988,7 @@ mod tests {
             source,
             &rules,
             &Some(Arc::new(DnsResolver::new(false))),
-            &Some(harness.state()),
+            &Some(state.clone()),
             &None,
             true,
             19510,
@@ -1030,7 +1031,7 @@ mod tests {
                 source,
                 &None,
                 &resolver,
-                &None,
+                &Some(state.clone()),
                 &None,
                 true,
                 19510,
@@ -1044,6 +1045,29 @@ mod tests {
             assert_eq!(&response[10..n], b"domain-payload");
         }
         echo_task.await.unwrap();
+
+        // Closing the shared response worker must account for all three replies
+        // exactly once, even when the route changes between datagrams.
+        let active = || {
+            state
+                .metrics_collector
+                .get_current()
+                .socks5
+                .active_connections
+        };
+        assert_eq!(active(), 1);
+        tokio::time::pause();
+        tokio::time::advance(SESSION_TIMEOUT + Duration::from_secs(1)).await;
+        timeout(Duration::from_secs(1), async {
+            while active() != 0 {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("the idle UDP session should close");
+        let record = harness.traffic_db.get_by_id(&session.req_id).unwrap();
+        assert_eq!((record.upload_bytes, record.download_bytes), (42, 42));
+        assert_eq!((record.request_size, record.response_size), (42, 42));
 
         let domain_rule: Option<Arc<dyn RulesResolver>> =
             Some(Arc::new(StaticRules(ResolvedRules {

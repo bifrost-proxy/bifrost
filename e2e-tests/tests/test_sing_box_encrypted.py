@@ -1,13 +1,15 @@
 #!/usr/bin/env python3
-"""Opt-in loopback interop with the official sing-box binary.
+"""Opt-in loopback interop with the official sing-box binary or a second Bifrost.
 
 Set BIFROST_BIN and SING_BOX_BIN or use the local target directory.
 Run with --matrix for all single-user methods, or --multi-user for
-Shadowsocks 2022 AES and Trojan with two accounts per listener.
+Shadowsocks 2022 AES and Trojan with two accounts per listener. Use --role pair
+to run two independent Bifrost processes without sing-box.
 """
 
 import argparse
 import base64
+import errno
 import hashlib
 import json
 import os
@@ -39,10 +41,18 @@ def password(method):
 
 
 def free_port():
-    with socket.socket() as tcp, socket.socket(type=socket.SOCK_DGRAM) as udp:
-        tcp.bind((HOST, 0))
-        udp.bind(tcp.getsockname())
-        return tcp.getsockname()[1]
+    # An ephemeral TCP port may already belong to a UDP association.
+    for _ in range(20):
+        with socket.socket() as tcp, socket.socket(type=socket.SOCK_DGRAM) as udp:
+            tcp.bind((HOST, 0))
+            try:
+                udp.bind(tcp.getsockname())
+            except OSError as exc:
+                if exc.errno != errno.EADDRINUSE:
+                    raise
+                continue
+            return tcp.getsockname()[1]
+    raise OSError("could not allocate a loopback port free for both TCP and UDP")
 
 
 @contextmanager
@@ -211,7 +221,8 @@ def credentials(method, secret, users):
         yield "wrong server PSK", password(method) + ":" + users["alice"], True
 
 
-def run_case(directory, bf, sb, method, server, destinations, multi_user=False):
+def run_case(directory, bf, sb, method, role, destinations, multi_user=False):
+    server = role != "client"
     protocol = "shadowsocks" if method else "trojan"
     main, remote, local = free_port(), free_port(), free_port()
     endpoint = f"{HOST}:{remote}"
@@ -233,38 +244,46 @@ def run_case(directory, bf, sb, method, server, destinations, multi_user=False):
                 env["BIFROST_TROJAN_PASSWORD"] = secret
         upstream = bifrost(directory, bf, main, **env)
     else:
-        env = {"BIFROST_PROXY_DEMO_ENDPOINT": f"{protocol}://{endpoint}"}
         if users:
             options["users"] = [{"name": name, "password": key} for name, key in users.items()]
         if method:
             options["password"] = secret
-            env["BIFROST_PROXY_DEMO_METHOD"] = method
         else:
             if not users:
                 options["users"] = [{"password": secret}]
             options["tls"], digest = certificate(directory)
-            env["BIFROST_PROXY_DEMO_PIN"] = "pin-sha256=" + digest
-        rules = directory / "rules.txt"
-        template = ROOT / "e2e-tests/rules/forwarding/encrypted_upstream.txt"
-        rules.write_text(template.read_text().replace("__PROTOCOL__", protocol)
-                         .replace("__UPSTREAM_PORT__", str(remote)))
         upstream = sing_box(directory, sb, dict(options, listen=HOST, listen_port=remote), {"type": "direct"})
     with upstream:
+        client_dir = directory / "client"
+        client_dir.mkdir()
+        ca = directory / "data" / "trojan" / "ca.crt"
+        if role != "server":
+            profile = {"BIFROST_PROXY_DEMO_ENDPOINT": f"{protocol}://{endpoint}"}
+            if method:
+                profile["BIFROST_PROXY_DEMO_METHOD"] = method
+            elif server:
+                der = ssl.PEM_cert_to_DER_cert(ca.read_text())
+                profile["BIFROST_PROXY_DEMO_PIN"] = "ca-sha256=" + hashlib.sha256(der).hexdigest()
+            else:
+                profile["BIFROST_PROXY_DEMO_PIN"] = "pin-sha256=" + digest
+            rules = client_dir / "rules.txt"
+            template = ROOT / "e2e-tests/rules/forwarding/encrypted_upstream.txt"
+            rules.write_text(template.read_text().replace("__PROTOCOL__", protocol)
+                             .replace("__UPSTREAM_PORT__", str(remote)))
         for label, credential, reject in credentials(method, secret, users):
-            if server:
+            if role == "server":
                 outbound = dict(options, server=HOST, server_port=remote, password=credential)
                 if not method:
-                    ca = directory / "data" / "trojan" / "ca.crt"
                     outbound["tls"] = dict(enabled=True, server_name=HOST, certificate_path=str(ca))
-                downstream = sing_box(directory, sb, dict(type="socks", listen=HOST, listen_port=local), outbound)
+                downstream = sing_box(client_dir, sb, dict(type="socks", listen=HOST, listen_port=local), outbound)
             else:
-                downstream = bifrost(directory, bf, local, "--rules-file", str(rules),
-                                     BIFROST_PROXY_DEMO_PASSWORD=credential, **env)
+                downstream = bifrost(client_dir, bf, local, "--rules-file", str(rules),
+                                     BIFROST_PROXY_DEMO_PASSWORD=credential, **profile)
             with downstream:
                 for udp in (False, True):
                     for destination in destinations:
                         probe(local, udp, reject, destination, server)
-                        print("PASS", method or protocol, "Bifrost server" if server else "Bifrost client",
+                        print("PASS", method or protocol, "Bifrost", role,
                               destination, "UDP" if udp else "TCP",
                               label, flush=True)
 
@@ -272,7 +291,8 @@ def run_case(directory, bf, sb, method, server, destinations, multi_user=False):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--protocol", choices=["all", "shadowsocks", "trojan"], default="all")
-    parser.add_argument("--role", choices=["both", "server", "client"], default="both")
+    parser.add_argument("--role", choices=["both", "server", "client", "pair"], default="both",
+                        help="Bifrost role against sing-box, or pair for a Bifrost client and server")
     parser.add_argument("--dual-stack", action="store_true",
                         help="include IPv6 and localhost domain targets on dual-stack hosts")
     parser.add_argument("--multi-user", action="store_true",
@@ -285,7 +305,7 @@ def main():
     args = parser.parse_args()
     bf = Path(os.environ.get("BIFROST_BIN", ROOT / "target/debug/bifrost")).resolve()
     sb = os.environ.get("SING_BOX_BIN") or next((ROOT / "target/interop").glob("sing-box-*/sing-box"), None)
-    if not bf.is_file() or not sb or not Path(sb).is_file():
+    if not bf.is_file() or (args.role != "pair" and (not sb or not Path(sb).is_file())):
         parser.error("set BIFROST_BIN and SING_BOX_BIN to existing executable paths")
     if args.multi_user:
         if args.method and not set(args.method).issubset(MULTI_METHODS):
@@ -298,12 +318,10 @@ def main():
     if args.protocol != "shadowsocks":
         methods.append("")
     destinations = ["IPv4", "domain", "IPv6"] if args.dual_stack else ["IPv4"]
-    for server in (True, False):
-        if args.role == ("client" if server else "server"):
-            continue
+    for role in (("server", "client") if args.role == "both" else (args.role,)):
         for method in methods:
             with tempfile.TemporaryDirectory(prefix=".bifrost-e2e-", dir=ROOT) as tmp:
-                run_case(Path(tmp), bf, Path(sb).resolve(), method, server, destinations, args.multi_user)
+                run_case(Path(tmp), bf, Path(sb).resolve() if sb else None, method, role, destinations, args.multi_user)
 
 
 if __name__ == "__main__":
