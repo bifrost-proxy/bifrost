@@ -42,6 +42,8 @@ The top-level help intentionally stays short. Exact flag parsing is defined by e
 
 ## Important Conventions
 
+Before running `bifrost start`, set `BIFROST_HTTPS_LISTEN`, `BIFROST_SS_LISTEN` or `BIFROST_TROJAN_LISTEN` to enable a dedicated HTTPS proxy, Shadowsocks or Trojan listener. Configure the corresponding credentials as described in [Routing rules](./rules/routing.md).
+
 - Top-level `--port` and `start --port` mean the proxy listener port. In `traffic list`, `--port` means the Admin API port; use `--listener-port` or `--proxy-port` for traffic entry port filtering.
 - `setting` is local-only. Use `remote exec` to change remote settings.
 - Prefer temporary ports for isolated debugging instead of creating many temporary data directories.

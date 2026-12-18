@@ -5,6 +5,8 @@ editLink: false
 ---
 
 > 此页面由 `docs/rules/README.md` 自动同步生成。
+> **中文** | [English](../../en/reference/rules/)
+
 # Bifrost 规则协议手册
 
 本目录用于按“协议”拆分说明规则的具体能力（如路由、请求/响应修改、脚本、WebSocket 等）。
@@ -43,7 +45,8 @@ editLink: false
 - `ws` / `wss`
 - `http3` / `h3`
 - `upstreamUnsafeSsl`
-- `proxy` / `pac`
+- `proxy` / `proxy-https` / `pac`
+- [`shadowsocks` / `trojan`（TCP 和 UDP）](./routing#原生-shadowsocks-和-trojan)
 - `redirect`
 - `file` / `tpl` / `rawfile`
 - `tunnel`

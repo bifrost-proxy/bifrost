@@ -1,3 +1,5 @@
+> **中文** | [English](../docs-en/cli.md)
+
 # CLI 详细命令
 
 本文档集中说明 `bifrost` CLI 的所有顶层命令、主要子命令、环境变量和规则模板变量。若只想按使用场景快速上手，请先看 [CLI 快速开始](./cli-quick-start.md)。
@@ -143,6 +145,8 @@ api.example.com file://({"literal":"$${host}"})
 更多变量、URL 编码、replace 语法和数据对象格式见 [操作符说明](./operation.md)。
 
 ## `start` 命令
+
+启动前可通过 `BIFROST_HTTPS_LISTEN`、`BIFROST_SS_LISTEN` 和 `BIFROST_TROJAN_LISTEN` 分别启用独立的 HTTPS 代理、Shadowsocks 和 Trojan 监听端口。请同时配置相应的认证信息，详见[路由与转发规则](./rules/routing.md)。
 
 常见示例：
 

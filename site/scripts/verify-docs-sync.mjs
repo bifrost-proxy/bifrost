@@ -22,8 +22,15 @@ for (const page of pages) {
   }
 }
 
+const sources = new Set(pages.map((page) => page.source));
 const targets = new Set();
 for (const page of pages) {
+  if (page.source.startsWith("docs/")) {
+    const englishSource = page.source.replace(/^docs\//, "docs-en/");
+    if (!sources.has(englishSource)) {
+      errors.push(`missing English counterpart for ${page.source}: ${englishSource}`);
+    }
+  }
   if (targets.has(page.target)) {
     errors.push(`duplicate generated target: ${page.target}`);
   }

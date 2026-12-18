@@ -1,3 +1,5 @@
+> **中文** | [English](../../docs-en/rules/routing.md)
+
 # 路由与转发规则
 
 本章介绍控制请求目标地址和转发方式的规则。
@@ -272,6 +274,8 @@ example.com proxy://user:pass@proxy.com:8080
 
 ### HTTPS CONNECT 行为
 
+> 本节的 HTTPS 代理、Shadowsocks 和 Trojan 功能需要包含 [PR #580](https://github.com/bifrost-proxy/bifrost/pull/580) 的构建。
+
 使用 `proxy-https://` 选择 HTTPS 代理。以下规则保留目标站的 TLS 连接，并在向代理发送用户名和密码前校验代理证书。
 
 ```txt
@@ -337,13 +341,17 @@ export BIFROST_PROXY_LOCAL_PASSWORD='<password>'
 
 ---
 
-## Native Shadowsocks and Trojan
+## 原生 Shadowsocks 和 Trojan
 
-Bifrost can accept either protocol on a dedicated listener or use it as an upstream for HTTP, CONNECT and SOCKS5 traffic. SOCKS5 UDP ASSOCIATE carries datagrams. CONNECT preserves the destination TLS session.
+Bifrost 可以在独立端口接收 Shadowsocks 或 Trojan 连接，也可以把 HTTP、CONNECT 和 SOCKS5 流量转发到这两种上游。
 
-### Server
+- 客户端通过 CONNECT 建立隧道时，原有的 TLS 会话会透传到目标站点。
+- 如果客户端直接发送带完整 HTTPS 地址的请求，例如 `GET https://api.example/status HTTP/1.1`，Bifrost 会在隧道内与目标站点建立 TLS 连接。默认使用 443 端口，地址中指定的端口优先。Bifrost 按目标域名发送 SNI，并校验证书和主机名。上游代理的证书指纹只用于验证代理。
+- SOCKS5 客户端通过 `UDP ASSOCIATE` 转发数据报。可在管理界面的流量列表查看会话、请求次数以及成功转发的上行和下行数据量。字节统计只包含有效载荷。
 
-Set one or both groups before starting Bifrost. Each listener has its own credentials, separate from `--proxy-user`. These examples accept only local clients. Keep the main management port on loopback.
+### 服务端
+
+启动 Bifrost 前，按需设置以下一组或两组环境变量。各监听端口使用独立凭据，与 `--proxy-user` 分开。示例仅接受本机连接，请将管理端口也绑定到回环地址。
 
 ```sh
 export BIFROST_SS_LISTEN=127.0.0.1:8388
@@ -355,21 +363,21 @@ export BIFROST_TROJAN_NAME=127.0.0.1
 export BIFROST_TROJAN_PASSWORD='<separate shared secret>'
 ```
 
-Shadowsocks binds TCP and UDP on the same port. Single-user clients use the server method and password. For 2022 methods the Bifrost client sends the target with the first application write, so choose a different method for protocols that wait for a server greeting.
+Shadowsocks 在同一端口监听 TCP 和 UDP。单用户客户端使用与服务端相同的加密方法和密码。对于 2022 系列方法，Bifrost 客户端会在首次发送应用数据时一并发送目标地址。如果协议要求服务端先发送欢迎消息，请选择其他方法。
 
-| Methods | Password |
+| 加密方法 | 密码格式 |
 | --- | --- |
-| `aes-128-gcm`, `aes-256-gcm`, `chacha20-ietf-poly1305`, `xchacha20-ietf-poly1305` | Shared passphrase |
-| `2022-blake3-aes-128-gcm` | 16 random bytes encoded as Base64 |
-| `2022-blake3-aes-256-gcm`, `2022-blake3-chacha20-poly1305` | 32 random bytes encoded as Base64 |
+| `aes-128-gcm`, `aes-256-gcm`, `chacha20-ietf-poly1305`, `xchacha20-ietf-poly1305` | 双方约定的口令 |
+| `2022-blake3-aes-128-gcm` | 16 个随机字节的 Base64 编码 |
+| `2022-blake3-aes-256-gcm`, `2022-blake3-chacha20-poly1305` | 32 个随机字节的 Base64 编码 |
 
-Trojan carries TCP and UDP over a TLS 1.3 connection. Set `BIFROST_TROJAN_NAME` to the hostname or IP clients use. The server keeps a separate CA under `trojan/` in its data directory and rotates the leaf certificate and private key every 24 hours. Give sing-box clients the public `trojan/ca.crt` through a trusted channel. Keep `ca.key` private.
+Trojan 通过 TLS 1.3 连接传输 TCP 和 UDP 流量。将 `BIFROST_TROJAN_NAME` 设为客户端连接时使用的主机名或 IP。服务端在数据目录的 `trojan/` 下保存独立的 CA，每 24 小时轮换一次叶证书和私钥。请通过可信渠道将公开证书 `trojan/ca.crt` 交给 sing-box 客户端，妥善保管 `ca.key`。
 
-### Multiple users on one listener
+### 同一端口配置多个用户
 
-Use a JSON object mapping account names to secrets. Assign a unique, nonempty secret to every account. Bifrost rejects empty maps, duplicate names and repeated credentials. Names label the accounts on the server. A client sends proof of its credential without a separate username field. Restart Bifrost to apply changes, including revocation.
+用 JSON 对象将账号名映射到各自的凭据。每个账号的凭据都必须非空且唯一。Bifrost 会拒绝空对象、重名账号和重复凭据。账号名仅用于服务端标识，客户端只需证明自己持有凭据，无需另传用户名。修改或撤销账号后，请重启 Bifrost 使配置生效。
 
-For Shadowsocks 2022, keep the server key in `BIFROST_SS_PASSWORD` and add a separate key for each user. The AES-128 and AES-256 methods support extensible identity headers (EIH). Generate each key independently with `openssl rand -base64 16` for AES-128 or `openssl rand -base64 32` for AES-256. The 2022 ChaCha20 and traditional AEAD methods use single-user authentication.
+Shadowsocks 2022 的 AES-128 和 AES-256 方法支持扩展身份头（EIH）。在 `BIFROST_SS_PASSWORD` 中保留服务端密钥，另为每个用户生成独立密钥。AES-128 使用 `openssl rand -base64 16`，AES-256 使用 `openssl rand -base64 32`。2022 系列的 ChaCha20 和传统 AEAD 方法仅支持单用户。
 
 ```sh
 export BIFROST_SS_METHOD=2022-blake3-aes-128-gcm
@@ -377,19 +385,23 @@ export BIFROST_SS_PASSWORD='<server key>'
 export BIFROST_SS_USERS='{"alice":"<alice key>","bob":"<bob key>"}'
 ```
 
-For Trojan, replace the single password with the account list. Setting both variables is an error. The CA and rotating server identity are independent of user passwords.
+Trojan 多用户模式使用账号列表替代单用户密码。同时设置两个变量会报错。修改用户密码不会影响 CA 和服务端证书轮换。
 
 ```sh
 unset BIFROST_TROJAN_PASSWORD
 export BIFROST_TROJAN_USERS='{"alice":"<alice password>","bob":"<bob password>"}'
 ```
 
-### Client
+### 客户端
+
+在规则编辑器中选择 `shadowsocks://` 或 `trojan://` 补全，再将示例地址和端口改为实际监听地址和端口。以下规则对应上面的本机配置。
 
 ```txt
 api.example shadowsocks://127.0.0.1:8388?env=SS
 media.example trojan://127.0.0.1:8444?env=TR
 ```
+
+启动客户端前，设置与规则中 `?env=SS` 或 `?env=TR` 对应的环境变量。
 
 ```sh
 export BIFROST_PROXY_SS_ENDPOINT=shadowsocks://127.0.0.1:8388
@@ -401,7 +413,7 @@ export BIFROST_PROXY_TR_PASSWORD='<separate shared secret>'
 export BIFROST_PROXY_TR_PIN='ca-sha256=<64 hex digits>'
 ```
 
-For the multi-user examples above, change the client method and credentials as follows. Each client receives only its own user credential and, for Shadowsocks, the common server key. The same password formats work in sing-box with multiplexing disabled.
+如果服务端采用上面的多用户配置，请相应调整客户端的加密方法和凭据。每个客户端只接收自己的用户凭据，Shadowsocks 客户端还需要共用的服务端密钥。关闭多路复用后，sing-box 也可以使用这些密码格式。
 
 ```sh
 export BIFROST_PROXY_SS_METHOD=2022-blake3-aes-128-gcm
@@ -409,7 +421,9 @@ export BIFROST_PROXY_SS_PASSWORD='<server key>:<alice key>'
 export BIFROST_PROXY_TR_PASSWORD='<alice password>'
 ```
 
-Both rules require `?env=PROFILE`. Use the exact endpoint from the rule without its query. Inline credentials are rejected. For a Bifrost Trojan server, run `openssl x509 -in trojan/ca.crt -outform DER | openssl dgst -sha256` from the server data directory. Set the client pin to `ca-sha256=` followed by the verified digest. This pin survives leaf rotation. A fixed `pin-sha256=` leaf digest requires a client update when the leaf changes.
+两种规则都必须指定 `?env=PROFILE`。将 `ENDPOINT` 设为规则中去掉查询参数后的完整代理地址。规则内直接填写凭据会被拒绝。
+
+连接 Bifrost Trojan 服务端时，在服务端数据目录执行 `openssl x509 -in trojan/ca.crt -outform DER | openssl dgst -sha256`。通过可信渠道核对指纹后，在客户端把 `PIN` 设为 `ca-sha256=` 加上该指纹。叶证书轮换时，CA 指纹仍然有效。若使用 `pin-sha256=` 固定叶证书指纹，每次换证后都需要更新客户端配置。
 
 ---
 

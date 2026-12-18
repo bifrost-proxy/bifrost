@@ -5,6 +5,8 @@ editLink: false
 ---
 
 > 此页面由 `docs/rules/routing.md` 自动同步生成。
+> **中文** | [English](../../en/reference/rules/routing)
+
 # 路由与转发规则
 
 本章介绍控制请求目标地址和转发方式的规则。
@@ -195,7 +197,8 @@ api.example.com h3://
 - 该规则只控制代理到目标服务的上游连接
 - 不会因此自动开启下游 UDP/QUIC 监听
 - 仅对 HTTPS 上游请求生效
-- 若目标不支持 H3，或 QUIC 建连失败，会自动回退到现有的 HTTP/1.1 / HTTP/2 转发链路
+- 若 QUIC 建连失败且尚未开始发送请求，会回退到 HTTP/1.1 / HTTP/2。开始发送后不做跨协议重试
+- 普通响应默认流式转发，不对合法下载设置总大小上限。需要完整响应体的规则使用有限缓冲；可选捕获达上限后继续转发原始流，无法执行的显式完整响应体规则返回明确错误
 - 对普通绝对 URI 请求可直接生效；对浏览器常见的 HTTPS `CONNECT` 流量，通常需要 TLS interception 后，代理才能在解密后的转发阶段尝试 H3
 
 ### 测试用例
@@ -203,7 +206,7 @@ api.example.com h3://
 | 测试场景  | 规则                 | 预期                                  |
 | --------- | -------------------- | ------------------------------------- |
 | 默认关闭  | 无                    | 访问 H3-only HTTPS 目标时不会主动走 H3 |
-| 显式启用  | `test.com http3://`  | 代理优先尝试上游 H3，失败后自动回退   |
+| 显式启用  | `test.com http3://`  | 代理优先尝试上游 H3，发送前失败可回退   |
 | 别名启用  | `test.com h3://`     | 与 `http3://` 行为一致                |
 
 ---
@@ -248,7 +251,7 @@ qianchuan.jinritemai.com https://10.37.102.138:8080 upstreamUnsafeSsl://true exc
 
 ## proxy
 
-通过 HTTP 代理转发请求。
+通过 HTTP 或 HTTPS 代理转发请求。
 
 ### 语法
 
@@ -278,7 +281,49 @@ example.com proxy://user:pass@proxy.com:8080
 
 ### HTTPS CONNECT 行为
 
-`proxy://` 只选择下游代理出口。对 HTTPS `CONNECT` 或 SOCKS5 建立的 TLS 隧道，命中纯 `proxy://` 规则时，Bifrost 会向下游 HTTP 代理发送 `CONNECT original_host:original_port` 并透传原始 TLS 字节，不会因为这条规则自动解包。
+> 本节的 HTTPS 代理、Shadowsocks 和 Trojan 功能需要包含 [PR #580](https://github.com/bifrost-proxy/bifrost/pull/580) 的构建。
+
+使用 `proxy-https://` 选择 HTTPS 代理。以下规则保留目标站的 TLS 连接，并在向代理发送用户名和密码前校验代理证书。
+
+```txt
+example.com proxy-https://user:pass@proxy.example:443
+```
+
+省略 HTTPS 端口时使用 443。默认信任公共根证书。自签名代理可在地址末尾追加 `?pin-sha256=<64位十六进制指纹>`，从可信渠道取得代理叶证书 DER 内容的 SHA-256。指定指纹后仍校验主机名、有效期和握手签名。更换证书后需要同步更新指纹。规则文件中含明文密码，请勿分享或同步含有真实凭据的规则。
+
+### 从环境变量读取代理配置
+
+```txt
+example.com proxy-https://proxy.example:443?env=SG
+internal.example proxy://127.0.0.1:8080?env=LOCAL
+```
+
+```sh
+export BIFROST_PROXY_SG_ENDPOINT=https://proxy.example:443
+export BIFROST_PROXY_SG_USERNAME='demo'
+export BIFROST_PROXY_SG_PASSWORD='<password>'
+export BIFROST_PROXY_SG_PIN='ca-sha256=<64 hex digits>'
+
+export BIFROST_PROXY_LOCAL_ENDPOINT=http://127.0.0.1:8080
+export BIFROST_PROXY_LOCAL_USERNAME='demo'
+export BIFROST_PROXY_LOCAL_PASSWORD='<password>'
+```
+
+在启动 Bifrost 客户端前设置以下环境变量。规则只保存配置名，允许大写英文字母、数字和下划线。进程在建立上游连接时读取变量，更改启动环境后需重启客户端。用户名和密码直接填写原值，无需 URL 编码。用户名不能含冒号。
+
+`ENDPOINT` 必须与规则中的协议、主机和端口匹配。`proxy-https` 还要求设置 `PIN`，轮换证书使用 `ca-sha256=`，固定叶证书使用 `pin-sha256=`。不要混用行内凭据和 `?env=`。必填项缺失、为空或校验失败时连接失败。`proxy` 使用明文 HTTP，不读取指纹，凭据可被链路上的观察者读取，仅在可信网络使用。
+
+### Bifrost 双端加密与证书轮换
+
+在服务端配置代理账号并将主监听地址限定为回环地址。启动前设置 `BIFROST_HTTPS_LISTEN`（如 `127.0.0.1:8443`）和 `BIFROST_HTTPS_NAME`（客户端使用的域名或 IP）。只有独立 HTTPS 端口使用 TLS 1.3。它要求代理密码认证，管理后台沿用独立的访问设置。启用后更换主端口需重启进程。
+
+首次启动在数据目录的 `https-proxy/` 中生成独立 CA。不要分发 `ca.key`。用 `openssl x509 -in ca.crt -outform DER | openssl dgst -sha256` 取得指纹，经可信渠道交给客户端，在规则末尾加 `?ca-sha256=<64位十六进制指纹>`。客户端在 TLS 握手中获取证书链，校验 CA 指纹、证书链、名称和有效期。不要通过未验证的首次连接获取信任依据。
+
+使用 `ca-sha256=` 时，每次新连接都验证同一 CA 指纹。客户端即使离线跨过多轮换证，也能直接验证当前叶证书，无需保留旧连接。指纹不能用于派生会话密钥。更换 CA 或丢失服务端 CA 文件时，客户端会拒绝不匹配的证书链，需通过可信渠道重新配置。
+
+服务端每 24 小时更换叶证书和私钥，证书有效期 48 小时。轮换失败会在 5 分钟后重试。活跃隧道保持连接。每次新 TLS 连接独立协商密钥。轮换 CA 时需要重新分发指纹。代理地址及流量特征仍可见。
+
+`proxy://` 只选择下游代理出口。对 HTTPS `CONNECT` 或 SOCKS5 建立的 TLS 隧道，命中纯 `proxy://` 规则时，Bifrost 会向下游代理发送 `CONNECT original_host:original_port` 并透传原始 TLS 字节，不会因为这条规则自动解包。
 
 这是严格边界：即使 proxy 规则 matcher 带具体域名或路径，例如 `example.com/app proxy://127.0.0.1:8080`，只要目标协议只有下游代理转发这一类，就不能因为这条 proxy 规则自动 TLS 解包。
 
@@ -300,6 +345,92 @@ example.com proxy://user:pass@proxy.com:8080
 | ------------- | ------------------------------------------------- | ---------------------- |
 | HTTP 代理转发 | `test.com proxy://127.0.0.1:PROXY_PORT`           | 请求通过代理服务器转发 |
 | 代理认证      | `test.com proxy://user:pass@127.0.0.1:PROXY_PORT` | 代理收到认证信息       |
+
+---
+
+## 原生 Shadowsocks 和 Trojan
+
+Bifrost 可以在独立端口接收 Shadowsocks 或 Trojan 连接，也可以把 HTTP、CONNECT 和 SOCKS5 流量转发到这两种上游。
+
+- 客户端通过 CONNECT 建立隧道时，原有的 TLS 会话会透传到目标站点。
+- 如果客户端直接发送带完整 HTTPS 地址的请求，例如 `GET https://api.example/status HTTP/1.1`，Bifrost 会在隧道内与目标站点建立 TLS 连接。默认使用 443 端口，地址中指定的端口优先。Bifrost 按目标域名发送 SNI，并校验证书和主机名。上游代理的证书指纹只用于验证代理。
+- SOCKS5 客户端通过 `UDP ASSOCIATE` 转发数据报。可在管理界面的流量列表查看会话、请求次数以及成功转发的上行和下行数据量。字节统计只包含有效载荷。
+
+### 服务端
+
+启动 Bifrost 前，按需设置以下一组或两组环境变量。各监听端口使用独立凭据，与 `--proxy-user` 分开。示例仅接受本机连接，请将管理端口也绑定到回环地址。
+
+```sh
+export BIFROST_SS_LISTEN=127.0.0.1:8388
+export BIFROST_SS_METHOD=aes-256-gcm
+export BIFROST_SS_PASSWORD='<shared secret>'
+
+export BIFROST_TROJAN_LISTEN=127.0.0.1:8444
+export BIFROST_TROJAN_NAME=127.0.0.1
+export BIFROST_TROJAN_PASSWORD='<separate shared secret>'
+```
+
+Shadowsocks 在同一端口监听 TCP 和 UDP。单用户客户端使用与服务端相同的加密方法和密码。对于 2022 系列方法，Bifrost 客户端会在首次发送应用数据时一并发送目标地址。如果协议要求服务端先发送欢迎消息，请选择其他方法。
+
+| 加密方法 | 密码格式 |
+| --- | --- |
+| `aes-128-gcm`, `aes-256-gcm`, `chacha20-ietf-poly1305`, `xchacha20-ietf-poly1305` | 双方约定的口令 |
+| `2022-blake3-aes-128-gcm` | 16 个随机字节的 Base64 编码 |
+| `2022-blake3-aes-256-gcm`, `2022-blake3-chacha20-poly1305` | 32 个随机字节的 Base64 编码 |
+
+Trojan 通过 TLS 1.3 连接传输 TCP 和 UDP 流量。将 `BIFROST_TROJAN_NAME` 设为客户端连接时使用的主机名或 IP。服务端在数据目录的 `trojan/` 下保存独立的 CA，每 24 小时轮换一次叶证书和私钥。请通过可信渠道将公开证书 `trojan/ca.crt` 交给 sing-box 客户端，妥善保管 `ca.key`。
+
+### 同一端口配置多个用户
+
+用 JSON 对象将账号名映射到各自的凭据。每个账号的凭据都必须非空且唯一。Bifrost 会拒绝空对象、重名账号和重复凭据。账号名仅用于服务端标识，客户端只需证明自己持有凭据，无需另传用户名。修改或撤销账号后，请重启 Bifrost 使配置生效。
+
+Shadowsocks 2022 的 AES-128 和 AES-256 方法支持扩展身份头（EIH）。在 `BIFROST_SS_PASSWORD` 中保留服务端密钥，另为每个用户生成独立密钥。AES-128 使用 `openssl rand -base64 16`，AES-256 使用 `openssl rand -base64 32`。2022 系列的 ChaCha20 和传统 AEAD 方法仅支持单用户。
+
+```sh
+export BIFROST_SS_METHOD=2022-blake3-aes-128-gcm
+export BIFROST_SS_PASSWORD='<server key>'
+export BIFROST_SS_USERS='{"alice":"<alice key>","bob":"<bob key>"}'
+```
+
+Trojan 多用户模式使用账号列表替代单用户密码。同时设置两个变量会报错。修改用户密码不会影响 CA 和服务端证书轮换。
+
+```sh
+unset BIFROST_TROJAN_PASSWORD
+export BIFROST_TROJAN_USERS='{"alice":"<alice password>","bob":"<bob password>"}'
+```
+
+### 客户端
+
+在规则编辑器中选择 `shadowsocks://` 或 `trojan://` 补全，再将示例地址和端口改为实际监听地址和端口。以下规则对应上面的本机配置。
+
+```txt
+api.example shadowsocks://127.0.0.1:8388?env=SS
+media.example trojan://127.0.0.1:8444?env=TR
+```
+
+启动客户端前，设置与规则中 `?env=SS` 或 `?env=TR` 对应的环境变量。
+
+```sh
+export BIFROST_PROXY_SS_ENDPOINT=shadowsocks://127.0.0.1:8388
+export BIFROST_PROXY_SS_METHOD=aes-256-gcm
+export BIFROST_PROXY_SS_PASSWORD='<shared secret>'
+
+export BIFROST_PROXY_TR_ENDPOINT=trojan://127.0.0.1:8444
+export BIFROST_PROXY_TR_PASSWORD='<separate shared secret>'
+export BIFROST_PROXY_TR_PIN='ca-sha256=<64 hex digits>'
+```
+
+如果服务端采用上面的多用户配置，请相应调整客户端的加密方法和凭据。每个客户端只接收自己的用户凭据，Shadowsocks 客户端还需要共用的服务端密钥。关闭多路复用后，sing-box 也可以使用这些密码格式。
+
+```sh
+export BIFROST_PROXY_SS_METHOD=2022-blake3-aes-128-gcm
+export BIFROST_PROXY_SS_PASSWORD='<server key>:<alice key>'
+export BIFROST_PROXY_TR_PASSWORD='<alice password>'
+```
+
+两种规则都必须指定 `?env=PROFILE`。将 `ENDPOINT` 设为规则中去掉查询参数后的完整代理地址。规则内直接填写凭据会被拒绝。
+
+连接 Bifrost Trojan 服务端时，在服务端数据目录执行 `openssl x509 -in trojan/ca.crt -outform DER | openssl dgst -sha256`。通过可信渠道核对指纹后，在客户端把 `PIN` 设为 `ca-sha256=` 加上该指纹。叶证书轮换时，CA 指纹仍然有效。若使用 `pin-sha256=` 固定叶证书指纹，每次换证后都需要更新客户端配置。
 
 ---
 

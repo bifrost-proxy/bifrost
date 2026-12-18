@@ -49,6 +49,8 @@ For HTTPS path-aware routing, enable TLS interception for the relevant host or u
 
 ## HTTPS upstream proxies
 
+> HTTPS proxy, Shadowsocks and Trojan support requires a build that includes [PR #580](https://github.com/bifrost-proxy/bifrost/pull/580).
+
 ```txt
 example.com proxy-https://user:pass@proxy.example:443
 ```
@@ -87,7 +89,11 @@ On first start Bifrost creates a separate CA under `https-proxy/` in the data di
 
 ## Native Shadowsocks and Trojan
 
-Bifrost can accept either protocol on a dedicated listener or use it as an upstream for HTTP, CONNECT and SOCKS5 traffic. SOCKS5 UDP ASSOCIATE carries datagrams. CONNECT preserves the destination TLS session.
+Bifrost can accept either protocol on a dedicated listener or use it as an upstream for HTTP, CONNECT and SOCKS5 traffic.
+
+- CONNECT tunnels preserve the client's TLS session with the destination.
+- For an absolute HTTPS request such as `GET https://api.example/status HTTP/1.1`, Bifrost establishes TLS with the destination inside the tunnel. It uses the explicit port or defaults to 443, sends the destination DNS name as SNI, and verifies the certificate and hostname. A proxy certificate pin applies only to the proxy.
+- SOCKS5 clients use `UDP ASSOCIATE` to forward datagrams. The Admin traffic list shows the session, request count and upload and download totals. Byte counts include only successfully forwarded payloads.
 
 ### Server
 
@@ -134,10 +140,14 @@ export BIFROST_TROJAN_USERS='{"alice":"<alice password>","bob":"<bob password>"}
 
 ### Client
 
+In the rule editor, select the `shadowsocks://` or `trojan://` completion and replace the example host and port with the listener address. These rules match the local listeners above.
+
 ```txt
 api.example shadowsocks://127.0.0.1:8388?env=SS
 media.example trojan://127.0.0.1:8444?env=TR
 ```
+
+Before starting the client, set the environment variables for the `?env=SS` or `?env=TR` profile in your rule.
 
 ```sh
 export BIFROST_PROXY_SS_ENDPOINT=shadowsocks://127.0.0.1:8388
@@ -157,4 +167,6 @@ export BIFROST_PROXY_SS_PASSWORD='<server key>:<alice key>'
 export BIFROST_PROXY_TR_PASSWORD='<alice password>'
 ```
 
-Both rules require `?env=PROFILE`. Use the exact endpoint from the rule without its query. Inline credentials are rejected. For a Bifrost Trojan server, run `openssl x509 -in trojan/ca.crt -outform DER | openssl dgst -sha256` from the server data directory. Set the client pin to `ca-sha256=` followed by the verified digest. This pin survives leaf rotation. A fixed `pin-sha256=` leaf digest requires a client update when the leaf changes.
+Both rules require `?env=PROFILE`. Use the exact endpoint from the rule without its query. Inline credentials are rejected.
+
+For a Bifrost Trojan server, run `openssl x509 -in trojan/ca.crt -outform DER | openssl dgst -sha256` from the server data directory. Set the client pin to `ca-sha256=` followed by the verified digest. This pin survives leaf rotation. A fixed `pin-sha256=` leaf digest requires a client update when the leaf changes.

@@ -1,3 +1,5 @@
+> **中文** | [English](../../docs-en/rules/README.md)
+
 # Bifrost 规则协议手册
 
 本目录用于按“协议”拆分说明规则的具体能力（如路由、请求/响应修改、脚本、WebSocket 等）。
@@ -36,7 +38,8 @@
 - `ws` / `wss`
 - `http3` / `h3`
 - `upstreamUnsafeSsl`
-- `proxy` / `pac`
+- `proxy` / `proxy-https` / `pac`
+- [`shadowsocks` / `trojan`（TCP 和 UDP）](./routing.md#原生-shadowsocks-和-trojan)
 - `redirect`
 - `file` / `tpl` / `rawfile`
 - `tunnel`

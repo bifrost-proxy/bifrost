@@ -49,6 +49,8 @@ The top-level help intentionally stays short. Exact flag parsing is defined by e
 
 ## Important Conventions
 
+Before running `bifrost start`, set `BIFROST_HTTPS_LISTEN`, `BIFROST_SS_LISTEN` or `BIFROST_TROJAN_LISTEN` to enable a dedicated HTTPS proxy, Shadowsocks or Trojan listener. Configure the corresponding credentials as described in [Routing rules](./rules/routing).
+
 - Top-level `--port` and `start --port` mean the proxy listener port. In `traffic list`, `--port` means the Admin API port; use `--listener-port` or `--proxy-port` for traffic entry port filtering.
 - `setting` is local-only. Use `remote exec` to change remote settings.
 - Prefer temporary ports for isolated debugging instead of creating many temporary data directories.
@@ -143,6 +145,12 @@ bifrost search --host api.example.com --res-json '$.error.code=invalid_request' 
 bifrost remote traffic search --path '/v1/user_name' --latest 30m --limit 5 --format json
 bifrost remote traffic search error --limit 20 --max-results 3 --max-scan 500 --format json
 ```
+
+## Linux certificate trust
+
+- `bifrost ca info` compares the current interception CA's DER with the system TLS bundle. An anchor file, a symlink or the same display name is not proof of trust. This status ignores process overrides and does not cover independent browser, Java or container stores.
+- Strict Linux HTTPS/HTTP3 forwarding adds native roots to the existing WebPKI public roots, excluding the interception CA from the current data directory. It is **not** an OS-only policy: removing an OS public root does not remove its WebPKI counterpart. `SSL_CERT_FILE` or `SSL_CERT_DIR` replaces default native discovery. Restart after changes because pooled connections and clients can retain old TLS configurations.
+- `bifrost ca install` modifies system trust. Debian, Ubuntu, Alpine and SUSE use `update-ca-certificates` with their own anchor directories. RHEL/Fedora and Arch use `update-ca-trust extract`. Install the system CA tools first; use system configuration for NixOS, OSTree and unknown layouts. A failed refresh may leave the copied anchor in place; review it before refreshing again.
 
 ## CLI Proxy and CA Environment
 
