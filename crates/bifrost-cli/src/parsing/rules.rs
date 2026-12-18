@@ -414,6 +414,21 @@ pub(crate) fn display_rule_value(protocol: Protocol, value: &str) -> &str {
     }
 }
 
+// The same raw line is attached to every operation, including non-proxy
+// operations that share a line with proxy credentials.
+fn display_raw_rule(raw: &str) -> Option<String> {
+    if raw.contains('@') {
+        let lower = raw.to_ascii_lowercase();
+        if ["proxy://", "proxy-https://", "trojan://", "shadowsocks://"]
+            .iter()
+            .any(|scheme| lower.contains(scheme))
+        {
+            return None;
+        }
+    }
+    Some(raw.to_owned())
+}
+
 fn resolve_rules_impl(
     resolver: &CoreRulesResolver,
     url: &str,
@@ -483,10 +498,7 @@ fn convert_core_result_to_proxy(core_result: &bifrost_core::ResolvedRules) -> Pr
             value: display_rule_value(protocol, value).to_owned(),
             options: HashMap::new(),
             rule_name: resolved_rule.rule.file.clone(),
-            raw: (!(resolved_rule.rule.raw.contains("proxy://")
-                || resolved_rule.rule.raw.contains("proxy-https://"))
-                || !resolved_rule.rule.raw.contains('@'))
-            .then(|| resolved_rule.rule.raw.clone()),
+            raw: display_raw_rule(&resolved_rule.rule.raw),
             line: resolved_rule.rule.line,
             auto_tls_intercept: resolved_rule.rule.matcher.can_trigger_tls_auto_intercept(),
         });
@@ -1146,7 +1158,12 @@ mod tests {
 
     #[test]
     fn proxy_profiles_are_resolved_only_at_connection_time() {
-        for (protocol, prefix) in [("proxy", ""), ("proxy-https", "https://")] {
+        for (protocol, prefix) in [
+            ("proxy", ""),
+            ("proxy-https", "https://"),
+            ("shadowsocks", "shadowsocks://"),
+            ("trojan", "trojan://"),
+        ] {
             let rule = format!("example.test {protocol}://proxy.test:8080?env=SG");
             let rules = bifrost_core::RuleParser::new().parse_rules(&rule).unwrap();
             let result = resolve_rules_impl(
@@ -1166,7 +1183,7 @@ mod tests {
     #[test]
     fn proxy_credentials_only_reach_transport() {
         let rules = bifrost_core::RuleParser::new()
-            .parse_rules("example.test tlsPassthrough:// proxy-https://user:secret@proxy.test:443")
+            .parse_rules("example.test tlsPassthrough:// PrOxY-HtTpS://user:secret@proxy.test:443")
             .unwrap();
         let result = resolve_rules_impl(
             &CoreRulesResolver::new(rules),

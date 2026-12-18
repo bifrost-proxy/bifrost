@@ -27,8 +27,8 @@ use crate::dns::DnsResolver;
 use crate::protocol::ProtocolDetector;
 use crate::proxy::http::breakpoint::breakpoint_tls_interception_required as bp_tls;
 use crate::proxy::http::{
-    connect_via_upstream_http_proxy_tunnel, requires_client_app_for_tls_decision,
-    requires_tls_interception_for_connect_rules,
+    connect_via_upstream_http_proxy_tunnel, format_connection_endpoint,
+    requires_client_app_for_tls_decision, requires_tls_interception_for_connect_rules,
 };
 use crate::server::{
     full_body, BoxBody, NoOpRulesResolver, RulesResolver, TlsConfig, TlsInterceptConfig,
@@ -1041,18 +1041,14 @@ impl SocksHandler {
     }
 
     async fn connect_and_relay(&mut self, address: SocksAddress, port: u16) -> Result<()> {
-        let url = match &address {
-            SocksAddress::IPv4(ip) => format!("socks5://{}:{}", ip, port),
-            SocksAddress::IPv6(ip) => format!("socks5://[{}]:{}", ip, port),
-            SocksAddress::DomainName(domain) => format!("socks5://{}:{}", domain, port),
-        };
-
         let host_str = match &address {
             SocksAddress::IPv4(ip) => ip.to_string(),
             SocksAddress::IPv6(ip) => ip.to_string(),
             SocksAddress::DomainName(domain) => domain.clone(),
         };
 
+        let endpoint = format_connection_endpoint(&host_str, port);
+        let url = format!("socks5://{endpoint}");
         let mut upstream_proxy_rule: Option<String> = None;
         let (target_host, target_port) = if let Some(ref rules) = self.rules {
             debug!("SOCKS5: Resolving rules for URL: {}", url);
@@ -1071,7 +1067,7 @@ impl SocksHandler {
                 (h, p)
             } else {
                 let scheme = if port == 443 { "https" } else { "http" };
-                let scheme_url = format!("{}://{}:{}", scheme, host_str, port);
+                let scheme_url = format!("{scheme}://{endpoint}");
                 let scheme_resolved = rules.resolve(&scheme_url, "CONNECT");
                 if let Some(ref host_rule) = scheme_resolved.host {
                     let host_rule = host_rule.trim_end_matches('/');
@@ -1150,7 +1146,7 @@ impl SocksHandler {
                 }
                 if upstream_proxy_rule
                     .as_deref()
-                    .is_some_and(|url| url.starts_with("https://"))
+                    .is_some_and(crate::proxy::http::proxy_transport::passthrough)
                 {
                     return self
                         .relay_raw(target_stream, &target_host, target_port)

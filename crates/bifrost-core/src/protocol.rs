@@ -148,13 +148,22 @@ pub const MULTI_MATCH_PROTOCOLS: &[Protocol] = &[
     Protocol::Breakpoint,
 ];
 
+// These aliases use Protocol::Proxy but must retain their transport in the value.
+const ENCRYPTED_PROXIES: [(&str, &str); 3] = [
+    ("proxy-https", "https"),
+    ("shadowsocks", "shadowsocks"),
+    ("trojan", "trojan"),
+];
+
 pub fn protocol_aliases() -> HashMap<&'static str, &'static str> {
     let mut map = HashMap::new();
     map.insert("ignore", "passthrough");
     map.insert("pathReplace", "urlReplace");
     map.insert("download", "attachment");
     map.insert("http-proxy", "proxy");
-    map.insert("proxy-https", "proxy");
+    for (alias, _) in ENCRYPTED_PROXIES {
+        map.insert(alias, "proxy");
+    }
     map.insert("h3", "http3");
     map.insert("status", "statusCode");
     map.insert("hosts", "host");
@@ -542,7 +551,16 @@ impl Protocol {
         MULTI_MATCH_PROTOCOLS.contains(self)
     }
 
+    pub(crate) fn encrypted_proxy_scheme(name: &str) -> Option<&'static str> {
+        ENCRYPTED_PROXIES
+            .iter()
+            .find_map(|(alias, scheme)| alias.eq_ignore_ascii_case(name).then_some(*scheme))
+    }
+
     pub fn resolve_alias(name: &str) -> &str {
+        if Self::encrypted_proxy_scheme(name).is_some() {
+            return "proxy";
+        }
         PROTOCOL_ALIASES.get(name).copied().unwrap_or(name)
     }
 

@@ -677,24 +677,8 @@ fn find_available_port(host: &str, preferred_port: u16) -> bifrost_core::Result<
     )))
 }
 
-async fn https_listener() -> bifrost_core::Result<Option<bifrost_proxy::HttpsListener>> {
-    let Some(addr) = std::env::var_os("BIFROST_HTTPS_LISTEN") else {
-        return Ok(None);
-    };
-    let addr = addr
-        .to_string_lossy()
-        .parse()
-        .map_err(|_| bifrost_core::BifrostError::Config("Invalid BIFROST_HTTPS_LISTEN".into()))?;
-    let name = std::env::var("BIFROST_HTTPS_NAME")
-        .map_err(|_| bifrost_core::BifrostError::Config("Missing BIFROST_HTTPS_NAME".into()))?;
-    let dir = get_bifrost_dir()?.join("https-proxy");
-    Ok(Some(
-        bifrost_proxy::HttpsListener::bind(addr, name, &dir).await?,
-    ))
-}
-
 pub(crate) async fn spawn_managed_proxy_task(
-    https: Option<bifrost_proxy::HttpsListener>,
+    extra: Option<bifrost_proxy::ExtraListeners>,
     config: ProxyConfig,
     rules: SharedDynamicRulesResolver,
     tls_config: Arc<bifrost_proxy::TlsConfig>,
@@ -717,10 +701,10 @@ pub(crate) async fn spawn_managed_proxy_task(
 
     let task = tokio::spawn(async move {
         let main = server.run_with_listener_ready(listener, Some(ready_tx));
-        if let Some(https) = https {
+        if let Some(extra) = extra {
             tokio::select! {
                 result = main => result,
-                result = https.serve(&server) => result,
+                result = extra.serve(&server) => result,
             }
         } else {
             main.await
@@ -2234,7 +2218,7 @@ pub fn run_foreground(
             ensure_automatic_recovery_not_stopped(&bifrost_dir, automatic_recovery)?;
             verify_restart_admission(&bifrost_dir, false)?;
             let mut listener_task = spawn_managed_proxy_task(
-                https_listener().await?,
+                bifrost_proxy::ExtraListeners::bind(&bifrost_dir).await?,
                 config.clone(),
                 resolver.clone(),
                 tls_config.clone(),
@@ -2403,8 +2387,8 @@ pub fn run_foreground(
 
                         let mut next_config = base_config.clone();
                         next_config.port = actual_port;
-                        if std::env::var_os("BIFROST_HTTPS_LISTEN").is_some() {
-                            let _ = response_tx.send(Err("Restart to change the main port while the HTTPS listener is enabled".to_string()));
+                        if bifrost_proxy::ExtraListeners::configured() {
+                            let _ = response_tx.send(Err("Restart to change the main port while extra listeners are enabled".to_string()));
                             continue;
                         }
                         let next_task = match spawn_managed_proxy_task(
@@ -3493,7 +3477,7 @@ pub fn run_daemon(
                     let listener_access_control = server.access_control().clone();
                     ensure_automatic_recovery_not_stopped(&bifrost_dir, automatic_recovery)?;
             let mut listener_task = spawn_managed_proxy_task(
-                https_listener().await?,
+                bifrost_proxy::ExtraListeners::bind(&bifrost_dir).await?,
                         listener_config,
                         resolver.clone(),
                         tls_config.clone(),

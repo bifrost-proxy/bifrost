@@ -74,6 +74,8 @@ const PROTOCOL_ALIASES: Record<string, string> = {
   download: "attachment",
   "http-proxy": "proxy",
   "proxy-https": "proxy",
+  shadowsocks: "proxy",
+  trojan: "proxy",
   h3: "http3",
   status: "statusCode",
   hosts: "host",

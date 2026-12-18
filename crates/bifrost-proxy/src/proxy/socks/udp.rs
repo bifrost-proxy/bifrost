@@ -12,9 +12,65 @@ use tracing::{debug, error, info};
 
 use crate::dns::DnsResolver;
 use crate::protocol::QuicPacketDetector;
+use crate::proxy::{encrypted::UdpFlow, http::proxy_transport};
 use crate::server::{ProxyConfig, RulesResolver};
 
-use super::tcp::{AddressType, SocksAddress};
+use super::tcp::SocksAddress;
+use shadowsocks::relay::socks5::Address;
+
+enum UdpRoute {
+    Direct(SocksAddress, u16, Vec<String>),
+    Encrypted {
+        rule: String,
+        host: String,
+        port: u16,
+    },
+}
+
+// Keep an association per downstream client, destination and selected upstream.
+// Dropping the relay aborts its workers and closes their upstream sockets.
+#[derive(Default)]
+struct EncryptedFlows {
+    senders: HashMap<(SocketAddr, String, u16, String), mpsc::Sender<Vec<u8>>>,
+    workers: tokio::task::JoinSet<()>,
+}
+
+impl EncryptedFlows {
+    fn forward(
+        &mut self,
+        socket: &Arc<UdpSocket>,
+        client: SocketAddr,
+        rule: String,
+        host: String,
+        port: u16,
+        payload: &[u8],
+    ) {
+        let key = (client, host, port, rule);
+        if let Some(tx) = self.senders.get(&key).filter(|tx| !tx.is_closed()) {
+            let _ = tx.try_send(payload.to_vec());
+            return;
+        }
+        self.senders.retain(|_, tx| !tx.is_closed());
+        while self.workers.try_join_next().is_some() {}
+        if self.workers.len() >= 256 {
+            return;
+        }
+        let (tx, rx) = mpsc::channel(8);
+        let _ = tx.try_send(payload.to_vec());
+        let flow = UdpFlow {
+            socket: socket.clone(),
+            client,
+            rx,
+        };
+        self.senders.insert(key.clone(), tx);
+        let (_, host, port, rule) = key;
+        self.workers.spawn(async move {
+            if let Err(err) = proxy_transport::associate(&rule, &host, port, flow).await {
+                debug!("Encrypted UDP association closed: {err}");
+            }
+        });
+    }
+}
 
 const UDP_BUFFER_SIZE: usize = 65535;
 const SESSION_TIMEOUT: Duration = Duration::from_secs(300);
@@ -124,6 +180,7 @@ impl UdpRelay {
             .unwrap_or(false);
 
         tokio::spawn(async move {
+            let mut encrypted = EncryptedFlows::default();
             let mut buf = vec![0u8; UDP_BUFFER_SIZE];
 
             loop {
@@ -132,6 +189,7 @@ impl UdpRelay {
                         match result {
                             Ok((len, src_addr)) => {
                                 if let Err(e) = Self::handle_packet(
+                                    &mut encrypted,
                                     &relay_socket,
                                     &relay_sessions,
                                     &buf[..len],
@@ -172,6 +230,7 @@ impl UdpRelay {
 
     #[allow(clippy::too_many_arguments)]
     async fn handle_packet(
+        encrypted: &mut EncryptedFlows,
         relay_socket: &Arc<UdpSocket>,
         sessions: &Arc<RwLock<HashMap<SocketAddr, UdpSession>>>,
         data: &[u8],
@@ -245,7 +304,13 @@ impl UdpRelay {
         );
 
         let (final_host, final_port, dns_servers) =
-            Self::apply_rules(&dest_addr, dest_port, rules, is_quic, verbose);
+            match Self::apply_rules(&dest_addr, dest_port, rules, is_quic, verbose) {
+                UdpRoute::Encrypted { rule, host, port } => {
+                    encrypted.forward(relay_socket, src_addr, rule, host, port, payload);
+                    return Ok(());
+                }
+                UdpRoute::Direct(addr, port, dns) => (addr, port, dns),
+            };
 
         let target_addr = match &final_host {
             SocksAddress::IPv4(ip) => SocketAddr::new((*ip).into(), final_port),
@@ -378,7 +443,9 @@ impl UdpRelay {
                         } else {
                             "http"
                         };
-                        let url = format!("{}://{}:{}/", scheme, host_str, dest_port);
+                        let endpoint =
+                            crate::proxy::http::format_connection_endpoint(&host_str, dest_port);
+                        let url = format!("{scheme}://{endpoint}/");
                         let resolved_rules = rules.resolve(&url, "GET");
                         record.has_rule_hit = !resolved_rules.rules.is_empty()
                             || resolved_rules.host.is_some()
@@ -417,7 +484,8 @@ impl UdpRelay {
                                 session_bytes_received_clone
                                     .fetch_add(len as u64, Ordering::Relaxed);
 
-                                let response = Self::build_udp_response(&remote_addr, &buf[..len]);
+                                let response =
+                                    Self::build_udp_response(&remote_addr.into(), &buf[..len]);
 
                                 if let Err(e) = main_relay.send_to(&response, client).await {
                                     debug!("Failed to send UDP response to client: {}", e);
@@ -502,9 +570,9 @@ impl UdpRelay {
         rules: &Option<Arc<dyn RulesResolver>>,
         is_quic: bool,
         verbose: bool,
-    ) -> (SocksAddress, u16, Vec<String>) {
+    ) -> UdpRoute {
         let Some(rules) = rules else {
-            return (dest_addr.clone(), dest_port, vec![]);
+            return UdpRoute::Direct(dest_addr.clone(), dest_port, vec![]);
         };
 
         let host_str = match dest_addr {
@@ -518,11 +586,24 @@ impl UdpRelay {
         } else {
             "http"
         };
-        let url = format!("{}://{}:{}/", scheme, host_str, dest_port);
+        let endpoint = crate::proxy::http::format_connection_endpoint(&host_str, dest_port);
+        let url = format!("{scheme}://{endpoint}/");
 
         let resolved = rules.resolve(&url, "GET");
 
-        let dns_servers = resolved.dns_servers.clone();
+        if resolved.ignored.host || resolved.host.is_none() {
+            if let Some(rule) = resolved
+                .proxy
+                .filter(|rule| proxy_transport::is_tunnel(rule))
+            {
+                return UdpRoute::Encrypted {
+                    rule,
+                    host: host_str,
+                    port: dest_port,
+                };
+            }
+        }
+        let dns_servers = resolved.dns_servers;
 
         if let Some(ref host_rule) = resolved.host {
             let parts: Vec<&str> = host_rule.split(':').collect();
@@ -541,33 +622,21 @@ impl UdpRelay {
             }
 
             if let Ok(ipv4) = new_host.parse::<std::net::Ipv4Addr>() {
-                return (SocksAddress::IPv4(ipv4), new_port, dns_servers);
+                return UdpRoute::Direct(SocksAddress::IPv4(ipv4), new_port, dns_servers);
             }
             if let Ok(ipv6) = new_host.parse::<std::net::Ipv6Addr>() {
-                return (SocksAddress::IPv6(ipv6), new_port, dns_servers);
+                return UdpRoute::Direct(SocksAddress::IPv6(ipv6), new_port, dns_servers);
             }
-            return (SocksAddress::DomainName(new_host), new_port, dns_servers);
+            return UdpRoute::Direct(SocksAddress::DomainName(new_host), new_port, dns_servers);
         }
 
-        (dest_addr.clone(), dest_port, dns_servers)
+        UdpRoute::Direct(dest_addr.clone(), dest_port, dns_servers)
     }
 
-    fn build_udp_response(remote_addr: &SocketAddr, payload: &[u8]) -> Vec<u8> {
-        let mut response = vec![0u8, 0u8, 0u8];
-
-        match remote_addr {
-            SocketAddr::V4(addr) => {
-                response.push(AddressType::IPv4 as u8);
-                response.extend_from_slice(&addr.ip().octets());
-                response.extend_from_slice(&addr.port().to_be_bytes());
-            }
-            SocketAddr::V6(addr) => {
-                response.push(AddressType::IPv6 as u8);
-                response.extend_from_slice(&addr.ip().octets());
-                response.extend_from_slice(&addr.port().to_be_bytes());
-            }
-        }
-
+    pub(crate) fn build_udp_response(remote_addr: &Address, payload: &[u8]) -> Vec<u8> {
+        let mut response = Vec::with_capacity(3 + remote_addr.serialized_len() + payload.len());
+        response.extend_from_slice(&[0; 3]);
+        remote_addr.write_to_buf(&mut response);
         response.extend_from_slice(payload);
         response
     }
@@ -604,6 +673,7 @@ impl Drop for UdpRelay {
 
 #[cfg(test)]
 mod tests {
+    use super::super::tcp::AddressType;
     use super::*;
     use crate::server::ResolvedRules;
     use tokio::time::timeout;
@@ -682,7 +752,7 @@ mod tests {
     fn test_build_udp_response_ipv4() {
         let addr: SocketAddr = "192.168.1.1:8080".parse().unwrap();
         let payload = b"test";
-        let response = UdpRelay::build_udp_response(&addr, payload);
+        let response = UdpRelay::build_udp_response(&addr.into(), payload);
 
         assert_eq!(response[0], 0);
         assert_eq!(response[1], 0);
@@ -697,7 +767,7 @@ mod tests {
     fn test_build_udp_response_ipv6() {
         let addr: SocketAddr = "[2001:db8::1]:8080".parse().unwrap();
         let payload = b"quic";
-        let response = UdpRelay::build_udp_response(&addr, payload);
+        let response = UdpRelay::build_udp_response(&addr.into(), payload);
 
         assert_eq!(response[0], 0);
         assert_eq!(response[1], 0);
@@ -765,6 +835,7 @@ mod tests {
         let source: SocketAddr = "127.0.0.1:30001".parse().unwrap();
 
         let error = UdpRelay::handle_packet(
+            &mut EncryptedFlows::default(),
             &relay_socket,
             &sessions,
             &[0, 0, 0],
@@ -783,6 +854,7 @@ mod tests {
         let mut bad_rsv = vec![0, 1, 0, AddressType::IPv4 as u8];
         bad_rsv.extend_from_slice(&[127, 0, 0, 1, 0, 80]);
         assert!(UdpRelay::handle_packet(
+            &mut EncryptedFlows::default(),
             &relay_socket,
             &sessions,
             &bad_rsv,
@@ -801,6 +873,7 @@ mod tests {
         fragmented[1] = 0;
         fragmented[2] = 1;
         UdpRelay::handle_packet(
+            &mut EncryptedFlows::default(),
             &relay_socket,
             &sessions,
             &fragmented,
@@ -863,6 +936,7 @@ mod tests {
         packet.extend_from_slice(&443_u16.to_be_bytes());
         packet.extend_from_slice(b"domain-payload");
         UdpRelay::handle_packet(
+            &mut EncryptedFlows::default(),
             &main_relay,
             &sessions,
             &packet,
@@ -905,6 +979,7 @@ mod tests {
             direct.extend_from_slice(&echo_addr.port().to_be_bytes());
             direct.extend_from_slice(b"domain-payload");
             UdpRelay::handle_packet(
+                &mut EncryptedFlows::default(),
                 &main_relay,
                 &sessions,
                 &direct,
@@ -931,13 +1006,15 @@ mod tests {
                 host: Some("replacement.test:8443".to_string()),
                 ..Default::default()
             })));
-        let (host, port, _) = UdpRelay::apply_rules(
+        let UdpRoute::Direct(host, port, _) = UdpRelay::apply_rules(
             &SocksAddress::DomainName("source.test".to_string()),
             80,
             &domain_rule,
             false,
             true,
-        );
+        ) else {
+            panic!("expected a direct route")
+        };
         assert!(matches!(host, SocksAddress::DomainName(ref value) if value == "replacement.test"));
         assert_eq!(port, 8443);
     }

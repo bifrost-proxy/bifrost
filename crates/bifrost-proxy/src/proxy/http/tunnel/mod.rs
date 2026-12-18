@@ -914,7 +914,7 @@ pub(crate) async fn handle_connect_with_process_state(
             && resolved_rules
                 .proxy
                 .as_deref()
-                .is_some_and(|url| url.starts_with("https://")));
+                .is_some_and(crate::proxy::http::proxy_transport::passthrough));
     if force_passthrough {
         intercept = false;
         debug!(

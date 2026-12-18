@@ -84,3 +84,50 @@ For a native Bifrost pair, bind the main port to loopback and configure proxy ac
 Each new handshake checks the configured CA fingerprint. A client can stay offline across multiple leaf rotations and verify the current chain on reconnect. The fingerprint does not derive session keys. If the CA is replaced or lost, redistribute its verified fingerprint through a trusted channel.
 
 On first start Bifrost creates a separate CA under `https-proxy/` in the data directory. Keep the private key on the server. Distribute the SHA-256 digest of the DER form of `ca.crt` through a trusted channel. Append `?ca-sha256=<64 hex digits>` to verify the certificate chain received in the handshake. This pin survives automatic daily leaf and key rotation. Leaves last 48 hours. Existing tunnels stay connected. Rotating the CA requires updating the pin.
+
+## Native Shadowsocks and Trojan
+
+Bifrost can accept either protocol on a dedicated listener or use it as an upstream for HTTP, CONNECT and SOCKS5 traffic. SOCKS5 UDP ASSOCIATE carries datagrams. CONNECT preserves the destination TLS session.
+
+### Server
+
+Set one or both groups before starting Bifrost. Each listener has its own password, separate from `--proxy-user`. These examples accept only local clients. Keep the main management port on loopback.
+
+```sh
+export BIFROST_SS_LISTEN=127.0.0.1:8388
+export BIFROST_SS_METHOD=aes-256-gcm
+export BIFROST_SS_PASSWORD='<shared secret>'
+
+export BIFROST_TROJAN_LISTEN=127.0.0.1:8444
+export BIFROST_TROJAN_NAME=127.0.0.1
+export BIFROST_TROJAN_PASSWORD='<separate shared secret>'
+```
+
+Shadowsocks binds TCP and UDP on the same port. Both peers must use the same method and password. Bifrost supports one server key per listener. For 2022 methods the Bifrost client sends the target with the first application write, so choose a different method for protocols that wait for a server greeting.
+
+| Methods | Password |
+| --- | --- |
+| `aes-128-gcm`, `aes-256-gcm`, `chacha20-ietf-poly1305`, `xchacha20-ietf-poly1305` | Shared passphrase |
+| `2022-blake3-aes-128-gcm` | 16 random bytes encoded as Base64 |
+| `2022-blake3-aes-256-gcm`, `2022-blake3-chacha20-poly1305` | 32 random bytes encoded as Base64 |
+
+Trojan carries TCP and UDP over a TLS 1.3 connection. Set `BIFROST_TROJAN_NAME` to the hostname or IP clients use. The server keeps a separate CA under `trojan/` in its data directory and rotates the leaf certificate and private key every 24 hours. Give sing-box clients the public `trojan/ca.crt` through a trusted channel. Keep `ca.key` private.
+
+### Client
+
+```txt
+api.example shadowsocks://127.0.0.1:8388?env=SS
+media.example trojan://127.0.0.1:8444?env=TR
+```
+
+```sh
+export BIFROST_PROXY_SS_ENDPOINT=shadowsocks://127.0.0.1:8388
+export BIFROST_PROXY_SS_METHOD=aes-256-gcm
+export BIFROST_PROXY_SS_PASSWORD='<shared secret>'
+
+export BIFROST_PROXY_TR_ENDPOINT=trojan://127.0.0.1:8444
+export BIFROST_PROXY_TR_PASSWORD='<separate shared secret>'
+export BIFROST_PROXY_TR_PIN='ca-sha256=<64 hex digits>'
+```
+
+Both rules require `?env=PROFILE`. Use the exact endpoint from the rule without its query. Inline credentials are rejected. For a Bifrost Trojan server, run `openssl x509 -in trojan/ca.crt -outform DER | openssl dgst -sha256` from the server data directory. Set the client pin to `ca-sha256=` followed by the verified digest. This pin survives leaf rotation. A fixed `pin-sha256=` leaf digest requires a client update when the leaf changes.

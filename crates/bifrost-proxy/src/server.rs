@@ -6,8 +6,8 @@ use admin_routing::{
     is_admin_virtual_host_request, is_proxy_request_targeting_other,
     is_proxy_request_to_other_for_admin_routing,
 };
-pub use https_listener::HttpsListener;
 pub(crate) use https_listener::SecureProxy;
+pub use https_listener::{ExtraListeners, HttpsListener};
 
 use std::collections::HashMap;
 use std::net::SocketAddr;

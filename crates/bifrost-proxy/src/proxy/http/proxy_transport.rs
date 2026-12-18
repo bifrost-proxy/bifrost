@@ -1,3 +1,5 @@
+use crate::proxy::encrypted::UdpFlow;
+use crate::proxy::encrypted::{ss, trojan};
 use crate::utils::upstream_stability::connect_tcp;
 use bifrost_core::{BifrostError, Result};
 use bifrost_tls::{ProxyPin, TlsConfig};
@@ -8,12 +10,24 @@ use tokio_rustls::{client::TlsStream, TlsConnector};
 use tokio_util::either::Either;
 use url::Url;
 
-pub(crate) type ProxyStream = Either<TcpStream, Box<TlsStream<TcpStream>>>;
+type Tunnel = Either<TlsStream<TcpStream>, ss::ClientStream>;
+pub(crate) type ProxyStream = Either<TcpStream, Box<Tunnel>>;
+
+pub(crate) fn is_tunnel(rule: &str) -> bool {
+    rule.starts_with("shadowsocks://") || rule.starts_with("trojan://")
+}
+
+pub(crate) fn passthrough(rule: &str) -> bool {
+    rule.starts_with("https://") || is_tunnel(rule)
+}
 
 pub(crate) fn socket(stream: &ProxyStream) -> &TcpStream {
     match stream {
         Either::Left(tcp) => tcp,
-        Either::Right(tls) => tls.get_ref().0,
+        Either::Right(stream) => match stream.as_ref() {
+            Either::Left(tls) => tls.get_ref().0,
+            Either::Right(ss) => ss.get_ref(),
+        },
     }
 }
 
@@ -39,6 +53,42 @@ fn parse_pin(query: &str) -> Result<ProxyPin> {
     })
 }
 
+fn profile_reader<'a>(
+    url: &Url,
+    profile: &'a str,
+    lookup: impl Fn(&str) -> Option<String> + 'a,
+) -> Result<impl Fn(&str) -> Result<String> + 'a> {
+    if profile.is_empty()
+        || !profile
+            .bytes()
+            .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == b'_')
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.fragment().is_some()
+        || !matches!(url.path(), "" | "/")
+    {
+        return Err(BifrostError::Config(
+            "Invalid proxy environment profile".into(),
+        ));
+    }
+    let read = move |field: &str| {
+        let key = format!("BIFROST_PROXY_{profile}_{field}");
+        lookup(&key)
+            .filter(|v| !v.trim().is_empty())
+            .ok_or_else(|| BifrostError::Config(format!("Missing or empty {key}")))
+    };
+    // A shared rule must not redirect credentials to a different host or downgrade TLS.
+    let endpoint = read("ENDPOINT")?;
+    let mut expected = url.clone();
+    expected.set_query(None);
+    if Url::parse(&endpoint).ok().as_ref() != Some(&expected) {
+        return Err(BifrostError::Config(
+            "Proxy environment endpoint mismatch".into(),
+        ));
+    }
+    Ok(read)
+}
+
 fn settings(
     url: &Url,
     lookup: impl Fn(&str) -> Option<String>,
@@ -58,34 +108,7 @@ fn settings(
             Some(digest),
         ));
     };
-    if profile.is_empty()
-        || !profile
-            .bytes()
-            .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == b'_')
-        || !url.username().is_empty()
-        || url.password().is_some()
-        || url.fragment().is_some()
-        || url.path() != "/"
-    {
-        return Err(BifrostError::Config(
-            "Invalid proxy environment profile".into(),
-        ));
-    }
-    let read = |field: &str| {
-        let key = format!("BIFROST_PROXY_{profile}_{field}");
-        lookup(&key)
-            .filter(|v| !v.trim().is_empty())
-            .ok_or_else(|| BifrostError::Config(format!("Missing or empty {key}")))
-    };
-    // A shared rule must not redirect credentials to a different host or downgrade TLS.
-    let endpoint = read("ENDPOINT")?;
-    let mut expected = url.clone();
-    expected.set_query(None);
-    if Url::parse(&endpoint).ok().as_ref() != Some(&expected) {
-        return Err(BifrostError::Config(
-            "Proxy environment endpoint mismatch".into(),
-        ));
-    }
+    let read = profile_reader(url, profile, lookup)?;
     let user = read("USERNAME")?;
     let password = read("PASSWORD")?;
     if user.contains(':') || user.contains(['\r', '\n']) || password.contains(['\r', '\n']) {
@@ -99,14 +122,18 @@ fn settings(
     Ok((Some(super::handler::basic_auth(&user, &password)), digest))
 }
 
-pub(super) async fn connect(url: &Url) -> Result<(ProxyStream, Option<String>)> {
+fn endpoint(url: &Url) -> Result<(&str, u16)> {
     let host = url
         .host_str()
         .ok_or_else(|| BifrostError::Parse("Missing proxy host".into()))?;
     let port = url
         .port_or_known_default()
         .ok_or_else(|| BifrostError::Parse("Missing proxy port".into()))?;
-    let (auth, digest) = settings(url, |key| std::env::var(key).ok())?;
+    Ok((host, port))
+}
+
+async fn dial(url: &Url) -> Result<TcpStream> {
+    let (host, port) = endpoint(url)?;
     let address = host.trim_matches(['[', ']']);
     let tcp = connect_tcp((address, port)).await.map_err(|e| {
         let authority = super::handler::proxy_authority(host, port);
@@ -114,9 +141,12 @@ pub(super) async fn connect(url: &Url) -> Result<(ProxyStream, Option<String>)> 
             "Failed to connect to upstream proxy {authority}: {e}"
         ))
     })?;
-    if url.scheme() == "http" {
-        return Ok((Either::Left(tcp), auth));
-    }
+    Ok(tcp)
+}
+
+async fn tls(url: &Url, digest: Option<ProxyPin>) -> Result<TlsStream<TcpStream>> {
+    let tcp = dial(url).await?;
+    let address = endpoint(url)?.0.trim_matches(['[', ']']);
     crate::ensure_crypto_provider();
     let config = match digest {
         Some(hash) => TlsConfig::build_pinned_client_config(hash),
@@ -131,7 +161,84 @@ pub(super) async fn connect(url: &Url) -> Result<(ProxyStream, Option<String>)> 
     .await
     .map_err(|_| BifrostError::Tls("Proxy TLS handshake timed out".into()))?
     .map_err(|e| BifrostError::Tls(format!("Proxy TLS handshake failed: {e}")))?;
-    Ok((Either::Right(Box::new(tls)), auth))
+    Ok(tls)
+}
+
+fn tls_stream(stream: TlsStream<TcpStream>) -> ProxyStream {
+    Either::Right(Box::new(Either::Left(stream)))
+}
+
+pub(super) async fn connect(url: &Url) -> Result<(ProxyStream, Option<String>)> {
+    let (auth, digest) = settings(url, |key| std::env::var(key).ok())?;
+    let stream = if url.scheme() == "http" {
+        Either::Left(dial(url).await?)
+    } else {
+        tls_stream(tls(url, digest).await?)
+    };
+    Ok((stream, auth))
+}
+
+enum Transport {
+    Shadowsocks { method: String, password: String },
+    Trojan { pin: ProxyPin, password: String },
+}
+
+fn transport(url: &Url, lookup: impl Fn(&str) -> Option<String>) -> Result<Transport> {
+    let profile = url
+        .query()
+        .and_then(|q| q.strip_prefix("env="))
+        .ok_or_else(|| BifrostError::Config("Encrypted proxy requires ?env=PROFILE".into()))?;
+    let read = profile_reader(url, profile, lookup)?;
+    let password = read("PASSWORD")?;
+    match url.scheme() {
+        "shadowsocks" => Ok(Transport::Shadowsocks {
+            method: read("METHOD")?,
+            password,
+        }),
+        "trojan" => Ok(Transport::Trojan {
+            pin: parse_pin(&read("PIN")?)?,
+            password,
+        }),
+        _ => Err(BifrostError::Config(
+            "Unknown encrypted proxy protocol".into(),
+        )),
+    }
+}
+
+pub(super) async fn open_tunnel(url: &Url, host: &str, port: u16) -> Result<ProxyStream> {
+    match transport(url, |key| std::env::var(key).ok())? {
+        Transport::Shadowsocks { method, password } => {
+            let stream = ss::client(dial(url).await?, &method, &password, host, port).await?;
+            Ok(Either::Right(Box::new(Either::Right(stream))))
+        }
+        Transport::Trojan { pin, password } => {
+            let mut stream = tls(url, Some(pin)).await?;
+            trojan::handshake(&mut stream, &password, host, port, false).await?;
+            Ok(tls_stream(stream))
+        }
+    }
+}
+
+pub(crate) async fn associate(rule: &str, host: &str, port: u16, flow: UdpFlow) -> Result<()> {
+    let url = super::handler::build_proxy_rule_url(rule)?;
+    match transport(&url, |key| std::env::var(key).ok())? {
+        Transport::Shadowsocks { method, password } => {
+            let (server, server_port) = endpoint(&url)?;
+            Ok(ss::associate(
+                &format!("{server}:{server_port}"),
+                &method,
+                &password,
+                host,
+                port,
+                flow,
+            )
+            .await?)
+        }
+        Transport::Trojan { pin, password } => {
+            let stream = tls(&url, Some(pin)).await?;
+            Ok(trojan::associate(stream, &password, host, port, flow).await?)
+        }
+    }
 }
 
 #[cfg(test)]

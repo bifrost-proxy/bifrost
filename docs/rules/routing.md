@@ -337,6 +337,55 @@ export BIFROST_PROXY_LOCAL_PASSWORD='<password>'
 
 ---
 
+## Native Shadowsocks and Trojan
+
+Bifrost can accept either protocol on a dedicated listener or use it as an upstream for HTTP, CONNECT and SOCKS5 traffic. SOCKS5 UDP ASSOCIATE carries datagrams. CONNECT preserves the destination TLS session.
+
+### Server
+
+Set one or both groups before starting Bifrost. Each listener has its own password, separate from `--proxy-user`. These examples accept only local clients. Keep the main management port on loopback.
+
+```sh
+export BIFROST_SS_LISTEN=127.0.0.1:8388
+export BIFROST_SS_METHOD=aes-256-gcm
+export BIFROST_SS_PASSWORD='<shared secret>'
+
+export BIFROST_TROJAN_LISTEN=127.0.0.1:8444
+export BIFROST_TROJAN_NAME=127.0.0.1
+export BIFROST_TROJAN_PASSWORD='<separate shared secret>'
+```
+
+Shadowsocks binds TCP and UDP on the same port. Both peers must use the same method and password. Bifrost supports one server key per listener. For 2022 methods the Bifrost client sends the target with the first application write, so choose a different method for protocols that wait for a server greeting.
+
+| Methods | Password |
+| --- | --- |
+| `aes-128-gcm`, `aes-256-gcm`, `chacha20-ietf-poly1305`, `xchacha20-ietf-poly1305` | Shared passphrase |
+| `2022-blake3-aes-128-gcm` | 16 random bytes encoded as Base64 |
+| `2022-blake3-aes-256-gcm`, `2022-blake3-chacha20-poly1305` | 32 random bytes encoded as Base64 |
+
+Trojan carries TCP and UDP over a TLS 1.3 connection. Set `BIFROST_TROJAN_NAME` to the hostname or IP clients use. The server keeps a separate CA under `trojan/` in its data directory and rotates the leaf certificate and private key every 24 hours. Give sing-box clients the public `trojan/ca.crt` through a trusted channel. Keep `ca.key` private.
+
+### Client
+
+```txt
+api.example shadowsocks://127.0.0.1:8388?env=SS
+media.example trojan://127.0.0.1:8444?env=TR
+```
+
+```sh
+export BIFROST_PROXY_SS_ENDPOINT=shadowsocks://127.0.0.1:8388
+export BIFROST_PROXY_SS_METHOD=aes-256-gcm
+export BIFROST_PROXY_SS_PASSWORD='<shared secret>'
+
+export BIFROST_PROXY_TR_ENDPOINT=trojan://127.0.0.1:8444
+export BIFROST_PROXY_TR_PASSWORD='<separate shared secret>'
+export BIFROST_PROXY_TR_PIN='ca-sha256=<64 hex digits>'
+```
+
+Both rules require `?env=PROFILE`. Use the exact endpoint from the rule without its query. Inline credentials are rejected. For a Bifrost Trojan server, run `openssl x509 -in trojan/ca.crt -outform DER | openssl dgst -sha256` from the server data directory. Set the client pin to `ca-sha256=` followed by the verified digest. This pin survives leaf rotation. A fixed `pin-sha256=` leaf digest requires a client update when the leaf changes.
+
+---
+
 ## pac
 
 `pac://` 执行 PAC (Proxy Auto-Config) 脚本的 `FindProxyForURL(url, host)`，根据脚本返回值为当前请求选择直连或上游代理。PAC 脚本只在显式命中的 Bifrost 规则中生效；Bifrost 自身的 Sync、upgrade、remote relay、AI provider 等外部链路不会因此读取系统代理或系统 PAC。

@@ -6,6 +6,12 @@ import {
 } from './protocol-docs';
 
 describe('rule protocol documentation', () => {
+  it.each(['shadowsocks', 'trojan'])('shows a named profile for %s', (protocol) => {
+    const result = getProtocolDoc(protocol);
+    expect(result?.doc.valueSyntax).toBe(`${protocol}://host:port?env=PROFILE`);
+    expect(result?.doc.examples[0]).toContain('?env=');
+  });
+
   it('shows TLS proxy syntax and CA pinning', () => {
     const result = getProtocolDoc('proxy-https');
     expect(result?.doc.valueSyntax).toContain('ca-sha256');

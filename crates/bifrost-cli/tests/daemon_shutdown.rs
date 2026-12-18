@@ -109,6 +109,174 @@ mod unix_tests {
         assert!(ready, "{logs}");
     }
 
+    #[test]
+    fn encrypted_rules_forward_http_connect_and_socks_datagrams() {
+        use std::io::{BufRead, BufReader, Read, Write};
+        use std::net::{TcpStream, UdpSocket};
+
+        // Exercise the real CLI listener lifecycle with the same instance in both roles.
+        // Each protocol also has independent sing-box tests under e2e-tests/interop.
+        for scheme in ["shadowsocks", "trojan"] {
+            let data = tempfile::tempdir().unwrap();
+            let upstream = format!("127.0.0.1:{}", free_loopback_port());
+            let main = ("127.0.0.1", free_loopback_port());
+            let endpoint = format!("{scheme}://{upstream}");
+            let mut command = bifrost_command();
+            command
+                .env_remove("BIFROST_HTTPS_LISTEN")
+                .env_remove("BIFROST_SS_LISTEN")
+                .env_remove("BIFROST_TROJAN_LISTEN")
+                .env("BIFROST_DATA_DIR", data.path())
+                .env("BIFROST_PROXY_LOCAL_ENDPOINT", &endpoint)
+                .env("BIFROST_PROXY_LOCAL_PASSWORD", "test-only");
+            if scheme == "shadowsocks" {
+                command
+                    .env("BIFROST_SS_LISTEN", &upstream)
+                    .env("BIFROST_SS_METHOD", "aes-256-gcm")
+                    .env("BIFROST_SS_PASSWORD", "test-only")
+                    .env("BIFROST_PROXY_LOCAL_METHOD", "aes-256-gcm");
+            } else {
+                let dir = data.path().join("trojan");
+                std::fs::create_dir(&dir).unwrap();
+                let cert = dir.join("ca.crt");
+                let ca = bifrost_tls::generate_root_ca().unwrap();
+                bifrost_tls::save_root_ca(&cert, &dir.join("ca.key"), &ca).unwrap();
+                let pin = bifrost_tls::parse_cert_info(&cert)
+                    .unwrap()
+                    .fingerprint_sha256
+                    .replace(':', "");
+                command
+                    .env("BIFROST_TROJAN_LISTEN", &upstream)
+                    .env("BIFROST_TROJAN_NAME", main.0)
+                    .env("BIFROST_TROJAN_PASSWORD", "test-only")
+                    .env("BIFROST_PROXY_LOCAL_PIN", format!("ca-sha256={pin}"));
+            }
+            let mut child = command
+                .args([
+                    "start",
+                    "-H",
+                    main.0,
+                    "-p",
+                    &main.1.to_string(),
+                    "--no-system-proxy",
+                    "--no-intercept",
+                    "--skip-cert-check",
+                    "--access-mode",
+                    "local_only",
+                    "--rules",
+                    &format!("127.0.0.1 {endpoint}?env=LOCAL"),
+                ])
+                .stdout(std::process::Stdio::null())
+                .spawn()
+                .unwrap();
+            let run = std::panic::catch_unwind(|| {
+                let timeout = Some(Duration::from_secs(10));
+                let connect = || {
+                    let s = TcpStream::connect(main).unwrap();
+                    s.set_read_timeout(timeout).unwrap();
+                    s
+                };
+                for _ in 0..500 {
+                    if TcpStream::connect(main).is_ok() {
+                        break;
+                    }
+                    sleep(Duration::from_millis(50));
+                }
+                let origin = TcpListener::bind("127.0.0.1:0").unwrap();
+                origin.set_nonblocking(true).unwrap();
+                let addr = origin.local_addr().unwrap();
+                let accept = || {
+                    for _ in 0..500 {
+                        if let Ok((stream, _)) = origin.accept() {
+                            stream.set_nonblocking(false).unwrap();
+                            stream.set_read_timeout(timeout).unwrap();
+                            return stream;
+                        }
+                        sleep(Duration::from_millis(20));
+                    }
+                    panic!("{scheme} did not reach the origin");
+                };
+                let mut http = connect();
+                write!(http, "GET http://{addr}/file?q=1 HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n").unwrap();
+                let mut peer = BufReader::new(accept());
+                let mut line = String::new();
+                peer.read_line(&mut line).unwrap();
+                assert_eq!(line, "GET /file?q=1 HTTP/1.1\r\n");
+                peer.get_mut()
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                    )
+                    .unwrap();
+                drop(peer);
+                let mut answer = String::new();
+                http.read_to_string(&mut answer).unwrap();
+                assert!(answer.ends_with("ok"), "{answer}");
+
+                let mut tunnel = BufReader::new(connect());
+                write!(
+                    tunnel.get_mut(),
+                    "CONNECT {addr} HTTP/1.1\r\nHost: {addr}\r\n\r\n"
+                )
+                .unwrap();
+                let mut status = String::new();
+                tunnel.read_line(&mut status).unwrap();
+                assert!(status.contains("200"), "{status}");
+                tunnel.get_mut().write_all(b"test").unwrap();
+                let mut bytes = [0; 4];
+                accept().read_exact(&mut bytes).unwrap();
+                assert_eq!(&bytes, b"test");
+
+                let mut socks = connect();
+                socks.write_all(&[5, 1, 0]).unwrap();
+                let mut hello = [0; 2];
+                socks.read_exact(&mut hello).unwrap();
+                assert_eq!(hello, [5, 0]);
+                socks.write_all(&[5, 3, 0, 1, 0, 0, 0, 0, 0, 0]).unwrap();
+                let mut reply = [0; 10];
+                socks.read_exact(&mut reply).unwrap();
+                assert_eq!(reply[..4], [5, 0, 0, 1]);
+                let relay = (main.0, u16::from_be_bytes([reply[8], reply[9]]));
+                let client = UdpSocket::bind("127.0.0.1:0").unwrap();
+                let udp = UdpSocket::bind("127.0.0.1:0").unwrap();
+                udp.set_read_timeout(timeout).unwrap();
+                client.set_read_timeout(timeout).unwrap();
+                let mut packet = vec![0, 0, 0, 1, 127, 0, 0, 1];
+                packet.extend(udp.local_addr().unwrap().port().to_be_bytes());
+                let mut previous = None;
+                for seq in 1..=2 {
+                    packet.truncate(10);
+                    packet.push(seq);
+                    client.send_to(&packet, relay).unwrap();
+                    let mut buf = [0; 64];
+                    let (n, src) = udp.recv_from(&mut buf).unwrap();
+                    assert_eq!(buf[..n], [seq]);
+                    if let Some(prev) = previous {
+                        assert_eq!(src, prev);
+                    }
+                    previous = Some(src);
+                    udp.send_to(&buf[..n], src).unwrap();
+                    let n = client.recv(&mut buf).unwrap();
+                    assert_eq!(&buf[..n], packet.as_slice());
+                }
+            });
+            let _ = bifrost_command()
+                .env("BIFROST_DATA_DIR", data.path())
+                .arg("stop")
+                .output();
+            for _ in 0..100 {
+                if child.try_wait().unwrap().is_some() {
+                    break;
+                }
+                sleep(Duration::from_millis(50));
+            }
+            let _ = child.kill();
+            let _ = child.wait();
+            if let Err(error) = run {
+                std::panic::resume_unwind(error)
+            }
+        }
+    }
+
     fn start_daemon(data_dir: &Path, log_dir: &Path) -> u16 {
         for _ in 0..10 {
             let port = free_loopback_port();

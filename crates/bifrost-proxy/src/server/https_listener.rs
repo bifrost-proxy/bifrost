@@ -1,4 +1,5 @@
 use super::*;
+use crate::proxy::encrypted::{ss, trojan};
 use bifrost_tls::{
     generate_root_ca, load_root_ca, save_root_ca, CertificateAuthority, DynamicCertGenerator,
 };
@@ -33,7 +34,7 @@ impl Identity {
         match self.rotate() {
             Ok(()) => ROTATE_AFTER,
             Err(err) => {
-                error!("HTTPS proxy certificate rotation failed: {err}");
+                error!("Proxy certificate rotation failed: {err}");
                 Duration::from_secs(300)
             }
         }
@@ -52,7 +53,7 @@ impl ResolvesServerCert for Identity {
     }
 }
 
-/// A dedicated HTTPS socket shares the main proxy's rules and authentication.
+/// TLS listener with a private CA and an automatically renewed server identity.
 pub struct HttpsListener {
     listener: TcpListener,
     identity: Arc<Identity>,
@@ -93,6 +94,14 @@ impl HttpsListener {
     }
 
     pub async fn serve(self, server: &ProxyServer) -> Result<()> {
+        self.run(|listener, acceptor| server.serve_transport(listener, Some(acceptor)))
+            .await
+    }
+
+    async fn run<F: std::future::Future<Output = Result<()>>>(
+        self,
+        serve: impl FnOnce(TcpListener, TlsAcceptor) -> F,
+    ) -> Result<()> {
         let Self {
             listener,
             identity,
@@ -106,8 +115,97 @@ impl HttpsListener {
             }
         };
         tokio::select! {
-            result = server.serve_transport(listener, Some(acceptor)) => result,
+            result = serve(listener, acceptor) => result,
             result = renew => result,
+        }
+    }
+}
+
+/// Bind all opt-in sockets before the main listener reports readiness.
+#[derive(Default)]
+pub struct ExtraListeners {
+    https: Option<HttpsListener>,
+    shadowsocks: Option<ss::Listener>,
+    trojan: Option<(HttpsListener, String)>,
+}
+
+impl ExtraListeners {
+    pub fn configured() -> bool {
+        [
+            "BIFROST_HTTPS_LISTEN",
+            "BIFROST_SS_LISTEN",
+            "BIFROST_TROJAN_LISTEN",
+        ]
+        .iter()
+        .any(|key| std::env::var_os(key).is_some())
+    }
+
+    pub async fn bind(dir: &Path) -> Result<Option<Self>> {
+        if !Self::configured() {
+            return Ok(None);
+        }
+        Self::load(dir, |name| {
+            std::env::var_os(name).map(|s| s.into_string().unwrap_or_default())
+        })
+        .await
+        .map(Some)
+    }
+
+    async fn load(dir: &Path, read: impl Fn(&str) -> Option<String>) -> Result<Self> {
+        let address = |key: &str| -> Result<Option<SocketAddr>> {
+            read(key)
+                .map(|value| {
+                    value
+                        .parse()
+                        .map_err(|_| BifrostError::Config(format!("Invalid {key}")))
+                })
+                .transpose()
+        };
+        let required = |key: &str| {
+            read(key)
+                .filter(|v| !v.trim().is_empty())
+                .ok_or_else(|| BifrostError::Config(format!("Missing {key}")))
+        };
+        let mut listeners = Self::default();
+        if let Some(addr) = address("BIFROST_HTTPS_LISTEN")? {
+            let name = required("BIFROST_HTTPS_NAME")?;
+            listeners.https =
+                Some(HttpsListener::bind(addr, name, &dir.join("https-proxy")).await?);
+        }
+        if let Some(addr) = address("BIFROST_SS_LISTEN")? {
+            let method = required("BIFROST_SS_METHOD")?;
+            let password = required("BIFROST_SS_PASSWORD")?;
+            listeners.shadowsocks = Some(ss::bind(addr, &method, &password).await?);
+        }
+        if let Some(addr) = address("BIFROST_TROJAN_LISTEN")? {
+            let name = required("BIFROST_TROJAN_NAME")?;
+            let password = required("BIFROST_TROJAN_PASSWORD")?;
+            let tls = HttpsListener::bind(addr, name, &dir.join("trojan")).await?;
+            listeners.trojan = Some((tls, password));
+        }
+        Ok(listeners)
+    }
+
+    pub async fn serve(self, server: &ProxyServer) -> Result<()> {
+        let mut tasks = futures_util::stream::FuturesUnordered::new();
+        use futures_util::{FutureExt, StreamExt};
+        if let Some(https) = self.https {
+            tasks.push(https.serve(server).boxed());
+        }
+        if let Some(ss) = self.shadowsocks {
+            tasks.push(async move { Ok(ss.serve().await?) }.boxed());
+        }
+        if let Some((tls, password)) = self.trojan {
+            tasks.push(
+                tls.run(|listener, acceptor| async move {
+                    Ok(trojan::serve(listener, acceptor, password).await?)
+                })
+                .boxed(),
+            );
+        }
+        match tasks.next().await {
+            Some(result) => result,
+            None => std::future::pending().await,
         }
     }
 }
@@ -121,6 +219,49 @@ mod tests {
     use crate::proxy::http::connect_via_upstream_http_proxy_tunnel as tunnel;
     use sha2::{Digest, Sha256};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[tokio::test]
+    async fn extra_listeners_validate_each_config_before_serving() {
+        let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let values = [
+            ("BIFROST_HTTPS_LISTEN", "127.0.0.1:0"),
+            ("BIFROST_HTTPS_NAME", "localhost"),
+            ("BIFROST_SS_LISTEN", "127.0.0.1:0"),
+            ("BIFROST_SS_METHOD", "aes-256-gcm"),
+            ("BIFROST_SS_PASSWORD", "ss-test"),
+            ("BIFROST_TROJAN_LISTEN", "127.0.0.1:0"),
+            ("BIFROST_TROJAN_NAME", "localhost"),
+            ("BIFROST_TROJAN_PASSWORD", "trojan-test"),
+        ];
+        std::fs::create_dir(&dir).unwrap();
+        for (bad_key, _) in values {
+            let result = ExtraListeners::load(&dir, |name| {
+                values
+                    .iter()
+                    .find(|(k, _)| *k == name)
+                    .map(|(_, v)| if name == bad_key { " " } else { v }.to_string())
+            })
+            .await;
+            let error = result.err().expect("invalid listener configuration");
+            assert!(error.to_string().contains(bad_key));
+        }
+        let listeners = ExtraListeners::load(&dir, |name| {
+            values
+                .iter()
+                .find(|(k, _)| *k == name)
+                .map(|(_, v)| v.to_string())
+        })
+        .await
+        .unwrap();
+        assert!(listeners.shadowsocks.is_some());
+        assert!(listeners.https.is_some());
+        assert!(listeners.trojan.is_some());
+        assert_ne!(
+            std::fs::read(dir.join("https-proxy/ca.crt")).unwrap(),
+            std::fs::read(dir.join("trojan/ca.crt")).unwrap()
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn failed_rotation_keeps_identity_and_retries_in_five_minutes() {

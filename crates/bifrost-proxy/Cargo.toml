@@ -30,6 +30,9 @@ tracing.workspace = true
 futures-util = { version = "0.3", features = ["io"] }
 pin-project-lite = "0.2"
 sha1 = "0.10"
+sha2 = "0.10"
+subtle = "2.6"
+shadowsocks = { version = "1.25", default-features = false, features = ["aead-cipher", "aead-cipher-extra", "aead-cipher-2022", "security-replay-attack-detect"] }
 base64 = "0.22"
 h2 = "0.4"
 flate2 = "1"
@@ -71,7 +74,6 @@ windows = { version = "0.58", features = [
 ] }
 
 [dev-dependencies]
-sha2 = "0.10"
 bifrost-admin = { path = "../bifrost-admin", features = ["test-support"] }
 parking_lot = "0.12"
 tokio = { version = "1", features = ["test-util"] }

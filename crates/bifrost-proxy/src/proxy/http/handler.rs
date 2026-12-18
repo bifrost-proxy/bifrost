@@ -425,11 +425,12 @@ pub(crate) fn headers_to_pairs(headers: &hyper::HeaderMap) -> Vec<(String, Strin
 }
 
 pub(crate) fn build_proxy_rule_url(proxy_rule: &str) -> Result<Url> {
-    let normalized = if proxy_rule.starts_with("http://") || proxy_rule.starts_with("https://") {
-        proxy_rule.to_string()
-    } else {
-        format!("http://{}", proxy_rule)
-    };
+    let normalized =
+        if proxy_rule.starts_with("http://") || proxy_transport::passthrough(proxy_rule) {
+            proxy_rule.to_string()
+        } else {
+            format!("http://{}", proxy_rule)
+        };
 
     Url::parse(&normalized).map_err(|e| BifrostError::Parse(format!("Invalid proxy rule: {e}")))
 }
@@ -492,6 +493,9 @@ pub(crate) async fn connect_via_upstream_http_proxy_tunnel(
     target_port: u16,
 ) -> Result<proxy_transport::ProxyStream> {
     let proxy_url = build_proxy_rule_url(proxy_rule)?;
+    if proxy_transport::is_tunnel(proxy_rule) {
+        return proxy_transport::open_tunnel(&proxy_url, target_host, target_port).await;
+    }
     let (mut stream, auth) = proxy_transport::connect(&proxy_url).await?;
     let proxy_host = proxy_url.host_str().unwrap_or_default();
     let proxy_port = proxy_url.port_or_known_default().unwrap_or(80);
@@ -616,7 +620,19 @@ async fn send_request_via_upstream_proxy(
         );
     }
 
-    let (stream, auth) = proxy_transport::connect(&proxy_url).await?;
+    let (stream, auth) = if proxy_transport::is_tunnel(proxy_rule) {
+        let (host, port) = extract_uri_host_port(&parts.uri, false)?;
+        let stream = proxy_transport::open_tunnel(&proxy_url, &host, port).await?;
+        // The peer delivers bytes directly to the origin, which expects origin-form.
+        parts.uri = Uri::builder()
+            .path_and_query(parts.uri.path_and_query().map_or("/", |v| v.as_str()))
+            .build()
+            .map_err(|_| BifrostError::Parse("Invalid origin URI".into()))?;
+        parts.headers.remove(hyper::header::PROXY_AUTHORIZATION);
+        (stream, None)
+    } else {
+        proxy_transport::connect(&proxy_url).await?
+    };
     if let Some(auth_value) = auth {
         parts.headers.insert(
             "proxy-authorization",
