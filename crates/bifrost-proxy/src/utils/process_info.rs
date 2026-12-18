@@ -1291,6 +1291,49 @@ static APP_POLICY_PROCESS_RESOLUTION_DELAY_MS: std::sync::LazyLock<u64> =
             .unwrap_or(50)
     });
 
+#[cfg(target_os = "linux")]
+#[derive(Default)]
+struct LinuxObservedSocketOwners {
+    unique: HashMap<ConnKey, u32>,
+    unresolved: std::collections::HashSet<ConnKey>,
+}
+
+#[cfg(target_os = "linux")]
+impl LinuxObservedSocketOwners {
+    fn record_row(&mut self, key: ConnKey, pids: &[u32]) {
+        // The socket table reports visible FD holders, not an authenticated origin.
+        let candidate = pids
+            .first()
+            .copied()
+            .filter(|&pid| pid != 0 && pids.iter().all(|&other| other == pid));
+        self.record(key, candidate);
+        self.record(ConnKey::from_peer_addr(&key.client_addr), candidate);
+    }
+
+    fn record(&mut self, key: ConnKey, candidate: Option<u32>) {
+        if self.unresolved.contains(&key) {
+            return;
+        }
+        if let Some(pid) = candidate {
+            match self.unique.entry(key) {
+                std::collections::hash_map::Entry::Vacant(entry) => {
+                    entry.insert(pid);
+                    return;
+                }
+                std::collections::hash_map::Entry::Occupied(entry) if *entry.get() == pid => {
+                    return;
+                }
+                std::collections::hash_map::Entry::Occupied(entry) => {
+                    entry.remove();
+                }
+            }
+        } else {
+            self.unique.remove(&key);
+        }
+        self.unresolved.insert(key);
+    }
+}
+
 #[cfg(not(target_os = "macos"))]
 fn lookup_socket_pid_map() -> SocketPidMapScan {
     use netstat2::{
@@ -1306,6 +1349,9 @@ fn lookup_socket_pid_map() -> SocketPidMapScan {
     };
 
     let scanned_fds = sockets.len();
+    #[cfg(target_os = "linux")]
+    let mut linux_owners = LinuxObservedSocketOwners::default();
+    #[cfg(not(target_os = "linux"))]
     let mut connections_to_pids = HashMap::new();
     let mut scanned_pids = std::collections::HashSet::new();
     for socket in sockets {
@@ -1320,6 +1366,16 @@ fn lookup_socket_pid_map() -> SocketPidMapScan {
                     | TcpState::CloseWait
                     | TcpState::LastAck
             ) {
+                #[cfg(target_os = "linux")]
+                {
+                    let key = ConnKey {
+                        client_addr: SocketAddr::new(tcp.local_addr, tcp.local_port),
+                        proxy_addr: Some(SocketAddr::new(tcp.remote_addr, tcp.remote_port)),
+                    };
+                    scanned_pids.extend(socket.associated_pids.iter().copied());
+                    linux_owners.record_row(key, &socket.associated_pids);
+                }
+                #[cfg(not(target_os = "linux"))]
                 if let Some(&pid) = socket.associated_pids.first() {
                     scanned_pids.insert(pid);
                     let key = ConnKey {
@@ -1334,6 +1390,9 @@ fn lookup_socket_pid_map() -> SocketPidMapScan {
             }
         }
     }
+
+    #[cfg(target_os = "linux")]
+    let connections_to_pids = linux_owners.unique;
 
     debug!(
         socket_count = connections_to_pids.len(),
