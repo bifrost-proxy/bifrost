@@ -7,7 +7,7 @@ Verify both Bifrost roles against an independent sing-box process using loopback
 Build the current Bifrost CLI and install Python 3, OpenSSL and the official sing-box CLI. From the repository root, set `BIFROST_BIN` and `SING_BOX_BIN` to their executable paths. Use normal Python mode with assertions enabled. Run this command once and inspect its output for all three cases.
 
 ```sh
-python3 e2e-tests/interop/sing_box_encrypted.py --matrix
+python3 e2e-tests/tests/test_sing_box_encrypted.py --matrix
 ```
 
 ## TC-EPI-01 — Bifrost as the server

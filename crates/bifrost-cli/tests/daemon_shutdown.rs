@@ -115,7 +115,7 @@ mod unix_tests {
         use std::net::{TcpStream, UdpSocket};
 
         // Exercise the real CLI listener lifecycle with the same instance in both roles.
-        // Each protocol also has independent sing-box tests under e2e-tests/interop.
+        // Each protocol also has independent sing-box tests in test_sing_box_encrypted.py.
         for scheme in ["shadowsocks", "trojan"] {
             let data = tempfile::tempdir().unwrap();
             let upstream = format!("127.0.0.1:{}", free_loopback_port());
