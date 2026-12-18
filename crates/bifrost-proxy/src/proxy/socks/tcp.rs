@@ -2310,7 +2310,9 @@ pub fn build_reply(reply: SocksReply, addr: Option<&SocksAddress>, port: u16) ->
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::proxy::http::{build_proxy_rule_url, build_upstream_proxy_connect_request};
+    use crate::proxy::http::{
+        build_proxy_rule_url, build_upstream_proxy_auth_value, build_upstream_proxy_connect_request,
+    };
 
     #[test]
     fn test_auth_method_from_u8() {
@@ -2608,7 +2610,11 @@ mod tests {
     #[test]
     fn socks_upstream_proxy_connect_request_includes_target_and_auth() {
         let proxy_url = build_proxy_rule_url("user:pass@127.0.0.1:8080").unwrap();
-        let request = build_upstream_proxy_connect_request(&proxy_url, "example.com", 443);
+        let request = build_upstream_proxy_connect_request(
+            build_upstream_proxy_auth_value(&proxy_url),
+            "example.com",
+            443,
+        );
         let request = String::from_utf8(request).unwrap();
 
         assert!(request.starts_with("CONNECT example.com:443 HTTP/1.1\r\n"));

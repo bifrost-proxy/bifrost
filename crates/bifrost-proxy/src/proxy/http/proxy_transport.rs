@@ -44,7 +44,60 @@ fn pin(url: &Url) -> Result<Option<ProxyPin>> {
     }))
 }
 
-pub(super) async fn connect(url: &Url) -> Result<ProxyStream> {
+fn settings(
+    url: &Url,
+    lookup: impl Fn(&str) -> Option<String>,
+) -> Result<(Option<String>, Option<ProxyPin>)> {
+    let Some(profile) = url.query().and_then(|q| q.strip_prefix("env=")) else {
+        return Ok((
+            super::handler::build_upstream_proxy_auth_value(url),
+            pin(url)?,
+        ));
+    };
+    if profile.is_empty()
+        || !profile
+            .bytes()
+            .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == b'_')
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.fragment().is_some()
+        || url.path() != "/"
+    {
+        return Err(BifrostError::Config(
+            "Invalid proxy environment profile".into(),
+        ));
+    }
+    let read = |field: &str| {
+        let key = format!("BIFROST_PROXY_{profile}_{field}");
+        lookup(&key)
+            .filter(|v| !v.trim().is_empty())
+            .ok_or_else(|| BifrostError::Config(format!("Missing or empty {key}")))
+    };
+    // A shared rule must not redirect credentials to a different host or downgrade TLS.
+    let endpoint = read("ENDPOINT")?;
+    let mut expected = url.clone();
+    expected.set_query(None);
+    if Url::parse(&endpoint).ok().as_ref() != Some(&expected) {
+        return Err(BifrostError::Config(
+            "Proxy environment endpoint mismatch".into(),
+        ));
+    }
+    let user = read("USERNAME")?;
+    let password = read("PASSWORD")?;
+    if user.contains(':') || user.contains(['\r', '\n']) || password.contains(['\r', '\n']) {
+        return Err(BifrostError::Config("Invalid proxy credentials".into()));
+    }
+    let digest = if url.scheme() == "https" {
+        let mut pinned = url.clone();
+        pinned.set_query(Some(&read("PIN")?));
+        pin(&pinned)?
+    } else {
+        None
+    };
+    Ok((Some(super::handler::basic_auth(&user, &password)), digest))
+}
+
+pub(super) async fn connect(url: &Url) -> Result<(ProxyStream, Option<String>)> {
     let host = url
         .host_str()
         .ok_or_else(|| BifrostError::Parse("Missing proxy host".into()))?
@@ -52,7 +105,7 @@ pub(super) async fn connect(url: &Url) -> Result<ProxyStream> {
     let port = url
         .port_or_known_default()
         .ok_or_else(|| BifrostError::Parse("Missing proxy port".into()))?;
-    let digest = pin(url)?;
+    let (auth, digest) = settings(url, |key| std::env::var(key).ok())?;
     let tcp = connect_tcp((host, port)).await.map_err(|e| {
         BifrostError::Network(format!(
             "Failed to connect to upstream proxy {}: {}",
@@ -61,7 +114,7 @@ pub(super) async fn connect(url: &Url) -> Result<ProxyStream> {
         ))
     })?;
     if url.scheme() == "http" {
-        return Ok(Either::Left(tcp));
+        return Ok((Either::Left(tcp), auth));
     }
     crate::ensure_crypto_provider();
     let config = match digest {
@@ -77,7 +130,7 @@ pub(super) async fn connect(url: &Url) -> Result<ProxyStream> {
     .await
     .map_err(|_| BifrostError::Tls("Proxy TLS handshake timed out".into()))?
     .map_err(|e| BifrostError::Tls(format!("Proxy TLS handshake failed: {e}")))?;
-    Ok(Either::Right(Box::new(tls)))
+    Ok((Either::Right(Box::new(tls)), auth))
 }
 
 #[cfg(test)]
@@ -91,6 +144,59 @@ mod tests {
         net::TcpListener,
     };
     use tokio_rustls::TlsAcceptor;
+
+    #[test]
+    fn environment_profiles_bind_auth_to_the_configured_origin() {
+        let resolve =
+            |rule: &str, endpoint: &str, user: &str, password: &str, fingerprint: &str| {
+                settings(&Url::parse(rule).unwrap(), |key| {
+                    Some(
+                        match key {
+                            "BIFROST_PROXY_SG_ENDPOINT" => endpoint,
+                            "BIFROST_PROXY_SG_USERNAME" => user,
+                            "BIFROST_PROXY_SG_PASSWORD" => password,
+                            "BIFROST_PROXY_SG_PIN" => fingerprint,
+                            _ => return None,
+                        }
+                        .to_owned(),
+                    )
+                })
+            };
+        let secure = "https://proxy.test:443?env=SG";
+        let plain = "http://proxy.test:8080?env=SG";
+        let endpoint = "https://proxy.test";
+        let ca = format!("ca-sha256={}", "ab".repeat(32));
+        let leaf = format!("pin-sha256={}", "cd".repeat(32));
+        let (auth, pin) = resolve(secure, endpoint, "user", "p@ss:/#", &ca).unwrap();
+        assert_eq!(auth.as_deref(), Some("Basic dXNlcjpwQHNzOi8j"));
+        assert!(matches!(pin,Some(ProxyPin::Ca(bytes)) if bytes == [0xab;32]));
+        assert!(matches!(
+            resolve(secure, endpoint, "u", "p", &leaf).unwrap().1,
+            Some(ProxyPin::Leaf(_))
+        ));
+        let (auth, pin) = resolve(plain, "http://proxy.test:8080", "user", "pass", "").unwrap();
+        assert_eq!(auth.as_deref(), Some("Basic dXNlcjpwYXNz"));
+        assert!(pin.is_none());
+        for rule in [
+            plain,
+            "https://other.test?env=SG",
+            "https://proxy.test?env=",
+            "https://proxy.test?env=SG&x=1",
+            "https://proxy.test?env=UNKNOWN",
+            "https://u:p@proxy.test?env=SG",
+        ] {
+            assert!(resolve(rule, endpoint, "u", "p", &ca).is_err());
+        }
+        for (u, p, f) in [
+            ("", "p", &ca[..]),
+            ("u", "", ""),
+            ("u:v", "p", ""),
+            ("u", "p", ""),
+            ("u", "p", "invalid"),
+        ] {
+            assert!(resolve(secure, endpoint, u, p, f).is_err());
+        }
+    }
 
     #[tokio::test]
     async fn only_a_trusted_proxy_receives_connect_and_credentials() {

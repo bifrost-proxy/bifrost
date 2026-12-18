@@ -1145,6 +1145,25 @@ mod tests {
     use super::*;
 
     #[test]
+    fn proxy_profiles_are_resolved_only_at_connection_time() {
+        for (protocol, prefix) in [("proxy", ""), ("proxy-https", "https://")] {
+            let rule = format!("example.test {protocol}://proxy.test:8080?env=SG");
+            let rules = bifrost_core::RuleParser::new().parse_rules(&rule).unwrap();
+            let result = resolve_rules_impl(
+                &CoreRulesResolver::new(rules),
+                "https://example.test/",
+                "GET",
+                &HashMap::new(),
+                &HashMap::new(),
+            );
+            assert_eq!(
+                result.proxy.unwrap(),
+                format!("{prefix}proxy.test:8080?env=SG")
+            );
+        }
+    }
+
+    #[test]
     fn proxy_credentials_only_reach_transport() {
         let rules = bifrost_core::RuleParser::new()
             .parse_rules("example.test tlsPassthrough:// proxy-https://user:secret@proxy.test:443")

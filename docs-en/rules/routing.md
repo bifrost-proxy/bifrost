@@ -55,6 +55,30 @@ example.com proxy-https://user:pass@proxy.example:443
 
 The client authenticates the proxy over TLS before sending credentials. The site's TLS session stays inside the CONNECT tunnel. HTTPS defaults to port 443 and public roots. For a self-signed proxy, append `?pin-sha256=<64 hex digits>` using the SHA-256 digest of the DER leaf certificate obtained through a trusted channel. Pinning still checks the name, validity period and handshake signature. Update the pin on certificate rotation. Rules contain plaintext credentials. Keep them out of shared or synced files.
 
+### Proxy environment profiles
+
+```txt
+example.com proxy-https://proxy.example:443?env=SG
+internal.example proxy://127.0.0.1:8080?env=LOCAL
+```
+
+```sh
+export BIFROST_PROXY_SG_ENDPOINT=https://proxy.example:443
+export BIFROST_PROXY_SG_USERNAME='demo'
+export BIFROST_PROXY_SG_PASSWORD='<password>'
+export BIFROST_PROXY_SG_PIN='ca-sha256=<64 hex digits>'
+
+export BIFROST_PROXY_LOCAL_ENDPOINT=http://127.0.0.1:8080
+export BIFROST_PROXY_LOCAL_USERNAME='demo'
+export BIFROST_PROXY_LOCAL_PASSWORD='<password>'
+```
+
+Set these variables before launching the client. Profile names accept uppercase ASCII letters, digits and underscores. Only the profile name appears in the rule. The client reads its environment when opening an upstream connection. Restart the client after changing its launch environment. Supply raw credentials without URL encoding. Usernames cannot contain a colon.
+
+`ENDPOINT` must match the scheme, host and port. HTTPS profiles require a `PIN` with either `ca-sha256=` for rotation or `pin-sha256=` for a fixed leaf. Missing or empty required values, mismatches and mixing inline credentials with `?env=` fail the connection. HTTP profiles ignore pins and send credentials without transport encryption. Use them only on trusted networks.
+
+### Native Bifrost listener
+
 For a native Bifrost pair, bind the main port to loopback and configure proxy accounts. Set `BIFROST_HTTPS_LISTEN` to the dedicated address (for example `127.0.0.1:8443`) and `BIFROST_HTTPS_NAME` to the DNS name or IP clients use. The additional TLS 1.3 listener requires proxy authentication. Restart to change the main port.
 
 On first start Bifrost creates a separate CA under `https-proxy/` in the data directory. Keep the private key on the server. Distribute the SHA-256 digest of the DER form of `ca.crt` through a trusted channel. Append `?ca-sha256=<64 hex digits>` to verify the certificate chain received in the handshake. This pin survives automatic daily leaf and key rotation. Leaves last 48 hours. Existing tunnels stay connected. Rotating the CA requires updating the pin.

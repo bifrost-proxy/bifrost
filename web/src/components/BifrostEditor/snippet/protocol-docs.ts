@@ -307,7 +307,7 @@ export const PROTOCOL_DOCS: Record<string, ProtocolDoc> = {
     valueType: 'proxy URL',
     valueDescription: 'Default port 443. Verify the proxy before sending credentials. CONNECT preserves the original TLS session.',
     valueSyntax: 'proxy-https://[user:password@]host[:port][?ca-sha256=<64 hex digits>]',
-    examples: ['proxy-https://proxy.example.com:443'],
+    examples: ['proxy-https://proxy.example.com:443', 'proxy-https://proxy.example.com:443?env=SG'],
     category: 'redirect',
   },
   proxy: {
@@ -318,6 +318,7 @@ export const PROTOCOL_DOCS: Record<string, ProtocolDoc> = {
     valueSyntax: 'proxy://[user:password@]host:port or proxy://socks5://[user:password@]host:port',
     examples: [
       'proxy://127.0.0.1:8888',
+      'proxy://127.0.0.1:8080?env=LOCAL',
       'proxy://user:password@127.0.0.1:8888',
       'proxy://socks5://127.0.0.1:1080',
       'proxy://socks5://user:password@127.0.0.1:1080',

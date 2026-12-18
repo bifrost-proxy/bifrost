@@ -31,17 +31,20 @@ mod unix_tests {
         let tmp = tempfile::tempdir().unwrap();
         let launch = |addr: &str, name: Option<&str>| {
             let data = tempfile::tempdir_in(tmp.path()).unwrap();
+            let main_port = free_loopback_port();
             let mut command = bifrost_command();
             command
                 .env("BIFROST_DATA_DIR", data.path())
                 .env("BIFROST_HTTPS_LISTEN", addr)
                 .env_remove("BIFROST_HTTPS_NAME")
                 .args([
+                    "--log-level",
+                    "debug",
                     "start",
                     "-H",
                     "127.0.0.1",
                     "-p",
-                    &free_loopback_port().to_string(),
+                    &main_port.to_string(),
                     "--no-system-proxy",
                     "--skip-cert-check",
                     "--no-intercept",
@@ -61,14 +64,21 @@ mod unix_tests {
                 if child.try_wait().unwrap().is_some() {
                     break;
                 }
-                if std::net::TcpStream::connect(addr).is_ok() {
+                if data.path().join("runtime.json").exists()
+                    && std::net::TcpStream::connect(addr).is_ok()
+                    && std::net::TcpStream::connect(("127.0.0.1", main_port)).is_ok()
+                {
                     ready = true;
                     break;
                 }
                 sleep(Duration::from_millis(50));
             }
             if ready {
-                let _ = kill(Pid::from_raw(child.id() as i32), Signal::SIGINT);
+                let _ = bifrost_command()
+                    .env("BIFROST_DATA_DIR", data.path())
+                    .arg("stop")
+                    .output()
+                    .unwrap();
                 for _ in 0..100 {
                     if child.try_wait().unwrap().is_some() {
                         break;

@@ -280,6 +280,28 @@ example.com proxy-https://user:pass@proxy.example:443
 
 省略 HTTPS 端口时使用 443。默认信任公共根证书。自签名代理可在地址末尾追加 `?pin-sha256=<64位十六进制指纹>`，从可信渠道取得代理叶证书 DER 内容的 SHA-256。指定指纹后仍校验主机名、有效期和握手签名。更换证书后需要同步更新指纹。规则文件中含明文密码，请勿分享或同步含有真实凭据的规则。
 
+### 从环境变量读取代理配置
+
+```txt
+example.com proxy-https://proxy.example:443?env=SG
+internal.example proxy://127.0.0.1:8080?env=LOCAL
+```
+
+```sh
+export BIFROST_PROXY_SG_ENDPOINT=https://proxy.example:443
+export BIFROST_PROXY_SG_USERNAME='demo'
+export BIFROST_PROXY_SG_PASSWORD='<password>'
+export BIFROST_PROXY_SG_PIN='ca-sha256=<64 hex digits>'
+
+export BIFROST_PROXY_LOCAL_ENDPOINT=http://127.0.0.1:8080
+export BIFROST_PROXY_LOCAL_USERNAME='demo'
+export BIFROST_PROXY_LOCAL_PASSWORD='<password>'
+```
+
+在启动 Bifrost 客户端前设置以下环境变量。规则只保存配置名，允许大写英文字母、数字和下划线。进程在建立上游连接时读取变量，更改启动环境后需重启客户端。用户名和密码直接填写原值，无需 URL 编码。用户名不能含冒号。
+
+`ENDPOINT` 必须与规则中的协议、主机和端口匹配。`proxy-https` 还要求设置 `PIN`，轮换证书使用 `ca-sha256=`，固定叶证书使用 `pin-sha256=`。不要混用行内凭据和 `?env=`。必填项缺失、为空或校验失败时连接失败。`proxy` 使用明文 HTTP，不读取指纹，凭据可被链路上的观察者读取，仅在可信网络使用。
+
 ### Bifrost 双端加密与证书轮换
 
 在服务端配置代理账号并将主监听地址限定为回环地址。启动前设置 `BIFROST_HTTPS_LISTEN`（如 `127.0.0.1:8443`）和 `BIFROST_HTTPS_NAME`（客户端使用的域名或 IP）。只有独立 HTTPS 端口使用 TLS 1.3。它要求代理密码认证，管理后台沿用独立的访问设置。启用后更换主端口需重启进程。

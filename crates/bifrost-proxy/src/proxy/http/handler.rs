@@ -447,15 +447,17 @@ pub(crate) fn build_upstream_proxy_auth_value(proxy_url: &Url) -> Option<String>
         return None;
     }
 
-    let credentials = format!(
-        "{}:{}",
+    Some(basic_auth(
         proxy_url.username(),
-        proxy_url.password().unwrap_or_default()
-    );
-    Some(format!(
-        "Basic {}",
-        base64::engine::general_purpose::STANDARD.encode(credentials)
+        proxy_url.password().unwrap_or_default(),
     ))
+}
+
+pub(super) fn basic_auth(user: &str, password: &str) -> String {
+    format!(
+        "Basic {}",
+        base64::engine::general_purpose::STANDARD.encode(format!("{user}:{password}"))
+    )
 }
 
 fn proxy_connect_authority(host: &str, port: u16) -> String {
@@ -468,14 +470,14 @@ fn proxy_connect_authority(host: &str, port: u16) -> String {
 }
 
 pub(crate) fn build_upstream_proxy_connect_request(
-    proxy_url: &Url,
+    auth: Option<String>,
     target_host: &str,
     target_port: u16,
 ) -> Vec<u8> {
     let authority = proxy_connect_authority(target_host, target_port);
     let mut request =
         format!("CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\nConnection: keep-alive\r\n");
-    if let Some(auth_value) = build_upstream_proxy_auth_value(proxy_url) {
+    if let Some(auth_value) = auth {
         request.push_str("Proxy-Authorization: ");
         request.push_str(&auth_value);
         request.push_str("\r\n");
@@ -490,10 +492,10 @@ pub(crate) async fn connect_via_upstream_http_proxy_tunnel(
     target_port: u16,
 ) -> Result<proxy_transport::ProxyStream> {
     let proxy_url = build_proxy_rule_url(proxy_rule)?;
-    let mut stream = proxy_transport::connect(&proxy_url).await?;
+    let (mut stream, auth) = proxy_transport::connect(&proxy_url).await?;
     let proxy_host = proxy_url.host_str().unwrap_or_default();
     let proxy_port = proxy_url.port_or_known_default().unwrap_or(80);
-    let request = build_upstream_proxy_connect_request(&proxy_url, target_host, target_port);
+    let request = build_upstream_proxy_connect_request(auth, target_host, target_port);
     stream.write_all(&request).await?;
 
     let mut response = Vec::with_capacity(512);
@@ -614,7 +616,8 @@ async fn send_request_via_upstream_proxy(
         );
     }
 
-    if let Some(auth_value) = build_upstream_proxy_auth_value(&proxy_url) {
+    let (stream, auth) = proxy_transport::connect(&proxy_url).await?;
+    if let Some(auth_value) = auth {
         parts.headers.insert(
             "proxy-authorization",
             HeaderValue::from_str(&auth_value).map_err(|e| {
@@ -623,7 +626,6 @@ async fn send_request_via_upstream_proxy(
         );
     }
 
-    let stream = proxy_transport::connect(&proxy_url).await?;
     let io = TokioIo::new(stream);
     let (mut sender, conn) = http1::handshake(io)
         .await
@@ -6729,13 +6731,21 @@ mod coverage_boost {
     #[test]
     fn build_upstream_proxy_connect_request_includes_optional_auth() {
         let url = Url::parse("http://proxy.example:8080").unwrap();
-        let req = build_upstream_proxy_connect_request(&url, "example.com", 443);
+        let req = build_upstream_proxy_connect_request(
+            build_upstream_proxy_auth_value(&url),
+            "example.com",
+            443,
+        );
         let text = String::from_utf8(req).unwrap();
         assert!(text.starts_with("CONNECT example.com:443 HTTP/1.1\r\n"));
         assert!(!text.contains("Proxy-Authorization"));
 
         let url_auth = Url::parse("http://user:pass@proxy.example:8080").unwrap();
-        let req_auth = build_upstream_proxy_connect_request(&url_auth, "example.com", 443);
+        let req_auth = build_upstream_proxy_connect_request(
+            build_upstream_proxy_auth_value(&url_auth),
+            "example.com",
+            443,
+        );
         let text_auth = String::from_utf8(req_auth).unwrap();
         assert!(text_auth.contains("Proxy-Authorization: Basic"));
     }
@@ -7716,7 +7726,11 @@ mod coverage_boost_v2 {
     #[test]
     fn build_upstream_proxy_connect_request_formats_ipv6_authority_and_auth() {
         let proxy_url = build_proxy_rule_url("http://user:pass@[2001:db8::1]:8080").unwrap();
-        let req = build_upstream_proxy_connect_request(&proxy_url, "[2001:db8::1]", 443);
+        let req = build_upstream_proxy_connect_request(
+            build_upstream_proxy_auth_value(&proxy_url),
+            "[2001:db8::1]",
+            443,
+        );
         let text = String::from_utf8(req).unwrap();
         assert!(text.starts_with("CONNECT [2001:db8::1]:443 HTTP/1.1\r\n"));
         assert!(text.contains("\r\nHost: [2001:db8::1]:443\r\n"));
