@@ -199,6 +199,17 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn refused_connection_reports_endpoint_without_credentials() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        drop(listener);
+        let url = Url::parse(&format!("https://user:private-password@{addr}")).unwrap();
+        let error = connect(&url).await.unwrap_err().to_string();
+        assert!(error.contains(&addr.to_string()), "{error}");
+        assert!(!error.contains("private-password"));
+    }
+
+    #[tokio::test]
     async fn only_a_trusted_proxy_receives_connect_and_credentials() {
         crate::ensure_crypto_provider();
         let generator = DynamicCertGenerator::new(generate_root_ca().unwrap().into());
