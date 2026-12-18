@@ -1220,12 +1220,15 @@ fn validate_proxy_url(
     start_col: usize,
     end_col: usize,
 ) -> Option<ParseError> {
-    check_host_port_remainder(value).map(|message| {
+    let authority = value
+        .split_once('?')
+        .map_or(value, |(authority, _)| authority);
+    check_host_port_remainder(authority).map(|message| {
         ParseError::with_range(
             line_num,
             start_col,
             end_col,
-            format!("Invalid proxy target: '{}'. {}", value, message),
+            format!("Invalid proxy target. {message}"),
         )
         .with_severity(ParseErrorSeverity::Error)
         .with_code("E019")
@@ -2385,7 +2388,9 @@ fn extract_pattern_and_protocols(parts: &[String]) -> Result<ParsedPatternResult
                 raw_value.to_string()
             };
 
-            if let Some(protocol) = Protocol::parse(proto_name) {
+            if proto_name == "proxy-https" && !value.is_empty() {
+                protocol_values.push((Protocol::Proxy, format!("https://{value}")));
+            } else if let Some(protocol) = Protocol::parse(proto_name) {
                 if (protocol == Protocol::Http
                     || protocol == Protocol::Https
                     || protocol == Protocol::Ws
@@ -4965,6 +4970,16 @@ x-custom: value
 
     #[test]
     fn test_validate_proxy_url() {
+        let rule = format!(
+            "p.test proxy-https://user:pass@proxy.example:443?ca-sha256={}",
+            "aa".repeat(32)
+        );
+        assert!(validate_rules(&rule).is_empty());
+        let parsed = parse_line(&rule).unwrap();
+        assert_eq!(parsed[0].protocol, Protocol::Proxy);
+        assert!(parsed[0]
+            .value
+            .starts_with("https://user:pass@proxy.example:443?ca-sha256="));
         assert!(validate_rules("p.test proxy://127.0.0.1:8006").is_empty());
         assert!(validate_rules("p.test proxy://user:pass@127.0.0.1:8888").is_empty());
         assert!(validate_rules("p.test http-proxy://127.0.0.1:8080").is_empty());

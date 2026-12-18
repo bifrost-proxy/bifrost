@@ -371,6 +371,7 @@ impl TemporaryPortManager for CliTemporaryPortManager {
         ));
         let config = self.build_config(port, host.clone());
         let task = spawn_managed_proxy_task(
+            None,
             config,
             resolver.clone(),
             self.tls_config.clone(),

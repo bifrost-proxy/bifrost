@@ -154,6 +154,7 @@ pub fn protocol_aliases() -> HashMap<&'static str, &'static str> {
     map.insert("pathReplace", "urlReplace");
     map.insert("download", "attachment");
     map.insert("http-proxy", "proxy");
+    map.insert("proxy-https", "proxy");
     map.insert("h3", "http3");
     map.insert("status", "statusCode");
     map.insert("hosts", "host");

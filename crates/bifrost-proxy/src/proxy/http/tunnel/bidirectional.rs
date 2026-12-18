@@ -5,7 +5,7 @@ use bifrost_core::{BifrostError, Result};
 use hyper::upgrade::Upgraded;
 use hyper_util::rt::TokioIo;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use tokio::net::TcpStream;
+
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 use tracing::debug;
@@ -132,7 +132,7 @@ fn tunnel_result_from_error(
 
 pub async fn tunnel_bidirectional_with_cancel(
     upgraded: Upgraded,
-    target: TcpStream,
+    target: impl AsyncRead + AsyncWrite + Unpin + Send + 'static,
     verbose_logging: bool,
     req_id: &str,
     admin_state: Option<&Arc<AdminState>>,

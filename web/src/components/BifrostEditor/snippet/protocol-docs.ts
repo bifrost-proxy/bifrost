@@ -301,6 +301,15 @@ export const PROTOCOL_DOCS: Record<string, ProtocolDoc> = {
     examples: ['enable://'],
     category: 'other',
   },
+  'proxy-https': {
+    name: 'proxy-https',
+    description: 'Forward through a TLS-authenticated HTTPS proxy',
+    valueType: 'proxy URL',
+    valueDescription: 'Default port 443. Verify the proxy before sending credentials. CONNECT preserves the original TLS session.',
+    valueSyntax: 'proxy-https://[user:password@]host[:port][?ca-sha256=<64 hex digits>]',
+    examples: ['proxy-https://proxy.example.com:443'],
+    category: 'redirect',
+  },
   proxy: {
     name: 'proxy',
     description: 'Route request through another proxy',

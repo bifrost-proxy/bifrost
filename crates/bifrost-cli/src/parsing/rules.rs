@@ -406,6 +406,14 @@ fn resolve_rules_with_response_impl(
     result
 }
 
+pub(crate) fn display_rule_value(protocol: Protocol, value: &str) -> &str {
+    if protocol == Protocol::Proxy && value.contains('@') {
+        "[redacted]"
+    } else {
+        value
+    }
+}
+
 fn resolve_rules_impl(
     resolver: &CoreRulesResolver,
     url: &str,
@@ -441,8 +449,7 @@ fn resolve_rules_impl(
                 rule_index = idx + 1,
                 pattern = %rule.pattern,
                 protocol = %rule.protocol.to_str(),
-                value = %resolved.resolved_value,
-                raw = %rule.raw,
+                value = %display_rule_value(rule.protocol, &resolved.resolved_value),
                 file = rule.file.as_deref().unwrap_or("<cli>"),
                 line = rule.line.unwrap_or(0),
                 disabled = rule.is_disabled(),
@@ -473,10 +480,13 @@ fn convert_core_result_to_proxy(core_result: &bifrost_core::ResolvedRules) -> Pr
         result.rules.push(RuleValue {
             pattern: pattern.clone(),
             protocol,
-            value: value.clone(),
+            value: display_rule_value(protocol, value).to_owned(),
             options: HashMap::new(),
             rule_name: resolved_rule.rule.file.clone(),
-            raw: Some(resolved_rule.rule.raw.clone()),
+            raw: (!(resolved_rule.rule.raw.contains("proxy://")
+                || resolved_rule.rule.raw.contains("proxy-https://"))
+                || !resolved_rule.rule.raw.contains('@'))
+            .then(|| resolved_rule.rule.raw.clone()),
             line: resolved_rule.rule.line,
             auto_tls_intercept: resolved_rule.rule.matcher.can_trigger_tls_auto_intercept(),
         });
@@ -1133,6 +1143,29 @@ pub type SharedDynamicRulesResolver = Arc<DynamicRulesResolver>;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn proxy_credentials_only_reach_transport() {
+        let rules = bifrost_core::RuleParser::new()
+            .parse_rules("example.test tlsPassthrough:// proxy-https://user:secret@proxy.test:443")
+            .unwrap();
+        let result = resolve_rules_impl(
+            &CoreRulesResolver::new(rules),
+            "https://example.test/",
+            "GET",
+            &HashMap::new(),
+            &HashMap::new(),
+        );
+        assert_eq!(
+            result.proxy.as_deref(),
+            Some("https://user:secret@proxy.test:443")
+        );
+        assert!(!result.rules.is_empty());
+        for rule in result.rules {
+            assert!(!rule.value.contains("secret"));
+            assert!(!rule.raw.unwrap_or_default().contains("secret"));
+        }
+    }
 
     #[test]
     fn dynamic_resolver_exposes_host_scoped_breakpoint_rules() {

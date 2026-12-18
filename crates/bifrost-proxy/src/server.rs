@@ -1,10 +1,13 @@
 mod admin_routing;
+mod https_listener;
 use admin_routing::{admin_routing_decision, is_devtools_bridge_admin_path};
 #[cfg(test)]
 use admin_routing::{
     is_admin_virtual_host_request, is_proxy_request_targeting_other,
     is_proxy_request_to_other_for_admin_routing,
 };
+pub use https_listener::HttpsListener;
+pub(crate) use https_listener::SecureProxy;
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -933,6 +936,14 @@ impl ProxyServer {
     }
 
     pub async fn serve(&self, listener: TcpListener) -> Result<()> {
+        self.serve_transport(listener, None).await
+    }
+
+    async fn serve_transport(
+        &self,
+        listener: TcpListener,
+        acceptor: Option<tokio_rustls::TlsAcceptor>,
+    ) -> Result<()> {
         const MAX_CONNECTIONS: usize = 10000;
         const EMFILE_BACKOFF_MS: u64 = 2000;
         const GENERAL_BACKOFF_MS: u64 = 500;
@@ -1067,7 +1078,8 @@ impl ProxyServer {
                 let ac = self.access_control.read().await;
                 ac.generation()
             };
-            let enable_socks = self.config.enable_socks;
+            let acceptor = acceptor.clone();
+            let enable_socks = acceptor.is_none() && self.config.enable_socks;
             let socks5_auth_required = self.config.socks5_auth_required;
             let socks5_username = self.config.socks5_username.clone();
             let socks5_password = self.config.socks5_password.clone();
@@ -1129,6 +1141,7 @@ impl ProxyServer {
                         }
                         handle_http_connection(
                             peekable.into_inner(),
+                            None,
                             peer_addr,
                             rules,
                             tls_config,
@@ -1145,6 +1158,7 @@ impl ProxyServer {
                     } else {
                         handle_http_connection(
                             stream,
+                            acceptor,
                             peer_addr,
                             rules,
                             tls_config,
@@ -1184,6 +1198,7 @@ impl ProxyServer {
 #[allow(clippy::too_many_arguments)]
 async fn handle_http_connection(
     stream: TcpStream,
+    acceptor: Option<tokio_rustls::TlsAcceptor>,
     peer_addr: SocketAddr,
     rules: Arc<dyn RulesResolver>,
     tls_config: Arc<TlsConfig>,
@@ -1207,6 +1222,15 @@ async fn handle_http_connection(
             peer_addr
         }
     };
+    let secure = acceptor.is_some();
+    let stream = if let Some(acceptor) = acceptor {
+        match tokio::time::timeout(Duration::from_secs(10), acceptor.accept(stream)).await {
+            Ok(Ok(tls)) => tokio_util::either::Either::Right(Box::new(tls)),
+            _ => return,
+        }
+    } else {
+        tokio_util::either::Either::Left(stream)
+    };
     let io = TokioIo::new(stream);
     let client_process_state = Arc::new(ConnectionProcessState::default());
 
@@ -1220,7 +1244,10 @@ async fn handle_http_connection(
         proxy_config.http1_max_header_size
     };
 
-    let service = service_fn(move |req: Request<Incoming>| {
+    let service = service_fn(move |mut req: Request<Incoming>| {
+        if secure {
+            req.extensions_mut().insert(SecureProxy);
+        }
         let rules = Arc::clone(&rules);
         let tls_config = Arc::clone(&tls_config);
         let proxy_config = proxy_config.clone();
@@ -1667,7 +1694,7 @@ async fn handle_request(
         ac.has_userpass_auth()
     };
 
-    if !is_loopback || has_userpass {
+    if !is_loopback || has_userpass || req.extensions().get::<SecureProxy>().is_some() {
         match authorize_proxy_request(
             &req,
             peer_addr,
@@ -1874,7 +1901,11 @@ async fn authorize_proxy_request(
         (decision, has_userpass, loopback_requires_auth)
     };
 
-    if matches!(decision, AccessDecision::Allow) && !loopback_requires_auth {
+    if req.extensions().get::<SecureProxy>().is_some() {
+        if !has_userpass {
+            return Err(proxy_auth_required_response());
+        }
+    } else if matches!(decision, AccessDecision::Allow) && !loopback_requires_auth {
         return Ok(None);
     }
 

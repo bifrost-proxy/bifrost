@@ -10,6 +10,7 @@ use crate::ensure_crypto_provider;
 use bifrost_admin::{AdminState, ConnectionInfo, FrameDirection, TrafficRecord, TrafficType};
 use bifrost_core::{BifrostError, ProxyAuthRateLimiter, Result};
 
+use crate::proxy::http::proxy_transport::{socket, ProxyStream};
 use futures_util::FutureExt;
 use hyper::body::Incoming;
 use hyper::server::conn::http1::Builder as ServerBuilder;
@@ -1106,43 +1107,54 @@ impl SocksHandler {
             (host_str.clone(), port)
         };
 
-        let connect_result: std::result::Result<TcpStream, (SocksReply, BifrostError)> =
+        let connect_result: std::result::Result<ProxyStream, (SocksReply, BifrostError)> =
             if let Some(ref proxy_rule) = upstream_proxy_rule {
                 connect_via_upstream_http_proxy_tunnel(proxy_rule, &target_host, target_port)
                     .await
                     .map_err(|e| (SocksReply::GeneralFailure, e))
             } else {
                 let target_addr = format!("{}:{}", target_host, target_port);
-                connect_tcp(&target_addr).await.map_err(|e| {
-                    let reply = match e.kind() {
-                        std::io::ErrorKind::ConnectionRefused => SocksReply::ConnectionRefused,
-                        std::io::ErrorKind::AddrNotAvailable => SocksReply::HostUnreachable,
-                        _ => SocksReply::GeneralFailure,
-                    };
-                    (
-                        reply,
-                        BifrostError::Network(format!(
-                            "Failed to connect to {}: {}",
-                            target_addr, e
-                        )),
-                    )
-                })
+                connect_tcp(&target_addr)
+                    .await
+                    .map(tokio_util::either::Either::Left)
+                    .map_err(|e| {
+                        let reply = match e.kind() {
+                            std::io::ErrorKind::ConnectionRefused => SocksReply::ConnectionRefused,
+                            std::io::ErrorKind::AddrNotAvailable => SocksReply::HostUnreachable,
+                            _ => SocksReply::GeneralFailure,
+                        };
+                        (
+                            reply,
+                            BifrostError::Network(format!(
+                                "Failed to connect to {}: {}",
+                                target_addr, e
+                            )),
+                        )
+                    })
             };
 
         match connect_result {
             Ok(target_stream) => {
-                if let Err(e) = target_stream.set_nodelay(true) {
+                if let Err(e) = socket(&target_stream).set_nodelay(true) {
                     debug!("Failed to set TCP_NODELAY on SOCKS5 connection: {}", e);
                 }
-                let local_addr = target_stream.local_addr().ok();
+                let local_addr = socket(&target_stream).local_addr().ok();
                 self.send_reply(SocksReply::Succeeded, local_addr).await?;
-                if let Some(ref proxy_rule) = upstream_proxy_rule {
+                if upstream_proxy_rule.is_some() {
                     debug!(
-                        "SOCKS5: Connected to {}:{} via upstream proxy {}",
-                        target_host, target_port, proxy_rule
+                        "SOCKS5: Connected to {}:{} via upstream proxy",
+                        target_host, target_port
                     );
                 } else {
                     debug!("SOCKS5: Connected to {}:{}", target_host, target_port);
+                }
+                if upstream_proxy_rule
+                    .as_deref()
+                    .is_some_and(|url| url.starts_with("https://"))
+                {
+                    return self
+                        .relay_raw(target_stream, &target_host, target_port)
+                        .await;
                 }
                 self.relay_data(target_stream, &target_host, target_port, &url)
                     .await
@@ -1233,7 +1245,7 @@ impl SocksHandler {
 
     async fn relay_data(
         &mut self,
-        target_stream: TcpStream,
+        target_stream: ProxyStream,
         target_host: &str,
         target_port: u16,
         original_url: &str,
@@ -1443,7 +1455,7 @@ impl SocksHandler {
 
     async fn relay_raw(
         &mut self,
-        target_stream: TcpStream,
+        target_stream: ProxyStream,
         target_host: &str,
         target_port: u16,
     ) -> Result<()> {
@@ -1515,7 +1527,7 @@ impl SocksHandler {
         }
 
         let (mut client_read, mut client_write) = self.stream().split();
-        let (mut target_read, mut target_write) = target_stream.into_split();
+        let (mut target_read, mut target_write) = tokio::io::split(target_stream);
 
         let bytes_sent = Arc::new(AtomicU64::new(0));
         let bytes_received = Arc::new(AtomicU64::new(0));
@@ -1637,7 +1649,7 @@ impl SocksHandler {
 
     async fn relay_with_tls_intercept(
         &mut self,
-        _target_stream: TcpStream,
+        _target_stream: ProxyStream,
         target_host: &str,
         target_port: u16,
         cert_host: &str,
@@ -1854,7 +1866,7 @@ impl SocksHandler {
 
     async fn relay_with_http_intercept(
         &mut self,
-        mut target_stream: TcpStream,
+        mut target_stream: ProxyStream,
         target_host: &str,
         target_port: u16,
     ) -> Result<()> {
@@ -1978,7 +1990,9 @@ impl SocksHandler {
             }
 
             drop(target_stream);
-            target_stream = connect_tcp(format!("{}:{}", new_host, new_port)).await?;
+            target_stream = tokio_util::either::Either::Left(
+                connect_tcp(format!("{}:{}", new_host, new_port)).await?,
+            );
 
             let modified_request = self.rewrite_http_host(request_data, target_host, &new_host)?;
             target_stream.write_all(&modified_request).await?;
@@ -1988,7 +2002,7 @@ impl SocksHandler {
         target_stream.flush().await?;
 
         let (mut client_read, mut client_write) = self.stream().split();
-        let (mut target_read, mut target_write) = target_stream.into_split();
+        let (mut target_read, mut target_write) = tokio::io::split(target_stream);
 
         let bytes_sent = Arc::new(AtomicU64::new(n as u64));
         let bytes_received = Arc::new(AtomicU64::new(0));
@@ -3424,8 +3438,15 @@ mod coverage_boost_v2 {
         handler.authenticated_account_name = Some("coverage-account".to_string());
 
         let (target_stream, mut target_peer, _) = make_connected_pair().await;
-        let task =
-            tokio::spawn(async move { handler.relay_raw(target_stream, "relay.test", 8080).await });
+        let task = tokio::spawn(async move {
+            handler
+                .relay_raw(
+                    tokio_util::either::Either::Left(target_stream),
+                    "relay.test",
+                    8080,
+                )
+                .await
+        });
 
         client_peer.write_all(b"client-to-target").await.unwrap();
         let mut target_received = [0_u8; 16];

@@ -242,7 +242,7 @@ qianchuan.jinritemai.com https://10.37.102.138:8080 upstreamUnsafeSsl://true exc
 
 ## proxy
 
-通过 HTTP 代理转发请求。
+通过 HTTP 或 HTTPS 代理转发请求。
 
 ### 语法
 
@@ -272,7 +272,23 @@ example.com proxy://user:pass@proxy.com:8080
 
 ### HTTPS CONNECT 行为
 
-`proxy://` 只选择下游代理出口。对 HTTPS `CONNECT` 或 SOCKS5 建立的 TLS 隧道，命中纯 `proxy://` 规则时，Bifrost 会向下游 HTTP 代理发送 `CONNECT original_host:original_port` 并透传原始 TLS 字节，不会因为这条规则自动解包。
+使用 `proxy-https://` 选择 HTTPS 代理。以下规则保留目标站的 TLS 连接，并在向代理发送用户名和密码前校验代理证书。
+
+```txt
+example.com proxy-https://user:pass@proxy.example:443
+```
+
+省略 HTTPS 端口时使用 443。默认信任公共根证书。自签名代理可在地址末尾追加 `?pin-sha256=<64位十六进制指纹>`，从可信渠道取得代理叶证书 DER 内容的 SHA-256。指定指纹后仍校验主机名、有效期和握手签名。更换证书后需要同步更新指纹。规则文件中含明文密码，请勿分享或同步含有真实凭据的规则。
+
+### Bifrost 双端加密与证书轮换
+
+在服务端配置代理账号并将主监听地址限定为回环地址。启动前设置 `BIFROST_HTTPS_LISTEN`（如 `127.0.0.1:8443`）和 `BIFROST_HTTPS_NAME`（客户端使用的域名或 IP）。只有独立 HTTPS 端口使用 TLS 1.3。它要求代理密码认证，管理后台沿用独立的访问设置。启用后更换主端口需重启进程。
+
+首次启动在数据目录的 `https-proxy/` 中生成独立 CA。不要分发 `ca.key`。用 `openssl x509 -in ca.crt -outform DER | openssl dgst -sha256` 取得指纹，经可信渠道交给客户端，在规则末尾加 `?ca-sha256=<64位十六进制指纹>`。客户端在 TLS 握手中获取证书链，校验 CA 指纹、证书链、名称和有效期。不要通过未验证的首次连接获取信任依据。
+
+服务端每 24 小时更换叶证书和私钥，证书有效期 48 小时。轮换失败会在 5 分钟后重试。活跃隧道保持连接。每次新 TLS 连接独立协商密钥。轮换 CA 时需要重新分发指纹。代理地址及流量特征仍可见。
+
+`proxy://` 只选择下游代理出口。对 HTTPS `CONNECT` 或 SOCKS5 建立的 TLS 隧道，命中纯 `proxy://` 规则时，Bifrost 会向下游代理发送 `CONNECT original_host:original_port` 并透传原始 TLS 字节，不会因为这条规则自动解包。
 
 这是严格边界：即使 proxy 规则 matcher 带具体域名或路径，例如 `example.com/app proxy://127.0.0.1:8080`，只要目标协议只有下游代理转发这一类，就不能因为这条 proxy 规则自动 TLS 解包。
 

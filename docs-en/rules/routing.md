@@ -46,3 +46,15 @@ Compatibility boundaries:
 - Existing priority and first-win route selection remain unchanged.
 
 For HTTPS path-aware routing, enable TLS interception for the relevant host or use rule-level `tlsIntercept://`.
+
+## HTTPS upstream proxies
+
+```txt
+example.com proxy-https://user:pass@proxy.example:443
+```
+
+The client authenticates the proxy over TLS before sending credentials. The site's TLS session stays inside the CONNECT tunnel. HTTPS defaults to port 443 and public roots. For a self-signed proxy, append `?pin-sha256=<64 hex digits>` using the SHA-256 digest of the DER leaf certificate obtained through a trusted channel. Pinning still checks the name, validity period and handshake signature. Update the pin on certificate rotation. Rules contain plaintext credentials. Keep them out of shared or synced files.
+
+For a native Bifrost pair, bind the main port to loopback and configure proxy accounts. Set `BIFROST_HTTPS_LISTEN` to the dedicated address (for example `127.0.0.1:8443`) and `BIFROST_HTTPS_NAME` to the DNS name or IP clients use. The additional TLS 1.3 listener requires proxy authentication. Restart to change the main port.
+
+On first start Bifrost creates a separate CA under `https-proxy/` in the data directory. Keep the private key on the server. Distribute the SHA-256 digest of the DER form of `ca.crt` through a trusted channel. Append `?ca-sha256=<64 hex digits>` to verify the certificate chain received in the handshake. This pin survives automatic daily leaf and key rotation. Leaves last 48 hours. Existing tunnels stay connected. Rotating the CA requires updating the pin.

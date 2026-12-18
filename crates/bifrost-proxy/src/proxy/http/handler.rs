@@ -3,6 +3,7 @@ use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use super::proxy_transport;
 use base64::Engine;
 use bifrost_admin::{
     AdminRouter, AdminState, RequestTiming, SharedPushManager, TrafficRecord, TrafficType,
@@ -23,7 +24,6 @@ use hyper::HeaderMap;
 use hyper::{Request, Response, StatusCode, Uri};
 use hyper_util::rt::TokioIo;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpStream;
 use tokio_rustls::TlsConnector;
 use tracing::{debug, error, info, warn};
 use url::Url;
@@ -431,11 +431,10 @@ pub(crate) fn build_proxy_rule_url(proxy_rule: &str) -> Result<Url> {
         format!("http://{}", proxy_rule)
     };
 
-    Url::parse(&normalized)
-        .map_err(|e| BifrostError::Parse(format!("Invalid proxy rule '{}': {}", proxy_rule, e)))
+    Url::parse(&normalized).map_err(|e| BifrostError::Parse(format!("Invalid proxy rule: {e}")))
 }
 
-fn proxy_authority(host: &str, port: u16) -> String {
+pub(super) fn proxy_authority(host: &str, port: u16) -> String {
     if port == 80 {
         host.to_string()
     } else {
@@ -489,20 +488,11 @@ pub(crate) async fn connect_via_upstream_http_proxy_tunnel(
     proxy_rule: &str,
     target_host: &str,
     target_port: u16,
-) -> Result<TcpStream> {
+) -> Result<proxy_transport::ProxyStream> {
     let proxy_url = build_proxy_rule_url(proxy_rule)?;
-    if proxy_url.scheme() != "http" {
-        return Err(BifrostError::Network(format!(
-            "Upstream proxy tunnel only supports http proxy rules, got '{}'",
-            proxy_rule
-        )));
-    }
-
-    let proxy_host = proxy_url
-        .host_str()
-        .ok_or_else(|| BifrostError::Parse(format!("Missing proxy host in '{}'", proxy_rule)))?;
-    let proxy_port = proxy_url.port().unwrap_or(80);
-    let mut stream = connect_tcp((proxy_host, proxy_port)).await?;
+    let mut stream = proxy_transport::connect(&proxy_url).await?;
+    let proxy_host = proxy_url.host_str().unwrap_or_default();
+    let proxy_port = proxy_url.port_or_known_default().unwrap_or(80);
     let request = build_upstream_proxy_connect_request(&proxy_url, target_host, target_port);
     stream.write_all(&request).await?;
 
@@ -598,10 +588,6 @@ async fn send_request_via_upstream_proxy(
     outgoing_body: BoxBody,
 ) -> Result<Response<BoxBody>> {
     let proxy_url = build_proxy_rule_url(proxy_rule)?;
-    let proxy_host = proxy_url
-        .host_str()
-        .ok_or_else(|| BifrostError::Parse(format!("Missing proxy host in '{}'", proxy_rule)))?;
-    let proxy_port = proxy_url.port().unwrap_or(80);
     let target_authority = target_uri
         .authority()
         .map(|authority| authority.as_str().to_string())
@@ -637,13 +623,7 @@ async fn send_request_via_upstream_proxy(
         );
     }
 
-    let stream = connect_tcp((proxy_host, proxy_port)).await.map_err(|e| {
-        BifrostError::Network(format!(
-            "Failed to connect to upstream proxy {}: {}",
-            proxy_authority(proxy_host, proxy_port),
-            e
-        ))
-    })?;
+    let stream = proxy_transport::connect(&proxy_url).await?;
     let io = TokioIo::new(stream);
     let (mut sender, conn) = http1::handshake(io)
         .await
@@ -4955,7 +4935,7 @@ fn extract_host_port(uri: &Uri, rules: &ResolvedRules, is_https: bool) -> Result
     if let Some(ref proxy_rule) = rules.proxy {
         if let Ok(url) = build_proxy_rule_url(proxy_rule) {
             if let Some(host) = url.host_str() {
-                let port = url.port().unwrap_or(80);
+                let port = url.port_or_known_default().unwrap_or(80);
                 return Ok((host.to_string(), port));
             }
         }
@@ -7384,20 +7364,16 @@ mod coverage_boost {
     }
 
     #[tokio::test]
-    async fn connect_via_upstream_http_proxy_tunnel_rejects_non_http_scheme() {
-        let result = connect_via_upstream_http_proxy_tunnel(
-            "https://proxy.example:8080",
-            "example.com",
-            443,
-        )
-        .await;
-        assert!(result.is_err());
-        let err = result.err().unwrap();
-        match err {
-            BifrostError::Network(msg) => {
-                assert!(msg.contains("only supports http proxy rules"));
-            }
-            other => panic!("unexpected error type: {:?}", other),
+    async fn proxy_rejects_invalid_pin_before_connecting() {
+        for rule in [
+            "https://user:secret@proxy.example?pin-sha256=bad",
+            "http://proxy.example?pin-sha256=bad",
+        ] {
+            let err = connect_via_upstream_http_proxy_tunnel(rule, "example.com", 443)
+                .await
+                .unwrap_err();
+            assert!(err.to_string().contains("pin-sha256"));
+            assert!(!err.to_string().contains("secret"));
         }
     }
 

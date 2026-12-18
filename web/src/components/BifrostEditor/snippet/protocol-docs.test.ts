@@ -6,6 +6,12 @@ import {
 } from './protocol-docs';
 
 describe('rule protocol documentation', () => {
+  it('shows TLS proxy syntax and CA pinning', () => {
+    const result = getProtocolDoc('proxy-https');
+    expect(result?.doc.valueSyntax).toContain('ca-sha256');
+    expect(result?.doc.examples).toContain('proxy-https://proxy.example.com:443');
+  });
+
   it('documents bp parser rules with the required decode pairing', () => {
     const result = getProtocolDoc('bp');
 

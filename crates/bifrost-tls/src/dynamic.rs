@@ -85,6 +85,18 @@ impl DynamicCertGenerator {
     }
 
     pub fn generate_for_domain(&self, domain: &str) -> Result<CertifiedKey> {
+        self.issue(domain, Duration::days(1), Duration::days(90))
+    }
+
+    pub fn issue_proxy_identity(
+        ca: Arc<CertificateAuthority>,
+        domain: &str,
+    ) -> Result<CertifiedKey> {
+        // A fresh generator gives each rotation a new leaf signing key.
+        Self::new(ca).issue(domain, Duration::minutes(5), Duration::hours(48))
+    }
+
+    fn issue(&self, domain: &str, backdate: Duration, lifetime: Duration) -> Result<CertifiedKey> {
         let mut params = CertificateParams::default();
         params.distinguished_name.push(DnType::CommonName, domain);
         params
@@ -111,8 +123,8 @@ impl DynamicCertGenerator {
             ExtendedKeyUsagePurpose::ServerAuth,
             ExtendedKeyUsagePurpose::ClientAuth,
         ];
-        params.not_before = OffsetDateTime::now_utc() - Duration::days(1);
-        params.not_after = OffsetDateTime::now_utc() + Duration::days(90);
+        params.not_before = OffsetDateTime::now_utc() - backdate;
+        params.not_after = OffsetDateTime::now_utc() + lifetime;
         params.serial_number = Some(generate_leaf_serial_number()?);
 
         let (key_pair, signing_key) = if let (Some(pkcs8_der), Some(signing_key)) =

@@ -905,11 +905,20 @@ pub(crate) async fn handle_connect_with_process_state(
         &tls_config,
         &resolved_rules,
     );
-    let force_trust_probe_passthrough = bifrost_admin::is_active_trust_probe_target(&host, port);
-    if force_trust_probe_passthrough {
+    let force_passthrough = bifrost_admin::is_active_trust_probe_target(&host, port)
+        || req
+            .extensions()
+            .get::<crate::server::SecureProxy>()
+            .is_some()
+        || (should_use_connect_upstream_proxy(&resolved_rules)
+            && resolved_rules
+                .proxy
+                .as_deref()
+                .is_some_and(|url| url.starts_with("https://")));
+    if force_passthrough {
         intercept = false;
         debug!(
-            "[{}] TLS interception skipped for active trust probe target {}:{}",
+            "[{}] TLS passthrough required for {}:{}",
             ctx.id_str(),
             host,
             port
@@ -944,11 +953,11 @@ pub(crate) async fn handle_connect_with_process_state(
             .is_some_and(|state| state.breakpoint_manager.is_enabled()),
         ca_available = tls_config.ca_cert.is_some(),
         explicit_tls_passthrough = matches!(resolved_rules.tls_intercept, Some(false)),
-        force_trust_probe_passthrough,
+        force_passthrough,
         "CONNECT scoped TLS interception decision"
     );
     if !intercept
-        && !force_trust_probe_passthrough
+        && !force_passthrough
         && is_local_client
         && host.eq_ignore_ascii_case(ADMIN_VIRTUAL_HOST)
         && tls_config.ca_cert.is_some()
@@ -962,7 +971,7 @@ pub(crate) async fn handle_connect_with_process_state(
     }
 
     if !intercept
-        && !force_trust_probe_passthrough
+        && !force_passthrough
         && tls_config.ca_cert.is_some()
         && !matches!(resolved_rules.tls_intercept, Some(false))
         && bp
@@ -971,7 +980,7 @@ pub(crate) async fn handle_connect_with_process_state(
     }
 
     if !intercept
-        && !force_trust_probe_passthrough
+        && !force_passthrough
         && tls_config.ca_cert.is_some()
         && !matches!(resolved_rules.tls_intercept, Some(false))
         && (requires_tls_interception_for_connect_rules(&resolved_rules)
@@ -1161,17 +1170,19 @@ pub(crate) async fn handle_connect_with_process_state(
     let target_stream = if let Some(ref proxy_rule) = upstream_proxy_rule {
         connect_via_upstream_http_proxy_tunnel(proxy_rule, &target_host, target_port).await?
     } else {
-        connect_tcp(format!("{}:{}", connect_host, target_port))
-            .await
-            .map_err(|e| {
-                BifrostError::Network(format!(
-                    "Failed to connect to {}:{}: {}",
-                    connect_host, target_port, e
-                ))
-            })?
+        tokio_util::either::Either::Left(
+            connect_tcp(format!("{}:{}", connect_host, target_port))
+                .await
+                .map_err(|e| {
+                    BifrostError::Network(format!(
+                        "Failed to connect to {}:{}: {}",
+                        connect_host, target_port, e
+                    ))
+                })?,
+        )
     };
 
-    if let Err(e) = target_stream.set_nodelay(true) {
+    if let Err(e) = super::proxy_transport::socket(&target_stream).set_nodelay(true) {
         warn!(
             "[{}] Failed to set TCP_NODELAY on tunnel connection: {}",
             ctx.id_str(),
@@ -1187,7 +1198,7 @@ pub(crate) async fn handle_connect_with_process_state(
             target_port,
             upstream_proxy_rule
                 .as_ref()
-                .map(|proxy| format!(" via upstream proxy {proxy}"))
+                .map(|_| " via upstream proxy")
                 .unwrap_or_default()
         );
     }
