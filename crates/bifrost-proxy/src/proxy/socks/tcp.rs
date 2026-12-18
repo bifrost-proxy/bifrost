@@ -30,7 +30,8 @@ use crate::proxy::http::{
     requires_tls_interception_for_connect_rules,
 };
 use crate::server::{
-    full_body, BoxBody, NoOpRulesResolver, RulesResolver, TlsConfig, TlsInterceptConfig,
+    accept_proxy_client, full_body, BoxBody, NoOpRulesResolver, RulesResolver, TlsConfig,
+    TlsInterceptConfig,
 };
 use crate::utils::logging::RequestContext;
 use crate::utils::process_info::{
@@ -449,7 +450,7 @@ impl SocksServer {
         let mut last_emfile_warn = Instant::now() - Duration::from_secs(60);
 
         loop {
-            let (stream, peer_addr) = match listener.accept().await {
+            let (stream, peer_addr) = match accept_proxy_client(&listener).await {
                 Ok(conn) => {
                     if consecutive_errors > 0 {
                         info!(
