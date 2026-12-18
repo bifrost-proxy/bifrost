@@ -17,6 +17,14 @@ vi.mock("../../api/traffic", async (importOriginal) => ({
   getTrafficStatistics: vi.fn(),
   queryTraffic: vi.fn(),
   clearTraffic: vi.fn().mockResolvedValue({ success: true }),
+  // clearTraffic starts a background reload before each test.
+  getTrafficUpdates: vi.fn().mockResolvedValue({
+    new_records: [],
+    updated_records: [],
+    has_more: false,
+    server_total: 0,
+    server_sequence: 0,
+  }),
 }));
 vi.mock("../../services/pushService", () => ({
   default: {

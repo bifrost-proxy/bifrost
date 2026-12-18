@@ -16,6 +16,14 @@ const zhCN: Record<keyof typeof en, string> = {
   "page.openPerformanceSettings": "打开性能设置",
 
   // Traffic table columns
+  "columns.settings": "列设置",
+  "columns.restore": "恢复默认",
+  "columns.sequence": "请求序号",
+  "columns.indicator": "状态指示器",
+  "columns.reorder": "拖动调整顺序",
+  "columns.resize": "调整「{column}」列宽",
+  "columns.hint": "拖动调整顺序，拖动表头右边缘调整列宽。",
+
   "column.protocol": "协议",
   "column.method": "方法",
   "column.status": "状态",

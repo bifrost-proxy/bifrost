@@ -31,6 +31,7 @@ import { useBreakpointStore } from "../../stores/useBreakpointStore";
 import { useFilterPanelStore } from "../../stores/useFilterPanelStore";
 import { useTrafficDetailWindowStore } from "../../stores/useTrafficDetailWindowStore";
 import { useSearchStore } from "../../stores/useSearchStore";
+import TrafficColumnSettings from "../../components/TrafficTable/TrafficColumnSettings";
 import VirtualTrafficTable from "../../components/TrafficTable/VirtualTrafficTable";
 import TrafficDetail from "../../components/TrafficDetail";
 import Toolbar from "../../components/Toolbar";
@@ -124,6 +125,8 @@ export default function Traffic() {
   const { token } = theme.useToken();
   const navigate = useNavigate();
   const [searchParams, setSearchParams] = useSearchParams();
+  const [columnSettingsOpen, setColumnSettingsOpen] = useState(false);
+  const openColumnSettings = useCallback(() => setColumnSettingsOpen(true), []);
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
   const superPerformanceMode = usePerformanceModeStore(
     (state) => state.superPerformanceMode,
@@ -1163,6 +1166,7 @@ export default function Traffic() {
           />
         ) : (
           <VirtualTrafficTable
+            onOpenColumnSettings={openColumnSettings}
             data={displayedRecords}
             breakpointPhases={breakpointPhases}
             onSelect={handleSelect}
@@ -1239,6 +1243,14 @@ export default function Traffic() {
   return (
     <div style={styles.container} data-testid="traffic-page">
       <Toolbar
+        columnSettings={
+          searchMode === "normal" && (
+            <TrafficColumnSettings
+              open={columnSettingsOpen}
+              onOpenChange={setColumnSettingsOpen}
+            />
+          )
+        }
         filters={toolbarFilters}
         onClearAll={handleClearAll}
         clearing={clearing}

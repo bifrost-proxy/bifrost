@@ -762,3 +762,64 @@ async fn coverage_90_local_async_wrapper_runs_limited_blocking_resolution() {
     let peer: SocketAddr = "127.0.0.1:54331".parse().unwrap();
     let _ = resolve_client_process_async_with_retry(&peer, 0, 0).await;
 }
+
+#[cfg(target_os = "linux")]
+mod linux_observed_socket_owners {
+    use super::*;
+
+    fn key(client: &str, proxy: &str) -> ConnKey {
+        ConnKey::from_connection(&client.parse().unwrap(), &proxy.parse().unwrap())
+    }
+
+    #[test]
+    fn duplicate_observations_of_one_pid_remain_attributable_for_ipv4_and_ipv6() {
+        for (client, proxy) in [
+            ("127.0.0.1:41001", "127.0.0.1:7890"),
+            ("[::1]:41001", "[::1]:7890"),
+        ] {
+            let full = key(client, proxy);
+            let peer = ConnKey::from_peer_addr(&full.client_addr);
+            let mut owners = LinuxObservedSocketOwners::default();
+            owners.record_row(full, &[17, 17]);
+            owners.record_row(full, &[17]);
+            assert_eq!(owners.unique.get(&full), Some(&17));
+            assert_eq!(owners.unique.get(&peer), Some(&17));
+        }
+    }
+
+    #[test]
+    fn unresolved_rows_cannot_be_overwritten_in_either_order() {
+        let full = key("[::1]:41002", "[::1]:7890");
+        let peer = ConnKey::from_peer_addr(&full.client_addr);
+        for invalid in [&[][..], &[0][..], &[17, 31][..], &[31, 17][..], &[31][..]] {
+            for rows in [[invalid, &[17]], [&[17], invalid]] {
+                let mut owners = LinuxObservedSocketOwners::default();
+                for row in rows {
+                    owners.record_row(full, row);
+                }
+                owners.record_row(full, &[17]);
+                assert!(
+                    !owners.unique.contains_key(&full),
+                    "invalid row: {invalid:?}"
+                );
+                assert!(
+                    !owners.unique.contains_key(&peer),
+                    "invalid row: {invalid:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn peer_only_conflicts_do_not_erase_distinct_full_tuples() {
+        let a = key("127.0.0.1:41003", "127.0.0.1:7890");
+        let b = key("127.0.0.1:41003", "127.0.0.1:7891");
+        let peer = ConnKey::from_peer_addr(&a.client_addr);
+        let mut owners = LinuxObservedSocketOwners::default();
+        owners.record_row(a, &[17]);
+        owners.record_row(b, &[31]);
+        assert_eq!(owners.unique.get(&a), Some(&17));
+        assert_eq!(owners.unique.get(&b), Some(&31));
+        assert!(!owners.unique.contains_key(&peer));
+    }
+}
