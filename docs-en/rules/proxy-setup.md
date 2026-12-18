@@ -144,6 +144,8 @@ east.example trojan://192.0.2.10:8444?env=EAST
 west.example shadowsocks://192.0.2.20:8388?env=WEST
 ```
 
+Wildcard host rules without a port also match explicit ports. For example, `**.example.com` matches `api.v1.example.com:443`. Use `**.example.com:443` to restrict the rule to port 443.
+
 The listener checks the supplied address first. For IP destinations without a host or proxy match, TCP ports 80 and 443 allow up to 500 ms for HTTP Host or TLS SNI. UDP port 443 checks visible QUIC v1/v2 Initial SNI. A name selects rules only. The original address is retained unless an explicit host rule rewrites it. ECH can hide the inner name. Prefer sending the domain from the client.
 
 An active host override takes precedence. Unmatched traffic stays direct. Proxied domains are resolved at the exit. Direct domains honor dns:// rules and fail if all selected resolvers fail. A proxy pointing back to the same protocol, local listener address and port represents a completed hop. Avoid cycles between different servers.

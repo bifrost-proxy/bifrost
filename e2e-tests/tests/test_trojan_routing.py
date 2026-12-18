@@ -128,15 +128,17 @@ def simultaneous_exits(root, bf):
             origins[name] = origin
             rule, profile = hop(name, f"* host://{HOST}:{origin.getsockname()[1]}\n")
             profiles.update(profile)
-            routes.append(f"{name}.example {rule}\n")
+            pattern = "**.west.example" if name == "west" else "east.example"
+            routes.append(f"{pattern} {rule}\n")
         ingress, profile = hop("entry", "".join(routes), **profiles)
         client = instance("client", f"* {ingress}\n", **profile)
+        domains = {"east": b"east.example", "west": b"api.v1.west.example"}
         streams = {}
         for name in origins:
             stream = stack.enter_context(socket.create_connection((HOST, client), 6))
             stream.sendall(b"\x05\x01\x00")
             assert read_exact(stream, 2) == b"\x05\x00"
-            domain = (name + ".example").encode()
+            domain = domains[name]
             stream.sendall(b"\x05\x01\x00\x03" + bytes([len(domain)]) + domain + b"\x01\xbb")
             assert read_exact(stream, 10)[:4] == b"\x05\x00\x00\x01"
             stream.sendall(domain)
@@ -144,7 +146,7 @@ def simultaneous_exits(root, bf):
         for name, origin in reversed(list(origins.items())):
             with origin.accept()[0] as peer:
                 peer.settimeout(6)
-                domain = (name + ".example").encode()
+                domain = domains[name]
                 assert read_exact(peer, len(domain)) == domain
                 peer.sendall(name.encode())
                 assert read_exact(streams[name], len(name)) == name.encode()
