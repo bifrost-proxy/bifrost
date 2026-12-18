@@ -81,4 +81,6 @@ Set these variables before launching the client. Profile names accept uppercase 
 
 For a native Bifrost pair, bind the main port to loopback and configure proxy accounts. Set `BIFROST_HTTPS_LISTEN` to the dedicated address (for example `127.0.0.1:8443`) and `BIFROST_HTTPS_NAME` to the DNS name or IP clients use. The additional TLS 1.3 listener requires proxy authentication. Restart to change the main port.
 
+Each new handshake checks the configured CA fingerprint. A client can stay offline across multiple leaf rotations and verify the current chain on reconnect. The fingerprint does not derive session keys. If the CA is replaced or lost, redistribute its verified fingerprint through a trusted channel.
+
 On first start Bifrost creates a separate CA under `https-proxy/` in the data directory. Keep the private key on the server. Distribute the SHA-256 digest of the DER form of `ca.crt` through a trusted channel. Append `?ca-sha256=<64 hex digits>` to verify the certificate chain received in the handshake. This pin survives automatic daily leaf and key rotation. Leaves last 48 hours. Existing tunnels stay connected. Rotating the CA requires updating the pin.

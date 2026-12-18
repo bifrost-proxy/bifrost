@@ -17,10 +17,7 @@ pub(crate) fn socket(stream: &ProxyStream) -> &TcpStream {
     }
 }
 
-fn pin(url: &Url) -> Result<Option<ProxyPin>> {
-    let Some(query) = url.query() else {
-        return Ok(None);
-    };
+fn parse_pin(query: &str) -> Result<ProxyPin> {
     let invalid = || {
         BifrostError::Parse(
             "Expected HTTPS proxy pin-sha256 or ca-sha256 with 64 hex digits".into(),
@@ -29,29 +26,36 @@ fn pin(url: &Url) -> Result<Option<ProxyPin>> {
     let hex = query
         .strip_prefix("pin-sha256=")
         .or_else(|| query.strip_prefix("ca-sha256="))
-        .filter(|s| {
-            url.scheme() == "https" && s.len() == 64 && s.bytes().all(|c| c.is_ascii_hexdigit())
-        })
+        .filter(|s| s.len() == 64 && s.bytes().all(|c| c.is_ascii_hexdigit()))
         .ok_or_else(invalid)?;
     let mut digest = [0; 32];
     for (i, byte) in digest.iter_mut().enumerate() {
         *byte = u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16).map_err(|_| invalid())?;
     }
-    Ok(Some(if query.starts_with("ca-sha256=") {
+    Ok(if query.starts_with("ca-sha256=") {
         ProxyPin::Ca(digest)
     } else {
         ProxyPin::Leaf(digest)
-    }))
+    })
 }
 
 fn settings(
     url: &Url,
     lookup: impl Fn(&str) -> Option<String>,
 ) -> Result<(Option<String>, Option<ProxyPin>)> {
-    let Some(profile) = url.query().and_then(|q| q.strip_prefix("env=")) else {
+    let Some(query) = url.query() else {
+        return Ok((super::handler::build_upstream_proxy_auth_value(url), None));
+    };
+    let Some(profile) = query.strip_prefix("env=") else {
+        if url.scheme() != "https" {
+            return Err(BifrostError::Config(
+                "Certificate pins require HTTPS".into(),
+            ));
+        }
+        let digest = parse_pin(query)?;
         return Ok((
             super::handler::build_upstream_proxy_auth_value(url),
-            pin(url)?,
+            Some(digest),
         ));
     };
     if profile.is_empty()
@@ -88,9 +92,7 @@ fn settings(
         return Err(BifrostError::Config("Invalid proxy credentials".into()));
     }
     let digest = if url.scheme() == "https" {
-        let mut pinned = url.clone();
-        pinned.set_query(Some(&read("PIN")?));
-        pin(&pinned)?
+        Some(parse_pin(&read("PIN")?)?)
     } else {
         None
     };
@@ -100,17 +102,16 @@ fn settings(
 pub(super) async fn connect(url: &Url) -> Result<(ProxyStream, Option<String>)> {
     let host = url
         .host_str()
-        .ok_or_else(|| BifrostError::Parse("Missing proxy host".into()))?
-        .trim_matches(['[', ']']);
+        .ok_or_else(|| BifrostError::Parse("Missing proxy host".into()))?;
     let port = url
         .port_or_known_default()
         .ok_or_else(|| BifrostError::Parse("Missing proxy port".into()))?;
     let (auth, digest) = settings(url, |key| std::env::var(key).ok())?;
-    let tcp = connect_tcp((host, port)).await.map_err(|e| {
+    let address = host.trim_matches(['[', ']']);
+    let tcp = connect_tcp((address, port)).await.map_err(|e| {
+        let authority = super::handler::proxy_authority(host, port);
         BifrostError::Network(format!(
-            "Failed to connect to upstream proxy {}: {}",
-            super::handler::proxy_authority(host, port),
-            e
+            "Failed to connect to upstream proxy {authority}: {e}"
         ))
     })?;
     if url.scheme() == "http" {
@@ -121,7 +122,7 @@ pub(super) async fn connect(url: &Url) -> Result<(ProxyStream, Option<String>)> 
         Some(hash) => TlsConfig::build_pinned_client_config(hash),
         None => super::get_tls_client_config_http1_only(false),
     };
-    let name = ServerName::try_from(host.to_owned())
+    let name = ServerName::try_from(address.to_owned())
         .map_err(|_| BifrostError::Tls("Invalid proxy server name".into()))?;
     let tls = tokio::time::timeout(
         Duration::from_secs(10),
@@ -178,6 +179,7 @@ mod tests {
         assert_eq!(auth.as_deref(), Some("Basic dXNlcjpwYXNz"));
         assert!(pin.is_none());
         for rule in [
+            "http://proxy.test?pin-sha256=bad",
             plain,
             "https://other.test?env=SG",
             "https://proxy.test?env=",

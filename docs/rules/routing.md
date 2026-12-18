@@ -308,6 +308,8 @@ export BIFROST_PROXY_LOCAL_PASSWORD='<password>'
 
 首次启动在数据目录的 `https-proxy/` 中生成独立 CA。不要分发 `ca.key`。用 `openssl x509 -in ca.crt -outform DER | openssl dgst -sha256` 取得指纹，经可信渠道交给客户端，在规则末尾加 `?ca-sha256=<64位十六进制指纹>`。客户端在 TLS 握手中获取证书链，校验 CA 指纹、证书链、名称和有效期。不要通过未验证的首次连接获取信任依据。
 
+使用 `ca-sha256=` 时，每次新连接都验证同一 CA 指纹。客户端即使离线跨过多轮换证，也能直接验证当前叶证书，无需保留旧连接。指纹不能用于派生会话密钥。更换 CA 或丢失服务端 CA 文件时，客户端会拒绝不匹配的证书链，需通过可信渠道重新配置。
+
 服务端每 24 小时更换叶证书和私钥，证书有效期 48 小时。轮换失败会在 5 分钟后重试。活跃隧道保持连接。每次新 TLS 连接独立协商密钥。轮换 CA 时需要重新分发指纹。代理地址及流量特征仍可见。
 
 `proxy://` 只选择下游代理出口。对 HTTPS `CONNECT` 或 SOCKS5 建立的 TLS 隧道，命中纯 `proxy://` 规则时，Bifrost 会向下游代理发送 `CONNECT original_host:original_port` 并透传原始 TLS 字节，不会因为这条规则自动解包。
