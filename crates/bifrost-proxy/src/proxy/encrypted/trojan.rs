@@ -7,9 +7,10 @@ use std::{
     collections::HashSet,
     io::{self, ErrorKind},
     net::SocketAddr,
+    sync::Arc,
     time::Duration,
 };
-use subtle::ConstantTimeEq;
+use subtle::{Choice, ConstantTimeEq};
 use tokio::{
     io::{copy_bidirectional, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
     net::{lookup_host, TcpListener, UdpSocket},
@@ -63,11 +64,16 @@ async fn expect_crlf(reader: &mut (impl AsyncRead + Unpin)) -> io::Result<()> {
 
 async fn read_request(
     reader: &mut (impl AsyncRead + Unpin),
-    expected: &str,
+    expected: &[String],
 ) -> io::Result<(u8, Address)> {
     let mut supplied = [0; 56];
     reader.read_exact(&mut supplied).await?;
-    if !bool::from(supplied.as_slice().ct_eq(expected.as_bytes())) {
+    // Compare every token so the position of a matching user stays private.
+    let mut matched = Choice::from(0);
+    for candidate in expected {
+        matched |= supplied.as_slice().ct_eq(candidate.as_bytes());
+    }
+    if !bool::from(matched) {
         return Err(ErrorKind::PermissionDenied.into());
     }
     expect_crlf(reader).await?;
@@ -205,9 +211,12 @@ async fn relay_udp(stream: impl AsyncRead + AsyncWrite + Unpin) -> io::Result<()
 pub(crate) async fn serve(
     listener: TcpListener,
     acceptor: TlsAcceptor,
-    password: String,
+    passwords: Vec<String>,
 ) -> io::Result<()> {
-    let expected = token(&password)?;
+    let expected: Arc<[String]> = passwords
+        .into_iter()
+        .map(|password| token(&password))
+        .collect::<io::Result<_>>()?;
     let mut sessions = JoinSet::<io::Result<()>>::new();
     loop {
         tokio::select! {
@@ -256,7 +265,7 @@ mod tests {
         assert_eq!(bytes, b"d63dc919e201d7bc4c825630d2cf25fdc93d4b2f0d46706d29038d01\r\n\x01\x03\x0bexample.org\x01\xbb\r\n");
         bytes.extend_from_slice(b"payload");
         let mut input = bytes.as_slice();
-        let expected = token("password").unwrap();
+        let expected = [token("password").unwrap()];
         let (cmd, peer) = read_request(&mut input, &expected).await.unwrap();
         assert_eq!(cmd, CONNECT);
         assert_eq!(peer, Address::DomainNameAddress("example.org".into(), 443));
@@ -277,12 +286,23 @@ mod tests {
         assert!(token("").is_err());
         assert!(address("", 443).is_err());
         assert!(address(&"a".repeat(256), 443).is_err());
-        let expected = token("demo").unwrap();
+        let expected = [token("demo").unwrap()];
         let mut valid = Vec::new();
         handshake(&mut valid, "demo", "127.0.0.1", 80, false)
             .await
             .unwrap();
-        for (offset, value) in [(0, 0), (56, 0), (58, 2), (59, 255), (valid.len() - 1, 0)] {
+        let other = [token("other").unwrap()];
+        for users in [&other[..], &[]] {
+            let denied = read_request(&mut valid.as_slice(), users)
+                .await
+                .unwrap_err();
+            assert_eq!(denied.kind(), ErrorKind::PermissionDenied);
+            assert!(
+                denied.get_ref().is_none(),
+                "auth errors must carry no credentials"
+            );
+        }
+        for (offset, value) in [(56, 0), (58, 2), (59, 255), (valid.len() - 1, 0)] {
             let mut invalid = valid.clone();
             invalid[offset] = value;
             assert!(read_request(&mut invalid.as_slice(), &expected)
@@ -317,7 +337,7 @@ mod tests {
             let (flow, tx, replies) = super::super::test_flow().await;
             let task = tokio::spawn(associate(client, "demo", "example.org", 53, flow));
             let peer = address("example.org", 53).unwrap();
-            let request = read_request(&mut server, &token("demo").unwrap())
+            let request = read_request(&mut server, &[token("demo").unwrap()])
                 .await
                 .unwrap();
             assert_eq!(request, (UDP_ASSOCIATE, peer.clone()));
@@ -352,7 +372,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn authenticated_tcp_and_udp_use_real_tls_and_reject_incorrect_password() {
+    async fn tls_server_accepts_both_users_for_tcp_and_udp_and_rejects_unknown_users() {
         crate::ensure_crypto_provider();
         let ca = generate_root_ca().unwrap();
         let connector = TlsConnector::from(
@@ -363,7 +383,8 @@ mod tests {
         let acceptor = TlsAcceptor::from(TlsConfig::build_server_config(&key).unwrap());
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let server = tokio::spawn(serve(listener, acceptor, "demo".to_owned()));
+        let users = ["first-user", "second-user"];
+        let server = tokio::spawn(serve(listener, acceptor, users.map(String::from).into()));
         let connect = || async {
             let stream = TcpStream::connect(addr).await.unwrap();
             connector
@@ -374,49 +395,67 @@ mod tests {
         timeout(Duration::from_secs(10), async {
             let target = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let port = target.local_addr().unwrap().port();
-            let mut bad = connect().await;
-            handshake(&mut bad, "incorrect", "127.0.0.1", port, false)
-                .await
-                .unwrap();
-            assert!(bad.read_u8().await.is_err());
-            let mut client = connect().await;
-            handshake(&mut client, "demo", "127.0.0.1", port, false)
-                .await
-                .unwrap();
-            let (mut peer, _) = target.accept().await.unwrap();
-            client.write_u8(1).await.unwrap();
-            assert_eq!(peer.read_u8().await.unwrap(), 1);
-            peer.write_u8(2).await.unwrap();
-            assert_eq!(client.read_u8().await.unwrap(), 2);
-            client.shutdown().await.unwrap();
-            peer.shutdown().await.unwrap();
-
             let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
             let destination = udp.local_addr().unwrap();
-            let (flow, tx, replies) = super::super::test_flow().await;
-            let task = tokio::spawn(associate(
-                connect().await,
-                "demo",
-                "127.0.0.1",
-                destination.port(),
-                flow,
-            ));
-            let mut buf = [0; 32];
-            let mut remote = None;
-            for packet in [b"first".as_slice(), b"next"] {
-                tx.send(packet.to_vec()).await.unwrap();
-                let (n, relay) = udp.recv_from(&mut buf).await.unwrap();
-                assert_eq!(&buf[..n], packet);
-                assert_eq!(*remote.get_or_insert(relay), relay);
-                for reply in [b"a", b"b"] {
-                    udp.send_to(reply, relay).await.unwrap();
-                    let (n, _) = replies.recv_from(&mut buf).await.unwrap();
-                    assert_eq!(&buf[8..10], &destination.port().to_be_bytes());
-                    assert_eq!(&buf[10..n], reply);
+            for (udp_request, target_port) in [(false, port), (true, destination.port())] {
+                let mut bad = connect().await;
+                let mut request = Vec::new();
+                handshake(
+                    &mut request,
+                    "unregistered",
+                    "127.0.0.1",
+                    target_port,
+                    udp_request,
+                )
+                .await
+                .unwrap();
+                if udp_request {
+                    write_packet(&mut request, &destination.into(), b"rejected")
+                        .await
+                        .unwrap();
                 }
+                bad.write_all(&request).await.unwrap();
+                assert!(bad.read_u8().await.is_err());
             }
-            drop(tx);
-            task.await.unwrap().unwrap();
+
+            for user in users {
+                let mut client = connect().await;
+                handshake(&mut client, user, "127.0.0.1", port, false)
+                    .await
+                    .unwrap();
+                let (mut peer, _) = target.accept().await.unwrap();
+                client.write_u8(1).await.unwrap();
+                assert_eq!(peer.read_u8().await.unwrap(), 1);
+                peer.write_u8(2).await.unwrap();
+                assert_eq!(client.read_u8().await.unwrap(), 2);
+                client.shutdown().await.unwrap();
+                peer.shutdown().await.unwrap();
+
+                let (flow, tx, replies) = super::super::test_flow().await;
+                let task = tokio::spawn(associate(
+                    connect().await,
+                    user,
+                    "127.0.0.1",
+                    destination.port(),
+                    flow,
+                ));
+                let mut buf = [0; 32];
+                let mut remote = None;
+                for packet in [b"first".as_slice(), b"next"] {
+                    tx.send(packet.to_vec()).await.unwrap();
+                    let (n, relay) = udp.recv_from(&mut buf).await.unwrap();
+                    assert_eq!(&buf[..n], packet);
+                    assert_eq!(*remote.get_or_insert(relay), relay);
+                    for reply in [b"a", b"b"] {
+                        udp.send_to(reply, relay).await.unwrap();
+                        let (n, _) = replies.recv_from(&mut buf).await.unwrap();
+                        assert_eq!(&buf[8..10], &destination.port().to_be_bytes());
+                        assert_eq!(&buf[10..n], reply);
+                    }
+                }
+                drop(tx);
+                task.await.unwrap().unwrap();
+            }
         })
         .await
         .unwrap();

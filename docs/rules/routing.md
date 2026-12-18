@@ -343,7 +343,7 @@ Bifrost can accept either protocol on a dedicated listener or use it as an upstr
 
 ### Server
 
-Set one or both groups before starting Bifrost. Each listener has its own password, separate from `--proxy-user`. These examples accept only local clients. Keep the main management port on loopback.
+Set one or both groups before starting Bifrost. Each listener has its own credentials, separate from `--proxy-user`. These examples accept only local clients. Keep the main management port on loopback.
 
 ```sh
 export BIFROST_SS_LISTEN=127.0.0.1:8388
@@ -355,7 +355,7 @@ export BIFROST_TROJAN_NAME=127.0.0.1
 export BIFROST_TROJAN_PASSWORD='<separate shared secret>'
 ```
 
-Shadowsocks binds TCP and UDP on the same port. Both peers must use the same method and password. Bifrost supports one server key per listener. For 2022 methods the Bifrost client sends the target with the first application write, so choose a different method for protocols that wait for a server greeting.
+Shadowsocks binds TCP and UDP on the same port. Single-user clients use the server method and password. For 2022 methods the Bifrost client sends the target with the first application write, so choose a different method for protocols that wait for a server greeting.
 
 | Methods | Password |
 | --- | --- |
@@ -364,6 +364,25 @@ Shadowsocks binds TCP and UDP on the same port. Both peers must use the same met
 | `2022-blake3-aes-256-gcm`, `2022-blake3-chacha20-poly1305` | 32 random bytes encoded as Base64 |
 
 Trojan carries TCP and UDP over a TLS 1.3 connection. Set `BIFROST_TROJAN_NAME` to the hostname or IP clients use. The server keeps a separate CA under `trojan/` in its data directory and rotates the leaf certificate and private key every 24 hours. Give sing-box clients the public `trojan/ca.crt` through a trusted channel. Keep `ca.key` private.
+
+### Multiple users on one listener
+
+Use a JSON object mapping account names to secrets. Assign a unique, nonempty secret to every account. Bifrost rejects empty maps, duplicate names and repeated credentials. Names label the accounts on the server. A client sends proof of its credential without a separate username field. Restart Bifrost to apply changes, including revocation.
+
+For Shadowsocks 2022, keep the server key in `BIFROST_SS_PASSWORD` and add a separate key for each user. The AES-128 and AES-256 methods support extensible identity headers (EIH). Generate each key independently with `openssl rand -base64 16` for AES-128 or `openssl rand -base64 32` for AES-256. The 2022 ChaCha20 and traditional AEAD methods use single-user authentication.
+
+```sh
+export BIFROST_SS_METHOD=2022-blake3-aes-128-gcm
+export BIFROST_SS_PASSWORD='<server key>'
+export BIFROST_SS_USERS='{"alice":"<alice key>","bob":"<bob key>"}'
+```
+
+For Trojan, replace the single password with the account list. Setting both variables is an error. The CA and rotating server identity are independent of user passwords.
+
+```sh
+unset BIFROST_TROJAN_PASSWORD
+export BIFROST_TROJAN_USERS='{"alice":"<alice password>","bob":"<bob password>"}'
+```
 
 ### Client
 
@@ -380,6 +399,14 @@ export BIFROST_PROXY_SS_PASSWORD='<shared secret>'
 export BIFROST_PROXY_TR_ENDPOINT=trojan://127.0.0.1:8444
 export BIFROST_PROXY_TR_PASSWORD='<separate shared secret>'
 export BIFROST_PROXY_TR_PIN='ca-sha256=<64 hex digits>'
+```
+
+For the multi-user examples above, change the client method and credentials as follows. Each client receives only its own user credential and, for Shadowsocks, the common server key. The same password formats work in sing-box with multiplexing disabled.
+
+```sh
+export BIFROST_PROXY_SS_METHOD=2022-blake3-aes-128-gcm
+export BIFROST_PROXY_SS_PASSWORD='<server key>:<alice key>'
+export BIFROST_PROXY_TR_PASSWORD='<alice password>'
 ```
 
 Both rules require `?env=PROFILE`. Use the exact endpoint from the rule without its query. Inline credentials are rejected. For a Bifrost Trojan server, run `openssl x509 -in trojan/ca.crt -outform DER | openssl dgst -sha256` from the server data directory. Set the client pin to `ca-sha256=` followed by the verified digest. This pin survives leaf rotation. A fixed `pin-sha256=` leaf digest requires a client update when the leaf changes.

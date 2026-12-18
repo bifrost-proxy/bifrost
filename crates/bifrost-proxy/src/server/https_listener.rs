@@ -121,12 +121,66 @@ impl HttpsListener {
     }
 }
 
+// Deserialize map entries directly. A JSON object parsed into a HashMap would
+// silently replace an earlier password if a user name appeared twice.
+fn parse_users(key: &str, raw: Option<String>) -> Result<Vec<(String, String)>> {
+    use serde::de::{Deserializer, MapAccess, Visitor};
+    use std::collections::HashSet;
+
+    struct Users;
+    impl<'de> Visitor<'de> for Users {
+        type Value = Vec<(String, String)>;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a map of names to credentials")
+        }
+
+        fn visit_map<M: MapAccess<'de>>(
+            self,
+            mut map: M,
+        ) -> std::result::Result<Self::Value, M::Error> {
+            let mut users = Vec::new();
+            while let Some(entry) = map.next_entry::<String, String>()? {
+                users.push(entry);
+            }
+            Ok(users)
+        }
+    }
+
+    let Some(raw) = raw else {
+        return Ok(Vec::new());
+    };
+    // Deserializer errors may contain credentials. Only report the setting name.
+    let invalid = || {
+        BifrostError::Config(format!(
+        "Invalid {key}. Expected a nonempty JSON object with unique names and unique credentials"
+    ))
+    };
+    let mut json = serde_json::Deserializer::from_str(&raw);
+    let users = json.deserialize_map(Users).map_err(|_| invalid())?;
+    json.end().map_err(|_| invalid())?;
+    let mut names = HashSet::new();
+    let mut secrets = HashSet::new();
+    if users.is_empty()
+        || users.iter().any(|(name, secret)| {
+            name.trim().is_empty()
+                || name.trim() != name
+                || secret.trim().is_empty()
+                || !names.insert(name)
+                || !secrets.insert(secret)
+        })
+    {
+        return Err(invalid());
+    }
+    Ok(users)
+}
+
 /// Bind all opt-in sockets before the main listener reports readiness.
 #[derive(Default)]
 pub struct ExtraListeners {
     https: Option<HttpsListener>,
     shadowsocks: Option<ss::Listener>,
-    trojan: Option<(HttpsListener, String)>,
+    trojan: Option<(HttpsListener, Vec<String>)>,
 }
 
 impl ExtraListeners {
@@ -166,6 +220,7 @@ impl ExtraListeners {
                 .filter(|v| !v.trim().is_empty())
                 .ok_or_else(|| BifrostError::Config(format!("Missing {key}")))
         };
+        let users = |key: &str| parse_users(key, read(key));
         let mut listeners = Self::default();
         if let Some(addr) = address("BIFROST_HTTPS_LISTEN")? {
             let name = required("BIFROST_HTTPS_NAME")?;
@@ -175,13 +230,24 @@ impl ExtraListeners {
         if let Some(addr) = address("BIFROST_SS_LISTEN")? {
             let method = required("BIFROST_SS_METHOD")?;
             let password = required("BIFROST_SS_PASSWORD")?;
-            listeners.shadowsocks = Some(ss::bind(addr, &method, &password).await?);
+            let users = users("BIFROST_SS_USERS")?;
+            listeners.shadowsocks = Some(ss::bind(addr, &method, &password, &users).await?);
         }
         if let Some(addr) = address("BIFROST_TROJAN_LISTEN")? {
             let name = required("BIFROST_TROJAN_NAME")?;
-            let password = required("BIFROST_TROJAN_PASSWORD")?;
+            let users = users("BIFROST_TROJAN_USERS")?;
+            let passwords = if users.is_empty() {
+                vec![required("BIFROST_TROJAN_PASSWORD")?]
+            } else {
+                if read("BIFROST_TROJAN_PASSWORD").is_some() {
+                    return Err(BifrostError::Config(
+                        "Set only one of BIFROST_TROJAN_PASSWORD and BIFROST_TROJAN_USERS".into(),
+                    ));
+                }
+                users.into_iter().map(|(_, secret)| secret).collect()
+            };
             let tls = HttpsListener::bind(addr, name, &dir.join("trojan")).await?;
-            listeners.trojan = Some((tls, password));
+            listeners.trojan = Some((tls, passwords));
         }
         Ok(listeners)
     }
@@ -195,10 +261,10 @@ impl ExtraListeners {
         if let Some(ss) = self.shadowsocks {
             tasks.push(async move { Ok(ss.serve().await?) }.boxed());
         }
-        if let Some((tls, password)) = self.trojan {
+        if let Some((tls, passwords)) = self.trojan {
             tasks.push(
                 tls.run(|listener, acceptor| async move {
-                    Ok(trojan::serve(listener, acceptor, password).await?)
+                    Ok(trojan::serve(listener, acceptor, passwords).await?)
                 })
                 .boxed(),
             );
@@ -219,6 +285,74 @@ mod tests {
     use crate::proxy::http::connect_via_upstream_http_proxy_tunnel as tunnel;
     use sha2::{Digest, Sha256};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[test]
+    fn user_lists_reject_ambiguous_or_empty_credentials_without_disclosing_them() {
+        let key = "BIFROST_TROJAN_USERS";
+        assert!(parse_users(key, None).unwrap().is_empty());
+        for raw in [
+            "",
+            "{}",
+            "[]",
+            "null",
+            r#"{"alice":"sensitive"} trailing"#,
+            r#"{"alice":"sensitive","alice":"different"}"#,
+            r#"{"alice":"sensitive","bob":"sensitive"}"#,
+            r#"{"alice":""}"#,
+            r#"{"alice":"  "}"#,
+            r#"{"":"sensitive"}"#,
+            r#"{" alice":"sensitive"}"#,
+            r#"{"alice":{"password":"sensitive"}}"#,
+        ] {
+            let error = parse_users(key, Some(raw.into())).unwrap_err().to_string();
+            assert!(error.contains(key));
+            assert!(!error.contains("sensitive"));
+        }
+        let users = parse_users(key, Some(r#"{"alice":"a:1","bob":"b/2"}"#.into())).unwrap();
+        assert_eq!(
+            users,
+            [("alice".into(), "a:1".into()), ("bob".into(), "b/2".into())]
+        );
+    }
+
+    #[tokio::test]
+    async fn multi_user_listeners_never_fall_back_to_a_shared_password() {
+        let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let settings = |name: &str| {
+            Some(
+                match name {
+                    "BIFROST_TROJAN_LISTEN" | "BIFROST_SS_LISTEN" => "127.0.0.1:0",
+                    "BIFROST_TROJAN_NAME" => "localhost",
+                    "BIFROST_TROJAN_USERS" => r#"{"one":"first","two":"second"}"#,
+                    "BIFROST_SS_METHOD" => "2022-blake3-aes-128-gcm",
+                    "BIFROST_SS_PASSWORD" => "AAECAwQFBgcICQoLDA0ODw==",
+                    "BIFROST_SS_USERS" => {
+                        r#"{"one":"AQEBAQEBAQEBAQEBAQEBAQ==","two":"AgICAgICAgICAgICAgICAg=="}"#
+                    }
+                    _ => return None,
+                }
+                .to_owned(),
+            )
+        };
+        std::fs::create_dir(&dir).unwrap();
+        let invalid = ExtraListeners::load(&dir, |name| {
+            if name == "BIFROST_TROJAN_PASSWORD" {
+                Some("do-not-display".into())
+            } else {
+                settings(name)
+            }
+        })
+        .await
+        .err()
+        .unwrap()
+        .to_string();
+        assert!(invalid.contains("BIFROST_TROJAN_USERS"));
+        assert!(!invalid.contains("do-not-display"));
+        let active = ExtraListeners::load(&dir, settings).await.unwrap();
+        assert_eq!(active.trojan.unwrap().1.len(), 2);
+        assert!(active.shadowsocks.is_some());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[tokio::test]
     async fn extra_listeners_validate_each_config_before_serving() {

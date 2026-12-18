@@ -1,6 +1,6 @@
 //! Shadowsocks transport. The protocol library owns framing, key derivation and AEAD.
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     io,
     net::SocketAddr,
     sync::{Arc, LazyLock},
@@ -9,7 +9,7 @@ use std::{
 
 use bytes::BytesMut;
 use shadowsocks::{
-    config::{ReplayAttackPolicy, ServerType},
+    config::{method_support_eih, ReplayAttackPolicy, ServerType, ServerUser, ServerUserManager},
     context::{Context, SharedContext},
     relay::{
         socks5::Address,
@@ -69,8 +69,15 @@ fn config(addr: impl Into<ServerAddr>, method: &str, password: &str) -> io::Resu
     let cipher = method
         .parse()
         .map_err(|_| io::Error::other("Unsupported Shadowsocks cipher"))?;
-    ServerConfig::new(addr, password, cipher)
-        .map_err(|_| io::Error::other("Invalid Shadowsocks key"))
+    let cfg = ServerConfig::new(addr, password, cipher)
+        .map_err(|_| io::Error::other("Invalid Shadowsocks key"))?;
+    // Only one server identity and a distinct user key are supported.
+    if !cfg.identity_keys().is_empty()
+        && !matches!(cfg.identity_keys(), [identity] if identity.as_ref() != cfg.key())
+    {
+        return Err(io::Error::other("Invalid Shadowsocks identity keys"));
+    }
+    Ok(cfg)
 }
 
 pub(crate) type ClientStream = ProxyClientStream<TcpStream>;
@@ -124,6 +131,9 @@ pub(crate) async fn associate(
     let socket = connected_udp(server).await?;
     let mut control = UdpSocketControlData::default();
     control.client_session_id = rand::random();
+    if !cfg.identity_keys().is_empty() {
+        control.user = Some(Arc::new(ServerUser::new("", cfg.key().to_vec())));
+    }
     let mut buf = vec![0; MAXIMUM_UDP_PAYLOAD_SIZE];
     let mut packet = BytesMut::new();
     loop {
@@ -136,7 +146,7 @@ pub(crate) async fn associate(
                 control.packet_id += 1;
             }
             n = socket.recv(&mut buf) => {
-                let Some((len, src, _)) = decode(&CLIENT, &cfg, &mut buf[..n?], Some(control.client_session_id)) else {
+                let Some((len, src, _)) = decode(&CLIENT, &cfg, &mut buf[..n?], Some(&control)) else {
                     continue;
                 };
                 flow.reply(&src, &dest, &buf[..len]).await?;
@@ -147,38 +157,43 @@ pub(crate) async fn associate(
 }
 
 // The protocol library verifies AEAD and 2022 timestamps. Record only
-// authenticated salts or (sender session ID, packet ID) pairs.
+// authenticated salts or (user, sender session ID, packet ID) tuples.
 fn decode(
     context: &Context,
     cfg: &ServerConfig,
     packet: &mut [u8],
-    expected_client: Option<u64>,
-) -> Option<(usize, Address, u64)> {
+    expected_client: Option<&UdpSocketControlData>,
+) -> Option<(usize, Address, UdpSocketControlData)> {
     let method = cfg.method();
     let mut nonce = packet.get(..method.salt_len())?.to_vec();
     let (n, dst, control) = if expected_client.is_some() {
         decrypt_server_payload(context, method, cfg.key(), packet).ok()?
     } else {
-        decrypt_client_payload(context, method, cfg.key(), packet, None).ok()?
+        decrypt_client_payload(context, method, cfg.key(), packet, cfg.user_manager()).ok()?
     };
-    let session = if let Some(ctrl) = control {
-        let sender = if let Some(id) = expected_client {
-            if ctrl.client_session_id != id {
+    if cfg.user_manager().is_some() && control.as_ref()?.user.is_none() {
+        return None;
+    }
+    if let Some(ctrl) = &control {
+        let sender = if let Some(client) = expected_client {
+            if ctrl.client_session_id != client.client_session_id {
                 return None;
             }
             ctrl.server_session_id
         } else {
             ctrl.client_session_id
         };
+        // Keep UDP packet IDs separate from TCP salts in the shared replay cache.
         nonce.clear();
+        nonce.push(b'U');
+        if let Some(user) = &expected_client.unwrap_or(ctrl).user {
+            nonce.extend_from_slice(user.identity_hash());
+        }
         nonce.extend_from_slice(&sender.to_be_bytes());
         nonce.extend_from_slice(&ctrl.packet_id.to_be_bytes());
-        ctrl.client_session_id
-    } else {
-        0
-    };
+    }
     context.check_nonce_replay(method, &nonce).ok()?;
-    Some((n, dst, session))
+    Some((n, dst, control.unwrap_or_default()))
 }
 
 pub(crate) struct Listener {
@@ -188,10 +203,40 @@ pub(crate) struct Listener {
     config: ServerConfig,
 }
 
-pub(crate) async fn bind(addr: SocketAddr, method: &str, password: &str) -> io::Result<Listener> {
-    let config = config(addr, method, password)?;
+pub(crate) async fn bind(
+    addr: SocketAddr,
+    method: &str,
+    password: &str,
+    users: &[(String, String)],
+) -> io::Result<Listener> {
+    let mut config = config(addr, method, password)?;
     if !config.identity_keys().is_empty() {
         return Err(io::Error::other("Expected a single Shadowsocks server key"));
+    }
+    if !users.is_empty() {
+        if !method_support_eih(config.method()) {
+            return Err(io::Error::other(
+                "Shadowsocks users require an AEAD 2022 AES cipher",
+            ));
+        }
+        let mut manager = ServerUserManager::new();
+        let mut names = HashSet::new();
+        for (name, secret) in users {
+            let user = ServerUser::with_encoded_key(name, secret)
+                .map_err(|_| io::Error::other("Invalid Shadowsocks user key"))?;
+            if name.trim().is_empty()
+                || !names.insert(name.trim())
+                || user.key().len() != config.key().len()
+                || user.key() == config.key()
+                || manager.get_user_by_hash(user.identity_hash()).is_some()
+            {
+                return Err(io::Error::other(
+                    "Invalid or duplicate Shadowsocks user or key",
+                ));
+            }
+            manager.add_user(user);
+        }
+        config.set_user_manager(manager);
     }
     let tcp = TcpListener::bind(addr).await?;
     let udp = UdpSocket::bind(tcp.local_addr()?).await?;
@@ -217,10 +262,11 @@ impl Listener {
                 }
                 received = server.udp.recv_from(&mut packet) => {
                     let (len, peer) = received?;
-                    let Some((n, dst, session)) = decode(&server.context, &server.config, &mut packet[..len], None) else {
+                    let Some((n, dst, control)) = decode(&server.context, &server.config, &mut packet[..len], None) else {
                         continue;
                     };
-                    let key = (peer, session, dst.clone());
+                    let user = control.user.as_deref().map(ServerUser::clone_identity_hash);
+                    let key = (peer, user, control.client_session_id, dst.clone());
                     if let Some(tx) = flows.get(&key).filter(|tx| !tx.is_closed()) {
                         let _ = tx.try_send(packet[..n].to_vec());
                         continue;
@@ -230,7 +276,7 @@ impl Listener {
                         let (tx, rx) = mpsc::channel(8);
                         let _ = tx.try_send(packet[..n].to_vec());
                         flows.insert(key, tx);
-                        tasks.spawn(server.clone().relay_udp(peer, dst, session, rx));
+                        tasks.spawn(server.clone().relay_udp(peer, dst, control, rx));
                     }
                 }
                 Some(result) = tasks.join_next(), if !tasks.is_empty() => {
@@ -243,13 +289,16 @@ impl Listener {
     }
 
     async fn relay_tcp(self: Arc<Self>, stream: TcpStream) -> io::Result<()> {
-        let mut inbound = ProxyServerStream::from_stream(
+        let mut inbound = ProxyServerStream::from_stream_with_user_manager(
             self.context.clone(),
             stream,
             self.config.method(),
             self.config.key(),
+            self.config.clone_user_manager(),
         );
-        let dst = timeout(CONNECT_TIMEOUT, inbound.handshake()).await??;
+        let dst = timeout(CONNECT_TIMEOUT, inbound.handshake())
+            .await?
+            .map_err(|_| io::Error::other("Shadowsocks handshake rejected"))?;
         let mut outbound =
             timeout(CONNECT_TIMEOUT, connect_tcp((dst.host(), dst.port()))).await??;
         copy_bidirectional(&mut inbound, &mut outbound).await?;
@@ -260,13 +309,18 @@ impl Listener {
         self: Arc<Self>,
         peer: SocketAddr,
         dst: Address,
-        session: u64,
+        mut control: UdpSocketControlData,
         mut rx: mpsc::Receiver<Vec<u8>>,
     ) -> io::Result<()> {
         let socket = connected_udp((dst.host(), dst.port())).await?;
         let address = socket.peer_addr()?;
-        let mut control = UdpSocketControlData::default();
-        control.client_session_id = session;
+        // EIH uses the server key for identity lookup only. The authenticated
+        // user's key protects the response, with an independent packet counter.
+        let key = control
+            .user
+            .as_deref()
+            .map_or(self.config.key(), ServerUser::key);
+        control.packet_id = 0;
         control.server_session_id = rand::random();
         let mut buf = vec![0; MAXIMUM_UDP_PAYLOAD_SIZE];
         let mut reply = BytesMut::new();
@@ -276,7 +330,7 @@ impl Listener {
                 n = socket.recv(&mut buf) => {
                     reply.clear();
                     encrypt_server_payload(
-                        &self.context, self.config.method(), self.config.key(), &address.into(),
+                        &self.context, self.config.method(), key, &address.into(),
                         &control, &buf[..n?], &mut reply,
                     );
                     self.udp.send_to(&reply, peer).await?;
@@ -291,6 +345,7 @@ impl Listener {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use base64::{engine::general_purpose::STANDARD, Engine};
     use shadowsocks::ProxySocket;
     use tokio::io::AsyncReadExt;
 
@@ -317,18 +372,15 @@ mod tests {
     }
 
     async fn round_trip(method: &str, pass: &str) -> io::Result<()> {
-        let listener = bind(LOCAL.parse().unwrap(), method, pass).await?;
+        let listener = bind(LOCAL.parse().unwrap(), method, pass, &[]).await?;
         let addr = listener.tcp.local_addr()?;
-        let origin = TcpListener::bind(LOCAL).await?;
-        let dst = origin.local_addr()?;
-        let udp = UdpSocket::bind(dst).await?;
         let cfg = &listener.config;
         let mut packet = BytesMut::new();
         encrypt_client_payload(
             &CLIENT,
             cfg.method(),
             cfg.key(),
-            &dst.into(),
+            &addr.into(),
             &UdpSocketControlData::default(),
             &[],
             b"test",
@@ -341,6 +393,15 @@ mod tests {
         assert!(decode(&listener.context, cfg, &mut packet, None).is_none());
 
         let server = tokio::spawn(listener.serve());
+        let result = exercise_client(addr, method, pass).await;
+        server.abort();
+        result
+    }
+
+    async fn exercise_client(addr: SocketAddr, method: &str, pass: &str) -> io::Result<()> {
+        let origin = TcpListener::bind(LOCAL).await?;
+        let dst = origin.local_addr()?;
+        let udp = UdpSocket::bind(dst).await?;
         let stream = TcpStream::connect(addr).await?;
         let mut io = client(stream, method, pass, "127.0.0.1", dst.port()).await?;
         io.write_all(b"message").await?;
@@ -368,7 +429,85 @@ mod tests {
             drop(tx);
         };
         let (result, ()) = tokio::join!(request, respond);
-        result?;
+        result
+    }
+
+    #[tokio::test]
+    async fn concurrent_eih_users_relay_tcp_and_udp() -> io::Result<()> {
+        for (method, identity, length) in [
+            ("2022-blake3-aes-128-gcm", KEY_128, 16),
+            ("2022-blake3-aes-256-gcm", KEY_256, 32),
+        ] {
+            let users = [
+                ("first".into(), STANDARD.encode(vec![1; length])),
+                ("second".into(), STANDARD.encode(vec![2; length])),
+            ];
+            let listener = bind(LOCAL.parse().unwrap(), method, identity, &users).await?;
+            let addr = listener.tcp.local_addr()?;
+            let server = tokio::spawn(listener.serve());
+            let [first, second] = users.map(|(_, key)| format!("{identity}:{key}"));
+            timeout(CONNECT_TIMEOUT, async {
+                tokio::try_join!(
+                    exercise_client(addr, method, &first),
+                    exercise_client(addr, method, &second)
+                )
+            })
+            .await??;
+            server.abort();
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn udp_eih_scopes_flows_and_replay_to_the_user() -> io::Result<()> {
+        let method = "2022-blake3-aes-128-gcm";
+        let users = [
+            ("first".into(), STANDARD.encode([1; 16])),
+            ("second".into(), STANDARD.encode([2; 16])),
+        ];
+        let listener = bind(LOCAL.parse().unwrap(), method, KEY_128, &users).await?;
+        let addr = listener.udp.local_addr()?;
+        let origin = UdpSocket::bind(LOCAL).await?;
+        let dst = origin.local_addr()?;
+        let client = connected_udp(addr).await?;
+        let mut ctrl = UdpSocketControlData::default();
+        ctrl.client_session_id = rand::random();
+        ctrl.packet_id = 31;
+        let server = tokio::spawn(listener.serve());
+        let mut buf = [0; 1024];
+        let mut peers = HashSet::new();
+
+        // Both users share a UDP socket, destination, session ID and packet ID.
+        // Keep both configs alive. The library caches ciphers by key address.
+        let clients = users.map(|(name, key)| {
+            (
+                name,
+                config(addr, method, &format!("{KEY_128}:{key}")).unwrap(),
+            )
+        });
+        for (name, cfg) in &clients {
+            let mut packet = BytesMut::new();
+            encrypt_client_payload(
+                &CLIENT,
+                cfg.method(),
+                cfg.key(),
+                &dst.into(),
+                &ctrl,
+                cfg.identity_keys(),
+                name.as_bytes(),
+                &mut packet,
+            );
+            client.send(&packet).await?;
+            client.send(&packet).await?;
+            let (n, from) = timeout(CONNECT_TIMEOUT, origin.recv_from(&mut buf)).await??;
+            assert_eq!(&buf[..n], name.as_bytes());
+            assert!(peers.insert(from));
+            origin.send_to(b"reply", from).await?;
+            let n = timeout(CONNECT_TIMEOUT, client.recv(&mut buf)).await??;
+            let (n, _, response) = decode(&CLIENT, cfg, &mut buf[..n], Some(&ctrl)).unwrap();
+            assert_eq!(&buf[..n], b"reply");
+            assert_eq!(response.packet_id, 0);
+        }
         server.abort();
         Ok(())
     }
@@ -390,15 +529,17 @@ mod tests {
             b"response",
             &mut reply,
         );
-        assert!(decode(&CLIENT, &cfg, &mut reply.to_vec(), Some(1)).is_none());
-        assert!(decode(&CLIENT, &cfg, &mut reply.to_vec(), Some(2)).is_some());
-        assert!(decode(&CLIENT, &cfg, &mut reply, Some(2)).is_none());
+        control.client_session_id = 1;
+        assert!(decode(&CLIENT, &cfg, &mut reply.to_vec(), Some(&control)).is_none());
+        control.client_session_id = 2;
+        assert!(decode(&CLIENT, &cfg, &mut reply.to_vec(), Some(&control)).is_some());
+        assert!(decode(&CLIENT, &cfg, &mut reply, Some(&control)).is_none());
     }
 
     #[tokio::test]
     async fn udp_association_keeps_source_port_and_rejects_replayed_packets() -> io::Result<()> {
         let method = "2022-blake3-aes-128-gcm";
-        let listener = bind(LOCAL.parse().unwrap(), method, KEY_128).await?;
+        let listener = bind(LOCAL.parse().unwrap(), method, KEY_128, &[]).await?;
         let addr = listener.udp.local_addr()?;
         let origin = UdpSocket::bind(LOCAL).await?;
         let dst = origin.local_addr()?;
@@ -432,6 +573,64 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn eih_rejects_unsupported_ciphers_and_invalid_keys() -> io::Result<()> {
+        let addr = LOCAL.parse().unwrap();
+        let method = "2022-blake3-aes-128-gcm";
+        let valid = ("user".into(), STANDARD.encode([1; 16]));
+        let entry = std::slice::from_ref(&valid);
+        for (cipher, pass) in [
+            ("aes-128-gcm", "legacy"),
+            ("2022-blake3-chacha20-poly1305", KEY_256),
+            (method, &format!("{KEY_128}:{}", valid.1)),
+        ] {
+            assert!(bind(addr, cipher, pass, entry).await.is_err());
+        }
+        for (name, secret) in [
+            ("", STANDARD.encode([2; 16])),
+            ("user", STANDARD.encode([2; 16])),
+            ("other", valid.1.trim_end_matches('=').to_owned()),
+            ("other", KEY_128.into()),
+            ("other", KEY_256.into()),
+            ("other", "invalid!".into()),
+        ] {
+            let users = [valid.clone(), (name.into(), secret.clone())];
+            let error = bind(addr, method, KEY_128, &users).await.err().unwrap();
+            assert!(!error.to_string().contains(&secret));
+        }
+        for combo in [
+            format!("{KEY_128}:{KEY_128}"),
+            format!("{KEY_128}:{KEY_256}"),
+            format!("{KEY_128}:{}:{}", valid.1, STANDARD.encode([2; 16])),
+        ] {
+            assert!(config(addr, method, &combo).is_err());
+        }
+        let chacha = format!("{KEY_256}:{}", STANDARD.encode([2; 32]));
+        assert!(config(addr, "2022-blake3-chacha20-poly1305", &chacha).is_err());
+        let server = Arc::new(bind(addr, method, KEY_128, entry).await?);
+        for pass in [
+            KEY_128.to_owned(),
+            format!("{KEY_128}:{}", STANDARD.encode([2; 16])),
+            format!("{}:{}", STANDARD.encode([3; 16]), valid.1),
+        ] {
+            assert_rejected(server.clone(), method, &pass).await?;
+            let cfg = config(addr, method, &pass)?;
+            let mut packet = BytesMut::new();
+            encrypt_client_payload(
+                &CLIENT,
+                cfg.method(),
+                cfg.key(),
+                &addr.into(),
+                &UdpSocketControlData::default(),
+                cfg.identity_keys(),
+                b"drop",
+                &mut packet,
+            );
+            assert!(decode(&server.context, &server.config, &mut packet, None).is_none());
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn invalid_credentials_are_rejected_before_forwarding() -> io::Result<()> {
         let addr: SocketAddr = LOCAL.parse().unwrap();
         for (method, key) in [
@@ -439,10 +638,10 @@ mod tests {
             ("aes-256-gcm", ""),
             ("2022-blake3-aes-128-gcm", KEY_256),
         ] {
-            assert!(bind(addr, method, key).await.is_err());
+            assert!(bind(addr, method, key, &[]).await.is_err());
         }
         let chained_keys = format!("{KEY_128}:{KEY_128}");
-        assert!(bind(addr, "2022-blake3-aes-128-gcm", &chained_keys)
+        assert!(bind(addr, "2022-blake3-aes-128-gcm", &chained_keys, &[])
             .await
             .is_err());
         assert!(target(&"x".repeat(256), 8080).is_err());
@@ -450,14 +649,18 @@ mod tests {
             target("test.invalid", 443)?,
             Address::DomainNameAddress(..)
         ));
-        let server = Arc::new(bind(addr, "aes-128-gcm", "correct").await?);
+        let server = Arc::new(bind(addr, "aes-128-gcm", "correct", &[]).await?);
+        assert_rejected(server, "aes-128-gcm", "incorrect").await
+    }
+
+    async fn assert_rejected(server: Arc<Listener>, method: &str, pass: &str) -> io::Result<()> {
         let stream = TcpStream::connect(server.tcp.local_addr()?).await?;
         let (inbound, _) = server.tcp.accept().await?;
-        let origin = TcpListener::bind(addr).await?;
+        let origin = TcpListener::bind(LOCAL).await?;
         let mut proxy = client(
             stream,
-            "aes-128-gcm",
-            "incorrect",
+            method,
+            pass,
             "127.0.0.1",
             origin.local_addr()?.port(),
         )

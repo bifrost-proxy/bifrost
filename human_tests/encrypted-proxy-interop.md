@@ -26,6 +26,14 @@ Inspect the `wrong password` lines for both roles. The harness repeats each case
 
 On a dual-stack machine, add `--dual-stack` to the matrix command. The harness also sends each request to the domain `localhost` and to the IPv6 loopback address. Expect 192 passing checks in total. For UDP, verify that a reply carrying the original domain from sing-box is returned to the SOCKS5 application. An IP reply from Bifrost must match the responding socket.
 
+## TC-EPI-05 — Multi-user authentication
+
+Run `python3 e2e-tests/tests/test_sing_box_encrypted.py --multi-user --dual-stack`. Each listener must accept two independent users on TCP and UDP and reject an unregistered account. Shadowsocks AES-128 and AES-256 must also reject a valid user with the wrong server key. Expect 66 checks per Bifrost role, 132 total.
+
+## TC-EPI-06 — User removal
+
+Start each Bifrost server with Alice and Bob, then verify TCP and UDP echoes for both. Remove Alice and restart with Bob on the same endpoint. Keep the existing Shadowsocks server key or Trojan CA. Bob must still receive both echoes. No traffic from Alice may reach the target. With a Shadowsocks multi-user listener, repeat the rejection check using only the server key.
+
 ## Cleanup
 
 The harness stops its child processes and deletes the temporary profiles, keys and data directories. Confirm that no test listeners remain. The test leaves system proxy settings unchanged.
