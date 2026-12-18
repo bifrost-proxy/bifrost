@@ -53,6 +53,19 @@ beforeAll(async () => {
 });
 
 describe('Bifrost operator completion recovery', () => {
+  it.each([
+    ['shadowsocks', '8388', 'SS'],
+    ['trojan', '8443', 'TR'],
+  ])('offers only an endpoint and environment profile for %s', (name, port, profile) => {
+    const proxy = { ...syntaxInfo.protocols[0], name, value_type: 'proxy_url' };
+    expect(getSnippetsForProtocol(proxy, syntaxInfo)).toEqual([
+      `${name}://\${1:proxy.example.com}:\${2:${port}}?env=\${3:${profile}}`,
+    ]);
+    expect(getSnippetsForProtocol({ ...proxy, name: 'proxy' }, syntaxInfo)).toContain(
+      'proxy://socks5://${1:ip}:${2:port}',
+    );
+  });
+
   it('puts the portable inline block first for response stream scripts', () => {
     const snippets = getSnippetsForProtocol(
       {

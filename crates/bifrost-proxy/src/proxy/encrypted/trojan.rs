@@ -147,6 +147,7 @@ pub(crate) async fn associate<S: AsyncRead + AsyncWrite + Unpin>(
                 packet = flow.rx.recv() => {
                     let Some(payload) = packet else { return Ok(()); };
                     timeout(HANDSHAKE_TIMEOUT, write_packet(&mut writer, &destination, &payload)).await??;
+                    flow.session.sent(flow.admin.as_deref(), payload.len());
                 }
                 _ = tokio::time::sleep(UDP_IDLE) => return Ok(()),
             }

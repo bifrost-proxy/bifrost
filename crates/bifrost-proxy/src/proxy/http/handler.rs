@@ -621,8 +621,7 @@ async fn send_request_via_upstream_proxy(
     }
 
     let (stream, auth) = if proxy_transport::is_tunnel(proxy_rule) {
-        let (host, port) = extract_uri_host_port(&parts.uri, false)?;
-        let stream = proxy_transport::open_tunnel(&proxy_url, &host, port).await?;
+        let stream = proxy_transport::open_http_tunnel(&proxy_url, &parts.uri).await?;
         // The peer delivers bytes directly to the origin, which expects origin-form.
         parts.uri = Uri::builder()
             .path_and_query(parts.uri.path_and_query().map_or("/", |v| v.as_str()))
@@ -631,7 +630,8 @@ async fn send_request_via_upstream_proxy(
         parts.headers.remove(hyper::header::PROXY_AUTHORIZATION);
         (stream, None)
     } else {
-        proxy_transport::connect(&proxy_url).await?
+        let (stream, auth) = proxy_transport::connect(&proxy_url).await?;
+        (tokio_util::either::Either::Left(stream), auth)
     };
     if let Some(auth_value) = auth {
         parts.headers.insert(

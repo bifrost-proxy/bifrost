@@ -219,6 +219,39 @@ pub(super) async fn open_tunnel(url: &Url, host: &str, port: u16) -> Result<Prox
     }
 }
 
+fn origin_target(uri: &hyper::Uri) -> Result<(&str, u16, bool)> {
+    let host = uri
+        .host()
+        .ok_or_else(|| BifrostError::Network("Missing origin host".into()))?;
+    let https = uri.scheme() == Some(&hyper::http::uri::Scheme::HTTPS);
+    Ok((
+        host.trim_matches(['[', ']']),
+        uri.port_u16().unwrap_or(if https { 443 } else { 80 }),
+        https,
+    ))
+}
+
+// A transport tunnel ends at the proxy. HTTPS still needs an independently
+// verified TLS session to the origin, with ALPN matching the HTTP/1 sender.
+pub(super) async fn open_http_tunnel(
+    url: &Url,
+    uri: &hyper::Uri,
+) -> Result<Either<ProxyStream, Box<TlsStream<ProxyStream>>>> {
+    let (host, port, https) = origin_target(uri)?;
+    let stream = open_tunnel(url, host, port).await?;
+    if !https {
+        return Ok(Either::Left(stream));
+    }
+    let name = ServerName::try_from(host.to_owned())
+        .map_err(|_| BifrostError::Tls("Invalid origin server name".into()))?;
+    let connector = TlsConnector::from(super::get_tls_client_config_http1_only(false));
+    let tls = tokio::time::timeout(Duration::from_secs(10), connector.connect(name, stream))
+        .await
+        .map_err(|_| BifrostError::Tls("Origin TLS handshake timed out".into()))?
+        .map_err(|e| BifrostError::Tls(format!("Origin TLS handshake failed: {e}")))?;
+    Ok(Either::Right(Box::new(tls)))
+}
+
 pub(crate) async fn associate(rule: &str, host: &str, port: u16, flow: UdpFlow) -> Result<()> {
     let url = super::handler::build_proxy_rule_url(rule)?;
     match transport(&url, |key| std::env::var(key).ok())? {
@@ -252,6 +285,22 @@ mod tests {
         net::TcpListener,
     };
     use tokio_rustls::TlsAcceptor;
+
+    #[test]
+    fn tunnel_destination_uses_origin_scheme_and_explicit_port() {
+        for (url, host, port, tls) in [
+            ("https://origin.test/p?q=1", "origin.test", 443, true),
+            ("https://origin.test:8443/", "origin.test", 8443, true),
+            ("https://[::1]:80/", "::1", 80, true),
+            ("http://origin.test/", "origin.test", 80, false),
+            ("http://origin.test:443/", "origin.test", 443, false),
+        ] {
+            assert_eq!(
+                origin_target(&url.parse().unwrap()).unwrap(),
+                (host, port, tls)
+            );
+        }
+    }
 
     #[test]
     fn environment_profiles_bind_auth_to_the_configured_origin() {

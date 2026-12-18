@@ -34,6 +34,14 @@ Run `python3 e2e-tests/tests/test_sing_box_encrypted.py --multi-user --dual-stac
 
 Start each Bifrost server with Alice and Bob, then verify TCP and UDP echoes for both. Remove Alice and restart with Bob on the same endpoint. Keep the existing Shadowsocks server key or Trojan CA. Bob must still receive both echoes. No traffic from Alice may reach the target. With a Shadowsocks multi-user listener, repeat the rejection check using only the server key.
 
+## TC-EPI-07 — Absolute HTTPS requests and live UDP recording
+
+On Linux, build the CLI and use two loopback instances with separate temporary data directories. Disable system proxy changes, certificate installation, interception, tray and automatic login. Configure the first instance as a Shadowsocks server and the second with the encrypted upstream fixture in `e2e-tests/rules/forwarding/encrypted_upstream.txt`. Repeat with Trojan and its test CA pin. Generate credentials at runtime.
+
+1. Start a local HTTPS responder with a certificate for `localhost`. Trust its test issuer only in the client process via `SSL_CERT_FILE`. Send `GET https://localhost:<port>/check?q=1 HTTP/1.1` to the HTTP proxy. The responder must see TLS with SNI `localhost`, then `GET /check?q=1 HTTP/1.1`. Check that the response body reaches the caller.
+2. Through SOCKS5 UDP ASSOCIATE send two three-byte payloads to a loopback UDP responder. Return six bytes for each. While the association is open, check `/_bifrost/api/traffic?limit=100` for one `socks5-udp` entry with six bytes up and twelve down. Check that the SOCKS5 counters in `/_bifrost/api/metrics` increased by two requests, six bytes sent and twelve received. Allow for the metrics cache to refresh.
+3. Stop both instances and the local responders. Remove their temporary data directories.
+
 ## Cleanup
 
 The harness stops its child processes and deletes the temporary profiles, keys and data directories. Confirm that no test listeners remain. The test leaves system proxy settings unchanged.

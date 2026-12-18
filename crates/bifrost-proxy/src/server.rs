@@ -851,9 +851,13 @@ impl ProxyServer {
 
         if self.config.enable_socks {
             let udp_addr = SocketAddr::new(addr.ip(), addr.port());
-            let mut udp_relay = UdpRelay::new(udp_addr)
-                .with_rules(Arc::clone(&self.rules))
-                .with_access_control(Arc::clone(&self.access_control));
+            let make_relay = |address| {
+                UdpRelay::new(address)
+                    .with_rules(Arc::clone(&self.rules))
+                    .with_admin_state(self.admin_state.clone())
+                    .with_access_control(Arc::clone(&self.access_control))
+            };
+            let mut udp_relay = make_relay(udp_addr);
             let udp_relay_started_addr = match udp_relay.start().await {
                 Ok(started_addr) => started_addr,
                 Err(error) if is_udp_relay_fallback_bind_error(&error) => {
@@ -862,9 +866,7 @@ impl ProxyServer {
                         "UDP relay failed to bind on {}; retrying with an ephemeral port: {}",
                         udp_addr, error
                     );
-                    udp_relay = UdpRelay::new(fallback_addr)
-                        .with_rules(Arc::clone(&self.rules))
-                        .with_access_control(Arc::clone(&self.access_control));
+                    udp_relay = make_relay(fallback_addr);
                     udp_relay.start().await?
                 }
                 Err(error) => return Err(error),

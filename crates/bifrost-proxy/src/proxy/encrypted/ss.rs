@@ -143,6 +143,7 @@ pub(crate) async fn associate(
                 packet.clear();
                 encrypt_client_payload(&CLIENT, cfg.method(), cfg.key(), &dest, &control, cfg.identity_keys(), &payload, &mut packet);
                 socket.send(&packet).await?;
+                flow.session.sent(flow.admin.as_deref(), payload.len());
                 control.packet_id += 1;
             }
             n = socket.recv(&mut buf) => {

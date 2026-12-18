@@ -38,12 +38,12 @@ struct EncryptedFlows {
 impl EncryptedFlows {
     fn forward(
         &mut self,
-        socket: &Arc<UdpSocket>,
         client: SocketAddr,
         rule: String,
         host: String,
         port: u16,
         payload: &[u8],
+        create: impl FnOnce(mpsc::Receiver<Vec<u8>>) -> UdpFlow,
     ) {
         let key = (client, host, port, rule);
         if let Some(tx) = self.senders.get(&key).filter(|tx| !tx.is_closed()) {
@@ -57,11 +57,7 @@ impl EncryptedFlows {
         }
         let (tx, rx) = mpsc::channel(8);
         let _ = tx.try_send(payload.to_vec());
-        let flow = UdpFlow {
-            socket: socket.clone(),
-            client,
-            rx,
-        };
+        let flow = create(rx);
         self.senders.insert(key.clone(), tx);
         let (_, host, port, rule) = key;
         self.workers.spawn(async move {
@@ -85,6 +81,95 @@ pub struct UdpSession {
     pub bytes_received: Arc<AtomicU64>,
     pub packet_count: Arc<AtomicU64>,
     pub req_id: String,
+}
+
+impl UdpSession {
+    pub(crate) fn new(client_addr: SocketAddr, relay_socket: Arc<UdpSocket>) -> Self {
+        Self {
+            client_addr,
+            relay_socket,
+            last_activity: Instant::now(),
+            bytes_sent: Arc::default(),
+            bytes_received: Arc::default(),
+            packet_count: Arc::default(),
+            req_id: generate_udp_session_id(),
+        }
+    }
+
+    fn record(
+        &self,
+        state: &AdminState,
+        dest_addr: &SocksAddress,
+        dest_port: u16,
+        rules: &Option<Arc<dyn RulesResolver>>,
+        is_quic: bool,
+        listener_port: u16,
+    ) {
+        state
+            .metrics_collector
+            .increment_connections_by_type(TrafficType::Socks5);
+
+        let host_str = match dest_addr {
+            SocksAddress::IPv4(ip) => ip.to_string(),
+            SocksAddress::IPv6(ip) => ip.to_string(),
+            SocksAddress::DomainName(domain) => domain.clone(),
+        };
+
+        let mut record = TrafficRecord::new(
+            self.req_id.clone(),
+            "UDP".to_string(),
+            format!("udp://{}:{}", host_str, dest_port),
+        );
+        record.status = 200;
+        record.protocol = "socks5-udp".to_string();
+        record.host = host_str.clone();
+        record.is_tunnel = true;
+        record.client_ip = self.client_addr.ip().to_string();
+        record.listener_port = listener_port;
+
+        if let Some(rules) = rules {
+            let scheme = if is_quic || dest_port == 443 {
+                "https"
+            } else {
+                "http"
+            };
+            let endpoint = crate::proxy::http::format_connection_endpoint(&host_str, dest_port);
+            let url = format!("{scheme}://{endpoint}/");
+            let resolved_rules = rules.resolve(&url, "GET");
+            record.has_rule_hit = !resolved_rules.rules.is_empty()
+                || resolved_rules.host.is_some()
+                || resolved_rules.proxy.is_some();
+            record.matched_rules = crate::utils::build_matched_rules(&resolved_rules);
+        }
+
+        state.record_traffic(record);
+
+        info!(
+            "[{}] SOCKS5 UDP session created for {} -> {}:{}",
+            self.req_id, self.client_addr, host_str, dest_port
+        );
+    }
+
+    pub(crate) fn sent(&self, admin_state: Option<&AdminState>, len: usize) {
+        self.packet_count.fetch_add(1, Ordering::Relaxed);
+        let payload_len = len as u64;
+        self.bytes_sent.fetch_add(payload_len, Ordering::Relaxed);
+
+        if let Some(state) = admin_state {
+            state
+                .metrics_collector
+                .add_bytes_sent_by_type(TrafficType::Socks5, payload_len);
+            state
+                .metrics_collector
+                .increment_requests_by_type(TrafficType::Socks5);
+
+            let total_sent = self.bytes_sent.load(Ordering::Relaxed);
+            state.update_traffic_by_id(&self.req_id, move |record| {
+                record.request_size = total_sent as usize;
+                record.upload_bytes = total_sent as usize;
+            });
+        }
+    }
 }
 
 static UDP_SESSION_COUNTER: AtomicU64 = AtomicU64::new(1);
@@ -306,7 +391,26 @@ impl UdpRelay {
         let (final_host, final_port, dns_servers) =
             match Self::apply_rules(&dest_addr, dest_port, rules, is_quic, verbose) {
                 UdpRoute::Encrypted { rule, host, port } => {
-                    encrypted.forward(relay_socket, src_addr, rule, host, port, payload);
+                    // The worker owns its session and uses the downstream socket
+                    // for replies. Never create a direct socket or resolve the target locally.
+                    encrypted.forward(src_addr, rule, host, port, payload, |rx| {
+                        let session = UdpSession::new(src_addr, relay_socket.clone());
+                        if let Some(state) = admin_state {
+                            session.record(
+                                state,
+                                &dest_addr,
+                                dest_port,
+                                rules,
+                                is_quic,
+                                listener_port,
+                            );
+                        }
+                        UdpFlow {
+                            rx,
+                            session,
+                            admin: admin_state.clone(),
+                        }
+                    });
                     return Ok(());
                 }
                 UdpRoute::Direct(addr, port, dns) => (addr, port, dns),
@@ -369,186 +473,86 @@ impl UdpRelay {
             }
         };
 
-        let session = {
-            let sessions_read = sessions.read().await;
-            sessions_read.get(&src_addr).cloned()
-        };
+        let existing = sessions.read().await.get(&src_addr).cloned();
+        let session = if let Some(mut session) = existing {
+            session.last_activity = Instant::now();
+            sessions.write().await.insert(src_addr, session.clone());
+            session
+        } else {
+            let new_socket = UdpSocket::bind("0.0.0.0:0").await.map_err(|e| {
+                BifrostError::Network(format!("Failed to create relay socket: {}", e))
+            })?;
+            let session = UdpSession::new(src_addr, Arc::new(new_socket));
+            sessions.write().await.insert(src_addr, session.clone());
+            if let Some(state) = admin_state {
+                session.record(state, &dest_addr, dest_port, rules, is_quic, listener_port);
+            }
 
-        let payload_len = payload.len() as u64;
+            let response_socket = Arc::clone(&session.relay_socket);
+            let main_relay = Arc::clone(relay_socket);
+            let client = src_addr;
+            let session_bytes_received_clone = Arc::clone(&session.bytes_received);
+            let admin_state_clone = admin_state.clone();
+            let req_id_clone = session.req_id.clone();
 
-        let (relay_socket_for_target, session_bytes_sent, _session_bytes_received, req_id) =
-            if let Some(mut session) = session {
-                session.last_activity = Instant::now();
-                session.packet_count.fetch_add(1, Ordering::Relaxed);
-                let bytes_sent = Arc::clone(&session.bytes_sent);
-                let bytes_received = Arc::clone(&session.bytes_received);
-                let req_id = session.req_id.clone();
-                {
-                    let mut sessions_write = sessions.write().await;
-                    sessions_write.insert(src_addr, session.clone());
-                }
-                (session.relay_socket, bytes_sent, bytes_received, req_id)
-            } else {
-                let new_socket = UdpSocket::bind("0.0.0.0:0").await.map_err(|e| {
-                    BifrostError::Network(format!("Failed to create relay socket: {}", e))
-                })?;
-
-                let new_socket = Arc::new(new_socket);
-                let bytes_sent = Arc::new(AtomicU64::new(0));
-                let bytes_received = Arc::new(AtomicU64::new(0));
-                let packet_count = Arc::new(AtomicU64::new(1));
-                let req_id = generate_udp_session_id();
-
-                let session = UdpSession {
-                    client_addr: src_addr,
-                    relay_socket: Arc::clone(&new_socket),
-                    last_activity: Instant::now(),
-                    bytes_sent: Arc::clone(&bytes_sent),
-                    bytes_received: Arc::clone(&bytes_received),
-                    packet_count: Arc::clone(&packet_count),
-                    req_id: req_id.clone(),
-                };
-
-                {
-                    let mut sessions_write = sessions.write().await;
-                    sessions_write.insert(src_addr, session);
-                }
-
-                if let Some(ref state) = admin_state {
-                    state
-                        .metrics_collector
-                        .increment_connections_by_type(TrafficType::Socks5);
-
-                    let host_str = match &dest_addr {
-                        SocksAddress::IPv4(ip) => ip.to_string(),
-                        SocksAddress::IPv6(ip) => ip.to_string(),
-                        SocksAddress::DomainName(domain) => domain.clone(),
-                    };
-
-                    let mut record = TrafficRecord::new(
-                        req_id.clone(),
-                        "UDP".to_string(),
-                        format!("udp://{}:{}", host_str, dest_port),
-                    );
-                    record.status = 200;
-                    record.protocol = "socks5-udp".to_string();
-                    record.host = host_str.clone();
-                    record.is_tunnel = true;
-                    record.client_ip = src_addr.ip().to_string();
-                    record.listener_port = listener_port;
-
-                    if let Some(ref rules) = rules {
-                        let scheme = if is_quic || dest_port == 443 {
-                            "https"
-                        } else {
-                            "http"
-                        };
-                        let endpoint =
-                            crate::proxy::http::format_connection_endpoint(&host_str, dest_port);
-                        let url = format!("{scheme}://{endpoint}/");
-                        let resolved_rules = rules.resolve(&url, "GET");
-                        record.has_rule_hit = !resolved_rules.rules.is_empty()
-                            || resolved_rules.host.is_some()
-                            || resolved_rules.proxy.is_some();
-                        record.matched_rules = crate::utils::build_matched_rules(&resolved_rules);
-                    }
-
-                    state.record_traffic(record);
-
-                    info!(
-                        "[{}] SOCKS5 UDP session created for {} -> {}:{}",
-                        req_id,
-                        src_addr,
-                        target_addr.ip(),
-                        target_addr.port()
-                    );
-                }
-
-                let response_socket = Arc::clone(&new_socket);
-                let main_relay = Arc::clone(relay_socket);
-                let client = src_addr;
-                let session_bytes_received_clone = Arc::clone(&bytes_received);
-                let admin_state_clone = admin_state.clone();
-                let req_id_clone = req_id.clone();
-
-                tokio::spawn(async move {
-                    let mut buf = vec![0u8; UDP_BUFFER_SIZE];
-                    loop {
-                        match tokio::time::timeout(
-                            SESSION_TIMEOUT,
-                            response_socket.recv_from(&mut buf),
-                        )
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; UDP_BUFFER_SIZE];
+                loop {
+                    match tokio::time::timeout(SESSION_TIMEOUT, response_socket.recv_from(&mut buf))
                         .await
-                        {
-                            Ok(Ok((len, remote_addr))) => {
-                                session_bytes_received_clone
-                                    .fetch_add(len as u64, Ordering::Relaxed);
+                    {
+                        Ok(Ok((len, remote_addr))) => {
+                            session_bytes_received_clone.fetch_add(len as u64, Ordering::Relaxed);
 
-                                let response =
-                                    Self::build_udp_response(&remote_addr.into(), &buf[..len]);
+                            let response =
+                                Self::build_udp_response(&remote_addr.into(), &buf[..len]);
 
-                                if let Err(e) = main_relay.send_to(&response, client).await {
-                                    debug!("Failed to send UDP response to client: {}", e);
-                                    break;
-                                }
-
-                                if let Some(ref state) = admin_state_clone {
-                                    state.metrics_collector.add_bytes_received_by_type(
-                                        TrafficType::Socks5,
-                                        len as u64,
-                                    );
-                                }
-                            }
-                            Ok(Err(e)) => {
-                                debug!("UDP session recv error: {}", e);
+                            if let Err(e) = main_relay.send_to(&response, client).await {
+                                debug!("Failed to send UDP response to client: {}", e);
                                 break;
                             }
-                            Err(_) => {
-                                debug!("UDP session timeout for client {}", client);
-                                break;
+
+                            if let Some(ref state) = admin_state_clone {
+                                state
+                                    .metrics_collector
+                                    .add_bytes_received_by_type(TrafficType::Socks5, len as u64);
                             }
                         }
+                        Ok(Err(e)) => {
+                            debug!("UDP session recv error: {}", e);
+                            break;
+                        }
+                        Err(_) => {
+                            debug!("UDP session timeout for client {}", client);
+                            break;
+                        }
                     }
+                }
 
-                    if let Some(ref state) = admin_state_clone {
-                        state
-                            .metrics_collector
-                            .decrement_connections_by_type(TrafficType::Socks5);
+                if let Some(ref state) = admin_state_clone {
+                    state
+                        .metrics_collector
+                        .decrement_connections_by_type(TrafficType::Socks5);
 
-                        let total_received = session_bytes_received_clone.load(Ordering::Relaxed);
-                        state.update_traffic_by_id(&req_id_clone, move |record| {
-                            record.response_size = total_received as usize;
-                            record.download_bytes = total_received as usize;
-                        });
+                    let total_received = session_bytes_received_clone.load(Ordering::Relaxed);
+                    state.update_traffic_by_id(&req_id_clone, move |record| {
+                        record.response_size = total_received as usize;
+                        record.download_bytes = total_received as usize;
+                    });
 
-                        debug!(
-                            "[{}] SOCKS5 UDP session closed, received={} bytes",
-                            req_id_clone, total_received
-                        );
-                    }
-                });
-
-                (new_socket, bytes_sent, bytes_received, req_id)
-            };
-
-        session_bytes_sent.fetch_add(payload_len, Ordering::Relaxed);
-
-        if let Some(ref state) = admin_state {
-            state
-                .metrics_collector
-                .add_bytes_sent_by_type(TrafficType::Socks5, payload_len);
-            state
-                .metrics_collector
-                .increment_requests_by_type(TrafficType::Socks5);
-
-            let total_sent = session_bytes_sent.load(Ordering::Relaxed);
-            state.update_traffic_by_id(&req_id, move |record| {
-                record.request_size = total_sent as usize;
-                record.upload_bytes = total_sent as usize;
+                    debug!(
+                        "[{}] SOCKS5 UDP session closed, received={} bytes",
+                        req_id_clone, total_received
+                    );
+                }
             });
-        }
 
-        relay_socket_for_target
+            session
+        };
+
+        session.sent(admin_state.as_deref(), payload.len());
+        session
+            .relay_socket
             .send_to(payload, target_addr)
             .await
             .map_err(|e| BifrostError::Network(format!("Failed to send UDP packet: {}", e)))?;
@@ -691,6 +695,46 @@ mod tests {
         ) -> ResolvedRules {
             self.0.clone()
         }
+    }
+
+    #[tokio::test]
+    async fn encrypted_session_closes_on_worker_drop_without_counting_queued_data() {
+        let harness = bifrost_admin::test_support::TestAdminState::builder()
+            .port(19511)
+            .build();
+        let state = harness.state();
+        let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let client = socket.local_addr().unwrap();
+        let session = UdpSession::new(client, socket);
+        let rules: Option<Arc<dyn RulesResolver>> = Some(Arc::new(StaticRules(ResolvedRules {
+            proxy: Some("trojan://proxy.example.com:8443?env=TR".into()),
+            ..Default::default()
+        })));
+        session.record(
+            &state,
+            &SocksAddress::DomainName("origin.test".into()),
+            443,
+            &rules,
+            false,
+            19511,
+        );
+        let id = session.req_id.clone();
+        let (tx, rx) = mpsc::channel(1);
+        let flow = UdpFlow {
+            rx,
+            session,
+            admin: Some(state.clone()),
+        };
+        tx.try_send(vec![1, 2, 3]).unwrap();
+        drop(flow);
+        let record = harness.traffic_db.get_by_id(&id).unwrap();
+        assert!(record.has_rule_hit);
+        assert_eq!(record.url, "udp://origin.test:443");
+        assert_eq!((record.upload_bytes, record.download_bytes), (0, 0));
+        let metrics = state.metrics_collector.get_current().socks5;
+        assert_eq!(metrics.active_connections, 0);
+        assert_eq!(metrics.requests, 0);
+        assert_eq!(metrics.bytes_sent, 0);
     }
 
     #[test]

@@ -109,6 +109,96 @@ mod unix_tests {
         assert!(ready, "{logs}");
     }
 
+    fn assert_udp_record(main: (&str, u16), relay_port: u16) {
+        let client = reqwest::blocking::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(3))
+            .build()
+            .unwrap();
+        let url = format!(
+            "http://{}:{}/_bifrost/api/traffic?limit=100",
+            main.0, main.1
+        );
+        for _ in 0..100 {
+            let list: serde_json::Value = client.get(&url).send().unwrap().json().unwrap();
+            let udp: Vec<_> = list["records"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|r| r["proto"] == "socks5-udp")
+                .collect();
+            if let [record] = udp.as_slice() {
+                assert_eq!(record["m"], "UDP");
+                assert_eq!(record["h"], "127.0.0.1");
+                assert_eq!(record["lp"], relay_port);
+                if record["up"] == 2 && record["down"] == 6 {
+                    assert_eq!(record["req_sz"], 2);
+                    assert_eq!(record["res_sz"], 6);
+                    let metrics: serde_json::Value = client
+                        .get(format!("http://{}:{}/_bifrost/api/metrics", main.0, main.1))
+                        .send()
+                        .unwrap()
+                        .json()
+                        .unwrap();
+                    let socks = &metrics["socks5"];
+                    // Metrics snapshots may lag the traffic writer by 250 ms.
+                    if socks["bytes_received"] != 6 {
+                        sleep(Duration::from_millis(50));
+                        continue;
+                    }
+                    assert_eq!(socks["bytes_sent"], 2);
+                    assert_eq!(socks["requests"], 2);
+                    assert_eq!(socks["active_connections"], 1);
+                    return;
+                }
+            }
+            sleep(Duration::from_millis(50));
+        }
+        panic!("Expected one live UDP record with two uploaded and six downloaded bytes");
+    }
+
+    // Linux can add an isolated test CA to the child process's upstream roots.
+    #[cfg(target_os = "linux")]
+    fn assert_https_origin(
+        connect: impl Fn() -> std::net::TcpStream,
+        accept: impl Fn() -> std::net::TcpStream,
+        port: u16,
+        ca: bifrost_tls::CertificateAuthority,
+    ) {
+        use bifrost_tls::rustls::{ServerConnection, StreamOwned};
+        use std::io::{BufRead, BufReader, Read, Write};
+        let generator = bifrost_tls::DynamicCertGenerator::new(ca.into());
+        let request = |domain| {
+            let key = generator.generate_for_domain(domain).unwrap();
+            let config = bifrost_tls::TlsConfig::build_server_config(&key).unwrap();
+            let mut client = connect();
+            write!(client, "GET https://localhost:{port}/secure?q=2 HTTP/1.1\r\nHost: localhost:{port}\r\nConnection: close\r\n\r\n").unwrap();
+            let peer = StreamOwned::new(ServerConnection::new(config).unwrap(), accept());
+            (client, BufReader::new(peer))
+        };
+
+        let (mut rejected, mut wrong_name) = request("other.test");
+        assert!(wrong_name.read_line(&mut String::new()).is_err());
+        let mut status = String::new();
+        BufReader::new(&mut rejected)
+            .read_line(&mut status)
+            .unwrap();
+        assert!(status.contains("502"), "{status}");
+
+        let (mut client, mut peer) = request("localhost");
+        let mut line = String::new();
+        peer.read_line(&mut line).unwrap();
+        assert_eq!(line, "GET /secure?q=2 HTTP/1.1\r\n");
+        assert_eq!(peer.get_ref().conn.server_name(), Some("localhost"));
+        peer.get_mut()
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\nConnection: close\r\n\r\ntls")
+            .unwrap();
+        peer.get_mut().flush().unwrap();
+        let mut answer = String::new();
+        client.read_to_string(&mut answer).unwrap();
+        assert!(answer.ends_with("tls"));
+    }
+
     #[test]
     fn encrypted_rules_forward_http_connect_and_socks_datagrams() {
         use std::io::{BufRead, BufReader, Read, Write};
@@ -121,6 +211,7 @@ mod unix_tests {
             let upstream = format!("127.0.0.1:{}", free_loopback_port());
             let main = ("127.0.0.1", free_loopback_port());
             let endpoint = format!("{scheme}://{upstream}");
+            let password = uuid::Uuid::new_v4().to_string();
             let mut command = bifrost_command();
             command
                 .env_remove("BIFROST_HTTPS_LISTEN")
@@ -128,12 +219,12 @@ mod unix_tests {
                 .env_remove("BIFROST_TROJAN_LISTEN")
                 .env("BIFROST_DATA_DIR", data.path())
                 .env("BIFROST_PROXY_LOCAL_ENDPOINT", &endpoint)
-                .env("BIFROST_PROXY_LOCAL_PASSWORD", "test-only");
+                .env("BIFROST_PROXY_LOCAL_PASSWORD", &password);
             if scheme == "shadowsocks" {
                 command
                     .env("BIFROST_SS_LISTEN", &upstream)
                     .env("BIFROST_SS_METHOD", "aes-256-gcm")
-                    .env("BIFROST_SS_PASSWORD", "test-only")
+                    .env("BIFROST_SS_PASSWORD", &password)
                     .env("BIFROST_PROXY_LOCAL_METHOD", "aes-256-gcm");
             } else {
                 let dir = data.path().join("trojan");
@@ -148,9 +239,18 @@ mod unix_tests {
                 command
                     .env("BIFROST_TROJAN_LISTEN", &upstream)
                     .env("BIFROST_TROJAN_NAME", main.0)
-                    .env("BIFROST_TROJAN_PASSWORD", "test-only")
+                    .env("BIFROST_TROJAN_PASSWORD", &password)
                     .env("BIFROST_PROXY_LOCAL_PIN", format!("ca-sha256={pin}"));
             }
+            #[cfg(target_os = "linux")]
+            let origin_ca = {
+                bifrost_tls::init_crypto_provider();
+                let ca = bifrost_tls::generate_root_ca().unwrap();
+                let bundle = data.path().join("origin.pem");
+                std::fs::write(&bundle, ca.certificate_pem()).unwrap();
+                command.env("SSL_CERT_FILE", bundle);
+                ca
+            };
             let mut child = command
                 .args([
                     "start",
@@ -164,12 +264,13 @@ mod unix_tests {
                     "--access-mode",
                     "local_only",
                     "--rules",
-                    &format!("127.0.0.1 {endpoint}?env=LOCAL"),
+                    &format!("127.0.0.1 {endpoint}?env=LOCAL\nlocalhost {endpoint}?env=LOCAL"),
                 ])
                 .stdout(std::process::Stdio::null())
                 .spawn()
                 .unwrap();
-            let run = std::panic::catch_unwind(|| {
+            // A panic only triggers child cleanup. The temporary CA is never reused.
+            let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 let timeout = Some(Duration::from_secs(10));
                 let connect = || {
                     let s = TcpStream::connect(main).unwrap();
@@ -211,6 +312,9 @@ mod unix_tests {
                 let mut answer = String::new();
                 http.read_to_string(&mut answer).unwrap();
                 assert!(answer.ends_with("ok"), "{answer}");
+
+                #[cfg(target_os = "linux")]
+                assert_https_origin(connect, accept, addr.port(), origin_ca);
 
                 let mut tunnel = BufReader::new(connect());
                 write!(
@@ -254,11 +358,13 @@ mod unix_tests {
                         assert_eq!(src, prev);
                     }
                     previous = Some(src);
-                    udp.send_to(&buf[..n], src).unwrap();
+                    udp.send_to(&[seq, 2, 3], src).unwrap();
+                    packet.extend([2, 3]);
                     let n = client.recv(&mut buf).unwrap();
                     assert_eq!(&buf[..n], packet.as_slice());
                 }
-            });
+                assert_udp_record(main, relay.1);
+            }));
             let _ = bifrost_command()
                 .env("BIFROST_DATA_DIR", data.path())
                 .arg("stop")

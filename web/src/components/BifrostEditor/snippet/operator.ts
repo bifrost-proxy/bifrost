@@ -164,6 +164,10 @@ export function getSnippetsForProtocol(
     case 'host:port':
       return [`${name}://\${1:ip}:\${2:port}`, `${name}://\${1:ip}`];
     case 'proxy_url':
+      if (name === 'shadowsocks' || name === 'trojan') {
+        const [port, profile] = name === 'shadowsocks' ? ['8388', 'SS'] : ['8443', 'TR'];
+        return [`${name}://\${1:proxy.example.com}:\${2:${port}}?env=\${3:${profile}}`];
+      }
       return [
         `${name}://\${1:ip}:\${2:port}`,
         `${name}://\${1:user}:\${2:password}@\${3:ip}:\${4:port}`,
