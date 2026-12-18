@@ -8,7 +8,7 @@ import {
   Tooltip,
   Popover,
 } from "antd";
-import type { CSSProperties } from "react";
+import type { CSSProperties, ReactNode } from "react";
 import {
   DeleteOutlined,
   ExportOutlined,
@@ -22,6 +22,7 @@ import { isMacDesktopShell } from "../../runtime";
 import { useI18n, type TranslationKey } from "../../i18n";
 
 interface ToolbarProps {
+  columnSettings?: ReactNode;
   filters: ToolbarFilters;
   onClearAll: () => void;
   clearing?: boolean;
@@ -69,6 +70,7 @@ const quickFilterTagStyle: CSSProperties = {
 };
 
 export default function Toolbar({
+  columnSettings,
   filters,
   onClearAll,
   clearing = false,
@@ -222,6 +224,7 @@ export default function Toolbar({
       </div>
 
       <Space size={8} data-testid="toolbar-controls">
+        {columnSettings}
         <Popover
           trigger="hover"
           content={

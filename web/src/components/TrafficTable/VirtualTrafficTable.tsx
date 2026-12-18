@@ -27,7 +27,16 @@ import { formatTimestamp } from "../../utils/datetime";
 import { useLiveNow } from "../../hooks/useLiveNow";
 import AppIcon from "../AppIcon";
 import TrafficContextMenu from "./TrafficContextMenu";
-import { useI18n, type TFunction, type TranslationKey } from "../../i18n";
+import { useI18n, type TFunction } from "../../i18n";
+import { useTrafficColumnStore } from "../../stores/useTrafficColumnStore";
+import {
+  cellAlignment,
+  columnLayout,
+  defaultColumns,
+  type ColumnKey,
+  type TrafficColumn,
+} from "./trafficColumns";
+import TrafficTableHeader, { type WidthPreview } from "./TrafficTableHeader";
 
 const ellipsisStyle: CSSProperties = {
   overflow: "hidden",
@@ -41,6 +50,7 @@ type SetSelectedIds = (ids: string[] | ((prev: string[]) => string[])) => void;
 
 interface VirtualTrafficTableProps {
   data: TrafficSummary[];
+  onOpenColumnSettings?: () => void;
   breakpointPhases?: Map<string, "request" | "response">;
   onSelect?: (record: TrafficSummary) => void;
   onDoubleClick?: (record: TrafficSummary) => void;
@@ -63,7 +73,6 @@ interface VirtualTrafficTableProps {
 
 const ROW_HEIGHT = 36;
 const SCROLL_THRESHOLD = 50;
-const TABLE_MIN_WIDTH = 1610;
 
 const DEFAULT_STATUS_DOT_COLOR = "#d9d9d9";
 
@@ -73,359 +82,227 @@ const formatSequence = (seq: number): string => {
   return trimmed.padStart(5, "0");
 };
 
-interface ColumnDef {
-  key: string;
-  /** Literal header text (not translated), e.g. "#". */
-  title?: string;
-  /** Translated header text; resolved at render time. */
-  titleKey?: TranslationKey;
-  width: number | string;
-  minWidth?: number;
-  align?: "left" | "center" | "right";
-  render: (
-    record: TrafficSummary,
-    textSecondary: string,
-    rowIndex: number,
-    breakpointPhase: "request" | "response" | undefined,
-    t: TFunction,
-  ) => React.ReactNode;
-}
+type RenderCell = (
+  record: TrafficSummary,
+  textSecondary: string,
+  rowIndex: number,
+  breakpointPhase: "request" | "response" | undefined,
+  t: TFunction,
+) => React.ReactNode;
 
-const getColumnStyle = (col: ColumnDef): CSSProperties => {
-  const width = typeof col.width === "number" ? col.width : undefined;
-  const minWidth = col.minWidth ?? width;
-  const isAutoWidth = col.width === "auto";
-  return {
-    width: width,
-    minWidth: minWidth,
-    flex: isAutoWidth ? 1 : `0 0 ${width}px`,
-    justifyContent:
-      col.align === "center"
-        ? "center"
-        : col.align === "right"
-          ? "flex-end"
-          : "flex-start",
-  };
-};
-
-const columnStyles: CSSProperties[] = [];
-
-const columns: ColumnDef[] = [
-  {
-    key: "sequence",
-    title: "#",
-    width: 50,
-    align: "right",
-    render: (record, textSecondary, rowIndex) => {
-      const displaySequence = record.sequence ?? rowIndex + 1;
-      return (
-        <span
-          style={{ fontSize: 11, fontFamily: "monospace", color: textSecondary }}
-        >
-          {formatSequence(displaySequence)}
-        </span>
-      );
-    },
+const renderers: Record<Exclude<ColumnKey, "duration_ms">, RenderCell> = {
+  sequence: (record, textSecondary, rowIndex) => {
+    const displaySequence = record.sequence ?? rowIndex + 1;
+    return (
+      <span
+        style={{ fontSize: 11, fontFamily: "monospace", color: textSecondary }}
+      >
+        {formatSequence(displaySequence)}
+      </span>
+    );
   },
-  {
-    key: "status_dot",
-    title: "",
-    width: 24,
-    align: "center",
-    render: (record, _textSecondary, _rowIndex, breakpointPhase, t) => (
+  status_dot: (record, _textSecondary, _rowIndex, breakpointPhase, t) => (
+    <Tooltip
+      title={
+        breakpointPhase === "request"
+          ? t("traffic.table.breakpointPausedRequest")
+          : breakpointPhase === "response"
+            ? t("traffic.table.breakpointPausedResponse")
+            : record.status === 0
+              ? t("traffic.table.pending")
+              : t("traffic.table.statusTooltip", { status: record.status })
+      }
+    >
+      <div
+        data-testid={
+          breakpointPhase
+            ? `breakpoint-${breakpointPhase}-indicator`
+            : undefined
+        }
+        style={{
+          width: breakpointPhase ? 22 : 8,
+          height: breakpointPhase ? 18 : 8,
+          borderRadius: breakpointPhase ? 4 : "50%",
+          fontSize: 9,
+          fontWeight: 600,
+          lineHeight: "18px",
+          textAlign: "center",
+          color: "inherit",
+          backgroundColor: breakpointPhase
+            ? "transparent"
+            : record._statusDotColor || DEFAULT_STATUS_DOT_COLOR,
+          boxShadow: breakpointPhase
+            ? `inset 0 0 0 1px ${_textSecondary}`
+            : undefined,
+        }}
+      >
+        {breakpointPhase === "request"
+          ? t("traffic.table.reqShort")
+          : breakpointPhase === "response"
+            ? t("traffic.table.resShort")
+            : null}
+      </div>
+    </Tooltip>
+  ),
+  protocol: (record) => (
+    <Tag
+      color={record.is_h3 ? "purple" : "default"}
+      style={{ margin: 0, fontSize: 11 }}
+    >
+      {record._displayProtocol || record.protocol || "-"}
+    </Tag>
+  ),
+  method: (record) => (
+    <Tag
+      color={record._methodColor || "default"}
+      style={{ margin: 0, fontSize: 11 }}
+    >
+      {record.method}
+    </Tag>
+  ),
+  status: (record, textSecondary) =>
+    record.status > 0 ? (
+      <Tag
+        color={record._statusColor || "default"}
+        style={{ margin: 0, fontSize: 11 }}
+      >
+        {record.status}
+      </Tag>
+    ) : (
+      <span style={{ color: textSecondary }}>-</span>
+    ),
+  client: (record, textSecondary) => (
+    <div
+      style={{
+        display: "flex",
+        alignItems: "center",
+        gap: 4,
+        overflow: "hidden",
+      }}
+      title={record._clientTooltip || record.client_ip || "-"}
+    >
+      {record.client_app && (
+        <AppIcon
+          appName={record.client_app}
+          size={16}
+          style={{ flexShrink: 0 }}
+        />
+      )}
+      <span
+        style={{
+          ...ellipsisStyle,
+          fontSize: 11,
+          lineHeight: "16px",
+          color: textSecondary,
+        }}
+      >
+        {record._clientDisplay || record.client_app || record.client_ip || "-"}
+      </span>
+    </div>
+  ),
+  account_name: (record, textSecondary) =>
+    record.account_name ? (
+      <Tag
+        color="blue"
+        style={{ margin: 0, fontSize: 11, maxWidth: "100%" }}
+        title={record.account_name}
+      >
+        <span style={ellipsisStyle}>{record.account_name}</span>
+      </Tag>
+    ) : (
+      <span style={{ color: textSecondary }}>-</span>
+    ),
+  listener_port: (record, textSecondary) =>
+    record.listener_port ? (
+      <Tag style={{ margin: 0, fontSize: 11 }}>{record.listener_port}</Tag>
+    ) : (
+      <span style={{ color: textSecondary }}>-</span>
+    ),
+  rules: (record, textSecondary, _rowIndex, _breakpointPhase, t) =>
+    record.has_rule_hit ? (
       <Tooltip
         title={
-          breakpointPhase === "request"
-            ? t("traffic.table.breakpointPausedRequest")
-            : breakpointPhase === "response"
-              ? t("traffic.table.breakpointPausedResponse")
-              : record.status === 0
-                ? t("traffic.table.pending")
-                : t("traffic.table.statusTooltip", { status: record.status })
+          <div>
+            <div>
+              {t("traffic.table.rulesMatched", {
+                count: record.matched_rule_count,
+              })}
+            </div>
+            {record.matched_protocols.length > 0 && (
+              <div style={{ marginTop: 4 }}>
+                {record.matched_protocols.join(", ")}
+              </div>
+            )}
+          </div>
         }
       >
-        <div
-          data-testid={
-            breakpointPhase
-              ? `breakpoint-${breakpointPhase}-indicator`
-              : undefined
-          }
-          style={{
-            width: breakpointPhase ? 22 : 8,
-            height: breakpointPhase ? 18 : 8,
-            borderRadius: breakpointPhase ? 4 : "50%",
-            fontSize: 9,
-            fontWeight: 600,
-            lineHeight: "18px",
-            textAlign: "center",
-            color: "inherit",
-            backgroundColor: breakpointPhase
-              ? "transparent"
-              : record._statusDotColor || DEFAULT_STATUS_DOT_COLOR,
-            boxShadow: breakpointPhase
-              ? `inset 0 0 0 1px ${_textSecondary}`
-              : undefined,
-          }}
-        >
-          {breakpointPhase === "request"
-            ? t("traffic.table.reqShort")
-            : breakpointPhase === "response"
-              ? t("traffic.table.resShort")
-              : null}
-        </div>
+        <Badge count={record.matched_rule_count} size="small" color="blue">
+          <ThunderboltOutlined style={{ fontSize: 14, color: "#1890ff" }} />
+        </Badge>
       </Tooltip>
+    ) : (
+      <span style={{ color: textSecondary }}>-</span>
     ),
-  },
-  {
-    key: "protocol",
-    titleKey: "traffic.column.protocol",
-    width: 70,
-    render: (record) => (
-      <Tag
-        color={record.is_h3 ? "purple" : "default"}
-        style={{ margin: 0, fontSize: 11 }}
-      >
-        {record._displayProtocol || record.protocol || "-"}
-      </Tag>
-    ),
-  },
-  {
-    key: "method",
-    titleKey: "traffic.column.method",
-    width: 70,
-    render: (record) => (
-      <Tag
-        color={record._methodColor || "default"}
-        style={{ margin: 0, fontSize: 11 }}
-      >
-        {record.method}
-      </Tag>
-    ),
-  },
-  {
-    key: "status",
-    titleKey: "traffic.column.status",
-    width: 55,
-    align: "center",
-    render: (record, textSecondary) =>
-      record.status > 0 ? (
-        <Tag
-          color={record._statusColor || "default"}
-          style={{ margin: 0, fontSize: 11 }}
-        >
-          {record.status}
-        </Tag>
-      ) : (
-        <span style={{ color: textSecondary }}>-</span>
-      ),
-  },
-  {
-    key: "client",
-    titleKey: "traffic.column.client",
-    width: 140,
-    render: (record, textSecondary) => (
-      <div
-        style={{
-          display: "flex",
-          alignItems: "center",
-          gap: 4,
-          overflow: "hidden",
-        }}
-        title={record._clientTooltip || record.client_ip || "-"}
-      >
-        {record.client_app && (
-          <AppIcon
-            appName={record.client_app}
-            size={16}
-            style={{ flexShrink: 0 }}
-          />
-        )}
-        <span
-          style={{
-            ...ellipsisStyle,
-            fontSize: 11,
-            lineHeight: "16px",
-            color: textSecondary,
-          }}
-        >
-          {record._clientDisplay ||
-            record.client_app ||
-            record.client_ip ||
-            "-"}
-        </span>
-      </div>
-    ),
-  },
-  {
-    key: "account_name",
-    titleKey: "traffic.column.account",
-    width: 100,
-    render: (record, textSecondary) =>
-      record.account_name ? (
-        <Tag
-          color="blue"
-          style={{ margin: 0, fontSize: 11, maxWidth: "100%" }}
-          title={record.account_name}
-        >
-          <span style={ellipsisStyle}>{record.account_name}</span>
-        </Tag>
-      ) : (
-        <span style={{ color: textSecondary }}>-</span>
-      ),
-  },
-  {
-    key: "listener_port",
-    titleKey: "traffic.column.port",
-    width: 70,
-    align: "center",
-    render: (record, textSecondary) =>
-      record.listener_port ? (
-        <Tag style={{ margin: 0, fontSize: 11 }}>{record.listener_port}</Tag>
-      ) : (
-        <span style={{ color: textSecondary }}>-</span>
-      ),
-  },
-  {
-    key: "rules",
-    titleKey: "traffic.column.rules",
-    width: 60,
-    align: "center",
-    render: (record, textSecondary, _rowIndex, _breakpointPhase, t) =>
-      record.has_rule_hit ? (
-        <Tooltip
-          title={
-            <div>
-              <div>{t("traffic.table.rulesMatched", { count: record.matched_rule_count })}</div>
-              {record.matched_protocols.length > 0 && (
-                <div style={{ marginTop: 4 }}>
-                  {record.matched_protocols.join(", ")}
-                </div>
-              )}
-            </div>
-          }
-        >
-          <Badge count={record.matched_rule_count} size="small" color="blue">
-            <ThunderboltOutlined style={{ fontSize: 14, color: "#1890ff" }} />
-          </Badge>
-        </Tooltip>
-      ) : (
-        <span style={{ color: textSecondary }}>-</span>
-      ),
-  },
-  {
-    key: "host",
-    titleKey: "traffic.column.host",
-    width: 160,
-    render: (record, textSecondary) => (
+  host: (record, textSecondary) => (
+    <span
+      style={{ ...ellipsisStyle, fontSize: 12, color: textSecondary }}
+      title={record.host}
+    >
+      {record.host}
+    </span>
+  ),
+  path: (record, textSecondary) => (
+    <span
+      style={{ ...ellipsisStyle, fontSize: 12, color: textSecondary }}
+      title={record.path}
+    >
+      {record.path}
+    </span>
+  ),
+  content_type: (record, textSecondary) => (
+    <span style={{ fontSize: 11, color: textSecondary }}>
+      {record._contentTypeShort || "-"}
+    </span>
+  ),
+  response_size: (record, textSecondary) => (
+    <span style={{ fontSize: 11, color: textSecondary }}>
+      {record._displaySize || "-"}
+    </span>
+  ),
+  start_time: (record, textSecondary) => {
+    const time = formatTimestamp(record.timestamp);
+    return (
       <span
-        style={{ ...ellipsisStyle, fontSize: 12, color: textSecondary }}
-        title={record.host}
+        style={{ fontSize: 11, fontFamily: "monospace", color: textSecondary }}
+        title={time}
       >
-        {record.host}
+        {time}
       </span>
-    ),
+    );
   },
-  {
-    key: "path",
-    titleKey: "traffic.column.path",
-    width: "auto",
-    minWidth: 250,
-    render: (record, textSecondary) => (
+  end_time: (record, textSecondary) => {
+    const time =
+      record.duration_ms > 0
+        ? formatTimestamp(record.timestamp + record.duration_ms)
+        : "-";
+    return (
       <span
-        style={{ ...ellipsisStyle, fontSize: 12, color: textSecondary }}
-        title={record.path}
+        style={{ fontSize: 11, fontFamily: "monospace", color: textSecondary }}
+        title={time}
       >
-        {record.path}
+        {time}
       </span>
-    ),
+    );
   },
-  {
-    key: "content_type",
-    titleKey: "traffic.column.type",
-    width: 80,
-    render: (record, textSecondary) => (
-      <span style={{ fontSize: 11, color: textSecondary }}>
-        {record._contentTypeShort || "-"}
-      </span>
-    ),
-  },
-  {
-    key: "response_size",
-    titleKey: "traffic.column.size",
-    width: 65,
-    align: "right",
-    render: (record, textSecondary) => (
-      <span style={{ fontSize: 11, color: textSecondary }}>
-        {record._displaySize || "-"}
-      </span>
-    ),
-  },
-  {
-    key: "duration_ms",
-    titleKey: "traffic.column.time",
-    width: 55,
-    align: "right",
-    render: (record, textSecondary) => (
-      <Tooltip title={formatDurationDetailed(record.duration_ms)}>
-        <span
-          style={{
-            fontSize: 11,
-            color: record.duration_ms > 1000 ? "#faad14" : textSecondary,
-          }}
-        >
-          {formatDurationCompact(record.duration_ms)}
-        </span>
-      </Tooltip>
-    ),
-  },
-  {
-    key: "start_time",
-    titleKey: "traffic.column.startTime",
-    width: 160,
-    render: (record, textSecondary) => {
-      const time = formatTimestamp(record.timestamp);
-      return (
-        <span
-          style={{ fontSize: 11, fontFamily: "monospace", color: textSecondary }}
-          title={time}
-        >
-          {time}
-        </span>
-      );
-    },
-  },
-  {
-    key: "end_time",
-    titleKey: "traffic.column.endTime",
-    width: 160,
-    render: (record, textSecondary) => {
-      const time =
-        record.duration_ms > 0
-          ? formatTimestamp(record.timestamp + record.duration_ms)
-          : "-";
-      return (
-        <span
-          style={{ fontSize: 11, fontFamily: "monospace", color: textSecondary }}
-          title={time}
-        >
-          {time}
-        </span>
-      );
-    },
-  },
-];
-
-for (const col of columns) {
-  columnStyles.push(getColumnStyle(col));
-}
+};
 
 const baseRowStyle: CSSProperties = {
-  display: "flex",
+  display: "grid",
+  gridTemplateColumns: "var(--traffic-grid)",
   alignItems: "center",
   height: ROW_HEIGHT,
   maxHeight: ROW_HEIGHT,
   minHeight: ROW_HEIGHT,
-  minWidth: TABLE_MIN_WIDTH,
   boxSizing: "border-box",
   cursor: "pointer",
   position: "absolute",
@@ -450,6 +327,7 @@ const baseCellStyle: CSSProperties = {
 };
 
 interface TableRowProps {
+  columns: TrafficColumn[];
   record: TrafficSummary;
   breakpointPhase?: "request" | "response";
   liveNow: number;
@@ -476,6 +354,7 @@ export const areTrafficRowPropsEqual = (
   prev: TableRowProps,
   next: TableRowProps,
 ): boolean => {
+  if (prev.columns !== next.columns) return false;
   if (prev.isSelected !== next.isSelected) return false;
   if (prev.isMultiSelected !== next.isMultiSelected) return false;
   if (prev.isImported !== next.isImported) return false;
@@ -512,8 +391,13 @@ export const areTrafficRowPropsEqual = (
   if (prevRecord.frame_count !== nextRecord.frame_count) return false;
   if (prevRecord.content_type !== nextRecord.content_type) return false;
   if (prevRecord.has_rule_hit !== nextRecord.has_rule_hit) return false;
-  if (prevRecord.matched_rule_count !== nextRecord.matched_rule_count) return false;
-  if (prevRecord.matched_protocols.join(",") !== nextRecord.matched_protocols.join(",")) return false;
+  if (prevRecord.matched_rule_count !== nextRecord.matched_rule_count)
+    return false;
+  if (
+    prevRecord.matched_protocols.join(",") !==
+    nextRecord.matched_protocols.join(",")
+  )
+    return false;
   if (prevRecord.end_time !== nextRecord.end_time) return false;
   if (
     prevRecord.socket_status?.send_bytes !==
@@ -530,6 +414,7 @@ export const areTrafficRowPropsEqual = (
 };
 
 const TableRow = memo(function TableRow({
+  columns,
   record,
   breakpointPhase,
   liveNow,
@@ -590,12 +475,13 @@ const TableRow = memo(function TableRow({
       onDoubleClick={onRowDoubleClick}
       onContextMenu={onRowContextMenu}
     >
-      {columns.map((col, colIndex) => (
+      {columns.map(({ key }) => (
         <div
-          key={col.key}
-          style={{ ...baseCellStyle, ...columnStyles[colIndex] }}
+          key={key}
+          data-column-key={key}
+          style={{ ...baseCellStyle, justifyContent: cellAlignment(key) }}
         >
-          {col.key === "duration_ms" ? (
+          {key === "duration_ms" ? (
             <Tooltip title={formatDurationDetailed(durationMs)}>
               <span
                 style={{
@@ -607,7 +493,7 @@ const TableRow = memo(function TableRow({
               </span>
             </Tooltip>
           ) : (
-            col.render(record, textSecondary, rowIndex, breakpointPhase, t)
+            renderers[key](record, textSecondary, rowIndex, breakpointPhase, t)
           )}
         </div>
       ))}
@@ -668,6 +554,7 @@ const keyframesStyle = `
 
 export default function VirtualTrafficTable({
   data,
+  onOpenColumnSettings,
   breakpointPhases,
   onSelect,
   onDoubleClick,
@@ -689,6 +576,18 @@ export default function VirtualTrafficTable({
 }: VirtualTrafficTableProps) {
   const { t } = useI18n();
   const { token } = theme.useToken();
+  const columns = useTrafficColumnStore((state) =>
+    onOpenColumnSettings ? state.columns : defaultColumns,
+  );
+  const visibleColumns = useMemo(
+    () => columns.filter((column) => column.visible),
+    [columns],
+  );
+  const [preview, setPreview] = useState<WidthPreview>();
+  const layout = useMemo(
+    () => columnLayout(visibleColumns, preview),
+    [visibleColumns, preview],
+  );
   const hasLiveDuration = useMemo(
     () => data.some((record) => isLiveStreamingTraffic(record)),
     [data],
@@ -788,7 +687,6 @@ export default function VirtualTrafficTable({
         ? [contextMenu.record]
         : [];
 
-  // eslint-disable-next-line react-hooks/incompatible-library
   const rowVirtualizer = useVirtualizer({
     count: data.length,
     getScrollElement: () => parentRef.current,
@@ -878,32 +776,35 @@ export default function VirtualTrafficTable({
     }
   }, [loadingMore]);
 
-  const handleWheel = useCallback((event: React.WheelEvent<HTMLDivElement>) => {
-    if (
-      event.deltaY >= 0 ||
-      !parentRef.current ||
-      parentRef.current.scrollTop >= SCROLL_THRESHOLD ||
-      loadingMore ||
-      loadRequestPendingRef.current ||
-      !onLoadOlder ||
-      !hasOlder
-    ) {
-      return;
-    }
+  const handleWheel = useCallback(
+    (event: React.WheelEvent<HTMLDivElement>) => {
+      if (
+        event.deltaY >= 0 ||
+        !parentRef.current ||
+        parentRef.current.scrollTop >= SCROLL_THRESHOLD ||
+        loadingMore ||
+        loadRequestPendingRef.current ||
+        !onLoadOlder ||
+        !hasOlder
+      ) {
+        return;
+      }
 
-    const firstVisible = rowVirtualizer.getVirtualItems()[0];
-    const anchor = firstVisible ? data[firstVisible.index] : data[0];
-    if (anchor) {
-      const rowStart = ROW_HEIGHT + (firstVisible?.start ?? 0);
-      pendingScrollAnchorRef.current = {
-        id: anchor.id,
-        offset: parentRef.current.scrollTop - rowStart,
-      };
-    }
-    hasLeftTopRef.current = true;
-    loadRequestPendingRef.current = true;
-    onLoadOlder();
-  }, [data, hasOlder, loadingMore, onLoadOlder, rowVirtualizer]);
+      const firstVisible = rowVirtualizer.getVirtualItems()[0];
+      const anchor = firstVisible ? data[firstVisible.index] : data[0];
+      if (anchor) {
+        const rowStart = ROW_HEIGHT + (firstVisible?.start ?? 0);
+        pendingScrollAnchorRef.current = {
+          id: anchor.id,
+          offset: parentRef.current.scrollTop - rowStart,
+        };
+      }
+      hasLeftTopRef.current = true;
+      loadRequestPendingRef.current = true;
+      onLoadOlder();
+    },
+    [data, hasOlder, loadingMore, onLoadOlder, rowVirtualizer],
+  );
 
   useEffect(() => {
     if (
@@ -922,7 +823,9 @@ export default function VirtualTrafficTable({
 
     const pendingAnchor = pendingScrollAnchorRef.current;
     if (pendingAnchor && parentRef.current) {
-      const anchorIndex = data.findIndex((record) => record.id === pendingAnchor.id);
+      const anchorIndex = data.findIndex(
+        (record) => record.id === pendingAnchor.id,
+      );
       pendingScrollAnchorRef.current = null;
       if (anchorIndex >= 0) {
         parentRef.current.scrollTop =
@@ -936,8 +839,15 @@ export default function VirtualTrafficTable({
     const windowFirstChanged = previousWindowFirstIdRef.current !== data[0]?.id;
     const currentAnchor = currentScrollAnchorRef.current;
     previousWindowFirstIdRef.current = data[0]?.id;
-    if (windowFirstChanged && !isAtBottomRef.current && currentAnchor && parentRef.current) {
-      const anchorIndex = data.findIndex((record) => record.id === currentAnchor.id);
+    if (
+      windowFirstChanged &&
+      !isAtBottomRef.current &&
+      currentAnchor &&
+      parentRef.current
+    ) {
+      const anchorIndex = data.findIndex(
+        (record) => record.id === currentAnchor.id,
+      );
       if (anchorIndex >= 0) {
         parentRef.current.scrollTop =
           ROW_HEIGHT + anchorIndex * ROW_HEIGHT + currentAnchor.offset;
@@ -1091,50 +1001,14 @@ export default function VirtualTrafficTable({
         backgroundColor: token.colorBgContainer,
       },
       tableInner: {
-        minWidth: TABLE_MIN_WIDTH,
         display: "flex",
         flexDirection: "column" as const,
         height: "fit-content",
         minHeight: "100%",
         backgroundColor: token.colorBgContainer,
       },
-      header: {
-        display: "flex",
-        alignItems: "center",
-        height: ROW_HEIGHT,
-        minWidth: TABLE_MIN_WIDTH,
-        borderBottom: `1px solid ${token.colorBorderSecondary}`,
-        backgroundColor: token.colorBgContainer,
-        fontSize: 12,
-        fontWeight: 500,
-        color: token.colorTextSecondary,
-        position: "sticky" as const,
-        top: 0,
-        zIndex: 2,
-        flexShrink: 0,
-      },
-      headerCell: {
-        padding: "0 8px",
-        overflow: "hidden",
-        textOverflow: "ellipsis",
-        whiteSpace: "nowrap" as const,
-      },
-      sequenceHeader: {
-        display: "flex",
-        alignItems: "baseline",
-        justifyContent: "flex-end",
-        gap: 4,
-        width: "100%",
-        fontFamily: "monospace",
-      },
-      sequenceHeaderCount: {
-        fontSize: 10,
-        fontWeight: 400,
-        color: token.colorTextTertiary,
-      },
       virtualList: {
         width: "100%",
-        minWidth: TABLE_MIN_WIDTH,
         position: "relative" as const,
         willChange: "transform",
         contain: "strict",
@@ -1196,36 +1070,6 @@ export default function VirtualTrafficTable({
     [token],
   );
 
-  const headerCells = useMemo(
-    () =>
-      columns.map((col, index) => (
-        <div
-          key={col.key}
-          style={{ ...styles.headerCell, ...columnStyles[index] }}
-        >
-          {col.key === "sequence" ? (
-            <div style={styles.sequenceHeader}>
-              <span>{col.titleKey ? t(col.titleKey) : col.title}</span>
-              <span style={styles.sequenceHeaderCount}>
-                {data.length.toLocaleString()}
-              </span>
-            </div>
-          ) : col.titleKey ? (
-            t(col.titleKey)
-          ) : (
-            col.title
-          )}
-        </div>
-      )),
-    [
-      t,
-      data.length,
-      styles.headerCell,
-      styles.sequenceHeader,
-      styles.sequenceHeaderCount,
-    ],
-  );
-
   const virtualItems = rowVirtualizer.getVirtualItems();
 
   return (
@@ -1244,8 +1088,22 @@ export default function VirtualTrafficTable({
         onWheel={handleWheel}
         data-testid="traffic-table-scroll"
       >
-        <div style={styles.tableInner}>
-          <div style={styles.header}>{headerCells}</div>
+        <div
+          style={
+            {
+              ...styles.tableInner,
+              minWidth: layout.minWidth,
+              "--traffic-grid": layout.gridTemplateColumns,
+              "--traffic-row-height": `${ROW_HEIGHT}px`,
+            } as CSSProperties
+          }
+        >
+          <TrafficTableHeader
+            columns={visibleColumns}
+            count={data.length}
+            openSettings={onOpenColumnSettings}
+            onPreview={setPreview}
+          />
 
           {data.length === 0 ? (
             <div style={styles.emptyState} data-testid="traffic-empty">
@@ -1264,12 +1122,16 @@ export default function VirtualTrafficTable({
                 return (
                   <TableRow
                     key={virtualRow.key}
+                    columns={visibleColumns}
                     record={record}
                     breakpointPhase={breakpointPhases?.get(record.id)}
                     liveNow={liveNow}
                     isSelected={record.id === selectedId}
                     isMultiSelected={selectedIds.includes(record.id)}
-                    isImported={record.id.startsWith("OUT-") || record.client_app === "Bifrost Import"}
+                    isImported={
+                      record.id.startsWith("OUT-") ||
+                      record.client_app === "Bifrost Import"
+                    }
                     translateY={virtualRow.start}
                     rowIndex={virtualRow.index}
                     borderColor={token.colorBorderSecondary}
@@ -1281,7 +1143,9 @@ export default function VirtualTrafficTable({
                     evenBg={token.colorBgContainer}
                     oddBg={token.colorFillQuaternary}
                     textSecondary={token.colorTextSecondary}
-                    onRowClick={(e) => handleRowClick(e, record, virtualRow.index)}
+                    onRowClick={(e) =>
+                      handleRowClick(e, record, virtualRow.index)
+                    }
                     onRowDoubleClick={() => onDoubleClick?.(record)}
                     onRowContextMenu={(e) => handleContextMenu(e, record)}
                   />
@@ -1320,7 +1184,9 @@ export default function VirtualTrafficTable({
             size="small"
             style={{ backgroundColor: "#fff", color: token.colorPrimary }}
           >
-            <span style={{ color: "#fff", fontSize: 13 }}>{t("traffic.table.newTraffic")}</span>
+            <span style={{ color: "#fff", fontSize: 13 }}>
+              {t("traffic.table.newTraffic")}
+            </span>
           </Badge>
           <ArrowDownOutlined style={{ fontSize: 14 }} />
         </div>

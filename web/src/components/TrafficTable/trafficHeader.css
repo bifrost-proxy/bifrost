@@ -1,0 +1,70 @@
+.traffic-header {
+  display: grid;
+  grid-template-columns: var(--traffic-grid);
+  height: var(--traffic-row-height);
+  position: sticky;
+  top: 0;
+  z-index: 2;
+  flex-shrink: 0;
+  font-size: 12px;
+  font-weight: 500;
+}
+
+.traffic-heading {
+  min-width: 0;
+  position: relative;
+}
+
+.traffic-heading-label {
+  height: 100%;
+  padding: 0 8px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  line-height: calc(var(--traffic-row-height) - 1px);
+}
+
+.traffic-heading-label[draggable="true"] {
+  user-select: none;
+  cursor: grab;
+}
+
+.traffic-sequence {
+  display: flex;
+  align-items: baseline;
+  justify-content: flex-end;
+  gap: 4px;
+  font-family: monospace;
+}
+
+.traffic-sequence > span:last-child {
+  font-size: 10px;
+  font-weight: 400;
+}
+
+.traffic-resizer {
+  position: absolute;
+  inset: 0 0 0 auto;
+  width: 8px;
+  cursor: col-resize;
+  touch-action: none;
+  user-select: none;
+}
+
+.traffic-resizer::after {
+  content: "";
+  position: absolute;
+  inset: 8px 0 8px auto;
+  width: 1px;
+  background: currentColor;
+  opacity: 0;
+}
+
+.traffic-header:hover .traffic-resizer::after {
+  opacity: 0.24;
+}
+
+.traffic-resizer:is(:hover, :focus-visible, :active)::after {
+  width: 2px;
+  opacity: 1;
+}

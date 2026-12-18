@@ -94,6 +94,7 @@ See [`design/asr-daily-agent-pipeline.md`](design/asr-daily-agent-pipeline.md) f
 - TLS interception with CA generation, dynamic certificates, rule-level intercept or passthrough, and explicit unsafe upstream certificate allowance per rule.
 - Rules engine for routing, request/response rewriting, injection, delay, throttling, mock responses, and scripts.
 - Built-in Web UI for rule editing, traffic inspection, script management, and request replay.
+- Customize the Network table from **Column settings** in the toolbar or by right-clicking the header. Toggle columns, drag headers or handles to reorder, and drag a header edge to resize. Double-click an edge to reset one width. Layouts are saved locally. **Restore defaults** resets the entire layout.
 - Breakpoint support for pausing matched HTTP requests or responses, editing headers/body, then resuming.
 - Resource risk warnings for body/ws file writers and file-handle pressure in the Performance page and `/_bifrost/api/system/memory`.
 - QuickJS-based script sandbox with `reqScript`, `resScript`, and `decode` support.
