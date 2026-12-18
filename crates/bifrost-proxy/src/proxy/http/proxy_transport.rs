@@ -49,7 +49,7 @@ fn settings(
     let Some(profile) = query.strip_prefix("env=") else {
         if url.scheme() != "https" {
             return Err(BifrostError::Config(
-                "Certificate pins require HTTPS".into(),
+                "pin-sha256 and ca-sha256 require HTTPS".into(),
             ));
         }
         let digest = parse_pin(query)?;
