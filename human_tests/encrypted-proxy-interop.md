@@ -62,6 +62,13 @@ Expect 96 single-user and 66 multi-user checks per client. Confirm that each val
 3. Through both SOCKS5 and HTTP CONNECT, send 8 MiB to a loopback echo server. Pause before reading the response, then compare all bytes. Repeat with parallel connections using Shadowsocks and Trojan. Verify that the response arrives before closing the write side.
 4. Stop the Bifrost server during an established TCP exchange. Verify that the application observes EOF or a connection error. Restart the server on the same ports and repeat the exchange without restarting the client. Reopen any UDP association whose SOCKS5 control connection closed.
 
+## TC-EPI-10 — Account certificates in the CLI and Web UI
+
+1. In a fresh data directory, start the CLI on loopback with separate HTTPS, Trojan and multi-user Shadowsocks listeners. Use temporary test credentials, disable system proxy changes and skip certificate installation.
+2. Use `account add --password-stdin` for two users and rotate one password with `account update --password-stdin`. Check that `account list --json` shows password presence only.
+3. Run `account certificates --json`. For both `--protocol https` and `--protocol trojan`, compare `--pin-only` with the SHA-256 of the DER certificate exported by `--output`. Expect exactly two public CAs, no private keys, passwords or Shadowsocks certificate.
+4. Open Settings → Access Control in Chinese and English. Expand each certificate, check the name and pin, download its CA, and compare it with the corresponding active listener CA. Do not install any certificate.
+
 ## Cleanup
 
 The harness stops its child processes and deletes the temporary profiles, keys and data directories. Confirm that no test listeners remain. The test leaves system proxy settings unchanged.

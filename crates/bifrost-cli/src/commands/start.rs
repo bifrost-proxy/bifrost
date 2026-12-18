@@ -2695,16 +2695,14 @@ fn parse_proxy_users(proxy_users: &[String]) -> bifrost_core::Result<Vec<UserPas
 
     for proxy_user in proxy_users {
         let Some((username, password)) = proxy_user.split_once(':') else {
-            return Err(bifrost_core::BifrostError::Config(format!(
-                "Invalid --proxy-user value '{}', expected USER:PASS",
-                proxy_user
-            )));
+            return Err(bifrost_core::BifrostError::Config(
+                "Invalid --proxy-user value, expected USER:PASS".into(),
+            ));
         };
         if username.is_empty() || password.is_empty() {
-            return Err(bifrost_core::BifrostError::Config(format!(
-                "Invalid --proxy-user value '{}', username and password must be non-empty",
-                proxy_user
-            )));
+            return Err(bifrost_core::BifrostError::Config(
+                "Invalid --proxy-user value, username and password must be non-empty".into(),
+            ));
         }
         if !usernames.insert(username.to_string()) {
             return Err(bifrost_core::BifrostError::Config(format!(
@@ -4908,6 +4906,7 @@ mod tests {
         let users = vec!["invalid".to_string()];
         let err = parse_proxy_users(&users).unwrap_err();
         assert!(format!("{err}").contains("expected USER:PASS"));
+        assert!(!format!("{err}").contains("invalid"));
     }
 
     #[test]

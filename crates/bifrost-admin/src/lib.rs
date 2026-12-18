@@ -111,6 +111,7 @@ pub mod voice {
     };
     pub use crate::handlers::voice_stateful::{run_stateful_worker_stdio, StatefulVoiceConfig};
 }
+pub use handlers::cert::ProxyCertificate;
 pub use ip_tls_pending::{IpTlsPendingManager, PendingIpTls, PendingIpTlsEvent};
 pub use metrics::{
     start_metrics_collector_task, MetricsCollector, MetricsSnapshot, TrafficType,

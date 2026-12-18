@@ -1188,6 +1188,25 @@ fn generate_paths() -> serde_json::Value {
                 }
             }
         },
+        "/api/cert/proxy": {
+            "get": {
+                "tags": ["Cert"],
+                "summary": "Public CA certificates of active HTTPS proxy and Trojan listeners",
+                "operationId": "getProxyCertificates",
+                "responses": {"200": {
+                    "description": "Active TLS listeners and their public trust material",
+                    "content": {"application/json": {"schema": {
+                        "type": "array", "items": {"type": "object", "properties": {
+                            "protocol": {"type": "string", "enum": ["https", "trojan"]},
+                            "address": {"type": "string"},
+                            "server_name": {"type": "string"},
+                            "ca_pin": {"type": "string"},
+                            "ca_pem": {"type": "string"}
+                        }}
+                    }}}
+                }}
+            }
+        },
         "/api/cert/install": {
             "post": {
                 "tags": ["Cert"],

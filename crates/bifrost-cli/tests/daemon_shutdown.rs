@@ -283,6 +283,47 @@ mod unix_tests {
                     }
                     sleep(Duration::from_millis(50));
                 }
+                let account = |args: &[&str]| {
+                    bifrost_command()
+                        .env("BIFROST_DATA_DIR", data.path())
+                        .args(["-p", &main.1.to_string(), "account", "certificates"])
+                        .args(args)
+                        .output()
+                        .unwrap()
+                };
+                let listed = account(&["--json"]);
+                assert!(listed.status.success());
+                let listed = String::from_utf8(listed.stdout).unwrap();
+                assert!(!listed.contains("PRIVATE KEY") && !listed.contains(&password));
+                let entries: Vec<bifrost_admin::ProxyCertificate> =
+                    serde_json::from_str(&listed).unwrap();
+                let selected = ["--protocol", "trojan", "--pin-only"];
+                let pin = account(&selected);
+                if scheme == "trojan" {
+                    assert!(pin.status.success());
+                    assert_eq!(entries.len(), 1);
+                    let cert = &entries[0];
+                    assert_eq!(cert.protocol, "trojan");
+                    assert_eq!(cert.address.to_string(), upstream);
+                    assert_eq!(cert.server_name, main.0);
+                    assert_eq!(String::from_utf8(pin.stdout).unwrap().trim(), cert.ca_pin);
+                    let out = data.path().join("export.crt");
+                    let args = ["--protocol", "trojan", "--output", out.to_str().unwrap()];
+                    assert!(account(&args).status.success());
+                    assert!(!account(&args).status.success());
+                    assert_eq!(std::fs::read_to_string(&out).unwrap(), cert.ca_pem);
+                    let digest = bifrost_tls::parse_cert_info(&out)
+                        .unwrap()
+                        .fingerprint_sha256
+                        .replace(':', "")
+                        .to_lowercase();
+                    assert_eq!(cert.ca_pin, format!("ca-sha256={digest}"));
+                    assert!(account(&[]).status.success());
+                } else {
+                    assert!(entries.is_empty());
+                    assert!(!pin.status.success());
+                    assert!(account(&[]).status.success());
+                }
                 let origin = TcpListener::bind("127.0.0.1:0").unwrap();
                 origin.set_nonblocking(true).unwrap();
                 let addr = origin.local_addr().unwrap();

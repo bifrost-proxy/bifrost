@@ -4,6 +4,8 @@
 
 Routing rules decide the upstream target or downstream proxy path.
 
+[Proxy protocols, accounts and certificates](./proxy-setup.md) covers the complete server and client setup.
+
 ## Common Protocols
 
 ```txt

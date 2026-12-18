@@ -21,6 +21,7 @@ editLink: false
 
 ## 文档导航
 
+- [代理协议、账号与证书配置](./proxy-setup)
 - 匹配模式详解：[patterns.md](./patterns)
 - 规则优先级与执行顺序：[rule-priority.md](./rule-priority)
 - 路由与转发规则：[routing.md](./routing)

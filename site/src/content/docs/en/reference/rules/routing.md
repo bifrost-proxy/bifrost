@@ -11,6 +11,8 @@ editLink: false
 
 Routing rules decide the upstream target or downstream proxy path.
 
+[Proxy protocols, accounts and certificates](./proxy-setup) covers the complete server and client setup.
+
 ## Common Protocols
 
 ```txt

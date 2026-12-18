@@ -253,6 +253,23 @@ impl ExtraListeners {
     }
 
     pub async fn serve(self, server: &ProxyServer) -> Result<()> {
+        if let Some(state) = server.admin_state() {
+            let mut certificates = Vec::new();
+            for (protocol, listener) in [
+                ("https", self.https.as_ref()),
+                ("trojan", self.trojan.as_ref().map(|(tls, _)| tls)),
+            ] {
+                if let Some(listener) = listener {
+                    certificates.push(bifrost_admin::ProxyCertificate::new(
+                        protocol,
+                        listener.listener.local_addr()?,
+                        &listener.identity.name,
+                        listener.identity.ca.certificate_der()?.as_ref(),
+                    ));
+                }
+            }
+            *state.proxy_certificates.write() = certificates;
+        }
         let mut tasks = futures_util::stream::FuturesUnordered::new();
         use futures_util::{FutureExt, StreamExt};
         if let Some(https) = self.https {

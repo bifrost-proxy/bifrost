@@ -25,6 +25,7 @@ The top-level help intentionally stays short. Exact flag parsing is defined by e
 
 | Command | Purpose |
 | --- | --- |
+| `account` | Manage proxy accounts, rotate passwords and export HTTPS and Trojan public CAs. See [Proxy protocols, accounts and certificates](./rules/proxy-setup). |
 | `start` | Start the HTTP/HTTPS/SOCKS5 proxy with TLS, system proxy, rules, and access control options. |
 | `stop`, `restart`, `status` | Manage the service lifecycle. |
 | `rule` | Add, update, enable, disable, reorder, and inspect local rules. |

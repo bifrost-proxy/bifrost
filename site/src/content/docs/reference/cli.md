@@ -41,6 +41,7 @@ bifrost <command> <subcommand> --help
 
 | 命令 | 用途 | 本文档位置 |
 | --- | --- | --- |
+| `account` | 管理代理账号、更新密码、查看及导出 HTTPS 和 Trojan 公开 CA | [代理协议、账号与证书配置](./rules/proxy-setup) |
 | `start` | 启动 HTTP/HTTPS/SOCKS5 代理，可配置 TLS 拦截、系统代理、规则、访问控制 | [`start` 命令](#start-命令) |
 | `stop` / `restart` / `status` | 停止、重启、查看代理状态 | [服务管理](#服务管理) |
 | `rule` | 管理本地规则：新增、更新、启停、排序、查看运行时 active 视图 | [规则管理](#规则管理) |
@@ -172,7 +173,7 @@ bifrost start --rules "example.com host://127.0.0.1:3000"
 bifrost start --rules-file ./my-rules.txt
 bifrost start --access-mode whitelist --whitelist "192.168.1.100,10.0.0.0/8"
 bifrost start --allow-lan
-bifrost start --proxy-user admin:password123
+bifrost start -H 127.0.0.1 -p 9900 --access-mode local_only --no-system-proxy
 bifrost start --system-proxy
 bifrost start --disable-badge-injection
 bifrost start --enable-badge-injection

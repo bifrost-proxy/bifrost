@@ -12,6 +12,23 @@ pub fn handle_account_command(action: AccountCommands, host: &str, port: u16) ->
     let client = ConfigApiClient::new(host, port);
     match action {
         AccountCommands::List { json } => list_accounts(&client, json),
+        AccountCommands::Certificates {
+            protocol,
+            output,
+            pin_only,
+            json,
+        } => {
+            let certificates: Vec<bifrost_admin::ProxyCertificate> = client
+                .get_public("/cert/proxy")
+                .map_err(BifrostError::Config)?;
+            show_certificates(
+                certificates,
+                protocol.as_deref(),
+                output.as_deref(),
+                pin_only,
+                json,
+            )
+        }
         AccountCommands::Add {
             username,
             password,
@@ -70,6 +87,53 @@ pub fn handle_account_command(action: AccountCommands, host: &str, port: u16) ->
             Ok(())
         }
     }
+}
+
+fn show_certificates(
+    mut certificates: Vec<bifrost_admin::ProxyCertificate>,
+    protocol: Option<&str>,
+    output: Option<&std::path::Path>,
+    pin_only: bool,
+    json: bool,
+) -> Result<()> {
+    use std::io::Write;
+
+    if let Some(protocol) = protocol {
+        certificates.retain(|cert| cert.protocol == protocol);
+        if certificates.is_empty() {
+            return Err(BifrostError::Config(format!(
+                "No active {protocol} listener"
+            )));
+        }
+    }
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&certificates)
+                .map_err(|e| BifrostError::Config(e.to_string()))?
+        );
+    } else if certificates.is_empty() {
+        println!("No active HTTPS proxy or Trojan listener. Shadowsocks does not use a CA.");
+    } else {
+        for cert in certificates {
+            if let Some(path) = output {
+                std::fs::File::create_new(path)?.write_all(cert.ca_pem.as_bytes())?;
+                println!(
+                    "Saved the public {} CA to {}",
+                    cert.protocol,
+                    path.display()
+                );
+            } else if pin_only {
+                println!("{}", cert.ca_pin);
+            } else {
+                println!(
+                    "{}  {}  {}  {}",
+                    cert.protocol, cert.address, cert.server_name, cert.ca_pin
+                );
+            }
+        }
+    }
+    Ok(())
 }
 
 fn list_accounts(client: &ConfigApiClient, json: bool) -> Result<()> {

@@ -2414,6 +2414,22 @@ pub enum WhitelistCommands {
 
 #[derive(Subcommand, Clone)]
 pub enum AccountCommands {
+    #[command(about = "Show the public CAs for active HTTPS proxy and Trojan listeners")]
+    Certificates {
+        #[arg(long, value_parser = ["https", "trojan"], help = "Select a listener protocol")]
+        protocol: Option<String>,
+        #[arg(long, requires = "protocol", conflicts_with_all = ["json", "pin_only"], help = "Save the public CA to a new PEM file without installing it")]
+        output: Option<PathBuf>,
+        #[arg(
+            long,
+            requires = "protocol",
+            conflicts_with = "json",
+            help = "Print only the ca-sha256 profile value"
+        )]
+        pin_only: bool,
+        #[arg(long, help = "Include public PEM certificates in JSON output")]
+        json: bool,
+    },
     #[command(about = "List proxy username/password accounts")]
     List {
         #[arg(long, help = "Output in JSON format")]

@@ -4,6 +4,7 @@
 
 This directory describes rule protocols by category. Start with [Rule syntax](../rule.md), [Matching patterns](../pattern.md), and [Operation reference](../operation.md), then use the category pages below.
 
+- [Proxy protocols, accounts and certificates](./proxy-setup.md)
 - [Routing rules](./routing.md), including `proxy`, `proxy-https`, `pac` and [Shadowsocks and Trojan over TCP and UDP](./routing.md#native-shadowsocks-and-trojan)
 - [Request modification rules](./request-modification.md)
 - [Response modification rules](./response-modification.md)
