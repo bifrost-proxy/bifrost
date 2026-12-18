@@ -30,13 +30,13 @@ enum UdpRoute {
 // Keep an association per downstream client, destination and selected upstream.
 // Dropping the relay aborts its workers and closes their upstream sockets.
 #[derive(Default)]
-struct EncryptedFlows {
+pub(crate) struct EncryptedFlows {
     senders: HashMap<(SocketAddr, String, u16, String), mpsc::Sender<Vec<u8>>>,
     workers: tokio::task::JoinSet<()>,
 }
 
 impl EncryptedFlows {
-    fn forward(
+    pub(crate) fn forward(
         &mut self,
         client: SocketAddr,
         rule: String,
@@ -408,11 +408,7 @@ impl UdpRelay {
                                 listener_port,
                             );
                         }
-                        UdpFlow {
-                            rx,
-                            session,
-                            admin: admin_state.clone(),
-                        }
+                        UdpFlow::socks(rx, session, admin_state.clone())
                     });
                     return Ok(());
                 }
@@ -727,11 +723,7 @@ mod tests {
         );
         let id = session.req_id.clone();
         let (tx, rx) = mpsc::channel(1);
-        let flow = UdpFlow {
-            rx,
-            session,
-            admin: Some(state.clone()),
-        };
+        let flow = UdpFlow::socks(rx, session, Some(state.clone()));
         tx.try_send(vec![1, 2, 3]).unwrap();
         drop(flow);
         let record = harness.traffic_db.get_by_id(&id).unwrap();

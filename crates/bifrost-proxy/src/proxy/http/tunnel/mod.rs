@@ -41,7 +41,7 @@ mod io;
 
 pub use self::bidirectional::{tunnel_bidirectional_with_cancel, TunnelStats};
 pub use self::cert::SingleCertResolver;
-use self::host_rule::parse_host_rule;
+pub(crate) use self::host_rule::parse_host_rule;
 use self::io::{BufferedIo, CombinedAsyncRw};
 
 use super::body_metadata::{

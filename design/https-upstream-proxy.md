@@ -17,3 +17,11 @@
 The client sends the target during connection setup. A Shadowsocks 2022 header without application data needs nonempty padding. Use the protocol library for encryption, identity keys and replay checks, and validate the echoed request salt before returning any payload. Origin TLS uses the resolved request policy after the encrypted tunnel opens. Proxy trust and credentials stay independent. Direct SOCKS5 UDP keeps separate relay sockets for each downstream address and destination address family.
 
 First review the framing, nonce check, origin policy and UDP session key with the proxy library tests. Then run TC-EPI-11 and TC-EPI-12, the sing-box matrix and the rule suites, checking failed credentials and both address families. Update the routing references, run rust-project-validate and make coverage-changed, then check the 90% changed-line gate in CI.
+
+## Trojan ingress routing
+
+Resolve the authenticated destination before looking it up locally. Use the same synthetic HTTP or HTTPS authority as SOCKS, with CONNECT for streams and GET for UDP packets. Port 443 selects HTTPS. An active host override takes priority over a proxy. Keep the destination domain for the next hop. No payload inspection or certificate interception is needed.
+
+The TCP path shares the upstream CONNECT dialer. Each Trojan UDP association owns a bounded set of encrypted workers keyed by destination and upstream, plus a bounded reply queue. Only the association loop writes the downstream stream, preserving partially read frames when replies arrive. Dropping the association cancels its workers. A failed upstream never triggers a direct retry. HTTP CONNECT cannot carry datagrams, so discard UDP matching an HTTP upstream.
+
+Use the loopback routing test to check selective forwarding, including a bad second-hop password and an unmatched direct destination. For IP-only requests use IP rules, as this path does not infer names from TLS or QUIC.

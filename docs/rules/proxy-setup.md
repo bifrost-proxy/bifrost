@@ -135,6 +135,12 @@ BIFROST_DATA_DIR="$HOME/.bifrost-client" bifrost start -H 127.0.0.1 -p 9901 --ru
 
 将应用的 HTTP 或 SOCKS5 代理指向 `127.0.0.1:9901`，访问匹配的目标。在客户端流量列表核对目标和命中规则。对于 UDP，检查同一会话的请求次数和上行、下行有效载荷字节数。
 
+### 在 Trojan 入口按域名选择下一跳
+
+在入口服务器上加载上面的规则，并将规则里的地址和环境变量改为实际的下一跳。不要把下一跳指向当前监听端口。客户端需要把目标域名交给 Trojan。只传 IP 时，入口只能用 IP 匹配，不会从 TLS 或 QUIC 还原域名。
+
+TCP 支持 HTTP、HTTPS、Shadowsocks 和 Trojan 上游。UDP 请使用 Shadowsocks 或 Trojan。命中 HTTP 或 HTTPS 上游的 UDP 包会被丢弃。上游连接失败不会改为直连。生效的 host 规则优先于上游规则，未命中规则的流量仍直连。
+
 ## 常见问题
 
 - **证书列表为空**。确认查询的是服务端管理端口，且 HTTPS 或 Trojan 独立端口已成功启动。仅启用 Shadowsocks 时列表为空是正常现象。

@@ -1,6 +1,6 @@
 use hyper::Uri;
 
-pub(super) fn parse_host_rule(host_rule: &str) -> Option<(String, Option<u16>, Option<String>)> {
+pub(crate) fn parse_host_rule(host_rule: &str) -> Option<(String, Option<u16>, Option<String>)> {
     let mut s = host_rule.trim();
     if s.is_empty() {
         return None;

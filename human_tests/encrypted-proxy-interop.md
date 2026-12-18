@@ -82,3 +82,13 @@ Use an isolated self-signed HTTPS origin via Shadowsocks and Trojan. Send an abs
 ## TC-EPI-12 — Direct UDP across address families
 
 Use a single SOCKS5 UDP association with no upstream rule. Alternate IPv4 and IPv6 loopback echo destinations, then send to localhost with both echo sockets listening. Check the source address, port and payload in each reply. Repeat on a dedicated SOCKS5 port.
+
+## TC-EPI-13 — Select a second hop at a Trojan listener
+
+Set BIFROST_BIN and SING_BOX_BIN to the two executables. Run
+`python3 -B e2e-tests/tests/test_trojan_routing.py` on a dual-stack machine.
+The test starts a sing-box SOCKS client and two Bifrost Trojan listeners with
+independent passwords and CA pins. Only localhost matches the ingress rule.
+With an invalid exit password, neither TCP nor UDP may reach the domain target.
+With the correct password, both must echo. The unmatched IPv4 target must echo
+in both runs. Expect four PASS lines.

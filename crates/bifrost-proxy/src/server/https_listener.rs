@@ -282,7 +282,7 @@ impl ExtraListeners {
         if let Some((tls, passwords)) = self.trojan {
             tasks.push(
                 tls.run(|listener, acceptor| async move {
-                    Ok(trojan::serve(listener, acceptor, passwords).await?)
+                    Ok(trojan::serve(listener, acceptor, passwords, server.rules.clone()).await?)
                 })
                 .boxed(),
             );

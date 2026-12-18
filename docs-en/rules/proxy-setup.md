@@ -135,6 +135,12 @@ BIFROST_DATA_DIR="$HOME/.bifrost-client" bifrost start -H 127.0.0.1 -p 9901 --ru
 
 Point your application's HTTP or SOCKS5 proxy to `127.0.0.1:9901` and open a matching destination. Check the destination and matched rules in the client's traffic list. For UDP, check the request count and uploaded and downloaded payload bytes on the same session.
 
+### Select the next hop at a Trojan listener
+
+Load these rules on the ingress server and set the addresses and environment variables to the actual next hop. Avoid pointing an upstream back to the same listener. The client must send the destination hostname for domain rules to match. With IP-only requests the listener matches IP rules and does not infer names from TLS or QUIC.
+
+TCP supports HTTP, HTTPS, Shadowsocks and Trojan upstreams. Use Shadowsocks or Trojan for UDP. The listener drops datagrams matching HTTP or HTTPS upstreams and never retries a failed upstream directly. An active host override takes precedence. Unmatched traffic remains direct.
+
 ## Troubleshooting
 
 - **Empty certificate list**. Check the server's management port and confirm that the HTTPS or Trojan listener started. Shadowsocks alone produces no certificates.
