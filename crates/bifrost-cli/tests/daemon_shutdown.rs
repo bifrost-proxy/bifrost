@@ -26,6 +26,79 @@ mod unix_tests {
         listener.local_addr().unwrap().port()
     }
 
+    #[test]
+    fn native_https_startup_validates_config_and_redacts_rules() {
+        let tmp = tempfile::tempdir().unwrap();
+        let launch = |addr: &str, name: Option<&str>| {
+            let data = tempfile::tempdir_in(tmp.path()).unwrap();
+            let mut command = bifrost_command();
+            command
+                .env("BIFROST_DATA_DIR", data.path())
+                .env("BIFROST_HTTPS_LISTEN", addr)
+                .env_remove("BIFROST_HTTPS_NAME")
+                .args([
+                    "start",
+                    "-H",
+                    "127.0.0.1",
+                    "-p",
+                    &free_loopback_port().to_string(),
+                    "--no-system-proxy",
+                    "--skip-cert-check",
+                    "--no-intercept",
+                    "--proxy-user",
+                    "demo:testpw",
+                    "--rules",
+                    "example.test proxy-https://user:private-test-password@localhost:443",
+                ])
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped());
+            if let Some(name) = name {
+                command.env("BIFROST_HTTPS_NAME", name);
+            }
+            let mut child = command.spawn().unwrap();
+            let mut ready = false;
+            for _ in 0..300 {
+                if child.try_wait().unwrap().is_some() {
+                    break;
+                }
+                if std::net::TcpStream::connect(addr).is_ok() {
+                    ready = true;
+                    break;
+                }
+                sleep(Duration::from_millis(50));
+            }
+            if ready {
+                let _ = kill(Pid::from_raw(child.id() as i32), Signal::SIGINT);
+                for _ in 0..100 {
+                    if child.try_wait().unwrap().is_some() {
+                        break;
+                    }
+                    sleep(Duration::from_millis(50));
+                }
+            }
+            let _ = child.kill();
+            let output = child.wait_with_output().unwrap();
+            let logs = format!(
+                "{}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert!(!logs.contains("private-test-password"));
+            (ready, logs)
+        };
+        assert!(launch("invalid", None)
+            .1
+            .contains("Invalid BIFROST_HTTPS_LISTEN"));
+        assert!(launch("127.0.0.1:0", None)
+            .1
+            .contains("Missing BIFROST_HTTPS_NAME"));
+        let (ready, logs) = launch(
+            &format!("127.0.0.1:{}", free_loopback_port()),
+            Some("localhost"),
+        );
+        assert!(ready, "{logs}");
+    }
+
     fn start_daemon(data_dir: &Path, log_dir: &Path) -> u16 {
         for _ in 0..10 {
             let port = free_loopback_port();

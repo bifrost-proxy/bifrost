@@ -117,6 +117,32 @@ mod tests {
     use sha2::{Digest, Sha256};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+    #[tokio::test(start_paused = true)]
+    async fn listener_rotates_every_24_hours() {
+        let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let https = HttpsListener::bind("127.0.0.1:0".parse().unwrap(), "localhost".into(), &dir)
+            .await
+            .unwrap();
+        let identity = https.identity.clone();
+        let leaf = || identity.current.read().unwrap().cert[0].clone();
+        let server =
+            tokio::spawn(
+                async move { https.serve(&ProxyServer::new(ProxyConfig::default())).await },
+            );
+        tokio::task::yield_now().await;
+        for _ in 0..2 {
+            let before = leaf();
+            tokio::time::advance(Duration::from_secs(86400 - 1)).await;
+            tokio::task::yield_now().await;
+            assert_eq!(before, leaf());
+            tokio::time::advance(Duration::from_secs(1)).await;
+            tokio::task::yield_now().await;
+            assert_ne!(before, leaf());
+        }
+        server.abort();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     #[tokio::test]
     async fn native_https_chain_authenticates_and_rotates_without_closing_tunnels() {
         let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
