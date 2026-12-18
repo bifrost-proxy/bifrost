@@ -12,13 +12,18 @@ use std::{
     time::Duration,
 };
 
-use bytes::BytesMut;
+use bytes::{BufMut, BytesMut};
+use rand::Rng;
 use shadowsocks::{
     config::{method_support_eih, ReplayAttackPolicy, ServerType, ServerUser, ServerUserManager},
     context::{Context, SharedContext},
     relay::{
         socks5::Address,
-        tcprelay::{proxy_stream::ProxyServerStream, utils::copy_bidirectional},
+        tcprelay::{
+            crypto_io::{CryptoRead, CryptoStream, CryptoWrite, StreamType},
+            proxy_stream::ProxyServerStream,
+            utils::copy_bidirectional,
+        },
         udprelay::{
             crypto_io::{
                 decrypt_client_payload, decrypt_server_payload, encrypt_client_payload,
@@ -28,7 +33,7 @@ use shadowsocks::{
             MAXIMUM_UDP_PAYLOAD_SIZE,
         },
     },
-    ProxyClientStream, ServerAddr, ServerConfig,
+    ServerAddr, ServerConfig,
 };
 use tokio::{
     io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf},
@@ -87,7 +92,8 @@ fn config(addr: impl Into<ServerAddr>, method: &str, password: &str) -> io::Resu
 
 #[derive(Debug)]
 pub(crate) struct ClientStream {
-    inner: ProxyClientStream<TcpStream>,
+    inner: CryptoStream<TcpStream>,
+    check_request_salt: bool,
     write_limit: usize,
 }
 
@@ -103,7 +109,20 @@ impl AsyncRead for ClientStream {
         cx: &mut TaskContext<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.inner).poll_read(cx, buf)
+        let before = buf.filled().len();
+        std::task::ready!(Pin::new(&mut self.inner).poll_read_decrypted(cx, &CLIENT, buf))?;
+        // Bind the first 2022 response to this request before exposing its payload.
+        if self.check_request_salt && buf.filled().len() > before {
+            if self.inner.received_request_nonce() != Some(self.inner.sent_nonce()) {
+                buf.set_filled(before);
+                return Poll::Ready(Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "Shadowsocks response salt does not match the request",
+                )));
+            }
+            self.check_request_salt = false;
+        }
+        Poll::Ready(Ok(()))
     }
 }
 
@@ -120,17 +139,17 @@ impl AsyncWrite for ClientStream {
         // append more data before retrying, but only that frame was encrypted.
         self.write_limit = self.write_limit.min(buf.len());
         let frame = &buf[..self.write_limit];
-        let written = std::task::ready!(Pin::new(&mut self.inner).poll_write(cx, frame))?;
+        let written = std::task::ready!(Pin::new(&mut self.inner).poll_write_encrypted(cx, frame))?;
         self.write_limit = usize::MAX;
         Poll::Ready(Ok(written))
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.inner).poll_flush(cx)
+        self.inner.poll_flush(cx).map_err(Into::into)
     }
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.inner).poll_shutdown(cx)
+        self.inner.poll_shutdown(cx).map_err(Into::into)
     }
 }
 
@@ -142,19 +161,35 @@ pub(crate) async fn client(
     port: u16,
 ) -> io::Result<ClientStream> {
     let config = config(stream.peer_addr()?, method, password)?;
-    let mut proxy =
-        ProxyClientStream::from_stream(CLIENT.clone(), stream, &config, target(host, port)?);
-    // A zero-length first write emits the address for server-first protocols.
-    // AEAD 2022 requires payload or nonempty padding, so wait for application data.
-    if !config.method().is_aead_2022() {
-        let _ = timeout(CONNECT_TIMEOUT, proxy.write(&[])).await??;
+    let addr = target(host, port)?;
+    let is_2022 = config.method().is_aead_2022();
+    let mut request = BytesMut::with_capacity(addr.serialized_len() + 2);
+    addr.write_to_buf(&mut request);
+    if is_2022 {
+        // A header-only 2022 request requires nonempty padding. The library's
+        // empty first write can select zero, which peers must reject.
+        let mut rng = rand::thread_rng();
+        let padding = rng.gen_range(1..=900u16);
+        request.put_u16(padding);
+        let start = request.len();
+        request.resize(start + usize::from(padding), 0);
+        rng.fill(&mut request[start..]);
     }
-    // The first AEAD 2022 frame must fit the destination header and the
-    // entire first application write in a single 16-bit payload.
-    Ok(ClientStream {
-        inner: proxy,
-        write_limit: 16 * 1024,
-    })
+    let mut proxy = ClientStream {
+        inner: CryptoStream::from_stream_with_identity(
+            &CLIENT,
+            stream,
+            StreamType::Client,
+            config.method(),
+            config.key(),
+            config.identity_keys(),
+            None,
+        ),
+        check_request_salt: is_2022,
+        write_limit: usize::MAX,
+    };
+    timeout(CONNECT_TIMEOUT, proxy.write_all(&request)).await??;
+    Ok(proxy)
 }
 
 async fn connected_udp(endpoint: impl tokio::net::ToSocketAddrs) -> io::Result<UdpSocket> {
@@ -428,7 +463,7 @@ impl Listener {
 mod tests {
     use super::*;
     use base64::{engine::general_purpose::STANDARD, Engine};
-    use shadowsocks::ProxySocket;
+    use shadowsocks::{ProxyClientStream, ProxySocket};
     use tokio::io::AsyncReadExt;
 
     const KEY_128: &str = "AAECAwQFBgcICQoLDA0ODw==";
@@ -436,7 +471,43 @@ mod tests {
     const LOCAL: &str = "127.0.0.1:0";
 
     #[tokio::test]
-    async fn large_first_write_arrives_intact_with_the_address_header() -> io::Result<()> {
+    async fn response_must_echo_the_request_salt() -> io::Result<()> {
+        let listener = TcpListener::bind(LOCAL).await?;
+        let addr = listener.local_addr()?;
+        let method = "2022-blake3-aes-128-gcm";
+        let cfg = config(addr, method, KEY_128)?;
+        let mut proxy = client(
+            TcpStream::connect(addr).await?,
+            method,
+            KEY_128,
+            "localhost",
+            80,
+        )
+        .await?;
+        let (peer, _) = listener.accept().await?;
+        let mut server = CryptoStream::from_stream(
+            &context(ServerType::Server),
+            peer,
+            StreamType::Server,
+            cfg.method(),
+            cfg.key(),
+        );
+        let mut unrelated = proxy.inner.sent_nonce().to_vec();
+        unrelated[0] ^= 1;
+        server.set_request_nonce(&unrelated);
+        std::future::poll_fn(|cx| Pin::new(&mut server).poll_write_encrypted(cx, b"welcome"))
+            .await?;
+        let mut reply = vec![42];
+        let error = timeout(CONNECT_TIMEOUT, proxy.read_buf(&mut reply))
+            .await?
+            .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(reply, [42]);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn large_first_write_arrives_intact_after_the_address_header() -> io::Result<()> {
         let listener = bind(
             LOCAL.parse().unwrap(),
             "2022-blake3-aes-256-gcm",
@@ -566,9 +637,12 @@ mod tests {
         let udp = UdpSocket::bind(dst).await?;
         let stream = TcpStream::connect(addr).await?;
         let mut io = client(stream, method, pass, "127.0.0.1", dst.port()).await?;
-        io.write_all(b"message").await?;
-        let (mut peer, _) = origin.accept().await?;
+        let (mut peer, _) = timeout(CONNECT_TIMEOUT, origin.accept()).await??;
+        peer.write_all(b"welcome").await?;
         let mut buf = [0; 7];
+        io.read_exact(&mut buf).await?;
+        assert_eq!(&buf, b"welcome");
+        io.write_all(b"message").await?;
         peer.read_exact(&mut buf).await?;
         assert_eq!(&buf, b"message");
         peer.write_all(b"respond").await?;

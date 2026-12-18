@@ -122,7 +122,7 @@ def read_exact(stream, count):
     return bytes(data)
 
 
-def probe(port, udp, reject, destination, server):
+def probe(port, udp, reject, destination, server, *, server_first=False):
     # Both clients accept local SOCKS5. Check the target itself because a client
     # can acknowledge CONNECT before the encrypted peer validates credentials.
     kind = socket.SOCK_DGRAM if udp else socket.SOCK_STREAM
@@ -160,7 +160,7 @@ def probe(port, udp, reject, destination, server):
                 bound = read_exact(control, 6)
                 if udp:
                     client.sendto(b"\x00\x00\x00" + address + payload, (HOST, int.from_bytes(bound[4:], "big")))
-                else:
+                elif not server_first:
                     control.sendall(payload)
             except (ConnectionError, socket.timeout):
                 if not reject or udp:
@@ -186,6 +186,12 @@ def probe(port, udp, reject, destination, server):
                 peer, _ = target.accept()
                 with peer:
                     peer.settimeout(5)
+                    if server_first:
+                        # A server greeting must arrive before any application write.
+                        greeting = b"220 ready\r\n"
+                        peer.sendall(greeting)
+                        assert read_exact(control, len(greeting)) == greeting, "TCP greeting mismatch"
+                        control.sendall(payload)
                     assert read_exact(peer, len(payload)) == payload, "TCP target payload mismatch"
                     peer.sendall(payload)
                     assert read_exact(control, len(payload)) == payload, "TCP reply mismatch"
@@ -282,7 +288,8 @@ def run_case(directory, bf, sb, method, role, destinations, multi_user=False):
             with downstream:
                 for udp in (False, True):
                     for destination in destinations:
-                        probe(local, udp, reject, destination, server)
+                        probe(local, udp, reject, destination, server,
+                              server_first=role != "server" and not (udp or reject))
                         print("PASS", method or protocol, "Bifrost", role,
                               destination, "UDP" if udp else "TCP",
                               label, flush=True)

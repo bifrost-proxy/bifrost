@@ -592,6 +592,7 @@ async fn send_request_via_upstream_proxy(
     target_uri: Uri,
     mut parts: hyper::http::request::Parts,
     outgoing_body: BoxBody,
+    upstream_unsafe_ssl: bool,
 ) -> Result<Response<BoxBody>> {
     let proxy_url = build_proxy_rule_url(proxy_rule)?;
     let target_authority = target_uri
@@ -621,7 +622,8 @@ async fn send_request_via_upstream_proxy(
     }
 
     let (stream, auth) = if proxy_transport::is_tunnel(proxy_rule) {
-        let stream = proxy_transport::open_http_tunnel(&proxy_url, &parts.uri).await?;
+        let stream =
+            proxy_transport::open_http_tunnel(&proxy_url, &parts.uri, upstream_unsafe_ssl).await?;
         // The peer delivers bytes directly to the origin, which expects origin-form.
         parts.uri = Uri::builder()
             .path_and_query(parts.uri.path_and_query().map_or("/", |v| v.as_str()))
@@ -3136,6 +3138,7 @@ pub async fn handle_http_request(
                 proxy_target_uri,
                 outgoing_parts,
                 outgoing_body,
+                upstream_unsafe_ssl,
             )
             .await
             {
@@ -3266,6 +3269,7 @@ pub async fn handle_http_request(
                 proxy_target_uri,
                 outgoing_parts,
                 outgoing_body,
+                upstream_unsafe_ssl,
             )
             .await
             {
@@ -7452,7 +7456,7 @@ mod coverage_boost {
             .unwrap();
         let (parts, body) = req.into_parts();
 
-        let resp = send_request_via_upstream_proxy(&proxy_rule, target_uri, parts, body)
+        let resp = send_request_via_upstream_proxy(&proxy_rule, target_uri, parts, body, false)
             .await
             .expect("proxy request should succeed");
 
@@ -7476,7 +7480,8 @@ mod coverage_boost {
 
         let target_uri: Uri = "/relative-only".parse().unwrap();
 
-        let result = send_request_via_upstream_proxy(proxy_rule, target_uri, parts, body).await;
+        let result =
+            send_request_via_upstream_proxy(proxy_rule, target_uri, parts, body, false).await;
         assert!(result.is_err());
         let err = result.err().unwrap();
         match err {
@@ -10914,6 +10919,7 @@ mod coverage_90_wave {
             "/relative".parse().unwrap(),
             parts,
             crate::server::empty_body(),
+            false,
         )
         .await
         .unwrap_err();
@@ -10932,6 +10938,7 @@ mod coverage_90_wave {
             "http://target.test/path".parse().unwrap(),
             parts,
             crate::server::empty_body(),
+            false,
         )
         .await
         .unwrap_err();

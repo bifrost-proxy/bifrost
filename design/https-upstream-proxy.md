@@ -11,3 +11,9 @@
 ## HTTPS 管理入口的首次信任
 
 各监听端口按实际绑定的端口校验管理请求的 Host，沿用管理端的远程访问开关和身份验证。设置中的访问控制页与 CLI 使用同一份运行中监听器的公开 CA。CLI 支持把 PEM 写到标准输出，用户可以通过已核验的 SSH 连接在本地保存证书。客户端须独立核对指纹后再信任，避免从未经验证的页面同时获取证书和信任依据。
+
+## Encrypted upstream regression checks
+
+The client sends the target during connection setup. A Shadowsocks 2022 header without application data needs nonempty padding. Use the protocol library for encryption, identity keys and replay checks, and validate the echoed request salt before returning any payload. Origin TLS uses the resolved request policy after the encrypted tunnel opens. Proxy trust and credentials stay independent. Direct SOCKS5 UDP keeps separate relay sockets for each downstream address and destination address family.
+
+First review the framing, nonce check, origin policy and UDP session key with the proxy library tests. Then run TC-EPI-11 and TC-EPI-12, the sing-box matrix and the rule suites, checking failed credentials and both address families. Update the routing references, run rust-project-validate and make coverage-changed, then check the 90% changed-line gate in CI.

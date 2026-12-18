@@ -236,20 +236,31 @@ fn origin_target(uri: &hyper::Uri) -> Result<(&str, u16, bool)> {
 pub(super) async fn open_http_tunnel(
     url: &Url,
     uri: &hyper::Uri,
+    upstream_unsafe_ssl: bool,
 ) -> Result<Either<ProxyStream, Box<TlsStream<ProxyStream>>>> {
     let (host, port, https) = origin_target(uri)?;
     let stream = open_tunnel(url, host, port).await?;
     if !https {
         return Ok(Either::Left(stream));
     }
+    let tls = origin_tls(stream, host, upstream_unsafe_ssl).await?;
+    Ok(Either::Right(Box::new(tls)))
+}
+
+// Apply the origin policy only after the proxy has authenticated.
+async fn origin_tls(
+    stream: ProxyStream,
+    host: &str,
+    upstream_unsafe_ssl: bool,
+) -> Result<TlsStream<ProxyStream>> {
     let name = ServerName::try_from(host.to_owned())
         .map_err(|_| BifrostError::Tls("Invalid origin server name".into()))?;
-    let connector = TlsConnector::from(super::get_tls_client_config_http1_only(false));
-    let tls = tokio::time::timeout(Duration::from_secs(10), connector.connect(name, stream))
+    let connector =
+        TlsConnector::from(super::get_tls_client_config_http1_only(upstream_unsafe_ssl));
+    tokio::time::timeout(Duration::from_secs(10), connector.connect(name, stream))
         .await
         .map_err(|_| BifrostError::Tls("Origin TLS handshake timed out".into()))?
-        .map_err(|e| BifrostError::Tls(format!("Origin TLS handshake failed: {e}")))?;
-    Ok(Either::Right(Box::new(tls)))
+        .map_err(|e| BifrostError::Tls(format!("Origin TLS handshake failed: {e}")))
 }
 
 pub(crate) async fn associate(rule: &str, host: &str, port: u16, flow: UdpFlow) -> Result<()> {
@@ -365,6 +376,27 @@ mod tests {
         let error = connect(&url).await.unwrap_err().to_string();
         assert!(error.contains(&addr.to_string()), "{error}");
         assert!(!error.contains("private-password"));
+    }
+
+    #[tokio::test]
+    async fn self_signed_origin_requires_explicit_opt_in() {
+        crate::ensure_crypto_provider();
+        let generator = DynamicCertGenerator::new(generate_root_ca().unwrap().into());
+        let key = generator.generate_for_domain("127.0.0.1").unwrap();
+        let acceptor = TlsAcceptor::from(TlsConfig::build_server_config(&key).unwrap());
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        for allow in [false, true, false] {
+            let tcp = TcpStream::connect(listener.local_addr().unwrap())
+                .await
+                .unwrap();
+            let (peer, _) = listener.accept().await.unwrap();
+            let (client, server) = tokio::join!(
+                origin_tls(Either::Left(tcp), "127.0.0.1", allow),
+                acceptor.accept(peer),
+            );
+            assert_eq!(client.is_ok(), allow);
+            assert_eq!(server.is_ok(), allow);
+        }
     }
 
     #[tokio::test]

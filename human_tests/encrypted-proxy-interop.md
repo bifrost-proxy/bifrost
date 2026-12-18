@@ -72,3 +72,13 @@ Expect 96 single-user and 66 multi-user checks per client. Confirm that each val
 ## Cleanup
 
 The harness stops its child processes and deletes the temporary profiles, keys and data directories. Confirm that no test listeners remain. The test leaves system proxy settings unchanged.
+
+## TC-EPI-11 — Server greetings and independent TLS policies
+
+Run the dual-stack matrix for both client and pair roles. For each successful Shadowsocks TCP connection with Bifrost as the client, verify the target can send a greeting before the application sends any bytes. Verify normal payload delivery immediately afterwards, including both AES 2022 users.
+
+Use an isolated self-signed HTTPS origin via Shadowsocks and Trojan. Send an absolute HTTPS URL with the default policy, then with a matching upstreamUnsafeSsl rule and with the global unsafe-ssl flag in separate test instances. Expect rejection by default and a valid origin response in both opt-in cases. Repeat with an incorrect Trojan CA pin. The origin must receive no requests even with origin verification disabled.
+
+## TC-EPI-12 — Direct UDP across address families
+
+Use a single SOCKS5 UDP association with no upstream rule. Alternate IPv4 and IPv6 loopback echo destinations, then send to localhost with both echo sockets listening. Check the source address, port and payload in each reply. Repeat on a dedicated SOCKS5 port.

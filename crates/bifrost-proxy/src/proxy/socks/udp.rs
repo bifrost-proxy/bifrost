@@ -179,9 +179,12 @@ fn generate_udp_session_id() -> String {
     format!("UDP-{:06}", id)
 }
 
+// A single SOCKS5 association can alternate between IPv4 and IPv6 destinations.
+type DirectSessions = Arc<RwLock<HashMap<(SocketAddr, bool), UdpSession>>>;
+
 pub struct UdpRelay {
     bind_addr: SocketAddr,
-    sessions: Arc<RwLock<HashMap<SocketAddr, UdpSession>>>,
+    sessions: DirectSessions,
     shutdown_tx: Option<mpsc::Sender<()>>,
     rules: Option<Arc<dyn RulesResolver>>,
     proxy_config: Option<ProxyConfig>,
@@ -317,7 +320,7 @@ impl UdpRelay {
     async fn handle_packet(
         encrypted: &mut EncryptedFlows,
         relay_socket: &Arc<UdpSocket>,
-        sessions: &Arc<RwLock<HashMap<SocketAddr, UdpSession>>>,
+        sessions: &DirectSessions,
         data: &[u8],
         src_addr: SocketAddr,
         rules: &Option<Arc<dyn RulesResolver>>,
@@ -473,17 +476,21 @@ impl UdpRelay {
             }
         };
 
-        let existing = sessions.read().await.get(&src_addr).cloned();
+        let ipv6 = target_addr.is_ipv6();
+        let key = (src_addr, ipv6);
+        let existing = sessions.read().await.get(&key).cloned();
         let session = if let Some(mut session) = existing {
             session.last_activity = Instant::now();
-            sessions.write().await.insert(src_addr, session.clone());
+            sessions.write().await.insert(key, session.clone());
             session
         } else {
-            let new_socket = UdpSocket::bind("0.0.0.0:0").await.map_err(|e| {
-                BifrostError::Network(format!("Failed to create relay socket: {}", e))
-            })?;
+            let new_socket = UdpSocket::bind(if ipv6 { "[::]:0" } else { "0.0.0.0:0" })
+                .await
+                .map_err(|e| {
+                    BifrostError::Network(format!("Failed to create relay socket: {}", e))
+                })?;
             let session = UdpSession::new(src_addr, Arc::new(new_socket));
-            sessions.write().await.insert(src_addr, session.clone());
+            sessions.write().await.insert(key, session.clone());
             if let Some(state) = admin_state {
                 session.record(state, &dest_addr, dest_port, rules, is_quic, listener_port);
             }
@@ -645,7 +652,7 @@ impl UdpRelay {
         response
     }
 
-    async fn cleanup_sessions(sessions: &Arc<RwLock<HashMap<SocketAddr, UdpSession>>>) {
+    async fn cleanup_sessions(sessions: &DirectSessions) {
         let now = Instant::now();
         let mut sessions_write = sessions.write().await;
         let before = sessions_write.len();
@@ -873,6 +880,36 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn one_client_reuses_a_relay_per_destination_family() {
+        let v4 = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let v6 = UdpSocket::bind("[::1]:0").await.unwrap();
+        let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let mut relay = UdpRelay::new("127.0.0.1:0".parse().unwrap());
+        let relay_addr = relay.start().await.unwrap();
+        let mut peers = HashMap::new();
+        timeout(Duration::from_secs(5), async {
+            for (n, target) in [&v4, &v6, &v4, &v6].into_iter().enumerate() {
+                let addr = target.local_addr().unwrap();
+                let packet = UdpRelay::build_udp_response(&addr.into(), &[n as u8]);
+                client.send_to(&packet, relay_addr).await.unwrap();
+                let mut buf = [0; 64];
+                let (len, peer) = target.recv_from(&mut buf).await.unwrap();
+                assert_eq!(&buf[..len], &[n as u8]);
+                assert_eq!(peer.is_ipv6(), addr.is_ipv6());
+                assert_eq!(*peers.entry(addr).or_insert(peer), peer);
+                target.send_to(&buf[..len], peer).await.unwrap();
+                let (len, from) = client.recv_from(&mut buf).await.unwrap();
+                assert_eq!(from, relay_addr);
+                assert_eq!(&buf[..len], packet);
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(relay.sessions.read().await.len(), 2);
+        relay.shutdown().await;
+    }
+
+    #[tokio::test]
     async fn udp_relay_handles_invalid_packets_and_cleans_expired_sessions() {
         let relay_socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
         let sessions = Arc::new(RwLock::new(HashMap::new()));
@@ -934,7 +971,7 @@ mod tests {
 
         let session_socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
         sessions.write().await.insert(
-            source,
+            (source, false),
             UdpSession {
                 client_addr: source,
                 relay_socket: session_socket,

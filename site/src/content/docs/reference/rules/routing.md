@@ -372,7 +372,7 @@ export BIFROST_TROJAN_NAME=127.0.0.1
 export BIFROST_TROJAN_PASSWORD='<separate shared secret>'
 ```
 
-Shadowsocks 在同一端口监听 TCP 和 UDP。单用户客户端使用与服务端相同的加密方法和密码。对于 2022 系列方法，Bifrost 客户端会在首次发送应用数据时一并发送目标地址。如果协议要求服务端先发送欢迎消息，请选择其他方法。
+Shadowsocks 在同一端口监听 TCP 和 UDP。单用户客户端使用与服务端相同的加密方法和密码。Bifrost 客户端在建立连接时发送目标地址，所有支持的加密方法（包括 Shadowsocks 2022）均允许应用先接收服务端的欢迎消息。
 
 | 加密方法 | 密码格式 |
 | --- | --- |

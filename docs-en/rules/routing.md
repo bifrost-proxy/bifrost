@@ -111,7 +111,7 @@ export BIFROST_TROJAN_NAME=127.0.0.1
 export BIFROST_TROJAN_PASSWORD='<separate shared secret>'
 ```
 
-Shadowsocks binds TCP and UDP on the same port. Single-user clients use the server method and password. For 2022 methods the Bifrost client sends the target with the first application write, so choose a different method for protocols that wait for a server greeting.
+Shadowsocks binds TCP and UDP on the same port. Single-user clients use the server method and password. The Bifrost client sends the target address during connection setup for all supported methods, including Shadowsocks 2022. Applications can wait for a server greeting before sending data.
 
 | Methods | Password |
 | --- | --- |
