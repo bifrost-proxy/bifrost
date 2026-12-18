@@ -42,7 +42,7 @@ use tokio::sync::{oneshot, RwLock, Semaphore};
 use tokio_rustls::rustls::ServerConfig as RustlsServerConfig;
 use tracing::{debug, error, info, warn};
 
-use socket2::{Domain, Protocol as SocketProtocol, Socket, Type};
+use socket2::{Domain, Protocol as SocketProtocol, SockRef, Socket, Type};
 
 use crate::dns::DnsResolver;
 use crate::proxy::http::{
@@ -688,6 +688,21 @@ pub struct ProxyServer {
     proxy_auth_rate_limiter: Arc<ProxyAuthRateLimiter>,
 }
 
+pub(crate) async fn accept_proxy_client(
+    listener: &TcpListener,
+) -> std::io::Result<(TcpStream, SocketAddr)> {
+    let (stream, peer_addr) = listener.accept().await?;
+    enable_client_nodelay(&SockRef::from(&stream), peer_addr);
+    Ok((stream, peer_addr))
+}
+
+fn enable_client_nodelay(socket: &Socket, peer_addr: SocketAddr) {
+    // Keep small response chunks from waiting for the client's delayed ACK.
+    if let Err(error) = socket.set_nodelay(true) {
+        warn!(%peer_addr, %error, "Failed to enable TCP_NODELAY on proxy client connection");
+    }
+}
+
 impl ProxyServer {
     pub fn new(config: ProxyConfig) -> Self {
         let admin_security_config = AdminSecurityConfig::new(config.port);
@@ -944,7 +959,7 @@ impl ProxyServer {
         let mut last_emfile_warn = Instant::now() - Duration::from_secs(60);
 
         loop {
-            let (stream, peer_addr) = match listener.accept().await {
+            let (stream, peer_addr) = match accept_proxy_client(&listener).await {
                 Ok(conn) => {
                     if consecutive_errors > 0 {
                         info!(
@@ -2175,6 +2190,63 @@ mod tests {
     use bifrost_tls::{generate_root_ca, init_crypto_provider, DynamicCertGenerator, SniResolver};
     use hyper::header::{CONTENT_TYPE, LOCATION};
     use hyper::StatusCode;
+
+    #[tokio::test]
+    async fn accepted_proxy_client_has_tcp_nodelay() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client = TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (accepted, peer) = accept_proxy_client(&listener).await.unwrap();
+
+        assert_eq!(peer, client.local_addr().unwrap());
+        assert!(accepted.nodelay().unwrap());
+    }
+
+    #[tokio::test]
+    async fn unsupported_nodelay_leaves_the_socket_usable() {
+        // A datagram socket rejects TCP options without invalidating its descriptor.
+        let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = socket.local_addr().unwrap();
+        let borrowed = SockRef::from(&socket);
+        assert!(borrowed.set_nodelay(true).is_err());
+        enable_client_nodelay(&borrowed, addr);
+        assert_eq!(socket.local_addr().unwrap(), addr);
+    }
+
+    #[tokio::test]
+    async fn both_proxy_listeners_negotiate_socks5() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        for dedicated in [false, true] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let serve = async {
+                if dedicated {
+                    SocksServer::new(SocksConfig::default())
+                        .serve(listener)
+                        .await
+                } else {
+                    ProxyServer::new(ProxyConfig::default())
+                        .serve(listener)
+                        .await
+                }
+            };
+            let handshake = async {
+                let mut stream = TcpStream::connect(addr).await.unwrap();
+                stream.write_all(&[5, 1, 0]).await.unwrap();
+                let mut reply = [0; 2];
+                stream.read_exact(&mut reply).await.unwrap();
+                assert_eq!(reply, [5, 0]);
+            };
+            tokio::select! {
+                result = serve => panic!("proxy stopped during handshake: {result:?}"),
+                result = tokio::time::timeout(Duration::from_secs(5), handshake) => {
+                    result.expect("SOCKS5 handshake timed out");
+                }
+            }
+        }
+    }
 
     #[derive(Clone)]
     struct StaticStatusRules;
