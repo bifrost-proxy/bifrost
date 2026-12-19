@@ -95,8 +95,8 @@ main() {
     TEST_DATA_DIR="$(mktemp -d)"
     export BIFROST_DATA_DIR="$TEST_DATA_DIR"
 
-    RUST_LOG=info "$BIFROST_BIN" start -p "$ADMIN_PORT" \
-        --host 127.0.0.1 --yes --skip-cert-check --no-system-proxy --no-tray \
+    BIFROST_DISABLE_TRAY=1 RUST_LOG=info "$BIFROST_BIN" start -p "$ADMIN_PORT" \
+        --host 127.0.0.1 --yes --skip-cert-check --no-system-proxy \
         >"${TEST_DATA_DIR}/bifrost.log" 2>&1 &
     BIFROST_PID=$!
 
