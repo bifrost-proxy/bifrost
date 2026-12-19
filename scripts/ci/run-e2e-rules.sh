@@ -10,8 +10,8 @@ bash scripts/run_all_e2e.sh --ci --skip-shell --skip-runner --skip-ui --skip-bui
 # The HTTP fixture runner cannot substitute these per-process ports or
 # verify the CONNECT, WebSocket, and encrypted UDP handshakes.
 case "$(uname -s)" in
-    Linux|Darwin)
-        python3 -Bu e2e-tests/tests/test_route_continuity.py
-        python3 -Bu e2e-tests/tests/test_automatic_proxy_recovery.py
-        ;;
+  Linux | Darwin)
+    python3 -Bu e2e-tests/tests/test_route_continuity.py
+    python3 -Bu e2e-tests/tests/test_automatic_proxy_recovery.py
+    ;;
 esac
