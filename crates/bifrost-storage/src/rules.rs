@@ -1,3 +1,6 @@
+// Legacy storage is being split by responsibility. Keep share naming in its own module.
+mod share;
+
 use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io::Write;
@@ -616,7 +619,7 @@ impl RulesStorage {
         expected.content = normalize_rule_content(&expected.content);
         let create_target = !self.exists(&renamed.name);
         if create_target {
-            self.stage_remote_rename(&expected)?
+            self.stage_rule(&expected)?
                 .persist_noclobber(self.rule_path(&expected.name))
                 .map_err(|error| BifrostError::Io(error.error))?;
         } else {
@@ -657,7 +660,7 @@ impl RulesStorage {
             .unwrap_or_else(|| BifrostError::Rule("source rule changed during rename".into())))
     }
 
-    fn stage_remote_rename(&self, target: &RuleFile) -> Result<tempfile::NamedTempFile> {
+    fn stage_rule(&self, target: &RuleFile) -> Result<tempfile::NamedTempFile> {
         let content = BifrostFileWriter::write_rules(&target.to_bifrost_meta(), &target.content);
         let mut temp = tempfile::NamedTempFile::new_in(&self.base_dir)?;
         temp.write_all(content.as_bytes())?;
@@ -692,7 +695,7 @@ impl RulesStorage {
         if target == expected && Some(spelling) == new.file_name() {
             return Ok(());
         }
-        let temp = self.stage_remote_rename(expected)?;
+        let temp = self.stage_rule(expected)?;
         // Rename the actual directory entry first. If writing the new contents
         // fails, the old metadata still identifies the source on the next pull.
         if Some(spelling) != new.file_name() {

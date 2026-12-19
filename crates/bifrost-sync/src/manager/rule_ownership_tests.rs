@@ -103,6 +103,19 @@ async fn manual_sync_stops_provider_fallback_on_binding_conflict() {
     for (response, expected_conflict) in [
         (wrong_name, Some("draft")),
         (rejected_create, Some("name already exists")),
+        (
+            ResponseTemplate::new(404).set_body_json(serde_json::json!({
+                "code": -10002, "message": "Validation not on name failed", "data": null
+            })),
+            Some("Validation not on name failed"),
+        ),
+        (ResponseTemplate::new(404), None),
+        (
+            ResponseTemplate::new(404).set_body_json(serde_json::json!({
+                "code": 404, "message": "not found"
+            })),
+            None,
+        ),
         (ResponseTemplate::new(409), Some("draft")),
         (ResponseTemplate::new(422), None),
         (ResponseTemplate::new(503), None),
@@ -1126,4 +1139,84 @@ async fn sync_rules_preserves_a_distinct_case_only_rename_target() {
     assert_eq!(storage.load("rules").unwrap(), owner);
     assert_eq!(storage.load("Rules").unwrap(), occupied);
     assert_eq!(server.received_requests().await.unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn legacy_share_collision_is_repaired_once_before_partial_failure_and_retry() {
+    use bifrost_core::rule_share::{content_sha256, imported_rule_description};
+    let server = MockServer::start().await;
+    let (_temp, cm, manager) = sync_manager_for_remote(&server.uri()).await;
+    let storage = cm.rules_storage().await;
+    let original = re("base", "share/demo", "# Original", "2026-01-02T00:00:00Z");
+    let taken = re(
+        "other",
+        "share/demo-2",
+        "# Different",
+        "2026-01-02T00:00:00Z",
+    );
+    let legacy = RuleFile::new("share/demo 2", "# Edited locally").with_description(Some(
+        imported_rule_description("demo", &content_sha256("# Share")),
+    ));
+    storage.save(&local_owner(&original)).unwrap();
+    storage.save(&legacy).unwrap();
+    let expected = re(
+        "new",
+        "share/demo-3",
+        &legacy.content,
+        "2026-01-02T00:00:00Z",
+    );
+    mock_rule_list(&server, &[original.clone(), taken.clone()]).await;
+    {
+        let _reject = Mock::given(method("POST"))
+            .and(path("/v4/env"))
+            .and(body_partial_json(
+                serde_json::json!({"user_id":"user-1","name":expected.name,"rule":legacy.content}),
+            ))
+            .respond_with(ResponseTemplate::new(404).set_body_json(serde_json::json!({
+                "code": -10002, "message":"Validation not on name failed","data":null
+            })))
+            .expect(1)
+            .mount_as_scoped(&server)
+            .await;
+        let failure = sync_test_rules(&manager).await.unwrap_err();
+        assert!(matches!(failure, BifrostError::Rule(_)));
+        for detail in [
+            "share/demo-3",
+            "404",
+            "-10002",
+            "Validation not on name failed",
+        ] {
+            assert!(failure.to_string().contains(detail), "{failure}");
+        }
+        let pending = storage.load(&expected.name).unwrap();
+        assert_eq!(pending.sync, legacy.sync);
+        assert_eq!(pending.content, legacy.content);
+        assert_eq!(storage.load(&taken.name).unwrap().content, taken.rule);
+        assert!(!storage.exists(&legacy.name));
+    }
+    mock_rule_create(&server, &expected).await;
+    sync_test_rules(&manager).await.unwrap();
+    server.verify().await;
+    server.reset().await;
+    mock_rule_list(
+        &server,
+        &[original.clone(), taken.clone(), expected.clone()],
+    )
+    .await;
+    sync_test_rules(&manager).await.unwrap();
+    assert!(server
+        .received_requests()
+        .await
+        .unwrap()
+        .iter()
+        .all(|req| req.method == "GET"));
+    for env in [&original, &taken, &expected] {
+        let rule = storage.load(&env.name).unwrap();
+        assert_eq!(rule.sync.remote_id.as_deref(), Some(env.id.as_str()));
+        assert_eq!(rule.content, env.rule);
+    }
+    assert_eq!(
+        storage.load(&expected.name).unwrap().sync.rule_id,
+        legacy.sync.rule_id
+    );
 }
