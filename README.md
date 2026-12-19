@@ -105,7 +105,7 @@ ASR Daily Agent 支持把日报拆成独立研究问题，由明确配置的 Cod
 ![metrics.png](assets/metrics.png)
 
 - 高性能代理内核：基于 Tokio + Hyper，支持高并发与连接复用
-- 多协议支持：HTTP/1.1、HTTP/2、HTTP/3、HTTPS、SOCKS5、Shadowsocks（TCP/UDP）、Trojan（TCP/UDP）、WebSocket、SSE、gRPC
+- 多协议支持：HTTP/1.1、HTTP/2、HTTP/3、HTTPS、SOCKS5、Shadowsocks（TCP/UDP）、Trojan（TCP/UDP）、[Hysteria 2、TUIC v5、WireGuard 入口](docs/rules/proxy-setup.md)（TCP/UDP）、WebSocket、SSE、gRPC
 - [分流与恢复](docs/rules/routing.md)支持订阅离线重启、热更新保留自动出口及 WebSocket 分流。
 - TLS 拦截能力：支持 CA 证书生成、按域名动态签发证书、按规则选择拦截/透传，并可对单条上游 HTTPS 规则显式允许不安全证书
 - 规则引擎：支持路由、请求/响应改写、注入、延迟、限速、Mock、脚本处理

@@ -1,0 +1,362 @@
+//! A point-to-point userspace WireGuard endpoint. No kernel interface or
+//! process-wide route changes. Each approved inner address belongs to one key.
+use super::{invalid, Flows, Routes, Session, MAX_FLOWS};
+use base64::{engine::general_purpose::STANDARD, Engine};
+use boringtun::{
+    noise::{Tunn, TunnResult},
+    x25519::{PublicKey, StaticSecret},
+};
+use futures_util::{SinkExt, StreamExt};
+use netstack_smoltcp::{Stack, StackBuilder};
+use shadowsocks::relay::socks5::Address;
+use std::{
+    io,
+    net::{IpAddr, SocketAddr},
+    time::Duration,
+};
+use tokio::{net::UdpSocket, sync::mpsc, task::JoinSet};
+
+pub(crate) struct Listener {
+    socket: UdpSocket,
+    tunnel: Box<Tunn>,
+    allowed: Vec<IpAddr>,
+    user: String,
+}
+
+fn key(value: &str) -> io::Result<[u8; 32]> {
+    let mut key = [0u8; 32];
+    if STANDARD
+        .decode_slice(value, &mut key)
+        .map_err(|_| invalid())?
+        != 32
+        || key == [0; 32]
+    {
+        return Err(invalid());
+    }
+    Ok(key)
+}
+impl Listener {
+    pub(crate) async fn bind(
+        addr: SocketAddr,
+        read: &impl Fn(&str) -> Option<String>,
+    ) -> io::Result<Self> {
+        let get = |k| read(k).ok_or_else(invalid);
+        let private = StaticSecret::from(key(&get("BIFROST_WIREGUARD_PRIVATE_KEY")?)?);
+        let peer = PublicKey::from(key(&get("BIFROST_WIREGUARD_PEER_PUBLIC_KEY")?)?);
+        if !private.diffie_hellman(&peer).was_contributory() || peer == PublicKey::from(&private) {
+            return Err(invalid());
+        }
+        let psk = read("BIFROST_WIREGUARD_PRESHARED_KEY")
+            .as_deref()
+            .map(key)
+            .transpose()?;
+        let allowed = get("BIFROST_WIREGUARD_PEER_IPS")?
+            .split(',')
+            .map(|s| s.trim().parse::<IpAddr>().map_err(|_| invalid()))
+            .collect::<io::Result<Vec<_>>>()?;
+        if allowed
+            .iter()
+            .any(|ip| ip.is_unspecified() || ip.is_multicast() || ip.is_loopback())
+        {
+            return Err(invalid());
+        }
+        let user = read("BIFROST_WIREGUARD_USER").unwrap_or_else(|| "peer".into());
+        if user.is_empty() || user.trim() != user {
+            return Err(invalid());
+        }
+        let tunnel = Box::new(Tunn::new(private, peer, psk, None, 1, None));
+        Ok(Self {
+            socket: UdpSocket::bind(addr).await?,
+            tunnel,
+            allowed,
+            user,
+        })
+    }
+    pub(crate) async fn serve(self, routes: Routes) -> io::Result<()> {
+        let (stack, runner, udp, tcp) = StackBuilder::default()
+            .enable_tcp(true)
+            .enable_udp(true)
+            .mtu(1280)
+            .build()?;
+        let session = routes.session("wireguard", &self.user, self.socket.local_addr()?);
+        let (mut writer, reader) = stack.split();
+        let (tx, mut rx) = mpsc::channel::<Vec<u8>>(128);
+        let feed = async move {
+            while let Some(packet) = rx.recv().await {
+                if let Err(error) = writer.send(packet).await {
+                    if error.kind() != io::ErrorKind::InvalidInput {
+                        return Err(error);
+                    }
+                    tracing::debug!("Dropped invalid inner WireGuard packet");
+                }
+            }
+            Ok::<_, io::Error>(())
+        };
+        tokio::select! {
+            r = self.transport(reader, tx) => r,
+            r = feed => r,
+            r = runner.ok_or_else(invalid)? => r,
+            r = streams(tcp.ok_or_else(invalid)?, session.clone()) => r,
+            r = datagrams(udp.ok_or_else(invalid)?, session.clone()) => r,
+        }
+    }
+
+    async fn receive(
+        &mut self,
+        mut input: &[u8],
+        addr: SocketAddr,
+        out: &mut [u8],
+        tx: &mpsc::Sender<Vec<u8>>,
+        peer: &mut Option<SocketAddr>,
+    ) -> io::Result<()> {
+        if input.is_empty() {
+            return Ok(());
+        }
+        loop {
+            match self.tunnel.decapsulate(Some(addr.ip()), input, out) {
+                TunnResult::WriteToNetwork(bytes) => {
+                    // An authenticated handshake response can change the destination.
+                    // A stateless cookie challenge must never move the current peer.
+                    if bytes.first() == Some(&2) {
+                        *peer = Some(addr);
+                    }
+                    self.socket.send_to(bytes, addr).await?;
+                    input = &[];
+                }
+                TunnResult::WriteToTunnelV4(pkt, src)
+                    if self.allowed.contains(&IpAddr::V4(src)) =>
+                {
+                    *peer = Some(addr);
+                    let _ = tx.try_send(pkt.to_vec());
+                    break;
+                }
+                TunnResult::WriteToTunnelV6(pkt, src)
+                    if self.allowed.contains(&IpAddr::V6(src)) =>
+                {
+                    *peer = Some(addr);
+                    let _ = tx.try_send(pkt.to_vec());
+                    break;
+                }
+                _ => break,
+            }
+        }
+        Ok(())
+    }
+
+    async fn transport(
+        mut self,
+        mut stack: futures_util::stream::SplitStream<Stack>,
+        tx: mpsc::Sender<Vec<u8>>,
+    ) -> io::Result<()> {
+        let mut peer = None;
+        let mut buf = vec![0; 65536];
+        let mut out = vec![0; 65536 + 64];
+        let mut tick = tokio::time::interval(Duration::from_millis(250));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            tokio::select! {
+                r = self.socket.recv_from(&mut buf) => {
+                    let (n, addr) = r?;
+                    if let Err(err) = self.receive(&buf[..n], addr, &mut out, &tx, &mut peer).await {
+                        tracing::debug!(%err, "WireGuard reply failed");
+                    }
+                }
+                Some(frame) = stack.next() => {
+                    let frame = frame?;
+                    if let Some(addr) = peer {
+                        if let TunnResult::WriteToNetwork(bytes) = self.tunnel.encapsulate(&frame, &mut out) {
+                            if let Err(err) = self.socket.send_to(bytes, addr).await {
+                                tracing::debug!(%err, "WireGuard data send failed");
+                            }
+                        }
+                    }
+                }
+                _ = tick.tick() => {
+                    if let TunnResult::WriteToNetwork(bytes) = self.tunnel.update_timers(&mut out) {
+                        if let Some(addr) = peer {
+                            let _ = self.socket.send_to(bytes, addr).await;
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+async fn streams(mut tcp: netstack_smoltcp::TcpListener, s: Session) -> io::Result<()> {
+    let mut tasks = JoinSet::new();
+    loop {
+        tokio::select! {
+            Some((io, _, dst)) = tcp.next(), if tasks.len() < MAX_FLOWS => {
+                let session = s.clone();
+                tasks.spawn(async move { session.tcp(io, Address::SocketAddress(dst), false).await });
+            }
+            Some(result) = tasks.join_next() => {
+                if let Ok(Err(err)) = result {
+                    tracing::debug!(%err, "WireGuard TCP relay closed");
+                }
+            }
+        }
+    }
+}
+
+async fn datagrams(udp: netstack_smoltcp::UdpSocket, s: Session) -> io::Result<()> {
+    let (mut reader, mut writer) = udp.split();
+    let mut flows = Flows::new();
+    loop {
+        tokio::select! {
+            Some((data, src, dst)) = reader.next() => {
+                flows.forward(&s, src, Address::SocketAddress(dst), data);
+            }
+            Some((src, (Address::SocketAddress(dst), data))) = flows.rx.recv() => {
+                writer.send((data, dst, src)).await?;
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod udp_tunnel_tests {
+    use super::*;
+    use crate::server::NoOpRulesResolver;
+    use etherparse::PacketBuilder;
+    use std::sync::Arc;
+    use tokio::time::timeout;
+    const SRC: [u8; 4] = [10, 31, 0, 2];
+    fn creds(name: &str) -> Option<String> {
+        let client = StaticSecret::from([22; 32]);
+        match name {
+            "BIFROST_WIREGUARD_PRIVATE_KEY" => Some(STANDARD.encode([11; 32])),
+            "BIFROST_WIREGUARD_PEER_PUBLIC_KEY" => {
+                Some(STANDARD.encode(PublicKey::from(&client).as_bytes()))
+            }
+            "BIFROST_WIREGUARD_PRESHARED_KEY" => Some(STANDARD.encode([33; 32])),
+            "BIFROST_WIREGUARD_PEER_IPS" => Some("10.31.0.2,fd30::2".into()),
+            _ => None,
+        }
+    }
+    #[tokio::test]
+    async fn enforce_peer_config() {
+        assert!(key("invalid").is_err());
+        assert!(key(&STANDARD.encode([0; 32])).is_err());
+        for (setting, value) in [
+            ("PEER_IPS", "0.0.0.0"),
+            ("PEER_IPS", "10.31.0.2/32"),
+            ("USER", " "),
+            (
+                "PEER_PUBLIC_KEY",
+                &STANDARD.encode(PublicKey::from(&StaticSecret::from([11; 32])).as_bytes()),
+            ),
+        ] {
+            let read = |k: &str| {
+                if k.ends_with(setting) {
+                    Some(value.to_string())
+                } else {
+                    creds(k)
+                }
+            };
+            assert!(Listener::bind("127.0.0.1:0".parse().unwrap(), &read)
+                .await
+                .is_err());
+        }
+    }
+    fn network(result: TunnResult<'_>) -> Vec<u8> {
+        match result {
+            TunnResult::WriteToNetwork(bytes) => bytes.to_vec(),
+            _ => panic!("expected network packet"),
+        }
+    }
+    #[tokio::test]
+    async fn authenticated_wireguard_routes_only_allowed_sources() {
+        timeout(Duration::from_secs(8), async {
+            let server = Listener::bind("127.0.0.1:0".parse().unwrap(), &creds)
+                .await
+                .unwrap();
+            let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            socket
+                .connect(server.socket.local_addr().unwrap())
+                .await
+                .unwrap();
+            let routes = Routes {
+                rules: Arc::new(NoOpRulesResolver),
+                dns: Arc::default(),
+                policies: Arc::default(),
+            };
+            let task = tokio::spawn(server.serve(routes));
+            let mut client = Tunn::new(
+                StaticSecret::from([22; 32]),
+                PublicKey::from(&StaticSecret::from([11; 32])),
+                Some([33; 32]),
+                None,
+                2,
+                None,
+            );
+            let mut incoming = vec![0; 65536];
+            let mut out = vec![0; 65536];
+            socket.send(b"noise").await.unwrap();
+            socket
+                .send(&network(
+                    client.format_handshake_initiation(&mut out, false),
+                ))
+                .await
+                .unwrap();
+            let n = socket.recv(&mut incoming).await.unwrap();
+            let confirm = network(client.decapsulate(None, &incoming[..n], &mut out));
+            socket.send(&confirm).await.unwrap();
+            let target = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            for src in [[10, 31, 0, 9], SRC] {
+                let mut packet = Vec::new();
+                PacketBuilder::ipv4(src, [127, 0, 0, 1], 64)
+                    .udp(32320, target.local_addr().unwrap().port())
+                    .write(&mut packet, &src)
+                    .unwrap();
+                socket
+                    .send(&network(client.encapsulate(&packet, &mut out)))
+                    .await
+                    .unwrap();
+            }
+            let (len, peer) = target.recv_from(&mut incoming).await.unwrap();
+            assert_eq!(&incoming[..len], &SRC);
+            target.send_to(b"authenticated", peer).await.unwrap();
+            let n = socket.recv(&mut incoming).await.unwrap();
+            let TunnResult::WriteToTunnelV4(reply, _) =
+                client.decapsulate(None, &incoming[..n], &mut out)
+            else {
+                panic!()
+            };
+            assert!(reply.ends_with(b"authenticated"));
+            let mut v6 = Vec::new();
+            PacketBuilder::ipv6(
+                "fd30::2".parse::<std::net::Ipv6Addr>().unwrap().octets(),
+                std::net::Ipv6Addr::LOCALHOST.octets(),
+                64,
+            )
+            .udp(32321, 10002)
+            .write(&mut v6, b"ipv6")
+            .unwrap();
+            socket
+                .send(&network(client.encapsulate(&v6, &mut out)))
+                .await
+                .unwrap();
+            let mut syn = Vec::new();
+            PacketBuilder::ipv4(SRC, [192, 0, 2, 33], 64)
+                .tcp(31000, 8080, 55, 8192)
+                .syn()
+                .write(&mut syn, &[])
+                .unwrap();
+            socket
+                .send(&network(client.encapsulate(&syn, &mut out)))
+                .await
+                .unwrap();
+            let n = socket.recv(&mut incoming).await.unwrap();
+            assert!(matches!(
+                client.decapsulate(None, &incoming[..n], &mut out),
+                TunnResult::WriteToTunnelV4(..)
+            ));
+            assert!(!task.is_finished());
+            task.abort();
+        })
+        .await
+        .unwrap();
+    }
+}

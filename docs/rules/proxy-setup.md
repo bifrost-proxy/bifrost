@@ -11,6 +11,9 @@
 | HTTPS 代理 | 8443 | 必须使用已启用的代理账号 | HTTPS 监听端口的 CA |
 | Shadowsocks TCP 或 UDP | 8388 | 加密方法与口令，或 2022 密钥 | 无 |
 | Trojan TCP 或 UDP | 8444 | 单独的共享密码或用户密码 | Trojan 监听端口的 CA |
+| Hysteria 2 | 8445/UDP | 共享密码或用户密码 | Hysteria 2 独立 CA |
+| TUIC v5 | 8446/UDP | UUID 与密码 | TUIC 独立 CA |
+| WireGuard | 51820/UDP | 客户端私钥与服务端公钥 | 无 |
 
 ## 1. 启动本机服务端
 
@@ -102,6 +105,36 @@ openssl x509 -in bifrost-https-ca.crt -outform DER | openssl dgst -sha256
 
 服务端首次启动自动生成独立 CA，之后每 24 小时轮换叶证书和私钥。使用 CA 指纹的客户端无需随叶证书轮换更新。更换 CA 后需重新分发对应指纹。使用固定叶证书指纹 `pin-sha256=` 时，每次换证都要重新核对。
 
+## UDP 传输入口与 sing-box 客户端
+
+三种入口均默认关闭，可同时承载 TCP 和 UDP。按需在第 1 节的服务端启动命令前设置下列变量。替换占位值，通过受保护的环境文件提供密码与私钥。跨设备连接时修改监听地址和证书名称，限制入站 UDP 端口的来源，管理端口保持本机可用。新协议仅用于入口，第 5 节的上游类型保持不变。
+
+```bash
+export BIFROST_HYSTERIA2_LISTEN=127.0.0.1:8445
+export BIFROST_HYSTERIA2_NAME=127.0.0.1
+export BIFROST_HYSTERIA2_USERS='{"phone":"<unique-password>"}'
+
+export BIFROST_TUIC_LISTEN=127.0.0.1:8446
+export BIFROST_TUIC_NAME=127.0.0.1
+export BIFROST_TUIC_USERS='{"<uuid>":"<another-password>"}'
+
+export BIFROST_WIREGUARD_LISTEN=127.0.0.1:51820
+export BIFROST_WIREGUARD_PRIVATE_KEY='<server-private-key>'
+export BIFROST_WIREGUARD_PEER_PUBLIC_KEY='<client-public-key>'
+export BIFROST_WIREGUARD_PEER_IPS=10.31.0.2
+```
+
+- **Hysteria 2** 使用 `hysteria2` 出站，填写对应密码。单密码模式用 `BIFROST_HYSTERIA2_PASSWORD` 替换 `BIFROST_HYSTERIA2_USERS`。两者互斥。需要单独分流时使用具名用户，如 `phone`。
+- **TUIC v5** 使用 `tuic` 出站，填写 `uuid` 和 `password`。`udp_relay_mode` 可选 `native` 或 `quic`。策略绑定使用小写、带连字符的 UUID。
+- **WireGuard** 在两端分别执行 `sing-box generate wg-keypair`，只交换公钥。客户端在 `endpoints` 中配置 `wireguard`，填写本端私钥、`address: ["10.31.0.2/32"]` 和 `mtu: 1280`。在 `peers` 中填写服务端地址、端口、公钥和所需的 `allowed_ips`。服务端仅接受一个对端，`BIFROST_WIREGUARD_PEER_IPS` 为逗号分隔的隧道源 IP，不能填 CIDR。可选 `BIFROST_WIREGUARD_PRESHARED_KEY` 须两端一致。`BIFROST_WIREGUARD_USER` 默认为 `peer`。用户态网络栈仅转发 TCP 和 UDP，不能用 ping 判定连通性。
+
+Hysteria 2 和 TUIC 客户端都要设置 `server`、`server_port`，开启 TLS，设置 `alpn` 为 `["h3"]`，`server_name` 与相应的 `_NAME` 一致。启动后导出各自的公开 CA，按第 4 节用对应协议的 `--pin-only` 核对指纹，将文件传给客户端并在对应 TLS 配置中填写 `certificate_path`。在策略中心的设备授权中，选择入口协议和上述用户标识绑定出口。
+
+```bash
+bifrost -p 9900 account certificates --protocol hysteria2 --output ./hysteria2-ca.crt
+bifrost -p 9900 account certificates --protocol tuic --output ./tuic-ca.crt
+```
+
 ## 5. 配置 Bifrost 客户端和转发规则
 
 在另一个终端设置下方环境变量。示例对应第 1 步的单用户模式。将占位符替换为实际值，用第 4 步得到的两个完整指纹分别填写 `PIN`，不要重复添加前缀。同机运行时，客户端使用独立数据目录和端口。跨设备时请将所有示例地址同步改为服务端地址。
@@ -158,7 +191,7 @@ TCP 支持 HTTP、HTTPS、Shadowsocks 和 Trojan 上游。UDP 请选 Shadowsocks
 
 ## 常见问题
 
-- **证书列表为空**。确认查询的是服务端管理端口，且 HTTPS 或 Trojan 独立端口已成功启动。仅启用 Shadowsocks 时列表为空是正常现象。
+- **证书列表为空**。确认查询的是服务端管理端口，且 HTTPS、Trojan、Hysteria 2 或 TUIC 端口已成功启动。仅启用 Shadowsocks 或 WireGuard 时列表为空是正常现象。
 - **代理返回 407**。检查账号认证开关、账号是否启用和客户端密码。Web UI 登录密码与代理密码用途不同。
 - **证书校验失败**。核对协议、访问主机名、系统时间和 CA 指纹。HTTPS 与 Trojan 的指纹不能互换。目标站点证书也要单独验证。
 - **规则未生效**。`?env=` 后的配置名只用大写字母、数字和下划线。`ENDPOINT` 必须匹配代理协议、主机和端口，不带查询参数。修改环境后重启客户端。更多细节见[路由与转发规则](./routing.md)。

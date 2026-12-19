@@ -2437,9 +2437,9 @@ pub enum WhitelistCommands {
 
 #[derive(Subcommand, Clone)]
 pub enum AccountCommands {
-    #[command(about = "Show the public CAs for active HTTPS proxy and Trojan listeners")]
+    #[command(about = "Show public CAs for active HTTPS, Trojan, Hysteria 2 and TUIC listeners")]
     Certificates {
-        #[arg(long, value_parser = ["https", "trojan"], help = "Select a listener protocol")]
+        #[arg(long, value_parser = ["https", "trojan", "hysteria2", "tuic"], help = "Select a listener protocol")]
         protocol: Option<String>,
         #[arg(long, requires = "protocol", conflicts_with_all = ["json", "pin_only"], help = "Save the public CA to a new PEM file or use - for stdout")]
         output: Option<PathBuf>,

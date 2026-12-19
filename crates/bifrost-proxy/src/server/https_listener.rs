@@ -1,5 +1,8 @@
 use super::*;
-use crate::proxy::encrypted::{ss, trojan};
+use crate::proxy::encrypted::{
+    ss, trojan,
+    tunnels::{quic, wireguard, Routes},
+};
 use bifrost_tls::{
     ca::generate_named_root_ca, load_root_ca, save_root_ca, CertificateAuthority,
     DynamicCertGenerator,
@@ -22,6 +25,34 @@ struct Identity {
 }
 
 impl Identity {
+    fn load(name: String, dir: &Path) -> Result<Arc<Self>> {
+        let cert = dir.join("ca.crt");
+        let key = dir.join("ca.key");
+        let ca = if dir.try_exists()? {
+            load_root_ca(&cert, &key)?
+        } else {
+            let mut builder = std::fs::DirBuilder::new();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                builder.mode(0o700);
+            }
+            builder.create(dir)?;
+            let ca = generate_named_root_ca(&format!("Bifrost TLS CA ({name})"))?;
+            save_root_ca(&cert, &key, &ca)?;
+            ca
+        };
+        let identity = Arc::new(Identity::new(name, Arc::new(ca))?);
+        Ok(identity)
+    }
+    async fn renew(&self) {
+        let mut delay = ROTATE_AFTER;
+        loop {
+            tokio::time::sleep(delay).await;
+            delay = self.rotate_and_next_delay();
+        }
+    }
+
     fn new(name: String, ca: Arc<CertificateAuthority>) -> Result<Self> {
         let key = DynamicCertGenerator::issue_proxy_identity(ca.clone(), &name)?;
         Ok(Self {
@@ -65,23 +96,7 @@ impl HttpsListener {
     pub async fn bind(addr: SocketAddr, name: String, dir: &Path) -> Result<Self> {
         crate::ensure_crypto_provider();
         let listener = TcpListener::bind(addr).await?;
-        let cert = dir.join("ca.crt");
-        let key = dir.join("ca.key");
-        let ca = if dir.try_exists()? {
-            load_root_ca(&cert, &key)?
-        } else {
-            let mut builder = std::fs::DirBuilder::new();
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::DirBuilderExt;
-                builder.mode(0o700);
-            }
-            builder.create(dir)?;
-            let ca = generate_named_root_ca(&format!("Bifrost TLS CA ({name})"))?;
-            save_root_ca(&cert, &key, &ca)?;
-            ca
-        };
-        let identity = Arc::new(Identity::new(name, Arc::new(ca))?);
+        let identity = Identity::load(name, dir)?;
         let mut config = ServerConfig::builder_with_protocol_versions(&[&rustls::version::TLS13])
             .with_no_client_auth()
             .with_cert_resolver(identity.clone());
@@ -108,16 +123,9 @@ impl HttpsListener {
             identity,
             acceptor,
         } = self;
-        let renew = async {
-            let mut delay = ROTATE_AFTER;
-            loop {
-                tokio::time::sleep(delay).await;
-                delay = identity.rotate_and_next_delay();
-            }
-        };
         tokio::select! {
             result = serve(listener, acceptor) => result,
-            result = renew => result,
+            _ = identity.renew() => unreachable!(),
         }
     }
 }
@@ -176,12 +184,53 @@ fn parse_users(key: &str, raw: Option<String>) -> Result<Vec<(String, String)>> 
     Ok(users)
 }
 
+struct QuicListener {
+    endpoint: quinn::Endpoint,
+    auth: quic::Auth,
+    identity: Arc<Identity>,
+}
+impl QuicListener {
+    fn bind(dir: &Path, addr: SocketAddr, name: String, auth: quic::Auth) -> Result<Self> {
+        crate::ensure_crypto_provider();
+        let identity = Identity::load(name, &dir.join(auth.protocol()))?;
+        let mut tls = ServerConfig::builder_with_protocol_versions(&[&rustls::version::TLS13])
+            .with_no_client_auth()
+            .with_cert_resolver(identity.clone());
+        tls.alpn_protocols = vec![b"h3".to_vec()];
+        tls.send_tls13_tickets = 0;
+        let crypto = quinn::crypto::rustls::QuicServerConfig::try_from(tls)
+            .map_err(|e| BifrostError::Config(e.to_string()))?;
+        let mut cfg = quinn::ServerConfig::with_crypto(Arc::new(crypto));
+        let mut transport = quinn::TransportConfig::default();
+        transport
+            .congestion_controller_factory(Arc::new(quinn::congestion::BbrConfig::default()))
+            .max_concurrent_bidi_streams(128u32.into())
+            .max_concurrent_uni_streams(32u32.into())
+            .datagram_receive_buffer_size(Some(1024 * 1024));
+        cfg.transport_config(Arc::new(transport));
+        let endpoint = quinn::Endpoint::server(cfg, addr)?;
+        Ok(Self {
+            identity,
+            endpoint,
+            auth,
+        })
+    }
+    async fn serve(self, routes: Routes) -> Result<()> {
+        tokio::select! {
+            result=quic::serve(self.endpoint,self.auth,routes)=>Ok(result?),
+            _=self.identity.renew()=>unreachable!(),
+        }
+    }
+}
+
 /// Bind all opt-in sockets before the main listener reports readiness.
 #[derive(Default)]
 pub struct ExtraListeners {
     admin: Option<admin_https::AdminHttps>,
     feed: Option<(tokio::net::TcpListener, std::path::PathBuf)>,
     https: Option<HttpsListener>,
+    quic: Vec<QuicListener>,
+    wireguard: Option<wireguard::Listener>,
     shadowsocks: Option<ss::Listener>,
     trojan: Option<(HttpsListener, Vec<(String, String)>)>,
 }
@@ -194,6 +243,9 @@ impl ExtraListeners {
             "BIFROST_HTTPS_LISTEN",
             "BIFROST_SS_LISTEN",
             "BIFROST_TROJAN_LISTEN",
+            "BIFROST_HYSTERIA2_LISTEN",
+            "BIFROST_TUIC_LISTEN",
+            "BIFROST_WIREGUARD_LISTEN",
         ]
         .iter()
         .chain(admin_https::SETTINGS.iter())
@@ -269,6 +321,41 @@ impl ExtraListeners {
             let tls = HttpsListener::bind(addr, name, &dir.join("trojan")).await?;
             listeners.trojan = Some((tls, passwords));
         }
+        if let Some(addr) = address("BIFROST_HYSTERIA2_LISTEN")? {
+            let name = required("BIFROST_HYSTERIA2_NAME")?;
+            let mut accounts = users("BIFROST_HYSTERIA2_USERS")?;
+            if accounts.is_empty() {
+                accounts.push((String::new(), required("BIFROST_HYSTERIA2_PASSWORD")?));
+            } else if read("BIFROST_HYSTERIA2_PASSWORD").is_some() {
+                return Err(BifrostError::Config(
+                    "Set only one of BIFROST_HYSTERIA2_PASSWORD and BIFROST_HYSTERIA2_USERS".into(),
+                ));
+            }
+            listeners.quic.push(QuicListener::bind(
+                dir,
+                addr,
+                name,
+                quic::Auth::Hysteria(accounts),
+            )?);
+        }
+        if let Some(addr) = address("BIFROST_TUIC_LISTEN")? {
+            let name = required("BIFROST_TUIC_NAME")?;
+            let auth = quic::Auth::tuic(users("BIFROST_TUIC_USERS")?).map_err(|_| {
+                BifrostError::Config(
+                    "BIFROST_TUIC_USERS requires unique UUID keys and passwords".into(),
+                )
+            })?;
+            listeners
+                .quic
+                .push(QuicListener::bind(dir, addr, name, auth)?);
+        }
+        if let Some(addr) = address("BIFROST_WIREGUARD_LISTEN")? {
+            listeners.wireguard=Some(wireguard::Listener::bind(addr,&read).await.map_err(|e|{
+                if e.kind()==std::io::ErrorKind::InvalidData{
+                    BifrostError::Config("Invalid WireGuard key or peer. Check BIFROST_WIREGUARD_PRIVATE_KEY, PEER_PUBLIC_KEY and PEER_IPS".into())
+                }else{e.into()}
+            })?);
+        }
         Ok(listeners)
     }
 
@@ -287,6 +374,14 @@ impl ExtraListeners {
                         listener.identity.ca.certificate_der()?.as_ref(),
                     ));
                 }
+            }
+            for q in &self.quic {
+                certificates.push(bifrost_admin::ProxyCertificate::new(
+                    q.auth.protocol(),
+                    q.endpoint.local_addr()?,
+                    &q.identity.name,
+                    q.identity.ca.certificate_der()?.as_ref(),
+                ));
             }
             *state.proxy_certificates.write() = certificates;
         }
@@ -308,6 +403,17 @@ impl ExtraListeners {
                 async move { Ok(bifrost_admin::policy::serve(registry, listener, path).await?) }
                     .boxed(),
             );
+        }
+        let routes = Routes {
+            rules: server.rules.clone(),
+            dns: server.dns_resolver.clone(),
+            policies: policies.clone(),
+        };
+        for q in self.quic {
+            tasks.push(q.serve(routes.clone()).boxed());
+        }
+        if let Some(wg) = self.wireguard {
+            tasks.push(async move { Ok(wg.serve(routes).await?) }.boxed());
         }
         if let Some(ss) = self.shadowsocks {
             let policies = policies.clone();
@@ -645,3 +751,6 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 }
+
+#[cfg(test)]
+mod udp_tunnel_tests;

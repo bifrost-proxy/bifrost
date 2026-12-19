@@ -1,0 +1,2 @@
+# Only a listener that applies the Bifrost host rule can reach the local echo target.
+192.0.2.33 host://127.0.0.1

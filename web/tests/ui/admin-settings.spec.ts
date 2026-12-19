@@ -291,7 +291,7 @@ test("Settings 访问控制支持模式切换、白名单、临时白名单和 L
 test("Settings 仅为 HTTPS 入口显示浏览器信任指引并下载对应根证书", async ({ page }) => {
   await page.route("**/_bifrost/api/cert/proxy", (route) =>
     route.fulfill({
-      json: ["https", "trojan"].map((protocol, i) => ({
+      json: ["https", "trojan", "hysteria2", "tuic"].map((protocol, i) => ({
         protocol,
         address: `127.0.0.1:${8443 + i}`,
         server_name: "localhost",
@@ -304,7 +304,19 @@ test("Settings 仅为 HTTPS 入口显示浏览器信任指引并下载对应根�
   const https = page.getByTestId("proxy-ca-https");
   const command = "bifrost account certificates --protocol https --pin-only";
   await expect(https).toContainText(command);
-  await expect(page.getByTestId("proxy-ca-trojan")).not.toContainText(command);
+  for (const [protocol, title] of Object.entries({
+    trojan: "Trojan",
+    hysteria2: "Hysteria 2",
+    tuic: "TUIC",
+  })) {
+    const row = page.getByTestId(`proxy-ca-${protocol}`);
+    await expect(row).toContainText(title);
+    await expect(row).not.toContainText(command);
+    await expect(row.locator("a[download]")).toHaveAttribute(
+      "download",
+      `bifrost-${protocol}-ca.crt`,
+    );
+  }
   const download = https.locator("a[download]");
   await expect(download).toHaveAttribute("download", "bifrost-https-ca.crt");
   await expect(download).toHaveAttribute("href", /BAUG/);

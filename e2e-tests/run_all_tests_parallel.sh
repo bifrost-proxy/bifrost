@@ -257,6 +257,8 @@ FIXTURE_ONLY_RULES=(
     "system_proxy/basic_forwarding.txt"
     "tls/intercept_header_injection.txt"
     "tls/passthrough_localhost.txt"
+    # Used by tests/test_udp_tunnels.py with ephemeral TCP and UDP echo ports.
+    "udp_tunnels/loopback.txt"
     "values/status_code_value.txt"
     "websocket/decode_utf8_searchable.txt"
     "websocket/header_rules.txt"

@@ -25,3 +25,19 @@ test("edit a node, validate, publish and restore", async ({ page }) => {
   await page.getByRole("tab", { name: /Nodes/ }).click();
   await expect(page.getByText("sg-e2e", { exact: true })).toHaveCount(0);
 });
+
+test("select a UDP listener for device bindings", async ({ page }) => {
+  await page.emulateMedia({ colorScheme: "dark" });
+  await page.goto("/_bifrost/policy");
+  await page.getByRole("tab", { name: /Devices/ }).click();
+  await page.getByRole("button", { name: /Add$/ }).click();
+  const dialog = page.getByRole("dialog");
+  for (const protocol of ["hysteria2", "tuic", "wireguard"]) {
+    await dialog.locator("#protocol").click();
+    await page
+      .locator(".ant-select-item-option-content")
+      .getByText(protocol, { exact: true })
+      .click();
+    await expect(dialog).toContainText(protocol);
+  }
+});

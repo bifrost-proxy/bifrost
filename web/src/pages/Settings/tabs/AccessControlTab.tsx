@@ -169,6 +169,13 @@ export const mergeUserPassRuntimeState = (
   return changed ? merged : accounts;
 };
 
+const proxyProtocolLabels: Record<ProxyCertificate["protocol"], string> = {
+  https: "HTTPS",
+  trojan: "Trojan",
+  hysteria2: "Hysteria 2",
+  tuic: "TUIC",
+};
+
 function ProxyCertificates() {
   const { t } = useI18n();
   const [certs, setCerts] = useState<ProxyCertificate[] | null>(null);
@@ -214,7 +221,7 @@ function ProxyCertificates() {
         {certs?.map((cert) => (
           <div key={cert.protocol} data-testid={`proxy-ca-${cert.protocol}`}>
             <Space wrap>
-              <Tag color="blue">{cert.protocol === "https" ? "HTTPS" : "Trojan"}</Tag>
+              <Tag color="blue">{proxyProtocolLabels[cert.protocol] ?? cert.protocol}</Tag>
               <Text strong>{cert.server_name}</Text>
               <Text type="secondary">{cert.address}</Text>
               <Button

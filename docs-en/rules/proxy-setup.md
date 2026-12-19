@@ -11,6 +11,9 @@ Use a build that includes [PR #580](https://github.com/bifrost-proxy/bifrost/pul
 | HTTPS proxy | 8443 | An enabled proxy account is required | HTTPS listener CA |
 | Shadowsocks TCP or UDP | 8388 | Method and passphrase or 2022 keys | None |
 | Trojan TCP or UDP | 8444 | Separate shared or per-user password | Trojan listener CA |
+| Hysteria 2 | 8445/UDP | Shared or per-user password | Hysteria 2 listener CA |
+| TUIC v5 | 8446/UDP | UUID and password | TUIC listener CA |
+| WireGuard | 51820/UDP | Client private key and server public key | None |
 
 ## 1. Start a local server
 
@@ -102,6 +105,36 @@ Compare the 64 hex digits from the last two commands. Only if they match, trust 
 
 Bifrost creates independent CAs on first start and rotates leaf certificates and keys every 24 hours. CA pins survive leaf rotation. If a CA changes, redistribute its verified pin. A fixed leaf pin with `pin-sha256=` requires a new check after each rotation.
 
+## UDP listeners for sing-box clients
+
+All three listeners are off by default and carry both TCP and UDP. Set only the desired blocks before starting the server in section 1. Replace placeholders and supply secrets via a protected environment file. For remote clients change the bind addresses and certificate names, restrict UDP ingress and keep the management port local. Section 5 lists the supported upstream schemes. The new protocols are inbound only.
+
+```bash
+export BIFROST_HYSTERIA2_LISTEN=127.0.0.1:8445
+export BIFROST_HYSTERIA2_NAME=127.0.0.1
+export BIFROST_HYSTERIA2_USERS='{"phone":"<unique-password>"}'
+
+export BIFROST_TUIC_LISTEN=127.0.0.1:8446
+export BIFROST_TUIC_NAME=127.0.0.1
+export BIFROST_TUIC_USERS='{"<uuid>":"<another-password>"}'
+
+export BIFROST_WIREGUARD_LISTEN=127.0.0.1:51820
+export BIFROST_WIREGUARD_PRIVATE_KEY='<server-private-key>'
+export BIFROST_WIREGUARD_PEER_PUBLIC_KEY='<client-public-key>'
+export BIFROST_WIREGUARD_PEER_IPS=10.31.0.2
+```
+
+- **Hysteria 2** uses a `hysteria2` outbound with the matching password. For a single shared password set `BIFROST_HYSTERIA2_PASSWORD` in place of `BIFROST_HYSTERIA2_USERS`. Use named accounts such as `phone` for per-user rules.
+- **TUIC v5** uses a `tuic` outbound with `uuid` and `password`. Set `udp_relay_mode` to `native` or `quic`. Use the lowercase hyphenated UUID for policy bindings.
+- **WireGuard** requires one key pair per side. Run `sing-box generate wg-keypair` on each side and exchange only public keys. Add a `wireguard` entry under `endpoints` with the client private key, `address: ["10.31.0.2/32"]` and `mtu: 1280`. Configure the server address, port, public key and desired `allowed_ips` under `peers`. The server accepts one peer. List its exact tunnel source IPs separated by commas in `BIFROST_WIREGUARD_PEER_IPS` without CIDR suffixes. If using `BIFROST_WIREGUARD_PRESHARED_KEY`, configure the same key on both sides. `BIFROST_WIREGUARD_USER` defaults to `peer`. Verify with TCP and UDP traffic. The user-space stack does not forward ping.
+
+For Hysteria 2 and TUIC configure `server`, `server_port` and TLS with `alpn` set to `["h3"]` and `server_name` matching the respective `_NAME`. Export the public CAs after startup. Verify each fingerprint with the matching protocol and `--pin-only` as in section 4, transfer the CA to the client and set its TLS `certificate_path`. In the policy center's Devices tab, bind the protocol and user identifier to the desired exit.
+
+```bash
+bifrost -p 9900 account certificates --protocol hysteria2 --output ./hysteria2-ca.crt
+bifrost -p 9900 account certificates --protocol tuic --output ./tuic-ca.crt
+```
+
 ## 5. Configure the Bifrost client and routing rules
 
 Set these client variables in a separate terminal. The example matches the single-user server in step 1. Replace the placeholders with the real values. Use the two complete pins from step 4, including the prefix only once. A client running on the same machine needs its own data directory and port. On another device, replace the example addresses consistently with the server addresses.
@@ -158,7 +191,7 @@ Temporarily start with `RUST_LOG=warn,bifrost_proxy::proxy::encrypted=trace,bifr
 
 ## Troubleshooting
 
-- **Empty certificate list**. Check the server's management port and confirm that the HTTPS or Trojan listener started. Shadowsocks alone produces no certificates.
+- **Empty certificate list**. Check the server's management port and confirm that the HTTPS, Trojan, Hysteria 2 or TUIC listener started. Shadowsocks and WireGuard do not use certificates.
 - **Proxy status 407**. Check the authentication switch, account status and client password. The Web UI login and proxy credentials are separate.
 - **Certificate validation fails**. Check the protocol, hostname, system clock and CA pin. HTTPS and Trojan pins are distinct. Destination certificate verification is independent.
 - **Rule does not match**. Use uppercase letters, digits and underscores after `?env=`. Match the proxy scheme, host and port in `ENDPOINT`, omitting query parameters. Restart after environment changes. See [Routing rules](./routing.md).

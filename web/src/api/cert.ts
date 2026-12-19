@@ -2,7 +2,7 @@ import { get, post } from './client';
 import { buildPublicUrl } from '../runtime';
 
 export interface ProxyCertificate {
-  protocol: 'https' | 'trojan';
+  protocol: 'https' | 'trojan' | 'hysteria2' | 'tuic';
   address: string;
   server_name: string;
   ca_pin: string;

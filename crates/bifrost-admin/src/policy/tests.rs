@@ -9,6 +9,20 @@ pub(super) fn fixture() -> Document {
  })).unwrap()
 }
 #[test]
+fn udp_tunnel_policy_keys_are_isolated_by_protocol() {
+    for protocol in ["hysteria2", "tuic", "wireguard"] {
+        let mut doc = fixture();
+        doc.bindings[0].protocol = protocol.to_string();
+        doc.validate().unwrap();
+        assert_eq!(doc.decide(protocol, "phone", "example.org").target, "sg");
+        assert_eq!(doc.decide("ss", "phone", "example.org").target, "direct");
+        assert_eq!(
+            doc.decide("trojan", "phone", "example.org").target,
+            "inherit"
+        );
+    }
+}
+#[test]
 fn routing() {
     let mut doc = fixture();
     doc.validate().unwrap();

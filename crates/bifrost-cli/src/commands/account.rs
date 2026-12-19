@@ -113,7 +113,7 @@ fn show_certificates(
                 .map_err(|e| BifrostError::Config(e.to_string()))?
         );
     } else if certificates.is_empty() {
-        println!("No active HTTPS proxy or Trojan listener. Shadowsocks does not use a CA.");
+        println!("No active HTTPS, Trojan, Hysteria 2 or TUIC listener.");
     } else {
         for cert in certificates {
             if let Some(path) = output {

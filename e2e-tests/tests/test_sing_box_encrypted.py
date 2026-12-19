@@ -122,7 +122,7 @@ def read_exact(stream, count):
     return bytes(data)
 
 
-def probe(port, udp, reject, destination, server, *, server_first=False):
+def probe(port, udp, reject, destination, server, *, server_first=False, ipv4_target=HOST, payload_size=32):
     # Both clients accept local SOCKS5. Check the target itself because a client
     # can acknowledge CONNECT before the encrypted peer validates credentials.
     kind = socket.SOCK_DGRAM if udp else socket.SOCK_STREAM
@@ -130,7 +130,7 @@ def probe(port, udp, reject, destination, server, *, server_first=False):
         targets = []
         target_port = 0
         addresses = {
-            "IPv4": b"\x01" + socket.inet_aton(HOST),
+            "IPv4": b"\x01" + socket.inet_aton(ipv4_target),
             "IPv6": b"\x04" + socket.inet_pton(socket.AF_INET6, "::1"),
             "domain": b"\x03\x09localhost",
         }
@@ -148,7 +148,7 @@ def probe(port, udp, reject, destination, server, *, server_first=False):
         address = addresses[destination] + target_port.to_bytes(2, "big")
         control.sendall(b"\x05\x01\x00")
         assert read_exact(control, 2) == b"\x05\x00", "SOCKS5 negotiation failed"
-        payload = b"interop-" + secrets.token_bytes(32)
+        payload = b"interop-" + secrets.token_bytes(payload_size)
         with socket.socket(type=socket.SOCK_DGRAM) as client:
             client.settimeout(5)
             try:

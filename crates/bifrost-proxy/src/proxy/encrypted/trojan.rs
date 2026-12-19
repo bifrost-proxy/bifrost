@@ -118,7 +118,7 @@ async fn read_packet(reader: &mut (impl AsyncRead + Unpin)) -> io::Result<(Addre
     Ok((peer, data))
 }
 
-async fn resolve(peer: Address) -> io::Result<SocketAddr> {
+pub(super) async fn resolve(peer: Address) -> io::Result<SocketAddr> {
     match peer {
         Address::SocketAddress(addr) => Ok(addr),
         Address::DomainNameAddress(host, port) => lookup_host((host.as_str(), port))

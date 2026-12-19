@@ -1,0 +1,168 @@
+//! Authenticated UDP transports. Only decoded TCP streams and UDP messages
+//! enter the same rule resolver used by the other encrypted listeners.
+mod packet;
+pub(crate) mod quic;
+pub(crate) mod wireguard;
+
+use super::routing::{self, DatagramRouter};
+use crate::{dns::DnsResolver, server::RulesResolver};
+use shadowsocks::relay::socks5::Address;
+use std::{collections::HashMap, hash::Hash, io, net::SocketAddr, sync::Arc, time::Duration};
+use tokio::{
+    io::{copy_bidirectional_with_sizes, AsyncRead, AsyncWrite},
+    net::UdpSocket,
+    sync::mpsc,
+    task::JoinSet,
+    time::timeout,
+};
+
+const HANDSHAKE: Duration = Duration::from_secs(10);
+const IDLE: Duration = Duration::from_secs(90);
+const MAX_FLOWS: usize = 128;
+fn invalid() -> io::Error {
+    io::ErrorKind::InvalidData.into()
+}
+
+#[derive(Clone)]
+pub(crate) struct Routes {
+    pub(crate) rules: Arc<dyn RulesResolver>,
+    pub(crate) dns: Arc<DnsResolver>,
+    pub(crate) policies: Arc<bifrost_admin::policy::Center>,
+}
+#[derive(Clone)]
+struct Session {
+    protocol: &'static str,
+    rules: Arc<dyn RulesResolver>,
+    dns: Arc<DnsResolver>,
+    client: SocketAddr,
+}
+impl Routes {
+    fn session(&self, protocol: &'static str, user: &str, client: SocketAddr) -> Session {
+        Session {
+            protocol,
+            rules: routing::scoped(self.rules.clone(), self.policies.clone(), protocol, user),
+            dns: self.dns.clone(),
+            client,
+        }
+    }
+}
+impl Session {
+    async fn tcp(
+        &self,
+        mut stream: impl AsyncRead + AsyncWrite + Unpin,
+        dest: Address,
+        hy2: bool,
+    ) -> io::Result<()> {
+        let result = routing::connect(
+            &mut stream,
+            self.rules.as_ref(),
+            &self.dns,
+            dest,
+            self.protocol,
+        )
+        .await;
+        if hy2 {
+            use tokio::io::AsyncWriteExt;
+            stream.write_all(&[u8::from(result.is_err()), 0, 0]).await?;
+        }
+        let (mut upstream, prefix) = result?;
+        let (up, down) =
+            copy_bidirectional_with_sizes(&mut stream, &mut upstream, 16384, 16384).await?;
+        tracing::debug!(
+            protocol = self.protocol,
+            uploaded = up + prefix,
+            downloaded = down,
+            "UDP tunnel TCP stream closed"
+        );
+        Ok(())
+    }
+}
+
+type Message = (Address, Vec<u8>);
+type Sender = mpsc::Sender<Vec<u8>>;
+// Key by association *and* original destination. A rewrite must not change
+// the address used for the reverse path (notably the WireGuard IP tuple).
+struct Flows<K> {
+    map: HashMap<(K, Address), Sender>,
+    tasks: JoinSet<io::Result<()>>,
+    tx: mpsc::Sender<(K, Message)>,
+    rx: mpsc::Receiver<(K, Message)>,
+}
+impl<K: Copy + Eq + Hash + Send + 'static> Flows<K> {
+    fn new() -> Self {
+        let (tx, rx) = mpsc::channel(64);
+        Self {
+            map: HashMap::new(),
+            tasks: JoinSet::new(),
+            tx,
+            rx,
+        }
+    }
+    fn remove(&mut self, key: K) {
+        self.map.retain(|(id, _), _| *id != key);
+    }
+    fn forward(&mut self, s: &Session, key: K, addr: Address, data: Vec<u8>) {
+        while let Some(result) = self.tasks.try_join_next() {
+            if !matches!(result, Ok(Ok(()))) {
+                tracing::debug!(protocol = s.protocol, "UDP flow stopped");
+            }
+        }
+        let tuple = (key, addr.clone());
+        if let Some(tx) = self.map.get(&tuple).filter(|tx| !tx.is_closed()) {
+            let _ = tx.try_send(data);
+            return;
+        }
+        self.map.retain(|_, tx| !tx.is_closed());
+        if self.tasks.len() >= MAX_FLOWS {
+            return;
+        }
+        let (tx, rx) = mpsc::channel(16);
+        let _ = tx.try_send(data);
+        self.map.insert(tuple, tx);
+        self.tasks
+            .spawn(relay(s.clone(), key, addr, rx, self.tx.clone()));
+    }
+}
+
+async fn relay<K: Copy>(
+    s: Session,
+    key: K,
+    addr: Address,
+    mut input: mpsc::Receiver<Vec<u8>>,
+    tx: mpsc::Sender<(K, Message)>,
+) -> io::Result<()> {
+    let mut router = DatagramRouter::new();
+    let mut direct: Option<(Address, UdpSocket)> = None;
+    let mut buf = vec![0; 65535];
+    loop {
+        let receive = async {
+            match &direct {
+                Some((_, sock)) => sock.recv(&mut buf).await,
+                None => std::future::pending().await,
+            }
+        };
+        let data = tokio::select! {
+            data = input.recv() => {
+                let Some(data) = data else { return Ok(()) };
+                let route = router.direct(s.rules.as_ref(), &s.dns, s.client, addr.clone(), &data);
+                let Some((dst, held)) = timeout(HANDSHAKE, route).await?? else { continue };
+                if direct.as_ref().is_none_or(|(old, _)| old != &dst) {
+                    let peer = timeout(HANDSHAKE, super::trojan::resolve(dst.clone())).await??;
+                    let bind = if peer.is_ipv4() { "0.0.0.0:0" } else { "[::]:0" };
+                    let socket = UdpSocket::bind(bind).await?;
+                    socket.connect(peer).await?;
+                    direct = Some((dst, socket));
+                }
+                let sock = &direct.as_ref().ok_or_else(invalid)?.1;
+                for packet in held.iter().chain(std::iter::once(&data)) {
+                    sock.send(packet).await?;
+                }
+                continue;
+            }
+            result = receive => buf[..result?].to_vec(),
+            Some((_, data)) = router.replies.recv() => data,
+            _ = tokio::time::sleep(IDLE) => return Ok(()),
+        };
+        let _ = tx.try_send((key, (addr.clone(), data)));
+    }
+}

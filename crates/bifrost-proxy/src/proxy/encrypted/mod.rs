@@ -2,6 +2,7 @@ mod routing;
 mod sniff;
 pub(crate) mod ss;
 pub(crate) mod trojan;
+pub(crate) mod tunnels;
 
 use super::socks::UdpSession;
 use bifrost_admin::{AdminState, TrafficType};

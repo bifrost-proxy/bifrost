@@ -134,7 +134,7 @@ export default function PolicyCenter() {
   const update = (items: Entity[]) => setDoc({ ...doc, [key]: items });
   const choices: Record<string, string[]> = {
     transport: ["standard", "tcp", "fakeip", "fakeip-tcp"],
-    protocol: ["trojan", "ss"],
+    protocol: ["trojan", "ss", "hysteria2", "tuic", "wireguard"],
     target: ["auto", "direct", "deny", ...ids(doc.nodes)],
     mode: ["select", "fixed", "urltest"],
     options: ["auto", "direct", "local", ...ids(doc.nodes)],

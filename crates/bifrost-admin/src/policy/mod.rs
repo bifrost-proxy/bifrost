@@ -187,8 +187,10 @@ impl Document {
         }
         let mut users = HashSet::new();
         for b in &self.bindings {
-            if !matches!(b.protocol.as_str(), "ss" | "trojan")
-                || !valid(&b.user)
+            if !matches!(
+                b.protocol.as_str(),
+                "ss" | "trojan" | "hysteria2" | "tuic" | "wireguard"
+            ) || !valid(&b.user)
                 || (!b.device.is_empty() && !valid(&b.device))
                 || !users.insert((&b.protocol, &b.user))
                 || (!target(&b.target) && b.target != "deny")
