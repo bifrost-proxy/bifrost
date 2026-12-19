@@ -4,7 +4,7 @@ use bifrost_core::{DomainMatcher, MatchResult, Matcher, RegexMatcher, WildcardMa
 
 #[test]
 fn test_all_protocols() {
-    assert_eq!(ALL_PROTOCOLS.len(), 77, "Should have exactly 77 protocols");
+    assert_eq!(ALL_PROTOCOLS.len(), 82, "Should have exactly 82 protocols");
 
     let protocol_names = [
         "host",
@@ -71,6 +71,11 @@ fn test_all_protocols() {
         "cssPrepend",
         "htmlPrepend",
         "jsPrepend",
+        "enable",
+        "disable",
+        "subscribe",
+        "node",
+        "select",
         "dns",
         "tlsIntercept",
         "tlsPassthrough",
@@ -81,24 +86,17 @@ fn test_all_protocols() {
         "tunnel",
         "delete",
         "reqScript",
+        "resStreamScript",
         "devtools",
         "breakpoint",
     ];
 
-    for name in &protocol_names {
-        let protocol = Protocol::parse(name);
-        assert!(
-            protocol.is_some(),
-            "Protocol '{}' should be parseable",
-            name
-        );
+    assert_eq!(protocol_names.len(), ALL_PROTOCOLS.len());
+    for protocol in ALL_PROTOCOLS {
+        let name = protocol.to_str();
+        assert!(protocol_names.contains(&name), "Missing protocol '{name}'");
+        assert_eq!(Protocol::parse(name), Some(protocol));
     }
-
-    assert_eq!(
-        protocol_names.len(),
-        76,
-        "Test should cover all 77 protocols"
-    );
 }
 
 #[test]
