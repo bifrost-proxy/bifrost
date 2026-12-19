@@ -3525,8 +3525,9 @@ mod coverage_boost_v2 {
         use hyper::body::Bytes;
         use hyper::client::conn::http1;
 
-        // Exercise the HTTP handler after TLS termination. Both requests share
-        // one client connection, but the second route is no longer available.
+        // Exercise the HTTP handler after TLS termination. All requests share
+        // one connection. A rewrite overrides an unused selection, but cannot
+        // replace a required subscription or rescue a request without a rewrite.
         struct InterceptRules;
         impl RulesResolver for InterceptRules {
             fn network_features(&self) -> crate::server::NetworkFeatures {
@@ -3545,11 +3546,15 @@ mod coverage_boost_v2 {
             ) -> ResolvedRules {
                 assert_eq!(method, "GET");
                 let path = url.strip_prefix("https://original.test/").unwrap();
-                assert!(matches!(path, "ready?q=42" | "unavailable"));
+                assert!(matches!(
+                    path,
+                    "ready?q=42" | "rewritten" | "unavailable" | "missing-subscription"
+                ));
                 ResolvedRules {
-                    host: Some("rewritten.test:8080".into()),
+                    host: (path != "unavailable").then(|| "rewritten.test:8080".into()),
                     host_protocol: Some(Protocol::Http),
-                    route_unavailable: path == "unavailable",
+                    route_unavailable: matches!(path, "rewritten" | "unavailable"),
+                    subscription_unavailable: path == "missing-subscription",
                     status_code: Some(201),
                     res_body: Some(Bytes::copy_from_slice(path.as_bytes())),
                     ..Default::default()
@@ -3585,6 +3590,8 @@ mod coverage_boost_v2 {
         let connection = tokio::spawn(connection);
         for (path, status, expected) in [
             ("/ready?q=42", 201, "ready?q=42"),
+            ("/rewritten", 201, "rewritten"),
+            ("/missing-subscription", 502, "Route unavailable"),
             ("/unavailable", 502, "Route unavailable"),
         ] {
             let request = Request::get(path)
