@@ -1,6 +1,6 @@
 use bifrost_core::rule_share::{
-    content_sha256, imported_rule_content_hash, imported_rule_description, imported_rule_name,
-    imported_rule_source_name, RuleShareExclusiveScope, RuleShareMode, RuleSharePayload,
+    content_sha256, imported_rule_description, RuleShareExclusiveScope, RuleShareMode,
+    RuleSharePayload,
 };
 use bifrost_core::{normalize_rule_content, BifrostError, Result};
 use bifrost_storage::{RuleFile, RulesStorage, ShareEnvState};
@@ -46,17 +46,14 @@ pub async fn import_rule_share_payload(
     let normalized_content = normalize_rule_content(&payload.content);
     let requested_name = payload.name.trim().to_string();
     let content_hash = content_sha256(&normalized_content);
-    let rule_name_base = imported_rule_name(&requested_name);
     let description = imported_rule_description(&requested_name, &content_hash);
     let existing_rules = state.rules_storage.load_all()?;
     let pre_share_enabled_rules = enabled_rule_names(&existing_rules);
 
-    if let Some(existing) = find_reusable_rule(
-        &requested_name,
-        &rule_name_base,
-        &content_hash,
-        &existing_rules,
-    ) {
+    if let Some(existing) = existing_rules
+        .iter()
+        .find(|rule| rule.matches_imported_share(&requested_name, &content_hash))
+    {
         let mut rule = existing.clone();
         rule.content = normalized_content;
         rule.enabled = true;
@@ -83,7 +80,6 @@ pub async fn import_rule_share_payload(
         });
     }
 
-    let rule_name = unique_rule_name(&rule_name_base, &existing_rules);
     let sort_order = existing_rules
         .iter()
         .filter(|rule| !RulesStorage::is_default_rule_name(&rule.name))
@@ -91,12 +87,15 @@ pub async fn import_rule_share_payload(
         .min()
         .map(|value| value - 1)
         .unwrap_or(0);
-    let mut rule = RuleFile::new(&rule_name, &normalized_content)
+    let mut rule = RuleFile::new(&requested_name, &normalized_content)
         .with_enabled(true)
         .with_sort_order(sort_order)
         .with_description(Some(description));
     rule.touch_local_change();
-    state.rules_storage.save(&rule)?;
+    state
+        .rules_storage
+        .create_imported_share(&mut rule, &requested_name, &existing_rules)?;
+    let rule_name = rule.name;
 
     clear_deleted_rule_intent(&state, &rule_name).await;
 
@@ -218,48 +217,6 @@ fn validate_import_payload(payload: &RuleSharePayload) -> Result<()> {
     }
 
     bifrost_core::rule_share::validate_payload(payload)
-}
-
-fn unique_rule_name(base_name: &str, rules: &[RuleFile]) -> String {
-    if !rules.iter().any(|rule| rule.name == base_name) {
-        return base_name.to_string();
-    }
-
-    for index in 2.. {
-        let candidate = format!("{base_name} {index}");
-        if !rules.iter().any(|rule| rule.name == candidate) {
-            return candidate;
-        }
-    }
-    unreachable!("unbounded rule name search should always return");
-}
-
-fn find_reusable_rule<'a>(
-    requested_name: &str,
-    base_name: &str,
-    content_hash: &str,
-    rules: &'a [RuleFile],
-) -> Option<&'a RuleFile> {
-    rules.iter().find(|rule| {
-        (rule.name == base_name || is_generated_suffix_name(base_name, &rule.name))
-            && imported_rule_source_name(rule.description.as_deref()).as_deref()
-                == Some(requested_name)
-            && imported_rule_content_hash(rule.description.as_deref()).as_deref()
-                == Some(content_hash)
-    })
-}
-
-fn is_generated_suffix_name(base_name: &str, candidate: &str) -> bool {
-    let Some(suffix) = candidate.strip_prefix(base_name) else {
-        return false;
-    };
-    let Some(number) = suffix.strip_prefix(' ') else {
-        return false;
-    };
-    number
-        .parse::<usize>()
-        .map(|value| value >= 2)
-        .unwrap_or(false)
 }
 
 async fn clear_deleted_rule_intent(state: &SharedAdminState, rule_name: &str) {
@@ -476,9 +433,9 @@ mod tests {
             .await
             .unwrap();
 
-        assert_eq!(second.rule_name, "share/shared 2");
+        assert_eq!(second.rule_name, "share/shared-2");
         assert!(!state.rules_storage.load("share/shared").unwrap().enabled);
-        assert!(state.rules_storage.load("share/shared 2").unwrap().enabled);
+        assert!(state.rules_storage.load("share/shared-2").unwrap().enabled);
 
         let third_payload = bifrost_core::rule_share::new_rule_share_payload(
             "shared",
@@ -490,8 +447,49 @@ mod tests {
             .unwrap();
 
         assert_eq!(third.action, RuleShareImportAction::Reused);
-        assert_eq!(third.rule_name, "share/shared 2");
+        assert_eq!(third.rule_name, "share/shared-2");
         assert_eq!(state.rules_storage.list().unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn import_skips_occupied_suffixes_and_reuses_after_a_gap() {
+        let state = temp_rules_state();
+        let storage = &state.rules_storage;
+        let mut occupied = RuleFile::new("share/demo-2", "# manual");
+        occupied.mark_synced("existing", "owner", "created", "updated");
+        storage.save(&occupied).unwrap();
+
+        for (port, expected) in [
+            (3001, "share/demo"),
+            (3002, "share/demo-3"),
+            (3003, "share/demo-4"),
+        ] {
+            let payload = bifrost_core::rule_share::new_rule_share_payload(
+                "demo",
+                format!("example.test host://127.0.0.1:{port}"),
+            )
+            .unwrap();
+            let outcome = import_rule_share_payload(state.clone(), None, payload)
+                .await
+                .unwrap();
+            assert_eq!(outcome.rule_name, expected);
+        }
+        let id = storage.load("share/demo-4").unwrap().sync.rule_id;
+        storage.delete("share/demo-3").unwrap();
+        let repeat = bifrost_core::rule_share::new_rule_share_payload(
+            "demo",
+            "example.test host://127.0.0.1:3003",
+        )
+        .unwrap();
+        let outcome = import_rule_share_payload(state.clone(), None, repeat)
+            .await
+            .unwrap();
+        assert_eq!(outcome.action, RuleShareImportAction::Reused);
+        assert_eq!(outcome.rule_name, "share/demo-4");
+        assert_eq!(storage.load(&outcome.rule_name).unwrap().sync.rule_id, id);
+        let manual = storage.load(&occupied.name).unwrap();
+        assert_eq!(manual.sync.remote_id, occupied.sync.remote_id);
+        assert_eq!(manual.content, occupied.content);
     }
 
     #[tokio::test]

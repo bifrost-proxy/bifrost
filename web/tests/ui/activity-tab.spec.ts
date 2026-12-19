@@ -423,6 +423,25 @@ async function mockActivityStatisticsWebSocket(page: Page) {
   });
 }
 
+test("Metrics charts unmount off tab and return with history", async ({
+  page,
+}) => {
+  const sample = activityMetricsSnapshot();
+  await page.route("**/_bifrost/api/metrics/history?*", (route) =>
+    fulfillJson(route, [
+      { ...sample, timestamp: sample.timestamp - 1000 },
+      sample,
+    ]),
+  );
+  await page.goto("/_bifrost/settings?tab=metrics");
+  const charts = page.locator(".settings-tabs .echarts-for-react canvas");
+  await expect(charts).toHaveCount(2);
+  await page.getByRole("tab", { name: /Proxy/ }).click();
+  await expect(charts).toHaveCount(0);
+  await page.getByRole("tab", { name: /Metrics/ }).click();
+  await expect(charts).toHaveCount(2);
+});
+
 test("Metrics and status bar consume authoritative server fields", async ({
   page,
 }) => {

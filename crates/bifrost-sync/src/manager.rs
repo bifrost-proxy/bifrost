@@ -2470,7 +2470,7 @@ impl SyncManager {
             .iter()
             .partition(|env| foreign_ids.contains(&env.id));
         let rules_storage = self.config_manager.rules_storage().await;
-        let local_rules = rules_storage
+        let mut local_rules = rules_storage
             .load_all()?
             .into_iter()
             .filter(|rule| !RulesStorage::is_default_rule_name(&rule.name))
@@ -2483,6 +2483,10 @@ impl SyncManager {
                         .is_none_or(|id| id == user.user_id)
             })
             .collect::<Vec<_>>();
+        let mut local_storage_changed = rules_storage.repair_imported_share_names(
+            &mut local_rules,
+            account_rules.iter().map(|env| env.name.as_str()),
+        )?;
         let now = Utc::now();
         tracing::debug!(
             target: "bifrost_sync::manager",
@@ -2692,7 +2696,6 @@ impl SyncManager {
 
         let mut pulled_remote = false;
         let mut pushed_local = false;
-        let mut local_storage_changed = false;
         let mut tombstones_to_remove: HashSet<String> = HashSet::new();
         let mut tombstone_delete_success: HashMap<String, bool> = HashMap::new();
         let mut tombstone_deleted_remote_count: usize = 0;
