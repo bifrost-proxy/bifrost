@@ -30,7 +30,7 @@ Use the server DNS resolver only on a direct route with configured servers. Trea
 
 ## Listener routing and attribution
 
-HTTP and HTTPS selection nodes carry an optional endpoint-bound environment profile to the existing connector. SOCKS TCP chooses an active host rewrite before a scheme-specific exit and then a SOCKS exit. A missing selection still counts as a candidate. A missing subscription snapshot blocks every route.
+HTTP and HTTPS selection nodes carry an optional endpoint-bound environment profile to the existing connector. SOCKS TCP chooses an active host rewrite before a scheme-specific exit and then a SOCKS exit. A missing selection still counts as a candidate. A missing subscription snapshot blocks every route. Keep selection failures attached to their candidates through CONNECT and WebSocket rule merging. At the final check, an active, parseable host rewrite supersedes an unused selection. HTTP, encrypted ingress and SOCKS5 UDP share this check.
 
 Encrypted listeners read the IPv6-only option on their wildcard socket once. Only dual-stack binds also match local IPv4 addresses on the same protocol and port. HTTPS traffic uses the bound listener port for recording. Temporary ports read live process attribution settings without publishing their rule overrides to the main listener's settings page.
 

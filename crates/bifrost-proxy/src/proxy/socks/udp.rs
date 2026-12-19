@@ -584,7 +584,7 @@ impl UdpRelay {
 
         let resolved = rules.resolve(&url, "GET");
 
-        if resolved.route_unavailable {
+        if resolved.effective_route_unavailable() {
             return UdpRoute::Reject;
         }
         if resolved.ignored.all {
@@ -688,6 +688,26 @@ mod tests {
         ) -> ResolvedRules {
             self.0.clone()
         }
+    }
+
+    #[test]
+    fn udp_rewrite_wins_over_an_unused_selection() {
+        let rules = ResolvedRules {
+            host: Some("127.0.0.1:8053".into()),
+            route_unavailable: true,
+            ..Default::default()
+        };
+        let resolver: Option<Arc<dyn RulesResolver>> = Some(Arc::new(StaticRules(rules)));
+        let route = UdpRelay::apply_rules(
+            &SocksAddress::DomainName("target.test".into()),
+            53,
+            &resolver,
+            false,
+            false,
+        );
+        assert!(
+            matches!(route, UdpRoute::Direct(SocksAddress::IPv4(ip), 8053, _) if ip.is_loopback())
+        );
     }
 
     #[test]

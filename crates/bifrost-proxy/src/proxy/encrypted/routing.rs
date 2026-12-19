@@ -370,6 +370,11 @@ mod tests {
                     host: Some(self.0.to_string()),
                     ..Default::default()
                 },
+                "http://rewrite.test:8080/" => ResolvedRules {
+                    host: Some(self.0.to_string()),
+                    route_unavailable: true,
+                    ..Default::default()
+                },
                 "https://local.test/" => ResolvedRules {
                     proxy: Some(format!("trojan://127.0.0.1:{}?env=LOCAL", self.0.port())),
                     ..Default::default()
@@ -380,6 +385,17 @@ mod tests {
                 },
                 _ => ResolvedRules::default(),
             }
+        }
+    }
+
+    #[test]
+    fn encrypted_rewrite_wins_over_an_unused_selection_for_tcp_and_udp() {
+        let routes = Routes("127.0.0.1:9000".parse().unwrap());
+        for udp in [false, true] {
+            let mut target = address("rewrite.test", 8080).unwrap();
+            let (proxy, _, _) = select_route(&routes, &mut target, udp, None).unwrap();
+            assert!(proxy.is_none());
+            assert_eq!(target, address("127.0.0.1", 9000).unwrap());
         }
     }
 

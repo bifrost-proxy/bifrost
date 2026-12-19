@@ -5067,6 +5067,7 @@ pub(super) fn websocket_route(
         route.proxy = fallback.proxy;
         route.upstream_feedback = fallback.upstream_feedback;
         route.route_unavailable = fallback.route_unavailable;
+        route.subscription_unavailable |= fallback.subscription_unavailable;
         if route.dns_servers.is_empty() {
             route.dns_servers = fallback.dns_servers;
         }
@@ -6081,6 +6082,22 @@ mod tests {
         let (host, port) = extract_host_port(&uri, &rules, false).unwrap();
         assert_eq!(host, "127.0.0.1");
         assert_eq!(port, 9090);
+    }
+
+    #[test]
+    fn http_rewrite_wins_over_an_unused_selection() {
+        let rules = ResolvedRules {
+            host: Some("127.0.0.1:3000".into()),
+            route_unavailable: true,
+            ..Default::default()
+        };
+        rules.check_route().unwrap();
+        let uri = "http://rewrite.test/path".parse().unwrap();
+        assert_eq!(
+            extract_host_port(&uri, &rules, false).unwrap(),
+            ("127.0.0.1".into(), 3000)
+        );
+        assert!(!should_use_upstream_proxy(&rules));
     }
 
     #[test]

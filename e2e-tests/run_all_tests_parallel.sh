@@ -205,6 +205,10 @@ FIXTURE_ONLY_RULES=(
     "forwarding/admin_same_port.txt"
     "forwarding/automatic_proxy_recovery.txt"
     "forwarding/encrypted_upstream.txt"
+    # test_listener_routing.py supplies ephemeral ports, node profiles and live bindings.
+    "forwarding/listener_routing.txt"
+    "forwarding/effective_rewrite.txt"
+    "forwarding/live_selection.txt"
     # Dynamic ports and handshake assertions belong to test_route_continuity.py.
     "forwarding/route_continuity.txt"
     "forwarding/subscription_restart.txt"

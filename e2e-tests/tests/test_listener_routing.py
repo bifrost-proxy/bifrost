@@ -13,9 +13,10 @@ from contextlib import ExitStack
 from http.server import ThreadingHTTPServer
 from pathlib import Path
 
-from test_network_policy import BIN, HOST, admin, connect, headers, serve, wait_for
+from test_network_policy import (BIN, HOST, Node, admin, chain, connect, echo, headers,
+                                 selected, serve, wait_for)
 from test_process_attribution import FULL, KEY, POLICY, Origin, check_tunnels, cli, expect
-from test_route_continuity import fixture
+from test_route_continuity import Rewritten, fixture, websocket
 from test_sing_box_encrypted import bifrost, certificate, free_port, read_exact
 
 
@@ -89,6 +90,55 @@ def https_records(root, proxy, secure, origin, auth):
     wait_for(recorded, "HTTPS GET and CONNECT use the bound listener in filters and details")
 
 
+def effective_rewrites():
+    # Reserve the standby port for the entire test without accepting connections.
+    with socket.socket() as standby, ExitStack() as stack:
+        standby.bind((HOST, 0))
+        active = stack.enter_context(serve(Node(b"A")))
+        origin = stack.enter_context(serve(ThreadingHTTPServer((HOST, 0), Origin)))
+        ws = stack.enter_context(serve(socketserver.ThreadingTCPServer((HOST, 0), Rewritten)))
+        rules = fixture("effective_rewrite", STANDBY_PORT=standby.getsockname()[1],
+                        ACTIVE_PORT=active, ORIGIN_PORT=origin, WS_PORT=ws)
+        for protocol in ("plain", "shadowsocks", "trojan"):
+            with chain(protocol, rules) as proxy:
+                wait_for(lambda: selected(proxy, "selected.test") == b"A",
+                         f"{protocol} selected exit serves requests without rewrites")
+                if protocol == "plain":
+                    conn = http.client.HTTPConnection(HOST, proxy, timeout=4)
+                    try:
+                        conn.request("GET", "http://web.test/rewritten")
+                        response = conn.getresponse()
+                        assert response.status == 200 and response.read() == b"/rewritten"
+                    finally:
+                        conn.close()
+                    print("PASS HTTP reached the rewritten origin")
+                    assert websocket(proxy, origin)
+                    print("PASS WebSocket used the HTTP rewrite and kept its header")
+                    echo(proxy, "rewrite.test", "connect")
+                    print("PASS CONNECT reached the rewritten echo service")
+                for kind in ("socks", "udp"):
+                    echo(proxy, "rewrite.test", kind)
+                    print("PASS", protocol, kind, "reached the rewritten echo service")
+
+
+def live_selection():
+    with serve(Node(b"B")) as blue, serve(Node(b"G")) as green, chain("plain", "") as proxy:
+        def rules(binding):
+            return fixture("live_selection", BLUE_PORT=blue, GREEN_PORT=green, BINDING=binding)
+
+        admin(proxy, "rules", {"name": "live", "content": rules("blue"), "enabled": True})
+        wait_for(lambda: selected(proxy, "blue.test") == b"B", "blue node ready")
+        wait_for(lambda: selected(proxy, "green.test") == b"G", "green node ready")
+        assert selected(proxy, "switch.test") == b"B"
+        # Both pools are already live. The first request after each acknowledged
+        # save must see the new binding. No sleeps or retries between the two.
+        for binding, marker in [("green", b"G"), ("blue", b"B")] * 3:
+            admin(proxy, "rules/live", {"content": rules(binding)}, "PUT")
+            observed = selected(proxy, "switch.test")
+            assert observed == marker, (binding, marker, observed)
+        print("PASS first SOCKS5 request used each of six published bindings")
+
+
 def run():
     with tempfile.TemporaryDirectory(prefix=".bifrost-e2e-listeners-") as tmp, ExitStack() as stack:
         root = Path(tmp)
@@ -136,3 +186,5 @@ def run():
 
 if __name__ == "__main__":
     run()
+    effective_rewrites()
+    live_selection()

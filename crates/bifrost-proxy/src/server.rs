@@ -611,8 +611,24 @@ impl ResolvedRules {
         }
     }
 
+    fn has_active_host_rewrite(&self) -> bool {
+        !self.ignored.all
+            && !self.ignored.host
+            && self
+                .host
+                .as_deref()
+                .and_then(crate::proxy::http::parse_host_rule)
+                .is_some()
+    }
+
+    // Keep failures on the candidate until route merging is done. A rewrite
+    // supersedes an unused selection but still requires every subscription.
+    pub(crate) fn effective_route_unavailable(&self) -> bool {
+        self.subscription_unavailable || (self.route_unavailable && !self.has_active_host_rewrite())
+    }
+
     pub(crate) fn check_route(&self) -> Result<()> {
-        if self.route_unavailable {
+        if self.effective_route_unavailable() {
             tracing::warn!(
                 stage = "route",
                 "subscription or selected upstream unavailable; refusing direct fallback"

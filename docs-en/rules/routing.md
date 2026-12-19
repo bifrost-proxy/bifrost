@@ -92,6 +92,7 @@ If the group name, ordered list of distinct nodes and automatic mode are unchang
 
 **Protocol and exit precedence**
 
+- HTTP, SOCKS5, Shadowsocks and Trojan can use an active host rewrite while a matching proxy group is still starting. Requests still fail if the chosen group is unavailable or a required subscription has no snapshot.
 - CONNECT merges the HTTPS and tunnel rules before checking the final exit. An explicit `tunnel://` exit takes precedence. An unavailable winning group fails the request.
 - WebSocket uses the WS or WSS exit first and falls back to HTTP or HTTPS rules when no exit was specified. An unavailable proxy blocks the connection. Existing connections retain their original exit.
 - SOCKS5 TCP uses an active host rewrite first. Otherwise an HTTP or HTTPS exit takes priority over the SOCKS5 exit. A missing required subscription or an unavailable winning group blocks the request.

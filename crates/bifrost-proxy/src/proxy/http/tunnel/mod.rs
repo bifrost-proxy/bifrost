@@ -683,6 +683,7 @@ fn merge_connect_resolved_rules(
     mut base: ResolvedRules,
     tunnel_specific: ResolvedRules,
 ) -> ResolvedRules {
+    base.subscription_unavailable |= tunnel_specific.subscription_unavailable;
     if tunnel_specific.host.is_some() && !base.ignored.host {
         base.host = tunnel_specific.host;
         base.host_protocol = tunnel_specific.host_protocol;
