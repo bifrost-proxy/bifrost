@@ -419,7 +419,7 @@ def admin(proxy, path, data=None, method=None):
         return json.loads(response.read() or b"null")
 
 
-def hot_reload():
+def hot_reload_attribution():
     def lookups():
         return admin(proxy, "diagnostics/process-resolver")["lookup_requests_total"]
 
@@ -429,17 +429,36 @@ def hot_reload():
         time.sleep(0.4)
         return lookups()
 
+    def assert_mode(expected):
+        config = admin(proxy, "config/performance")["traffic"]
+        assert config["process_attribution_source"] == "rule"
+        assert config["process_attribution_effective"] == expected
+
+    def settled_lookups():
+        # The counter includes retries for already closed tunnels. Drain the
+        # enabled phase before deleting its rule so no new lookup is masked.
+        deadline = time.monotonic() + 6
+        previous = lookups()
+        while time.monotonic() < deadline:
+            time.sleep(0.4)
+            current = lookups()
+            if current == previous:
+                return current
+            previous = current
+        raise AssertionError("process lookups did not settle before rule removal")
+
     # Disable optional app-based TLS policy in this isolated process only,
     # then require it explicitly to prove it takes priority over display settings.
     args = ("--app-intercept-include", "", "--app-intercept-exclude", "")
     with chain("plain", "disable://processInfo\n", args=args) as proxy:
+        assert_mode("policy-only")
         assert traffic() == 0
         admin(proxy, "rules", {"name": "show_process", "content": "enable://processInfo", "enabled": True})
-        time.sleep(0.6)
+        assert_mode("full")
         assert traffic() > 0
+        previous = settled_lookups()
         admin(proxy, "rules/show_process", method="DELETE")
-        time.sleep(0.6)
-        previous = lookups()
+        assert_mode("policy-only")
         assert traffic() == previous
         print("PASS display process lookups off, on, off", flush=True)
     with chain("plain", "disable://processInfo\n", args=(*args[:-1], "NonMatchingApp*")) as proxy:
@@ -447,6 +466,9 @@ def hot_reload():
         assert lookups() > 0
         print("PASS required application TLS policy lookup", flush=True)
 
+
+def hot_reload():
+    hot_reload_attribution()
     with serve(Node(b"S")) as node, chain("plain", "disable://processInfo\n") as proxy:
         text = (f"disable://autoSelect\nlocal node://http://{HOST}:{node}\n"
                 "enable://sniff\nreload.test select://local\n"
