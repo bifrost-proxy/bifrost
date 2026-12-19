@@ -147,7 +147,7 @@ fn concurrent_connections_share_one_snapshot_generation() {
         .collect::<HashMap<_, _>>();
     let scan_count = Arc::new(AtomicUsize::new(0));
     let scan_count_for_scanner = Arc::clone(&scan_count);
-    let resolver = Arc::new(ProcessResolver::with_socket_pid_scanner(move || {
+    let resolver = Arc::new(ProcessResolver::with_socket_pid_scanner(move |_| {
         scan_count_for_scanner.fetch_add(1, Ordering::SeqCst);
         thread::sleep(Duration::from_millis(30));
         SocketPidMapScan {
@@ -676,7 +676,7 @@ fn coverage_90_macos_process_introspection_covers_current_and_invalid_pids() {
     assert!(get_process_name_macos(u32::MAX).is_none());
     assert!(get_process_path_macos(u32::MAX).is_none());
 
-    let _ = super::macos::lookup_socket_pid_map_macos();
+    let _ = super::macos::lookup_socket_pid_map_macos(&ProcessResolver::new());
     let _ = describe_process_tcp_sockets(pid);
     let invalid = describe_process_tcp_sockets(u32::MAX);
     assert!(!invalid.is_empty());
@@ -747,6 +747,7 @@ fn coverage_90_cleanup_expired_removes_all_cache_layers() {
         Instant::now() - Duration::from_secs(1),
     );
     *resolver.socket_snapshot.write().unwrap() = Some(SocketSnapshot {
+        started_at: Instant::now(),
         connections_to_pids: HashMap::from([(key, 42)]),
         refreshed_at: Instant::now() - Duration::from_secs(2),
         expires_at: Instant::now() - Duration::from_secs(1),

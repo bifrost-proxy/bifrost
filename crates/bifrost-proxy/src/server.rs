@@ -57,10 +57,8 @@ use crate::proxy::socks::{SocksConfig, SocksHandler, SocksServer, UdpRelay};
 use crate::unified::{DetectedProtocol, PeekableStream};
 use crate::utils::logging::RequestContext;
 use crate::utils::process_info::{
-    app_policy_process_resolution_retry_config, resolve_client_process_async_for_connection_shared,
-    resolve_client_process_async_for_connection_with_retry_shared,
-    spawn_async_process_resolver_with_finish, ClientProcess, ConnectionProcessState,
-    PROCESS_RESOLVER,
+    demand::{Capture, TrackedIo},
+    ClientProcess, ConnectionProcessState, PROCESS_RESOLVER,
 };
 use bifrost_core::{
     AccessControlConfig, AccessDecision, AccessMode, ClientAccessControl, ProxyAuthRateLimiter,
@@ -1328,6 +1326,9 @@ async fn handle_http_connection(
             peer_addr
         }
     };
+    let client_process_state = Arc::new(ConnectionProcessState::default());
+    #[cfg(any(target_os = "macos", all(test, unix)))]
+    let stream = client_process_state.bind_peer(stream, peer_addr);
     let secure = acceptor.is_some();
     let stream = if let Some(acceptor) = acceptor {
         match tokio::time::timeout(Duration::from_secs(10), acceptor.accept(stream)).await {
@@ -1337,8 +1338,7 @@ async fn handle_http_connection(
     } else {
         tokio_util::either::Either::Left(stream)
     };
-    let io = TokioIo::new(stream);
-    let client_process_state = Arc::new(ConnectionProcessState::default());
+    let io = TokioIo::new(TrackedIo::new(stream, &client_process_state));
 
     let http1_max_header_size = if let Some(ref state) = admin_state {
         if let Some(ref config_manager) = state.config_manager {
@@ -1460,94 +1460,22 @@ async fn handle_request(
     let mut ctx = RequestContext::new()
         .with_client_ip(peer_addr.ip().to_string())
         .with_port(admin_security_config.listen_port);
-    let cached_client_process = if process_resolution_mode == ClientProcessResolutionMode::Skip {
+    let capture = Capture::new(
+        Arc::clone(&client_process_state),
+        peer_addr,
+        local_addr,
+        admin_state.as_ref(),
+        Some(Arc::clone(&rules)),
+    );
+    // Admin traffic shares the listener. Only schedule once we know this is
+    // proxy traffic. CONNECT evaluates actual TLS rules before waiting.
+    if process_resolution_mode == ClientProcessResolutionMode::Normal {
+        capture.start();
+    }
+    let client_process = if process_resolution_mode == ClientProcessResolutionMode::Skip {
         None
     } else {
         client_process_state.cached()
-    };
-
-    let client_process = if process_resolution_mode == ClientProcessResolutionMode::Skip {
-        None
-    } else if let Some(client_process) = cached_client_process {
-        Some(client_process)
-    } else if connect_tls_intercept_config.is_some() {
-        let client_process = client_process_state
-            .resolve(|| async {
-                if is_local_client
-                    && process_resolution_mode == ClientProcessResolutionMode::SyncAppPolicy
-                {
-                    let (max_retries, delay_ms) = app_policy_process_resolution_retry_config();
-                    debug!(
-                        req_id = ctx.id_str(),
-                        peer_addr = %peer_addr,
-                        local_addr = %local_addr,
-                        max_retries,
-                        delay_ms,
-                        "CONNECT request requires synchronous client process resolution for app policy"
-                    );
-                    resolve_client_process_async_for_connection_with_retry_shared(
-                        &peer_addr,
-                        &local_addr,
-                        max_retries,
-                        delay_ms,
-                    )
-                    .await
-                } else {
-                    resolve_client_process_async_for_connection_shared(&peer_addr, &local_addr)
-                        .await
-                }
-            })
-            .await;
-        if is_local_client && process_resolution_mode == ClientProcessResolutionMode::SyncAppPolicy
-        {
-            match client_process.as_ref() {
-                Some(process) => debug!(
-                    req_id = ctx.id_str(),
-                    peer_addr = %peer_addr,
-                    local_addr = %local_addr,
-                    client_app = %process.name,
-                    client_pid = process.pid,
-                    "CONNECT synchronous client process resolution succeeded"
-                ),
-                None => debug!(
-                    req_id = ctx.id_str(),
-                    peer_addr = %peer_addr,
-                    local_addr = %local_addr,
-                    "CONNECT synchronous client process resolution returned unknown client"
-                ),
-            }
-        }
-        client_process
-    } else {
-        let client_process = client_process_state
-            .resolve(|| async {
-                resolve_client_process_async_for_connection_shared(&peer_addr, &local_addr).await
-            })
-            .await;
-        // The foreground leader has finished. Start the bounded backfill now
-        // instead of polling a cache no one may be populating.
-        if client_process.is_none() && is_local_client {
-            if let Some(state) = admin_state.clone() {
-                let should_spawn = client_process_state.try_start_background_resolution();
-                if should_spawn {
-                    let record_id = ctx.id_str();
-                    let state_for_success = Arc::clone(&client_process_state);
-                    let state_for_finish = Arc::clone(&client_process_state);
-                    spawn_async_process_resolver_with_finish(
-                        peer_addr,
-                        local_addr,
-                        record_id.to_string(),
-                        move |id, process| {
-                            backfill_client_process(&state, &state_for_success, &id, process);
-                        },
-                        move || {
-                            state_for_finish.finish_background_resolution();
-                        },
-                    );
-                }
-            }
-        }
-        client_process
     };
     let (client_app, client_pid, client_path) = client_process
         .as_ref()
@@ -1809,20 +1737,23 @@ async fn handle_request(
             .clone()
             .unwrap_or_else(|| TlsInterceptConfig::from_proxy_config(&proxy_config));
 
-        match handle_connect(
-            req,
-            peer_addr,
-            local_addr,
-            rules,
-            tls_config,
-            &tls_intercept_config,
-            &proxy_config,
-            verbose_logging,
-            &ctx,
-            admin_state.clone(),
-            Some(dns_resolver),
-            push_manager.clone(),
-            Arc::clone(&client_process_state),
+        match Capture::scoped(
+            Some(capture),
+            handle_connect(
+                req,
+                peer_addr,
+                local_addr,
+                rules,
+                tls_config,
+                &tls_intercept_config,
+                &proxy_config,
+                verbose_logging,
+                &ctx,
+                admin_state.clone(),
+                Some(dns_resolver),
+                push_manager.clone(),
+                Arc::clone(&client_process_state),
+            ),
         )
         .await
         {
@@ -1870,18 +1801,21 @@ async fn handle_request(
             proxy_config.max_body_probe_size
         };
 
-        match handle_http_request(
-            req,
-            rules,
-            verbose_logging,
-            unsafe_ssl,
-            max_body_buffer_size,
-            max_body_probe_size,
-            inject_bifrost_badge,
-            &ctx,
-            admin_state.clone(),
-            push_manager.clone(),
-            Some(dns_resolver),
+        match Capture::scoped(
+            Some(capture),
+            handle_http_request(
+                req,
+                rules,
+                verbose_logging,
+                unsafe_ssl,
+                max_body_buffer_size,
+                max_body_probe_size,
+                inject_bifrost_badge,
+                &ctx,
+                admin_state.clone(),
+                push_manager.clone(),
+                Some(dns_resolver),
+            ),
         )
         .await
         {
@@ -2355,6 +2289,12 @@ mod tests {
     struct StaticStatusRules;
 
     impl RulesResolver for StaticStatusRules {
+        fn network_features(&self) -> NetworkFeatures {
+            NetworkFeatures {
+                process_info: Some(true),
+                ..Default::default()
+            }
+        }
         fn resolve_with_context(
             &self,
             _url: &str,
@@ -3214,6 +3154,85 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn blocked_display_lookup_does_not_delay_connect_first_byte() {
+        use hyper::server::conn::http1 as server_http1;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+        let peer: SocketAddr = "127.0.0.1:54340".parse().unwrap();
+        let local: SocketAddr = "127.0.0.1:19920".parse().unwrap();
+        let access = Arc::new(RwLock::new(ClientAccessControl::new(
+            AccessControlConfig::default(),
+        )));
+        let initial_generation = access.read().await.generation();
+        // The elected resolver cannot finish until the response has arrived.
+        let blocked = Arc::new(ConnectionProcessState::default());
+        assert!(blocked.try_start_background_resolution());
+        let resolver = blocked.clone();
+        let service_access = Arc::clone(&access);
+        let service = service_fn(move |request: Request<Incoming>| {
+            let access = Arc::clone(&service_access);
+            let process = resolver.clone();
+            async move {
+                handle_request(
+                    request,
+                    peer,
+                    local,
+                    Arc::new(NoOpRulesResolver),
+                    Arc::new(TlsConfig::default()),
+                    ProxyConfig {
+                        port: 19920,
+                        ..Default::default()
+                    },
+                    Some(Arc::new(AdminState::new(19920))),
+                    None,
+                    AdminSecurityConfig::new(19920),
+                    Arc::new(DnsResolver::new(false)),
+                    access,
+                    initial_generation,
+                    process,
+                    Arc::new(ProxyAuthRateLimiter::new()),
+                )
+                .await
+            }
+        });
+        tokio::spawn(async move {
+            server_http1::Builder::new()
+                .serve_connection(TokioIo::new(server_io), service)
+                .with_upgrades()
+                .await
+                .unwrap();
+        });
+        let origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let authority = origin.local_addr().unwrap();
+        let mut client = client_io;
+        tokio::time::timeout(Duration::from_secs(1), async {
+            client
+                .write_all(
+                    format!("CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\n\r\n").as_bytes(),
+                )
+                .await
+                .unwrap();
+            let mut header = Vec::new();
+            while !header.ends_with(b"\r\n\r\n") {
+                header.push(client.read_u8().await.unwrap());
+                assert!(header.len() < 8192);
+            }
+            assert!(header.starts_with(b"HTTP/1.1 200"));
+            client.write_all(b"ping").await.unwrap();
+            let (mut upstream, _) = origin.accept().await.unwrap();
+            let mut data = [0; 4];
+            upstream.read_exact(&mut data).await.unwrap();
+            assert_eq!(&data, b"ping");
+            upstream.write_all(b"pong").await.unwrap();
+            client.read_exact(&mut data).await.unwrap();
+            assert_eq!(&data, b"pong");
+        })
+        .await
+        .expect("CONNECT waited for display attribution");
+        blocked.finish_background_resolution();
+    }
+
+    #[tokio::test]
     async fn coverage_90_real_http_connection_spawns_deferred_process_resolution() {
         use http_body_util::{BodyExt, Full};
         use hyper::client::conn::http1 as client_http1;
@@ -3228,9 +3247,14 @@ mod tests {
             AccessControlConfig::default(),
         )));
         let initial_generation = access.read().await.generation();
+        // The elected resolver cannot finish until the response has arrived.
+        let blocked = Arc::new(ConnectionProcessState::default());
+        assert!(blocked.try_start_background_resolution());
+        let resolver = blocked.clone();
         let service_access = Arc::clone(&access);
         let service = service_fn(move |request: Request<Incoming>| {
             let access = Arc::clone(&service_access);
+            let process = resolver.clone();
             async move {
                 handle_request(
                     request,
@@ -3248,7 +3272,7 @@ mod tests {
                     Arc::new(DnsResolver::new(false)),
                     access,
                     initial_generation,
-                    Arc::new(ConnectionProcessState::default()),
+                    process,
                     Arc::new(ProxyAuthRateLimiter::new()),
                 )
                 .await
@@ -3266,16 +3290,20 @@ mod tests {
         tokio::spawn(async move {
             let _ = connection.await;
         });
-        let response = sender
-            .send_request(
+        let response = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            sender.send_request(
                 Request::builder()
                     .uri("http://coverage.test/deferred-process")
                     .header(hyper::header::HOST, "coverage.test")
                     .body(Full::new(Bytes::new()))
                     .unwrap(),
-            )
-            .await
-            .unwrap();
+            ),
+        )
+        .await
+        .expect("a pending process lookup must not hold the response")
+        .unwrap();
+        blocked.finish_background_resolution();
         assert_eq!(response.status(), StatusCode::NO_CONTENT);
         assert!(response
             .into_body()

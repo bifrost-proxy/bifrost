@@ -1,3 +1,4 @@
+use crate::utils::process_info::demand::{Capture, RecordAttribution};
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::panic::AssertUnwindSafe;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -28,18 +29,14 @@ use crate::protocol::ProtocolDetector;
 use crate::proxy::http::breakpoint::breakpoint_tls_interception_required as bp_tls;
 use crate::proxy::http::{
     connect_via_upstream_http_proxy_tunnel, format_connection_endpoint,
-    requires_client_app_for_tls_decision, requires_tls_interception_for_connect_rules,
+    requires_tls_interception_for_connect_rules, tls_uses_client_app,
 };
 use crate::server::{
     accept_proxy_client, full_body, BoxBody, NoOpRulesResolver, RulesResolver, TlsConfig,
     TlsInterceptConfig,
 };
 use crate::utils::logging::RequestContext;
-use crate::utils::process_info::{
-    app_policy_process_resolution_retry_config, resolve_client_process_async_for_connection_shared,
-    resolve_client_process_async_for_connection_with_retry_shared, ClientProcess,
-    ConnectionProcessState,
-};
+use crate::utils::process_info::{ClientProcess, ClientStream, ConnectionProcessState};
 use crate::utils::tee::store_request_body;
 use crate::utils::upstream_stability::connect_tcp;
 use bifrost_core::{AccessControlConfig, AccessDecision, AccessMode, ClientAccessControl};
@@ -623,7 +620,7 @@ impl SocksServer {
 }
 
 pub struct SocksHandler {
-    stream: Option<TcpStream>,
+    stream: Option<ClientStream>,
     peer_addr: SocketAddr,
     local_addr: SocketAddr,
     auth_required: bool,
@@ -656,6 +653,9 @@ impl SocksHandler {
         udp_relay_addr: Option<SocketAddr>,
     ) -> Self {
         let local_addr = stream.local_addr().unwrap_or(peer_addr);
+        let client_process_state = Arc::new(ConnectionProcessState::default());
+        #[cfg(any(target_os = "macos", all(test, unix)))]
+        let stream = client_process_state.bind_peer(stream, peer_addr);
         Self {
             stream: Some(stream),
             peer_addr,
@@ -676,39 +676,15 @@ impl SocksHandler {
             inject_bifrost_badge: true,
             proxy_auth_rate_limiter: None,
             authenticated_account_name: None,
-            client_process_state: Arc::new(ConnectionProcessState::default()),
+            client_process_state,
         }
     }
 
-    async fn resolve_client_process(&self) -> Option<Arc<ClientProcess>> {
-        resolve_display_process(
-            self.rules.as_deref(),
-            &self.client_process_state,
-            &self.peer_addr,
-            &self.local_addr,
-        )
-        .await
+    fn resolve_client_process(&self) -> Option<Arc<ClientProcess>> {
+        self.client_process_state.cached()
     }
 
-    async fn resolve_client_process_with_retry(
-        &self,
-        max_retries: u32,
-        delay_ms: u64,
-    ) -> Option<Arc<ClientProcess>> {
-        self.client_process_state
-            .resolve(|| async {
-                resolve_client_process_async_for_connection_with_retry_shared(
-                    &self.peer_addr,
-                    &self.local_addr,
-                    max_retries,
-                    delay_ms,
-                )
-                .await
-            })
-            .await
-    }
-
-    fn stream(&mut self) -> &mut TcpStream {
+    fn stream(&mut self) -> &mut ClientStream {
         self.stream.as_mut().expect("Stream should be available")
     }
 
@@ -787,7 +763,16 @@ impl SocksHandler {
     }
 
     pub async fn handle(mut self) -> Result<()> {
-        self.handle_client().await
+        let _socket = self.client_process_state.bind_socket();
+        let capture = Capture::new(
+            self.client_process_state.clone(),
+            self.peer_addr,
+            self.local_addr,
+            self.admin_state.as_ref(),
+            self.rules.clone(),
+        );
+        capture.start();
+        Capture::scoped(Some(capture), self.handle_client()).await
     }
 
     async fn handle_client(&mut self) -> Result<()> {
@@ -1340,24 +1325,41 @@ impl SocksHandler {
                             };
                         if let Some(ref tls_intercept_config) = tls_intercept_config {
                             let is_local_client = self.peer_addr.ip().is_loopback();
+                            let bp = bp_tls(
+                                &self.admin_state,
+                                &tls_resolved_rules,
+                                self.rules.as_deref(),
+                                original_host,
+                                target_port,
+                            );
+                            let force_intercept = tls_config.ca_cert.is_some()
+                                && !matches!(tls_resolved_rules.tls_intercept, Some(false))
+                                && (bp
+                                    || requires_tls_interception_for_connect_rules(
+                                        &tls_resolved_rules,
+                                    )
+                                    || self.rules.as_ref().is_some_and(|r| {
+                                        r.has_response_rules_for_host(original_host)
+                                            || r.has_tls_auto_intercept_route_rules_for_host(
+                                                original_host,
+                                            )
+                                    }));
                             let requires_client_app = is_local_client
-                                && requires_client_app_for_tls_decision(tls_intercept_config);
-                            let client_process = if requires_client_app {
-                                let (max_retries, delay_ms) =
-                                    app_policy_process_resolution_retry_config();
-                                debug!(
-                                    target_host,
-                                    target_port,
-                                    peer_addr = %self.peer_addr,
-                                    local_addr = %self.local_addr,
-                                    max_retries,
-                                    delay_ms,
-                                    "SOCKS5 request requires synchronous client process resolution for app policy"
+                                && !force_intercept
+                                && tls_uses_client_app(
+                                    original_host,
+                                    tls_intercept_config,
+                                    tls_config,
+                                    &tls_resolved_rules,
                                 );
-                                self.resolve_client_process_with_retry(max_retries, delay_ms)
-                                    .await
+                            let client_process = if requires_client_app {
+                                if let Some(capture) = Capture::current() {
+                                    capture.required(false).await
+                                } else {
+                                    self.client_process_state.cached()
+                                }
                             } else {
-                                self.resolve_client_process().await
+                                self.client_process_state.cached()
                             };
                             let client_app = client_process.as_ref().map(|p| p.name.as_str());
 
@@ -1406,23 +1408,7 @@ impl SocksHandler {
                                 tls_intercept_config,
                                 tls_config,
                                 &tls_resolved_rules,
-                            ) || (tls_config.ca_cert.is_some()
-                                && !matches!(tls_resolved_rules.tls_intercept, Some(false))
-                                && (requires_tls_interception_for_connect_rules(
-                                    &tls_resolved_rules,
-                                ) || self.rules.as_ref().is_some_and(|r| {
-                                    r.has_response_rules_for_host(original_host)
-                                        || r.has_tls_auto_intercept_route_rules_for_host(
-                                            original_host,
-                                        )
-                                })));
-                            let state = &self.admin_state;
-                            let rules = self.rules.as_deref();
-                            let port = target_port;
-                            let bp = bp_tls(state, &tls_resolved_rules, rules, original_host, port);
-                            let cert = tls_config.ca_cert.is_some();
-                            let allowed = !matches!(tls_resolved_rules.tls_intercept, Some(false));
-                            let do_intercept = do_intercept || (cert && allowed && bp);
+                            ) || force_intercept;
                             if do_intercept {
                                 debug!(
                                     "SOCKS5: TLS interception enabled for {}:{} (original_host={}, client_app={:?}, rule={:?}, global={})",
@@ -1482,7 +1468,7 @@ impl SocksHandler {
 
         let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel::<()>();
 
-        let client_process = self.resolve_client_process().await;
+        let client_process = self.resolve_client_process();
         let (client_app, client_pid, client_path) = client_process
             .as_ref()
             .map(|p| (Some(p.name.clone()), Some(p.pid), p.path.clone()))
@@ -1526,7 +1512,7 @@ impl SocksHandler {
                 || resolved_rules.proxy.is_some();
             record.matched_rules = crate::utils::build_matched_rules(&resolved_rules);
 
-            state.record_traffic(record);
+            state.record_attributed(record);
             state.connection_monitor.register_connection(&req_id);
 
             info!(
@@ -1726,7 +1712,7 @@ impl SocksHandler {
 
         let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel::<()>();
 
-        let client_process = self.resolve_client_process().await;
+        let client_process = self.resolve_client_process();
         let client_app = client_process.as_ref().map(|p| p.name.clone());
 
         if let Some(ref state) = admin_state {
@@ -1784,6 +1770,7 @@ impl SocksHandler {
         let inject_bifrost_badge = self.inject_bifrost_badge;
         let account_name = self.authenticated_account_name.clone();
 
+        let capture = Capture::current();
         let service = service_fn(move |req: Request<Incoming>| {
             let target_host = target_host.clone();
             let original_host = original_host.clone();
@@ -1792,7 +1779,7 @@ impl SocksHandler {
             let dns_resolver = dns_resolver.clone();
             let account_name = account_name.clone();
             let client_process_state = Arc::clone(&client_process_state);
-            async move {
+            Capture::scoped(capture.clone(), async move {
                 handle_socks5_intercepted_request(
                     req,
                     &target_host,
@@ -1812,7 +1799,7 @@ impl SocksHandler {
                     client_process_state,
                 )
                 .await
-            }
+            })
         });
 
         let client_io = TokioIo::new(client_tls);
@@ -1920,7 +1907,7 @@ impl SocksHandler {
 
         let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel::<()>();
 
-        let client_process = self.resolve_client_process().await;
+        let client_process = self.resolve_client_process();
         let (client_app, client_pid, client_path) = client_process
             .as_ref()
             .map(|p| (Some(p.name.clone()), Some(p.pid), p.path.clone()))
@@ -1970,7 +1957,7 @@ impl SocksHandler {
 
             record.has_rule_hit = has_rules;
             record.matched_rules = crate::utils::build_matched_rules(&resolved_rules);
-            state.record_traffic(record);
+            state.record_attributed(record);
             state.connection_monitor.register_connection(&req_id);
 
             info!(
@@ -2141,25 +2128,6 @@ fn grow_relay_buffer(buf: &mut Vec<u8>, read: usize) {
     }
 }
 
-// App-based TLS decisions use resolve_client_process_with_retry directly.
-async fn resolve_display_process(
-    rules: Option<&dyn RulesResolver>,
-    process: &ConnectionProcessState,
-    peer: &SocketAddr,
-    local: &SocketAddr,
-) -> Option<Arc<ClientProcess>> {
-    if rules
-        .map(RulesResolver::network_features)
-        .unwrap_or_default()
-        .policy_only()
-    {
-        return process.cached();
-    }
-    process
-        .resolve(|| resolve_client_process_async_for_connection_shared(peer, local))
-        .await
-}
-
 #[allow(clippy::too_many_arguments)]
 async fn handle_socks5_intercepted_request(
     req: Request<Incoming>,
@@ -2252,13 +2220,11 @@ async fn handle_socks5_intercepted_request(
     let mut new_req = Request::from_parts(parts, body);
     *new_req.uri_mut() = new_uri;
 
-    let client_process = resolve_display_process(
-        Some(rules_resolver.as_ref()),
-        &client_process_state,
-        &peer_addr,
-        &local_addr,
-    )
-    .await;
+    let client_process = if rules_resolver.network_features().policy_only() {
+        None
+    } else {
+        client_process_state.cached()
+    };
     let (client_app, client_pid, client_path) = client_process
         .as_ref()
         .map(|p| (Some(p.name.clone()), Some(p.pid), p.path.clone()))
@@ -2866,15 +2832,51 @@ mod coverage_boost {
         }
         assert!(crate::utils::process_info::policy_only_attribution());
         let (handler, _client) = make_handler(false, None, None).await;
-        assert!(handler.resolve_client_process().await.is_none());
+        assert!(handler.resolve_client_process().is_none());
         let expected = Arc::new(ClientProcess {
             pid: 42,
             name: "policy".into(),
             path: None,
         });
         handler.client_process_state.store(Arc::clone(&expected));
-        let cached = handler.resolve_client_process().await.unwrap();
+        let cached = handler.resolve_client_process().unwrap();
         assert!(Arc::ptr_eq(&cached, &expected));
+    }
+
+    #[tokio::test]
+    async fn blocked_display_lookup_does_not_delay_socks_first_byte() {
+        let (mut handler, mut client) = make_handler(false, None, None).await;
+        handler.admin_state = Some(Arc::new(AdminState::new(19920)));
+        let blocked = handler.client_process_state.clone();
+        assert!(blocked.try_start_background_resolution());
+        let dest = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = dest.local_addr().unwrap().port();
+        let task = tokio::spawn(handler.handle());
+        tokio::time::timeout(Duration::from_secs(1), async {
+            client.write_all(&[5, 1, 0]).await.unwrap();
+            let mut hello = [0; 2];
+            client.read_exact(&mut hello).await.unwrap();
+            assert_eq!(hello, [5, 0]);
+            let mut request = vec![5, 1, 0, 1, 127, 0, 0, 1];
+            request.extend_from_slice(&port.to_be_bytes());
+            client.write_all(&request).await.unwrap();
+            let (mut origin, _) = dest.accept().await.unwrap();
+            let mut reply = [0; 10];
+            client.read_exact(&mut reply).await.unwrap();
+            assert_eq!(reply[1], 0);
+            client.write_all(b"ping").await.unwrap();
+            let mut data = [0; 4];
+            origin.read_exact(&mut data).await.unwrap();
+            assert_eq!(&data, b"ping");
+            origin.write_all(b"pong").await.unwrap();
+            client.read_exact(&mut data).await.unwrap();
+            assert_eq!(&data, b"pong");
+        })
+        .await
+        .expect("SOCKS relay waited for display attribution");
+        blocked.finish_background_resolution();
+        drop(client);
+        task.await.unwrap().unwrap();
     }
 
     #[tokio::test]
@@ -2887,8 +2889,8 @@ mod coverage_boost {
         });
         handler.client_process_state.store(Arc::clone(&expected));
 
-        let first = handler.resolve_client_process().await.unwrap();
-        let second = handler.resolve_client_process().await.unwrap();
+        let first = handler.resolve_client_process().unwrap();
+        let second = handler.resolve_client_process().unwrap();
         assert!(Arc::ptr_eq(&expected, &first));
         assert!(Arc::ptr_eq(&first, &second));
     }

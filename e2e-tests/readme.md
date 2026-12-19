@@ -209,6 +209,7 @@ Admin API 测试脚本位于 `tests/` 目录，用于测试 Bifrost 的管理 AP
 | `test_network_policy.py` | 6 | 独立开关、WebUI 校验与保存、动态集合更新回滚、节点切换、三实例路由、六类 DNS 传输、双栈、UDP 与非标准端口识别 |
 | `test_route_continuity.py` | 3 | CONNECT、WebSocket 目标改写与热更新、订阅离线重启。Linux 和 macOS 规则 CI 自动执行 |
 | `test_automatic_proxy_recovery.py` | 1 | 节点故障反馈、冷却恢复、禁止意外直连与 SOCKS5 半关闭。Linux 和 macOS 规则 CI 自动执行 |
+| `test_process_demand.py` | 3 | 无关匹配脚本、动态读取应用名、CLI 应用筛选和同一连接 23 条记录 |
 | `test_process_attribution.py` | 6 | CLI、独立全局指令、同连接切换、TLS 策略与持久化，可选真实 Edge 设置和规则编辑器 |
 | `test_process_resolution_fast_path.py` | 1 | macOS 连续新建 CONNECT 和 SOCKS5 连接，核对双向字节、实时进程识别、按需归因、超级性能模式与应用策略优先级 |
 | `test_process_resolution_performance.sh` | 8 | 管理请求跳过进程识别、外部 Admin-like path 防误伤、诊断计数、主指标隔离、普通代理回归、并发连接共享 snapshot generation、有界缓存诊断与可选 18k 高基数真实连接压力 |
@@ -233,19 +234,22 @@ bash ../scripts/run_all_e2e.sh --ci --skip-rules --skip-runner --skip-ui
 
 ### 网络策略隔离测试
 
-在支持 IPv6 回环的主机安装 OpenSSL，并在隔离的 Python 环境中安装 `h2` 和 `aioquic`。从仓库根目录运行以下命令。所有代理、订阅源、解析器和目标服务只监听回环地址。签发的临时测试证书只提供给测试进程。
+在支持 IPv6 回环的主机安装 OpenSSL 3，并在隔离的 Python 环境中安装 `h2` 和 `aioquic`。从仓库根目录运行以下命令。所有代理、订阅源、解析器和目标服务只监听回环地址。签发的临时测试证书只提供给测试进程。
 
 ```bash
 cargo build --locked --release -p bifrost-cli
 BIFROST_BIN="$PWD/target/release/bifrost" python3 -Bu e2e-tests/tests/test_network_policy.py
 BIFROST_BIN="$PWD/target/release/bifrost" python3 -Bu e2e-tests/tests/test_route_continuity.py
 BIFROST_BIN="$PWD/target/release/bifrost" python3 -Bu e2e-tests/tests/test_automatic_proxy_recovery.py
-BIFROST_BIN="$PWD/target/release/bifrost" python3 -Bu e2e-tests/tests/test_process_attribution.py
+BIFROST_BIN="$PWD/target/release/bifrost" python3 -Bu e2e-tests/tests/test_process_attribution.py --socks-tls
+BIFROST_BIN="$PWD/target/release/bifrost" python3 -Bu e2e-tests/tests/test_process_demand.py
 # macOS 安装 Microsoft Edge 并完成 WebUI 构建后，可在临时配置中实测亮暗主题
 BIFROST_BIN="$PWD/target/release/bifrost" python3 -Bu e2e-tests/tests/test_process_attribution.py --edge "$(mktemp -d)"
 ```
 
-可追加 `--case dns`、`--case quic`、`--case routing`、`--case reload`、`--case three` 或 `--case forwarding` 逐组复跑。三实例用例使用同一可执行文件，每个目标域名只有预期出口具备回环改写。HTTP/3 在这里用于实际 DNS 传输，不能据此推断浏览器协议。
+`--socks-tls` 使用临时 CA 和严格的主机名校验，核对 SOCKS 传输中应用策略按需等待。请求和响应完成后再等待后台任务排空，避免采样前关闭测试连接。`test_process_demand.py` 必须核对真实 PID 和应用筛选结果。在不能提供套接字归属的环境中，应把 unknown 回退与真实 PID 验收分开记录。
+
+给 `test_network_policy.py` 可追加 `--case dns`、`--case quic`、`--case routing`、`--case reload`、`--case three` 或 `--case forwarding` 逐组复跑。三实例用例使用同一可执行文件，每个目标域名只有预期出口具备回环改写。HTTP/3 在这里用于实际 DNS 传输，不能据此推断浏览器协议。
 
 ## 统一入口
 

@@ -1,3 +1,4 @@
+use crate::utils::process_info::demand::RecordAttribution;
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
@@ -338,7 +339,7 @@ fn record_http_mock_traffic(
     );
     record.upload_bytes = 0;
     record.download_bytes = 0;
-    state.record_traffic(record);
+    state.record_attributed(record);
 }
 
 trait AsyncReadWrite: tokio::io::AsyncRead + tokio::io::AsyncWrite {}
@@ -1218,7 +1219,7 @@ fn record_direct_status_traffic(
         mock_body_len,
     );
     record.download_bytes = mock_body_len;
-    state.record_traffic(record);
+    state.record_attributed(record);
 }
 
 #[cfg(feature = "http3")]
@@ -2169,7 +2170,7 @@ pub async fn handle_http_request(
                 mock_body_len,
             );
             record.download_bytes = mock_body_len;
-            state.record_traffic(record);
+            state.record_attributed(record);
         }
 
         return Ok(mock_response);
@@ -2706,7 +2707,7 @@ pub async fn handle_http_request(
             } else if let Some(ref capture) = req_body_capture {
                 capture.apply_to(&mut pending);
             }
-            state.record_traffic(pending);
+            state.record_attributed(pending);
         }
     }
 
@@ -2941,7 +2942,7 @@ pub async fn handle_http_request(
                 record.download_bytes = response_body.len();
                 apply_request_context(&mut record, ctx);
 
-                state.record_traffic(record);
+                state.record_attributed(record);
             }
             if needs_response_override(&resolved_rules) {
                 if verbose_logging {
@@ -3981,7 +3982,7 @@ pub async fn handle_http_request(
                     }
                 }
 
-                state.record_traffic(record);
+                state.record_attributed(record);
             }
         }
 
@@ -4520,7 +4521,7 @@ pub async fn handle_http_request(
             apply_request_context(&mut pending, ctx);
             pending.has_rule_hit = has_rules;
             pending.matched_rules = crate::utils::build_matched_rules(&resolved_rules);
-            state.record_traffic(pending);
+            state.record_attributed(pending);
         }
 
         if response_breakpoint_enabled {
@@ -4850,7 +4851,7 @@ pub async fn handle_http_request(
             });
         }
 
-        state.record_traffic(record);
+        state.record_attributed(record);
     }
 
     if is_no_body_response(res_parts.status, &method) {
@@ -5435,7 +5436,7 @@ async fn handle_http_websocket(
         record.set_websocket();
 
         state.connection_monitor.register_connection(&record_id);
-        state.record_traffic(record);
+        state.record_attributed(record);
     }
 
     let record_id_clone = record_id.clone();

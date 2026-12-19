@@ -13,6 +13,16 @@ use tracing::{debug, trace, warn};
 
 use bifrost_core::ProcessResolverDiagnostics;
 
+pub(crate) mod demand;
+#[cfg(any(target_os = "macos", test))]
+mod observation;
+#[cfg(any(target_os = "macos", all(test, unix)))]
+mod peer;
+#[cfg(any(target_os = "macos", all(test, unix)))]
+pub(crate) use peer::PeerStream as ClientStream;
+#[cfg(not(any(target_os = "macos", all(test, unix))))]
+pub(crate) type ClientStream = tokio::net::TcpStream;
+
 const PROCESS_RESOLUTION_WAIT_TIMEOUT: Duration = Duration::from_secs(2);
 const CONNECTION_CACHE_CAPACITY: usize = 16_384;
 const PID_CACHE_CAPACITY: usize = 2_048;
@@ -38,6 +48,12 @@ impl ClientProcess {
 #[derive(Default)]
 pub(crate) struct ConnectionProcessState {
     process: OnceLock<Arc<ClientProcess>>,
+    #[cfg(any(target_os = "macos", test))]
+    ambiguous: AtomicBool,
+    accepted: OnceLock<(Instant, std::sync::Weak<()>)>,
+    #[cfg(any(target_os = "macos", all(test, unix)))]
+    peer: OnceLock<std::sync::Weak<tokio::net::TcpStream>>,
+    pending: Mutex<Vec<String>>,
     resolution_in_flight: AtomicBool,
     resolution_finished: Notify,
 }
@@ -51,7 +67,32 @@ impl Drop for ConnectionResolutionGuard<'_> {
 }
 
 impl ConnectionProcessState {
+    fn ambiguous_owner(&self) -> bool {
+        #[cfg(any(target_os = "macos", test))]
+        {
+            self.ambiguous.load(Ordering::Acquire)
+        }
+        #[cfg(not(any(target_os = "macos", test)))]
+        {
+            false
+        }
+    }
+
+    // A later unshared FD cannot prove who sent earlier bytes on a shared
+    // connection. Keep those records unknown for this transport's lifetime.
+    #[cfg(any(target_os = "macos", test))]
+    fn mark_ambiguous(&self) {
+        self.ambiguous.store(true, Ordering::Release);
+        self.pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+    }
+
     pub(crate) fn cached(&self) -> Option<Arc<ClientProcess>> {
+        if self.ambiguous_owner() {
+            return None;
+        }
         self.process.get().cloned()
     }
 
@@ -77,6 +118,11 @@ impl ConnectionProcessState {
             let finished = self.resolution_finished.notified();
             if self.try_start_resolution() {
                 let _guard = ConnectionResolutionGuard(self);
+                // A background leader may have published between the first
+                // read and this election.
+                if let Some(process) = self.cached() {
+                    return Some(process);
+                }
                 let resolver = resolver
                     .take()
                     .expect("connection resolver can only become leader once");
@@ -344,6 +390,7 @@ where
 }
 
 struct SocketSnapshot {
+    started_at: Instant,
     connections_to_pids: HashMap<ConnKey, u32>,
     refreshed_at: Instant,
     expires_at: Instant,
@@ -362,7 +409,7 @@ struct SnapshotRefreshCoordinator {
     refreshing: bool,
 }
 
-type SocketPidMapScanner = dyn Fn() -> SocketPidMapScan + Send + Sync;
+type SocketPidMapScanner = dyn Fn(&ProcessResolver) -> SocketPidMapScan + Send + Sync;
 
 pub struct ProcessResolver {
     cache: BoundedTtlCache<ConnKey, Option<Arc<ClientProcess>>>,
@@ -371,6 +418,8 @@ pub struct ProcessResolver {
     snapshot_refresh: Mutex<SnapshotRefreshCoordinator>,
     snapshot_published: Condvar,
     socket_pid_scanner: Arc<SocketPidMapScanner>,
+    #[cfg(any(target_os = "macos", test))]
+    watches: observation::Watches,
     #[cfg(target_os = "macos")]
     recent_owners: macos::RecentOwners,
     cache_ttl: Duration,
@@ -393,7 +442,7 @@ impl ProcessResolver {
     }
 
     fn with_socket_pid_scanner(
-        scanner: impl Fn() -> SocketPidMapScan + Send + Sync + 'static,
+        scanner: impl Fn(&ProcessResolver) -> SocketPidMapScan + Send + Sync + 'static,
     ) -> Self {
         Self {
             cache: BoundedTtlCache::new(CONNECTION_CACHE_CAPACITY, CACHE_SHARD_COUNT),
@@ -402,6 +451,8 @@ impl ProcessResolver {
             snapshot_refresh: Mutex::new(SnapshotRefreshCoordinator::default()),
             snapshot_published: Condvar::new(),
             socket_pid_scanner: Arc::new(scanner),
+            #[cfg(any(target_os = "macos", test))]
+            watches: observation::Watches::default(),
             #[cfg(target_os = "macos")]
             recent_owners: macos::RecentOwners::default(),
             cache_ttl: Duration::from_secs(30),
@@ -634,6 +685,7 @@ impl ProcessResolver {
             Err(poisoned) => poisoned.into_inner(),
         };
         if coordinator.refreshing {
+            trace!(?key, "Joining socket snapshot refresh");
             let observed_generation = coordinator.generation;
             while coordinator.refreshing && coordinator.generation == observed_generation {
                 coordinator = self
@@ -654,7 +706,7 @@ impl ProcessResolver {
 
         self.diagnostics.record_snapshot_miss();
         let scan_started_at = Instant::now();
-        let scan = (self.socket_pid_scanner)();
+        let scan = (self.socket_pid_scanner)(self);
         let scan_duration_us = scan_started_at.elapsed().as_micros().min(u64::MAX as u128) as u64;
         self.diagnostics.record_snapshot_refresh(
             scan_duration_us,
@@ -667,6 +719,7 @@ impl ProcessResolver {
 
         if let Ok(mut snapshot_guard) = self.socket_snapshot.write() {
             *snapshot_guard = Some(SocketSnapshot {
+                started_at: scan_started_at,
                 connections_to_pids: scan.connections_to_pids,
                 refreshed_at: published_at,
                 expires_at: published_at + self.socket_snapshot_ttl,
@@ -695,6 +748,11 @@ impl ProcessResolver {
             return Some(Some(pid));
         }
         if now.duration_since(snapshot.refreshed_at) < self.socket_snapshot_miss_refresh_interval {
+            trace!(
+                ?key,
+                age_us = now.duration_since(snapshot.refreshed_at).as_micros() as u64,
+                "Reusing socket snapshot after miss"
+            );
             self.diagnostics.record_snapshot_miss();
             return Some(None);
         }
@@ -891,7 +949,9 @@ mod macos {
         remote_addr_raw: [u8; 16],
     }
 
-    pub(super) fn lookup_socket_pid_map_macos() -> SocketPidMapScan {
+    pub(super) fn lookup_socket_pid_map_macos(
+        resolver: &super::ProcessResolver,
+    ) -> SocketPidMapScan {
         let Some(pids) = list_all_pids() else {
             return SocketPidMapScan {
                 connections_to_pids: HashMap::new(),
@@ -903,7 +963,13 @@ mod macos {
         let mut connections_to_pids = HashMap::new();
         let mut scanned_fds = 0usize;
         for pid in &pids {
-            scanned_fds += visit_process_tcp_sockets(*pid, |key| {
+            let sample_started = std::time::Instant::now();
+            scanned_fds += visit_process_tcp_sockets(*pid, |key, unique| {
+                if !unique {
+                    resolver.observe_sample(key, None, sample_started);
+                    return false;
+                }
+                resolver.observe_socket(key, *pid, sample_started);
                 connections_to_pids
                     .entry(ConnKey::from_peer_addr(&key.client_addr))
                     .or_insert(*pid);
@@ -970,27 +1036,47 @@ mod macos {
         }
 
         pub(super) fn find(&self, key: &ConnKey) -> Option<u32> {
+            self.find_for(key, || {})
+        }
+
+        pub(super) fn find_for(&self, key: &ConnKey, shared: impl FnOnce()) -> Option<u32> {
             if key.proxy_addr.is_none() || !key.client_addr.ip().is_loopback() {
                 return None;
             }
             // Copy the bounded list before making any libproc calls.
             let owners = *self.0.lock().unwrap_or_else(|e| e.into_inner());
             for pid in owners.into_iter().take_while(|pid| *pid != 0) {
-                let mut matched = false;
-                visit_process_tcp_sockets(pid, |candidate| {
-                    matched = candidate == *key;
-                    matched
-                });
-                if matched {
-                    trace!(pid, ?key, "Verified live socket owner");
-                    return Some(pid);
+                match socket_ownership(pid, key) {
+                    Some(true) => {
+                        trace!(pid, ?key, "Verified live socket owner");
+                        return Some(pid);
+                    }
+                    Some(false) => {
+                        shared();
+                        return None;
+                    }
+                    None => {}
                 }
             }
             None
         }
     }
 
-    fn visit_process_tcp_sockets(pid: u32, mut visit: impl FnMut(ConnKey) -> bool) -> usize {
+    // None means no matching descriptor, Some(false) means a matching
+    // fileglob with multiple references. Never treat that as a plain miss.
+    pub(super) fn socket_ownership(pid: u32, key: &ConnKey) -> Option<bool> {
+        let mut unique = None;
+        visit_process_tcp_sockets(pid, |candidate, unshared| {
+            if candidate != *key {
+                return false;
+            }
+            unique = Some(unshared);
+            true
+        });
+        unique
+    }
+
+    fn visit_process_tcp_sockets(pid: u32, mut visit: impl FnMut(ConnKey, bool) -> bool) -> usize {
         let mut capacity = 64usize;
         loop {
             let mut fds = vec![
@@ -1027,7 +1113,7 @@ mod macos {
                     continue;
                 }
 
-                if socket_fd_key(pid, fd.proc_fd).is_some_and(&mut visit) {
+                if socket_fd_key(pid, fd.proc_fd).is_some_and(|(key, unique)| visit(key, unique)) {
                     break;
                 }
             }
@@ -1036,7 +1122,7 @@ mod macos {
         }
     }
 
-    fn socket_fd_key(pid: u32, fd: i32) -> Option<ConnKey> {
+    fn socket_fd_key(pid: u32, fd: i32) -> Option<(ConnKey, bool)> {
         let mut socket_fdinfo = [0u8; SOCKET_FDINFO_SIZE];
         let bytes_filled = unsafe {
             proc_pidfdinfo(
@@ -1064,7 +1150,10 @@ mod macos {
             return None;
         }
 
-        connection_key_from_raw(&tcp)
+        Some((
+            connection_key_from_raw(&tcp)?,
+            super::peer::unshared_file(&socket_fdinfo),
+        ))
     }
 
     #[cfg(test)]
@@ -1215,8 +1304,8 @@ mod macos {
 }
 
 #[cfg(target_os = "macos")]
-fn lookup_socket_pid_map() -> SocketPidMapScan {
-    macos::lookup_socket_pid_map_macos()
+fn lookup_socket_pid_map(resolver: &ProcessResolver) -> SocketPidMapScan {
+    macos::lookup_socket_pid_map_macos(resolver)
 }
 
 #[cfg(target_os = "windows")]
@@ -1405,7 +1494,7 @@ impl LinuxObservedSocketOwners {
 }
 
 #[cfg(not(target_os = "macos"))]
-fn lookup_socket_pid_map() -> SocketPidMapScan {
+fn lookup_socket_pid_map(_resolver: &ProcessResolver) -> SocketPidMapScan {
     use netstat2::{
         get_sockets_info, AddressFamilyFlags, ProtocolFlags, ProtocolSocketInfo, TcpState,
     };
@@ -1537,14 +1626,6 @@ pub async fn resolve_client_process_async_for_connection(
     resolve_client_process_async_for_connection_with_retry(peer_addr, local_addr, 6, 10).await
 }
 
-pub(crate) async fn resolve_client_process_async_for_connection_shared(
-    peer_addr: &SocketAddr,
-    local_addr: &SocketAddr,
-) -> Option<Arc<ClientProcess>> {
-    resolve_client_process_async_for_connection_with_retry_shared(peer_addr, local_addr, 6, 10)
-        .await
-}
-
 pub async fn resolve_client_process_async_with_retry(
     peer_addr: &SocketAddr,
     max_retries: u32,
@@ -1588,22 +1669,6 @@ pub async fn resolve_client_process_async_for_connection_with_retry(
     )
     .await
     .map(|process| process.as_ref().clone())
-}
-
-pub(crate) async fn resolve_client_process_async_for_connection_with_retry_shared(
-    peer_addr: &SocketAddr,
-    local_addr: &SocketAddr,
-    max_retries: u32,
-    delay_ms: u64,
-) -> Option<Arc<ClientProcess>> {
-    resolve_client_process_async_for_connection_with_retry_impl(
-        peer_addr,
-        local_addr,
-        max_retries,
-        delay_ms,
-        false,
-    )
-    .await
 }
 
 async fn resolve_client_process_async_for_connection_with_retry_impl(

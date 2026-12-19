@@ -103,7 +103,7 @@ def connect(proxy, host, port, kind="socks"):
             yield client
 
 
-def echo(proxy, name, kind, family=socket.AF_INET, override=None):
+def echo(proxy, name, kind, family=socket.AF_INET, override=None, *, after_reply=None):
     sock_type = socket.SOCK_DGRAM if kind == "udp" else socket.SOCK_STREAM
     with socket.socket(family, sock_type) as origin:
         origin.bind(("::1" if family == socket.AF_INET6 else HOST, 0))
@@ -124,6 +124,10 @@ def echo(proxy, name, kind, family=socket.AF_INET, override=None):
                     assert read_exact(peer, 3) == b"QRY"
                     peer.sendall(b"ANS")
                     assert read_exact(client, 3) == b"ANS"
+                    if after_reply is not None:
+                        # The reply must arrive before waiting for diagnostics.
+                        # Keep the tuple live until the background sample ends.
+                        after_reply()
 
 
 class Dns(socketserver.BaseRequestHandler):
@@ -419,33 +423,34 @@ def admin(proxy, path, data=None, method=None):
         return json.loads(response.read() or b"null")
 
 
+def settled_lookups(port):
+    # A quiet interval alone could miss a worker that is still queued.
+    deadline = time.monotonic() + 6
+    previous = admin(port, "diagnostics/process-resolver")["lookup_requests_total"]
+    while time.monotonic() < deadline:
+        time.sleep(0.25)
+        counts = admin(port, "diagnostics/process-resolver")
+        completed = counts["background_resolved_total"] + counts["background_unknown_total"]
+        current = counts["lookup_requests_total"]
+        if current == previous and counts["background_started_total"] == completed:
+            return current
+        previous = current
+    raise AssertionError("process lookups did not settle before the next request")
+
+
 def hot_reload_attribution():
     def lookups():
         return admin(proxy, "diagnostics/process-resolver")["lookup_requests_total"]
 
     def traffic():
         for kind in ["socks", "connect"]:
-            echo(proxy, HOST, kind)
-        time.sleep(0.4)
+            echo(proxy, HOST, kind, after_reply=lambda: settled_lookups(proxy))
         return lookups()
 
     def assert_mode(expected):
         config = admin(proxy, "config/performance")["traffic"]
         assert config["process_attribution_source"] == "rule"
         assert config["process_attribution_effective"] == expected
-
-    def settled_lookups():
-        # The counter includes retries for already closed tunnels. Drain the
-        # enabled phase before deleting its rule so no new lookup is masked.
-        deadline = time.monotonic() + 6
-        previous = lookups()
-        while time.monotonic() < deadline:
-            time.sleep(0.4)
-            current = lookups()
-            if current == previous:
-                return current
-            previous = current
-        raise AssertionError("process lookups did not settle before rule removal")
 
     # Disable optional app-based TLS policy in this isolated process only,
     # then require it explicitly to prove it takes priority over display settings.
@@ -456,7 +461,7 @@ def hot_reload_attribution():
         admin(proxy, "rules", {"name": "show_process", "content": "enable://processInfo", "enabled": True})
         assert_mode("full")
         assert traffic() > 0
-        previous = settled_lookups()
+        previous = settled_lookups(proxy)
         admin(proxy, "rules/show_process", method="DELETE")
         assert_mode("policy-only")
         assert traffic() == previous

@@ -219,6 +219,7 @@ impl ScriptEngine {
                 ScriptError::ExecutionFailed("stream script worker pool is unavailable".to_string())
             })?;
 
+        let lookup = crate::CLIENT_APP_LOOKUP.try_with(Clone::clone).ok();
         std::thread::Builder::new()
             .name(format!("bifrost-stream-{script_name}"))
             .spawn(move || {
@@ -230,6 +231,7 @@ impl ScriptEngine {
                         return;
                     }
                 };
+                sandbox.client_app_lookup = lookup;
                 let (mode, initial_step) =
                     match sandbox.initialize_response_stream_script(&script, &response, &ctx) {
                         Ok(initialized) => initialized,
@@ -895,8 +897,10 @@ impl ScriptEngine {
             "Executing request script in isolated thread"
         );
 
+        let lookup = crate::CLIENT_APP_LOOKUP.try_with(Clone::clone).ok();
         let result = tokio::task::spawn_blocking(move || {
             let mut sandbox = Sandbox::new(sandbox_config)?;
+            sandbox.client_app_lookup = lookup;
             sandbox.execute_request_script(&script, &request_clone, &ctx_clone)
         })
         .await;
@@ -1035,8 +1039,10 @@ impl ScriptEngine {
             "Executing response script in isolated thread"
         );
 
+        let lookup = crate::CLIENT_APP_LOOKUP.try_with(Clone::clone).ok();
         let result = tokio::task::spawn_blocking(move || {
             let mut sandbox = Sandbox::new(sandbox_config)?;
+            sandbox.client_app_lookup = lookup;
             sandbox.execute_response_script(&script, &response_clone, &ctx_clone)
         })
         .await;
@@ -1197,8 +1203,10 @@ impl ScriptEngine {
         let res_bytes = response_body_bytes.to_vec();
         let ctx_clone = ctx.clone();
 
+        let lookup = crate::CLIENT_APP_LOOKUP.try_with(Clone::clone).ok();
         let result = tokio::task::spawn_blocking(move || {
             let mut sandbox = Sandbox::new(sandbox_config)?;
+            sandbox.client_app_lookup = lookup;
             sandbox.execute_decode_script(
                 &script,
                 &phase,
@@ -1293,8 +1301,10 @@ impl ScriptEngine {
         let res_bytes = response_body_bytes.to_vec();
         let ctx_clone = ctx.clone();
 
+        let lookup = crate::CLIENT_APP_LOOKUP.try_with(Clone::clone).ok();
         let result = tokio::task::spawn_blocking(move || {
             let mut sandbox = Sandbox::new(sandbox_config)?;
+            sandbox.client_app_lookup = lookup;
             sandbox.execute_decode_script(
                 &script,
                 &phase,

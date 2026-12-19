@@ -3,14 +3,14 @@ import argparse
 import http.client
 import json
 import os
+import ssl
 import subprocess
 import sys
 import tempfile
-import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-from test_network_policy import BIN, HOST, ROOT, admin, echo, free_port, serve, wait_for
+from test_network_policy import BIN, HOST, ROOT, admin, echo, free_port, serve, settled_lookups, wait_for
 from test_sing_box_encrypted import running
 
 KEY = "traffic.process-attribution"
@@ -61,28 +61,19 @@ def lookups(port):
     return admin(port, "diagnostics/process-resolver")[LOOKUPS]
 
 
-def settled_lookups(port):
-    # A previous full-mode request may still be retrying a missing owner
-    # (up to 20 retries, 50 ms apart). Sample only after those retries stop.
-    deadline = time.monotonic() + 5
-    previous = lookups(port)
-    while time.monotonic() < deadline:
-        time.sleep(0.25)
-        current = lookups(port)
-        if current == previous:
-            return current
-        previous = current
-    raise AssertionError("process resolver did not settle before the next request")
-
-
 def check_tunnels(port, enabled, *, admin_port=None):
     diagnostics = admin_port or port
     before = settled_lookups(diagnostics)
+    previous = admin(diagnostics, "diagnostics/process-resolver")
     for kind in ("connect", "socks"):
-        echo(port, HOST, kind)
-    time.sleep(0.35)
-    delta = lookups(diagnostics) - before
+        echo(port, HOST, kind, after_reply=lambda: settled_lookups(diagnostics))
+    delta = settled_lookups(diagnostics) - before
     assert (delta >= 2 if enabled else delta == 0), (enabled, delta)
+    current = admin(diagnostics, "diagnostics/process-resolver")
+    started = current["background_started_total"] - previous["background_started_total"]
+    assert (started >= 2 if enabled else started == 0), (enabled, started)
+    for key in ("policy_waits_total", "script_waits_total", "foreground_wait_us_total"):
+        assert current[key] == previous[key], (key, previous[key], current[key])
     print("PASS CONNECT + SOCKS", delta, "lookups", flush=True)
 
 
@@ -112,9 +103,14 @@ def exercise(root, port):
             response = conn.getresponse()
             assert response.status == 200 and response.read() == ("/" + label).encode()
             assert conn.sock is initial, "expected HTTP keep-alive"
-            time.sleep(0.15)
-            record = next(row for row in admin(port, "traffic?limit=100")["records"]
-                          if label in row["p"])
+            settled_lookups(port)
+
+            def stored():
+                return next((row for row in admin(port, "traffic?limit=100")["records"]
+                             if label in row["p"]), None)
+
+            wait_for(stored, "keep-alive record " + label, 5)
+            record = stored()
             detail = admin(port, "traffic/" + record["id"])
             pid = detail.get("client_pid")
             if sys.platform == "darwin" and enabled:
@@ -164,8 +160,33 @@ def exercise(root, port):
     expect(port, POLICY, POLICY, "settings")
 
 
+def check_socks_tls_policy(root, port):
+    from test_admin_https import credentials, strict_context
+    from test_process_resolution_fast_path import exchange
+
+    with tempfile.TemporaryDirectory(prefix=".bifrost-e2e-socks-policy-") as tmp:
+        folder = Path(tmp)
+        credentials(folder)
+        server = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        server.load_cert_chain(folder / "chain.pem", folder / "leaf.key")
+        client = strict_context(folder / "issuer.crt")
+        for app, waits in (("", 0), ("NeverMatches*", 1)):
+            with start(root, port, "--no-intercept", "--process-attribution", POLICY, app=app):
+                before = admin(port, "diagnostics/process-resolver")
+                exchange(port, "SOCKS-TLS", client, server)
+                after = admin(port, "diagnostics/process-resolver")
+                assert after["policy_waits_total"] == before["policy_waits_total"] + waits
+                assert after["script_waits_total"] == before["script_waits_total"]
+                assert after["background_started_total"] == before["background_started_total"]
+                if not waits:
+                    assert after["foreground_wait_us_total"] == before["foreground_wait_us_total"]
+                print("PASS verified SOCKS TLS app-policy waits", waits)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--socks-tls", action="store_true",
+                        help="Check SOCKS TLS with and without an application policy (OpenSSL 3)")
     parser.add_argument("--edge", type=Path, help="Also test Microsoft Edge with a new profile and save screenshots here")
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix=".bifrost-e2e-process-settings-") as tmp:
@@ -197,9 +218,15 @@ def main():
         with start(root, port, "--process-attribution", POLICY, app="NeverMatches*"):
             expect(port, FULL, POLICY, "startup")
             before = lookups(port)
+            counters = admin(port, "diagnostics/process-resolver")
             echo(port, HOST, "connect")
             assert lookups(port) > before
+            current = admin(port, "diagnostics/process-resolver")
+            assert current["policy_waits_total"] == counters["policy_waits_total"] + 1
+            assert current["background_started_total"] == counters["background_started_total"]
             print("PASS required TLS policy query")
+        if args.socks_tls:
+            check_socks_tls_policy(root, port)
         rules_file = root / "startup.rules"
         rules_file.write_text("disable://processInfo\n")
         with start(root, port, "--rules", "enable://processInfo", "--rules-file", str(rules_file)):
