@@ -1,3 +1,4 @@
+pub(crate) mod encrypted;
 pub mod http;
 pub mod socks;
 

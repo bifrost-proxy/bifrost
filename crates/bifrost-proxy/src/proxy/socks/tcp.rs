@@ -10,6 +10,7 @@ use crate::ensure_crypto_provider;
 use bifrost_admin::{AdminState, ConnectionInfo, FrameDirection, TrafficRecord, TrafficType};
 use bifrost_core::{BifrostError, ProxyAuthRateLimiter, Result};
 
+use crate::proxy::http::proxy_transport::{socket, ProxyStream};
 use futures_util::FutureExt;
 use hyper::body::Incoming;
 use hyper::server::conn::http1::Builder as ServerBuilder;
@@ -26,8 +27,8 @@ use crate::dns::DnsResolver;
 use crate::protocol::ProtocolDetector;
 use crate::proxy::http::breakpoint::breakpoint_tls_interception_required as bp_tls;
 use crate::proxy::http::{
-    connect_via_upstream_http_proxy_tunnel, requires_client_app_for_tls_decision,
-    requires_tls_interception_for_connect_rules,
+    connect_via_upstream_http_proxy_tunnel, format_connection_endpoint,
+    requires_client_app_for_tls_decision, requires_tls_interception_for_connect_rules,
 };
 use crate::server::{
     accept_proxy_client, full_body, BoxBody, NoOpRulesResolver, RulesResolver, TlsConfig,
@@ -417,6 +418,9 @@ impl SocksServer {
                 .with_rules(Arc::clone(&self.rules))
                 .with_admin_state(self.admin_state.clone())
                 .with_access_control(Arc::clone(&self.access_control));
+            if let Some(dns) = &self.dns_resolver {
+                udp_relay = udp_relay.with_dns_resolver(dns.clone());
+            }
             let relay_addr = udp_relay.start().await?;
             info!("SOCKS5 UDP relay started on {}", relay_addr);
 
@@ -677,15 +681,13 @@ impl SocksHandler {
     }
 
     async fn resolve_client_process(&self) -> Option<Arc<ClientProcess>> {
-        self.client_process_state
-            .resolve(|| async {
-                resolve_client_process_async_for_connection_shared(
-                    &self.peer_addr,
-                    &self.local_addr,
-                )
-                .await
-            })
-            .await
+        resolve_display_process(
+            self.rules.as_deref(),
+            &self.client_process_state,
+            &self.peer_addr,
+            &self.local_addr,
+        )
+        .await
     }
 
     async fn resolve_client_process_with_retry(
@@ -1041,80 +1043,90 @@ impl SocksHandler {
     }
 
     async fn connect_and_relay(&mut self, address: SocksAddress, port: u16) -> Result<()> {
-        let url = match &address {
-            SocksAddress::IPv4(ip) => format!("socks5://{}:{}", ip, port),
-            SocksAddress::IPv6(ip) => format!("socks5://[{}]:{}", ip, port),
-            SocksAddress::DomainName(domain) => format!("socks5://{}:{}", domain, port),
-        };
-
         let host_str = match &address {
             SocksAddress::IPv4(ip) => ip.to_string(),
             SocksAddress::IPv6(ip) => ip.to_string(),
             SocksAddress::DomainName(domain) => domain.clone(),
         };
 
-        let mut upstream_proxy_rule: Option<String> = None;
+        let endpoint = format_connection_endpoint(&host_str, port);
+        let url = format!("socks5://{endpoint}");
+        let mut upstream_proxy_rule = None;
+        let mut feedback = None;
+        let mut dns_servers = Vec::new();
         let (target_host, target_port) = if let Some(ref rules) = self.rules {
-            debug!("SOCKS5: Resolving rules for URL: {}", url);
             let resolved = rules.resolve(&url, "CONNECT");
-            debug!("SOCKS5: Resolved host rule: {:?}", resolved.host);
-            if let Some(ref host_rule) = resolved.host {
-                let host_rule = host_rule.trim_end_matches('/');
-                let parts: Vec<&str> = host_rule.split(':').collect();
-                let h = parts[0].to_string();
-                let p = if parts.len() > 1 {
-                    parts[1].parse().unwrap_or(port)
-                } else {
-                    port
-                };
-                debug!("SOCKS5: Rule applied - {} -> {}:{}", url, h, p);
-                (h, p)
+            let scheme = if port == 443 { "https" } else { "http" };
+            let alternate = rules.resolve(&format!("{scheme}://{endpoint}/"), "CONNECT");
+            let primary_host = resolved.host.as_ref().filter(|_| !resolved.ignored.host);
+            let scheme_host = alternate.host.as_ref().filter(|_| !alternate.ignored.host);
+            let rewrite = primary_host.or(scheme_host);
+            // A missing selection has no proxy URL, but still wins over a
+            // lower-priority exit. A cold subscription blocks all routes.
+            let use_scheme =
+                alternate.route_unavailable || should_use_socks_upstream_proxy(&alternate);
+            let exit = if use_scheme { &alternate } else { &resolved };
+            if resolved.subscription_unavailable
+                || alternate.subscription_unavailable
+                || (rewrite.is_none() && exit.route_unavailable)
+            {
+                self.send_reply(SocksReply::GeneralFailure, None).await?;
+                return Err(BifrostError::Network("SOCKS route unavailable".into()));
+            }
+            dns_servers = if resolved.dns_servers.is_empty() {
+                alternate.dns_servers
             } else {
-                let scheme = if port == 443 { "https" } else { "http" };
-                let scheme_url = format!("{}://{}:{}", scheme, host_str, port);
-                let scheme_resolved = rules.resolve(&scheme_url, "CONNECT");
-                if let Some(ref host_rule) = scheme_resolved.host {
-                    let host_rule = host_rule.trim_end_matches('/');
-                    let parts: Vec<&str> = host_rule.split(':').collect();
-                    let h = parts[0].to_string();
-                    let p = if parts.len() > 1 {
-                        parts[1].parse().unwrap_or(port)
-                    } else {
-                        match scheme_resolved.host_protocol {
-                            Some(bifrost_core::Protocol::Http)
-                            | Some(bifrost_core::Protocol::Ws) => 80,
-                            Some(bifrost_core::Protocol::Https)
-                            | Some(bifrost_core::Protocol::Wss) => 443,
-                            _ => port,
-                        }
-                    };
-                    debug!(
-                        "SOCKS5: Rule applied via {}:// URL - {} -> {}:{}",
-                        scheme, url, h, p
-                    );
-                    (h, p)
-                } else if should_use_socks_upstream_proxy(&scheme_resolved) {
-                    upstream_proxy_rule = scheme_resolved.proxy.clone();
-                    (host_str.clone(), port)
-                } else if should_use_socks_upstream_proxy(&resolved) {
-                    upstream_proxy_rule = resolved.proxy.clone();
-                    (host_str.clone(), port)
+                resolved.dns_servers
+            };
+            if let Some(value) = rewrite {
+                let (name, override_port, _) = crate::proxy::http::parse_host_rule(value)
+                    .ok_or_else(|| BifrostError::Config("Invalid SOCKS host rewrite".into()))?;
+                let default_port = match (primary_host, alternate.host_protocol) {
+                    (None, Some(bifrost_core::Protocol::Http | bifrost_core::Protocol::Ws)) => 80,
+                    (None, Some(bifrost_core::Protocol::Https | bifrost_core::Protocol::Wss)) => {
+                        443
+                    }
+                    _ => port,
+                };
+                (
+                    name.trim_matches(['[', ']']).to_string(),
+                    override_port.unwrap_or(default_port),
+                )
+            } else {
+                if use_scheme {
+                    upstream_proxy_rule = alternate.proxy;
+                    feedback = alternate.upstream_feedback;
                 } else {
-                    (host_str.clone(), port)
+                    upstream_proxy_rule = resolved.proxy;
+                    feedback = resolved.upstream_feedback;
                 }
+                (host_str.clone(), port)
             }
         } else {
             (host_str.clone(), port)
         };
 
-        let connect_result: std::result::Result<TcpStream, (SocksReply, BifrostError)> =
+        let connect_result: std::result::Result<ProxyStream, (SocksReply, BifrostError)> =
             if let Some(ref proxy_rule) = upstream_proxy_rule {
-                connect_via_upstream_http_proxy_tunnel(proxy_rule, &target_host, target_port)
-                    .await
-                    .map_err(|e| (SocksReply::GeneralFailure, e))
+                connect_via_upstream_http_proxy_tunnel(
+                    proxy_rule,
+                    &target_host,
+                    target_port,
+                    feedback.as_deref(),
+                )
+                .await
+                .map_err(|e| (SocksReply::GeneralFailure, e))
             } else {
                 let target_addr = format!("{}:{}", target_host, target_port);
-                connect_tcp(&target_addr).await.map_err(|e| {
+                crate::dns::connect_direct(
+                    &target_host,
+                    target_port,
+                    self.dns_resolver.as_deref(),
+                    &dns_servers,
+                )
+                .await
+                .map(tokio_util::either::Either::Left)
+                .map_err(|e| {
                     let reply = match e.kind() {
                         std::io::ErrorKind::ConnectionRefused => SocksReply::ConnectionRefused,
                         std::io::ErrorKind::AddrNotAvailable => SocksReply::HostUnreachable,
@@ -1132,18 +1144,26 @@ impl SocksHandler {
 
         match connect_result {
             Ok(target_stream) => {
-                if let Err(e) = target_stream.set_nodelay(true) {
+                if let Err(e) = socket(&target_stream).set_nodelay(true) {
                     debug!("Failed to set TCP_NODELAY on SOCKS5 connection: {}", e);
                 }
-                let local_addr = target_stream.local_addr().ok();
+                let local_addr = socket(&target_stream).local_addr().ok();
                 self.send_reply(SocksReply::Succeeded, local_addr).await?;
-                if let Some(ref proxy_rule) = upstream_proxy_rule {
+                if upstream_proxy_rule.is_some() {
                     debug!(
-                        "SOCKS5: Connected to {}:{} via upstream proxy {}",
-                        target_host, target_port, proxy_rule
+                        "SOCKS5: Connected to {}:{} via upstream proxy",
+                        target_host, target_port
                     );
                 } else {
                     debug!("SOCKS5: Connected to {}:{}", target_host, target_port);
+                }
+                if upstream_proxy_rule
+                    .as_deref()
+                    .is_some_and(crate::proxy::http::proxy_transport::passthrough)
+                {
+                    return self
+                        .relay_raw(target_stream, &target_host, target_port)
+                        .await;
                 }
                 self.relay_data(target_stream, &target_host, target_port, &url)
                     .await
@@ -1234,7 +1254,7 @@ impl SocksHandler {
 
     async fn relay_data(
         &mut self,
-        target_stream: TcpStream,
+        target_stream: ProxyStream,
         target_host: &str,
         target_port: u16,
         original_url: &str,
@@ -1444,7 +1464,7 @@ impl SocksHandler {
 
     async fn relay_raw(
         &mut self,
-        target_stream: TcpStream,
+        target_stream: ProxyStream,
         target_host: &str,
         target_port: u16,
     ) -> Result<()> {
@@ -1516,7 +1536,7 @@ impl SocksHandler {
         }
 
         let (mut client_read, mut client_write) = self.stream().split();
-        let (mut target_read, mut target_write) = target_stream.into_split();
+        let (mut target_read, mut target_write) = tokio::io::split(target_stream);
 
         let bytes_sent = Arc::new(AtomicU64::new(0));
         let bytes_received = Arc::new(AtomicU64::new(0));
@@ -1547,6 +1567,7 @@ impl SocksHandler {
                 }
                 target_write.write_all(&buf[..n]).await?;
                 target_write.flush().await?;
+                grow_relay_buffer(&mut buf, n);
             }
             target_write.shutdown().await?;
             Ok::<_, std::io::Error>(())
@@ -1572,7 +1593,9 @@ impl SocksHandler {
                 }
                 client_write.write_all(&buf[..n]).await?;
                 client_write.flush().await?;
+                grow_relay_buffer(&mut buf, n);
             }
+            client_write.shutdown().await?;
             Ok::<_, std::io::Error>(())
         };
 
@@ -1638,7 +1661,7 @@ impl SocksHandler {
 
     async fn relay_with_tls_intercept(
         &mut self,
-        _target_stream: TcpStream,
+        _target_stream: ProxyStream,
         target_host: &str,
         target_port: u16,
         cert_host: &str,
@@ -1855,7 +1878,7 @@ impl SocksHandler {
 
     async fn relay_with_http_intercept(
         &mut self,
-        mut target_stream: TcpStream,
+        mut target_stream: ProxyStream,
         target_host: &str,
         target_port: u16,
     ) -> Result<()> {
@@ -1979,7 +2002,9 @@ impl SocksHandler {
             }
 
             drop(target_stream);
-            target_stream = connect_tcp(format!("{}:{}", new_host, new_port)).await?;
+            target_stream = tokio_util::either::Either::Left(
+                connect_tcp(format!("{}:{}", new_host, new_port)).await?,
+            );
 
             let modified_request = self.rewrite_http_host(request_data, target_host, &new_host)?;
             target_stream.write_all(&modified_request).await?;
@@ -1989,7 +2014,7 @@ impl SocksHandler {
         target_stream.flush().await?;
 
         let (mut client_read, mut client_write) = self.stream().split();
-        let (mut target_read, mut target_write) = target_stream.into_split();
+        let (mut target_read, mut target_write) = tokio::io::split(target_stream);
 
         let bytes_sent = Arc::new(AtomicU64::new(n as u64));
         let bytes_received = Arc::new(AtomicU64::new(0));
@@ -2020,6 +2045,7 @@ impl SocksHandler {
                 }
                 target_write.write_all(&buf[..n]).await?;
                 target_write.flush().await?;
+                grow_relay_buffer(&mut buf, n);
             }
             target_write.shutdown().await?;
             Ok::<_, std::io::Error>(())
@@ -2045,7 +2071,9 @@ impl SocksHandler {
                 }
                 client_write.write_all(&buf[..n]).await?;
                 client_write.flush().await?;
+                grow_relay_buffer(&mut buf, n);
             }
+            client_write.shutdown().await?;
             Ok::<_, std::io::Error>(())
         };
 
@@ -2102,6 +2130,34 @@ impl SocksHandler {
         );
         Ok(modified.into_bytes())
     }
+}
+
+// Keep idle tunnels small. A full read indicates we can amortize writes
+// and accounting over a larger batch without delaying short messages.
+fn grow_relay_buffer(buf: &mut Vec<u8>, read: usize) {
+    if read == buf.len() && read < 64 * 1024 {
+        // Only a sustained stream that also fills the second tier gets 64 KiB.
+        buf.resize(if read < 32 * 1024 { 32 } else { 64 } * 1024, 0);
+    }
+}
+
+// App-based TLS decisions use resolve_client_process_with_retry directly.
+async fn resolve_display_process(
+    rules: Option<&dyn RulesResolver>,
+    process: &ConnectionProcessState,
+    peer: &SocketAddr,
+    local: &SocketAddr,
+) -> Option<Arc<ClientProcess>> {
+    if rules
+        .map(RulesResolver::network_features)
+        .unwrap_or_default()
+        .policy_only()
+    {
+        return process.cached();
+    }
+    process
+        .resolve(|| resolve_client_process_async_for_connection_shared(peer, local))
+        .await
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2196,11 +2252,13 @@ async fn handle_socks5_intercepted_request(
     let mut new_req = Request::from_parts(parts, body);
     *new_req.uri_mut() = new_uri;
 
-    let client_process = client_process_state
-        .resolve(|| async {
-            resolve_client_process_async_for_connection_shared(&peer_addr, &local_addr).await
-        })
-        .await;
+    let client_process = resolve_display_process(
+        Some(rules_resolver.as_ref()),
+        &client_process_state,
+        &peer_addr,
+        &local_addr,
+    )
+    .await;
     let (client_app, client_pid, client_path) = client_process
         .as_ref()
         .map(|p| (Some(p.name.clone()), Some(p.pid), p.path.clone()))
@@ -2297,7 +2355,9 @@ pub fn build_reply(reply: SocksReply, addr: Option<&SocksAddress>, port: u16) ->
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::proxy::http::{build_proxy_rule_url, build_upstream_proxy_connect_request};
+    use crate::proxy::http::{
+        build_proxy_rule_url, build_upstream_proxy_auth_value, build_upstream_proxy_connect_request,
+    };
 
     #[test]
     fn test_auth_method_from_u8() {
@@ -2306,6 +2366,22 @@ mod tests {
         assert_eq!(AuthMethod::from(0x02), AuthMethod::UsernamePassword);
         assert_eq!(AuthMethod::from(0xFF), AuthMethod::NoAcceptable);
         assert_eq!(AuthMethod::from(0x10), AuthMethod::NoAcceptable);
+    }
+
+    #[test]
+    fn relay_buffer_only_grows_after_a_full_read_and_stays_bounded() {
+        let mut buf = vec![7; 8192];
+        grow_relay_buffer(&mut buf, 32);
+        assert_eq!(buf.len(), 8192);
+        grow_relay_buffer(&mut buf, 8192);
+        assert_eq!(buf.len(), 32 * 1024);
+        assert!(buf[..8192].iter().all(|&b| b == 7));
+        grow_relay_buffer(&mut buf, 32 * 1024 - 1);
+        assert_eq!(buf.len(), 32 * 1024);
+        grow_relay_buffer(&mut buf, 32 * 1024);
+        assert_eq!(buf.len(), 64 * 1024);
+        grow_relay_buffer(&mut buf, 64 * 1024);
+        assert_eq!(buf.len(), 64 * 1024);
     }
 
     #[test]
@@ -2595,7 +2671,11 @@ mod tests {
     #[test]
     fn socks_upstream_proxy_connect_request_includes_target_and_auth() {
         let proxy_url = build_proxy_rule_url("user:pass@127.0.0.1:8080").unwrap();
-        let request = build_upstream_proxy_connect_request(&proxy_url, "example.com", 443);
+        let request = build_upstream_proxy_connect_request(
+            build_upstream_proxy_auth_value(&proxy_url),
+            "example.com",
+            443,
+        );
         let request = String::from_utf8(request).unwrap();
 
         assert!(request.starts_with("CONNECT example.com:443 HTTP/1.1\r\n"));
@@ -2769,6 +2849,32 @@ mod coverage_boost {
             None,
         );
         (handler, client)
+    }
+
+    #[tokio::test]
+    async fn policy_only_skips_display_lookup_but_keeps_cached_owner() {
+        // Startup settings are read once. Use a fresh process instead of
+        // changing the environment of concurrent tests.
+        if std::env::var_os("BIFROST_ATTRIBUTION_TEST_CHILD").is_none() {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "proxy::socks::tcp::coverage_boost::policy_only_skips_display_lookup_but_keeps_cached_owner"])
+                .env("BIFROST_ATTRIBUTION_TEST_CHILD", "1")
+                .env("BIFROST_PROCESS_ATTRIBUTION", "policy-only")
+                .status().unwrap();
+            assert!(status.success());
+            return;
+        }
+        assert!(crate::utils::process_info::policy_only_attribution());
+        let (handler, _client) = make_handler(false, None, None).await;
+        assert!(handler.resolve_client_process().await.is_none());
+        let expected = Arc::new(ClientProcess {
+            pid: 42,
+            name: "policy".into(),
+            path: None,
+        });
+        handler.client_process_state.store(Arc::clone(&expected));
+        let cached = handler.resolve_client_process().await.unwrap();
+        assert!(Arc::ptr_eq(&cached, &expected));
     }
 
     #[tokio::test]
@@ -3251,6 +3357,322 @@ mod coverage_boost_v2 {
         (server, client, peer_addr)
     }
 
+    use std::collections::HashMap;
+    struct Policy(ResolvedRules, bool);
+    impl RulesResolver for Policy {
+        fn resolve_with_context(
+            &self,
+            url: &str,
+            _: &str,
+            _: &HashMap<String, String>,
+            _: &HashMap<String, String>,
+        ) -> ResolvedRules {
+            if self.1 && url.starts_with("socks5:") {
+                ResolvedRules::default()
+            } else {
+                self.0.clone()
+            }
+        }
+    }
+
+    struct Routes(ResolvedRules, ResolvedRules);
+    impl RulesResolver for Routes {
+        fn resolve_with_context(
+            &self,
+            url: &str,
+            _: &str,
+            _: &HashMap<String, String>,
+            _: &HashMap<String, String>,
+        ) -> ResolvedRules {
+            if url.starts_with("socks5:") {
+                self.0.clone()
+            } else {
+                self.1.clone()
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn socks_checks_only_the_winning_exit_but_always_requires_subscriptions() {
+        let missing = ResolvedRules {
+            route_unavailable: true,
+            ..Default::default()
+        };
+        let proxy = ResolvedRules {
+            proxy: Some("http://proxy.test:8080".into()),
+            ..Default::default()
+        };
+        let cold = ResolvedRules {
+            subscription_unavailable: true,
+            ..missing.clone()
+        };
+        let target = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let rewrite = ResolvedRules {
+            host: Some(target.local_addr().unwrap().to_string()),
+            ..Default::default()
+        };
+        for routes in [
+            Routes(proxy, missing.clone()),
+            Routes(rewrite.clone(), cold),
+        ] {
+            let (mut handler, mut client) =
+                make_handler_with_opts(false, None, None, 30, None).await;
+            handler.rules = Some(Arc::new(routes));
+            let err = handler
+                .connect_and_relay(SocksAddress::DomainName("origin.test".into()), 443)
+                .await
+                .unwrap_err();
+            assert!(err.to_string().contains("SOCKS route unavailable"));
+            let mut reply = [0; 10];
+            client.read_exact(&mut reply).await.unwrap();
+            assert_eq!(reply[1], SocksReply::GeneralFailure as u8);
+        }
+        for routes in [
+            Routes(rewrite.clone(), missing.clone()),
+            Routes(missing, rewrite),
+        ] {
+            let (mut handler, mut client) =
+                make_handler_with_opts(false, None, None, 30, None).await;
+            handler.rules = Some(Arc::new(routes));
+            let relay =
+                handler.connect_and_relay(SocksAddress::DomainName("origin.test".into()), 443);
+            let check = async {
+                let mut reply = [0; 10];
+                client.read_exact(&mut reply).await.unwrap();
+                assert_eq!(reply[1], SocksReply::Succeeded as u8);
+                let (mut peer, _) = target.accept().await.unwrap();
+                client.write_all(b"ping").await.unwrap();
+                let mut data = [0; 4];
+                peer.read_exact(&mut data).await.unwrap();
+                assert_eq!(&data, b"ping");
+                drop(client);
+            };
+            tokio::time::timeout(Duration::from_secs(4), async {
+                let (result, ()) = tokio::join!(relay, check);
+                result.unwrap();
+            })
+            .await
+            .unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn socks_forwards_failure_to_the_selected_route_only() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        #[derive(Debug, Default)]
+        struct Count(AtomicUsize);
+        impl crate::UpstreamFeedback for Count {
+            fn failed(&self) {
+                self.0.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+
+        for (alternate, missing_primary) in [(false, false), (true, false), (true, true)] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let upstream = format!("https://{}", listener.local_addr().unwrap());
+            let primary = Arc::new(Count::default());
+            let fallback = Arc::new(Count::default());
+            let route = |feedback: Arc<Count>| ResolvedRules {
+                proxy: Some(upstream.clone()),
+                upstream_feedback: Some(feedback),
+                ..Default::default()
+            };
+            let (mut handler, mut client) =
+                make_handler_with_opts(false, None, None, 30, None).await;
+            handler.rules = Some(Arc::new(Routes(
+                if missing_primary {
+                    ResolvedRules {
+                        route_unavailable: true,
+                        ..Default::default()
+                    }
+                } else {
+                    route(primary.clone())
+                },
+                if alternate {
+                    route(fallback.clone())
+                } else {
+                    ResolvedRules::default()
+                },
+            )));
+            let failure = async {
+                let (mut peer, _) = listener.accept().await.unwrap();
+                assert_eq!(peer.read_u8().await.unwrap(), 0x16);
+                drop(peer);
+                assert_eq!(client.read_u8().await.unwrap(), SOCKS5_VERSION);
+                assert_eq!(
+                    client.read_u8().await.unwrap(),
+                    SocksReply::GeneralFailure as u8
+                );
+            };
+            tokio::time::timeout(Duration::from_secs(4), async {
+                let (result, ()) = tokio::join!(
+                    handler.connect_and_relay(SocksAddress::IPv4(Ipv4Addr::LOCALHOST), 443),
+                    failure
+                );
+                assert!(result.is_err());
+            })
+            .await
+            .unwrap();
+            assert_eq!(primary.0.load(Ordering::Relaxed), usize::from(!alternate));
+            assert_eq!(fallback.0.load(Ordering::Relaxed), usize::from(alternate));
+        }
+    }
+
+    #[tokio::test]
+    async fn intercepted_socks_requests_match_original_url_and_recheck_route_per_request() {
+        use http_body_util::{BodyExt, Empty};
+        use hyper::body::Bytes;
+        use hyper::client::conn::http1;
+
+        // Exercise the HTTP handler after TLS termination. All requests share
+        // one connection. A rewrite overrides an unused selection, but cannot
+        // replace a required subscription or rescue a request without a rewrite.
+        struct InterceptRules;
+        impl RulesResolver for InterceptRules {
+            fn network_features(&self) -> crate::server::NetworkFeatures {
+                crate::server::NetworkFeatures {
+                    process_info: Some(false),
+                    ..Default::default()
+                }
+            }
+
+            fn resolve_with_context(
+                &self,
+                url: &str,
+                method: &str,
+                _: &HashMap<String, String>,
+                _: &HashMap<String, String>,
+            ) -> ResolvedRules {
+                assert_eq!(method, "GET");
+                let path = url.strip_prefix("https://original.test/").unwrap();
+                assert!(matches!(
+                    path,
+                    "ready?q=42" | "rewritten" | "unavailable" | "missing-subscription"
+                ));
+                ResolvedRules {
+                    host: (path != "unavailable").then(|| "rewritten.test:8080".into()),
+                    host_protocol: Some(Protocol::Http),
+                    route_unavailable: matches!(path, "rewritten" | "unavailable"),
+                    subscription_unavailable: path == "missing-subscription",
+                    status_code: Some(201),
+                    res_body: Some(Bytes::copy_from_slice(path.as_bytes())),
+                    ..Default::default()
+                }
+            }
+        }
+
+        let (client, server) = tokio::io::duplex(16 * 1024);
+        let owner = Arc::new(ConnectionProcessState::default());
+        let service = service_fn(move |request| {
+            handle_socks5_intercepted_request(
+                request,
+                "target.test",
+                443,
+                "original.test",
+                Some(Arc::new(InterceptRules)),
+                None,
+                None,
+                1024 * 1024,
+                8192,
+                false,
+                false,
+                false,
+                "127.0.0.1:50000".parse().unwrap(),
+                "127.0.0.1:1080".parse().unwrap(),
+                None,
+                owner.clone(),
+            )
+        });
+        let server =
+            tokio::spawn(ServerBuilder::new().serve_connection(TokioIo::new(server), service));
+        let (mut sender, connection) = http1::handshake(TokioIo::new(client)).await.unwrap();
+        let connection = tokio::spawn(connection);
+        for (path, status, expected) in [
+            ("/ready?q=42", 201, "ready?q=42"),
+            ("/rewritten", 201, "rewritten"),
+            ("/missing-subscription", 502, "Route unavailable"),
+            ("/unavailable", 502, "Route unavailable"),
+        ] {
+            let request = Request::get(path)
+                .header("Host", "original.test")
+                .body(Empty::<Bytes>::new())
+                .unwrap();
+            let response = sender.send_request(request).await.unwrap();
+            assert_eq!(response.status(), status);
+            let bytes = response.into_body().collect().await.unwrap().to_bytes();
+            assert!(std::str::from_utf8(&bytes).unwrap().contains(expected));
+        }
+        drop(sender);
+        connection.await.unwrap().unwrap();
+        server.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn socks_selected_route_errors_and_ipv6_rewrites() {
+        use crate::server::NetworkFeatures;
+        for enabled in [true, false] {
+            assert_eq!(
+                NetworkFeatures {
+                    process_info: Some(enabled),
+                    sniff: None
+                }
+                .policy_only(),
+                !enabled
+            );
+        }
+        let unavailable = ResolvedRules {
+            route_unavailable: true,
+            ..Default::default()
+        };
+        assert!(unavailable.check_route().is_err());
+        let (mut handler, mut client) = make_handler_with_opts(false, None, None, 30, None).await;
+        handler.rules = Some(Arc::new(Policy(unavailable, false)));
+        assert!(handler
+            .connect_and_relay(SocksAddress::DomainName("origin.test".into()), 8080)
+            .await
+            .is_err());
+        let mut reply = [0; 10];
+        client.read_exact(&mut reply).await.unwrap();
+        assert_eq!(reply[1], SocksReply::GeneralFailure as u8);
+        for (protocol, alternate) in [
+            (Protocol::Https, true),
+            (Protocol::Http, true),
+            (Protocol::Host, false),
+        ] {
+            let target = TcpListener::bind("[::1]:0").await.unwrap();
+            let rewrite = ResolvedRules {
+                host: Some(target.local_addr().unwrap().to_string()),
+                host_protocol: Some(protocol),
+                dns_servers: vec!["invalid-server".into()],
+                ..Default::default()
+            };
+            let (mut handler, mut client) =
+                make_handler_with_opts(false, None, None, 30, None).await;
+            handler.rules = Some(Arc::new(Policy(rewrite, alternate)));
+            let task = tokio::spawn(async move {
+                handler
+                    .connect_and_relay(SocksAddress::DomainName("origin.test".into()), 8080)
+                    .await
+            });
+            tokio::time::timeout(Duration::from_secs(3), async {
+                let mut reply = [0; 22];
+                client.read_exact(&mut reply).await.unwrap();
+                assert_eq!(&reply[..4], &[5, 0, 0, 4]);
+                let (mut peer, _) = target.accept().await.unwrap();
+                client.write_all(b"ping").await.unwrap();
+                let mut data = [0; 4];
+                peer.read_exact(&mut data).await.unwrap();
+                assert_eq!(&data, b"ping");
+                drop(client);
+                drop(peer);
+                task.await.unwrap().unwrap();
+            })
+            .await
+            .unwrap();
+        }
+    }
+
     struct BreakpointResolver;
 
     impl RulesResolver for BreakpointResolver {
@@ -3415,6 +3837,169 @@ mod coverage_boost_v2 {
     }
 
     #[tokio::test]
+    async fn http_relay_sends_rewritten_request_only_to_selected_origin_and_records_route() {
+        let (mut handler, mut client) = make_handler_with_opts(false, None, None, 30, None).await;
+        let harness = bifrost_admin::test_support::TestAdminState::builder()
+            .port(19459)
+            .build();
+        handler.admin_state = Some(harness.state());
+        let (stream, mut original, _) = make_connected_pair().await;
+        let destination = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = destination.local_addr().unwrap();
+        handler.rules = Some(Arc::new(Policy(
+            ResolvedRules {
+                host: Some(addr.to_string()),
+                ..Default::default()
+            },
+            false,
+        )));
+        let request = b"POST /echo?id=1 HTTP/1.1\r\nHost: relay.test\r\nContent-Length: 4\r\n\r\n";
+        let expected = b"POST /echo?id=1 HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 4\r\n\r\n";
+        let reply = b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\npong";
+        client.write_all(request).await.unwrap();
+        let relay = handler.relay_with_http_intercept(
+            tokio_util::either::Either::Left(stream),
+            "relay.test",
+            80,
+        );
+        let exchange = async {
+            let (mut target, _) = destination.accept().await.unwrap();
+            let mut headers = vec![0; expected.len()];
+            target.read_exact(&mut headers).await.unwrap();
+            assert_eq!(&headers, expected);
+            assert_eq!(original.read(&mut [0; 1]).await.unwrap(), 0);
+            // The request body arrives after the rule has selected the new connection.
+            client.write_all(b"ping").await.unwrap();
+            client.shutdown().await.unwrap();
+            let mut body = Vec::new();
+            target.read_to_end(&mut body).await.unwrap();
+            assert_eq!(body, b"ping");
+            target.write_all(reply).await.unwrap();
+            target.shutdown().await.unwrap();
+            let mut received = vec![0; reply.len()];
+            client.read_exact(&mut received).await.unwrap();
+            assert_eq!(&received, reply);
+        };
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let (result, ()) = tokio::join!(relay, exchange);
+            result.unwrap();
+        })
+        .await
+        .unwrap();
+        let rows = harness.traffic_db.query_latest_window(5).records;
+        assert_eq!(rows.len(), 1);
+        let record = harness.traffic_db.get_by_id(&rows[0].id).unwrap();
+        assert_eq!(record.host, "relay.test");
+        assert_eq!(record.actual_host.as_deref(), Some("127.0.0.1"));
+        assert_eq!(record.actual_url, Some(format!("http://{addr}/echo?id=1")));
+        assert!(record.has_rule_hit);
+        assert_eq!(record.download_bytes, reply.len());
+    }
+
+    #[tokio::test]
+    async fn http_relay_preserves_large_payloads_in_both_directions() {
+        let (mut handler, mut client) = make_handler_with_opts(false, None, None, 30, None).await;
+        handler.rules = Some(Arc::new(crate::server::NoOpRulesResolver));
+        let (stream, mut target, _) = make_connected_pair().await;
+        let relay = handler.relay_with_http_intercept(
+            tokio_util::either::Either::Left(stream),
+            "relay.test",
+            80,
+        );
+        let exchange = async {
+            let mut request =
+                b"POST / HTTP/1.1\r\nHost: relay.test\r\nContent-Length: 65536\r\n\r\n".to_vec();
+            request.extend((0..=255).cycle().take(65536));
+            client.write_all(&request).await.unwrap();
+            client.shutdown().await.unwrap();
+            let mut received = Vec::new();
+            target.read_to_end(&mut received).await.unwrap();
+            assert_eq!(received, request);
+
+            let mut response = b"HTTP/1.1 200 OK\r\nContent-Length: 65536\r\n\r\n".to_vec();
+            response.extend((0..=255).rev().cycle().take(65536));
+            target.write_all(&response).await.unwrap();
+            target.shutdown().await.unwrap();
+            let mut received = vec![0; response.len()];
+            client.read_exact(&mut received).await.unwrap();
+            assert_eq!(received, response);
+        };
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let (result, ()) = tokio::join!(relay, exchange);
+            result.unwrap();
+        })
+        .await
+        .expect("bidirectional HTTP relay stalled");
+    }
+
+    #[tokio::test]
+    async fn http_relay_propagates_close_delimited_response_before_client_fin() {
+        let (mut handler, mut client) = make_handler_with_opts(false, None, None, 30, None).await;
+        let (stream, mut origin, _) = make_connected_pair().await;
+        let request = b"GET / HTTP/1.1\r\nHost: relay.test\r\n\r\n";
+        let response = b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\npayload";
+        client.write_all(request).await.unwrap();
+        let relay = handler.relay_with_http_intercept(
+            tokio_util::either::Either::Left(stream),
+            "relay.test",
+            80,
+        );
+        let exchange = async {
+            let mut bytes = vec![0; request.len()];
+            origin.read_exact(&mut bytes).await.unwrap();
+            assert_eq!(bytes, request);
+            origin.write_all(response).await.unwrap();
+            origin.shutdown().await.unwrap();
+            let mut data = Vec::new();
+            client.read_to_end(&mut data).await.unwrap();
+            assert_eq!(data, response);
+            // An EOF in one direction must leave the reverse direction usable.
+            client.write_u8(42).await.unwrap();
+            client.shutdown().await.unwrap();
+            assert_eq!(origin.read_u8().await.unwrap(), 42);
+            assert_eq!(origin.read(&mut [0]).await.unwrap(), 0);
+        };
+        tokio::time::timeout(Duration::from_secs(3), async {
+            let (result, ()) = tokio::join!(relay, exchange);
+            result.unwrap();
+        })
+        .await
+        .expect("client must receive EOF before closing its write half");
+    }
+
+    #[tokio::test]
+    async fn relay_raw_propagates_half_close_and_keeps_reverse_direction_open() {
+        for target_first in [true, false] {
+            let (mut handler, client) = make_handler_with_opts(false, None, None, 30, None).await;
+            let (stream, target, _) = make_connected_pair().await;
+            let (mut first, mut second) = if target_first {
+                (target, client)
+            } else {
+                (client, target)
+            };
+            let relay =
+                handler.relay_raw(tokio_util::either::Either::Left(stream), "relay.test", 80);
+            let exchange = async {
+                first.write_u8(1).await.unwrap();
+                first.shutdown().await.unwrap();
+                assert_eq!(second.read_u8().await.unwrap(), 1);
+                assert_eq!(second.read(&mut [0]).await.unwrap(), 0);
+
+                second.write_u8(2).await.unwrap();
+                second.shutdown().await.unwrap();
+                assert_eq!(first.read_u8().await.unwrap(), 2);
+                assert_eq!(first.read(&mut [0]).await.unwrap(), 0);
+            };
+            tokio::time::timeout(Duration::from_secs(3), async {
+                let (result, ()) = tokio::join!(relay, exchange);
+                result.unwrap();
+            })
+            .await
+            .expect("the peer must receive EOF before closing its own write half");
+        }
+    }
+
+    #[tokio::test]
     async fn relay_raw_forwards_both_directions_and_records_totals() {
         let (mut handler, mut client_peer) =
             make_handler_with_opts(false, None, None, 30, None).await;
@@ -3425,8 +4010,15 @@ mod coverage_boost_v2 {
         handler.authenticated_account_name = Some("coverage-account".to_string());
 
         let (target_stream, mut target_peer, _) = make_connected_pair().await;
-        let task =
-            tokio::spawn(async move { handler.relay_raw(target_stream, "relay.test", 8080).await });
+        let task = tokio::spawn(async move {
+            handler
+                .relay_raw(
+                    tokio_util::either::Either::Left(target_stream),
+                    "relay.test",
+                    8080,
+                )
+                .await
+        });
 
         client_peer.write_all(b"client-to-target").await.unwrap();
         let mut target_received = [0_u8; 16];

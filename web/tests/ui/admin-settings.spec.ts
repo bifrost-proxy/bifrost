@@ -288,6 +288,28 @@ test("Settings 访问控制支持模式切换、白名单、临时白名单和 L
   await expect(page.getByTestId("settings-temp-whitelist-table")).toContainText("10.0.0.2");
 });
 
+test("Settings 仅为 HTTPS 入口显示浏览器信任指引并下载对应根证书", async ({ page }) => {
+  await page.route("**/_bifrost/api/cert/proxy", (route) =>
+    route.fulfill({
+      json: ["https", "trojan"].map((protocol, i) => ({
+        protocol,
+        address: `127.0.0.1:${8443 + i}`,
+        server_name: "localhost",
+        ca_pin: `ca-sha256=${String(i).repeat(64)}`,
+        ca_pem: `-----BEGIN CERTIFICATE-----\n${i ? "AQID" : "BAUG"}\n-----END CERTIFICATE-----\n`,
+      })),
+    }),
+  );
+  await openPage(page, "settings?tab=access");
+  const https = page.getByTestId("proxy-ca-https");
+  const command = "bifrost account certificates --protocol https --pin-only";
+  await expect(https).toContainText(command);
+  await expect(page.getByTestId("proxy-ca-trojan")).not.toContainText(command);
+  const download = https.locator("a[download]");
+  await expect(download).toHaveAttribute("download", "bifrost-https-ca.crt");
+  await expect(download).toHaveAttribute("href", /BAUG/);
+});
+
 test("Settings 访问控制重新挂载和保存后保留 CLI 账号与认证开关", async ({
   page,
   request,

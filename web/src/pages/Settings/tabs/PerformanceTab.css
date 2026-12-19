@@ -1,0 +1,28 @@
+/* Stack the value below the track when the timeout input would crowd it. */
+@media (max-width: 600px) {
+  .performance-settings .ant-slider-mark-text {
+    white-space: nowrap;
+  }
+
+  .performance-settings .ant-row:has(.ant-slider) {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .performance-settings .ant-row:has(.ant-slider) > .ant-col:last-child {
+    justify-self: end;
+  }
+}
+
+/* Keep both endpoints and the middle of the seven evenly spaced marks.
+   The five probe marks cluster near zero, so only show their endpoints. */
+@media (max-width: 800px) {
+  .performance-settings
+    .ant-slider-mark-text:not(
+      :first-child,
+      :last-child,
+      :nth-child(4):nth-last-child(4)
+    ) {
+    display: none;
+  }
+}

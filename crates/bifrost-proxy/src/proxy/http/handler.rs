@@ -3,6 +3,7 @@ use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use super::proxy_transport;
 use base64::Engine;
 use bifrost_admin::{
     AdminRouter, AdminState, RequestTiming, SharedPushManager, TrafficRecord, TrafficType,
@@ -23,7 +24,6 @@ use hyper::HeaderMap;
 use hyper::{Request, Response, StatusCode, Uri};
 use hyper_util::rt::TokioIo;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpStream;
 use tokio_rustls::TlsConnector;
 use tracing::{debug, error, info, warn};
 use url::Url;
@@ -66,7 +66,6 @@ use crate::utils::tee::{
     TeeBodyCaptureOptions,
 };
 use crate::utils::throttle::wrap_throttled_body;
-use crate::utils::upstream_stability::connect_tcp;
 use crate::utils::url::{
     apply_url_rules, extract_target_path_from_host_rule, find_host_rule_source_path,
     host_rule_uses_exact_target_path, rewrite_path_with_prefix,
@@ -425,17 +424,17 @@ pub(crate) fn headers_to_pairs(headers: &hyper::HeaderMap) -> Vec<(String, Strin
 }
 
 pub(crate) fn build_proxy_rule_url(proxy_rule: &str) -> Result<Url> {
-    let normalized = if proxy_rule.starts_with("http://") || proxy_rule.starts_with("https://") {
-        proxy_rule.to_string()
-    } else {
-        format!("http://{}", proxy_rule)
-    };
+    let normalized =
+        if proxy_rule.starts_with("http://") || proxy_transport::passthrough(proxy_rule) {
+            proxy_rule.to_string()
+        } else {
+            format!("http://{}", proxy_rule)
+        };
 
-    Url::parse(&normalized)
-        .map_err(|e| BifrostError::Parse(format!("Invalid proxy rule '{}': {}", proxy_rule, e)))
+    Url::parse(&normalized).map_err(|e| BifrostError::Parse(format!("Invalid proxy rule: {e}")))
 }
 
-fn proxy_authority(host: &str, port: u16) -> String {
+pub(super) fn proxy_authority(host: &str, port: u16) -> String {
     if port == 80 {
         host.to_string()
     } else {
@@ -448,15 +447,17 @@ pub(crate) fn build_upstream_proxy_auth_value(proxy_url: &Url) -> Option<String>
         return None;
     }
 
-    let credentials = format!(
-        "{}:{}",
+    Some(basic_auth(
         proxy_url.username(),
-        proxy_url.password().unwrap_or_default()
-    );
-    Some(format!(
-        "Basic {}",
-        base64::engine::general_purpose::STANDARD.encode(credentials)
+        proxy_url.password().unwrap_or_default(),
     ))
+}
+
+pub(super) fn basic_auth(user: &str, password: &str) -> String {
+    format!(
+        "Basic {}",
+        base64::engine::general_purpose::STANDARD.encode(format!("{user}:{password}"))
+    )
 }
 
 fn proxy_connect_authority(host: &str, port: u16) -> String {
@@ -469,14 +470,14 @@ fn proxy_connect_authority(host: &str, port: u16) -> String {
 }
 
 pub(crate) fn build_upstream_proxy_connect_request(
-    proxy_url: &Url,
+    auth: Option<String>,
     target_host: &str,
     target_port: u16,
 ) -> Vec<u8> {
     let authority = proxy_connect_authority(target_host, target_port);
     let mut request =
         format!("CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\nConnection: keep-alive\r\n");
-    if let Some(auth_value) = build_upstream_proxy_auth_value(proxy_url) {
+    if let Some(auth_value) = auth {
         request.push_str("Proxy-Authorization: ");
         request.push_str(&auth_value);
         request.push_str("\r\n");
@@ -489,21 +490,16 @@ pub(crate) async fn connect_via_upstream_http_proxy_tunnel(
     proxy_rule: &str,
     target_host: &str,
     target_port: u16,
-) -> Result<TcpStream> {
+    feedback: Option<&dyn crate::UpstreamFeedback>,
+) -> Result<proxy_transport::ProxyStream> {
     let proxy_url = build_proxy_rule_url(proxy_rule)?;
-    if proxy_url.scheme() != "http" {
-        return Err(BifrostError::Network(format!(
-            "Upstream proxy tunnel only supports http proxy rules, got '{}'",
-            proxy_rule
-        )));
+    if proxy_transport::is_tunnel(proxy_rule) {
+        return proxy_transport::open_tunnel(&proxy_url, target_host, target_port, feedback).await;
     }
-
-    let proxy_host = proxy_url
-        .host_str()
-        .ok_or_else(|| BifrostError::Parse(format!("Missing proxy host in '{}'", proxy_rule)))?;
-    let proxy_port = proxy_url.port().unwrap_or(80);
-    let mut stream = connect_tcp((proxy_host, proxy_port)).await?;
-    let request = build_upstream_proxy_connect_request(&proxy_url, target_host, target_port);
+    let (mut stream, auth) = proxy_transport::connect(&proxy_url, feedback).await?;
+    let proxy_host = proxy_url.host_str().unwrap_or_default();
+    let proxy_port = proxy_url.port_or_known_default().unwrap_or(80);
+    let request = build_upstream_proxy_connect_request(auth, target_host, target_port);
     stream.write_all(&request).await?;
 
     let mut response = Vec::with_capacity(512);
@@ -596,12 +592,10 @@ async fn send_request_via_upstream_proxy(
     target_uri: Uri,
     mut parts: hyper::http::request::Parts,
     outgoing_body: BoxBody,
+    upstream_unsafe_ssl: bool,
+    feedback: Option<&dyn crate::UpstreamFeedback>,
 ) -> Result<Response<BoxBody>> {
     let proxy_url = build_proxy_rule_url(proxy_rule)?;
-    let proxy_host = proxy_url
-        .host_str()
-        .ok_or_else(|| BifrostError::Parse(format!("Missing proxy host in '{}'", proxy_rule)))?;
-    let proxy_port = proxy_url.port().unwrap_or(80);
     let target_authority = target_uri
         .authority()
         .map(|authority| authority.as_str().to_string())
@@ -628,7 +622,26 @@ async fn send_request_via_upstream_proxy(
         );
     }
 
-    if let Some(auth_value) = build_upstream_proxy_auth_value(&proxy_url) {
+    let (stream, auth) = if proxy_transport::is_tunnel(proxy_rule) {
+        let stream = proxy_transport::open_http_tunnel(
+            &proxy_url,
+            &parts.uri,
+            upstream_unsafe_ssl,
+            feedback,
+        )
+        .await?;
+        // The peer delivers bytes directly to the origin, which expects origin-form.
+        parts.uri = Uri::builder()
+            .path_and_query(parts.uri.path_and_query().map_or("/", |v| v.as_str()))
+            .build()
+            .map_err(|_| BifrostError::Parse("Invalid origin URI".into()))?;
+        parts.headers.remove(hyper::header::PROXY_AUTHORIZATION);
+        (stream, None)
+    } else {
+        let (stream, auth) = proxy_transport::connect(&proxy_url, feedback).await?;
+        (tokio_util::either::Either::Left(stream), auth)
+    };
+    if let Some(auth_value) = auth {
         parts.headers.insert(
             "proxy-authorization",
             HeaderValue::from_str(&auth_value).map_err(|e| {
@@ -637,13 +650,6 @@ async fn send_request_via_upstream_proxy(
         );
     }
 
-    let stream = connect_tcp((proxy_host, proxy_port)).await.map_err(|e| {
-        BifrostError::Network(format!(
-            "Failed to connect to upstream proxy {}: {}",
-            proxy_authority(proxy_host, proxy_port),
-            e
-        ))
-    })?;
     let io = TokioIo::new(stream);
     let (mut sender, conn) = http1::handshake(io)
         .await
@@ -1671,7 +1677,16 @@ pub async fn handle_http_request(
     dns_resolver: Option<Arc<DnsResolver>>,
 ) -> Result<Response<BoxBody>> {
     if is_websocket_upgrade(&req) {
-        return handle_http_websocket(req, rules, ctx, admin_state, push_manager, unsafe_ssl).await;
+        return handle_http_websocket(
+            req,
+            rules,
+            ctx,
+            admin_state,
+            push_manager,
+            unsafe_ssl,
+            dns_resolver.as_deref(),
+        )
+        .await;
     }
 
     match handle_rule_share_query(&mut req, ctx, admin_state.as_ref(), push_manager.as_ref())
@@ -1720,6 +1735,7 @@ pub async fn handle_http_request(
         &incoming_headers,
         &incoming_cookies,
     );
+    resolved_rules.check_route()?;
     let upstream_unsafe_ssl = unsafe_ssl || resolved_rules.upstream_unsafe_ssl;
 
     // 解压输出上限：用于防御压缩炸弹。优先读取配置，否则使用默认 10MiB。
@@ -3138,6 +3154,8 @@ pub async fn handle_http_request(
                 proxy_target_uri,
                 outgoing_parts,
                 outgoing_body,
+                upstream_unsafe_ssl,
+                resolved_rules.upstream_feedback.as_deref(),
             )
             .await
             {
@@ -3268,6 +3286,8 @@ pub async fn handle_http_request(
                 proxy_target_uri,
                 outgoing_parts,
                 outgoing_body,
+                upstream_unsafe_ssl,
+                resolved_rules.upstream_feedback.as_deref(),
             )
             .await
             {
@@ -4955,7 +4975,7 @@ fn extract_host_port(uri: &Uri, rules: &ResolvedRules, is_https: bool) -> Result
     if let Some(ref proxy_rule) = rules.proxy {
         if let Ok(url) = build_proxy_rule_url(proxy_rule) {
             if let Some(host) = url.host_str() {
-                let port = url.port().unwrap_or(80);
+                let port = url.port_or_known_default().unwrap_or(80);
                 return Ok((host.to_string(), port));
             }
         }
@@ -4989,6 +5009,80 @@ fn get_default_port(host_protocol: &Option<Protocol>, is_https: bool) -> u16 {
     }
 }
 
+pub(super) async fn connect_websocket_target(
+    resolved_rules: &ResolvedRules,
+    target_host: &str,
+    target_port: u16,
+    dns_resolver: Option<&DnsResolver>,
+) -> Result<proxy_transport::ProxyStream> {
+    resolved_rules.check_route()?;
+    if let Some(proxy) = resolved_rules
+        .proxy
+        .as_deref()
+        .filter(|_| should_use_upstream_proxy(resolved_rules))
+    {
+        connect_via_upstream_http_proxy_tunnel(
+            proxy,
+            target_host,
+            target_port,
+            resolved_rules.upstream_feedback.as_deref(),
+        )
+        .await
+    } else {
+        Ok(tokio_util::either::Either::Left(
+            crate::dns::connect_direct(
+                target_host,
+                target_port,
+                dns_resolver,
+                &resolved_rules.dns_servers,
+            )
+            .await?,
+        ))
+    }
+}
+
+pub(super) fn websocket_route(
+    rules: &dyn RulesResolver,
+    ws_url: &str,
+    http_url: &str,
+    headers: &HashMap<String, String>,
+    cookies: &HashMap<String, String>,
+) -> ResolvedRules {
+    let mut route = rules.resolve_with_context(ws_url, "GET", headers, cookies);
+    if !route.route_unavailable
+        && !route.ignored.all
+        && route.host.is_none()
+        && route.proxy.is_none()
+    {
+        let fallback = rules.resolve_with_context(http_url, "GET", headers, cookies);
+        if route.rules.is_empty() && route.dns_servers.is_empty() && !route.ignored.host {
+            return fallback;
+        }
+        // Keep the complete HTTP destination, including the matched rule
+        // used to rewrite paths. A WS passthrough still suppresses host rewrites.
+        if !route.ignored.host && !fallback.ignored.host {
+            route.host = fallback.host;
+            route.host_protocol = fallback.host_protocol;
+        }
+        route.proxy = fallback.proxy;
+        route.upstream_feedback = fallback.upstream_feedback;
+        route.route_unavailable = fallback.route_unavailable;
+        route.subscription_unavailable |= fallback.subscription_unavailable;
+        if route.dns_servers.is_empty() {
+            route.dns_servers = fallback.dns_servers;
+        }
+        let host_protocol = route.host_protocol;
+        route.rules.extend(fallback.rules.into_iter().filter(|r| {
+            host_protocol == Some(r.protocol)
+                || matches!(
+                    r.protocol,
+                    Protocol::Proxy | Protocol::Select | Protocol::Dns
+                )
+        }));
+    }
+    route
+}
+
 async fn handle_http_websocket(
     mut req: Request<Incoming>,
     rules: Arc<dyn RulesResolver>,
@@ -4996,6 +5090,7 @@ async fn handle_http_websocket(
     admin_state: Option<Arc<AdminState>>,
     push_manager: Option<SharedPushManager>,
     unsafe_ssl: bool,
+    dns_resolver: Option<&DnsResolver>,
 ) -> Result<Response<BoxBody>> {
     use super::websocket::websocket_bidirectional_generic_with_capture;
     use crate::server::empty_body;
@@ -5105,12 +5200,13 @@ async fn handle_http_websocket(
         .collect();
     let incoming_cookies: HashMap<String, String> = collect_all_cookies_from_headers(req.headers());
 
-    let mut resolved_rules =
-        rules.resolve_with_context(&ws_url, "GET", &incoming_headers, &incoming_cookies);
-    if resolved_rules.rules.is_empty() && resolved_rules.host.is_none() {
-        resolved_rules =
-            rules.resolve_with_context(&http_url, "GET", &incoming_headers, &incoming_cookies);
-    }
+    let mut resolved_rules = websocket_route(
+        rules.as_ref(),
+        &ws_url,
+        &http_url,
+        &incoming_headers,
+        &incoming_cookies,
+    );
     let mut candidate_urls = vec![http_url, host_header.clone(), host.clone()];
     candidate_urls.retain(|candidate| candidate != &ws_url);
     resolved_rules = merge_websocket_header_rule_candidates(
@@ -5132,11 +5228,14 @@ async fn handle_http_websocket(
     apply_websocket_request_header_rules(req.headers_mut(), &resolved_rules);
     let req_headers: Vec<(String, String)> = headers_to_pairs(req.headers());
 
-    let (target_host, target_port, target_path) = if let Some(ref host_rule) = resolved_rules.host {
-        let host_without_path = host_rule.split('/').next().unwrap_or(host_rule);
-        let parts: Vec<&str> = host_without_path.split(':').collect();
-        let h = parts[0].to_string();
-        let p = parts.get(1).and_then(|p| p.parse().ok()).unwrap_or(port);
+    let (target_host, target_port, target_path) = if let Some(host_rule) = resolved_rules
+        .host
+        .as_ref()
+        .filter(|_| !resolved_rules.ignored.host)
+    {
+        let (h, port_override, _) = super::parse_host_rule(host_rule)
+            .ok_or_else(|| BifrostError::Config("Invalid WebSocket host rewrite".into()))?;
+        let p = port_override.unwrap_or_else(|| resolved_rules.rewrite_port(port));
         let path = if let Some(target_path) = extract_target_path_from_host_rule(host_rule) {
             let host_protocol = resolved_rules.host_protocol.unwrap_or(Protocol::Host);
             if host_rule_uses_exact_target_path(&resolved_rules.rules, host_protocol, host_rule) {
@@ -5181,17 +5280,11 @@ async fn handle_http_websocket(
     );
 
     let connect_start = Instant::now();
-    let target_stream = connect_tcp(format!("{}:{}", target_host, target_port))
-        .await
-        .map_err(|e| {
-            BifrostError::Network(format!(
-                "Failed to connect to {}:{}: {}",
-                target_host, target_port, e
-            ))
-        })?;
+    let target_stream =
+        connect_websocket_target(&resolved_rules, &target_host, target_port, dns_resolver).await?;
     let tcp_connect_ms = connect_start.elapsed().as_millis() as u64;
 
-    if let Err(e) = target_stream.set_nodelay(true) {
+    if let Err(e) = proxy_transport::socket(&target_stream).set_nodelay(true) {
         debug!("Failed to set TCP_NODELAY on WebSocket connection: {}", e);
     }
 
@@ -5992,6 +6085,22 @@ mod tests {
     }
 
     #[test]
+    fn http_rewrite_wins_over_an_unused_selection() {
+        let rules = ResolvedRules {
+            host: Some("127.0.0.1:3000".into()),
+            route_unavailable: true,
+            ..Default::default()
+        };
+        rules.check_route().unwrap();
+        let uri = "http://rewrite.test/path".parse().unwrap();
+        assert_eq!(
+            extract_host_port(&uri, &rules, false).unwrap(),
+            ("127.0.0.1".into(), 3000)
+        );
+        assert!(!should_use_upstream_proxy(&rules));
+    }
+
+    #[test]
     fn test_should_use_upstream_proxy_when_only_proxy_rule_exists() {
         let rules = ResolvedRules {
             proxy: Some("127.0.0.1:9090".to_string()),
@@ -6349,9 +6458,10 @@ mod tests {
             .await;
 
         let proxy_rule = mock_server.uri();
-        let mut stream = connect_via_upstream_http_proxy_tunnel(&proxy_rule, "example.com", 443)
-            .await
-            .expect("CONNECT tunnel should succeed");
+        let mut stream =
+            connect_via_upstream_http_proxy_tunnel(&proxy_rule, "example.com", 443, None)
+                .await
+                .expect("CONNECT tunnel should succeed");
 
         tokio::time::timeout(
             Duration::from_millis(50),
@@ -6493,6 +6603,112 @@ mod coverage_boost {
         let bytes = body.collect().await.expect("collect body").to_bytes();
         // 直接状态响应默认没有 body 文本
         assert!(bytes.is_empty());
+    }
+
+    #[tokio::test]
+    async fn websocket_fallback_preserves_explicit_rules_and_checks_the_final_exit() {
+        struct Routes(ResolvedRules, ResolvedRules);
+        impl RulesResolver for Routes {
+            fn resolve_with_context(
+                &self,
+                url: &str,
+                _: &str,
+                _: &HashMap<String, String>,
+                _: &HashMap<String, String>,
+            ) -> ResolvedRules {
+                if url.starts_with("wss://") {
+                    self.0.clone()
+                } else {
+                    self.1.clone()
+                }
+            }
+        }
+        let mut routes = Routes(
+            ResolvedRules::default(),
+            ResolvedRules {
+                route_unavailable: true,
+                ..Default::default()
+            },
+        );
+        let resolve = |routes: &Routes| {
+            websocket_route(
+                routes,
+                "wss://chat.test/ws",
+                "https://chat.test/ws",
+                &HashMap::new(),
+                &HashMap::new(),
+            )
+        };
+        let trap = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = trap.local_addr().unwrap();
+        let denied = resolve(&routes);
+        assert!(denied.route_unavailable);
+        assert!(
+            connect_websocket_target(&denied, "127.0.0.1", addr.port(), None)
+                .await
+                .is_err()
+        );
+        routes.0.dns_servers.push("127.0.0.1:53".into());
+        assert!(resolve(&routes).route_unavailable);
+        routes.0.dns_servers.clear();
+        routes.0.rules.push(crate::server::RuleValue {
+            protocol: Protocol::ReqHeaders,
+            pattern: "wss://chat.test".into(),
+            value: "X-Test: 1".into(),
+            options: Default::default(),
+            rule_name: None,
+            raw: None,
+            line: None,
+            auto_tls_intercept: false,
+        });
+        assert!(resolve(&routes).route_unavailable);
+        routes.1.route_unavailable = false;
+        routes.1.proxy = Some(addr.to_string());
+        let mut select = routes.0.rules[0].clone();
+        select.protocol = Protocol::Select;
+        routes.1.rules.push(select);
+        let chosen = resolve(&routes);
+        assert_eq!(chosen.rules.len(), 2);
+        assert_eq!(chosen.proxy, routes.1.proxy);
+        let server = async {
+            let (mut socket, _) = trap.accept().await.unwrap();
+            let mut data = [0; 1024];
+            let n = socket.read(&mut data).await.unwrap();
+            assert!(data[..n].starts_with(b"CONNECT origin.test:443 "));
+            socket.write_all(b"HTTP/1.1 200 OK\r\n\r\n").await.unwrap();
+        };
+        let client = connect_websocket_target(&chosen, "origin.test", 443, None);
+        let (_, opened) = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            tokio::join!(server, client)
+        })
+        .await
+        .unwrap();
+        opened.unwrap();
+        routes.0.proxy = Some("explicit".into());
+        assert_eq!(resolve(&routes).proxy, routes.0.proxy);
+        routes.0.proxy = None;
+        routes.0.ignored.all = true;
+        assert!(resolve(&routes).proxy.is_none());
+        routes.0.ignored.all = false;
+        routes.1.host = Some("replacement.test/path".into());
+        routes.1.host_protocol = Some(Protocol::Https);
+        let mut rewrite = routes.1.rules[0].clone();
+        rewrite.protocol = Protocol::Https;
+        routes.1.rules.push(rewrite);
+        let rewritten = resolve(&routes);
+        assert_eq!(rewritten.host, routes.1.host);
+        assert_eq!(rewritten.host_protocol, Some(Protocol::Https));
+        assert_eq!(rewritten.rules.last().unwrap().protocol, Protocol::Https);
+        assert!(!should_use_upstream_proxy(&rewritten));
+        routes.0.ignored.host = true;
+        let ignored = resolve(&routes);
+        assert!(ignored.host.is_none());
+        assert!(should_use_upstream_proxy(&ignored));
+        routes.0.ignored.host = false;
+        routes.1.ignored.host = true;
+        assert!(resolve(&routes).host.is_none());
+        routes.0.host = Some("explicit.test".into());
+        assert_eq!(resolve(&routes).host, routes.0.host);
     }
 
     #[test]
@@ -6749,13 +6965,21 @@ mod coverage_boost {
     #[test]
     fn build_upstream_proxy_connect_request_includes_optional_auth() {
         let url = Url::parse("http://proxy.example:8080").unwrap();
-        let req = build_upstream_proxy_connect_request(&url, "example.com", 443);
+        let req = build_upstream_proxy_connect_request(
+            build_upstream_proxy_auth_value(&url),
+            "example.com",
+            443,
+        );
         let text = String::from_utf8(req).unwrap();
         assert!(text.starts_with("CONNECT example.com:443 HTTP/1.1\r\n"));
         assert!(!text.contains("Proxy-Authorization"));
 
         let url_auth = Url::parse("http://user:pass@proxy.example:8080").unwrap();
-        let req_auth = build_upstream_proxy_connect_request(&url_auth, "example.com", 443);
+        let req_auth = build_upstream_proxy_connect_request(
+            build_upstream_proxy_auth_value(&url_auth),
+            "example.com",
+            443,
+        );
         let text_auth = String::from_utf8(req_auth).unwrap();
         assert!(text_auth.contains("Proxy-Authorization: Basic"));
     }
@@ -7384,20 +7608,16 @@ mod coverage_boost {
     }
 
     #[tokio::test]
-    async fn connect_via_upstream_http_proxy_tunnel_rejects_non_http_scheme() {
-        let result = connect_via_upstream_http_proxy_tunnel(
-            "https://proxy.example:8080",
-            "example.com",
-            443,
-        )
-        .await;
-        assert!(result.is_err());
-        let err = result.err().unwrap();
-        match err {
-            BifrostError::Network(msg) => {
-                assert!(msg.contains("only supports http proxy rules"));
-            }
-            other => panic!("unexpected error type: {:?}", other),
+    async fn proxy_rejects_invalid_pin_before_connecting() {
+        for rule in [
+            "https://user:secret@proxy.example?pin-sha256=bad",
+            "http://proxy.example?pin-sha256=bad",
+        ] {
+            let err = connect_via_upstream_http_proxy_tunnel(rule, "example.com", 443, None)
+                .await
+                .unwrap_err();
+            assert!(err.to_string().contains("pin-sha256"));
+            assert!(!err.to_string().contains("secret"));
         }
     }
 
@@ -7410,7 +7630,8 @@ mod coverage_boost {
             .await;
 
         let proxy_rule = mock_server.uri();
-        let result = connect_via_upstream_http_proxy_tunnel(&proxy_rule, "example.com", 443).await;
+        let result =
+            connect_via_upstream_http_proxy_tunnel(&proxy_rule, "example.com", 443, None).await;
         assert!(result.is_err());
         let err = result.err().unwrap();
         match err {
@@ -7450,9 +7671,10 @@ mod coverage_boost {
             .unwrap();
         let (parts, body) = req.into_parts();
 
-        let resp = send_request_via_upstream_proxy(&proxy_rule, target_uri, parts, body)
-            .await
-            .expect("proxy request should succeed");
+        let resp =
+            send_request_via_upstream_proxy(&proxy_rule, target_uri, parts, body, false, None)
+                .await
+                .expect("proxy request should succeed");
 
         assert_eq!(resp.status(), StatusCode::OK);
         let (_, body) = resp.into_parts();
@@ -7474,7 +7696,8 @@ mod coverage_boost {
 
         let target_uri: Uri = "/relative-only".parse().unwrap();
 
-        let result = send_request_via_upstream_proxy(proxy_rule, target_uri, parts, body).await;
+        let result =
+            send_request_via_upstream_proxy(proxy_rule, target_uri, parts, body, false, None).await;
         assert!(result.is_err());
         let err = result.err().unwrap();
         match err {
@@ -7740,7 +7963,11 @@ mod coverage_boost_v2 {
     #[test]
     fn build_upstream_proxy_connect_request_formats_ipv6_authority_and_auth() {
         let proxy_url = build_proxy_rule_url("http://user:pass@[2001:db8::1]:8080").unwrap();
-        let req = build_upstream_proxy_connect_request(&proxy_url, "[2001:db8::1]", 443);
+        let req = build_upstream_proxy_connect_request(
+            build_upstream_proxy_auth_value(&proxy_url),
+            "[2001:db8::1]",
+            443,
+        );
         let text = String::from_utf8(req).unwrap();
         assert!(text.starts_with("CONNECT [2001:db8::1]:443 HTTP/1.1\r\n"));
         assert!(text.contains("\r\nHost: [2001:db8::1]:443\r\n"));
@@ -10888,6 +11115,7 @@ mod coverage_90_wave {
                 &format!("http://{address}"),
                 "target.test",
                 443,
+                None,
             )
             .await
             .unwrap_err();
@@ -10908,6 +11136,8 @@ mod coverage_90_wave {
             "/relative".parse().unwrap(),
             parts,
             crate::server::empty_body(),
+            false,
+            None,
         )
         .await
         .unwrap_err();
@@ -10926,6 +11156,8 @@ mod coverage_90_wave {
             "http://target.test/path".parse().unwrap(),
             parts,
             crate::server::empty_body(),
+            false,
+            None,
         )
         .await
         .unwrap_err();

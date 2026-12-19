@@ -92,11 +92,13 @@ impl AdminState {
     }
 
     pub fn with_config_manager(mut self, manager: ConfigManager) -> Self {
+        self.policies = std::sync::Arc::new(crate::policy::Center::open(manager.data_dir()));
         self.config_manager = Some(Arc::new(manager));
         self
     }
 
     pub fn with_config_manager_shared(mut self, manager: SharedConfigManager) -> Self {
+        self.policies = std::sync::Arc::new(crate::policy::Center::open(manager.data_dir()));
         self.config_manager = Some(manager);
         self
     }

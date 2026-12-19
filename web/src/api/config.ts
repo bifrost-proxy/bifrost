@@ -75,6 +75,9 @@ export interface TrafficConfig {
   max_body_memory_size: number;
   max_body_buffer_size: number;
   max_body_probe_size: number;
+  process_attribution?: "full" | "policy-only";
+  process_attribution_effective?: "full" | "policy-only";
+  process_attribution_source?: "settings" | "rule" | "startup" | "environment" | "unsupported";
   super_performance_mode: boolean;
   binary_traffic_performance_mode: boolean;
   inject_bifrost_badge: boolean;
@@ -185,6 +188,7 @@ export interface UpdateTrafficConfigRequest {
   max_body_memory_size?: number;
   max_body_buffer_size?: number;
   max_body_probe_size?: number;
+  process_attribution?: "full" | "policy-only";
   super_performance_mode?: boolean;
   binary_traffic_performance_mode?: boolean;
   inject_bifrost_badge?: boolean;

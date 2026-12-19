@@ -67,6 +67,7 @@ impl ConfigChangeEvent {
 }
 
 pub struct ConfigManager {
+    pub attribution: Arc<crate::AttributionSettings>,
     data_dir: PathBuf,
     config: RwLock<UnifiedConfig>,
     rules_storage: RwLock<RulesStorage>,
@@ -113,6 +114,9 @@ impl ConfigManager {
 
         Ok(Self {
             data_dir,
+            attribution: Arc::new(crate::AttributionSettings::new(
+                config.traffic.process_attribution,
+            )),
             config: RwLock::new(config),
             rules_storage: RwLock::new(rules_storage),
             values_storage: RwLock::new(values_storage),
@@ -142,8 +146,12 @@ impl ConfigManager {
         F: FnOnce(&mut UnifiedConfig),
     {
         let mut config = self.config.write().await;
-        f(&mut config);
-        self.save_config(&config)?;
+        let mut next = config.clone();
+        f(&mut next);
+        self.save_config(&next)?;
+        self.attribution
+            .set_default(next.traffic.process_attribution);
+        *config = next;
         Ok(())
     }
 
@@ -339,7 +347,11 @@ impl ConfigManager {
         &self,
         update: TrafficConfigUpdate,
     ) -> Result<TrafficConfig> {
-        let mut config = self.config.write().await;
+        let mut stored = self.config.write().await;
+        let mut config = stored.clone();
+        if let Some(mode) = update.process_attribution {
+            config.traffic.process_attribution = mode;
+        }
 
         if let Some(max_records) = update.max_records {
             if !(MIN_TRAFFIC_MAX_RECORDS..=MAX_TRAFFIC_MAX_RECORDS).contains(&max_records) {
@@ -410,11 +422,13 @@ impl ConfigManager {
         }
 
         self.save_config(&config)?;
+        self.attribution
+            .set_default(config.traffic.process_attribution);
+        *stored = config;
         let _ = self
             .change_notifier
             .send(ConfigChangeEvent::TrafficConfigChanged);
-
-        Ok(config.traffic.clone())
+        Ok(stored.traffic.clone())
     }
 
     pub async fn update_sandbox_config(
@@ -831,6 +845,7 @@ impl ConfigManager {
                 max_body_buffer_size: legacy.traffic.max_body_buffer_size,
                 max_body_probe_size: 64 * 1024,
                 super_performance_mode: legacy.traffic.super_performance_mode,
+                process_attribution: Default::default(),
                 binary_traffic_performance_mode: true,
                 file_retention_days: legacy.traffic.file_retention_days,
                 sse_stream_flush_bytes: legacy.traffic.sse_stream_flush_bytes,
@@ -925,6 +940,9 @@ impl Clone for ConfigManager {
 
         Self {
             data_dir: self.data_dir.clone(),
+            attribution: Arc::new(crate::AttributionSettings::new(
+                config.traffic.process_attribution,
+            )),
             config: RwLock::new(config),
             rules_storage: RwLock::new(rules_storage),
             values_storage: RwLock::new(values_storage),

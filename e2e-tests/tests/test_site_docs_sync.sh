@@ -7,9 +7,9 @@ SITE_DIR="$ROOT_DIR/site"
 TEMP_DOC="$ROOT_DIR/docs/future-docs-sync-probe.md"
 TEMP_TARGET="$SITE_DIR/src/content/docs/reference/future-docs-sync-probe.md"
 TEMP_DIST="$SITE_DIR/dist/reference/future-docs-sync-probe.html"
-TEMP_EN_DOC="$ROOT_DIR/docs-en/future-english-docs-probe.md"
-TEMP_EN_TARGET="$SITE_DIR/src/content/docs/en/reference/future-english-docs-probe.md"
-TEMP_EN_DIST="$SITE_DIR/dist/en/reference/future-english-docs-probe.html"
+TEMP_EN_DOC="$ROOT_DIR/docs-en/future-docs-sync-probe.md"
+TEMP_EN_TARGET="$SITE_DIR/src/content/docs/en/reference/future-docs-sync-probe.md"
+TEMP_EN_DIST="$SITE_DIR/dist/en/reference/future-docs-sync-probe.html"
 EN_INDEX_DIST="$SITE_DIR/dist/en/reference/index.html"
 EN_INSTALL_DIST="$SITE_DIR/dist/en/getting-started/installation.html"
 EN_RULE_DIST="$SITE_DIR/dist/en/reference/rules/routing.html"
@@ -31,8 +31,6 @@ cleanup() {
   fi
   return 0
 }
-
-trap cleanup EXIT
 
 ensure_site_dependencies() {
   if [[ -x "$SITE_DIR/node_modules/.bin/vitepress" ]]; then
@@ -64,6 +62,7 @@ if [[ -e "$TEMP_EN_DOC" ]]; then
   exit 1
 fi
 
+trap cleanup EXIT
 ensure_site_dependencies
 
 pnpm --dir "$SITE_DIR" run docs:sync
@@ -97,12 +96,20 @@ console.log(`Verified ${pages.length} generated docs targets.`);
 NODE
 
 cat >"$TEMP_DOC" <<'EOF'
-# Future Docs Sync Probe
+# 中文文档同步测试
 
-This temporary document verifies that newly added docs are discovered without editing the site generator.
-
-See [the CLI reference](./cli.md).
+此临时文档用于验证新增页面能自动同步。参见[命令行参考](./cli.md)。
 EOF
+
+pnpm --dir "$SITE_DIR" run docs:sync
+if verify_output=$(pnpm --dir "$SITE_DIR" run docs:verify 2>&1); then
+  echo "Docs verification accepted a page without an English translation" >&2
+  exit 1
+fi
+if ! grep -Fq 'missing English counterpart for docs/future-docs-sync-probe.md: docs-en/future-docs-sync-probe.md' <<<"$verify_output"; then
+  echo "$verify_output" >&2
+  exit 1
+fi
 
 cat >"$TEMP_EN_DOC" <<'EOF'
 # Future English Docs Probe
@@ -119,14 +126,23 @@ test -f "$TEMP_TARGET"
 grep -q '此页面由 `docs/future-docs-sync-probe.md` 自动同步生成。' "$TEMP_TARGET"
 grep -q './cli' "$TEMP_TARGET"
 test -f "$TEMP_EN_TARGET"
-grep -q 'This page is automatically synced from `docs-en/future-english-docs-probe.md`.' "$TEMP_EN_TARGET"
+grep -q 'This page is automatically synced from `docs-en/future-docs-sync-probe.md`.' "$TEMP_EN_TARGET"
 grep -q '../cli' "$TEMP_EN_TARGET"
 
 pnpm --dir "$SITE_DIR" run build
 test -f "$TEMP_DIST"
-grep -q 'Future Docs Sync Probe' "$TEMP_DIST"
+grep -q '<h1[^>]*>中文文档同步测试' "$TEMP_DIST"
 test -f "$TEMP_EN_DIST"
-grep -q 'Future English Docs Probe' "$TEMP_EN_DIST"
+grep -q '<h1[^>]*>Future English Docs Probe' "$TEMP_EN_DIST"
+# VitePress embeds both locales' sidebar titles. Check the article text separately.
+zh_body='此临时文档用于验证新增页面能自动同步'
+en_body='This temporary English document verifies'
+grep -Fq "$zh_body" "$TEMP_DIST"
+grep -Fq "$en_body" "$TEMP_EN_DIST"
+if grep -Fq "$en_body" "$TEMP_DIST" || grep -Fq "$zh_body" "$TEMP_EN_DIST"; then
+  echo "Docs probe content appeared in the wrong locale" >&2
+  exit 1
+fi
 test -f "$EN_INDEX_DIST"
 test -f "$EN_INSTALL_DIST"
 test -f "$EN_RULE_DIST"

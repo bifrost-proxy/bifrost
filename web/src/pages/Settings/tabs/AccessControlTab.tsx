@@ -29,6 +29,7 @@ import {
   SafetyOutlined,
   StopOutlined,
 } from "@ant-design/icons";
+import { getProxyCertificates, type ProxyCertificate } from "../../../api/cert";
 import { useWhitelistStore } from "../../../stores/useWhitelistStore";
 import type { AccessMode, UserPassStatus } from "../../../types";
 import { notifyApiBusinessError } from "../../../api/client";
@@ -167,6 +168,93 @@ export const mergeUserPassRuntimeState = (
 
   return changed ? merged : accounts;
 };
+
+function ProxyCertificates() {
+  const { t } = useI18n();
+  const [certs, setCerts] = useState<ProxyCertificate[] | null>(null);
+  const [failed, setFailed] = useState(false);
+  const [refresh, setRefresh] = useState(0);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    getProxyCertificates(controller.signal)
+      .then((data) => {
+        if (!controller.signal.aborted) setCerts(data);
+      })
+      .catch(() => {
+        if (!controller.signal.aborted) setFailed(true);
+      });
+    return () => controller.abort();
+  }, [refresh]);
+
+  return (
+    <Card
+      size="small"
+      title={t("settings.access.proxyCertificates")}
+      data-testid="settings-access-proxy-certificates"
+      extra={
+        <Button
+          type="text"
+          size="small"
+          icon={<ReloadOutlined />}
+          aria-label={t("settings.access.reloadCertificates")}
+          loading={!certs && !failed}
+          onClick={() => {
+            setFailed(false);
+            setCerts(null);
+            setRefresh((v) => v + 1);
+          }}
+        />
+      }
+    >
+      <Space direction="vertical" style={{ width: "100%" }}>
+        <Text type="secondary">{t("settings.access.proxyCertificateHint")}</Text>
+        {failed && <Text type="danger">{t("settings.access.certificateLoadError")}</Text>}
+        {certs?.length === 0 && <Text>{t("settings.access.noProxyCertificates")}</Text>}
+        {certs?.map((cert) => (
+          <div key={cert.protocol} data-testid={`proxy-ca-${cert.protocol}`}>
+            <Space wrap>
+              <Tag color="blue">{cert.protocol === "https" ? "HTTPS" : "Trojan"}</Tag>
+              <Text strong>{cert.server_name}</Text>
+              <Text type="secondary">{cert.address}</Text>
+              <Button
+                size="small"
+                href={`data:application/x-pem-file;charset=utf-8,${encodeURIComponent(cert.ca_pem)}`}
+                download={`bifrost-${cert.protocol}-ca.crt`}
+              >
+                {t("settings.access.downloadProxyCa")}
+              </Button>
+            </Space>
+            <Typography.Paragraph
+              code
+              copyable={{ text: cert.ca_pin }}
+              style={{ margin: "6px 0", overflowWrap: "anywhere" }}
+            >
+              {cert.ca_pin}
+            </Typography.Paragraph>
+            {cert.protocol === "https" && (
+              <Space direction="vertical" size={4} style={{ marginBottom: 8 }}>
+                <Text type="secondary">{t("settings.access.httpsTrustHint")}</Text>
+                <Text code copyable>
+                  bifrost account certificates --protocol https --pin-only
+                </Text>
+              </Space>
+            )}
+            <details>
+              <summary style={{ cursor: "pointer" }}>{t("settings.access.viewProxyCa")}</summary>
+              <Typography.Paragraph
+                copyable={{ text: cert.ca_pem }}
+                style={{ whiteSpace: "pre-wrap", overflowWrap: "anywhere", fontFamily: "monospace" }}
+              >
+                {cert.ca_pem}
+              </Typography.Paragraph>
+            </details>
+          </div>
+        ))}
+      </Space>
+    </Card>
+  );
+}
 
 export default function AccessControlTab() {
   const { t } = useI18n();
@@ -558,6 +646,7 @@ export default function AccessControlTab() {
                   <Text type="secondary" style={{ fontSize: 12 }}>
                     {t("settings.access.userPassHint")}
                   </Text>
+                  <ProxyCertificates />
                   <Space direction="vertical" style={{ width: "100%" }} size="middle">
                     {userPassAccounts.map((account) => (
                       <Card key={account.key} size="small">

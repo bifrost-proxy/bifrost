@@ -4,6 +4,7 @@ const zhCN: Record<keyof typeof en, string> = {
   // Navigation / theme
   navTraffic: "网络",
   navReplay: "重放",
+  navPolicy: "策略中心",
   navRules: "规则",
   navScripts: "脚本",
   navAi: "AI",

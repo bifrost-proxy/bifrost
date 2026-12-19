@@ -691,6 +691,12 @@ pub struct TrafficConfig {
     pub max_body_memory_size: usize,
     pub max_body_buffer_size: usize,
     pub max_body_probe_size: usize,
+    #[serde(default)]
+    pub process_attribution: bifrost_storage::ProcessAttribution,
+    #[serde(default)]
+    pub process_attribution_effective: bifrost_storage::ProcessAttribution,
+    #[serde(default)]
+    pub process_attribution_source: bifrost_storage::AttributionSource,
     pub super_performance_mode: bool,
     pub binary_traffic_performance_mode: bool,
     pub file_retention_days: u64,
@@ -738,6 +744,8 @@ pub struct UpdatePerformanceConfigRequest {
     pub max_body_buffer_size: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_body_probe_size: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub process_attribution: Option<bifrost_storage::ProcessAttribution>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub super_performance_mode: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]

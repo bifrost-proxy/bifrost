@@ -1,0 +1,8 @@
+# Authenticated selection nodes and a SOCKS host rewrite with an unused HTTPS selection.
+disable://autoSelect
+plain node://http://127.0.0.1:HTTP_PORT?env=HTTP
+secure node://https://127.0.0.1:HTTPS_PORT?env=HTTPS
+http.test select://plain
+https.test select://secure
+rewrite.test host://127.0.0.1:ORIGIN
+https://rewrite.test select://missing

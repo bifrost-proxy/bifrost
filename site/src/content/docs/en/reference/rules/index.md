@@ -11,7 +11,9 @@ editLink: false
 
 This directory describes rule protocols by category. Start with [Rule syntax](../rule-engine), [Matching patterns](../patterns), and [Operation reference](../operations), then use the category pages below.
 
-- [Routing rules](./routing)
+- [Standalone switches and process identification](./routing)
+- [Proxy protocols, accounts and certificates](./proxy-setup)
+- [Routing rules](./routing), including `proxy`, `proxy-https`, `pac` and [Shadowsocks and Trojan over TCP and UDP](./routing#native-shadowsocks-and-trojan)
 - [Request modification rules](./request-modification)
 - [Response modification rules](./response-modification)
 - [URL manipulation rules](./url-manipulation)

@@ -1,4 +1,4 @@
-import { useEffect, useState, useCallback, useMemo, useRef, type CSSProperties } from "react";
+import { Activity, useEffect, useState, useCallback, useMemo, useRef, type CSSProperties } from "react";
 import { useSearchParams } from "react-router-dom";
 import { useShallow } from "zustand/react/shallow";
 import {
@@ -769,6 +769,17 @@ export default function Settings() {
     );
   };
 
+  const handleProcessAttributionChange = (enabled: boolean) => {
+    const mode = enabled ? "full" : "policy-only";
+    updatePerfDraft({ process_attribution: mode });
+    schedulePerformanceUpdate(
+      "process_attribution",
+      { process_attribution: mode },
+      t("settings.perf.processSaved"),
+      t("settings.perf.processFailed"),
+    );
+  };
+
   const handleSuperPerformanceModeChange = (enabled: boolean) => {
     updatePerfDraft({ super_performance_mode: enabled });
     schedulePerformanceUpdate(
@@ -1431,6 +1442,7 @@ HTTPS Proxy: 127.0.0.1:${overview?.server.port || 9900}`;
             activeTab === "performance" &&
             highlightFromUrl === "super-performance-mode"
           }
+          handleProcessAttributionChange={handleProcessAttributionChange}
           handleSuperPerformanceModeChange={handleSuperPerformanceModeChange}
           handleMaxRecordsChange={handleMaxRecordsChange}
           handleMaxDbSizeChange={handleMaxDbSizeChange}
@@ -1531,7 +1543,19 @@ HTTPS Proxy: 127.0.0.1:${overview?.server.port || 9900}`;
         style={{ flex: 1, minHeight: 0 }}
         activeKey={activeTab}
         onChange={handleTabChange}
-        items={tabItems}
+        // Keep both forms' drafts, but pause hidden grid breakpoint listeners.
+        items={tabItems.map((item) =>
+          item.key === "proxy" || item.key === "performance"
+            ? {
+                ...item,
+                children: (
+                  <Activity mode={activeTab === item.key ? "visible" : "hidden"}>
+                    {item.children}
+                  </Activity>
+                ),
+              }
+            : item,
+        )}
       />
     </div>
   );

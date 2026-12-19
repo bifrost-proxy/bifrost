@@ -16,6 +16,7 @@
 
 | 文件 | 功能模块 | 测试用例数 | 说明 |
 |------|---------|-----------|------|
+| [policy-center.md](./policy-center.md) | 策略中心 | 2 | WebUI 发布回滚、CLI 订阅与加密入口身份隔离 |
 | [remove-chatgpt-web-runner.md](./remove-chatgpt-web-runner.md) | ChatGPT Web Runner 退役 | 3 | 旧配置与 API/CLI 拒绝、数据保留、显式迁移、UI 入口消失及其他 Runner 回归。 |
 | [im-gateway-external-cli-chat-gateway.md](./im-gateway-external-cli-chat-gateway.md) | Agent Custom Runner / Chat Gateway | 75 | 支持的 Runner、配置与会话回归；已移除退役浏览器 Runner 的场景。 |
 | [qwen3-asr-local-server.md](./qwen3-asr-local-server.md) | Qwen3-ASR 本地 API Server + WebUI | 28 | 支持的 Runner、配置与会话回归；已移除退役浏览器 Runner 的场景。 |
@@ -186,8 +187,13 @@
 
 | 文件 | 功能模块 | 测试用例数 | 说明 |
 |------|---------|-----------|------|
+| [selected-upstream-recovery.md](selected-upstream-recovery.md) | 自动出口与连接生命周期 | 4 | TLS 故障、规则生效、HTTP 结束与按需进程 |
+| [route-continuity.md](route-continuity.md) | 分流连续性与离线重启 | 4 | CONNECT、WebSocket、订阅快照、UDP 故障切换 |
 | [proxy-http-https.md](./proxy-http-https.md) | HTTP/HTTPS 代理 | 29 | HTTP 转发、HTTPS CONNECT、TLS 拦截、各类规则协议、模式匹配、host 路径前缀回归、host 精确路径不补尾斜杠回归、旧版 `^https://` path wildcard 兼容回归、正则精确资源映射及正则 origin-only 保留 path/query 回归 |
 | [proxy-performance-stress-test.md](./proxy-performance-stress-test.md) | 代理性能压力测试方案 | 15 | 压测方案覆盖代理转发、流量录制、转发策略和 macOS 应用识别四类性能目标，验证测试方法、采集器职责、评估阈值、分析路径、持续提升闭环、功能不变门禁、启动保护、既有代理隔离、binary fast path monitor 残留回归、10 万条流量存储读写、列表、批量详情、URL 搜索、response body 搜索压测、response body 搜索 ASCII fast path 与 BodyStore 文件读取优化，以及现有 loadtest 脚本语法和后续 `scripts/perf/` 报告结构 |
+| [listener-routing.md](./listener-routing.md) | 监听端口与选择节点 | 6 | 环境配置、主机改写与选择组、HTTPS 流量归属、临时端口进程识别、发布后的首次请求 |
+| [https-upstream-proxy.md](./https-upstream-proxy.md) | HTTPS 上游和管理入口 | 7 | 上游认证、证书指纹、WebUI 根证书下载、CLI 导出及重启验证 |
+| [encrypted-proxy-interop.md](./encrypted-proxy-interop.md) | Shadowsocks and Trojan | 13 | Multi-process TCP and UDP routing, account certificates, Bifrost pairs and sing-box interoperability, absolute HTTPS, UDP recording, multi-user authentication, large transfers and reconnects |
 | [proxy-client-nodelay.md](./proxy-client-nodelay.md) | TCP_NODELAY on accepted sockets | 1 | Check the socket option and compare small replies over HTTP, SSE, CONNECT and both SOCKS5 listeners. |
 | [upstream-connection-stability.md](./upstream-connection-stability.md) | 上游连接稳定性治理 | 4 | 渐进式 idle-aware client cache 淘汰、跨 partition 全局响应头背压、TCP 建连并发阀门、EADDRNOTAVAIL/ENOBUFS/FD 压力有界退避与 single-probe 恢复，以及真实 HTTP/CONNECT 突发和普通拒绝连接后的健康恢复 |
 | [status-code-direct-response.md](./status-code-direct-response.md) | statusCode 直接响应 | 3 | `statusCode://code` 命中后直接返回且不请求 upstream，`replaceStatus://code` 保持请求 upstream 后替换状态码语义，`statusCode` 不短路同条规则中的请求/响应改写流水线 |
@@ -212,6 +218,7 @@
 | 文件 | 功能模块 | 测试用例数 | 说明 |
 |------|---------|-----------|------|
 | [cgn-address-support.md](./cgn-address-support.md) | CGN 地址段支持与同子网局域网判定 | 9 | RFC 6598 CGN 100.64.0.0/10 地址段识别、同子网判定、allow_lan 联动、IP 列表展示、边界值验证 |
+| [network-policy.md](./network-policy.md) | 动态分流与解析 | 6 | 规则声明、策略保留、三实例路由、解析、节点恢复和 UDP 负例 |
 | [network-refresh.md](./network-refresh.md) | 网络变化自动刷新子网信息 | 8 | VPN 连接/断开后子网自动刷新、WiFi 切换 IP 更新、访问控制策略实时同步、WebUI 实时推送 |
 | [network-account-filter.md](./network-account-filter.md) | Network 账号名称记录与筛选 | 4 | 代理认证账号名写入 traffic record、Network 列表/详情/API 过滤、左侧账号筛选数据源、账号管理卡片紧凑布局 |
 
@@ -227,7 +234,8 @@
 |------|---------|-----------|------|
 | [app-icon-memory-optimization.md](./app-icon-memory-optimization.md) | App Icon 内存优化 | 3 | macOS 多真实系统 App 图标请求后主进程 RSS 增量防护、非 App bundle 路径不触发 AppKit fallback、图标内存缓存按字节驱逐 |
 | [memory-sqlite-cache-optimization.md](./memory-sqlite-cache-optimization.md) | SQLite Cache Size 与内存优化 | 6 | SQLite cache_size 降低、读连接池缩减、metadata_cache LRU 化后的功能回归与内存验证 |
-| [process-resolution-performance.md](./process-resolution-performance.md) | 进程识别与原生证书缓存性能 | 11 | 复用真实 Admin 路由决策跳过进程识别、外部 Admin-like path 防误伤、专用诊断计数、共享 HTTP Client、HTTP/SOCKS/tunnel 连接级解析、跨连接 snapshot generation、16,384 硬容量与 18k 高基数真实连接压力 |
+| [process-attribution.md](./process-attribution.md) | 客户端进程识别 | 6 | 独立全局开关、跨文件顺序、CLI 与 Edge 设置持久化、同连接归因和 TLS 策略 |
+| [process-resolution-performance.md](./process-resolution-performance.md) | 进程识别与原生证书缓存性能 | 12 | macOS 连续新连接与按策略查询、 复用真实 Admin 路由决策跳过进程识别、外部 Admin-like path 防误伤、专用诊断计数、共享 HTTP Client、HTTP/SOCKS/tunnel 连接级解析、跨连接 snapshot generation、16,384 硬容量与 18k 高基数真实连接压力 |
 | [super-performance-mode.md](./super-performance-mode.md) | Super Performance Mode | 5 | CLI/API/WebUI 开关、规则仍执行、traffic/body/ws/frame 禁写、Network 工作区整面状态层与明暗主题、跳转 Settings 高亮关闭开关、normal vs super 压测零记录门禁 |
 
 ### CI/DevOps 测试

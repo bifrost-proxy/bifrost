@@ -90,7 +90,8 @@ See [`design/asr-daily-agent-pipeline.md`](design/asr-daily-agent-pipeline.md) f
 ![metrics.png](assets/metrics.png)
 
 - High-performance proxy core based on Tokio and Hyper.
-- Multi-protocol support: HTTP/1.1, HTTP/2, HTTP/3, HTTPS, SOCKS5, WebSocket, SSE, and gRPC.
+- Multi-protocol support: HTTP/1.1, HTTP/2, HTTP/3, HTTPS, SOCKS5, Shadowsocks (TCP/UDP), Trojan (TCP/UDP), WebSocket, SSE, and gRPC.
+- [Routing and recovery](docs-en/rules/routing.md) supports offline restarts with cached sets, exit continuity on reload and WebSocket routing.
 - TLS interception with CA generation, dynamic certificates, rule-level intercept or passthrough, and explicit unsafe upstream certificate allowance per rule.
 - Rules engine for routing, request/response rewriting, injection, delay, throttling, mock responses, and scripts.
 - Built-in Web UI for rule editing, traffic inspection, script management, and request replay.
@@ -158,6 +159,7 @@ Traffic list/search defaults to newest request time first (`timestamp DESC, sequ
 - CLI command reference: [`docs-en/cli.md`](docs-en/cli.md)
 - Desktop installation and build: [`docs-en/desktop.md`](docs-en/desktop.md)
 - Rule syntax: [`docs-en/rule.md`](docs-en/rule.md)
+- [Upstream routing and recovery](docs-en/rules/routing.md) explains automatic failover and how to check whether saved rules are active.
 - Operation reference: [`docs-en/operation.md`](docs-en/operation.md)
 - Matching patterns: [`docs-en/pattern.md`](docs-en/pattern.md)
 - Rules protocol reference: [`docs-en/rules/README.md`](docs-en/rules/README.md)

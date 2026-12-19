@@ -9,6 +9,7 @@ This directory contains the English documentation set for Bifrost. It mirrors th
 - [Project overview](./overview.md)
 - [Installation and startup](./getting-started.md)
 - [Connect a mobile device to Bifrost](./mobile-proxy.md)
+- [Proxy protocols, accounts and certificates](./rules/proxy-setup.md)
 - [CLI quick start](./cli-quick-start.md)
 - [CLI command reference](./cli.md)
 - [Client remote administration guide](./client-admin.md)

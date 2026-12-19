@@ -112,7 +112,12 @@ function findProtocolAtPosition(
   let match;
   while ((match = PROTOCOL_PATTERN.exec(lineContent)) !== null) {
     const startCol = match.index + 1;
-    const endCol = match.index + match[0].length + 1;
+    const startOfValue = match.index + match[0].length;
+    const value =
+      /^(enable|disable)$/i.test(match[1]) && !lineContent.slice(0, match.index).trim()
+        ? (lineContent.slice(startOfValue).match(/^[^\s#]*/)?.[0] ?? '')
+        : '';
+    const endCol = startOfValue + value.length + 1;
 
     if (column >= startCol && column <= endCol) {
       return {

@@ -5,6 +5,8 @@ editLink: false
 ---
 
 > 此页面由 `docs/rules/README.md` 自动同步生成。
+> **中文** | [English](../../en/reference/rules/)
+
 # Bifrost 规则协议手册
 
 本目录用于按“协议”拆分说明规则的具体能力（如路由、请求/响应修改、脚本、WebSocket 等）。
@@ -19,6 +21,8 @@ editLink: false
 
 ## 文档导航
 
+- [无匹配器开关与进程识别](./routing)
+- [代理协议、账号与证书配置](./proxy-setup)
 - 匹配模式详解：[patterns.md](./patterns)
 - 规则优先级与执行顺序：[rule-priority.md](./rule-priority)
 - 路由与转发规则：[routing.md](./routing)
@@ -43,7 +47,8 @@ editLink: false
 - `ws` / `wss`
 - `http3` / `h3`
 - `upstreamUnsafeSsl`
-- `proxy` / `pac`
+- `proxy` / `proxy-https` / `pac`
+- [`shadowsocks` / `trojan`（TCP 和 UDP）](./routing#原生-shadowsocks-和-trojan)
 - `redirect`
 - `file` / `tpl` / `rawfile`
 - `tunnel`

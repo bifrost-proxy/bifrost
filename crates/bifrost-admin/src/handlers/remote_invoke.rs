@@ -26,6 +26,9 @@ pub async fn handle_remote_invoke(
     ) && !crate::worker_runtime::remote_invoke::is_remote_invoke_worker_process(
     );
     if isolated_main && crate::worker_runtime::remote_invoke::runtime_configured() {
+        if req.method() != Method::GET {
+            crate::worker_runtime::remote_invoke::request_standby().await;
+        }
         if crate::worker_runtime::remote_invoke::admin_proxy_ready().await {
             return crate::worker_runtime::remote_invoke::proxy_admin_request(req, path).await;
         }

@@ -823,3 +823,52 @@ mod linux_observed_socket_owners {
         assert!(!owners.unique.contains_key(&peer));
     }
 }
+
+#[cfg(target_os = "macos")]
+#[test]
+fn recent_owners_are_bounded_verified_and_never_reused_by_peer_alone() {
+    use std::net::{TcpListener, TcpStream};
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let proxy = listener.local_addr().unwrap();
+    let client = TcpStream::connect(proxy).unwrap();
+    let (_server, peer) = listener.accept().unwrap();
+    assert_eq!(peer, client.local_addr().unwrap());
+    let exact = ConnKey::from_connection(&peer, &proxy);
+    let owners = macos::RecentOwners::default();
+    let pid = std::process::id();
+    assert_eq!(owners.find(&exact), None);
+    owners.remember(pid);
+    owners.remember(pid);
+    assert_eq!(owners.find(&exact), Some(pid));
+    assert_eq!(owners.find(&ConnKey::from_peer_addr(&peer)), None);
+    let wrong_proxy = SocketAddr::new(proxy.ip(), 0);
+    assert_eq!(
+        owners.find(&ConnKey::from_connection(&peer, &wrong_proxy)),
+        None
+    );
+    for other in 1..=4 {
+        owners.remember(pid + other);
+    }
+    assert_eq!(owners.find(&exact), None);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn consecutive_local_connections_resolve_without_refreshing_the_global_snapshot() {
+    use std::net::{TcpListener, TcpStream};
+    let resolver = ProcessResolver::new();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let proxy = listener.local_addr().unwrap();
+    for _ in 0..3 {
+        let client = TcpStream::connect(proxy).unwrap();
+        let (_server, peer) = listener.accept().unwrap();
+        let proc = resolver
+            .resolve_for_connection_with_retry(&peer, &proxy, 0, 0)
+            .unwrap();
+        assert_eq!(proc.pid, std::process::id());
+        drop(client);
+    }
+    let counters = resolver.diagnostics().snapshot();
+    assert_eq!(counters.resolved_total, 3);
+    assert_eq!(counters.snapshot_refreshes_total, 1);
+}

@@ -1,0 +1,77 @@
+> **English** | [中文](../../docs/rules/policy-center.md)
+
+# Policy Center
+
+Open Policies in WebUI or use the CLI. Both use the admin API at `/_bifrost/api/policy`. Edits stay in a draft until publication. New connections pick up the published revision. Store only credential references here. Keep secrets and subscription tokens out of the document.
+
+## Register an existing gateway
+
+Configure named Trojan or Shadowsocks 2022 users using the [proxy setup guide](proxy-setup.md). Set `BIFROST_PROXY_SG_ENDPOINT`, `BIFROST_PROXY_SG_PASSWORD` and `BIFROST_PROXY_SG_PIN` on the gateway. Replace the example host with the configured endpoint and avoid forwarding loops. Listener and authentication changes require a restart.
+
+Save this example as policy.json or paste it into the JSON editor. It binds three distinct accounts to one device.
+
+```json
+{
+  "nodes": [{"id":"sg","endpoint":"trojan://sg.example.org:8443","credential":"SG"}],
+  "sets": [
+    {"id":"media","entries":["video.example.org"],"srs":"https://raw.githubusercontent.com/SagerNet/sing-geosite/rule-set/geosite-tiktok.srs"},
+    {"id":"cn","srs":"https://raw.githubusercontent.com/SagerNet/sing-geosite/rule-set/geosite-cn.srs"},
+    {"id":"cn-ip","srs":"https://raw.githubusercontent.com/SagerNet/sing-geoip/rule-set/geoip-cn.srs"}
+  ],
+  "groups": [
+    {"id":"video","mode":"select","options":["auto","direct","sg"],"default":"sg"},
+    {"id":"domestic","mode":"fixed","options":["local"],"default":"local"}
+  ],
+  "routes": [
+    {"set":"media","group":"video","transport":"fakeip-tcp"},
+    {"set":"cn","group":"domestic"},
+    {"set":"cn-ip","group":"domestic"}
+  ],
+  "bindings": [
+    {"protocol":"trojan","user":"phone-auto","device":"phone","target":"auto"},
+    {"protocol":"trojan","user":"phone-gateway","device":"phone","target":"direct"},
+    {"protocol":"trojan","user":"phone-sg","device":"phone","target":"sg"}
+  ]
+}
+```
+
+- Bind each protocol and username pair once. Unnamed and unbound accounts follow existing rules. Use `deny` to block new flows. Removing a binding restores previous routing. To revoke credentials, remove the account from authentication settings and restart the gateway. Publishing keeps existing TCP sessions open.
+- `local` connects directly from the client. `direct` exits at the gateway. A node ID pins an upstream. Fixed bindings take priority. With `auto`, the gateway uses the first matching group's default. No match, `auto` or `local` falls through to existing listener rules. An unavailable pinned upstream fails closed.
+- Both sides match `entries` against domains and subdomains, IPs and CIDRs. The client refreshes GitHub Raw HTTPS `srs` files hourly via auto. For dynamic server-side text rules, use [native subscriptions](routing.md).
+- Choose `fixed` for the default alone, `select` for manual switching on supported clients or `urltest` for five-minute checks. Transport accepts `standard`, `fakeip`, `tcp` or `fakeip-tcp`. TCP mode rejects UDP 443 for matching destinations. Applications decide whether to retry over TCP. FakeIP requires DNS interception and may miss applications with their own DNS.
+
+## Revisions and diagnostics
+
+```bash
+bifrost policy show
+bifrost policy validate policy.json
+bifrost policy diff policy.json
+bifrost policy publish policy.json --revision 0
+bifrost policy explain --user phone-auto --host video.example.org
+bifrost policy stats
+bifrost policy history
+bifrost policy rollback 0 --revision 1
+```
+
+Save the document field from `show` to edit it. The gateway retains ten snapshots. Publish and rollback require the current revision. On HTTP 409, reload and merge edits. Rollback creates a new revision. Use `bifrost policy put nodes node.json --revision 2` to register one object. Collections include nodes, sets, groups, routes and bindings. Routes use the set name, bindings use protocol and user, and all other collections use ID. Publish a complete document to remove or reorder entries.
+
+`explain` predicts a policy choice before existing rules. `stats` counts decisions, including repeated evaluations and UDP packets, and shows the latest choice per account. Counters reset on publication or restart. They do not measure bytes or successful requests. TLS inspection stays unnecessary.
+
+## Private sing-box subscriptions
+
+Feeds are off by default. Set `BIFROST_POLICY_LISTEN=127.0.0.1:18081` and point `BIFROST_POLICY_FEEDS` to a private JSON file readable only by the service account. Create one entry per device. This template shows the auto account. Add phone-gateway and phone-sg with distinct passwords for the policy above. Keep upstream credentials on the gateway.
+
+```json
+[{
+ "device":"phone",
+ "token":"<random-hex-token>",
+ "base":{"inbounds":[{"type":"tun","address":["172.19.0.1/30"],"auto_route":true}]},
+ "accounts":{
+   "phone-auto":{"type":"trojan","server":"hk.example.org","server_port":8444,"password":"REPLACE","tls":{"enabled":true,"server_name":"hk.example.org","certificate":["REPLACE_WITH_PUBLIC_CA_PEM"]}}
+ }
+}]
+```
+
+Generate a hex token from 32 random bytes. Expose only `GET /profiles/<token>` through an HTTPS reverse proxy with access logging disabled for that path. Keep the admin API, templates and plain HTTP private. Treat links as credentials. Rotating a link invalidates the previous URL. Rotate downloaded credentials separately.
+
+Each authorized Trojan account needs both a device binding and a template entry. Include auto and one identity per required exit. Invalid tokens, missing accounts or invalid profile structure return 404. The compiler replaces outbounds, http_clients and route.final and prepends rules to the base profile. Check all label references and run `sing-box check -c profile.json` with sing-box 1.14 or later before distribution. Clients fetch full profiles on their own refresh schedules.

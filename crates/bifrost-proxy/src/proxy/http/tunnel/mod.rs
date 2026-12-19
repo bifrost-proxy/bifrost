@@ -41,7 +41,7 @@ mod io;
 
 pub use self::bidirectional::{tunnel_bidirectional_with_cancel, TunnelStats};
 pub use self::cert::SingleCertResolver;
-use self::host_rule::parse_host_rule;
+pub(crate) use self::host_rule::parse_host_rule;
 use self::io::{BufferedIo, CombinedAsyncRw};
 
 use super::body_metadata::{
@@ -244,19 +244,14 @@ fn apply_tunnel_client_process_backfill(
     req_id: String,
     process: ClientProcess,
 ) {
-    let process = connection_process_state.store(Arc::new(process));
+    let process =
+        crate::server::backfill_client_process(state, connection_process_state, &req_id, process);
     info!(
         req_id,
         client_app = %process.name,
         client_pid = process.pid,
         client_path = ?process.path,
         "Applying tunnel client process backfill to traffic record"
-    );
-    state.update_client_process(
-        &req_id,
-        process.name.clone(),
-        process.pid,
-        process.path.clone(),
     );
     state
         .connection_registry
@@ -285,7 +280,7 @@ fn maybe_backfill_tunnel_client_process(
             req_id,
             peer_addr = %peer_addr,
             local_addr = %local_addr,
-            "Skipping tunnel client process backfill after synchronous resolution miss"
+            "Skipping tunnel client process backfill by attribution policy"
         );
         return;
     }
@@ -688,11 +683,36 @@ fn merge_connect_resolved_rules(
     mut base: ResolvedRules,
     tunnel_specific: ResolvedRules,
 ) -> ResolvedRules {
+    base.subscription_unavailable |= tunnel_specific.subscription_unavailable;
     if tunnel_specific.host.is_some() && !base.ignored.host {
         base.host = tunnel_specific.host;
         base.host_protocol = tunnel_specific.host_protocol;
     }
 
+    // A tunnel:// action is more specific than the fallback HTTPS view.
+    // Do not let its generic wildcard replace an explicit HTTPS-only route.
+    let explicit = |op| {
+        tunnel_specific
+            .rules
+            .iter()
+            .any(|r| r.protocol == op && r.pattern.starts_with("tunnel://"))
+    };
+    // An unavailable selection has no proxy URL. Keep its failure attached to
+    // that candidate so only the winning route can reject this CONNECT.
+    if (tunnel_specific.proxy.is_some() || tunnel_specific.route_unavailable)
+        && ((base.proxy.is_none() && !base.route_unavailable)
+            || explicit(Protocol::Proxy)
+            || explicit(Protocol::Select))
+    {
+        base.proxy = tunnel_specific.proxy;
+        base.upstream_feedback = tunnel_specific.upstream_feedback;
+        base.route_unavailable = tunnel_specific.route_unavailable;
+    }
+    if !tunnel_specific.dns_servers.is_empty()
+        && (base.dns_servers.is_empty() || explicit(Protocol::Dns))
+    {
+        base.dns_servers = tunnel_specific.dns_servers;
+    }
     if tunnel_specific.tls_intercept.is_some() {
         base.tls_intercept = tunnel_specific.tls_intercept;
     }
@@ -837,17 +857,11 @@ pub(crate) async fn handle_connect_with_process_state(
     let authority = tls_authority(&host, port, true);
     let url = format!("https://{authority}");
     let tunnel_url = format!("tunnel://{authority}");
-    let mut resolved_rules = rules.resolve(&url, "CONNECT");
-    let tunnel_rules = rules.resolve(&tunnel_url, "CONNECT");
-    if tunnel_rules.host.is_some()
-        || tunnel_rules.tls_intercept.is_some()
-        || tunnel_rules.tls_options.is_some()
-        || tunnel_rules.upstream_unsafe_ssl
-        || tunnel_rules.sni_callback.is_some()
-        || !tunnel_rules.rules.is_empty()
-    {
-        resolved_rules = merge_connect_resolved_rules(resolved_rules, tunnel_rules);
-    }
+    let resolved_rules = merge_connect_resolved_rules(
+        rules.resolve(&url, "CONNECT"),
+        rules.resolve(&tunnel_url, "CONNECT"),
+    );
+    resolved_rules.check_route()?;
 
     if let Some(ref tls_options) = resolved_rules.tls_options {
         info!(
@@ -905,11 +919,20 @@ pub(crate) async fn handle_connect_with_process_state(
         &tls_config,
         &resolved_rules,
     );
-    let force_trust_probe_passthrough = bifrost_admin::is_active_trust_probe_target(&host, port);
-    if force_trust_probe_passthrough {
+    let force_passthrough = bifrost_admin::is_active_trust_probe_target(&host, port)
+        || req
+            .extensions()
+            .get::<crate::server::SecureProxy>()
+            .is_some()
+        || (should_use_connect_upstream_proxy(&resolved_rules)
+            && resolved_rules
+                .proxy
+                .as_deref()
+                .is_some_and(crate::proxy::http::proxy_transport::passthrough));
+    if force_passthrough {
         intercept = false;
         debug!(
-            "[{}] TLS interception skipped for active trust probe target {}:{}",
+            "[{}] TLS passthrough required for {}:{}",
             ctx.id_str(),
             host,
             port
@@ -944,11 +967,11 @@ pub(crate) async fn handle_connect_with_process_state(
             .is_some_and(|state| state.breakpoint_manager.is_enabled()),
         ca_available = tls_config.ca_cert.is_some(),
         explicit_tls_passthrough = matches!(resolved_rules.tls_intercept, Some(false)),
-        force_trust_probe_passthrough,
+        force_passthrough,
         "CONNECT scoped TLS interception decision"
     );
     if !intercept
-        && !force_trust_probe_passthrough
+        && !force_passthrough
         && is_local_client
         && host.eq_ignore_ascii_case(ADMIN_VIRTUAL_HOST)
         && tls_config.ca_cert.is_some()
@@ -962,7 +985,7 @@ pub(crate) async fn handle_connect_with_process_state(
     }
 
     if !intercept
-        && !force_trust_probe_passthrough
+        && !force_passthrough
         && tls_config.ca_cert.is_some()
         && !matches!(resolved_rules.tls_intercept, Some(false))
         && bp
@@ -971,7 +994,7 @@ pub(crate) async fn handle_connect_with_process_state(
     }
 
     if !intercept
-        && !force_trust_probe_passthrough
+        && !force_passthrough
         && tls_config.ca_cert.is_some()
         && !matches!(resolved_rules.tls_intercept, Some(false))
         && (requires_tls_interception_for_connect_rules(&resolved_rules)
@@ -1097,11 +1120,7 @@ pub(crate) async fn handle_connect_with_process_state(
             None => (host_rule.trim_end_matches('/').to_string(), None),
         };
 
-        let p = parsed_port.unwrap_or(match resolved_rules.host_protocol {
-            Some(Protocol::Http) | Some(Protocol::Ws) => 80,
-            Some(Protocol::Https) | Some(Protocol::Wss) | Some(Protocol::Tunnel) => 443,
-            _ => port,
-        });
+        let p = parsed_port.unwrap_or_else(|| resolved_rules.rewrite_port(port));
         debug!(
             "[{}] CONNECT tunnel target redirected: {}:{} -> {}:{} (protocol={:?})",
             ctx.id_str(),
@@ -1122,56 +1141,33 @@ pub(crate) async fn handle_connect_with_process_state(
         None
     };
 
-    let connect_host = if upstream_proxy_rule.is_some() {
-        target_host.clone()
-    } else if !resolved_rules.dns_servers.is_empty() {
-        if let Some(ref resolver) = dns_resolver {
-            if verbose_logging {
-                info!(
-                    "[{}] [DNS] resolving {} with custom servers: {:?}",
-                    ctx.id_str(),
-                    target_host,
-                    resolved_rules.dns_servers
-                );
-            }
-            match resolver
-                .resolve(&target_host, &resolved_rules.dns_servers)
-                .await
-            {
-                Ok(Some(ip)) => {
-                    if verbose_logging {
-                        info!(
-                            "[{}] [DNS] resolved {} -> {}",
-                            ctx.id_str(),
-                            target_host,
-                            ip
-                        );
-                    }
-                    ip.to_string()
-                }
-                Ok(None) | Err(_) => target_host.clone(),
-            }
-        } else {
-            target_host.clone()
-        }
-    } else {
-        target_host.clone()
-    };
-
     let target_stream = if let Some(ref proxy_rule) = upstream_proxy_rule {
-        connect_via_upstream_http_proxy_tunnel(proxy_rule, &target_host, target_port).await?
+        connect_via_upstream_http_proxy_tunnel(
+            proxy_rule,
+            &target_host,
+            target_port,
+            resolved_rules.upstream_feedback.as_deref(),
+        )
+        .await?
     } else {
-        connect_tcp(format!("{}:{}", connect_host, target_port))
+        tokio_util::either::Either::Left(
+            crate::dns::connect_direct(
+                &target_host,
+                target_port,
+                dns_resolver.as_deref(),
+                &resolved_rules.dns_servers,
+            )
             .await
             .map_err(|e| {
                 BifrostError::Network(format!(
                     "Failed to connect to {}:{}: {}",
-                    connect_host, target_port, e
+                    target_host, target_port, e
                 ))
-            })?
+            })?,
+        )
     };
 
-    if let Err(e) = target_stream.set_nodelay(true) {
+    if let Err(e) = super::proxy_transport::socket(&target_stream).set_nodelay(true) {
         warn!(
             "[{}] Failed to set TCP_NODELAY on tunnel connection: {}",
             ctx.id_str(),
@@ -1187,7 +1183,7 @@ pub(crate) async fn handle_connect_with_process_state(
             target_port,
             upstream_proxy_rule
                 .as_ref()
-                .map(|proxy| format!(" via upstream proxy {proxy}"))
+                .map(|_| " via upstream proxy")
                 .unwrap_or_default()
         );
     }
@@ -1255,7 +1251,7 @@ pub(crate) async fn handle_connect_with_process_state(
             client_app.is_some() && client_pid.is_some(),
             peer_addr,
             local_addr,
-            requires_client_app,
+            requires_client_app || rules.network_features().policy_only(),
         );
 
         state.connection_monitor.register_tunnel_connection(&req_id);
@@ -2180,6 +2176,9 @@ async fn handle_intercepted_request_with_protocol(
         &incoming_headers,
         &incoming_cookies,
     );
+    if resolved_rules.check_route().is_err() {
+        return Ok(Response::builder().status(502).body(empty_body()).unwrap());
+    }
     let upstream_unsafe_ssl = unsafe_ssl || resolved_rules.upstream_unsafe_ssl;
 
     let has_rules = !resolved_rules.rules.is_empty()
@@ -5644,7 +5643,8 @@ async fn handle_intercepted_websocket(
         info!("[{}] WebSocket upgrade request detected: {}", req_id, path);
     }
 
-    let original_uri = format!("wss://{}{}", original_host, path);
+    let original_uri = tls_request_url("wss", original_host, original_port, path);
+    let http_url = tls_request_url("https", original_host, original_port, path);
     let incoming_headers: std::collections::HashMap<String, String> = req
         .headers()
         .iter()
@@ -5659,14 +5659,15 @@ async fn handle_intercepted_websocket(
     let incoming_cookies: std::collections::HashMap<String, String> =
         collect_all_cookies_from_headers(req.headers());
 
-    let mut resolved_rules = rules.resolve_with_context(
+    let mut resolved_rules = super::handler::websocket_route(
+        rules.as_ref(),
         &original_uri,
-        &method_str,
+        &http_url,
         &incoming_headers,
         &incoming_cookies,
     );
     let candidate_urls = vec![
-        format!("https://{}{}", original_host, path),
+        http_url,
         original_host.to_string(),
         format!("{}:{}", original_host, original_port),
     ];
@@ -5703,11 +5704,7 @@ async fn handle_intercepted_websocket(
             Some((h, p, path_and_query)) => (h, p, path_and_query),
             None => (host_rule.trim_end_matches('/').to_string(), None, None),
         };
-        let p = parsed_port.unwrap_or(match resolved_rules.host_protocol {
-            Some(Protocol::Http) | Some(Protocol::Ws) => 80,
-            Some(Protocol::Https) | Some(Protocol::Wss) => 443,
-            _ => original_port,
-        });
+        let p = parsed_port.unwrap_or_else(|| resolved_rules.rewrite_port(original_port));
         let use_http_flag = match resolved_rules.host_protocol {
             Some(Protocol::Http) | Some(Protocol::Ws) => true,
             Some(Protocol::Host) | Some(Protocol::XHost) => p != 443 && p != 8443,
@@ -5756,7 +5753,15 @@ async fn handle_intercepted_websocket(
     apply_websocket_request_header_rules(req.headers_mut(), &resolved_rules);
 
     let connect_start = Instant::now();
-    let target_stream = match connect_tcp(format!("{}:{}", target_host, target_port)).await {
+    let dns = (!resolved_rules.dns_servers.is_empty()).then(|| DnsResolver::new(verbose_logging));
+    let target_stream = match super::handler::connect_websocket_target(
+        &resolved_rules,
+        &target_host,
+        target_port,
+        dns.as_ref(),
+    )
+    .await
+    {
         Ok(s) => s,
         Err(e) => {
             error!(
@@ -8670,6 +8675,49 @@ mod coverage_boost {
         assert_eq!(merged.tls_options.as_deref(), Some("opt"));
         assert!(merged.upstream_unsafe_ssl);
         assert_eq!(merged.rules.len(), 2);
+    }
+
+    #[test]
+    fn connect_merges_dns_and_selected_proxy_without_losing_https_priority() {
+        let mut specific = ResolvedRules {
+            proxy: Some("selected".into()),
+            dns_servers: vec!["::1".into()],
+            ..Default::default()
+        };
+        let base = ResolvedRules {
+            proxy: Some("original".into()),
+            dns_servers: vec!["127.0.0.1".into()],
+            ..Default::default()
+        };
+        let first = merge_connect_resolved_rules(base.clone(), specific.clone());
+        assert_eq!(first.proxy, base.proxy);
+        assert_eq!(first.dns_servers, base.dns_servers);
+        for protocol in [Protocol::Select, Protocol::Dns] {
+            specific.rules.push(crate::server::RuleValue {
+                pattern: "tunnel://example.test".into(),
+                protocol,
+                value: String::new(),
+                options: Default::default(),
+                rule_name: None,
+                raw: None,
+                line: None,
+                auto_tls_intercept: false,
+            });
+        }
+        let mut missing = specific.clone();
+        missing.proxy = None;
+        missing.route_unavailable = true;
+        let denied = merge_connect_resolved_rules(base.clone(), missing.clone());
+        assert!(denied.check_route().is_err());
+        assert!(denied.proxy.is_none());
+        let overridden = merge_connect_resolved_rules(missing.clone(), specific.clone());
+        assert!(overridden.check_route().is_ok());
+        assert_eq!(overridden.proxy, specific.proxy);
+        let generic = merge_connect_resolved_rules(missing, base.clone());
+        assert!(generic.check_route().is_err());
+        let selected = merge_connect_resolved_rules(base, specific.clone());
+        assert_eq!(selected.proxy, specific.proxy);
+        assert_eq!(selected.dns_servers, specific.dns_servers);
     }
 
     #[test]

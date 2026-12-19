@@ -1,5 +1,7 @@
+mod attribution;
 mod config;
 mod config_file;
+pub use attribution::{AttributionSettings, AttributionSource, ProcessAttribution};
 mod config_manager;
 mod data_dir;
 mod local_secrets;

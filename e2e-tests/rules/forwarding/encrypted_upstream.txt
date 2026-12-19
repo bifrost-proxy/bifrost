@@ -1,0 +1,2 @@
+# Verify TCP and UDP forwarding to the chosen upstream using an endpoint-bound profile.
+* __PROTOCOL__://127.0.0.1:__UPSTREAM_PORT__?env=DEMO

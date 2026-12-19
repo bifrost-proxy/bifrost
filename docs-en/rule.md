@@ -2,7 +2,9 @@
 
 # Rule Syntax
 
-A Bifrost rule line combines a pattern with one or more operations and optional filters or line properties.
+[Global switches](./rules/routing.md) such as `enable://processInfo` and `disable://processInfo` stand alone on a line without a domain or `*`. The last declaration wins for each feature. Removing it restores the next applicable value.
+
+An ordinary Bifrost rule line combines a pattern with one or more operations and optional filters or line properties.
 
 ```txt
 pattern operation [operations...] [filters...] [lineProps://...]

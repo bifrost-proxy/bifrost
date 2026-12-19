@@ -110,7 +110,15 @@ impl WildcardMatcher {
     }
 
     fn to_regex(body: &str, wildcard_type: &WildcardType, scheme: &str) -> (String, usize) {
-        let (escaped, capture_groups) = Self::pattern_to_regex(body, wildcard_type);
+        let (mut escaped, capture_groups) = Self::pattern_to_regex(body, wildcard_type);
+        // CONNECT and encrypted ingress include the port even for HTTPS on 443.
+        // Like a literal domain rule, an unqualified wildcard host accepts any
+        // numeric port. Keep captures and explicit port constraints unchanged.
+        let host = body.split('/').next().unwrap_or_default();
+        if host.contains('*') && !host.contains(':') {
+            let end = Self::pattern_to_regex(host, wildcard_type).0.len();
+            escaped.insert_str(end, "(?::[0-9]+)?");
+        }
         let has_explicit_path = body.contains('/');
         let is_root_path = body
             .split_once('/')
@@ -733,6 +741,39 @@ mod tests {
 
         let result = matcher.matches("http://a.b.example.com", "a.b.example.com", "/");
         assert!(!result.matched);
+    }
+
+    #[test]
+    fn wildcard_domain_matches_connect_authority_and_preserves_port_constraints() {
+        for (rule, url, matched) in [
+            ("**.example.com", "https://a.b.example.com:443", true),
+            ("*.example.com", "https://a.example.com:8443/", true),
+            ("*.example.com", "https://a.b.example.com:443", false),
+            ("*.example.com", "https://a.example.com:443.evil", false),
+            ("*.example.com:443", "https://a.example.com:8443", false),
+            ("*.example.com:443", "https://a.example.com:443", true),
+            ("!*.example.com", "https://a.example.com:443", false),
+            ("*.example.com/api", "https://a.example.com:443/api", true),
+            (
+                "*.example.com/api",
+                "https://a.example.com:443/other",
+                false,
+            ),
+        ] {
+            let matcher = WildcardMatcher::new(rule).unwrap();
+            assert_eq!(
+                matcher.matches(url, "", "").matched,
+                matched,
+                "{rule} {url}"
+            );
+        }
+        let matcher = WildcardMatcher::new("**.example.com").unwrap();
+        assert_eq!(
+            matcher
+                .extract_captures("https://a.b.example.com:443/")
+                .unwrap(),
+            ["a.b"]
+        );
     }
 
     #[test]

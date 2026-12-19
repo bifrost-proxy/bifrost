@@ -1,6 +1,6 @@
 # Bifrost 文档总览
 
-> Language: **中文** | [English](../docs-en/README.md)
+> **中文** | [English](../docs-en/README.md)
 
 本文档目录用于承载 README 之外的详细说明，避免首页过长。
 
@@ -9,6 +9,7 @@
 - [项目概览](./overview.md)
 - [安装与启动](./getting-started.md)
 - [移动端连接 PC、Mac 或 Linux 上的 Bifrost](./mobile-proxy.md)
+- [代理协议、账号与证书配置](./rules/proxy-setup.md)
 - [CLI 快速开始](./cli-quick-start.md)
 - [CLI 详细命令](./cli.md)
 - [Client 远程管理使用手册](./client-admin.md)

@@ -1,0 +1,639 @@
+use super::*;
+use crate::proxy::encrypted::{ss, trojan};
+use bifrost_tls::{
+    ca::generate_named_root_ca, load_root_ca, save_root_ca, CertificateAuthority,
+    DynamicCertGenerator,
+};
+use rustls::{
+    server::{ClientHello, ResolvesServerCert},
+    sign::CertifiedKey,
+    ServerConfig,
+};
+use std::path::Path;
+use tokio_rustls::TlsAcceptor;
+
+const ROTATE_AFTER: Duration = Duration::from_secs(24 * 3600);
+
+#[derive(Debug)]
+struct Identity {
+    ca: Arc<CertificateAuthority>,
+    name: String,
+    current: std::sync::RwLock<Arc<CertifiedKey>>,
+}
+
+impl Identity {
+    fn new(name: String, ca: Arc<CertificateAuthority>) -> Result<Self> {
+        let key = DynamicCertGenerator::issue_proxy_identity(ca.clone(), &name)?;
+        Ok(Self {
+            ca,
+            name,
+            current: std::sync::RwLock::new(Arc::new(key)),
+        })
+    }
+
+    fn rotate_and_next_delay(&self) -> Duration {
+        match self.rotate() {
+            Ok(()) => ROTATE_AFTER,
+            Err(err) => {
+                error!("Proxy certificate rotation failed: {err}");
+                Duration::from_secs(300)
+            }
+        }
+    }
+
+    fn rotate(&self) -> Result<()> {
+        let next = DynamicCertGenerator::issue_proxy_identity(self.ca.clone(), &self.name)?;
+        *self.current.write().expect("proxy identity lock") = Arc::new(next);
+        Ok(())
+    }
+}
+
+impl ResolvesServerCert for Identity {
+    fn resolve(&self, _: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
+        Some(self.current.read().expect("proxy identity lock").clone())
+    }
+}
+
+/// TLS listener with a private CA and an automatically renewed server identity.
+pub struct HttpsListener {
+    listener: TcpListener,
+    identity: Arc<Identity>,
+    acceptor: TlsAcceptor,
+}
+
+impl HttpsListener {
+    pub async fn bind(addr: SocketAddr, name: String, dir: &Path) -> Result<Self> {
+        crate::ensure_crypto_provider();
+        let listener = TcpListener::bind(addr).await?;
+        let cert = dir.join("ca.crt");
+        let key = dir.join("ca.key");
+        let ca = if dir.try_exists()? {
+            load_root_ca(&cert, &key)?
+        } else {
+            let mut builder = std::fs::DirBuilder::new();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                builder.mode(0o700);
+            }
+            builder.create(dir)?;
+            let ca = generate_named_root_ca(&format!("Bifrost TLS CA ({name})"))?;
+            save_root_ca(&cert, &key, &ca)?;
+            ca
+        };
+        let identity = Arc::new(Identity::new(name, Arc::new(ca))?);
+        let mut config = ServerConfig::builder_with_protocol_versions(&[&rustls::version::TLS13])
+            .with_no_client_auth()
+            .with_cert_resolver(identity.clone());
+        config.alpn_protocols = vec![b"http/1.1".to_vec()];
+        config.send_tls13_tickets = 0;
+        Ok(Self {
+            listener,
+            identity,
+            acceptor: TlsAcceptor::from(Arc::new(config)),
+        })
+    }
+
+    pub async fn serve(self, server: &ProxyServer) -> Result<()> {
+        self.run(|listener, acceptor| server.serve_transport(listener, Some(acceptor)))
+            .await
+    }
+
+    async fn run<F: std::future::Future<Output = Result<()>>>(
+        self,
+        serve: impl FnOnce(TcpListener, TlsAcceptor) -> F,
+    ) -> Result<()> {
+        let Self {
+            listener,
+            identity,
+            acceptor,
+        } = self;
+        let renew = async {
+            let mut delay = ROTATE_AFTER;
+            loop {
+                tokio::time::sleep(delay).await;
+                delay = identity.rotate_and_next_delay();
+            }
+        };
+        tokio::select! {
+            result = serve(listener, acceptor) => result,
+            result = renew => result,
+        }
+    }
+}
+
+// Deserialize map entries directly. A JSON object parsed into a HashMap would
+// silently replace an earlier password if a user name appeared twice.
+fn parse_users(key: &str, raw: Option<String>) -> Result<Vec<(String, String)>> {
+    use serde::de::{Deserializer, MapAccess, Visitor};
+    use std::collections::HashSet;
+
+    struct Users;
+    impl<'de> Visitor<'de> for Users {
+        type Value = Vec<(String, String)>;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a map of names to credentials")
+        }
+
+        fn visit_map<M: MapAccess<'de>>(
+            self,
+            mut map: M,
+        ) -> std::result::Result<Self::Value, M::Error> {
+            let mut users = Vec::new();
+            while let Some(entry) = map.next_entry::<String, String>()? {
+                users.push(entry);
+            }
+            Ok(users)
+        }
+    }
+
+    let Some(raw) = raw else {
+        return Ok(Vec::new());
+    };
+    // Deserializer errors may contain credentials. Only report the setting name.
+    let invalid = || {
+        BifrostError::Config(format!(
+        "Invalid {key}. Expected a nonempty JSON object with unique names and unique credentials"
+    ))
+    };
+    let mut json = serde_json::Deserializer::from_str(&raw);
+    let users = json.deserialize_map(Users).map_err(|_| invalid())?;
+    json.end().map_err(|_| invalid())?;
+    let mut names = HashSet::new();
+    let mut secrets = HashSet::new();
+    if users.is_empty()
+        || users.iter().any(|(name, secret)| {
+            name.trim().is_empty()
+                || name.trim() != name
+                || secret.trim().is_empty()
+                || !names.insert(name)
+                || !secrets.insert(secret)
+        })
+    {
+        return Err(invalid());
+    }
+    Ok(users)
+}
+
+/// Bind all opt-in sockets before the main listener reports readiness.
+#[derive(Default)]
+pub struct ExtraListeners {
+    feed: Option<(tokio::net::TcpListener, std::path::PathBuf)>,
+    https: Option<HttpsListener>,
+    shadowsocks: Option<ss::Listener>,
+    trojan: Option<(HttpsListener, Vec<(String, String)>)>,
+}
+
+impl ExtraListeners {
+    pub fn configured() -> bool {
+        [
+            "BIFROST_POLICY_LISTEN",
+            "BIFROST_POLICY_FEEDS",
+            "BIFROST_HTTPS_LISTEN",
+            "BIFROST_SS_LISTEN",
+            "BIFROST_TROJAN_LISTEN",
+        ]
+        .iter()
+        .any(|key| std::env::var_os(key).is_some())
+    }
+
+    pub async fn bind(dir: &Path) -> Result<Option<Self>> {
+        if !Self::configured() {
+            return Ok(None);
+        }
+        Self::load(dir, |name| {
+            std::env::var_os(name).map(|s| s.into_string().unwrap_or_default())
+        })
+        .await
+        .map(Some)
+    }
+
+    async fn load(dir: &Path, read: impl Fn(&str) -> Option<String>) -> Result<Self> {
+        let address = |key: &str| -> Result<Option<SocketAddr>> {
+            read(key)
+                .map(|value| {
+                    value
+                        .parse()
+                        .map_err(|_| BifrostError::Config(format!("Invalid {key}")))
+                })
+                .transpose()
+        };
+        let required = |key: &str| {
+            read(key)
+                .filter(|v| !v.trim().is_empty())
+                .ok_or_else(|| BifrostError::Config(format!("Missing {key}")))
+        };
+        let users = |key: &str| parse_users(key, read(key));
+        let mut listeners = Self::default();
+        if let Some(addr) = address("BIFROST_POLICY_LISTEN")? {
+            let path = std::path::PathBuf::from(required("BIFROST_POLICY_FEEDS")?);
+            if !addr.ip().is_loopback() || !path.is_file() {
+                return Err(BifrostError::Config(
+                    "Policy feeds require a loopback address and private template file".into(),
+                ));
+            }
+            listeners.feed = Some((tokio::net::TcpListener::bind(addr).await?, path));
+        } else if read("BIFROST_POLICY_FEEDS").is_some() {
+            return Err(BifrostError::Config("Missing BIFROST_POLICY_LISTEN".into()));
+        }
+        if let Some(addr) = address("BIFROST_HTTPS_LISTEN")? {
+            let name = required("BIFROST_HTTPS_NAME")?;
+            listeners.https =
+                Some(HttpsListener::bind(addr, name, &dir.join("https-proxy")).await?);
+        }
+        if let Some(addr) = address("BIFROST_SS_LISTEN")? {
+            let method = required("BIFROST_SS_METHOD")?;
+            let password = required("BIFROST_SS_PASSWORD")?;
+            let users = users("BIFROST_SS_USERS")?;
+            listeners.shadowsocks = Some(ss::bind(addr, &method, &password, &users).await?);
+        }
+        if let Some(addr) = address("BIFROST_TROJAN_LISTEN")? {
+            let name = required("BIFROST_TROJAN_NAME")?;
+            let users = users("BIFROST_TROJAN_USERS")?;
+            let passwords = if users.is_empty() {
+                vec![(String::new(), required("BIFROST_TROJAN_PASSWORD")?)]
+            } else {
+                if read("BIFROST_TROJAN_PASSWORD").is_some() {
+                    return Err(BifrostError::Config(
+                        "Set only one of BIFROST_TROJAN_PASSWORD and BIFROST_TROJAN_USERS".into(),
+                    ));
+                }
+                users
+            };
+            let tls = HttpsListener::bind(addr, name, &dir.join("trojan")).await?;
+            listeners.trojan = Some((tls, passwords));
+        }
+        Ok(listeners)
+    }
+
+    pub async fn serve(self, server: &ProxyServer) -> Result<()> {
+        if let Some(state) = server.admin_state() {
+            let mut certificates = Vec::new();
+            for (protocol, listener) in [
+                ("https", self.https.as_ref()),
+                ("trojan", self.trojan.as_ref().map(|(tls, _)| tls)),
+            ] {
+                if let Some(listener) = listener {
+                    certificates.push(bifrost_admin::ProxyCertificate::new(
+                        protocol,
+                        listener.listener.local_addr()?,
+                        &listener.identity.name,
+                        listener.identity.ca.certificate_der()?.as_ref(),
+                    ));
+                }
+            }
+            *state.proxy_certificates.write() = certificates;
+        }
+        let policies = server
+            .admin_state()
+            .map(|s| s.policies.clone())
+            .unwrap_or_default();
+        let mut tasks = futures_util::stream::FuturesUnordered::new();
+        use futures_util::{FutureExt, StreamExt};
+        if let Some(https) = self.https {
+            tasks.push(https.serve(server).boxed());
+        }
+        if let Some((listener, path)) = self.feed {
+            let registry = policies.clone();
+            tasks.push(
+                async move { Ok(bifrost_admin::policy::serve(registry, listener, path).await?) }
+                    .boxed(),
+            );
+        }
+        if let Some(ss) = self.shadowsocks {
+            let policies = policies.clone();
+            tasks.push(
+                async move {
+                    Ok(ss
+                        .with_rules(server.rules.clone(), server.dns_resolver.clone(), policies)
+                        .serve()
+                        .await?)
+                }
+                .boxed(),
+            );
+        }
+        if let Some((tls, passwords)) = self.trojan {
+            tasks.push(
+                tls.run(|listener, acceptor| async move {
+                    Ok(trojan::serve(
+                        listener,
+                        acceptor,
+                        passwords,
+                        policies,
+                        server.rules.clone(),
+                        server.dns_resolver.clone(),
+                    )
+                    .await?)
+                })
+                .boxed(),
+            );
+        }
+        match tasks.next().await {
+            Some(result) => result,
+            None => std::future::pending().await,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct SecureProxy;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::proxy::http::connect_via_upstream_http_proxy_tunnel as tunnel;
+    use sha2::{Digest, Sha256};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[test]
+    fn user_lists_reject_ambiguous_or_empty_credentials_without_disclosing_them() {
+        let key = "BIFROST_TROJAN_USERS";
+        assert!(parse_users(key, None).unwrap().is_empty());
+        for raw in [
+            "",
+            "{}",
+            "[]",
+            "null",
+            r#"{"alice":"sensitive"} trailing"#,
+            r#"{"alice":"sensitive","alice":"different"}"#,
+            r#"{"alice":"sensitive","bob":"sensitive"}"#,
+            r#"{"alice":""}"#,
+            r#"{"alice":"  "}"#,
+            r#"{"":"sensitive"}"#,
+            r#"{" alice":"sensitive"}"#,
+            r#"{"alice":{"password":"sensitive"}}"#,
+        ] {
+            let error = parse_users(key, Some(raw.into())).unwrap_err().to_string();
+            assert!(error.contains(key));
+            assert!(!error.contains("sensitive"));
+        }
+        let users = parse_users(key, Some(r#"{"alice":"a:1","bob":"b/2"}"#.into())).unwrap();
+        assert_eq!(
+            users,
+            [("alice".into(), "a:1".into()), ("bob".into(), "b/2".into())]
+        );
+    }
+
+    #[tokio::test]
+    async fn multi_user_listeners_never_fall_back_to_a_shared_password() {
+        let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let settings = |name: &str| {
+            Some(
+                match name {
+                    "BIFROST_TROJAN_LISTEN" | "BIFROST_SS_LISTEN" => "127.0.0.1:0",
+                    "BIFROST_TROJAN_NAME" => "localhost",
+                    "BIFROST_TROJAN_USERS" => r#"{"one":"first","two":"second"}"#,
+                    "BIFROST_SS_METHOD" => "2022-blake3-aes-128-gcm",
+                    "BIFROST_SS_PASSWORD" => "AAECAwQFBgcICQoLDA0ODw==",
+                    "BIFROST_SS_USERS" => {
+                        r#"{"one":"AQEBAQEBAQEBAQEBAQEBAQ==","two":"AgICAgICAgICAgICAgICAg=="}"#
+                    }
+                    _ => return None,
+                }
+                .to_owned(),
+            )
+        };
+        std::fs::create_dir(&dir).unwrap();
+        let invalid = ExtraListeners::load(&dir, |name| {
+            if name == "BIFROST_TROJAN_PASSWORD" {
+                Some("do-not-display".into())
+            } else {
+                settings(name)
+            }
+        })
+        .await
+        .err()
+        .unwrap()
+        .to_string();
+        assert!(invalid.contains("BIFROST_TROJAN_USERS"));
+        assert!(!invalid.contains("do-not-display"));
+        let active = ExtraListeners::load(&dir, settings).await.unwrap();
+        assert_eq!(active.trojan.unwrap().1.len(), 2);
+        assert!(active.shadowsocks.is_some());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn extra_listeners_validate_each_config_before_serving() {
+        let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let values = [
+            ("BIFROST_HTTPS_LISTEN", "127.0.0.1:0"),
+            ("BIFROST_HTTPS_NAME", "localhost"),
+            ("BIFROST_SS_LISTEN", "127.0.0.1:0"),
+            ("BIFROST_SS_METHOD", "aes-256-gcm"),
+            ("BIFROST_SS_PASSWORD", "ss-test"),
+            ("BIFROST_TROJAN_LISTEN", "127.0.0.1:0"),
+            ("BIFROST_TROJAN_NAME", "localhost"),
+            ("BIFROST_TROJAN_PASSWORD", "trojan-test"),
+        ];
+        std::fs::create_dir(&dir).unwrap();
+        for (bad_key, _) in values {
+            let result = ExtraListeners::load(&dir, |name| {
+                values
+                    .iter()
+                    .find(|(k, _)| *k == name)
+                    .map(|(_, v)| if name == bad_key { " " } else { v }.to_string())
+            })
+            .await;
+            let error = result.err().expect("invalid listener configuration");
+            assert!(error.to_string().contains(bad_key));
+        }
+        let listeners = ExtraListeners::load(&dir, |name| {
+            values
+                .iter()
+                .find(|(k, _)| *k == name)
+                .map(|(_, v)| v.to_string())
+        })
+        .await
+        .unwrap();
+        assert!(listeners.shadowsocks.is_some());
+        assert!(listeners.https.is_some());
+        assert!(listeners.trojan.is_some());
+        assert_ne!(
+            std::fs::read(dir.join("https-proxy/ca.crt")).unwrap(),
+            std::fs::read(dir.join("trojan/ca.crt")).unwrap()
+        );
+        // Exercise the same listener fan-out used by the CLI, including both
+        // encrypted tasks, and verify a real client can relay through it.
+        let tls = &listeners.trojan.as_ref().unwrap().0;
+        let addr = tls.listener.local_addr().unwrap();
+        let connector = tokio_rustls::TlsConnector::from(
+            bifrost_tls::TlsConfig::build_client_config_with_custom_ca(vec![tls
+                .identity
+                .ca
+                .certificate_der()
+                .unwrap()])
+            .unwrap(),
+        );
+        let server = ProxyServer::new(ProxyConfig::default());
+        let task = tokio::spawn(async move { listeners.serve(&server).await });
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let tcp = TcpStream::connect(addr).await.unwrap();
+            let mut client = connector
+                .connect("localhost".try_into().unwrap(), tcp)
+                .await
+                .unwrap();
+            trojan::handshake(
+                &mut client,
+                "trojan-test",
+                "127.0.0.1",
+                origin.local_addr().unwrap().port(),
+                false,
+            )
+            .await
+            .unwrap();
+            let mut peer = origin.accept().await.unwrap().0;
+            peer.write_all(b"ok").await.unwrap();
+            let mut data = [0; 2];
+            client.read_exact(&mut data).await.unwrap();
+            assert_eq!(&data, b"ok");
+        })
+        .await
+        .unwrap();
+        task.abort();
+        let _ = task.await;
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn failed_rotation_keeps_identity_and_retries_in_five_minutes() {
+        crate::ensure_crypto_provider();
+        let mut identity = Identity::new(
+            "localhost".into(),
+            Arc::new(bifrost_tls::generate_root_ca().unwrap()),
+        )
+        .unwrap();
+        let old = identity.current.read().unwrap().clone();
+        identity.name = "非ASCII".into();
+        assert_eq!(identity.rotate_and_next_delay(), Duration::from_secs(300));
+        assert!(Arc::ptr_eq(&old, &identity.current.read().unwrap()));
+        identity.name = "localhost".into();
+        assert_eq!(identity.rotate_and_next_delay(), ROTATE_AFTER);
+        assert!(!Arc::ptr_eq(&old, &identity.current.read().unwrap()));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn listener_rotates_every_24_hours() {
+        let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let https = HttpsListener::bind("127.0.0.1:0".parse().unwrap(), "localhost".into(), &dir)
+            .await
+            .unwrap();
+        let identity = https.identity.clone();
+        let leaf = || identity.current.read().unwrap().cert[0].clone();
+        let server =
+            tokio::spawn(
+                async move { https.serve(&ProxyServer::new(ProxyConfig::default())).await },
+            );
+        tokio::task::yield_now().await;
+        for _ in 0..2 {
+            let before = leaf();
+            tokio::time::advance(Duration::from_secs(86400 - 1)).await;
+            tokio::task::yield_now().await;
+            assert_eq!(before, leaf());
+            tokio::time::advance(Duration::from_secs(1)).await;
+            tokio::task::yield_now().await;
+            assert_ne!(before, leaf());
+        }
+        server.abort();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn native_https_chain_authenticates_and_rotates_without_closing_tunnels() {
+        let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let addr = "127.0.0.1:0".parse().unwrap();
+        let bind = || HttpsListener::bind(addr, "127.0.0.1".into(), &dir);
+        let initial = bind().await.unwrap();
+        let hash = format!(
+            "{:x}",
+            Sha256::digest(initial.identity.ca.certificate_der().unwrap().as_ref())
+        );
+        let first_port = initial.listener.local_addr().unwrap().port();
+        let state = Arc::new(bifrost_admin::AdminState::new(first_port));
+        let unconfigured_proxy =
+            ProxyServer::new(ProxyConfig::default()).with_admin_state_shared(state.clone());
+        let listeners = ExtraListeners {
+            https: Some(initial),
+            ..Default::default()
+        };
+        let unconfigured = tokio::spawn(async move { listeners.serve(&unconfigured_proxy).await });
+        let endpoint = format!("https://127.0.0.1:{first_port}?ca-sha256={hash}");
+        let denied = tunnel(&endpoint, "localhost", 443, None).await.unwrap_err();
+        assert!(denied.to_string().contains("407"), "{denied}");
+        // Verify the actual WebUI listener with just the public CA exported by the API.
+        let public = state.proxy_certificates.read()[0].clone();
+        assert_eq!(public.ca_pin, format!("ca-sha256={hash}"));
+        use rustls::pki_types::{pem::PemObject, CertificateDer};
+        let mut roots = rustls::RootCertStore::empty();
+        roots
+            .add(CertificateDer::from_pem_slice(public.ca_pem.as_bytes()).unwrap())
+            .unwrap();
+        let client = rustls::ClientConfig::builder()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        let connector = tokio_rustls::TlsConnector::from(Arc::new(client));
+        let tcp = TcpStream::connect(("127.0.0.1", first_port)).await.unwrap();
+        let mut tls = connector
+            .connect("127.0.0.1".try_into().unwrap(), tcp)
+            .await
+            .unwrap();
+        tls.write_all(format!("GET /_bifrost/api/cert/proxy HTTP/1.1\r\nHost: 127.0.0.1:{first_port}\r\nConnection: close\r\n\r\n").as_bytes()).await.unwrap();
+        let mut status = [0; 12];
+        tls.read_exact(&mut status).await.unwrap();
+        assert_eq!(&status, b"HTTP/1.1 200");
+        unconfigured.abort();
+        let _ = unconfigured.await;
+        let https = bind().await.unwrap();
+        let identity = https.identity.clone();
+        let port = https.listener.local_addr().unwrap().port();
+        let endpoint = format!("127.0.0.1:{port}?ca-sha256={hash}");
+        let rule = format!("https://user:pass@{endpoint}");
+        let proxy = ProxyServer::new(ProxyConfig {
+            userpass_auth: Some(UserPassAuthConfig {
+                enabled: true,
+                accounts: vec![bifrost_core::UserPassAccountConfig {
+                    username: "user".into(),
+                    password: Some("pass".into()),
+                    enabled: true,
+                }],
+                loopback_requires_auth: false,
+            }),
+            ..ProxyConfig::default()
+        });
+        let server = tokio::spawn(async move { https.serve(&proxy).await });
+        let origin = TcpListener::bind(addr).await.unwrap();
+        let target = origin.local_addr().unwrap().port();
+        let err = tunnel(&format!("https://{endpoint}"), "127.0.0.1", target, None)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("407"), "{err}");
+        let bad_pin = rule.replace(&hash, &"0".repeat(64));
+        assert!(tunnel(&bad_pin, "127.0.0.1", target, None).await.is_err());
+        let mut first = tunnel(&rule, "127.0.0.1", target, None).await.unwrap();
+        let (mut peer, _) = origin.accept().await.unwrap();
+        let previous = identity
+            .current
+            .read()
+            .expect("proxy identity lock")
+            .clone();
+        identity.rotate().unwrap();
+        let current = identity
+            .current
+            .read()
+            .expect("proxy identity lock")
+            .clone();
+        assert_ne!(previous.cert[0], current.cert[0]);
+        assert_ne!(previous.key.public_key(), current.key.public_key());
+        assert_eq!(previous.cert[1], current.cert[1]);
+        let _next = tunnel(&rule, "127.0.0.1", target, None).await.unwrap();
+        first.write_u8(42).await.unwrap();
+        first.flush().await.unwrap();
+        assert_eq!(peer.read_u8().await.unwrap(), 42);
+        drop(origin);
+        assert!(tunnel(&rule, "127.0.0.1", target, None).await.is_err());
+        server.abort();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}

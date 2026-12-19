@@ -25,6 +25,7 @@ The top-level help intentionally stays short. Exact flag parsing is defined by e
 
 | Command | Purpose |
 | --- | --- |
+| `account` | Manage proxy accounts, rotate passwords and export HTTPS and Trojan public CAs. See [Proxy protocols, accounts and certificates](./rules/proxy-setup). |
 | `start` | Start the HTTP/HTTPS/SOCKS5 proxy with TLS, system proxy, rules, and access control options. |
 | `stop`, `restart`, `status` | Manage the service lifecycle. |
 | `rule` | Add, update, enable, disable, reorder, and inspect local rules. |
@@ -47,7 +48,35 @@ The top-level help intentionally stays short. Exact flag parsing is defined by e
 | `remote` | Connect to and operate authorized remote Bifrost instances. |
 | `ai` | Manage AI workflows, ASR tasks, and voice capabilities where supported. |
 
+## Client process identification
+
+The default `full` mode tries to record the process behind each connection. To reduce connection overhead, run `bifrost start --process-attribution policy-only`. The flag also accepts `full` and applies for this run only. The existing `BIFROST_PROCESS_ATTRIBUTION` environment variable accepts `policy-only` or `full`. Restart after changing the flag or variable.
+
+Use the running instance to change the saved default. For a custom listener, insert `--port <port>` before `config`.
+
+```bash
+bifrost config get traffic.process-attribution
+bifrost config set traffic.process-attribution policy-only
+bifrost config show --section traffic --json
+bifrost config set traffic.process-attribution full
+bifrost config reset traffic.process-attribution --yes
+```
+
+`get` reads the saved default. Both `set` and `reset` persist across restarts. Reset restores `full`. In the WebUI, **Settings → Performance → Record client process by default** edits the same value. **Effective mode** below it shows what applies now and why. In the CLI, check these fields under `traffic` in the `show` output.
+
+| Field | Meaning |
+| --- | --- |
+| `process_attribution` | Default saved by either the CLI or WebUI |
+| `process_attribution_effective` | Mode for new requests, either `full` or `policy-only` |
+| `process_attribution_source` | In descending priority, `rule`, `startup` flag, `environment`, then `settings` |
+
+In **Rules**, save `enable://processInfo` or `disable://processInfo` on its own line in an enabled file to [override the mode globally](./rules/routing). Rules and saved settings reload live. Editing a default under an override saves it for later. Removing the override restores the latest value at the next applicable level. Unsupported platforms report `unsupported` and use `policy-only`.
+
+`policy-only` skips optional queries and background retries. App names, PIDs, paths and the script variable `clientApp` may be empty. Use `full` if scripts need this information. CONNECT and SOCKS5 still perform lookups required by TLS application policies, including the default browser list. macOS verifies recent owners against live connections. Traffic capture through `--super-performance-mode` remains independent.
+
 ## Important Conventions
+
+Before running `bifrost start`, set `BIFROST_HTTPS_LISTEN`, `BIFROST_SS_LISTEN` or `BIFROST_TROJAN_LISTEN` to enable a dedicated HTTPS proxy, Shadowsocks or Trojan listener. Configure the corresponding credentials as described in [Routing rules](./rules/routing).
 
 - Top-level `--port` and `start --port` mean the proxy listener port. In `traffic list`, `--port` means the Admin API port; use `--listener-port` or `--proxy-port` for traffic entry port filtering.
 - `setting` is local-only. Use `remote exec` to change remote settings.
@@ -143,6 +172,12 @@ bifrost search --host api.example.com --res-json '$.error.code=invalid_request' 
 bifrost remote traffic search --path '/v1/user_name' --latest 30m --limit 5 --format json
 bifrost remote traffic search error --limit 20 --max-results 3 --max-scan 500 --format json
 ```
+
+## Linux certificate trust
+
+- `bifrost ca info` compares the current interception CA's DER with the system TLS bundle. An anchor file, a symlink or the same display name is not proof of trust. This status ignores process overrides and does not cover independent browser, Java or container stores.
+- Strict Linux HTTPS/HTTP3 forwarding adds native roots to the existing WebPKI public roots, excluding the interception CA from the current data directory. It is **not** an OS-only policy: removing an OS public root does not remove its WebPKI counterpart. `SSL_CERT_FILE` or `SSL_CERT_DIR` replaces default native discovery. Restart after changes because pooled connections and clients can retain old TLS configurations.
+- `bifrost ca install` modifies system trust. Debian, Ubuntu, Alpine and SUSE use `update-ca-certificates` with their own anchor directories. RHEL/Fedora and Arch use `update-ca-trust extract`. Install the system CA tools first; use system configuration for NixOS, OSTree and unknown layouts. A failed refresh may leave the copied anchor in place; review it before refreshing again.
 
 ## CLI Proxy and CA Environment
 

@@ -95,12 +95,24 @@ main() {
     TEST_DATA_DIR="$(mktemp -d)"
     export BIFROST_DATA_DIR="$TEST_DATA_DIR"
 
-    RUST_LOG=info "$BIFROST_BIN" start -p "$ADMIN_PORT" \
-        --yes --skip-cert-check --unsafe-ssl --no-system-proxy \
+    BIFROST_DISABLE_TRAY=1 RUST_LOG=info "$BIFROST_BIN" start -p "$ADMIN_PORT" \
+        --host 127.0.0.1 --yes --skip-cert-check --no-system-proxy \
         >"${TEST_DATA_DIR}/bifrost.log" 2>&1 &
     BIFROST_PID=$!
 
     wait_for_admin_api || exit 1
+    # A logged-out instance has no relay loop until a worker operation is requested.
+    local remote_url="http://127.0.0.1:${ADMIN_PORT}/_bifrost/api/remote-invoke"
+    local ready=0
+    for _ in {1..50}; do
+        if curl -fsS "$remote_url/status" >/dev/null 2>&1; then
+            ready=1
+            break
+        fi
+        sleep 0.1
+    done
+    [[ "$ready" == 1 ]] || exit 1
+    curl -fsS -X POST "$remote_url/discovery/exit" >/dev/null || exit 1
     wait_for_log_observation_window || exit 1
 
     local log_content

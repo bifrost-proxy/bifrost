@@ -9,7 +9,9 @@ editLink: false
 
 Bifrost 通过简洁的规则配置来修改请求和响应。
 
-## 语法结构
+[全局开关](./rules/routing)是独立指令。例如 `enable://processInfo` 或 `disable://processInfo` 各占一行，不允许加域名或 `*`。同一能力最后一条生效，移除后回退到下一优先级。
+
+## 普通规则的语法结构
 
 ```txt
 pattern operation [operations...] [filters...] [lineProps://...]

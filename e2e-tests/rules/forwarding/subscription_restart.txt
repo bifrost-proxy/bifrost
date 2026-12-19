@@ -1,0 +1,3 @@
+# A verified subscription survives a restart without the origin. Other hosts stay direct.
+world subscribe://http://127.0.0.1:SOURCE/list|2
+set://world proxy://127.0.0.1:EXIT

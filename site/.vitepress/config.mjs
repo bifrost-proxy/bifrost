@@ -58,17 +58,17 @@ function sectionItems({ locale = "zh", prefix, excludePrefix }) {
 
 const zhSidebar = [
   {
-    text: "开始使用 / Getting Started",
+    text: "开始使用",
     collapsed: false,
     items: sectionItems({ prefix: "getting-started/" }),
   },
   {
-    text: "参考文档 / Reference",
+    text: "参考文档",
     collapsed: false,
     items: sectionItems({ prefix: "reference/", excludePrefix: "reference/rules/" }),
   },
   {
-    text: "Rules",
+    text: "规则",
     collapsed: true,
     items: sectionItems({ prefix: "reference/rules/" }),
   },
@@ -99,7 +99,7 @@ const enSidebar = [
 export default defineConfig({
   lang: "zh-CN",
   title: "Bifrost",
-  description: "Bifrost documentation site for Chinese and English readers",
+  description: "Bifrost 代理配置、规则与流量调试文档",
   base: basePath,
   srcDir: "src/content/docs",
   outDir: "dist",
@@ -128,11 +128,26 @@ export default defineConfig({
     root: {
       label: "中文",
       lang: "zh-CN",
+      link: "/docs/",
     },
     en: {
       label: "English",
       lang: "en-US",
       link: "/en/getting-started/overview",
+      description: "Bifrost documentation for proxy configuration, rules and traffic inspection",
+      themeConfig: {
+        nav: [
+          { text: "Documentation", link: "/en/reference/" },
+          { text: "Installation", link: "/en/getting-started/installation" },
+          { text: "中文", link: "/docs/" },
+          { text: "GitHub", link: "https://github.com/bifrost-proxy/bifrost" },
+        ],
+        outline: { label: "On this page", level: [2, 3] },
+        docFooter: { prev: "Previous page", next: "Next page" },
+        darkModeSwitchLabel: "Appearance",
+        sidebarMenuLabel: "Menu",
+        returnToTopLabel: "Return to top",
+      },
     },
   },
   themeConfig: {

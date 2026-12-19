@@ -33,6 +33,8 @@ curl -fsSL https://raw.githubusercontent.com/bifrost-proxy/bifrost/main/install-
 
 Bash 与 PowerShell 安装脚本都会自动探测 GitHub 直连和内置镜像源，优先使用最快可用的 release 下载地址；受限网络中可以设置 `BIFROST_GITHUB_MIRROR` 指定优先镜像，也可以用 `BIFROST_MIRROR_PROBE_TIMEOUT` 调整镜像探测超时。
 
+手动或脚本安装的 CLI 运行 `bifrost upgrade` 时，升级包可以走镜像，但 SHA-256 清单仍来自 GitHub 官方发布。直连失败时，清单可通过环境变量 `HTTPS_PROXY` 指定的 HTTPS 隧道重试，遵循 `NO_PROXY`。代理不得替换 GitHub 的 TLS 证书；拿不到可信清单时不会替换现有 CLI。
+
 可选参数：
 
 ```bash
@@ -228,6 +230,8 @@ http://127.0.0.1:9900/_bifrost/
 6. 检查成功后，点击页面上的代理地址复制 `<局域网 IP>:<端口>`，或打开代理二维码继续配置。
 
 这个检查验证的是“当前设备当前浏览器能否真实完成 Bifrost CA 签发证书的 HTTPS 握手”。它不能保证所有 App 都能被解密，因为个别 App 可能使用证书固定、自定义 TLS 栈，Android App 也可能默认不信任用户安装的 CA。
+
+在 **设置 → 性能** 可调整「默认记录客户端进程」并查看当前生效的模式和来源。可用 `bifrost start --process-attribution policy-only` 临时减少进程查询，或在 **规则** 中单独写一行 `disable://processInfo` 覆盖默认值。详见[使用手册](../reference/cli)与[规则手册](../reference/rules/routing)。
 
 ## 环境变量
 

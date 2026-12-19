@@ -1,0 +1,734 @@
+//! Shared rule selection for authenticated encrypted listeners.
+use super::{sniff, target as address, Downstream, UdpFlow};
+use crate::dns::DnsResolver;
+use crate::proxy::http::{
+    connect_via_upstream_http_proxy_tunnel, format_connection_endpoint, proxy_transport,
+};
+use crate::proxy::socks::EncryptedFlows;
+use crate::server::RulesResolver;
+
+use shadowsocks::relay::socks5::Address;
+use std::{
+    io::{self, ErrorKind},
+    net::SocketAddr,
+    time::{Duration, Instant},
+};
+use tokio::{
+    io::{AsyncRead, AsyncWriteExt},
+    sync::mpsc,
+    time::timeout,
+};
+
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+pub(super) const MAX_UDP_PEERS: usize = 256;
+
+// A local client and encrypted listener can share a rule book. Once a rule
+// has reached its own listener, its proxy hop is complete. Do not compare by
+// port alone: a remote exit can legitimately use the same port.
+struct ListenerRules {
+    inner: std::sync::Arc<dyn RulesResolver>,
+    scheme: &'static str,
+    bound: SocketAddr,
+    dual_stack: bool,
+    local: Vec<std::net::IpAddr>,
+}
+
+impl ListenerRules {
+    fn is_self(&self, rule: &str) -> bool {
+        if !rule.starts_with(self.scheme) {
+            return false;
+        }
+        let Ok(url) = url::Url::parse(rule) else {
+            return false;
+        };
+        if url.port() != Some(self.bound.port()) {
+            return false;
+        }
+        // The URL parser treats IPv4 literals in non-special schemes as domains.
+        let Some(host) = url.host_str() else {
+            return false;
+        };
+        if host.eq_ignore_ascii_case("localhost") {
+            return self.bound.ip().is_loopback() || self.bound.ip().is_unspecified();
+        }
+        host.trim_matches(['[', ']'])
+            .parse()
+            .is_ok_and(|ip| self.matches(ip))
+    }
+
+    fn matches(&self, ip: std::net::IpAddr) -> bool {
+        self.bound.ip() == ip
+            || (self.bound.ip().is_unspecified()
+                && (self.dual_stack || self.bound.is_ipv4() == ip.is_ipv4())
+                && (ip.is_loopback() || self.local.contains(&ip)))
+    }
+}
+
+impl RulesResolver for ListenerRules {
+    fn network_features(&self) -> crate::server::NetworkFeatures {
+        self.inner.network_features()
+    }
+    fn resolve_with_context(
+        &self,
+        url: &str,
+        method: &str,
+        headers: &std::collections::HashMap<String, String>,
+        cookies: &std::collections::HashMap<String, String>,
+    ) -> crate::server::ResolvedRules {
+        let mut rules = self
+            .inner
+            .resolve_with_context(url, method, headers, cookies);
+        if rules
+            .proxy
+            .as_deref()
+            .is_some_and(|rule| self.is_self(rule))
+        {
+            tracing::debug!(listener=%self.bound, "encrypted proxy hop already applied");
+            rules.proxy = None;
+            rules.upstream_feedback = None;
+        }
+        rules
+    }
+}
+
+pub(super) fn listener_rules(
+    inner: std::sync::Arc<dyn RulesResolver>,
+    scheme: &'static str,
+    listener: &tokio::net::TcpListener,
+) -> io::Result<std::sync::Arc<dyn RulesResolver>> {
+    let bound = listener.local_addr()?;
+    // IPv6 wildcard binds are not necessarily dual stack. Check the bound
+    // socket once rather than inferring the OS default on every request.
+    let dual_stack = bound.is_ipv6()
+        && bound.ip().is_unspecified()
+        && !socket2::SockRef::from(listener).only_v6()?;
+    let local = if bound.ip().is_unspecified() {
+        local_ip_address::list_afinet_netifas()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(_, addr)| addr)
+            .collect()
+    } else {
+        vec![]
+    };
+    Ok(std::sync::Arc::new(ListenerRules {
+        inner,
+        scheme,
+        bound,
+        dual_stack,
+        local,
+    }))
+}
+
+// Never log rule text, profile parameters, credentials or payloads.
+fn transport(rule: Option<&str>) -> &'static str {
+    match rule {
+        None => "direct",
+        Some(s) if s.starts_with("trojan://") => "trojan",
+        Some(s) if s.starts_with("shadowsocks://") => "shadowsocks",
+        Some(s) if s.starts_with("https://") => "https",
+        Some(_) => "http",
+    }
+}
+
+// Match the same scheme and authority as SOCKS, before any local DNS lookup.
+// The client address is untrusted and may also become an HTTP CONNECT authority.
+fn select_route(
+    rules: &dyn RulesResolver,
+    target: &mut Address,
+    udp: bool,
+    hint: Option<&str>,
+) -> io::Result<(Option<String>, Vec<String>, crate::SelectionFeedback)> {
+    let host = target.host();
+    if matches!(target, Address::DomainNameAddress(..))
+        && (host.is_empty()
+            || !host
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_')))
+    {
+        return Err(ErrorKind::InvalidInput.into());
+    }
+    let port = target.port();
+    let scheme = if port == 443 { "https" } else { "http" };
+    let resolve = |name: &str| {
+        let endpoint = format_connection_endpoint(name, port);
+        rules.resolve(
+            &format!("{scheme}://{endpoint}/"),
+            if udp { "GET" } else { "CONNECT" },
+        )
+    };
+    let mut resolved = resolve(&host);
+    // A hint can select a route, but cannot override an explicit IP decision.
+    if let Some(name) = hint.filter(|_| {
+        !resolved.route_unavailable
+            && resolved.proxy.is_none()
+            && resolved.host.is_none()
+            && !resolved.ignored.all
+    }) {
+        resolved = resolve(name);
+    }
+    resolved.check_route().map_err(io::Error::other)?;
+    if resolved.ignored.all {
+        return Ok((None, vec![], None));
+    }
+    if let Some(value) = resolved.host.as_deref().filter(|_| !resolved.ignored.host) {
+        let (name, override_port, _) =
+            crate::proxy::http::parse_host_rule(value).ok_or(ErrorKind::InvalidInput)?;
+        *target = address(
+            name.trim_matches(['[', ']']),
+            override_port.unwrap_or_else(|| resolved.rewrite_port(port)),
+        )?;
+    } else if resolved.proxy.is_some() {
+        return Ok((resolved.proxy, vec![], resolved.upstream_feedback));
+    }
+    Ok((None, resolved.dns_servers, None))
+}
+
+pub(super) async fn upstream(
+    rules: &dyn RulesResolver,
+    dns: &DnsResolver,
+    target: &mut Address,
+    udp: bool,
+    hint: Option<&str>,
+) -> io::Result<(Option<String>, crate::SelectionFeedback)> {
+    let (proxy, servers, feedback) = select_route(rules, target, udp, hint)?;
+    if let Address::DomainNameAddress(name, port) = target {
+        if !servers.is_empty() {
+            let ip = timeout(CONNECT_TIMEOUT, dns.resolve(name, &servers))
+                .await?
+                .map_err(io::Error::other)?
+                .ok_or(ErrorKind::NotFound)?;
+            *target = Address::SocketAddress(SocketAddr::new(ip, *port));
+        }
+    }
+    Ok((proxy, feedback))
+}
+
+pub(super) async fn dial(
+    rules: &dyn RulesResolver,
+    dns: &DnsResolver,
+    mut target: Address,
+    hint: Option<&str>,
+) -> io::Result<proxy_transport::ProxyStream> {
+    let started = Instant::now();
+    let (rule, servers, feedback) = select_route(rules, &mut target, false, hint)?;
+    let host = target.host();
+    let selected = transport(rule.as_deref());
+    let result = match rule {
+        Some(rule) => {
+            connect_via_upstream_http_proxy_tunnel(&rule, &host, target.port(), feedback.as_deref())
+                .await
+                .map_err(io::Error::other)
+        }
+        None => crate::dns::connect_direct(&host, target.port(), Some(dns), &servers)
+            .await
+            .map(tokio_util::either::Either::Left),
+    };
+    tracing::debug!(
+        network = "tcp", stage = "connect", destination = ?target, hint,
+        outbound = selected, elapsed_ms = started.elapsed().as_millis() as u64,
+        success = result.is_ok(), error_kind = ?result.as_ref().err().map(io::Error::kind),
+        "encrypted route"
+    );
+    result
+}
+
+pub(super) async fn connect(
+    inbound: &mut (impl AsyncRead + Unpin),
+    rules: &dyn RulesResolver,
+    dns: &DnsResolver,
+    target: Address,
+    protocol: &'static str,
+) -> io::Result<(proxy_transport::ProxyStream, u64)> {
+    let mut prefix = Vec::new();
+    let standard_port = matches!(target.port(), 80 | 443);
+    let hint = if matches!(target, Address::SocketAddress(_))
+        && rules.network_features().sniff.unwrap_or(standard_port)
+    {
+        sniff::tcp_name(inbound, &mut prefix, standard_port).await?
+    } else {
+        None
+    };
+    let source = match (&target, &hint) {
+        (Address::DomainNameAddress(..), _) => "domain",
+        (_, None) => "ip",
+        _ if prefix.first() == Some(&22) => "tls_sni",
+        _ => "http_host",
+    };
+    tracing::debug!(protocol, source, destination=?target, "encrypted ingress");
+    timeout(CONNECT_TIMEOUT, async {
+        let mut upstream = dial(rules, dns, target, hint.as_deref()).await?;
+        if !prefix.is_empty() {
+            upstream.write_all(&prefix).await?;
+            upstream.flush().await?;
+        }
+        Ok((upstream, prefix.len() as u64))
+    })
+    .await
+    .map_err(|_| {
+        tracing::warn!(protocol, stage = "connect", "encrypted upstream timed out");
+        ErrorKind::TimedOut
+    })?
+}
+
+pub(super) struct DatagramRouter {
+    flows: EncryptedFlows,
+    names: sniff::QuicHints,
+    tx: mpsc::Sender<(Address, Vec<u8>)>,
+    pub(super) replies: mpsc::Receiver<(Address, Vec<u8>)>,
+    reported_unsupported: bool,
+}
+
+impl DatagramRouter {
+    pub(super) fn new() -> Self {
+        let (tx, replies) = mpsc::channel(16);
+        Self {
+            flows: EncryptedFlows::default(),
+            names: sniff::QuicHints::default(),
+            tx,
+            replies,
+            reported_unsupported: false,
+        }
+    }
+
+    // Return only direct packets. Queued, tunneled or rejected packets must
+    // never enter the direct DNS/socket path.
+    pub(super) async fn direct(
+        &mut self,
+        rules: &dyn RulesResolver,
+        dns: &DnsResolver,
+        client: SocketAddr,
+        mut target: Address,
+        data: &[u8],
+    ) -> io::Result<Option<(Address, Vec<Vec<u8>>)>> {
+        let (hint, held) = match &target {
+            Address::SocketAddress(addr)
+                if rules.network_features().sniff.unwrap_or(addr.port() == 443) =>
+            {
+                let Some(route) = self.names.inspect(*addr, data) else {
+                    return Ok(None);
+                };
+                route
+            }
+            _ => (None, Vec::new()),
+        };
+        let (rule, feedback) = upstream(rules, dns, &mut target, true, hint).await?;
+        tracing::trace!(
+            network = "udp", stage = "route", destination = ?target, quic_sni = hint,
+            outbound = transport(rule.as_deref()), "encrypted route"
+        );
+        let Some(rule) = rule else {
+            return Ok(Some((target, held)));
+        };
+        if !proxy_transport::is_tunnel(&rule) {
+            if !self.reported_unsupported {
+                tracing::warn!(
+                    network = "udp",
+                    outbound = transport(Some(&rule)),
+                    stage = "route",
+                    "HTTP CONNECT does not support UDP; select a Trojan or Shadowsocks upstream"
+                );
+                self.reported_unsupported = true;
+            }
+            return Ok(None);
+        }
+        for packet in held.iter().map(Vec::as_slice).chain(std::iter::once(data)) {
+            self.flows.forward(
+                client,
+                (rule.clone(), feedback.clone()),
+                target.host(),
+                target.port(),
+                packet,
+                |rx| UdpFlow {
+                    rx,
+                    downstream: Downstream::Encrypted(self.tx.clone()),
+                },
+            );
+        }
+        Ok(None)
+    }
+}
+
+struct Scoped {
+    base: std::sync::Arc<dyn RulesResolver>,
+    policies: std::sync::Arc<bifrost_admin::policy::Center>,
+    protocol: &'static str,
+    user: String,
+}
+pub(super) fn scoped(
+    base: std::sync::Arc<dyn RulesResolver>,
+    policies: std::sync::Arc<bifrost_admin::policy::Center>,
+    protocol: &'static str,
+    user: &str,
+) -> std::sync::Arc<dyn RulesResolver> {
+    if user.is_empty() {
+        return base;
+    }
+    std::sync::Arc::new(Scoped {
+        base,
+        policies,
+        protocol,
+        user: user.to_owned(),
+    })
+}
+impl RulesResolver for Scoped {
+    fn network_features(&self) -> crate::server::NetworkFeatures {
+        self.base.network_features()
+    }
+    fn resolve_with_context(
+        &self,
+        url: &str,
+        method: &str,
+        headers: &std::collections::HashMap<String, String>,
+        cookies: &std::collections::HashMap<String, String>,
+    ) -> crate::server::ResolvedRules {
+        let snapshot = self.policies.view();
+        let blocked = || crate::server::ResolvedRules {
+            route_unavailable: true,
+            ..Default::default()
+        };
+        if snapshot.broken {
+            return blocked();
+        }
+        if !snapshot.document.bindings.is_empty() {
+            let Ok(parsed) = url::Url::parse(url) else {
+                return blocked();
+            };
+            let host = parsed
+                .host_str()
+                .unwrap_or_default()
+                .trim_matches(['[', ']']);
+            let d = snapshot.document.decide(self.protocol, &self.user, host);
+            self.policies
+                .observe(&snapshot, self.protocol, &self.user, &d);
+            match d.target {
+                "deny" => return blocked(),
+                "direct" => return Default::default(),
+                "inherit" => {}
+                _ => {
+                    return crate::server::ResolvedRules {
+                        proxy: d.proxy,
+                        ..Default::default()
+                    }
+                }
+            }
+        }
+        self.base
+            .resolve_with_context(url, method, headers, cookies)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::server::ResolvedRules;
+    use std::{collections::HashMap, sync::Arc};
+    use tokio::io::AsyncReadExt;
+
+    #[test]
+    fn policy_identities_are_isolated() {
+        let env = bifrost_admin::test_support::TestAdminState::builder().build();
+        let path = env.data_dir().join("policies.json");
+        std::fs::write(&path,r#"{"revision":1,"history":[],"document":{
+           "nodes":[{"id":"edge","endpoint":"trojan://example.org:443","credential":"EDGE"}],
+           "bindings":[{"protocol":"ss","user":"same","target":"deny"},{"protocol":"trojan","user":"same","target":"edge"},{"protocol":"trojan","user":"other","target":"direct"}]}}"#).unwrap();
+        let center = Arc::new(bifrost_admin::policy::Center::open(env.data_dir()));
+        let pick = |protocol, user| {
+            scoped(
+                Arc::new(crate::server::NoOpRulesResolver),
+                center.clone(),
+                protocol,
+                user,
+            )
+        };
+        let url = "https://example.com/";
+        let active = pick("trojan", "same");
+        assert_eq!(
+            active.resolve(url, "CONNECT").proxy.as_deref(),
+            Some("trojan://example.org:443?env=EDGE")
+        );
+        assert!(pick("ss", "same").resolve(url, "GET").route_unavailable);
+        assert!(pick("trojan", "other").resolve(url, "GET").proxy.is_none());
+        assert!(
+            !pick("trojan", "unknown")
+                .resolve(url, "GET")
+                .route_unavailable
+        );
+        assert!(active.resolve("invalid", "GET").route_unavailable);
+        assert!(active.network_features().sniff.is_none());
+        std::fs::write(&path, "invalid").unwrap();
+        let broken = Arc::new(bifrost_admin::policy::Center::open(env.data_dir()));
+        assert!(
+            scoped(
+                Arc::new(crate::server::NoOpRulesResolver),
+                broken,
+                "ss",
+                "same"
+            )
+            .resolve(url, "GET")
+            .route_unavailable
+        );
+    }
+
+    struct Routes(SocketAddr);
+    impl RulesResolver for Routes {
+        fn resolve_with_context(
+            &self,
+            url: &str,
+            _: &str,
+            _: &HashMap<String, String>,
+            _: &HashMap<String, String>,
+        ) -> ResolvedRules {
+            match url {
+                "https://route.example:443/" | "http://route.example:80/" => ResolvedRules {
+                    host: Some(self.0.to_string()),
+                    ..Default::default()
+                },
+                "http://rewrite.test:8080/" => ResolvedRules {
+                    host: Some(self.0.to_string()),
+                    route_unavailable: true,
+                    ..Default::default()
+                },
+                "https://local.test/" => ResolvedRules {
+                    proxy: Some(format!("trojan://127.0.0.1:{}?env=LOCAL", self.0.port())),
+                    ..Default::default()
+                },
+                "https://192.0.2.2:443/" => ResolvedRules {
+                    proxy: Some("https://proxy.example".to_string()),
+                    ..Default::default()
+                },
+                _ => ResolvedRules::default(),
+            }
+        }
+    }
+
+    #[test]
+    fn encrypted_rewrite_wins_over_an_unused_selection_for_tcp_and_udp() {
+        let routes = Routes("127.0.0.1:9000".parse().unwrap());
+        for udp in [false, true] {
+            let mut target = address("rewrite.test", 8080).unwrap();
+            let (proxy, _, _) = select_route(&routes, &mut target, udp, None).unwrap();
+            assert!(proxy.is_none());
+            assert_eq!(target, address("127.0.0.1", 9000).unwrap());
+        }
+    }
+
+    #[test]
+    fn encrypted_rewrite_uses_protocol_defaults_and_preserves_explicit_ports() {
+        use bifrost_core::Protocol;
+        struct Rewrite(Protocol, &'static str);
+        impl RulesResolver for Rewrite {
+            fn resolve_with_context(
+                &self,
+                _: &str,
+                _: &str,
+                _: &HashMap<String, String>,
+                _: &HashMap<String, String>,
+            ) -> ResolvedRules {
+                ResolvedRules {
+                    host: Some(self.1.into()),
+                    host_protocol: Some(self.0),
+                    ..Default::default()
+                }
+            }
+        }
+        for (proto, name, expected) in [
+            (Protocol::Https, "backend.test", 443),
+            (Protocol::Ws, "backend.test", 80),
+            (Protocol::Host, "backend.test", 8443),
+            (Protocol::Https, "backend.test:9443", 9443),
+        ] {
+            let mut target = address("origin.test", 8443).unwrap();
+            select_route(&Rewrite(proto, name), &mut target, false, None).unwrap();
+            assert_eq!(target, address("backend.test", expected).unwrap());
+        }
+    }
+
+    #[tokio::test]
+    async fn ip_route_precedence_and_prefix_replay() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dns = DnsResolver::new(false);
+        let routes = Routes(listener.local_addr().unwrap());
+        let mut fixed = address("192.0.2.2", 443).unwrap();
+        assert_eq!(
+            upstream(&routes, &dns, &mut fixed, false, Some("route.example"))
+                .await
+                .unwrap()
+                .0
+                .as_deref(),
+            Some("https://proxy.example")
+        );
+        let mut router = DatagramRouter::new();
+        let peer = listener.local_addr().unwrap();
+        assert!(router
+            .direct(&routes, &dns, peer, fixed, b"test")
+            .await
+            .unwrap()
+            .is_none());
+        assert!(router.reported_unsupported);
+        for value in [
+            None,
+            Some("http://localhost"),
+            Some("https://localhost"),
+            Some("shadowsocks://localhost"),
+            Some("trojan://localhost"),
+        ] {
+            assert!(!transport(value).contains("://"));
+        }
+        crate::ensure_crypto_provider();
+        let config = rustls::ClientConfig::builder()
+            .with_root_certificates(rustls::RootCertStore::empty())
+            .with_no_client_auth();
+        let mut hello = Vec::new();
+        rustls::ClientConnection::new(Arc::new(config), "route.example".try_into().unwrap())
+            .unwrap()
+            .write_tls(&mut hello)
+            .unwrap();
+        for (port, data) in [
+            (443, hello.as_slice()),
+            (80, b"GET / HTTP/1.1\r\nHost: route.example\r\n\r\n"),
+        ] {
+            let mut src = data;
+            let target = address("192.0.2.1", port).unwrap();
+            let (_stream, sent) = connect(&mut src, &routes, &dns, target, "test")
+                .await
+                .unwrap();
+            assert_eq!(sent, data.len() as u64);
+            let mut result = vec![0; data.len()];
+            listener
+                .accept()
+                .await
+                .unwrap()
+                .0
+                .read_exact(&mut result)
+                .await
+                .unwrap();
+            assert_eq!(result, data);
+        }
+    }
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn wildcard_listener_uses_its_ipv6_only_socket_option() {
+        use socket2::{Domain, Socket, Type};
+        for only_v6 in [true, false] {
+            let socket = Socket::new(Domain::IPV6, Type::STREAM, None).unwrap();
+            socket.set_only_v6(only_v6).unwrap();
+            socket.set_nonblocking(true).unwrap();
+            // Only inspect the bind. Do not accept traffic on a wildcard address.
+            socket
+                .bind(&"[::]:0".parse::<SocketAddr>().unwrap().into())
+                .unwrap();
+            let listener = tokio::net::TcpListener::from_std(socket.into()).unwrap();
+            let inner = Arc::new(Routes(listener.local_addr().unwrap()));
+            let routes = listener_rules(inner, "trojan://", &listener).unwrap();
+            let result = routes.resolve("https://local.test/", "CONNECT");
+            assert_eq!(result.proxy.is_some(), only_v6);
+        }
+    }
+
+    #[tokio::test]
+    async fn avoids_only_the_local_encrypted_listener() {
+        let routes = ListenerRules {
+            inner: Arc::new(Routes("127.0.0.1:80".parse().unwrap())),
+            scheme: "trojan://",
+            bound: "0.0.0.0:8444".parse().unwrap(),
+            dual_stack: false,
+            local: vec!["192.0.2.1".parse().unwrap()],
+        };
+        for host in ["localhost", "127.0.0.1", "192.0.2.1"] {
+            assert!(routes.is_self(&format!("trojan://{host}:8444?env=LOCAL")));
+        }
+        for rule in [
+            "trojan://192.0.2.2:8444",
+            "trojan://127.0.0.1:8445",
+            "trojan://exit.example:8444",
+            "shadowsocks://127.0.0.1:8444",
+            "trojan://[::1]:8444",
+            "trojan://%",
+        ] {
+            assert!(!routes.is_self(rule));
+        }
+        let mut wildcard = ListenerRules {
+            bound: "[::]:8444".parse().unwrap(),
+            ..routes
+        };
+        assert!(!wildcard.is_self("trojan://127.0.0.1:8444?env=LOCAL"));
+        wildcard.dual_stack = true;
+        for host in ["127.0.0.1", "192.0.2.1", "[::1]"] {
+            assert!(wildcard.is_self(&format!("trojan://{host}:8444?env=LOCAL")));
+        }
+        assert!(!wildcard.is_self("trojan://192.0.2.2:8444?env=REMOTE"));
+        assert!(!wildcard.is_self("trojan://127.0.0.1:8445?env=OTHER"));
+        assert!(!wildcard.is_self("shadowsocks://127.0.0.1:8444?env=OTHER"));
+        let socket = tokio::net::TcpListener::bind("[::1]:0").await.unwrap();
+        let address = socket.local_addr().unwrap();
+        let wrapped = listener_rules(wildcard.inner, "https://", &socket).unwrap();
+        assert!(wrapped
+            .resolve("https://192.0.2.2:443/", "CONNECT")
+            .proxy
+            .is_some());
+        let listener = ListenerRules {
+            inner: Arc::new(Routes(address)),
+            bound: "[::1]:8444".parse().unwrap(),
+            dual_stack: false,
+            local: vec![],
+            scheme: "trojan://",
+        };
+        assert!(listener.is_self("trojan://[::1]:8444?env=X"));
+    }
+
+    struct DnsRoute(String);
+    impl RulesResolver for DnsRoute {
+        fn resolve_with_context(
+            &self,
+            _: &str,
+            _: &str,
+            _: &HashMap<String, String>,
+            _: &HashMap<String, String>,
+        ) -> ResolvedRules {
+            ResolvedRules {
+                dns_servers: vec![self.0.clone()],
+                ..Default::default()
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn configured_dns_uses_the_selected_server_and_never_leaks_to_system() {
+        let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let rules = DnsRoute(socket.local_addr().unwrap().to_string());
+        let dns = DnsResolver::new(false).with_timeout(Duration::from_secs(2));
+        let responder = tokio::spawn(async move {
+            let mut packet = [0; 2048];
+            loop {
+                let (len, peer) = socket.recv_from(&mut packet).await.unwrap();
+                let end = 12 + packet[12..len].iter().position(|b| *b == 0).unwrap() + 5;
+                let is_a = packet[end - 4..end - 2] == [0, 1];
+                let mut response = packet[..end].to_vec();
+                response[2..12].copy_from_slice(&[0x81, 0x80, 0, 1, 0, is_a as u8, 0, 0, 0, 0]);
+                if is_a {
+                    response.extend_from_slice(&[
+                        0xc0, 12, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 192, 0, 2, 5,
+                    ]);
+                }
+                socket.send_to(&response, peer).await.unwrap();
+            }
+        });
+        for udp in [true, false] {
+            let mut dst = address("probe.example.com", 443).unwrap();
+            assert!(upstream(&rules, &dns, &mut dst, udp, None)
+                .await
+                .unwrap()
+                .0
+                .is_none());
+            assert_eq!(dst, address("192.0.2.5", 443).unwrap());
+        }
+        responder.abort();
+        let mut dst = address("probe.example.com", 443).unwrap();
+        assert!(
+            upstream(&DnsRoute("bad-dns".into()), &dns, &mut dst, false, None)
+                .await
+                .is_err()
+        );
+    }
+}

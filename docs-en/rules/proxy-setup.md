@@ -1,0 +1,164 @@
+> **English** | [中文](../../docs/rules/proxy-setup.md)
+
+# Proxy protocols, accounts and certificates
+
+Use a build that includes [PR #580](https://github.com/bifrost-proxy/bifrost/pull/580). Start the listeners you need on the server, then configure the matching client credentials and trust settings. The examples use Bash and loopback addresses. They leave system proxy and trust settings unchanged.
+
+| Connection | Example port | Client credentials | Certificate |
+| --- | --- | --- | --- |
+| HTTP proxy or HTTPS CONNECT | 9900 | Proxy account, subject to access policy | For passthrough CONNECT the application verifies the destination |
+| SOCKS5 TCP or UDP | 9900 | Same accounts and access policy as HTTP | None |
+| HTTPS proxy | 8443 | An enabled proxy account is required | HTTPS listener CA |
+| Shadowsocks TCP or UDP | 8388 | Method and passphrase or 2022 keys | None |
+| Trojan TCP or UDP | 8444 | Separate shared or per-user password | Trojan listener CA |
+
+## 1. Start a local server
+
+For HTTP and SOCKS5 alone, run just the last line. For other protocols, set the corresponding variables first. The single-user example reads two different passwords with terminal echo disabled. Disable shell tracing. For multiple users, replace the single-user settings as described in step 3 before starting. Keep real credentials out of rules, shell history, logs and repositories.
+
+```bash
+export BIFROST_HTTPS_LISTEN=127.0.0.1:8443
+export BIFROST_HTTPS_NAME=127.0.0.1
+export BIFROST_TROJAN_LISTEN=127.0.0.1:8444
+export BIFROST_TROJAN_NAME=127.0.0.1
+export BIFROST_SS_LISTEN=127.0.0.1:8388
+export BIFROST_SS_METHOD=aes-256-gcm
+read -rs -p 'Shadowsocks: ' BIFROST_SS_PASSWORD && echo
+read -rs -p 'Trojan: ' BIFROST_TROJAN_PASSWORD && echo
+export BIFROST_SS_PASSWORD BIFROST_TROJAN_PASSWORD
+bifrost start -H 127.0.0.1 -p 9900 --access-mode local_only --no-system-proxy --no-intercept --skip-cert-check
+```
+
+The main port accepts both HTTP and SOCKS5 by default. Select HTTP proxy or SOCKS5 in your application and enter `127.0.0.1:9900`. Datagram forwarding requires a SOCKS5 client with `UDP ASSOCIATE` support. Use plain HTTP and SOCKS5 only on trusted networks because the proxy connection is unencrypted. An HTTPS proxy protects the client-to-proxy connection. HTTPS destinations have their own certificate checks.
+
+Loopback listeners accept local clients only. For a separate device, keep the management port on loopback. Bind each dedicated listener to a controlled server address and restrict access to the intended clients. Set `BIFROST_HTTPS_NAME` and `BIFROST_TROJAN_NAME` to the actual DNS name or IP used for each connection. Avoid wildcard bind addresses as certificate names.
+
+## 2. Manage HTTP, SOCKS5 and HTTPS proxy accounts
+
+Open **Settings → Access Control** on the server, enable username and password authentication, add each account and save. Alternatively, open another terminal and use the commands below. The dedicated HTTPS proxy always requires authentication. The main port follows the access policy. Run `bifrost -p 9900 account set-loopback-auth true` to require credentials for local clients too.
+
+```bash
+read -rs -p 'Alice: ' alice_pw && echo
+printf '%s' "$alice_pw" | bifrost -p 9900 account add alice --password-stdin --enable-auth
+unset alice_pw
+read -rs -p 'Bob: ' bob_pw && echo
+printf '%s' "$bob_pw" | bifrost -p 9900 account add bob --password-stdin
+unset bob_pw
+bifrost -p 9900 account list --json
+```
+
+Use a different password for every user. The list shows only whether a password is set. Choose the relevant command below to rotate a password, disable, re-enable or remove an account. Repeated `--proxy-user USER:PASS` startup options override saved accounts for that launch and may expose credentials in process arguments. Prefer standard input or the Web UI.
+
+```bash
+read -rs -p 'Bob: ' new_pw && echo
+printf '%s' "$new_pw" | bifrost -p 9900 account update bob --password-stdin
+unset new_pw
+bifrost -p 9900 account update bob --disable
+bifrost -p 9900 account update bob --enable
+bifrost -p 9900 account remove bob
+```
+
+## 3. Configure multiple Shadowsocks and Trojan users
+
+These protocols manage their own credentials independently of the accounts above. Inject the real values through a protected launch environment. Stop the original instance, update the environment using this template and run the last command in step 1 again. Restart after removing a user or rotating credentials.
+
+```bash
+export BIFROST_SS_METHOD=2022-blake3-aes-128-gcm
+export BIFROST_SS_PASSWORD='<server-key>'
+export BIFROST_SS_USERS='{"alice":"<alice-key>","bob":"<bob-key>"}'
+unset BIFROST_TROJAN_PASSWORD
+export BIFROST_TROJAN_USERS='{"alice":"<alice-password>","bob":"<bob-password>"}'
+```
+
+- **Shadowsocks** supports multiple users with the 2022 AES-128 and AES-256 methods. Each server and user key is Base64-encoded random data. Use 16 bytes for AES-128 or 32 bytes for AES-256. Run `openssl rand -base64 16` or `openssl rand -base64 32` independently for each key, directing output to protected secret storage. Set the client password to `server-key:user-key`. Traditional AEAD and 2022 ChaCha20 are single-user only.
+- **Trojan** requires `BIFROST_TROJAN_PASSWORD` to be unset in multi-user mode. Alice supplies only her own password, with no username or server key. Use distinct nonempty names and credentials in each JSON object.
+
+## 4. Obtain and verify public CAs
+
+On the server, open **Settings → Access Control → Proxy certificates**. Check the address and certificate name for each protocol. Copy the complete `ca-sha256=` value, expand the PEM or download the public CA. All accounts on one listener share its CA. Rotating a password leaves the CA unchanged.
+
+```bash
+bifrost -p 9900 account certificates
+bifrost -p 9900 account certificates --protocol https --pin-only
+bifrost -p 9900 account certificates --protocol trojan --pin-only
+bifrost -p 9900 account certificates --protocol https --output ./https-ca.crt
+bifrost -p 9900 account certificates --protocol trojan --output ./trojan-ca.crt
+openssl x509 -in ./trojan-ca.crt -outform DER | openssl dgst -sha256
+```
+
+### First HTTPS WebUI visit
+
+Verify the SSH host identity first. Download the HTTPS CA through the loopback admin page over SSH forwarding, or run the first command locally to save the CA directly. Replace 9900 with the server’s main port.
+
+```bash
+ssh user@server 'bifrost -p 9900 account certificates --protocol https --output -' > bifrost-https-ca.crt
+ssh user@server 'bifrost -p 9900 account certificates --protocol https --pin-only'
+openssl x509 -in bifrost-https-ca.crt -outform DER | openssl dgst -sha256
+```
+
+Compare the 64 hex digits from the last two commands. Only if they match, trust this CA for websites in a dedicated browser profile with a separate trust store. Only trust servers you control, since a CA can sign certificates for other sites. Open `https://<BIFROST_HTTPS_NAME>:<HTTPS port>/_bifrost/` with the IP or DNS name on the certificate. Remote administration still requires enabling access and signing in. Restarts with the same data directory and leaf renewals preserve trust. Remove old trust and verify again when the CA changes.
+
+`--output -` writes the PEM to stdout. A file path creates a new file only. `--json` lists the public PEMs and pins. Offline, read `https-proxy/ca.crt` and `trojan/ca.crt` under the data directory, which defaults to `~/.bifrost` and can be set with `BIFROST_DATA_DIR`. Never share `ca.key`. Verify the SHA-256 digest of the DER certificate through a trusted channel. Its 64 hex digits should match the CLI output. Third-party clients can trust the appropriate CA within their proxy profile. Avoid installing proxy CAs as system roots. The interception certificate exported by `bifrost ca export` serves a separate purpose.
+
+Bifrost creates independent CAs on first start and rotates leaf certificates and keys every 24 hours. CA pins survive leaf rotation. If a CA changes, redistribute its verified pin. A fixed leaf pin with `pin-sha256=` requires a new check after each rotation.
+
+## 5. Configure the Bifrost client and routing rules
+
+Set these client variables in a separate terminal. The example matches the single-user server in step 1. Replace the placeholders with the real values. Use the two complete pins from step 4, including the prefix only once. A client running on the same machine needs its own data directory and port. On another device, replace the example addresses consistently with the server addresses.
+
+```bash
+export BIFROST_PROXY_EDGE_ENDPOINT=https://127.0.0.1:8443
+export BIFROST_PROXY_EDGE_USERNAME=alice
+export BIFROST_PROXY_EDGE_PASSWORD='<alice-proxy-password>'
+export BIFROST_PROXY_EDGE_PIN='ca-sha256=<https-ca-digest>'
+
+export BIFROST_PROXY_SS_ENDPOINT=shadowsocks://127.0.0.1:8388
+export BIFROST_PROXY_SS_METHOD=aes-256-gcm
+export BIFROST_PROXY_SS_PASSWORD='<shadowsocks-password>'
+
+export BIFROST_PROXY_TR_ENDPOINT=trojan://127.0.0.1:8444
+export BIFROST_PROXY_TR_PASSWORD='<trojan-password>'
+export BIFROST_PROXY_TR_PIN='ca-sha256=<trojan-ca-digest>'
+```
+
+For multiple users, set `BIFROST_PROXY_SS_METHOD` to the server's 2022 method, `BIFROST_PROXY_SS_PASSWORD` to `<server-key>:<alice-key>` and `BIFROST_PROXY_TR_PASSWORD` to Alice's Trojan password. Save these rules in `proxy-rules.txt` and replace the example targets with domains you are authorized to use.
+
+```txt
+api.example.com proxy-https://127.0.0.1:8443?env=EDGE
+files.example.com shadowsocks://127.0.0.1:8388?env=SS
+media.example.com trojan://127.0.0.1:8444?env=TR
+```
+
+```bash
+BIFROST_DATA_DIR="$HOME/.bifrost-client" bifrost start -H 127.0.0.1 -p 9901 --rules-file ./proxy-rules.txt --no-system-proxy --no-intercept --skip-cert-check
+```
+
+Point your application's HTTP or SOCKS5 proxy to `127.0.0.1:9901` and open a matching destination. Check the destination and matched rules in the client's traffic list. For UDP, check the request count and uploaded and downloaded payload bytes on the same session.
+
+### Select the next hop at an encrypted listener
+
+Load ordinary text rules on the Trojan or Shadowsocks ingress. Replace these example addresses and configure the EAST and WEST profiles as above.
+
+```text
+east.example trojan://192.0.2.10:8444?env=EAST
+west.example shadowsocks://192.0.2.20:8388?env=WEST
+```
+
+Wildcard host rules without a port also match explicit ports. For example, `**.example.com` matches `api.v1.example.com:443`. Use `**.example.com:443` to restrict the rule to port 443.
+
+The listener checks the supplied address first. For IP destinations without a host or proxy match, TCP ports 80 and 443 allow up to 500 ms for HTTP Host or TLS SNI. UDP port 443 checks visible QUIC v1/v2 Initial SNI. A name selects rules only. The original address is retained unless an explicit host rule rewrites it. ECH can hide the inner name. Prefer sending the domain from the client.
+
+An active host override takes precedence. Unmatched traffic stays direct. Proxied domains are resolved at the exit. Direct domains honor dns:// rules and fail if all selected resolvers fail. A proxy pointing back to the same protocol, local listener address and port represents a completed hop. Avoid cycles between different servers.
+
+TCP supports HTTP, HTTPS, Shadowsocks and Trojan upstreams. Use Shadowsocks or Trojan for UDP. HTTP CONNECT cannot carry UDP. Matching datagrams are dropped with a warning. Failed upstreams never fall back to direct.
+
+### Diagnose routing
+
+Temporarily start with `RUST_LOG=warn,bifrost_proxy::proxy::encrypted=trace,bifrost_proxy::proxy::socks::udp=debug`. Check `encrypted ingress` for the name source and `encrypted route` for the destination, outbound protocol and TCP connect timing. Local connection success does not prove delivery. Check the exit logs, response status and byte counts in `encrypted relay finished`. Look for failures at dns, connect or udp_associate. Disable verbose logs after troubleshooting because they include destinations.
+
+## Troubleshooting
+
+- **Empty certificate list**. Check the server's management port and confirm that the HTTPS or Trojan listener started. Shadowsocks alone produces no certificates.
+- **Proxy status 407**. Check the authentication switch, account status and client password. The Web UI login and proxy credentials are separate.
+- **Certificate validation fails**. Check the protocol, hostname, system clock and CA pin. HTTPS and Trojan pins are distinct. Destination certificate verification is independent.
+- **Rule does not match**. Use uppercase letters, digits and underscores after `?env=`. Match the proxy scheme, host and port in `ENDPOINT`, omitting query parameters. Restart after environment changes. See [Routing rules](./routing.md).

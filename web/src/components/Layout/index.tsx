@@ -4,6 +4,7 @@ import {
   GlobalOutlined,
   DashboardOutlined,
   FileTextOutlined,
+  BranchesOutlined,
   SettingOutlined,
   DatabaseOutlined,
   CodeOutlined,
@@ -110,6 +111,7 @@ export default function AppLayout() {
       { key: "/traffic", icon: <GlobalOutlined />, navId: "Network", label: t("app.navTraffic") },
       { key: "/replay", icon: <ThunderboltOutlined />, navId: "Replay", label: t("app.navReplay") },
       { key: "/rules", icon: <FileTextOutlined />, navId: "Rules", label: t("app.navRules") },
+      { key: "/policy", icon: <BranchesOutlined />, navId: "Policy", label: t("app.navPolicy") },
       { key: "/values", icon: <DatabaseOutlined />, navId: "Values", label: t("app.navValues") },
       { key: "/scripts", icon: <CodeOutlined />, navId: "Scripts", label: t("app.navScripts") },
       { key: "/ai", icon: <RobotOutlined />, navId: "AI", label: t("app.navAi") },
@@ -502,25 +504,31 @@ export default function AppLayout() {
             {menuItems.filter((item) => !item.hidden).map((item) => {
               const active = isActive(item.key);
               return (
-                <div
+                <button
+                  type="button"
+                  aria-current={active ? "page" : undefined}
+                  aria-label={item.label}
                   key={item.key}
                   data-testid="app-sidebar-nav-item"
                   data-nav-label={item.navId}
                   data-nav-key={item.key}
                   style={{
+                    backgroundColor: "transparent",
+                    border: 0,
+                    outlineOffset: -3,
                     ...styles.menuItem,
                     ...(active ? styles.menuItemActive : {}),
                   }}
                   onClick={() => handleClick(item.key)}
                 >
-                  {active && <div style={styles.activeBorder as CSSProperties} />}
-                  <div data-testid="app-sidebar-nav-icon" style={styles.menuItemIcon}>
+                  {active && <span style={styles.activeBorder as CSSProperties} />}
+                  <span data-testid="app-sidebar-nav-icon" style={styles.menuItemIcon}>
                     {renderMenuIcon(item)}
-                  </div>
-                  <div data-testid="app-sidebar-nav-label" style={styles.menuItemLabel}>
+                  </span>
+                  <span data-testid="app-sidebar-nav-label" style={styles.menuItemLabel}>
                     {item.label}
-                  </div>
-                </div>
+                  </span>
+                </button>
               );
             })}
           </div>

@@ -16,6 +16,37 @@ use super::{
 use crate::network;
 use crate::state::SharedAdminState;
 
+/// Public trust material for one live transport. Rebuild PEM from the
+/// certificate DER only: the input file may contain other PEM sections.
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct ProxyCertificate {
+    pub protocol: String,
+    pub address: SocketAddr,
+    pub server_name: String,
+    pub ca_pin: String,
+    pub ca_pem: String,
+}
+
+impl ProxyCertificate {
+    pub fn new(protocol: &str, address: SocketAddr, server_name: &str, der: &[u8]) -> Self {
+        use base64::{engine::general_purpose::STANDARD, Engine};
+        let encoded = STANDARD.encode(der);
+        let mut ca_pem = String::from("-----BEGIN CERTIFICATE-----\n");
+        for line in encoded.as_bytes().chunks(64) {
+            ca_pem.push_str(std::str::from_utf8(line).expect("Base64 is ASCII"));
+            ca_pem.push('\n');
+        }
+        ca_pem.push_str("-----END CERTIFICATE-----\n");
+        Self {
+            protocol: protocol.to_owned(),
+            address,
+            server_name: server_name.to_owned(),
+            ca_pin: format!("ca-sha256={:x}", Sha256::digest(der)),
+            ca_pem,
+        }
+    }
+}
+
 #[derive(Serialize)]
 struct CertInfo {
     available: bool,
@@ -56,6 +87,10 @@ pub async fn handle_cert(
     match path {
         "/api/cert" | "/api/cert/" | "/api/cert/info" => match method {
             Method::GET => get_cert_info(req, state).await,
+            _ => method_not_allowed(),
+        },
+        "/api/cert/proxy" => match method {
+            Method::GET => json_response(&*state.proxy_certificates.read()),
             _ => method_not_allowed(),
         },
         "/api/cert/install" | "/api/cert/install/" => match method {

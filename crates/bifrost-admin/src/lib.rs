@@ -111,6 +111,7 @@ pub mod voice {
     };
     pub use crate::handlers::voice_stateful::{run_stateful_worker_stdio, StatefulVoiceConfig};
 }
+pub use handlers::cert::ProxyCertificate;
 pub use ip_tls_pending::{IpTlsPendingManager, PendingIpTls, PendingIpTlsEvent};
 pub use metrics::{
     start_metrics_collector_task, MetricsCollector, MetricsSnapshot, TrafficType,
@@ -191,3 +192,4 @@ pub const TRUST_PROBE_PUBLIC_PATH_PREFIX: &str = "/_bifrost/public/trust-probe";
 pub const TRUST_PROBE_SHORT_PUBLIC_PATH: &str = "/_bifrost/tp";
 
 pub use handlers::rule_share_confirm::rule_share_error_response;
+pub mod policy;

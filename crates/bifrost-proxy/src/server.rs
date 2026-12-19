@@ -1,10 +1,13 @@
 mod admin_routing;
+mod https_listener;
 use admin_routing::{admin_routing_decision, is_devtools_bridge_admin_path};
 #[cfg(test)]
 use admin_routing::{
     is_admin_virtual_host_request, is_proxy_request_targeting_other,
     is_proxy_request_to_other_for_admin_routing,
 };
+pub(crate) use https_listener::SecureProxy;
+pub use https_listener::{ExtraListeners, HttpsListener};
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -52,12 +55,11 @@ use crate::proxy::http::{
 use crate::proxy::socks::{SocksConfig, SocksHandler, SocksServer, UdpRelay};
 use crate::unified::{DetectedProtocol, PeekableStream};
 use crate::utils::logging::RequestContext;
-#[cfg(test)]
-use crate::utils::process_info::ClientProcess;
 use crate::utils::process_info::{
     app_policy_process_resolution_retry_config, resolve_client_process_async_for_connection_shared,
     resolve_client_process_async_for_connection_with_retry_shared,
-    spawn_async_process_resolver_with_finish, ConnectionProcessState, PROCESS_RESOLVER,
+    spawn_async_process_resolver_with_finish, ClientProcess, ConnectionProcessState,
+    PROCESS_RESOLVER,
 };
 use bifrost_core::{
     AccessControlConfig, AccessDecision, AccessMode, ClientAccessControl, ProxyAuthRateLimiter,
@@ -144,22 +146,38 @@ fn is_noisy_connection_close(err_debug: &str, err_display: &str) -> bool {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ClientProcessResolutionMode {
-    SkipAdmin,
+    Skip,
     SyncAppPolicy,
     Normal,
 }
 
+// HTTP and CONNECT must record the same winner if a late lookup races
+// with another request on this connection.
+pub(crate) fn backfill_client_process(
+    state: &AdminState,
+    connection: &ConnectionProcessState,
+    id: &str,
+    process: ClientProcess,
+) -> Arc<ClientProcess> {
+    let owner = connection.store(Arc::new(process));
+    state.update_client_process(id, owner.name.clone(), owner.pid, owner.path.clone());
+    owner
+}
+
 fn client_process_resolution_mode(
     routes_to_admin: bool,
+    policy_only: bool,
     method: &Method,
     tls_intercept_config: Option<&TlsInterceptConfig>,
 ) -> ClientProcessResolutionMode {
     if routes_to_admin {
-        ClientProcessResolutionMode::SkipAdmin
+        ClientProcessResolutionMode::Skip
     } else if method == Method::CONNECT
         && tls_intercept_config.is_some_and(requires_client_app_for_tls_decision)
     {
         ClientProcessResolutionMode::SyncAppPolicy
+    } else if policy_only {
+        ClientProcessResolutionMode::Skip
     } else {
         ClientProcessResolutionMode::Normal
     }
@@ -459,8 +477,19 @@ pub struct DevtoolsRule {
     pub raw_value: String,
 }
 
+/// Feedback for one proxy selection. Never report origin errors here.
+pub trait UpstreamFeedback: Send + Sync + std::fmt::Debug {
+    fn failed(&self);
+}
+
+pub type SelectionFeedback = Option<Arc<dyn UpstreamFeedback>>;
+
 #[derive(Debug, Clone, Default)]
 pub struct ResolvedRules {
+    pub upstream_feedback: SelectionFeedback,
+    pub route_unavailable: bool,
+    /// A missing required snapshot blocks every route, including host rewrites.
+    pub subscription_unavailable: bool,
     pub host: Option<String>,
     pub host_protocol: Option<Protocol>,
     pub proxy: Option<String>,
@@ -572,7 +601,64 @@ pub enum HeaderReplaceTarget {
     Response,
 }
 
+impl ResolvedRules {
+    /// An explicit scheme supplies a default port. Bare host rewrites only replace the name.
+    pub(crate) fn rewrite_port(&self, original: u16) -> u16 {
+        match self.host_protocol {
+            Some(Protocol::Http | Protocol::Ws) => 80,
+            Some(Protocol::Https | Protocol::Wss | Protocol::Tunnel) => 443,
+            _ => original,
+        }
+    }
+
+    fn has_active_host_rewrite(&self) -> bool {
+        !self.ignored.all
+            && !self.ignored.host
+            && self
+                .host
+                .as_deref()
+                .and_then(crate::proxy::http::parse_host_rule)
+                .is_some()
+    }
+
+    // Keep failures on the candidate until route merging is done. A rewrite
+    // supersedes an unused selection but still requires every subscription.
+    pub(crate) fn effective_route_unavailable(&self) -> bool {
+        self.subscription_unavailable || (self.route_unavailable && !self.has_active_host_rewrite())
+    }
+
+    pub(crate) fn check_route(&self) -> Result<()> {
+        if self.effective_route_unavailable() {
+            tracing::warn!(
+                stage = "route",
+                "subscription or selected upstream unavailable; refusing direct fallback"
+            );
+            return Err(BifrostError::Network("Route unavailable".into()));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Default, Debug, Clone, Copy)]
+pub struct NetworkFeatures {
+    pub process_info: Option<bool>,
+    pub sniff: Option<bool>,
+}
+
+impl NetworkFeatures {
+    pub(crate) fn policy_only(self) -> bool {
+        self.process_info.map_or_else(
+            crate::utils::process_info::policy_only_attribution,
+            |enabled| !enabled,
+        )
+    }
+}
+
 pub trait RulesResolver: Send + Sync {
+    fn network_features(&self) -> NetworkFeatures {
+        NetworkFeatures::default()
+    }
+
     fn values(&self) -> std::collections::HashMap<String, String> {
         std::collections::HashMap::new()
     }
@@ -679,7 +765,6 @@ pub struct ProxyServer {
     tls_config: Arc<TlsConfig>,
     admin_state: Option<Arc<AdminState>>,
     push_manager: Option<SharedPushManager>,
-    admin_security_config: AdminSecurityConfig,
     access_control: Arc<RwLock<ClientAccessControl>>,
     dns_resolver: Arc<DnsResolver>,
     udp_relay_addr: Arc<RwLock<Option<SocketAddr>>>,
@@ -705,7 +790,6 @@ fn enable_client_nodelay(socket: &Socket, peer_addr: SocketAddr) {
 
 impl ProxyServer {
     pub fn new(config: ProxyConfig) -> Self {
-        let admin_security_config = AdminSecurityConfig::new(config.port);
         let access_config = AccessControlConfig {
             mode: config.access_mode,
             whitelist: config.client_whitelist.clone(),
@@ -722,7 +806,6 @@ impl ProxyServer {
             tls_config: Arc::new(TlsConfig::default()),
             admin_state: None,
             push_manager: None,
-            admin_security_config,
             access_control,
             dns_resolver,
             udp_relay_addr: Arc::new(RwLock::new(None)),
@@ -863,9 +946,14 @@ impl ProxyServer {
 
         if self.config.enable_socks {
             let udp_addr = SocketAddr::new(addr.ip(), addr.port());
-            let mut udp_relay = UdpRelay::new(udp_addr)
-                .with_rules(Arc::clone(&self.rules))
-                .with_access_control(Arc::clone(&self.access_control));
+            let make_relay = |address| {
+                UdpRelay::new(address)
+                    .with_dns_resolver(Arc::clone(&self.dns_resolver))
+                    .with_rules(Arc::clone(&self.rules))
+                    .with_admin_state(self.admin_state.clone())
+                    .with_access_control(Arc::clone(&self.access_control))
+            };
+            let mut udp_relay = make_relay(udp_addr);
             let udp_relay_started_addr = match udp_relay.start().await {
                 Ok(started_addr) => started_addr,
                 Err(error) if is_udp_relay_fallback_bind_error(&error) => {
@@ -874,9 +962,7 @@ impl ProxyServer {
                         "UDP relay failed to bind on {}; retrying with an ephemeral port: {}",
                         udp_addr, error
                     );
-                    udp_relay = UdpRelay::new(fallback_addr)
-                        .with_rules(Arc::clone(&self.rules))
-                        .with_access_control(Arc::clone(&self.access_control));
+                    udp_relay = make_relay(fallback_addr);
                     udp_relay.start().await?
                 }
                 Err(error) => return Err(error),
@@ -948,6 +1034,15 @@ impl ProxyServer {
     }
 
     pub async fn serve(&self, listener: TcpListener) -> Result<()> {
+        self.serve_transport(listener, None).await
+    }
+
+    async fn serve_transport(
+        &self,
+        listener: TcpListener,
+        acceptor: Option<tokio_rustls::TlsAcceptor>,
+    ) -> Result<()> {
+        let listener_security = AdminSecurityConfig::new(listener.local_addr()?.port());
         const MAX_CONNECTIONS: usize = 10000;
         const EMFILE_BACKOFF_MS: u64 = 2000;
         const GENERAL_BACKOFF_MS: u64 = 500;
@@ -1075,14 +1170,15 @@ impl ProxyServer {
             let proxy_config = self.config.clone();
             let admin_state = self.admin_state.clone();
             let push_manager = self.push_manager.clone();
-            let admin_security_config = self.admin_security_config.clone();
+            let admin_security_config = listener_security.clone();
             let dns_resolver = Arc::clone(&self.dns_resolver);
             let access_control = Arc::clone(&self.access_control);
             let initial_generation = {
                 let ac = self.access_control.read().await;
                 ac.generation()
             };
-            let enable_socks = self.config.enable_socks;
+            let acceptor = acceptor.clone();
+            let enable_socks = acceptor.is_none() && self.config.enable_socks;
             let socks5_auth_required = self.config.socks5_auth_required;
             let socks5_username = self.config.socks5_username.clone();
             let socks5_password = self.config.socks5_password.clone();
@@ -1144,6 +1240,7 @@ impl ProxyServer {
                         }
                         handle_http_connection(
                             peekable.into_inner(),
+                            None,
                             peer_addr,
                             rules,
                             tls_config,
@@ -1160,6 +1257,7 @@ impl ProxyServer {
                     } else {
                         handle_http_connection(
                             stream,
+                            acceptor,
                             peer_addr,
                             rules,
                             tls_config,
@@ -1199,6 +1297,7 @@ impl ProxyServer {
 #[allow(clippy::too_many_arguments)]
 async fn handle_http_connection(
     stream: TcpStream,
+    acceptor: Option<tokio_rustls::TlsAcceptor>,
     peer_addr: SocketAddr,
     rules: Arc<dyn RulesResolver>,
     tls_config: Arc<TlsConfig>,
@@ -1222,6 +1321,15 @@ async fn handle_http_connection(
             peer_addr
         }
     };
+    let secure = acceptor.is_some();
+    let stream = if let Some(acceptor) = acceptor {
+        match tokio::time::timeout(Duration::from_secs(10), acceptor.accept(stream)).await {
+            Ok(Ok(tls)) => tokio_util::either::Either::Right(Box::new(tls)),
+            _ => return,
+        }
+    } else {
+        tokio_util::either::Either::Left(stream)
+    };
     let io = TokioIo::new(stream);
     let client_process_state = Arc::new(ConnectionProcessState::default());
 
@@ -1235,7 +1343,10 @@ async fn handle_http_connection(
         proxy_config.http1_max_header_size
     };
 
-    let service = service_fn(move |req: Request<Incoming>| {
+    let service = service_fn(move |mut req: Request<Incoming>| {
+        if secure {
+            req.extensions_mut().insert(SecureProxy);
+        }
         let rules = Arc::clone(&rules);
         let tls_config = Arc::clone(&tls_config);
         let proxy_config = proxy_config.clone();
@@ -1335,20 +1446,20 @@ async fn handle_request(
     };
     let process_resolution_mode = client_process_resolution_mode(
         admin_routing.routes_to_admin,
+        rules.network_features().policy_only(),
         &method,
         connect_tls_intercept_config.as_ref(),
     );
     let mut ctx = RequestContext::new()
         .with_client_ip(peer_addr.ip().to_string())
-        .with_port(proxy_config.port);
-    let cached_client_process = if process_resolution_mode == ClientProcessResolutionMode::SkipAdmin
-    {
+        .with_port(admin_security_config.listen_port);
+    let cached_client_process = if process_resolution_mode == ClientProcessResolutionMode::Skip {
         None
     } else {
         client_process_state.cached()
     };
 
-    let client_process = if process_resolution_mode == ClientProcessResolutionMode::SkipAdmin {
+    let client_process = if process_resolution_mode == ClientProcessResolutionMode::Skip {
         None
     } else if let Some(client_process) = cached_client_process {
         Some(client_process)
@@ -1406,48 +1517,29 @@ async fn handle_request(
                 resolve_client_process_async_for_connection_shared(&peer_addr, &local_addr).await
             })
             .await;
-        let client_process = if client_process.is_some() {
-            client_process
-        } else if is_local_client {
-            let mut resolved = None;
-            for _ in 0..20 {
-                tokio::time::sleep(Duration::from_millis(50)).await;
-                if let Some(process) = client_process_state.cached() {
-                    resolved = Some(process);
-                    break;
+        // The foreground leader has finished. Start the bounded backfill now
+        // instead of polling a cache no one may be populating.
+        if client_process.is_none() && is_local_client {
+            if let Some(state) = admin_state.clone() {
+                let should_spawn = client_process_state.try_start_background_resolution();
+                if should_spawn {
+                    let record_id = ctx.id_str();
+                    let state_for_success = Arc::clone(&client_process_state);
+                    let state_for_finish = Arc::clone(&client_process_state);
+                    spawn_async_process_resolver_with_finish(
+                        peer_addr,
+                        local_addr,
+                        record_id.to_string(),
+                        move |id, process| {
+                            backfill_client_process(&state, &state_for_success, &id, process);
+                        },
+                        move || {
+                            state_for_finish.finish_background_resolution();
+                        },
+                    );
                 }
             }
-            if resolved.is_none() {
-                if let Some(state) = admin_state.clone() {
-                    let should_spawn = client_process_state.try_start_background_resolution();
-                    if should_spawn {
-                        let record_id = ctx.id_str();
-                        let state_for_success = Arc::clone(&client_process_state);
-                        let state_for_finish = Arc::clone(&client_process_state);
-                        spawn_async_process_resolver_with_finish(
-                            peer_addr,
-                            local_addr,
-                            record_id.to_string(),
-                            move |id, process| {
-                                let process = state_for_success.store(Arc::new(process));
-                                state.update_client_process(
-                                    &id,
-                                    process.name.clone(),
-                                    process.pid,
-                                    process.path.clone(),
-                                );
-                            },
-                            move || {
-                                state_for_finish.finish_background_resolution();
-                            },
-                        );
-                    }
-                }
-            }
-            resolved
-        } else {
-            None
-        };
+        }
         client_process
     };
     let (client_app, client_pid, client_path) = client_process
@@ -1682,7 +1774,7 @@ async fn handle_request(
         ac.has_userpass_auth()
     };
 
-    if !is_loopback || has_userpass {
+    if !is_loopback || has_userpass || req.extensions().get::<SecureProxy>().is_some() {
         match authorize_proxy_request(
             &req,
             peer_addr,
@@ -1889,7 +1981,11 @@ async fn authorize_proxy_request(
         (decision, has_userpass, loopback_requires_auth)
     };
 
-    if matches!(decision, AccessDecision::Allow) && !loopback_requires_auth {
+    if req.extensions().get::<SecureProxy>().is_some() {
+        if !has_userpass {
+            return Err(proxy_auth_required_response());
+        }
+    } else if matches!(decision, AccessDecision::Allow) && !loopback_requires_auth {
         return Ok(None);
     }
 
@@ -2386,13 +2482,39 @@ mod tests {
     }
 
     #[test]
+    fn delayed_http_backfill_keeps_the_first_connection_owner_in_traffic() {
+        let harness = bifrost_admin::test_support::TestAdminState::builder().build();
+        let state = harness.state();
+        let connection = ConnectionProcessState::default();
+        for pid in [1234, 5678] {
+            let id = format!("req-{pid}");
+            state.record_traffic(bifrost_admin::TrafficRecord::new(
+                id.clone(),
+                "GET".to_string(),
+                "http://test.invalid/".to_string(),
+            ));
+            let process = ClientProcess {
+                pid,
+                name: format!("client-{pid}"),
+                path: Some(format!("/tmp/client-{pid}")),
+            };
+            let owner = backfill_client_process(&state, &connection, &id, process);
+            assert_eq!(owner.pid, 1234);
+            let record = harness.traffic_db.get_by_id(&id).unwrap();
+            assert_eq!(record.client_pid, Some(1234));
+            assert_eq!(record.client_app.as_deref(), Some("client-1234"));
+            assert_eq!(record.client_path.as_deref(), Some("/tmp/client-1234"));
+        }
+    }
+
+    #[test]
     fn test_client_process_resolution_mode_uses_admin_routing_decision() {
         assert_eq!(
-            client_process_resolution_mode(true, &Method::GET, None),
-            ClientProcessResolutionMode::SkipAdmin
+            client_process_resolution_mode(true, false, &Method::GET, None),
+            ClientProcessResolutionMode::Skip
         );
         assert_eq!(
-            client_process_resolution_mode(false, &Method::GET, None),
+            client_process_resolution_mode(false, false, &Method::GET, None),
             ClientProcessResolutionMode::Normal
         );
     }
@@ -2534,11 +2656,23 @@ mod tests {
             unsafe_ssl: false,
         };
         assert_eq!(
-            client_process_resolution_mode(false, &Method::CONNECT, Some(&config)),
+            client_process_resolution_mode(false, false, &Method::CONNECT, Some(&config)),
             ClientProcessResolutionMode::SyncAppPolicy
         );
         assert_eq!(
-            client_process_resolution_mode(false, &Method::GET, Some(&config)),
+            client_process_resolution_mode(false, true, &Method::CONNECT, Some(&config)),
+            ClientProcessResolutionMode::SyncAppPolicy
+        );
+        assert_eq!(
+            client_process_resolution_mode(false, true, &Method::GET, None),
+            ClientProcessResolutionMode::Skip
+        );
+        assert_eq!(
+            client_process_resolution_mode(false, true, &Method::CONNECT, None),
+            ClientProcessResolutionMode::Skip
+        );
+        assert_eq!(
+            client_process_resolution_mode(false, false, &Method::GET, Some(&config)),
             ClientProcessResolutionMode::Normal
         );
     }

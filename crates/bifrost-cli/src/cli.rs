@@ -356,6 +356,12 @@ pub enum Commands {
         super_performance_mode: bool,
         #[arg(
             long,
+            value_name = "full|policy-only",
+            help = "Set optional process attribution for this run. Standalone enable://processInfo or disable://processInfo rules take precedence. Application TLS policy stays active."
+        )]
+        process_attribution: Option<bifrost_storage::ProcessAttribution>,
+        #[arg(
+            long,
             conflicts_with = "disable_badge_injection",
             help = "Enable injecting Bifrost badge into HTML pages"
         )]
@@ -488,6 +494,11 @@ pub enum Commands {
     Port {
         #[command(subcommand)]
         action: PortCommands,
+    },
+    /// Manage versioned routing policies for encrypted listeners
+    Policy {
+        #[command(subcommand)]
+        action: PolicyCommands,
     },
     #[command(about = "Manage CA certificates")]
     Ca {
@@ -2414,6 +2425,22 @@ pub enum WhitelistCommands {
 
 #[derive(Subcommand, Clone)]
 pub enum AccountCommands {
+    #[command(about = "Show the public CAs for active HTTPS proxy and Trojan listeners")]
+    Certificates {
+        #[arg(long, value_parser = ["https", "trojan"], help = "Select a listener protocol")]
+        protocol: Option<String>,
+        #[arg(long, requires = "protocol", conflicts_with_all = ["json", "pin_only"], help = "Save the public CA to a new PEM file or use - for stdout")]
+        output: Option<PathBuf>,
+        #[arg(
+            long,
+            requires = "protocol",
+            conflicts_with = "json",
+            help = "Print only the ca-sha256 profile value"
+        )]
+        pin_only: bool,
+        #[arg(long, help = "Include public PEM certificates in JSON output")]
+        json: bool,
+    },
     #[command(about = "List proxy username/password accounts")]
     List {
         #[arg(long, help = "Output in JSON format")]
@@ -2890,4 +2917,47 @@ pub use remote::*;
 pub struct ImportArgs {
     pub file: PathBuf,
     pub detect_only: bool,
+}
+
+#[derive(Subcommand, Debug, Clone)]
+pub enum PolicyCommands {
+    /// Read per-account decision counters for the active revision
+    Stats,
+    /// Print the active policy document as JSON
+    Show,
+    /// List retained revisions
+    History,
+    /// Validate a policy document without modifying runtime state
+    Validate { file: PathBuf },
+    /// Compare a local policy document to the active revision
+    Diff { file: PathBuf },
+    /// Publish JSON using optimistic concurrency
+    Publish {
+        file: PathBuf,
+        #[arg(long)]
+        revision: u64,
+    },
+    /// Restore a retained revision as a new publication
+    Rollback {
+        to: u64,
+        #[arg(long)]
+        revision: u64,
+    },
+    /// Predict the policy decision before legacy listener rules
+    Explain {
+        #[arg(long)]
+        user: String,
+        #[arg(long, default_value = "trojan")]
+        protocol: String,
+        #[arg(long)]
+        host: String,
+    },
+    /// Register or replace a single entity (JSON file) and publish it atomically
+    Put {
+        #[arg(value_parser=["nodes","sets","groups","routes","bindings"])]
+        kind: String,
+        file: PathBuf,
+        #[arg(long)]
+        revision: u64,
+    },
 }

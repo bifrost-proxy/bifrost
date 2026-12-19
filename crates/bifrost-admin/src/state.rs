@@ -1,3 +1,4 @@
+mod rule_publication;
 mod runtime;
 mod system_proxy;
 #[cfg(test)]
@@ -177,6 +178,7 @@ pub struct AdminState {
     pub metrics_collector: SharedMetricsCollector,
     process_resolver_diagnostics: ParkingRwLock<Option<Arc<ProcessResolverDiagnostics>>>,
     pub rules_storage: RulesStorage,
+    rule_waiters: rule_publication::Waiters,
     pub values_storage: Option<SharedValuesStorage>,
     pub auth_db: Option<SharedAuthDb>,
     pub access_control: Option<SharedAccessControl>,
@@ -186,6 +188,8 @@ pub struct AdminState {
     pub start_time: u64,
     port: AtomicU16,
     pub ca_cert_path: Option<PathBuf>,
+    pub policies: std::sync::Arc<crate::policy::Center>,
+    pub proxy_certificates: ParkingRwLock<Vec<crate::ProxyCertificate>>,
     pub system_proxy_manager: Option<SharedSystemProxyManager>,
     pub connection_monitor: SharedConnectionMonitor,
     pub sse_hub: Arc<SseHub>,
@@ -249,6 +253,7 @@ impl AdminState {
             metrics_collector: Arc::new(MetricsCollector::default()),
             process_resolver_diagnostics: ParkingRwLock::new(None),
             rules_storage,
+            rule_waiters: Default::default(),
             values_storage: None,
             auth_db: None,
             access_control: None,
@@ -258,6 +263,8 @@ impl AdminState {
             start_time: chrono::Utc::now().timestamp() as u64,
             port: AtomicU16::new(port),
             ca_cert_path: None,
+            policies: Default::default(),
+            proxy_certificates: ParkingRwLock::default(),
             system_proxy_manager: None,
             connection_monitor: Arc::new(ConnectionMonitor::new()),
             sse_hub: SseHub::new(),

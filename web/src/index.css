@@ -340,6 +340,12 @@ mark.mark-current {
   min-height: 0;
 }
 
+@media (max-width: 1024px) {
+  #root:has(.rules-island-default) .settings-tabs.ant-tabs {
+    padding-top: 52px;
+  }
+}
+
 .settings-tabs > .ant-tabs-nav {
   flex: 0 0 auto;
 }
