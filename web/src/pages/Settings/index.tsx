@@ -1380,7 +1380,7 @@ HTTPS Proxy: 127.0.0.1:${overview?.server.port || 9900}`;
       children: (
         <MetricsTab
           overview={overview}
-          history={history}
+          history={activeTab === "metrics" ? history : []}
           memoryPercent={memoryPercent}
           appMetrics={appMetrics}
           appMetricsSummary={appMetricsSummary}

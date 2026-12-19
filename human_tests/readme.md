@@ -162,6 +162,7 @@
 | [api-proxy.md](./api-proxy.md) | Proxy API | 13 | 系统代理控制、CLI 代理状态、代理地址、QR 码 |
 | [api-config.md](./api-config.md) | Config API | 21 | 全量配置、TLS 配置、性能配置、缓存清理、连接断开 |
 | [api-config-advanced.md](./api-config-advanced.md) | Config API（高级） | 30 | Sandbox 沙箱配置、Server 服务器配置、UI 配置、IP-TLS Pending 管理、活跃连接管理 |
+| [metrics-cpu.md](./metrics-cpu.md) | 指标页与系统概览性能 | 2 | 概览采集 CPU 对比、实时图表、悬停与切换回归 |
 | [api-metrics.md](./api-metrics.md) | Metrics API | 18 | 当前/历史指标、服务端派生字段、应用/主机内存汇总、WebSocket 一秒限频与落库记录数 |
 | [trustworthy-traffic-metrics.md](./trustworthy-traffic-metrics.md) | Trustworthy Traffic Metrics | 10 | 真实 HTTP、Mock、SSE、临时端口、WebSocket、SOCKS5、HTTPS CONNECT、QPS、上下行速率、固定容量实时统计、Traffic detail 与 host/app 分布均使用可信 upload/download 字段 |
 | [api-system.md](./api-system.md) | System API | 16 | 系统信息、概览、内存诊断 |

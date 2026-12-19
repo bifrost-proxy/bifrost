@@ -183,3 +183,13 @@ Bifrost Web Admin 早期实现里，`useGlobalDataSync()` 会周期性拉取 met
 - **StrictMode 双执行**：React 18 StrictMode 下 mount 会跑两次；`enablePush/disablePush` 需要幂等。当前实现依赖 store 引用计数或 unsubscribe 幂等，若发现日志里 push 频繁开关，需要复核。
 - **断线补偿**：Traffic 长时间断线后可能错过若干 `traffic_delta`；`catchUpUpdates()` 是唯一补偿路径。若后端不再返回 catch-up 数据，需要设计 pagination 补偿机制。
 - **持续观测**：本机 profiling 显示 CPU 锯齿明显下降，热点不再落在 `broadcast_traffic_delta -> TrafficDbStore::query/get_by_ids`。生产环境建议持续通过 `bifrost status --format json` + admin metrics 观察。
+
+## 指标图表与系统概览的 CPU 开销
+
+在默认一秒推送下，CPU 和内存图共用最近一小时的历史快照。每张图原先都会逐点调用 `toLocaleTimeString()`，3,600 条记录每次重绘共需 7,200 次本地化格式化。现在两张图共享一个 `Intl.DateTimeFormat` 和按快照对象索引的 `WeakMap`。推送会替换新样本并复用其余不可变快照，因此滚动一条只需格式化一个新标签。旧快照离开历史窗口后可以随标签一起回收。保留原有样本顺序、时间精度、浏览器地区和时区。序列仍按窗口生成，未做降采样。
+
+在 Settings 内切换标签后，Ant Design 会保留已经访问过的面板。离开 Metrics 时传入空历史以卸载图表，保留面板其他状态、状态栏订阅和全局历史。再次进入时仍走原有的历史拉取流程。
+
+HTTP 概览和 WebSocket 概览推送共用 `SystemInfo::new`。通过 sysinfo 只请求 CPU 列表和物理内存，保留每次采集的磁盘、内存、运行时间等动态字段。常驻采集器只保留当前进程，按原频率刷新 CPU 与内存。接口字段、订阅频率与代理配置均不变。
+
+验证时，首轮检查 `MetricsChart/timeAxis.test.ts` 中的调用次数、重复时间和历史替换，并运行 `cargo test -p bifrost-admin metrics::` 验证进程范围和概览字段。第二轮复跑这两组测试、`web/tests/ui/activity-tab.spec.ts` 的 Metrics 用例及 [真实场景](../human_tests/metrics-cpu.md)，核对图表卸载、恢复、推送与接口 CPU 对比。生产 Rust 变更执行 `make coverage-changed` 及上文的项目校验。

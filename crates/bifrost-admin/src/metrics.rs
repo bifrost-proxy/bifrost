@@ -6,7 +6,10 @@ use std::time::Duration;
 
 use parking_lot::{Mutex, RwLock};
 use serde::{Deserialize, Serialize};
-use sysinfo::{Disks, Pid, ProcessesToUpdate, System};
+use sysinfo::{
+    CpuRefreshKind, Disks, MemoryRefreshKind, Pid, ProcessRefreshKind, ProcessesToUpdate,
+    RefreshKind, System,
+};
 use tokio::task::JoinHandle;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -209,11 +212,19 @@ pub struct MetricsCollector {
     socks5: TrafficTypeCounters,
 }
 
+fn refresh_process_metrics(system: &mut System, pid: Pid) {
+    system.refresh_processes_specifics(
+        ProcessesToUpdate::Some(&[pid]),
+        ProcessRefreshKind::new().with_cpu().with_memory(),
+    );
+}
+
 impl MetricsCollector {
     pub fn new(max_history: usize) -> Self {
-        let mut system = System::new_all();
+        let mut system = System::new();
+        system.refresh_memory_specifics(MemoryRefreshKind::new().with_ram());
         let pid = Pid::from_u32(std::process::id());
-        system.refresh_processes(ProcessesToUpdate::Some(&[pid]));
+        refresh_process_metrics(&mut system, pid);
         let memory_total = system.total_memory();
         Self {
             total_requests: AtomicU64::new(0),
@@ -392,7 +403,7 @@ impl MetricsCollector {
 
     pub fn refresh_cpu_metrics(&self) {
         let mut system = self.system.write();
-        system.refresh_processes(ProcessesToUpdate::Some(&[self.pid]));
+        refresh_process_metrics(&mut system, self.pid);
 
         let (memory_used, raw_cpu_usage) = if let Some(process) = system.process(self.pid) {
             (process.memory(), process.cpu_usage())
@@ -617,11 +628,20 @@ pub struct SystemInfo {
     pub pid: u32,
 }
 
+// Both HTTP and periodic overview pushes need CPU topology and current RAM,
+// but neither needs a process inventory, CPU frequencies or swap statistics.
+fn overview_system() -> System {
+    System::new_with_specifics(
+        RefreshKind::new()
+            .with_cpu(CpuRefreshKind::new())
+            .with_memory(MemoryRefreshKind::new().with_ram()),
+    )
+}
+
 impl SystemInfo {
     pub fn new(start_time: u64) -> Self {
         let now = chrono::Utc::now().timestamp() as u64;
-        let mut system = System::new_all();
-        system.refresh_memory();
+        let system = overview_system();
         let storage = current_storage_info(std::env::current_dir().ok().as_deref());
         Self {
             version: env!("CARGO_PKG_VERSION").to_string(),
@@ -744,6 +764,28 @@ mod tests {
 
         let history = collector.get_history(None);
         assert_eq!(history.len(), 3);
+    }
+
+    #[test]
+    fn overview_reads_cpu_and_ram_without_loading_processes() {
+        let system = overview_system();
+        assert!(system.processes().is_empty());
+        assert!(!system.cpus().is_empty());
+        assert!(system.total_memory() > 0);
+    }
+
+    #[test]
+    fn collector_only_tracks_its_own_process() {
+        let collector = MetricsCollector::new(1);
+        collector.refresh_cpu_metrics();
+        let system = collector.system.read();
+        assert_eq!(system.processes().len(), 1);
+        let process = system.process(collector.pid).unwrap();
+        assert!(process.memory() > 0);
+        let snapshot = collector.get_current();
+        assert_eq!(snapshot.memory_used, process.memory());
+        assert!(snapshot.memory_total > 0);
+        assert!(snapshot.cpu_usage.is_finite());
     }
 
     #[test]
