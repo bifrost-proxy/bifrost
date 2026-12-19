@@ -142,6 +142,27 @@ BIFROST_DATA_DIR="$HOME/.bifrost-client" bifrost start -H 127.0.0.1 -p 9901 --ru
 
 将应用的 HTTP 或 SOCKS5 代理指向 `127.0.0.1:9901`，访问匹配的目标。在客户端流量列表核对目标和命中规则。对于 UDP，检查同一会话的请求次数和上行、下行有效载荷字节数。
 
+### 在加密入口按域名选择下一跳
+
+在运行 Trojan 或 Shadowsocks 入口的机器上加载普通文本规则。下面两行将两个域名分给不同的出口。替换示例地址，并按上一节设置对应的 EAST、WEST 环境变量。
+
+```text
+east.example trojan://192.0.2.10:8444?env=EAST
+west.example shadowsocks://192.0.2.20:8388?env=WEST
+```
+
+未指定端口的通配域名规则也匹配带端口的请求，例如 `**.example.com` 匹配 `api.v1.example.com:443`。只转发特定端口时写成 `**.example.com:443`。
+
+入口先匹配客户端提供的地址。只有 IP 且没有匹配 host 或上游时，TCP 80 和 443 最多等 500 毫秒读取 HTTP Host 或 TLS SNI。UDP 443 尝试从 QUIC v1/v2 Initial 获取可见的 SNI。识别出的名称只用于选规则。除非显式指定 host，否则保留原目的地址。ECH 隐藏的内部名称无法恢复，建议让客户端传递域名。
+
+生效的 host 规则优先。未命中规则时直连。域名走代理时留给出口解析，直连时支持 dns:// 规则。显式指定的 DNS 全部失败时停止该次转发。同一进程的规则如果指向已经到达的同一协议、本机地址和端口，该跳视为已完成。跨机器配置仍需避免循环。
+
+TCP 支持 HTTP、HTTPS、Shadowsocks 和 Trojan 上游。UDP 请选 Shadowsocks 或 Trojan。HTTP CONNECT 不能传送 UDP，入口会丢弃匹配包并记录警告。上游连接失败不会改为直连。
+
+### 排查分流
+
+临时在启动命令前设置 `RUST_LOG=warn,bifrost_proxy::proxy::encrypted=trace,bifrost_proxy::proxy::socks::udp=debug`。查看 `encrypted ingress` 的识别来源和 `encrypted route` 的目标、上游协议、TCP 建连耗时与结果。建连成功只说明本地连接阶段完成。再核对出口日志、返回状态及 `encrypted relay finished` 上下行字节数。检查 dns、connect、udp_associate 阶段的错误。详细日志包含访问目标，排查后请关闭。
+
 ## 常见问题
 
 - **证书列表为空**。确认查询的是服务端管理端口，且 HTTPS 或 Trojan 独立端口已成功启动。仅启用 Shadowsocks 时列表为空是正常现象。

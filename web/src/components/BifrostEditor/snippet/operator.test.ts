@@ -126,3 +126,24 @@ describe('Bifrost operator completion recovery', () => {
     expect(result?.suggestions).toEqual([]);
   });
 });
+
+describe('standalone feature directives', () => {
+  async function complete(text: string) {
+    const result = await operatorProvider.provideCompletionItems(
+      modelFor(text),
+      { lineNumber: 1, column: text.length + 1 } as never,
+      {} as never,
+      {} as never,
+    );
+    return result?.suggestions.map((item) => item.insertText) ?? [];
+  }
+
+  it.each(['enable', 'disable'])('completes %s only on its own line', async (name) => {
+    const protocol = { ...syntaxInfo.protocols[0], name, value_type: 'string' };
+    expect(getSnippetsForProtocol(protocol, syntaxInfo)).toContain(`${name}://processInfo`);
+    expect(await complete(`  ${name}://pro`)).toEqual(['processInfo']);
+    expect(await complete(`${name}://sniff,processInfo|`)).toEqual(['subscription', 'autoSelect']);
+    expect(await complete(`* ${name}://pro`)).toEqual([]);
+    expect(await complete(`domain.test ${name}://`)).toEqual([]);
+  });
+});

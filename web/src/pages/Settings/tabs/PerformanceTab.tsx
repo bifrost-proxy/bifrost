@@ -16,6 +16,8 @@ import type {
 } from "../../../api/config";
 import { useI18n, type TFunction } from "../../../i18n";
 
+import ProcessAttributionSetting from "./ProcessAttributionSetting";
+
 const { Text } = Typography;
 type SliderMarks = NonNullable<ComponentProps<typeof Slider>["marks"]>;
 
@@ -80,6 +82,7 @@ export interface PerformanceTabProps {
   fileRetentionMarks: Record<number, string>;
   breakpointTimeoutMarks: Record<number, string>;
   highlightSuperPerformanceMode?: boolean;
+  handleProcessAttributionChange: (checked: boolean) => void;
   handleSuperPerformanceModeChange: (checked: boolean) => void;
   handleMaxRecordsChange: (value: number | null) => void;
   handleMaxDbSizeChange: (value: number) => void;
@@ -109,6 +112,7 @@ export default function PerformanceTab({
   fileRetentionMarks,
   breakpointTimeoutMarks,
   highlightSuperPerformanceMode = false,
+  handleProcessAttributionChange,
   handleSuperPerformanceModeChange,
   handleMaxRecordsChange,
   handleMaxDbSizeChange,
@@ -160,6 +164,11 @@ export default function PerformanceTab({
                   }
                 />
               )}
+
+              <ProcessAttributionSetting
+                traffic={trafficDraft}
+                onChange={handleProcessAttributionChange}
+              />
 
               <div
                 data-testid="settings-performance-super-mode-highlight"

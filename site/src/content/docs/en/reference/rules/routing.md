@@ -13,6 +13,95 @@ Routing rules decide the upstream target or downstream proxy path.
 
 [Proxy protocols, accounts and certificates](./proxy-setup) covers the complete server and client setup.
 
+## Standalone switches and dynamic routing
+
+Put each switch on its own line without a matcher. Separate feature names with commas or pipes. The last active declaration wins per feature. Remove the declaration to restore the default. Changes apply to new requests on this instance.
+
+```text
+disable://processInfo
+enable://sniff,subscription,autoSelect
+```
+
+| Feature | Default | When disabled |
+| --- | --- | --- |
+| `processInfo` | Attribute clients to processes. The rule overrides `BIFROST_PROCESS_ATTRIBUTION`. | Skip display-only lookups while keeping the lookups required for application TLS policies. |
+| `sniff` | For IP destinations on Trojan and Shadowsocks listeners, inspect TCP 80 and 443 and UDP 443. Enable to include other ports. | Ignore HTTP Host and TLS or QUIC SNI hints. Explicit IP routes retain priority. |
+| `subscription` | Download and periodically update declared sets. | Stop fetching. A reload retains the in-memory snapshot for the same name and source. |
+| `autoSelect` | Choose a reachable upstream by TCP connect time. | Use the first declared node without probing. |
+
+### Control process identification with a standalone directive
+
+In **Rules**, open an enabled file and save either complete example below. Each directive applies to all new requests on this instance. Use one line without a matcher. A domain, `*`, a filter or a bare `enable://` or `disable://` fails validation. Ordinary forwarding rules still require a matcher.
+
+Enable optional lookups to diagnose the source of traffic.
+
+```text
+enable://processInfo
+```
+
+Skip optional lookups while keeping those required by TLS application policies.
+
+```text
+disable://processInfo
+```
+
+The last active declaration wins for each feature. Startup rules load first, followed by enabled saved rules in order. The following example leaves sniffing enabled and disables optional process lookups.
+
+```text
+enable://sniff,processInfo
+disable://processInfo
+```
+
+The next two lines turn identification on. Reverse their order to turn it off.
+
+```text
+disable://processInfo
+enable://processInfo
+```
+
+Across files, Bifrost follows the manual order in the rules list, skipping disabled files. The global Default file comes before other saved files. Reordering files can change the result. Later directives override only the named features.
+
+Remove the last line to restore the earlier declaration. Remove all `processInfo` directives to fall back to `--process-attribution`, then `BIFROST_PROCESS_ATTRIBUTION`, then [the latest CLI or WebUI default](../cli). Check the source under **Settings → Performance**. Enabling selects `full` even if the default is off. Disabling selects `policy-only` even if the default is on.
+
+Disabling skips optional queries and background retries. TLS application policies may still require a lookup. Information already known for a tunnel can remain available. Existing records stay intact. Use PIDs for diagnostics only, never for authentication. Traffic recording and super performance mode remain independent.
+
+### Dynamic routing example
+
+Use separate rule files for the two instances below. Replace the example addresses and configure each [upstream profile](./proxy-setup) with a matching endpoint. Keep each group within the intended region. Unmatched traffic leaves directly from the current instance.
+
+The local client sends the overseas set to Hong Kong. Include the second-hop domains in this set too.
+
+```text
+overseas subscribe://https://rules.example.net/overseas.txt|3600
+hk node://trojan://hk1.example.net:443?env=HK1
+hk node://trojan://hk2.example.net:443?env=HK2
+set://overseas select://hk
+```
+
+The Hong Kong instance sends only the service set to Singapore.
+
+```text
+ai subscribe://https://rules.example.net/ai.txt|1800
+sg node://shadowsocks://sg.example.net:8388?env=SG
+set://ai select://sg
+```
+
+- Use UTF-8 plain text with one exact host, `*.example.net` for subdomains, `.example.net` for both apex and subdomains, IP address or IPv4/IPv6 CIDR per line. Blank lines and comments starting with `#` are ignored. CIDRs match literal destinations without resolving names. Sets take priority over `*`. Specific domains and domain wildcards take priority over sets. You can also use `set://overseas dns://192.0.2.53`.
+- Subscriptions use direct HTTPS with redirects disabled. The default refresh interval is 3600 seconds, adjustable from 60 to 86400. Only loopback IPs allow HTTP and intervals as short as 2 seconds. Each update accepts up to 4 MiB and 100,000 entries. An invalid line or empty list rejects the entire update and preserves the last good version. Logs include the set name, version and entry counts. Until all referenced sets have a valid snapshot, the instance refuses routed requests to avoid accidental direct connections. Snapshots are in memory. Ensure direct access to the source on cold start.
+- Names use 1 to 64 ASCII letters, digits, underscores or hyphens. Automatic selection supports up to 32 nodes per group. Concurrent TCP probes have a 2 second timeout and a 5 second interval between rounds. The current node stays selected if within 10 ms of the fastest. Logs include the group, node index and connect time. Probes do not validate credentials, target services or UDP. If all candidates fail, matching requests fail until a node recovers. Existing streams stay on their current node. HTTP and HTTPS proxies support TCP only and reject UDP.
+
+### DNS at the final exit
+
+```text
+one.example dns://192.0.2.53:5353,tcp://[2001:db8::53]:53
+two.example dns://tls://192.0.2.53:853?name=dns.example.net
+three.example dns://https://dns.example.net/dns-query?ip=192.0.2.53
+four.example dns://quic://192.0.2.53?name=dns.example.net
+five.example dns://h3://dns.example.net/dns-query?ip=192.0.2.53
+```
+
+Bare IPs and `udp://` use UDP. Encrypted transports verify certificates. Use `name` for certificate names on DoT or DoQ and supply a bootstrap `ip` for named HTTPS and HTTP/3 endpoints. DoQ and HTTP/3 require the `http3` build feature. Resolvers are tried in order. If all fail, the request fails without system resolution. Cached addresses expire at the earlier of the DNS TTL and the local cap. TCP can try other addresses while UDP sends once. Configure DNS at the final exit because proxy hops forward hostnames.
+
 ## Common Protocols
 
 ```txt

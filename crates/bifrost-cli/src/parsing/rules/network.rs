@@ -402,6 +402,53 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn standalone_switches_override_per_feature_in_source_order() {
+        // The current-thread runtime won't poll any refresh jobs before Book drops.
+        for (first, last, enabled) in [("disable", "enable", true), ("enable", "disable", false)] {
+            let declarations = format!(
+                "{first}://processInfo,sniff,subscription,autoSelect\n\
+                 {last}://processInfo|autoSelect\n\
+                 # {first}://processInfo\n\
+                 geo subscribe://http://127.0.0.1:8111/list|60\n\
+                 west node://http://127.0.0.1:8123"
+            );
+            let book = Book::new(parse_rules(&declarations).unwrap(), HashMap::new(), None);
+            assert!(book.rules().is_empty());
+            assert_eq!(book.features.process_info, Some(enabled));
+            assert_eq!(book.features.sniff, Some(!enabled));
+            assert_eq!(book.groups["west"].read().is_none(), enabled);
+            assert_eq!(book.jobs.len(), 1, "only one of subscription or autoSelect");
+        }
+    }
+
+    #[test]
+    fn process_attribution_uses_the_last_global_declaration_then_live_default() {
+        use bifrost_storage::{AttributionSettings, AttributionSource, ProcessAttribution};
+        let defaults = Arc::new(AttributionSettings::new(ProcessAttribution::PolicyOnly));
+        let resolver = DynamicRulesResolver::new(vec![], vec![], HashMap::new())
+            .with_attribution(defaults.clone());
+        for (text, expected) in [
+            ("disable://processInfo\nenable://processInfo", true),
+            ("enable://processInfo\ndisable://processInfo", false),
+            ("enable://processInfo\n# disable://processInfo", true),
+            ("", false),
+        ] {
+            resolver.update_stored_rules(parse_rules(text).unwrap(), HashMap::new());
+            assert_eq!(
+                resolver.network_features().process_info,
+                Some(expected && AttributionSettings::SUPPORTED)
+            );
+            if AttributionSettings::SUPPORTED {
+                assert_eq!(
+                    matches!(defaults.status().1, AttributionSource::Rule),
+                    !text.is_empty()
+                );
+            }
+            assert!(resolver.inner.read().rules().is_empty());
+        }
+    }
+
     #[test]
     fn switch_reload_and_fixed_selection_are_scoped_to_one_resolver() {
         let resolver = DynamicRulesResolver::new(

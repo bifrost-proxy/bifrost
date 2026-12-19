@@ -22,6 +22,44 @@ enable://sniff,subscription,autoSelect
 | `subscription` | Download and periodically update declared sets. | Stop fetching. A reload retains the in-memory snapshot for the same name and source. |
 | `autoSelect` | Choose a reachable upstream by TCP connect time. | Use the first declared node without probing. |
 
+### Control process identification with a standalone directive
+
+In **Rules**, open an enabled file and save either complete example below. Each directive applies to all new requests on this instance. Use one line without a matcher. A domain, `*`, a filter or a bare `enable://` or `disable://` fails validation. Ordinary forwarding rules still require a matcher.
+
+Enable optional lookups to diagnose the source of traffic.
+
+```text
+enable://processInfo
+```
+
+Skip optional lookups while keeping those required by TLS application policies.
+
+```text
+disable://processInfo
+```
+
+The last active declaration wins for each feature. Startup rules load first, followed by enabled saved rules in order. The following example leaves sniffing enabled and disables optional process lookups.
+
+```text
+enable://sniff,processInfo
+disable://processInfo
+```
+
+The next two lines turn identification on. Reverse their order to turn it off.
+
+```text
+disable://processInfo
+enable://processInfo
+```
+
+Across files, Bifrost follows the manual order in the rules list, skipping disabled files. The global Default file comes before other saved files. Reordering files can change the result. Later directives override only the named features.
+
+Remove the last line to restore the earlier declaration. Remove all `processInfo` directives to fall back to `--process-attribution`, then `BIFROST_PROCESS_ATTRIBUTION`, then [the latest CLI or WebUI default](../cli.md). Check the source under **Settings → Performance**. Enabling selects `full` even if the default is off. Disabling selects `policy-only` even if the default is on.
+
+Disabling skips optional queries and background retries. TLS application policies may still require a lookup. Information already known for a tunnel can remain available. Existing records stay intact. Use PIDs for diagnostics only, never for authentication. Traffic recording and super performance mode remain independent.
+
+### Dynamic routing example
+
 Use separate rule files for the two instances below. Replace the example addresses and configure each [upstream profile](./proxy-setup.md) with a matching endpoint. Keep each group within the intended region. Unmatched traffic leaves directly from the current instance.
 
 The local client sends the overseas set to Hong Kong. Include the second-hop domains in this set too.

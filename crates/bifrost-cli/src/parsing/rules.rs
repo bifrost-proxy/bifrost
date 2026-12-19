@@ -260,6 +260,7 @@ mod network;
 
 pub struct DynamicRulesResolver {
     inner: RwLock<network::Book>,
+    attribution: Option<Arc<bifrost_storage::AttributionSettings>>,
     cli_rules: Vec<Rule>,
 }
 
@@ -275,8 +276,15 @@ impl DynamicRulesResolver {
         let inner = network::Book::new(all_rules, values, None);
         Self {
             inner: RwLock::new(inner),
+            attribution: None,
             cli_rules,
         }
+    }
+
+    pub fn with_attribution(mut self, settings: Arc<bifrost_storage::AttributionSettings>) -> Self {
+        settings.publish_rule(self.inner.read().features.process_info);
+        self.attribution = Some(settings);
+        self
     }
 
     pub fn update_stored_rules(&self, stored_rules: Vec<Rule>, values: HashMap<String, String>) {
@@ -287,6 +295,9 @@ impl DynamicRulesResolver {
         let new_resolver = network::Book::new(all_rules, values, Some(&self.inner.read()));
         let mut inner = self.inner.write();
         *inner = new_resolver;
+        if let Some(settings) = &self.attribution {
+            settings.publish_rule(inner.features.process_info);
+        }
 
         tracing::info!(
             target: "bifrost_cli::rules",
@@ -326,7 +337,11 @@ impl DynamicRulesResolver {
 
 impl ProxyRulesResolverTrait for DynamicRulesResolver {
     fn network_features(&self) -> bifrost_proxy::NetworkFeatures {
-        self.inner.read().features
+        let mut features = self.inner.read().features;
+        if let Some(settings) = &self.attribution {
+            features.process_info = Some(settings.enabled(features.process_info));
+        }
+        features
     }
     fn values(&self) -> std::collections::HashMap<String, String> {
         let inner = self.inner.read();

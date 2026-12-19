@@ -142,6 +142,27 @@ BIFROST_DATA_DIR="$HOME/.bifrost-client" bifrost start -H 127.0.0.1 -p 9901 --ru
 
 Point your application's HTTP or SOCKS5 proxy to `127.0.0.1:9901` and open a matching destination. Check the destination and matched rules in the client's traffic list. For UDP, check the request count and uploaded and downloaded payload bytes on the same session.
 
+### Select the next hop at an encrypted listener
+
+Load ordinary text rules on the Trojan or Shadowsocks ingress. Replace these example addresses and configure the EAST and WEST profiles as above.
+
+```text
+east.example trojan://192.0.2.10:8444?env=EAST
+west.example shadowsocks://192.0.2.20:8388?env=WEST
+```
+
+Wildcard host rules without a port also match explicit ports. For example, `**.example.com` matches `api.v1.example.com:443`. Use `**.example.com:443` to restrict the rule to port 443.
+
+The listener checks the supplied address first. For IP destinations without a host or proxy match, TCP ports 80 and 443 allow up to 500 ms for HTTP Host or TLS SNI. UDP port 443 checks visible QUIC v1/v2 Initial SNI. A name selects rules only. The original address is retained unless an explicit host rule rewrites it. ECH can hide the inner name. Prefer sending the domain from the client.
+
+An active host override takes precedence. Unmatched traffic stays direct. Proxied domains are resolved at the exit. Direct domains honor dns:// rules and fail if all selected resolvers fail. A proxy pointing back to the same protocol, local listener address and port represents a completed hop. Avoid cycles between different servers.
+
+TCP supports HTTP, HTTPS, Shadowsocks and Trojan upstreams. Use Shadowsocks or Trojan for UDP. HTTP CONNECT cannot carry UDP. Matching datagrams are dropped with a warning. Failed upstreams never fall back to direct.
+
+### Diagnose routing
+
+Temporarily start with `RUST_LOG=warn,bifrost_proxy::proxy::encrypted=trace,bifrost_proxy::proxy::socks::udp=debug`. Check `encrypted ingress` for the name source and `encrypted route` for the destination, outbound protocol and TCP connect timing. Local connection success does not prove delivery. Check the exit logs, response status and byte counts in `encrypted relay finished`. Look for failures at dns, connect or udp_associate. Disable verbose logs after troubleshooting because they include destinations.
+
 ## Troubleshooting
 
 - **Empty certificate list**. Check the server's management port and confirm that the HTTPS or Trojan listener started. Shadowsocks alone produces no certificates.

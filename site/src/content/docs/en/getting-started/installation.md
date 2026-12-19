@@ -175,6 +175,8 @@ http://127.0.0.1:9900/_bifrost/
 
 Common API roots include `/_bifrost/api/rules/*`, `/_bifrost/api/values/*`, `/_bifrost/api/traffic/*`, `/_bifrost/api/scripts/*`, and `/_bifrost/api/replay/*`.
 
+In **Settings → Performance**, change **Record client process by default** and check the effective mode and source. Start once with `bifrost start --process-attribution policy-only` to reduce process lookups or save `disable://processInfo` on its own line under **Rules** for a global override. See the [user guide](../reference/cli) and [rules reference](../reference/rules/routing).
+
 ## Environment Variables
 
 | Variable | Description | Default |

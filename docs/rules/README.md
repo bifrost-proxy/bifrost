@@ -14,6 +14,7 @@
 
 ## 文档导航
 
+- [无匹配器开关与进程识别](./routing.md)
 - [代理协议、账号与证书配置](./proxy-setup.md)
 - 匹配模式详解：[patterns.md](./patterns.md)
 - 规则优先级与执行顺序：[rule-priority.md](./rule-priority.md)

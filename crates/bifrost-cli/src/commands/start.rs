@@ -1211,6 +1211,7 @@ pub fn run_start(
     app_intercept_include: Option<String>,
     unsafe_ssl: bool,
     super_performance_mode: bool,
+    process_attribution: Option<bifrost_storage::ProcessAttribution>,
     enable_badge_injection: bool,
     disable_badge_injection: bool,
     no_disconnect_on_config_change: bool,
@@ -1333,6 +1334,10 @@ pub fn run_start(
         ensure_automatic_recovery_not_stopped(&bifrost_dir, true)?;
     }
     let config_manager = ConfigManager::new(bifrost_dir.clone())?;
+    config_manager.attribution.initialize(
+        process_attribution,
+        std::env::var("BIFROST_PROCESS_ATTRIBUTION").ok().as_deref(),
+    );
     let stored_config = futures::executor::block_on(config_manager.config());
     log_startup_phase("config_manager.open", phase_started_at);
 
@@ -2142,7 +2147,7 @@ pub fn run_foreground(
                 cli_rules,
                 stored_rules,
                 merged_values,
-            ));
+            ).with_attribution(shared_config_manager.attribution.clone()));
             log_startup_phase("rules_resolver.init", phase_started_at);
 
             log_resolver_rules(&resolver);
@@ -3356,7 +3361,7 @@ pub fn run_daemon(
                         cli_rules,
                         stored_rules,
                         merged_values,
-                    ));
+                    ).with_attribution(shared_config_manager.attribution.clone()));
 
                     log_resolver_rules(&resolver);
 

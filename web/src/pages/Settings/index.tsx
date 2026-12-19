@@ -769,6 +769,17 @@ export default function Settings() {
     );
   };
 
+  const handleProcessAttributionChange = (enabled: boolean) => {
+    const mode = enabled ? "full" : "policy-only";
+    updatePerfDraft({ process_attribution: mode });
+    schedulePerformanceUpdate(
+      "process_attribution",
+      { process_attribution: mode },
+      t("settings.perf.processSaved"),
+      t("settings.perf.processFailed"),
+    );
+  };
+
   const handleSuperPerformanceModeChange = (enabled: boolean) => {
     updatePerfDraft({ super_performance_mode: enabled });
     schedulePerformanceUpdate(
@@ -1431,6 +1442,7 @@ HTTPS Proxy: 127.0.0.1:${overview?.server.port || 9900}`;
             activeTab === "performance" &&
             highlightFromUrl === "super-performance-mode"
           }
+          handleProcessAttributionChange={handleProcessAttributionChange}
           handleSuperPerformanceModeChange={handleSuperPerformanceModeChange}
           handleMaxRecordsChange={handleMaxRecordsChange}
           handleMaxDbSizeChange={handleMaxDbSizeChange}

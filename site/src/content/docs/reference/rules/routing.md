@@ -15,6 +15,95 @@ editLink: false
 
 ---
 
+## 无匹配器开关与动态出口
+
+把开关单独写在一行。逗号和竖线都可分隔多个能力。同一能力以最后一条有效声明为准。删除声明恢复默认值。配置按实例生效，保存后影响新请求。
+
+```text
+disable://processInfo
+enable://sniff,subscription,autoSelect
+```
+
+| 能力 | 默认行为 | 关闭时 |
+| --- | --- | --- |
+| `processInfo` | 记录客户端进程，可用规则覆盖环境变量 `BIFROST_PROCESS_ATTRIBUTION` | 跳过仅用于展示的查询，保留应用 TLS 策略必要的查询 |
+| `sniff` | Trojan 和 Shadowsocks 的 IP 目标默认识别 TCP 80、443 和 UDP 443。开启后扩展到其他端口 | 不根据 HTTP Host、TLS 或 QUIC 的 SNI 补充分流。显式 IP 路由始终优先 |
+| `subscription` | 自动拉取并更新已声明的集合 | 停止拉取。热更新可保留同名同源的内存快照 |
+| `autoSelect` | 按节点 TCP 建连耗时选择可达出口 | 固定使用组内第一项，停止探测 |
+
+### 用独立指令控制进程识别
+
+在 WebUI 的 **规则** 中选择已启用的文件，粘贴以下任意一个完整示例并保存。开关作用于当前实例的所有新请求，无需匹配器。不能添加域名、`*` 或过滤器。单独的 `enable://` 和 `disable://` 缺少能力名，校验会报错。常规转发规则仍需匹配器。
+
+打开可选进程识别，适合要查流量来源的场景。
+
+```text
+enable://processInfo
+```
+
+减少可选查询，保留 TLS 应用策略所需的识别。
+
+```text
+disable://processInfo
+```
+
+同一能力按生效顺序取最后一条声明。先读启动时提供的规则，再读按顺序启用的已保存规则。例如以下配置会关闭进程识别，保留嗅探。
+
+```text
+enable://sniff,processInfo
+disable://processInfo
+```
+
+把下面两行按顺序写入同一个文件，最终为开启。交换两行，最终为关闭。
+
+```text
+disable://processInfo
+enable://processInfo
+```
+
+跨文件时，按规则列表的手动排序从前往后处理，跳过停用的文件。全局 Default 文件排在其他已保存文件之前。调整顺序会影响最终结果。后面的指令只覆盖点名的能力。
+
+删除最后一行会恢复上一条声明。移除全部 `processInfo` 声明后依次回退到 `--process-attribution`、`BIFROST_PROCESS_ATTRIBUTION`、[CLI 或 WebUI 保存的最新默认值](../cli)。可在 **设置 → 性能** 核对来源。默认开启时关闭规则对应 `policy-only`，默认关闭时开启规则对应 `full`。
+
+关闭后跳过可选的进程查询和后台回填。TLS 应用策略仍可要求查询，同一隧道已取得的信息可能保留，历史记录不重写。PID 仅供诊断，不能用于认证。此开关不改变超级性能模式，也不会关闭流量记录。
+
+### 动态出口示例
+
+下面是两台机器各自的规则文件。必须把示例地址改为已有代理地址，并按[加密上游配置](./proxy-setup)准备对应的环境变量。地址必须与环境变量中的端点一致。节点组应只包含期望地区的出口。没有匹配转发规则时从当前机器直连。
+
+本地客户端只把海外集合送到香港。集合里也要包含需要第二跳的域名。
+
+```text
+overseas subscribe://https://rules.example.net/overseas.txt|3600
+hk node://trojan://hk1.example.net:443?env=HK1
+hk node://trojan://hk2.example.net:443?env=HK2
+set://overseas select://hk
+```
+
+香港实例只把业务集合送到新加坡。其他流量从香港出站。
+
+```text
+ai subscribe://https://rules.example.net/ai.txt|1800
+sg node://shadowsocks://sg.example.net:8388?env=SG
+set://ai select://sg
+```
+
+- 订阅源是 UTF-8 纯文本。每行可写精确域名 `api.example.net`、仅子域 `*.example.net`、含根域 `.example.net`、单个 IP 或 IPv4、IPv6 网段。空行和以 `#` 开头的行忽略。按请求携带的域名或 IP 匹配，网段匹配不会预先解析域名。集合优先于 `*`，普通域名和域名通配优先于集合。可在同一集合上单独写 `set://overseas dns://192.0.2.53`。
+- 订阅直接用 HTTPS 拉取，不跟随重定向。默认 3600 秒，可设 60 到 86400 秒。仅回环 IP 可以用 HTTP 和最短 2 秒。每份上限 4 MiB、10 万条，非法行或空集合会使整次更新失败。失败保留上一版，日志中记录集合名、版本和条目数。首次成功前或引用未定义集合时，该实例拒绝需要路由的请求，避免误直连。快照仅保存在内存，冷启动前请确认订阅源可直接访问。
+- 组名和集合名允许 1 至 64 个英文字母、数字、下划线或连字符。自动模式每组最多 32 个节点，每轮并发建立 TCP 连接，超时 2 秒，间隔 5 秒。差距不超过 10 毫秒时保留当前节点。日志记录组名、节点序号和建连耗时。该检查无法确认凭据、目标站点或 UDP 可用性。全部失效时匹配请求失败，恢复后新连接自动使用可用节点。既有连接不迁移。HTTP 和 HTTPS 上游仅用于 TCP，UDP 会被拒绝。
+
+### 指定最终出口的 DNS
+
+```text
+one.example dns://192.0.2.53:5353,tcp://[2001:db8::53]:53
+two.example dns://tls://192.0.2.53:853?name=dns.example.net
+three.example dns://https://dns.example.net/dns-query?ip=192.0.2.53
+four.example dns://quic://192.0.2.53?name=dns.example.net
+five.example dns://h3://dns.example.net/dns-query?ip=192.0.2.53
+```
+
+裸 IP 和 `udp://` 使用 UDP。加密解析校验证书。按 IP 连接时可用 `name` 指定证书名称，HTTPS 和 HTTP/3 的域名端点须用 `ip` 指定引导地址。DoQ 和 HTTP/3 需要启用 `http3` 编译特性。按列表顺序尝试，全部失败时不改用系统解析。解析结果遵守返回的 TTL 和本机上限，TCP 在同一批地址之间回退，UDP 只发送一次。目标经过代理时域名交给下一跳，DNS 规则应写在实际直出节点。
+
 ## host
 
 将请求重定向到指定主机，是最常用的路由规则。

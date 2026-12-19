@@ -100,6 +100,12 @@ pub fn print_traffic_config(perf: &PerformanceConfigResponse) {
         format_size(perf.traffic.max_body_buffer_size)
     );
     println!(
+        "  Process attribution   {} (effective {} via {:?})",
+        perf.traffic.process_attribution,
+        perf.traffic.process_attribution_effective,
+        perf.traffic.process_attribution_source
+    );
+    println!(
         "  Super Performance:    {}",
         perf.traffic.super_performance_mode
     );
@@ -266,6 +272,9 @@ mod tests {
             max_body_memory_size: 512 * 1024,
             max_body_buffer_size: 10 * 1024 * 1024,
             max_body_probe_size: 64 * 1024,
+            process_attribution: Default::default(),
+            process_attribution_effective: Default::default(),
+            process_attribution_source: Default::default(),
             super_performance_mode: false,
             binary_traffic_performance_mode: true,
             file_retention_days: 3,

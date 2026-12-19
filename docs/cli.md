@@ -145,9 +145,33 @@ api.example.com file://({"literal":"$${host}"})
 
 更多变量、URL 编码、replace 语法和数据对象格式见 [操作符说明](./operation.md)。
 
-## `start` 命令
+## 设置客户端进程识别
 
-启动时设置 `BIFROST_PROCESS_ATTRIBUTION=policy-only` 可跳过应用策略以外的进程查询和后台回填。此时流量记录中的应用名称、PID 和路径，以及脚本中的 `clientApp` 可能为空。CONNECT 和 SOCKS5 的 TLS 决策依赖应用列表时仍会查询，包括默认浏览器列表。依赖进程字段的脚本请保留默认设置。该开关与 `--super-performance-mode` 独立，修改后重启生效。macOS 默认会用实时连接核验最近的进程，未命中再按原流程查找。
+默认的 `full` 会尝试记录发出请求的进程。想减少建连时的额外查询，可用 `bifrost start --process-attribution policy-only`。选项也接受 `full`。启动参数只影响本次运行。原有环境变量 `BIFROST_PROCESS_ATTRIBUTION=policy-only` 或 `full` 仍可使用，修改后需重启进程。
+
+要修改长期默认值，请对正在运行的实例依次尝试以下命令。使用自定义端口时，在 `config` 前加 `--port <端口>`。
+
+```bash
+bifrost config get traffic.process-attribution
+bifrost config set traffic.process-attribution policy-only
+bifrost config show --section traffic --json
+bifrost config set traffic.process-attribution full
+bifrost config reset traffic.process-attribution --yes
+```
+
+`get` 读取保存的默认值，`set` 和 `reset` 写入本地配置，重启后保留。`reset` 恢复出厂值 `full`。在 WebUI 打开 **设置 → 性能 → 默认记录客户端进程**，开关对应同一默认值。下方的「当前生效」同时显示实际模式和来源。在 CLI 的 `show` 输出中，对照 `traffic` 下的三个字段即可排查。
+
+| 字段 | 含义 |
+| --- | --- |
+| `process_attribution` | CLI 和 WebUI 共同保存的默认值 |
+| `process_attribution_effective` | 新请求实际使用的 `full` 或 `policy-only` |
+| `process_attribution_source` | 从高到低依次为规则 `rule`、启动参数 `startup`、环境变量 `environment`、默认设置 `settings` |
+
+在 **规则** 中启用的规则文件里单独写一行 `enable://processInfo` 或 `disable://processInfo` 并保存即可[全局覆盖进程识别](./rules/routing.md)。规则和设置均可热更新。上层覆盖生效期间，修改默认值只会保存，移除覆盖后采用下一层的最新值。不支持进程查询的平台显示 `unsupported`，实际为 `policy-only`。
+
+`policy-only` 跳过可选查询与后台回填。应用名称、PID、路径和脚本中的 `clientApp` 可能为空。依赖这些字段的脚本请使用 `full`。CONNECT 与 SOCKS5 仍会执行 TLS 应用策略需要的查询，包括默认浏览器列表。macOS 会核验近期进程与实时连接的对应关系。此设置与控制流量采集的 `--super-performance-mode` 相互独立。
+
+## `start` 命令
 
 启动前可通过 `BIFROST_HTTPS_LISTEN`、`BIFROST_SS_LISTEN` 和 `BIFROST_TROJAN_LISTEN` 分别启用独立的 HTTPS 代理、Shadowsocks 和 Trojan 监听端口。请同时配置相应的认证信息，详见[路由与转发规则](./rules/routing.md)。
 

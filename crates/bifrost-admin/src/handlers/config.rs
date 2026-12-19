@@ -147,6 +147,9 @@ pub struct TrafficConfig {
     pub max_body_buffer_size: usize,
     pub max_body_probe_size: usize,
     pub super_performance_mode: bool,
+    pub process_attribution: bifrost_storage::ProcessAttribution,
+    pub process_attribution_effective: bifrost_storage::ProcessAttribution,
+    pub process_attribution_source: bifrost_storage::AttributionSource,
     pub binary_traffic_performance_mode: bool,
     pub inject_bifrost_badge: bool,
     pub file_retention_days: u64,
@@ -182,6 +185,7 @@ pub struct UpdateTrafficConfigRequest {
     pub max_body_buffer_size: Option<usize>,
     pub max_body_probe_size: Option<usize>,
     pub super_performance_mode: Option<bool>,
+    pub process_attribution: Option<bifrost_storage::ProcessAttribution>,
     pub binary_traffic_performance_mode: Option<bool>,
     pub inject_bifrost_badge: Option<bool>,
     pub file_retention_days: Option<u64>,
@@ -982,7 +986,12 @@ async fn get_performance_config(state: SharedAdminState) -> Response<BoxBody> {
 
     let traffic_config = if let Some(ref config_manager) = state.config_manager {
         let config = config_manager.config().await;
+        let (process_attribution_effective, process_attribution_source) =
+            config_manager.attribution.status();
         TrafficConfig {
+            process_attribution: config.traffic.process_attribution,
+            process_attribution_effective,
+            process_attribution_source,
             max_records: config.traffic.max_records,
             max_db_size_bytes: config.traffic.max_db_size_bytes,
             max_body_memory_size: config.traffic.max_body_memory_size,
@@ -1006,6 +1015,9 @@ async fn get_performance_config(state: SharedAdminState) -> Response<BoxBody> {
             max_body_buffer_size: 10 * 1024 * 1024,
             max_body_probe_size: 64 * 1024,
             super_performance_mode: state.get_super_performance_mode(),
+            process_attribution: Default::default(),
+            process_attribution_effective: Default::default(),
+            process_attribution_source: Default::default(),
             binary_traffic_performance_mode: true,
             inject_bifrost_badge: true,
             file_retention_days: 7,
@@ -1101,6 +1113,7 @@ async fn update_performance_config(
             max_body_buffer_size: request.max_body_buffer_size,
             max_body_probe_size: request.max_body_probe_size,
             super_performance_mode: request.super_performance_mode,
+            process_attribution: request.process_attribution,
             binary_traffic_performance_mode: request.binary_traffic_performance_mode,
             inject_bifrost_badge: request.inject_bifrost_badge,
             file_retention_days: request.file_retention_days,
@@ -2588,6 +2601,32 @@ mod coverage_boost_v2 {
             Err(ureq::Error::Status(_, resp)) => resp,
             Err(other) => panic!("config api request failed: {other}"),
         }
+    }
+
+    #[tokio::test]
+    async fn process_attribution_setting_persists_only_the_default() {
+        let harness = TestAdminState::builder().build();
+        let (base, _server) = spawn_config_api_server(harness.state()).await;
+        let url = format!("{base}/api/config/performance");
+        let manager = &harness.config_manager;
+        manager.attribution.publish_rule(Some(true));
+        let response = put_json(&url, json!({"process_attribution":"policy-only"}));
+        assert_eq!(response.status(), 200);
+        let saved: serde_json::Value =
+            serde_json::from_str(&response.into_string().unwrap()).unwrap();
+        assert_eq!(saved["traffic"]["process_attribution"], "policy-only");
+        if bifrost_storage::AttributionSettings::SUPPORTED {
+            assert_eq!(saved["traffic"]["process_attribution_effective"], "full");
+            assert_eq!(saved["traffic"]["process_attribution_source"], "rule");
+        }
+        manager.attribution.publish_rule(None);
+        assert!(!manager.attribution.enabled(None));
+        let invalid = put_json(&url, json!({"process_attribution":"unknown"}));
+        assert_eq!(invalid.status(), 400);
+        assert_eq!(
+            manager.config().await.traffic.process_attribution,
+            bifrost_storage::ProcessAttribution::PolicyOnly
+        );
     }
 
     #[tokio::test]

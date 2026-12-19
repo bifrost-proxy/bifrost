@@ -356,6 +356,12 @@ pub enum Commands {
         super_performance_mode: bool,
         #[arg(
             long,
+            value_name = "full|policy-only",
+            help = "Set optional process attribution for this run. Standalone enable://processInfo or disable://processInfo rules take precedence. Application TLS policy stays active."
+        )]
+        process_attribution: Option<bifrost_storage::ProcessAttribution>,
+        #[arg(
+            long,
             conflicts_with = "disable_badge_injection",
             help = "Enable injecting Bifrost badge into HTML pages"
         )]

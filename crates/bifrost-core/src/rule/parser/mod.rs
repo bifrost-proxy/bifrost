@@ -1583,6 +1583,9 @@ fn network_name(name: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
 }
 
+const INVALID_FEATURE_SWITCH: &str =
+    "Expected a standalone switch for processInfo, sniff, subscription or autoSelect";
+
 fn parse_declaration(parts: &[String], line: &str) -> Result<Option<Rule>> {
     let err = || BifrostError::Parse("Invalid standalone network directive, name, or value".into());
     let Some((index, protocol, value)) = parts.iter().enumerate().find_map(|(i, part)| {
@@ -1603,7 +1606,7 @@ fn parse_declaration(parts: &[String], line: &str) -> Result<Option<Rule>> {
                     .split([',', '|'])
                     .all(|v| matches!(v, "processInfo" | "sniff" | "autoSelect" | "subscription"))
             {
-                return Err(err());
+                return Err(BifrostError::Parse(INVALID_FEATURE_SWITCH.into()));
             }
             ""
         }
@@ -2088,6 +2091,12 @@ fn create_detailed_parse_error(
     let error_msg = error.to_string();
     let trimmed = line_content.trim();
     let leading_spaces = line_content.len() - line_content.trim_start().len();
+
+    if matches!(error, BifrostError::Parse(msg) if msg == INVALID_FEATURE_SWITCH) {
+        return ParseError::new(line_num, trimmed, &error_msg)
+            .with_code("E022")
+            .with_suggestion("Write enable://processInfo or disable://processInfo on its own line without a matcher. Separate multiple feature names with commas or pipes.");
+    }
 
     if matches!(error, BifrostError::Parse(msg) if msg == INVALID_TUNNEL_TARGET) {
         return ParseError::new(line_num, trimmed, &error_msg).with_code("E019");
@@ -5477,8 +5486,22 @@ x-custom: value
 mod network_directives {
     use super::*;
     #[test]
+    fn standalone_switch_errors_do_not_recommend_a_matcher() {
+        for text in ["enable://", "* disable://processInfo", "enable://unknown"] {
+            let errors = validate_rules(text);
+            assert_eq!(errors.len(), 1);
+            assert_eq!(errors[0].code.as_deref(), Some("E022"));
+            let help = errors[0].suggestion.as_deref().unwrap();
+            assert!(help.contains("without a matcher"));
+            assert!(!help.contains("<pattern>"));
+        }
+    }
+
+    #[test]
     fn standalone_switches_and_typed_declarations() {
         for text in [
+            "enable://processInfo",
+            "disable://processInfo",
             "enable://sniff,processInfo",
             "disable://subscription|autoSelect",
             "a node://http://127.0.0.1:9000",
@@ -5501,6 +5524,11 @@ mod network_directives {
         for text in [
             "enable://",
             "disable://bogus",
+            "disable://",
+            "example.test enable://processInfo",
+            "enable://processInfo,",
+            "disable://processInfo extra",
+            "enable://processInfo disable://sniff",
             "enable://sniff host://a",
             "* disable://processInfo",
             "a node://bad",

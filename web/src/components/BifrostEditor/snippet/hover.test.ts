@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { getReferenceLocation, localBpParserScriptName } from './hover';
+import { getReferenceLocation, localBpParserScriptName, hoverProvider } from './hover';
 
 describe('bp parser references', () => {
   it('extracts local parser script names for navigation', () => {
@@ -22,4 +22,20 @@ describe('bp parser references', () => {
     expect(localBpParserScriptName('../evil')).toBeNull();
     expect(localBpParserScriptName('team/../evil')).toBeNull();
   });
+});
+
+
+it.each(['enable', 'disable'])('describes %s on both the protocol and the value', async (name) => {
+  const text = `${name}://processInfo`;
+  const model = { isDisposed: () => false, getLineContent: () => text };
+  for (const column of [1, text.length]) {
+    const hover = await hoverProvider.provideHover(
+      model as never,
+      { lineNumber: 1, column } as never,
+      {} as never,
+    );
+    expect(hover?.contents[0].value).toContain(text);
+    expect(hover?.contents[0].value).toContain('without a domain');
+    expect(hover?.range?.endColumn).toBe(text.length + 1);
+  }
 });

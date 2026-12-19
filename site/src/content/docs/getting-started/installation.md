@@ -231,6 +231,8 @@ http://127.0.0.1:9900/_bifrost/
 
 这个检查验证的是“当前设备当前浏览器能否真实完成 Bifrost CA 签发证书的 HTTPS 握手”。它不能保证所有 App 都能被解密，因为个别 App 可能使用证书固定、自定义 TLS 栈，Android App 也可能默认不信任用户安装的 CA。
 
+在 **设置 → 性能** 可调整「默认记录客户端进程」并查看当前生效的模式和来源。可用 `bifrost start --process-attribution policy-only` 临时减少进程查询，或在 **规则** 中单独写一行 `disable://processInfo` 覆盖默认值。详见[使用手册](../reference/cli)与[规则手册](../reference/rules/routing)。
+
 ## 环境变量
 
 | 环境变量 | 说明 | 默认值 |

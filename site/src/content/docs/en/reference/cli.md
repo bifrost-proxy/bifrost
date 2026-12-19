@@ -48,6 +48,32 @@ The top-level help intentionally stays short. Exact flag parsing is defined by e
 | `remote` | Connect to and operate authorized remote Bifrost instances. |
 | `ai` | Manage AI workflows, ASR tasks, and voice capabilities where supported. |
 
+## Client process identification
+
+The default `full` mode tries to record the process behind each connection. To reduce connection overhead, run `bifrost start --process-attribution policy-only`. The flag also accepts `full` and applies for this run only. The existing `BIFROST_PROCESS_ATTRIBUTION` environment variable accepts `policy-only` or `full`. Restart after changing the flag or variable.
+
+Use the running instance to change the saved default. For a custom listener, insert `--port <port>` before `config`.
+
+```bash
+bifrost config get traffic.process-attribution
+bifrost config set traffic.process-attribution policy-only
+bifrost config show --section traffic --json
+bifrost config set traffic.process-attribution full
+bifrost config reset traffic.process-attribution --yes
+```
+
+`get` reads the saved default. Both `set` and `reset` persist across restarts. Reset restores `full`. In the WebUI, **Settings → Performance → Record client process by default** edits the same value. **Effective mode** below it shows what applies now and why. In the CLI, check these fields under `traffic` in the `show` output.
+
+| Field | Meaning |
+| --- | --- |
+| `process_attribution` | Default saved by either the CLI or WebUI |
+| `process_attribution_effective` | Mode for new requests, either `full` or `policy-only` |
+| `process_attribution_source` | In descending priority, `rule`, `startup` flag, `environment`, then `settings` |
+
+In **Rules**, save `enable://processInfo` or `disable://processInfo` on its own line in an enabled file to [override the mode globally](./rules/routing). Rules and saved settings reload live. Editing a default under an override saves it for later. Removing the override restores the latest value at the next applicable level. Unsupported platforms report `unsupported` and use `policy-only`.
+
+`policy-only` skips optional queries and background retries. App names, PIDs, paths and the script variable `clientApp` may be empty. Use `full` if scripts need this information. CONNECT and SOCKS5 still perform lookups required by TLS application policies, including the default browser list. macOS verifies recent owners against live connections. Traffic capture through `--super-performance-mode` remains independent.
+
 ## Important Conventions
 
 Before running `bifrost start`, set `BIFROST_HTTPS_LISTEN`, `BIFROST_SS_LISTEN` or `BIFROST_TROJAN_LISTEN` to enable a dedicated HTTPS proxy, Shadowsocks or Trojan listener. Configure the corresponding credentials as described in [Routing rules](./rules/routing).
