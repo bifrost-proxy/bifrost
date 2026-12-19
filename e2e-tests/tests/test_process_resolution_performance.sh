@@ -89,7 +89,8 @@ start_fixture() {
     TEST_DATA_DIR="$(mktemp -d "${TMPDIR:-/tmp}/.bifrost-e2e-process.XXXXXX")"
     mark_e2e_data_root "$TEST_DATA_DIR"
 
-    python3 "$PROJECT_DIR/e2e-tests/mock_servers/process_resolution_origin.py" "$UPSTREAM_PORT" \
+    BIFROST_E2E_ATTRIBUTION_PORT="$PROXY_PORT" \
+        python3 "$PROJECT_DIR/e2e-tests/mock_servers/process_resolution_origin.py" "$UPSTREAM_PORT" \
         >"${TEST_DATA_DIR}/upstream.log" 2>&1 &
     UPSTREAM_PID=$!
     wait_upstream_ready
@@ -106,7 +107,7 @@ start_fixture() {
 }
 
 read_diagnostics() {
-    curl -fsS "http://127.0.0.1:${PROXY_PORT}/_bifrost/api/diagnostics/process-resolver"
+    python3 "$PROJECT_DIR/e2e-tests/mock_servers/process_resolution_origin.py" --diagnostics "$PROXY_PORT"
 }
 
 main() {

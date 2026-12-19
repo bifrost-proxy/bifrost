@@ -324,6 +324,12 @@ class WebSocketConnection:
                 ]
             )
             response = ''.join(response_lines)
+            if "BIFROST_E2E_ATTRIBUTION_PORT" in os.environ and self.path.endswith("?await-attribution=1"):
+                from process_resolution_origin import settled_diagnostics
+                await asyncio.get_running_loop().run_in_executor(
+                    None, settled_diagnostics, os.environ["BIFROST_E2E_ATTRIBUTION_PORT"]
+                )
+
             self.writer.write(response.encode())
             await self.writer.drain()
 

@@ -837,6 +837,9 @@ body {{ color: #333; }}
 
     def do_GET(self):
         """处理 GET 请求"""
+        if "BIFROST_E2E_ATTRIBUTION_PORT" in os.environ and self.path.endswith("?await-attribution=1"):
+            from process_resolution_origin import settled_diagnostics
+            settled_diagnostics(os.environ["BIFROST_E2E_ATTRIBUTION_PORT"])
         self._log_request_start("GET")
         print(f"Headers:")
         for key, value in self.headers.items():

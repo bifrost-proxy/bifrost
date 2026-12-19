@@ -109,6 +109,9 @@ assert_positive_pid() {
 
 start_mock_servers() {
     log_section "Starting mock servers"
+    # Keep only the marked requests open until the proxy's background OS
+    # lookup finishes. A closed socket can no longer prove its live owner.
+    BIFROST_E2E_ATTRIBUTION_PORT="$ADMIN_PORT" \
     HTTP_PORT="$ECHO_HTTP_PORT" \
     HTTPS_PORT="$ECHO_HTTPS_PORT" \
     WS_PORT="$ECHO_WS_PORT" \
@@ -208,23 +211,27 @@ start_proxy() {
     echo "WARNING: SOCKS5 port ${SOCKS5_PORT} may not be ready" >&2
 }
 
-wait_for_traffic() {
+wait_for_attributed_traffic() {
     local pattern="$1"
     local timeout="${2:-20}"
     local waited=0
 
     while [[ $waited -lt $timeout ]]; do
-        local traffic_id
+        local traffic_id traffic
         traffic_id=$(find_traffic_id_by_url "$ADMIN_HOST" "$ADMIN_PORT" "$pattern" 50)
         if [[ -n "$traffic_id" && "$traffic_id" != "null" ]]; then
-            echo "$traffic_id"
-            return 0
+            # The Traffic writer may publish the record before its owner update.
+            traffic=$(get_traffic_detail "$traffic_id")
+            if jq -e '(.client_pid // 0) > 0 and (.client_app // "") != ""' <<< "$traffic" >/dev/null; then
+                printf '%s\n' "$traffic"
+                return 0
+            fi
         fi
         sleep 1
         waited=$((waited + 1))
     done
 
-    echo "Timed out waiting for traffic matching ${pattern} after ${timeout}s" >&2
+    echo "Timed out waiting for attributed traffic matching ${pattern} after ${timeout}s" >&2
     return 1
 }
 
@@ -347,7 +354,7 @@ test_http_proxy_attribution() {
         --proxy "http://${PROXY_HOST}:${PROXY_PORT}" \
         --connect-timeout 10 \
         --max-time 20 \
-        "http://http-attr.local/test" \
+        "http://http-attr.local/test?await-attribution=1" \
         -w '%{http_code}')
     local body
     body=$(cat "$body_file")
@@ -356,10 +363,8 @@ test_http_proxy_attribution() {
     assert_status_2xx "$status" "http proxy request should succeed" || return 1
     assert_json_equals '.server.protocol' 'http' "$body" "http request should reach HTTP echo server" || return 1
 
-    local traffic_id
-    traffic_id=$(wait_for_traffic "http-attr.local" 20) || return 1
     local traffic
-    traffic=$(get_traffic_detail "$traffic_id")
+    traffic=$(wait_for_attributed_traffic "http-attr.local" 20) || return 1
     assert_not_unknown_client "$traffic" "http traffic should record client_app" || return 1
     assert_positive_pid "$traffic" "http traffic should record client_pid" || return 1
 }
@@ -373,15 +378,13 @@ test_websocket_attribution() {
         --proxy-host "$PROXY_HOST" \
         --proxy-port "$PROXY_PORT" \
         --host-header "ws-attr.local" \
-        --path "/ws" \
+        --path "/ws?await-attribution=1" \
         --messages 2 \
         --timeout 15.0 \
-        >/dev/null
+        >/dev/null || return 1
 
-    local traffic_id
-    traffic_id=$(wait_for_traffic "ws-attr.local" 20) || return 1
     local traffic
-    traffic=$(get_traffic_detail "$traffic_id")
+    traffic=$(wait_for_attributed_traffic "ws-attr.local" 20) || return 1
 
     assert_json_equals '.is_websocket' 'true' "$traffic" "websocket traffic should be marked as websocket" || return 1
     assert_not_unknown_client "$traffic" "websocket traffic should record client_app" || return 1
@@ -405,7 +408,7 @@ test_socks5_tls_attribution() {
         --connect-timeout 10 \
         --max-time 30 \
         -k \
-        "https://socks5-attr.local/headers")
+        "https://socks5-attr.local/headers?await-attribution=1")
     local body
     body=$(cat "$body_file")
     local headers
@@ -415,10 +418,8 @@ test_socks5_tls_attribution() {
     assert_status_2xx "$status" "socks5 TLS request should succeed" || return 1
     assert_header_value "X-Socks5-Rule" "applied" "$headers" "tls-intercept response rule should still apply over SOCKS5" || return 1
 
-    local traffic_id
-    traffic_id=$(wait_for_traffic "socks5-attr.local" 20) || return 1
     local traffic
-    traffic=$(get_traffic_detail "$traffic_id")
+    traffic=$(wait_for_attributed_traffic "socks5-attr.local" 20) || return 1
 
     assert_not_unknown_client "$traffic" "socks5 TLS traffic should record client_app" || return 1
     assert_positive_pid "$traffic" "socks5 TLS traffic should record client_pid" || return 1
@@ -438,15 +439,13 @@ test_https_tunnel_attribution() {
         --connect-timeout 10 \
         --max-time 30 \
         -k \
-        "https://tunnel-attr.local/health")
+        "https://tunnel-attr.local/health?await-attribution=1")
     rm -f "$body_file"
 
     assert_status_2xx "$status" "https CONNECT tunnel request should succeed" || return 1
 
-    local traffic_id
-    traffic_id=$(wait_for_traffic "tunnel-attr.local" 20) || return 1
     local traffic
-    traffic=$(get_traffic_detail "$traffic_id")
+    traffic=$(wait_for_attributed_traffic "tunnel-attr.local" 20) || return 1
 
     assert_json_equals '.is_tunnel' 'true' "$traffic" "https passthrough traffic should be marked as tunnel" || return 1
     assert_not_unknown_client "$traffic" "https tunnel traffic should record client_app" || return 1
