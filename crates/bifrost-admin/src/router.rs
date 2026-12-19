@@ -292,6 +292,8 @@ impl AdminRouter {
             handle_breakpoint(req, state, push_manager.clone(), path).await
         } else if path.starts_with("/api/capture") {
             handle_capture(req, state, push_manager.clone(), path).await
+        } else if path == "/api/policy" || path.starts_with("/api/policy/") {
+            crate::policy::handle(req, state, path).await
         } else if path.starts_with("/api/rules") {
             handle_rules(req, state, push_manager.clone(), path).await
         } else if path.starts_with("/api/devtools") {

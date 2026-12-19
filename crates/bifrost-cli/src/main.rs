@@ -413,6 +413,9 @@ fn run_cli_main_with_parser(parse_cli: impl FnOnce() -> Cli) {
         Some(Commands::Rule { action }) => handle_rule_command(action),
         Some(Commands::Group { action }) => handle_group_command(action),
         Some(Commands::Port { action }) => handle_port_command(action),
+        Some(Commands::Policy { action }) => {
+            commands::policy::run(action, get_effective_port(cli.port))
+        }
         Some(Commands::Ca { action }) => handle_ca_command(action),
         Some(Commands::CliProxy { action }) => {
             handle_cli_proxy_command(action, get_effective_port(cli.port))

@@ -291,6 +291,7 @@ fn decode(
 }
 
 pub(crate) struct Listener {
+    policies: Arc<bifrost_admin::policy::Center>,
     tcp: TcpListener,
     udp: UdpSocket,
     context: SharedContext,
@@ -337,6 +338,7 @@ pub(crate) async fn bind(
     let tcp = TcpListener::bind(addr).await?;
     let udp = UdpSocket::bind(tcp.local_addr()?).await?;
     Ok(Listener {
+        policies: Default::default(),
         tcp,
         udp,
         context: context(ServerType::Server),
@@ -367,7 +369,9 @@ impl Listener {
         mut self,
         rules: Arc<dyn RulesResolver>,
         dns: Arc<crate::dns::DnsResolver>,
+        policies: Arc<bifrost_admin::policy::Center>,
     ) -> Self {
+        self.policies = policies;
         self.dns = dns;
         self.rules = rules;
         self
@@ -432,14 +436,20 @@ impl Listener {
         let dst = timeout(CONNECT_TIMEOUT, inbound.handshake())
             .await?
             .map_err(|_| io::Error::other("Shadowsocks handshake rejected"))?;
-        let (mut outbound, prefix) = routing::connect(
-            &mut inbound,
-            self.rules.as_ref(),
-            &self.dns,
-            dst,
-            "shadowsocks",
-        )
-        .await?;
+        let name = if let Some(manager) = self.config.user_manager() {
+            use subtle::ConstantTimeEq;
+            let key = inbound.user_key().ok_or(io::ErrorKind::PermissionDenied)?;
+            manager
+                .users_iter()
+                .find(|u| bool::from(u.key().ct_eq(key)))
+                .ok_or(io::ErrorKind::PermissionDenied)?
+                .name()
+        } else {
+            ""
+        };
+        let rules = routing::scoped(self.rules.clone(), self.policies.clone(), "ss", name);
+        let (mut outbound, prefix) =
+            routing::connect(&mut inbound, rules.as_ref(), &self.dns, dst, "shadowsocks").await?;
         // The cipher buffers a frame across pending writes. Use the Shadowsocks
         // copier so that a retry cannot include extra bytes from a later read.
         // Size both directions to one protocol payload rather than splitting
@@ -471,13 +481,19 @@ impl Listener {
             .user
             .as_deref()
             .map_or(self.config.key(), ServerUser::key);
+        let rules = routing::scoped(
+            self.rules.clone(),
+            self.policies.clone(),
+            "ss",
+            control.user.as_deref().map_or("", ServerUser::name),
+        );
         control.server_session_id = replies.session_id;
         let mut buf = vec![0; MAXIMUM_UDP_PAYLOAD_SIZE];
         let mut reply = BytesMut::new();
         loop {
             let (address, data) = tokio::select! {
                 Some(payload) = rx.recv() => {
-                    let Some((target, held)) = router.direct(self.rules.as_ref(), &self.dns, peer, dst.clone(), &payload).await? else { continue; };
+                    let Some((target, held)) = router.direct(rules.as_ref(), &self.dns, peer, dst.clone(), &payload).await? else { continue; };
                     if direct.as_ref().is_none_or(|(previous, _)| *previous != target) {
                         let socket = connected_udp((target.host(), target.port())).await?;
                         direct = Some((target, socket));

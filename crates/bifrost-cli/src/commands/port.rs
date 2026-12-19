@@ -661,12 +661,12 @@ fn print_active_summary(summary: &TemporaryPortActiveSummary) {
     }
 }
 
-struct PortApiClient {
+pub(super) struct PortApiClient {
     admin_port: u16,
 }
 
 impl PortApiClient {
-    fn new(admin_port: u16) -> Self {
+    pub(super) fn new(admin_port: u16) -> Self {
         Self { admin_port }
     }
 
@@ -706,7 +706,10 @@ impl PortApiClient {
         Ok(())
     }
 
-    fn get_json<T: serde::de::DeserializeOwned>(&self, path: &str) -> bifrost_core::Result<T> {
+    pub(super) fn get_json<T: serde::de::DeserializeOwned>(
+        &self,
+        path: &str,
+    ) -> bifrost_core::Result<T> {
         let url = self.url(path);
         let agent = bifrost_core::direct_ureq_agent_builder()
             .redirects(0)
@@ -719,7 +722,7 @@ impl PortApiClient {
             .map_err(|e| bifrost_core::BifrostError::Config(format!("Invalid response: {e}")))
     }
 
-    fn post_json<T: serde::Serialize, R: serde::de::DeserializeOwned>(
+    pub(super) fn post_json<T: serde::Serialize, R: serde::de::DeserializeOwned>(
         &self,
         path: &str,
         body: &T,

@@ -179,14 +179,17 @@ fn parse_users(key: &str, raw: Option<String>) -> Result<Vec<(String, String)>> 
 /// Bind all opt-in sockets before the main listener reports readiness.
 #[derive(Default)]
 pub struct ExtraListeners {
+    feed: Option<(tokio::net::TcpListener, std::path::PathBuf)>,
     https: Option<HttpsListener>,
     shadowsocks: Option<ss::Listener>,
-    trojan: Option<(HttpsListener, Vec<String>)>,
+    trojan: Option<(HttpsListener, Vec<(String, String)>)>,
 }
 
 impl ExtraListeners {
     pub fn configured() -> bool {
         [
+            "BIFROST_POLICY_LISTEN",
+            "BIFROST_POLICY_FEEDS",
             "BIFROST_HTTPS_LISTEN",
             "BIFROST_SS_LISTEN",
             "BIFROST_TROJAN_LISTEN",
@@ -223,6 +226,17 @@ impl ExtraListeners {
         };
         let users = |key: &str| parse_users(key, read(key));
         let mut listeners = Self::default();
+        if let Some(addr) = address("BIFROST_POLICY_LISTEN")? {
+            let path = std::path::PathBuf::from(required("BIFROST_POLICY_FEEDS")?);
+            if !addr.ip().is_loopback() || !path.is_file() {
+                return Err(BifrostError::Config(
+                    "Policy feeds require a loopback address and private template file".into(),
+                ));
+            }
+            listeners.feed = Some((tokio::net::TcpListener::bind(addr).await?, path));
+        } else if read("BIFROST_POLICY_FEEDS").is_some() {
+            return Err(BifrostError::Config("Missing BIFROST_POLICY_LISTEN".into()));
+        }
         if let Some(addr) = address("BIFROST_HTTPS_LISTEN")? {
             let name = required("BIFROST_HTTPS_NAME")?;
             listeners.https =
@@ -238,14 +252,14 @@ impl ExtraListeners {
             let name = required("BIFROST_TROJAN_NAME")?;
             let users = users("BIFROST_TROJAN_USERS")?;
             let passwords = if users.is_empty() {
-                vec![required("BIFROST_TROJAN_PASSWORD")?]
+                vec![(String::new(), required("BIFROST_TROJAN_PASSWORD")?)]
             } else {
                 if read("BIFROST_TROJAN_PASSWORD").is_some() {
                     return Err(BifrostError::Config(
                         "Set only one of BIFROST_TROJAN_PASSWORD and BIFROST_TROJAN_USERS".into(),
                     ));
                 }
-                users.into_iter().map(|(_, secret)| secret).collect()
+                users
             };
             let tls = HttpsListener::bind(addr, name, &dir.join("trojan")).await?;
             listeners.trojan = Some((tls, passwords));
@@ -271,16 +285,28 @@ impl ExtraListeners {
             }
             *state.proxy_certificates.write() = certificates;
         }
+        let policies = server
+            .admin_state()
+            .map(|s| s.policies.clone())
+            .unwrap_or_default();
         let mut tasks = futures_util::stream::FuturesUnordered::new();
         use futures_util::{FutureExt, StreamExt};
         if let Some(https) = self.https {
             tasks.push(https.serve(server).boxed());
         }
+        if let Some((listener, path)) = self.feed {
+            let registry = policies.clone();
+            tasks.push(
+                async move { Ok(bifrost_admin::policy::serve(registry, listener, path).await?) }
+                    .boxed(),
+            );
+        }
         if let Some(ss) = self.shadowsocks {
+            let policies = policies.clone();
             tasks.push(
                 async move {
                     Ok(ss
-                        .with_rules(server.rules.clone(), server.dns_resolver.clone())
+                        .with_rules(server.rules.clone(), server.dns_resolver.clone(), policies)
                         .serve()
                         .await?)
                 }
@@ -294,6 +320,7 @@ impl ExtraListeners {
                         listener,
                         acceptor,
                         passwords,
+                        policies,
                         server.rules.clone(),
                         server.dns_resolver.clone(),
                     )

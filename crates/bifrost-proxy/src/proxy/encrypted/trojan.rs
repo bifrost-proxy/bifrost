@@ -13,7 +13,7 @@ use std::{
     sync::Arc,
     time::Duration,
 };
-use subtle::{Choice, ConstantTimeEq};
+use subtle::{Choice, ConditionallySelectable, ConstantTimeEq};
 use tokio::{
     io::{copy_bidirectional_with_sizes, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
     net::{lookup_host, TcpListener, UdpSocket},
@@ -67,13 +67,16 @@ async fn expect_crlf(reader: &mut (impl AsyncRead + Unpin)) -> io::Result<()> {
 async fn read_request(
     reader: &mut (impl AsyncRead + Unpin),
     expected: &[String],
-) -> io::Result<(u8, Address)> {
+) -> io::Result<(u8, Address, usize)> {
     let mut supplied = [0; 56];
     reader.read_exact(&mut supplied).await?;
     // Compare every token so the position of a matching user stays private.
     let mut matched = Choice::from(0);
-    for candidate in expected {
-        matched |= supplied.as_slice().ct_eq(candidate.as_bytes());
+    let mut index = 0u64;
+    for (i, candidate) in expected.iter().enumerate() {
+        let same = supplied.as_slice().ct_eq(candidate.as_bytes());
+        index.conditional_assign(&(i as u64), same);
+        matched |= same;
     }
     if !bool::from(matched) {
         return Err(ErrorKind::PermissionDenied.into());
@@ -88,7 +91,7 @@ async fn read_request(
     }
     let target = Address::read_from(reader).await?;
     expect_crlf(reader).await?;
-    Ok((command, target))
+    Ok((command, target, index as usize))
 }
 
 async fn write_packet(
@@ -230,14 +233,16 @@ async fn relay_udp(
 pub(crate) async fn serve(
     listener: TcpListener,
     acceptor: TlsAcceptor,
-    passwords: Vec<String>,
+    passwords: Vec<(String, String)>,
+    policies: Arc<bifrost_admin::policy::Center>,
     rules: Arc<dyn RulesResolver>,
     dns: Arc<crate::dns::DnsResolver>,
 ) -> io::Result<()> {
     let rules = routing::listener_rules(rules, "trojan://", &listener)?;
+    let names: Arc<[String]> = passwords.iter().map(|(n, _)| n.clone()).collect();
     let expected: Arc<[String]> = passwords
         .into_iter()
-        .map(|password| token(&password))
+        .map(|(_, password)| token(&password))
         .collect::<io::Result<_>>()?;
     let mut sessions = JoinSet::<io::Result<()>>::new();
     loop {
@@ -256,12 +261,15 @@ pub(crate) async fn serve(
                 let dns = dns.clone();
                 let acceptor = acceptor.clone();
                 let expected = expected.clone();
+                let policies = policies.clone();
+                let names = names.clone();
                 sessions.spawn(async move {
-                    let (mut tls, command, target) = timeout(HANDSHAKE_TIMEOUT, async {
+                    let (mut tls, command, target, index) = timeout(HANDSHAKE_TIMEOUT, async {
                         let mut tls = acceptor.accept(tcp).await?;
-                        let (command, target) = read_request(&mut tls, &expected).await?;
-                        Ok::<_, io::Error>((tls, command, target))
+                        let (command, target, index) = read_request(&mut tls, &expected).await?;
+                        Ok::<_, io::Error>((tls, command, target, index))
                     }).await??;
+                    let rules = routing::scoped(rules, policies, "trojan", &names[index]);
                     if command == UDP_ASSOCIATE {
                         return relay_udp(tls, rules.as_ref(), &dns, client).await;
                     }
@@ -297,7 +305,7 @@ mod tests {
         bytes.extend_from_slice(b"payload");
         let mut input = bytes.as_slice();
         let expected = [token("password").unwrap()];
-        let (cmd, peer) = read_request(&mut input, &expected).await.unwrap();
+        let (cmd, peer, _) = read_request(&mut input, &expected).await.unwrap();
         assert_eq!(cmd, CONNECT);
         assert_eq!(peer, Address::DomainNameAddress("example.org".into(), 443));
         assert_eq!(input, b"payload");
@@ -371,7 +379,7 @@ mod tests {
             let request = read_request(&mut server, &[token("demo").unwrap()])
                 .await
                 .unwrap();
-            assert_eq!(request, (UDP_ASSOCIATE, peer.clone()));
+            assert_eq!(request, (UDP_ASSOCIATE, peer.clone(), 0));
 
             let mut frame = Vec::new();
             write_packet(&mut frame, &address("127.0.0.1", 53).unwrap(), b"reply")
@@ -418,7 +426,8 @@ mod tests {
         let server = tokio::spawn(serve(
             listener,
             acceptor,
-            users.map(String::from).into(),
+            users.map(|u| (u.into(), u.into())).into(),
+            Default::default(),
             Arc::new(crate::server::NoOpRulesResolver),
             Arc::new(crate::dns::DnsResolver::new(false)),
         ));

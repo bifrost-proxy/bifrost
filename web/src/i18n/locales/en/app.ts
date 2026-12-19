@@ -2,6 +2,7 @@ const en = {
   // Navigation / theme
   navTraffic: "Network",
   navReplay: "Replay",
+  navPolicy: "Policies",
   navRules: "Rules",
   navScripts: "Scripts",
   navAi: "AI",

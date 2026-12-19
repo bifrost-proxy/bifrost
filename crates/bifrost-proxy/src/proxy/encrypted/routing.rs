@@ -349,12 +349,126 @@ impl DatagramRouter {
     }
 }
 
+struct Scoped {
+    base: std::sync::Arc<dyn RulesResolver>,
+    policies: std::sync::Arc<bifrost_admin::policy::Center>,
+    protocol: &'static str,
+    user: String,
+}
+pub(super) fn scoped(
+    base: std::sync::Arc<dyn RulesResolver>,
+    policies: std::sync::Arc<bifrost_admin::policy::Center>,
+    protocol: &'static str,
+    user: &str,
+) -> std::sync::Arc<dyn RulesResolver> {
+    if user.is_empty() {
+        return base;
+    }
+    std::sync::Arc::new(Scoped {
+        base,
+        policies,
+        protocol,
+        user: user.to_owned(),
+    })
+}
+impl RulesResolver for Scoped {
+    fn network_features(&self) -> crate::server::NetworkFeatures {
+        self.base.network_features()
+    }
+    fn resolve_with_context(
+        &self,
+        url: &str,
+        method: &str,
+        headers: &std::collections::HashMap<String, String>,
+        cookies: &std::collections::HashMap<String, String>,
+    ) -> crate::server::ResolvedRules {
+        let snapshot = self.policies.view();
+        let blocked = || crate::server::ResolvedRules {
+            route_unavailable: true,
+            ..Default::default()
+        };
+        if snapshot.broken {
+            return blocked();
+        }
+        if !snapshot.document.bindings.is_empty() {
+            let Ok(parsed) = url::Url::parse(url) else {
+                return blocked();
+            };
+            let host = parsed
+                .host_str()
+                .unwrap_or_default()
+                .trim_matches(['[', ']']);
+            let d = snapshot.document.decide(self.protocol, &self.user, host);
+            self.policies
+                .observe(&snapshot, self.protocol, &self.user, &d);
+            match d.target {
+                "deny" => return blocked(),
+                "direct" => return Default::default(),
+                "inherit" => {}
+                _ => {
+                    return crate::server::ResolvedRules {
+                        proxy: d.proxy,
+                        ..Default::default()
+                    }
+                }
+            }
+        }
+        self.base
+            .resolve_with_context(url, method, headers, cookies)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::server::ResolvedRules;
     use std::{collections::HashMap, sync::Arc};
     use tokio::io::AsyncReadExt;
+
+    #[test]
+    fn policy_identities_are_isolated() {
+        let env = bifrost_admin::test_support::TestAdminState::builder().build();
+        let path = env.data_dir().join("policies.json");
+        std::fs::write(&path,r#"{"revision":1,"history":[],"document":{
+           "nodes":[{"id":"edge","endpoint":"trojan://example.org:443","credential":"EDGE"}],
+           "bindings":[{"protocol":"ss","user":"same","target":"deny"},{"protocol":"trojan","user":"same","target":"edge"},{"protocol":"trojan","user":"other","target":"direct"}]}}"#).unwrap();
+        let center = Arc::new(bifrost_admin::policy::Center::open(env.data_dir()));
+        let pick = |protocol, user| {
+            scoped(
+                Arc::new(crate::server::NoOpRulesResolver),
+                center.clone(),
+                protocol,
+                user,
+            )
+        };
+        let url = "https://example.com/";
+        let active = pick("trojan", "same");
+        assert_eq!(
+            active.resolve(url, "CONNECT").proxy.as_deref(),
+            Some("trojan://example.org:443?env=EDGE")
+        );
+        assert!(pick("ss", "same").resolve(url, "GET").route_unavailable);
+        assert!(pick("trojan", "other").resolve(url, "GET").proxy.is_none());
+        assert!(
+            !pick("trojan", "unknown")
+                .resolve(url, "GET")
+                .route_unavailable
+        );
+        assert!(active.resolve("invalid", "GET").route_unavailable);
+        assert!(active.network_features().sniff.is_none());
+        std::fs::write(&path, "invalid").unwrap();
+        let broken = Arc::new(bifrost_admin::policy::Center::open(env.data_dir()));
+        assert!(
+            scoped(
+                Arc::new(crate::server::NoOpRulesResolver),
+                broken,
+                "ss",
+                "same"
+            )
+            .resolve(url, "GET")
+            .route_unavailable
+        );
+    }
 
     struct Routes(SocketAddr);
     impl RulesResolver for Routes {

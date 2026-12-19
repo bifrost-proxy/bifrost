@@ -495,6 +495,11 @@ pub enum Commands {
         #[command(subcommand)]
         action: PortCommands,
     },
+    /// Manage versioned routing policies for encrypted listeners
+    Policy {
+        #[command(subcommand)]
+        action: PolicyCommands,
+    },
     #[command(about = "Manage CA certificates")]
     Ca {
         #[command(subcommand)]
@@ -2912,4 +2917,47 @@ pub use remote::*;
 pub struct ImportArgs {
     pub file: PathBuf,
     pub detect_only: bool,
+}
+
+#[derive(Subcommand, Debug, Clone)]
+pub enum PolicyCommands {
+    /// Read per-account decision counters for the active revision
+    Stats,
+    /// Print the active policy document as JSON
+    Show,
+    /// List retained revisions
+    History,
+    /// Validate a policy document without modifying runtime state
+    Validate { file: PathBuf },
+    /// Compare a local policy document to the active revision
+    Diff { file: PathBuf },
+    /// Publish JSON using optimistic concurrency
+    Publish {
+        file: PathBuf,
+        #[arg(long)]
+        revision: u64,
+    },
+    /// Restore a retained revision as a new publication
+    Rollback {
+        to: u64,
+        #[arg(long)]
+        revision: u64,
+    },
+    /// Predict the policy decision before legacy listener rules
+    Explain {
+        #[arg(long)]
+        user: String,
+        #[arg(long, default_value = "trojan")]
+        protocol: String,
+        #[arg(long)]
+        host: String,
+    },
+    /// Register or replace a single entity (JSON file) and publish it atomically
+    Put {
+        #[arg(value_parser=["nodes","sets","groups","routes","bindings"])]
+        kind: String,
+        file: PathBuf,
+        #[arg(long)]
+        revision: u64,
+    },
 }

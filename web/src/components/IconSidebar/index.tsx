@@ -3,6 +3,7 @@ import { Tooltip, theme } from "antd";
 import {
   GlobalOutlined,
   FileTextOutlined,
+  BranchesOutlined,
   TeamOutlined,
   SettingOutlined,
   CodeOutlined,
@@ -50,6 +51,7 @@ export default function IconSidebar() {
     { key: "/traffic", icon: <GlobalOutlined />, label: t("app.navTraffic") },
     { key: "/replay", icon: <ThunderboltOutlined />, label: t("app.navReplay") },
     { key: "/rules", icon: <FileTextOutlined />, label: t("app.navRules") },
+    { key: "/policy", icon: <BranchesOutlined />, label: t("app.navPolicy") },
     { key: "/scripts", icon: <CodeOutlined />, label: t("app.navScripts") },
     { key: "/ai", icon: <RobotOutlined />, label: t("app.navAi") },
     { key: "/devtools", icon: <BugOutlined />, label: t("app.navDevtools") },
