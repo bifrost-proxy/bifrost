@@ -61,12 +61,27 @@ def lookups(port):
     return admin(port, "diagnostics/process-resolver")[LOOKUPS]
 
 
-def check_tunnels(port, enabled):
-    before = lookups(port)
+def settled_lookups(port):
+    # A previous full-mode request may still be retrying a missing owner
+    # (up to 20 retries, 50 ms apart). Sample only after those retries stop.
+    deadline = time.monotonic() + 5
+    previous = lookups(port)
+    while time.monotonic() < deadline:
+        time.sleep(0.25)
+        current = lookups(port)
+        if current == previous:
+            return current
+        previous = current
+    raise AssertionError("process resolver did not settle before the next request")
+
+
+def check_tunnels(port, enabled, *, admin_port=None):
+    diagnostics = admin_port or port
+    before = settled_lookups(diagnostics)
     for kind in ("connect", "socks"):
         echo(port, HOST, kind)
     time.sleep(0.35)
-    delta = lookups(port) - before
+    delta = lookups(diagnostics) - before
     assert (delta >= 2 if enabled else delta == 0), (enabled, delta)
     print("PASS CONNECT + SOCKS", delta, "lookups", flush=True)
 

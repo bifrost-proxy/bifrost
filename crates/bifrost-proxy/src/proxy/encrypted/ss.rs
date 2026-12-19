@@ -374,7 +374,7 @@ impl Listener {
     }
 
     pub(crate) async fn serve(mut self) -> io::Result<()> {
-        self.rules = routing::listener_rules(self.rules, "shadowsocks://", self.tcp.local_addr()?);
+        self.rules = routing::listener_rules(self.rules, "shadowsocks://", &self.tcp)?;
         let server = Arc::new(self);
         let mut tasks = JoinSet::new();
         let mut flows = HashMap::<_, mpsc::Sender<Vec<u8>>>::new();

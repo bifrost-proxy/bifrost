@@ -27,3 +27,11 @@ The TCP path shares the upstream CONNECT dialer. Each encrypted UDP association 
 Use the loopback routing test to check selective forwarding, including a bad second-hop password and an unmatched direct destination. For IP-only TCP 80/443 buffer a bounded prefix for up to 500 ms, then replay every byte. IP-only UDP 443 uses the visible name in QUIC Initial packets. Reassemble CRYPTO fragments by destination and client DCID, cap pending destinations at eight per association, and release the original datagrams in arrival order. Incomplete handshakes expire on subsequent traffic after three seconds. The destination hint is scoped to the association and address. It cannot distinguish concurrent connections to the same address within a single association or recover ECH inner names.
 
 Use the server DNS resolver only on a direct route with configured servers. Treat an upstream pointing to the listener itself as a completed hop. Record the protocol, route source, timing and relay counts without logging profile URLs or payloads.
+
+## Listener routing and attribution
+
+HTTP and HTTPS selection nodes carry an optional endpoint-bound environment profile to the existing connector. SOCKS TCP chooses an active host rewrite before a scheme-specific exit and then a SOCKS exit. A missing selection still counts as a candidate. A missing subscription snapshot blocks every route.
+
+Encrypted listeners read the IPv6-only option on their wildcard socket once. Only dual-stack binds also match local IPv4 addresses on the same protocol and port. HTTPS traffic uses the bound listener port for recording. Temporary ports read live process attribution settings without publishing their rule overrides to the main listener's settings page.
+
+Run [the listener regression](../e2e-tests/tests/test_listener_routing.py) for the CLI and traffic API. The Linux socket test checks both IPv6-only settings without accepting wildcard connections.

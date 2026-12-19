@@ -29,6 +29,7 @@ struct ListenerRules {
     inner: std::sync::Arc<dyn RulesResolver>,
     scheme: &'static str,
     bound: SocketAddr,
+    dual_stack: bool,
     local: Vec<std::net::IpAddr>,
 }
 
@@ -58,7 +59,7 @@ impl ListenerRules {
     fn matches(&self, ip: std::net::IpAddr) -> bool {
         self.bound.ip() == ip
             || (self.bound.ip().is_unspecified()
-                && self.bound.is_ipv4() == ip.is_ipv4()
+                && (self.dual_stack || self.bound.is_ipv4() == ip.is_ipv4())
                 && (ip.is_loopback() || self.local.contains(&ip)))
     }
 }
@@ -93,8 +94,14 @@ impl RulesResolver for ListenerRules {
 pub(super) fn listener_rules(
     inner: std::sync::Arc<dyn RulesResolver>,
     scheme: &'static str,
-    bound: SocketAddr,
-) -> std::sync::Arc<dyn RulesResolver> {
+    listener: &tokio::net::TcpListener,
+) -> io::Result<std::sync::Arc<dyn RulesResolver>> {
+    let bound = listener.local_addr()?;
+    // IPv6 wildcard binds are not necessarily dual stack. Check the bound
+    // socket once rather than inferring the OS default on every request.
+    let dual_stack = bound.is_ipv6()
+        && bound.ip().is_unspecified()
+        && !socket2::SockRef::from(listener).only_v6()?;
     let local = if bound.ip().is_unspecified() {
         local_ip_address::list_afinet_netifas()
             .unwrap_or_default()
@@ -104,12 +111,13 @@ pub(super) fn listener_rules(
     } else {
         vec![]
     };
-    std::sync::Arc::new(ListenerRules {
+    Ok(std::sync::Arc::new(ListenerRules {
         inner,
         scheme,
         bound,
+        dual_stack,
         local,
-    })
+    }))
 }
 
 // Never log rule text, profile parameters, credentials or payloads.
@@ -362,6 +370,10 @@ mod tests {
                     host: Some(self.0.to_string()),
                     ..Default::default()
                 },
+                "https://local.test/" => ResolvedRules {
+                    proxy: Some(format!("trojan://127.0.0.1:{}?env=LOCAL", self.0.port())),
+                    ..Default::default()
+                },
                 "https://192.0.2.2:443/" => ResolvedRules {
                     proxy: Some("https://proxy.example".to_string()),
                     ..Default::default()
@@ -464,12 +476,33 @@ mod tests {
             assert_eq!(result, data);
         }
     }
-    #[test]
-    fn avoids_only_the_local_encrypted_listener() {
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn wildcard_listener_uses_its_ipv6_only_socket_option() {
+        use socket2::{Domain, Socket, Type};
+        for only_v6 in [true, false] {
+            let socket = Socket::new(Domain::IPV6, Type::STREAM, None).unwrap();
+            socket.set_only_v6(only_v6).unwrap();
+            socket.set_nonblocking(true).unwrap();
+            // Only inspect the bind. Do not accept traffic on a wildcard address.
+            socket
+                .bind(&"[::]:0".parse::<SocketAddr>().unwrap().into())
+                .unwrap();
+            let listener = tokio::net::TcpListener::from_std(socket.into()).unwrap();
+            let inner = Arc::new(Routes(listener.local_addr().unwrap()));
+            let routes = listener_rules(inner, "trojan://", &listener).unwrap();
+            let result = routes.resolve("https://local.test/", "CONNECT");
+            assert_eq!(result.proxy.is_some(), only_v6);
+        }
+    }
+
+    #[tokio::test]
+    async fn avoids_only_the_local_encrypted_listener() {
         let routes = ListenerRules {
             inner: Arc::new(Routes("127.0.0.1:80".parse().unwrap())),
             scheme: "trojan://",
             bound: "0.0.0.0:8444".parse().unwrap(),
+            dual_stack: false,
             local: vec!["192.0.2.1".parse().unwrap()],
         };
         for host in ["localhost", "127.0.0.1", "192.0.2.1"] {
@@ -485,8 +518,21 @@ mod tests {
         ] {
             assert!(!routes.is_self(rule));
         }
-        let address = "[::]:443".parse().unwrap();
-        let wrapped = listener_rules(routes.inner, "https://", address);
+        let mut wildcard = ListenerRules {
+            bound: "[::]:8444".parse().unwrap(),
+            ..routes
+        };
+        assert!(!wildcard.is_self("trojan://127.0.0.1:8444?env=LOCAL"));
+        wildcard.dual_stack = true;
+        for host in ["127.0.0.1", "192.0.2.1", "[::1]"] {
+            assert!(wildcard.is_self(&format!("trojan://{host}:8444?env=LOCAL")));
+        }
+        assert!(!wildcard.is_self("trojan://192.0.2.2:8444?env=REMOTE"));
+        assert!(!wildcard.is_self("trojan://127.0.0.1:8445?env=OTHER"));
+        assert!(!wildcard.is_self("shadowsocks://127.0.0.1:8444?env=OTHER"));
+        let socket = tokio::net::TcpListener::bind("[::1]:0").await.unwrap();
+        let address = socket.local_addr().unwrap();
+        let wrapped = listener_rules(wildcard.inner, "https://", &socket).unwrap();
         assert!(wrapped
             .resolve("https://192.0.2.2:443/", "CONNECT")
             .proxy
@@ -494,6 +540,7 @@ mod tests {
         let listener = ListenerRules {
             inner: Arc::new(Routes(address)),
             bound: "[::1]:8444".parse().unwrap(),
+            dual_stack: false,
             local: vec![],
             scheme: "trojan://",
         };

@@ -1058,13 +1058,27 @@ impl SocksHandler {
             let resolved = rules.resolve(&url, "CONNECT");
             let scheme = if port == 443 { "https" } else { "http" };
             let alternate = rules.resolve(&format!("{scheme}://{endpoint}/"), "CONNECT");
-            if resolved.route_unavailable || alternate.route_unavailable {
+            let primary_host = resolved.host.as_ref().filter(|_| !resolved.ignored.host);
+            let scheme_host = alternate.host.as_ref().filter(|_| !alternate.ignored.host);
+            let rewrite = primary_host.or(scheme_host);
+            // A missing selection has no proxy URL, but still wins over a
+            // lower-priority exit. A cold subscription blocks all routes.
+            let use_scheme =
+                alternate.route_unavailable || should_use_socks_upstream_proxy(&alternate);
+            let exit = if use_scheme { &alternate } else { &resolved };
+            if resolved.subscription_unavailable
+                || alternate.subscription_unavailable
+                || (rewrite.is_none() && exit.route_unavailable)
+            {
                 self.send_reply(SocksReply::GeneralFailure, None).await?;
                 return Err(BifrostError::Network("SOCKS route unavailable".into()));
             }
-            let primary_host = resolved.host.as_ref().filter(|_| !resolved.ignored.host);
-            let scheme_host = alternate.host.as_ref().filter(|_| !alternate.ignored.host);
-            if let Some(value) = primary_host.or(scheme_host) {
+            dns_servers = if resolved.dns_servers.is_empty() {
+                alternate.dns_servers
+            } else {
+                resolved.dns_servers
+            };
+            if let Some(value) = rewrite {
                 let (name, override_port, _) = crate::proxy::http::parse_host_rule(value)
                     .ok_or_else(|| BifrostError::Config("Invalid SOCKS host rewrite".into()))?;
                 let default_port = match (primary_host, alternate.host_protocol) {
@@ -1074,28 +1088,18 @@ impl SocksHandler {
                     }
                     _ => port,
                 };
-                dns_servers = if resolved.dns_servers.is_empty() {
-                    alternate.dns_servers
-                } else {
-                    resolved.dns_servers
-                };
                 (
                     name.trim_matches(['[', ']']).to_string(),
                     override_port.unwrap_or(default_port),
                 )
             } else {
-                if should_use_socks_upstream_proxy(&alternate) {
+                if use_scheme {
                     upstream_proxy_rule = alternate.proxy;
                     feedback = alternate.upstream_feedback;
-                } else if should_use_socks_upstream_proxy(&resolved) {
+                } else {
                     upstream_proxy_rule = resolved.proxy;
                     feedback = resolved.upstream_feedback;
                 }
-                dns_servers = if resolved.dns_servers.is_empty() {
-                    alternate.dns_servers
-                } else {
-                    resolved.dns_servers
-                };
                 (host_str.clone(), port)
             }
         } else {
@@ -3371,6 +3375,87 @@ mod coverage_boost_v2 {
         }
     }
 
+    struct Routes(ResolvedRules, ResolvedRules);
+    impl RulesResolver for Routes {
+        fn resolve_with_context(
+            &self,
+            url: &str,
+            _: &str,
+            _: &HashMap<String, String>,
+            _: &HashMap<String, String>,
+        ) -> ResolvedRules {
+            if url.starts_with("socks5:") {
+                self.0.clone()
+            } else {
+                self.1.clone()
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn socks_checks_only_the_winning_exit_but_always_requires_subscriptions() {
+        let missing = ResolvedRules {
+            route_unavailable: true,
+            ..Default::default()
+        };
+        let proxy = ResolvedRules {
+            proxy: Some("http://proxy.test:8080".into()),
+            ..Default::default()
+        };
+        let cold = ResolvedRules {
+            subscription_unavailable: true,
+            ..missing.clone()
+        };
+        let target = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let rewrite = ResolvedRules {
+            host: Some(target.local_addr().unwrap().to_string()),
+            ..Default::default()
+        };
+        for routes in [
+            Routes(proxy, missing.clone()),
+            Routes(rewrite.clone(), cold),
+        ] {
+            let (mut handler, mut client) =
+                make_handler_with_opts(false, None, None, 30, None).await;
+            handler.rules = Some(Arc::new(routes));
+            let err = handler
+                .connect_and_relay(SocksAddress::DomainName("origin.test".into()), 443)
+                .await
+                .unwrap_err();
+            assert!(err.to_string().contains("SOCKS route unavailable"));
+            let mut reply = [0; 10];
+            client.read_exact(&mut reply).await.unwrap();
+            assert_eq!(reply[1], SocksReply::GeneralFailure as u8);
+        }
+        for routes in [
+            Routes(rewrite.clone(), missing.clone()),
+            Routes(missing, rewrite),
+        ] {
+            let (mut handler, mut client) =
+                make_handler_with_opts(false, None, None, 30, None).await;
+            handler.rules = Some(Arc::new(routes));
+            let relay =
+                handler.connect_and_relay(SocksAddress::DomainName("origin.test".into()), 443);
+            let check = async {
+                let mut reply = [0; 10];
+                client.read_exact(&mut reply).await.unwrap();
+                assert_eq!(reply[1], SocksReply::Succeeded as u8);
+                let (mut peer, _) = target.accept().await.unwrap();
+                client.write_all(b"ping").await.unwrap();
+                let mut data = [0; 4];
+                peer.read_exact(&mut data).await.unwrap();
+                assert_eq!(&data, b"ping");
+                drop(client);
+            };
+            tokio::time::timeout(Duration::from_secs(4), async {
+                let (result, ()) = tokio::join!(relay, check);
+                result.unwrap();
+            })
+            .await
+            .unwrap();
+        }
+    }
+
     #[tokio::test]
     async fn socks_forwards_failure_to_the_selected_route_only() {
         use std::sync::atomic::{AtomicUsize, Ordering};
@@ -3383,24 +3468,7 @@ mod coverage_boost_v2 {
             }
         }
 
-        struct Routes(ResolvedRules, ResolvedRules);
-        impl RulesResolver for Routes {
-            fn resolve_with_context(
-                &self,
-                url: &str,
-                _: &str,
-                _: &HashMap<String, String>,
-                _: &HashMap<String, String>,
-            ) -> ResolvedRules {
-                if url.starts_with("socks5:") {
-                    self.0.clone()
-                } else {
-                    self.1.clone()
-                }
-            }
-        }
-
-        for alternate in [false, true] {
+        for (alternate, missing_primary) in [(false, false), (true, false), (true, true)] {
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let upstream = format!("https://{}", listener.local_addr().unwrap());
             let primary = Arc::new(Count::default());
@@ -3413,7 +3481,14 @@ mod coverage_boost_v2 {
             let (mut handler, mut client) =
                 make_handler_with_opts(false, None, None, 30, None).await;
             handler.rules = Some(Arc::new(Routes(
-                route(primary.clone()),
+                if missing_primary {
+                    ResolvedRules {
+                        route_unavailable: true,
+                        ..Default::default()
+                    }
+                } else {
+                    route(primary.clone())
+                },
                 if alternate {
                     route(fallback.clone())
                 } else {

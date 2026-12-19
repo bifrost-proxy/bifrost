@@ -364,11 +364,11 @@ impl TemporaryPortManager for CliTemporaryPortManager {
         }
         let host = req.host.unwrap_or_else(|| self.base_config.host.clone());
         let loaded = self.load_bound_rules(&req.rule_refs, true)?;
-        let resolver: SharedDynamicRulesResolver = Arc::new(DynamicRulesResolver::new(
-            Vec::new(),
-            loaded.rules,
-            loaded.values,
-        ));
+        let mut resolver = DynamicRulesResolver::new(Vec::new(), loaded.rules, loaded.values);
+        if let Some(config) = &self.admin_state.config_manager {
+            resolver = resolver.with_attribution_defaults(config.attribution.clone());
+        }
+        let resolver: SharedDynamicRulesResolver = Arc::new(resolver);
         let config = self.build_config(port, host.clone());
         let task = spawn_managed_proxy_task(
             None,

@@ -1230,7 +1230,11 @@ fn valid_tunnel_target(target: &str) -> bool {
     valid_host
         && port.bytes().all(|c| c.is_ascii_digit())
         && port.parse::<u16>().is_ok_and(|p| p > 0)
-        && !profile.is_empty()
+        && valid_proxy_profile_name(profile)
+}
+
+fn valid_proxy_profile_name(profile: &str) -> bool {
+    !profile.is_empty()
         && profile
             .bytes()
             .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == b'_')
@@ -1624,7 +1628,11 @@ fn parse_declaration(parts: &[String], line: &str) -> Result<Option<Rule>> {
                         url.host().is_some()
                             && url.port() != Some(0)
                             && url.path() == "/"
-                            && url.query().is_none()
+                            && url.query().is_none_or(|query| {
+                                query
+                                    .strip_prefix("env=")
+                                    .is_some_and(valid_proxy_profile_name)
+                            })
                             && url.fragment().is_none()
                             && url.username().is_empty()
                             && url.password().is_none()
@@ -5505,6 +5513,8 @@ mod network_directives {
             "enable://sniff,processInfo",
             "disable://subscription|autoSelect",
             "a node://http://127.0.0.1:9000",
+            "a node://http://proxy.example:8080?env=PLAIN_1",
+            "a node://https://proxy.example:443?env=TLS_1",
             "a node://trojan://[::1]:443?env=ONE",
             "v subscribe://https://example.test/v",
             "v subscribe://http://127.0.0.1/list|2",
@@ -5533,6 +5543,13 @@ mod network_directives {
             "* disable://processInfo",
             "a node://bad",
             "a node://http://user@host",
+            "a node://https://user@host?env=ONE",
+            "a node://https://host?env=",
+            "a node://https://host?env=lower",
+            "a node://https://host?env=ONE&env=TWO",
+            "a node://https://host?pin-sha256=value",
+            "a node://https://host/path?env=ONE",
+            "a node://https://host?env=ONE#fragment",
             "a node://other://host",
             "a node://trojan://a:123",
             "a subscribe://http://remote.test/data",

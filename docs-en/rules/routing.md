@@ -58,7 +58,11 @@ Remove the last line to restore the earlier declaration. Remove all `processInfo
 
 Disabling skips optional queries and background retries. TLS application policies may still require a lookup. Information already known for a tunnel can remain available. Existing records stay intact. Use PIDs for diagnostics only, never for authentication. Traffic recording and super performance mode remain independent.
 
+Temporary ports inherit the instance's startup options, environment and current saved default. Each port applies its own active rules. The settings page reports the main listener's effective mode.
+
 ### Dynamic routing example
+
+HTTP and HTTPS nodes can use a single [environment profile](#proxy-environment-profiles) bound to the endpoint, for example `hk node://https://proxy.example.net:443?env=HK`. Node URLs reject inline credentials and other query parameters. HTTPS profiles require a certificate pin.
 
 Use separate rule files for the two instances below. Replace the example addresses and configure each [upstream profile](./proxy-setup.md) with a matching endpoint. Keep each group within the intended region. Unmatched traffic leaves directly from the current instance.
 
@@ -90,6 +94,7 @@ If the group name, ordered list of distinct nodes and automatic mode are unchang
 
 - CONNECT merges the HTTPS and tunnel rules before checking the final exit. An explicit `tunnel://` exit takes precedence. An unavailable winning group fails the request.
 - WebSocket uses the WS or WSS exit first and falls back to HTTP or HTTPS rules when no exit was specified. An unavailable proxy blocks the connection. Existing connections retain their original exit.
+- SOCKS5 TCP uses an active host rewrite first. Otherwise an HTTP or HTTPS exit takes priority over the SOCKS5 exit. A missing required subscription or an unavailable winning group blocks the request.
 - SOCKS5 UDP applies an active `host://` rewrite first. If the selected proxy only supports HTTP CONNECT, the datagram is rejected.
 - Shadowsocks and Trojan rewrites use explicit ports first. HTTP and WS default to 80, HTTPS and WSS to 443. A plain `host://` keeps the original port.
 

@@ -488,6 +488,8 @@ pub type SelectionFeedback = Option<Arc<dyn UpstreamFeedback>>;
 pub struct ResolvedRules {
     pub upstream_feedback: SelectionFeedback,
     pub route_unavailable: bool,
+    /// A missing required snapshot blocks every route, including host rewrites.
+    pub subscription_unavailable: bool,
     pub host: Option<String>,
     pub host_protocol: Option<Protocol>,
     pub proxy: Option<String>,
@@ -1434,7 +1436,7 @@ async fn handle_request(
     );
     let mut ctx = RequestContext::new()
         .with_client_ip(peer_addr.ip().to_string())
-        .with_port(proxy_config.port);
+        .with_port(admin_security_config.listen_port);
     let cached_client_process = if process_resolution_mode == ClientProcessResolutionMode::Skip {
         None
     } else {

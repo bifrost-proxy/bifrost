@@ -262,6 +262,7 @@ pub struct DynamicRulesResolver {
     inner: RwLock<network::Book>,
     data_dir: Option<PathBuf>,
     attribution: Option<Arc<bifrost_storage::AttributionSettings>>,
+    publish_attribution: bool,
     cli_rules: Vec<Rule>,
 }
 
@@ -288,12 +289,23 @@ impl DynamicRulesResolver {
             data_dir,
             inner: RwLock::new(inner),
             attribution: None,
+            publish_attribution: false,
             cli_rules,
         }
     }
 
     pub fn with_attribution(mut self, settings: Arc<bifrost_storage::AttributionSettings>) -> Self {
         settings.publish_rule(self.inner.read().features.process_info);
+        self.publish_attribution = true;
+        self.with_attribution_defaults(settings)
+    }
+
+    // Temporary ports share the live defaults and startup overrides, but only
+    // the main listener publishes its active rule to the instance settings UI.
+    pub(crate) fn with_attribution_defaults(
+        mut self,
+        settings: Arc<bifrost_storage::AttributionSettings>,
+    ) -> Self {
         self.attribution = Some(settings);
         self
     }
@@ -311,7 +323,7 @@ impl DynamicRulesResolver {
         );
         let mut inner = self.inner.write();
         *inner = new_resolver;
-        if let Some(settings) = &self.attribution {
+        if let (true, Some(settings)) = (self.publish_attribution, &self.attribution) {
             settings.publish_rule(inner.features.process_info);
         }
 

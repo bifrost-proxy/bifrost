@@ -12,6 +12,7 @@ bash scripts/run_all_e2e.sh --ci --skip-shell --skip-runner --skip-ui --skip-bui
 case "$(uname -s)" in
   Linux | Darwin)
     python3 -Bu e2e-tests/tests/test_route_continuity.py
+    python3 -Bu e2e-tests/tests/test_listener_routing.py
     python3 -Bu e2e-tests/tests/test_automatic_proxy_recovery.py
     ;;
 esac

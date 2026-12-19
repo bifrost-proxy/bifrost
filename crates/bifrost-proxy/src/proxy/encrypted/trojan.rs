@@ -234,7 +234,7 @@ pub(crate) async fn serve(
     rules: Arc<dyn RulesResolver>,
     dns: Arc<crate::dns::DnsResolver>,
 ) -> io::Result<()> {
-    let rules = routing::listener_rules(rules, "trojan://", listener.local_addr()?);
+    let rules = routing::listener_rules(rules, "trojan://", &listener)?;
     let expected: Arc<[String]> = passwords
         .into_iter()
         .map(|password| token(&password))

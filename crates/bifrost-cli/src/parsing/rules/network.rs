@@ -352,7 +352,8 @@ impl Book {
         // Keep all references in a single request on one published version.
         let _reading = (!self.required.is_empty()).then(|| self.publication.read());
         let mut result = resolve();
-        result.route_unavailable |= self.required.iter().any(|set| set.0.read().is_none());
+        result.subscription_unavailable |= self.required.iter().any(|set| set.0.read().is_none());
+        result.route_unavailable |= result.subscription_unavailable;
         if let Some(group) = result
             .proxy
             .as_deref()
@@ -522,6 +523,42 @@ mod tests {
     }
 
     #[test]
+    fn temporary_listener_inherits_defaults_without_publishing_its_rule() {
+        use bifrost_storage::{AttributionSettings, AttributionSource, ProcessAttribution};
+        let settings = Arc::new(AttributionSettings::new(ProcessAttribution::PolicyOnly));
+        let _main = DynamicRulesResolver::new(
+            vec![],
+            parse_rules("enable://processInfo").unwrap(),
+            HashMap::new(),
+        )
+        .with_attribution(settings.clone());
+        let temp = DynamicRulesResolver::new(vec![], vec![], HashMap::new())
+            .with_attribution_defaults(settings.clone());
+        assert_eq!(temp.network_features().process_info, Some(false));
+        settings.initialize(Some(ProcessAttribution::Full), Some("policy-only"));
+        assert_eq!(
+            temp.network_features().process_info,
+            Some(AttributionSettings::SUPPORTED)
+        );
+        temp.update_stored_rules(
+            parse_rules("disable://processInfo").unwrap(),
+            HashMap::new(),
+        );
+        assert_eq!(temp.network_features().process_info, Some(false));
+        if AttributionSettings::SUPPORTED {
+            assert!(matches!(
+                settings.status(),
+                (ProcessAttribution::Full, AttributionSource::Rule)
+            ));
+        }
+        temp.update_stored_rules(vec![], HashMap::new());
+        assert_eq!(
+            temp.network_features().process_info,
+            Some(AttributionSettings::SUPPORTED)
+        );
+    }
+
+    #[test]
     fn switch_reload_and_fixed_selection_are_scoped_to_one_resolver() {
         let resolver = DynamicRulesResolver::new(
             parse_rules("enable://sniff,processInfo").unwrap(),
@@ -558,6 +595,7 @@ mod tests {
         let r = DynamicRulesResolver::new(vec![], parse_rules(text).unwrap(), HashMap::new());
         let query = || r.resolve("http://a.example:8080/", "GET");
         assert!(query().route_unavailable);
+        assert!(query().subscription_unavailable);
         let set = r.inner.read().sources["geo"].1.clone();
         *set.0.write() = Entries::parse("a.example").map(Arc::new);
         assert_eq!(query().dns_servers, ["127.0.0.1:5353"]);
