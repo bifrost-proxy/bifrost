@@ -1,3 +1,5 @@
+> **中文** | [English](../../docs-en/rules/policy-center.md)
+
 # 策略中心
 
 WebUI 打开「策略中心」。CLI 和 WebUI 使用同一个管理接口 `/_bifrost/api/policy`。编辑器保存草稿时不会修改服务。点击「发布」后，新连接使用最新策略。管理界面只保存凭据引用。不要把密码、订阅令牌或带凭据的 URL 填进策略。

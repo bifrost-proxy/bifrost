@@ -6,6 +6,8 @@ Routing rules decide the upstream target or downstream proxy path.
 
 [Proxy protocols, accounts and certificates](./proxy-setup.md) covers the complete server and client setup.
 
+[Policy Center](policy-center.md) covers account routing, client subscriptions and rollback.
+
 ## Standalone switches and dynamic routing
 
 Put each switch on its own line without a matcher. Separate feature names with commas or pipes. The last active declaration wins per feature. Remove the declaration to restore the default. Changes apply to new requests on this instance.
