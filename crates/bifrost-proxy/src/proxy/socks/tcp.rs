@@ -678,15 +678,12 @@ impl SocksHandler {
     }
 
     async fn resolve_client_process(&self) -> Option<Arc<ClientProcess>> {
-        self.client_process_state
-            .resolve(|| async {
-                resolve_client_process_async_for_connection_shared(
-                    &self.peer_addr,
-                    &self.local_addr,
-                )
-                .await
-            })
-            .await
+        resolve_display_process(
+            &self.client_process_state,
+            &self.peer_addr,
+            &self.local_addr,
+        )
+        .await
     }
 
     async fn resolve_client_process_with_retry(
@@ -1555,6 +1552,7 @@ impl SocksHandler {
                 }
                 target_write.write_all(&buf[..n]).await?;
                 target_write.flush().await?;
+                grow_relay_buffer(&mut buf, n);
             }
             target_write.shutdown().await?;
             Ok::<_, std::io::Error>(())
@@ -1580,6 +1578,7 @@ impl SocksHandler {
                 }
                 client_write.write_all(&buf[..n]).await?;
                 client_write.flush().await?;
+                grow_relay_buffer(&mut buf, n);
             }
             client_write.shutdown().await?;
             Ok::<_, std::io::Error>(())
@@ -2031,6 +2030,7 @@ impl SocksHandler {
                 }
                 target_write.write_all(&buf[..n]).await?;
                 target_write.flush().await?;
+                grow_relay_buffer(&mut buf, n);
             }
             target_write.shutdown().await?;
             Ok::<_, std::io::Error>(())
@@ -2056,6 +2056,7 @@ impl SocksHandler {
                 }
                 client_write.write_all(&buf[..n]).await?;
                 client_write.flush().await?;
+                grow_relay_buffer(&mut buf, n);
             }
             Ok::<_, std::io::Error>(())
         };
@@ -2113,6 +2114,28 @@ impl SocksHandler {
         );
         Ok(modified.into_bytes())
     }
+}
+
+// Keep idle tunnels small. A full read indicates we can amortize writes
+// and accounting over a larger batch without delaying short messages.
+fn grow_relay_buffer(buf: &mut Vec<u8>, read: usize) {
+    if read == buf.len() && read < 32 * 1024 {
+        buf.resize(32 * 1024, 0);
+    }
+}
+
+// App-based TLS decisions use resolve_client_process_with_retry directly.
+async fn resolve_display_process(
+    process: &ConnectionProcessState,
+    peer: &SocketAddr,
+    local: &SocketAddr,
+) -> Option<Arc<ClientProcess>> {
+    if crate::utils::process_info::policy_only_attribution() {
+        return process.cached();
+    }
+    process
+        .resolve(|| resolve_client_process_async_for_connection_shared(peer, local))
+        .await
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2207,11 +2230,8 @@ async fn handle_socks5_intercepted_request(
     let mut new_req = Request::from_parts(parts, body);
     *new_req.uri_mut() = new_uri;
 
-    let client_process = client_process_state
-        .resolve(|| async {
-            resolve_client_process_async_for_connection_shared(&peer_addr, &local_addr).await
-        })
-        .await;
+    let client_process =
+        resolve_display_process(&client_process_state, &peer_addr, &local_addr).await;
     let (client_app, client_pid, client_path) = client_process
         .as_ref()
         .map(|p| (Some(p.name.clone()), Some(p.pid), p.path.clone()))
@@ -2319,6 +2339,18 @@ mod tests {
         assert_eq!(AuthMethod::from(0x02), AuthMethod::UsernamePassword);
         assert_eq!(AuthMethod::from(0xFF), AuthMethod::NoAcceptable);
         assert_eq!(AuthMethod::from(0x10), AuthMethod::NoAcceptable);
+    }
+
+    #[test]
+    fn relay_buffer_only_grows_after_a_full_read_and_stays_bounded() {
+        let mut buf = vec![7; 8192];
+        grow_relay_buffer(&mut buf, 32);
+        assert_eq!(buf.len(), 8192);
+        grow_relay_buffer(&mut buf, 8192);
+        assert_eq!(buf.len(), 32 * 1024);
+        assert!(buf[..8192].iter().all(|&b| b == 7));
+        grow_relay_buffer(&mut buf, 32 * 1024);
+        assert_eq!(buf.len(), 32 * 1024);
     }
 
     #[test]
@@ -2786,6 +2818,32 @@ mod coverage_boost {
             None,
         );
         (handler, client)
+    }
+
+    #[tokio::test]
+    async fn policy_only_skips_display_lookup_but_keeps_cached_owner() {
+        // Startup settings are read once. Use a fresh process instead of
+        // changing the environment of concurrent tests.
+        if std::env::var_os("BIFROST_ATTRIBUTION_TEST_CHILD").is_none() {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "proxy::socks::tcp::coverage_boost::policy_only_skips_display_lookup_but_keeps_cached_owner"])
+                .env("BIFROST_ATTRIBUTION_TEST_CHILD", "1")
+                .env("BIFROST_PROCESS_ATTRIBUTION", "policy-only")
+                .status().unwrap();
+            assert!(status.success());
+            return;
+        }
+        assert!(crate::utils::process_info::policy_only_attribution());
+        let (handler, _client) = make_handler(false, None, None).await;
+        assert!(handler.resolve_client_process().await.is_none());
+        let expected = Arc::new(ClientProcess {
+            pid: 42,
+            name: "policy".into(),
+            path: None,
+        });
+        handler.client_process_state.store(Arc::clone(&expected));
+        let cached = handler.resolve_client_process().await.unwrap();
+        assert!(Arc::ptr_eq(&cached, &expected));
     }
 
     #[tokio::test]
@@ -3429,6 +3487,42 @@ mod coverage_boost_v2 {
         let error = server.await.unwrap().unwrap_err();
         assert!(error.to_string().contains("cert generator not configured"));
         target_task.abort();
+    }
+
+    #[tokio::test]
+    async fn http_relay_preserves_large_payloads_in_both_directions() {
+        let (mut handler, mut client) = make_handler_with_opts(false, None, None, 30, None).await;
+        handler.rules = Some(Arc::new(crate::server::NoOpRulesResolver));
+        let (stream, mut target, _) = make_connected_pair().await;
+        let relay = handler.relay_with_http_intercept(
+            tokio_util::either::Either::Left(stream),
+            "relay.test",
+            80,
+        );
+        let exchange = async {
+            let mut request =
+                b"POST / HTTP/1.1\r\nHost: relay.test\r\nContent-Length: 65536\r\n\r\n".to_vec();
+            request.extend((0..=255).cycle().take(65536));
+            client.write_all(&request).await.unwrap();
+            client.shutdown().await.unwrap();
+            let mut received = Vec::new();
+            target.read_to_end(&mut received).await.unwrap();
+            assert_eq!(received, request);
+
+            let mut response = b"HTTP/1.1 200 OK\r\nContent-Length: 65536\r\n\r\n".to_vec();
+            response.extend((0..=255).rev().cycle().take(65536));
+            target.write_all(&response).await.unwrap();
+            target.shutdown().await.unwrap();
+            let mut received = vec![0; response.len()];
+            client.read_exact(&mut received).await.unwrap();
+            assert_eq!(received, response);
+        };
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let (result, ()) = tokio::join!(relay, exchange);
+            result.unwrap();
+        })
+        .await
+        .expect("bidirectional HTTP relay stalled");
     }
 
     #[tokio::test]

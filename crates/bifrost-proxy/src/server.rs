@@ -55,12 +55,11 @@ use crate::proxy::http::{
 use crate::proxy::socks::{SocksConfig, SocksHandler, SocksServer, UdpRelay};
 use crate::unified::{DetectedProtocol, PeekableStream};
 use crate::utils::logging::RequestContext;
-#[cfg(test)]
-use crate::utils::process_info::ClientProcess;
 use crate::utils::process_info::{
     app_policy_process_resolution_retry_config, resolve_client_process_async_for_connection_shared,
     resolve_client_process_async_for_connection_with_retry_shared,
-    spawn_async_process_resolver_with_finish, ConnectionProcessState, PROCESS_RESOLVER,
+    spawn_async_process_resolver_with_finish, ClientProcess, ConnectionProcessState,
+    PROCESS_RESOLVER,
 };
 use bifrost_core::{
     AccessControlConfig, AccessDecision, AccessMode, ClientAccessControl, ProxyAuthRateLimiter,
@@ -147,22 +146,38 @@ fn is_noisy_connection_close(err_debug: &str, err_display: &str) -> bool {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ClientProcessResolutionMode {
-    SkipAdmin,
+    Skip,
     SyncAppPolicy,
     Normal,
 }
 
+// HTTP and CONNECT must record the same winner if a late lookup races
+// with another request on this connection.
+pub(crate) fn backfill_client_process(
+    state: &AdminState,
+    connection: &ConnectionProcessState,
+    id: &str,
+    process: ClientProcess,
+) -> Arc<ClientProcess> {
+    let owner = connection.store(Arc::new(process));
+    state.update_client_process(id, owner.name.clone(), owner.pid, owner.path.clone());
+    owner
+}
+
 fn client_process_resolution_mode(
     routes_to_admin: bool,
+    policy_only: bool,
     method: &Method,
     tls_intercept_config: Option<&TlsInterceptConfig>,
 ) -> ClientProcessResolutionMode {
     if routes_to_admin {
-        ClientProcessResolutionMode::SkipAdmin
+        ClientProcessResolutionMode::Skip
     } else if method == Method::CONNECT
         && tls_intercept_config.is_some_and(requires_client_app_for_tls_decision)
     {
         ClientProcessResolutionMode::SyncAppPolicy
+    } else if policy_only {
+        ClientProcessResolutionMode::Skip
     } else {
         ClientProcessResolutionMode::Normal
     }
@@ -1362,20 +1377,20 @@ async fn handle_request(
     };
     let process_resolution_mode = client_process_resolution_mode(
         admin_routing.routes_to_admin,
+        crate::utils::process_info::policy_only_attribution(),
         &method,
         connect_tls_intercept_config.as_ref(),
     );
     let mut ctx = RequestContext::new()
         .with_client_ip(peer_addr.ip().to_string())
         .with_port(proxy_config.port);
-    let cached_client_process = if process_resolution_mode == ClientProcessResolutionMode::SkipAdmin
-    {
+    let cached_client_process = if process_resolution_mode == ClientProcessResolutionMode::Skip {
         None
     } else {
         client_process_state.cached()
     };
 
-    let client_process = if process_resolution_mode == ClientProcessResolutionMode::SkipAdmin {
+    let client_process = if process_resolution_mode == ClientProcessResolutionMode::Skip {
         None
     } else if let Some(client_process) = cached_client_process {
         Some(client_process)
@@ -1433,48 +1448,29 @@ async fn handle_request(
                 resolve_client_process_async_for_connection_shared(&peer_addr, &local_addr).await
             })
             .await;
-        let client_process = if client_process.is_some() {
-            client_process
-        } else if is_local_client {
-            let mut resolved = None;
-            for _ in 0..20 {
-                tokio::time::sleep(Duration::from_millis(50)).await;
-                if let Some(process) = client_process_state.cached() {
-                    resolved = Some(process);
-                    break;
+        // The foreground leader has finished. Start the bounded backfill now
+        // instead of polling a cache no one may be populating.
+        if client_process.is_none() && is_local_client {
+            if let Some(state) = admin_state.clone() {
+                let should_spawn = client_process_state.try_start_background_resolution();
+                if should_spawn {
+                    let record_id = ctx.id_str();
+                    let state_for_success = Arc::clone(&client_process_state);
+                    let state_for_finish = Arc::clone(&client_process_state);
+                    spawn_async_process_resolver_with_finish(
+                        peer_addr,
+                        local_addr,
+                        record_id.to_string(),
+                        move |id, process| {
+                            backfill_client_process(&state, &state_for_success, &id, process);
+                        },
+                        move || {
+                            state_for_finish.finish_background_resolution();
+                        },
+                    );
                 }
             }
-            if resolved.is_none() {
-                if let Some(state) = admin_state.clone() {
-                    let should_spawn = client_process_state.try_start_background_resolution();
-                    if should_spawn {
-                        let record_id = ctx.id_str();
-                        let state_for_success = Arc::clone(&client_process_state);
-                        let state_for_finish = Arc::clone(&client_process_state);
-                        spawn_async_process_resolver_with_finish(
-                            peer_addr,
-                            local_addr,
-                            record_id.to_string(),
-                            move |id, process| {
-                                let process = state_for_success.store(Arc::new(process));
-                                state.update_client_process(
-                                    &id,
-                                    process.name.clone(),
-                                    process.pid,
-                                    process.path.clone(),
-                                );
-                            },
-                            move || {
-                                state_for_finish.finish_background_resolution();
-                            },
-                        );
-                    }
-                }
-            }
-            resolved
-        } else {
-            None
-        };
+        }
         client_process
     };
     let (client_app, client_pid, client_path) = client_process
@@ -2417,13 +2413,39 @@ mod tests {
     }
 
     #[test]
+    fn delayed_http_backfill_keeps_the_first_connection_owner_in_traffic() {
+        let harness = bifrost_admin::test_support::TestAdminState::builder().build();
+        let state = harness.state();
+        let connection = ConnectionProcessState::default();
+        for pid in [1234, 5678] {
+            let id = format!("req-{pid}");
+            state.record_traffic(bifrost_admin::TrafficRecord::new(
+                id.clone(),
+                "GET".to_string(),
+                "http://test.invalid/".to_string(),
+            ));
+            let process = ClientProcess {
+                pid,
+                name: format!("client-{pid}"),
+                path: Some(format!("/tmp/client-{pid}")),
+            };
+            let owner = backfill_client_process(&state, &connection, &id, process);
+            assert_eq!(owner.pid, 1234);
+            let record = harness.traffic_db.get_by_id(&id).unwrap();
+            assert_eq!(record.client_pid, Some(1234));
+            assert_eq!(record.client_app.as_deref(), Some("client-1234"));
+            assert_eq!(record.client_path.as_deref(), Some("/tmp/client-1234"));
+        }
+    }
+
+    #[test]
     fn test_client_process_resolution_mode_uses_admin_routing_decision() {
         assert_eq!(
-            client_process_resolution_mode(true, &Method::GET, None),
-            ClientProcessResolutionMode::SkipAdmin
+            client_process_resolution_mode(true, false, &Method::GET, None),
+            ClientProcessResolutionMode::Skip
         );
         assert_eq!(
-            client_process_resolution_mode(false, &Method::GET, None),
+            client_process_resolution_mode(false, false, &Method::GET, None),
             ClientProcessResolutionMode::Normal
         );
     }
@@ -2565,11 +2587,23 @@ mod tests {
             unsafe_ssl: false,
         };
         assert_eq!(
-            client_process_resolution_mode(false, &Method::CONNECT, Some(&config)),
+            client_process_resolution_mode(false, false, &Method::CONNECT, Some(&config)),
             ClientProcessResolutionMode::SyncAppPolicy
         );
         assert_eq!(
-            client_process_resolution_mode(false, &Method::GET, Some(&config)),
+            client_process_resolution_mode(false, true, &Method::CONNECT, Some(&config)),
+            ClientProcessResolutionMode::SyncAppPolicy
+        );
+        assert_eq!(
+            client_process_resolution_mode(false, true, &Method::GET, None),
+            ClientProcessResolutionMode::Skip
+        );
+        assert_eq!(
+            client_process_resolution_mode(false, true, &Method::CONNECT, None),
+            ClientProcessResolutionMode::Skip
+        );
+        assert_eq!(
+            client_process_resolution_mode(false, false, &Method::GET, Some(&config)),
             ClientProcessResolutionMode::Normal
         );
     }

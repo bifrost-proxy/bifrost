@@ -43,6 +43,8 @@ The top-level help intentionally stays short. Exact flag parsing is defined by e
 
 ## Important Conventions
 
+Set `BIFROST_PROCESS_ATTRIBUTION=policy-only` before startup to skip process lookups and background retries unless TLS app policy requires them. CONNECT and SOCKS5 keep application decisions, including the default browser list. Traffic records may lack the app name, PID and path. Scripts may receive an empty `clientApp`. Leave it unset when scripts need attribution. This setting is independent of `--super-performance-mode` and takes effect after restart. macOS verifies recent owners against live connections by default.
+
 Before running `bifrost start`, set `BIFROST_HTTPS_LISTEN`, `BIFROST_SS_LISTEN` or `BIFROST_TROJAN_LISTEN` to enable a dedicated HTTPS proxy, Shadowsocks or Trojan listener. Configure the corresponding credentials as described in [Routing rules](./rules/routing.md).
 
 - Top-level `--port` and `start --port` mean the proxy listener port. In `traffic list`, `--port` means the Admin API port; use `--listener-port` or `--proxy-port` for traffic entry port filtering.

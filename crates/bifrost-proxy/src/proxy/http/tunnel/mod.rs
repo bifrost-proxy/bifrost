@@ -244,19 +244,14 @@ fn apply_tunnel_client_process_backfill(
     req_id: String,
     process: ClientProcess,
 ) {
-    let process = connection_process_state.store(Arc::new(process));
+    let process =
+        crate::server::backfill_client_process(state, connection_process_state, &req_id, process);
     info!(
         req_id,
         client_app = %process.name,
         client_pid = process.pid,
         client_path = ?process.path,
         "Applying tunnel client process backfill to traffic record"
-    );
-    state.update_client_process(
-        &req_id,
-        process.name.clone(),
-        process.pid,
-        process.path.clone(),
     );
     state
         .connection_registry
@@ -280,12 +275,12 @@ fn maybe_backfill_tunnel_client_process(
         return;
     }
 
-    if skip_unknown_backfill {
+    if skip_unknown_backfill || crate::utils::process_info::policy_only_attribution() {
         debug!(
             req_id,
             peer_addr = %peer_addr,
             local_addr = %local_addr,
-            "Skipping tunnel client process backfill after synchronous resolution miss"
+            "Skipping tunnel client process backfill by attribution policy"
         );
         return;
     }

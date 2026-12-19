@@ -22,7 +22,7 @@ use shadowsocks::{
         tcprelay::{
             crypto_io::{CryptoRead, CryptoStream, CryptoWrite, StreamType},
             proxy_stream::ProxyServerStream,
-            utils::copy_bidirectional,
+            utils::copy_encrypted_bidirectional,
         },
         udprelay::{
             crypto_io::{
@@ -442,7 +442,10 @@ impl Listener {
         .await?;
         // The cipher buffers a frame across pending writes. Use the Shadowsocks
         // copier so that a retry cannot include extra bytes from a later read.
-        let (sent, received) = copy_bidirectional(&mut inbound, &mut outbound).await?;
+        // Size both directions to one protocol payload rather than splitting
+        // each full frame into multiple 8 KiB writes.
+        let (sent, received) =
+            copy_encrypted_bidirectional(self.config.method(), &mut inbound, &mut outbound).await?;
         tracing::debug!(
             protocol = "shadowsocks",
             uploaded = sent + prefix,
@@ -585,7 +588,12 @@ mod tests {
         let body: Vec<u8> = (0..1_048_613).map(|i| (i % 251) as u8).collect();
         let send = async {
             proxy.write_all(&body).await?;
-            proxy.shutdown().await
+            proxy.shutdown().await?;
+            let mut reply = Vec::new();
+            proxy.read_to_end(&mut reply).await?;
+            assert_eq!(reply.len(), body.len());
+            assert!(reply.iter().eq(body.iter().rev()));
+            io::Result::Ok(())
         };
         let receive = async {
             let (mut peer, _) = origin.accept().await?;
@@ -593,6 +601,9 @@ mod tests {
             peer.read_to_end(&mut received).await?;
             assert_eq!(received.len(), body.len());
             assert!(received == body);
+            received.reverse();
+            peer.write_all(&received).await?;
+            peer.shutdown().await?;
             io::Result::Ok(())
         };
         timeout(CONNECT_TIMEOUT, async { tokio::try_join!(send, receive) }).await??;
@@ -621,7 +632,7 @@ mod tests {
         client.shutdown().await?;
 
         let (mut plain, mut origin) = tokio::io::duplex(2048);
-        let relay = copy_bidirectional(&mut server, &mut plain);
+        let relay = copy_encrypted_bidirectional(cfg.method(), &mut server, &mut plain);
         tokio::pin!(relay);
         // The first frame fills the encrypted socket. A second chunk arrives
         // before the client drains it and the first write can complete.

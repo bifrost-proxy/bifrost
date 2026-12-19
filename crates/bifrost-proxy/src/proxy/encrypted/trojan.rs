@@ -15,7 +15,7 @@ use std::{
 };
 use subtle::{Choice, ConstantTimeEq};
 use tokio::{
-    io::{copy_bidirectional, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
+    io::{copy_bidirectional_with_sizes, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
     net::{lookup_host, TcpListener, UdpSocket},
     task::JoinSet,
     time::timeout,
@@ -266,7 +266,8 @@ pub(crate) async fn serve(
                         return relay_udp(tls, rules.as_ref(), &dns, client).await;
                     }
                     let (mut upstream, prefix) = routing::connect(&mut tls, rules.as_ref(), &dns, target, "trojan").await?;
-                    let (sent, received) = copy_bidirectional(&mut tls, &mut upstream).await?;
+                    // Read up to one full TLS record per direction.
+                    let (sent, received) = copy_bidirectional_with_sizes(&mut tls, &mut upstream, 16 * 1024, 16 * 1024).await?;
                     tracing::debug!(protocol="trojan", uploaded=sent+prefix, downloaded=received, "encrypted relay finished");
                     Ok(())
                 });

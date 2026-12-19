@@ -147,6 +147,8 @@ api.example.com file://({"literal":"$${host}"})
 
 ## `start` 命令
 
+启动时设置 `BIFROST_PROCESS_ATTRIBUTION=policy-only` 可跳过应用策略以外的进程查询和后台回填。此时流量记录中的应用名称、PID 和路径，以及脚本中的 `clientApp` 可能为空。CONNECT 和 SOCKS5 的 TLS 决策依赖应用列表时仍会查询，包括默认浏览器列表。依赖进程字段的脚本请保留默认设置。该开关与 `--super-performance-mode` 独立，修改后重启生效。macOS 默认会用实时连接核验最近的进程，未命中再按原流程查找。
+
 启动前可通过 `BIFROST_HTTPS_LISTEN`、`BIFROST_SS_LISTEN` 和 `BIFROST_TROJAN_LISTEN` 分别启用独立的 HTTPS 代理、Shadowsocks 和 Trojan 监听端口。请同时配置相应的认证信息，详见[路由与转发规则](./rules/routing.md)。
 
 常见示例：

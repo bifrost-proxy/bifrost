@@ -371,6 +371,8 @@ pub struct ProcessResolver {
     snapshot_refresh: Mutex<SnapshotRefreshCoordinator>,
     snapshot_published: Condvar,
     socket_pid_scanner: Arc<SocketPidMapScanner>,
+    #[cfg(target_os = "macos")]
+    recent_owners: macos::RecentOwners,
     cache_ttl: Duration,
     pid_cache_ttl: Duration,
     negative_cache_ttl: Duration,
@@ -400,6 +402,8 @@ impl ProcessResolver {
             snapshot_refresh: Mutex::new(SnapshotRefreshCoordinator::default()),
             snapshot_published: Condvar::new(),
             socket_pid_scanner: Arc::new(scanner),
+            #[cfg(target_os = "macos")]
+            recent_owners: macos::RecentOwners::default(),
             cache_ttl: Duration::from_secs(30),
             pid_cache_ttl: Duration::from_secs(2),
             negative_cache_ttl: Duration::from_millis(500),
@@ -513,7 +517,7 @@ impl ProcessResolver {
             return cached;
         }
 
-        let process = self.lookup_process_shared(&key);
+        let process = self.lookup_process_shared(&key, true);
         self.update_cache_shared(key, process.clone());
         process
     }
@@ -529,7 +533,7 @@ impl ProcessResolver {
                 std::thread::sleep(Duration::from_millis(delay_ms));
             }
 
-            let process = self.lookup_process_shared(&key);
+            let process = self.lookup_process_shared(&key, attempt == 0);
             if process.is_some() {
                 debug!(?key, attempt, "Resolved client process");
                 self.update_cache_shared(key, process.clone());
@@ -593,10 +597,28 @@ impl ProcessResolver {
         self.record_cache_diagnostics();
     }
 
-    fn lookup_process_shared(&self, key: &ConnKey) -> Option<Arc<ClientProcess>> {
-        let process = self
-            .lookup_pid(key)
-            .and_then(|pid| self.lookup_cached_process_by_pid(pid));
+    fn lookup_process_shared(&self, key: &ConnKey, try_recent: bool) -> Option<Arc<ClientProcess>> {
+        #[cfg(target_os = "macos")]
+        let pid = {
+            // The snapshot may predate a newly accepted socket. Check live ownership
+            // once per resolution, never on every retry of an unknown process.
+            let recent = if try_recent {
+                self.recent_owners.find(key)
+            } else {
+                None
+            };
+            let pid = recent.or_else(|| self.lookup_pid(key));
+            if let Some(pid) = pid {
+                self.recent_owners.remember(pid);
+            }
+            pid
+        };
+        #[cfg(not(target_os = "macos"))]
+        let pid = {
+            let _ = try_recent;
+            self.lookup_pid(key)
+        };
+        let process = pid.and_then(|pid| self.lookup_cached_process_by_pid(pid));
         self.diagnostics.record_lookup_result(process.is_some());
         process
     }
@@ -881,7 +903,13 @@ mod macos {
         let mut connections_to_pids = HashMap::new();
         let mut scanned_fds = 0usize;
         for pid in &pids {
-            scanned_fds += collect_process_tcp_sockets(*pid, &mut connections_to_pids);
+            scanned_fds += visit_process_tcp_sockets(*pid, |key| {
+                connections_to_pids
+                    .entry(ConnKey::from_peer_addr(&key.client_addr))
+                    .or_insert(*pid);
+                connections_to_pids.entry(key).or_insert(*pid);
+                false
+            });
         }
         debug!(
             pid_count = pids.len(),
@@ -926,10 +954,43 @@ mod macos {
         )
     }
 
-    fn collect_process_tcp_sockets(
-        pid: u32,
-        connections_to_pids: &mut HashMap<ConnKey, u32>,
-    ) -> usize {
+    /// Candidates only. A PID or a client port alone never proves ownership.
+    #[derive(Default)]
+    pub(super) struct RecentOwners(std::sync::Mutex<[u32; 4]>);
+
+    impl RecentOwners {
+        pub(super) fn remember(&self, pid: u32) {
+            let mut owners = self.0.lock().unwrap_or_else(|e| e.into_inner());
+            let index = owners
+                .iter()
+                .position(|&owner| owner == pid)
+                .unwrap_or(owners.len() - 1);
+            owners[..=index].rotate_right(1);
+            owners[0] = pid;
+        }
+
+        pub(super) fn find(&self, key: &ConnKey) -> Option<u32> {
+            if key.proxy_addr.is_none() || !key.client_addr.ip().is_loopback() {
+                return None;
+            }
+            // Copy the bounded list before making any libproc calls.
+            let owners = *self.0.lock().unwrap_or_else(|e| e.into_inner());
+            for pid in owners.into_iter().take_while(|pid| *pid != 0) {
+                let mut matched = false;
+                visit_process_tcp_sockets(pid, |candidate| {
+                    matched = candidate == *key;
+                    matched
+                });
+                if matched {
+                    trace!(pid, ?key, "Verified live socket owner");
+                    return Some(pid);
+                }
+            }
+            None
+        }
+    }
+
+    fn visit_process_tcp_sockets(pid: u32, mut visit: impl FnMut(ConnKey) -> bool) -> usize {
         let mut capacity = 64usize;
         loop {
             let mut fds = vec![
@@ -966,11 +1027,8 @@ mod macos {
                     continue;
                 }
 
-                if let Some(key) = socket_fd_key(pid, fd.proc_fd) {
-                    connections_to_pids
-                        .entry(ConnKey::from_peer_addr(&key.client_addr))
-                        .or_insert(pid);
-                    connections_to_pids.entry(key).or_insert(pid);
+                if socket_fd_key(pid, fd.proc_fd).is_some_and(&mut visit) {
+                    break;
                 }
             }
 
@@ -1247,6 +1305,18 @@ fn get_process_info(_pid: u32) -> (String, Option<String>) {
 
 lazy_static::lazy_static! {
     pub static ref PROCESS_RESOLVER: ProcessResolver = ProcessResolver::new();
+}
+
+// Independent of traffic recording: scripts can consume attribution even
+// when the traffic database is disabled.
+pub(crate) fn policy_only_attribution() -> bool {
+    static POLICY_ONLY: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+        matches!(
+            std::env::var("BIFROST_PROCESS_ATTRIBUTION").as_deref(),
+            Ok("policy-only")
+        )
+    });
+    *POLICY_ONLY
 }
 
 static BACKGROUND_PROCESS_RESOLUTION_CONCURRENCY: std::sync::LazyLock<usize> =
