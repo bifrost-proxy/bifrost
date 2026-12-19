@@ -730,6 +730,93 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn udp_route_changes_do_not_reuse_a_direct_session_after_rejection() {
+        let origin = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = origin.local_addr().unwrap();
+        let relay = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let source = client.local_addr().unwrap();
+        let sessions = DirectSessions::default();
+        let mut flows = EncryptedFlows::default();
+        let resolver = Arc::new(DnsResolver::new(false));
+        let admin = bifrost_admin::test_support::TestAdminState::builder()
+            .port(19512)
+            .build();
+        let state = admin.state();
+
+        // A domain-form IP literal is legal in SOCKS5. Use a reachable
+        // destination throughout so an accidental direct fallback is visible.
+        let configured = ResolvedRules {
+            dns_servers: vec!["127.0.0.1:9".into()],
+            ..Default::default()
+        };
+        let http = ResolvedRules {
+            proxy: Some("http://127.0.0.1:8080".into()),
+            ..Default::default()
+        };
+        let unavailable = ResolvedRules {
+            route_unavailable: true,
+            ..Default::default()
+        };
+        let encrypted = ResolvedRules {
+            proxy: Some("trojan://127.0.0.1:443?env=UNCONFIGURED_UDP_FIXTURE".into()),
+            ..Default::default()
+        };
+        let mut packet = vec![0, 0, 0, AddressType::DomainName as u8, 9];
+        packet.extend_from_slice(b"127.0.0.1");
+        packet.extend_from_slice(&addr.port().to_be_bytes());
+        packet.push(0);
+        for (index, rules) in [configured.clone(), configured, http, unavailable, encrypted]
+            .into_iter()
+            .enumerate()
+        {
+            *packet.last_mut().unwrap() = index as u8;
+            let result = UdpRelay::handle_packet(
+                &mut flows,
+                &relay,
+                &sessions,
+                &packet,
+                source,
+                &Some(Arc::new(StaticRules(rules)) as Arc<dyn RulesResolver>),
+                &(index != 0).then(|| resolver.clone()),
+                &Some(state.clone()),
+                &None,
+                false,
+                19512,
+            )
+            .await;
+            if index == 0 {
+                assert!(result
+                    .unwrap_err()
+                    .to_string()
+                    .contains("missing UDP resolver"));
+                assert!(sessions.read().await.is_empty());
+            } else {
+                result.unwrap();
+            }
+        }
+        let mut buf = [0; 32];
+        let n = timeout(Duration::from_secs(3), origin.recv(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&buf[..n], &[1]);
+        assert_eq!(flows.workers.len(), 1);
+        timeout(Duration::from_secs(3), flows.workers.join_next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let sessions = sessions.read().await;
+        let session = sessions.get(&(source, false)).unwrap();
+        assert_eq!(session.bytes_sent.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            origin.try_recv(&mut buf).unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+    }
+
+    #[tokio::test]
     async fn encrypted_session_closes_on_worker_drop_without_counting_queued_data() {
         let harness = bifrost_admin::test_support::TestAdminState::builder()
             .port(19511)

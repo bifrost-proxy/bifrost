@@ -3358,6 +3358,88 @@ mod coverage_boost_v2 {
     }
 
     #[tokio::test]
+    async fn intercepted_socks_requests_match_original_url_and_recheck_route_per_request() {
+        use http_body_util::{BodyExt, Empty};
+        use hyper::body::Bytes;
+        use hyper::client::conn::http1;
+
+        // Exercise the HTTP handler after TLS termination. Both requests share
+        // one client connection, but the second route is no longer available.
+        struct InterceptRules;
+        impl RulesResolver for InterceptRules {
+            fn network_features(&self) -> crate::server::NetworkFeatures {
+                crate::server::NetworkFeatures {
+                    process_info: Some(false),
+                    ..Default::default()
+                }
+            }
+
+            fn resolve_with_context(
+                &self,
+                url: &str,
+                method: &str,
+                _: &HashMap<String, String>,
+                _: &HashMap<String, String>,
+            ) -> ResolvedRules {
+                assert_eq!(method, "GET");
+                let path = url.strip_prefix("https://original.test/").unwrap();
+                assert!(matches!(path, "ready?q=42" | "unavailable"));
+                ResolvedRules {
+                    host: Some("rewritten.test:8080".into()),
+                    host_protocol: Some(Protocol::Http),
+                    route_unavailable: path == "unavailable",
+                    status_code: Some(201),
+                    res_body: Some(Bytes::copy_from_slice(path.as_bytes())),
+                    ..Default::default()
+                }
+            }
+        }
+
+        let (client, server) = tokio::io::duplex(16 * 1024);
+        let owner = Arc::new(ConnectionProcessState::default());
+        let service = service_fn(move |request| {
+            handle_socks5_intercepted_request(
+                request,
+                "target.test",
+                443,
+                "original.test",
+                Some(Arc::new(InterceptRules)),
+                None,
+                None,
+                1024 * 1024,
+                8192,
+                false,
+                false,
+                false,
+                "127.0.0.1:50000".parse().unwrap(),
+                "127.0.0.1:1080".parse().unwrap(),
+                None,
+                owner.clone(),
+            )
+        });
+        let server =
+            tokio::spawn(ServerBuilder::new().serve_connection(TokioIo::new(server), service));
+        let (mut sender, connection) = http1::handshake(TokioIo::new(client)).await.unwrap();
+        let connection = tokio::spawn(connection);
+        for (path, status, expected) in [
+            ("/ready?q=42", 201, "ready?q=42"),
+            ("/unavailable", 502, "Route unavailable"),
+        ] {
+            let request = Request::get(path)
+                .header("Host", "original.test")
+                .body(Empty::<Bytes>::new())
+                .unwrap();
+            let response = sender.send_request(request).await.unwrap();
+            assert_eq!(response.status(), status);
+            let bytes = response.into_body().collect().await.unwrap().to_bytes();
+            assert!(std::str::from_utf8(&bytes).unwrap().contains(expected));
+        }
+        drop(sender);
+        connection.await.unwrap().unwrap();
+        server.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
     async fn socks_selected_route_errors_and_ipv6_rewrites() {
         use crate::server::NetworkFeatures;
         for enabled in [true, false] {
@@ -3583,6 +3665,66 @@ mod coverage_boost_v2 {
         let error = server.await.unwrap().unwrap_err();
         assert!(error.to_string().contains("cert generator not configured"));
         target_task.abort();
+    }
+
+    #[tokio::test]
+    async fn http_relay_sends_rewritten_request_only_to_selected_origin_and_records_route() {
+        let (mut handler, mut client) = make_handler_with_opts(false, None, None, 30, None).await;
+        let harness = bifrost_admin::test_support::TestAdminState::builder()
+            .port(19459)
+            .build();
+        handler.admin_state = Some(harness.state());
+        let (stream, mut original, _) = make_connected_pair().await;
+        let destination = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = destination.local_addr().unwrap();
+        handler.rules = Some(Arc::new(Policy(
+            ResolvedRules {
+                host: Some(addr.to_string()),
+                ..Default::default()
+            },
+            false,
+        )));
+        let request = b"POST /echo?id=1 HTTP/1.1\r\nHost: relay.test\r\nContent-Length: 4\r\n\r\n";
+        let expected = b"POST /echo?id=1 HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 4\r\n\r\n";
+        let reply = b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\npong";
+        client.write_all(request).await.unwrap();
+        let relay = handler.relay_with_http_intercept(
+            tokio_util::either::Either::Left(stream),
+            "relay.test",
+            80,
+        );
+        let exchange = async {
+            let (mut target, _) = destination.accept().await.unwrap();
+            let mut headers = vec![0; expected.len()];
+            target.read_exact(&mut headers).await.unwrap();
+            assert_eq!(&headers, expected);
+            assert_eq!(original.read(&mut [0; 1]).await.unwrap(), 0);
+            // The request body arrives after the rule has selected the new connection.
+            client.write_all(b"ping").await.unwrap();
+            client.shutdown().await.unwrap();
+            let mut body = Vec::new();
+            target.read_to_end(&mut body).await.unwrap();
+            assert_eq!(body, b"ping");
+            target.write_all(reply).await.unwrap();
+            target.shutdown().await.unwrap();
+            let mut received = vec![0; reply.len()];
+            client.read_exact(&mut received).await.unwrap();
+            assert_eq!(&received, reply);
+        };
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let (result, ()) = tokio::join!(relay, exchange);
+            result.unwrap();
+        })
+        .await
+        .unwrap();
+        let rows = harness.traffic_db.query_latest_window(5).records;
+        assert_eq!(rows.len(), 1);
+        let record = harness.traffic_db.get_by_id(&rows[0].id).unwrap();
+        assert_eq!(record.host, "relay.test");
+        assert_eq!(record.actual_host.as_deref(), Some("127.0.0.1"));
+        assert_eq!(record.actual_url, Some(format!("http://{addr}/echo?id=1")));
+        assert!(record.has_rule_hit);
+        assert_eq!(record.download_bytes, reply.len());
     }
 
     #[tokio::test]
