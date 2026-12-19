@@ -583,6 +583,24 @@ fn parse_userpass_accounts(
     })
 }
 
+fn set_process_attribution(
+    client: &ConfigApiClient,
+    mode: bifrost_storage::ProcessAttribution,
+) -> Result<()> {
+    let request = UpdatePerformanceConfigRequest {
+        process_attribution: Some(mode),
+        ..Default::default()
+    };
+    let perf = client
+        .update_performance_config(&request)
+        .map_err(BifrostError::Config)?;
+    println!(
+        "traffic.process-attribution = {}",
+        display::process_attribution_status(&perf)
+    );
+    Ok(())
+}
+
 fn set_config_value(client: &ConfigApiClient, key: &str, value: &str) -> Result<()> {
     let config_key: ConfigKey = key.parse().map_err(BifrostError::Config)?;
 
@@ -795,20 +813,7 @@ fn set_config_value(client: &ConfigApiClient, key: &str, value: &str) -> Result<
             println!("✓ max-buffer-size set to {}", format_size(size));
         }
         ConfigKey::TrafficProcessAttribution => {
-            let mode = value.parse().map_err(BifrostError::Config)?;
-            let req = UpdatePerformanceConfigRequest {
-                process_attribution: Some(mode),
-                ..Default::default()
-            };
-            let perf = client
-                .update_performance_config(&req)
-                .map_err(BifrostError::Config)?;
-            println!(
-                "traffic.process-attribution = {} (effective {} via {:?})",
-                perf.traffic.process_attribution,
-                perf.traffic.process_attribution_effective,
-                perf.traffic.process_attribution_source
-            );
+            return set_process_attribution(client, value.parse().map_err(BifrostError::Config)?);
         }
         ConfigKey::TrafficSuperPerformanceMode => {
             let enabled = parse_bool(value).map_err(BifrostError::Config)?;
@@ -1370,20 +1375,7 @@ fn reset_config(client: &ConfigApiClient, key: &str, yes: bool) -> Result<()> {
             println!("✓ traffic.max-buffer-size reset to 10 MB");
         }
         ConfigKey::TrafficProcessAttribution => {
-            let mode = bifrost_storage::ProcessAttribution::Full;
-            let req = UpdatePerformanceConfigRequest {
-                process_attribution: Some(mode),
-                ..Default::default()
-            };
-            let perf = client
-                .update_performance_config(&req)
-                .map_err(BifrostError::Config)?;
-            println!(
-                "traffic.process-attribution = {} (effective {} via {:?})",
-                perf.traffic.process_attribution,
-                perf.traffic.process_attribution_effective,
-                perf.traffic.process_attribution_source
-            );
+            return set_process_attribution(client, bifrost_storage::ProcessAttribution::Full);
         }
         ConfigKey::TrafficSuperPerformanceMode => {
             let req = UpdatePerformanceConfigRequest {
@@ -2129,6 +2121,7 @@ mod coverage_boost {
         let (server, host, port) = start_mock_server().await;
         setup_basic_config_mocks(&server).await;
         let key = String::from("traffic.process-attribution");
+        assert!(ConfigKey::all_keys().contains(&key.as_str()));
         for command in [
             ConfigCommands::Get {
                 key: key.clone(),
@@ -2154,6 +2147,22 @@ mod coverage_boost {
             port
         )
         .is_err());
+        let requests = server.received_requests().await.unwrap();
+        let writes: Vec<serde_json::Value> = requests
+            .iter()
+            .filter(|r| r.method.as_str() == "PUT")
+            .map(|r| {
+                assert_eq!(r.url.path(), "/_bifrost/api/config/performance");
+                serde_json::from_slice(&r.body).unwrap()
+            })
+            .collect();
+        assert_eq!(
+            writes,
+            [
+                serde_json::json!({"process_attribution":"policy-only"}),
+                serde_json::json!({"process_attribution":"full"}),
+            ]
+        );
     }
 
     #[tokio::test]

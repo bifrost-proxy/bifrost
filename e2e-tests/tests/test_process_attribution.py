@@ -120,9 +120,12 @@ def exercise(root, port):
             assert shown["process_attribution"] == default
             assert shown["process_attribution_effective"] == reverse
             assert shown["process_attribution_source"] == "rule"
+            status = cli(root, port, "show", "--section", "traffic")
+            assert f"{default} (effective {reverse} via rule)" in status
             get(label + "-rule", reverse == FULL)
             check_tunnels(port, reverse == FULL)
-            cli(root, port, "set", KEY, reverse)
+            saved = cli(root, port, "set", KEY, reverse)
+            assert f"{reverse} (effective {reverse} via rule)" in saved
             expect(port, reverse, reverse, "rule")
             write_rule(port, None)
             expect(port, reverse, reverse, "settings")
@@ -160,7 +163,8 @@ def main():
             expect(port, POLICY, POLICY, "settings")
             cfg = json.loads(cli(root, port, "show", "--section", "traffic", "--json"))
             assert cfg["traffic"]["process_attribution"] == POLICY
-            cli(root, port, "reset", KEY, "--yes")
+            reset = cli(root, port, "reset", KEY, "--yes")
+            assert "full (effective full via settings)" in reset
             expect(port, FULL, FULL, "settings")
         with start(root, port, env=POLICY):
             expect(port, FULL, POLICY, "environment")
