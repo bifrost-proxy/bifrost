@@ -11,6 +11,15 @@ const AUTH_SCHEMA_VERSION: u32 = 1;
 
 pub type SharedAuthDb = Arc<AuthDb>;
 
+/// A single persisted value selects which remote admin transport may be used.
+/// Old versions see the new values as disabled, never as HTTP authorization.
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+pub enum RemoteAccessMode {
+    Disabled,
+    Http,
+    HttpsOnly,
+}
+
 pub struct AuthDb {
     conn: Mutex<Connection>,
 }
@@ -131,22 +140,53 @@ impl AuthDb {
         self.set_failed_count(0)
     }
 
+    pub fn remote_access_mode(&self) -> RemoteAccessMode {
+        match self
+            .get("remote_access_enabled")
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase()
+            .as_str()
+        {
+            "1" | "true" | "yes" | "on" => RemoteAccessMode::Http,
+            "https-only" => RemoteAccessMode::HttpsOnly,
+            _ => RemoteAccessMode::Disabled,
+        }
+    }
+
     pub fn is_remote_access_enabled(&self) -> bool {
-        self.get("remote_access_enabled")
-            .map(|v| {
-                matches!(
-                    v.trim().to_ascii_lowercase().as_str(),
-                    "1" | "true" | "yes" | "on"
-                )
-            })
-            .unwrap_or(false)
+        self.remote_access_mode() != RemoteAccessMode::Disabled
+    }
+
+    /// Transport changes require an explicit local CLI choice.
+    pub fn enable_remote_access(&self, https_only: bool) -> Result<()> {
+        self.set(
+            "remote_access_enabled",
+            if https_only { "https-only" } else { "true" },
+        )
     }
 
     pub fn set_remote_access_enabled(&self, enabled: bool) -> Result<()> {
-        self.set(
-            "remote_access_enabled",
-            if enabled { "true" } else { "false" },
-        )
+        // Boolean toggles from older clients must preserve HTTPS-only, including
+        // across disable/enable. Make this one atomic update across processes.
+        self.conn
+            .lock()
+            .execute(
+                "INSERT INTO auth_kv (key, value) VALUES ('remote_access_enabled', ?1)
+             ON CONFLICT(key) DO UPDATE SET value = CASE
+               WHEN auth_kv.value IN ('https-only', 'https-only-disabled') THEN ?2
+               ELSE excluded.value END",
+                params![
+                    if enabled { "true" } else { "false" },
+                    if enabled {
+                        "https-only"
+                    } else {
+                        "https-only-disabled"
+                    }
+                ],
+            )
+            .map_err(|e| BifrostError::Storage(format!("auth_db toggle remote access: {e}")))?;
+        Ok(())
     }
 }
 
@@ -286,6 +326,27 @@ mod tests {
         let db_path = tmp.path().join("auth.db");
         let db = AuthDb::open(&db_path).expect("open auth db");
         (db, tmp)
+    }
+
+    #[test]
+    fn admin_https_only_persists_without_http_fallback() {
+        use RemoteAccessMode::{Disabled, Http, HttpsOnly};
+        let (db, dir) = temp_db();
+        assert_eq!(db.remote_access_mode(), Disabled);
+        db.set_remote_access_enabled(true).unwrap();
+        assert_eq!(db.remote_access_mode(), Http);
+        db.enable_remote_access(true).unwrap();
+        assert_eq!(db.remote_access_mode(), HttpsOnly);
+        assert!(db.is_remote_access_enabled());
+        db.set_remote_access_enabled(false).unwrap();
+        assert_eq!(db.remote_access_mode(), Disabled);
+        let reopened = AuthDb::open(&dir.path().join("auth.db")).unwrap();
+        reopened.set_remote_access_enabled(true).unwrap();
+        assert_eq!(db.remote_access_mode(), HttpsOnly);
+        db.enable_remote_access(false).unwrap();
+        assert_eq!(reopened.remote_access_mode(), Http);
+        db.set("remote_access_enabled", "invalid").unwrap();
+        assert_eq!(db.remote_access_mode(), Disabled);
     }
 
     #[test]

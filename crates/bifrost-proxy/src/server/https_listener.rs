@@ -179,6 +179,7 @@ fn parse_users(key: &str, raw: Option<String>) -> Result<Vec<(String, String)>> 
 /// Bind all opt-in sockets before the main listener reports readiness.
 #[derive(Default)]
 pub struct ExtraListeners {
+    admin: Option<admin_https::AdminHttps>,
     feed: Option<(tokio::net::TcpListener, std::path::PathBuf)>,
     https: Option<HttpsListener>,
     shadowsocks: Option<ss::Listener>,
@@ -195,6 +196,7 @@ impl ExtraListeners {
             "BIFROST_TROJAN_LISTEN",
         ]
         .iter()
+        .chain(admin_https::SETTINGS.iter())
         .any(|key| std::env::var_os(key).is_some())
     }
 
@@ -225,7 +227,10 @@ impl ExtraListeners {
                 .ok_or_else(|| BifrostError::Config(format!("Missing {key}")))
         };
         let users = |key: &str| parse_users(key, read(key));
-        let mut listeners = Self::default();
+        let mut listeners = Self {
+            admin: admin_https::AdminHttps::bind(&read).await?,
+            ..Self::default()
+        };
         if let Some(addr) = address("BIFROST_POLICY_LISTEN")? {
             let path = std::path::PathBuf::from(required("BIFROST_POLICY_FEEDS")?);
             if !addr.ip().is_loopback() || !path.is_file() {
@@ -291,6 +296,9 @@ impl ExtraListeners {
             .unwrap_or_default();
         let mut tasks = futures_util::stream::FuturesUnordered::new();
         use futures_util::{FutureExt, StreamExt};
+        if let Some(admin) = self.admin {
+            tasks.push(admin.serve(server).boxed());
+        }
         if let Some(https) = self.https {
             tasks.push(https.serve(server).boxed());
         }

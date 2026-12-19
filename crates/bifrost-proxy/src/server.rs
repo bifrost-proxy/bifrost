@@ -1,3 +1,4 @@
+mod admin_https;
 mod admin_routing;
 mod https_listener;
 use admin_routing::{admin_routing_decision, is_devtools_bridge_admin_path};
@@ -773,6 +774,12 @@ pub struct ProxyServer {
     proxy_auth_rate_limiter: Arc<ProxyAuthRateLimiter>,
 }
 
+fn remote_http_admin_enabled(state: &AdminState) -> bool {
+    state.auth_db.as_ref().is_some_and(|db| {
+        db.remote_access_mode() == bifrost_admin::admin_auth_db::RemoteAccessMode::Http
+    })
+}
+
 pub(crate) async fn accept_proxy_client(
     listener: &TcpListener,
 ) -> std::io::Result<(TcpStream, SocketAddr)> {
@@ -1128,7 +1135,7 @@ impl ProxyServer {
             let allow_remote_admin_bypass = self
                 .admin_state
                 .as_ref()
-                .map(|s| bifrost_admin::is_remote_access_enabled(s))
+                .map(|s| remote_http_admin_enabled(s))
                 .unwrap_or(false);
 
             match decision {
@@ -1600,7 +1607,7 @@ async fn handle_request(
 
             let allow_remote_admin_bypass = admin_state
                 .as_ref()
-                .map(|s| bifrost_admin::is_remote_access_enabled(s))
+                .map(|s| remote_http_admin_enabled(s))
                 .unwrap_or(false);
 
             match decision {
@@ -1671,7 +1678,7 @@ async fn handle_request(
                     value,
                 );
             }
-            let allow_remote_admin = bifrost_admin::is_remote_access_enabled(&state);
+            let allow_remote_admin = remote_http_admin_enabled(&state);
             if is_admin_virtual_host {
                 if is_loopback {
                     debug!(
@@ -1758,7 +1765,7 @@ async fn handle_request(
 
     let allow_remote_admin = admin_state
         .as_ref()
-        .map(|s| bifrost_admin::is_remote_access_enabled(s))
+        .map(|s| remote_http_admin_enabled(s))
         .unwrap_or(false);
 
     if is_direct_browser_access(&req, &proxy_config, allow_remote_admin) && admin_state.is_some() {

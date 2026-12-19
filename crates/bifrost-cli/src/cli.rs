@@ -1678,8 +1678,20 @@ pub enum AdminCommands {
 
 #[derive(Subcommand, Clone)]
 pub enum AdminRemoteCommands {
-    #[command(about = "Enable remote access")]
-    Enable,
+    #[command(about = "Enable remote access (preserve the selected transport)")]
+    Enable {
+        #[arg(
+            long,
+            conflicts_with = "http",
+            help = "Require the dedicated HTTPS listener and disable remote HTTP admin"
+        )]
+        https_only: bool,
+        #[arg(
+            long,
+            help = "Explicitly select the original HTTP admin port instead of HTTPS-only"
+        )]
+        http: bool,
+    },
     #[command(about = "Disable remote access")]
     Disable,
     #[command(about = "Show current remote access status")]

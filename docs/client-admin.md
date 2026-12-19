@@ -19,7 +19,9 @@ Client 不使用 Relay、pair code、SSH key 或 Remote Invoke grant。Client �
 
 ### 1. 在目标机启用远程 Admin
 
-以下命令必须在目标机本地执行。先设置 Admin 密码，再启用远程访问：
+在目标机本地设置 Admin 密码并选择入口。
+
+> 首次使用普通 `remote enable` 会在主端口开放远程 HTTP 管理。只需 HTTPS 时，请跳过该命令并按下节操作。
 
 ```bash
 bifrost admin passwd
@@ -27,9 +29,31 @@ bifrost admin remote enable
 bifrost admin remote status
 ```
 
-`remote enable` 只开放远程 WebUI 和 Admin API，不等同于启用 Remote Invoke。为了避免未认证客户端自行扩大权限，不能通过 `bifrost client` 远程执行首次启用。
+远程管理只开放远程 WebUI 和 Admin API，不等同于启用 Remote Invoke。为了避免未认证客户端自行扩大权限，不能通过 `bifrost client` 远程执行首次启用。
 
 确认目标 Bifrost 的监听地址能被调用端访问。默认端口是 `9900`；如果目标使用其他端口，请在后续 URL 中填写实际端口。
+
+### 可选的独立 HTTPS 管理端口
+
+要直连 `https://admin.example.net:9443/_bifrost/`，先在目标机设置管理密码。直接使用下面的 `--https-only` 命令，跳过上一节的普通 `remote enable`。示例把普通代理留在回环。请替换为实际管理网卡 IP、证书名称及文件路径。
+
+```bash
+bifrost admin remote enable --https-only
+bifrost admin remote status
+
+BIFROST_ADMIN_HTTPS_LISTEN=192.0.2.10:9443 \
+BIFROST_ADMIN_HTTPS_NAME=admin.example.net \
+BIFROST_ADMIN_HTTPS_CERT="$HOME/.config/bifrost/admin-chain.pem" \
+BIFROST_ADMIN_HTTPS_KEY="$HOME/.config/bifrost/admin.key" \
+bifrost start --host 127.0.0.1 --port 9900 --no-system-proxy
+```
+
+- 四项全部省略时默认关闭。只绑定一个明确的 IP 和非零端口，拒绝 `0.0.0.0` 和 `[::]`。指定一个访问名称，Host 必须匹配该名称与端口。域名用 DNS SAN，证书应覆盖 `admin.example.net`。直接按 IP 访问时把 NAME 改成 `192.0.2.10`，证书必须包含对应的 **IP SAN**，再打开 `https://192.0.2.10:9443/_bifrost/`。IPv6 的 LISTEN 和 URL 加方括号，NAME 不加。
+- 由部署方提供有效服务器证书。CERT 是 PEM 叶证书及按签发顺序排列的中间证书，省略根。KEY 是匹配的单个未加密 PEM 叶私钥。使用受保护目录的普通文件，两个文件各最多 1 MiB，末级文件不能是符号链接。仅 Linux 和 macOS 支持此入口。私钥必须归服务用户所有，模式为 0600 或 0400，仅有一个硬链接，且无扩展访问 ACL。无法核实权限时拒绝启动。
+- 使用管理专用私有 CA 时，先通过可信渠道取得**公共根证书**，独立核对 SHA-256 指纹，按组织流程导入访问端使用的信任库。CA 私钥离线保管。也可使用客户端已经信任的 CA 签发的服务器证书。服务不会签发、分发或安装管理 CA。不要用拦截 CA 代替管理 CA，不要跳过证书验证。
+- 浏览器直连无需设置代理。此端口使用 TLS 1.2/1.3 与 HTTP/1.1，只接受管理请求。回环访问也需要远程开关和密码，API、SSE、WSS 沿用远程登录会话。跨源、公开引导、分享、注入桥和正向代理请求会被拒绝。只有配置名称对应的同源网页可用。关远程开关后，新请求收到 403，要立即断开现有长连接请停服。
+- **HTTPS-only 模式**只允许从专用 TLS 入口远程管理。主代理原有的回环管理、公开引导和转发功能保留。选择保存在本实例认证库中。关闭后重新开启远程访问仍沿用该选择，移除监听或启动失败不会自动回退到 HTTP。仅当确实需要恢复原有明文远程管理时，才在目标机执行 `bifrost admin remote enable --http`，此时专用入口拒绝新请求。请勿在不可信网络上使用明文管理。
+- 证书和配置在启动时读取。缺项、端口占用、错误 PEM、私钥权限、有效期、密钥或 SAN 不匹配均导致启动失败。完整链信任由客户端核验。换证前先分发并核对新根（如变更），原子替换文件后重启并从客户端重新验证。出现证书警告应停止登录并检查名称、证书链和时钟。撤销入口时删除四项并重启。有额外监听期间更改主端口也需重启。
 
 ### 2. 在调用端保存目标
 
@@ -195,7 +219,7 @@ Client V1 会在发请求前拒绝下列本机或不同 transport 的能力：
 
 ### 提示远程 Admin 未启用
 
-在目标机本地执行：
+如果使用专用 HTTPS 入口，请在目标机本地执行 `bifrost admin remote enable --https-only`。以下命令适用于原有 HTTP 入口。
 
 ```bash
 bifrost admin remote enable

@@ -1,3 +1,5 @@
+mod admin_identity;
+pub use admin_identity::admin_server_config;
 pub mod ca;
 pub mod cache;
 pub mod config;

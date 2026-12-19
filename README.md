@@ -74,6 +74,8 @@ bifrost status
 http://127.0.0.1:9900/_bifrost/
 ```
 
+浏览器也可直连[独立 HTTPS 管理端口](docs/client-admin.md)，例如 `https://admin.example.net:9443/_bifrost/`。默认关闭。配置专用证书和管理密码，使用 `bifrost admin remote enable --https-only` 仅授权 HTTPS 远程管理。
+
 ## 设备可用性检查
 
 手机、平板或另一台电脑配置代理前，优先打开 Web UI 的 `Settings -> Certificate -> Availability Check`。选择当前电脑的局域网 IP 后生成二维码或链接，用目标设备访问即可自动检查三件事：

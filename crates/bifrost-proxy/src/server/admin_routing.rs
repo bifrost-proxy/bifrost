@@ -219,9 +219,22 @@ mod tests {
     #[test]
     fn same_port_remote_ip_skips_admin_but_local_proxy_request_still_fails_security() {
         let req = request("192.0.2.80", 18888);
-        let routing = admin_routing_decision(&req, 18888, "0.0.0.0");
+        // An explicit bind is unambiguous even on hosts that restrict
+        // interface enumeration. Always exercise the positive remote case.
+        let routing = admin_routing_decision(&req, 18888, "192.0.2.10");
         assert!(routing.is_proxy_request_to_other_server);
         assert!(!routing.routes_to_admin);
+
+        let wildcard = admin_routing_decision(&req, 18888, "0.0.0.0");
+        if local_ip_address::list_afinet_netifas().is_ok() {
+            assert!(wildcard.is_proxy_request_to_other_server);
+            assert!(!wildcard.routes_to_admin);
+        } else {
+            // The production fallback must retain admin validation if the
+            // system cannot confirm that this destination is remote.
+            assert!(!wildcard.is_proxy_request_to_other_server);
+            assert!(wildcard.routes_to_admin);
+        }
 
         let local = request("127.0.0.1", 18888);
         assert!(admin_routing_decision(&local, 18888, "0.0.0.0").routes_to_admin);

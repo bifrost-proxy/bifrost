@@ -149,9 +149,28 @@ fn apply_admin_page_frame_protection(resp: &mut Response<BoxBody>) {
     }
 }
 
+// This marker can only be assigned by the dedicated TLS transport. Never
+// infer the transport or the remote login policy from HTTP headers.
+#[derive(Clone, Copy)]
+struct AdminHttps;
+
+pub(crate) fn is_local_admin<T>(req: &Request<T>, peer: Option<SocketAddr>) -> bool {
+    peer.is_some_and(|p| p.ip().is_loopback()) && req.extensions().get::<AdminHttps>().is_none()
+}
+
 pub struct AdminRouter;
 
 impl AdminRouter {
+    pub async fn handle_https(
+        mut req: Request<Incoming>,
+        state: SharedAdminState,
+        push_manager: Option<SharedPushManager>,
+        peer: SocketAddr,
+    ) -> Response<BoxBody> {
+        req.extensions_mut().insert(AdminHttps);
+        Self::handle(req, state, push_manager, Some(peer)).await
+    }
+
     pub async fn handle(
         req: Request<Incoming>,
         state: SharedAdminState,
@@ -164,6 +183,24 @@ impl AdminRouter {
             Some(p) => p.to_string(),
             None => return error_response(StatusCode::NOT_FOUND, "Not Found"),
         };
+
+        // A TLS-only session must never make the main HTTP port a remote
+        // admin endpoint. Preserve the existing public bootstrap and bridge.
+        if !is_local_admin(&req, peer_addr) {
+            let mode = state.auth_db.as_ref().map(|db| db.remote_access_mode());
+            let https_only = mode == Some(crate::admin_auth_db::RemoteAccessMode::HttpsOnly);
+            if req.extensions().get::<AdminHttps>().is_some() {
+                if !https_only || !crate::has_admin_password(&state) {
+                    return error_response(StatusCode::FORBIDDEN, "Admin HTTPS access denied");
+                }
+            } else if https_only
+                && !admin_path.starts_with("/public/")
+                && admin_path != "/tp"
+                && !Self::is_internal_devtools_bridge_path(&admin_path)
+            {
+                return error_response(StatusCode::FORBIDDEN, "Remote admin requires HTTPS");
+            }
+        }
 
         let origin = req
             .headers()
@@ -425,9 +462,7 @@ impl AdminRouter {
         path: &str,
         peer_addr: Option<SocketAddr>,
     ) -> Option<Response<BoxBody>> {
-        let is_loopback = peer_addr
-            .map(|addr| addr.ip().is_loopback())
-            .unwrap_or(false);
+        let is_loopback = is_local_admin(req, peer_addr);
         let loopback_host_ok = is_loopback
             && req
                 .headers()
@@ -1133,6 +1168,78 @@ mod tests {
             resp.is_none(),
             "loopback should access remote toggle freely"
         );
+    }
+
+    #[tokio::test]
+    async fn admin_https_only_requires_the_selected_transport_at_dispatch() {
+        use hyper::server::conn::http1;
+        use hyper::service::service_fn;
+        use hyper_util::rt::TokioIo;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        // Exercise the same router with the two transport entry points. The
+        // network E2E separately checks that peer addresses come from TCP.
+        let (state, _tmp) = new_state_remote_enabled();
+        let db = state.auth_db.as_ref().unwrap();
+        db.set_password_hash("test-only-placeholder").unwrap();
+        let status = |peer: SocketAddr, https: bool| {
+            let state = state.clone();
+            async move {
+                let (mut client, server) = tokio::io::duplex(8192);
+                let service = service_fn(move |req| {
+                    let state = state.clone();
+                    async move {
+                        let response = if https {
+                            AdminRouter::handle_https(req, state, None, peer).await
+                        } else {
+                            AdminRouter::handle(req, state, None, Some(peer)).await
+                        };
+                        Ok::<_, hyper::Error>(response)
+                    }
+                });
+                let request = async {
+                    client.write_all(b"GET /_bifrost/api/auth/status HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n").await.unwrap();
+                    let mut reply = String::new();
+                    client.read_to_string(&mut reply).await.unwrap();
+                    reply
+                };
+                let (served, reply) = tokio::join!(
+                    http1::Builder::new().serve_connection(TokioIo::new(server), service),
+                    request
+                );
+                served.unwrap();
+                reply
+            }
+        };
+        let remote = remote_peer().unwrap();
+        assert!(status(remote, false).await.starts_with("HTTP/1.1 200"));
+        assert!(status(remote, true).await.starts_with("HTTP/1.1 403"));
+        db.enable_remote_access(true).unwrap();
+        assert!(status(remote, false).await.starts_with("HTTP/1.1 403"));
+        assert!(status(remote, true)
+            .await
+            .contains("\"auth_required\":true"));
+        let local = loopback_peer().unwrap();
+        assert!(status(local, false)
+            .await
+            .contains("\"auth_required\":false"));
+        assert!(status(local, true).await.contains("\"auth_required\":true"));
+    }
+
+    #[test]
+    fn admin_https_transport_retains_remote_policy_for_every_peer() {
+        let local = "127.0.0.1:4111".parse().unwrap();
+        let remote = "192.0.2.5:5222".parse().unwrap();
+        let mut req = Request::builder()
+            .uri("/_bifrost/api/auth/status")
+            .body(())
+            .unwrap();
+        assert!(is_local_admin(&req, Some(local)));
+        assert!(!is_local_admin(&req, Some(remote)));
+        assert!(!is_local_admin(&req, None));
+        req.extensions_mut().insert(AdminHttps);
+        assert!(!is_local_admin(&req, Some(local)));
+        assert!(!is_local_admin(&req, Some(remote)));
     }
 
     #[test]

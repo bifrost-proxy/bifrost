@@ -71,6 +71,8 @@ Open the Admin UI after startup:
 http://127.0.0.1:9900/_bifrost/
 ```
 
+For direct browser access, configure the [dedicated HTTPS admin port](docs-en/client-admin.md), for example `https://admin.example.net:9443/_bifrost/`. It is off by default. Configure a dedicated server identity and an admin password, then use `bifrost admin remote enable --https-only` to restrict remote administration to HTTPS.
+
 ## AI Integration
 
 ```bash

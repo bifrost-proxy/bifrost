@@ -68,9 +68,7 @@ pub async fn handle_auth(
         return cors_preflight();
     }
 
-    let is_loopback = peer_addr
-        .map(|addr| addr.ip().is_loopback())
-        .unwrap_or(false);
+    let is_loopback = crate::router::is_local_admin(&req, peer_addr);
 
     if path == "/api/auth/status" {
         if *req.method() != Method::GET {

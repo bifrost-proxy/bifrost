@@ -229,3 +229,15 @@ CONNECT `bifrost.local:443` 命中 tunnel handler，无论 rule 是否命中都�
 - **CONNECT 判定歧义**：CONNECT 请求带 `bifrost.local:443` 目的地，但不进入 admin UI 分支；tunnel 层再单独识别 `bifrost.local` 强制 intercept。两处判定必须独立且互不依赖，避免同一请求两次判定不一致。
 - **Absolute-form 默认端口**：`GET http://bifrost.local/` absolute-form 的默认端口是 80，若把这类请求当外部目标转发就会尝试连 80 上的“真实 bifrost.local”，必然失败。方案通过 `is_admin_virtual_host && !is_proxy_request_to_other_server` 早退避免。
 - **本次不新增外部协议字段/CLI/WebUI 文案**，不需要更新 `README.md`；仅补 `human_tests/admin-virtual-host.md` 与索引。
+
+## 可选的直连管理 HTTPS
+
+目标是让浏览器不经代理直连 `https://<管理名>:<端口>/_bifrost/`。保留代理虚拟主机、拦截 CA、普通主端口和加密正向代理各自的语义。Linux 和 macOS 使用四个启动环境变量和本地授权选项，详见 [操作手册](../docs/client-admin.md)。默认不监听，认证库只记录远程访问方式，不保存 PEM 或文件路径，不改 GUI、同步、导出或防火墙。
+
+- `ExtraListeners` 先绑定明确的单个 IP 和非零端口。缺项、证书格式、有效期、服务用途、叶与密钥或 SAN 不匹配、文件权限错误、端口冲突均中止启动。只读已打开的普通文件，不跟随末级符号链接。私钥必须归服务用户所有，仅允许 0400 或 0600，拒绝额外硬链接或扩展 ACL。未能验证权限的平台拒绝启用。
+- 由部署方签发并轮换。仅提供叶和中间证书，启动时检查顺序和名称。完整信任链验证由客户端使用独立可信渠道获得的根完成。服务端不持有管理 CA 私钥，不暴露管理证书下载或安装 API，不使用拦截 CA 签发。变更需重启。
+- rustls 提供 TLS 1.2/1.3，Hyper 提供 HTTP/1.1 升级和流式响应。握手及读请求头各限制 10 秒，请求分发（含读正文）采用实例超时，零值回退 30 秒，收到响应头后继续允许 SSE 及 WSS。最多并行处理 128 个未升级连接。升级后由原 PushManager 生命周期接管。
+- 只接受指定管理源的 Host 和同源 HTTPS Origin，检查已提供的 SNI。只接收 `/_bifrost/` 下的原站请求，排除代理、公开引导、分享和注入桥接入口。丢弃客户端提供的转发身份，审计使用 socket 地址。每次请求都检查远程开关和已有密码，永不授予回环免登录权限。保持 AdminRouter 的 JWT、CSRF、WebSocket 校验及原有会话机制，补充 Secure Cookie。
+- 认证库用原有的单个键原子地存储远程入口策略。旧布尔值保持原有 HTTP 语义。`admin remote enable --https-only` 仅在专用入口允许远程登录，主端口保留本机管理和正常代理。布尔开关和缺失监听均不能使 HTTPS-only 降级，恢复旧模式必须在本机明确使用 `--http`。旧版本将新的值视为关闭。关开关拒绝后续请求，已建立的长流遵循已有机制，紧急断开应停止实例。
+
+第一轮审查配置、密钥与请求边界并运行 TLS/proxy 单元测试。第二轮用 [真实场景](../human_tests/admin-https.md) 覆盖拒绝、登录、重启、原代理并存和浏览器私有 CA。不得把自签名信任例外作为通过依据。
