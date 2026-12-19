@@ -207,6 +207,8 @@ Admin API 测试脚本位于 `tests/` 目录，用于测试 Bifrost 的管理 AP
 | `test_im_outbound_send_e2e.sh` | 1 | IM provider 能力发现、provider/飞书 bot ID/名称选择、owner/target/直达群聊、Markdown/图片/文件/原生卡片有序发送、超过旧 32 MiB worker 门槛的大文件 raw binary upload、危险附件文件名拒绝与严格 CLI 参数校验 |
 | `test_im_gateway_subagent_event_boundary.sh` | 3 | Codex/Traex 根 thread/turn 隔离与 Claude Code 普通工具事件；子协作完成不提前结束根任务 |
 | `test_network_policy.py` | 6 | 独立开关、WebUI 校验与保存、动态集合更新回滚、节点切换、三实例路由、六类 DNS 传输、双栈、UDP 与非标准端口识别 |
+| `test_route_continuity.py` | 3 | CONNECT、WebSocket 目标改写与热更新、订阅离线重启。Linux 和 macOS 规则 CI 自动执行 |
+| `test_automatic_proxy_recovery.py` | 1 | 节点故障反馈、冷却恢复、禁止意外直连与 SOCKS5 半关闭。Linux 和 macOS 规则 CI 自动执行 |
 | `test_process_attribution.py` | 6 | CLI、独立全局指令、同连接切换、TLS 策略与持久化，可选真实 Edge 设置和规则编辑器 |
 | `test_process_resolution_fast_path.py` | 1 | macOS 连续新建 CONNECT 和 SOCKS5 连接，核对双向字节、实时进程识别、按需归因、超级性能模式与应用策略优先级 |
 | `test_process_resolution_performance.sh` | 8 | 管理请求跳过进程识别、外部 Admin-like path 防误伤、诊断计数、主指标隔离、普通代理回归、并发连接共享 snapshot generation、有界缓存诊断与可选 18k 高基数真实连接压力 |
@@ -236,6 +238,8 @@ bash ../scripts/run_all_e2e.sh --ci --skip-rules --skip-runner --skip-ui
 ```bash
 cargo build --locked --release -p bifrost-cli
 BIFROST_BIN="$PWD/target/release/bifrost" python3 -Bu e2e-tests/tests/test_network_policy.py
+BIFROST_BIN="$PWD/target/release/bifrost" python3 -Bu e2e-tests/tests/test_route_continuity.py
+BIFROST_BIN="$PWD/target/release/bifrost" python3 -Bu e2e-tests/tests/test_automatic_proxy_recovery.py
 BIFROST_BIN="$PWD/target/release/bifrost" python3 -Bu e2e-tests/tests/test_process_attribution.py
 # macOS 安装 Microsoft Edge 并完成 WebUI 构建后，可在临时配置中实测亮暗主题
 BIFROST_BIN="$PWD/target/release/bifrost" python3 -Bu e2e-tests/tests/test_process_attribution.py --edge "$(mktemp -d)"

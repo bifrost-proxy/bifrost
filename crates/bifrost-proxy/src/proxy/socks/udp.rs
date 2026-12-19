@@ -23,6 +23,7 @@ enum UdpRoute {
     Direct(SocksAddress, u16, Vec<String>),
     Encrypted {
         rule: String,
+        feedback: crate::SelectionFeedback,
         host: String,
         port: u16,
     },
@@ -40,12 +41,13 @@ impl EncryptedFlows {
     pub(crate) fn forward(
         &mut self,
         client: SocketAddr,
-        rule: String,
+        route: (String, crate::SelectionFeedback),
         host: String,
         port: u16,
         payload: &[u8],
         create: impl FnOnce(mpsc::Receiver<Vec<u8>>) -> UdpFlow,
     ) {
+        let (rule, feedback) = route;
         let key = (client, host, port, rule);
         if let Some(tx) = self.senders.get(&key).filter(|tx| !tx.is_closed()) {
             let _ = tx.try_send(payload.to_vec());
@@ -62,7 +64,7 @@ impl EncryptedFlows {
         self.senders.insert(key.clone(), tx);
         let (_, host, port, rule) = key;
         self.workers.spawn(async move {
-            if let Err(err) = proxy_transport::associate(&rule, &host, port, flow).await {
+            if let Err(err) = proxy_transport::associate(&rule, &host, port, flow, feedback.as_deref()).await {
                 let category = match err {
                     BifrostError::Config(_) | BifrostError::Parse(_) => "configuration",
                     BifrostError::Tls(_) => "tls",
@@ -399,10 +401,15 @@ impl UdpRelay {
 
         let (final_host, final_port, dns_servers) =
             match Self::apply_rules(&dest_addr, dest_port, rules, is_quic, verbose) {
-                UdpRoute::Encrypted { rule, host, port } => {
+                UdpRoute::Encrypted {
+                    rule,
+                    host,
+                    port,
+                    feedback,
+                } => {
                     // The worker owns its session and uses the downstream socket
                     // for replies. Never create a direct socket or resolve the target locally.
-                    encrypted.forward(src_addr, rule, host, port, payload, |rx| {
+                    encrypted.forward(src_addr, (rule, feedback), host, port, payload, |rx| {
                         let session = UdpSession::new(src_addr, relay_socket.clone());
                         if let Some(state) = admin_state {
                             session.record(
@@ -583,17 +590,19 @@ impl UdpRelay {
         if resolved.ignored.all {
             return UdpRoute::Direct(dest_addr.clone(), dest_port, vec![]);
         }
-        if let Some(rule) = resolved.proxy {
+        if let Some(rule) = resolved
+            .proxy
+            .filter(|_| resolved.ignored.host || resolved.host.is_none())
+        {
             if !proxy_transport::is_tunnel(&rule) {
                 return UdpRoute::Reject;
             }
-            if resolved.ignored.host || resolved.host.is_none() {
-                return UdpRoute::Encrypted {
-                    rule,
-                    host: host_str,
-                    port: dest_port,
-                };
-            }
+            return UdpRoute::Encrypted {
+                rule,
+                feedback: resolved.upstream_feedback,
+                host: host_str,
+                port: dest_port,
+            };
         }
         let dns_servers = resolved.dns_servers;
         if let Some(host_rule) = resolved.host.filter(|_| !resolved.ignored.host) {
@@ -706,6 +715,14 @@ mod tests {
                 ..Default::default()
             }),
             UdpRoute::Reject
+        ));
+        assert!(matches!(
+            route(ResolvedRules {
+                host: Some("127.0.0.1:8053".into()),
+                proxy: Some("http://localhost:8080".into()),
+                ..Default::default()
+            }),
+            UdpRoute::Direct(SocksAddress::IPv4(ip), 8053, _) if ip.is_loopback()
         ));
         assert!(matches!(
             route(ResolvedRules {

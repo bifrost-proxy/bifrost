@@ -70,6 +70,24 @@ impl Pool {
         pool
     }
 
+    // Carry over observations, never the ticket held by old requests. A
+    // failure on a retired publication must not evict the current choice.
+    pub(super) fn inherit(self: &Arc<Self>, old: &Self) {
+        if !self.automatic || !old.automatic || self.nodes != old.nodes {
+            return;
+        }
+        let old = old.state.read();
+        let mut state = self.state.write();
+        state.available.clone_from(&old.available);
+        state.cooling.clone_from(&old.cooling);
+        state.current = old.current.as_ref().map(|ticket| {
+            Arc::new(Ticket {
+                pool: Arc::downgrade(self),
+                index: ticket.index,
+            })
+        });
+    }
+
     pub(super) fn read(&self) -> Option<(String, bifrost_proxy::SelectionFeedback)> {
         let ticket = self.state.read().current.clone()?;
         Some((
@@ -179,6 +197,33 @@ mod tests {
         assert!(pool.read().is_none());
         drop(pool);
         ticket.failed();
+    }
+
+    #[test]
+    fn publication_preserves_only_unchanged_groups_and_isolates_feedback() {
+        let build = || Pool::new("pool".into(), vec!["a".into(), "b".into()], true);
+        let old = build();
+        let now = Instant::now();
+        let samples = vec![(Duration::ZERO, 0), (HYSTERESIS, 1)];
+        old.publish(samples.clone(), now);
+        old.read().unwrap().1.unwrap().failed();
+        let fresh = build();
+        fresh.inherit(&old);
+        old.read().unwrap().1.unwrap().failed();
+        assert_eq!(fresh.read().unwrap().0, "b");
+        fresh.publish(samples, now);
+        assert_eq!(fresh.read().unwrap().0, "b");
+        fresh.read().unwrap().1.unwrap().failed();
+        assert!(fresh.read().is_none());
+        let changed = Pool::new("pool".into(), vec!["c".into()], true);
+        changed.inherit(&fresh);
+        assert!(changed.read().is_none());
+        let fixed = Pool::new("pool".into(), vec!["a".into(), "b".into()], false);
+        fixed.inherit(&fresh);
+        assert!(fixed.read().unwrap().1.is_none());
+        let automatic = build();
+        automatic.inherit(&fixed);
+        assert!(automatic.read().is_none());
     }
 
     #[tokio::test]

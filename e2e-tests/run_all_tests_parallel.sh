@@ -205,6 +205,10 @@ FIXTURE_ONLY_RULES=(
     "forwarding/admin_same_port.txt"
     "forwarding/automatic_proxy_recovery.txt"
     "forwarding/encrypted_upstream.txt"
+    # Dynamic ports and handshake assertions belong to test_route_continuity.py.
+    "forwarding/route_continuity.txt"
+    "forwarding/subscription_restart.txt"
+    "forwarding/websocket_host_fallback.txt"
     "forwarding/nextoncall_rules.txt"
     "forwarding/pac.txt"
     "forwarding/proxy_chain_entry_auth.txt"

@@ -163,10 +163,13 @@ fn select_route(
     if resolved.ignored.all {
         return Ok((None, vec![], None));
     }
-    if let Some(value) = resolved.host.filter(|_| !resolved.ignored.host) {
+    if let Some(value) = resolved.host.as_deref().filter(|_| !resolved.ignored.host) {
         let (name, override_port, _) =
-            crate::proxy::http::parse_host_rule(&value).ok_or(ErrorKind::InvalidInput)?;
-        *target = address(name.trim_matches(['[', ']']), override_port.unwrap_or(port))?;
+            crate::proxy::http::parse_host_rule(value).ok_or(ErrorKind::InvalidInput)?;
+        *target = address(
+            name.trim_matches(['[', ']']),
+            override_port.unwrap_or_else(|| resolved.rewrite_port(port)),
+        )?;
     } else if resolved.proxy.is_some() {
         return Ok((resolved.proxy, vec![], resolved.upstream_feedback));
     }
@@ -179,8 +182,8 @@ pub(super) async fn upstream(
     target: &mut Address,
     udp: bool,
     hint: Option<&str>,
-) -> io::Result<Option<String>> {
-    let (proxy, servers, _) = select_route(rules, target, udp, hint)?;
+) -> io::Result<(Option<String>, crate::SelectionFeedback)> {
+    let (proxy, servers, feedback) = select_route(rules, target, udp, hint)?;
     if let Address::DomainNameAddress(name, port) = target {
         if !servers.is_empty() {
             let ip = timeout(CONNECT_TIMEOUT, dns.resolve(name, &servers))
@@ -190,7 +193,7 @@ pub(super) async fn upstream(
             *target = Address::SocketAddress(SocketAddr::new(ip, *port));
         }
     }
-    Ok(proxy)
+    Ok((proxy, feedback))
 }
 
 pub(super) async fn dial(
@@ -301,7 +304,7 @@ impl DatagramRouter {
             }
             _ => (None, Vec::new()),
         };
-        let rule = upstream(rules, dns, &mut target, true, hint).await?;
+        let (rule, feedback) = upstream(rules, dns, &mut target, true, hint).await?;
         tracing::trace!(
             network = "udp", stage = "route", destination = ?target, quic_sni = hint,
             outbound = transport(rule.as_deref()), "encrypted route"
@@ -324,7 +327,7 @@ impl DatagramRouter {
         for packet in held.iter().map(Vec::as_slice).chain(std::iter::once(data)) {
             self.flows.forward(
                 client,
-                rule.clone(),
+                (rule.clone(), feedback.clone()),
                 target.host(),
                 target.port(),
                 packet,
@@ -368,6 +371,37 @@ mod tests {
         }
     }
 
+    #[test]
+    fn encrypted_rewrite_uses_protocol_defaults_and_preserves_explicit_ports() {
+        use bifrost_core::Protocol;
+        struct Rewrite(Protocol, &'static str);
+        impl RulesResolver for Rewrite {
+            fn resolve_with_context(
+                &self,
+                _: &str,
+                _: &str,
+                _: &HashMap<String, String>,
+                _: &HashMap<String, String>,
+            ) -> ResolvedRules {
+                ResolvedRules {
+                    host: Some(self.1.into()),
+                    host_protocol: Some(self.0),
+                    ..Default::default()
+                }
+            }
+        }
+        for (proto, name, expected) in [
+            (Protocol::Https, "backend.test", 443),
+            (Protocol::Ws, "backend.test", 80),
+            (Protocol::Host, "backend.test", 8443),
+            (Protocol::Https, "backend.test:9443", 9443),
+        ] {
+            let mut target = address("origin.test", 8443).unwrap();
+            select_route(&Rewrite(proto, name), &mut target, false, None).unwrap();
+            assert_eq!(target, address("backend.test", expected).unwrap());
+        }
+    }
+
     #[tokio::test]
     async fn ip_route_precedence_and_prefix_replay() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -378,6 +412,7 @@ mod tests {
             upstream(&routes, &dns, &mut fixed, false, Some("route.example"))
                 .await
                 .unwrap()
+                .0
                 .as_deref(),
             Some("https://proxy.example")
         );
@@ -507,6 +542,7 @@ mod tests {
             assert!(upstream(&rules, &dns, &mut dst, udp, None)
                 .await
                 .unwrap()
+                .0
                 .is_none());
             assert_eq!(dst, address("192.0.2.5", 443).unwrap());
         }

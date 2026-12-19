@@ -37,3 +37,11 @@ macOS 的 sysinfo 0.31 在仅刷新一个 PID 时仍并行过滤整个 PID 列�
 1. 首轮复查失败归因、迟到回调与半关闭。运行选择组、代理传输和 SOCKS5 单元测试，再用 [真实场景](../human_tests/selected-upstream-recovery.md) 检查启动与管理接口两种入口。
 2. 第二轮复查规则快照和无登录并发唤醒。复跑管理接口、隔离进程与 curl，检查旧连接、拒绝行为和连接统计。使用同一构建做配对测量，另构建仅恢复 32 KiB 上限的对照版本。
 3. 按 rust-project-validate 运行格式、Clippy、受影响模块构建和工作区测试。对实际变更运行 make coverage-changed，核对 90% 门禁和未测量文件。同步中英文 README、路由文档与真实场景索引。本次不改变前端交互。
+
+## 规则连续性与协议出口
+
+主监听器按数据目录、集合名和完整来源 URL 隔离快照。文件名使用摘要，内容为校验摘要和通过解析的列表。通过已有 ring 和 tempfile 在阻塞线程写入同目录临时文件并原子替换。读取限制总长度并重新解析。写失败不影响在线发布，读取失败且没有可信数据时继续拒绝依赖集合的请求。临时监听器不持久化。配置变更保留相同组的可用性、冷却和当前索引，新票据隔离上一代连接的错误。Trojan UDP 只反馈连接和代理 TLS 错误，避免把目标无回包当成出口故障。
+
+CONNECT 将代理、故障标志和反馈对象作为一个整体合并。普通和解密后的 WebSocket 共用最终路由校验、代理隧道和直连解析。SOCKS5 UDP 先判断地址改写是否生效，加密入口根据目标协议确定省略的端口。任何明确选中的代理失败都不得直接连接源站。
+
+第一轮运行 network、websocket、connect_merges_dns、encrypted_rewrite 和 unsupported_udp 单测，复核失效快照与迟到错误。第二轮用 test_route_continuity.py 检查真实升级帧、直连计数、离线重启和换源隔离，用 test_automatic_proxy_recovery.py 验证 UDP 建连失败反馈，并复跑 network_policy、互通矩阵、Edge 与性能对照。保持双语路由文档和 README 一致。

@@ -91,6 +91,7 @@ See [`design/asr-daily-agent-pipeline.md`](design/asr-daily-agent-pipeline.md) f
 
 - High-performance proxy core based on Tokio and Hyper.
 - Multi-protocol support: HTTP/1.1, HTTP/2, HTTP/3, HTTPS, SOCKS5, Shadowsocks (TCP/UDP), Trojan (TCP/UDP), WebSocket, SSE, and gRPC.
+- [Routing and recovery](docs-en/rules/routing.md) supports offline restarts with cached sets, exit continuity on reload and WebSocket routing.
 - TLS interception with CA generation, dynamic certificates, rule-level intercept or passthrough, and explicit unsafe upstream certificate allowance per rule.
 - Rules engine for routing, request/response rewriting, injection, delay, throttling, mock responses, and scripts.
 - Built-in Web UI for rule editing, traffic inspection, script management, and request replay.

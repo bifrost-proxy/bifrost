@@ -529,7 +529,8 @@ mod tests {
         assert_eq!(
             upstream(&rules, &dns, &mut target.clone(), true, None)
                 .await
-                .unwrap(),
+                .unwrap()
+                .0,
             rules.1.proxy
         );
         assert!(dial(&rules, &dns, target.clone(), None).await.is_err());
@@ -538,7 +539,8 @@ mod tests {
         assert_eq!(
             upstream(&rules, &dns, &mut rewritten, false, None)
                 .await
-                .unwrap(),
+                .unwrap()
+                .0,
             None
         );
         assert_eq!(rewritten, address("other.example", 9000).unwrap());
@@ -550,14 +552,16 @@ mod tests {
         assert_eq!(
             upstream(&rules, &dns, &mut target.clone(), false, None)
                 .await
-                .unwrap(),
+                .unwrap()
+                .0,
             rules.1.proxy
         );
         rules.1.ignored.all = true;
         assert_eq!(
             upstream(&rules, &dns, &mut target.clone(), false, None)
                 .await
-                .unwrap(),
+                .unwrap()
+                .0,
             None
         );
         rules.0 = "http://[::1]:8080/";
@@ -570,7 +574,8 @@ mod tests {
                 None
             )
             .await
-            .unwrap(),
+            .unwrap()
+            .0,
             None
         );
         for host in ["a@b", "a/b", "a\r\nb", "a:443"] {

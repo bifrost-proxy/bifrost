@@ -116,7 +116,10 @@ impl Matcher for Set {
     }
 }
 
-async fn download(client: &reqwest::Client, url: &str) -> Option<Entries> {
+mod snapshot;
+use snapshot::Snapshot;
+
+async fn download(client: &reqwest::Client, url: &str) -> Option<(Entries, Vec<u8>)> {
     let mut response = client.get(url).send().await.ok()?;
     if response.status() != reqwest::StatusCode::OK
         || response.content_length().is_some_and(|n| n > LIMIT as u64)
@@ -130,10 +133,28 @@ async fn download(client: &reqwest::Client, url: &str) -> Option<Entries> {
         }
         data.extend_from_slice(&chunk);
     }
-    Entries::parse(std::str::from_utf8(&data).ok()?)
+    let entries = Entries::parse(std::str::from_utf8(&data).ok()?)?;
+    Some((entries, data))
 }
 
-async fn refresh(name: String, url: String, every: u64, set: Set, publication: Arc<RwLock<()>>) {
+// Don't leave a brand-new instance blocked for the full refresh interval
+// after a transient startup outage. Respect shorter loopback intervals.
+fn refresh_delay(every: u64, missing: bool, failures: u32) -> Duration {
+    Duration::from_secs(if missing {
+        every.min((5u64 << failures.min(4)).min(60))
+    } else {
+        every
+    })
+}
+
+async fn refresh(
+    name: String,
+    url: String,
+    every: u64,
+    set: Set,
+    publication: Arc<RwLock<()>>,
+    cache: Option<Arc<Snapshot>>,
+) {
     let Ok(client) = reqwest::Client::builder()
         .no_proxy()
         .timeout(Duration::from_secs(10))
@@ -143,8 +164,20 @@ async fn refresh(name: String, url: String, every: u64, set: Set, publication: A
         return;
     };
     let mut version = 0u64;
+    let mut failures = 0u32;
+    let mut saved: Option<Vec<u8>> = None;
     loop {
-        if let Some(entries) = download(&client, &url).await {
+        if let Some((entries, data)) = download(&client, &url).await {
+            if let Some(cache) = cache.clone() {
+                let fingerprint = ring::digest::digest(&ring::digest::SHA256, &data);
+                if saved.as_deref() != Some(fingerprint.as_ref()) {
+                    match tokio::task::spawn_blocking(move || cache.save(&data)).await {
+                        Ok(Ok(())) => saved = Some(fingerprint.as_ref().to_vec()),
+                        _ => tracing::warn!(%name, "route set snapshot write failed"),
+                    }
+                }
+            }
+            failures = 0;
             version += 1;
             let domains = entries.names.len();
             let networks = entries.nets.len();
@@ -155,7 +188,11 @@ async fn refresh(name: String, url: String, every: u64, set: Set, publication: A
             }
             tracing::info!(%name,version,domains,networks,suffixes,"route set published");
         } else {
-            tracing::warn!(%name,version,"route set refresh failed; retaining last valid version");
+            let delay = refresh_delay(every, set.0.read().is_none(), failures);
+            failures = failures.saturating_add(1);
+            tracing::warn!(%name, version, retry_secs=delay.as_secs(), "route set refresh failed; retaining last valid version");
+            tokio::time::sleep(delay).await;
+            continue;
         }
         tokio::time::sleep(Duration::from_secs(every)).await;
     }
@@ -202,6 +239,7 @@ impl Book {
         mut rules: Vec<Rule>,
         values: HashMap<String, String>,
         previous: Option<&Self>,
+        data_dir: Option<&std::path::Path>,
     ) -> Self {
         let mut features = NetworkFeatures::default();
         let mut auto = true;
@@ -245,10 +283,16 @@ impl Book {
         let publication = Arc::new(RwLock::new(()));
         for (name, spec) in configs {
             let (url, every) = spec.rsplit_once('|').unwrap_or((&spec, "3600"));
+            let cache = data_dir.map(|dir| Arc::new(Snapshot::new(dir, &name, url)));
             let snapshot = previous
                 .and_then(|p| p.sources.get(&name))
                 .filter(|(src, _)| src == url)
-                .and_then(|(_, s)| s.0.read().clone());
+                .and_then(|(_, s)| s.0.read().clone())
+                .or_else(|| {
+                    let restored = cache.as_ref()?.load()?;
+                    tracing::info!(%name, "route set restored from disk");
+                    Some(Arc::new(restored))
+                });
             let set = Set(Arc::new(RwLock::new(snapshot)));
             if subscribe {
                 if let Ok(rt) = tokio::runtime::Handle::try_current() {
@@ -258,6 +302,7 @@ impl Book {
                         every.parse().unwrap_or(3600),
                         set.clone(),
                         publication.clone(),
+                        cache,
                     )));
                 }
             }
@@ -268,6 +313,9 @@ impl Book {
             let bounded = nodes.len() <= 32;
             let choice = selection::Pool::new(name.clone(), nodes, auto);
             if auto && bounded {
+                if let Some(previous) = previous.and_then(|p| p.groups.get(&name)) {
+                    choice.inherit(previous);
+                }
                 if let Ok(rt) = tokio::runtime::Handle::try_current() {
                     jobs.push(rt.spawn(choice.clone().run()));
                 }
@@ -326,6 +374,59 @@ mod tests {
     use bifrost_core::rule::parse_rules;
 
     #[test]
+    fn only_cold_subscription_failures_retry_early() {
+        assert_eq!(refresh_delay(3600, false, 0).as_secs(), 3600);
+        assert_eq!(refresh_delay(2, true, 0).as_secs(), 2);
+        for (i, seconds) in [5, 10, 20, 40, 60, 60].into_iter().enumerate() {
+            assert_eq!(refresh_delay(3600, true, i as u32).as_secs(), seconds);
+        }
+    }
+
+    #[tokio::test]
+    async fn persistent_listener_publishes_and_reopens_a_verified_list_offline() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let temp = tempfile::tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let text =
+            format!("world subscribe://http://{addr}/set|2\nset://world proxy://exit.test:88");
+        let open = |rules: &str| {
+            DynamicRulesResolver::with_data_dir(
+                vec![],
+                parse_rules(rules).unwrap(),
+                HashMap::new(),
+                Some(temp.path().into()),
+            )
+        };
+        let live = open(&text);
+        let (mut stream, _) = listener.accept().await.unwrap();
+        drop(listener);
+        let mut buf = [0; 1024];
+        assert!(stream.read(&mut buf).await.unwrap() > 0);
+        stream
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 8\r\nConnection: close\r\n\r\none.test")
+            .await
+            .unwrap();
+        let query = |resolver: &DynamicRulesResolver| resolver.resolve("http://one.test/", "GET");
+        tokio::time::timeout(Duration::from_secs(4), async {
+            while query(&live).route_unavailable {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        drop(live);
+        let offline = open(&format!("disable://subscription\n{text}"));
+        assert_eq!(query(&offline).proxy.as_deref(), Some("exit.test:88"));
+        assert!(
+            !offline
+                .resolve("http://other.test/", "GET")
+                .route_unavailable
+        );
+        assert!(query(&open(&text.replace("/set|", "/other|"))).route_unavailable);
+    }
+
+    #[test]
     fn restricted_data_never_becomes_an_operation() {
         let set = Entries::parse(
             "# v1\nExample.ORG\n*.abc.example\n.root.test\n10.1.0.1/16\n2001:db8::/32\n127.0.0.1",
@@ -379,7 +480,12 @@ mod tests {
                  geo subscribe://http://127.0.0.1:8111/list|60\n\
                  west node://http://127.0.0.1:8123"
             );
-            let book = Book::new(parse_rules(&declarations).unwrap(), HashMap::new(), None);
+            let book = Book::new(
+                parse_rules(&declarations).unwrap(),
+                HashMap::new(),
+                None,
+                None,
+            );
             assert!(book.rules().is_empty());
             assert_eq!(book.features.process_info, Some(enabled));
             assert_eq!(book.features.sniff, Some(!enabled));
@@ -514,6 +620,12 @@ mod tests {
             query("fixed.zone.test").proxy.as_deref(),
             Some("fixed.test:91")
         );
+        resolver.update_stored_rules(
+            parse_rules(&format!("{text}\ndisable://processInfo")).unwrap(),
+            HashMap::new(),
+        );
+        // No yield to the freshly started worker: the old choice must already be live.
+        assert_eq!(query("zone.test").proxy.as_deref(), Some(endpoint.as_str()));
         resolver.update_stored_rules(
             parse_rules(&format!("{text}\ndisable://subscription,autoSelect")).unwrap(),
             HashMap::new(),

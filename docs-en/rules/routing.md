@@ -19,7 +19,7 @@ enable://sniff,subscription,autoSelect
 | --- | --- | --- |
 | `processInfo` | Attribute clients to processes. The rule overrides `BIFROST_PROCESS_ATTRIBUTION`. | Skip display-only lookups while keeping the lookups required for application TLS policies. |
 | `sniff` | For IP destinations on Trojan and Shadowsocks listeners, inspect TCP 80 and 443 and UDP 443. Enable to include other ports. | Ignore HTTP Host and TLS or QUIC SNI hints. Explicit IP routes retain priority. |
-| `subscription` | Download and periodically update declared sets. | Stop fetching. A reload retains the in-memory snapshot for the same name and source. |
+| `subscription` | Download and periodically update declared sets. | Stop fetching. Keep a valid snapshot for the same name and source. |
 | `autoSelect` | Choose a reachable upstream by TCP connect time. | Use the first declared node without probing. |
 
 ### Control process identification with a standalone directive
@@ -80,9 +80,18 @@ set://ai select://sg
 ```
 
 - Use UTF-8 plain text with one exact host, `*.example.net` for subdomains, `.example.net` for both apex and subdomains, IP address or IPv4/IPv6 CIDR per line. Blank lines and comments starting with `#` are ignored. CIDRs match literal destinations without resolving names. Sets take priority over `*`. Specific domains and domain wildcards take priority over sets. You can also use `set://overseas dns://192.0.2.53`.
-- Subscriptions use direct HTTPS with redirects disabled. The default refresh interval is 3600 seconds, adjustable from 60 to 86400. Only loopback IPs allow HTTP and intervals as short as 2 seconds. Each update accepts up to 4 MiB and 100,000 entries. An invalid line or empty list rejects the entire update and preserves the last good version. Logs include the set name, version and entry counts. Until all referenced sets have a valid snapshot, the instance refuses routed requests to avoid accidental direct connections. Snapshots are in memory. Ensure direct access to the source on cold start.
+- Subscriptions use direct HTTPS with redirects disabled. The default refresh interval is 3600 seconds, adjustable from 60 to 86400. Only loopback IPs allow HTTP and intervals as short as 2 seconds. Each update accepts up to 4 MiB and 100,000 entries. An invalid line or empty list rejects the entire update and preserves the last good version. Logs include the set name, version and entry counts. Until all referenced sets have a valid snapshot, the instance refuses routed requests to avoid accidental direct connections. The main listener saves the last valid list under `route-sets/` in its data directory. On restart it checks the name and full source URL, verifies the digest and parses the list again. A renamed set, a different URL or a damaged file cannot reuse that snapshot. Disabling downloads still allows snapshot reads. First use requires direct access to the source. Without a snapshot, retries start at five seconds and double up to 60 seconds or the configured interval, whichever is shorter. A valid list restores the configured interval. Temporary listeners keep snapshots in memory only.
 - Names use 1 to 64 ASCII letters, digits, underscores or hyphens. Automatic selection supports up to 32 nodes per group. Concurrent TCP probes have a 2 second timeout and a normal interval of 5 seconds between rounds. The current node stays selected if within 10 ms of the fastest. Logs include the group, node index and connect time. Probes do not validate credentials, target services or UDP. If all candidates fail, matching requests fail until a node recovers. Existing streams stay on their current node. HTTP and HTTPS proxies support TCP only and reject UDP.
-- In automatic mode, a failed TCP connection or TLS handshake to the proxy starts a five-second cooldown for that node and prompts a new probe round. The failed request returns an error without replay. New connections can use another node from the last successful probe round. Origin errors, rejected CONNECT requests and local resource exhaustion do not trigger this switch.
+- In automatic mode, a failed TCP connection or TLS handshake to the proxy, including a Trojan UDP association, starts a five-second cooldown for that node and prompts a new probe round. The failed request returns an error without replay. New connections can use another node from the last successful probe round. Origin errors, rejected CONNECT requests and local resource exhaustion do not trigger this switch.
+
+If the group name, ordered list of distinct nodes and automatic mode are unchanged, a reload retains the selected exit, probe results and cooldowns. A changed group selects again. Probes cannot guarantee application availability. Snapshots have no automatic expiry. Check refresh logs after extended outages. Removing a subscription leaves its cache file on disk.
+
+**Protocol and exit precedence**
+
+- CONNECT merges the HTTPS and tunnel rules before checking the final exit. An explicit `tunnel://` exit takes precedence. An unavailable winning group fails the request.
+- WebSocket uses the WS or WSS exit first and falls back to HTTP or HTTPS rules when no exit was specified. An unavailable proxy blocks the connection. Existing connections retain their original exit.
+- SOCKS5 UDP applies an active `host://` rewrite first. If the selected proxy only supports HTTP CONNECT, the datagram is rejected.
+- Shadowsocks and Trojan rewrites use explicit ports first. HTTP and WS default to 80, HTTPS and WSS to 443. A plain `host://` keeps the original port.
 
 When hot reload is active, the rules API waits for the main listener to publish its new snapshot before acknowledging a save. HTTP 503 means the file was saved but publication could not be confirmed within five seconds. Check the active rules before retrying. Initial automatic probes and additional listeners may take longer.
 

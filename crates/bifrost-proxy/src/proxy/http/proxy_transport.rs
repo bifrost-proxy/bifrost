@@ -293,7 +293,13 @@ async fn origin_tls(
         .map_err(|e| BifrostError::Tls(format!("Origin TLS handshake failed: {e}")))
 }
 
-pub(crate) async fn associate(rule: &str, host: &str, port: u16, flow: UdpFlow) -> Result<()> {
+pub(crate) async fn associate(
+    rule: &str,
+    host: &str,
+    port: u16,
+    flow: UdpFlow,
+    feedback: Option<&dyn UpstreamFeedback>,
+) -> Result<()> {
     let url = super::handler::build_proxy_rule_url(rule)?;
     match transport(&url, |key| std::env::var(key).ok())? {
         Transport::Shadowsocks { method, password } => {
@@ -309,7 +315,7 @@ pub(crate) async fn associate(rule: &str, host: &str, port: u16, flow: UdpFlow) 
             .await?)
         }
         Transport::Trojan { pin, password } => {
-            let stream = tls(&url, Some(pin), None).await?;
+            let stream = tls(&url, Some(pin), feedback).await?;
             Ok(trojan::associate(stream, &password, host, port, flow).await?)
         }
     }

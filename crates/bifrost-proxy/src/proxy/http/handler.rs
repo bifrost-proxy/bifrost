@@ -66,7 +66,6 @@ use crate::utils::tee::{
     TeeBodyCaptureOptions,
 };
 use crate::utils::throttle::wrap_throttled_body;
-use crate::utils::upstream_stability::connect_tcp;
 use crate::utils::url::{
     apply_url_rules, extract_target_path_from_host_rule, find_host_rule_source_path,
     host_rule_uses_exact_target_path, rewrite_path_with_prefix,
@@ -1678,7 +1677,16 @@ pub async fn handle_http_request(
     dns_resolver: Option<Arc<DnsResolver>>,
 ) -> Result<Response<BoxBody>> {
     if is_websocket_upgrade(&req) {
-        return handle_http_websocket(req, rules, ctx, admin_state, push_manager, unsafe_ssl).await;
+        return handle_http_websocket(
+            req,
+            rules,
+            ctx,
+            admin_state,
+            push_manager,
+            unsafe_ssl,
+            dns_resolver.as_deref(),
+        )
+        .await;
     }
 
     match handle_rule_share_query(&mut req, ctx, admin_state.as_ref(), push_manager.as_ref())
@@ -5001,6 +5009,79 @@ fn get_default_port(host_protocol: &Option<Protocol>, is_https: bool) -> u16 {
     }
 }
 
+pub(super) async fn connect_websocket_target(
+    resolved_rules: &ResolvedRules,
+    target_host: &str,
+    target_port: u16,
+    dns_resolver: Option<&DnsResolver>,
+) -> Result<proxy_transport::ProxyStream> {
+    resolved_rules.check_route()?;
+    if let Some(proxy) = resolved_rules
+        .proxy
+        .as_deref()
+        .filter(|_| should_use_upstream_proxy(resolved_rules))
+    {
+        connect_via_upstream_http_proxy_tunnel(
+            proxy,
+            target_host,
+            target_port,
+            resolved_rules.upstream_feedback.as_deref(),
+        )
+        .await
+    } else {
+        Ok(tokio_util::either::Either::Left(
+            crate::dns::connect_direct(
+                target_host,
+                target_port,
+                dns_resolver,
+                &resolved_rules.dns_servers,
+            )
+            .await?,
+        ))
+    }
+}
+
+pub(super) fn websocket_route(
+    rules: &dyn RulesResolver,
+    ws_url: &str,
+    http_url: &str,
+    headers: &HashMap<String, String>,
+    cookies: &HashMap<String, String>,
+) -> ResolvedRules {
+    let mut route = rules.resolve_with_context(ws_url, "GET", headers, cookies);
+    if !route.route_unavailable
+        && !route.ignored.all
+        && route.host.is_none()
+        && route.proxy.is_none()
+    {
+        let fallback = rules.resolve_with_context(http_url, "GET", headers, cookies);
+        if route.rules.is_empty() && route.dns_servers.is_empty() && !route.ignored.host {
+            return fallback;
+        }
+        // Keep the complete HTTP destination, including the matched rule
+        // used to rewrite paths. A WS passthrough still suppresses host rewrites.
+        if !route.ignored.host && !fallback.ignored.host {
+            route.host = fallback.host;
+            route.host_protocol = fallback.host_protocol;
+        }
+        route.proxy = fallback.proxy;
+        route.upstream_feedback = fallback.upstream_feedback;
+        route.route_unavailable = fallback.route_unavailable;
+        if route.dns_servers.is_empty() {
+            route.dns_servers = fallback.dns_servers;
+        }
+        let host_protocol = route.host_protocol;
+        route.rules.extend(fallback.rules.into_iter().filter(|r| {
+            host_protocol == Some(r.protocol)
+                || matches!(
+                    r.protocol,
+                    Protocol::Proxy | Protocol::Select | Protocol::Dns
+                )
+        }));
+    }
+    route
+}
+
 async fn handle_http_websocket(
     mut req: Request<Incoming>,
     rules: Arc<dyn RulesResolver>,
@@ -5008,6 +5089,7 @@ async fn handle_http_websocket(
     admin_state: Option<Arc<AdminState>>,
     push_manager: Option<SharedPushManager>,
     unsafe_ssl: bool,
+    dns_resolver: Option<&DnsResolver>,
 ) -> Result<Response<BoxBody>> {
     use super::websocket::websocket_bidirectional_generic_with_capture;
     use crate::server::empty_body;
@@ -5117,13 +5199,13 @@ async fn handle_http_websocket(
         .collect();
     let incoming_cookies: HashMap<String, String> = collect_all_cookies_from_headers(req.headers());
 
-    let mut resolved_rules =
-        rules.resolve_with_context(&ws_url, "GET", &incoming_headers, &incoming_cookies);
-    resolved_rules.check_route()?;
-    if resolved_rules.rules.is_empty() && resolved_rules.host.is_none() {
-        resolved_rules =
-            rules.resolve_with_context(&http_url, "GET", &incoming_headers, &incoming_cookies);
-    }
+    let mut resolved_rules = websocket_route(
+        rules.as_ref(),
+        &ws_url,
+        &http_url,
+        &incoming_headers,
+        &incoming_cookies,
+    );
     let mut candidate_urls = vec![http_url, host_header.clone(), host.clone()];
     candidate_urls.retain(|candidate| candidate != &ws_url);
     resolved_rules = merge_websocket_header_rule_candidates(
@@ -5145,11 +5227,14 @@ async fn handle_http_websocket(
     apply_websocket_request_header_rules(req.headers_mut(), &resolved_rules);
     let req_headers: Vec<(String, String)> = headers_to_pairs(req.headers());
 
-    let (target_host, target_port, target_path) = if let Some(ref host_rule) = resolved_rules.host {
-        let host_without_path = host_rule.split('/').next().unwrap_or(host_rule);
-        let parts: Vec<&str> = host_without_path.split(':').collect();
-        let h = parts[0].to_string();
-        let p = parts.get(1).and_then(|p| p.parse().ok()).unwrap_or(port);
+    let (target_host, target_port, target_path) = if let Some(host_rule) = resolved_rules
+        .host
+        .as_ref()
+        .filter(|_| !resolved_rules.ignored.host)
+    {
+        let (h, port_override, _) = super::parse_host_rule(host_rule)
+            .ok_or_else(|| BifrostError::Config("Invalid WebSocket host rewrite".into()))?;
+        let p = port_override.unwrap_or_else(|| resolved_rules.rewrite_port(port));
         let path = if let Some(target_path) = extract_target_path_from_host_rule(host_rule) {
             let host_protocol = resolved_rules.host_protocol.unwrap_or(Protocol::Host);
             if host_rule_uses_exact_target_path(&resolved_rules.rules, host_protocol, host_rule) {
@@ -5194,17 +5279,11 @@ async fn handle_http_websocket(
     );
 
     let connect_start = Instant::now();
-    let target_stream = connect_tcp(format!("{}:{}", target_host, target_port))
-        .await
-        .map_err(|e| {
-            BifrostError::Network(format!(
-                "Failed to connect to {}:{}: {}",
-                target_host, target_port, e
-            ))
-        })?;
+    let target_stream =
+        connect_websocket_target(&resolved_rules, &target_host, target_port, dns_resolver).await?;
     let tcp_connect_ms = connect_start.elapsed().as_millis() as u64;
 
-    if let Err(e) = target_stream.set_nodelay(true) {
+    if let Err(e) = proxy_transport::socket(&target_stream).set_nodelay(true) {
         debug!("Failed to set TCP_NODELAY on WebSocket connection: {}", e);
     }
 
@@ -6507,6 +6586,112 @@ mod coverage_boost {
         let bytes = body.collect().await.expect("collect body").to_bytes();
         // 直接状态响应默认没有 body 文本
         assert!(bytes.is_empty());
+    }
+
+    #[tokio::test]
+    async fn websocket_fallback_preserves_explicit_rules_and_checks_the_final_exit() {
+        struct Routes(ResolvedRules, ResolvedRules);
+        impl RulesResolver for Routes {
+            fn resolve_with_context(
+                &self,
+                url: &str,
+                _: &str,
+                _: &HashMap<String, String>,
+                _: &HashMap<String, String>,
+            ) -> ResolvedRules {
+                if url.starts_with("wss://") {
+                    self.0.clone()
+                } else {
+                    self.1.clone()
+                }
+            }
+        }
+        let mut routes = Routes(
+            ResolvedRules::default(),
+            ResolvedRules {
+                route_unavailable: true,
+                ..Default::default()
+            },
+        );
+        let resolve = |routes: &Routes| {
+            websocket_route(
+                routes,
+                "wss://chat.test/ws",
+                "https://chat.test/ws",
+                &HashMap::new(),
+                &HashMap::new(),
+            )
+        };
+        let trap = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = trap.local_addr().unwrap();
+        let denied = resolve(&routes);
+        assert!(denied.route_unavailable);
+        assert!(
+            connect_websocket_target(&denied, "127.0.0.1", addr.port(), None)
+                .await
+                .is_err()
+        );
+        routes.0.dns_servers.push("127.0.0.1:53".into());
+        assert!(resolve(&routes).route_unavailable);
+        routes.0.dns_servers.clear();
+        routes.0.rules.push(crate::server::RuleValue {
+            protocol: Protocol::ReqHeaders,
+            pattern: "wss://chat.test".into(),
+            value: "X-Test: 1".into(),
+            options: Default::default(),
+            rule_name: None,
+            raw: None,
+            line: None,
+            auto_tls_intercept: false,
+        });
+        assert!(resolve(&routes).route_unavailable);
+        routes.1.route_unavailable = false;
+        routes.1.proxy = Some(addr.to_string());
+        let mut select = routes.0.rules[0].clone();
+        select.protocol = Protocol::Select;
+        routes.1.rules.push(select);
+        let chosen = resolve(&routes);
+        assert_eq!(chosen.rules.len(), 2);
+        assert_eq!(chosen.proxy, routes.1.proxy);
+        let server = async {
+            let (mut socket, _) = trap.accept().await.unwrap();
+            let mut data = [0; 1024];
+            let n = socket.read(&mut data).await.unwrap();
+            assert!(data[..n].starts_with(b"CONNECT origin.test:443 "));
+            socket.write_all(b"HTTP/1.1 200 OK\r\n\r\n").await.unwrap();
+        };
+        let client = connect_websocket_target(&chosen, "origin.test", 443, None);
+        let (_, opened) = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            tokio::join!(server, client)
+        })
+        .await
+        .unwrap();
+        opened.unwrap();
+        routes.0.proxy = Some("explicit".into());
+        assert_eq!(resolve(&routes).proxy, routes.0.proxy);
+        routes.0.proxy = None;
+        routes.0.ignored.all = true;
+        assert!(resolve(&routes).proxy.is_none());
+        routes.0.ignored.all = false;
+        routes.1.host = Some("replacement.test/path".into());
+        routes.1.host_protocol = Some(Protocol::Https);
+        let mut rewrite = routes.1.rules[0].clone();
+        rewrite.protocol = Protocol::Https;
+        routes.1.rules.push(rewrite);
+        let rewritten = resolve(&routes);
+        assert_eq!(rewritten.host, routes.1.host);
+        assert_eq!(rewritten.host_protocol, Some(Protocol::Https));
+        assert_eq!(rewritten.rules.last().unwrap().protocol, Protocol::Https);
+        assert!(!should_use_upstream_proxy(&rewritten));
+        routes.0.ignored.host = true;
+        let ignored = resolve(&routes);
+        assert!(ignored.host.is_none());
+        assert!(should_use_upstream_proxy(&ignored));
+        routes.0.ignored.host = false;
+        routes.1.ignored.host = true;
+        assert!(resolve(&routes).host.is_none());
+        routes.0.host = Some("explicit.test".into());
+        assert_eq!(resolve(&routes).host, routes.0.host);
     }
 
     #[test]

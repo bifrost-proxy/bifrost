@@ -600,6 +600,15 @@ pub enum HeaderReplaceTarget {
 }
 
 impl ResolvedRules {
+    /// An explicit scheme supplies a default port. Bare host rewrites only replace the name.
+    pub(crate) fn rewrite_port(&self, original: u16) -> u16 {
+        match self.host_protocol {
+            Some(Protocol::Http | Protocol::Ws) => 80,
+            Some(Protocol::Https | Protocol::Wss | Protocol::Tunnel) => 443,
+            _ => original,
+        }
+    }
+
     pub(crate) fn check_route(&self) -> Result<()> {
         if self.route_unavailable {
             tracing::warn!(

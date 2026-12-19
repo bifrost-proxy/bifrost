@@ -63,7 +63,7 @@ def verify_curl_eof():
         print("PASS curl completes a close-delimited HTTP response through SOCKS5")
 
 
-def run(*, startup):
+def run(*, startup, udp=False):
     fixture = ROOT / "e2e-tests/rules/forwarding/automatic_proxy_recovery.txt"
     with tempfile.TemporaryDirectory(prefix=".bifrost-e2e-recovery-") as tmp, ExitStack() as stack:
         directory = Path(tmp)
@@ -117,7 +117,19 @@ def run(*, startup):
         other = next(tag for tag in nodes if tag != first)
         nodes[first].broken = True
         start = time.monotonic()
-        assert selected("socks") is None, "failed request was replayed"
+        if udp:
+            with connect(proxy, HOST, dest, "udp") as sender:
+                sender.settimeout(0.5)
+                try:
+                    sender.recv(1024)
+                except TimeoutError:
+                    pass
+                else:
+                    raise AssertionError("failed datagram unexpectedly delivered")
+                assert nodes[first].failures == 1
+            print("PASS selected UDP tunnel reported TLS failure")
+        else:
+            assert selected("socks") is None, "failed request was replayed"
         assert selected("socks") == other, "next connection did not use the working exit"
         assert time.monotonic() - start < 2, "waited for a full periodic probe"
         assert nodes[first].failures == 1
@@ -135,4 +147,5 @@ def run(*, startup):
 if __name__ == "__main__":
     run(startup=True)
     run(startup=False)
+    run(startup=True, udp=True)
     verify_curl_eof()

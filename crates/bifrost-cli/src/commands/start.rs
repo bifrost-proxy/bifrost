@@ -2143,10 +2143,11 @@ pub fn run_foreground(
             for (k, v) in inline_values {
                 merged_values.entry(k).or_insert(v);
             }
-            let resolver: SharedDynamicRulesResolver = Arc::new(DynamicRulesResolver::new(
+            let resolver: SharedDynamicRulesResolver = Arc::new(DynamicRulesResolver::with_data_dir(
                 cli_rules,
                 stored_rules,
                 merged_values,
+                Some(shared_config_manager.data_dir().to_path_buf()),
             ).with_attribution(shared_config_manager.attribution.clone()));
             log_startup_phase("rules_resolver.init", phase_started_at);
 
@@ -3357,10 +3358,11 @@ pub fn run_daemon(
                     for (k, v) in inline_values {
                         merged_values.entry(k).or_insert(v);
                     }
-                    let resolver: SharedDynamicRulesResolver = Arc::new(DynamicRulesResolver::new(
+                    let resolver: SharedDynamicRulesResolver = Arc::new(DynamicRulesResolver::with_data_dir(
                         cli_rules,
                         stored_rules,
                         merged_values,
+                        Some(shared_config_manager.data_dir().to_path_buf()),
                     ).with_attribution(shared_config_manager.attribution.clone()));
 
                     log_resolver_rules(&resolver);

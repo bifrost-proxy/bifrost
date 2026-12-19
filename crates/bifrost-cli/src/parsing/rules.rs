@@ -260,6 +260,7 @@ mod network;
 
 pub struct DynamicRulesResolver {
     inner: RwLock<network::Book>,
+    data_dir: Option<PathBuf>,
     attribution: Option<Arc<bifrost_storage::AttributionSettings>>,
     cli_rules: Vec<Rule>,
 }
@@ -270,11 +271,21 @@ impl DynamicRulesResolver {
         stored_rules: Vec<Rule>,
         values: HashMap<String, String>,
     ) -> Self {
+        Self::with_data_dir(cli_rules, stored_rules, values, None)
+    }
+
+    pub fn with_data_dir(
+        cli_rules: Vec<Rule>,
+        stored_rules: Vec<Rule>,
+        values: HashMap<String, String>,
+        data_dir: Option<PathBuf>,
+    ) -> Self {
         let mut all_rules = cli_rules.clone();
         all_rules.extend(stored_rules);
 
-        let inner = network::Book::new(all_rules, values, None);
+        let inner = network::Book::new(all_rules, values, None, data_dir.as_deref());
         Self {
+            data_dir,
             inner: RwLock::new(inner),
             attribution: None,
             cli_rules,
@@ -292,7 +303,12 @@ impl DynamicRulesResolver {
         let mut all_rules = self.cli_rules.clone();
         all_rules.extend(stored_rules);
 
-        let new_resolver = network::Book::new(all_rules, values, Some(&self.inner.read()));
+        let new_resolver = network::Book::new(
+            all_rules,
+            values,
+            Some(&self.inner.read()),
+            self.data_dir.as_deref(),
+        );
         let mut inner = self.inner.write();
         *inner = new_resolver;
         if let Some(settings) = &self.attribution {

@@ -89,7 +89,7 @@ def running(directory, command, port, **variables):
 def bifrost(directory, binary, port, *args, log_level="info", **env):
     command = [
         binary, "--log-level", log_level, "--log-output", "console,file", "start", "--port", str(port), "--host", HOST, "--access-mode", "local_only",
-        "--no-system-proxy", "--no-intercept", "--skip-cert-check", "--no-tray", *args,
+        "--no-system-proxy", "--no-intercept", "--skip-cert-check", *args,
     ]
     return running(
         directory, command, port, BIFROST_DATA_DIR=str(directory / "data"),
