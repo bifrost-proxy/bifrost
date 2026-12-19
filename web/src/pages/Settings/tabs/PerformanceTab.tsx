@@ -17,6 +17,7 @@ import type {
 import { useI18n, type TFunction } from "../../../i18n";
 
 import ProcessAttributionSetting from "./ProcessAttributionSetting";
+import "./PerformanceTab.css";
 
 const { Text } = Typography;
 type SliderMarks = NonNullable<ComponentProps<typeof Slider>["marks"]>;
@@ -136,7 +137,7 @@ export default function PerformanceTab({
   );
 
   return (
-    <Row gutter={[16, 16]} data-testid="settings-performance-tab">
+    <Row className="performance-settings" gutter={[16, 16]} data-testid="settings-performance-tab">
       <Col xs={24}>
         <Card
           title={

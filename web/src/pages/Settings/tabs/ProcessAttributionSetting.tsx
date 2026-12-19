@@ -1,4 +1,5 @@
-import { Flex, Switch, Typography } from "antd";
+import { Flex, Switch, Typography, theme } from "antd";
+import { useId } from "react";
 import type { TrafficConfig } from "../../../api/config";
 import { useI18n } from "../../../i18n";
 
@@ -10,6 +11,9 @@ export default function ProcessAttributionSetting({
   onChange: (value: boolean) => void;
 }) {
   const { t } = useI18n();
+  const { token } = theme.useToken();
+  const hintId = useId();
+  const effectiveId = useId();
   const source = traffic?.process_attribution_source;
   if (!source || !traffic.process_attribution) return null;
   const labels = {
@@ -30,16 +34,21 @@ export default function ProcessAttributionSetting({
         <Typography.Text strong>{title}</Typography.Text>
         <Switch
           aria-label={title}
+          aria-describedby={`${effectiveId} ${hintId}`}
           data-testid="settings-process-attribution"
           checked={traffic.process_attribution === "full"}
           onChange={onChange}
           disabled={source === "unsupported"}
         />
       </Flex>
-      <Typography.Text type="secondary">
+      <Typography.Text id={hintId} style={{ color: token.colorTextSecondary }}>
         {t("settings.perf.processHint")}
       </Typography.Text>
-      <Typography.Text data-testid="settings-process-effective">
+      <Typography.Text
+        id={effectiveId}
+        role="status"
+        data-testid="settings-process-effective"
+      >
         {t("settings.perf.processEffective")} · {current} · {labels[source]}
       </Typography.Text>
     </Flex>

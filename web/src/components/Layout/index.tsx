@@ -504,25 +504,31 @@ export default function AppLayout() {
             {menuItems.filter((item) => !item.hidden).map((item) => {
               const active = isActive(item.key);
               return (
-                <div
+                <button
+                  type="button"
+                  aria-current={active ? "page" : undefined}
+                  aria-label={item.label}
                   key={item.key}
                   data-testid="app-sidebar-nav-item"
                   data-nav-label={item.navId}
                   data-nav-key={item.key}
                   style={{
+                    backgroundColor: "transparent",
+                    border: 0,
+                    outlineOffset: -3,
                     ...styles.menuItem,
                     ...(active ? styles.menuItemActive : {}),
                   }}
                   onClick={() => handleClick(item.key)}
                 >
-                  {active && <div style={styles.activeBorder as CSSProperties} />}
-                  <div data-testid="app-sidebar-nav-icon" style={styles.menuItemIcon}>
+                  {active && <span style={styles.activeBorder as CSSProperties} />}
+                  <span data-testid="app-sidebar-nav-icon" style={styles.menuItemIcon}>
                     {renderMenuIcon(item)}
-                  </div>
-                  <div data-testid="app-sidebar-nav-label" style={styles.menuItemLabel}>
+                  </span>
+                  <span data-testid="app-sidebar-nav-label" style={styles.menuItemLabel}>
                     {item.label}
-                  </div>
-                </div>
+                  </span>
+                </button>
               );
             })}
           </div>

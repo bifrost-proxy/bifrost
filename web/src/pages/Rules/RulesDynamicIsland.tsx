@@ -221,6 +221,7 @@ export default function RulesDynamicIsland({ onNavigateRule, defaultTop = 14 }: 
   return (
     <div
       ref={containerRef}
+      className={position === null ? "rules-island-default" : undefined}
       style={{
         position: "fixed",
         ...positionStyle,

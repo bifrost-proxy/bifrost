@@ -1,4 +1,4 @@
-import { useEffect, useState, useCallback, useMemo, useRef, type CSSProperties } from "react";
+import { Activity, useEffect, useState, useCallback, useMemo, useRef, type CSSProperties } from "react";
 import { useSearchParams } from "react-router-dom";
 import { useShallow } from "zustand/react/shallow";
 import {
@@ -1543,7 +1543,19 @@ HTTPS Proxy: 127.0.0.1:${overview?.server.port || 9900}`;
         style={{ flex: 1, minHeight: 0 }}
         activeKey={activeTab}
         onChange={handleTabChange}
-        items={tabItems}
+        // Keep both forms' drafts, but pause hidden grid breakpoint listeners.
+        items={tabItems.map((item) =>
+          item.key === "proxy" || item.key === "performance"
+            ? {
+                ...item,
+                children: (
+                  <Activity mode={activeTab === item.key ? "visible" : "hidden"}>
+                    {item.children}
+                  </Activity>
+                ),
+              }
+            : item,
+        )}
       />
     </div>
   );
