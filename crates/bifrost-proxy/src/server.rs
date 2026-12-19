@@ -477,8 +477,16 @@ pub struct DevtoolsRule {
     pub raw_value: String,
 }
 
+/// Feedback for one proxy selection. Never report origin errors here.
+pub trait UpstreamFeedback: Send + Sync + std::fmt::Debug {
+    fn failed(&self);
+}
+
+pub type SelectionFeedback = Option<Arc<dyn UpstreamFeedback>>;
+
 #[derive(Debug, Clone, Default)]
 pub struct ResolvedRules {
+    pub upstream_feedback: SelectionFeedback,
     pub route_unavailable: bool,
     pub host: Option<String>,
     pub host_protocol: Option<Protocol>,

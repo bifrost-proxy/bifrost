@@ -161,7 +161,7 @@ async fn refresh(name: String, url: String, every: u64, set: Set, publication: A
     }
 }
 
-type Choice = Arc<RwLock<Option<String>>>;
+mod selection;
 async fn probe(endpoint: &str) -> Option<Duration> {
     let url = Url::parse(endpoint).ok()?;
     let host = url.host_str()?.trim_matches(['[', ']']);
@@ -174,45 +174,13 @@ async fn probe(endpoint: &str) -> Option<Duration> {
     Some(start.elapsed())
 }
 
-async fn choose(name: String, nodes: Vec<String>, choice: Choice) {
-    loop {
-        let mut probes = tokio::task::JoinSet::new();
-        for (i, endpoint) in nodes.iter().cloned().enumerate() {
-            probes.spawn(async move { Some((probe(&endpoint).await?, i)) });
-        }
-        let mut available = Vec::new();
-        while let Some(result) = probes.join_next().await {
-            if let Ok(Some(sample)) = result {
-                available.push(sample);
-            }
-        }
-        available.sort_unstable();
-        let mut best = available.first().copied();
-        if let Some((latency, _)) = best {
-            // Retain the current choice for small timing variations.
-            let current = choice.read();
-            if let Some(sample) = available.iter().find(|(d, i)| {
-                current.as_ref() == Some(&nodes[*i]) && *d <= latency + Duration::from_millis(10)
-            }) {
-                best = Some(*sample);
-            }
-        }
-        let next = best.map(|(_, i)| nodes[i].clone());
-        if *choice.read() != next {
-            tracing::info!(%name,node=?best.map(|(_,i)|i),rtt_ms=?best.map(|(d,_)|d.as_millis()),"upstream selection changed");
-            *choice.write() = next;
-        }
-        tokio::time::sleep(Duration::from_secs(5)).await;
-    }
-}
-
 pub(super) struct Book {
     core: CoreRulesResolver,
     pub features: NetworkFeatures,
     sources: HashMap<String, (String, Set)>,
     required: Vec<Set>,
     publication: Arc<RwLock<()>>,
-    groups: HashMap<String, Choice>,
+    groups: HashMap<String, Arc<selection::Pool>>,
     jobs: Vec<JoinHandle<()>>,
 }
 impl std::ops::Deref for Book {
@@ -297,12 +265,11 @@ impl Book {
         }
         let mut groups = HashMap::new();
         for (name, nodes) in nodes {
-            let choice = Choice::default();
-            if !auto {
-                *choice.write() = nodes.first().cloned();
-            } else if nodes.len() <= 32 {
+            let bounded = nodes.len() <= 32;
+            let choice = selection::Pool::new(name.clone(), nodes, auto);
+            if auto && bounded {
                 if let Ok(rt) = tokio::runtime::Handle::try_current() {
-                    jobs.push(rt.spawn(choose(name.clone(), nodes, choice.clone())));
+                    jobs.push(rt.spawn(choice.clone().run()));
                 }
             }
             groups.insert(name, choice);
@@ -343,12 +310,11 @@ impl Book {
             .as_deref()
             .and_then(|v| v.strip_prefix("select://"))
         {
-            let proxy = self
-                .groups
-                .get(group)
-                .and_then(|choice| choice.read().clone());
-            result.route_unavailable |= proxy.is_none();
+            let choice = self.groups.get(group).and_then(|pool| pool.read());
+            result.route_unavailable |= choice.is_none();
+            let (proxy, feedback) = choice.unzip();
             result.proxy = proxy;
+            result.upstream_feedback = feedback.flatten();
         }
         result
     }

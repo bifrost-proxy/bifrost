@@ -1052,6 +1052,7 @@ impl SocksHandler {
         let endpoint = format_connection_endpoint(&host_str, port);
         let url = format!("socks5://{endpoint}");
         let mut upstream_proxy_rule = None;
+        let mut feedback = None;
         let mut dns_servers = Vec::new();
         let (target_host, target_port) = if let Some(ref rules) = self.rules {
             let resolved = rules.resolve(&url, "CONNECT");
@@ -1085,8 +1086,10 @@ impl SocksHandler {
             } else {
                 if should_use_socks_upstream_proxy(&alternate) {
                     upstream_proxy_rule = alternate.proxy;
+                    feedback = alternate.upstream_feedback;
                 } else if should_use_socks_upstream_proxy(&resolved) {
                     upstream_proxy_rule = resolved.proxy;
+                    feedback = resolved.upstream_feedback;
                 }
                 dns_servers = if resolved.dns_servers.is_empty() {
                     alternate.dns_servers
@@ -1101,9 +1104,14 @@ impl SocksHandler {
 
         let connect_result: std::result::Result<ProxyStream, (SocksReply, BifrostError)> =
             if let Some(ref proxy_rule) = upstream_proxy_rule {
-                connect_via_upstream_http_proxy_tunnel(proxy_rule, &target_host, target_port)
-                    .await
-                    .map_err(|e| (SocksReply::GeneralFailure, e))
+                connect_via_upstream_http_proxy_tunnel(
+                    proxy_rule,
+                    &target_host,
+                    target_port,
+                    feedback.as_deref(),
+                )
+                .await
+                .map_err(|e| (SocksReply::GeneralFailure, e))
             } else {
                 let target_addr = format!("{}:{}", target_host, target_port);
                 crate::dns::connect_direct(
@@ -2061,6 +2069,7 @@ impl SocksHandler {
                 client_write.flush().await?;
                 grow_relay_buffer(&mut buf, n);
             }
+            client_write.shutdown().await?;
             Ok::<_, std::io::Error>(())
         };
 
@@ -2122,8 +2131,9 @@ impl SocksHandler {
 // Keep idle tunnels small. A full read indicates we can amortize writes
 // and accounting over a larger batch without delaying short messages.
 fn grow_relay_buffer(buf: &mut Vec<u8>, read: usize) {
-    if read == buf.len() && read < 32 * 1024 {
-        buf.resize(32 * 1024, 0);
+    if read == buf.len() && read < 64 * 1024 {
+        // Only a sustained stream that also fills the second tier gets 64 KiB.
+        buf.resize(if read < 32 * 1024 { 32 } else { 64 } * 1024, 0);
     }
 }
 
@@ -2362,8 +2372,12 @@ mod tests {
         grow_relay_buffer(&mut buf, 8192);
         assert_eq!(buf.len(), 32 * 1024);
         assert!(buf[..8192].iter().all(|&b| b == 7));
-        grow_relay_buffer(&mut buf, 32 * 1024);
+        grow_relay_buffer(&mut buf, 32 * 1024 - 1);
         assert_eq!(buf.len(), 32 * 1024);
+        grow_relay_buffer(&mut buf, 32 * 1024);
+        assert_eq!(buf.len(), 64 * 1024);
+        grow_relay_buffer(&mut buf, 64 * 1024);
+        assert_eq!(buf.len(), 64 * 1024);
     }
 
     #[test]
@@ -3358,6 +3372,79 @@ mod coverage_boost_v2 {
     }
 
     #[tokio::test]
+    async fn socks_forwards_failure_to_the_selected_route_only() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        #[derive(Debug, Default)]
+        struct Count(AtomicUsize);
+        impl crate::UpstreamFeedback for Count {
+            fn failed(&self) {
+                self.0.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+
+        struct Routes(ResolvedRules, ResolvedRules);
+        impl RulesResolver for Routes {
+            fn resolve_with_context(
+                &self,
+                url: &str,
+                _: &str,
+                _: &HashMap<String, String>,
+                _: &HashMap<String, String>,
+            ) -> ResolvedRules {
+                if url.starts_with("socks5:") {
+                    self.0.clone()
+                } else {
+                    self.1.clone()
+                }
+            }
+        }
+
+        for alternate in [false, true] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let upstream = format!("https://{}", listener.local_addr().unwrap());
+            let primary = Arc::new(Count::default());
+            let fallback = Arc::new(Count::default());
+            let route = |feedback: Arc<Count>| ResolvedRules {
+                proxy: Some(upstream.clone()),
+                upstream_feedback: Some(feedback),
+                ..Default::default()
+            };
+            let (mut handler, mut client) =
+                make_handler_with_opts(false, None, None, 30, None).await;
+            handler.rules = Some(Arc::new(Routes(
+                route(primary.clone()),
+                if alternate {
+                    route(fallback.clone())
+                } else {
+                    ResolvedRules::default()
+                },
+            )));
+            let failure = async {
+                let (mut peer, _) = listener.accept().await.unwrap();
+                assert_eq!(peer.read_u8().await.unwrap(), 0x16);
+                drop(peer);
+                assert_eq!(client.read_u8().await.unwrap(), SOCKS5_VERSION);
+                assert_eq!(
+                    client.read_u8().await.unwrap(),
+                    SocksReply::GeneralFailure as u8
+                );
+            };
+            tokio::time::timeout(Duration::from_secs(4), async {
+                let (result, ()) = tokio::join!(
+                    handler.connect_and_relay(SocksAddress::IPv4(Ipv4Addr::LOCALHOST), 443),
+                    failure
+                );
+                assert!(result.is_err());
+            })
+            .await
+            .unwrap();
+            assert_eq!(primary.0.load(Ordering::Relaxed), usize::from(!alternate));
+            assert_eq!(fallback.0.load(Ordering::Relaxed), usize::from(alternate));
+        }
+    }
+
+    #[tokio::test]
     async fn intercepted_socks_requests_match_original_url_and_recheck_route_per_request() {
         use http_body_util::{BodyExt, Empty};
         use hyper::body::Bytes;
@@ -3761,6 +3848,41 @@ mod coverage_boost_v2 {
         })
         .await
         .expect("bidirectional HTTP relay stalled");
+    }
+
+    #[tokio::test]
+    async fn http_relay_propagates_close_delimited_response_before_client_fin() {
+        let (mut handler, mut client) = make_handler_with_opts(false, None, None, 30, None).await;
+        let (stream, mut origin, _) = make_connected_pair().await;
+        let request = b"GET / HTTP/1.1\r\nHost: relay.test\r\n\r\n";
+        let response = b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\npayload";
+        client.write_all(request).await.unwrap();
+        let relay = handler.relay_with_http_intercept(
+            tokio_util::either::Either::Left(stream),
+            "relay.test",
+            80,
+        );
+        let exchange = async {
+            let mut bytes = vec![0; request.len()];
+            origin.read_exact(&mut bytes).await.unwrap();
+            assert_eq!(bytes, request);
+            origin.write_all(response).await.unwrap();
+            origin.shutdown().await.unwrap();
+            let mut data = Vec::new();
+            client.read_to_end(&mut data).await.unwrap();
+            assert_eq!(data, response);
+            // An EOF in one direction must leave the reverse direction usable.
+            client.write_u8(42).await.unwrap();
+            client.shutdown().await.unwrap();
+            assert_eq!(origin.read_u8().await.unwrap(), 42);
+            assert_eq!(origin.read(&mut [0]).await.unwrap(), 0);
+        };
+        tokio::time::timeout(Duration::from_secs(3), async {
+            let (result, ()) = tokio::join!(relay, exchange);
+            result.unwrap();
+        })
+        .await
+        .expect("client must receive EOF before closing its write half");
     }
 
     #[tokio::test]

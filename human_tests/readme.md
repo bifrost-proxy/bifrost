@@ -185,6 +185,7 @@
 
 | 文件 | 功能模块 | 测试用例数 | 说明 |
 |------|---------|-----------|------|
+| [selected-upstream-recovery.md](selected-upstream-recovery.md) | 自动出口与连接生命周期 | 4 | TLS 故障、规则生效、HTTP 结束与按需进程 |
 | [proxy-http-https.md](./proxy-http-https.md) | HTTP/HTTPS 代理 | 29 | HTTP 转发、HTTPS CONNECT、TLS 拦截、各类规则协议、模式匹配、host 路径前缀回归、host 精确路径不补尾斜杠回归、旧版 `^https://` path wildcard 兼容回归、正则精确资源映射及正则 origin-only 保留 path/query 回归 |
 | [proxy-performance-stress-test.md](./proxy-performance-stress-test.md) | 代理性能压力测试方案 | 15 | 压测方案覆盖代理转发、流量录制、转发策略和 macOS 应用识别四类性能目标，验证测试方法、采集器职责、评估阈值、分析路径、持续提升闭环、功能不变门禁、启动保护、既有代理隔离、binary fast path monitor 残留回归、10 万条流量存储读写、列表、批量详情、URL 搜索、response body 搜索压测、response body 搜索 ASCII fast path 与 BodyStore 文件读取优化，以及现有 loadtest 脚本语法和后续 `scripts/perf/` 报告结构 |
 | [https-upstream-proxy.md](./https-upstream-proxy.md) | HTTPS 上游和管理入口 | 7 | 上游认证、证书指纹、WebUI 根证书下载、CLI 导出及重启验证 |

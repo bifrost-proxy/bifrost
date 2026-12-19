@@ -4029,8 +4029,13 @@ fn spawn_rules_watcher_task(
     admin_state: Arc<AdminState>,
     temporary_port_manager: Option<Arc<crate::commands::port::CliTemporaryPortManager>>,
 ) -> tokio::task::JoinHandle<()> {
+    let receiver = config_manager.map(|config| {
+        let receiver = config.subscribe();
+        admin_state.register_rule_publisher();
+        receiver
+    });
     tokio::spawn(async move {
-        let Some(config_manager) = config_manager else {
+        let Some(mut receiver) = receiver else {
             tracing::warn!(
                 target: "bifrost_cli::rules",
                 "ConfigManager not available, rules hot-reload disabled"
@@ -4038,7 +4043,6 @@ fn spawn_rules_watcher_task(
             return;
         };
 
-        let mut receiver = config_manager.subscribe();
         tracing::info!(
             target: "bifrost_cli::rules",
             "rules hot-reload watcher started"
@@ -4057,6 +4061,7 @@ fn spawn_rules_watcher_task(
                             "config change event received, reloading rules"
                         );
 
+                        let published = admin_state.begin_rule_publication();
                         let (new_stored_rules, inline_values) = {
                             let valid_dirs = resolve_valid_group_dirs(&admin_state);
                             load_stored_rules(&rules_storage, Some(&valid_dirs))
@@ -4070,6 +4075,7 @@ fn spawn_rules_watcher_task(
                         }
 
                         resolver.update_stored_rules(new_stored_rules, new_values);
+                        published();
                         admin_state.refresh_badge_rules_cache();
                         if let Some(manager) = &temporary_port_manager {
                             manager.reload_all().await;

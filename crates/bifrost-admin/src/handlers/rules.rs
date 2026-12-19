@@ -1358,8 +1358,9 @@ async fn create_rule(
                     );
                 }
             }
-            notify_rules_changed(&state);
-            invalidate_overview_cache(&push_manager);
+            if let Err(response) = publish_saved_rules(&state, &push_manager).await {
+                return response;
+            }
             syntax_saved_response(&request.name, "created", syntax)
         }
         Err(e) => error_response(
@@ -1479,8 +1480,9 @@ async fn update_rule(
 
     match state.rules_storage.save(&rule) {
         Ok(_) => {
-            notify_rules_changed(&state);
-            invalidate_overview_cache(&push_manager);
+            if let Err(response) = publish_saved_rules(&state, &push_manager).await {
+                return response;
+            }
             syntax_saved_response(name, "updated", syntax)
         }
         Err(e) => error_response(
@@ -1516,8 +1518,9 @@ async fn reorder_rules(
 
     match state.rules_storage.reorder(&request.order) {
         Ok(_) => {
-            notify_rules_changed(&state);
-            invalidate_overview_cache(&push_manager);
+            if let Err(response) = publish_saved_rules(&state, &push_manager).await {
+                return response;
+            }
             success_response("Rules reordered successfully")
         }
         Err(e) => error_response(
@@ -1571,8 +1574,9 @@ async fn delete_rule(
             if let Some(sync_manager) = state.sync_manager.clone() {
                 sync_manager.trigger_sync();
             }
-            notify_rules_changed(&state);
-            invalidate_overview_cache(&push_manager);
+            if let Err(response) = publish_saved_rules(&state, &push_manager).await {
+                return response;
+            }
             success_response(&format!("Rule '{}' deleted successfully", name))
         }
         Err(e) => error_response(
@@ -1598,8 +1602,9 @@ async fn enable_rule(
 
     match state.rules_storage.set_enabled(name, enabled) {
         Ok(_) => {
-            notify_rules_changed(&state);
-            invalidate_overview_cache(&push_manager);
+            if let Err(response) = publish_saved_rules(&state, &push_manager).await {
+                return response;
+            }
             let action = if enabled { "enabled" } else { "disabled" };
             success_response(&format!("Rule '{}' {} successfully", name, action))
         }
@@ -1662,8 +1667,9 @@ async fn rename_rule(
 
     match state.rules_storage.rename(name, &request.new_name) {
         Ok(_) => {
-            notify_rules_changed(&state);
-            invalidate_overview_cache(&push_manager);
+            if let Err(response) = publish_saved_rules(&state, &push_manager).await {
+                return response;
+            }
             success_response(&format!(
                 "Rule '{}' renamed to '{}' successfully",
                 name, request.new_name
@@ -1678,6 +1684,27 @@ async fn rename_rule(
             error_response(status, &format!("Failed to rename rule: {}", e))
         }
     }
+}
+
+async fn publish_saved_rules(
+    state: &SharedAdminState,
+    push_manager: &Option<SharedPushManager>,
+) -> Result<(), Response<BoxBody>> {
+    let published = state.await_rule_publication();
+    notify_rules_changed(state);
+    invalidate_overview_cache(push_manager);
+    if let Some(published) = published {
+        if !matches!(
+            tokio::time::timeout(std::time::Duration::from_secs(5), published).await,
+            Ok(Ok(()))
+        ) {
+            return Err(error_response(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Rules saved but proxy activation has not been confirmed",
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn invalidate_overview_cache(push_manager: &Option<SharedPushManager>) {
@@ -1723,6 +1750,66 @@ fn notify_rules_changed(state: &SharedAdminState) {
 mod tests {
     use super::*;
     use hyper::header::HeaderValue;
+
+    #[tokio::test]
+    async fn save_requires_confirmation_when_a_watcher_is_registered() {
+        let state = std::sync::Arc::new(crate::state::AdminState::new(0));
+        assert!(publish_saved_rules(&state, &None).await.is_ok());
+        state.register_rule_publisher();
+        for confirmed in [false, true] {
+            let (result, ()) = tokio::join!(
+                biased;
+                publish_saved_rules(&state, &None),
+                async {
+                    let publish = state.begin_rule_publication();
+                    if confirmed {
+                        publish();
+                    }
+                }
+            );
+            if confirmed {
+                assert!(result.is_ok());
+            } else {
+                assert_eq!(
+                    result.unwrap_err().status(),
+                    StatusCode::SERVICE_UNAVAILABLE
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn rule_mutations_report_unconfirmed_activation_after_persisting() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = RulesStorage::with_dir(dir.path().join("rules")).unwrap();
+        storage
+            .save(&RuleFile::new("sample", "example.test statusCode://201"))
+            .unwrap();
+        let state =
+            std::sync::Arc::new(crate::state::AdminState::new(0).with_rules_storage(storage));
+        state.register_rule_publisher();
+        let (disabled, ()) = tokio::join!(
+            biased;
+            enable_rule(state.clone(), "sample", false, None),
+            async { drop(state.begin_rule_publication()); }
+        );
+        assert_eq!(disabled.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert!(!state.rules_storage.load("sample").unwrap().enabled);
+        let (enabled, ()) = tokio::join!(
+            biased;
+            enable_rule(state.clone(), "sample", true, None),
+            async { state.begin_rule_publication()(); }
+        );
+        assert_eq!(enabled.status(), StatusCode::OK);
+        assert!(state.rules_storage.load("sample").unwrap().enabled);
+        let (deleted, ()) = tokio::join!(
+            biased;
+            delete_rule(state.clone(), "sample", None),
+            async { drop(state.begin_rule_publication()); }
+        );
+        assert_eq!(deleted.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert!(state.rules_storage.load("sample").is_err());
+    }
 
     #[test]
     fn test_detect_variable_conflicts_same_name_different_values() {
