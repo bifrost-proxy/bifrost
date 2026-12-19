@@ -209,7 +209,7 @@ fn backoff_delay(failures: u32) -> Duration {
         .min(BACKOFF_MAX)
 }
 
-fn is_resource_pressure_error(kind: Option<io::ErrorKind>, error_message: &str) -> bool {
+pub(crate) fn is_resource_pressure_error(kind: Option<io::ErrorKind>, error_message: &str) -> bool {
     let error_message = error_message.to_ascii_lowercase();
     matches!(
         kind,

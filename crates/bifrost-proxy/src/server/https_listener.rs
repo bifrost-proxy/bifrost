@@ -533,7 +533,7 @@ mod tests {
         };
         let unconfigured = tokio::spawn(async move { listeners.serve(&unconfigured_proxy).await });
         let endpoint = format!("https://127.0.0.1:{first_port}?ca-sha256={hash}");
-        let denied = tunnel(&endpoint, "localhost", 443).await.unwrap_err();
+        let denied = tunnel(&endpoint, "localhost", 443, None).await.unwrap_err();
         assert!(denied.to_string().contains("407"), "{denied}");
         // Verify the actual WebUI listener with just the public CA exported by the API.
         let public = state.proxy_certificates.read()[0].clone();
@@ -578,13 +578,13 @@ mod tests {
         let server = tokio::spawn(async move { https.serve(&proxy).await });
         let origin = TcpListener::bind(addr).await.unwrap();
         let target = origin.local_addr().unwrap().port();
-        let err = tunnel(&format!("https://{endpoint}"), "127.0.0.1", target)
+        let err = tunnel(&format!("https://{endpoint}"), "127.0.0.1", target, None)
             .await
             .unwrap_err();
         assert!(err.to_string().contains("407"), "{err}");
         let bad_pin = rule.replace(&hash, &"0".repeat(64));
-        assert!(tunnel(&bad_pin, "127.0.0.1", target).await.is_err());
-        let mut first = tunnel(&rule, "127.0.0.1", target).await.unwrap();
+        assert!(tunnel(&bad_pin, "127.0.0.1", target, None).await.is_err());
+        let mut first = tunnel(&rule, "127.0.0.1", target, None).await.unwrap();
         let (mut peer, _) = origin.accept().await.unwrap();
         let previous = identity
             .current
@@ -600,12 +600,12 @@ mod tests {
         assert_ne!(previous.cert[0], current.cert[0]);
         assert_ne!(previous.key.public_key(), current.key.public_key());
         assert_eq!(previous.cert[1], current.cert[1]);
-        let _next = tunnel(&rule, "127.0.0.1", target).await.unwrap();
+        let _next = tunnel(&rule, "127.0.0.1", target, None).await.unwrap();
         first.write_u8(42).await.unwrap();
         first.flush().await.unwrap();
         assert_eq!(peer.read_u8().await.unwrap(), 42);
         drop(origin);
-        assert!(tunnel(&rule, "127.0.0.1", target).await.is_err());
+        assert!(tunnel(&rule, "127.0.0.1", target, None).await.is_err());
         server.abort();
         std::fs::remove_dir_all(dir).unwrap();
     }

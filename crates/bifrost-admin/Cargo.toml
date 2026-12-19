@@ -41,7 +41,6 @@ cron.workspace = true
 parking_lot = "0.12"
 rust-embed = { version = "8", features = ["interpolate-folder-path"] }
 mime_guess = "2"
-sysinfo = "0.31"
 urlencoding = "2"
 url = "2"
 qrcode = "0.14"
@@ -83,6 +82,15 @@ async-trait.workspace = true
 prost = "0.13"
 portable-pty = "0.9"
 fs2 = "0.4"
+
+# On macOS even a one-PID refresh otherwise wakes the global Rayon pool.
+[target.'cfg(target_os = "macos")'.dependencies.sysinfo]
+version = "0.31"
+default-features = false
+features = ["system", "disk"]
+
+[target.'cfg(not(target_os = "macos"))'.dependencies]
+sysinfo = "0.31"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 icns = "0.3"

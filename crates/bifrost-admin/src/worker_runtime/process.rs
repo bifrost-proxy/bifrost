@@ -55,7 +55,7 @@ const WORKER_ENV_ALLOWLIST: &[&str] = &[
 ];
 
 static WORKER_PROCESS_SYSTEM: Lazy<parking_lot::Mutex<System>> =
-    Lazy::new(|| parking_lot::Mutex::new(System::new_all()));
+    Lazy::new(|| parking_lot::Mutex::new(System::new()));
 
 #[derive(Debug, Clone)]
 pub struct WorkerSpawnSpec {

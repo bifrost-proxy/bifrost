@@ -121,7 +121,7 @@ pub fn spawn_scheduler_heartbeat_task(
 
 fn run_health_lane(listener: TcpListener, shared: Arc<RuntimeHealthShared>, data_dir: PathBuf) {
     let pid = Pid::from_u32(std::process::id());
-    let mut system = System::new_all();
+    let mut system = System::new();
     let mut controller = ResourcePressureController::default();
     let mut snapshot = RuntimeHealthSnapshot {
         pid: std::process::id(),

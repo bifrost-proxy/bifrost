@@ -158,6 +158,7 @@ Traffic list/search defaults to newest request time first (`timestamp DESC, sequ
 - CLI command reference: [`docs-en/cli.md`](docs-en/cli.md)
 - Desktop installation and build: [`docs-en/desktop.md`](docs-en/desktop.md)
 - Rule syntax: [`docs-en/rule.md`](docs-en/rule.md)
+- [Upstream routing and recovery](docs-en/rules/routing.md) explains automatic failover and how to check whether saved rules are active.
 - Operation reference: [`docs-en/operation.md`](docs-en/operation.md)
 - Matching patterns: [`docs-en/pattern.md`](docs-en/pattern.md)
 - Rules protocol reference: [`docs-en/rules/README.md`](docs-en/rules/README.md)

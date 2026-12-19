@@ -700,6 +700,7 @@ fn merge_connect_resolved_rules(
         && (base.proxy.is_none() || explicit(Protocol::Proxy) || explicit(Protocol::Select))
     {
         base.proxy = tunnel_specific.proxy;
+        base.upstream_feedback = tunnel_specific.upstream_feedback;
     }
     if !tunnel_specific.dns_servers.is_empty()
         && (base.dns_servers.is_empty() || explicit(Protocol::Dns))
@@ -1147,7 +1148,13 @@ pub(crate) async fn handle_connect_with_process_state(
     };
 
     let target_stream = if let Some(ref proxy_rule) = upstream_proxy_rule {
-        connect_via_upstream_http_proxy_tunnel(proxy_rule, &target_host, target_port).await?
+        connect_via_upstream_http_proxy_tunnel(
+            proxy_rule,
+            &target_host,
+            target_port,
+            resolved_rules.upstream_feedback.as_deref(),
+        )
+        .await?
     } else {
         tokio_util::either::Either::Left(
             crate::dns::connect_direct(

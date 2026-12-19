@@ -202,6 +202,7 @@ internal-api.example.test https://10.37.102.138:8080 upstreamUnsafeSsl://true
 - CLI 详细命令：[`docs/cli.md`](docs/cli.md)
 - 桌面版安装与构建：[`docs/desktop.md`](docs/desktop.md)
 - 规则语法：[`docs/rule.md`](docs/rule.md)
+- [上游路由与恢复](docs/rules/routing.md)介绍自动切换，以及保存规则后如何判断主监听器是否已应用。
 - 操作符说明：[`docs/operation.md`](docs/operation.md)
 - 匹配模式：[`docs/pattern.md`](docs/pattern.md)
 - 规则协议手册：[`docs/rules/README.md`](docs/rules/README.md)

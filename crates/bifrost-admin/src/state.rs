@@ -1,3 +1,4 @@
+mod rule_publication;
 mod runtime;
 mod system_proxy;
 #[cfg(test)]
@@ -177,6 +178,7 @@ pub struct AdminState {
     pub metrics_collector: SharedMetricsCollector,
     process_resolver_diagnostics: ParkingRwLock<Option<Arc<ProcessResolverDiagnostics>>>,
     pub rules_storage: RulesStorage,
+    rule_waiters: rule_publication::Waiters,
     pub values_storage: Option<SharedValuesStorage>,
     pub auth_db: Option<SharedAuthDb>,
     pub access_control: Option<SharedAccessControl>,
@@ -250,6 +252,7 @@ impl AdminState {
             metrics_collector: Arc::new(MetricsCollector::default()),
             process_resolver_diagnostics: ParkingRwLock::new(None),
             rules_storage,
+            rule_waiters: Default::default(),
             values_storage: None,
             auth_db: None,
             access_control: None,

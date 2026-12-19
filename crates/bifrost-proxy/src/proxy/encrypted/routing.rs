@@ -84,6 +84,7 @@ impl RulesResolver for ListenerRules {
         {
             tracing::debug!(listener=%self.bound, "encrypted proxy hop already applied");
             rules.proxy = None;
+            rules.upstream_feedback = None;
         }
         rules
     }
@@ -129,7 +130,7 @@ fn select_route(
     target: &mut Address,
     udp: bool,
     hint: Option<&str>,
-) -> io::Result<(Option<String>, Vec<String>)> {
+) -> io::Result<(Option<String>, Vec<String>, crate::SelectionFeedback)> {
     let host = target.host();
     if matches!(target, Address::DomainNameAddress(..))
         && (host.is_empty()
@@ -160,16 +161,16 @@ fn select_route(
     }
     resolved.check_route().map_err(io::Error::other)?;
     if resolved.ignored.all {
-        return Ok((None, vec![]));
+        return Ok((None, vec![], None));
     }
     if let Some(value) = resolved.host.filter(|_| !resolved.ignored.host) {
         let (name, override_port, _) =
             crate::proxy::http::parse_host_rule(&value).ok_or(ErrorKind::InvalidInput)?;
         *target = address(name.trim_matches(['[', ']']), override_port.unwrap_or(port))?;
     } else if resolved.proxy.is_some() {
-        return Ok((resolved.proxy, vec![]));
+        return Ok((resolved.proxy, vec![], resolved.upstream_feedback));
     }
-    Ok((None, resolved.dns_servers))
+    Ok((None, resolved.dns_servers, None))
 }
 
 pub(super) async fn upstream(
@@ -179,7 +180,7 @@ pub(super) async fn upstream(
     udp: bool,
     hint: Option<&str>,
 ) -> io::Result<Option<String>> {
-    let (proxy, servers) = select_route(rules, target, udp, hint)?;
+    let (proxy, servers, _) = select_route(rules, target, udp, hint)?;
     if let Address::DomainNameAddress(name, port) = target {
         if !servers.is_empty() {
             let ip = timeout(CONNECT_TIMEOUT, dns.resolve(name, &servers))
@@ -199,13 +200,15 @@ pub(super) async fn dial(
     hint: Option<&str>,
 ) -> io::Result<proxy_transport::ProxyStream> {
     let started = Instant::now();
-    let (rule, servers) = select_route(rules, &mut target, false, hint)?;
+    let (rule, servers, feedback) = select_route(rules, &mut target, false, hint)?;
     let host = target.host();
     let selected = transport(rule.as_deref());
     let result = match rule {
-        Some(rule) => connect_via_upstream_http_proxy_tunnel(&rule, &host, target.port())
-            .await
-            .map_err(io::Error::other),
+        Some(rule) => {
+            connect_via_upstream_http_proxy_tunnel(&rule, &host, target.port(), feedback.as_deref())
+                .await
+                .map_err(io::Error::other)
+        }
         None => crate::dns::connect_direct(&host, target.port(), Some(dns), &servers)
             .await
             .map(tokio_util::either::Either::Left),

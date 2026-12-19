@@ -211,7 +211,8 @@ pub struct MetricsCollector {
 
 impl MetricsCollector {
     pub fn new(max_history: usize) -> Self {
-        let mut system = System::new_all();
+        let mut system = System::new();
+        system.refresh_memory();
         let pid = Pid::from_u32(std::process::id());
         system.refresh_processes(ProcessesToUpdate::Some(&[pid]));
         let memory_total = system.total_memory();
@@ -681,6 +682,17 @@ fn select_storage_disk<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn sampling_keeps_only_the_current_process() {
+        let collector = MetricsCollector::new(8);
+        collector.refresh_cpu_metrics();
+        let system = collector.system.read();
+        assert_eq!(system.processes().len(), 1);
+        assert!(system.process(collector.pid).unwrap().memory() > 0);
+        assert!(system.total_memory() > 0);
+    }
 
     #[test]
     fn test_metrics_collector() {

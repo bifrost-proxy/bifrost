@@ -1,6 +1,7 @@
 use crate::proxy::encrypted::UdpFlow;
 use crate::proxy::encrypted::{ss, trojan};
 use crate::utils::upstream_stability::connect_tcp;
+use crate::UpstreamFeedback;
 use bifrost_core::{BifrostError, Result};
 use bifrost_tls::{ProxyPin, TlsConfig};
 use rustls::pki_types::ServerName;
@@ -132,10 +133,19 @@ fn endpoint(url: &Url) -> Result<(&str, u16)> {
     Ok((host, port))
 }
 
-async fn dial(url: &Url) -> Result<TcpStream> {
+async fn dial(url: &Url, feedback: Option<&dyn UpstreamFeedback>) -> Result<TcpStream> {
     let (host, port) = endpoint(url)?;
     let address = host.trim_matches(['[', ']']);
     let tcp = connect_tcp((address, port)).await.map_err(|e| {
+        if let Some(node) = feedback {
+            // A local resource limit is not evidence against any particular node.
+            if !crate::utils::upstream_stability::is_resource_pressure_error(
+                Some(e.kind()),
+                &e.to_string(),
+            ) {
+                node.failed();
+            }
+        }
         let authority = super::handler::proxy_authority(host, port);
         BifrostError::Network(format!(
             "Failed to connect to upstream proxy {authority}: {e}"
@@ -144,8 +154,12 @@ async fn dial(url: &Url) -> Result<TcpStream> {
     Ok(tcp)
 }
 
-async fn tls(url: &Url, digest: Option<ProxyPin>) -> Result<TlsStream<TcpStream>> {
-    let tcp = dial(url).await?;
+async fn tls(
+    url: &Url,
+    digest: Option<ProxyPin>,
+    feedback: Option<&dyn UpstreamFeedback>,
+) -> Result<TlsStream<TcpStream>> {
+    let tcp = dial(url, feedback).await?;
     let address = endpoint(url)?.0.trim_matches(['[', ']']);
     crate::ensure_crypto_provider();
     let config = match digest {
@@ -154,26 +168,35 @@ async fn tls(url: &Url, digest: Option<ProxyPin>) -> Result<TlsStream<TcpStream>
     };
     let name = ServerName::try_from(address.to_owned())
         .map_err(|_| BifrostError::Tls("Invalid proxy server name".into()))?;
-    let tls = tokio::time::timeout(
+    tokio::time::timeout(
         Duration::from_secs(10),
         TlsConnector::from(config).connect(name, tcp),
     )
     .await
-    .map_err(|_| BifrostError::Tls("Proxy TLS handshake timed out".into()))?
-    .map_err(|e| BifrostError::Tls(format!("Proxy TLS handshake failed: {e}")))?;
-    Ok(tls)
+    .map_err(|_| BifrostError::Tls("Proxy TLS handshake timed out".into()))
+    .and_then(|result| {
+        result.map_err(|e| BifrostError::Tls(format!("Proxy TLS handshake failed: {e}")))
+    })
+    .inspect_err(|_| {
+        if let Some(node) = feedback {
+            node.failed();
+        }
+    })
 }
 
 fn tls_stream(stream: TlsStream<TcpStream>) -> ProxyStream {
     Either::Right(Box::new(Either::Left(stream)))
 }
 
-pub(super) async fn connect(url: &Url) -> Result<(ProxyStream, Option<String>)> {
+pub(super) async fn connect(
+    url: &Url,
+    feedback: Option<&dyn UpstreamFeedback>,
+) -> Result<(ProxyStream, Option<String>)> {
     let (auth, digest) = settings(url, |key| std::env::var(key).ok())?;
     let stream = if url.scheme() == "http" {
-        Either::Left(dial(url).await?)
+        Either::Left(dial(url, feedback).await?)
     } else {
-        tls_stream(tls(url, digest).await?)
+        tls_stream(tls(url, digest, feedback).await?)
     };
     Ok((stream, auth))
 }
@@ -205,14 +228,20 @@ fn transport(url: &Url, lookup: impl Fn(&str) -> Option<String>) -> Result<Trans
     }
 }
 
-pub(super) async fn open_tunnel(url: &Url, host: &str, port: u16) -> Result<ProxyStream> {
+pub(super) async fn open_tunnel(
+    url: &Url,
+    host: &str,
+    port: u16,
+    feedback: Option<&dyn UpstreamFeedback>,
+) -> Result<ProxyStream> {
     match transport(url, |key| std::env::var(key).ok())? {
         Transport::Shadowsocks { method, password } => {
-            let stream = ss::client(dial(url).await?, &method, &password, host, port).await?;
+            let stream =
+                ss::client(dial(url, feedback).await?, &method, &password, host, port).await?;
             Ok(Either::Right(Box::new(Either::Right(stream))))
         }
         Transport::Trojan { pin, password } => {
-            let mut stream = tls(url, Some(pin)).await?;
+            let mut stream = tls(url, Some(pin), feedback).await?;
             trojan::handshake(&mut stream, &password, host, port, false).await?;
             Ok(tls_stream(stream))
         }
@@ -237,9 +266,10 @@ pub(super) async fn open_http_tunnel(
     url: &Url,
     uri: &hyper::Uri,
     upstream_unsafe_ssl: bool,
+    feedback: Option<&dyn UpstreamFeedback>,
 ) -> Result<Either<ProxyStream, Box<TlsStream<ProxyStream>>>> {
     let (host, port, https) = origin_target(uri)?;
-    let stream = open_tunnel(url, host, port).await?;
+    let stream = open_tunnel(url, host, port, feedback).await?;
     if !https {
         return Ok(Either::Left(stream));
     }
@@ -279,7 +309,7 @@ pub(crate) async fn associate(rule: &str, host: &str, port: u16, flow: UdpFlow) 
             .await?)
         }
         Transport::Trojan { pin, password } => {
-            let stream = tls(&url, Some(pin)).await?;
+            let stream = tls(&url, Some(pin), None).await?;
             Ok(trojan::associate(stream, &password, host, port, flow).await?)
         }
     }
@@ -367,13 +397,47 @@ mod tests {
         }
     }
 
+    #[derive(Debug, Default)]
+    struct Failed(std::sync::atomic::AtomicBool);
+    impl UpstreamFeedback for Failed {
+        fn failed(&self) {
+            self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    #[tokio::test]
+    async fn connect_rejection_does_not_mark_a_reachable_proxy_down() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let node = Failed::default();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut bytes = Vec::new();
+            while !bytes.ends_with(b"\r\n\r\n") {
+                bytes.push(socket.read_u8().await.unwrap());
+            }
+            socket
+                .write_all(b"HTTP/1.1 502 Bad Gateway\r\n\r\n")
+                .await
+                .unwrap();
+        });
+        let error = connect_via_upstream_http_proxy_tunnel(&url, "origin.test", 443, Some(&node))
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("502"));
+        assert!(!node.0.into_inner());
+        server.await.unwrap();
+    }
+
     #[tokio::test]
     async fn refused_connection_reports_endpoint_without_credentials() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         drop(listener);
         let url = Url::parse(&format!("https://user:private-password@{addr}")).unwrap();
-        let error = connect(&url).await.unwrap_err().to_string();
+        let node = Failed::default();
+        let error = connect(&url, Some(&node)).await.unwrap_err().to_string();
+        assert!(node.0.into_inner());
         assert!(error.contains(&addr.to_string()), "{error}");
         assert!(!error.contains("private-password"));
     }
@@ -429,9 +493,12 @@ mod tests {
             proxy.clone(),
             format!("{proxy}?pin-sha256={}", "00".repeat(32)),
         ] {
-            let error = connect_via_upstream_http_proxy_tunnel(&url, "example.com", 443)
-                .await
-                .unwrap_err();
+            let node = Failed::default();
+            let error =
+                connect_via_upstream_http_proxy_tunnel(&url, "example.com", 443, Some(&node))
+                    .await
+                    .unwrap_err();
+            assert!(node.0.into_inner());
             assert!(matches!(error, BifrostError::Tls(_)));
             assert!(!error.to_string().contains("user:pass"));
         }
@@ -439,6 +506,7 @@ mod tests {
             &format!("{proxy}?pin-sha256={fingerprint}"),
             "example.com",
             443,
+            None,
         )
         .await
         .unwrap();

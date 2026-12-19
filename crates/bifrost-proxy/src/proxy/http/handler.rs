@@ -491,12 +491,13 @@ pub(crate) async fn connect_via_upstream_http_proxy_tunnel(
     proxy_rule: &str,
     target_host: &str,
     target_port: u16,
+    feedback: Option<&dyn crate::UpstreamFeedback>,
 ) -> Result<proxy_transport::ProxyStream> {
     let proxy_url = build_proxy_rule_url(proxy_rule)?;
     if proxy_transport::is_tunnel(proxy_rule) {
-        return proxy_transport::open_tunnel(&proxy_url, target_host, target_port).await;
+        return proxy_transport::open_tunnel(&proxy_url, target_host, target_port, feedback).await;
     }
-    let (mut stream, auth) = proxy_transport::connect(&proxy_url).await?;
+    let (mut stream, auth) = proxy_transport::connect(&proxy_url, feedback).await?;
     let proxy_host = proxy_url.host_str().unwrap_or_default();
     let proxy_port = proxy_url.port_or_known_default().unwrap_or(80);
     let request = build_upstream_proxy_connect_request(auth, target_host, target_port);
@@ -593,6 +594,7 @@ async fn send_request_via_upstream_proxy(
     mut parts: hyper::http::request::Parts,
     outgoing_body: BoxBody,
     upstream_unsafe_ssl: bool,
+    feedback: Option<&dyn crate::UpstreamFeedback>,
 ) -> Result<Response<BoxBody>> {
     let proxy_url = build_proxy_rule_url(proxy_rule)?;
     let target_authority = target_uri
@@ -622,8 +624,13 @@ async fn send_request_via_upstream_proxy(
     }
 
     let (stream, auth) = if proxy_transport::is_tunnel(proxy_rule) {
-        let stream =
-            proxy_transport::open_http_tunnel(&proxy_url, &parts.uri, upstream_unsafe_ssl).await?;
+        let stream = proxy_transport::open_http_tunnel(
+            &proxy_url,
+            &parts.uri,
+            upstream_unsafe_ssl,
+            feedback,
+        )
+        .await?;
         // The peer delivers bytes directly to the origin, which expects origin-form.
         parts.uri = Uri::builder()
             .path_and_query(parts.uri.path_and_query().map_or("/", |v| v.as_str()))
@@ -632,7 +639,7 @@ async fn send_request_via_upstream_proxy(
         parts.headers.remove(hyper::header::PROXY_AUTHORIZATION);
         (stream, None)
     } else {
-        let (stream, auth) = proxy_transport::connect(&proxy_url).await?;
+        let (stream, auth) = proxy_transport::connect(&proxy_url, feedback).await?;
         (tokio_util::either::Either::Left(stream), auth)
     };
     if let Some(auth_value) = auth {
@@ -3140,6 +3147,7 @@ pub async fn handle_http_request(
                 outgoing_parts,
                 outgoing_body,
                 upstream_unsafe_ssl,
+                resolved_rules.upstream_feedback.as_deref(),
             )
             .await
             {
@@ -3271,6 +3279,7 @@ pub async fn handle_http_request(
                 outgoing_parts,
                 outgoing_body,
                 upstream_unsafe_ssl,
+                resolved_rules.upstream_feedback.as_deref(),
             )
             .await
             {
@@ -6353,9 +6362,10 @@ mod tests {
             .await;
 
         let proxy_rule = mock_server.uri();
-        let mut stream = connect_via_upstream_http_proxy_tunnel(&proxy_rule, "example.com", 443)
-            .await
-            .expect("CONNECT tunnel should succeed");
+        let mut stream =
+            connect_via_upstream_http_proxy_tunnel(&proxy_rule, "example.com", 443, None)
+                .await
+                .expect("CONNECT tunnel should succeed");
 
         tokio::time::timeout(
             Duration::from_millis(50),
@@ -7401,7 +7411,7 @@ mod coverage_boost {
             "https://user:secret@proxy.example?pin-sha256=bad",
             "http://proxy.example?pin-sha256=bad",
         ] {
-            let err = connect_via_upstream_http_proxy_tunnel(rule, "example.com", 443)
+            let err = connect_via_upstream_http_proxy_tunnel(rule, "example.com", 443, None)
                 .await
                 .unwrap_err();
             assert!(err.to_string().contains("pin-sha256"));
@@ -7418,7 +7428,8 @@ mod coverage_boost {
             .await;
 
         let proxy_rule = mock_server.uri();
-        let result = connect_via_upstream_http_proxy_tunnel(&proxy_rule, "example.com", 443).await;
+        let result =
+            connect_via_upstream_http_proxy_tunnel(&proxy_rule, "example.com", 443, None).await;
         assert!(result.is_err());
         let err = result.err().unwrap();
         match err {
@@ -7458,9 +7469,10 @@ mod coverage_boost {
             .unwrap();
         let (parts, body) = req.into_parts();
 
-        let resp = send_request_via_upstream_proxy(&proxy_rule, target_uri, parts, body, false)
-            .await
-            .expect("proxy request should succeed");
+        let resp =
+            send_request_via_upstream_proxy(&proxy_rule, target_uri, parts, body, false, None)
+                .await
+                .expect("proxy request should succeed");
 
         assert_eq!(resp.status(), StatusCode::OK);
         let (_, body) = resp.into_parts();
@@ -7483,7 +7495,7 @@ mod coverage_boost {
         let target_uri: Uri = "/relative-only".parse().unwrap();
 
         let result =
-            send_request_via_upstream_proxy(proxy_rule, target_uri, parts, body, false).await;
+            send_request_via_upstream_proxy(proxy_rule, target_uri, parts, body, false, None).await;
         assert!(result.is_err());
         let err = result.err().unwrap();
         match err {
@@ -10901,6 +10913,7 @@ mod coverage_90_wave {
                 &format!("http://{address}"),
                 "target.test",
                 443,
+                None,
             )
             .await
             .unwrap_err();
@@ -10922,6 +10935,7 @@ mod coverage_90_wave {
             parts,
             crate::server::empty_body(),
             false,
+            None,
         )
         .await
         .unwrap_err();
@@ -10941,6 +10955,7 @@ mod coverage_90_wave {
             parts,
             crate::server::empty_body(),
             false,
+            None,
         )
         .await
         .unwrap_err();
