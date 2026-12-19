@@ -63,6 +63,8 @@ def temporary_port(root, proxy):
 
 def https_records(root, proxy, secure, origin, auth):
     context = ssl.create_default_context(cafile=str(root / "data/https-proxy/ca.crt"))
+    # Cover the same strict certificate checks on Python versions before 3.13.
+    context.verify_flags |= ssl.VERIFY_X509_STRICT
     addr = f"{HOST}:{origin}"
     conn = http.client.HTTPSConnection(HOST, secure, context=context, timeout=4)
     try:
