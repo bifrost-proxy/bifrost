@@ -275,7 +275,7 @@ fn maybe_backfill_tunnel_client_process(
         return;
     }
 
-    if skip_unknown_backfill || crate::utils::process_info::policy_only_attribution() {
+    if skip_unknown_backfill {
         debug!(
             req_id,
             peer_addr = %peer_addr,
@@ -688,6 +688,24 @@ fn merge_connect_resolved_rules(
         base.host_protocol = tunnel_specific.host_protocol;
     }
 
+    // A tunnel:// action is more specific than the fallback HTTPS view.
+    // Do not let its generic wildcard replace an explicit HTTPS-only route.
+    let explicit = |op| {
+        tunnel_specific
+            .rules
+            .iter()
+            .any(|r| r.protocol == op && r.pattern.starts_with("tunnel://"))
+    };
+    if tunnel_specific.proxy.is_some()
+        && (base.proxy.is_none() || explicit(Protocol::Proxy) || explicit(Protocol::Select))
+    {
+        base.proxy = tunnel_specific.proxy;
+    }
+    if !tunnel_specific.dns_servers.is_empty()
+        && (base.dns_servers.is_empty() || explicit(Protocol::Dns))
+    {
+        base.dns_servers = tunnel_specific.dns_servers;
+    }
     if tunnel_specific.tls_intercept.is_some() {
         base.tls_intercept = tunnel_specific.tls_intercept;
     }
@@ -834,6 +852,8 @@ pub(crate) async fn handle_connect_with_process_state(
     let tunnel_url = format!("tunnel://{authority}");
     let mut resolved_rules = rules.resolve(&url, "CONNECT");
     let tunnel_rules = rules.resolve(&tunnel_url, "CONNECT");
+    resolved_rules.check_route()?;
+    tunnel_rules.check_route()?;
     if tunnel_rules.host.is_some()
         || tunnel_rules.tls_intercept.is_some()
         || tunnel_rules.tls_options.is_some()
@@ -1126,54 +1146,23 @@ pub(crate) async fn handle_connect_with_process_state(
         None
     };
 
-    let connect_host = if upstream_proxy_rule.is_some() {
-        target_host.clone()
-    } else if !resolved_rules.dns_servers.is_empty() {
-        if let Some(ref resolver) = dns_resolver {
-            if verbose_logging {
-                info!(
-                    "[{}] [DNS] resolving {} with custom servers: {:?}",
-                    ctx.id_str(),
-                    target_host,
-                    resolved_rules.dns_servers
-                );
-            }
-            match resolver
-                .resolve(&target_host, &resolved_rules.dns_servers)
-                .await
-            {
-                Ok(Some(ip)) => {
-                    if verbose_logging {
-                        info!(
-                            "[{}] [DNS] resolved {} -> {}",
-                            ctx.id_str(),
-                            target_host,
-                            ip
-                        );
-                    }
-                    ip.to_string()
-                }
-                Ok(None) | Err(_) => target_host.clone(),
-            }
-        } else {
-            target_host.clone()
-        }
-    } else {
-        target_host.clone()
-    };
-
     let target_stream = if let Some(ref proxy_rule) = upstream_proxy_rule {
         connect_via_upstream_http_proxy_tunnel(proxy_rule, &target_host, target_port).await?
     } else {
         tokio_util::either::Either::Left(
-            connect_tcp(format!("{}:{}", connect_host, target_port))
-                .await
-                .map_err(|e| {
-                    BifrostError::Network(format!(
-                        "Failed to connect to {}:{}: {}",
-                        connect_host, target_port, e
-                    ))
-                })?,
+            crate::dns::connect_direct(
+                &target_host,
+                target_port,
+                dns_resolver.as_deref(),
+                &resolved_rules.dns_servers,
+            )
+            .await
+            .map_err(|e| {
+                BifrostError::Network(format!(
+                    "Failed to connect to {}:{}: {}",
+                    target_host, target_port, e
+                ))
+            })?,
         )
     };
 
@@ -1261,7 +1250,7 @@ pub(crate) async fn handle_connect_with_process_state(
             client_app.is_some() && client_pid.is_some(),
             peer_addr,
             local_addr,
-            requires_client_app,
+            requires_client_app || rules.network_features().policy_only(),
         );
 
         state.connection_monitor.register_tunnel_connection(&req_id);
@@ -2186,6 +2175,9 @@ async fn handle_intercepted_request_with_protocol(
         &incoming_headers,
         &incoming_cookies,
     );
+    if resolved_rules.check_route().is_err() {
+        return Ok(Response::builder().status(502).body(empty_body()).unwrap());
+    }
     let upstream_unsafe_ssl = unsafe_ssl || resolved_rules.upstream_unsafe_ssl;
 
     let has_rules = !resolved_rules.rules.is_empty()
@@ -5671,6 +5663,9 @@ async fn handle_intercepted_websocket(
         &incoming_headers,
         &incoming_cookies,
     );
+    if resolved_rules.check_route().is_err() {
+        return Ok(Response::builder().status(502).body(empty_body()).unwrap());
+    }
     let candidate_urls = vec![
         format!("https://{}{}", original_host, path),
         original_host.to_string(),
@@ -8676,6 +8671,38 @@ mod coverage_boost {
         assert_eq!(merged.tls_options.as_deref(), Some("opt"));
         assert!(merged.upstream_unsafe_ssl);
         assert_eq!(merged.rules.len(), 2);
+    }
+
+    #[test]
+    fn connect_merges_dns_and_selected_proxy_without_losing_https_priority() {
+        let mut specific = ResolvedRules {
+            proxy: Some("selected".into()),
+            dns_servers: vec!["::1".into()],
+            ..Default::default()
+        };
+        let base = ResolvedRules {
+            proxy: Some("original".into()),
+            dns_servers: vec!["127.0.0.1".into()],
+            ..Default::default()
+        };
+        let first = merge_connect_resolved_rules(base.clone(), specific.clone());
+        assert_eq!(first.proxy, base.proxy);
+        assert_eq!(first.dns_servers, base.dns_servers);
+        for protocol in [Protocol::Select, Protocol::Dns] {
+            specific.rules.push(crate::server::RuleValue {
+                pattern: "tunnel://example.test".into(),
+                protocol,
+                value: String::new(),
+                options: Default::default(),
+                rule_name: None,
+                raw: None,
+                line: None,
+                auto_tls_intercept: false,
+            });
+        }
+        let selected = merge_connect_resolved_rules(base, specific.clone());
+        assert_eq!(selected.proxy, specific.proxy);
+        assert_eq!(selected.dns_servers, specific.dns_servers);
     }
 
     #[test]

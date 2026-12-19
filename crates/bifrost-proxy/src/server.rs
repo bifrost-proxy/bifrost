@@ -479,6 +479,7 @@ pub struct DevtoolsRule {
 
 #[derive(Debug, Clone, Default)]
 pub struct ResolvedRules {
+    pub route_unavailable: bool,
     pub host: Option<String>,
     pub host_protocol: Option<Protocol>,
     pub proxy: Option<String>,
@@ -590,7 +591,39 @@ pub enum HeaderReplaceTarget {
     Response,
 }
 
+impl ResolvedRules {
+    pub(crate) fn check_route(&self) -> Result<()> {
+        if self.route_unavailable {
+            tracing::warn!(
+                stage = "route",
+                "subscription or selected upstream unavailable; refusing direct fallback"
+            );
+            return Err(BifrostError::Network("Route unavailable".into()));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Default, Debug, Clone, Copy)]
+pub struct NetworkFeatures {
+    pub process_info: Option<bool>,
+    pub sniff: Option<bool>,
+}
+
+impl NetworkFeatures {
+    pub(crate) fn policy_only(self) -> bool {
+        self.process_info.map_or_else(
+            crate::utils::process_info::policy_only_attribution,
+            |enabled| !enabled,
+        )
+    }
+}
+
 pub trait RulesResolver: Send + Sync {
+    fn network_features(&self) -> NetworkFeatures {
+        NetworkFeatures::default()
+    }
+
     fn values(&self) -> std::collections::HashMap<String, String> {
         std::collections::HashMap::new()
     }
@@ -880,6 +913,7 @@ impl ProxyServer {
             let udp_addr = SocketAddr::new(addr.ip(), addr.port());
             let make_relay = |address| {
                 UdpRelay::new(address)
+                    .with_dns_resolver(Arc::clone(&self.dns_resolver))
                     .with_rules(Arc::clone(&self.rules))
                     .with_admin_state(self.admin_state.clone())
                     .with_access_control(Arc::clone(&self.access_control))
@@ -1377,7 +1411,7 @@ async fn handle_request(
     };
     let process_resolution_mode = client_process_resolution_mode(
         admin_routing.routes_to_admin,
-        crate::utils::process_info::policy_only_attribution(),
+        rules.network_features().policy_only(),
         &method,
         connect_tls_intercept_config.as_ref(),
     );

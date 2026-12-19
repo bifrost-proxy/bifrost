@@ -256,8 +256,10 @@ pub fn parse_cli_rules(
     Ok((all_rules, merged_values))
 }
 
+mod network;
+
 pub struct DynamicRulesResolver {
-    inner: RwLock<CoreRulesResolver>,
+    inner: RwLock<network::Book>,
     cli_rules: Vec<Rule>,
 }
 
@@ -270,7 +272,7 @@ impl DynamicRulesResolver {
         let mut all_rules = cli_rules.clone();
         all_rules.extend(stored_rules);
 
-        let inner = CoreRulesResolver::new(all_rules).with_values(values);
+        let inner = network::Book::new(all_rules, values, None);
         Self {
             inner: RwLock::new(inner),
             cli_rules,
@@ -282,7 +284,7 @@ impl DynamicRulesResolver {
         let mut all_rules = self.cli_rules.clone();
         all_rules.extend(stored_rules);
 
-        let new_resolver = CoreRulesResolver::new(all_rules).with_values(values);
+        let new_resolver = network::Book::new(all_rules, values, Some(&self.inner.read()));
         let mut inner = self.inner.write();
         *inner = new_resolver;
 
@@ -323,6 +325,9 @@ impl DynamicRulesResolver {
 }
 
 impl ProxyRulesResolverTrait for DynamicRulesResolver {
+    fn network_features(&self) -> bifrost_proxy::NetworkFeatures {
+        self.inner.read().features
+    }
     fn values(&self) -> std::collections::HashMap<String, String> {
         let inner = self.inner.read();
         inner.values().clone()
@@ -336,7 +341,7 @@ impl ProxyRulesResolverTrait for DynamicRulesResolver {
         req_cookies: &std::collections::HashMap<String, String>,
     ) -> ProxyResolvedRules {
         let inner = self.inner.read();
-        resolve_rules_impl(&inner, url, method, req_headers, req_cookies)
+        inner.evaluate(|| resolve_rules_impl(&inner, url, method, req_headers, req_cookies))
     }
 
     fn resolve_with_response_context(
@@ -349,15 +354,17 @@ impl ProxyRulesResolverTrait for DynamicRulesResolver {
         res_headers: &std::collections::HashMap<String, String>,
     ) -> ProxyResolvedRules {
         let inner = self.inner.read();
-        resolve_rules_with_response_impl(
-            &inner,
-            url,
-            method,
-            req_headers,
-            req_cookies,
-            res_status,
-            res_headers,
-        )
+        inner.evaluate(|| {
+            resolve_rules_with_response_impl(
+                &inner,
+                url,
+                method,
+                req_headers,
+                req_cookies,
+                res_status,
+                res_headers,
+            )
+        })
     }
 
     fn has_response_rules_for_host(&self, host: &str) -> bool {
@@ -565,6 +572,10 @@ fn convert_core_result_to_proxy(core_result: &bifrost_core::ResolvedRules) -> Pr
             Protocol::ReqBody => {
                 let content = extract_inline_content(value);
                 result.req_body = Some(bytes::Bytes::from(content.to_string()));
+            }
+            Protocol::Enable | Protocol::Disable | Protocol::Subscribe | Protocol::Node => {}
+            Protocol::Select => {
+                result.proxy = Some(format!("select://{value}"));
             }
             Protocol::Proxy => {
                 result.proxy = Some(value.to_string());

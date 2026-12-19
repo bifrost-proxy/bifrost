@@ -6,7 +6,7 @@ use crate::proxy::http::{
 };
 use crate::proxy::socks::EncryptedFlows;
 use crate::server::RulesResolver;
-use crate::utils::upstream_stability::connect_tcp;
+
 use shadowsocks::relay::socks5::Address;
 use std::{
     io::{self, ErrorKind},
@@ -64,6 +64,9 @@ impl ListenerRules {
 }
 
 impl RulesResolver for ListenerRules {
+    fn network_features(&self) -> crate::server::NetworkFeatures {
+        self.inner.network_features()
+    }
     fn resolve_with_context(
         &self,
         url: &str,
@@ -121,13 +124,12 @@ fn transport(rule: Option<&str>) -> &'static str {
 
 // Match the same scheme and authority as SOCKS, before any local DNS lookup.
 // The client address is untrusted and may also become an HTTP CONNECT authority.
-pub(super) async fn upstream(
+fn select_route(
     rules: &dyn RulesResolver,
-    dns: &DnsResolver,
     target: &mut Address,
     udp: bool,
     hint: Option<&str>,
-) -> io::Result<Option<String>> {
+) -> io::Result<(Option<String>, Vec<String>)> {
     let host = target.host();
     if matches!(target, Address::DomainNameAddress(..))
         && (host.is_empty()
@@ -148,33 +150,46 @@ pub(super) async fn upstream(
     };
     let mut resolved = resolve(&host);
     // A hint can select a route, but cannot override an explicit IP decision.
-    if let Some(name) = hint
-        .filter(|_| resolved.proxy.is_none() && resolved.host.is_none() && !resolved.ignored.all)
-    {
+    if let Some(name) = hint.filter(|_| {
+        !resolved.route_unavailable
+            && resolved.proxy.is_none()
+            && resolved.host.is_none()
+            && !resolved.ignored.all
+    }) {
         resolved = resolve(name);
     }
+    resolved.check_route().map_err(io::Error::other)?;
     if resolved.ignored.all {
-        return Ok(None);
+        return Ok((None, vec![]));
     }
     if let Some(value) = resolved.host.filter(|_| !resolved.ignored.host) {
         let (name, override_port, _) =
             crate::proxy::http::parse_host_rule(&value).ok_or(ErrorKind::InvalidInput)?;
-        *target = address(&name, override_port.unwrap_or(port))?;
+        *target = address(name.trim_matches(['[', ']']), override_port.unwrap_or(port))?;
     } else if resolved.proxy.is_some() {
-        // Keep the original name for the selected exit. Never resolve it here.
-        return Ok(resolved.proxy);
+        return Ok((resolved.proxy, vec![]));
     }
+    Ok((None, resolved.dns_servers))
+}
+
+pub(super) async fn upstream(
+    rules: &dyn RulesResolver,
+    dns: &DnsResolver,
+    target: &mut Address,
+    udp: bool,
+    hint: Option<&str>,
+) -> io::Result<Option<String>> {
+    let (proxy, servers) = select_route(rules, target, udp, hint)?;
     if let Address::DomainNameAddress(name, port) = target {
-        if !resolved.dns_servers.is_empty() {
-            let ip = timeout(CONNECT_TIMEOUT, dns.resolve(name, &resolved.dns_servers))
-                .await?.map_err(io::Error::other)?.ok_or_else(|| {
-                    tracing::warn!(stage="dns", destination=?name, "configured DNS failed; direct system lookup disabled");
-                    io::Error::new(ErrorKind::NotFound, "configured DNS failed")
-                })?;
+        if !servers.is_empty() {
+            let ip = timeout(CONNECT_TIMEOUT, dns.resolve(name, &servers))
+                .await?
+                .map_err(io::Error::other)?
+                .ok_or(ErrorKind::NotFound)?;
             *target = Address::SocketAddress(SocketAddr::new(ip, *port));
         }
     }
-    Ok(None)
+    Ok(proxy)
 }
 
 pub(super) async fn dial(
@@ -184,14 +199,14 @@ pub(super) async fn dial(
     hint: Option<&str>,
 ) -> io::Result<proxy_transport::ProxyStream> {
     let started = Instant::now();
-    let rule = upstream(rules, dns, &mut target, false, hint).await?;
+    let (rule, servers) = select_route(rules, &mut target, false, hint)?;
     let host = target.host();
     let selected = transport(rule.as_deref());
     let result = match rule {
         Some(rule) => connect_via_upstream_http_proxy_tunnel(&rule, &host, target.port())
             .await
             .map_err(io::Error::other),
-        None => connect_tcp((host, target.port()))
+        None => crate::dns::connect_direct(&host, target.port(), Some(dns), &servers)
             .await
             .map(tokio_util::either::Either::Left),
     };
@@ -212,8 +227,11 @@ pub(super) async fn connect(
     protocol: &'static str,
 ) -> io::Result<(proxy_transport::ProxyStream, u64)> {
     let mut prefix = Vec::new();
-    let hint = if matches!(target, Address::SocketAddress(_)) && matches!(target.port(), 80 | 443) {
-        sniff::tcp_name(inbound, &mut prefix).await?
+    let standard_port = matches!(target.port(), 80 | 443);
+    let hint = if matches!(target, Address::SocketAddress(_))
+        && rules.network_features().sniff.unwrap_or(standard_port)
+    {
+        sniff::tcp_name(inbound, &mut prefix, standard_port).await?
     } else {
         None
     };
@@ -270,7 +288,9 @@ impl DatagramRouter {
         data: &[u8],
     ) -> io::Result<Option<(Address, Vec<Vec<u8>>)>> {
         let (hint, held) = match &target {
-            Address::SocketAddress(addr) if addr.port() == 443 => {
+            Address::SocketAddress(addr)
+                if rules.network_features().sniff.unwrap_or(addr.port() == 443) =>
+            {
                 let Some(route) = self.names.inspect(*addr, data) else {
                     return Ok(None);
                 };

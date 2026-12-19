@@ -418,6 +418,9 @@ impl SocksServer {
                 .with_rules(Arc::clone(&self.rules))
                 .with_admin_state(self.admin_state.clone())
                 .with_access_control(Arc::clone(&self.access_control));
+            if let Some(dns) = &self.dns_resolver {
+                udp_relay = udp_relay.with_dns_resolver(dns.clone());
+            }
             let relay_addr = udp_relay.start().await?;
             info!("SOCKS5 UDP relay started on {}", relay_addr);
 
@@ -679,6 +682,7 @@ impl SocksHandler {
 
     async fn resolve_client_process(&self) -> Option<Arc<ClientProcess>> {
         resolve_display_process(
+            self.rules.as_deref(),
             &self.client_process_state,
             &self.peer_addr,
             &self.local_addr,
@@ -1047,55 +1051,49 @@ impl SocksHandler {
 
         let endpoint = format_connection_endpoint(&host_str, port);
         let url = format!("socks5://{endpoint}");
-        let mut upstream_proxy_rule: Option<String> = None;
+        let mut upstream_proxy_rule = None;
+        let mut dns_servers = Vec::new();
         let (target_host, target_port) = if let Some(ref rules) = self.rules {
-            debug!("SOCKS5: Resolving rules for URL: {}", url);
             let resolved = rules.resolve(&url, "CONNECT");
-            debug!("SOCKS5: Resolved host rule: {:?}", resolved.host);
-            if let Some(ref host_rule) = resolved.host {
-                let host_rule = host_rule.trim_end_matches('/');
-                let parts: Vec<&str> = host_rule.split(':').collect();
-                let h = parts[0].to_string();
-                let p = if parts.len() > 1 {
-                    parts[1].parse().unwrap_or(port)
-                } else {
-                    port
+            let scheme = if port == 443 { "https" } else { "http" };
+            let alternate = rules.resolve(&format!("{scheme}://{endpoint}/"), "CONNECT");
+            if resolved.route_unavailable || alternate.route_unavailable {
+                self.send_reply(SocksReply::GeneralFailure, None).await?;
+                return Err(BifrostError::Network("SOCKS route unavailable".into()));
+            }
+            let primary_host = resolved.host.as_ref().filter(|_| !resolved.ignored.host);
+            let scheme_host = alternate.host.as_ref().filter(|_| !alternate.ignored.host);
+            if let Some(value) = primary_host.or(scheme_host) {
+                let (name, override_port, _) = crate::proxy::http::parse_host_rule(value)
+                    .ok_or_else(|| BifrostError::Config("Invalid SOCKS host rewrite".into()))?;
+                let default_port = match (primary_host, alternate.host_protocol) {
+                    (None, Some(bifrost_core::Protocol::Http | bifrost_core::Protocol::Ws)) => 80,
+                    (None, Some(bifrost_core::Protocol::Https | bifrost_core::Protocol::Wss)) => {
+                        443
+                    }
+                    _ => port,
                 };
-                debug!("SOCKS5: Rule applied - {} -> {}:{}", url, h, p);
-                (h, p)
-            } else {
-                let scheme = if port == 443 { "https" } else { "http" };
-                let scheme_url = format!("{scheme}://{endpoint}");
-                let scheme_resolved = rules.resolve(&scheme_url, "CONNECT");
-                if let Some(ref host_rule) = scheme_resolved.host {
-                    let host_rule = host_rule.trim_end_matches('/');
-                    let parts: Vec<&str> = host_rule.split(':').collect();
-                    let h = parts[0].to_string();
-                    let p = if parts.len() > 1 {
-                        parts[1].parse().unwrap_or(port)
-                    } else {
-                        match scheme_resolved.host_protocol {
-                            Some(bifrost_core::Protocol::Http)
-                            | Some(bifrost_core::Protocol::Ws) => 80,
-                            Some(bifrost_core::Protocol::Https)
-                            | Some(bifrost_core::Protocol::Wss) => 443,
-                            _ => port,
-                        }
-                    };
-                    debug!(
-                        "SOCKS5: Rule applied via {}:// URL - {} -> {}:{}",
-                        scheme, url, h, p
-                    );
-                    (h, p)
-                } else if should_use_socks_upstream_proxy(&scheme_resolved) {
-                    upstream_proxy_rule = scheme_resolved.proxy.clone();
-                    (host_str.clone(), port)
-                } else if should_use_socks_upstream_proxy(&resolved) {
-                    upstream_proxy_rule = resolved.proxy.clone();
-                    (host_str.clone(), port)
+                dns_servers = if resolved.dns_servers.is_empty() {
+                    alternate.dns_servers
                 } else {
-                    (host_str.clone(), port)
+                    resolved.dns_servers
+                };
+                (
+                    name.trim_matches(['[', ']']).to_string(),
+                    override_port.unwrap_or(default_port),
+                )
+            } else {
+                if should_use_socks_upstream_proxy(&alternate) {
+                    upstream_proxy_rule = alternate.proxy;
+                } else if should_use_socks_upstream_proxy(&resolved) {
+                    upstream_proxy_rule = resolved.proxy;
                 }
+                dns_servers = if resolved.dns_servers.is_empty() {
+                    alternate.dns_servers
+                } else {
+                    resolved.dns_servers
+                };
+                (host_str.clone(), port)
             }
         } else {
             (host_str.clone(), port)
@@ -1108,23 +1106,28 @@ impl SocksHandler {
                     .map_err(|e| (SocksReply::GeneralFailure, e))
             } else {
                 let target_addr = format!("{}:{}", target_host, target_port);
-                connect_tcp(&target_addr)
-                    .await
-                    .map(tokio_util::either::Either::Left)
-                    .map_err(|e| {
-                        let reply = match e.kind() {
-                            std::io::ErrorKind::ConnectionRefused => SocksReply::ConnectionRefused,
-                            std::io::ErrorKind::AddrNotAvailable => SocksReply::HostUnreachable,
-                            _ => SocksReply::GeneralFailure,
-                        };
-                        (
-                            reply,
-                            BifrostError::Network(format!(
-                                "Failed to connect to {}: {}",
-                                target_addr, e
-                            )),
-                        )
-                    })
+                crate::dns::connect_direct(
+                    &target_host,
+                    target_port,
+                    self.dns_resolver.as_deref(),
+                    &dns_servers,
+                )
+                .await
+                .map(tokio_util::either::Either::Left)
+                .map_err(|e| {
+                    let reply = match e.kind() {
+                        std::io::ErrorKind::ConnectionRefused => SocksReply::ConnectionRefused,
+                        std::io::ErrorKind::AddrNotAvailable => SocksReply::HostUnreachable,
+                        _ => SocksReply::GeneralFailure,
+                    };
+                    (
+                        reply,
+                        BifrostError::Network(format!(
+                            "Failed to connect to {}: {}",
+                            target_addr, e
+                        )),
+                    )
+                })
             };
 
         match connect_result {
@@ -2126,11 +2129,16 @@ fn grow_relay_buffer(buf: &mut Vec<u8>, read: usize) {
 
 // App-based TLS decisions use resolve_client_process_with_retry directly.
 async fn resolve_display_process(
+    rules: Option<&dyn RulesResolver>,
     process: &ConnectionProcessState,
     peer: &SocketAddr,
     local: &SocketAddr,
 ) -> Option<Arc<ClientProcess>> {
-    if crate::utils::process_info::policy_only_attribution() {
+    if rules
+        .map(RulesResolver::network_features)
+        .unwrap_or_default()
+        .policy_only()
+    {
         return process.cached();
     }
     process
@@ -2230,8 +2238,13 @@ async fn handle_socks5_intercepted_request(
     let mut new_req = Request::from_parts(parts, body);
     *new_req.uri_mut() = new_uri;
 
-    let client_process =
-        resolve_display_process(&client_process_state, &peer_addr, &local_addr).await;
+    let client_process = resolve_display_process(
+        Some(rules_resolver.as_ref()),
+        &client_process_state,
+        &peer_addr,
+        &local_addr,
+    )
+    .await;
     let (client_app, client_pid, client_path) = client_process
         .as_ref()
         .map(|p| (Some(p.name.clone()), Some(p.pid), p.path.clone()))
@@ -3324,6 +3337,89 @@ mod coverage_boost_v2 {
         let client = TcpStream::connect(addr).await.unwrap();
         let (server, peer_addr) = listener.accept().await.unwrap();
         (server, client, peer_addr)
+    }
+
+    use std::collections::HashMap;
+    struct Policy(ResolvedRules, bool);
+    impl RulesResolver for Policy {
+        fn resolve_with_context(
+            &self,
+            url: &str,
+            _: &str,
+            _: &HashMap<String, String>,
+            _: &HashMap<String, String>,
+        ) -> ResolvedRules {
+            if self.1 && url.starts_with("socks5:") {
+                ResolvedRules::default()
+            } else {
+                self.0.clone()
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn socks_selected_route_errors_and_ipv6_rewrites() {
+        use crate::server::NetworkFeatures;
+        for enabled in [true, false] {
+            assert_eq!(
+                NetworkFeatures {
+                    process_info: Some(enabled),
+                    sniff: None
+                }
+                .policy_only(),
+                !enabled
+            );
+        }
+        let unavailable = ResolvedRules {
+            route_unavailable: true,
+            ..Default::default()
+        };
+        assert!(unavailable.check_route().is_err());
+        let (mut handler, mut client) = make_handler_with_opts(false, None, None, 30, None).await;
+        handler.rules = Some(Arc::new(Policy(unavailable, false)));
+        assert!(handler
+            .connect_and_relay(SocksAddress::DomainName("origin.test".into()), 8080)
+            .await
+            .is_err());
+        let mut reply = [0; 10];
+        client.read_exact(&mut reply).await.unwrap();
+        assert_eq!(reply[1], SocksReply::GeneralFailure as u8);
+        for (protocol, alternate) in [
+            (Protocol::Https, true),
+            (Protocol::Http, true),
+            (Protocol::Host, false),
+        ] {
+            let target = TcpListener::bind("[::1]:0").await.unwrap();
+            let rewrite = ResolvedRules {
+                host: Some(target.local_addr().unwrap().to_string()),
+                host_protocol: Some(protocol),
+                dns_servers: vec!["invalid-server".into()],
+                ..Default::default()
+            };
+            let (mut handler, mut client) =
+                make_handler_with_opts(false, None, None, 30, None).await;
+            handler.rules = Some(Arc::new(Policy(rewrite, alternate)));
+            let task = tokio::spawn(async move {
+                handler
+                    .connect_and_relay(SocksAddress::DomainName("origin.test".into()), 8080)
+                    .await
+            });
+            tokio::time::timeout(Duration::from_secs(3), async {
+                let mut reply = [0; 22];
+                client.read_exact(&mut reply).await.unwrap();
+                assert_eq!(&reply[..4], &[5, 0, 0, 4]);
+                let (mut peer, _) = target.accept().await.unwrap();
+                client.write_all(b"ping").await.unwrap();
+                let mut data = [0; 4];
+                peer.read_exact(&mut data).await.unwrap();
+                assert_eq!(&data, b"ping");
+                drop(client);
+                drop(peer);
+                task.await.unwrap().unwrap();
+            })
+            .await
+            .unwrap();
+        }
     }
 
     struct BreakpointResolver;

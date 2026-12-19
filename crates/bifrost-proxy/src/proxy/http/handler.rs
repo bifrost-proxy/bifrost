@@ -1720,6 +1720,7 @@ pub async fn handle_http_request(
         &incoming_headers,
         &incoming_cookies,
     );
+    resolved_rules.check_route()?;
     let upstream_unsafe_ssl = unsafe_ssl || resolved_rules.upstream_unsafe_ssl;
 
     // 解压输出上限：用于防御压缩炸弹。优先读取配置，否则使用默认 10MiB。
@@ -5109,6 +5110,7 @@ async fn handle_http_websocket(
 
     let mut resolved_rules =
         rules.resolve_with_context(&ws_url, "GET", &incoming_headers, &incoming_cookies);
+    resolved_rules.check_route()?;
     if resolved_rules.rules.is_empty() && resolved_rules.host.is_none() {
         resolved_rules =
             rules.resolve_with_context(&http_url, "GET", &incoming_headers, &incoming_cookies);

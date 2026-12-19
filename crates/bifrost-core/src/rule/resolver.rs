@@ -698,12 +698,17 @@ impl RulesResolver {
                 continue;
             }
 
+            // A selected upstream and a fixed proxy compete for the same slot.
+            let slot = match rule.protocol {
+                Protocol::Select => Protocol::Proxy,
+                other => other,
+            };
             if candidate.is_negated {
-                matched_protocols.insert(rule.protocol, true);
+                matched_protocols.insert(slot, true);
                 continue;
             }
 
-            if !rule.protocol.is_multi_match() && matched_protocols.contains_key(&rule.protocol) {
+            if !rule.protocol.is_multi_match() && matched_protocols.contains_key(&slot) {
                 continue;
             }
 
@@ -764,7 +769,7 @@ impl RulesResolver {
             );
 
             if !rule.protocol.is_multi_match() {
-                matched_protocols.insert(rule.protocol, true);
+                matched_protocols.insert(slot, true);
             }
         }
 

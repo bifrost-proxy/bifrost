@@ -1,6 +1,7 @@
 pub mod access_control;
 pub mod bifrost_file;
 mod cli_proxy_env;
+pub mod dns_endpoint;
 pub mod error;
 pub mod file_access;
 pub mod http_client;

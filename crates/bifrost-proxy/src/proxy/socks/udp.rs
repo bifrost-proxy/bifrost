@@ -19,6 +19,7 @@ use super::tcp::SocksAddress;
 use shadowsocks::relay::socks5::Address;
 
 enum UdpRoute {
+    Reject,
     Direct(SocksAddress, u16, Vec<String>),
     Encrypted {
         rule: String,
@@ -234,7 +235,6 @@ impl UdpRelay {
         self
     }
 
-    #[allow(dead_code)]
     pub fn with_dns_resolver(mut self, dns_resolver: Arc<DnsResolver>) -> Self {
         self.dns_resolver = Some(dns_resolver);
         self
@@ -418,6 +418,14 @@ impl UdpRelay {
                     });
                     return Ok(());
                 }
+                UdpRoute::Reject => {
+                    tracing::warn!(
+                        network = "udp",
+                        stage = "route",
+                        "UDP blocked by unsupported upstream or invalid rewrite"
+                    );
+                    return Ok(());
+                }
                 UdpRoute::Direct(addr, port, dns) => (addr, port, dns),
             };
 
@@ -425,55 +433,20 @@ impl UdpRelay {
             SocksAddress::IPv4(ip) => SocketAddr::new((*ip).into(), final_port),
             SocksAddress::IPv6(ip) => SocketAddr::new((*ip).into(), final_port),
             SocksAddress::DomainName(domain) => {
-                if let Some(resolver) = dns_resolver {
-                    if !dns_servers.is_empty() {
-                        if verbose {
-                            info!(
-                                "UDP relay: [DNS] resolving {} with custom servers: {:?}",
-                                domain, dns_servers
-                            );
-                        }
-                        match resolver.resolve(domain, &dns_servers).await {
-                            Ok(Some(ip)) => {
-                                if verbose {
-                                    info!("UDP relay: [DNS] resolved {} -> {}", domain, ip);
-                                }
-                                SocketAddr::new(ip, final_port)
-                            }
-                            Ok(None) | Err(_) => {
-                                tokio::net::lookup_host(format!("{}:{}", domain, final_port))
-                                    .await
-                                    .map_err(|e| {
-                                        BifrostError::Network(format!("DNS lookup failed: {}", e))
-                                    })?
-                                    .next()
-                                    .ok_or_else(|| {
-                                        BifrostError::Network("No address resolved".to_string())
-                                    })?
-                            }
-                        }
-                    } else {
-                        match resolver.resolve(domain, &[]).await {
-                            Ok(Some(ip)) => SocketAddr::new(ip, final_port),
-                            Ok(None) | Err(_) => {
-                                tokio::net::lookup_host(format!("{}:{}", domain, final_port))
-                                    .await
-                                    .map_err(|e| {
-                                        BifrostError::Network(format!("DNS lookup failed: {}", e))
-                                    })?
-                                    .next()
-                                    .ok_or_else(|| {
-                                        BifrostError::Network("No address resolved".to_string())
-                                    })?
-                            }
-                        }
-                    }
-                } else {
-                    tokio::net::lookup_host(format!("{}:{}", domain, final_port))
-                        .await
-                        .map_err(|e| BifrostError::Network(format!("DNS lookup failed: {}", e)))?
+                if dns_servers.is_empty() {
+                    tokio::net::lookup_host((domain.as_str(), final_port))
+                        .await?
                         .next()
-                        .ok_or_else(|| BifrostError::Network("No address resolved".to_string()))?
+                        .ok_or_else(|| BifrostError::Network("No address resolved".into()))?
+                } else {
+                    let resolver = dns_resolver
+                        .as_ref()
+                        .ok_or_else(|| BifrostError::Config("missing UDP resolver".into()))?;
+                    let ip = resolver
+                        .resolve(domain, &dns_servers)
+                        .await?
+                        .ok_or_else(|| BifrostError::Network("No configured DNS answer".into()))?;
+                    SocketAddr::new(ip, final_port)
                 }
             }
         };
@@ -604,11 +577,17 @@ impl UdpRelay {
 
         let resolved = rules.resolve(&url, "GET");
 
-        if resolved.ignored.host || resolved.host.is_none() {
-            if let Some(rule) = resolved
-                .proxy
-                .filter(|rule| proxy_transport::is_tunnel(rule))
-            {
+        if resolved.route_unavailable {
+            return UdpRoute::Reject;
+        }
+        if resolved.ignored.all {
+            return UdpRoute::Direct(dest_addr.clone(), dest_port, vec![]);
+        }
+        if let Some(rule) = resolved.proxy {
+            if !proxy_transport::is_tunnel(&rule) {
+                return UdpRoute::Reject;
+            }
+            if resolved.ignored.host || resolved.host.is_none() {
                 return UdpRoute::Encrypted {
                     rule,
                     host: host_str,
@@ -617,16 +596,12 @@ impl UdpRelay {
             }
         }
         let dns_servers = resolved.dns_servers;
-
-        if let Some(ref host_rule) = resolved.host {
-            let parts: Vec<&str> = host_rule.split(':').collect();
-            let new_host = parts[0].to_string();
-            let new_port = if parts.len() > 1 {
-                parts[1].parse().unwrap_or(dest_port)
-            } else {
-                dest_port
+        if let Some(host_rule) = resolved.host.filter(|_| !resolved.ignored.host) {
+            let Some((new_host, port, _)) = crate::proxy::http::parse_host_rule(&host_rule) else {
+                return UdpRoute::Reject;
             };
-
+            let new_host = new_host.trim_matches(['[', ']']).to_string();
+            let new_port = port.unwrap_or(dest_port);
             if verbose {
                 info!(
                     "UDP relay: host rule applied - {}:{} -> {}:{}",
@@ -704,6 +679,54 @@ mod tests {
         ) -> ResolvedRules {
             self.0.clone()
         }
+    }
+
+    #[test]
+    fn unsupported_udp_does_not_fall_back_to_an_unintended_exit() {
+        let route = |rules: ResolvedRules| {
+            let resolver: Option<Arc<dyn RulesResolver>> = Some(Arc::new(StaticRules(rules)));
+            UdpRelay::apply_rules(
+                &SocksAddress::DomainName("target.test".into()),
+                53,
+                &resolver,
+                false,
+                false,
+            )
+        };
+        assert!(matches!(
+            route(ResolvedRules {
+                route_unavailable: true,
+                ..Default::default()
+            }),
+            UdpRoute::Reject
+        ));
+        assert!(matches!(
+            route(ResolvedRules {
+                proxy: Some("http://localhost:8080".into()),
+                ..Default::default()
+            }),
+            UdpRoute::Reject
+        ));
+        assert!(matches!(
+            route(ResolvedRules {
+                host: Some("".into()),
+                ..Default::default()
+            }),
+            UdpRoute::Reject
+        ));
+        assert!(matches!(
+            route(ResolvedRules {
+                proxy: Some("trojan://127.0.0.1:443?env=TEST".into()),
+                ..Default::default()
+            }),
+            UdpRoute::Encrypted { port: 53, .. }
+        ));
+        assert!(
+            matches!(route(ResolvedRules{host:Some("[::1]:8053".into()),dns_servers:vec!["::1".into()],..Default::default()}),UdpRoute::Direct(SocksAddress::IPv6(ip),8053,dns) if ip.is_loopback() && dns==["::1"])
+        );
+        let mut ignored = ResolvedRules::default();
+        ignored.ignored.all = true;
+        assert!(matches!(route(ignored), UdpRoute::Direct(_, 53, _)));
     }
 
     #[tokio::test]

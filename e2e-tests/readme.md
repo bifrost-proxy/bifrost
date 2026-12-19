@@ -206,6 +206,7 @@ Admin API 测试脚本位于 `tests/` 目录，用于测试 Bifrost 的管理 AP
 | `test_feishu_progress_terminal_notification.sh` | 1 | 飞书任务过程卡成功/失败终态折叠、独立终态卡引用链、本地文件自动上传发送，以及出站 100 MiB 上限/上传失败的非阻塞提示 |
 | `test_im_outbound_send_e2e.sh` | 1 | IM provider 能力发现、provider/飞书 bot ID/名称选择、owner/target/直达群聊、Markdown/图片/文件/原生卡片有序发送、超过旧 32 MiB worker 门槛的大文件 raw binary upload、危险附件文件名拒绝与严格 CLI 参数校验 |
 | `test_im_gateway_subagent_event_boundary.sh` | 3 | Codex/Traex 根 thread/turn 隔离与 Claude Code 普通工具事件；子协作完成不提前结束根任务 |
+| `test_network_policy.py` | 6 | 独立开关、WebUI 校验与保存、动态集合更新回滚、节点切换、三实例路由、六类 DNS 传输、双栈、UDP 与非标准端口识别 |
 | `test_process_resolution_fast_path.py` | 1 | macOS 连续新建 CONNECT 和 SOCKS5 连接，核对双向字节、实时进程识别、按需归因、超级性能模式与应用策略优先级 |
 | `test_process_resolution_performance.sh` | 8 | 管理请求跳过进程识别、外部 Admin-like path 防误伤、诊断计数、主指标隔离、普通代理回归、并发连接共享 snapshot generation、有界缓存诊断与可选 18k 高基数真实连接压力 |
 | `test_auxiliary_worker_isolation.sh` | 13 | 六类附加能力 lazy worker、NDJSON/大帧边界、Job/Artifact、External CLI 取消，以及逐 worker kill 后代理存活 |
@@ -226,6 +227,17 @@ cd e2e-tests
 # 运行 CI shell 套件（由统一入口代管）
 bash ../scripts/run_all_e2e.sh --ci --skip-rules --skip-runner --skip-ui
 ```
+
+### 网络策略隔离测试
+
+在支持 IPv6 回环的主机安装 OpenSSL，并在隔离的 Python 环境中安装 `h2` 和 `aioquic`。从仓库根目录运行以下命令。所有代理、订阅源、解析器和目标服务只监听回环地址。签发的临时测试证书只提供给测试进程。
+
+```bash
+cargo build --locked --release -p bifrost-cli
+BIFROST_BIN="$PWD/target/release/bifrost" python3 -Bu e2e-tests/tests/test_network_policy.py
+```
+
+可追加 `--case dns`、`--case quic`、`--case routing`、`--case reload`、`--case three` 或 `--case forwarding` 逐组复跑。三实例用例使用同一可执行文件，每个目标域名只有预期出口具备回环改写。HTTP/3 在这里用于实际 DNS 传输，不能据此推断浏览器协议。
 
 ## 统一入口
 

@@ -271,15 +271,10 @@ impl Service<Name> for ProxyDnsResolver {
                 return Ok(addrs.into_iter());
             }
 
-            match resolver.resolve(&host, dns_servers.as_slice()).await {
-                Ok(Some(ip)) => Ok(vec![SocketAddr::new(ip, 0)].into_iter()),
-                Ok(None) => {
-                    let addrs: Vec<SocketAddr> =
-                        tokio::net::lookup_host((host.as_str(), 0)).await?.collect();
-                    Ok(addrs.into_iter())
-                }
-                Err(err) => Err(io::Error::other(err.to_string())),
-            }
+            Ok(resolver
+                .resolve_addrs(&host, 0, &dns_servers)
+                .await?
+                .into_iter())
         })
     }
 }
@@ -810,6 +805,12 @@ pub(super) fn sanitize_upstream_headers(headers: &mut hyper::HeaderMap) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn custom_http_resolver_must_not_use_the_default_on_failure() {
+        let mut configured = ProxyDnsResolver::new(vec!["invalid-resolver".into()]);
+        assert!(configured.call("localhost".parse().unwrap()).await.is_err());
+    }
 
     fn test_cache_key(partition: &str) -> ClientCacheKey {
         static TEST_RUNTIME: LazyLock<tokio::runtime::Runtime> = LazyLock::new(|| {

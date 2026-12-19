@@ -83,6 +83,11 @@ pub enum Protocol {
     Bp,
 
     // DNS 解析
+    Enable,
+    Disable,
+    Subscribe,
+    Node,
+    Select,
     Dns,
 
     // TLS 拦截控制
@@ -366,6 +371,11 @@ impl Protocol {
             "cssPrepend" => Some(Protocol::CssPrepend),
             "htmlPrepend" => Some(Protocol::HtmlPrepend),
             "jsPrepend" => Some(Protocol::JsPrepend),
+            "enable" => Some(Protocol::Enable),
+            "disable" => Some(Protocol::Disable),
+            "subscribe" => Some(Protocol::Subscribe),
+            "node" => Some(Protocol::Node),
+            "select" => Some(Protocol::Select),
             "dns" => Some(Protocol::Dns),
             "tlsIntercept" => Some(Protocol::TlsIntercept),
             "tlsPassthrough" => Some(Protocol::TlsPassthrough),
@@ -449,6 +459,11 @@ impl Protocol {
             Protocol::CssPrepend => "cssPrepend",
             Protocol::HtmlPrepend => "htmlPrepend",
             Protocol::JsPrepend => "jsPrepend",
+            Protocol::Enable => "enable",
+            Protocol::Disable => "disable",
+            Protocol::Subscribe => "subscribe",
+            Protocol::Node => "node",
+            Protocol::Select => "select",
             Protocol::Dns => "dns",
             Protocol::TlsIntercept => "tlsIntercept",
             Protocol::TlsPassthrough => "tlsPassthrough",
@@ -524,6 +539,11 @@ impl Protocol {
             | Protocol::UrlParams
             | Protocol::Params
             | Protocol::ReqScript
+            | Protocol::Enable
+            | Protocol::Disable
+            | Protocol::Subscribe
+            | Protocol::Node
+            | Protocol::Select
             | Protocol::Dns
             | Protocol::Http3 => ProtocolCategory::Request,
 
@@ -591,7 +611,7 @@ impl std::fmt::Display for Protocol {
     }
 }
 
-pub const ALL_PROTOCOLS: [Protocol; 77] = [
+pub const ALL_PROTOCOLS: [Protocol; 82] = [
     Protocol::Host,
     Protocol::XHost,
     Protocol::Http,
@@ -659,6 +679,11 @@ pub const ALL_PROTOCOLS: [Protocol; 77] = [
     Protocol::CssPrepend,
     Protocol::HtmlPrepend,
     Protocol::JsPrepend,
+    Protocol::Enable,
+    Protocol::Disable,
+    Protocol::Subscribe,
+    Protocol::Node,
+    Protocol::Select,
     Protocol::Dns,
     Protocol::TlsIntercept,
     Protocol::TlsPassthrough,
@@ -677,7 +702,7 @@ mod tests {
 
     #[test]
     fn test_protocol_count() {
-        assert_eq!(ALL_PROTOCOLS.len(), 77);
+        assert_eq!(ALL_PROTOCOLS.len(), 82);
     }
 
     #[test]
@@ -750,6 +775,11 @@ mod tests {
             "cssPrepend",
             "htmlPrepend",
             "jsPrepend",
+            "enable",
+            "disable",
+            "subscribe",
+            "node",
+            "select",
             "dns",
             "tlsIntercept",
             "tlsPassthrough",
@@ -767,7 +797,7 @@ mod tests {
             assert!(result.is_some(), "Failed to parse protocol: {}", name);
         }
 
-        assert_eq!(protocol_names.len(), 77);
+        assert_eq!(protocol_names.len(), 82);
     }
 
     #[test]

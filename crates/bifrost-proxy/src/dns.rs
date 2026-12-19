@@ -16,14 +16,14 @@ const DEFAULT_CACHE_CAPACITY: usize = 1000;
 
 #[derive(Debug, Clone)]
 struct DnsCacheEntry {
-    ip: IpAddr,
+    ips: Vec<IpAddr>,
     expires_at: Instant,
 }
 
 impl DnsCacheEntry {
-    fn new(ip: IpAddr, ttl: Duration) -> Self {
+    fn new(ips: Vec<IpAddr>, ttl: Duration) -> Self {
         Self {
-            ip,
+            ips,
             expires_at: Instant::now() + ttl,
         }
     }
@@ -53,44 +53,26 @@ impl DnsCache {
     }
 
     pub async fn get(&self, host: &str, server: &str) -> Option<IpAddr> {
-        let key = Self::make_key(host, server);
-        let entries = self.entries.read().await;
-
-        if let Some(entry) = entries.get(&key) {
-            if !entry.is_expired() {
-                debug!(
-                    target: "bifrost_proxy::dns",
-                    host = %host,
-                    server = %server,
-                    ip = %entry.ip,
-                    "DNS cache hit"
-                );
-                return Some(entry.ip);
-            }
-        }
-        None
+        self.get_all(host, server).await?.first().copied()
     }
-
+    async fn get_all(&self, host: &str, server: &str) -> Option<Vec<IpAddr>> {
+        self.entries
+            .read()
+            .await
+            .get(&Self::make_key(host, server))
+            .filter(|e| !e.is_expired())
+            .map(|e| e.ips.clone())
+    }
     pub async fn put(&self, host: &str, server: &str, ip: IpAddr) {
+        self.put_all(host, server, vec![ip], self.ttl).await;
+    }
+    async fn put_all(&self, host: &str, server: &str, ips: Vec<IpAddr>, ttl: Duration) {
         let key = Self::make_key(host, server);
-        let entry = DnsCacheEntry::new(ip, self.ttl);
-
         let mut entries = self.entries.write().await;
-
         if entries.len() >= self.capacity && !entries.contains_key(&key) {
             self.evict_expired_or_oldest(&mut entries);
         }
-
-        entries.insert(key, entry);
-
-        debug!(
-            target: "bifrost_proxy::dns",
-            host = %host,
-            server = %server,
-            ip = %ip,
-            ttl_secs = self.ttl.as_secs(),
-            "DNS cache entry added"
-        );
+        entries.insert(key, DnsCacheEntry::new(ips, ttl.min(self.ttl)));
     }
 
     fn evict_expired_or_oldest(&self, entries: &mut HashMap<String, DnsCacheEntry>) {
@@ -169,63 +151,87 @@ pub struct DnsCacheStats {
     pub ttl_secs: u64,
 }
 
-#[derive(Debug, Clone)]
-pub enum DnsServerType {
-    Standard { addr: SocketAddr },
-    DoH { url: String },
-    DoT { addr: SocketAddr, hostname: String },
+pub use bifrost_core::dns_endpoint::DnsServerType;
+
+fn dns_connection(endpoint: DnsServerType) -> Result<(SocketAddr, ConnectionConfig)> {
+    use DnsServerType::*;
+    let (addr, mut config) = match endpoint {
+        Standard { addr } => (addr, ConnectionConfig::udp()),
+        Tcp { addr } => (addr, ConnectionConfig::tcp()),
+        DoT { addr, hostname } => (addr, ConnectionConfig::tls(hostname.into())),
+        #[cfg(feature = "http3")]
+        Quic { addr, hostname } => (addr, ConnectionConfig::quic(hostname.into())),
+        #[cfg(not(feature = "http3"))]
+        Quic { .. } | H3 { .. } => {
+            return Err(BifrostError::Config(
+                "DNS over QUIC requires the http3 build feature".into(),
+            ))
+        }
+        DoH { url } => {
+            let (name, addr, path) = DnsServerType::https_target(&url)?;
+            (
+                addr,
+                ConnectionConfig::https(name.into(), Some(path.into())),
+            )
+        }
+        #[cfg(feature = "http3")]
+        H3 { url } => {
+            let (name, addr, path) = DnsServerType::https_target(&url)?;
+            (addr, ConnectionConfig::h3(name.into(), Some(path.into())))
+        }
+    };
+    config.port = addr.port();
+    Ok((addr, config))
 }
 
-impl DnsServerType {
-    pub fn parse(server: &str) -> Result<Self> {
-        if server.starts_with("https://") {
-            Ok(DnsServerType::DoH {
-                url: server.to_string(),
-            })
-        } else if let Some(rest) = server.strip_prefix("tls://") {
-            let (host, port) = if let Some(colon_pos) = rest.rfind(':') {
-                let port_str = &rest[colon_pos + 1..];
-                if let Ok(port) = port_str.parse::<u16>() {
-                    (&rest[..colon_pos], port)
-                } else {
-                    (rest, 853)
+pub(crate) async fn connect_direct(
+    host: &str,
+    port: u16,
+    dns: Option<&DnsResolver>,
+    servers: &[String],
+) -> std::io::Result<tokio::net::TcpStream> {
+    use crate::utils::upstream_stability::connect_tcp;
+    let host = host.trim_matches(['[', ']']);
+    if servers.is_empty() || host.parse::<IpAddr>().is_ok() {
+        return connect_tcp((host, port)).await;
+    }
+    let dns = dns.ok_or_else(|| std::io::Error::other("missing configured DNS resolver"))?;
+    let addresses = dns.resolve_addrs(host, port, servers).await?;
+    race_addresses(addresses).await
+}
+
+// A non-responsive first family must not stall the other. Only the winning
+// TCP socket leaves this function, so no application bytes can be duplicated.
+async fn race_addresses(mut addresses: Vec<SocketAddr>) -> std::io::Result<tokio::net::TcpStream> {
+    use crate::utils::upstream_stability::connect_tcp;
+    use futures_util::stream::{FuturesUnordered, StreamExt};
+    let Some(first) = addresses.first().copied() else {
+        return Err(std::io::ErrorKind::AddrNotAvailable.into());
+    };
+    if let Some(i) = addresses
+        .iter()
+        .position(|a| a.is_ipv6() != first.is_ipv6())
+    {
+        addresses.swap(1, i);
+    }
+    let mut attempts = FuturesUnordered::new();
+    let mut todo = addresses.into_iter();
+    attempts.push(connect_tcp(todo.next().unwrap()));
+    let mut next = tokio::time::Instant::now() + Duration::from_millis(200);
+    loop {
+        tokio::select! {
+            result = attempts.next() => {
+                match result.expect("at least one pending connection") {
+                    Ok(stream) => return Ok(stream),
+                    Err(e) if todo.len() == 0 && attempts.is_empty() => return Err(e),
+                    Err(_) => {}
                 }
-            } else {
-                (rest, 853)
-            };
-
-            let addr = if let Ok(ip) = IpAddr::from_str(host) {
-                SocketAddr::new(ip, port)
-            } else {
-                return Err(BifrostError::Config(format!(
-                    "DoT requires IP address, got hostname: {}",
-                    host
-                )));
-            };
-
-            Ok(DnsServerType::DoT {
-                addr,
-                hostname: host.to_string(),
-            })
-        } else {
-            let (host, port) = if let Some(colon_pos) = server.rfind(':') {
-                let port_str = &server[colon_pos + 1..];
-                if let Ok(port) = port_str.parse::<u16>() {
-                    (&server[..colon_pos], port)
-                } else {
-                    (server, 53)
-                }
-            } else {
-                (server, 53)
-            };
-
-            let ip = IpAddr::from_str(host).map_err(|e| {
-                BifrostError::Config(format!("Invalid DNS server IP '{}': {}", host, e))
-            })?;
-
-            Ok(DnsServerType::Standard {
-                addr: SocketAddr::new(ip, port),
-            })
+            }
+            _ = tokio::time::sleep_until(next), if todo.len() > 0 && attempts.len() < 2 => {}
+        }
+        if let Some(addr) = todo.next() {
+            attempts.push(connect_tcp(addr));
+            next = tokio::time::Instant::now() + Duration::from_millis(200);
         }
     }
 }
@@ -271,193 +277,123 @@ impl DnsResolver {
         self.cache.clear().await;
     }
 
-    #[instrument(skip(self), fields(host = %host, servers = ?dns_servers))]
-    pub async fn resolve(&self, host: &str, dns_servers: &[String]) -> Result<Option<IpAddr>> {
-        if let Ok(ip) = IpAddr::from_str(host) {
-            debug!(
-                target: "bifrost_proxy::dns",
-                host = %host,
-                "Host is already an IP address, skipping DNS resolution"
-            );
+    pub async fn resolve(&self, host: &str, servers: &[String]) -> Result<Option<IpAddr>> {
+        if let Ok(ip) = host.parse() {
             return Ok(Some(ip));
         }
-
-        if dns_servers.is_empty() {
-            debug!(
-                target: "bifrost_proxy::dns",
-                host = %host,
-                "No custom DNS servers configured, using system resolver"
-            );
+        if servers.is_empty() {
             return Ok(None);
         }
+        Ok(self.resolve_all(host, servers).await?.into_iter().next())
+    }
 
-        let servers_key = dns_servers.join(",");
-        if let Some(cached_ip) = self.cache.get(host, &servers_key).await {
-            return Ok(Some(cached_ip));
+    pub(crate) async fn resolve_addrs(
+        &self,
+        host: &str,
+        port: u16,
+        servers: &[String],
+    ) -> std::io::Result<Vec<SocketAddr>> {
+        self.resolve_all(host, servers)
+            .await
+            .map(|ips| {
+                ips.into_iter()
+                    .map(|ip| SocketAddr::new(ip, port))
+                    .collect()
+            })
+            .map_err(std::io::Error::other)
+    }
+
+    async fn resolve_all(&self, host: &str, servers: &[String]) -> Result<Vec<IpAddr>> {
+        let key = servers.join(",");
+        if let Some(ips) = self.cache.get_all(host, &key).await {
+            return Ok(ips);
         }
-
-        if self.verbose_logging {
-            info!(
-                target: "bifrost_proxy::dns",
-                host = %host,
-                servers = ?dns_servers,
-                "Starting DNS resolution with custom servers"
-            );
-        }
-
-        for (index, server_str) in dns_servers.iter().enumerate() {
-            for server in server_str.split(',') {
-                let server = server.trim();
-                if server.is_empty() {
-                    continue;
+        let mut last_error = None;
+        for server in key.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+            match self.query(host, server).await {
+                Ok((ips, ttl)) => {
+                    if self.verbose_logging {
+                        info!(%host,?ips,?ttl,"configured DNS succeeded");
+                    }
+                    self.cache.put_all(host, &key, ips.clone(), ttl).await;
+                    return Ok(ips);
                 }
-
-                debug!(
-                    target: "bifrost_proxy::dns",
-                    server = %server,
-                    attempt = index + 1,
-                    total = dns_servers.len(),
-                    "Trying DNS server"
-                );
-
-                match self.resolve_with_server(host, server).await {
-                    Ok(ip) => {
-                        info!(
-                            target: "bifrost_proxy::dns",
-                            host = %host,
-                            server = %server,
-                            resolved_ip = %ip,
-                            "DNS resolution successful"
-                        );
-                        self.cache.put(host, &servers_key, ip).await;
-                        return Ok(Some(ip));
-                    }
-                    Err(e) => {
-                        warn!(
-                            target: "bifrost_proxy::dns",
-                            host = %host,
-                            server = %server,
-                            error = %e,
-                            "DNS server failed, trying next"
-                        );
-                    }
+                Err(error) => {
+                    warn!(%host,%error,stage="dns","configured resolver failed");
+                    last_error = Some(error);
                 }
             }
         }
-
-        warn!(
-            target: "bifrost_proxy::dns",
-            host = %host,
-            servers = ?dns_servers,
-            "All custom DNS servers failed, falling back to system resolver"
-        );
-
-        Ok(None)
+        Err(last_error.unwrap_or_else(|| BifrostError::Config("empty DNS server list".into())))
     }
 
-    async fn resolve_with_server(&self, host: &str, server: &str) -> Result<IpAddr> {
-        let server_type = DnsServerType::parse(server)?;
-
-        match server_type {
-            DnsServerType::Standard { addr } => self.resolve_standard(host, addr).await,
-            DnsServerType::DoH { url } => self.resolve_doh(host, &url).await,
-            DnsServerType::DoT { addr, hostname } => self.resolve_dot(host, addr, &hostname).await,
-        }
-    }
-
-    async fn resolve_standard(&self, host: &str, addr: SocketAddr) -> Result<IpAddr> {
-        let resolver = self.get_or_create_resolver(&addr.to_string()).await?;
-
+    async fn query(&self, host: &str, server: &str) -> Result<(Vec<IpAddr>, Duration)> {
+        let resolver = self.get_or_create_resolver(server).await?;
         let lookup = tokio::time::timeout(self.timeout, resolver.lookup_ip(host))
             .await
-            .map_err(|_| {
-                BifrostError::Network(format!(
-                    "DNS lookup timeout for {} using server {}",
-                    host, addr
-                ))
-            })?
-            .map_err(|e| {
-                BifrostError::Network(format!(
-                    "DNS lookup failed for {} using server {}: {}",
-                    host, addr, e
-                ))
-            })?;
-
-        lookup.iter().next().ok_or_else(|| {
-            BifrostError::Network(format!(
-                "No IP addresses found for {} using server {}",
-                host, addr
-            ))
-        })
-    }
-
-    async fn resolve_doh(&self, host: &str, url: &str) -> Result<IpAddr> {
-        debug!(
-            target: "bifrost_proxy::dns",
-            host = %host,
-            url = %url,
-            "DNS over HTTPS resolution (not yet implemented, falling back)"
-        );
-
-        Err(BifrostError::Network(format!(
-            "DNS over HTTPS not yet implemented for {}",
-            url
-        )))
-    }
-
-    async fn resolve_dot(&self, host: &str, addr: SocketAddr, hostname: &str) -> Result<IpAddr> {
-        debug!(
-            target: "bifrost_proxy::dns",
-            host = %host,
-            addr = %addr,
-            hostname = %hostname,
-            "DNS over TLS resolution (not yet implemented, falling back)"
-        );
-
-        Err(BifrostError::Network(format!(
-            "DNS over TLS not yet implemented for {}",
-            addr
-        )))
+            .map_err(|_| BifrostError::Network(format!("DNS timeout for {host}")))?
+            .map_err(|e| BifrostError::Network(format!("DNS lookup for {host} failed: {e}")))?;
+        let ips: Vec<_> = lookup.iter().collect();
+        if ips.is_empty() {
+            return Err(BifrostError::Network(format!("No addresses for {host}")));
+        }
+        Ok((
+            ips,
+            lookup
+                .valid_until()
+                .saturating_duration_since(Instant::now()),
+        ))
     }
 
     async fn get_or_create_resolver(&self, server_key: &str) -> Result<Arc<TokioResolver>> {
-        {
-            let cache = self.custom_resolvers.read().await;
-            if let Some(resolver) = cache.get(server_key) {
-                return Ok(resolver.clone());
-            }
+        if let Some(resolver) = self.custom_resolvers.read().await.get(server_key) {
+            return Ok(resolver.clone());
         }
-
-        let addr: SocketAddr = server_key.parse().map_err(|e| {
-            BifrostError::Config(format!(
-                "Invalid DNS server address '{}': {}",
-                server_key, e
-            ))
-        })?;
-
-        let mut connection = ConnectionConfig::udp();
-        connection.port = addr.port();
-        let name_server = NameServerConfig::new(addr.ip(), true, vec![connection]);
-        let config = ResolverConfig::from_parts(None, vec![], vec![name_server]);
-
-        let mut opts = ResolverOpts::default();
+        let endpoint = DnsServerType::parse(server_key)?;
+        let secure = !matches!(
+            endpoint,
+            DnsServerType::Standard { .. } | DnsServerType::Tcp { .. }
+        );
+        let (addr, connection) = dns_connection(endpoint)?;
+        let config = ResolverConfig::from_parts(
+            None,
+            vec![],
+            vec![NameServerConfig::new(addr.ip(), true, vec![connection])],
+        );
+        let mut builder =
+            TokioResolver::builder_with_config(config, TokioRuntimeProvider::default());
+        let opts = builder.options_mut();
         opts.timeout = self.timeout;
         opts.attempts = 2;
-
-        let resolver = Arc::new(Self::build_tokio_resolver(config, opts)?);
-
-        {
-            let mut cache = self.custom_resolvers.write().await;
-            cache.insert(server_key.to_string(), resolver.clone());
+        opts.use_hosts_file = hickory_resolver::config::ResolveHosts::Never;
+        opts.cache_size = 0;
+        if secure {
+            let mut roots = rustls::RootCertStore::empty();
+            roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+            roots.add_parsable_certificates(
+                bifrost_core::native_certificates_der()
+                    .iter()
+                    .map(|v| rustls::pki_types::CertificateDer::from(v.as_slice())),
+            );
+            let tls = rustls::ClientConfig::builder_with_provider(Arc::new(
+                rustls::crypto::ring::default_provider(),
+            ))
+            .with_safe_default_protocol_versions()
+            .map_err(|e| BifrostError::Config(e.to_string()))?
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+            builder = builder.with_tls_config(tls);
         }
-
-        debug!(
-            target: "bifrost_proxy::dns",
-            server = %server_key,
-            "Created new DNS resolver for server"
+        let resolver = Arc::new(
+            builder
+                .build()
+                .map_err(|e| BifrostError::Config(e.to_string()))?,
         );
-
-        Ok(resolver)
+        let mut cache = self.custom_resolvers.write().await;
+        if cache.len() >= 64 {
+            cache.clear();
+        }
+        Ok(cache.entry(server_key.into()).or_insert(resolver).clone())
     }
 
     fn build_tokio_resolver(config: ResolverConfig, opts: ResolverOpts) -> Result<TokioResolver> {
@@ -715,7 +651,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn coverage_90_custom_resolver_failures_fall_back_and_cache_resolvers() {
+    async fn configured_dns_failures_are_terminal_and_cache_resolvers() {
         let resolver = DnsResolver::new(true).with_timeout(Duration::from_millis(20));
         let servers = vec![
             " , https://127.0.0.1/dns-query".to_string(),
@@ -723,13 +659,10 @@ mod tests {
             "127.0.0.1:9".to_string(),
             "invalid-server".to_string(),
         ];
-        assert_eq!(
-            resolver
-                .resolve("coverage.invalid", &servers)
-                .await
-                .unwrap(),
-            None
-        );
+        assert!(resolver
+            .resolve("coverage.invalid", &servers)
+            .await
+            .is_err());
 
         let first = resolver
             .get_or_create_resolver("127.0.0.1:9")
@@ -769,5 +702,83 @@ mod tests {
         let stats = cache.stats().await;
         assert_eq!(stats.capacity, 1);
         assert!(stats.expired_entries <= stats.total_entries);
+    }
+
+    #[tokio::test]
+    async fn explicit_dns_uses_both_families_and_reuses_bounded_cache() {
+        let sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let servers = vec![format!("not-an-ip,udp://{}", sock.local_addr().unwrap())];
+        let server = tokio::spawn(async move {
+            for _ in 0..2 {
+                let mut input = [0u8; 1024];
+                let (_, peer) = sock.recv_from(&mut input).await.unwrap();
+                let end = input[12..].iter().position(|c| *c == 0).unwrap() + 17;
+                let qtype = input[end - 3];
+                let mut reply = input[..end].to_vec();
+                reply[2..12].copy_from_slice(&[129, 128, 0, 1, 0, 1, 0, 0, 0, 0]);
+                reply.extend_from_slice(&[192, 12, 0, qtype, 0, 1, 0, 0, 0, 30, 0]);
+                if qtype == 1 {
+                    reply.extend_from_slice(&[4, 127, 0, 0, 1]);
+                } else {
+                    assert_eq!(qtype, 28);
+                    reply.push(16);
+                    reply.extend_from_slice(&std::net::Ipv6Addr::LOCALHOST.octets());
+                }
+                sock.send_to(&reply, peer).await.unwrap();
+            }
+        });
+        let resolver = DnsResolver::new(true).with_timeout(Duration::from_secs(2));
+        let host = "cache.example.test";
+        let ips = resolver.resolve_addrs(host, 8080, &servers).await.unwrap();
+        assert!(ips.contains(&"127.0.0.1:8080".parse().unwrap()));
+        assert!(ips.contains(&"[::1]:8080".parse().unwrap()));
+        server.await.unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let stream = connect_direct(host, addr.port(), Some(&resolver), &servers)
+            .await
+            .unwrap();
+        assert_eq!(stream.peer_addr().unwrap(), addr);
+        assert_eq!(resolver.cache_stats().await.total_entries, 1);
+        assert!(connect_direct(host, 80, None, &servers).await.is_err());
+        assert!(race_addresses(vec![]).await.is_err());
+        let mut v6 = "[::1]:0".parse::<SocketAddr>().unwrap();
+        v6.set_port(addr.port());
+        assert!(race_addresses(vec![v6, v6, addr]).await.is_ok());
+        drop(listener);
+        assert!(race_addresses(vec![addr]).await.is_err());
+        assert!(resolver.resolve(host, &[",".into()]).await.is_err());
+        assert!(resolver
+            .resolve(host, &["https://dns.example.test".into()])
+            .await
+            .is_err());
+    }
+
+    #[tokio::test]
+    async fn configured_transport_does_not_need_system_bootstrap() {
+        let resolver = DnsResolver::new(false);
+        for s in [
+            "tcp://[::1]:53",
+            "udp://127.0.0.1",
+            "tls://127.0.0.1?name=resolver.test",
+            "https://resolver.test/custom?ip=::1",
+            "h3://resolver.test:8443?ip=127.0.0.1",
+            "quic://127.0.0.1?name=resolver.test",
+        ] {
+            let expected =
+                cfg!(feature = "http3") || (!s.starts_with("quic:") && !s.starts_with("h3:"));
+            assert_eq!(
+                resolver.get_or_create_resolver(s).await.is_ok(),
+                expected,
+                "{s}"
+            );
+        }
+        for port in 1000..1065 {
+            resolver
+                .get_or_create_resolver(&format!("127.0.0.1:{port}"))
+                .await
+                .unwrap();
+        }
+        assert!(resolver.custom_resolvers.read().await.len() <= 64);
     }
 }

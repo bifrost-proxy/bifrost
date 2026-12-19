@@ -3442,21 +3442,31 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c480823ed7c2c5d0f09c41020cb6b7c28029ce60ec42dc942158dcf22f8e0a4d"
 dependencies = [
  "async-trait",
+ "bytes",
  "cfg-if",
  "data-encoding",
  "futures-channel",
  "futures-io",
  "futures-util",
+ "h2",
+ "h3",
+ "h3-quinn",
  "hickory-proto",
+ "http",
  "idna",
  "ipnet",
  "jni 0.22.4",
+ "pin-project-lite",
+ "quinn",
  "rand 0.10.2",
+ "rustls",
  "thiserror 2.0.19",
  "tinyvec",
  "tokio",
+ "tokio-rustls",
  "tracing",
  "url",
+ "webpki-roots 1.0.9",
 ]
 
 [[package]]
@@ -3496,13 +3506,17 @@ dependencies = [
  "ndk-context",
  "once_cell",
  "parking_lot",
+ "quinn",
  "rand 0.10.2",
  "resolv-conf",
+ "rustls",
  "smallvec",
  "system-configuration",
  "thiserror 2.0.19",
  "tokio",
+ "tokio-rustls",
  "tracing",
+ "webpki-roots 1.0.9",
 ]
 
 [[package]]
@@ -8091,6 +8105,7 @@ version = "0.1.44"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "63e71662fa4b2a2c3a26f570f037eb95bb1f85397f3cd8076caed2f026a6d100"
 dependencies = [
+ "log",
  "pin-project-lite",
  "tracing-attributes",
  "tracing-core",

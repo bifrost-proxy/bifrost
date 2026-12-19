@@ -663,7 +663,15 @@ fn validate_single_protocol_value(
         "reqdelay" | "resdelay" => validate_delay_value(clean_value, line_num, start_col, end_col),
         "reqspeed" | "resspeed" => validate_speed_value(clean_value, line_num, start_col, end_col),
         "method" => validate_http_method(clean_value, line_num, start_col, end_col),
-        "dns" => validate_ip_address(clean_value, line_num, start_col, end_col),
+        "dns" => clean_value.split(',').find_map(|v| {
+            crate::dns_endpoint::DnsServerType::validate(v.trim())
+                .err()
+                .map(|error| {
+                    ParseError::with_range(line_num, start_col, end_col, error.to_string())
+                        .with_code("E016")
+                        .with_severity(ParseErrorSeverity::Error)
+                })
+        }),
         "host" | "xhost" | "hosts" | "tunnel" => {
             validate_host_port(clean_value, line_num, start_col, end_col)
         }
@@ -1553,6 +1561,106 @@ fn validate_breakpoint(
     )
 }
 
+// Control statements and unresolved set references must never act as a
+// catch-all matcher. The runtime replaces only declared set references.
+struct Declaration;
+impl crate::matcher::Matcher for Declaration {
+    fn matches(&self, _: &str, _: &str, _: &str) -> crate::matcher::MatchResult {
+        crate::matcher::MatchResult::not_matched()
+    }
+    fn is_negated(&self) -> bool {
+        false
+    }
+    fn priority(&self) -> i32 {
+        0
+    }
+}
+
+fn network_name(name: &str) -> bool {
+    (1..=64).contains(&name.len())
+        && name
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
+}
+
+fn parse_declaration(parts: &[String], line: &str) -> Result<Option<Rule>> {
+    let err = || BifrostError::Parse("Invalid standalone network directive, name, or value".into());
+    let Some((index, protocol, value)) = parts.iter().enumerate().find_map(|(i, part)| {
+        let (op, value) = part.split_once("://")?;
+        let protocol = Protocol::parse(op)?;
+        matches!(
+            protocol,
+            Protocol::Enable | Protocol::Disable | Protocol::Node | Protocol::Subscribe
+        )
+        .then_some((i, protocol, value))
+    }) else {
+        return Ok(None);
+    };
+    let name = match protocol {
+        Protocol::Enable | Protocol::Disable => {
+            if parts.len() != 1
+                || !value
+                    .split([',', '|'])
+                    .all(|v| matches!(v, "processInfo" | "sniff" | "autoSelect" | "subscription"))
+            {
+                return Err(err());
+            }
+            ""
+        }
+        _ => {
+            if index != 1 || parts.len() != 2 || !network_name(&parts[0]) {
+                return Err(err());
+            }
+            if protocol == Protocol::Node {
+                let Some((scheme, endpoint)) = value.split_once("://") else {
+                    return Err(err());
+                };
+                let valid = match scheme {
+                    "trojan" | "shadowsocks" => valid_tunnel_target(endpoint),
+                    "http" | "https" => url::Url::parse(value).is_ok_and(|url| {
+                        url.host().is_some()
+                            && url.port() != Some(0)
+                            && url.path() == "/"
+                            && url.query().is_none()
+                            && url.fragment().is_none()
+                            && url.username().is_empty()
+                            && url.password().is_none()
+                    }),
+                    _ => false,
+                };
+                if !valid {
+                    return Err(BifrostError::Parse(INVALID_TUNNEL_TARGET.into()));
+                }
+            } else {
+                let (src, interval) = value.rsplit_once("|").unwrap_or((value, "3600"));
+                let url = url::Url::parse(src).map_err(|_| err())?;
+                let local = matches!(url.host(),Some(url::Host::Ipv4(ip)) if ip.is_loopback())
+                    || matches!(url.host(),Some(url::Host::Ipv6(ip)) if ip.is_loopback());
+                if (url.scheme() != "https" && !(local && url.scheme() == "http"))
+                    || url.host().is_none()
+                    || !url.username().is_empty()
+                    || url.password().is_some()
+                    || url.fragment().is_some()
+                    || url.port() == Some(0)
+                    || !interval
+                        .parse::<u64>()
+                        .is_ok_and(|n| (if local { 2 } else { 60 }..=86400).contains(&n))
+                {
+                    return Err(err());
+                }
+            }
+            parts[0].as_str()
+        }
+    };
+    Ok(Some(Rule::new(
+        name.into(),
+        Arc::new(Declaration),
+        protocol,
+        value.into(),
+        line.into(),
+    )))
+}
+
 fn parse_line_with_values(line: &str, values: &HashMap<String, String>) -> Result<Vec<Rule>> {
     let line = line.trim();
 
@@ -1570,6 +1678,10 @@ fn parse_line_with_values(line: &str, values: &HashMap<String, String>) -> Resul
     let parts = split_rule_parts(&line);
     if parts.is_empty() {
         return Ok(vec![]);
+    }
+
+    if let Some(declaration) = parse_declaration(&parts, &line)? {
+        return Ok(vec![declaration]);
     }
 
     let (patterns, mut protocol_values, include_filters, exclude_filters, line_props) =
@@ -1636,11 +1748,21 @@ fn parse_line_with_values(line: &str, values: &HashMap<String, String>) -> Resul
 
     let mut rules = Vec::new();
     for pattern in patterns {
-        let matcher = parse_pattern(&pattern)
-            .map_err(|e| BifrostError::Parse(format!("Invalid pattern '{}': {}", pattern, e)))?;
-        let matcher = Arc::from(matcher);
-
+        let matcher: Arc<dyn crate::matcher::Matcher> =
+            if let Some(name) = pattern.strip_prefix("set://") {
+                if !network_name(name) {
+                    return Err(BifrostError::Parse("Invalid set name".into()));
+                }
+                Arc::new(Declaration)
+            } else {
+                Arc::from(parse_pattern(&pattern).map_err(|e| {
+                    BifrostError::Parse(format!("Invalid pattern '{}': {}", pattern, e))
+                })?)
+            };
         for (protocol, value) in &protocol_values {
+            if *protocol == Protocol::Select && !network_name(value) {
+                return Err(BifrostError::Parse("Invalid selection group".into()));
+            }
             let rule = Rule::new(
                 pattern.clone(),
                 Arc::clone(&matcher),
@@ -2358,7 +2480,7 @@ fn unknown_protocol_scheme(token: &str) -> Option<String> {
     let caps = PROTOCOL_REGEX.captures(token)?;
     let scheme = caps.get(1)?.as_str();
     // Real URL schemes are valid patterns (e.g. `http://host/path`), never E002.
-    if matches!(scheme, "http" | "https" | "ws" | "wss") {
+    if matches!(scheme, "http" | "https" | "ws" | "wss" | "set") {
         return None;
     }
     if Protocol::parse(scheme).is_some() {
@@ -4621,6 +4743,10 @@ x-custom: value
     fn test_validate_dns_ip() {
         assert!(validate_rules("api.test dns://192.168.1.1").is_empty());
         assert!(validate_rules("api.test dns://::1").is_empty());
+        assert!(!validate_rules("api.test dns://https://dns.example/dns-query").is_empty());
+        assert!(
+            validate_rules("api.test dns://https://dns.example/dns-query?ip=192.0.2.1").is_empty()
+        );
         let bad = validate_rules("api.test dns://999.1.1.1");
         assert!(
             first_error_with_code(&bad, "E016").is_some(),
@@ -5344,5 +5470,63 @@ x-custom: value
             .unwrap_or_else(|| panic!("expected E010 error: {:?}", result));
         assert_eq!(e010.severity, ParseErrorSeverity::Error);
         assert!(!result.valid, "a blocking value error must invalidate");
+    }
+}
+
+#[cfg(test)]
+mod network_directives {
+    use super::*;
+    #[test]
+    fn standalone_switches_and_typed_declarations() {
+        for text in [
+            "enable://sniff,processInfo",
+            "disable://subscription|autoSelect",
+            "a node://http://127.0.0.1:9000",
+            "a node://trojan://[::1]:443?env=ONE",
+            "v subscribe://https://example.test/v",
+            "v subscribe://http://127.0.0.1/list|2",
+            "set://v select://a",
+        ] {
+            let rules = parse_rules(text).unwrap();
+            assert_eq!(rules.len(), 1, "{text}");
+            assert!(!rules[0].matcher.matches("http://a/", "a", "/").matched);
+            assert_eq!(rules[0].priority(), 0);
+            assert!(!rules[0].is_negated());
+            assert!(
+                validate_rules(text).is_empty(),
+                "{text} {:?}",
+                validate_rules(text)
+            );
+        }
+        for text in [
+            "enable://",
+            "disable://bogus",
+            "enable://sniff host://a",
+            "* disable://processInfo",
+            "a node://bad",
+            "a node://http://user@host",
+            "a node://other://host",
+            "a node://trojan://a:123",
+            "a subscribe://http://remote.test/data",
+            "a subscribe://https://a|1",
+            "a subscribe://bad",
+            "set://* select://east",
+            "* select://",
+            "* select://a.b",
+            "host://localhost",
+        ] {
+            assert!(parse_rules(text).is_err(), "{text}");
+        }
+        for endpoint in [
+            "127.0.0.1:5555",
+            "tcp://[::1]:8053",
+            "tls://127.0.0.1:853?name=resolver.test",
+            "https://127.0.0.1:8443/dns-query",
+        ] {
+            assert!(
+                validate_rules(&format!("*.test dns://{endpoint}")).is_empty(),
+                "{endpoint}"
+            );
+        }
     }
 }

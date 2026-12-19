@@ -50,11 +50,22 @@ fn http_name(data: &[u8]) -> Result<Option<String>, ()> {
 pub(super) async fn tcp_name(
     reader: &mut (impl AsyncRead + Unpin),
     prefix: &mut Vec<u8>,
+    standard_port: bool,
 ) -> io::Result<Option<String>> {
     tokio::time::timeout(Duration::from_millis(500), async {
         let mut buf = [0; 2048];
         while prefix.len() < LIMIT {
-            let n = reader.read(&mut buf).await?;
+            // Server-first protocols on additional ports should not wait
+            // through the entire fragmented ClientHello budget.
+            let n = if !standard_port && prefix.is_empty() {
+                match tokio::time::timeout(Duration::from_millis(100), reader.read(&mut buf)).await
+                {
+                    Ok(result) => result?,
+                    Err(_) => return Ok(None),
+                }
+            } else {
+                reader.read(&mut buf).await?
+            };
             if n == 0 {
                 break;
             }
@@ -270,6 +281,19 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn additional_ports_bound_the_server_first_wait() {
+        let (_tx, mut rx) = tokio::io::duplex(256);
+        let mut prefix = Vec::new();
+        let start = tokio::time::Instant::now();
+        assert!(tcp_name(&mut rx, &mut prefix, false)
+            .await
+            .unwrap()
+            .is_none());
+        assert!(prefix.is_empty());
+        assert!(start.elapsed() < Duration::from_millis(150));
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn prefix_survives_tls_http_timeout_and_invalid_input() {
         let mut connection =
             rustls::ClientConnection::new(Arc::new(config()), "chat.example".try_into().unwrap())
@@ -283,7 +307,10 @@ mod tests {
         tokio::spawn(async move { tx.write_all(&copy).await.unwrap() });
         let mut prefix = vec![];
         assert_eq!(
-            tcp_name(&mut rx, &mut prefix).await.unwrap().as_deref(),
+            tcp_name(&mut rx, &mut prefix, true)
+                .await
+                .unwrap()
+                .as_deref(),
             Some("chat.example")
         );
         assert_eq!(prefix, hello);
@@ -300,7 +327,7 @@ mod tests {
         ] {
             let mut prefix = vec![];
             assert_eq!(
-                tcp_name(&mut &bytes[..], &mut prefix)
+                tcp_name(&mut &bytes[..], &mut prefix, false)
                     .await
                     .unwrap()
                     .as_deref(),
@@ -311,7 +338,7 @@ mod tests {
         let (mut tx, mut rx) = tokio::io::duplex(32);
         tx.write_all(&hello[..8]).await.unwrap();
         let mut prefix = vec![];
-        assert_eq!(tcp_name(&mut rx, &mut prefix).await.unwrap(), None);
+        assert_eq!(tcp_name(&mut rx, &mut prefix, true).await.unwrap(), None);
         assert_eq!(prefix, hello[..8]);
     }
 
