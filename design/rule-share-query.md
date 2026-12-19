@@ -20,7 +20,7 @@ Bifrost 用户经常需要把一条本地规则临时分发给其它同事、AI 
 - `POST /_bifrost/api/rules/share-confirm` 必须校验 payload、target_url 与浏览器上下文 CSRF；请求体不要求 `confirmation` 字段。
 - 用户确认后创建或复用 My Rule。
 - 确认导入成功后立即启用目标规则，并禁用其它 My Rules（Default 全局规则不受影响）。
-- 同名同内容不创建新规则；同名不同内容创建 `share/<name> 2` 递增名称。
+- 同名同内容不创建新规则；同名不同内容创建 `share/<name>-2` 递增名称。
 - Web UI 规则列表右键支持 Share，CLI `bifrost rule share <name> <target_url>` 也能生成同一套链接。
 - 成功导入后 Web UI 或 notification 展示用户可见提示（`notification_type = rule_share_imported`）。
 - 退出分享 env 时通过 `exit_rule_share_env` 恢复用户此前的 enabled 集合。
@@ -47,7 +47,7 @@ Bifrost 用户经常需要把一条本地规则临时分发给其它同事、AI 
 
 ### 分享链接的独立命名空间
 
-导入落盘的规则统一放在 `share/` 命名空间下，例如 `share/local-api`、`share/local-api 2`。这样保证：
+导入落盘的规则统一放在 `share/` 命名空间下，例如 `share/local-api`、`share/local-api-2`。这样保证：
 
 - 用户已有的普通 My Rule `local-api` 不会被静默覆盖。
 - CLI/Web/Agent 再次分享 `share/...` 规则时，能通过 description 里的 `bifrost-rule-share-name=` / `bifrost-rule-share-sha256=` 标记还原原始分享名和内容 hash（详见 `bifrost_core::rule_share::share_payload_name_from_rule`）。
@@ -106,12 +106,15 @@ if admin_state is Some:
 return Invalid("confirmation unavailable")         # admin 不可用时展示错误
 ```
 
-### 命名选择算法（`resolve_final_name`）
+### 分享导入和同步命名
 
-1. 基础名 `share/<source_name>`；索引 1 使用基础名。
-2. 若基础名不存在则直接创建。
-3. 若已存在，比较 description 中的 `bifrost-rule-share-name` 与 `bifrost-rule-share-sha256`：完全一致则复用；否则 index 递增到 `share/<source_name> 2`。
-4. 上限 1000 作为防御性阈值，避免异常目录导致无限循环。
+1. `crates/bifrost-storage/src/rules/share.rs` 统一生成和识别候选名。先用原始分享名、规范化内容的 SHA-256 标记和候选名查找已有导入。即使前面的编号已空出，再次打开同一链接仍复用原来的规则。
+2. 保留 `share/` 和合法源名。空白及同步服务禁止的字符用连字符替换。发生重名时，从 `-2` 起递增，跳过已占用的名称。源名本身的数字属于原名，再次分享从描述中恢复原名。
+3. 完整名称按 40 个字符的兼容上限生成，同时为百分号编码后的文件名和扩展名预留空间。截短只作用于源名部分。创建文件时禁止覆盖已有目标。
+4. 服务器同步前，只对有来源和内容标记、未绑定且名称仍符合旧版生成格式的本地导入修正不合规名称。保留原编号起点，避开本地及当前账号远端已有名称，同步更新分享环境快照。先落盘再上传，失败重试沿用同一名称和本地 ID。已有合法名称与独立远端同名时仍报告冲突。
+5. 创建规则遇到 HTTP 404 且业务码为 `-10002` 时，保留规则名、业务码和校验消息，停止跨账号回退。单条规则失败不阻止同批其他规则同步。
+
+验证包含导入和旧版本迁移单测、`test_rule_share_query.sh` 的本地严格同步 mock，以及 `test_sync_partial_rule_failure_e2e.sh` 的部分失败检查。第一轮复查名称边界和复用，第二轮复查绑定、失败重试与 CLI 状态。
 
 ## CLI + Web + Admin API
 
@@ -185,7 +188,7 @@ return Invalid("confirmation unavailable")         # admin 不可用时展示错
 
 ### E2E 测试
 
-- `e2e-tests/tests/test_rule_share_query.sh`：真实启动 Bifrost + curl 代理，覆盖裸域名经 HTTP 代理导入、HTTPS TLS 解包路径导入、带 `@规则引用` 的内容、重复访问不创建副本、同名不同内容创建递增 `share/<name> 2`、对其它 My Rules 独占启用。
+- `e2e-tests/tests/test_rule_share_query.sh`：真实启动 Bifrost + curl 代理，覆盖裸域名经 HTTP 代理导入、HTTPS TLS 解包路径导入、带 `@规则引用` 的内容、重复访问不创建副本、同名不同内容创建递增 `share/<name>-2`、对其它 My Rules 独占启用。
 - `e2e-tests/tests/test_rule_share_confirm_browser.sh`：真实 Chromium-family DevTools 打开确认页，无需填写 hash 点击 Apply Rule，跳回 clean URL；脚本优先使用 `CHROME_BIN`，否则使用 Playwright `@playwright/test` 的 Chromium executable，CI 仅安装 `chromium-headless-shell` 时从 Playwright browser cache 中查找 headless shell，再 fallback 到系统 Chrome/Edge/Chromium；测试结束时 Chrome profile 临时目录被 helper 短暂占用不能把已通过业务断言误报为 E2E 失败。
 
 Rust `crates/bifrost-e2e/src/tests/rule_share_query.rs` 未落地（planned as of 2026-07-02），当前由上述 shell 脚本覆盖等价语义。
@@ -200,7 +203,7 @@ Rust `crates/bifrost-e2e/src/tests/rule_share_query.rs` 未落地（planned as o
 - TC-RSQ-04：GET/HEAD 访问分享链接后重定向到本机确认页，再回到 clean URL。
 - TC-RSQ-05：导入成功后 Web UI 或 notification 展示最终规则名提示。
 - TC-RSQ-06：重复刷新同一链接不创建重复规则。
-- TC-RSQ-07：同名不同内容创建递增规则名 `share/<name> 2`。
+- TC-RSQ-07：同名不同内容创建递增规则名 `share/<name>-2`。
 - TC-RSQ-08：Web UI 右键 Share 生成并复制链接。
 - TC-RSQ-09：HTTPS TLS 解包路径分享链接同样命中确认页。
 - TC-RSQ-10：Exit share env 后 My Rules 恢复到进入分享前的 enabled 集合。
@@ -221,7 +224,7 @@ Rust `crates/bifrost-e2e/src/tests/rule_share_query.rs` 未落地（planned as o
 - 复跑 E2E：`BIFROST_BIN=./target/debug/bifrost bash e2e-tests/tests/test_rule_share_query.sh` + `test_rule_share_confirm_browser.sh`。
 - 跑 `cargo test --workspace --all-features` 与 `cargo clippy --workspace --all-targets --all-features -- -D warnings`。
 
-若任一轮仍发现代理绕过确认页写入规则、hash 校验失败仍成功导入、Default 被 exclusive 关掉、`share/<name> N` 覆盖用户原有规则、退出分享 env 未恢复现场，必须追加第 3 轮。
+若任一轮仍发现代理绕过确认页写入规则、hash 校验失败仍成功导入、Default 被 exclusive 关掉、`share/<name>-N` 覆盖用户原有规则、退出分享 env 未恢复现场，必须追加第 3 轮。
 
 ## 风险与决策
 

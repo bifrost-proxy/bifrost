@@ -500,6 +500,21 @@ impl SyncHttpClient {
         })?;
 
         if !status.is_success() {
+            // A create validation failure belongs to this account. Keep the
+            // business error visible without falling back to another provider.
+            if kind == RequestKind::RuleCreate && status == reqwest::StatusCode::NOT_FOUND {
+                if let Ok(ApiEnvelope {
+                    code: -10002,
+                    message,
+                    ..
+                }) = serde_json::from_str::<ApiEnvelope<serde_json::Value>>(&response_text)
+                {
+                    return Err(BifrostError::Rule(format!(
+                        "sync server rejected rule (HTTP 404, code -10002): {}",
+                        truncate_for_log(&message, 500)
+                    )));
+                }
+            }
             let preview = truncate_for_log(&response_text, 500);
             tracing::error!(
                 target: "bifrost_sync::client",

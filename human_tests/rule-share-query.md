@@ -9,9 +9,9 @@ Rule Share Query 允许 Web UI 或 CLI 把规则编码到任意 HTTP/HTTPS URL �
 ## 前置条件
 
 - 使用独立临时数据目录，避免污染真实配置。
-- 启动 Bifrost 时必须设置 `BIFROST_SYNC_DISABLE_AUTO_LOGIN_PROMPT=1`，并使用 `--no-system-proxy`。
+- 启动 Bifrost 时必须设置 `BIFROST_DISABLE_TRAY=1` 和 `BIFROST_SYNC_DISABLE_AUTO_LOGIN_PROMPT=1`，并使用 `--no-system-proxy`。
 - 使用 `cargo run --bin bifrost -- start -p <PORT> --host 127.0.0.1 --no-system-proxy --no-intercept --intercept-include a.com` 启动测试服务。
-- 临时数据目录的 `config.toml` 必须显式设置 `[sync] enabled = false` 和 `auto_sync = false`，避免测试导入同步到真实远端规则。
+- 除 TC-RSQ-15 使用本地 mock 外，临时数据目录的 `config.toml` 必须显式设置 `[sync] enabled = false` 和 `auto_sync = false`，避免测试导入同步到真实远端规则。
 - 使用一个本地 HTTP fixture 作为目标网站，例如 `python3 -m http.server <TARGET_PORT>`。
 
 ## 测试用例列表
@@ -53,7 +53,7 @@ Rule Share Query 允许 Web UI 或 CLI 把规则编码到任意 HTTP/HTTPS URL �
 
 预期结果：
 - 规则列表中只有一条对应规则。
-- 没有创建 `规则名 2` 之类的重复规则。
+- 没有创建 `规则名-2` 之类的重复规则。
 
 ### TC-RSQ-04 同名不同内容创建后缀规则并禁用旧个人规则
 
@@ -64,22 +64,22 @@ Rule Share Query 允许 Web UI 或 CLI 把规则编码到任意 HTTP/HTTPS URL �
 4. 执行 `cargo run --bin bifrost -- rule list`。
 
 预期结果：
-- 规则列表中同时存在 `share/规则名` 和 `share/规则名 2`。
+- 规则列表中同时存在 `share/规则名` 和 `share/规则名-2`。
 - 原规则处于 disabled 状态。
-- `share/规则名 2` 处于 enabled 状态。
-- 再次访问第二条分享链接后仍只有 `share/规则名` 和 `share/规则名 2`，不会创建 `share/规则名 3`。
+- `share/规则名-2` 处于 enabled 状态。
+- 再次访问第二条分享链接后仍只有 `share/规则名` 和 `share/规则名-2`，不会创建 `share/规则名-3`。
 
 ### TC-RSQ-05 已导入 share 规则再次分享时剥掉命名空间
 
 操作步骤：
-1. 在 TC-RSQ-04 后，对 `share/规则名 2` 执行 `cargo run --bin bifrost -- rule share "share/规则名 2" http://127.0.0.1:<TARGET_PORT>/hello`。
+1. 在 TC-RSQ-04 后，对 `share/规则名-2` 执行 `cargo run --bin bifrost -- rule share "share/规则名-2" http://127.0.0.1:<TARGET_PORT>/hello`。
 2. 通过代理访问生成的新分享链接，并在确认页点击 Apply Rule。
 3. 执行 `cargo run --bin bifrost -- rule list`。
 
 预期结果：
 - CLI 能成功生成分享链接，说明 payload 名称没有携带协议不允许的 `/`。
-- 再次访问该链接后规则列表仍只有 `share/规则名` 和 `share/规则名 2`。
-- `share/规则名 2` 仍处于 enabled 状态，不会创建 `share/规则名 2 2`。
+- 再次访问该链接后规则列表仍只有 `share/规则名` 和 `share/规则名-2`。
+- `share/规则名-2` 仍处于 enabled 状态，不会创建 `share/规则名-2-2`。
 
 ### TC-RSQ-06 Admin API 创建分享链接
 
@@ -205,6 +205,15 @@ Rule Share Query 允许 Web UI 或 CLI 把规则编码到任意 HTTP/HTTPS URL �
 - 停止测试 Bifrost 进程。
 - 停止本地 HTTP fixture。
 - 删除临时 `BIFROST_DATA_DIR`。
+
+### TC-RSQ-15 同名分享规则同步与校验错误
+
+1. 启动只监听回环地址的严格 mock，可使用 `e2e-tests/mock_servers/rule_share_sync.py` 的 Handler。隔离配置中仅启用该服务，使用合成会话，先关闭自动同步。
+2. 在 Chrome 依次确认两条同名不同内容的分享，重复确认第二条并从该副本再次分享。记录本地 ID 和内容。旧版的第二条带空格和数字，创建时会收到 HTTP 404、业务码 `-10002`。
+3. 打开自动同步，检查两条 POST、绑定 ID 和内容。经 `POST /api/sync/run` 再次同步，核对本地规则、远端 ID 和请求次数。
+4. 通过管理 API 新建一条名称含空格的普通合成规则并同步，核对 `/api/sync/status` 和 `bifrost sync status`。
+
+预期两条导入以 `share/demo`、`share/demo-2` 各创建一次，保留各自内容和本地 ID，重复操作不新增副本。普通规则的校验失败保留原名和本地状态，两处状态均显示规则名、HTTP 404、业务码和校验原因，成功规则仍绑定原 ID。
 
 ## 执行记录
 
