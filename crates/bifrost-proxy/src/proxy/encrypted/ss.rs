@@ -382,11 +382,12 @@ impl Listener {
         let server = Arc::new(self);
         let mut tasks = JoinSet::new();
         let mut flows = HashMap::<_, mpsc::Sender<Vec<u8>>>::new();
+        let mut backoff = super::accept::Backoff::default();
         let mut replies = HashMap::<_, Arc<UdpReplies>>::new();
         let mut packet = vec![0; MAXIMUM_UDP_PAYLOAD_SIZE];
         loop {
             tokio::select! {
-                accepted = server.tcp.accept(), if tasks.len() < MAX_SESSIONS => {
+                accepted = backoff.accept(|| server.tcp.accept()), if tasks.len() < MAX_SESSIONS => {
                     let (stream, _) = accepted?;
                     let _ = stream.set_nodelay(true);
                     tasks.spawn(server.clone().relay_tcp(stream));

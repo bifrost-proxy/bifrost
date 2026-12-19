@@ -245,6 +245,7 @@ pub(crate) async fn serve(
         .map(|(_, password)| token(&password))
         .collect::<io::Result<_>>()?;
     let mut sessions = JoinSet::<io::Result<()>>::new();
+    let mut backoff = super::accept::Backoff::default();
     loop {
         tokio::select! {
             Some(done) = sessions.join_next(), if !sessions.is_empty() => {
@@ -254,7 +255,7 @@ pub(crate) async fn serve(
                     Err(error) => tracing::warn!("Trojan session task failed: {error}"),
                 }
             }
-            incoming = listener.accept(), if sessions.len() < MAX_CONNECTIONS => {
+            incoming = backoff.accept(|| listener.accept()), if sessions.len() < MAX_CONNECTIONS => {
                 let (tcp, client) = incoming?;
                 let _ = tcp.set_nodelay(true);
                 let rules = rules.clone();
