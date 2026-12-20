@@ -5,7 +5,7 @@ use crate::proxy::http::{
     connect_via_upstream_http_proxy_tunnel, format_connection_endpoint, proxy_transport,
 };
 use crate::proxy::socks::EncryptedFlows;
-use crate::server::RulesResolver;
+use crate::server::{ResolvedRules, RulesResolver};
 
 use shadowsocks::relay::socks5::Address;
 use std::{
@@ -131,6 +131,25 @@ fn transport(rule: Option<&str>) -> &'static str {
     }
 }
 
+fn resolve(rules: &dyn RulesResolver, host: &str, port: u16, udp: bool) -> ResolvedRules {
+    let scheme = if port == 443 { "https" } else { "http" };
+    let endpoint = format_connection_endpoint(host, port);
+    rules.resolve(
+        &format!("{scheme}://{endpoint}/"),
+        if udp { "GET" } else { "CONNECT" },
+    )
+}
+
+fn accepts_hint(resolved: &ResolvedRules) -> bool {
+    !resolved.route_unavailable
+        && !resolved.subscription_unavailable
+        && resolved.proxy.is_none()
+        && resolved.host.is_none()
+        && !resolved.ignored.all
+}
+
+type Route = (Option<String>, Vec<String>, crate::SelectionFeedback);
+
 // Match the same scheme and authority as SOCKS, before any local DNS lookup.
 // The client address is untrusted and may also become an HTTP CONNECT authority.
 fn select_route(
@@ -138,7 +157,7 @@ fn select_route(
     target: &mut Address,
     udp: bool,
     hint: Option<&str>,
-) -> io::Result<(Option<String>, Vec<String>, crate::SelectionFeedback)> {
+) -> io::Result<Route> {
     let host = target.host();
     if matches!(target, Address::DomainNameAddress(..))
         && (host.is_empty()
@@ -148,25 +167,15 @@ fn select_route(
     {
         return Err(ErrorKind::InvalidInput.into());
     }
-    let port = target.port();
-    let scheme = if port == 443 { "https" } else { "http" };
-    let resolve = |name: &str| {
-        let endpoint = format_connection_endpoint(name, port);
-        rules.resolve(
-            &format!("{scheme}://{endpoint}/"),
-            if udp { "GET" } else { "CONNECT" },
-        )
-    };
-    let mut resolved = resolve(&host);
-    // A hint can select a route, but cannot override an explicit IP decision.
-    if let Some(name) = hint.filter(|_| {
-        !resolved.route_unavailable
-            && resolved.proxy.is_none()
-            && resolved.host.is_none()
-            && !resolved.ignored.all
-    }) {
-        resolved = resolve(name);
+    let mut resolved = resolve(rules, &host, target.port(), udp);
+    if let Some(name) = hint.filter(|_| accepts_hint(&resolved)) {
+        resolved = resolve(rules, name, target.port(), udp);
     }
+    finish_route(target, resolved)
+}
+
+fn finish_route(target: &mut Address, resolved: ResolvedRules) -> io::Result<Route> {
+    let port = target.port();
     resolved.check_route().map_err(io::Error::other)?;
     if resolved.ignored.all {
         return Ok((None, vec![], None));
@@ -210,8 +219,17 @@ pub(super) async fn dial(
     mut target: Address,
     hint: Option<&str>,
 ) -> io::Result<proxy_transport::ProxyStream> {
+    let route = select_route(rules, &mut target, false, hint)?;
+    dial_route(dns, target, hint, route).await
+}
+
+async fn dial_route(
+    dns: &DnsResolver,
+    target: Address,
+    hint: Option<&str>,
+    (rule, servers, feedback): Route,
+) -> io::Result<proxy_transport::ProxyStream> {
     let started = Instant::now();
-    let (rule, servers, feedback) = select_route(rules, &mut target, false, hint)?;
     let host = target.host();
     let selected = transport(rule.as_deref());
     let result = match rule {
@@ -231,6 +249,41 @@ pub(super) async fn dial(
         "encrypted route"
     );
     result
+}
+
+// TCPResponse is a single final status. A waiting client cannot supply
+// Host/SNI after success to decide which upstream should have been dialled.
+pub(super) async fn hysteria_connect(
+    inbound: &mut (impl AsyncRead + Unpin),
+    rules: &dyn RulesResolver,
+    dns: &DnsResolver,
+    mut target: Address,
+) -> io::Result<(proxy_transport::ProxyStream, Vec<u8>)> {
+    let mut prefix = Vec::new();
+    let standard = matches!(target.port(), 80 | 443);
+    let mut hint = None;
+    let route = if matches!(target, Address::SocketAddress(_))
+        && rules.network_features().sniff.unwrap_or(standard)
+    {
+        let ip = resolve(rules, &target.host(), target.port(), false);
+        if !accepts_hint(&ip) || ip.name_independent_route {
+            finish_route(&mut target, ip)?
+        } else {
+            // Sniffing supplies an optional hint. A client waiting for the
+            // final status has only supplied an IP, so apply the normal IP
+            // policy. Recheck it after the read even if a name arrived.
+            hint = sniff::tcp_name(inbound, &mut prefix, standard).await?;
+            select_route(rules, &mut target, false, hint.as_deref())?
+        }
+    } else {
+        select_route(rules, &mut target, false, None)?
+    };
+    let upstream = timeout(
+        CONNECT_TIMEOUT,
+        dial_route(dns, target, hint.as_deref(), route),
+    )
+    .await??;
+    Ok((upstream, prefix))
 }
 
 pub(super) async fn connect(
@@ -390,6 +443,15 @@ impl RulesResolver for Scoped {
         if snapshot.broken {
             return blocked();
         }
+        // An empty automatic policy cannot select a different exit. Other
+        // protocols never need this extra lookup to send a TCP status.
+        let by_name = self.protocol == "hysteria2"
+            && !snapshot.document.routes.is_empty()
+            && snapshot.document.bindings.iter().any(|binding| {
+                binding.protocol == self.protocol
+                    && binding.user == self.user
+                    && binding.target == "auto"
+            });
         if !snapshot.document.bindings.is_empty() {
             let Ok(parsed) = url::Url::parse(url) else {
                 return blocked();
@@ -403,7 +465,12 @@ impl RulesResolver for Scoped {
                 .observe(&snapshot, self.protocol, &self.user, &d);
             match d.target {
                 "deny" => return blocked(),
-                "direct" => return Default::default(),
+                "direct" => {
+                    return ResolvedRules {
+                        name_independent_route: !by_name,
+                        ..Default::default()
+                    }
+                }
                 "inherit" => {}
                 _ => {
                     return crate::server::ResolvedRules {
@@ -413,8 +480,11 @@ impl RulesResolver for Scoped {
                 }
             }
         }
-        self.base
-            .resolve_with_context(url, method, headers, cookies)
+        let mut result = self
+            .base
+            .resolve_with_context(url, method, headers, cookies);
+        result.name_independent_route &= !by_name;
+        result
     }
 }
 
@@ -431,7 +501,10 @@ mod tests {
         let path = env.data_dir().join("policies.json");
         std::fs::write(&path,r#"{"revision":1,"history":[],"document":{
            "nodes":[{"id":"edge","endpoint":"trojan://example.org:443","credential":"EDGE"}],
-           "bindings":[{"protocol":"ss","user":"same","target":"deny"},{"protocol":"trojan","user":"same","target":"edge"},{"protocol":"trojan","user":"other","target":"direct"}]}}"#).unwrap();
+           "sets":[{"id":"names","entries":["route.test"]}],
+           "groups":[{"id":"devices","options":["edge"],"default":"edge","mode":"fixed"}],
+           "routes":[{"set":"names","group":"devices"}],
+           "bindings":[{"protocol":"hysteria2","user":"mobile","target":"auto"},{"protocol":"ss","user":"same","target":"deny"},{"protocol":"trojan","user":"same","target":"edge"},{"protocol":"trojan","user":"other","target":"direct"}]}}"#).unwrap();
         let center = Arc::new(bifrost_admin::policy::Center::open(env.data_dir()));
         let pick = |protocol, user| {
             scoped(
@@ -442,6 +515,28 @@ mod tests {
             )
         };
         let url = "https://example.com/";
+        assert!(
+            !pick("hysteria2", "mobile")
+                .resolve(url, "CONNECT")
+                .name_independent_route
+        );
+        assert!(
+            pick("hysteria2", "unbound")
+                .resolve(url, "CONNECT")
+                .name_independent_route
+        );
+        assert!(
+            pick("trojan", "other")
+                .resolve(url, "CONNECT")
+                .name_independent_route
+        );
+        assert_eq!(
+            pick("hysteria2", "mobile")
+                .resolve("https://route.test/", "CONNECT")
+                .proxy
+                .as_deref(),
+            Some("trojan://example.org:443?env=EDGE")
+        );
         let active = pick("trojan", "same");
         assert_eq!(
             active.resolve(url, "CONNECT").proxy.as_deref(),
@@ -456,6 +551,20 @@ mod tests {
         );
         assert!(active.resolve("invalid", "GET").route_unavailable);
         assert!(active.network_features().sniff.is_none());
+        std::fs::write(
+            &path,
+            r#"{"revision":2,"history":[],"document":{
+            "bindings":[{"protocol":"hysteria2","user":"mobile","target":"auto"}]}}"#,
+        )
+        .unwrap();
+        let empty = Arc::new(bifrost_admin::policy::Center::open(env.data_dir()));
+        let auto = scoped(
+            Arc::new(crate::server::NoOpRulesResolver),
+            empty,
+            "hysteria2",
+            "mobile",
+        );
+        assert!(auto.resolve(url, "CONNECT").name_independent_route);
         std::fs::write(&path, "invalid").unwrap();
         let broken = Arc::new(bifrost_admin::policy::Center::open(env.data_dir()));
         assert!(
@@ -730,5 +839,40 @@ mod tests {
                 .await
                 .is_err()
         );
+    }
+
+    #[tokio::test]
+    async fn hysteria_fixed_ip_does_not_read_before_status() {
+        struct Fixed(SocketAddr);
+        impl RulesResolver for Fixed {
+            fn resolve_with_context(
+                &self,
+                url: &str,
+                _: &str,
+                _: &HashMap<String, String>,
+                _: &HashMap<String, String>,
+            ) -> ResolvedRules {
+                assert_eq!(url, "http://127.0.0.1:80/");
+                ResolvedRules {
+                    host: Some(self.0.to_string()),
+                    ..Default::default()
+                }
+            }
+        }
+
+        let origin = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let rules = Fixed(origin.local_addr().unwrap());
+        let payload = b"GET / HTTP/1.1\r\nHost: route.test\r\n\r\n";
+        let mut reader = payload.as_slice();
+        let (_upstream, prefix) = hysteria_connect(
+            &mut reader,
+            &rules,
+            &DnsResolver::new(false),
+            address("127.0.0.1", 80).unwrap(),
+        )
+        .await
+        .unwrap();
+        assert!(prefix.is_empty());
+        assert_eq!(reader, payload);
     }
 }

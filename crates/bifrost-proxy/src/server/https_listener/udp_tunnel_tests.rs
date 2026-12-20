@@ -114,6 +114,143 @@ async fn check_tcp(c: &Connection, hy: bool) {
     }
     assert_eq!(recv.read_to_end(100).await.unwrap(), b"reply");
 }
+// All destinations are resolved locally. The IP decision on port 80 is
+// independent of application bytes. A name can select a rewrite on port 443.
+struct StatusRoutes(SocketAddr);
+impl crate::server::RulesResolver for StatusRoutes {
+    fn network_features(&self) -> crate::server::NetworkFeatures {
+        crate::server::NetworkFeatures {
+            sniff: Some(true),
+            ..Default::default()
+        }
+    }
+
+    fn resolve_with_context(
+        &self,
+        url: &str,
+        _: &str,
+        _: &std::collections::HashMap<String, String>,
+        _: &std::collections::HashMap<String, String>,
+    ) -> crate::server::ResolvedRules {
+        use crate::server::ResolvedRules;
+        match url {
+            "http://127.0.0.1:80/" | "https://route.test:443/" => ResolvedRules {
+                host: Some(self.0.to_string()),
+                ..Default::default()
+            },
+            "http://127.0.0.1:81/" => ResolvedRules {
+                subscription_unavailable: true,
+                host: Some(self.0.to_string()),
+                ..Default::default()
+            },
+            "https://blocked.test:443/" | "http://127.0.0.1:82/" => ResolvedRules {
+                route_unavailable: true,
+                ..Default::default()
+            },
+            _ => ResolvedRules::default(),
+        }
+    }
+}
+
+async fn hy_request(
+    c: &Connection,
+    dst: &str,
+    early: &[u8],
+) -> (quinn::SendStream, quinn::RecvStream) {
+    let (mut send, recv) = c.open_bi().await.unwrap();
+    let mut header = vec![0x44, 1, dst.len() as u8];
+    header.extend(dst.as_bytes());
+    header.push(0);
+    header.extend_from_slice(early);
+    send.write_all(&header).await.unwrap();
+    (send, recv)
+}
+
+async fn check_hysteria_status(c: &Connection, origin: &TcpListener) {
+    // A standard client leaves its write half open and waits for the status.
+    for dst in ["127.0.0.1:80", "route.test:443"] {
+        let (mut send, mut recv) = hy_request(c, dst, &[]).await;
+        let mut status = [1; 3];
+        recv.read_exact(&mut status).await.unwrap();
+        assert_eq!(status, [0; 3]);
+        let (mut peer, _) = origin.accept().await.unwrap();
+        peer.write_all(b"ready").await.unwrap();
+        let mut data = [0; 5];
+        recv.read_exact(&mut data).await.unwrap();
+        assert_eq!(&data, b"ready");
+        send.write_all(b"hello").await.unwrap();
+        peer.read_exact(&mut data).await.unwrap();
+        assert_eq!(&data, b"hello");
+        peer.shutdown().await.unwrap();
+        send.finish().unwrap();
+        assert!(recv.read_to_end(16).await.unwrap().is_empty());
+    }
+
+    // The name is optional. Without one, keep the IP destination and
+    // forward any buffered prefix exactly once after the status.
+    let ip = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let dst = ip.local_addr().unwrap().to_string();
+    for early in [
+        &b""[..],
+        &b"GET / HTTP/1.1\r\n"[..],
+        &b"GET / HTTP/1.1\r\nHost: other.test\r\n\r\n"[..],
+    ] {
+        let (mut send, mut recv) = hy_request(c, &dst, early).await;
+        let mut status = [1; 3];
+        recv.read_exact(&mut status).await.unwrap();
+        assert_eq!(status, [0; 3]);
+        send.write_all(b"next").await.unwrap();
+        send.finish().unwrap();
+        let (mut peer, _) = ip.accept().await.unwrap();
+        let mut bytes = Vec::new();
+        peer.read_to_end(&mut bytes).await.unwrap();
+        assert_eq!(bytes, [early, b"next"].concat());
+        peer.shutdown().await.unwrap();
+        assert!(recv.read_to_end(16).await.unwrap().is_empty());
+    }
+
+    // An unavailable selection or required subscription stays terminal.
+    let named = b"GET / HTTP/1.1\r\nHost: route.test\r\n\r\n";
+    for (dst, data) in [
+        ("127.0.0.1:81", &b""[..]),
+        ("127.0.0.1:82", &named[..]),
+        ("blocked.test:443", &b""[..]),
+        (
+            "127.0.0.1:443",
+            &b"GET / HTTP/1.1\r\nHost: blocked.test\r\n\r\n"[..],
+        ),
+    ] {
+        let (_send, mut recv) = hy_request(c, dst, data).await;
+        assert_eq!(recv.read_to_end(16).await.unwrap(), [1, 0, 0]);
+    }
+
+    // Pipelined HTTP and TLS still select by name and replay exactly once.
+    let cfg = rustls::ClientConfig::builder()
+        .with_root_certificates(rustls::RootCertStore::empty())
+        .with_no_client_auth();
+    let mut tls =
+        rustls::ClientConnection::new(Arc::new(cfg), "route.test".try_into().unwrap()).unwrap();
+    let mut hello = Vec::new();
+    tls.write_tls(&mut hello).unwrap();
+    for data in [
+        b"GET / HTTP/1.1\r\nHost: route.test\r\n\r\n".as_slice(),
+        &hello,
+    ] {
+        let (mut send, mut recv) = hy_request(c, "127.0.0.1:443", data).await;
+        let mut status = [1; 3];
+        recv.read_exact(&mut status).await.unwrap();
+        assert_eq!(status, [0; 3]);
+        send.finish().unwrap();
+        let (mut peer, _) = origin.accept().await.unwrap();
+        let mut bytes = Vec::new();
+        peer.read_to_end(&mut bytes).await.unwrap();
+        assert_eq!(bytes, data);
+        peer.write_all(b"ok").await.unwrap();
+        peer.shutdown().await.unwrap();
+        assert_eq!(recv.read_to_end(16).await.unwrap(), b"ok");
+    }
+}
+
 async fn check_udp(c: &Connection, hy: bool, reliable: bool) {
     let origin = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let addr = origin.local_addr().unwrap();
@@ -180,8 +317,10 @@ async fn quic_tcp_udp_and_authentication() {
         .unwrap();
         let endpoints: Vec<_> = listeners.quic.iter().map(endpoint).collect();
         let state = Arc::new(bifrost_admin::AdminState::new(0));
-        let server =
-            ProxyServer::new(ProxyConfig::default()).with_admin_state_shared(state.clone());
+        let origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let server = ProxyServer::new(ProxyConfig::default())
+            .with_rules(Arc::new(StatusRoutes(origin.local_addr().unwrap())))
+            .with_admin_state_shared(state.clone());
         let task = tokio::spawn(async move { listeners.serve(&server).await });
         for (i, (endpoint, addr)) in endpoints.into_iter().enumerate() {
             for password in [PASSWORD, "wrong"] {
@@ -206,6 +345,7 @@ async fn quic_tcp_udp_and_authentication() {
                     }
                     assert_eq!(reply.unwrap().status(), 233);
                     check_tcp(&c, true).await;
+                    check_hysteria_status(&c, &origin).await;
                     check_udp(&c, true, false).await;
                 } else {
                     auth_tuic(&c, password).await;

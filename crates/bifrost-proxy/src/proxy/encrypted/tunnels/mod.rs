@@ -53,19 +53,38 @@ impl Session {
         dest: Address,
         hy2: bool,
     ) -> io::Result<()> {
-        let result = routing::connect(
-            &mut stream,
-            self.rules.as_ref(),
-            &self.dns,
-            dest,
-            self.protocol,
-        )
-        .await;
-        if hy2 {
+        let (mut upstream, prefix) = if hy2 {
             use tokio::io::AsyncWriteExt;
-            stream.write_all(&[u8::from(result.is_err()), 0, 0]).await?;
-        }
-        let (mut upstream, prefix) = result?;
+            let result =
+                routing::hysteria_connect(&mut stream, self.rules.as_ref(), &self.dns, dest).await;
+            timeout(HANDSHAKE, async {
+                stream.write_all(&[u8::from(result.is_err()), 0, 0]).await?;
+                if result.is_err() {
+                    stream.shutdown().await
+                } else {
+                    stream.flush().await
+                }
+            })
+            .await??;
+            let (mut upstream, bytes) = result?;
+            if !bytes.is_empty() {
+                timeout(HANDSHAKE, async {
+                    upstream.write_all(&bytes).await?;
+                    upstream.flush().await
+                })
+                .await??;
+            }
+            (upstream, bytes.len() as u64)
+        } else {
+            routing::connect(
+                &mut stream,
+                self.rules.as_ref(),
+                &self.dns,
+                dest,
+                self.protocol,
+            )
+            .await?
+        };
         let (up, down) =
             copy_bidirectional_with_sizes(&mut stream, &mut upstream, 16384, 16384).await?;
         tracing::debug!(

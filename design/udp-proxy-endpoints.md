@@ -12,6 +12,14 @@ A sing-box client can send TCP and UDP to a dedicated Hysteria 2, TUIC v5 or Wir
 - BoringTun authenticates one configured WireGuard peer. Only explicitly permitted tunnel source addresses reach the user-space smoltcp stack. The default policy name is `peer`. The stack handles TCP and UDP with MTU 1280. There is no TUN interface, kernel forwarding, cross-peer routing or general ICMP support.
 - The authenticated protocol and user select the existing encrypted listener policy. TCP goes through the existing connect and sniff path. Each UDP association keeps separate flows for original destinations, retaining the original address in replies even after a rule rewrite. The routing layer can select an existing upstream. These three new protocols are inbound only.
 
+## Hysteria 2 TCP status
+
+Each authenticated TCP stream gets one final status. A request with a domain, an explicit IP decision, or an IP whose route is independent of the application hostname can connect immediately. An unavailable selection or required subscription remains a refusal. Send success only after the selected connection opens. On failure send an error and finish that stream. Other streams and UDP remain available.
+
+For IP requests with sniffing enabled, the CLI records whether the active rules in that publication can select a host rewrite or proxy, including a PAC or selected exit. Automatic device policies can also use a name. Unknown resolvers retain the bounded read. If a name can affect the route, allow a pipelined HTTP Host or TLS SNI within the existing window of 500 ms for standard ports or 100 ms for the first byte on other enabled ports, with 500 ms total. Recheck IP priority and active policies before dialing. Replay any buffered bytes once after success, including a partial prefix that yielded no name.
+
+A waiting client cannot supply a name following success to choose the upstream for that same status. A name is a hint, and the sniff switch does not make one mandatory. When no hint is available, apply the original IP decision including any mandatory subscription, device binding or unavailable exit. Do not treat the presence of an unrelated hostname rule as a denial. Late HTTP Host and TLS SNI never reroute an established stream. To enforce a particular exit for all requests, cover IP destinations or bind the device as well. To use hostname rules with a waiting client, include the destination name in TCPRequest.
+
 ## Limits and verification
 
 QUIC handshakes and authentication each have a ten-second deadline. Bound each endpoint to 128 sessions, each session to 128 TCP relay tasks and 128 UDP flows. Backpressure uses bounded queues. UDP flows idle out after 90 seconds. At most 32 fragmented packets per session can be in progress, with a five-second lifetime and a 65507-byte reassembled payload limit.

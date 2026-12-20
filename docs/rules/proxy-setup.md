@@ -128,6 +128,10 @@ export BIFROST_WIREGUARD_PEER_IPS=10.31.0.2
 - **TUIC v5** 使用 `tuic` 出站，填写 `uuid` 和 `password`。`udp_relay_mode` 可选 `native` 或 `quic`。策略绑定使用小写、带连字符的 UUID。
 - **WireGuard** 在两端分别执行 `sing-box generate wg-keypair`，只交换公钥。客户端在 `endpoints` 中配置 `wireguard`，填写本端私钥、`address: ["10.31.0.2/32"]` 和 `mtu: 1280`。在 `peers` 中填写服务端地址、端口、公钥和所需的 `allowed_ips`。服务端仅接受一个对端，`BIFROST_WIREGUARD_PEER_IPS` 为逗号分隔的隧道源 IP，不能填 CIDR。可选 `BIFROST_WIREGUARD_PRESHARED_KEY` 须两端一致。`BIFROST_WIREGUARD_USER` 默认为 `peer`。用户态网络栈仅转发 TCP 和 UDP，不能用 ping 判定连通性。
 
+**Hysteria 2 的域名分流。** 需要按域名选出口时，请让客户端在连接请求中传递目标域名。例如，curl 通过本地 SOCKS5 入口连接时可以使用 `socks5h`。Bifrost 在选定的上游连接成功后才发送一次成功的 `TCPResponse`。上游失败或超时、设备拒绝、所选出口不可用或缺少必需的订阅时，连接失败，不会改用直连。
+
+如果请求只提供 IP，显式 IP 选路优先。开启名称探测时（默认在 80、443 端口），提前到达的 HTTP Host 或 TLS SNI 可以帮助选路。若客户端等待成功状态后才发送数据，且未提前提供可用名称，Bifrost 仍按原来的 IP 规则和设备策略连接，即使配置了其他域名规则。成功后才收到的域名不能切换已建连接的出口。仅配置域名规则无法保证这类 IP 请求经过指定出口。需要强制指定出口时，请同时约束 IP 选路或绑定设备出口。
+
 Hysteria 2 和 TUIC 客户端都要设置 `server`、`server_port`，开启 TLS，设置 `alpn` 为 `["h3"]`，`server_name` 与相应的 `_NAME` 一致。启动后导出各自的公开 CA，按第 4 节用对应协议的 `--pin-only` 核对指纹，将文件传给客户端并在对应 TLS 配置中填写 `certificate_path`。在策略中心的设备授权中，选择入口协议和上述用户标识绑定出口。
 
 ```bash

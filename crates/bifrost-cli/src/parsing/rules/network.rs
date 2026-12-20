@@ -212,6 +212,7 @@ async fn probe(endpoint: &str) -> Option<Duration> {
 }
 
 pub(super) struct Book {
+    name_independent_route: bool,
     core: CoreRulesResolver,
     pub features: NetworkFeatures,
     sources: HashMap<String, (String, Set)>,
@@ -333,11 +334,30 @@ impl Book {
                 required.push(set);
             }
         }
+        // Compute this once per publication, under the same snapshot used by
+        // CONNECT resolution. An unmatched IP alone proves nothing about a name.
+        let name_independent_route = !rules.iter().any(|r| {
+            !r.is_disabled()
+                && matches!(
+                    r.protocol,
+                    Protocol::Host
+                        | Protocol::XHost
+                        | Protocol::Http
+                        | Protocol::Https
+                        | Protocol::Ws
+                        | Protocol::Wss
+                        | Protocol::Tunnel
+                        | Protocol::Proxy
+                        | Protocol::Select
+                        | Protocol::Pac
+                )
+        });
         let mut core = CoreRulesResolver::new(rules).with_values(values);
         if !required.is_empty() {
             core = core.disable_cache();
         }
         Self {
+            name_independent_route,
             core,
             features,
             sources,
@@ -352,6 +372,7 @@ impl Book {
         // Keep all references in a single request on one published version.
         let _reading = (!self.required.is_empty()).then(|| self.publication.read());
         let mut result = resolve();
+        result.name_independent_route = self.name_independent_route;
         result.subscription_unavailable |= self.required.iter().any(|set| set.0.read().is_none());
         result.route_unavailable |= result.subscription_unavailable;
         if let Some(group) = result
@@ -556,6 +577,29 @@ mod tests {
             temp.network_features().process_info,
             Some(AttributionSettings::SUPPORTED)
         );
+    }
+
+    #[test]
+    fn connect_name_dependency_follows_the_published_book() {
+        let resolver = DynamicRulesResolver::new(vec![], vec![], HashMap::new());
+        let independent = || {
+            resolver
+                .resolve("https://127.0.0.1:443/", "CONNECT")
+                .name_independent_route
+        };
+        assert!(independent());
+        for rule in [
+            "route.test host://127.0.0.1:8888",
+            "route.test proxy://127.0.0.1:9999",
+            "route.test select://local",
+        ] {
+            resolver.update_stored_rules(parse_rules(rule).unwrap(), HashMap::new());
+            assert!(!independent());
+            resolver.update_stored_rules(vec![], HashMap::new());
+            assert!(independent());
+        }
+        resolver.update_stored_rules(parse_rules("enable://sniff").unwrap(), HashMap::new());
+        assert!(independent());
     }
 
     #[test]
