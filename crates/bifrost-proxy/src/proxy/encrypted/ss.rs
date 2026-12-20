@@ -598,7 +598,7 @@ impl Listener {
                 .await?;
             }
             let rules = routing::scoped(self.rules.clone(), self.policies.clone(), "ss", name);
-            let peer = super::inspect::peer(&self.inspection, &rules, name, client);
+            let peer = super::inspect::peer(&self.inspection, &rules, "ss", name, client);
             let (mut outbound, prefix) = match routing::connect(
                 &mut inbound,
                 rules.as_ref(),
@@ -639,7 +639,7 @@ impl Listener {
         mut rx: mpsc::Receiver<Vec<u8>>,
         meter: bifrost_admin::policy::devices::Connection,
     ) -> io::Result<()> {
-        let mut direct: Option<(Address, UdpSocket)> = None;
+        let mut direct: Option<(Address, UdpSocket, Option<bifrost_admin::usage::Meter>)> = None;
 
         // EIH uses the server key for identity lookup only. The authenticated
         // user's key protects the response.
@@ -657,6 +657,7 @@ impl Listener {
         let mut router = DatagramRouter::new().with_peer(super::inspect::peer(
             &self.inspection,
             &rules,
+            "ss",
             who,
             peer,
         ));
@@ -668,13 +669,14 @@ impl Listener {
                 Some(payload) = rx.recv() => {
                     meter.record(payload.len() as u64,0);
                     let Some((target, held)) = router.direct(rules.as_ref(), &self.dns, peer, dst.clone(), &payload).await? else { continue; };
-                    if direct.as_ref().is_none_or(|(previous, _)| *previous != target) {
+                    if direct.as_ref().is_none_or(|(previous, ..)| *previous != target) {
                         let socket = connected_udp((target.host(), target.port())).await?;
-                        direct = Some((target, socket));
+                        direct = Some((target, socket,router.direct_meter()));
                     }
-                    if let Some((_, socket)) = &direct {
+                    if let Some((_, socket,meter)) = &direct {
                         for packet in held.iter().chain(std::iter::once(&payload)) {
-                            socket.send(packet).await?;
+                            let n=socket.send(packet).await?;
+                            if let Some(m)=meter {m.add(n as u64,0);}
                         }
                     }
                     continue;
@@ -682,8 +684,9 @@ impl Listener {
                 Some(packet) = router.replies.recv() => packet,
                 packet = async {
                     match &direct {
-                        Some((_, socket)) => {
+                        Some((_, socket,meter)) => {
                             let n = socket.recv(&mut buf).await?;
+                            if let Some(m)=meter{m.add(0,n as u64);}
                             Ok::<_, io::Error>((Address::SocketAddress(socket.peer_addr()?), buf[..n].to_vec()))
                         }
                         None => std::future::pending().await,

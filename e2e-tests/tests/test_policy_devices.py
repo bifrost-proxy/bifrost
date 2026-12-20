@@ -95,6 +95,13 @@ def test_protocol(folder, sb, admin, protocol):
         time.sleep(1.2)
         row = next(r for r in api(admin)["rows"] if r["id"] == uid)
         assert row["up"] and row["down"] and row["ip"] == HOST, row
+        usage_url = f"http://{HOST}:{admin}/_bifrost/api/metrics/usage"
+        with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(usage_url, timeout=5) as r:
+            usage = json.load(r)
+        account = next(item for item in usage["accounts"] if item["name"] == f"{protocol}/{uid}")
+        label = next(item for item in usage["devices"] if item["name"] == device["name"])
+        for key in ("flows", "upload_bytes", "download_bytes"):
+            assert account[key] == label[key] > 0, (protocol, key)
         change("rotate", id=uid)
         probe(socks, False, True, "IPv4", False, ipv4_target="192.0.2.33")
     change("edit", id=uid, name="tablet", target="direct")
@@ -108,7 +115,8 @@ def test_protocol(folder, sb, admin, protocol):
 def run(folder, binary, sb):
     admin = free_port()
     rules = ROOT / "e2e-tests/rules/udp_tunnels/loopback.txt"
-    with bifrost(folder, binary, admin, "--rules-file", str(rules), **listeners(sb)):
+    flags = ["--super-performance-mode"] if os.environ.get("BIFROST_TEST_SUPER_PERFORMANCE") == "1" else []
+    with bifrost(folder, binary, admin, "--rules-file", str(rules), *flags, **listeners(sb)):
         assert len(api(admin)["listeners"]) == 5
         for protocol in PROTOCOLS:
             test_protocol(folder, sb, admin, protocol)

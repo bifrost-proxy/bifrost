@@ -1545,6 +1545,7 @@ impl SocksHandler {
                     state
                         .metrics_collector
                         .add_bytes_sent_by_type(TrafficType::Socks5, n as u64);
+                    state.usage.progress(&req_id_send, n as u64, 0);
                     state.connection_monitor.update_traffic(
                         &req_id_send,
                         FrameDirection::Send,
@@ -1571,6 +1572,7 @@ impl SocksHandler {
                     state
                         .metrics_collector
                         .add_bytes_received_by_type(TrafficType::Socks5, n as u64);
+                    state.usage.progress(&req_id_recv, 0, n as u64);
                     state.connection_monitor.update_traffic(
                         &req_id_recv,
                         FrameDirection::Receive,
@@ -2024,6 +2026,7 @@ impl SocksHandler {
                     state
                         .metrics_collector
                         .add_bytes_sent_by_type(TrafficType::Socks5, n as u64);
+                    state.usage.progress(&req_id_send, n as u64, 0);
                     state.connection_monitor.update_traffic(
                         &req_id_send,
                         FrameDirection::Send,
@@ -2050,6 +2053,7 @@ impl SocksHandler {
                     state
                         .metrics_collector
                         .add_bytes_received_by_type(TrafficType::Socks5, n as u64);
+                    state.usage.progress(&req_id_recv, 0, n as u64);
                     state.connection_monitor.update_traffic(
                         &req_id_recv,
                         FrameDirection::Receive,

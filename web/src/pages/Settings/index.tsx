@@ -1390,6 +1390,7 @@ HTTPS Proxy: 127.0.0.1:${overview?.server.port || 9900}`;
       ),
       children: (
         <MetricsTab
+          active={activeTab === "metrics"}
           overview={overview}
           history={activeTab === "metrics" ? history : []}
           memoryPercent={memoryPercent}

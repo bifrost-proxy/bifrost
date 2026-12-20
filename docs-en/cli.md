@@ -67,6 +67,16 @@ In **Rules**, save `enable://processInfo` or `disable://processInfo` on its own 
 
 `policy-only` skips optional queries and background retries. App names, PIDs, paths and the script variable `clientApp` may be empty. Use `full` if scripts need this information. CONNECT and SOCKS5 still perform lookups required by TLS application policies, including the default browser list. macOS verifies recent owners against live connections. Traffic capture through `--super-performance-mode` remains independent.
 
+## Super Performance Mode and live traffic
+
+Run `bifrost start --super-performance-mode` or enable **Settings → Performance → Super Performance Mode**. The setting persists. Turn it off in the same panel to restore full capture for new requests.
+
+**Network** keeps recent requests, headers, timing, byte counts, rule matches and errors in memory. It skips capture-only decoding, body and frame caching, and traffic database writes for those records. Forwarding and rewrite rules still run. Existing disk history remains. Clearing traffic, expiry, the record limit, an estimated 32 MiB metadata budget or restart can remove these rows. Headers may contain sensitive values.
+
+Open **Settings → Metrics → Live traffic** in either mode. Choose Account, Device, Destination or Client IP to see request and VPN flow counts, uploaded and downloaded bytes, and three-second average speeds. Totals begin at startup or the last full traffic clear. Individual deletions leave totals unchanged. For automation, read `GET /_bifrost/api/metrics/usage`. Rate fields use bytes per second.
+
+The device name comes from the account issued by Policy Center, falling back to the published account binding. A shared IP alone cannot distinguish devices. Opaque VPN traffic counts TCP streams and UDP destinations. When only an IP is known, it appears as the destination. The counters describe payload at this proxy, so avoid adding them across hops. Each dimension groups excess labels under Other after 4,096 entries.
+
 ## Important Conventions
 
 Before running `bifrost start`, set `BIFROST_HTTPS_LISTEN`, `BIFROST_SS_LISTEN` or `BIFROST_TROJAN_LISTEN` to enable a dedicated HTTPS proxy, Shadowsocks or Trojan listener. Configure the corresponding credentials as described in [Routing rules](./rules/routing.md).

@@ -84,6 +84,7 @@ fn setup() -> (Peer, rustls::ClientConfig) {
         peer(
             &Some(inspector),
             &rules,
+            "trojan",
             "tester",
             "192.0.2.12:1200".parse().unwrap(),
         )

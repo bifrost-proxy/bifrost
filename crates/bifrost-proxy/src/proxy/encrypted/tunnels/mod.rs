@@ -48,7 +48,7 @@ impl Routes {
                 protocol,
                 user,
             ),
-            peer: super::inspect::peer(&self.inspection, &rules, user, client),
+            peer: super::inspect::peer(&self.inspection, &rules, protocol, user, client),
             protocol,
             rules,
             dns: self.dns.clone(),
@@ -169,12 +169,18 @@ async fn relay<K: Copy>(
     tx: mpsc::Sender<(K, Message)>,
 ) -> io::Result<()> {
     let mut router = DatagramRouter::new().with_peer(s.peer.clone());
-    let mut direct: Option<(Address, UdpSocket)> = None;
+    let mut direct: Option<(Address, UdpSocket, Option<bifrost_admin::usage::Meter>)> = None;
     let mut buf = vec![0; 65535];
     loop {
         let receive = async {
             match &direct {
-                Some((_, sock)) => sock.recv(&mut buf).await,
+                Some((_, sock, meter)) => {
+                    let n = sock.recv(&mut buf).await?;
+                    if let Some(m) = meter {
+                        m.add(0, n as u64);
+                    }
+                    Ok::<_, io::Error>(n)
+                }
                 None => std::future::pending().await,
             }
         };
@@ -183,16 +189,17 @@ async fn relay<K: Copy>(
                 let Some(data) = data else { return Ok(()) };
                 let route = router.direct(s.rules.as_ref(), &s.dns, s.client, addr.clone(), &data);
                 let Some((dst, held)) = timeout(HANDSHAKE, route).await?? else { continue };
-                if direct.as_ref().is_none_or(|(old, _)| old != &dst) {
+                if direct.as_ref().is_none_or(|(old, ..)| old != &dst) {
                     let peer = timeout(HANDSHAKE, super::trojan::resolve(dst.clone())).await??;
                     let bind = if peer.is_ipv4() { "0.0.0.0:0" } else { "[::]:0" };
                     let socket = UdpSocket::bind(bind).await?;
                     socket.connect(peer).await?;
-                    direct = Some((dst, socket));
+                    direct = Some((dst, socket,router.direct_meter()));
                 }
-                let sock = &direct.as_ref().ok_or_else(invalid)?.1;
+                let (_,sock,meter) = direct.as_ref().ok_or_else(invalid)?;
                 for packet in held.iter().chain(std::iter::once(&data)) {
-                    sock.send(packet).await?;
+                    let n=sock.send(packet).await?;
+                    if let Some(m)=meter{m.add(n as u64,0);}
                 }
                 continue;
             }

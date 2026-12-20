@@ -1074,16 +1074,6 @@ export default function Traffic() {
           position: "relative",
           backgroundColor: token.colorBgContainer,
         },
-        superPerformanceOverlay: {
-          position: "absolute",
-          inset: 0,
-          zIndex: 100,
-          display: "flex",
-          alignItems: "center",
-          justifyContent: "center",
-          padding: 32,
-          backgroundColor: token.colorBgContainer,
-        },
         performanceModeLoading: {
           position: "absolute",
           inset: 0,
@@ -1092,39 +1082,6 @@ export default function Traffic() {
           alignItems: "center",
           justifyContent: "center",
           backgroundColor: token.colorBgContainer,
-        },
-        superPerformanceContent: {
-          width: "100%",
-          maxWidth: 420,
-          display: "flex",
-          flexDirection: "column",
-          alignItems: "center",
-          textAlign: "center",
-        },
-        superPerformanceIcon: {
-          width: 48,
-          height: 48,
-          display: "flex",
-          alignItems: "center",
-          justifyContent: "center",
-          marginBottom: 16,
-          borderRadius: token.borderRadiusLG,
-          color: token.colorWarning,
-          backgroundColor: token.colorWarningBg,
-          fontSize: 24,
-        },
-        superPerformanceTitle: {
-          marginBottom: 8,
-          color: token.colorText,
-          fontSize: 18,
-          fontWeight: 600,
-          lineHeight: 1.4,
-        },
-        superPerformanceDescription: {
-          marginBottom: 20,
-          color: token.colorTextSecondary,
-          fontSize: 13,
-          lineHeight: 1.65,
         },
         detailWrapper: {
           height: "100%",
@@ -1274,6 +1231,31 @@ export default function Traffic() {
         onBreakpointToggle={handleBreakpointToggle}
       />
 
+      {superPerformanceMode && (
+        <div
+          data-testid="traffic-super-performance-banner"
+          style={{
+            display: "flex",
+            alignItems: "center",
+            gap: 8,
+            padding: "3px 12px",
+            background: token.colorInfoBg,
+            color: token.colorTextSecondary,
+            fontSize: 12,
+          }}
+        >
+          <ThunderboltOutlined />
+          <span>{t("traffic.page.superPerformanceDescription")}</span>
+          <Button
+            size="small"
+            type="link"
+            onClick={handleOpenPerformanceSettings}
+            data-testid="traffic-super-performance-disable-button"
+          >
+            {t("traffic.page.openPerformanceSettings")}
+          </Button>
+        </div>
+      )}
       <div style={styles.mainContent}>
         {filterPanelInitialized ? (
           <ThreeSplitPane
@@ -1300,31 +1282,6 @@ export default function Traffic() {
           style={styles.performanceModeLoading}
         >
           <Spin size="large" tip={t("traffic.page.loadingNetwork")} />
-        </div>
-      )}
-      {superPerformanceMode === true && (
-        <div
-          data-testid="traffic-super-performance-overlay"
-          style={styles.superPerformanceOverlay}
-        >
-          <div style={styles.superPerformanceContent}>
-            <div style={styles.superPerformanceIcon} aria-hidden="true">
-              <ThunderboltOutlined />
-            </div>
-            <div style={styles.superPerformanceTitle}>
-              {t("traffic.page.superPerformanceTitle")}
-            </div>
-            <div style={styles.superPerformanceDescription}>
-              {t("traffic.page.superPerformanceDescription")}
-            </div>
-            <Button
-              type="primary"
-              onClick={handleOpenPerformanceSettings}
-              data-testid="traffic-super-performance-disable-button"
-            >
-              {t("traffic.page.openPerformanceSettings")}
-            </Button>
-          </div>
         </div>
       )}
     </div>

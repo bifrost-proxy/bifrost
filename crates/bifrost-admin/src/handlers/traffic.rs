@@ -20,17 +20,6 @@ use batch::batch_traffic;
 mod body;
 use body::{get_request_body, get_response_body, get_response_body_content, load_body_bytes_async};
 
-fn empty_query_result() -> crate::traffic_db::QueryResult {
-    crate::traffic_db::QueryResult {
-        records: Vec::new(),
-        next_cursor: None,
-        prev_cursor: None,
-        has_more: false,
-        total: 0,
-        server_sequence: 0,
-    }
-}
-
 async fn join_clear_task<T>(
     task: tokio::task::JoinHandle<std::result::Result<T, String>>,
     label: &str,
@@ -343,10 +332,6 @@ cursor=10\
 }
 
 async fn query_traffic(req: Request<Incoming>, state: SharedAdminState) -> Response<BoxBody> {
-    if state.get_super_performance_mode() {
-        return json_response(&empty_query_result());
-    }
-
     let body_bytes = match req.collect().await {
         Ok(collected) => collected.to_bytes(),
         Err(e) => {
@@ -378,9 +363,6 @@ async fn query_traffic(req: Request<Incoming>, state: SharedAdminState) -> Respo
 }
 
 async fn list_traffic(req: Request<Incoming>, state: SharedAdminState) -> Response<BoxBody> {
-    if state.get_super_performance_mode() {
-        return json_response(&empty_query_result());
-    }
     let query = req.uri().query().unwrap_or("");
     let params = parse_query_params_from_query_string(query);
     let service = AdminQueryService::new(state);
@@ -397,16 +379,6 @@ async fn list_traffic(req: Request<Incoming>, state: SharedAdminState) -> Respon
 }
 
 async fn get_traffic_updates(req: Request<Incoming>, state: SharedAdminState) -> Response<BoxBody> {
-    if state.get_super_performance_mode() {
-        let response = serde_json::json!({
-            "new_records": [],
-            "updated_records": [],
-            "has_more": false,
-            "server_total": 0,
-            "server_sequence": 0
-        });
-        return json_response(&response);
-    }
     let query = req.uri().query().unwrap_or("");
     let params = parse_updates_params(query);
 
@@ -871,6 +843,7 @@ async fn clear_all_traffic(
         }
     }
 
+    state.usage.clear();
     state.connection_monitor.clear();
 
     if let Some(ref body_store) = state.body_store {

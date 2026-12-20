@@ -129,10 +129,9 @@ start_proxy() {
         -y \
         --access-mode allow_all \
         --skip-cert-check \
-        --unsafe-ssl \
         --no-system-proxy \
         --super-performance-mode \
-        --rules "127.0.0.1 resHeaders://X-Bifrost-Super-Mode=on" \
+        --rules "$(cat "$PROJECT_DIR/e2e-tests/rules/regression/super_performance_mode.txt")" \
         >"${TEST_DATA_DIR}/proxy.log" 2>&1 &
     PROXY_PID=$!
 
@@ -181,6 +180,7 @@ main() {
     env NO_PROXY="" no_proxy="" curl -fsS \
         --noproxy "" \
         -x "http://127.0.0.1:${PROXY_PORT}" \
+        -H "X-Observed: metadata" \
         -D "$headers_file" \
         -o "$body_file" \
         "http://127.0.0.1:${UPSTREAM_PORT}/super-performance-e2e"
@@ -190,13 +190,40 @@ main() {
     sleep 1
     local traffic
     traffic="$(admin_get "/api/traffic?limit=100")"
-    assert_json_field ".records | length" "0" "$traffic" "traffic list stays empty in super mode"
-    assert_json_field ".total" "0" "$traffic" "traffic total stays zero in super mode"
+    assert_json_field ".records | length" "1" "$traffic" "traffic list contains in-memory request"
+    assert_json_field ".total" "1" "$traffic" "traffic total includes live metadata"
 
     local query
     query="$(admin_post "/api/traffic/query" '{"limit":100,"url_contains":"super-performance-e2e"}')"
-    assert_json_field ".records | length" "0" "$query" "traffic query stays empty in super mode"
-    assert_json_field ".total" "0" "$query" "traffic query total stays zero in super mode"
+    assert_json_field ".records | length" "1" "$query" "can search transient traffic"
+    assert_json_field ".total" "1" "$query" "filtered total includes memory rows"
+    local id detail stats usage
+    id="$(jq -r '.records[0].id' <<<"$query")"
+    detail="$(admin_get "/api/traffic/$id")"
+    assert_json_field ".status" "200" "$detail" "HTTP status visible"
+    assert_json_field 'any(.request_headers[]; .[1]=="metadata")' "true" "$detail" "request headers"
+    assert_json_field '(.original_response_headers | length)>0' "true" "$detail" "response headers"
+    assert_json_field '(.matched_rules | length)>0' "true" "$detail" "rule hits"
+    assert_json_field '.request_body_ref==null and .response_body_ref==null and .raw_response_body_ref==null' "true" "$detail" "no bodies"
+    assert_json_field '.download_bytes > 0' "true" "$detail" "received bytes"
+    stats="$(admin_get "/api/traffic/statistics")"
+    assert_json_field '.client_ips["127.0.0.1"]' "1" "$stats" "client IP count"
+    assert_json_field '.domains["127.0.0.1"]' "1" "$stats" "destination count"
+    usage="$(admin_get "/api/metrics/usage")"
+    assert_json_field '.total.requests' "1" "$usage" "request counted once"
+    assert_json_field '.hosts[0].download_bytes > 0' "true" "$usage" "host bytes"
+    assert_json_field '.client_ips[0].download_bytes == .total.download_bytes' "true" "$usage" "IP bytes match"
+    assert_json_field '.new_records | length' "1" "$(admin_get "/api/traffic/updates?after_seq=0")" "incremental metadata"
+    "$(python3_cmd)" - "$TEST_DATA_DIR" <<'PYSQL' || exit 1
+from pathlib import Path
+import sqlite3, sys
+files=list(Path(sys.argv[1]).rglob("traffic.db"))
+assert files, "expected initialized traffic database"
+for f in files:
+    with sqlite3.connect(f.as_uri()+"?mode=ro",uri=True) as db:
+        for table in ("traffic_records","traffic_record_details"):
+            assert db.execute("SELECT count(*) FROM "+table).fetchone()[0]==0, table
+PYSQL
 
     assert_no_body_cache_files
     print_test_summary || exit 1

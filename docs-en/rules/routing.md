@@ -58,7 +58,7 @@ Across files, Bifrost follows the manual order in the rules list, skipping disab
 
 Remove the last line to restore the earlier declaration. Remove all `processInfo` directives to fall back to `--process-attribution`, then `BIFROST_PROCESS_ATTRIBUTION`, then [the latest CLI or WebUI default](../cli.md). Check the source under **Settings → Performance**. Enabling selects `full` even if the default is off. Disabling selects `policy-only` even if the default is on.
 
-Disabling skips optional queries and background retries. TLS application policies may still require a lookup. Information already known for a tunnel can remain available. Existing records stay intact. Use PIDs for diagnostics only, never for authentication. Traffic recording and super performance mode remain independent.
+Disabling skips optional queries and background retries. TLS application policies may still require a lookup. Information already known for a tunnel can remain available. Existing records stay intact. Use PIDs for diagnostics only, never for authentication. This switch is independent of [Super Performance Mode](../cli.md), which retains live request metadata and usage in memory.
 
 Temporary ports inherit the instance's startup options, environment and current saved default. Each port applies its own active rules. The settings page reports the main listener's effective mode.
 

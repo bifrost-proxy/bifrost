@@ -1514,7 +1514,7 @@ pub fn run_start(
     }
     if effective_super_performance_mode {
         println!(
-            "Super performance mode: enabled (traffic records and body/frame storage disabled)"
+            "Super performance mode: enabled (live metadata and usage in memory, no body or frame capture)"
         );
     }
 

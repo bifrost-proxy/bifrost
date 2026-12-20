@@ -1,6 +1,7 @@
 mod accept;
 mod device;
 pub(crate) mod inspect;
+mod meter;
 mod routing;
 mod sniff;
 pub(crate) mod ss;
@@ -32,7 +33,10 @@ fn target(host: &str, port: u16) -> io::Result<Address> {
 
 pub(crate) enum Downstream {
     Socks(Box<UdpSession>, Option<Arc<AdminState>>),
-    Encrypted(mpsc::Sender<(Address, Vec<u8>)>),
+    Encrypted(
+        mpsc::Sender<(Address, Vec<u8>)>,
+        Option<bifrost_admin::usage::Meter>,
+    ),
 }
 
 pub(crate) struct UdpFlow {
@@ -55,6 +59,8 @@ impl UdpFlow {
     fn sent(&self, size: usize) {
         if let Downstream::Socks(session, admin) = &self.downstream {
             session.sent(admin.as_deref(), size);
+        } else if let Downstream::Encrypted(_, Some(m)) = &self.downstream {
+            m.add(size as u64, 0);
         }
     }
 
@@ -68,11 +74,14 @@ impl UdpFlow {
             ));
         }
         let (session, admin) = match &self.downstream {
-            Downstream::Encrypted(tx) => {
-                return tx
-                    .send((from.clone(), data.to_vec()))
+            Downstream::Encrypted(tx, meter) => {
+                tx.send((from.clone(), data.to_vec()))
                     .await
-                    .map_err(|_| io::ErrorKind::BrokenPipe.into())
+                    .map_err(|_| io::ErrorKind::BrokenPipe)?;
+                if let Some(m) = meter {
+                    m.add(0, data.len() as u64);
+                }
+                return Ok(());
             }
             Downstream::Socks(session, admin) => (session, admin),
         };

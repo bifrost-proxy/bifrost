@@ -1768,6 +1768,9 @@ where
                 state
                     .metrics_collector
                     .add_bytes_sent_by_type(TrafficType::Https, initial_payload.len() as u64);
+                state
+                    .usage
+                    .progress(&req_id_send, initial_payload.len() as u64, 0);
                 state.connection_monitor.update_traffic(
                     &req_id_send,
                     bifrost_admin::FrameDirection::Send,
@@ -1785,6 +1788,7 @@ where
                 state
                     .metrics_collector
                     .add_bytes_sent_by_type(TrafficType::Https, n as u64);
+                state.usage.progress(&req_id_send, n as u64, 0);
                 state.connection_monitor.update_traffic(
                     &req_id_send,
                     bifrost_admin::FrameDirection::Send,
@@ -1808,6 +1812,7 @@ where
                 state
                     .metrics_collector
                     .add_bytes_received_by_type(TrafficType::Https, n as u64);
+                state.usage.progress(&req_id_recv, 0, n as u64);
                 state.connection_monitor.update_traffic(
                     &req_id_recv,
                     bifrost_admin::FrameDirection::Receive,
@@ -2225,12 +2230,19 @@ pub(crate) async fn handle_decoded_request(
         })
         .unwrap_or_default();
 
-    let resolved_rules = rules.resolve_with_context(
+    let mut resolved_rules = rules.resolve_with_context(
         &original_uri,
         &method_str,
         &incoming_headers,
         &incoming_cookies,
     );
+    // decode:// is for inspection only. Forwarding and rewrite rules still run.
+    if admin_state
+        .as_ref()
+        .is_some_and(|state| state.metadata_only(req_id))
+    {
+        resolved_rules.decode_scripts.clear();
+    }
     if resolved_rules.check_route().is_err() {
         return Ok(Response::builder().status(502).body(empty_body()).unwrap());
     }
@@ -3411,7 +3423,7 @@ pub(crate) async fn handle_decoded_request(
                     capture.apply_to(&mut record);
                 }
 
-                record.response_body_ref = if state.get_super_performance_mode() {
+                record.response_body_ref = if state.metadata_only(req_id) {
                     None
                 } else if let Some(ref body_store) = state.body_store {
                     let store = body_store.read();
@@ -4472,7 +4484,7 @@ pub(crate) async fn handle_decoded_request(
                     capture.apply_to(&mut record);
                 }
 
-                if is_sse && !state.get_super_performance_mode() {
+                if is_sse && !state.metadata_only(req_id) {
                     if let Some(ref body_store) = state.body_store {
                         match body_store.read().start_stream(&record_id, "sse_raw") {
                             Ok(writer) => {
@@ -4624,7 +4636,14 @@ pub(crate) async fn handle_decoded_request(
                 };
                 if let Some(res_bytes) = captured {
                     let mut final_body = res_bytes.clone();
-                    let pause_event_count = parse_and_record_sse_events(&final_body);
+                    let pause_event_count = if admin_state
+                        .as_ref()
+                        .is_some_and(|state| state.metadata_only(req_id))
+                    {
+                        0
+                    } else {
+                        parse_and_record_sse_events(&final_body)
+                    };
 
                     if let Some(ref state) = admin_state {
                         state.sse_hub.set_closed(&record_id);
@@ -4635,7 +4654,7 @@ pub(crate) async fn handle_decoded_request(
                             .get(hyper::header::CONTENT_TYPE)
                             .and_then(|v| v.to_str().ok())
                             .map(|s| s.to_string());
-                        let pause_body_ref = if state.get_super_performance_mode() {
+                        let pause_body_ref = if state.metadata_only(req_id) {
                             None
                         } else {
                             state.body_store.as_ref().and_then(|body_store| {
@@ -4643,7 +4662,7 @@ pub(crate) async fn handle_decoded_request(
                                 store.store(req_id, "sse_raw", final_body.as_ref())
                             })
                         };
-                        let pause_derived_body_ref = if state.get_super_performance_mode() {
+                        let pause_derived_body_ref = if state.metadata_only(req_id) {
                             None
                         } else {
                             state.body_store.as_ref().and_then(|body_store| {
@@ -4753,7 +4772,7 @@ pub(crate) async fn handle_decoded_request(
                         } else if let Some(ref capture) = req_body_capture {
                             capture.apply_to(&mut record);
                         }
-                        if !state.get_super_performance_mode() {
+                        if !state.metadata_only(req_id) {
                             if let Some(ref body_store) = state.body_store {
                                 let store = body_store.read();
                                 record.response_body_ref =
@@ -5050,7 +5069,7 @@ pub(crate) async fn handle_decoded_request(
             capture.apply_to(&mut record);
         }
 
-        if !state.get_super_performance_mode() {
+        if !state.metadata_only(req_id) {
             if let Some(ref body_store) = state.body_store {
                 let max_decompress_output_bytes = if let Some(cm) = state.config_manager.as_ref() {
                     cm.config().await.sandbox.limits.max_decompress_output_bytes
@@ -5343,7 +5362,7 @@ pub(crate) async fn handle_decoded_request(
                 calculate_response_size(final_status, &final_res_headers, final_body.len());
             let pause_total_ms = start_time.elapsed().as_millis() as u64;
             let original_res_headers_for_pause = original_res_headers.clone();
-            let pause_body_ref = if state.get_super_performance_mode() {
+            let pause_body_ref = if state.metadata_only(req_id) {
                 None
             } else {
                 state.body_store.as_ref().and_then(|body_store| {
@@ -5444,7 +5463,11 @@ pub(crate) async fn handle_decoded_request(
             .get(hyper::header::CONTENT_TYPE)
             .and_then(|value| value.to_str().ok())
             .is_some_and(|value| value.to_ascii_lowercase().starts_with("text/event-stream"));
-        let final_sse_event_count = if final_is_sse {
+        let final_sse_event_count = if final_is_sse
+            && !admin_state
+                .as_ref()
+                .is_some_and(|state| state.metadata_only(req_id))
+        {
             parse_and_record_sse_events(&final_body)
         } else {
             0
@@ -5481,7 +5504,7 @@ pub(crate) async fn handle_decoded_request(
     }
 
     if let Some(ref state) = admin_state {
-        if !state.get_super_performance_mode() {
+        if !state.metadata_only(req_id) {
             if let Some(ref body_store) = state.body_store {
                 let max_decompress_output_bytes = if let Some(cm) = state.config_manager.as_ref() {
                     cm.config().await.sandbox.limits.max_decompress_output_bytes

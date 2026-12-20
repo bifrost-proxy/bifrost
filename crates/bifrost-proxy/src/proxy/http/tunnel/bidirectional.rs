@@ -190,6 +190,7 @@ where
                     .metrics_collector
                     .add_bytes_sent_by_type(TrafficType::Tunnel, n as u64);
                 // 对于隧道连接，只更新流量统计，不记录详细帧
+                state.usage.progress(&req_id_owned, n as u64, 0);
                 state.connection_monitor.update_traffic(
                     &req_id_owned,
                     FrameDirection::Send,
@@ -218,6 +219,7 @@ where
                     .metrics_collector
                     .add_bytes_received_by_type(TrafficType::Tunnel, n as u64);
                 // 对于隧道连接，只更新流量统计，不记录详细帧
+                state.usage.progress(&req_id_owned2, 0, n as u64);
                 state.connection_monitor.update_traffic(
                     &req_id_owned2,
                     FrameDirection::Receive,

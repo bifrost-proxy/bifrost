@@ -65,6 +65,11 @@ async fn five_protocol_lifecycle() {
         assert_eq!(account.secret.len(), if protocol == "ss" { 24 } else { 44 });
         assert!(!result.to_string().contains(&account.secret));
         let id = &account.id;
+        assert_eq!(
+            center.devices.device_name(protocol, id).as_deref(),
+            Some("手机")
+        );
+        assert_eq!(center.devices.device_name("unknown", id), None);
         let export = json!({"action":"export","id":id,"host":"vpn.test"});
         let p = apply(&center, export.clone()).unwrap();
         let cfg = &p["config"];

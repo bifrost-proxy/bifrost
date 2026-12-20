@@ -92,6 +92,10 @@ impl QueryParams {
     }
 
     pub fn build_where_clause(&self) -> (String, Vec<QueryValue>) {
+        self.where_at(None)
+    }
+
+    fn where_at(&self, cursor_time: Option<u64>) -> (String, Vec<QueryValue>) {
         let mut conditions = Vec::new();
         let mut params: Vec<QueryValue> = Vec::new();
 
@@ -100,7 +104,10 @@ impl QueryParams {
                 Direction::Forward => ">",
                 Direction::Backward => "<",
             };
-            if self.order_by_time {
+            if let Some(ts) = cursor_time {
+                conditions.push(format!("(timestamp, sequence) {operator} (?, ?)"));
+                params.push(QueryValue::Int(ts as i64));
+            } else if self.order_by_time {
                 conditions.push(format!(
                     "(timestamp, sequence) {operator} (SELECT timestamp, sequence FROM traffic_records WHERE sequence = ?)"
                 ));
@@ -266,7 +273,11 @@ impl QueryParams {
     }
 
     pub fn build_select_sql(&self) -> (String, Vec<QueryValue>) {
-        let (where_clause, params) = self.build_where_clause();
+        self.select_at(None)
+    }
+
+    pub(super) fn select_at(&self, cursor_time: Option<u64>) -> (String, Vec<QueryValue>) {
+        let (where_clause, params) = self.where_at(cursor_time);
 
         let order = match (self.order_by_time, self.direction) {
             (true, Direction::Forward) => "ORDER BY timestamp ASC, sequence ASC",
@@ -292,7 +303,11 @@ impl QueryParams {
     }
 
     pub fn build_count_sql(&self) -> (String, Vec<QueryValue>) {
-        let (where_clause, params) = self.build_where_clause();
+        self.count_at(None)
+    }
+
+    pub(super) fn count_at(&self, cursor_time: Option<u64>) -> (String, Vec<QueryValue>) {
+        let (where_clause, params) = self.where_at(cursor_time);
         let sql = format!("SELECT COUNT(*) FROM traffic_records{}", where_clause);
         (sql, params)
     }

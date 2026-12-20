@@ -26,22 +26,60 @@ pub(super) struct Peer {
     inspector: Arc<Inspector>,
     pub(super) client: SocketAddr,
     account: Option<String>,
+    protocol: &'static str,
     rules: Arc<dyn RulesResolver>,
 }
 pub(super) fn peer(
     inspector: &Option<Arc<Inspector>>,
     rules: &Arc<dyn RulesResolver>,
+    protocol: &'static str,
     name: &str,
     client: SocketAddr,
 ) -> Option<Peer> {
     Some(Peer {
         inspector: inspector.as_ref()?.clone(),
         client,
+        protocol,
         account: (!name.is_empty()).then(|| name.into()),
         rules: rules.clone(),
     })
 }
 impl Peer {
+    fn observe<T>(
+        &self,
+        host: &str,
+        action: impl FnOnce(&bifrost_admin::usage::Usage, bifrost_admin::usage::Identity<'_>) -> T,
+    ) -> T {
+        let state = &self.inspector.state;
+        let view = state.policies.view();
+        let account = self.account.as_deref();
+        let managed =
+            account.and_then(|name| state.policies.devices.device_name(self.protocol, name));
+        let device = managed.as_deref().or_else(|| {
+            account
+                .and_then(|name| {
+                    view.document
+                        .bindings
+                        .iter()
+                        .find(|b| b.protocol == self.protocol && b.user == name)
+                })
+                .map(|b| b.device.as_str())
+        });
+        let account = account.map(|name| format!("{}/{}", self.protocol, name));
+        action(
+            &state.usage,
+            bifrost_admin::usage::Identity {
+                account: account.as_deref(),
+                device,
+                host,
+                client_ip: &self.client.ip().to_string(),
+            },
+        )
+    }
+    pub(super) fn flow(&self, host: &str) -> bifrost_admin::usage::Meter {
+        self.observe(host, |usage, identity| usage.flow(identity))
+    }
+
     pub(super) async fn enabled(&self) -> bool {
         let config = self.inspector.state.runtime_config.read().await;
         config.enable_tls_interception
@@ -242,10 +280,14 @@ impl Http {
     }
 
     fn context(&self) -> RequestContext {
-        RequestContext::new()
+        let ctx = RequestContext::new()
             .with_client_ip(self.peer.client.ip().to_string())
             .with_account_name(self.peer.account.clone())
-            .with_port(self.peer.inspector.port)
+            .with_port(self.peer.inspector.port);
+        self.peer.observe(&self.host, |usage, identity| {
+            usage.register(ctx.id_str(), identity)
+        });
+        ctx
     }
     async fn request(&self, mut req: Request<Incoming>) -> io::Result<Response<BoxBody>> {
         if !self.allowed(&req) {

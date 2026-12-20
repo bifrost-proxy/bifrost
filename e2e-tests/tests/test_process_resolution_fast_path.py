@@ -45,13 +45,13 @@ def rows(port):
     return api(port, "traffic?limit=100")["records"]
 
 
-def inspect_batch(port, before, previous, urls, label, times, required=True, super_mode=False,
+def inspect_batch(port, before, previous, urls, label, times, required=True,
                   policy=False):
     # Start the reporting window only AFTER the last timed socket has closed.
     # The independent held control deliberately calls this with its socket open.
     started = time.monotonic()
     initial = after = counters(port)
-    expected = 0 if super_mode else len(urls)
+    expected = len(urls)
     while True:
         ids = [r["id"] for r in rows(port) if r["id"] not in previous]
         records = [api(port, "traffic/" + str(rid)) for rid in ids]
@@ -68,7 +68,7 @@ def inspect_batch(port, before, previous, urls, label, times, required=True, sup
     delta = {k: v - before.get(k, 0) for k, v in after.items()}
     wrong = [pid for pid in owners if pid and pid != os.getpid()]
     missing = max(0, expected - len(set(ids)))
-    url_match = Counter(r["url"].rstrip("/") for r in records) == Counter([] if super_mode else urls)
+    url_match = Counter(r["url"].rstrip("/") for r in records) == Counter(urls)
     result = dict(case=label, samples=len(times), expected_records=expected, records=len(ids),
                   unique=len(set(ids)), missing=missing, urls_match=url_match, expected_pid=os.getpid(),
                   correct=owners.count(os.getpid()), unknown=sum(not p for p in owners),
@@ -86,7 +86,7 @@ def inspect_batch(port, before, previous, urls, label, times, required=True, sup
                              and not delta.get("foreground_wait_us_total", 0))))
     if required:
         return valid and found == len(times) and lookups <= len(times) + 2 and (
-            super_mode or result["correct"] == expected)
+            result["correct"] == expected)
     return valid and lookups == 0 and not any(owners)
 
 
@@ -179,7 +179,7 @@ def run(policy_only, policy, super_mode=False):
                 needs_policy = kind in ("CONNECT", "SOCKS-TLS") and policy
                 label = f"{kind} policy_only={policy_only} super={super_mode} app_policy={policy}"
                 if not inspect_batch(port, before, previous, urls, label, times,
-                                     not policy_only or needs_policy, super_mode, needs_policy):
+                                     not policy_only or needs_policy, needs_policy):
                     failures.append(label)
             return failures
 

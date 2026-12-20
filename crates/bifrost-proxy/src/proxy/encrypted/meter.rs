@@ -1,0 +1,57 @@
+//! Count successful reads/writes at the forwarding boundary. Prefix replay,
+//! partial writes and cancellation all go through the same counters.
+use super::inspect::Peer;
+use crate::proxy::http::proxy_transport::ProxyStream;
+use bifrost_admin::usage::Meter;
+use std::{
+    io,
+    pin::Pin,
+    task::{Context, Poll},
+};
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+
+pub(super) struct Stream {
+    inner: ProxyStream,
+    meter: Option<Meter>,
+}
+impl Stream {
+    pub(super) fn new(inner: ProxyStream, peer: Option<&Peer>, host: &str) -> Self {
+        Self {
+            inner,
+            meter: peer.map(|p| p.flow(host)),
+        }
+    }
+}
+impl AsyncRead for Stream {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let before = buf.filled().len();
+        let result = Pin::new(&mut self.inner).poll_read(cx, buf);
+        if let Some(m) = &self.meter {
+            m.add(0, (buf.filled().len() - before) as u64);
+        }
+        result
+    }
+}
+impl AsyncWrite for Stream {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        data: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        let result = Pin::new(&mut self.inner).poll_write(cx, data);
+        if let (Some(m), Poll::Ready(Ok(n))) = (&self.meter, &result) {
+            m.add(*n as u64, 0);
+        }
+        result
+    }
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}

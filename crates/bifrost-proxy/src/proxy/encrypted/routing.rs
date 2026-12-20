@@ -284,7 +284,7 @@ async fn dial_route(
 }
 
 pub(super) enum Next<P = u64> {
-    Relay(proxy_transport::ProxyStream, P),
+    Relay(super::meter::Stream, P),
     Inspect(Box<super::inspect::Http>),
 }
 
@@ -346,9 +346,13 @@ pub(super) async fn prepare(
     {
         let ip = resolve(rules, &target.host(), target.port(), false);
         if !accepts_hint(&ip) || ip.name_independent_route {
+            let host = target.host();
             let route = finish_route(&mut target, ip)?;
             let upstream = timeout(CONNECT_TIMEOUT, dial_route(dns, target, None, route)).await??;
-            return Ok(Next::Relay(upstream, prefix));
+            return Ok(Next::Relay(
+                super::meter::Stream::new(upstream, peer, &host),
+                prefix,
+            ));
         }
     }
     let hint = if inspect.is_some()
@@ -376,8 +380,12 @@ pub(super) async fn prepare(
     };
     tracing::debug!(protocol, source, destination=?target, "encrypted ingress");
     timeout(CONNECT_TIMEOUT, async {
+        let host = hint.clone().unwrap_or_else(|| target.host());
         let upstream = dial(rules, dns, target, hint.as_deref()).await?;
-        Ok(Next::Relay(upstream, prefix))
+        Ok(Next::Relay(
+            super::meter::Stream::new(upstream, peer, &host),
+            prefix,
+        ))
     })
     .await
     .map_err(|_| {
@@ -394,6 +402,7 @@ pub(super) struct DatagramRouter {
     tx: mpsc::Sender<(Address, Vec<u8>)>,
     pub(super) replies: mpsc::Receiver<(Address, Vec<u8>)>,
     reported_unsupported: bool,
+    direct_host: String,
 }
 
 impl DatagramRouter {
@@ -407,12 +416,16 @@ impl DatagramRouter {
             tx,
             replies,
             reported_unsupported: false,
+            direct_host: String::new(),
         }
     }
 
     pub(super) fn with_peer(mut self, peer: Option<super::inspect::Peer>) -> Self {
         self.peer = peer;
         self
+    }
+    pub(super) fn direct_meter(&self) -> Option<bifrost_admin::usage::Meter> {
+        self.peer.as_ref().map(|peer| peer.flow(&self.direct_host))
     }
     // Return only direct packets. Queued, tunneled or rejected packets must
     // never enter the direct DNS/socket path.
@@ -450,12 +463,14 @@ impl DatagramRouter {
         } else {
             (None, vec![])
         };
+        let host = hint.map(str::to_owned).unwrap_or_else(|| target.host());
         let (rule, feedback) = upstream(rules, dns, &mut target, true, hint).await?;
         tracing::trace!(
             network = "udp", stage = "route", destination = ?target, quic_sni = hint,
             outbound = transport(rule.as_deref()), "encrypted route"
         );
         let Some(rule) = rule else {
+            self.direct_host = host;
             return Ok(Some((target, held)));
         };
         if !proxy_transport::is_tunnel(&rule) {
@@ -479,7 +494,10 @@ impl DatagramRouter {
                 packet,
                 |rx| UdpFlow {
                     rx,
-                    downstream: Downstream::Encrypted(self.tx.clone()),
+                    downstream: Downstream::Encrypted(
+                        self.tx.clone(),
+                        self.peer.as_ref().map(|p| p.flow(&host)),
+                    ),
                 },
             );
         }

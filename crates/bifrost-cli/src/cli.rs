@@ -353,7 +353,7 @@ pub enum Commands {
         unsafe_ssl: bool,
         #[arg(
             long,
-            help = "Enable super performance mode: process rules but do not record traffic, bodies, frames, or traffic DB updates"
+            help = "Keep traffic metadata and metrics in memory without capturing bodies, frames or writing traffic to disk"
         )]
         super_performance_mode: bool,
         #[arg(

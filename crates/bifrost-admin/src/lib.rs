@@ -53,6 +53,7 @@ pub mod status_printer;
 pub mod temp_ports;
 mod traffic;
 pub mod traffic_db;
+pub mod usage;
 mod version_check;
 pub mod worker_runtime;
 mod ws_payload_store;

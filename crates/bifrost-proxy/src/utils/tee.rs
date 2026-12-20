@@ -34,9 +34,6 @@ use socket_summary::persist_socket_summary;
 const BODY_TRAFFIC_FLUSH_BYTES: usize = 1024 * 1024;
 
 fn record_first_downstream_byte(state: &AdminState, record_id: &str) {
-    if state.get_super_performance_mode() {
-        return;
-    }
     state.update_traffic_by_id(record_id, move |record| {
         let now_ms = chrono::Utc::now().timestamp_millis().max(0) as u64;
         let first_byte_ms = now_ms.saturating_sub(record.timestamp);
@@ -66,6 +63,7 @@ fn start_body_stream(
 }
 
 struct TeeBodyDropGuard {
+    capture_payload: bool,
     admin_state: Option<Arc<AdminState>>,
     record_id: String,
     total_bytes: usize,
@@ -119,45 +117,44 @@ impl TeeBodyDropGuard {
     fn store_body_and_update_record(&mut self) {
         self.flush_pending_traffic();
         if let Some(ref state) = self.admin_state {
-            if state.get_super_performance_mode() {
-                self.finished = true;
-                return;
-            }
-            let stored_response_bodies = if let Some(writer) = self.file_writer.take() {
-                match finish_body_stream(
-                    state.body_store.as_ref(),
-                    writer,
-                    &self.record_id,
-                    "response",
-                ) {
-                    Some(body_ref) => StoredResponseBodies {
-                        primary: Some(body_ref),
-                        content_encoding: self.content_encoding.clone(),
-                    },
-                    None => StoredResponseBodies::default(),
-                }
-            } else if !self.buffer.is_empty() {
-                if let Some(ref body_store) = state.body_store {
-                    let max_decompress_output_bytes = state
-                        .config_manager
-                        .as_ref()
-                        .and_then(|cm| cm.try_config())
-                        .map(|cfg| cfg.sandbox.limits.max_decompress_output_bytes)
-                        .unwrap_or(10 * 1024 * 1024);
-                    store_response_body_or_schedule(
-                        state.clone(),
-                        body_store.clone(),
-                        self.record_id.clone(),
-                        self.buffer.split().freeze(),
-                        self.content_encoding.clone(),
-                        max_decompress_output_bytes,
-                    )
+            let stored_response_bodies =
+                if !self.capture_payload || state.get_super_performance_mode() {
+                    StoredResponseBodies::default()
+                } else if let Some(writer) = self.file_writer.take() {
+                    match finish_body_stream(
+                        state.body_store.as_ref(),
+                        writer,
+                        &self.record_id,
+                        "response",
+                    ) {
+                        Some(body_ref) => StoredResponseBodies {
+                            primary: Some(body_ref),
+                            content_encoding: self.content_encoding.clone(),
+                        },
+                        None => StoredResponseBodies::default(),
+                    }
+                } else if !self.buffer.is_empty() {
+                    if let Some(ref body_store) = state.body_store {
+                        let max_decompress_output_bytes = state
+                            .config_manager
+                            .as_ref()
+                            .and_then(|cm| cm.try_config())
+                            .map(|cfg| cfg.sandbox.limits.max_decompress_output_bytes)
+                            .unwrap_or(10 * 1024 * 1024);
+                        store_response_body_or_schedule(
+                            state.clone(),
+                            body_store.clone(),
+                            self.record_id.clone(),
+                            self.buffer.split().freeze(),
+                            self.content_encoding.clone(),
+                            max_decompress_output_bytes,
+                        )
+                    } else {
+                        StoredResponseBodies::default()
+                    }
                 } else {
                     StoredResponseBodies::default()
-                }
-            } else {
-                StoredResponseBodies::default()
-            };
+                };
 
             let upstream_failed = self.upstream_failed;
             let body_bytes = self.total_bytes;
@@ -225,19 +222,27 @@ impl<B> TeeBody<B> {
         record_id: String,
         options: TeeBodyCaptureOptions,
     ) -> Self {
+        let capture_payload = !admin_state
+            .as_ref()
+            .is_some_and(|state| state.metadata_only(&record_id));
         let max_size = options
             .max_body_size
             .unwrap_or(DEFAULT_MAX_BODY_BUFFER_SIZE);
         Self {
             inner: Box::pin(inner),
             guard: TeeBodyDropGuard {
+                capture_payload,
                 admin_state,
                 record_id,
                 total_bytes: 0,
                 pending_traffic_bytes: 0,
                 finished: false,
                 upstream_failed: false,
-                buffer: BytesMut::with_capacity(8192),
+                buffer: if capture_payload {
+                    BytesMut::with_capacity(8192)
+                } else {
+                    BytesMut::new()
+                },
                 max_body_size: max_size,
                 content_encoding: options.content_encoding,
                 traffic_type: options.traffic_type,
@@ -285,6 +290,18 @@ where
                         }
                     }
 
+                    if let Some(state) = &self.guard.admin_state {
+                        state.usage.progress(&self.guard.record_id, 0, len as u64);
+                        if state.get_super_performance_mode() {
+                            self.guard.capture_payload = false;
+                        }
+                    }
+                    if !self.guard.capture_payload {
+                        if self.guard.pending_traffic_bytes >= BODY_TRAFFIC_FLUSH_BYTES {
+                            self.guard.flush_pending_traffic();
+                        }
+                        return Poll::Ready(Some(Ok(frame)));
+                    }
                     let mut new_writer: Option<BodyStreamWriter> = None;
                     if self.guard.file_writer.is_none()
                         && self.guard.buffer.len() + len > self.guard.max_body_size
@@ -351,14 +368,6 @@ pub fn create_tee_body_with_store(
     record_id: String,
     options: TeeBodyCaptureOptions,
 ) -> BoxBody {
-    if admin_state
-        .as_ref()
-        .map(|state| state.get_super_performance_mode())
-        .unwrap_or(false)
-    {
-        return create_metrics_body(body, admin_state, options.traffic_type);
-    }
-
     TeeBody::new(body, admin_state, record_id, options).boxed()
 }
 
@@ -483,6 +492,7 @@ pub struct BodyCaptureHandle {
 }
 
 struct BodyCaptureState {
+    observed: usize,
     body_ref: Option<BodyRef>,
     content_encoding: Option<String>,
     completed: bool,
@@ -499,6 +509,9 @@ impl BodyCaptureHandle {
 
     pub fn apply_to(&self, record: &mut bifrost_admin::TrafficRecord) {
         if let Ok(state) = self.state.lock() {
+            if state.observed > 0 {
+                record.upload_bytes = state.observed;
+            }
             if let Some(body_ref) = state.body_ref.clone() {
                 record.request_body_ref = Some(body_ref);
                 record.set_request_body_content_encoding(state.content_encoding.as_deref());
@@ -524,6 +537,8 @@ impl BodyCaptureHandle {
 }
 
 struct RequestTeeBodyDropGuard {
+    metadata_only: bool,
+    bytes: usize,
     admin_state: Option<Arc<AdminState>>,
     record_id: String,
     file_writer: Option<BodyStreamWriter>,
@@ -532,6 +547,18 @@ struct RequestTeeBodyDropGuard {
 
 impl Drop for RequestTeeBodyDropGuard {
     fn drop(&mut self) {
+        if self.metadata_only {
+            let bytes = self.bytes;
+            if let Ok(mut capture) = self.capture.state.lock() {
+                capture.observed = bytes;
+                capture.completed = true;
+            }
+            if let Some(state) = &self.admin_state {
+                state.update_traffic_by_id(&self.record_id, move |r| r.upload_bytes = bytes);
+            }
+            return;
+        }
+
         if let Some(writer) = self.file_writer.take() {
             let body_ref = finish_body_stream(
                 self.admin_state
@@ -575,6 +602,18 @@ impl Body for RequestTeeBody {
         match self.inner.as_mut().poll_frame(cx) {
             Poll::Ready(Some(Ok(frame))) => {
                 if let Some(data) = frame.data_ref() {
+                    self.guard.bytes += data.len();
+                    if self
+                        .guard
+                        .admin_state
+                        .as_ref()
+                        .is_some_and(|s| s.get_super_performance_mode())
+                    {
+                        self.guard.metadata_only = true;
+                    }
+                    if self.guard.metadata_only {
+                        return Poll::Ready(Some(Ok(frame)));
+                    }
                     if self.guard.file_writer.is_none() {
                         let mut new_writer: Option<BodyStreamWriter> = None;
                         if let Some(ref state) = self.guard.admin_state {
@@ -622,6 +661,7 @@ where
     let body = box_proxy_body(body);
     let capture = BodyCaptureHandle {
         state: Arc::new(Mutex::new(BodyCaptureState {
+            observed: 0,
             body_ref: None,
             content_encoding,
             completed: false,
@@ -629,15 +669,11 @@ where
         admin_state: admin_state.clone(),
         record_id: record_id.clone(),
     };
-    if admin_state
-        .as_ref()
-        .map(|state| state.get_super_performance_mode())
-        .unwrap_or(false)
-    {
-        return (BodyExt::boxed(body), capture);
-    }
-
     let guard = RequestTeeBodyDropGuard {
+        metadata_only: admin_state
+            .as_ref()
+            .is_some_and(|state| state.metadata_only(&record_id)),
+        bytes: 0,
         admin_state,
         record_id,
         file_writer: None,
@@ -916,7 +952,7 @@ where
 
         let super_performance_mode = admin_state
             .as_ref()
-            .is_some_and(|state| state.get_super_performance_mode());
+            .is_some_and(|state| state.metadata_only(&record_id));
         if !super_performance_mode {
             if let Some(ref state) = admin_state {
                 state.sse_hub.register(&record_id);
@@ -1030,6 +1066,7 @@ where
                     }
 
                     if let Some(ref state) = self.guard.admin_state {
+                        state.usage.progress(&self.guard.record_id, 0, len as u64);
                         state.sse_hub.add_receive_bytes(&self.guard.record_id, len);
                         if let Some(traffic_type) = self.guard.traffic_type {
                             state
@@ -1107,7 +1144,7 @@ pub fn store_request_body(
     }
 
     if let Some(ref state) = admin_state {
-        if state.get_super_performance_mode() {
+        if state.metadata_only(record_id) {
             return StoredRequestBodies::default();
         }
         if let Some(ref body_store) = state.body_store {
@@ -1139,7 +1176,7 @@ pub fn store_response_body(
     }
 
     if let Some(ref state) = admin_state {
-        if state.get_super_performance_mode() {
+        if state.metadata_only(record_id) {
             return None;
         }
         if let Some(ref body_store) = state.body_store {
@@ -1160,6 +1197,7 @@ mod tests {
     fn tee_body_skips_connection_monitor_when_tracking_disabled() {
         let state = Arc::new(AdminState::new(0));
         let mut guard = TeeBodyDropGuard {
+            capture_payload: true,
             admin_state: Some(state.clone()),
             record_id: "plain-http".to_string(),
             total_bytes: 128,
@@ -1183,6 +1221,7 @@ mod tests {
         let state = Arc::new(AdminState::new(0));
         state.connection_monitor.register_connection("streaming");
         let mut guard = TeeBodyDropGuard {
+            capture_payload: true,
             admin_state: Some(state.clone()),
             record_id: "streaming".to_string(),
             total_bytes: 128,

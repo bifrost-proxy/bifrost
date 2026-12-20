@@ -1730,12 +1730,19 @@ pub async fn handle_http_request(
     let incoming_cookies: HashMap<String, String> = collect_all_cookies_from_headers(req.headers());
 
     let rule_match_url = if ctx.url.is_empty() { &url } else { &ctx.url };
-    let resolved_rules = rules.resolve_with_context(
+    let mut resolved_rules = rules.resolve_with_context(
         rule_match_url,
         &method,
         &incoming_headers,
         &incoming_cookies,
     );
+    // decode:// is for inspection only. Forwarding and rewrite rules still run.
+    if admin_state
+        .as_ref()
+        .is_some_and(|state| state.metadata_only(ctx.id_str()))
+    {
+        resolved_rules.decode_scripts.clear();
+    }
     resolved_rules.check_route()?;
     let upstream_unsafe_ssl = unsafe_ssl || resolved_rules.upstream_unsafe_ssl;
 
@@ -2156,7 +2163,7 @@ pub async fn handle_http_request(
             if !res_script_results.is_empty() {
                 record.res_script_results = Some(res_script_results.clone());
             }
-            record.response_body_ref = if state.get_super_performance_mode() {
+            record.response_body_ref = if state.metadata_only(ctx.id_str()) {
                 None
             } else if let Some(ref body_store) = state.body_store {
                 let store = body_store.read();
@@ -2877,7 +2884,7 @@ pub async fn handle_http_request(
                     .apply_to(&mut record);
                 } else if let Some(ref capture) = req_body_capture {
                     capture.apply_to(&mut record);
-                } else if state.get_super_performance_mode() {
+                } else if state.metadata_only(ctx.id_str()) {
                     record.request_body_ref = None;
                 } else if let Some(ref body_store) = state.body_store {
                     let store = body_store.read();
@@ -2898,7 +2905,7 @@ pub async fn handle_http_request(
                     .apply_to(&mut record);
                 }
 
-                record.response_body_ref = if state.get_super_performance_mode() {
+                record.response_body_ref = if state.metadata_only(ctx.id_str()) {
                     None
                 } else if let Some(ref body_store) = state.body_store {
                     let store = body_store.read();
@@ -3965,7 +3972,7 @@ pub async fn handle_http_request(
                     record.req_script_results = Some(req_script_results.clone());
                 }
 
-                if is_sse && !state.get_super_performance_mode() {
+                if is_sse && !state.metadata_only(ctx.id_str()) {
                     if let Some(ref body_store) = state.body_store {
                         match body_store.read().start_stream(record_id, "sse_raw") {
                             Ok(writer) => {
@@ -4536,7 +4543,7 @@ pub async fn handle_http_request(
             let pause_response_size =
                 calculate_response_size(pause_status, &pause_res_headers, final_res_body.len());
             let pause_is_sse = is_sse_response(&res_parts);
-            let pause_body_ref = if state.get_super_performance_mode() {
+            let pause_body_ref = if state.metadata_only(ctx.id_str()) {
                 None
             } else {
                 state.body_store.as_ref().and_then(|body_store| {
@@ -4554,7 +4561,7 @@ pub async fn handle_http_request(
                 })
             };
             let pause_derived_body_ref = if pause_is_sse {
-                if state.get_super_performance_mode() {
+                if state.metadata_only(ctx.id_str()) {
                     None
                 } else {
                     state.body_store.as_ref().and_then(|body_store| {
@@ -4707,7 +4714,7 @@ pub async fn handle_http_request(
             record.set_sse();
         }
 
-        if !state.get_super_performance_mode() {
+        if !state.metadata_only(ctx.id_str()) {
             if let Some(ref body_store) = state.body_store {
                 // decode://script：在落库前进行解码（请求/响应两阶段）
                 let (req_host, req_path, req_proto) = parse_url_parts(&record_url);
@@ -4833,7 +4840,11 @@ pub async fn handle_http_request(
         }
 
         if is_sse {
-            let event_count = parse_and_record_sse_events(&final_res_body);
+            let event_count = if state.metadata_only(ctx.id_str()) {
+                0
+            } else {
+                parse_and_record_sse_events(&final_res_body)
+            };
             let response_size = final_res_body.len();
             record.response_size = response_size;
             record.download_bytes = response_size;

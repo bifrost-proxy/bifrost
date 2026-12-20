@@ -10,9 +10,7 @@ const zhCN: Record<keyof typeof en, string> = {
   "page.openDetailWindowFailed": "打开详情窗口失败",
   "page.filteringHistory": "正在筛选历史记录...",
   "page.loadingNetwork": "正在加载网络...",
-  "page.superPerformanceTitle": "已开启极致性能模式",
-  "page.superPerformanceDescription":
-    "Bifrost 仍在处理代理规则，但不会保存流量记录、正文、WebSocket 帧和数据库更新。关闭该模式后即可重新查看网络流量。",
+  "page.superPerformanceDescription": "超级性能模式下，请求信息仅保留在内存中，不缓存正文或帧内容。",
   "page.openPerformanceSettings": "打开性能设置",
 
   // Traffic table columns

@@ -8,6 +8,8 @@ import {
   openPage,
   resetAccessControl,
   startMockSyncServer,
+  startMockHttpServer,
+  sendProxyRequest,
   setSelectValue,
   waitForToast,
   uniqueName,
@@ -534,10 +536,7 @@ test("Settings Performance 的 Max Body Probe Size 相邻刻度文本不重叠",
   await expectAdjacentMarksNotToOverlap();
 });
 
-test("Network 超级性能模式覆盖整个工作区并可跳转高亮 Performance 开关", async ({
-  page,
-  request,
-}) => {
+test("Network 超级性能模式保留流量列表、筛选和详情并可打开设置", async ({ page, request }) => {
   const perfRes = await request.get(`${apiBase}/config/performance`);
   const perf = (await perfRes.json()) as {
     traffic: { super_performance_mode: boolean };
@@ -564,10 +563,7 @@ test("Network 超级性能模式覆盖整个工作区并可跳转高亮 Performa
       ws.onMessage((message) => server.send(message));
       server.onMessage(async (message) => {
         const parsed = JSON.parse(String(message));
-        if (
-          parsed.type === "settings_update" &&
-          parsed.data?.scope === "performance_config"
-        ) {
+        if (parsed.type === "settings_update" && parsed.data?.scope === "performance_config") {
           await performanceRequestGate;
         }
         ws.send(message);
@@ -576,71 +572,41 @@ test("Network 超级性能模式覆盖整个工作区并可跳转高亮 Performa
 
     const navigation = openPage(page, "traffic");
     const loading = page.getByTestId("traffic-performance-loading");
-    const overlay = page.getByTestId("traffic-super-performance-overlay");
+    const banner = page.getByTestId("traffic-super-performance-banner");
     await expect(loading).toBeVisible();
-    await expect(loading).toContainText("Loading Network...");
-    await expect(overlay).toHaveCount(0);
+    await expect(banner).toHaveCount(0);
     releasePerformanceRequest();
     await navigation;
     await expect(loading).toHaveCount(0);
-    const trafficPage = page.getByTestId("traffic-page");
-    const detailPane = page.getByTestId("traffic-detail-pane");
-    const trafficTable = page.getByTestId("traffic-table");
-    const filterSearch = page.getByPlaceholder("Search filters...");
-    const toolbarControl = page.getByTestId("toolbar-clear-all");
-    const globalMenuControl = page.getByTestId("theme-toggle");
-    await expect(overlay).toBeVisible();
-    await expect(overlay).toContainText("Super performance mode is enabled");
-    await expect(overlay.locator(".ant-alert")).toHaveCount(0);
-
-    const [overlayBox, pageBox, detailBox, tableBox, filterBox, toolbarBox, menuBox] =
-      await Promise.all([
-      overlay.boundingBox(),
-      trafficPage.boundingBox(),
-      detailPane.boundingBox(),
-      trafficTable.boundingBox(),
-      filterSearch.boundingBox(),
-      toolbarControl.boundingBox(),
-      globalMenuControl.boundingBox(),
-    ]);
-    expect(overlayBox).not.toBeNull();
-    expect(pageBox).not.toBeNull();
-    expect(detailBox).not.toBeNull();
-    expect(tableBox).not.toBeNull();
-    expect(filterBox).not.toBeNull();
-    expect(toolbarBox).not.toBeNull();
-    expect(menuBox).not.toBeNull();
-    expect(Math.abs(overlayBox!.x - pageBox!.x)).toBeLessThanOrEqual(1);
-    expect(Math.abs(overlayBox!.y - pageBox!.y)).toBeLessThanOrEqual(1);
-    expect(Math.abs(overlayBox!.width - pageBox!.width)).toBeLessThanOrEqual(1);
-    expect(Math.abs(overlayBox!.height - pageBox!.height)).toBeLessThanOrEqual(1);
-
-    for (const coveredBox of [toolbarBox!, filterBox!, tableBox!, detailBox!]) {
-      expect(coveredBox.x).toBeGreaterThanOrEqual(overlayBox!.x);
-      expect(coveredBox.y).toBeGreaterThanOrEqual(overlayBox!.y);
-      expect(coveredBox.x + coveredBox.width).toBeLessThanOrEqual(
-        overlayBox!.x + overlayBox!.width,
-      );
-      expect(coveredBox.y + coveredBox.height).toBeLessThanOrEqual(
-        overlayBox!.y + overlayBox!.height,
-      );
+    await expect(banner).toContainText("in memory");
+    await expect(page.getByTestId("traffic-super-performance-overlay")).toHaveCount(0);
+    for (const theme of ["light", "dark"]) {
+      if (theme === "dark") await page.getByTestId("theme-toggle").click();
+      await expect(page.locator("html")).toHaveAttribute("data-theme", theme);
+      await expect(page.getByTestId("traffic-table")).toBeVisible();
+      await expect(page.getByTestId("traffic-detail-pane")).toBeVisible();
+      await expect(page.getByTestId("toolbar-clear-all")).toBeVisible();
+      const search = page.getByPlaceholder("Search filters...");
+      await search.fill("speed");
+      await expect(search).toHaveValue("speed");
+      await search.clear();
     }
-    expect(menuBox!.x + menuBox!.width).toBeLessThanOrEqual(overlayBox!.x);
 
-    const lightColors = await overlay.evaluate((element) => {
-      const style = window.getComputedStyle(element);
-      return { background: style.backgroundColor, color: style.color };
-    });
-    expect(lightColors.background).not.toBe("rgb(255, 251, 230)");
-
-    await page.getByTestId("theme-toggle").click();
-    await expect(page.locator("html")).toHaveAttribute("data-theme", "dark");
-    const darkColors = await overlay.evaluate((element) => {
-      const style = window.getComputedStyle(element);
-      return { background: style.backgroundColor, color: style.color };
-    });
-    expect(darkColors.background).not.toBe(lightColors.background);
-
+    const origin = await startMockHttpServer();
+    try {
+      await sendProxyRequest(`http://127.0.0.1:${origin.port}/memory-only-marker`, {
+        method: "POST",
+        headers: { "X-Metadata": "visible" },
+        body: "no-body-cache",
+      });
+      await expect(page.getByTestId("traffic-table")).toContainText("memory-only-marker");
+      const live = await request.get(`${apiBase}/metrics/usage`);
+      const counters = await live.json();
+      expect(counters.total.upload_bytes).toBeGreaterThanOrEqual(13);
+      expect(counters.total.download_bytes).toBeGreaterThan(0);
+    } finally {
+      await origin.close();
+    }
     await page.getByTestId("traffic-super-performance-disable-button").click();
     await expect(page).toHaveURL(
       /\/_bifrost\/settings\?tab=performance&highlight=super-performance-mode/,
@@ -659,6 +625,18 @@ test("Network 超级性能模式覆盖整个工作区并可跳转高亮 Performa
           .evaluate((element) => window.getComputedStyle(element).boxShadow),
       )
       .not.toBe("none");
+    await openPage(page, "settings?tab=metrics");
+    await page.getByRole("tab", { name: "Live traffic", exact: true }).click();
+    const usage = page.getByTestId("usage-panel");
+    await expect(usage).toContainText("All traffic");
+    for (const group of ["Account", "Device", "Destination", "Client IP"]) {
+      await usage.locator(".ant-segmented-item").filter({ hasText: group }).click();
+      await expect(usage.locator("tbody")).toContainText(
+        ["Account", "Device"].includes(group) ? "Unassigned" : "127.0.0.1",
+      );
+    }
+    await usage.getByPlaceholder("Filter rows").fill("not-a-real-ip");
+    await expect(usage.locator("tbody")).not.toContainText("127.0.0.1");
   } finally {
     releasePerformanceRequest();
     await request.put(`${apiBase}/config/performance`, {

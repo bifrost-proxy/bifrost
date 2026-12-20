@@ -502,6 +502,7 @@ impl UdpRelay {
                             }
 
                             if let Some(ref state) = admin_state_clone {
+                                state.usage.progress(&req_id_clone, 0, len as u64);
                                 state
                                     .metrics_collector
                                     .add_bytes_received_by_type(TrafficType::Socks5, len as u64);

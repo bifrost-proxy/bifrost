@@ -183,6 +183,12 @@ pnpm --dir ../web exec playwright test tests/ui/admin-rules-values.spec.ts \
 - `priority` - 规则优先级测试
 - `control` - 控制规则测试
 
+## 超级性能模式与 VPN 用量
+
+在仓库根目录将 `BIFROST_BIN` 指向待测二进制。运行 `bash e2e-tests/tests/test_super_performance_mode.sh` 验证 HTTP 元数据和磁盘隔离。使用支持 TLS 1.3 的 Python 3 运行 `python3 e2e-tests/tests/test_super_performance_usage.py`，以本机临时证书、三个临时 Trojan 账号和回环站点验证 TCP、UDP、设备归属、网速衰减、清空、SSE 和 WebSocket。无需外部 VPN 或账号。
+
+要验证策略中心签发的设备账号，设置 `SING_BOX_BIN` 为本地 sing-box 可执行文件，运行 `python3 e2e-tests/tests/test_policy_devices.py` 和 `BIFROST_TEST_SUPER_PERFORMANCE=1 python3 e2e-tests/tests/test_policy_devices.py`。两次均使用回环 SOCKS 入口，逐一核对 TUIC、Hysteria 2、WireGuard、Trojan 和 Shadowsocks 的账号与设备用量、TCP/UDP 转发和撤销。
+
 ## Admin API 测试
 
 Admin API 测试脚本位于 `tests/` 目录，用于测试 Bifrost 的管理 API 接口。

@@ -47,13 +47,16 @@ impl TrafficDbStore {
             )?;
         }
         transaction.commit()?;
-        if active_connection_ids.is_empty() {
-            self.record_count.store(0, Ordering::Relaxed);
-            *self.traffic_statistics.write() = TrafficStatistics::default();
+        let mut statistics = if active_connection_ids.is_empty() {
+            TrafficStatistics::default()
         } else {
-            let statistics = TrafficStatistics::load(&conn);
-            self.record_count
-                .store(statistics.total_requests(), Ordering::Relaxed);
+            TrafficStatistics::load(&conn)
+        };
+        self.record_count
+            .store(statistics.total_requests(), Ordering::Relaxed);
+        {
+            let mut memory = self.memory.write();
+            memory.retain_active(&active_ids_set, &mut statistics);
             *self.traffic_statistics.write() = statistics;
         }
 
@@ -125,7 +128,16 @@ impl TrafficDbStore {
             count = deleted,
             "[TRAFFIC_DB] Deleted traffic records by ids"
         );
-        Ok(deleted)
+        let mut memory = self.memory.write();
+        let mut stats = self.traffic_statistics.write();
+        let mut total = deleted;
+        for id in ids {
+            if let Some(record) = memory.remove(id) {
+                stats.remove(&TrafficStatisticsDimensions::from_record(&record));
+                total += 1;
+            }
+        }
+        Ok(total)
     }
 
     pub(super) fn cleanup_trigger_threshold(max: usize) -> usize {
@@ -238,11 +250,12 @@ impl TrafficDbStore {
                 "[TRAFFIC_DB] Cleaned up expired records"
             );
         }
-        deleted
+        drop(conn);
+        deleted + self.expire_memory(cutoff)
     }
 
     pub fn count(&self) -> usize {
-        self.record_count.load(Ordering::Relaxed)
+        self.record_count.load(Ordering::Relaxed) + self.memory.read().rows.len()
     }
 
     pub fn stats(&self) -> TrafficDbStats {
@@ -266,6 +279,15 @@ impl TrafficDbStore {
             .flatten()
             .map(|v| v as u64);
 
+        let memory = self.memory.read();
+        let oldest = oldest
+            .into_iter()
+            .chain(memory.rows.iter().map(|(_, r)| r.timestamp))
+            .min();
+        let newest = newest
+            .into_iter()
+            .chain(memory.rows.iter().map(|(_, r)| r.timestamp))
+            .max();
         TrafficDbStats {
             record_count: count,
             db_size,
@@ -290,6 +312,9 @@ impl TrafficDbStore {
         .ok()
         .flatten()
         .map(|sequence| sequence as u64)
+        .into_iter()
+        .chain(self.memory.read().rows.peek_lru().map(|(_, r)| r.sequence))
+        .min()
     }
 
     pub fn subscribe(&self) -> broadcast::Receiver<TrafficStoreEvent> {
@@ -313,6 +338,7 @@ impl TrafficDbStore {
         let normalized = max.clamp(MIN_TRAFFIC_MAX_RECORDS, MAX_TRAFFIC_MAX_RECORDS);
         let old = self.max_records.swap(normalized, Ordering::SeqCst);
         if old != normalized {
+            self.trim_memory(normalized);
             tracing::info!(
                 old = old,
                 new = normalized,

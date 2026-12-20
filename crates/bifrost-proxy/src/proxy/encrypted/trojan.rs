@@ -7,7 +7,7 @@ use crate::server::RulesResolver;
 use sha2::{Digest, Sha224};
 use shadowsocks::relay::socks5::Address;
 use std::{
-    collections::HashSet,
+    collections::HashMap,
     io::{self, ErrorKind},
     net::SocketAddr,
     sync::Arc,
@@ -178,7 +178,7 @@ async fn relay_udp(
     let mut router = DatagramRouter::new().with_peer(peer);
     let (mut reader, mut writer) = tokio::io::split(stream);
     let mut sockets = [None, None];
-    let mut peers = HashSet::new();
+    let mut peers: HashMap<SocketAddr, Option<bifrost_admin::usage::Meter>> = HashMap::new();
     let mut v4 = vec![0; u16::MAX as usize];
     let mut v6 = vec![0; u16::MAX as usize];
     loop {
@@ -197,7 +197,10 @@ async fn relay_udp(
                 _ = tokio::time::sleep(UDP_IDLE) => return Ok(()),
             };
             let (size, source) = received;
-            if peers.contains(&source) {
+            if let Some(meter) = peers.get(&source) {
+                if let Some(m) = meter {
+                    m.add(0, size as u64);
+                }
                 timeout(
                     HANDSHAKE_TIMEOUT,
                     write_packet(&mut writer, &source.into(), &buf[..size]),
@@ -210,9 +213,10 @@ async fn relay_udp(
         };
         let packets = held.iter().chain(std::iter::once(&data));
         let peer = timeout(HANDSHAKE_TIMEOUT, resolve(target)).await??;
-        if peers.insert(peer) && peers.len() > MAX_UDP_PEERS {
+        if !peers.contains_key(&peer) && peers.len() >= MAX_UDP_PEERS {
             return Err(io::Error::new(ErrorKind::InvalidData, "Too many UDP peers"));
         }
+        let meter = peers.entry(peer).or_insert_with(|| router.direct_meter());
         let slot = &mut sockets[usize::from(peer.is_ipv6())];
         let socket = match slot {
             Some(socket) => socket,
@@ -226,7 +230,10 @@ async fn relay_udp(
             ),
         };
         for packet in packets {
-            socket.send_to(packet, peer).await?;
+            let n = socket.send_to(packet, peer).await?;
+            if let Some(m) = meter.as_ref() {
+                m.add(n as u64, 0);
+            }
         }
     }
 }
@@ -283,7 +290,7 @@ pub(crate) async fn serve(
                         return timeout(HANDSHAKE_TIMEOUT,bifrost_admin::policy::TuicRuleFeed::for_protocol(policies,"trojan",&account.id).serve(tls)).await?;
                     }
                     let rules = routing::scoped(rules, policies, "trojan", &account.id);
-                    let peer=super::inspect::peer(&inspector,&rules,&account.id,client);
+                    let peer=super::inspect::peer(&inspector,&rules,"trojan",&account.id,client);
                     if command == UDP_ASSOCIATE {
                         return relay_udp(tls, rules.as_ref(), &dns, client,peer).await;
                     }
@@ -622,7 +629,7 @@ mod tests {
     async fn udp_reply_channel_preserves_address_and_closes_with_ingress() {
         let (tx, mut replies) = tokio::sync::mpsc::channel(1);
         let flow = UdpFlow {
-            downstream: Downstream::Encrypted(tx),
+            downstream: Downstream::Encrypted(tx, None),
             rx: tokio::sync::mpsc::channel(1).1,
         };
         let dest = address("chat.example", 443).unwrap();

@@ -11,6 +11,7 @@ import {
   ReloadOutlined,
   SwapOutlined,
 } from "@ant-design/icons";
+import UsageTable from "./UsageTable";
 import MetricsChart from "../../../components/MetricsChart";
 import type {
   AppMetrics,
@@ -25,6 +26,7 @@ import { useI18n } from "../../../i18n";
 const { Text } = Typography;
 
 export interface MetricsTabProps {
+  active?: boolean;
   overview: SystemOverview | null;
   history: MetricsSnapshot[];
   memoryPercent: number;
@@ -650,6 +652,7 @@ function HostMetricsContent({
 }
 
 export default function MetricsTab({
+  active = true,
   overview,
   history,
   memoryPercent,
@@ -762,6 +765,18 @@ export default function MetricsTab({
                 <TrafficTypeContent
                   metrics={overview?.metrics.socks5}
                   formatBytes={formatBytes}
+                />
+              ),
+            },
+            {
+              key: "usage",
+              destroyOnHidden: true,
+              label: t("settings.usage.title"),
+              children: (
+                <UsageTable
+                  active={active}
+                  formatBytes={formatBytes}
+                  formatBytesRate={formatBytesRate}
                 />
               ),
             },

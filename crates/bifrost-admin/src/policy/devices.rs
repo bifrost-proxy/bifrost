@@ -224,6 +224,18 @@ impl Devices {
         }
         result
     }
+    /// Display label for a known, authenticated account. No credential view
+    /// or device-list serialization is needed on the forwarding path.
+    pub fn device_name(&self, protocol: &str, user: &str) -> Option<String> {
+        self.state
+            .read()
+            .store
+            .rows
+            .get(user)
+            .filter(|r| r.protocol == protocol)
+            .map(|r| r.name.clone())
+    }
+
     pub fn target(&self, protocol: &str, user: &str) -> Option<String> {
         let state = self.state.read();
         state

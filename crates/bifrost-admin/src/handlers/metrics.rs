@@ -19,6 +19,10 @@ pub async fn handle_metrics(
             Method::GET => get_current_metrics(state).await,
             _ => method_not_allowed(),
         },
+        "/api/metrics/usage" => match method {
+            Method::GET => json_response(&state.usage.snapshot()),
+            _ => method_not_allowed(),
+        },
         "/api/metrics/history" => match method {
             Method::GET => get_metrics_history(req, state).await,
             _ => method_not_allowed(),
