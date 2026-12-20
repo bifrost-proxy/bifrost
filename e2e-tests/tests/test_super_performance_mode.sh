@@ -9,6 +9,7 @@ PROJECT_DIR="$(cd "${SCRIPT_DIR}/../.." && pwd)"
 
 source "${PROJECT_DIR}/e2e-tests/test_utils/assert.sh"
 source "${PROJECT_DIR}/e2e-tests/test_utils/process.sh"
+source "${PROJECT_DIR}/e2e-tests/test_utils/rule_fixture.sh"
 
 PROXY_PORT="${PROXY_PORT:-$(allocate_free_port)}"
 UPSTREAM_PORT="${UPSTREAM_PORT:-$(allocate_free_port)}"
@@ -131,7 +132,7 @@ start_proxy() {
         --skip-cert-check \
         --no-system-proxy \
         --super-performance-mode \
-        --rules "$(cat "$PROJECT_DIR/e2e-tests/rules/regression/super_performance_mode.txt")" \
+        --rules "$(rule_fixture_content "$PROJECT_DIR/e2e-tests/rules/regression/super_performance_mode.txt" "ECHO_HTTP_PORT=$UPSTREAM_PORT")" \
         >"${TEST_DATA_DIR}/proxy.log" 2>&1 &
     PROXY_PID=$!
 
@@ -183,7 +184,7 @@ main() {
         -H "X-Observed: metadata" \
         -D "$headers_file" \
         -o "$body_file" \
-        "http://127.0.0.1:${UPSTREAM_PORT}/super-performance-e2e"
+        "http://super-performance.local/super-performance-e2e"
     assert_header_value "X-Bifrost-Super-Mode" "on" "$(cat "$headers_file")" "rules still process response headers"
     assert_body_contains "super-performance-e2e" "$(cat "$body_file")" "proxy request reaches upstream"
 
@@ -208,10 +209,10 @@ main() {
     assert_json_field '.download_bytes > 0' "true" "$detail" "received bytes"
     stats="$(admin_get "/api/traffic/statistics")"
     assert_json_field '.client_ips["127.0.0.1"]' "1" "$stats" "client IP count"
-    assert_json_field '.domains["127.0.0.1"]' "1" "$stats" "destination count"
+    assert_json_field '.domains["super-performance.local"]' "1" "$stats" "destination count"
     usage="$(admin_get "/api/metrics/usage")"
     assert_json_field '.total.requests' "1" "$usage" "request counted once"
-    assert_json_field '.hosts[0].download_bytes > 0' "true" "$usage" "host bytes"
+    assert_json_field '.hosts[0].name == "super-performance.local" and .hosts[0].download_bytes > 0' "true" "$usage" "host bytes"
     assert_json_field '.client_ips[0].download_bytes == .total.download_bytes' "true" "$usage" "IP bytes match"
     assert_json_field '.new_records | length' "1" "$(admin_get "/api/traffic/updates?after_seq=0")" "incremental metadata"
     "$(python3_cmd)" - "$TEST_DATA_DIR" <<'PYSQL' || exit 1
