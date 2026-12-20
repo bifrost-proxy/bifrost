@@ -753,6 +753,43 @@ test_toggle_loopback_requires_auth() {
     return 0
 }
 
+check_main_proxy_delivery() {
+    local phase="$1" auth_config="${2:-}" scheme response
+    for scheme in http socks5; do
+        response=$(printf '%s\n' "$auth_config" | curl -q --config - --silent --show-error \
+            --noproxy "" --proxy "${scheme}://127.0.0.1:${ADMIN_PORT}" --max-time 8 \
+            --write-out '\n%{http_code}' "${UPSTREAM_URL}/auth-mode/${phase}/${scheme}") || {
+            log_fail "$phase: $scheme proxy transfer failed"
+            return 1
+        }
+        if [[ "${response##*$'\n'}" != 200 ]] || ! jq -e --arg path "/auth-mode/${phase}/${scheme}" \
+            '.ok == true and .via == "bifrost-userpass-e2e" and .path == $path' \
+            <<<"${response%$'\n'*}" >/dev/null; then
+            log_fail "$phase: $scheme proxy did not deliver the expected fixture"
+            return 1
+        fi
+    done
+}
+
+test_main_proxy_auth_modes() {
+    enable_userpass true >/dev/null || return 1
+    bifrost_cli account disable >/dev/null || return 1
+    check_main_proxy_delivery disabled || return 1
+    bifrost_cli account enable >/dev/null || return 1
+    bifrost_cli account set-loopback-auth true >/dev/null || return 1
+    [[ "$(proxy_http_status)" == 407 ]] || {
+        log_fail "Strict mode should challenge an anonymous HTTP request"
+        return 1
+    }
+    check_main_proxy_delivery strict 'proxy-user = "testuser:testpass123"' || return 1
+    bifrost_cli account set-loopback-auth false >/dev/null || return 1
+    check_main_proxy_delivery trusted || return 1
+    bifrost_cli account list --json | jq -e '
+        .enabled and .loopback_requires_auth == false and
+        any(.accounts[]; .username == "testuser" and .enabled and .has_password and (has("password") | not))
+    ' >/dev/null
+}
+
 print_summary() {
     echo ""
     echo "======================================"
@@ -802,6 +839,7 @@ main() {
     run_test "Loopback HTTPS CONNECT Requires Auth ON" test_loopback_https_connect_requires_auth_on
     run_test "Admin API Still Works With Userpass Enabled" test_admin_api_still_works_with_userpass_enabled
     run_test "Toggle loopback_requires_auth On/Off Cycle" test_toggle_loopback_requires_auth
+    run_test "HTTP and SOCKS5 delivery across auth modes" test_main_proxy_auth_modes
     run_test "HTTP Proxy brute-force limit and success reset" test_http_proxy_bruteforce_limit_and_success_reset
 
     restore_state
