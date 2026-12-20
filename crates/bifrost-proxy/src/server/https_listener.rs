@@ -214,6 +214,22 @@ impl QuicListener {
         })
     }
     async fn serve(self, routes: Routes) -> Result<()> {
+        let users = match &self.auth {
+            quic::Auth::Tuic(users) => users
+                .iter()
+                .map(|(id, p)| (id.to_string(), p.clone()))
+                .collect(),
+            quic::Auth::Hysteria(users) => users.clone(),
+        };
+        routes.policies.devices.attach(
+            self.auth.protocol(),
+            self.endpoint.local_addr()?.port(),
+            bifrost_admin::policy::devices::Endpoint::Tls {
+                name: self.identity.name.clone(),
+                ca: self.identity.ca.certificate_pem().into(),
+            },
+            users,
+        );
         tokio::select! {
             result=quic::serve(self.endpoint,self.auth,routes,self.config)=>Ok(result?),
             _=self.identity.renew()=>unreachable!(),
@@ -458,12 +474,16 @@ impl ExtraListeners {
         }
         if let Some((tls, passwords)) = self.trojan {
             let inspection = inspector(tls.listener.local_addr()?.port());
+            let endpoint = bifrost_admin::policy::devices::Endpoint::Tls {
+                name: tls.identity.name.clone(),
+                ca: tls.identity.ca.certificate_pem().into(),
+            };
             tasks.push(
                 tls.run(|listener, acceptor| async move {
                     Ok(trojan::serve(
                         listener,
                         acceptor,
-                        passwords,
+                        (passwords, endpoint),
                         inspection,
                         policies,
                         server.rules.clone(),

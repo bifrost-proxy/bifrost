@@ -21,6 +21,7 @@ use tokio::io::{AsyncRead, AsyncWrite};
 #[derive(Clone)]
 pub struct TuicRuleFeed {
     center: Arc<Center>,
+    protocol: &'static str,
     user: Arc<str>,
 }
 
@@ -152,7 +153,11 @@ fn render(doc: &Document, uri: &hyper::Uri) -> Result<Vec<u8>, StatusCode> {
 }
 impl TuicRuleFeed {
     pub fn new(center: Arc<Center>, user: &str) -> Self {
+        Self::for_protocol(center, "tuic", user)
+    }
+    pub fn for_protocol(center: Arc<Center>, protocol: &'static str, user: &str) -> Self {
         Self {
+            protocol,
             center,
             user: Arc::from(user),
         }
@@ -163,9 +168,17 @@ impl TuicRuleFeed {
         let doc = &view.document;
         let allowed = !view.broken
             && req.method() == Method::GET
-            && doc.bindings.iter().any(|b| {
-                b.protocol == "tuic" && b.user == self.user.as_ref() && b.target == "auto"
-            });
+            && match self.center.devices.target(self.protocol, &self.user) {
+                Some(t) => t != "deny",
+                None => {
+                    self.protocol == "tuic"
+                        && doc.bindings.iter().any(|b| {
+                            b.protocol == "tuic"
+                                && b.user == self.user.as_ref()
+                                && b.target == "auto"
+                        })
+                }
+            };
         let mut res = Response::new(Full::default());
         res.headers_mut().insert(
             header::CACHE_CONTROL,

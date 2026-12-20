@@ -11,6 +11,7 @@ use std::{
     path::{Path, PathBuf},
     sync::Arc,
 };
+pub mod devices;
 mod profile;
 mod tuic;
 pub use tuic::TuicRuleFeed;
@@ -207,7 +208,15 @@ impl Document {
             .bindings
             .iter()
             .find(|b| b.protocol == protocol && b.user == user);
-        let mut target = binding.map_or("inherit", |b| b.target.as_str());
+        self.decide_target(binding.map_or("inherit", |b| b.target.as_str()), host)
+    }
+    pub fn decide_target<'a>(&'a self, mut target: &'a str, host: &str) -> Decision<'a> {
+        if !matches!(target, "inherit" | "auto" | "direct" | "deny")
+            && !self.nodes.iter().any(|n| n.id == target)
+        {
+            target = "deny";
+        }
+
         let mut matched = None;
         if target == "auto" {
             target = "inherit";
@@ -252,6 +261,7 @@ pub struct View {
 }
 #[derive(Default)]
 pub struct Center {
+    pub devices: devices::Devices,
     path: PathBuf,
     current: RwLock<Arc<View>>,
     writer: Mutex<()>,
@@ -300,6 +310,7 @@ impl Center {
             }
         });
         Self {
+            devices: devices::Devices::open(dir),
             path,
             current: RwLock::new(Arc::new(state)),
             writer: Mutex::new(()),
@@ -391,7 +402,12 @@ impl Center {
                 if v.broken {
                     return Err("Invalid policy storage".into());
                 }
-                Ok(json!(v.document.decide(&protocol, &user, &host)))
+                let managed = self.devices.target(&protocol, &user);
+                let d = match managed.as_deref() {
+                    Some(t) => v.document.decide_target(t, &host),
+                    None => v.document.decide(&protocol, &user, &host),
+                };
+                Ok(json!(d))
             }
         }
     }

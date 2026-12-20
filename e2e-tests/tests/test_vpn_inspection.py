@@ -78,7 +78,8 @@ def settings(p, ports, data):
         return dict(**opts, username="vpn", password=keys["https_password"],
                     tls=dict(enabled=True, server_name=HOST, certificate_path=str(data/"https-proxy/ca.crt")))
     if p == "ss":
-        return dict(**opts, password=keys["ss_password"], method="aes-256-gcm")
+        method = "2022-blake3-aes-256-gcm" if ":" in keys["ss_password"] else "aes-256-gcm"
+        return dict(**opts, password=keys["ss_password"], method=method)
     opts["tls"] = dict(enabled=True, server_name=HOST, certificate_path=str(data/p/"ca.crt"))
     if p == "tuic":
         opts["uuid"], opts["password"] = next(iter(keys["tuic_users"].items()))

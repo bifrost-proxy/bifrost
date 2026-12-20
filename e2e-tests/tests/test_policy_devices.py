@@ -1,0 +1,119 @@
+#!/usr/bin/env python3
+"""Opt-in device lifecycle, sing-box file and tunnel refresh interop. Loopback only."""
+import base64
+import gzip
+import json
+import os
+from pathlib import Path
+import secrets
+import subprocess
+import tempfile
+import time
+import urllib.request
+import uuid
+
+from test_sing_box_encrypted import ROOT, HOST, bifrost, free_port, running, probe
+from test_udp_tunnels import pair
+
+PROTOCOLS = ["tuic", "hysteria2", "wireguard", "trojan", "ss"]
+
+
+def listeners(sb):
+    ports = set()
+    while len(ports) < 5:
+        ports.add(free_port())
+    server, peer = pair(sb), pair(sb)
+    env = {f"BIFROST_{p.upper()}_LISTEN": f"{HOST}:{ports.pop()}" for p in PROTOCOLS}
+    for p in ("TUIC", "HYSTERIA2", "TROJAN"):
+        env[f"BIFROST_{p}_NAME"] = HOST
+        env[f"BIFROST_{p}_USERS"] = json.dumps({str(uuid.uuid4()): secrets.token_hex(24)})
+    env.update(BIFROST_WIREGUARD_PRIVATE_KEY=server[0], BIFROST_WIREGUARD_PEER_PUBLIC_KEY=peer[1],
+               BIFROST_WIREGUARD_PEER_IPS="10.77.0.2", BIFROST_SS_METHOD="2022-blake3-aes-128-gcm",
+               BIFROST_SS_PASSWORD=base64.b64encode(os.urandom(16)).decode(),
+               BIFROST_SS_USERS=json.dumps({"initial": base64.b64encode(os.urandom(16)).decode()}))
+    return env
+
+
+def api(port, action=None, **args):
+    url = f"http://{HOST}:{port}/_bifrost/api/policy/devices"
+    data = None if action is None else json.dumps(dict(action=action, **args)).encode()
+    req = urllib.request.Request(url, data, {"Content-Type": "application/json"})
+    with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(req, timeout=5) as r:
+        assert r.headers["Cache-Control"] == "no-store"
+        return json.load(r)
+
+
+def verify_file(bundle):
+    raw = base64.b64decode(bundle["bpf"])
+    assert raw[:2] == bytes([3, 1])
+    data = gzip.decompress(raw[2:])
+    assert data.endswith(b"}") and json.loads(data[data.index(b"{"):]) == bundle["config"]
+    frames = [base64.b64decode(s) for s in bundle["frames"]]
+    payload = b"".join(f[20:] for f in frames)[:int.from_bytes(frames[0][12:16], "little")]
+    assert payload.endswith(raw) and len(frames) > 1
+    if decoder := os.environ.get("SING_BOX_QRS_DECODER"):
+        assert subprocess.check_output([decoder], input="\n".join(bundle["frames"][::-1]).encode()) == raw
+
+
+def test_protocol(folder, sb, admin, protocol):
+    def change(action, **args):
+        return api(admin, action, revision=api(admin)["revision"], **args)
+
+    rows = change("create", name="测试 " + protocol, protocol=protocol, target="auto")["rows"]
+    device = next(r for r in rows if r["managed"] and r["protocol"] == protocol)
+    uid = device["id"]
+    assert "password" not in json.dumps(rows) and "secret" not in json.dumps(rows)
+    bundle = change("export", id=uid, host=HOST)
+    verify_file(bundle)
+    cfg = bundle["config"]
+    assert cfg["route"]["final"] == "DIRECT" and len(cfg["route"]["rule_set"]) == 5
+    cfg_path = folder / "client.json"
+    cfg_path.write_text(json.dumps(cfg))
+    subprocess.run([sb, "check", "-c", cfg_path], cwd=folder, check=True, timeout=10)
+    # Replace the OS TUN with SOCKS for isolated TCP/UDP echo. Keep live rule downloads.
+    socks = free_port()
+    cfg["inbounds"] = [dict(type="socks", listen=HOST, listen_port=socks)]
+    cfg["route"]["rules"] = []
+    # The default physical interface cannot reach loopback peers on macOS.
+    cfg["route"]["auto_detect_interface"] = False
+    cfg["route"]["final"] = "gateway"
+    del cfg["experimental"]
+    if protocol == "wireguard":
+        # A working rule credential must not also grant a second data channel.
+        cfg["route"]["final"] = "rules-only"
+        cfg_path.write_text(json.dumps(cfg))
+        with running(folder, [sb, "run", "-c", cfg_path], socks):
+            for udp in (False, True):
+                probe(socks, udp, True, "IPv4", False, ipv4_target="192.0.2.33")
+        cfg["route"]["final"] = "gateway"
+    cfg_path.write_text(json.dumps(cfg))
+    with running(folder, [sb, "run", "-c", cfg_path], socks):
+        for udp in (False, True):
+            # Trojan and SS return the actual source address after a host rewrite.
+            target = HOST if udp and protocol in ("ss", "trojan") else "192.0.2.33"
+            probe(socks, udp, False, "IPv4", False, ipv4_target=target)
+        time.sleep(1.2)
+        row = next(r for r in api(admin)["rows"] if r["id"] == uid)
+        assert row["up"] and row["down"] and row["ip"] == HOST, row
+        change("rotate", id=uid)
+        probe(socks, False, True, "IPv4", False, ipv4_target="192.0.2.33")
+    change("edit", id=uid, name="tablet", target="direct")
+    change("enable", id=uid, enabled=False)
+    change("enable", id=uid, enabled=True)
+    assert change("export", id=uid, host=HOST)["bpf"] != bundle["bpf"]
+    assert all(r["id"] != uid for r in change("delete", id=uid)["rows"])
+    print("PASS", protocol, "export, rules, TCP/UDP, accounting and revocation", flush=True)
+
+
+def run(folder, binary, sb):
+    admin = free_port()
+    rules = ROOT / "e2e-tests/rules/udp_tunnels/loopback.txt"
+    with bifrost(folder, binary, admin, "--rules-file", str(rules), **listeners(sb)):
+        assert len(api(admin)["listeners"]) == 5
+        for protocol in PROTOCOLS:
+            test_protocol(folder, sb, admin, protocol)
+
+
+if __name__ == "__main__":
+    with tempfile.TemporaryDirectory(prefix=".bifrost-e2e-devices-", dir=ROOT) as tmp:
+        run(Path(tmp), os.environ["BIFROST_BIN"], os.environ["SING_BOX_BIN"])

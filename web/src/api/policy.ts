@@ -69,3 +69,50 @@ export interface Observed {
   >;
 }
 export const stats = () => get<Observed>("/policy/stats");
+
+export interface Device {
+  id: string;
+  protocol: string;
+  name: string;
+  target: string;
+  managed: boolean;
+  enabled: boolean;
+  available: boolean;
+  online: boolean;
+  last: number | null;
+  ip: string | null;
+  up: number;
+  down: number;
+}
+export interface Accounts {
+  revision: number;
+  listeners: {
+    protocol: string;
+    host: string;
+    port: number;
+    supported: boolean;
+  }[];
+  rows: Device[];
+}
+export interface Profile {
+  config: object;
+  bpf: string;
+  frames: string[];
+}
+const devicesPath = "/policy/devices";
+export const devices = () => get<Accounts>(devicesPath);
+export const changeDevice = (
+  revision: number,
+  change: Record<string, unknown>,
+) => post<Accounts>(devicesPath, { ...change, revision });
+export const exportDevice = (revision: number, id: string, host: string) =>
+  post<Profile>(devicesPath, { action: "export", revision, id, host });
+export function profileFile(profile: Profile, format: "bpf" | "json") {
+  return format === "json"
+    ? new Blob([JSON.stringify(profile.config, null, 2)], {
+        type: "application/json",
+      })
+    : new Blob([Uint8Array.from(atob(profile.bpf), (c) => c.charCodeAt(0))], {
+        type: "application/octet-stream",
+      });
+}

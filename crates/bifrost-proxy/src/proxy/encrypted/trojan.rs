@@ -234,18 +234,19 @@ async fn relay_udp(
 pub(crate) async fn serve(
     listener: TcpListener,
     acceptor: TlsAcceptor,
-    passwords: Vec<(String, String)>,
+    (passwords, endpoint): (
+        Vec<(String, String)>,
+        bifrost_admin::policy::devices::Endpoint,
+    ),
     inspection: Option<Arc<super::inspect::Inspector>>,
     policies: Arc<bifrost_admin::policy::Center>,
     rules: Arc<dyn RulesResolver>,
     dns: Arc<crate::dns::DnsResolver>,
 ) -> io::Result<()> {
     let rules = routing::listener_rules(rules, "trojan://", &listener)?;
-    let names: Arc<[String]> = passwords.iter().map(|(n, _)| n.clone()).collect();
-    let expected: Arc<[String]> = passwords
-        .into_iter()
-        .map(|(_, password)| token(&password))
-        .collect::<io::Result<_>>()?;
+    policies
+        .devices
+        .attach("trojan", listener.local_addr()?.port(), endpoint, passwords);
     let mut sessions = JoinSet::<io::Result<()>>::new();
     let mut backoff = super::accept::Backoff::default();
     loop {
@@ -263,18 +264,26 @@ pub(crate) async fn serve(
                 let rules = rules.clone();
                 let dns = dns.clone();
                 let acceptor = acceptor.clone();
-                let expected = expected.clone();
+
                 let policies = policies.clone();
-                let names = names.clone();
+
                 let inspector=inspection.clone();
                 sessions.spawn(async move {
-                    let (mut tls, command, target, index) = timeout(HANDSHAKE_TIMEOUT, async {
+                    let accounts=policies.devices.accounts("trojan");
+                    let expected=accounts.iter().map(|a|token(&a.secret)).collect::<io::Result<Vec<_>>>()?;
+                    let (tls, command, target, index) = timeout(HANDSHAKE_TIMEOUT, async {
                         let mut tls = acceptor.accept(tcp).await?;
                         let (command, target, index) = read_request(&mut tls, &expected).await?;
                         Ok::<_, io::Error>((tls, command, target, index))
                     }).await??;
-                    let rules = routing::scoped(rules, policies, "trojan", &names[index]);
-                    let peer=super::inspect::peer(&inspector,&rules,&names[index],client);
+                    let account=&accounts[index];
+                    super::device::run(account,async {
+                    let mut tls=super::device::Meter(tls,account.connect(client));
+                    if command==CONNECT&&super::device::feed(&target){
+                        return timeout(HANDSHAKE_TIMEOUT,bifrost_admin::policy::TuicRuleFeed::for_protocol(policies,"trojan",&account.id).serve(tls)).await?;
+                    }
+                    let rules = routing::scoped(rules, policies, "trojan", &account.id);
+                    let peer=super::inspect::peer(&inspector,&rules,&account.id,client);
                     if command == UDP_ASSOCIATE {
                         return relay_udp(tls, rules.as_ref(), &dns, client,peer).await;
                     }
@@ -286,6 +295,7 @@ pub(crate) async fn serve(
                     let (sent, received) = copy_bidirectional_with_sizes(&mut tls, &mut upstream, 16 * 1024, 16 * 1024).await?;
                     tracing::debug!(protocol="trojan", uploaded=sent+prefix, downloaded=received, "encrypted relay finished");
                     Ok(())
+                    }).await
                 });
             }
         }
@@ -434,7 +444,10 @@ mod tests {
         let server = tokio::spawn(serve(
             listener,
             acceptor,
-            users.map(|u| (u.into(), u.into())).into(),
+            (
+                users.map(|u| (u.into(), u.into())).into(),
+                bifrost_admin::policy::devices::Endpoint::ReadOnly,
+            ),
             None,
             Default::default(),
             Arc::new(crate::server::NoOpRulesResolver),

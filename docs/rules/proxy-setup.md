@@ -28,7 +28,7 @@ bifrost start --https 9443 --vpn-bind 127.0.0.1
 
 - `--vpn` 启动表中的六种额外入口。首次使用表中端口。`--https` 单独启动 HTTPS 代理，首次默认 8443。证书名称首次默认 `bifrost.local`，客户端填写相同的名称。
 - 在 **设置 → 访问控制 → 代理监听端口** 修改并应用。端口保存在数据目录的 `config.toml` 的 `[vpn]` 表中。命令行指定值优先，省略端口会复用保存值。端口冲突时原监听和配置继续有效。成功后更新对应客户端，已连接的会话可能断开。
-- 首次生成的 `vpn/credentials.json` 仅供服务器管理员读取。HTTPS 使用已有代理账号，未配置时使用 `vpn` 和 `https_password`。Shadowsocks 默认 `aes-256-gcm`，使用 `ss_password`。Trojan、Hysteria 2 与 TUIC 分别使用 `trojan_password`、`hysteria2_password` 与 `tuic_users`。WireGuard 单设备示例使用 `client_private_key` 和 `wireguard_public_key`，地址 `10.31.0.2/32`。为每台设备单独保管凭据，切勿传输整份文件或服务端私钥。显式设置的协议凭据优先。不要同时设置托管端口对应的 `BIFROST_*_LISTEN`。
+- 首次生成的 `vpn/credentials.json` 仅供服务器管理员读取。HTTPS 使用已有代理账号，未配置时使用 `vpn` 和 `https_password`。Shadowsocks 默认使用多用户 `2022-blake3-aes-256-gcm`。`ss_password` 是启动账号的组合密钥（服务器身份密钥和用户密钥用冒号连接）。旧的单口令不能直接用于此模式。升级前请先备份凭据，仅将 `ss_password` 换成两个独立的 32 字节随机密钥的标准 Base64 编码，用冒号连接，并更新 Shadowsocks 客户端。Trojan、Hysteria 2 与 TUIC 分别使用 `trojan_password`、`hysteria2_password` 与 `tuic_users`。WireGuard 单设备示例使用 `client_private_key` 和 `wireguard_public_key`，地址 `10.31.0.2/32`。为每台设备单独保管凭据，切勿传输整份文件或服务端私钥。显式设置的协议凭据优先。不要同时设置托管端口对应的 `BIFROST_*_LISTEN`。
 - 不带上述启动参数时，仍按下面的环境变量模式工作。保存端口本身不会在普通启动时开放端口。
 
 ### Hysteria 2 与 TUIC 传输参数

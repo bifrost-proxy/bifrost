@@ -433,6 +433,18 @@ impl Default for UdpReplies {
     }
 }
 
+struct Snapshot {
+    config: ServerConfig,
+    accounts: Vec<bifrost_admin::policy::devices::Account>,
+}
+impl Snapshot {
+    fn account(&self, name: &str) -> io::Result<&bifrost_admin::policy::devices::Account> {
+        self.accounts
+            .iter()
+            .find(|a| a.id == name)
+            .ok_or(io::ErrorKind::PermissionDenied.into())
+    }
+}
 impl Listener {
     pub(crate) fn port(&self) -> io::Result<u16> {
         Ok(self.tcp.local_addr()?.port())
@@ -452,8 +464,47 @@ impl Listener {
         self
     }
 
+    fn attach(&self) -> io::Result<()> {
+        use base64::{engine::general_purpose::STANDARD, Engine};
+        use bifrost_admin::policy::devices::Endpoint;
+        let (ep, users) = if let Some(m) = self.config.user_manager() {
+            (
+                Endpoint::Shadowsocks {
+                    method: self.config.method().to_string(),
+                    identity: STANDARD.encode(self.config.key()),
+                },
+                m.users_iter()
+                    .map(|u| (u.name().into(), STANDARD.encode(u.key())))
+                    .collect(),
+            )
+        } else {
+            (Endpoint::ReadOnly, vec![(String::new(), String::new())])
+        };
+        self.policies.devices.attach("ss", self.port()?, ep, users);
+        Ok(())
+    }
+
+    fn snapshot(&self) -> io::Result<Arc<Snapshot>> {
+        let mut config = self.config.clone();
+        let accounts = self.policies.devices.accounts("ss");
+        if config.user_manager().is_some() {
+            let mut manager = ServerUserManager::new();
+            for a in &accounts {
+                manager.add_user(
+                    ServerUser::with_encoded_key(&a.id, &a.secret)
+                        .map_err(|_| io::ErrorKind::InvalidData)?,
+                );
+            }
+            config.set_user_manager(manager);
+        }
+        Ok(Arc::new(Snapshot { config, accounts }))
+    }
+
     pub(crate) async fn serve(mut self) -> io::Result<()> {
         self.rules = routing::listener_rules(self.rules, "shadowsocks://", &self.tcp)?;
+        self.attach()?;
+        let mut changes = self.policies.devices.subscribe();
+        let mut active = self.snapshot()?;
         let server = Arc::new(self);
         let mut tasks = JoinSet::new();
         let mut flows = HashMap::<_, mpsc::Sender<Vec<u8>>>::new();
@@ -462,14 +513,15 @@ impl Listener {
         let mut packet = vec![0; MAXIMUM_UDP_PAYLOAD_SIZE];
         loop {
             tokio::select! {
+                Ok(())=changes.changed()=>{active=server.snapshot()?;},
                 accepted = backoff.accept(|| server.tcp.accept()), if tasks.len() < MAX_SESSIONS => {
                     let (stream, _) = accepted?;
                     let _ = stream.set_nodelay(true);
-                    tasks.spawn(server.clone().relay_tcp(stream));
+                    tasks.spawn(server.clone().relay_tcp(stream,active.clone()));
                 }
                 received = server.udp.recv_from(&mut packet) => {
                     let (len, peer) = received?;
-                    let Some((n, dst, control)) = decode(&server.context, &server.config, &mut packet[..len], None) else {
+                    let Some((n, dst, control)) = decode(&server.context, &active.config, &mut packet[..len], None) else {
                         continue;
                     };
                     let user = control.user.as_deref().map(ServerUser::clone_identity_hash);
@@ -487,7 +539,9 @@ impl Listener {
                         // Only live destination workers retain the sequence after UDP_IDLE.
                         replies.retain(|_, state| Arc::strong_count(state) > 1);
                         let state = replies.entry(session).or_default().clone();
-                        tasks.spawn(server.clone().relay_udp(peer, dst, control, state, rx));
+                        let Some(account)=active.account(control.user.as_deref().map_or("",ServerUser::name)).ok().cloned() else{continue};
+                        let worker=server.clone();
+                        tasks.spawn(async move{super::device::run(&account,worker.relay_udp(peer,dst,control,state,rx,account.connect(peer))).await});
                     }
                 }
                 Some(result) = tasks.join_next(), if !tasks.is_empty() => {
@@ -501,19 +555,23 @@ impl Listener {
         }
     }
 
-    async fn relay_tcp(self: Arc<Self>, stream: TcpStream) -> io::Result<()> {
+    async fn relay_tcp(
+        self: Arc<Self>,
+        stream: TcpStream,
+        active: Arc<Snapshot>,
+    ) -> io::Result<()> {
         let client = stream.peer_addr()?;
         let mut inbound = ProxyServerStream::from_stream_with_user_manager(
             self.context.clone(),
             stream,
             self.config.method(),
             self.config.key(),
-            self.config.clone_user_manager(),
+            active.config.clone_user_manager(),
         );
         let dst = timeout(CONNECT_TIMEOUT, inbound.handshake())
             .await?
             .map_err(|_| io::Error::other("Shadowsocks handshake rejected"))?;
-        let name = if let Some(manager) = self.config.user_manager() {
+        let name = if let Some(manager) = active.config.user_manager() {
             use subtle::ConstantTimeEq;
             let key = inbound.user_key().ok_or(io::ErrorKind::PermissionDenied)?;
             manager
@@ -524,34 +582,52 @@ impl Listener {
         } else {
             ""
         };
-        let rules = routing::scoped(self.rules.clone(), self.policies.clone(), "ss", name);
-        let peer = super::inspect::peer(&self.inspection, &rules, name, client);
-        let (mut outbound, prefix) = match routing::connect(
-            &mut inbound,
-            rules.as_ref(),
-            &self.dns,
-            dst,
-            "shadowsocks",
-            peer.as_ref(),
-        )
-        .await?
-        {
-            routing::Next::Relay(up, n) => (up, n),
-            routing::Next::Inspect(http) => return http.tcp(FramedIo::new(inbound)).await,
-        };
-        // The cipher buffers a frame across pending writes. Use the Shadowsocks
-        // copier so that a retry cannot include extra bytes from a later read.
-        // Size both directions to one protocol payload rather than splitting
-        // each full frame into multiple 8 KiB writes.
-        let (sent, received) =
-            copy_encrypted_bidirectional(self.config.method(), &mut inbound, &mut outbound).await?;
-        tracing::debug!(
-            protocol = "shadowsocks",
-            uploaded = sent + prefix,
-            downloaded = received,
-            "encrypted relay finished"
-        );
-        Ok(())
+        let account = active.account(name)?;
+        super::device::run(account, async {
+            let mut inbound = super::device::Meter(inbound, account.connect(client));
+            if super::device::feed(&dst) {
+                return timeout(
+                    CONNECT_TIMEOUT,
+                    bifrost_admin::policy::TuicRuleFeed::for_protocol(
+                        self.policies.clone(),
+                        "ss",
+                        name,
+                    )
+                    .serve(FramedIo::new(inbound)),
+                )
+                .await?;
+            }
+            let rules = routing::scoped(self.rules.clone(), self.policies.clone(), "ss", name);
+            let peer = super::inspect::peer(&self.inspection, &rules, name, client);
+            let (mut outbound, prefix) = match routing::connect(
+                &mut inbound,
+                rules.as_ref(),
+                &self.dns,
+                dst,
+                "shadowsocks",
+                peer.as_ref(),
+            )
+            .await?
+            {
+                routing::Next::Relay(up, n) => (up, n),
+                routing::Next::Inspect(http) => return http.tcp(FramedIo::new(inbound)).await,
+            };
+            // The cipher buffers a frame across pending writes. Use the Shadowsocks
+            // copier so that a retry cannot include extra bytes from a later read.
+            // Size both directions to one protocol payload rather than splitting
+            // each full frame into multiple 8 KiB writes.
+            let (sent, received) =
+                copy_encrypted_bidirectional(self.config.method(), &mut inbound, &mut outbound)
+                    .await?;
+            tracing::debug!(
+                protocol = "shadowsocks",
+                uploaded = sent + prefix,
+                downloaded = received,
+                "encrypted relay finished"
+            );
+            Ok(())
+        })
+        .await
     }
 
     async fn relay_udp(
@@ -561,6 +637,7 @@ impl Listener {
         mut control: UdpSocketControlData,
         replies: Arc<UdpReplies>,
         mut rx: mpsc::Receiver<Vec<u8>>,
+        meter: bifrost_admin::policy::devices::Connection,
     ) -> io::Result<()> {
         let mut direct: Option<(Address, UdpSocket)> = None;
 
@@ -589,6 +666,7 @@ impl Listener {
         loop {
             let (address, data) = tokio::select! {
                 Some(payload) = rx.recv() => {
+                    meter.record(payload.len() as u64,0);
                     let Some((target, held)) = router.direct(rules.as_ref(), &self.dns, peer, dst.clone(), &payload).await? else { continue; };
                     if direct.as_ref().is_none_or(|(previous, _)| *previous != target) {
                         let socket = connected_udp((target.host(), target.port())).await?;
@@ -625,6 +703,7 @@ impl Listener {
                 &mut reply,
             );
             self.udp.send_to(&reply, peer).await?;
+            meter.record(0, data.len() as u64);
         }
     }
 }
@@ -1136,9 +1215,13 @@ mod tests {
         .await?;
         proxy.write_all(b"payload").await?;
         proxy.shutdown().await?;
-        assert!(timeout(CONNECT_TIMEOUT, server.relay_tcp(inbound))
-            .await?
-            .is_err());
+        server.attach()?;
+        let snapshot = server.snapshot()?;
+        assert!(
+            timeout(CONNECT_TIMEOUT, server.relay_tcp(inbound, snapshot))
+                .await?
+                .is_err()
+        );
         Ok(())
     }
 }

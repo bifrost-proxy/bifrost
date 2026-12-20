@@ -569,14 +569,16 @@ impl Scoped {
         }
         // An empty automatic policy cannot select a different exit. Other
         // protocols never need this extra lookup to send a TCP status.
+        let managed = self.policies.devices.target(self.protocol, &self.user);
         let by_name = self.protocol == "hysteria2"
             && !snapshot.document.routes.is_empty()
-            && snapshot.document.bindings.iter().any(|binding| {
-                binding.protocol == self.protocol
-                    && binding.user == self.user
-                    && binding.target == "auto"
-            });
-        if !snapshot.document.bindings.is_empty() {
+            && (managed.as_deref() == Some("auto")
+                || snapshot.document.bindings.iter().any(|binding| {
+                    binding.protocol == self.protocol
+                        && binding.user == self.user
+                        && binding.target == "auto"
+                }));
+        if managed.is_some() || !snapshot.document.bindings.is_empty() {
             let Ok(parsed) = url::Url::parse(url) else {
                 return blocked();
             };
@@ -584,7 +586,10 @@ impl Scoped {
                 .host_str()
                 .unwrap_or_default()
                 .trim_matches(['[', ']']);
-            let d = snapshot.document.decide(self.protocol, &self.user, host);
+            let d = match managed.as_deref() {
+                Some(t) => snapshot.document.decide_target(t, host),
+                None => snapshot.document.decide(self.protocol, &self.user, host),
+            };
             self.policies
                 .observe(&snapshot, self.protocol, &self.user, &d);
             match d.target {

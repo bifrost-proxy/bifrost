@@ -1,0 +1,532 @@
+//! Private, non-versioned device credentials. Never embed these in a policy snapshot.
+use super::*;
+use base64::{engine::general_purpose::STANDARD, Engine};
+use std::{
+    collections::BTreeMap,
+    net::{IpAddr, SocketAddr},
+    sync::atomic::{AtomicU64, Ordering::Relaxed},
+};
+use tokio::sync::watch;
+mod export;
+
+#[derive(Default)]
+struct Traffic {
+    up: AtomicU64,
+    down: AtomicU64,
+    active: AtomicU64,
+    last: Mutex<Option<(IpAddr, u64)>>,
+}
+
+fn now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
+#[derive(Clone)]
+pub struct Account {
+    pub id: String,
+    pub secret: String,
+    pub address: Option<IpAddr>,
+    pub rules_only: bool,
+    revoked: watch::Sender<bool>,
+    traffic: Arc<Traffic>,
+}
+impl Account {
+    fn new(id: String, secret: String, address: Option<IpAddr>) -> Self {
+        Self {
+            id,
+            secret,
+            address,
+            rules_only: false,
+            revoked: watch::channel(false).0,
+            traffic: Default::default(),
+        }
+    }
+    pub fn connect(&self, peer: SocketAddr) -> Connection {
+        *self.traffic.last.lock() = Some((peer.ip(), now()));
+        self.traffic.active.fetch_add(1, Relaxed);
+        Connection(self.traffic.clone())
+    }
+    pub async fn revoked(&self) {
+        let _ = self.revoked.subscribe().wait_for(|b| *b).await;
+    }
+}
+pub struct Connection(Arc<Traffic>);
+impl Connection {
+    pub fn record(&self, up: u64, down: u64) {
+        self.0.up.fetch_add(up, Relaxed);
+        self.0.down.fetch_add(down, Relaxed);
+        if let Some((_, time)) = self.0.last.lock().as_mut() {
+            *time = now();
+        }
+    }
+}
+impl Drop for Connection {
+    fn drop(&mut self) {
+        self.0.active.fetch_sub(1, Relaxed);
+    }
+}
+
+pub enum Endpoint {
+    Tls {
+        name: String,
+        ca: String,
+    },
+    Shadowsocks {
+        method: String,
+        identity: String,
+    },
+    Wireguard {
+        public_key: String,
+        reserved: Vec<IpAddr>,
+    },
+    ReadOnly,
+}
+struct Listener {
+    port: u16,
+    endpoint: Endpoint,
+    bootstrap: Vec<Account>,
+}
+impl Listener {
+    fn host(&self) -> &str {
+        match &self.endpoint {
+            Endpoint::Tls { name, .. } => name,
+            _ => "",
+        }
+    }
+    fn supported(&self) -> bool {
+        !matches!(self.endpoint, Endpoint::ReadOnly)
+    }
+    fn generate(&self) -> String {
+        let bytes = rand::random::<[u8; 32]>();
+        if matches!(&self.endpoint,Endpoint::Shadowsocks{method,..} if method.contains("128")) {
+            STANDARD.encode(&bytes[..16])
+        } else {
+            STANDARD.encode(bytes)
+        }
+    }
+    fn accepts(&self, row: &Record) -> bool {
+        match &self.endpoint {
+            Endpoint::ReadOnly => false,
+            Endpoint::Shadowsocks { method, .. } => {
+                row.secret.len() == if method.contains("128") { 24 } else { 44 }
+            }
+            Endpoint::Wireguard { reserved, .. } => {
+                row.address.is_some_and(|a| !reserved.contains(&a))
+            }
+            Endpoint::Tls { .. } => true,
+        }
+    }
+}
+#[derive(Clone, Deserialize, Serialize)]
+struct Record {
+    protocol: String,
+    name: String,
+    target: String,
+    enabled: bool,
+    secret: String,
+    feed_secret: Option<String>,
+    address: Option<IpAddr>,
+}
+#[derive(Clone, Default, Deserialize, Serialize)]
+struct Store {
+    revision: u64,
+    rows: BTreeMap<String, Record>,
+}
+#[derive(Default)]
+struct State {
+    store: Store,
+    broken: bool,
+    listeners: BTreeMap<String, Listener>,
+    accounts: BTreeMap<String, Account>,
+}
+#[derive(Default)]
+pub struct Devices {
+    state: RwLock<State>,
+    changes: watch::Sender<u64>,
+}
+impl Devices {
+    pub(super) fn open(dir: &Path) -> Self {
+        let devices = Self::default();
+        let mut state = devices.state.write();
+        match std::fs::read(dir.join("devices.json")) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+            bytes => match bytes
+                .ok()
+                .and_then(|b| serde_json::from_slice::<Store>(&b).ok())
+            {
+                Some(store) => {
+                    for (id, r) in &store.rows {
+                        state.accounts.insert(
+                            id.clone(),
+                            Account::new(id.clone(), r.secret.clone(), r.address),
+                        );
+                    }
+                    state.store = store;
+                }
+                None => state.broken = true,
+            },
+        }
+        drop(state);
+        devices
+    }
+    pub fn attach(
+        &self,
+        protocol: &str,
+        port: u16,
+        endpoint: Endpoint,
+        users: Vec<(String, String)>,
+    ) {
+        let bootstrap = users
+            .into_iter()
+            .map(|(id, s)| Account::new(id, s, None))
+            .collect();
+        self.state.write().listeners.insert(
+            protocol.into(),
+            Listener {
+                port,
+                endpoint,
+                bootstrap,
+            },
+        );
+    }
+    pub fn subscribe(&self) -> watch::Receiver<u64> {
+        self.changes.subscribe()
+    }
+    pub fn accounts(&self, protocol: &str) -> Vec<Account> {
+        let state = self.state.read();
+        let Some(l) = state.listeners.get(protocol) else {
+            return vec![];
+        };
+        let mut result = l.bootstrap.clone();
+        for (id, row) in &state.store.rows {
+            if !row.enabled || l.bootstrap.iter().any(|a| &a.id == id) {
+                continue;
+            }
+            if protocol == "tuic"
+                && row.protocol == "wireguard"
+                && state
+                    .listeners
+                    .get("wireguard")
+                    .is_some_and(|w| w.accepts(row))
+            {
+                if let Some(secret) = &row.feed_secret {
+                    let mut account = state.accounts[id].clone();
+                    account.secret = secret.clone();
+                    account.rules_only = true;
+                    result.push(account);
+                }
+            } else if row.protocol == protocol && l.accepts(row) {
+                result.push(state.accounts[id].clone());
+            }
+        }
+        result
+    }
+    pub fn target(&self, protocol: &str, user: &str) -> Option<String> {
+        let state = self.state.read();
+        state
+            .store
+            .rows
+            .get(user)
+            .filter(|r| r.protocol == protocol)
+            .map(|r| {
+                if r.enabled {
+                    r.target.clone()
+                } else {
+                    "deny".into()
+                }
+            })
+    }
+}
+#[derive(Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
+enum Command {
+    Create {
+        protocol: String,
+        name: String,
+        target: String,
+    },
+    Edit {
+        id: String,
+        name: String,
+        target: String,
+    },
+    Enable {
+        id: String,
+        enabled: bool,
+    },
+    Rotate {
+        id: String,
+    },
+    Delete {
+        id: String,
+    },
+    Export {
+        id: String,
+        host: String,
+    },
+}
+#[derive(Deserialize)]
+struct Change {
+    revision: u64,
+    #[serde(flatten)]
+    command: Command,
+}
+
+fn checked(name: String, target: String, doc: &Document) -> Result<(String, String), String> {
+    let name = name.trim();
+    if name.is_empty() || name.len() > 100 || name.chars().any(char::is_control) {
+        return Err("Invalid device name".into());
+    }
+    if !matches!(target.as_str(), "auto" | "direct") && !doc.nodes.iter().any(|n| n.id == target) {
+        return Err("Unknown exit".into());
+    }
+    Ok((name.into(), target))
+}
+impl State {
+    fn list(&self, doc: &Document) -> Value {
+        let mut rows = vec![];
+        let mut listeners = vec![];
+        let mut add = |protocol: &str,
+                       a: &Account,
+                       name: &str,
+                       target: &str,
+                       enabled: bool,
+                       managed: bool,
+                       available: bool| {
+            let t = &a.traffic;
+            let (ip, last) = t.last.lock().unzip();
+            let active = t.active.load(Relaxed);
+            let online = active > 0
+                && (protocol != "wireguard"
+                    || last.is_some_and(|at| now().saturating_sub(at) < 180));
+            rows.push(json!({"id":a.id,"protocol":protocol,"name":name,"managed":managed,"target":target,"enabled":enabled,"available":available,"ip":ip,"last":last,"online":online,"up":t.up.load(Relaxed),"down":t.down.load(Relaxed)}));
+        };
+        for (p, l) in &self.listeners {
+            listeners.push(
+                json!({"protocol":p,"host":l.host(),"port":l.port,"supported":self.listener(p).is_ok()}),
+            );
+            for a in &l.bootstrap {
+                let b = doc
+                    .bindings
+                    .iter()
+                    .find(|b| b.protocol == *p && b.user == a.id);
+                let target = b.map_or("inherit", |b| &b.target);
+                add(
+                    p,
+                    a,
+                    b.map_or("", |b| &b.device),
+                    target,
+                    target != "deny",
+                    false,
+                    true,
+                );
+            }
+        }
+        for (id, r) in &self.store.rows {
+            let available = self.listener(&r.protocol).is_ok_and(|l| l.accepts(r));
+            add(
+                &r.protocol,
+                &self.accounts[id],
+                &r.name,
+                &r.target,
+                r.enabled,
+                true,
+                available,
+            );
+        }
+        json!({"revision":self.store.revision,"listeners":listeners,"rows":rows})
+    }
+    fn listener(&self, p: &str) -> Result<&Listener, String> {
+        if p == "wireguard" && !self.listeners.contains_key("tuic") {
+            return Err("WireGuard profiles need TUIC for rule downloads".into());
+        }
+        self.listeners
+            .get(p)
+            .filter(|l| l.supported())
+            .ok_or("No compatible active listener".into())
+    }
+}
+impl Center {
+    fn devices_api(&self, request: Option<Change>) -> Result<Value, String> {
+        let _lock = self.writer.lock();
+        let view = self.view();
+        let doc = &view.document;
+        let mut state = self.devices.state.write();
+        if state.broken || view.broken {
+            return Err("Damaged account or policy storage".into());
+        }
+        let Some(change) = request else {
+            return Ok(state.list(doc));
+        };
+        if change.revision != state.store.revision {
+            return Err("Revision conflict. Reload accounts.".into());
+        }
+        let mut next = state.store.clone();
+        let mut refresh = true;
+        let id = match change.command {
+            Command::Create {
+                protocol,
+                name,
+                target,
+            } => {
+                let (name, target) = checked(name, target, doc)?;
+                let l = state.listener(&protocol)?;
+                let address = if let Endpoint::Wireguard { reserved, .. } = &l.endpoint {
+                    Some(
+                        (2..=254)
+                            .map(|i| IpAddr::from([10, 77, 0, i]))
+                            .find(|ip| {
+                                !reserved.contains(ip)
+                                    && !next.rows.values().any(|r| r.address == Some(*ip))
+                            })
+                            .ok_or("WireGuard address pool full")?,
+                    )
+                } else {
+                    None
+                };
+                let id = uuid::Uuid::new_v4().to_string();
+                next.rows.insert(
+                    id.clone(),
+                    Record {
+                        protocol,
+                        name,
+                        target,
+                        enabled: true,
+                        secret: l.generate(),
+                        feed_secret: address.map(|_| l.generate()),
+                        address,
+                    },
+                );
+                id
+            }
+            Command::Edit { id, name, target } => {
+                let row = next.rows.get_mut(&id).ok_or("Unknown device")?;
+                (row.name, row.target) = checked(name, target, doc)?;
+                refresh = false;
+                id
+            }
+            Command::Enable { id, enabled } => {
+                next.rows.get_mut(&id).ok_or("Unknown device")?.enabled = enabled;
+                id
+            }
+            Command::Rotate { id } => {
+                let row = next.rows.get_mut(&id).ok_or("Unknown device")?;
+                let l = state.listener(&row.protocol)?;
+                row.secret = l.generate();
+                row.feed_secret = row.address.map(|_| l.generate());
+                id
+            }
+            Command::Delete { id } => {
+                next.rows.remove(&id).ok_or("Unknown device")?;
+                id
+            }
+            Command::Export { id, host } => {
+                let r = next.rows.get(&id).ok_or("Unknown device")?;
+                let l = state.listener(&r.protocol)?;
+                if !r.enabled || !l.accepts(r) {
+                    return Err("Device unavailable".into());
+                }
+                return export::profile(&id, r, l, &host, state.listeners.get("tuic"));
+            }
+        };
+        next.revision = next.revision.checked_add(1).ok_or("Revision overflow")?;
+        let path = self.path.with_file_name("devices.json");
+        let save = || -> std::io::Result<()> {
+            let mut f = tempfile::NamedTempFile::new_in(path.parent().unwrap())?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                f.as_file()
+                    .set_permissions(std::fs::Permissions::from_mode(0o600))?;
+            }
+            f.write_all(&serde_json::to_vec(&next)?)?;
+            f.as_file().sync_all()?;
+            f.persist(&path)?;
+            Ok(())
+        };
+        save().map_err(|_| "Cannot persist accounts")?;
+        if refresh {
+            let old = state.accounts.remove(&id);
+            if let Some(r) = next.rows.get(&id) {
+                let mut a = Account::new(id.clone(), r.secret.clone(), r.address);
+                if let Some(previous) = &old {
+                    a.traffic = previous.traffic.clone();
+                }
+                state.accounts.insert(id.clone(), a);
+            }
+            if let Some(a) = old {
+                a.revoked.send_replace(true);
+            }
+        }
+        state.store = next;
+        self.devices.changes.send_replace(state.store.revision);
+        Ok(state.list(doc))
+    }
+}
+
+pub(crate) async fn handle(
+    req: Request<
+        impl hyper::body::Body<
+            Data = hyper::body::Bytes,
+            Error: Into<Box<dyn std::error::Error + Send + Sync>>,
+        >,
+    >,
+    center: Arc<Center>,
+) -> Response<BoxBody> {
+    let request = match *req.method() {
+        Method::GET => None,
+        Method::POST => {
+            let Ok(body) = Limited::new(req.into_body(), 4096).collect().await else {
+                return error_response(StatusCode::PAYLOAD_TOO_LARGE, "Request too large");
+            };
+            let Ok(change) = serde_json::from_slice(&body.to_bytes()) else {
+                return error_response(StatusCode::BAD_REQUEST, "Invalid account request");
+            };
+            Some(change)
+        }
+        _ => return error_response(StatusCode::METHOD_NOT_ALLOWED, "Expected GET or POST"),
+    };
+    let mut response = match tokio::task::spawn_blocking(move || center.devices_api(request)).await
+    {
+        Ok(Ok(value)) => json_response(&value),
+        Ok(Err(msg)) => error_response(
+            if msg.starts_with("Revision conflict") {
+                StatusCode::CONFLICT
+            } else {
+                StatusCode::BAD_REQUEST
+            },
+            &msg,
+        ),
+        Err(_) => error_response(StatusCode::INTERNAL_SERVER_ERROR, "Account task failed"),
+    };
+    response.headers_mut().insert(
+        hyper::header::CACHE_CONTROL,
+        hyper::header::HeaderValue::from_static("no-store"),
+    );
+    response
+}
+
+pub(crate) fn local_request<B>(req: &Request<B>) -> bool {
+    let headers = req.headers();
+    let Some(host) = headers.get("host").and_then(|h| h.to_str().ok()) else {
+        return false;
+    };
+    let Ok(authority) = host.parse::<hyper::http::uri::Authority>() else {
+        return false;
+    };
+    matches!(authority.host(), "127.0.0.1" | "[::1]" | "localhost")
+        && headers
+            .get("origin")
+            .is_none_or(|origin| origin == format!("http://{host}").as_str())
+        && (req.method() != Method::POST
+            || headers
+                .get("content-type")
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(|s| s.split(';').next() == Some("application/json")))
+}
+
+#[cfg(test)]
+mod tests;

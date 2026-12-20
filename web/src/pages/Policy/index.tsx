@@ -39,6 +39,7 @@ import {
   type Collection,
   type Policy,
 } from "../../api/policy";
+import Devices from "./Devices";
 import { useI18n } from "../../i18n";
 import { getApiErrorPayload } from "../../api/client";
 
@@ -58,7 +59,7 @@ export default function PolicyCenter() {
   const { token } = theme.useToken();
   const [snap, setSnap] = useState<Snapshot>();
   const [doc, setDoc] = useState<Policy>();
-  const [tab, setTab] = useState("nodes");
+  const [tab, setTab] = useState("accounts");
   const [edit, setEdit] = useState<number>();
   const [source, setSource] = useState<string>();
   const [busy, setBusy] = useState(false);
@@ -92,11 +93,12 @@ export default function PolicyCenter() {
     void reload();
   }, []);
   const names: Record<string, string> = {
+    accounts: l("Accounts", "设备账号"),
     nodes: l("Nodes", "出口节点"),
     sets: l("Rule sets", "规则集"),
     groups: l("Groups", "策略组"),
     routes: l("Routes", "路由顺序"),
-    bindings: l("Devices", "设备授权"),
+    bindings: l("Bindings", "策略绑定"),
     history: l("History", "发布历史"),
     diagnose: l("Explain", "路由测试"),
     feeds: l("Subscriptions", "订阅"),
@@ -184,53 +186,63 @@ export default function PolicyCenter() {
               {dirty ? l("Draft", "草稿") : l("Published", "已发布")}
             </Tag>
           </Space>
-          <Space wrap>
-            <Button icon={<CodeOutlined />} onClick={() => setSource(fmt(doc))}>
-              JSON
-            </Button>
-            <Button disabled={!dirty || busy} onClick={() => ready(snap)}>
-              {l("Discard", "放弃修改")}
-            </Button>
-            <Button
-              loading={busy}
-              onClick={() =>
-                run(async () => {
-                  await validate(doc);
-                  message.success(l("Valid policy", "校验通过"));
-                })
-              }
-            >
-              {l("Validate", "校验")}
-            </Button>
-            <Popconfirm
-              title={l(
-                "Publish for new connections?",
-                "发布后将影响新连接，确认发布？",
-              )}
-              onConfirm={() =>
-                run(async () => ready(await publish(snap.revision, doc)))
-              }
-            >
-              <Button disabled={!dirty || busy} type="primary">
-                {l("Publish", "发布")}
+          {tab !== "accounts" && (
+            <Space wrap>
+              <Button
+                icon={<CodeOutlined />}
+                onClick={() => setSource(fmt(doc))}
+              >
+                JSON
               </Button>
-            </Popconfirm>
-          </Space>
+              <Button disabled={!dirty || busy} onClick={() => ready(snap)}>
+                {l("Discard", "放弃修改")}
+              </Button>
+              <Button
+                loading={busy}
+                onClick={() =>
+                  run(async () => {
+                    await validate(doc);
+                    message.success(l("Valid policy", "校验通过"));
+                  })
+                }
+              >
+                {l("Validate", "校验")}
+              </Button>
+              <Popconfirm
+                title={l(
+                  "Publish for new connections?",
+                  "发布后将影响新连接，确认发布？",
+                )}
+                onConfirm={() =>
+                  run(async () => ready(await publish(snap.revision, doc)))
+                }
+              >
+                <Button disabled={!dirty || busy} type="primary">
+                  {l("Publish", "发布")}
+                </Button>
+              </Popconfirm>
+            </Space>
+          )}
         </Flex>
         {alert}
         <Card size="small">
           <Tabs
             activeKey={tab}
             onChange={setTab}
-            items={[...collections, "feeds", "diagnose", "history"].map(
-              (k) => ({
-                key: k,
-                label:
-                  names[k] +
-                  (k in doc ? " · " + doc[k as Collection].length : ""),
-              }),
-            )}
+            items={[
+              "accounts",
+              ...collections,
+              "feeds",
+              "diagnose",
+              "history",
+            ].map((k) => ({
+              key: k,
+              label:
+                names[k] +
+                (k in doc ? " · " + doc[k as Collection].length : ""),
+            }))}
           />
+          {tab === "accounts" && <Devices nodes={ids(snap.document.nodes)} />}
           {rows && (
             <>
               <Flex

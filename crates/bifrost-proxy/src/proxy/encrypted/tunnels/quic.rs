@@ -6,9 +6,7 @@ use super::{
     packet::{self, Event, Reassembly},
     Flows, Routes, Session, HANDSHAKE, MAX_FLOWS,
 };
-use bifrost_admin::policy::TuicRuleFeed;
 use quinn::{Connection, Endpoint, RecvStream, SendStream};
-use shadowsocks::relay::socks5::Address;
 use std::{collections::HashMap, io, sync::Arc};
 use subtle::ConstantTimeEq;
 use tokio::{task::JoinSet, time::timeout};
@@ -197,17 +195,47 @@ pub(crate) async fn serve(
 }
 async fn session(c: Connection, auth: &Auth, routes: Routes) -> io::Result<()> {
     // Dropping the HTTP/3 connection also closes its underlying QUIC connection.
+    let accounts = routes.policies.devices.accounts(auth.protocol());
     let (user, _http) = match auth {
-        Auth::Hysteria(users) => {
+        Auth::Hysteria(_) => {
+            let users = &accounts
+                .iter()
+                .map(|a| (a.id.clone(), a.secret.clone()))
+                .collect::<Vec<_>>();
             let (user, http) = timeout(HANDSHAKE, hysteria(&c, users)).await??;
             (user, Some(http))
         }
-        Auth::Tuic(users) => (timeout(HANDSHAKE, tuic(&c, users)).await??, None),
+        Auth::Tuic(_) => {
+            let users = accounts
+                .iter()
+                .filter_map(|a| Uuid::parse_str(&a.id).ok().map(|id| (id, a.secret.clone())))
+                .collect();
+            (timeout(HANDSHAKE, tuic(&c, &users)).await??, None)
+        }
     };
     let ctx = routes.session(auth.protocol(), &user, c.remote_address());
     tracing::debug!(protocol = ctx.protocol, "QUIC client authenticated");
     let hy = matches!(auth, Auth::Hysteria(_));
-    let feed = (!hy).then(|| TuicRuleFeed::new(routes.policies, &user));
+    let account = accounts
+        .into_iter()
+        .find(|a| a.id == user)
+        .ok_or_else(denied)?;
+    if account.rules_only {
+        let feed =
+            bifrost_admin::policy::TuicRuleFeed::for_protocol(routes.policies, "wireguard", &user);
+        return super::super::device::run(&account, serve_rules(c, feed)).await;
+    }
+    let meter = account.connect(c.remote_address());
+    let mut tick = tokio::time::interval(std::time::Duration::from_secs(1));
+    let mut prev = (0, 0);
+    let mut record = || {
+        let stats = c.stats();
+        let totals = (stats.udp_rx.bytes, stats.udp_tx.bytes);
+        meter.record(totals.0 - prev.0, totals.1 - prev.1);
+        prev = totals;
+    };
+    let revoked = account.revoked();
+    tokio::pin!(revoked);
     let mut streams = JoinSet::new();
     let mut uni = JoinSet::new();
     let mut flows = Flows::new();
@@ -215,7 +243,9 @@ async fn session(c: Connection, auth: &Auth, routes: Routes) -> io::Result<()> {
     let mut seq = 0u16;
     loop {
         let (data, reliable) = tokio::select! {
-            _ = c.closed() => return Ok(()),
+            _=&mut revoked=>{c.close(0u32.into(),b"");return Ok(())},
+            _ = c.closed() => {record();return Ok(())},
+            _ = tick.tick()=>{record();continue},
             Some(result) = streams.join_next() => {
                 if let Ok(Err(e)) = result {
                     tracing::debug!(error=%e, "QUIC relay closed");
@@ -224,7 +254,7 @@ async fn session(c: Connection, auth: &Auth, routes: Routes) -> io::Result<()> {
             }
             incoming = c.accept_bi(), if streams.len() < MAX_FLOWS => {
                 let (send, recv) = incoming?;
-                streams.spawn(tcp(ctx.clone(), send, recv, feed.clone()));
+                streams.spawn(tcp(ctx.clone(), send, recv, hy));
                 continue;
             }
             incoming = c.accept_uni(), if !hy && uni.len() < 32 => {
@@ -272,21 +302,29 @@ async fn send_uni(c: Connection, pkt: Vec<u8>) -> io::Result<()> {
     .await?
 }
 
-async fn tcp(
-    ctx: Session,
-    send: SendStream,
-    mut recv: RecvStream,
-    feed: Option<TuicRuleFeed>,
-) -> io::Result<()> {
-    let hy = feed.is_none();
+async fn tcp(ctx: Session, send: SendStream, mut recv: RecvStream, hy: bool) -> io::Result<()> {
     let dest = timeout(HANDSHAKE, packet::connect(&mut recv, hy)).await??;
     let stream = tokio::io::join(recv, send);
-    // Resolve the reserved destination inside the authenticated stream.
-    // No DNS lookup, loopback service or fallback to a network connection.
-    if let (Some(feed), Address::DomainNameAddress(host, 80)) = (feed, &dest) {
-        if host.eq_ignore_ascii_case("rules.bifrost.invalid") {
-            return timeout(HANDSHAKE, feed.serve(stream)).await?;
+    ctx.tcp(stream, dest, hy).await
+}
+
+// Rule-only credentials have no path to a relay, datagram handler or resolver.
+async fn serve_rules(c: Connection, feed: bifrost_admin::policy::TuicRuleFeed) -> io::Result<()> {
+    let mut jobs = JoinSet::new();
+    loop {
+        tokio::select! {
+            _=c.closed()=>return Ok(()),
+            Some(_)=jobs.join_next()=>(),
+            stream=c.accept_bi(),if jobs.len()<8=>{
+                let (send,mut recv)=stream?;
+                let feed=feed.clone();
+                jobs.spawn(timeout(HANDSHAKE,async move{
+                    if super::super::device::feed(&packet::connect(&mut recv,false).await?){
+                        feed.serve(tokio::io::join(recv,send)).await?;
+                    }
+                    Ok::<_,io::Error>(())
+                }));
+            }
         }
     }
-    ctx.tcp(stream, dest, hy).await
 }

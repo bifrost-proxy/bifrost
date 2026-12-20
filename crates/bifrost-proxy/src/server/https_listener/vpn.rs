@@ -53,7 +53,11 @@ impl Credentials {
             let (private, client_public_key) = pair();
             let creds = Self {
                 https_password: password(),
-                ss_password: password(),
+                ss_password: format!(
+                    "{}:{}",
+                    STANDARD.encode(random()),
+                    STANDARD.encode(random())
+                ),
                 trojan_password: password(),
                 hysteria2_password: password(),
                 tuic_users: BTreeMap::from([(uuid::Uuid::new_v4().to_string(), password())]),
@@ -149,8 +153,12 @@ impl VpnProfile {
         let c = &self.creds;
         env(key).or_else(|| {
             Some(match key {
-                "BIFROST_SS_METHOD" => "aes-256-gcm".into(),
-                "BIFROST_SS_PASSWORD" => c.ss_password.clone(),
+                "BIFROST_SS_METHOD" => "2022-blake3-aes-256-gcm".into(),
+                "BIFROST_SS_PASSWORD" => c.ss_password.split_once(':')?.0.into(),
+                "BIFROST_SS_USERS" if env("BIFROST_SS_PASSWORD").is_none() => {
+                    let (_, user) = c.ss_password.split_once(':')?;
+                    serde_json::to_string(&BTreeMap::from([("vpn", user)])).ok()?
+                }
                 "BIFROST_TROJAN_PASSWORD" if env("BIFROST_TROJAN_USERS").is_none() => {
                     c.trojan_password.clone()
                 }

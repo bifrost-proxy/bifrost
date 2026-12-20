@@ -1,4 +1,4 @@
-//! A point-to-point userspace WireGuard endpoint. No kernel interface or
+//! A multi-peer userspace WireGuard endpoint. No kernel interface or
 //! process-wide route changes. Each approved inner address belongs to one key.
 use super::{invalid, Flows, Routes, Session, MAX_FLOWS};
 use base64::{engine::general_purpose::STANDARD, Engine};
@@ -60,8 +60,19 @@ impl<T: AsyncWrite + Unpin> AsyncWrite for InnerTcp<T> {
 }
 
 pub(crate) struct Listener {
-    socket: UdpSocket,
+    socket: std::sync::Arc<UdpSocket>,
+    private: StaticSecret,
+    peer: PublicKey,
+    psk: Option<[u8; 32]>,
+    allowed: Vec<IpAddr>,
+    user: String,
+}
+
+struct Peer {
+    socket: std::sync::Arc<UdpSocket>,
     tunnel: Box<Tunn>,
+    account: bifrost_admin::policy::devices::Account,
+    connected: Option<(SocketAddr, bifrost_admin::policy::devices::Connection)>,
     allowed: Vec<IpAddr>,
     user: String,
 }
@@ -111,18 +122,139 @@ impl Listener {
         if user.is_empty() || user.trim() != user {
             return Err(invalid());
         }
-        let tunnel = Box::new(Tunn::new(private, peer, psk, None, 1, None));
+
         let socket = UdpSocket::bind(addr).await?;
         // A burst of data ACKs can otherwise crowd out new handshakes.
         let _ = socket2::SockRef::from(&socket).set_recv_buffer_size(1024 * 1024);
         Ok(Self {
-            socket,
-            tunnel,
+            socket: std::sync::Arc::new(socket),
+            private,
+            peer,
+            psk,
             allowed,
             user,
         })
     }
     pub(crate) async fn serve(self, routes: Routes) -> io::Result<()> {
+        use bifrost_admin::policy::devices::Endpoint;
+        use boringtun::noise::{
+            handshake::parse_handshake_anon, rate_limiter::RateLimiter, Packet,
+        };
+        use std::collections::HashMap;
+        let public = PublicKey::from(&self.private);
+        routes.policies.devices.attach(
+            "wireguard",
+            self.port()?,
+            Endpoint::Wireguard {
+                public_key: STANDARD.encode(public.as_bytes()),
+                reserved: self.allowed.clone(),
+            },
+            vec![(self.user.clone(), String::new())],
+        );
+        let limiter = RateLimiter::new(&public, 100);
+        let mut reset = tokio::time::interval(Duration::from_secs(1));
+        let mut workers = JoinSet::new();
+        let mut peers = HashMap::<PublicKey, u32>::new();
+        let mut senders = HashMap::<u32, mpsc::Sender<PacketBytes>>::new();
+        let mut buf = vec![0; 65536];
+        let mut challenge = [0; 128];
+        let mut index = 0;
+        loop {
+            let (len, addr) = tokio::select! {
+                r=self.socket.recv_from(&mut buf)=>r?,
+                _=reset.tick()=>{limiter.reset_count();continue}
+                Some(_)=workers.join_next()=>{
+                    senders.retain(|_,tx|!tx.is_closed());
+                    peers.retain(|_,id|senders.contains_key(id));
+                    continue
+                }
+            };
+            let packet = match limiter.verify_packet(Some(addr.ip()), &buf[..len], &mut challenge) {
+                Ok(p) => p,
+                Err(TunnResult::WriteToNetwork(bytes)) => {
+                    let _ = self.socket.send_to(bytes, addr).await;
+                    continue;
+                }
+                _ => continue,
+            };
+            let id = match packet {
+                Packet::HandshakeResponse(p) => p.receiver_idx >> 8,
+                Packet::PacketCookieReply(p) => p.receiver_idx >> 8,
+                Packet::PacketData(p) => p.receiver_idx >> 8,
+                Packet::HandshakeInit(p) => {
+                    let Ok(init) = parse_handshake_anon(&self.private, &public, &p) else {
+                        continue;
+                    };
+                    let peer = PublicKey::from(init.peer_static_public);
+                    if let Some(id) = peers
+                        .get(&peer)
+                        .filter(|id| senders.get(*id).is_some_and(|tx| !tx.is_closed()))
+                    {
+                        *id
+                    } else {
+                        let accounts = routes.policies.devices.accounts("wireguard");
+                        let Some(account) = accounts.into_iter().find(|a| match a.address {
+                            None => peer == self.peer,
+                            Some(_) => key(&a.secret)
+                                .is_ok_and(|k| PublicKey::from(&StaticSecret::from(k)) == peer),
+                        }) else {
+                            continue;
+                        };
+                        let (allowed, psk) = match account.address {
+                            None => (self.allowed.clone(), self.psk),
+                            Some(ip) => (vec![ip], None),
+                        };
+                        // Reserve the low byte for BoringTun's rotating session index.
+                        loop {
+                            index = index % 0x00ff_ffff + 1;
+                            if !senders.contains_key(&index) {
+                                break;
+                            }
+                        }
+                        let tunnel = Box::new(Tunn::new(
+                            self.private.clone(),
+                            peer,
+                            psk,
+                            None,
+                            index,
+                            None,
+                        ));
+                        let worker = Peer {
+                            socket: self.socket.clone(),
+                            tunnel,
+                            allowed,
+                            user: account.id.clone(),
+                            account: account.clone(),
+                            connected: None,
+                        };
+                        let (tx, rx) = mpsc::channel(512);
+                        let routes = routes.clone();
+                        workers.spawn(async move {
+                            super::super::device::run(&account, worker.serve(routes, rx)).await
+                        });
+                        senders.insert(index, tx);
+                        peers.insert(peer, index);
+                        index
+                    }
+                }
+            };
+            if let Some(tx) = senders.get(&id) {
+                let _ = tx.try_send((buf[..len].to_vec(), addr));
+            }
+        }
+    }
+}
+type PacketBytes = (Vec<u8>, SocketAddr);
+impl Peer {
+    fn received(&mut self, addr: SocketAddr, len: usize) {
+        if self.connected.as_ref().is_none_or(|(old, _)| *old != addr) {
+            self.connected = Some((addr, self.account.connect(addr)));
+        }
+        if let Some((_, stats)) = &self.connected {
+            stats.record(len as u64, 0);
+        }
+    }
+    async fn serve(self, routes: Routes, input: mpsc::Receiver<PacketBytes>) -> io::Result<()> {
         let (stack, _, udp, _) = StackBuilder::default().enable_udp(true).mtu(1280).build()?;
         let session = routes.session("wireguard", &self.user, self.socket.local_addr()?);
         let (mut writer, reader) = stack.split();
@@ -150,7 +282,7 @@ impl Listener {
             Ok::<_, io::Error>(())
         };
         tokio::select! {
-            r = self.transport(frames, tx) => r,
+            r = self.transport(frames, tx,input) => r,
             r = feed => r,
             r = datagrams(udp.ok_or_else(invalid)?, session.clone()) => r,
         }
@@ -173,6 +305,7 @@ impl Listener {
                     // An authenticated handshake response can change the destination.
                     // A stateless cookie challenge must never move the current peer.
                     if bytes.first() == Some(&2) {
+                        self.received(addr, input.len());
                         *peer = Some(addr);
                     }
                     self.socket.send_to(bytes, addr).await?;
@@ -182,6 +315,7 @@ impl Listener {
                     if self.allowed.contains(&IpAddr::V4(src)) =>
                 {
                     *peer = Some(addr);
+                    self.received(addr, pkt.len());
                     let _ = tx.try_send(pkt.to_vec());
                     break;
                 }
@@ -189,6 +323,7 @@ impl Listener {
                     if self.allowed.contains(&IpAddr::V6(src)) =>
                 {
                     *peer = Some(addr);
+                    self.received(addr, pkt.len());
                     let _ = tx.try_send(pkt.to_vec());
                     break;
                 }
@@ -202,23 +337,23 @@ impl Listener {
         mut self,
         mut stack: impl futures_util::Stream<Item = io::Result<Vec<u8>>> + Unpin,
         tx: mpsc::Sender<Vec<u8>>,
+        mut input: mpsc::Receiver<PacketBytes>,
     ) -> io::Result<()> {
         let mut peer = None;
-        let mut buf = vec![0; 65536];
         let mut out = vec![0; 65536 + 64];
         let mut tick = tokio::time::interval(Duration::from_millis(250));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             tokio::select! {
-                r = self.socket.recv_from(&mut buf) => {
-                    let (n, addr) = r?;
-                    if let Err(err) = self.receive(&buf[..n], addr, &mut out, &tx, &mut peer).await {
+                Some((data,addr))=input.recv()=>{
+                    if let Err(err) = self.receive(&data, addr, &mut out, &tx, &mut peer).await {
                         tracing::debug!(%err, "WireGuard reply failed");
                     }
                 }
                 Some(frame) = stack.next() => {
                     let frame = frame?;
                     if let Some(addr) = peer {
+                        if let Some((_,stats))=&self.connected{stats.record(0,frame.len() as u64);}
                         if let TunnResult::WriteToNetwork(bytes) = self.tunnel.encapsulate(&frame, &mut out) {
                             if let Err(err) = self.socket.send_to(bytes, addr).await {
                                 tracing::debug!(%err, "WireGuard data send failed");

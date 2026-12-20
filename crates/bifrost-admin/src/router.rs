@@ -75,7 +75,7 @@ fn query_token(query: Option<&str>) -> Option<String> {
 }
 
 fn should_apply_cors(admin_path: &str) -> bool {
-    admin_path != "/share-env/exit"
+    !matches!(admin_path, "/share-env/exit" | "/api/policy/devices")
 }
 
 fn should_activate_asr_scheduler(admin_path: &str) -> bool {
@@ -329,6 +329,11 @@ impl AdminRouter {
             handle_breakpoint(req, state, push_manager.clone(), path).await
         } else if path.starts_with("/api/capture") {
             handle_capture(req, state, push_manager.clone(), path).await
+        } else if path == "/api/policy/devices" {
+            if !is_local_admin(&req, peer_addr) || !crate::policy::devices::local_request(&req) {
+                return error_response(StatusCode::FORBIDDEN, "Local admin only");
+            }
+            crate::policy::devices::handle(req, state.policies.clone()).await
         } else if path == "/api/policy" || path.starts_with("/api/policy/") {
             crate::policy::handle(req, state, path).await
         } else if path.starts_with("/api/rules") {

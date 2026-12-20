@@ -32,6 +32,7 @@ pub(crate) struct Routes {
 }
 #[derive(Clone)]
 struct Session {
+    feed: bifrost_admin::policy::TuicRuleFeed,
     peer: Option<super::inspect::Peer>,
     protocol: &'static str,
     rules: Arc<dyn RulesResolver>,
@@ -42,6 +43,11 @@ impl Routes {
     fn session(&self, protocol: &'static str, user: &str, client: SocketAddr) -> Session {
         let rules = routing::scoped(self.rules.clone(), self.policies.clone(), protocol, user);
         Session {
+            feed: bifrost_admin::policy::TuicRuleFeed::for_protocol(
+                self.policies.clone(),
+                protocol,
+                user,
+            ),
             peer: super::inspect::peer(&self.inspection, &rules, user, client),
             protocol,
             rules,
@@ -63,6 +69,14 @@ impl Session {
         dest: Address,
         hy2: bool,
     ) -> io::Result<()> {
+        if super::device::feed(&dest) {
+            if hy2 {
+                use tokio::io::AsyncWriteExt;
+                stream.write_all(&[0, 0, 0]).await?;
+                stream.flush().await?;
+            }
+            return timeout(HANDSHAKE, self.feed.clone().serve(stream)).await?;
+        }
         let result = routing::prepare(
             &mut stream,
             self.rules.as_ref(),

@@ -4,6 +4,14 @@
 
 Open Policies in WebUI or use the CLI. Both use the admin API at `/_bifrost/api/policy`. Edits stay in a draft until publication. New connections pick up the published revision. Store only credential references here. Keep secrets and subscription tokens out of the document.
 
+## Issue a device account
+
+Open **Policies → Accounts** on the loopback admin page. Use an SSH local forward to administer a remote instance. Choose **New account**, name the device, then select a protocol and server exit. **Policy rules** follows published routes. A fixed node or **Server direct** changes the exit only for traffic that enters the tunnel.
+
+Use one account per device. Active TUIC, Hysteria 2, Trojan, multi-user Shadowsocks 2022 AES and WireGuard listeners are supported. WireGuard also requires an existing TUIC listener on the same host. Its separate TUIC credential permits rule downloads only. Startup accounts are read-only here. Adjust their exits in **Bindings**. Creation, disabling, reset and deletion take effect immediately. Reimport after a reset. Traffic totals cover the current process lifetime. The table shows the last client IP and estimates WireGuard presence from activity in the last three minutes.
+
+Choose **QR & files**, check the public host and click **Generate profile**. Use the scanner in sing-box for Apple or send a private copy of the `.bpf` or `.json` file. All three contain the same credentials. Reset the account after disclosure. The sing-box 1.14 profile defaults to direct connections. Only listed destinations use the tunnel. Five rule sets refresh every 15 minutes over the authenticated tunnel at `rules.bifrost.invalid`. Publish inline entries for this feed. Remote SRS-only sets have no inline entries.
+
 ## Register an existing gateway
 
 Configure named Trojan or Shadowsocks 2022 users using the [proxy setup guide](proxy-setup.md). Set `BIFROST_PROXY_SG_ENDPOINT`, `BIFROST_PROXY_SG_PASSWORD` and `BIFROST_PROXY_SG_PIN` on the gateway. Replace the example host with the configured endpoint and avoid forwarding loops. Listener and authentication changes require a restart.
@@ -76,11 +84,11 @@ Generate a hex token from 32 random bytes. Expose only `GET /profiles/<token>` t
 
 Each authorized Trojan account needs both a device binding and a template entry. Include auto and one identity per required exit. Invalid tokens, missing accounts or invalid profile structure return 404. The compiler replaces outbounds, http_clients and route.final and prepends rules to the base profile. Check all label references and run `sing-box check -c profile.json` with sing-box 1.14 or later before distribution. Clients fetch full profiles on their own refresh schedules.
 
-## Rule sets inside TUIC
+## Manual TUIC rule sets for startup accounts
 
 Bind a lowercase, hyphenated UUID as `user` with protocol `tuic` and target `auto`. Publish the sets, groups and routes in the policy center. All authorized TUIC auto accounts on this instance share the published route sets. Keep secrets out of these sets. The virtual destination `rules.bifrost.invalid` only exists inside authenticated TUIC streams. It needs no listening socket, separate process or profile listener.
 
-This sing-box 1.14 fragment assumes an existing TUIC outbound tagged `gateway`. Explicitly bind the update client to it because the virtual name only works inside TUIC. Reference the downloaded tag in your route or DNS rules.
+This sing-box 1.14 fragment assumes an existing TUIC outbound tagged `gateway`. Explicitly bind the update client to it to send requests through the authenticated tunnel. Reference the downloaded tag in your route or DNS rules.
 
 ```json
 {

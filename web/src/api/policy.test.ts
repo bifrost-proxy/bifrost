@@ -40,3 +40,28 @@ describe("policy editor", () => {
     });
   });
 });
+
+import { changeDevice, exportDevice, profileFile } from "./policy";
+it("exports only the selected account by POST and preserves the binary profile", async () => {
+  changeDevice(3, { action: "enable", id: "abc", enabled: false });
+  expect(post).toHaveBeenCalledWith("/policy/devices", {
+    revision: 3,
+    action: "enable",
+    id: "abc",
+    enabled: false,
+  });
+  exportDevice(4, "abc", "vpn.example.org");
+  expect(post).toHaveBeenCalledWith("/policy/devices", {
+    action: "export",
+    revision: 4,
+    id: "abc",
+    host: "vpn.example.org",
+  });
+  const profile = { config: { outbounds: [] }, bpf: "AwH/", frames: [] };
+  expect(
+    Array.from(new Uint8Array(await profileFile(profile, "bpf").arrayBuffer())),
+  ).toEqual([3, 1, 255]);
+  expect(JSON.parse(await profileFile(profile, "json").text())).toEqual(
+    profile.config,
+  );
+});
