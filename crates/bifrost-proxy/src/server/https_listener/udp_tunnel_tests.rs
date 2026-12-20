@@ -356,6 +356,19 @@ async fn quic_tcp_udp_and_authentication() {
                         c.closed().await;
                         continue;
                     }
+                    // Even an unbound account hits the internal service; it
+                    // never attempts to resolve the virtual name through DNS.
+                    let (mut send, mut recv) = c.open_bi().await.unwrap();
+                    let host = b"rules.bifrost.invalid";
+                    let mut bytes = vec![5, 1, 0, host.len() as u8];
+                    bytes.extend(host);
+                    bytes.extend(80u16.to_be_bytes());
+                    bytes.extend(
+                        b"GET /v1/rules?rule=local HTTP/1.1\r\nHost: rules.bifrost.invalid\r\n\r\n",
+                    );
+                    send.write_all(&bytes).await.unwrap();
+                    let reply = recv.read_to_end(4096).await.unwrap();
+                    assert!(reply.starts_with(b"HTTP/1.1 404"));
                     check_tcp(&c, false).await;
                     check_udp(&c, false, false).await;
                     check_udp(&c, false, true).await;

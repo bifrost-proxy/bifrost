@@ -1,0 +1,160 @@
+use super::*;
+use crate::policy::{tests::fixture, Binding};
+use http_body_util::BodyExt;
+use serde_json::Value;
+
+fn doc() -> Document {
+    let mut d = fixture();
+    d.bindings.push(Binding {
+        protocol: "tuic".into(),
+        user: "tablet".into(),
+        target: "auto".into(),
+        device: "desk".into(),
+    });
+    d.routes[0].transport = Some("fakeip-tcp".into());
+    d.sets[0]
+        .entries
+        .extend([".EXAMPLE.ORG".into(), "::1".into(), "192.0.2.1".into()]);
+    d
+}
+
+fn get(url: &str) -> Request<()> {
+    Request::get(url).body(()).unwrap()
+}
+async fn body(res: Response<Full<Bytes>>) -> Value {
+    assert_eq!(res.status(), 200);
+    serde_json::from_slice(&res.into_body().collect().await.unwrap().to_bytes()).unwrap()
+}
+
+#[tokio::test]
+async fn projection_and_negotiation() {
+    let dir = tempfile::tempdir().unwrap();
+    let center = Arc::new(Center::open(dir.path()));
+    let feed = TuicRuleFeed::new(center.clone(), "tablet");
+    let mut d = doc();
+    center.publish(0, d.clone()).unwrap();
+    let names = json!({"version":3,"rules":[{"domain_suffix":["example.org"]}]});
+    let empty = json!({"version":3,"rules":[]});
+    for rule in ["gateway", "local", "fakeip", "tcp", "ipv4"] {
+        let expected = if matches!(rule, "local" | "ipv4") {
+            &empty
+        } else {
+            &names
+        };
+        for url in [
+            format!("/v1/rules?rule={rule}"),
+            format!("/v1/rules?rule={rule}&client=sing-box&format=source"),
+        ] {
+            assert_eq!(&body(feed.response(&get(&url))).await, expected);
+        }
+    }
+    let exact = body(feed.response(&get("/v1/rules?set=media"))).await;
+    assert_eq!(exact["rules"][0]["domain_suffix"], json!(["example.org"]));
+    assert_eq!(
+        exact["rules"][1]["ip_cidr"],
+        json!(["192.0.2.0/24", "192.0.2.1/32", "::1/128"])
+    );
+    d.routes[0].transport = Some("tcp".into());
+    center.publish(1, d.clone()).unwrap();
+    assert_eq!(
+        body(feed.response(&get("/v1/rules?rule=ipv4"))).await,
+        names
+    );
+    d.groups[0].options.push("local".into());
+    d.groups[0].default = "local".into();
+    center.publish(2, d.clone()).unwrap();
+    assert_eq!(
+        body(feed.response(&get("/v1/rules?rule=gateway"))).await,
+        empty
+    );
+    assert_eq!(
+        body(feed.response(&get("/v1/rules?rule=local"))).await,
+        names
+    );
+    d.sets[0].srs = Some("https://raw.githubusercontent.com/a/b/c.srs".into());
+    center.publish(3, d.clone()).unwrap();
+    assert_eq!(feed.response(&get("/v1/rules?set=media")).status(), 422);
+    d.routes.clear();
+    center.publish(4, d).unwrap();
+    assert_eq!(feed.response(&get("/v1/rules?set=media")).status(), 404);
+}
+
+#[tokio::test]
+async fn authorization_precedes_cache_and_query() {
+    let dir = tempfile::tempdir().unwrap();
+    let center = Arc::new(Center::open(dir.path()));
+    let feed = TuicRuleFeed::new(center.clone(), "tablet");
+    let mut d = doc();
+    let url = "/v1/rules?rule=gateway";
+    assert_eq!(feed.response(&get(url)).status(), 404);
+    center.publish(0, d.clone()).unwrap();
+    assert_eq!(
+        TuicRuleFeed::new(center.clone(), "phone")
+            .response(&get(url))
+            .status(),
+        404
+    );
+    for path in [
+        "/_bifrost/api/policy",
+        "/v1/rules?set=missing",
+        "/profiles/x",
+    ] {
+        assert_eq!(feed.response(&get(path)).status(), 404);
+    }
+    for path in [
+        "/v1/rules",
+        "/v1/rules?rule=no",
+        "/v1/rules?client=other&set=media",
+        "/v1/rules?set=media&rule=local",
+        "/v1/rules?set=media&format=binary",
+        "/v1/rules?set=media&set=x",
+        "/v1/rules?rule=gateway&rule=local",
+        "/v1/rules?rule=local&other=x",
+    ] {
+        assert_eq!(feed.response(&get(path)).status(), 400);
+    }
+    assert_eq!(
+        feed.response(&Request::post(url).body(()).unwrap())
+            .status(),
+        404
+    );
+    let mut req = get(url);
+    let res = feed.response(&req);
+    req.headers_mut()
+        .insert(header::IF_NONE_MATCH, res.headers()[header::ETAG].clone());
+    assert_eq!(feed.response(&req).status(), 304);
+    d.sets[0].entries.push("new.test".into());
+    center.publish(1, d.clone()).unwrap();
+    assert_eq!(
+        body(feed.response(&req)).await["rules"][0]["domain_suffix"],
+        json!(["example.org", "new.test"])
+    );
+    center.rollback(2, 1).unwrap();
+    assert_eq!(feed.response(&req).status(), 304);
+    d.bindings.last_mut().unwrap().target = "deny".into();
+    center.publish(3, d).unwrap();
+    assert_eq!(feed.response(&req).status(), 404);
+    std::fs::write(dir.path().join("policies.json"), "malformed").unwrap();
+    let broken = TuicRuleFeed::new(Arc::new(Center::open(dir.path())), "tablet");
+    assert_eq!(broken.response(&req).status(), 404);
+}
+
+#[tokio::test]
+async fn serve_inside_stream_without_tcp_listener() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let dir = tempfile::tempdir().unwrap();
+    let center = Arc::new(Center::open(dir.path()));
+    center.publish(0, doc()).unwrap();
+    let feed = TuicRuleFeed::new(center, "tablet");
+    let (mut client, server) = tokio::io::duplex(4096);
+    let task = tokio::spawn(feed.serve(server));
+    client
+        .write_all(b"GET /v1/rules?set=media HTTP/1.1\r\nHost: rules.bifrost.invalid\r\n\r\n")
+        .await
+        .unwrap();
+    let mut text = String::new();
+    client.read_to_string(&mut text).await.unwrap();
+    task.await.unwrap().unwrap();
+    assert!(text.starts_with("HTTP/1.1 200") && text.contains("example.org"));
+    assert!(!text.contains("tablet") && !text.contains("sg.test"));
+}

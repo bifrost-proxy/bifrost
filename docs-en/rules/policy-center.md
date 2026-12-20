@@ -75,3 +75,29 @@ Feeds are off by default. Set `BIFROST_POLICY_LISTEN=127.0.0.1:18081` and point 
 Generate a hex token from 32 random bytes. Expose only `GET /profiles/<token>` through an HTTPS reverse proxy with access logging disabled for that path. Keep the admin API, templates and plain HTTP private. Treat links as credentials. Rotating a link invalidates the previous URL. Rotate downloaded credentials separately.
 
 Each authorized Trojan account needs both a device binding and a template entry. Include auto and one identity per required exit. Invalid tokens, missing accounts or invalid profile structure return 404. The compiler replaces outbounds, http_clients and route.final and prepends rules to the base profile. Check all label references and run `sing-box check -c profile.json` with sing-box 1.14 or later before distribution. Clients fetch full profiles on their own refresh schedules.
+
+## Rule sets inside TUIC
+
+Bind a lowercase, hyphenated UUID as `user` with protocol `tuic` and target `auto`. Publish the sets, groups and routes in the policy center. All authorized TUIC auto accounts on this instance share the published route sets. Keep secrets out of these sets. The virtual destination `rules.bifrost.invalid` only exists inside authenticated TUIC streams. It needs no listening socket, separate process or profile listener.
+
+This sing-box 1.14 fragment assumes an existing TUIC outbound tagged `gateway`. Explicitly bind the update client to it because the virtual name only works inside TUIC. Reference the downloaded tag in your route or DNS rules.
+
+```json
+{
+  "http_clients": [{"tag":"updates","detour":"gateway"}],
+  "route": {
+    "rule_set": [{
+      "type":"remote","tag":"media","format":"source","http_client":"updates",
+      "url":"http://rules.bifrost.invalid/v1/rules?client=sing-box&format=source&set=media",
+      "update_interval":"15m"
+    }]
+  }
+}
+```
+
+The defaults are `client=sing-box` and `format=source` (JSON v3). Choose exactly one selector.
+
+- `set=media` returns a referenced inline set with domains, IPs and CIDRs. Sets containing an external SRS return 422. Load the SRS separately on the client.
+- `rule=gateway` collects non-local inline route domains. Use `local` for local groups, `tcp` for tcp and fakeip-tcp, `fakeip` for fakeip and fakeip-tcp, or `ipv4` for tcp. The last three exclude local groups.
+
+Only GET is supported. Invalid parameters or formats return 400. Unauthorized requests and unreferenced sets return 404. A new request sees the latest publication or rollback. Matching ETags return 304. Refresh timing is controlled by the client. Credentials and inbound settings stay on the device.

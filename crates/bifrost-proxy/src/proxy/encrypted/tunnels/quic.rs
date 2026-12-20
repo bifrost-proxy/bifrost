@@ -4,7 +4,9 @@ use super::{
     packet::{self, Event, Reassembly},
     Flows, Routes, Session, HANDSHAKE, MAX_FLOWS,
 };
+use bifrost_admin::policy::TuicRuleFeed;
 use quinn::{Connection, Endpoint, RecvStream, SendStream};
+use shadowsocks::relay::socks5::Address;
 use std::{collections::HashMap, io, sync::Arc};
 use subtle::ConstantTimeEq;
 use tokio::{task::JoinSet, time::timeout};
@@ -148,6 +150,7 @@ async fn session(c: Connection, auth: &Auth, routes: Routes) -> io::Result<()> {
     let ctx = routes.session(auth.protocol(), &user, c.remote_address());
     tracing::debug!(protocol = ctx.protocol, "QUIC client authenticated");
     let hy = matches!(auth, Auth::Hysteria(_));
+    let feed = (!hy).then(|| TuicRuleFeed::new(routes.policies, &user));
     let mut streams = JoinSet::new();
     let mut uni = JoinSet::new();
     let mut flows = Flows::new();
@@ -164,7 +167,7 @@ async fn session(c: Connection, auth: &Auth, routes: Routes) -> io::Result<()> {
             }
             incoming = c.accept_bi(), if streams.len() < MAX_FLOWS => {
                 let (send, recv) = incoming?;
-                streams.spawn(tcp(ctx.clone(), send, recv, hy));
+                streams.spawn(tcp(ctx.clone(), send, recv, feed.clone()));
                 continue;
             }
             incoming = c.accept_uni(), if !hy && uni.len() < 32 => {
@@ -212,7 +215,21 @@ async fn send_uni(c: Connection, pkt: Vec<u8>) -> io::Result<()> {
     .await?
 }
 
-async fn tcp(ctx: Session, send: SendStream, mut recv: RecvStream, hy: bool) -> io::Result<()> {
+async fn tcp(
+    ctx: Session,
+    send: SendStream,
+    mut recv: RecvStream,
+    feed: Option<TuicRuleFeed>,
+) -> io::Result<()> {
+    let hy = feed.is_none();
     let dest = timeout(HANDSHAKE, packet::connect(&mut recv, hy)).await??;
-    ctx.tcp(tokio::io::join(recv, send), dest, hy).await
+    let stream = tokio::io::join(recv, send);
+    // Resolve the reserved destination inside the authenticated stream.
+    // No DNS lookup, loopback service or fallback to a network connection.
+    if let (Some(feed), Address::DomainNameAddress(host, 80)) = (feed, &dest) {
+        if host.eq_ignore_ascii_case("rules.bifrost.invalid") {
+            return timeout(HANDSHAKE, feed.serve(stream)).await?;
+        }
+    }
+    ctx.tcp(stream, dest, hy).await
 }

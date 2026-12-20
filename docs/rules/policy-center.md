@@ -35,7 +35,7 @@ WebUI 打开「策略中心」。CLI 和 WebUI 使用同一个管理接口 `/_bi
 }
 ```
 
-- 绑定按协议和用户名区分。协议可选 `trojan` 或 `ss`。同一身份只能绑定一次。未绑定、未命名的用户沿用原有入口规则。用 `deny` 拒绝新流量，删除绑定会恢复旧规则。要立即撤销凭据，还须从认证配置移除用户并重启。已经建立的连接不会被发布操作强制断开。
+- 绑定按协议和用户名区分。协议可选 `trojan`、`ss`、`tuic`、`hysteria2` 或 `wireguard`。同一身份只能绑定一次。未绑定、未命名的用户沿用原有入口规则。用 `deny` 拒绝新流量，删除绑定会恢复旧规则。要立即撤销凭据，还须从认证配置移除用户并重启。已经建立的连接不会被发布操作强制断开。
 - `local` 在终端直连，仅用于客户端策略组。`direct` 从网关直出。节点 ID 固定转发。`auto` 按顺序匹配服务端集合，使用第一个命中组的默认值，没有匹配或默认值为 auto、local 时继续执行已有规则。固定身份优先于规则集。上游不可用时不回退到直连。
 - `entries` 匹配域名及其子域、IP 和 CIDR，两端生效。`srs` 由 sing-box 通过 auto 出口每小时更新，支持 GitHub Raw HTTPS 地址。服务端需要动态文本集合时继续使用[原生订阅](routing.md)。两种源格式不同。
 - 客户端组可选 `fixed`、`select` 和 `urltest`。固定组只导出默认选项，测速组每五分钟检测。终端能否呈现切换控件取决于客户端。传输模式可选 `standard`、`fakeip`、`tcp`、`fakeip-tcp`。tcp 仅拒绝匹配集合的 UDP 443，应用是否回退由应用决定。FakeIP 需要客户端 DNS 接管，无法覆盖所有自带 DNS 的应用。
@@ -75,3 +75,29 @@ bifrost policy rollback 0 --revision 1
 使用至少 32 字节随机数生成十六进制令牌。仅通过 HTTPS 反向代理公开 `GET /profiles/<token>`，关闭该路径的访问日志。不要对外暴露 Admin API、模板文件或明文 HTTP。链接等同设备凭据。更换令牌后，已有链接失效，但之前下载的账号凭据仍需单独轮换。
 
 订阅只允许模板和设备绑定共同授权的 Trojan 账号。必须包含 auto，每个出口只允许一个身份。缺少必要账号、令牌错误或模板不合法时返回 404。基础模板可配置 DNS、入站和其他客户端选项。编译时替换 outbounds、http_clients、route.final，并在原有规则前插入分流策略。基础模板引用的标签必须与生成结果一致。使用 sing-box 1.14 或更高版本，正式下发前执行 `sing-box check -c profile.json`。客户端按自身订阅刷新周期获取完整配置。
+
+## TUIC 隧道内下发规则集
+
+把 TUIC 用户的 UUID 以小写、带连字符的形式填入策略中心的 `bindings.user`，设置 `protocol` 为 `tuic`、`target` 为 `auto`。发布集合、组和路由后，每个已授权的 auto 账号都能读取本实例已关联路由的集合。集合内容会在这些账号之间共享，请勿写入秘密。规则请求只在已认证的 TUIC 流中处理。虚拟地址 `rules.bifrost.invalid` 不占用系统端口，不需要开启订阅监听或额外进程。
+
+下面的 sing-box 1.14 配置片段假设已有名为 `gateway` 的 TUIC 出站。必须指定下载客户端和 detour，虚拟域名只在 TUIC 隧道中识别。将规则集标签用于现有路由或 DNS 规则。
+
+```json
+{
+  "http_clients": [{"tag":"updates","detour":"gateway"}],
+  "route": {
+    "rule_set": [{
+      "type":"remote","tag":"media","format":"source","http_client":"updates",
+      "url":"http://rules.bifrost.invalid/v1/rules?client=sing-box&format=source&set=media",
+      "update_interval":"15m"
+    }]
+  }
+}
+```
+
+`client` 默认是 `sing-box`，`format` 默认是 `source`，返回版本 3 的 JSON。选择参数二选一。
+
+- `set=media` 读取路由所引用的同名内联集合，保留域名、IP、CIDR。含远端 SRS 的集合返回 422，请由客户端单独加载 SRS。
+- `rule=gateway` 汇总所有默认选项非 local 的路由域名。可选 `local` 取本地直连域名，`tcp` 取 tcp 与 fakeip-tcp，`fakeip` 取 fakeip 与 fakeip-tcp，`ipv4` 取 tcp。后三项均排除 local。用途视图仅使用内联域名。
+
+仅支持 GET。无效参数或不支持的格式返回 400，未授权或集合未关联路由返回 404。发布与回滚后，新请求使用最新策略。命中 ETag 时返回 304。手机按自身刷新周期拉取规则，凭据和入站配置仍保留在设备上。

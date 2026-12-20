@@ -12,6 +12,8 @@ use std::{
     sync::Arc,
 };
 mod profile;
+mod tuic;
+pub use tuic::TuicRuleFeed;
 #[cfg(test)]
 mod tests;
 pub use profile::{compile, serve, Feed};
