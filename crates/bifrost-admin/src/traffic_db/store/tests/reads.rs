@@ -1,6 +1,39 @@
 use super::*;
 
 #[test]
+fn traffic_snapshot_keeps_body_size_and_error_together() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = TrafficDbStore::new(dir.path().to_owned(), 100, 0, None).unwrap();
+    let mut record = epoch_test_record("interrupted");
+    record.status = 200;
+    store.record(record.clone());
+    let start = std::sync::Barrier::new(2);
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            start.wait();
+            for i in 0..200 {
+                // Each commit swaps between two consistent versions.
+                let failed = i % 2 == 1;
+                record.download_bytes = if failed { 5 } else { 0 };
+                record.error_message = failed.then(|| "interrupted".to_owned());
+                assert!(store.persist_update(&record));
+            }
+        });
+        start.wait();
+        for _ in 0..300 {
+            let read = store.get_by_id("interrupted").unwrap();
+            assert_eq!(
+                read.download_bytes,
+                if read.error_message.is_some() { 5 } else { 0 }
+            );
+        }
+    });
+    let last = store.get_by_id("interrupted").unwrap();
+    assert_eq!(last.download_bytes, 5);
+    assert_eq!(last.error_message.as_deref(), Some("interrupted"));
+}
+
+#[test]
 fn test_devtools_client_req_id_lookup_uses_first_non_replay_record() {
     let dir = create_test_dir();
     let store = TrafficDbStore::new(dir.clone(), 100, 0, None).unwrap();
