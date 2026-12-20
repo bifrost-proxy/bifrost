@@ -318,8 +318,8 @@ function NotificationsTable({
 
   return (
     <div>
-      <div style={{ marginBottom: 12, display: 'flex', justifyContent: 'space-between' }}>
-        <Space align="center" size="middle">
+      <div style={{ marginBottom: 12, display: 'flex', justifyContent: 'space-between', flexWrap: 'wrap', gap: 8 }}>
+        <Space align="center" size="middle" wrap>
           <Text type="secondary">{t('notify.table.count', { count: total })}</Text>
           <Segmented<NotificationFilterStatus>
             data-testid={`notifications-status-filter-${tabKey}`}
@@ -332,7 +332,7 @@ function NotificationsTable({
             ]}
           />
         </Space>
-        <Space size="small">
+        <Space size="small" wrap>
           {pendingTlsItems.length > 0 && (
             <>
               <Button size="small" type="primary" onClick={handleBatchPassthrough}>
@@ -445,7 +445,7 @@ function ClientTrustTable() {
 
   return (
     <div>
-      <div style={{ marginBottom: 12, display: 'flex', justifyContent: 'space-between' }}>
+      <div style={{ marginBottom: 12, display: 'flex', justifyContent: 'space-between', flexWrap: 'wrap', gap: 8 }}>
         <Space>
           <Text type="secondary">
             {t('notify.client.count', { count: clientTrust.length })}

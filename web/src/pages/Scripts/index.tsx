@@ -1849,6 +1849,7 @@ export default function ScriptsPage() {
     <>
       <div style={{ height: "100%", overflow: "hidden" }}>
         <SplitPane
+          selection={selectedScript ? selectedType + "/" + selectedScript.name : null}
           left={leftPanel}
           right={rightPanel}
           defaultLeftWidth="280px"

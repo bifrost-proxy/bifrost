@@ -1,4 +1,4 @@
-import { Activity, useEffect, useState, useCallback, useMemo, useRef, type CSSProperties } from "react";
+import { Activity, useEffect, useLayoutEffect, useState, useCallback, useMemo, useRef, type CSSProperties } from "react";
 import { useSearchParams } from "react-router-dom";
 import { useShallow } from "zustand/react/shallow";
 import {
@@ -163,6 +163,18 @@ export default function Settings() {
   const highlightFromUrl = searchParams.get(HIGHLIGHT_PARAM);
   const activeTab =
     tabFromUrl && VALID_TABS.includes(tabFromUrl) ? tabFromUrl : DEFAULT_TAB;
+
+  const pageRef = useRef<HTMLDivElement>(null);
+  const subview = activeTab === "metrics" ? searchParams.get("view") : null;
+  useLayoutEffect(() => {
+    const holder = pageRef.current?.querySelector<HTMLElement>(
+      ".settings-tabs > .ant-tabs-content-holder",
+    );
+    if (holder) {
+      holder.scrollTop = 0;
+      holder.scrollLeft = 0;
+    }
+  }, [activeTab, subview]);
 
   const handleTabChange = useCallback(
     (key: string) => {
@@ -1544,6 +1556,7 @@ HTTPS Proxy: 127.0.0.1:${overview?.server.port || 9900}`;
 
   return (
     <div
+      ref={pageRef}
       style={{
         padding: "0 16px 0px",
         height: "100%",

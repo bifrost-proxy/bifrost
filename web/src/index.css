@@ -15,6 +15,8 @@ body {
 #root {
   min-height: 100vh;
   height: 100vh;
+  min-height: 100dvh;
+  height: 100dvh;
   background-color: #ffffff;
 }
 
@@ -333,6 +335,123 @@ mark.mark-current {
   min-height: 0;
 }
 
+@supports (height: 100dvh) {
+  :root {
+    --app-height: 100dvh;
+  }
+}
+.mobile-layout {
+  --mobile-bar-height: calc(60px + env(safe-area-inset-bottom, 0px));
+  padding-top: calc(env(safe-area-inset-top, 0px) + var(--mobile-top, 0px));
+  padding-bottom: calc(var(--mobile-bar-height) + var(--keyboard-inset, 0px));
+}
+@media (max-height: 500px) {
+  .mobile-layout {
+    --mobile-bar-height: calc(52px + env(safe-area-inset-bottom, 0px));
+  }
+}
+body:has(.mobile-layout) {
+  overscroll-behavior-y: none;
+}
+.mobile-layout .app-content,
+.mobile-layout .settings-tabs > .ant-tabs-content-holder {
+  overscroll-behavior-y: contain;
+  scroll-padding-block: 8px;
+}
+.mobile-layout .app-content {
+  padding-inline: env(safe-area-inset-left) env(safe-area-inset-right);
+}
+.mobile-layout .settings-tabs > .ant-tabs-content-holder {
+  overflow-x: auto;
+}
+.mobile-layout .settings-tabs :is(.ant-card, .ant-space-vertical, .ant-space-item) {
+  min-width: 0;
+}
+.mobile-layout .ant-card-head {
+  padding-inline: 12px;
+}
+.mobile-layout .ant-card-body {
+  padding: 12px;
+}
+.mobile-layout .ant-card-head-wrapper {
+  flex-wrap: wrap;
+  gap: 6px;
+  padding-block: 8px;
+}
+.mobile-layout .ant-card-extra {
+  max-width: 100%;
+}
+.mobile-layout .ant-card-extra > .ant-space {
+  flex-wrap: wrap;
+}
+.mobile-layout .ant-card-head-title {
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.mobile-layout .ant-tabs-tab + .ant-tabs-tab {
+  margin-inline-start: 18px;
+}
+.mobile-layout .ant-table-wrapper,
+.mobile-layout .ant-form-item-control,
+.mobile-layout .ant-card-body {
+  overflow-wrap: anywhere;
+}
+.mobile-layout .ant-table-content {
+  overflow-x: auto;
+}
+.mobile-layout .ant-segmented-item-label {
+  min-height: 36px;
+  line-height: 36px;
+}
+@media (pointer: coarse) {
+  .mobile-layout :is(input.ant-input, textarea.ant-input, .ant-input-number-input, .ant-select-selection-search-input),
+  .ant-modal :is(input.ant-input, textarea.ant-input),
+  .bifrost-login input.ant-input {
+    font-size: 16px;
+  }
+}
+.mobile-layout .replay-url-bar {
+  display: flex;
+  flex-wrap: wrap;
+  overflow: auto;
+  flex-shrink: 0;
+  max-height: 100%;
+}
+.mobile-layout .replay-url-bar > input {
+  min-width: calc(100% - 108px);
+  font-size: 16px !important;
+}
+.mobile-layout .replay-request-tabs table {
+  min-width: 500px;
+}
+.mobile-layout .mobile-editor .replay-composer {
+  min-height: 720px;
+}
+.mobile-layout .mobile-editor .replay-composer .ant-spin-nested-loading,
+.mobile-layout .mobile-editor .replay-composer .ant-spin-container {
+  height: 100%;
+}
+@media (max-width: 767px), (max-width: 959px) and (max-height: 500px) and (pointer: coarse) {
+  .ant-modal-wrap .ant-modal {
+    max-width: calc(100% - 20px - env(safe-area-inset-left) - env(safe-area-inset-right));
+    top: max(10px, env(safe-area-inset-top));
+    padding-bottom: max(12px, env(safe-area-inset-bottom));
+  }
+  .ant-modal .ant-modal-content {
+    padding: 16px;
+  }
+  .ant-modal .ant-modal-body {
+    overflow-x: auto;
+    overflow-wrap: anywhere;
+  }
+  .ant-drawer-content-wrapper {
+    max-width: 100%;
+  }
+  .ant-drawer .ant-drawer-body {
+    padding: 14px;
+  }
+}
+
 .settings-tabs.ant-tabs {
   height: 100%;
   display: flex;
@@ -340,18 +459,94 @@ mark.mark-current {
   min-height: 0;
 }
 
-@media (max-width: 1024px) {
-  #root:has(.rules-island-default) .settings-tabs.ant-tabs {
-    padding-top: 52px;
-  }
+.rules-island {
+  position: fixed;
+  z-index: 40;
+  display: flex;
+  top: var(--island-y, var(--island-top, 14px));
+  left: var(--island-x, 50%);
 }
-
+.rules-island[data-dragged="false"] {
+  transform: translateX(-50%);
+}
+.rules-island-trigger {
+  padding: 6px 16px;
+}
+.rules-island-trigger[aria-expanded="true"] {
+  padding: 8px 20px;
+  min-width: 220px;
+}
+.rules-island-panel {
+  position: absolute;
+  top: calc(100% + 4px);
+  left: 50%;
+  transform: translateX(-50%);
+  min-width: min(360px, 100vw - 24px);
+  max-width: min(570px, 100vw - 24px);
+  width: max-content;
+  max-height: min(500px, 100vh - 84px);
+}
+.rules-island-panel[data-up="true"] {
+  top: auto;
+  bottom: calc(100% + 4px);
+}
+.rules-island-summary {
+  display: none;
+}
 @media (max-width: 1024px) {
-  #root:has(.rules-island-default) .traffic-observation {
-    padding-top: 52px;
+  /* The floating trigger and its panel never participate in page layout. */
+  .rules-island {
+    --visible-top: calc(var(--mobile-top, 0px) + env(safe-area-inset-top) + var(--island-top, 6px));
+    --visible-bottom: calc(var(--app-height, 100vh) - var(--keyboard-inset, 0px) - var(--mobile-bar-height, 0px) - 6px);
+    --trigger-y: clamp(var(--visible-top), var(--island-y, var(--visible-top)), var(--visible-bottom) - 32px);
+    --trigger-right: calc(100vw - env(safe-area-inset-right) - 40px);
+    top: var(--trigger-y);
+    left: clamp(env(safe-area-inset-left), var(--island-x, var(--default-x, var(--trigger-right))), var(--trigger-right));
   }
-
+  .rules-island[data-dragged="false"] {
+    transform: none;
+  }
+  .rules-island:has(~ .app-content .replay-mode-bar) {
+    --default-x: calc(var(--trigger-right) - 48px);
+  }
+  .rules-island[data-dragged="false"] ~ .app-content .settings-tabs > .ant-tabs-nav .ant-tabs-nav-more {
+    transform: translateX(-10px);
+  }
+  .rules-island .rules-island-trigger {
+    min-width: 0;
+    width: 36px;
+    height: 30px;
+    justify-content: center;
+    padding: 0;
+  }
+  .rules-island-label,
+  .rules-island-trigger:has(.rules-island-warning) .rules-island-badge {
+    display: none;
+  }
+  .rules-island-badge {
+    margin: 3px 4px 0 0;
+  }
+  .rules-island-summary {
+    display: block;
+    padding: 6px 16px;
+    font-weight: 600;
+  }
+  .rules-island-panel {
+    position: fixed;
+    --panel-min: min(144px, var(--visible-bottom) - var(--visible-top));
+    top: min(var(--trigger-y) + 36px, var(--visible-bottom) - var(--panel-min));
+    min-width: 0;
+    width: min(500px, 100vw - 24px - env(safe-area-inset-left) - env(safe-area-inset-right));
+    max-height: clamp(var(--panel-min), var(--visible-bottom) - var(--trigger-y) - 36px, 480px);
+  }
+  .rules-island-panel[data-up="true"] {
+    bottom: auto;
+    top: max(var(--trigger-y) - 4px, var(--visible-top) + var(--panel-min));
+    transform: translate(-50%, -100%);
+    max-height: clamp(var(--panel-min), var(--trigger-y) - var(--visible-top) - 4px, 480px);
+  }
   .traffic-toolbar {
+    scroll-padding-inline-end: 44px;
     overflow-x: auto;
     white-space: nowrap;
   }
@@ -410,14 +605,26 @@ mark.mark-current {
   min-height: 0;
 }
 
+.standalone-page {
+  padding: max(var(--page-gutter, 0px), env(safe-area-inset-top))
+    max(var(--page-gutter, 0px), env(safe-area-inset-right))
+    max(var(--page-gutter, 0px), env(safe-area-inset-bottom))
+    max(var(--page-gutter, 0px), env(safe-area-inset-left));
+}
+.sync-login {
+  --page-gutter: 24px;
+}
+
 /* --- Admin login (tech style) --- */
 .bifrost-login {
   position: relative;
-  height: 100vh;
-  width: 100vw;
+  height: var(--app-height, 100vh);
+  width: 100%;
   display: grid;
-  place-items: center;
-  overflow: hidden;
+  place-items: safe center;
+  padding-block: max(16px, env(safe-area-inset-top)) max(16px, env(safe-area-inset-bottom));
+  padding-inline: env(safe-area-inset-left) env(safe-area-inset-right);
+  overflow: auto;
 }
 
 .bifrost-login__bg {

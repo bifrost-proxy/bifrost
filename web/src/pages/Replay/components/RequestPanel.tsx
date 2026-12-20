@@ -579,7 +579,7 @@ export default function RequestPanel() {
 
   return (
     <div style={styles.container} data-testid="replay-request-panel">
-      <div style={styles.urlBar}>
+      <div style={styles.urlBar} className="replay-url-bar">
         <Select
           value={currentRequest?.method || "GET"}
           onChange={handleMethodChange}

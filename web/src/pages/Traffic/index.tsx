@@ -7,6 +7,7 @@ import {
   useState,
   type CSSProperties,
 } from "react";
+import { useMobileLayout } from "../../components/Layout/mobileLayout";
 import { getObservation } from "../../stores/observation";
 import { useNavigate, useSearchParams } from "react-router-dom";
 import { Button, message, Spin, theme } from "antd";
@@ -128,20 +129,11 @@ export default function Traffic() {
   const [searchParams, setSearchParams] = useSearchParams();
   const observationId = searchParams.get("observation");
   const observation = getObservation(observationId);
-  const [narrow, setNarrow] = useState(false);
+  const compact = useMobileLayout();
   const [pane, setPane] = useState<"rows" | "filters" | "detail">("rows");
-  const compact = !!observation && narrow;
   useEffect(() => {
-    if (!observation) return;
-    const query = window.matchMedia("(max-width: 767px)");
-    const resize = () => {
-      setNarrow(query.matches);
-      setPane("rows");
-    };
-    resize();
-    query.addEventListener("change", resize);
-    return () => query.removeEventListener("change", resize);
-  }, [observation]);
+    setPane("rows");
+  }, [compact, observation]);
   const [columnSettingsOpen, setColumnSettingsOpen] = useState(false);
   const openColumnSettings = useCallback(() => setColumnSettingsOpen(true), []);
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
@@ -689,8 +681,9 @@ export default function Traffic() {
   const handleSelect = useCallback(
     (record: TrafficSummary) => {
       setSelectedId(record.id);
+      if (compact && !detailDetached) setPane("detail");
     },
-    [setSelectedId],
+    [compact, detailDetached, setSelectedId],
   );
 
   const handleClearAll = useCallback(async () => {
@@ -1244,7 +1237,6 @@ export default function Traffic() {
   return (
     <div
       style={styles.container}
-      className={observation ? "traffic-observation" : undefined}
       data-testid="traffic-page"
     >
       {observation && (
@@ -1297,6 +1289,11 @@ export default function Traffic() {
             {t("settings.observe.remove")}
           </Button>
         </div>
+      )}
+      {compact && !observation && pane !== "rows" && (
+        <Button type="link" onClick={() => setPane("rows")}>
+          ← {t("settings.observe.rows")}
+        </Button>
       )}
       <Toolbar
         columnSettings={

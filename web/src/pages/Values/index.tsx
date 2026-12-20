@@ -77,6 +77,7 @@ export default function Values() {
   return (
     <div style={containerStyle}>
       <SplitPane
+        selection={selectedValueName}
         left={<ValueList />}
         right={<ValueEditor />}
         defaultLeftWidth="250px"

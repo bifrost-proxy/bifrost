@@ -611,8 +611,33 @@
 }
 
 @media (max-width: 560px) {
+  .activityPage {
+    padding: 12px;
+  }
+  .pageTitle {
+    font-size: 23px;
+    margin-bottom: 12px;
+  }
   .statGrid {
-    grid-template-columns: 1fr;
+    gap: 8px;
+  }
+  .statCard {
+    min-height: 108px;
+    padding: 12px;
+  }
+  .statValue {
+    margin-top: 12px;
+    font-size: 20px;
+  }
+  .statValueCompact {
+    font-size: 16px;
+  }
+  .statCaption {
+    margin-top: 10px;
+    font-size: 12px;
+  }
+  .panelHeader {
+    flex-wrap: wrap;
   }
 
   .barRow {

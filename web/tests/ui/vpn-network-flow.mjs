@@ -153,7 +153,7 @@ try {
     await page.screenshot({
       path: process.env.BIFROST_VPN_SCREENSHOTS + "/network-narrow.png",
     });
-  await rows.first().dblclick({ position: { x: 42, y: 10 } });
+  await rows.first().click({ position: { x: 42, y: 10 } });
   await expect(page.getByTestId("traffic-detail-pane")).toBeVisible();
   await page.getByRole("button", { name: "返回连接列表" }).click();
   await expect(rows.first()).toBeInViewport();

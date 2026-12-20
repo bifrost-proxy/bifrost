@@ -1,6 +1,8 @@
 import { useState, useRef, useCallback, useEffect } from "react";
 import type { ReactNode, CSSProperties } from "react";
-import { theme } from "antd";
+import { useMobileLayout } from "../Layout/mobileLayout";
+import { useI18n } from "../../i18n";
+import { Segmented, theme } from "antd";
 import { isMacDesktopShell } from "../../runtime";
 
 interface SplitPaneProps {
@@ -10,6 +12,8 @@ interface SplitPaneProps {
   minLeftWidth?: number;
   minRightWidth?: number;
   transparentLeftOnMacDesktop?: boolean;
+  selection?: string | null;
+  workspace?: "editor" | "composer" | "history";
 }
 
 export default function SplitPane({
@@ -19,9 +23,18 @@ export default function SplitPane({
   minLeftWidth = 200,
   minRightWidth = 300,
   transparentLeftOnMacDesktop = false,
+  selection,
+  workspace = "editor",
 }: SplitPaneProps) {
   const { token } = theme.useToken();
-  const macLeftTransparency = transparentLeftOnMacDesktop && isMacDesktopShell();
+  const { t } = useI18n();
+  const mobile = useMobileLayout();
+  const [panel, setPanel] = useState<"list" | "detail">("list");
+  useEffect(() => {
+    if (selection || workspace !== "editor") setPanel("detail");
+  }, [selection, workspace]);
+  const macLeftTransparency =
+    transparentLeftOnMacDesktop && isMacDesktopShell();
   const paneBackground = token.colorBgContainer;
   const containerRef = useRef<HTMLDivElement>(null);
   const [leftWidth, setLeftWidth] = useState<string>(defaultLeftWidth);
@@ -109,15 +122,72 @@ export default function SplitPane({
   };
 
   return (
-    <div ref={containerRef} style={styles.container}>
-      <div style={{ ...styles.leftPane, width: leftWidth }}>{left}</div>
+    <div
+      ref={containerRef}
+      style={{ ...styles.container, flexDirection: mobile ? "column" : "row" }}
+    >
+      {mobile && (
+        <div style={{ padding: "4px 10px 6px" }} data-testid="mobile-panes">
+          <Segmented<"list" | "detail">
+            block
+            value={panel}
+            onChange={setPanel}
+            options={[
+              {
+                value: "list",
+                label: t(
+                  workspace === "editor"
+                    ? "app.paneList"
+                    : "app.paneCollections",
+                ),
+              },
+              {
+                value: "detail",
+                label: t(
+                  workspace === "history"
+                    ? "app.paneHistory"
+                    : workspace === "editor"
+                      ? "app.paneEditor"
+                      : "app.paneRequest",
+                ),
+              },
+            ]}
+          />
+        </div>
+      )}
       <div
-        style={dividerStyle}
+        key="left"
+        style={{
+          ...styles.leftPane,
+          width: mobile ? "100%" : leftWidth,
+          ...(mobile && {
+            display: panel === "list" ? "block" : "none",
+            flex: 1,
+            minHeight: 0,
+          }),
+        }}
+      >
+        {left}
+      </div>
+      <div
+        style={{ ...dividerStyle, display: mobile ? "none" : undefined }}
         onMouseDown={handleMouseDown}
         onMouseEnter={() => setIsHovering(true)}
         onMouseLeave={() => setIsHovering(false)}
       />
-      <div style={styles.rightPane}>{right}</div>
+      <div
+        key="right"
+        className={mobile ? "mobile-editor" : undefined}
+        style={{
+          ...styles.rightPane,
+          ...(mobile && {
+            display: panel === "detail" ? "block" : "none",
+            minHeight: 0,
+          }),
+        }}
+      >
+        {right}
+      </div>
     </div>
   );
 }
