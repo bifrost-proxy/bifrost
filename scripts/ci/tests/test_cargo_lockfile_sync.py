@@ -1,12 +1,54 @@
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import tempfile
 import tomllib
 import unittest
 
 
 SCRIPT = Path(__file__).resolve().parents[1] / "sync-cargo-lockfiles.sh"
+BUMP = SCRIPT.with_name("bump-cargo-versions.py")
+
+
+class ReleaseVersionsTests(unittest.TestCase):
+    def test_preserves_inherited_versions_and_target_dependencies(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            dependency = (
+                '[target.\'cfg(target_os = "macos")\'.dependencies.sysinfo]\n'
+                'version = "0.31"\ndefault-features = false\n'
+            )
+            manifests = {
+                "Cargo.toml": '[workspace.package]\nversion = "{version}"\n',
+                "crates/admin/Cargo.toml": (
+                    '[dependencies.example]\nversion = "1.0.0"\n'
+                    '[package]\nversion = "{version}" # local\n' + dependency
+                ),
+                "crates/cli/Cargo.toml": "[package]\nversion.workspace = true\n" + dependency,
+                "desktop/src-tauri/Cargo.toml": "[package]\nversion='{version}'\n[workspace]\n",
+            }
+            for name, template in manifests.items():
+                path = repo / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(template.format(version="1.0.0"))
+            for _ in range(2):
+                subprocess.run([sys.executable, BUMP, "1.0.1-rc.1"], cwd=repo, check=True)
+                for name, template in manifests.items():
+                    self.assertEqual((repo / name).read_text(), template.format(version="1.0.1-rc.1"))
+
+    def test_missing_package_version_leaves_all_manifests_unchanged(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "Cargo.toml"
+            desktop = Path(tmp) / "desktop/src-tauri/Cargo.toml"
+            desktop.parent.mkdir(parents=True)
+            root.write_text('[workspace.package]\nversion = "1.0.0"\n')
+            desktop.write_text('[package]\nname = "app"\n[dependencies.lib]\nversion = "1.0.0"\n')
+            before = [root.read_bytes(), desktop.read_bytes()]
+            result = subprocess.run([sys.executable, BUMP, "2.0.0"], cwd=tmp, capture_output=True)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn(b"desktop/src-tauri/Cargo.toml", result.stderr)
+            self.assertEqual(before, [root.read_bytes(), desktop.read_bytes()])
 
 
 class CargoLockfileSyncTests(unittest.TestCase):
@@ -70,8 +112,7 @@ class CargoLockfileSyncTests(unittest.TestCase):
         self.external_version("1.1.0")
         self.git("add", ".")
         self.git("-c", "core.hooksPath=/dev/null", "commit", "-qm", "new compatible external release")
-        for manifest in self.manifests():
-            manifest.write_text(manifest.read_text().replace('version="1.0.0"', 'version="2.0.0"'))
+        subprocess.run([sys.executable, BUMP, "2.0.0"], cwd=self.repo, check=True)
         stale = [p.read_bytes() for p in self.locks()]
         for manifest in self.manifests():
             failure = self.run_cargo("check", "--locked", "--offline", "--manifest-path", str(manifest), succeeds=False)
@@ -101,6 +142,9 @@ class CargoLockfileSyncTests(unittest.TestCase):
         update = release.index("- name: Update Cargo.toml versions")
         sync = release.index("          bash scripts/ci/sync-cargo-lockfiles.sh\n", update)
         check = release.index("          bash scripts/ci/sync-cargo-lockfiles.sh --check\n", sync)
+        self.assertIn('python3 scripts/ci/bump-cargo-versions.py "$BIFROST_VERSION"', release[update:sync])
+        self.assertIn("chore: bump version to $BIFROST_VERSION", release[check:])
+        self.assertNotIn("sed -i", release[update:sync])
         self.assertLess(sync, check)
         self.assertLess(check, release.index("git add -A", update))
         self.assertLess(sync, release.index("git add -A", update))
