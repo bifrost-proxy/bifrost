@@ -20,6 +20,8 @@ pub const LEGACY_DEFAULT_SYSTEM_PROXY_BYPASS: &str = "localhost,127.0.0.1,::1,*.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct UnifiedConfig {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub vpn: Option<crate::VpnConfig>,
     pub server: ServerConfig,
     pub tls: TlsConfig,
     pub access: AccessConfig,
@@ -38,6 +40,7 @@ pub struct UnifiedConfig {
 impl UnifiedConfig {
     pub fn default_for_data_dir(data_dir: &Path) -> Self {
         Self {
+            vpn: None,
             server: ServerConfig::default(),
             tls: TlsConfig::default(),
             access: AccessConfig::default(),

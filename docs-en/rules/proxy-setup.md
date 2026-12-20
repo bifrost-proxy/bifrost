@@ -15,6 +15,28 @@ Use a build that includes [PR #580](https://github.com/bifrost-proxy/bifrost/pul
 | TUIC v5 | 8446/UDP | UUID and password | TUIC listener CA |
 | WireGuard | 51820/UDP | Client private key and server public key | None |
 
+## Start managed listeners and update ports
+
+Choose one command. These examples bind only to loopback. For remote clients, set `--vpn-bind` to the required interface and restrict access at the firewall. Its initial default is `0.0.0.0`. The main proxy and control listener default to loopback in either managed mode.
+
+```bash
+bifrost start --vpn --vpn-bind 127.0.0.1 --vpn-name localhost
+bifrost start --vpn --vpn-bind 127.0.0.1 --https 9443 --ss-port 9388 --trojan-port 9444 --hysteria2-port 9445 --tuic-port 9446 --wireguard-port 51821
+bifrost start --https --vpn-bind 127.0.0.1
+bifrost start --https 9443 --vpn-bind 127.0.0.1
+```
+
+- `--vpn` enables six additional listeners with the initial ports in the table. Standalone `--https` enables the HTTPS proxy, initially on 8443. Match the certificate name on the client. It defaults to `bifrost.local`.
+- Edit **Settings → Access Control → Listener ports**. A successful change updates the `[vpn]` table in the data directory's `config.toml`. Explicit arguments take precedence. Omitted ports reuse saved settings. A conflict leaves the old listeners and file intact. Update the affected clients after a change. Existing sessions on a moved port may disconnect.
+- Keep `vpn/credentials.json` private. The HTTPS proxy uses existing proxy accounts, or user `vpn` with `https_password` when none are configured. Shadowsocks defaults to `aes-256-gcm` with `ss_password`. Use `trojan_password`, `hysteria2_password` and `tuic_users` for the other encrypted proxies. The first WireGuard peer uses `client_private_key`, `wireguard_public_key` and address `10.31.0.2/32`. Only provision the credentials needed by the device. Never share the file or the server's private key. Explicit credentials take precedence. Remove conflicting `BIFROST_*_LISTEN` settings for managed protocols.
+- A plain start still uses the environment-driven configuration below. Saving ports alone does not enable a listener.
+
+### Inspect your mobile test traffic
+
+Route the test app's traffic through one of the five tunnels. Enable TLS inspection or select test domains in the TLS settings. The device must trust the inspection CA exported by `bifrost ca export`. The listener CA authenticates the proxy itself. Remove inspection trust after testing.
+
+HTTP, HTTPS and native HTTP/3 share the existing traffic view, interception and request/response transformations. The ingress handles QUIC directly. Normal [routing rules](./routing.md) determine the upstream transport. Plain UDP, unknown hosts, explicit passthrough and application-layer encryption remain opaque. Pinned apps may reject interception. Exclude their domains. Reconnect after policy changes if needed. Traffic sent directly by the phone never reaches the server.
+
 ## 1. Start a local server
 
 For HTTP and SOCKS5 alone, run just the last line. For other protocols, set the corresponding variables first. The single-user example reads two different passwords with terminal echo disabled. Disable shell tracing. For multiple users, replace the single-user settings as described in step 3 before starting. Keep real credentials out of rules, shell history, logs and repositories.
@@ -128,7 +150,9 @@ export BIFROST_WIREGUARD_PEER_IPS=10.31.0.2
 - **TUIC v5** uses a `tuic` outbound with `uuid` and `password`. Set `udp_relay_mode` to `native` or `quic`. Use the lowercase hyphenated UUID for policy bindings.
 - **WireGuard** requires one key pair per side. Run `sing-box generate wg-keypair` on each side and exchange only public keys. Add a `wireguard` entry under `endpoints` with the client private key, `address: ["10.31.0.2/32"]` and `mtu: 1280`. Configure the server address, port, public key and desired `allowed_ips` under `peers`. The server accepts one peer. List its exact tunnel source IPs separated by commas in `BIFROST_WIREGUARD_PEER_IPS` without CIDR suffixes. If using `BIFROST_WIREGUARD_PRESHARED_KEY`, configure the same key on both sides. `BIFROST_WIREGUARD_USER` defaults to `peer`. Verify with TCP and UDP traffic. The user-space stack does not forward ping.
 
-**Hysteria 2 hostname routing.** To route by name, pass the destination hostname in the connection request. For example, curl can use `socks5h` on the local SOCKS5 listener. Bifrost sends a single successful `TCPResponse` only after the selected upstream connects. A failed or timed-out connection, device denial, unavailable exit or missing required subscription returns an error without falling back to a direct connection.
+Hysteria 2 inspection needs early HTTP or TLS data. Clients that wait for status before sending application data use the relay path. For inspected requests, Bifrost accepts the connection locally and can return a blocked response without contacting the origin.
+
+**Hysteria 2 hostname routing.** To route by name, pass the destination hostname in the connection request. For example, curl can use `socks5h` on the local SOCKS5 listener. For relayed streams, Bifrost sends a single successful `TCPResponse` only after the selected upstream connects. A failed or timed-out connection, device denial, unavailable exit or missing required subscription returns an error without falling back to a direct connection.
 
 For IP destinations, explicit IP decisions take priority. When sniffing is enabled (ports 80 and 443 by default), an early HTTP Host or TLS SNI can supply a routing hint. If the client waits for success before sending data and provides no usable name in advance, Bifrost keeps the existing IP route and device policy even when other hostname rules exist. A name sent after success cannot change the established route. Hostname rules alone cannot enforce a particular exit for such IP requests. To require a specific exit, also configure the IP route or bind the device to that exit.
 

@@ -1,4 +1,5 @@
 mod accept;
+pub(crate) mod inspect;
 mod routing;
 mod sniff;
 pub(crate) mod ss;

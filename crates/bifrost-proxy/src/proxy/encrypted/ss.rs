@@ -44,6 +44,73 @@ use tokio::{
 };
 
 use super::routing::{self, DatagramRouter};
+
+// The encrypted writer retains an unfinished frame after Poll::Pending.
+// Hyper can append more bytes before retrying. Accept exactly the original
+// slice into a bounded buffer on backpressure, and finish it before accepting
+// a new frame. The common ready case never allocates or copies.
+struct FramedIo<T> {
+    io: T,
+    pending: Vec<u8>,
+    offset: usize,
+}
+impl<T: AsyncWrite + Unpin> FramedIo<T> {
+    fn new(io: T) -> Self {
+        Self {
+            io,
+            pending: Vec::new(),
+            offset: 0,
+        }
+    }
+    fn drain(&mut self, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
+        while self.offset < self.pending.len() {
+            let n = std::task::ready!(
+                Pin::new(&mut self.io).poll_write(cx, &self.pending[self.offset..])
+            )?;
+            if n == 0 {
+                return Poll::Ready(Err(io::ErrorKind::WriteZero.into()));
+            }
+            self.offset += n;
+        }
+        self.pending.clear();
+        self.offset = 0;
+        Poll::Ready(Ok(()))
+    }
+}
+impl<T: AsyncRead + Unpin> AsyncRead for FramedIo<T> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.io).poll_read(cx, buf)
+    }
+}
+impl<T: AsyncWrite + Unpin> AsyncWrite for FramedIo<T> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        std::task::ready!(self.drain(cx))?;
+        let chunk = &buf[..buf.len().min(0x3fff)];
+        match Pin::new(&mut self.io).poll_write(cx, chunk) {
+            Poll::Ready(result) => Poll::Ready(result),
+            Poll::Pending => {
+                self.pending.extend_from_slice(chunk);
+                Poll::Ready(Ok(chunk.len()))
+            }
+        }
+    }
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
+        std::task::ready!(self.drain(cx))?;
+        Pin::new(&mut self.io).poll_flush(cx)
+    }
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
+        std::task::ready!(self.drain(cx))?;
+        Pin::new(&mut self.io).poll_shutdown(cx)
+    }
+}
 use super::target;
 use crate::server::RulesResolver;
 
@@ -291,6 +358,7 @@ fn decode(
 }
 
 pub(crate) struct Listener {
+    inspection: Option<Arc<super::inspect::Inspector>>,
     policies: Arc<bifrost_admin::policy::Center>,
     tcp: TcpListener,
     udp: UdpSocket,
@@ -338,6 +406,7 @@ pub(crate) async fn bind(
     let tcp = TcpListener::bind(addr).await?;
     let udp = UdpSocket::bind(tcp.local_addr()?).await?;
     Ok(Listener {
+        inspection: None,
         policies: Default::default(),
         tcp,
         udp,
@@ -365,12 +434,18 @@ impl Default for UdpReplies {
 }
 
 impl Listener {
+    pub(crate) fn port(&self) -> io::Result<u16> {
+        Ok(self.tcp.local_addr()?.port())
+    }
+
     pub(crate) fn with_rules(
         mut self,
         rules: Arc<dyn RulesResolver>,
         dns: Arc<crate::dns::DnsResolver>,
         policies: Arc<bifrost_admin::policy::Center>,
+        inspection: Option<Arc<super::inspect::Inspector>>,
     ) -> Self {
+        self.inspection = inspection;
         self.policies = policies;
         self.dns = dns;
         self.rules = rules;
@@ -427,6 +502,7 @@ impl Listener {
     }
 
     async fn relay_tcp(self: Arc<Self>, stream: TcpStream) -> io::Result<()> {
+        let client = stream.peer_addr()?;
         let mut inbound = ProxyServerStream::from_stream_with_user_manager(
             self.context.clone(),
             stream,
@@ -449,8 +525,20 @@ impl Listener {
             ""
         };
         let rules = routing::scoped(self.rules.clone(), self.policies.clone(), "ss", name);
-        let (mut outbound, prefix) =
-            routing::connect(&mut inbound, rules.as_ref(), &self.dns, dst, "shadowsocks").await?;
+        let peer = super::inspect::peer(&self.inspection, &rules, name, client);
+        let (mut outbound, prefix) = match routing::connect(
+            &mut inbound,
+            rules.as_ref(),
+            &self.dns,
+            dst,
+            "shadowsocks",
+            peer.as_ref(),
+        )
+        .await?
+        {
+            routing::Next::Relay(up, n) => (up, n),
+            routing::Next::Inspect(http) => return http.tcp(FramedIo::new(inbound)).await,
+        };
         // The cipher buffers a frame across pending writes. Use the Shadowsocks
         // copier so that a retry cannot include extra bytes from a later read.
         // Size both directions to one protocol payload rather than splitting
@@ -475,7 +563,7 @@ impl Listener {
         mut rx: mpsc::Receiver<Vec<u8>>,
     ) -> io::Result<()> {
         let mut direct: Option<(Address, UdpSocket)> = None;
-        let mut router = DatagramRouter::new();
+
         // EIH uses the server key for identity lookup only. The authenticated
         // user's key protects the response.
         let key = control
@@ -488,6 +576,13 @@ impl Listener {
             "ss",
             control.user.as_deref().map_or("", ServerUser::name),
         );
+        let who = control.user.as_deref().map_or("", ServerUser::name);
+        let mut router = DatagramRouter::new().with_peer(super::inspect::peer(
+            &self.inspection,
+            &rules,
+            who,
+            peer,
+        ));
         control.server_session_id = replies.session_id;
         let mut buf = vec![0; MAXIMUM_UDP_PAYLOAD_SIZE];
         let mut reply = BytesMut::new();
@@ -625,6 +720,49 @@ mod tests {
         };
         timeout(CONNECT_TIMEOUT, async { tokio::try_join!(send, receive) }).await??;
         server.abort();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn vpn_inspection_preserves_partial_frames_and_flushes_before_shutdown() -> io::Result<()>
+    {
+        for (method, password) in [
+            ("aes-256-gcm", "test"),
+            ("2022-blake3-aes-128-gcm", KEY_128),
+        ] {
+            let cfg = config(LOCAL.parse::<SocketAddr>().unwrap(), method, password)?;
+            let (client, server) = tokio::io::duplex(256);
+            let mut client = ProxyClientStream::from_stream(
+                CLIENT.clone(),
+                client,
+                &cfg,
+                target("127.0.0.1", 80)?,
+            );
+            let mut server = ProxyServerStream::from_stream(
+                context(ServerType::Server),
+                server,
+                cfg.method(),
+                cfg.key(),
+            );
+            tokio::try_join!(client.write_all(b"x"), server.handshake())?;
+            let mut server = FramedIo::new(server);
+            assert_eq!(server.read_u8().await?, b'x');
+            let mut received = vec![];
+            let first = vec![1; 1024];
+            server.write_all(&first).await?;
+            assert_eq!(server.pending.len(), first.len());
+            let write = async {
+                server.write_all(b"tail").await?;
+                server.flush().await?;
+                server.write_all(&vec![2; 65536]).await?;
+                server.shutdown().await
+            };
+            timeout(CONNECT_TIMEOUT, async {
+                tokio::try_join!(write, client.read_to_end(&mut received))
+            })
+            .await??;
+            assert_eq!(received, [first, b"tail".to_vec(), vec![2; 65536]].concat());
+        }
         Ok(())
     }
 

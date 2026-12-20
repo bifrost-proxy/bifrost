@@ -10,6 +10,8 @@ mod rules;
 mod state;
 mod unified_config;
 mod values;
+mod vpn;
+pub use vpn::{ListenerMode, VpnConfig, VpnPorts};
 
 pub(crate) use config::BifrostConfig as LegacyBifrostConfig;
 pub use config_file::read_persisted_system_proxy_config;

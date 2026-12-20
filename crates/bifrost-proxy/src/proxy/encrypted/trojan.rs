@@ -173,8 +173,9 @@ async fn relay_udp(
     rules: &dyn RulesResolver,
     dns: &crate::dns::DnsResolver,
     client: SocketAddr,
+    peer: Option<super::inspect::Peer>,
 ) -> io::Result<()> {
-    let mut router = DatagramRouter::new();
+    let mut router = DatagramRouter::new().with_peer(peer);
     let (mut reader, mut writer) = tokio::io::split(stream);
     let mut sockets = [None, None];
     let mut peers = HashSet::new();
@@ -234,6 +235,7 @@ pub(crate) async fn serve(
     listener: TcpListener,
     acceptor: TlsAcceptor,
     passwords: Vec<(String, String)>,
+    inspection: Option<Arc<super::inspect::Inspector>>,
     policies: Arc<bifrost_admin::policy::Center>,
     rules: Arc<dyn RulesResolver>,
     dns: Arc<crate::dns::DnsResolver>,
@@ -264,6 +266,7 @@ pub(crate) async fn serve(
                 let expected = expected.clone();
                 let policies = policies.clone();
                 let names = names.clone();
+                let inspector=inspection.clone();
                 sessions.spawn(async move {
                     let (mut tls, command, target, index) = timeout(HANDSHAKE_TIMEOUT, async {
                         let mut tls = acceptor.accept(tcp).await?;
@@ -271,10 +274,14 @@ pub(crate) async fn serve(
                         Ok::<_, io::Error>((tls, command, target, index))
                     }).await??;
                     let rules = routing::scoped(rules, policies, "trojan", &names[index]);
+                    let peer=super::inspect::peer(&inspector,&rules,&names[index],client);
                     if command == UDP_ASSOCIATE {
-                        return relay_udp(tls, rules.as_ref(), &dns, client).await;
+                        return relay_udp(tls, rules.as_ref(), &dns, client,peer).await;
                     }
-                    let (mut upstream, prefix) = routing::connect(&mut tls, rules.as_ref(), &dns, target, "trojan").await?;
+                    let (mut upstream,prefix)=match routing::connect(&mut tls,rules.as_ref(),&dns,target,"trojan",peer.as_ref()).await?{
+                        routing::Next::Relay(up,n)=>(up,n),
+                        routing::Next::Inspect(http)=>return http.tcp(tls).await,
+                    };
                     // Read up to one full TLS record per direction.
                     let (sent, received) = copy_bidirectional_with_sizes(&mut tls, &mut upstream, 16 * 1024, 16 * 1024).await?;
                     tracing::debug!(protocol="trojan", uploaded=sent+prefix, downloaded=received, "encrypted relay finished");
@@ -428,6 +435,7 @@ mod tests {
             listener,
             acceptor,
             users.map(|u| (u.into(), u.into())).into(),
+            None,
             Default::default(),
             Arc::new(crate::server::NoOpRulesResolver),
             Arc::new(crate::dns::DnsResolver::new(false)),
@@ -636,9 +644,15 @@ mod tests {
             write_packet(&mut client, &dest, b"drop").await.unwrap();
             client.shutdown().await.unwrap();
 
-            let err = relay_udp(server, &rules, &crate::dns::DnsResolver::new(false), addr)
-                .await
-                .unwrap_err();
+            let err = relay_udp(
+                server,
+                &rules,
+                &crate::dns::DnsResolver::new(false),
+                addr,
+                None,
+            )
+            .await
+            .unwrap_err();
             assert_eq!(err.kind(), ErrorKind::UnexpectedEof);
             assert_eq!(
                 target.try_recv(&mut [0; 8]).unwrap_err().kind(),
@@ -656,6 +670,7 @@ mod tests {
                 &crate::server::NoOpRulesResolver,
                 &crate::dns::DnsResolver::new(false),
                 "127.0.0.1:12345".parse().unwrap(),
+                None,
             )
             .await
         });

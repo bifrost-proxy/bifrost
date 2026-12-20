@@ -554,6 +554,15 @@ fn run_orphan_work_with_proxy_snapshot(
     // start command. On macOS a racing replacement/port owner is not ours.
     #[cfg(not(target_os = "macos"))]
     argv.insert(3, "--yes".into());
+    if let Some(mode) = old_runtime.as_ref().and_then(|r| r.listener_mode) {
+        argv.push(
+            match mode {
+                bifrost_storage::ListenerMode::Vpn => "--vpn",
+                bifrost_storage::ListenerMode::Https => "--https",
+            }
+            .into(),
+        );
+    }
     let resolved_host = forwarded.host.as_deref().or_else(|| {
         old_runtime
             .as_ref()

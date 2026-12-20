@@ -7,14 +7,57 @@ use boringtun::{
     x25519::{PublicKey, StaticSecret},
 };
 use futures_util::{SinkExt, StreamExt};
-use netstack_smoltcp::{Stack, StackBuilder};
+use netstack_smoltcp::StackBuilder;
+mod tcp;
 use shadowsocks::relay::socks5::Address;
 use std::{
     io,
     net::{IpAddr, SocketAddr},
     time::Duration,
 };
-use tokio::{net::UdpSocket, sync::mpsc, task::JoinSet};
+use std::{
+    pin::Pin,
+    task::{Context, Poll},
+};
+use tokio::{
+    io::{AsyncRead, AsyncWrite, ReadBuf},
+    net::UdpSocket,
+    sync::mpsc,
+    task::JoinSet,
+};
+
+// netstack 0.2 marks SHUT_WR synchronously, drains its own send queue,
+// then keeps poll_shutdown pending through FIN and TIME_WAIT. Once the
+// close is queued the stack owns delivery. Do not tie up a relay permit
+// for the lifetime of a closed TCP tuple.
+struct InnerTcp<T>(T);
+impl<T: AsyncRead + Unpin> AsyncRead for InnerTcp<T> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.0).poll_read(cx, buf)
+    }
+}
+impl<T: AsyncWrite + Unpin> AsyncWrite for InnerTcp<T> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.0).poll_write(cx, buf)
+    }
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.0).poll_flush(cx)
+    }
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        match Pin::new(&mut self.0).poll_shutdown(cx) {
+            Poll::Pending => Poll::Ready(Ok(())),
+            ready => ready,
+        }
+    }
+}
 
 pub(crate) struct Listener {
     socket: UdpSocket,
@@ -36,6 +79,10 @@ fn key(value: &str) -> io::Result<[u8; 32]> {
     Ok(key)
 }
 impl Listener {
+    pub(crate) fn port(&self) -> io::Result<u16> {
+        Ok(self.socket.local_addr()?.port())
+    }
+
     pub(crate) async fn bind(
         addr: SocketAddr,
         read: &impl Fn(&str) -> Option<String>,
@@ -65,24 +112,34 @@ impl Listener {
             return Err(invalid());
         }
         let tunnel = Box::new(Tunn::new(private, peer, psk, None, 1, None));
+        let socket = UdpSocket::bind(addr).await?;
+        // A burst of data ACKs can otherwise crowd out new handshakes.
+        let _ = socket2::SockRef::from(&socket).set_recv_buffer_size(1024 * 1024);
         Ok(Self {
-            socket: UdpSocket::bind(addr).await?,
+            socket,
             tunnel,
             allowed,
             user,
         })
     }
     pub(crate) async fn serve(self, routes: Routes) -> io::Result<()> {
-        let (stack, runner, udp, tcp) = StackBuilder::default()
-            .enable_tcp(true)
-            .enable_udp(true)
-            .mtu(1280)
-            .build()?;
+        let (stack, _, udp, _) = StackBuilder::default().enable_udp(true).mtu(1280).build()?;
         let session = routes.session("wireguard", &self.user, self.socket.local_addr()?);
         let (mut writer, reader) = stack.split();
-        let (tx, mut rx) = mpsc::channel::<Vec<u8>>(128);
+        let (tx, mut rx) = mpsc::channel::<Vec<u8>>(512);
+        let (output, mut out) = mpsc::channel(256);
+        let frames = futures_util::stream::select(
+            reader,
+            futures_util::stream::poll_fn(move |cx| out.poll_recv(cx).map(|item| item.map(Ok))),
+        );
+        let streams = session.clone();
         let feed = async move {
+            let mut tcp = tcp::Pool::default();
             while let Some(packet) = rx.recv().await {
+                if let Some(header) = tcp::header(&packet) {
+                    tcp.forward(header, packet, &streams, &output);
+                    continue;
+                }
                 if let Err(error) = writer.send(packet).await {
                     if error.kind() != io::ErrorKind::InvalidInput {
                         return Err(error);
@@ -93,10 +150,8 @@ impl Listener {
             Ok::<_, io::Error>(())
         };
         tokio::select! {
-            r = self.transport(reader, tx) => r,
+            r = self.transport(frames, tx) => r,
             r = feed => r,
-            r = runner.ok_or_else(invalid)? => r,
-            r = streams(tcp.ok_or_else(invalid)?, session.clone()) => r,
             r = datagrams(udp.ok_or_else(invalid)?, session.clone()) => r,
         }
     }
@@ -145,7 +200,7 @@ impl Listener {
 
     async fn transport(
         mut self,
-        mut stack: futures_util::stream::SplitStream<Stack>,
+        mut stack: impl futures_util::Stream<Item = io::Result<Vec<u8>>> + Unpin,
         tx: mpsc::Sender<Vec<u8>>,
     ) -> io::Result<()> {
         let mut peer = None;
@@ -183,29 +238,13 @@ impl Listener {
     }
 }
 
-async fn streams(mut tcp: netstack_smoltcp::TcpListener, s: Session) -> io::Result<()> {
-    let mut tasks = JoinSet::new();
-    loop {
-        tokio::select! {
-            Some((io, _, dst)) = tcp.next(), if tasks.len() < MAX_FLOWS => {
-                let session = s.clone();
-                tasks.spawn(async move { session.tcp(io, Address::SocketAddress(dst), false).await });
-            }
-            Some(result) = tasks.join_next() => {
-                if let Ok(Err(err)) = result {
-                    tracing::debug!(%err, "WireGuard TCP relay closed");
-                }
-            }
-        }
-    }
-}
-
-async fn datagrams(udp: netstack_smoltcp::UdpSocket, s: Session) -> io::Result<()> {
+async fn datagrams(udp: netstack_smoltcp::UdpSocket, mut s: Session) -> io::Result<()> {
     let (mut reader, mut writer) = udp.split();
     let mut flows = Flows::new();
     loop {
         tokio::select! {
             Some((data, src, dst)) = reader.next() => {
+                s.set_source(src);
                 flows.forward(&s, src, Address::SocketAddress(dst), data);
             }
             Some((src, (Address::SocketAddress(dst), data))) = flows.rx.recv() => {
@@ -235,6 +274,23 @@ mod udp_tunnel_tests {
             _ => None,
         }
     }
+    #[tokio::test]
+    async fn vpn_wireguard_inner_tcp_half_close_preserves_both_directions() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let (a, mut b) = tokio::io::duplex(32);
+        let mut a = InnerTcp(a);
+        a.write_all(b"response").await.unwrap();
+        a.flush().await.unwrap();
+        a.shutdown().await.unwrap();
+        let mut bytes = Vec::new();
+        b.read_to_end(&mut bytes).await.unwrap();
+        assert_eq!(bytes, b"response");
+        b.write_all(b"end").await.unwrap();
+        let mut tail = [0; 3];
+        a.read_exact(&mut tail).await.unwrap();
+        assert_eq!(&tail, b"end");
+    }
+
     #[tokio::test]
     async fn enforce_peer_config() {
         assert!(key("invalid").is_err());
@@ -278,6 +334,7 @@ mod udp_tunnel_tests {
                 .await
                 .unwrap();
             let routes = Routes {
+                inspection: None,
                 rules: Arc::new(NoOpRulesResolver),
                 dns: Arc::default(),
                 policies: Arc::default(),

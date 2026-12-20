@@ -64,20 +64,9 @@ impl ListenerRules {
     }
 }
 
-impl RulesResolver for ListenerRules {
-    fn network_features(&self) -> crate::server::NetworkFeatures {
-        self.inner.network_features()
-    }
-    fn resolve_with_context(
-        &self,
-        url: &str,
-        method: &str,
-        headers: &std::collections::HashMap<String, String>,
-        cookies: &std::collections::HashMap<String, String>,
-    ) -> crate::server::ResolvedRules {
-        let mut rules = self
-            .inner
-            .resolve_with_context(url, method, headers, cookies);
+type Fields = std::collections::HashMap<String, String>;
+impl ListenerRules {
+    fn after_hop(&self, mut rules: crate::server::ResolvedRules) -> crate::server::ResolvedRules {
         if rules
             .proxy
             .as_deref()
@@ -88,6 +77,49 @@ impl RulesResolver for ListenerRules {
             rules.upstream_feedback = None;
         }
         rules
+    }
+}
+impl RulesResolver for ListenerRules {
+    fn network_features(&self) -> crate::server::NetworkFeatures {
+        self.inner.network_features()
+    }
+    fn values(&self) -> Fields {
+        self.inner.values()
+    }
+    fn has_response_rules_for_host(&self, host: &str) -> bool {
+        self.inner.has_response_rules_for_host(host)
+    }
+    fn has_breakpoint_rules_for_host(&self, host: &str) -> bool {
+        self.inner.has_breakpoint_rules_for_host(host)
+    }
+    fn has_tls_auto_intercept_route_rules_for_host(&self, host: &str) -> bool {
+        self.inner.has_tls_auto_intercept_route_rules_for_host(host)
+    }
+    fn resolve_with_context(
+        &self,
+        url: &str,
+        method: &str,
+        headers: &Fields,
+        cookies: &Fields,
+    ) -> crate::server::ResolvedRules {
+        self.after_hop(
+            self.inner
+                .resolve_with_context(url, method, headers, cookies),
+        )
+    }
+    fn resolve_with_response_context(
+        &self,
+        url: &str,
+        method: &str,
+        headers: &Fields,
+        cookies: &Fields,
+        status: u16,
+        response: &Fields,
+    ) -> crate::server::ResolvedRules {
+        self.after_hop(
+            self.inner
+                .resolve_with_response_context(url, method, headers, cookies, status, response),
+        )
     }
 }
 
@@ -251,39 +283,28 @@ async fn dial_route(
     result
 }
 
-// TCPResponse is a single final status. A waiting client cannot supply
-// Host/SNI after success to decide which upstream should have been dialled.
-pub(super) async fn hysteria_connect(
-    inbound: &mut (impl AsyncRead + Unpin),
-    rules: &dyn RulesResolver,
-    dns: &DnsResolver,
-    mut target: Address,
-) -> io::Result<(proxy_transport::ProxyStream, Vec<u8>)> {
-    let mut prefix = Vec::new();
-    let standard = matches!(target.port(), 80 | 443);
-    let mut hint = None;
-    let route = if matches!(target, Address::SocketAddress(_))
-        && rules.network_features().sniff.unwrap_or(standard)
-    {
-        let ip = resolve(rules, &target.host(), target.port(), false);
-        if !accepts_hint(&ip) || ip.name_independent_route {
-            finish_route(&mut target, ip)?
-        } else {
-            // Sniffing supplies an optional hint. A client waiting for the
-            // final status has only supplied an IP, so apply the normal IP
-            // policy. Recheck it after the read even if a name arrived.
-            hint = sniff::tcp_name(inbound, &mut prefix, standard).await?;
-            select_route(rules, &mut target, false, hint.as_deref())?
+pub(super) enum Next<P = u64> {
+    Relay(proxy_transport::ProxyStream, P),
+    Inspect(Box<super::inspect::Http>),
+}
+
+impl Next<Vec<u8>> {
+    // Hysteria sends its one final status before replaying any early bytes.
+    pub(super) async fn start(self) -> io::Result<Next> {
+        match self {
+            Self::Inspect(http) => Ok(Next::Inspect(http)),
+            Self::Relay(mut upstream, prefix) => {
+                if !prefix.is_empty() {
+                    timeout(CONNECT_TIMEOUT, async {
+                        upstream.write_all(&prefix).await?;
+                        upstream.flush().await
+                    })
+                    .await??;
+                }
+                Ok(Next::Relay(upstream, prefix.len() as u64))
+            }
         }
-    } else {
-        select_route(rules, &mut target, false, None)?
-    };
-    let upstream = timeout(
-        CONNECT_TIMEOUT,
-        dial_route(dns, target, hint.as_deref(), route),
-    )
-    .await??;
-    Ok((upstream, prefix))
+    }
 }
 
 pub(super) async fn connect(
@@ -292,16 +313,61 @@ pub(super) async fn connect(
     dns: &DnsResolver,
     target: Address,
     protocol: &'static str,
-) -> io::Result<(proxy_transport::ProxyStream, u64)> {
+    peer: Option<&super::inspect::Peer>,
+) -> io::Result<Next> {
+    prepare(inbound, rules, dns, target, protocol, peer, false)
+        .await?
+        .start()
+        .await
+}
+
+pub(super) async fn prepare(
+    inbound: &mut (impl AsyncRead + Unpin),
+    rules: &dyn RulesResolver,
+    dns: &DnsResolver,
+    mut target: Address,
+    protocol: &'static str,
+    peer: Option<&super::inspect::Peer>,
+    wait_for_status: bool,
+) -> io::Result<Next<Vec<u8>>> {
     let mut prefix = Vec::new();
     let standard_port = matches!(target.port(), 80 | 443);
-    let hint = if matches!(target, Address::SocketAddress(_))
-        && rules.network_features().sniff.unwrap_or(standard_port)
+    let sniff = rules.network_features().sniff;
+    let inspect = match peer {
+        Some(p) if sniff != Some(false) && p.enabled().await => Some(p),
+        _ => None,
+    };
+    // A waiting Hysteria client cannot provide Host/SNI before success.
+    // Where no inspection or name hint can affect the result, avoid waiting.
+    if wait_for_status
+        && inspect.is_none()
+        && matches!(target, Address::SocketAddress(_))
+        && sniff.unwrap_or(standard_port)
     {
-        sniff::tcp_name(inbound, &mut prefix, standard_port).await?
+        let ip = resolve(rules, &target.host(), target.port(), false);
+        if !accepts_hint(&ip) || ip.name_independent_route {
+            let route = finish_route(&mut target, ip)?;
+            let upstream = timeout(CONNECT_TIMEOUT, dial_route(dns, target, None, route)).await??;
+            return Ok(Next::Relay(upstream, prefix));
+        }
+    }
+    let hint = if inspect.is_some()
+        || (matches!(target, Address::SocketAddress(_)) && sniff.unwrap_or(standard_port))
+    {
+        sniff::tcp_hint(inbound, &mut prefix, standard_port).await?
     } else {
         None
     };
+    if let (Some(p), Some((name, true))) = (inspect, hint.as_ref()) {
+        let tls = prefix.first() == Some(&22);
+        if let Some(mut http) = p.select(&target, name, tls).await? {
+            http.prefix = prefix;
+            return Ok(Next::Inspect(Box::new(http)));
+        }
+    }
+    let hint = hint
+        .map(|(name, _)| name)
+        .filter(|_| matches!(target, Address::SocketAddress(_)));
     let source = match (&target, &hint) {
         (Address::DomainNameAddress(..), _) => "domain",
         (_, None) => "ip",
@@ -310,12 +376,8 @@ pub(super) async fn connect(
     };
     tracing::debug!(protocol, source, destination=?target, "encrypted ingress");
     timeout(CONNECT_TIMEOUT, async {
-        let mut upstream = dial(rules, dns, target, hint.as_deref()).await?;
-        if !prefix.is_empty() {
-            upstream.write_all(&prefix).await?;
-            upstream.flush().await?;
-        }
-        Ok((upstream, prefix.len() as u64))
+        let upstream = dial(rules, dns, target, hint.as_deref()).await?;
+        Ok(Next::Relay(upstream, prefix))
     })
     .await
     .map_err(|_| {
@@ -325,8 +387,10 @@ pub(super) async fn connect(
 }
 
 pub(super) struct DatagramRouter {
+    peer: Option<super::inspect::Peer>,
     flows: EncryptedFlows,
-    names: sniff::QuicHints,
+    names: sniff::QuicHints<Address>,
+    h3: super::inspect::h3_in::Sessions,
     tx: mpsc::Sender<(Address, Vec<u8>)>,
     pub(super) replies: mpsc::Receiver<(Address, Vec<u8>)>,
     reported_unsupported: bool,
@@ -336,14 +400,20 @@ impl DatagramRouter {
     pub(super) fn new() -> Self {
         let (tx, replies) = mpsc::channel(16);
         Self {
+            peer: None,
             flows: EncryptedFlows::default(),
             names: sniff::QuicHints::default(),
+            h3: Default::default(),
             tx,
             replies,
             reported_unsupported: false,
         }
     }
 
+    pub(super) fn with_peer(mut self, peer: Option<super::inspect::Peer>) -> Self {
+        self.peer = peer;
+        self
+    }
     // Return only direct packets. Queued, tunneled or rejected packets must
     // never enter the direct DNS/socket path.
     pub(super) async fn direct(
@@ -354,16 +424,31 @@ impl DatagramRouter {
         mut target: Address,
         data: &[u8],
     ) -> io::Result<Option<(Address, Vec<Vec<u8>>)>> {
-        let (hint, held) = match &target {
-            Address::SocketAddress(addr)
-                if rules.network_features().sniff.unwrap_or(addr.port() == 443) =>
-            {
-                let Some(route) = self.names.inspect(*addr, data) else {
-                    return Ok(None);
-                };
-                route
+        if self.h3.forward(&target, data) {
+            return Ok(None);
+        }
+        let sniff = rules.network_features().sniff;
+        let ip = matches!(target, Address::SocketAddress(_));
+        let initial = data.len() >= 1200 && data[0] & 0xc0 == 0xc0;
+        let inspect = match self.peer.as_ref() {
+            Some(p) if initial && sniff != Some(false) => p.enabled().await,
+            _ => false,
+        };
+        let (hint, held) = if inspect || (ip && sniff.unwrap_or(target.port() == 443)) {
+            let Some((name, held, h3_initial)) = self.names.inspect(target.clone(), data) else {
+                return Ok(None);
+            };
+            if h3_initial && inspect {
+                if let (Some(peer), Some(name)) = (&self.peer, name) {
+                    if let Some(http) = peer.select(&target, name, true).await? {
+                        self.h3.open(target, http, self.tx.clone(), held, data)?;
+                        return Ok(None);
+                    }
+                }
             }
-            _ => (None, Vec::new()),
+            (name.filter(|_| ip), held)
+        } else {
+            (None, vec![])
         };
         let (rule, feedback) = upstream(rules, dns, &mut target, true, hint).await?;
         tracing::trace!(
@@ -428,12 +513,51 @@ impl RulesResolver for Scoped {
     fn network_features(&self) -> crate::server::NetworkFeatures {
         self.base.network_features()
     }
+    fn values(&self) -> Fields {
+        self.base.values()
+    }
+    fn has_response_rules_for_host(&self, host: &str) -> bool {
+        self.base.has_response_rules_for_host(host)
+    }
+    fn has_breakpoint_rules_for_host(&self, host: &str) -> bool {
+        self.base.has_breakpoint_rules_for_host(host)
+    }
+    fn has_tls_auto_intercept_route_rules_for_host(&self, host: &str) -> bool {
+        self.base.has_tls_auto_intercept_route_rules_for_host(host)
+    }
     fn resolve_with_context(
         &self,
         url: &str,
         method: &str,
-        headers: &std::collections::HashMap<String, String>,
-        cookies: &std::collections::HashMap<String, String>,
+        headers: &Fields,
+        cookies: &Fields,
+    ) -> crate::server::ResolvedRules {
+        self.apply(url, || {
+            self.base
+                .resolve_with_context(url, method, headers, cookies)
+        })
+    }
+    fn resolve_with_response_context(
+        &self,
+        url: &str,
+        method: &str,
+        headers: &Fields,
+        cookies: &Fields,
+        status: u16,
+        response: &Fields,
+    ) -> crate::server::ResolvedRules {
+        self.apply(url, || {
+            self.base
+                .resolve_with_response_context(url, method, headers, cookies, status, response)
+        })
+    }
+}
+
+impl Scoped {
+    fn apply(
+        &self,
+        url: &str,
+        resolve: impl FnOnce() -> crate::server::ResolvedRules,
     ) -> crate::server::ResolvedRules {
         let snapshot = self.policies.view();
         let blocked = || crate::server::ResolvedRules {
@@ -465,35 +589,109 @@ impl RulesResolver for Scoped {
                 .observe(&snapshot, self.protocol, &self.user, &d);
             match d.target {
                 "deny" => return blocked(),
-                "direct" => {
-                    return ResolvedRules {
-                        name_independent_route: !by_name,
-                        ..Default::default()
-                    }
-                }
                 "inherit" => {}
                 _ => {
-                    return crate::server::ResolvedRules {
-                        proxy: d.proxy,
-                        ..Default::default()
-                    }
+                    // Device policy owns the exit. Keep the application's
+                    // header, body, breakpoint and mock rules on that route.
+                    let mut rules = resolve();
+                    rules.host = None;
+                    rules.host_protocol = None;
+                    rules.proxy = if d.target == "direct" { None } else { d.proxy };
+                    rules.upstream_feedback = None;
+                    rules.name_independent_route = d.target == "direct" && !by_name;
+                    return rules;
                 }
             }
         }
-        let mut result = self
-            .base
-            .resolve_with_context(url, method, headers, cookies);
+        let mut result = resolve();
         result.name_independent_route &= !by_name;
         result
     }
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::server::ResolvedRules;
     use std::{collections::HashMap, sync::Arc};
     use tokio::io::AsyncReadExt;
+
+    #[tokio::test]
+    async fn vpn_inspection_rule_wrappers_preserve_features_and_response_filters() {
+        struct Filters;
+        impl RulesResolver for Filters {
+            fn values(&self) -> Fields {
+                Fields::from([("test".into(), "yes".into())])
+            }
+            fn network_features(&self) -> crate::server::NetworkFeatures {
+                crate::server::NetworkFeatures {
+                    sniff: Some(true),
+                    ..Default::default()
+                }
+            }
+            fn has_response_rules_for_host(&self, host: &str) -> bool {
+                host == "app.test"
+            }
+            fn has_breakpoint_rules_for_host(&self, host: &str) -> bool {
+                host == "app.test"
+            }
+            fn has_tls_auto_intercept_route_rules_for_host(&self, host: &str) -> bool {
+                host == "app.test"
+            }
+            fn resolve_with_context(
+                &self,
+                _: &str,
+                _: &str,
+                _: &Fields,
+                _: &Fields,
+            ) -> ResolvedRules {
+                ResolvedRules::default()
+            }
+            fn resolve_with_response_context(
+                &self,
+                url: &str,
+                method: &str,
+                headers: &Fields,
+                cookies: &Fields,
+                status: u16,
+                response: &Fields,
+            ) -> ResolvedRules {
+                assert_eq!(url, "https://app.test/");
+                assert_eq!(method, "POST");
+                assert_eq!(headers["sent"], "yes");
+                assert_eq!(cookies["fixture"], "1");
+                assert_eq!(response["received"], "yes");
+                ResolvedRules {
+                    status_code: Some(status),
+                    proxy: Some("trojan://127.0.0.1:8444".into()),
+                    ..Default::default()
+                }
+            }
+        }
+        let wrapped = Arc::new(ListenerRules {
+            inner: Arc::new(Filters),
+            scheme: "trojan://",
+            bound: "127.0.0.1:8444".parse().unwrap(),
+            dual_stack: false,
+            local: vec![],
+        });
+        let rules = scoped(wrapped, Arc::default(), "trojan", "alice");
+        assert_eq!(rules.values()["test"], "yes");
+        assert_eq!(rules.network_features().sniff, Some(true));
+        assert!(rules.has_response_rules_for_host("app.test"));
+        assert!(rules.has_breakpoint_rules_for_host("app.test"));
+        assert!(!rules.has_breakpoint_rules_for_host("other.test"));
+        assert!(rules.has_tls_auto_intercept_route_rules_for_host("app.test"));
+        let out = rules.resolve_with_response_context(
+            "https://app.test/",
+            "POST",
+            &Fields::from([("sent".into(), "yes".into())]),
+            &Fields::from([("fixture".into(), "1".into())]),
+            418,
+            &Fields::from([("received".into(), "yes".into())]),
+        );
+        assert_eq!(out.status_code, Some(418));
+        assert!(out.proxy.is_none());
+    }
 
     #[test]
     fn policy_identities_are_isolated() {
@@ -699,9 +897,12 @@ mod tests {
         ] {
             let mut src = data;
             let target = address("192.0.2.1", port).unwrap();
-            let (_stream, sent) = connect(&mut src, &routes, &dns, target, "test")
+            let Next::Relay(_stream, sent) = connect(&mut src, &routes, &dns, target, "test", None)
                 .await
-                .unwrap();
+                .unwrap()
+            else {
+                panic!()
+            };
             assert_eq!(sent, data.len() as u64);
             let mut result = vec![0; data.len()];
             listener
@@ -864,14 +1065,19 @@ mod tests {
         let rules = Fixed(origin.local_addr().unwrap());
         let payload = b"GET / HTTP/1.1\r\nHost: route.test\r\n\r\n";
         let mut reader = payload.as_slice();
-        let (_upstream, prefix) = hysteria_connect(
+        let Next::Relay(_upstream, prefix) = prepare(
             &mut reader,
             &rules,
             &DnsResolver::new(false),
             address("127.0.0.1", 80).unwrap(),
+            "hysteria2",
+            None,
+            true,
         )
         .await
-        .unwrap();
+        .unwrap() else {
+            panic!("explicit IP route must relay");
+        };
         assert!(prefix.is_empty());
         assert_eq!(reader, payload);
     }

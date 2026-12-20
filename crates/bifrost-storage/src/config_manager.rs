@@ -792,6 +792,7 @@ impl ConfigManager {
         use crate::unified_config::*;
 
         UnifiedConfig {
+            vpn: None,
             server: ServerConfig {
                 socks5_auth: None,
                 timeout_secs: 30,

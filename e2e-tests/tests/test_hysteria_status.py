@@ -5,6 +5,7 @@ import secrets
 import select
 import socket
 import ssl
+import sys
 import subprocess
 import tempfile
 import time
@@ -170,6 +171,10 @@ def run(root, binary, client):
         # The upstream port is bound but not listening. The official client
         # maps a Hysteria dial error to SOCKS Host Unreachable.
         with wait_for_reply(socks, fail_target.getsockname()[1]) as sock:
+            # macOS can silently drop connects to a bound, non-listening
+            # port. Allow the relay's 10 s dial timeout to return its status.
+            if sys.platform == "darwin":
+                sock.settimeout(15)
             assert read_exact(sock, 2) == b"\x05\x04"
         print("PASS failed dial reported to the waiting client")
         with wait_for_reply(socks, unavailable.getsockname()[1]) as sock:

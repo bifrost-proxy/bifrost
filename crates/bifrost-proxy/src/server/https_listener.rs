@@ -1,3 +1,4 @@
+mod vpn;
 use super::*;
 use crate::proxy::encrypted::{
     ss, trojan,
@@ -14,6 +15,7 @@ use rustls::{
 };
 use std::path::Path;
 use tokio_rustls::TlsAcceptor;
+pub use vpn::VpnProfile;
 
 const ROTATE_AFTER: Duration = Duration::from_secs(24 * 3600);
 
@@ -226,6 +228,7 @@ impl QuicListener {
 /// Bind all opt-in sockets before the main listener reports readiness.
 #[derive(Default)]
 pub struct ExtraListeners {
+    managed: Option<Box<vpn::Managed>>,
     admin: Option<admin_https::AdminHttps>,
     feed: Option<(tokio::net::TcpListener, std::path::PathBuf)>,
     https: Option<HttpsListener>,
@@ -359,32 +362,41 @@ impl ExtraListeners {
         Ok(listeners)
     }
 
-    pub async fn serve(self, server: &ProxyServer) -> Result<()> {
-        if let Some(state) = server.admin_state() {
-            let mut certificates = Vec::new();
-            for (protocol, listener) in [
-                ("https", self.https.as_ref()),
-                ("trojan", self.trojan.as_ref().map(|(tls, _)| tls)),
-            ] {
-                if let Some(listener) = listener {
-                    certificates.push(bifrost_admin::ProxyCertificate::new(
-                        protocol,
-                        listener.listener.local_addr()?,
-                        &listener.identity.name,
-                        listener.identity.ca.certificate_der()?.as_ref(),
-                    ));
-                }
-            }
-            for q in &self.quic {
+    fn certificates(&self) -> Result<Vec<bifrost_admin::ProxyCertificate>> {
+        let mut certificates = Vec::new();
+        for (protocol, listener) in [
+            ("https", self.https.as_ref()),
+            ("trojan", self.trojan.as_ref().map(|(tls, _)| tls)),
+        ] {
+            if let Some(listener) = listener {
                 certificates.push(bifrost_admin::ProxyCertificate::new(
-                    q.auth.protocol(),
-                    q.endpoint.local_addr()?,
-                    &q.identity.name,
-                    q.identity.ca.certificate_der()?.as_ref(),
+                    protocol,
+                    listener.listener.local_addr()?,
+                    &listener.identity.name,
+                    listener.identity.ca.certificate_der()?.as_ref(),
                 ));
             }
-            *state.proxy_certificates.write() = certificates;
         }
+        for q in &self.quic {
+            certificates.push(bifrost_admin::ProxyCertificate::new(
+                q.auth.protocol(),
+                q.endpoint.local_addr()?,
+                &q.identity.name,
+                q.identity.ca.certificate_der()?.as_ref(),
+            ));
+        }
+        Ok(certificates)
+    }
+    pub async fn serve(mut self, server: &ProxyServer) -> Result<()> {
+        if let Some(managed) = self.managed.take() {
+            return managed.serve(self, server).await;
+        }
+        if let Some(state) = server.admin_state() {
+            *state.proxy_certificates.write() = self.certificates()?;
+        }
+        self.serve_bound(server).await
+    }
+    async fn serve_bound(self, server: &ProxyServer) -> Result<()> {
         let policies = server
             .admin_state()
             .map(|s| s.policies.clone())
@@ -404,23 +416,43 @@ impl ExtraListeners {
                     .boxed(),
             );
         }
-        let routes = Routes {
+        let inspector = |port| {
+            server.admin_state().map(|state| {
+                Arc::new(crate::proxy::encrypted::inspect::Inspector {
+                    port,
+                    state: state.clone(),
+                    tls: server.tls_config.clone(),
+                    push: server.push_manager.clone(),
+                    verbose: server.config.verbose_logging,
+                })
+            })
+        };
+        let routes = |port| Routes {
+            inspection: inspector(port),
             rules: server.rules.clone(),
             dns: server.dns_resolver.clone(),
             policies: policies.clone(),
         };
         for q in self.quic {
-            tasks.push(q.serve(routes.clone()).boxed());
+            let context = routes(q.endpoint.local_addr()?.port());
+            tasks.push(q.serve(context).boxed());
         }
         if let Some(wg) = self.wireguard {
-            tasks.push(async move { Ok(wg.serve(routes).await?) }.boxed());
+            let context = routes(wg.port()?);
+            tasks.push(async move { Ok(wg.serve(context).await?) }.boxed());
         }
         if let Some(ss) = self.shadowsocks {
             let policies = policies.clone();
+            let inspect = inspector(ss.port()?);
             tasks.push(
                 async move {
                     Ok(ss
-                        .with_rules(server.rules.clone(), server.dns_resolver.clone(), policies)
+                        .with_rules(
+                            server.rules.clone(),
+                            server.dns_resolver.clone(),
+                            policies,
+                            inspect,
+                        )
                         .serve()
                         .await?)
                 }
@@ -428,12 +460,14 @@ impl ExtraListeners {
             );
         }
         if let Some((tls, passwords)) = self.trojan {
+            let inspection = inspector(tls.listener.local_addr()?.port());
             tasks.push(
                 tls.run(|listener, acceptor| async move {
                     Ok(trojan::serve(
                         listener,
                         acceptor,
                         passwords,
+                        inspection,
                         policies,
                         server.rules.clone(),
                         server.dns_resolver.clone(),

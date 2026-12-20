@@ -25,12 +25,14 @@ fn invalid() -> io::Error {
 
 #[derive(Clone)]
 pub(crate) struct Routes {
+    pub(crate) inspection: Option<Arc<super::inspect::Inspector>>,
     pub(crate) rules: Arc<dyn RulesResolver>,
     pub(crate) dns: Arc<DnsResolver>,
     pub(crate) policies: Arc<bifrost_admin::policy::Center>,
 }
 #[derive(Clone)]
 struct Session {
+    peer: Option<super::inspect::Peer>,
     protocol: &'static str,
     rules: Arc<dyn RulesResolver>,
     dns: Arc<DnsResolver>,
@@ -38,25 +40,41 @@ struct Session {
 }
 impl Routes {
     fn session(&self, protocol: &'static str, user: &str, client: SocketAddr) -> Session {
+        let rules = routing::scoped(self.rules.clone(), self.policies.clone(), protocol, user);
         Session {
+            peer: super::inspect::peer(&self.inspection, &rules, user, client),
             protocol,
-            rules: routing::scoped(self.rules.clone(), self.policies.clone(), protocol, user),
+            rules,
             dns: self.dns.clone(),
             client,
         }
     }
 }
 impl Session {
+    fn set_source(&mut self, addr: SocketAddr) {
+        self.client = addr;
+        if let Some(peer) = &mut self.peer {
+            peer.client = addr
+        }
+    }
     async fn tcp(
         &self,
-        mut stream: impl AsyncRead + AsyncWrite + Unpin,
+        mut stream: impl AsyncRead + AsyncWrite + Unpin + Send + 'static,
         dest: Address,
         hy2: bool,
     ) -> io::Result<()> {
-        let (mut upstream, prefix) = if hy2 {
+        let result = routing::prepare(
+            &mut stream,
+            self.rules.as_ref(),
+            &self.dns,
+            dest,
+            self.protocol,
+            self.peer.as_ref(),
+            hy2,
+        )
+        .await;
+        if hy2 {
             use tokio::io::AsyncWriteExt;
-            let result =
-                routing::hysteria_connect(&mut stream, self.rules.as_ref(), &self.dns, dest).await;
             timeout(HANDSHAKE, async {
                 stream.write_all(&[u8::from(result.is_err()), 0, 0]).await?;
                 if result.is_err() {
@@ -66,24 +84,10 @@ impl Session {
                 }
             })
             .await??;
-            let (mut upstream, bytes) = result?;
-            if !bytes.is_empty() {
-                timeout(HANDSHAKE, async {
-                    upstream.write_all(&bytes).await?;
-                    upstream.flush().await
-                })
-                .await??;
-            }
-            (upstream, bytes.len() as u64)
-        } else {
-            routing::connect(
-                &mut stream,
-                self.rules.as_ref(),
-                &self.dns,
-                dest,
-                self.protocol,
-            )
-            .await?
+        }
+        let (mut upstream, prefix) = match result?.start().await? {
+            routing::Next::Relay(up, n) => (up, n),
+            routing::Next::Inspect(http) => return http.tcp(stream).await,
         };
         let (up, down) =
             copy_bidirectional_with_sizes(&mut stream, &mut upstream, 16384, 16384).await?;
@@ -150,7 +154,7 @@ async fn relay<K: Copy>(
     mut input: mpsc::Receiver<Vec<u8>>,
     tx: mpsc::Sender<(K, Message)>,
 ) -> io::Result<()> {
-    let mut router = DatagramRouter::new();
+    let mut router = DatagramRouter::new().with_peer(s.peer.clone());
     let mut direct: Option<(Address, UdpSocket)> = None;
     let mut buf = vec![0; 65535];
     loop {
@@ -179,7 +183,14 @@ async fn relay<K: Copy>(
                 continue;
             }
             result = receive => buf[..result?].to_vec(),
-            Some((_, data)) = router.replies.recv() => data,
+            Some((_, data)) = router.replies.recv() => {
+                // Keep the bounded QUIC sender backpressured all the way
+                // through the outer transport queue during large downloads.
+                if tx.send((key, (addr.clone(), data))).await.is_err() {
+                    return Ok(());
+                }
+                continue;
+            }
             _ = tokio::time::sleep(IDLE) => return Ok(()),
         };
         let _ = tx.try_send((key, (addr.clone(), data)));

@@ -210,6 +210,7 @@ pub async fn handle_config(
             Method::GET => get_proxy_settings(state).await,
             _ => method_not_allowed(),
         },
+        "/api/config/vpn" | "/api/config/vpn/" => crate::vpn::handle(req, state).await,
         "/api/config/tls" | "/api/config/tls/" => match method {
             Method::GET => get_tls_config(state).await,
             Method::PUT => update_tls_config(req, state).await,
@@ -2627,6 +2628,31 @@ mod coverage_boost_v2 {
             manager.config().await.traffic.process_attribution,
             bifrost_storage::ProcessAttribution::PolicyOnly
         );
+    }
+
+    #[tokio::test]
+    async fn vpn_ports_http_contract_has_no_credentials_and_limits_updates() {
+        let harness = TestAdminState::builder().build();
+        let (base, _handle) = spawn_config_api_server(harness.state().clone()).await;
+        let url = format!("{base}/api/config/vpn");
+        let client = ureq::AgentBuilder::new().build();
+        let body = client.get(&url).call().unwrap().into_string().unwrap();
+        let public: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(
+            public,
+            serde_json::json!({
+                "mode": null, "ports": bifrost_storage::VpnPorts::default()
+            })
+        );
+        assert_eq!(put_json(&url, serde_json::json!({})).status(), 409);
+        assert_eq!(
+            put_json(&url, serde_json::json!({"data":"x".repeat(4096)})).status(),
+            400
+        );
+        assert!(matches!(
+            client.post(&url).call(),
+            Err(ureq::Error::Status(405, _))
+        ));
     }
 
     #[tokio::test]

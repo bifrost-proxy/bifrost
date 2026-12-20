@@ -697,6 +697,9 @@ pub(crate) async fn spawn_managed_proxy_task(
         .with_rules(rules)
         .with_push_manager(push_manager);
     let listener = server.bind(addr).await?;
+    if let Some(extra) = extra.as_ref() {
+        extra.persist_profile().await?;
+    }
     let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
 
     let task = tokio::spawn(async move {
@@ -1224,7 +1227,11 @@ pub fn run_start(
     cli_proxy_no_proxy: Option<String>,
     yes: bool,
     no_tray: bool,
+    listeners: crate::cli::listeners::ListenerArgs,
 ) -> bifrost_core::Result<()> {
+    let no_system_proxy = no_system_proxy || (listeners.enabled() && !system_proxy);
+    let no_tray = no_tray || listeners.enabled();
+    let skip_cert_check = skip_cert_check || listeners.enabled();
     let bifrost_dir = get_bifrost_dir()?;
     set_data_dir(bifrost_dir.clone());
     let automatic_recovery = automatic_proxy_recovery_launch();
@@ -1358,8 +1365,13 @@ pub fn run_start(
     } else {
         stored_config.access.allow_lan
     };
+    let profile = listeners.profile(&bifrost_dir, stored_config.vpn.clone())?;
     let userpass_auth = if proxy_user.is_empty() {
-        stored_config.access.userpass.clone()
+        stored_config
+            .access
+            .userpass
+            .clone()
+            .or_else(|| profile.as_ref().map(|p| p.proxy_auth()))
     } else {
         Some(UserPassAuthConfig {
             enabled: true,
@@ -1592,6 +1604,7 @@ pub fn run_start(
                 log_dir.clone(),
                 log_retention_days,
                 log_level,
+                profile,
             );
             if daemon_result.is_ok() {
                 if let Some(guard) = restart_handoff_guard.as_mut() {
@@ -1633,6 +1646,7 @@ pub fn run_start(
             log_level,
             skip_cert_check,
             yes,
+            profile,
         );
         if foreground_result.is_ok() {
             if let Some(guard) = restart_handoff_guard.as_mut() {
@@ -1665,7 +1679,9 @@ pub fn run_foreground(
     log_level: &str,
     skip_cert_check: bool,
     yes: bool,
+    profile: Option<bifrost_proxy::VpnProfile>,
 ) -> bifrost_core::Result<()> {
+    let listener_mode = profile.as_ref().map(|p| p.mode);
     let automatic_recovery = automatic_proxy_recovery_launch();
     std::env::remove_var("BIFROST_SYSTEM_PROXY_INTENT_REVISION_INTERNAL");
     let pid = std::process::id();
@@ -2224,7 +2240,7 @@ pub fn run_foreground(
             ensure_automatic_recovery_not_stopped(&bifrost_dir, automatic_recovery)?;
             verify_restart_admission(&bifrost_dir, false)?;
             let mut listener_task = spawn_managed_proxy_task(
-                bifrost_proxy::ExtraListeners::bind(&bifrost_dir).await?,
+                bifrost_proxy::ExtraListeners::bind_profile(&bifrost_dir,profile,&admin_state_arc).await?,
                 config.clone(),
                 resolver.clone(),
                 tls_config.clone(),
@@ -2242,7 +2258,7 @@ pub fn run_foreground(
             )
             .with_system_proxy(enable_system_proxy, system_proxy_bypass.clone())
             .with_system_proxy_config_revision(system_proxy_config_revision)
-            .with_health_port(health_port);
+            .with_health_port(health_port).with_listener_mode(listener_mode);
             ensure_automatic_recovery_not_stopped(&bifrost_dir, automatic_recovery)?;
             crate::process::write_runtime_info_guarded(&runtime_info, || {
                 verify_restart_admission(&bifrost_dir, false)?;
@@ -2393,7 +2409,7 @@ pub fn run_foreground(
 
                         let mut next_config = base_config.clone();
                         next_config.port = actual_port;
-                        if bifrost_proxy::ExtraListeners::configured() {
+                        if bifrost_proxy::ExtraListeners::configured() || listener_mode.is_some() {
                             let _ = response_tx.send(Err("Restart to change the main port while extra listeners are enabled".to_string()));
                             continue;
                         }
@@ -2476,7 +2492,7 @@ pub fn run_foreground(
                         )
                         .with_system_proxy(enable_system_proxy, system_proxy_bypass.clone())
             .with_system_proxy_config_revision(system_proxy_config_revision)
-                        .with_health_port(health_port);
+                        .with_health_port(health_port).with_listener_mode(listener_mode);
                         if let Err(error) = write_runtime_info(&runtime_info) {
                             tracing::warn!("Failed to update runtime info after port rebind: {}", error);
                         }
@@ -2875,7 +2891,9 @@ pub fn run_daemon(
     log_dir: PathBuf,
     log_retention_days: u32,
     log_level: &str,
+    profile: Option<bifrost_proxy::VpnProfile>,
 ) -> bifrost_core::Result<()> {
+    let listener_mode = profile.as_ref().map(|p| p.mode);
     if cfg!(target_os = "macos") {
         return run_daemon_via_exec(&config, &config_manager, &log_dir, log_retention_days);
     }
@@ -3107,7 +3125,7 @@ pub fn run_daemon(
                 )
                 .with_system_proxy(enable_system_proxy, system_proxy_bypass.clone())
             .with_system_proxy_config_revision(system_proxy_config_revision)
-                .with_health_port(health_port);
+                .with_health_port(health_port).with_listener_mode(listener_mode);
                 write_runtime_info(&runtime_info).expect("Failed to write runtime info");
                 #[cfg(target_os = "macos")]
                 spawn_system_proxy_launchd_install_task(bifrost_dir.clone(), enable_system_proxy);
@@ -3482,7 +3500,7 @@ pub fn run_daemon(
                     let listener_access_control = server.access_control().clone();
                     ensure_automatic_recovery_not_stopped(&bifrost_dir, automatic_recovery)?;
             let mut listener_task = spawn_managed_proxy_task(
-                bifrost_proxy::ExtraListeners::bind(&bifrost_dir).await?,
+                bifrost_proxy::ExtraListeners::bind_profile(&bifrost_dir,profile,&admin_state_arc).await?,
                         listener_config,
                         resolver.clone(),
                         tls_config.clone(),

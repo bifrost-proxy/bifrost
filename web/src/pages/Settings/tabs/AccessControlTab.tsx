@@ -29,6 +29,7 @@ import {
   SafetyOutlined,
   StopOutlined,
 } from "@ant-design/icons";
+import VpnPorts from "./VpnPorts";
 import { getProxyCertificates, type ProxyCertificate } from "../../../api/cert";
 import { useWhitelistStore } from "../../../stores/useWhitelistStore";
 import type { AccessMode, UserPassStatus } from "../../../types";
@@ -283,6 +284,7 @@ export default function AccessControlTab() {
     clearError,
   } = useWhitelistStore();
 
+  const [certVersion, setCertVersion] = useState(0);
   const [newIpOrCidr, setNewIpOrCidr] = useState("");
   const [newTempIp, setNewTempIp] = useState("");
 
@@ -653,7 +655,8 @@ export default function AccessControlTab() {
                   <Text type="secondary" style={{ fontSize: 12 }}>
                     {t("settings.access.userPassHint")}
                   </Text>
-                  <ProxyCertificates />
+                  <VpnPorts onApplied={() => setCertVersion((v) => v + 1)} />
+                  <ProxyCertificates key={certVersion} />
                   <Space direction="vertical" style={{ width: "100%" }} size="middle">
                     {userPassAccounts.map((account) => (
                       <Card key={account.key} size="small">

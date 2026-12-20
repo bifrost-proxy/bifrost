@@ -317,6 +317,9 @@ async fn quic_tcp_udp_and_authentication() {
         .unwrap();
         let endpoints: Vec<_> = listeners.quic.iter().map(endpoint).collect();
         let state = Arc::new(bifrost_admin::AdminState::new(0));
+        // This test checks byte-for-byte relay, including a complete HTTP
+        // request. Match CLI defaults instead of AdminState's test default.
+        state.runtime_config.write().await.enable_tls_interception = false;
         let origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let server = ProxyServer::new(ProxyConfig::default())
             .with_rules(Arc::new(StatusRoutes(origin.local_addr().unwrap())))

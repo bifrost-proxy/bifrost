@@ -46,14 +46,14 @@ impl<R: Unpin, W: AsyncWrite + Unpin> AsyncWrite for CombinedAsyncRw<R, W> {
     }
 }
 
-pub(super) struct BufferedIo<T> {
+pub(crate) struct BufferedIo<T> {
     inner: T,
     buffer: BytesMut,
     pos: usize,
 }
 
 impl<T> BufferedIo<T> {
-    pub(super) fn new(inner: T, buffer: BytesMut) -> Self {
+    pub(crate) fn new(inner: T, buffer: BytesMut) -> Self {
         Self {
             inner,
             buffer,

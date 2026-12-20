@@ -98,9 +98,7 @@ impl DynamicCertGenerator {
         domain: &str,
     ) -> Result<CertifiedKey> {
         // A fresh generator gives each rotation a new leaf signing key.
-        let mut params = CertificateParams::default();
-        // Strict clients use the issuing CA's key identifier to build the chain.
-        params.use_authority_key_identifier_extension = true;
+        let params = CertificateParams::default();
         Self::new(ca).issue(domain, Duration::minutes(5), Duration::hours(48), params)
     }
 
@@ -111,6 +109,9 @@ impl DynamicCertGenerator {
         lifetime: Duration,
         mut params: CertificateParams,
     ) -> Result<CertifiedKey> {
+        // Strict clients require the issuing CA key identifier for both
+        // listener identities and dynamically issued interception certificates.
+        params.use_authority_key_identifier_extension = true;
         params.distinguished_name.push(DnType::CommonName, domain);
         params
             .distinguished_name
@@ -264,6 +265,9 @@ mod tests {
             .generate_for_domain("example.com")
             .expect("Failed to generate certificate");
         assert_eq!(cert_key.cert.len(), 2);
+        let (_, leaf) = parse_x509_certificate(&cert_key.cert[0]).unwrap();
+        assert!(leaf.extensions().iter().any(|ext|matches!(ext.parsed_extension(),
+            x509_parser::extensions::ParsedExtension::AuthorityKeyIdentifier(key) if key.key_identifier.is_some())));
     }
 
     #[test]

@@ -1,0 +1,7 @@
+# Confirm that every VPN transport applies the same block, request and response rules.
+enable://sniff
+relay.test host://127.0.0.1
+relay.test/blocked statusCode://451
+vpn.test/bulk http://127.0.0.1:__HTTP_PORT__/bulk
+vpn.test/blocked statusCode://451
+vpn.test/echo http://127.0.0.1:__HTTP_PORT__ reqHeaders://(X-Test-In:yes) resHeaders://(X-Test-Out:yes) reqReplace://inspection=server resReplace://server=client

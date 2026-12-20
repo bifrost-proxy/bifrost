@@ -15,6 +15,28 @@
 | TUIC v5 | 8446/UDP | UUID 与密码 | TUIC 独立 CA |
 | WireGuard | 51820/UDP | 客户端私钥与服务端公钥 | 无 |
 
+## 一次启动和修改端口
+
+下列命令任选一条。示例只监听本机。远程部署时将 `--vpn-bind` 改为服务器可用的接口地址，并用防火墙限制允许访问的来源。省略时首次默认绑定 `0.0.0.0`。主代理和管理端口在这两种模式下默认监听回环地址。
+
+```bash
+bifrost start --vpn --vpn-bind 127.0.0.1 --vpn-name localhost
+bifrost start --vpn --vpn-bind 127.0.0.1 --https 9443 --ss-port 9388 --trojan-port 9444 --hysteria2-port 9445 --tuic-port 9446 --wireguard-port 51821
+bifrost start --https --vpn-bind 127.0.0.1
+bifrost start --https 9443 --vpn-bind 127.0.0.1
+```
+
+- `--vpn` 启动表中的六种额外入口。首次使用表中端口。`--https` 单独启动 HTTPS 代理，首次默认 8443。证书名称首次默认 `bifrost.local`，客户端填写相同的名称。
+- 在 **设置 → 访问控制 → 代理监听端口** 修改并应用。端口保存在数据目录的 `config.toml` 的 `[vpn]` 表中。命令行指定值优先，省略端口会复用保存值。端口冲突时原监听和配置继续有效。成功后更新对应客户端，已连接的会话可能断开。
+- 首次生成的 `vpn/credentials.json` 仅供服务器管理员读取。HTTPS 使用已有代理账号，未配置时使用 `vpn` 和 `https_password`。Shadowsocks 默认 `aes-256-gcm`，使用 `ss_password`。Trojan、Hysteria 2 与 TUIC 分别使用 `trojan_password`、`hysteria2_password` 与 `tuic_users`。WireGuard 单设备示例使用 `client_private_key` 和 `wireguard_public_key`，地址 `10.31.0.2/32`。为每台设备单独保管凭据，切勿传输整份文件或服务端私钥。显式设置的协议凭据优先。不要同时设置托管端口对应的 `BIFROST_*_LISTEN`。
+- 不带上述启动参数时，仍按下面的环境变量模式工作。保存端口本身不会在普通启动时开放端口。
+
+### 在手机上调试自己的应用
+
+让客户端将待调试流量转发到五种隧道入口之一，在 Bifrost 的 TLS 设置打开解码，或只包含需要调试的域名。测试设备还需信任当前实例通过 `bifrost ca export` 导出的抓包 CA。入口证书只用于验证代理服务。结束后撤销测试设备对抓包 CA 的信任。
+
+HTTP、HTTPS 和原生 HTTP/3 请求复用现有流量记录、拦截和请求／响应改写规则。HTTP/3 在代理入口直接处理 QUIC，出站协议由转发规则决定。规则示例见[路由规则](./routing.md)。普通 UDP、应用层加密的内容、无法识别的主机名以及显式直通流量保留原有转发行为。证书固定的 App 可能拒绝连接，请将相关域名加入直通列表。关闭解码或切换策略后，必要时重新建立连接。手机端直连的流量不会进入服务器。
+
 ## 1. 启动本机服务端
 
 只使用 HTTP 和 SOCKS5 时运行最后一行即可。需要其他协议时，在启动前设置对应变量。单用户示例从终端读取两个不同的密码，输入时不会回显。请勿开启 shell 命令跟踪。需要多用户时，先按第 3 步替换单用户配置。不要把真实凭据写入规则、命令历史、日志或仓库。
@@ -128,7 +150,9 @@ export BIFROST_WIREGUARD_PEER_IPS=10.31.0.2
 - **TUIC v5** 使用 `tuic` 出站，填写 `uuid` 和 `password`。`udp_relay_mode` 可选 `native` 或 `quic`。策略绑定使用小写、带连字符的 UUID。
 - **WireGuard** 在两端分别执行 `sing-box generate wg-keypair`，只交换公钥。客户端在 `endpoints` 中配置 `wireguard`，填写本端私钥、`address: ["10.31.0.2/32"]` 和 `mtu: 1280`。在 `peers` 中填写服务端地址、端口、公钥和所需的 `allowed_ips`。服务端仅接受一个对端，`BIFROST_WIREGUARD_PEER_IPS` 为逗号分隔的隧道源 IP，不能填 CIDR。可选 `BIFROST_WIREGUARD_PRESHARED_KEY` 须两端一致。`BIFROST_WIREGUARD_USER` 默认为 `peer`。用户态网络栈仅转发 TCP 和 UDP，不能用 ping 判定连通性。
 
-**Hysteria 2 的域名分流。** 需要按域名选出口时，请让客户端在连接请求中传递目标域名。例如，curl 通过本地 SOCKS5 入口连接时可以使用 `socks5h`。Bifrost 在选定的上游连接成功后才发送一次成功的 `TCPResponse`。上游失败或超时、设备拒绝、所选出口不可用或缺少必需的订阅时，连接失败，不会改用直连。
+开启解码时，Hysteria 2 客户端需要在等待连接确认前发送 HTTP 请求或 TLS 握手的首批数据。先等确认再发送数据的客户端会走普通透传。命中解码规则时，Bifrost 由本机 HTTP 处理器接收连接，可以直接返回拦截响应。
+
+**Hysteria 2 的域名分流。** 需要按域名选出口时，请让客户端在连接请求中传递目标域名。例如，curl 通过本地 SOCKS5 入口连接时可以使用 `socks5h`。透传时，Bifrost 在选定的上游连接成功后才发送一次成功的 `TCPResponse`。上游失败或超时、设备拒绝、所选出口不可用或缺少必需的订阅时，连接失败，不会改用直连。
 
 如果请求只提供 IP，显式 IP 选路优先。开启名称探测时（默认在 80、443 端口），提前到达的 HTTP Host 或 TLS SNI 可以帮助选路。若客户端等待成功状态后才发送数据，且未提前提供可用名称，Bifrost 仍按原来的 IP 规则和设备策略连接，即使配置了其他域名规则。成功后才收到的域名不能切换已建连接的出口。仅配置域名规则无法保证这类 IP 请求经过指定出口。需要强制指定出口时，请同时约束 IP 选路或绑定设备出口。
 

@@ -43,7 +43,8 @@ mod io;
 pub use self::bidirectional::{tunnel_bidirectional_with_cancel, TunnelStats};
 pub use self::cert::SingleCertResolver;
 pub(crate) use self::host_rule::parse_host_rule;
-use self::io::{BufferedIo, CombinedAsyncRw};
+pub(crate) use self::io::BufferedIo;
+use self::io::CombinedAsyncRw;
 
 use super::body_metadata::{
     buffered_res_body_mode, content_encoding_is_identity, is_no_body_response,
@@ -744,7 +745,7 @@ async fn try_send_http3_upstream(
         })
 }
 
-fn build_tls_intercept_server_builder(
+pub(crate) fn build_tls_intercept_server_builder(
     http2_max_header_list_size: usize,
 ) -> AutoServerBuilder<TokioExecutor> {
     let http2_max_header_list_size = u32::try_from(http2_max_header_list_size).unwrap_or(u32::MAX);
@@ -2047,8 +2048,8 @@ fn breakpoint_upstream_target(uri: &hyper::Uri) -> Option<(bool, String, u16, St
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn handle_intercepted_request_with_protocol(
-    mut req: Request<Incoming>,
+pub(crate) async fn handle_intercepted_request_with_protocol(
+    req: Request<Incoming>,
     original_host: &str,
     original_port: u16,
     req_id: &str,
@@ -2117,6 +2118,50 @@ async fn handle_intercepted_request_with_protocol(
         .await;
     }
 
+    handle_decoded_request(
+        req.map(crate::server::box_proxy_body),
+        original_host,
+        original_port,
+        req_id,
+        admin_state,
+        rules,
+        verbose_logging,
+        max_body_buffer_size,
+        max_body_probe_size,
+        unsafe_ssl,
+        client_ip,
+        client_app,
+        client_pid,
+        client_path,
+        account_name,
+        listener_port,
+        push_manager,
+        inject_bifrost_badge,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn handle_decoded_request(
+    mut req: Request<BoxBody>,
+    original_host: &str,
+    original_port: u16,
+    req_id: &str,
+    admin_state: Option<Arc<AdminState>>,
+    rules: Arc<dyn RulesResolver>,
+    verbose_logging: bool,
+    max_body_buffer_size: usize,
+    max_body_probe_size: usize,
+    unsafe_ssl: bool,
+    client_ip: String,
+    client_app: Option<String>,
+    client_pid: Option<u32>,
+    client_path: Option<String>,
+    account_name: Option<String>,
+    listener_port: u16,
+    push_manager: Option<SharedPushManager>,
+    inject_bifrost_badge: bool,
+) -> std::result::Result<Response<BoxBody>, hyper::Error> {
     let devtools_client_req_id_from_uri = take_devtools_client_req_id_from_uri(req.uri_mut());
     let devtools_client_req_id =
         take_devtools_client_req_id(req.headers_mut()).or(devtools_client_req_id_from_uri);
@@ -2508,7 +2553,11 @@ async fn handle_intercepted_request_with_protocol(
         .get(hyper::header::CONTENT_LENGTH)
         .and_then(|v| v.to_str().ok())
         .and_then(|s| s.parse::<usize>().ok());
-    let has_transfer_encoding = parts.headers.contains_key(hyper::header::TRANSFER_ENCODING);
+    // A QUIC request body can be framed by the stream FIN without either HTTP/1 header.
+    let has_transfer_encoding = parts.headers.contains_key(hyper::header::TRANSFER_ENCODING)
+        || (parts.version == hyper::Version::HTTP_3
+            && req_content_length.is_none()
+            && !hyper::body::Body::is_end_stream(&body));
 
     let needs_req_processing = needs_request_body_processing(&resolved_rules);
     let has_req_body_override = resolved_rules.req_body.is_some();
@@ -6244,8 +6293,8 @@ enum InterceptedRuleShareAction {
     Invalid(String),
 }
 
-async fn handle_intercepted_rule_share_query(
-    _req: &mut Request<Incoming>,
+async fn handle_intercepted_rule_share_query<B>(
+    _req: &mut Request<B>,
     request_url: &str,
     req_id: &str,
     admin_state: Option<&Arc<AdminState>>,
@@ -6384,11 +6433,11 @@ fn is_domain_matched(host: &str, patterns: &[String]) -> bool {
     false
 }
 
-fn is_domain_excluded(host: &str, exclude_list: &[String]) -> bool {
+pub(crate) fn is_domain_excluded(host: &str, exclude_list: &[String]) -> bool {
     is_domain_matched(host, exclude_list)
 }
 
-fn is_domain_included(host: &str, include_list: &[String]) -> bool {
+pub(crate) fn is_domain_included(host: &str, include_list: &[String]) -> bool {
     is_domain_matched(host, include_list)
 }
 
@@ -6452,11 +6501,11 @@ fn is_ip_matched(client_ip: &str, patterns: &[String]) -> bool {
     false
 }
 
-fn is_ip_excluded(client_ip: &str, exclude_list: &[String]) -> bool {
+pub(crate) fn is_ip_excluded(client_ip: &str, exclude_list: &[String]) -> bool {
     is_ip_matched(client_ip, exclude_list)
 }
 
-fn is_ip_included(client_ip: &str, include_list: &[String]) -> bool {
+pub(crate) fn is_ip_included(client_ip: &str, include_list: &[String]) -> bool {
     is_ip_matched(client_ip, include_list)
 }
 
@@ -6584,7 +6633,7 @@ fn record_mock_traffic(
     has_rules: bool,
     resolved_rules: &ResolvedRules,
     response: &Response<BoxBody>,
-    request: &Request<Incoming>,
+    request: &Request<BoxBody>,
     client_ip: &str,
     client_app: Option<&str>,
     client_pid: Option<u32>,

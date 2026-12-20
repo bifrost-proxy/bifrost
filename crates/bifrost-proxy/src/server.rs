@@ -9,7 +9,7 @@ use admin_routing::{
     is_proxy_request_to_other_for_admin_routing,
 };
 pub(crate) use https_listener::SecureProxy;
-pub use https_listener::{ExtraListeners, HttpsListener};
+pub use https_listener::{ExtraListeners, HttpsListener, VpnProfile};
 pub use rules_resolver::{NetworkFeatures, NoOpRulesResolver, RulesResolver};
 
 use std::collections::HashMap;
@@ -197,6 +197,18 @@ pub struct TlsInterceptConfig {
 }
 
 impl TlsInterceptConfig {
+    pub(crate) fn from_runtime(runtime_config: &bifrost_admin::RuntimeConfig) -> Self {
+        TlsInterceptConfig {
+            enable_tls_interception: runtime_config.enable_tls_interception,
+            intercept_exclude: runtime_config.intercept_exclude.clone(),
+            intercept_include: runtime_config.intercept_include.clone(),
+            app_intercept_exclude: runtime_config.app_intercept_exclude.clone(),
+            app_intercept_include: runtime_config.app_intercept_include.clone(),
+            ip_intercept_exclude: runtime_config.ip_intercept_exclude.clone(),
+            ip_intercept_include: runtime_config.ip_intercept_include.clone(),
+            unsafe_ssl: runtime_config.unsafe_ssl,
+        }
+    }
     pub fn from_proxy_config(config: &ProxyConfig) -> Self {
         Self {
             enable_tls_interception: config.enable_tls_interception,
@@ -1355,16 +1367,7 @@ async fn handle_request(
     let connect_tls_intercept_config = if method == Method::CONNECT {
         Some(if let Some(ref state) = admin_state {
             let runtime_config = state.runtime_config.read().await;
-            TlsInterceptConfig {
-                enable_tls_interception: runtime_config.enable_tls_interception,
-                intercept_exclude: runtime_config.intercept_exclude.clone(),
-                intercept_include: runtime_config.intercept_include.clone(),
-                app_intercept_exclude: runtime_config.app_intercept_exclude.clone(),
-                app_intercept_include: runtime_config.app_intercept_include.clone(),
-                ip_intercept_exclude: runtime_config.ip_intercept_exclude.clone(),
-                ip_intercept_include: runtime_config.ip_intercept_include.clone(),
-                unsafe_ssl: runtime_config.unsafe_ssl,
-            }
+            TlsInterceptConfig::from_runtime(&runtime_config)
         } else {
             TlsInterceptConfig::from_proxy_config(&proxy_config)
         })

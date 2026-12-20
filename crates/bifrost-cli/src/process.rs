@@ -68,6 +68,8 @@ pub struct RuntimeInfo {
     pub system_proxy_bypass: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub health_port: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub listener_mode: Option<bifrost_storage::ListenerMode>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -111,6 +113,7 @@ impl RuntimeInfo {
             system_proxy_config_revision: None,
             system_proxy_bypass: None,
             health_port: None,
+            listener_mode: None,
         }
     }
 
@@ -129,6 +132,10 @@ impl RuntimeInfo {
         self
     }
 
+    pub fn with_listener_mode(mut self, mode: Option<bifrost_storage::ListenerMode>) -> Self {
+        self.listener_mode = mode;
+        self
+    }
     pub fn with_health_port(mut self, health_port: u16) -> Self {
         self.health_port = Some(health_port);
         self
@@ -281,6 +288,7 @@ fn runtime_info_from_admin_overview(
         system_proxy_config_revision: None,
         system_proxy_bypass: None,
         health_port: None,
+        listener_mode: None,
     })
 }
 
@@ -296,6 +304,7 @@ fn preserve_recorded_runtime_metadata(
 
     discovered.socks5_port = recorded.socks5_port;
     discovered.host = recorded.host.clone().or(discovered.host);
+    discovered.listener_mode = recorded.listener_mode;
     discovered.start_mode = recorded.start_mode;
     discovered.restartable_runtime = recorded.restartable_runtime;
     discovered.binary_path = recorded.binary_path.clone();
@@ -1013,6 +1022,7 @@ mod tests {
             system_proxy_config_revision: Some(42),
             system_proxy_bypass: Some("localhost".to_string()),
             health_port: Some(18890),
+            listener_mode: None,
         };
         let discovered = RuntimeInfo {
             pid: 42,
@@ -1027,6 +1037,7 @@ mod tests {
             system_proxy_config_revision: None,
             system_proxy_bypass: None,
             health_port: None,
+            listener_mode: None,
         };
 
         let recovered = preserve_recorded_runtime_metadata(discovered, Some(&recorded));

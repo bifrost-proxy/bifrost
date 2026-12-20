@@ -259,6 +259,9 @@ FIXTURE_ONLY_RULES=(
     "tls/passthrough_localhost.txt"
     # Used by tests/test_udp_tunnels.py with ephemeral TCP and UDP echo ports.
     "udp_tunnels/loopback.txt"
+    # Each driver substitutes its loopback origin and starts real tunnel clients.
+    "udp_tunnels/inspection.txt" # tests/test_vpn_inspection.py
+    "udp_tunnels/benchmark.txt" # tests/benchmark_vpn_inspection.py
     # The official Hysteria client needs private loopback endpoints and live ports.
     "udp_tunnels/hysteria_status.txt"
     "values/status_code_value.txt"

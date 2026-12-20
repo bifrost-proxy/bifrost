@@ -285,6 +285,8 @@ pub enum Commands {
     },
     #[command(about = "Start the proxy server (default when no subcommand provided)")]
     Start {
+        #[command(flatten)]
+        listeners: listeners::ListenerArgs,
         #[arg(short, long, help = "HTTP proxy port (overrides global -p)")]
         port: Option<u16>,
         #[arg(short = 'H', long, value_hint = ValueHint::Hostname, help = "Listen address (overrides global -H)")]
@@ -2973,3 +2975,5 @@ pub enum PolicyCommands {
         revision: u64,
     },
 }
+
+pub mod listeners;

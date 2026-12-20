@@ -307,6 +307,7 @@ fn run_cli_main_with_parser(parse_cli: impl FnOnce() -> Cli) {
             bifrost_admin::run_app_icon_worker(&path, &output).map_err(BifrostError::Config)
         }
         Some(Commands::Start {
+            ref listeners,
             port,
             host,
             socks5_port,
@@ -340,7 +341,13 @@ fn run_cli_main_with_parser(parse_cli: impl FnOnce() -> Cli) {
             no_tray,
         }) => {
             let effective_port = port.unwrap_or(cli.port);
-            let effective_host = host.clone().unwrap_or_else(|| cli.host.clone());
+            let effective_host = host.clone().unwrap_or_else(|| {
+                if listeners.enabled() && cli.host == "0.0.0.0" {
+                    "127.0.0.1".into()
+                } else {
+                    cli.host.clone()
+                }
+            });
             let effective_socks5_port = socks5_port.or(cli.socks5_port);
             #[cfg(not(target_os = "linux"))]
             let no_tray_flag = no_tray;
@@ -383,6 +390,7 @@ fn run_cli_main_with_parser(parse_cli: impl FnOnce() -> Cli) {
                 cli_proxy_no_proxy.clone(),
                 yes,
                 no_tray_flag,
+                listeners.clone(),
             )
         }
         Some(Commands::Stop) => run_stop_on_port(cli.port),
@@ -869,6 +877,7 @@ fn run_cli_main_with_parser(parse_cli: impl FnOnce() -> Cli) {
             None,
             false,
             false,
+            Default::default(),
         ),
     };
 

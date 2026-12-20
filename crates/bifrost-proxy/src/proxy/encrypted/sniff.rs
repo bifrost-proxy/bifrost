@@ -1,5 +1,4 @@
-//! Passive routing hints for IP-only encrypted destinations. Never replace the
-//! destination with an untrusted hostname or terminate the client's TLS.
+//! Bounded routing hints. Only the authenticated inspection path can opt into HTTP decoding.
 use bytes::Buf;
 use rustls::server::Acceptor;
 use std::{io, time::Duration};
@@ -7,18 +6,24 @@ use tokio::io::{AsyncRead, AsyncReadExt};
 
 const LIMIT: usize = 16 * 1024;
 
-fn tls_name(mut data: &[u8]) -> Result<Option<String>, ()> {
+#[cfg(test)]
+fn tls_name(data: &[u8]) -> Result<Option<String>, ()> {
+    hello(data, false).map(|info| info.map(|(name, _)| name))
+}
+fn hello(mut data: &[u8], quic: bool) -> Result<Option<(String, bool)>, ()> {
     let mut acceptor = Acceptor::default();
     while !data.is_empty() {
         if acceptor.read_tls(&mut data).map_err(|_| ())? == 0 {
             break;
         }
         if let Some(hello) = acceptor.accept().map_err(|_| ())? {
-            return hello
-                .client_hello()
-                .server_name()
-                .map(|name| Some(name.to_owned()))
-                .ok_or(());
+            let client = hello.client_hello();
+            let http = match client.alpn() {
+                Some(mut list) if quic => list.any(|p| p == b"h3"),
+                Some(mut list) => list.any(|p| matches!(p, b"h2" | b"http/1.1")),
+                None => !quic,
+            };
+            return Ok(Some((client.server_name().ok_or(())?.to_owned(), http)));
         }
     }
     Ok(None)
@@ -47,11 +52,21 @@ fn http_name(data: &[u8]) -> Result<Option<String>, ()> {
 }
 
 // Keep the prefix outside the timeout so partial reads are always replayed.
-pub(super) async fn tcp_name(
+#[cfg(test)]
+async fn tcp_name(
     reader: &mut (impl AsyncRead + Unpin),
     prefix: &mut Vec<u8>,
     standard_port: bool,
 ) -> io::Result<Option<String>> {
+    Ok(tcp_hint(reader, prefix, standard_port)
+        .await?
+        .map(|(name, _)| name))
+}
+pub(super) async fn tcp_hint(
+    reader: &mut (impl AsyncRead + Unpin),
+    prefix: &mut Vec<u8>,
+    standard_port: bool,
+) -> io::Result<Option<(String, bool)>> {
     tokio::time::timeout(Duration::from_millis(500), async {
         let mut buf = [0; 2048];
         while prefix.len() < LIMIT {
@@ -71,9 +86,9 @@ pub(super) async fn tcp_name(
             }
             prefix.extend_from_slice(&buf[..n]);
             let result = if prefix[0] == 22 {
-                tls_name(prefix)
+                hello(prefix, false)
             } else {
-                http_name(prefix)
+                http_name(prefix).map(|name| name.map(|n| (n, true)))
             };
             match result {
                 Ok(None) => continue,
@@ -183,7 +198,7 @@ impl Fragments {
         Some(())
     }
 
-    fn name(&self) -> Result<Option<String>, ()> {
+    fn name(&self) -> Result<Option<(String, bool)>, ()> {
         if self.crypto.len() < 4 || !self.present[..4].iter().all(|v| *v) {
             return Ok(None);
         }
@@ -199,22 +214,28 @@ impl Fragments {
         let mut record = vec![22, 3, 3];
         record.extend_from_slice(&(len as u16).to_be_bytes());
         record.extend_from_slice(&self.crypto[..len]);
-        tls_name(&record)
+        hello(&record, true)
     }
 }
 
-#[derive(Default)]
-pub(super) struct QuicHints {
-    names: std::collections::HashMap<std::net::SocketAddr, String>,
-    pending: std::collections::HashMap<std::net::SocketAddr, Fragments>,
+type QuicRoute<'a> = (Option<&'a str>, Vec<Vec<u8>>, bool);
+
+pub(super) struct QuicHints<K = std::net::SocketAddr> {
+    names: std::collections::HashMap<K, String>,
+    pending: std::collections::HashMap<K, Fragments>,
+}
+impl<K> Default for QuicHints<K> {
+    fn default() -> Self {
+        Self {
+            names: Default::default(),
+            pending: Default::default(),
+        }
+    }
 }
 
-impl QuicHints {
-    pub(super) fn inspect(
-        &mut self,
-        peer: std::net::SocketAddr,
-        packet: &[u8],
-    ) -> Option<(Option<&str>, Vec<Vec<u8>>)> {
+impl<K: Clone + Eq + std::hash::Hash> QuicHints<K> {
+    pub(super) fn inspect(&mut self, peer: K, packet: &[u8]) -> Option<QuicRoute<'_>> {
+        let mut h3_initial = false;
         let mut release = Vec::new();
         if !self.pending.is_empty() {
             self.pending.retain(|_, state| {
@@ -227,7 +248,7 @@ impl QuicHints {
             if self.pending.len() >= 8 && !self.pending.contains_key(&peer) {
                 return None;
             }
-            let state = self.pending.entry(peer).or_default();
+            let state = self.pending.entry(peer.clone()).or_default();
             if state.dcid != dcid {
                 *state = Fragments {
                     dcid: dcid.to_vec(),
@@ -247,13 +268,14 @@ impl QuicHints {
                     }
                     return None;
                 }
-                Ok(Some(name)) => {
+                Ok(Some((name, h3))) => {
+                    h3_initial = h3;
                     if self.names.len() >= super::routing::MAX_UDP_PEERS
                         && !self.names.contains_key(&peer)
                     {
                         return None;
                     }
-                    self.names.insert(peer, name);
+                    self.names.insert(peer.clone(), name);
                 }
                 Err(()) => {
                     self.names.remove(&peer);
@@ -263,7 +285,11 @@ impl QuicHints {
         } else if self.pending.contains_key(&peer) {
             return None;
         }
-        Some((self.names.get(&peer).map(String::as_str), release))
+        Some((
+            self.names.get(&peer).map(String::as_str),
+            release,
+            h3_initial,
+        ))
     }
 }
 
@@ -361,7 +387,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn pending_packets_expire_and_oversized_frames_are_bounded() {
         let mut hints = QuicHints::default();
-        let peer = "127.0.0.1:443".parse().unwrap();
+        let peer: std::net::SocketAddr = "127.0.0.1:443".parse().unwrap();
         hints.pending.insert(
             peer,
             Fragments {
@@ -371,7 +397,7 @@ mod tests {
         );
         assert!(hints.inspect(peer, b"late").is_none());
         tokio::time::advance(Duration::from_secs(4)).await;
-        assert_eq!(hints.inspect(peer, b"new"), Some((None, vec![])));
+        assert_eq!(hints.inspect(peer, b"new"), Some((None, vec![], false)));
         let mut state = Fragments::default();
         assert!(state.append(&[6, 0x80, 0, 0x40, 0, 1, 0]).is_none());
         state.append(&[6, 2, 2, 0, 1, 6, 0, 2, 2, 0]).unwrap();
@@ -417,7 +443,7 @@ mod tests {
                 )
                 .await
                 .unwrap();
-            if let Some((name, held)) = hints.inspect(peer, &packet[..size]) {
+            if let Some((name, held, _)) = hints.inspect(peer, &packet[..size]) {
                 assert_eq!(next, Some((target.clone(), originals.clone())));
                 assert_eq!(name, Some("chat.example"));
                 assert_eq!(held, originals);

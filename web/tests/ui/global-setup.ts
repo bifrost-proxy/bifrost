@@ -4,7 +4,7 @@ import path from "node:path";
 import { constants, createWriteStream } from "node:fs";
 import fs from "node:fs/promises";
 import { promisify } from "node:util";
-import { allocateUiTestEnv } from "./helpers/test-env";
+import { allocateUiTestEnv, findFreePort } from "./helpers/test-env";
 
 const env = await allocateUiTestEnv();
 const backendPort = env.backendPort;
@@ -170,6 +170,24 @@ export default async () => {
       await ensureBackendBinaryBuilt(repoRoot, targetDir);
     }
 
+    const listenerArgs: string[] = [];
+    if (process.env.BIFROST_UI_TEST_VPN === "1") {
+      listenerArgs.push("--vpn", "--vpn-bind", "127.0.0.1");
+      const used = new Set([backendPort, env.webPort]);
+      for (const option of [
+        "--https",
+        "--ss-port",
+        "--trojan-port",
+        "--hysteria2-port",
+        "--tuic-port",
+        "--wireguard-port",
+      ]) {
+        let port = await findFreePort();
+        while (used.has(port)) port = await findFreePort();
+        used.add(port);
+        listenerArgs.push(option, String(port));
+      }
+    }
     const child = spawn(
       binPath,
       [
@@ -183,6 +201,7 @@ export default async () => {
         "--skip-cert-check",
         "--access-mode",
         "allow_all",
+        ...listenerArgs,
       ],
       {
         cwd: repoRoot,
