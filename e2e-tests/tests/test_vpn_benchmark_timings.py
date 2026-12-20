@@ -2,6 +2,7 @@
 """Loopback-only tests for the VPN benchmark's timing and failure accounting."""
 import contextlib
 import http.server
+import json
 import os
 import socket
 import threading
@@ -110,6 +111,24 @@ class PairedTimings(unittest.TestCase):
                 bench.main()
             self.assertTrue(compare.call_args.args[-1].samples)
 
+    @unittest.skipUnless(Path("/proc/self/stat").exists(), "Linux CLI")
+    def test_origin_backlog_tracks_requested_concurrency(self):
+        listen = socket.socket.listen
+        requested = []
+
+        def record(sock, backlog):
+            requested.append(backlog)
+            return listen(sock, backlog)
+
+        default = http.server.ThreadingHTTPServer.request_queue_size
+        for workers in (1, default + 3):
+            with self.subTest(workers=workers), patch.object(socket.socket, "listen", record), \
+                    patch("sys.argv", ["benchmark_vpn_compare.py", "--workers", str(workers)]), \
+                    patch.object(bench, "compare", return_value=0):
+                bench.main()
+                self.assertEqual(requested[-1], max(workers, default))
+        self.assertEqual(http.server.ThreadingHTTPServer.request_queue_size, default)
+
     def test_compare_runs_remaining_rounds(self):
         options = SimpleNamespace(server=["candidate"], protocol=["tuic"], workers=1, count=1,
                                   managed_baseline=True, rounds=2)
@@ -121,6 +140,8 @@ class PairedTimings(unittest.TestCase):
                 patch.object(bench, "measure", side_effect=rounds):
             self.assertEqual(bench.compare(Path(root), 0, options), 1)
             self.assertEqual(output.call_count, 2)
+            for call in output.call_args_list:
+                self.assertEqual(json.loads(call.args[0])["origin_backlog"], bench.origin_backlog(1))
 
 
 if __name__ == "__main__":

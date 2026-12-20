@@ -198,6 +198,11 @@ def measure(local, origin, pid, port, options):
                 **summarize(samples, elapsed, cpu - cpu0, options.samples))
 
 
+def origin_backlog(workers):
+    # The origin may have to accept every worker's TCP connection at once.
+    return max(http.server.ThreadingHTTPServer.request_queue_size, workers)
+
+
 def compare(root, origin, options):
     failures = 0
     sb = Path(os.environ["SING_BOX_BIN"]).resolve()
@@ -227,6 +232,7 @@ def compare(root, origin, options):
                         failures += metrics["failures"] + metrics["warmup_failures"]
                         print(json.dumps(dict(protocol=protocol, server=label, iteration=n + 1,
                                               count=options.count, workers=options.workers,
+                                              origin_backlog=origin_backlog(options.workers),
                                               **metrics)), flush=True)
     return failures
 
@@ -252,9 +258,13 @@ def main():
         parser.error("HTTPS requires --managed-baseline or an explicit server list without baseline")
     if options.server and len(set(options.server)) != len(options.server):
         parser.error("each server must be listed once")
+
+    class BenchmarkOrigin(http.server.ThreadingHTTPServer):
+        request_queue_size = origin_backlog(options.workers)
+
     os.umask(0o077)
     with tempfile.TemporaryDirectory(prefix=".bifrost-e2e-vpn-compare-", dir=ROOT) as tmp:
-        with http.server.ThreadingHTTPServer((HOST, 0), Origin) as server:
+        with BenchmarkOrigin((HOST, 0), Origin) as server:
             threading.Thread(target=server.serve_forever, daemon=True).start()
             try:
                 if compare(Path(tmp), server.server_port, options):

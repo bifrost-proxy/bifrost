@@ -60,3 +60,9 @@ request errors do not cancel other workers or later rounds. Any measured or
 warmup failure causes a nonzero exit after the run. With the VPN test
 dependencies installed, run the timing tests on loopback with
 `python3 e2e-tests/tests/test_vpn_benchmark_timings.py`.
+
+The synthetic HTTP origin requests a TCP listen backlog at least as large
+as `--workers`. Smaller runs retain the Python server default. This keeps a
+burst of simultaneous connects from overflowing a small fixture queue.
+`origin_backlog` in each result records the requested value. The operating
+system can cap it. Keep it consistent when comparing high-concurrency runs.
