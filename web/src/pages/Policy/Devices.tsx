@@ -34,13 +34,7 @@ import {
 import { getApiErrorPayload } from "../../api/client";
 import { useI18n } from "../../i18n";
 
-const protocols: Record<string, string> = {
-  tuic: "TUIC",
-  hysteria2: "Hysteria 2",
-  wireguard: "WireGuard",
-  trojan: "Trojan",
-  ss: "Shadowsocks",
-};
+import { protocols, transport } from "../../api/listeners";
 function bytes(n: number) {
   const exp = Math.min(4, Math.floor(Math.log2(Math.max(1, n)) / 10));
   return (
@@ -93,7 +87,7 @@ function ImportProfile({
     setLoading(true);
     setError("");
     try {
-      setProfile(await exportDevice(revision, row.id, server.trim()));
+      setProfile(await exportDevice(revision, row, server.trim()));
       setFrame(0);
     } catch (e) {
       setError(getApiErrorPayload(e).message);
@@ -268,11 +262,35 @@ export default function Devices({ nodes }: { nodes: string[] }) {
     });
     setEdit({ row, revision: data!.revision });
   }
+  function startupHint(row: Device) {
+    if (!row.enabled) return l("Disabled by policy", "策略已停用");
+    if (row.export_blocked === "missing_credentials")
+      return l("Client credentials unavailable", "缺少客户端凭据");
+    if (row.export_blocked === "requires_auto") {
+      return row.id
+        ? l("Publish an auto binding first", "请先在策略绑定中发布 auto 绑定")
+        : l("Create a named account to import", "匿名入口，请新建独立账号");
+    }
+    return l("Startup · read only", "启动配置 · 只读");
+  }
   const needsTUIC =
     listeners.some((x) => x.protocol === "wireguard") &&
     !listeners.some((x) => x.protocol === "tuic");
   const current =
-    share && share.revision === data?.revision && !error ? share : undefined;
+    share &&
+    share.revision === data?.revision &&
+    !error &&
+    data.rows.some(
+      (r) =>
+        r.id === share.row.id &&
+        r.managed === share.row.managed &&
+        r.protocol === share.row.protocol &&
+        r.enabled &&
+        r.available &&
+        !r.export_blocked,
+    )
+      ? share
+      : undefined;
   const source =
     current && listeners.find((x) => x.protocol === current.row.protocol);
   return (
@@ -327,9 +345,9 @@ export default function Devices({ nodes }: { nodes: string[] }) {
       <Table<Device>
         size="middle"
         loading={!data && !error}
-        rowKey={(r) => r.protocol + "/" + r.id}
+        rowKey={(r) => [r.managed, r.protocol, r.id].join("/")}
         dataSource={data?.rows}
-        scroll={{ x: 1120 }}
+        scroll={{ x: 990 }}
         pagination={{ hideOnSinglePage: true, pageSize: 12 }}
         columns={[
           {
@@ -359,7 +377,20 @@ export default function Devices({ nodes }: { nodes: string[] }) {
           },
           {
             title: l("Protocol", "协议"),
-            render: (_, r) => <Tag>{protocols[r.protocol]}</Tag>,
+            width: 138,
+            render: (_, r) => {
+              const source = listeners.find((x) => x.protocol === r.protocol);
+              return (
+                <Flex vertical align="start" gap={4}>
+                  <Tag>{protocols[r.protocol]}</Tag>
+                  {source && (
+                    <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+                      {transport[r.protocol]} · {source.port}
+                    </Typography.Text>
+                  )}
+                </Flex>
+              );
+            },
           },
           {
             title: l("Exit", "出口"),
@@ -369,6 +400,7 @@ export default function Devices({ nodes }: { nodes: string[] }) {
           },
           {
             title: l("Status / last IP", "状态 / 最近 IP"),
+            width: 165,
             render: (_, r) => (
               <Flex vertical>
                 <Badge
@@ -387,6 +419,7 @@ export default function Devices({ nodes }: { nodes: string[] }) {
                 />
                 <Typography.Text
                   type="secondary"
+                  style={{ overflowWrap: "anywhere" }}
                   title={r.last ? new Date(r.last * 1000).toLocaleString() : ""}
                 >
                   {r.ip || "—"}
@@ -396,6 +429,7 @@ export default function Devices({ nodes }: { nodes: string[] }) {
           },
           {
             title: l("Upload / download", "上传 / 下载"),
+            width: 155,
             render: (_, r) => (
               <Flex vertical>
                 <span>↑ {bytes(r.up)}</span>
@@ -405,80 +439,96 @@ export default function Devices({ nodes }: { nodes: string[] }) {
           },
           {
             title: l("Actions", "操作"),
-            width: 372,
-            fixed: "end",
-            render: (_, r) =>
-              !r.managed ? (
-                <Typography.Text type="secondary">
-                  {l("Startup account · read only", "启动配置 · 只读")}
-                </Typography.Text>
-              ) : (
-                <Space size={3} wrap>
-                  <Button
-                    size="small"
-                    type="link"
-                    disabled={!r.enabled || !r.available || busy || !!error}
-                    icon={<QrcodeOutlined />}
-                    onClick={() =>
-                      setShare({ row: r, revision: data!.revision })
-                    }
-                  >
-                    {l("QR & files", "扫码 / 下载")}
-                  </Button>
-                  <Button
-                    size="small"
-                    type="link"
-                    disabled={busy}
-                    onClick={() => open(r)}
-                  >
-                    {l("Edit", "编辑")}
-                  </Button>
-                  {(["enable", "rotate", "delete"] as const).map((action) => {
-                    const label =
-                      action === "enable"
-                        ? r.enabled
-                          ? l("Disable", "停用")
-                          : l("Enable", "启用")
-                        : action === "rotate"
-                          ? l("Reset", "重置")
-                          : l("Delete", "删除");
-                    return (
-                      <Popconfirm
-                        key={action}
-                        title={label + " · " + r.name + "?"}
-                        description={
-                          action === "rotate"
-                            ? l(
-                                "Old files will stop working.",
-                                "旧配置立即失效，请重新导入。",
-                              )
-                            : undefined
-                        }
-                        onConfirm={() =>
-                          mutate({
-                            action,
-                            id: r.id,
-                            ...(action === "enable"
-                              ? { enabled: !r.enabled }
-                              : {}),
-                          })
-                        }
-                      >
-                        <Button
-                          size="small"
-                          type="link"
-                          danger={action === "delete"}
-                          disabled={
-                            busy || (action === "rotate" && !r.available)
+            width: 210,
+            render: (_, r) => (
+              <Space size={3} wrap>
+                <Button
+                  size="small"
+                  type="link"
+                  disabled={
+                    !!r.export_blocked ||
+                    !r.enabled ||
+                    !r.available ||
+                    busy ||
+                    !!error
+                  }
+                  title={
+                    r.export_blocked === "conflict"
+                      ? l("Duplicate account ID", "账号 ID 冲突")
+                      : undefined
+                  }
+                  icon={<QrcodeOutlined />}
+                  onClick={() => setShare({ row: r, revision: data!.revision })}
+                >
+                  {l("QR & files", "扫码 / 下载")}
+                </Button>
+                {r.export_blocked === "conflict" && (
+                  <Typography.Text type="warning">
+                    {l("Duplicate account ID", "账号 ID 冲突")}
+                  </Typography.Text>
+                )}
+                {!r.managed ? (
+                  <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+                    {startupHint(r)}
+                  </Typography.Text>
+                ) : (
+                  <>
+                    <Button
+                      size="small"
+                      type="link"
+                      disabled={busy}
+                      onClick={() => open(r)}
+                    >
+                      {l("Edit", "编辑")}
+                    </Button>
+                    {(["enable", "rotate", "delete"] as const).map((action) => {
+                      const label =
+                        action === "enable"
+                          ? r.enabled
+                            ? l("Disable", "停用")
+                            : l("Enable", "启用")
+                          : action === "rotate"
+                            ? l("Reset", "重置")
+                            : l("Delete", "删除");
+                      return (
+                        <Popconfirm
+                          key={action}
+                          title={label + " · " + r.name + "?"}
+                          description={
+                            action === "rotate"
+                              ? l(
+                                  "Old files will stop working.",
+                                  "旧配置立即失效，请重新导入。",
+                                )
+                              : undefined
+                          }
+                          onConfirm={() =>
+                            mutate({
+                              action,
+                              id: r.id,
+                              ...(action === "enable"
+                                ? { enabled: !r.enabled }
+                                : {}),
+                            })
                           }
                         >
-                          {label}
-                        </Button>
-                      </Popconfirm>
-                    );
-                  })}
-                </Space>
-              ),
+                          <Button
+                            size="small"
+                            type="link"
+                            danger={action === "delete"}
+                            disabled={
+                              busy || (action === "rotate" && !r.available)
+                            }
+                          >
+                            {label}
+                          </Button>
+                        </Popconfirm>
+                      );
+                    })}
+                  </>
+                )}
+              </Space>
+            ),
           },
         ]}
       />
@@ -542,7 +592,10 @@ export default function Devices({ nodes }: { nodes: string[] }) {
         </Form>
       </Modal>
       <Modal
-        title={"sing-box · " + (current?.row.name ?? "")}
+        title={
+          "sing-box · " +
+          (current?.row.name || (source && protocols[source.protocol]) || "")
+        }
         footer={null}
         open={!!current}
         destroyOnHidden

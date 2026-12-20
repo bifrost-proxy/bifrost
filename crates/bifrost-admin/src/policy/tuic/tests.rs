@@ -205,3 +205,22 @@ async fn private_feeds_follow_identity_cache_and_revocation() {
         1
     );
 }
+
+#[test]
+fn startup_feeds_require_published_protocol_and_user() {
+    let dir = tempfile::tempdir().unwrap();
+    let c = Arc::new(Center::open(dir.path()));
+    let mut d = fixture();
+    let status = |p, u: &str| {
+        TuicRuleFeed::for_protocol(c.clone(), p, u)
+            .response(&get("/v1/rules?rule=gateway"))
+            .status()
+    };
+    c.publish(0, d.clone()).unwrap();
+    assert_eq!(status("trojan", "phone"), 200);
+    assert_eq!(status("trojan", "other"), 404);
+    assert_eq!(status("ss", "phone"), 404);
+    d.bindings[0].target = "deny".into();
+    c.publish(1, d).unwrap();
+    assert_eq!(status("trojan", "phone"), 404);
+}

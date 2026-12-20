@@ -228,3 +228,104 @@ fn local_admin_origin() {
     }
     assert!(!local_request(&Request::new(())));
 }
+
+#[test]
+fn export_existing_accounts_without_mutation() {
+    let dir = tempfile::tempdir().unwrap();
+    let c = setup(dir.path());
+    let mut d = super::super::tests::fixture();
+    c.publish(0, d.clone()).unwrap();
+    let startup = |protocol: &str| {
+        apply(
+            &c,
+            json!({"action":"export_startup","id":"phone","protocol":protocol,"host":"example.org"}),
+        )
+    };
+    let list = c.devices_api(None).unwrap();
+    let row = |p: &str| {
+        list["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["protocol"] == p)
+            .unwrap()
+    };
+    assert_eq!(row("ss")["export_blocked"], "requires_auto");
+    assert_eq!(row("wireguard")["export_blocked"], "missing_credentials");
+    assert!(row("trojan")["export_blocked"].is_null());
+    for p in ["ss", "wireguard", "tuic", "unknown"] {
+        assert!(startup(p).is_err());
+    }
+    let profile = startup("trojan").unwrap();
+    assert_eq!(
+        profile["config"]["outbounds"]
+            .as_array()
+            .unwrap()
+            .last()
+            .unwrap()["password"],
+        "private-bootstrap"
+    );
+    assert_eq!(startup("trojan").unwrap()["config"], profile["config"]);
+    assert_eq!(c.devices_api(None).unwrap(), list);
+    assert!(!dir.path().join("devices.json").exists());
+    d.bindings[0].target = "deny".into();
+    c.publish(1, d).unwrap();
+    assert!(startup("trojan").is_err());
+    let created = apply(
+        &c,
+        json!({"action":"create","name":"tablet","protocol":"tuic","target":"auto"}),
+    )
+    .unwrap();
+    let id = &created["rows"].as_array().unwrap().last().unwrap()["id"];
+    let cmd = json!({"action":"export","id":id,"host":"example.org"});
+    let before = apply(&c, cmd.clone()).unwrap();
+    let after = apply(&setup(dir.path()), cmd).unwrap();
+    assert_eq!(after["config"], before["config"]);
+}
+
+#[test]
+fn startup_export_rechecks_credentials_and_rejects_ambiguous_ids() {
+    let dir = tempfile::tempdir().unwrap();
+    let c = setup(dir.path());
+    let mut doc = super::super::tests::fixture();
+    doc.bindings[0].device = "iphone".into();
+    doc.bindings[1].target = "auto".into();
+    c.publish(0, doc.clone()).unwrap();
+    let export = |protocol: &str, id: &str| {
+        apply(
+            &c,
+            json!({"action":"export_startup","protocol":protocol,"id":id,"host":"example.org"}),
+        )
+    };
+    assert!(export("trojan", "phone").is_ok());
+    assert!(export("ss", "phone").is_err()); // Fixture key has the wrong length for AES 128.
+    let allowed = apply(
+        &c,
+        json!({"action":"create","name":"test","protocol":"trojan","target":"auto"}),
+    )
+    .unwrap();
+    let id = allowed["rows"].as_array().unwrap().last().unwrap()["id"]
+        .as_str()
+        .unwrap();
+    doc.bindings[0].user = id.into();
+    c.publish(1, doc).unwrap();
+    c.devices.attach(
+        "trojan",
+        8001,
+        Endpoint::Tls {
+            name: "vpn.test".into(),
+            ca: "cert".into(),
+        },
+        vec![(id.into(), "other".into())],
+    );
+    assert!(export("trojan", id).is_err());
+    assert!(apply(&c, json!({"action":"export","id":id,"host":"example.org"})).is_err());
+    let listed = c.devices_api(None).unwrap();
+    let conflicts = listed["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|r| r["id"] == id && r["export_blocked"] == "conflict")
+        .count();
+    assert_eq!(conflicts, 2);
+}

@@ -6,6 +6,10 @@ Open Settings → Policies in WebUI or use the CLI. Both use the admin API at `/
 
 ## Issue a device account
 
+Open **Settings → Proxy → Protocol listeners** to see the main proxy port and live status, transport, port and bind address for HTTPS, TUIC, Hysteria 2, WireGuard, Trojan and Shadowsocks. The view refreshes every 15 seconds. Inactive entries omit default ports. Failed reads show **Unknown**. A bound socket does not guarantee public connectivity.
+
+Use **QR & files** on an existing row to export the same credentials again after a reload or restart. Startup accounts remain read-only. Named TUIC, Hysteria 2, Trojan and multi-user Shadowsocks startup accounts with available credentials require a published `auto` binding for their protocol and account ID to authorize rule downloads. Create a separate device account for anonymous listeners, startup WireGuard peers without client credentials or single-user Shadowsocks.
+
 Open **Settings → Policies → Accounts** on the loopback admin page. Use an SSH local forward to administer a remote instance. Choose **New account**, name the device, then select a protocol and server exit. **Policy rules** follows published routes. A fixed node or **Server direct** changes the exit only for traffic that enters the tunnel.
 
 Use one account per device. Active TUIC, Hysteria 2, Trojan, multi-user Shadowsocks 2022 AES and WireGuard listeners are supported. WireGuard also requires an existing TUIC listener on the same host. Its separate TUIC credential permits rule downloads only. Startup accounts are read-only here. Adjust their exits in **Bindings**. Creation, disabling, reset and deletion take effect immediately. Reimport after a reset. Traffic totals cover the current process lifetime. The table shows the last client IP and estimates WireGuard presence from activity in the last three minutes.

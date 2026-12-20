@@ -50,7 +50,23 @@ it("exports only the selected account by POST and preserves the binary profile",
     id: "abc",
     enabled: false,
   });
-  exportDevice(4, "abc", "vpn.example.org");
+  exportDevice(
+    4,
+    { id: "abc", protocol: "tuic", managed: false },
+    "vpn.example.org",
+  );
+  expect(post).toHaveBeenCalledWith("/policy/devices", {
+    action: "export_startup",
+    protocol: "tuic",
+    revision: 4,
+    id: "abc",
+    host: "vpn.example.org",
+  });
+  exportDevice(
+    4,
+    { id: "abc", protocol: "tuic", managed: true },
+    "vpn.example.org",
+  );
   expect(post).toHaveBeenCalledWith("/policy/devices", {
     action: "export",
     revision: 4,

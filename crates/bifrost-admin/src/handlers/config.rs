@@ -210,6 +210,12 @@ pub async fn handle_config(
             Method::GET => get_proxy_settings(state).await,
             _ => method_not_allowed(),
         },
+        "/api/config/vpn/listeners" | "/api/config/vpn/listeners/" => {
+            if req.method() != Method::GET {
+                return method_not_allowed();
+            }
+            json_response(&state.vpn_listeners.snapshot())
+        }
         "/api/config/vpn/quic" | "/api/config/vpn/quic/" => {
             crate::vpn::quic::handle(req, state).await
         }
@@ -2666,6 +2672,33 @@ mod coverage_boost_v2 {
         let (base, _handle) = spawn_config_api_server(harness.state().clone()).await;
         let url = format!("{base}/api/config/vpn");
         let client = ureq::AgentBuilder::new().build();
+        let listeners = format!("{url}/listeners");
+        let snapshot = || {
+            client
+                .get(&listeners)
+                .call()
+                .unwrap()
+                .into_json::<serde_json::Value>()
+                .unwrap()
+        };
+        let state = harness.state();
+        let old = state
+            .vpn_listeners
+            .register("tuic", "0.0.0.0:8446".parse().unwrap());
+        let live = state
+            .vpn_listeners
+            .register("tuic", "[::]:7443".parse().unwrap());
+        drop(old);
+        assert_eq!(
+            snapshot(),
+            serde_json::json!([{"protocol":"tuic","address":"::","port":7443}])
+        );
+        drop(live);
+        assert_eq!(snapshot(), serde_json::json!([]));
+        assert!(matches!(
+            client.post(&listeners).call(),
+            Err(ureq::Error::Status(405, _))
+        ));
         let body = client.get(&url).call().unwrap().into_string().unwrap();
         let public: serde_json::Value = serde_json::from_str(&body).unwrap();
         assert_eq!(

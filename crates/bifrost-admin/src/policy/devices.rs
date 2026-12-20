@@ -96,6 +96,9 @@ impl Listener {
             _ => "",
         }
     }
+    fn has_startup(&self, id: &str) -> bool {
+        self.bootstrap.iter().any(|a| a.id == id)
+    }
     fn supported(&self) -> bool {
         !matches!(self.endpoint, Endpoint::ReadOnly)
     }
@@ -202,7 +205,7 @@ impl Devices {
         };
         let mut result = l.bootstrap.clone();
         for (id, row) in &state.store.rows {
-            if !row.enabled || l.bootstrap.iter().any(|a| &a.id == id) {
+            if !row.enabled || l.has_startup(id) {
                 continue;
             }
             if protocol == "tuic"
@@ -275,6 +278,11 @@ enum Command {
     Delete {
         id: String,
     },
+    ExportStartup {
+        protocol: String,
+        id: String,
+        host: String,
+    },
     Export {
         id: String,
         host: String,
@@ -297,7 +305,35 @@ fn checked(name: String, target: String, doc: &Document) -> Result<(String, Stri
     }
     Ok((name.into(), target))
 }
+impl Document {
+    // A startup credential alone does not grant access to policy downloads.
+    pub(super) fn startup_feed(&self, protocol: &str, user: &str) -> Option<&Binding> {
+        self.bindings.iter().find(|b| {
+            b.protocol == protocol
+                && b.user == user
+                && b.target == "auto"
+                && matches!(protocol, "tuic" | "trojan" | "ss" | "hysteria2")
+        })
+    }
+}
+
 impl State {
+    fn startup_export<'a>(
+        &self,
+        doc: &'a Document,
+        p: &str,
+        l: &Listener,
+        a: &Account,
+    ) -> Result<&'a Binding, &'static str> {
+        if !l.supported() || a.secret.is_empty() || p == "wireguard" {
+            return Err("missing_credentials");
+        }
+        if self.store.rows.get(&a.id).is_some_and(|r| r.protocol == p) {
+            return Err("conflict");
+        }
+        doc.startup_feed(p, &a.id).ok_or("requires_auto")
+    }
+
     fn list(&self, doc: &Document) -> Value {
         let mut rows = vec![];
         let mut listeners = vec![];
@@ -307,14 +343,15 @@ impl State {
                        target: &str,
                        enabled: bool,
                        managed: bool,
-                       available: bool| {
+                       available: bool,
+                       export_blocked: Option<&str>| {
             let t = &a.traffic;
             let (ip, last) = t.last.lock().unzip();
             let active = t.active.load(Relaxed);
             let online = active > 0
                 && (protocol != "wireguard"
                     || last.is_some_and(|at| now().saturating_sub(at) < 180));
-            rows.push(json!({"id":a.id,"protocol":protocol,"name":name,"managed":managed,"target":target,"enabled":enabled,"available":available,"ip":ip,"last":last,"online":online,"up":t.up.load(Relaxed),"down":t.down.load(Relaxed)}));
+            rows.push(json!({"id":a.id,"protocol":protocol,"name":name,"managed":managed,"target":target,"enabled":enabled,"available":available,"export_blocked":export_blocked,"ip":ip,"last":last,"online":online,"up":t.up.load(Relaxed),"down":t.down.load(Relaxed)}));
         };
         for (p, l) in &self.listeners {
             listeners.push(
@@ -334,11 +371,14 @@ impl State {
                     target != "deny",
                     false,
                     true,
+                    self.startup_export(doc, p, l, a).err(),
                 );
             }
         }
         for (id, r) in &self.store.rows {
-            let available = self.listener(&r.protocol).is_ok_and(|l| l.accepts(r));
+            let listener = self.listener(&r.protocol).ok();
+            let available = listener.is_some_and(|l| l.accepts(r));
+            let conflict = listener.is_some_and(|l| l.has_startup(id));
             add(
                 &r.protocol,
                 &self.accounts[id],
@@ -347,6 +387,7 @@ impl State {
                 r.enabled,
                 true,
                 available,
+                conflict.then_some("conflict"),
             );
         }
         json!({"revision":self.store.revision,"listeners":listeners,"rows":rows})
@@ -435,10 +476,36 @@ impl Center {
                 next.rows.remove(&id).ok_or("Unknown device")?;
                 id
             }
+            Command::ExportStartup { protocol, id, host } => {
+                let l = state.listener(&protocol)?;
+                let a = l
+                    .bootstrap
+                    .iter()
+                    .find(|a| a.id == id)
+                    .ok_or("Unknown startup account")?;
+                let binding = state.startup_export(doc, &protocol, l, a)?;
+                let record = Record {
+                    name: if binding.device.is_empty() {
+                        format!("Bifrost {protocol}")
+                    } else {
+                        binding.device.clone()
+                    },
+                    protocol,
+                    target: binding.target.clone(),
+                    enabled: true,
+                    secret: a.secret.clone(),
+                    address: None,
+                    feed_secret: None,
+                };
+                if !l.accepts(&record) {
+                    return Err("Device unavailable".into());
+                }
+                return export::profile(&id, &record, l, &host, None);
+            }
             Command::Export { id, host } => {
                 let r = next.rows.get(&id).ok_or("Unknown device")?;
                 let l = state.listener(&r.protocol)?;
-                if !r.enabled || !l.accepts(r) {
+                if !r.enabled || l.has_startup(&id) || !l.accepts(r) {
                     return Err("Device unavailable".into());
                 }
                 return export::profile(&id, r, l, &host, state.listeners.get("tuic"));

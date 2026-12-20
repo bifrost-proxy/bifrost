@@ -415,10 +415,18 @@ impl ExtraListeners {
             .unwrap_or_default();
         let mut tasks = futures_util::stream::FuturesUnordered::new();
         use futures_util::{FutureExt, StreamExt};
+        // Keep registrations alive exactly as long as this group of listeners.
+        let mut live = Vec::new();
+        let mut register = |protocol, addr| {
+            if let Some(state) = server.admin_state() {
+                live.push(state.vpn_listeners.register(protocol, addr));
+            }
+        };
         if let Some(admin) = self.admin {
             tasks.push(admin.serve(server).boxed());
         }
         if let Some(https) = self.https {
+            register("https", https.listener.local_addr()?);
             tasks.push(https.serve(server).boxed());
         }
         if let Some((listener, path)) = self.feed {
@@ -447,15 +455,18 @@ impl ExtraListeners {
             policies: policies.clone(),
         };
         for q in self.quic {
+            register(q.auth.protocol(), q.endpoint.local_addr()?);
             let context = routes(q.endpoint.local_addr()?.port());
             tasks.push(q.serve(context).boxed());
         }
         if let Some(wg) = self.wireguard {
+            register("wireguard", wg.local_addr()?);
             let context = routes(wg.port()?);
             tasks.push(async move { Ok(wg.serve(context).await?) }.boxed());
         }
         if let Some(ss) = self.shadowsocks {
             let policies = policies.clone();
+            register("ss", ss.local_addr()?);
             let inspect = inspector(ss.port()?);
             tasks.push(
                 async move {
@@ -473,6 +484,7 @@ impl ExtraListeners {
             );
         }
         if let Some((tls, passwords)) = self.trojan {
+            register("trojan", tls.listener.local_addr()?);
             let inspection = inspector(tls.listener.local_addr()?.port());
             let endpoint = bifrost_admin::policy::devices::Endpoint::Tls {
                 name: tls.identity.name.clone(),

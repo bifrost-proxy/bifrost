@@ -66,7 +66,8 @@ pub(super) fn profile(
         return Err("Invalid server host".into());
     }
     let mut config: Value = serde_json::from_str(include_str!("sing-box.json")).unwrap();
-    config["experimental"]["cache_file"]["cache_id"] = json!(format!("bifrost-{id}"));
+    config["experimental"]["cache_file"]["cache_id"] =
+        json!(format!("bifrost-{}-{id}", r.protocol));
     let mut out = json!({"tag":"gateway","server":host,"server_port":l.port,"password":r.secret,"type":r.protocol,"connect_timeout":"10s"});
 
     match &l.endpoint {

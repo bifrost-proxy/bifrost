@@ -199,14 +199,7 @@ impl TuicRuleFeed {
             && req.method() == Method::GET
             && match self.center.devices.target(self.protocol, &self.user) {
                 Some(t) => t != "deny",
-                None => {
-                    self.protocol == "tuic"
-                        && doc.bindings.iter().any(|b| {
-                            b.protocol == "tuic"
-                                && b.user == self.user.as_ref()
-                                && b.target == "auto"
-                        })
-                }
+                None => doc.startup_feed(self.protocol, &self.user).is_some(),
             };
         let mut res = Response::new(Full::default());
         res.headers_mut().insert(

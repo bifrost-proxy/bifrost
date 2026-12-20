@@ -446,8 +446,11 @@ impl Snapshot {
     }
 }
 impl Listener {
+    pub(crate) fn local_addr(&self) -> io::Result<std::net::SocketAddr> {
+        self.tcp.local_addr()
+    }
     pub(crate) fn port(&self) -> io::Result<u16> {
-        Ok(self.tcp.local_addr()?.port())
+        Ok(self.local_addr()?.port())
     }
 
     pub(crate) fn with_rules(

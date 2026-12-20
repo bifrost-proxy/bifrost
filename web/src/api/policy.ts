@@ -117,6 +117,7 @@ export interface Device {
   name: string;
   target: string;
   managed: boolean;
+  export_blocked: "requires_auto" | "missing_credentials" | "conflict" | null;
   enabled: boolean;
   available: boolean;
   online: boolean;
@@ -146,8 +147,19 @@ export const changeDevice = (
   revision: number,
   change: Record<string, unknown>,
 ) => post<Accounts>(devicesPath, { ...change, revision });
-export const exportDevice = (revision: number, id: string, host: string) =>
-  post<Profile>(devicesPath, { action: "export", revision, id, host });
+export const exportDevice = (
+  revision: number,
+  { id, protocol, managed }: Pick<Device, "id" | "protocol" | "managed">,
+  host: string,
+) =>
+  post<Profile>(devicesPath, {
+    ...(managed
+      ? { action: "export" }
+      : { action: "export_startup", protocol }),
+    revision,
+    id,
+    host,
+  });
 export function profileFile(profile: Profile, format: "bpf" | "json") {
   return format === "json"
     ? new Blob([JSON.stringify(profile.config, null, 2)], {

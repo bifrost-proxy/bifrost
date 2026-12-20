@@ -91,8 +91,11 @@ fn key(value: &str) -> io::Result<[u8; 32]> {
     Ok(key)
 }
 impl Listener {
+    pub(crate) fn local_addr(&self) -> io::Result<std::net::SocketAddr> {
+        self.socket.local_addr()
+    }
     pub(crate) fn port(&self) -> io::Result<u16> {
-        Ok(self.socket.local_addr()?.port())
+        Ok(self.local_addr()?.port())
     }
 
     pub(crate) async fn bind(

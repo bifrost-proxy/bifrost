@@ -127,12 +127,52 @@ def test_protocol(folder, sb, admin, protocol):
     print("PASS", protocol, "export, rules, TCP/UDP, accounting and revocation", flush=True)
 
 
+def test_existing(folder, sb, admin):
+    def policy(document=None, revision=0):
+        url = f"http://{HOST}:{admin}/_bifrost/api/policy"
+        data = None if document is None else json.dumps(dict(
+            action="publish", revision=revision, document=document)).encode()
+        req = urllib.request.Request(url, data, {"Content-Type": "application/json"})
+        with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(req, timeout=5) as r:
+            return json.load(r)
+
+    state = api(admin)
+    before = policy()
+    users = [r for r in state["rows"] if r["protocol"] != "wireguard"]
+    assert len(users) == 4 and all(not r["managed"] for r in users)
+    bindings = [dict(protocol=r["protocol"], user=r["id"], target="auto", device="existing") for r in users]
+    updated = policy(dict(before["document"], bindings=bindings), before["revision"])
+    try:
+        for row in users:
+            protocol = row["protocol"]
+            bundle = api(admin, "export_startup", revision=state["revision"],
+                         protocol=protocol, id=row["id"], host=HOST)
+            verify_file(bundle)
+            cfg = bundle["config"]
+            assert len(cfg["route"]["rule_set"]) == 15
+            path = folder / "existing.json"
+            path.write_text(json.dumps(cfg))
+            subprocess.run([sb, "check", "-c", path], cwd=folder, check=True, timeout=10)
+            socks = free_port()
+            cfg["inbounds"] = [dict(type="socks", listen=HOST, listen_port=socks)]
+            cfg["route"].update(rules=[], auto_detect_interface=False, final="gateway")
+            del cfg["experimental"]
+            path.write_text(json.dumps(cfg))
+            with running(folder, [sb, "run", "-c", path], socks):
+                probe(socks, False, False, "IPv4", False, ipv4_target="192.0.2.33")
+            print("PASS", protocol, "startup export, authenticated rule retrieval and echo", flush=True)
+        assert api(admin)["revision"] == state["revision"]
+    finally:
+        policy(before["document"], updated["revision"])
+
+
 def run(folder, binary, sb):
     admin = free_port()
     rules = ROOT / "e2e-tests/rules/udp_tunnels/loopback.txt"
     flags = ["--super-performance-mode"] if os.environ.get("BIFROST_TEST_SUPER_PERFORMANCE") == "1" else []
     with bifrost(folder, binary, admin, "--rules-file", str(rules), *flags, **listeners(sb)):
         assert len(api(admin)["listeners"]) == 5
+        test_existing(folder, sb, admin)
         for protocol in PROTOCOLS:
             test_protocol(folder, sb, admin, protocol)
 

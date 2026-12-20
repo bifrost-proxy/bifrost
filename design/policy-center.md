@@ -9,17 +9,21 @@ A named Trojan or SS2022 account selects a binding after authentication. A fixed
 - Exercise a real isolated server using CLI, API and both browser themes. Verify rules and routing with synthetic local peers, no system proxy or trusted CA.
 - Run encrypted listener regressions, TypeScript, build, formatting, clippy and changed coverage. Review identity isolation and subscription privacy, then repeat after fixes.
 
-## Rule delivery for bootstrap TUIC accounts
+## Rule delivery for startup accounts
 
-After authenticating a TUIC UUID, the TCP stream dispatcher reserves the virtual HTTP destination `rules.bifrost.invalid`. It serves one bounded HTTP/1 request inside that stream before any outbound dial, sniffing or rewrite. No TCP listener, admin API forwarding, feed token, sidecar or network DNS lookup is involved. Other destinations and Hysteria 2 keep their normal handling.
+After authenticating a TUIC, Hysteria 2, Trojan or multi-user Shadowsocks account, the TCP stream dispatcher reserves the virtual HTTP destination `rules.bifrost.invalid`. It serves one bounded HTTP/1 request inside that stream before any outbound dial, sniffing or rewrite. No TCP listener, admin API forwarding, feed token, sidecar or network DNS lookup is involved. Other destinations keep their normal handling.
 
-The policy center reads an immutable snapshot on every request. For startup accounts, only an active `auto` binding for the authenticated TUIC UUID can read the shared published route sets. These sets are shared across eligible accounts in that center. They must not contain secrets. Revocation takes effect on the next fetch, including requests with an ETag. Existing cached client rules follow the client refresh schedule.
+The policy center reads an immutable snapshot on every request. For startup accounts, only an active `auto` binding for the authenticated protocol and account ID can read the shared published route sets. These sets are shared across eligible accounts in that center. They must not contain secrets. Revocation takes effect on the next fetch, including requests with an ETag. Existing cached client rules follow the client refresh schedule.
 
 Selection and serialization are separate. `rule` projects a role across the route groups. `set` selects one referenced inline set, including IP networks. The client and format select a serializer, currently sing-box source JSON v3. Remote SRS inputs stay in the client. The full Trojan profile listener remains independent.
 
 ## Device issuance
 
-The loopback-only `/_bifrost/api/policy/devices` endpoint requires a loopback Host, a matching browser origin and the existing admin write guard. GET lists listener capabilities and device metadata. POST expects JSON with the current account revision and one action from `create`, `edit`, `enable`, `rotate`, `delete` or `export`. Only explicit export returns credentials. Responses use `no-store`. An atomic, owner-only `devices.json` holds the current account names, exit choices and credentials outside policy history. Protect this file like the startup credentials. Policy rollback cannot revive a deleted credential. An unavailable fixed exit denies new flows.
+The loopback-only `/_bifrost/api/policy/devices` endpoint requires a loopback Host, a matching browser origin and the existing admin write guard. GET lists listener capabilities and device metadata. POST expects JSON with the current account revision and one action from `create`, `edit`, `enable`, `rotate`, `delete`, `export` or `export_startup`. Only explicit export returns credentials. Responses use `no-store`. An atomic, owner-only `devices.json` holds the current account names, exit choices and credentials outside policy history. Protect this file like the startup credentials. Policy rollback cannot revive a deleted credential. An unavailable fixed exit denies new flows.
+
+`export_startup` selects the live account by protocol and ID, rechecks the published binding, and returns the same sing-box formats as managed export. It never writes a device record or changes authorization. The account list reports the reason when an export is blocked. A WireGuard startup peer has no client key or dedicated rule credential in the device registry.
+
+`GET /_bifrost/api/config/vpn/listeners` returns only the protocol, IP address and port for each running HTTPS or VPN socket group. The serving task owns the registration, so staging a port change has no effect until the new task starts. Dropping the task removes its registration. The UI separates server bindings from system proxy preferences.
 
 Issued accounts authenticate at the bound listener. Revoking the credential cancels its active sessions. Shadowsocks uses distinct AES 2022 user keys. Each WireGuard peer has its own tunnel and source address. BoringTun identifies the peer during handshake and its receiver index selects the established tunnel. Traffic counters are process-local. QUIC counts transport bytes and stream relays count decoded traffic, so use the figures for activity rather than billing.
 

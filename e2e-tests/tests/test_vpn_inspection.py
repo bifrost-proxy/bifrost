@@ -313,6 +313,17 @@ def check_standalone(folder, binary, rules):
 
 def run(folder, binary, sb):
     admin = free_port()
+    def check_listeners(expected):
+        for _ in range(50):
+            live = api(admin, "/config/vpn/listeners")
+            observed = {item["protocol"] + "_port": item["port"] for item in live}
+            if observed == expected:
+                assert len(live) == len(expected)
+                assert all(item["address"] == HOST for item in live)
+                return
+            time.sleep(0.05)
+        raise AssertionError((expected, observed))
+
     data = folder/"data"
     ca = data/"certs/ca.crt"
     rules = folder/"rules.txt"
@@ -331,6 +342,7 @@ def run(folder, binary, sb):
             cli += ["--https" if key == "https_port" else "--"+key.replace("_", "-"), str(value)]
         with running(folder, args+cli, admin, **env):
             assert api(admin, "/config/vpn") == dict(mode="vpn", ports=ports)
+            check_listeners(ports)
             assert (data/"vpn/credentials.json").stat().st_mode & 0o077 == 0
             busy = dict(ports, https_port=origin.server_port)
             api(admin, "/config/vpn", dict(expected=ports, ports=busy), 409)
@@ -338,12 +350,14 @@ def run(folder, binary, sb):
             api(admin, "/config/vpn", dict(expected=ports, ports=updated))
             api(admin, "/config/vpn", dict(expected=ports, ports=busy), 409)
             assert api(admin, "/config/vpn")["ports"] == updated
+            check_listeners(updated)
             print("PASS six managed ports, conflict rollback and stale update", flush=True)
             check_https_proxy(data, updated["https_port"])
             before = (data/"vpn/credentials.json").read_bytes()
         with running(folder, args, admin, **env):
             assert before == (data/"vpn/credentials.json").read_bytes()
             assert api(admin, "/config/vpn")["ports"] == updated
+            check_listeners(updated)
             api(admin, "/config/tls", dict(enable_tls_interception=True))
             print("PASS persisted ports, credentials and runtime TLS switch", flush=True)
             for p in PROTOCOLS[1:]:
