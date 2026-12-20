@@ -41,7 +41,7 @@ def measure(pid):
     return int(rss), cpu
 
 
-def download(local, dest, mode, ctx):
+def download(local, dest, mode, ctx, *, timings=None):
     start = time.perf_counter()
     with contextlib.ExitStack() as stack:
         sock, _ = stack.enter_context(socks(local, target=dest))
@@ -52,12 +52,26 @@ def download(local, dest, mode, ctx):
                       "Connection: close\r\n\r\n").encode())
         response = http.client.HTTPResponse(sock)
         response.begin()
+        if timings is not None:
+            timings["headers_ns"] = time.perf_counter_ns()
         latency = (time.perf_counter() - start) * 1000
         rewritten = mode in ("rewrite", "tls")
         assert response.status == 200, response.status
         assert (response.getheader("X-Test-Out") == "yes") == rewritten
         assert (response.getheader("X-Origin") == "rewritten") == rewritten
-        assert response.read() == PAYLOAD, "incomplete or corrupted body"
+        if timings is None:
+            assert response.read() == PAYLOAD, "incomplete or corrupted body"
+        else:
+            first = response.read(1)
+            if not first:
+                raise EOFError("empty body")
+            timings["first_ns"] = time.perf_counter_ns()
+            rest = response.read()
+            timings["last_ns"] = time.perf_counter_ns()
+            assert first == PAYLOAD[:1] and len(rest) == len(PAYLOAD) - 1 and PAYLOAD.startswith(rest, 1), (
+                "incomplete or corrupted body"
+            )
+            timings["verified_ns"] = time.perf_counter_ns()
         return latency
 
 

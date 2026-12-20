@@ -3,6 +3,7 @@
 import argparse
 import concurrent.futures
 import contextlib
+import http.client
 import http.server
 import json
 import math
@@ -141,14 +142,49 @@ def udp_losses(port):
     return int(counters["RcvbufErrors"]), int(counters["SndbufErrors"]), listener_drops
 
 
+def summarize(samples, elapsed, cpu_seconds, include_samples=False):
+    """Use paired intervals. Failed requests stay in the throughput denominator."""
+    valid = [s for s in samples if "error" not in s]
+    count = len(valid)
+    result = dict(successes=count, failures=len(samples) - count,
+                  timeouts=sum(s.get("error") == "TimeoutError" for s in samples),
+                  elapsed_s=elapsed, mib_s=round(count / elapsed, 3),
+                  cpu_ms_per_mib=round(1000 * cpu_seconds / count, 4) if count else None)
+    phases = (
+        ("", "start_ns", "headers_ns"),
+        ("first_body_", "start_ns", "first_ns"),
+        ("headers_to_last_", "headers_ns", "last_ns"),
+        ("body_", "first_ns", "last_ns"),
+        ("last_", "start_ns", "last_ns"),
+        ("verify_", "last_ns", "verified_ns"),
+        ("close_", "verified_ns", "closed_ns"),
+        ("full_", "start_ns", "closed_ns"),
+    )
+    for prefix, begin, end in phases:
+        values = sorted((s[end] - s[begin]) / 1e6 for s in valid)
+        result[prefix + "p50_ms"] = round(statistics.median(values), 3) if count else None
+        result[prefix + "p95_ms"] = round(values[math.ceil(.95 * count) - 1], 3) if count else None
+        result[prefix + "p99_ms"] = round(values[math.ceil(.99 * count) - 1], 3) if count >= 100 else None
+        result[prefix + "max_ms"] = round(values[-1], 3) if count else None
+    if include_samples:
+        result["samples"] = samples
+    return result
+
+
 def measure(local, origin, pid, port, options):
-    def one(_):
-        start = time.perf_counter()
-        headers = download(local, origin, "off", None)
-        return headers, 1000 * (time.perf_counter() - start)
+    def one(index):
+        sample = {"index": index, "start_ns": time.perf_counter_ns()}
+        try:
+            download(local, origin, "off", None, timings=sample)
+        except (OSError, http.client.HTTPException, EOFError, AssertionError) as error:
+            # Avoid printing socket addresses, response bodies or account data.
+            sample["error"] = type(error).__name__
+        finally:
+            sample["closed_ns"] = time.perf_counter_ns()
+        return sample
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=options.workers) as pool:
-        list(pool.map(one, range(2 * options.workers)))
+        warm = list(pool.map(one, range(2 * options.workers)))
         dropped0, blocked0, listener0 = udp_losses(port)
         cpu0, rss0 = sample(pid)
         start = time.perf_counter()
@@ -156,17 +192,14 @@ def measure(local, origin, pid, port, options):
         elapsed = time.perf_counter() - start
         cpu, rss = sample(pid)
     dropped, blocked, listener = udp_losses(port)
-    times = sorted(t[0] for t in samples)
-    full = sorted(t[1] for t in samples)
-    return dict(listener_drops=listener - listener0, udp_receive_drops=dropped - dropped0, udp_send_errors=blocked - blocked0,
-                full_p95_ms=round(full[math.ceil(.95 * len(full)) - 1], 3), full_max_ms=round(full[-1], 3),
-                mib_s=round(len(times) / elapsed, 3), p50_ms=round(statistics.median(times), 3),
-                p95_ms=round(times[math.ceil(.95 * len(times)) - 1], 3), max_ms=round(times[-1], 3),
-                cpu_ms_per_mib=round(1000 * (cpu - cpu0) / len(times), 4),
-                rss_start_mib=round(rss0, 2), rss_end_mib=round(rss, 2))
+    return dict(listener_drops=listener - listener0, udp_receive_drops=dropped - dropped0,
+                udp_send_errors=blocked - blocked0, warmup_failures=sum("error" in s for s in warm),
+                rss_start_mib=round(rss0, 2), rss_end_mib=round(rss, 2),
+                **summarize(samples, elapsed, cpu - cpu0, options.samples))
 
 
 def compare(root, origin, options):
+    failures = 0
     sb = Path(os.environ["SING_BOX_BIN"]).resolve()
     labels = options.server or ["baseline", "candidate", "sing-box"]
     with contextlib.ExitStack() as stack:
@@ -190,13 +223,18 @@ def compare(root, origin, options):
                         order.reverse()
                     for label in order:
                         local, pid = active[label]
+                        metrics = measure(local, origin, pid, servers[label][1][protocol + "_port"], options)
+                        failures += metrics["failures"] + metrics["warmup_failures"]
                         print(json.dumps(dict(protocol=protocol, server=label, iteration=n + 1,
                                               count=options.count, workers=options.workers,
-                                              **measure(local, origin, pid, servers[label][1][protocol + "_port"], options))), flush=True)
+                                              **metrics)), flush=True)
+    return failures
 
 
-if __name__ == "__main__":
+def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--samples", action="store_true",
+                        help="include per-request monotonic timestamps in nanoseconds and failure types")
     parser.add_argument("--count", type=int, default=40)
     parser.add_argument("--rounds", type=int, default=6)
     parser.add_argument("--workers", type=int, default=2)
@@ -219,6 +257,11 @@ if __name__ == "__main__":
         with http.server.ThreadingHTTPServer((HOST, 0), Origin) as server:
             threading.Thread(target=server.serve_forever, daemon=True).start()
             try:
-                compare(Path(tmp), server.server_port, options)
+                if compare(Path(tmp), server.server_port, options):
+                    raise SystemExit("one or more VPN benchmark requests failed")
             finally:
                 server.shutdown()
+
+
+if __name__ == "__main__":
+    main()

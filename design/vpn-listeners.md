@@ -44,3 +44,19 @@ python3 e2e-tests/tests/benchmark_vpn_compare.py --count 40 --workers 2 --rounds
 To compare all six managed listeners including the authenticated HTTPS proxy, add `--managed-baseline --protocol https --protocol ss --protocol trojan --protocol wireguard --protocol hysteria2 --protocol tuic`. The HTTPS client connects directly to the loopback origin through CONNECT, since HTTP headers are available only after tunnel setup. The five other clients exercise hostname sniffing.
 
 Use identical release profiles and machines for both builds. All services relay to the same HTTP origin with inspection off. Each sample warms up the connection path and verifies every 1 MiB download. Rotate service order between rounds. The JSON lines report header and complete-download latency, aggregate throughput, process CPU time per MiB, resident memory and kernel UDP drops. Report per-round variation and repeat suspected regressions at other concurrency levels. UDP receive losses include the test clients. The listener counter covers just the server port. Timing on a shared CPU is sensitive to scheduling and should be kept separate from WAN measurements.
+
+Use `--samples` to include request indices, monotonic nanosecond marks and
+error classes for the measured requests. The marks are comparable within a
+run and do not represent wall-clock time. Each interval is computed within
+one successful request before sorting. `headers_to_last_p95_ms` measures
+header parsing completion to the last body read. `body_p95_ms` starts at
+the first body read. `last_p95_ms` excludes validation and socket cleanup.
+The historical `full_p95_ms` includes both. `first_body_p95_ms` measures
+time to the first application body byte. P99 is null below 100 successes.
+
+Measured failures count toward attempts and elapsed time. Only verified MiB
+count toward throughput. Warmup errors are reported separately. Expected
+request errors do not cancel other workers or later rounds. Any measured or
+warmup failure causes a nonzero exit after the run. With the VPN test
+dependencies installed, run the timing tests on loopback with
+`python3 e2e-tests/tests/test_vpn_benchmark_timings.py`.
