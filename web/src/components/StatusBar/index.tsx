@@ -7,7 +7,7 @@ import {
   type CSSProperties,
   type KeyboardEvent,
 } from "react";
-import { useNavigate } from "react-router-dom";
+import { Link, useNavigate } from "react-router-dom";
 import { theme, Tooltip, Popover, Switch, notification } from "antd";
 import { ArrowUpOutlined, ArrowDownOutlined } from "@ant-design/icons";
 import { useShallow } from "zustand/react/shallow";
@@ -650,55 +650,69 @@ const StatusBar = memo(function StatusBar() {
 
         <div style={styles.separator} />
 
-        <div style={styles.item}>
-          <ArrowUpOutlined style={styles.rateUp} />
-          <span style={styles.valueRate}>{uploadRate}</span>
-        </div>
+        <Link
+          to="/settings?tab=metrics"
+          style={{ ...styles.item, gap: styles.container.gap, color: "inherit" }}
+          title={t("settings.observe.analysis")}
+          data-testid="statusbar-analysis"
+        >
+          <div style={styles.item}>
+            <ArrowUpOutlined style={styles.rateUp} />
+            <span style={styles.valueRate}>{uploadRate}</span>
+          </div>
 
-        <div style={styles.item}>
-          <ArrowDownOutlined style={styles.rateDown} />
-          <span style={styles.valueRate}>{downloadRate}</span>
-        </div>
+          <div style={styles.item}>
+            <ArrowDownOutlined style={styles.rateDown} />
+            <span style={styles.valueRate}>{downloadRate}</span>
+          </div>
 
-        <div style={styles.separator} />
+          <div style={styles.separator} />
 
-        <div style={styles.item}>
-          <span style={styles.label}>{t("app.statusBar.totalLabel")}</span>
-          <span style={styles.valueTraffic}>{totalTraffic}</span>
-        </div>
+          <div style={styles.item}>
+            <span style={styles.label}>{t("app.statusBar.totalLabel")}</span>
+            <span style={styles.valueTraffic}>{totalTraffic}</span>
+          </div>
 
-        <div style={styles.separator} />
+          <div style={styles.separator} />
+        </Link>
 
-        <div style={styles.item}>
-          <span style={styles.label}>{t("app.statusBar.connLabel")}</span>
-          <span style={styles.valueNumber}>
-            {metrics?.active_connections ?? 0}
-          </span>
-        </div>
+        <Link
+          to="/settings?tab=metrics&view=health"
+          style={{ ...styles.item, gap: styles.container.gap, color: "inherit" }}
+          title={t("settings.observe.health")}
+          data-testid="statusbar-health"
+        >
+          <div style={styles.item}>
+            <span style={styles.label}>{t("app.statusBar.connLabel")}</span>
+            <span style={styles.valueNumber}>
+              {metrics?.active_connections ?? 0}
+            </span>
+          </div>
 
-        <div style={styles.item}>
-          <span style={styles.label}>{t("app.statusBar.reqLabel")}</span>
-          <span style={styles.valueNumber}>{metrics?.total_requests ?? 0}</span>
-        </div>
+          <div style={styles.item}>
+            <span style={styles.label}>{t("app.statusBar.reqLabel")}</span>
+            <span style={styles.valueNumber}>{metrics?.total_requests ?? 0}</span>
+          </div>
 
-        <div style={styles.separator} />
+          <div style={styles.separator} />
 
-        <div style={styles.item}>
-          <span style={styles.label}>{t("app.statusBar.memLabel")}</span>
-          <span style={styles.valueMem}>{memoryUsage}</span>
-        </div>
+          <div style={styles.item}>
+            <span style={styles.label}>{t("app.statusBar.memLabel")}</span>
+            <span style={styles.valueMem}>{memoryUsage}</span>
+          </div>
 
-        <div style={styles.item}>
-          <span style={styles.label}>{t("app.statusBar.cpuLabel")}</span>
-          <span style={styles.valueCpu}>{cpuUsage}</span>
-        </div>
+          <div style={styles.item}>
+            <span style={styles.label}>{t("app.statusBar.cpuLabel")}</span>
+            <span style={styles.valueCpu}>{cpuUsage}</span>
+          </div>
 
-        <div style={styles.separator} />
+          <div style={styles.separator} />
 
-        <div style={styles.item}>
-          <span style={styles.label}>{t("app.statusBar.uptimeLabel")}</span>
-          <span style={styles.valueUptime}>{uptime}</span>
-        </div>
+          <div style={styles.item}>
+            <span style={styles.label}>{t("app.statusBar.uptimeLabel")}</span>
+            <span style={styles.valueUptime}>{uptime}</span>
+          </div>
+        </Link>
 
         {overview?.system?.version && (
           <>

@@ -55,12 +55,152 @@ try {
     if ((await page.locator("html").getAttribute("data-theme")) !== theme)
       await page.getByTestId("theme-toggle").click();
     await expect(page.locator("html")).toHaveAttribute("data-theme", theme);
+    await page.mouse.move(1, 1);
+    await page.evaluate(async () => {
+      await Promise.allSettled(
+        document
+          .getAnimations()
+          .filter((a) => a instanceof CSSTransition)
+          .map((a) => a.finished),
+      );
+    });
     await expect(rows).toHaveCount(2);
     if (process.env.BIFROST_VPN_SCREENSHOTS)
       await page.screenshot({
         path: process.env.BIFROST_VPN_SCREENSHOTS + "/" + theme + ".png",
       });
   }
+  // Use the shipped Settings route and backend. Only the interrupted refresh
+  // below is synthetic. The identity and counts come from real relay traffic.
+  await page.setViewportSize({ width: 1440, height: 940 });
+  await page.goto(
+    "http://127.0.0.1:" + port + "/_bifrost/settings?tab=metrics",
+  );
+  const usage = page.getByTestId("usage-panel");
+  const totals = page.getByTestId("usage-totals");
+  const tab = (name) => page.getByRole("tab", { name, exact: true });
+  await expect(tab("流量分析")).toHaveAttribute("aria-selected", "true");
+  await expect(usage.locator("tbody")).toContainText("gateway-phone");
+  await expect(totals.getByText("80.0 B", { exact: true })).toHaveCount(2);
+  await expect(totals.locator("strong").last()).toHaveText("2");
+  for (const theme of ["light", "dark"]) {
+    if ((await page.locator("html").getAttribute("data-theme")) !== theme)
+      await page.getByTestId("theme-toggle").click();
+    await expect(page.locator("html")).toHaveAttribute("data-theme", theme);
+    await page.mouse.move(1, 1);
+    await page.evaluate(async () => {
+      await Promise.allSettled(
+        document
+          .getAnimations()
+          .filter((a) => a instanceof CSSTransition)
+          .map((a) => a.finished),
+      );
+    });
+    await expect(usage.locator("canvas")).toBeVisible();
+    if (process.env.BIFROST_VPN_SCREENSHOTS)
+      await page.screenshot({
+        path:
+          process.env.BIFROST_VPN_SCREENSHOTS +
+          "/observability-" +
+          theme +
+          ".png",
+      });
+  }
+  const group = async (name) =>
+    usage
+      .locator(".ant-segmented-item")
+      .filter({ hasText: name })
+      .first()
+      .click();
+  for (const [name, text, count] of [
+    ["账号", "trojan/alice", 2],
+    ["客户端 IP", "127.0.0.1", 2],
+    ["目标网站或 IP", "localhost", 1],
+    ["设备", "gateway-phone", 2],
+  ]) {
+    await group(name);
+    const filter = usage.getByPlaceholder("筛选统计项");
+    await filter.fill(text);
+    const button = usage.getByRole("button", { name: text, exact: true });
+    await expect(button).toBeVisible();
+    await button.click();
+    await expect(page.getByTestId("observation-scope")).toContainText(text);
+    expect(new URL(page.url()).search).not.toContain(encodeURIComponent(text));
+    await expect(rows).toHaveCount(count);
+    if (count === 1) await expect(rows).toContainText("TCP");
+    await page.getByText("返回流量分析", { exact: false }).click();
+    await expect(filter).toHaveValue(text);
+  }
+  // The name column stays accessible even when the table scrolls.
+  await page.setViewportSize({ width: 390, height: 710 });
+  const scroller = page.locator(".settings-tabs > .ant-tabs-content-holder");
+  const horizontal = usage.locator(".ant-table-content");
+  const phone = usage.getByRole("button", {
+    name: "gateway-phone",
+    exact: true,
+  });
+  await phone.scrollIntoViewIfNeeded();
+  await horizontal.evaluate((el) => {
+    el.scrollLeft = 180;
+  });
+  await expect
+    .poll(() => scroller.evaluate((el) => el.scrollTop))
+    .toBeGreaterThan(40);
+  await phone.click();
+  await expect(rows).toHaveCount(2);
+  await expect(rows.first()).toBeInViewport();
+  if (process.env.BIFROST_VPN_SCREENSHOTS)
+    await page.screenshot({
+      path: process.env.BIFROST_VPN_SCREENSHOTS + "/network-narrow.png",
+    });
+  await rows.first().dblclick({ position: { x: 42, y: 10 } });
+  await expect(page.getByTestId("traffic-detail-pane")).toBeVisible();
+  await page.getByRole("button", { name: "返回连接列表" }).click();
+  await expect(rows.first()).toBeInViewport();
+  await page.getByText("返回流量分析", { exact: false }).click();
+  await expect(phone).toBeVisible();
+  await expect.poll(() => horizontal.evaluate((el) => el.scrollLeft)).toBe(180);
+  await expect
+    .poll(() => scroller.evaluate((el) => el.scrollTop))
+    .toBeGreaterThan(40);
+  await page.setViewportSize({ width: 1280, height: 900 });
+  await page.route("**/_bifrost/api/metrics/usage", (route) => route.abort(), {
+    times: 1,
+  });
+  await expect(page.getByTestId("usage-failure")).toBeVisible();
+  await expect(usage.locator("tbody")).toContainText("gateway-phone");
+  await expect(page.getByTestId("usage-failure")).toBeHidden();
+  await tab("协议与应用").click();
+  const breakdown = page.getByTestId("metrics-breakdown");
+  for (const name of ["HTTP", "HTTPS", "隧道", "WS", "WSS", "H3", "SOCKS5"])
+    await expect(
+      breakdown.locator("tbody").getByText(name, { exact: true }),
+    ).toBeVisible();
+  for (const [label, path] of [
+    ["应用", "apps"],
+    ["代理主机", "hosts"],
+  ]) {
+    const ready = page.waitForResponse(
+      (r) => r.url().includes("/api/metrics/" + path) && r.status() === 200,
+    );
+    await breakdown.getByText(label, { exact: true }).first().click();
+    await ready;
+  }
+  await tab("运行状况").click();
+  await expect(
+    page.getByTestId("metrics-health").locator("canvas"),
+  ).toHaveCount(2);
+  await expect(page.getByTestId("metrics-health")).toContainText("保留记录");
+  await page.getByTestId("observation-performance").click();
+  await expect(
+    page.getByTestId("settings-performance-super-mode"),
+  ).toHaveAttribute("aria-checked", "true");
+  await page.setViewportSize({ width: 2370, height: 970 });
+  await page.goto("http://127.0.0.1:" + port + "/_bifrost/traffic");
+  await expect(rows).toHaveCount(2);
+  console.error(
+    "PASS Settings observability, four Network scopes, refresh recovery, protocol/app/host tables, health charts",
+  );
   const udp = page
     .getByTestId("toolbar-quick-filters")
     .getByText("UDP", { exact: true });

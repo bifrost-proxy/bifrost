@@ -118,6 +118,7 @@ export default function Toolbar({
 
   return (
     <div
+      className="traffic-toolbar"
       style={{
         display: "flex",
         alignItems: "center",

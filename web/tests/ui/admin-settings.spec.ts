@@ -626,7 +626,7 @@ test("Network 超级性能模式保留流量列表、筛选和详情并可打开
       )
       .not.toBe("none");
     await openPage(page, "settings?tab=metrics");
-    await page.getByRole("tab", { name: "Live traffic", exact: true }).click();
+    await expect(page.getByRole("tab", { name: "Traffic analysis", exact: true })).toHaveAttribute("aria-selected", "true");
     const usage = page.getByTestId("usage-panel");
     await expect(usage).toContainText("All traffic");
     for (const group of ["Account", "Device", "Destination", "Client IP"]) {
@@ -635,6 +635,12 @@ test("Network 超级性能模式保留流量列表、筛选和详情并可打开
         ["Account", "Device"].includes(group) ? "Unassigned" : "127.0.0.1",
       );
     }
+    await usage.locator(".ant-segmented-item").filter({ hasText: "Device" }).click();
+    await usage.getByRole("button", { name: "Unassigned", exact: true }).click();
+    await expect(page.getByTestId("observation-scope")).toContainText("Unassigned");
+    await expect(page.getByTestId("traffic-table")).toContainText("memory-only-marker");
+    await page.getByRole("button", { name: /Back to traffic analysis/ }).click();
+    await usage.locator(".ant-segmented-item").filter({ hasText: "Client IP" }).click();
     await usage.getByPlaceholder("Filter rows").fill("not-a-real-ip");
     await expect(usage.locator("tbody")).not.toContainText("127.0.0.1");
   } finally {

@@ -45,6 +45,14 @@
     background 180ms ease;
 }
 
+.statLink {
+  color: inherit;
+}
+.statLink::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+}
 .statCard::after {
   content: "";
   position: absolute;

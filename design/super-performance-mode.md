@@ -33,7 +33,7 @@ Ordinary mode can persist its own traffic before and after the switch.
 
 `GET /_bifrost/api/metrics/usage` returns process-local totals and independent
 breakdowns by account, bound device, destination and source IP. Settings →
-Metrics → Live traffic refreshes each second while visible. Existing traffic
+Observability → Traffic analysis refreshes each second while visible. Existing traffic
 statistics describe retained records. Usage survives eviction and resets on
 clear-all or restart. Deleting selected rows leaves totals intact.
 
@@ -88,6 +88,28 @@ synthetic request headers.
 Verify via [VPN Network scenarios](../human_tests/vpn-network-flows.md),
 unit tests of lifecycle, filters and retention, actual TCP/UDP
 clients, chained loopback Bifrost instances and the Edge Network page.
+
+## Settings and Network
+
+The existing `settings?tab=metrics` route opens the usage table and a bounded
+60-second rate series. Activity and status bar traffic links open this view.
+Resource and request links open runtime health. The mode indicator links to
+the existing Performance setting without changing it. Return from Network
+restores selection, search, sorting, pagination and both scroll offsets.
+A single request runs while the analysis view is
+visible. Abort on hide, back off on failure and leave gaps across interruptions.
+Neither the historical CPU samples nor the proxy byte counters are VPN rates.
+The protocol matrix, application and proxy host tables share a second view.
+Runtime health owns CPU and memory history, sorted and deduplicated by time.
+
+Keep one drill-down in tab memory. Only a random reference enters the route.
+Network applies it together with existing filters on retained and pushed rows.
+Match devices on VPN snapshots and include anonymous HTTP in the unassigned
+bucket. Avoid guessing a missing device for authenticated inspected requests.
+Use the ingress protocol and exact username
+for composite account labels. Never expand an overflow bucket to all traffic.
+A missing reference on refresh shows a return action. This view does not add
+a persistence layer or attempt to correlate labels across relays.
 
 ## Verification
 

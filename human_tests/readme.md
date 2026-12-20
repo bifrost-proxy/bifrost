@@ -245,6 +245,7 @@
 | [memory-sqlite-cache-optimization.md](./memory-sqlite-cache-optimization.md) | SQLite Cache Size 与内存优化 | 6 | SQLite cache_size 降低、读连接池缩减、metadata_cache LRU 化后的功能回归与内存验证 |
 | [process-attribution.md](./process-attribution.md) | 客户端进程识别 | 6 | 独立全局开关、跨文件顺序、CLI 与 Edge 设置持久化、同连接归因和 TLS 策略 |
 | [process-resolution-performance.md](./process-resolution-performance.md) | 进程识别与原生证书缓存性能 | 12 | macOS 连续新连接与按策略查询、 复用真实 Admin 路由决策跳过进程识别、外部 Admin-like path 防误伤、专用诊断计数、共享 HTTP Client、HTTP/SOCKS/tunnel 连接级解析、跨连接 snapshot generation、16,384 硬容量与 18k 高基数真实连接压力 |
+| [observability.md](./observability.md) | 设置中的观测 | 2 | 三节点用量、四维筛选联动 Network、刷新恢复、协议对比、运行状况和旧入口回归 |
 | [vpn-network-flows.md](./vpn-network-flows.md) | 未解密 VPN 的 Network 列表 | 4 | 本地三节点、Edge 组合筛选、同 IP 多设备与未绑定、多目标 UDP、五协议两种模式和 HTTP 回归 |
 | [super-performance-mode.md](./super-performance-mode.md) | Super Performance Mode | 4 | HTTP 内存记录与规则、VPN 多账号和设备用量、实时网速、清空与流式转发、Edge 亮暗主题和四维统计、本机负载对照 |
 

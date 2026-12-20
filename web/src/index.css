@@ -346,6 +346,21 @@ mark.mark-current {
   }
 }
 
+@media (max-width: 1024px) {
+  #root:has(.rules-island-default) .traffic-observation {
+    padding-top: 52px;
+  }
+
+  .traffic-toolbar {
+    overflow-x: auto;
+    white-space: nowrap;
+  }
+
+  .traffic-toolbar > * {
+    min-width: max-content;
+  }
+}
+
 .settings-tabs > .ant-tabs-nav {
   flex: 0 0 auto;
 }

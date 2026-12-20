@@ -127,6 +127,18 @@ async function mockActivityApi(
       });
       return;
     }
+    if (apiPath === "/metrics/history") {
+      await fulfillJson(route, [pushedOverview?.metrics ?? activityMetricsSnapshot()]);
+      return;
+    }
+    if (apiPath === "/metrics/usage") {
+      await fulfillJson(route, {
+        window_seconds: 3,
+        total: { requests: 12, flows: 2, upload_bytes: 80, download_bytes: 120, upload_bps: 0, download_bps: 0 },
+        accounts: [], devices: [], hosts: [], client_ips: [],
+      });
+      return;
+    }
     if (apiPath === "/metrics") {
       await fulfillJson(route, pushedOverview?.metrics ?? activityMetricsSnapshot());
       return;
@@ -434,11 +446,12 @@ test("Metrics charts unmount off tab and return with history", async ({
     ]),
   );
   await page.goto("/_bifrost/settings?tab=metrics");
+  await page.getByRole("tab", { name: "Runtime health" }).click();
   const charts = page.locator(".settings-tabs .echarts-for-react canvas");
   await expect(charts).toHaveCount(2);
   await page.getByRole("tab", { name: /Proxy/ }).click();
   await expect(charts).toHaveCount(0);
-  await page.getByRole("tab", { name: /Metrics/ }).click();
+  await page.getByRole("tab", { name: /Observability/ }).click();
   await expect(charts).toHaveCount(2);
 });
 
@@ -460,13 +473,25 @@ test("Metrics and status bar consume authoritative server fields", async ({
   await mockActivityStatisticsWebSocket(page);
 
   await page.goto("/_bifrost/settings?tab=metrics");
-  await expect(page.getByText("Performance Metrics", { exact: true })).toBeVisible();
+  await expect(page.getByRole("heading", { name: "Observability" })).toBeVisible();
+  await page.getByRole("tab", { name: "Runtime health" }).click();
   await expect(page.getByText("5,028", { exact: true }).first()).toBeVisible();
   await expect(page.getByText("4,321", { exact: true }).first()).toBeVisible();
 
   const statusBar = page.getByTestId("status-bar");
   await expect(statusBar).toContainText("Total:2.0 KB");
   await expect(statusBar).toContainText("Req:4321");
+  await statusBar.getByTestId("statusbar-analysis").click();
+  await expect(page.getByTestId("usage-panel")).toBeVisible();
+  await statusBar.getByTestId("statusbar-health").click();
+  await expect(page.getByTestId("metrics-health")).toBeVisible();
+  await page.goto("/_bifrost/activity");
+  const cards = page.getByTestId("activity-stat-card");
+  await cards.getByRole("link", { name: "Upload", exact: true }).click();
+  await expect(page.getByTestId("usage-panel")).toBeVisible();
+  await page.goBack();
+  await cards.getByRole("link", { name: "Active Connections", exact: true }).click();
+  await expect(page.getByTestId("metrics-health")).toBeVisible();
 });
 
 test("Activity tab is first, default, data-rich, and animated on hover", async ({

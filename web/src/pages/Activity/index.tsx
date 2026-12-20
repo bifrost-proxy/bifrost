@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { useNavigate } from "react-router-dom";
+import { Link, useNavigate } from "react-router-dom";
 import { useShallow } from "zustand/react/shallow";
 import { CheckOutlined, CopyOutlined } from "@ant-design/icons";
 import { getActiveSummary, type ActiveRuleItem } from "../../api/rules";
@@ -26,6 +26,7 @@ interface ActivityStat {
   value: string;
   caption: string;
   color: string;
+  view?: "usage" | "health";
 }
 
 const formatBytes = (bytes: number): string => {
@@ -206,6 +207,7 @@ export default function Activity() {
   const stats: ActivityStat[] = [
     {
       label: t("activity.statActiveConnections"),
+      view: "health",
       value: liveConnections.toLocaleString(),
       caption: t("activity.statApps", {
         count: traffic.availableClientApps.length.toLocaleString(),
@@ -214,18 +216,21 @@ export default function Activity() {
     },
     {
       label: t("activity.statUpload"),
+      view: "usage",
       value: formatRate(metricSnapshot?.bytes_sent_rate ?? 0),
       caption: formatBytes(totalUpload),
       color: "#6256ff",
     },
     {
       label: t("activity.statDownload"),
+      view: "usage",
       value: formatRate(metricSnapshot?.bytes_received_rate ?? 0),
       caption: formatBytes(totalDownload),
       color: "#14b8d5",
     },
     {
       label: t("activity.statRequests"),
+      view: "health",
       value: totalRequests.toLocaleString(),
       caption: `${(metricSnapshot?.qps ?? 0).toFixed(2)} QPS`,
       color: "#32c766",
@@ -253,7 +258,17 @@ export default function Activity() {
           {stats.map((stat) => (
             <article className={styles.statCard} key={stat.label} data-testid="activity-stat-card">
               <div className={styles.statHeader}>
-                <span>{stat.label}</span>
+                {stat.view ? (
+                  <Link
+                    className={styles.statLink}
+                    to={stat.view === "usage" ? "/settings?tab=metrics" : "/settings?tab=metrics&view=health"}
+                    title={t(stat.view === "usage" ? "settings.observe.analysis" : "settings.observe.health")}
+                  >
+                    {stat.label}
+                  </Link>
+                ) : (
+                  <span>{stat.label}</span>
+                )}
                 <span className={styles.statDot} style={{ color: stat.color, backgroundColor: stat.color }} />
               </div>
               <div

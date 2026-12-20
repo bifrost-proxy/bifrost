@@ -1,3 +1,4 @@
+import { testObservation } from "./observation";
 import type { TrafficSummary, ToolbarFilters, FilterCondition } from "../types";
 import type { TrafficRecordsMutation } from "./trafficStoreTypes";
 import {
@@ -147,6 +148,9 @@ const matchRecord = (
   for (const cond of compiledConditions) {
     let fieldValue = "";
     switch (cond.field) {
+      case "observation":
+        if (!testObservation(cond.valueLower, record)) return false;
+        continue;
       case "url":
         fieldValue = `${record.host || ""}${record.path || ""}`;
         break;
