@@ -158,3 +158,50 @@ async fn serve_inside_stream_without_tcp_listener() {
     assert!(text.starts_with("HTTP/1.1 200") && text.contains("example.org"));
     assert!(!text.contains("tablet") && !text.contains("sg.test"));
 }
+
+#[tokio::test]
+async fn private_feeds_follow_identity_cache_and_revocation() {
+    let dir = tempfile::tempdir().unwrap();
+    let center = Arc::new(Center::open(dir.path()));
+    let mut d = doc();
+    d.bindings.push(Binding {
+        user: "other".into(),
+        ..d.bindings.last().unwrap().clone()
+    });
+    d.assignments=serde_json::from_value(json!([{"protocol":"tuic","user":"tablet","rules":[{"pattern":"private.test","target":"reject"}]}])).unwrap();
+    center.publish(0, d.clone()).unwrap();
+    let feed = TuicRuleFeed::new(center.clone(), "tablet");
+    for query in [
+        "policy=a",
+        "policy=local&rule=local",
+        "policy=reject&set=media",
+        "policy=reject&user=other",
+    ] {
+        assert_eq!(
+            feed.response(&get(&format!("/v1/rules?{query}"))).status(),
+            400
+        );
+    }
+    let mut req = get("/v1/rules?policy=reject");
+    let r = feed.response(&req);
+    req.headers_mut()
+        .insert(header::IF_NONE_MATCH, r.headers()[header::ETAG].clone());
+    assert_eq!(
+        body(r).await["rules"][0]["domain_suffix"],
+        json!(["private.test"])
+    );
+    assert_eq!(feed.response(&req).status(), 304);
+    let other = TuicRuleFeed::new(center.clone(), "other");
+    assert_eq!(body(other.response(&req)).await["rules"], json!([]));
+    assert_eq!(
+        center.stats()["fetches"]["tuic/tablet"]["policy:reject"]["revision"],
+        1
+    );
+    d.bindings[2].target = "deny".into();
+    center.publish(1, d).unwrap();
+    assert_eq!(feed.response(&req).status(), 404);
+    assert_eq!(
+        center.stats()["fetches"]["tuic/tablet"]["policy:reject"]["revision"],
+        1
+    );
+}

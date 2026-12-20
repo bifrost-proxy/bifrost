@@ -2,15 +2,42 @@
 
 # Policy Center
 
-Open Policies in WebUI or use the CLI. Both use the admin API at `/_bifrost/api/policy`. Edits stay in a draft until publication. New connections pick up the published revision. Store only credential references here. Keep secrets and subscription tokens out of the document.
+Open Settings → Policies in WebUI or use the CLI. Both use the admin API at `/_bifrost/api/policy`. Edits stay in a draft until publication. New connections pick up the published revision. Store only credential references here. Keep secrets and subscription tokens out of the document.
 
 ## Issue a device account
 
-Open **Policies → Accounts** on the loopback admin page. Use an SSH local forward to administer a remote instance. Choose **New account**, name the device, then select a protocol and server exit. **Policy rules** follows published routes. A fixed node or **Server direct** changes the exit only for traffic that enters the tunnel.
+Open **Settings → Policies → Accounts** on the loopback admin page. Use an SSH local forward to administer a remote instance. Choose **New account**, name the device, then select a protocol and server exit. **Policy rules** follows published routes. A fixed node or **Server direct** changes the exit only for traffic that enters the tunnel.
 
 Use one account per device. Active TUIC, Hysteria 2, Trojan, multi-user Shadowsocks 2022 AES and WireGuard listeners are supported. WireGuard also requires an existing TUIC listener on the same host. Its separate TUIC credential permits rule downloads only. Startup accounts are read-only here. Adjust their exits in **Bindings**. Creation, disabling, reset and deletion take effect immediately. Reimport after a reset. Traffic totals cover the current process lifetime. The table shows the last client IP and estimates WireGuard presence from activity in the last three minutes.
 
 Choose **QR & files**, check the public host and click **Generate profile**. Use the scanner in sing-box for Apple or send a private copy of the `.bpf` or `.json` file. All three contain the same credentials. Reset the account after disclosure. The sing-box 1.14 profile defaults to direct connections. Only listed destinations use the tunnel. Five rule sets refresh every 15 minutes over the authenticated tunnel at `rules.bifrost.invalid`. Publish inline entries for this feed. Remote SRS-only sets have no inline entries.
+
+## Account policies
+
+Under Shared plans, add ordered domain suffix or IP/CIDR rules. Under Account policies, select an authenticated identity, attach a plan and optionally add overrides. Save the draft, validate and publish. Each field uses the first match in account order, then plan order, then template defaults. A plan does not grant access. Bootstrap TUIC users require an auto binding. Fixed exits take precedence on the server. Existing clients keep the five shared feeds. Import the new template once for account rules.
+
+Save these objects as plan.json and account.json. Replace phone-id with the actual account ID, without a password.
+
+```json
+{"id":"family","rules":[{"pattern":"example.org","target":"gateway","dns":"global","no_quic":true},{"pattern":"192.0.2.7","target":"reject"}]}
+```
+
+```json
+{"protocol":"tuic","user":"phone-id","plan":"family","rules":[{"pattern":"voice.example.org","target":"local","dns":"system","ipv4_only":true,"no_quic":false}]}
+```
+
+```bash
+bifrost policy show
+bifrost policy put plans plan.json --revision 4
+bifrost policy put assignments account.json --revision 5
+bifrost policy stats
+bifrost policy history
+bifrost policy rollback 4 --revision 6
+```
+
+Use actual revisions. Each put publishes one complete record. Use policy publish for an atomic document update. Each plan or account allows 256 unique patterns. Targets are local (on-device), gateway (proxy), reject, direct (gateway egress), or an existing node ID. DNS accepts cn, global, system or fakeip. An explicit real resolver overrides FakeIP. ipv4_only suppresses AAAA, HTTPS and SVCB at the account layer. False clears a plan restriction without changing template defaults. DNS controls require domains. no_quic affects UDP 443 only. Default networks and noncanonical CIDRs are rejected.
+
+Authenticated streams select a role via the policy parameter. Requests cannot specify another identity. Keep private rules outside shared sets. Rule delivery shows per-role response times and revisions since startup, including 304. Independent pulls can briefly mix revisions and cannot confirm activation. Revocation stops later pulls without erasing cached rules. Credentials, DNS addresses and OS-level TUN exclusions stay local.
 
 ## Register an existing gateway
 

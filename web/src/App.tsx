@@ -15,7 +15,6 @@ import { importBifrostFileContent } from "./components/BifrostFileDropZone";
 import PendingAuthModal from "./components/PendingAuthModal";
 import PendingIpTlsModal from "./components/PendingIpTlsModal";
 import PairingApprovalModal from "./components/PairingApprovalModal";
-import Policy from "./pages/Policy";
 import Rules from "./pages/Rules";
 import Traffic from "./pages/Traffic";
 import TrafficDetailPage from "./pages/TrafficDetailPage";
@@ -329,7 +328,7 @@ function AppShell({ desktopPlatform }: { desktopPlatform: ReturnType<typeof getD
                   <Route path="traffic" element={<Traffic />} />
                   <Route path="replay" element={<Replay />} />
                   <Route path="rules" element={<Rules />} />
-                  <Route path="policy" element={<Policy />} />
+                  <Route path="policy" element={<Navigate to="/settings?tab=policy" replace />} />
                   <Route path="values" element={<Values />} />
                   <Route path="scripts" element={<Scripts />} />
                   <Route path="ai/*" element={<AI />} />
@@ -368,7 +367,7 @@ function AppShell({ desktopPlatform }: { desktopPlatform: ReturnType<typeof getD
                   <Route path="traffic" element={<Traffic />} />
                   <Route path="replay" element={<Replay />} />
                   <Route path="rules" element={<Rules />} />
-                  <Route path="policy" element={<Policy />} />
+                  <Route path="policy" element={<Navigate to="/settings?tab=policy" replace />} />
                   <Route path="values" element={<Values />} />
                   <Route path="scripts" element={<Scripts />} />
                   <Route path="ai/*" element={<AI />} />

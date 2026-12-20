@@ -8,7 +8,27 @@ export const collections = [
 ] as const;
 export type Collection = (typeof collections)[number];
 export type Entity = Record<string, string | string[] | null>;
-export type Policy = Record<Collection, Entity[]>;
+export interface AccountRule {
+  pattern: string;
+  target?: string | null;
+  dns?: string | null;
+  ipv4_only?: boolean | null;
+  no_quic?: boolean | null;
+}
+export interface Plan {
+  id: string;
+  rules: AccountRule[];
+}
+export interface Assignment {
+  protocol: string;
+  user: string;
+  plan?: string | null;
+  rules: AccountRule[];
+}
+export type Policy = Record<Collection, Entity[]> & {
+  plans?: Plan[];
+  assignments?: Assignment[];
+};
 export interface Snapshot {
   revision: number;
   document: Policy;
@@ -50,6 +70,26 @@ export function parseDraft(text: string): Policy {
     )
   )
     throw Error("Expected nodes, sets, groups, routes and bindings arrays");
+  for (const key of ["plans", "assignments"]) {
+    const rows = doc[key];
+    if (
+      rows !== undefined &&
+      (!Array.isArray(rows) ||
+        rows.some(
+          (row) =>
+            !row ||
+            (key === "plans"
+              ? typeof row.id !== "string"
+              : typeof row.user !== "string" ||
+                typeof row.protocol !== "string") ||
+            !Array.isArray(row.rules) ||
+            row.rules.some(
+              (r: AccountRule) => !r || typeof r.pattern !== "string",
+            ),
+        ))
+    )
+      throw Error("Invalid " + key);
+  }
   return doc;
 }
 export function move(rows: Entity[], index: number, offset: number) {
@@ -62,6 +102,7 @@ export function move(rows: Entity[], index: number, offset: number) {
 }
 
 export interface Observed {
+  fetches?: Record<string, Record<string, { revision: number; time: number }>>;
   revision: number;
   accounts: Record<
     string,

@@ -9,7 +9,7 @@ fn read(path: &Path) -> Result<Value> {
 }
 fn update(mut doc: Value, kind: &str, entry: Value) -> Result<Value> {
     let keys: &[&str] = match kind {
-        "bindings" => &["protocol", "user"],
+        "bindings" | "assignments" => &["protocol", "user"],
         "routes" => &["set"],
         _ => &["id"],
     };

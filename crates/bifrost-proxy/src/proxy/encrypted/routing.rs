@@ -589,7 +589,7 @@ impl Scoped {
         // protocols never need this extra lookup to send a TCP status.
         let managed = self.policies.devices.target(self.protocol, &self.user);
         let by_name = self.protocol == "hysteria2"
-            && !snapshot.document.routes.is_empty()
+            && (!snapshot.document.routes.is_empty() || !snapshot.document.assignments.is_empty())
             && (managed.as_deref() == Some("auto")
                 || snapshot.document.bindings.iter().any(|binding| {
                     binding.protocol == self.protocol
@@ -605,7 +605,9 @@ impl Scoped {
                 .unwrap_or_default()
                 .trim_matches(['[', ']']);
             let d = match managed.as_deref() {
-                Some(t) => snapshot.document.decide_target(t, host),
+                Some(t) => snapshot
+                    .document
+                    .decide_account(self.protocol, &self.user, t, host),
                 None => snapshot.document.decide(self.protocol, &self.user, host),
             };
             self.policies

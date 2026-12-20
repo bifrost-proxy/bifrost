@@ -5,6 +5,8 @@ import json
 import os
 from pathlib import Path
 import secrets
+import socket
+import struct
 import subprocess
 import tempfile
 import time
@@ -138,6 +140,65 @@ def run(folder, binary, sb):
         for path in sources:
             fetch(path, 304, etag=phone_tags[path])
             assert fetch(path) == fetch(path, proxy=tablet_socks)
+        # The authenticated account selects the feed, never a request argument.
+        path = folder / "row.json"
+        path.write_text(json.dumps(dict(id="team", rules=[
+            dict(pattern="voice.test", target="gateway", dns="global", no_quic=True),
+            dict(pattern="mapped.test", dns="fakeip"),
+            dict(pattern="192.0.2.0/24", target="reject")])))
+        assert cli("put", "plans", path, "--revision", "5")["revision"] == 6
+        for rev, user in enumerate([uid, tablet], 6):
+            own = [dict(pattern="private.voice.test", target="local", dns="system",
+                        no_quic=False, ipv4_only=True)] if user == uid else []
+            path.write_text(json.dumps(dict(protocol="tuic", user=user, plan="team", rules=own)))
+            assert cli("put", "assignments", path, "--revision", str(rev))["revision"] == rev + 1
+        private = "rules?policy=local"
+        fetch(private + "&user=" + uid, 400, proxy=tablet_socks)
+        fetch("rules?set=team", 404, proxy=tablet_socks)
+        assert fetch(private)["rules"] == [dict(domain_suffix=["private.voice.test"])]
+        assert fetch("rules?policy=reject")["rules"] == [dict(ip_cidr=["192.0.2.0/24"])]
+        assert cli("explain", "--protocol", "tuic", "--user", uid, "--host", "192.0.2.1")["target"] == "deny"
+        roles = ["system", "cn", "fakeip", "ipv4", "allow-quic", "tcp", "global", "gateway", "local", "reject"]
+        for role in roles:
+            resource = "rules?policy=" + role
+            own, shared = fetch(resource), fetch(resource, proxy=tablet_socks)
+            assert "private.voice.test" not in json.dumps(shared)
+            if role in ("global", "gateway", "tcp"):
+                assert own["rules"][0]["rules"][1]["invert"]
+            if role in ("system", "local", "ipv4", "allow-quic"):
+                assert not shared["rules"] and own["rules"]
+        # Exercise the shipped DNS and routing actions against non-empty feeds.
+        template = ROOT / "crates/bifrost-admin/src/policy/devices/sing-box.json"
+        profile = json.loads(template.read_text())
+        dns_port = free_port()
+        profile.pop("experimental")
+        profile["route"].pop("auto_detect_interface")
+        profile["outbounds"].append(outbound)
+        profile["inbounds"] = [dict(type="direct", listen=HOST, listen_port=dns_port,
+                                    override_address="1.1.1.1", override_port=53)]
+        for prefix, param, names in [("account", "policy", roles), ("policy", "rule", BUCKETS)]:
+            profile["route"]["rule_set"].extend(
+                dict(type="remote", tag=f"{prefix}-{name}", format="source",
+                     url=BASE + f"rules?{param}={name}", http_client="rules-gateway",
+                     update_interval="15m") for name in names)
+        config.write_text(json.dumps(profile))
+        with running(folder, [sb, "run", "-c", config], dns_port):
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+                sock.settimeout(3)
+                for name, kind, expected in [("private.voice.test", 28, 0), ("mapped.test", 1, 1)]:
+                    labels = b"".join(bytes([len(s)]) + s.encode() for s in name.split("."))
+                    raw = struct.pack("!6H", 123, 256, 1, 0, 0, 0) + labels + struct.pack("!BHH", 0, kind, 1)
+                    sock.sendto(raw, (HOST, dns_port))
+                    answer = sock.recv(2048)
+                    assert answer[3] & 15 == 0 and int.from_bytes(answer[6:8], "big") == expected
+                    if expected:
+                        assert answer[-4:-2] == bytes([198, 18])
+        reads = cli("stats")["fetches"]
+        for user in users:
+            assert reads["tuic/" + user]["policy:system"]["revision"] == 8
+        assert cli("rollback", "5", "--revision", "8")["revision"] == 9
+        assert fetch(private)["rules"] == []
+        print("PASS account overrides, inherited groups, IP decisions, identity isolation and delivery ledger")
         print("PASS TUIC revocation persisted after restart and access restored", flush=True)
 
 

@@ -108,6 +108,10 @@ pub(super) fn profile(
         "type":"remote","tag":format!("policy-{rule}"),"format":"source","http_client":"rules-gateway","update_interval":"15m",
         "url":format!("http://rules.bifrost.invalid/v1/rules?client=sing-box&format=source&rule={rule}")
     })));
+    config["route"]["rule_set"].as_array_mut().unwrap().extend(super::super::account::ROLES.map(|role|json!({
+        "type":"remote","tag":format!("account-{role}"),"format":"source","http_client":"rules-gateway","update_interval":"15m",
+        "url":format!("http://rules.bifrost.invalid/v1/rules?client=sing-box&format=source&policy={role}")
+    })));
     let bytes = encode(&r.name, &config)?;
     Ok(json!({"config":config,"bpf":STANDARD.encode(&bytes),"frames":frames(&bytes)}))
 }

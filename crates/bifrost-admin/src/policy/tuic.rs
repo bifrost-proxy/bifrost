@@ -30,6 +30,7 @@ pub struct TuicRuleFeed {
 struct Query {
     client: Client,
     format: Format,
+    policy: Option<String>,
     rule: Option<Rule>,
     set: Option<String>,
 }
@@ -104,15 +105,29 @@ impl Entries {
     }
 }
 
-fn render(doc: &Document, uri: &hyper::Uri) -> Result<Vec<u8>, StatusCode> {
+fn render(
+    doc: &Document,
+    uri: &hyper::Uri,
+    protocol: &str,
+    user: &str,
+) -> Result<(String, Vec<u8>), StatusCode> {
     use StatusCode as Status;
     if uri.path() != "/v1/rules" {
         return Err(Status::NOT_FOUND);
     }
     let q: Query = serde_urlencoded::from_str(uri.query().unwrap_or_default())
         .map_err(|_| Status::BAD_REQUEST)?;
+    if let Some(role) = q.policy {
+        if q.rule.is_some() || q.set.is_some() {
+            return Err(Status::BAD_REQUEST);
+        }
+        let bytes = doc
+            .project(protocol, user, &role)
+            .ok_or(Status::BAD_REQUEST)?;
+        return Ok((format!("policy:{role}"), bytes));
+    }
     let mut entries = Entries::default();
-    match (q.rule, q.set) {
+    let role = match (q.rule, q.set) {
         (None, Some(name)) => {
             let set = doc
                 .sets
@@ -125,6 +140,7 @@ fn render(doc: &Document, uri: &hyper::Uri) -> Result<Vec<u8>, StatusCode> {
             for e in &set.entries {
                 entries.add(e, true);
             }
+            "named".to_string()
         }
         (Some(rule), None) => {
             let groups: HashMap<_, _> = doc
@@ -144,12 +160,25 @@ fn render(doc: &Document, uri: &hyper::Uri) -> Result<Vec<u8>, StatusCode> {
                     }
                 }
             }
+            format!(
+                "shared:{}",
+                match rule {
+                    Rule::Gateway => "gateway",
+                    Rule::Local => "local",
+                    Rule::Tcp => "tcp",
+                    Rule::Fakeip => "fakeip",
+                    Rule::Ipv4 => "ipv4",
+                }
+            )
         }
         _ => return Err(Status::BAD_REQUEST),
-    }
-    Ok(match (q.client, q.format) {
-        (Client::SingBox, Format::Source) => entries.sing_box_source(),
-    })
+    };
+    Ok((
+        role,
+        match (q.client, q.format) {
+            (Client::SingBox, Format::Source) => entries.sing_box_source(),
+        },
+    ))
 }
 impl TuicRuleFeed {
     pub fn new(center: Arc<Center>, user: &str) -> Self {
@@ -188,13 +217,15 @@ impl TuicRuleFeed {
             *res.status_mut() = StatusCode::NOT_FOUND;
             return res;
         };
-        let body = match render(doc, req.uri()) {
+        let (role, body) = match render(doc, req.uri(), self.protocol, &self.user) {
             Ok(body) => body,
             Err(status) => {
                 *res.status_mut() = status;
                 return res;
             }
         };
+        self.center
+            .record_fetch(self.protocol, &self.user, &role, view.revision);
         let tag = format!("\"{:x}\"", Sha256::digest(&body));
         res.headers_mut()
             .insert(header::ETAG, tag.parse().expect("hex digest"));

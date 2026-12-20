@@ -11,6 +11,8 @@ use std::{
     path::{Path, PathBuf},
     sync::Arc,
 };
+mod account;
+pub use account::{Assignment, Override, Plan};
 pub mod devices;
 mod profile;
 mod tuic;
@@ -27,6 +29,8 @@ pub struct Document {
     pub groups: Vec<Group>,
     pub routes: Vec<Route>,
     pub bindings: Vec<Binding>,
+    pub plans: Vec<Plan>,
+    pub assignments: Vec<Assignment>,
 }
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
@@ -201,14 +205,19 @@ impl Document {
                 return Err(format!("Invalid binding {}", b.user));
             }
         }
-        Ok(())
+        self.validate_accounts()
     }
     pub fn decide<'a>(&'a self, protocol: &str, user: &str, host: &str) -> Decision<'a> {
         let binding = self
             .bindings
             .iter()
             .find(|b| b.protocol == protocol && b.user == user);
-        self.decide_target(binding.map_or("inherit", |b| b.target.as_str()), host)
+        self.decide_account(
+            protocol,
+            user,
+            binding.map_or("inherit", |b| b.target.as_str()),
+            host,
+        )
     }
     pub fn decide_target<'a>(&'a self, mut target: &'a str, host: &str) -> Decision<'a> {
         if !matches!(target, "inherit" | "auto" | "direct" | "deny")
@@ -265,6 +274,7 @@ pub struct Center {
     path: PathBuf,
     current: RwLock<Arc<View>>,
     writer: Mutex<()>,
+    fetches: Mutex<account::Ledger>,
     // Bounded by the current set of authenticated bindings, reset on publication.
     observed: Mutex<std::collections::BTreeMap<String, Observation>>,
 }
@@ -290,7 +300,7 @@ impl Center {
     }
     fn stats(&self) -> Value {
         let counts = self.observed.lock();
-        json!({"revision":self.view().revision,"accounts":&*counts})
+        json!({"revision":self.view().revision,"accounts":&*counts,"fetches":&*self.fetches.lock()})
     }
 
     pub fn open(dir: &Path) -> Self {
@@ -315,6 +325,7 @@ impl Center {
             current: RwLock::new(Arc::new(state)),
             writer: Mutex::new(()),
             observed: Default::default(),
+            fetches: Default::default(),
         }
     }
     pub fn view(&self) -> Arc<View> {
@@ -404,7 +415,7 @@ impl Center {
                 }
                 let managed = self.devices.target(&protocol, &user);
                 let d = match managed.as_deref() {
-                    Some(t) => v.document.decide_target(t, &host),
+                    Some(t) => v.document.decide_account(&protocol, &user, t, &host),
                     None => v.document.decide(&protocol, &user, &host),
                 };
                 Ok(json!(d))

@@ -65,3 +65,19 @@ it("exports only the selected account by POST and preserves the binary profile",
     profile.config,
   );
 });
+
+it("round-trips plan rules and rejects broken account drafts", () => {
+  const base = { bindings: [], routes: [], sets: [], nodes: [], groups: [] };
+  const draft = {
+    ...base,
+    plans: [{ id: "home", rules: [{ pattern: "a.test", no_quic: false }] }],
+    assignments: [{ protocol: "tuic", user: "phone", plan: "home", rules: [] }],
+  };
+  expect(parseDraft(JSON.stringify(draft))).toEqual(draft);
+  for (const invalid of [
+    { plans: {} },
+    { plans: [{ id: "x", rules: [{}] }] },
+    { assignments: [{ user: "x", rules: [] }] },
+  ])
+    expect(() => parseDraft(JSON.stringify({ ...base, ...invalid }))).toThrow();
+});

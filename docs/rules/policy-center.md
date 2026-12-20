@@ -2,15 +2,42 @@
 
 # 策略中心
 
-WebUI 打开「策略中心」。CLI 和 WebUI 使用同一个管理接口 `/_bifrost/api/policy`。编辑器保存草稿时不会修改服务。点击「发布」后，新连接使用最新策略。策略文档只保存凭据引用。不要把密码、订阅令牌或带凭据的 URL 填进策略。
+WebUI 打开「设置 → 策略中心」。CLI 和 WebUI 使用同一个管理接口 `/_bifrost/api/policy`。编辑器保存草稿时不会修改服务。点击「发布」后，新连接使用最新策略。策略文档只保存凭据引用。不要把密码、订阅令牌或带凭据的 URL 填进策略。
 
 ## 给设备分配账号
 
-从本机回环地址打开「策略中心 → 设备账号」。远端实例可通过 SSH 端口转发访问管理页面。点击「新建账号」，填写设备名、协议和服务器出口。选择「按策略分流」可按已发布路由选择出口。选择「服务器直出」或指定节点只影响已进入隧道的流量。每台设备单独建号，便于撤销。
+从本机回环地址打开「设置 → 策略中心 → 设备账号」。远端实例可通过 SSH 端口转发访问管理页面。点击「新建账号」，填写设备名、协议和服务器出口。选择「按策略分流」可按已发布路由选择出口。选择「服务器直出」或指定节点只影响已进入隧道的流量。每台设备单独建号，便于撤销。
 
 当前支持已启用的 TUIC、Hysteria 2、Trojan、多用户 Shadowsocks 2022 AES 和 WireGuard。WireGuard 还需要同一服务器已有 TUIC 监听，供 sing-box 启动阶段拉取规则。该辅助凭据只允许读取规则。启动配置中的账号只读，可在「策略绑定」调整出口。新建账号、停用、重置和删除立即生效。重置后需要重新导入。流量统计按服务进程累计，可查看最近来源 IP。WireGuard 以最近三分钟内的活动估算在线状态。
 
-点击「扫码 / 下载」，核对服务器公网地址，然后点击「生成配置」。用 Apple 版 sing-box 自带扫码器扫描动态二维码，或私下发送 `.bpf` 或 `.json` 文件。三者包含相同的账号凭据，泄露后请立即重置。sing-box 1.14 配置默认直连，命中代理清单的流量才进入隧道。每 15 分钟通过认证隧道从 `rules.bifrost.invalid` 刷新五份规则。模板使用策略中心中已发布的内联条目，不能把仅含远程 SRS 的集合当作内联清单。
+点击「扫码 / 下载」，核对服务器公网地址，然后点击「生成配置」。用 Apple 版 sing-box 自带扫码器扫描动态二维码，或私下发送 `.bpf` 或 `.json` 文件。三者包含相同的账号凭据，泄露后请立即重置。sing-box 1.14 配置默认直连，命中代理清单的流量才进入隧道。每 15 分钟通过认证隧道从 `rules.bifrost.invalid` 刷新 5 份共享规则和 10 份账号规则。模板使用策略中心中已发布的内联条目，不能把仅含远程 SRS 的集合当作内联清单。
+
+## 账号策略
+
+在「共享方案」新增方案，按顺序填写域名后缀或 IP/CIDR。在「账号策略」选择已认证账号，关联方案，再按需添加覆盖项。保存到草稿后校验并发布。每个维度先查账号规则，再查共享方案，均取第一个匹配值。未指定时沿用原模板。账号由协议和用户 ID 共同标识，共享方案不授予登录权限。启动 TUIC 账号使用 auto 绑定。服务端的固定出口优先于按规则选点。旧版五份订阅仍可用，使用账号策略需一次性导入新模板。
+
+例如，把下面的两个 JSON 分别保存为 plan.json 和 account.json。用设备账号页中的真实 ID 替换 phone-id，不填密码。
+
+```json
+{"id":"family","rules":[{"pattern":"example.org","target":"gateway","dns":"global","no_quic":true},{"pattern":"192.0.2.7","target":"reject"}]}
+```
+
+```json
+{"protocol":"tuic","user":"phone-id","plan":"family","rules":[{"pattern":"voice.example.org","target":"local","dns":"system","ipv4_only":true,"no_quic":false}]}
+```
+
+```bash
+bifrost policy show
+bifrost policy put plans plan.json --revision 4
+bifrost policy put assignments account.json --revision 5
+bifrost policy stats
+bifrost policy history
+bifrost policy rollback 4 --revision 6
+```
+
+版本号仅作示例。put 立即发布一条完整记录。需要原子更新时用 policy publish 同时发布 plans 与 assignments。每个方案或账号最多 256 条，单层内同一目标只写一次。target 可填 local（设备直连）、gateway（走代理）、reject（拒绝）、direct（入口直出）或已有节点 ID。dns 可填 cn、global、system、fakeip，显式选择真实解析器可覆盖 FakeIP。ipv4_only 控制账号层的 AAAA、HTTPS 和 SVCB 空应答，false 取消方案限制但不改变基础模板。DNS 设置仅支持域名。no_quic 只影响 UDP 443。禁止默认网段和带主机位的 CIDR。
+
+新模板通过已认证隧道读取 policy 参数指定的角色，不能在请求中指定他人身份。身份专属内容不要放在全局 sets。下发状态展示本次启动以来各账号每个角色最近响应的时间和版本，包括 304。独立拉取期间可能短暂混用版本，拉取不代表已应用。停用设备可阻止后续拉取，无法清除手机缓存。设备密钥、DNS 地址、系统级 TUN 排除路由仍在本地。
 
 ## 从现有入口开始
 

@@ -66,7 +66,7 @@ def test_protocol(folder, sb, admin, protocol):
     bundle = change("export", id=uid, host=HOST)
     verify_file(bundle)
     cfg = bundle["config"]
-    assert cfg["route"]["final"] == "DIRECT" and len(cfg["route"]["rule_set"]) == 5
+    assert cfg["route"]["final"] == "DIRECT" and len(cfg["route"]["rule_set"]) == 15
     cfg_path = folder / "client.json"
     cfg_path.write_text(json.dumps(cfg))
     subprocess.run([sb, "check", "-c", cfg_path], cwd=folder, check=True, timeout=10)

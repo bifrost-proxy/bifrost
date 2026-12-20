@@ -106,3 +106,96 @@ test("issue, download and revoke an isolated device", async ({ page }) => {
   await confirm();
   await expect(row).toHaveCount(0);
 });
+
+test("settings redirects, vertical menu and account policy drafts", async ({
+  page,
+}) => {
+  await page.goto("/_bifrost/policy");
+  await expect(page).toHaveURL(/settings\?tab=policy/);
+  const tab = (name: string) => page.getByRole("tab", { name, exact: true });
+  await expect(page.getByRole("tab", { name: /Policies$/ })).toHaveAttribute(
+    "aria-selected",
+    "true",
+  );
+  const plans = tab("Shared plans");
+  await plans.click();
+  const box = await plans.boundingBox();
+  const status = await tab("Rule delivery").boundingBox();
+  expect(status!.y).toBeGreaterThan(box!.y);
+  await page.getByRole("button", { name: /Add$/ }).click();
+  const dialog = page.getByRole("dialog");
+  await dialog.locator("#id").fill("family-test");
+  await dialog.getByText("Add rule").click();
+  await dialog
+    .getByPlaceholder(/example.org \/ 192/)
+    .fill("family.example.org");
+  await dialog.locator("#rules_0_target").click();
+  await page
+    .locator(".ant-select-item-option-content")
+    .getByText("Device direct", { exact: true })
+    .click();
+  await dialog.getByText("Save to draft").click();
+  await expect(dialog).toBeHidden();
+  await expect(
+    page.getByRole("cell", { name: /^family-test\b/ }),
+  ).toBeVisible();
+  await page.getByRole("button", { name: "Validate" }).click();
+  await expect(page.getByText("Valid policy")).toBeVisible();
+  await page.getByRole("tab", { name: /Bindings/ }).click();
+  await page.getByRole("button", { name: /Add$/ }).click();
+  for (const [key, value] of [
+    ["protocol", "tuic"],
+    ["target", "auto"],
+  ]) {
+    await dialog.locator("#" + key).click();
+    await page
+      .locator(".ant-select-item-option-content:visible")
+      .getByText(value, { exact: true })
+      .click();
+  }
+  await dialog.locator("#user").fill("family-device");
+  await dialog.locator(".ant-btn-primary").click();
+  await expect(dialog).toBeHidden();
+  await expect(page.getByRole("cell", { name: "family-device" })).toBeVisible();
+  await tab("Account policies").click();
+  await expect(tab("Account policies")).toHaveAttribute(
+    "aria-selected",
+    "true",
+  );
+  await page.getByRole("button", { name: /Add$/ }).click();
+  await dialog.locator("#id").click();
+  await page
+    .locator(".ant-select-item-option-content:visible")
+    .filter({ hasText: "family-device" })
+    .click();
+  await dialog.locator("#plan").click();
+  await page
+    .locator(".ant-select-item-option-content:visible")
+    .getByText("family-test")
+    .click();
+  await dialog.getByText("Save to draft").click();
+  await expect(dialog).toBeHidden();
+  await expect(
+    page.getByRole("cell", { name: /^family-test\b/ }),
+  ).toBeVisible();
+  await page.getByRole("button", { name: "Publish", exact: true }).click();
+  await page.locator(".ant-popconfirm .ant-btn-primary").click();
+  await expect(page.getByText(/v\d+ · Published/)).toBeVisible();
+  await page.reload();
+  await tab("Account policies").click();
+  await expect(
+    page.getByRole("cell", { name: /^family-test\b/ }),
+  ).toBeVisible();
+  await page.emulateMedia({ colorScheme: "dark" });
+  await tab("Rule delivery").click();
+  await expect(page.getByText(/Fetches since restart/)).toBeVisible();
+  await tab("History").click();
+  await page.getByRole("button", { name: "Restore" }).first().click();
+  await page.locator(".ant-popconfirm .ant-btn-primary").click();
+  await tab("Shared plans").click();
+  await expect(page.getByRole("cell", { name: /^family-test\b/ })).toHaveCount(
+    0,
+  );
+  await page.setViewportSize({ width: 390, height: 800 });
+  await expect(page.getByRole("combobox", { name: "Policies" })).toBeVisible();
+});

@@ -2968,7 +2968,7 @@ pub enum PolicyCommands {
     },
     /// Register or replace a single entity (JSON file) and publish it atomically
     Put {
-        #[arg(value_parser=["nodes","sets","groups","routes","bindings"])]
+        #[arg(value_parser=["nodes","sets","groups","routes","bindings","plans","assignments"])]
         kind: String,
         file: PathBuf,
         #[arg(long)]

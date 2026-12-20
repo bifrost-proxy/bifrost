@@ -9,6 +9,7 @@ import {
 } from "antd";
 import {
   DashboardOutlined,
+  BranchesOutlined,
   CloudOutlined,
   GlobalOutlined,
   KeyOutlined,
@@ -63,6 +64,7 @@ import {
 } from "../../api/cert";
 import type { AppMetrics, HostMetrics, MetricsAggregateSummary } from "../../types";
 import { useWhitelistStore } from "../../stores/useWhitelistStore";
+import PolicyCenter from "../Policy";
 import ProxyTab from "./tabs/ProxyTab";
 import CertificateTab from "./tabs/CertificateTab";
 import MetricsTab from "./tabs/MetricsTab";
@@ -94,6 +96,7 @@ const MAX_BODY_PROBE_SECOND_NEAR_LEFT_LABEL_GAP_PX = 28;
 const VALID_TABS = [
   "proxy",
   "certificate",
+  "policy",
   "metrics",
   "access",
   "performance",
@@ -1364,6 +1367,15 @@ HTTPS Proxy: 127.0.0.1:${overview?.server.port || 9900}`;
           appSuggestions={appSuggestions}
         />
       ),
+    },
+    {
+      key: "policy",
+      label: (
+        <span>
+          <BranchesOutlined /> {t("app.navPolicy")}
+        </span>
+      ),
+      children: <PolicyCenter />,
     },
     {
       key: "certificate",

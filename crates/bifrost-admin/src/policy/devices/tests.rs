@@ -74,7 +74,7 @@ async fn five_protocol_lifecycle() {
         let p = apply(&center, export.clone()).unwrap();
         let cfg = &p["config"];
         assert_eq!(cfg["route"]["final"], "DIRECT");
-        assert_eq!(cfg["route"]["rule_set"].as_array().unwrap().len(), 5);
+        assert_eq!(cfg["route"]["rule_set"].as_array().unwrap().len(), 15);
         assert!(p["frames"].as_array().unwrap().len() > 1);
         assert!(cfg.to_string().contains(&account.secret));
         assert!(!cfg.to_string().contains("private-bootstrap"));
