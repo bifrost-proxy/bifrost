@@ -326,8 +326,10 @@ for startup_sensitive_test in \
   test_client_admin_cli.sh \
   test_process_resolution_performance.sh \
   test_super_performance_mode.sh \
+  test_startup_listener_readiness_e2e.sh \
   test_upgrade_tls_trust_e2e.sh; do
-  grep -Fq "\"$startup_sensitive_test\"" "$runner"
+  sed -n '/^  local STARTUP_SENSITIVE_TESTS=(/,/^  )/p' "$runner" |
+    grep -Fq "\"$startup_sensitive_test\""
 done
 for lifecycle_sensitive_test in \
   test_cli_start_interactive_restart_e2e.sh \

@@ -788,6 +788,7 @@ shell_test_runs_serial_in_parallel_shell_job() {
     test_body_cache_sync_cleanup_admin_api.sh|\
     test_process_resolution_performance.sh|\
     test_super_performance_mode.sh|\
+    test_startup_listener_readiness_e2e.sh|\
     test_upgrade_tls_trust_e2e.sh|\
     test_asr_model_autonomy.sh|\
     test_asr_task_pause_resume.sh|\
@@ -1291,6 +1292,9 @@ run_shell_tests_parallel() {
     "test_client_admin_cli.sh"
     "test_process_resolution_performance.sh"
     "test_super_performance_mode.sh"
+    # Exercise the occupied-port shutdown deadline without a simultaneous
+    # upgrade/restart or another sibling launching the same CLI.
+    "test_startup_listener_readiness_e2e.sh"
     "test_upgrade_tls_trust_e2e.sh"
   )
 
