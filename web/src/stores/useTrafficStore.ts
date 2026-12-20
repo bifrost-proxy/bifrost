@@ -116,6 +116,7 @@ export const useTrafficStore = create<TrafficState>()(
         autoScroll: true,
         newRecordsCount: 0,
         scrollTop: 0,
+        scrollAnchor: null,
         usePush: true,
         pushUnsubscribe: null,
         pushDeltaUnsubscribe: null,
@@ -1260,6 +1261,7 @@ export const useTrafficStore = create<TrafficState>()(
         },
 
         setScrollTop: (scrollTop: number) => set({ scrollTop }),
+        setScrollAnchor: (scrollAnchor) => set({ scrollAnchor }),
 
         setSelectedId: (id: string | undefined) => set({ selectedId: id }),
       };

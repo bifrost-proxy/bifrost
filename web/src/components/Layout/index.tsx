@@ -1,4 +1,9 @@
-import { Outlet, useNavigate, useLocation } from "react-router-dom";
+import {
+  Outlet,
+  useNavigate,
+  useLocation,
+  useNavigationType,
+} from "react-router-dom";
 import { theme, Badge } from "antd";
 import {
   GlobalOutlined,
@@ -27,7 +32,7 @@ import { usePairingRequestStore } from "../../stores/usePairingRequestStore";
 import { useNotificationStore } from "../../stores/useNotificationStore";
 import StatusBar from "../StatusBar";
 import MobileNavigation from "./MobileNavigation";
-import { useMobileLayout } from "./mobileLayout";
+import { useMobileNavigation } from "./mobileLayout";
 import MobileDeviceTrustPrompt from "../MobileDeviceTrustPrompt";
 import AvailabilityCheckNotificationCenter from "../AvailabilityCheckNotificationCenter";
 import { setNavigateCallback, type ReferenceLocation } from "../BifrostEditor";
@@ -56,9 +61,24 @@ interface MenuItem {
   hidden?: boolean;
 }
 
+const routeScrollPositions = new Map<string, number>();
+const MAX_ROUTE_SCROLL_ENTRIES = 64;
+
+function saveRouteScroll(key: string, scrollTop: number) {
+  routeScrollPositions.delete(key);
+  routeScrollPositions.set(key, scrollTop);
+  if (routeScrollPositions.size > MAX_ROUTE_SCROLL_ENTRIES) {
+    const oldestKey = routeScrollPositions.keys().next().value;
+    if (oldestKey !== undefined) {
+      routeScrollPositions.delete(oldestKey);
+    }
+  }
+}
+
 export default function AppLayout() {
   const navigate = useNavigate();
   const location = useLocation();
+  const navigationType = useNavigationType();
   const { token } = theme.useToken();
   const { t } = useI18n();
   const {
@@ -77,13 +97,49 @@ export default function AppLayout() {
     startPolling: startPairingPolling,
     stopPolling: stopPairingPolling,
   } = usePairingRequestStore();
-  const mobile = useMobileLayout();
+  const mobile = useMobileNavigation();
   const content = useRef<HTMLDivElement>(null);
-  // A WebKit overflow container retains the last route's scroll position.
-  // Reset just the route surface, before paint, never an editor or table.
+  const prevRouteRef = useRef<{ pathname: string; key: string }>({
+    pathname: location.pathname,
+    key: location.key,
+  });
+  useEffect(() => {
+    const element = content.current;
+    if (!element) return;
+    const routeKey = location.key;
+    const handleScroll = () => {
+      saveRouteScroll(routeKey, element.scrollTop);
+    };
+    element.addEventListener("scroll", handleScroll, { passive: true });
+    return () => {
+      saveRouteScroll(routeKey, element.scrollTop);
+      element.removeEventListener("scroll", handleScroll);
+    };
+  }, [location.key]);
   useLayoutEffect(() => {
-    if (mobile && content.current) content.current.scrollTop = 0;
-  }, [location.pathname, mobile]);
+    const prev = prevRouteRef.current;
+    if (prev.pathname === location.pathname) {
+      prevRouteRef.current = { pathname: location.pathname, key: location.key };
+      return;
+    }
+    prevRouteRef.current = { pathname: location.pathname, key: location.key };
+    const element = content.current;
+    if (!element) return;
+    if (navigationType === "POP" && routeScrollPositions.has(location.key)) {
+      const savedTop = routeScrollPositions.get(location.key) ?? 0;
+      element.scrollTop = savedTop;
+      const frame = window.requestAnimationFrame(() => {
+        if (content.current) {
+          content.current.scrollTop = Math.min(
+            savedTop,
+            Math.max(0, content.current.scrollHeight - content.current.clientHeight),
+          );
+        }
+      });
+      return () => window.cancelAnimationFrame(frame);
+    }
+    element.scrollTop = 0;
+  }, [location.key, location.pathname, navigationType]);
   const desktopEnabled = isDesktopShell();
   const desktopPlatform = getDesktopPlatform();
   const desktopCustomChrome =
@@ -185,7 +241,9 @@ export default function AppLayout() {
     layout: {
       display: "flex",
       flexDirection: "column",
-      height: mobile ? "var(--app-height, 100vh)" : "100vh",
+      height: desktopEnabled
+        ? "100vh"
+        : "var(--viewport-visible-bottom, var(--app-height, 100dvh))",
       width: "100vw",
       overflow: "hidden",
       position: "relative",
@@ -427,7 +485,14 @@ export default function AppLayout() {
   };
 
   return (
-    <div style={styles.layout} className={mobile ? "mobile-layout" : undefined}>
+    <div
+      style={styles.layout}
+      className={
+        [!desktopEnabled && "web-layout", mobile && "mobile-layout"]
+          .filter(Boolean)
+          .join(" ") || undefined
+      }
+    >
       {desktopEnabled && desktopPlatform === "macos" ? (
         <>
           <div style={styles.macTopWash} />

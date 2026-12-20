@@ -1,6 +1,6 @@
 import { useState, useRef, useCallback, useEffect } from "react";
 import type { ReactNode, CSSProperties } from "react";
-import { useMobileLayout } from "../Layout/mobileLayout";
+import { useCompactWorkspace } from "../Layout/mobileLayout";
 import { useI18n } from "../../i18n";
 import { Segmented, theme } from "antd";
 import { isMacDesktopShell } from "../../runtime";
@@ -28,11 +28,17 @@ export default function SplitPane({
 }: SplitPaneProps) {
   const { token } = theme.useToken();
   const { t } = useI18n();
-  const mobile = useMobileLayout();
+  const mobile = useCompactWorkspace();
   const [panel, setPanel] = useState<"list" | "detail">("list");
   useEffect(() => {
     if (selection || workspace !== "editor") setPanel("detail");
   }, [selection, workspace]);
+  useEffect(() => {
+    const frame = window.requestAnimationFrame(() => {
+      window.dispatchEvent(new Event("resize"));
+    });
+    return () => window.cancelAnimationFrame(frame);
+  }, [mobile, panel]);
   const macLeftTransparency =
     transparentLeftOnMacDesktop && isMacDesktopShell();
   const paneBackground = token.colorBgContainer;

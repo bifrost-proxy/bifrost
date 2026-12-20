@@ -877,6 +877,8 @@ export function createTrafficReconciliation(
           filterVersion: 0,
           initialized: false,
           selectedId: undefined,
+          scrollTop: 0,
+          scrollAnchor: null,
           historyLoading: false,
           catchingUp: false,
           recordsMutation: createRecordsMutation({

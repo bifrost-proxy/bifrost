@@ -8,6 +8,7 @@ import { defaultColumns } from "./trafficColumns";
 import { useTrafficColumnStore } from "../../stores/useTrafficColumnStore";
 import VirtualTrafficTable, {
   areTrafficRowPropsEqual,
+  resolveRestoredScrollTop,
 } from "./VirtualTrafficTable";
 
 const createRecord = (
@@ -93,6 +94,47 @@ describe("areTrafficRowPropsEqual", () => {
 
     expect(areTrafficRowPropsEqual(prev, resumed)).toBe(false);
     expect(areTrafficRowPropsEqual(prev, darkTheme)).toBe(false);
+  });
+});
+
+describe("resolveRestoredScrollTop", () => {
+  it("restores by business request id even after window items shift", () => {
+    const data = Array.from({ length: 40 }, (_, index) => ({
+      id: `REQ-${index + 20}`,
+    }));
+    const restored = resolveRestoredScrollTop({
+      data,
+      rowHeight: 36,
+      headerHeight: 36,
+      anchor: { id: "REQ-35", offset: 12, scrollTop: 180 },
+      selectedId: "REQ-35",
+      autoScroll: false,
+      fallbackScrollTop: 180,
+      maxScrollTop: 1200,
+    });
+    // REQ-35 is at index 15 -> 36 + 15 * 36 + 12 = 588 (not stale 180)
+    expect(restored).toEqual({
+      scrollTop: 588,
+      anchor: { id: "REQ-35", offset: 12 },
+    });
+  });
+
+  it("falls back to selectedId when anchor row was evicted and clamps to maxScrollTop", () => {
+    const data = [{ id: "REQ-50" }, { id: "REQ-51" }, { id: "REQ-52" }];
+    const restored = resolveRestoredScrollTop({
+      data,
+      rowHeight: 36,
+      headerHeight: 36,
+      anchor: { id: "REQ-1", offset: 4, scrollTop: 900 },
+      selectedId: "REQ-52",
+      autoScroll: true,
+      fallbackScrollTop: 900,
+      maxScrollTop: 80,
+    });
+    expect(restored).toEqual({
+      scrollTop: 80,
+      anchor: { id: "REQ-52", offset: 0 },
+    });
   });
 });
 

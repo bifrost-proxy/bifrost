@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState } from "react";
 import { useSearchParams } from "react-router-dom";
-import { Alert, Card, Spin, Typography } from "antd";
+import { Alert, Card, Spin, Typography, theme } from "antd";
 import {
   getSyncStatus,
   saveSyncSession,
@@ -67,6 +67,7 @@ type SyncLoginPhase = "loading" | "success" | "error";
 export default function SyncLogin() {
   const [searchParams] = useSearchParams();
   const { t } = useI18n();
+  const { token: themeToken } = theme.useToken();
   const token = useMemo(
     () => searchParams.get("token") || getTokenFromHash(),
     [searchParams],
@@ -123,11 +124,11 @@ export default function SyncLogin() {
     <div
       className="standalone-page sync-login"
       style={{
-        height: "var(--app-height, 100vh)",
+        height: "var(--viewport-visible-bottom, var(--app-height, 100dvh))",
         overflow: "auto",
         display: "grid",
         placeItems: "safe center",
-        background: "linear-gradient(180deg, #f4f7fb 0%, #eef2f8 100%)",
+        background: themeToken.colorBgLayout,
       }}
     >
       <Card style={{ width: "100%", maxWidth: 460 }}>
