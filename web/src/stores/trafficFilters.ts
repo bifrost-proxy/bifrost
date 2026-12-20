@@ -80,7 +80,10 @@ const matchRecord = (
   if (protocolSet.size > 0) {
     const protocol = record.protocol?.toUpperCase() || "";
     let matched = false;
-    if (protocolSet.has("H2") && protocol.includes("HTTP/2")) matched = true;
+    if ((protocol === "TCP" || protocol === "UDP") && protocolSet.has(protocol))
+      matched = true;
+    else if (protocolSet.has("H2") && protocol.includes("HTTP/2"))
+      matched = true;
     else if (
       protocolSet.has("HTTP") &&
       (protocol === "HTTP/1.0" || protocol === "HTTP/1.1")
@@ -103,7 +106,10 @@ const matchRecord = (
   if (statusSet.size > 0) {
     const status = record.status;
     let matched = false;
-    if (statusSet.has("error") && (status === 0 || status >= 500))
+    if (
+      statusSet.has("error") &&
+      ((status === 0 && !record.vpn) || status >= 500)
+    )
       matched = true;
     else if (statusSet.has("1xx") && status >= 100 && status < 200)
       matched = true;
@@ -159,6 +165,29 @@ const matchRecord = (
       case "client_app":
         fieldValue = record.client_app || "";
         break;
+      case "device_name":
+        fieldValue = record.vpn?.device_name ?? "";
+        break;
+      case "upload_bytes":
+      case "download_bytes": {
+        const bytes = record[cond.field];
+        const threshold = Number(cond.valueLower);
+        if (
+          bytes === undefined ||
+          !Number.isSafeInteger(threshold) ||
+          threshold < 0
+        )
+          return false;
+        if (
+          cond.operator === "gte"
+            ? bytes < threshold
+            : cond.operator === "lte"
+              ? bytes > threshold
+              : cond.operator !== "equals" || bytes !== threshold
+        )
+          return false;
+        continue;
+      }
       case "account_name":
         fieldValue = record.account_name || "";
         break;

@@ -54,6 +54,41 @@ clear-all or restart. Deleting selected rows leaves totals intact.
   A label above 512 bytes also goes to other. Active tunnels keep their counter
   references through clear-all and start contributing new bytes immediately.
 
+## Opaque VPN connections in Network
+
+An authenticated relay opens one memory-only row per TCP stream or UDP
+association and destination when performance mode is enabled. The lifetime is
+the relay's, including cancellation and idle teardown. A packet is not a row.
+Inspected HTTP streams continue through their normal request path. Snapshot
+the authenticated account, device label, client address, ingress and requested
+destination at creation. A name can come from the requested domain or the
+existing SNI / Host hint. Otherwise display the IP. Do not perform extra DNS
+lookups or infer identity from an IP. The WireGuard listener attaches its
+authenticated outer peer as the ingress and preserves the inner source for
+routing and the client tooltip. With a shared direct UDP socket the resolved
+peer is the accounting key. Aliases to that endpoint share its initial name.
+
+The traffic API exposes an optional `vpn` object with `device_name`, `client_port`,
+`target_port` and optional `tunnel_source`. Use `device_name`, `device_name_match`,
+`device_name_empty` and inclusive `upload_bytes_min/max` and
+`download_bytes_min/max` conditions on GET traffic or POST traffic/query.
+The effective connection state is `ss.is_open` in compact rows. Progress
+coalesces over 250 ms while the relay is active. On close the final counters
+are published immediately without waiting for a scheduled update.
+
+The existing relay meter feeds both aggregate counters and a bounded metadata
+window. Coalesce progress and flush the final byte totals at close. Update only
+the original in-memory ID, even across mode changes. A removed or evicted row
+cannot reappear on a late packet. Keep the listener's socket state independent
+of the WebSocket frame monitor. The existing Network page scanner combines
+identity, destination, transport and numeric byte filters on initial load,
+pagination and pushed updates. The flow has no stored payload, HTTP status or
+synthetic request headers.
+
+Verify via [VPN Network scenarios](../human_tests/vpn-network-flows.md),
+unit tests of lifecycle, filters and retention, actual TCP/UDP
+clients, chained loopback Bifrost instances and the Edge Network page.
+
 ## Verification
 
 See [runtime scenarios](../human_tests/super-performance-mode.md) for HTTP,

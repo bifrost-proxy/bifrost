@@ -331,7 +331,8 @@ pub(super) async fn prepare(
     wait_for_status: bool,
 ) -> io::Result<Next<Vec<u8>>> {
     let mut prefix = Vec::new();
-    let standard_port = matches!(target.port(), 80 | 443);
+    let port = target.port();
+    let standard_port = matches!(port, 80 | 443);
     let sniff = rules.network_features().sniff;
     let inspect = match peer {
         Some(p) if sniff != Some(false) && p.enabled().await => Some(p),
@@ -350,7 +351,7 @@ pub(super) async fn prepare(
             let route = finish_route(&mut target, ip)?;
             let upstream = timeout(CONNECT_TIMEOUT, dial_route(dns, target, None, route)).await??;
             return Ok(Next::Relay(
-                super::meter::Stream::new(upstream, peer, &host),
+                super::meter::Stream::new(upstream, peer, &host, port),
                 prefix,
             ));
         }
@@ -383,7 +384,7 @@ pub(super) async fn prepare(
         let host = hint.clone().unwrap_or_else(|| target.host());
         let upstream = dial(rules, dns, target, hint.as_deref()).await?;
         Ok(Next::Relay(
-            super::meter::Stream::new(upstream, peer, &host),
+            super::meter::Stream::new(upstream, peer, &host, port),
             prefix,
         ))
     })
@@ -403,6 +404,7 @@ pub(super) struct DatagramRouter {
     pub(super) replies: mpsc::Receiver<(Address, Vec<u8>)>,
     reported_unsupported: bool,
     direct_host: String,
+    direct_port: u16,
 }
 
 impl DatagramRouter {
@@ -417,6 +419,7 @@ impl DatagramRouter {
             replies,
             reported_unsupported: false,
             direct_host: String::new(),
+            direct_port: 0,
         }
     }
 
@@ -425,7 +428,12 @@ impl DatagramRouter {
         self
     }
     pub(super) fn direct_meter(&self) -> Option<bifrost_admin::usage::Meter> {
-        self.peer.as_ref().map(|peer| peer.flow(&self.direct_host))
+        self.peer.as_ref().map(|peer| {
+            peer.flow(
+                &self.direct_host,
+                bifrost_admin::usage::Transport::Udp(self.direct_port),
+            )
+        })
     }
     // Return only direct packets. Queued, tunneled or rejected packets must
     // never enter the direct DNS/socket path.
@@ -463,6 +471,7 @@ impl DatagramRouter {
         } else {
             (None, vec![])
         };
+        let original_port = target.port();
         let host = hint.map(str::to_owned).unwrap_or_else(|| target.host());
         let (rule, feedback) = upstream(rules, dns, &mut target, true, hint).await?;
         tracing::trace!(
@@ -471,6 +480,7 @@ impl DatagramRouter {
         );
         let Some(rule) = rule else {
             self.direct_host = host;
+            self.direct_port = original_port;
             return Ok(Some((target, held)));
         };
         if !proxy_transport::is_tunnel(&rule) {
@@ -496,7 +506,9 @@ impl DatagramRouter {
                     rx,
                     downstream: Downstream::Encrypted(
                         self.tx.clone(),
-                        self.peer.as_ref().map(|p| p.flow(&host)),
+                        self.peer.as_ref().map(|p| {
+                            p.flow(&host, bifrost_admin::usage::Transport::Udp(original_port))
+                        }),
                     ),
                 },
             );

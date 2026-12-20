@@ -1,10 +1,12 @@
 //! Process-local counters, independent of capture retention. Only authenticated
 //! bindings supply device names. A shared client IP is never a device identity.
+mod vpn;
 use crate::TrafficRecord;
 use lru::LruCache;
 use parking_lot::Mutex;
 use serde::Serialize;
 use std::{collections::HashMap, num::NonZeroUsize, sync::Arc, time::Instant};
+pub use vpn::Transport;
 
 const KEYS: usize = 4096;
 const WINDOW: usize = 3;
@@ -135,11 +137,15 @@ pub struct Snapshot {
 pub struct Meter {
     start: Instant,
     counters: [Counter; 5],
+    live: Option<Arc<vpn::Live>>,
 }
 impl Meter {
     pub fn add(&self, up: u64, down: u64) {
         if up == 0 && down == 0 {
             return;
+        }
+        if let Some(live) = &self.live {
+            live.add(up, down);
         }
         let second = self.start.elapsed().as_secs();
         for counter in &self.counters {
@@ -195,6 +201,7 @@ impl State {
         Meter {
             start: self.start,
             counters,
+            live: None,
         }
     }
     fn request(&mut self, id: &str, identity: Identity<'_>, flow: bool) {
@@ -212,6 +219,7 @@ impl State {
     }
 }
 
+#[derive(Clone, Copy)]
 pub struct Identity<'a> {
     pub account: Option<&'a str>,
     pub device: Option<&'a str>,

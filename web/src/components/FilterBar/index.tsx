@@ -7,7 +7,11 @@ import {
   Tooltip,
   Checkbox,
 } from "antd";
-import { PlusOutlined, DeleteOutlined, SearchOutlined } from "@ant-design/icons";
+import {
+  PlusOutlined,
+  DeleteOutlined,
+  SearchOutlined,
+} from "@ant-design/icons";
 import { useMemo } from "react";
 import type { FilterCondition } from "../../types";
 import { useI18n, type TFunction } from "../../i18n";
@@ -28,6 +32,13 @@ const getFieldOptions = (t: TFunction) => [
   { value: "method", label: t("traffic.filterBar.field.method") },
   { value: "client_app", label: t("traffic.filterBar.field.clientApp") },
   { value: "client_ip", label: t("traffic.filterBar.field.clientIp") },
+  { value: "account_name", label: t("traffic.column.account") },
+  { value: "device_name", label: t("traffic.column.device") },
+  { value: "upload_bytes", label: t("traffic.filterBar.field.uploadBytes") },
+  {
+    value: "download_bytes",
+    label: t("traffic.filterBar.field.downloadBytes"),
+  },
   { value: "listener_port", label: t("traffic.filterBar.field.port") },
   { value: "content_type", label: "Content-Type" },
 ];
@@ -40,6 +51,9 @@ const getOperatorOptions = (t: TFunction) => [
   { value: "is_empty", label: t("traffic.filterBar.operator.isEmpty") },
   { value: "is_not_empty", label: t("traffic.filterBar.operator.isNotEmpty") },
 ];
+
+const byteField = (field: string) =>
+  field === "upload_bytes" || field === "download_bytes";
 
 const styles = {
   container: {
@@ -116,7 +130,13 @@ export default function FilterBar({
           ? {
               ...f,
               field,
-              operator: field === "listener_port" ? "equals" : f.operator,
+              operator: byteField(field)
+                ? "gte"
+                : field === "listener_port"
+                  ? "equals"
+                  : byteField(f.field)
+                    ? "contains"
+                    : f.operator,
               value: "",
             }
           : f,
@@ -164,7 +184,8 @@ export default function FilterBar({
           size="small"
           disabled={disabled}
           filterOption={(inputValue, option) =>
-            option?.value.toLowerCase().includes(inputValue.toLowerCase()) ?? false
+            option?.value.toLowerCase().includes(inputValue.toLowerCase()) ??
+            false
           }
           allowClear
         />
@@ -182,20 +203,28 @@ export default function FilterBar({
           size="small"
           disabled={disabled}
           filterOption={(inputValue, option) =>
-            option?.value.toLowerCase().includes(inputValue.toLowerCase()) ?? false
+            option?.value.toLowerCase().includes(inputValue.toLowerCase()) ??
+            false
           }
           allowClear
         />
       );
     }
 
-    if (filter.field === "listener_port") {
+    if (filter.field === "listener_port" || byteField(filter.field)) {
       return (
         <Input
           value={filter.value}
           onChange={(e) => handleChange(filter.id, "value", e.target.value)}
           style={styles.valueInput}
-          placeholder={t("traffic.filterBar.portPlaceholder")}
+          placeholder={
+            byteField(filter.field)
+              ? "0 B"
+              : t("traffic.filterBar.portPlaceholder")
+          }
+          type={byteField(filter.field) ? "number" : "text"}
+          min={0}
+          step={1}
           size="small"
           disabled={disabled}
           inputMode="numeric"
@@ -254,7 +283,15 @@ export default function FilterBar({
           />
           <Select
             value={filter.operator}
-            options={operatorOptions}
+            options={
+              byteField(filter.field)
+                ? [
+                    { value: "gte", label: "≥" },
+                    { value: "equals", label: "=" },
+                    { value: "lte", label: "≤" },
+                  ]
+                : operatorOptions
+            }
             onChange={(value) => handleChange(filter.id, "operator", value)}
             style={styles.operatorSelect}
             placeholder={t("traffic.filterBar.operatorPlaceholder")}
@@ -274,6 +311,7 @@ export default function FilterBar({
               <Button
                 type="primary"
                 size="small"
+                aria-label={t("traffic.filterBar.addFilter")}
                 icon={<PlusOutlined />}
                 onClick={handleAdd}
               />

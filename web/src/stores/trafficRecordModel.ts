@@ -93,6 +93,8 @@ export const getDisplaySizeBytes = (
   record: TrafficSummary | undefined,
 ): number => {
   if (!record) return 0;
+  if (record.vpn)
+    return (record.upload_bytes ?? 0) + (record.download_bytes ?? 0);
   if (
     record.socket_status &&
     (record.response_size === 0 || record.socket_status.is_open)
@@ -103,7 +105,10 @@ export const getDisplaySizeBytes = (
 };
 
 export const isPendingRecord = (record: TrafficSummary): boolean => {
-  return record.status === 0 || record.socket_status?.is_open === true;
+  return (
+    (record.status === 0 && !record.vpn) ||
+    record.socket_status?.is_open === true
+  );
 };
 
 export const shouldReplaceRecord = (
@@ -116,6 +121,9 @@ export const shouldReplaceRecord = (
     existing.client_app !== next.client_app ||
     existing.client_pid !== next.client_pid ||
     existing.account_name !== next.account_name ||
+    existing.vpn?.device_name !== next.vpn?.device_name ||
+    existing.upload_bytes !== next.upload_bytes ||
+    existing.download_bytes !== next.download_bytes ||
     existing.has_rule_hit !== next.has_rule_hit ||
     existing.matched_rule_count !== next.matched_rule_count ||
     existing.matched_protocols.join("|") !== next.matched_protocols.join("|") ||
@@ -154,6 +162,7 @@ export const mergeIncrementalRecord = (
     client_app: next.client_app ?? existing.client_app,
     client_pid: next.client_pid ?? existing.client_pid,
     account_name: next.account_name ?? existing.account_name,
+    vpn: next.vpn ?? existing.vpn,
   };
 
   return preprocessTrafficRecord(merged);
@@ -170,7 +179,11 @@ export const preprocessTrafficRecord = (
 
   const methodColor = METHOD_COLORS[record.method?.toUpperCase()] || "default";
   const statusColor = getStatusColor(record.status);
-  const statusDotColor = getStatusDotColor(record.status);
+  const statusDotColor = record.vpn
+    ? record.socket_status?.is_open
+      ? STATUS_DOT_COLORS.success
+      : STATUS_DOT_COLORS.pending
+    : getStatusDotColor(record.status);
 
   const size = getDisplaySizeBytes(record);
   const displaySize = formatSize(size);
@@ -182,9 +195,11 @@ export const preprocessTrafficRecord = (
   const clientIp = record.client_ip || "";
   const hasApp = Boolean(clientApp);
   const clientDisplay = clientApp || clientIp || "-";
-  const clientTooltip = hasApp
-    ? `${clientApp} (PID: ${record.client_pid || "?"}, IP: ${clientIp || "?"})`
-    : clientIp || "-";
+  const clientTooltip = record.vpn?.tunnel_source
+    ? [clientIp, record.vpn.tunnel_source].join(" → ")
+    : hasApp
+      ? `${clientApp} (PID: ${record.client_pid || "?"}, IP: ${clientIp || "?"})`
+      : clientIp || "-";
 
   record._displayProtocol = displayProtocol;
   record._methodColor = methodColor;
@@ -215,6 +230,8 @@ export const mergeDetailWithSummary = (
 
   return {
     ...detail,
+    upload_bytes: summary.upload_bytes ?? detail.upload_bytes,
+    download_bytes: summary.download_bytes ?? detail.download_bytes,
     request_size: summary.request_size,
     response_size: summary.response_size,
     duration_ms: summary.duration_ms,
@@ -419,6 +436,7 @@ export const compactTrafficSummaryToTrafficSummary = (
     client_app: c.capp || undefined,
     client_pid: c.cpid || undefined,
     account_name: c.acct || undefined,
+    vpn: c.vpn,
     is_tunnel: (c.flags & FLAGS.IS_TUNNEL) !== 0,
     is_websocket: (c.flags & FLAGS.IS_WEBSOCKET) !== 0,
     is_sse: (c.flags & FLAGS.IS_SSE) !== 0,
@@ -428,7 +446,9 @@ export const compactTrafficSummaryToTrafficSummary = (
     matched_protocols: c.rp || [],
     frame_count: c.fc,
     socket_status: c.ss || undefined,
-    url: `${c.proto === "https" ? "https" : "http"}://${c.h}${c.p}`,
+    url: c.vpn
+      ? `${c.proto.toLowerCase()}://${c.h.includes(":") ? `[${c.h}]` : c.h}:${c.vpn.target_port}`
+      : `${c.proto === "https" ? "https" : "http"}://${c.h}${c.p}`,
     start_time: c.st,
     end_time: c.et || undefined,
   };

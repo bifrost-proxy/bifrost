@@ -15,10 +15,10 @@ pub(super) struct Stream {
     meter: Option<Meter>,
 }
 impl Stream {
-    pub(super) fn new(inner: ProxyStream, peer: Option<&Peer>, host: &str) -> Self {
+    pub(super) fn new(inner: ProxyStream, peer: Option<&Peer>, host: &str, port: u16) -> Self {
         Self {
             inner,
-            meter: peer.map(|p| p.flow(host)),
+            meter: peer.map(|p| p.flow(host, bifrost_admin::usage::Transport::Tcp(port))),
         }
     }
 }

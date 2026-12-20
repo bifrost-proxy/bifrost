@@ -102,6 +102,21 @@ def test_protocol(folder, sb, admin, protocol):
         label = next(item for item in usage["devices"] if item["name"] == device["name"])
         for key in ("flows", "upload_bytes", "download_bytes"):
             assert account[key] == label[key] > 0, (protocol, key)
+        with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(
+            f"http://{HOST}:{admin}/_bifrost/api/traffic?account_name={uid}&account_name_match=equals", timeout=5
+        ) as response:
+            flows = [r for r in json.load(response)["records"] if r.get("vpn")]
+        if os.environ.get("BIFROST_TEST_SUPER_PERFORMANCE") == "1":
+            assert len(flows) == 2 and {f["proto"] for f in flows} == {"TCP", "UDP"}, (protocol, flows)
+            assert all(f["acct"] == uid and f["cip"] == HOST and
+                       f["vpn"]["device_name"] == device["name"] and f["up"] == f["down"] == 40
+                       for f in flows), (protocol, flows)
+            if protocol == "wireguard":
+                assert all(f["vpn"]["tunnel_source"].startswith("10.77.") for f in flows)
+            assert sum(f["up"] for f in flows) == account["upload_bytes"]
+            assert sum(f["down"] for f in flows) == account["download_bytes"]
+        else:
+            assert not flows, "opaque flow capture must respect performance mode"
         change("rotate", id=uid)
         probe(socks, False, True, "IPv4", False, ipv4_target="192.0.2.33")
     change("edit", id=uid, name="tablet", target="direct")

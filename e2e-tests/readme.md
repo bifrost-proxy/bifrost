@@ -187,6 +187,8 @@ pnpm --dir ../web exec playwright test tests/ui/admin-rules-values.spec.ts \
 
 在仓库根目录将 `BIFROST_BIN` 指向待测二进制。运行 `bash e2e-tests/tests/test_super_performance_mode.sh` 验证 HTTP 元数据和磁盘隔离。使用支持 TLS 1.3 的 Python 3 运行 `python3 e2e-tests/tests/test_super_performance_usage.py`，以本机临时证书、三个临时 Trojan 账号和回环站点验证 TCP、UDP、设备归属、网速衰减、清空、SSE 和 WebSocket。无需外部 VPN 或账号。
 
+运行 `python3 -B e2e-tests/tests/test_vpn_network_flows.py` 启动三台同版本 Bifrost，以回环 TCP 和 UDP 验证两跳的账号、设备、来源、目的、连接状态、上下行字节、组合查询、汇总与磁盘隔离。安装 WebUI 依赖后设置 `BIFROST_VPN_EDGE=1` 可同时验证 Microsoft Edge 实时列表、筛选和刷新。可用 `PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH` 指向 Edge 可执行文件，用 `BIFROST_VPN_SCREENSHOTS` 指定截图目录。测试结束会关闭临时实例。
+
 要验证策略中心签发的设备账号，设置 `SING_BOX_BIN` 为本地 sing-box 可执行文件，运行 `python3 e2e-tests/tests/test_policy_devices.py` 和 `BIFROST_TEST_SUPER_PERFORMANCE=1 python3 e2e-tests/tests/test_policy_devices.py`。两次均使用回环 SOCKS 入口，逐一核对 TUIC、Hysteria 2、WireGuard、Trojan 和 Shadowsocks 的账号与设备用量、TCP/UDP 转发和撤销。
 
 ## Admin API 测试

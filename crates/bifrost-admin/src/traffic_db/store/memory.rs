@@ -61,6 +61,11 @@ fn cost(r: &TrafficRecord) -> usize {
     std::mem::size_of::<TrafficRecord>()
         + headers
         + rules
+        + r.account_name.as_ref().map_or(0, String::len)
+        + r.vpn
+            .as_ref()
+            .and_then(|v| v.device_name.as_ref())
+            .map_or(0, String::len)
         + r.host.len()
         + r.url.len()
         + r.path.len()
@@ -335,6 +340,18 @@ fn matches_record(p: &QueryParams, r: &TrafficRecord) -> bool {
         && p.is_sse.is_none_or(|v| v == r.is_sse)
         && p.is_h3.is_none_or(|v| v == r.is_h3)
         && p.is_tunnel.is_none_or(|v| v == r.is_tunnel)
+        && p.upload_bytes_min.is_none_or(|min| r.upload_bytes >= min)
+        && p.upload_bytes_max.is_none_or(|max| r.upload_bytes <= max)
+        && p.download_bytes_min
+            .is_none_or(|min| r.download_bytes >= min)
+        && p.download_bytes_max
+            .is_none_or(|max| r.download_bytes <= max)
+        && contains(
+            r.vpn.as_ref().and_then(|v| v.device_name.as_deref()),
+            &p.device_name,
+            p.device_name_match,
+            p.device_name_empty,
+        )
         && p.listener_port.is_none_or(|v| r.listener_port == v)
         && p.since_ms.is_none_or(|v| r.timestamp as i64 >= v)
         && p.until_ms.is_none_or(|v| r.timestamp as i64 <= v)

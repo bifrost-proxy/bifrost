@@ -175,6 +175,14 @@ def exercise(root):
                     with origin.accept()[0] as server:
                         server.settimeout(5)
                         assert read_exact(server, len(upload)) == upload
+                        deadline = time.monotonic() + 5
+                        while True:
+                            rows = api(f"traffic?account_name={user}")["records"]
+                            if len(rows) == 1 and rows[0]["up"] == len(upload):
+                                assert rows[0]["down"] == 0 and rows[0]["ss"]["is_open"]
+                                break
+                            assert time.monotonic() < deadline, "No live upload before response"
+                            time.sleep(.05)
                         server.sendall(download)
                         assert read_exact(stream, len(download)) == download
                         snapshot = api()
@@ -201,6 +209,20 @@ def exercise(root):
         assert totals("hosts") == {"localhost": (2, 24576, 49152), HOST: c}, snap
         assert totals("client_ips") == {HOST: (3, 24584, 49162)}, snap
         assert snap["total"]["requests"] == 0
+        deadline = time.monotonic() + 5
+        while True:
+            rows = api("traffic?limit=20")["records"]
+            if len(rows) == 3 and all(not r["ss"]["is_open"] for r in rows):
+                break
+            assert time.monotonic() < deadline, "VPN connections did not close"
+            time.sleep(.05)
+        assert {r["acct"]: (r["proto"], r["vpn"]["device_name"], r["up"], r["down"]) for r in rows} == {
+            "alice": ("TCP", "phone", 8192, 16384),
+            "bob": ("TCP", "tablet", 16384, 32768),
+            "guest": ("UDP", None, 8, 10),
+        }
+        assert all(r["cip"] == HOST and r["lp"] == listener for r in rows)
+        assert len(api("traffic?device_name_empty=true")["records"]) == 1
         print("PASS two TCP accounts and one UDP association, shared IP, exact bytes, live rates", flush=True)
         time.sleep(snap["window_seconds"] + .2)
         idle = api()
@@ -214,6 +236,17 @@ def exercise(root):
             origin.settimeout(5)
             addr = b"\x01" + socket.inet_aton(HOST) + origin.getsockname()[1].to_bytes(2, "big")
             with connect("guest", 3, addr) as stream:
+                # One association, two concurrent destinations. Repeated packets
+                # to the first one must not inflate its peer's counters.
+                with socket.socket(type=socket.SOCK_DGRAM) as other:
+                    other.bind((HOST, 0))
+                    other.settimeout(5)
+                    second = addr[:-2] + other.getsockname()[1].to_bytes(2, "big")
+                    stream.sendall(second + b"\x00\x03\r\nfoo")
+                    data, peer = other.recvfrom(4096)
+                    assert data == b"foo"
+                    other.sendto(b"bar", peer)
+                    assert read_exact(stream, 14) == second + b"\x00\x03\r\nbar"
                 for i in range(2):
                     stream.sendall(addr + b"\x00\x04\r\nping")
                     data, peer = origin.recvfrom(4096)
@@ -221,11 +254,23 @@ def exercise(root):
                     origin.sendto(b"pong!", peer)
                     assert read_exact(stream, 16) == addr + b"\x00\x05\r\npong!"
                     if i == 0:
+                        deadline = time.monotonic() + 5
+                        while True:
+                            flows = api("traffic?account_name=guest")["records"]
+                            live = {(r["vpn"]["target_port"], r["up"], r["down"])
+                                    for r in flows if r["ss"]["is_open"]}
+                            if live == {(int.from_bytes(second[-2:], "big"), 3, 3),
+                                        (origin.getsockname()[1], 4, 5)}:
+                                break
+                            assert time.monotonic() < deadline, live
+                            time.sleep(.05)
                         api("traffic", "DELETE")
                         assert api()["total"]["flows"] == 0
                 snap = api()
                 assert totals("accounts") == {"trojan/guest": (0, 4, 5)}, snap
                 assert totals("devices") == {None: (0, 4, 5)}
+        time.sleep(.35)
+        assert not api("traffic?limit=10")["records"]
         api("traffic", "DELETE")
         print("PASS idle rates and post-clear bytes on a live UDP association", flush=True)
         def change(action, **kwargs):

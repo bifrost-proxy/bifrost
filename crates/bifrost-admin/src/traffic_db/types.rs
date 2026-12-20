@@ -54,6 +54,8 @@ pub struct TrafficSummaryCompact {
     pub cpid: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub acct: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vpn: Option<crate::traffic::VpnFlowInfo>,
     pub flags: u32,
     pub fc: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -89,7 +91,12 @@ impl TrafficSummaryCompact {
         }
 
         let start_time = format_timestamp_ms(record.timestamp);
-        let end_time = if record.duration_ms > 0 {
+        let end_time = if record.duration_ms > 0
+            && !record
+                .socket_status
+                .as_ref()
+                .is_some_and(|s| record.vpn.is_some() && s.is_open)
+        {
             Some(format_timestamp_ms(record.timestamp + record.duration_ms))
         } else {
             None
@@ -118,6 +125,7 @@ impl TrafficSummaryCompact {
             capp: record.client_app.clone(),
             cpid: record.client_pid,
             acct: record.account_name.clone(),
+            vpn: record.vpn.clone(),
             flags,
             fc: record.frame_count,
             ss: record.socket_status.clone(),

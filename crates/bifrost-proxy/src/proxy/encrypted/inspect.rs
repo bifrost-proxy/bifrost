@@ -25,6 +25,8 @@ pub(crate) struct Inspector {
 pub(super) struct Peer {
     inspector: Arc<Inspector>,
     pub(super) client: SocketAddr,
+    // Keep routing and TLS decisions on the original inner address.
+    pub(super) ingress: Option<tokio::sync::watch::Receiver<Option<SocketAddr>>>,
     account: Option<String>,
     protocol: &'static str,
     rules: Arc<dyn RulesResolver>,
@@ -39,6 +41,7 @@ pub(super) fn peer(
     Some(Peer {
         inspector: inspector.as_ref()?.clone(),
         client,
+        ingress: None,
         protocol,
         account: (!name.is_empty()).then(|| name.into()),
         rules: rules.clone(),
@@ -48,6 +51,7 @@ impl Peer {
     fn observe<T>(
         &self,
         host: &str,
+        source: SocketAddr,
         action: impl FnOnce(&bifrost_admin::usage::Usage, bifrost_admin::usage::Identity<'_>) -> T,
     ) -> T {
         let state = &self.inspector.state;
@@ -72,12 +76,27 @@ impl Peer {
                 account: account.as_deref(),
                 device,
                 host,
-                client_ip: &self.client.ip().to_string(),
+                client_ip: &source.ip().to_string(),
             },
         )
     }
-    pub(super) fn flow(&self, host: &str) -> bifrost_admin::usage::Meter {
-        self.observe(host, |usage, identity| usage.flow(identity))
+    pub(super) fn flow(
+        &self,
+        host: &str,
+        transport: bifrost_admin::usage::Transport,
+    ) -> bifrost_admin::usage::Meter {
+        let ingress = self.ingress.as_ref().and_then(|r| *r.borrow());
+        let source = ingress.unwrap_or(self.client);
+        self.observe(host, source, |_, identity| {
+            self.inspector.state.vpn_flow(
+                identity,
+                self.protocol,
+                self.inspector.port,
+                source.port(),
+                ingress.map(|_| self.client),
+                transport,
+            )
+        })
     }
 
     pub(super) async fn enabled(&self) -> bool {
@@ -284,9 +303,10 @@ impl Http {
             .with_client_ip(self.peer.client.ip().to_string())
             .with_account_name(self.peer.account.clone())
             .with_port(self.peer.inspector.port);
-        self.peer.observe(&self.host, |usage, identity| {
-            usage.register(ctx.id_str(), identity)
-        });
+        self.peer
+            .observe(&self.host, self.peer.client, |usage, identity| {
+                usage.register(ctx.id_str(), identity)
+            });
         ctx
     }
     async fn request(&self, mut req: Request<Incoming>) -> io::Result<Response<BoxBody>> {

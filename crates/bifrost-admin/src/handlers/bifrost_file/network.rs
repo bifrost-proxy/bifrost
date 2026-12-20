@@ -541,6 +541,7 @@ pub(super) fn network_record_to_traffic_record(record: &NetworkRecord) -> Traffi
         client_pid: None,
         client_path: record.client_path.clone(),
         account_name: None,
+        vpn: None,
         host: record.host.clone().unwrap_or(fallback_host),
         path: record.path.clone().unwrap_or(fallback_path),
         protocol: record.protocol.clone().unwrap_or(fallback_protocol),

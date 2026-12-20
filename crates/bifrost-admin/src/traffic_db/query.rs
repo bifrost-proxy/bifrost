@@ -49,6 +49,14 @@ pub struct QueryParams {
     #[serde(default)]
     pub account_name_match: TextMatchMode,
     pub account_name_empty: Option<bool>,
+    pub device_name: Option<String>,
+    #[serde(default)]
+    pub device_name_match: TextMatchMode,
+    pub device_name_empty: Option<bool>,
+    pub upload_bytes_min: Option<usize>,
+    pub upload_bytes_max: Option<usize>,
+    pub download_bytes_min: Option<usize>,
+    pub download_bytes_max: Option<usize>,
     pub client_ip: Option<String>,
     #[serde(default)]
     pub client_ip_match: TextMatchMode,
@@ -82,6 +90,12 @@ impl QueryParams {
             || self.client_app_empty.is_some()
             || self.account_name.is_some()
             || self.account_name_empty.is_some()
+            || self.device_name.is_some()
+            || self.device_name_empty.is_some()
+            || self.upload_bytes_min.is_some()
+            || self.upload_bytes_max.is_some()
+            || self.download_bytes_min.is_some()
+            || self.download_bytes_max.is_some()
             || self.client_ip.is_some()
             || self.client_ip_empty.is_some()
             || self.listener_port.is_some()
@@ -115,6 +129,25 @@ impl QueryParams {
                 conditions.push(format!("sequence {operator} ?"));
             }
             params.push(QueryValue::Int(cursor as i64));
+        }
+
+        // Device snapshots are held only in the metadata window. Never infer a
+        // historical device from the current binding of an account or IP.
+        if self.device_name_empty == Some(false)
+            || (self.device_name_empty.is_none() && self.device_name.is_some())
+        {
+            conditions.push("0".to_string());
+        }
+        for (predicate, value) in [
+            ("upload_bytes >= ?", self.upload_bytes_min),
+            ("upload_bytes <= ?", self.upload_bytes_max),
+            ("download_bytes >= ?", self.download_bytes_min),
+            ("download_bytes <= ?", self.download_bytes_max),
+        ] {
+            if let Some(bytes) = value {
+                conditions.push(predicate.to_owned());
+                params.push(QueryValue::Int(i64::try_from(bytes).unwrap_or(i64::MAX)));
+            }
         }
 
         if let Some(ref method) = self.method {

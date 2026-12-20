@@ -72,6 +72,7 @@ struct Peer {
     socket: std::sync::Arc<UdpSocket>,
     tunnel: Box<Tunn>,
     account: bifrost_admin::policy::devices::Account,
+    ingress: tokio::sync::watch::Sender<Option<SocketAddr>>,
     connected: Option<(SocketAddr, bifrost_admin::policy::devices::Connection)>,
     allowed: Vec<IpAddr>,
     user: String,
@@ -226,6 +227,7 @@ impl Listener {
                             user: account.id.clone(),
                             account: account.clone(),
                             connected: None,
+                            ingress: tokio::sync::watch::channel(None).0,
                         };
                         let (tx, rx) = mpsc::channel(512);
                         let routes = routes.clone();
@@ -248,6 +250,8 @@ type PacketBytes = (Vec<u8>, SocketAddr);
 impl Peer {
     fn received(&mut self, addr: SocketAddr, len: usize) {
         if self.connected.as_ref().is_none_or(|(old, _)| *old != addr) {
+            // Publish only authenticated peer changes, before admitting inner packets.
+            self.ingress.send_replace(Some(addr));
             self.connected = Some((addr, self.account.connect(addr)));
         }
         if let Some((_, stats)) = &self.connected {
@@ -256,7 +260,10 @@ impl Peer {
     }
     async fn serve(self, routes: Routes, input: mpsc::Receiver<PacketBytes>) -> io::Result<()> {
         let (stack, _, udp, _) = StackBuilder::default().enable_udp(true).mtu(1280).build()?;
-        let session = routes.session("wireguard", &self.user, self.socket.local_addr()?);
+        let mut session = routes.session("wireguard", &self.user, self.socket.local_addr()?);
+        if let Some(peer) = &mut session.peer {
+            peer.ingress = Some(self.ingress.subscribe());
+        }
         let (mut writer, reader) = stack.split();
         let (tx, mut rx) = mpsc::channel::<Vec<u8>>(512);
         let (output, mut out) = mpsc::channel(256);

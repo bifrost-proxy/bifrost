@@ -513,7 +513,9 @@ impl AdminState {
     }
 
     pub fn reconcile_socket_summary(&self, summary: &mut TrafficSummaryCompact) {
-        if !summary.is_sse() && !summary.is_websocket() && !summary.is_tunnel() {
+        if summary.vpn.is_some()
+            || (!summary.is_sse() && !summary.is_websocket() && !summary.is_tunnel())
+        {
             return;
         }
 
@@ -591,7 +593,7 @@ impl AdminState {
     }
 
     pub fn reconcile_traffic_record(&self, record: &mut TrafficRecord) {
-        if !record.is_sse && !record.is_websocket && !record.is_tunnel {
+        if record.vpn.is_some() || (!record.is_sse && !record.is_websocket && !record.is_tunnel) {
             return;
         }
 

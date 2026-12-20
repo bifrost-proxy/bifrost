@@ -26,13 +26,14 @@ import {
 import { formatTimestamp } from "../../utils/datetime";
 import { useLiveNow } from "../../hooks/useLiveNow";
 import AppIcon from "../AppIcon";
+import { formatSize } from "../../stores/trafficRecordModel";
 import TrafficContextMenu from "./TrafficContextMenu";
 import { useI18n, type TFunction } from "../../i18n";
 import { useTrafficColumnStore } from "../../stores/useTrafficColumnStore";
 import {
   cellAlignment,
   columnLayout,
-  defaultColumns,
+  embeddedColumns,
   type ColumnKey,
   type TrafficColumn,
 } from "./trafficColumns";
@@ -90,6 +91,18 @@ type RenderCell = (
   t: TFunction,
 ) => React.ReactNode;
 
+function transferSize(bytes?: number) {
+  if (bytes === undefined) return "-";
+  return (
+    <span
+      title={String(bytes) + " B"}
+      style={{ fontVariantNumeric: "tabular-nums" }}
+    >
+      {bytes === 0 ? "0 B" : formatSize(bytes)}
+    </span>
+  );
+}
+
 const renderers: Record<Exclude<ColumnKey, "duration_ms">, RenderCell> = {
   sequence: (record, textSecondary, rowIndex) => {
     const displaySequence = record.sequence ?? rowIndex + 1;
@@ -108,9 +121,15 @@ const renderers: Record<Exclude<ColumnKey, "duration_ms">, RenderCell> = {
           ? t("traffic.table.breakpointPausedRequest")
           : breakpointPhase === "response"
             ? t("traffic.table.breakpointPausedResponse")
-            : record.status === 0
-              ? t("traffic.table.pending")
-              : t("traffic.table.statusTooltip", { status: record.status })
+            : record.vpn
+              ? t(
+                  record.socket_status?.is_open
+                    ? "traffic.table.flowOpen"
+                    : "traffic.table.flowClosed",
+                )
+              : record.status === 0
+                ? t("traffic.table.pending")
+                : t("traffic.table.statusTooltip", { status: record.status })
       }
     >
       <div
@@ -160,8 +179,16 @@ const renderers: Record<Exclude<ColumnKey, "duration_ms">, RenderCell> = {
       {record.method}
     </Tag>
   ),
-  status: (record, textSecondary) =>
-    record.status > 0 ? (
+  status: (record, textSecondary, _index, _phase, t) =>
+    record.vpn ? (
+      <span style={{ fontSize: 11, color: textSecondary }}>
+        {t(
+          record.socket_status?.is_open
+            ? "traffic.table.flowOpen"
+            : "traffic.table.flowClosed",
+        )}
+      </span>
+    ) : record.status > 0 ? (
       <Tag
         color={record._statusColor || "default"}
         style={{ margin: 0, fontSize: 11 }}
@@ -199,6 +226,18 @@ const renderers: Record<Exclude<ColumnKey, "duration_ms">, RenderCell> = {
         {record._clientDisplay || record.client_app || record.client_ip || "-"}
       </span>
     </div>
+  ),
+  upload_bytes: (record) => transferSize(record.upload_bytes),
+  download_bytes: (record) => transferSize(record.download_bytes),
+  device_name: (record, textSecondary, _index, _phase, t) => (
+    <span
+      style={{ ...ellipsisStyle, fontSize: 12, color: textSecondary }}
+      title={record.vpn?.device_name ?? undefined}
+    >
+      {record.vpn
+        ? (record.vpn.device_name ?? t("settings.usage.unbound"))
+        : "-"}
+    </span>
   ),
   account_name: (record, textSecondary) =>
     record.account_name ? (
@@ -282,7 +321,7 @@ const renderers: Record<Exclude<ColumnKey, "duration_ms">, RenderCell> = {
   },
   end_time: (record, textSecondary) => {
     const time =
-      record.duration_ms > 0
+      record.duration_ms > 0 && !isLiveStreamingTraffic(record)
         ? formatTimestamp(record.timestamp + record.duration_ms)
         : "-";
     return (
@@ -382,6 +421,14 @@ export const areTrafficRowPropsEqual = (
   if (prevRecord.client_ip !== nextRecord.client_ip) return false;
   if (prevRecord.client_app !== nextRecord.client_app) return false;
   if (prevRecord.account_name !== nextRecord.account_name) return false;
+  if (prevRecord.vpn?.device_name !== nextRecord.vpn?.device_name) return false;
+  if (
+    prevRecord.upload_bytes !== nextRecord.upload_bytes ||
+    prevRecord.download_bytes !== nextRecord.download_bytes
+  )
+    return false;
+  if (prevRecord.socket_status?.is_open !== nextRecord.socket_status?.is_open)
+    return false;
   if (prevRecord.host !== nextRecord.host) return false;
   if (prevRecord.path !== nextRecord.path) return false;
   if (prevRecord.request_size !== nextRecord.request_size) return false;
@@ -577,10 +624,13 @@ export default function VirtualTrafficTable({
   const { t } = useI18n();
   const { token } = theme.useToken();
   const columns = useTrafficColumnStore((state) =>
-    onOpenColumnSettings ? state.columns : defaultColumns,
+    onOpenColumnSettings ? state.columns : embeddedColumns,
   );
   const visibleColumns = useMemo(
-    () => columns.filter((column) => column.visible),
+    () =>
+      columns === embeddedColumns
+        ? columns
+        : columns.filter((column) => column.visible),
     [columns],
   );
   const [preview, setPreview] = useState<WidthPreview>();

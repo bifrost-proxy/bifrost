@@ -121,6 +121,16 @@ impl Default for TrafficBodyMetadata {
     }
 }
 
+/// Snapshot at the authenticated relay boundary. Only present on opaque VPN rows.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VpnFlowInfo {
+    pub device_name: Option<String>,
+    pub client_port: u16,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tunnel_source: Option<std::net::SocketAddr>,
+    pub target_port: u16,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TrafficRecord {
     pub id: String,
@@ -173,6 +183,8 @@ pub struct TrafficRecord {
     pub client_path: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub account_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vpn: Option<VpnFlowInfo>,
     pub host: String,
     pub path: String,
     pub protocol: String,
@@ -269,6 +281,7 @@ impl TrafficRecord {
             client_pid: None,
             client_path: None,
             account_name: None,
+            vpn: None,
             host,
             path,
             protocol,
@@ -445,6 +458,8 @@ pub struct TrafficSummary {
     pub client_path: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub account_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vpn: Option<VpnFlowInfo>,
     pub has_rule_hit: bool,
     pub matched_rule_count: usize,
     pub matched_protocols: Vec<String>,
@@ -518,6 +533,7 @@ impl From<&TrafficRecord> for TrafficSummary {
             client_pid: record.client_pid,
             client_path: record.client_path.clone(),
             account_name: record.account_name.clone(),
+            vpn: record.vpn.clone(),
             has_rule_hit: record.has_rule_hit,
             matched_rule_count,
             matched_protocols,

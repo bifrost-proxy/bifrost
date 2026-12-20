@@ -297,6 +297,26 @@ cursor=10\
     }
 
     #[test]
+    fn parse_query_params_vpn_device_and_byte_ranges() {
+        let params = parse_query_params_from_query_string("device_name=Phone&device_name_match=equals&device_name_empty=false&upload_bytes_min=0&upload_bytes_max=32&download_bytes_min=3&download_bytes_max=64");
+        assert_eq!(params.device_name.as_deref(), Some("Phone"));
+        assert_eq!(
+            params.device_name_match,
+            crate::traffic_db::TextMatchMode::Equals
+        );
+        assert_eq!(params.device_name_empty, Some(false));
+        assert_eq!(
+            (params.upload_bytes_min, params.upload_bytes_max),
+            (Some(0), Some(32))
+        );
+        assert_eq!(
+            (params.download_bytes_min, params.download_bytes_max),
+            (Some(3), Some(64))
+        );
+        assert!(params.has_filters());
+    }
+
+    #[test]
     fn parse_query_params_from_query_string_defaults_limit_when_missing() {
         let params = parse_query_params_from_query_string("method=GET");
         assert_eq!(params.method.as_deref(), Some("GET"));
@@ -545,6 +565,15 @@ fn parse_query_params_from_query_string(query: &str) -> QueryParams {
                     };
                 }
                 "client_app_empty" => params.client_app_empty = value.parse().ok(),
+                "device_name" => params.device_name = Some(value),
+                "device_name_match" if value.eq_ignore_ascii_case("equals") => {
+                    params.device_name_match = crate::traffic_db::TextMatchMode::Equals;
+                }
+                "device_name_empty" => params.device_name_empty = value.parse().ok(),
+                "upload_bytes_min" => params.upload_bytes_min = value.parse().ok(),
+                "upload_bytes_max" => params.upload_bytes_max = value.parse().ok(),
+                "download_bytes_min" => params.download_bytes_min = value.parse().ok(),
+                "download_bytes_max" => params.download_bytes_max = value.parse().ok(),
                 "account_name" => params.account_name = Some(value),
                 "account_name_match" => {
                     params.account_name_match = if value.eq_ignore_ascii_case("equals") {

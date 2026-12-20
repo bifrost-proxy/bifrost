@@ -54,7 +54,7 @@ const getStatusColor = (status: number): string => {
 const MAX_SUGGESTIONS = 20;
 
 const formatSuggestion = (r: TrafficSummary): string => {
-  const parts = [r.method, String(r.status), r.host];
+  const parts = [r.method, r.vpn ? r.protocol : String(r.status), r.host];
   if (r.path && r.path !== "/") parts.push(r.path.length > 40 ? `${r.path.slice(0, 40)}…` : r.path);
   return parts.join("  ");
 };
@@ -215,7 +215,9 @@ const HeaderContent = memo(function HeaderContent({
   const { t } = useI18n();
   const { method, status, url } = record;
   const statusText = STATUS_CODES[status] || "";
-  const statusLabel = statusText ? `${status} ${statusText}` : String(status);
+  const statusLabel = record.vpn
+    ? t(record.socket_status?.is_open ? "traffic.table.flowOpen" : "traffic.table.flowClosed")
+    : statusText ? `${status} ${statusText}` : String(status);
   const statusColor = getStatusColor(status);
 
   const [expanded, setExpanded] = useState(false);
