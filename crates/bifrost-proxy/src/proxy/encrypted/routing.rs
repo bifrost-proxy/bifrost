@@ -594,6 +594,17 @@ impl Scoped {
                     // Device policy owns the exit. Keep the application's
                     // header, body, breakpoint and mock rules on that route.
                     let mut rules = resolve();
+                    // Only supersede a missing selection from the ordinary rule
+                    // book. Required snapshots and independent denials still win.
+                    if rules.route_unavailable
+                        && !rules.subscription_unavailable
+                        && rules
+                            .rules
+                            .iter()
+                            .any(|r| r.protocol == bifrost_core::Protocol::Select)
+                    {
+                        rules.route_unavailable = false;
+                    }
                     rules.host = None;
                     rules.host_protocol = None;
                     rules.proxy = if d.target == "direct" { None } else { d.proxy };
@@ -691,6 +702,63 @@ mod tests {
         );
         assert_eq!(out.status_code, Some(418));
         assert!(out.proxy.is_none());
+    }
+
+    #[test]
+    fn fixed_device_exits_replace_only_superseded_selections() {
+        struct Ordinary;
+        impl RulesResolver for Ordinary {
+            fn resolve_with_context(
+                &self,
+                url: &str,
+                _: &str,
+                _: &Fields,
+                _: &Fields,
+            ) -> ResolvedRules {
+                let mut result = ResolvedRules {
+                    route_unavailable: true,
+                    subscription_unavailable: url.contains("cold.test"),
+                    host: Some("127.0.0.1:9010".to_string()),
+                    req_headers: vec![("x-app".into(), "yes".into())],
+                    ..Default::default()
+                };
+                if !url.contains("independent.test") {
+                    result.rules.push(crate::server::RuleValue {
+                        pattern: "*".into(),
+                        protocol: bifrost_core::Protocol::Select,
+                        value: "missing".into(),
+                        options: Default::default(),
+                        rule_name: None,
+                        raw: None,
+                        line: None,
+                        auto_tls_intercept: false,
+                    });
+                }
+                result
+            }
+        }
+        let env = bifrost_admin::test_support::TestAdminState::builder().build();
+        std::fs::write(env.data_dir().join("policies.json"),r#"{"revision":1,"history":[],"document":{
+        "nodes":[{"id":"edge","endpoint":"trojan://127.0.0.1:9011","credential":"EDGE"}],
+        "bindings":[{"protocol":"hysteria2","user":"a","target":"direct"},{"protocol":"hysteria2","user":"b","target":"edge"},{"protocol":"hysteria2","user":"c","target":"deny"}]}}"#).unwrap();
+        let center = Arc::new(bifrost_admin::policy::Center::open(env.data_dir()));
+        let pick = |user| scoped(Arc::new(Ordinary), center.clone(), "hysteria2", user);
+        for (user, exit) in [("a", None), ("b", Some("trojan://127.0.0.1:9011?env=EDGE"))] {
+            let rules = pick(user);
+            let route = rules.resolve("https://app.test/", "CONNECT");
+            assert_eq!(route.req_headers[0].1, "yes");
+            assert!(route.host.is_none());
+            let mut target = address("app.test", 443).unwrap();
+            assert_eq!(finish_route(&mut target, route).unwrap().0.as_deref(), exit);
+            assert_eq!(target, address("app.test", 443).unwrap());
+            for url in ["https://cold.test/", "https://independent.test/"] {
+                assert!(rules.resolve(url, "CONNECT").check_route().is_err());
+            }
+        }
+        assert!(pick("c")
+            .resolve("https://app.test/", "CONNECT")
+            .check_route()
+            .is_err());
     }
 
     #[test]

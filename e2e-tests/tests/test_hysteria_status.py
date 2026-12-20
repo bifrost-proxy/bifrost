@@ -4,6 +4,7 @@ import os
 import secrets
 import select
 import socket
+import socketserver
 import ssl
 import sys
 import subprocess
@@ -14,7 +15,8 @@ from contextlib import ExitStack, nullcontext
 from pathlib import Path
 
 from test_admin_https import credentials, strict_context
-from test_network_policy import address, admin, connect, echo, headers
+from test_network_policy import Dns, address, admin, connect, echo, headers, serve
+from test_route_continuity import accept_websocket
 from test_sing_box_encrypted import HOST, ROOT, bifrost, free_port, read_exact, running
 
 
@@ -55,7 +57,41 @@ def exchange(port, host, target, origin):
     print("PASS response before payload, server-first and echo", host, target, round(elapsed * 1000), "ms")
 
 
-def check_pipelined(root, client, config, original, named, fixed, unavailable):
+def check_inspected_websocket(api, port, origin):
+    # The listener must pass its resolver to the regular WebSocket handler.
+    dns = socketserver.ThreadingUDPServer((HOST, 0), Dns)
+    dns.queries = []
+    dns.nx = dns.dual = False
+    target = origin.getsockname()[1]
+
+    def reply():
+        with origin.accept()[0] as peer:
+            peer.settimeout(4)
+            assert headers(peer).startswith(b"GET /socket HTTP/1.1")
+            accept_websocket(peer)
+
+    with serve(dns) as resolver, ThreadPoolExecutor(max_workers=1) as pool:
+        admin(api, "rules", dict(name="socket_check", enabled=True,
+                                 content=f"socket.test dns://{HOST}:{resolver}"))
+        admin(api, "config/tls", dict(enable_tls_interception=True), method="PUT")
+        try:
+            done = pool.submit(reply)
+            with connect(port, HOST, target) as sock:
+                sock.sendall((f"GET /socket HTTP/1.1\r\nHost: socket.test:{target}\r\n"
+                              "Upgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\n"
+                              "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n").encode())
+                assert b" 101 " in headers(sock)
+                sock.sendall(b"\x81\x81abcd0")
+                assert read_exact(sock, 3) == b"\x81\x01A"
+            done.result(timeout=6)
+            assert 1 in dns.queries
+            print("PASS inspected WebSocket used the configured loopback DNS resolver")
+        finally:
+            admin(api, "config/tls", dict(enable_tls_interception=False), method="PUT")
+            admin(api, "rules/socket_check", method="DELETE")
+
+
+def check_pipelined(root, client, config, original, named, fixed, unavailable, api):
     # Fast Open supplies application bytes together with the IP destination.
     # Both HTTP Host and a normal TLS ClientHello must choose the named origin.
     credentials(root)
@@ -78,6 +114,7 @@ def check_pipelined(root, client, config, original, named, fixed, unavailable):
     fast = root / "pipelined.json"
     fast.write_text(json.dumps(profile))
     with running(root, [client, "client", "--disable-update-check", "-c", fast], port):
+        check_inspected_websocket(api, port, original)
         # A matching name in an early request cannot displace a fixed IP
         # route or turn an unavailable IP selection into a working connection.
         with connect(port, HOST, 80) as sock:
@@ -215,18 +252,27 @@ def run(root, binary, client):
             assert read_exact(sock, 5) == b"reply"
         print("PASS upstream CONNECT completed before the client received success")
         exchange(socks, HOST, 80, fixed)
-        check_pipelined(root, client, config, undecided, named, fixed, unavailable)
+        check_pipelined(root, client, config, undecided, named, fixed, unavailable, api)
         assert not select.select(wrong_exits + [named, undecided], [], [], 0)[0]
         print("PASS no traffic to unselected destinations")
+        # A device with an explicit direct exit supersedes an ordinary
+        # missing selection. Removing the binding restores the refusal.
+        bind("direct", 1)
+        exchange(socks, HOST, unavailable.getsockname()[1], unavailable)
+        bind("auto", 2)
+        with wait_for_reply(socks, unavailable.getsockname()[1]) as sock:
+            assert read_exact(sock, 2) == b"\x05\x04"
+        assert not select.select(wrong_exits, [], [], 0)[0]
+        print("PASS device exit owns its route and selection refusal returns after withdrawal")
         admin(api, "rules/hy_status", method="DELETE")
         exchange(socks, HOST, undecided.getsockname()[1], undecided)
         echo(socks, HOST, "udp")
         print("PASS TCP and UDP after failed streams")
-        bind("deny", 1)
+        bind("deny", 3)
         with wait_for_reply(socks, undecided.getsockname()[1]) as sock:
             assert read_exact(sock, 2) == b"\x05\x04"
         assert not select.select([undecided], [], [], 0)[0]
-        bind("auto", 2)
+        bind("auto", 4)
         exchange(socks, HOST, undecided.getsockname()[1], undecided)
         print("PASS live device refusal and empty automatic policy")
 

@@ -13,6 +13,7 @@ use std::{io, net::SocketAddr, sync::Arc, time::Duration};
 use tokio::io::{AsyncRead, AsyncWrite};
 
 pub(crate) struct Inspector {
+    pub(crate) dns: Arc<crate::DnsResolver>,
     pub(crate) port: u16,
     pub(crate) state: Arc<AdminState>,
     pub(crate) tls: Arc<TlsConfig>,
@@ -299,7 +300,7 @@ impl Http {
                 &ctx,
                 Some(s.clone()),
                 i.push.clone(),
-                None,
+                Some(i.dns.clone()),
             )
             .await
             .map_err(io::Error::other)

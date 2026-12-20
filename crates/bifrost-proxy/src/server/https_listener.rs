@@ -419,6 +419,7 @@ impl ExtraListeners {
         let inspector = |port| {
             server.admin_state().map(|state| {
                 Arc::new(crate::proxy::encrypted::inspect::Inspector {
+                    dns: server.dns_resolver.clone(),
                     port,
                     state: state.clone(),
                     tls: server.tls_config.clone(),

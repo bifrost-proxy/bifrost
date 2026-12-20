@@ -185,6 +185,34 @@ async fn run(endpoint: quinn::Endpoint, http: Arc<Http>) -> io::Result<()> {
         });
     }
 }
+pub(super) fn request_body(
+    recv: h3::server::RequestStream<h3_quinn::RecvStream, Bytes>,
+) -> BoxBody {
+    use bifrost_core::BifrostError;
+    use hyper::body::Frame;
+
+    let frames = futures_util::stream::try_unfold(Some(recv), |stream| async move {
+        let Some(mut recv) = stream else {
+            return Ok::<_, BifrostError>(None);
+        };
+        if let Some(mut data) = recv
+            .recv_data()
+            .await
+            .map_err(|_| BifrostError::Network("HTTP/3 request interrupted".into()))?
+        {
+            let bytes = data.copy_to_bytes(data.remaining());
+            return Ok(Some((Frame::data(bytes), Some(recv))));
+        }
+        // A request may end with a trailing HEADERS frame after its DATA.
+        let trailers = recv
+            .recv_trailers()
+            .await
+            .map_err(|_| BifrostError::Network("HTTP/3 request trailers interrupted".into()))?;
+        Ok(trailers.map(|h| (Frame::trailers(h), None)))
+    });
+    server::box_proxy_body(StreamBody::new(frames))
+}
+
 async fn serve(conn: quinn::Connection, http: Arc<Http>) -> io::Result<()> {
     // The UDP association can be reused, but the policy and certificate
     // selected for this endpoint belong to exactly one authority.
@@ -217,18 +245,7 @@ async fn serve(conn: quinn::Connection, http: Arc<Http>) -> io::Result<()> {
         streams.spawn(async move {
             let (req, stream) = resolver.resolve_request().await.map_err(io::Error::other)?;
             let (mut send, recv) = stream.split();
-            let frames = futures_util::stream::try_unfold(recv, |mut recv| async move {
-                let frame = recv.recv_data().await.map_err(|_| {
-                    bifrost_core::BifrostError::Network("HTTP/3 request interrupted".into())
-                })?;
-                Ok::<_, bifrost_core::BifrostError>(frame.map(|mut data| {
-                    (
-                        hyper::body::Frame::data(data.copy_to_bytes(data.remaining())),
-                        recv,
-                    )
-                }))
-            });
-            let req = req.map(|_| server::box_proxy_body(StreamBody::new(frames)));
+            let req = req.map(|_| request_body(recv));
             let resp = http.h3_request(req).await?;
             let (mut parts, mut body) = resp.into_parts();
             for field in [

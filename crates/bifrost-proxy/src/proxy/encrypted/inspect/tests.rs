@@ -72,6 +72,7 @@ fn setup() -> (Peer, rustls::ClientConfig) {
     let client =
         (*bifrost_tls::TlsConfig::build_client_config_with_custom_ca(vec![cert]).unwrap()).clone();
     let inspector = Arc::new(Inspector {
+        dns: Arc::new(DnsResolver::new(false)),
         port: 18443,
         state: Arc::new(AdminState::new(19455)),
         tls,
@@ -250,4 +251,86 @@ async fn vpn_inspection_real_http3_over_datagram_router() {
     .await
     .unwrap();
     relay.abort();
+}
+
+#[tokio::test]
+async fn http3_ingress_delivers_data_and_optional_trailers_once() {
+    use bytes::Bytes;
+    use http_body_util::BodyExt;
+    let (peer, mut client) = setup();
+    client.alpn_protocols = vec![b"h3".to_vec()];
+    let tls = peer
+        .inspector
+        .tls
+        .resolve_server_config("app.test", &[b"h3".to_vec()])
+        .unwrap();
+    let server_crypto = quinn::crypto::rustls::QuicServerConfig::try_from(tls).unwrap();
+    let server = quinn::Endpoint::server(
+        quinn::ServerConfig::with_crypto(Arc::new(server_crypto)),
+        "127.0.0.1:0".parse().unwrap(),
+    )
+    .unwrap();
+    let addr = server.local_addr().unwrap();
+    let mut endpoint = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+    let cfg = quinn::crypto::rustls::QuicClientConfig::try_from(client).unwrap();
+    endpoint.set_default_client_config(quinn::ClientConfig::new(Arc::new(cfg)));
+    let send = async {
+        let conn = endpoint.connect(addr, "app.test").unwrap().await.unwrap();
+        let (mut driver, mut sender) = h3::client::new(h3_quinn::Connection::new(conn))
+            .await
+            .unwrap();
+        let drive = tokio::spawn(async move { driver.wait_idle().await });
+        for with_trailers in [true, false] {
+            let mut stream = sender
+                .send_request(Request::post("https://app.test/upload").body(()).unwrap())
+                .await
+                .unwrap();
+            stream.send_data(Bytes::from_static(b"body")).await.unwrap();
+            if with_trailers {
+                let mut headers = hyper::HeaderMap::new();
+                headers.insert("x-upload-state", "complete".parse().unwrap());
+                stream.send_trailers(headers).await.unwrap();
+            }
+            stream.finish().await.unwrap();
+            assert_eq!(stream.recv_response().await.unwrap().status(), 200);
+            assert!(stream.recv_data().await.unwrap().is_none());
+        }
+        endpoint.close(0u32.into(), b"complete");
+        drive.abort();
+    };
+    let receive = async {
+        let conn = server.accept().await.unwrap().await.unwrap();
+        let mut connection: h3::server::Connection<_, Bytes> = h3::server::builder()
+            .build(h3_quinn::Connection::new(conn))
+            .await
+            .unwrap();
+        for with_trailers in [true, false] {
+            let request = connection.accept().await.unwrap().unwrap();
+            let (_, stream) = request.resolve_request().await.unwrap();
+            let (mut reply, recv) = stream.split();
+            let mut body = h3_in::request_body(recv);
+            let frame = body.frame().await.unwrap().unwrap();
+            assert_eq!(frame.into_data().unwrap(), "body");
+            if with_trailers {
+                let trailers = body
+                    .frame()
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .into_trailers()
+                    .unwrap();
+                assert_eq!(trailers["x-upload-state"], "complete");
+            }
+            assert!(body.frame().await.is_none());
+            reply.send_response(Response::new(())).await.unwrap();
+            reply.finish().await.unwrap();
+        }
+        // Drive the connection until the peer has consumed both replies.
+        let _ = connection.accept().await;
+    };
+    timeout(Duration::from_secs(10), async {
+        tokio::join!(receive, send);
+    })
+    .await
+    .unwrap();
 }
