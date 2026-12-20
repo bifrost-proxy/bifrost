@@ -204,6 +204,12 @@ impl ExtraListeners {
         profile: Option<VpnProfile>,
         state: &AdminState,
     ) -> Result<Option<Self>> {
+        if let Some(cm) = &state.config_manager {
+            cm.vpn_quic()
+                .await
+                .validate()
+                .map_err(|e| BifrostError::Config(e.into()))?;
+        }
         let Some(profile) = profile else {
             return Self::bind(dir).await;
         };
@@ -297,12 +303,11 @@ impl Managed {
             certs.extend(next.certificates()?);
             staged.insert(name, next);
         }
-        let mut next = p.config.clone();
-        next.ports = ports;
+        // QUIC tuning can change independently while these sockets are staged.
         self.cm
-            .update_config(|c| c.vpn = Some(next.clone()))
+            .update_config(|c| c.vpn.get_or_insert_with(|| p.config.clone()).ports = ports)
             .await?;
-        p.config = next;
+        p.config.ports = ports;
         for (name, listener) in staged {
             tasks.insert(name, listener.serve_bound(server).boxed());
         }

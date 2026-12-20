@@ -144,6 +144,37 @@ impl ConfigManager {
         self.config.try_read().ok().map(|g| g.clone())
     }
 
+    /// Only copy the per-listener transport settings on the handshake path.
+    pub async fn vpn_quic(&self) -> crate::VpnQuic {
+        self.config
+            .read()
+            .await
+            .vpn
+            .as_ref()
+            .map(|v| v.quic)
+            .unwrap_or_default()
+    }
+
+    /// Serialize QUIC and port updates under the same lock. Publish only after saving.
+    pub async fn replace_vpn_quic(
+        &self,
+        expected: crate::VpnQuic,
+        value: crate::VpnQuic,
+    ) -> Result<bool> {
+        value
+            .validate()
+            .map_err(|e| BifrostError::Config(e.into()))?;
+        let mut config = self.config.write().await;
+        if config.vpn.as_ref().map(|v| v.quic).unwrap_or_default() != expected {
+            return Ok(false);
+        }
+        let mut next = config.clone();
+        next.vpn.get_or_insert_with(Default::default).quic = value;
+        self.save_config(&next)?;
+        *config = next;
+        Ok(true)
+    }
+
     pub async fn update_config<F>(&self, f: F) -> Result<()>
     where
         F: FnOnce(&mut UnifiedConfig),

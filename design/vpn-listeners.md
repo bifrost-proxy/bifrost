@@ -8,6 +8,12 @@ The optional `[vpn]` table in config.toml holds ports, bind address and server n
 
 A single supervisor owns the accept loops. The settings API compares the caller's expected port set with the active set and serializes updates. The supervisor prebinds every changed socket, refreshes staged certificate metadata, persists via ConfigManager and replaces the affected loops. A failed bind or save drops the staged sockets. Sessions on changed listeners can close. Others stay live. Swapping ports that require releasing a live socket first needs a temporary unused port. Changing the main admin port with extra listeners requires a restart.
 
+## QUIC tunnel transport
+
+Each Hysteria 2 or TUIC listener takes its own snapshot from `[vpn.quic.hysteria2]` or `[vpn.quic.tuic]` on a new handshake. The listener reuses its Quinn server configuration until this snapshot changes. Existing connections retain their controller and recovery settings. Neither the stream relay nor the datagram path reads the configuration manager. The [configuration reference](../docs-en/rules/proxy-setup.md) lists the defaults and limits. In automatic mode Quinn starts with BBR. When a packet in the first flight is acknowledged within the configured threshold (5 ms by default), the connection adopts Cubic before processing that ACK. Quinn updates its RTT estimator later in the same batch, so use the packet's elapsed time. An earlier congestion signal or slower ACK keeps BBR. There is no repeated switching or congestion state reset. Explicit BBR, Cubic and NewReno selections bypass this decision. Loss detection uses Quinn's packet, time and persistent congestion thresholds. QUIC stream recovery leaves unreliable datagrams unchanged.
+
+`GET /_bifrost/api/config/vpn/quic` returns both snapshots without credentials. A PUT checks the client's previous snapshot for the selected protocol, validates a partial update and checks the stored pair again under the configuration write lock. A stale write fails with 409. The file is saved before publication. Rebinding ports changes only ports so that an intervening tuning update survives. Run the [live configuration test](../e2e-tests/tests/test_quic_tuning.py) with the client and candidate paths below.
+
 ## Request path
 
 1. Each transport authenticates and unwraps the client's TCP stream or UDP association. Device policy remains attached to the rules resolver. Account decisions constrain the route and denial wins. An explicit device exit replaces a failed selection from an unused rule. Missing required subscription data still blocks the request. Responses and request-phase filters use the same resolver.
@@ -27,7 +33,7 @@ Measure forwarding separately from inspection. Use a local origin and compare co
 
 Run the [Linux comparison](../e2e-tests/tests/benchmark_vpn_compare.py) in a disposable network namespace with loopback, a private interface and a default route with no external uplink. This keeps the reference WireGuard listener isolated. Run as an unprivileged user. Install OpenSSL and the Python dependencies listed in the [verification guide](../human_tests/vpn-inspection.md). Set the following environment variables to absolute executable paths.
 
-- `BIFROST_BASE_BIN` points to the prior build with the five environment-configured endpoints.
+- `BIFROST_BASE_BIN` points to the prior build with the five environment-configured endpoints. Pass `--managed-baseline` when both versions support `--vpn` to start them with identical arguments apart from ports and paths.
 - `BIFROST_BIN` points to the candidate with managed listeners.
 - `SING_BOX_BIN` points to the sing-box executable used as both the independent reference server and the client of all three services.
 
@@ -35,4 +41,6 @@ Run the [Linux comparison](../e2e-tests/tests/benchmark_vpn_compare.py) in a dis
 python3 e2e-tests/tests/benchmark_vpn_compare.py --count 40 --workers 2 --rounds 6
 ```
 
-Use identical release profiles and machines for both builds. All services sniff the destination and relay to the same HTTP origin with inspection off. Each sample warms up the connection path and verifies every 1 MiB download. Rotate service order between rounds. The JSON lines report header and complete-download latency, aggregate throughput, process CPU time per MiB, resident memory and kernel UDP drops. Report per-round variation and repeat suspected regressions at other concurrency levels. UDP receive losses include the test clients. The listener counter covers just the server port. Timing on a shared CPU is sensitive to scheduling and should be kept separate from WAN measurements.
+To compare all six managed listeners including the authenticated HTTPS proxy, add `--managed-baseline --protocol https --protocol ss --protocol trojan --protocol wireguard --protocol hysteria2 --protocol tuic`. The HTTPS client connects directly to the loopback origin through CONNECT, since HTTP headers are available only after tunnel setup. The five other clients exercise hostname sniffing.
+
+Use identical release profiles and machines for both builds. All services relay to the same HTTP origin with inspection off. Each sample warms up the connection path and verifies every 1 MiB download. Rotate service order between rounds. The JSON lines report header and complete-download latency, aggregate throughput, process CPU time per MiB, resident memory and kernel UDP drops. Report per-round variation and repeat suspected regressions at other concurrency levels. UDP receive losses include the test clients. The listener counter covers just the server port. Timing on a shared CPU is sensitive to scheduling and should be kept separate from WAN measurements.

@@ -38,6 +38,7 @@ def secrets_for_clients(folder, sb):
     server, peer = pair(sb), pair(sb)
     keys = dict(client_private_key=peer[0], wireguard_public_key=server[1],
                 ss_password=secrets.token_hex(20), trojan_password=secrets.token_hex(20),
+                https_password=secrets.token_hex(20),
                 hysteria2_password=secrets.token_hex(20), tuic_users={str(uuid.uuid4()): secrets.token_hex(20)})
     path = folder / "data/vpn"
     path.mkdir(parents=True)
@@ -54,7 +55,11 @@ def reference(folder, sb, ports):
                     "-subj", f"/CN={HOST}", "-addext", f"subjectAltName=IP:{HOST}",
                     "-keyout", key, "-out", cert], check=True, stderr=subprocess.DEVNULL)
     tls = dict(enabled=True, certificate_path=str(cert), key_path=str(key))
-    inbounds = []
+    cert_dir = folder / "data/https-proxy"
+    cert_dir.mkdir()
+    shutil.copyfile(cert, cert_dir / "ca.crt")
+    inbounds = [dict(type="http", tag="https", listen=HOST, listen_port=ports["https_port"],
+                     users=[dict(username="vpn", password=keys["https_password"])], tls=tls)]
     for p in ("trojan", "tuic", "hysteria2"):
         dst = folder / "data" / p
         dst.mkdir()
@@ -91,16 +96,16 @@ def reference(folder, sb, ports):
 
 
 @contextlib.contextmanager
-def proxy(folder, label, sb, origin, ports):
+def proxy(folder, label, sb, origin, ports, *, admin=None, managed_baseline=False):
     if label == "sing-box":
         with reference(folder, sb, ports) as pid:
             yield pid
         return
     args, env = [], {}
-    admin = free_port()
+    admin = admin or free_port()
     rules = folder / "rules.txt"
     rules.write_text(f"enable://sniff\nvpn.test http://127.0.0.1:{origin}\n")
-    if label == "baseline":
+    if label == "baseline" and not managed_baseline:
         binary = os.environ["BIFROST_BASE_BIN"]
         private, remote, keys = secrets_for_clients(folder, sb)
         for proto in ENTRIES:
@@ -112,7 +117,7 @@ def proxy(folder, label, sb, origin, ports):
                    BIFROST_HYSTERIA2_USERS=json.dumps({"phone": keys["hysteria2_password"]}),
                    BIFROST_TUIC_NAME=HOST, BIFROST_TUIC_USERS=json.dumps(keys["tuic_users"]))
     else:
-        binary = os.environ["BIFROST_BIN"]
+        binary = os.environ["BIFROST_BASE_BIN" if label == "baseline" else "BIFROST_BIN"]
         args = ["--vpn", "--vpn-bind", HOST, "--vpn-name", HOST]
         for name, port in ports.items():
             args += ["--https" if name == "https_port" else "--" + name.replace("_", "-"), str(port)]
@@ -170,7 +175,8 @@ def compare(root, origin, options):
             folder = root / label
             folder.mkdir()
             ports = {p + "_port": free_port() for p in PROTOCOLS}
-            pid = stack.enter_context(proxy(folder, label, sb, origin, ports))
+            pid = stack.enter_context(proxy(folder, label, sb, origin, ports,
+                                            managed_baseline=options.managed_baseline))
             servers[label] = (folder, ports, pid)
         for protocol in options.protocol or ENTRIES:
             with contextlib.ExitStack() as clients:
@@ -194,13 +200,18 @@ if __name__ == "__main__":
     parser.add_argument("--count", type=int, default=40)
     parser.add_argument("--rounds", type=int, default=6)
     parser.add_argument("--workers", type=int, default=2)
-    parser.add_argument("--protocol", action="append", choices=ENTRIES)
+    parser.add_argument("--protocol", action="append", choices=PROTOCOLS)
     parser.add_argument("--server", action="append", choices=["baseline", "candidate", "sing-box"])
+    parser.add_argument("--managed-baseline", action="store_true",
+                        help="use --vpn on the baseline too when both binaries support managed listeners")
     options = parser.parse_args()
     if not __debug__ or min(options.count, options.workers, options.rounds) < 1:
         parser.error("keep assertions enabled and pass positive counts")
     if not Path("/proc/self/stat").exists():
         parser.error("Linux /proc is required for per-process CPU and memory")
+    if ("https" in (options.protocol or []) and not options.managed_baseline
+            and (not options.server or "baseline" in options.server)):
+        parser.error("HTTPS requires --managed-baseline or an explicit server list without baseline")
     if options.server and len(set(options.server)) != len(options.server):
         parser.error("each server must be listed once")
     os.umask(0o077)

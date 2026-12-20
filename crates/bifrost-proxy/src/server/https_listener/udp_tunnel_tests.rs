@@ -316,7 +316,10 @@ async fn quic_tcp_udp_and_authentication() {
         .await
         .unwrap();
         let endpoints: Vec<_> = listeners.quic.iter().map(endpoint).collect();
-        let state = Arc::new(bifrost_admin::AdminState::new(0));
+        let cm = Arc::new(bifrost_storage::ConfigManager::new(dir.path().into()).unwrap());
+        let mut admin = bifrost_admin::AdminState::new(0);
+        admin.config_manager = Some(cm.clone());
+        let state = Arc::new(admin);
         // This test checks byte-for-byte relay, including a complete HTTP
         // request. Match CLI defaults instead of AdminState's test default.
         state.runtime_config.write().await.enable_tls_interception = false;
@@ -326,7 +329,20 @@ async fn quic_tcp_udp_and_authentication() {
             .with_admin_state_shared(state.clone());
         let task = tokio::spawn(async move { listeners.serve(&server).await });
         for (i, (endpoint, addr)) in endpoints.into_iter().enumerate() {
-            for password in [PASSWORD, "wrong"] {
+            use bifrost_storage::CongestionControl::{Auto, Bbr, Cubic, NewReno};
+            for (password, algorithm) in [
+                (PASSWORD, Auto),
+                (PASSWORD, if i == 0 { Cubic } else { NewReno }),
+                ("wrong", Bbr),
+            ] {
+                let old = cm.vpn_quic().await;
+                let mut next = old;
+                if i == 0 {
+                    next.hysteria2.congestion_control = algorithm;
+                } else {
+                    next.tuic.congestion_control = algorithm;
+                }
+                assert!(cm.replace_vpn_quic(old, next).await.unwrap());
                 let c = endpoint.connect(addr, "localhost").unwrap().await.unwrap();
                 if i == 0 {
                     let (_driver, mut sender) =

@@ -1,4 +1,5 @@
 //! The listener owner serializes rebinds with config writes. Never expose credentials.
+pub(crate) mod quic;
 use crate::{
     handlers::{error_response, json_response, method_not_allowed, BoxBody},
     state::SharedAdminState,

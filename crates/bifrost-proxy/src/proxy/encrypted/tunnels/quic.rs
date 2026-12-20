@@ -1,4 +1,6 @@
 //! Hysteria 2 HTTP/3 authentication and TUIC v5 TLS-exporter authentication.
+mod congestion;
+
 use super::{
     invalid,
     packet::{self, Event, Reassembly},
@@ -110,7 +112,48 @@ async fn tuic(c: &Connection, users: &HashMap<Uuid, String>) -> io::Result<Strin
     Ok(uuid.to_string())
 }
 
-pub(crate) async fn serve(endpoint: Endpoint, auth: Auth, routes: Routes) -> io::Result<()> {
+pub(crate) fn transport(settings: bifrost_storage::QuicTuning) -> Arc<quinn::TransportConfig> {
+    use bifrost_storage::CongestionControl;
+    use quinn::congestion::{BbrConfig, CubicConfig, NewRenoConfig};
+    let mut bbr = BbrConfig::default();
+    bbr.initial_window(settings.bbr_initial_window_bytes.into());
+    let mut config = quinn::TransportConfig::default();
+    config
+        .congestion_controller_factory(match settings.congestion_control {
+            CongestionControl::Auto => Arc::new(congestion::Auto {
+                bbr: Arc::new(bbr),
+                max_rtt: std::time::Duration::from_millis(settings.auto_cubic_max_rtt_ms.into()),
+            }),
+            CongestionControl::Bbr => Arc::new(bbr),
+            CongestionControl::Cubic => Arc::new(CubicConfig::default()),
+            CongestionControl::NewReno => Arc::new(NewRenoConfig::default()),
+        })
+        .initial_rtt(std::time::Duration::from_millis(
+            settings.initial_rtt_ms.into(),
+        ))
+        .packet_threshold(settings.packet_threshold)
+        .time_threshold(settings.time_threshold_permille as f32 / 1000.0)
+        .persistent_congestion_threshold(settings.persistent_congestion_threshold)
+        .send_window(settings.send_window_bytes.into())
+        .enable_segmentation_offload(settings.segmentation_offload)
+        .max_concurrent_bidi_streams(128u32.into())
+        .max_concurrent_uni_streams(32u32.into())
+        .datagram_receive_buffer_size(Some(1024 * 1024));
+    Arc::new(config)
+}
+
+pub(crate) async fn serve(
+    endpoint: Endpoint,
+    auth: Auth,
+    routes: Routes,
+    config: quinn::ServerConfig,
+) -> io::Result<()> {
+    let manager = routes
+        .inspection
+        .as_ref()
+        .and_then(|i| i.state.config_manager.clone());
+    let mut server_config = Arc::new(config);
+    let mut applied = bifrost_storage::QuicTuning::default();
     let auth = Arc::new(auth);
     let mut sessions = JoinSet::new();
     loop {
@@ -128,10 +171,24 @@ pub(crate) async fn serve(endpoint: Endpoint, auth: Auth, routes: Routes) -> io:
                     incoming.refuse();
                     continue;
                 }
+                // Capture one immutable policy per connection. No lock or config
+                // parsing on the stream and datagram forwarding paths.
+                if let Some(cm) = &manager {
+                    let next = cm.vpn_quic().await;
+                    let settings = match auth.as_ref() {
+                        Auth::Hysteria(_) => next.hysteria2,
+                        Auth::Tuic(_) => next.tuic,
+                    };
+                    if settings != applied {
+                        Arc::make_mut(&mut server_config).transport_config(transport(settings));
+                        applied = settings;
+                    }
+                }
+                let config = server_config.clone();
                 let accounts = auth.clone();
                 let routes = routes.clone();
                 sessions.spawn(async move {
-                    let c = timeout(HANDSHAKE, incoming).await??;
+                    let c = timeout(HANDSHAKE, incoming.accept_with(config)?).await??;
                     session(c, &accounts, routes).await
                 });
             }

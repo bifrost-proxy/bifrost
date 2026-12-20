@@ -188,6 +188,7 @@ fn parse_users(key: &str, raw: Option<String>) -> Result<Vec<(String, String)>> 
 
 struct QuicListener {
     endpoint: quinn::Endpoint,
+    config: quinn::ServerConfig,
     auth: quic::Auth,
     identity: Arc<Identity>,
 }
@@ -203,23 +204,18 @@ impl QuicListener {
         let crypto = quinn::crypto::rustls::QuicServerConfig::try_from(tls)
             .map_err(|e| BifrostError::Config(e.to_string()))?;
         let mut cfg = quinn::ServerConfig::with_crypto(Arc::new(crypto));
-        let mut transport = quinn::TransportConfig::default();
-        transport
-            .congestion_controller_factory(Arc::new(quinn::congestion::BbrConfig::default()))
-            .max_concurrent_bidi_streams(128u32.into())
-            .max_concurrent_uni_streams(32u32.into())
-            .datagram_receive_buffer_size(Some(1024 * 1024));
-        cfg.transport_config(Arc::new(transport));
-        let endpoint = quinn::Endpoint::server(cfg, addr)?;
+        cfg.transport_config(quic::transport(Default::default()));
+        let endpoint = quinn::Endpoint::server(cfg.clone(), addr)?;
         Ok(Self {
             identity,
             endpoint,
+            config: cfg,
             auth,
         })
     }
     async fn serve(self, routes: Routes) -> Result<()> {
         tokio::select! {
-            result=quic::serve(self.endpoint,self.auth,routes)=>Ok(result?),
+            result=quic::serve(self.endpoint,self.auth,routes,self.config)=>Ok(result?),
             _=self.identity.renew()=>unreachable!(),
         }
     }

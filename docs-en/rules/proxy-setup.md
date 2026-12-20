@@ -31,6 +31,40 @@ bifrost start --https 9443 --vpn-bind 127.0.0.1
 - Keep `vpn/credentials.json` private. The HTTPS proxy uses existing proxy accounts, or user `vpn` with `https_password` when none are configured. Shadowsocks defaults to `aes-256-gcm` with `ss_password`. Use `trojan_password`, `hysteria2_password` and `tuic_users` for the other encrypted proxies. The first WireGuard peer uses `client_private_key`, `wireguard_public_key` and address `10.31.0.2/32`. Only provision the credentials needed by the device. Never share the file or the server's private key. Explicit credentials take precedence. Remove conflicting `BIFROST_*_LISTEN` settings for managed protocols.
 - A plain start still uses the environment-driven configuration below. Saving ports alone does not enable a listener.
 
+### Hysteria 2 and TUIC transport settings
+
+Each listener has its own table in `config.toml`. Omitted fields inherit the defaults. Editing the file takes effect on restart. Saving settings alone does not enable a listener.
+
+```toml
+[vpn.quic.hysteria2]
+congestion_control = "auto"
+auto_cubic_max_rtt_ms = 5
+bbr_initial_window_bytes = 240000
+send_window_bytes = 10000000
+initial_rtt_ms = 333
+packet_threshold = 3
+time_threshold_permille = 1125
+persistent_congestion_threshold = 3
+segmentation_offload = true
+
+[vpn.quic.tuic]
+congestion_control = "auto"
+```
+
+| Setting | Meaning and accepted values |
+| --- | --- |
+| `congestion_control` | Server sender algorithm, `auto`, `bbr`, `cubic` or `newreno` |
+| `auto_cubic_max_rtt_ms` | In auto mode, select Cubic once if the first acknowledgement arrives within this interval and no congestion was reported. Otherwise keep BBR. Range 1–5000 ms |
+| `bbr_initial_window_bytes` | Initial congestion window for BBR, 12000–240000 bytes |
+| `send_window_bytes` | Maximum buffered unacknowledged stream data per connection, 16384–67108864 bytes |
+| `initial_rtt_ms` | Initial round-trip estimate until measurements arrive, 1–5000 ms |
+| `packet_threshold` | Packet reordering threshold for declaring loss, 3–64 |
+| `time_threshold_permille` | Time loss threshold as thousandths of RTT, 1001–4000. 1125 means 1.125 times RTT |
+| `persistent_congestion_threshold` | Persistent congestion threshold in probe timeout periods, 1–16 |
+| `segmentation_offload` | Allow UDP segmentation offload where available, `true` or `false` |
+
+For live changes, read `GET /_bifrost/api/config/vpn/quic`. Send a JSON `PUT` to the same endpoint with `protocol` (`hysteria2` or `tuic`), `expected` (the full object returned for that protocol) and `changes` (only the fields to update). Use an authenticated admin session and the `X-Bifrost-CSRF` header from `GET /_bifrost/api/security/csrf` (field `csrf_token`). Invalid changes return 400. On 409, reload the latest values before editing. A successful update persists both tables and applies to new QUIC connections. Reconnect the client to test the new settings on an existing tunnel. QUIC recovers lost stream data. Unreliable DATAGRAM payloads remain unreliable.
+
 ### Inspect your mobile test traffic
 
 Route the test app's traffic through one of the five tunnels. Enable TLS inspection or select test domains in the TLS settings. The device must trust the inspection CA exported by `bifrost ca export`. The listener CA authenticates the proxy itself. Remove inspection trust after testing.

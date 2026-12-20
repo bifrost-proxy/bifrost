@@ -1,3 +1,5 @@
+mod quic;
+pub use quic::{CongestionControl, QuicTuning, VpnQuic};
 use serde::{Deserialize, Serialize};
 use std::net::{IpAddr, Ipv4Addr};
 
@@ -16,6 +18,7 @@ pub struct VpnConfig {
     pub server_name: String,
     #[serde(flatten)]
     pub ports: VpnPorts,
+    pub quic: VpnQuic,
 }
 
 impl Default for VpnConfig {
@@ -24,6 +27,7 @@ impl Default for VpnConfig {
             bind: Ipv4Addr::UNSPECIFIED.into(),
             server_name: "bifrost.local".into(),
             ports: VpnPorts::default(),
+            quic: VpnQuic::default(),
         }
     }
 }

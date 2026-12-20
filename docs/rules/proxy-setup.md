@@ -31,6 +31,40 @@ bifrost start --https 9443 --vpn-bind 127.0.0.1
 - 首次生成的 `vpn/credentials.json` 仅供服务器管理员读取。HTTPS 使用已有代理账号，未配置时使用 `vpn` 和 `https_password`。Shadowsocks 默认 `aes-256-gcm`，使用 `ss_password`。Trojan、Hysteria 2 与 TUIC 分别使用 `trojan_password`、`hysteria2_password` 与 `tuic_users`。WireGuard 单设备示例使用 `client_private_key` 和 `wireguard_public_key`，地址 `10.31.0.2/32`。为每台设备单独保管凭据，切勿传输整份文件或服务端私钥。显式设置的协议凭据优先。不要同时设置托管端口对应的 `BIFROST_*_LISTEN`。
 - 不带上述启动参数时，仍按下面的环境变量模式工作。保存端口本身不会在普通启动时开放端口。
 
+### Hysteria 2 与 TUIC 传输参数
+
+两个入口在 `config.toml` 中独立配置。缺省字段采用默认值。手动编辑文件后重启生效，仅保存配置不会打开监听端口。
+
+```toml
+[vpn.quic.hysteria2]
+congestion_control = "auto"
+auto_cubic_max_rtt_ms = 5
+bbr_initial_window_bytes = 240000
+send_window_bytes = 10000000
+initial_rtt_ms = 333
+packet_threshold = 3
+time_threshold_permille = 1125
+persistent_congestion_threshold = 3
+segmentation_offload = true
+
+[vpn.quic.tuic]
+congestion_control = "auto"
+```
+
+| 字段 | 含义与有效范围 |
+| --- | --- |
+| `congestion_control` | 服务端发送侧拥塞控制算法，可选 `auto`、`bbr`、`cubic`、`newreno` |
+| `auto_cubic_max_rtt_ms` | 自动模式下首次确认的往返时延上限，1–5000 毫秒。未发生拥塞且时延不超过上限时选择 Cubic，其余情况保留 BBR。每条连接只选一次 |
+| `bbr_initial_window_bytes` | BBR 的初始拥塞窗口，12000–240000 字节 |
+| `send_window_bytes` | 每条连接可缓存的未确认流数据上限，16384–67108864 字节 |
+| `initial_rtt_ms` | 实测往返时延前使用的初始估计，1–5000 毫秒 |
+| `packet_threshold` | 判定丢包的乱序包数阈值，3–64 |
+| `time_threshold_permille` | 判定丢包的时间阈值，1001–4000，单位为 RTT 的千分之一。1125 表示 1.125 倍 RTT |
+| `persistent_congestion_threshold` | 持续拥塞阈值，1–16 个探测超时周期 |
+| `segmentation_offload` | 在可用时允许 UDP 分段卸载，可选 `true`、`false` |
+
+在线修改时先通过 `GET /_bifrost/api/config/vpn/quic` 读取配置，再向同一路径发送 JSON 格式的 `PUT` 请求。请求体包含 `protocol`（`hysteria2` 或 `tuic`）、`expected`（刚读到的该协议完整配置）和 `changes`（只传要修改的字段）。使用已登录的管理会话，将 `GET /_bifrost/api/security/csrf` 返回的 `csrf_token` 放入 `X-Bifrost-CSRF` 请求头。无效参数返回 400，遇到 409 需重新读取配置。保存成功后写入配置文件，并从下一条 QUIC 连接开始使用。测试时请重连客户端，已有隧道继续使用原参数。QUIC 会恢复丢失的可靠流数据，普通 DATAGRAM 数据报不补发。
+
 ### 在手机上调试自己的应用
 
 让客户端将待调试流量转发到五种隧道入口之一，在 Bifrost 的 TLS 设置打开解码，或只包含需要调试的域名。测试设备还需信任当前实例通过 `bifrost ca export` 导出的抓包 CA。入口证书只用于验证代理服务。结束后撤销测试设备对抓包 CA 的信任。

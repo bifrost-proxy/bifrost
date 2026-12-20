@@ -74,6 +74,9 @@ def settings(p, ports, data):
         return dict(address=["10.31.0.2/32"], mtu=1280, private_key=keys["client_private_key"],
                     peers=[dict(address=HOST, port=port, public_key=keys["wireguard_public_key"],
                                 allowed_ips=["0.0.0.0/0"])])
+    if p == "https":
+        return dict(**opts, username="vpn", password=keys["https_password"],
+                    tls=dict(enabled=True, server_name=HOST, certificate_path=str(data/"https-proxy/ca.crt")))
     if p == "ss":
         return dict(**opts, password=keys["ss_password"], method="aes-256-gcm")
     opts["tls"] = dict(enabled=True, server_name=HOST, certificate_path=str(data/p/"ca.crt"))
@@ -92,10 +95,14 @@ def client(folder, sb, p, ports):
     key = "endpoints" if p == "wireguard" else "outbounds"
     cfg = {
         "inbounds": [{"type": "socks", "listen": HOST, "listen_port": port}],
-        key: [dict(type="shadowsocks" if p == "ss" else p, tag="test",
+        key: [dict(type={"ss": "shadowsocks", "https": "http"}.get(p, p), tag="test",
                    **settings(p, ports, folder/"data"))],
         "route": {"final": "test"},
     }
+    if p == "https":
+        # CONNECT must be established before the client can send an HTTP Host
+        # header. Dial the loopback benchmark origin instead of the test-net IP.
+        cfg["route"]["rules"] = [dict(action="route", outbound="test", override_address=HOST)]
     config = folder / "client.json"
     config.write_text(json.dumps(cfg))
     with running(folder, [sb, "run", "-c", config], port):
