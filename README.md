@@ -74,6 +74,8 @@ bifrost status
 http://127.0.0.1:9900/_bifrost/
 ```
 
+浏览器也可直连[独立 HTTPS 管理端口](docs/client-admin.md)，例如 `https://admin.example.net:9443/_bifrost/`。默认关闭。配置专用证书和管理密码，使用 `bifrost admin remote enable --https-only` 仅授权 HTTPS 远程管理。
+
 ## 设备可用性检查
 
 手机、平板或另一台电脑配置代理前，优先打开 Web UI 的 `Settings -> Certificate -> Availability Check`。选择当前电脑的局域网 IP 后生成二维码或链接，用目标设备访问即可自动检查三件事：
@@ -103,7 +105,8 @@ ASR Daily Agent 支持把日报拆成独立研究问题，由明确配置的 Cod
 ![metrics.png](assets/metrics.png)
 
 - 高性能代理内核：基于 Tokio + Hyper，支持高并发与连接复用
-- 多协议支持：HTTP/1.1、HTTP/2、HTTP/3、HTTPS、SOCKS5、WebSocket、SSE、gRPC
+- 多协议支持：HTTP/1.1、HTTP/2、HTTP/3、HTTPS、SOCKS5、Shadowsocks（TCP/UDP）、Trojan（TCP/UDP）、[Hysteria 2、TUIC v5、WireGuard 入口](docs/rules/proxy-setup.md)（TCP/UDP）、WebSocket、SSE、gRPC
+- [分流与恢复](docs/rules/routing.md)支持订阅离线重启、热更新保留自动出口及 WebSocket 分流。
 - TLS 拦截能力：支持 CA 证书生成、按域名动态签发证书、按规则选择拦截/透传，并可对单条上游 HTTPS 规则显式允许不安全证书
 - 规则引擎：支持路由、请求/响应改写、注入、延迟、限速、Mock、脚本处理
 - 管理界面：内置 Web UI，支持规则编辑、流量查看、脚本管理、请求重放
@@ -202,6 +205,7 @@ internal-api.example.test https://10.37.102.138:8080 upstreamUnsafeSsl://true
 - CLI 详细命令：[`docs/cli.md`](docs/cli.md)
 - 桌面版安装与构建：[`docs/desktop.md`](docs/desktop.md)
 - 规则语法：[`docs/rule.md`](docs/rule.md)
+- [上游路由与恢复](docs/rules/routing.md)介绍自动切换，以及保存规则后如何判断主监听器是否已应用。
 - 操作符说明：[`docs/operation.md`](docs/operation.md)
 - 匹配模式：[`docs/pattern.md`](docs/pattern.md)
 - 规则协议手册：[`docs/rules/README.md`](docs/rules/README.md)

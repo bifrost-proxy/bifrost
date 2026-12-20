@@ -23,7 +23,7 @@ const getRepoRoot = () => {
   return path.resolve(path.dirname(current), "../../../..");
 };
 
-async function findFreePort(): Promise<number> {
+export async function findFreePort(): Promise<number> {
   return await new Promise<number>((resolve, reject) => {
     const server = net.createServer();
     server.unref();
@@ -31,7 +31,9 @@ async function findFreePort(): Promise<number> {
     server.listen(0, "127.0.0.1", () => {
       const addr = server.address();
       if (!addr || typeof addr === "string") {
-        server.close(() => reject(new Error("Failed to allocate an ephemeral port")));
+        server.close(() =>
+          reject(new Error("Failed to allocate an ephemeral port")),
+        );
         return;
       }
       const { port } = addr;
@@ -80,7 +82,8 @@ function getExistingEnv(): UiTestEnv | null {
     backendLogPath,
     proxyUrl: process.env.PROXY_URL || `http://127.0.0.1:${backendPort}`,
     adminApiBase:
-      process.env.ADMIN_API_BASE || `http://127.0.0.1:${backendPort}/_bifrost/api`,
+      process.env.ADMIN_API_BASE ||
+      `http://127.0.0.1:${backendPort}/_bifrost/api`,
   };
 }
 

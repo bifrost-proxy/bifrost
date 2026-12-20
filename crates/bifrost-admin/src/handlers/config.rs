@@ -147,6 +147,9 @@ pub struct TrafficConfig {
     pub max_body_buffer_size: usize,
     pub max_body_probe_size: usize,
     pub super_performance_mode: bool,
+    pub process_attribution: bifrost_storage::ProcessAttribution,
+    pub process_attribution_effective: bifrost_storage::ProcessAttribution,
+    pub process_attribution_source: bifrost_storage::AttributionSource,
     pub binary_traffic_performance_mode: bool,
     pub inject_bifrost_badge: bool,
     pub file_retention_days: u64,
@@ -182,6 +185,7 @@ pub struct UpdateTrafficConfigRequest {
     pub max_body_buffer_size: Option<usize>,
     pub max_body_probe_size: Option<usize>,
     pub super_performance_mode: Option<bool>,
+    pub process_attribution: Option<bifrost_storage::ProcessAttribution>,
     pub binary_traffic_performance_mode: Option<bool>,
     pub inject_bifrost_badge: Option<bool>,
     pub file_retention_days: Option<u64>,
@@ -206,6 +210,16 @@ pub async fn handle_config(
             Method::GET => get_proxy_settings(state).await,
             _ => method_not_allowed(),
         },
+        "/api/config/vpn/listeners" | "/api/config/vpn/listeners/" => {
+            if req.method() != Method::GET {
+                return method_not_allowed();
+            }
+            json_response(&state.vpn_listeners.snapshot())
+        }
+        "/api/config/vpn/quic" | "/api/config/vpn/quic/" => {
+            crate::vpn::quic::handle(req, state).await
+        }
+        "/api/config/vpn" | "/api/config/vpn/" => crate::vpn::handle(req, state).await,
         "/api/config/tls" | "/api/config/tls/" => match method {
             Method::GET => get_tls_config(state).await,
             Method::PUT => update_tls_config(req, state).await,
@@ -982,7 +996,12 @@ async fn get_performance_config(state: SharedAdminState) -> Response<BoxBody> {
 
     let traffic_config = if let Some(ref config_manager) = state.config_manager {
         let config = config_manager.config().await;
+        let (process_attribution_effective, process_attribution_source) =
+            config_manager.attribution.status();
         TrafficConfig {
+            process_attribution: config.traffic.process_attribution,
+            process_attribution_effective,
+            process_attribution_source,
             max_records: config.traffic.max_records,
             max_db_size_bytes: config.traffic.max_db_size_bytes,
             max_body_memory_size: config.traffic.max_body_memory_size,
@@ -1006,6 +1025,9 @@ async fn get_performance_config(state: SharedAdminState) -> Response<BoxBody> {
             max_body_buffer_size: 10 * 1024 * 1024,
             max_body_probe_size: 64 * 1024,
             super_performance_mode: state.get_super_performance_mode(),
+            process_attribution: Default::default(),
+            process_attribution_effective: Default::default(),
+            process_attribution_source: Default::default(),
             binary_traffic_performance_mode: true,
             inject_bifrost_badge: true,
             file_retention_days: 7,
@@ -1101,6 +1123,7 @@ async fn update_performance_config(
             max_body_buffer_size: request.max_body_buffer_size,
             max_body_probe_size: request.max_body_probe_size,
             super_performance_mode: request.super_performance_mode,
+            process_attribution: request.process_attribution,
             binary_traffic_performance_mode: request.binary_traffic_performance_mode,
             inject_bifrost_badge: request.inject_bifrost_badge,
             file_retention_days: request.file_retention_days,
@@ -2588,6 +2611,111 @@ mod coverage_boost_v2 {
             Err(ureq::Error::Status(_, resp)) => resp,
             Err(other) => panic!("config api request failed: {other}"),
         }
+    }
+
+    #[tokio::test]
+    async fn process_attribution_setting_persists_only_the_default() {
+        let harness = TestAdminState::builder().build();
+        let (base, _server) = spawn_config_api_server(harness.state()).await;
+        let url = format!("{base}/api/config/performance");
+        let manager = &harness.config_manager;
+        manager.attribution.publish_rule(Some(true));
+        let response = put_json(&url, json!({"process_attribution":"policy-only"}));
+        assert_eq!(response.status(), 200);
+        let saved: serde_json::Value =
+            serde_json::from_str(&response.into_string().unwrap()).unwrap();
+        assert_eq!(saved["traffic"]["process_attribution"], "policy-only");
+        if bifrost_storage::AttributionSettings::SUPPORTED {
+            assert_eq!(saved["traffic"]["process_attribution_effective"], "full");
+            assert_eq!(saved["traffic"]["process_attribution_source"], "rule");
+        }
+        manager.attribution.publish_rule(None);
+        assert!(!manager.attribution.enabled(None));
+        let invalid = put_json(&url, json!({"process_attribution":"unknown"}));
+        assert_eq!(invalid.status(), 400);
+        assert_eq!(
+            manager.config().await.traffic.process_attribution,
+            bifrost_storage::ProcessAttribution::PolicyOnly
+        );
+    }
+
+    #[tokio::test]
+    async fn quic_tuning_http_contract() {
+        let harness = TestAdminState::builder().build();
+        let (base, _handle) = spawn_config_api_server(harness.state().clone()).await;
+        let url = format!("{base}/api/config/vpn/quic");
+        let client = ureq::AgentBuilder::new().build();
+        let body = client.get(&url).call().unwrap().into_string().unwrap();
+        let initial: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(initial, json!(bifrost_storage::VpnQuic::default()));
+        let patch = json!({"protocol": "tuic", "expected": initial["tuic"], "changes": {"packet_threshold": 7}});
+        let updated = put_json(&url, patch.clone());
+        assert_eq!(updated.status(), 200);
+        let actual: serde_json::Value =
+            serde_json::from_str(&updated.into_string().unwrap()).unwrap();
+        assert_eq!(actual["tuic"]["packet_threshold"], 7);
+        assert_eq!(actual["hysteria2"], initial["hysteria2"]);
+        assert_eq!(put_json(&url, patch).status(), 409);
+        assert_eq!(
+            put_json(&url, json!({"data":"x".repeat(4096)})).status(),
+            400
+        );
+        assert!(matches!(
+            client.post(&url).call(),
+            Err(ureq::Error::Status(405, _))
+        ));
+    }
+
+    #[tokio::test]
+    async fn vpn_ports_http_contract_has_no_credentials_and_limits_updates() {
+        let harness = TestAdminState::builder().build();
+        let (base, _handle) = spawn_config_api_server(harness.state().clone()).await;
+        let url = format!("{base}/api/config/vpn");
+        let client = ureq::AgentBuilder::new().build();
+        let listeners = format!("{url}/listeners");
+        let snapshot = || {
+            client
+                .get(&listeners)
+                .call()
+                .unwrap()
+                .into_json::<serde_json::Value>()
+                .unwrap()
+        };
+        let state = harness.state();
+        let old = state
+            .vpn_listeners
+            .register("tuic", "0.0.0.0:8446".parse().unwrap());
+        let live = state
+            .vpn_listeners
+            .register("tuic", "[::]:7443".parse().unwrap());
+        drop(old);
+        assert_eq!(
+            snapshot(),
+            serde_json::json!([{"protocol":"tuic","address":"::","port":7443}])
+        );
+        drop(live);
+        assert_eq!(snapshot(), serde_json::json!([]));
+        assert!(matches!(
+            client.post(&listeners).call(),
+            Err(ureq::Error::Status(405, _))
+        ));
+        let body = client.get(&url).call().unwrap().into_string().unwrap();
+        let public: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(
+            public,
+            serde_json::json!({
+                "mode": null, "ports": bifrost_storage::VpnPorts::default()
+            })
+        );
+        assert_eq!(put_json(&url, serde_json::json!({})).status(), 409);
+        assert_eq!(
+            put_json(&url, serde_json::json!({"data":"x".repeat(4096)})).status(),
+            400
+        );
+        assert!(matches!(
+            client.post(&url).call(),
+            Err(ureq::Error::Status(405, _))
+        ));
     }
 
     #[tokio::test]

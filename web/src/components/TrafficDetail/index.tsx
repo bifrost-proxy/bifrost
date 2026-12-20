@@ -16,6 +16,7 @@ import {
   shouldDisableJsonStructuredView,
 } from "./helper/contentType";
 import { Header } from "./Header";
+import VpnFlowSummary from "./VpnFlowSummary";
 import { Panel } from "./Panel";
 import { Overview } from "./panes/Overview";
 import { HeaderView } from "./panes/Header";
@@ -986,6 +987,20 @@ export default function TrafficDetail({
           <Empty description={t("trafficDetail.empty.selectRequest")} />
           {onSelectById && <EmptySequenceSearch onSelect={onSelectById} />}
         </div>
+      </div>
+    );
+  }
+
+  if (record.vpn) {
+    return (
+      <div style={styles.container} data-testid="traffic-detail">
+        <Header
+          record={record}
+          requestBody={null}
+          onOpenInNewWindow={onOpenInNewWindow}
+          onSelectById={onSelectById}
+        />
+        <VpnFlowSummary record={record} />
       </div>
     );
   }

@@ -228,7 +228,15 @@ fn super_performance_mode_skips_traffic_record_and_update_persistence() {
         record.status = 201;
     });
 
-    assert!(db_store.get_by_id("super-mode-record").is_none());
+    assert_eq!(db_store.get_by_id("super-mode-record").unwrap().status, 201);
+    state.set_super_performance_mode(false);
+    state.update_traffic_by_id("super-mode-record", |record| record.status = 202);
+    assert_eq!(db_store.get_by_id("super-mode-record").unwrap().status, 202);
+    let disk = TrafficDbStore::new(dir.clone(), 100, 0, None).unwrap();
+    assert!(disk.get_by_id("super-mode-record").is_none());
+    drop(disk);
+    drop(db_store);
+    drop(state);
     cleanup_test_dir(&dir);
 }
 

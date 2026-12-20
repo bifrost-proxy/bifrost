@@ -50,7 +50,7 @@ fn generate_client_id() -> u64 {
 }
 
 fn is_pending_traffic_record(record: &TrafficSummaryCompact) -> bool {
-    record.s == 0
+    (record.s == 0 && record.vpn.is_none())
         || ((record.is_websocket() || record.is_sse() || record.is_tunnel())
             && record.ss.as_ref().map(|s| s.is_open).unwrap_or(false))
 }
@@ -2322,6 +2322,7 @@ mod tests {
             capp: None,
             cpid: None,
             acct: None,
+            vpn: None,
             flags: 0,
             fc: 0,
             ss: None,

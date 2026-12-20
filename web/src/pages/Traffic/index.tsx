@@ -7,6 +7,8 @@ import {
   useState,
   type CSSProperties,
 } from "react";
+import { useMobileLayout } from "../../components/Layout/mobileLayout";
+import { getObservation } from "../../stores/observation";
 import { useNavigate, useSearchParams } from "react-router-dom";
 import { Button, message, Spin, theme } from "antd";
 import { ThunderboltOutlined } from "@ant-design/icons";
@@ -125,6 +127,13 @@ export default function Traffic() {
   const { token } = theme.useToken();
   const navigate = useNavigate();
   const [searchParams, setSearchParams] = useSearchParams();
+  const observationId = searchParams.get("observation");
+  const observation = getObservation(observationId);
+  const compact = useMobileLayout();
+  const [pane, setPane] = useState<"rows" | "filters" | "detail">("rows");
+  useEffect(() => {
+    setPane("rows");
+  }, [compact, observation]);
   const [columnSettingsOpen, setColumnSettingsOpen] = useState(false);
   const openColumnSettings = useCallback(() => setColumnSettingsOpen(true), []);
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
@@ -672,8 +681,9 @@ export default function Traffic() {
   const handleSelect = useCallback(
     (record: TrafficSummary) => {
       setSelectedId(record.id);
+      if (compact && !detailDetached) setPane("detail");
     },
-    [setSelectedId],
+    [compact, detailDetached, setSelectedId],
   );
 
   const handleClearAll = useCallback(async () => {
@@ -695,21 +705,24 @@ export default function Traffic() {
   );
 
   const handleDetailPanelToggle = useCallback(() => {
-    setDetailPanelCollapsed(!detailPanelCollapsed);
-  }, [detailPanelCollapsed, setDetailPanelCollapsed]);
+    if (compact) setPane((p) => p === "detail" ? "rows" : "detail");
+    else setDetailPanelCollapsed(!detailPanelCollapsed);
+  }, [compact, detailPanelCollapsed, setDetailPanelCollapsed]);
 
   const handleFilterPanelToggle = useCallback(() => {
-    setFilterPanelCollapsed(!filterPanelCollapsed);
-  }, [filterPanelCollapsed, setFilterPanelCollapsed]);
+    if (compact) setPane((p) => p === "filters" ? "rows" : "filters");
+    else setFilterPanelCollapsed(!filterPanelCollapsed);
+  }, [compact, filterPanelCollapsed, setFilterPanelCollapsed]);
 
   const handleDoubleClick = useCallback(
     (record: TrafficSummary) => {
       setSelectedId(record.id);
-      if (detailPanelCollapsed) {
+      if (compact) setPane("detail");
+      else if (detailPanelCollapsed) {
         setDetailPanelCollapsed(false);
       }
     },
-    [detailPanelCollapsed, setDetailPanelCollapsed, setSelectedId],
+    [compact, detailPanelCollapsed, setDetailPanelCollapsed, setSelectedId],
   );
 
   const handleOpenDetailInNewWindow = useCallback(
@@ -825,7 +838,14 @@ export default function Traffic() {
   );
 
   const deferredToolbarFilters = useDeferredValue(toolbarFilters);
-  const deferredFilterConditions = useDeferredValue(filterConditions);
+  const scopedConditions = useMemo(
+    () =>
+      observation
+        ? [...observation.conditions, ...filterConditions]
+        : filterConditions,
+    [observation, filterConditions],
+  );
+  const deferredFilterConditions = useDeferredValue(scopedConditions);
   const deferredPanelFilters = useDeferredValue(panelFilters);
   const filtersActive = useMemo(
     () => hasAnyTrafficFilters(
@@ -1074,16 +1094,6 @@ export default function Traffic() {
           position: "relative",
           backgroundColor: token.colorBgContainer,
         },
-        superPerformanceOverlay: {
-          position: "absolute",
-          inset: 0,
-          zIndex: 100,
-          display: "flex",
-          alignItems: "center",
-          justifyContent: "center",
-          padding: 32,
-          backgroundColor: token.colorBgContainer,
-        },
         performanceModeLoading: {
           position: "absolute",
           inset: 0,
@@ -1092,39 +1102,6 @@ export default function Traffic() {
           alignItems: "center",
           justifyContent: "center",
           backgroundColor: token.colorBgContainer,
-        },
-        superPerformanceContent: {
-          width: "100%",
-          maxWidth: 420,
-          display: "flex",
-          flexDirection: "column",
-          alignItems: "center",
-          textAlign: "center",
-        },
-        superPerformanceIcon: {
-          width: 48,
-          height: 48,
-          display: "flex",
-          alignItems: "center",
-          justifyContent: "center",
-          marginBottom: 16,
-          borderRadius: token.borderRadiusLG,
-          color: token.colorWarning,
-          backgroundColor: token.colorWarningBg,
-          fontSize: 24,
-        },
-        superPerformanceTitle: {
-          marginBottom: 8,
-          color: token.colorText,
-          fontSize: 18,
-          fontWeight: 600,
-          lineHeight: 1.4,
-        },
-        superPerformanceDescription: {
-          marginBottom: 20,
-          color: token.colorTextSecondary,
-          fontSize: 13,
-          lineHeight: 1.65,
         },
         detailWrapper: {
           height: "100%",
@@ -1150,13 +1127,13 @@ export default function Traffic() {
             onFiltersChange={handleFilterConditionsChange}
             availableClientApps={clientInfo.apps}
             availableClientIps={clientInfo.ips}
-            onSearchModeToggle={handleSearchModeToggle}
-            isSearchMode={searchMode === "search"}
+            onSearchModeToggle={observation ? undefined : handleSearchModeToggle}
+            isSearchMode={!observation && searchMode === "search"}
           />
         </div>
       )}
       <div style={styles.tableWrapper}>
-        {searchMode === "search" ? (
+        {!observation && searchMode === "search" ? (
           <SearchMode
             onSelect={handleSelect}
             onDoubleClick={handleDoubleClick}
@@ -1187,7 +1164,7 @@ export default function Traffic() {
             onScrollTopChange={handleScrollTopChange}
           />
         )}
-        {searchMode === "normal" && filterLoading && (
+        {(observation || searchMode === "normal") && filterLoading && (
           <div
             data-testid="traffic-filter-loading"
             style={{
@@ -1240,8 +1217,84 @@ export default function Traffic() {
     />
   );
 
+  if (observationId && !observation) {
+    return (
+      <div style={{ padding: 16 }}>
+        {t("settings.observe.expired")}
+        <Button type="link" onClick={() => navigate("/settings?tab=metrics")}>
+          {t("settings.observe.back")}
+        </Button>
+      </div>
+    );
+  }
+
+  const groupLabels = {
+    client_ips: t("settings.usage.ips"),
+    devices: t("settings.usage.devices"),
+    accounts: t("settings.usage.accounts"),
+    hosts: t("settings.usage.hosts"),
+  };
   return (
-    <div style={styles.container} data-testid="traffic-page">
+    <div
+      style={styles.container}
+      data-testid="traffic-page"
+    >
+      {observation && (
+        <div
+          data-testid="observation-scope"
+          style={{
+            display: "flex",
+            gap: 12,
+            alignItems: "center",
+            padding: "4px 12px",
+            flexWrap: "wrap",
+            background: token.colorFillQuaternary,
+          }}
+        >
+          <Button
+            type="link"
+            size="small"
+            onClick={() => navigate(observation.returnUrl, { replace: true })}
+          >
+            ← {t("settings.observe.back")}
+          </Button>
+          <strong style={{ overflowWrap: "anywhere" }}>
+            {groupLabels[observation.focus.group]}
+            {" = "}
+            {observation.focus.name ?? t("settings.usage.unbound")}
+          </strong>
+          {compact && pane !== "rows" ? (
+            <Button size="small" onClick={() => setPane("rows")}>
+              {t("settings.observe.rows")}
+            </Button>
+          ) : (
+            <span style={{ color: token.colorTextSecondary, fontSize: 12 }}>
+              {t("settings.observe.scope")}
+            </span>
+          )}
+          <Button
+            size="small"
+            type="link"
+            onClick={() =>
+              setSearchParams(
+                (prev) => {
+                  const next = new URLSearchParams(prev);
+                  next.delete("observation");
+                  return next;
+                },
+                { replace: true },
+              )
+            }
+          >
+            {t("settings.observe.remove")}
+          </Button>
+        </div>
+      )}
+      {compact && !observation && pane !== "rows" && (
+        <Button type="link" onClick={() => setPane("rows")}>
+          ← {t("settings.observe.rows")}
+        </Button>
+      )}
       <Toolbar
         columnSettings={
           searchMode === "normal" && (
@@ -1261,9 +1314,9 @@ export default function Traffic() {
         systemProxySupported={systemProxy?.supported}
         systemProxyLoading={systemProxyLoading}
         onSystemProxyToggle={handleSystemProxyToggle}
-        filterPanelCollapsed={filterPanelCollapsed}
+        filterPanelCollapsed={compact ? pane !== "filters" : filterPanelCollapsed}
         onFilterPanelToggle={handleFilterPanelToggle}
-        detailPanelCollapsed={detailPanelCollapsed}
+        detailPanelCollapsed={compact ? pane !== "detail" : detailPanelCollapsed}
         onDetailPanelToggle={handleDetailPanelToggle}
         detailDetached={detailDetached}
         onAttachDetailWindow={handleAttachDetailWindow}
@@ -1274,8 +1327,37 @@ export default function Traffic() {
         onBreakpointToggle={handleBreakpointToggle}
       />
 
+      {superPerformanceMode && (
+        <div
+          data-testid="traffic-super-performance-banner"
+          style={{
+            display: "flex",
+            alignItems: "center",
+            gap: 8,
+            padding: "3px 12px",
+            background: token.colorInfoBg,
+            color: token.colorTextSecondary,
+            fontSize: 12,
+          }}
+        >
+          <ThunderboltOutlined />
+          <span>{t("traffic.page.superPerformanceDescription")}</span>
+          <Button
+            size="small"
+            type="link"
+            onClick={handleOpenPerformanceSettings}
+            data-testid="traffic-super-performance-disable-button"
+          >
+            {t("traffic.page.openPerformanceSettings")}
+          </Button>
+        </div>
+      )}
       <div style={styles.mainContent}>
-        {filterPanelInitialized ? (
+        {!filterPanelInitialized ? (
+          <div style={{ flex: 1 }} />
+        ) : compact ? (
+          pane === "filters" ? renderFilterPanel() : pane === "detail" ? renderDetail() : renderCenter()
+        ) : (
           <ThreeSplitPane
             left={renderFilterPanel()}
             center={renderCenter()}
@@ -1290,8 +1372,6 @@ export default function Traffic() {
             onLeftWidthChange={setFilterPanelWidth}
             keepRightMountedWhenCollapsed
           />
-        ) : (
-          <div style={{ flex: 1 }} />
         )}
       </div>
       {superPerformanceMode === null && (
@@ -1300,31 +1380,6 @@ export default function Traffic() {
           style={styles.performanceModeLoading}
         >
           <Spin size="large" tip={t("traffic.page.loadingNetwork")} />
-        </div>
-      )}
-      {superPerformanceMode === true && (
-        <div
-          data-testid="traffic-super-performance-overlay"
-          style={styles.superPerformanceOverlay}
-        >
-          <div style={styles.superPerformanceContent}>
-            <div style={styles.superPerformanceIcon} aria-hidden="true">
-              <ThunderboltOutlined />
-            </div>
-            <div style={styles.superPerformanceTitle}>
-              {t("traffic.page.superPerformanceTitle")}
-            </div>
-            <div style={styles.superPerformanceDescription}>
-              {t("traffic.page.superPerformanceDescription")}
-            </div>
-            <Button
-              type="primary"
-              onClick={handleOpenPerformanceSettings}
-              data-testid="traffic-super-performance-disable-button"
-            >
-              {t("traffic.page.openPerformanceSettings")}
-            </Button>
-          </div>
         </div>
       )}
     </div>

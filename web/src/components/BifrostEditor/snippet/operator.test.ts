@@ -53,6 +53,19 @@ beforeAll(async () => {
 });
 
 describe('Bifrost operator completion recovery', () => {
+  it.each([
+    ['shadowsocks', '8388', 'SS'],
+    ['trojan', '8443', 'TR'],
+  ])('offers only an endpoint and environment profile for %s', (name, port, profile) => {
+    const proxy = { ...syntaxInfo.protocols[0], name, value_type: 'proxy_url' };
+    expect(getSnippetsForProtocol(proxy, syntaxInfo)).toEqual([
+      `${name}://\${1:proxy.example.com}:\${2:${port}}?env=\${3:${profile}}`,
+    ]);
+    expect(getSnippetsForProtocol({ ...proxy, name: 'proxy' }, syntaxInfo)).toContain(
+      'proxy://socks5://${1:ip}:${2:port}',
+    );
+  });
+
   it('puts the portable inline block first for response stream scripts', () => {
     const snippets = getSnippetsForProtocol(
       {
@@ -111,5 +124,26 @@ describe('Bifrost operator completion recovery', () => {
 
     expect(syntaxMocks.fetchSyntaxInfo).not.toHaveBeenCalled();
     expect(result?.suggestions).toEqual([]);
+  });
+});
+
+describe('standalone feature directives', () => {
+  async function complete(text: string) {
+    const result = await operatorProvider.provideCompletionItems(
+      modelFor(text),
+      { lineNumber: 1, column: text.length + 1 } as never,
+      {} as never,
+      {} as never,
+    );
+    return result?.suggestions.map((item) => item.insertText) ?? [];
+  }
+
+  it.each(['enable', 'disable'])('completes %s only on its own line', async (name) => {
+    const protocol = { ...syntaxInfo.protocols[0], name, value_type: 'string' };
+    expect(getSnippetsForProtocol(protocol, syntaxInfo)).toContain(`${name}://processInfo`);
+    expect(await complete(`  ${name}://pro`)).toEqual(['processInfo']);
+    expect(await complete(`${name}://sniff,processInfo|`)).toEqual(['subscription', 'autoSelect']);
+    expect(await complete(`* ${name}://pro`)).toEqual([]);
+    expect(await complete(`domain.test ${name}://`)).toEqual([]);
   });
 });

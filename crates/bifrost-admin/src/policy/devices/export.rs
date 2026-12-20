@@ -1,0 +1,118 @@
+//! Apple sing-box local profile and systematic QRS frames. No external URL or QR service.
+use super::*;
+use flate2::{write::GzEncoder, Compression, Crc};
+
+fn field(bytes: &mut Vec<u8>, s: &str) {
+    let mut n = s.len();
+    while n >= 128 {
+        bytes.push(n as u8 | 128);
+        n >>= 7;
+    }
+    bytes.push(n as u8);
+    bytes.extend_from_slice(s.as_bytes());
+}
+
+fn encode(name: &str, config: &Value) -> Result<Vec<u8>, String> {
+    let mut bytes = vec![];
+    field(&mut bytes, name);
+    bytes.extend([0; 4]);
+    field(&mut bytes, &config.to_string());
+    let mut writer = GzEncoder::new(vec![3, 1], Compression::best());
+    writer
+        .write_all(&bytes)
+        .and_then(|_| writer.finish())
+        .map_err(|_| "Profile compression failed".into())
+}
+
+fn frames(bytes: &[u8]) -> Vec<String> {
+    const CHUNK: usize = 240;
+    let mut data = Vec::new();
+    for part in [
+        br#"{"filename":"device.bpf","contentType":"application/octet-stream"}"#.as_slice(),
+        bytes,
+    ] {
+        data.extend((part.len() as u32).to_be_bytes());
+        data.extend(part);
+    }
+    let mut crc = Crc::new();
+    crc.update(&data);
+    let k = data.len().div_ceil(CHUNK) as u32;
+    data.chunks(CHUNK)
+        .enumerate()
+        .map(|(index, chunk)| {
+            let mut block = Vec::new();
+            for n in [1, index as u32, k, data.len() as u32, crc.sum() ^ k] {
+                block.extend(n.to_le_bytes());
+            }
+            block.extend(chunk);
+            block.resize(20 + CHUNK, 0);
+            STANDARD.encode(block)
+        })
+        .collect()
+}
+
+pub(super) fn profile(
+    id: &str,
+    r: &Record,
+    l: &Listener,
+    host: &str,
+    tuic: Option<&Listener>,
+) -> Result<Value, String> {
+    if !host_valid(host) && host.parse::<IpAddr>().is_err()
+        || host
+            .parse::<IpAddr>()
+            .is_ok_and(|ip| ip.is_unspecified() || ip.is_multicast())
+    {
+        return Err("Invalid server host".into());
+    }
+    let mut config: Value = serde_json::from_str(include_str!("sing-box.json")).unwrap();
+    config["experimental"]["cache_file"]["cache_id"] =
+        json!(format!("bifrost-{}-{id}", r.protocol));
+    let mut out = json!({"tag":"gateway","server":host,"server_port":l.port,"password":r.secret,"type":r.protocol,"connect_timeout":"10s"});
+
+    match &l.endpoint {
+        Endpoint::Tls { name, ca } => {
+            out["tls"] = json!({"enabled":true,"server_name":name,"certificate":ca});
+            if r.protocol != "trojan" {
+                out["tls"]["alpn"] = json!(["h3"]);
+            }
+            if r.protocol == "tuic" {
+                out["uuid"] = json!(id);
+                out["udp_relay_mode"] = json!("quic");
+            }
+        }
+        Endpoint::Shadowsocks { method, identity } => {
+            out["type"] = json!("shadowsocks");
+            out["method"] = json!(method);
+            out["password"] = json!(format!("{identity}:{}", r.secret));
+        }
+        Endpoint::Wireguard { public_key, .. } => {
+            // The client loads remote sets before its WireGuard endpoint starts.
+            let tuic = tuic.ok_or("TUIC listener unavailable")?;
+            let Endpoint::Tls { name, ca } = &tuic.endpoint else {
+                return Err("Missing TUIC identity".into());
+            };
+            config["http_clients"][0]["detour"] = json!("rules-only");
+            out = json!({"type":"tuic","tag":"rules-only","server":host,"server_port":tuic.port,"uuid":id,
+                "password":r.feed_secret.as_ref().ok_or("Missing TUIC credentials")?,
+                "tls":{"enabled":true,"server_name":name,"certificate":ca,"alpn":["h3"]}});
+
+            config["endpoints"] = json!([{"type":"wireguard","tag":"gateway","mtu":1280,"address":[format!("{}/32",r.address.ok_or("Missing address")?)],"private_key":r.secret,
+                "peers":[{"address":host,"port":l.port,"public_key":public_key,"allowed_ips":["0.0.0.0/0"],"persistent_keepalive_interval":25}]}]);
+            config["inbounds"][0]["mtu"] = json!(1280);
+            config["dns"]["strategy"] = json!("ipv4_only");
+        }
+        Endpoint::ReadOnly => return Err("Unsupported listener".into()),
+    }
+    config["outbounds"].as_array_mut().unwrap().push(out);
+    config["route"]["rule_set"]=json!(["gateway","local","tcp","fakeip","ipv4"].map(|rule|json!({
+        "type":"remote","tag":format!("policy-{rule}"),"format":"source","http_client":"rules-gateway","update_interval":"15m",
+        "url":format!("http://rules.bifrost.invalid/v1/rules?client=sing-box&format=source&rule={rule}")
+    })));
+    config["route"]["rule_set"].as_array_mut().unwrap().extend(super::super::account::ROLES.map(|role|json!({
+        "type":"remote","tag":format!("account-{role}"),"format":"source","http_client":"rules-gateway","update_interval":"15m",
+        "url":format!("http://rules.bifrost.invalid/v1/rules?client=sing-box&format=source&policy={role}")
+    })));
+    let bytes = encode(&r.name, &config)?;
+    Ok(json!({"config":config,"bpf":STANDARD.encode(&bytes),"frames":frames(&bytes)}))
+}

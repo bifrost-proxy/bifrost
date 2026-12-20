@@ -16,6 +16,11 @@
 
 | 文件 | 功能模块 | 测试用例数 | 说明 |
 |------|---------|-----------|------|
+| [admin-https.md](./admin-https.md) | 直连管理 HTTPS | 3 | 专用 CA、远程鉴权、浏览器与代理共存 |
+| [policy-center.md](./policy-center.md) | 策略中心 | 2 | WebUI 发布回滚、CLI 订阅与加密入口身份隔离 |
+| [account-policy.md](./account-policy.md) | 账号策略 | 3 | 设置纵向菜单、双账号覆盖、设备订阅与回滚 |
+| [policy-devices.md](./policy-devices.md) | 策略中心设备账号 | 5 | 已有账号扫码与下载、五种协议授权、撤销、监听状态和端口热切换 |
+| [tuic-rule-feed.md](./tuic-rule-feed.md) | TUIC 策略下发 | 2 | 隧道内订阅、客户端格式、热更新和鉴权回归 |
 | [remove-chatgpt-web-runner.md](./remove-chatgpt-web-runner.md) | ChatGPT Web Runner 退役 | 3 | 旧配置与 API/CLI 拒绝、数据保留、显式迁移、UI 入口消失及其他 Runner 回归。 |
 | [im-gateway-external-cli-chat-gateway.md](./im-gateway-external-cli-chat-gateway.md) | Agent Custom Runner / Chat Gateway | 75 | 支持的 Runner、配置与会话回归；已移除退役浏览器 Runner 的场景。 |
 | [qwen3-asr-local-server.md](./qwen3-asr-local-server.md) | Qwen3-ASR 本地 API Server + WebUI | 28 | 支持的 Runner、配置与会话回归；已移除退役浏览器 Runner 的场景。 |
@@ -186,8 +191,16 @@
 
 | 文件 | 功能模块 | 测试用例数 | 说明 |
 |------|---------|-----------|------|
+| [selected-upstream-recovery.md](selected-upstream-recovery.md) | 自动出口与连接生命周期 | 4 | TLS 故障、规则生效、HTTP 结束与按需进程 |
+| [route-continuity.md](route-continuity.md) | 分流连续性与离线重启 | 4 | CONNECT、WebSocket、订阅快照、UDP 故障切换 |
 | [proxy-http-https.md](./proxy-http-https.md) | HTTP/HTTPS 代理 | 29 | HTTP 转发、HTTPS CONNECT、TLS 拦截、各类规则协议、模式匹配、host 路径前缀回归、host 精确路径不补尾斜杠回归、旧版 `^https://` path wildcard 兼容回归、正则精确资源映射及正则 origin-only 保留 path/query 回归 |
 | [proxy-performance-stress-test.md](./proxy-performance-stress-test.md) | 代理性能压力测试方案 | 15 | 压测方案覆盖代理转发、流量录制、转发策略和 macOS 应用识别四类性能目标，验证测试方法、采集器职责、评估阈值、分析路径、持续提升闭环、功能不变门禁、启动保护、既有代理隔离、binary fast path monitor 残留回归、10 万条流量存储读写、列表、批量详情、URL 搜索、response body 搜索压测、response body 搜索 ASCII fast path 与 BodyStore 文件读取优化，以及现有 loadtest 脚本语法和后续 `scripts/perf/` 报告结构 |
+| [listener-routing.md](./listener-routing.md) | 监听端口与选择节点 | 6 | 环境配置、主机改写与选择组、HTTPS 流量归属、临时端口进程识别、发布后的首次请求 |
+| [https-upstream-proxy.md](./https-upstream-proxy.md) | HTTPS 上游和管理入口 | 7 | 上游认证、证书指纹、WebUI 根证书下载、CLI 导出及重启验证 |
+| [quic-tuning.md](./quic-tuning.md) | Hysteria 2 and TUIC transport settings | 3 | Live updates, conflicts, port changes and persistence |
+| [vpn-inspection.md](./vpn-inspection.md) | Managed VPN listeners and HTTP inspection | 6 | HTTPS authentication, live ports, HTTP/1.1, HTTP/2, native HTTP/3, rule parity and verified downloads |
+| [udp-endpoints.md](./udp-endpoints.md) | Hysteria 2, TUIC v5 and WireGuard | 6 | Listener opt-in, certificate export, sing-box TCP/UDP routing, source filtering and device bindings |
+| [encrypted-proxy-interop.md](./encrypted-proxy-interop.md) | Shadowsocks and Trojan | 13 | Multi-process TCP and UDP routing, account certificates, Bifrost pairs and sing-box interoperability, absolute HTTPS, UDP recording, multi-user authentication, large transfers and reconnects |
 | [proxy-client-nodelay.md](./proxy-client-nodelay.md) | TCP_NODELAY on accepted sockets | 1 | Check the socket option and compare small replies over HTTP, SSE, CONNECT and both SOCKS5 listeners. |
 | [upstream-connection-stability.md](./upstream-connection-stability.md) | 上游连接稳定性治理 | 4 | 渐进式 idle-aware client cache 淘汰、跨 partition 全局响应头背压、TCP 建连并发阀门、EADDRNOTAVAIL/ENOBUFS/FD 压力有界退避与 single-probe 恢复，以及真实 HTTP/CONNECT 突发和普通拒绝连接后的健康恢复 |
 | [status-code-direct-response.md](./status-code-direct-response.md) | statusCode 直接响应 | 3 | `statusCode://code` 命中后直接返回且不请求 upstream，`replaceStatus://code` 保持请求 upstream 后替换状态码语义，`statusCode` 不短路同条规则中的请求/响应改写流水线 |
@@ -197,6 +210,7 @@
 | [proxy-rules-advanced.md](./proxy-rules-advanced.md) | 规则协议全量测试 | 79 | 40+ 规则操作协议：请求/响应修改、内容注入、控制、路由、脚本、高级特性（Values 引用、模板字符串、正则捕获），含 html/js/css 内容注入协议矩阵、htmlPrepend 插入 `<html>` 后、htmlAppend 插入 `</html>` 前，以及 HTTPS 转发到 HTTP 上游、gzip HTML 响应编码一致性、gzip JSON reqMerge/resMerge 合并回归、HTTPS 解包 gzip JSON reqMerge/resMerge 合并回归、规则补写 Content-Encoding 后管理端/CLI/搜索明文回归、脚本与 mock 路径压缩 Body 修改回归、HTTPS 解包链路 `reqScript`/`resScript`/`decode`/`bp decode` 回归、mock immediate response `resScript` 回归、多值 `Set-Cookie` 保留回归、mock 生成资源、通配域名根路径 htmlAppend 匹配、culture.shtml HTTPS MITM 背景图白屏、上游 HTTP/2 body 断流 fallback、无规则命中时已知长度响应头透明转发真实回归、reqHeaders Markdown value 中 `#` 注释行回归、路径级 host 不被域名级 https 兜底覆盖回归 |
 | [response-stream-script.md](./response-stream-script.md) | Response Stream Script | 14 | inline block 语法、HTTP/HTTPS Transform 与错误矩阵、Mock 实时节奏、慢模型等待不累计回调超时、接近 16 MiB 的 event 跨 frame 无损传输与明确超限错误、编辑器补全/hover/构建、文档站中英文 scripting 入口及 production coverage 回归 |
 | [bp-protocol-parser.md](./bp-protocol-parser.md) | BP 协议脚本解析 | 17 | `bp://<script>` + `decode://bp` 本地/远程 parser 解析，远程脚本下载缓存，远程下载超时/超大响应失败且不污染缓存，Traffic 详情 decoded body 展示，Body 面板 raw/decoded 切换且 raw 精确展示解码前二进制，`bifrost search` 与 Search SSE 搜索解析后内容，本地 parser 名称路径穿越拒绝，内置 `build_in_bp` 自动释放覆盖与规则编辑智能提示/hover 说明，`decode://bp` 内置校验、`bp://` parser 脚本列表补全、本地 parser 跳转到 Scripts 页面、query 高亮不污染后续协议、远端 URL 和绝对路径兼容，`build_in_bp.js` 对 next_agent PSM 的 BAM metadata/Thrift 双向二进制解包路径验证、默认 Bifrost sync token 换取 server `bam_token`，以及参考脚本/相关文档不暴露明文默认域名 |
+| [proxy-last-connected.md](./proxy-last-connected.md) | 代理账号最近连接时间 | 3 | HTTP 与 SOCKS5 认证开关、同秒合并、重启恢复和清理 |
 | [proxy-auth-brute-force.md](./proxy-auth-brute-force.md) | 代理认证暴力破解防护 | 14 | HTTP/SOCKS5 代理认证 rate limiting：失败计数、10 次封禁（429/连接拒绝）、计数重置、IP 独立追踪，以及 Account CLI 多账号 CRUD、直达 Access Control 即时加载、全局认证禁用不清理账号密码、配置写盘失败不污染运行时/内存态、真实 HTTP 代理流量、随机本机 key 加密落盘与跨启动环境重启回归 |
 | [rule-merge-headers.md](./rule-merge-headers.md) | 规则合并 Header/Cookie/Trailer 覆盖 | 10 | reqHeaders/resHeaders 同名覆盖、路径深度优先级、真实代理场景验证、HTTPS passthrough/tunnel 去重、JSON object PPE 头兼容、`&` 分隔 Header/reqCookies/resCookies/trailers、模板与 Values 引用边界、WebUI 有效性分析 |
 | [rule-merge-strategy.md](./rule-merge-strategy.md) | 规则合并策略全量验证 | 13 | 全量协议合并策略验证：转发类 first-match-wins、Mock 类 non-multi_match、标量值 single-match、Body/CORS/注入 last-wins、累积型 accumulate、KV 集合、特殊协议、控制类、E2E 真实代理场景 |
@@ -205,6 +219,7 @@
 | [mock-file-serving.md](./mock-file-serving.md) | Mock File Serving | 6 | file://协议二进制文件（PNG/图片）返回、JSON/HTML 文本文件、tpl://模板变量替换、Content-Type 自动检测、HTTPS TLS 拦截路径回归 |
 | [traffic-cleanup.md](./traffic-cleanup.md) | 流量记录清理逻辑 | 8 | 记录数超 115% 触发清理到 80% 水位、清理期间新流量落盘、Body 缓存文件清理、磁盘总量清理 body 同步、过度删除回归验证、不兼容旧 Traffic DB 启动自动重建 |
 | [traffic-clear-concurrency.md](./traffic-clear-concurrency.md) | 并发清空抓包 | 4 | 持续转发与 32 路清空、后续落盘/推送、按钮连点与失败重试、同步读取与跨客户端删除/迟到更新重叠、重连注册屏障、同步失败保留新流量 |
+| [http3-traffic-snapshot.md](./http3-traffic-snapshot.md) | HTTP/3 流量详情一致性 | 2 | 真实中断响应、并发写入时的字节计数和错误信息 |
 | [async-traffic.md](./async-traffic.md) | Async Traffic Writer | 2 | 异步流量记录写入、更新合并和跨批次处理的 CLI 驱动回归验证 |
 
 ### 网络与访问控制测试
@@ -212,6 +227,7 @@
 | 文件 | 功能模块 | 测试用例数 | 说明 |
 |------|---------|-----------|------|
 | [cgn-address-support.md](./cgn-address-support.md) | CGN 地址段支持与同子网局域网判定 | 9 | RFC 6598 CGN 100.64.0.0/10 地址段识别、同子网判定、allow_lan 联动、IP 列表展示、边界值验证 |
+| [network-policy.md](./network-policy.md) | 动态分流与解析 | 6 | 规则声明、策略保留、三实例路由、解析、节点恢复和 UDP 负例 |
 | [network-refresh.md](./network-refresh.md) | 网络变化自动刷新子网信息 | 8 | VPN 连接/断开后子网自动刷新、WiFi 切换 IP 更新、访问控制策略实时同步、WebUI 实时推送 |
 | [network-account-filter.md](./network-account-filter.md) | Network 账号名称记录与筛选 | 4 | 代理认证账号名写入 traffic record、Network 列表/详情/API 过滤、左侧账号筛选数据源、账号管理卡片紧凑布局 |
 
@@ -227,8 +243,12 @@
 |------|---------|-----------|------|
 | [app-icon-memory-optimization.md](./app-icon-memory-optimization.md) | App Icon 内存优化 | 3 | macOS 多真实系统 App 图标请求后主进程 RSS 增量防护、非 App bundle 路径不触发 AppKit fallback、图标内存缓存按字节驱逐 |
 | [memory-sqlite-cache-optimization.md](./memory-sqlite-cache-optimization.md) | SQLite Cache Size 与内存优化 | 6 | SQLite cache_size 降低、读连接池缩减、metadata_cache LRU 化后的功能回归与内存验证 |
-| [process-resolution-performance.md](./process-resolution-performance.md) | 进程识别与原生证书缓存性能 | 11 | 复用真实 Admin 路由决策跳过进程识别、外部 Admin-like path 防误伤、专用诊断计数、共享 HTTP Client、HTTP/SOCKS/tunnel 连接级解析、跨连接 snapshot generation、16,384 硬容量与 18k 高基数真实连接压力 |
-| [super-performance-mode.md](./super-performance-mode.md) | Super Performance Mode | 5 | CLI/API/WebUI 开关、规则仍执行、traffic/body/ws/frame 禁写、Network 工作区整面状态层与明暗主题、跳转 Settings 高亮关闭开关、normal vs super 压测零记录门禁 |
+| [process-attribution.md](./process-attribution.md) | 客户端进程识别 | 6 | 独立全局开关、跨文件顺序、CLI 与 Edge 设置持久化、同连接归因和 TLS 策略 |
+| [process-resolution-performance.md](./process-resolution-performance.md) | 进程识别与原生证书缓存性能 | 12 | macOS 连续新连接与按策略查询、 复用真实 Admin 路由决策跳过进程识别、外部 Admin-like path 防误伤、专用诊断计数、共享 HTTP Client、HTTP/SOCKS/tunnel 连接级解析、跨连接 snapshot generation、16,384 硬容量与 18k 高基数真实连接压力 |
+| [webui-mobile.md](./webui-mobile.md) | WebUI 小屏与 Safari 滚动 | 2 | 底栏、主路由、返回定位、触屏输入、WebKit、横竖切换与桌面回归 |
+| [observability.md](./observability.md) | 设置中的观测 | 2 | 三节点用量、四维筛选联动 Network、刷新恢复、协议对比、运行状况和旧入口回归 |
+| [vpn-network-flows.md](./vpn-network-flows.md) | 未解密 VPN 的 Network 列表 | 4 | 本地三节点、Edge 组合筛选、同 IP 多设备与未绑定、多目标 UDP、五协议两种模式和 HTTP 回归 |
+| [super-performance-mode.md](./super-performance-mode.md) | Super Performance Mode | 4 | HTTP 内存记录与规则、VPN 多账号和设备用量、实时网速、清空与流式转发、Edge 亮暗主题和四维统计、本机负载对照 |
 
 ### CI/DevOps 测试
 

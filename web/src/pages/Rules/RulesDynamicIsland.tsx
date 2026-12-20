@@ -24,7 +24,7 @@ const VIEWPORT_MARGIN = 8;
 
 type IslandPosition = { x: number; y: number };
 
-export default function RulesDynamicIsland({ onNavigateRule, defaultTop = 14 }: Props) {
+export default function RulesDynamicIsland({ onNavigateRule, defaultTop }: Props) {
   const { token } = theme.useToken();
   const { t } = useI18n();
   const [expanded, setExpanded] = useState(false);
@@ -115,62 +115,36 @@ export default function RulesDynamicIsland({ onNavigateRule, defaultTop = 14 }: 
     return () => window.removeEventListener("resize", handleResize);
   }, [clampPosition]);
 
-  const initPosition = useCallback(() => {
-    if (position !== null || !containerRef.current) return;
+  const handlePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (!e.isPrimary || e.button !== 0 || !containerRef.current) return;
     const rect = containerRef.current.getBoundingClientRect();
-    setPosition(clampPosition({ x: rect.left, y: rect.top }, rect));
-  }, [clampPosition, position]);
+    e.currentTarget.setPointerCapture(e.pointerId);
+    dragRef.current = {
+      startX: e.clientX,
+      startY: e.clientY,
+      startPosX: rect.left,
+      startPosY: rect.top,
+      hasMoved: false,
+    };
+  };
 
-  const handlePointerDown = useCallback(
-    (e: React.PointerEvent) => {
-      if (e.pointerType === "mouse" && e.button !== 0) return;
-      initPosition();
-
-      if (!containerRef.current) return;
-      const rect = containerRef.current.getBoundingClientRect();
-
-      dragRef.current = {
-        startX: e.clientX,
-        startY: e.clientY,
-        startPosX: rect.left,
-        startPosY: rect.top,
-        hasMoved: false,
-      };
-
-      const handlePointerMove = (ev: PointerEvent) => {
-        const dx = ev.clientX - dragRef.current.startX;
-        const dy = ev.clientY - dragRef.current.startY;
-        if (
-          !dragRef.current.hasMoved &&
-          Math.abs(dx) < DRAG_THRESHOLD &&
-          Math.abs(dy) < DRAG_THRESHOLD
-        ) {
-          return;
-        }
-        dragRef.current.hasMoved = true;
-        setDragging(true);
-
-        setPosition(clampPosition({
-          x: dragRef.current.startPosX + dx,
-          y: dragRef.current.startPosY + dy,
-        }));
-      };
-
-      const handlePointerUp = () => {
-        document.removeEventListener("pointermove", handlePointerMove);
-        document.removeEventListener("pointerup", handlePointerUp);
-        setDragging(false);
-
-        if (!dragRef.current.hasMoved) {
-          setExpanded((v) => !v);
-        }
-      };
-
-      document.addEventListener("pointermove", handlePointerMove);
-      document.addEventListener("pointerup", handlePointerUp);
-    },
-    [clampPosition, initPosition],
-  );
+  const handlePointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (!e.isPrimary || !e.currentTarget.hasPointerCapture(e.pointerId)) return;
+    const drag = dragRef.current;
+    const dx = e.clientX - drag.startX;
+    const dy = e.clientY - drag.startY;
+    if (
+      !drag.hasMoved &&
+      Math.abs(dx) < DRAG_THRESHOLD &&
+      Math.abs(dy) < DRAG_THRESHOLD
+    ) return;
+    drag.hasMoved = true;
+    setDragging(true);
+    setPosition(clampPosition({
+      x: drag.startPosX + dx,
+      y: drag.startPosY + dy,
+    }));
+  };
 
   const handleCopyMergedRules = useCallback(async (e: React.MouseEvent) => {
     e.stopPropagation();
@@ -192,10 +166,11 @@ export default function RulesDynamicIsland({ onNavigateRule, defaultTop = 14 }: 
     }
   }, [mergedContent, t]);
 
-  const positionStyle: CSSProperties =
-    position !== null
-      ? { left: position.x, top: position.y }
-      : { top: defaultTop, left: "50%", transform: "translateX(-50%)" };
+  const positionStyle = {
+    "--island-top": defaultTop === undefined ? undefined : defaultTop + "px",
+    "--island-x": position ? position.x + "px" : undefined,
+    "--island-y": position ? position.y + "px" : undefined,
+  } as CSSProperties;
   const panelOpensUp =
     position !== null && position.y > Math.max(180, window.innerHeight / 2);
 
@@ -221,23 +196,42 @@ export default function RulesDynamicIsland({ onNavigateRule, defaultTop = 14 }: 
   return (
     <div
       ref={containerRef}
-      style={{
-        position: "fixed",
-        ...positionStyle,
-        display: "flex",
-        justifyContent: "center",
-        zIndex: 40,
-        pointerEvents: "auto",
-      }}
+      className="rules-island"
+      data-dragged={position !== null}
+      style={positionStyle}
     >
       <div
         data-testid="rules-dynamic-island-trigger"
+        role="button"
+        tabIndex={0}
+        aria-label={[
+          t("rules.island.activeCount", { count: activeRules.length }),
+          variableConflicts.length > 0 && t("rules.island.variableConflicts"),
+        ].filter(Boolean).join(", ")}
+        aria-expanded={expanded}
+        onKeyDown={(e) => {
+          if (e.key === "Enter" || e.key === " ") {
+            e.preventDefault();
+            setExpanded((v) => !v);
+          }
+        }}
+        className="rules-island-trigger"
         onPointerDown={handlePointerDown}
+        onPointerMove={handlePointerMove}
+        onPointerUp={(e) => {
+          if (
+            e.isPrimary &&
+            e.currentTarget.hasPointerCapture(e.pointerId) &&
+            !dragRef.current.hasMoved
+          ) {
+            setExpanded((v) => !v);
+          }
+        }}
+        onLostPointerCapture={() => setDragging(false)}
         style={{
           display: "inline-flex",
           alignItems: "center",
           gap: 8,
-          padding: expanded ? "8px 20px" : "6px 16px",
           borderRadius: expanded ? 16 : 20,
           backgroundColor: token.colorBgElevated,
           border: `1px solid ${token.colorBorderSecondary}`,
@@ -250,11 +244,11 @@ export default function RulesDynamicIsland({ onNavigateRule, defaultTop = 14 }: 
             ? "none"
             : "all 0.3s cubic-bezier(0.4, 0, 0.2, 1)",
           userSelect: "none",
-          minWidth: expanded ? 220 : "auto",
         }}
       >
         <Badge
           count={activeRules.length}
+          className="rules-island-badge"
           size="small"
           color={
             activeRules.length > 0
@@ -274,6 +268,7 @@ export default function RulesDynamicIsland({ onNavigateRule, defaultTop = 14 }: 
           />
         </Badge>
         <span
+          className="rules-island-label"
           style={{
             fontSize: 13,
             fontWeight: 500,
@@ -292,6 +287,7 @@ export default function RulesDynamicIsland({ onNavigateRule, defaultTop = 14 }: 
             )}
           >
             <WarningOutlined
+              className="rules-island-warning"
               style={{
                 fontSize: 13,
                 color: token.colorWarning,
@@ -303,18 +299,9 @@ export default function RulesDynamicIsland({ onNavigateRule, defaultTop = 14 }: 
 
       {expanded && (activeRules.length > 0 || variableConflicts.length > 0) && (
         <div
+          className="rules-island-panel"
+          data-up={panelOpensUp}
           style={{
-            position: "absolute",
-            top: panelOpensUp ? undefined : "100%",
-            bottom: panelOpensUp ? "100%" : undefined,
-            left: "50%",
-            transform: "translateX(-50%)",
-            marginTop: panelOpensUp ? undefined : 4,
-            marginBottom: panelOpensUp ? 4 : undefined,
-            minWidth: 360,
-            maxWidth: "min(570px, calc(100vw - 24px))",
-            width: "max-content",
-            maxHeight: "min(500px, calc(100vh - 84px))",
             overflowY: "auto",
             backgroundColor: token.colorBgElevated,
             border: `1px solid ${token.colorBorderSecondary}`,
@@ -325,6 +312,9 @@ export default function RulesDynamicIsland({ onNavigateRule, defaultTop = 14 }: 
           }}
           data-testid="rules-dynamic-island-panel"
         >
+          <div className="rules-island-summary" style={{ color: token.colorText }}>
+            {t("rules.island.activeCount", { count: activeRules.length })}
+          </div>
           {variableConflicts.length > 0 && (
             <div
               style={{

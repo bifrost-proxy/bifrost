@@ -29,6 +29,8 @@ curl -fsSL https://raw.githubusercontent.com/bifrost-proxy/bifrost/main/install-
 
 The script always installs the `bifrost` CLI. On macOS and Windows it then uses that CLI to install the matching desktop app version; platforms without desktop release assets, such as Linux, remain CLI-only. It also performs first-run setup: it installs and trusts the Bifrost CA certificate, installs supported Bifrost AI skills, and starts Bifrost as a background service. Bash and PowerShell installers probe GitHub direct access and built-in mirrors, then use the fastest available release source. In restricted networks, set `BIFROST_GITHUB_MIRROR` or tune `BIFROST_MIRROR_PROBE_TIMEOUT`.
 
+When the manually or script-installed CLI runs `bifrost upgrade`, the archive can come from a mirror, but the SHA-256 manifest must come from the official GitHub release. If the direct connection fails, the CLI can retry the manifest request via the HTTPS tunnel configured in `HTTPS_PROXY`, respecting `NO_PROXY`. The proxy must not replace GitHub’s TLS certificate. If no trusted manifest is available, the installed CLI stays unchanged.
+
 Common options:
 
 ```bash
@@ -172,6 +174,8 @@ http://127.0.0.1:9900/_bifrost/
 ```
 
 Common API roots include `/_bifrost/api/rules/*`, `/_bifrost/api/values/*`, `/_bifrost/api/traffic/*`, `/_bifrost/api/scripts/*`, and `/_bifrost/api/replay/*`.
+
+In **Settings → Performance**, change **Record client process by default** and check the effective mode and source. Start once with `bifrost start --process-attribution policy-only` to reduce process lookups or save `disable://processInfo` on its own line under **Rules** for a global override. See the [user guide](../reference/cli) and [rules reference](../reference/rules/routing).
 
 ## Environment Variables
 

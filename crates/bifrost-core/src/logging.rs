@@ -88,6 +88,16 @@ pub const DEFAULT_LOG_DIR_MAX_BYTES: u64 = 1024 * 1024 * 1024;
 
 static DAEMON_LOG_GUARD: OnceLock<tracing_appender::non_blocking::WorkerGuard> = OnceLock::new();
 
+fn log_registry() -> impl tracing::Subscriber + for<'a> tracing_subscriber::registry::LookupSpan<'a>
+{
+    // The Shadowsocks transport's TRACE events format authenticated ServerUser
+    // values, including the key. Keep this cap independent of RUST_LOG.
+    let limits = tracing_subscriber::filter::Targets::new()
+        .with_default(tracing::Level::TRACE)
+        .with_target("shadowsocks", tracing::Level::DEBUG);
+    tracing_subscriber::registry().with(limits)
+}
+
 fn parse_log_level_filter(level: &str) -> Result<EnvFilter> {
     EnvFilter::try_new(level)
         .map_err(|e| BifrostError::Config(format!("Invalid log level '{}': {}", level, e)))
@@ -336,7 +346,7 @@ fn start_log_cleanup_thread(log_dir: PathBuf, prefix: String, retention_days: u3
 pub fn init_logging(level: &str) -> Result<()> {
     let filter = build_env_filter(level)?;
 
-    tracing_subscriber::registry()
+    log_registry()
         .with(fmt::layer())
         .with(filter)
         .try_init()
@@ -466,7 +476,7 @@ pub fn init_logging_with_config(config: &LogConfig) -> Result<LogGuard> {
                 .with_file(true)
                 .with_line_number(true);
 
-            tracing_subscriber::registry()
+            log_registry()
                 .with(filter)
                 .with(console_layer)
                 .with(file_layer)
@@ -492,7 +502,7 @@ pub fn init_logging_with_config(config: &LogConfig) -> Result<LogGuard> {
                 .with_file(true)
                 .with_line_number(true);
 
-            tracing_subscriber::registry()
+            log_registry()
                 .with(filter)
                 .with(console_layer)
                 .try_init()
@@ -521,7 +531,7 @@ pub fn init_logging_with_config(config: &LogConfig) -> Result<LogGuard> {
                 .with_file(true)
                 .with_line_number(true);
 
-            tracing_subscriber::registry()
+            log_registry()
                 .with(filter)
                 .with(file_layer)
                 .try_init()
@@ -578,7 +588,7 @@ pub fn reinit_logging_for_daemon(log_dir: &Path, retention_days: u32, level: &st
         .with_file(true)
         .with_line_number(true);
 
-    tracing_subscriber::registry()
+    log_registry()
         .with(filter)
         .with(file_layer)
         .try_init()
@@ -691,6 +701,22 @@ mod tests {
         assert_eq!(cfg.retention_days, 3);
         // Debug derive.
         assert!(format!("{cfg:?}").contains("debug"));
+    }
+
+    #[test]
+    fn shadowsocks_key_traces_stay_disabled_with_explicit_trace_logging() {
+        let filter =
+            parse_log_level_filter("trace,shadowsocks::relay::tcprelay::aead_2022=trace").unwrap();
+        tracing::subscriber::with_default(log_registry().with(filter), || {
+            assert!(
+                !tracing::enabled!(target: "shadowsocks::relay::tcprelay::aead_2022", tracing::Level::TRACE)
+            );
+            assert!(
+                !tracing::enabled!(target: "shadowsocks::relay::udprelay::aead_2022", tracing::Level::TRACE)
+            );
+            assert!(tracing::enabled!(target: "shadowsocks", tracing::Level::DEBUG));
+            assert!(tracing::enabled!(target: "bifrost_proxy", tracing::Level::TRACE));
+        });
     }
 
     #[test]

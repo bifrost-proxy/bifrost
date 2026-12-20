@@ -20,6 +20,8 @@ pub const LEGACY_DEFAULT_SYSTEM_PROXY_BYPASS: &str = "localhost,127.0.0.1,::1,*.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct UnifiedConfig {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub vpn: Option<crate::VpnConfig>,
     pub server: ServerConfig,
     pub tls: TlsConfig,
     pub access: AccessConfig,
@@ -38,6 +40,7 @@ pub struct UnifiedConfig {
 impl UnifiedConfig {
     pub fn default_for_data_dir(data_dir: &Path) -> Self {
         Self {
+            vpn: None,
             server: ServerConfig::default(),
             tls: TlsConfig::default(),
             access: AccessConfig::default(),
@@ -441,6 +444,7 @@ pub struct TrafficConfig {
     pub max_body_buffer_size: usize,
     pub max_body_probe_size: usize,
     pub super_performance_mode: bool,
+    pub process_attribution: crate::ProcessAttribution,
     pub binary_traffic_performance_mode: bool,
     pub inject_bifrost_badge: bool,
     pub file_retention_days: u64,
@@ -461,6 +465,7 @@ impl Default for TrafficConfig {
             max_body_buffer_size: 10 * 1024 * 1024,
             max_body_probe_size: 64 * 1024,
             super_performance_mode: false,
+            process_attribution: Default::default(),
             binary_traffic_performance_mode: true,
             inject_bifrost_badge: true,
             file_retention_days: 7,
@@ -551,6 +556,7 @@ pub struct TrafficConfigUpdate {
     pub max_body_buffer_size: Option<usize>,
     pub max_body_probe_size: Option<usize>,
     pub super_performance_mode: Option<bool>,
+    pub process_attribution: Option<crate::ProcessAttribution>,
     pub binary_traffic_performance_mode: Option<bool>,
     pub inject_bifrost_badge: Option<bool>,
     pub file_retention_days: Option<u64>,

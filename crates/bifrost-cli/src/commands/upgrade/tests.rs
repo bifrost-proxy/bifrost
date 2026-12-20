@@ -809,6 +809,7 @@ fn test_build_restart_args_with_runtime_info() {
         system_proxy_config_revision: None,
         system_proxy_bypass: Some("localhost,127.0.0.1,*.local".to_string()),
         health_port: None,
+        listener_mode: None,
     };
 
     let args = build_restart_args(RestartArgsSource::Runtime(&info), None);
@@ -845,6 +846,7 @@ fn test_build_restart_args_default_host_skipped() {
         system_proxy_config_revision: None,
         system_proxy_bypass: Some("localhost,127.0.0.1,*.local".to_string()),
         health_port: None,
+        listener_mode: None,
     };
 
     let args = build_restart_args(RestartArgsSource::Runtime(&info), None);
@@ -930,6 +932,7 @@ fn upgrade_restart_ports_from_runtime_uses_runtime_ports() {
         system_proxy_config_revision: None,
         system_proxy_bypass: None,
         health_port: None,
+        listener_mode: None,
     };
 
     assert_eq!(restart_ports_from_runtime(Some(&info)), vec![18891, 18892]);
@@ -970,6 +973,7 @@ fn test_build_restart_args_no_host() {
         system_proxy_config_revision: None,
         system_proxy_bypass: Some("localhost,127.0.0.1,*.local".to_string()),
         health_port: None,
+        listener_mode: None,
     };
 
     let args = build_restart_args(RestartArgsSource::Runtime(&info), None);
@@ -1002,6 +1006,7 @@ fn test_build_restart_args_latest_enabled_intent_overrides_suspended_startup_sna
         system_proxy_config_revision: None,
         system_proxy_bypass: Some("runtime-bypass-ignored-by-snapshot".to_string()),
         health_port: None,
+        listener_mode: None,
     };
     let intent = RestartSystemProxyConfig {
         intent_revision: 0,
@@ -1042,6 +1047,7 @@ fn test_build_restart_args_preserves_runtime_system_proxy_request() {
         system_proxy_config_revision: None,
         system_proxy_bypass: Some("localhost,127.0.0.1,*.local".to_string()),
         health_port: None,
+        listener_mode: None,
     };
 
     let args = build_restart_args(RestartArgsSource::Runtime(&info), None);
@@ -1077,6 +1083,7 @@ fn test_build_restart_args_defaults_to_no_system_proxy_for_legacy_runtime() {
         system_proxy_config_revision: None,
         system_proxy_bypass: None,
         health_port: None,
+        listener_mode: None,
     };
 
     let args = build_restart_args(RestartArgsSource::Runtime(&info), None);

@@ -66,7 +66,7 @@
 预期结果：
 
 - upstream 返回其真实 404，而不是 Bifrost 本机 Admin API 的 200。
-- `lookup_requests_total` 增加，证明绝对 URI 指向外部 upstream 时没有仅因 path 而误入 `SkipAdmin`。
+- `lookup_requests_total` 增加，证明绝对 URI 指向外部 upstream 时没有仅因 path 而误入管理请求的 `Skip` 分支。
 - 本机 Admin path 与 `bifrost.local` 虚拟主机仍由共享 `AdminRoutingDecision` 判定为 Admin 流量。
 
 ### TC-PRP-05 原生证书信任库缓存
@@ -195,6 +195,21 @@
 - 同一 SOCKS 连接的多阶段解析返回 `Arc::ptr_eq=true` 的同一 PID/name/path，不克隆 String 或再次扫描。
 - server 已有解析 in-flight 时，CONNECT tunnel backfill 不启动第二个 resolver；前一任务完成后状态可再次获取。
 - 真实 SOCKS5 请求成功访问 Python upstream，`socks_status=200`，协议功能没有因连接状态改造回归。
+
+### TC-PRP-回归-12 连续新连接与按策略查询进程
+
+在 macOS 编译当前候选的 release CLI。运行以下脚本，它会在回环地址启动隔离实例、独立 HTTP 与 TCP 目标，并用临时证书完成 SOCKS5 上的实际 TLS 握手。每种场景连续新建 12 条连接。
+
+```bash
+SKIP_FRONTEND_BUILD=1 cargo build --release --locked -p bifrost-cli
+BIFROST_BIN=target/release/bifrost python3 -B e2e-tests/tests/test_process_resolution_fast_path.py
+```
+
+- 普通模式和仅开启超级性能模式时，HTTP、CONNECT、SOCKS5 和 SOCKS5 TLS 都收到正确回包，12 次均能定位进程。比较每组查询计数和首回包中位数，不能每条都在同一份快照上反复重试。
+- 启动时设置 `BIFROST_PROCESS_ATTRIBUTION=policy-only`，不配应用规则时上述请求的进程查询增量均为零。
+- 打开应用排除规则后，CONNECT 和 SOCKS5 TLS 均需执行同步查询，普通 HTTP 和原始 SOCKS5 保持零查询。不能通过关闭应用决策提速。
+- 两个同名客户端交替发送 20 次请求。从流量详情核对发起请求的 PID，20 次都要与对应的子进程一致。
+- 另跑 `test_client_process_transport_attribution.sh` 和 `test_super_performance_mode.sh`，核对原有归因、规则和流量保存语义。
 
 ## 清理步骤
 

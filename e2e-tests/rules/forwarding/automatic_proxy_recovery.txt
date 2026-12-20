@@ -1,0 +1,5 @@
+# Test automatic failover between two independently identified loopback TLS proxies.
+enable://autoSelect
+pool node://trojan://127.0.0.1:__A__?env=LOOP_A
+pool node://trojan://127.0.0.1:__B__?env=LOOP_B
+* select://pool

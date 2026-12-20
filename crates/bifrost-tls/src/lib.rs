@@ -1,8 +1,11 @@
+mod admin_identity;
+pub use admin_identity::admin_server_config;
 pub mod ca;
 pub mod cache;
 pub mod config;
 pub mod dynamic;
 pub mod install;
+mod pinned;
 pub mod sni;
 
 pub use ca::{
@@ -13,6 +16,7 @@ pub use cache::{CertCache, ServerConfigCache};
 pub use config::TlsConfig;
 pub use dynamic::DynamicCertGenerator;
 pub use install::{get_platform_name, CertInstaller, CertStatus, CertSystemInfo};
+pub use pinned::ProxyPin;
 pub use sni::{build_sni_server_config, SniResolver};
 
 pub use rustls;

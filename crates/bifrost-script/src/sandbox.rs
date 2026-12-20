@@ -289,6 +289,7 @@ fn is_private_netfetch_ip(ip: IpAddr) -> bool {
 }
 
 pub struct Sandbox {
+    pub(crate) client_app_lookup: Option<crate::ClientAppLookup>,
     runtime: Runtime,
     context: Context,
     config: SandboxConfig,
@@ -321,6 +322,7 @@ impl Sandbox {
         );
 
         Ok(Self {
+            client_app_lookup: None,
             runtime,
             context,
             config,
@@ -406,8 +408,10 @@ impl Sandbox {
                 )));
             }
 
+            // Reading every enumerable field here would invoke clientApp
+            // even when the script never touched it. Only copy mutations.
             let request_snapshot: String = js_ctx
-                .eval("JSON.stringify(request)")
+                .eval("JSON.stringify(typeof request.toJSON === 'function' ? request : {method: request.method, headers: request.headers, body: request.body})")
                 .map_err(|e| ScriptError::ExecutionFailed(e.to_string()))?;
             if let Ok(snapshot) = serde_json::from_str::<JsonValue>(&request_snapshot) {
                 if let Some(obj) = snapshot.as_object() {
@@ -542,7 +546,7 @@ impl Sandbox {
             }
 
             let response_snapshot: String = js_ctx
-                .eval("JSON.stringify(response)")
+                .eval("JSON.stringify(typeof response.toJSON === 'function' ? response : {status: response.status, statusText: response.statusText, headers: response.headers, body: response.body})")
                 .map_err(|e| ScriptError::ExecutionFailed(e.to_string()))?;
             if let Ok(snapshot) = serde_json::from_str::<JsonValue>(&response_snapshot) {
                 if let Some(obj) = snapshot.as_object() {
@@ -985,6 +989,36 @@ impl Sandbox {
         Ok(())
     }
 
+    fn setup_client_app<'js>(&self, req: &Object<'js>, request: &RequestData) -> Result<()> {
+        use rquickjs::object::Accessor;
+        let Some(lookup) = self
+            .client_app_lookup
+            .clone()
+            .filter(|_| request.client_app.is_none())
+        else {
+            return req
+                .set("clientApp", request.client_app.clone())
+                .map_err(quick_js_error);
+        };
+        // Keep the normal enumerable, writable property. Don't infer intent
+        // from source text: even a computed name or destructuring is a read.
+        use rquickjs::{function::This, object::Property};
+        let value = std::cell::OnceCell::new();
+        req.prop(
+            "clientApp",
+            Accessor::from(move || value.get_or_init(|| lookup()).clone())
+                .set(move |This(req): This<Object<'js>>, new: Value<'js>| {
+                    req.prop(
+                        "clientApp",
+                        Property::from(new).writable().enumerable().configurable(),
+                    )
+                })
+                .enumerable()
+                .configurable(),
+        )
+        .map_err(quick_js_error)
+    }
+
     fn setup_request_object(
         &self,
         js_ctx: &Ctx,
@@ -1005,8 +1039,7 @@ impl Sandbox {
             .map_err(quick_js_error)?;
         req.set("clientIp", request.client_ip.clone())
             .map_err(quick_js_error)?;
-        req.set("clientApp", request.client_app.clone())
-            .map_err(quick_js_error)?;
+        self.setup_client_app(&req, request)?;
         req.set("method", request.method.clone())
             .map_err(quick_js_error)?;
 
@@ -1093,6 +1126,7 @@ impl Sandbox {
                 .map_err(quick_js_error)?;
         }
 
+        self.setup_client_app(&req_obj, &response.request)?;
         res.set("request", req_obj).map_err(quick_js_error)?;
 
         let globals = js_ctx.globals();
@@ -1120,8 +1154,7 @@ impl Sandbox {
             .map_err(quick_js_error)?;
         req.set("clientIp", request.client_ip.clone())
             .map_err(quick_js_error)?;
-        req.set("clientApp", request.client_app.clone())
-            .map_err(quick_js_error)?;
+        self.setup_client_app(&req, request)?;
         req.set("method", request.method.clone())
             .map_err(quick_js_error)?;
 
@@ -1176,8 +1209,7 @@ impl Sandbox {
             .map_err(quick_js_error)?;
         req.set("clientIp", request.client_ip.clone())
             .map_err(quick_js_error)?;
-        req.set("clientApp", request.client_app.clone())
-            .map_err(quick_js_error)?;
+        self.setup_client_app(&req, request)?;
         req.set("method", request.method.clone())
             .map_err(quick_js_error)?;
 
@@ -1265,9 +1297,7 @@ impl Sandbox {
         req_obj
             .set("clientIp", response.request.client_ip.clone())
             .map_err(quick_js_error)?;
-        req_obj
-            .set("clientApp", response.request.client_app.clone())
-            .map_err(quick_js_error)?;
+        self.setup_client_app(&req_obj, &response.request)?;
 
         let req_headers_obj = Object::new(js_ctx.clone()).map_err(quick_js_error)?;
         for (k, v) in &response.request.headers {
@@ -2338,6 +2368,55 @@ mod tests {
     }
 
     // ----- request script mutations -----
+    #[test]
+    fn client_app_lookup_is_lazy_even_for_dynamic_scripts() {
+        use std::sync::atomic::AtomicUsize;
+        let count = Arc::new(AtomicUsize::new(0));
+        let reads = count.clone();
+        let mut sb = Sandbox::new(SandboxConfig::default()).unwrap();
+        sb.client_app_lookup = Some(Arc::new(move || {
+            reads.fetch_add(1, Ordering::Relaxed);
+            Some("Browser".to_owned())
+        }));
+        let mut request = req("GET");
+        request.client_app = None;
+        let scripts = [
+            (
+                "if (false) request.clientApp; request.body = request.method;",
+                "GET",
+                0,
+            ),
+            (
+                "request.clientApp = {n:42}; request.body = String(request.clientApp.n);",
+                "42",
+                0,
+            ),
+            (
+                "const {clientApp:app} = request; request.body = app + request['client' + 'App'];",
+                "BrowserBrowser",
+                1,
+            ),
+        ];
+        for (script, body, expected) in scripts {
+            let (mods, _) = sb
+                .execute_request_script(script, &request, &ctx(ScriptType::Request))
+                .unwrap();
+            assert_eq!(mods.body.as_deref(), Some(body));
+            assert_eq!(count.load(Ordering::Relaxed), expected);
+        }
+        let mut response = resp(200);
+        response.request = request;
+        let (mods, _) = sb
+            .execute_response_script(
+                "response.body = response.request.clientApp;",
+                &response,
+                &ctx(ScriptType::Response),
+            )
+            .unwrap();
+        assert_eq!(mods.body.as_deref(), Some("Browser"));
+        assert_eq!(count.load(Ordering::Relaxed), 2);
+    }
+
     #[test]
     fn test_request_script_mutates_method_body_headers() {
         let mut sb = Sandbox::new(SandboxConfig::default()).unwrap();

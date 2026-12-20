@@ -5,6 +5,8 @@ editLink: false
 ---
 
 > 此页面由 `docs/architecture.md` 自动同步生成。
+> **中文** | [English](../en/reference/architecture)
+
 # 项目结构与模块说明
 
 ## 项目结构
@@ -45,7 +47,7 @@ editLink: false
 
 ### `bifrost-proxy`
 
-代理服务器实现，负责 HTTP/HTTPS/SOCKS5/WebSocket/隧道等协议处理。
+代理服务器实现，负责 HTTP、HTTPS、SOCKS5、WebSocket 和隧道转发，以及 Shadowsocks 和 Trojan 的 TCP 与 UDP 处理。
 
 ### `bifrost-tls`
 

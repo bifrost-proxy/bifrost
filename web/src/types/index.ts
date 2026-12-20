@@ -69,7 +69,15 @@ export interface SocketStatus {
   close_reason?: string;
 }
 
+export interface VpnFlowInfo {
+  device_name: string | null;
+  client_port: number;
+  tunnel_source?: string;
+  target_port: number;
+}
+
 export interface TrafficSummary {
+  vpn?: VpnFlowInfo;
   id: string;
   sequence: number;
   timestamp: number;
@@ -220,6 +228,7 @@ export interface TrafficStatistics {
 }
 
 export interface TrafficSummaryCompact {
+  vpn?: VpnFlowInfo;
   id: string;
   seq: number;
   ts: number;
@@ -412,7 +421,17 @@ export interface TrafficDeltaData {
   oldest_sequence?: number | null;
 }
 
-export interface TrafficQueryRequest {
+interface TrafficFlowFilter {
+  device_name?: string;
+  device_name_match?: 'contains' | 'equals';
+  device_name_empty?: boolean;
+  upload_bytes_min?: number;
+  upload_bytes_max?: number;
+  download_bytes_min?: number;
+  download_bytes_max?: number;
+}
+
+export interface TrafficQueryRequest extends TrafficFlowFilter {
   record_ids?: string[];
   cursor?: number;
   limit?: number;
@@ -452,7 +471,7 @@ export interface TrafficUpdatesFilter extends TrafficFilter {
   pending_ids?: string;
 }
 
-export interface TrafficFilter {
+export interface TrafficFilter extends TrafficFlowFilter {
   method?: string;
   status?: number;
   status_min?: number;

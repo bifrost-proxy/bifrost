@@ -50,7 +50,7 @@
 | `reqType`      | ✅   | `advanced/content_type.txt`                                                    | 已覆盖                                         |
 | `reqCharset`   | ✅   | `advanced/content_type.txt`                                                    | 已覆盖                                         |
 | `reqMerge`     | 🔄   | `request_modify/req_merge.txt`                                                 | 本轮新增 form/json 合并设计                    |
-| `reqScript`    | ✅   | `request_modify/req_res_script.txt`                                            | 已有专项脚本驱动                               |
+| `reqScript`    | ✅   | `request_modify/req_res_script.txt`                                            | 另见 `test_process_demand.py` 的 clientApp 按需读取                               |
 | `forwardedFor` | 🔄   | `request_modify/forwarded_for.txt`                                             | 本轮补固定 IP 与模板变量透传                   |
 | `method`       | ✅   | `request_modify/method.txt`                                                    | 已覆盖                                         |
 | `auth`         | ✅   | `advanced/auth.txt`                                                            | 已覆盖                                         |
@@ -75,7 +75,7 @@
 | `resType`       | ✅   | `advanced/content_type.txt`                                                                         | 已覆盖                                   |
 | `resCharset`    | ✅   | `advanced/content_type.txt`                                                                         | 已覆盖                                   |
 | `resMerge`      | ✅   | `advanced/body_size_strategy.txt`                                                                   | 已覆盖                                   |
-| `resScript`     | ✅   | `request_modify/req_res_script.txt`                                                                 | 已有专项脚本驱动                         |
+| `resScript`     | ✅   | `request_modify/req_res_script.txt`                                                                 | 另见 `test_process_demand.py` 的 clientApp 按需读取                         |
 | `resStreamScript` | ✅ | `response_stream_script/true_sse.txt`                                                               | 覆盖上游未结束前逐事件输出、mock 节奏、接近 16 MiB 无损与超限显式错误 |
 | `responseFor`   | 🔄   | `response_modify/response_for.txt`                                                                  | 本轮补 `x-bifrost-response-for` 语义     |
 | `statusCode`    | ✅   | `response_modify/status.txt`                                                                        | 已覆盖                                   |

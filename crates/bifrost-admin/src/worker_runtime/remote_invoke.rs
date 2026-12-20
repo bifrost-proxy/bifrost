@@ -61,6 +61,18 @@ struct DesiredRemoteState {
     admin_host: String,
     admin_port: u16,
     state: Option<crate::state::SharedAdminState>,
+    standby_requested: bool,
+    reconciliation: Arc<Notify>,
+}
+
+impl DesiredRemoteState {
+    fn deferred(&self) -> bool {
+        matches!(&self.targets[..], [only] if only.allow_missing_session_token && only.session_token.is_empty())
+    }
+
+    fn needs_worker(&self) -> bool {
+        !self.deferred() || self.standby_requested
+    }
 }
 
 struct RemoteWorkerClient {
@@ -109,14 +121,20 @@ pub fn configure_runtime_targets(
         .collect::<Vec<_>>();
     *CONTROL_PLANE_WORKER.write() =
         build_control_plane_worker(normalized.first(), &admin_host, admin_port, state.clone());
-    *desired_state().write() = DesiredRemoteState {
-        targets: normalized,
-        admin_host,
-        admin_port,
-        state: Some(state),
-    };
+    {
+        let mut desired = desired_state().write();
+        *PRIMARY_RELAY.write() = None;
+        desired.reconciliation.notify_waiters();
+        *desired = DesiredRemoteState {
+            targets: normalized,
+            admin_host,
+            admin_port,
+            state: Some(state),
+            ..Default::default()
+        };
+    }
     CONTROLLER_STOPPING.store(false, Ordering::Release);
-    controller_notify().notify_waiters();
+    controller_notify().notify_one();
     if CONTROLLER_STARTED.swap(true, Ordering::AcqRel) {
         return;
     }
@@ -171,6 +189,7 @@ pub(crate) fn configure_control_plane_fallback_for_test(
         admin_host: "127.0.0.1".to_string(),
         admin_port: state.port(),
         state: Some(state),
+        ..Default::default()
     };
     ControlPlaneFallbackTestGuard
 }
@@ -182,6 +201,24 @@ pub fn has_active_client() -> bool {
 pub fn runtime_configured() -> bool {
     super::worker_execution_enabled(WorkerKind::RemoteInvoke)
         && !desired_state().read().targets.is_empty()
+}
+
+// Only the controller starts children. Subscribe under the state lock so
+// simultaneous callers share one wakeup and cannot miss its completion.
+pub(crate) async fn request_standby() {
+    let ready = {
+        let mut desired = desired_state().write();
+        if !desired.deferred() || primary_client().is_some() {
+            return;
+        }
+        let mut ready = Box::pin(desired.reconciliation.clone().notified_owned());
+        ready.as_mut().enable();
+        desired.standby_requested = true;
+        controller_notify().notify_one();
+        ready
+    };
+    // Never hold an admin request indefinitely if the child fails to start.
+    let _ = tokio::time::timeout(Duration::from_secs(5), ready).await;
 }
 
 pub async fn admin_proxy_ready() -> bool {
@@ -385,7 +422,11 @@ fn primary_client() -> Option<Arc<RemoteWorkerClient>> {
 }
 
 async fn reconcile_runtime_targets() -> Result<(), String> {
-    let desired = desired_state().read().clone();
+    let mut desired = desired_state().read().clone();
+    if !desired.needs_worker() {
+        // Reconcile an empty set to retire any child left over after logout.
+        desired.targets.clear();
+    }
     let desired_urls = desired
         .targets
         .iter()
@@ -463,7 +504,14 @@ async fn reconcile_runtime_targets() -> Result<(), String> {
         .iter()
         .find(|target| ACTIVE_CLIENTS.read().contains_key(&target.relay_url))
         .map(|target| target.relay_url.clone());
-    *PRIMARY_RELAY.write() = primary;
+    let current = desired_state().read();
+    if Arc::ptr_eq(&desired.reconciliation, &current.reconciliation)
+        && current.standby_requested == desired.standby_requested
+        && (primary.is_none() || !CONTROLLER_STOPPING.load(Ordering::Acquire))
+    {
+        *PRIMARY_RELAY.write() = primary;
+        desired.reconciliation.notify_waiters();
+    }
     Ok(())
 }
 
@@ -916,6 +964,52 @@ mod tests {
         ] {
             assert!(normalize_target(target).is_none());
         }
+    }
+
+    #[tokio::test]
+    async fn standby_requests_share_one_reconciliation_and_logout_retires_it() {
+        let _guard = crate::worker_runtime::worker_runtime_test_guard_async().await;
+        stop_runtime_controller();
+        let mut standby = target();
+        standby.session_token.clear();
+        standby.allow_missing_session_token = true;
+        *desired_state().write() = DesiredRemoteState {
+            targets: vec![standby],
+            state: Some(Arc::new(crate::state::AdminState::new(9))),
+            ..Default::default()
+        };
+        reconcile_runtime_targets().await.unwrap();
+        assert!(primary_client().is_none());
+        let wake = async {
+            tokio::task::yield_now().await;
+            let state = desired_state().read();
+            assert!(state.standby_requested);
+            state.reconciliation.notify_waiters();
+        };
+        tokio::time::timeout(Duration::from_secs(1), async {
+            tokio::join!(request_standby(), request_standby(), wake);
+        })
+        .await
+        .unwrap();
+        *desired_state().write() = DesiredRemoteState::default();
+        request_standby().await;
+    }
+
+    #[test]
+    fn defer_only_the_logged_out_standby_until_first_demand() {
+        let mut state = DesiredRemoteState::default();
+        assert!(!state.deferred());
+        state.targets.push(target());
+        assert!(!state.deferred());
+        state.targets[0].session_token.clear();
+        state.targets[0].allow_missing_session_token = true;
+        assert!(state.deferred());
+        assert!(!state.needs_worker());
+        state.standby_requested = true;
+        assert!(state.needs_worker());
+        state.standby_requested = false;
+        state.targets[0].session_token = "session".into();
+        assert!(state.needs_worker());
     }
 
     #[test]

@@ -8,9 +8,7 @@ const en = {
   "page.openDetailWindowFailed": "Failed to open detail window",
   "page.filteringHistory": "Filtering history...",
   "page.loadingNetwork": "Loading Network...",
-  "page.superPerformanceTitle": "Super performance mode is enabled",
-  "page.superPerformanceDescription":
-    "Bifrost is still processing proxy rules, but traffic records, bodies, WebSocket frames, and database updates are not being stored. Turn the mode off to inspect Network traffic again.",
+  "page.superPerformanceDescription": "Super performance mode keeps request metadata in memory. Bodies and frames are not captured.",
   "page.openPerformanceSettings": "Open Performance Settings",
 
   // Traffic table columns
@@ -26,6 +24,13 @@ const en = {
   "column.method": "Method",
   "column.status": "Status",
   "column.client": "Client",
+  "column.device": "Device",
+  "column.upload": "Upload",
+  "column.download": "Download",
+  "table.flowOpen": "Open",
+  "table.flowClosed": "Closed",
+  "filterBar.field.uploadBytes": "Upload bytes",
+  "filterBar.field.downloadBytes": "Download bytes",
   "column.account": "Account",
   "column.port": "Port",
   "column.rules": "Rules",

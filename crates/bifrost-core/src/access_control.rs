@@ -519,10 +519,12 @@ impl ClientAccessControl {
     }
 
     pub fn record_userpass_success(&self, username: &str, timestamp: u64) {
-        self.userpass_last_connected_at
-            .write()
-            .unwrap()
-            .insert(username.to_string(), timestamp);
+        let mut times = self.userpass_last_connected_at.write().unwrap();
+        if let Some(last) = times.get_mut(username) {
+            *last = (*last).max(timestamp);
+        } else {
+            times.insert(username.to_owned(), timestamp);
+        }
     }
 
     pub fn set_userpass_last_connected_at(&self, last_connected_at: HashMap<String, u64>) {

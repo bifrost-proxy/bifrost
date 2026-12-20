@@ -26,9 +26,12 @@ describe("Network column preferences", () => {
       "status",
       "client",
       "account_name",
+      "device_name",
       "listener_port",
       "rules",
       "host",
+      "upload_bytes",
+      "download_bytes",
       "path",
       "content_type",
       "response_size",
@@ -39,11 +42,11 @@ describe("Network column preferences", () => {
     expect(defaultColumns.every((c) => c.visible)).toBe(true);
     expect(
       columnLayout(defaultColumns, { key: "client", width: 141 }).minWidth,
-    ).toBe(1611);
+    ).toBe(1883);
     expect(columnLayout(defaultColumns)).toEqual({
-      minWidth: 1610,
+      minWidth: 1882,
       gridTemplateColumns:
-        "50px 24px 70px 70px 55px 140px 100px 70px 60px 160px minmax(250px, 1fr) 80px 65px 55px 160px 160px",
+        "50px 24px 70px 70px 55px 140px 100px 112px 70px 60px 160px 80px 80px minmax(250px, 1fr) 80px 65px 55px 160px 160px",
     });
   });
 

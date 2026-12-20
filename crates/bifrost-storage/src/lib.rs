@@ -1,5 +1,7 @@
+mod attribution;
 mod config;
 mod config_file;
+pub use attribution::{AttributionSettings, AttributionSource, ProcessAttribution};
 mod config_manager;
 mod data_dir;
 mod local_secrets;
@@ -8,6 +10,8 @@ mod rules;
 mod state;
 mod unified_config;
 mod values;
+mod vpn;
+pub use vpn::{CongestionControl, ListenerMode, QuicTuning, VpnConfig, VpnPorts, VpnQuic};
 
 pub(crate) use config::BifrostConfig as LegacyBifrostConfig;
 pub use config_file::read_persisted_system_proxy_config;

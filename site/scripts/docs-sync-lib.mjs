@@ -167,6 +167,14 @@ const knownPages = new Map(
       },
     ],
     [
+      "docs/rules/proxy-setup.md",
+      {
+        title: "代理配置与证书",
+        description: "针对 HTTP、SOCKS5、HTTPS、Shadowsocks 和 Trojan 的双端配置、密码管理与证书获取。",
+        order: 209,
+      },
+    ],
+    [
       "docs/rules/routing.md",
       {
         title: "路由控制",
@@ -427,6 +435,14 @@ const knownEnglishPages = new Map(
         title: "Rules Overview",
         description: "Bifrost Rules syntax and capability catalog.",
         order: 200,
+      },
+    ],
+    [
+      "docs-en/rules/proxy-setup.md",
+      {
+        title: "Proxy setup and certificates",
+        description: "Configure HTTP, SOCKS5, HTTPS, Shadowsocks and Trojan clients, credentials and public CAs.",
+        order: 209,
       },
     ],
     [

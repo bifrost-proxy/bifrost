@@ -760,6 +760,8 @@ mod tests {
 
     #[tokio::test]
     async fn worker_dispatch_covers_prepared_input_run_errors_and_controls() {
+        // The shutdown assertion drains the same registry as the parent tests.
+        let _jobs_guard = crate::worker_runtime::worker_jobs_test_guard_async().await;
         let state = Arc::new(RemoteExecutionRuntime::default());
         let (context, mut output) = WorkerStdioContext::test_context(WorkerKind::RemoteExecution);
         let request =

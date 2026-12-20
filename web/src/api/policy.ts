@@ -1,0 +1,171 @@
+import { get, post } from "./client";
+export const collections = [
+  "nodes",
+  "sets",
+  "groups",
+  "routes",
+  "bindings",
+] as const;
+export type Collection = (typeof collections)[number];
+export type Entity = Record<string, string | string[] | null>;
+export interface AccountRule {
+  pattern: string;
+  target?: string | null;
+  dns?: string | null;
+  ipv4_only?: boolean | null;
+  no_quic?: boolean | null;
+}
+export interface Plan {
+  id: string;
+  rules: AccountRule[];
+}
+export interface Assignment {
+  protocol: string;
+  user: string;
+  plan?: string | null;
+  rules: AccountRule[];
+}
+export type Policy = Record<Collection, Entity[]> & {
+  plans?: Plan[];
+  assignments?: Assignment[];
+};
+export interface Snapshot {
+  revision: number;
+  document: Policy;
+  history: [number, Policy][];
+}
+export const loadPolicy = () => get<Snapshot>("/policy");
+export const publish = (revision: number, document: Policy) =>
+  post<Snapshot>("/policy", { action: "publish", revision, document });
+export const rollback = (revision: number, to: number) =>
+  post<Snapshot>("/policy", { action: "rollback", revision, to });
+export const validate = (document: Policy) =>
+  post("/policy", { action: "validate", document });
+export const explain = (protocol: string, user: string, host: string) =>
+  post<{ target: string; matched?: string }>("/policy", {
+    action: "explain",
+    protocol,
+    user,
+    host,
+  });
+export function parseDraft(text: string): Policy {
+  const doc = JSON.parse(text);
+  if (
+    !doc ||
+    !collections.every(
+      (k) =>
+        Array.isArray(doc[k]) &&
+        doc[k].every(
+          (item: unknown) =>
+            !!item &&
+            typeof item === "object" &&
+            !Array.isArray(item) &&
+            Object.values(item).every(
+              (v) =>
+                v === null ||
+                typeof v === "string" ||
+                (Array.isArray(v) && v.every((s) => typeof s === "string")),
+            ),
+        ),
+    )
+  )
+    throw Error("Expected nodes, sets, groups, routes and bindings arrays");
+  for (const key of ["plans", "assignments"]) {
+    const rows = doc[key];
+    if (
+      rows !== undefined &&
+      (!Array.isArray(rows) ||
+        rows.some(
+          (row) =>
+            !row ||
+            (key === "plans"
+              ? typeof row.id !== "string"
+              : typeof row.user !== "string" ||
+                typeof row.protocol !== "string") ||
+            !Array.isArray(row.rules) ||
+            row.rules.some(
+              (r: AccountRule) => !r || typeof r.pattern !== "string",
+            ),
+        ))
+    )
+      throw Error("Invalid " + key);
+  }
+  return doc;
+}
+export function move(rows: Entity[], index: number, offset: number) {
+  const next = rows.slice();
+  const dest = index + offset;
+  if (index >= 0 && index < rows.length && dest >= 0 && dest < rows.length) {
+    [next[index], next[dest]] = [next[dest], next[index]];
+  }
+  return next;
+}
+
+export interface Observed {
+  fetches?: Record<string, Record<string, { revision: number; time: number }>>;
+  revision: number;
+  accounts: Record<
+    string,
+    { decisions: number; last_target: string; last_set?: string }
+  >;
+}
+export const stats = () => get<Observed>("/policy/stats");
+
+export interface Device {
+  id: string;
+  protocol: string;
+  name: string;
+  target: string;
+  managed: boolean;
+  export_blocked: "requires_auto" | "missing_credentials" | "conflict" | null;
+  enabled: boolean;
+  available: boolean;
+  online: boolean;
+  last: number | null;
+  ip: string | null;
+  up: number;
+  down: number;
+}
+export interface Accounts {
+  revision: number;
+  listeners: {
+    protocol: string;
+    host: string;
+    port: number;
+    supported: boolean;
+  }[];
+  rows: Device[];
+}
+export interface Profile {
+  config: object;
+  bpf: string;
+  frames: string[];
+}
+const devicesPath = "/policy/devices";
+export const devices = () => get<Accounts>(devicesPath);
+export const changeDevice = (
+  revision: number,
+  change: Record<string, unknown>,
+) => post<Accounts>(devicesPath, { ...change, revision });
+export const exportDevice = (
+  revision: number,
+  { id, protocol, managed }: Pick<Device, "id" | "protocol" | "managed">,
+  host: string,
+) =>
+  post<Profile>(devicesPath, {
+    ...(managed
+      ? { action: "export" }
+      : { action: "export_startup", protocol }),
+    revision,
+    id,
+    host,
+  });
+export function profileFile(profile: Profile, format: "bpf" | "json") {
+  return format === "json"
+    ? new Blob([JSON.stringify(profile.config, null, 2)], {
+        type: "application/json",
+      })
+    : new Blob([Uint8Array.from(atob(profile.bpf), (c) => c.charCodeAt(0))], {
+        type: "application/octet-stream",
+      });
+}

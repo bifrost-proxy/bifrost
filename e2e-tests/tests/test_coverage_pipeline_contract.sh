@@ -326,8 +326,10 @@ for startup_sensitive_test in \
   test_client_admin_cli.sh \
   test_process_resolution_performance.sh \
   test_super_performance_mode.sh \
+  test_startup_listener_readiness_e2e.sh \
   test_upgrade_tls_trust_e2e.sh; do
-  grep -Fq "\"$startup_sensitive_test\"" "$runner"
+  sed -n '/^  local STARTUP_SENSITIVE_TESTS=(/,/^  )/p' "$runner" |
+    grep -Fq "\"$startup_sensitive_test\""
 done
 for lifecycle_sensitive_test in \
   test_cli_start_interactive_restart_e2e.sh \
@@ -378,30 +380,38 @@ for unsafe in ("BIFROST_E2E_JOB_PROCESS_BASELINE", "baseline_pids", "ps -axo uid
         f"E2E cleanup must not restore the unowned same-user baseline sweep: {unsafe}"
     )
 PY_CLEANUP
-BIFROST_E2E_CAPABILITY_SHARDS=1 BIFROST_E2E_SHELL_JOBS=2 bash "$runner" \
+BIFROST_MACOS_CARGO_TESTS_SEPARATE=1 BIFROST_E2E_CAPABILITY_SHARDS=1 BIFROST_E2E_SHELL_JOBS=2 bash "$runner" \
   --ci --full-shell --skip-rules --skip-runner --skip-ui --skip-build \
   --shard 1/3 --check-shell-shard-balance
 
 partition_dir="$(mktemp -d)"
 trap 'rm -rf "$partition_dir"' EXIT
-BIFROST_E2E_CAPABILITY_SHARDS=0 BIFROST_E2E_SHARD_INDEX=0 BIFROST_E2E_SHARD_TOTAL=0 \
+BIFROST_MACOS_CARGO_TESTS_SEPARATE=0 BIFROST_E2E_CAPABILITY_SHARDS=0 BIFROST_E2E_SHARD_INDEX=0 BIFROST_E2E_SHARD_TOTAL=0 \
   bash "$runner" --ci --full-shell --skip-rules --skip-runner --skip-ui \
   --skip-build --list-shell-tests | sort >"$partition_dir/all.txt"
 for shard in 1 2 3; do
-  BIFROST_E2E_CAPABILITY_SHARDS=1 BIFROST_E2E_SHELL_JOBS=2 bash "$runner" \
+  BIFROST_MACOS_CARGO_TESTS_SEPARATE=1 BIFROST_E2E_CAPABILITY_SHARDS=1 BIFROST_E2E_SHELL_JOBS=2 bash "$runner" \
     --ci --full-shell --skip-rules --skip-runner --skip-ui --skip-build \
     --shard "$shard/3" --list-shell-tests | sort >"$partition_dir/shard-$shard.txt"
 done
-sort "$partition_dir"/shard-*.txt >"$partition_dir/combined.txt"
+# Include the actual macOS steps moved ahead of the CLI. A lost or duplicate
+# wrapper must still fail the cross-platform suite equality check.
+sed -n '/^  release-contract:$/,/^  [a-z-]*:$/p' "$ci_workflow" |
+  sed -nE 's#^ +run: bash e2e-tests/tests/(test_(im_gateway_long_reply_delivery_regression|upgrade_tls_trust_e2e)\.sh)$#\1#p' >"$partition_dir/native.txt"
+sort "$partition_dir"/shard-*.txt "$partition_dir/native.txt" >"$partition_dir/combined.txt"
 cmp -s "$partition_dir/all.txt" "$partition_dir/combined.txt"
 [[ "$(uniq -d "$partition_dir/combined.txt" | wc -l | tr -d ' ')" -eq 0 ]]
 grep -Fxq 'test_http3_e2e.sh' "$partition_dir/shard-1.txt"
 grep -Fxq 'test_remote_invoke_e2e.sh' "$partition_dir/shard-2.txt"
 grep -Fxq 'test_group_sync_e2e.sh' "$partition_dir/shard-2.txt"
 grep -Fxq 'test_cli_online_commands_e2e.sh' "$partition_dir/shard-2.txt"
-grep -Fxq 'test_im_gateway_long_reply_delivery_regression.sh' "$partition_dir/shard-3.txt"
+grep -Fxq 'test_im_gateway_long_reply_delivery_regression.sh' "$partition_dir/native.txt"
+grep -Fxq 'test_upgrade_tls_trust_e2e.sh' "$partition_dir/native.txt"
+grep -Fxq 'test_system_proxy_reconcile_stability.sh' "$partition_dir/shard-3.txt"
+grep -Fxq 'test_stop_restart_shutdown_marker.sh' "$partition_dir/shard-1.txt"
 grep -Fxq 'test_desktop_traffic_detail_window_contract.sh' "$partition_dir/all.txt"
-if grep -Fxq 'test_desktop_open_requests_contract.sh' "$partition_dir/all.txt" ||
+if grep -Fxq 'test_skill_creator_flow.sh' "$partition_dir/all.txt" ||
+  grep -Fxq 'test_desktop_open_requests_contract.sh' "$partition_dir/all.txt" ||
   grep -Fxq 'test_desktop_sidecar_launchd_env_contract.sh' "$partition_dir/all.txt" ||
   grep -Fxq 'test_desktop_service_ownership_lifecycle.sh' "$partition_dir/all.txt" ||
   grep -Fxq 'test_im_online_notification_runner_context.sh' "$partition_dir/all.txt"; then

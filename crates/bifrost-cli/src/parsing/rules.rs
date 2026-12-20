@@ -256,8 +256,13 @@ pub fn parse_cli_rules(
     Ok((all_rules, merged_values))
 }
 
+mod network;
+
 pub struct DynamicRulesResolver {
-    inner: RwLock<CoreRulesResolver>,
+    inner: RwLock<network::Book>,
+    data_dir: Option<PathBuf>,
+    attribution: Option<Arc<bifrost_storage::AttributionSettings>>,
+    publish_attribution: bool,
     cli_rules: Vec<Rule>,
 }
 
@@ -267,14 +272,42 @@ impl DynamicRulesResolver {
         stored_rules: Vec<Rule>,
         values: HashMap<String, String>,
     ) -> Self {
+        Self::with_data_dir(cli_rules, stored_rules, values, None)
+    }
+
+    pub fn with_data_dir(
+        cli_rules: Vec<Rule>,
+        stored_rules: Vec<Rule>,
+        values: HashMap<String, String>,
+        data_dir: Option<PathBuf>,
+    ) -> Self {
         let mut all_rules = cli_rules.clone();
         all_rules.extend(stored_rules);
 
-        let inner = CoreRulesResolver::new(all_rules).with_values(values);
+        let inner = network::Book::new(all_rules, values, None, data_dir.as_deref());
         Self {
+            data_dir,
             inner: RwLock::new(inner),
+            attribution: None,
+            publish_attribution: false,
             cli_rules,
         }
+    }
+
+    pub fn with_attribution(mut self, settings: Arc<bifrost_storage::AttributionSettings>) -> Self {
+        settings.publish_rule(self.inner.read().features.process_info);
+        self.publish_attribution = true;
+        self.with_attribution_defaults(settings)
+    }
+
+    // Temporary ports share the live defaults and startup overrides, but only
+    // the main listener publishes its active rule to the instance settings UI.
+    pub(crate) fn with_attribution_defaults(
+        mut self,
+        settings: Arc<bifrost_storage::AttributionSettings>,
+    ) -> Self {
+        self.attribution = Some(settings);
+        self
     }
 
     pub fn update_stored_rules(&self, stored_rules: Vec<Rule>, values: HashMap<String, String>) {
@@ -282,9 +315,17 @@ impl DynamicRulesResolver {
         let mut all_rules = self.cli_rules.clone();
         all_rules.extend(stored_rules);
 
-        let new_resolver = CoreRulesResolver::new(all_rules).with_values(values);
+        let new_resolver = network::Book::new(
+            all_rules,
+            values,
+            Some(&self.inner.read()),
+            self.data_dir.as_deref(),
+        );
         let mut inner = self.inner.write();
         *inner = new_resolver;
+        if let (true, Some(settings)) = (self.publish_attribution, &self.attribution) {
+            settings.publish_rule(inner.features.process_info);
+        }
 
         tracing::info!(
             target: "bifrost_cli::rules",
@@ -323,6 +364,13 @@ impl DynamicRulesResolver {
 }
 
 impl ProxyRulesResolverTrait for DynamicRulesResolver {
+    fn network_features(&self) -> bifrost_proxy::NetworkFeatures {
+        let mut features = self.inner.read().features;
+        if let Some(settings) = &self.attribution {
+            features.process_info = Some(settings.enabled(features.process_info));
+        }
+        features
+    }
     fn values(&self) -> std::collections::HashMap<String, String> {
         let inner = self.inner.read();
         inner.values().clone()
@@ -336,7 +384,7 @@ impl ProxyRulesResolverTrait for DynamicRulesResolver {
         req_cookies: &std::collections::HashMap<String, String>,
     ) -> ProxyResolvedRules {
         let inner = self.inner.read();
-        resolve_rules_impl(&inner, url, method, req_headers, req_cookies)
+        inner.evaluate(|| resolve_rules_impl(&inner, url, method, req_headers, req_cookies))
     }
 
     fn resolve_with_response_context(
@@ -349,15 +397,17 @@ impl ProxyRulesResolverTrait for DynamicRulesResolver {
         res_headers: &std::collections::HashMap<String, String>,
     ) -> ProxyResolvedRules {
         let inner = self.inner.read();
-        resolve_rules_with_response_impl(
-            &inner,
-            url,
-            method,
-            req_headers,
-            req_cookies,
-            res_status,
-            res_headers,
-        )
+        inner.evaluate(|| {
+            resolve_rules_with_response_impl(
+                &inner,
+                url,
+                method,
+                req_headers,
+                req_cookies,
+                res_status,
+                res_headers,
+            )
+        })
     }
 
     fn has_response_rules_for_host(&self, host: &str) -> bool {
@@ -406,6 +456,29 @@ fn resolve_rules_with_response_impl(
     result
 }
 
+pub(crate) fn display_rule_value(protocol: Protocol, value: &str) -> &str {
+    if protocol == Protocol::Proxy && (value.contains('@') || value.contains("?env=")) {
+        "[redacted]"
+    } else {
+        value
+    }
+}
+
+// The same raw line is attached to every operation, including non-proxy
+// operations that share a line with proxy credentials.
+fn display_raw_rule(raw: &str) -> Option<String> {
+    if raw.contains('@') || raw.contains("?env=") {
+        let lower = raw.to_ascii_lowercase();
+        if ["proxy://", "proxy-https://", "trojan://", "shadowsocks://"]
+            .iter()
+            .any(|scheme| lower.contains(scheme))
+        {
+            return None;
+        }
+    }
+    Some(raw.to_owned())
+}
+
 fn resolve_rules_impl(
     resolver: &CoreRulesResolver,
     url: &str,
@@ -441,8 +514,7 @@ fn resolve_rules_impl(
                 rule_index = idx + 1,
                 pattern = %rule.pattern,
                 protocol = %rule.protocol.to_str(),
-                value = %resolved.resolved_value,
-                raw = %rule.raw,
+                value = %display_rule_value(rule.protocol, &resolved.resolved_value),
                 file = rule.file.as_deref().unwrap_or("<cli>"),
                 line = rule.line.unwrap_or(0),
                 disabled = rule.is_disabled(),
@@ -473,10 +545,10 @@ fn convert_core_result_to_proxy(core_result: &bifrost_core::ResolvedRules) -> Pr
         result.rules.push(RuleValue {
             pattern: pattern.clone(),
             protocol,
-            value: value.clone(),
+            value: display_rule_value(protocol, value).to_owned(),
             options: HashMap::new(),
             rule_name: resolved_rule.rule.file.clone(),
-            raw: Some(resolved_rule.rule.raw.clone()),
+            raw: display_raw_rule(&resolved_rule.rule.raw),
             line: resolved_rule.rule.line,
             auto_tls_intercept: resolved_rule.rule.matcher.can_trigger_tls_auto_intercept(),
         });
@@ -543,6 +615,10 @@ fn convert_core_result_to_proxy(core_result: &bifrost_core::ResolvedRules) -> Pr
             Protocol::ReqBody => {
                 let content = extract_inline_content(value);
                 result.req_body = Some(bytes::Bytes::from(content.to_string()));
+            }
+            Protocol::Enable | Protocol::Disable | Protocol::Subscribe | Protocol::Node => {}
+            Protocol::Select => {
+                result.proxy = Some(format!("select://{value}"));
             }
             Protocol::Proxy => {
                 result.proxy = Some(value.to_string());
@@ -1133,6 +1209,58 @@ pub type SharedDynamicRulesResolver = Arc<DynamicRulesResolver>;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn proxy_profiles_are_resolved_only_at_connection_time() {
+        for (protocol, prefix) in [
+            ("proxy", ""),
+            ("proxy-https", "https://"),
+            ("shadowsocks", "shadowsocks://"),
+            ("trojan", "trojan://"),
+        ] {
+            let rule = format!("example.test {protocol}://proxy.test:8080?env=SG");
+            let rules = bifrost_core::RuleParser::new().parse_rules(&rule).unwrap();
+            let result = resolve_rules_impl(
+                &CoreRulesResolver::new(rules),
+                "https://example.test/",
+                "GET",
+                &HashMap::new(),
+                &HashMap::new(),
+            );
+            assert!(!result.rules.is_empty());
+            for matched in &result.rules {
+                assert_eq!(matched.value, "[redacted]");
+                assert!(matched.raw.is_none());
+            }
+            assert_eq!(
+                result.proxy.unwrap(),
+                format!("{prefix}proxy.test:8080?env=SG")
+            );
+        }
+    }
+
+    #[test]
+    fn proxy_credentials_only_reach_transport() {
+        let rules = bifrost_core::RuleParser::new()
+            .parse_rules("example.test tlsPassthrough:// PrOxY-HtTpS://user:secret@proxy.test:443")
+            .unwrap();
+        let result = resolve_rules_impl(
+            &CoreRulesResolver::new(rules),
+            "https://example.test/",
+            "GET",
+            &HashMap::new(),
+            &HashMap::new(),
+        );
+        assert_eq!(
+            result.proxy.as_deref(),
+            Some("https://user:secret@proxy.test:443")
+        );
+        assert!(!result.rules.is_empty());
+        for rule in result.rules {
+            assert!(!rule.value.contains("secret"));
+            assert!(!rule.raw.unwrap_or_default().contains("secret"));
+        }
+    }
 
     #[test]
     fn dynamic_resolver_exposes_host_scoped_breakpoint_rules() {

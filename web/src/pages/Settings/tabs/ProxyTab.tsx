@@ -1,3 +1,4 @@
+import ProtocolListeners from "./ProtocolListeners";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import {
   Alert,
@@ -1072,6 +1073,9 @@ export default function ProxyTab({
   return (
     <div>
       <Row gutter={[16, 16]}>
+        <Col xs={24}>
+          <ProtocolListeners mainPort={overview?.server.port} />
+        </Col>
         {desktopMode ? (
           <Col xs={24}>
             <Card

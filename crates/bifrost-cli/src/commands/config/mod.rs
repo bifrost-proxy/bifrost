@@ -488,6 +488,12 @@ fn get_config_value(client: &ConfigApiClient, key: &str, json: bool) -> Result<(
                 .map_err(BifrostError::Config)?;
             serde_json::Value::Number(perf.traffic.max_body_buffer_size.into())
         }
+        ConfigKey::TrafficProcessAttribution => {
+            let perf = client
+                .get_performance_config()
+                .map_err(BifrostError::Config)?;
+            serde_json::Value::String(perf.traffic.process_attribution.to_string())
+        }
         ConfigKey::TrafficSuperPerformanceMode => {
             let perf = client
                 .get_performance_config()
@@ -575,6 +581,24 @@ fn parse_userpass_accounts(
             error
         )
     })
+}
+
+fn set_process_attribution(
+    client: &ConfigApiClient,
+    mode: bifrost_storage::ProcessAttribution,
+) -> Result<()> {
+    let request = UpdatePerformanceConfigRequest {
+        process_attribution: Some(mode),
+        ..Default::default()
+    };
+    let perf = client
+        .update_performance_config(&request)
+        .map_err(BifrostError::Config)?;
+    println!(
+        "traffic.process-attribution = {}",
+        display::process_attribution_status(&perf)
+    );
+    Ok(())
 }
 
 fn set_config_value(client: &ConfigApiClient, key: &str, value: &str) -> Result<()> {
@@ -787,6 +811,9 @@ fn set_config_value(client: &ConfigApiClient, key: &str, value: &str) -> Result<
                 .update_performance_config(&req)
                 .map_err(BifrostError::Config)?;
             println!("✓ max-buffer-size set to {}", format_size(size));
+        }
+        ConfigKey::TrafficProcessAttribution => {
+            return set_process_attribution(client, value.parse().map_err(BifrostError::Config)?);
         }
         ConfigKey::TrafficSuperPerformanceMode => {
             let enabled = parse_bool(value).map_err(BifrostError::Config)?;
@@ -1140,6 +1167,7 @@ fn reset_config(client: &ConfigApiClient, key: &str, yes: bool) -> Result<()> {
             ws_payload_flush_bytes: Some(512 * 1024),
             ws_payload_flush_interval_ms: Some(1000),
             ws_payload_max_open_files: Some(128),
+            process_attribution: Some(bifrost_storage::ProcessAttribution::Full),
             super_performance_mode: Some(false),
         };
         client
@@ -1345,6 +1373,9 @@ fn reset_config(client: &ConfigApiClient, key: &str, yes: bool) -> Result<()> {
                 .update_performance_config(&req)
                 .map_err(BifrostError::Config)?;
             println!("✓ traffic.max-buffer-size reset to 10 MB");
+        }
+        ConfigKey::TrafficProcessAttribution => {
+            return set_process_attribution(client, bifrost_storage::ProcessAttribution::Full);
         }
         ConfigKey::TrafficSuperPerformanceMode => {
             let req = UpdatePerformanceConfigRequest {
@@ -1565,6 +1596,7 @@ fn export_as_json(
             "max_db_size_bytes": perf.traffic.max_db_size_bytes,
             "max_body_size": perf.traffic.max_body_memory_size,
             "max_buffer_size": perf.traffic.max_body_buffer_size,
+            "process_attribution": perf.traffic.process_attribution,
             "super_performance_mode": perf.traffic.super_performance_mode,
             "retention_days": perf.traffic.file_retention_days,
         },
@@ -1651,8 +1683,8 @@ fn export_as_toml(
         perf.traffic.max_body_buffer_size
     ));
     output.push_str(&format!(
-        "super_performance_mode = {}\n",
-        perf.traffic.super_performance_mode
+        "process_attribution = \"{}\"\nsuper_performance_mode = {}\n",
+        perf.traffic.process_attribution, perf.traffic.super_performance_mode
     ));
     output.push_str(&format!(
         "file_retention_days = {}\n",
@@ -1706,6 +1738,9 @@ mod tests {
             max_body_memory_size: 512 * 1024,
             max_body_buffer_size: 10 * 1024 * 1024,
             max_body_probe_size: 64 * 1024,
+            process_attribution: Default::default(),
+            process_attribution_effective: Default::default(),
+            process_attribution_source: Default::default(),
             super_performance_mode: false,
             binary_traffic_performance_mode: true,
             file_retention_days: 7,
@@ -2079,6 +2114,55 @@ mod coverage_boost {
             .respond_with(ResponseTemplate::new(200).set_body_json(&memory_body))
             .mount(server)
             .await;
+    }
+
+    #[tokio::test]
+    async fn process_attribution_cli_accepts_typed_modes_and_rejects_unknown_modes() {
+        let (server, host, port) = start_mock_server().await;
+        setup_basic_config_mocks(&server).await;
+        let key = String::from("traffic.process-attribution");
+        assert!(ConfigKey::all_keys().contains(&key.as_str()));
+        for command in [
+            ConfigCommands::Get {
+                key: key.clone(),
+                json: true,
+            },
+            ConfigCommands::Set {
+                key: key.clone(),
+                value: "policy-only".into(),
+            },
+            ConfigCommands::Reset {
+                key: key.clone(),
+                yes: true,
+            },
+        ] {
+            handle_config_command(Some(command), &host, port).unwrap();
+        }
+        assert!(handle_config_command(
+            Some(ConfigCommands::Set {
+                key,
+                value: "yes".into()
+            }),
+            &host,
+            port
+        )
+        .is_err());
+        let requests = server.received_requests().await.unwrap();
+        let writes: Vec<serde_json::Value> = requests
+            .iter()
+            .filter(|r| r.method.as_str() == "PUT")
+            .map(|r| {
+                assert_eq!(r.url.path(), "/_bifrost/api/config/performance");
+                serde_json::from_slice(&r.body).unwrap()
+            })
+            .collect();
+        assert_eq!(
+            writes,
+            [
+                serde_json::json!({"process_attribution":"policy-only"}),
+                serde_json::json!({"process_attribution":"full"}),
+            ]
+        );
     }
 
     #[tokio::test]

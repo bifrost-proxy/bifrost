@@ -85,7 +85,33 @@ impl DynamicCertGenerator {
     }
 
     pub fn generate_for_domain(&self, domain: &str) -> Result<CertifiedKey> {
-        let mut params = CertificateParams::default();
+        self.issue(
+            domain,
+            Duration::days(1),
+            Duration::days(90),
+            CertificateParams::default(),
+        )
+    }
+
+    pub fn issue_proxy_identity(
+        ca: Arc<CertificateAuthority>,
+        domain: &str,
+    ) -> Result<CertifiedKey> {
+        // A fresh generator gives each rotation a new leaf signing key.
+        let params = CertificateParams::default();
+        Self::new(ca).issue(domain, Duration::minutes(5), Duration::hours(48), params)
+    }
+
+    fn issue(
+        &self,
+        domain: &str,
+        backdate: Duration,
+        lifetime: Duration,
+        mut params: CertificateParams,
+    ) -> Result<CertifiedKey> {
+        // Strict clients require the issuing CA key identifier for both
+        // listener identities and dynamically issued interception certificates.
+        params.use_authority_key_identifier_extension = true;
         params.distinguished_name.push(DnType::CommonName, domain);
         params
             .distinguished_name
@@ -111,8 +137,8 @@ impl DynamicCertGenerator {
             ExtendedKeyUsagePurpose::ServerAuth,
             ExtendedKeyUsagePurpose::ClientAuth,
         ];
-        params.not_before = OffsetDateTime::now_utc() - Duration::days(1);
-        params.not_after = OffsetDateTime::now_utc() + Duration::days(90);
+        params.not_before = OffsetDateTime::now_utc() - backdate;
+        params.not_after = OffsetDateTime::now_utc() + lifetime;
         params.serial_number = Some(generate_leaf_serial_number()?);
 
         let (key_pair, signing_key) = if let (Some(pkcs8_der), Some(signing_key)) =
@@ -196,6 +222,40 @@ mod tests {
     }
 
     #[test]
+    fn proxy_identity_names_the_issuing_ca_on_every_issuance() {
+        use x509_parser::extensions::ParsedExtension;
+
+        init_crypto_provider();
+        let ca = Arc::new(generate_root_ca().unwrap());
+        let root_der = ca.certificate_der().unwrap();
+        let (_, root) = parse_x509_certificate(&root_der).unwrap();
+        let subject_id = root
+            .extensions()
+            .iter()
+            .find_map(|ext| match ext.parsed_extension() {
+                ParsedExtension::SubjectKeyIdentifier(id) => Some(id.0),
+                _ => None,
+            })
+            .expect("CA subject key identifier");
+        assert!(!subject_id.is_empty());
+
+        for name in ["127.0.0.1", "localhost"] {
+            let chain = DynamicCertGenerator::issue_proxy_identity(ca.clone(), name).unwrap();
+            let (_, leaf) = parse_x509_certificate(&chain.cert[0]).unwrap();
+            let authority_id =
+                leaf.extensions()
+                    .iter()
+                    .find_map(|ext| match ext.parsed_extension() {
+                        ParsedExtension::AuthorityKeyIdentifier(aki) => {
+                            aki.key_identifier.as_ref().map(|id| id.0)
+                        }
+                        _ => None,
+                    });
+            assert_eq!(authority_id, Some(subject_id));
+        }
+    }
+
+    #[test]
     fn test_generate_for_domain() {
         init_crypto_provider();
         let ca = Arc::new(generate_root_ca().expect("Failed to generate CA"));
@@ -205,6 +265,9 @@ mod tests {
             .generate_for_domain("example.com")
             .expect("Failed to generate certificate");
         assert_eq!(cert_key.cert.len(), 2);
+        let (_, leaf) = parse_x509_certificate(&cert_key.cert[0]).unwrap();
+        assert!(leaf.extensions().iter().any(|ext|matches!(ext.parsed_extension(),
+            x509_parser::extensions::ParsedExtension::AuthorityKeyIdentifier(key) if key.key_identifier.is_some())));
     }
 
     #[test]

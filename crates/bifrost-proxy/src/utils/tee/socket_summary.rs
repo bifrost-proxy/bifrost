@@ -1,9 +1,6 @@
 use bifrost_admin::AdminState;
 
 pub(super) fn persist_socket_summary(state: &AdminState, record_id: &str, total_bytes: usize) {
-    if state.get_super_performance_mode() {
-        return;
-    }
     let status = state
         .sse_hub
         .get_socket_status(record_id)

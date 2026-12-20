@@ -1168,6 +1168,7 @@ impl ReplayExecutor {
             client_pid: None,
             client_path: None,
             account_name: None,
+            vpn: None,
             is_tunnel: false,
             is_websocket: false,
             is_sse: false,

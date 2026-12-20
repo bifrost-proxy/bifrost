@@ -753,6 +753,76 @@ test_toggle_loopback_requires_auth() {
     return 0
 }
 
+check_main_proxy_delivery() {
+    local phase="$1" auth_config="${2:-}" scheme response
+    for scheme in http socks5; do
+        response=$(printf '%s\n' "$auth_config" | curl -q --config - --silent --show-error \
+            --noproxy "" --proxy "${scheme}://127.0.0.1:${ADMIN_PORT}" --max-time 8 \
+            --write-out '\n%{http_code}' "${UPSTREAM_URL}/auth-mode/${phase}/${scheme}") || {
+            log_fail "$phase: $scheme proxy transfer failed"
+            return 1
+        }
+        if [[ "${response##*$'\n'}" != 200 ]] || ! jq -e --arg path "/auth-mode/${phase}/${scheme}" \
+            '.ok == true and .via == "bifrost-userpass-e2e" and .path == $path' \
+            <<<"${response%$'\n'*}" >/dev/null; then
+            log_fail "$phase: $scheme proxy did not deliver the expected fixture"
+            return 1
+        fi
+    done
+}
+
+test_main_proxy_auth_modes() {
+    enable_userpass true >/dev/null || return 1
+    bifrost_cli account disable >/dev/null || return 1
+    check_main_proxy_delivery disabled || return 1
+    bifrost_cli account enable >/dev/null || return 1
+    bifrost_cli account set-loopback-auth true >/dev/null || return 1
+    [[ "$(proxy_http_status)" == 407 ]] || {
+        log_fail "Strict mode should challenge an anonymous HTTP request"
+        return 1
+    }
+    check_main_proxy_delivery strict 'proxy-user = "testuser:testpass123"' || return 1
+    bifrost_cli account set-loopback-auth false >/dev/null || return 1
+    check_main_proxy_delivery trusted || return 1
+    bifrost_cli account list --json | jq -e '
+        .enabled and .loopback_requires_auth == false and
+        any(.accounts[]; .username == "testuser" and .enabled and .has_password and (has("password") | not))
+    ' >/dev/null
+}
+
+test_connection_time_persistence() {
+    local state_file="$BIFROST_DATA_DIR/state.json" previous stored attempt persisted=false
+    enable_userpass true >/dev/null || return 1
+    printf '%s\n' 'clock-test-only' | bifrost_cli account add clock-test --password-stdin >/dev/null || return 1
+    check_main_proxy_delivery timestamps 'proxy-user = "clock-test:clock-test-only"' || return 1
+    previous=$(bifrost_cli account list --json | jq -er '
+        .accounts[] | select(.username == "clock-test") | .last_connected_at | strings | select(length > 0)
+    ') || return 1
+
+    # A successful request publishes its time immediately. The disk copy follows.
+    for attempt in {1..100}; do
+        if jq -e --arg expected "${previous%+00:00}Z" '
+            .userpass_last_connected_at["clock-test"] | todateiso8601 == $expected
+        ' "$state_file" >/dev/null 2>&1; then
+            persisted=true
+            break
+        fi
+        sleep 0.05
+    done
+    if [[ "$persisted" != true ]]; then
+        log_fail "Latest authenticated connection time did not reach state.json"
+        return 1
+    fi
+    restart_bifrost_without_user_env || return 1
+    stored=$(bifrost_cli account list --json | jq -er '
+        .accounts[] | select(.username == "clock-test") | .last_connected_at
+    ') || return 1
+    [[ "$previous" == "$stored" ]] || return 1
+
+    bifrost_cli account remove clock-test >/dev/null || return 1
+    jq -e '.userpass_last_connected_at | has("clock-test") | not' "$state_file" >/dev/null
+}
+
 print_summary() {
     echo ""
     echo "======================================"
@@ -802,6 +872,8 @@ main() {
     run_test "Loopback HTTPS CONNECT Requires Auth ON" test_loopback_https_connect_requires_auth_on
     run_test "Admin API Still Works With Userpass Enabled" test_admin_api_still_works_with_userpass_enabled
     run_test "Toggle loopback_requires_auth On/Off Cycle" test_toggle_loopback_requires_auth
+    run_test "HTTP and SOCKS5 delivery across auth modes" test_main_proxy_auth_modes
+    run_test "Connection time survives restart and clears on removal" test_connection_time_persistence
     run_test "HTTP Proxy brute-force limit and success reset" test_http_proxy_bruteforce_limit_and_success_reset
 
     restore_state

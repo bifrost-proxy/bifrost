@@ -203,6 +203,16 @@ FIXTURE_ONLY_RULES=(
     "devtools/page_bridge_control_allowlist.txt"
     "devtools/page_bridge_deny.txt"
     "forwarding/admin_same_port.txt"
+    "forwarding/automatic_proxy_recovery.txt"
+    "forwarding/encrypted_upstream.txt"
+    # test_listener_routing.py supplies ephemeral ports, node profiles and live bindings.
+    "forwarding/listener_routing.txt"
+    "forwarding/effective_rewrite.txt"
+    "forwarding/live_selection.txt"
+    # Dynamic ports and handshake assertions belong to test_route_continuity.py.
+    "forwarding/route_continuity.txt"
+    "forwarding/subscription_restart.txt"
+    "forwarding/websocket_host_fallback.txt"
     "forwarding/nextoncall_rules.txt"
     "forwarding/pac.txt"
     "forwarding/proxy_chain_entry_auth.txt"
@@ -247,6 +257,13 @@ FIXTURE_ONLY_RULES=(
     "system_proxy/basic_forwarding.txt"
     "tls/intercept_header_injection.txt"
     "tls/passthrough_localhost.txt"
+    # Used by tests/test_udp_tunnels.py with ephemeral TCP and UDP echo ports.
+    "udp_tunnels/loopback.txt"
+    # Each driver substitutes its loopback origin and starts real tunnel clients.
+    "udp_tunnels/inspection.txt" # tests/test_vpn_inspection.py
+    "udp_tunnels/benchmark.txt" # tests/benchmark_vpn_inspection.py
+    # The official Hysteria client needs private loopback endpoints and live ports.
+    "udp_tunnels/hysteria_status.txt"
     "values/status_code_value.txt"
     "websocket/decode_utf8_searchable.txt"
     "websocket/header_rules.txt"

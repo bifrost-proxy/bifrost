@@ -187,11 +187,11 @@
 
 请求进入 `handle_request` 后先复用现有 Admin 路由判定生成 `AdminRoutingDecision`：
 
-- `SkipAdmin`：请求会被路由到本机 `AdminRouter`，包括本机 Admin path、`bifrost.local` 虚拟主机和 DevTools bridge；
-- `SyncAppPolicy`：CONNECT 且存在应用级 TLS include/exclude；
-- `Normal`：其他流量。
+- `Skip`：请求会被路由到本机 `AdminRouter`，包括本机 Admin path、`bifrost.local` 虚拟主机和 DevTools bridge。策略专用模式也会跳过未参与应用决策的查询。
+- `SyncAppPolicy` 用于需要应用级 TLS include/exclude 的 CONNECT，优先于可选归因开关。
+- `Normal` 用于其他流量。
 
-`AdminRoutingDecision` 由 `is_admin_virtual_host_request` 与 `is_proxy_request_to_other_for_admin_routing` 的既有结果构成，进程识别和后续 Admin 分发共用同一个判定。不能仅按 path 跳过：例如代理到外部 upstream 的绝对 URI `http://example.com/_bifrost/...` 必须继续按普通代理流量识别进程。`SkipAdmin` 必须在读取连接级进程缓存之前返回 `client_process=None`，不得访问正负缓存、socket snapshot，不得创建阻塞任务、后台任务或重试。管理请求仍保留 client IP、client port、Admin 认证和审计信息。
+`AdminRoutingDecision` 由 `is_admin_virtual_host_request` 与 `is_proxy_request_to_other_for_admin_routing` 的既有结果构成，进程识别和后续 Admin 分发共用同一个判定。不能仅按 path 跳过：例如代理到外部 upstream 的绝对 URI `http://example.com/_bifrost/...` 必须继续按普通代理流量识别进程。管理请求的 `Skip` 必须在读取连接级进程缓存之前返回 `client_process=None`，不得访问正负缓存、socket snapshot，不得创建阻塞任务、后台任务或重试。管理请求仍保留 client IP、client port、Admin 认证和审计信息。
 
 ### 诊断数据边界
 
@@ -374,3 +374,45 @@ SOCKS 的状态由 `SocksHandler` 从 accept 持有到连接关闭；TLS interce
 Linux 继续使用原有 socket 快照。快照只发布观察到的唯一 PID：同一连接出现不同 PID，或任一匹配行无可用 PID，均保留为未知；同一 PID 重复出现仍可归属。只按客户端端点查找的兼容 API 也遵循同样规则，但其冲突不影响能用完整端点区分的连接。结果取决于快照中可见的进程，不证明发起连接的应用身份，不可作为授权依据。
 
 未识别到进程时继续走既有未知进程策略，不改变配置或引入特权。这个规则不扩大跨用户、容器或命名空间的进程可见性。回归测试覆盖单一归属、共享归属、缺失归属、记录顺序、完整端点与单端点冲突，以及 IPv4 / IPv6。
+
+## macOS 连续新连接的归因与高性能开关
+
+04f34e43 的本机接力测试中，新连接经常落在刚更新完的快照之外。相邻的重试读到同一份快照，直到允许重新全量扫描。一次进程扫描只需几毫秒，连续新连接却可能等待约 60 毫秒。
+
+- 普通模式异步采集展示归属。针对 macOS 本机连接，在现有阻塞任务及并发限制内，仅在第一次尝试时检查最近成功的最多四个进程。候选 PID 只能缩小查询范围。须在当前进程的实时 TCP socket 上同时核对客户端与代理的 IP 和端口。未命中时使用合并刷新的系统快照。只有决策需要时才重试。
+- 不持有候选列表的锁调用系统接口。扫描使用已有描述符上限，匹配到当前连接立即停止。只记录本次真实命中的归因，不能将上一条连接的进程信息直接给下一条。
+- 启动时可选 `BIFROST_PROCESS_ATTRIBUTION=policy-only`，跳过策略以外的进程查询和后台回填。单独开启超级性能模式仍需保留脚本的进程上下文。CONNECT 和 SOCKS 决策依赖应用策略时仍同步查询，管理端请求继续跳过。已建立隧道可以保留策略查到的信息。
+
+## 实例级进程识别开关
+
+- 沿用独立的 `enable://processInfo` 与 `disable://processInfo`，不接受 matcher。在规则集发布时按生效顺序取最后一个值。请求只读取快照，不先解析进程或逐请求匹配开关。
+- 控制面和运行时共享实例级设置。按规则、启动参数 `--process-attribution`、环境变量、已保存的 `traffic.process_attribution` 依次取值。默认 `full`，可设 `policy-only`。配置校验并写盘成功后才发布默认值。移除规则可直接恢复当前下层设置，不持久化临时覆盖。
+- `GET/PUT /_bifrost/api/config/performance` 在 traffic 下返回 `process_attribution`、`process_attribution_effective` 和 `process_attribution_source`。只写第一个字段。规则引擎在线更新来源，CLI 与设置页同时显示默认和生效状态。未支持的平台生效值固定为 `policy-only`，来源 `unsupported`。
+- 对复用 HTTP 连接，关闭时跳过可选归因，不把旧的 PID 赋给当前请求。新连接需重新核验归属。已有隧道不重建。PID 只作观察数据。超级性能模式与 TLS 应用策略分别维持原有语义。
+- 普通 HTTP 识别出非管理请求后立即尝试后台采集。SOCKS 在握手前开始，CONNECT 有应用策略时先判定目标和规则优先级。
+- 回归同时核对实际应用字节、诊断计数、不同连接归属与应用策略。性能记录按连续新连接、同连接复用及吞吐分别统计。避免在共享 CI 主机上以绝对毫秒数作为功能门槛。
+
+### 按连接记录进程，按需求等待
+
+每个 TCP 连接有独立状态。HTTP 与管理接口共用监听端口，因此在接收连接时绑定存活标记，在识别为代理流量后才提交展示查询。HTTP Upgrade 把标记和底层流一起移交。SOCKS 的标记跟随处理该连接的任务。后台任务只保存标记的弱引用，在采样前后检查同一个标记。快照必须在连接建立后开始采集，且完整四元组与 PID 同时一致。短连接先关闭、任务已过期或系统未提供明确归属时，记录仍可见，进程保持未知。PID 只用于观察归属，不能作为授权凭据。
+
+- 展示任务在提交前尝试取得后台配额，默认最多 8 个。没有空位就跳过，不等待空位。内核查询返回才释放配额。复用连接缓存首次成功的归属，未识别时允许后续请求重新尝试。最多保留 128 条待回填 ID，溢出只影响展示。记录先写入，然后在登记时再次检查缓存，避免查询与写入交错导致漏填。
+- 只有需要应用身份的本地 TLS 判定、实际读取 `request.clientApp` 的脚本可以等待，单次最长 2 秒，包含排队与原有策略重试。前台系统调用并发默认 4。明确透传、无 CA、规则或域名已决定的情况跳过相应判定。请求、响应和流式脚本按真实属性访问解析，支持动态属性名、解构与覆写。无关脚本和普通规则不等待查询。未命中时继续使用原有未知进程策略。
+- `GET /_bifrost/api/diagnostics/process-resolver` 分开累计后台提交、跳过、命中与未知次数（`background_started_total`、`background_skipped_total`、`background_resolved_total`、`background_unknown_total`），以及 TLS / 脚本等待次数与总微秒数（`policy_waits_total`、`script_waits_total`、`foreground_wait_us_total`）。跳过也包括待回填队列溢出。以逐条 Traffic 详情核对未知率和错误 PID，不能拿查询次数当作归属正确数。
+
+### macOS 进程归属的证据和限制
+
+仅对本机回环 TCP 使用 Darwin 的私有 `TCP_PEER_PID`。系统返回的最近操作 PID 只是候选。必须在同一连接存活期间核对该进程的实时套接字、完整反向四元组和 `proc_fileinfo.fi_status`，并再次读取同一个 PID。传输持有唯一的套接字，查询任务通过弱引用只在调用系统接口期间借用它。排队、核对描述符和读取元数据均不复制描述符或延长转发任务的生命周期。
+
+- 初次系统调用明确返回 `ENOPROTOOPT` 或 `EOPNOTSUPP` 时，才允许走原有的有界候选核验及快照路径。短连接可能在核验前已关闭。权限不足、返回长度异常、无效 PID、连接已关闭或第二次读取失败均返回未知，不以旧快照猜测。
+- 观察到 `PROC_FP_SHARED` 或两次 PID 不一致时，清空待回填记录，并让该连接持续保持未知。同进程复制和跨进程继承都可能触发这个标志。普通暂时未命中可以重试。新连接必须独立核验。首次成功核验后的静默转交不会自动被发现，归属不能用于逐请求身份认证。
+- 热更新关闭展示后，复用连接不得把已有 PID 写入新的普通流量记录。只有确实依赖进程的 TLS 判定或脚本读取才能产生前台等待。用 `policy_waits_total`、`script_waits_total` 和 `foreground_wait_us_total` 的增量核验普通转发，后台计数需等已提交任务完成再比对。
+- 私有选项不受公开 SDK 兼容性保证，需逐系统版本、架构和分发环境验收。当前实机证据限于一台运行 macOS 26.6.2 的 Mac mini。旧系统、Intel 和受限沙箱的行为仍需分别核对。完整 CONNECT 在客户端发送 FIN 后的尾部响应有独立的基线失败，不能用传输包装层的半关闭单测代替端到端结论。
+
+### 持续转发的缓冲区
+
+SOCKS5 的原始 TCP 和 HTTP 转发每个方向从 8 KiB 起步。仅当该方向一次读满时才扩至 32 KiB，另一方向单独判断。每次读到的数据立即写出，保持现有的流量统计、取消和半关闭处理。两端都扩容时，每个会话最多增加 48 KiB 缓冲。Trojan 服务端 TCP 转发每个方向使用 16 KiB，单次可容纳一条常见的完整 TLS 明文记录，每个会话增加 16 KiB。UDP 路径保持原样。
+
+Shadowsocks 服务端 TCP 使用 shadowsocks-rust 的 `copy_encrypted_bidirectional`。库继续处理反压与半关闭，写入尚未完成时仍保留当前帧。每方向缓冲按方法从 8 KiB 调整为 16,383 字节（AEAD）或 65,535 字节（AEAD 2022）。协议格式和加密算法不变。按单监听器 512 个活跃 TCP 会话上限计算，两个方向缓冲的总容量上界分别约 16 MiB 和 64 MiB，原来为 8 MiB。这只计算复制缓冲，不包含网络栈和协议库其他分配。
+
+验证时分别记录建连到首个响应的耗时与已建立连接的持续吞吐。用同机相同负载对比原版本、仅优化进程查询的版本和最终版本。检查双向逐字节传输、单向半关闭后的反向响应和持续传输，避免用短连接提速推断公网带宽。

@@ -16,7 +16,7 @@ fn derive_openai_like_sse_body_ref(
     response_body_ref: &Option<BodyRef>,
     content_encoding: Option<&str>,
 ) -> Option<BodyRef> {
-    if state.get_super_performance_mode() {
+    if state.metadata_only(record_id) {
         return None;
     }
     let body_ref = response_body_ref.as_ref()?;

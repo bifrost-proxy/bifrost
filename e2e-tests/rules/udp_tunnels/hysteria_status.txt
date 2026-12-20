@@ -1,0 +1,9 @@
+# The official Hysteria client waits for TCPResponse. Verify fixed and named
+# rewrites, a refused upstream and a timed-out CONNECT. The driver owns every port.
+enable://sniff
+# Live routes
+127.0.0.1:80 host://127.0.0.1:FIXED_PORT
+localhost host://127.0.0.1:NAMED_PORT
+127.0.0.1:FAIL_TARGET_PORT host://127.0.0.1:REFUSED_PORT
+127.0.0.1:SLOW_TARGET_PORT proxy://127.0.0.1:SLOW_PORT
+127.0.0.1:UNAVAILABLE_PORT select://missing

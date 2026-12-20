@@ -195,7 +195,7 @@ export default function AgentTab() {
           overflowX: "hidden",
         }}
       >
-        <Row gutter={[16, 16]}>
+        <Row gutter={[{ xs: 0, md: 16 }, 16]}>
           {/* Runners */}
           <Col
             xs={24}

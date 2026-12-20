@@ -1,0 +1,6 @@
+# A tunnel override wins over an unavailable HTTPS group. WebSocket falls back
+# to the HTTP rule and must never contact the loopback origin directly.
+https://127.0.0.1:ORIGIN select://missing
+tunnel://127.0.0.1:ORIGIN proxy://127.0.0.1:EXIT
+http://127.0.0.1:ORIGIN select://web
+web node://http://127.0.0.1:EXIT

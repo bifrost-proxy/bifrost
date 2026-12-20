@@ -660,6 +660,9 @@ SKIP_IN_CI_TESTS=(
   # test_tls_logic_simple runs `cargo test` (debug build), redundant with the
   # dedicated `cargo test --workspace` CI job and adds 5-10 min compile time.
   "test_tls_logic_simple.sh"
+  # The unfiltered bifrost-e2e Runner already runs this standalone case on
+  # every CI platform. Keep the single-case wrapper for local use.
+  "test_skill_creator_flow.sh"
   # These shell wrappers are pure Rust compile/test contract checks, not shell
   # E2E flows. Keep them local-only so CI shell jobs do not compile again after
   # the dedicated unit/integration jobs already covered the Rust paths.
@@ -695,6 +698,13 @@ SKIP_IN_CI_TESTS=(
 
 is_skipped_in_ci() {
   local name="$1"
+  # macOS CI runs these exact scripts before the release CLI is ready.
+  # Keep them in unsharded Linux CI and local full-shell runs.
+  if [[ "${BIFROST_MACOS_CARGO_TESTS_SEPARATE:-0}" == "1" ]]; then
+    case "$name" in
+      test_im_gateway_long_reply_delivery_regression.sh|test_upgrade_tls_trust_e2e.sh) return 0 ;;
+    esac
+  fi
   for skipped in "${SKIP_IN_CI_TESTS[@]}"; do
     [[ "$name" == "$skipped" ]] && return 0
   done
@@ -708,71 +718,78 @@ is_skipped_in_ci() {
 shell_test_weight() {
   case "$1" in
     test_desktop_open_requests_contract.sh) echo 620 ;;
-    test_sync_github_gist_expired_status_e2e.sh) echo 302 ;;
-    test_im_gateway_long_reply_delivery_regression.sh) echo 178 ;;
-    test_tls_intercept_e2e.sh) echo 170 ;;
-    test_skill_creator_flow.sh) echo 148 ;;
-    test_remote_file_relay_e2e.sh) echo 132 ;;
-    test_http3_e2e.sh) echo 120 ;;
-    test_cli_online_commands_e2e.sh) echo 109 ;;
-    test_client_process_transport_attribution.sh) echo 103 ;;
+    test_im_gateway_long_reply_delivery_regression.sh) echo 489 ;;
+    test_skill_creator_flow.sh) echo 359 ;;
+    test_upgrade_tls_trust_e2e.sh) echo 215 ;;
+    test_remote_file_relay_e2e.sh) echo 123 ;;
+    test_desktop_traffic_detail_window_contract.sh) echo 100 ;;
     test_im_online_notification_runner_context.sh) echo 87 ;;
-    test_remote_invoke_e2e.sh) echo 75 ;;
-    test_security_hardening_functional.sh) echo 72 ;;
-    test_remote_invoke_ssh_e2e.sh) echo 59 ;;
-    test_devtools_page_bridge_api.sh) echo 52 ;;
-    test_group_sync_e2e.sh) echo 46 ;;
-    test_upgrade_admin_api_restart_e2e.sh) echo 43 ;;
+    test_external_runner_live_guide.sh) echo 75 ;;
+    test_remote_invoke_ssh_e2e.sh) echo 72 ;;
+    test_im_gateway_codex_fast_slash.sh) echo 63 ;;
+    test_im_gateway_traex_model_slash.sh) echo 61 ;;
+    test_security_hardening_functional.sh) echo 59 ;;
+    test_upgrade_admin_api_restart_e2e.sh) echo 58 ;;
+    test_startup_listener_readiness_e2e.sh) echo 54 ;;
+    test_remote_invoke_e2e.sh) echo 53 ;;
+    test_devtools_page_bridge_api.sh) echo 51 ;;
+    test_tls_intercept_e2e.sh) echo 43 ;;
+    test_group_sync_e2e.sh) echo 42 ;;
+    test_coverage_pipeline_contract.sh) echo 41 ;;
     test_replay_websocket_frames.sh) echo 41 ;;
-    test_runtime_pressure_degradation.sh) echo 35 ;;
-    test_traffic_persistence_e2e.sh) echo 40 ;;
-    test_group_sync_no_logstorm_e2e.sh) echo 38 ;;
-    test_sse_frames.sh) echo 38 ;;
-    test_body_cache_sync_cleanup_admin_api.sh) echo 33 ;;
-    test_client_admin_cli.sh) echo 32 ;;
-    test_traffic_push_e2e.sh) echo 32 ;;
+    test_temporary_port_bindings.sh) echo 39 ;;
+    test_traffic_persistence_e2e.sh) echo 39 ;;
+    test_sse_frames.sh) echo 36 ;;
+    test_upgrade_cli.sh) echo 34 ;;
+    test_body_cache_sync_cleanup_admin_api.sh) echo 32 ;;
+    test_system_proxy_reconcile_stability.sh) echo 32 ;;
+    test_remote_shell_exec_streaming_e2e.sh) echo 31 ;;
     test_total_size_cleanup_admin_api.sh) echo 31 ;;
-    test_frames_admin_api.sh) echo 29 ;;
-    test_req_res_script_e2e.sh) echo 26 ;;
+    test_traffic_push_e2e.sh) echo 31 ;;
+    test_group_sync_no_logstorm_e2e.sh) echo 30 ;;
+    test_runtime_pressure_degradation.sh) echo 30 ;;
+    test_system_proxy_nonroot_recovery.sh) echo 30 ;;
+    test_http3_e2e.sh) echo 28 ;;
+    test_im_gateway_config_hot_reload.sh) echo 28 ;;
     test_traffic_db_e2e.sh) echo 28 ;;
-    test_large_body_protection.sh) echo 25 ;;
-    test_breakpoint_performance_guard.sh) echo 24 ;;
-    test_remote_search_traffic_cli_isomorphic_e2e.sh) echo 24 ;;
+    test_client_admin_cli.sh) echo 25 ;;
+    test_remote_search_traffic_cli_isomorphic_e2e.sh) echo 25 ;;
+    test_req_res_script_e2e.sh) echo 25 ;;
     test_socks5_tls_rules.sh) echo 24 ;;
-    test_super_performance_mode.sh) echo 24 ;;
-    test_search_traffic_cli_isomorphic_e2e.sh) echo 25 ;;
-    test_im_gateway_traex_model_slash.sh) echo 22 ;;
-    test_remote_shell_exec_streaming_e2e.sh) echo 22 ;;
-    test_temporary_port_bindings.sh) echo 22 ;;
-    test_upgrade_restart_e2e.sh) echo 22 ;;
-    test_replay_rules.sh) echo 22 ;;
-    test_site_docs_sync.sh) echo 21 ;;
-    test_remote_job_real_e2e.sh) echo 20 ;;
-    test_websocket_frames.sh) echo 17 ;;
-    test_upgrade_tls_trust_e2e.sh) echo 16 ;;
+    test_large_body_protection.sh) echo 23 ;;
+    test_cli_online_commands_e2e.sh) echo 22 ;;
+    test_remote_job_real_e2e.sh) echo 21 ;;
+    test_stop_restart_shutdown_marker.sh) echo 20 ;;
+    test_search_traffic_cli_isomorphic_e2e.sh) echo 19 ;;
+    test_status_runtime_discovery_e2e.sh) echo 19 ;;
+    test_replay_rules.sh) echo 17 ;;
+    test_userpass_loopback_e2e.sh) echo 17 ;;
+    test_client_process_transport_attribution.sh) echo 15 ;;
+    test_frames_admin_api.sh) echo 14 ;;
+    test_site_docs_sync.sh) echo 14 ;;
+    test_websocket_frames.sh) echo 14 ;;
+    test_upgrade_restart_e2e.sh) echo 13 ;;
+    test_breakpoint_performance_guard.sh) echo 11 ;;
+    test_sync_github_gist_expired_status_e2e.sh) echo 7 ;;
+    test_super_performance_mode.sh) echo 2 ;;
     *) echo 8 ;;
   esac
 }
 
 shell_test_runs_serial_in_parallel_shell_job() {
+  local isolated
+  for isolated in "${ISOLATED_AFTER_TESTS[@]}"; do
+    [[ "$1" == "$isolated" ]] && return 0
+  done
   case "$1" in
     test_memory_pressure_e2e.sh|\
-    test_runtime_pressure_degradation.sh|\
     test_large_body_protection.sh|\
     test_client_admin_cli.sh|\
-    test_cli_start_interactive_restart_e2e.sh|\
     test_body_cache_sync_cleanup_admin_api.sh|\
     test_process_resolution_performance.sh|\
     test_super_performance_mode.sh|\
+    test_startup_listener_readiness_e2e.sh|\
     test_upgrade_tls_trust_e2e.sh|\
-    test_remote_connect_overload_retry_e2e.sh|\
-    test_client_process_transport_attribution.sh|\
-    test_remote_job_real_e2e.sh|\
-    test_remote_invoke_v5_session_refresh_e2e.sh|\
-    test_remote_shell_exec_streaming_e2e.sh|\
-    test_traffic_db_e2e.sh|\
-    test_openai_like_sse_search_e2e.sh|\
-    test_stop_restart_shutdown_marker.sh|\
     test_asr_model_autonomy.sh|\
     test_asr_task_pause_resume.sh|\
     test_http3_e2e.sh|\
@@ -798,7 +815,7 @@ shell_test_runs_serial_in_parallel_shell_job() {
 #
 # 1: proxy-core   - proxy protocols, rules, traffic, TLS, admin/runtime safety
 # 2: remote       - remote invoke/file/SSH/relay plus sync/install/desktop
-# 3: agent-extensions - Agent, IM, skills, upgrade/UI and remaining extensions
+# 3: agent-extensions - Agent, IM, skills, CLI startup, upgrade/UI and extensions
 shell_test_capability_group() {
   case "$1" in
     test_remote_*|\
@@ -857,7 +874,6 @@ shell_test_capability_group() {
     test_server_config_*|\
     test_socks5_*|\
     test_sse_*|\
-    test_startup_listener_*|\
     test_stop_restart_*|\
     test_super_performance_*|\
     test_system_admin_*|\
@@ -1276,6 +1292,9 @@ run_shell_tests_parallel() {
     "test_client_admin_cli.sh"
     "test_process_resolution_performance.sh"
     "test_super_performance_mode.sh"
+    # Exercise the occupied-port shutdown deadline without a simultaneous
+    # upgrade/restart or another sibling launching the same CLI.
+    "test_startup_listener_readiness_e2e.sh"
     "test_upgrade_tls_trust_e2e.sh"
   )
 

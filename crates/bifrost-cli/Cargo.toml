@@ -63,12 +63,20 @@ zstd = "0.13"
 uuid.workspace = true
 fs2 = "0.4"
 unicode-normalization = "0.1"
-sysinfo = "0.31"
 
 [dev-dependencies]
 tempfile.workspace = true
 wiremock = "0.6"
 plist = "1"
+
+# On macOS even a one-PID refresh otherwise wakes the global Rayon pool.
+[target.'cfg(target_os = "macos")'.dependencies.sysinfo]
+version = "0.31"
+default-features = false
+features = ["system", "disk"]
+
+[target.'cfg(not(target_os = "macos"))'.dependencies]
+sysinfo = "0.31"
 
 [target.'cfg(unix)'.dependencies]
 nix = { version = "0.28", features = ["signal", "process", "fs"] }

@@ -18,9 +18,12 @@ export const columnDefinitions = {
   status: { label: "traffic.column.status", width: 55, align: "center" },
   client: { label: "traffic.column.client", width: 140 },
   account_name: { label: "traffic.column.account", width: 100 },
+  device_name: { label: "traffic.column.device", width: 112 },
   listener_port: { label: "traffic.column.port", width: 70, align: "center" },
   rules: { label: "traffic.column.rules", width: 60, align: "center" },
   host: { label: "traffic.column.host", width: 160 },
+  upload_bytes: { label: "traffic.column.upload", width: 80 },
+  download_bytes: { label: "traffic.column.download", width: 80 },
   path: { label: "traffic.column.path", width: "auto" },
   content_type: { label: "traffic.column.type", width: 80 },
   response_size: { label: "traffic.column.size", width: 65, align: "right" },
@@ -88,14 +91,11 @@ export function moveColumn(
   return rest;
 }
 
-// The full table used to be 1610px wide. Preserve the flexible column's
-// original share when dragging another column, so its edge does not jump.
-const fullLayoutPathWidth =
-  1610 -
-  Object.values(columnDefinitions).reduce(
-    (total, { width }) => total + (width === "auto" ? 0 : width),
-    0,
-  );
+// Keep the original DevTools layout and the path track's original share.
+export const embeddedColumns = defaultColumns.filter(
+  ({ key }) => !["device_name", "upload_bytes", "download_bytes"].includes(key),
+);
+const fullLayoutPathWidth = 291;
 
 export function columnLayout(
   visible: TrafficColumn[],
@@ -109,7 +109,9 @@ export function columnLayout(
         : (width ?? columnDefinitions[key].width);
     if (size === "auto") {
       minWidth +=
-        visible.length === defaultColumns.length ? fullLayoutPathWidth : 250;
+        visible.length === defaultColumns.length || visible === embeddedColumns
+          ? fullLayoutPathWidth
+          : 250;
       return "minmax(250px, 1fr)";
     }
     minWidth += size;

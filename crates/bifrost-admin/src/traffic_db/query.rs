@@ -49,6 +49,14 @@ pub struct QueryParams {
     #[serde(default)]
     pub account_name_match: TextMatchMode,
     pub account_name_empty: Option<bool>,
+    pub device_name: Option<String>,
+    #[serde(default)]
+    pub device_name_match: TextMatchMode,
+    pub device_name_empty: Option<bool>,
+    pub upload_bytes_min: Option<usize>,
+    pub upload_bytes_max: Option<usize>,
+    pub download_bytes_min: Option<usize>,
+    pub download_bytes_max: Option<usize>,
     pub client_ip: Option<String>,
     #[serde(default)]
     pub client_ip_match: TextMatchMode,
@@ -82,6 +90,12 @@ impl QueryParams {
             || self.client_app_empty.is_some()
             || self.account_name.is_some()
             || self.account_name_empty.is_some()
+            || self.device_name.is_some()
+            || self.device_name_empty.is_some()
+            || self.upload_bytes_min.is_some()
+            || self.upload_bytes_max.is_some()
+            || self.download_bytes_min.is_some()
+            || self.download_bytes_max.is_some()
             || self.client_ip.is_some()
             || self.client_ip_empty.is_some()
             || self.listener_port.is_some()
@@ -92,6 +106,10 @@ impl QueryParams {
     }
 
     pub fn build_where_clause(&self) -> (String, Vec<QueryValue>) {
+        self.where_at(None)
+    }
+
+    fn where_at(&self, cursor_time: Option<u64>) -> (String, Vec<QueryValue>) {
         let mut conditions = Vec::new();
         let mut params: Vec<QueryValue> = Vec::new();
 
@@ -100,7 +118,10 @@ impl QueryParams {
                 Direction::Forward => ">",
                 Direction::Backward => "<",
             };
-            if self.order_by_time {
+            if let Some(ts) = cursor_time {
+                conditions.push(format!("(timestamp, sequence) {operator} (?, ?)"));
+                params.push(QueryValue::Int(ts as i64));
+            } else if self.order_by_time {
                 conditions.push(format!(
                     "(timestamp, sequence) {operator} (SELECT timestamp, sequence FROM traffic_records WHERE sequence = ?)"
                 ));
@@ -108,6 +129,25 @@ impl QueryParams {
                 conditions.push(format!("sequence {operator} ?"));
             }
             params.push(QueryValue::Int(cursor as i64));
+        }
+
+        // Device snapshots are held only in the metadata window. Never infer a
+        // historical device from the current binding of an account or IP.
+        if self.device_name_empty == Some(false)
+            || (self.device_name_empty.is_none() && self.device_name.is_some())
+        {
+            conditions.push("0".to_string());
+        }
+        for (predicate, value) in [
+            ("upload_bytes >= ?", self.upload_bytes_min),
+            ("upload_bytes <= ?", self.upload_bytes_max),
+            ("download_bytes >= ?", self.download_bytes_min),
+            ("download_bytes <= ?", self.download_bytes_max),
+        ] {
+            if let Some(bytes) = value {
+                conditions.push(predicate.to_owned());
+                params.push(QueryValue::Int(i64::try_from(bytes).unwrap_or(i64::MAX)));
+            }
         }
 
         if let Some(ref method) = self.method {
@@ -266,7 +306,11 @@ impl QueryParams {
     }
 
     pub fn build_select_sql(&self) -> (String, Vec<QueryValue>) {
-        let (where_clause, params) = self.build_where_clause();
+        self.select_at(None)
+    }
+
+    pub(super) fn select_at(&self, cursor_time: Option<u64>) -> (String, Vec<QueryValue>) {
+        let (where_clause, params) = self.where_at(cursor_time);
 
         let order = match (self.order_by_time, self.direction) {
             (true, Direction::Forward) => "ORDER BY timestamp ASC, sequence ASC",
@@ -292,7 +336,11 @@ impl QueryParams {
     }
 
     pub fn build_count_sql(&self) -> (String, Vec<QueryValue>) {
-        let (where_clause, params) = self.build_where_clause();
+        self.count_at(None)
+    }
+
+    pub(super) fn count_at(&self, cursor_time: Option<u64>) -> (String, Vec<QueryValue>) {
+        let (where_clause, params) = self.where_at(cursor_time);
         let sql = format!("SELECT COUNT(*) FROM traffic_records{}", where_clause);
         (sql, params)
     }

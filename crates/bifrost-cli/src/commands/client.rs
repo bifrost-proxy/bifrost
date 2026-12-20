@@ -498,6 +498,7 @@ fn validate_client_command(command: &Commands) -> Result<()> {
         | Commands::Rule { .. }
         | Commands::Group { .. }
         | Commands::Port { .. }
+        | Commands::Policy { .. }
         | Commands::Whitelist { .. }
         | Commands::Account { .. }
         | Commands::Value { .. }

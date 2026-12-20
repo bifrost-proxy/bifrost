@@ -1,3 +1,4 @@
+mod rule_publication;
 mod runtime;
 mod system_proxy;
 #[cfg(test)]
@@ -172,11 +173,13 @@ impl RuntimeConfig {
 }
 
 pub struct AdminState {
+    pub usage: Arc<crate::usage::Usage>,
     pub traffic_db_store: Option<SharedTrafficDbStore>,
     pub async_traffic_writer: Option<SharedAsyncTrafficWriter>,
     pub metrics_collector: SharedMetricsCollector,
     process_resolver_diagnostics: ParkingRwLock<Option<Arc<ProcessResolverDiagnostics>>>,
     pub rules_storage: RulesStorage,
+    rule_waiters: rule_publication::Waiters,
     pub values_storage: Option<SharedValuesStorage>,
     pub auth_db: Option<SharedAuthDb>,
     pub access_control: Option<SharedAccessControl>,
@@ -186,6 +189,10 @@ pub struct AdminState {
     pub start_time: u64,
     port: AtomicU16,
     pub ca_cert_path: Option<PathBuf>,
+    pub policies: std::sync::Arc<crate::policy::Center>,
+    pub vpn_listeners: crate::vpn::Listeners,
+    pub vpn: std::sync::OnceLock<crate::vpn::Control>,
+    pub proxy_certificates: ParkingRwLock<Vec<crate::ProxyCertificate>>,
     pub system_proxy_manager: Option<SharedSystemProxyManager>,
     pub connection_monitor: SharedConnectionMonitor,
     pub sse_hub: Arc<SseHub>,
@@ -245,10 +252,12 @@ impl AdminState {
     fn new_with_rules_storage(port: u16, rules_storage: RulesStorage) -> Self {
         Self {
             traffic_db_store: None,
+            usage: Arc::default(),
             async_traffic_writer: None,
             metrics_collector: Arc::new(MetricsCollector::default()),
             process_resolver_diagnostics: ParkingRwLock::new(None),
             rules_storage,
+            rule_waiters: Default::default(),
             values_storage: None,
             auth_db: None,
             access_control: None,
@@ -258,6 +267,10 @@ impl AdminState {
             start_time: chrono::Utc::now().timestamp() as u64,
             port: AtomicU16::new(port),
             ca_cert_path: None,
+            policies: Default::default(),
+            vpn_listeners: Default::default(),
+            vpn: Default::default(),
+            proxy_certificates: ParkingRwLock::default(),
             system_proxy_manager: None,
             connection_monitor: Arc::new(ConnectionMonitor::new()),
             sse_hub: SseHub::new(),
@@ -377,6 +390,14 @@ impl AdminState {
         }
     }
 
+    pub fn metadata_only(&self, id: &str) -> bool {
+        self.get_super_performance_mode()
+            || self
+                .traffic_db_store
+                .as_ref()
+                .is_some_and(|s| s.has_metadata(id))
+    }
+
     pub fn set_super_performance_mode(&self, enabled: bool) {
         let old = self.super_performance_mode.swap(enabled, Ordering::SeqCst);
         if old != enabled {
@@ -390,11 +411,11 @@ impl AdminState {
 
     #[inline]
     pub fn record_traffic(&self, record: crate::traffic::TrafficRecord) {
+        self.usage.observe(&record, None);
         if self.get_super_performance_mode() {
-            tracing::trace!(
-                record_id = %record.id,
-                "super performance mode enabled; dropping traffic record"
-            );
+            if let Some(store) = &self.traffic_db_store {
+                store.record_metadata(record);
+            }
             return;
         }
         if let Some(ref writer) = self.async_traffic_writer {
@@ -411,11 +432,19 @@ impl AdminState {
     where
         F: Fn(&mut crate::traffic::TrafficRecord) + Send + Sync + Clone + 'static,
     {
-        if self.get_super_performance_mode() {
-            tracing::trace!(
-                record_id = %id,
-                "super performance mode enabled; dropping traffic update"
-            );
+        let usage = self.usage.clone();
+        let updater = move |record: &mut crate::TrafficRecord| {
+            let before = (record.upload_bytes, record.download_bytes);
+            updater(record);
+            usage.observe(record, Some(before));
+        };
+        // A request captured in memory stays there even after the switch is turned off.
+        if self
+            .traffic_db_store
+            .as_ref()
+            .is_some_and(|store| store.update_metadata(id, &updater))
+            || self.get_super_performance_mode()
+        {
             return;
         }
         if let Some(ref writer) = self.async_traffic_writer {
@@ -486,7 +515,9 @@ impl AdminState {
     }
 
     pub fn reconcile_socket_summary(&self, summary: &mut TrafficSummaryCompact) {
-        if !summary.is_sse() && !summary.is_websocket() && !summary.is_tunnel() {
+        if summary.vpn.is_some()
+            || (!summary.is_sse() && !summary.is_websocket() && !summary.is_tunnel())
+        {
             return;
         }
 
@@ -564,7 +595,7 @@ impl AdminState {
     }
 
     pub fn reconcile_traffic_record(&self, record: &mut TrafficRecord) {
-        if !record.is_sse && !record.is_websocket && !record.is_tunnel {
+        if record.vpn.is_some() || (!record.is_sse && !record.is_websocket && !record.is_tunnel) {
             return;
         }
 

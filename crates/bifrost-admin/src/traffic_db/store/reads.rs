@@ -38,7 +38,10 @@ impl TrafficDbStore {
         let limit = params.limit.unwrap_or(100);
         let mut fetch_params = params.clone();
         fetch_params.limit = Some(limit.saturating_add(1));
-        let (sql, values) = fetch_params.build_select_sql();
+        let exact = matches!(total_mode, QueryTotalMode::Exact) && params.has_filters();
+        let (mut transient, matched, cursor_time) =
+            self.memory_page(params, &conn, limit.saturating_add(1), exact);
+        let (sql, values) = fetch_params.select_at(cursor_time);
         let param_refs: Vec<&dyn rusqlite::ToSql> =
             values.iter().map(|v| v as &dyn rusqlite::ToSql).collect();
 
@@ -94,6 +97,7 @@ impl TrafficDbStore {
                     capp: row.get(17)?,
                     cpid: row.get::<_, Option<i32>>(18)?.map(|v| v as u32),
                     acct: row.get(30)?,
+                    vpn: None,
                     flags: row.get::<_, i32>(19)? as u32,
                     fc: row.get::<_, i64>(20)? as usize,
                     ss: socket_status,
@@ -114,6 +118,13 @@ impl TrafficDbStore {
             .map(|r| r.filter_map(|r| r.ok()).collect())
             .unwrap_or_default();
 
+        if !transient.is_empty() {
+            records.append(&mut transient);
+            records.sort_unstable_by_key(|r| (if params.order_by_time { r.ts } else { 0 }, r.seq));
+            if params.direction == Direction::Backward {
+                records.reverse();
+            }
+        }
         let has_more = records.len() > limit;
         records.truncate(limit);
 
@@ -134,12 +145,12 @@ impl TrafficDbStore {
 
         let total = match total_mode {
             QueryTotalMode::None => 0,
-            QueryTotalMode::Estimated => self.record_count.load(Ordering::Relaxed),
+            QueryTotalMode::Estimated => self.count(),
             QueryTotalMode::Exact => {
                 if params.has_filters() {
-                    self.count_with_conn(&conn, params)
+                    self.count_with_conn(&conn, params, cursor_time) + matched
                 } else {
-                    self.record_count.load(Ordering::Relaxed)
+                    self.count()
                 }
             }
         };
@@ -343,11 +354,43 @@ impl TrafficDbStore {
             out.insert(row.id.clone(), row);
         }
 
+        let memory = self.memory.read();
+        for id in ids {
+            if let Some(r) = memory.rows.peek(*id) {
+                out.insert(
+                    r.id.clone(),
+                    TrafficSearchFields {
+                        id: r.id.clone(),
+                        url: need_url.then(|| r.url.clone()),
+                        request_headers: need_request_headers
+                            .then(|| r.request_headers.clone())
+                            .flatten(),
+                        response_headers: need_response_headers
+                            .then(|| {
+                                r.original_response_headers
+                                    .clone()
+                                    .or_else(|| r.response_headers.clone())
+                            })
+                            .flatten(),
+                        request_body_ref: None,
+                        response_body_ref: None,
+                        derived_response_body_ref: None,
+                        request_body_content_encoding: None,
+                        response_body_content_encoding: None,
+                    },
+                );
+            }
+        }
         out
     }
 
-    pub(super) fn count_with_conn(&self, conn: &Connection, params: &QueryParams) -> usize {
-        let (sql, values) = params.build_count_sql();
+    pub(super) fn count_with_conn(
+        &self,
+        conn: &Connection,
+        params: &QueryParams,
+        cursor_time: Option<u64>,
+    ) -> usize {
+        let (sql, values) = params.count_at(cursor_time);
         let param_refs: Vec<&dyn rusqlite::ToSql> =
             values.iter().map(|v| v as &dyn rusqlite::ToSql).collect();
 
@@ -357,7 +400,9 @@ impl TrafficDbStore {
     }
 
     pub fn get_by_id(&self, id: &str) -> Option<TrafficRecord> {
-        // 详情强制走 DB（避免把完整 record 常驻内存）
+        if let Some(r) = self.memory.read().rows.peek(id) {
+            return Some(r.clone());
+        }
         self.get_by_id_from_db(id)
     }
 
@@ -367,6 +412,11 @@ impl TrafficDbStore {
             return None;
         }
 
+        if let Some((id, _)) = self.memory.read().rows.iter().rev().find(|(_, r)| {
+            !r.is_replay && r.devtools_client_req_id.as_deref() == Some(client_req_id)
+        }) {
+            return Some(id.clone());
+        }
         let conn = self.read_pool.acquire();
         conn.query_row(
             "SELECT id FROM traffic_records \
@@ -382,8 +432,7 @@ impl TrafficDbStore {
 
     pub(super) fn get_by_id_from_db(&self, id: &str) -> Option<TrafficRecord> {
         let conn = self.read_pool.acquire();
-        let mut record = conn
-            .query_row(
+        conn.query_row(
                 "SELECT sequence, id, timestamp, host, method, status, protocol, url, path, \
                  content_type, request_content_type, request_size, response_size, upload_bytes, download_bytes, duration_ms, \
                  listener_port, client_ip, client_app, client_pid, client_path, account_name, flags, frame_count, \
@@ -392,14 +441,18 @@ impl TrafficDbStore {
                  devtools_client_req_id \
                  FROM traffic_records WHERE id = ?",
                 [id],
-                Self::row_to_record_core,
+                |row| {
+                    // Keep the outer SQLite cursor open so both reads share its
+                    // snapshot. A stream can finish between reading the byte
+                    // counters and fetching the error from the details table.
+                    let mut record = Self::row_to_record_core(row)?;
+                    Self::load_record_details(&conn, id, &mut record);
+                    Ok(record)
+                },
             )
             .optional()
             .ok()
-            .flatten()?;
-
-        Self::load_record_details(&conn, id, &mut record);
-        Some(record)
+            .flatten()
     }
 
     pub fn get_by_ids(&self, ids: &[&str]) -> Vec<TrafficSummaryCompact> {
@@ -430,61 +483,74 @@ impl TrafficDbStore {
         let params: Vec<&dyn rusqlite::ToSql> =
             ids.iter().map(|id| id as &dyn rusqlite::ToSql).collect();
 
-        stmt.query_map(params.as_slice(), |row| {
-            let socket_status = build_socket_status_summary(
-                row.get::<_, bool>(21)?,
-                row.get::<_, i64>(22)? as u64,
-                row.get::<_, i64>(23)? as u64,
-                row.get::<_, i64>(24)? as u64,
-                row.get::<_, i64>(25)? as u64,
-                row.get::<_, i64>(26)? as usize,
-            );
-            let rc = row.get::<_, i64>(27)? as usize;
-            let rp = row
-                .get::<_, Option<String>>(28)?
-                .and_then(|s| serde_json::from_str::<Vec<String>>(&s).ok())
-                .unwrap_or_default();
+        let mut result: Vec<_> = stmt
+            .query_map(params.as_slice(), |row| {
+                let socket_status = build_socket_status_summary(
+                    row.get::<_, bool>(21)?,
+                    row.get::<_, i64>(22)? as u64,
+                    row.get::<_, i64>(23)? as u64,
+                    row.get::<_, i64>(24)? as u64,
+                    row.get::<_, i64>(25)? as u64,
+                    row.get::<_, i64>(26)? as usize,
+                );
+                let rc = row.get::<_, i64>(27)? as usize;
+                let rp = row
+                    .get::<_, Option<String>>(28)?
+                    .and_then(|s| serde_json::from_str::<Vec<String>>(&s).ok())
+                    .unwrap_or_default();
 
-            Ok(TrafficSummaryCompact {
-                seq: row.get::<_, i64>(0)? as u64,
-                id: row.get(1)?,
-                ts: row.get::<_, i64>(2)? as u64,
-                h: row.get(3)?,
-                m: row.get(4)?,
-                s: row.get::<_, i32>(5)? as u16,
-                proto: row.get(6)?,
-                p: row.get(8)?,
-                ct: row.get(9)?,
-                req_ct: row.get(29)?,
-                req_sz: row.get::<_, i64>(10)? as usize,
-                res_sz: row.get::<_, i64>(11)? as usize,
-                up: row.get::<_, i64>(12)? as usize,
-                down: row.get::<_, i64>(13)? as usize,
-                dur: row.get::<_, i64>(14)? as u64,
-                lp: row.get::<_, i64>(15)? as u16,
-                cip: row.get(16)?,
-                capp: row.get(17)?,
-                cpid: row.get::<_, Option<i32>>(18)?.map(|v| v as u32),
-                acct: row.get(30)?,
-                flags: row.get::<_, i32>(19)? as u32,
-                fc: row.get::<_, i64>(20)? as usize,
-                ss: socket_status,
-                st: format_timestamp_ms(row.get::<_, i64>(2)? as u64),
-                et: {
-                    let ts = row.get::<_, i64>(2)? as u64;
-                    let dur = row.get::<_, i64>(14)? as u64;
-                    if dur > 0 {
-                        Some(format_timestamp_ms(ts + dur))
-                    } else {
-                        None
-                    }
-                },
-                rc,
-                rp,
+                Ok(TrafficSummaryCompact {
+                    seq: row.get::<_, i64>(0)? as u64,
+                    id: row.get(1)?,
+                    ts: row.get::<_, i64>(2)? as u64,
+                    h: row.get(3)?,
+                    m: row.get(4)?,
+                    s: row.get::<_, i32>(5)? as u16,
+                    proto: row.get(6)?,
+                    p: row.get(8)?,
+                    ct: row.get(9)?,
+                    req_ct: row.get(29)?,
+                    req_sz: row.get::<_, i64>(10)? as usize,
+                    res_sz: row.get::<_, i64>(11)? as usize,
+                    up: row.get::<_, i64>(12)? as usize,
+                    down: row.get::<_, i64>(13)? as usize,
+                    dur: row.get::<_, i64>(14)? as u64,
+                    lp: row.get::<_, i64>(15)? as u16,
+                    cip: row.get(16)?,
+                    capp: row.get(17)?,
+                    cpid: row.get::<_, Option<i32>>(18)?.map(|v| v as u32),
+                    acct: row.get(30)?,
+                    vpn: None,
+                    flags: row.get::<_, i32>(19)? as u32,
+                    fc: row.get::<_, i64>(20)? as usize,
+                    ss: socket_status,
+                    st: format_timestamp_ms(row.get::<_, i64>(2)? as u64),
+                    et: {
+                        let ts = row.get::<_, i64>(2)? as u64;
+                        let dur = row.get::<_, i64>(14)? as u64;
+                        if dur > 0 {
+                            Some(format_timestamp_ms(ts + dur))
+                        } else {
+                            None
+                        }
+                    },
+                    rc,
+                    rp,
+                })
             })
-        })
-        .map(|r| r.filter_map(|r| r.ok()).collect())
-        .unwrap_or_default()
+            .map(|r| r.filter_map(|r| r.ok()).collect())
+            .unwrap_or_default();
+        let memory = self.memory.read();
+        if !memory.rows.is_empty() {
+            result.extend(
+                ids.iter()
+                    .filter_map(|id| memory.rows.peek(*id))
+                    .map(TrafficSummaryCompact::from_record),
+            );
+            result.sort_unstable_by_key(|r| std::cmp::Reverse(r.seq));
+            result.dedup_by_key(|r| r.seq);
+        }
+        result
     }
 
     pub(super) fn row_to_record_core(row: &rusqlite::Row) -> rusqlite::Result<TrafficRecord> {
@@ -513,6 +579,7 @@ impl TrafficDbStore {
             client_pid: row.get::<_, Option<i32>>("client_pid")?.map(|v| v as u32),
             client_path: row.get("client_path")?,
             account_name: row.get("account_name")?,
+            vpn: None,
             is_tunnel: flags & 1 != 0,
             is_websocket: flags & 2 != 0,
             is_sse: flags & 4 != 0,

@@ -1,3 +1,4 @@
+use crate::utils::process_info::demand::{Capture, RecordAttribution};
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::{Arc, LazyLock, Mutex};
@@ -41,8 +42,9 @@ mod io;
 
 pub use self::bidirectional::{tunnel_bidirectional_with_cancel, TunnelStats};
 pub use self::cert::SingleCertResolver;
-use self::host_rule::parse_host_rule;
-use self::io::{BufferedIo, CombinedAsyncRw};
+pub(crate) use self::host_rule::parse_host_rule;
+pub(crate) use self::io::BufferedIo;
+use self::io::CombinedAsyncRw;
 
 use super::body_metadata::{
     buffered_res_body_mode, content_encoding_is_identity, is_no_body_response,
@@ -98,9 +100,7 @@ use crate::utils::http_size::{
     calculate_request_size, calculate_response_headers_size, calculate_response_size,
 };
 use crate::utils::logging::{format_rules_summary, RequestContext};
-use crate::utils::process_info::{
-    spawn_async_process_resolver_with_finish, ClientProcess, ConnectionProcessState,
-};
+use crate::utils::process_info::{ClientProcess, ConnectionProcessState};
 use crate::utils::tee::{
     create_metrics_body, create_request_tee_body, create_sse_tee_body, create_tee_body_with_store,
     store_request_body, store_response_body, BodyCaptureHandle, SseTeeOptions,
@@ -244,19 +244,14 @@ fn apply_tunnel_client_process_backfill(
     req_id: String,
     process: ClientProcess,
 ) {
-    let process = connection_process_state.store(Arc::new(process));
+    let process =
+        crate::server::backfill_client_process(state, connection_process_state, &req_id, process);
     info!(
         req_id,
         client_app = %process.name,
         client_pid = process.pid,
         client_path = ?process.path,
         "Applying tunnel client process backfill to traffic record"
-    );
-    state.update_client_process(
-        &req_id,
-        process.name.clone(),
-        process.pid,
-        process.path.clone(),
     );
     state
         .connection_registry
@@ -285,7 +280,7 @@ fn maybe_backfill_tunnel_client_process(
             req_id,
             peer_addr = %peer_addr,
             local_addr = %local_addr,
-            "Skipping tunnel client process backfill after synchronous resolution miss"
+            "Skipping tunnel client process backfill by attribution policy"
         );
         return;
     }
@@ -300,35 +295,16 @@ fn maybe_backfill_tunnel_client_process(
         return;
     }
 
-    debug!(
-        req_id,
-        peer_addr = %peer_addr,
-        local_addr = %local_addr,
-        "Scheduling tunnel client process backfill"
-    );
-
-    if !connection_process_state.try_start_background_resolution() {
-        debug!(
-            req_id,
-            peer_addr = %peer_addr,
-            local_addr = %local_addr,
-            "Skipping tunnel client process backfill because this connection already has a resolver in flight"
+    if let Some(owner) = connection_process_state.cached() {
+        apply_tunnel_client_process_backfill(
+            state,
+            connection_process_state,
+            req_id.to_string(),
+            (*owner).clone(),
         );
-        return;
+    } else {
+        connection_process_state.track(req_id.to_string(), state);
     }
-
-    let state = Arc::clone(state);
-    let state_for_success = Arc::clone(connection_process_state);
-    let state_for_finish = Arc::clone(connection_process_state);
-    spawn_async_process_resolver_with_finish(
-        peer_addr,
-        local_addr,
-        req_id.to_string(),
-        move |id, process| {
-            apply_tunnel_client_process_backfill(&state, &state_for_success, id, process);
-        },
-        move || state_for_finish.finish_background_resolution(),
-    );
 }
 
 fn finalize_tunnel_tracking(state: &Arc<AdminState>, req_id: &str) {
@@ -688,11 +664,36 @@ fn merge_connect_resolved_rules(
     mut base: ResolvedRules,
     tunnel_specific: ResolvedRules,
 ) -> ResolvedRules {
+    base.subscription_unavailable |= tunnel_specific.subscription_unavailable;
     if tunnel_specific.host.is_some() && !base.ignored.host {
         base.host = tunnel_specific.host;
         base.host_protocol = tunnel_specific.host_protocol;
     }
 
+    // A tunnel:// action is more specific than the fallback HTTPS view.
+    // Do not let its generic wildcard replace an explicit HTTPS-only route.
+    let explicit = |op| {
+        tunnel_specific
+            .rules
+            .iter()
+            .any(|r| r.protocol == op && r.pattern.starts_with("tunnel://"))
+    };
+    // An unavailable selection has no proxy URL. Keep its failure attached to
+    // that candidate so only the winning route can reject this CONNECT.
+    if (tunnel_specific.proxy.is_some() || tunnel_specific.route_unavailable)
+        && ((base.proxy.is_none() && !base.route_unavailable)
+            || explicit(Protocol::Proxy)
+            || explicit(Protocol::Select))
+    {
+        base.proxy = tunnel_specific.proxy;
+        base.upstream_feedback = tunnel_specific.upstream_feedback;
+        base.route_unavailable = tunnel_specific.route_unavailable;
+    }
+    if !tunnel_specific.dns_servers.is_empty()
+        && (base.dns_servers.is_empty() || explicit(Protocol::Dns))
+    {
+        base.dns_servers = tunnel_specific.dns_servers;
+    }
     if tunnel_specific.tls_intercept.is_some() {
         base.tls_intercept = tunnel_specific.tls_intercept;
     }
@@ -744,7 +745,7 @@ async fn try_send_http3_upstream(
         })
 }
 
-fn build_tls_intercept_server_builder(
+pub(crate) fn build_tls_intercept_server_builder(
     http2_max_header_list_size: usize,
 ) -> AutoServerBuilder<TokioExecutor> {
     let http2_max_header_list_size = u32::try_from(http2_max_header_list_size).unwrap_or(u32::MAX);
@@ -837,17 +838,11 @@ pub(crate) async fn handle_connect_with_process_state(
     let authority = tls_authority(&host, port, true);
     let url = format!("https://{authority}");
     let tunnel_url = format!("tunnel://{authority}");
-    let mut resolved_rules = rules.resolve(&url, "CONNECT");
-    let tunnel_rules = rules.resolve(&tunnel_url, "CONNECT");
-    if tunnel_rules.host.is_some()
-        || tunnel_rules.tls_intercept.is_some()
-        || tunnel_rules.tls_options.is_some()
-        || tunnel_rules.upstream_unsafe_ssl
-        || tunnel_rules.sni_callback.is_some()
-        || !tunnel_rules.rules.is_empty()
-    {
-        resolved_rules = merge_connect_resolved_rules(resolved_rules, tunnel_rules);
-    }
+    let resolved_rules = merge_connect_resolved_rules(
+        rules.resolve(&url, "CONNECT"),
+        rules.resolve(&tunnel_url, "CONNECT"),
+    );
+    resolved_rules.check_route()?;
 
     if let Some(ref tls_options) = resolved_rules.tls_options {
         info!(
@@ -873,9 +868,60 @@ pub(crate) async fn handle_connect_with_process_state(
         .client_ip
         .parse::<std::net::IpAddr>()
         .is_ok_and(|ip| ip.is_loopback());
-    let requires_client_app =
-        is_local_client && requires_client_app_for_tls_decision(tls_intercept_config);
-
+    let force_passthrough = bifrost_admin::is_active_trust_probe_target(&host, port)
+        || req
+            .extensions()
+            .get::<crate::server::SecureProxy>()
+            .is_some()
+        || (should_use_connect_upstream_proxy(&resolved_rules)
+            && resolved_rules
+                .proxy
+                .as_deref()
+                .is_some_and(crate::proxy::http::proxy_transport::passthrough));
+    let state = &admin_state;
+    let resolved = &resolved_rules;
+    let scoped_rules = Some(rules.as_ref());
+    let bp = bp_tls(state, resolved, scoped_rules, &host, port);
+    let auto_intercept = !force_passthrough
+        && tls_config.ca_cert.is_some()
+        && resolved_rules.tls_intercept.is_none()
+        && (requires_tls_interception_for_connect_rules(&resolved_rules)
+            || rules.has_response_rules_for_host(&host)
+            || rules.has_tls_auto_intercept_route_rules_for_host(&host));
+    let admin_target = is_local_client && host.eq_ignore_ascii_case(ADMIN_VIRTUAL_HOST);
+    // An app include can also be the explicit override required on
+    // non-standard ports, even when another rule would select interception.
+    let port_override = !is_standard_tls_intercept_port(port)
+        && !tls_intercept_config.app_intercept_include.is_empty()
+        && !is_domain_included(&host, &tls_intercept_config.intercept_include)
+        && (auto_intercept
+            || admin_target
+            || requires_tls_interception_for_host_rewrite(&resolved_rules));
+    let requires_client_app = is_local_client
+        && !force_passthrough
+        && !bp
+        && tls_config.ca_cert.is_some()
+        && resolved_rules.tls_intercept.is_none()
+        && (port_override
+            || (!auto_intercept
+                && !admin_target
+                && tls_uses_client_app(&host, tls_intercept_config, &tls_config, &resolved_rules)));
+    let resolved_ctx;
+    let mut ctx = ctx;
+    if let Some(capture) = Capture::current() {
+        if requires_client_app && ctx.client_app.is_none() {
+            if let Some(p) = capture.required(false).await {
+                resolved_ctx = ctx.clone().with_client_process(
+                    Some(p.name.clone()),
+                    Some(p.pid),
+                    p.path.clone(),
+                );
+                ctx = &resolved_ctx;
+            }
+        } else if requires_client_app_for_tls_decision(tls_intercept_config) {
+            capture.start();
+        }
+    }
     if requires_client_app && !matches!(ctx.client_app.as_deref(), Some(app) if !app.is_empty()) {
         if let Some(ref state) = admin_state {
             state
@@ -905,11 +951,10 @@ pub(crate) async fn handle_connect_with_process_state(
         &tls_config,
         &resolved_rules,
     );
-    let force_trust_probe_passthrough = bifrost_admin::is_active_trust_probe_target(&host, port);
-    if force_trust_probe_passthrough {
+    if force_passthrough {
         intercept = false;
         debug!(
-            "[{}] TLS interception skipped for active trust probe target {}:{}",
+            "[{}] TLS passthrough required for {}:{}",
             ctx.id_str(),
             host,
             port
@@ -930,10 +975,6 @@ pub(crate) async fn handle_connect_with_process_state(
         }
     }
 
-    let state = &admin_state;
-    let resolved = &resolved_rules;
-    let scoped_rules = Some(rules.as_ref());
-    let bp = bp_tls(state, resolved, scoped_rules, &host, port);
     debug!(
         req_id = ctx.id_str(),
         host,
@@ -944,11 +985,11 @@ pub(crate) async fn handle_connect_with_process_state(
             .is_some_and(|state| state.breakpoint_manager.is_enabled()),
         ca_available = tls_config.ca_cert.is_some(),
         explicit_tls_passthrough = matches!(resolved_rules.tls_intercept, Some(false)),
-        force_trust_probe_passthrough,
+        force_passthrough,
         "CONNECT scoped TLS interception decision"
     );
     if !intercept
-        && !force_trust_probe_passthrough
+        && !force_passthrough
         && is_local_client
         && host.eq_ignore_ascii_case(ADMIN_VIRTUAL_HOST)
         && tls_config.ca_cert.is_some()
@@ -962,7 +1003,7 @@ pub(crate) async fn handle_connect_with_process_state(
     }
 
     if !intercept
-        && !force_trust_probe_passthrough
+        && !force_passthrough
         && tls_config.ca_cert.is_some()
         && !matches!(resolved_rules.tls_intercept, Some(false))
         && bp
@@ -970,16 +1011,7 @@ pub(crate) async fn handle_connect_with_process_state(
         intercept = true;
     }
 
-    if !intercept
-        && !force_trust_probe_passthrough
-        && tls_config.ca_cert.is_some()
-        && !matches!(resolved_rules.tls_intercept, Some(false))
-        && (requires_tls_interception_for_connect_rules(&resolved_rules)
-            || rules.has_response_rules_for_host(&host)
-            || rules.has_tls_auto_intercept_route_rules_for_host(&host))
-    {
-        intercept = true;
-    }
+    intercept |= auto_intercept;
 
     if intercept
         && !bp
@@ -1097,11 +1129,7 @@ pub(crate) async fn handle_connect_with_process_state(
             None => (host_rule.trim_end_matches('/').to_string(), None),
         };
 
-        let p = parsed_port.unwrap_or(match resolved_rules.host_protocol {
-            Some(Protocol::Http) | Some(Protocol::Ws) => 80,
-            Some(Protocol::Https) | Some(Protocol::Wss) | Some(Protocol::Tunnel) => 443,
-            _ => port,
-        });
+        let p = parsed_port.unwrap_or_else(|| resolved_rules.rewrite_port(port));
         debug!(
             "[{}] CONNECT tunnel target redirected: {}:{} -> {}:{} (protocol={:?})",
             ctx.id_str(),
@@ -1122,56 +1150,33 @@ pub(crate) async fn handle_connect_with_process_state(
         None
     };
 
-    let connect_host = if upstream_proxy_rule.is_some() {
-        target_host.clone()
-    } else if !resolved_rules.dns_servers.is_empty() {
-        if let Some(ref resolver) = dns_resolver {
-            if verbose_logging {
-                info!(
-                    "[{}] [DNS] resolving {} with custom servers: {:?}",
-                    ctx.id_str(),
-                    target_host,
-                    resolved_rules.dns_servers
-                );
-            }
-            match resolver
-                .resolve(&target_host, &resolved_rules.dns_servers)
-                .await
-            {
-                Ok(Some(ip)) => {
-                    if verbose_logging {
-                        info!(
-                            "[{}] [DNS] resolved {} -> {}",
-                            ctx.id_str(),
-                            target_host,
-                            ip
-                        );
-                    }
-                    ip.to_string()
-                }
-                Ok(None) | Err(_) => target_host.clone(),
-            }
-        } else {
-            target_host.clone()
-        }
-    } else {
-        target_host.clone()
-    };
-
     let target_stream = if let Some(ref proxy_rule) = upstream_proxy_rule {
-        connect_via_upstream_http_proxy_tunnel(proxy_rule, &target_host, target_port).await?
+        connect_via_upstream_http_proxy_tunnel(
+            proxy_rule,
+            &target_host,
+            target_port,
+            resolved_rules.upstream_feedback.as_deref(),
+        )
+        .await?
     } else {
-        connect_tcp(format!("{}:{}", connect_host, target_port))
+        tokio_util::either::Either::Left(
+            crate::dns::connect_direct(
+                &target_host,
+                target_port,
+                dns_resolver.as_deref(),
+                &resolved_rules.dns_servers,
+            )
             .await
             .map_err(|e| {
                 BifrostError::Network(format!(
                     "Failed to connect to {}:{}: {}",
-                    connect_host, target_port, e
+                    target_host, target_port, e
                 ))
-            })?
+            })?,
+        )
     };
 
-    if let Err(e) = target_stream.set_nodelay(true) {
+    if let Err(e) = super::proxy_transport::socket(&target_stream).set_nodelay(true) {
         warn!(
             "[{}] Failed to set TCP_NODELAY on tunnel connection: {}",
             ctx.id_str(),
@@ -1187,7 +1192,7 @@ pub(crate) async fn handle_connect_with_process_state(
             target_port,
             upstream_proxy_rule
                 .as_ref()
-                .map(|proxy| format!(" via upstream proxy {proxy}"))
+                .map(|_| " via upstream proxy")
                 .unwrap_or_default()
         );
     }
@@ -1255,14 +1260,14 @@ pub(crate) async fn handle_connect_with_process_state(
             client_app.is_some() && client_pid.is_some(),
             peer_addr,
             local_addr,
-            requires_client_app,
+            requires_client_app || rules.network_features().policy_only(),
         );
 
         state.connection_monitor.register_tunnel_connection(&req_id);
     }
 
     let host_for_unregister = host.clone();
-    tokio::spawn(async move {
+    tokio::spawn(Capture::scoped(Capture::current(), async move {
         // keep cancel sender alive when admin_state is None
         // （避免编译器因为未使用而提前 drop，导致 cancel_rx 立刻完成）
         let cancel_tx_keepalive = cancel_tx_keepalive;
@@ -1325,7 +1330,7 @@ pub(crate) async fn handle_connect_with_process_state(
         // 确保 keepalive 不会被编译器过早 drop（会导致 cancel_rx 立刻完成）。
         std::hint::black_box(&cancel_tx_keepalive);
         drop(cancel_tx_keepalive);
-    });
+    }));
 
     Ok(Response::builder().status(200).body(empty_body()).unwrap())
 }
@@ -1382,7 +1387,7 @@ async fn handle_tls_interception(
     }
 
     let host_for_log = original_host_owned.clone();
-    tokio::spawn(async move {
+    tokio::spawn(Capture::scoped(Capture::current(), async move {
         let cancel_tx_keepalive = cancel_tx_keepalive;
         let upgraded = match hyper::upgrade::on(req).await {
             Ok(u) => u,
@@ -1448,7 +1453,7 @@ async fn handle_tls_interception(
             }
             _ => {}
         }
-    });
+    }));
 
     Ok(Response::builder().status(200).body(empty_body()).unwrap())
 }
@@ -1553,6 +1558,7 @@ async fn tls_intercept_tunnel_with_cancel(
     let account_name_clone = account_name.clone();
     let push_manager_clone = push_manager.clone();
 
+    let capture = Capture::current();
     let service = service_fn(move |req: Request<Incoming>| {
         let original_host = original_host_for_requests.clone();
         let original_port = original_port_for_requests;
@@ -1565,7 +1571,8 @@ async fn tls_intercept_tunnel_with_cancel(
         let client_path = client_path_clone2.clone();
         let account_name = account_name_clone.clone();
         let push_manager = push_manager_clone.clone();
-        async move {
+        let current = capture.clone();
+        Capture::scoped(current, async move {
             handle_intercepted_request_with_protocol(
                 req,
                 &original_host,
@@ -1587,7 +1594,7 @@ async fn tls_intercept_tunnel_with_cancel(
                 inject_bifrost_badge,
             )
             .await
-        }
+        })
     });
 
     let client_tls = BufferedIo::new(client_tls, initial_payload);
@@ -1761,6 +1768,9 @@ where
                 state
                     .metrics_collector
                     .add_bytes_sent_by_type(TrafficType::Https, initial_payload.len() as u64);
+                state
+                    .usage
+                    .progress(&req_id_send, initial_payload.len() as u64, 0);
                 state.connection_monitor.update_traffic(
                     &req_id_send,
                     bifrost_admin::FrameDirection::Send,
@@ -1778,6 +1788,7 @@ where
                 state
                     .metrics_collector
                     .add_bytes_sent_by_type(TrafficType::Https, n as u64);
+                state.usage.progress(&req_id_send, n as u64, 0);
                 state.connection_monitor.update_traffic(
                     &req_id_send,
                     bifrost_admin::FrameDirection::Send,
@@ -1801,6 +1812,7 @@ where
                 state
                     .metrics_collector
                     .add_bytes_received_by_type(TrafficType::Https, n as u64);
+                state.usage.progress(&req_id_recv, 0, n as u64);
                 state.connection_monitor.update_traffic(
                     &req_id_recv,
                     bifrost_admin::FrameDirection::Receive,
@@ -2041,8 +2053,8 @@ fn breakpoint_upstream_target(uri: &hyper::Uri) -> Option<(bool, String, u16, St
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn handle_intercepted_request_with_protocol(
-    mut req: Request<Incoming>,
+pub(crate) async fn handle_intercepted_request_with_protocol(
+    req: Request<Incoming>,
     original_host: &str,
     original_port: u16,
     req_id: &str,
@@ -2111,6 +2123,50 @@ async fn handle_intercepted_request_with_protocol(
         .await;
     }
 
+    handle_decoded_request(
+        req.map(crate::server::box_proxy_body),
+        original_host,
+        original_port,
+        req_id,
+        admin_state,
+        rules,
+        verbose_logging,
+        max_body_buffer_size,
+        max_body_probe_size,
+        unsafe_ssl,
+        client_ip,
+        client_app,
+        client_pid,
+        client_path,
+        account_name,
+        listener_port,
+        push_manager,
+        inject_bifrost_badge,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn handle_decoded_request(
+    mut req: Request<BoxBody>,
+    original_host: &str,
+    original_port: u16,
+    req_id: &str,
+    admin_state: Option<Arc<AdminState>>,
+    rules: Arc<dyn RulesResolver>,
+    verbose_logging: bool,
+    max_body_buffer_size: usize,
+    max_body_probe_size: usize,
+    unsafe_ssl: bool,
+    client_ip: String,
+    client_app: Option<String>,
+    client_pid: Option<u32>,
+    client_path: Option<String>,
+    account_name: Option<String>,
+    listener_port: u16,
+    push_manager: Option<SharedPushManager>,
+    inject_bifrost_badge: bool,
+) -> std::result::Result<Response<BoxBody>, hyper::Error> {
     let devtools_client_req_id_from_uri = take_devtools_client_req_id_from_uri(req.uri_mut());
     let devtools_client_req_id =
         take_devtools_client_req_id(req.headers_mut()).or(devtools_client_req_id_from_uri);
@@ -2174,12 +2230,22 @@ async fn handle_intercepted_request_with_protocol(
         })
         .unwrap_or_default();
 
-    let resolved_rules = rules.resolve_with_context(
+    let mut resolved_rules = rules.resolve_with_context(
         &original_uri,
         &method_str,
         &incoming_headers,
         &incoming_cookies,
     );
+    // decode:// is for inspection only. Forwarding and rewrite rules still run.
+    if admin_state
+        .as_ref()
+        .is_some_and(|state| state.metadata_only(req_id))
+    {
+        resolved_rules.decode_scripts.clear();
+    }
+    if resolved_rules.check_route().is_err() {
+        return Ok(Response::builder().status(502).body(empty_body()).unwrap());
+    }
     let upstream_unsafe_ssl = unsafe_ssl || resolved_rules.upstream_unsafe_ssl;
 
     let has_rules = !resolved_rules.rules.is_empty()
@@ -2499,7 +2565,11 @@ async fn handle_intercepted_request_with_protocol(
         .get(hyper::header::CONTENT_LENGTH)
         .and_then(|v| v.to_str().ok())
         .and_then(|s| s.parse::<usize>().ok());
-    let has_transfer_encoding = parts.headers.contains_key(hyper::header::TRANSFER_ENCODING);
+    // A QUIC request body can be framed by the stream FIN without either HTTP/1 header.
+    let has_transfer_encoding = parts.headers.contains_key(hyper::header::TRANSFER_ENCODING)
+        || (parts.version == hyper::Version::HTTP_3
+            && req_content_length.is_none()
+            && !hyper::body::Body::is_end_stream(&body));
 
     let needs_req_processing = needs_request_body_processing(&resolved_rules);
     let has_req_body_override = resolved_rules.req_body.is_some();
@@ -2877,7 +2947,7 @@ async fn handle_intercepted_request_with_protocol(
             if !req_script_results.is_empty() {
                 pending.req_script_results = Some(req_script_results.clone());
             }
-            state.record_traffic(pending);
+            state.record_attributed(pending);
         }
     }
 
@@ -3353,7 +3423,7 @@ async fn handle_intercepted_request_with_protocol(
                     capture.apply_to(&mut record);
                 }
 
-                record.response_body_ref = if state.get_super_performance_mode() {
+                record.response_body_ref = if state.metadata_only(req_id) {
                     None
                 } else if let Some(ref body_store) = state.body_store {
                     let store = body_store.read();
@@ -3396,7 +3466,7 @@ async fn handle_intercepted_request_with_protocol(
                 );
                 record.download_bytes = response_body.len();
 
-                state.record_traffic(record);
+                state.record_attributed(record);
             }
             if needs_response_override(&resolved_rules) {
                 if verbose_logging {
@@ -4414,7 +4484,7 @@ async fn handle_intercepted_request_with_protocol(
                     capture.apply_to(&mut record);
                 }
 
-                if is_sse && !state.get_super_performance_mode() {
+                if is_sse && !state.metadata_only(req_id) {
                     if let Some(ref body_store) = state.body_store {
                         match body_store.read().start_stream(&record_id, "sse_raw") {
                             Ok(writer) => {
@@ -4431,7 +4501,7 @@ async fn handle_intercepted_request_with_protocol(
                     }
                 }
 
-                state.record_traffic(record);
+                state.record_attributed(record);
             }
         }
 
@@ -4566,7 +4636,14 @@ async fn handle_intercepted_request_with_protocol(
                 };
                 if let Some(res_bytes) = captured {
                     let mut final_body = res_bytes.clone();
-                    let pause_event_count = parse_and_record_sse_events(&final_body);
+                    let pause_event_count = if admin_state
+                        .as_ref()
+                        .is_some_and(|state| state.metadata_only(req_id))
+                    {
+                        0
+                    } else {
+                        parse_and_record_sse_events(&final_body)
+                    };
 
                     if let Some(ref state) = admin_state {
                         state.sse_hub.set_closed(&record_id);
@@ -4577,7 +4654,7 @@ async fn handle_intercepted_request_with_protocol(
                             .get(hyper::header::CONTENT_TYPE)
                             .and_then(|v| v.to_str().ok())
                             .map(|s| s.to_string());
-                        let pause_body_ref = if state.get_super_performance_mode() {
+                        let pause_body_ref = if state.metadata_only(req_id) {
                             None
                         } else {
                             state.body_store.as_ref().and_then(|body_store| {
@@ -4585,7 +4662,7 @@ async fn handle_intercepted_request_with_protocol(
                                 store.store(req_id, "sse_raw", final_body.as_ref())
                             })
                         };
-                        let pause_derived_body_ref = if state.get_super_performance_mode() {
+                        let pause_derived_body_ref = if state.metadata_only(req_id) {
                             None
                         } else {
                             state.body_store.as_ref().and_then(|body_store| {
@@ -4695,7 +4772,7 @@ async fn handle_intercepted_request_with_protocol(
                         } else if let Some(ref capture) = req_body_capture {
                             capture.apply_to(&mut record);
                         }
-                        if !state.get_super_performance_mode() {
+                        if !state.metadata_only(req_id) {
                             if let Some(ref body_store) = state.body_store {
                                 let store = body_store.read();
                                 record.response_body_ref =
@@ -4992,7 +5069,7 @@ async fn handle_intercepted_request_with_protocol(
             capture.apply_to(&mut record);
         }
 
-        if !state.get_super_performance_mode() {
+        if !state.metadata_only(req_id) {
             if let Some(ref body_store) = state.body_store {
                 let max_decompress_output_bytes = if let Some(cm) = state.config_manager.as_ref() {
                     cm.config().await.sandbox.limits.max_decompress_output_bytes
@@ -5011,7 +5088,7 @@ async fn handle_intercepted_request_with_protocol(
             }
         }
 
-        state.record_traffic(record);
+        state.record_attributed(record);
     }
 
     if let Some(delay_ms) = resolved_rules.res_delay {
@@ -5285,7 +5362,7 @@ async fn handle_intercepted_request_with_protocol(
                 calculate_response_size(final_status, &final_res_headers, final_body.len());
             let pause_total_ms = start_time.elapsed().as_millis() as u64;
             let original_res_headers_for_pause = original_res_headers.clone();
-            let pause_body_ref = if state.get_super_performance_mode() {
+            let pause_body_ref = if state.metadata_only(req_id) {
                 None
             } else {
                 state.body_store.as_ref().and_then(|body_store| {
@@ -5386,7 +5463,11 @@ async fn handle_intercepted_request_with_protocol(
             .get(hyper::header::CONTENT_TYPE)
             .and_then(|value| value.to_str().ok())
             .is_some_and(|value| value.to_ascii_lowercase().starts_with("text/event-stream"));
-        let final_sse_event_count = if final_is_sse {
+        let final_sse_event_count = if final_is_sse
+            && !admin_state
+                .as_ref()
+                .is_some_and(|state| state.metadata_only(req_id))
+        {
             parse_and_record_sse_events(&final_body)
         } else {
             0
@@ -5423,7 +5504,7 @@ async fn handle_intercepted_request_with_protocol(
     }
 
     if let Some(ref state) = admin_state {
-        if !state.get_super_performance_mode() {
+        if !state.metadata_only(req_id) {
             if let Some(ref body_store) = state.body_store {
                 let max_decompress_output_bytes = if let Some(cm) = state.config_manager.as_ref() {
                     cm.config().await.sandbox.limits.max_decompress_output_bytes
@@ -5644,7 +5725,8 @@ async fn handle_intercepted_websocket(
         info!("[{}] WebSocket upgrade request detected: {}", req_id, path);
     }
 
-    let original_uri = format!("wss://{}{}", original_host, path);
+    let original_uri = tls_request_url("wss", original_host, original_port, path);
+    let http_url = tls_request_url("https", original_host, original_port, path);
     let incoming_headers: std::collections::HashMap<String, String> = req
         .headers()
         .iter()
@@ -5659,14 +5741,15 @@ async fn handle_intercepted_websocket(
     let incoming_cookies: std::collections::HashMap<String, String> =
         collect_all_cookies_from_headers(req.headers());
 
-    let mut resolved_rules = rules.resolve_with_context(
+    let mut resolved_rules = super::handler::websocket_route(
+        rules.as_ref(),
         &original_uri,
-        &method_str,
+        &http_url,
         &incoming_headers,
         &incoming_cookies,
     );
     let candidate_urls = vec![
-        format!("https://{}{}", original_host, path),
+        http_url,
         original_host.to_string(),
         format!("{}:{}", original_host, original_port),
     ];
@@ -5703,11 +5786,7 @@ async fn handle_intercepted_websocket(
             Some((h, p, path_and_query)) => (h, p, path_and_query),
             None => (host_rule.trim_end_matches('/').to_string(), None, None),
         };
-        let p = parsed_port.unwrap_or(match resolved_rules.host_protocol {
-            Some(Protocol::Http) | Some(Protocol::Ws) => 80,
-            Some(Protocol::Https) | Some(Protocol::Wss) => 443,
-            _ => original_port,
-        });
+        let p = parsed_port.unwrap_or_else(|| resolved_rules.rewrite_port(original_port));
         let use_http_flag = match resolved_rules.host_protocol {
             Some(Protocol::Http) | Some(Protocol::Ws) => true,
             Some(Protocol::Host) | Some(Protocol::XHost) => p != 443 && p != 8443,
@@ -5756,7 +5835,15 @@ async fn handle_intercepted_websocket(
     apply_websocket_request_header_rules(req.headers_mut(), &resolved_rules);
 
     let connect_start = Instant::now();
-    let target_stream = match connect_tcp(format!("{}:{}", target_host, target_port)).await {
+    let dns = (!resolved_rules.dns_servers.is_empty()).then(|| DnsResolver::new(verbose_logging));
+    let target_stream = match super::handler::connect_websocket_target(
+        &resolved_rules,
+        &target_host,
+        target_port,
+        dns.as_ref(),
+    )
+    .await
+    {
         Ok(s) => s,
         Err(e) => {
             error!(
@@ -6018,7 +6105,7 @@ async fn handle_intercepted_websocket(
         record.matched_rules = crate::utils::build_matched_rules(&resolved_rules);
 
         state.connection_monitor.register_connection(req_id);
-        state.record_traffic(record);
+        state.record_attributed(record);
     }
 
     if verbose_logging {
@@ -6229,8 +6316,8 @@ enum InterceptedRuleShareAction {
     Invalid(String),
 }
 
-async fn handle_intercepted_rule_share_query(
-    _req: &mut Request<Incoming>,
+async fn handle_intercepted_rule_share_query<B>(
+    _req: &mut Request<B>,
     request_url: &str,
     req_id: &str,
     admin_state: Option<&Arc<AdminState>>,
@@ -6369,11 +6456,11 @@ fn is_domain_matched(host: &str, patterns: &[String]) -> bool {
     false
 }
 
-fn is_domain_excluded(host: &str, exclude_list: &[String]) -> bool {
+pub(crate) fn is_domain_excluded(host: &str, exclude_list: &[String]) -> bool {
     is_domain_matched(host, exclude_list)
 }
 
-fn is_domain_included(host: &str, include_list: &[String]) -> bool {
+pub(crate) fn is_domain_included(host: &str, include_list: &[String]) -> bool {
     is_domain_matched(host, include_list)
 }
 
@@ -6437,12 +6524,26 @@ fn is_ip_matched(client_ip: &str, patterns: &[String]) -> bool {
     false
 }
 
-fn is_ip_excluded(client_ip: &str, exclude_list: &[String]) -> bool {
+pub(crate) fn is_ip_excluded(client_ip: &str, exclude_list: &[String]) -> bool {
     is_ip_matched(client_ip, exclude_list)
 }
 
-fn is_ip_included(client_ip: &str, include_list: &[String]) -> bool {
+pub(crate) fn is_ip_included(client_ip: &str, include_list: &[String]) -> bool {
     is_ip_matched(client_ip, include_list)
+}
+
+pub(crate) fn tls_uses_client_app(
+    host: &str,
+    config: &TlsInterceptConfig,
+    tls: &TlsConfig,
+    rules: &ResolvedRules,
+) -> bool {
+    tls.ca_cert.is_some()
+        && requires_client_app_for_tls_decision(config)
+        && rules.tls_intercept.is_none()
+        && !requires_tls_interception_for_host_rewrite(rules)
+        && !is_domain_excluded(host, &config.intercept_exclude)
+        && !is_domain_included(host, &config.intercept_include)
 }
 
 pub fn requires_client_app_for_tls_decision(tls_intercept_config: &TlsInterceptConfig) -> bool {
@@ -6555,7 +6656,7 @@ fn record_mock_traffic(
     has_rules: bool,
     resolved_rules: &ResolvedRules,
     response: &Response<BoxBody>,
-    request: &Request<Incoming>,
+    request: &Request<BoxBody>,
     client_ip: &str,
     client_app: Option<&str>,
     client_pid: Option<u32>,
@@ -6610,7 +6711,7 @@ fn record_mock_traffic(
     );
     record.upload_bytes = 0;
     record.download_bytes = 0;
-    state.record_traffic(record);
+    state.record_attributed(record);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -6721,7 +6822,7 @@ fn record_direct_status_traffic(
         mock_body_len,
     );
     record.download_bytes = mock_body_len;
-    state.record_traffic(record);
+    state.record_attributed(record);
 }
 
 struct TemplateVars {
@@ -7165,7 +7266,7 @@ mod tests {
         );
         record.status = 200;
         record.is_tunnel = true;
-        state.record_traffic(record);
+        state.record_attributed(record);
 
         std::thread::sleep(std::time::Duration::from_millis(100));
         finalize_tunnel_tracking(&state, req_id);
@@ -7362,6 +7463,33 @@ mod tests {
             ip_intercept_include: vec![],
             unsafe_ssl: false,
         }
+    }
+
+    #[test]
+    fn client_process_wait_only_for_undecided_application_tls_policy() {
+        let mut config =
+            make_tls_intercept_config(true, vec!["pass.test".into()], vec!["force.test".into()]);
+        let tls = make_tls_config_with_ca();
+        let mut rules = ResolvedRules::default();
+        assert!(!tls_uses_client_app("unknown.test", &config, &tls, &rules));
+        config.app_intercept_exclude.push("Browser".into());
+        assert!(tls_uses_client_app("unknown.test", &config, &tls, &rules));
+        assert!(!tls_uses_client_app(
+            "unknown.test",
+            &config,
+            &make_tls_config_without_ca(),
+            &rules
+        ));
+        assert!(!tls_uses_client_app("force.test", &config, &tls, &rules));
+        assert!(!tls_uses_client_app("pass.test", &config, &tls, &rules));
+        for value in [true, false] {
+            rules.tls_intercept = Some(value);
+            assert!(!tls_uses_client_app("unknown.test", &config, &tls, &rules));
+        }
+        rules.tls_intercept = None;
+        rules.host = Some("127.0.0.1".into());
+        rules.host_protocol = Some(Protocol::Http);
+        assert!(!tls_uses_client_app("unknown.test", &config, &tls, &rules));
     }
 
     #[test]
@@ -8673,6 +8801,49 @@ mod coverage_boost {
     }
 
     #[test]
+    fn connect_merges_dns_and_selected_proxy_without_losing_https_priority() {
+        let mut specific = ResolvedRules {
+            proxy: Some("selected".into()),
+            dns_servers: vec!["::1".into()],
+            ..Default::default()
+        };
+        let base = ResolvedRules {
+            proxy: Some("original".into()),
+            dns_servers: vec!["127.0.0.1".into()],
+            ..Default::default()
+        };
+        let first = merge_connect_resolved_rules(base.clone(), specific.clone());
+        assert_eq!(first.proxy, base.proxy);
+        assert_eq!(first.dns_servers, base.dns_servers);
+        for protocol in [Protocol::Select, Protocol::Dns] {
+            specific.rules.push(crate::server::RuleValue {
+                pattern: "tunnel://example.test".into(),
+                protocol,
+                value: String::new(),
+                options: Default::default(),
+                rule_name: None,
+                raw: None,
+                line: None,
+                auto_tls_intercept: false,
+            });
+        }
+        let mut missing = specific.clone();
+        missing.proxy = None;
+        missing.route_unavailable = true;
+        let denied = merge_connect_resolved_rules(base.clone(), missing.clone());
+        assert!(denied.check_route().is_err());
+        assert!(denied.proxy.is_none());
+        let overridden = merge_connect_resolved_rules(missing.clone(), specific.clone());
+        assert!(overridden.check_route().is_ok());
+        assert_eq!(overridden.proxy, specific.proxy);
+        let generic = merge_connect_resolved_rules(missing, base.clone());
+        assert!(generic.check_route().is_err());
+        let selected = merge_connect_resolved_rules(base, specific.clone());
+        assert_eq!(selected.proxy, specific.proxy);
+        assert_eq!(selected.dns_servers, specific.dns_servers);
+    }
+
+    #[test]
     fn test_merge_connect_resolved_rules_respects_ignored_host() {
         let base = ResolvedRules {
             host: Some("base.example".to_string()),
@@ -9784,6 +9955,42 @@ mod coverage_boost_v3 {
         process_state.finish_background_resolution();
         assert!(process_state.try_start_background_resolution());
         process_state.finish_background_resolution();
+    }
+
+    #[test]
+    fn test_tunnel_backfill_reuses_verified_connection_owner() {
+        let state = Arc::new(AdminState::new(0));
+        let process_state = Arc::new(ConnectionProcessState::default());
+        let owner = process_state.store(Arc::new(ClientProcess {
+            pid: 4242,
+            name: "browser".into(),
+            path: None,
+        }));
+        let (cancel_tx, _cancel_rx) = tokio::sync::oneshot::channel();
+        state.connection_registry.register(ConnectionInfo::new(
+            "req-cached".into(),
+            "example.com".into(),
+            443,
+            false,
+            None,
+            cancel_tx,
+        ));
+        maybe_backfill_tunnel_client_process(
+            &state,
+            &process_state,
+            "req-cached",
+            false,
+            "127.0.0.1:12345".parse().unwrap(),
+            "127.0.0.1:443".parse().unwrap(),
+            false,
+        );
+        assert!(Arc::ptr_eq(&owner, &process_state.cached().unwrap()));
+        assert_eq!(
+            state.connection_registry.list_connections_full()[0]
+                .4
+                .as_deref(),
+            Some("browser")
+        );
     }
 
     #[test]

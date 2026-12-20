@@ -178,7 +178,7 @@ export default function Replay() {
   const showSpinner = loading;
 
   const composerContent = (
-    <div style={styles.centerArea}>
+    <div style={styles.centerArea} className="replay-composer">
       <Spin spinning={showSpinner} style={{ height: "100%", display: "flex", flexDirection: "column", minHeight: 0 }}>
         <VerticalSplitPane
           defaultTopHeight="55%"
@@ -209,6 +209,8 @@ export default function Replay() {
     <div style={styles.container}>
       <div style={styles.mainContent}>
         <SplitPane
+          selection={uiState.selectedRequestId}
+          workspace={currentMode}
           defaultLeftWidth="280px"
           minLeftWidth={200}
           minRightWidth={500}
@@ -221,7 +223,7 @@ export default function Replay() {
           right={currentMode === "composer" ? composerContent : historyContent}
         />
       </div>
-      <div style={styles.toolbar}>
+      <div style={styles.toolbar} className="replay-mode-bar">
         <ModeButton
           mode="composer"
           icon={<EditOutlined style={{ fontSize: 16 }} />}

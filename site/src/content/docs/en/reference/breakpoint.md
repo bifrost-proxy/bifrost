@@ -4,7 +4,9 @@ description: "Pause, inspect, edit, and resume matched HTTP traffic."
 editLink: false
 ---
 
-> This page is automatically synchronized from `docs-en/breakpoint.md`.
+> This page is automatically synced from `docs-en/breakpoint.md`.
+> Language: **English** | [中文](../../reference/breakpoint)
+
 # Breakpoint User Guide
 
 Breakpoint pauses selected HTTP requests or responses while Bifrost forwards traffic. You can inspect and edit headers or body, then resume delivery. It is designed for interactive API debugging, upstream parameter verification, downstream response simulation, and temporary rewrite experiments.

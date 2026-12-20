@@ -147,7 +147,7 @@ fn concurrent_connections_share_one_snapshot_generation() {
         .collect::<HashMap<_, _>>();
     let scan_count = Arc::new(AtomicUsize::new(0));
     let scan_count_for_scanner = Arc::clone(&scan_count);
-    let resolver = Arc::new(ProcessResolver::with_socket_pid_scanner(move || {
+    let resolver = Arc::new(ProcessResolver::with_socket_pid_scanner(move |_| {
         scan_count_for_scanner.fetch_add(1, Ordering::SeqCst);
         thread::sleep(Duration::from_millis(30));
         SocketPidMapScan {
@@ -676,7 +676,7 @@ fn coverage_90_macos_process_introspection_covers_current_and_invalid_pids() {
     assert!(get_process_name_macos(u32::MAX).is_none());
     assert!(get_process_path_macos(u32::MAX).is_none());
 
-    let _ = super::macos::lookup_socket_pid_map_macos();
+    let _ = super::macos::lookup_socket_pid_map_macos(&ProcessResolver::new());
     let _ = describe_process_tcp_sockets(pid);
     let invalid = describe_process_tcp_sockets(u32::MAX);
     assert!(!invalid.is_empty());
@@ -747,6 +747,7 @@ fn coverage_90_cleanup_expired_removes_all_cache_layers() {
         Instant::now() - Duration::from_secs(1),
     );
     *resolver.socket_snapshot.write().unwrap() = Some(SocketSnapshot {
+        started_at: Instant::now(),
         connections_to_pids: HashMap::from([(key, 42)]),
         refreshed_at: Instant::now() - Duration::from_secs(2),
         expires_at: Instant::now() - Duration::from_secs(1),
@@ -822,4 +823,53 @@ mod linux_observed_socket_owners {
         assert_eq!(owners.unique.get(&b), Some(&31));
         assert!(!owners.unique.contains_key(&peer));
     }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn recent_owners_are_bounded_verified_and_never_reused_by_peer_alone() {
+    use std::net::{TcpListener, TcpStream};
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let proxy = listener.local_addr().unwrap();
+    let client = TcpStream::connect(proxy).unwrap();
+    let (_server, peer) = listener.accept().unwrap();
+    assert_eq!(peer, client.local_addr().unwrap());
+    let exact = ConnKey::from_connection(&peer, &proxy);
+    let owners = macos::RecentOwners::default();
+    let pid = std::process::id();
+    assert_eq!(owners.find(&exact), None);
+    owners.remember(pid);
+    owners.remember(pid);
+    assert_eq!(owners.find(&exact), Some(pid));
+    assert_eq!(owners.find(&ConnKey::from_peer_addr(&peer)), None);
+    let wrong_proxy = SocketAddr::new(proxy.ip(), 0);
+    assert_eq!(
+        owners.find(&ConnKey::from_connection(&peer, &wrong_proxy)),
+        None
+    );
+    for other in 1..=4 {
+        owners.remember(pid + other);
+    }
+    assert_eq!(owners.find(&exact), None);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn consecutive_local_connections_resolve_without_refreshing_the_global_snapshot() {
+    use std::net::{TcpListener, TcpStream};
+    let resolver = ProcessResolver::new();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let proxy = listener.local_addr().unwrap();
+    for _ in 0..3 {
+        let client = TcpStream::connect(proxy).unwrap();
+        let (_server, peer) = listener.accept().unwrap();
+        let proc = resolver
+            .resolve_for_connection_with_retry(&peer, &proxy, 0, 0)
+            .unwrap();
+        assert_eq!(proc.pid, std::process::id());
+        drop(client);
+    }
+    let counters = resolver.diagnostics().snapshot();
+    assert_eq!(counters.resolved_total, 3);
+    assert_eq!(counters.snapshot_refreshes_total, 1);
 }

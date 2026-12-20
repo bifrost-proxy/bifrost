@@ -121,11 +121,12 @@ export default function SyncLogin() {
 
   return (
     <div
+      className="standalone-page sync-login"
       style={{
-        minHeight: "100vh",
+        height: "var(--app-height, 100vh)",
+        overflow: "auto",
         display: "grid",
-        placeItems: "center",
-        padding: 24,
+        placeItems: "safe center",
         background: "linear-gradient(180deg, #f4f7fb 0%, #eef2f8 100%)",
       }}
     >

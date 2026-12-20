@@ -110,6 +110,7 @@ mod tests {
             system_proxy_config_revision: None,
             system_proxy_bypass: None,
             health_port: None,
+            listener_mode: None,
         }
     }
 

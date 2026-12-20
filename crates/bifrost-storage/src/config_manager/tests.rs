@@ -831,3 +831,60 @@ fn concurrent_writers_return_their_own_accepted_proxy_snapshot() {
     // The first returned snapshot is not relabeled with the later disk revision.
     assert_eq!(snapshots[0].intent_revision, 1);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_successes_coalesce_per_account_and_second() {
+    let (dir, manager) = setup();
+    let manager = Arc::new(manager);
+    let mut changes = manager.subscribe();
+    let mut tasks = tokio::task::JoinSet::new();
+    for _ in 0..128 {
+        let manager = manager.clone();
+        tasks.spawn(async move {
+            manager
+                .record_userpass_last_connected_at("alice", 100)
+                .await
+                .unwrap();
+        });
+    }
+    while let Some(result) = tasks.join_next().await {
+        result.unwrap();
+    }
+    manager
+        .record_userpass_last_connected_at("alice", 101)
+        .await
+        .unwrap();
+    manager
+        .record_userpass_last_connected_at("alice", 100)
+        .await
+        .unwrap();
+    manager
+        .record_userpass_last_connected_at("bob", 100)
+        .await
+        .unwrap();
+    let times = manager.userpass_last_connected_at().await;
+    assert_eq!(times["alice"], 101);
+    assert_eq!(times["bob"], 100);
+    for _ in 0..3 {
+        assert!(matches!(
+            changes.try_recv(),
+            Ok(ConfigChangeEvent::StateChanged)
+        ));
+    }
+    assert!(matches!(
+        changes.try_recv(),
+        Err(broadcast::error::TryRecvError::Empty)
+    ));
+    let file = dir.path().join("state.json");
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            let persisted = StateManager::with_file(file.clone()).unwrap();
+            if persisted.userpass_last_connected_at() == &times {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+}

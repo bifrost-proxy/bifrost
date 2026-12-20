@@ -1,0 +1,137 @@
+//! Transport policy for new connections to the two QUIC tunnel endpoints.
+use serde::{Deserialize, Serialize};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CongestionControl {
+    Auto,
+    Bbr,
+    Cubic,
+    NewReno,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct QuicTuning {
+    pub congestion_control: CongestionControl,
+    pub auto_cubic_max_rtt_ms: u32,
+    pub bbr_initial_window_bytes: u32,
+    pub send_window_bytes: u32,
+    pub initial_rtt_ms: u32,
+    pub packet_threshold: u32,
+    pub time_threshold_permille: u32,
+    pub persistent_congestion_threshold: u32,
+    pub segmentation_offload: bool,
+}
+
+impl Default for QuicTuning {
+    fn default() -> Self {
+        Self {
+            congestion_control: CongestionControl::Auto,
+            auto_cubic_max_rtt_ms: 5,
+            bbr_initial_window_bytes: 240_000,
+            send_window_bytes: 10_000_000,
+            initial_rtt_ms: 333,
+            packet_threshold: 3,
+            time_threshold_permille: 1125,
+            persistent_congestion_threshold: 3,
+            segmentation_offload: true,
+        }
+    }
+}
+
+impl QuicTuning {
+    pub fn validate(self) -> Result<(), &'static str> {
+        if !(1..=5000).contains(&self.auto_cubic_max_rtt_ms) {
+            return Err("auto_cubic_max_rtt_ms must be 1..5000");
+        }
+        if !(12_000..=240_000).contains(&self.bbr_initial_window_bytes) {
+            return Err("bbr_initial_window_bytes must be 12000..240000");
+        }
+        if !(16_384..=67_108_864).contains(&self.send_window_bytes) {
+            return Err("send_window_bytes must be 16384..67108864");
+        }
+        if !(1..=5000).contains(&self.initial_rtt_ms) {
+            return Err("initial_rtt_ms must be 1..5000");
+        }
+        if !(3..=64).contains(&self.packet_threshold) {
+            return Err("packet_threshold must be 3..64");
+        }
+        if !(1001..=4000).contains(&self.time_threshold_permille) {
+            return Err("time_threshold_permille must be 1001..4000");
+        }
+        if !(1..=16).contains(&self.persistent_congestion_threshold) {
+            return Err("persistent_congestion_threshold must be 1..16");
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct VpnQuic {
+    pub hysteria2: QuicTuning,
+    pub tuic: QuicTuning,
+}
+
+impl VpnQuic {
+    pub fn validate(self) -> Result<(), &'static str> {
+        self.hysteria2.validate()?;
+        self.tuic.validate()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn quic_tuning_validates_partial_toml_and_limits() {
+        let saved: crate::VpnConfig = toml::from_str(
+            "tuic_port=1234\n[quic.tuic]\ncongestion_control='cubic'\npacket_threshold=5",
+        )
+        .unwrap();
+        assert_eq!(saved.ports.tuic_port, 1234);
+        assert_eq!(saved.quic.tuic.congestion_control, CongestionControl::Cubic);
+        assert_eq!(saved.quic.tuic.packet_threshold, 5);
+        assert_eq!(saved.quic.hysteria2, QuicTuning::default());
+        assert_eq!(
+            toml::from_str::<crate::VpnConfig>(&toml::to_string(&saved).unwrap()).unwrap(),
+            saved
+        );
+        saved.quic.validate().unwrap();
+        for field in [
+            "auto_cubic_max_rtt_ms",
+            "bbr_initial_window_bytes",
+            "send_window_bytes",
+            "initial_rtt_ms",
+            "packet_threshold",
+            "time_threshold_permille",
+            "persistent_congestion_threshold",
+        ] {
+            for value in [0, u32::MAX] {
+                let t: QuicTuning = toml::from_str(&format!("{field}={value}")).unwrap();
+                assert!(t.validate().unwrap_err().contains(field));
+            }
+        }
+        assert!(toml::from_str::<QuicTuning>("packet_thresh=4").is_err());
+        assert!(toml::from_str::<QuicTuning>("congestion_control='unknown'").is_err());
+    }
+
+    #[tokio::test]
+    async fn quic_tuning_is_atomic_and_persistent() {
+        let tmp = tempfile::tempdir().unwrap();
+        let open = || crate::ConfigManager::new(tmp.path().to_owned()).unwrap();
+        let cm = open();
+        let initial = cm.vpn_quic().await;
+        let mut next = initial;
+        next.tuic.packet_threshold = 7;
+        assert!(cm.replace_vpn_quic(initial, next).await.unwrap());
+        assert!(!cm.replace_vpn_quic(initial, initial).await.unwrap());
+        let mut bad = next;
+        bad.hysteria2.initial_rtt_ms = 0;
+        assert!(cm.replace_vpn_quic(next, bad).await.is_err());
+        assert_eq!(cm.vpn_quic().await, next);
+        assert_eq!(open().vpn_quic().await, next);
+    }
+}

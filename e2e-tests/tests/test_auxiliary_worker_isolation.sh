@@ -120,7 +120,6 @@ BIFROST_DATA_DIR="$BIFROST_DATA_DIR" \
 "$BIFROST_BIN" start \
   --host 127.0.0.1 \
   --port "$ADMIN_PORT" \
-  --unsafe-ssl \
   --skip-cert-check \
   --no-system-proxy \
   >"$BIFROST_LOG" 2>&1 &
@@ -129,14 +128,14 @@ BIFROST_PID=$!
 READY_URL="http://127.0.0.1:$ADMIN_PORT/_bifrost/api/proxy/address"
 wait_for_http_ready "$READY_URL" 45 0.2 || fail "bifrost did not become ready"
 
-# Remote Invoke keeps one tokenless standby worker so its loopback Admin API is
-# available before sync login. It must remain idle and isolated from the proxy;
-# every other optional worker stays lazy.
+# With no login, local status must work without a child. The first worker-only
+# request (no active discovery session) must wait for one isolated child.
 WORKERS_URL="http://127.0.0.1:$ADMIN_PORT/_bifrost/api/workers"
-# The proxy readiness endpoint can become available while the parent is still
-# finishing its one-time Remote Invoke endpoint discovery. That control request
-# is intentionally visible as an active worker job, so wait for the worker to
-# settle instead of racing the next heartbeat snapshot.
+REMOTE_URL="http://127.0.0.1:$ADMIN_PORT/_bifrost/api/remote-invoke"
+wait_for_http_ready "$REMOTE_URL/status" 20 0.2 || fail "remote status unavailable"
+curl -fsS --noproxy '*' "$WORKERS_URL" | "$PYTHON_BIN" -c 'import json,sys; assert json.load(sys.stdin) == []'
+curl -fsS --noproxy '*' -X POST "$REMOTE_URL/discovery/exit" |
+  "$PYTHON_BIN" -c 'import json,sys; assert json.load(sys.stdin)["success"]'
 for _ in $(seq 1 100); do
   curl -fsS --noproxy '*' "$WORKERS_URL" >"$TEST_ROOT/workers.json"
   if "$PYTHON_BIN" - "$TEST_ROOT/workers.json" "$BIFROST_PID" <<'PY'

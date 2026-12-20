@@ -19,13 +19,15 @@ import {
   MinusOutlined,
 } from "@ant-design/icons";
 import type { CSSProperties } from "react";
-import { useCallback, useEffect, useMemo } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef } from "react";
 import { useI18n } from "../../i18n";
 import { usePendingAuthStore } from "../../stores/usePendingAuthStore";
 import { usePendingIpTlsStore } from "../../stores/usePendingIpTlsStore";
 import { usePairingRequestStore } from "../../stores/usePairingRequestStore";
 import { useNotificationStore } from "../../stores/useNotificationStore";
 import StatusBar from "../StatusBar";
+import MobileNavigation from "./MobileNavigation";
+import { useMobileLayout } from "./mobileLayout";
 import MobileDeviceTrustPrompt from "../MobileDeviceTrustPrompt";
 import AvailabilityCheckNotificationCenter from "../AvailabilityCheckNotificationCenter";
 import { setNavigateCallback, type ReferenceLocation } from "../BifrostEditor";
@@ -75,6 +77,13 @@ export default function AppLayout() {
     startPolling: startPairingPolling,
     stopPolling: stopPairingPolling,
   } = usePairingRequestStore();
+  const mobile = useMobileLayout();
+  const content = useRef<HTMLDivElement>(null);
+  // A WebKit overflow container retains the last route's scroll position.
+  // Reset just the route surface, before paint, never an editor or table.
+  useLayoutEffect(() => {
+    if (mobile && content.current) content.current.scrollTop = 0;
+  }, [location.pathname, mobile]);
   const desktopEnabled = isDesktopShell();
   const desktopPlatform = getDesktopPlatform();
   const desktopCustomChrome =
@@ -176,7 +185,7 @@ export default function AppLayout() {
     layout: {
       display: "flex",
       flexDirection: "column",
-      height: "100vh",
+      height: mobile ? "var(--app-height, 100vh)" : "100vh",
       width: "100vw",
       overflow: "hidden",
       position: "relative",
@@ -264,6 +273,8 @@ export default function AppLayout() {
     },
     main: {
       display: "flex",
+      minHeight: 0,
+      flexDirection: mobile ? "column" : "row",
       flex: 1,
       overflow: "hidden",
       position: "relative",
@@ -354,6 +365,8 @@ export default function AppLayout() {
     },
     content: {
       flex: 1,
+      minHeight: 0,
+      minWidth: 0,
       display: "flex",
       flexDirection: "column",
       overflow: "auto",
@@ -414,7 +427,7 @@ export default function AppLayout() {
   };
 
   return (
-    <div style={styles.layout}>
+    <div style={styles.layout} className={mobile ? "mobile-layout" : undefined}>
       {desktopEnabled && desktopPlatform === "macos" ? (
         <>
           <div style={styles.macTopWash} />
@@ -483,7 +496,7 @@ export default function AppLayout() {
           onNavigateRule={handleNavigateRuleFromIsland}
           defaultTop={desktopCustomChrome ? DESKTOP_TOP_DRAG_HEIGHT + 10 : undefined}
         />
-        <div
+        {!mobile && <div
           style={styles.sidebar}
           data-testid="desktop-sidebar-window-drag-region"
         >
@@ -502,25 +515,31 @@ export default function AppLayout() {
             {menuItems.filter((item) => !item.hidden).map((item) => {
               const active = isActive(item.key);
               return (
-                <div
+                <button
+                  type="button"
+                  aria-current={active ? "page" : undefined}
+                  aria-label={item.label}
                   key={item.key}
                   data-testid="app-sidebar-nav-item"
                   data-nav-label={item.navId}
                   data-nav-key={item.key}
                   style={{
+                    backgroundColor: "transparent",
+                    border: 0,
+                    outlineOffset: -3,
                     ...styles.menuItem,
                     ...(active ? styles.menuItemActive : {}),
                   }}
                   onClick={() => handleClick(item.key)}
                 >
-                  {active && <div style={styles.activeBorder as CSSProperties} />}
-                  <div data-testid="app-sidebar-nav-icon" style={styles.menuItemIcon}>
+                  {active && <span style={styles.activeBorder as CSSProperties} />}
+                  <span data-testid="app-sidebar-nav-icon" style={styles.menuItemIcon}>
                     {renderMenuIcon(item)}
-                  </div>
-                  <div data-testid="app-sidebar-nav-label" style={styles.menuItemLabel}>
+                  </span>
+                  <span data-testid="app-sidebar-nav-label" style={styles.menuItemLabel}>
                     {item.label}
-                  </div>
-                </div>
+                  </span>
+                </button>
               );
             })}
           </div>
@@ -557,12 +576,25 @@ export default function AppLayout() {
               {isDark ? <SunOutlined /> : <MoonOutlined />}
             </span>
           </div>
-        </div>
-        <div style={styles.content}>
+        </div>}
+        <div ref={content} style={styles.content} className="app-content">
           <Outlet />
         </div>
       </div>
-      <StatusBar />
+      {mobile ? (
+        <MobileNavigation
+          menu={menuItems.map((item) => ({
+            ...item,
+            icon: renderMenuIcon(item),
+            active: isActive(item.key),
+          }))}
+          unread={unreadCount}
+          onNavigate={handleClick}
+          onApi={handleOpenApiClick}
+          onTheme={handleThemeToggle}
+          dark={isDark}
+        />
+      ) : <StatusBar />}
     </div>
   );
 }

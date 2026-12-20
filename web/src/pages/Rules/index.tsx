@@ -205,6 +205,7 @@ export default function Rules() {
     <div style={containerStyle}>
       <div style={{ flex: 1, overflow: 'hidden' }}>
         <SplitPane
+          selection={selectedRuleName}
           left={<RuleList />}
           right={<RuleEditor />}
           defaultLeftWidth="250px"

@@ -307,6 +307,7 @@ fn run_cli_main_with_parser(parse_cli: impl FnOnce() -> Cli) {
             bifrost_admin::run_app_icon_worker(&path, &output).map_err(BifrostError::Config)
         }
         Some(Commands::Start {
+            ref listeners,
             port,
             host,
             socks5_port,
@@ -324,6 +325,7 @@ fn run_cli_main_with_parser(parse_cli: impl FnOnce() -> Cli) {
             ref app_intercept_include,
             unsafe_ssl,
             super_performance_mode,
+            process_attribution,
             enable_badge_injection,
             disable_badge_injection,
             no_disconnect_on_config_change,
@@ -339,7 +341,13 @@ fn run_cli_main_with_parser(parse_cli: impl FnOnce() -> Cli) {
             no_tray,
         }) => {
             let effective_port = port.unwrap_or(cli.port);
-            let effective_host = host.clone().unwrap_or_else(|| cli.host.clone());
+            let effective_host = host.clone().unwrap_or_else(|| {
+                if listeners.enabled() && cli.host == "0.0.0.0" {
+                    "127.0.0.1".into()
+                } else {
+                    cli.host.clone()
+                }
+            });
             let effective_socks5_port = socks5_port.or(cli.socks5_port);
             #[cfg(not(target_os = "linux"))]
             let no_tray_flag = no_tray;
@@ -369,6 +377,7 @@ fn run_cli_main_with_parser(parse_cli: impl FnOnce() -> Cli) {
                 app_intercept_include.clone(),
                 unsafe_ssl,
                 super_performance_mode,
+                process_attribution,
                 enable_badge_injection,
                 disable_badge_injection,
                 no_disconnect_on_config_change,
@@ -381,6 +390,7 @@ fn run_cli_main_with_parser(parse_cli: impl FnOnce() -> Cli) {
                 cli_proxy_no_proxy.clone(),
                 yes,
                 no_tray_flag,
+                listeners.clone(),
             )
         }
         Some(Commands::Stop) => run_stop_on_port(cli.port),
@@ -411,6 +421,9 @@ fn run_cli_main_with_parser(parse_cli: impl FnOnce() -> Cli) {
         Some(Commands::Rule { action }) => handle_rule_command(action),
         Some(Commands::Group { action }) => handle_group_command(action),
         Some(Commands::Port { action }) => handle_port_command(action),
+        Some(Commands::Policy { action }) => {
+            commands::policy::run(action, get_effective_port(cli.port))
+        }
         Some(Commands::Ca { action }) => handle_ca_command(action),
         Some(Commands::CliProxy { action }) => {
             handle_cli_proxy_command(action, get_effective_port(cli.port))
@@ -851,6 +864,7 @@ fn run_cli_main_with_parser(parse_cli: impl FnOnce() -> Cli) {
             None,
             false,
             false,
+            None,
             false,
             false,
             false,
@@ -863,6 +877,7 @@ fn run_cli_main_with_parser(parse_cli: impl FnOnce() -> Cli) {
             None,
             false,
             false,
+            Default::default(),
         ),
     };
 

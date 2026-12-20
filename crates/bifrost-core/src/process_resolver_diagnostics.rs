@@ -26,6 +26,13 @@ pub struct ProcessResolverDiagnosticsSnapshot {
     pub scanned_fds_total: u64,
     pub resolved_total: u64,
     pub unresolved_total: u64,
+    pub background_started_total: u64,
+    pub background_skipped_total: u64,
+    pub background_resolved_total: u64,
+    pub background_unknown_total: u64,
+    pub policy_waits_total: u64,
+    pub script_waits_total: u64,
+    pub foreground_wait_us_total: u64,
 }
 
 #[derive(Debug, Default)]
@@ -51,6 +58,13 @@ pub struct ProcessResolverDiagnostics {
     scanned_fds_total: AtomicU64,
     resolved_total: AtomicU64,
     unresolved_total: AtomicU64,
+    pub background_started_total: AtomicU64,
+    pub background_skipped_total: AtomicU64,
+    pub background_resolved_total: AtomicU64,
+    pub background_unknown_total: AtomicU64,
+    pub policy_waits_total: AtomicU64,
+    pub script_waits_total: AtomicU64,
+    pub foreground_wait_us_total: AtomicU64,
 }
 
 impl ProcessResolverDiagnostics {
@@ -170,6 +184,13 @@ impl ProcessResolverDiagnostics {
             scanned_fds_total: self.scanned_fds_total.load(Ordering::Relaxed),
             resolved_total: self.resolved_total.load(Ordering::Relaxed),
             unresolved_total: self.unresolved_total.load(Ordering::Relaxed),
+            background_started_total: self.background_started_total.load(Ordering::Relaxed),
+            background_skipped_total: self.background_skipped_total.load(Ordering::Relaxed),
+            background_resolved_total: self.background_resolved_total.load(Ordering::Relaxed),
+            background_unknown_total: self.background_unknown_total.load(Ordering::Relaxed),
+            policy_waits_total: self.policy_waits_total.load(Ordering::Relaxed),
+            script_waits_total: self.script_waits_total.load(Ordering::Relaxed),
+            foreground_wait_us_total: self.foreground_wait_us_total.load(Ordering::Relaxed),
         }
     }
 }
@@ -216,6 +237,13 @@ mod tests {
                 scanned_fds_total: 45,
                 resolved_total: 1,
                 unresolved_total: 1,
+                background_started_total: 0,
+                background_skipped_total: 0,
+                background_resolved_total: 0,
+                background_unknown_total: 0,
+                policy_waits_total: 0,
+                script_waits_total: 0,
+                foreground_wait_us_total: 0,
             }
         );
     }

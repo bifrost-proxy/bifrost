@@ -108,7 +108,6 @@ async function startBifrost({ mode, port, upstreamPort, dataDir }) {
     "--access-mode",
     "allow_all",
     "--skip-cert-check",
-    "--unsafe-ssl",
     "--no-system-proxy",
     "--rules",
     `127.0.0.1 resHeaders://X-Bifrost-Loadtest=${mode}`,
@@ -200,8 +199,12 @@ async function runLoad({ mode, proxyPort, upstreamPort }) {
   const traffic = await fetch(`http://${host}:${proxyPort}/_bifrost/api/traffic?limit=1`).then((r) =>
     r.json(),
   );
+  const usage = await fetch(`http://${host}:${proxyPort}/_bifrost/api/metrics/usage`).then((r) =>
+    r.json(),
+  );
   return {
     mode,
+    measuredRequests: usage.total.requests,
     requests: totalRequests,
     concurrency,
     ok,
@@ -229,7 +232,9 @@ async function runMode(mode, upstreamPort) {
     return await runLoad({ mode, proxyPort, upstreamPort });
   } finally {
     await stopProcess(proxy.child);
-    await fs.rm(dataDir, { recursive: true, force: true });
+    // The macOS diagnostics helper can finish just after the server exits.
+    if (process.platform === "darwin") await new Promise((resolve) => setTimeout(resolve, 1200));
+    await fs.rm(dataDir, { recursive: true, force: true, maxRetries: 6, retryDelay: 150 });
   }
 }
 
@@ -249,15 +254,24 @@ async function main() {
       upstreamPort: upstream.port,
       normal,
       super: superMode,
-      superModeZeroRecords: superMode.trafficTotal === 0,
+      superModeMetadataVisible: superMode.trafficTotal > 0,
       generatedAt: new Date().toISOString(),
     };
     const reportPath = path.join(reportDir, `super-performance-${runId}.json`);
     await fs.writeFile(reportPath, `${JSON.stringify(report, null, 2)}\n`);
     console.log(JSON.stringify(report, null, 2));
     console.log(`Report: ${reportPath}`);
-    if (superMode.trafficTotal !== 0) {
-      throw new Error(`super mode retained traffic records: ${superMode.trafficTotal}`);
+    if (
+      !superMode.trafficTotal ||
+      [normal, superMode].some(
+        (r) =>
+          r.errors ||
+          r.ok !== totalRequests ||
+          r.ruleHeaderOk !== r.ok ||
+          r.measuredRequests !== totalRequests,
+      )
+    ) {
+      throw new Error("Metadata, usage or forwarding checks failed. See the load test report.");
     }
   } finally {
     await upstream.close();

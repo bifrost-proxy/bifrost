@@ -328,6 +328,7 @@ function AppShell({ desktopPlatform }: { desktopPlatform: ReturnType<typeof getD
                   <Route path="traffic" element={<Traffic />} />
                   <Route path="replay" element={<Replay />} />
                   <Route path="rules" element={<Rules />} />
+                  <Route path="policy" element={<Navigate to="/settings?tab=policy" replace />} />
                   <Route path="values" element={<Values />} />
                   <Route path="scripts" element={<Scripts />} />
                   <Route path="ai/*" element={<AI />} />
@@ -366,6 +367,7 @@ function AppShell({ desktopPlatform }: { desktopPlatform: ReturnType<typeof getD
                   <Route path="traffic" element={<Traffic />} />
                   <Route path="replay" element={<Replay />} />
                   <Route path="rules" element={<Rules />} />
+                  <Route path="policy" element={<Navigate to="/settings?tab=policy" replace />} />
                   <Route path="values" element={<Values />} />
                   <Route path="scripts" element={<Scripts />} />
                   <Route path="ai/*" element={<AI />} />

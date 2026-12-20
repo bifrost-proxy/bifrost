@@ -342,12 +342,12 @@ export default function ExternalCliPanel({
           {t("common.refresh")}
         </Button>
       </SectionHeader>
-      <div style={{ display: "grid", gap: 12 }}>
+      <div style={{ display: "grid", gridTemplateColumns: "minmax(0, 1fr)", gap: 12 }}>
         <Card
           size="small"
           title={t("imGateway.externalCli.runners")}
           extra={
-            <Space>
+            <Space wrap>
               <Text type={saveState === "error" ? "danger" : "secondary"}>
                 {saveState === "saving"
                   ? t("imGateway.externalCli.autoSaving")
@@ -372,6 +372,7 @@ export default function ExternalCliPanel({
               </Descriptions.Item>
             </Descriptions>
             <Table
+              scroll={{ x: 640 }}
               rowKey="id"
               size="small"
               pagination={false}

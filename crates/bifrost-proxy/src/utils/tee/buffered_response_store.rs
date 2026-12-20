@@ -180,7 +180,7 @@ pub(super) fn store_response_body_or_schedule(
     content_encoding: Option<String>,
     max_decompress_output_bytes: usize,
 ) -> StoredResponseBodies {
-    if state.get_super_performance_mode() {
+    if state.metadata_only(&record_id) {
         return StoredResponseBodies::default();
     }
     if let Some(store) = body_store.try_read() {

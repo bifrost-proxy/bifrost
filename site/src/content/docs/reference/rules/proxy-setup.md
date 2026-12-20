@@ -1,0 +1,171 @@
+---
+title: "代理配置与证书"
+description: "针对 HTTP、SOCKS5、HTTPS、Shadowsocks 和 Trojan 的双端配置、密码管理与证书获取。"
+editLink: false
+---
+
+> 此页面由 `docs/rules/proxy-setup.md` 自动同步生成。
+> **中文** | [English](../../en/reference/rules/proxy-setup)
+
+# 代理协议、账号与证书配置
+
+使用包含 [PR #580](https://github.com/bifrost-proxy/bifrost/pull/580) 的构建。先在服务端启用需要的监听端口，再给客户端配置对应的凭据和信任信息。以下示例使用 Bash 和回环地址，不接管系统代理，也无需安装系统证书。
+
+| 连接方式 | 示例端口 | 客户端凭据 | 证书 |
+| --- | --- | --- | --- |
+| HTTP 代理或 HTTPS CONNECT | 9900 | 访问控制中的代理账号，按访问策略认证 | 透传 CONNECT 时由应用验证目标站点 |
+| SOCKS5 TCP 或 UDP | 9900 | 与 HTTP 共用代理账号和访问策略 | 无 |
+| HTTPS 代理 | 8443 | 必须使用已启用的代理账号 | HTTPS 监听端口的 CA |
+| Shadowsocks TCP 或 UDP | 8388 | 加密方法与口令，或 2022 密钥 | 无 |
+| Trojan TCP 或 UDP | 8444 | 单独的共享密码或用户密码 | Trojan 监听端口的 CA |
+
+## 1. 启动本机服务端
+
+只使用 HTTP 和 SOCKS5 时运行最后一行即可。需要其他协议时，在启动前设置对应变量。单用户示例从终端读取两个不同的密码，输入时不会回显。请勿开启 shell 命令跟踪。需要多用户时，先按第 3 步替换单用户配置。不要把真实凭据写入规则、命令历史、日志或仓库。
+
+```bash
+export BIFROST_HTTPS_LISTEN=127.0.0.1:8443
+export BIFROST_HTTPS_NAME=127.0.0.1
+export BIFROST_TROJAN_LISTEN=127.0.0.1:8444
+export BIFROST_TROJAN_NAME=127.0.0.1
+export BIFROST_SS_LISTEN=127.0.0.1:8388
+export BIFROST_SS_METHOD=aes-256-gcm
+read -rs -p 'Shadowsocks: ' BIFROST_SS_PASSWORD && echo
+read -rs -p 'Trojan: ' BIFROST_TROJAN_PASSWORD && echo
+export BIFROST_SS_PASSWORD BIFROST_TROJAN_PASSWORD
+bifrost start -H 127.0.0.1 -p 9900 --access-mode local_only --no-system-proxy --no-intercept --skip-cert-check
+```
+
+主端口默认同时接收 HTTP 和 SOCKS5。应用中选择 HTTP 代理或 SOCKS5，地址填 `127.0.0.1:9900`。SOCKS5 客户端要支持 `UDP ASSOCIATE` 才能发送数据报。普通 HTTP 和 SOCKS5 连接不提供代理链路加密，仅在可信网络使用。HTTPS 代理的 TLS 保护客户端与代理之间的连接，访问 HTTPS 站点时还会独立验证站点证书。
+
+其他设备无法连接回环地址。需要跨设备连接时，保持管理端口在回环地址，将独立监听端口绑定到受控的服务端地址，并限制允许访问的来源。将 `BIFROST_HTTPS_NAME` 和 `BIFROST_TROJAN_NAME` 分别设为客户端实际连接的 DNS 名或 IP。不要将通配监听地址用作证书名称。
+
+## 2. 管理 HTTP、SOCKS5 和 HTTPS 代理账号
+
+在服务端打开 **设置 → 访问控制**，启用账号密码认证，添加每个用户并保存。也可以另开终端运行以下命令。HTTPS 代理端口始终要求账号认证。主端口是否要求认证取决于访问策略，若本机也需认证，可运行 `bifrost -p 9900 account set-loopback-auth true`。
+
+```bash
+read -rs -p 'Alice: ' alice_pw && echo
+printf '%s' "$alice_pw" | bifrost -p 9900 account add alice --password-stdin --enable-auth
+unset alice_pw
+read -rs -p 'Bob: ' bob_pw && echo
+printf '%s' "$bob_pw" | bifrost -p 9900 account add bob --password-stdin
+unset bob_pw
+bifrost -p 9900 account list --json
+```
+
+每个用户使用独立密码。列表仅显示密码是否已设置。以下命令依次演示修改密码、停用、恢复和删除账号，按需选择。若使用重复的 `--proxy-user USER:PASS` 启动参数，它会覆盖该次启动使用的已保存账号，且命令行可能暴露密码。优先使用标准输入或 Web UI。
+
+```bash
+read -rs -p 'Bob: ' new_pw && echo
+printf '%s' "$new_pw" | bifrost -p 9900 account update bob --password-stdin
+unset new_pw
+bifrost -p 9900 account update bob --disable
+bifrost -p 9900 account update bob --enable
+bifrost -p 9900 account remove bob
+```
+
+## 3. 为 Shadowsocks 和 Trojan 配置多个用户
+
+这两种协议各自管理凭据，不读取上面的账号列表。以下是配置模板，请通过受保护的启动环境注入真实值。先停止原实例，更新环境，再用第 1 步最后一行启动。删除对应用户或更换凭据后也要重启。
+
+```bash
+export BIFROST_SS_METHOD=2022-blake3-aes-128-gcm
+export BIFROST_SS_PASSWORD='<server-key>'
+export BIFROST_SS_USERS='{"alice":"<alice-key>","bob":"<bob-key>"}'
+unset BIFROST_TROJAN_PASSWORD
+export BIFROST_TROJAN_USERS='{"alice":"<alice-password>","bob":"<bob-password>"}'
+```
+
+- **Shadowsocks** 使用 2022 系列的 AES-128 或 AES-256。AES-128 的服务端密钥与每个用户的密钥均由 16 个随机字节经 Base64 编码得到，AES-256 使用 32 个字节。为每项单独运行 `openssl rand -base64 16` 或 `openssl rand -base64 32`，将输出直接交给受保护的密钥存储。客户端按 `服务端密钥:用户密钥` 填写密码。传统 AEAD 和 2022 ChaCha20 只支持单用户。
+- **Trojan** 多用户模式必须取消 `BIFROST_TROJAN_PASSWORD`。Alice 客户端只填写自己的密码，不需要用户名或服务端密钥。每个 JSON 对象中的名字和凭据都应非空且唯一。
+
+## 4. 获取并核对公开证书
+
+在服务端 **设置 → 访问控制 → 代理证书** 中，按协议核对监听地址和证书名称。可复制完整的 `ca-sha256=` 值、展开 PEM 或下载对应的公开 CA。每个端口的所有用户共用该端口的 CA。单独修改用户密码无需换证。
+
+```bash
+bifrost -p 9900 account certificates
+bifrost -p 9900 account certificates --protocol https --pin-only
+bifrost -p 9900 account certificates --protocol trojan --pin-only
+bifrost -p 9900 account certificates --protocol https --output ./https-ca.crt
+bifrost -p 9900 account certificates --protocol trojan --output ./trojan-ca.crt
+openssl x509 -in ./trojan-ca.crt -outform DER | openssl dgst -sha256
+```
+
+### 首次验证 HTTPS WebUI
+
+先核对 SSH 主机身份。可以通过 SSH 转发访问回环管理页面下载 HTTPS 根证书，也可在本机运行第一条命令直接保存证书。下方的 9900 是服务器的主端口。请按实际配置替换。
+
+```bash
+ssh user@server 'bifrost -p 9900 account certificates --protocol https --output -' > bifrost-https-ca.crt
+ssh user@server 'bifrost -p 9900 account certificates --protocol https --pin-only'
+openssl x509 -in bifrost-https-ca.crt -outform DER | openssl dgst -sha256
+```
+
+核对后两条命令中的 64 位十六进制指纹。仅在一致时，将此 CA 导入专用浏览器配置的证书库并信任其签发的网站证书。根证书可为其他网站签名，仅信任自己管理的服务器。打开 `https://<BIFROST_HTTPS_NAME>:<HTTPS 端口>/_bifrost/`，使用证书中的 IP 或域名。远程管理仍需启用并登录。保留数据目录后，重启或自动续签无需重新导入。更换 CA 时移除旧信任并重新核对。
+
+`--output -` 向标准输出写入 PEM。指定路径时，`--output` 仅创建新文件，`--json` 可读取完整列表及公开 PEM。离线时，在数据目录（默认 `~/.bifrost`，可用 `BIFROST_DATA_DIR` 指定）下分别读取 `https-proxy/ca.crt` 和 `trojan/ca.crt`。不要发送 `ca.key`。通过可信渠道核对 DER 证书的 SHA-256 指纹，确保其 64 位十六进制值与 CLI 输出一致。第三方客户端可在对应代理配置中信任该 CA。不要把代理 CA 安装为系统根证书。抓包用的 `bifrost ca export` 是另一套证书。
+
+服务端首次启动自动生成独立 CA，之后每 24 小时轮换叶证书和私钥。使用 CA 指纹的客户端无需随叶证书轮换更新。更换 CA 后需重新分发对应指纹。使用固定叶证书指纹 `pin-sha256=` 时，每次换证都要重新核对。
+
+## 5. 配置 Bifrost 客户端和转发规则
+
+在另一个终端设置下方环境变量。示例对应第 1 步的单用户模式。将占位符替换为实际值，用第 4 步得到的两个完整指纹分别填写 `PIN`，不要重复添加前缀。同机运行时，客户端使用独立数据目录和端口。跨设备时请将所有示例地址同步改为服务端地址。
+
+```bash
+export BIFROST_PROXY_EDGE_ENDPOINT=https://127.0.0.1:8443
+export BIFROST_PROXY_EDGE_USERNAME=alice
+export BIFROST_PROXY_EDGE_PASSWORD='<alice-proxy-password>'
+export BIFROST_PROXY_EDGE_PIN='ca-sha256=<https-ca-digest>'
+
+export BIFROST_PROXY_SS_ENDPOINT=shadowsocks://127.0.0.1:8388
+export BIFROST_PROXY_SS_METHOD=aes-256-gcm
+export BIFROST_PROXY_SS_PASSWORD='<shadowsocks-password>'
+
+export BIFROST_PROXY_TR_ENDPOINT=trojan://127.0.0.1:8444
+export BIFROST_PROXY_TR_PASSWORD='<trojan-password>'
+export BIFROST_PROXY_TR_PIN='ca-sha256=<trojan-ca-digest>'
+```
+
+多用户模式下，将 `BIFROST_PROXY_SS_METHOD` 改为服务端的 2022 方法，将 `BIFROST_PROXY_SS_PASSWORD` 设为 `<server-key>:<alice-key>`，将 `BIFROST_PROXY_TR_PASSWORD` 设为 Alice 的 Trojan 密码。将下面内容保存为 `proxy-rules.txt`，用你有权访问的实际目标域名替换示例域名。
+
+```txt
+api.example.com proxy-https://127.0.0.1:8443?env=EDGE
+files.example.com shadowsocks://127.0.0.1:8388?env=SS
+media.example.com trojan://127.0.0.1:8444?env=TR
+```
+
+```bash
+BIFROST_DATA_DIR="$HOME/.bifrost-client" bifrost start -H 127.0.0.1 -p 9901 --rules-file ./proxy-rules.txt --no-system-proxy --no-intercept --skip-cert-check
+```
+
+将应用的 HTTP 或 SOCKS5 代理指向 `127.0.0.1:9901`，访问匹配的目标。在客户端流量列表核对目标和命中规则。对于 UDP，检查同一会话的请求次数和上行、下行有效载荷字节数。
+
+### 在加密入口按域名选择下一跳
+
+在运行 Trojan 或 Shadowsocks 入口的机器上加载普通文本规则。下面两行将两个域名分给不同的出口。替换示例地址，并按上一节设置对应的 EAST、WEST 环境变量。
+
+```text
+east.example trojan://192.0.2.10:8444?env=EAST
+west.example shadowsocks://192.0.2.20:8388?env=WEST
+```
+
+未指定端口的通配域名规则也匹配带端口的请求，例如 `**.example.com` 匹配 `api.v1.example.com:443`。只转发特定端口时写成 `**.example.com:443`。
+
+入口先匹配客户端提供的地址。只有 IP 且没有匹配 host 或上游时，TCP 80 和 443 最多等 500 毫秒读取 HTTP Host 或 TLS SNI。UDP 443 尝试从 QUIC v1/v2 Initial 获取可见的 SNI。识别出的名称只用于选规则。除非显式指定 host，否则保留原目的地址。ECH 隐藏的内部名称无法恢复，建议让客户端传递域名。
+
+生效的 host 规则优先。未命中规则时直连。域名走代理时留给出口解析，直连时支持 dns:// 规则。显式指定的 DNS 全部失败时停止该次转发。同一进程的规则如果指向已经到达的同一协议、本机地址和端口，该跳视为已完成。跨机器配置仍需避免循环。
+
+TCP 支持 HTTP、HTTPS、Shadowsocks 和 Trojan 上游。UDP 请选 Shadowsocks 或 Trojan。HTTP CONNECT 不能传送 UDP，入口会丢弃匹配包并记录警告。上游连接失败不会改为直连。
+
+### 排查分流
+
+临时在启动命令前设置 `RUST_LOG=warn,bifrost_proxy::proxy::encrypted=trace,bifrost_proxy::proxy::socks::udp=debug`。查看 `encrypted ingress` 的识别来源和 `encrypted route` 的目标、上游协议、TCP 建连耗时与结果。建连成功只说明本地连接阶段完成。再核对出口日志、返回状态及 `encrypted relay finished` 上下行字节数。检查 dns、connect、udp_associate 阶段的错误。详细日志包含访问目标，排查后请关闭。
+
+## 常见问题
+
+- **证书列表为空**。确认查询的是服务端管理端口，且 HTTPS 或 Trojan 独立端口已成功启动。仅启用 Shadowsocks 时列表为空是正常现象。
+- **代理返回 407**。检查账号认证开关、账号是否启用和客户端密码。Web UI 登录密码与代理密码用途不同。
+- **证书校验失败**。核对协议、访问主机名、系统时间和 CA 指纹。HTTPS 与 Trojan 的指纹不能互换。目标站点证书也要单独验证。
+- **规则未生效**。`?env=` 后的配置名只用大写字母、数字和下划线。`ENDPOINT` 必须匹配代理协议、主机和端口，不带查询参数。修改环境后重启客户端。更多细节见[路由与转发规则](./routing)。

@@ -1,12 +1,22 @@
 # CI Shell E2E 稳定化设计方案
 
-## 背景
+## 当前调度
 
 Bifrost 的 shell E2E 通过 `scripts/ci/run-e2e-shell.sh` 调用 `scripts/run_all_e2e.sh --ci --full-shell --skip-rules --skip-runner --skip-ui --skip-build`，由 `BIFROST_E2E_SHARD_INDEX` / `BIFROST_E2E_SHARD_TOTAL` 在 CI runner 之间横向分片。三平台分布：
 
 - Linux `E2E Shell (Linux)`：`ubuntu-latest`，单 shard，`BIFROST_E2E_SHELL_JOBS: "4"`，`timeout-minutes: 60`。
-- macOS `E2E Shell (aarch64-apple-darwin, shard N/2)`：`macos-15`，`shard: [1, 2]`，`BIFROST_E2E_SHELL_JOBS: "2"`，`timeout-minutes: 60`。
+- macOS `macos-15`，三个分片依次为 `proxy-core`、`remote`、`agent-extensions`，`BIFROST_E2E_SHELL_JOBS: "2"`，`timeout-minutes: 60`。
 - Windows `E2E Shell (x86_64-pc-windows-msvc)`：`windows-latest`，`timeout-minutes: 30`，只跑 `test_upgrade_local_restart_e2e.sh`（Windows self-update replacement 专项）。
+
+Linux x86_64 的 workspace release 构建向 Rules 和 Shell 提供同一份 CLI。四个 Linux 交叉编译任务在锁文件、格式及脚本检查通过后启动。PR 的 MOSS 路径检测也由这次检查输出。
+
+macOS 在 release-contract 中提前执行 IM 长回复和 TLS 升级脚本，复用同一 Cargo 测试目录。只有对应 Shell 任务设置 `BIFROST_MACOS_CARGO_TESTS_SEPARATE=1`。Linux 仍执行这两个脚本。Skill Creator 单用例包装脚本保留供本地执行，CI 中由完整 Runner 执行同名用例。
+
+用 `BIFROST_MACOS_CARGO_TESTS_SEPARATE=1 BIFROST_E2E_CAPABILITY_SHARDS=1 BIFROST_E2E_SHELL_JOBS=2 bash scripts/run_all_e2e.sh --ci --full-shell --skip-rules --skip-runner --skip-ui --skip-build --shard 1/3 --check-shell-shard-balance` 检查 15% 均衡门槛。权重采用运行 50576096295、50547721663、50535070127 的脚本耗时中位数。分片并集加上提前执行的两项必须与非分片清单完全一致。下文的双分片参数和时间预算为历史记录。
+
+监听端口就绪回归 `test_startup_listener_readiness_e2e.sh` 在扩展分片的串行阶段执行。运行 50607743292 中，它与升级重启同时启动 CLI，前台进程未在原有退出期限内结束。保留占用端口的断言和退出时限，将它计入串行耗时。
+
+## 历史背景
 
 历史红灯来源覆盖多类问题：系统代理设置在 hosted runner 上不稳定；ASR / voice runtime 用例依赖本地模型；`echo | grep -q` 在 `pipefail` 下 Broken pipe；unsafe_ssl 用例复用错误 HTTPS mock 端口；`test_temporary_port_bindings.sh` 端口抢占；shell shard 内部并发过高触发 OOM kill；Cargo artifact lock 竞争让 heavy 用例超时；`heartbeat` 每秒 fork 让 Windows MSYS 出现 `fork: Resource temporarily unavailable`；HTTP3/Replay 用例依赖公网 `httpbin.org` 偶发 503。
 

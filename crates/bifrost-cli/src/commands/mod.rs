@@ -17,6 +17,7 @@ mod im;
 mod install_skill;
 pub mod keepawake;
 mod metrics;
+pub mod policy;
 pub(crate) mod port;
 pub mod remote;
 mod remote_grant;

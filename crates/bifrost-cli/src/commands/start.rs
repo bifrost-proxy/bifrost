@@ -38,7 +38,9 @@ use crate::commands::ca::{
 };
 use crate::config::get_bifrost_dir;
 use crate::help::print_startup_help;
-use crate::parsing::{parse_cli_rules, DynamicRulesResolver, SharedDynamicRulesResolver};
+use crate::parsing::{
+    display_rule_value, parse_cli_rules, DynamicRulesResolver, SharedDynamicRulesResolver,
+};
 use crate::process::{
     find_process_on_port, is_process_running, kill_process_by_pid, read_pid, read_runtime_info,
     remove_pid, write_runtime_info, RuntimeInfo, RuntimeStartMode,
@@ -676,6 +678,7 @@ fn find_available_port(host: &str, preferred_port: u16) -> bifrost_core::Result<
 }
 
 pub(crate) async fn spawn_managed_proxy_task(
+    extra: Option<bifrost_proxy::ExtraListeners>,
     config: ProxyConfig,
     rules: SharedDynamicRulesResolver,
     tls_config: Arc<bifrost_proxy::TlsConfig>,
@@ -694,12 +697,21 @@ pub(crate) async fn spawn_managed_proxy_task(
         .with_rules(rules)
         .with_push_manager(push_manager);
     let listener = server.bind(addr).await?;
+    if let Some(extra) = extra.as_ref() {
+        extra.persist_profile().await?;
+    }
     let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
 
     let task = tokio::spawn(async move {
-        server
-            .run_with_listener_ready(listener, Some(ready_tx))
-            .await
+        let main = server.run_with_listener_ready(listener, Some(ready_tx));
+        if let Some(extra) = extra {
+            tokio::select! {
+                result = main => result,
+                result = extra.serve(&server) => result,
+            }
+        } else {
+            main.await
+        }
     });
 
     match ready_rx.await {
@@ -1202,6 +1214,7 @@ pub fn run_start(
     app_intercept_include: Option<String>,
     unsafe_ssl: bool,
     super_performance_mode: bool,
+    process_attribution: Option<bifrost_storage::ProcessAttribution>,
     enable_badge_injection: bool,
     disable_badge_injection: bool,
     no_disconnect_on_config_change: bool,
@@ -1214,7 +1227,11 @@ pub fn run_start(
     cli_proxy_no_proxy: Option<String>,
     yes: bool,
     no_tray: bool,
+    listeners: crate::cli::listeners::ListenerArgs,
 ) -> bifrost_core::Result<()> {
+    let no_system_proxy = no_system_proxy || (listeners.enabled() && !system_proxy);
+    let no_tray = no_tray || listeners.enabled();
+    let skip_cert_check = skip_cert_check || listeners.enabled();
     let bifrost_dir = get_bifrost_dir()?;
     set_data_dir(bifrost_dir.clone());
     let automatic_recovery = automatic_proxy_recovery_launch();
@@ -1324,6 +1341,10 @@ pub fn run_start(
         ensure_automatic_recovery_not_stopped(&bifrost_dir, true)?;
     }
     let config_manager = ConfigManager::new(bifrost_dir.clone())?;
+    config_manager.attribution.initialize(
+        process_attribution,
+        std::env::var("BIFROST_PROCESS_ATTRIBUTION").ok().as_deref(),
+    );
     let stored_config = futures::executor::block_on(config_manager.config());
     log_startup_phase("config_manager.open", phase_started_at);
 
@@ -1344,8 +1365,13 @@ pub fn run_start(
     } else {
         stored_config.access.allow_lan
     };
+    let profile = listeners.profile(&bifrost_dir, stored_config.vpn.clone())?;
     let userpass_auth = if proxy_user.is_empty() {
-        stored_config.access.userpass.clone()
+        stored_config
+            .access
+            .userpass
+            .clone()
+            .or_else(|| profile.as_ref().map(|p| p.proxy_auth()))
     } else {
         Some(UserPassAuthConfig {
             enabled: true,
@@ -1488,7 +1514,7 @@ pub fn run_start(
     }
     if effective_super_performance_mode {
         println!(
-            "Super performance mode: enabled (traffic records and body/frame storage disabled)"
+            "Super performance mode: enabled (live metadata and usage in memory, no body or frame capture)"
         );
     }
 
@@ -1514,7 +1540,7 @@ pub fn run_start(
                 "  {} {}://{}",
                 rule.pattern,
                 rule.protocol.to_str(),
-                rule.value
+                display_rule_value(rule.protocol, &rule.value)
             );
         }
     }
@@ -1578,6 +1604,7 @@ pub fn run_start(
                 log_dir.clone(),
                 log_retention_days,
                 log_level,
+                profile,
             );
             if daemon_result.is_ok() {
                 if let Some(guard) = restart_handoff_guard.as_mut() {
@@ -1619,6 +1646,7 @@ pub fn run_start(
             log_level,
             skip_cert_check,
             yes,
+            profile,
         );
         if foreground_result.is_ok() {
             if let Some(guard) = restart_handoff_guard.as_mut() {
@@ -1651,7 +1679,9 @@ pub fn run_foreground(
     log_level: &str,
     skip_cert_check: bool,
     yes: bool,
+    profile: Option<bifrost_proxy::VpnProfile>,
 ) -> bifrost_core::Result<()> {
+    let listener_mode = profile.as_ref().map(|p| p.mode);
     let automatic_recovery = automatic_proxy_recovery_launch();
     std::env::remove_var("BIFROST_SYSTEM_PROXY_INTENT_REVISION_INTERNAL");
     let pid = std::process::id();
@@ -2129,11 +2159,12 @@ pub fn run_foreground(
             for (k, v) in inline_values {
                 merged_values.entry(k).or_insert(v);
             }
-            let resolver: SharedDynamicRulesResolver = Arc::new(DynamicRulesResolver::new(
+            let resolver: SharedDynamicRulesResolver = Arc::new(DynamicRulesResolver::with_data_dir(
                 cli_rules,
                 stored_rules,
                 merged_values,
-            ));
+                Some(shared_config_manager.data_dir().to_path_buf()),
+            ).with_attribution(shared_config_manager.attribution.clone()));
             log_startup_phase("rules_resolver.init", phase_started_at);
 
             log_resolver_rules(&resolver);
@@ -2209,6 +2240,7 @@ pub fn run_foreground(
             ensure_automatic_recovery_not_stopped(&bifrost_dir, automatic_recovery)?;
             verify_restart_admission(&bifrost_dir, false)?;
             let mut listener_task = spawn_managed_proxy_task(
+                bifrost_proxy::ExtraListeners::bind_profile(&bifrost_dir,profile,&admin_state_arc).await?,
                 config.clone(),
                 resolver.clone(),
                 tls_config.clone(),
@@ -2226,7 +2258,7 @@ pub fn run_foreground(
             )
             .with_system_proxy(enable_system_proxy, system_proxy_bypass.clone())
             .with_system_proxy_config_revision(system_proxy_config_revision)
-            .with_health_port(health_port);
+            .with_health_port(health_port).with_listener_mode(listener_mode);
             ensure_automatic_recovery_not_stopped(&bifrost_dir, automatic_recovery)?;
             crate::process::write_runtime_info_guarded(&runtime_info, || {
                 verify_restart_admission(&bifrost_dir, false)?;
@@ -2377,7 +2409,12 @@ pub fn run_foreground(
 
                         let mut next_config = base_config.clone();
                         next_config.port = actual_port;
+                        if bifrost_proxy::ExtraListeners::configured() || listener_mode.is_some() {
+                            let _ = response_tx.send(Err("Restart to change the main port while extra listeners are enabled".to_string()));
+                            continue;
+                        }
                         let next_task = match spawn_managed_proxy_task(
+                            None,
                             next_config,
                             resolver.clone(),
                             tls_config.clone(),
@@ -2455,7 +2492,7 @@ pub fn run_foreground(
                         )
                         .with_system_proxy(enable_system_proxy, system_proxy_bypass.clone())
             .with_system_proxy_config_revision(system_proxy_config_revision)
-                        .with_health_port(health_port);
+                        .with_health_port(health_port).with_listener_mode(listener_mode);
                         if let Err(error) = write_runtime_info(&runtime_info) {
                             tracing::warn!("Failed to update runtime info after port rebind: {}", error);
                         }
@@ -2680,16 +2717,14 @@ fn parse_proxy_users(proxy_users: &[String]) -> bifrost_core::Result<Vec<UserPas
 
     for proxy_user in proxy_users {
         let Some((username, password)) = proxy_user.split_once(':') else {
-            return Err(bifrost_core::BifrostError::Config(format!(
-                "Invalid --proxy-user value '{}', expected USER:PASS",
-                proxy_user
-            )));
+            return Err(bifrost_core::BifrostError::Config(
+                "Invalid --proxy-user value, expected USER:PASS".into(),
+            ));
         };
         if username.is_empty() || password.is_empty() {
-            return Err(bifrost_core::BifrostError::Config(format!(
-                "Invalid --proxy-user value '{}', username and password must be non-empty",
-                proxy_user
-            )));
+            return Err(bifrost_core::BifrostError::Config(
+                "Invalid --proxy-user value, username and password must be non-empty".into(),
+            ));
         }
         if !usernames.insert(username.to_string()) {
             return Err(bifrost_core::BifrostError::Config(format!(
@@ -2856,7 +2891,9 @@ pub fn run_daemon(
     log_dir: PathBuf,
     log_retention_days: u32,
     log_level: &str,
+    profile: Option<bifrost_proxy::VpnProfile>,
 ) -> bifrost_core::Result<()> {
+    let listener_mode = profile.as_ref().map(|p| p.mode);
     if cfg!(target_os = "macos") {
         return run_daemon_via_exec(&config, &config_manager, &log_dir, log_retention_days);
     }
@@ -3088,7 +3125,7 @@ pub fn run_daemon(
                 )
                 .with_system_proxy(enable_system_proxy, system_proxy_bypass.clone())
             .with_system_proxy_config_revision(system_proxy_config_revision)
-                .with_health_port(health_port);
+                .with_health_port(health_port).with_listener_mode(listener_mode);
                 write_runtime_info(&runtime_info).expect("Failed to write runtime info");
                 #[cfg(target_os = "macos")]
                 spawn_system_proxy_launchd_install_task(bifrost_dir.clone(), enable_system_proxy);
@@ -3339,11 +3376,12 @@ pub fn run_daemon(
                     for (k, v) in inline_values {
                         merged_values.entry(k).or_insert(v);
                     }
-                    let resolver: SharedDynamicRulesResolver = Arc::new(DynamicRulesResolver::new(
+                    let resolver: SharedDynamicRulesResolver = Arc::new(DynamicRulesResolver::with_data_dir(
                         cli_rules,
                         stored_rules,
                         merged_values,
-                    ));
+                        Some(shared_config_manager.data_dir().to_path_buf()),
+                    ).with_attribution(shared_config_manager.attribution.clone()));
 
                     log_resolver_rules(&resolver);
 
@@ -3462,6 +3500,7 @@ pub fn run_daemon(
                     let listener_access_control = server.access_control().clone();
                     ensure_automatic_recovery_not_stopped(&bifrost_dir, automatic_recovery)?;
             let mut listener_task = spawn_managed_proxy_task(
+                bifrost_proxy::ExtraListeners::bind_profile(&bifrost_dir,profile,&admin_state_arc).await?,
                         listener_config,
                         resolver.clone(),
                         tls_config.clone(),
@@ -3713,7 +3752,7 @@ fn log_resolver_rules(resolver: &DynamicRulesResolver) {
                 index = idx + 1,
                 pattern = %rule.pattern,
                 protocol = %rule.protocol.to_str(),
-                value = %rule.value,
+                value = %display_rule_value(rule.protocol,&rule.value),
                 "CLI rule"
             );
         }
@@ -4015,8 +4054,13 @@ fn spawn_rules_watcher_task(
     admin_state: Arc<AdminState>,
     temporary_port_manager: Option<Arc<crate::commands::port::CliTemporaryPortManager>>,
 ) -> tokio::task::JoinHandle<()> {
+    let receiver = config_manager.map(|config| {
+        let receiver = config.subscribe();
+        admin_state.register_rule_publisher();
+        receiver
+    });
     tokio::spawn(async move {
-        let Some(config_manager) = config_manager else {
+        let Some(mut receiver) = receiver else {
             tracing::warn!(
                 target: "bifrost_cli::rules",
                 "ConfigManager not available, rules hot-reload disabled"
@@ -4024,7 +4068,6 @@ fn spawn_rules_watcher_task(
             return;
         };
 
-        let mut receiver = config_manager.subscribe();
         tracing::info!(
             target: "bifrost_cli::rules",
             "rules hot-reload watcher started"
@@ -4043,6 +4086,7 @@ fn spawn_rules_watcher_task(
                             "config change event received, reloading rules"
                         );
 
+                        let published = admin_state.begin_rule_publication();
                         let (new_stored_rules, inline_values) = {
                             let valid_dirs = resolve_valid_group_dirs(&admin_state);
                             load_stored_rules(&rules_storage, Some(&valid_dirs))
@@ -4056,6 +4100,7 @@ fn spawn_rules_watcher_task(
                         }
 
                         resolver.update_stored_rules(new_stored_rules, new_values);
+                        published();
                         admin_state.refresh_badge_rules_cache();
                         if let Some(manager) = &temporary_port_manager {
                             manager.reload_all().await;
@@ -4892,6 +4937,7 @@ mod tests {
         let users = vec!["invalid".to_string()];
         let err = parse_proxy_users(&users).unwrap_err();
         assert!(format!("{err}").contains("expected USER:PASS"));
+        assert!(!format!("{err}").contains("invalid"));
     }
 
     #[test]
@@ -5333,6 +5379,7 @@ mod coverage_boost {
         ));
 
         let err = spawn_managed_proxy_task(
+            None,
             config,
             resolver,
             tls_config,

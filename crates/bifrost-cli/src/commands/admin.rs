@@ -56,7 +56,12 @@ pub fn handle_admin_command(action: AdminCommands) -> Result<()> {
         AdminCommands::Remote { action } => {
             let db = open_auth_db()?;
             match action {
-                AdminRemoteCommands::Enable => {
+                AdminRemoteCommands::Enable { https_only, http } => {
+                    if https_only && !cfg!(any(target_os = "linux", target_os = "macos")) {
+                        return Err(BifrostError::Config(
+                            "Admin HTTPS requires Linux or macOS".into(),
+                        ));
+                    }
                     if !db.has_password() {
                         println!(
                             "Admin password not set yet. Please set a password to enable remote access."
@@ -67,8 +72,17 @@ pub fn handle_admin_command(action: AdminCommands) -> Result<()> {
                         ensure_username(&db, "admin")?;
                         set_password(&db, &pwd)?;
                     }
-                    db.set_remote_access_enabled(true)?;
+                    if https_only || http {
+                        db.enable_remote_access(https_only)?;
+                    } else {
+                        db.set_remote_access_enabled(true)?;
+                    }
                     println!("Remote admin access: enabled");
+                    if db.remote_access_mode()
+                        == bifrost_admin::admin_auth_db::RemoteAccessMode::HttpsOnly
+                    {
+                        println!("Transport: HTTPS only");
+                    }
                 }
                 AdminRemoteCommands::Disable => {
                     db.set_remote_access_enabled(false)?;
@@ -82,6 +96,11 @@ pub fn handle_admin_command(action: AdminCommands) -> Result<()> {
                         "Remote admin access: {}",
                         if enabled { "enabled" } else { "disabled" }
                     );
+                    if db.remote_access_mode()
+                        == bifrost_admin::admin_auth_db::RemoteAccessMode::HttpsOnly
+                    {
+                        println!("Transport: HTTPS only");
+                    }
                     println!("Admin username: {}", username.trim());
                     println!(
                         "Admin password: {}",
@@ -185,7 +204,7 @@ fn handle_client_admin_command(action: AdminCommands) -> Result<()> {
     let client = super::config::client::ConfigApiClient::new("127.0.0.1", 9900);
     match action {
         AdminCommands::Remote {
-            action: AdminRemoteCommands::Enable,
+            action: AdminRemoteCommands::Enable { .. },
         } => Err(BifrostError::Config(
             "remote access must be enabled locally on the target before Client login".to_string(),
         )),

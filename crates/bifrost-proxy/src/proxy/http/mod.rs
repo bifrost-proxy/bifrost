@@ -2,6 +2,7 @@ mod body_metadata;
 pub mod breakpoint;
 mod devtools;
 pub mod handler;
+pub(crate) mod proxy_transport;
 mod scripts;
 mod tunnel;
 mod websocket;

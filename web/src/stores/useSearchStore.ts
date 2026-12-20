@@ -6,10 +6,8 @@ import type {
   SearchResultItem,
   SearchResponse,
   SearchRequest,
-  TrafficSummary,
-  TrafficSummaryCompact,
 } from "../types";
-import { TrafficFlags } from "../types";
+export { compactTrafficSummaryToTrafficSummary as compactToSummary } from "./trafficRecordModel";
 import { apiFetch } from "../api/apiFetch";
 
 type SearchStreamEvent =
@@ -562,38 +560,3 @@ export const useSearchStore = create<SearchState>()(
     },
   ),
 );
-
-export const compactToSummary = (c: TrafficSummaryCompact): TrafficSummary => {
-  return {
-    id: c.id,
-    sequence: c.seq,
-    timestamp: c.ts,
-    method: c.m,
-    host: c.h,
-    path: c.p,
-    status: c.s,
-    content_type: c.ct || null,
-    request_size: c.req_sz,
-    response_size: c.res_sz,
-    upload_bytes: c.up ?? c.req_sz,
-    download_bytes: c.down ?? c.res_sz,
-    duration_ms: c.dur,
-    protocol: c.proto,
-    client_ip: c.cip,
-    client_app: c.capp || undefined,
-    client_pid: c.cpid || undefined,
-    account_name: c.acct || undefined,
-    is_tunnel: (c.flags & TrafficFlags.IS_TUNNEL) !== 0,
-    is_websocket: (c.flags & TrafficFlags.IS_WEBSOCKET) !== 0,
-    is_sse: (c.flags & TrafficFlags.IS_SSE) !== 0,
-    is_h3: (c.flags & TrafficFlags.IS_H3) !== 0,
-    has_rule_hit: (c.flags & TrafficFlags.HAS_RULE_HIT) !== 0,
-    matched_rule_count: c.rc || 0,
-    matched_protocols: c.rp || [],
-    frame_count: c.fc,
-    socket_status: c.ss || undefined,
-    url: `${c.proto === "https" ? "https" : "http"}://${c.h}${c.p}`,
-    start_time: c.st,
-    end_time: c.et || undefined,
-  };
-};

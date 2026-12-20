@@ -5,6 +5,7 @@ use bifrost_core::{BifrostError, Result};
 use tokio::sync::{broadcast, RwLock};
 use tracing::info;
 
+use self::state_writer::StateWriter;
 use crate::config_file::{
     lock_config_file, read_optional_system_proxy_config, replace_config_file,
 };
@@ -23,6 +24,8 @@ use crate::{
     MAX_TRAFFIC_MAX_RECORDS, MIN_BREAKPOINT_TIMEOUT_MS, MIN_TRAFFIC_MAX_DB_SIZE_BYTES,
     MIN_TRAFFIC_MAX_RECORDS,
 };
+
+mod state_writer;
 
 pub type SharedConfigManager = Arc<ConfigManager>;
 
@@ -67,11 +70,12 @@ impl ConfigChangeEvent {
 }
 
 pub struct ConfigManager {
+    pub attribution: Arc<crate::AttributionSettings>,
     data_dir: PathBuf,
     config: RwLock<UnifiedConfig>,
     rules_storage: RwLock<RulesStorage>,
     values_storage: RwLock<ValuesStorage>,
-    state_manager: RwLock<StateManager>,
+    state_manager: Arc<StateWriter>,
     change_notifier: broadcast::Sender<ConfigChangeEvent>,
 }
 
@@ -113,10 +117,13 @@ impl ConfigManager {
 
         Ok(Self {
             data_dir,
+            attribution: Arc::new(crate::AttributionSettings::new(
+                config.traffic.process_attribution,
+            )),
             config: RwLock::new(config),
             rules_storage: RwLock::new(rules_storage),
             values_storage: RwLock::new(values_storage),
-            state_manager: RwLock::new(state_manager),
+            state_manager: Arc::new(StateWriter::new(state_manager)),
             change_notifier,
         })
     }
@@ -137,13 +144,48 @@ impl ConfigManager {
         self.config.try_read().ok().map(|g| g.clone())
     }
 
+    /// Only copy the per-listener transport settings on the handshake path.
+    pub async fn vpn_quic(&self) -> crate::VpnQuic {
+        self.config
+            .read()
+            .await
+            .vpn
+            .as_ref()
+            .map(|v| v.quic)
+            .unwrap_or_default()
+    }
+
+    /// Serialize QUIC and port updates under the same lock. Publish only after saving.
+    pub async fn replace_vpn_quic(
+        &self,
+        expected: crate::VpnQuic,
+        value: crate::VpnQuic,
+    ) -> Result<bool> {
+        value
+            .validate()
+            .map_err(|e| BifrostError::Config(e.into()))?;
+        let mut config = self.config.write().await;
+        if config.vpn.as_ref().map(|v| v.quic).unwrap_or_default() != expected {
+            return Ok(false);
+        }
+        let mut next = config.clone();
+        next.vpn.get_or_insert_with(Default::default).quic = value;
+        self.save_config(&next)?;
+        *config = next;
+        Ok(true)
+    }
+
     pub async fn update_config<F>(&self, f: F) -> Result<()>
     where
         F: FnOnce(&mut UnifiedConfig),
     {
         let mut config = self.config.write().await;
-        f(&mut config);
-        self.save_config(&config)?;
+        let mut next = config.clone();
+        f(&mut next);
+        self.save_config(&next)?;
+        self.attribution
+            .set_default(next.traffic.process_attribution);
+        *config = next;
         Ok(())
     }
 
@@ -339,7 +381,11 @@ impl ConfigManager {
         &self,
         update: TrafficConfigUpdate,
     ) -> Result<TrafficConfig> {
-        let mut config = self.config.write().await;
+        let mut stored = self.config.write().await;
+        let mut config = stored.clone();
+        if let Some(mode) = update.process_attribution {
+            config.traffic.process_attribution = mode;
+        }
 
         if let Some(max_records) = update.max_records {
             if !(MIN_TRAFFIC_MAX_RECORDS..=MAX_TRAFFIC_MAX_RECORDS).contains(&max_records) {
@@ -410,11 +456,13 @@ impl ConfigManager {
         }
 
         self.save_config(&config)?;
+        self.attribution
+            .set_default(config.traffic.process_attribution);
+        *stored = config;
         let _ = self
             .change_notifier
             .send(ConfigChangeEvent::TrafficConfigChanged);
-
-        Ok(config.traffic.clone())
+        Ok(stored.traffic.clone())
     }
 
     pub async fn update_sandbox_config(
@@ -628,34 +676,33 @@ impl ConfigManager {
     }
 
     pub async fn enable_rule_group(&self, name: &str) -> Result<()> {
-        let mut state = self.state_manager.write().await;
-        state.enable_group(name);
-        state.save()?;
+        self.state_manager
+            .update(|state| state.enable_group(name))
+            .await?;
         let _ = self.change_notifier.send(ConfigChangeEvent::StateChanged);
         Ok(())
     }
 
     pub async fn disable_rule_group(&self, name: &str) -> Result<()> {
-        let mut state = self.state_manager.write().await;
-        state.disable_group(name);
-        state.save()?;
+        self.state_manager
+            .update(|state| state.disable_group(name))
+            .await?;
         let _ = self.change_notifier.send(ConfigChangeEvent::StateChanged);
         Ok(())
     }
 
     pub async fn is_rule_group_enabled(&self, name: &str) -> bool {
-        let state = self.state_manager.read().await;
-        state.is_group_enabled(name)
+        self.state_manager
+            .read(|state| state.is_group_enabled(name))
     }
 
     pub async fn enabled_rule_groups(&self) -> Vec<String> {
-        let state = self.state_manager.read().await;
-        state.enabled_groups()
+        self.state_manager.read(|state| state.enabled_groups())
     }
 
     pub async fn userpass_last_connected_at(&self) -> std::collections::HashMap<String, u64> {
-        let state = self.state_manager.read().await;
-        state.userpass_last_connected_at().clone()
+        self.state_manager
+            .read(|state| state.userpass_last_connected_at().clone())
     }
 
     pub async fn record_userpass_last_connected_at(
@@ -663,10 +710,9 @@ impl ConfigManager {
         username: &str,
         timestamp: u64,
     ) -> Result<()> {
-        let mut state = self.state_manager.write().await;
-        state.set_userpass_last_connected_at(username, timestamp);
-        state.save()?;
-        let _ = self.change_notifier.send(ConfigChangeEvent::StateChanged);
+        if self.state_manager.record(username, timestamp).await? {
+            let _ = self.change_notifier.send(ConfigChangeEvent::StateChanged);
+        }
         Ok(())
     }
 
@@ -674,9 +720,9 @@ impl ConfigManager {
         &self,
         timestamps: std::collections::HashMap<String, u64>,
     ) -> Result<()> {
-        let mut state = self.state_manager.write().await;
-        state.replace_userpass_last_connected_at(timestamps);
-        state.save()?;
+        self.state_manager
+            .update(|state| state.replace_userpass_last_connected_at(timestamps))
+            .await?;
         let _ = self.change_notifier.send(ConfigChangeEvent::StateChanged);
         Ok(())
     }
@@ -778,6 +824,7 @@ impl ConfigManager {
         use crate::unified_config::*;
 
         UnifiedConfig {
+            vpn: None,
             server: ServerConfig {
                 socks5_auth: None,
                 timeout_secs: 30,
@@ -831,6 +878,7 @@ impl ConfigManager {
                 max_body_buffer_size: legacy.traffic.max_body_buffer_size,
                 max_body_probe_size: 64 * 1024,
                 super_performance_mode: legacy.traffic.super_performance_mode,
+                process_attribution: Default::default(),
                 binary_traffic_performance_mode: true,
                 file_retention_days: legacy.traffic.file_retention_days,
                 sse_stream_flush_bytes: legacy.traffic.sse_stream_flush_bytes,
@@ -918,17 +966,18 @@ impl Clone for ConfigManager {
             futures::executor::block_on(async { self.rules_storage.read().await.clone() });
         let values_storage =
             futures::executor::block_on(async { self.values_storage.read().await.clone() });
-        let state_manager =
-            futures::executor::block_on(async { self.state_manager.read().await.clone() });
 
         let (change_notifier, _) = broadcast::channel(100);
 
         Self {
             data_dir: self.data_dir.clone(),
+            attribution: Arc::new(crate::AttributionSettings::new(
+                config.traffic.process_attribution,
+            )),
             config: RwLock::new(config),
             rules_storage: RwLock::new(rules_storage),
             values_storage: RwLock::new(values_storage),
-            state_manager: RwLock::new(state_manager),
+            state_manager: self.state_manager.clone(),
             change_notifier,
         }
     }

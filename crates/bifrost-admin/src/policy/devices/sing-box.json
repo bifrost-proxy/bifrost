@@ -1,0 +1,243 @@
+{
+  "log": {
+    "level": "info",
+    "timestamp": true
+  },
+  "experimental": {
+    "cache_file": {
+      "enabled": true,
+      "store_fakeip": true,
+      "cache_id": ""
+    }
+  },
+  "dns": {
+    "servers": [
+      {
+        "type": "https",
+        "tag": "CN-DNS",
+        "server": "223.5.5.5",
+        "tls": {
+          "server_name": "dns.alidns.com"
+        }
+      },
+      {
+        "type": "https",
+        "tag": "Global-DNS",
+        "server": "1.1.1.1",
+        "tls": {
+          "server_name": "cloudflare-dns.com"
+        },
+        "detour": "gateway"
+      },
+      {
+        "type": "fakeip",
+        "tag": "Domain-IP",
+        "inet4_range": "198.18.0.0/15",
+        "inet6_range": "2001:2::/48"
+      },
+      {
+        "type": "local",
+        "tag": "System-DNS"
+      }
+    ],
+    "rules": [
+      {
+        "rule_set": "account-ipv4",
+        "query_type": [
+          "AAAA",
+          "HTTPS",
+          "SVCB"
+        ],
+        "action": "predefined",
+        "rcode": "NOERROR"
+      },
+      {
+        "rule_set": "account-fakeip",
+        "query_type": [
+          "A",
+          "AAAA"
+        ],
+        "action": "route",
+        "server": "Domain-IP"
+      },
+      {
+        "rule_set": "account-fakeip",
+        "query_type": [
+          "HTTPS",
+          "SVCB"
+        ],
+        "action": "predefined",
+        "rcode": "NOERROR"
+      },
+      {
+        "rule_set": "account-cn",
+        "action": "route",
+        "server": "CN-DNS"
+      },
+      {
+        "rule_set": "account-global",
+        "action": "route",
+        "server": "Global-DNS"
+      },
+      {
+        "rule_set": "account-system",
+        "action": "route",
+        "server": "System-DNS"
+      },
+      {
+        "rule_set": "account-local",
+        "action": "route",
+        "server": "CN-DNS"
+      },
+      {
+        "rule_set": "account-gateway",
+        "action": "route",
+        "server": "Global-DNS"
+      },
+      {
+        "rule_set": "policy-local",
+        "action": "route",
+        "server": "CN-DNS"
+      },
+      {
+        "rule_set": "policy-ipv4",
+        "query_type": [
+          "AAAA",
+          "HTTPS",
+          "SVCB"
+        ],
+        "action": "predefined",
+        "rcode": "NOERROR"
+      },
+      {
+        "rule_set": "policy-ipv4",
+        "query_type": [
+          "A"
+        ],
+        "action": "route",
+        "server": "Global-DNS"
+      },
+      {
+        "rule_set": "policy-fakeip",
+        "query_type": [
+          "A",
+          "AAAA"
+        ],
+        "action": "route",
+        "server": "Domain-IP"
+      },
+      {
+        "rule_set": "policy-fakeip",
+        "query_type": [
+          "HTTPS",
+          "SVCB"
+        ],
+        "action": "predefined",
+        "rcode": "NOERROR"
+      },
+      {
+        "rule_set": "policy-gateway",
+        "action": "route",
+        "server": "Global-DNS"
+      }
+    ],
+    "final": "CN-DNS",
+    "strategy": "prefer_ipv4",
+    "reverse_mapping": true
+  },
+  "inbounds": [
+    {
+      "type": "tun",
+      "tag": "iPhone",
+      "address": [
+        "172.19.0.1/30",
+        "fdfe:dcba:9876::1/126"
+      ],
+      "auto_route": true,
+      "mtu": 1400
+    }
+  ],
+  "route": {
+    "rule_set": [],
+    "rules": [
+      {
+        "port": 53,
+        "action": "hijack-dns"
+      },
+      {
+        "action": "sniff"
+      },
+      {
+        "protocol": "dns",
+        "action": "hijack-dns"
+      },
+      {
+        "rule_set": "account-reject",
+        "action": "reject"
+      },
+      {
+        "ip_is_private": true,
+        "action": "route",
+        "outbound": "DIRECT"
+      },
+      {
+        "rule_set": "account-tcp",
+        "network": "udp",
+        "port": 443,
+        "action": "reject"
+      },
+      {
+        "rule_set": "account-local",
+        "action": "route",
+        "outbound": "DIRECT"
+      },
+      {
+        "type": "logical",
+        "mode": "and",
+        "rules": [
+          {
+            "rule_set": "policy-tcp",
+            "network": "udp",
+            "port": 443
+          },
+          {
+            "rule_set": "account-allow-quic",
+            "invert": true
+          }
+        ],
+        "action": "reject"
+      },
+      {
+        "rule_set": "account-gateway",
+        "action": "route",
+        "outbound": "gateway"
+      },
+      {
+        "rule_set": "policy-local",
+        "action": "route",
+        "outbound": "DIRECT"
+      },
+      {
+        "rule_set": "policy-gateway",
+        "action": "route",
+        "outbound": "gateway"
+      }
+    ],
+    "final": "DIRECT",
+    "default_domain_resolver": "CN-DNS",
+    "auto_detect_interface": true
+  },
+  "http_clients": [
+    {
+      "tag": "rules-gateway",
+      "detour": "gateway"
+    }
+  ],
+  "outbounds": [
+    {
+      "type": "direct",
+      "tag": "DIRECT",
+      "domain_resolver": "CN-DNS"
+    }
+  ]
+}

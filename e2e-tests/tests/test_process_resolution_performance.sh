@@ -86,11 +86,12 @@ wait_upstream_ready() {
 }
 
 start_fixture() {
-    TEST_DATA_DIR="$(mktemp -d)"
+    TEST_DATA_DIR="$(mktemp -d "${TMPDIR:-/tmp}/.bifrost-e2e-process.XXXXXX")"
     mark_e2e_data_root "$TEST_DATA_DIR"
 
-    python3 -m http.server "$UPSTREAM_PORT" --bind 127.0.0.1 \
-        --directory "$TEST_DATA_DIR" >"${TEST_DATA_DIR}/upstream.log" 2>&1 &
+    BIFROST_E2E_ATTRIBUTION_PORT="$PROXY_PORT" \
+        python3 "$PROJECT_DIR/e2e-tests/mock_servers/process_resolution_origin.py" "$UPSTREAM_PORT" \
+        >"${TEST_DATA_DIR}/upstream.log" 2>&1 &
     UPSTREAM_PID=$!
     wait_upstream_ready
 
@@ -106,7 +107,7 @@ start_fixture() {
 }
 
 read_diagnostics() {
-    curl -fsS "http://127.0.0.1:${PROXY_PORT}/_bifrost/api/diagnostics/process-resolver"
+    python3 "$PROJECT_DIR/e2e-tests/mock_servers/process_resolution_origin.py" --diagnostics "$PROXY_PORT"
 }
 
 main() {
@@ -215,10 +216,26 @@ main() {
     if [[ "$CACHE_STRESS_COUNT" -gt 0 ]]; then
         local before_stress after_stress evictions_delta expired_delta peak_entries current_entries
         before_stress="$(read_diagnostics)"
-        seq "$CACHE_STRESS_COUNT" | xargs -P "$CONCURRENCY" -I{} \
-            curl --noproxy "" -fsS -o /dev/null \
-            -x "http://127.0.0.1:${PROXY_PORT}" \
-            "http://127.0.0.1:${UPSTREAM_PORT}/?cache-stress={}"
+        # A loopback request uses two TCP connections. Give Darwin time to
+        # recycle ephemeral ports between batches without reducing concurrency.
+        local begin=1 end batch="$CACHE_STRESS_COUNT"
+        if [[ "$(uname -s)" == Darwin ]]; then
+            batch=1600
+        fi
+        while [[ "$begin" -le "$CACHE_STRESS_COUNT" ]]; do
+            end=$((begin + batch - 1))
+            if [[ "$end" -gt "$CACHE_STRESS_COUNT" ]]; then
+                end="$CACHE_STRESS_COUNT"
+            fi
+            seq "$begin" "$end" | xargs -P "$CONCURRENCY" -I{} \
+                curl --noproxy "" -fsS -o /dev/null \
+                -x "http://127.0.0.1:${PROXY_PORT}" \
+                "http://127.0.0.1:${UPSTREAM_PORT}/?cache-stress={}"
+            begin=$((end + 1))
+            if [[ "$begin" -le "$CACHE_STRESS_COUNT" ]]; then
+                sleep 7
+            fi
+        done
         after_stress="$(read_diagnostics)"
         evictions_delta=$((
             $(jq -r '.connection_cache_evictions_total' <<<"$after_stress") -

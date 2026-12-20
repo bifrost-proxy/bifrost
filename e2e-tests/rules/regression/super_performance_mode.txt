@@ -1,0 +1,1 @@
+super-performance.local host://127.0.0.1:__ECHO_HTTP_PORT__ resHeaders://X-Bifrost-Super-Mode=on

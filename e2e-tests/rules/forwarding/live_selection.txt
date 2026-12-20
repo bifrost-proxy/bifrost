@@ -1,0 +1,7 @@
+# Warm both groups once. Later saves only change the binding of switch.test.
+enable://autoSelect
+blue node://http://127.0.0.1:BLUE_PORT
+green node://http://127.0.0.1:GREEN_PORT
+blue.test select://blue
+green.test select://green
+switch.test select://BINDING

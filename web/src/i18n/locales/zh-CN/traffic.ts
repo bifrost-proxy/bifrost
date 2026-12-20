@@ -10,9 +10,7 @@ const zhCN: Record<keyof typeof en, string> = {
   "page.openDetailWindowFailed": "打开详情窗口失败",
   "page.filteringHistory": "正在筛选历史记录...",
   "page.loadingNetwork": "正在加载网络...",
-  "page.superPerformanceTitle": "已开启极致性能模式",
-  "page.superPerformanceDescription":
-    "Bifrost 仍在处理代理规则，但不会保存流量记录、正文、WebSocket 帧和数据库更新。关闭该模式后即可重新查看网络流量。",
+  "page.superPerformanceDescription": "超级性能模式下，请求信息仅保留在内存中，不缓存正文或帧内容。",
   "page.openPerformanceSettings": "打开性能设置",
 
   // Traffic table columns
@@ -28,6 +26,13 @@ const zhCN: Record<keyof typeof en, string> = {
   "column.method": "方法",
   "column.status": "状态",
   "column.client": "客户端",
+  "column.device": "设备",
+  "column.upload": "上行",
+  "column.download": "下行",
+  "table.flowOpen": "连接中",
+  "table.flowClosed": "已关闭",
+  "filterBar.field.uploadBytes": "上行字节",
+  "filterBar.field.downloadBytes": "下行字节",
   "column.account": "账号",
   "column.port": "端口",
   "column.rules": "规则",

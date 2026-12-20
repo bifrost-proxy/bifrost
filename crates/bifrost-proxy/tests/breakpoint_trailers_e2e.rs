@@ -134,9 +134,9 @@ async fn run_trailers_regression(
             }});
             let _ = hyper::server::conn::http2::Builder::new(TokioExecutor::new()).serve_connection(TokioIo::new(tls), service).await;
         });
-        let reserve = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let proxy_port = reserve.local_addr().unwrap().port();
-        drop(reserve);
+        // Keep ownership through startup so parallel cases cannot reach each other's breakpoints.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_port = listener.local_addr().unwrap().port();
         let state = Arc::new(AdminState::new(proxy_port));
         state.breakpoint_manager.update_settings(BreakpointSettings { enabled:true,max_body_bytes:if small_budget { 1 } else { 1024 } });
         let proxy_tls = Arc::new(bifrost_proxy::TlsConfig {
@@ -147,11 +147,11 @@ async fn run_trailers_regression(
         });
         let proxy = ProxyServer::new(ProxyConfig {host:"127.0.0.1".into(),port:proxy_port,unsafe_ssl:true,enable_socks:false,..Default::default()})
             .with_tls_config(proxy_tls).with_admin_state_shared(state.clone()).with_rules(Arc::new(ResponseBreakpoint(if request_trailers { "both" } else { "response" }, stalled || small_budget)));
-        let proxy_task = tokio::spawn(async move { proxy.run().await.unwrap(); });
-        for _ in 0..100 {
-            if TcpStream::connect(("127.0.0.1", proxy_port)).await.is_ok() { break; }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
+        let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+        let proxy_task = tokio::spawn(async move {
+            proxy.run_with_listener_ready(listener, Some(ready_tx)).await.unwrap();
+        });
+        ready_rx.await.expect("proxy exited before startup");
         let received = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let client_received = received.clone();
         let client = tokio::spawn(async move {

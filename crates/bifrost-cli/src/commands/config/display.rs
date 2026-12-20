@@ -84,6 +84,21 @@ pub fn print_server_config(server: &ServerConfigResponse) {
     );
 }
 
+pub(super) fn process_attribution_status(perf: &PerformanceConfigResponse) -> String {
+    use bifrost_storage::AttributionSource;
+    let traffic = &perf.traffic;
+    let default = traffic.process_attribution;
+    let effective = traffic.process_attribution_effective;
+    let source = match traffic.process_attribution_source {
+        AttributionSource::Settings => "settings",
+        AttributionSource::Rule => "rule",
+        AttributionSource::Environment => "environment",
+        AttributionSource::Startup => "startup",
+        AttributionSource::Unsupported => "unsupported",
+    };
+    format!("{default} (effective {effective} via {source})")
+}
+
 pub fn print_traffic_config(perf: &PerformanceConfigResponse) {
     println!("Traffic Configuration");
     println!("  Max Records:          {}", perf.traffic.max_records);
@@ -98,6 +113,10 @@ pub fn print_traffic_config(perf: &PerformanceConfigResponse) {
     println!(
         "  Max Buffer Size:      {}",
         format_size(perf.traffic.max_body_buffer_size)
+    );
+    println!(
+        "  Process attribution   {}",
+        process_attribution_status(perf)
     );
     println!(
         "  Super Performance:    {}",
@@ -259,6 +278,32 @@ mod tests {
         }
     }
 
+    #[test]
+    fn process_attribution_status_matches_the_api_and_distinguishes_saved_from_effective() {
+        use bifrost_storage::{AttributionSource::*, ProcessAttribution::*};
+        let mut perf = sample_perf(false);
+        for source in [Settings, Rule, Environment, Startup, Unsupported] {
+            perf.traffic.process_attribution_source = source;
+            perf.traffic.process_attribution = Full;
+            perf.traffic.process_attribution_effective = PolicyOnly;
+            let label = serde_json::to_value(source).unwrap();
+            assert_eq!(
+                process_attribution_status(&perf),
+                format!(
+                    "full (effective policy-only via {})",
+                    label.as_str().unwrap()
+                )
+            );
+        }
+        perf.traffic.process_attribution_source = Rule;
+        perf.traffic.process_attribution = PolicyOnly;
+        perf.traffic.process_attribution_effective = Full;
+        assert_eq!(
+            process_attribution_status(&perf),
+            "policy-only (effective full via rule)"
+        );
+    }
+
     fn sample_perf(with_stats: bool) -> PerformanceConfigResponse {
         let traffic = TrafficConfig {
             max_records: 1000,
@@ -266,6 +311,9 @@ mod tests {
             max_body_memory_size: 512 * 1024,
             max_body_buffer_size: 10 * 1024 * 1024,
             max_body_probe_size: 64 * 1024,
+            process_attribution: Default::default(),
+            process_attribution_effective: Default::default(),
+            process_attribution_source: Default::default(),
             super_performance_mode: false,
             binary_traffic_performance_mode: true,
             file_retention_days: 3,

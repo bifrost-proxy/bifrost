@@ -1,4 +1,4 @@
-import { useEffect, useState, useCallback, useMemo, useRef, type CSSProperties } from "react";
+import { Activity, useEffect, useLayoutEffect, useState, useCallback, useMemo, useRef, type CSSProperties } from "react";
 import { useSearchParams } from "react-router-dom";
 import { useShallow } from "zustand/react/shallow";
 import {
@@ -9,6 +9,7 @@ import {
 } from "antd";
 import {
   DashboardOutlined,
+  BranchesOutlined,
   CloudOutlined,
   GlobalOutlined,
   KeyOutlined,
@@ -63,6 +64,7 @@ import {
 } from "../../api/cert";
 import type { AppMetrics, HostMetrics, MetricsAggregateSummary } from "../../types";
 import { useWhitelistStore } from "../../stores/useWhitelistStore";
+import PolicyCenter from "../Policy";
 import ProxyTab from "./tabs/ProxyTab";
 import CertificateTab from "./tabs/CertificateTab";
 import MetricsTab from "./tabs/MetricsTab";
@@ -94,6 +96,7 @@ const MAX_BODY_PROBE_SECOND_NEAR_LEFT_LABEL_GAP_PX = 28;
 const VALID_TABS = [
   "proxy",
   "certificate",
+  "policy",
   "metrics",
   "access",
   "performance",
@@ -161,6 +164,18 @@ export default function Settings() {
   const activeTab =
     tabFromUrl && VALID_TABS.includes(tabFromUrl) ? tabFromUrl : DEFAULT_TAB;
 
+  const pageRef = useRef<HTMLDivElement>(null);
+  const subview = activeTab === "metrics" ? searchParams.get("view") : null;
+  useLayoutEffect(() => {
+    const holder = pageRef.current?.querySelector<HTMLElement>(
+      ".settings-tabs > .ant-tabs-content-holder",
+    );
+    if (holder) {
+      holder.scrollTop = 0;
+      holder.scrollLeft = 0;
+    }
+  }, [activeTab, subview]);
+
   const handleTabChange = useCallback(
     (key: string) => {
       setSearchParams(
@@ -200,6 +215,8 @@ export default function Settings() {
   const [breakpointPerfDraft, setBreakpointPerfDraft] =
     useState<BreakpointPerformanceConfig | null>(null);
   const perfUpdateTimers = useRef<Record<string, number>>({});
+  const [appMetricsError, setAppMetricsError] = useState(false);
+  const [hostMetricsError, setHostMetricsError] = useState(false);
   const [appMetrics, setAppMetrics] = useState<AppMetrics[]>([]);
   const [appMetricsSummary, setAppMetricsSummary] = useState<MetricsAggregateSummary>({
     total: 0,
@@ -342,9 +359,11 @@ export default function Settings() {
     setAppMetricsLoading(true);
     try {
       const response = await getAppMetrics();
+      setAppMetricsError(false);
       setAppMetrics(response.items);
       setAppMetricsSummary(response.summary);
     } catch (error) {
+      setAppMetricsError(true);
       if (!suppressRestartErrors && !isConnectionIssueError(error)) {
         console.error("Failed to fetch app metrics");
       }
@@ -357,9 +376,11 @@ export default function Settings() {
     setHostMetricsLoading(true);
     try {
       const response = await getHostMetrics();
+      setHostMetricsError(false);
       setHostMetrics(response.items);
       setHostMetricsSummary(response.summary);
     } catch (error) {
+      setHostMetricsError(true);
       if (!suppressRestartErrors && !isConnectionIssueError(error)) {
         console.error("Failed to fetch host metrics");
       }
@@ -769,6 +790,17 @@ export default function Settings() {
     );
   };
 
+  const handleProcessAttributionChange = (enabled: boolean) => {
+    const mode = enabled ? "full" : "policy-only";
+    updatePerfDraft({ process_attribution: mode });
+    schedulePerformanceUpdate(
+      "process_attribution",
+      { process_attribution: mode },
+      t("settings.perf.processSaved"),
+      t("settings.perf.processFailed"),
+    );
+  };
+
   const handleSuperPerformanceModeChange = (enabled: boolean) => {
     updatePerfDraft({ super_performance_mode: enabled });
     schedulePerformanceUpdate(
@@ -848,6 +880,7 @@ export default function Settings() {
       case "proxy":
         void Promise.all([
           fetchDesktopRuntime(),
+          fetchAppMetricsData(),
           fetchProxySettings(),
           fetchTlsConfigData(),
           fetchProxyAddressInfo(),
@@ -859,13 +892,6 @@ export default function Settings() {
         break;
       case "certificate":
         void Promise.all([fetchCertInfoData(), fetchProxyAddressInfo()]);
-        break;
-      case "metrics":
-        void Promise.all([
-          fetchHistory(3600),
-          fetchAppMetricsData(),
-          fetchHostMetricsData(),
-        ]);
         break;
       case "access":
         void fetchWhitelistStatus();
@@ -889,8 +915,6 @@ export default function Settings() {
     fetchCertInfoData,
     fetchCliProxy,
     fetchDesktopRuntime,
-    fetchHistory,
-    fetchHostMetricsData,
     fetchPerformanceConfig,
     fetchProxyAddressInfo,
     fetchProxySettings,
@@ -1355,6 +1379,15 @@ HTTPS Proxy: 127.0.0.1:${overview?.server.port || 9900}`;
       ),
     },
     {
+      key: "policy",
+      label: (
+        <span>
+          <BranchesOutlined /> {t("app.navPolicy")}
+        </span>
+      ),
+      children: <PolicyCenter />,
+    },
+    {
       key: "certificate",
       label: (
         <span>
@@ -1379,6 +1412,10 @@ HTTPS Proxy: 127.0.0.1:${overview?.server.port || 9900}`;
       ),
       children: (
         <MetricsTab
+          active={activeTab === "metrics"}
+          onHistory={fetchHistory}
+          appError={appMetricsError}
+          hostError={hostMetricsError}
           overview={overview}
           history={activeTab === "metrics" ? history : []}
           memoryPercent={memoryPercent}
@@ -1431,6 +1468,7 @@ HTTPS Proxy: 127.0.0.1:${overview?.server.port || 9900}`;
             activeTab === "performance" &&
             highlightFromUrl === "super-performance-mode"
           }
+          handleProcessAttributionChange={handleProcessAttributionChange}
           handleSuperPerformanceModeChange={handleSuperPerformanceModeChange}
           handleMaxRecordsChange={handleMaxRecordsChange}
           handleMaxDbSizeChange={handleMaxDbSizeChange}
@@ -1518,6 +1556,7 @@ HTTPS Proxy: 127.0.0.1:${overview?.server.port || 9900}`;
 
   return (
     <div
+      ref={pageRef}
       style={{
         padding: "0 16px 0px",
         height: "100%",
@@ -1531,7 +1570,19 @@ HTTPS Proxy: 127.0.0.1:${overview?.server.port || 9900}`;
         style={{ flex: 1, minHeight: 0 }}
         activeKey={activeTab}
         onChange={handleTabChange}
-        items={tabItems}
+        // Keep both forms' drafts, but pause hidden grid breakpoint listeners.
+        items={tabItems.map((item) =>
+          item.key === "proxy" || item.key === "performance"
+            ? {
+                ...item,
+                children: (
+                  <Activity mode={activeTab === item.key ? "visible" : "hidden"}>
+                    {item.children}
+                  </Activity>
+                ),
+              }
+            : item,
+        )}
       />
     </div>
   );

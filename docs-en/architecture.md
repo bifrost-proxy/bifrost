@@ -34,7 +34,7 @@ Bifrost is organized as a Rust workspace plus Web, desktop, documentation, and t
 
 - `bifrost-core`: rule parsing, matchers, and protocol definitions.
 - `bifrost-command`: shared remote invoke command payloads and result models.
-- `bifrost-proxy`: HTTP, HTTPS, SOCKS5, WebSocket, and tunnel handling.
+- `bifrost-proxy`: HTTP, HTTPS, SOCKS5, WebSocket and tunnel handling, plus TCP and UDP support for Shadowsocks and Trojan.
 - `bifrost-tls`: CA generation, dynamic certificate signing, and caching.
 - `bifrost-storage`: persisted config, rules, Values, and state.
 - `bifrost-script`: QuickJS script engine and sandbox runtime.

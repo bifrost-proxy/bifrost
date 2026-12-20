@@ -5,6 +5,8 @@ editLink: false
 ---
 
 > 此页面由 `docs/cli.md` 自动同步生成。
+> **中文** | [English](../en/reference/cli)
+
 # CLI 详细命令
 
 本文档集中说明 `bifrost` CLI 的所有顶层命令、主要子命令、环境变量和规则模板变量。若只想按使用场景快速上手，请先看 [CLI 快速开始](../getting-started/cli-quick-start)。
@@ -39,6 +41,7 @@ bifrost <command> <subcommand> --help
 
 | 命令 | 用途 | 本文档位置 |
 | --- | --- | --- |
+| `account` | 管理代理账号、更新密码、查看及导出 HTTPS 和 Trojan 公开 CA | [代理协议、账号与证书配置](./rules/proxy-setup) |
 | `start` | 启动 HTTP/HTTPS/SOCKS5 代理，可配置 TLS 拦截、系统代理、规则、访问控制 | [`start` 命令](#start-命令) |
 | `stop` / `restart` / `status` | 停止、重启、查看代理状态 | [服务管理](#服务管理) |
 | `rule` | 管理本地规则：新增、更新、启停、排序、查看运行时 active 视图 | [规则管理](#规则管理) |
@@ -149,7 +152,53 @@ api.example.com file://({"literal":"$${host}"})
 
 更多变量、URL 编码、replace 语法和数据对象格式见 [操作符说明](./operations)。
 
+## 设置客户端进程识别
+
+默认的 `full` 会尝试记录发出请求的进程。想减少建连时的额外查询，可用 `bifrost start --process-attribution policy-only`。选项也接受 `full`。启动参数只影响本次运行。原有环境变量 `BIFROST_PROCESS_ATTRIBUTION=policy-only` 或 `full` 仍可使用，修改后需重启进程。
+
+要修改长期默认值，请对正在运行的实例依次尝试以下命令。使用自定义端口时，在 `config` 前加 `--port <端口>`。
+
+```bash
+bifrost config get traffic.process-attribution
+bifrost config set traffic.process-attribution policy-only
+bifrost config show --section traffic --json
+bifrost config set traffic.process-attribution full
+bifrost config reset traffic.process-attribution --yes
+```
+
+`get` 读取保存的默认值，`set` 和 `reset` 写入本地配置，重启后保留。`reset` 恢复出厂值 `full`。在 WebUI 打开 **设置 → 性能 → 默认记录客户端进程**，开关对应同一默认值。下方的「当前生效」同时显示实际模式和来源。在 CLI 的 `show` 输出中，对照 `traffic` 下的三个字段即可排查。
+
+| 字段 | 含义 |
+| --- | --- |
+| `process_attribution` | CLI 和 WebUI 共同保存的默认值 |
+| `process_attribution_effective` | 新请求实际使用的 `full` 或 `policy-only` |
+| `process_attribution_source` | 从高到低依次为规则 `rule`、启动参数 `startup`、环境变量 `environment`、默认设置 `settings` |
+
+在 **规则** 中启用的规则文件里单独写一行 `enable://processInfo` 或 `disable://processInfo` 并保存即可[全局覆盖进程识别](./rules/routing)。规则和设置均可热更新。上层覆盖生效期间，修改默认值只会保存，移除覆盖后采用下一层的最新值。不支持进程查询的平台显示 `unsupported`，实际为 `policy-only`。
+
+`policy-only` 跳过可选查询与后台回填。应用名称、PID、路径和脚本中的 `clientApp` 可能为空。依赖这些字段的脚本请使用 `full`。CONNECT 与 SOCKS5 仍会执行 TLS 应用策略需要的查询，包括默认浏览器列表。macOS 会核验近期进程与实时连接的对应关系。此设置与控制流量采集的 `--super-performance-mode` 相互独立。
+
+## 超级性能模式与实时流量
+
+运行 `bifrost start --super-performance-mode`，或打开 **设置 → 性能 → 超级性能模式**。开关会保存。要恢复新请求的完整采集，在同一位置关闭即可。
+
+**Network** 在内存中保留最近的请求列表、请求头和响应头、耗时、流量大小、命中规则和错误。跳过仅用于查看内容的解码，不缓存正文和帧内容，这些记录不写入流量数据库。转发和改写规则照常执行。原有磁盘历史仍可查看。清空流量、到期、超过条数或约 32 MiB 的元数据预算，以及重启都会移除相应内存记录。请求头和响应头可能含有敏感信息。
+
+开启后，新建的未解密 VPN 转发也会出现在 **Network**。每条 TCP 连接一行，UDP 按会话中的转发目标分行，同一目标的多个数据包累加。用工具栏的 **TCP** 或 **UDP** 缩小范围，再点 **添加筛选条件**，组合客户端 IP、账号、设备、主机、上行字节和下行字节。两个字节条件支持 ≥、=、≤，按原始字节数比较。例如选择 **UDP**，再添加“设备包含 phone”和“下行字节 ≥ 1024”。条件之间取交集。
+
+列表显示本跳的入口 IP、连接建立时的账号与设备、可用的目标域名或 IP，以及连接状态和双向累计量。WireGuard 的入口 IP 为对端地址，悬停还可查看隧道内源地址。未绑定的设备显示“未绑定”。同一 UDP 转发端点复用时仅保留首次识别的目标名。未解密时无法看到网页路径或 HTTP 状态。切换模式只影响新流，清空后旧流不会重建列表记录。
+
+两种模式都可打开 **设置 → 观测 → 流量分析**，按账号、设备、目标网站或 IP、客户端 IP 查看请求数、VPN 流数、上行和下行字节数及最近 3 秒平均速度。从启动或上次清空全部流量开始累计，单独删除记录不会扣减。自动化可读取 `GET /_bifrost/api/metrics/usage`，速率字段的单位为字节/秒。
+
+流量分析默认按设备展示，点击列头可按用量或速度排序。曲线只展示本页最近 60 秒内收到的样本。刷新失败会提示并保留上次快照，权限被拒绝时隐藏数据。点击名称或“查看连接”可带着临时条件打开 Network，和已有筛选叠加。使用“返回流量分析”恢复分组、排序和搜索。临时条件仅在当前页面会话有效，刷新 Network 或复制地址后需重新选择。过期或仅计入用量的流量没有可追溯的记录。
+
+**协议与应用** 集中对比各协议的请求数、活跃连接和收发量，也可查看应用和代理主机统计。**运行状况** 显示代理请求与峰值、保留记录、规则和 CPU、内存趋势。代理计数和流量分析的统计范围不同，请分别查看。
+
+设备名优先取自策略中心签发的设备账号，其次取自已发布的账号绑定。仅凭共享 IP 无法区分设备。未解包的 VPN 流量按 TCP 连接和 UDP 目标计数，仅有目标 IP 时就显示 IP。统计的是当前一跳转发的数据，跨节点相加会重复计算。每个维度最多保留 4,096 个名称，超出的归入“其他”。
+
 ## `start` 命令
+
+启动前可通过 `BIFROST_HTTPS_LISTEN`、`BIFROST_SS_LISTEN` 和 `BIFROST_TROJAN_LISTEN` 分别启用独立的 HTTPS 代理、Shadowsocks 和 Trojan 监听端口。请同时配置相应的认证信息，详见[路由与转发规则](./rules/routing)。
 
 常见示例：
 
@@ -168,7 +217,7 @@ bifrost start --rules "example.com host://127.0.0.1:3000"
 bifrost start --rules-file ./my-rules.txt
 bifrost start --access-mode whitelist --whitelist "192.168.1.100,10.0.0.0/8"
 bifrost start --allow-lan
-bifrost start --proxy-user admin:password123
+bifrost start -H 127.0.0.1 -p 9900 --access-mode local_only --no-system-proxy
 bifrost start --system-proxy
 bifrost start --disable-badge-injection
 bifrost start --enable-badge-injection
@@ -447,6 +496,12 @@ bifrost ca export
 bifrost ca export -o ca.crt
 bifrost ca info
 ```
+
+#### Linux：区分两条证书链路
+
+- **客户端信任 Bifrost**：`bifrost ca info` 用当前 CA 的 DER 对比系统生成的 TLS 证书包。同名 CA、软链接或仅复制到锚点目录都不能证明已受信任。此状态不读取进程级覆盖，也不能代表浏览器、Java 或容器内的独立证书库。
+- **Bifrost 验证上游**：Linux HTTPS/HTTP3 转发在原有 WebPKI 公共根上增加 native 根，排除当前数据目录的抓包 CA。它不是仅使用操作系统根的策略，不会因管理员删除系统中的某个公共根而从 WebPKI 集合删除它。设置 `SSL_CERT_FILE` 或 `SSL_CERT_DIR` 会替换 native 根的默认探测；修改证书后请重启代理，已有连接池和客户端可能保留旧配置。
+- **系统安装**：`bifrost ca install` 会修改系统信任库，只在确认需要时执行。Debian、Ubuntu、Alpine 用 `/usr/local/share/ca-certificates`，SUSE 用 `/etc/pki/trust/anchors`，均由 `update-ca-certificates` 刷新。RHEL/Fedora 用 `/etc/pki/ca-trust/source/anchors`，Arch 用 `/etc/ca-certificates/trust-source/anchors`，均用 `update-ca-trust extract`。请先安装 ca-certificates 和系统工具；NixOS、OSTree 或未知布局请使用系统管理配置。若刷新失败，已复制的证书可能仍在锚点目录，应由管理员检查后再刷新。
 
 ### 规则管理
 

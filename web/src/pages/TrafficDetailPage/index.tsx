@@ -147,7 +147,7 @@ export default function TrafficDetailPage() {
   const styles = useMemo(
     () => ({
       page: {
-        height: "100vh",
+        height: "var(--app-height, 100vh)",
         display: "flex",
         flexDirection: "column" as const,
         overflow: "hidden",
@@ -189,7 +189,7 @@ export default function TrafficDetailPage() {
   );
 
   return (
-    <div style={styles.page}>
+    <div className="standalone-page" style={styles.page}>
       <div style={styles.toolbar}>
         <div style={styles.toolbarLeft}>
           {detachedMode ? (

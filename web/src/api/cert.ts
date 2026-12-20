@@ -1,6 +1,18 @@
 import { get, post } from './client';
 import { buildPublicUrl } from '../runtime';
 
+export interface ProxyCertificate {
+  protocol: 'https' | 'trojan' | 'hysteria2' | 'tuic';
+  address: string;
+  server_name: string;
+  ca_pin: string;
+  ca_pem: string;
+}
+
+export function getProxyCertificates(signal: AbortSignal): Promise<ProxyCertificate[]> {
+  return get<ProxyCertificate[]>('/cert/proxy', { signal });
+}
+
 export interface CertInfo {
   available: boolean;
   status: "not_installed" | "installed_not_trusted" | "installed_and_trusted" | "unknown";

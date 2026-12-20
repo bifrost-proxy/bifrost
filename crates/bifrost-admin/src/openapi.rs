@@ -86,7 +86,10 @@ fn generate_components() -> serde_json::Value {
                     "max_body_memory_size": {"type": "integer"},
                     "max_body_buffer_size": {"type": "integer"},
                     "max_body_probe_size": {"type": "integer"},
-                    "super_performance_mode": {"type": "boolean", "description": "When true, proxy rules still run but traffic records, bodies, frames, WebSocket payloads, and traffic database updates are not persisted."},
+                    "process_attribution": {"type": "string", "enum":["full", "policy-only"], "description":"Saved process metadata default. TLS application policies always take priority over optional attribution."},
+                    "process_attribution_effective": {"type":"string","enum":["full","policy-only"]},
+                    "process_attribution_source": {"type":"string","enum":["settings","environment","startup","rule","unsupported"]},
+                    "super_performance_mode": {"type": "boolean", "description": "Keep rules and in-memory metadata and metrics. Skip traffic persistence, bodies and frames."},
                     "binary_traffic_performance_mode": {"type": "boolean"},
                     "inject_bifrost_badge": {"type": "boolean"},
                     "file_retention_days": {"type": "integer"},
@@ -117,7 +120,8 @@ fn generate_components() -> serde_json::Value {
                     "max_body_memory_size": {"type": "integer"},
                     "max_body_buffer_size": {"type": "integer"},
                     "max_body_probe_size": {"type": "integer"},
-                    "super_performance_mode": {"type": "boolean", "description": "Enable or disable Super Performance Mode."},
+                    "process_attribution": {"type": "string", "enum":["full", "policy-only"], "description":"Saved process metadata default. TLS application policies always take priority over optional attribution."},
+                    "super_performance_mode": {"type": "boolean", "description": "Keep live metadata and usage in memory without traffic DB writes, bodies or frame payloads."},
                     "binary_traffic_performance_mode": {"type": "boolean"},
                     "inject_bifrost_badge": {"type": "boolean"},
                     "file_retention_days": {"type": "integer"},
@@ -1188,6 +1192,25 @@ fn generate_paths() -> serde_json::Value {
                 }
             }
         },
+        "/api/cert/proxy": {
+            "get": {
+                "tags": ["Cert"],
+                "summary": "Public CA certificates of active HTTPS proxy and Trojan listeners",
+                "operationId": "getProxyCertificates",
+                "responses": {"200": {
+                    "description": "Active TLS listeners and their public trust material",
+                    "content": {"application/json": {"schema": {
+                        "type": "array", "items": {"type": "object", "properties": {
+                            "protocol": {"type": "string", "enum": ["https", "trojan"]},
+                            "address": {"type": "string"},
+                            "server_name": {"type": "string"},
+                            "ca_pin": {"type": "string"},
+                            "ca_pem": {"type": "string"}
+                        }}
+                    }}}
+                }}
+            }
+        },
         "/api/cert/install": {
             "post": {
                 "tags": ["Cert"],
@@ -1297,6 +1320,14 @@ fn generate_paths() -> serde_json::Value {
                     {"name": "limit", "in": "query", "schema": {"type": "integer", "default": 50}}
                 ],
                 "responses": {"200": {"description": "Metrics history"}}
+            }
+        },
+        "/api/metrics/usage": {
+            "get": {
+                "tags": ["Metrics"],
+                "summary": "Live traffic by account, device, destination and client IP",
+                "description": "In-memory totals since start or clear. Each group shows HTTP requests, opaque VPN flows, uploaded and downloaded payload bytes, and recent rates in bytes per second. Unbound identities have null names.",
+                "responses": {"200": {"description": "Totals and account, device, host and client IP rows"}}
             }
         },
         "/api/metrics/apps": {

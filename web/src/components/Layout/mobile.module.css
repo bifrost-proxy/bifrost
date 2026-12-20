@@ -1,0 +1,93 @@
+.bar,
+.sheet {
+  display: grid;
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+  color: var(--nav-ink);
+}
+.bar {
+  position: fixed;
+  inset-inline: 0;
+  bottom: var(--keyboard-inset, 0px);
+  z-index: 50;
+  height: var(--mobile-bar-height);
+  border-top: 1px solid var(--nav-line);
+  padding: 3px max(4px, env(safe-area-inset-right))
+    calc(4px + env(safe-area-inset-bottom, 0px))
+    max(4px, env(safe-area-inset-left));
+  background: var(--nav-surface);
+}
+.sheet {
+  grid-template-columns: repeat(auto-fit, minmax(80px, 1fr));
+  gap: 4px;
+  margin-bottom: 12px;
+}
+.bar button,
+.sheet button {
+  display: flex;
+  min-width: 0;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  border: 0;
+  border-radius: 10px;
+  background: transparent;
+  color: inherit;
+  font-size: 12px;
+  line-height: 16px;
+  gap: 4px;
+  font-weight: 500;
+  min-height: 52px;
+  cursor: pointer;
+  touch-action: manipulation;
+}
+.bar button span:last-child,
+.sheet button span:last-child {
+  max-width: 100%;
+  overflow-wrap: anywhere;
+}
+.sheet button {
+  min-height: 66px;
+}
+.bar button :global(.anticon),
+.sheet button :global(.anticon) {
+  font-size: 20px;
+}
+.bar button :global(.ant-badge),
+.sheet button :global(.ant-badge) {
+  color: inherit;
+  line-height: 1;
+}
+.bar button[aria-current],
+.sheet button[aria-current],
+.bar button[data-selected="true"],
+.sheet button:active {
+  color: var(--nav-on);
+  background: var(--nav-fill);
+}
+.status > :first-child {
+  height: auto !important;
+  flex-wrap: wrap;
+  gap: 10px 14px !important;
+  padding: 12px 2px !important;
+  font-size: 12px !important;
+}
+.status a {
+  flex-wrap: wrap;
+  max-width: 100%;
+  row-gap: 10px !important;
+}
+@media (max-height: 500px) {
+  .bar button {
+    gap: 2px;
+    min-height: 44px;
+  }
+  .sheet {
+    grid-template-columns: repeat(auto-fit, minmax(76px, 1fr));
+  }
+}
+@media (max-height: 500px) and (min-width: 568px) {
+  .bar button {
+    flex-direction: row;
+    gap: 6px;
+  }
+}

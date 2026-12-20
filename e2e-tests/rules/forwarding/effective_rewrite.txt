@@ -1,0 +1,12 @@
+# Both groups are declared. The standby endpoint is reserved but not listening yet.
+enable://autoSelect
+standby node://http://127.0.0.1:STANDBY_PORT
+active node://http://127.0.0.1:ACTIVE_PORT
+web.test host://127.0.0.1:ORIGIN_PORT
+web.test select://standby
+ws://127.0.0.1:ORIGIN_PORT reqHeaders://X-WS-Rule=present
+http://127.0.0.1:ORIGIN_PORT host://127.0.0.1:WS_PORT
+http://127.0.0.1:ORIGIN_PORT select://standby
+rewrite.test host://127.0.0.1
+rewrite.test select://standby
+selected.test select://active

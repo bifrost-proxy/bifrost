@@ -119,55 +119,63 @@ where
                     .metrics_collector
                     .add_bytes_sent_by_type(TrafficType::Ws, frame.payload.len() as u64);
 
-                let frame_type = super::opcode_to_frame_type(frame.opcode);
-                let payload_for_record = if frame.is_compressed() {
-                    if let Some(inflater) = inflater.as_mut() {
-                        if !takeover {
-                            inflater.reset();
-                        }
-                        match inflater.decompress_message(frame.payload.as_ref()) {
-                            Ok(bytes) => bytes,
-                            Err(e) => {
-                                trace!("[WS] decompress failed (c2s): {}", e);
-                                frame.payload.clone()
+                let size = frame.payload.len() as u64;
+                state.usage.progress(&record_id_owned, size, 0);
+                if state.metadata_only(&record_id_owned) {
+                    state.connection_monitor.update_traffic(
+                        &record_id_owned,
+                        FrameDirection::Send,
+                        size,
+                    );
+                } else {
+                    let frame_type = super::opcode_to_frame_type(frame.opcode);
+                    let payload_for_record = if frame.is_compressed() {
+                        if let Some(inflater) = inflater.as_mut() {
+                            if !takeover {
+                                inflater.reset();
                             }
+                            match inflater.decompress_message(frame.payload.as_ref()) {
+                                Ok(bytes) => bytes,
+                                Err(e) => {
+                                    trace!("[WS] decompress failed (c2s): {}", e);
+                                    frame.payload.clone()
+                                }
+                            }
+                        } else {
+                            frame.payload.clone()
                         }
                     } else {
                         frame.payload.clone()
-                    }
-                } else {
-                    frame.payload.clone()
-                };
+                    };
 
-                let decoded = if matches!(
-                    frame_type,
-                    FrameType::Text | FrameType::Binary | FrameType::Continuation
-                ) {
-                    decode_ws_payload_for_storage(
-                        &admin_state_c2s,
-                        &scripts_c2s,
-                        &ctx_c2s,
-                        &rules_c2s,
-                        &url_c2s,
-                        &method_c2s,
-                        &headers_c2s,
-                        &ws_meta_c2s,
-                        FrameDirection::Send,
+                    let decoded = if matches!(
                         frame_type,
-                        payload_for_record.as_ref(),
-                    )
-                    .await
-                } else {
-                    None
-                };
+                        FrameType::Text | FrameType::Binary | FrameType::Continuation
+                    ) {
+                        decode_ws_payload_for_storage(
+                            &admin_state_c2s,
+                            &scripts_c2s,
+                            &ctx_c2s,
+                            &rules_c2s,
+                            &url_c2s,
+                            &method_c2s,
+                            &headers_c2s,
+                            &ws_meta_c2s,
+                            FrameDirection::Send,
+                            frame_type,
+                            payload_for_record.as_ref(),
+                        )
+                        .await
+                    } else {
+                        None
+                    };
 
-                let payload_is_text = decoded.is_some()
-                    || matches!(
-                        frame_type,
-                        FrameType::Text | FrameType::Close | FrameType::Sse
-                    );
+                    let payload_is_text = decoded.is_some()
+                        || matches!(
+                            frame_type,
+                            FrameType::Text | FrameType::Close | FrameType::Sse
+                        );
 
-                if !state.get_super_performance_mode() {
                     state.connection_monitor.record_frame(
                         &record_id_owned,
                         FrameDirection::Send,
@@ -188,10 +196,10 @@ where
                 if frame.opcode == crate::protocol::Opcode::Close {
                     let close_code = frame.close_code();
                     let close_reason = frame.close_reason().map(str::to_string);
-                    let frame_store = (!state.get_super_performance_mode())
+                    let frame_store = (!state.metadata_only(&record_id_owned))
                         .then_some(state.frame_store.as_ref())
                         .flatten();
-                    let ws_payload_store = (!state.get_super_performance_mode())
+                    let ws_payload_store = (!state.metadata_only(&record_id_owned))
                         .then_some(state.ws_payload_store.as_ref())
                         .flatten();
                     state.connection_monitor.set_connection_closed(
@@ -240,55 +248,63 @@ where
                     .metrics_collector
                     .add_bytes_received_by_type(TrafficType::Ws, frame.payload.len() as u64);
 
-                let frame_type = super::opcode_to_frame_type(frame.opcode);
-                let payload_for_record = if frame.is_compressed() {
-                    if let Some(inflater) = inflater.as_mut() {
-                        if !takeover {
-                            inflater.reset();
-                        }
-                        match inflater.decompress_message(frame.payload.as_ref()) {
-                            Ok(bytes) => bytes,
-                            Err(e) => {
-                                trace!("[WS] decompress failed (s2c): {}", e);
-                                frame.payload.clone()
+                let size = frame.payload.len() as u64;
+                state.usage.progress(&record_id_owned2, 0, size);
+                if state.metadata_only(&record_id_owned2) {
+                    state.connection_monitor.update_traffic(
+                        &record_id_owned2,
+                        FrameDirection::Receive,
+                        size,
+                    );
+                } else {
+                    let frame_type = super::opcode_to_frame_type(frame.opcode);
+                    let payload_for_record = if frame.is_compressed() {
+                        if let Some(inflater) = inflater.as_mut() {
+                            if !takeover {
+                                inflater.reset();
                             }
+                            match inflater.decompress_message(frame.payload.as_ref()) {
+                                Ok(bytes) => bytes,
+                                Err(e) => {
+                                    trace!("[WS] decompress failed (s2c): {}", e);
+                                    frame.payload.clone()
+                                }
+                            }
+                        } else {
+                            frame.payload.clone()
                         }
                     } else {
                         frame.payload.clone()
-                    }
-                } else {
-                    frame.payload.clone()
-                };
+                    };
 
-                let decoded = if matches!(
-                    frame_type,
-                    FrameType::Text | FrameType::Binary | FrameType::Continuation
-                ) {
-                    decode_ws_payload_for_storage(
-                        &admin_state_s2c,
-                        &scripts_s2c,
-                        &ctx_s2c,
-                        &rules_s2c,
-                        &url_s2c,
-                        &method_s2c,
-                        &headers_s2c,
-                        &ws_meta_s2c,
-                        FrameDirection::Receive,
+                    let decoded = if matches!(
                         frame_type,
-                        payload_for_record.as_ref(),
-                    )
-                    .await
-                } else {
-                    None
-                };
+                        FrameType::Text | FrameType::Binary | FrameType::Continuation
+                    ) {
+                        decode_ws_payload_for_storage(
+                            &admin_state_s2c,
+                            &scripts_s2c,
+                            &ctx_s2c,
+                            &rules_s2c,
+                            &url_s2c,
+                            &method_s2c,
+                            &headers_s2c,
+                            &ws_meta_s2c,
+                            FrameDirection::Receive,
+                            frame_type,
+                            payload_for_record.as_ref(),
+                        )
+                        .await
+                    } else {
+                        None
+                    };
 
-                let payload_is_text = decoded.is_some()
-                    || matches!(
-                        frame_type,
-                        FrameType::Text | FrameType::Close | FrameType::Sse
-                    );
+                    let payload_is_text = decoded.is_some()
+                        || matches!(
+                            frame_type,
+                            FrameType::Text | FrameType::Close | FrameType::Sse
+                        );
 
-                if !state.get_super_performance_mode() {
                     state.connection_monitor.record_frame(
                         &record_id_owned2,
                         FrameDirection::Receive,
@@ -309,10 +325,10 @@ where
                 if frame.opcode == crate::protocol::Opcode::Close {
                     let close_code = frame.close_code();
                     let close_reason = frame.close_reason().map(str::to_string);
-                    let frame_store = (!state.get_super_performance_mode())
+                    let frame_store = (!state.metadata_only(&record_id_owned2))
                         .then_some(state.frame_store.as_ref())
                         .flatten();
-                    let ws_payload_store = (!state.get_super_performance_mode())
+                    let ws_payload_store = (!state.metadata_only(&record_id_owned2))
                         .then_some(state.ws_payload_store.as_ref())
                         .flatten();
                     state.connection_monitor.set_connection_closed(
@@ -344,10 +360,10 @@ where
             .map(|s| s.is_open)
             .unwrap_or(false);
         if should_close {
-            let frame_store = (!state.get_super_performance_mode())
+            let frame_store = (!state.metadata_only(record_id))
                 .then_some(state.frame_store.as_ref())
                 .flatten();
-            let ws_payload_store = (!state.get_super_performance_mode())
+            let ws_payload_store = (!state.metadata_only(record_id))
                 .then_some(state.ws_payload_store.as_ref())
                 .flatten();
             state.connection_monitor.set_connection_closed(

@@ -183,6 +183,14 @@ pnpm --dir ../web exec playwright test tests/ui/admin-rules-values.spec.ts \
 - `priority` - 规则优先级测试
 - `control` - 控制规则测试
 
+## 超级性能模式与 VPN 用量
+
+在仓库根目录将 `BIFROST_BIN` 指向待测二进制。运行 `bash e2e-tests/tests/test_super_performance_mode.sh` 验证 HTTP 元数据和磁盘隔离。使用支持 TLS 1.3 的 Python 3 运行 `python3 e2e-tests/tests/test_super_performance_usage.py`，以本机临时证书、三个临时 Trojan 账号和回环站点验证 TCP、UDP、设备归属、网速衰减、清空、SSE 和 WebSocket。无需外部 VPN 或账号。
+
+运行 `python3 -B e2e-tests/tests/test_vpn_network_flows.py` 启动三台同版本 Bifrost，以回环 TCP 和 UDP 验证两跳的账号、设备、来源、目的、连接状态、上下行字节、组合查询、汇总与磁盘隔离。安装 WebUI 依赖后设置 `BIFROST_VPN_EDGE=1` 可同时验证 Microsoft Edge 实时列表、筛选和刷新，以及设置中的观测页、真实用量和上下行、四维跳转与返回、单次刷新失败恢复、协议与应用和运行状况。可用 `PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH` 指向 Edge 可执行文件，用 `BIFROST_VPN_SCREENSHOTS` 指定截图目录。测试结束会关闭临时实例。
+
+要验证策略中心签发的设备账号，设置 `SING_BOX_BIN` 为本地 sing-box 可执行文件，运行 `python3 e2e-tests/tests/test_policy_devices.py` 和 `BIFROST_TEST_SUPER_PERFORMANCE=1 python3 e2e-tests/tests/test_policy_devices.py`。两次均使用回环 SOCKS 入口，逐一核对 TUIC、Hysteria 2、WireGuard、Trojan 和 Shadowsocks 的账号与设备用量、TCP/UDP 转发和撤销。
+
 ## Admin API 测试
 
 Admin API 测试脚本位于 `tests/` 目录，用于测试 Bifrost 的管理 API 接口。
@@ -206,6 +214,12 @@ Admin API 测试脚本位于 `tests/` 目录，用于测试 Bifrost 的管理 AP
 | `test_feishu_progress_terminal_notification.sh` | 1 | 飞书任务过程卡成功/失败终态折叠、独立终态卡引用链、本地文件自动上传发送，以及出站 100 MiB 上限/上传失败的非阻塞提示 |
 | `test_im_outbound_send_e2e.sh` | 1 | IM provider 能力发现、provider/飞书 bot ID/名称选择、owner/target/直达群聊、Markdown/图片/文件/原生卡片有序发送、超过旧 32 MiB worker 门槛的大文件 raw binary upload、危险附件文件名拒绝与严格 CLI 参数校验 |
 | `test_im_gateway_subagent_event_boundary.sh` | 3 | Codex/Traex 根 thread/turn 隔离与 Claude Code 普通工具事件；子协作完成不提前结束根任务 |
+| `test_network_policy.py` | 6 | 独立开关、WebUI 校验与保存、动态集合更新回滚、节点切换、三实例路由、六类 DNS 传输、双栈、UDP 与非标准端口识别 |
+| `test_route_continuity.py` | 3 | CONNECT、WebSocket 目标改写与热更新、订阅离线重启。Linux 和 macOS 规则 CI 自动执行 |
+| `test_automatic_proxy_recovery.py` | 1 | 节点故障反馈、冷却恢复、禁止意外直连与 SOCKS5 半关闭。Linux 和 macOS 规则 CI 自动执行 |
+| `test_process_demand.py` | 3 | 无关匹配脚本、动态读取应用名、CLI 应用筛选和同一连接 23 条记录 |
+| `test_process_attribution.py` | 6 | CLI、独立全局指令、同连接切换、TLS 策略与持久化，可选真实 Edge 设置和规则编辑器 |
+| `test_process_resolution_fast_path.py` | 1 | macOS 连续新建 CONNECT 和 SOCKS5 连接，核对双向字节、实时进程识别、按需归因、超级性能模式与应用策略优先级 |
 | `test_process_resolution_performance.sh` | 8 | 管理请求跳过进程识别、外部 Admin-like path 防误伤、诊断计数、主指标隔离、普通代理回归、并发连接共享 snapshot generation、有界缓存诊断与可选 18k 高基数真实连接压力 |
 | `test_auxiliary_worker_isolation.sh` | 13 | 六类附加能力 lazy worker、NDJSON/大帧边界、Job/Artifact、External CLI 取消，以及逐 worker kill 后代理存活 |
 | `test_remote_invoke_ssh_e2e.sh` | 1 | 本地 relay、SSH grant 权限升降级、File/Shell/Query stdout、Remote Execution、双 caller、traffic/search/replay 与 revoke |
@@ -225,6 +239,25 @@ cd e2e-tests
 # 运行 CI shell 套件（由统一入口代管）
 bash ../scripts/run_all_e2e.sh --ci --skip-rules --skip-runner --skip-ui
 ```
+
+### 网络策略隔离测试
+
+在支持 IPv6 回环的主机安装 OpenSSL 3，并在隔离的 Python 环境中安装 `h2` 和 `aioquic`。从仓库根目录运行以下命令。所有代理、订阅源、解析器和目标服务只监听回环地址。签发的临时测试证书只提供给测试进程。
+
+```bash
+cargo build --locked --release -p bifrost-cli
+BIFROST_BIN="$PWD/target/release/bifrost" python3 -Bu e2e-tests/tests/test_network_policy.py
+BIFROST_BIN="$PWD/target/release/bifrost" python3 -Bu e2e-tests/tests/test_route_continuity.py
+BIFROST_BIN="$PWD/target/release/bifrost" python3 -Bu e2e-tests/tests/test_automatic_proxy_recovery.py
+BIFROST_BIN="$PWD/target/release/bifrost" python3 -Bu e2e-tests/tests/test_process_attribution.py --socks-tls
+BIFROST_BIN="$PWD/target/release/bifrost" python3 -Bu e2e-tests/tests/test_process_demand.py
+# macOS 安装 Microsoft Edge 并完成 WebUI 构建后，可在临时配置中实测亮暗主题
+BIFROST_BIN="$PWD/target/release/bifrost" python3 -Bu e2e-tests/tests/test_process_attribution.py --edge "$(mktemp -d)"
+```
+
+`--socks-tls` 使用临时 CA 和严格的主机名校验，核对 SOCKS 传输中应用策略按需等待。请求和响应完成后再等待后台任务排空，避免采样前关闭测试连接。`test_process_demand.py` 必须核对真实 PID 和应用筛选结果。在不能提供套接字归属的环境中，应把 unknown 回退与真实 PID 验收分开记录。
+
+给 `test_network_policy.py` 可追加 `--case dns`、`--case quic`、`--case routing`、`--case reload`、`--case three` 或 `--case forwarding` 逐组复跑。三实例用例使用同一可执行文件，每个目标域名只有预期出口具备回环改写。HTTP/3 在这里用于实际 DNS 传输，不能据此推断浏览器协议。
 
 ## 统一入口
 

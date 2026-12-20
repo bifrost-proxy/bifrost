@@ -285,6 +285,8 @@ pub enum Commands {
     },
     #[command(about = "Start the proxy server (default when no subcommand provided)")]
     Start {
+        #[command(flatten)]
+        listeners: listeners::ListenerArgs,
         #[arg(short, long, help = "HTTP proxy port (overrides global -p)")]
         port: Option<u16>,
         #[arg(short = 'H', long, value_hint = ValueHint::Hostname, help = "Listen address (overrides global -H)")]
@@ -351,9 +353,15 @@ pub enum Commands {
         unsafe_ssl: bool,
         #[arg(
             long,
-            help = "Enable super performance mode: process rules but do not record traffic, bodies, frames, or traffic DB updates"
+            help = "Keep traffic metadata and metrics in memory without capturing bodies, frames or writing traffic to disk"
         )]
         super_performance_mode: bool,
+        #[arg(
+            long,
+            value_name = "full|policy-only",
+            help = "Set optional process attribution for this run. Standalone enable://processInfo or disable://processInfo rules take precedence. Application TLS policy stays active."
+        )]
+        process_attribution: Option<bifrost_storage::ProcessAttribution>,
         #[arg(
             long,
             conflicts_with = "disable_badge_injection",
@@ -488,6 +496,11 @@ pub enum Commands {
     Port {
         #[command(subcommand)]
         action: PortCommands,
+    },
+    /// Manage versioned routing policies for encrypted listeners
+    Policy {
+        #[command(subcommand)]
+        action: PolicyCommands,
     },
     #[command(about = "Manage CA certificates")]
     Ca {
@@ -1667,8 +1680,20 @@ pub enum AdminCommands {
 
 #[derive(Subcommand, Clone)]
 pub enum AdminRemoteCommands {
-    #[command(about = "Enable remote access")]
-    Enable,
+    #[command(about = "Enable remote access (preserve the selected transport)")]
+    Enable {
+        #[arg(
+            long,
+            conflicts_with = "http",
+            help = "Require the dedicated HTTPS listener and disable remote HTTP admin"
+        )]
+        https_only: bool,
+        #[arg(
+            long,
+            help = "Explicitly select the original HTTP admin port instead of HTTPS-only"
+        )]
+        http: bool,
+    },
     #[command(about = "Disable remote access")]
     Disable,
     #[command(about = "Show current remote access status")]
@@ -2414,6 +2439,22 @@ pub enum WhitelistCommands {
 
 #[derive(Subcommand, Clone)]
 pub enum AccountCommands {
+    #[command(about = "Show public CAs for active HTTPS, Trojan, Hysteria 2 and TUIC listeners")]
+    Certificates {
+        #[arg(long, value_parser = ["https", "trojan", "hysteria2", "tuic"], help = "Select a listener protocol")]
+        protocol: Option<String>,
+        #[arg(long, requires = "protocol", conflicts_with_all = ["json", "pin_only"], help = "Save the public CA to a new PEM file or use - for stdout")]
+        output: Option<PathBuf>,
+        #[arg(
+            long,
+            requires = "protocol",
+            conflicts_with = "json",
+            help = "Print only the ca-sha256 profile value"
+        )]
+        pin_only: bool,
+        #[arg(long, help = "Include public PEM certificates in JSON output")]
+        json: bool,
+    },
     #[command(about = "List proxy username/password accounts")]
     List {
         #[arg(long, help = "Output in JSON format")]
@@ -2891,3 +2932,48 @@ pub struct ImportArgs {
     pub file: PathBuf,
     pub detect_only: bool,
 }
+
+#[derive(Subcommand, Debug, Clone)]
+pub enum PolicyCommands {
+    /// Read per-account decision counters for the active revision
+    Stats,
+    /// Print the active policy document as JSON
+    Show,
+    /// List retained revisions
+    History,
+    /// Validate a policy document without modifying runtime state
+    Validate { file: PathBuf },
+    /// Compare a local policy document to the active revision
+    Diff { file: PathBuf },
+    /// Publish JSON using optimistic concurrency
+    Publish {
+        file: PathBuf,
+        #[arg(long)]
+        revision: u64,
+    },
+    /// Restore a retained revision as a new publication
+    Rollback {
+        to: u64,
+        #[arg(long)]
+        revision: u64,
+    },
+    /// Predict the policy decision before legacy listener rules
+    Explain {
+        #[arg(long)]
+        user: String,
+        #[arg(long, default_value = "trojan")]
+        protocol: String,
+        #[arg(long)]
+        host: String,
+    },
+    /// Register or replace a single entity (JSON file) and publish it atomically
+    Put {
+        #[arg(value_parser=["nodes","sets","groups","routes","bindings","plans","assignments"])]
+        kind: String,
+        file: PathBuf,
+        #[arg(long)]
+        revision: u64,
+    },
+}
+
+pub mod listeners;

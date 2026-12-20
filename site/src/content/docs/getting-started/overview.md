@@ -5,6 +5,8 @@ editLink: false
 ---
 
 > 此页面由 `docs/overview.md` 自动同步生成。
+> **中文** | [English](../en/getting-started/overview)
+
 # Bifrost 是什么
 
 Bifrost 是一个由 Rust 编写的高性能代理服务器，灵感来源于 Whistle，但目标不只是“转发请求”，而是把规则、脚本、流量观测、TLS MITM 与回放工作流整合进同一套体验里。
@@ -19,6 +21,7 @@ Bifrost 是一个由 Rust 编写的高性能代理服务器，灵感来源于 Wh
 ## 核心能力
 
 - 支持 HTTP/1.1、HTTP/2、HTTP/3、HTTPS、SOCKS5、WebSocket 与 SSE
+- 可用 [Shadowsocks 和 Trojan](../reference/rules/routing#原生-shadowsocks-和-trojan) 收发 TCP 和 UDP 流量，支持独立监听端口和多用户认证
 - 支持 TLS MITM、证书管理与按域名透传/拦截
 - 提供丰富的 Rules 语法，用于改写、路由、Mock、注入与限流
 - 内置 QuickJS 沙箱脚本能力，适合处理动态逻辑

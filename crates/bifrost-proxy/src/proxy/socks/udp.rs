@@ -12,9 +12,70 @@ use tracing::{debug, error, info};
 
 use crate::dns::DnsResolver;
 use crate::protocol::QuicPacketDetector;
+use crate::proxy::{encrypted::UdpFlow, http::proxy_transport};
 use crate::server::{ProxyConfig, RulesResolver};
 
-use super::tcp::{AddressType, SocksAddress};
+use super::tcp::SocksAddress;
+use shadowsocks::relay::socks5::Address;
+
+enum UdpRoute {
+    Reject,
+    Direct(SocksAddress, u16, Vec<String>),
+    Encrypted {
+        rule: String,
+        feedback: crate::SelectionFeedback,
+        host: String,
+        port: u16,
+    },
+}
+
+// Keep an association per downstream client, destination and selected upstream.
+// Dropping the relay aborts its workers and closes their upstream sockets.
+#[derive(Default)]
+pub(crate) struct EncryptedFlows {
+    senders: HashMap<(SocketAddr, String, u16, String), mpsc::Sender<Vec<u8>>>,
+    workers: tokio::task::JoinSet<()>,
+}
+
+impl EncryptedFlows {
+    pub(crate) fn forward(
+        &mut self,
+        client: SocketAddr,
+        route: (String, crate::SelectionFeedback),
+        host: String,
+        port: u16,
+        payload: &[u8],
+        create: impl FnOnce(mpsc::Receiver<Vec<u8>>) -> UdpFlow,
+    ) {
+        let (rule, feedback) = route;
+        let key = (client, host, port, rule);
+        if let Some(tx) = self.senders.get(&key).filter(|tx| !tx.is_closed()) {
+            let _ = tx.try_send(payload.to_vec());
+            return;
+        }
+        self.senders.retain(|_, tx| !tx.is_closed());
+        while self.workers.try_join_next().is_some() {}
+        if self.workers.len() >= 256 {
+            return;
+        }
+        let (tx, rx) = mpsc::channel(8);
+        let _ = tx.try_send(payload.to_vec());
+        let flow = create(rx);
+        self.senders.insert(key.clone(), tx);
+        let (_, host, port, rule) = key;
+        self.workers.spawn(async move {
+            if let Err(err) = proxy_transport::associate(&rule, &host, port, flow, feedback.as_deref()).await {
+                let category = match err {
+                    BifrostError::Config(_) | BifrostError::Parse(_) => "configuration",
+                    BifrostError::Tls(_) => "tls",
+                    BifrostError::Io(_) => "io",
+                    _ => "upstream",
+                };
+                debug!(stage="udp_associate", destination=?host, port, category, "Encrypted UDP association closed");
+            }
+        });
+    }
+}
 
 const UDP_BUFFER_SIZE: usize = 65535;
 const SESSION_TIMEOUT: Duration = Duration::from_secs(300);
@@ -31,6 +92,95 @@ pub struct UdpSession {
     pub req_id: String,
 }
 
+impl UdpSession {
+    pub(crate) fn new(client_addr: SocketAddr, relay_socket: Arc<UdpSocket>) -> Self {
+        Self {
+            client_addr,
+            relay_socket,
+            last_activity: Instant::now(),
+            bytes_sent: Arc::default(),
+            bytes_received: Arc::default(),
+            packet_count: Arc::default(),
+            req_id: generate_udp_session_id(),
+        }
+    }
+
+    fn record(
+        &self,
+        state: &AdminState,
+        dest_addr: &SocksAddress,
+        dest_port: u16,
+        rules: &Option<Arc<dyn RulesResolver>>,
+        is_quic: bool,
+        listener_port: u16,
+    ) {
+        state
+            .metrics_collector
+            .increment_connections_by_type(TrafficType::Socks5);
+
+        let host_str = match dest_addr {
+            SocksAddress::IPv4(ip) => ip.to_string(),
+            SocksAddress::IPv6(ip) => ip.to_string(),
+            SocksAddress::DomainName(domain) => domain.clone(),
+        };
+
+        let mut record = TrafficRecord::new(
+            self.req_id.clone(),
+            "UDP".to_string(),
+            format!("udp://{}:{}", host_str, dest_port),
+        );
+        record.status = 200;
+        record.protocol = "socks5-udp".to_string();
+        record.host = host_str.clone();
+        record.is_tunnel = true;
+        record.client_ip = self.client_addr.ip().to_string();
+        record.listener_port = listener_port;
+
+        if let Some(rules) = rules {
+            let scheme = if is_quic || dest_port == 443 {
+                "https"
+            } else {
+                "http"
+            };
+            let endpoint = crate::proxy::http::format_connection_endpoint(&host_str, dest_port);
+            let url = format!("{scheme}://{endpoint}/");
+            let resolved_rules = rules.resolve(&url, "GET");
+            record.has_rule_hit = !resolved_rules.rules.is_empty()
+                || resolved_rules.host.is_some()
+                || resolved_rules.proxy.is_some();
+            record.matched_rules = crate::utils::build_matched_rules(&resolved_rules);
+        }
+
+        state.record_traffic(record);
+
+        info!(
+            "[{}] SOCKS5 UDP session created for {} -> {}:{}",
+            self.req_id, self.client_addr, host_str, dest_port
+        );
+    }
+
+    pub(crate) fn sent(&self, admin_state: Option<&AdminState>, len: usize) {
+        self.packet_count.fetch_add(1, Ordering::Relaxed);
+        let payload_len = len as u64;
+        self.bytes_sent.fetch_add(payload_len, Ordering::Relaxed);
+
+        if let Some(state) = admin_state {
+            state
+                .metrics_collector
+                .add_bytes_sent_by_type(TrafficType::Socks5, payload_len);
+            state
+                .metrics_collector
+                .increment_requests_by_type(TrafficType::Socks5);
+
+            let total_sent = self.bytes_sent.load(Ordering::Relaxed);
+            state.update_traffic_by_id(&self.req_id, move |record| {
+                record.request_size = total_sent as usize;
+                record.upload_bytes = total_sent as usize;
+            });
+        }
+    }
+}
+
 static UDP_SESSION_COUNTER: AtomicU64 = AtomicU64::new(1);
 
 fn generate_udp_session_id() -> String {
@@ -38,9 +188,12 @@ fn generate_udp_session_id() -> String {
     format!("UDP-{:06}", id)
 }
 
+// A single SOCKS5 association can alternate between IPv4 and IPv6 destinations.
+type DirectSessions = Arc<RwLock<HashMap<(SocketAddr, bool), UdpSession>>>;
+
 pub struct UdpRelay {
     bind_addr: SocketAddr,
-    sessions: Arc<RwLock<HashMap<SocketAddr, UdpSession>>>,
+    sessions: DirectSessions,
     shutdown_tx: Option<mpsc::Sender<()>>,
     rules: Option<Arc<dyn RulesResolver>>,
     proxy_config: Option<ProxyConfig>,
@@ -84,7 +237,6 @@ impl UdpRelay {
         self
     }
 
-    #[allow(dead_code)]
     pub fn with_dns_resolver(mut self, dns_resolver: Arc<DnsResolver>) -> Self {
         self.dns_resolver = Some(dns_resolver);
         self
@@ -124,6 +276,7 @@ impl UdpRelay {
             .unwrap_or(false);
 
         tokio::spawn(async move {
+            let mut encrypted = EncryptedFlows::default();
             let mut buf = vec![0u8; UDP_BUFFER_SIZE];
 
             loop {
@@ -132,6 +285,7 @@ impl UdpRelay {
                         match result {
                             Ok((len, src_addr)) => {
                                 if let Err(e) = Self::handle_packet(
+                                    &mut encrypted,
                                     &relay_socket,
                                     &relay_sessions,
                                     &buf[..len],
@@ -172,8 +326,9 @@ impl UdpRelay {
 
     #[allow(clippy::too_many_arguments)]
     async fn handle_packet(
+        encrypted: &mut EncryptedFlows,
         relay_socket: &Arc<UdpSocket>,
-        sessions: &Arc<RwLock<HashMap<SocketAddr, UdpSession>>>,
+        sessions: &DirectSessions,
         data: &[u8],
         src_addr: SocketAddr,
         rules: &Option<Arc<dyn RulesResolver>>,
@@ -245,242 +400,149 @@ impl UdpRelay {
         );
 
         let (final_host, final_port, dns_servers) =
-            Self::apply_rules(&dest_addr, dest_port, rules, is_quic, verbose);
+            match Self::apply_rules(&dest_addr, dest_port, rules, is_quic, verbose) {
+                UdpRoute::Encrypted {
+                    rule,
+                    host,
+                    port,
+                    feedback,
+                } => {
+                    // The worker owns its session and uses the downstream socket
+                    // for replies. Never create a direct socket or resolve the target locally.
+                    encrypted.forward(src_addr, (rule, feedback), host, port, payload, |rx| {
+                        let session = UdpSession::new(src_addr, relay_socket.clone());
+                        if let Some(state) = admin_state {
+                            session.record(
+                                state,
+                                &dest_addr,
+                                dest_port,
+                                rules,
+                                is_quic,
+                                listener_port,
+                            );
+                        }
+                        UdpFlow::socks(rx, session, admin_state.clone())
+                    });
+                    return Ok(());
+                }
+                UdpRoute::Reject => {
+                    tracing::warn!(
+                        network = "udp",
+                        stage = "route",
+                        "UDP blocked by unsupported upstream or invalid rewrite"
+                    );
+                    return Ok(());
+                }
+                UdpRoute::Direct(addr, port, dns) => (addr, port, dns),
+            };
 
         let target_addr = match &final_host {
             SocksAddress::IPv4(ip) => SocketAddr::new((*ip).into(), final_port),
             SocksAddress::IPv6(ip) => SocketAddr::new((*ip).into(), final_port),
             SocksAddress::DomainName(domain) => {
-                if let Some(resolver) = dns_resolver {
-                    if !dns_servers.is_empty() {
-                        if verbose {
-                            info!(
-                                "UDP relay: [DNS] resolving {} with custom servers: {:?}",
-                                domain, dns_servers
-                            );
-                        }
-                        match resolver.resolve(domain, &dns_servers).await {
-                            Ok(Some(ip)) => {
-                                if verbose {
-                                    info!("UDP relay: [DNS] resolved {} -> {}", domain, ip);
-                                }
-                                SocketAddr::new(ip, final_port)
-                            }
-                            Ok(None) | Err(_) => {
-                                tokio::net::lookup_host(format!("{}:{}", domain, final_port))
-                                    .await
-                                    .map_err(|e| {
-                                        BifrostError::Network(format!("DNS lookup failed: {}", e))
-                                    })?
-                                    .next()
-                                    .ok_or_else(|| {
-                                        BifrostError::Network("No address resolved".to_string())
-                                    })?
-                            }
-                        }
-                    } else {
-                        match resolver.resolve(domain, &[]).await {
-                            Ok(Some(ip)) => SocketAddr::new(ip, final_port),
-                            Ok(None) | Err(_) => {
-                                tokio::net::lookup_host(format!("{}:{}", domain, final_port))
-                                    .await
-                                    .map_err(|e| {
-                                        BifrostError::Network(format!("DNS lookup failed: {}", e))
-                                    })?
-                                    .next()
-                                    .ok_or_else(|| {
-                                        BifrostError::Network("No address resolved".to_string())
-                                    })?
-                            }
-                        }
-                    }
-                } else {
-                    tokio::net::lookup_host(format!("{}:{}", domain, final_port))
-                        .await
-                        .map_err(|e| BifrostError::Network(format!("DNS lookup failed: {}", e)))?
+                if dns_servers.is_empty() {
+                    tokio::net::lookup_host((domain.as_str(), final_port))
+                        .await?
                         .next()
-                        .ok_or_else(|| BifrostError::Network("No address resolved".to_string()))?
+                        .ok_or_else(|| BifrostError::Network("No address resolved".into()))?
+                } else {
+                    let resolver = dns_resolver
+                        .as_ref()
+                        .ok_or_else(|| BifrostError::Config("missing UDP resolver".into()))?;
+                    let ip = resolver
+                        .resolve(domain, &dns_servers)
+                        .await?
+                        .ok_or_else(|| BifrostError::Network("No configured DNS answer".into()))?;
+                    SocketAddr::new(ip, final_port)
                 }
             }
         };
 
-        let session = {
-            let sessions_read = sessions.read().await;
-            sessions_read.get(&src_addr).cloned()
-        };
-
-        let payload_len = payload.len() as u64;
-
-        let (relay_socket_for_target, session_bytes_sent, _session_bytes_received, req_id) =
-            if let Some(mut session) = session {
-                session.last_activity = Instant::now();
-                session.packet_count.fetch_add(1, Ordering::Relaxed);
-                let bytes_sent = Arc::clone(&session.bytes_sent);
-                let bytes_received = Arc::clone(&session.bytes_received);
-                let req_id = session.req_id.clone();
-                {
-                    let mut sessions_write = sessions.write().await;
-                    sessions_write.insert(src_addr, session.clone());
-                }
-                (session.relay_socket, bytes_sent, bytes_received, req_id)
-            } else {
-                let new_socket = UdpSocket::bind("0.0.0.0:0").await.map_err(|e| {
+        let ipv6 = target_addr.is_ipv6();
+        let key = (src_addr, ipv6);
+        let existing = sessions.read().await.get(&key).cloned();
+        let session = if let Some(mut session) = existing {
+            session.last_activity = Instant::now();
+            sessions.write().await.insert(key, session.clone());
+            session
+        } else {
+            let new_socket = UdpSocket::bind(if ipv6 { "[::]:0" } else { "0.0.0.0:0" })
+                .await
+                .map_err(|e| {
                     BifrostError::Network(format!("Failed to create relay socket: {}", e))
                 })?;
+            let session = UdpSession::new(src_addr, Arc::new(new_socket));
+            sessions.write().await.insert(key, session.clone());
+            if let Some(state) = admin_state {
+                session.record(state, &dest_addr, dest_port, rules, is_quic, listener_port);
+            }
 
-                let new_socket = Arc::new(new_socket);
-                let bytes_sent = Arc::new(AtomicU64::new(0));
-                let bytes_received = Arc::new(AtomicU64::new(0));
-                let packet_count = Arc::new(AtomicU64::new(1));
-                let req_id = generate_udp_session_id();
+            let response_socket = Arc::clone(&session.relay_socket);
+            let main_relay = Arc::clone(relay_socket);
+            let client = src_addr;
+            let session_bytes_received_clone = Arc::clone(&session.bytes_received);
+            let admin_state_clone = admin_state.clone();
+            let req_id_clone = session.req_id.clone();
 
-                let session = UdpSession {
-                    client_addr: src_addr,
-                    relay_socket: Arc::clone(&new_socket),
-                    last_activity: Instant::now(),
-                    bytes_sent: Arc::clone(&bytes_sent),
-                    bytes_received: Arc::clone(&bytes_received),
-                    packet_count: Arc::clone(&packet_count),
-                    req_id: req_id.clone(),
-                };
-
-                {
-                    let mut sessions_write = sessions.write().await;
-                    sessions_write.insert(src_addr, session);
-                }
-
-                if let Some(ref state) = admin_state {
-                    state
-                        .metrics_collector
-                        .increment_connections_by_type(TrafficType::Socks5);
-
-                    let host_str = match &dest_addr {
-                        SocksAddress::IPv4(ip) => ip.to_string(),
-                        SocksAddress::IPv6(ip) => ip.to_string(),
-                        SocksAddress::DomainName(domain) => domain.clone(),
-                    };
-
-                    let mut record = TrafficRecord::new(
-                        req_id.clone(),
-                        "UDP".to_string(),
-                        format!("udp://{}:{}", host_str, dest_port),
-                    );
-                    record.status = 200;
-                    record.protocol = "socks5-udp".to_string();
-                    record.host = host_str.clone();
-                    record.is_tunnel = true;
-                    record.client_ip = src_addr.ip().to_string();
-                    record.listener_port = listener_port;
-
-                    if let Some(ref rules) = rules {
-                        let scheme = if is_quic || dest_port == 443 {
-                            "https"
-                        } else {
-                            "http"
-                        };
-                        let url = format!("{}://{}:{}/", scheme, host_str, dest_port);
-                        let resolved_rules = rules.resolve(&url, "GET");
-                        record.has_rule_hit = !resolved_rules.rules.is_empty()
-                            || resolved_rules.host.is_some()
-                            || resolved_rules.proxy.is_some();
-                        record.matched_rules = crate::utils::build_matched_rules(&resolved_rules);
-                    }
-
-                    state.record_traffic(record);
-
-                    info!(
-                        "[{}] SOCKS5 UDP session created for {} -> {}:{}",
-                        req_id,
-                        src_addr,
-                        target_addr.ip(),
-                        target_addr.port()
-                    );
-                }
-
-                let response_socket = Arc::clone(&new_socket);
-                let main_relay = Arc::clone(relay_socket);
-                let client = src_addr;
-                let session_bytes_received_clone = Arc::clone(&bytes_received);
-                let admin_state_clone = admin_state.clone();
-                let req_id_clone = req_id.clone();
-
-                tokio::spawn(async move {
-                    let mut buf = vec![0u8; UDP_BUFFER_SIZE];
-                    loop {
-                        match tokio::time::timeout(
-                            SESSION_TIMEOUT,
-                            response_socket.recv_from(&mut buf),
-                        )
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; UDP_BUFFER_SIZE];
+                loop {
+                    match tokio::time::timeout(SESSION_TIMEOUT, response_socket.recv_from(&mut buf))
                         .await
-                        {
-                            Ok(Ok((len, remote_addr))) => {
-                                session_bytes_received_clone
-                                    .fetch_add(len as u64, Ordering::Relaxed);
+                    {
+                        Ok(Ok((len, remote_addr))) => {
+                            session_bytes_received_clone.fetch_add(len as u64, Ordering::Relaxed);
 
-                                let response = Self::build_udp_response(&remote_addr, &buf[..len]);
+                            let response =
+                                Self::build_udp_response(&remote_addr.into(), &buf[..len]);
 
-                                if let Err(e) = main_relay.send_to(&response, client).await {
-                                    debug!("Failed to send UDP response to client: {}", e);
-                                    break;
-                                }
-
-                                if let Some(ref state) = admin_state_clone {
-                                    state.metrics_collector.add_bytes_received_by_type(
-                                        TrafficType::Socks5,
-                                        len as u64,
-                                    );
-                                }
-                            }
-                            Ok(Err(e)) => {
-                                debug!("UDP session recv error: {}", e);
+                            if let Err(e) = main_relay.send_to(&response, client).await {
+                                debug!("Failed to send UDP response to client: {}", e);
                                 break;
                             }
-                            Err(_) => {
-                                debug!("UDP session timeout for client {}", client);
-                                break;
+
+                            if let Some(ref state) = admin_state_clone {
+                                state.usage.progress(&req_id_clone, 0, len as u64);
+                                state
+                                    .metrics_collector
+                                    .add_bytes_received_by_type(TrafficType::Socks5, len as u64);
                             }
                         }
+                        Ok(Err(e)) => {
+                            debug!("UDP session recv error: {}", e);
+                            break;
+                        }
+                        Err(_) => {
+                            debug!("UDP session timeout for client {}", client);
+                            break;
+                        }
                     }
+                }
 
-                    if let Some(ref state) = admin_state_clone {
-                        state
-                            .metrics_collector
-                            .decrement_connections_by_type(TrafficType::Socks5);
+                if let Some(ref state) = admin_state_clone {
+                    state
+                        .metrics_collector
+                        .decrement_connections_by_type(TrafficType::Socks5);
 
-                        let total_received = session_bytes_received_clone.load(Ordering::Relaxed);
-                        state.update_traffic_by_id(&req_id_clone, move |record| {
-                            record.response_size = total_received as usize;
-                            record.download_bytes = total_received as usize;
-                        });
+                    let total_received = session_bytes_received_clone.load(Ordering::Relaxed);
+                    state.update_traffic_by_id(&req_id_clone, move |record| {
+                        record.response_size = total_received as usize;
+                        record.download_bytes = total_received as usize;
+                    });
 
-                        debug!(
-                            "[{}] SOCKS5 UDP session closed, received={} bytes",
-                            req_id_clone, total_received
-                        );
-                    }
-                });
-
-                (new_socket, bytes_sent, bytes_received, req_id)
-            };
-
-        session_bytes_sent.fetch_add(payload_len, Ordering::Relaxed);
-
-        if let Some(ref state) = admin_state {
-            state
-                .metrics_collector
-                .add_bytes_sent_by_type(TrafficType::Socks5, payload_len);
-            state
-                .metrics_collector
-                .increment_requests_by_type(TrafficType::Socks5);
-
-            let total_sent = session_bytes_sent.load(Ordering::Relaxed);
-            state.update_traffic_by_id(&req_id, move |record| {
-                record.request_size = total_sent as usize;
-                record.upload_bytes = total_sent as usize;
+                    debug!(
+                        "[{}] SOCKS5 UDP session closed, received={} bytes",
+                        req_id_clone, total_received
+                    );
+                }
             });
-        }
 
-        relay_socket_for_target
+            session
+        };
+
+        session.sent(admin_state.as_deref(), payload.len());
+        session
+            .relay_socket
             .send_to(payload, target_addr)
             .await
             .map_err(|e| BifrostError::Network(format!("Failed to send UDP packet: {}", e)))?;
@@ -502,9 +564,9 @@ impl UdpRelay {
         rules: &Option<Arc<dyn RulesResolver>>,
         is_quic: bool,
         verbose: bool,
-    ) -> (SocksAddress, u16, Vec<String>) {
+    ) -> UdpRoute {
         let Some(rules) = rules else {
-            return (dest_addr.clone(), dest_port, vec![]);
+            return UdpRoute::Direct(dest_addr.clone(), dest_port, vec![]);
         };
 
         let host_str = match dest_addr {
@@ -518,21 +580,38 @@ impl UdpRelay {
         } else {
             "http"
         };
-        let url = format!("{}://{}:{}/", scheme, host_str, dest_port);
+        let endpoint = crate::proxy::http::format_connection_endpoint(&host_str, dest_port);
+        let url = format!("{scheme}://{endpoint}/");
 
         let resolved = rules.resolve(&url, "GET");
 
-        let dns_servers = resolved.dns_servers.clone();
-
-        if let Some(ref host_rule) = resolved.host {
-            let parts: Vec<&str> = host_rule.split(':').collect();
-            let new_host = parts[0].to_string();
-            let new_port = if parts.len() > 1 {
-                parts[1].parse().unwrap_or(dest_port)
-            } else {
-                dest_port
+        if resolved.effective_route_unavailable() {
+            return UdpRoute::Reject;
+        }
+        if resolved.ignored.all {
+            return UdpRoute::Direct(dest_addr.clone(), dest_port, vec![]);
+        }
+        if let Some(rule) = resolved
+            .proxy
+            .filter(|_| resolved.ignored.host || resolved.host.is_none())
+        {
+            if !proxy_transport::is_tunnel(&rule) {
+                return UdpRoute::Reject;
+            }
+            return UdpRoute::Encrypted {
+                rule,
+                feedback: resolved.upstream_feedback,
+                host: host_str,
+                port: dest_port,
             };
-
+        }
+        let dns_servers = resolved.dns_servers;
+        if let Some(host_rule) = resolved.host.filter(|_| !resolved.ignored.host) {
+            let Some((new_host, port, _)) = crate::proxy::http::parse_host_rule(&host_rule) else {
+                return UdpRoute::Reject;
+            };
+            let new_host = new_host.trim_matches(['[', ']']).to_string();
+            let new_port = port.unwrap_or(dest_port);
             if verbose {
                 info!(
                     "UDP relay: host rule applied - {}:{} -> {}:{}",
@@ -541,38 +620,26 @@ impl UdpRelay {
             }
 
             if let Ok(ipv4) = new_host.parse::<std::net::Ipv4Addr>() {
-                return (SocksAddress::IPv4(ipv4), new_port, dns_servers);
+                return UdpRoute::Direct(SocksAddress::IPv4(ipv4), new_port, dns_servers);
             }
             if let Ok(ipv6) = new_host.parse::<std::net::Ipv6Addr>() {
-                return (SocksAddress::IPv6(ipv6), new_port, dns_servers);
+                return UdpRoute::Direct(SocksAddress::IPv6(ipv6), new_port, dns_servers);
             }
-            return (SocksAddress::DomainName(new_host), new_port, dns_servers);
+            return UdpRoute::Direct(SocksAddress::DomainName(new_host), new_port, dns_servers);
         }
 
-        (dest_addr.clone(), dest_port, dns_servers)
+        UdpRoute::Direct(dest_addr.clone(), dest_port, dns_servers)
     }
 
-    fn build_udp_response(remote_addr: &SocketAddr, payload: &[u8]) -> Vec<u8> {
-        let mut response = vec![0u8, 0u8, 0u8];
-
-        match remote_addr {
-            SocketAddr::V4(addr) => {
-                response.push(AddressType::IPv4 as u8);
-                response.extend_from_slice(&addr.ip().octets());
-                response.extend_from_slice(&addr.port().to_be_bytes());
-            }
-            SocketAddr::V6(addr) => {
-                response.push(AddressType::IPv6 as u8);
-                response.extend_from_slice(&addr.ip().octets());
-                response.extend_from_slice(&addr.port().to_be_bytes());
-            }
-        }
-
+    pub(crate) fn build_udp_response(remote_addr: &Address, payload: &[u8]) -> Vec<u8> {
+        let mut response = Vec::with_capacity(3 + remote_addr.serialized_len() + payload.len());
+        response.extend_from_slice(&[0; 3]);
+        remote_addr.write_to_buf(&mut response);
         response.extend_from_slice(payload);
         response
     }
 
-    async fn cleanup_sessions(sessions: &Arc<RwLock<HashMap<SocketAddr, UdpSession>>>) {
+    async fn cleanup_sessions(sessions: &DirectSessions) {
         let now = Instant::now();
         let mut sessions_write = sessions.write().await;
         let before = sessions_write.len();
@@ -604,6 +671,7 @@ impl Drop for UdpRelay {
 
 #[cfg(test)]
 mod tests {
+    use super::super::tcp::AddressType;
     use super::*;
     use crate::server::ResolvedRules;
     use tokio::time::timeout;
@@ -621,6 +689,205 @@ mod tests {
         ) -> ResolvedRules {
             self.0.clone()
         }
+    }
+
+    #[test]
+    fn udp_rewrite_wins_over_an_unused_selection() {
+        let rules = ResolvedRules {
+            host: Some("127.0.0.1:8053".into()),
+            route_unavailable: true,
+            ..Default::default()
+        };
+        let resolver: Option<Arc<dyn RulesResolver>> = Some(Arc::new(StaticRules(rules)));
+        let route = UdpRelay::apply_rules(
+            &SocksAddress::DomainName("target.test".into()),
+            53,
+            &resolver,
+            false,
+            false,
+        );
+        assert!(
+            matches!(route, UdpRoute::Direct(SocksAddress::IPv4(ip), 8053, _) if ip.is_loopback())
+        );
+    }
+
+    #[test]
+    fn unsupported_udp_does_not_fall_back_to_an_unintended_exit() {
+        let route = |rules: ResolvedRules| {
+            let resolver: Option<Arc<dyn RulesResolver>> = Some(Arc::new(StaticRules(rules)));
+            UdpRelay::apply_rules(
+                &SocksAddress::DomainName("target.test".into()),
+                53,
+                &resolver,
+                false,
+                false,
+            )
+        };
+        assert!(matches!(
+            route(ResolvedRules {
+                route_unavailable: true,
+                ..Default::default()
+            }),
+            UdpRoute::Reject
+        ));
+        assert!(matches!(
+            route(ResolvedRules {
+                proxy: Some("http://localhost:8080".into()),
+                ..Default::default()
+            }),
+            UdpRoute::Reject
+        ));
+        assert!(matches!(
+            route(ResolvedRules {
+                host: Some("127.0.0.1:8053".into()),
+                proxy: Some("http://localhost:8080".into()),
+                ..Default::default()
+            }),
+            UdpRoute::Direct(SocksAddress::IPv4(ip), 8053, _) if ip.is_loopback()
+        ));
+        assert!(matches!(
+            route(ResolvedRules {
+                host: Some("".into()),
+                ..Default::default()
+            }),
+            UdpRoute::Reject
+        ));
+        assert!(matches!(
+            route(ResolvedRules {
+                proxy: Some("trojan://127.0.0.1:443?env=TEST".into()),
+                ..Default::default()
+            }),
+            UdpRoute::Encrypted { port: 53, .. }
+        ));
+        assert!(
+            matches!(route(ResolvedRules{host:Some("[::1]:8053".into()),dns_servers:vec!["::1".into()],..Default::default()}),UdpRoute::Direct(SocksAddress::IPv6(ip),8053,dns) if ip.is_loopback() && dns==["::1"])
+        );
+        let mut ignored = ResolvedRules::default();
+        ignored.ignored.all = true;
+        assert!(matches!(route(ignored), UdpRoute::Direct(_, 53, _)));
+    }
+
+    #[tokio::test]
+    async fn udp_route_changes_do_not_reuse_a_direct_session_after_rejection() {
+        let origin = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = origin.local_addr().unwrap();
+        let relay = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let source = client.local_addr().unwrap();
+        let sessions = DirectSessions::default();
+        let mut flows = EncryptedFlows::default();
+        let resolver = Arc::new(DnsResolver::new(false));
+        let admin = bifrost_admin::test_support::TestAdminState::builder()
+            .port(19512)
+            .build();
+        let state = admin.state();
+
+        // A domain-form IP literal is legal in SOCKS5. Use a reachable
+        // destination throughout so an accidental direct fallback is visible.
+        let configured = ResolvedRules {
+            dns_servers: vec!["127.0.0.1:9".into()],
+            ..Default::default()
+        };
+        let http = ResolvedRules {
+            proxy: Some("http://127.0.0.1:8080".into()),
+            ..Default::default()
+        };
+        let unavailable = ResolvedRules {
+            route_unavailable: true,
+            ..Default::default()
+        };
+        let encrypted = ResolvedRules {
+            proxy: Some("trojan://127.0.0.1:443?env=UNCONFIGURED_UDP_FIXTURE".into()),
+            ..Default::default()
+        };
+        let mut packet = vec![0, 0, 0, AddressType::DomainName as u8, 9];
+        packet.extend_from_slice(b"127.0.0.1");
+        packet.extend_from_slice(&addr.port().to_be_bytes());
+        packet.push(0);
+        for (index, rules) in [configured.clone(), configured, http, unavailable, encrypted]
+            .into_iter()
+            .enumerate()
+        {
+            *packet.last_mut().unwrap() = index as u8;
+            let result = UdpRelay::handle_packet(
+                &mut flows,
+                &relay,
+                &sessions,
+                &packet,
+                source,
+                &Some(Arc::new(StaticRules(rules)) as Arc<dyn RulesResolver>),
+                &(index != 0).then(|| resolver.clone()),
+                &Some(state.clone()),
+                &None,
+                false,
+                19512,
+            )
+            .await;
+            if index == 0 {
+                assert!(result
+                    .unwrap_err()
+                    .to_string()
+                    .contains("missing UDP resolver"));
+                assert!(sessions.read().await.is_empty());
+            } else {
+                result.unwrap();
+            }
+        }
+        let mut buf = [0; 32];
+        let n = timeout(Duration::from_secs(3), origin.recv(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&buf[..n], &[1]);
+        assert_eq!(flows.workers.len(), 1);
+        timeout(Duration::from_secs(3), flows.workers.join_next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let sessions = sessions.read().await;
+        let session = sessions.get(&(source, false)).unwrap();
+        assert_eq!(session.bytes_sent.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            origin.try_recv(&mut buf).unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+    }
+
+    #[tokio::test]
+    async fn encrypted_session_closes_on_worker_drop_without_counting_queued_data() {
+        let harness = bifrost_admin::test_support::TestAdminState::builder()
+            .port(19511)
+            .build();
+        let state = harness.state();
+        let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let client = socket.local_addr().unwrap();
+        let session = UdpSession::new(client, socket);
+        let rules: Option<Arc<dyn RulesResolver>> = Some(Arc::new(StaticRules(ResolvedRules {
+            proxy: Some("trojan://proxy.example.com:8443?env=TR".into()),
+            ..Default::default()
+        })));
+        session.record(
+            &state,
+            &SocksAddress::DomainName("origin.test".into()),
+            443,
+            &rules,
+            false,
+            19511,
+        );
+        let id = session.req_id.clone();
+        let (tx, rx) = mpsc::channel(1);
+        let flow = UdpFlow::socks(rx, session, Some(state.clone()));
+        tx.try_send(vec![1, 2, 3]).unwrap();
+        drop(flow);
+        let record = harness.traffic_db.get_by_id(&id).unwrap();
+        assert!(record.has_rule_hit);
+        assert_eq!(record.url, "udp://origin.test:443");
+        assert_eq!((record.upload_bytes, record.download_bytes), (0, 0));
+        let metrics = state.metrics_collector.get_current().socks5;
+        assert_eq!(metrics.active_connections, 0);
+        assert_eq!(metrics.requests, 0);
+        assert_eq!(metrics.bytes_sent, 0);
     }
 
     #[test]
@@ -682,7 +949,7 @@ mod tests {
     fn test_build_udp_response_ipv4() {
         let addr: SocketAddr = "192.168.1.1:8080".parse().unwrap();
         let payload = b"test";
-        let response = UdpRelay::build_udp_response(&addr, payload);
+        let response = UdpRelay::build_udp_response(&addr.into(), payload);
 
         assert_eq!(response[0], 0);
         assert_eq!(response[1], 0);
@@ -697,7 +964,7 @@ mod tests {
     fn test_build_udp_response_ipv6() {
         let addr: SocketAddr = "[2001:db8::1]:8080".parse().unwrap();
         let payload = b"quic";
-        let response = UdpRelay::build_udp_response(&addr, payload);
+        let response = UdpRelay::build_udp_response(&addr.into(), payload);
 
         assert_eq!(response[0], 0);
         assert_eq!(response[1], 0);
@@ -759,12 +1026,43 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn one_client_reuses_a_relay_per_destination_family() {
+        let v4 = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let v6 = UdpSocket::bind("[::1]:0").await.unwrap();
+        let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let mut relay = UdpRelay::new("127.0.0.1:0".parse().unwrap());
+        let relay_addr = relay.start().await.unwrap();
+        let mut peers = HashMap::new();
+        timeout(Duration::from_secs(5), async {
+            for (n, target) in [&v4, &v6, &v4, &v6].into_iter().enumerate() {
+                let addr = target.local_addr().unwrap();
+                let packet = UdpRelay::build_udp_response(&addr.into(), &[n as u8]);
+                client.send_to(&packet, relay_addr).await.unwrap();
+                let mut buf = [0; 64];
+                let (len, peer) = target.recv_from(&mut buf).await.unwrap();
+                assert_eq!(&buf[..len], &[n as u8]);
+                assert_eq!(peer.is_ipv6(), addr.is_ipv6());
+                assert_eq!(*peers.entry(addr).or_insert(peer), peer);
+                target.send_to(&buf[..len], peer).await.unwrap();
+                let (len, from) = client.recv_from(&mut buf).await.unwrap();
+                assert_eq!(from, relay_addr);
+                assert_eq!(&buf[..len], packet);
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(relay.sessions.read().await.len(), 2);
+        relay.shutdown().await;
+    }
+
+    #[tokio::test]
     async fn udp_relay_handles_invalid_packets_and_cleans_expired_sessions() {
         let relay_socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
         let sessions = Arc::new(RwLock::new(HashMap::new()));
         let source: SocketAddr = "127.0.0.1:30001".parse().unwrap();
 
         let error = UdpRelay::handle_packet(
+            &mut EncryptedFlows::default(),
             &relay_socket,
             &sessions,
             &[0, 0, 0],
@@ -783,6 +1081,7 @@ mod tests {
         let mut bad_rsv = vec![0, 1, 0, AddressType::IPv4 as u8];
         bad_rsv.extend_from_slice(&[127, 0, 0, 1, 0, 80]);
         assert!(UdpRelay::handle_packet(
+            &mut EncryptedFlows::default(),
             &relay_socket,
             &sessions,
             &bad_rsv,
@@ -801,6 +1100,7 @@ mod tests {
         fragmented[1] = 0;
         fragmented[2] = 1;
         UdpRelay::handle_packet(
+            &mut EncryptedFlows::default(),
             &relay_socket,
             &sessions,
             &fragmented,
@@ -817,7 +1117,7 @@ mod tests {
 
         let session_socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
         sessions.write().await.insert(
-            source,
+            (source, false),
             UdpSession {
                 client_addr: source,
                 relay_socket: session_socket,
@@ -851,6 +1151,7 @@ mod tests {
         let harness = bifrost_admin::test_support::TestAdminState::builder()
             .port(19510)
             .build();
+        let state = harness.state();
         let rules: Option<Arc<dyn RulesResolver>> = Some(Arc::new(StaticRules(ResolvedRules {
             host: Some(format!("127.0.0.1:{}", echo_addr.port())),
             dns_servers: vec!["1.1.1.1".to_string()],
@@ -863,13 +1164,14 @@ mod tests {
         packet.extend_from_slice(&443_u16.to_be_bytes());
         packet.extend_from_slice(b"domain-payload");
         UdpRelay::handle_packet(
+            &mut EncryptedFlows::default(),
             &main_relay,
             &sessions,
             &packet,
             source,
             &rules,
             &Some(Arc::new(DnsResolver::new(false))),
-            &Some(harness.state()),
+            &Some(state.clone()),
             &None,
             true,
             19510,
@@ -905,13 +1207,14 @@ mod tests {
             direct.extend_from_slice(&echo_addr.port().to_be_bytes());
             direct.extend_from_slice(b"domain-payload");
             UdpRelay::handle_packet(
+                &mut EncryptedFlows::default(),
                 &main_relay,
                 &sessions,
                 &direct,
                 source,
                 &None,
                 &resolver,
-                &None,
+                &Some(state.clone()),
                 &None,
                 true,
                 19510,
@@ -926,18 +1229,43 @@ mod tests {
         }
         echo_task.await.unwrap();
 
+        // Closing the shared response worker must account for all three replies
+        // exactly once, even when the route changes between datagrams.
+        let active = || {
+            state
+                .metrics_collector
+                .get_current()
+                .socks5
+                .active_connections
+        };
+        assert_eq!(active(), 1);
+        tokio::time::pause();
+        tokio::time::advance(SESSION_TIMEOUT + Duration::from_secs(1)).await;
+        timeout(Duration::from_secs(1), async {
+            while active() != 0 {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("the idle UDP session should close");
+        let record = harness.traffic_db.get_by_id(&session.req_id).unwrap();
+        assert_eq!((record.upload_bytes, record.download_bytes), (42, 42));
+        assert_eq!((record.request_size, record.response_size), (42, 42));
+
         let domain_rule: Option<Arc<dyn RulesResolver>> =
             Some(Arc::new(StaticRules(ResolvedRules {
                 host: Some("replacement.test:8443".to_string()),
                 ..Default::default()
             })));
-        let (host, port, _) = UdpRelay::apply_rules(
+        let UdpRoute::Direct(host, port, _) = UdpRelay::apply_rules(
             &SocksAddress::DomainName("source.test".to_string()),
             80,
             &domain_rule,
             false,
             true,
-        );
+        ) else {
+            panic!("expected a direct route")
+        };
         assert!(matches!(host, SocksAddress::DomainName(ref value) if value == "replacement.test"));
         assert_eq!(port, 8443);
     }

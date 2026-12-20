@@ -100,12 +100,25 @@ stream.onEvent = (event) => \${2:({ event: event.event, data: event.data })};
   return null;
 };
 
+const globalFeatures = [
+  {
+    name: 'processInfo',
+    detail: 'Optional client process attribution. Application TLS policy checks remain active.',
+  },
+  { name: 'sniff', detail: 'Read HTTP Host and TLS or QUIC SNI for routing IP targets.' },
+  { name: 'subscription', detail: 'Refresh subscribed domain and address sets.' },
+  { name: 'autoSelect', detail: 'Select a reachable upstream by TCP connection time.' },
+];
+
 export function getSnippetsForProtocol(
   protocol: ProtocolInfo,
   syntaxInfo: UnifiedSyntaxInfo
 ): string[] {
   const name = protocol.name;
   const valueType = protocol.value_type;
+  if (name === 'enable' || name === 'disable') {
+    return globalFeatures.map(({ name: feature }) => `${name}://${feature}`);
+  }
 
   if (name.toLowerCase() === 'devtools') {
     return [`${name}://`];
@@ -164,6 +177,10 @@ export function getSnippetsForProtocol(
     case 'host:port':
       return [`${name}://\${1:ip}:\${2:port}`, `${name}://\${1:ip}`];
     case 'proxy_url':
+      if (name === 'shadowsocks' || name === 'trojan') {
+        const [port, profile] = name === 'shadowsocks' ? ['8388', 'SS'] : ['8443', 'TR'];
+        return [`${name}://\${1:proxy.example.com}:\${2:${port}}?env=\${3:${profile}}`];
+      }
       return [
         `${name}://\${1:ip}:\${2:port}`,
         `${name}://\${1:user}:\${2:password}@\${3:ip}:\${4:port}`,
@@ -692,7 +709,7 @@ function getProtocolValueSuggestions(protocol: string, range: IRange): languages
 }
 
 const provider: languages.CompletionItemProvider = {
-  triggerCharacters: ['$', '{', ':', '/'],
+  triggerCharacters: ['$', '{', ':', '/', ',', '|'],
   provideCompletionItems: async (model: editor.ITextModel, position: Position) => {
     let suggestions: languages.CompletionItem[] = [];
     if (model.isDisposed()) {
@@ -721,6 +738,35 @@ const provider: languages.CompletionItemProvider = {
       };
 
       const context = analyzeContext(textBeforeCursor);
+      const directive = textBeforeCursor.match(/^\s*(enable|disable):\/\/([^\s#]*)$/i);
+      if (directive) {
+        const values = directive[2].split(/[,|]/);
+        const partial = values.pop() ?? '';
+        return {
+          suggestions: globalFeatures
+            .filter(
+              ({ name }) =>
+                !values.includes(name) && name.toLowerCase().startsWith(partial.toLowerCase()),
+            )
+            .map(({ name, detail }) => ({
+              kind: languages.CompletionItemKind.Value,
+              label: name,
+              insertText: name,
+              detail,
+              range: {
+                ...range,
+                startColumn: position.column - partial.length,
+                endColumn: position.column,
+              },
+            })),
+        };
+      }
+      if (
+        /^(enable|disable)$/i.test(context.currentProtocol ?? '') ||
+        /[,|]$/.test(textBeforeCursor)
+      ) {
+        return { suggestions: [] };
+      }
 
       if (context.afterProtocolSeparator && context.currentProtocol) {
         if (isScriptValueProtocol(context.currentProtocol)) {
@@ -747,7 +793,13 @@ const provider: languages.CompletionItemProvider = {
         };
         suggestions = createTemplateVars(varRange);
       } else {
-        suggestions = [...create(range), ...createTemplateVars(range)];
+        const firstWord = /^\s*\w*$/.test(textBeforeCursor);
+        suggestions = [
+          ...create(range).filter(
+            (item) => firstWord || !/^(enable|disable):\/\//i.test(item.insertText),
+          ),
+          ...createTemplateVars(range),
+        ];
       }
     }
     return {

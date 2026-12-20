@@ -1,0 +1,3 @@
+# A WS header must not mask an HTTP target rewrite.
+ws://127.0.0.1:ORIGIN reqHeaders://X-WS-Rule=present
+http://127.0.0.1:ORIGIN host://127.0.0.1:REWRITTEN

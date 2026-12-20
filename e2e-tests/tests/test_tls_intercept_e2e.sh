@@ -141,11 +141,14 @@ import ssl
 import socketserver
 import sys
 import json
+import time
 from datetime import datetime
+from pathlib import Path
 
 PORT = int(sys.argv[1])
 CERT_FILE = sys.argv[2]
 KEY_FILE = sys.argv[3]
+DOMAIN_RELEASE = Path(sys.argv[4])
 
 class LoggingHandler(http.server.SimpleHTTPRequestHandler):
     def do_GET(self):
@@ -158,6 +161,11 @@ class LoggingHandler(http.server.SimpleHTTPRequestHandler):
         print(f"  X-Intercepted header: {intercepted}", flush=True)
         
         if self.path == "/test/domain-priority":
+            # Domain passthrough doesn't wait for process attribution. Keep curl's
+            # socket alive until the test has observed the live CONNECT record.
+            deadline = time.monotonic() + 8
+            while not DOMAIN_RELEASE.exists() and time.monotonic() < deadline:
+                time.sleep(0.05)
             content_type = "text/html; charset=utf-8"
             body = b"<!doctype html><html><body>domain-priority-original</body></html>"
         else:
@@ -192,7 +200,8 @@ with socketserver.TCPServer(("", PORT), LoggingHandler) as httpd:
     httpd.serve_forever()
 EOF
     
-    python3 /tmp/mock_https_server.py $MOCK_HTTPS_PORT /tmp/test_cert.crt /tmp/test_cert.key > /tmp/mock_server_https.log 2>&1 &
+    python3 /tmp/mock_https_server.py "$MOCK_HTTPS_PORT" /tmp/test_cert.crt /tmp/test_cert.key \
+        "$BIFROST_DATA_DIR/domain-priority.release" > /tmp/mock_server_https.log 2>&1 &
     MOCK_HTTPS_PID=$!
     sleep 1
     
@@ -540,14 +549,41 @@ test_domain_passthrough_over_app_force_intercept() {
         return 1
     fi
 
-    local response
-    response=$(env NO_PROXY="" no_proxy="" curl -fsS -k "${CURL_COMMON_ARGS[@]}" \
+    local traffic_url="http://127.0.0.1:$ADMIN_PORT/_bifrost/api/traffic?limit=100"
+    local previous_ids
+    previous_ids=$(env NO_PROXY="*" no_proxy="*" curl -fsS "${CURL_COMMON_ARGS[@]}" "$traffic_url" |
+        jq -ce '[.records[].id]') || return 1
+
+    local response response_file="$BIFROST_DATA_DIR/domain-priority.html"
+    local release="$BIFROST_DATA_DIR/domain-priority.release"
+    rm -f "$release" || return 1
+    env NO_PROXY="" no_proxy="" curl -fsS -k "${CURL_COMMON_ARGS[@]}" -o "$response_file" \
         -x "http://127.0.0.1:$PROXY_PORT" \
-        "https://127.0.0.1:$MOCK_HTTPS_PORT/test/domain-priority") || {
+        "https://127.0.0.1:$MOCK_HTTPS_PORT/test/domain-priority" &
+    local client_pid=$!
+    local traffic tunnel_record=""
+    for _ in $(seq 1 30); do
+        traffic=$(env NO_PROXY="*" no_proxy="*" curl -fsS --max-time 1 "$traffic_url")
+        tunnel_record=$(echo "$traffic" | jq -c --argjson previous "$previous_ids" '
+            [.records[]? |
+                .id as $id | select(($previous | index($id)) == null) |
+                select((.h // .host // "") == "127.0.0.1") |
+                select((.m // .method // "") == "CONNECT")
+            ] | sort_by(.seq // 0) | last // empty
+        ')
+        if [[ -n "$tunnel_record" ]] && jq -e '(.capp // .client_app // "") != ""' <<< "$tunnel_record" >/dev/null; then
+            break
+        fi
+        kill -0 "$client_pid" 2>/dev/null || break
+        sleep 0.2
+    done
+    touch "$release"
+    wait "$client_pid" || {
         log_fail "The domain-passthrough HTTPS request failed (exit $?)"
         tail -30 /tmp/proxy_server.log
         return 1
     }
+    response=$(cat "$response_file") || return 1
 
     if ! echo "$response" | grep -q "domain-priority-original"; then
         log_fail "Domain passthrough did not return the original HTTPS response"
@@ -559,26 +595,20 @@ test_domain_passthrough_over_app_force_intercept() {
         return 1
     fi
 
-    local traffic
-    local tunnel_record
-    for _ in $(seq 1 30); do
-        traffic=$(env NO_PROXY="*" no_proxy="*" curl -sS "${CURL_COMMON_ARGS[@]}" \
-            "http://127.0.0.1:$ADMIN_PORT/_bifrost/api/traffic?limit=100")
-        tunnel_record=$(echo "$traffic" | jq -c '
-            [.records[]? |
-                select((.h // .host // "") == "127.0.0.1") |
-                select((.m // .method // "") == "CONNECT")
-            ] | sort_by(.seq // 0) | last // empty
-        ')
-        [[ -n "$tunnel_record" ]] && break
-        sleep 0.2
-    done
-
     if [[ -z "$tunnel_record" ]]; then
-        log_fail "No CONNECT tunnel record was captured for domain passthrough"
+        log_fail "No new CONNECT tunnel record was captured for domain passthrough"
         echo "$traffic" | jq '.records' >&2 || true
         return 1
     fi
+
+    # Re-read this exact tunnel after completion, including any inner HTTPS records.
+    local tunnel_id
+    tunnel_id=$(jq -er '.id' <<< "$tunnel_record") || return 1
+    traffic=$(env NO_PROXY="*" no_proxy="*" curl -fsS "${CURL_COMMON_ARGS[@]}" "$traffic_url") || return 1
+    tunnel_record=$(jq -ce --arg id "$tunnel_id" '.records[] | select(.id == $id)' <<< "$traffic") || {
+        log_fail "Domain passthrough tunnel $tunnel_id disappeared after the response"
+        return 1
+    }
 
     local client_app
     client_app=$(echo "$tunnel_record" | jq -r '.capp // .client_app // ""')

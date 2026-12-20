@@ -154,6 +154,7 @@ pub struct TrafficDbStore {
     current_sequence: AtomicU64,
     // 仅用于“活跃/未完成连接”的轻量缓存：支持 traffic 列表/推送所需字段。
     // 详细信息（headers/body/script results 等）一律从 DB 按需读取，避免常驻内存膨胀。
+    memory: RwLock<memory::Window>,
     recent_cache: RwLock<LruCache<String, TrafficSummaryCompact>>,
     write_count: AtomicU64,
     cleanup_notifier: RwLock<Option<CleanupNotifier>>,
@@ -188,6 +189,7 @@ pub struct TrafficSearchFields {
 }
 
 mod maintenance;
+mod memory;
 mod reads;
 mod writes;
 
@@ -261,6 +263,7 @@ impl TrafficDbStore {
             retention_hours: AtomicU64::new(retention_hours.unwrap_or(168)),
             tx,
             current_sequence: AtomicU64::new(current_seq + 1),
+            memory: RwLock::default(),
             recent_cache: RwLock::new(LruCache::new(cache_size)),
             write_count: AtomicU64::new(0),
             cleanup_notifier: RwLock::new(None),
