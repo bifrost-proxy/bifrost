@@ -61,8 +61,7 @@ impl StateManager {
     pub fn save(&self) -> Result<()> {
         let content = serde_json::to_string_pretty(&self.state)
             .map_err(|e| BifrostError::Config(format!("Failed to serialize state: {}", e)))?;
-        fs::write(&self.state_file, content)?;
-        Ok(())
+        crate::config_file::replace_config_file(&self.state_file, &content)
     }
 
     pub fn enable_group(&mut self, name: &str) {

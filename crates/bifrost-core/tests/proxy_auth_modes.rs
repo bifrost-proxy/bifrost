@@ -128,3 +128,22 @@ fn concurrent_auth_accounting_and_reset_are_per_source() {
     assert_eq!(limiter.failure_count(&first), 0);
     assert_eq!(limiter.failure_count(&second), 4);
 }
+
+#[test]
+fn late_success_cannot_move_the_displayed_time_backwards() {
+    let control = ClientAccessControl::new(AccessControlConfig {
+        userpass: Some(UserPassAuthConfig {
+            enabled: true,
+            accounts: vec![account("phone", "phone-fixture")],
+            loopback_requires_auth: true,
+        }),
+        ..Default::default()
+    });
+    for second in [100, 100, 102, 101] {
+        control.record_userpass_success("phone", second);
+    }
+    assert_eq!(
+        control.userpass_status().accounts[0].last_connected_at,
+        Some(102)
+    );
+}

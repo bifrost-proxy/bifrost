@@ -178,7 +178,13 @@ API：
 - `replace_userpass_last_connected_at(map)`：账号列表变更后清理孤儿。
 - `remove_userpass_last_connected_at(username)`：删除或改名时清理。
 
-单测：`test_userpass_last_connected_at_crud`（`crates/bifrost-storage/src/state.rs:278`）。
+HTTP 和 SOCKS5 每次仍按当前访问策略校验。成功后立即更新内存中的秒级时间，同一账号仅在时间前进时发送一次 `StateChanged`。并发完成顺序不影响保存的最大值。免认证流量不参与账号计时。
+
+服务运行时由 Tokio 阻塞线程池保存快照。写入期间最多再排队一次，等待中的请求共享最新内存状态。规则组变更和账号清理仍等待持久化完成。所有写入先取得同一把磁盘锁再取快照，以原子替换更新 `state.json`，防止先前排队的快照覆盖清理结果。没有 Tokio 运行时的调用方同步保存。
+
+后台保存失败会记录告警，下次成功认证时重试。进程异常退出或被强制终止时，尚未落盘的最近连接时间可能丢失。账号密码、启停和撤权仍使用原有的配置持久化流程。
+
+回归测试见 `config_manager::state_writer::tests`、`concurrent_successes_coalesce_per_account_and_second` 和 `e2e-tests/tests/test_userpass_loopback_e2e.sh`。
 
 ### 热更新（shipped）
 

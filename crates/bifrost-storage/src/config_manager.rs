@@ -5,6 +5,7 @@ use bifrost_core::{BifrostError, Result};
 use tokio::sync::{broadcast, RwLock};
 use tracing::info;
 
+use self::state_writer::StateWriter;
 use crate::config_file::{
     lock_config_file, read_optional_system_proxy_config, replace_config_file,
 };
@@ -23,6 +24,8 @@ use crate::{
     MAX_TRAFFIC_MAX_RECORDS, MIN_BREAKPOINT_TIMEOUT_MS, MIN_TRAFFIC_MAX_DB_SIZE_BYTES,
     MIN_TRAFFIC_MAX_RECORDS,
 };
+
+mod state_writer;
 
 pub type SharedConfigManager = Arc<ConfigManager>;
 
@@ -72,7 +75,7 @@ pub struct ConfigManager {
     config: RwLock<UnifiedConfig>,
     rules_storage: RwLock<RulesStorage>,
     values_storage: RwLock<ValuesStorage>,
-    state_manager: RwLock<StateManager>,
+    state_manager: Arc<StateWriter>,
     change_notifier: broadcast::Sender<ConfigChangeEvent>,
 }
 
@@ -120,7 +123,7 @@ impl ConfigManager {
             config: RwLock::new(config),
             rules_storage: RwLock::new(rules_storage),
             values_storage: RwLock::new(values_storage),
-            state_manager: RwLock::new(state_manager),
+            state_manager: Arc::new(StateWriter::new(state_manager)),
             change_notifier,
         })
     }
@@ -642,34 +645,33 @@ impl ConfigManager {
     }
 
     pub async fn enable_rule_group(&self, name: &str) -> Result<()> {
-        let mut state = self.state_manager.write().await;
-        state.enable_group(name);
-        state.save()?;
+        self.state_manager
+            .update(|state| state.enable_group(name))
+            .await?;
         let _ = self.change_notifier.send(ConfigChangeEvent::StateChanged);
         Ok(())
     }
 
     pub async fn disable_rule_group(&self, name: &str) -> Result<()> {
-        let mut state = self.state_manager.write().await;
-        state.disable_group(name);
-        state.save()?;
+        self.state_manager
+            .update(|state| state.disable_group(name))
+            .await?;
         let _ = self.change_notifier.send(ConfigChangeEvent::StateChanged);
         Ok(())
     }
 
     pub async fn is_rule_group_enabled(&self, name: &str) -> bool {
-        let state = self.state_manager.read().await;
-        state.is_group_enabled(name)
+        self.state_manager
+            .read(|state| state.is_group_enabled(name))
     }
 
     pub async fn enabled_rule_groups(&self) -> Vec<String> {
-        let state = self.state_manager.read().await;
-        state.enabled_groups()
+        self.state_manager.read(|state| state.enabled_groups())
     }
 
     pub async fn userpass_last_connected_at(&self) -> std::collections::HashMap<String, u64> {
-        let state = self.state_manager.read().await;
-        state.userpass_last_connected_at().clone()
+        self.state_manager
+            .read(|state| state.userpass_last_connected_at().clone())
     }
 
     pub async fn record_userpass_last_connected_at(
@@ -677,10 +679,9 @@ impl ConfigManager {
         username: &str,
         timestamp: u64,
     ) -> Result<()> {
-        let mut state = self.state_manager.write().await;
-        state.set_userpass_last_connected_at(username, timestamp);
-        state.save()?;
-        let _ = self.change_notifier.send(ConfigChangeEvent::StateChanged);
+        if self.state_manager.record(username, timestamp).await? {
+            let _ = self.change_notifier.send(ConfigChangeEvent::StateChanged);
+        }
         Ok(())
     }
 
@@ -688,9 +689,9 @@ impl ConfigManager {
         &self,
         timestamps: std::collections::HashMap<String, u64>,
     ) -> Result<()> {
-        let mut state = self.state_manager.write().await;
-        state.replace_userpass_last_connected_at(timestamps);
-        state.save()?;
+        self.state_manager
+            .update(|state| state.replace_userpass_last_connected_at(timestamps))
+            .await?;
         let _ = self.change_notifier.send(ConfigChangeEvent::StateChanged);
         Ok(())
     }
@@ -934,8 +935,6 @@ impl Clone for ConfigManager {
             futures::executor::block_on(async { self.rules_storage.read().await.clone() });
         let values_storage =
             futures::executor::block_on(async { self.values_storage.read().await.clone() });
-        let state_manager =
-            futures::executor::block_on(async { self.state_manager.read().await.clone() });
 
         let (change_notifier, _) = broadcast::channel(100);
 
@@ -947,7 +946,7 @@ impl Clone for ConfigManager {
             config: RwLock::new(config),
             rules_storage: RwLock::new(rules_storage),
             values_storage: RwLock::new(values_storage),
-            state_manager: RwLock::new(state_manager),
+            state_manager: self.state_manager.clone(),
             change_notifier,
         }
     }

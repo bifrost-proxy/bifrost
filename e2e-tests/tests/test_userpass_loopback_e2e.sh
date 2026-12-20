@@ -790,6 +790,39 @@ test_main_proxy_auth_modes() {
     ' >/dev/null
 }
 
+test_connection_time_persistence() {
+    local state_file="$BIFROST_DATA_DIR/state.json" previous stored attempt persisted=false
+    enable_userpass true >/dev/null || return 1
+    printf '%s\n' 'clock-test-only' | bifrost_cli account add clock-test --password-stdin >/dev/null || return 1
+    check_main_proxy_delivery timestamps 'proxy-user = "clock-test:clock-test-only"' || return 1
+    previous=$(bifrost_cli account list --json | jq -er '
+        .accounts[] | select(.username == "clock-test") | .last_connected_at | strings | select(length > 0)
+    ') || return 1
+
+    # A successful request publishes its time immediately. The disk copy follows.
+    for attempt in {1..100}; do
+        if jq -e --arg expected "${previous%+00:00}Z" '
+            .userpass_last_connected_at["clock-test"] | todateiso8601 == $expected
+        ' "$state_file" >/dev/null 2>&1; then
+            persisted=true
+            break
+        fi
+        sleep 0.05
+    done
+    if [[ "$persisted" != true ]]; then
+        log_fail "Latest authenticated connection time did not reach state.json"
+        return 1
+    fi
+    restart_bifrost_without_user_env || return 1
+    stored=$(bifrost_cli account list --json | jq -er '
+        .accounts[] | select(.username == "clock-test") | .last_connected_at
+    ') || return 1
+    [[ "$previous" == "$stored" ]] || return 1
+
+    bifrost_cli account remove clock-test >/dev/null || return 1
+    jq -e '.userpass_last_connected_at | has("clock-test") | not' "$state_file" >/dev/null
+}
+
 print_summary() {
     echo ""
     echo "======================================"
@@ -840,6 +873,7 @@ main() {
     run_test "Admin API Still Works With Userpass Enabled" test_admin_api_still_works_with_userpass_enabled
     run_test "Toggle loopback_requires_auth On/Off Cycle" test_toggle_loopback_requires_auth
     run_test "HTTP and SOCKS5 delivery across auth modes" test_main_proxy_auth_modes
+    run_test "Connection time survives restart and clears on removal" test_connection_time_persistence
     run_test "HTTP Proxy brute-force limit and success reset" test_http_proxy_bruteforce_limit_and_success_reset
 
     restore_state
