@@ -1,6 +1,13 @@
 # CI macOS CLI/E2E 构建拆分设计方案
 
-## 背景
+## 当前调度
+
+- `build-cli-macos-aarch64` 和 `build-macos-proxy-fixture` 并行构建。只有后者设置 `BIFROST_BUILD_PROXY_TEST_IO=1`。测试产物仅提供给 `e2e-macos-proxy`，且独立于同一分片下载的正式 CLI。
+- Remote、Agent 两个 Shell 分片及合并的 Rules / Runner 只等待 ARM64 正式 CLI。Rules 和 Runner 分别写入独立的数据和日志子目录。Rules 失败后仍执行后续测试并保留失败结论。
+- `bundle-desktop-macos-x86_64` 与 `bundle-desktop-macos-aarch64` 各自只等待对应架构的正式 CLI。保留签名、架构及 DMG 验证。
+- 分片和原生回归用例分配见 [Shell E2E 当前调度](ci-shell-e2e.md)。下文保留首次拆分时的历史方案和故障背景，当前任务名和依赖以本节及 [CI 工作流](../.github/workflows/ci.yml) 为准。
+
+## 历史背景
 
 macOS CI 需要同时产出两个 CLI target 与一个 desktop bundle：
 

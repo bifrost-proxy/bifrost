@@ -45,37 +45,29 @@ env:
   RUST_BACKTRACE: 1
 
 jobs:
-  cargo-lockfiles:
-    name: Cargo Lockfile Consistency
+  fmt:
+    name: Lockfiles, formatting and CI contracts
     runs-on: ubuntu-latest
-    timeout-minutes: 10
-    permissions:
-      contents: read
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-      - uses: dtolnay/rust-toolchain@stable
-      # Run before any command can silently regenerate a stale lockfile.
-      - name: Check committed root and desktop lockfiles
-        run: bash scripts/ci/sync-cargo-lockfiles.sh --check
-      - name: Exercise real version-bump and dependency-retention regression
-        run: python3 -m unittest discover -s scripts/ci/tests -p test_cargo_lockfile_sync.py
-
-  moss-runtime-changes:
-    name: Detect MOSS runtime build changes
-    if: github.event_name == 'pull_request'
-    runs-on: ubuntu-latest
+    timeout-minutes: 15
     permissions:
       contents: read
     outputs:
-      changed: ${{ steps.paths.outputs.changed }}
+      moss_changed: ${{ steps.paths.outputs.changed }}
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
           persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+      # Run before any command can silently regenerate a stale lockfile.
+      - name: Check committed root and desktop lockfiles
+        run: bash scripts/ci/sync-cargo-lockfiles.sh --check
+      - name: Exercise real version-bump and dependency-retention regression
+        run: python3 -m unittest discover -s scripts/ci/tests -p test_cargo_lockfile_sync.py
       - name: Select runtime build inputs
+        if: github.event_name == 'pull_request'
         id: paths
         shell: bash
         env:
@@ -92,11 +84,44 @@ jobs:
             esac
           done < "$RUNNER_TEMP/moss-runtime-changed-files"
           echo "changed=$changed" >> "$GITHUB_OUTPUT"
+      - name: E2E shell CI coverage guard
+        shell: bash
+        run: bash scripts/ci/check-e2e-shell-ci-coverage.sh
+      - name: macOS Shell capability shard balance guard
+        shell: bash
+        run: >-
+          BIFROST_MACOS_CARGO_TESTS_SEPARATE=1
+          BIFROST_E2E_CAPABILITY_SHARDS=1
+          BIFROST_E2E_SHELL_JOBS=2
+          bash scripts/run_all_e2e.sh --ci --full-shell --skip-rules
+          --skip-runner --skip-ui --skip-build --shard 1/3
+          --check-shell-shard-balance
+      - name: Install Shell quality tools
+        shell: bash
+        run: |
+          if ! command -v shellcheck >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y shellcheck
+          fi
+          curl -fsSLo /tmp/shfmt \
+            https://github.com/mvdan/sh/releases/download/v3.12.0/shfmt_v3.12.0_linux_amd64
+          echo "d9fbb2a9c33d13f47e7618cf362a914d029d02a6df124064fff04fd688a745ea  /tmp/shfmt" \
+            | sha256sum --check --strict
+          sudo install -m 0755 /tmp/shfmt /usr/local/bin/shfmt
+      - name: Shell syntax and static quality guard
+        shell: bash
+        env:
+          SHELL_BASE_REF: ${{ github.event_name == 'pull_request' && format('origin/{0}', github.base_ref) || 'HEAD^' }}
+        run: bash scripts/ci/check-shell-quality.sh "$SHELL_BASE_REF"
+      - name: Proxy E2E capability contract
+        run: python3 scripts/ci/check-e2e-capabilities.py
+      - run: cargo fmt --all -- --check
+      - run: cargo fmt --manifest-path desktop/src-tauri/Cargo.toml --all -- --check
 
   moss-runtime-build:
     name: Build MOSS Runtime Without Publishing (ARM64)
-    needs: moss-runtime-changes
-    if: needs.moss-runtime-changes.outputs.changed == 'true'
+    needs: fmt
+    if: needs.fmt.outputs.moss_changed == 'true'
     runs-on: macos-15
     timeout-minutes: 30
     permissions:
@@ -151,8 +176,8 @@ jobs:
 
   moss-published-initialization:
     name: Initialize and Upgrade Published MOSS Runtime (ARM64)
-    needs: [moss-runtime-changes, moss-runtime-build, build-cli-macos-aarch64]
-    if: needs.moss-runtime-changes.outputs.changed == 'true'
+    needs: [fmt, moss-runtime-build, build-cli-macos-aarch64]
+    if: needs.fmt.outputs.moss_changed == 'true'
     runs-on: macos-15
     timeout-minutes: 30
     permissions:
@@ -178,8 +203,9 @@ jobs:
             "candidate-runtime/moss-joint-runtime-v${version}-aarch64-apple-darwin.zip"
 
   release-contract:
-    name: MOSS Runtime Release Contract (macOS)
+    name: MOSS Runtime Release Contract (macOS) and native regressions
     runs-on: macos-15
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
       - name: Check Bifrost release tag selection with mixed runtime tags
@@ -194,48 +220,23 @@ jobs:
         shell: bash
         run: bash scripts/ci/test-macos-release-core-payload.sh
 
-  fmt:
-    name: Rust Format Check
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
+      # These two scripts run cargo test without the release CLI. Start them
+      # alongside the CLI builds and reuse one native test dependency tree.
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
         with:
-          fetch-depth: 0
-      - name: E2E shell CI coverage guard
-        shell: bash
-        run: bash scripts/ci/check-e2e-shell-ci-coverage.sh
-      - name: macOS Shell capability shard balance guard
-        shell: bash
-        run: >-
-          BIFROST_E2E_CAPABILITY_SHARDS=1
-          BIFROST_E2E_SHELL_JOBS=2
-          bash scripts/run_all_e2e.sh --ci --full-shell --skip-rules
-          --skip-runner --skip-ui --skip-build --shard 1/3
-          --check-shell-shard-balance
-      - name: Install Shell quality tools
-        shell: bash
-        run: |
-          if ! command -v shellcheck >/dev/null 2>&1; then
-            sudo apt-get update
-            sudo apt-get install -y shellcheck
-          fi
-          curl -fsSLo /tmp/shfmt \
-            https://github.com/mvdan/sh/releases/download/v3.12.0/shfmt_v3.12.0_linux_amd64
-          echo "d9fbb2a9c33d13f47e7618cf362a914d029d02a6df124064fff04fd688a745ea  /tmp/shfmt" \
-            | sha256sum --check --strict
-          sudo install -m 0755 /tmp/shfmt /usr/local/bin/shfmt
-      - name: Shell syntax and static quality guard
-        shell: bash
-        env:
-          SHELL_BASE_REF: ${{ github.event_name == 'pull_request' && format('origin/{0}', github.base_ref) || 'HEAD^' }}
-        run: bash scripts/ci/check-shell-quality.sh "$SHELL_BASE_REF"
-      - name: Proxy E2E capability contract
-        run: python3 scripts/ci/check-e2e-capabilities.py
+          node-version: "22"
+          cache: pnpm
+          cache-dependency-path: web/pnpm-lock.yaml
+      - name: Install frontend dependencies
+        run: pnpm install --frozen-lockfile
+        working-directory: web
       - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: rustfmt
-      - run: cargo fmt --all -- --check
-      - run: cargo fmt --manifest-path desktop/src-tauri/Cargo.toml --all -- --check
+      - uses: Swatinem/rust-cache@v2
+      - name: IM long reply delivery regression
+        run: bash e2e-tests/tests/test_im_gateway_long_reply_delivery_regression.sh
+      - name: Upgrade TLS trust regression
+        run: bash e2e-tests/tests/test_upgrade_tls_trust_e2e.sh
 
   clippy:
     name: Rust Clippy Check
@@ -378,8 +379,8 @@ jobs:
             target/coverage/changed-lines.json
           retention-days: 7
 
-  build-e2e:
-    name: Build E2E Binary
+  build-linux-x86:
+    name: Linux Build (x86_64)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -393,21 +394,24 @@ jobs:
         run: pnpm install --frozen-lockfile
         working-directory: web
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-gnu
       - uses: Swatinem/rust-cache@v2
         with:
-          save-if: ${{ true }}
-      - name: Build release binary
-        run: cargo build --release --bin bifrost
+          key: linux-x86_64
+      - name: Build Linux workspace
+        run: cargo build --workspace --release --target x86_64-unknown-linux-gnu
       - name: Upload release binary
         uses: actions/upload-artifact@v4
         with:
           name: bifrost-release-linux
-          path: target/release/bifrost
+          path: target/x86_64-unknown-linux-gnu/release/bifrost
+          if-no-files-found: error
           retention-days: 1
 
   e2e-rules:
     name: E2E Rules (Linux)
-    needs: [build-e2e]
+    needs: [build-linux-x86]
     runs-on: ubuntu-latest
     timeout-minutes: 60
     env:
@@ -469,7 +473,7 @@ jobs:
 
   e2e-shell:
     name: E2E Shell (Linux)
-    needs: [build-e2e]
+    needs: [build-linux-x86]
     runs-on: ubuntu-latest
     timeout-minutes: 60
     env:
@@ -676,30 +680,9 @@ jobs:
           if-no-files-found: ignore
           include-hidden-files: true
 
-  build-linux-x86:
-    name: Linux Build (x86_64)
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: pnpm/action-setup@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: "22"
-          cache: "pnpm"
-          cache-dependency-path: web/pnpm-lock.yaml
-      - name: Install frontend dependencies
-        run: pnpm install --frozen-lockfile
-        working-directory: web
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: x86_64-unknown-linux-gnu
-      - uses: Swatinem/rust-cache@v2
-        with:
-          key: linux-x86_64
-      - name: Build Linux workspace
-        run: cargo build --workspace --release --target x86_64-unknown-linux-gnu
-
+  # Give the critical CLI builds a head start and avoid cross builds on invalid PRs.
   build-linux-aarch64:
+    needs: [fmt]
     name: Linux Build (aarch64)
     runs-on: ubuntu-latest
     steps:
@@ -732,6 +715,7 @@ jobs:
           done
 
   build-linux-armv7:
+    needs: [fmt]
     name: Linux Build (armv7)
     runs-on: ubuntu-latest
     steps:
@@ -762,6 +746,7 @@ jobs:
           done
 
   build-linux-musl-x86:
+    needs: [fmt]
     name: Linux Build (x86_64-musl)
     runs-on: ubuntu-latest
     steps:
@@ -794,6 +779,7 @@ jobs:
           done
 
   build-linux-musl-aarch64:
+    needs: [fmt]
     name: Linux Build (aarch64-musl)
     runs-on: ubuntu-latest
     steps:
@@ -829,7 +815,9 @@ jobs:
     name: Build macOS CLI (aarch64-apple-darwin)
     runs-on: macos-15
     timeout-minutes: 60
-    steps:
+    env:
+      CLI_ARTIFACT: bifrost-release-aarch64-apple-darwin
+    steps: &macos-arm-cli-steps
       - uses: actions/checkout@v4
       - uses: pnpm/action-setup@v4
       - uses: actions/setup-node@v4
@@ -886,27 +874,26 @@ jobs:
       - name: Build CLI
         run: cargo build -p bifrost-cli --release --target aarch64-apple-darwin
       - name: Verify macOS CLI binary stays lightweight
+        if: env.BIFROST_BUILD_PROXY_TEST_IO != '1'
         shell: bash
         run: bash scripts/ci/check-macos-release-core-payload.sh target/aarch64-apple-darwin/release/bifrost
-      - name: Upload release binary
+      - name: Upload macOS ARM64 CLI
         uses: actions/upload-artifact@v4
         with:
-          name: bifrost-release-aarch64-apple-darwin
+          name: ${{ env.CLI_ARTIFACT }}
           path: target/aarch64-apple-darwin/release/bifrost
+          if-no-files-found: error
           retention-days: 1
 
-      # This second, explicitly opted-in binary is never a release artifact.
-      # Build-script cfg avoids enabling fake proxy I/O via --all-features.
-      - name: Build fixture-only proxy test binary
-        env:
-          BIFROST_BUILD_PROXY_TEST_IO: "1"
-        run: cargo build -p bifrost-cli --release --target aarch64-apple-darwin
-      - name: Upload fixture-only proxy test binary
-        uses: actions/upload-artifact@v4
-        with:
-          name: bifrost-proxy-test-io-aarch64-apple-darwin
-          path: target/aarch64-apple-darwin/release/bifrost
-          retention-days: 1
+  # The opt-in build must never be used by a bundle or native proxy test.
+  build-macos-proxy-fixture:
+    name: Build macOS proxy test fixture
+    runs-on: macos-15
+    timeout-minutes: 60
+    env:
+      BIFROST_BUILD_PROXY_TEST_IO: "1"
+      CLI_ARTIFACT: bifrost-proxy-test-io-aarch64-apple-darwin
+    steps: *macos-arm-cli-steps
 
   build-cli-macos-x86_64:
     name: Build macOS CLI (x86_64-apple-darwin)
@@ -957,70 +944,6 @@ jobs:
           path: target/x86_64-apple-darwin/release/bifrost
           retention-days: 1
 
-  e2e-macos-rules:
-    name: E2E Rules (aarch64-apple-darwin)
-    needs: [build-cli-macos-aarch64]
-    runs-on: macos-15
-    timeout-minutes: 60
-    env:
-      BIFROST_DATA_DIR: ${{ github.workspace }}/.bifrost-e2e-ci
-      BIFROST_E2E_REPORT_DIR: ${{ github.workspace }}/.e2e-reports
-      BIFROST_E2E_RULE_JOBS: "4"
-      BIFROST_E2E_RETRY_FAILED_ONCE: "1"
-      BIFROST_E2E_HTTP_RETRIES: "2"
-      TIMEOUT: "90"
-      PYTHONIOENCODING: utf-8
-    steps:
-      - uses: actions/checkout@v4
-      - uses: pnpm/action-setup@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: "22"
-          cache: "pnpm"
-          cache-dependency-path: web/pnpm-lock.yaml
-      - name: Install frontend dependencies
-        run: pnpm install --frozen-lockfile
-        working-directory: web
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-        with:
-          key: e2e-aarch64-apple-darwin
-      - name: Download release binary
-        uses: actions/download-artifact@v4
-        with:
-          name: bifrost-release-aarch64-apple-darwin
-          path: target/release
-      - name: Make binary executable
-        run: chmod +x target/release/bifrost
-      - name: E2E rules tests
-        shell: bash
-        run: bash scripts/ci/run-e2e-rules.sh
-      - name: Dump failed suite logs
-        if: failure()
-        shell: bash
-        run: |
-          echo "=== E2E Report Directory ==="
-          find "$BIFROST_E2E_REPORT_DIR" -type f -name "*.log" 2>/dev/null | head -20 || true
-          echo ""
-          for logfile in $(find "$BIFROST_E2E_REPORT_DIR" -type f -name "*.log" 2>/dev/null | head -10 || true); do
-            echo "=== $logfile ==="
-            tail -100 "$logfile"
-            echo ""
-          done
-          echo "=== E2E Data Directory ==="
-          find "$BIFROST_DATA_DIR" -type f -name "*.log" 2>/dev/null | head -20 || true
-      - name: Upload E2E logs
-        if: failure()
-        uses: actions/upload-artifact@v4
-        with:
-          name: e2e-rules-logs-aarch64-apple-darwin
-          path: |
-            ${{ github.workspace }}/.e2e-reports/
-            ${{ github.workspace }}/.bifrost-e2e-ci/
-          retention-days: 7
-          if-no-files-found: ignore
-          include-hidden-files: true
-
   e2e-macos-shell:
     name: E2E Shell (aarch64-apple-darwin, ${{ matrix.capability }})
     needs: [build-cli-macos-aarch64]
@@ -1030,18 +953,17 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - shard: 1
-            capability: proxy-core
           - shard: 2
             capability: remote
           - shard: 3
             capability: agent-extensions
-    env:
+    env: &macos-shell-env
       BIFROST_DATA_DIR: ${{ github.workspace }}/.bifrost-e2e-ci
       BIFROST_E2E_REPORT_DIR: ${{ github.workspace }}/.e2e-reports
       BIFROST_E2E_SHELL_JOBS: "2"
       BIFROST_E2E_SHARD_INDEX: ${{ matrix.shard }}
       BIFROST_E2E_SHARD_TOTAL: "3"
+      BIFROST_MACOS_CARGO_TESTS_SEPARATE: "1"
       BIFROST_E2E_CAPABILITY_SHARDS: "1"
       BIFROST_NATIVE_PROXY_CI: ${{ matrix.shard == 3 && '1' || '0' }}
       BIFROST_E2E_RETRY_FAILED_ONCE: "1"
@@ -1056,7 +978,7 @@ jobs:
       SKIP_CARGO_TEST: "true"
       TIMEOUT: "90"
       PYTHONIOENCODING: utf-8
-    steps:
+    steps: &macos-shell-steps
       - uses: actions/checkout@v4
       - uses: pnpm/action-setup@v4
       - uses: actions/setup-node@v4
@@ -1141,8 +1063,21 @@ jobs:
           if-no-files-found: ignore
           include-hidden-files: true
 
+  e2e-macos-proxy:
+    name: E2E Shell (aarch64-apple-darwin, ${{ matrix.capability }})
+    needs: [build-cli-macos-aarch64, build-macos-proxy-fixture]
+    runs-on: macos-15
+    timeout-minutes: 60
+    strategy:
+      matrix:
+        include:
+          - shard: 1
+            capability: proxy-core
+    env: *macos-shell-env
+    steps: *macos-shell-steps
+
   e2e-macos-runner:
-    name: E2E Runner (aarch64-apple-darwin)
+    name: E2E Rules and Runner (aarch64-apple-darwin)
     needs: [build-cli-macos-aarch64]
     runs-on: macos-15
     timeout-minutes: 60
@@ -1189,8 +1124,17 @@ jobs:
           name: bifrost-release-aarch64-apple-darwin
           path: target/release
       - name: Make binary executable
+        id: ready
         run: chmod +x target/release/bifrost
+      - name: E2E rules tests
+        shell: bash
+        env:
+          BIFROST_E2E_RULE_JOBS: "4"
+          BIFROST_DATA_DIR: ${{ github.workspace }}/.bifrost-e2e-ci/rules
+          BIFROST_E2E_REPORT_DIR: ${{ github.workspace }}/.e2e-reports/rules
+        run: bash scripts/ci/run-e2e-rules.sh
       - name: Tray startup smoke test
+        if: "!cancelled() && steps.ready.outcome == 'success'"
         timeout-minutes: 10
         shell: bash
         env:
@@ -1198,6 +1142,10 @@ jobs:
           SKIP_BUILD: "true"
         run: bash e2e-tests/tests/test_cli_tray_startup_ci.sh
       - name: E2E runner tests
+        if: "!cancelled() && steps.ready.outcome == 'success'"
+        env:
+          BIFROST_DATA_DIR: ${{ github.workspace }}/.bifrost-e2e-ci/runner
+          BIFROST_E2E_REPORT_DIR: ${{ github.workspace }}/.e2e-reports/runner
         shell: bash
         run: bash scripts/ci/run-e2e-runner.sh
       - name: Dump failed suite logs
@@ -1218,7 +1166,7 @@ jobs:
         if: failure()
         uses: actions/upload-artifact@v4
         with:
-          name: e2e-runner-logs-aarch64-apple-darwin
+          name: e2e-rules-runner-logs-aarch64-apple-darwin
           path: |
             ${{ github.workspace }}/.e2e-reports/
             ${{ github.workspace }}/.bifrost-e2e-ci/
@@ -1226,9 +1174,11 @@ jobs:
           if-no-files-found: ignore
           include-hidden-files: true
 
-  bundle-desktop-macos:
+  # Separate job IDs give each architecture an independent needs chain.
+  # Keep the pre-split cache namespaces for matching target/toolchain pairs.
+  bundle-desktop-macos-x86_64:
     name: Bundle macOS (${{ matrix.target }})
-    needs: [build-cli-macos-aarch64, build-cli-macos-x86_64]
+    needs: [build-cli-macos-x86_64]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     strategy:
@@ -1237,9 +1187,7 @@ jobs:
         include:
           - os: macos-15
             target: x86_64-apple-darwin
-          - os: macos-15
-            target: aarch64-apple-darwin
-    steps:
+    steps: &macos-bundle-steps
       - uses: actions/checkout@v4
       - uses: pnpm/action-setup@v4
       - uses: actions/setup-node@v4
@@ -1281,6 +1229,7 @@ jobs:
           done
       - uses: Swatinem/rust-cache@v2
         with:
+          shared-key: bundle-desktop-macos
           key: desktop-bundle-${{ matrix.target }}
       - name: Download workspace binaries
         uses: actions/download-artifact@v4
@@ -1366,12 +1315,22 @@ jobs:
           path: dist/bifrost-desktop-${{ matrix.target }}.dmg
           if-no-files-found: error
 
-  build-cli-windows:
+  bundle-desktop-macos-aarch64:
+    name: Bundle macOS (${{ matrix.target }})
+    needs: [build-cli-macos-aarch64]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-15
+            target: aarch64-apple-darwin
+    steps: *macos-bundle-steps
+
+  build-cli-windows-x86_64:
     name: Build Windows CLI (${{ matrix.target }})
     runs-on: ${{ matrix.os }}
-    # A cold x86_64 runner builds both the release CLI and a pinned-version
-    # upgrade fixture. Two consecutive attempts reached the old 60 minute job
-    # limit during the second build without a compiler error.
     timeout-minutes: 90
     strategy:
       fail-fast: false
@@ -1379,9 +1338,8 @@ jobs:
         include:
           - os: windows-latest
             target: x86_64-pc-windows-msvc
-          - os: windows-11-arm
-            target: aarch64-pc-windows-msvc
-    steps:
+            upgrade: false
+    steps: &windows-cli-steps
       - uses: actions/checkout@v4
       - uses: pnpm/action-setup@v4
       - uses: actions/setup-node@v4
@@ -1401,18 +1359,22 @@ jobs:
           targets: ${{ matrix.target }}
       - uses: Swatinem/rust-cache@v2
         with:
+          shared-key: ${{ matrix.upgrade && 'build-windows-upgrade-fixture' || 'build-cli-windows' }}
           key: cli-build-${{ matrix.target }}
           save-if: ${{ true }}
       - name: Build CLI
+        if: matrix.upgrade != true
         run: cargo build -p bifrost-cli --release --target ${{ matrix.target }}
       - name: Upload release binary
+        if: matrix.upgrade != true
         uses: actions/upload-artifact@v4
         with:
           name: bifrost-release-${{ matrix.target }}
           path: target/${{ matrix.target }}/release/bifrost.exe
+          if-no-files-found: error
           retention-days: 1
       - name: Build pinned upgrade target fixture
-        if: matrix.target == 'x86_64-pc-windows-msvc'
+        if: matrix.upgrade == true
         shell: bash
         run: |
           workspace_version="$(sed -nE 's/^version = "([0-9]+\.[0-9]+\.)([0-9]+)"/\1\2/p' Cargo.toml | head -n1)"
@@ -1423,16 +1385,41 @@ jobs:
           target_version="${workspace_version%.*}.$((${workspace_version##*.} + 1))"
           BIFROST_VERSION="$target_version" cargo build -p bifrost-cli --release --target "${{ matrix.target }}"
       - name: Upload pinned upgrade target fixture
-        if: matrix.target == 'x86_64-pc-windows-msvc'
+        if: matrix.upgrade == true
         uses: actions/upload-artifact@v4
         with:
           name: bifrost-upgrade-target-${{ matrix.target }}
           path: target/${{ matrix.target }}/release/bifrost.exe
+          if-no-files-found: error
           retention-days: 1
 
-  build-desktop-windows:
+  build-cli-windows-aarch64:
+    name: Build Windows CLI (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-11-arm
+            target: aarch64-pc-windows-msvc
+            upgrade: false
+    steps: *windows-cli-steps
+
+  build-windows-upgrade-fixture:
+    name: Build Windows upgrade fixture
+    runs-on: windows-latest
+    timeout-minutes: 90
+    strategy:
+      matrix:
+        include:
+          - target: x86_64-pc-windows-msvc
+            upgrade: true
+    steps: *windows-cli-steps
+
+  build-desktop-windows-x86_64:
     name: Build Windows (${{ matrix.target }})
-    needs: [build-cli-windows]
+    needs: [build-cli-windows-x86_64]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     strategy:
@@ -1441,9 +1428,7 @@ jobs:
         include:
           - os: windows-latest
             target: x86_64-pc-windows-msvc
-          - os: windows-11-arm
-            target: aarch64-pc-windows-msvc
-    steps:
+    steps: &windows-desktop-steps
       - uses: actions/checkout@v4
       - uses: pnpm/action-setup@v4
       - uses: actions/setup-node@v4
@@ -1463,6 +1448,7 @@ jobs:
           targets: ${{ matrix.target }}
       - uses: Swatinem/rust-cache@v2
         with:
+          shared-key: build-desktop-windows
           key: desktop-windows-${{ matrix.target }}
           save-if: ${{ true }}
       - name: Download CLI binary
@@ -1477,9 +1463,22 @@ jobs:
       - name: Check desktop client
         run: cargo check --manifest-path desktop/src-tauri/Cargo.toml --target ${{ matrix.target }}
 
+  build-desktop-windows-aarch64:
+    name: Build Windows (${{ matrix.target }})
+    needs: [build-cli-windows-aarch64]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-11-arm
+            target: aarch64-pc-windows-msvc
+    steps: *windows-desktop-steps
+
   e2e-windows-shell:
     name: E2E Shell (x86_64-pc-windows-msvc)
-    needs: [build-cli-windows]
+    needs: [build-cli-windows-x86_64, build-windows-upgrade-fixture]
     runs-on: windows-latest
     timeout-minutes: 30
     env:
@@ -1537,7 +1536,7 @@ jobs:
 
   e2e-windows-rules:
     name: E2E Rules (${{ matrix.target }}, shard ${{ matrix.rule_shard }})
-    needs: [build-cli-windows]
+    needs: [build-cli-windows-x86_64]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     strategy:
@@ -1546,33 +1545,17 @@ jobs:
         include:
           - os: windows-latest
             target: x86_64-pc-windows-msvc
-            rule_shard: "1/4"
+            rule_shard: "1/2"
             rule_shard_index: "1"
-            rule_shard_total: "4"
+            rule_shard_total: "2"
             suite_timeout: "1260"
             fixture_timeout: "90"
             tls_ready_timeout: "90"
           - os: windows-latest
             target: x86_64-pc-windows-msvc
-            rule_shard: "2/4"
+            rule_shard: "2/2"
             rule_shard_index: "2"
-            rule_shard_total: "4"
-            suite_timeout: "1260"
-            fixture_timeout: "90"
-            tls_ready_timeout: "90"
-          - os: windows-latest
-            target: x86_64-pc-windows-msvc
-            rule_shard: "3/4"
-            rule_shard_index: "3"
-            rule_shard_total: "4"
-            suite_timeout: "1260"
-            fixture_timeout: "90"
-            tls_ready_timeout: "90"
-          - os: windows-latest
-            target: x86_64-pc-windows-msvc
-            rule_shard: "4/4"
-            rule_shard_index: "4"
-            rule_shard_total: "4"
+            rule_shard_total: "2"
             suite_timeout: "1260"
             fixture_timeout: "90"
             tls_ready_timeout: "90"
@@ -1647,9 +1630,9 @@ jobs:
           if-no-files-found: ignore
           include-hidden-files: true
 
-  e2e-windows-runner:
+  e2e-windows-runner-x86_64:
     name: E2E Runner (${{ matrix.target }})
-    needs: [build-cli-windows]
+    needs: [build-cli-windows-x86_64]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     strategy:
@@ -1659,10 +1642,7 @@ jobs:
           - os: windows-latest
             target: x86_64-pc-windows-msvc
             runner_jobs: "8"
-          - os: windows-11-arm
-            target: aarch64-pc-windows-msvc
-            runner_jobs: "2"
-    env:
+    env: &windows-runner-env
       BIFROST_DATA_DIR: ${{ github.workspace }}/.bifrost-e2e-ci
       BIFROST_E2E_REPORT_DIR: ${{ github.workspace }}/.e2e-reports
       BIFROST_E2E_RUNNER_JOBS: ${{ matrix.runner_jobs }}
@@ -1670,7 +1650,7 @@ jobs:
       BIFROST_E2E_HTTP_RETRIES: "2"
       TIMEOUT: "90"
       PYTHONIOENCODING: utf-8
-    steps:
+    steps: &windows-runner-steps
       - uses: actions/checkout@v4
       - uses: pnpm/action-setup@v4
       - uses: actions/setup-node@v4
@@ -1686,6 +1666,7 @@ jobs:
           components: rust-src
       - uses: Swatinem/rust-cache@v2
         with:
+          shared-key: e2e-windows-runner
           key: e2e-${{ matrix.target }}
       - name: Download release binary
         uses: actions/download-artifact@v4
@@ -1728,6 +1709,21 @@ jobs:
           retention-days: 7
           if-no-files-found: ignore
           include-hidden-files: true
+
+  e2e-windows-runner-aarch64:
+    name: E2E Runner (${{ matrix.target }})
+    needs: [build-cli-windows-aarch64]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-11-arm
+            target: aarch64-pc-windows-msvc
+            runner_jobs: "2"
+    env: *windows-runner-env
+    steps: *windows-runner-steps
 
   test-windows-tray:
     name: Windows Unit Tests (x86_64)

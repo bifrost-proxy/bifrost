@@ -100,9 +100,17 @@ class ProxyFixtureBuildContractTests(unittest.TestCase):
     def test_ci_keeps_release_and_fixture_artifacts_separate(self) -> None:
         source = (ROOT / ".github/workflows/ci.yml").read_text()
         mac = source.split("  build-cli-macos-aarch64:", 1)[1].split("  build-cli-macos-x86_64:", 1)[0]
-        self.assertLess(mac.index("name: bifrost-release-aarch64-apple-darwin"),
-                        mac.index('BIFROST_BUILD_PROXY_TEST_IO: "1"'))
-        self.assertIn("name: bifrost-proxy-test-io-aarch64-apple-darwin", mac)
+        release, fixture = mac.split("  build-macos-proxy-fixture:", 1)
+        self.assertIn("CLI_ARTIFACT: bifrost-release-aarch64-apple-darwin", release)
+        self.assertNotIn('BIFROST_BUILD_PROXY_TEST_IO: "1"', release)
+        self.assertIn('BIFROST_BUILD_PROXY_TEST_IO: "1"', fixture)
+        self.assertIn("CLI_ARTIFACT: bifrost-proxy-test-io-aarch64-apple-darwin", fixture)
+        self.assertIn("steps: &macos-arm-cli-steps", release)
+        self.assertIn("name: ${{ env.CLI_ARTIFACT }}", release)
+        self.assertIn("steps: *macos-arm-cli-steps", fixture)
+        self.assertNotIn("needs:", fixture)
+        self.assertEqual(source.count("build-macos-proxy-fixture"), 2)
+        self.assertIn("needs: [build-cli-macos-aarch64, build-macos-proxy-fixture]", source)
         download = source.split("- name: Download fixture-only proxy test binary", 1)[1]
         self.assertIn("if: matrix.shard == 1", download.split("- name:", 1)[0])
         self.assertIn("path: target/proxy-test-io", download)
