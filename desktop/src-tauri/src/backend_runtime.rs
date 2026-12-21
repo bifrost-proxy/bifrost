@@ -311,6 +311,22 @@ pub(super) fn refresh_upgrade_relaunch(
     marker
 }
 
+pub(super) fn resolve_backend_start_handoff(
+    data_dir: &Path,
+    reason: &str,
+    preferred_port: u16,
+    upgrade_relaunch: Option<DesktopUpgradeRelaunchMarker>,
+) -> (u16, Option<DesktopUpgradeRelaunchMarker>, bool) {
+    if reason == "frontend request" {
+        if let Some(marker) = upgrade_relaunch.as_ref() {
+            if manual_start_can_clear_cli_handoff(data_dir, marker) {
+                return (marker.proxy_port, None, true);
+            }
+        }
+    }
+    (preferred_port, upgrade_relaunch, false)
+}
+
 pub(super) fn clear_backend_unavailable_if_healthy(state: &BackendState, reason: &str) -> bool {
     let Some(guard) = begin_backend_recovery(state) else {
         return false;
@@ -524,12 +540,26 @@ pub(super) fn start_desktop_backend_now(
         .map_err(|_| "failed to read desktop expected proxy port".to_string())?;
 
     let upgrade_relaunch = refresh_upgrade_relaunch(&state);
+    let (effective_preferred_port, upgrade_relaunch, cleared_cli_handoff) =
+        resolve_backend_start_handoff(&state.data_dir, reason, preferred_port, upgrade_relaunch);
+    if cleared_cli_handoff {
+        append_desktop_bootstrap_log(
+            &state.data_dir,
+            format!(
+                "user explicitly requested starting desktop core while CLI handoff port {effective_preferred_port} is free; clearing CLI upgrade handoff marker"
+            ),
+        );
+        clear_upgrade_relaunch_marker(&state.data_dir);
+        if let Ok(mut marker_guard) = state.upgrade_relaunch.lock() {
+            *marker_guard = None;
+        }
+    }
 
     match ensure_backend_running(
         &state.binary_path,
         &state.data_dir,
         &state.startup_session_id,
-        preferred_port,
+        effective_preferred_port,
         upgrade_relaunch.as_ref(),
     ) {
         Ok((child, port)) => {
@@ -584,6 +614,13 @@ pub(super) fn start_desktop_backend_now(
                 append_desktop_bootstrap_log(
                     &state.data_dir,
                     "desktop upgrade relaunch marker cleared after managed backend start",
+                );
+            } else if cleared_cli_handoff {
+                write_desktop_upgrade_terminal_progress(
+                    &state.data_dir,
+                    UpgradePhase::Completed,
+                    "Desktop app and core update complete",
+                    None,
                 );
             }
             try_start_native_handoff(app, "backend ready");

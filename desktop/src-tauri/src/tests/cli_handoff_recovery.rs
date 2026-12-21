@@ -427,3 +427,146 @@ fn expired_cached_handoff_is_cleared_without_restarting_desktop() {
     assert_eq!(*state.port.lock().unwrap(), 19902);
     assert!(desktop_upgrade_relaunch_marker_path(temp.path()).exists());
 }
+
+#[test]
+fn upgrade_relaunch_backend_pids_distinguish_desktop_owned_cli_owned_and_absent_cores() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let identity = BackendSystemIdentity {
+        version: "0.0.208".to_string(),
+        pid: 456,
+        data_dir_fingerprint: Some(bifrost_storage::data_dir_fingerprint_for(temp.path())),
+    };
+
+    assert_eq!(
+        resolve_upgrade_relaunch_backend_pids(temp.path(), 19900, Some(789), Some(&identity)),
+        (Some(789), None),
+        "a managed child handle is always desktop-owned"
+    );
+
+    fs::write(
+        temp.path().join("runtime.json"),
+        r#"{"pid":456,"port":19900,"runtime_start_mode":"desktop"}"#,
+    )
+    .expect("write desktop runtime marker");
+    assert_eq!(
+        resolve_upgrade_relaunch_backend_pids(temp.path(), 19900, None, Some(&identity)),
+        (Some(456), None),
+        "reused desktop-owned runtime without a child handle must stay desktop-owned"
+    );
+
+    fs::write(
+        temp.path().join("runtime.json"),
+        r#"{"pid":456,"port":19900,"runtime_start_mode":"daemon"}"#,
+    )
+    .expect("write daemon runtime marker");
+    assert_eq!(
+        resolve_upgrade_relaunch_backend_pids(temp.path(), 19900, None, Some(&identity)),
+        (None, Some(456)),
+        "live daemon runtime stays external CLI-owned"
+    );
+
+    let live_pid = std::process::id();
+    fs::write(
+        temp.path().join("runtime.json"),
+        format!(r#"{{"pid":{live_pid},"port":19900,"runtime_start_mode":"daemon"}}"#),
+    )
+    .expect("write live daemon marker");
+    assert_eq!(
+        resolve_upgrade_relaunch_backend_pids(temp.path(), 19900, None, None),
+        (None, Some(live_pid)),
+        "live daemon recorded on port stays CLI-owned even during transient probe miss"
+    );
+
+    fs::remove_file(temp.path().join("runtime.json")).expect("remove runtime marker");
+    assert_eq!(
+        resolve_upgrade_relaunch_backend_pids(temp.path(), 19900, None, None),
+        (Some(0), None),
+        "when no core is running at all, relaunch must not fabricate a CLI-owned handoff"
+    );
+}
+
+#[test]
+fn manual_start_clears_cli_handoff_only_when_port_is_free_and_no_live_cli_exists() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let free_listener = TcpListener::bind((super::super::BACKEND_BIND_HOST, 0)).expect("bind");
+    let free_port = free_listener.local_addr().expect("addr").port();
+    drop(free_listener);
+
+    let marker = DesktopUpgradeRelaunchMarker {
+        schema_version: 1,
+        created_at_ms: super::super::current_time_millis(),
+        old_app_pid: 123,
+        old_core_pid: None,
+        observed_external_core_pid: Some(456),
+        proxy_port: free_port,
+        app_target: "/tmp/Bifrost.app".to_string(),
+        target_version: Some("0.0.208".to_string()),
+        pending_install: None,
+        rollback: None,
+    };
+
+    assert!(manual_start_can_clear_cli_handoff(temp.path(), &marker));
+
+    let (startup_port, startup_marker, startup_cleared) = resolve_backend_start_handoff(
+        temp.path(),
+        "startup",
+        free_port.saturating_add(1),
+        Some(marker.clone()),
+    );
+    assert!(!startup_cleared);
+    assert_eq!(startup_port, free_port.saturating_add(1));
+    assert_eq!(startup_marker, Some(marker.clone()));
+
+    let (manual_port, manual_marker, manual_cleared) = resolve_backend_start_handoff(
+        temp.path(),
+        "frontend request",
+        free_port.saturating_add(1),
+        Some(marker.clone()),
+    );
+    assert!(manual_cleared);
+    assert_eq!(manual_port, free_port);
+    assert!(manual_marker.is_none());
+
+    let live_pid = std::process::id();
+    fs::write(
+        temp.path().join("runtime.json"),
+        format!(r#"{{"pid":{live_pid},"port":{free_port},"runtime_start_mode":"daemon"}}"#),
+    )
+    .expect("write live cli runtime");
+    assert!(
+        !manual_start_can_clear_cli_handoff(temp.path(), &marker),
+        "manual start must not hijack a live CLI daemon recorded in runtime.json"
+    );
+    fs::write(
+        temp.path().join("runtime.json"),
+        format!(r#"{{"pid":0,"port":{free_port},"runtime_start_mode":"daemon"}}"#),
+    )
+    .expect("write malformed pid=0 runtime");
+    assert!(
+        manual_start_can_clear_cli_handoff(temp.path(), &marker),
+        "malformed pid=0 runtime marker must not block manual start"
+    );
+    fs::remove_file(temp.path().join("runtime.json")).expect("remove runtime");
+
+    let occupied = TcpListener::bind((super::super::BACKEND_BIND_HOST, 0)).expect("occupy port");
+    let occupied_port = occupied.local_addr().expect("addr").port();
+    let occupied_marker = DesktopUpgradeRelaunchMarker {
+        proxy_port: occupied_port,
+        ..marker.clone()
+    };
+    assert!(
+        !manual_start_can_clear_cli_handoff(temp.path(), &occupied_marker),
+        "manual start must not override while port is still occupied"
+    );
+    drop(occupied);
+
+    let ready_port = spawn_one_shot_system_server(temp.path(), 777, "0.0.208");
+    let ready_marker = DesktopUpgradeRelaunchMarker {
+        proxy_port: ready_port,
+        ..marker
+    };
+    assert!(
+        !manual_start_can_clear_cli_handoff(temp.path(), &ready_marker),
+        "manual start must reuse a ready target CLI backend instead of clearing handoff"
+    );
+}

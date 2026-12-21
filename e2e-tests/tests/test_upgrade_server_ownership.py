@@ -128,3 +128,56 @@ if __name__ == '__main__':
     scenario('CLI wrong-version server is preserved', True, False)
 
     scenario('Late CLI readiness recovers automatically on original port', False, True, late_cli=True)
+
+    # TC-USO-06: Explicit `bifrost stop` clears an orphaned CLI-owned relaunch
+    # marker so launching Desktop directly afterwards starts a desktop-managed
+    # core instead of failing with CLI-owned handoff refusal.
+    root = Path(tempfile.mkdtemp(prefix='.bifrost-e2e-upgrade-owner-', dir=ROOT))
+    data = root / 'data'
+    data.mkdir()
+    port = free_port()
+    env = dict(os.environ, BIFROST_DATA_DIR=str(data), BIFROST_DESKTOP_BIN=str(CLI),
+               BIFROST_DESKTOP_TEST_ALLOW_MULTIPLE_INSTANCES='1',
+               BIFROST_DESKTOP_NO_SYSTEM_PROXY='1', BIFROST_DESKTOP_SKIP_CERT_PREFLIGHT='1',
+               BIFROST_DISABLE_TRAY='1', BIFROST_SYNC_DISABLE_AUTO_LOGIN_PROMPT='1',
+               BIFROST_SYSTEM_PROXY_DISABLE_LAUNCHD_INSTALL='1',
+               BIFROST_SYSTEM_PROXY_DISABLE_LIFECYCLE_HELPER='1', BIFROST_EXTERNAL_CLI_WORKER='0')
+    env.pop('BIFROST_DETACHED_DAEMON_CHILD', None)
+    app = None
+    log_handle = (root / 'app.log').open('w')
+    try:
+        version = subprocess.check_output([str(CLI), '--version'], env=env, text=True).split()[-1]
+        subprocess.run([str(CLI), 'start', '-d', '-p', str(port), '--host', '127.0.0.1',
+                        '--skip-cert-check', '--no-system-proxy', '--no-tray', '-y'],
+                       env=env, stdout=log_handle, stderr=log_handle, check=True, timeout=90)
+        wait_until(lambda: system(port))
+        cli_pid = system(port)['pid']
+        marker = dict(schema_version=1, created_at_ms=int(time.time()*1000), old_app_pid=0,
+                      old_core_pid=None, observed_external_core_pid=cli_pid, proxy_port=port,
+                      app_target=str(APP), target_version=version)
+        (data / 'desktop-upgrade-relaunch.json').write_text(json.dumps(marker))
+        (data / 'desktop-config.json').write_text(json.dumps(dict(proxy_port=port)))
+        subprocess.run([str(CLI), 'stop'], env=env, stdout=log_handle, stderr=log_handle, check=True, timeout=45)
+        assert not (data / 'desktop-upgrade-relaunch.json').exists(), 'explicit bifrost stop must clear CLI handoff'
+        app = subprocess.Popen([str(APP)], env=env, stdout=log_handle, stderr=log_handle)
+        bootstrap = data / 'logs/desktop-bootstrap.log'
+        wait_until(lambda: bootstrap.exists() and 'desktop backend start succeeded' in bootstrap.read_text(), 45)
+        runtime = json.loads((data / 'runtime.json').read_text())
+        assert runtime['port'] == port and runtime['runtime_start_mode'] == 'desktop', runtime
+        assert system(port)['pid'] == runtime['pid']
+        print(f'PASS Explicit bifrost stop clears CLI handoff for subsequent Desktop start: port={port}', flush=True)
+    except Exception:
+        print(f'FAIL TC-USO-06; evidence retained at {root}', flush=True)
+        raise
+    finally:
+        if app and app.poll() is None:
+            app.terminate()
+            try:
+                app.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                app.kill()
+                app.wait()
+        subprocess.run([str(CLI), 'stop'], env=dict(env, BIFROST_DESKTOP_AUTHORIZED_STOP_INTERNAL='1'),
+                       stdout=log_handle, stderr=log_handle, timeout=45)
+        log_handle.close()
+    shutil.rmtree(root)

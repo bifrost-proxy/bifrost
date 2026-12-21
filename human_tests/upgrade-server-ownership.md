@@ -36,6 +36,11 @@ SKIP_FRONTEND_BUILD=1 cargo build --manifest-path desktop/src-tauri/Cargo.toml
 Desktop 配置端口与交接端口不同，先让 CLI 交接超时，再通过 CLI 在交接端口启动目标版本服务。
 预期：无需点击 Start Service，watchdog 自动识别该服务、清除交接记录；服务继续由 CLI 管理，不启动 Desktop core。
 
+## TC-USO-06 显式停止 CLI 后直接由 Desktop 启动
+
+启动隔离 CLI daemon 并写入 CLI-owned 升级交接记录，随后显式执行 `bifrost stop` 停止 CLI，再直接打开真实 Desktop。
+预期：`bifrost stop` 清理 CLI-owned 的 `desktop-upgrade-relaunch.json`（保留 Desktop-owned 交接记录），随后 Desktop 正常拉起 `runtime_start_mode=desktop` 核心，不报 `CLI-owned backend did not restart` 错误；若存在残余 CLI-owned 交接记录且端口空闲无存活 CLI 进程，主动点击「启动 Bifrost 服务」也可清除交接并正常启动桌面核心。
+
 ## 执行所有用例
 
 ```bash
