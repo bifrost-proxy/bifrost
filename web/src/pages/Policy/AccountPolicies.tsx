@@ -32,6 +32,8 @@ import {
 } from "../../api/policy";
 import { useI18n } from "../../i18n";
 import { getApiErrorPayload } from "../../api/client";
+import { classifyAttention, summarizeFetches } from "./model";
+import { AttentionPill, renderRuleActions } from "./helpers";
 
 type Kind = "plans" | "assignments" | "delivery";
 const identity = (row: Plan | Assignment) =>
@@ -47,13 +49,15 @@ export default function AccountPolicies({
   doc: Policy;
   onChange: (doc: Policy) => void;
 }) {
-  const { locale } = useI18n();
+  const { locale, t } = useI18n();
   const l = (en: string, zh: string) => (locale === "zh-CN" ? zh : en);
   const { message } = App.useApp();
   const [accounts, setAccounts] = useState<Device[]>([]);
+  const [listenerProtocols, setListenerProtocols] = useState<string[]>([]);
   const [observed, setObserved] = useState<Observed>();
   const [form] = Form.useForm<Draft>();
   const [editing, setEditing] = useState<number>();
+  const [editingInitial, setEditingInitial] = useState<Partial<Draft>>({});
   const group = kind === "plans";
   const rows: (Plan | Assignment)[] = group
     ? (doc.plans ?? [])
@@ -74,7 +78,10 @@ export default function AccountPolicies({
   function refresh() {
     if (group) return;
     void devices()
-      .then((v) => setAccounts(v.rows))
+      .then((v) => {
+        setAccounts(v.rows);
+        setListenerProtocols(v.listeners.map((listener) => listener.protocol));
+      })
       .catch((e) => message.error(getApiErrorPayload(e).message));
     if (kind === "delivery")
       void stats()
@@ -89,13 +96,19 @@ export default function AccountPolicies({
       ...(doc.assignments ?? []).map(identity),
       ...Object.keys(entries),
     ]);
+    const accountByKey = new Map<string, Device>();
+    for (const acc of accounts) {
+      if (acc.id) accountByKey.set(`${acc.protocol}/${acc.id}`, acc);
+    }
+    const hasTuicListener = listenerProtocols.includes("tuic");
+    const activeRev = observed?.revision ?? 0;
     return (
       <Flex vertical gap={14}>
         <Flex wrap align="center" gap={10} justify="space-between">
           <Typography.Text type="secondary">
             {l(
-              "Fetches since restart. A fetch does not confirm activation.",
-              "显示重启后收到的拉取请求，不能据此确认手机已应用。",
+              "Fetches since restart. A fetch does not confirm activation. Missing records do not prove failure; partial fetches do not prove a legacy template.",
+              "显示重启后收到的拉取请求，不能据此确认手机已应用。缺记录不等于失败，部分拉取不证明旧模板。",
             )}
           </Typography.Text>
           <Button onClick={refresh}>{l("Refresh", "刷新")}</Button>
@@ -105,29 +118,54 @@ export default function AccountPolicies({
           rowKey="id"
           scroll={{ x: 650 }}
           dataSource={Array.from(ids, (id) => {
-            const roles = Object.entries(entries[id] ?? {}).filter(
-              ([name]) => name !== "named",
+            const summary = summarizeFetches(entries[id], activeRev);
+            const acc = accountByKey.get(id);
+            const binding = doc.bindings.find(
+              (item) => `${item.protocol}/${item.user}` === id,
             );
-            const latest = roles
-              .map(([, f]) => f)
-              .sort((a, b) => b.time - a.time)[0];
+            const target =
+              acc?.target ??
+              (binding ? String(binding.target ?? "auto") : "auto");
+            const enabled = acc ? acc.enabled : target !== "deny";
+            const available = acc ? acc.available : true;
+            const needsTuic =
+              (acc?.protocol === "wireguard" || id.startsWith("wireguard/")) &&
+              !hasTuicListener;
+            const attention = classifyAttention({
+              enabled,
+              target,
+              available,
+              needsTuic,
+              fetches: summary,
+              currentRevision: activeRev,
+            });
             return {
               id,
-              roles,
-              latest,
-              count: roles.filter(([, f]) => f.revision === observed?.revision)
-                .length,
+              summary,
+              attention,
             };
           })}
           expandable={{
             expandedRowRender: (row) => (
               <Space wrap>
-                {row.roles.map(([name, f]) => (
-                  <Tag key={name}>
-                    {name} · v{f.revision} ·{" "}
-                    {new Date(f.time * 1000).toLocaleString()}
-                  </Tag>
-                ))}
+                {Object.keys(row.summary.roles).length === 0 ? (
+                  <Typography.Text type="secondary">
+                    {l(
+                      "No HTTP 200/304 fetch recorded since restart.",
+                      "重启后尚未记录到 HTTP 200/304 拉取请求。",
+                    )}
+                  </Typography.Text>
+                ) : (
+                  Object.entries(row.summary.roles).map(([name, f]) => (
+                    <Tag
+                      key={name}
+                      color={f.revision === activeRev ? "blue" : "red"}
+                    >
+                      {name} · v{f.revision} ·{" "}
+                      {new Date(f.time * 1000).toLocaleString()}
+                    </Tag>
+                  ))
+                )}
               </Space>
             ),
           }}
@@ -143,28 +181,36 @@ export default function AccountPolicies({
             {
               title: l("Last fetch", "最近拉取"),
               render: (_, r) =>
-                r.latest
-                  ? new Date(r.latest.time * 1000).toLocaleString()
+                r.summary.latestTime
+                  ? new Date(r.summary.latestTime * 1000).toLocaleString()
                   : "—",
             },
             {
-              title: l("Revision", "版本"),
-              render: (_, r) => (r.latest ? "v" + r.latest.revision : "—"),
+              title: l("Revisions", "版本分布"),
+              render: (_, r) =>
+                r.summary.revisionKeys.length === 0
+                  ? "—"
+                  : r.summary.revisionKeys
+                      .map((rev) => `v${rev} (${r.summary.revisions[rev]})`)
+                      .join(" / "),
             },
             {
-              title: l("Current feeds", "当前版本拉取数"),
+              title: l("Fetch evidence & state", "拉取证据与状态"),
               render: (_, r) => (
-                <Tag color={r.count === 15 ? "green" : "default"}>
-                  {r.count} / 15
-                </Tag>
+                <Space wrap size={6}>
+                  <Tag color={r.summary.mixed ? "red" : "blue"}>
+                    {r.summary.currentCount} / 15
+                  </Tag>
+                  <AttentionPill kind={r.attention} t={t} />
+                </Space>
               ),
             },
           ]}
         />
         <Typography.Text type="secondary">
           {l(
-            "Legacy profiles request only 5 feeds. Expand an account for per-feed times.",
-            "旧模板只拉取 5 份规则。展开账号可查看各份规则的版本和时间。",
+            "SFM / sing-box has no apply receipt, so 15/15 stays unconfirmed. Expand an account for per-feed revisions and timestamps.",
+            "SFM / sing-box 无应用回执，拉满 15/15 仍标记为生效未确认。展开账号可查看各份规则的版本和时间。",
           )}
         </Typography.Text>
       </Flex>
@@ -172,8 +218,7 @@ export default function AccountPolicies({
   }
   function open(i: number) {
     const row = rows[i];
-    form.resetFields();
-    form.setFieldsValue({
+    setEditingInitial({
       id: row ? identity(row) : undefined,
       plan: row && "plan" in row ? (row.plan ?? undefined) : undefined,
       rules: row ? structuredClone(row.rules) : [],
@@ -228,9 +273,26 @@ export default function AccountPolicies({
         dataSource={rows}
         expandable={{
           expandedRowRender: (r) => (
-            <pre style={{ whiteSpace: "pre-wrap" }}>
-              {JSON.stringify(r.rules, null, 2)}
-            </pre>
+            <Flex vertical gap={8}>
+              {r.rules.length === 0 ? (
+                <Typography.Text type="secondary">
+                  {l("No rules", "暂无规则")}
+                </Typography.Text>
+              ) : (
+                r.rules.map((rule, idx) => (
+                  <div key={`${rule.pattern}-${idx}`}>
+                    <code className="policy-mono">{rule.pattern}</code> ·{" "}
+                    {renderRuleActions(rule, t)}
+                  </div>
+                ))
+              )}
+              <details className="policy-fold">
+                <summary>{l("Raw JSON", "原始 JSON")}</summary>
+                <pre style={{ whiteSpace: "pre-wrap" }}>
+                  {JSON.stringify(r.rules, null, 2)}
+                </pre>
+              </details>
+            </Flex>
           ),
         }}
         columns={[
@@ -292,7 +354,14 @@ export default function AccountPolicies({
         okText={l("Save to draft", "保存到草稿")}
         destroyOnHidden
       >
-        <Form form={form} layout="vertical" onFinish={save} preserve={false}>
+        <Form
+          key={`${kind}-${editing ?? "closed"}`}
+          form={form}
+          layout="vertical"
+          initialValues={editingInitial}
+          onFinish={save}
+          preserve={false}
+        >
           <Form.Item
             label={group ? l("Plan ID", "方案 ID") : l("Account", "账号")}
             name="id"

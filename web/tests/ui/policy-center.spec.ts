@@ -2,6 +2,7 @@ import { test, expect } from "@playwright/test";
 test("edit a node, validate, publish and restore", async ({ page }) => {
   page.setDefaultTimeout(15000);
   await page.goto("/_bifrost/policy");
+  await page.getByRole("tab", { name: /Config & Accounts/ }).click();
   await page.getByRole("tab", { name: /Nodes/ }).click();
   const add = page.getByRole("button", { name: /Add$/ });
   await expect(add).toBeVisible();
@@ -15,15 +16,20 @@ test("edit a node, validate, publish and restore", async ({ page }) => {
   await page.getByRole("button", { name: "Validate" }).click();
   await expect(page.getByText("Valid policy")).toBeVisible();
   await page.getByRole("button", { name: "Publish", exact: true }).click();
-  await page.locator(".ant-popconfirm .ant-btn-primary").click();
+  await page
+    .getByRole("dialog")
+    .getByRole("button", { name: /Confirm Publish/ })
+    .click();
   await expect(page.getByText(/v\d+ · Published/)).toBeVisible();
   await page.reload();
+  await page.getByRole("tab", { name: /Config & Accounts/ }).click();
   await page.getByRole("tab", { name: /Nodes/ }).click();
   await expect(page.getByText("sg-e2e", { exact: true })).toBeVisible();
   await page.emulateMedia({ colorScheme: "dark" });
-  await page.getByRole("tab", { name: "History" }).click();
+  await page.getByRole("tab", { name: /Changes & Rollback/ }).click();
   await page.getByRole("button", { name: "Restore" }).first().click();
   await page.locator(".ant-popconfirm .ant-btn-primary").click();
+  await page.getByRole("tab", { name: /Config & Accounts/ }).click();
   await page.getByRole("tab", { name: /Nodes/ }).click();
   await expect(page.getByText("sg-e2e", { exact: true })).toHaveCount(0);
 });
@@ -31,6 +37,7 @@ test("edit a node, validate, publish and restore", async ({ page }) => {
 test("select a UDP listener for device bindings", async ({ page }) => {
   await page.emulateMedia({ colorScheme: "dark" });
   await page.goto("/_bifrost/policy");
+  await page.getByRole("tab", { name: /Config & Accounts/ }).click();
   await page.getByRole("tab", { name: /Bindings/ }).click();
   await page.getByRole("button", { name: /Add$/ }).click();
   const dialog = page.getByRole("dialog");
@@ -51,6 +58,7 @@ test("issue, download and revoke an isolated device", async ({ page }) => {
     "Requires the loopback admin origin with real VPN listeners",
   );
   await page.goto("/_bifrost/policy");
+  await page.getByRole("tab", { name: /Config & Accounts/ }).click();
   await page.getByRole("button", { name: /New account$/ }).click();
   const dialog = page.getByRole("dialog");
   await dialog.locator("#name").fill("Guest tablet");
@@ -76,6 +84,7 @@ test("issue, download and revoke an isolated device", async ({ page }) => {
   const row = page.getByRole("row").filter({ hasText: "Guest tablet" });
   await expect(row).toBeVisible();
   await page.reload();
+  await page.getByRole("tab", { name: /Config & Accounts/ }).click();
   await row.getByRole("button", { name: /QR & files$/ }).click();
   await dialog.getByRole("button", { name: "Generate profile" }).click();
   await expect(dialog.getByText(/^1 \/ \d+$/)).toBeVisible();
@@ -114,6 +123,7 @@ test("issue, download and revoke an isolated device", async ({ page }) => {
   await confirm();
   await page.emulateMedia({ colorScheme: "dark" });
   await page.reload();
+  await page.getByRole("tab", { name: /Config & Accounts/ }).click();
   await expect(row).toContainText("Guest tablet 2");
   await row.getByRole("button", { name: "Delete" }).click();
   await confirm();
@@ -125,15 +135,16 @@ test("settings redirects, vertical menu and account policy drafts", async ({
 }) => {
   await page.goto("/_bifrost/policy");
   await expect(page).toHaveURL(/settings\?tab=policy/);
-  const tab = (name: string) => page.getByRole("tab", { name, exact: true });
+  const tab = (name: RegExp | string) => page.getByRole("tab", { name });
   await expect(page.getByRole("tab", { name: /Policies$/ })).toHaveAttribute(
     "aria-selected",
     "true",
   );
-  const plans = tab("Shared plans");
+  await tab(/Config & Accounts/).click();
+  const plans = tab(/Shared plans/);
   await plans.click();
   const box = await plans.boundingBox();
-  const status = await tab("Rule delivery").boundingBox();
+  const status = await tab(/Rule delivery/).boundingBox();
   expect(status!.y).toBeGreaterThan(box!.y);
   await page.getByRole("button", { name: /Add$/ }).click();
   const dialog = page.getByRole("dialog");
@@ -170,8 +181,8 @@ test("settings redirects, vertical menu and account policy drafts", async ({
   await dialog.locator(".ant-btn-primary").click();
   await expect(dialog).toBeHidden();
   await expect(page.getByRole("cell", { name: "family-device" })).toBeVisible();
-  await tab("Account policies").click();
-  await expect(tab("Account policies")).toHaveAttribute(
+  await tab(/Account policies/).click();
+  await expect(tab(/Account policies/)).toHaveAttribute(
     "aria-selected",
     "true",
   );
@@ -192,20 +203,25 @@ test("settings redirects, vertical menu and account policy drafts", async ({
     page.getByRole("cell", { name: /^family-test\b/ }),
   ).toBeVisible();
   await page.getByRole("button", { name: "Publish", exact: true }).click();
-  await page.locator(".ant-popconfirm .ant-btn-primary").click();
+  await page
+    .getByRole("dialog")
+    .getByRole("button", { name: /Confirm Publish/ })
+    .click();
   await expect(page.getByText(/v\d+ · Published/)).toBeVisible();
   await page.reload();
-  await tab("Account policies").click();
+  await tab(/Config & Accounts/).click();
+  await tab(/Account policies/).click();
   await expect(
     page.getByRole("cell", { name: /^family-test\b/ }),
   ).toBeVisible();
   await page.emulateMedia({ colorScheme: "dark" });
-  await tab("Rule delivery").click();
+  await tab(/Rule delivery/).click();
   await expect(page.getByText(/Fetches since restart/)).toBeVisible();
-  await tab("History").click();
+  await tab(/Changes & Rollback/).click();
   await page.getByRole("button", { name: "Restore" }).first().click();
   await page.locator(".ant-popconfirm .ant-btn-primary").click();
-  await tab("Shared plans").click();
+  await tab(/Config & Accounts/).click();
+  await tab(/Shared plans/).click();
   await expect(page.getByRole("cell", { name: /^family-test\b/ })).toHaveCount(
     0,
   );
@@ -428,6 +444,7 @@ test("existing startup account keeps read-only controls and re-exports after pub
   try {
     await page.setViewportSize({ width: 1380, height: 880 });
     await page.goto("/_bifrost/policy");
+    await page.getByRole("tab", { name: /Config & Accounts/ }).click();
     const row = page.getByRole("row").filter({ hasText: "iphone" });
     await expect(row.getByText("Startup · read only")).toBeVisible();
     await expect(row.getByRole("button", { name: "Edit" })).toHaveCount(0);
@@ -457,6 +474,7 @@ test("existing startup account keeps read-only controls and re-exports after pub
     expect(restore.ok()).toBeTruthy();
   }
   await page.reload();
+  await page.getByRole("tab", { name: /Config & Accounts/ }).click();
   await expect(
     page
       .getByRole("row")

@@ -17,6 +17,7 @@ import remoteInvoke from "./remoteInvoke";
 import shared from "./shared";
 import asr from "./asr";
 import asrTasks from "./asrTasks";
+import policy from "./policy";
 
 const messages = {
   common,
@@ -38,6 +39,7 @@ const messages = {
   shared,
   asr,
   asrTasks,
+  policy,
 };
 
 export default messages;
