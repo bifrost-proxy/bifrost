@@ -12,7 +12,13 @@ use tracing::{debug, error, info};
 
 use crate::dns::DnsResolver;
 use crate::protocol::QuicPacketDetector;
-use crate::proxy::{encrypted::UdpFlow, http::proxy_transport};
+use crate::proxy::{
+    encrypted::{
+        inspect::{self, h3_in, Inspector},
+        sniff, UdpFlow,
+    },
+    http::proxy_transport,
+};
 use crate::server::{ProxyConfig, RulesResolver};
 
 use super::tcp::SocksAddress;
@@ -191,6 +197,118 @@ fn generate_udp_session_id() -> String {
 // A single SOCKS5 association can alternate between IPv4 and IPv6 destinations.
 type DirectSessions = Arc<RwLock<HashMap<(SocketAddr, bool), UdpSession>>>;
 
+struct SocksClientH3 {
+    names: sniff::QuicHints<Address>,
+    h3: h3_in::Sessions,
+    replies_tx: mpsc::Sender<(Address, Vec<u8>)>,
+    last_active: Instant,
+}
+
+const MAX_H3_CLIENTS: usize = 256;
+
+#[derive(Default)]
+struct SocksH3Router {
+    clients: HashMap<SocketAddr, SocksClientH3>,
+    forwarders: tokio::task::JoinSet<()>,
+}
+
+impl SocksH3Router {
+    fn prune(&mut self) {
+        while self.forwarders.try_join_next().is_some() {}
+        let now = Instant::now();
+        self.clients
+            .retain(|_, state| now.duration_since(state.last_active) < SESSION_TIMEOUT);
+    }
+
+    async fn try_intercept(
+        &mut self,
+        relay_socket: &Arc<UdpSocket>,
+        src_addr: SocketAddr,
+        dest: (&SocksAddress, u16),
+        payload: &[u8],
+        rules: &Option<Arc<dyn RulesResolver>>,
+        inspector: &Option<Arc<Inspector>>,
+    ) -> std::io::Result<bool> {
+        let (dest_addr, dest_port) = dest;
+        let (Some(rules), Some(inspector_ref)) = (rules, inspector) else {
+            return Ok(false);
+        };
+        if rules.network_features().sniff == Some(false) {
+            return Ok(false);
+        }
+        let target = match dest_addr {
+            SocksAddress::IPv4(ip) => {
+                Address::SocketAddress(SocketAddr::new((*ip).into(), dest_port))
+            }
+            SocksAddress::IPv6(ip) => {
+                Address::SocketAddress(SocketAddr::new((*ip).into(), dest_port))
+            }
+            SocksAddress::DomainName(domain) => {
+                Address::DomainNameAddress(domain.clone(), dest_port)
+            }
+        };
+        if let Some(client) = self.clients.get_mut(&src_addr) {
+            client.last_active = Instant::now();
+            if client.h3.forward(&target, payload) {
+                return Ok(true);
+            }
+        }
+        let initial = payload.len() >= 1200 && payload[0] & 0xc0 == 0xc0;
+        if !initial {
+            return Ok(false);
+        }
+        let Some(peer) = inspect::peer(
+            &Some(Arc::clone(inspector_ref)),
+            rules,
+            "socks5",
+            "",
+            src_addr,
+        ) else {
+            return Ok(false);
+        };
+        if !peer.enabled().await {
+            return Ok(false);
+        }
+        self.prune();
+        if !self.clients.contains_key(&src_addr) && self.clients.len() >= MAX_H3_CLIENTS {
+            return Ok(false);
+        }
+        let client = self.clients.entry(src_addr).or_insert_with(|| {
+            let (tx, mut rx) = mpsc::channel::<(Address, Vec<u8>)>(64);
+            let socket = Arc::clone(relay_socket);
+            self.forwarders.spawn(async move {
+                while let Some((from, data)) = rx.recv().await {
+                    let packet = UdpRelay::build_udp_response(&from, &data);
+                    if let Err(err) = socket.send_to(&packet, src_addr).await {
+                        debug!("SOCKS5 UDP H3 reply failed for {}: {}", src_addr, err);
+                        break;
+                    }
+                }
+            });
+            SocksClientH3 {
+                names: sniff::QuicHints::default(),
+                h3: h3_in::Sessions::default(),
+                replies_tx: tx,
+                last_active: Instant::now(),
+            }
+        });
+        let Some((name, held, h3_initial)) = client.names.inspect(target.clone(), payload) else {
+            return Ok(true);
+        };
+        if h3_initial {
+            if let Some(name) = name {
+                if let Some(http) = peer.select(&target, name, true).await? {
+                    client
+                        .h3
+                        .open(target, http, client.replies_tx.clone(), held, payload)?;
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    }
+}
+
 pub struct UdpRelay {
     bind_addr: SocketAddr,
     sessions: DirectSessions,
@@ -200,6 +318,7 @@ pub struct UdpRelay {
     admin_state: Option<Arc<AdminState>>,
     dns_resolver: Option<Arc<DnsResolver>>,
     access_control: Option<Arc<RwLock<ClientAccessControl>>>,
+    inspector: Option<Arc<Inspector>>,
 }
 
 impl UdpRelay {
@@ -213,7 +332,13 @@ impl UdpRelay {
             admin_state: None,
             dns_resolver: None,
             access_control: None,
+            inspector: None,
         }
+    }
+
+    pub(crate) fn with_inspector(mut self, inspector: Option<Arc<Inspector>>) -> Self {
+        self.inspector = inspector;
+        self
     }
 
     pub fn with_access_control(mut self, access_control: Arc<RwLock<ClientAccessControl>>) -> Self {
@@ -269,6 +394,7 @@ impl UdpRelay {
         let dns_resolver = self.dns_resolver.clone();
         let admin_state = self.admin_state.clone();
         let access_control = self.access_control.clone();
+        let inspector = self.inspector.clone();
         let verbose = self
             .proxy_config
             .as_ref()
@@ -277,6 +403,7 @@ impl UdpRelay {
 
         tokio::spawn(async move {
             let mut encrypted = EncryptedFlows::default();
+            let mut h3_router = SocksH3Router::default();
             let mut buf = vec![0u8; UDP_BUFFER_SIZE];
 
             loop {
@@ -284,8 +411,9 @@ impl UdpRelay {
                     result = relay_socket.recv_from(&mut buf) => {
                         match result {
                             Ok((len, src_addr)) => {
-                                if let Err(e) = Self::handle_packet(
+                                if let Err(e) = Self::handle_packet_with_h3(
                                     &mut encrypted,
+                                    &mut h3_router,
                                     &relay_socket,
                                     &relay_sessions,
                                     &buf[..len],
@@ -294,6 +422,7 @@ impl UdpRelay {
                                     &dns_resolver,
                                     &admin_state,
                                     &access_control,
+                                    &inspector,
                                     verbose,
                                     listener_port,
                                 ).await {
@@ -324,6 +453,7 @@ impl UdpRelay {
         Ok(local_addr)
     }
 
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     async fn handle_packet(
         encrypted: &mut EncryptedFlows,
@@ -335,6 +465,41 @@ impl UdpRelay {
         dns_resolver: &Option<Arc<DnsResolver>>,
         admin_state: &Option<Arc<AdminState>>,
         access_control: &Option<Arc<RwLock<ClientAccessControl>>>,
+        verbose: bool,
+        listener_port: u16,
+    ) -> Result<()> {
+        let mut h3_router = SocksH3Router::default();
+        Self::handle_packet_with_h3(
+            encrypted,
+            &mut h3_router,
+            relay_socket,
+            sessions,
+            data,
+            src_addr,
+            rules,
+            dns_resolver,
+            admin_state,
+            access_control,
+            &None,
+            verbose,
+            listener_port,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn handle_packet_with_h3(
+        encrypted: &mut EncryptedFlows,
+        h3_router: &mut SocksH3Router,
+        relay_socket: &Arc<UdpSocket>,
+        sessions: &DirectSessions,
+        data: &[u8],
+        src_addr: SocketAddr,
+        rules: &Option<Arc<dyn RulesResolver>>,
+        dns_resolver: &Option<Arc<DnsResolver>>,
+        admin_state: &Option<Arc<AdminState>>,
+        access_control: &Option<Arc<RwLock<ClientAccessControl>>>,
+        inspector: &Option<Arc<Inspector>>,
         verbose: bool,
         listener_port: u16,
     ) -> Result<()> {
@@ -398,6 +563,21 @@ impl UdpRelay {
             payload.len(),
             is_quic
         );
+
+        if h3_router
+            .try_intercept(
+                relay_socket,
+                src_addr,
+                (&dest_addr, dest_port),
+                payload,
+                rules,
+                inspector,
+            )
+            .await
+            .map_err(|e| BifrostError::Network(e.to_string()))?
+        {
+            return Ok(());
+        }
 
         let (final_host, final_port, dns_servers) =
             match Self::apply_rules(&dest_addr, dest_port, rules, is_quic, verbose) {
@@ -1270,3 +1450,6 @@ mod tests {
         assert_eq!(port, 8443);
     }
 }
+
+#[cfg(test)]
+mod parity_tests;

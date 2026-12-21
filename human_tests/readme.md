@@ -199,6 +199,7 @@
 | [https-upstream-proxy.md](./https-upstream-proxy.md) | HTTPS 上游和管理入口 | 7 | 上游认证、证书指纹、WebUI 根证书下载、CLI 导出及重启验证 |
 | [quic-tuning.md](./quic-tuning.md) | Hysteria 2 and TUIC transport settings | 3 | Live updates, conflicts, port changes and persistence |
 | [vpn-inspection.md](./vpn-inspection.md) | Managed VPN listeners and HTTP inspection | 6 | HTTPS authentication, live ports, HTTP/1.1, HTTP/2, native HTTP/3, rule parity and verified downloads |
+| [protocol-rules-parity.md](./protocol-rules-parity.md) | 全接入协议规则对齐测试 | 6 | 8 种接入协议（HTTP/SOCKS5/HTTPS/SS/Trojan/Hysteria2/TUIC/WireGuard）转发/改写/解码(H1/H2/H3)/伪造(statusCode/resBody/file/tpl/rawfile)/重定向/透传与 Traffic 抓包全矩阵回归 |
 | [udp-endpoints.md](./udp-endpoints.md) | Hysteria 2, TUIC v5 and WireGuard | 6 | Listener opt-in, certificate export, sing-box TCP/UDP routing, source filtering and device bindings |
 | [encrypted-proxy-interop.md](./encrypted-proxy-interop.md) | Shadowsocks and Trojan | 13 | Multi-process TCP and UDP routing, account certificates, Bifrost pairs and sing-box interoperability, absolute HTTPS, UDP recording, multi-user authentication, large transfers and reconnects |
 | [proxy-client-nodelay.md](./proxy-client-nodelay.md) | TCP_NODELAY on accepted sockets | 1 | Check the socket option and compare small replies over HTTP, SSE, CONNECT and both SOCKS5 listeners. |

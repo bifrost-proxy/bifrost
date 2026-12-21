@@ -18,13 +18,13 @@ use tokio::{sync::mpsc, task::JoinSet, time::timeout};
 
 type Reply = mpsc::Sender<(Address, Vec<u8>)>;
 #[derive(Default)]
-pub(in super::super) struct Sessions {
+pub(crate) struct Sessions {
     routes: HashMap<Address, mpsc::Sender<Vec<u8>>>,
     tasks: JoinSet<io::Result<()>>,
 }
 
 impl Sessions {
-    pub(in super::super) fn forward(&mut self, dst: &Address, data: &[u8]) -> bool {
+    pub(crate) fn forward(&mut self, dst: &Address, data: &[u8]) -> bool {
         if self.routes.is_empty() {
             return false;
         }
@@ -42,7 +42,7 @@ impl Sessions {
         true
     }
 
-    pub(in super::super) fn open(
+    pub(crate) fn open(
         &mut self,
         target: Address,
         http: Http,

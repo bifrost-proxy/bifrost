@@ -1150,14 +1150,42 @@ impl SocksHandler {
                         .relay_raw(target_stream, &target_host, target_port)
                         .await;
                 }
-                self.relay_data(target_stream, &target_host, target_port, &url)
+                self.relay_data(Some(target_stream), &target_host, target_port, &url)
                     .await
             }
             Err((reply, e)) => {
+                if upstream_proxy_rule.is_none()
+                    && self.can_intercept_without_upstream(&host_str, port).await
+                {
+                    debug!(
+                        "SOCKS5: Deferring upstream connect for ruled virtual host {}:{} ({})",
+                        host_str, port, e
+                    );
+                    self.send_reply(SocksReply::Succeeded, None).await?;
+                    return self.relay_data(None, &target_host, target_port, &url).await;
+                }
                 self.send_reply(reply, None).await?;
                 Err(e)
             }
         }
+    }
+
+    async fn can_intercept_without_upstream(&self, host: &str, port: u16) -> bool {
+        let Some(ref rules) = self.rules else {
+            return false;
+        };
+        if rules.has_response_rules_for_host(host)
+            || rules.has_tls_auto_intercept_route_rules_for_host(host)
+        {
+            return true;
+        }
+        let scheme = if port == 443 { "https" } else { "http" };
+        let probe_url = format!(
+            "{scheme}://{}/",
+            crate::proxy::http::format_connection_endpoint(host, port)
+        );
+        let resolved = rules.resolve(&probe_url, "GET");
+        resolved.proxy.is_none() && needs_full_http_handler(&resolved)
     }
 
     async fn handle_udp_associate(&mut self, _address: SocksAddress, _port: u16) -> Result<()> {
@@ -1239,7 +1267,7 @@ impl SocksHandler {
 
     async fn relay_data(
         &mut self,
-        target_stream: ProxyStream,
+        target_stream: Option<ProxyStream>,
         target_host: &str,
         target_port: u16,
         original_url: &str,
@@ -1264,12 +1292,14 @@ impl SocksHandler {
                 "SOCKS5: Detected protocol {:?} for {}:{}",
                 protocol, target_host, target_port
             );
+            let original_host_port = original_url
+                .strip_prefix("socks5://")
+                .unwrap_or(original_url);
+            let (original_host, original_port) =
+                parse_original_host_port(original_host_port, target_host, target_port);
 
             match protocol {
                 Some(crate::protocol::TransportProtocol::Tls) => {
-                    let original_host_port = original_url
-                        .strip_prefix("socks5://")
-                        .unwrap_or(original_url);
                     let https_url = format!("https://{}", original_host_port);
 
                     let tls_resolved_rules = if let Some(ref rules) = self.rules {
@@ -1291,12 +1321,6 @@ impl SocksHandler {
                     } else {
                         resolved_rules.clone()
                     };
-
-                    let original_host = original_host_port
-                        .trim_start_matches('[')
-                        .split([']', ':'])
-                        .next()
-                        .unwrap_or(target_host);
 
                     if let Some(ref tls_config) = &self.tls_config {
                         let tls_intercept_config: Option<TlsInterceptConfig> =
@@ -1437,13 +1461,25 @@ impl SocksHandler {
                         target_host, target_port
                     );
                     return self
-                        .relay_with_http_intercept(target_stream, target_host, target_port)
+                        .relay_with_http_intercept_for_host(
+                            target_stream,
+                            target_host,
+                            target_port,
+                            original_host,
+                            original_port,
+                        )
                         .await;
                 }
                 _ => {}
             }
         }
 
+        let Some(target_stream) = target_stream else {
+            return Err(BifrostError::Network(format!(
+                "SOCKS5 upstream connection unavailable for {}:{}",
+                target_host, target_port
+            )));
+        };
         self.relay_raw(target_stream, target_host, target_port)
             .await
     }
@@ -1649,19 +1685,20 @@ impl SocksHandler {
 
     async fn relay_with_tls_intercept(
         &mut self,
-        _target_stream: ProxyStream,
+        target_stream: Option<ProxyStream>,
         target_host: &str,
         target_port: u16,
         cert_host: &str,
     ) -> Result<()> {
+        drop(target_stream);
         ensure_crypto_provider();
 
         let tls_config = match &self.tls_config {
             Some(c) => Arc::clone(c),
             None => return Err(BifrostError::Tls("TLS config not available".to_string())),
         };
-        let no_alpn_protocols: Vec<Vec<u8>> = Vec::new();
-        let server_config = tls_config.resolve_server_config(cert_host, &no_alpn_protocols)?;
+        let alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+        let server_config = tls_config.resolve_server_config(cert_host, &alpn_protocols)?;
 
         let req_id = generate_socks5_request_id();
         let admin_state = self.admin_state.clone();
@@ -1758,14 +1795,18 @@ impl SocksHandler {
             .as_ref()
             .map(|s| s.get_max_body_probe_size())
             .unwrap_or(64 * 1024);
-        let http1_max_header_size = if let Some(ref state) = admin_state {
+        let http2_max_header_list_size = if let Some(ref state) = admin_state {
             if let Some(ref config_manager) = state.config_manager {
-                config_manager.config().await.server.http1_max_header_size
+                config_manager
+                    .config()
+                    .await
+                    .server
+                    .http2_max_header_list_size
             } else {
-                64 * 1024
+                256 * 1024
             }
         } else {
-            64 * 1024
+            256 * 1024
         };
         let local_addr = self.local_addr;
         let client_process_state = Arc::clone(&self.client_process_state);
@@ -1806,13 +1847,9 @@ impl SocksHandler {
 
         let client_io = TokioIo::new(client_tls);
 
-        let mut builder = ServerBuilder::new();
-        builder
-            .preserve_header_case(true)
-            .title_case_headers(true)
-            .max_buf_size(http1_max_header_size);
-
-        let conn = builder.serve_connection(client_io, service).with_upgrades();
+        let builder =
+            crate::proxy::http::build_tls_intercept_server_builder(http2_max_header_list_size);
+        let conn = builder.serve_connection_with_upgrades(client_io, service);
 
         let mut conn = std::pin::pin!(conn);
 
@@ -1865,18 +1902,43 @@ impl SocksHandler {
         result.map(|_| ())
     }
 
+    #[cfg(test)]
     async fn relay_with_http_intercept(
         &mut self,
-        mut target_stream: ProxyStream,
+        target_stream: ProxyStream,
         target_host: &str,
         target_port: u16,
+    ) -> Result<()> {
+        self.relay_with_http_intercept_for_host(
+            Some(target_stream),
+            target_host,
+            target_port,
+            target_host,
+            target_port,
+        )
+        .await
+    }
+
+    async fn relay_with_http_intercept_for_host(
+        &mut self,
+        target_stream: Option<ProxyStream>,
+        target_host: &str,
+        target_port: u16,
+        original_host: &str,
+        original_port: u16,
     ) -> Result<()> {
         let rules = match &self.rules {
             Some(r) => Arc::clone(r),
             None => {
+                let Some(target_stream) = target_stream else {
+                    return Err(BifrostError::Network(format!(
+                        "SOCKS5 upstream connection unavailable for {}:{}",
+                        target_host, target_port
+                    )));
+                };
                 return self
                     .relay_raw(target_stream, target_host, target_port)
-                    .await
+                    .await;
             }
         };
 
@@ -1899,10 +1961,26 @@ impl SocksHandler {
         let method = parts.first().unwrap_or(&"GET");
         let path = parts.get(1).unwrap_or(&"/");
 
-        let url = format!("http://{}:{}{}", target_host, target_port, path);
+        let effective_host =
+            extract_http_host_header(&request_str).unwrap_or_else(|| original_host.to_string());
+        let endpoint =
+            crate::proxy::http::format_connection_endpoint(&effective_host, original_port);
+        let url = format!("http://{}{}", endpoint, path);
         debug!("[{}] SOCKS5 HTTP: {} {}", req_id, method, url);
 
         let resolved_rules = rules.resolve(&url, method);
+        if target_stream.is_none() || needs_full_http_handler(&resolved_rules) {
+            drop(target_stream);
+            return self
+                .serve_socks5_http_with_rules(
+                    request_data.to_vec(),
+                    effective_host,
+                    original_port,
+                    rules,
+                )
+                .await;
+        }
+        let mut target_stream = target_stream.expect("checked above");
         let has_rules = !resolved_rules.rules.is_empty()
             || resolved_rules.host.is_some()
             || resolved_rules.proxy.is_some();
@@ -2113,6 +2191,153 @@ impl SocksHandler {
             .map_err(|e| BifrostError::Network(e.to_string()))
     }
 
+    async fn serve_socks5_http_with_rules(
+        &mut self,
+        initial_bytes: Vec<u8>,
+        original_host: String,
+        original_port: u16,
+        rules: Arc<dyn RulesResolver>,
+    ) -> Result<()> {
+        let client_stream = self
+            .stream
+            .take()
+            .ok_or_else(|| BifrostError::Network("Stream already taken".to_string()))?;
+        let buffered = crate::proxy::http::BufferedIo::new(
+            client_stream,
+            bytes::Bytes::from(initial_bytes).into(),
+        );
+        let admin_state = self.admin_state.clone();
+        let dns_resolver = self.dns_resolver.clone();
+        let verbose_logging = self.verbose_logging;
+        let unsafe_ssl = if let Some(ref state) = admin_state {
+            state.runtime_config.read().await.unsafe_ssl
+        } else {
+            self.unsafe_ssl
+        };
+        let max_body_buffer_size = admin_state
+            .as_ref()
+            .map(|s| s.get_max_body_buffer_size())
+            .unwrap_or(10 * 1024 * 1024);
+        let max_body_probe_size = admin_state
+            .as_ref()
+            .map(|s| s.get_max_body_probe_size())
+            .unwrap_or(64 * 1024);
+        let http1_max_header_size = if let Some(ref state) = admin_state {
+            if let Some(ref config_manager) = state.config_manager {
+                config_manager.config().await.server.http1_max_header_size
+            } else {
+                64 * 1024
+            }
+        } else {
+            64 * 1024
+        };
+        let peer_addr = self.peer_addr;
+        let local_addr = self.local_addr;
+        let client_process_state = Arc::clone(&self.client_process_state);
+        let inject_bifrost_badge_default = self.inject_bifrost_badge;
+        let account_name = self.authenticated_account_name.clone();
+        let capture = Capture::current();
+
+        let service = service_fn(move |mut req: Request<Incoming>| {
+            let original_host = original_host.clone();
+            let rules = Arc::clone(&rules);
+            let admin_state = admin_state.clone();
+            let dns_resolver = dns_resolver.clone();
+            let account_name = account_name.clone();
+            let client_process_state = Arc::clone(&client_process_state);
+            Capture::scoped(capture.clone(), async move {
+                let req_host = req
+                    .headers()
+                    .get(hyper::header::HOST)
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::trim)
+                    .filter(|v| !v.is_empty())
+                    .map(str::to_string)
+                    .unwrap_or_else(|| {
+                        crate::proxy::http::format_connection_endpoint(
+                            &original_host,
+                            original_port,
+                        )
+                    });
+                let path = req
+                    .uri()
+                    .path_and_query()
+                    .map(|pq| pq.as_str().to_string())
+                    .unwrap_or_else(|| "/".to_string());
+                let full_url = format!("http://{}{}", req_host, path);
+                if let Ok(parsed) = full_url.parse::<Uri>() {
+                    *req.uri_mut() = parsed;
+                }
+                let client_process = if rules.network_features().policy_only() {
+                    None
+                } else {
+                    client_process_state.cached()
+                };
+                let (client_app, client_pid, client_path) = client_process
+                    .as_ref()
+                    .map(|p| (Some(p.name.clone()), Some(p.pid), p.path.clone()))
+                    .unwrap_or((None, None, None));
+                let method = req.method().to_string();
+                let ctx = RequestContext::new()
+                    .with_client_ip(peer_addr.ip().to_string())
+                    .with_client_process(client_app, client_pid, client_path)
+                    .with_account_name(account_name)
+                    .with_port(local_addr.port())
+                    .with_request_info(
+                        full_url,
+                        method,
+                        original_host,
+                        path,
+                        String::new(),
+                        peer_addr.ip().to_string(),
+                    );
+                let inject_bifrost_badge = admin_state
+                    .as_ref()
+                    .and_then(|state| state.config_manager.as_ref().and_then(|cm| cm.try_config()))
+                    .map(|config| config.traffic.inject_bifrost_badge)
+                    .unwrap_or(inject_bifrost_badge_default);
+                match handle_http_request(
+                    req,
+                    rules,
+                    verbose_logging,
+                    unsafe_ssl,
+                    max_body_buffer_size,
+                    max_body_probe_size,
+                    inject_bifrost_badge,
+                    &ctx,
+                    admin_state,
+                    None,
+                    dns_resolver,
+                )
+                .await
+                {
+                    Ok(response) => Ok::<_, hyper::Error>(response),
+                    Err(e) => {
+                        error!("SOCKS5 HTTP rule handler failed: {}", e);
+                        Ok(Response::builder()
+                            .status(502)
+                            .body(full_body(format!("Bad Gateway: {}", e)))
+                            .unwrap())
+                    }
+                }
+            })
+        });
+
+        let mut builder = ServerBuilder::new();
+        builder
+            .preserve_header_case(true)
+            .title_case_headers(true)
+            .max_buf_size(http1_max_header_size);
+        if let Err(e) = builder
+            .serve_connection(TokioIo::new(buffered), service)
+            .with_upgrades()
+            .await
+        {
+            debug!("SOCKS5 HTTP rule connection ended: {}", e);
+        }
+        Ok(())
+    }
+
     fn rewrite_http_host(&self, request: &[u8], old_host: &str, new_host: &str) -> Result<Vec<u8>> {
         let request_str = String::from_utf8_lossy(request);
         let modified = request_str.replace(
@@ -2223,6 +2448,19 @@ async fn handle_socks5_intercepted_request(
     let (parts, body) = req.into_parts();
     let mut new_req = Request::from_parts(parts, body);
     *new_req.uri_mut() = new_uri;
+    *new_req.version_mut() = hyper::Version::HTTP_11;
+    if !new_req.headers().contains_key(hyper::header::HOST) {
+        let host_value = if target_port == 443 {
+            original_host.to_string()
+        } else {
+            format!("{}:{}", original_host, target_port)
+        };
+        if let Ok(header_val) = hyper::header::HeaderValue::from_str(&host_value) {
+            new_req
+                .headers_mut()
+                .insert(hyper::header::HOST, header_val);
+        }
+    }
 
     let client_process = if rules_resolver.network_features().policy_only() {
         None
@@ -2320,6 +2558,126 @@ pub fn build_reply(reply: SocksReply, addr: Option<&SocksAddress>, port: u16) ->
 
     response.extend_from_slice(&port.to_be_bytes());
     response
+}
+
+fn parse_original_host_port<'a>(
+    original_host_port: &'a str,
+    fallback_host: &'a str,
+    fallback_port: u16,
+) -> (&'a str, u16) {
+    if let Some(rest) = original_host_port.strip_prefix('[') {
+        if let Some((host, tail)) = rest.split_once(']') {
+            let port = tail
+                .strip_prefix(':')
+                .and_then(|p| p.parse::<u16>().ok())
+                .unwrap_or(fallback_port);
+            return (host, port);
+        }
+    }
+    if let Some((host, port_str)) = original_host_port.rsplit_once(':') {
+        if let Ok(port) = port_str.parse::<u16>() {
+            return (host, port);
+        }
+    }
+    let host = if original_host_port.is_empty() {
+        fallback_host
+    } else {
+        original_host_port
+    };
+    (host, fallback_port)
+}
+
+fn extract_http_host_header(request_str: &str) -> Option<String> {
+    for line in request_str.lines().skip(1) {
+        if line.is_empty() {
+            break;
+        }
+        if let Some((name, value)) = line.split_once(':') {
+            if name.trim().eq_ignore_ascii_case("host") {
+                let raw = value.trim();
+                if raw.is_empty() {
+                    return None;
+                }
+                if let Some(rest) = raw.strip_prefix('[') {
+                    if let Some((host, _)) = rest.split_once(']') {
+                        return Some(host.to_string());
+                    }
+                }
+                let host = raw.split(':').next().unwrap_or(raw).trim();
+                if !host.is_empty() {
+                    return Some(host.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+fn needs_full_http_handler(resolved_rules: &crate::server::ResolvedRules) -> bool {
+    resolved_rules.redirect.is_some()
+        || resolved_rules.location_href.is_some()
+        || resolved_rules.mock_file.is_some()
+        || resolved_rules.mock_rawfile.is_some()
+        || resolved_rules.mock_template.is_some()
+        || resolved_rules.status_code.is_some()
+        || resolved_rules.replace_status.is_some()
+        || resolved_rules.res_body.is_some()
+        || resolved_rules.req_body.is_some()
+        || !resolved_rules.req_headers.is_empty()
+        || !resolved_rules.res_headers.is_empty()
+        || !resolved_rules.delete_req_headers.is_empty()
+        || !resolved_rules.delete_res_headers.is_empty()
+        || !resolved_rules.req_replace.is_empty()
+        || !resolved_rules.res_replace.is_empty()
+        || !resolved_rules.req_replace_regex.is_empty()
+        || !resolved_rules.res_replace_regex.is_empty()
+        || resolved_rules.req_prepend.is_some()
+        || resolved_rules.req_append.is_some()
+        || resolved_rules.res_prepend.is_some()
+        || resolved_rules.res_append.is_some()
+        || !resolved_rules.req_cookies.is_empty()
+        || !resolved_rules.res_cookies.is_empty()
+        || !resolved_rules.header_replace.is_empty()
+        || !resolved_rules.req_scripts.is_empty()
+        || !resolved_rules.res_scripts.is_empty()
+        || !resolved_rules.res_stream_scripts.is_empty()
+        || !resolved_rules.decode_scripts.is_empty()
+        || resolved_rules.html_append.is_some()
+        || resolved_rules.html_prepend.is_some()
+        || resolved_rules.html_body.is_some()
+        || resolved_rules.js_append.is_some()
+        || resolved_rules.js_prepend.is_some()
+        || resolved_rules.js_body.is_some()
+        || resolved_rules.css_append.is_some()
+        || resolved_rules.css_prepend.is_some()
+        || resolved_rules.css_body.is_some()
+        || resolved_rules.req_type.is_some()
+        || resolved_rules.req_charset.is_some()
+        || resolved_rules.res_type.is_some()
+        || resolved_rules.res_charset.is_some()
+        || !resolved_rules.url_params.is_empty()
+        || !resolved_rules.delete_url_params.is_empty()
+        || !resolved_rules.url_replace.is_empty()
+        || !resolved_rules.url_replace_regex.is_empty()
+        || resolved_rules.forwarded_for.is_some()
+        || resolved_rules.response_for.is_some()
+        || resolved_rules.method.is_some()
+        || resolved_rules.auth.is_some()
+        || resolved_rules.referer.is_some()
+        || resolved_rules.ua.is_some()
+        || resolved_rules.cache.is_some()
+        || resolved_rules.attachment.is_some()
+        || resolved_rules.req_merge.is_some()
+        || resolved_rules.res_merge.is_some()
+        || resolved_rules.req_delay.is_some()
+        || resolved_rules.res_delay.is_some()
+        || resolved_rules.res_cors.enabled
+        || resolved_rules.req_cors.enabled
+        || resolved_rules.proxy.is_some()
+        || matches!(
+            resolved_rules.host_protocol,
+            Some(bifrost_core::Protocol::Http | bifrost_core::Protocol::Https)
+        )
 }
 
 #[cfg(test)]
@@ -4362,3 +4720,6 @@ mod coverage_boost_v2 {
         tokio::join!(client_task, server_task);
     }
 }
+
+#[cfg(test)]
+mod parity_tests;

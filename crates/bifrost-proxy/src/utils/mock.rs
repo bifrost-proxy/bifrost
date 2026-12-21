@@ -75,7 +75,9 @@ pub async fn generate_mock_response(
             if verbose_logging {
                 debug!("[{}] [REDIRECT] {} -> {}", ctx.id_str(), status, location);
             }
-            return Some(build_redirect_response(status, &location));
+            let mut resp = build_redirect_response(status, &location);
+            append_res_headers(&mut resp, &rules.res_headers);
+            return Some(resp);
         }
     }
 
@@ -87,13 +89,13 @@ pub async fn generate_mock_response(
             r#"<!doctype html><html><head><meta charset="utf-8"></head><body><script>location.href = "{}";</script></body></html>"#,
             location
         );
-        return Some(
-            Response::builder()
-                .status(StatusCode::OK)
-                .header(header::CONTENT_TYPE, "text/html; charset=utf-8")
-                .body(full_body(body))
-                .unwrap(),
-        );
+        let mut resp = Response::builder()
+            .status(StatusCode::OK)
+            .header(header::CONTENT_TYPE, "text/html; charset=utf-8")
+            .body(full_body(body))
+            .unwrap();
+        append_res_headers(&mut resp, &rules.res_headers);
+        return Some(resp);
     }
 
     if let Some(file_path) = &rules.mock_file {
@@ -128,13 +130,17 @@ pub async fn generate_mock_response(
 
     if let Some(file_path) = &rules.mock_rawfile {
         if file_path.starts_with('(') && file_path.ends_with(')') {
-            return Some(build_inline_rawfile_response(
+            let mut resp = build_inline_rawfile_response(
                 &file_path[1..file_path.len() - 1],
                 verbose_logging,
                 ctx,
-            ));
+            );
+            append_res_headers(&mut resp, &rules.res_headers);
+            return Some(resp);
         }
-        return load_rawfile_response(file_path, verbose_logging, ctx).await;
+        let mut resp = load_rawfile_response(file_path, verbose_logging, ctx).await?;
+        append_res_headers(&mut resp, &rules.res_headers);
+        return Some(resp);
     }
 
     if let Some(template) = &rules.mock_template {
@@ -199,6 +205,17 @@ fn build_redirect_response(status: u16, location: &str) -> Response<BoxBody> {
         .unwrap()
 }
 
+fn append_res_headers(response: &mut Response<BoxBody>, res_headers: &[(String, String)]) {
+    for (key, value) in res_headers {
+        if let (Ok(name), Ok(val)) = (
+            header::HeaderName::from_bytes(key.as_bytes()),
+            header::HeaderValue::from_str(value),
+        ) {
+            response.headers_mut().append(name, val);
+        }
+    }
+}
+
 async fn load_file_response(
     file_path: &str,
     rules: &ResolvedRules,
@@ -245,7 +262,7 @@ async fn load_file_response(
     }
 }
 
-async fn load_remote_response(
+pub(crate) async fn load_remote_response(
     url: &str,
     rules: &ResolvedRules,
     verbose_logging: bool,
@@ -519,7 +536,7 @@ async fn build_template_response(
     builder.body(full_body(rendered)).unwrap()
 }
 
-fn build_inline_rawfile_response(
+pub(crate) fn build_inline_rawfile_response(
     raw: &str,
     verbose_logging: bool,
     ctx: &RequestContext,
@@ -1111,5 +1128,65 @@ mod tests {
             mock_template: Some("(tpl)".to_string()),
             ..ResolvedRules::default()
         }));
+    }
+
+    #[tokio::test]
+    async fn test_mock_redirect_location_and_rawfile_append_res_headers() {
+        let uri: hyper::Uri = "http://example.test/start".parse().unwrap();
+        let ctx = RequestContext::new();
+
+        let redirect_rules = ResolvedRules {
+            redirect: Some("https://example.test/next".to_string()),
+            redirect_status: Some(301),
+            res_headers: vec![("X-Custom".to_string(), "redir".to_string())],
+            ..Default::default()
+        };
+        let redirect_resp = generate_mock_response(&redirect_rules, &uri, false, &ctx)
+            .await
+            .unwrap();
+        assert_eq!(redirect_resp.status(), StatusCode::MOVED_PERMANENTLY);
+        assert_eq!(redirect_resp.headers()["x-custom"], "redir");
+
+        let location_rules = ResolvedRules {
+            location_href: Some("https://example.test/jump".to_string()),
+            res_headers: vec![("X-Custom".to_string(), "loc".to_string())],
+            ..Default::default()
+        };
+        let location_resp = generate_mock_response(&location_rules, &uri, false, &ctx)
+            .await
+            .unwrap();
+        assert_eq!(location_resp.status(), StatusCode::OK);
+        assert_eq!(location_resp.headers()["x-custom"], "loc");
+        assert!(body_text(location_resp).await.contains("example.test/jump"));
+
+        let inline_raw_rules = ResolvedRules {
+            mock_rawfile: Some(
+                "(HTTP/1.1 201 Created\\r\\nX-Raw: yes\\r\\n\\r\\ninline-raw)".to_string(),
+            ),
+            res_headers: vec![("X-Custom".to_string(), "raw-inline".to_string())],
+            ..Default::default()
+        };
+        let inline_raw_resp = generate_mock_response(&inline_raw_rules, &uri, false, &ctx)
+            .await
+            .unwrap();
+        assert_eq!(inline_raw_resp.status(), StatusCode::CREATED);
+        assert_eq!(inline_raw_resp.headers()["x-raw"], "yes");
+        assert_eq!(inline_raw_resp.headers()["x-custom"], "raw-inline");
+        assert_eq!(body_text(inline_raw_resp).await, "inline-raw");
+
+        let raw_file = temp_path("raw");
+        tokio::fs::write(&raw_file, b"disk-raw").await.unwrap();
+        let disk_raw_rules = ResolvedRules {
+            mock_rawfile: Some(raw_file.to_string_lossy().into_owned()),
+            res_headers: vec![("X-Custom".to_string(), "raw-disk".to_string())],
+            ..Default::default()
+        };
+        let disk_raw_resp = generate_mock_response(&disk_raw_rules, &uri, false, &ctx)
+            .await
+            .unwrap();
+        assert_eq!(disk_raw_resp.status(), StatusCode::OK);
+        assert_eq!(disk_raw_resp.headers()["x-custom"], "raw-disk");
+        assert_eq!(body_text(disk_raw_resp).await, "disk-raw");
+        let _ = tokio::fs::remove_file(&raw_file).await;
     }
 }

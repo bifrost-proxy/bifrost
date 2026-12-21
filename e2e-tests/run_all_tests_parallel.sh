@@ -262,6 +262,7 @@ FIXTURE_ONLY_RULES=(
     # Each driver substitutes its loopback origin and starts real tunnel clients.
     "udp_tunnels/inspection.txt" # tests/test_vpn_inspection.py
     "udp_tunnels/benchmark.txt" # tests/benchmark_vpn_inspection.py
+    "udp_tunnels/protocol_rules_parity.txt" # tests/test_protocol_rules_parity.py
     # The official Hysteria client needs private loopback endpoints and live ports.
     "udp_tunnels/hysteria_status.txt"
     "values/status_code_value.txt"

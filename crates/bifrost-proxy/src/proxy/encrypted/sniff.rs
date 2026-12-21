@@ -220,7 +220,7 @@ impl Fragments {
 
 type QuicRoute<'a> = (Option<&'a str>, Vec<Vec<u8>>, bool);
 
-pub(super) struct QuicHints<K = std::net::SocketAddr> {
+pub(crate) struct QuicHints<K = std::net::SocketAddr> {
     names: std::collections::HashMap<K, String>,
     pending: std::collections::HashMap<K, Fragments>,
 }
@@ -234,7 +234,7 @@ impl<K> Default for QuicHints<K> {
 }
 
 impl<K: Clone + Eq + std::hash::Hash> QuicHints<K> {
-    pub(super) fn inspect(&mut self, peer: K, packet: &[u8]) -> Option<QuicRoute<'_>> {
+    pub(crate) fn inspect(&mut self, peer: K, packet: &[u8]) -> Option<QuicRoute<'_>> {
         let mut h3_initial = false;
         let mut release = Vec::new();
         if !self.pending.is_empty() {
