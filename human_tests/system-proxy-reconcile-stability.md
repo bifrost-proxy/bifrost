@@ -131,6 +131,26 @@ lsof -nP -iTCP:18889 -sTCP:LISTEN || true
 
 **#574 初始执行记录**：Linux 状态机和采集器合成用例不代表以上原生验收；未获得隔离 Mac、真实 GUI 或性能分片时，05–10 均不可记为已通过。保留原有历史记录，不将其用作本次结果。
 
+### TC-SPRS-11：非 root macOS `IncompleteRestore` 停服、显式关闭与桌面端升级退出取消回归
+
+**操作**：
+1. 在 macOS 非 root 场景下（空/零原始休眠代理基线），触发 `bifrost stop` 前置清理（`recover_from_crash` 与 `disable_if_matches`）、CLI 离线 `bifrost system-proxy disable`（`direct_disable`）以及 Admin API `PUT /_bifrost/api/proxy/system {"enabled": false}` 与并发抢占补偿关闭。
+2. 分别覆盖 `IncompleteRestore` 伴随活跃 ownership 已退休（`read_managed_ownership() == Ok(None)` 且实测不再指向 Bifrost）、活跃 ownership 仍残留（`Ok(Some(_))`）、以及普通权限/I/O 错误（如 `RequiresAdmin`）。
+3. 模拟桌面端自动更新交接期间 `cancel_desktop_shutdown` 取消退出，以及 `relaunch helper` 轮询期间 marker 被清除或旧 App/core/端口超时未释放。
+
+**断言**：
+1. `bifrost-core` 仍保持既有契约：先持久化 `system_proxy_incomplete_restores.json`，再移除活动 `proxy_state.json` 并返回 `IncompleteRestore`。
+2. `bifrost stop`、`direct_disable`、Admin `PUT /_bifrost/api/proxy/system`（仅 `enabled=false`）与补偿关闭在确认 `IncompleteRestore` 且活跃 ownership 已退休（`stop` 额外复核实测代理不再为活跃 Bifrost 代理）后记警告并放行，不再阻断桌面端退出或误返 HTTP 500；若活跃 ownership 未退休、实测代理仍活跃、或为 `enabled=true` 回滚/其他错误，仍 fail-closed 报错。
+3. 桌面端取消升级关机时立即终止并回收本进程 `upgrade_relaunch_helper`、只清理本进程拥有的 `desktop-upgrade-relaunch.json`（不触碰其他 PID/新尝试 marker），并立即将 `upgrade-progress.json` 置为 `Failed`；`relaunch helper` 在 marker 清除时立即退出，超时未释放时不盲目 `open -n` 启动冲突实例。
+
+**2026-12-21 执行记录**：
+- 自动化回归全部通过（macOS arm64，未修改个人设备真实系统代理）：
+  - `bifrost-core`：`error::tests`（6/6）、`system_proxy::macos_restoration::tests`（21/21）、`--lib` 全量（1311/1311）
+  - `bifrost-cli`：`commands::stop::tests`（12/12）、`commands::system_proxy::explicit_command`（12/12）、`system_proxy_reconcile::driver::tests`（29/29）、`tests/daemon_shutdown.rs`（4/4）、`--lib` 全量（1660/1660）
+  - `bifrost-admin`：`handlers::proxy`（30/30）
+  - `bifrost-desktop`：`cargo test --manifest-path desktop/src-tauri/Cargo.toml`（127/127，含 `upgrade_shutdown` 4 项新增用例 5× 重复验证通过）
+- 真实隔离 macOS 宿主机 `networksetup` 写入仍按本文件约定仅在一次性 CI runner 上验收，不在个人设备执行。
+
 ## 空 dormant endpoint 恢复范围与验收限制
 
 - 已具备 root 权限、持有当前 ownership 文件锁的 Direct 路径，现通过受支持的 SystemConfiguration preferences API 尝试恢复 disabled HTTP/HTTPS 的空 host 或 0 port。只修改所选协议的 endpoint 键，持有 SCPreferences 锁完成比较、提交、请求 apply 和读回；不保证文件字节布局相同，也不承诺外网一定可用。`TC-SPRS-04` 与 E2E 的精确字段快照断言保持不变。

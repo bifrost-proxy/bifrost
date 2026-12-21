@@ -297,6 +297,80 @@ pub(super) fn clear_upgrade_relaunch_marker(data_dir: &Path) {
     }
 }
 
+pub(super) fn upgrade_relaunch_marker_matches_owner(
+    marker_path: &Path,
+    expected_old_app_pid: u32,
+    expected_created_at_ms: Option<u64>,
+) -> Option<bool> {
+    let content = match fs::read_to_string(marker_path) {
+        Ok(content) => content,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Some(false),
+        Err(_) => return None,
+    };
+    let Ok(marker) = serde_json::from_str::<DesktopUpgradeRelaunchMarker>(&content) else {
+        return None;
+    };
+    let pid_matches = marker.old_app_pid == expected_old_app_pid;
+    let timestamp_matches =
+        expected_created_at_ms.is_none_or(|created_at_ms| marker.created_at_ms == created_at_ms);
+    Some(pid_matches && timestamp_matches)
+}
+
+pub(super) fn clear_upgrade_relaunch_marker_if_owned(
+    data_dir: &Path,
+    expected_old_app_pid: u32,
+    expected_created_at_ms: Option<u64>,
+) -> bool {
+    let marker_path = desktop_upgrade_relaunch_marker_path(data_dir);
+    if upgrade_relaunch_marker_matches_owner(
+        &marker_path,
+        expected_old_app_pid,
+        expected_created_at_ms,
+    ) != Some(true)
+    {
+        return false;
+    }
+    clear_upgrade_relaunch_marker(data_dir);
+    true
+}
+
+pub(super) fn abort_cancelled_upgrade_relaunch(state: &BackendState, shutdown_error: &str) -> bool {
+    let helper = state
+        .upgrade_relaunch_helper
+        .lock()
+        .ok()
+        .and_then(|mut guard| guard.take());
+    let marker_cleared =
+        clear_upgrade_relaunch_marker_if_owned(&state.data_dir, std::process::id(), None);
+    if helper.is_none() && !marker_cleared {
+        return false;
+    }
+
+    if let Some(child) = helper {
+        let helper_pid = child.id();
+        match terminate_child(child) {
+            Ok(()) => append_desktop_bootstrap_log(
+                &state.data_dir,
+                format!(
+                    "terminated cancelled desktop upgrade relaunch helper pid={helper_pid}"
+                ),
+            ),
+            Err(error) => append_desktop_bootstrap_log(
+                &state.data_dir,
+                format!(
+                    "failed to terminate cancelled desktop upgrade relaunch helper pid={helper_pid}: {error}"
+                ),
+            ),
+        }
+    }
+
+    let _ = persist_desktop_upgrade_handoff_failure(
+        &state.data_dir,
+        format!("Desktop shutdown cancelled before restart handoff: {shutdown_error}"),
+    );
+    true
+}
+
 pub(super) fn write_desktop_upgrade_terminal_progress(
     data_dir: &Path,
     phase: UpgradePhase,
@@ -333,10 +407,71 @@ pub(super) fn upgrade_handoff_requires_backend_release(
     marker.old_core_pid.is_some()
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct UpgradeHandoffReleaseState {
+    pub(super) marker_cancelled: bool,
+    pub(super) app_exited: bool,
+    pub(super) core_exited: Option<bool>,
+    pub(super) port_released: Option<bool>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum UpgradeRelaunchHelperDecision {
+    LaunchTarget,
+    Cancelled,
+    Fail(String),
+}
+
+pub(super) fn decide_upgrade_relaunch_helper_action(
+    marker: &DesktopUpgradeRelaunchMarker,
+    state: UpgradeHandoffReleaseState,
+) -> UpgradeRelaunchHelperDecision {
+    if state.marker_cancelled {
+        return UpgradeRelaunchHelperDecision::Cancelled;
+    }
+    if !state.app_exited {
+        return UpgradeRelaunchHelperDecision::Fail(format!(
+            "Old Desktop process (PID {}) did not exit before restart handoff.",
+            marker.old_app_pid
+        ));
+    }
+    if upgrade_handoff_requires_backend_release(marker) {
+        if state.core_exited == Some(false) {
+            return UpgradeRelaunchHelperDecision::Fail(format!(
+                "Old Bifrost core process (PID {}) did not exit before restart handoff.",
+                marker.old_core_pid.unwrap_or_default()
+            ));
+        }
+        if state.port_released == Some(false) {
+            return UpgradeRelaunchHelperDecision::Fail(format!(
+                "Proxy port {} was still occupied before restart handoff.",
+                marker.proxy_port
+            ));
+        }
+    }
+    UpgradeRelaunchHelperDecision::LaunchTarget
+}
+
 pub(super) fn wait_for_upgrade_handoff_release(
     data_dir: &Path,
     marker: &DesktopUpgradeRelaunchMarker,
 ) {
+    let _ = wait_for_upgrade_handoff_release_with(data_dir, marker, None);
+}
+
+pub(super) fn wait_for_upgrade_handoff_release_for_helper(
+    data_dir: &Path,
+    marker_path: &Path,
+    marker: &DesktopUpgradeRelaunchMarker,
+) -> UpgradeHandoffReleaseState {
+    wait_for_upgrade_handoff_release_with(data_dir, marker, Some(marker_path))
+}
+
+fn wait_for_upgrade_handoff_release_with(
+    data_dir: &Path,
+    marker: &DesktopUpgradeRelaunchMarker,
+    cancel_marker_path: Option<&Path>,
+) -> UpgradeHandoffReleaseState {
     append_desktop_bootstrap_log(
         data_dir,
         format!(
@@ -344,18 +479,70 @@ pub(super) fn wait_for_upgrade_handoff_release(
             marker.old_app_pid, marker.old_core_pid, marker.proxy_port
         ),
     );
-    let app_exited =
-        wait_for_process_exit(marker.old_app_pid, DESKTOP_UPGRADE_RELAUNCH_PROCESS_WAIT);
-    if let Some(old_core_pid) = marker.old_core_pid {
-        let core_exited =
-            wait_for_process_exit(old_core_pid, DESKTOP_UPGRADE_RELAUNCH_PROCESS_WAIT);
+    let is_cancelled = || {
+        cancel_marker_path.is_some_and(|path| {
+            upgrade_relaunch_marker_matches_owner(
+                path,
+                marker.old_app_pid,
+                Some(marker.created_at_ms),
+            ) == Some(false)
+        })
+    };
+    let (app_exited, app_cancelled) = wait_for_process_exit_until(
+        marker.old_app_pid,
+        DESKTOP_UPGRADE_RELAUNCH_PROCESS_WAIT,
+        is_cancelled,
+    );
+    if app_cancelled {
+        return UpgradeHandoffReleaseState {
+            marker_cancelled: true,
+            app_exited: false,
+            core_exited: None,
+            port_released: None,
+        };
+    }
+    if cancel_marker_path.is_some() && !app_exited {
+        append_desktop_bootstrap_log(
+            data_dir,
+            format!(
+                "desktop upgrade process wait complete; app_exited=false core_exited={}",
+                if marker.old_core_pid.is_some() {
+                    "skipped"
+                } else {
+                    "unknown"
+                }
+            ),
+        );
+        return UpgradeHandoffReleaseState {
+            marker_cancelled: false,
+            app_exited: false,
+            core_exited: marker.old_core_pid.map(|_| false),
+            port_released: upgrade_handoff_requires_backend_release(marker).then_some(false),
+        };
+    }
+
+    let core_exited = if let Some(old_core_pid) = marker.old_core_pid {
+        let (exited, core_cancelled) = wait_for_process_exit_until(
+            old_core_pid,
+            DESKTOP_UPGRADE_RELAUNCH_PROCESS_WAIT,
+            is_cancelled,
+        );
+        if core_cancelled {
+            return UpgradeHandoffReleaseState {
+                marker_cancelled: true,
+                app_exited,
+                core_exited: Some(false),
+                port_released: None,
+            };
+        }
         append_desktop_bootstrap_log(
             data_dir,
             format!(
                 "desktop upgrade process wait complete; app_exited={} core_exited={}",
-                app_exited, core_exited
+                app_exited, exited
             ),
         );
+        Some(exited)
     } else {
         append_desktop_bootstrap_log(
             data_dir,
@@ -364,17 +551,35 @@ pub(super) fn wait_for_upgrade_handoff_release(
                 app_exited
             ),
         );
-    }
-    if upgrade_handoff_requires_backend_release(marker) {
-        let port_released =
-            wait_for_backend_shutdown(marker.proxy_port, DESKTOP_UPGRADE_RELAUNCH_PORT_WAIT);
-        append_desktop_bootstrap_log(
-            data_dir,
-            format!(
-                "desktop upgrade port wait complete; proxy_port={} released={}",
-                marker.proxy_port, port_released
-            ),
-        );
+        None
+    };
+
+    let port_released = if upgrade_handoff_requires_backend_release(marker) {
+        if cancel_marker_path.is_some() && core_exited == Some(false) {
+            Some(false)
+        } else {
+            let (released, port_cancelled) = wait_for_backend_shutdown_until(
+                marker.proxy_port,
+                DESKTOP_UPGRADE_RELAUNCH_PORT_WAIT,
+                is_cancelled,
+            );
+            if port_cancelled {
+                return UpgradeHandoffReleaseState {
+                    marker_cancelled: true,
+                    app_exited,
+                    core_exited,
+                    port_released: Some(false),
+                };
+            }
+            append_desktop_bootstrap_log(
+                data_dir,
+                format!(
+                    "desktop upgrade port wait complete; proxy_port={} released={}",
+                    marker.proxy_port, released
+                ),
+            );
+            Some(released)
+        }
     } else {
         append_desktop_bootstrap_log(
             data_dir,
@@ -383,6 +588,14 @@ pub(super) fn wait_for_upgrade_handoff_release(
                 marker.proxy_port
             ),
         );
+        None
+    };
+
+    UpgradeHandoffReleaseState {
+        marker_cancelled: false,
+        app_exited,
+        core_exited,
+        port_released,
     }
 }
 
@@ -422,7 +635,27 @@ pub(super) fn run_desktop_upgrade_relaunch_helper_from_env() -> bool {
             target.display()
         ),
     );
-    wait_for_upgrade_handoff_release(&data_dir, &marker);
+    let release_state =
+        wait_for_upgrade_handoff_release_for_helper(&data_dir, &marker_path, &marker);
+    match decide_upgrade_relaunch_helper_action(&marker, release_state) {
+        UpgradeRelaunchHelperDecision::Cancelled => {
+            append_desktop_bootstrap_log(
+                &data_dir,
+                "desktop upgrade relaunch helper cancelled because handoff marker was cleared",
+            );
+            return true;
+        }
+        UpgradeRelaunchHelperDecision::Fail(reason) => {
+            clear_upgrade_relaunch_marker_if_owned(
+                &data_dir,
+                marker.old_app_pid,
+                Some(marker.created_at_ms),
+            );
+            let _ = persist_desktop_upgrade_handoff_failure(&data_dir, reason);
+            return true;
+        }
+        UpgradeRelaunchHelperDecision::LaunchTarget => {}
+    }
 
     let mut command = relaunch_command_for_target(&target);
     sanitize_desktop_upgrade_relaunch_command(&mut command);
@@ -475,21 +708,56 @@ pub(super) fn sanitize_desktop_upgrade_relaunch_command(command: &mut Command) {
         .env_remove(DESKTOP_UPGRADE_RELAUNCH_TARGET_ENV);
 }
 
-pub(super) fn wait_for_process_exit(pid: u32, timeout: Duration) -> bool {
+pub(super) fn wait_for_process_exit_until(
+    pid: u32,
+    timeout: Duration,
+    mut cancelled: impl FnMut() -> bool,
+) -> (bool, bool) {
     if pid == 0 {
-        return true;
+        return (true, false);
     }
 
     let deadline = Instant::now() + timeout;
     while Instant::now() < deadline {
+        if cancelled() {
+            return (false, true);
+        }
         if !process_is_running(pid) {
-            return true;
+            return (true, false);
         }
 
         std::thread::sleep(Duration::from_millis(150));
     }
 
-    !process_is_running(pid)
+    if cancelled() {
+        (false, true)
+    } else {
+        (!process_is_running(pid), false)
+    }
+}
+
+pub(super) fn wait_for_backend_shutdown_until(
+    port: u16,
+    timeout: Duration,
+    mut cancelled: impl FnMut() -> bool,
+) -> (bool, bool) {
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        if cancelled() {
+            return (false, true);
+        }
+        if !probe_backend_health(port) {
+            return (true, false);
+        }
+
+        std::thread::sleep(Duration::from_millis(150));
+    }
+
+    if cancelled() {
+        (false, true)
+    } else {
+        (!probe_backend_health(port), false)
+    }
 }
 
 pub(super) fn process_is_running(pid: u32) -> bool {
@@ -535,6 +803,9 @@ pub(super) fn restart_desktop_after_update(app: AppHandle) -> Result<(), String>
     let state = app
         .try_state::<BackendState>()
         .ok_or_else(|| "desktop backend state is not available".to_string())?;
+    if state.shutdown_started.load(Ordering::SeqCst) {
+        return Err("desktop shutdown is already in progress".to_string());
+    }
     let exe = std::env::current_exe().map_err(|error| {
         persist_desktop_upgrade_handoff_failure(
             &state.data_dir,
@@ -607,11 +878,14 @@ pub(super) fn restart_desktop_after_update(app: AppHandle) -> Result<(), String>
                 format!("failed to spawn desktop upgrade relaunch helper: {error}"),
             )
         })?;
+    let helper_pid = helper.id();
+    if let Ok(mut guard) = state.upgrade_relaunch_helper.lock() {
+        *guard = Some(helper);
+    }
     append_desktop_bootstrap_log(
         &state.data_dir,
         format!(
-            "desktop upgrade relaunch helper spawned; pid={} target={}",
-            helper.id(),
+            "desktop upgrade relaunch helper spawned; pid={helper_pid} target={}",
             marker.app_target
         ),
     );

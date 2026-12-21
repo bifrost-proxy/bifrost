@@ -355,16 +355,41 @@ fn apply_system_proxy_blocking(operation: SystemProxyOperation) -> Result<(), St
             }
             result => result,
         };
-        match result.map_err(|error| error.to_string())? {
-            bifrost_core::GuardedSystemProxyTransition::Applied
-            | bifrost_core::GuardedSystemProxyTransition::AlreadyInState => Ok(()),
-            bifrost_core::GuardedSystemProxyTransition::NotManaged if !enabled => Ok(()),
-            _ => Err(
-                "System proxy request was superseded or ownership changed before OS mutation"
-                    .to_string(),
-            ),
-        }
+        finalize_system_proxy_transition(enabled, result, || manager.read_managed_ownership())
     })
+}
+
+#[cfg(any(target_os = "macos", target_os = "windows", test))]
+fn finalize_system_proxy_transition(
+    enabled: bool,
+    result: bifrost_core::Result<bifrost_core::GuardedSystemProxyTransition>,
+    read_ownership: impl FnOnce() -> bifrost_core::Result<
+        Option<bifrost_core::ManagedSystemProxyOwnership>,
+    >,
+) -> Result<(), String> {
+    match result {
+        Ok(
+            bifrost_core::GuardedSystemProxyTransition::Applied
+            | bifrost_core::GuardedSystemProxyTransition::AlreadyInState,
+        ) => Ok(()),
+        Ok(bifrost_core::GuardedSystemProxyTransition::NotManaged) if !enabled => Ok(()),
+        Ok(_) => Err(
+            "System proxy request was superseded or ownership changed before OS mutation"
+                .to_string(),
+        ),
+        Err(error)
+            if !enabled
+                && error.is_incomplete_system_proxy_restore()
+                && matches!(read_ownership(), Ok(None)) =>
+        {
+            tracing::warn!(
+                error = %error,
+                "System proxy routing disabled with incomplete dormant endpoint restoration; original snapshots retained"
+            );
+            Ok(())
+        }
+        Err(error) => Err(error.to_string()),
+    }
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "windows")))]

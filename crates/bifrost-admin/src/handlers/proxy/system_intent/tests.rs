@@ -785,3 +785,89 @@ async fn compensation_without_an_ownership_journal_does_not_create_one() {
             .enabled
     );
 }
+
+#[test]
+fn finalize_system_proxy_transition_accepts_retired_incomplete_restore_only_on_disable() {
+    let sample_ownership = bifrost_core::ManagedSystemProxyOwnership {
+        schema_version: 3,
+        generation: "gen-1".to_string(),
+        original: bifrost_core::ProxyBackup {
+            enable: false,
+            host: String::new(),
+            port: 0,
+            bypass: String::new(),
+        },
+        target: bifrost_core::ProxyBackup {
+            enable: true,
+            host: "127.0.0.1".to_string(),
+            port: 9900,
+            bypass: "localhost".to_string(),
+        },
+        applied: true,
+        phase: Some(bifrost_core::system_proxy::ManagedSystemProxyPhase::Applied),
+        authorization_suppressed: false,
+    };
+    let incomplete = || {
+        Err(bifrost_core::BifrostError::Config(
+            "IncompleteRestore: owned empty/zero dormant proxy fields are disabled".into(),
+        ))
+    };
+
+    assert!(finalize_system_proxy_transition(
+        false,
+        Ok(bifrost_core::GuardedSystemProxyTransition::Applied),
+        || panic!("ownership should not be read on Applied"),
+    )
+    .is_ok());
+    assert!(finalize_system_proxy_transition(
+        false,
+        Ok(bifrost_core::GuardedSystemProxyTransition::NotManaged),
+        || panic!("ownership should not be read on NotManaged disable"),
+    )
+    .is_ok());
+    assert!(finalize_system_proxy_transition(
+        true,
+        Ok(bifrost_core::GuardedSystemProxyTransition::NotManaged),
+        || Ok(None),
+    )
+    .unwrap_err()
+    .contains("superseded or ownership changed"));
+    assert!(finalize_system_proxy_transition(false, incomplete(), || Ok(None)).is_ok());
+    assert!(finalize_system_proxy_transition(false, incomplete(), || {
+        Ok(Some(sample_ownership.clone()))
+    })
+    .unwrap_err()
+    .contains("IncompleteRestore:"));
+    assert!(
+        finalize_system_proxy_transition(true, incomplete(), || Ok(None))
+            .unwrap_err()
+            .contains("IncompleteRestore:")
+    );
+    assert!(finalize_system_proxy_transition(
+        false,
+        Err(bifrost_core::BifrostError::Config(
+            "RequiresAdmin: permission denied".into()
+        )),
+        || Ok(None),
+    )
+    .unwrap_err()
+    .contains("RequiresAdmin:"));
+
+    assert!(finish_compensating_disable(
+        Ok(bifrost_core::GuardedSystemProxyTransition::Applied),
+        || panic!("ownership should not be read on Ok"),
+    )
+    .is_ok());
+    assert!(finish_compensating_disable(incomplete(), || Ok(None)).is_ok());
+    assert!(
+        finish_compensating_disable(incomplete(), || Ok(Some(sample_ownership)))
+            .unwrap_err()
+            .contains("IncompleteRestore:")
+    );
+    assert!(finish_compensating_disable(
+        Err(bifrost_core::BifrostError::Config("write failed".into())),
+        || Ok(None),
+    )
+    .unwrap_err()
+    .contains("write failed"));
+}

@@ -14,6 +14,16 @@ pub enum BifrostError {
     Storage(String),
 }
 
+impl BifrostError {
+    /// Returns `true` when a macOS non-root system proxy restore disabled
+    /// active routing, archived original empty/zero dormant snapshots, and
+    /// retired the active ownership lease, while exact dormant endpoint
+    /// erasure could not run without elevated privileges.
+    pub fn is_incomplete_system_proxy_restore(&self) -> bool {
+        matches!(self, Self::Config(message) if message.starts_with("IncompleteRestore:"))
+    }
+}
+
 impl fmt::Display for BifrostError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -111,5 +121,21 @@ mod tests {
         let json_err = serde_json::from_str::<serde_json::Value>("{invalid").unwrap_err();
         let be: BifrostError = json_err.into();
         assert!(matches!(be, BifrostError::Parse(_)));
+    }
+
+    #[test]
+    fn is_incomplete_system_proxy_restore_matches_only_config_prefix() {
+        assert!(BifrostError::Config(
+            "IncompleteRestore: owned empty/zero dormant proxy fields are disabled".into()
+        )
+        .is_incomplete_system_proxy_restore());
+        assert!(
+            !BifrostError::Config("RequiresAdmin: permission denied".into())
+                .is_incomplete_system_proxy_restore()
+        );
+        assert!(
+            !BifrostError::Network("IncompleteRestore: wrong variant".into())
+                .is_incomplete_system_proxy_restore()
+        );
     }
 }

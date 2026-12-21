@@ -112,6 +112,7 @@ fn poll_managed_backend_exit_reports_exited_child() {
         launcher_overlay: Mutex::new(None),
         pending_open_requests: Mutex::new(Vec::new()),
         upgrade_relaunch: Mutex::new(None),
+        upgrade_relaunch_helper: Mutex::new(None),
     };
 
     {

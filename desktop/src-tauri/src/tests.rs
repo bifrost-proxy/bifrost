@@ -58,6 +58,7 @@ mod cli_handoff_recovery;
 mod recovery_ownership;
 mod recovery_races;
 mod traffic_detail_window;
+mod upgrade_shutdown;
 mod watchdog;
 
 #[cfg(target_os = "macos")]
@@ -154,6 +155,7 @@ fn test_backend_state(
         launcher_overlay: Mutex::new(None),
         pending_open_requests: Mutex::new(Vec::new()),
         upgrade_relaunch: Mutex::new(None),
+        upgrade_relaunch_helper: Mutex::new(None),
     }
 }
 

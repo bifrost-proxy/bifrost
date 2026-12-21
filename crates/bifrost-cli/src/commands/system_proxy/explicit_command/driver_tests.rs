@@ -559,3 +559,111 @@ fn real_api_success_superseded_and_unconfirmed_responses_preserve_requested_body
             .contains("saved request remains pending")
     );
 }
+
+#[test]
+fn direct_disable_succeeds_after_incomplete_restore_retires_ownership() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = ConfigManager::new(dir.path().to_path_buf()).unwrap();
+    persist_system_proxy_config(&config, true, Some("localhost".into())).unwrap();
+    let proxy = FakeProxy::new(vec![Step::outcome(
+        "disable",
+        Err(BifrostError::Config(
+            "IncompleteRestore: owned empty/zero dormant proxy fields are disabled".into(),
+        )),
+    )]);
+    // First ownership read observes the active lease; after disable returns
+    // IncompleteRestore, core has retired the lease.
+    struct RetiringFakeProxy {
+        inner: FakeProxy,
+        retired: bool,
+        ownership_reads: usize,
+    }
+    impl ExplicitProxyBackend for RetiringFakeProxy {
+        fn ownership(&mut self) -> bifrost_core::Result<Option<ManagedSystemProxyOwnership>> {
+            self.ownership_reads += 1;
+            if self.retired {
+                Ok(None)
+            } else {
+                self.inner.ownership()
+            }
+        }
+        fn enable_guarded(
+            &mut self,
+            host: &str,
+            port: u16,
+            bypass: Option<&str>,
+            guard: impl FnOnce() -> bifrost_core::Result<bool>,
+        ) -> Transition {
+            self.inner.enable_guarded(host, port, bypass, guard)
+        }
+        fn disable_guarded(
+            &mut self,
+            generation: &str,
+            guard: impl FnOnce() -> bifrost_core::Result<bool>,
+        ) -> Transition {
+            let result = self.inner.disable_guarded(generation, guard);
+            self.retired = true;
+            result
+        }
+        fn suspend_guarded(
+            &mut self,
+            generation: &str,
+            guard: impl FnOnce() -> bifrost_core::Result<bool>,
+        ) -> Transition {
+            self.inner.suspend_guarded(generation, guard)
+        }
+        fn suppress_guarded(
+            &mut self,
+            generation: &str,
+            guard: impl FnOnce() -> bifrost_core::Result<bool>,
+        ) -> Transition {
+            self.inner.suppress_guarded(generation, guard)
+        }
+        fn confirm_authorization(&mut self, prompt: &str) -> bool {
+            self.inner.confirm_authorization(prompt)
+        }
+        #[cfg(target_os = "macos")]
+        fn enable_privileged_guarded(
+            &mut self,
+            host: &str,
+            port: u16,
+            bypass: Option<&str>,
+            guard: impl FnOnce() -> bifrost_core::Result<bool>,
+        ) -> Transition {
+            self.inner
+                .enable_privileged_guarded(host, port, bypass, guard)
+        }
+        #[cfg(target_os = "macos")]
+        fn disable_privileged_guarded(
+            &mut self,
+            generation: &str,
+            guard: impl FnOnce() -> bifrost_core::Result<bool>,
+        ) -> Transition {
+            self.inner.disable_privileged_guarded(generation, guard)
+        }
+    }
+
+    let mut retiring = RetiringFakeProxy {
+        inner: proxy,
+        retired: false,
+        ownership_reads: 0,
+    };
+    direct_disable(&mut retiring, &config).unwrap();
+    assert_eq!(retiring.ownership_reads, 2);
+    retiring.inner.assert_drained();
+    assert!(!read_system_proxy_config(dir.path()).unwrap().enabled);
+
+    // If active ownership was NOT retired on IncompleteRestore, direct_disable
+    // must still fail closed.
+    let mut unretired = FakeProxy::new(vec![Step::outcome(
+        "disable",
+        Err(BifrostError::Config(
+            "IncompleteRestore: lease unexpectedly retained".into(),
+        )),
+    )]);
+    let error = direct_disable(&mut unretired, &config)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("IncompleteRestore:"));
+    unretired.assert_drained();
+}

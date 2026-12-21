@@ -191,6 +191,7 @@ struct BackendState {
     launcher_overlay: Mutex<Option<usize>>,
     pending_open_requests: Mutex<Vec<DesktopOpenRequest>>,
     upgrade_relaunch: Mutex<Option<DesktopUpgradeRelaunchMarker>>,
+    upgrade_relaunch_helper: Mutex<Option<Child>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -511,6 +512,7 @@ fn main() {
                 launcher_overlay: Mutex::new(None),
                 pending_open_requests: Mutex::new(Vec::new()),
                 upgrade_relaunch: Mutex::new(upgrade_relaunch),
+                upgrade_relaunch_helper: Mutex::new(None),
             });
 
             if upgrade_shutdown_requested {
