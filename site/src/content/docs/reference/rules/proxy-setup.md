@@ -1,6 +1,6 @@
 ---
-title: "代理配置与证书"
-description: "针对 HTTP、SOCKS5、HTTPS、Shadowsocks 和 Trojan 的双端配置、密码管理与证书获取。"
+title: "代理协议、账号与证书"
+description: "针对 HTTP、SOCKS5、HTTPS、Shadowsocks、Trojan、Hysteria 2、TUIC v5 与 WireGuard 的配置、账号与证书管理。"
 editLink: false
 ---
 
@@ -9,7 +9,7 @@ editLink: false
 
 # 代理协议、账号与证书配置
 
-使用包含 [PR #580](https://github.com/bifrost-proxy/bifrost/pull/580) 的构建。先在服务端启用需要的监听端口，再给客户端配置对应的凭据和信任信息。以下示例使用 Bash 和回环地址，不接管系统代理，也无需安装系统证书。
+先在服务端启用需要的监听端口，再给客户端配置对应的凭据和信任信息。以下示例使用 Bash 和回环地址，不接管系统代理，也无需安装系统证书。
 
 | 连接方式 | 示例端口 | 客户端凭据 | 证书 |
 | --- | --- | --- | --- |
@@ -18,6 +18,83 @@ editLink: false
 | HTTPS 代理 | 8443 | 必须使用已启用的代理账号 | HTTPS 监听端口的 CA |
 | Shadowsocks TCP 或 UDP | 8388 | 加密方法与口令，或 2022 密钥 | 无 |
 | Trojan TCP 或 UDP | 8444 | 单独的共享密码或用户密码 | Trojan 监听端口的 CA |
+| Hysteria 2 | 8445/UDP | 共享密码或用户密码 | Hysteria 2 独立 CA |
+| TUIC v5 | 8446/UDP | UUID 与密码 | TUIC 独立 CA |
+| WireGuard | 51820/UDP | 客户端私钥与服务端公钥 | 无 |
+
+## 一次启动和修改端口
+
+下列命令任选一条。示例只监听本机。远程部署时将 `--vpn-bind` 改为服务器可用的接口地址，并用防火墙限制允许访问的来源。省略时首次默认绑定 `0.0.0.0`。主代理和管理端口在这两种模式下默认监听回环地址。
+
+```bash
+bifrost start --vpn --vpn-bind 127.0.0.1 --vpn-name localhost
+bifrost start --vpn --vpn-bind 127.0.0.1 --https 9443 --ss-port 9388 --trojan-port 9444 --hysteria2-port 9445 --tuic-port 9446 --wireguard-port 51821
+bifrost start --https --vpn-bind 127.0.0.1
+bifrost start --https 9443 --vpn-bind 127.0.0.1
+```
+
+- `--vpn` 启动表中的六种额外入口。首次使用表中端口。`--https` 单独启动 HTTPS 代理，首次默认 8443。证书名称首次默认 `bifrost.local`，客户端填写相同的名称。
+- 在 **设置 → 访问控制 → 代理监听端口** 修改并应用。端口保存在数据目录的 `config.toml` 的 `[vpn]` 表中。命令行指定值优先，省略端口会复用保存值。端口冲突时原监听和配置继续有效。成功后更新对应客户端，已连接的会话可能断开。
+- 首次生成的 `vpn/credentials.json` 仅供服务器管理员读取。HTTPS 使用已有代理账号，未配置时使用 `vpn` 和 `https_password`。Shadowsocks 默认使用多用户 `2022-blake3-aes-256-gcm`。`ss_password` 是启动账号的组合密钥（服务器身份密钥和用户密钥用冒号连接）。旧的单口令不能直接用于此模式。升级前请先备份凭据，仅将 `ss_password` 换成两个独立的 32 字节随机密钥的标准 Base64 编码，用冒号连接，并更新 Shadowsocks 客户端。Trojan、Hysteria 2 与 TUIC 分别使用 `trojan_password`、`hysteria2_password` 与 `tuic_users`。WireGuard 单设备示例使用 `client_private_key` 和 `wireguard_public_key`，地址 `10.31.0.2/32`。为每台设备单独保管凭据，切勿传输整份文件或服务端私钥。显式设置的协议凭据优先。不要同时设置托管端口对应的 `BIFROST_*_LISTEN`。
+- 不带上述启动参数时，仍按下面的环境变量模式工作。保存端口本身不会在普通启动时开放端口。
+
+<a id="hy2-http3"></a>
+
+### 可选的 Hysteria 2 静态页面
+
+默认关闭。启用 Hysteria 2 后，可以在启动前设置一份公开的 UTF-8 HTML（非空，最多 64 KiB）。修改或取消该变量后重启服务。页面只适合公开文字和内联样式，请勿放入凭据。
+
+```bash
+export BIFROST_HYSTERIA2_WEB_HTML='<!doctype html><meta charset="utf-8"><title>Welcome</title><p>Welcome</p>'
+```
+
+服务端在现有 UDP 端口用 HTTP/3 响应 `GET` 和 `HEAD`。网址须使用监听器证书上的名称和实际端口，路径限 `/` 和 `/index.html`。查询参数、其他域名、Cookie、认证头和管理路径都得不到页面。服务不读取磁盘目录，也不向上游转发请求。浏览连接不能再转为隧道。代理仍需在新连接首个请求中完成原有认证。
+
+客户端需要信任该监听器的 CA 并校验证书名称。普通浏览器通常需要 HTTPS DNS 记录或已有 HTTPS 服务发出的 `Alt-Svc` 来发现 h3。此选项只使用 UDP，不会增开 TCP 站点。若已配置本机示例（名称为 `127.0.0.1`，端口为 `8445`），可用支持 HTTP/3 的 curl 和核对过的公开 CA 验证。
+
+```bash
+curl --http3-only --cacert hysteria2/ca.crt https://127.0.0.1:8445/
+```
+
+### Hysteria 2 与 TUIC 传输参数
+
+两个入口在 `config.toml` 中独立配置。缺省字段采用默认值。手动编辑文件后重启生效，仅保存配置不会打开监听端口。
+
+```toml
+[vpn.quic.hysteria2]
+congestion_control = "auto"
+auto_cubic_max_rtt_ms = 5
+bbr_initial_window_bytes = 240000
+send_window_bytes = 10000000
+initial_rtt_ms = 333
+packet_threshold = 3
+time_threshold_permille = 1125
+persistent_congestion_threshold = 3
+segmentation_offload = true
+
+[vpn.quic.tuic]
+congestion_control = "auto"
+```
+
+| 字段 | 含义与有效范围 |
+| --- | --- |
+| `congestion_control` | 服务端发送侧拥塞控制算法，可选 `auto`、`bbr`、`cubic`、`newreno` |
+| `auto_cubic_max_rtt_ms` | 自动模式下首次确认的往返时延上限，1–5000 毫秒。未发生拥塞且时延不超过上限时选择 Cubic，其余情况保留 BBR。每条连接只选一次 |
+| `bbr_initial_window_bytes` | BBR 的初始拥塞窗口，12000–240000 字节 |
+| `send_window_bytes` | 每条连接可缓存的未确认流数据上限，16384–67108864 字节 |
+| `initial_rtt_ms` | 实测往返时延前使用的初始估计，1–5000 毫秒 |
+| `packet_threshold` | 判定丢包的乱序包数阈值，3–64 |
+| `time_threshold_permille` | 判定丢包的时间阈值，1001–4000，单位为 RTT 的千分之一。1125 表示 1.125 倍 RTT |
+| `persistent_congestion_threshold` | 持续拥塞阈值，1–16 个探测超时周期 |
+| `segmentation_offload` | 在可用时允许 UDP 分段卸载，可选 `true`、`false` |
+
+在线修改时先通过 `GET /_bifrost/api/config/vpn/quic` 读取配置，再向同一路径发送 JSON 格式的 `PUT` 请求。请求体包含 `protocol`（`hysteria2` 或 `tuic`）、`expected`（刚读到的该协议完整配置）和 `changes`（只传要修改的字段）。使用已登录的管理会话，将 `GET /_bifrost/api/security/csrf` 返回的 `csrf_token` 放入 `X-Bifrost-CSRF` 请求头。无效参数返回 400，遇到 409 需重新读取配置。保存成功后写入配置文件，并从下一条 QUIC 连接开始使用。测试时请重连客户端，已有隧道继续使用原参数。QUIC 会恢复丢失的可靠流数据，普通 DATAGRAM 数据报不补发。
+
+### 在手机上调试自己的应用
+
+让客户端将待调试流量转发到五种隧道入口之一，在 Bifrost 的 TLS 设置打开解码，或只包含需要调试的域名。测试设备还需信任当前实例通过 `bifrost ca export` 导出的抓包 CA。入口证书只用于验证代理服务。结束后撤销测试设备对抓包 CA 的信任。
+
+HTTP、HTTPS 和原生 HTTP/3 请求复用现有流量记录、拦截和请求／响应改写规则。HTTP/3 在代理入口直接处理 QUIC，出站协议由转发规则决定。规则示例见[路由规则](./routing)。普通 UDP、应用层加密的内容、无法识别的主机名以及显式直通流量保留原有转发行为。证书固定的 App 可能拒绝连接，请将相关域名加入直通列表。关闭解码或切换策略后，必要时重新建立连接。手机端直连的流量不会进入服务器。
 
 ## 1. 启动本机服务端
 
@@ -109,6 +186,42 @@ openssl x509 -in bifrost-https-ca.crt -outform DER | openssl dgst -sha256
 
 服务端首次启动自动生成独立 CA，之后每 24 小时轮换叶证书和私钥。使用 CA 指纹的客户端无需随叶证书轮换更新。更换 CA 后需重新分发对应指纹。使用固定叶证书指纹 `pin-sha256=` 时，每次换证都要重新核对。
 
+## UDP 传输入口与 sing-box 客户端
+
+三种入口均默认关闭，可同时承载 TCP 和 UDP。按需在第 1 节的服务端启动命令前设置下列变量。替换占位值，通过受保护的环境文件提供密码与私钥。跨设备连接时修改监听地址和证书名称，限制入站 UDP 端口的来源，管理端口保持本机可用。新协议仅用于入口，第 5 节的上游类型保持不变。
+
+```bash
+export BIFROST_HYSTERIA2_LISTEN=127.0.0.1:8445
+export BIFROST_HYSTERIA2_NAME=127.0.0.1
+export BIFROST_HYSTERIA2_USERS='{"phone":"<unique-password>"}'
+
+export BIFROST_TUIC_LISTEN=127.0.0.1:8446
+export BIFROST_TUIC_NAME=127.0.0.1
+export BIFROST_TUIC_USERS='{"<uuid>":"<another-password>"}'
+
+export BIFROST_WIREGUARD_LISTEN=127.0.0.1:51820
+export BIFROST_WIREGUARD_PRIVATE_KEY='<server-private-key>'
+export BIFROST_WIREGUARD_PEER_PUBLIC_KEY='<client-public-key>'
+export BIFROST_WIREGUARD_PEER_IPS=10.31.0.2
+```
+
+- **Hysteria 2** 使用 `hysteria2` 出站，填写对应密码。单密码模式用 `BIFROST_HYSTERIA2_PASSWORD` 替换 `BIFROST_HYSTERIA2_USERS`。两者互斥。需要单独分流时使用具名用户，如 `phone`。
+- **TUIC v5** 使用 `tuic` 出站，填写 `uuid` 和 `password`。`udp_relay_mode` 可选 `native` 或 `quic`。策略绑定使用小写、带连字符的 UUID。
+- **WireGuard** 在两端分别执行 `sing-box generate wg-keypair`，只交换公钥。客户端在 `endpoints` 中配置 `wireguard`，填写本端私钥、`address: ["10.31.0.2/32"]` 和 `mtu: 1280`。在 `peers` 中填写服务端地址、端口、公钥和所需的 `allowed_ips`。服务端仅接受一个对端，`BIFROST_WIREGUARD_PEER_IPS` 为逗号分隔的隧道源 IP，不能填 CIDR。可选 `BIFROST_WIREGUARD_PRESHARED_KEY` 须两端一致。`BIFROST_WIREGUARD_USER` 默认为 `peer`。用户态网络栈仅转发 TCP 和 UDP，不能用 ping 判定连通性。
+
+开启解码时，Hysteria 2 客户端需要在等待连接确认前发送 HTTP 请求或 TLS 握手的首批数据。先等确认再发送数据的客户端会走普通透传。命中解码规则时，Bifrost 由本机 HTTP 处理器接收连接，可以直接返回拦截响应。
+
+**Hysteria 2 的域名分流。** 需要按域名选出口时，请让客户端在连接请求中传递目标域名。例如，curl 通过本地 SOCKS5 入口连接时可以使用 `socks5h`。透传时，Bifrost 在选定的上游连接成功后才发送一次成功的 `TCPResponse`。上游失败或超时、设备拒绝、所选出口不可用或缺少必需的订阅时，连接失败，不会改用直连。
+
+如果请求只提供 IP，显式 IP 选路优先。开启名称探测时（默认在 80、443 端口），提前到达的 HTTP Host 或 TLS SNI 可以帮助选路。若客户端等待成功状态后才发送数据，且未提前提供可用名称，Bifrost 仍按原来的 IP 规则和设备策略连接，即使配置了其他域名规则。成功后才收到的域名不能切换已建连接的出口。仅配置域名规则无法保证这类 IP 请求经过指定出口。需要强制指定出口时，请同时约束 IP 选路或绑定设备出口。
+
+Hysteria 2 和 TUIC 客户端都要设置 `server`、`server_port`，开启 TLS，设置 `alpn` 为 `["h3"]`，`server_name` 与相应的 `_NAME` 一致。启动后导出各自的公开 CA，按第 4 节用对应协议的 `--pin-only` 核对指纹，将文件传给客户端并在对应 TLS 配置中填写 `certificate_path`。在策略中心的设备授权中，选择入口协议和上述用户标识绑定出口。
+
+```bash
+bifrost -p 9900 account certificates --protocol hysteria2 --output ./hysteria2-ca.crt
+bifrost -p 9900 account certificates --protocol tuic --output ./tuic-ca.crt
+```
+
 ## 5. 配置 Bifrost 客户端和转发规则
 
 在另一个终端设置下方环境变量。示例对应第 1 步的单用户模式。将占位符替换为实际值，用第 4 步得到的两个完整指纹分别填写 `PIN`，不要重复添加前缀。同机运行时，客户端使用独立数据目录和端口。跨设备时请将所有示例地址同步改为服务端地址。
@@ -165,7 +278,7 @@ TCP 支持 HTTP、HTTPS、Shadowsocks 和 Trojan 上游。UDP 请选 Shadowsocks
 
 ## 常见问题
 
-- **证书列表为空**。确认查询的是服务端管理端口，且 HTTPS 或 Trojan 独立端口已成功启动。仅启用 Shadowsocks 时列表为空是正常现象。
+- **证书列表为空**。确认查询的是服务端管理端口，且 HTTPS、Trojan、Hysteria 2 或 TUIC 端口已成功启动。仅启用 Shadowsocks 或 WireGuard 时列表为空是正常现象。
 - **代理返回 407**。检查账号认证开关、账号是否启用和客户端密码。Web UI 登录密码与代理密码用途不同。
 - **证书校验失败**。核对协议、访问主机名、系统时间和 CA 指纹。HTTPS 与 Trojan 的指纹不能互换。目标站点证书也要单独验证。
 - **规则未生效**。`?env=` 后的配置名只用大写字母、数字和下划线。`ENDPOINT` 必须匹配代理协议、主机和端口，不带查询参数。修改环境后重启客户端。更多细节见[路由与转发规则](./routing)。

@@ -1,10 +1,12 @@
 ---
-title: "脚本能力"
-description: "QuickJS 脚本能力、限制与使用方式。"
+title: "脚本开发与沙箱"
+description: "QuickJS 脚本管理、运行时对象、示例与沙箱配置说明。"
 editLink: false
 ---
 
 > 此页面由 `docs/scripts.md` 自动同步生成。
+> **中文** | [English](../en/reference/scripting)
+
 # Scripts 管理与脚本开发指南
 
 本篇文档介绍 Bifrost 管理端 **Scripts** 模块的使用方式（创建/保存/测试/组织脚本），并给出常见应用场景与示例代码。
@@ -95,51 +97,7 @@ Scripts 页面提供测试能力，会把执行日志（`log/info/warn/error`）
 
 ### 3.4 Streaming Response Script
 
-流式响应脚本使用 `resStreamScript://{script_name}` 或规则文件内的 inline block。每条 HTTP 响应流拥有独立且持久的 QuickJS 上下文，因此同一条流中的顶层变量和闭包状态会跨 event 保留，不同请求之间互相隔离。
-
-它支持两种真正的流式模式：
-
-- **Transform**：上游必须返回 `Content-Type: text/event-stream`。Bifrost 拼出一条完整 SSE event 后调用一次 `stream.onEvent(event)`，并立即把返回值发送给客户端，不等待上游 EOF 或 `[DONE]`。
-- **Mock**：脚本通过 `stream.next()` 主动逐步生成 SSE。每次返回的输出先发送，再根据可选的 `delayMs` 等待下一步，不会预生成整段响应。
-
-Transform 示例：
-
-```javascript
-stream.mode = "transform";
-let index = 0;
-
-stream.onEvent = (event) => {
-  index += 1;
-  return {
-    event: "mapped.delta",
-    data: JSON.stringify({ index, upstream: event.data }),
-  };
-};
-
-stream.onEnd = () => "data: [DONE]\n\n";
-```
-
-Mock 示例：
-
-```javascript
-stream.mode = "mock";
-let index = 0;
-
-stream.next = () => {
-  index += 1;
-  return {
-    output: { event: "mock.delta", data: String(index) },
-    delayMs: 100,
-    done: index === 3,
-  };
-};
-```
-
-`stream.next()`、`stream.onEvent(event)` 与 `stream.onEnd()` 可以返回原始 SSE 字符串、SSE event 对象、数组、带 `output` / `outputs` 的 step 对象，或用 `null` / `undefined` 表示本次不输出。单个完整 event 的安全上限为 16 MiB；超限或流开始后的回调错误会以明确的 SSE error 终止，不会静默截断。
-
-流式回调仍同步执行，不支持 `async/await`。沙箱 `timeout_ms` 在每次 JavaScript 回调开始时重新计时，只限制该次回调的 CPU 执行时间；等待上游下一条 event 的时间不累计。当前一条匹配结果只允许一个 `resStreamScript`，并且不能与收集完整 body 的 `resScript` 组合。
-
-完整的 inline block 写法、event 字段、返回值和响应头约束见[脚本规则参考](./rules/scripts)。
+流式响应脚本通过 `resStreamScript://` 挂载，在 QuickJS 持久上下文中按 SSE event 增量执行（支持 `stream.mode = "transform"` 与 `stream.mode = "mock"`），不会先收集完整响应体。回调依然同步执行且每次回调独立计算 `timeout_ms`。完整的 `stream` API、`onEvent` / `next` / `onEnd` 示例、返回值格式、背压与组合约束见[脚本规则参考](./rules/scripts#resstreamscript真-sse-流式脚本)。
 
 ### 3.5 Decode Script
 

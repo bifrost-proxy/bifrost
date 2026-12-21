@@ -15,6 +15,8 @@
 │   ├── bifrost-script/
 │   ├── bifrost-admin/
 │   ├── bifrost-cli/
+│   ├── bifrost-asr/
+│   ├── bifrost-device/
 │   ├── bifrost-power/
 │   ├── bifrost-e2e/
 │   ├── bifrost-tests/
@@ -24,6 +26,8 @@
 ├── web/
 ├── desktop/
 ├── docs/
+├── docs-en/
+├── site/
 ├── e2e-tests/
 └── tests/
 ```
@@ -40,7 +44,7 @@
 
 ### `bifrost-proxy`
 
-代理服务器实现，负责 HTTP、HTTPS、SOCKS5、WebSocket 和隧道转发，以及 Shadowsocks 和 Trojan 的 TCP 与 UDP 处理。
+代理服务器实现，负责 HTTP/1.1、HTTP/2、HTTP/3、HTTPS、SOCKS5、WebSocket、隧道转发，以及 Shadowsocks、Trojan、Hysteria 2、TUIC v5 和 WireGuard 的 TCP/UDP 处理。
 
 ### `bifrost-tls`
 
@@ -61,6 +65,14 @@ TLS 证书管理模块，负责 CA 证书生成、动态签发与缓存。
 ### `bifrost-cli`
 
 命令行工具，提供服务启动、规则管理、流量查询、配置维护等命令。
+
+### `bifrost-asr`
+
+本地语音识别与音频任务流水线，用于音频转写、任务进度管理与语音输入工作流。
+
+### `bifrost-device`
+
+设备识别与移动端证书辅助模块，用于检测已连接移动设备并辅助 CA 安装。
 
 ### `bifrost-power`
 
@@ -84,4 +96,4 @@ Agent 会话与外部 Runner 编排能力，负责持久化会话、状态和运
 
 ### `skills`
 
-Agent Skill 模板与安装内容，配合 `bifrost install-skill` 给 Claude Code、Codex、Trae、Cursor、GitHub Copilot 和通用 Agent Skills 运行时提供 Bifrost 使用说明。
+Agent Skill 模板与安装内容，配合 `bifrost install-skill` 安装到通用 Agent Skills（`~/.agents/skills/`）与 Claude Code 兼容目录（`~/.claude/skills/`）。

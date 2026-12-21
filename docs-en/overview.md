@@ -1,4 +1,4 @@
-> Language: **English** | [中文](../docs/overview.md)
+> **English** | [中文](../docs/overview.md)
 
 # What Is Bifrost
 
@@ -13,15 +13,15 @@ Bifrost is a high-performance proxy server written in Rust. It is inspired by Wh
 
 ## Core Capabilities
 
-- HTTP/1.1, HTTP/2, HTTP/3, HTTPS, SOCKS5, WebSocket, and SSE support.
-- [Shadowsocks and Trojan](./rules/routing.md#native-shadowsocks-and-trojan) listeners and upstreams for TCP and UDP, with multi-user authentication.
-- TLS MITM, CA management, and domain-level intercept or passthrough control.
-- Rich Rules syntax for rewrite, routing, mock responses, injection, delay, and throttling.
-- QuickJS-based sandbox scripting for dynamic logic.
-- Built-in Web UI for traffic inspection, rule editing, request replay, and script logs.
-- Temporary port bindings so one long-running Bifrost service can isolate multiple tasks by entry port.
-- Remote invoke for authorized remote traffic queries, remote file access, and policy-bound shell commands.
-- Agent Skill installation so coding agents can use real traffic evidence for automation.
+- Multi-protocol proxy and encrypted listeners: HTTP/1.1, HTTP/2, HTTP/3, HTTPS, SOCKS5, WebSocket, SSE, gRPC, plus dedicated [Shadowsocks, Trojan, Hysteria 2, TUIC v5, and WireGuard](./rules/proxy-setup.md) (TCP/UDP) listeners with multi-user authentication.
+- [Policy Center](./rules/policy-center.md): device account issuance, protocol/account-scoped routing, sing-box rule sets, revision rollback, and local QUIC diagnostics.
+- TLS MITM with fine-grained control: CA management plus rule, domain, application, and client-IP intercept/passthrough policies.
+- Expressive [Rule System](./rule.md): routing, dynamic egress subscriptions, request/response rewrites, mocks, HTML/CSS/JS injection, throttling, global `Default` rule, and verifiable share links.
+- Interactive debugging: [Breakpoint](./breakpoint.md) pause/edit/resume, [Request Replay](./replay.md), and Super Performance Mode live observability.
+- [QuickJS sandbox scripting](./scripts.md): Request, Response, true streaming SSE (`resStreamScript`), Decode, and binary protocol Parser (`bp`) scripts.
+- Temporary port bindings so one long-running service can isolate multiple tasks by entry port.
+- Dual remote modes: direct Admin API management via [Client mode](./client-admin.md), plus Relay-backed authorized remote files and shell commands via `bifrost remote`.
+- AI and IM integration: [Agent Skill](./agent-skill.md) installation and Feishu/Weixin IM Gateway channels.
 
 ## Product Forms
 

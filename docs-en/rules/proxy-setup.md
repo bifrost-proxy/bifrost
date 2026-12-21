@@ -2,7 +2,7 @@
 
 # Proxy protocols, accounts and certificates
 
-Use a build that includes [PR #580](https://github.com/bifrost-proxy/bifrost/pull/580). Start the listeners you need on the server, then configure the matching client credentials and trust settings. The examples use Bash and loopback addresses. They leave system proxy and trust settings unchanged.
+Start the listeners you need on the server, then configure the matching client credentials and trust settings. The examples use Bash and loopback addresses. They leave system proxy and trust settings unchanged.
 
 | Connection | Example port | Client credentials | Certificate |
 | --- | --- | --- | --- |

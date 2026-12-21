@@ -5,6 +5,8 @@ editLink: false
 ---
 
 > This page is automatically synced from `docs-en/mobile-proxy.md`.
+> **English** | [中文](../../getting-started/mobile-proxy)
+
 # Connect a Mobile Device to Bifrost on PC, Mac, or Linux
 
 This guide explains how to connect an iPhone, iPad, Android phone, or tablet to a Bifrost proxy running on a PC, Mac, or Linux machine over Wi-Fi.

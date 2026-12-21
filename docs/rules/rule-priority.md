@@ -1,3 +1,5 @@
+> **中文** | [English](../../docs-en/rules/rule-priority.md)
+
 # 规则优先级与执行顺序
 
 本章介绍 Bifrost 规则的优先级和执行顺序。

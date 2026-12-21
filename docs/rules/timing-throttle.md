@@ -1,3 +1,5 @@
+> **中文** | [English](../../docs-en/rules/timing-throttle.md)
+
 # 延迟与限速规则
 
 本章介绍模拟网络延迟和带宽限制的规则。

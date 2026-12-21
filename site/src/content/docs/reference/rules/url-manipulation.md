@@ -1,10 +1,12 @@
 ---
 title: "URL 改写"
-description: "URL、路径与查询参数的改写能力。"
+description: "URL 查询参数与路径替换的改写能力。"
 editLink: false
 ---
 
 > 此页面由 `docs/rules/url-manipulation.md` 自动同步生成。
+> **中文** | [English](../../en/reference/rules/url-manipulation)
+
 # URL 操作规则
 
 本章介绍动态修改请求 URL 的规则。

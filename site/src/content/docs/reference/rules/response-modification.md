@@ -1,10 +1,12 @@
 ---
 title: "响应改写"
-description: "响应头、响应体与相关字段的改写说明。"
+description: "响应头、Cookie、CORS、缓存、下载、Trailers 与内容类型改写说明。"
 editLink: false
 ---
 
 > 此页面由 `docs/rules/response-modification.md` 自动同步生成。
+> **中文** | [English](../../en/reference/rules/response-modification)
+
 # 响应修改规则
 
 本章介绍修改返回给客户端的响应内容的规则。

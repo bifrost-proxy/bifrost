@@ -1,3 +1,5 @@
+> **中文** | [English](../docs-en/getting-started.md)
+
 # 安装与启动
 
 本文档汇总 Bifrost 的安装、启动、管理端入口与卸载方式。
@@ -56,7 +58,7 @@ brew install bifrost
 ### 使用 npm 安装
 
 ```bash
-npm i @bifrost-proxy/bifrost
+npm i -g @bifrost-proxy/bifrost
 ```
 
 ### 从源码构建
@@ -118,29 +120,14 @@ cargo build --release
 
 <p class="desktop-download-status" data-vp-download-message>正在准备当前版本下载链接...</p>
 
-### macOS 安装
-
-1. 双击打开下载的 `.dmg`。
-2. 将 `Bifrost.app` 拖入 `Applications`。
-3. 从 `Applications` 或 Launchpad 打开 Bifrost。
-4. 如果系统提示来自互联网下载，确认打开；如果 Gatekeeper 拦截未签名版本，在 `System Settings -> Privacy & Security` 中允许打开。
-
-### Windows 安装
-
-1. 双击下载的 `.msi`。
-2. 按安装向导完成安装。
-3. 从 Start Menu 打开 `Bifrost`。
-4. 如果 Windows SmartScreen 提示未知发布者，确认来源是 `bifrost-proxy/bifrost` 的 GitHub Releases 后再选择继续。
-
 ### 首次启动后检查
 
-桌面端启动后会在应用内部启动打包的 `bifrost` 后端，并打开本机管理界面。首次启动会异步检查并安装 Bifrost CA；需要 HTTPS 抓包时，确认系统已信任该 CA。默认数据目录仍为 `~/.bifrost`。
+桌面端启动后会在应用内部启动打包的 `bifrost` 后端，并打开本机管理界面。首次启动会异步检查并安装 Bifrost CA；需要 HTTPS 抓包时，确认系统已信任该 CA。默认数据目录仍为 `~/.bifrost`，桌面端与 CLI 默认共享配置和证书。
 
 如果后续需要在终端或 AI 工具中使用 Bifrost，打开桌面端 Settings，在 `Desktop Proxy Core` 卡片点击 `Install CLI & Skills`。这会安装命令行 `bifrost` 和 Bifrost AI skills。
 
-更完整的桌面端安装、更新、卸载和源码构建说明见 [`desktop.md`](./desktop.md)。
-
-如果要让手机或平板连接到这台电脑上的 Bifrost，请继续阅读 [`mobile-proxy.md`](./mobile-proxy.md)。
+更完整的 macOS/Windows 安装步骤、自动更新、卸载与源码构建说明见[桌面版安装与构建](./desktop.md)。
+如果要让手机或平板连接到这台电脑上的 Bifrost，请继续阅读[移动端连接 Bifrost](./mobile-proxy.md)。
 
 ## 检查安装
 
@@ -207,22 +194,9 @@ http://127.0.0.1:9900/_bifrost/
 说明：
 
 - 管理端默认仅允许通过 `127.0.0.1` 或 `localhost` 访问
+- 需通过另一台设备接入或排查证书/访问授权时，请使用 `Settings -> Certificate -> Availability Check`，详见[移动端连接 Bifrost](./mobile-proxy.md)
+- 如需远程通过 Admin API 或独立 HTTPS 端口管理实例，见[Client 远程管理使用手册](./client-admin.md)
 - SSE 增量订阅接口为 `/_bifrost/api/traffic/{id}/sse/stream?from=begin`
-
-### 设备可用性检查
-
-当手机、平板、另一台电脑或电视浏览器配置 Bifrost 后仍然无法抓包时，优先使用 `Settings -> Certificate -> Availability Check`，不要先猜是证书问题还是代理授权问题。
-
-使用步骤：
-
-1. 在 Certificate 页面顶部的 `Availability Check` 中选择当前电脑的局域网 IP。
-2. 点击 `Generate Availability Check`，把页面展示的链接发给目标设备，或让目标设备扫码。
-3. 目标设备打开检测页后会自动检查代理访问授权、探针端口可达性，以及 Bifrost CA 的 HTTPS 信任状态。
-4. 如果代理访问显示待批准，回到 Bifrost 管理端批准该设备，或调整访问控制/局域网访问配置。
-5. 如果 HTTPS 信任失败，先安装 Bifrost CA；iOS 还必须进入 `设置 > 通用 > 关于本机 > 证书信任设置`，打开 Bifrost CA 的完全信任。
-6. 检查成功后，点击页面上的代理地址复制 `<局域网 IP>:<端口>`，或打开代理二维码继续配置。
-
-这个检查验证的是“当前设备当前浏览器能否真实完成 Bifrost CA 签发证书的 HTTPS 握手”。它不能保证所有 App 都能被解密，因为个别 App 可能使用证书固定、自定义 TLS 栈，Android App 也可能默认不信任用户安装的 CA。
 
 在 **设置 → 性能** 可调整「默认记录客户端进程」并查看当前生效的模式和来源。可用 `bifrost start --process-attribution policy-only` 临时减少进程查询，或在 **规则** 中单独写一行 `disable://processInfo` 覆盖默认值。详见[使用手册](./cli.md)与[规则手册](./rules/routing.md)。
 

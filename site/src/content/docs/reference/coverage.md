@@ -1,10 +1,12 @@
 ---
 title: "测试覆盖率机制"
-description: "从 docs/coverage.md 自动同步生成的 测试覆盖率机制 文档。"
+description: "单元、集成与 E2E 合并覆盖率度量及 90% 棘轮门禁工作流。"
 editLink: false
 ---
 
 > 此页面由 `docs/coverage.md` 自动同步生成。
+> **中文** | [English](../en/reference/coverage)
+
 # 测试覆盖率机制
 
 本文档说明 Bifrost 如何在**完整测试金字塔**（单元测试、集成测试、端到端
@@ -14,6 +16,9 @@ editLink: false
 ## TL;DR
 
 ```bash
+# 0. 本地提交前低成本增量预检（仅插桩变更 crate，检查 changed-lines 90% 门禁）：
+make coverage-changed
+
 # 1. 度量全部（单元 + 集成），合并、输出 JSON、强制下限，
 #    并精确打印需要补测的位置：
 bash scripts/ci/coverage-all.sh --json --gate --gaps

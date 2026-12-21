@@ -1,17 +1,19 @@
 ---
-title: "Routing"
-description: "Rule routing, forwarding, and proxy control."
+title: "Routing & Forwarding"
+description: "Standalone switches, dynamic egress, DNS, host forwarding, upstream proxies, HTTP/3, PAC, and tunnels."
 editLink: false
 ---
 
 > This page is automatically synced from `docs-en/rules/routing.md`.
-> Language: **English** | [中文](../../../reference/rules/routing)
+> **English** | [中文](../../../reference/rules/routing)
 
 # Routing Rules
 
 Routing rules decide the upstream target or downstream proxy path.
 
 [Proxy protocols, accounts and certificates](./proxy-setup) covers the complete server and client setup.
+
+[Policy Center](./policy-center) covers account routing, client subscriptions and rollback.
 
 ## Standalone switches and dynamic routing
 
@@ -65,7 +67,11 @@ Remove the last line to restore the earlier declaration. Remove all `processInfo
 
 Disabling skips optional queries and background retries. TLS application policies may still require a lookup. Information already known for a tunnel can remain available. Existing records stay intact. Use PIDs for diagnostics only, never for authentication. This switch is independent of [Super Performance Mode](../cli), which retains live request metadata and usage in memory. In that mode, **Network** can filter opaque VPN flows by TCP, UDP, client IP, account, device, host and directional bytes even when process attribution is disabled.
 
+Temporary ports inherit the instance's startup options, environment and current saved default. Each port applies its own active rules. The settings page reports the main listener's effective mode.
+
 ### Dynamic routing example
+
+HTTP and HTTPS nodes can use a single [environment profile](#proxy-environment-profiles) bound to the endpoint, for example `hk node://https://proxy.example.net:443?env=HK`. Node URLs reject inline credentials and other query parameters. HTTPS profiles require a certificate pin.
 
 Use separate rule files for the two instances below. Replace the example addresses and configure each [upstream profile](./proxy-setup) with a matching endpoint. Keep each group within the intended region. Unmatched traffic leaves directly from the current instance.
 
@@ -95,8 +101,10 @@ If the group name, ordered list of distinct nodes and automatic mode are unchang
 
 **Protocol and exit precedence**
 
+- HTTP, SOCKS5, Shadowsocks and Trojan can use an active host rewrite while a matching proxy group is still starting. Requests still fail if the chosen group is unavailable or a required subscription has no snapshot.
 - CONNECT merges the HTTPS and tunnel rules before checking the final exit. An explicit `tunnel://` exit takes precedence. An unavailable winning group fails the request.
 - WebSocket uses the WS or WSS exit first and falls back to HTTP or HTTPS rules when no exit was specified. An unavailable proxy blocks the connection. Existing connections retain their original exit.
+- SOCKS5 TCP uses an active host rewrite first. Otherwise an HTTP or HTTPS exit takes priority over the SOCKS5 exit. A missing required subscription or an unavailable winning group blocks the request.
 - SOCKS5 UDP applies an active `host://` rewrite first. If the selected proxy only supports HTTP CONNECT, the datagram is rejected.
 - Shadowsocks and Trojan rewrites use explicit ports first. HTTP and WS default to 80, HTTPS and WSS to 443. A plain `host://` keeps the original port.
 
@@ -159,8 +167,6 @@ For HTTPS path-aware routing, enable TLS interception for the relevant host or u
 
 ## HTTPS upstream proxies
 
-> HTTPS proxy, Shadowsocks and Trojan support requires a build that includes [PR #580](https://github.com/bifrost-proxy/bifrost/pull/580).
-
 ```txt
 example.com proxy-https://user:pass@proxy.example:443
 ```
@@ -205,50 +211,9 @@ Bifrost can accept either protocol on a dedicated listener or use it as an upstr
 - For an absolute HTTPS request such as `GET https://api.example/status HTTP/1.1`, Bifrost establishes TLS with the destination inside the tunnel. It uses the explicit port or defaults to 443, sends the destination DNS name as SNI, and verifies the certificate and hostname. A proxy certificate pin applies only to the proxy.
 - SOCKS5 clients use `UDP ASSOCIATE` to forward datagrams. The Admin traffic list shows the session, request count and upload and download totals. Byte counts include only successfully forwarded payloads.
 
-### Server
+> Server listener startup, cipher tables, multi-user JSON configuration, and Trojan CA fingerprint export are consolidated in [Proxy protocols, accounts and certificates](./proxy-setup). The section below covers client forwarding rules.
 
-Set one or both groups before starting Bifrost. Each listener has its own credentials, separate from `--proxy-user`. These examples accept only local clients. Keep the main management port on loopback.
-
-```sh
-export BIFROST_SS_LISTEN=127.0.0.1:8388
-export BIFROST_SS_METHOD=aes-256-gcm
-export BIFROST_SS_PASSWORD='<shared secret>'
-
-export BIFROST_TROJAN_LISTEN=127.0.0.1:8444
-export BIFROST_TROJAN_NAME=127.0.0.1
-export BIFROST_TROJAN_PASSWORD='<separate shared secret>'
-```
-
-Shadowsocks binds TCP and UDP on the same port. Single-user clients use the server method and password. The Bifrost client sends the target address during connection setup for all supported methods, including Shadowsocks 2022. Applications can wait for a server greeting before sending data.
-
-| Methods | Password |
-| --- | --- |
-| `aes-128-gcm`, `aes-256-gcm`, `chacha20-ietf-poly1305`, `xchacha20-ietf-poly1305` | Shared passphrase |
-| `2022-blake3-aes-128-gcm` | 16 random bytes encoded as Base64 |
-| `2022-blake3-aes-256-gcm`, `2022-blake3-chacha20-poly1305` | 32 random bytes encoded as Base64 |
-
-Trojan carries TCP and UDP over a TLS 1.3 connection. Set `BIFROST_TROJAN_NAME` to the hostname or IP clients use. The server keeps a separate CA under `trojan/` in its data directory and rotates the leaf certificate and private key every 24 hours. Give sing-box clients the public `trojan/ca.crt` through a trusted channel. Keep `ca.key` private.
-
-### Multiple users on one listener
-
-Use a JSON object mapping account names to secrets. Assign a unique, nonempty secret to every account. Bifrost rejects empty maps, duplicate names and repeated credentials. Names label the accounts on the server. A client sends proof of its credential without a separate username field. Restart Bifrost to apply changes, including revocation.
-
-For Shadowsocks 2022, keep the server key in `BIFROST_SS_PASSWORD` and add a separate key for each user. The AES-128 and AES-256 methods support extensible identity headers (EIH). Generate each key independently with `openssl rand -base64 16` for AES-128 or `openssl rand -base64 32` for AES-256. The 2022 ChaCha20 and traditional AEAD methods use single-user authentication.
-
-```sh
-export BIFROST_SS_METHOD=2022-blake3-aes-128-gcm
-export BIFROST_SS_PASSWORD='<server key>'
-export BIFROST_SS_USERS='{"alice":"<alice key>","bob":"<bob key>"}'
-```
-
-For Trojan, replace the single password with the account list. Setting both variables is an error. The CA and rotating server identity are independent of user passwords.
-
-```sh
-unset BIFROST_TROJAN_PASSWORD
-export BIFROST_TROJAN_USERS='{"alice":"<alice password>","bob":"<bob password>"}'
-```
-
-### Client
+### Client forwarding rules
 
 In the rule editor, select the `shadowsocks://` or `trojan://` completion and replace the example host and port with the listener address. These rules match the local listeners above.
 
@@ -280,3 +245,50 @@ export BIFROST_PROXY_TR_PASSWORD='<alice password>'
 Both rules require `?env=PROFILE`. Use the exact endpoint from the rule without its query. Inline credentials are rejected.
 
 For a Bifrost Trojan server, run `openssl x509 -in trojan/ca.crt -outform DER | openssl dgst -sha256` from the server data directory. Set the client pin to `ca-sha256=` followed by the verified digest. This pin survives leaf rotation. A fixed `pin-sha256=` leaf digest requires a client update when the leaf changes.
+
+## `http3` (`h3`)
+
+Enable upstream HTTP/3 attempts for matched HTTPS requests (disabled by default):
+
+```txt
+chatgpt.com http3://
+api.example.com h3://
+```
+
+- Controls only the proxy-to-origin leg; does not enable a downstream UDP/QUIC listener.
+- Applies to HTTPS upstreams. For browser `CONNECT` traffic, TLS interception is generally needed so Bifrost can inspect and forward the decrypted HTTP request over HTTP/3.
+- Falls back to HTTP/1.1 or HTTP/2 if QUIC connection setup fails before sending the upstream request (never retries across protocols after sending starts).
+- Ordinary responses stream immediately without a total download cap; rules requiring a complete body use bounded buffering.
+
+## `upstreamUnsafeSsl`
+
+Skip upstream HTTPS certificate verification only for requests matching the rule, without enabling global `--unsafe-ssl`:
+
+```txt
+internal-api.example.test https://10.37.102.138:8080 upstreamUnsafeSsl://true
+```
+
+- Accepts `true` / `1` / `yes` / `on` (or bare `upstreamUnsafeSsl://`) to enable, and `false` / `0` / `no` / `off` to disable.
+- Affects only proxy-to-upstream TLS validation; client-to-Bifrost trust is unchanged.
+- Unmatched requests retain standard certificate verification.
+
+## `pac`
+
+Execute a Proxy Auto-Config script's `FindProxyForURL(url, host)` function for explicitly matched rules (Bifrost's own Sync, upgrade, relay, and AI calls never read system PAC):
+
+- Embedded block or global Value: `pac://{corp.pac}`
+- Local file: `pac:///path/to/proxy.pac`
+- Remote URL: `pac://https://example.com/proxy.pac`
+- Inline script: `pac://(function FindProxyForURL(url, host) { return "DIRECT"; })`
+
+Supported directives: `DIRECT`, `PROXY host:port`, `HTTP host:port`, and `HTTPS host:port`. When multiple candidates are returned, Bifrost selects the first supported candidate.
+
+## `tunnel`
+
+Redirect a `CONNECT` tunnel target without decrypting HTTPS traffic (also rewrites the upstream destination for plain HTTP requests matching the rule):
+
+```txt
+api.example.com tunnel://127.0.0.1:8443
+```
+
+To match by HTTPS path or inspect/modify decrypted content, use `tlsIntercept://` instead.

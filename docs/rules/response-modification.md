@@ -1,3 +1,5 @@
+> **中文** | [English](../../docs-en/rules/response-modification.md)
+
 # 响应修改规则
 
 本章介绍修改返回给客户端的响应内容的规则。

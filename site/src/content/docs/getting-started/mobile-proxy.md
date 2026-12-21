@@ -5,6 +5,8 @@ editLink: false
 ---
 
 > 此页面由 `docs/mobile-proxy.md` 自动同步生成。
+> **中文** | [English](../en/getting-started/mobile-proxy)
+
 # 移动端连接 PC、Mac 或 Linux 上的 Bifrost
 
 本教程说明如何让 iPhone、iPad、Android 手机或平板，通过 Wi-Fi 连接到运行在 PC、Mac 或 Linux 上的 Bifrost 代理。

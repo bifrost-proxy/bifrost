@@ -1,3 +1,5 @@
+> **中文** | [English](../../docs-en/rules/websocket.md)
+
 # WebSocket 规则
 
 本章介绍 WebSocket 请求的转发和代理规则。

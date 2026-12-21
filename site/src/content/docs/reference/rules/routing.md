@@ -1,6 +1,6 @@
 ---
-title: "路由控制"
-description: "规则路由、转发与代理控制说明。"
+title: "路由与转发"
+description: "独立开关、动态出口、DNS、主机转发、上游代理、HTTP/3、PAC 与隧道控制。"
 editLink: false
 ---
 
@@ -12,6 +12,8 @@ editLink: false
 本章介绍控制请求目标地址和转发方式的规则。
 
 [代理协议、账号与证书配置](./proxy-setup)提供完整的服务端和客户端操作步骤。
+
+[策略中心](./policy-center)支持按加密入口账号绑定路由、生成客户端订阅和回滚发布。
 
 ---
 
@@ -67,7 +69,11 @@ enable://processInfo
 
 关闭后跳过可选的进程查询和后台回填。TLS 应用策略仍可要求查询，同一隧道已取得的信息可能保留，历史记录不重写。PID 仅供诊断，不能用于认证。此开关与[超级性能模式](../cli)相互独立。超级性能模式仍在内存中保留请求元数据和实时流量统计。未解密的 VPN 转发可在 **Network** 用 TCP、UDP、客户端 IP、账号、设备、主机与上下行字节筛选，无需启用进程识别。
 
+临时端口沿用同一实例的启动参数、环境变量和最新默认设置。每个端口按自己加载的规则决定是否识别进程。设置页显示主监听器的生效状态。
+
 ### 动态出口示例
+
+HTTP 和 HTTPS 节点可以指定一份绑定到该端点的[环境配置](#从环境变量读取代理配置)，例如 `hk node://https://proxy.example.net:443?env=HK`。节点 URL 不接受内联凭据或其他查询参数。HTTPS 配置还需要提供证书指纹。
 
 下面是两台机器各自的规则文件。必须把示例地址改为已有代理地址，并按[加密上游配置](./proxy-setup)准备对应的环境变量。地址必须与环境变量中的端点一致。节点组应只包含期望地区的出口。没有匹配转发规则时从当前机器直连。
 
@@ -97,8 +103,10 @@ set://ai select://sg
 
 **协议与出口优先级**
 
+- 普通 HTTP、SOCKS5、Shadowsocks 和 Trojan 请求采用有效的主机改写时，无需等待同一目标匹配的代理组就绪。若实际使用的组不可用或必需的订阅缺少快照，请求仍会失败。
 - CONNECT 先合并 HTTPS 和隧道规则，再检查最终出口。针对该目标的 `tunnel://` 出口优先。如果最终选中的组不可用，请求失败。
 - WebSocket 优先使用 WS 或 WSS 的出口，未指定时沿用 HTTP 或 HTTPS 规则。代理不可用时拒绝连接。已建立的连接保持原出口。
+- SOCKS5 TCP 优先使用生效的主机改写。没有改写时先检查 HTTP 或 HTTPS 规则中的出口，再考虑 SOCKS5 出口。最终选中的组不可用时拒绝请求。必需的订阅未就绪时也拒绝请求。
 - SOCKS5 UDP 先应用有效的 `host://` 改写。如果实际选中的代理只支持 HTTP CONNECT，数据报会被拒绝。
 - Shadowsocks 和 Trojan 入口改写目标时，显式端口优先。`http://`、`ws://` 默认 80，`https://`、`wss://` 默认 443，`host://` 沿用原端口。
 
@@ -240,7 +248,7 @@ api.example.com/v1 https://10.0.0.10:8443
 例如下面的请求：
 
 ```txt
-https://sf16-website-login.neutral.ttwstatic.com/obj/.../component-custom-mix-eu-fest-track-load-comp-index.9230df8f.1.0.1.6642.js?source=cdn
+https://cdn.example.com/obj/.../component-custom-mix-eu-fest-track-load-comp-index.9230df8f.1.0.1.6642.js?source=cdn
 ```
 
 会直接请求：
@@ -329,8 +337,8 @@ pattern https://host:port upstreamUnsafeSsl://true
 ### 示例
 
 ```txt
-qianchuan.jinritemai.com https://10.37.102.138:8080 upstreamUnsafeSsl://true
-qianchuan.jinritemai.com https://10.37.102.138:8080 upstreamUnsafeSsl://true excludeFilter:///account excludeFilter:///api
+internal-api.example.test https://10.37.102.138:8080 upstreamUnsafeSsl://true
+internal-api.example.test https://10.37.102.138:8080 upstreamUnsafeSsl://true excludeFilter:///account excludeFilter:///api
 ```
 
 ### 行为说明
@@ -383,8 +391,6 @@ example.com proxy://user:pass@proxy.com:8080
 ```
 
 ### HTTPS CONNECT 行为
-
-> 本节的 HTTPS 代理、Shadowsocks 和 Trojan 功能需要包含 [PR #580](https://github.com/bifrost-proxy/bifrost/pull/580) 的构建。
 
 使用 `proxy-https://` 选择 HTTPS 代理。以下规则保留目标站的 TLS 连接，并在向代理发送用户名和密码前校验代理证书。
 
@@ -459,50 +465,9 @@ Bifrost 可以在独立端口接收 Shadowsocks 或 Trojan 连接，也可以把
 - 如果客户端直接发送带完整 HTTPS 地址的请求，例如 `GET https://api.example/status HTTP/1.1`，Bifrost 会在隧道内与目标站点建立 TLS 连接。默认使用 443 端口，地址中指定的端口优先。Bifrost 按目标域名发送 SNI，并校验证书和主机名。上游代理的证书指纹只用于验证代理。
 - SOCKS5 客户端通过 `UDP ASSOCIATE` 转发数据报。可在管理界面的流量列表查看会话、请求次数以及成功转发的上行和下行数据量。字节统计只包含有效载荷。
 
-### 服务端
+> 服务端监听端口、加密方法表、多用户配置与 Trojan CA 指纹获取步骤已统一收敛至[代理协议、账号与证书配置](./proxy-setup)，下文仅说明客户端转发规则写法。
 
-启动 Bifrost 前，按需设置以下一组或两组环境变量。各监听端口使用独立凭据，与 `--proxy-user` 分开。示例仅接受本机连接，请将管理端口也绑定到回环地址。
-
-```sh
-export BIFROST_SS_LISTEN=127.0.0.1:8388
-export BIFROST_SS_METHOD=aes-256-gcm
-export BIFROST_SS_PASSWORD='<shared secret>'
-
-export BIFROST_TROJAN_LISTEN=127.0.0.1:8444
-export BIFROST_TROJAN_NAME=127.0.0.1
-export BIFROST_TROJAN_PASSWORD='<separate shared secret>'
-```
-
-Shadowsocks 在同一端口监听 TCP 和 UDP。单用户客户端使用与服务端相同的加密方法和密码。Bifrost 客户端在建立连接时发送目标地址，所有支持的加密方法（包括 Shadowsocks 2022）均允许应用先接收服务端的欢迎消息。
-
-| 加密方法 | 密码格式 |
-| --- | --- |
-| `aes-128-gcm`, `aes-256-gcm`, `chacha20-ietf-poly1305`, `xchacha20-ietf-poly1305` | 双方约定的口令 |
-| `2022-blake3-aes-128-gcm` | 16 个随机字节的 Base64 编码 |
-| `2022-blake3-aes-256-gcm`, `2022-blake3-chacha20-poly1305` | 32 个随机字节的 Base64 编码 |
-
-Trojan 通过 TLS 1.3 连接传输 TCP 和 UDP 流量。将 `BIFROST_TROJAN_NAME` 设为客户端连接时使用的主机名或 IP。服务端在数据目录的 `trojan/` 下保存独立的 CA，每 24 小时轮换一次叶证书和私钥。请通过可信渠道将公开证书 `trojan/ca.crt` 交给 sing-box 客户端，妥善保管 `ca.key`。
-
-### 同一端口配置多个用户
-
-用 JSON 对象将账号名映射到各自的凭据。每个账号的凭据都必须非空且唯一。Bifrost 会拒绝空对象、重名账号和重复凭据。账号名仅用于服务端标识，客户端只需证明自己持有凭据，无需另传用户名。修改或撤销账号后，请重启 Bifrost 使配置生效。
-
-Shadowsocks 2022 的 AES-128 和 AES-256 方法支持扩展身份头（EIH）。在 `BIFROST_SS_PASSWORD` 中保留服务端密钥，另为每个用户生成独立密钥。AES-128 使用 `openssl rand -base64 16`，AES-256 使用 `openssl rand -base64 32`。2022 系列的 ChaCha20 和传统 AEAD 方法仅支持单用户。
-
-```sh
-export BIFROST_SS_METHOD=2022-blake3-aes-128-gcm
-export BIFROST_SS_PASSWORD='<server key>'
-export BIFROST_SS_USERS='{"alice":"<alice key>","bob":"<bob key>"}'
-```
-
-Trojan 多用户模式使用账号列表替代单用户密码。同时设置两个变量会报错。修改用户密码不会影响 CA 和服务端证书轮换。
-
-```sh
-unset BIFROST_TROJAN_PASSWORD
-export BIFROST_TROJAN_USERS='{"alice":"<alice password>","bob":"<bob password>"}'
-```
-
-### 客户端
+### 客户端转发规则
 
 在规则编辑器中选择 `shadowsocks://` 或 `trojan://` 补全，再将示例地址和端口改为实际监听地址和端口。以下规则对应上面的本机配置。
 
@@ -544,7 +509,7 @@ export BIFROST_PROXY_TR_PASSWORD='<alice password>'
 支持的 PAC 来源：
 
 - 规则文件内嵌值或全局 Values：`pac://{corp.pac}`
-- 本地文件：`pac:///Users/me/proxy.pac`
+- 本地文件：`pac:///path/to/proxy.pac`
 - 远程 URL：`pac://https://example.com/proxy.pac`
 - 短内联脚本：`pac://(function FindProxyForURL(url, host) { return "DIRECT"; })`
 

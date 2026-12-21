@@ -1,4 +1,4 @@
-> Language: **English** | [中文](../docs/client-admin.md)
+> **English** | [中文](../docs/client-admin.md)
 
 # Client Remote Administration Guide
 

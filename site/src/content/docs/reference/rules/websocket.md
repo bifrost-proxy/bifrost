@@ -1,10 +1,12 @@
 ---
-title: "WebSocket"
-description: "WebSocket 相关规则与使用说明。"
+title: "WebSocket 规则"
+description: "WebSocket 协议转发、路径拼接与隧道处理说明。"
 editLink: false
 ---
 
 > 此页面由 `docs/rules/websocket.md` 自动同步生成。
+> **中文** | [English](../../en/reference/rules/websocket)
+
 # WebSocket 规则
 
 本章介绍 WebSocket 请求的转发和代理规则。

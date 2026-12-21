@@ -1,3 +1,5 @@
+> **中文** | [English](../docs-en/cli-quick-start.md)
+
 # CLI 快速开始
 
 本文档不是完整命令清单，而是按“我现在想完成什么事”来选择 Bifrost CLI 路径。完整参数、所有子命令和变量说明见 [CLI 详细命令](./cli.md)；规则语法见 [规则语法](./rule.md)、[匹配器](./pattern.md)、[操作符说明](./operation.md)。
@@ -215,8 +217,9 @@ example.com/api
 192.168.0.0/16
 /pattern/i
 *.example.com
-!*.internal.example.com
 ```
+
+> 需要从正向规则中排除子集时优先使用 `excludeFilter://`；`!` 前缀用于阻止同协议其他规则在特定目标上生效（详见[匹配模式](./pattern.md)）。
 
 过滤器和规则属性：
 

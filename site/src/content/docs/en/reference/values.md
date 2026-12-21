@@ -5,7 +5,7 @@ editLink: false
 ---
 
 > This page is automatically synced from `docs-en/values.md`.
-> Language: **English** | [中文](../../reference/values)
+> **English** | [中文](../../reference/values)
 
 # Values Guide
 
@@ -21,7 +21,7 @@ Each key maps to one file; the file content is the value.
 
 ## Rule References
 
-> ℹ️ `{key}` resolves both **embedded value blocks defined in the same rule file** and **global Values created with `bifrost value add`** (verified on the real `bifrost start` path: `resBody://{myval}` emits the stored value). Note `file://`/`tpl://` treat their value as a file path, so to emit a value as content use a content op like `resBody://{key}`, not `file://{key}`.
+> `{key}` resolves both **embedded value blocks defined in the same rule file** and **global Values created with `bifrost value add`** (for example, `resBody://{myval}` returns the stored content). Because `file://` and `tpl://` treat their value as a file path, use a content protocol such as `resBody://{key}` when returning a Value as a response body.
 
 Define the value as an embedded block in the rule file and reference it with `{name}`:
 
@@ -32,6 +32,23 @@ Mozilla/5.0 (iPhone; CPU iPhone OS 16_6 like Mac OS X)
 pattern ua://{ua.txt}
 ````
 
+Embedded blocks also work for response bodies and multi-line headers:
+
+````txt
+``` mockResponse
+{"ec":0,"data":"mocked"}
+```
+pattern resBody://{mockResponse}
+````
+
+````txt
+``` customHeaders
+X-Injected: from-value
+```
+pattern host://127.0.0.1:3000 resHeaders://{customHeaders}
+````
+
+Guidance: keep short values inline, use embedded rule-file blocks for multi-line values belonging to one rule file, and reserve global Values for large payloads or configuration shared across many rules. See [Operations & Templates](./operations) and [Rule Engine & Syntax](./rule-engine) for details.
 ## CLI Management
 
 ```bash
@@ -47,7 +64,7 @@ The canonical subcommands are `list`, `show`, `add`, `update`, `delete`, and `im
 
 ## Script Access
 
-Scripts are meant to read Values from `ctx.values`:
+The script sandbox populates `ctx.values` from global Values (`ctx` exposes `requestId`, `scriptName`, `scriptType`, `phase`, `values`, and `matchedRules`):
 
 ```javascript
 var token = ctx.values["API_TOKEN"];
@@ -56,4 +73,4 @@ if (token) {
 }
 ```
 
-> ℹ️ `ctx.values` is populated from global Values (verified, 0.0.96, real `bifrost start` path): after `bifrost value add API_TOKEN ...`, a script reads it via `ctx.values["API_TOKEN"]` and it appears in `Object.keys(ctx.values)`. The example above works as written.
+After running `bifrost value add API_TOKEN ...`, scripts can read `ctx.values["API_TOKEN"]` directly. See [Scripts Management and Development Guide](./scripting) for more scripting details.

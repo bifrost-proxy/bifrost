@@ -1,10 +1,12 @@
 ---
-title: "Breakpoint 使用手册"
-description: "从 docs/breakpoint.md 自动同步生成的 Breakpoint 使用手册 文档。"
+title: "Breakpoint 断点调试"
+description: "在转发 HTTP 流量时暂停、检查、编辑并恢复匹配的请求或响应。"
 editLink: false
 ---
 
 > 此页面由 `docs/breakpoint.md` 自动同步生成。
+> **中文** | [English](../en/reference/breakpoint)
+
 # Breakpoint 使用手册
 
 Breakpoint 用于在 Bifrost 转发 HTTP 流量时暂停指定 request 或 response。暂停后可以查看并修改 headers/body，再继续放行。它适合临时调试接口、验证上游入参、模拟下游响应、排查鉴权/header 问题，或在不改业务代码的情况下验证请求和响应改写效果。
@@ -119,7 +121,7 @@ Breakpoint Auto-Resume Timeout 位于 `Settings -> Performance`。
 启用或关闭全局 Breakpoint 门禁：
 
 ```bash
-curl -sS -X POST http://127.0.0.1:8800/_bifrost/api/breakpoint/settings \
+curl -sS -X POST http://127.0.0.1:9900/_bifrost/api/breakpoint/settings \
   -H 'Content-Type: application/json' \
   --data '{"enabled":true,"max_body_bytes":1048576}'
 ```
@@ -127,7 +129,7 @@ curl -sS -X POST http://127.0.0.1:8800/_bifrost/api/breakpoint/settings \
 修改 Auto-Resume Timeout：
 
 ```bash
-curl -sS -X PUT http://127.0.0.1:8800/_bifrost/api/config/performance \
+curl -sS -X PUT http://127.0.0.1:9900/_bifrost/api/config/performance \
   -H 'Content-Type: application/json' \
   --data '{"breakpoint_timeout_ms":30000}'
 ```
@@ -135,7 +137,7 @@ curl -sS -X PUT http://127.0.0.1:8800/_bifrost/api/config/performance \
 恢复一个暂停项：
 
 ```bash
-curl -sS -X POST http://127.0.0.1:8800/_bifrost/api/breakpoint/resume \
+curl -sS -X POST http://127.0.0.1:9900/_bifrost/api/breakpoint/resume \
   -H 'Content-Type: application/json' \
   --data '{
     "request_id": "REQ-xxxx",
@@ -150,7 +152,7 @@ curl -sS -X POST http://127.0.0.1:8800/_bifrost/api/breakpoint/resume \
 页面刷新或 push 重连后可查询当前暂停项：
 
 ```bash
-curl -sS http://127.0.0.1:8800/_bifrost/api/breakpoint/pending
+curl -sS http://127.0.0.1:9900/_bifrost/api/breakpoint/pending
 ```
 
 ## 常见问题

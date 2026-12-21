@@ -1,75 +1,132 @@
-> Language: **English** | [中文](../docs/scripts.md)
+> **English** | [中文](../docs/scripts.md)
 
 # Scripts Management and Development Guide
 
-The Admin UI Scripts module manages request, response, streaming response, decode, and parser scripts. Scripts are stored on disk and executed by the QuickJS sandbox. For rules generated or shared through a CLI or AI, prefer inline script blocks in the rule itself; the Scripts page is intended primarily for interactive tests, manual editing, and reusable local named scripts.
+This guide covers the Admin UI **Scripts** module (creating, saving, organizing, and testing scripts), runtime objects, common code recipes, and QuickJS sandbox configuration.
+
+> For rule-side syntax (`reqScript://`, `resScript://`, `resStreamScript://`, `decode://`, `bp://`), see the [Script Rules reference](./rules/scripts.md). For rules generated or shared through CLI or AI, prefer inline script blocks inside the rule file; use the Scripts page primarily for interactive testing, manual editing, and reusable local named scripts.
 
 ## Script Types
 
-1. Request Script: runs before forwarding to upstream and can modify method, headers, or body.
-2. Response Script: runs after receiving upstream response and can modify status, headers, or body.
-3. Streaming Response Script: runs through `resStreamScript://` and incrementally transforms or mocks true SSE output without collecting the response.
-4. Decode Script: decodes, redacts, or formats body content before display and persistence.
-5. Parser Script: used with `bp://...` and `decode://bp` for binary protocol parsing. It affects stored and displayed traffic, not the actual client/upstream stream.
+1. **Request Script**: runs before forwarding upstream and can modify method, headers, or body.
+2. **Response Script**: runs after receiving the upstream response and can modify status, statusText, headers, or body.
+3. **Streaming Response Script**: attached via `resStreamScript://` to transform upstream SSE events incrementally or emit mock SSE streams without buffering the entire response.
+4. **Decode Script**: decodes, redacts, or formats request/response bodies prior to display and persistence.
+5. **Parser Script**: invoked via `bp://...` + `decode://bp` for binary protocol parsing. It affects stored/displayed traffic and search, never the live client/upstream wire stream.
 
-## Naming
+The Admin UI Scripts page organizes files into four storage categories: `request`, `response` (shared by normal and streaming response scripts), `decode`, and `parser`, managed via `/_bifrost/api/scripts/*`. Streaming scripts using `stream.mode` must be verified with a `resStreamScript://` rule against real SSE traffic rather than full-body Response Script dry runs.
 
-Script names map to `{data_dir}/scripts/{type}/{name}.js`. Names may include `/` for directory hierarchy. They must be non-empty, at most 128 characters, must not start or end with `/`, must not contain `..` or `//`, and may only use letters, digits, `-`, `_`, and `/`.
+## Creating, Naming, and Testing in Admin UI
 
-## Runtime Objects
+1. Open **Scripts** in the Admin UI and click `Req`, `Res`, or `Dec` to create a script from a default template.
+2. Script names map to `{data_dir}/scripts/{type}/{name}.js` (default `data_dir` is `~/.bifrost`, overridable via `BIFROST_DATA_DIR`), where `type` is `request`, `response`, `decode`, or `parser`. Remote parser caches are stored in `{data_dir}/scripts/_remote-cache/parser/`.
+3. Names may include `/` for nested folders, must be 1–128 characters, must not start or end with `/`, must not contain `..` or `//`, and may only contain ASCII letters, digits, `-`, `_`, and `/`.
+4. Use the built-in test runner to inspect `log.debug/info/warn/error` output and mutations. QuickJS execution is strictly synchronous (`async/await` is not supported).
 
-- `ctx`: request id, script name, script type, Values, matched rules, and phase.
-- `log` / `console`: logs visible in the UI.
-- `file`: sandboxed file API.
-- `net`: optional network API with limits.
-- `request` / `response`: phase-specific mutable traffic objects.
+## Runtime Objects and Limits
 
-QuickJS execution is synchronous; `async/await` is not supported.
+### Common Globals
 
-## Streaming Responses with `resStreamScript`
+- `ctx`: execution context (`requestId`, `scriptName`, `scriptType`, `values`, `matchedRules`, `phase`).
+- `log` / `console`: structured logging (`log.debug`, `log.info`, `log.warn`, `log.error`).
+- `file`: sandboxed file API restricted to `sandbox_dir` and `allowed_dirs` (`readText`, `writeText`, `appendText`, `exists`, `remove`, `listDir`). Check `file.enabled` before use.
+- `net`: optional HTTP/HTTPS client (`net.fetch(url, optionsJson)`). Check `net.enabled` before use.
 
-Use `resStreamScript://{script_name}` or an inline rule block when an SSE response must remain incremental. Each HTTP response stream gets its own persistent QuickJS context, so top-level variables and closures survive across events in the same stream while separate requests remain isolated.
+### Phase-Specific Globals
 
-Two true streaming modes are available:
+- **Request Script (`request`)**: mutable `request.method`, `request.headers`, `request.body`; read-only snapshots `url`, `host`, `path`, `protocol`, `clientIp`, `clientApp`.
+- **Response Script (`response`)**: mutable `response.status`, `response.statusText`, `response.headers`, `response.body`; read-only snapshot `response.request`.
+- **Streaming Response Script (`stream`)**: persistent per-stream QuickJS context with `stream.mode` (`"transform"` or `"mock"`), `stream.onEvent`, `stream.next`, and `stream.onEnd`. See [Script Rules](./rules/scripts.md#true-sse-streaming-with-resstreamscript) for full API details, return shapes, and backpressure limits.
+- **Decode & Parser Scripts**: inspect `ctx.phase` (`"request"`, `"response"`, `"websocket_send"`, `"websocket_recv"`). Binary/large-body helpers expose `bodyHex`, `bodyBase64`, `bodySize`, `bodyHexTruncated`, and `bodyTextTruncated`. Output results by assigning `ctx.output = { code: "0", data: "...", msg: "" }` (do **not** use top-level `return`, because scripts are evaluated at top level rather than inside a function wrapper).
 
-- **Transform** requires an upstream `Content-Type: text/event-stream` response. Bifrost calls `stream.onEvent(event)` for each complete SSE event and sends the returned output immediately, without waiting for upstream EOF or `[DONE]`.
-- **Mock** calls `stream.next()` repeatedly. Each result is sent before the optional `delayMs` is applied, so the response is not pre-generated or buffered as a complete body.
+## Common Recipes
 
-Transform example:
-
-```javascript
-stream.mode = "transform";
-let index = 0;
-
-stream.onEvent = (event) => {
-  index += 1;
-  return {
-    event: "mapped.delta",
-    data: JSON.stringify({ index, upstream: event.data }),
-  };
-};
-
-stream.onEnd = () => "data: [DONE]\n\n";
-```
-
-Mock example:
+### Request: Inject Auth and Tracing Headers
 
 ```javascript
-stream.mode = "mock";
-let index = 0;
+request.headers["X-Request-ID"] = ctx.requestId;
 
-stream.next = () => {
-  index += 1;
-  return {
-    output: { event: "mock.delta", data: String(index) },
-    delayMs: 100,
-    done: index === 3,
-  };
-};
+var apiToken = ctx.values["API_TOKEN"];
+if (apiToken) {
+  request.headers["Authorization"] = "Bearer " + apiToken;
+}
+log.info("request prepared", request.method, request.url);
 ```
 
-`stream.next()`, `stream.onEvent(event)`, and `stream.onEnd()` may return a raw SSE string, an SSE event object, an array, a step object with `output` / `outputs`, or `null` / `undefined` for no output. A complete input event is limited to 16 MiB; oversize events and callback failures after streaming starts produce an explicit SSE error instead of silent truncation.
+### Request / Response: Case-Insensitive JSON Mutation or Redaction
 
-Streaming callbacks remain synchronous and do not support `async/await`. The sandbox `timeout_ms` restarts for each JavaScript callback and limits only that callback's CPU time; time spent waiting for the next upstream event does not accumulate. A matched result may contain only one `resStreamScript`, and it cannot be combined with `resScript`, which collects the complete body.
+```javascript
+function getHeader(headers, name) {
+  var target = String(name || "").toLowerCase();
+  for (var k in headers) {
+    if (String(k).toLowerCase() === target) return headers[k];
+  }
+  return "";
+}
 
-See the [Script Rules reference](./rules/scripts.md) for inline blocks, event fields, return shapes, response headers, and composition limits.
+var ct = getHeader(response.headers, "content-type");
+if (response.body && String(ct).toLowerCase().includes("application/json")) {
+  try {
+    var data = JSON.parse(response.body);
+    if (data && data.token) data.token = "***";
+    if (data && data.password) data.password = "***";
+    response.body = JSON.stringify(data);
+  } catch (e) {
+    log.error("json parse failed:", e.message);
+  }
+}
+```
+
+### Decode: Safe Text Preview
+
+```javascript
+var text = ctx.phase === "request"
+  ? (request.body || "")
+  : ((response && response.body) ? response.body : "");
+
+ctx.output = { code: "0", data: text, msg: "" };
+```
+
+### Using `file` and `net` Safely
+
+```javascript
+if (file.enabled) {
+  file.appendText("state/trace.log", ctx.requestId + "\n");
+}
+
+if (net.enabled) {
+  // net.fetch requires two arguments: URL and options JSON string (pass "{}" when no options are needed).
+  var resp = JSON.parse(net.fetch("https://httpbin.org/get", "{}"));
+  log.info("net status:", resp.status);
+}
+```
+
+## Sandbox Configuration and Security
+
+Sandbox settings live under `[sandbox]` in `~/.bifrost/config.toml` and can also be viewed or updated live via the gear icon in the Scripts page or `GET/PUT /_bifrost/api/config/sandbox`:
+
+```toml
+[sandbox.file]
+sandbox_dir = "_sandbox"          # Relative to scripts/ or an absolute path
+allowed_dirs = []                 # Optional absolute paths allowed for read/write
+max_bytes = 1048576               # 1 MiB per file read/write
+
+[sandbox.net]
+enabled = true
+timeout_ms = 5000                 # 5s per request
+max_request_bytes = 262144        # 256 KiB
+max_response_bytes = 1048576      # 1 MiB
+
+[sandbox.limits]
+timeout_ms = 10000                # 10s CPU execution timeout
+max_memory_bytes = 33554432       # 32 MiB QuickJS heap limit
+max_decode_input_bytes = 2097152  # 2 MiB decode input limit
+max_decompress_output_bytes = 10485760 # 10 MiB decompression cap (zip-bomb guard)
+```
+
+Security recommendations:
+
+- Store secrets in Values and read them through `ctx.values[...]` instead of hardcoding credentials in scripts.
+- Restrict or disable `sandbox.net` when scripts do not need outbound HTTP calls.
+- Relative file paths reject `..`; absolute paths are limited to `allowed_dirs`.
+- Use `bodyHex` and truncation flags for large or binary payloads to avoid hitting `timeout_ms` or `max_memory_bytes`.

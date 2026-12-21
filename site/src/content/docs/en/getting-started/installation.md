@@ -1,11 +1,11 @@
 ---
 title: "Installation and Startup"
-description: "Install and start Bifrost using the English documentation path."
+description: "Install and start Bifrost via CLI, desktop app, or source build, plus Admin UI and uninstall steps."
 editLink: false
 ---
 
 > This page is automatically synced from `docs-en/getting-started.md`.
-> Language: **English** | [中文](../../getting-started/installation)
+> **English** | [中文](../../getting-started/installation)
 
 # Installation and Startup
 
@@ -113,35 +113,26 @@ Click the installer that matches your device. The page uses the current release 
 
 <p class="desktop-download-status" data-vp-download-message>Preparing current release links...</p>
 
-### macOS Install
-
-1. Open the downloaded `.dmg`.
-2. Drag `Bifrost.app` to `Applications`.
-3. Launch Bifrost from `Applications` or Launchpad.
-4. If macOS warns that the app was downloaded from the internet, confirm that you want to open it. If Gatekeeper blocks an unsigned build, allow it from `System Settings -> Privacy & Security`.
-
-### Windows Install
-
-1. Double-click the downloaded `.msi`.
-2. Follow the installer.
-3. Launch `Bifrost` from the Start menu.
-4. If Windows SmartScreen warns about an unknown publisher, continue only after confirming the file came from the official `bifrost-proxy/bifrost` GitHub Releases page.
-
 ### First Launch Checklist
 
-The desktop app starts the bundled `bifrost` backend inside the app and opens the local management interface. On first launch it checks and installs the Bifrost CA asynchronously; for HTTPS inspection, confirm that the CA is trusted by the system. The default data directory remains `~/.bifrost`.
+The desktop app starts the bundled `bifrost` backend inside the app and opens the local management interface. On first launch it checks and installs the Bifrost CA asynchronously; for HTTPS inspection, confirm that the CA is trusted by the system. The default data directory remains `~/.bifrost`, shared with the CLI by default.
 
 To make Bifrost available from terminals and AI coding tools after a desktop-first install, open Settings in the desktop app and click `Install CLI & Skills` in `Desktop Proxy Core`.
 
-For the full desktop installation, update, uninstall, and source build guide, see [`desktop.md`](./desktop).
-
-To connect a phone or tablet to Bifrost on this computer, continue with [`mobile-proxy.md`](./mobile-proxy).
+For full macOS/Windows installation steps, updates, uninstallation, and source builds, see [Desktop Installation and Build](./desktop).
+To connect a phone or tablet to Bifrost on this computer, continue with [Connect a Mobile Device to Bifrost](./mobile-proxy).
 
 ## Verify Installation
 
 ```bash
 command -v bifrost
 bifrost --version
+```
+
+If `bifrost` is not on `PATH` yet, you can run it from a source checkout:
+
+```bash
+cargo run -p bifrost-cli -- --version
 ```
 
 ## Start the Proxy
@@ -159,11 +150,14 @@ bifrost -p 9900 --socks5-port 1080 start
 # Intercept TLS by domain
 bifrost start --intercept-include "*.api.local"
 
+# Intercept TLS by application
+bifrost start --app-intercept-include "*Chrome,*curl"
+
 # Foreground mode for live logs
 bifrost start
 ```
 
-`bifrost start -d` starts Bifrost as a background service and enables the system proxy by default, so browsers and desktop apps can enter Bifrost without extra configuration. TLS interception is opt-in; prefer domain allowlists, app allowlists, or rule-level `tlsIntercept://` instead of global interception. `--no-system-proxy` is for CI, test sandboxes, or explicit diagnostics where you do not want Bifrost to change system networking; it is not the normal first-run path.
+`bifrost start -d` starts Bifrost as a background service and enables the system proxy by default, so browsers and desktop apps can enter Bifrost without extra configuration. TLS interception is opt-in; prefer domain allowlists, app allowlists, or rule-level `tlsIntercept://` instead of global `--intercept`. Exclude SSL-pinning apps with `--app-intercept-exclude`, `--intercept-exclude`, or rule-level `tlsPassthrough://`. The default access-control mode is `interactive` (loopback allowed directly; non-loopback clients require approval, a whitelist entry, or explicit `--allow-lan` / `--access-mode`). `--no-system-proxy` is for CI, test sandboxes, or explicit diagnostics where you do not want Bifrost to change system networking; it is not the normal first-run path.
 
 ## Admin UI
 
@@ -173,7 +167,23 @@ After startup, open:
 http://127.0.0.1:9900/_bifrost/
 ```
 
-Common API roots include `/_bifrost/api/rules/*`, `/_bifrost/api/values/*`, `/_bifrost/api/traffic/*`, `/_bifrost/api/scripts/*`, and `/_bifrost/api/replay/*`.
+Common endpoints:
+
+| Path | Description |
+| --- | --- |
+| `/_bifrost/` | Web UI |
+| `/_bifrost/api/rules/*` | Rule management API |
+| `/_bifrost/api/values/*` | Values API |
+| `/_bifrost/api/traffic/*` | Traffic API |
+| `/_bifrost/api/scripts/*` | Scripts API |
+| `/_bifrost/api/replay/*` | Request replay API |
+
+Notes:
+
+- The Admin UI is restricted to `127.0.0.1` and `localhost` by default.
+- To connect a phone, tablet, or LAN browser and verify access control and CA trust, use `Settings -> Certificate -> Availability Check`; see [Connect a Mobile Device to Bifrost](./mobile-proxy).
+- For direct remote administration or a dedicated HTTPS admin listener, see [Client Remote Administration](../reference/client-admin).
+- Incremental SSE stream subscription is available at `/_bifrost/api/traffic/{id}/sse/stream?from=begin`.
 
 In **Settings → Performance**, change **Record client process by default** and check the effective mode and source. Start once with `bifrost start --process-attribution policy-only` to reduce process lookups or save `disable://processInfo` on its own line under **Rules** for a global override. See the [user guide](../reference/cli) and [rules reference](../reference/rules/routing).
 
@@ -184,6 +194,15 @@ In **Settings → Performance**, change **Record client process by default** and
 | `BIFROST_DATA_DIR` | Data directory | `~/.bifrost` |
 | `RUST_LOG` | Logging level and filters | `info` |
 | `WEB_PORT` | Web UI development server port | `3000` |
+
+Example:
+
+```bash
+RUST_LOG=debug bifrost start
+RUST_LOG=bifrost_proxy=debug,info bifrost start
+```
+
+For everyday debugging, avoid creating extra `BIFROST_DATA_DIR` directories. Prefer starting one main service and isolating tasks with `bifrost port bind ...`; use a temporary data directory only for automated tests, concurrent experiments, or destructive config validation.
 
 ## Uninstall
 

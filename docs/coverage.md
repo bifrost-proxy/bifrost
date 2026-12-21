@@ -1,3 +1,5 @@
+> **中文** | [English](../docs-en/coverage.md)
+
 # 测试覆盖率机制
 
 本文档说明 Bifrost 如何在**完整测试金字塔**（单元测试、集成测试、端到端
@@ -7,6 +9,9 @@
 ## TL;DR
 
 ```bash
+# 0. 本地提交前低成本增量预检（仅插桩变更 crate，检查 changed-lines 90% 门禁）：
+make coverage-changed
+
 # 1. 度量全部（单元 + 集成），合并、输出 JSON、强制下限，
 #    并精确打印需要补测的位置：
 bash scripts/ci/coverage-all.sh --json --gate --gaps

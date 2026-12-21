@@ -1,10 +1,12 @@
 ---
-title: "状态跳转"
-description: "状态码控制、重定向和响应分支能力。"
+title: "状态码与重定向"
+description: "合成状态码、响应状态码替换与 URL 重定向能力。"
 editLink: false
 ---
 
 > 此页面由 `docs/rules/status-redirect.md` 自动同步生成。
+> **中文** | [English](../../en/reference/rules/status-redirect)
+
 # 状态码与重定向规则
 
 本章介绍控制 HTTP 状态码和重定向行为的规则。

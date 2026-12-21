@@ -11,6 +11,7 @@ import {
   sourceToTargetMap,
   syncDocs,
 } from "./docs-sync-lib.mjs";
+import { collectDocsSyncErrors } from "./verify-docs-sync.mjs";
 import { collectSiteLinkErrors } from "./verify-site-links.mjs";
 
 async function withFixture(files, callback) {
@@ -240,6 +241,24 @@ test("collectSiteLinkErrors reports missing local site targets", async () => {
       assert.equal(errors.length, 2);
       assert.match(errors[0], /reference\/missing/);
       assert.match(errors[1], /without configured base path/);
+    },
+  );
+});
+
+test("collectDocsSyncErrors enforces bidirectional Chinese and English parity", async () => {
+  await withFixture(
+    {
+      "docs/README.md": "# Docs",
+      "docs-en/README.md": "# Docs",
+      "docs-en/orphan.md": "# Orphan",
+    },
+    async (root) => {
+      const output = path.join(root, "site", "src", "content", "docs");
+      await syncDocs({ root, docsOutputRoot: output });
+
+      const { errors } = collectDocsSyncErrors({ root, docsOutputRoot: output });
+      assert.equal(errors.length, 1);
+      assert.match(errors[0], /missing Chinese counterpart for docs-en\/orphan\.md/);
     },
   );
 });

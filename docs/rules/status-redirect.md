@@ -1,3 +1,5 @@
+> **中文** | [English](../../docs-en/rules/status-redirect.md)
+
 # 状态码与重定向规则
 
 本章介绍控制 HTTP 状态码和重定向行为的规则。

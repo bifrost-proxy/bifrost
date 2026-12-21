@@ -1,10 +1,12 @@
 ---
 title: "Agent Skill 安装说明"
-description: "Bifrost Agent Skill 的安装方式与使用入口。"
+description: "Bifrost Agent Skill 的安装方式、远程模式边界与使用入口。"
 editLink: false
 ---
 
 > 此页面由 `docs/agent-skill.md` 自动同步生成。
+> **中文** | [English](../en/reference/agent-skill)
+
 # Agent Skill 安装说明
 
 Bifrost 提供标准 `SKILL.md` 技能文件，让支持 Agent Skills 的 AI 编程助手自动掌握 bifrost CLI 的操作能力。

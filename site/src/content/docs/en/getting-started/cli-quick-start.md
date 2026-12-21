@@ -5,7 +5,7 @@ editLink: false
 ---
 
 > This page is automatically synced from `docs-en/cli-quick-start.md`.
-> Language: **English** | [中文](../../getting-started/cli-quick-start)
+> **English** | [中文](../../getting-started/cli-quick-start)
 
 # CLI Quick Start
 
@@ -148,3 +148,90 @@ After a channel connects, Bifrost sends an online notification followed by runne
 ## Agent Collaboration
 
 Install Bifrost skills, capture the real traffic chain, then let an agent summarize URLs, methods, headers, cookies, bodies, status codes, and ordering. Manually remove sensitive tokens and personal data before publishing reusable skills.
+
+## Isolate Multiple Apps or Tasks on One Service
+
+Keep one long-running main service and bind dedicated temporary ports per app or agent task so certificates, Web UI, and traffic storage stay shared while rules remain strictly isolated:
+
+```bash
+bifrost start -d
+bifrost port bind --port 18881 --rule-text "app-a.example.com tlsIntercept:// host://127.0.0.1:3001"
+bifrost port bind --port 18882 --rule-text "app-b.example.com tlsIntercept:// host://127.0.0.1:3002"
+bifrost traffic list --listener-port 18881 --limit 50
+bifrost port active 18881
+bifrost port destroy 18881
+```
+
+Temporary ports automatically inherit the global `Default` rule plus their explicit `port bind` / `port update` rules; they do not inherit other main-port enabled rules.
+
+## Access Control and Whitelist
+
+For LAN access, prefer `interactive` approval or `whitelist` over `allow_all`:
+
+```bash
+bifrost start --access-mode whitelist --whitelist "192.168.1.100,10.0.0.0/8"
+bifrost whitelist status
+bifrost whitelist add 192.168.1.101
+bifrost whitelist pending
+bifrost whitelist approve <ip>
+```
+
+## Remote Operations (`bifrost remote`)
+
+Use `bifrost remote` (Relay + pairing/SSH key + explicit grants) for remote file access, script execution, and authorized shell commands:
+
+```bash
+bifrost setting ssh-key create --label "dev-mac" --output ./bifrost-device.key
+bifrost remote conn up <pair-code>
+bifrost remote conn up --ssh-key ./bifrost-device.key --label "dev-mac"
+bifrost remote conn status
+
+bifrost remote traffic list --limit 20
+bifrost remote file read README.md --cwd /path/to/repo
+bifrost remote file find "TODO" --path src --cwd /path/to/repo
+bifrost remote run --script-file ./smoke.py --interpreter python3 --cwd /path/to/repo -- --json
+bifrost remote exec -- bifrost status
+```
+
+When multiple remote targets are connected, pass `bifrost remote --client-id <id> <subcommand>` or set `BIFROST_REMOTE_CLIENT_ID`. For long-running commands, pass `--detach` and follow with `bifrost remote job watch <call_id> --output-file <log>`. Remember that `bifrost setting ...` always configures the **local** machine; run `bifrost remote exec -- bifrost setting ...` to inspect or change remote policies.
+
+## Backup, Import/Export, Sync, and Completions
+
+```bash
+bifrost export rules local-api -o ./rules.bifrost
+bifrost export values -o ./values.bifrost
+bifrost import ./rules.bifrost
+
+bifrost sync status
+bifrost login --token "$BIFROST_SYNC_TOKEN"
+bifrost sync run
+
+bifrost completions zsh
+```
+
+## Command Aliases and Environment Variables
+
+| Alias | Canonical Command |
+| --- | --- |
+| `st` | `status` |
+| `cfg` | `config` |
+| `sp` | `system-proxy` |
+| `val` | `value` |
+| `wl` | `whitelist` |
+| `comp` | `completions` |
+
+| Variable | Description |
+| --- | --- |
+| `BIFROST_DATA_DIR` | Custom data directory (defaults to `~/.bifrost`) |
+| `RUST_LOG` | Log level/module filter (overrides `-l/--log-level`), e.g. `RUST_LOG=bifrost_proxy=debug,info` |
+| `NO_COLOR` / `FORCE_COLOR` | Disable or force ANSI color output |
+| `HTTP_PROXY` / `HTTPS_PROXY` / `NO_PROXY` | Proxy settings used by outbound CLI requests |
+
+## Further Reading
+
+- [CLI Command Reference](../reference/cli)
+- [Installation and Startup](./installation)
+- [Rule Engine & Syntax](../reference/rule-engine)
+- [Matching Patterns](../reference/patterns)
+- [Operations & Templates](../reference/operations)
+- [Rules Protocol Reference](../reference/rules/)

@@ -40,6 +40,7 @@ bifrost <command> <subcommand> --help
 | `rule` | 管理本地规则：新增、更新、启停、排序、查看运行时 active 视图 | [规则管理](#规则管理) |
 | `group` | 管理远端/共享 Group 与 Group 规则 | [Group 管理](#group-管理) |
 | `port` | 绑定临时代理端口到显式规则集 | [临时端口规则绑定](#临时端口规则绑定) |
+| `policy` | 管理加密入口的策略中心版本、设备账号绑定、校验与回滚 | [策略中心](./rules/policy-center.md) |
 | `ca` | 生成、安装、导出、查看 Bifrost CA | [CA 证书管理](#ca-证书管理) |
 | `whitelist` | 管理本机代理访问控制、待审批请求和临时放行 | [白名单管理](#白名单管理) |
 | `system-proxy` | 启用、禁用、查看操作系统代理 | [系统代理管理](#系统代理管理) |
@@ -47,6 +48,7 @@ bifrost <command> <subcommand> --help
 | `value` | 管理 `{VALUE_NAME}` 规则变量 | [Values 管理](#values-管理) |
 | `script` | 管理请求、响应、decode 脚本 | [Scripts 管理](#scripts-管理) |
 | `upgrade` / `update` / `version-check` | 检查新版本、升级二进制；`update` 是 `upgrade` 的别名 | [升级与版本检查](#升级与版本检查upgrade--update--version-check) |
+| `app` | 安装、升级或卸载桌面端 App（`install` / `upgrade` / `uninstall`） | [桌面版安装与构建](./desktop.md) |
 | `config` | 查看和修改运行时配置、连接、缓存、性能状态 | [配置项管理](#配置项管理) |
 | `admin` | 管理 Admin 远程访问、密码、会话、审计日志 | [管理端远程访问与鉴权](#管理端远程访问与鉴权admin) |
 | `client` | 通过目标 IP、端口或域名直连远端 Admin API | [Client 远程管理使用手册](./client-admin.md) |
@@ -62,6 +64,7 @@ bifrost <command> <subcommand> --help
 | `remote` | 通过 relay 操作远端 Bifrost：连接、流量、文件、shell、keep-awake | [远程调用](#远程调用remote) |
 | `keep-awake` | 管理本机 macOS 防睡眠 | [macOS 防睡眠](#macos-防睡眠keep-awake) |
 | `im` | 管理 IM Gateway provider、target、route、schedule、消息历史 | [IM Gateway](#im-gatewayim) |
+| `agent` | 管理本地 Agent 会话与运行器能力 | `bifrost agent --help` |
 
 ## 全局参数
 

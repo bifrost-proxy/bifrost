@@ -1,6 +1,8 @@
+> **中文** | [English](../docs-en/replay.md)
+
 # 请求重放说明
 
-Bifrost 提供类似 Postman 的请求管理与重放能力，用于保存、组织和再次执行 HTTP 请求。
+Bifrost 提供请求管理与重放能力，用于保存、组织并再次执行已捕获或手工构造的请求，适合排查上游问题、复现异常和回归验证改写规则。
 
 ## 功能概览
 
@@ -30,8 +32,11 @@ Bifrost 提供类似 Postman 的请求管理与重放能力，用于保存、组
 | URL Encoded | `application/x-www-form-urlencoded` |
 | Binary | `application/octet-stream` |
 
-## 使用建议
+## 推荐工作流
 
-- 通过管理端进入 Replay/Collections 相关页面创建和管理请求
-- 结合 Traffic 页面把抓到的请求保存到集合中
-- 需要调试代理规则时，可开启“应用规则”后重放同一请求做对比
+1. 通过 Bifrost 捕获目标请求，或在管理端 **Replay / Collections** 页面新建请求。
+2. 在 Traffic 详情中一键发送到 Replay，或把常用请求归档到集合与文件夹。
+3. 按需修改 method、URL、headers 或 body，并选择是否开启「应用规则」。
+4. 执行重放，对比两次响应的状态码、响应头、正文、耗时与命中规则。
+
+> 说明：确定性 HTTP 请求最适合直接重放；SSE、WebSocket 或携带一次性鉴权凭据的请求可能需要刷新令牌或配合额外会话前置步骤。CLI 侧也可通过 `bifrost traffic replay <id> --patch ...` 触发重放，详见[CLI 详细命令](./cli.md)。

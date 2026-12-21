@@ -1,11 +1,11 @@
 ---
 title: "Agent Skill Installation"
-description: "Install and use the Bifrost Agent Skill."
+description: "Install and use the Bifrost Agent Skills and understand the two remote modes."
 editLink: false
 ---
 
 > This page is automatically synced from `docs-en/agent-skill.md`.
-> Language: **English** | [中文](../../reference/agent-skill)
+> **English** | [中文](../../reference/agent-skill)
 
 # Agent Skill Installation Guide
 

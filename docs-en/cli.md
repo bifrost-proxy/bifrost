@@ -1,4 +1,4 @@
-> Language: **English** | [中文](../docs/cli.md)
+> **English** | [中文](../docs/cli.md)
 
 # CLI Command Reference
 
@@ -24,6 +24,7 @@ The top-level help intentionally stays short. Exact flag parsing is defined by e
 | `rule` | Add, update, enable, disable, reorder, and inspect local rules. |
 | `group` | Manage remote or shared groups and group rules. |
 | `port` | Bind temporary proxy ports to explicit rule sets. |
+| `policy` | Manage Policy Center revisions, device routing bindings, validation, and rollback. See [Policy Center](./rules/policy-center.md). |
 | `ca` | Generate, install, export, and inspect the Bifrost CA. |
 | `whitelist` | Manage local access control, pending approvals, and temporary allow rules. |
 | `system-proxy` | Enable, disable, or inspect the OS system proxy. |
@@ -31,6 +32,7 @@ The top-level help intentionally stays short. Exact flag parsing is defined by e
 | `value` | Manage `{VALUE_NAME}` rule variables. |
 | `script` | Manage request, response, decode, and parser scripts. |
 | `upgrade`, `update`, `version-check` | Check for new versions and upgrade the binary; `update` is an alias for `upgrade`. |
+| `app` | Install, upgrade, or uninstall the Bifrost desktop app (`install`, `upgrade`, `uninstall`). See [Desktop Installation and Build](./desktop.md). |
 | `config` | Inspect and modify runtime config, connections, cache, and performance status. |
 | `admin` | Manage Admin remote access, passwords, sessions, and audit logs. |
 | `client` | Connect directly to a remote Admin API by target IP, port, or domain. See the [Client remote administration guide](./client-admin.md). |
@@ -39,8 +41,112 @@ The top-level help intentionally stays short. Exact flag parsing is defined by e
 | `install-skill` | Install the Bifrost Agent Skill into AI coding tools. |
 | `im` | Manage IM Gateway providers, targets, routes, schedules, messages, and agent chat channels. |
 | `remote` | Connect to and operate authorized remote Bifrost instances. |
+| `setting` | Manage local Shell Access policies/profiles, SSH keys, and local Remote Invoke grants. |
+| `keep-awake` | Manage local macOS sleep prevention. |
+| `login`, `sync` | Authenticate with and trigger remote rule/config sync. |
+| `import`, `export` | Import or export `.bifrost` rule, value, and script bundles. |
+| `metrics`, `completions` | View real-time/historical metrics and generate shell completion scripts. |
+| `agent` | Manage local agent sessions and runner workflows (`bifrost agent --help`). |
 | `ai` | Manage AI workflows, ASR tasks, and voice capabilities where supported. |
 
+## Global Options and Environment Variables
+
+```txt
+bifrost [OPTIONS] [COMMAND]
+```
+
+| Option | Description | Default |
+| --- | --- | --- |
+| `-p, --port <PORT>` | HTTP proxy listener port | `9900` |
+| `-H, --host <HOST>` | Bind address | `0.0.0.0` |
+| `--socks5-port <PORT>` | Separate SOCKS5 listener port (omit to share main port) | None |
+| `-l, --log-level <LEVEL>` | Log level (`trace`/`debug`/`info`/`warn`/`error`) | `info` |
+| `--log-output <TARGETS>` | `file`, `console`, or `console,file` | `file` |
+| `--log-dir <DIR>` | Log directory (`<data_dir>/logs` by default) | None |
+| `--log-retention-days <DAYS>` | Days to retain rotated logs | `7` |
+| `-h, --help` / `-V, --version` | Show help or version | — |
+
+| Environment Variable | Scope | Description |
+| --- | --- | --- |
+| `BIFROST_DATA_DIR` | CLI & daemon | Overrides data directory (default `~/.bifrost`). Prefer temporary ports over extra data directories for everyday debugging. |
+| `RUST_LOG` | Logging | Overrides `-l/--log-level` with module-level filters (e.g. `RUST_LOG=bifrost_proxy=debug,info`). |
+| `NO_COLOR` / `FORCE_COLOR` | CLI output | Disable or force ANSI colors. |
+| `HTTP_PROXY` / `HTTPS_PROXY` / `ALL_PROXY` / `NO_PROXY` | Outbound CLI HTTP calls | Used by upgrade checks, sync, and relay HTTP requests. |
+
+## Service Lifecycle & Core Subcommands
+
+### Service Management (`start` / `stop` / `restart` / `status`)
+
+```bash
+bifrost start -d                                     # background daemon (enables system proxy by default)
+bifrost start --no-system-proxy --no-intercept       # isolated / CI startup
+bifrost start --vpn --vpn-bind 127.0.0.1             # enable all encrypted VPN/proxy listeners
+bifrost status                                       # service health, ports, and active rules summary
+bifrost status --tui                                 # interactive status view
+bifrost restart
+bifrost stop
+```
+
+### Temporary Port Rule Binding (`port`)
+
+```bash
+bifrost port bind --port 18888 --rule local-dev
+bifrost port bind --port 18889 --rule-text "debug.test statusCode://218 resBody://(debug)"
+bifrost port bind --port 18890 --rule-file ./rules.txt
+bifrost port list
+bifrost port show 18888
+bifrost port active 18888
+bifrost port update 18888 --rule other-rule
+bifrost port destroy 18888
+```
+
+### Rules & Groups (`rule` / `group`)
+
+```bash
+bifrost rule list
+bifrost rule active
+bifrost rule show <name>
+bifrost rule add <name> -c "example.com host://127.0.0.1:3000"
+bifrost rule update <name> --file ./rules.txt
+bifrost rule enable <name>
+bifrost rule disable <name>
+bifrost rule rename <old> <new>
+bifrost rule delete <name>
+bifrost rule share <name> https://example.com/app
+bifrost rule verify '<share-url>' --json
+
+bifrost group list
+bifrost group show <group-id>
+bifrost group rule list <group-id>
+bifrost group rule add <group-id> <name> --content "..."
+```
+
+### CA, Whitelist, Values, Scripts, System Proxy & Config
+
+```bash
+bifrost ca info && bifrost ca generate && bifrost ca install && bifrost ca export -o ./bifrost-ca.crt
+bifrost whitelist status && bifrost whitelist add 192.168.1.10 && bifrost whitelist pending && bifrost whitelist approve <ip>
+bifrost value list && bifrost value add API_TOKEN "<value>" && bifrost value show API_TOKEN
+bifrost script list && bifrost script show request my-script && bifrost script run request my-script
+bifrost system-proxy status && bifrost system-proxy enable && bifrost system-proxy disable
+bifrost config show --json && bifrost config performance && bifrost config connections && bifrost config clear-cache
+```
+
+### Admin, Sync, Setting, Remote Invoke, Import/Export & Utilities
+
+```bash
+bifrost admin passwd && bifrost admin remote enable [--https-only] && bifrost admin remote status && bifrost admin audit
+bifrost login --token "$BIFROST_SYNC_TOKEN" && bifrost sync status && bifrost sync run
+bifrost setting ssh-key create --label dev-mac --output ./device.key
+bifrost setting shell list
+bifrost remote conn up <pair-code>
+bifrost remote --client-id devbox file read README.md --cwd /path/to/repo
+bifrost remote run --script-file ./check.py --interpreter python3 --cwd /path/to/repo
+bifrost remote exec -- bifrost status
+bifrost keep-awake status
+bifrost export rules local-dev -o ./rules.bifrost && bifrost import ./rules.bifrost
+bifrost metrics summary && bifrost completions zsh && bifrost install-skill -y
+```
 ## Client process identification
 
 The default `full` mode tries to record the process behind each connection. To reduce connection overhead, run `bifrost start --process-attribution policy-only`. The flag also accepts `full` and applies for this run only. The existing `BIFROST_PROCESS_ATTRIBUTION` environment variable accepts `policy-only` or `full`. Restart after changing the flag or variable.

@@ -1,10 +1,12 @@
 ---
 title: "规则优先级"
-description: "规则冲突与优先级处理方式。"
+description: "规则优先级计算、冲突裁决与合并执行顺序。"
 editLink: false
 ---
 
 > 此页面由 `docs/rules/rule-priority.md` 自动同步生成。
+> **中文** | [English](../../en/reference/rules/rule-priority)
+
 # 规则优先级与执行顺序
 
 本章介绍 Bifrost 规则的优先级和执行顺序。
