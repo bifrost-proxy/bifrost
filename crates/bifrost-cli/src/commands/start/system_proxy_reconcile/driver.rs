@@ -59,8 +59,7 @@ impl ReconcileState {
         error: &bifrost_core::BifrostError,
         now: Instant,
     ) -> bool {
-        if !matches!(error, bifrost_core::BifrostError::Config(message) if message.starts_with("IncompleteRestore:"))
-        {
+        if !error.is_incomplete_system_proxy_restore() {
             return false;
         }
         // Core has retired the lease after disabling owned routing. Keep this

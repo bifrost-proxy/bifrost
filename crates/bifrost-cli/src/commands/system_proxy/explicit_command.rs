@@ -283,7 +283,7 @@ pub(super) fn direct_disable(
         let result = manager.disable_guarded(&ownership.generation, || {
             accepted_intent_is_current(config.data_dir(), accepted)
         });
-        let transition = match result {
+        let result = match result {
             Err(error) if error.to_string().contains("RequiresAdmin") => {
                 let approved = manager.confirm_authorization("Try disabling via sudo now?");
                 if !approved {
@@ -293,20 +293,38 @@ pub(super) fn direct_disable(
                 {
                     manager.disable_privileged_guarded(&ownership.generation, || {
                         accepted_intent_is_current(config.data_dir(), accepted)
-                    })?
+                    })
                 }
                 #[cfg(not(target_os = "macos"))]
                 {
-                    return Err(error);
+                    Err(error)
                 }
             }
-            result => result?,
+            result => result,
         };
-        require_applied(transition)?;
+        let incomplete_restore_warning = match result {
+            Ok(transition) => {
+                require_applied(transition)?;
+                None
+            }
+            Err(error)
+                if error.is_incomplete_system_proxy_restore()
+                    && matches!(manager.ownership(), Ok(None)) =>
+            {
+                Some(error.to_string())
+            }
+            Err(error) => return Err(error),
+        };
         if !accepted_intent_is_current(config.data_dir(), accepted)? {
             return Err(BifrostError::Config(
                 "System proxy disable was superseded while applying OS settings".into(),
             ));
+        }
+        if let Some(warning) = incomplete_restore_warning {
+            eprintln!("Warning: {warning}");
+            let message =
+                "managed system proxy disabled with incomplete dormant endpoint restoration";
+            tracing::warn!(error = %warning, "{message}");
         }
         println!("✓ Managed system proxy disabled");
         Ok(())

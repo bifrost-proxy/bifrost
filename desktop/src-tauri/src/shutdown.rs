@@ -129,6 +129,7 @@ fn cancel_desktop_shutdown(app: &AppHandle, state: &BackendState, error: &str) {
             "desktop shutdown cancelled because owned backend/tray stop failed; keeping Desktop alive: {error}"
         ),
     );
+    abort_cancelled_upgrade_relaunch(state, error);
     state.shutdown_started.store(false, Ordering::SeqCst);
     if let Some(window) = app.get_window(HOST_WINDOW_LABEL) {
         reveal_host_window(&window);

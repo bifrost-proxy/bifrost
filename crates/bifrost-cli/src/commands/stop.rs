@@ -64,12 +64,100 @@ fn runtime_system_proxy_host(runtime_host: Option<&str>) -> &str {
     }
 }
 
-fn cleanup_proxy_state(bifrost_dir: &std::path::Path) -> bool {
-    let mut success = true;
-    if let Err(e) = bifrost_core::SystemProxyManager::recover_from_crash(bifrost_dir) {
-        eprintln!("Failed to recover system proxy: {}", e);
-        success = false;
+fn handle_system_proxy_recover_result<F>(
+    result: bifrost_core::Result<()>,
+    read_ownership: F,
+) -> bool
+where
+    F: FnOnce() -> bifrost_core::Result<Option<bifrost_core::ManagedSystemProxyOwnership>>,
+{
+    match result {
+        Ok(()) => true,
+        Err(error)
+            if error.is_incomplete_system_proxy_restore()
+                && matches!(read_ownership(), Ok(None)) =>
+        {
+            eprintln!(
+                "Warning: System proxy routing disabled with incomplete dormant endpoint restoration: {error}"
+            );
+            let message = "system proxy routing disabled and active lease retired with incomplete dormant endpoint restoration";
+            tracing::warn!(target: "bifrost_cli::stop", error = %error, "{message}");
+            true
+        }
+        Err(error) => {
+            eprintln!("Failed to recover system proxy: {error}");
+            false
+        }
     }
+}
+
+fn is_proxy_active_for_runtime(
+    current: &bifrost_core::ProxyBackup,
+    runtime_info: Option<&crate::process::RuntimeInfo>,
+) -> bool {
+    current.enable
+        && runtime_info.is_some_and(|info| {
+            current.port == info.port
+                && host_matches_system_proxy(
+                    &current.host,
+                    runtime_system_proxy_host(info.host.as_deref()),
+                )
+        })
+}
+
+fn handle_system_proxy_disable_outcome<F, G>(
+    result: bifrost_core::Result<bifrost_core::SystemProxyDisableOutcome>,
+    read_ownership: F,
+    is_bifrost_proxy_still_active: G,
+) -> bool
+where
+    F: FnOnce() -> bifrost_core::Result<Option<bifrost_core::ManagedSystemProxyOwnership>>,
+    G: FnOnce() -> bool,
+{
+    match result {
+        Ok(bifrost_core::SystemProxyDisableOutcome::Disabled) => {
+            println!("System proxy disabled.");
+            true
+        }
+        Ok(bifrost_core::SystemProxyDisableOutcome::NotEnabled) => true,
+        Ok(bifrost_core::SystemProxyDisableOutcome::OwnedByOther) => {
+            eprintln!("System proxy points to another proxy; leaving it unchanged.");
+            false
+        }
+        Err(error)
+            if error.is_incomplete_system_proxy_restore()
+                && matches!(read_ownership(), Ok(None))
+                && !is_bifrost_proxy_still_active() =>
+        {
+            eprintln!(
+                "Warning: System proxy routing disabled with incomplete dormant endpoint restoration: {error}"
+            );
+            let message = "system proxy disabled with incomplete dormant endpoint restoration";
+            tracing::warn!(target: "bifrost_cli::stop", error = %error, "{message}");
+            true
+        }
+        Err(error) => {
+            eprintln!("Failed to disable system proxy: {error}");
+            false
+        }
+    }
+}
+
+fn read_managed_system_proxy_ownership(
+    bifrost_dir: &std::path::Path,
+) -> bifrost_core::Result<Option<bifrost_core::ManagedSystemProxyOwnership>> {
+    bifrost_core::SystemProxyManager::new(bifrost_dir.to_path_buf()).read_managed_ownership()
+}
+
+fn recover_system_proxy_for_stop(bifrost_dir: &std::path::Path) -> bool {
+    handle_system_proxy_recover_result(
+        bifrost_core::SystemProxyManager::recover_from_crash(bifrost_dir),
+        || read_managed_system_proxy_ownership(bifrost_dir),
+    )
+}
+
+fn cleanup_proxy_state(bifrost_dir: &std::path::Path) -> bool {
+    let mut success = recover_system_proxy_for_stop(bifrost_dir);
 
     success &= ensure_system_proxy_disabled(bifrost_dir);
 
@@ -110,13 +198,37 @@ fn write_shutdown_marker_for_stop(
 }
 
 fn ensure_system_proxy_disabled(bifrost_dir: &std::path::Path) -> bool {
-    if !bifrost_core::SystemProxyManager::is_supported() {
+    let supported = bifrost_core::SystemProxyManager::is_supported();
+    let runtime_info = supported.then(read_runtime_info).flatten();
+    ensure_system_proxy_disabled_with(
+        supported,
+        runtime_info.as_ref(),
+        bifrost_core::SystemProxyManager::get_current,
+        |host, port| {
+            bifrost_core::SystemProxyManager::new(bifrost_dir.to_path_buf())
+                .disable_if_matches(host, port)
+        },
+        || read_managed_system_proxy_ownership(bifrost_dir),
+    )
+}
+
+fn ensure_system_proxy_disabled_with<C, D, O>(
+    supported: bool,
+    runtime_info: Option<&crate::process::RuntimeInfo>,
+    mut get_current: C,
+    disable_if_matches: D,
+    read_ownership: O,
+) -> bool
+where
+    C: FnMut() -> bifrost_core::Result<bifrost_core::ProxyBackup>,
+    D: FnOnce(&str, u16) -> bifrost_core::Result<bifrost_core::SystemProxyDisableOutcome>,
+    O: FnOnce() -> bifrost_core::Result<Option<bifrost_core::ManagedSystemProxyOwnership>>,
+{
+    if !supported {
         return true;
     }
 
-    let runtime_info = read_runtime_info();
-
-    let current = match bifrost_core::SystemProxyManager::get_current() {
+    let current = match get_current() {
         Ok(c) => c,
         Err(error) => {
             eprintln!("Failed to inspect current system proxy: {error}");
@@ -124,38 +236,16 @@ fn ensure_system_proxy_disabled(bifrost_dir: &std::path::Path) -> bool {
         }
     };
 
-    if !current.enable {
+    if !is_proxy_active_for_runtime(&current, runtime_info) {
         return true;
     }
 
-    let is_bifrost_proxy = runtime_info.as_ref().is_some_and(|info| {
-        current.port == info.port
-            && host_matches_system_proxy(
-                &current.host,
-                runtime_system_proxy_host(info.host.as_deref()),
-            )
-    });
-
-    if !is_bifrost_proxy {
-        return true;
-    }
-
-    let mut manager = bifrost_core::SystemProxyManager::new(bifrost_dir.to_path_buf());
-    match manager.disable_if_matches(&current.host, current.port) {
-        Ok(bifrost_core::SystemProxyDisableOutcome::Disabled) => {
-            println!("System proxy disabled.");
-            true
-        }
-        Ok(bifrost_core::SystemProxyDisableOutcome::NotEnabled) => true,
-        Ok(bifrost_core::SystemProxyDisableOutcome::OwnedByOther) => {
-            eprintln!("System proxy points to another proxy; leaving it unchanged.");
-            false
-        }
-        Err(e) => {
-            eprintln!("Failed to disable system proxy: {}", e);
-            false
-        }
-    }
+    let outcome = disable_if_matches(&current.host, current.port);
+    handle_system_proxy_disable_outcome(outcome, read_ownership, || {
+        get_current()
+            .map(|latest| is_proxy_active_for_runtime(&latest, runtime_info))
+            .unwrap_or(true)
+    })
 }
 
 fn should_stop_tray_helper() -> bool {
@@ -607,6 +697,9 @@ mod tests {
         }
 
         assert!(reject_live_desktop_owned_runtime().is_ok());
+        assert!(ensure_system_proxy_disabled(
+            &get_bifrost_dir().expect("isolated bifrost dir")
+        ));
 
         let runtime = RuntimeInfo::new(
             std::process::id(),
@@ -632,5 +725,278 @@ mod tests {
 
         std::env::set_var(DESKTOP_AUTHORIZED_STOP_ENV, "1");
         assert!(reject_live_desktop_owned_runtime().is_ok());
+    }
+
+    fn sample_managed_ownership() -> bifrost_core::ManagedSystemProxyOwnership {
+        bifrost_core::ManagedSystemProxyOwnership {
+            schema_version: 3,
+            generation: "active-generation".to_string(),
+            original: bifrost_core::ProxyBackup {
+                enable: false,
+                host: String::new(),
+                port: 0,
+                bypass: String::new(),
+            },
+            target: bifrost_core::ProxyBackup {
+                enable: true,
+                host: "127.0.0.1".to_string(),
+                port: 9900,
+                bypass: "localhost".to_string(),
+            },
+            applied: true,
+            phase: Some(bifrost_core::system_proxy::ManagedSystemProxyPhase::Applied),
+            authorization_suppressed: false,
+        }
+    }
+
+    #[test]
+    fn recover_result_accepts_incomplete_restore_only_after_ownership_is_retired() {
+        assert!(handle_system_proxy_recover_result(Ok(()), || {
+            panic!("ownership should not be read when recovery succeeds")
+        }));
+
+        let incomplete = || {
+            Err(bifrost_core::BifrostError::Config(
+                "IncompleteRestore: owned empty/zero dormant proxy fields are disabled".into(),
+            ))
+        };
+        let capture = WarnLogCapture::default();
+        tracing::subscriber::with_default(capture.clone(), || {
+            assert!(handle_system_proxy_recover_result(incomplete(), || Ok(
+                None
+            )));
+        });
+        assert!(!handle_system_proxy_recover_result(incomplete(), || Ok(
+            Some(sample_managed_ownership())
+        )));
+        assert!(!handle_system_proxy_recover_result(incomplete(), || Err(
+            bifrost_core::BifrostError::Config("cannot read ownership".into())
+        )));
+        assert!(!handle_system_proxy_recover_result(
+            Err(bifrost_core::BifrostError::Config(
+                "RequiresAdmin: permission denied".into()
+            )),
+            || Ok(None),
+        ));
+
+        let warnings = capture.0.lock().expect("warn log capture mutex");
+        assert!(warnings.iter().any(|entry| {
+            entry.contains("IncompleteRestore:")
+                && entry
+                    .contains("active lease retired with incomplete dormant endpoint restoration")
+        }));
+    }
+
+    #[test]
+    fn disable_outcome_accepts_incomplete_restore_only_when_retired_and_inactive() {
+        assert!(handle_system_proxy_disable_outcome(
+            Ok(bifrost_core::SystemProxyDisableOutcome::Disabled),
+            || panic!("ownership should not be read on Disabled"),
+            || panic!("live proxy should not be rechecked on Disabled"),
+        ));
+        assert!(handle_system_proxy_disable_outcome(
+            Ok(bifrost_core::SystemProxyDisableOutcome::NotEnabled),
+            || panic!("ownership should not be read on NotEnabled"),
+            || panic!("live proxy should not be rechecked on NotEnabled"),
+        ));
+        assert!(!handle_system_proxy_disable_outcome(
+            Ok(bifrost_core::SystemProxyDisableOutcome::OwnedByOther),
+            || Ok(None),
+            || false,
+        ));
+
+        let incomplete = || {
+            Err(bifrost_core::BifrostError::Config(
+                "IncompleteRestore: owned empty/zero dormant proxy fields are disabled".into(),
+            ))
+        };
+        let capture = WarnLogCapture::default();
+        tracing::subscriber::with_default(capture.clone(), || {
+            assert!(handle_system_proxy_disable_outcome(
+                incomplete(),
+                || Ok(None),
+                || false,
+            ));
+        });
+        assert!(!handle_system_proxy_disable_outcome(
+            incomplete(),
+            || Ok(None),
+            || true,
+        ));
+        assert!(!handle_system_proxy_disable_outcome(
+            incomplete(),
+            || Ok(Some(sample_managed_ownership())),
+            || false,
+        ));
+        assert!(!handle_system_proxy_disable_outcome(
+            Err(bifrost_core::BifrostError::Config(
+                "RequiresAdmin: permission denied".into()
+            )),
+            || Ok(None),
+            || false,
+        ));
+
+        let warnings = capture.0.lock().expect("warn log capture mutex");
+        assert!(warnings.iter().any(|entry| {
+            entry.contains("IncompleteRestore:")
+                && entry
+                    .contains("system proxy disabled with incomplete dormant endpoint restoration")
+        }));
+    }
+
+    #[derive(Clone, Default)]
+    struct WarnLogCapture(std::sync::Arc<std::sync::Mutex<Vec<String>>>);
+
+    #[derive(Default)]
+    struct WarnFieldCollector(Vec<String>);
+
+    impl tracing::field::Visit for WarnFieldCollector {
+        fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+            self.0.push(format!("{}={:?}", field.name(), value));
+        }
+    }
+
+    impl tracing::Subscriber for WarnLogCapture {
+        fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+            *metadata.level() == tracing::Level::WARN
+        }
+
+        fn new_span(&self, _attributes: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+
+        fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
+        fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {}
+        fn enter(&self, _span: &tracing::span::Id) {}
+        fn exit(&self, _span: &tracing::span::Id) {}
+
+        fn event(&self, event: &tracing::Event<'_>) {
+            let mut collector = WarnFieldCollector::default();
+            event.record(&mut collector);
+            self.0
+                .lock()
+                .expect("warn log capture mutex")
+                .push(collector.0.join(" "));
+        }
+    }
+
+    #[test]
+    fn is_proxy_active_for_runtime_matches_only_enabled_bifrost_target() {
+        let runtime = RuntimeInfo::new(
+            std::process::id(),
+            9900,
+            None,
+            Some("0.0.0.0".to_string()),
+            RuntimeStartMode::Desktop,
+        );
+        let enabled_match = bifrost_core::ProxyBackup {
+            enable: true,
+            host: "127.0.0.1".to_string(),
+            port: 9900,
+            bypass: String::new(),
+        };
+        let disabled_dormant = bifrost_core::ProxyBackup {
+            enable: false,
+            ..enabled_match.clone()
+        };
+        let other_port = bifrost_core::ProxyBackup {
+            port: 8080,
+            ..enabled_match.clone()
+        };
+        assert!(is_proxy_active_for_runtime(&enabled_match, Some(&runtime)));
+        assert!(!is_proxy_active_for_runtime(
+            &disabled_dormant,
+            Some(&runtime)
+        ));
+        assert!(!is_proxy_active_for_runtime(&other_port, Some(&runtime)));
+        assert!(!is_proxy_active_for_runtime(&enabled_match, None));
+    }
+
+    #[test]
+    fn ensure_system_proxy_disabled_with_rechecks_live_proxy_after_incomplete_restore() {
+        let runtime = RuntimeInfo::new(
+            std::process::id(),
+            9900,
+            None,
+            Some("0.0.0.0".to_string()),
+            RuntimeStartMode::Desktop,
+        );
+        let enabled_proxy = bifrost_core::ProxyBackup {
+            enable: true,
+            host: "127.0.0.1".to_string(),
+            port: 9900,
+            bypass: "localhost".to_string(),
+        };
+        let disabled_dormant = bifrost_core::ProxyBackup {
+            enable: false,
+            ..enabled_proxy.clone()
+        };
+
+        // Unsupported platform returns true without touching system proxy APIs.
+        assert!(ensure_system_proxy_disabled_with(
+            false,
+            Some(&runtime),
+            || panic!("must not inspect system proxy on unsupported platforms"),
+            |_, _| panic!("must not disable system proxy on unsupported platforms"),
+            || Ok(None),
+        ));
+
+        // Initial inspection error fails closed.
+        assert!(!ensure_system_proxy_disabled_with(
+            true,
+            Some(&runtime),
+            || Err(bifrost_core::BifrostError::Config("scutil failed".into())),
+            |_, _| panic!("must not disable when initial read fails"),
+            || Ok(None),
+        ));
+
+        // Disabled proxy succeeds without calling disable_if_matches.
+        assert!(ensure_system_proxy_disabled_with(
+            true,
+            Some(&runtime),
+            || Ok(disabled_dormant.clone()),
+            |_, _| panic!("must not disable when proxy is already off"),
+            || Ok(None),
+        ));
+
+        // IncompleteRestore succeeds only when ownership is retired AND live proxy is now off.
+        let mut reads = vec![Ok(enabled_proxy.clone()), Ok(disabled_dormant.clone())].into_iter();
+        assert!(ensure_system_proxy_disabled_with(
+            true,
+            Some(&runtime),
+            || reads.next().unwrap(),
+            |host, port| {
+                assert_eq!((host, port), ("127.0.0.1", 9900));
+                Err(bifrost_core::BifrostError::Config(
+                    "IncompleteRestore: owned empty/zero dormant proxy fields are disabled".into(),
+                ))
+            },
+            || Ok(None),
+        ));
+
+        // IncompleteRestore fails closed if post-restore live check fails or still shows active.
+        let mut reads_err = vec![
+            Ok(enabled_proxy.clone()),
+            Err(bifrost_core::BifrostError::Config("readback failed".into())),
+        ]
+        .into_iter();
+        assert!(!ensure_system_proxy_disabled_with(
+            true,
+            Some(&runtime),
+            || reads_err.next().unwrap(),
+            |_, _| {
+                Err(bifrost_core::BifrostError::Config(
+                    "IncompleteRestore: owned empty/zero dormant proxy fields are disabled".into(),
+                ))
+            },
+            || Ok(None),
+        ));
+
+        // Empty isolated data dir has no managed proxy state and performs no OS mutation.
+        let temp = tempfile::tempdir().expect("tempdir");
+        assert!(read_managed_system_proxy_ownership(temp.path())
+            .unwrap()
+            .is_none());
+        assert!(recover_system_proxy_for_stop(temp.path()));
     }
 }

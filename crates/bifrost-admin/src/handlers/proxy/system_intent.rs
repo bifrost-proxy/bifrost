@@ -178,14 +178,35 @@ pub(super) fn apply_system_proxy_operation_locked(
             !ownership.generation.is_empty()
                 && ownership.target.target_matches("127.0.0.1", target_port)
         }) {
-            manager
+            let result = manager
                 .restore_managed_if_generation_guarded(&ownership.generation, || {
                     newer_system_proxy_disable_is_current(&state, revision, target_port)
-                })
-                .map_err(|error| error.to_string())?;
+                });
+            finish_compensating_disable(result, || manager.read_managed_ownership())?;
         }
         Ok(())
     })
+}
+
+#[cfg(any(target_os = "macos", target_os = "windows", test))]
+fn finish_compensating_disable(
+    result: bifrost_core::Result<bifrost_core::GuardedSystemProxyTransition>,
+    read_ownership: impl FnOnce() -> bifrost_core::Result<
+        Option<bifrost_core::ManagedSystemProxyOwnership>,
+    >,
+) -> Result<(), String> {
+    match result {
+        Ok(_) => Ok(()),
+        Err(error)
+            if error.is_incomplete_system_proxy_restore()
+                && matches!(read_ownership(), Ok(None)) =>
+        {
+            let message = "Compensating system proxy disable retired ownership with incomplete dormant endpoint restoration";
+            tracing::warn!(%error, "{message}");
+            Ok(())
+        }
+        Err(error) => Err(error.to_string()),
+    }
 }
 
 #[cfg(any(target_os = "macos", target_os = "windows", test))]

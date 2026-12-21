@@ -785,3 +785,144 @@ async fn compensation_without_an_ownership_journal_does_not_create_one() {
             .enabled
     );
 }
+
+#[test]
+fn finalize_system_proxy_transition_accepts_retired_incomplete_restore_only_on_disable() {
+    let sample_ownership = bifrost_core::ManagedSystemProxyOwnership {
+        schema_version: 3,
+        generation: "gen-1".to_string(),
+        original: bifrost_core::ProxyBackup {
+            enable: false,
+            host: String::new(),
+            port: 0,
+            bypass: String::new(),
+        },
+        target: bifrost_core::ProxyBackup {
+            enable: true,
+            host: "127.0.0.1".to_string(),
+            port: 9900,
+            bypass: "localhost".to_string(),
+        },
+        applied: true,
+        phase: Some(bifrost_core::system_proxy::ManagedSystemProxyPhase::Applied),
+        authorization_suppressed: false,
+    };
+    let incomplete = || {
+        Err(bifrost_core::BifrostError::Config(
+            "IncompleteRestore: owned empty/zero dormant proxy fields are disabled".into(),
+        ))
+    };
+
+    assert!(finalize_system_proxy_transition(
+        false,
+        Ok(bifrost_core::GuardedSystemProxyTransition::Applied),
+        || panic!("ownership should not be read on Applied"),
+    )
+    .is_ok());
+    assert!(finalize_system_proxy_transition(
+        false,
+        Ok(bifrost_core::GuardedSystemProxyTransition::NotManaged),
+        || panic!("ownership should not be read on NotManaged disable"),
+    )
+    .is_ok());
+    assert!(finalize_system_proxy_transition(
+        true,
+        Ok(bifrost_core::GuardedSystemProxyTransition::NotManaged),
+        || Ok(None),
+    )
+    .unwrap_err()
+    .contains("superseded or ownership changed"));
+    let capture = WarnLogCapture::default();
+    tracing::subscriber::with_default(capture.clone(), || {
+        assert!(finalize_system_proxy_transition(false, incomplete(), || Ok(None)).is_ok());
+    });
+    assert!(finalize_system_proxy_transition(false, incomplete(), || {
+        Ok(Some(sample_ownership.clone()))
+    })
+    .unwrap_err()
+    .contains("IncompleteRestore:"));
+    assert!(
+        finalize_system_proxy_transition(true, incomplete(), || Ok(None))
+            .unwrap_err()
+            .contains("IncompleteRestore:")
+    );
+    assert!(finalize_system_proxy_transition(
+        false,
+        Err(bifrost_core::BifrostError::Config(
+            "RequiresAdmin: permission denied".into()
+        )),
+        || Ok(None),
+    )
+    .unwrap_err()
+    .contains("RequiresAdmin:"));
+
+    assert!(finish_compensating_disable(
+        Ok(bifrost_core::GuardedSystemProxyTransition::Applied),
+        || panic!("ownership should not be read on Ok"),
+    )
+    .is_ok());
+    tracing::subscriber::with_default(capture.clone(), || {
+        assert!(finish_compensating_disable(incomplete(), || Ok(None)).is_ok());
+    });
+    assert!(
+        finish_compensating_disable(incomplete(), || Ok(Some(sample_ownership)))
+            .unwrap_err()
+            .contains("IncompleteRestore:")
+    );
+    assert!(finish_compensating_disable(
+        Err(bifrost_core::BifrostError::Config("write failed".into())),
+        || Ok(None),
+    )
+    .unwrap_err()
+    .contains("write failed"));
+
+    let warnings = capture.0.lock().expect("warn log capture mutex");
+    assert!(warnings.iter().any(|entry| {
+        entry.contains("IncompleteRestore:")
+            && entry.contains(
+                "System proxy routing disabled with incomplete dormant endpoint restoration",
+            )
+    }));
+    assert!(warnings.iter().any(|entry| {
+        entry.contains("IncompleteRestore:")
+            && entry.contains(
+                "Compensating system proxy disable retired ownership with incomplete dormant endpoint restoration",
+            )
+    }));
+}
+
+#[derive(Clone, Default)]
+struct WarnLogCapture(Arc<std::sync::Mutex<Vec<String>>>);
+
+#[derive(Default)]
+struct WarnFieldCollector(Vec<String>);
+
+impl tracing::field::Visit for WarnFieldCollector {
+    fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+        self.0.push(format!("{}={:?}", field.name(), value));
+    }
+}
+
+impl tracing::Subscriber for WarnLogCapture {
+    fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+        *metadata.level() == tracing::Level::WARN
+    }
+
+    fn new_span(&self, _attributes: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+
+    fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
+    fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {}
+    fn enter(&self, _span: &tracing::span::Id) {}
+    fn exit(&self, _span: &tracing::span::Id) {}
+
+    fn event(&self, event: &tracing::Event<'_>) {
+        let mut collector = WarnFieldCollector::default();
+        event.record(&mut collector);
+        self.0
+            .lock()
+            .expect("warn log capture mutex")
+            .push(collector.0.join(" "));
+    }
+}
