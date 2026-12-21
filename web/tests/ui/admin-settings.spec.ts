@@ -648,13 +648,13 @@ test("Network 超级性能模式保留流量列表、筛选和详情并可打开
       .click();
     const health = page.getByTestId("metrics-health");
     await expect(health).toContainText("HTTP requests");
-    await expect(health).toContainText("VPN flows");
+    await expect(health).toContainText("Relay flows");
     const snapshot = await (
       await request.get(`${apiBase}/metrics/usage`)
     ).json();
     for (const [label, count] of [
       ["HTTP requests", snapshot.total.requests],
-      ["VPN flows", snapshot.total.flows],
+      ["Relay flows", snapshot.total.flows],
     ] as const) {
       const card = health.getByText(label, { exact: true }).locator("..");
       await expect(card.locator("strong")).toHaveText(count.toLocaleString());

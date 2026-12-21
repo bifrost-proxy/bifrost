@@ -332,7 +332,7 @@ const en = {
   "usage.hosts": "Destination",
   "usage.ips": "Client IP",
   "usage.requests": "HTTP requests",
-  "usage.flows": "VPN flows",
+  "usage.flows": "Relay flows",
   "usage.up": "Uploaded",
   "usage.down": "Downloaded",
   "usage.upRate": "Upload rate",

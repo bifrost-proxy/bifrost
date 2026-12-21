@@ -335,7 +335,7 @@ const zhCN: Record<keyof typeof en, string> = {
   "usage.hosts": "目标网站或 IP",
   "usage.ips": "客户端 IP",
   "usage.requests": "HTTP 请求",
-  "usage.flows": "VPN 流",
+  "usage.flows": "转发流",
   "usage.up": "上行流量",
   "usage.down": "下行流量",
   "usage.upRate": "上行速度",
