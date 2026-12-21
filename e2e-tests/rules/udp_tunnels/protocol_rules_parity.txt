@@ -1,0 +1,20 @@
+# Verify rule parity (forwarding, header/body rewrites, TLS H1/H2/H3 decoding,
+# inline/disk/tpl/rawfile/resBody/statusCode spoofing, redirects,
+# and tlsPassthrough) across all 8 Bifrost ingress protocols:
+# HTTP Proxy, SOCKS5 (TCP + UDP), HTTPS Proxy, Shadowsocks, Trojan, Hysteria 2, TUIC, and WireGuard.
+enable://sniff
+plain-off.test host://127.0.0.1:__HTTP_PORT__
+plain-off.test/mock file://({"ok":true,"mode":"off"}) resHeaders://(X-Mode:off)
+https-off.test https://127.0.0.1:__PASS_HTTPS_PORT__ resHeaders://(X-Should-Not-Auto-Intercept:yes)
+relay.test host://127.0.0.1:__HTTP_PORT__
+relay.test/blocked statusCode://451
+vpn.test/blocked statusCode://451
+vpn.test/echo http://127.0.0.1:__HTTP_PORT__ reqHeaders://(X-Test-In:yes) resHeaders://(X-Test-Out:yes) reqReplace://inspection=server resReplace://server=client
+vpn.test/mock-inline file://({"forged":true,"source":"inline"}) statusCode://201 resHeaders://(X-Forged:inline)
+vpn.test/mock-file file://__MOCK_FILE__ resHeaders://(X-Forged:disk)
+vpn.test/mock-tpl tpl://({"host":"${host}","method":"${method}","path":"${pathname}"}) statusCode://202 resHeaders://(X-Forged:tpl)
+vpn.test/mock-raw rawfile://(HTTP/1.1 212 Custom\r\nX-Raw: ok\r\n\r\nraw-inline-body) resHeaders://(X-Extra:yes)
+vpn.test/redir-301 redirect://301:https://perm.example/next resHeaders://(X-Redir:301)
+vpn.test/res-body http://127.0.0.1:__HTTP_PORT__/raw resBody://({"replaced":true}) statusCode://201 resHeaders://(X-Forged:resbody)
+vpn.test/redir redirect://https://redirected.example/target resHeaders://(X-Redir:yes)
+pass.test tlsPassthrough:// https://127.0.0.1:__PASS_HTTPS_PORT__

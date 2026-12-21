@@ -883,12 +883,23 @@ impl ProxyServer {
 
         if self.config.enable_socks {
             let udp_addr = SocketAddr::new(addr.ip(), addr.port());
+            let inspector = self.admin_state.as_ref().map(|state| {
+                Arc::new(crate::proxy::encrypted::inspect::Inspector {
+                    dns: Arc::clone(&self.dns_resolver),
+                    port: addr.port(),
+                    state: Arc::clone(state),
+                    tls: Arc::clone(&self.tls_config),
+                    push: self.push_manager.clone(),
+                    verbose: self.config.verbose_logging,
+                })
+            });
             let make_relay = |address| {
                 UdpRelay::new(address)
                     .with_dns_resolver(Arc::clone(&self.dns_resolver))
                     .with_rules(Arc::clone(&self.rules))
                     .with_admin_state(self.admin_state.clone())
                     .with_access_control(Arc::clone(&self.access_control))
+                    .with_inspector(inspector.clone())
             };
             let mut udp_relay = make_relay(udp_addr);
             let udp_relay_started_addr = match udp_relay.start().await {
@@ -3317,3 +3328,6 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+mod parity_tests;

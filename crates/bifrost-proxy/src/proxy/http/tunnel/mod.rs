@@ -868,11 +868,11 @@ pub(crate) async fn handle_connect_with_process_state(
         .client_ip
         .parse::<std::net::IpAddr>()
         .is_ok_and(|ip| ip.is_loopback());
+    let is_secure_proxy = req
+        .extensions()
+        .get::<crate::server::SecureProxy>()
+        .is_some();
     let force_passthrough = bifrost_admin::is_active_trust_probe_target(&host, port)
-        || req
-            .extensions()
-            .get::<crate::server::SecureProxy>()
-            .is_some()
         || (should_use_connect_upstream_proxy(&resolved_rules)
             && resolved_rules
                 .proxy
@@ -881,14 +881,16 @@ pub(crate) async fn handle_connect_with_process_state(
     let state = &admin_state;
     let resolved = &resolved_rules;
     let scoped_rules = Some(rules.as_ref());
-    let bp = bp_tls(state, resolved, scoped_rules, &host, port);
+    let bp = !is_secure_proxy && bp_tls(state, resolved, scoped_rules, &host, port);
     let auto_intercept = !force_passthrough
+        && !is_secure_proxy
         && tls_config.ca_cert.is_some()
         && resolved_rules.tls_intercept.is_none()
         && (requires_tls_interception_for_connect_rules(&resolved_rules)
             || rules.has_response_rules_for_host(&host)
             || rules.has_tls_auto_intercept_route_rules_for_host(&host));
-    let admin_target = is_local_client && host.eq_ignore_ascii_case(ADMIN_VIRTUAL_HOST);
+    let admin_target =
+        is_local_client && !is_secure_proxy && host.eq_ignore_ascii_case(ADMIN_VIRTUAL_HOST);
     // An app include can also be the explicit override required on
     // non-standard ports, even when another rule would select interception.
     let port_override = !is_standard_tls_intercept_port(port)
@@ -990,6 +992,7 @@ pub(crate) async fn handle_connect_with_process_state(
     );
     if !intercept
         && !force_passthrough
+        && !is_secure_proxy
         && is_local_client
         && host.eq_ignore_ascii_case(ADMIN_VIRTUAL_HOST)
         && tls_config.ca_cert.is_some()
@@ -2384,6 +2387,12 @@ pub(crate) async fn handle_decoded_request(
 
     debug!("[{}] Intercepted: {} {}", req_id, method_str, upstream_uri);
 
+    let mock_request_origin = req
+        .headers()
+        .get(hyper::header::ORIGIN)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
+
     if let Some(ref redirect_url) = resolved_rules.redirect {
         let status = resolved_rules.redirect_status.unwrap_or(302);
         if verbose_logging {
@@ -2392,7 +2401,58 @@ pub(crate) async fn handle_decoded_request(
                 req_id, original_uri, redirect_url, status
             );
         }
-        let response = build_redirect_response(status, redirect_url);
+        let mut response = build_redirect_response(status, redirect_url);
+        apply_mock_response_rules(
+            &mut response,
+            &resolved_rules,
+            verbose_logging,
+            &rule_ctx,
+            mock_request_origin.as_deref(),
+        );
+        if let Some(ref state) = admin_state {
+            record_mock_traffic(
+                state,
+                req_id,
+                &method_str,
+                &original_uri,
+                original_host,
+                &start_time,
+                has_rules,
+                &resolved_rules,
+                &response,
+                &req,
+                &client_ip,
+                client_app.as_deref(),
+                client_pid,
+                client_path.as_deref(),
+                account_name.as_deref(),
+                listener_port,
+                &devtools_client_req_id,
+            );
+        }
+        return Ok(response);
+    }
+
+    if let Some(ref location) = resolved_rules.location_href {
+        if verbose_logging {
+            info!("[{}] [LOCATION_HREF] -> {}", req_id, location);
+        }
+        let body = format!(
+            r#"<!doctype html><html><head><meta charset="utf-8"></head><body><script>location.href = "{}";</script></body></html>"#,
+            location
+        );
+        let mut response = Response::builder()
+            .status(hyper::StatusCode::OK)
+            .header(hyper::header::CONTENT_TYPE, "text/html; charset=utf-8")
+            .body(full_body(body))
+            .unwrap();
+        apply_mock_response_rules(
+            &mut response,
+            &resolved_rules,
+            verbose_logging,
+            &rule_ctx,
+            mock_request_origin.as_deref(),
+        );
         if let Some(ref state) = admin_state {
             record_mock_traffic(
                 state,
@@ -2422,7 +2482,33 @@ pub(crate) async fn handle_decoded_request(
             info!("[{}] [MOCK_FILE] Serving file: {}", req_id, mock_file);
         }
         let status_code = resolved_rules.status_code.unwrap_or(200);
-        let response = serve_mock_file(mock_file, status_code, None).await;
+        let mut response = if mock_file.starts_with("http://") || mock_file.starts_with("https://")
+        {
+            crate::utils::mock::load_remote_response(
+                mock_file,
+                &resolved_rules,
+                verbose_logging,
+                &rule_ctx,
+            )
+            .await
+            .unwrap_or_else(|| {
+                Response::builder()
+                    .status(502)
+                    .body(full_body(b"Failed to fetch remote URL".to_vec()))
+                    .unwrap()
+            })
+        } else {
+            serve_mock_file(mock_file, status_code, None).await
+        };
+        if !(mock_file.starts_with("http://") || mock_file.starts_with("https://")) {
+            apply_mock_response_rules(
+                &mut response,
+                &resolved_rules,
+                verbose_logging,
+                &rule_ctx,
+                mock_request_origin.as_deref(),
+            );
+        }
         if let Some(ref state) = admin_state {
             record_mock_traffic(
                 state,
@@ -2464,7 +2550,14 @@ pub(crate) async fn handle_decoded_request(
             req_id: req_id.to_string(),
         };
         let status_code = resolved_rules.status_code.unwrap_or(200);
-        let response = serve_mock_file(mock_template, status_code, Some(&template_vars)).await;
+        let mut response = serve_mock_file(mock_template, status_code, Some(&template_vars)).await;
+        apply_mock_response_rules(
+            &mut response,
+            &resolved_rules,
+            verbose_logging,
+            &rule_ctx,
+            mock_request_origin.as_deref(),
+        );
         if let Some(ref state) = admin_state {
             record_mock_traffic(
                 state,
@@ -2497,7 +2590,22 @@ pub(crate) async fn handle_decoded_request(
             );
         }
         let status_code = resolved_rules.status_code.unwrap_or(200);
-        let response = serve_mock_file(mock_rawfile, status_code, None).await;
+        let mut response = if mock_rawfile.starts_with('(') && mock_rawfile.ends_with(')') {
+            crate::utils::mock::build_inline_rawfile_response(
+                &mock_rawfile[1..mock_rawfile.len() - 1],
+                verbose_logging,
+                &rule_ctx,
+            )
+        } else {
+            serve_mock_file(mock_rawfile, status_code, None).await
+        };
+        apply_mock_response_rules(
+            &mut response,
+            &resolved_rules,
+            verbose_logging,
+            &rule_ctx,
+            mock_request_origin.as_deref(),
+        );
         if let Some(ref state) = admin_state {
             record_mock_traffic(
                 state,
@@ -6865,6 +6973,25 @@ async fn serve_mock_file(
     status_code: u16,
     template_vars: Option<&TemplateVars>,
 ) -> Response<BoxBody> {
+    if file_path.starts_with('(') && file_path.ends_with(')') {
+        let inline = &file_path[1..file_path.len() - 1];
+        let body_bytes = if let Some(vars) = template_vars {
+            process_template(inline, vars).into_bytes()
+        } else {
+            inline.as_bytes().to_vec()
+        };
+        let content_type = if template_vars.is_some() {
+            "application/json; charset=utf-8"
+        } else {
+            "text/plain; charset=utf-8"
+        };
+        return Response::builder()
+            .status(status_code)
+            .header(hyper::header::CONTENT_TYPE, content_type)
+            .body(full_body(body_bytes))
+            .unwrap();
+    }
+
     match tokio::fs::read(file_path).await {
         Ok(raw_bytes) => {
             let content_type = guess_content_type(file_path);
@@ -6910,6 +7037,28 @@ async fn serve_mock_file(
                 .unwrap()
         }
     }
+}
+
+fn apply_mock_response_rules(
+    response: &mut Response<BoxBody>,
+    resolved_rules: &ResolvedRules,
+    verbose_logging: bool,
+    rule_ctx: &RequestContext,
+    request_origin: Option<&str>,
+) {
+    let taken = std::mem::replace(response, Response::builder().body(empty_body()).unwrap());
+    let (mut parts, body) = taken.into_parts();
+    let mut header_rules = resolved_rules.clone();
+    // Preserve the mock response status unless replace_status is explicitly set.
+    header_rules.status_code = None;
+    apply_res_rules(
+        &mut parts,
+        &header_rules,
+        verbose_logging,
+        rule_ctx,
+        request_origin,
+    );
+    *response = Response::from_parts(parts, body);
 }
 
 fn apply_resolved_req_headers_to_outgoing_request<B>(
@@ -13544,3 +13693,6 @@ mod coverage_90_wave {
         upstream_task.abort();
     }
 }
+
+#[cfg(test)]
+mod parity_tests;

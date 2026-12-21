@@ -1,6 +1,6 @@
 //! Shared, opt-in application layer for authenticated tunnel clients.
 //! Dispatch into the regular rule handlers directly, never the admin router.
-pub(super) mod h3_in;
+pub(crate) mod h3_in;
 use crate::{
     proxy::http,
     server::{self, BoxBody, RulesResolver, TlsConfig, TlsInterceptConfig},
@@ -22,7 +22,7 @@ pub(crate) struct Inspector {
 }
 
 #[derive(Clone)]
-pub(super) struct Peer {
+pub(crate) struct Peer {
     inspector: Arc<Inspector>,
     pub(super) client: SocketAddr,
     // Keep routing and TLS decisions on the original inner address.
@@ -31,7 +31,7 @@ pub(super) struct Peer {
     protocol: &'static str,
     rules: Arc<dyn RulesResolver>,
 }
-pub(super) fn peer(
+pub(crate) fn peer(
     inspector: &Option<Arc<Inspector>>,
     rules: &Arc<dyn RulesResolver>,
     protocol: &'static str,
@@ -99,14 +99,14 @@ impl Peer {
         })
     }
 
-    pub(super) async fn enabled(&self) -> bool {
+    pub(crate) async fn enabled(&self) -> bool {
         let config = self.inspector.state.runtime_config.read().await;
         config.enable_tls_interception
             || !config.intercept_include.is_empty()
             || !config.ip_intercept_include.is_empty()
     }
 
-    pub(super) async fn select(
+    pub(crate) async fn select(
         &self,
         target: &Address,
         name: &str,
@@ -188,7 +188,7 @@ impl Peer {
     }
 }
 
-pub(super) struct Http {
+pub(crate) struct Http {
     peer: Peer,
     host: String,
     port: u16,

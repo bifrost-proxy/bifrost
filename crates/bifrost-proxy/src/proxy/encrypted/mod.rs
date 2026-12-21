@@ -3,7 +3,7 @@ mod device;
 pub(crate) mod inspect;
 mod meter;
 mod routing;
-mod sniff;
+pub(crate) mod sniff;
 pub(crate) mod ss;
 pub(crate) mod trojan;
 pub(crate) mod tunnels;
