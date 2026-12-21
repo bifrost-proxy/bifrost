@@ -17,6 +17,7 @@ const knownPages = new Map(
       "docs/README.md",
       {
         target: "reference/index.md",
+        section: "core",
         title: "文档总览",
         description: "Bifrost 文档目录与推荐阅读路径。",
         order: 1,
@@ -26,6 +27,7 @@ const knownPages = new Map(
       "docs/overview.md",
       {
         target: "getting-started/overview.md",
+        section: "getting-started",
         title: "项目概览",
         description: "用几分钟理解 Bifrost 的定位、能力边界和适合的使用场景。",
         order: 10,
@@ -35,8 +37,9 @@ const knownPages = new Map(
       "docs/getting-started.md",
       {
         target: "getting-started/installation.md",
+        section: "getting-started",
         title: "安装与启动",
-        description: "按照 docs/getting-started.md 的最新方式安装和启动 Bifrost。",
+        description: "安装与启动 Bifrost（CLI、桌面端与源码构建）、管理端入口与卸载方式。",
         order: 20,
       },
     ],
@@ -44,6 +47,7 @@ const knownPages = new Map(
       "docs/mobile-proxy.md",
       {
         target: "getting-started/mobile-proxy.md",
+        section: "getting-started",
         title: "移动端连接 Bifrost",
         description: "让 iPhone、iPad 或 Android 设备连接到 PC、Mac 或 Linux 上运行的 Bifrost 代理。",
         order: 25,
@@ -53,6 +57,7 @@ const knownPages = new Map(
       "docs/cli-quick-start.md",
       {
         target: "getting-started/cli-quick-start.md",
+        section: "getting-started",
         title: "CLI 快速开始",
         description: "按场景快速掌握 Bifrost CLI 的常用工作流。",
         order: 30,
@@ -62,6 +67,7 @@ const knownPages = new Map(
       "docs/desktop.md",
       {
         target: "getting-started/desktop.md",
+        section: "getting-started",
         title: "桌面版安装与构建",
         description: "桌面版安装方式、本地构建步骤与常见注意事项。",
         order: 40,
@@ -71,203 +77,256 @@ const knownPages = new Map(
       "docs/cli.md",
       {
         target: "reference/cli.md",
+        section: "core",
         title: "CLI 详细命令",
         description: "Bifrost CLI 命令、参数与环境变量的完整参考。",
         order: 110,
       },
     ],
     [
+      "docs/rules/proxy-setup.md",
+      {
+        section: "core",
+        title: "代理协议、账号与证书",
+        description: "针对 HTTP、SOCKS5、HTTPS、Shadowsocks、Trojan、Hysteria 2、TUIC v5 与 WireGuard 的配置、账号与证书管理。",
+        order: 112,
+      },
+    ],
+    [
+      "docs/rules/policy-center.md",
+      {
+        section: "core",
+        title: "策略中心",
+        description: "设备账号下发、按协议/账号分流、sing-box 规则集订阅、版本回滚与 QUIC 协议诊断。",
+        order: 114,
+      },
+    ],
+    [
       "docs/client-admin.md",
       {
         target: "reference/client-admin.md",
+        section: "core",
         title: "Client 远程管理",
         description: "通过 Admin API 直连并管理另一台 Bifrost 的目标配置、登录、安全边界与常用工作流。",
         order: 115,
       },
     ],
     [
-      "docs/rule.md",
+      "docs/agent-skill.md",
       {
-        target: "reference/rule-engine.md",
-        title: "规则引擎",
-        description: "Bifrost 规则系统的能力全景与配置入口。",
+        target: "reference/agent-skill.md",
+        section: "core",
+        title: "Agent Skill 安装说明",
+        description: "Bifrost Agent Skill 的安装方式、远程模式边界与使用入口。",
+        order: 118,
+      },
+    ],
+    [
+      "docs/breakpoint.md",
+      {
+        target: "reference/breakpoint.md",
+        section: "core",
+        title: "Breakpoint 断点调试",
+        description: "在转发 HTTP 流量时暂停、检查、编辑并恢复匹配的请求或响应。",
         order: 120,
-      },
-    ],
-    [
-      "docs/operation.md",
-      {
-        target: "reference/operations.md",
-        title: "运行操作",
-        description: "启动、使用与运行 Bifrost 的常见操作说明。",
-        order: 130,
-      },
-    ],
-    [
-      "docs/pattern.md",
-      {
-        target: "reference/patterns.md",
-        title: "匹配模式",
-        description: "域名、路径、通配符与正则等匹配模式说明。",
-        order: 140,
-      },
-    ],
-    [
-      "docs/scripts.md",
-      {
-        target: "reference/scripting.md",
-        title: "脚本能力",
-        description: "QuickJS 脚本能力、限制与使用方式。",
-        order: 150,
-      },
-    ],
-    [
-      "docs/values.md",
-      {
-        target: "reference/values.md",
-        title: "Values 使用说明",
-        description: "Values 存储、规则引用、CLI 管理与脚本访问说明。",
-        order: 160,
       },
     ],
     [
       "docs/replay.md",
       {
         target: "reference/replay.md",
+        section: "core",
         title: "请求重放说明",
-        description: "请求重放能力、支持类型和使用建议。",
-        order: 170,
+        description: "请求重放能力、集合管理、支持类型与使用建议。",
+        order: 125,
       },
     ],
     [
-      "docs/architecture.md",
+      "docs/scripts.md",
       {
-        target: "reference/architecture.md",
-        title: "项目结构与模块说明",
-        description: "Bifrost 代码仓库结构与核心模块说明。",
-        order: 180,
+        target: "reference/scripting.md",
+        section: "core",
+        title: "脚本开发与沙箱",
+        description: "QuickJS 脚本管理、运行时对象、示例与沙箱配置说明。",
+        order: 130,
       },
     ],
     [
-      "docs/agent-skill.md",
+      "docs/values.md",
       {
-        target: "reference/agent-skill.md",
-        title: "Agent Skill 安装说明",
-        description: "Bifrost Agent Skill 的安装方式与使用入口。",
-        order: 190,
+        target: "reference/values.md",
+        section: "core",
+        title: "Values 使用说明",
+        description: "Values 存储、规则引用、CLI 管理与脚本访问说明。",
+        order: 135,
+      },
+    ],
+    [
+      "docs/rule.md",
+      {
+        target: "reference/rule-engine.md",
+        section: "rules",
+        title: "规则引擎与语法",
+        description: "Bifrost 规则系统的完整语法、默认规则、分享校验与自动 TLS 解包边界。",
+        order: 200,
+      },
+    ],
+    [
+      "docs/operation.md",
+      {
+        target: "reference/operations.md",
+        section: "rules",
+        title: "操作符与模板变量",
+        description: "规则操作符语法、Value 类型、模板变量、数据格式与完整协议索引。",
+        order: 204,
+      },
+    ],
+    [
+      "docs/pattern.md",
+      {
+        target: "reference/patterns.md",
+        section: "rules",
+        title: "匹配模式",
+        description: "域名、IP/CIDR、通配符、路径通配、正则与否定规则的完整匹配规范。",
+        order: 202,
       },
     ],
     [
       "docs/rules/README.md",
       {
         target: "reference/rules/index.md",
-        title: "Rules 概览",
-        description: "Bifrost Rules 语法与能力目录。",
-        order: 200,
+        section: "rules",
+        title: "规则协议手册",
+        description: "按协议类别组织的 Bifrost Rules 语法与能力目录。",
+        order: 206,
       },
     ],
     [
-      "docs/rules/proxy-setup.md",
+      "docs/rules/rule-priority.md",
       {
-        title: "代理配置与证书",
-        description: "针对 HTTP、SOCKS5、HTTPS、Shadowsocks 和 Trojan 的双端配置、密码管理与证书获取。",
-        order: 209,
+        section: "rules",
+        title: "规则优先级",
+        description: "规则优先级计算、冲突裁决与合并执行顺序。",
+        order: 208,
       },
     ],
     [
       "docs/rules/routing.md",
       {
-        title: "路由控制",
-        description: "规则路由、转发与代理控制说明。",
+        section: "rules",
+        title: "路由与转发",
+        description: "独立开关、动态出口、DNS、主机转发、上游代理、HTTP/3、PAC 与隧道控制。",
         order: 210,
       },
     ],
     [
       "docs/rules/request-modification.md",
       {
+        section: "rules",
         title: "请求改写",
-        description: "请求头、请求体与相关字段的改写说明。",
+        description: "请求头、Cookie、方法、认证、CORS 与编码等请求侧改写说明。",
         order: 220,
       },
     ],
     [
       "docs/rules/response-modification.md",
       {
+        section: "rules",
         title: "响应改写",
-        description: "响应头、响应体与相关字段的改写说明。",
+        description: "响应头、Cookie、CORS、缓存、下载、Trailers 与内容类型改写说明。",
         order: 230,
       },
     ],
     [
       "docs/rules/url-manipulation.md",
       {
+        section: "rules",
         title: "URL 改写",
-        description: "URL、路径与查询参数的改写能力。",
+        description: "URL 查询参数与路径替换的改写能力。",
         order: 240,
       },
     ],
     [
       "docs/rules/body-manipulation.md",
       {
-        title: "Body 改写",
-        description: "请求体与响应体改写能力说明。",
+        section: "rules",
+        title: "Body 与内容注入",
+        description: "文件/模板响应、请求与响应 Body 改写及 HTML/CSS/JS 注入能力。",
         order: 250,
       },
     ],
     [
       "docs/rules/timing-throttle.md",
       {
-        title: "流量控制",
-        description: "延迟、限速与相关节流能力说明。",
-        order: 260,
+        section: "rules",
+        title: "延迟与限速",
+        description: "请求/响应延迟与上传/下载带宽限速模拟说明。",
+        order: 270,
       },
     ],
     [
       "docs/rules/status-redirect.md",
       {
-        title: "状态跳转",
-        description: "状态码控制、重定向和响应分支能力。",
-        order: 270,
+        section: "rules",
+        title: "状态码与重定向",
+        description: "合成状态码、响应状态码替换与 URL 重定向能力。",
+        order: 260,
       },
     ],
     [
       "docs/rules/filters.md",
       {
-        title: "过滤器",
-        description: "请求与响应过滤条件的配置方式。",
+        section: "rules",
+        title: "过滤器与控制",
+        description: "includeFilter、excludeFilter、passthrough、delete 与 skip 规则说明。",
         order: 280,
       },
     ],
     [
       "docs/rules/websocket.md",
       {
-        title: "WebSocket",
-        description: "WebSocket 相关规则与使用说明。",
-        order: 290,
+        section: "rules",
+        title: "WebSocket 规则",
+        description: "WebSocket 协议转发、路径拼接与隧道处理说明。",
+        order: 300,
       },
     ],
     [
       "docs/rules/scripts.md",
       {
+        section: "rules",
         title: "脚本规则",
-        description: "在 Rules 中接入脚本能力的方式。",
-        order: 300,
+        description: "在 Rules 中挂载 reqScript、resScript、resStreamScript、decode 与 bp 协议。",
+        order: 290,
       },
     ],
     [
       "docs/rules/patterns.md",
       {
-        title: "规则模式",
-        description: "Rules 内的匹配模式与优先级细节。",
+        section: "rules",
+        title: "匹配模式速查与案例",
+        description: "常见 URL 匹配模式真值表、边界案例与排障速查。",
         order: 310,
       },
     ],
     [
-      "docs/rules/rule-priority.md",
+      "docs/architecture.md",
       {
-        title: "规则优先级",
-        description: "规则冲突与优先级处理方式。",
-        order: 320,
+        target: "reference/architecture.md",
+        section: "engineering",
+        title: "项目结构与模块说明",
+        description: "Bifrost 代码仓库结构与核心 crate 模块说明。",
+        order: 410,
+      },
+    ],
+    [
+      "docs/coverage.md",
+      {
+        target: "reference/coverage.md",
+        section: "engineering",
+        title: "测试覆盖率机制",
+        description: "单元、集成与 E2E 合并覆盖率度量及 90% 棘轮门禁工作流。",
+        order: 420,
       },
     ],
   ].map(([source, config]) => [normalizePath(source), config]),
@@ -279,6 +338,7 @@ const knownEnglishPages = new Map(
       "docs-en/README.md",
       {
         target: "en/reference/index.md",
+        section: "core",
         title: "Documentation Overview",
         description: "Bifrost documentation directory and recommended reading paths.",
         order: 1,
@@ -288,6 +348,7 @@ const knownEnglishPages = new Map(
       "docs-en/overview.md",
       {
         target: "en/getting-started/overview.md",
+        section: "getting-started",
         title: "Project Overview",
         description: "Understand Bifrost positioning, scope, and common use cases.",
         order: 10,
@@ -297,8 +358,9 @@ const knownEnglishPages = new Map(
       "docs-en/getting-started.md",
       {
         target: "en/getting-started/installation.md",
+        section: "getting-started",
         title: "Installation and Startup",
-        description: "Install and start Bifrost using the English documentation path.",
+        description: "Install and start Bifrost via CLI, desktop app, or source build, plus Admin UI and uninstall steps.",
         order: 20,
       },
     ],
@@ -306,6 +368,7 @@ const knownEnglishPages = new Map(
       "docs-en/mobile-proxy.md",
       {
         target: "en/getting-started/mobile-proxy.md",
+        section: "getting-started",
         title: "Connect a Mobile Device to Bifrost",
         description: "Connect iPhone, iPad, and Android devices to Bifrost on a PC, Mac, or Linux host.",
         order: 25,
@@ -315,6 +378,7 @@ const knownEnglishPages = new Map(
       "docs-en/cli-quick-start.md",
       {
         target: "en/getting-started/cli-quick-start.md",
+        section: "getting-started",
         title: "CLI Quick Start",
         description: "Task-oriented Bifrost CLI workflows.",
         order: 30,
@@ -324,6 +388,7 @@ const knownEnglishPages = new Map(
       "docs-en/desktop.md",
       {
         target: "en/getting-started/desktop.md",
+        section: "getting-started",
         title: "Desktop Installation and Build",
         description: "Desktop app installation, local build steps, and notes.",
         order: 40,
@@ -333,212 +398,256 @@ const knownEnglishPages = new Map(
       "docs-en/cli.md",
       {
         target: "en/reference/cli.md",
+        section: "core",
         title: "CLI Command Reference",
         description: "Bifrost CLI commands, flags, environment variables, and workflows.",
         order: 110,
       },
     ],
     [
+      "docs-en/rules/proxy-setup.md",
+      {
+        section: "core",
+        title: "Proxy Protocols, Accounts & Certificates",
+        description: "Configure HTTP, SOCKS5, HTTPS, Shadowsocks, Trojan, Hysteria 2, TUIC v5, and WireGuard listeners, credentials, and CAs.",
+        order: 112,
+      },
+    ],
+    [
+      "docs-en/rules/policy-center.md",
+      {
+        section: "core",
+        title: "Policy Center",
+        description: "Issue device accounts, bind routes by protocol/account, serve sing-box rule sets, roll back revisions, and run QUIC diagnostics.",
+        order: 114,
+      },
+    ],
+    [
       "docs-en/client-admin.md",
       {
         target: "en/reference/client-admin.md",
+        section: "core",
         title: "Client Remote Administration",
         description: "Configure targets, authenticate, and manage another Bifrost directly through its Admin API.",
         order: 115,
       },
     ],
     [
-      "docs-en/rule.md",
-      {
-        target: "en/reference/rule-engine.md",
-        title: "Rule Engine",
-        description: "Bifrost rule system overview and configuration entry points.",
-        order: 120,
-      },
-    ],
-    [
-      "docs-en/operation.md",
-      {
-        target: "en/reference/operations.md",
-        title: "Operation Reference",
-        description: "Rule operation value formats and common usage.",
-        order: 130,
-      },
-    ],
-    [
-      "docs-en/pattern.md",
-      {
-        target: "en/reference/patterns.md",
-        title: "Matching Patterns",
-        description: "Domain, path, wildcard, regex, and negated pattern behavior.",
-        order: 140,
-      },
-    ],
-    [
-      "docs-en/scripts.md",
-      {
-        target: "en/reference/scripting.md",
-        title: "Scripting",
-        description: "QuickJS scripting capabilities, restrictions, and usage.",
-        order: 150,
-      },
-    ],
-    [
-      "docs-en/values.md",
-      {
-        target: "en/reference/values.md",
-        title: "Values Guide",
-        description: "Values storage, rule references, CLI management, and script access.",
-        order: 160,
-      },
-    ],
-    [
-      "docs-en/replay.md",
-      {
-        target: "en/reference/replay.md",
-        title: "Request Replay",
-        description: "Request replay capabilities, supported cases, and usage guidance.",
-        order: 170,
-      },
-    ],
-    [
-      "docs-en/architecture.md",
-      {
-        target: "en/reference/architecture.md",
-        title: "Project Structure",
-        description: "Repository layout and core module descriptions.",
-        order: 180,
-      },
-    ],
-    [
       "docs-en/agent-skill.md",
       {
         target: "en/reference/agent-skill.md",
+        section: "core",
         title: "Agent Skill Installation",
-        description: "Install and use the Bifrost Agent Skill.",
-        order: 190,
+        description: "Install and use the Bifrost Agent Skills and understand the two remote modes.",
+        order: 118,
       },
     ],
     [
       "docs-en/breakpoint.md",
       {
         target: "en/reference/breakpoint.md",
-        title: "Breakpoint",
-        description: "Pause, inspect, edit, and resume matched HTTP traffic.",
-        order: 195,
+        section: "core",
+        title: "Breakpoint Debugging",
+        description: "Pause, inspect, edit, and resume matched HTTP requests and responses.",
+        order: 120,
+      },
+    ],
+    [
+      "docs-en/replay.md",
+      {
+        target: "en/reference/replay.md",
+        section: "core",
+        title: "Request Replay",
+        description: "Request replay capabilities, collections, supported formats, and usage guidance.",
+        order: 125,
+      },
+    ],
+    [
+      "docs-en/scripts.md",
+      {
+        target: "en/reference/scripting.md",
+        section: "core",
+        title: "Scripting & Sandbox",
+        description: "QuickJS script management, runtime objects, recipes, and sandbox configuration.",
+        order: 130,
+      },
+    ],
+    [
+      "docs-en/values.md",
+      {
+        target: "en/reference/values.md",
+        section: "core",
+        title: "Values Guide",
+        description: "Values storage, rule references, CLI management, and script access.",
+        order: 135,
+      },
+    ],
+    [
+      "docs-en/rule.md",
+      {
+        target: "en/reference/rule-engine.md",
+        section: "rules",
+        title: "Rule Engine & Syntax",
+        description: "Bifrost rule syntax, global Default rule, share verification, and auto TLS interception boundaries.",
+        order: 200,
+      },
+    ],
+    [
+      "docs-en/operation.md",
+      {
+        target: "en/reference/operations.md",
+        section: "rules",
+        title: "Operations & Templates",
+        description: "Operation syntax, value types, template variables, data formats, and complete protocol index.",
+        order: 204,
+      },
+    ],
+    [
+      "docs-en/pattern.md",
+      {
+        target: "en/reference/patterns.md",
+        section: "rules",
+        title: "Matching Patterns",
+        description: "Complete specification for domain, IP/CIDR, wildcard, path wildcard, regex, and negated patterns.",
+        order: 202,
       },
     ],
     [
       "docs-en/rules/README.md",
       {
         target: "en/reference/rules/index.md",
-        title: "Rules Overview",
-        description: "Bifrost Rules syntax and capability catalog.",
-        order: 200,
+        section: "rules",
+        title: "Rules Protocol Reference",
+        description: "Bifrost Rules syntax and capability catalog organized by protocol category.",
+        order: 206,
       },
     ],
     [
-      "docs-en/rules/proxy-setup.md",
+      "docs-en/rules/rule-priority.md",
       {
-        title: "Proxy setup and certificates",
-        description: "Configure HTTP, SOCKS5, HTTPS, Shadowsocks and Trojan clients, credentials and public CAs.",
-        order: 209,
+        section: "rules",
+        title: "Rule Priority",
+        description: "Rule priority scoring, conflict resolution, and merge execution order.",
+        order: 208,
       },
     ],
     [
       "docs-en/rules/routing.md",
       {
-        title: "Routing",
-        description: "Rule routing, forwarding, and proxy control.",
+        section: "rules",
+        title: "Routing & Forwarding",
+        description: "Standalone switches, dynamic egress, DNS, host forwarding, upstream proxies, HTTP/3, PAC, and tunnels.",
         order: 210,
       },
     ],
     [
       "docs-en/rules/request-modification.md",
       {
+        section: "rules",
         title: "Request Modification",
-        description: "Request headers, body, and related rewrite operations.",
+        description: "Request headers, cookies, method, auth, CORS, and encoding rewrite operations.",
         order: 220,
       },
     ],
     [
       "docs-en/rules/response-modification.md",
       {
+        section: "rules",
         title: "Response Modification",
-        description: "Response headers, body, and related rewrite operations.",
+        description: "Response headers, cookies, CORS, cache, downloads, trailers, and content-type rewrites.",
         order: 230,
       },
     ],
     [
       "docs-en/rules/url-manipulation.md",
       {
+        section: "rules",
         title: "URL Manipulation",
-        description: "URL, path, and query-parameter rewrite capabilities.",
+        description: "URL query-parameter and path replacement capabilities.",
         order: 240,
       },
     ],
     [
       "docs-en/rules/body-manipulation.md",
       {
-        title: "Body Manipulation",
-        description: "Request and response body manipulation capabilities.",
+        section: "rules",
+        title: "Body & Content Injection",
+        description: "File/template mocks, request and response body manipulation, and HTML/CSS/JS injection.",
         order: 250,
       },
     ],
     [
       "docs-en/rules/timing-throttle.md",
       {
-        title: "Delay and Throttling",
-        description: "Delay, speed limiting, and throttling capabilities.",
-        order: 260,
+        section: "rules",
+        title: "Delay & Throttling",
+        description: "Request/response delays and upload/download throughput limiting.",
+        order: 270,
       },
     ],
     [
       "docs-en/rules/status-redirect.md",
       {
-        title: "Status and Redirect",
-        description: "Status-code control, redirects, and response branching.",
-        order: 270,
+        section: "rules",
+        title: "Status & Redirect",
+        description: "Synthetic status codes, status replacement, and URL redirects.",
+        order: 260,
       },
     ],
     [
       "docs-en/rules/filters.md",
       {
-        title: "Filters",
-        description: "Request and response filter configuration.",
+        section: "rules",
+        title: "Filters & Control",
+        description: "includeFilter, excludeFilter, passthrough, delete, and skip rules.",
         order: 280,
       },
     ],
     [
       "docs-en/rules/websocket.md",
       {
-        title: "WebSocket",
-        description: "WebSocket routing rules and usage.",
-        order: 290,
+        section: "rules",
+        title: "WebSocket Rules",
+        description: "WebSocket routing, path concatenation, and tunnel behavior.",
+        order: 300,
       },
     ],
     [
       "docs-en/rules/scripts.md",
       {
+        section: "rules",
         title: "Script Rules",
-        description: "Attach scripts to Rules.",
-        order: 300,
+        description: "Attach reqScript, resScript, resStreamScript, decode, and bp protocols in rules.",
+        order: 290,
       },
     ],
     [
       "docs-en/rules/patterns.md",
       {
-        title: "Rule Patterns",
-        description: "Rule matching patterns and priority details.",
+        section: "rules",
+        title: "Pattern Cookbook & Examples",
+        description: "Practical URL matching truth tables, edge cases, and troubleshooting examples.",
         order: 310,
       },
     ],
     [
-      "docs-en/rules/rule-priority.md",
+      "docs-en/architecture.md",
       {
-        title: "Rule Priority",
-        description: "Rule conflict and priority handling.",
-        order: 320,
+        target: "en/reference/architecture.md",
+        section: "engineering",
+        title: "Project Structure & Modules",
+        description: "Repository layout and core Rust crate descriptions.",
+        order: 410,
+      },
+    ],
+    [
+      "docs-en/coverage.md",
+      {
+        target: "en/reference/coverage.md",
+        section: "engineering",
+        title: "Test Coverage Mechanism",
+        description: "Merged unit, integration, and E2E coverage measurement and the 90% ratchet gate.",
+        order: 420,
       },
     ],
   ].map(([source, config]) => [normalizePath(source), config]),
@@ -615,6 +724,20 @@ function defaultOrder(source, index) {
   return 900 + index;
 }
 
+function defaultSection(source) {
+  const normalized = normalizePath(source);
+  if (normalized.startsWith("docs/rules/") || normalized.startsWith("docs-en/rules/")) {
+    return "rules";
+  }
+  if (
+    normalized.startsWith("docs/getting-started") ||
+    normalized.startsWith("docs-en/getting-started")
+  ) {
+    return "getting-started";
+  }
+  return "core";
+}
+
 function walkMarkdownFiles(rootDir, currentDir = rootDir, results = []) {
   for (const entry of fs.readdirSync(currentDir, { withFileTypes: true })) {
     if (entry.name.startsWith(".")) {
@@ -644,6 +767,7 @@ function createPage({ source, markdown, index }) {
   const normalizedSource = normalizePath(source);
   const override = knownPages.get(normalizedSource) ?? knownEnglishPages.get(normalizedSource) ?? {};
   const target = normalizePath(override.target ?? defaultTargetForSource(normalizedSource));
+  const section = override.section ?? defaultSection(normalizedSource);
   const fallbackTitle = override.title ?? titleFromPath(normalizedSource);
   const title = override.title ?? titleFromMarkdown(markdown, fallbackTitle);
   const description = override.description ?? defaultDescription(title, normalizedSource);
@@ -652,6 +776,7 @@ function createPage({ source, markdown, index }) {
   return {
     source: normalizedSource,
     target,
+    section,
     title,
     description,
     order,

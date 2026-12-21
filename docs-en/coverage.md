@@ -1,4 +1,4 @@
-> Language: **English** | [中文](../docs/coverage.md)
+> **English** | [中文](../docs/coverage.md)
 
 # Test Coverage Mechanism
 
@@ -10,6 +10,9 @@ coverage** goal.
 ## TL;DR
 
 ```bash
+# 0. Fast local pre-push check (instruments only changed crates against the 90% changed-lines gate):
+make coverage-changed
+
 # 1. Measure everything (unit + integration), merge, emit JSON, enforce floors,
 #    and print exactly where to add tests:
 bash scripts/ci/coverage-all.sh --json --gate --gaps

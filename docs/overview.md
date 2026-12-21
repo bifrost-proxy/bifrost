@@ -13,15 +13,15 @@ Bifrost 是一个由 Rust 编写的高性能代理服务器，灵感来源于 Wh
 
 ## 核心能力
 
-- 支持 HTTP/1.1、HTTP/2、HTTP/3、HTTPS、SOCKS5、WebSocket 与 SSE
-- 可用 [Shadowsocks 和 Trojan](./rules/routing.md#原生-shadowsocks-和-trojan) 收发 TCP 和 UDP 流量，支持独立监听端口和多用户认证
-- 支持 TLS MITM、证书管理与按域名透传/拦截
-- 提供丰富的 Rules 语法，用于改写、路由、Mock、注入与限流
-- 内置 QuickJS 沙箱脚本能力，适合处理动态逻辑
-- 内置 Web UI，可查看流量、编辑规则、回放请求与追踪脚本日志
-- 支持临时端口绑定，让一个常驻代理服务按入口端口隔离不同任务的规则和流量
-- 支持 remote-invoke，用于在授权后查询远端流量、读取/修改远端文件、执行受策略约束的远端命令
-- 支持 Agent Skill 安装，把真实 traffic 证据交给 Agent 做协议理解与业务自动化沉淀
+- 多协议代理与加密入口：支持 HTTP/1.1、HTTP/2、HTTP/3、HTTPS、SOCKS5、WebSocket、SSE、gRPC，以及 [Shadowsocks、Trojan、Hysteria 2、TUIC v5 和 WireGuard](./rules/proxy-setup.md)（TCP/UDP）独立监听与多用户认证
+- [策略中心](./rules/policy-center.md)：支持按设备下发账号、按协议/账号分流、发布 sing-box 规则集、版本回滚与本机 QUIC 诊断
+- TLS MITM 与细粒度控制：支持 CA 管理、按规则/域名/应用/客户端 IP 控制拦截或透传
+- 强大的[规则系统](./rule.md)：支持路由、动态出口订阅、请求/响应改写、Mock、HTML/CSS/JS 注入、延迟限流、全局 `Default` 规则与可校验分享链接
+- 交互式调试：支持 [Breakpoint 断点暂停改包](./breakpoint.md)、[请求重放](./replay.md)与超级性能模式实时观测
+- [QuickJS 沙箱脚本](./scripts.md)：支持 Request、Response、真流式 SSE（`resStreamScript`）、Decode 与二进制协议 Parser（`bp`）脚本
+- 临时端口绑定：一个常驻代理服务按入口端口隔离多个任务的规则与流量
+- 双模远程协作：支持直连 Admin API 的 [Client 远程管理](./client-admin.md)，以及通过 Relay 与授权策略执行远端文件与命令的 `bifrost remote`
+- AI / IM 集成：支持 [Agent Skill](./agent-skill.md) 安装与飞书/微信 IM Gateway 通道
 
 ## 产品形态
 

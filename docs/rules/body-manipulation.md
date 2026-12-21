@@ -1,3 +1,5 @@
+> **中文** | [English](../../docs-en/rules/body-manipulation.md)
+
 # Body 操作规则
 
 本章介绍对请求和响应 Body 进行处理的规则。
@@ -283,8 +285,8 @@ www.example.com resReplace://(/\d{4}-\d{4}-\d{4}-\d{4}/g=****-****-****-****)
 ````txt
 ```replace
 {
-  ".doupay.com\"": ".nodoupay.com\"",
-  "\"inf.baohuaxia.com\"": "\"inf.nobaohuaxia.com\""
+  ".example.com\"": ".staging.example.com\"",
+  "\"api.example.net\"": "\"staging-api.example.net\""
 }
 ```
 

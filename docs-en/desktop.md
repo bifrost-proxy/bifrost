@@ -1,4 +1,4 @@
-> Language: **English** | [中文](../docs/desktop.md)
+> **English** | [中文](../docs/desktop.md)
 
 # Desktop Installation and Build
 

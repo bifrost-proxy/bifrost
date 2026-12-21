@@ -1,3 +1,5 @@
+> **中文** | [English](../../docs-en/rules/url-manipulation.md)
+
 # URL 操作规则
 
 本章介绍动态修改请求 URL 的规则。

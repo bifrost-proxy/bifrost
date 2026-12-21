@@ -1,10 +1,12 @@
 ---
-title: "Body 改写"
-description: "请求体与响应体改写能力说明。"
+title: "Body 与内容注入"
+description: "文件/模板响应、请求与响应 Body 改写及 HTML/CSS/JS 注入能力。"
 editLink: false
 ---
 
 > 此页面由 `docs/rules/body-manipulation.md` 自动同步生成。
+> **中文** | [English](../../en/reference/rules/body-manipulation)
+
 # Body 操作规则
 
 本章介绍对请求和响应 Body 进行处理的规则。
@@ -290,8 +292,8 @@ www.example.com resReplace://(/\d{4}-\d{4}-\d{4}-\d{4}/g=****-****-****-****)
 ````txt
 ```replace
 {
-  ".doupay.com\"": ".nodoupay.com\"",
-  "\"inf.baohuaxia.com\"": "\"inf.nobaohuaxia.com\""
+  ".example.com\"": ".staging.example.com\"",
+  "\"api.example.net\"": "\"staging-api.example.net\""
 }
 ```
 

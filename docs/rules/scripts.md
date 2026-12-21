@@ -1,3 +1,5 @@
+> **中文** | [English](../../docs-en/rules/scripts.md)
+
 # 脚本规则
 
 本章介绍通过 JavaScript 脚本对请求/响应进行处理的能力：
@@ -295,7 +297,7 @@ Bifrost 不在 Rust 层内置 thrift/protobuf/BAM 逻辑。PSM 查询、BAM API 
 Thrift/Kitex RPC 场景推荐写法：
 
 ```bash
-api.example.com bp://build_in_bp?protocol=thrift&psm=flow.devops.next_agent&version=1.0.77&method=Healthz decode://bp
+api.example.com bp://build_in_bp?protocol=thrift&psm=foo.bar.order&version=1.0.0&method=Healthz decode://bp
 ```
 
 `build_in_bp` 会通过 BAM Open API 的 `/api/endpoint/list`、`/api/endpoint/info?schema=ref`、`/api/service/refschema?raw_field=1` 获取元数据，再在脚本内按 Thrift binary field id 解包。当前 BAM `binary_tools/parse` 对部分 Thrift IDL 会返回 `only support pb idl`，这种场景应使用 `protocol=thrift` 路径。
@@ -393,70 +395,6 @@ api.example.com bp://https://example.com/parser/build_in_bp.js?sha256=0123456789
 
 ---
 
-## 沙箱与配置
+## 沙箱 API 与配置
 
-### file API
-
-- 读写路径默认相对 `sandbox.file.sandbox_dir`（通常为 `scripts/_sandbox/`）
-- 相对路径禁止 `..`，避免目录穿越
-- 绝对路径仅允许访问 `sandbox.file.allowed_dirs` 白名单中的目录
-- 单次读写大小受 `sandbox.file.max_bytes` 限制
-
-可用方法：
-
-- `file.readText(path)`
-- `file.writeText(path, content)`
-- `file.appendText(path, content)`
-- `file.exists(path)`
-- `file.remove(path)`
-- `file.listDir(path?)`
-
-### net API
-
-- `net.fetch(url, optionsJson?)` / `net.request(...)` 返回 JSON 字符串，建议 `JSON.parse(...)`
-- 仅允许 `http/https`
-- 请求/响应体大小与超时分别受 `sandbox.net.max_request_bytes` / `sandbox.net.max_response_bytes` / `sandbox.net.timeout_ms` 限制
-
-`optionsJson` 示例：
-
-```javascript
-var resp = JSON.parse(net.fetch("https://httpbin.org/get", JSON.stringify({
-  method: "GET",
-  timeoutMs: 3000,
-  headers: { "X-Debug": "1" },
-})));
-log.info("status:", resp.status);
-```
-
-### config.toml
-
-配置位于 `~/.bifrost/config.toml` 的 `sandbox` 字段下：
-
-```toml
-[sandbox.file]
-sandbox_dir = "_sandbox"              # 相对 scripts/ 的目录名，或绝对路径
-allowed_dirs = ["/var/log"]           # 允许访问的系统目录（绝对路径）
-max_bytes = 1048576                    # 单次文件读写最大字节数
-
-[sandbox.net]
-enabled = true
-timeout_ms = 5000
-max_request_bytes = 262144
-max_response_bytes = 1048576
-
-[sandbox.limits]
-timeout_ms = 10000
-max_memory_bytes = 33554432
-max_decode_input_bytes = 2097152
-max_decompress_output_bytes = 10485760
-```
-
-说明：
-
-- `max_memory_bytes`：QuickJS 沙箱内存上限，超出会导致脚本失败
-- `max_decode_input_bytes`：decode 输入 bytes 上限，超过会跳过 decode（避免大 payload 解码造成性能/内存风险）
-- `max_decompress_output_bytes`：HTTP body 解压输出上限，超过会放弃解压并回退到原始压缩数据（避免压缩炸弹）
-
-### 管理端动态修改
-
-在管理端 **Scripts** 页面左侧目录树顶部点击齿轮按钮，可以在线修改 `sandbox` 配置，并持久化到 `config.toml`。
+`file` / `net` 运行时 API、完整 `config.toml` 沙箱限额说明以及管理端在线修改方式，请统一参见[Scripts 管理与脚本开发指南](../scripts.md#5-沙箱配置与安全建议)。

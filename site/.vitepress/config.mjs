@@ -40,15 +40,13 @@ const sidebarExcludedTargets = new Set([
   "en/getting-started/desktop.md",
 ]);
 
-function sectionItems({ locale = "zh", prefix, excludePrefix }) {
+function sectionItems({ locale = "zh", section }) {
   return pages
     .filter((page) => {
       const target = normalizePath(page.target);
-      const matchesPrefix = target.startsWith(prefix);
-      const notExcluded = !excludePrefix || !target.startsWith(excludePrefix);
       const notSidebarExcluded = !sidebarExcludedTargets.has(target);
       const matchesLocale = locale === "en" ? target.startsWith("en/") : !target.startsWith("en/");
-      return matchesPrefix && notExcluded && notSidebarExcluded && matchesLocale;
+      return page.section === section && matchesLocale && notSidebarExcluded;
     })
     .map((page) => ({
       text: page.title,
@@ -60,17 +58,22 @@ const zhSidebar = [
   {
     text: "开始使用",
     collapsed: false,
-    items: sectionItems({ prefix: "getting-started/" }),
+    items: sectionItems({ locale: "zh", section: "getting-started" }),
   },
   {
-    text: "参考文档",
+    text: "核心功能与远程",
     collapsed: false,
-    items: sectionItems({ prefix: "reference/", excludePrefix: "reference/rules/" }),
+    items: sectionItems({ locale: "zh", section: "core" }),
   },
   {
-    text: "规则",
+    text: "规则系统",
+    collapsed: false,
+    items: sectionItems({ locale: "zh", section: "rules" }),
+  },
+  {
+    text: "工程与架构",
     collapsed: true,
-    items: sectionItems({ prefix: "reference/rules/" }),
+    items: sectionItems({ locale: "zh", section: "engineering" }),
   },
 ];
 
@@ -78,21 +81,22 @@ const enSidebar = [
   {
     text: "Getting Started",
     collapsed: false,
-    items: sectionItems({ locale: "en", prefix: "en/getting-started/" }),
+    items: sectionItems({ locale: "en", section: "getting-started" }),
   },
   {
-    text: "Reference",
+    text: "Core Features & Remote",
     collapsed: false,
-    items: sectionItems({
-      locale: "en",
-      prefix: "en/reference/",
-      excludePrefix: "en/reference/rules/",
-    }),
+    items: sectionItems({ locale: "en", section: "core" }),
   },
   {
-    text: "Rules",
+    text: "Rule System",
+    collapsed: false,
+    items: sectionItems({ locale: "en", section: "rules" }),
+  },
+  {
+    text: "Engineering & Architecture",
     collapsed: true,
-    items: sectionItems({ locale: "en", prefix: "en/reference/rules/" }),
+    items: sectionItems({ locale: "en", section: "engineering" }),
   },
 ];
 

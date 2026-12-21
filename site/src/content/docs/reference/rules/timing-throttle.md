@@ -1,10 +1,12 @@
 ---
-title: "流量控制"
-description: "延迟、限速与相关节流能力说明。"
+title: "延迟与限速"
+description: "请求/响应延迟与上传/下载带宽限速模拟说明。"
 editLink: false
 ---
 
 > 此页面由 `docs/rules/timing-throttle.md` 自动同步生成。
+> **中文** | [English](../../en/reference/rules/timing-throttle)
+
 # 延迟与限速规则
 
 本章介绍模拟网络延迟和带宽限制的规则。

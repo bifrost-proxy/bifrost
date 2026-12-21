@@ -1,10 +1,12 @@
 ---
 title: "请求改写"
-description: "请求头、请求体与相关字段的改写说明。"
+description: "请求头、Cookie、方法、认证、CORS 与编码等请求侧改写说明。"
 editLink: false
 ---
 
 > 此页面由 `docs/rules/request-modification.md` 自动同步生成。
+> **中文** | [English](../../en/reference/rules/request-modification)
+
 # 请求修改规则
 
 本章介绍修改发送到服务器的请求内容的规则。

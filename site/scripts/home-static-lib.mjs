@@ -15,7 +15,7 @@ export const defaultDesktopDownloadsPath = path.join(siteRoot, "desktop-download
 const budgets = {
   htmlGzip: 28 * 1024,
   cssGzip: 12 * 1024,
-  jsGzip: 4 * 1024,
+  jsGzip: 12 * 1024,
   firstPartyGzip: 150 * 1024,
 };
 

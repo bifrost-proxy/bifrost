@@ -5,6 +5,8 @@ editLink: false
 ---
 
 > 此页面由 `docs/desktop.md` 自动同步生成。
+> **中文** | [English](../en/getting-started/desktop)
+
 # 桌面版安装与构建
 
 桌面版基于 Tauri 构建，安装包内已包含 Web 资源，并会在应用内部启动打包进去的 `bifrost` CLI 后端。
@@ -88,8 +90,6 @@ bifrost app uninstall
 ```
 
 `bifrost app upgrade` 默认安装最新桌面包；如果检测到独立安装的 CLI，也会同步把 CLI 更新到最新版本。桌面端 UI 触发更新时会使用同一套 Web UI 进度窗口，显示下载、安装和重启进度，完成后自动重启桌面应用。
-
-如果你先安装的是桌面端，也可以在桌面 Settings 的 `Desktop Proxy Core` 卡片里点击 `Install CLI & Skills`。该按钮会把桌面端内置的 `bifrost` CLI 安装到用户命令行目录，并安装 Bifrost AI skills，方便 Codex、Claude Code、Trae、Cursor 等 AI 工具直接调用 `bifrost`。
 
 浏览器打开的 CLI Web UI 不显示这个桌面专属按钮；只有 Tauri 桌面端会显示桌面安装、桌面更新和桌面重启相关操作。
 

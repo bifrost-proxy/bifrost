@@ -5,7 +5,7 @@ editLink: false
 ---
 
 > This page is automatically synced from `docs-en/client-admin.md`.
-> Language: **English** | [中文](../../reference/client-admin)
+> **English** | [中文](../../reference/client-admin)
 
 # Client Remote Administration Guide
 
@@ -26,7 +26,9 @@ Client does not use Relay, pair codes, SSH keys, or Remote Invoke grants. If a C
 
 ### 1. Enable Remote Admin on the Target
 
-Run these commands locally on the target. Set an Admin password, then enable remote access:
+Set an Admin password and choose a transport locally on the target.
+
+> On first use, plain `remote enable` exposes remote HTTP administration on the main port. For HTTPS only, skip that command and follow the next section.
 
 ```bash
 bifrost admin passwd
@@ -34,9 +36,31 @@ bifrost admin remote enable
 bifrost admin remote status
 ```
 
-`remote enable` exposes the remote WebUI and Admin API. It does not enable Remote Invoke. Initial enablement cannot be performed through `bifrost client`, preventing an unauthenticated client from expanding its own access.
+Remote administration exposes the WebUI and Admin API. It does not enable Remote Invoke. Initial enablement cannot be performed through `bifrost client`, preventing an unauthenticated client from expanding its own access.
 
 Make sure the target Bifrost listener is reachable from the caller. The default port is `9900`; use the target's actual port in the URL if it differs.
+
+### Optional dedicated HTTPS admin port
+
+To open `https://admin.example.net:9443/_bifrost/` directly, set an admin password locally on the target machine. Skip the plain `remote enable` command above and use `--https-only` below. Replace the example management IP, browser name and file paths. The ordinary proxy stays on loopback in this example.
+
+```bash
+bifrost admin remote enable --https-only
+bifrost admin remote status
+
+BIFROST_ADMIN_HTTPS_LISTEN=192.0.2.10:9443 \
+BIFROST_ADMIN_HTTPS_NAME=admin.example.net \
+BIFROST_ADMIN_HTTPS_CERT="$HOME/.config/bifrost/admin-chain.pem" \
+BIFROST_ADMIN_HTTPS_KEY="$HOME/.config/bifrost/admin.key" \
+bifrost start --host 127.0.0.1 --port 9900 --no-system-proxy
+```
+
+- Omit all four settings to keep the listener disabled by default. Bind one specific IP and a nonzero port. Wildcard addresses such as `0.0.0.0` and `[::]` are rejected. Host must match the single configured name and port. Use a DNS SAN covering `admin.example.net`. For IP access, set NAME to `192.0.2.10`, obtain a matching **IP SAN** and visit `https://192.0.2.10:9443/_bifrost/`. Bracket IPv6 in LISTEN and the URL, and use a bare IP in NAME.
+- The operator supplies a valid server identity. CERT holds the PEM leaf followed by intermediates in issuer order, omitting the root. KEY holds one matching unencrypted PEM leaf private key. Use regular files up to 1 MiB each inside a protected directory. The final component cannot be a symlink. The service user must own the private key. Linux and macOS support this listener. The service user must own the key. Use mode 0600 or 0400, one hard link and no extended access ACL. Startup fails if permissions cannot be verified.
+- For a dedicated private admin CA, obtain its **public root certificate** over a trusted channel, verify its SHA-256 fingerprint separately and provision it in the client's trust store following your organization's procedures. Keep the signing key offline. A server certificate issued by an already trusted CA also works. Bifrost never issues, distributes or installs the admin CA. Keep it separate from the interception CA and leave certificate checks enabled.
+- Point the browser directly at the URL without a proxy. The listener accepts admin requests over TLS 1.2/1.3 and HTTP/1.1. Remote access and a password are required even on loopback. API, SSE and WSS use the existing remote session. Cross-origin, public bootstrap, sharing, injected bridge and forward proxy requests are rejected. Disabling remote access returns 403 on subsequent requests. Stop the instance to cut off existing streams immediately.
+- **HTTPS-only mode** allows remote administration exclusively through this TLS listener. The main proxy keeps its loopback UI, public bootstrap and forwarding behavior. The instance auth database remembers this choice across disable/enable and restarts. Removing the TLS configuration or failing startup cannot restore HTTP access. To deliberately restore the original HTTP management port, run `bifrost admin remote enable --http` locally on the target. The dedicated listener then refuses new requests. Avoid cleartext administration on untrusted networks.
+- Startup reads the files once. Missing settings, occupied ports, malformed PEM, insecure key permissions, validity dates, key or SAN mismatches cause startup failure. Clients validate trust in the full chain. For renewal, provision and verify the new root first if needed, atomically replace the files, restart and verify from the client. Stop at certificate warnings and check the name, chain and clock. Remove all four settings and restart to disable the endpoint. Changing the main port while extra listeners are active also requires a restart.
 
 ### 2. Save the Target on the Caller
 
@@ -202,7 +226,7 @@ Rejected commands are not executed locally on the caller. To operate target file
 
 ### Remote Admin Is Disabled
 
-Run the following locally on the target:
+For dedicated HTTPS, run `bifrost admin remote enable --https-only` locally on the target. Use the following commands for the original HTTP listener.
 
 ```bash
 bifrost admin remote enable

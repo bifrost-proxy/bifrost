@@ -1,4 +1,4 @@
-> Language: **English** | [中文](../docs/agent-skill.md)
+> **English** | [中文](../docs/agent-skill.md)
 
 # Agent Skill Installation Guide
 

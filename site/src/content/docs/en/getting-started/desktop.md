@@ -5,7 +5,7 @@ editLink: false
 ---
 
 > This page is automatically synced from `docs-en/desktop.md`.
-> Language: **English** | [中文](../../getting-started/desktop)
+> **English** | [中文](../../getting-started/desktop)
 
 # Desktop Installation and Build
 

@@ -1,4 +1,4 @@
-> Language: **English** | [中文](../../docs/rules/rule-priority.md)
+> **English** | [中文](../../docs/rules/rule-priority.md)
 
 # Rule Priority and Execution Order
 

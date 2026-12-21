@@ -1,3 +1,5 @@
+> **中文** | [English](../docs-en/agent-skill.md)
+
 # Agent Skill 安装说明
 
 Bifrost 提供标准 `SKILL.md` 技能文件，让支持 Agent Skills 的 AI 编程助手自动掌握 bifrost CLI 的操作能力。

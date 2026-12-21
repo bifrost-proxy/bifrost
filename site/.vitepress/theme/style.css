@@ -1,20 +1,20 @@
 :root {
-  --vp-c-brand-1: #0f9f7e;
-  --vp-c-brand-2: #13b891;
+  --vp-c-brand-1: #13a58f;
+  --vp-c-brand-2: #0f8f7c;
   --vp-c-brand-3: #25c2a0;
-  --vp-c-brand-soft: rgba(15, 159, 126, 0.12);
-  --vp-c-bg: #ffffff;
-  --vp-c-bg-alt: #f6faf8;
+  --vp-c-brand-soft: rgba(19, 165, 143, 0.12);
+  --vp-c-bg: #f7f8f4;
+  --vp-c-bg-alt: #f0f4f3;
   --vp-c-bg-elv: #ffffff;
-  --vp-c-bg-soft: #f3f7f5;
-  --vp-c-text-1: #111c18;
-  --vp-c-text-2: #4f6259;
-  --vp-c-text-3: #73877d;
-  --vp-c-divider: rgba(38, 53, 47, 0.13);
-  --vp-c-gutter: rgba(38, 53, 47, 0.09);
+  --vp-c-bg-soft: #f0f4f3;
+  --vp-c-text-1: #111816;
+  --vp-c-text-2: #5d6965;
+  --vp-c-text-3: #74837d;
+  --vp-c-divider: #dce4df;
+  --vp-c-gutter: #dce4df;
   --vp-code-color: #08715f;
-  --vp-code-bg: rgba(15, 159, 126, 0.1);
-  --vp-code-block-bg: #f7faf8;
+  --vp-code-bg: rgba(19, 165, 143, 0.1);
+  --vp-code-block-bg: #ffffff;
   --vp-font-family-base:
     Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
   --vp-sidebar-width: 18rem;
@@ -22,22 +22,22 @@
 }
 
 .dark {
-  --vp-c-brand-1: #8ff3dd;
-  --vp-c-brand-2: #4ed9bd;
-  --vp-c-brand-3: #25c2a0;
-  --vp-c-brand-soft: rgba(37, 194, 160, 0.16);
-  --vp-c-bg: #0f1512;
-  --vp-c-bg-alt: #0f1512;
-  --vp-c-bg-elv: #17241f;
-  --vp-c-bg-soft: #17241f;
-  --vp-c-text-1: #f5fbf8;
-  --vp-c-text-2: #d8e6df;
-  --vp-c-text-3: #8fa69b;
-  --vp-c-divider: rgba(218, 234, 226, 0.14);
-  --vp-c-gutter: rgba(218, 234, 226, 0.09);
-  --vp-code-color: #8ff3dd;
-  --vp-code-bg: rgba(37, 194, 160, 0.16);
-  --vp-code-block-bg: #111a17;
+  --vp-c-brand-1: #37d7bd;
+  --vp-c-brand-2: #22b89f;
+  --vp-c-brand-3: #13a58f;
+  --vp-c-brand-soft: rgba(55, 215, 189, 0.16);
+  --vp-c-bg: #0b110f;
+  --vp-c-bg-alt: #0f1714;
+  --vp-c-bg-elv: #151d1a;
+  --vp-c-bg-soft: #151d1a;
+  --vp-c-text-1: #edf5f1;
+  --vp-c-text-2: #b8c9c2;
+  --vp-c-text-3: #859990;
+  --vp-c-divider: rgba(197, 210, 203, 0.14);
+  --vp-c-gutter: rgba(197, 210, 203, 0.1);
+  --vp-code-color: #6df0da;
+  --vp-code-bg: rgba(55, 215, 189, 0.14);
+  --vp-code-block-bg: #101815;
 }
 
 body {

@@ -1,11 +1,11 @@
 ---
 title: "Test Coverage Mechanism"
-description: "Automatically synced English Test Coverage Mechanism documentation from docs-en/coverage.md."
+description: "Merged unit, integration, and E2E coverage measurement and the 90% ratchet gate."
 editLink: false
 ---
 
 > This page is automatically synced from `docs-en/coverage.md`.
-> Language: **English** | [中文](../../reference/coverage)
+> **English** | [中文](../../reference/coverage)
 
 # Test Coverage Mechanism
 
@@ -17,6 +17,9 @@ coverage** goal.
 ## TL;DR
 
 ```bash
+# 0. Fast local pre-push check (instruments only changed crates against the 90% changed-lines gate):
+make coverage-changed
+
 # 1. Measure everything (unit + integration), merge, emit JSON, enforce floors,
 #    and print exactly where to add tests:
 bash scripts/ci/coverage-all.sh --json --gate --gaps

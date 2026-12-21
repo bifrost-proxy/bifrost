@@ -1,11 +1,11 @@
 ---
 title: "Rule Priority"
-description: "Rule conflict and priority handling."
+description: "Rule priority scoring, conflict resolution, and merge execution order."
 editLink: false
 ---
 
 > This page is automatically synced from `docs-en/rules/rule-priority.md`.
-> Language: **English** | [中文](../../../reference/rules/rule-priority)
+> **English** | [中文](../../../reference/rules/rule-priority)
 
 # Rule Priority and Execution Order
 

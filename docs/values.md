@@ -1,3 +1,5 @@
+> **中文** | [English](../docs-en/values.md)
+
 # Values 使用说明
 
 Values 是 Bifrost 的统一变量管理机制，用于在规则和脚本中复用配置内容。
@@ -39,12 +41,14 @@ X-Injected: from-value
 pattern host://127.0.0.1:3000 resHeaders://{customHeaders}
 ````
 
-> ℹ️ 经实测（bifrost 0.0.96，真实 `bifrost start` 路径）：规则里的 `{名称}` 既能引用**同一规则文件内的内嵌值块**，也能引用通过 `bifrost value add` 存到 `~/.bifrost/values/` 的全局 Values（例如 `resBody://{myval}` 会输出该全局 value 的内容）。注意 `file://` 协议的 value 会被当作文件路径处理，不能用来回放 value 内容；要把某个 value 作为固定响应体回放，请用 `resBody://{key}`。
+> 规则中的 `{名称}` 既可引用**同一规则文件内的内嵌值块**，也可引用通过 `bifrost value add` 存储在 `~/.bifrost/values/` 下的全局 Values（例如 `resBody://{myval}` 会直接输出对应内容）。注意 `file://` 和 `tpl://` 会把参数当作文件路径处理，若要把 Value 作为固定响应体返回，请使用 `resBody://{key}`。
+
+使用建议：短值直接内联书写；属于单份规则的多行内容优先使用规则文件内嵌值块；只有体量较大或需跨多份规则长期复用的配置才建议创建全局 Values。
 
 更多规则侧细节见：
 
-- [operation.md](./operation.md)
-- [rule.md](./rule.md)
+- [操作符与模板变量](./operation.md)
+- [规则语法与引擎](./rule.md)
 
 ## 通过 CLI 管理
 
@@ -70,6 +74,6 @@ if (token) {
 }
 ```
 
-> ℹ️ 经实测（bifrost 0.0.96，真实 `bifrost start` 路径）：脚本沙箱的 `ctx.values` 会被全局 Values 填充——`bifrost value add API_TOKEN ...` 后，脚本里 `ctx.values["API_TOKEN"]` 能取到该值，`Object.keys(ctx.values)` 包含它。上面这段示例可正常工作。（`ctx` 字段：`requestId / scriptName / scriptType / phase / values / matchedRules`。）
+> 运行时沙箱会自动把全局 Values 注入 `ctx.values`（`ctx` 包含 `requestId`、`scriptName`、`scriptType`、`phase`、`values`、`matchedRules`）。通过 `bifrost value add API_TOKEN ...` 创建后，脚本可直接读取 `ctx.values["API_TOKEN"]`。
 
-Scripts 侧细节见：[scripts.md](./scripts.md)。
+Scripts 侧细节见：[Scripts 管理与脚本开发指南](./scripts.md)。

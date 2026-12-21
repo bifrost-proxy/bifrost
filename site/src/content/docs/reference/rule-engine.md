@@ -1,10 +1,12 @@
 ---
-title: "规则引擎"
-description: "Bifrost 规则系统的能力全景与配置入口。"
+title: "规则引擎与语法"
+description: "Bifrost 规则系统的完整语法、默认规则、分享校验与自动 TLS 解包边界。"
 editLink: false
 ---
 
 > 此页面由 `docs/rule.md` 自动同步生成。
+> **中文** | [English](../en/reference/rule-engine)
+
 # 规则语法
 
 Bifrost 通过简洁的规则配置来修改请求和响应。
@@ -37,9 +39,9 @@ Pattern 根据格式自动识别类型，优先级影响匹配顺序：
 | PathWildcard | `^example.com/api/*` `^example.com/api/**`  | 60-70  |
 | Wildcard     | `*.example.com` `$example.com` `example?.com` | 40-60  |
 
-Domain 优先级以 100 为基准，显式协议（`http(s)://`）+5、显式端口 +10，因此带协议带端口的 Domain pattern 可达 100-115。CIDR 优先级为 `70 + prefix_len/4`（约 70-78），低于 Regex（80），因此一条宽泛的 CIDR（如 `/16`）可能排在 Regex 之后；只有精确 IP 才是 95。
+Domain 优先级以 `100` 为基准，显式协议 `+5`、显式端口 `+10`、路径前缀 `+(10 + 路径段数)` 或精确路径 `+(15 + 路径段数)`。CIDR 优先级为 `70 + prefix_len / 4`（IPv4 约 70–78，可能低于 Regex 的 80）；精确 IP 为 95。
 
-取反匹配：所有类型的 pattern 都接受 `!` 前缀（如 `!*.example.com`），且能正常解析、规则状态为 Running；但实测在当前版本（0.0.96）取反匹配在运行时**不产生效果**——非匹配的请求并不会因取反而命中规则（无论是 `resHeaders://` 注入还是 `host://` 改目标，均未触发），因此暂不要依赖 `!` 前缀。完整的类型检测顺序、优先级与协议前缀注意事项见 [pattern.md](./patterns)。
+否定规则（`!` 前缀，如 `!example.com/admin host://127.0.0.1:3000`）用作**同协议排除规则**：当请求命中被否定的目标时阻止同一协议的其他规则生效，而不是“匹配除它之外的所有域名”。完整的类型检测顺序、优先级计算与协议前缀注意事项见[匹配模式](./patterns)。
 
 ## 高级配置
 
@@ -73,9 +75,9 @@ example.com host://127.0.0.1:3000/api
 当右侧已经出现 pattern，且目标值为不带协议的 `domain[/path]`、`domain:port[/path]`、`localhost[/path]`、IP/IPv6 带路径形式时，也会自动识别为 `host://`，下游协议按实际发起请求自动补偿：
 
 ```txt
-gamingpop-boe.bifrost.local/manager gamingpop-boe.bifrost.local/manager
+app-staging.bifrost.local/manager app-staging.bifrost.local/manager
 # 等价于
-gamingpop-boe.bifrost.local/manager host://gamingpop-boe.bifrost.local/manager
+app-staging.bifrost.local/manager host://app-staging.bifrost.local/manager
 ```
 
 ### 4. 多行配置
@@ -113,22 +115,16 @@ example.com host://127.0.0.1 includeFilter://m:GET excludeFilter:///admin/
 | 前缀      | 说明       | 示例                                |
 | :-------- | :--------- | :---------------------------------- |
 | `m:`      | HTTP 方法  | `m:GET` `m:GET,POST,PUT`            |
-| `s:`      | 状态码（当前运行时未生效，见下方说明） | `s:200` `s:200-299` `s:200,404,500` |
-| `h:`      | 请求头存在或匹配（仅 `User-Agent`/`Accept`/`Host` 等标准头，见下方说明） | `h:User-Agent=curl` `h:Accept` |
-| `reqH:`   | 请求头正则匹配（仅标准头，见下方说明） | `reqH:User-Agent=/curl/`            |
-| `resH:`   | 响应头匹配（当前运行时未生效，见下方说明） | `resH:Content-Type=/json/`          |
+| `s:`      | 响应状态码（在响应阶段评估） | `s:200` `s:200-299` `s:200,404,500` |
+| `h:`      | 请求头存在或匹配（不区分头名大小写） | `h:User-Agent=curl` `h:X-Debug` |
+| `reqH:`   | 请求头文本/正则匹配 | `reqH:User-Agent=/curl/`            |
+| `resH:`   | 响应头文本/正则匹配（在响应阶段评估） | `resH:Content-Type=/json/`          |
 | `i:`      | 客户端 IP  | `i:192.168.1.1` `i:192.168.0.0/16`  |
 | `/path`   | 路径包含   | `/api`                              |
 | `/regex/` | 路径正则   | `/^\/api\/v\d+/`                    |
 | `domain.com/path` | URL host/path | `api.example.com/v1` |
 
-> `b:` / `B:` body 过滤器当前只被 parser 接受，运行时 resolver 不读取 body 做过滤，**实测行为随写法不同**：文档使用的 `b:/regex/` 形式（如 `b:/error/`）写在 `includeFilter://b:/.../`  里会让规则**永远不命中**（fail-closed，实测无论有无 body 都返回 502），写在 `excludeFilter://b:/.../`  里则**永远不排除**（规则照常生效）；而不带斜杠的裸值形式（如 `b:foo`）会被直接丢弃忽略，规则照常命中。两种写法都无法真正按 body 内容过滤。请用 `bifrost search --req-body/--res-body` 做内容筛选，不要把 body 过滤写成生产规则依赖。
-
-> `s:` 状态码过滤器当前只被 parser 接受，运行时 resolver 不会拿真实响应状态码去判定，因此**完全不生效**：写在 `includeFilter://s:200` 里永远不命中（即使响应确实是 200 也不会注入受控操作），写在 `excludeFilter://s:404` 里永远不排除（响应为 200 或 404 都不排除）。`s:200-299`、`s:200,404,500` 等区间/列表写法同样无效。需要按状态码筛选请改用 `bifrost search`，不要把状态码过滤写成生产规则依赖。
-
-> `h:` / `reqH:` 请求头过滤器只对**标准请求头**生效，例如 `User-Agent`、`Accept`、`Host`。实测可用形式：`h:User-Agent=curl`（值为大小写敏感的子串匹配）、`h:Accept`（存在性匹配）、`reqH:User-Agent=/curl/`（值正则匹配）。`Content-Type` 与自定义头（如 `X-Custom-Header`、`X-Tag`）**不会**被这两个过滤器读取——即使请求确实带了该头、值也确实匹配，规则仍判定为不命中（命中 `host://` 类规则时表现为请求落空、返回 502）。这些头会照常转发到上游，只是不参与过滤判定。如需按 `Content-Type` 或自定义头筛选，请改用 `bifrost search`。
-
-> `resH:` 响应头过滤器当前只被 parser 接受，运行时 resolver 不会读取真实响应头去判定，因此**完全不生效**：值正则形式 `resH:Content-Type=/json/`（乃至 `resH:Content-Type=/.*/`）永远不命中，存在性形式 `resH:Content-Type` 则被静默忽略、无论该头是否真实存在都按命中处理——两种写法都不反映真实响应头。需要按响应头筛选请改用 `bifrost search`，不要把响应头过滤写成生产规则依赖。
+> 多个 `includeFilter` 按 OR 组合，任意 `excludeFilter` 优先排除。响应阶段过滤器（`s:`、`resH:`）会在收到上游响应后按真实状态码与响应头重新评估。`b:` / `B:` body 过滤器当前仅在语法层解析、运行时不读取 body（按内容筛选请使用 `bifrost search --req-body/--res-body`）。完整语法与示例见[过滤器与控制规则](./rules/filters)。
 
 ### 6. 规则属性
 
@@ -290,34 +286,10 @@ api.example.com resHeaders://X-Debug=1
 /api\/v\d+/ resHeaders://X-Debug=1
 ```
 
-### 上游 HTTP/3 规则
-
-`http3://` 用于为命中的请求启用“代理到目标服务”的上游 HTTP/3 尝试，默认关闭。
-
-```txt
-chatgpt.com http3://
-api.example.com h3://
-```
-
-- `h3://` 是 `http3://` 的别名
-- 仅在代理自己能够读取 HTTP 请求时生效
-- 对普通绝对 URI 代理请求可直接生效
-- 对浏览器常见的 HTTPS `CONNECT` 流量，通常需要启用 TLS interception 后，代理才能在解密后的上游转发阶段尝试 H3
-- 纯 `CONNECT` 透传隧道不会把上游 TCP 连接自动切换成 QUIC/H3
-
-### 上游不安全 HTTPS 证书规则
-
-`upstreamUnsafeSsl://true` 仅对命中的规则允许 Bifrost 到上游 HTTPS 服务时跳过证书校验。它用于某个测试环境、内网服务或自签名上游，不需要在启动整个代理时使用全局 `--unsafe-ssl`。
-
-```txt
-internal-api.example.test https://10.37.102.138:8080 upstreamUnsafeSsl://true
-```
-
-- 该规则只影响代理到上游的 HTTPS 连接，不会改变客户端到 Bifrost 的 TLS 信任关系。
-- 没有命中该规则的请求仍按默认安全证书校验执行。
-- 如果上游证书不可信且没有配置该规则，默认错误响应 body 会提示在匹配规则中追加 `upstreamUnsafeSsl://true`。
-- 如果目标上游证书可信，应不要使用该规则；它是针对单个连接/规则的显式例外。
-
 ## 扩展阅读
 
+- [匹配模式](./patterns)：完整 Pattern 类型、优先级与捕获组说明
+- [操作符与模板变量](./operations)：Value 类型、模板变量与全协议索引
+- [路由与转发规则](./rules/routing)：独立开关、`http3://`、`upstreamUnsafeSsl://`、动态出口与加密上游
+- [规则优先级与执行顺序](./rules/rule-priority)：冲突裁决与合并规则
 - [规则协议手册](./rules/)：按协议查看各能力说明与示例

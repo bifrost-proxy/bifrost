@@ -1,6 +1,6 @@
 ---
-title: "Rules 概览"
-description: "Bifrost Rules 语法与能力目录。"
+title: "规则协议手册"
+description: "按协议类别组织的 Bifrost Rules 语法与能力目录。"
 editLink: false
 ---
 
@@ -23,6 +23,7 @@ editLink: false
 
 - [无匹配器开关与进程识别](./routing)
 - [代理协议、账号与证书配置](./proxy-setup)
+- [策略中心](./policy-center)
 - 匹配模式详解：[patterns.md](./patterns)
 - 规则优先级与执行顺序：[rule-priority.md](./rule-priority)
 - 路由与转发规则：[routing.md](./routing)
@@ -85,7 +86,7 @@ editLink: false
 
 ### 5) 脚本与 decode
 
-- `reqScript` / `resScript`
+- `reqScript` / `resScript` / `resStreamScript`
 - `decode`
 - `bp` + `decode://bp`
 

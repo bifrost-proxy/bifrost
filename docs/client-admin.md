@@ -1,6 +1,6 @@
-# Client 远程管理使用手册
+> **中文** | [English](../docs-en/client-admin.md)
 
-> Language: **中文** | [English](../docs-en/client-admin.md)
+# Client 远程管理使用手册
 
 `bifrost client` 可以通过目标设备的 IP、端口或域名直连另一台正在运行的 Bifrost，并使用与远程 WebUI 相同的 Admin API 查询流量、管理规则和修改配置。它适合已知目标地址、希望像操作本机 CLI 一样管理远端 Bifrost 的场景。
 
