@@ -10,6 +10,87 @@ pub enum ListenerMode {
     Vpn,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct VpnEnabled {
+    pub https: bool,
+    pub ss: bool,
+    pub trojan: bool,
+    pub hysteria2: bool,
+    pub tuic: bool,
+    pub wireguard: bool,
+}
+
+impl VpnEnabled {
+    pub fn all() -> Self {
+        Self {
+            https: true,
+            ss: true,
+            trojan: true,
+            hysteria2: true,
+            tuic: true,
+            wireguard: true,
+        }
+    }
+
+    pub fn https_only() -> Self {
+        Self {
+            https: true,
+            ..Self::default()
+        }
+    }
+
+    pub fn is_enabled(self, protocol: &str) -> bool {
+        match protocol.to_ascii_lowercase().as_str() {
+            "https" => self.https,
+            "ss" => self.ss,
+            "trojan" => self.trojan,
+            "hysteria2" => self.hysteria2,
+            "tuic" => self.tuic,
+            "wireguard" => self.wireguard,
+            _ => false,
+        }
+    }
+
+    pub fn set_enabled(&mut self, protocol: &str, enabled: bool) -> bool {
+        match protocol.to_ascii_lowercase().as_str() {
+            "https" => self.https = enabled,
+            "ss" => self.ss = enabled,
+            "trojan" => self.trojan = enabled,
+            "hysteria2" => self.hysteria2 = enabled,
+            "tuic" => self.tuic = enabled,
+            "wireguard" => self.wireguard = enabled,
+            _ => return false,
+        }
+        true
+    }
+
+    pub fn any(self) -> bool {
+        self.https || self.ss || self.trojan || self.hysteria2 || self.tuic || self.wireguard
+    }
+
+    pub fn effective_mode(self) -> Option<ListenerMode> {
+        if self.ss || self.trojan || self.hysteria2 || self.tuic || self.wireguard {
+            Some(ListenerMode::Vpn)
+        } else if self.https {
+            Some(ListenerMode::Https)
+        } else {
+            None
+        }
+    }
+
+    pub fn merge(self, other: Self) -> Self {
+        Self {
+            https: self.https || other.https,
+            ss: self.ss || other.ss,
+            trojan: self.trojan || other.trojan,
+            hysteria2: self.hysteria2 || other.hysteria2,
+            tuic: self.tuic || other.tuic,
+            wireguard: self.wireguard || other.wireguard,
+        }
+    }
+}
+
 /// Public settings only. Presence in config.toml never enables a listener.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -18,6 +99,8 @@ pub struct VpnConfig {
     pub server_name: String,
     #[serde(flatten)]
     pub ports: VpnPorts,
+    #[serde(default)]
+    pub enabled: VpnEnabled,
     pub quic: VpnQuic,
 }
 
@@ -27,6 +110,7 @@ impl Default for VpnConfig {
             bind: Ipv4Addr::UNSPECIFIED.into(),
             server_name: "bifrost.local".into(),
             ports: VpnPorts::default(),
+            enabled: VpnEnabled::default(),
             quic: VpnQuic::default(),
         }
     }
@@ -66,6 +150,64 @@ impl VpnPorts {
             ("TUIC", self.tuic_port),
             ("WIREGUARD", self.wireguard_port),
         ]
+    }
+
+    pub fn get(self, protocol: &str) -> Option<u16> {
+        match protocol.to_ascii_lowercase().as_str() {
+            "https" => Some(self.https_port),
+            "ss" => Some(self.ss_port),
+            "trojan" => Some(self.trojan_port),
+            "hysteria2" => Some(self.hysteria2_port),
+            "tuic" => Some(self.tuic_port),
+            "wireguard" => Some(self.wireguard_port),
+            _ => None,
+        }
+    }
+
+    pub fn set(&mut self, protocol: &str, port: u16) -> bool {
+        match protocol.to_ascii_lowercase().as_str() {
+            "https" => self.https_port = port,
+            "ss" => self.ss_port = port,
+            "trojan" => self.trojan_port = port,
+            "hysteria2" => self.hysteria2_port = port,
+            "tuic" => self.tuic_port = port,
+            "wireguard" => self.wireguard_port = port,
+            _ => return false,
+        }
+        true
+    }
+
+    pub fn validate_selected(
+        self,
+        enabled: VpnEnabled,
+        main_port: Option<u16>,
+    ) -> Result<(), &'static str> {
+        let mut tcp = Vec::with_capacity(4);
+        let mut udp = Vec::with_capacity(5);
+        if let Some(main) = main_port.filter(|p| *p != 0) {
+            tcp.push(main);
+            udp.push(main);
+        }
+        for (name, port) in self.entries() {
+            if !enabled.is_enabled(name) {
+                continue;
+            }
+            if port == 0 {
+                return Err("Ports must be nonzero and distinct within each transport (Shadowsocks uses TCP and UDP)");
+            }
+            let uses_tcp = matches!(name, "HTTPS" | "SS" | "TROJAN");
+            let uses_udp = matches!(name, "SS" | "HYSTERIA2" | "TUIC" | "WIREGUARD");
+            if (uses_tcp && tcp.contains(&port)) || (uses_udp && udp.contains(&port)) {
+                return Err("Ports must be nonzero and distinct within each transport (Shadowsocks uses TCP and UDP)");
+            }
+            if uses_tcp {
+                tcp.push(port);
+            }
+            if uses_udp {
+                udp.push(port);
+            }
+        }
+        Ok(())
     }
 
     pub fn validate(self) -> Result<(), &'static str> {
@@ -118,5 +260,50 @@ mod tests {
         }
         .validate()
         .is_err());
+    }
+
+    #[test]
+    fn vpn_enabled_and_selected_validation_cover_all_protocols() {
+        let mut enabled = VpnEnabled::default();
+        assert!(!enabled.any());
+        assert_eq!(enabled.effective_mode(), None);
+        assert!(!enabled.set_enabled("unknown", true));
+        assert!(!enabled.is_enabled("unknown"));
+
+        assert!(enabled.set_enabled("https", true));
+        assert!(enabled.any());
+        assert_eq!(enabled.effective_mode(), Some(ListenerMode::Https));
+        assert!(enabled.is_enabled("HTTPS"));
+
+        let merged = enabled.merge(VpnEnabled {
+            tuic: true,
+            ..Default::default()
+        });
+        assert_eq!(merged.effective_mode(), Some(ListenerMode::Vpn));
+        assert_eq!(
+            VpnEnabled::https_only().effective_mode(),
+            Some(ListenerMode::Https)
+        );
+        assert_eq!(VpnEnabled::all().effective_mode(), Some(ListenerMode::Vpn));
+
+        let mut ports = VpnPorts::default();
+        assert_eq!(ports.get("unknown"), None);
+        assert!(!ports.set("unknown", 1234));
+        assert!(ports.set("https", 9443));
+        assert_eq!(ports.get("HTTPS"), Some(9443));
+        assert!(ports.set("tuic", 9443));
+        assert!(ports.validate_selected(merged, Some(9900)).is_ok());
+        assert!(ports.validate_selected(merged, Some(9443)).is_err());
+
+        let mut zero_ports = ports;
+        assert!(zero_ports.set("tuic", 0));
+        assert!(zero_ports.validate_selected(merged, Some(9900)).is_err());
+
+        for name in ["ss", "trojan", "hysteria2", "wireguard"] {
+            assert!(enabled.set_enabled(name, true));
+            assert!(enabled.is_enabled(name));
+            assert!(ports.set(name, 10000));
+            assert_eq!(ports.get(name), Some(10000));
+        }
     }
 }

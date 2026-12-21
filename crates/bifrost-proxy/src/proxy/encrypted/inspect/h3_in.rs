@@ -185,30 +185,45 @@ async fn run(endpoint: quinn::Endpoint, http: Arc<Http>) -> io::Result<()> {
         });
     }
 }
+#[cfg(test)]
 pub(super) fn request_body(
     recv: h3::server::RequestStream<h3_quinn::RecvStream, Bytes>,
+) -> BoxBody {
+    metered_request_body(recv, None, None)
+}
+
+fn metered_request_body(
+    recv: h3::server::RequestStream<h3_quinn::RecvStream, Bytes>,
+    ingress_type: Option<bifrost_admin::TrafficType>,
+    collector: Option<Arc<bifrost_admin::MetricsCollector>>,
 ) -> BoxBody {
     use bifrost_core::BifrostError;
     use hyper::body::Frame;
 
-    let frames = futures_util::stream::try_unfold(Some(recv), |stream| async move {
-        let Some(mut recv) = stream else {
-            return Ok::<_, BifrostError>(None);
-        };
-        if let Some(mut data) = recv
-            .recv_data()
-            .await
-            .map_err(|_| BifrostError::Network("HTTP/3 request interrupted".into()))?
-        {
-            let bytes = data.copy_to_bytes(data.remaining());
-            return Ok(Some((Frame::data(bytes), Some(recv))));
+    let frames = futures_util::stream::try_unfold(Some(recv), move |stream| {
+        let collector = collector.clone();
+        async move {
+            let Some(mut recv) = stream else {
+                return Ok::<_, BifrostError>(None);
+            };
+            if let Some(mut data) = recv
+                .recv_data()
+                .await
+                .map_err(|_| BifrostError::Network("HTTP/3 request interrupted".into()))?
+            {
+                let bytes = data.copy_to_bytes(data.remaining());
+                if let (Some(traffic_type), Some(collector)) = (ingress_type, collector.as_ref()) {
+                    collector.add_bytes_sent_type_only(traffic_type, bytes.len() as u64);
+                }
+                return Ok(Some((Frame::data(bytes), Some(recv))));
+            }
+            // A request may end with a trailing HEADERS frame after its DATA.
+            let trailers = recv
+                .recv_trailers()
+                .await
+                .map_err(|_| BifrostError::Network("HTTP/3 request trailers interrupted".into()))?;
+            Ok(trailers.map(|h| (Frame::trailers(h), None)))
         }
-        // A request may end with a trailing HEADERS frame after its DATA.
-        let trailers = recv
-            .recv_trailers()
-            .await
-            .map_err(|_| BifrostError::Network("HTTP/3 request trailers interrupted".into()))?;
-        Ok(trailers.map(|h| (Frame::trailers(h), None)))
     });
     server::box_proxy_body(StreamBody::new(frames))
 }
@@ -224,6 +239,13 @@ async fn serve(conn: quinn::Connection, http: Arc<Http>) -> io::Result<()> {
         conn.close(0u32.into(), b"authority changed");
         return Ok(());
     }
+    let ingress_type = crate::utils::protocol_meter::ingress_traffic_type(http.peer.protocol);
+    let _conn_guard = ingress_type.map(|traffic_type| {
+        crate::utils::protocol_meter::TypeOnlyConnGuard::new(
+            Some(Arc::clone(&http.peer.inspector.state.metrics_collector)),
+            traffic_type,
+        )
+    });
     let mut h3: h3::server::Connection<_, Bytes> = h3::server::builder()
         // aioquic 1.2 loses the end-of-stream event if the first response
         // finishes with an unknown frame. End on DATA or HEADERS instead.
@@ -245,7 +267,9 @@ async fn serve(conn: quinn::Connection, http: Arc<Http>) -> io::Result<()> {
         streams.spawn(async move {
             let (req, stream) = resolver.resolve_request().await.map_err(io::Error::other)?;
             let (mut send, recv) = stream.split();
-            let req = req.map(|_| request_body(recv));
+            let collector = Arc::clone(&http.peer.inspector.state.metrics_collector);
+            let req =
+                req.map(|_| metered_request_body(recv, ingress_type, Some(Arc::clone(&collector))));
             let resp = http.h3_request(req).await?;
             let (mut parts, mut body) = resp.into_parts();
             for field in [
@@ -263,7 +287,12 @@ async fn serve(conn: quinn::Connection, http: Arc<Http>) -> io::Result<()> {
                 .map_err(io::Error::other)?;
             while let Some(frame) = body.frame().await {
                 match frame.map_err(io::Error::other)?.into_data() {
-                    Ok(data) => send.send_data(data).await.map_err(io::Error::other)?,
+                    Ok(data) => {
+                        if let Some(traffic_type) = ingress_type {
+                            collector.add_bytes_received_type_only(traffic_type, data.len() as u64);
+                        }
+                        send.send_data(data).await.map_err(io::Error::other)?;
+                    }
                     Err(frame) => {
                         if let Ok(h) = frame.into_trailers() {
                             send.send_trailers(h).await.map_err(io::Error::other)?
@@ -279,6 +308,15 @@ impl Http {
     async fn h3_request(&self, mut req: Request<BoxBody>) -> io::Result<Response<BoxBody>> {
         if !self.allowed(&req) {
             return Ok(rejected());
+        }
+        if let Some(traffic_type) =
+            crate::utils::protocol_meter::ingress_traffic_type(self.peer.protocol)
+        {
+            self.peer
+                .inspector
+                .state
+                .metrics_collector
+                .increment_requests_type_only(traffic_type);
         }
         *req.version_mut() = hyper::Version::HTTP_3;
         let ctx = self.context();

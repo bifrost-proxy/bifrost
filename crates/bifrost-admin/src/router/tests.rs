@@ -918,3 +918,145 @@ fn test_origin_matches_host_for_remote_admin_origin() {
         "192.168.1.25:9900"
     ));
 }
+
+#[test]
+fn test_local_devices_cors_allows_desktop_origin_and_blocks_untrusted_origin() {
+    let loopback: SocketAddr = "127.0.0.1:50000".parse().unwrap();
+    let remote: SocketAddr = "192.168.1.50:50000".parse().unwrap();
+
+    let req_tauri = Request::builder()
+        .method(Method::OPTIONS)
+        .uri("/_bifrost/api/policy/devices")
+        .header(hyper::header::HOST, "127.0.0.1:9900")
+        .header("Origin", "tauri://localhost")
+        .body(())
+        .unwrap();
+    let mut resp = cors_preflight();
+    apply_local_devices_cors(
+        &mut resp,
+        &req_tauri,
+        Some("tauri://localhost"),
+        Some(loopback),
+    );
+    assert_eq!(
+        resp.headers()
+            .get("Access-Control-Allow-Origin")
+            .and_then(|v| v.to_str().ok()),
+        Some("tauri://localhost")
+    );
+
+    let mut resp_remote = cors_preflight();
+    apply_local_devices_cors(
+        &mut resp_remote,
+        &req_tauri,
+        Some("tauri://localhost"),
+        Some(remote),
+    );
+    assert!(resp_remote
+        .headers()
+        .get("Access-Control-Allow-Origin")
+        .is_none());
+
+    let req_evil = Request::builder()
+        .method(Method::GET)
+        .uri("/_bifrost/api/policy/devices")
+        .header(hyper::header::HOST, "127.0.0.1:9900")
+        .header("Origin", "https://evil.example")
+        .body(())
+        .unwrap();
+    let mut resp_evil = cors_preflight();
+    apply_local_devices_cors(
+        &mut resp_evil,
+        &req_evil,
+        Some("https://evil.example"),
+        Some(loopback),
+    );
+    assert!(resp_evil
+        .headers()
+        .get("Access-Control-Allow-Origin")
+        .is_none());
+}
+
+#[tokio::test]
+async fn test_policy_devices_http_route_supports_desktop_origin_cors() {
+    use crate::test_support::TestAdminState;
+    use hyper::server::conn::http1;
+    use hyper::service::service_fn;
+    use hyper_util::rt::TokioIo;
+    use tokio::net::TcpListener;
+
+    let harness = TestAdminState::builder().build();
+    let state = harness.state();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        loop {
+            let Ok((stream, peer_addr)) = listener.accept().await else {
+                break;
+            };
+            let io = TokioIo::new(stream);
+            let state = state.clone();
+            tokio::spawn(async move {
+                let service = service_fn(move |req: Request<Incoming>| {
+                    let state = state.clone();
+                    async move {
+                        Ok::<_, hyper::Error>(
+                            AdminRouter::handle(req, state, None, Some(peer_addr)).await,
+                        )
+                    }
+                });
+                let _ = http1::Builder::new().serve_connection(io, service).await;
+            });
+        }
+    });
+
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let url = format!("http://{addr}{ADMIN_PATH_PREFIX}/api/policy/devices");
+
+    let preflight = client
+        .request(reqwest::Method::OPTIONS, &url)
+        .header("Origin", "tauri://localhost")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(preflight.status(), reqwest::StatusCode::NO_CONTENT);
+    assert_eq!(
+        preflight
+            .headers()
+            .get("access-control-allow-origin")
+            .and_then(|v| v.to_str().ok()),
+        Some("tauri://localhost")
+    );
+
+    let get_resp = client
+        .get(&url)
+        .header("Origin", "tauri://localhost")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(get_resp.status(), reqwest::StatusCode::OK);
+    assert_eq!(
+        get_resp
+            .headers()
+            .get("access-control-allow-origin")
+            .and_then(|v| v.to_str().ok()),
+        Some("tauri://localhost")
+    );
+    let payload: serde_json::Value = get_resp.json().await.unwrap();
+    assert_eq!(payload["listeners"], serde_json::json!([]));
+    assert_eq!(payload["rows"], serde_json::json!([]));
+
+    let evil_resp = client
+        .get(&url)
+        .header("Origin", "https://evil.example")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(evil_resp.status(), reqwest::StatusCode::FORBIDDEN);
+    assert!(evil_resp
+        .headers()
+        .get("access-control-allow-origin")
+        .is_none());
+
+    server.abort();
+}

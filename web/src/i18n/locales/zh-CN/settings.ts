@@ -350,6 +350,7 @@ const zhCN: Record<keyof typeof en, string> = {
   "metrics.title": "性能指标",
   "metrics.overview": "概览",
   "metrics.tunnel": "隧道",
+  "metrics.httpsProxy": "HTTPS 代理",
   "metrics.applications": "应用",
   "metrics.hosts": "主机",
   "metrics.activeConnections": "活跃连接",

@@ -1,4 +1,4 @@
-import { get, post } from "./client";
+import { get, post, put } from "./client";
 
 export const protocols: Record<string, string> = {
   https: "HTTPS",
@@ -20,6 +20,30 @@ export interface SocketInfo {
   protocol: string;
   address: string;
   port: number;
+}
+export interface ManagedListenerItem {
+  protocol: string;
+  port: number;
+  enabled: boolean;
+  listening: boolean;
+  address: string | null;
+  env_override: boolean;
+}
+export interface ManagedListenersState {
+  manageable: boolean;
+  bind: string;
+  main_port: number;
+  main_port_editable: boolean;
+  listeners: ManagedListenerItem[];
+}
+export interface UpdateManagedListenerRequest {
+  protocol: string;
+  enabled?: boolean;
+  port?: number;
+}
+export interface UpdateMainPortResponse {
+  expected_port: number;
+  actual_port: number;
 }
 export const loadListeners = () => get<SocketInfo[]>("/config/vpn/listeners");
 
@@ -54,3 +78,9 @@ export async function diagnose(socket: SocketInfo, signal: AbortSignal) {
   }
   return reply.layers;
 }
+export const loadManagedListeners = () =>
+  get<ManagedListenersState>("/config/vpn/listeners/manage");
+export const updateManagedListener = (payload: UpdateManagedListenerRequest) =>
+  put<ManagedListenersState>("/config/vpn/listeners/manage", payload);
+export const updateMainServerPort = (port: number) =>
+  put<UpdateMainPortResponse>("/config/server", { port });

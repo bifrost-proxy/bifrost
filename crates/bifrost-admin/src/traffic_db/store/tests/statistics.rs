@@ -243,3 +243,50 @@ fn test_metrics_aggregates_use_trusted_upload_download_bytes() {
 
     cleanup_test_dir(&dir);
 }
+
+#[test]
+fn test_vpn_protocol_records_aggregate_into_host_metrics_and_survive_reload() {
+    let dir = create_test_dir();
+    let store = TrafficDbStore::new(dir.clone(), 100, 0, None).unwrap();
+
+    for (id, method, proto) in [
+        ("v-ss", "SS", "TCP"),
+        ("v-trojan", "TROJAN", "TCP"),
+        ("v-hy2", "HYSTERIA2", "UDP"),
+        ("v-tuic", "TUIC", "UDP"),
+        ("v-wg", "WIREGUARD", "TCP"),
+        ("v-hp", "GET", "HTTPS_PROXY"),
+    ] {
+        let mut rec = TrafficRecord::new(
+            id.to_string(),
+            method.to_string(),
+            "tcp://vpn-metrics.test:443".to_string(),
+        );
+        rec.protocol = proto.to_string();
+        rec.host = "vpn-metrics.test".to_string();
+        rec.upload_bytes = 10;
+        rec.download_bytes = 20;
+        store.record(rec);
+    }
+
+    let assert_counts = |store: &TrafficDbStore| {
+        let host = store
+            .aggregate_host_metrics()
+            .into_iter()
+            .find(|h| h.host == "vpn-metrics.test")
+            .expect("host aggregate should exist");
+        assert_eq!(host.requests, 6);
+        assert_eq!(host.shadowsocks_requests, 1);
+        assert_eq!(host.trojan_requests, 1);
+        assert_eq!(host.hysteria2_requests, 1);
+        assert_eq!(host.tuic_requests, 1);
+        assert_eq!(host.wireguard_requests, 1);
+        assert_eq!(host.https_proxy_requests, 1);
+    };
+    assert_counts(&store);
+
+    drop(store);
+    let reloaded = TrafficDbStore::new(dir.clone(), 100, 0, None).unwrap();
+    assert_counts(&reloaded);
+    cleanup_test_dir(&dir);
+}

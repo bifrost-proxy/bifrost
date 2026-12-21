@@ -66,6 +66,18 @@ pub struct AppMetrics {
     pub wss_requests: u64,
     pub h3_requests: u64,
     pub socks5_requests: u64,
+    #[serde(default)]
+    pub https_proxy_requests: u64,
+    #[serde(default)]
+    pub shadowsocks_requests: u64,
+    #[serde(default)]
+    pub trojan_requests: u64,
+    #[serde(default)]
+    pub hysteria2_requests: u64,
+    #[serde(default)]
+    pub tuic_requests: u64,
+    #[serde(default)]
+    pub wireguard_requests: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
@@ -128,6 +140,12 @@ async fn get_app_metrics(state: SharedAdminState, with_summary: bool) -> Respons
                 wss_requests,
                 h3_requests,
                 socks5_requests,
+                https_proxy_requests,
+                shadowsocks_requests,
+                trojan_requests,
+                hysteria2_requests,
+                tuic_requests,
+                wireguard_requests,
             } = aggregate;
             app_stats.insert(
                 app_name.clone(),
@@ -143,6 +161,12 @@ async fn get_app_metrics(state: SharedAdminState, with_summary: bool) -> Respons
                     wss_requests,
                     h3_requests,
                     socks5_requests,
+                    https_proxy_requests,
+                    shadowsocks_requests,
+                    trojan_requests,
+                    hysteria2_requests,
+                    tuic_requests,
+                    wireguard_requests,
                     active_connections: 0,
                 },
             );
@@ -192,6 +216,18 @@ pub struct HostMetrics {
     pub wss_requests: u64,
     pub h3_requests: u64,
     pub socks5_requests: u64,
+    #[serde(default)]
+    pub https_proxy_requests: u64,
+    #[serde(default)]
+    pub shadowsocks_requests: u64,
+    #[serde(default)]
+    pub trojan_requests: u64,
+    #[serde(default)]
+    pub hysteria2_requests: u64,
+    #[serde(default)]
+    pub tuic_requests: u64,
+    #[serde(default)]
+    pub wireguard_requests: u64,
 }
 
 async fn get_host_metrics(state: SharedAdminState, with_summary: bool) -> Response<BoxBody> {
@@ -212,6 +248,12 @@ async fn get_host_metrics(state: SharedAdminState, with_summary: bool) -> Respon
                 wss_requests,
                 h3_requests,
                 socks5_requests,
+                https_proxy_requests,
+                shadowsocks_requests,
+                trojan_requests,
+                hysteria2_requests,
+                tuic_requests,
+                wireguard_requests,
             } = aggregate;
             host_stats.insert(
                 host.clone(),
@@ -227,6 +269,12 @@ async fn get_host_metrics(state: SharedAdminState, with_summary: bool) -> Respon
                     wss_requests,
                     h3_requests,
                     socks5_requests,
+                    https_proxy_requests,
+                    shadowsocks_requests,
+                    trojan_requests,
+                    hysteria2_requests,
+                    tuic_requests,
+                    wireguard_requests,
                     active_connections: 0,
                 },
             );

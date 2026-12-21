@@ -10,7 +10,6 @@ import {
   Divider,
   Image,
   Input,
-  InputNumber,
   Row,
   Space,
   Switch,
@@ -1074,7 +1073,18 @@ export default function ProxyTab({
     <div>
       <Row gutter={[16, 16]}>
         <Col xs={24}>
-          <ProtocolListeners mainPort={overview?.server.port} />
+          <ProtocolListeners
+            mainPort={overview?.server.port ?? proxySettings?.port}
+            mainHost={proxySettings?.host}
+            desktopMode={desktopMode}
+            desktopPlatform={desktopPlatform}
+            desktopExpectedProxyPort={desktopExpectedProxyPort}
+            desktopProxyPort={desktopProxyPort}
+            desktopPortDraft={desktopPortDraft}
+            desktopPortSaving={desktopPortSaving}
+            setDesktopPortDraft={setDesktopPortDraft}
+            onApplyDesktopProxyPort={onApplyDesktopProxyPort}
+          />
         </Col>
         {desktopMode ? (
           <Col xs={24}>
@@ -1082,98 +1092,12 @@ export default function ProxyTab({
               title={
                 <Space>
                   <ApiOutlined />
-                  <span>{t("settings.proxy.desktopCoreTitle")}</span>
+                  <span>{t("settings.proxy.cliTitle")}</span>
                 </Space>
               }
               size="small"
             >
-              <Space direction="vertical" style={{ width: "100%" }} size="middle">
-                <Alert
-                  type="info"
-                  showIcon
-                  message={t("settings.proxy.desktopCoreAlert")}
-                  description={
-                    desktopPlatform === "macos"
-                      ? t("settings.proxy.desktopCoreMacos")
-                      : t("settings.proxy.desktopCoreOther")
-                  }
-                />
-                <Row gutter={16} align="bottom" data-testid="settings-desktop-port-row">
-                  <Col flex="220px">
-                    <Space direction="vertical" style={{ width: "100%" }} size={4}>
-                      <Text>{t("settings.proxy.proxyPort")}</Text>
-                      <InputNumber
-                        data-testid="settings-desktop-port-input"
-                        min={1}
-                        max={65535}
-                        precision={0}
-                        style={{ width: "100%" }}
-                        value={desktopPortDraft}
-                        onChange={(value) =>
-                          setDesktopPortDraft(
-                            Number(
-                              value ??
-                                desktopExpectedProxyPort ??
-                                proxySettings?.port ??
-                                9900,
-                            ),
-                          )
-                        }
-                        status={
-                          desktopExpectedProxyPort !== null &&
-                          desktopPortDraft !== desktopExpectedProxyPort
-                            ? "warning"
-                            : undefined
-                        }
-                      />
-                    </Space>
-                  </Col>
-                  <Col flex="none">
-                    <Button
-                      type="primary"
-                      loading={desktopPortSaving}
-                      disabled={
-                        desktopExpectedProxyPort !== null &&
-                        desktopPortDraft === desktopExpectedProxyPort
-                      }
-                      onClick={onApplyDesktopProxyPort}
-                      data-testid="settings-desktop-port-apply"
-                    >
-                      {t("settings.proxy.applyRestart")}
-                    </Button>
-                  </Col>
-                </Row>
-                <Text type="secondary" style={{ fontSize: 12 }}>
-                  {t("settings.proxy.portSummary", {
-                    platform: desktopPlatform,
-                    expected: desktopExpectedProxyPort ?? proxySettings?.port ?? 9900,
-                    actual: desktopProxyPort ?? proxySettings?.port ?? 9900,
-                  })}
-                </Text>
-                {desktopExpectedProxyPort !== null &&
-                desktopPortDraft !== desktopExpectedProxyPort ? (
-                  <Text type="secondary" style={{ fontSize: 12 }}>
-                    {t("settings.proxy.pendingChange", {
-                      from: desktopExpectedProxyPort,
-                      to: desktopPortDraft,
-                    })}
-                  </Text>
-                ) : null}
-                {desktopExpectedProxyPort !== null &&
-                desktopProxyPort !== null &&
-                desktopExpectedProxyPort !== desktopProxyPort ? (
-                  <Alert
-                    type="warning"
-                    showIcon
-                    message={t("settings.proxy.portMismatch", {
-                      expected: desktopExpectedProxyPort,
-                      actual: desktopProxyPort,
-                    })}
-                    description={t("settings.proxy.portMismatchDescription")}
-                  />
-                ) : null}
-                <Divider style={{ margin: "4px 0" }} />
-                <Row gutter={[16, 12]} align="middle">
+              <Row gutter={[16, 12]} align="middle">
                   <Col flex="auto">
                     <Space direction="vertical" size={4} style={{ width: "100%" }}>
                       <Space wrap>
@@ -1239,8 +1163,7 @@ export default function ProxyTab({
                       ) : null}
                     </Space>
                   </Col>
-                </Row>
-              </Space>
+              </Row>
             </Card>
           </Col>
         ) : null}

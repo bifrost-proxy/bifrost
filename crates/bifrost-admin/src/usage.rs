@@ -144,6 +144,7 @@ pub struct Meter {
     start: Instant,
     counters: [Counter; 5],
     live: Option<Arc<vpn::Live>>,
+    protocol: Option<Arc<vpn::ProtocolMeter>>,
 }
 impl Meter {
     pub fn add(&self, up: u64, down: u64) {
@@ -152,6 +153,9 @@ impl Meter {
         }
         if let Some(live) = &self.live {
             live.add(up, down);
+        }
+        if let Some(protocol) = &self.protocol {
+            protocol.add(up, down);
         }
         let second = self.start.elapsed().as_secs();
         // Hold the total through all four additions so a checkpoint or clear
@@ -212,6 +216,7 @@ impl State {
             start: self.start,
             counters,
             live: None,
+            protocol: None,
         }
     }
     fn request(&mut self, id: &str, identity: Identity<'_>, flow: bool) {

@@ -543,8 +543,14 @@ export interface MetricsSnapshot {
   ws: TrafficTypeMetrics;
   wss: TrafficTypeMetrics;
   h3: TrafficTypeMetrics;
-  h3s: TrafficTypeMetrics;
+  h3s?: TrafficTypeMetrics;
   socks5: TrafficTypeMetrics;
+  https_proxy?: TrafficTypeMetrics;
+  shadowsocks?: TrafficTypeMetrics;
+  trojan?: TrafficTypeMetrics;
+  hysteria2?: TrafficTypeMetrics;
+  tuic?: TrafficTypeMetrics;
+  wireguard?: TrafficTypeMetrics;
 }
 
 export interface AppMetrics {
@@ -559,8 +565,14 @@ export interface AppMetrics {
   ws_requests: number;
   wss_requests: number;
   h3_requests: number;
-  h3s_requests: number;
+  h3s_requests?: number;
   socks5_requests: number;
+  https_proxy_requests?: number;
+  shadowsocks_requests?: number;
+  trojan_requests?: number;
+  hysteria2_requests?: number;
+  tuic_requests?: number;
+  wireguard_requests?: number;
 }
 
 export interface HostMetrics {
@@ -575,8 +587,14 @@ export interface HostMetrics {
   ws_requests: number;
   wss_requests: number;
   h3_requests: number;
-  h3s_requests: number;
+  h3s_requests?: number;
   socks5_requests: number;
+  https_proxy_requests?: number;
+  shadowsocks_requests?: number;
+  trojan_requests?: number;
+  hysteria2_requests?: number;
+  tuic_requests?: number;
+  wireguard_requests?: number;
 }
 
 export interface MetricsAggregateSummary {

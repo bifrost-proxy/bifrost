@@ -91,6 +91,21 @@ impl Listeners {
         )
     }
 
+    pub fn has_port(&self, port: u16) -> bool {
+        self.0
+            .read()
+            .values()
+            .any(|listener| listener.addr.port() == port)
+    }
+
+    pub(crate) fn addresses(&self) -> BTreeMap<&'static str, SocketAddr> {
+        self.0
+            .read()
+            .iter()
+            .map(|(&protocol, listener)| (protocol, listener.addr))
+            .collect()
+    }
+
     pub async fn diagnose(&self, protocol: &str) -> Result<(SocketAddr, Report), StatusCode> {
         let current = self
             .0

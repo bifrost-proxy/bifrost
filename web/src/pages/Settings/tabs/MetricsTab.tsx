@@ -25,7 +25,13 @@ import type {
   MetricsAggregateSummary,
   TrafficTypeMetrics,
 } from "../../../types";
-import { chronological, protocols, viewKey } from "./metricsModel";
+import {
+  chronological,
+  protocolDisplayNames,
+  protocols,
+  viewKey,
+  type ProtocolMetricKey,
+} from "./metricsModel";
 import UsageTable from "./UsageTable";
 import styles from "./MetricsTab.module.css";
 
@@ -65,18 +71,29 @@ function Breakdown({ source: p }: { source: Props }) {
   useEffect(() => {
     if (split) refresh();
   }, [split, refresh]);
-  const caption = (key: (typeof protocols)[number]) =>
-    key === "tunnel" ? t("settings.metrics.tunnel") : key.toUpperCase();
+  const caption = (key: ProtocolMetricKey) => {
+    if (key === "tunnel") return t("settings.metrics.tunnel");
+    if (key === "https_proxy") return t("settings.metrics.httpsProxy");
+    return protocolDisplayNames[key] ?? key.toUpperCase();
+  };
+  const emptyMetrics: TrafficTypeMetrics = {
+    requests: 0,
+    bytes_sent: 0,
+    bytes_received: 0,
+    active_connections: 0,
+  };
   const items: Item[] = split
     ? (apps ? p.appMetrics : p.hostMetrics).map((item) => ({
         ...item,
         details: item,
         name: "app_name" in item ? item.app_name : item.host,
       }))
-    : protocols.flatMap((key) => {
-        const entry = p.overview?.metrics[key];
-        return entry ? [{ ...entry, name: caption(key) }] : [];
-      });
+    : p.overview?.metrics
+      ? protocols.map((key) => ({
+          ...(p.overview?.metrics[key] ?? emptyMetrics),
+          name: caption(key),
+        }))
+      : [];
   const labels = {
     protocol: t("settings.observe.protocol"),
     apps: t("settings.metrics.applications"),
@@ -113,7 +130,7 @@ function Breakdown({ source: p }: { source: Props }) {
       const field = `${key}_requests` as const;
       columns.push({
         title: caption(key),
-        width: 94,
+        width: 108,
         align: "right",
         render: (_, item) => item.details?.[field]?.toLocaleString() ?? "—",
       });
@@ -172,7 +189,7 @@ function Breakdown({ source: p }: { source: Props }) {
         loading={split && loading}
         columns={columns}
         dataSource={items}
-        scroll={{ x: split ? 1450 : 694 }}
+        scroll={{ x: split ? 2100 : 694 }}
         pagination={
           split ? { defaultPageSize: 10, hideOnSinglePage: true } : false
         }

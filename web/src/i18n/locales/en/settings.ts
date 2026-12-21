@@ -347,6 +347,7 @@ const en = {
   "metrics.title": "Performance Metrics",
   "metrics.overview": "Overview",
   "metrics.tunnel": "Tunnel",
+  "metrics.httpsProxy": "HTTPS Proxy",
   "metrics.applications": "Applications",
   "metrics.hosts": "Hosts",
   "metrics.activeConnections": "Active Connections",
