@@ -7,7 +7,7 @@ import {
   useState,
   type CSSProperties,
 } from "react";
-import { useMobileLayout } from "../../components/Layout/mobileLayout";
+import { useCompactWorkspace } from "../../components/Layout/mobileLayout";
 import { getObservation } from "../../stores/observation";
 import { useNavigate, useSearchParams } from "react-router-dom";
 import { Button, message, Spin, theme } from "antd";
@@ -129,11 +129,15 @@ export default function Traffic() {
   const [searchParams, setSearchParams] = useSearchParams();
   const observationId = searchParams.get("observation");
   const observation = getObservation(observationId);
-  const compact = useMobileLayout();
+  const compact = useCompactWorkspace();
   const [pane, setPane] = useState<"rows" | "filters" | "detail">("rows");
+  const prevObservationIdRef = useRef<string | null>(observationId);
   useEffect(() => {
-    setPane("rows");
-  }, [compact, observation]);
+    if (prevObservationIdRef.current !== observationId) {
+      prevObservationIdRef.current = observationId;
+      setPane("rows");
+    }
+  }, [observationId]);
   const [columnSettingsOpen, setColumnSettingsOpen] = useState(false);
   const openColumnSettings = useCallback(() => setColumnSettingsOpen(true), []);
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
@@ -161,6 +165,7 @@ export default function Traffic() {
   const autoScroll = useTrafficStore((state) => state.autoScroll);
   const newRecordsCount = useTrafficStore((state) => state.newRecordsCount);
   const scrollTop = useTrafficStore((state) => state.scrollTop);
+  const scrollAnchor = useTrafficStore((state) => state.scrollAnchor);
   const selectedId = useTrafficStore((state) => state.selectedId);
   const clientInfo = useTrafficStore(
     useShallow((state) => ({
@@ -202,6 +207,7 @@ export default function Traffic() {
     clearNewRecordsCount,
     initFromUrl,
     setScrollTop,
+    setScrollAnchor,
     setSelectedId,
   } = useTrafficStore(
     useShallow((state) => ({
@@ -217,6 +223,7 @@ export default function Traffic() {
       clearNewRecordsCount: state.clearNewRecordsCount,
       initFromUrl: state.initFromUrl,
       setScrollTop: state.setScrollTop,
+      setScrollAnchor: state.setScrollAnchor,
       setSelectedId: state.setSelectedId,
     })),
   );
@@ -681,9 +688,12 @@ export default function Traffic() {
   const handleSelect = useCallback(
     (record: TrafficSummary) => {
       setSelectedId(record.id);
+      if (!scrollAnchor) {
+        setScrollAnchor({ id: record.id, offset: 0, scrollTop });
+      }
       if (compact && !detailDetached) setPane("detail");
     },
-    [compact, detailDetached, setSelectedId],
+    [compact, detailDetached, scrollAnchor, scrollTop, setScrollAnchor, setSelectedId],
   );
 
   const handleClearAll = useCallback(async () => {
@@ -1162,6 +1172,8 @@ export default function Traffic() {
             onScrollToBottom={handleScrollToBottom}
             initialScrollTop={scrollTop}
             onScrollTopChange={handleScrollTopChange}
+            initialScrollAnchor={scrollAnchor}
+            onScrollAnchorChange={setScrollAnchor}
           />
         )}
         {(observation || searchMode === "normal") && filterLoading && (

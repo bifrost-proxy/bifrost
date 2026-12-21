@@ -17,6 +17,7 @@ import {
   ArrowUpOutlined,
 } from "@ant-design/icons";
 import type { TrafficSummary } from "../../types";
+import type { TrafficScrollAnchor } from "../../stores/trafficStoreTypes";
 import {
   formatDurationCompact,
   formatDurationDetailed,
@@ -70,10 +71,76 @@ interface VirtualTrafficTableProps {
   onKeyboardNavigate?: (record: TrafficSummary) => void;
   initialScrollTop?: number;
   onScrollTopChange?: (scrollTop: number) => void;
+  initialScrollAnchor?: TrafficScrollAnchor | null;
+  onScrollAnchorChange?: (anchor: TrafficScrollAnchor | null) => void;
 }
 
 const ROW_HEIGHT = 36;
 const SCROLL_THRESHOLD = 50;
+
+export interface ResolveRestoredScrollInput {
+  data: ReadonlyArray<Pick<TrafficSummary, "id">>;
+  rowHeight: number;
+  headerHeight: number;
+  anchor?: TrafficScrollAnchor | null;
+  selectedId?: string;
+  autoScroll?: boolean;
+  fallbackScrollTop: number;
+  maxScrollTop?: number;
+}
+
+export interface ResolvedRestoredScroll {
+  scrollTop: number;
+  anchor: { id: string; offset: number } | null;
+}
+
+export function resolveRestoredScrollTop({
+  data,
+  rowHeight,
+  headerHeight,
+  anchor,
+  selectedId,
+  autoScroll = true,
+  fallbackScrollTop,
+  maxScrollTop,
+}: ResolveRestoredScrollInput): ResolvedRestoredScroll | null {
+  const clampTop = (value: number) => {
+    const nonNegative = Math.max(0, value);
+    if (typeof maxScrollTop === "number" && Number.isFinite(maxScrollTop)) {
+      return Math.min(nonNegative, Math.max(0, maxScrollTop));
+    }
+    return nonNegative;
+  };
+
+  if (anchor?.id) {
+    const anchorIndex = data.findIndex((record) => record.id === anchor.id);
+    if (anchorIndex >= 0) {
+      return {
+        scrollTop: clampTop(headerHeight + anchorIndex * rowHeight + anchor.offset),
+        anchor: { id: anchor.id, offset: anchor.offset },
+      };
+    }
+  }
+
+  if (selectedId && (!autoScroll || anchor != null || fallbackScrollTop > 0)) {
+    const selectedIndex = data.findIndex((record) => record.id === selectedId);
+    if (selectedIndex >= 0) {
+      return {
+        scrollTop: clampTop(headerHeight + selectedIndex * rowHeight),
+        anchor: { id: selectedId, offset: 0 },
+      };
+    }
+  }
+
+  if (fallbackScrollTop > 0) {
+    return {
+      scrollTop: clampTop(fallbackScrollTop),
+      anchor: null,
+    };
+  }
+
+  return null;
+}
 
 const DEFAULT_STATUS_DOT_COLOR = "#d9d9d9";
 
@@ -620,6 +687,8 @@ export default function VirtualTrafficTable({
   onKeyboardNavigate,
   initialScrollTop = 0,
   onScrollTopChange,
+  initialScrollAnchor = null,
+  onScrollAnchorChange,
 }: VirtualTrafficTableProps) {
   const { t } = useI18n();
   const { token } = theme.useToken();
@@ -764,10 +833,15 @@ export default function VirtualTrafficTable({
     const visibleRecord = firstVisible ? data[firstVisible.index] : data[0];
     if (visibleRecord) {
       const rowStart = ROW_HEIGHT + (firstVisible?.start ?? 0);
-      currentScrollAnchorRef.current = {
+      const nextAnchor = {
         id: visibleRecord.id,
         offset: scrollTop - rowStart,
       };
+      currentScrollAnchorRef.current = nextAnchor;
+      onScrollAnchorChange?.({
+        ...nextAnchor,
+        scrollTop,
+      });
     }
 
     setIsAtTop(atTopNow);
@@ -813,6 +887,7 @@ export default function VirtualTrafficTable({
     loadingMore,
     onLoadNewer,
     onLoadOlder,
+    onScrollAnchorChange,
     onScrollPositionChange,
     onScrollTopChange,
     rowVirtualizer,
@@ -863,11 +938,29 @@ export default function VirtualTrafficTable({
       parentRef.current
     ) {
       initialScrollRestoredRef.current = true;
-      if (initialScrollTop > 0) {
-        parentRef.current.scrollTop = initialScrollTop;
+      const maxScrollTop = Math.max(
+        0,
+        parentRef.current.scrollHeight - parentRef.current.clientHeight,
+      );
+      const restored = resolveRestoredScrollTop({
+        data,
+        rowHeight: ROW_HEIGHT,
+        headerHeight: ROW_HEIGHT,
+        anchor: initialScrollAnchor,
+        selectedId,
+        autoScroll,
+        fallbackScrollTop: initialScrollTop,
+        maxScrollTop,
+      });
+      if (restored) {
+        parentRef.current.scrollTop = restored.scrollTop;
+        if (restored.anchor) {
+          currentScrollAnchorRef.current = restored.anchor;
+        }
         isAtBottomRef.current = checkIsAtBottom();
       }
       prevDataLengthRef.current = data.length;
+      previousWindowFirstIdRef.current = data[0]?.id;
       return;
     }
 
@@ -926,9 +1019,46 @@ export default function VirtualTrafficTable({
     dataWindowKey,
     autoScroll,
     rowVirtualizer,
+    initialScrollAnchor,
     initialScrollTop,
+    selectedId,
     checkIsAtBottom,
   ]);
+
+  useEffect(() => {
+    const scrollElement = parentRef.current;
+    if (!scrollElement || typeof ResizeObserver === "undefined") {
+      return;
+    }
+    let previousHeight = scrollElement.clientHeight;
+    const observer = new ResizeObserver(() => {
+      const currentHeight = scrollElement.clientHeight;
+      if (Math.abs(currentHeight - previousHeight) < 1) {
+        return;
+      }
+      previousHeight = currentHeight;
+      if (isAtBottomRef.current || !currentScrollAnchorRef.current) {
+        return;
+      }
+      const anchor = currentScrollAnchorRef.current;
+      const anchorIndex = data.findIndex((record) => record.id === anchor.id);
+      if (anchorIndex >= 0) {
+        const maxScrollTop = Math.max(
+          0,
+          scrollElement.scrollHeight - scrollElement.clientHeight,
+        );
+        scrollElement.scrollTop = Math.max(
+          0,
+          Math.min(
+            ROW_HEIGHT + anchorIndex * ROW_HEIGHT + anchor.offset,
+            maxScrollTop,
+          ),
+        );
+      }
+    });
+    observer.observe(scrollElement);
+    return () => observer.disconnect();
+  }, [data]);
 
   useEffect(() => {
     if (data.length === 0) {

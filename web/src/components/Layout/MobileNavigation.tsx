@@ -1,7 +1,6 @@
 import {
   useState,
   useEffect,
-  useLayoutEffect,
   type ReactNode,
   type CSSProperties,
 } from "react";
@@ -14,7 +13,7 @@ import {
 } from "@ant-design/icons";
 import { useLocation } from "react-router-dom";
 import { useI18n } from "../../i18n";
-import { mobileMenu, viewportInsets } from "./mobileLayout";
+import { mobileMenu } from "./mobileLayout";
 import StatusBar from "../StatusBar";
 import styles from "./mobile.module.css";
 
@@ -46,31 +45,6 @@ export default function MobileNavigation({
   const { t } = useI18n();
   const [open, setOpen] = useState(false);
   const location = useLocation();
-  useLayoutEffect(() => {
-    const viewport = window.visualViewport;
-    if (!viewport) return;
-    const root = document.documentElement;
-    function sync() {
-      if (!viewport) return;
-      const insets = viewportInsets(window.innerHeight, viewport);
-      if (!insets) return;
-      root.style.setProperty("--keyboard-inset", insets.bottom + "px");
-      root.style.setProperty("--mobile-top", insets.top + "px");
-    }
-    sync();
-    window.addEventListener("pageshow", sync);
-    window.addEventListener("resize", sync);
-    viewport.addEventListener("resize", sync);
-    viewport.addEventListener("scroll", sync);
-    return () => {
-      window.removeEventListener("pageshow", sync);
-      window.removeEventListener("resize", sync);
-      viewport.removeEventListener("resize", sync);
-      viewport.removeEventListener("scroll", sync);
-      root.style.removeProperty("--keyboard-inset");
-      root.style.removeProperty("--mobile-top");
-    };
-  }, []);
   useEffect(() => {
     setOpen(false);
   }, [location.key]);
@@ -127,14 +101,18 @@ export default function MobileNavigation({
         open={open}
         title={t("common.more")}
         placement="bottom"
+        rootClassName="mobile-more-drawer"
         forceRender
         height="auto"
         styles={{
-          wrapper: { maxHeight: "90dvh" },
+          wrapper: {
+            maxHeight:
+              "min(90%, calc(var(--viewport-visible-height, 100dvh) - var(--effective-safe-top, 0px) - 12px))",
+          },
           body: {
-            paddingBlock: "10px max(12px, env(safe-area-inset-bottom))",
+            paddingBlock: "10px max(12px, var(--effective-safe-bottom, 0px))",
             paddingInline:
-              "max(12px, env(safe-area-inset-left)) max(12px, env(safe-area-inset-right))",
+              "max(12px, var(--effective-safe-left, 0px)) max(12px, var(--effective-safe-right, 0px))",
           },
         }}
         onClose={() => setOpen(false)}

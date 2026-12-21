@@ -19,6 +19,12 @@ export interface TrafficRecordsMutation {
   incomplete?: boolean;
 }
 
+export interface TrafficScrollAnchor {
+  id: string;
+  offset: number;
+  scrollTop: number;
+}
+
 export interface TrafficState {
   records: TrafficSummary[];
   recordsMap: Map<string, TrafficSummary>;
@@ -50,6 +56,7 @@ export interface TrafficState {
   autoScroll: boolean;
   newRecordsCount: number;
   scrollTop: number;
+  scrollAnchor: TrafficScrollAnchor | null;
   usePush: boolean;
   pushUnsubscribe: (() => void) | null;
   pushDeltaUnsubscribe: (() => void) | null;
@@ -109,6 +116,7 @@ export interface TrafficState {
     toolbar: ToolbarFilters | null,
   ) => void;
   setScrollTop: (scrollTop: number) => void;
+  setScrollAnchor: (anchor: TrafficScrollAnchor | null) => void;
   setSelectedId: (id: string | undefined) => void;
   handleTrafficPush: (data: TrafficUpdatesData) => void;
   handleTrafficDelta: (data: TrafficDeltaData) => void;

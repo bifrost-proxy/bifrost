@@ -335,31 +335,70 @@ mark.mark-current {
   min-height: 0;
 }
 
+:root {
+  --app-height: 100vh;
+  --safe-area-top: env(safe-area-inset-top, 0px);
+  --safe-area-right: env(safe-area-inset-right, 0px);
+  --safe-area-bottom: env(safe-area-inset-bottom, 0px);
+  --safe-area-left: env(safe-area-inset-left, 0px);
+  --effective-safe-top: var(--safe-area-top);
+  --effective-safe-right: var(--safe-area-right);
+  --effective-safe-bottom: var(--safe-area-bottom);
+  --effective-safe-left: var(--safe-area-left);
+  --viewport-top: 0px;
+  --viewport-bottom: 0px;
+  --viewport-left: 0px;
+  --viewport-right: 0px;
+  --mobile-bar-height: 0px;
+}
 @supports (height: 100dvh) {
   :root {
     --app-height: 100dvh;
   }
 }
+:root[data-keyboard-open="true"] {
+  --effective-safe-bottom: 0px;
+}
+.web-layout {
+  padding-top: calc(var(--effective-safe-top) + var(--viewport-top, 0px));
+}
+.web-layout:not(.mobile-layout) {
+  padding-bottom: var(--effective-safe-bottom);
+  padding-left: calc(var(--effective-safe-left) + var(--viewport-left, 0px));
+  padding-right: calc(var(--effective-safe-right) + var(--viewport-right, 0px));
+}
 .mobile-layout {
-  --mobile-bar-height: calc(60px + env(safe-area-inset-bottom, 0px));
-  padding-top: calc(env(safe-area-inset-top, 0px) + var(--mobile-top, 0px));
-  padding-bottom: calc(var(--mobile-bar-height) + var(--keyboard-inset, 0px));
+  --mobile-bar-base-height: 60px;
+  --mobile-bar-height: calc(
+    var(--mobile-bar-base-height) + var(--effective-safe-bottom)
+  );
+  padding-bottom: var(--mobile-bar-height);
 }
 @media (max-height: 500px) {
   .mobile-layout {
-    --mobile-bar-height: calc(52px + env(safe-area-inset-bottom, 0px));
+    --mobile-bar-base-height: 52px;
   }
 }
-body:has(.mobile-layout) {
+body:has(.web-layout) {
   overscroll-behavior-y: none;
 }
-.mobile-layout .app-content,
-.mobile-layout .settings-tabs > .ant-tabs-content-holder {
+.web-layout .app-content,
+.web-layout .settings-tabs > .ant-tabs-content-holder {
   overscroll-behavior-y: contain;
   scroll-padding-block: 8px;
 }
+:root[data-keyboard-open="true"]
+  :is(
+    .web-layout .app-content,
+    .web-layout .settings-tabs > .ant-tabs-content-holder,
+    .standalone-page,
+    .bifrost-login
+  ) {
+  scroll-padding-bottom: 64px;
+}
 .mobile-layout .app-content {
-  padding-inline: env(safe-area-inset-left) env(safe-area-inset-right);
+  padding-inline: calc(var(--effective-safe-left) + var(--viewport-left, 0px))
+    calc(var(--effective-safe-right) + var(--viewport-right, 0px));
 }
 .mobile-layout .settings-tabs > .ant-tabs-content-holder {
   overflow-x: auto;
@@ -404,9 +443,19 @@ body:has(.mobile-layout) {
   line-height: 36px;
 }
 @media (pointer: coarse) {
-  .mobile-layout :is(input.ant-input, textarea.ant-input, .ant-input-number-input, .ant-select-selection-search-input),
-  .ant-modal :is(input.ant-input, textarea.ant-input),
-  .bifrost-login input.ant-input {
+  :is(.web-layout, .standalone-page, .ant-modal, .ant-drawer, .bifrost-login)
+    :is(
+      input:not([type="checkbox"]):not([type="radio"]):not([type="range"]):not(
+          [type="color"]
+        ),
+      textarea,
+      select,
+      input.ant-input,
+      textarea.ant-input,
+      .ant-input-number-input,
+      .ant-select-selection-search-input,
+      .monaco-editor .inputarea
+    ) {
     font-size: 16px;
   }
 }
@@ -425,22 +474,49 @@ body:has(.mobile-layout) {
   min-width: 500px;
 }
 .mobile-layout .mobile-editor .replay-composer {
-  min-height: 720px;
+  min-height: max(
+    100%,
+    min(640px, calc(var(--viewport-visible-height, 100dvh) + 220px))
+  );
+}
+:root[data-keyboard-open="true"] .mobile-layout .mobile-editor .replay-composer {
+  min-height: max(100%, 420px);
 }
 .mobile-layout .mobile-editor .replay-composer .ant-spin-nested-loading,
 .mobile-layout .mobile-editor .replay-composer .ant-spin-container {
   height: 100%;
 }
-@media (max-width: 767px), (max-width: 959px) and (max-height: 500px) and (pointer: coarse) {
+html[data-platform="web"] .ant-drawer {
+  top: var(--viewport-top, 0px);
+  bottom: var(--viewport-bottom, 0px);
+  left: var(--viewport-left, 0px);
+  right: var(--viewport-right, 0px);
+}
+html[data-platform="web"] .ant-modal-wrap {
+  top: var(--viewport-top, 0px);
+  bottom: var(--viewport-bottom, 0px);
+  left: var(--viewport-left, 0px);
+  right: var(--viewport-right, 0px);
+  padding-top: var(--effective-safe-top);
+  padding-bottom: var(--effective-safe-bottom);
+  padding-inline: var(--effective-safe-left) var(--effective-safe-right);
+  overscroll-behavior: contain;
+}
+@media (max-width: 767px), (max-width: 1024px) and (max-height: 500px) and (pointer: coarse) {
   .ant-modal-wrap .ant-modal {
-    max-width: calc(100% - 20px - env(safe-area-inset-left) - env(safe-area-inset-right));
-    top: max(10px, env(safe-area-inset-top));
-    padding-bottom: max(12px, env(safe-area-inset-bottom));
+    max-width: calc(100% - 20px);
+    top: 10px;
+    padding-bottom: 12px;
   }
   .ant-modal .ant-modal-content {
     padding: 16px;
   }
   .ant-modal .ant-modal-body {
+    max-height: calc(
+      var(--viewport-visible-height, 100dvh) - var(--effective-safe-top) -
+        var(--effective-safe-bottom) - 140px
+    );
+    overflow-y: auto;
     overflow-x: auto;
     overflow-wrap: anywhere;
   }
@@ -490,24 +566,26 @@ body:has(.mobile-layout) {
   top: auto;
   bottom: calc(100% + 4px);
 }
+.rules-island-panel[data-positioned="true"] {
+  position: fixed;
+  bottom: auto;
+  transform: none;
+  min-width: 0;
+}
+.rules-island-panel[data-positioned="true"][data-up="true"] {
+  transform: translateY(-100%);
+}
 .rules-island-summary {
   display: none;
 }
 @media (max-width: 1024px) {
   /* The floating trigger and its panel never participate in page layout. */
   .rules-island {
-    --visible-top: calc(var(--mobile-top, 0px) + env(safe-area-inset-top) + var(--island-top, 6px));
-    --visible-bottom: calc(var(--app-height, 100vh) - var(--keyboard-inset, 0px) - var(--mobile-bar-height, 0px) - 6px);
-    --trigger-y: clamp(var(--visible-top), var(--island-y, var(--visible-top)), var(--visible-bottom) - 32px);
-    --trigger-right: calc(100vw - env(safe-area-inset-right) - 40px);
-    top: var(--trigger-y);
-    left: clamp(env(safe-area-inset-left), var(--island-x, var(--default-x, var(--trigger-right))), var(--trigger-right));
+    top: var(--island-y, calc(var(--viewport-top, 0px) + var(--effective-safe-top) + var(--island-top, 6px)));
+    left: var(--island-x, calc(100vw - var(--effective-safe-right) - 42px));
   }
   .rules-island[data-dragged="false"] {
     transform: none;
-  }
-  .rules-island:has(~ .app-content .replay-mode-bar) {
-    --default-x: calc(var(--trigger-right) - 48px);
   }
   .rules-island[data-dragged="false"] ~ .app-content .settings-tabs > .ant-tabs-nav .ant-tabs-nav-more {
     transform: translateX(-10px);
@@ -533,17 +611,7 @@ body:has(.mobile-layout) {
   }
   .rules-island-panel {
     position: fixed;
-    --panel-min: min(144px, var(--visible-bottom) - var(--visible-top));
-    top: min(var(--trigger-y) + 36px, var(--visible-bottom) - var(--panel-min));
     min-width: 0;
-    width: min(500px, 100vw - 24px - env(safe-area-inset-left) - env(safe-area-inset-right));
-    max-height: clamp(var(--panel-min), var(--visible-bottom) - var(--trigger-y) - 36px, 480px);
-  }
-  .rules-island-panel[data-up="true"] {
-    bottom: auto;
-    top: max(var(--trigger-y) - 4px, var(--visible-top) + var(--panel-min));
-    transform: translate(-50%, -100%);
-    max-height: clamp(var(--panel-min), var(--trigger-y) - var(--visible-top) - 4px, 480px);
   }
   .traffic-toolbar {
     scroll-padding-inline-end: 44px;
@@ -606,10 +674,19 @@ body:has(.mobile-layout) {
 }
 
 .standalone-page {
-  padding: max(var(--page-gutter, 0px), env(safe-area-inset-top))
-    max(var(--page-gutter, 0px), env(safe-area-inset-right))
-    max(var(--page-gutter, 0px), env(safe-area-inset-bottom))
-    max(var(--page-gutter, 0px), env(safe-area-inset-left));
+  padding-top: calc(
+    max(var(--page-gutter, 0px), var(--effective-safe-top)) +
+      var(--viewport-top, 0px)
+  );
+  padding-right: calc(
+    max(var(--page-gutter, 0px), var(--effective-safe-right)) +
+      var(--viewport-right, 0px)
+  );
+  padding-bottom: max(var(--page-gutter, 0px), var(--effective-safe-bottom));
+  padding-left: calc(
+    max(var(--page-gutter, 0px), var(--effective-safe-left)) +
+      var(--viewport-left, 0px)
+  );
 }
 .sync-login {
   --page-gutter: 24px;
@@ -618,12 +695,18 @@ body:has(.mobile-layout) {
 /* --- Admin login (tech style) --- */
 .bifrost-login {
   position: relative;
-  height: var(--app-height, 100vh);
+  height: var(--viewport-visible-bottom, var(--app-height, 100dvh));
   width: 100%;
   display: grid;
   place-items: safe center;
-  padding-block: max(16px, env(safe-area-inset-top)) max(16px, env(safe-area-inset-bottom));
-  padding-inline: env(safe-area-inset-left) env(safe-area-inset-right);
+  padding-top: calc(
+    max(16px, var(--effective-safe-top)) + var(--viewport-top, 0px)
+  );
+  padding-bottom: max(16px, var(--effective-safe-bottom));
+  padding-inline: calc(
+      max(12px, var(--effective-safe-left)) + var(--viewport-left, 0px)
+    )
+    calc(max(12px, var(--effective-safe-right)) + var(--viewport-right, 0px));
   overflow: auto;
 }
 

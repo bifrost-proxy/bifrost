@@ -147,7 +147,7 @@ export default function TrafficDetailPage() {
   const styles = useMemo(
     () => ({
       page: {
-        height: "var(--app-height, 100vh)",
+        height: "var(--viewport-visible-bottom, var(--app-height, 100dvh))",
         display: "flex",
         flexDirection: "column" as const,
         overflow: "hidden",

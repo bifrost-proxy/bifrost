@@ -1,4 +1,4 @@
-import { useEffect, useState, useCallback, type CSSProperties } from "react";
+import { useEffect, useLayoutEffect, useState, useCallback, type CSSProperties } from "react";
 import {
   BrowserRouter,
   HashRouter,
@@ -60,6 +60,7 @@ import {
 import { isConnectionIssueError } from "./api/client";
 import { useAntdLocale } from "./i18n/antd";
 import { useI18n } from "./i18n";
+import { installViewportManager } from "./components/Layout/viewportManager";
 
 const CLI_DOCS_URL = "https://bifrost-proxy.github.io/getting-started/desktop";
 
@@ -93,6 +94,10 @@ function AppShell({ desktopPlatform }: { desktopPlatform: ReturnType<typeof getD
   useEffect(() => {
     const cleanup = initThemeListener();
     return cleanup;
+  }, []);
+
+  useLayoutEffect(() => {
+    return installViewportManager({ applyToDom: !isDesktopShell() });
   }, []);
 
   const holderRender = useCallback(

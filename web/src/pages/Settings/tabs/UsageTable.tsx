@@ -1,4 +1,10 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import {
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type HTMLAttributes,
+} from "react";
 import {
   Alert,
   Button,
@@ -51,8 +57,49 @@ const defaults: Selection = {
 };
 // A single in-memory return position. Device labels and searches never enter
 // persistent settings, URLs or the Performance Mode store.
+export function usageRowKey(row: Pick<UsageRow, "name" | "overflow">): string {
+  return JSON.stringify([row.name, row.overflow]);
+}
+
+export interface UsageScrollRestoreInput {
+  savedTop: number;
+  savedLeft: number;
+  savedRowOffset: number | null;
+  currentRowOffset: number | null;
+  currentScrollTop: number;
+  maxScrollTop: number;
+  maxScrollLeft: number;
+}
+
+export function computeUsageScrollRestore({
+  savedTop,
+  savedLeft,
+  savedRowOffset,
+  currentRowOffset,
+  currentScrollTop,
+  maxScrollTop,
+  maxScrollLeft,
+}: UsageScrollRestoreInput): { top: number; left: number } {
+  const clamp = (value: number, max: number) =>
+    Math.max(0, Math.min(value, Math.max(0, max)));
+  const desiredTop =
+    savedRowOffset !== null && currentRowOffset !== null
+      ? currentScrollTop + currentRowOffset - savedRowOffset
+      : savedTop;
+  return {
+    top: clamp(desiredTop, maxScrollTop),
+    left: clamp(savedLeft, maxScrollLeft),
+  };
+}
+
 let returnSelection:
-  | { selection: Selection; top: number; left: number }
+  | {
+      selection: Selection;
+      top: number;
+      left: number;
+      rowKey: string;
+      rowOffsetInParent: number | null;
+    }
   | undefined;
 let preference = defaults;
 const scrollParent = (panel: HTMLDivElement | null) =>
@@ -155,18 +202,6 @@ export default function UsageTable({
   }, [selection]);
   const { group, filter, sort, reverse, page, limit } = selection;
   const { data, points, failure } = useUsage(active);
-  useEffect(() => {
-    const restore = returning.current;
-    if (!data || !restore) return;
-    const frame = requestAnimationFrame(() => {
-      const parent = scrollParent(panel.current);
-      const table = tableScroller(panel.current);
-      if (parent) parent.scrollTop = restore.top;
-      if (table) table.scrollLeft = restore.left;
-      returning.current = undefined;
-    });
-    return () => cancelAnimationFrame(frame);
-  }, [data]);
   const names = {
     accounts: t("settings.usage.accounts"),
     devices: t("settings.usage.devices"),
@@ -244,14 +279,69 @@ export default function UsageTable({
               : a[sort] - b[sort]) || text(a).localeCompare(text(b)),
       );
   }, [data, group, filter, sort, reverse, other, unknown]);
+  useEffect(() => {
+    const restore = returning.current;
+    if (!data || !restore) return;
+    const rowIndex = rows.findIndex(
+      (item) => usageRowKey(item) === restore.rowKey,
+    );
+    if (rowIndex >= 0) {
+      const targetPage = Math.floor(rowIndex / limit) + 1;
+      if (targetPage !== page) {
+        setSelection((prev) => ({ ...prev, page: targetPage }));
+        return;
+      }
+    }
+    const frame = requestAnimationFrame(() => {
+      const parent = scrollParent(panel.current);
+      const table = tableScroller(panel.current);
+      const rowEl = Array.from(
+        panel.current?.querySelectorAll<HTMLElement>("[data-usage-row-key]") ??
+          [],
+      ).find((el) => el.dataset.usageRowKey === restore.rowKey);
+      const currentRowOffset =
+        rowEl && parent
+          ? rowEl.getBoundingClientRect().top -
+            parent.getBoundingClientRect().top
+          : null;
+      const nextScroll = computeUsageScrollRestore({
+        savedTop: restore.top,
+        savedLeft: restore.left,
+        savedRowOffset: restore.rowOffsetInParent,
+        currentRowOffset,
+        currentScrollTop: parent?.scrollTop ?? 0,
+        maxScrollTop: parent
+          ? Math.max(0, parent.scrollHeight - parent.clientHeight)
+          : 0,
+        maxScrollLeft: table
+          ? Math.max(0, table.scrollWidth - table.clientWidth)
+          : 0,
+      });
+      if (parent) parent.scrollTop = nextScroll.top;
+      if (table) table.scrollLeft = nextScroll.left;
+      returning.current = undefined;
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [data, rows, page, limit]);
   const update = (next: Partial<Selection>) =>
     setSelection((prev) => ({ ...prev, page: 1, ...next }));
   function open(row: UsageRow) {
     if (row.overflow) return;
+    const key = usageRowKey(row);
+    const parent = scrollParent(panel.current);
+    const rowEl = Array.from(
+      panel.current?.querySelectorAll<HTMLElement>("[data-usage-row-key]") ?? [],
+    ).find((el) => el.dataset.usageRowKey === key);
     returnSelection = {
       selection,
-      top: scrollParent(panel.current)?.scrollTop ?? 0,
+      top: parent?.scrollTop ?? 0,
       left: tableScroller(panel.current)?.scrollLeft ?? 0,
+      rowKey: key,
+      rowOffsetInParent:
+        rowEl && parent
+          ? rowEl.getBoundingClientRect().top -
+            parent.getBoundingClientRect().top
+          : null,
     };
     navigate(
       openObservation(
@@ -439,7 +529,12 @@ export default function UsageTable({
       </div>
       <Table<UsageRow>
         className={styles.table}
-        rowKey={(row) => JSON.stringify([row.name, row.overflow])}
+        rowKey={usageRowKey}
+        onRow={(row) =>
+          ({
+            "data-usage-row-key": usageRowKey(row),
+          }) as HTMLAttributes<HTMLElement>
+        }
         dataSource={rows}
         columns={columns}
         loading={!data && !failure}

@@ -6,14 +6,18 @@
 }
 .bar {
   position: fixed;
-  inset-inline: 0;
-  bottom: var(--keyboard-inset, 0px);
+  left: var(--viewport-left, 0px);
+  right: var(--viewport-right, 0px);
+  top: calc(
+    var(--viewport-visible-bottom, var(--app-height, 100dvh)) -
+      var(--mobile-bar-height)
+  );
   z-index: 50;
   height: var(--mobile-bar-height);
   border-top: 1px solid var(--nav-line);
-  padding: 3px max(4px, env(safe-area-inset-right))
-    calc(4px + env(safe-area-inset-bottom, 0px))
-    max(4px, env(safe-area-inset-left));
+  padding: 3px max(4px, var(--effective-safe-right, 0px))
+    calc(4px + var(--effective-safe-bottom, 0px))
+    max(4px, var(--effective-safe-left, 0px));
   background: var(--nav-surface);
 }
 .sheet {

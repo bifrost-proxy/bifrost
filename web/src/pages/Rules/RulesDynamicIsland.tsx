@@ -1,5 +1,14 @@
-import { useState, useRef, useEffect, useCallback, type CSSProperties } from "react";
+import {
+  useState,
+  useRef,
+  useEffect,
+  useLayoutEffect,
+  useCallback,
+  useMemo,
+  type CSSProperties,
+} from "react";
 import { theme, Badge, Tooltip, Button, message } from "antd";
+import { useLocation } from "react-router-dom";
 import {
   ThunderboltOutlined,
   TeamOutlined,
@@ -13,6 +22,17 @@ import RuleEffectivenessCode from "../../components/RuleEffectivenessCode";
 import { useRulesStore } from "../../stores/useRulesStore";
 import { copyToClipboard } from "../../utils/clipboard";
 import { useI18n } from "../../i18n";
+import { useViewportState } from "../../components/Layout/viewportManager";
+import {
+  useCompactIsland,
+  useMobileNavigation,
+} from "../../components/Layout/mobileLayout";
+import {
+  clampIslandPosition,
+  computeIslandBounds,
+  resolveIslandGeometry,
+  type IslandPosition,
+} from "./islandLayout";
 
 interface Props {
   onNavigateRule: (name: string, groupId: string | null) => void;
@@ -20,13 +40,14 @@ interface Props {
 }
 
 const DRAG_THRESHOLD = 4;
-const VIEWPORT_MARGIN = 8;
-
-type IslandPosition = { x: number; y: number };
 
 export default function RulesDynamicIsland({ onNavigateRule, defaultTop }: Props) {
   const { token } = theme.useToken();
   const { t } = useI18n();
+  const location = useLocation();
+  const viewport = useViewportState();
+  const compact = useCompactIsland();
+  const mobileNav = useMobileNavigation();
   const [expanded, setExpanded] = useState(false);
   const [dragging, setDragging] = useState(false);
   const [position, setPosition] = useState<IslandPosition | null>(null);
@@ -35,9 +56,15 @@ export default function RulesDynamicIsland({ onNavigateRule, defaultTop }: Props
   const [mergedContent, setMergedContent] = useState("");
   const [showMerged, setShowMerged] = useState(false);
   const [copiedMergedContent, setCopiedMergedContent] = useState<string | null>(null);
+  const [bottomBarHeight, setBottomBarHeight] = useState(0);
+  const [triggerSize, setTriggerSize] = useState<{ width: number; height: number }>(
+    () => (compact ? { width: 36, height: 30 } : { width: 160, height: 34 }),
+  );
   const containerRef = useRef<HTMLDivElement>(null);
+  const triggerRef = useRef<HTMLDivElement>(null);
   const copiedTimerRef = useRef<number | null>(null);
   const dragRef = useRef({
+    pointerId: -1,
     startX: 0,
     startY: 0,
     startPosX: 0,
@@ -48,17 +75,99 @@ export default function RulesDynamicIsland({ onNavigateRule, defaultTop }: Props
   const rules = useRulesStore((s) => s.rules);
   const requestIdRef = useRef(0);
 
-  const clampPosition = useCallback((next: IslandPosition, rect?: DOMRect) => {
-    const elRect = rect ?? containerRef.current?.getBoundingClientRect();
-    const width = elRect?.width ?? 160;
-    const height = elRect?.height ?? 42;
-    const maxX = Math.max(VIEWPORT_MARGIN, window.innerWidth - width - VIEWPORT_MARGIN);
-    const maxY = Math.max(VIEWPORT_MARGIN, window.innerHeight - height - VIEWPORT_MARGIN);
-    return {
-      x: Math.max(VIEWPORT_MARGIN, Math.min(next.x, maxX)),
-      y: Math.max(VIEWPORT_MARGIN, Math.min(next.y, maxY)),
+  const avoidReplayBar =
+    location.pathname === "/replay" || location.pathname.startsWith("/replay/");
+
+  useLayoutEffect(() => {
+    if (!mobileNav) {
+      setBottomBarHeight(0);
+      return;
+    }
+    const navElement = document.querySelector<HTMLElement>(
+      '[data-testid="mobile-nav"]',
+    );
+    const measure = () => {
+      const el =
+        navElement && document.body.contains(navElement)
+          ? navElement
+          : document.querySelector<HTMLElement>('[data-testid="mobile-nav"]');
+      const fallbackHeight =
+        (viewport.layoutHeight > 0 && viewport.layoutHeight <= 500 ? 52 : 60) +
+        viewport.effectiveSafeArea.bottom;
+      const nextHeight = el
+        ? Math.round(el.getBoundingClientRect().height)
+        : Math.round(fallbackHeight);
+      setBottomBarHeight((prev) => (prev === nextHeight ? prev : nextHeight));
     };
-  }, []);
+    measure();
+    if (typeof ResizeObserver === "undefined" || !navElement) {
+      return;
+    }
+    const observer = new ResizeObserver(measure);
+    observer.observe(navElement);
+    return () => observer.disconnect();
+  }, [
+    mobileNav,
+    viewport.effectiveSafeArea.bottom,
+    viewport.keyboardOpen,
+    viewport.layoutHeight,
+    viewport.visibleHeight,
+    viewport.visibleWidth,
+  ]);
+
+  useLayoutEffect(() => {
+    const el = triggerRef.current;
+    if (!el) return;
+    const measure = () => {
+      const rect = el.getBoundingClientRect();
+      if (rect.width <= 0 || rect.height <= 0) return;
+      setTriggerSize((prev) =>
+        Math.abs(prev.width - rect.width) < 0.5 &&
+        Math.abs(prev.height - rect.height) < 0.5
+          ? prev
+          : { width: rect.width, height: rect.height },
+      );
+    };
+    measure();
+    if (typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(measure);
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, [compact, expanded, activeRules.length, variableConflicts.length]);
+
+  const topOffset = defaultTop ?? (compact ? 6 : 14);
+  const bounds = useMemo(
+    () =>
+      computeIslandBounds({
+        viewport,
+        bottomBarHeight,
+        topOffset,
+      }),
+    [viewport, bottomBarHeight, topOffset],
+  );
+
+  const effectiveTriggerWidth = compact ? 36 : triggerSize.width;
+  const effectiveTriggerHeight = compact ? 30 : triggerSize.height;
+
+  const geometry = useMemo(
+    () =>
+      resolveIslandGeometry({
+        bounds,
+        triggerWidth: effectiveTriggerWidth,
+        triggerHeight: effectiveTriggerHeight,
+        position,
+        compact,
+        avoidReplayBar,
+      }),
+    [
+      bounds,
+      effectiveTriggerWidth,
+      effectiveTriggerHeight,
+      position,
+      compact,
+      avoidReplayBar,
+    ],
+  );
 
   const refreshActiveRules = useCallback(() => {
     const id = ++requestIdRef.current;
@@ -95,31 +204,62 @@ export default function RulesDynamicIsland({ onNavigateRule, defaultTop }: Props
 
   useEffect(() => {
     if (!expanded) return;
-    const handler = (e: MouseEvent) => {
+    const handler = (event: PointerEvent) => {
       if (
         containerRef.current &&
-        !containerRef.current.contains(e.target as Node)
+        !containerRef.current.contains(event.target as Node)
       ) {
         setExpanded(false);
       }
     };
-    document.addEventListener("mousedown", handler);
-    return () => document.removeEventListener("mousedown", handler);
+    document.addEventListener("pointerdown", handler);
+    return () => document.removeEventListener("pointerdown", handler);
   }, [expanded]);
 
   useEffect(() => {
-    const handleResize = () => {
-      setPosition((current) => (current ? clampPosition(current) : current));
+    if (!dragging) return;
+    const cancelActiveDrag = () => {
+      const trigger = triggerRef.current;
+      if (
+        trigger &&
+        dragRef.current.pointerId >= 0 &&
+        trigger.hasPointerCapture?.(dragRef.current.pointerId)
+      ) {
+        try {
+          trigger.releasePointerCapture(dragRef.current.pointerId);
+        } catch {
+          // Ignore release failures when capture is already lost.
+        }
+      }
+      dragRef.current.pointerId = -1;
+      dragRef.current.hasMoved = false;
+      setDragging(false);
     };
-    window.addEventListener("resize", handleResize);
-    return () => window.removeEventListener("resize", handleResize);
-  }, [clampPosition]);
+    const handleVisibilityChange = () => {
+      if (document.hidden) {
+        cancelActiveDrag();
+      }
+    };
+    window.addEventListener("blur", cancelActiveDrag);
+    document.addEventListener("visibilitychange", handleVisibilityChange);
+    return () => {
+      window.removeEventListener("blur", cancelActiveDrag);
+      document.removeEventListener("visibilitychange", handleVisibilityChange);
+    };
+  }, [dragging]);
 
   const handlePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
-    if (!e.isPrimary || e.button !== 0 || !containerRef.current) return;
+    if (!e.isPrimary || (e.pointerType === "mouse" && e.button !== 0) || !containerRef.current) {
+      return;
+    }
     const rect = containerRef.current.getBoundingClientRect();
-    e.currentTarget.setPointerCapture(e.pointerId);
+    try {
+      e.currentTarget.setPointerCapture(e.pointerId);
+    } catch {
+      // Synthetic PointerEvents in tests may not have an active browser pointer.
+    }
     dragRef.current = {
+      pointerId: e.pointerId,
       startX: e.clientX,
       startY: e.clientY,
       startPosX: rect.left,
@@ -129,7 +269,12 @@ export default function RulesDynamicIsland({ onNavigateRule, defaultTop }: Props
   };
 
   const handlePointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
-    if (!e.isPrimary || !e.currentTarget.hasPointerCapture(e.pointerId)) return;
+    if (
+      !e.isPrimary ||
+      dragRef.current.pointerId !== e.pointerId
+    ) {
+      return;
+    }
     const drag = dragRef.current;
     const dx = e.clientX - drag.startX;
     const dy = e.clientY - drag.startY;
@@ -140,11 +285,36 @@ export default function RulesDynamicIsland({ onNavigateRule, defaultTop }: Props
     ) return;
     drag.hasMoved = true;
     setDragging(true);
-    setPosition(clampPosition({
-      x: drag.startPosX + dx,
-      y: drag.startPosY + dy,
-    }));
+    setPosition(
+      clampIslandPosition(
+        {
+          x: drag.startPosX + dx,
+          y: drag.startPosY + dy,
+        },
+        bounds,
+        effectiveTriggerWidth,
+        effectiveTriggerHeight,
+      ),
+    );
   };
+
+  const resetDragState = useCallback((target?: EventTarget | null, pointerId?: number) => {
+    if (
+      target instanceof HTMLElement &&
+      typeof pointerId === "number" &&
+      pointerId >= 0 &&
+      target.hasPointerCapture?.(pointerId)
+    ) {
+      try {
+        target.releasePointerCapture(pointerId);
+      } catch {
+        // Ignore release errors when pointer capture was already revoked.
+      }
+    }
+    dragRef.current.pointerId = -1;
+    dragRef.current.hasMoved = false;
+    setDragging(false);
+  }, []);
 
   const handleCopyMergedRules = useCallback(async (e: React.MouseEvent) => {
     e.stopPropagation();
@@ -166,13 +336,26 @@ export default function RulesDynamicIsland({ onNavigateRule, defaultTop }: Props
     }
   }, [mergedContent, t]);
 
+  const useExplicitCoords = compact || position !== null;
   const positionStyle = {
     "--island-top": defaultTop === undefined ? undefined : defaultTop + "px",
-    "--island-x": position ? position.x + "px" : undefined,
-    "--island-y": position ? position.y + "px" : undefined,
+    "--island-x": useExplicitCoords ? `${geometry.x}px` : undefined,
+    "--island-y": `${geometry.y}px`,
   } as CSSProperties;
-  const panelOpensUp =
-    position !== null && position.y > Math.max(180, window.innerHeight / 2);
+  const panelOpensUp = geometry.openUp;
+  const useFixedPanel = compact || position !== null || viewport.keyboardOpen || viewport.top > 0;
+  const panelPositionStyle: CSSProperties = useFixedPanel
+    ? {
+        top: `${geometry.panelTop}px`,
+        left: `${geometry.panelLeft}px`,
+        width: compact ? `${geometry.panelWidth}px` : "max-content",
+        minWidth: compact ? 0 : `${Math.min(360, geometry.panelWidth)}px`,
+        maxWidth: `${geometry.panelWidth}px`,
+        maxHeight: `${Math.max(0, Math.floor(geometry.panelMaxHeight))}px`,
+      }
+    : {
+        maxHeight: `${Math.max(0, Math.floor(geometry.panelMaxHeight))}px`,
+      };
 
   const ownRules = activeRules.filter((r) => !r.group_id);
   const groupRulesMap = new Map<string, { groupName: string; groupId: string; rules: ActiveRuleItem[] }>();
@@ -198,9 +381,11 @@ export default function RulesDynamicIsland({ onNavigateRule, defaultTop }: Props
       ref={containerRef}
       className="rules-island"
       data-dragged={position !== null}
+      data-dragging={dragging}
       style={positionStyle}
     >
       <div
+        ref={triggerRef}
         data-testid="rules-dynamic-island-trigger"
         role="button"
         tabIndex={0}
@@ -221,13 +406,17 @@ export default function RulesDynamicIsland({ onNavigateRule, defaultTop }: Props
         onPointerUp={(e) => {
           if (
             e.isPrimary &&
-            e.currentTarget.hasPointerCapture(e.pointerId) &&
-            !dragRef.current.hasMoved
+            dragRef.current.pointerId === e.pointerId
           ) {
-            setExpanded((v) => !v);
+            const moved = dragRef.current.hasMoved;
+            resetDragState(e.currentTarget, e.pointerId);
+            if (!moved) {
+              setExpanded((v) => !v);
+            }
           }
         }}
-        onLostPointerCapture={() => setDragging(false)}
+        onPointerCancel={(e) => resetDragState(e.currentTarget, e.pointerId)}
+        onLostPointerCapture={(e) => resetDragState(e.currentTarget, e.pointerId)}
         style={{
           display: "inline-flex",
           alignItems: "center",
@@ -301,7 +490,9 @@ export default function RulesDynamicIsland({ onNavigateRule, defaultTop }: Props
         <div
           className="rules-island-panel"
           data-up={panelOpensUp}
+          data-positioned={useFixedPanel}
           style={{
+            ...panelPositionStyle,
             overflowY: "auto",
             backgroundColor: token.colorBgElevated,
             border: `1px solid ${token.colorBorderSecondary}`,

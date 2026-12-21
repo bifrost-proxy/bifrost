@@ -1,36 +1,79 @@
 import { useSyncExternalStore } from "react";
 import { isDesktopShell } from "../../runtime";
+import { isUnzoomedScale } from "./viewportManager";
 
 export const smallScreenQuery =
-  "(max-width: 767px), (max-width: 959px) and (max-height: 500px) and (pointer: coarse)";
+  "(max-width: 767px), (max-width: 1024px) and (max-height: 500px) and (pointer: coarse)";
 
-function media() {
-  return typeof window !== "undefined" && window.matchMedia?.(smallScreenQuery);
-}
+export const touchDeviceQuery = "(pointer: coarse), (any-pointer: coarse)";
 
-function subscribe(callback: () => void) {
-  const query = media();
-  if (!query) return () => {};
-  if (!query.addEventListener) {
-    query.addListener(callback);
-    return () => query.removeListener(callback);
+export const compactIslandQuery = "(max-width: 1024px)";
+
+function createMediaCapability(queryText: string) {
+  function getMedia() {
+    return typeof window !== "undefined" && window.matchMedia?.(queryText);
   }
-  query.addEventListener("change", callback);
-  return () => query.removeEventListener("change", callback);
+
+  function subscribe(callback: () => void) {
+    const query = getMedia();
+    if (!query) return () => {};
+    if (!query.addEventListener) {
+      query.addListener(callback);
+      return () => query.removeListener(callback);
+    }
+    query.addEventListener("change", callback);
+    return () => query.removeEventListener("change", callback);
+  }
+
+  function snapshot() {
+    const query = getMedia();
+    return !!query && query.matches && !isDesktopShell();
+  }
+
+  return { subscribe, snapshot };
 }
-function isSmall() {
-  const query = media();
-  return !!query && query.matches && !isDesktopShell();
+
+const mobileNavigationCapability = createMediaCapability(smallScreenQuery);
+const touchDeviceCapability = createMediaCapability(touchDeviceQuery);
+const compactIslandCapability = createMediaCapability(compactIslandQuery);
+
+export function useMobileNavigation() {
+  return useSyncExternalStore(
+    mobileNavigationCapability.subscribe,
+    mobileNavigationCapability.snapshot,
+    () => false,
+  );
 }
+
+export function useCompactWorkspace() {
+  return useMobileNavigation();
+}
+
+export function useTouchDevice() {
+  return useSyncExternalStore(
+    touchDeviceCapability.subscribe,
+    touchDeviceCapability.snapshot,
+    () => false,
+  );
+}
+
+export function useCompactIsland() {
+  return useSyncExternalStore(
+    compactIslandCapability.subscribe,
+    compactIslandCapability.snapshot,
+    () => false,
+  );
+}
+
 export function useMobileLayout() {
-  return useSyncExternalStore(subscribe, isSmall, () => false);
+  return useMobileNavigation();
 }
 
 export function viewportInsets(
   height: number,
   viewport: Pick<VisualViewport, "scale" | "offsetTop" | "height">,
 ) {
-  if (viewport.scale !== 1 || viewport.height <= 0) return;
+  if (!isUnzoomedScale(viewport.scale) || viewport.height <= 0) return;
   const top = Math.max(
     0,
     Math.min(viewport.offsetTop, height - viewport.height),
