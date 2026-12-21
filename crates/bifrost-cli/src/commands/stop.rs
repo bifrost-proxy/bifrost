@@ -204,12 +204,10 @@ fn write_shutdown_marker_for_stop(
 }
 
 fn ensure_system_proxy_disabled(bifrost_dir: &std::path::Path) -> bool {
-    if !bifrost_core::SystemProxyManager::is_supported() {
-        return true;
-    }
-
-    let runtime_info = read_runtime_info();
+    let supported = bifrost_core::SystemProxyManager::is_supported();
+    let runtime_info = supported.then(read_runtime_info).flatten();
     ensure_system_proxy_disabled_with(
+        supported,
         runtime_info.as_ref(),
         bifrost_core::SystemProxyManager::get_current,
         |host, port| {
@@ -221,6 +219,7 @@ fn ensure_system_proxy_disabled(bifrost_dir: &std::path::Path) -> bool {
 }
 
 fn ensure_system_proxy_disabled_with<C, D, O>(
+    supported: bool,
     runtime_info: Option<&crate::process::RuntimeInfo>,
     mut get_current: C,
     disable_if_matches: D,
@@ -231,6 +230,10 @@ where
     D: FnOnce(&str, u16) -> bifrost_core::Result<bifrost_core::SystemProxyDisableOutcome>,
     O: FnOnce() -> bifrost_core::Result<Option<bifrost_core::ManagedSystemProxyOwnership>>,
 {
+    if !supported {
+        return true;
+    }
+
     let current = match get_current() {
         Ok(c) => c,
         Err(error) => {
@@ -879,8 +882,18 @@ mod tests {
             ..enabled_proxy.clone()
         };
 
+        // Unsupported platform returns true without touching system proxy APIs.
+        assert!(ensure_system_proxy_disabled_with(
+            false,
+            Some(&runtime),
+            || panic!("must not inspect system proxy on unsupported platforms"),
+            |_, _| panic!("must not disable system proxy on unsupported platforms"),
+            || Ok(None),
+        ));
+
         // Initial inspection error fails closed.
         assert!(!ensure_system_proxy_disabled_with(
+            true,
             Some(&runtime),
             || Err(bifrost_core::BifrostError::Config("scutil failed".into())),
             |_, _| panic!("must not disable when initial read fails"),
@@ -889,6 +902,7 @@ mod tests {
 
         // Disabled proxy succeeds without calling disable_if_matches.
         assert!(ensure_system_proxy_disabled_with(
+            true,
             Some(&runtime),
             || Ok(disabled_dormant.clone()),
             |_, _| panic!("must not disable when proxy is already off"),
@@ -898,6 +912,7 @@ mod tests {
         // IncompleteRestore succeeds only when ownership is retired AND live proxy is now off.
         let mut reads = vec![Ok(enabled_proxy.clone()), Ok(disabled_dormant.clone())].into_iter();
         assert!(ensure_system_proxy_disabled_with(
+            true,
             Some(&runtime),
             || reads.next().unwrap(),
             |host, port| {
@@ -916,6 +931,7 @@ mod tests {
         ]
         .into_iter();
         assert!(!ensure_system_proxy_disabled_with(
+            true,
             Some(&runtime),
             || reads_err.next().unwrap(),
             |_, _| {
