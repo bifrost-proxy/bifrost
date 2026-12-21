@@ -27,7 +27,7 @@ impl AdminState {
     }
 
     pub fn with_metrics_collector(mut self, collector: MetricsCollector) -> Self {
-        self.metrics_collector = Arc::new(collector);
+        self.metrics_collector = Arc::new(collector.with_usage(self.usage.clone()));
         self
     }
 

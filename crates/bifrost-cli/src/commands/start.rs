@@ -2064,6 +2064,7 @@ pub fn run_foreground(
                 .with_connection_registry(connection_registry)
                 .with_values_storage(values_storage)
                 .with_rules_storage(rules_storage);
+            let _usage_writer = admin_state.usage.start_persistence(&bifrost_dir);
             if let Some(db) = auth_db {
                 admin_state = admin_state.with_auth_db(db);
             }
@@ -3290,6 +3291,7 @@ pub fn run_daemon(
                         .with_connection_registry(connection_registry)
                         .with_values_storage(values_storage)
                         .with_rules_storage(rules_storage);
+                    let _usage_writer = admin_state.usage.start_persistence(&bifrost_dir);
                     if let Some(db) = auth_db {
                         admin_state = admin_state.with_auth_db(db);
                     }

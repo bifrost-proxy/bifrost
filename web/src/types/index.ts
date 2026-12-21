@@ -526,6 +526,7 @@ export interface MetricsSnapshot {
   memory_usage_percent: number;
   cpu_usage: number;
   total_requests: number;
+  total_flows?: number;
   active_connections: number;
   bytes_sent: number;
   bytes_received: number;

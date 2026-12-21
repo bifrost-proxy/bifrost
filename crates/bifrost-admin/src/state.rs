@@ -250,11 +250,12 @@ impl AdminState {
     }
 
     fn new_with_rules_storage(port: u16, rules_storage: RulesStorage) -> Self {
+        let usage = Arc::new(crate::usage::Usage::default());
         Self {
             traffic_db_store: None,
-            usage: Arc::default(),
+            usage: usage.clone(),
             async_traffic_writer: None,
-            metrics_collector: Arc::new(MetricsCollector::default()),
+            metrics_collector: Arc::new(MetricsCollector::default().with_usage(usage)),
             process_resolver_diagnostics: ParkingRwLock::new(None),
             rules_storage,
             rule_waiters: Default::default(),

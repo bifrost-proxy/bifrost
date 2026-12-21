@@ -185,7 +185,7 @@ pnpm --dir ../web exec playwright test tests/ui/admin-rules-values.spec.ts \
 
 ## 超级性能模式与 VPN 用量
 
-在仓库根目录将 `BIFROST_BIN` 指向待测二进制。运行 `bash e2e-tests/tests/test_super_performance_mode.sh` 验证 HTTP 元数据和磁盘隔离。使用支持 TLS 1.3 的 Python 3 运行 `python3 e2e-tests/tests/test_super_performance_usage.py`，以本机临时证书、三个临时 Trojan 账号和回环站点验证 TCP、UDP、设备归属、网速衰减、清空、SSE 和 WebSocket。无需外部 VPN 或账号。
+在仓库根目录将 `BIFROST_BIN` 指向待测二进制。运行 `bash e2e-tests/tests/test_super_performance_mode.sh` 验证 HTTP 元数据和磁盘隔离。使用支持 TLS 1.3 的 Python 3 运行 `python3 e2e-tests/tests/test_super_performance_usage.py`，以本机临时证书、三个临时 Trojan 账号和回环站点验证 TCP、UDP、设备归属、网速衰减、清空、SSE 和 WebSocket。无需外部 VPN 或账号。另运行 `python3 -B e2e-tests/tests/test_usage_restart.py` 验证双实例重启、周期保存、计数口径和清空。
 
 运行 `python3 -B e2e-tests/tests/test_vpn_network_flows.py` 启动三台同版本 Bifrost，以回环 TCP 和 UDP 验证两跳的账号、设备、来源、目的、连接状态、上下行字节、组合查询、汇总与磁盘隔离。安装 WebUI 依赖后设置 `BIFROST_VPN_EDGE=1` 可同时验证 Microsoft Edge 实时列表、筛选和刷新，以及设置中的观测页、真实用量和上下行、四维跳转与返回、单次刷新失败恢复、协议与应用和运行状况。可用 `PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH` 指向 Edge 可执行文件，用 `BIFROST_VPN_SCREENSHOTS` 指定截图目录。测试结束会关闭临时实例。
 

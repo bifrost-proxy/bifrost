@@ -420,8 +420,9 @@ main() {
 
     local before
     before="$(admin_get "/api/metrics")"
-    local before_requests before_upload before_download
+    local before_requests before_flows before_upload before_download
     before_requests="$(echo "$before" | jq -r '.total_requests')"
+    before_flows="$(jq -r .total_flows <<<"$before")"
     before_upload="$(echo "$before" | jq -r '.bytes_sent')"
     before_download="$(echo "$before" | jq -r '.bytes_received')"
 
@@ -467,22 +468,29 @@ main() {
         exit 1
     fi
 
-    local after
+    local after usage window
     after="$(admin_get "/api/metrics")"
+    usage="$(admin_get "/api/metrics/usage")"
+    window="$(jq -r .window_seconds <<<"$usage")"
     local after_requests after_upload after_download qps upload_rate download_rate
     after_requests="$(echo "$after" | jq -r '.total_requests')"
     after_upload="$(echo "$after" | jq -r '.bytes_sent')"
     after_download="$(echo "$after" | jq -r '.bytes_received')"
     qps="$(echo "$after" | jq -r '.qps')"
-    upload_rate="$(echo "$after" | jq -r '.bytes_sent_rate')"
-    download_rate="$(echo "$after" | jq -r '.bytes_received_rate')"
+    upload_rate="$(echo "$after" | jq -r '.bytes_sent_rate + 0')"
+    download_rate="$(echo "$after" | jq -r '.bytes_received_rate + 0')"
 
     assert_num_eq "$((after_requests - before_requests))" "7" "proxy request counter is not double counted across HTTP, SSE, Mock, and temp port" || exit 1
     assert_num_ge "$((after_upload - before_upload))" "$upload_len" "upload bytes include real POST body" || exit 1
     assert_num_ge "$((after_download - before_download))" "${#mock_body}" "download bytes include Mock body" || exit 1
     assert_num_ge "$qps" "7" "QPS reflects the recent mixed burst" || exit 1
-    assert_num_ge "$upload_rate" "$upload_len" "upload rate reflects recent bytes" || exit 1
-    assert_num_ge "$download_rate" "${#mock_body}" "download rate reflects recent bytes" || exit 1
+    # The isolated burst fits in the QPS window. Both views report its
+    # payload averaged over the same three seconds, in whole bytes/s.
+    assert_num_eq "$window" "3" "usage speed window" || exit 1
+    assert_num_eq "$upload_rate" "$(((after_upload - before_upload) / window))" "exact upload rate" || exit 1
+    assert_num_eq "$download_rate" "$(((after_download - before_download) / window))" "exact download rate" || exit 1
+    assert_num_eq "$upload_rate" "$(jq -r .total.upload_bps <<<"$usage")" "usage and metrics agree on upload" || exit 1
+    assert_num_eq "$download_rate" "$(jq -r .total.download_bps <<<"$usage")" "usage and metrics agree on download" || exit 1
 
     local post_record mock_record sse_record temp_record
     post_record="$(traffic_record_json "trusted_metrics_post")"
@@ -571,7 +579,11 @@ main() {
     fi
     after_socks="$(admin_get "/api/metrics")"
     after_socks_requests="$(echo "$after_socks" | jq -r '.total_requests')"
-    assert_num_eq "$((after_socks_requests - before_requests))" "9" "SOCKS5 HTTP traffic increments request counter once" || exit 1
+    local after_socks_flows
+    after_socks_flows="$(jq -r .total_flows <<<"$after_socks")"
+    assert_num_eq "$((after_socks_requests - before_requests))" "8" "SOCKS5 relay does not duplicate HTTP requests" || exit 1
+    assert_num_eq "$((after_socks_flows - before_flows))" "1" "SOCKS5 relay increments flow count once" || exit 1
+    assert_num_eq "$((after_socks_requests + after_socks_flows - before_requests - before_flows))" "9" "combined request and flow count after SOCKS5" || exit 1
 
     socks_record="$(traffic_record_json "trusted_metrics_socks")"
     socks_upload="$(echo "$socks_record" | jq -r '.upload_bytes // 0')"
@@ -595,7 +607,11 @@ main() {
     fi
     after_tunnel="$(admin_get "/api/metrics")"
     after_tunnel_requests="$(echo "$after_tunnel" | jq -r '.total_requests')"
-    assert_num_eq "$((after_tunnel_requests - before_requests))" "10" "HTTPS CONNECT tunnel increments request counter once" || exit 1
+    local after_tunnel_flows
+    after_tunnel_flows="$(jq -r .total_flows <<<"$after_tunnel")"
+    assert_num_eq "$((after_tunnel_requests - before_requests))" "8" "HTTPS CONNECT relay does not duplicate HTTP requests" || exit 1
+    assert_num_eq "$((after_tunnel_flows - before_flows))" "2" "HTTPS CONNECT relay increments flow count once" || exit 1
+    assert_num_eq "$((after_tunnel_requests + after_tunnel_flows - before_requests - before_flows))" "10" "combined request and flow count after HTTPS CONNECT" || exit 1
 
     tunnel_record="$(traffic_record_by_protocol_json "tunnel")"
     tunnel_upload="$(echo "$tunnel_record" | jq -r '.upload_bytes // 0')"

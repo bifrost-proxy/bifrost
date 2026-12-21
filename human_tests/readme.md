@@ -248,6 +248,7 @@
 | [webui-mobile.md](./webui-mobile.md) | WebUI 小屏与 Safari 滚动 | 6 | 统一视口、有效安全区、缩放清理、触屏胶囊拖动取消、iPad 侧栏与分屏状态保留、弹层/独立页键盘避让、中文与亮暗双主题回归 |
 | [observability.md](./observability.md) | 设置中的观测 | 2 | 三节点用量、四维筛选联动 Network、刷新恢复、协议对比、运行状况和旧入口回归 |
 | [vpn-network-flows.md](./vpn-network-flows.md) | 未解密 VPN 的 Network 列表 | 4 | 本地三节点、Edge 组合筛选、同 IP 多设备与未绑定、多目标 UDP、五协议两种模式和 HTTP 回归 |
+| [usage-restart.md](./usage-restart.md) | Usage persistence | 2 | 双实例 VPN 与 HTTP 对账、重启恢复、性能模式落盘边界与清空 |
 | [super-performance-mode.md](./super-performance-mode.md) | Super Performance Mode | 4 | HTTP 内存记录与规则、VPN 多账号和设备用量、实时网速、清空与流式转发、Edge 亮暗主题和四维统计、本机负载对照 |
 
 ### CI/DevOps 测试
