@@ -117,6 +117,10 @@ the new App, which would make every new App enter helper mode, exit, and open an
    target retain the stricter PID-change requirement.
 6. If no target backend appears, Desktop reports a CLI restart failure. It must not start a
    managed core, stop an old CLI core, or select an adjacent port, even when the recorded port is free.
+   If the user explicitly clicks **Start Bifrost Service** from the blocking screen while the
+   recorded port is free and no live CLI runtime exists, Desktop clears the stale CLI handoff marker
+   and starts its managed core on that port. Explicit `bifrost stop` also clears a CLI-owned relaunch
+   marker so subsequently starting Desktop directly does not inherit a dead CLI handoff.
 7. A previous `Failed` progress for the same CLI handoff error makes the next attempt recheck with
    zero additional handoff wait. It still preserves CLI ownership; recovery requires the CLI service
    to become ready on the recorded port.
@@ -210,6 +214,10 @@ stateDiagram-v2
   data directory runtime marker, and fails instead of killing or shadowing an unrelated listener.
 - Desktop shutdown stops a live managed child or a verified `runtime_start_mode=desktop` backend,
   and preserves daemon/unknown/stale external runtimes.
+- `restart_desktop_after_update` classifies ownership consistently with shutdown: a managed child,
+  a verified `runtime_start_mode=desktop` backend reused without a child handle, or an idle Desktop
+  with no running backend writes a Desktop-owned relaunch marker (`old_core_pid: Some(...)`) rather
+  than fabricating a CLI-owned handoff.
 - The CLI-owned helper waits only for the old App process; it does not wait for the external core
   or its port to be released.
 - A prior matching CLI handoff `Failed` state, including one paired with a legacy marker lacking

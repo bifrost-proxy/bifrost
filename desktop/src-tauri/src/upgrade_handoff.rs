@@ -223,7 +223,7 @@ pub(super) fn resolve_external_cli_backend_handoff(
         return Ok(ExternalCliBackendHandoff::Reuse(marker.proxy_port));
     }
     Err(anyhow(format!(
-        "CLI-owned backend did not restart on port {} with target version {:?}; refusing to launch a desktop-managed core. Retry the CLI upgrade or restart the CLI service on its original port.",
+        "CLI-owned backend did not restart on port {} with target version {:?}; refusing to launch a desktop-managed core. Retry the CLI upgrade, restart the CLI service on its original port, or click Start Bifrost Service once the port is free to launch a desktop-managed core.",
         marker.proxy_port, marker.target_version
     )))
 }
@@ -232,6 +232,61 @@ pub(super) fn upgrade_relaunch_uses_external_cli_backend(
     marker: &DesktopUpgradeRelaunchMarker,
 ) -> bool {
     marker.old_core_pid.is_none()
+}
+
+pub(super) fn resolve_upgrade_relaunch_backend_pids(
+    data_dir: &Path,
+    proxy_port: u16,
+    managed_child_pid: Option<u32>,
+    identity: Option<&BackendSystemIdentity>,
+) -> (Option<u32>, Option<u32>) {
+    if let Some(child_pid) = managed_child_pid {
+        return (Some(child_pid), None);
+    }
+
+    let runtime = read_desktop_runtime_marker(data_dir);
+    if let Some(identity) = identity {
+        let owned_by_desktop = runtime.as_ref().is_some_and(|marker| {
+            marker.start_mode.as_deref() == Some("desktop")
+                && runtime_marker_matches_active_backend(marker, proxy_port, identity)
+        });
+        if owned_by_desktop {
+            return (Some(identity.pid), None);
+        }
+        return (None, Some(identity.pid));
+    }
+
+    if let Some(marker) = runtime.as_ref() {
+        if marker.start_mode.as_deref() != Some("desktop")
+            && marker.port == proxy_port
+            && process_is_running(marker.pid)
+        {
+            return (None, Some(marker.pid));
+        }
+    }
+
+    (Some(0), None)
+}
+
+pub(super) fn manual_start_can_clear_cli_handoff(
+    data_dir: &Path,
+    marker: &DesktopUpgradeRelaunchMarker,
+) -> bool {
+    if !upgrade_relaunch_uses_external_cli_backend(marker) {
+        return false;
+    }
+    if wait_for_external_cli_backend(data_dir, marker, Duration::ZERO) {
+        return false;
+    }
+    if !is_port_available(marker.proxy_port) {
+        return false;
+    }
+    let live_cli_runtime = read_desktop_runtime_marker(data_dir).is_some_and(|runtime| {
+        runtime.start_mode.as_deref() != Some("desktop")
+            && runtime.port == marker.proxy_port
+            && process_is_running(runtime.pid)
+    });
+    !live_cli_runtime
 }
 
 pub(super) fn write_upgrade_relaunch_marker(
@@ -813,7 +868,7 @@ pub(super) fn restart_desktop_after_update(app: AppHandle) -> Result<(), String>
         )
     })?;
 
-    let old_core_pid = state
+    let managed_child_pid = state
         .child
         .lock()
         .ok()
@@ -823,10 +878,16 @@ pub(super) fn restart_desktop_after_update(app: AppHandle) -> Result<(), String>
         .lock()
         .map(|guard| *guard)
         .unwrap_or(DEFAULT_BACKEND_PORT);
-    let observed_external_core_pid = old_core_pid
+    let observed_identity = managed_child_pid
         .is_none()
-        .then(|| probe_backend_identity(proxy_port).map(|identity| identity.pid))
+        .then(|| probe_backend_identity(proxy_port))
         .flatten();
+    let (old_core_pid, observed_external_core_pid) = resolve_upgrade_relaunch_backend_pids(
+        &state.data_dir,
+        proxy_port,
+        managed_child_pid,
+        observed_identity.as_ref(),
+    );
     let pending_install = read_pending_desktop_install(&state.data_dir).map_err(|error| {
         persist_desktop_upgrade_handoff_failure(
             &state.data_dir,

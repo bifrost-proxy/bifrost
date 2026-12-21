@@ -258,6 +258,47 @@ fn cleanup_tray_helper_after_cli_stop(bifrost_dir: &std::path::Path) {
     }
 }
 
+fn should_clear_cli_upgrade_handoff_on_stop(
+    system_proxy_mode: StopSystemProxyMode,
+    desktop_authorized: bool,
+) -> bool {
+    matches!(
+        system_proxy_mode,
+        StopSystemProxyMode::ForegroundCleanupBeforeStop
+    ) && !desktop_authorized
+}
+
+fn clear_cli_owned_upgrade_relaunch_marker(bifrost_dir: &std::path::Path) -> bool {
+    let marker_path = bifrost_dir.join("desktop-upgrade-relaunch.json");
+    let Ok(content) = std::fs::read_to_string(&marker_path) else {
+        return false;
+    };
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(&content) else {
+        return false;
+    };
+    let is_cli_owned = value
+        .get("old_core_pid")
+        .is_none_or(serde_json::Value::is_null);
+    if !is_cli_owned {
+        return false;
+    }
+    std::fs::remove_file(&marker_path).is_ok()
+}
+
+fn finish_cli_stop_cleanup(
+    bifrost_dir: &std::path::Path,
+    system_proxy_mode: StopSystemProxyMode,
+    pid: u32,
+) -> bifrost_core::Result<()> {
+    cleanup_tray_helper_after_cli_stop(bifrost_dir);
+    remove_pid(pid)?;
+    let desktop_authorized = std::env::var(DESKTOP_AUTHORIZED_STOP_ENV).as_deref() == Ok("1");
+    if should_clear_cli_upgrade_handoff_on_stop(system_proxy_mode, desktop_authorized) {
+        clear_cli_owned_upgrade_relaunch_marker(bifrost_dir);
+    }
+    Ok(())
+}
+
 pub(super) fn reject_live_desktop_owned_runtime() -> bifrost_core::Result<()> {
     let Some(runtime) = read_runtime_info() else {
         return Ok(());
@@ -407,8 +448,7 @@ fn stop_with_admission(
         if system_proxy_mode.should_cleanup_in_stop_process() {
             let _ = cleanup_proxy_state(&bifrost_dir);
         }
-        cleanup_tray_helper_after_cli_stop(&bifrost_dir);
-        remove_pid(pid)?;
+        finish_cli_stop_cleanup(&bifrost_dir, system_proxy_mode, pid)?;
         println!("Bifrost proxy is not running (stale PID file removed).");
         return Ok(());
     }
@@ -436,8 +476,7 @@ fn stop_with_admission(
         if send_stop_signal(pid, |pid| kill(Pid::from_raw(pid as i32), Signal::SIGTERM))?
             == StopSignalOutcome::AlreadyExited
         {
-            cleanup_tray_helper_after_cli_stop(&bifrost_dir);
-            remove_pid(pid)?;
+            finish_cli_stop_cleanup(&bifrost_dir, system_proxy_mode, pid)?;
             println!("Bifrost proxy stopped.");
             return Ok(());
         }
@@ -465,8 +504,7 @@ fn stop_with_admission(
             elapsed_ms += interval_ms;
 
             if !is_process_running(pid) {
-                cleanup_tray_helper_after_cli_stop(&bifrost_dir);
-                remove_pid(pid)?;
+                finish_cli_stop_cleanup(&bifrost_dir, system_proxy_mode, pid)?;
                 println!("Bifrost proxy stopped.");
                 return Ok(());
             }
@@ -478,8 +516,7 @@ fn stop_with_admission(
             }
         }
 
-        remove_pid(pid)?;
-        cleanup_tray_helper_after_cli_stop(&bifrost_dir);
+        finish_cli_stop_cleanup(&bifrost_dir, system_proxy_mode, pid)?;
         println!("Bifrost proxy stopped (forced).");
     }
 
@@ -500,16 +537,14 @@ fn stop_with_admission(
                 "Failed to open process (PID: {}). It may have already exited.",
                 pid
             );
-            cleanup_tray_helper_after_cli_stop(&bifrost_dir);
-            remove_pid(pid)?;
+            finish_cli_stop_cleanup(&bifrost_dir, system_proxy_mode, pid)?;
         } else {
             let terminated = unsafe { TerminateProcess(handle, 1) };
             if terminated != 0 {
                 unsafe {
                     WaitForSingleObject(handle, 5000);
                 }
-                cleanup_tray_helper_after_cli_stop(&bifrost_dir);
-                remove_pid(pid)?;
+                finish_cli_stop_cleanup(&bifrost_dir, system_proxy_mode, pid)?;
                 println!("Bifrost proxy stopped.");
             } else {
                 eprintln!("Failed to terminate process (PID: {}).", pid);
@@ -998,5 +1033,52 @@ mod tests {
             .unwrap()
             .is_none());
         assert!(recover_system_proxy_for_stop(temp.path()));
+    }
+
+    #[test]
+    fn explicit_cli_stop_clears_only_cli_owned_upgrade_relaunch_marker() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let marker_path = temp.path().join("desktop-upgrade-relaunch.json");
+
+        assert!(!clear_cli_owned_upgrade_relaunch_marker(temp.path()));
+
+        std::fs::write(&marker_path, "not-json").expect("write invalid json");
+        assert!(!clear_cli_owned_upgrade_relaunch_marker(temp.path()));
+        assert!(marker_path.exists());
+
+        std::fs::write(
+            &marker_path,
+            r#"{"schema_version":1,"old_core_pid":4321,"proxy_port":9900}"#,
+        )
+        .expect("write desktop-owned marker");
+        assert!(
+            !clear_cli_owned_upgrade_relaunch_marker(temp.path()),
+            "desktop-owned relaunch marker must be preserved"
+        );
+        assert!(marker_path.exists());
+
+        std::fs::write(
+            &marker_path,
+            r#"{"schema_version":1,"old_core_pid":null,"observed_external_core_pid":4321,"proxy_port":9900,"target_version":"0.0.208"}"#,
+        )
+        .expect("write cli-owned marker");
+        assert!(
+            clear_cli_owned_upgrade_relaunch_marker(temp.path()),
+            "explicit CLI stop must clear an orphaned CLI-owned relaunch marker"
+        );
+        assert!(!marker_path.exists());
+
+        assert!(should_clear_cli_upgrade_handoff_on_stop(
+            StopSystemProxyMode::ForegroundCleanupBeforeStop,
+            false,
+        ));
+        assert!(!should_clear_cli_upgrade_handoff_on_stop(
+            StopSystemProxyMode::ForegroundCleanupBeforeStop,
+            true,
+        ));
+        assert!(!should_clear_cli_upgrade_handoff_on_stop(
+            StopSystemProxyMode::PreserveForRestart,
+            false,
+        ));
     }
 }
