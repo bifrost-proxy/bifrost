@@ -8,6 +8,14 @@ Open Settings → Policies in WebUI or use the CLI. Both use the admin API at `/
 
 Open **Settings → Proxy → Protocol listeners** to see the main proxy port and live status, transport, port and bind address for HTTPS, TUIC, Hysteria 2, WireGuard, Trojan and Shadowsocks. The view refreshes every 15 seconds. Inactive entries omit default ports. Failed reads show **Unknown**. A bound socket does not guarantee public connectivity.
 
+Select **Run check** on a listening Hysteria 2 or TUIC row. Refresh only reads listener status. A client on the server checks loopback reachability, QUIC/TLS, authentication, TCP echo and UDP echo. Each step shows its own result. A passing step includes the local elapsed time. Steps without evidence stay **Unknown**. Other devices and internet access require separate verification.
+
+Before startup, set `BIFROST_HYSTERIA2_PROBE_USER` to a dedicated enabled test account ID and `BIFROST_TUIC_PROBE_USER` to a dedicated TUIC test account's lowercase UUID. Configure either independently. Keep passwords out of these fields. Without a matching account, the check stops after the handshake. Listeners bound only to a non-loopback interface cannot run this local check.
+
+Single-password Hysteria 2 startup accounts have no ID. For a full check, create a dedicated test account in Policies or use a named account from `BIFROST_HYSTERIA2_USERS`. The admin endpoint `POST /_bifrost/api/config/vpn/quic/diagnose` only accepts `{"protocol":"hysteria2"}` or `{"protocol":"tuic"}`. Browser requests require a same-origin CSRF token. Refresh the list if the listener changes. Keep credentials and destinations out of the request.
+
+Checks respect account permissions and count toward account usage. TCP and UDP use temporary loopback echo ports. A denial, address rewrite or upstream proxy blocks that echo. The check never switches exits. Only one check per listener may run at a time, with at least five seconds between starts. A timeout only means that a reply did not arrive within the deadline.
+
 Use **QR & files** on an existing row to export the same credentials again after a reload or restart. Startup accounts remain read-only. Named TUIC, Hysteria 2, Trojan and multi-user Shadowsocks startup accounts with available credentials require a published `auto` binding for their protocol and account ID to authorize rule downloads. Create a separate device account for anonymous listeners, startup WireGuard peers without client credentials or single-user Shadowsocks.
 
 Open **Settings → Policies → Accounts** on the loopback admin page. Use an SSH local forward to administer a remote instance. Choose **New account**, name the device, then select a protocol and server exit. **Policy rules** follows published routes. A fixed node or **Server direct** changes the exit only for traffic that enters the tunnel.

@@ -1,4 +1,5 @@
 //! The listener owner serializes rebinds with config writes. Never expose credentials.
+pub mod health;
 pub(crate) mod quic;
 use crate::{
     handlers::{error_response, json_response, method_not_allowed, BoxBody},
@@ -9,37 +10,7 @@ use http_body_util::{BodyExt, Limited};
 use hyper::{body::Incoming, Method, Request, Response, StatusCode};
 use tokio::sync::{mpsc, oneshot};
 
-use std::{collections::BTreeMap, net::SocketAddr};
-
-/// Only sockets owned by running tasks. Staged port changes are not visible.
-#[derive(Default)]
-pub struct Listeners(parking_lot::RwLock<BTreeMap<&'static str, SocketAddr>>);
-
-#[must_use]
-pub struct Listening<'a>(&'a Listeners, &'static str, SocketAddr);
-
-impl Listeners {
-    pub fn register(&self, protocol: &'static str, addr: SocketAddr) -> Listening<'_> {
-        self.0.write().insert(protocol, addr);
-        Listening(self, protocol, addr)
-    }
-
-    pub(crate) fn snapshot(&self) -> serde_json::Value {
-        serde_json::Value::Array(self.0.read().iter().map(|(protocol,addr)| {
-            serde_json::json!({"protocol":protocol,"address":addr.ip(),"port":addr.port()})
-        }).collect())
-    }
-}
-
-impl Drop for Listening<'_> {
-    fn drop(&mut self) {
-        let Self(listeners, protocol, addr) = self;
-        let mut sockets = listeners.0.write();
-        if sockets.get(protocol) == Some(addr) {
-            sockets.remove(protocol);
-        }
-    }
-}
+pub use health::{Listeners, Listening};
 
 pub struct Control {
     pub mode: ListenerMode,

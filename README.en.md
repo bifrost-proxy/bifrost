@@ -93,6 +93,7 @@ See [`design/asr-daily-agent-pipeline.md`](design/asr-daily-agent-pipeline.md) f
 
 - High-performance proxy core based on Tokio and Hyper.
 - Multi-protocol support: HTTP/1.1, HTTP/2, HTTP/3, HTTPS, SOCKS5, Shadowsocks (TCP/UDP), Trojan (TCP/UDP), [Hysteria 2, TUIC v5 and WireGuard listeners](docs-en/rules/proxy-setup.md) (TCP/UDP), WebSocket, SSE, and gRPC.
+- Hysteria 2 can serve an optional [static HTTP/3 page](docs-en/rules/proxy-setup.md#hy2-http3) on its UDP port. [Protocol listeners](docs-en/rules/policy-center.md) can check the local handshake, authentication and TCP/UDP replies for Hysteria 2 and TUIC on demand.
 - [Routing and recovery](docs-en/rules/routing.md) supports offline restarts with cached sets, exit continuity on reload and WebSocket routing.
 - TLS interception with CA generation, dynamic certificates, rule-level intercept or passthrough, and explicit unsafe upstream certificate allowance per rule.
 - Rules engine for routing, request/response rewriting, injection, delay, throttling, mock responses, and scripts.

@@ -31,6 +31,24 @@ bifrost start --https 9443 --vpn-bind 127.0.0.1
 - 首次生成的 `vpn/credentials.json` 仅供服务器管理员读取。HTTPS 使用已有代理账号，未配置时使用 `vpn` 和 `https_password`。Shadowsocks 默认使用多用户 `2022-blake3-aes-256-gcm`。`ss_password` 是启动账号的组合密钥（服务器身份密钥和用户密钥用冒号连接）。旧的单口令不能直接用于此模式。升级前请先备份凭据，仅将 `ss_password` 换成两个独立的 32 字节随机密钥的标准 Base64 编码，用冒号连接，并更新 Shadowsocks 客户端。Trojan、Hysteria 2 与 TUIC 分别使用 `trojan_password`、`hysteria2_password` 与 `tuic_users`。WireGuard 单设备示例使用 `client_private_key` 和 `wireguard_public_key`，地址 `10.31.0.2/32`。为每台设备单独保管凭据，切勿传输整份文件或服务端私钥。显式设置的协议凭据优先。不要同时设置托管端口对应的 `BIFROST_*_LISTEN`。
 - 不带上述启动参数时，仍按下面的环境变量模式工作。保存端口本身不会在普通启动时开放端口。
 
+<a id="hy2-http3"></a>
+
+### 可选的 Hysteria 2 静态页面
+
+默认关闭。启用 Hysteria 2 后，可以在启动前设置一份公开的 UTF-8 HTML（非空，最多 64 KiB）。修改或取消该变量后重启服务。页面只适合公开文字和内联样式，请勿放入凭据。
+
+```bash
+export BIFROST_HYSTERIA2_WEB_HTML='<!doctype html><meta charset="utf-8"><title>Welcome</title><p>Welcome</p>'
+```
+
+服务端在现有 UDP 端口用 HTTP/3 响应 `GET` 和 `HEAD`。网址须使用监听器证书上的名称和实际端口，路径限 `/` 和 `/index.html`。查询参数、其他域名、Cookie、认证头和管理路径都得不到页面。服务不读取磁盘目录，也不向上游转发请求。浏览连接不能再转为隧道。代理仍需在新连接首个请求中完成原有认证。
+
+客户端需要信任该监听器的 CA 并校验证书名称。普通浏览器通常需要 HTTPS DNS 记录或已有 HTTPS 服务发出的 `Alt-Svc` 来发现 h3。此选项只使用 UDP，不会增开 TCP 站点。若已配置本机示例（名称为 `127.0.0.1`，端口为 `8445`），可用支持 HTTP/3 的 curl 和核对过的公开 CA 验证。
+
+```bash
+curl --http3-only --cacert hysteria2/ca.crt https://127.0.0.1:8445/
+```
+
 ### Hysteria 2 与 TUIC 传输参数
 
 两个入口在 `config.toml` 中独立配置。缺省字段采用默认值。手动编辑文件后重启生效，仅保存配置不会打开监听端口。

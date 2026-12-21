@@ -12,6 +12,7 @@ import {
 } from "antd";
 import { useI18n } from "../../../i18n";
 import { loadListeners, protocols, transport } from "../../../api/listeners";
+import QuicDiagnostics from "./QuicDiagnostics";
 
 export default function ProtocolListeners({ mainPort }: { mainPort?: number }) {
   const { locale } = useI18n();
@@ -112,7 +113,7 @@ export default function ProtocolListeners({ mainPort }: { mainPort?: number }) {
           pagination={false}
           dataSource={rows}
           rowKey="protocol"
-          scroll={{ x: 620 }}
+          scroll={{ x: 740 }}
           loading={!sockets && !failed}
           columns={[
             {
@@ -158,6 +159,25 @@ export default function ProtocolListeners({ mainPort }: { mainPort?: number }) {
                   <Typography.Text style={{ overflowWrap: "anywhere" }}>
                     {r.socket.address}
                   </Typography.Text>
+                ) : (
+                  "—"
+                ),
+            },
+            {
+              title: l("Diagnostics", "诊断"),
+              width: 132,
+              render: (_, { socket }) =>
+                socket &&
+                (socket.protocol === "tuic" ||
+                  socket.protocol === "hysteria2") ? (
+                  <QuicDiagnostics
+                    key={JSON.stringify([
+                      socket.protocol,
+                      socket.address,
+                      socket.port,
+                    ])}
+                    socket={socket}
+                  />
                 ) : (
                   "—"
                 ),

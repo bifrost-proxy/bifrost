@@ -8,6 +8,8 @@ use tokio::{
 };
 use uuid::Uuid;
 
+mod health;
+
 const ID: &str = "0fd10db7-a125-4dff-94db-0a08ad2804ea";
 const PASSWORD: &str = "local-test-only";
 
