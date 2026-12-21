@@ -1099,6 +1099,38 @@ fn generate_paths() -> serde_json::Value {
                 }
             }
         },
+        "/api/config/vpn/quic/diagnose": {
+            "post": {
+                "tags": ["Config"],
+                "operationId": "diagnoseQuicListener",
+                "summary": "Check one active Hysteria 2 or TUIC listener on loopback",
+                "description": "Runs once with the server's configured identity and local echo sockets. No external reachability is inferred. Browser requests require the usual CSRF token.",
+                "requestBody": {
+                    "required": true,
+                    "content": {"application/json": {"schema": {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "required": ["protocol"],
+                        "properties": {"protocol": {"type": "string", "enum": ["hysteria2", "tuic"]}}
+                    }}}
+                },
+                "responses": {
+                    "200": {
+                        "description": "Live socket and local client, QUIC/TLS, authentication, TCP and UDP observations. Each layer is passed, failed, timeout or unknown.",
+                        "content": {"application/json": {"example": {
+                            "protocol": "tuic", "address": "127.0.0.1", "port": 8446,
+                            "scope": "loopback", "listening": true,
+                            "layers": crate::vpn::health::Report::default()
+                        }}}
+                    },
+                    "400": {"description": "Invalid protocol, extra input or unreadable body"},
+                    "403": {"description": "Browser write guard rejected the request"},
+                    "409": {"description": "Listener inactive, changed or unavailable"},
+                    "429": {"description": "Check in progress or started within five seconds"},
+                    "504": {"description": "Check exceeded the overall deadline"}
+                }
+            }
+        },
         "/api/config/connections": {
             "get": {
                 "tags": ["Config"],
@@ -1668,6 +1700,24 @@ mod tests {
         spec.components["schemas"]
             .get(name)
             .unwrap_or_else(|| panic!("missing schema {name}"))
+    }
+
+    #[test]
+    fn quic_diagnostics_documents_only_the_protocol_and_local_evidence() {
+        let paths = generate_paths();
+        let post = &paths["/api/config/vpn/quic/diagnose"]["post"];
+        let input = &post["requestBody"]["content"]["application/json"]["schema"];
+        assert_eq!(input["additionalProperties"], false);
+        assert_eq!(input["properties"].as_object().unwrap().len(), 1);
+        assert_eq!(
+            input["properties"]["protocol"]["enum"],
+            serde_json::json!(["hysteria2", "tuic"])
+        );
+        let report = &post["responses"]["200"]["content"]["application/json"]["example"];
+        assert_eq!(report["scope"], "loopback");
+        for step in ["client", "quic_tls", "auth", "tcp", "udp"] {
+            assert_eq!(report["layers"][step]["status"], "unknown");
+        }
     }
 
     #[test]

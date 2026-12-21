@@ -264,6 +264,9 @@ FIXTURE_ONLY_RULES=(
     "udp_tunnels/benchmark.txt" # tests/benchmark_vpn_inspection.py
     # The official Hysteria client needs private loopback endpoints and live ports.
     "udp_tunnels/hysteria_status.txt"
+    # These drivers own the probe sockets, client processes and trap port.
+    "udp_tunnels/quic_diagnostics_denied.txt" # tests/test_quic_web_health.py
+    "udp_tunnels/quic_recovery.txt" # tests/test_quic_recovery.py
     "values/status_code_value.txt"
     "websocket/decode_utf8_searchable.txt"
     "websocket/header_rules.txt"

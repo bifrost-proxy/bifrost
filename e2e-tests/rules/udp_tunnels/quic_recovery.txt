@@ -1,0 +1,2 @@
+# Both origins listen locally. An unavailable selection must reach neither.
+127.0.0.1:TRAP_PORT select://missing

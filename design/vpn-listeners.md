@@ -14,6 +14,33 @@ Each Hysteria 2 or TUIC listener takes its own snapshot from `[vpn.quic.hysteria
 
 `GET /_bifrost/api/config/vpn/quic` returns both snapshots without credentials. A PUT checks the client's previous snapshot for the selected protocol, validates a partial update and checks the stored pair again under the configuration write lock. A stale write fails with 409. The file is saved before publication. Rebinding ports changes only ports so that an intervening tuning update survives. Run the [live configuration test](../e2e-tests/tests/test_quic_tuning.py) with the client and candidate paths below.
 
+## Optional HTTP/3 resource and QUIC diagnostics
+
+The Hysteria listener reuses its existing Quinn endpoint, certificate rotation and h3 parser. The first request fixes the connection mode. Only a successful Hysteria POST with one valid credential receives 233 and can enter the existing account and relay path. An optional `BIFROST_HYSTERIA2_WEB_HTML` snapshot enables a read-only response for the exact listener authority. The request gate discards credentials, cookies, query strings and private routes. The responder sees only immutable bytes and a HEAD flag or a miss. The visitor loop never creates a session, processes datagrams or attempts authentication again. Without the snapshot the original rejection path remains in effect.
+
+The document is bounded at 64 KiB. At most 16 visitors per listener may keep browsing after the first response. The permit is acquired without waiting and never applies to an authenticated tunnel. Each connection admits at most 32 requests including the first, with a 16 KiB field limit, ten seconds for the first request or an idle accept, and a 30-second budget for subsequent requests. Responses disable caching and scripts. HEAD omits the optional length because some clients compare it to the absent body and close unrelated streams. Browser discovery and trust requirements are in the [setup guide](../docs-en/rules/proxy-setup.md#hy2-http3).
+
+The existing admin endpoint for live sockets stays passive. Only an explicit `POST /_bifrost/api/config/vpn/quic/diagnose` starts a check. The body is a single protocol field such as `{"protocol":"tuic"}`. The router applies its normal admin and browser write guards. Refuse queries, extra fields, bodies over 256 bytes and reads over two seconds. A live registration holds one permit per protocol and a five-second cooldown. A concurrent request returns 429. A missing or replaced registration returns 409 even if the port was reused. The request owns the check and the temporary sockets. A ten-second total deadline surrounds the individual two-second steps.
+
+| Evidence | Source |
+|---|---|
+| Listening | A live listener task owns this registration. |
+| Local client | A fresh loopback client received QUIC handshake data. A non-loopback-only bind produces no claim. |
+| QUIC / TLS | The handshake completed using the listener CA, configured name, TLS 1.3 and h3 ALPN. |
+| Authentication | The selected enabled test account reached the ordinary authenticated session on the same local socket. Hysteria also requires 233. TUIC has no separate success frame. |
+| TCP | A unique payload made a round trip through a new tunnel stream. Hysteria waits for a successful TCPResponse before sending it. |
+| UDP | A separate datagram round trip matched association, address and payload. |
+
+`BIFROST_HYSTERIA2_PROBE_USER` and `BIFROST_TUIC_PROBE_USER` select existing accounts by ID. The check never guesses a user. Account rules and revocation remain active. The test session limits the resolver to its two temporary loopback destinations and rejects rewrites and upstream proxies. It skips application sniffing. There is no user-supplied destination, logging of secrets, background polling or route change. Unobserved steps stay unknown. Timings cover local operations only. Public reachability, device paths, wireless handoff and sleep require independent evidence.
+
+Use [the real client cases](../human_tests/quic-health.md) for validation. The [recovery fixture](../e2e-tests/tests/test_quic_recovery.py) keeps the original clients alive across a one-second interruption, a translated source-port change, 92 seconds of UDP idle and a listener restart. It checks an unavailable exit, an unacknowledged application write and dropped datagrams. Each new attempt uses fresh payloads.
+
+### Verification and maintenance
+
+1. Review authority matching, authentication, rule selection, concurrency and the failure paths. Fix any divergence and rerun `cargo test -p bifrost-proxy udp_tunnel_tests`, `cargo test -p bifrost-admin quic` and `python3 e2e-tests/tests/test_hysteria_status.py`.
+2. Recheck the final diff for rebind and cancellation races, stale UI results, client interoperability and changes to defaults. Rerun `BIFROST_QUIC_UI=1 python3 e2e-tests/tests/test_quic_web_health.py` and `python3 e2e-tests/tests/test_quic_recovery.py` after corrections. Validate with `rust-project-validate` and the unfiltered `make coverage-changed` gate.
+3. Keep the admin OpenAPI operation, both READMEs, both languages of the setup and policy guides, and the manual cases in sync with the server. The independent HTTP/3 client uses aioquic. Client and Chromium requirements are listed in the [E2E guide](../e2e-tests/readme.md).
+
 ## Request path
 
 1. Each transport authenticates and unwraps the client's TCP stream or UDP association. Device policy remains attached to the rules resolver. Account decisions constrain the route and denial wins. An explicit device exit replaces a failed selection from an unused rule. Missing required subscription data still blocks the request. Responses and request-phase filters use the same resolver.

@@ -165,7 +165,7 @@ impl Reassembly {
     }
 }
 
-fn encode_addr(hy: bool, addr: &Address) -> Vec<u8> {
+pub(super) fn encode_addr(hy: bool, addr: &Address) -> Vec<u8> {
     let mut v = Vec::new();
     if hy {
         let text = addr.to_string();

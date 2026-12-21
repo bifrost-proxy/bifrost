@@ -191,6 +191,18 @@ pnpm --dir ../web exec playwright test tests/ui/admin-rules-values.spec.ts \
 
 要验证策略中心签发的设备账号，设置 `SING_BOX_BIN` 为本地 sing-box 可执行文件，运行 `python3 e2e-tests/tests/test_policy_devices.py` 和 `BIFROST_TEST_SUPER_PERFORMANCE=1 python3 e2e-tests/tests/test_policy_devices.py`。两次均使用回环 SOCKS 入口，逐一核对 TUIC、Hysteria 2、WireGuard、Trojan 和 Shadowsocks 的账号与设备用量、TCP/UDP 转发和撤销。
 
+## Hysteria 2 页面、QUIC 诊断与恢复
+
+使用 Python 3、aioquic 和 h2。将 `BIFROST_BIN`、`HYSTERIA_BIN`、`TUIC_BIN` 分别设为候选程序、官方 Hysteria 2 和 TUIC v5 参考客户端的绝对路径。没有 `TUIC_BIN` 时可使用 `SING_BOX_BIN`。所有目标都由回环夹具创建，客户端校验各自的测试 CA。
+
+```bash
+python3 e2e-tests/tests/test_quic_web_health.py
+python3 e2e-tests/tests/test_quic_recovery.py
+python3 e2e-tests/tests/test_hysteria_status.py
+```
+
+如需验证界面，请预先打包并嵌入 WebUI，准备好 Playwright Chromium，运行第一条命令时设置 `BIFROST_QUIC_UI=1`。`PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH` 可指定浏览器，`BIFROST_QUIC_SHOTS` 可指定截图目录。恢复测试默认等待 92 秒越过 UDP 空闲期限，`--idle 2` 仅供快速调试。详见[真实场景](../human_tests/quic-health.md)。
+
 ## Admin API 测试
 
 Admin API 测试脚本位于 `tests/` 目录，用于测试 Bifrost 的管理 API 接口。

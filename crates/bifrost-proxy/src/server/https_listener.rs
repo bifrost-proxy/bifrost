@@ -190,6 +190,8 @@ struct QuicListener {
     endpoint: quinn::Endpoint,
     config: quinn::ServerConfig,
     auth: quic::Auth,
+    site: Option<Arc<quic::Site>>,
+    probe_user: Option<String>,
     identity: Arc<Identity>,
 }
 impl QuicListener {
@@ -211,6 +213,8 @@ impl QuicListener {
             endpoint,
             config: cfg,
             auth,
+            site: None,
+            probe_user: None,
         })
     }
     async fn serve(self, routes: Routes) -> Result<()> {
@@ -230,8 +234,24 @@ impl QuicListener {
             },
             users,
         );
+        let addr = self.endpoint.local_addr()?;
+        let protocol = self.auth.protocol();
+        let probe = Arc::new(quic::Loopback::new(
+            protocol,
+            addr,
+            self.identity.name.clone(),
+            self.identity.ca.certificate_der()?,
+            self.probe_user,
+            routes.policies.clone(),
+        ));
+        let inspector = routes.inspection.clone();
+        let _live = inspector.as_ref().map(|i| {
+            i.state
+                .vpn_listeners
+                .register_with_probe(protocol, addr, Some(probe.clone()))
+        });
         tokio::select! {
-            result=quic::serve(self.endpoint,self.auth,routes,self.config)=>Ok(result?),
+            result=quic::serve(self.endpoint,self.auth,routes,self.config,self.site,probe)=>Ok(result?),
             _=self.identity.renew()=>unreachable!(),
         }
     }
@@ -346,12 +366,22 @@ impl ExtraListeners {
                     "Set only one of BIFROST_HYSTERIA2_PASSWORD and BIFROST_HYSTERIA2_USERS".into(),
                 ));
             }
-            listeners.quic.push(QuicListener::bind(
-                dir,
-                addr,
-                name,
-                quic::Auth::Hysteria(accounts),
-            )?);
+            let mut listener = QuicListener::bind(dir, addr, name, quic::Auth::Hysteria(accounts))?;
+            if let Some(html) = read("BIFROST_HYSTERIA2_WEB_HTML") {
+                listener.site = Some(Arc::new(
+                    quic::Site::new(
+                        &listener.identity.name,
+                        listener.endpoint.local_addr()?.port(),
+                        html,
+                    )
+                    .map_err(|_| {
+                        BifrostError::Config(
+                            "BIFROST_HYSTERIA2_WEB_HTML must be nonempty and at most 64 KiB".into(),
+                        )
+                    })?,
+                ));
+            }
+            listeners.quic.push(listener);
         }
         if let Some(addr) = address("BIFROST_TUIC_LISTEN")? {
             let name = required("BIFROST_TUIC_NAME")?;
@@ -363,6 +393,11 @@ impl ExtraListeners {
             listeners
                 .quic
                 .push(QuicListener::bind(dir, addr, name, auth)?);
+        }
+        for q in &mut listeners.quic {
+            let protocol = q.auth.protocol().to_ascii_uppercase();
+            q.probe_user =
+                read(&format!("BIFROST_{protocol}_PROBE_USER")).filter(|id| !id.trim().is_empty());
         }
         if let Some(addr) = address("BIFROST_WIREGUARD_LISTEN")? {
             listeners.wireguard=Some(wireguard::Listener::bind(addr,&read).await.map_err(|e|{
@@ -455,7 +490,6 @@ impl ExtraListeners {
             policies: policies.clone(),
         };
         for q in self.quic {
-            register(q.auth.protocol(), q.endpoint.local_addr()?);
             let context = routes(q.endpoint.local_addr()?.port());
             tasks.push(q.serve(context).boxed());
         }

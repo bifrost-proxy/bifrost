@@ -31,6 +31,24 @@ bifrost start --https 9443 --vpn-bind 127.0.0.1
 - Keep `vpn/credentials.json` private. The HTTPS proxy uses existing proxy accounts, or user `vpn` with `https_password` when none are configured. Shadowsocks uses multi-user `2022-blake3-aes-256-gcm`. The bootstrap `ss_password` contains the server identity key and the user key separated by a colon. Before starting this mode with a previous single-password file, back it up, replace only `ss_password` with two independent standard Base64-encoded 32-byte random keys separated by a colon, and update Shadowsocks clients. Use `trojan_password`, `hysteria2_password` and `tuic_users` for the other encrypted proxies. The first WireGuard peer uses `client_private_key`, `wireguard_public_key` and address `10.31.0.2/32`. Only provision the credentials needed by the device. Never share the file or the server's private key. Explicit credentials take precedence. Remove conflicting `BIFROST_*_LISTEN` settings for managed protocols.
 - A plain start still uses the environment-driven configuration below. Saving ports alone does not enable a listener.
 
+<a id="hy2-http3"></a>
+
+### Optional Hysteria 2 static page
+
+The page is off by default. For an enabled Hysteria 2 listener, set one public UTF-8 HTML document before startup. It must contain non-whitespace text and fit in 64 KiB. Restart after changing or unsetting the variable. Keep secrets out of this page. Inline styles are supported.
+
+```bash
+export BIFROST_HYSTERIA2_WEB_HTML='<!doctype html><meta charset="utf-8"><title>Welcome</title><p>Welcome</p>'
+```
+
+The existing UDP socket serves HTTP/3 `GET` and `HEAD` for `/` and `/index.html` on the listener's certificate name and actual port. Other hosts, query strings, cookies, authentication headers and admin paths cannot retrieve the page. The service reads no directories and forwards no requests. A browsing connection stays in HTTP/3 mode. A tunnel still requires the original authentication on the first request of a fresh connection.
+
+The client must trust the listener CA and verify the certificate name. Browsers typically discover h3 via a DNS HTTPS record or an `Alt-Svc` response from an existing HTTPS service. This option only uses UDP and opens no TCP site. For a local listener named `127.0.0.1` on port `8445`, use an HTTP/3 build of curl with a verified public CA file to check the result.
+
+```bash
+curl --http3-only --cacert hysteria2/ca.crt https://127.0.0.1:8445/
+```
+
 ### Hysteria 2 and TUIC transport settings
 
 Each listener has its own table in `config.toml`. Omitted fields inherit the defaults. Editing the file takes effect on restart. Saving settings alone does not enable a listener.

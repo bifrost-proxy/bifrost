@@ -216,6 +216,7 @@ pub async fn handle_config(
             }
             json_response(&state.vpn_listeners.snapshot())
         }
+        "/api/config/vpn/quic/diagnose" => crate::vpn::health::handle(req, state).await,
         "/api/config/vpn/quic" | "/api/config/vpn/quic/" => {
             crate::vpn::quic::handle(req, state).await
         }
@@ -2637,6 +2638,15 @@ mod coverage_boost_v2 {
             manager.config().await.traffic.process_attribution,
             bifrost_storage::ProcessAttribution::PolicyOnly
         );
+    }
+
+    #[tokio::test]
+    async fn quic_diagnostics_http_contract() {
+        let harness = TestAdminState::builder().build();
+        let (base, _handle) = spawn_config_api_server(harness.state().clone()).await;
+        let url = format!("{base}/api/config/vpn/quic");
+        let client = ureq::AgentBuilder::new().build();
+        crate::vpn::health::tests::check_api(&url, &client, harness.state());
     }
 
     #[tokio::test]

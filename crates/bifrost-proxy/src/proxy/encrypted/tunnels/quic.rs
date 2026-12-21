@@ -1,5 +1,9 @@
 //! Hysteria 2 HTTP/3 authentication and TUIC v5 TLS-exporter authentication.
 mod congestion;
+mod probe;
+pub(crate) use probe::Loopback;
+mod web;
+pub(crate) use web::Site;
 
 use super::{
     invalid,
@@ -45,11 +49,16 @@ type Http3 = h3::server::Connection<h3_quinn::Connection, bytes::Bytes>;
 fn denied() -> io::Error {
     io::ErrorKind::PermissionDenied.into()
 }
-async fn hysteria(c: &Connection, accounts: &[(String, String)]) -> io::Result<(String, Http3)> {
+async fn hysteria(
+    c: &Connection,
+    accounts: &[bifrost_admin::policy::devices::Account],
+    site: Option<&Site>,
+) -> io::Result<(Option<String>, Http3)> {
     let mut http: Http3 = h3::server::builder()
         // DATAGRAM frames belong to Hysteria itself. Advertising HTTP/3
         // datagrams makes some clients start a competing reader.
         .enable_datagram(false)
+        .send_grease(site.is_none())
         .max_field_section_size(16384)
         .build(h3_quinn::Connection::new(c.clone()))
         .await
@@ -60,33 +69,34 @@ async fn hysteria(c: &Connection, accounts: &[(String, String)]) -> io::Result<(
         .map_err(io::Error::other)?
         .ok_or_else(denied)?;
     let (req, mut stream) = request.resolve_request().await.map_err(io::Error::other)?;
-    let secret = req
-        .headers()
-        .get("hysteria-auth")
-        .map(|x| x.as_bytes())
-        .unwrap_or_default();
-    let user = accounts
-        .iter()
-        .find(|(_, p)| bool::from(p.as_bytes().ct_eq(secret)));
-    let ok = req.method() == hyper::Method::POST
+    // Only the first request can enter relay mode. No public request handler
+    // receives credentials, creates a Session, or reads QUIC datagrams.
+    if req.method() == hyper::Method::POST
         && req.uri().path() == "/auth"
         && req.uri().host() == Some("hysteria")
-        && user.is_some();
-    let mut builder = hyper::Response::builder().status(if ok { 233 } else { 404 });
-    if ok {
-        builder = builder
-            .header("hysteria-udp", "true")
-            .header("hysteria-cc-rx", "auto");
+    {
+        let mut values = req.headers().get_all("hysteria-auth").iter();
+        if let (Some(secret), None) = (values.next(), values.next()) {
+            if let Some(account) = accounts.iter().find(|a| {
+                !a.secret.is_empty() && bool::from(a.secret.as_bytes().ct_eq(secret.as_bytes()))
+            }) {
+                let response = hyper::Response::builder()
+                    .status(233)
+                    .header("hysteria-udp", "true")
+                    .header("hysteria-cc-rx", "auto")
+                    .body(())
+                    .map_err(io::Error::other)?;
+                stream
+                    .send_response(response)
+                    .await
+                    .map_err(io::Error::other)?;
+                stream.finish().await.map_err(io::Error::other)?;
+                return Ok((Some(account.id.clone()), http));
+            }
+        }
     }
-    stream
-        .send_response(builder.body(()).map_err(io::Error::other)?)
-        .await
-        .map_err(io::Error::other)?;
-    stream.finish().await.map_err(io::Error::other)?;
-    if !ok {
-        return Err(denied());
-    }
-    Ok((user.ok_or_else(denied)?.0.clone(), http))
+    web::respond(web::select(site, req), stream).await?;
+    Ok((None, http))
 }
 
 async fn tuic(c: &Connection, users: &HashMap<Uuid, String>) -> io::Result<String> {
@@ -145,6 +155,8 @@ pub(crate) async fn serve(
     auth: Auth,
     routes: Routes,
     config: quinn::ServerConfig,
+    site: Option<Arc<Site>>,
+    probe: Arc<Loopback>,
 ) -> io::Result<()> {
     let manager = routes
         .inspection
@@ -184,25 +196,33 @@ pub(crate) async fn serve(
                 }
                 let config = server_config.clone();
                 let accounts = auth.clone();
+                let site = site.clone();
+                let probe = probe.clone();
                 let routes = routes.clone();
                 sessions.spawn(async move {
                     let c = timeout(HANDSHAKE, incoming.accept_with(config)?).await??;
-                    session(c, &accounts, routes).await
+                    session(c, &accounts, routes, site.as_deref(), &probe).await
                 });
             }
         }
     }
 }
-async fn session(c: Connection, auth: &Auth, routes: Routes) -> io::Result<()> {
+async fn session(
+    c: Connection,
+    auth: &Auth,
+    routes: Routes,
+    site: Option<&Site>,
+    probe: &Loopback,
+) -> io::Result<()> {
     // Dropping the HTTP/3 connection also closes its underlying QUIC connection.
     let accounts = routes.policies.devices.accounts(auth.protocol());
     let (user, _http) = match auth {
         Auth::Hysteria(_) => {
-            let users = &accounts
-                .iter()
-                .map(|a| (a.id.clone(), a.secret.clone()))
-                .collect::<Vec<_>>();
-            let (user, http) = timeout(HANDSHAKE, hysteria(&c, users)).await??;
+            let (user, http) = timeout(HANDSHAKE, hysteria(&c, &accounts, site)).await??;
+            let Some(user) = user else {
+                drop(accounts);
+                return web::serve(site.ok_or_else(denied)?, http).await;
+            };
             (user, Some(http))
         }
         Auth::Tuic(_) => {
@@ -213,7 +233,7 @@ async fn session(c: Connection, auth: &Auth, routes: Routes) -> io::Result<()> {
             (timeout(HANDSHAKE, tuic(&c, &users)).await??, None)
         }
     };
-    let ctx = routes.session(auth.protocol(), &user, c.remote_address());
+    let mut ctx = routes.session(auth.protocol(), &user, c.remote_address());
     tracing::debug!(protocol = ctx.protocol, "QUIC client authenticated");
     let hy = matches!(auth, Auth::Hysteria(_));
     let account = accounts
@@ -225,6 +245,7 @@ async fn session(c: Connection, auth: &Auth, routes: Routes) -> io::Result<()> {
             bifrost_admin::policy::TuicRuleFeed::for_protocol(routes.policies, "wireguard", &user);
         return super::super::device::run(&account, serve_rules(c, feed)).await;
     }
+    probe.authenticated(&user, &mut ctx);
     let meter = account.connect(c.remote_address());
     let mut tick = tokio::time::interval(std::time::Duration::from_secs(1));
     let mut prev = (0, 0);

@@ -1,0 +1,2 @@
+# Deny the fixture's loopback echo endpoints via an unavailable selection.
+127.0.0.1 select://missing
