@@ -201,10 +201,8 @@ fn finish_compensating_disable(
             if error.is_incomplete_system_proxy_restore()
                 && matches!(read_ownership(), Ok(None)) =>
         {
-            tracing::warn!(
-                error = %error,
-                "Compensating system proxy disable retired ownership with incomplete dormant endpoint restoration"
-            );
+            let message = "Compensating system proxy disable retired ownership with incomplete dormant endpoint restoration";
+            tracing::warn!(%error, "{message}");
             Ok(())
         }
         Err(error) => Err(error.to_string()),

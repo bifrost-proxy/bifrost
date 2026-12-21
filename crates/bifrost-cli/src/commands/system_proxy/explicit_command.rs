@@ -322,10 +322,9 @@ pub(super) fn direct_disable(
         }
         if let Some(warning) = incomplete_restore_warning {
             eprintln!("Warning: {warning}");
-            tracing::warn!(
-                error = %warning,
-                "managed system proxy disabled with incomplete dormant endpoint restoration"
-            );
+            let message =
+                "managed system proxy disabled with incomplete dormant endpoint restoration";
+            tracing::warn!(error = %warning, "{message}");
         }
         println!("✓ Managed system proxy disabled");
         Ok(())

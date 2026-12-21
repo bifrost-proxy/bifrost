@@ -80,11 +80,8 @@ where
             eprintln!(
                 "Warning: System proxy routing disabled with incomplete dormant endpoint restoration: {error}"
             );
-            tracing::warn!(
-                target: "bifrost_cli::stop",
-                error = %error,
-                "system proxy routing disabled and active lease retired with incomplete dormant endpoint restoration"
-            );
+            let message = "system proxy routing disabled and active lease retired with incomplete dormant endpoint restoration";
+            tracing::warn!(target: "bifrost_cli::stop", error = %error, "{message}");
             true
         }
         Err(error) => {
@@ -135,11 +132,8 @@ where
             eprintln!(
                 "Warning: System proxy routing disabled with incomplete dormant endpoint restoration: {error}"
             );
-            tracing::warn!(
-                target: "bifrost_cli::stop",
-                error = %error,
-                "system proxy disabled with incomplete dormant endpoint restoration"
-            );
+            let message = "system proxy disabled with incomplete dormant endpoint restoration";
+            tracing::warn!(target: "bifrost_cli::stop", error = %error, "{message}");
             true
         }
         Err(error) => {

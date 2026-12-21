@@ -382,10 +382,8 @@ fn finalize_system_proxy_transition(
                 && error.is_incomplete_system_proxy_restore()
                 && matches!(read_ownership(), Ok(None)) =>
         {
-            tracing::warn!(
-                error = %error,
-                "System proxy routing disabled with incomplete dormant endpoint restoration; original snapshots retained"
-            );
+            let message = "System proxy routing disabled with incomplete dormant endpoint restoration; original snapshots retained";
+            tracing::warn!(%error, "{message}");
             Ok(())
         }
         Err(error) => Err(error.to_string()),
