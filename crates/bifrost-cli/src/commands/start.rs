@@ -2312,7 +2312,8 @@ pub fn run_foreground(
             } else {
                 base_config.host.clone()
             };
-            system_proxy_lifecycle_helper_state.ensure_started_after_startup();
+            system_proxy_lifecycle_helper_state
+                .ensure_started_for_startup_if_needed(enable_system_proxy, cli_proxy_enabled);
             #[cfg(target_os = "macos")]
             spawn_system_proxy_wake_reconcile_task(SystemProxyReconcileConfig {
                 bifrost_dir: bifrost_dir.clone(),
@@ -3513,7 +3514,10 @@ pub fn run_daemon(
                         admin_state_arc.rules_storage.clone(),
                     );
 
-                    system_proxy_lifecycle_helper_state.ensure_started_after_startup();
+                    system_proxy_lifecycle_helper_state.ensure_started_for_startup_if_needed(
+                        enable_system_proxy,
+                        cli_proxy_enabled,
+                    );
                     #[cfg(target_os = "macos")]
                     spawn_system_proxy_wake_reconcile_task(SystemProxyReconcileConfig {
                         bifrost_dir: bifrost_dir.clone(),

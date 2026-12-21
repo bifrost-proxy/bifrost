@@ -207,6 +207,25 @@ impl CliProxyEnvironmentManager {
         (START_MARKER, END_MARKER)
     }
 
+    pub fn has_any_managed() -> bool {
+        std::env::var_os("HOME")
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from)
+            .or_else(dirs::home_dir)
+            .is_some_and(|home| Self::has_any_managed_for_home(&home))
+    }
+
+    pub fn has_any_managed_for_home(home: &Path) -> bool {
+        Self::all_supported_paths_for_home(home)
+            .into_iter()
+            .any(|path| {
+                path.is_file()
+                    && std::fs::read_to_string(&path).ok().is_some_and(|content| {
+                        !complete_marker_line_offsets(&content, START_MARKER).is_empty()
+                    })
+            })
+    }
+
     /// Remove every standalone `bifrost cli-proxy enable` block for the current user.
     ///
     /// The lifecycle cleanup daemon cannot assume it was launched from the same shell that ran
@@ -1050,6 +1069,31 @@ mod tests {
 
         assert!(error.contains("not a regular file"));
         assert_eq!(std::fs::read_to_string(bash).unwrap(), original);
+    }
+
+    #[test]
+    fn has_any_managed_for_home_detects_standalone_marker_only() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path();
+        assert!(!CliProxyEnvironmentManager::has_any_managed_for_home(home));
+
+        let bash = home.join(".bashrc");
+        std::fs::write(
+            &bash,
+            format!(
+                "# >>> Bifrost proxy start >>>\nexport HTTP_PROXY=old\n# <<< Bifrost proxy end <<<\necho \"{START_MARKER}\"\n"
+            ),
+        )
+        .unwrap();
+        assert!(!CliProxyEnvironmentManager::has_any_managed_for_home(home));
+
+        let zsh = home.join(".zshrc");
+        std::fs::write(
+            &zsh,
+            format!("before\n{START_MARKER}\nmanaged\n{END_MARKER}\n"),
+        )
+        .unwrap();
+        assert!(CliProxyEnvironmentManager::has_any_managed_for_home(home));
     }
 
     #[cfg(unix)]
