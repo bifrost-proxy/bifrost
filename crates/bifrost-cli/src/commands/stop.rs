@@ -766,9 +766,12 @@ mod tests {
                 "IncompleteRestore: owned empty/zero dormant proxy fields are disabled".into(),
             ))
         };
-        assert!(handle_system_proxy_recover_result(incomplete(), || Ok(
-            None
-        )));
+        let capture = WarnLogCapture::default();
+        tracing::subscriber::with_default(capture.clone(), || {
+            assert!(handle_system_proxy_recover_result(incomplete(), || Ok(
+                None
+            )));
+        });
         assert!(!handle_system_proxy_recover_result(incomplete(), || Ok(
             Some(sample_managed_ownership())
         )));
@@ -781,6 +784,13 @@ mod tests {
             )),
             || Ok(None),
         ));
+
+        let warnings = capture.0.lock().expect("warn log capture mutex");
+        assert!(warnings.iter().any(|entry| {
+            entry.contains("IncompleteRestore:")
+                && entry
+                    .contains("active lease retired with incomplete dormant endpoint restoration")
+        }));
     }
 
     #[test]
@@ -806,11 +816,14 @@ mod tests {
                 "IncompleteRestore: owned empty/zero dormant proxy fields are disabled".into(),
             ))
         };
-        assert!(handle_system_proxy_disable_outcome(
-            incomplete(),
-            || Ok(None),
-            || false,
-        ));
+        let capture = WarnLogCapture::default();
+        tracing::subscriber::with_default(capture.clone(), || {
+            assert!(handle_system_proxy_disable_outcome(
+                incomplete(),
+                || Ok(None),
+                || false,
+            ));
+        });
         assert!(!handle_system_proxy_disable_outcome(
             incomplete(),
             || Ok(None),
@@ -828,6 +841,49 @@ mod tests {
             || Ok(None),
             || false,
         ));
+
+        let warnings = capture.0.lock().expect("warn log capture mutex");
+        assert!(warnings.iter().any(|entry| {
+            entry.contains("IncompleteRestore:")
+                && entry
+                    .contains("system proxy disabled with incomplete dormant endpoint restoration")
+        }));
+    }
+
+    #[derive(Clone, Default)]
+    struct WarnLogCapture(std::sync::Arc<std::sync::Mutex<Vec<String>>>);
+
+    #[derive(Default)]
+    struct WarnFieldCollector(Vec<String>);
+
+    impl tracing::field::Visit for WarnFieldCollector {
+        fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+            self.0.push(format!("{}={:?}", field.name(), value));
+        }
+    }
+
+    impl tracing::Subscriber for WarnLogCapture {
+        fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+            *metadata.level() == tracing::Level::WARN
+        }
+
+        fn new_span(&self, _attributes: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+
+        fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
+        fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {}
+        fn enter(&self, _span: &tracing::span::Id) {}
+        fn exit(&self, _span: &tracing::span::Id) {}
+
+        fn event(&self, event: &tracing::Event<'_>) {
+            let mut collector = WarnFieldCollector::default();
+            event.record(&mut collector);
+            self.0
+                .lock()
+                .expect("warn log capture mutex")
+                .push(collector.0.join(" "));
+        }
     }
 
     #[test]

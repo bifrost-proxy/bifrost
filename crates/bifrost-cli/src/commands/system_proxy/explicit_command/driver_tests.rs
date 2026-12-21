@@ -648,10 +648,20 @@ fn direct_disable_succeeds_after_incomplete_restore_retires_ownership() {
         retired: false,
         ownership_reads: 0,
     };
-    direct_disable(&mut retiring, &config).unwrap();
+    let capture = WarnLogCapture::default();
+    tracing::subscriber::with_default(capture.clone(), || {
+        direct_disable(&mut retiring, &config).unwrap();
+    });
     assert_eq!(retiring.ownership_reads, 2);
     retiring.inner.assert_drained();
     assert!(!read_system_proxy_config(dir.path()).unwrap().enabled);
+    let warnings = capture.0.lock().expect("warn log capture mutex");
+    assert!(warnings.iter().any(|entry| {
+        entry.contains("IncompleteRestore:")
+            && entry.contains(
+                "managed system proxy disabled with incomplete dormant endpoint restoration",
+            )
+    }));
 
     // If active ownership was NOT retired on IncompleteRestore, direct_disable
     // must still fail closed.
@@ -666,4 +676,40 @@ fn direct_disable_succeeds_after_incomplete_restore_retires_ownership() {
         .to_string();
     assert!(error.contains("IncompleteRestore:"));
     unretired.assert_drained();
+}
+
+#[derive(Clone, Default)]
+struct WarnLogCapture(std::sync::Arc<std::sync::Mutex<Vec<String>>>);
+
+#[derive(Default)]
+struct WarnFieldCollector(Vec<String>);
+
+impl tracing::field::Visit for WarnFieldCollector {
+    fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+        self.0.push(format!("{}={:?}", field.name(), value));
+    }
+}
+
+impl tracing::Subscriber for WarnLogCapture {
+    fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+        *metadata.level() == tracing::Level::WARN
+    }
+
+    fn new_span(&self, _attributes: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+
+    fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
+    fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {}
+    fn enter(&self, _span: &tracing::span::Id) {}
+    fn exit(&self, _span: &tracing::span::Id) {}
+
+    fn event(&self, event: &tracing::Event<'_>) {
+        let mut collector = WarnFieldCollector::default();
+        event.record(&mut collector);
+        self.0
+            .lock()
+            .expect("warn log capture mutex")
+            .push(collector.0.join(" "));
+    }
 }
