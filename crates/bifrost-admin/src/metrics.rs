@@ -40,6 +40,8 @@ pub struct MetricsSnapshot {
     pub memory_usage_percent: f32,
     pub cpu_usage: f32,
     pub total_requests: u64,
+    #[serde(default)]
+    pub total_flows: u64,
     pub active_connections: u64,
     pub bytes_sent: u64,
     pub bytes_received: u64,
@@ -182,6 +184,7 @@ impl RealtimeWindow {
 }
 
 pub struct MetricsCollector {
+    usage: Option<Arc<crate::usage::Usage>>,
     total_requests: AtomicU64,
     active_connections: AtomicU64,
     bytes_sent: AtomicU64,
@@ -227,6 +230,7 @@ impl MetricsCollector {
         refresh_process_metrics(&mut system, pid);
         let memory_total = system.total_memory();
         Self {
+            usage: None,
             total_requests: AtomicU64::new(0),
             active_connections: AtomicU64::new(0),
             bytes_sent: AtomicU64::new(0),
@@ -439,7 +443,28 @@ impl MetricsCollector {
         );
     }
 
+    pub(crate) fn with_usage(mut self, usage: Arc<crate::usage::Usage>) -> Self {
+        self.usage = Some(usage);
+        self
+    }
+
     pub fn get_current(&self) -> MetricsSnapshot {
+        let mut snapshot = self.runtime_snapshot();
+        // Read after the 250 ms runtime cache, including immediately after clear.
+        if let Some(usage) = &self.usage {
+            let t = usage.totals();
+            snapshot.total_requests = t.requests;
+            snapshot.total_flows = t.flows;
+            snapshot.bytes_sent = t.upload_bytes;
+            snapshot.bytes_received = t.download_bytes;
+            snapshot.total_traffic_bytes = t.upload_bytes.saturating_add(t.download_bytes);
+            snapshot.bytes_sent_rate = t.upload_bps as f32;
+            snapshot.bytes_received_rate = t.download_bps as f32;
+        }
+        snapshot
+    }
+
+    fn runtime_snapshot(&self) -> MetricsSnapshot {
         let now = chrono::Utc::now().timestamp_millis() as u64;
         let cached_at = self
             .cached_snapshot
@@ -476,6 +501,7 @@ impl MetricsCollector {
             },
             cpu_usage,
             total_requests,
+            total_flows: 0,
             active_connections: self.active_connections.load(Ordering::Relaxed),
             bytes_sent,
             bytes_received,

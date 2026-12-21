@@ -310,13 +310,15 @@ const zhCN: Record<keyof typeof en, string> = {
   "observe.unavailable": "暂时无法获取用量，正在重试",
   "observe.noAccess": "无权读取流量统计",
   "observe.trend": "本页最近 60 秒",
-  "observe.window": "自启动或清空后累计 · 速度取最近 {seconds} 秒平均值",
+  "observe.window":
+    "自上次清空后累计，重启保留 · 速度取最近 {seconds} 秒平均值",
   "observe.about": "HTTP 按请求计数，VPN 按 TCP 连接或 UDP 会话内的目标计数。每跳独立统计。各维度展示同一批流量，不能相加。",
   "observe.other": "超过分组上限的合并项，无法定位单个对象",
   "observe.empty": "暂无流量",
   "observe.noMatches": "没有匹配的统计项",
   "observe.protocol": "协议",
-  "observe.source": "代理运行计数与转发用量的统计范围不同，请分别查看。",
+  "observe.source":
+    "累计用量和网速包含 VPN 流量。协议明细、QPS 和峰值仅统计本次运行。",
   "observe.proxyHosts": "代理主机",
   "observe.requests": "代理请求数",
   "observe.retained": "保留记录",
@@ -343,7 +345,8 @@ const zhCN: Record<keyof typeof en, string> = {
   "usage.total": "全部流量",
   "usage.search": "筛选统计项",
   "usage.failure": "暂时无法刷新流量，正在重试…",
-  "usage.hint": "从启动或上次清空流量开始累计，网速取最近 {seconds} 秒的平均值。未解包的 VPN 按 TCP 连接或 UDP 目标计数。优先使用策略中心签发的设备名，其次使用认证账号的策略绑定。",
+  "usage.hint":
+    "累计数据与分组名称在重启后保留，清空全部流量时重置，网速取最近 {seconds} 秒的平均值。未解包的 VPN 按 TCP 连接或 UDP 目标计数。优先使用策略中心签发的设备名，其次使用认证账号的策略绑定。",
   "metrics.title": "性能指标",
   "metrics.overview": "概览",
   "metrics.tunnel": "隧道",
@@ -461,7 +464,8 @@ const zhCN: Record<keyof typeof en, string> = {
   "perf.processSaved": "已保存进程识别默认值",
   "perf.processFailed": "保存进程识别默认值失败",
   "perf.superMode": "超级性能模式",
-  "perf.superModeDescription": "继续执行规则并统计流量。请求头、响应头、耗时、大小、规则命中和错误仅在内存中保留，重启后消失。不缓存正文和帧，不写入流量数据库。",
+  "perf.superModeDescription":
+    "继续执行规则，流量仅保存汇总统计和分组名称。请求头、响应头、耗时、大小、规则命中和错误仅在内存中保留，重启后消失。不缓存正文和帧，不写入流量数据库。",
   "perf.maxRecords": "最大记录数",
   "perf.maxRecordsHint": "流量保留量由配置的记录数上限决定，超出时优先清理最早的条目，允许的最大值为 100,000。",
   "perf.breakpointTimeout": "断点自动放行超时",

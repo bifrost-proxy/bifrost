@@ -643,6 +643,22 @@ test("Network 超级性能模式保留流量列表、筛选和详情并可打开
     await usage.locator(".ant-segmented-item").filter({ hasText: "Client IP" }).click();
     await usage.getByPlaceholder("Filter rows").fill("not-a-real-ip");
     await expect(usage.locator("tbody")).not.toContainText("127.0.0.1");
+    await page
+      .getByRole("tab", { name: "Runtime health", exact: true })
+      .click();
+    const health = page.getByTestId("metrics-health");
+    await expect(health).toContainText("HTTP requests");
+    await expect(health).toContainText("VPN flows");
+    const snapshot = await (
+      await request.get(`${apiBase}/metrics/usage`)
+    ).json();
+    for (const [label, count] of [
+      ["HTTP requests", snapshot.total.requests],
+      ["VPN flows", snapshot.total.flows],
+    ] as const) {
+      const card = health.getByText(label, { exact: true }).locator("..");
+      await expect(card.locator("strong")).toHaveText(count.toLocaleString());
+    }
   } finally {
     releasePerformanceRequest();
     await request.put(`${apiBase}/config/performance`, {

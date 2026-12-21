@@ -872,7 +872,15 @@ async fn clear_all_traffic(
         }
     }
 
-    state.usage.clear();
+    let usage = state.usage.clone();
+    let reset = tokio::task::spawn_blocking(move || usage.clear().map_err(|e| e.to_string()));
+    if let Err(e) = join_clear_task(reset, "usage reset").await {
+        tracing::error!(error = %e, "Failed to clear usage counters");
+        return error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Failed to clear usage counters",
+        );
+    }
     state.connection_monitor.clear();
 
     if let Some(ref body_store) = state.body_store {

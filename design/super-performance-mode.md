@@ -11,7 +11,7 @@ routing, forwarding, rewriting and the separate operational logs unchanged.
 The Network list, live updates, filters, header inspection, timing, errors and
 rule matches remain available. Headers may be sensitive. Normal capture history
 remains visible until explicitly removed or expired. Memory-only records are
-never backfilled to SQLite. Restart loses these records and all usage counters.
+never backfilled to SQLite. Restart discards these records and speed samples. Aggregate counters survive.
 
 ## Record lifecycle
 
@@ -31,11 +31,11 @@ Ordinary mode can persist its own traffic before and after the switch.
 
 ## Usage
 
-`GET /_bifrost/api/metrics/usage` returns process-local totals and independent
+`GET /_bifrost/api/metrics/usage` returns persistent totals and independent
 breakdowns by account, bound device, destination and source IP. Settings →
 Observability → Traffic analysis refreshes each second while visible. Existing traffic
 statistics describe retained records. Usage survives eviction and resets on
-clear-all or restart. Deleting selected rows leaves totals intact.
+clear-all. See [persistent usage](persistent-usage.md) for the storage boundary. Deleting selected rows leaves totals intact.
 
 * An authenticated encrypted listener supplies protocol and username. Use the
   managed device name first, then the exact published binding. Unknown

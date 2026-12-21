@@ -10,7 +10,11 @@ Activity 页面展示的请求数、QPS、上行、下行、网速和按应用/�
 - `request_size` / `response_size` 同时承载 body size、headers + body size、socket 总量等不同语义，按应用/主机聚合时不够可信。
 - Mock/direct status、HTTPS mock、WebSocket、SOCKS、SSE 等路径对累计 metrics 和 traffic record 字段的写入不一致。
 
-## 指标口径
+## 当前累计指标
+
+管理端总览、历史采样和推送使用[持久化用量](persistent-usage.md)的请求数、转发流数、双向字节及 3 秒平均速率。下表记录原始协议计数来源，协议计数只用于本次运行的诊断，不能与用量重复相加。
+
+## 原始协议指标口径
 
 | 指标 | 可信来源 | 说明 |
 | --- | --- | --- |

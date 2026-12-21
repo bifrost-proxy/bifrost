@@ -1,5 +1,7 @@
-//! Process-local counters, independent of capture retention. Only authenticated
+//! Aggregate counters, independent of capture retention. Only authenticated
 //! bindings supply device names. A shared client IP is never a device identity.
+mod persistence;
+pub use persistence::UsageWriter;
 mod vpn;
 use crate::TrafficRecord;
 use lru::LruCache;
@@ -13,14 +15,14 @@ const WINDOW: usize = 3;
 const TRACKED: usize = 16384;
 type Counter = Arc<Mutex<Bucket>>;
 
-#[derive(Clone, Copy, Default, Serialize)]
+#[derive(Clone, Copy, Default, Serialize, PartialEq, Eq, Debug)]
 pub struct Totals {
-    requests: u64,
-    flows: u64,
-    upload_bytes: u64,
-    download_bytes: u64,
-    upload_bps: u64,
-    download_bps: u64,
+    pub(crate) requests: u64,
+    pub(crate) flows: u64,
+    pub(crate) upload_bytes: u64,
+    pub(crate) download_bytes: u64,
+    pub(crate) upload_bps: u64,
+    pub(crate) download_bps: u64,
 }
 
 impl Totals {
@@ -36,8 +38,8 @@ struct Bucket {
 }
 impl Bucket {
     fn add(&mut self, second: u64, up: u64, down: u64) {
-        self.totals.upload_bytes += up;
-        self.totals.download_bytes += down;
+        self.totals.upload_bytes = self.totals.upload_bytes.saturating_add(up);
+        self.totals.download_bytes = self.totals.download_bytes.saturating_add(down);
         let slot = &mut self.recent[second as usize % WINDOW];
         if slot.0 != second {
             *slot = (second, 0, 0);
@@ -110,7 +112,11 @@ impl Group {
         }
         rows.retain(|row| row.totals.active());
         rows.sort_unstable_by_key(|r| {
-            std::cmp::Reverse(r.totals.upload_bytes + r.totals.download_bytes)
+            std::cmp::Reverse(
+                r.totals
+                    .upload_bytes
+                    .saturating_add(r.totals.download_bytes),
+            )
         });
         rows
     }
@@ -148,7 +154,11 @@ impl Meter {
             live.add(up, down);
         }
         let second = self.start.elapsed().as_secs();
-        for counter in &self.counters {
+        // Hold the total through all four additions so a checkpoint or clear
+        // cannot split a packet across two generations of counters.
+        let mut total = self.counters[0].lock();
+        total.add(second, up, down);
+        for counter in &self.counters[1..] {
             counter.lock().add(second, up, down);
         }
     }
@@ -193,9 +203,9 @@ impl State {
         for counter in &counters {
             let mut b = counter.lock();
             if flow {
-                b.totals.flows += 1;
+                b.totals.flows = b.totals.flows.saturating_add(1);
             } else {
-                b.totals.requests += 1;
+                b.totals.requests = b.totals.requests.saturating_add(1);
             }
         }
         Meter {
@@ -227,13 +237,16 @@ pub struct Identity<'a> {
     pub client_ip: &'a str,
 }
 #[derive(Default)]
-pub struct Usage(Mutex<State>);
+pub struct Usage {
+    state: Mutex<State>,
+    store: Mutex<Option<persistence::Store>>,
+}
 impl Usage {
     pub fn flow(&self, identity: Identity<'_>) -> Meter {
-        self.0.lock().begin(identity, true)
+        self.state.lock().begin(identity, true)
     }
     pub fn register(&self, id: &str, identity: Identity<'_>) {
-        self.0.lock().request(id, identity, false);
+        self.state.lock().request(id, identity, false);
     }
 
     // Records are cumulative snapshots. A late timing, app or header update
@@ -242,7 +255,7 @@ impl Usage {
         if before == Some((r.upload_bytes, r.download_bytes)) {
             return;
         }
-        let mut state = self.0.lock();
+        let mut state = self.state.lock();
         if before.is_none() {
             state.request(
                 &r.id,
@@ -276,25 +289,38 @@ impl Usage {
         }
     }
     pub fn progress(&self, id: &str, up: u64, down: u64) {
-        if let Some(req) = self.0.lock().requests.get_mut(id) {
+        if let Some(req) = self.state.lock().requests.get_mut(id) {
             req.up += up;
             req.down += down;
             req.meter.add(up, down);
         }
     }
-    pub(crate) fn clear(&self) {
-        let mut state = self.0.lock();
+    pub(crate) fn clear(&self) -> std::io::Result<()> {
+        let mut store = self.store.lock();
+        if let Some(store) = store.as_mut() {
+            store.reset()?;
+        }
+        let mut state = self.state.lock();
         state.requests.clear();
-        *state.total.lock() = Bucket::default();
+        let counter = state.total.clone();
+        let mut total = counter.lock();
+        *total = Bucket::default();
         state.accounts.clear();
         state.devices.clear();
         state.hosts.clear();
         state.ips.clear();
+        Ok(())
+    }
+    pub(crate) fn totals(&self) -> Totals {
+        let s = self.state.lock();
+        let totals = s.total.lock().read(s.start.elapsed().as_secs());
+        totals
     }
     pub fn snapshot(&self) -> Snapshot {
-        let s = self.0.lock();
+        let s = self.state.lock();
         let now = s.start.elapsed().as_secs();
-        let total = s.total.lock().read(now);
+        let guard = s.total.lock();
+        let total = guard.read(now);
         Snapshot {
             total,
             window_seconds: WINDOW,
@@ -340,9 +366,9 @@ mod tests {
         assert_eq!(s.accounts[1].name, None);
         assert_eq!(s.total.download_bps, 34);
         assert_eq!(s.total.upload_bps, 10);
-        usage.0.lock().start -= std::time::Duration::from_secs(4);
+        usage.state.lock().start -= std::time::Duration::from_secs(4);
         assert_eq!(usage.snapshot().total.download_bps, 0);
-        usage.clear();
+        usage.clear().unwrap();
         assert_eq!(usage.snapshot().total.requests, 0);
         assert!(usage.snapshot().hosts.is_empty());
         m.add(30, 90);

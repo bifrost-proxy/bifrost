@@ -198,12 +198,12 @@ function Health({ source: p }: { source: Props }) {
   const num = (n: number) => n?.toLocaleString() ?? "—";
   const metrics = [
     [t("settings.metrics.activeConnections"), num(m.active_connections)],
-    [t("settings.metrics.currentQps"), num(m.qps)],
     [
-      t("settings.metrics.currentQps") + " · " + t("settings.observe.peak"),
-      num(m.max_qps),
+      t("settings.metrics.currentQps") + " / " + t("settings.observe.peak"),
+      num(m.qps) + " / " + num(m.max_qps),
     ],
-    [t("settings.observe.requests"), num(m.total_requests)],
+    [t("settings.usage.requests"), num(m.total_requests)],
+    [t("settings.usage.flows"), num(m.total_flows ?? 0)],
     [t("settings.observe.retained"), num(overview.traffic.recorded)],
     [
       t("settings.observe.rules"),
