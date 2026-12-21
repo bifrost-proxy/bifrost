@@ -1,7 +1,11 @@
 //! A relay owns a single in-memory row. Never feed the row through record_traffic:
 //! the forwarding meter already counts its flow and bytes in aggregate usage.
 use super::{Identity, Meter};
-use crate::{traffic::VpnFlowInfo, AdminState, SocketStatus, TrafficDbStore, TrafficRecord};
+use crate::{
+    metrics::{SharedMetricsCollector, TrafficType},
+    traffic::VpnFlowInfo,
+    AdminState, SocketStatus, TrafficDbStore, TrafficRecord,
+};
 use std::{
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -16,6 +20,30 @@ pub enum Transport {
     Udp(u16),
 }
 
+pub(super) struct ProtocolMeter {
+    collector: SharedMetricsCollector,
+    traffic_type: TrafficType,
+}
+
+impl ProtocolMeter {
+    pub(super) fn add(&self, up: u64, down: u64) {
+        if up != 0 {
+            self.collector.add_bytes_sent_by_type(self.traffic_type, up);
+        }
+        if down != 0 {
+            self.collector
+                .add_bytes_received_by_type(self.traffic_type, down);
+        }
+    }
+}
+
+impl Drop for ProtocolMeter {
+    fn drop(&mut self) {
+        self.collector
+            .decrement_connections_by_type(self.traffic_type);
+    }
+}
+
 impl AdminState {
     pub fn vpn_flow(
         &self,
@@ -27,6 +55,16 @@ impl AdminState {
         transport: Transport,
     ) -> Meter {
         let mut meter = self.usage.flow(identity);
+        if let Some(traffic_type) = TrafficType::from_vpn_protocol(ingress) {
+            self.metrics_collector
+                .increment_requests_by_type(traffic_type);
+            self.metrics_collector
+                .increment_connections_by_type(traffic_type);
+            meter.protocol = Some(Arc::new(ProtocolMeter {
+                collector: Arc::clone(&self.metrics_collector),
+                traffic_type,
+            }));
+        }
         let Some(store) = self
             .traffic_db_store
             .as_ref()

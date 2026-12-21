@@ -2240,8 +2240,14 @@ pub fn run_foreground(
             let phase_started_at = begin_startup_phase("proxy_listener.bind");
             ensure_automatic_recovery_not_stopped(&bifrost_dir, automatic_recovery)?;
             verify_restart_admission(&bifrost_dir, false)?;
+            let extra_listeners = bifrost_proxy::ExtraListeners::bind_profile(
+                &bifrost_dir,
+                profile,
+                &admin_state_arc,
+            )
+            .await?;
             let mut listener_task = spawn_managed_proxy_task(
-                bifrost_proxy::ExtraListeners::bind_profile(&bifrost_dir,profile,&admin_state_arc).await?,
+                None,
                 config.clone(),
                 resolver.clone(),
                 tls_config.clone(),
@@ -2250,6 +2256,18 @@ pub fn run_foreground(
                 access_control.clone(),
             )
             .await?;
+            let mut extra_listener_task = if let Some(extra) = extra_listeners {
+                extra.persist_profile().await?;
+                let extra_server = ProxyServer::new(config.clone())
+                    .with_access_control(access_control.clone())
+                    .with_tls_config(tls_config.clone())
+                    .with_admin_state_shared(admin_state_arc.clone())
+                    .with_rules(resolver.clone())
+                    .with_push_manager(push_manager.clone());
+                Some(tokio::spawn(async move { extra.serve(&extra_server).await }))
+            } else {
+                None
+            };
             let runtime_info = RuntimeInfo::new(
                 pid,
                 config.port,
@@ -2358,7 +2376,29 @@ pub fn run_foreground(
                             )
                             .await;
                         }
+                        if let Some(task) = extra_listener_task.take() {
+                            task.abort();
+                        }
                         return Err(listener_task_error(listener_result));
+                    },
+                    extra_result = async {
+                        match extra_listener_task.as_mut() {
+                            Some(task) => task.await,
+                            None => std::future::pending().await,
+                        }
+                    } => {
+                        if enable_system_proxy || system_proxy_enabled.load(Ordering::Acquire) {
+                            restore_system_proxy_on_shutdown(
+                                &bifrost_dir,
+                                &system_proxy_manager,
+                                &system_proxy_enabled,
+                                &system_proxy_reconcile_stop,
+                                shutdown_listener_context,
+                            )
+                            .await;
+                        }
+                        listener_task.abort();
+                        return Err(listener_task_error(extra_result));
                     },
                     _ = shutdown_signal.wait() => {
                         info!("Received shutdown signal");
@@ -2410,8 +2450,14 @@ pub fn run_foreground(
 
                         let mut next_config = base_config.clone();
                         next_config.port = actual_port;
-                        if bifrost_proxy::ExtraListeners::configured() || listener_mode.is_some() {
+                        if bifrost_proxy::ExtraListeners::configured() {
                             let _ = response_tx.send(Err("Restart to change the main port while extra listeners are enabled".to_string()));
+                            continue;
+                        }
+                        if admin_state_arc.vpn_listeners.has_port(actual_port) {
+                            let _ = response_tx.send(Err(format!(
+                                "Port {actual_port} is already used by an active protocol listener"
+                            )));
                             continue;
                         }
                         let next_task = match spawn_managed_proxy_task(
@@ -2529,6 +2575,9 @@ pub fn run_foreground(
             bifrost_admin::im_gateway::external_cli::shutdown_all_active_runs().await;
 
             listener_task.abort();
+            if let Some(task) = extra_listener_task.take() {
+                task.abort();
+            }
             rules_watcher_task.abort();
             rules_filesystem_watcher_task.abort();
             admin_push_watcher_task.abort();

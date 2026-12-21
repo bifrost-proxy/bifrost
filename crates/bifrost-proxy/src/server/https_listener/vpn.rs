@@ -1,8 +1,8 @@
 use super::*;
 use base64::{engine::general_purpose::STANDARD, Engine};
-use bifrost_admin::vpn::{Control, Rebind};
+use bifrost_admin::vpn::{Control, ControlRequest, ControlState};
 use bifrost_core::{UserPassAccountConfig, UserPassAuthConfig};
-use bifrost_storage::{ListenerMode, SharedConfigManager, VpnConfig, VpnPorts};
+use bifrost_storage::{ListenerMode, SharedConfigManager, VpnConfig, VpnEnabled, VpnPorts};
 use boringtun::x25519::{PublicKey, StaticSecret};
 use futures_util::{future::BoxFuture, FutureExt};
 use rand::{rngs::OsRng, RngCore};
@@ -103,7 +103,9 @@ pub struct VpnProfile {
     pub mode: ListenerMode,
     dir: PathBuf,
     config: VpnConfig,
-    creds: Credentials,
+    enabled: VpnEnabled,
+    persist_on_startup: bool,
+    creds: Option<Credentials>,
 }
 
 fn env(key: &str) -> Option<String> {
@@ -114,21 +116,62 @@ impl VpnProfile {
     pub fn new(dir: &Path, mode: ListenerMode, config: VpnConfig) -> Result<Self> {
         Self::validate(mode, config.ports)?;
         let creds = Credentials::load(dir)?;
+        let cli_enabled = if mode == ListenerMode::Vpn {
+            VpnEnabled::all()
+        } else {
+            VpnEnabled::https_only()
+        };
+        let enabled = cli_enabled.merge(config.enabled);
         Ok(Self {
             dir: dir.into(),
             mode,
             config,
+            enabled,
+            persist_on_startup: true,
+            creds: Some(creds),
+        })
+    }
+
+    pub fn managed_idle(dir: &Path, config: VpnConfig) -> Result<Self> {
+        let enabled = config.enabled;
+        let creds = if enabled.any() {
+            config
+                .ports
+                .validate_selected(enabled, None)
+                .map_err(|e| BifrostError::Config(e.into()))?;
+            Some(Credentials::load(dir)?)
+        } else {
+            None
+        };
+        Ok(Self {
+            dir: dir.into(),
+            mode: enabled.effective_mode().unwrap_or(ListenerMode::Vpn),
+            config,
+            enabled,
+            persist_on_startup: false,
             creds,
         })
     }
 
+    fn ensure_creds(&mut self) -> Result<&Credentials> {
+        if self.creds.is_none() {
+            self.creds = Some(Credentials::load(&self.dir)?);
+        }
+        Ok(self.creds.as_ref().expect("credentials initialized"))
+    }
+
     pub fn proxy_auth(&self) -> UserPassAuthConfig {
+        let password = self
+            .creds
+            .as_ref()
+            .map(|c| c.https_password.clone())
+            .unwrap_or_default();
         UserPassAuthConfig {
             enabled: true,
             loopback_requires_auth: false,
             accounts: vec![UserPassAccountConfig {
                 username: "vpn".into(),
-                password: Some(self.creds.https_password.clone()),
+                password: Some(password),
                 enabled: true,
             }],
         }
@@ -146,11 +189,11 @@ impl VpnProfile {
     }
 
     fn active(&self, name: &str) -> bool {
-        self.mode == ListenerMode::Vpn || name == "HTTPS"
+        self.enabled.is_enabled(name)
     }
 
     fn setting(&self, key: &str) -> Option<String> {
-        let c = &self.creds;
+        let c = self.creds.as_ref()?;
         env(key).or_else(|| {
             Some(match key {
                 "BIFROST_SS_METHOD" => "2022-blake3-aes-256-gcm".into(),
@@ -203,7 +246,8 @@ pub(super) struct Managed {
     profile: VpnProfile,
     bound: Bound,
     cm: SharedConfigManager,
-    rx: mpsc::Receiver<Rebind>,
+    control_state: ControlState,
+    rx: mpsc::Receiver<ControlRequest>,
 }
 
 impl ExtraListeners {
@@ -218,8 +262,15 @@ impl ExtraListeners {
                 .validate()
                 .map_err(|e| BifrostError::Config(e.into()))?;
         }
-        let Some(profile) = profile else {
-            return Self::bind(dir).await;
+        let profile = match profile {
+            Some(profile) => profile,
+            None => {
+                let Some(cm) = &state.config_manager else {
+                    return Self::bind(dir).await;
+                };
+                let stored = cm.config().await.vpn.unwrap_or_default();
+                VpnProfile::managed_idle(dir, stored)?
+            }
         };
         let mut extra = Self::load(dir, |key| {
             if key
@@ -250,18 +301,17 @@ impl ExtraListeners {
             .config_manager
             .clone()
             .ok_or_else(|| BifrostError::Config("Missing ConfigManager".into()))?;
-        let (tx, rx) = mpsc::channel(4);
+        let (tx, rx) = mpsc::channel(8);
+        let (control, control_state) = Control::new(profile.enabled, tx);
         state
             .vpn
-            .set(Control {
-                mode: profile.mode,
-                tx,
-            })
+            .set(control)
             .map_err(|_| BifrostError::Config("Duplicate VPN controller".into()))?;
         extra.managed = Some(Box::new(Managed {
             profile,
             bound,
             cm,
+            control_state,
             rx,
         }));
         Ok(Some(extra))
@@ -269,14 +319,44 @@ impl ExtraListeners {
 
     pub async fn persist_profile(&self) -> Result<()> {
         if let Some(m) = &self.managed {
-            m.cm.update_config(|c| c.vpn = Some(m.profile.config.clone()))
-                .await?;
+            if m.profile.persist_on_startup {
+                m.cm.update_config(|c| c.vpn = Some(m.profile.config.clone()))
+                    .await?;
+            }
         }
         Ok(())
     }
 }
 
 impl Managed {
+    async fn ensure_https_proxy_auth(&mut self, server: &ProxyServer) -> Result<()> {
+        self.profile.ensure_creds()?;
+        let ac = server.access_control().read().await;
+        if !ac.has_userpass_auth() {
+            ac.set_userpass_config(Some(self.profile.proxy_auth()));
+        }
+        Ok(())
+    }
+
+    fn sync_control_state(&self) {
+        self.control_state.set_enabled(self.profile.enabled);
+    }
+
+    async fn advance_task<'a>(tasks: &mut Tasks<'a>, name: &'static str) -> Result<()> {
+        if let Some(task) = tasks.get_mut(name) {
+            let early = std::future::poll_fn(|cx| match task.as_mut().poll(cx) {
+                std::task::Poll::Ready(result) => std::task::Poll::Ready(Some(result)),
+                std::task::Poll::Pending => std::task::Poll::Ready(None),
+            })
+            .await;
+            if let Some(result) = early {
+                tasks.remove(name);
+                result?;
+            }
+        }
+        Ok(())
+    }
+
     async fn change<'a>(
         &mut self,
         server: &'a ProxyServer,
@@ -290,7 +370,11 @@ impl Managed {
                 "Ports changed. Reload settings".into(),
             ));
         }
-        VpnProfile::validate(p.mode, ports)?;
+        let mode = p
+            .enabled
+            .effective_mode()
+            .ok_or_else(|| BifrostError::Config("No active listeners".into()))?;
+        VpnProfile::validate(mode, ports)?;
         let state = server
             .admin_state()
             .expect("managed server has admin state");
@@ -318,11 +402,119 @@ impl Managed {
         p.config.ports = ports;
         for (name, listener) in staged {
             tasks.insert(name, listener.serve_bound(server).boxed());
+            Self::advance_task(tasks, name).await?;
         }
         *state.proxy_certificates.write() = certs;
         Ok(())
     }
+
+    async fn update_single<'a>(
+        &mut self,
+        server: &'a ProxyServer,
+        tasks: &mut Tasks<'a>,
+        protocol: String,
+        enabled: Option<bool>,
+        port: Option<u16>,
+    ) -> Result<()> {
+        let proto_lower = protocol.to_ascii_lowercase();
+        let canonical_name: &'static str = match proto_lower.as_str() {
+            "https" => "HTTPS",
+            "ss" => "SS",
+            "trojan" => "TROJAN",
+            "hysteria2" => "HYSTERIA2",
+            "tuic" => "TUIC",
+            "wireguard" => "WIREGUARD",
+            _ => return Err(BifrostError::Config("Unknown protocol".into())),
+        };
+        let env_key = format!("BIFROST_{canonical_name}_LISTEN");
+        if env(&env_key).is_some() {
+            return Err(BifrostError::Config(format!(
+                "Remove {env_key} before using managed listeners"
+            )));
+        }
+
+        let state = server
+            .admin_state()
+            .expect("managed server has admin state");
+        let was_enabled = self.profile.enabled.is_enabled(canonical_name);
+        let old_port = self
+            .profile
+            .config
+            .ports
+            .get(canonical_name)
+            .unwrap_or_default();
+        let next_enabled = enabled.unwrap_or(was_enabled);
+        let next_port = port.unwrap_or(old_port);
+        if next_port == 0 {
+            return Err(BifrostError::Config(
+                "Port must be between 1 and 65535".into(),
+            ));
+        }
+
+        let mut next_ports = self.profile.config.ports;
+        next_ports.set(canonical_name, next_port);
+        let mut next_enabled_set = self.profile.enabled;
+        next_enabled_set.set_enabled(canonical_name, next_enabled);
+        next_ports
+            .validate_selected(next_enabled_set, Some(state.port()))
+            .map_err(|e| BifrostError::Config(e.into()))?;
+
+        let mut certs = state.proxy_certificates.read().clone();
+        let staged = if next_enabled && (!was_enabled || next_port != old_port) {
+            self.profile.ensure_creds()?;
+            if canonical_name == "HTTPS" {
+                self.ensure_https_proxy_auth(server).await?;
+            }
+            let next = self
+                .profile
+                .bind(canonical_name, next_port)
+                .await
+                .map_err(|_| {
+                    BifrostError::Config(format!("Cannot bind {canonical_name} port {next_port}"))
+                })?;
+            certs.retain(|c| !c.protocol.eq_ignore_ascii_case(canonical_name));
+            certs.extend(next.certificates()?);
+            Some(next)
+        } else {
+            if !next_enabled {
+                certs.retain(|c| !c.protocol.eq_ignore_ascii_case(canonical_name));
+            }
+            None
+        };
+
+        self.cm
+            .update_config(|c| {
+                let vpn = c.vpn.get_or_insert_with(|| self.profile.config.clone());
+                vpn.ports = next_ports;
+                vpn.enabled.set_enabled(canonical_name, next_enabled);
+            })
+            .await?;
+        self.profile.config.ports = next_ports;
+        self.profile
+            .config
+            .enabled
+            .set_enabled(canonical_name, next_enabled);
+        self.profile.enabled = next_enabled_set;
+        if let Some(mode) = next_enabled_set.effective_mode() {
+            self.profile.mode = mode;
+        }
+        self.sync_control_state();
+
+        if !next_enabled {
+            tasks.remove(canonical_name);
+            state.policies.devices.detach(&proto_lower);
+        } else if let Some(listener) = staged {
+            tasks.insert(canonical_name, listener.serve_bound(server).boxed());
+            Self::advance_task(tasks, canonical_name).await?;
+        }
+        *state.proxy_certificates.write() = certs;
+        Ok(())
+    }
+
     pub(super) async fn serve(mut self, extra: ExtraListeners, server: &ProxyServer) -> Result<()> {
+        if self.profile.enabled.https {
+            self.ensure_https_proxy_auth(server).await?;
+        }
         let mut tasks = Tasks::new();
         let mut certs = extra.certificates()?;
         for (name, listener) in std::mem::take(&mut self.bound) {
@@ -346,9 +538,21 @@ impl Managed {
                     std::task::Poll::Pending
                 }) => return result,
                 Some(req) = self.rx.recv() => {
-                    let result = self.change(server, &mut tasks, req.expected, req.ports)
-                        .await.map_err(|e| e.to_string());
-                    let _ = req.reply.send(result);
+                    match req {
+                        ControlRequest::RebindAll { expected, ports, reply } => {
+                            let result = self.change(server, &mut tasks, expected, ports)
+                                .await
+                                .map_err(|e| e.to_string());
+                            let _ = reply.send(result);
+                        }
+                        ControlRequest::UpdateSingle { protocol, enabled, port, reply } => {
+                            let result = self
+                                .update_single(server, &mut tasks, protocol, enabled, port)
+                                .await
+                                .map_err(|e| e.to_string());
+                            let _ = reply.send(result);
+                        }
+                    }
                 }
             }
         }
@@ -390,7 +594,7 @@ mod tests {
             .get()
             .unwrap()
             .tx
-            .send(Rebind {
+            .send(ControlRequest::RebindAll {
                 expected,
                 ports,
                 reply,
@@ -401,6 +605,129 @@ mod tests {
             .await
             .unwrap()
             .unwrap()
+    }
+
+    async fn update_single(
+        state: &AdminState,
+        protocol: &str,
+        enabled: Option<bool>,
+        port: Option<u16>,
+    ) -> std::result::Result<(), String> {
+        let (reply, rx) = tokio::sync::oneshot::channel();
+        state
+            .vpn
+            .get()
+            .unwrap()
+            .tx
+            .send(ControlRequest::UpdateSingle {
+                protocol: protocol.to_string(),
+                enabled,
+                port,
+                reply,
+            })
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(10), rx)
+            .await
+            .unwrap()
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn managed_idle_supports_lazy_enable_rebind_conflict_rollback_and_disable() {
+        crate::ensure_crypto_provider();
+        let dir = tempfile::tempdir().unwrap();
+        let cm = Arc::new(ConfigManager::new(dir.path().into()).unwrap());
+        cm.update_config(|c| {
+            c.vpn = Some(VpnConfig {
+                bind: "127.0.0.1".parse().unwrap(),
+                ..Default::default()
+            });
+        })
+        .await
+        .unwrap();
+        let mut state = AdminState::new(19112);
+        state.config_manager = Some(cm.clone());
+        let state = Arc::new(state);
+
+        let extra = ExtraListeners::bind_profile(dir.path(), None, &state)
+            .await
+            .unwrap()
+            .unwrap();
+        extra.persist_profile().await.unwrap();
+        assert!(!dir.path().join("vpn/credentials.json").exists());
+        assert_eq!(state.vpn.get().unwrap().current_mode(), None);
+
+        let server = ProxyServer::new(Default::default()).with_admin_state_shared(state.clone());
+        let access_control = server.access_control().clone();
+        let handle = tokio::spawn(async move { extra.serve(&server).await });
+
+        let p = ports();
+        assert!(
+            update_single(&state, "unknown", Some(true), Some(p.https_port))
+                .await
+                .is_err()
+        );
+        assert!(update_single(&state, "https", Some(true), Some(0))
+            .await
+            .is_err());
+
+        // Edit port while stopped: saves without binding or generating credentials.
+        update_single(&state, "tuic", None, Some(p.tuic_port))
+            .await
+            .unwrap();
+        assert!(!dir.path().join("vpn/credentials.json").exists());
+        assert_eq!(cm.config().await.vpn.unwrap().ports.tuic_port, p.tuic_port);
+
+        // Turn HTTPS ON lazily generates credentials, installs userpass auth, and binds socket.
+        update_single(&state, "https", Some(true), Some(p.https_port))
+            .await
+            .unwrap();
+        assert!(state.vpn_listeners.has_port(p.https_port));
+        assert!(dir.path().join("vpn/credentials.json").exists());
+        assert!(access_control.read().await.has_userpass_auth());
+        assert_eq!(
+            state.vpn.get().unwrap().current_mode(),
+            Some(ListenerMode::Https)
+        );
+        assert!(TcpListener::bind(("127.0.0.1", p.https_port)).is_err());
+
+        // Port collision against occupied socket fails cleanly and preserves current listener.
+        let occupied = TcpListener::bind("127.0.0.1:0").unwrap();
+        let occupied_port = occupied.local_addr().unwrap().port();
+        assert!(
+            update_single(&state, "https", Some(true), Some(occupied_port))
+                .await
+                .is_err()
+        );
+        assert!(TcpListener::bind(("127.0.0.1", p.https_port)).is_err());
+        drop(occupied);
+
+        // Turn TUIC ON switches live mode to Vpn.
+        update_single(&state, "tuic", Some(true), Some(p.tuic_port))
+            .await
+            .unwrap();
+        assert_eq!(
+            state.vpn.get().unwrap().current_mode(),
+            Some(ListenerMode::Vpn)
+        );
+        assert!(cm.config().await.vpn.unwrap().enabled.tuic);
+
+        // Turn TUIC and HTTPS OFF closes sockets, detaches devices, and resets mode to None.
+        update_single(&state, "tuic", Some(false), None)
+            .await
+            .unwrap();
+        update_single(&state, "https", Some(false), None)
+            .await
+            .unwrap();
+        assert_eq!(state.vpn.get().unwrap().current_mode(), None);
+        assert!(TcpListener::bind(("127.0.0.1", p.https_port)).is_ok());
+        assert!(state.proxy_certificates.read().is_empty());
+        assert!(!cm.config().await.vpn.unwrap().enabled.https);
+        assert!(!cm.config().await.vpn.unwrap().enabled.tuic);
+
+        handle.abort();
+        let _ = handle.await;
     }
     #[test]
     fn vpn_credentials_are_stable_private_and_never_reset_on_read_error() {

@@ -1,5 +1,11 @@
 import { describe, it, expect } from "vitest";
-import { appendRate, rateSeries, chronological, viewKey } from "./metricsModel";
+import {
+  appendRate,
+  rateSeries,
+  chronological,
+  protocols,
+  viewKey,
+} from "./metricsModel";
 import type { MetricsSnapshot } from "../../../types";
 const total = {
   requests: 0,
@@ -36,5 +42,22 @@ describe("Observability snapshots", () => {
     expect(viewKey("breakdown")).toBe("breakdown");
     expect(viewKey("invalid")).toBe("usage");
     expect(viewKey(null)).toBe("usage");
+  });
+  it("includes all transport, proxy, and VPN ingress protocols", () => {
+    expect(protocols).toEqual([
+      "http",
+      "https",
+      "tunnel",
+      "ws",
+      "wss",
+      "h3",
+      "socks5",
+      "https_proxy",
+      "shadowsocks",
+      "trojan",
+      "hysteria2",
+      "tuic",
+      "wireguard",
+    ]);
   });
 });

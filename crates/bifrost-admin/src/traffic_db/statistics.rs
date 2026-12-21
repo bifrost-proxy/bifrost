@@ -18,6 +18,12 @@ pub struct HostMetricsAggregate {
     pub wss_requests: u64,
     pub h3_requests: u64,
     pub socks5_requests: u64,
+    pub https_proxy_requests: u64,
+    pub shadowsocks_requests: u64,
+    pub trojan_requests: u64,
+    pub hysteria2_requests: u64,
+    pub tuic_requests: u64,
+    pub wireguard_requests: u64,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -33,6 +39,12 @@ pub struct AppMetricsAggregate {
     pub wss_requests: u64,
     pub h3_requests: u64,
     pub socks5_requests: u64,
+    pub https_proxy_requests: u64,
+    pub shadowsocks_requests: u64,
+    pub trojan_requests: u64,
+    pub hysteria2_requests: u64,
+    pub tuic_requests: u64,
+    pub wireguard_requests: u64,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -48,6 +60,12 @@ struct TrafficMetricsBucket {
     wss_requests: u64,
     h3_requests: u64,
     socks5_requests: u64,
+    https_proxy_requests: u64,
+    shadowsocks_requests: u64,
+    trojan_requests: u64,
+    hysteria2_requests: u64,
+    tuic_requests: u64,
+    wireguard_requests: u64,
 }
 
 impl TrafficMetricsBucket {
@@ -88,9 +106,28 @@ impl TrafficMetricsBucket {
             "wss" => Some(&mut self.wss_requests),
             "h3" => Some(&mut self.h3_requests),
             "socks5" => Some(&mut self.socks5_requests),
+            "https_proxy" => Some(&mut self.https_proxy_requests),
+            "ss" | "shadowsocks" => Some(&mut self.shadowsocks_requests),
+            "trojan" => Some(&mut self.trojan_requests),
+            "hysteria2" => Some(&mut self.hysteria2_requests),
+            "tuic" => Some(&mut self.tuic_requests),
+            "wireguard" => Some(&mut self.wireguard_requests),
             _ => None,
         }
     }
+}
+
+fn normalize_statistics_protocol(protocol: &str, method: &str) -> String {
+    let proto = protocol.to_ascii_lowercase();
+    if matches!(proto.as_str(), "tcp" | "udp") {
+        let m = method.to_ascii_lowercase();
+        match m.as_str() {
+            "ss" | "shadowsocks" => return "shadowsocks".to_string(),
+            "trojan" | "hysteria2" | "tuic" | "wireguard" => return m,
+            _ => {}
+        }
+    }
+    proto
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -128,14 +165,14 @@ impl TrafficStatisticsDimensions {
             domain: non_empty(record.host.clone()),
             bytes_sent: trusted_upload_bytes(record) as u64,
             bytes_received: trusted_download_bytes(record) as u64,
-            protocol: record.protocol.to_ascii_lowercase(),
+            protocol: normalize_statistics_protocol(&record.protocol, &record.method),
         }
     }
 
     pub(crate) fn load_by_id(conn: &Connection, id: &str) -> Option<Self> {
         conn.query_row(
             "SELECT client_ip, listener_port, client_app, account_name, host, \
-                    upload_bytes, download_bytes, protocol \
+                    upload_bytes, download_bytes, protocol, method \
              FROM traffic_records WHERE id = ?1",
             [id],
             |row| {
@@ -147,6 +184,7 @@ impl TrafficStatisticsDimensions {
                 let bytes_sent = row.get::<_, i64>(5)?.max(0) as u64;
                 let bytes_received = row.get::<_, i64>(6)?.max(0) as u64;
                 let protocol: String = row.get(7)?;
+                let method: String = row.get(8)?;
                 Ok(Self {
                     client_ip: non_empty(client_ip),
                     proxy_port: (listener_port > 0).then(|| listener_port.to_string()),
@@ -155,7 +193,7 @@ impl TrafficStatisticsDimensions {
                     domain: non_empty(domain),
                     bytes_sent,
                     bytes_received,
-                    protocol: protocol.to_ascii_lowercase(),
+                    protocol: normalize_statistics_protocol(&protocol, &method),
                 })
             },
         )
@@ -192,7 +230,7 @@ impl TrafficStatistics {
         let mut statistics = Self::default();
         let mut statement = match conn.prepare(
             "SELECT client_ip, listener_port, client_app, account_name, host, \
-                    upload_bytes, download_bytes, protocol FROM traffic_records",
+                    upload_bytes, download_bytes, protocol, method FROM traffic_records",
         ) {
             Ok(statement) => statement,
             Err(error) => {
@@ -213,6 +251,7 @@ impl TrafficStatistics {
             let bytes_sent = row.get::<_, i64>(5)?.max(0) as u64;
             let bytes_received = row.get::<_, i64>(6)?.max(0) as u64;
             let protocol: String = row.get(7)?;
+            let method: String = row.get(8)?;
             Ok(TrafficStatisticsDimensions {
                 client_ip: non_empty(client_ip),
                 proxy_port: (listener_port > 0).then(|| listener_port.to_string()),
@@ -221,7 +260,7 @@ impl TrafficStatistics {
                 domain: non_empty(domain),
                 bytes_sent,
                 bytes_received,
-                protocol: protocol.to_ascii_lowercase(),
+                protocol: normalize_statistics_protocol(&protocol, &method),
             })
         }) else {
             return statistics;
@@ -331,6 +370,12 @@ impl TrafficStatistics {
                 wss_requests: metrics.wss_requests,
                 h3_requests: metrics.h3_requests,
                 socks5_requests: metrics.socks5_requests,
+                https_proxy_requests: metrics.https_proxy_requests,
+                shadowsocks_requests: metrics.shadowsocks_requests,
+                trojan_requests: metrics.trojan_requests,
+                hysteria2_requests: metrics.hysteria2_requests,
+                tuic_requests: metrics.tuic_requests,
+                wireguard_requests: metrics.wireguard_requests,
             })
             .collect()
     }
@@ -350,6 +395,12 @@ impl TrafficStatistics {
                 wss_requests: metrics.wss_requests,
                 h3_requests: metrics.h3_requests,
                 socks5_requests: metrics.socks5_requests,
+                https_proxy_requests: metrics.https_proxy_requests,
+                shadowsocks_requests: metrics.shadowsocks_requests,
+                trojan_requests: metrics.trojan_requests,
+                hysteria2_requests: metrics.hysteria2_requests,
+                tuic_requests: metrics.tuic_requests,
+                wireguard_requests: metrics.wireguard_requests,
             })
             .collect()
     }

@@ -3,6 +3,7 @@ pub mod http_size;
 pub mod logging;
 pub mod mock;
 pub mod process_info;
+pub(crate) mod protocol_meter;
 pub mod tee;
 pub mod throttle;
 pub mod upstream_stability;

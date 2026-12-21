@@ -43,9 +43,22 @@ export const protocols = [
   "ws",
   "wss",
   "h3",
-  "h3s",
   "socks5",
+  "https_proxy",
+  "shadowsocks",
+  "trojan",
+  "hysteria2",
+  "tuic",
+  "wireguard",
 ] as const;
+export type ProtocolMetricKey = (typeof protocols)[number];
+export const protocolDisplayNames: Partial<Record<ProtocolMetricKey, string>> = {
+  shadowsocks: "Shadowsocks",
+  trojan: "Trojan",
+  hysteria2: "Hysteria 2",
+  tuic: "TUIC",
+  wireguard: "WireGuard",
+};
 export function viewKey(raw: string | null) {
   return raw === "health" || raw === "breakdown" ? raw : "usage";
 }

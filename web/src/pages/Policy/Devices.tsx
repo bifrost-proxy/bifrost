@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from "react";
+import { Link } from "react-router-dom";
 import {
   Alert,
   App,
@@ -216,8 +217,10 @@ export default function Devices({ nodes }: { nodes: string[] }) {
     }
   }
   useEffect(() => {
-    if (busy || error) return;
-    void refresh();
+    if (busy) return;
+    if (!error) {
+      void refresh();
+    }
     const t = setInterval(() => {
       if (!document.hidden) void refresh();
     }, 5000);
@@ -331,6 +334,13 @@ export default function Devices({ nodes }: { nodes: string[] }) {
             "Enable a VPN listener to create accounts. Shadowsocks requires multi-user AES 2022.",
             "启用 VPN 监听后即可新建账号。Shadowsocks 需要多用户 AES 2022。",
           )}
+          action={
+            <Link to="/settings?tab=proxy">
+              <Button size="small" type="link">
+                {l("Configure listeners", "前往协议监听开启")}
+              </Button>
+            </Link>
+          }
         />
       ) : null}
       {needsTUIC && (

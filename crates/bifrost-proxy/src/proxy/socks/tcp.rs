@@ -1845,7 +1845,14 @@ impl SocksHandler {
             })
         });
 
-        let client_io = TokioIo::new(client_tls);
+        let client_io = TokioIo::new(crate::utils::protocol_meter::TypeOnlyMeterStream::new(
+            client_tls,
+            self.admin_state
+                .as_ref()
+                .map(|s| Arc::clone(&s.metrics_collector)),
+            TrafficType::Socks5,
+            false,
+        ));
 
         let builder =
             crate::proxy::http::build_tls_intercept_server_builder(http2_max_header_list_size);
@@ -2206,6 +2213,14 @@ impl SocksHandler {
             client_stream,
             bytes::Bytes::from(initial_bytes).into(),
         );
+        let buffered = crate::utils::protocol_meter::TypeOnlyMeterStream::new(
+            buffered,
+            self.admin_state
+                .as_ref()
+                .map(|s| Arc::clone(&s.metrics_collector)),
+            TrafficType::Socks5,
+            true,
+        );
         let admin_state = self.admin_state.clone();
         let dns_resolver = self.dns_resolver.clone();
         let verbose_logging = self.verbose_logging;
@@ -2246,6 +2261,11 @@ impl SocksHandler {
             let account_name = account_name.clone();
             let client_process_state = Arc::clone(&client_process_state);
             Capture::scoped(capture.clone(), async move {
+                if let Some(ref state) = admin_state {
+                    state
+                        .metrics_collector
+                        .increment_requests_type_only(TrafficType::Socks5);
+                }
                 let req_host = req
                     .headers()
                     .get(hyper::header::HOST)
@@ -2376,6 +2396,11 @@ async fn handle_socks5_intercepted_request(
     account_name: Option<String>,
     client_process_state: Arc<ConnectionProcessState>,
 ) -> std::result::Result<Response<BoxBody>, hyper::Error> {
+    if let Some(ref state) = admin_state {
+        state
+            .metrics_collector
+            .increment_requests_type_only(TrafficType::Socks5);
+    }
     let method = req.method().to_string();
     let original_uri = req.uri().clone();
     let path = original_uri

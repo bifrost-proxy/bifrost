@@ -78,6 +78,31 @@ fn should_apply_cors(admin_path: &str) -> bool {
     !matches!(admin_path, "/share-env/exit" | "/api/policy/devices")
 }
 
+fn apply_local_devices_cors<B>(
+    resp: &mut Response<BoxBody>,
+    req: &Request<B>,
+    origin: Option<&str>,
+    peer_addr: Option<SocketAddr>,
+) {
+    if !is_local_admin(req, peer_addr) {
+        return;
+    }
+    let Some(origin) = origin else {
+        return;
+    };
+    let Some(host) = req.headers().get("host").and_then(|v| v.to_str().ok()) else {
+        return;
+    };
+    if !crate::policy::devices::is_allowed_origin_for_local_request(origin, host) {
+        return;
+    }
+    if let Ok(value) = HeaderValue::from_str(origin) {
+        let headers = resp.headers_mut();
+        headers.insert("Access-Control-Allow-Origin", value);
+        headers.insert("Vary", HeaderValue::from_static("Origin"));
+    }
+}
+
 fn should_activate_asr_scheduler(admin_path: &str) -> bool {
     admin_path == "/api/asr/external-volumes"
         || path_is_or_below(admin_path, "/api/asr/tasks")
@@ -212,11 +237,26 @@ impl AdminRouter {
             let mut resp = cors_preflight();
             if admin_path == "/api/rules/share-env/exit" {
                 apply_share_env_exit_cors(&mut resp, origin.as_deref());
+            } else if admin_path == "/api/policy/devices" {
+                apply_local_devices_cors(&mut resp, &req, origin.as_deref(), peer_addr);
             } else if should_apply_cors(&admin_path) {
                 apply_cors_headers(&mut resp, origin.as_deref());
             }
             return resp;
         }
+
+        let devices_cors_allowed = admin_path == "/api/policy/devices"
+            && is_local_admin(&req, peer_addr)
+            && origin.as_deref().is_some_and(|origin_val| {
+                req.headers()
+                    .get("host")
+                    .and_then(|v| v.to_str().ok())
+                    .is_some_and(|host| {
+                        crate::policy::devices::is_allowed_origin_for_local_request(
+                            origin_val, host,
+                        )
+                    })
+            });
 
         let mut resp = if admin_path == "/swagger" {
             swagger::serve_swagger_ui()
@@ -252,6 +292,14 @@ impl AdminRouter {
 
         if admin_path == "/api/rules/share-env/exit" {
             apply_share_env_exit_cors(&mut resp, origin.as_deref());
+        } else if devices_cors_allowed {
+            if let Some(origin_val) = origin.as_deref() {
+                if let Ok(value) = HeaderValue::from_str(origin_val) {
+                    let headers = resp.headers_mut();
+                    headers.insert("Access-Control-Allow-Origin", value);
+                    headers.insert("Vary", HeaderValue::from_static("Origin"));
+                }
+            }
         } else if should_apply_cors(&admin_path) {
             apply_cors_headers(&mut resp, origin.as_deref());
         }

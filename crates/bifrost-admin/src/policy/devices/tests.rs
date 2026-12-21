@@ -212,10 +212,15 @@ async fn invalid_and_conflicting_updates_fail_closed() {
 fn local_admin_origin() {
     for (host, origin, expected) in [
         ("127.0.0.1:8888", "http://127.0.0.1:8888", true),
+        ("127.0.0.1:8888", "https://127.0.0.1:8888", true),
+        ("127.0.0.1:8888", "tauri://localhost", true),
+        ("127.0.0.1:8888", "http://tauri.localhost", true),
+        ("127.0.0.1:8888", "https://tauri.localhost", true),
         ("localhost", "http://localhost", true),
         ("localhost", "http://example.com", false),
         ("example.com", "http://example.com", false),
         ("bad host", "null", false),
+        ("127.0.0.1:8888", "", false),
     ] {
         let req = Request::builder()
             .method(Method::POST)
@@ -227,6 +232,12 @@ fn local_admin_origin() {
         assert_eq!(local_request(&req), expected);
     }
     assert!(!local_request(&Request::new(())));
+
+    let dir = tempfile::tempdir().unwrap();
+    let c = setup(dir.path());
+    assert!(!c.devices.accounts("tuic").is_empty());
+    c.devices.detach("tuic");
+    assert!(c.devices.accounts("tuic").is_empty());
 }
 
 #[test]

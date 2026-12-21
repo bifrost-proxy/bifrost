@@ -251,6 +251,17 @@ impl Http {
         stream: impl AsyncRead + AsyncWrite + Send + Unpin + 'static,
     ) -> io::Result<()> {
         let mut registration = self.register();
+        let stream = match crate::utils::protocol_meter::ingress_traffic_type(self.peer.protocol) {
+            Some(traffic_type) => tokio_util::either::Either::Left(
+                crate::utils::protocol_meter::TypeOnlyMeterStream::new(
+                    stream,
+                    Some(Arc::clone(&self.peer.inspector.state.metrics_collector)),
+                    traffic_type,
+                    true,
+                ),
+            ),
+            None => tokio_util::either::Either::Right(stream),
+        };
         let this: Arc<Self> = self.into();
         let max = this
             .peer
@@ -312,6 +323,15 @@ impl Http {
     async fn request(&self, mut req: Request<Incoming>) -> io::Result<Response<BoxBody>> {
         if !self.allowed(&req) {
             return Ok(rejected());
+        }
+        if let Some(traffic_type) =
+            crate::utils::protocol_meter::ingress_traffic_type(self.peer.protocol)
+        {
+            self.peer
+                .inspector
+                .state
+                .metrics_collector
+                .increment_requests_type_only(traffic_type);
         }
         let ctx = self.context();
         let i = &self.peer.inspector;

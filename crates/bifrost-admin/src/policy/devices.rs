@@ -195,6 +195,9 @@ impl Devices {
             },
         );
     }
+    pub fn detach(&self, protocol: &str) {
+        self.state.write().listeners.remove(protocol);
+    }
     pub fn subscribe(&self) -> watch::Receiver<u64> {
         self.changes.subscribe()
     }
@@ -588,6 +591,29 @@ pub(crate) async fn handle(
     response
 }
 
+pub(crate) fn is_allowed_origin_for_local_request(origin: &str, host: &str) -> bool {
+    let origin_trimmed = origin.trim();
+    if origin_trimmed.is_empty() {
+        return false;
+    }
+    if origin_trimmed.eq_ignore_ascii_case("tauri://localhost")
+        || origin_trimmed.eq_ignore_ascii_case("http://tauri.localhost")
+        || origin_trimmed.eq_ignore_ascii_case("https://tauri.localhost")
+    {
+        return true;
+    }
+    let Ok(authority) = host.trim().parse::<hyper::http::uri::Authority>() else {
+        return false;
+    };
+    if !matches!(authority.host(), "127.0.0.1" | "[::1]" | "localhost") {
+        return false;
+    }
+    let http_origin = format!("http://{}", host.trim());
+    let https_origin = format!("https://{}", host.trim());
+    origin_trimmed.eq_ignore_ascii_case(&http_origin)
+        || origin_trimmed.eq_ignore_ascii_case(&https_origin)
+}
+
 pub(crate) fn local_request<B>(req: &Request<B>) -> bool {
     let headers = req.headers();
     let Some(host) = headers.get("host").and_then(|h| h.to_str().ok()) else {
@@ -597,9 +623,11 @@ pub(crate) fn local_request<B>(req: &Request<B>) -> bool {
         return false;
     };
     matches!(authority.host(), "127.0.0.1" | "[::1]" | "localhost")
-        && headers
-            .get("origin")
-            .is_none_or(|origin| origin == format!("http://{host}").as_str())
+        && headers.get("origin").is_none_or(|origin| {
+            origin
+                .to_str()
+                .is_ok_and(|value| is_allowed_origin_for_local_request(value, host))
+        })
         && (req.method() != Method::POST
             || headers
                 .get("content-type")

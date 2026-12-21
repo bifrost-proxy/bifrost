@@ -48,8 +48,13 @@ function snapshot(overrides: Partial<MetricsSnapshot> = {}): MetricsSnapshot {
     ws: trafficType,
     wss: trafficType,
     h3: trafficType,
-    h3s: trafficType,
     socks5: trafficType,
+    https_proxy: trafficType,
+    shadowsocks: trafficType,
+    trojan: trafficType,
+    hysteria2: trafficType,
+    tuic: trafficType,
+    wireguard: trafficType,
     ...overrides,
   };
 }

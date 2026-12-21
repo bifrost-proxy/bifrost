@@ -1275,7 +1275,16 @@ async fn handle_http_connection(
     let secure = acceptor.is_some();
     let stream = if let Some(acceptor) = acceptor {
         match tokio::time::timeout(Duration::from_secs(10), acceptor.accept(stream)).await {
-            Ok(Ok(tls)) => tokio_util::either::Either::Right(Box::new(tls)),
+            Ok(Ok(tls)) => tokio_util::either::Either::Right(Box::new(
+                crate::utils::protocol_meter::TypeOnlyMeterStream::new(
+                    tls,
+                    admin_state
+                        .as_ref()
+                        .map(|s| Arc::clone(&s.metrics_collector)),
+                    bifrost_admin::TrafficType::HttpsProxy,
+                    true,
+                ),
+            )),
             _ => return,
         }
     } else {
@@ -1296,6 +1305,11 @@ async fn handle_http_connection(
     let service = service_fn(move |mut req: Request<Incoming>| {
         if secure {
             req.extensions_mut().insert(SecureProxy);
+            if let Some(ref state) = admin_state {
+                state
+                    .metrics_collector
+                    .increment_requests_type_only(bifrost_admin::TrafficType::HttpsProxy);
+            }
         }
         let rules = Arc::clone(&rules);
         let tls_config = Arc::clone(&tls_config);

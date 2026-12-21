@@ -22,6 +22,27 @@ pub enum TrafficType {
     Wss,
     H3,
     Socks5,
+    #[serde(rename = "https_proxy")]
+    HttpsProxy,
+    Shadowsocks,
+    Trojan,
+    Hysteria2,
+    Tuic,
+    Wireguard,
+}
+
+impl TrafficType {
+    pub fn from_vpn_protocol(protocol: &str) -> Option<Self> {
+        match protocol.trim().to_ascii_lowercase().as_str() {
+            "https" | "https_proxy" => Some(Self::HttpsProxy),
+            "ss" | "shadowsocks" => Some(Self::Shadowsocks),
+            "trojan" => Some(Self::Trojan),
+            "hysteria2" => Some(Self::Hysteria2),
+            "tuic" => Some(Self::Tuic),
+            "wireguard" => Some(Self::Wireguard),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -61,6 +82,18 @@ pub struct MetricsSnapshot {
     pub wss: TrafficTypeMetrics,
     pub h3: TrafficTypeMetrics,
     pub socks5: TrafficTypeMetrics,
+    #[serde(default)]
+    pub https_proxy: TrafficTypeMetrics,
+    #[serde(default)]
+    pub shadowsocks: TrafficTypeMetrics,
+    #[serde(default)]
+    pub trojan: TrafficTypeMetrics,
+    #[serde(default)]
+    pub hysteria2: TrafficTypeMetrics,
+    #[serde(default)]
+    pub tuic: TrafficTypeMetrics,
+    #[serde(default)]
+    pub wireguard: TrafficTypeMetrics,
 }
 
 #[derive(Default)]
@@ -213,6 +246,12 @@ pub struct MetricsCollector {
     wss: TrafficTypeCounters,
     h3: TrafficTypeCounters,
     socks5: TrafficTypeCounters,
+    https_proxy: TrafficTypeCounters,
+    shadowsocks: TrafficTypeCounters,
+    trojan: TrafficTypeCounters,
+    hysteria2: TrafficTypeCounters,
+    tuic: TrafficTypeCounters,
+    wireguard: TrafficTypeCounters,
 }
 
 fn refresh_process_metrics(system: &mut System, pid: Pid) {
@@ -262,6 +301,12 @@ impl MetricsCollector {
             wss: TrafficTypeCounters::new(),
             h3: TrafficTypeCounters::new(),
             socks5: TrafficTypeCounters::new(),
+            https_proxy: TrafficTypeCounters::new(),
+            shadowsocks: TrafficTypeCounters::new(),
+            trojan: TrafficTypeCounters::new(),
+            hysteria2: TrafficTypeCounters::new(),
+            tuic: TrafficTypeCounters::new(),
+            wireguard: TrafficTypeCounters::new(),
         }
     }
 
@@ -274,6 +319,12 @@ impl MetricsCollector {
             TrafficType::Wss => &self.wss,
             TrafficType::H3 => &self.h3,
             TrafficType::Socks5 => &self.socks5,
+            TrafficType::HttpsProxy => &self.https_proxy,
+            TrafficType::Shadowsocks => &self.shadowsocks,
+            TrafficType::Trojan => &self.trojan,
+            TrafficType::Hysteria2 => &self.hysteria2,
+            TrafficType::Tuic => &self.tuic,
+            TrafficType::Wireguard => &self.wireguard,
         }
     }
 
@@ -352,6 +403,47 @@ impl MetricsCollector {
             .bytes_received
             .fetch_add(bytes, Ordering::Relaxed);
         self.record_realtime(0, 0, bytes);
+        self.invalidate_cached_snapshot();
+    }
+
+    pub fn increment_requests_type_only(&self, traffic_type: TrafficType) {
+        self.get_counters(traffic_type)
+            .requests
+            .fetch_add(1, Ordering::Relaxed);
+        self.invalidate_cached_snapshot();
+    }
+
+    pub fn increment_connections_type_only(&self, traffic_type: TrafficType) {
+        self.get_counters(traffic_type)
+            .active_connections
+            .fetch_add(1, Ordering::Relaxed);
+        self.invalidate_cached_snapshot();
+    }
+
+    pub fn decrement_connections_type_only(&self, traffic_type: TrafficType) {
+        self.get_counters(traffic_type)
+            .active_connections
+            .fetch_sub(1, Ordering::Relaxed);
+        self.invalidate_cached_snapshot();
+    }
+
+    pub fn add_bytes_sent_type_only(&self, traffic_type: TrafficType, bytes: u64) {
+        if bytes == 0 {
+            return;
+        }
+        self.get_counters(traffic_type)
+            .bytes_sent
+            .fetch_add(bytes, Ordering::Relaxed);
+        self.invalidate_cached_snapshot();
+    }
+
+    pub fn add_bytes_received_type_only(&self, traffic_type: TrafficType, bytes: u64) {
+        if bytes == 0 {
+            return;
+        }
+        self.get_counters(traffic_type)
+            .bytes_received
+            .fetch_add(bytes, Ordering::Relaxed);
         self.invalidate_cached_snapshot();
     }
 
@@ -525,6 +617,12 @@ impl MetricsCollector {
             wss: self.wss.to_metrics(),
             h3: self.h3.to_metrics(),
             socks5: self.socks5.to_metrics(),
+            https_proxy: self.https_proxy.to_metrics(),
+            shadowsocks: self.shadowsocks.to_metrics(),
+            trojan: self.trojan.to_metrics(),
+            hysteria2: self.hysteria2.to_metrics(),
+            tuic: self.tuic.to_metrics(),
+            wireguard: self.wireguard.to_metrics(),
         };
 
         *self.cached_snapshot.snapshot.write() = Some(snapshot.clone());
@@ -958,5 +1056,66 @@ mod tests {
         let snapshot = collector.get_current();
         assert_eq!(snapshot.active_connections, 2);
         assert_eq!(snapshot.ws.active_connections, 0);
+    }
+
+    #[test]
+    fn test_vpn_and_https_proxy_traffic_types_track_without_double_counting_totals() {
+        let collector = MetricsCollector::new(10);
+        assert_eq!(
+            TrafficType::from_vpn_protocol("https"),
+            Some(TrafficType::HttpsProxy)
+        );
+        assert_eq!(
+            TrafficType::from_vpn_protocol("ss"),
+            Some(TrafficType::Shadowsocks)
+        );
+        assert_eq!(
+            TrafficType::from_vpn_protocol("trojan"),
+            Some(TrafficType::Trojan)
+        );
+        assert_eq!(
+            TrafficType::from_vpn_protocol("hysteria2"),
+            Some(TrafficType::Hysteria2)
+        );
+        assert_eq!(
+            TrafficType::from_vpn_protocol("tuic"),
+            Some(TrafficType::Tuic)
+        );
+        assert_eq!(
+            TrafficType::from_vpn_protocol("wireguard"),
+            Some(TrafficType::Wireguard)
+        );
+        assert_eq!(TrafficType::from_vpn_protocol("unknown"), None);
+
+        collector.increment_requests_by_type(TrafficType::Shadowsocks);
+        collector.increment_connections_by_type(TrafficType::Shadowsocks);
+        collector.add_bytes_sent_by_type(TrafficType::Shadowsocks, 128);
+        collector.add_bytes_received_by_type(TrafficType::Shadowsocks, 256);
+
+        collector.increment_requests_type_only(TrafficType::HttpsProxy);
+        collector.increment_connections_type_only(TrafficType::HttpsProxy);
+        collector.add_bytes_sent_type_only(TrafficType::HttpsProxy, 0);
+        collector.add_bytes_sent_type_only(TrafficType::HttpsProxy, 64);
+        collector.add_bytes_received_type_only(TrafficType::HttpsProxy, 0);
+        collector.add_bytes_received_type_only(TrafficType::HttpsProxy, 32);
+
+        let snapshot = collector.get_current();
+        assert_eq!(snapshot.total_requests, 1);
+        assert_eq!(snapshot.active_connections, 1);
+        assert_eq!(snapshot.shadowsocks.requests, 1);
+        assert_eq!(snapshot.shadowsocks.active_connections, 1);
+        assert_eq!(snapshot.shadowsocks.bytes_sent, 128);
+        assert_eq!(snapshot.shadowsocks.bytes_received, 256);
+        assert_eq!(snapshot.https_proxy.requests, 1);
+        assert_eq!(snapshot.https_proxy.active_connections, 1);
+        assert_eq!(snapshot.https_proxy.bytes_sent, 64);
+        assert_eq!(snapshot.https_proxy.bytes_received, 32);
+
+        collector.decrement_connections_type_only(TrafficType::HttpsProxy);
+        collector.decrement_connections_by_type(TrafficType::Shadowsocks);
+        let after = collector.get_current();
+        assert_eq!(after.active_connections, 0);
+        assert_eq!(after.https_proxy.active_connections, 0);
+        assert_eq!(after.shadowsocks.active_connections, 0);
     }
 }

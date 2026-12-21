@@ -217,6 +217,9 @@ pub async fn handle_config(
             json_response(&state.vpn_listeners.snapshot())
         }
         "/api/config/vpn/quic/diagnose" => crate::vpn::health::handle(req, state).await,
+        "/api/config/vpn/listeners/manage" | "/api/config/vpn/listeners/manage/" => {
+            crate::vpn::handle_manage(req, state).await
+        }
         "/api/config/vpn/quic" | "/api/config/vpn/quic/" => {
             crate::vpn::quic::handle(req, state).await
         }
@@ -2698,6 +2701,8 @@ mod coverage_boost_v2 {
         let live = state
             .vpn_listeners
             .register("tuic", "[::]:7443".parse().unwrap());
+        assert!(state.vpn_listeners.has_port(7443));
+        assert!(!state.vpn_listeners.has_port(19999));
         drop(old);
         assert_eq!(
             snapshot(),
@@ -2705,6 +2710,24 @@ mod coverage_boost_v2 {
         );
         drop(live);
         assert_eq!(snapshot(), serde_json::json!([]));
+
+        let manage_url = format!("{listeners}/manage");
+        let manage_body: serde_json::Value =
+            client.get(&manage_url).call().unwrap().into_json().unwrap();
+        assert_eq!(manage_body["manageable"], serde_json::json!(false));
+        assert_eq!(manage_body["listeners"].as_array().unwrap().len(), 6);
+        assert_eq!(
+            put_json(
+                &manage_url,
+                serde_json::json!({"protocol":"tuic","enabled":true})
+            )
+            .status(),
+            409
+        );
+        assert!(matches!(
+            client.post(&manage_url).call(),
+            Err(ureq::Error::Status(405, _))
+        ));
         assert!(matches!(
             client.post(&listeners).call(),
             Err(ureq::Error::Status(405, _))

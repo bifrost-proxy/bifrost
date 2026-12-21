@@ -217,17 +217,23 @@ test("protocol status separates live sockets, inactive ports and refresh errors"
   page,
 }) => {
   const path = "**/api/config/vpn/listeners";
+  const managePath = "**/api/config/vpn/listeners/manage";
   await page.goto("/_bifrost/settings?tab=proxy");
   const card = page.getByTestId("protocol-listeners");
   await expect(card).toBeVisible();
+  const mainRow = card.getByRole("row").filter({ hasText: /Main Proxy|主代理/ });
+  await expect(mainRow).toBeVisible();
+  await expect(card.getByTestId("listener-switch-main")).toBeDisabled();
   const row = card.getByRole("row").filter({ hasText: "TUIC" });
   await expect(row).toContainText("QUIC / UDP");
   if (process.env.BIFROST_UI_TEST_VPN === "1") {
-    await expect(card.getByText("Listening", { exact: true })).toHaveCount(6);
+    await expect(card.getByText("Listening", { exact: true })).toHaveCount(7);
     const settings = await (
       await page.request.get("/_bifrost/api/config/vpn")
     ).json();
-    await expect(row).toContainText(String(settings.ports.tuic_port));
+    await expect(card.getByTestId("listener-port-tuic")).toHaveValue(
+      String(settings.ports.tuic_port),
+    );
     await expect(row).toContainText("127.0.0.1");
   }
   await page.emulateMedia({ colorScheme: "dark" });
@@ -241,10 +247,155 @@ test("protocol status separates live sockets, inactive ports and refresh errors"
   await page.route(path, (route) =>
     route.fulfill({ json: [{ protocol: "tuic", address: "::", port: 18446 }] }),
   );
+  await page.route(managePath, (route) =>
+    route.fulfill({
+      json: {
+        manageable: true,
+        bind: "0.0.0.0",
+        main_port: 9900,
+        main_port_editable: true,
+        listeners: [
+          { protocol: "https", port: 8443, enabled: false, listening: false, address: null, env_override: false },
+          { protocol: "tuic", port: 18446, enabled: true, listening: true, address: "::", env_override: false },
+          { protocol: "hysteria2", port: 8445, enabled: false, listening: false, address: null, env_override: false },
+          { protocol: "wireguard", port: 51820, enabled: false, listening: false, address: null, env_override: false },
+          { protocol: "trojan", port: 8444, enabled: false, listening: false, address: null, env_override: false },
+          { protocol: "ss", port: 8388, enabled: false, listening: false, address: null, env_override: false },
+        ],
+      },
+    }),
+  );
   await refresh();
-  await expect(row).toContainText("18446");
+  await expect(card.getByTestId("listener-port-tuic")).toHaveValue("18446");
   await expect(card.getByText("Inactive", { exact: true })).toHaveCount(5);
-  await expect(card.getByText("Listening", { exact: true })).toHaveCount(1);
+  await expect(card.getByText("Listening", { exact: true })).toHaveCount(2);
+});
+
+test("unified protocol listeners toggle on/off, edit ports, guide empty devices, and display all observation protocols in light and dark themes", async ({
+  page,
+}) => {
+  let managedState = {
+    manageable: true,
+    bind: "127.0.0.1",
+    main_port: 9900,
+    main_port_editable: true,
+    listeners: [
+      { protocol: "https", port: 8443, enabled: false, listening: false, address: null as string | null, env_override: false },
+      { protocol: "tuic", port: 8446, enabled: false, listening: false, address: null as string | null, env_override: false },
+      { protocol: "hysteria2", port: 8445, enabled: false, listening: false, address: null as string | null, env_override: false },
+      { protocol: "wireguard", port: 51820, enabled: false, listening: false, address: null as string | null, env_override: false },
+      { protocol: "trojan", port: 8444, enabled: false, listening: false, address: null as string | null, env_override: false },
+      { protocol: "ss", port: 8388, enabled: false, listening: false, address: null as string | null, env_override: false },
+    ],
+  };
+  await page.route("**/api/config/vpn/listeners", (route) => {
+    const live = managedState.listeners
+      .filter((item) => item.listening && item.address)
+      .map((item) => ({
+        protocol: item.protocol,
+        address: item.address,
+        port: item.port,
+      }));
+    return route.fulfill({ json: live });
+  });
+  await page.route("**/api/config/vpn/listeners/manage", async (route) => {
+    if (route.request().method() === "PUT") {
+      const body = route.request().postDataJSON() as {
+        protocol: string;
+        enabled?: boolean;
+        port?: number;
+      };
+      if (body.port === 9900) {
+        return route.fulfill({
+          status: 409,
+          json: { error: "Port conflicts with main proxy" },
+        });
+      }
+      managedState = {
+        ...managedState,
+        listeners: managedState.listeners.map((item) => {
+          if (item.protocol !== body.protocol) return item;
+          const nextEnabled = body.enabled ?? item.enabled;
+          return {
+            ...item,
+            enabled: nextEnabled,
+            listening: nextEnabled,
+            address: nextEnabled ? "127.0.0.1" : null,
+            port: body.port ?? item.port,
+          };
+        }),
+      };
+    }
+    return route.fulfill({ json: managedState });
+  });
+
+  await page.goto("/_bifrost/settings?tab=proxy");
+  const card = page.getByTestId("protocol-listeners");
+  await expect(card).toBeVisible();
+  await expect(card.getByTestId("listener-switch-main")).toBeDisabled();
+  await expect(card.getByTestId("listener-port-main")).toBeEnabled();
+
+  await card.getByTestId("listener-switch-tuic").click();
+  await expect(card.getByTestId("listener-switch-tuic")).toHaveAttribute(
+    "aria-checked",
+    "true",
+  );
+  await expect(
+    card.getByRole("row").filter({ hasText: "TUIC" }).getByText("Listening"),
+  ).toBeVisible();
+
+  await card.getByTestId("listener-port-tuic").fill("9900");
+  await card.getByTestId("listener-apply-tuic").click();
+  await expect(card.getByText(/Port conflicts with main proxy/)).toBeVisible();
+
+  await card.getByTestId("listener-port-tuic").fill("18446");
+  await card.getByTestId("listener-apply-tuic").click();
+  await expect(card.getByTestId("listener-port-tuic")).toHaveValue("18446");
+
+  await page.emulateMedia({ colorScheme: "dark" });
+  await card.getByTestId("listener-switch-tuic").click();
+  await expect(card.getByTestId("listener-switch-tuic")).toHaveAttribute(
+    "aria-checked",
+    "false",
+  );
+
+  await page.route("**/api/policy/devices", (route) =>
+    route.fulfill({ json: { revision: 0, listeners: [], rows: [] } }),
+  );
+  await page.goto("/_bifrost/settings?tab=policy");
+  await expect(
+    page.getByText(/Enable a VPN listener to create accounts|启用 VPN 监听后即可新建账号/),
+  ).toBeVisible();
+  await expect(
+    page.getByText(/Bifrost core is starting|Bifrost 核心正在启动/),
+  ).toHaveCount(0);
+
+  await page.goto("/_bifrost/settings?tab=metrics&view=breakdown");
+  const breakdown = page.getByTestId("metrics-breakdown");
+  await expect(breakdown).toBeVisible();
+  for (const label of [
+    "HTTP",
+    "HTTPS",
+    "Tunnel",
+    "WS",
+    "WSS",
+    "H3",
+    "SOCKS5",
+    "HTTPS Proxy",
+    "Shadowsocks",
+    "Trojan",
+    "Hysteria 2",
+    "TUIC",
+    "WireGuard",
+  ]) {
+    await expect(
+      breakdown.getByRole("cell", { name: label, exact: true }),
+    ).toBeVisible();
+  }
+  await page.emulateMedia({ colorScheme: "light" });
+  await expect(
+    breakdown.getByRole("cell", { name: "WireGuard", exact: true }),
+  ).toBeVisible();
 });
 
 test("existing startup account keeps read-only controls and re-exports after publishing", async ({
