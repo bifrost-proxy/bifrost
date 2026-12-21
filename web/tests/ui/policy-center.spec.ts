@@ -464,3 +464,100 @@ test("existing startup account keeps read-only controls and re-exports after pub
       .getByRole("button", { name: /QR & files$/ }),
   ).toBeDisabled();
 });
+
+test("device QR modal auto-generates with detected LAN IP and switches candidates in light and dark themes", async ({
+  page,
+}) => {
+  const exportedHosts: string[] = [];
+  await page.route("**/api/policy/devices", async (route) => {
+    if (route.request().method() === "POST") {
+      const body = route.request().postDataJSON() as {
+        action: string;
+        host?: string;
+      };
+      if (body.action === "export") {
+        exportedHosts.push(body.host ?? "");
+        if (body.host === "bifrost.local") {
+          return route.fulfill({
+            status: 400,
+            json: {
+              error:
+                "Server address cannot use .local, .invalid, or localhost; enter a reachable LAN/public IP or DNS hostname",
+            },
+          });
+        }
+        return route.fulfill({
+          json: {
+            config: { outbounds: [{ tag: "gateway", server: body.host }] },
+            bpf: "AwH/",
+            frames: ["frame-1", "frame-2"],
+          },
+        });
+      }
+    }
+    return route.fulfill({
+      json: {
+        revision: 1,
+        local_ips: ["192.168.8.48", "192.168.8.68"],
+        listeners: [
+          {
+            protocol: "tuic",
+            host: "192.168.8.48",
+            port: 8446,
+            supported: true,
+          },
+        ],
+        rows: [
+          {
+            id: "device-iphone-1",
+            protocol: "tuic",
+            name: "iPhone",
+            target: "auto",
+            managed: true,
+            export_blocked: null,
+            enabled: true,
+            available: true,
+            online: false,
+            last: null,
+            ip: null,
+            up: 0,
+            down: 0,
+          },
+        ],
+      },
+    });
+  });
+
+  await page.goto("/_bifrost/settings?tab=policy");
+  const row = page.getByRole("row").filter({ hasText: "iPhone" });
+  await row.getByRole("button", { name: /QR & files|扫码 \/ 下载/ }).click();
+
+  const dialog = page.getByRole("dialog");
+  await expect(dialog.getByLabel(/Server address|服务器地址/)).toHaveValue(
+    "192.168.8.48",
+  );
+  await expect(dialog.getByText(/^1 \/ 2$|^2 \/ 2$/)).toBeVisible();
+  await expect(
+    dialog.getByTestId("device-export-host-option-192.168.8.68"),
+  ).toBeVisible();
+
+  await page.emulateMedia({ colorScheme: "dark" });
+  await dialog.getByTestId("device-export-host-option-192.168.8.68").click();
+  await expect(dialog.getByLabel(/Server address|服务器地址/)).toHaveValue(
+    "192.168.8.68",
+  );
+  await expect(dialog.getByText(/^1 \/ 2$|^2 \/ 2$/)).toBeVisible();
+
+  await dialog.getByLabel(/Server address|服务器地址/).fill("bifrost.local");
+  await dialog
+    .getByRole("button", { name: /Generate profile|生成配置/ })
+    .click();
+  await expect(
+    dialog.getByText(/Server address cannot use \.local/),
+  ).toBeVisible();
+  expect(exportedHosts).toEqual([
+    "192.168.8.48",
+    "192.168.8.68",
+    "bifrost.local",
+  ]);
+});

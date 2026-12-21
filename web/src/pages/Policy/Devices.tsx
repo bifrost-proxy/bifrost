@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Link } from "react-router-dom";
 import {
   Alert,
@@ -28,6 +28,7 @@ import {
   changeDevice,
   exportDevice,
   profileFile,
+  suggestedDeviceHosts,
   type Accounts,
   type Device,
   type Profile,
@@ -62,20 +63,28 @@ function download(profile: Profile, row: Device, format: "json" | "bpf") {
 function ImportProfile({
   row,
   host,
+  localIps,
   revision,
 }: {
   row: Device;
   host: string;
+  localIps: string[];
   revision: number;
 }) {
   const { locale } = useI18n();
   const l = (en: string, zh: string) => (locale === "zh-CN" ? zh : en);
-  const [server, setServer] = useState(host);
+  const candidates = useMemo(
+    () => suggestedDeviceHosts(host, localIps),
+    [host, localIps],
+  );
+  const [initialAutoServer] = useState(() => candidates[0] ?? "");
+  const [server, setServer] = useState(initialAutoServer);
   const [profile, setProfile] = useState<Profile>();
   const [loading, setLoading] = useState(false);
   const [frame, setFrame] = useState(0);
   const [paused, setPaused] = useState(false);
   const [error, setError] = useState("");
+  const exportSeq = useRef(0);
   useEffect(() => {
     if (!profile || paused) return;
     const timer = setInterval(
@@ -84,18 +93,58 @@ function ImportProfile({
     );
     return () => clearInterval(timer);
   }, [profile, paused]);
-  async function generate() {
+  const generate = useCallback(
+    async (targetServer: string) => {
+      const trimmed = targetServer.trim();
+      if (!trimmed) return;
+      const requestId = ++exportSeq.current;
+      setLoading(true);
+      setError("");
+      try {
+        const nextProfile = await exportDevice(revision, row, trimmed);
+        if (exportSeq.current !== requestId) return;
+        setProfile(nextProfile);
+        setFrame(0);
+        setPaused(false);
+      } catch (err) {
+        if (exportSeq.current !== requestId) return;
+        setProfile(undefined);
+        setError(getApiErrorPayload(err).message);
+      } finally {
+        if (exportSeq.current === requestId) {
+          setLoading(false);
+        }
+      }
+    },
+    [revision, row],
+  );
+  useEffect(() => {
+    if (!initialAutoServer) return;
+    let cancelled = false;
+    const requestId = ++exportSeq.current;
     setLoading(true);
     setError("");
-    try {
-      setProfile(await exportDevice(revision, row, server.trim()));
-      setFrame(0);
-    } catch (e) {
-      setError(getApiErrorPayload(e).message);
-    } finally {
-      setLoading(false);
-    }
-  }
+    void exportDevice(revision, row, initialAutoServer)
+      .then((nextProfile) => {
+        if (cancelled || exportSeq.current !== requestId) return;
+        setProfile(nextProfile);
+        setFrame(0);
+        setPaused(false);
+      })
+      .catch((err) => {
+        if (cancelled || exportSeq.current !== requestId) return;
+        setProfile(undefined);
+        setError(getApiErrorPayload(err).message);
+      })
+      .finally(() => {
+        if (!cancelled && exportSeq.current === requestId) {
+          setLoading(false);
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [initialAutoServer, revision, row]);
   return (
     <Flex vertical gap={14}>
       <Alert
@@ -117,24 +166,75 @@ function ImportProfile({
       <Space.Compact block>
         <Input
           aria-label={l("Server address", "服务器地址")}
-          disabled={loading}
           value={server}
-          placeholder={l("Public IP or hostname", "服务器公网 IP 或域名")}
-          onChange={(e) => {
-            setServer(e.target.value);
+          placeholder={l(
+            "LAN/public IP or hostname",
+            "局域网 / 公网 IP 或域名",
+          )}
+          onChange={(event) => {
+            exportSeq.current++;
+            setLoading(false);
+            setError("");
+            setServer(event.target.value);
             setProfile(undefined);
           }}
+          onPressEnter={() => void generate(server)}
         />
         <Button
           type="primary"
           loading={loading}
           disabled={!server.trim()}
-          onClick={generate}
+          onClick={() => void generate(server)}
         >
           {l("Generate profile", "生成配置")}
         </Button>
       </Space.Compact>
+      {candidates.length > 0 ? (
+        <Flex
+          vertical
+          gap={6}
+          data-testid="device-export-host-options"
+        >
+          <Flex wrap gap={6} align="center">
+            <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+              {l("Detected addresses:", "可选地址：")}
+            </Typography.Text>
+            {candidates.map((candidate) => (
+              <Button
+                key={candidate}
+                size="small"
+                type={server.trim() === candidate ? "primary" : "default"}
+                data-testid={`device-export-host-option-${candidate}`}
+                onClick={() => {
+                  setServer(candidate);
+                  void generate(candidate);
+                }}
+              >
+                {candidate}
+              </Button>
+            ))}
+          </Flex>
+          <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+            {l(
+              "Auto-selected for instant QR scanning. Pick another local IP or enter a public IP / DNS domain for remote access.",
+              "已自动选中默认地址并生成二维码；如需切换网卡或公网访问，可点选上方地址或手动输入。",
+            )}
+          </Typography.Text>
+        </Flex>
+      ) : (
+        <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+          {l(
+            "Enter a reachable LAN/public IP or DNS domain to generate the sing-box profile.",
+            "请输入手机可访问的局域网 / 公网 IP 或域名以生成 sing-box 配置。",
+          )}
+        </Typography.Text>
+      )}
       {error && <Alert type="error" title={error} />}
+      {loading && !profile && (
+        <Typography.Text type="secondary">
+          {l("Generating QR code...", "正在生成二维码...")}
+        </Typography.Text>
+      )}
       {profile && (
         <Flex vertical align="center" gap={10}>
           <Typography.Text>
@@ -615,6 +715,7 @@ export default function Devices({ nodes }: { nodes: string[] }) {
           <ImportProfile
             row={current.row}
             host={source?.host ?? ""}
+            localIps={data?.local_ips ?? []}
             revision={current.revision}
           />
         )}

@@ -89,12 +89,34 @@ struct Listener {
     endpoint: Endpoint,
     bootstrap: Vec<Account>,
 }
+
+fn is_preferred_default_host(host: &str) -> bool {
+    let trimmed = host.trim();
+    if trimmed.is_empty() || export::is_unresolvable_sing_box_host(trimmed) {
+        return false;
+    }
+    if let Ok(ip) = trimmed.parse::<IpAddr>() {
+        return !ip.is_loopback() && !ip.is_unspecified() && !ip.is_multicast();
+    }
+    host_valid(trimmed)
+}
+
 impl Listener {
-    fn host(&self) -> &str {
-        match &self.endpoint {
-            Endpoint::Tls { name, .. } => name,
-            _ => "",
+    fn default_host<'a>(&'a self, local_ips: &'a [String]) -> &'a str {
+        if let Endpoint::Tls { name, .. } = &self.endpoint {
+            let trimmed = name.trim();
+            if is_preferred_default_host(trimmed) {
+                return trimmed;
+            }
+            if let Some(local_ip) = local_ips.first() {
+                return local_ip.as_str();
+            }
+            if trimmed.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback()) {
+                return trimmed;
+            }
+            return "";
         }
+        local_ips.first().map(String::as_str).unwrap_or("")
     }
     fn has_startup(&self, id: &str) -> bool {
         self.bootstrap.iter().any(|a| a.id == id)
@@ -338,6 +360,14 @@ impl State {
     }
 
     fn list(&self, doc: &Document) -> Value {
+        let local_ips: Vec<String> = crate::network::get_effective_local_ips()
+            .into_iter()
+            .map(|info| info.ip)
+            .collect();
+        self.list_with_local_ips(doc, &local_ips)
+    }
+
+    fn list_with_local_ips(&self, doc: &Document, local_ips: &[String]) -> Value {
         let mut rows = vec![];
         let mut listeners = vec![];
         let mut add = |protocol: &str,
@@ -358,7 +388,7 @@ impl State {
         };
         for (p, l) in &self.listeners {
             listeners.push(
-                json!({"protocol":p,"host":l.host(),"port":l.port,"supported":self.listener(p).is_ok()}),
+                json!({"protocol":p,"host":l.default_host(local_ips),"port":l.port,"supported":self.listener(p).is_ok()}),
             );
             for a in &l.bootstrap {
                 let b = doc
@@ -393,7 +423,7 @@ impl State {
                 conflict.then_some("conflict"),
             );
         }
-        json!({"revision":self.store.revision,"listeners":listeners,"rows":rows})
+        json!({"revision":self.store.revision,"local_ips":local_ips,"listeners":listeners,"rows":rows})
     }
     fn listener(&self, p: &str) -> Result<&Listener, String> {
         if p == "wireguard" && !self.listeners.contains_key("tuic") {

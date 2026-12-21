@@ -19,7 +19,7 @@
 | [admin-https.md](./admin-https.md) | 直连管理 HTTPS | 3 | 专用 CA、远程鉴权、浏览器与代理共存 |
 | [policy-center.md](./policy-center.md) | 策略中心 | 2 | WebUI 发布回滚、CLI 订阅与加密入口身份隔离 |
 | [account-policy.md](./account-policy.md) | 账号策略 | 3 | 设置纵向菜单、双账号覆盖、设备订阅与回滚 |
-| [policy-devices.md](./policy-devices.md) | 策略中心设备账号 | 5 | 已有账号扫码与下载、五种协议授权、撤销、监听状态和端口热切换 |
+| [policy-devices.md](./policy-devices.md) | 策略中心设备账号 | 6 | 已有账号扫码与下载、默认 LAN IP 自动生成二维码回归、五种协议授权、撤销、监听状态和端口热切换 |
 | [tuic-rule-feed.md](./tuic-rule-feed.md) | TUIC 策略下发 | 2 | 隧道内订阅、客户端格式、热更新和鉴权回归 |
 | [remove-chatgpt-web-runner.md](./remove-chatgpt-web-runner.md) | ChatGPT Web Runner 退役 | 3 | 旧配置与 API/CLI 拒绝、数据保留、显式迁移、UI 入口消失及其他 Runner 回归。 |
 | [im-gateway-external-cli-chat-gateway.md](./im-gateway-external-cli-chat-gateway.md) | Agent Custom Runner / Chat Gateway | 75 | 支持的 Runner、配置与会话回归；已移除退役浏览器 Runner 的场景。 |

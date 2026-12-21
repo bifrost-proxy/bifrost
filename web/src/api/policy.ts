@@ -128,6 +128,7 @@ export interface Device {
 }
 export interface Accounts {
   revision: number;
+  local_ips?: string[];
   listeners: {
     protocol: string;
     host: string;
@@ -135,6 +136,21 @@ export interface Accounts {
     supported: boolean;
   }[];
   rows: Device[];
+}
+
+export function suggestedDeviceHosts(
+  listenerHost?: string,
+  localIps?: string[],
+): string[] {
+  const hosts: string[] = [];
+  const seen = new Set<string>();
+  for (const candidate of [listenerHost ?? "", ...(localIps ?? [])]) {
+    const trimmed = candidate.trim();
+    if (!trimmed || seen.has(trimmed)) continue;
+    seen.add(trimmed);
+    hosts.push(trimmed);
+  }
+  return hosts;
 }
 export interface Profile {
   config: object;

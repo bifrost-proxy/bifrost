@@ -340,3 +340,218 @@ fn startup_export_rechecks_credentials_and_rejects_ambiguous_ids() {
         .count();
     assert_eq!(conflicts, 2);
 }
+
+#[test]
+fn default_host_avoids_local_placeholder_and_uses_lan_ips() {
+    let dir = tempfile::tempdir().unwrap();
+    let center = Arc::new(Center::open(dir.path()));
+    center.devices.attach(
+        "tuic",
+        8446,
+        Endpoint::Tls {
+            name: "bifrost.local".into(),
+            ca: "ca-pem".into(),
+        },
+        vec![],
+    );
+    center.devices.attach(
+        "hysteria2",
+        8445,
+        Endpoint::Tls {
+            name: "43.160.209.254".into(),
+            ca: "ca-pem".into(),
+        },
+        vec![],
+    );
+    center.devices.attach(
+        "trojan",
+        8444,
+        Endpoint::Tls {
+            name: "vpn.example.org".into(),
+            ca: "ca-pem".into(),
+        },
+        vec![],
+    );
+    center.devices.attach(
+        "ss",
+        8388,
+        Endpoint::Shadowsocks {
+            method: "2022-blake3-aes-128-gcm".into(),
+            identity: "identity".into(),
+        },
+        vec![],
+    );
+    center.devices.attach(
+        "wireguard",
+        51820,
+        Endpoint::Wireguard {
+            public_key: "public".into(),
+            reserved: vec![],
+        },
+        vec![],
+    );
+
+    let doc = Document::default();
+    let state = center.devices.state.read();
+    let lan_ips = vec!["192.168.8.48".to_string(), "192.168.8.68".to_string()];
+    let listed = state.list_with_local_ips(&doc, &lan_ips);
+    assert_eq!(listed["local_ips"], json!(lan_ips));
+    let host_for = |value: &Value, proto: &str| -> String {
+        value["listeners"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["protocol"] == proto)
+            .unwrap()["host"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+    assert_eq!(host_for(&listed, "tuic"), "192.168.8.48");
+    assert_eq!(host_for(&listed, "hysteria2"), "43.160.209.254");
+    assert_eq!(host_for(&listed, "trojan"), "vpn.example.org");
+    assert_eq!(host_for(&listed, "ss"), "192.168.8.48");
+    assert_eq!(host_for(&listed, "wireguard"), "192.168.8.48");
+
+    let listed_no_lan = state.list_with_local_ips(&doc, &[]);
+    assert_eq!(listed_no_lan["local_ips"], json!([]));
+    assert_eq!(host_for(&listed_no_lan, "tuic"), "");
+    assert_eq!(host_for(&listed_no_lan, "ss"), "");
+    assert_eq!(host_for(&listed_no_lan, "wireguard"), "");
+    assert_eq!(host_for(&listed_no_lan, "hysteria2"), "43.160.209.254");
+    assert_eq!(host_for(&listed_no_lan, "trojan"), "vpn.example.org");
+    drop(state);
+
+    center.devices.attach(
+        "tuic",
+        8446,
+        Endpoint::Tls {
+            name: "127.0.0.1".into(),
+            ca: "ca-pem".into(),
+        },
+        vec![],
+    );
+    let state = center.devices.state.read();
+    assert_eq!(
+        host_for(&state.list_with_local_ips(&doc, &lan_ips), "tuic"),
+        "192.168.8.48"
+    );
+    assert_eq!(
+        host_for(&state.list_with_local_ips(&doc, &[]), "tuic"),
+        "127.0.0.1"
+    );
+    drop(state);
+
+    for non_default in ["", "0.0.0.0", "224.0.0.1", "invalid host"] {
+        center.devices.attach(
+            "tuic",
+            8446,
+            Endpoint::Tls {
+                name: non_default.into(),
+                ca: "ca-pem".into(),
+            },
+            vec![],
+        );
+        let state = center.devices.state.read();
+        assert_eq!(host_for(&state.list_with_local_ips(&doc, &[]), "tuic"), "");
+    }
+}
+
+#[test]
+fn export_rejects_unresolvable_local_hosts_and_preserves_tls_sni_for_lan_ip() {
+    let dir = tempfile::tempdir().unwrap();
+    let center = Arc::new(Center::open(dir.path()));
+    center.devices.attach(
+        "tuic",
+        8446,
+        Endpoint::Tls {
+            name: "bifrost.local".into(),
+            ca: "ca-pem".into(),
+        },
+        vec![],
+    );
+    let created = apply(
+        &center,
+        json!({"action":"create","name":"iPhone","protocol":"tuic","target":"auto"}),
+    )
+    .unwrap();
+    let id = created["rows"].as_array().unwrap()[0]["id"]
+        .as_str()
+        .unwrap();
+
+    for bad_host in [
+        "bifrost.local",
+        "BIFROST.LOCAL",
+        "macbook.local",
+        "local",
+        "rules.bifrost.invalid",
+        "invalid",
+        "localhost",
+        "sub.localhost",
+    ] {
+        let err = apply(&center, json!({"action":"export","id":id,"host":bad_host})).unwrap_err();
+        assert!(
+            err.contains(".local, .invalid, or localhost"),
+            "expected clear error for {bad_host}, got: {err}"
+        );
+    }
+
+    for invalid_host in ["", "   ", "0.0.0.0", "224.0.0.1", "user@host"] {
+        let err = apply(
+            &center,
+            json!({"action":"export","id":id,"host":invalid_host}),
+        )
+        .unwrap_err();
+        assert_eq!(err, "Invalid server host", "host={invalid_host}");
+    }
+
+    let exported = apply(
+        &center,
+        json!({"action":"export","id":id,"host":" 192.168.8.48 "}),
+    )
+    .unwrap();
+    let outbound = &exported["config"]["outbounds"][1];
+    assert_eq!(outbound["server"], "192.168.8.48");
+    assert_eq!(outbound["tls"]["server_name"], "bifrost.local");
+    assert_eq!(outbound["tls"]["certificate"], "ca-pem");
+
+    let loopback = apply(
+        &center,
+        json!({"action":"export","id":id,"host":"127.0.0.1"}),
+    )
+    .unwrap();
+    assert_eq!(loopback["config"]["outbounds"][1]["server"], "127.0.0.1");
+    assert_eq!(
+        loopback["config"]["outbounds"][1]["tls"]["server_name"],
+        "bifrost.local"
+    );
+
+    let mut doc = super::super::tests::fixture();
+    doc.bindings.push(Binding {
+        protocol: "tuic".into(),
+        user: "startup-phone".into(),
+        target: "auto".into(),
+        device: "iPhone".into(),
+    });
+    center.publish(0, doc).unwrap();
+    center.devices.attach(
+        "tuic",
+        8446,
+        Endpoint::Tls {
+            name: "bifrost.local".into(),
+            ca: "ca-pem".into(),
+        },
+        vec![("startup-phone".into(), "startup-secret".into())],
+    );
+    let startup_err = apply(
+        &center,
+        json!({
+            "action": "export_startup",
+            "protocol": "tuic",
+            "id": "startup-phone",
+            "host": "bifrost.local"
+        }),
+    )
+    .unwrap_err();
+    assert!(startup_err.contains(".local, .invalid, or localhost"));
+}
