@@ -258,16 +258,49 @@ fn process_parent_is_systemd(pid: u32) -> bool {
 }
 
 #[cfg(any(target_os = "linux", test))]
+pub fn parse_systemd_main_pid(output: &str) -> Option<u32> {
+    output.trim().parse::<u32>().ok().filter(|pid| *pid > 0)
+}
+
+#[cfg(target_os = "linux")]
+fn systemd_unit_owns_pid(unit: &str, user_scope: bool, pid: u32) -> bool {
+    let mut command = Command::new("systemctl");
+    if user_scope {
+        command.arg("--user");
+    }
+    let Ok(output) = command
+        .args(["show", "--property=MainPID", "--value", unit])
+        .output()
+    else {
+        return false;
+    };
+    output.status.success()
+        && parse_systemd_main_pid(&String::from_utf8_lossy(&output.stdout)) == Some(pid)
+}
+
+#[cfg(test)]
 pub fn detect_systemd_from(
     invocation_id: Option<&str>,
     cgroup_content: Option<&str>,
 ) -> Option<RuntimeServiceManager> {
+    detect_systemd_from_with_owner(invocation_id, cgroup_content, |_, _| true)
+}
+
+#[cfg(any(target_os = "linux", test))]
+pub fn detect_systemd_from_with_owner(
+    invocation_id: Option<&str>,
+    cgroup_content: Option<&str>,
+    unit_owns_pid: impl FnOnce(&str, bool) -> bool,
+) -> Option<RuntimeServiceManager> {
     if let Some((unit, user_scope)) = cgroup_content.and_then(parse_systemd_cgroup) {
-        return Some(RuntimeServiceManager {
-            kind: ServiceManagerKind::Systemd,
-            unit: Some(unit),
-            user_scope,
-        });
+        if unit_owns_pid(&unit, user_scope) {
+            return Some(RuntimeServiceManager {
+                kind: ServiceManagerKind::Systemd,
+                unit: Some(unit),
+                user_scope,
+            });
+        }
+        return None;
     }
     let has_invocation = invocation_id.is_some_and(|value| !value.trim().is_empty());
     has_invocation.then_some(RuntimeServiceManager {
@@ -280,12 +313,17 @@ pub fn detect_systemd_from(
 pub fn detect_current_service_manager() -> Option<RuntimeServiceManager> {
     #[cfg(target_os = "linux")]
     {
-        if !process_parent_is_systemd(std::process::id()) {
+        let pid = std::process::id();
+        if !process_parent_is_systemd(pid) {
             return None;
         }
         let invocation_id = std::env::var("INVOCATION_ID").ok();
         let cgroup = fs::read_to_string("/proc/self/cgroup").ok();
-        detect_systemd_from(invocation_id.as_deref(), cgroup.as_deref())
+        detect_systemd_from_with_owner(
+            invocation_id.as_deref(),
+            cgroup.as_deref(),
+            |unit, user_scope| systemd_unit_owns_pid(unit, user_scope, pid),
+        )
     }
     #[cfg(not(target_os = "linux"))]
     {
@@ -318,7 +356,9 @@ pub fn resolve_pid_service_manager(
             return None;
         }
         let cgroup = fs::read_to_string(format!("/proc/{pid}/cgroup")).ok();
-        detect_systemd_from(None, cgroup.as_deref())
+        detect_systemd_from_with_owner(None, cgroup.as_deref(), |unit, user_scope| {
+            systemd_unit_owns_pid(unit, user_scope, pid)
+        })
     }
     #[cfg(not(target_os = "linux"))]
     {
@@ -794,6 +834,16 @@ mod tests {
 
         assert!(detect_systemd_from(Some("   "), None).is_none());
         assert!(detect_systemd_from(None, None).is_none());
+
+        assert_eq!(parse_systemd_main_pid("1717447\n"), Some(1717447));
+        assert_eq!(parse_systemd_main_pid("0\n"), None);
+        assert_eq!(parse_systemd_main_pid("invalid"), None);
+        assert!(detect_systemd_from_with_owner(
+            Some("inv-runner"),
+            Some("0::/system.slice/hosted-runner.service\n"),
+            |_, _| false,
+        )
+        .is_none());
     }
 
     #[test]
