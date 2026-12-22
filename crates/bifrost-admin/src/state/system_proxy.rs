@@ -20,9 +20,10 @@ pub struct SystemProxyLifecycleHelperState {
 }
 
 #[derive(Clone, Copy)]
-enum SystemProxyLifecycleHelperStartReason {
+pub(super) enum SystemProxyLifecycleHelperStartReason {
     Startup,
     AdminApiEnable,
+    CliProxyEnable,
 }
 
 impl SystemProxyLifecycleHelperState {
@@ -41,6 +42,73 @@ impl SystemProxyLifecycleHelperState {
 
     pub fn ensure_started_after_admin_api_enable(&self) {
         self.ensure_started(SystemProxyLifecycleHelperStartReason::AdminApiEnable);
+    }
+
+    pub fn ensure_started_after_cli_proxy_enable(&self) {
+        self.ensure_started(SystemProxyLifecycleHelperStartReason::CliProxyEnable);
+    }
+
+    pub fn should_start_after_startup(
+        &self,
+        enable_system_proxy: bool,
+        cli_proxy_enabled: bool,
+    ) -> bool {
+        let system_proxy_supported = bifrost_core::SystemProxyManager::is_supported();
+        let has_managed_system_proxy = system_proxy_supported
+            && bifrost_core::SystemProxyManager::new(self.data_dir.clone())
+                .read_managed_ownership()
+                .ok()
+                .flatten()
+                .is_some();
+        let has_managed_cli_proxy = bifrost_core::CliProxyEnvironmentManager::has_any_managed();
+        should_start_lifecycle_helper_on_startup(
+            system_proxy_supported,
+            enable_system_proxy,
+            has_managed_system_proxy,
+            cli_proxy_enabled,
+            has_managed_cli_proxy,
+        )
+    }
+
+    pub fn ensure_started_for_parent(
+        data_dir: &Path,
+        parent_pid: u32,
+        parent_started_at_ms: Option<u64>,
+    ) -> std::io::Result<u32> {
+        if std::env::var(SYSTEM_PROXY_DISABLE_LIFECYCLE_HELPER_ENV)
+            .map(|value| value == "1" || value.eq_ignore_ascii_case("true"))
+            .unwrap_or(false)
+        {
+            return Ok(0);
+        }
+        let child = spawn_system_proxy_lifecycle_helper(
+            data_dir,
+            parent_pid,
+            parent_started_at_ms,
+            SystemProxyLifecycleHelperStartReason::CliProxyEnable,
+        )?;
+        let helper_pid = child.id();
+        std::mem::forget(child);
+        Ok(helper_pid)
+    }
+
+    pub fn ensure_started_for_startup_if_needed(
+        &self,
+        enable_system_proxy: bool,
+        cli_proxy_enabled: bool,
+    ) -> bool {
+        if !self.should_start_after_startup(enable_system_proxy, cli_proxy_enabled) {
+            tracing::info!(
+                target: "bifrost_admin::proxy",
+                parent_pid = self.parent_pid,
+                enable_system_proxy,
+                cli_proxy_enabled,
+                "skipping system proxy lifecycle helper at startup because neither system proxy nor CLI proxy is active"
+            );
+            return false;
+        }
+        self.ensure_started_after_startup();
+        true
     }
 
     fn ensure_started(&self, reason: SystemProxyLifecycleHelperStartReason) {
@@ -112,21 +180,35 @@ impl SystemProxyLifecycleHelperState {
 }
 
 impl SystemProxyLifecycleHelperStartReason {
-    fn as_str(self) -> &'static str {
+    pub(super) fn as_str(self) -> &'static str {
         match self {
             Self::Startup => "startup",
             Self::AdminApiEnable => "admin_api_enable",
+            Self::CliProxyEnable => "cli_proxy_enable",
         }
     }
 
-    fn started_message(self) -> &'static str {
+    pub(super) fn started_message(self) -> &'static str {
         match self {
             // Keep the established log phrase for dashboards and diagnostics even though the
             // helper now also removes standalone CLI proxy environment blocks.
             Self::Startup => "system proxy lifecycle cleanup helper started",
             Self::AdminApiEnable => "system proxy lifecycle helper started after Admin API enable",
+            Self::CliProxyEnable => "system proxy lifecycle helper started after CLI proxy enable",
         }
     }
+}
+
+pub(super) fn should_start_lifecycle_helper_on_startup(
+    system_proxy_supported: bool,
+    enable_system_proxy: bool,
+    has_managed_system_proxy: bool,
+    cli_proxy_enabled: bool,
+    has_managed_cli_proxy: bool,
+) -> bool {
+    (system_proxy_supported && (enable_system_proxy || has_managed_system_proxy))
+        || cli_proxy_enabled
+        || has_managed_cli_proxy
 }
 
 fn spawn_system_proxy_lifecycle_helper(
@@ -146,7 +228,9 @@ fn spawn_system_proxy_lifecycle_helper(
         .arg(parent_pid.to_string())
         .arg("--poll-secs")
         .arg("2")
-        .stdin(Stdio::null());
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
     if let Some(started_at_ms) = parent_started_at_ms {
         command
             .arg("--parent-started-at-ms")

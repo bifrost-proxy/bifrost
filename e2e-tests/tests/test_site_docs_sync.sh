@@ -150,12 +150,12 @@ test -f "$ZH_SCRIPTING_DIST"
 test -f "$EN_SCRIPTING_DIST"
 grep -q 'resStreamScript' "$ZH_SCRIPTING_DIST"
 grep -q 'Streaming Response Script' "$EN_SCRIPTING_DIST"
-grep -q 'Transform' "$ZH_SCRIPTING_DIST"
-grep -q 'Mock' "$ZH_SCRIPTING_DIST"
-grep -q 'Transform' "$EN_SCRIPTING_DIST"
-grep -q 'Mock' "$EN_SCRIPTING_DIST"
-grep -q '立即把返回值发送给客户端' "$ZH_SCRIPTING_DIST"
-grep -q 'sends the returned output immediately' "$EN_SCRIPTING_DIST"
+grep -q 'transform' "$ZH_SCRIPTING_DIST"
+grep -q 'mock' "$ZH_SCRIPTING_DIST"
+grep -q 'transform' "$EN_SCRIPTING_DIST"
+grep -q 'mock' "$EN_SCRIPTING_DIST"
+grep -q '不会先收集完整响应' "$ZH_SCRIPTING_DIST"
+grep -q 'without buffering the entire response' "$EN_SCRIPTING_DIST"
 grep -q 'timeout_ms' "$ZH_SCRIPTING_DIST"
 grep -q 'timeout_ms' "$EN_SCRIPTING_DIST"
 grep -q 'href="/bifrost/reference/rules/scripts"' "$ZH_SCRIPTING_DIST"
@@ -165,14 +165,23 @@ grep -q 'data-vp-download-target="mac-intel"' "$SITE_DIR/dist/getting-started/in
 grep -q 'data-vp-download-target="win-x64"' "$SITE_DIR/dist/getting-started/installation.html"
 grep -q 'data-vp-download-target="win-arm"' "$SITE_DIR/dist/getting-started/installation.html"
 grep -q 'data-vp-download-target="mac-arm"' "$EN_INSTALL_DIST"
-if grep -q '桌面版安装与构建' "$SITE_DIR/dist/getting-started/installation.html"; then
-  echo "Desktop install page must not be listed as a separate Getting Started sidebar item" >&2
-  exit 1
-fi
-if grep -q 'Desktop Installation and Build' "$EN_INSTALL_DIST"; then
-  echo "Desktop install page must not be listed as a separate English Getting Started sidebar item" >&2
-  exit 1
-fi
+node - "$SITE_DIR/dist/getting-started/installation.html" "$EN_INSTALL_DIST" <<'NODE'
+const fs = require("node:fs");
+const [zhPath, enPath] = process.argv.slice(2);
+const extractSidebar = (html) => {
+  const match = html.match(/<aside class="VPSidebar"[\s\S]*?<\/aside>/);
+  if (!match) throw new Error("VPSidebar not found");
+  return match[0];
+};
+if (extractSidebar(fs.readFileSync(zhPath, "utf8")).includes("桌面版安装与构建")) {
+  console.error("Desktop install page must not be listed as a separate Getting Started sidebar item");
+  process.exit(1);
+}
+if (extractSidebar(fs.readFileSync(enPath, "utf8")).includes("Desktop Installation and Build")) {
+  console.error("Desktop install page must not be listed as a separate English Getting Started sidebar item");
+  process.exit(1);
+}
+NODE
 grep -q 'id="desktop-downloads-data"' "$SITE_DIR/dist/index.html"
 grep -q "bifrost-desktop-${DESKTOP_DOWNLOAD_TAG}-aarch64-apple-darwin.dmg" "$SITE_DIR/dist/index.html"
 grep -q "bifrost-desktop-${DESKTOP_DOWNLOAD_TAG}-x86_64-pc-windows-msvc.msi" "$SITE_DIR/dist/index.html"
@@ -180,7 +189,7 @@ if grep -q 'api.github.com/repos/bifrost-proxy/bifrost/releases/latest' "$SITE_D
   echo "Site must not call GitHub Releases API at runtime for desktop downloads" >&2
   exit 1
 fi
-grep -q 'A one-stop proxy solution for the AI era' "$SITE_DIR/dist/index.html"
+grep -q 'A one-stop proxy workbench for the AI era' "$SITE_DIR/dist/index.html"
 grep -q 'With AI' "$SITE_DIR/dist/index.html"
 grep -q 'bifrost install-skill' "$SITE_DIR/dist/index.html"
 grep -q 'Desktop install guide' "$SITE_DIR/dist/index.html"
