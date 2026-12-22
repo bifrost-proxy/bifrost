@@ -111,6 +111,7 @@ mod tests {
             system_proxy_bypass: None,
             health_port: None,
             listener_mode: None,
+            launch: Default::default(),
         }
     }
 

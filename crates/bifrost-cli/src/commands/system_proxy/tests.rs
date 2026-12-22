@@ -42,6 +42,7 @@ fn write_restart_fixture(
         system_proxy_config_revision: Some(0),
         health_port: None,
         listener_mode: None,
+        launch: Default::default(),
     };
     std::fs::write(
         data_dir.join("runtime.json"),
@@ -268,6 +269,7 @@ fn runtime_identity_rejects_start_time_mismatch() {
         system_proxy_config_revision: Some(0),
         health_port: None,
         listener_mode: None,
+        launch: Default::default(),
     };
 
     assert!(!runtime_identity_is_current(&runtime));
@@ -289,6 +291,7 @@ fn managed_runtime_restart_skips_foreground_runtime() {
         system_proxy_config_revision: Some(0),
         health_port: None,
         listener_mode: None,
+        launch: Default::default(),
     };
 
     assert!(!should_try_managed_runtime_restart(
@@ -313,6 +316,7 @@ fn managed_runtime_restart_requires_binary_path() {
         system_proxy_config_revision: Some(0),
         health_port: None,
         listener_mode: None,
+        launch: Default::default(),
     };
 
     assert!(!should_try_managed_runtime_restart(
@@ -337,6 +341,7 @@ fn managed_runtime_restart_skips_explicitly_disabled_system_proxy() {
         system_proxy_config_revision: Some(0),
         health_port: None,
         listener_mode: None,
+        launch: Default::default(),
     };
 
     assert!(!should_try_managed_runtime_restart(
@@ -361,6 +366,7 @@ fn managed_runtime_restart_args_preserve_runtime_and_system_proxy() {
         system_proxy_config_revision: Some(0),
         health_port: None,
         listener_mode: None,
+        launch: Default::default(),
     };
     let snapshot = (true, "localhost,127.0.0.1,*.local".to_string());
 
@@ -398,6 +404,7 @@ fn runtime_info_system_proxy_target_maps_wildcard_to_loopback() {
         system_proxy_config_revision: Some(0),
         health_port: None,
         listener_mode: None,
+        launch: Default::default(),
     };
 
     assert_eq!(
@@ -490,6 +497,7 @@ fn runtime_info_system_proxy_target_preserves_specific_host() {
         system_proxy_config_revision: Some(0),
         health_port: None,
         listener_mode: None,
+        launch: Default::default(),
     };
 
     assert_eq!(
@@ -608,6 +616,7 @@ fn doctor_report_covers_healthy_stale_invalid_and_ownership_findings() {
         system_proxy_config_revision: Some(0),
         health_port: None,
         listener_mode: None,
+        launch: Default::default(),
     };
     let healthy = bifrost_core::RuntimeHealthSnapshot {
         scheduler_heartbeat_age_ms: 1,
@@ -816,6 +825,7 @@ fn restart_helpers_cover_invalid_host_ready_runtime_and_real_adapter_empty_state
         system_proxy_config_revision: Some(0),
         health_port: None,
         listener_mode: None,
+        launch: Default::default(),
     };
     assert!(!runtime_data_plane_is_ready(&invalid_runtime));
 
@@ -901,6 +911,7 @@ fn managed_restart_rejects_missing_binary_and_unwritable_handoff_marker() {
         system_proxy_config_revision: Some(0),
         health_port: None,
         listener_mode: None,
+        launch: Default::default(),
     };
     std::fs::write(
         dir.path().join("runtime.json"),
@@ -984,6 +995,7 @@ fn doctor_reports_a_dead_runtime_identity() {
         system_proxy_config_revision: Some(0),
         health_port: None,
         listener_mode: None,
+        launch: Default::default(),
     };
     std::fs::write(
         dir.path().join("runtime.json"),
@@ -1069,6 +1081,7 @@ while True:
         system_proxy_config_revision: Some(0),
         health_port: None,
         listener_mode: None,
+        launch: Default::default(),
     };
     std::fs::write(
         dir.path().join("runtime.json"),

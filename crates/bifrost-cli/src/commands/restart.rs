@@ -146,6 +146,24 @@ fn run_restart_unix(opts: RestartOptions) -> BifrostResult<()> {
     let old_runtime = read_runtime_info();
     let old_port = old_runtime.as_ref().map(|r| r.port);
 
+    if let Some(service_manager) = old_pid
+        .filter(|pid| is_process_running(*pid))
+        .and_then(|pid| crate::process::resolve_pid_service_manager(pid, old_runtime.as_ref()))
+    {
+        return restart_supervised_runtime(
+            &service_manager,
+            &opts,
+            crate::process::restart_systemd_service,
+        );
+    }
+
+    // Fail closed synchronously before scheduling an orphan restart if the live
+    // runtime relies on env-configured listeners whose startup env cannot be
+    // recovered.
+    if let Ok(data_dir) = crate::config::get_bifrost_dir() {
+        crate::process::load_preserved_runtime_env_for_restart(&data_dir, old_runtime.as_ref())?;
+    }
+
     #[cfg(target_os = "macos")]
     let orphan_pid = match macos::detach_or_run(&opts, old_pid, old_runtime.as_ref())? {
         Some(pid) => pid,
@@ -174,6 +192,26 @@ fn run_restart_unix(opts: RestartOptions) -> BifrostResult<()> {
         ),
     }
 
+    Ok(())
+}
+
+#[cfg(unix)]
+fn restart_supervised_runtime(
+    service_manager: &crate::process::RuntimeServiceManager,
+    opts: &RestartOptions,
+    restart_service: impl FnOnce(&crate::process::RuntimeServiceManager) -> BifrostResult<()>,
+) -> BifrostResult<()> {
+    if opts.port.is_some() || opts.host.is_some() || opts.log_level.is_some() {
+        eprintln!(
+            "Note: {} is managed by systemd; its unit file controls --port/--host/--log-level and EnvironmentFile settings.",
+            service_manager.unit_display()
+        );
+    }
+    restart_service(service_manager)?;
+    println!(
+        "Restarted systemd service {}.",
+        service_manager.unit_display()
+    );
     Ok(())
 }
 
@@ -405,6 +443,20 @@ fn run_orphan_work_with_proxy_snapshot(
                 return;
             }
         };
+    let preserved_env = match crate::config::get_bifrost_dir().and_then(|dir| {
+        crate::process::load_preserved_runtime_env_for_restart(&dir, old_runtime.as_ref())
+    }) {
+        Ok(env) => env,
+        Err(error) => {
+            orphan_log(
+                &log,
+                &format!(
+                    "cannot recover runtime launch environment; leaving runtime unchanged: {error}"
+                ),
+            );
+            return;
+        }
+    };
     let old_port = old_runtime
         .as_ref()
         .map(|r| r.port)
@@ -554,14 +606,8 @@ fn run_orphan_work_with_proxy_snapshot(
     // start command. On macOS a racing replacement/port owner is not ours.
     #[cfg(not(target_os = "macos"))]
     argv.insert(3, "--yes".into());
-    if let Some(mode) = old_runtime.as_ref().and_then(|r| r.listener_mode) {
-        argv.push(
-            match mode {
-                bifrost_storage::ListenerMode::Vpn => "--vpn",
-                bifrost_storage::ListenerMode::Https => "--https",
-            }
-            .into(),
-        );
+    if let Some(runtime) = old_runtime.as_ref() {
+        crate::process::append_runtime_launch_extra_args_os(&mut argv, runtime);
     }
     let resolved_host = forwarded.host.as_deref().or_else(|| {
         old_runtime
@@ -586,8 +632,13 @@ fn run_orphan_work_with_proxy_snapshot(
     #[cfg(target_os = "macos")]
     {
         let mut admitted = None;
-        match macos::start_replacement(&argv, system_proxy_intent_revision, &mut admitted, &handoff)
-        {
+        match macos::start_replacement(
+            &argv,
+            system_proxy_intent_revision,
+            &preserved_env,
+            &mut admitted,
+            &handoff,
+        ) {
             Ok(()) => return,
             Err(error) => {
                 orphan_log(&log, &format!("replacement launch failed: {error}"));
@@ -603,6 +654,7 @@ fn run_orphan_work_with_proxy_snapshot(
     }
     #[cfg(not(target_os = "macos"))]
     {
+        crate::process::apply_preserved_runtime_env_to_current_process(&preserved_env);
         std::env::set_var(
             "BIFROST_SYSTEM_PROXY_INTENT_REVISION_INTERNAL",
             system_proxy_intent_revision.to_string(),
@@ -939,5 +991,172 @@ mod tests {
 
         let _ = foreign_process.kill();
         let _ = foreign_process.wait();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn restart_supervised_runtime_delegates_to_systemd_and_propagates_errors() {
+        let manager = crate::process::RuntimeServiceManager {
+            kind: crate::process::ServiceManagerKind::Systemd,
+            unit: Some("bifrost.service".to_string()),
+            user_scope: false,
+        };
+        let opts = RestartOptions {
+            port: Some(19900),
+            host: Some("127.0.0.1".to_string()),
+            log_level: Some("debug".to_string()),
+            force: false,
+        };
+        let called = std::cell::Cell::new(false);
+        restart_supervised_runtime(&manager, &opts, |delegated| {
+            called.set(true);
+            assert_eq!(delegated.unit.as_deref(), Some("bifrost.service"));
+            Ok(())
+        })
+        .expect("systemd delegation succeeds");
+        assert!(called.get());
+
+        let err = restart_supervised_runtime(&manager, &RestartOptions::default(), |_| {
+            Err(bifrost_core::BifrostError::Config(
+                "sudo systemctl restart bifrost.service".into(),
+            ))
+        })
+        .expect_err("systemd delegation error propagates");
+        assert!(err
+            .to_string()
+            .contains("sudo systemctl restart bifrost.service"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn orphan_aborts_restart_when_env_configured_listeners_cannot_be_recovered() {
+        const CHILD_ENV: &str = "BIFROST_TEST_ORPHAN_ENV_FAIL_CLOSED_CHILD";
+        const TEST_NAME: &str =
+            "commands::restart::tests::orphan_aborts_restart_when_env_configured_listeners_cannot_be_recovered";
+        if std::env::var(CHILD_ENV).ok().as_deref() != Some("1") {
+            let status = std::process::Command::new(
+                std::env::current_exe().expect("current test executable"),
+            )
+            .args(["--exact", TEST_NAME, "--nocapture"])
+            .env(CHILD_ENV, "1")
+            .env_remove("BIFROST_DATA_DIR")
+            .env_remove("BIFROST_HYSTERIA2_LISTEN")
+            .status()
+            .expect("spawn isolated orphan env test");
+            assert!(status.success());
+            return;
+        }
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        std::env::set_var("BIFROST_DATA_DIR", temp.path());
+        bifrost_storage::ConfigManager::new(temp.path().to_path_buf()).unwrap();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("reserve port");
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+
+        let mut sleeper = std::process::Command::new("/bin/sleep")
+            .arg("30")
+            .spawn()
+            .expect("spawn sleeper");
+        let mut runtime = crate::process::RuntimeInfo::new(
+            sleeper.id(),
+            port,
+            None,
+            Some("127.0.0.1".to_string()),
+            crate::process::RuntimeStartMode::Daemon,
+        );
+        runtime.launch.env_configured_listeners = vec!["BIFROST_HYSTERIA2_LISTEN".to_string()];
+        write_runtime_info(&runtime).expect("write runtime");
+
+        run_orphan_work_with_proxy_snapshot(
+            ForwardedRestart {
+                self_exe: std::path::PathBuf::from("/bin/false"),
+                port: Some(port),
+                host: None,
+                log_level: None,
+                force: false,
+            },
+            |_| None,
+        );
+
+        assert!(
+            is_process_running(sleeper.id()),
+            "live process must not be stopped when listener env cannot be recovered"
+        );
+        let log = std::fs::read_to_string(orphan_log_path()).expect("read restart log");
+        assert!(
+            log.contains("cannot recover runtime launch environment"),
+            "unexpected log: {log}"
+        );
+
+        let _ = sleeper.kill();
+        let _ = sleeper.wait();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_restart_unix_delegates_systemd_and_fails_closed_for_missing_listener_env() {
+        const CHILD_ENV: &str = "BIFROST_TEST_RUN_RESTART_UNIX_GUARDS_CHILD";
+        const TEST_NAME: &str =
+            "commands::restart::tests::run_restart_unix_delegates_systemd_and_fails_closed_for_missing_listener_env";
+        if std::env::var(CHILD_ENV).ok().as_deref() != Some("1") {
+            let status = std::process::Command::new(
+                std::env::current_exe().expect("current test executable"),
+            )
+            .args(["--exact", TEST_NAME, "--nocapture"])
+            .env(CHILD_ENV, "1")
+            .env_remove("BIFROST_DATA_DIR")
+            .env_remove("BIFROST_HYSTERIA2_LISTEN")
+            .status()
+            .expect("spawn isolated run_restart_unix guard test");
+            assert!(status.success());
+            return;
+        }
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        std::env::set_var("BIFROST_DATA_DIR", temp.path());
+        bifrost_storage::ConfigManager::new(temp.path().to_path_buf()).unwrap();
+
+        let mut sleeper = std::process::Command::new("/bin/sleep")
+            .arg("30")
+            .spawn()
+            .expect("spawn live sleeper");
+
+        // 1. Systemd-supervised runtime with unknown unit name fails closed via systemd path.
+        let mut systemd_runtime = crate::process::RuntimeInfo::new(
+            sleeper.id(),
+            19988,
+            None,
+            Some("127.0.0.1".to_string()),
+            crate::process::RuntimeStartMode::Foreground,
+        );
+        systemd_runtime.launch.service_manager = Some(crate::process::RuntimeServiceManager {
+            kind: crate::process::ServiceManagerKind::Systemd,
+            unit: None,
+            user_scope: false,
+        });
+        write_runtime_info(&systemd_runtime).expect("write systemd runtime");
+        let systemd_err = run_restart_unix(RestartOptions::default())
+            .expect_err("systemd runtime without unit name must fail closed");
+        assert!(systemd_err.to_string().contains("managed by systemd"));
+        assert!(is_process_running(sleeper.id()));
+
+        // 2. Daemon with unrecoverable env-configured listeners fails closed before spawning orphan.
+        let mut env_runtime = crate::process::RuntimeInfo::new(
+            sleeper.id(),
+            19988,
+            None,
+            Some("127.0.0.1".to_string()),
+            crate::process::RuntimeStartMode::Daemon,
+        );
+        env_runtime.launch.env_configured_listeners = vec!["BIFROST_HYSTERIA2_LISTEN".to_string()];
+        write_runtime_info(&env_runtime).expect("write env runtime");
+        let env_err = run_restart_unix(RestartOptions::default())
+            .expect_err("missing env snapshot must fail closed before scheduling orphan");
+        assert!(env_err.to_string().contains("BIFROST_HYSTERIA2_LISTEN"));
+        assert!(is_process_running(sleeper.id()));
+
+        let _ = sleeper.kill();
+        let _ = sleeper.wait();
     }
 }

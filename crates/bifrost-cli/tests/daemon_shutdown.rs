@@ -615,4 +615,167 @@ mod unix_tests {
             String::from_utf8_lossy(&stop_output.stderr)
         );
     }
+
+    #[test]
+    fn restart_preserves_env_configured_listeners_and_launch_flags() {
+        use std::net::{TcpListener, TcpStream};
+
+        let pick_free_port = || {
+            TcpListener::bind("127.0.0.1:0")
+                .unwrap()
+                .local_addr()
+                .unwrap()
+                .port()
+        };
+        let tmp = tempfile::tempdir().unwrap();
+        let data_dir = tmp.path().join("data");
+        std::fs::create_dir_all(&data_dir).unwrap();
+
+        let main_port = pick_free_port();
+        let https_port = pick_free_port();
+        let https_addr = format!("127.0.0.1:{https_port}");
+
+        #[allow(unused_mut)]
+        let mut start_args = vec![
+            "start".to_string(),
+            "-d".to_string(),
+            "-y".to_string(),
+            "--host".to_string(),
+            "127.0.0.1".to_string(),
+            "-p".to_string(),
+            main_port.to_string(),
+            "--access-mode".to_string(),
+            "whitelist".to_string(),
+            "--whitelist".to_string(),
+            "127.0.0.1".to_string(),
+            "--no-system-proxy".to_string(),
+            "--skip-cert-check".to_string(),
+            "--super-performance-mode".to_string(),
+        ];
+        #[cfg(not(target_os = "linux"))]
+        start_args.push("--no-tray".to_string());
+
+        let start_output = bifrost_command()
+            .env("BIFROST_DATA_DIR", &data_dir)
+            .env("BIFROST_HTTPS_LISTEN", &https_addr)
+            .env("BIFROST_HTTPS_NAME", "127.0.0.1")
+            .args(&start_args)
+            .output()
+            .unwrap();
+        assert!(
+            start_output.status.success(),
+            "start failed: {} {}",
+            String::from_utf8_lossy(&start_output.stdout),
+            String::from_utf8_lossy(&start_output.stderr)
+        );
+
+        let runtime_file = data_dir.join("runtime.json");
+        let env_file = data_dir.join("runtime-env.json");
+        let cleanup = || {
+            let _ = bifrost_command()
+                .env("BIFROST_DATA_DIR", &data_dir)
+                .arg("stop")
+                .output();
+        };
+
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            assert!(runtime_file.exists(), "runtime.json missing after start");
+            assert!(env_file.exists(), "runtime-env.json missing after start");
+            let env_raw = std::fs::read_to_string(&env_file).unwrap();
+            assert!(env_raw.contains("bifrost-local-secret:"));
+
+            let before: serde_json::Value =
+                serde_json::from_str(&std::fs::read_to_string(&runtime_file).unwrap()).unwrap();
+            let old_pid = before["pid"].as_u64().unwrap();
+            assert_eq!(before["host"].as_str(), Some("127.0.0.1"));
+            assert_eq!(before["access_mode"].as_str(), Some("whitelist"));
+            assert_eq!(before["whitelist"], serde_json::json!(["127.0.0.1"]));
+            assert_eq!(before["super_performance_mode"].as_bool(), Some(true));
+            #[cfg(not(target_os = "linux"))]
+            assert_eq!(before["no_tray"].as_bool(), Some(true));
+            assert_eq!(
+                before["env_configured_listeners"],
+                serde_json::json!(["BIFROST_HTTPS_LISTEN"])
+            );
+            assert!(
+                TcpStream::connect(&https_addr).is_ok(),
+                "HTTPS listener should be reachable before restart"
+            );
+
+            // Restart from a clean shell without BIFROST_HTTPS_* env vars.
+            let restart_output = bifrost_command()
+                .env("BIFROST_DATA_DIR", &data_dir)
+                .env_remove("BIFROST_HTTPS_LISTEN")
+                .env_remove("BIFROST_HTTPS_NAME")
+                .args(["-p", &main_port.to_string(), "restart"])
+                .output()
+                .unwrap();
+            assert!(
+                restart_output.status.success(),
+                "restart failed: {} {}",
+                String::from_utf8_lossy(&restart_output.stdout),
+                String::from_utf8_lossy(&restart_output.stderr)
+            );
+
+            // Wait for the fresh daemon PID to replace the old one and bind both ports.
+            let mut new_pid = old_pid;
+            for _ in 0..200 {
+                if let Ok(content) = std::fs::read_to_string(&runtime_file) {
+                    if let Ok(after) = serde_json::from_str::<serde_json::Value>(&content) {
+                        if let Some(pid) = after["pid"].as_u64() {
+                            if pid != old_pid
+                                && TcpStream::connect(("127.0.0.1", main_port)).is_ok()
+                                && TcpStream::connect(&https_addr).is_ok()
+                            {
+                                new_pid = pid;
+                                assert_eq!(after["host"].as_str(), Some("127.0.0.1"));
+                                assert_eq!(after["access_mode"].as_str(), Some("whitelist"));
+                                assert_eq!(after["whitelist"], serde_json::json!(["127.0.0.1"]));
+                                assert_eq!(after["super_performance_mode"].as_bool(), Some(true));
+                                #[cfg(not(target_os = "linux"))]
+                                assert_eq!(after["no_tray"].as_bool(), Some(true));
+                                assert_eq!(
+                                    after["env_configured_listeners"],
+                                    serde_json::json!(["BIFROST_HTTPS_LISTEN"])
+                                );
+                                break;
+                            }
+                        }
+                    }
+                }
+                sleep(Duration::from_millis(100));
+            }
+            assert_ne!(
+                new_pid, old_pid,
+                "restart did not bring up a new daemon with preserved HTTPS listener"
+            );
+
+            let certs = bifrost_command()
+                .env("BIFROST_DATA_DIR", &data_dir)
+                .args([
+                    "-p",
+                    &main_port.to_string(),
+                    "account",
+                    "certificates",
+                    "--json",
+                ])
+                .output()
+                .unwrap();
+            assert!(certs.status.success());
+            let certs_json = String::from_utf8_lossy(&certs.stdout);
+            assert!(
+                certs_json.contains(&https_addr),
+                "restarted daemon lost env-configured HTTPS listener: {certs_json}"
+            );
+        }));
+
+        cleanup();
+        assert!(
+            !env_file.exists(),
+            "runtime-env.json should be removed on clean stop"
+        );
+        if let Err(payload) = result {
+            std::panic::resume_unwind(payload);
+        }
+    }
 }

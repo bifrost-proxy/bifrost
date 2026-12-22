@@ -672,6 +672,7 @@ mod tests {
             system_proxy_bypass: None,
             health_port: None,
             listener_mode: None,
+            launch: Default::default(),
         };
         ensure_lifecycle_helper_for_runtime_info(data_dir, Some(dead_runtime), |_, _, _| {
             called = true;
@@ -693,6 +694,7 @@ mod tests {
             system_proxy_bypass: None,
             health_port: None,
             listener_mode: None,
+            launch: Default::default(),
         };
         ensure_lifecycle_helper_for_runtime_info(
             data_dir,

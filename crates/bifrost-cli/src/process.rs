@@ -1,4 +1,17 @@
+pub mod launch_env;
 mod proxy_intent;
+#[cfg(all(unix, not(target_os = "macos")))]
+pub use launch_env::apply_preserved_runtime_env_to_current_process;
+#[cfg(test)]
+pub use launch_env::ServiceManagerKind;
+pub use launch_env::{
+    append_runtime_launch_extra_args_os, apply_preserved_runtime_env,
+    collect_current_env_configured_listener_keys, collect_current_preserved_runtime_env,
+    detect_current_service_manager, load_preserved_runtime_env_for_restart,
+    plan_supervised_upgrade_restart, resolve_pid_service_manager, resolve_runtime_service_manager,
+    restart_systemd_service, runtime_launch_extra_args, write_runtime_env_snapshot,
+    RuntimeLaunchMetadata, RuntimeServiceManager, SupervisedUpgradeRestartPlan,
+};
 pub use proxy_intent::resolve_runtime_system_proxy_intent;
 pub const SYSTEM_PROXY_INTENT_REVISION_ENV: &str = "BIFROST_SYSTEM_PROXY_INTENT_REVISION_INTERNAL";
 
@@ -70,6 +83,8 @@ pub struct RuntimeInfo {
     pub health_port: Option<u16>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub listener_mode: Option<bifrost_storage::ListenerMode>,
+    #[serde(flatten, default)]
+    pub launch: RuntimeLaunchMetadata,
 }
 
 #[derive(Debug, Deserialize)]
@@ -114,6 +129,7 @@ impl RuntimeInfo {
             system_proxy_bypass: None,
             health_port: None,
             listener_mode: None,
+            launch: RuntimeLaunchMetadata::default(),
         }
     }
 
@@ -138,6 +154,10 @@ impl RuntimeInfo {
     }
     pub fn with_health_port(mut self, health_port: u16) -> Self {
         self.health_port = Some(health_port);
+        self
+    }
+    pub fn with_launch_metadata(mut self, launch: RuntimeLaunchMetadata) -> Self {
+        self.launch = launch;
         self
     }
 }
@@ -289,6 +309,7 @@ fn runtime_info_from_admin_overview(
         system_proxy_bypass: None,
         health_port: None,
         listener_mode: None,
+        launch: RuntimeLaunchMetadata::default(),
     })
 }
 
@@ -312,6 +333,7 @@ fn preserve_recorded_runtime_metadata(
     discovered.system_proxy_config_revision = recorded.system_proxy_config_revision;
     discovered.system_proxy_bypass = recorded.system_proxy_bypass.clone();
     discovered.health_port = recorded.health_port;
+    discovered.launch = recorded.launch.clone();
     discovered
 }
 
@@ -512,6 +534,10 @@ fn remove_runtime_markers_at(
     }
     if runtime_marker_matches && runtime_file.exists() {
         std::fs::remove_file(runtime_file)?;
+    }
+    if let Some(data_dir) = runtime_file.parent() {
+        let env_file = launch_env::runtime_env_file_for(data_dir);
+        let _ = launch_env::remove_runtime_env_snapshot_at(&env_file, expected_pid);
     }
     Ok(true)
 }

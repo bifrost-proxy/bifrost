@@ -810,6 +810,7 @@ fn test_build_restart_args_with_runtime_info() {
         system_proxy_bypass: Some("localhost,127.0.0.1,*.local".to_string()),
         health_port: None,
         listener_mode: None,
+        launch: Default::default(),
     };
 
     let args = build_restart_args(RestartArgsSource::Runtime(&info), None);
@@ -832,7 +833,7 @@ fn test_build_restart_args_with_runtime_info() {
 }
 
 #[test]
-fn test_build_restart_args_default_host_skipped() {
+fn test_build_restart_args_preserves_loopback_host_and_launch_flags() {
     let info = crate::process::RuntimeInfo {
         pid: 12345,
         port: 19900,
@@ -846,22 +847,38 @@ fn test_build_restart_args_default_host_skipped() {
         system_proxy_config_revision: None,
         system_proxy_bypass: Some("localhost,127.0.0.1,*.local".to_string()),
         health_port: None,
-        listener_mode: None,
+        listener_mode: Some(bifrost_storage::ListenerMode::Vpn),
+        launch: crate::process::RuntimeLaunchMetadata {
+            service_manager: None,
+            env_configured_listeners: vec!["BIFROST_HYSTERIA2_LISTEN".to_string()],
+            access_mode: Some("whitelist".to_string()),
+            whitelist: Some(vec!["10.3.0.3".to_string()]),
+            super_performance_mode: Some(true),
+            no_tray: Some(true),
+        },
     };
 
     let args = build_restart_args(RestartArgsSource::Runtime(&info), None);
-    assert_eq!(
-        args,
-        vec![
-            "start",
-            "-d",
-            "-y",
-            "--skip-cert-check",
-            "-p",
-            "19900",
-            "--no-system-proxy"
-        ]
-    );
+    let mut expected = vec![
+        "start",
+        "-d",
+        "-y",
+        "--skip-cert-check",
+        "-p",
+        "19900",
+        "--host",
+        "127.0.0.1",
+        "--vpn",
+        "--access-mode",
+        "whitelist",
+        "--whitelist",
+        "10.3.0.3",
+        "--super-performance-mode",
+    ];
+    #[cfg(not(target_os = "linux"))]
+    expected.push("--no-tray");
+    expected.push("--no-system-proxy");
+    assert_eq!(args, expected);
 }
 
 #[test]
@@ -933,6 +950,7 @@ fn upgrade_restart_ports_from_runtime_uses_runtime_ports() {
         system_proxy_bypass: None,
         health_port: None,
         listener_mode: None,
+        launch: Default::default(),
     };
 
     assert_eq!(restart_ports_from_runtime(Some(&info)), vec![18891, 18892]);
@@ -974,6 +992,7 @@ fn test_build_restart_args_no_host() {
         system_proxy_bypass: Some("localhost,127.0.0.1,*.local".to_string()),
         health_port: None,
         listener_mode: None,
+        launch: Default::default(),
     };
 
     let args = build_restart_args(RestartArgsSource::Runtime(&info), None);
@@ -1007,6 +1026,7 @@ fn test_build_restart_args_latest_enabled_intent_overrides_suspended_startup_sna
         system_proxy_bypass: Some("runtime-bypass-ignored-by-snapshot".to_string()),
         health_port: None,
         listener_mode: None,
+        launch: Default::default(),
     };
     let intent = RestartSystemProxyConfig {
         intent_revision: 0,
@@ -1025,6 +1045,8 @@ fn test_build_restart_args_latest_enabled_intent_overrides_suspended_startup_sna
             "--skip-cert-check",
             "-p",
             "19900",
+            "--host",
+            "127.0.0.1",
             "--system-proxy",
             "--proxy-bypass",
             "localhost,127.0.0.1,*.local"
@@ -1048,6 +1070,7 @@ fn test_build_restart_args_preserves_runtime_system_proxy_request() {
         system_proxy_bypass: Some("localhost,127.0.0.1,*.local".to_string()),
         health_port: None,
         listener_mode: None,
+        launch: Default::default(),
     };
 
     let args = build_restart_args(RestartArgsSource::Runtime(&info), None);
@@ -1061,6 +1084,8 @@ fn test_build_restart_args_preserves_runtime_system_proxy_request() {
             "--skip-cert-check",
             "-p",
             "19900",
+            "--host",
+            "127.0.0.1",
             "--system-proxy",
             "--proxy-bypass",
             "localhost,127.0.0.1,*.local"
@@ -1084,6 +1109,7 @@ fn test_build_restart_args_defaults_to_no_system_proxy_for_legacy_runtime() {
         system_proxy_bypass: None,
         health_port: None,
         listener_mode: None,
+        launch: Default::default(),
     };
 
     let args = build_restart_args(RestartArgsSource::Runtime(&info), None);
@@ -1097,6 +1123,8 @@ fn test_build_restart_args_defaults_to_no_system_proxy_for_legacy_runtime() {
             "--skip-cert-check",
             "-p",
             "19900",
+            "--host",
+            "127.0.0.1",
             "--no-system-proxy"
         ]
     );
@@ -1247,6 +1275,204 @@ fn upgrade_post_install_skill_args_cover_all_supported_tools() {
         POST_UPGRADE_SKILL_INSTALL_ARGS,
         &["install-skill", "--tool", "all", "-y"]
     );
+}
+
+#[test]
+fn supervised_upgrade_restart_skips_different_binary_and_delegates_same_binary() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let release_bin = dir.path().join("release-bifrost");
+    let local_bin = dir.path().join("local-bifrost");
+    fs::write(&release_bin, b"release").unwrap();
+    fs::write(&local_bin, b"local").unwrap();
+
+    let manager = crate::process::RuntimeServiceManager {
+        kind: crate::process::ServiceManagerKind::Systemd,
+        unit: Some("bifrost.service".to_string()),
+        user_scope: false,
+    };
+    let mut runtime = RuntimeInfo::new(
+        1234,
+        9900,
+        None,
+        Some("127.0.0.1".to_string()),
+        RuntimeStartMode::Foreground,
+    );
+    runtime.binary_path = Some(release_bin.clone());
+    runtime.launch.service_manager = Some(manager.clone());
+
+    let called = std::cell::Cell::new(false);
+    handle_supervised_upgrade_restart(runtime.pid, Some(&runtime), &manager, &local_bin, |_| {
+        called.set(true);
+        Ok(())
+    })
+    .expect("different executable skips cleanly");
+    assert!(!called.get());
+
+    handle_supervised_upgrade_restart(
+        runtime.pid,
+        Some(&runtime),
+        &manager,
+        &release_bin,
+        |delegated| {
+            called.set(true);
+            assert_eq!(delegated.unit.as_deref(), Some("bifrost.service"));
+            Ok(())
+        },
+    )
+    .expect("same executable delegates to systemd");
+    assert!(called.get());
+
+    // Failure to restart via systemd (e.g. non-interactive sudo refused) keeps
+    // the upgraded binary without killing or hijacking the service.
+    handle_supervised_upgrade_restart(runtime.pid, Some(&runtime), &manager, &release_bin, |_| {
+        Err(BifrostError::Config("sudo required".to_string()))
+    })
+    .expect("delegation error degrades to warning without aborting upgrade");
+}
+
+#[test]
+fn prepare_running_proxy_marker_preserves_systemd_supervision_and_launch_metadata() {
+    let mut systemd_runtime = RuntimeInfo::new(
+        555,
+        9900,
+        None,
+        Some("127.0.0.1".to_string()),
+        RuntimeStartMode::Foreground,
+    );
+    systemd_runtime.launch.service_manager = Some(crate::process::RuntimeServiceManager {
+        kind: crate::process::ServiceManagerKind::Systemd,
+        unit: Some("bifrost.service".to_string()),
+        user_scope: false,
+    });
+
+    let wrote = std::cell::Cell::new(false);
+    prepare_running_proxy_marker_with(
+        Some(RunningProxyHint {
+            pid: 555,
+            port: 9900,
+        }),
+        Some(systemd_runtime),
+        |pid| pid == 555,
+        |_| Some(555),
+        |_| {
+            wrote.set(true);
+            Ok(())
+        },
+    )
+    .expect("systemd runtime is left untouched");
+    assert!(!wrote.get());
+
+    let mut cli_foreground = RuntimeInfo::new(
+        777,
+        9900,
+        None,
+        Some("127.0.0.1".to_string()),
+        RuntimeStartMode::Foreground,
+    )
+    .with_listener_mode(Some(bifrost_storage::ListenerMode::Https));
+    cli_foreground.launch.env_configured_listeners = vec!["BIFROST_HYSTERIA2_LISTEN".to_string()];
+    cli_foreground.launch.access_mode = Some("whitelist".to_string());
+    cli_foreground.launch.whitelist = Some(vec!["10.3.0.3".to_string()]);
+    cli_foreground.launch.super_performance_mode = Some(true);
+    cli_foreground.launch.no_tray = Some(true);
+
+    let captured = std::cell::RefCell::new(None);
+    prepare_running_proxy_marker_with(
+        Some(RunningProxyHint {
+            pid: 777,
+            port: 9900,
+        }),
+        Some(cli_foreground.clone()),
+        |pid| pid == 777,
+        |_| Some(777),
+        |written| {
+            *captured.borrow_mut() = Some(written.clone());
+            Ok(())
+        },
+    )
+    .expect("foreground CLI runtime converts to daemon while keeping launch metadata");
+    let recovered = captured.into_inner().expect("written runtime");
+    assert_eq!(recovered.start_mode, RuntimeStartMode::Daemon);
+    assert_eq!(
+        recovered.listener_mode,
+        Some(bifrost_storage::ListenerMode::Https)
+    );
+    assert_eq!(recovered.launch, cli_foreground.launch);
+}
+
+#[cfg(unix)]
+#[test]
+fn upgrade_restart_preserves_env_and_refuses_when_listener_env_is_unrecoverable() {
+    use std::os::unix::fs::PermissionsExt;
+
+    const CHILD_ENV: &str = "BIFROST_TEST_UPGRADE_RESTART_ENV_CHILD";
+    const TEST_NAME: &str =
+        "commands::upgrade::tests::upgrade_restart_preserves_env_and_refuses_when_listener_env_is_unrecoverable";
+    if std::env::var(CHILD_ENV).ok().as_deref() != Some("1") {
+        let status = Command::new(std::env::current_exe().expect("current test executable"))
+            .args(["--exact", TEST_NAME, "--nocapture"])
+            .env(CHILD_ENV, "1")
+            .env_remove("BIFROST_DATA_DIR")
+            .env_remove("BIFROST_HYSTERIA2_LISTEN")
+            .env_remove("BIFROST_HYSTERIA2_PASSWORD")
+            .status()
+            .expect("spawn isolated upgrade restart env test");
+        assert!(status.success());
+        return;
+    }
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    std::env::set_var("BIFROST_DATA_DIR", temp.path());
+    ConfigManager::new(temp.path().to_path_buf()).expect("init config");
+
+    // Case 1: fail closed before stopping when env_configured_listeners cannot be recovered.
+    let mut sleeper = Command::new("/bin/sleep")
+        .arg("30")
+        .spawn()
+        .expect("spawn live sleeper");
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind port");
+    let port = listener.local_addr().unwrap().port();
+    drop(listener);
+
+    let mut runtime = RuntimeInfo::new(
+        sleeper.id(),
+        port,
+        None,
+        Some("127.0.0.1".to_string()),
+        RuntimeStartMode::Daemon,
+    );
+    runtime.launch.env_configured_listeners = vec!["BIFROST_HYSTERIA2_LISTEN".to_string()];
+    write_runtime_info(&runtime).expect("write runtime");
+
+    let fake_cli = temp.path().join("fake-bifrost");
+    fs::write(&fake_cli, "#!/bin/sh\nexit 0\n").unwrap();
+    fs::set_permissions(&fake_cli, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let err = maybe_restart_running_proxy(&fake_cli)
+        .expect_err("must refuse upgrade restart without recoverable listener env");
+    assert!(err.to_string().contains("BIFROST_HYSTERIA2_LISTEN"));
+    assert!(
+        is_process_running(sleeper.id()),
+        "running process must remain untouched when env recovery fails"
+    );
+
+    // Case 2: systemd-supervised runtime skips restart when binary differs, keeping process alive.
+    runtime.launch.env_configured_listeners.clear();
+    runtime.binary_path = Some(temp.path().join("different-systemd-bifrost"));
+    runtime.launch.service_manager = Some(crate::process::RuntimeServiceManager {
+        kind: crate::process::ServiceManagerKind::Systemd,
+        unit: Some("bifrost.service".to_string()),
+        user_scope: false,
+    });
+    write_runtime_info(&runtime).expect("write systemd runtime");
+    maybe_restart_running_proxy(&fake_cli).expect("systemd mismatch returns Ok without killing");
+    assert!(
+        is_process_running(sleeper.id()),
+        "systemd-supervised process must remain untouched"
+    );
+
+    let _ = sleeper.kill();
+    let _ = sleeper.wait();
 }
 
 #[test]
