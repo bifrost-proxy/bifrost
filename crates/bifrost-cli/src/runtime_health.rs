@@ -95,7 +95,10 @@ impl RuntimeHealthLane {
 impl Drop for RuntimeHealthLane {
     fn drop(&mut self) {
         self.shared.stop.store(true, Ordering::Release);
-        let _ = TcpStream::connect((Ipv4Addr::LOCALHOST, self.port));
+        let _ = TcpStream::connect_timeout(
+            &std::net::SocketAddr::from((Ipv4Addr::LOCALHOST, self.port)),
+            Duration::from_millis(50),
+        );
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }
@@ -166,19 +169,48 @@ fn run_health_lane(listener: TcpListener, shared: Arc<RuntimeHealthShared>, data
 
         match listener.accept() {
             Ok((mut stream, peer)) if peer.ip().is_loopback() => {
+                if shared.stop.load(Ordering::Acquire) {
+                    break;
+                }
                 snapshot.scheduler_heartbeat_age_ms = epoch_ms()
                     .saturating_sub(shared.scheduler_heartbeat_at_ms.load(Ordering::Acquire));
                 let _ = respond(&mut stream, &snapshot);
             }
             Ok((_stream, _)) => {}
             Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                std::thread::sleep(Duration::from_millis(25));
+                let wait = RESOURCE_SAMPLE_INTERVAL.saturating_sub(last_sample.elapsed());
+                wait_for_listener_activity(&listener, wait);
             }
             Err(error) => {
                 tracing::warn!(error = %error, "runtime health listener accept failed");
                 std::thread::sleep(Duration::from_millis(100));
             }
         }
+    }
+}
+
+#[cfg(unix)]
+fn wait_for_listener_activity(listener: &TcpListener, timeout: Duration) {
+    use std::os::fd::AsRawFd;
+
+    let timeout_ms = if timeout.is_zero() {
+        return;
+    } else {
+        timeout.as_millis().clamp(1, i32::MAX as u128) as libc::c_int
+    };
+    let mut pollfd = libc::pollfd {
+        fd: listener.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    let _ = unsafe { libc::poll(&mut pollfd, 1, timeout_ms) };
+}
+
+#[cfg(not(unix))]
+fn wait_for_listener_activity(_listener: &TcpListener, timeout: Duration) {
+    let sleep_for = timeout.min(Duration::from_millis(200));
+    if !sleep_for.is_zero() {
+        std::thread::sleep(sleep_for);
     }
 }
 
@@ -201,6 +233,7 @@ fn record_pressure_transition(
 }
 
 fn respond(stream: &mut TcpStream, snapshot: &RuntimeHealthSnapshot) -> std::io::Result<()> {
+    stream.set_nonblocking(false)?;
     stream.set_read_timeout(Some(Duration::from_millis(100)))?;
     stream.set_write_timeout(Some(Duration::from_millis(200)))?;
     let mut request = [0_u8; 512];
@@ -323,6 +356,68 @@ mod tests {
         stream.read_to_string(&mut response).unwrap();
         assert!(response.starts_with("HTTP/1.1 200 OK"));
         assert!(response.contains("scheduler_heartbeat_age_ms"));
+    }
+
+    #[test]
+    fn health_lane_wakes_immediately_on_request_and_drop() {
+        let temp = tempfile::tempdir().unwrap();
+        let (lane, _reporter) = RuntimeHealthLane::start(temp.path().to_path_buf()).unwrap();
+        std::thread::sleep(Duration::from_millis(50));
+
+        let request_started = std::time::Instant::now();
+        let mut stream = TcpStream::connect((Ipv4Addr::LOCALHOST, lane.port())).unwrap();
+        stream
+            .write_all(b"GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+            .unwrap();
+        let mut response = String::new();
+        stream.read_to_string(&mut response).unwrap();
+        assert!(response.starts_with("HTTP/1.1 200 OK"));
+        assert!(
+            request_started.elapsed() < Duration::from_millis(500),
+            "health request waited too long: {:?}",
+            request_started.elapsed()
+        );
+
+        let drop_started = std::time::Instant::now();
+        drop(lane);
+        assert!(
+            drop_started.elapsed() < Duration::from_millis(500),
+            "health lane drop waited too long: {:?}",
+            drop_started.elapsed()
+        );
+    }
+
+    #[test]
+    fn health_lane_handles_concurrent_requests_and_slow_peer_timeout() {
+        let temp = tempfile::tempdir().unwrap();
+        let (lane, reporter) = RuntimeHealthLane::start(temp.path().to_path_buf()).unwrap();
+        reporter.heartbeat();
+        let port = lane.port();
+
+        let silent_peer = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap();
+        let handles: Vec<_> = (0..8)
+            .map(|_| {
+                std::thread::spawn(move || {
+                    let mut stream = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap();
+                    stream
+                        .write_all(b"GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+                        .unwrap();
+                    let mut response = String::new();
+                    stream.read_to_string(&mut response).unwrap();
+                    response
+                })
+            })
+            .collect();
+
+        for handle in handles {
+            let response = handle.join().unwrap();
+            assert!(
+                response.starts_with("HTTP/1.1 200 OK"),
+                "unexpected health response: {response}"
+            );
+        }
+        drop(silent_peer);
+        drop(lane);
     }
 
     #[test]

@@ -698,8 +698,20 @@ fn start_system_proxy_lifecycle_helper_after_runtime_enable(state: &SharedAdminS
 }
 
 fn keep_proxy_lifecycle_helper_after_runtime_system_proxy_disable(state: &SharedAdminState) {
-    if let Some(helper) = &state.system_proxy_lifecycle_helper {
-        helper.ensure_started_after_admin_api_enable();
+    keep_proxy_lifecycle_helper_if_cli_proxy_managed(
+        state,
+        bifrost_core::CliProxyEnvironmentManager::has_any_managed(),
+    );
+}
+
+fn keep_proxy_lifecycle_helper_if_cli_proxy_managed(
+    state: &SharedAdminState,
+    cli_proxy_managed: bool,
+) {
+    if cli_proxy_managed {
+        if let Some(helper) = &state.system_proxy_lifecycle_helper {
+            helper.ensure_started_after_cli_proxy_enable();
+        }
     }
 }
 
@@ -1054,5 +1066,33 @@ mod tests {
             .unwrap_err();
         assert!(retried.message.contains("did not converge"));
         assert!(!retried.status.unwrap().supported);
+    }
+
+    #[test]
+    fn keep_proxy_lifecycle_helper_after_disable_only_runs_when_cli_proxy_managed() {
+        let dir = tempfile::tempdir().unwrap();
+        let helper = std::sync::Arc::new(crate::state::SystemProxyLifecycleHelperState::new(
+            dir.path().to_path_buf(),
+            std::process::id(),
+        ));
+        let state = std::sync::Arc::new(
+            crate::state::AdminState::new_for_test(
+                18892,
+                bifrost_storage::RulesStorage::with_dir(dir.path().join("rules")).unwrap(),
+            )
+            .with_system_proxy_lifecycle_helper_shared(helper),
+        );
+
+        keep_proxy_lifecycle_helper_if_cli_proxy_managed(&state, false);
+
+        let previous = std::env::var_os("BIFROST_SYSTEM_PROXY_DISABLE_LIFECYCLE_HELPER");
+        std::env::set_var("BIFROST_SYSTEM_PROXY_DISABLE_LIFECYCLE_HELPER", "1");
+        keep_proxy_lifecycle_helper_if_cli_proxy_managed(&state, true);
+        keep_proxy_lifecycle_helper_after_runtime_system_proxy_disable(&state);
+        if let Some(value) = previous {
+            std::env::set_var("BIFROST_SYSTEM_PROXY_DISABLE_LIFECYCLE_HELPER", value);
+        } else {
+            std::env::remove_var("BIFROST_SYSTEM_PROXY_DISABLE_LIFECYCLE_HELPER");
+        }
     }
 }

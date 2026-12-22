@@ -8,6 +8,9 @@ use bifrost_core::{
 use crate::cli::{CliProxyCommands, CliProxyShellArg};
 use crate::commands::ca::ensure_ca_exists;
 use crate::config::get_bifrost_dir;
+use crate::process::{
+    inspect_process_identity, is_process_running, read_runtime_info, ProcessIdentityStatus,
+};
 
 const DEFAULT_NO_PROXY: &str = "localhost,127.0.0.1,::1";
 
@@ -88,6 +91,7 @@ fn enable_cli_proxy_environment(
     };
     let manager = CliProxyEnvironmentManager::new(shell)?;
     let result = manager.enable(&config)?;
+    ensure_lifecycle_helper_for_running_runtime(&data_dir);
 
     println!("✓ CLI proxy environment enabled for {}", shell.as_str());
     println!("  Proxy: {}", config.proxy_url);
@@ -101,6 +105,53 @@ fn enable_cli_proxy_environment(
     print_profile_result(&result);
     println!("  Open a new shell or reload the profile above to apply it.");
     Ok(())
+}
+
+fn ensure_lifecycle_helper_for_running_runtime(data_dir: &Path) {
+    ensure_lifecycle_helper_for_runtime_info(
+        data_dir,
+        read_runtime_info(),
+        bifrost_admin::SystemProxyLifecycleHelperState::ensure_started_for_parent,
+    );
+}
+
+fn ensure_lifecycle_helper_for_runtime_info<F>(
+    data_dir: &Path,
+    runtime: Option<crate::process::RuntimeInfo>,
+    spawn_helper: F,
+) where
+    F: FnOnce(&Path, u32, Option<u64>) -> std::io::Result<u32>,
+{
+    let Some(runtime) = runtime else {
+        return;
+    };
+    if !is_process_running(runtime.pid) || has_live_lifecycle_helper(data_dir, runtime.pid) {
+        return;
+    }
+    if let Err(error) = spawn_helper(data_dir, runtime.pid, runtime.started_at_ms) {
+        tracing::warn!(
+            error = %error,
+            parent_pid = runtime.pid,
+            "failed to start lifecycle helper after cli-proxy enable"
+        );
+    }
+}
+
+fn has_live_lifecycle_helper(data_dir: &Path, runtime_pid: u32) -> bool {
+    let Ok(Some(owner)) = bifrost_core::read_system_proxy_owner_state(data_dir) else {
+        return false;
+    };
+    if owner.pid != Some(runtime_pid) {
+        return false;
+    }
+    let Some(helper_pid) = owner.helper_pid else {
+        return false;
+    };
+    match inspect_process_identity(helper_pid, owner.helper_started_at_ms) {
+        ProcessIdentityStatus::Alive => true,
+        ProcessIdentityStatus::Unknown => is_process_running(helper_pid),
+        ProcessIdentityStatus::Exited | ProcessIdentityStatus::Reused => false,
+    }
 }
 
 fn disable_cli_proxy_environment(shell: Option<CliProxyShellArg>) -> bifrost_core::Result<()> {
@@ -548,5 +599,124 @@ mod tests {
                 CliProxyShell::PowerShell,
             ]
         );
+    }
+
+    #[test]
+    fn has_live_lifecycle_helper_checks_owner_pid_and_helper_identity() {
+        let temp = tempfile::tempdir().unwrap();
+        let data_dir = temp.path();
+        let current_pid = std::process::id();
+        assert!(!has_live_lifecycle_helper(data_dir, current_pid));
+
+        bifrost_core::update_system_proxy_owner_state(data_dir, |owner| {
+            owner.pid = Some(current_pid + 100_000);
+            owner.helper_pid = Some(current_pid);
+            owner.helper_started_at_ms = bifrost_core::current_process_start_time_ms();
+        })
+        .unwrap();
+        assert!(!has_live_lifecycle_helper(data_dir, current_pid));
+
+        bifrost_core::update_system_proxy_owner_state(data_dir, |owner| {
+            owner.pid = Some(current_pid);
+            owner.helper_pid = Some(current_pid);
+            owner.helper_started_at_ms = bifrost_core::current_process_start_time_ms();
+        })
+        .unwrap();
+        assert!(has_live_lifecycle_helper(data_dir, current_pid));
+
+        bifrost_core::update_system_proxy_owner_state(data_dir, |owner| {
+            owner.helper_pid = Some(current_pid);
+            owner.helper_started_at_ms = None;
+        })
+        .unwrap();
+        assert!(has_live_lifecycle_helper(data_dir, current_pid));
+
+        bifrost_core::update_system_proxy_owner_state(data_dir, |owner| {
+            owner.helper_pid = Some(u32::MAX - 1);
+            owner.helper_started_at_ms = Some(1);
+        })
+        .unwrap();
+        assert!(!has_live_lifecycle_helper(data_dir, current_pid));
+
+        bifrost_core::update_system_proxy_owner_state(data_dir, |owner| {
+            owner.helper_pid = None;
+        })
+        .unwrap();
+        assert!(!has_live_lifecycle_helper(data_dir, current_pid));
+    }
+
+    #[test]
+    fn ensure_lifecycle_helper_for_runtime_info_handles_absent_live_and_error_paths() {
+        let temp = tempfile::tempdir().unwrap();
+        let data_dir = temp.path();
+        let current_pid = std::process::id();
+
+        let mut called = false;
+        ensure_lifecycle_helper_for_runtime_info(data_dir, None, |_, _, _| {
+            called = true;
+            Ok(1)
+        });
+        assert!(!called);
+
+        let dead_runtime = crate::process::RuntimeInfo {
+            pid: u32::MAX - 1,
+            port: 19900,
+            host: Some("127.0.0.1".into()),
+            socks5_port: None,
+            started_at_ms: Some(1),
+            start_mode: crate::process::RuntimeStartMode::Daemon,
+            restartable_runtime: true,
+            binary_path: None,
+            system_proxy_enabled: None,
+            system_proxy_config_revision: None,
+            system_proxy_bypass: None,
+            health_port: None,
+            listener_mode: None,
+        };
+        ensure_lifecycle_helper_for_runtime_info(data_dir, Some(dead_runtime), |_, _, _| {
+            called = true;
+            Ok(1)
+        });
+        assert!(!called);
+
+        let live_runtime = crate::process::RuntimeInfo {
+            pid: current_pid,
+            port: 19900,
+            host: Some("127.0.0.1".into()),
+            socks5_port: None,
+            started_at_ms: bifrost_core::current_process_start_time_ms(),
+            start_mode: crate::process::RuntimeStartMode::Daemon,
+            restartable_runtime: true,
+            binary_path: None,
+            system_proxy_enabled: None,
+            system_proxy_config_revision: None,
+            system_proxy_bypass: None,
+            health_port: None,
+            listener_mode: None,
+        };
+        ensure_lifecycle_helper_for_runtime_info(
+            data_dir,
+            Some(live_runtime.clone()),
+            |dir, pid, _| {
+                called = true;
+                assert_eq!(dir, data_dir);
+                assert_eq!(pid, current_pid);
+                Err(std::io::Error::other("spawn failed"))
+            },
+        );
+        assert!(called);
+
+        bifrost_core::update_system_proxy_owner_state(data_dir, |owner| {
+            owner.pid = Some(current_pid);
+            owner.helper_pid = Some(current_pid);
+            owner.helper_started_at_ms = bifrost_core::current_process_start_time_ms();
+        })
+        .unwrap();
+        let mut called_again = false;
+        ensure_lifecycle_helper_for_runtime_info(data_dir, Some(live_runtime), |_, _, _| {
+            called_again = true;
+            Ok(1)
+        });
+        assert!(!called_again);
     }
 }

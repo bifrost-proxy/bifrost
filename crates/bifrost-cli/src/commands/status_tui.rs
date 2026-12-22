@@ -1,4 +1,6 @@
-use std::io::stdout;
+use std::io::{stdin, stdout, IsTerminal};
+#[cfg(unix)]
+use std::sync::atomic::AtomicBool;
 use std::sync::atomic::{AtomicU16, Ordering};
 use std::sync::mpsc;
 use std::sync::Arc;
@@ -1116,34 +1118,191 @@ fn latest_call_for_grant<'a>(
         .max_by_key(|call| call.started_at)
 }
 
-pub fn run_status_tui() -> bifrost_core::Result<()> {
-    enable_raw_mode()?;
-    stdout().execute(EnterAlternateScreen)?;
+#[cfg(unix)]
+static TUI_TERMINATE_REQUESTED: AtomicBool = AtomicBool::new(false);
 
-    let mut terminal = Terminal::new(CrosstermBackend::new(stdout()))?;
-    let mut app = App::new();
-    app.refresh();
+#[cfg(unix)]
+extern "C" fn handle_tui_terminate_signal(_sig: libc::c_int) {
+    TUI_TERMINATE_REQUESTED.store(true, Ordering::Release);
+}
 
-    let tick_rate = Duration::from_millis(1000);
+#[cfg(unix)]
+fn install_tui_signal_handlers() {
+    TUI_TERMINATE_REQUESTED.store(false, Ordering::Release);
+    unsafe {
+        libc::signal(
+            libc::SIGHUP,
+            handle_tui_terminate_signal as *const () as libc::sighandler_t,
+        );
+        libc::signal(
+            libc::SIGTERM,
+            handle_tui_terminate_signal as *const () as libc::sighandler_t,
+        );
+    }
+}
+
+#[cfg(unix)]
+fn tui_terminate_requested() -> bool {
+    TUI_TERMINATE_REQUESTED.load(Ordering::Acquire)
+}
+
+#[cfg(not(unix))]
+fn install_tui_signal_handlers() {}
+
+#[cfg(not(unix))]
+fn tui_terminate_requested() -> bool {
+    false
+}
+
+#[cfg(unix)]
+fn fd_has_hangup(fd: std::os::fd::RawFd) -> bool {
+    let mut pollfd = libc::pollfd {
+        fd,
+        events: libc::POLLHUP | libc::POLLERR | libc::POLLNVAL,
+        revents: 0,
+    };
+    let rc = unsafe { libc::poll(&mut pollfd, 1, 0) };
+    if rc < 0 {
+        let err = std::io::Error::last_os_error();
+        return err.kind() != std::io::ErrorKind::Interrupted;
+    }
+    (pollfd.revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL)) != 0
+}
+
+fn terminal_disconnected(stdin_is_tty: bool, stdout_is_tty: bool, hangup: bool) -> bool {
+    !stdin_is_tty || !stdout_is_tty || hangup
+}
+
+fn is_terminal_disconnected() -> bool {
+    #[cfg(unix)]
+    let hangup = {
+        use std::os::fd::AsRawFd;
+        fd_has_hangup(stdin().as_raw_fd()) || fd_has_hangup(stdout().as_raw_fd())
+    };
+    #[cfg(not(unix))]
+    let hangup = false;
+    terminal_disconnected(stdin().is_terminal(), stdout().is_terminal(), hangup)
+}
+
+fn is_terminal_disconnect_io_error(error: &std::io::Error) -> bool {
+    if matches!(
+        error.kind(),
+        std::io::ErrorKind::UnexpectedEof
+            | std::io::ErrorKind::BrokenPipe
+            | std::io::ErrorKind::NotConnected
+    ) {
+        return true;
+    }
+    #[cfg(unix)]
+    if matches!(
+        error.raw_os_error(),
+        Some(libc::EIO) | Some(libc::ENXIO) | Some(libc::EBADF) | Some(libc::EPIPE)
+    ) {
+        return true;
+    }
+    false
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum TuiEventOutcome {
+    Continue,
+    Exit,
+}
+
+fn handle_tui_io_error(error: std::io::Error) -> bifrost_core::Result<TuiEventOutcome> {
+    if is_terminal_disconnect_io_error(&error) {
+        Ok(TuiEventOutcome::Exit)
+    } else {
+        Err(error.into())
+    }
+}
+
+fn process_tui_event_step<P, R>(
+    app: &mut App,
+    timeout: Duration,
+    poll_fn: P,
+    read_fn: R,
+) -> bifrost_core::Result<TuiEventOutcome>
+where
+    P: FnOnce(Duration) -> std::io::Result<bool>,
+    R: FnOnce() -> std::io::Result<Event>,
+{
+    match poll_fn(timeout) {
+        Ok(true) => match read_fn() {
+            Ok(Event::Key(key)) if key.kind == KeyEventKind::Press => match key.code {
+                KeyCode::Char('q') | KeyCode::Esc => Ok(TuiEventOutcome::Exit),
+                KeyCode::Char('c')
+                    if key
+                        .modifiers
+                        .contains(crossterm::event::KeyModifiers::CONTROL) =>
+                {
+                    Ok(TuiEventOutcome::Exit)
+                }
+                KeyCode::Tab | KeyCode::Right => {
+                    app.next_tab();
+                    Ok(TuiEventOutcome::Continue)
+                }
+                KeyCode::BackTab | KeyCode::Left => {
+                    app.prev_tab();
+                    Ok(TuiEventOutcome::Continue)
+                }
+                KeyCode::Char('r') => {
+                    app.refresh_with_options(true);
+                    Ok(TuiEventOutcome::Continue)
+                }
+                _ => Ok(TuiEventOutcome::Continue),
+            },
+            Ok(_) => Ok(TuiEventOutcome::Continue),
+            Err(error) => handle_tui_io_error(error),
+        },
+        Ok(false) => Ok(TuiEventOutcome::Continue),
+        Err(error) => handle_tui_io_error(error),
+    }
+}
+
+struct TerminalCleanupGuard;
+
+impl Drop for TerminalCleanupGuard {
+    fn drop(&mut self) {
+        let _ = disable_raw_mode();
+        let _ = stdout().execute(LeaveAlternateScreen);
+    }
+}
+
+fn run_status_tui_loop<D, P, R>(
+    app: &mut App,
+    tick_rate: Duration,
+    mut should_exit: impl FnMut() -> bool,
+    mut draw_fn: D,
+    mut poll_fn: P,
+    mut read_fn: R,
+) -> bifrost_core::Result<()>
+where
+    D: FnMut(&App) -> std::io::Result<()>,
+    P: FnMut(Duration) -> std::io::Result<bool>,
+    R: FnMut() -> std::io::Result<Event>,
+{
     let mut last_tick = Instant::now();
 
     loop {
+        if should_exit() {
+            break;
+        }
         app.drain_push_events();
-        terminal.draw(|frame| ui(frame, &app))?;
+        if let Err(error) = draw_fn(app) {
+            if handle_tui_io_error(error)? == TuiEventOutcome::Exit {
+                break;
+            }
+        }
 
         let timeout = tick_rate.saturating_sub(last_tick.elapsed());
-        if event::poll(timeout)? {
-            if let Event::Key(key) = event::read()? {
-                if key.kind == KeyEventKind::Press {
-                    match key.code {
-                        KeyCode::Char('q') | KeyCode::Esc => break,
-                        KeyCode::Tab | KeyCode::Right => app.next_tab(),
-                        KeyCode::BackTab | KeyCode::Left => app.prev_tab(),
-                        KeyCode::Char('r') => app.refresh_with_options(true),
-                        _ => {}
-                    }
-                }
-            }
+        if process_tui_event_step(app, timeout, &mut poll_fn, &mut read_fn)?
+            == TuiEventOutcome::Exit
+        {
+            break;
+        }
+        if should_exit() {
+            break;
         }
 
         if last_tick.elapsed() >= tick_rate {
@@ -1152,10 +1311,84 @@ pub fn run_status_tui() -> bifrost_core::Result<()> {
         }
     }
 
-    disable_raw_mode()?;
-    stdout().execute(LeaveAlternateScreen)?;
-
     Ok(())
+}
+
+fn run_status_tui_with_backend<B, M, E, P, R>(
+    backend: B,
+    mut map_backend_error: M,
+    mut should_exit: E,
+    poll_fn: P,
+    read_fn: R,
+) -> bifrost_core::Result<()>
+where
+    B: ratatui::backend::Backend,
+    M: FnMut(B::Error) -> std::io::Error,
+    E: FnMut() -> bool,
+    P: FnMut(Duration) -> std::io::Result<bool>,
+    R: FnMut() -> std::io::Result<Event>,
+{
+    let mut terminal = Terminal::new(backend).map_err(&mut map_backend_error)?;
+    let mut app = App::new();
+    app.refresh();
+    run_status_tui_loop(
+        &mut app,
+        Duration::from_millis(1000),
+        &mut should_exit,
+        |app| {
+            terminal
+                .draw(|frame| ui(frame, app))
+                .map(|_| ())
+                .map_err(&mut map_backend_error)
+        },
+        poll_fn,
+        read_fn,
+    )
+}
+
+fn run_status_tui_with_hooks<S, B, M, E, P, R>(
+    disconnected: bool,
+    enter_terminal: S,
+    backend: B,
+    map_backend_error: M,
+    should_exit: E,
+    poll_fn: P,
+    read_fn: R,
+) -> bifrost_core::Result<()>
+where
+    S: FnOnce() -> std::io::Result<()>,
+    B: ratatui::backend::Backend,
+    M: FnMut(B::Error) -> std::io::Error,
+    E: FnMut() -> bool,
+    P: FnMut(Duration) -> std::io::Result<bool>,
+    R: FnMut() -> std::io::Result<Event>,
+{
+    if disconnected {
+        return Err(bifrost_core::BifrostError::Config(
+            "Status TUI requires an interactive terminal (TTY)".to_string(),
+        ));
+    }
+    install_tui_signal_handlers();
+    enter_terminal()?;
+    let _cleanup = TerminalCleanupGuard;
+
+    run_status_tui_with_backend(backend, map_backend_error, should_exit, poll_fn, read_fn)
+}
+
+pub fn run_status_tui() -> bifrost_core::Result<()> {
+    run_status_tui_with_hooks(
+        is_terminal_disconnected(),
+        || {
+            enable_raw_mode()?;
+            stdout().execute(EnterAlternateScreen)?;
+            Ok(())
+        },
+        CrosstermBackend::new(stdout()),
+        std::convert::identity,
+        || tui_terminate_requested() || is_terminal_disconnected(),
+        event::poll,
+        event::read,
+    )
 }
 
 fn ui(frame: &mut Frame, app: &App) {
@@ -2663,5 +2896,329 @@ mod tests {
             .any(|l| l.contains("TLS Interception: Enabled")));
         assert!(lines.iter().any(|l| l.contains("CLI Proxy (ENV):")));
         assert!(lines.iter().any(|l| l.contains("Performance:")));
+    }
+
+    #[test]
+    fn terminal_disconnect_helpers_detect_non_tty_hangup_and_io_errors() {
+        assert!(!terminal_disconnected(true, true, false));
+        assert!(terminal_disconnected(false, true, false));
+        assert!(terminal_disconnected(true, false, false));
+        assert!(terminal_disconnected(true, true, true));
+
+        for kind in [
+            std::io::ErrorKind::UnexpectedEof,
+            std::io::ErrorKind::BrokenPipe,
+            std::io::ErrorKind::NotConnected,
+        ] {
+            assert!(is_terminal_disconnect_io_error(&std::io::Error::new(
+                kind, "closed"
+            )));
+        }
+        #[cfg(unix)]
+        assert!(is_terminal_disconnect_io_error(
+            &std::io::Error::from_raw_os_error(libc::EIO)
+        ));
+        assert!(!is_terminal_disconnect_io_error(&std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "timeout"
+        )));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fd_has_hangup_detects_closed_pipe_peer() {
+        let mut fds = [0 as libc::c_int; 2];
+        assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+        let read_fd = fds[0];
+        let write_fd = fds[1];
+        assert!(!fd_has_hangup(read_fd));
+        unsafe { libc::close(write_fd) };
+        assert!(fd_has_hangup(read_fd));
+        unsafe { libc::close(read_fd) };
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn tui_signal_handler_marks_terminate_requested() {
+        install_tui_signal_handlers();
+        assert!(!tui_terminate_requested());
+        handle_tui_terminate_signal(libc::SIGHUP);
+        assert!(tui_terminate_requested());
+        TUI_TERMINATE_REQUESTED.store(false, Ordering::Release);
+    }
+
+    #[test]
+    fn process_tui_event_step_handles_keys_eof_and_errors() {
+        use crossterm::event::{KeyEvent, KeyModifiers};
+
+        let mut app = dummy_app();
+        let timeout = Duration::from_millis(1);
+
+        assert_eq!(
+            process_tui_event_step(
+                &mut app,
+                timeout,
+                |_| Ok(false),
+                || unreachable!("read should not run when poll returns false"),
+            )
+            .unwrap(),
+            TuiEventOutcome::Continue
+        );
+
+        assert_eq!(
+            process_tui_event_step(
+                &mut app,
+                timeout,
+                |_| Ok(true),
+                || Ok(Event::Key(KeyEvent::new(
+                    KeyCode::Char('q'),
+                    KeyModifiers::NONE
+                ))),
+            )
+            .unwrap(),
+            TuiEventOutcome::Exit
+        );
+
+        assert_eq!(
+            process_tui_event_step(
+                &mut app,
+                timeout,
+                |_| Ok(true),
+                || Ok(Event::Key(KeyEvent::new(
+                    KeyCode::Char('c'),
+                    KeyModifiers::CONTROL
+                ))),
+            )
+            .unwrap(),
+            TuiEventOutcome::Exit
+        );
+
+        assert_eq!(
+            process_tui_event_step(
+                &mut app,
+                timeout,
+                |_| Ok(true),
+                || Ok(Event::Key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE))),
+            )
+            .unwrap(),
+            TuiEventOutcome::Continue
+        );
+        assert_eq!(app.selected_tab, 1);
+
+        assert_eq!(
+            process_tui_event_step(
+                &mut app,
+                timeout,
+                |_| Ok(true),
+                || Ok(Event::Key(KeyEvent::new(
+                    KeyCode::BackTab,
+                    KeyModifiers::NONE
+                ))),
+            )
+            .unwrap(),
+            TuiEventOutcome::Continue
+        );
+        assert_eq!(app.selected_tab, 0);
+
+        assert_eq!(
+            process_tui_event_step(
+                &mut app,
+                timeout,
+                |_| Ok(true),
+                || Ok(Event::Key(KeyEvent::new(
+                    KeyCode::Char('r'),
+                    KeyModifiers::NONE
+                ))),
+            )
+            .unwrap(),
+            TuiEventOutcome::Continue
+        );
+
+        assert_eq!(
+            process_tui_event_step(
+                &mut app,
+                timeout,
+                |_| Ok(true),
+                || Ok(Event::Key(KeyEvent::new(
+                    KeyCode::Char('x'),
+                    KeyModifiers::NONE
+                ))),
+            )
+            .unwrap(),
+            TuiEventOutcome::Continue
+        );
+
+        assert_eq!(
+            process_tui_event_step(&mut app, timeout, |_| Ok(true), || Ok(Event::FocusGained))
+                .unwrap(),
+            TuiEventOutcome::Continue
+        );
+
+        assert_eq!(
+            process_tui_event_step(
+                &mut app,
+                timeout,
+                |_| Ok(true),
+                || Err(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "eof"
+                )),
+            )
+            .unwrap(),
+            TuiEventOutcome::Exit
+        );
+
+        #[cfg(unix)]
+        assert_eq!(
+            process_tui_event_step(
+                &mut app,
+                timeout,
+                |_| Err(std::io::Error::from_raw_os_error(libc::EIO)),
+                || unreachable!(),
+            )
+            .unwrap(),
+            TuiEventOutcome::Exit
+        );
+
+        assert!(process_tui_event_step(
+            &mut app,
+            timeout,
+            |_| Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "denied"
+            )),
+            || unreachable!(),
+        )
+        .is_err());
+
+        assert!(process_tui_event_step(
+            &mut app,
+            timeout,
+            |_| Ok(true),
+            || Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "denied"
+            )),
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn run_status_tui_rejects_non_interactive_terminal_and_backend_renders() {
+        use crossterm::event::{KeyEvent, KeyModifiers};
+
+        if !stdin().is_terminal() || !stdout().is_terminal() {
+            assert!(is_terminal_disconnected());
+            let err = run_status_tui().unwrap_err();
+            assert!(err.to_string().contains("interactive terminal"));
+        }
+        {
+            let _cleanup = TerminalCleanupGuard;
+        }
+        let backend = ratatui::backend::TestBackend::new(80, 24);
+        run_status_tui_with_hooks(
+            false,
+            || Ok(()),
+            backend,
+            |never| match never {},
+            || false,
+            |_| Ok(true),
+            || {
+                Ok(Event::Key(KeyEvent::new(
+                    KeyCode::Char('q'),
+                    KeyModifiers::NONE,
+                )))
+            },
+        )
+        .unwrap();
+        let err = run_status_tui_with_hooks(
+            true,
+            || Ok(()),
+            ratatui::backend::TestBackend::new(80, 24),
+            |never| match never {},
+            || false,
+            |_| Ok(false),
+            || unreachable!(),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("interactive terminal"));
+    }
+
+    #[test]
+    fn run_status_tui_loop_exits_on_signal_draw_eof_and_key_quit() {
+        use crossterm::event::{KeyEvent, KeyModifiers};
+
+        let mut app = dummy_app();
+        run_status_tui_loop(
+            &mut app,
+            Duration::from_millis(10),
+            || true,
+            |_| unreachable!("draw must not run when exit is already requested"),
+            |_| unreachable!(),
+            || unreachable!(),
+        )
+        .unwrap();
+
+        run_status_tui_loop(
+            &mut app,
+            Duration::from_millis(10),
+            || false,
+            |_| Err(std::io::Error::new(std::io::ErrorKind::BrokenPipe, "pipe")),
+            |_| unreachable!(),
+            || unreachable!(),
+        )
+        .unwrap();
+
+        assert!(run_status_tui_loop(
+            &mut app,
+            Duration::from_millis(10),
+            || false,
+            |_| Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "denied"
+            )),
+            |_| unreachable!(),
+            || unreachable!(),
+        )
+        .is_err());
+
+        let mut iterations = 0;
+        run_status_tui_loop(
+            &mut app,
+            Duration::from_millis(0),
+            || false,
+            |_| Ok(()),
+            |_| {
+                iterations += 1;
+                Ok(iterations > 1)
+            },
+            || {
+                Ok(Event::Key(KeyEvent::new(
+                    KeyCode::Char('q'),
+                    KeyModifiers::NONE,
+                )))
+            },
+        )
+        .unwrap();
+        assert_eq!(iterations, 2);
+
+        let exit_after_poll = std::cell::Cell::new(false);
+        let mut draw_count = 0;
+        run_status_tui_loop(
+            &mut app,
+            Duration::from_millis(0),
+            || exit_after_poll.get(),
+            |_| {
+                draw_count += 1;
+                Ok(())
+            },
+            |_| {
+                exit_after_poll.set(true);
+                Ok(false)
+            },
+            || unreachable!(),
+        )
+        .unwrap();
+        assert_eq!(draw_count, 1);
     }
 }

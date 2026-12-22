@@ -2,7 +2,10 @@ mod rule_publication;
 mod runtime;
 mod system_proxy;
 #[cfg(test)]
-use system_proxy::resolve_system_proxy_lifecycle_helper_program_from_candidates;
+use system_proxy::{
+    resolve_system_proxy_lifecycle_helper_program_from_candidates,
+    should_start_lifecycle_helper_on_startup, SystemProxyLifecycleHelperStartReason,
+};
 pub use system_proxy::{SharedSystemProxyLifecycleHelperState, SystemProxyLifecycleHelperState};
 
 use std::collections::HashMap;
