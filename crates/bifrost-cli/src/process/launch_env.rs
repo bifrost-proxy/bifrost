@@ -242,19 +242,25 @@ pub fn is_systemd_parent(ppid: u32, parent_comm: Option<&str>) -> bool {
     ppid == 1 || parent_comm.is_some_and(|comm| comm.trim() == "systemd")
 }
 
+#[cfg(any(target_os = "linux", test))]
+fn process_parent_is_systemd_with(
+    pid: u32,
+    read_stat: impl FnOnce(u32) -> Option<String>,
+    read_comm: impl FnOnce(u32) -> Option<String>,
+) -> bool {
+    let Some(ppid) = read_stat(pid).and_then(|stat| parse_proc_stat_ppid(&stat)) else {
+        return false;
+    };
+    ppid == 1 || is_systemd_parent(ppid, read_comm(ppid).as_deref())
+}
+
 #[cfg(target_os = "linux")]
 fn process_parent_is_systemd(pid: u32) -> bool {
-    let Ok(stat) = fs::read_to_string(format!("/proc/{pid}/stat")) else {
-        return false;
-    };
-    let Some(ppid) = parse_proc_stat_ppid(&stat) else {
-        return false;
-    };
-    if ppid == 1 {
-        return true;
-    }
-    let parent_comm = fs::read_to_string(format!("/proc/{ppid}/comm")).ok();
-    is_systemd_parent(ppid, parent_comm.as_deref())
+    process_parent_is_systemd_with(
+        pid,
+        |id| fs::read_to_string(format!("/proc/{id}/stat")).ok(),
+        |ppid| fs::read_to_string(format!("/proc/{ppid}/comm")).ok(),
+    )
 }
 
 #[cfg(any(target_os = "linux", test))]
@@ -262,20 +268,30 @@ pub fn parse_systemd_main_pid(output: &str) -> Option<u32> {
     output.trim().parse::<u32>().ok().filter(|pid| *pid > 0)
 }
 
+#[cfg(any(target_os = "linux", test))]
+fn systemd_unit_owns_pid_with(
+    unit: &str,
+    user_scope: bool,
+    pid: u32,
+    run_show: impl FnOnce(&[&str]) -> Option<String>,
+) -> bool {
+    let args: Vec<&str> = if user_scope {
+        vec!["--user", "show", "--property=MainPID", "--value", unit]
+    } else {
+        vec!["show", "--property=MainPID", "--value", unit]
+    };
+    run_show(&args).and_then(|out| parse_systemd_main_pid(&out)) == Some(pid)
+}
+
 #[cfg(target_os = "linux")]
 fn systemd_unit_owns_pid(unit: &str, user_scope: bool, pid: u32) -> bool {
-    let mut command = Command::new("systemctl");
-    if user_scope {
-        command.arg("--user");
-    }
-    let Ok(output) = command
-        .args(["show", "--property=MainPID", "--value", unit])
-        .output()
-    else {
-        return false;
-    };
-    output.status.success()
-        && parse_systemd_main_pid(&String::from_utf8_lossy(&output.stdout)) == Some(pid)
+    systemd_unit_owns_pid_with(unit, user_scope, pid, |args| {
+        let output = Command::new("systemctl").args(args).output().ok()?;
+        output
+            .status
+            .success()
+            .then(|| String::from_utf8_lossy(&output.stdout).into_owned())
+    })
 }
 
 #[cfg(test)]
@@ -844,6 +860,95 @@ mod tests {
             |_, _| false,
         )
         .is_none());
+
+        assert!(process_parent_is_systemd_with(
+            10,
+            |_| Some("10 (bifrost) S 1 10 10 0".to_string()),
+            |_| None
+        ));
+        assert!(process_parent_is_systemd_with(
+            10,
+            |_| Some("10 (bifrost) S 42 10 10 0".to_string()),
+            |ppid| {
+                assert_eq!(ppid, 42);
+                Some("systemd\n".to_string())
+            }
+        ));
+        assert!(!process_parent_is_systemd_with(10, |_| None, |_| None));
+        assert!(!process_parent_is_systemd_with(
+            10,
+            |_| Some("10 (bifrost) S 42 10 10 0".to_string()),
+            |_| Some("bash\n".to_string())
+        ));
+
+        assert!(systemd_unit_owns_pid_with(
+            "bifrost.service",
+            false,
+            1717,
+            |args| {
+                assert_eq!(
+                    args,
+                    &["show", "--property=MainPID", "--value", "bifrost.service"]
+                );
+                Some("1717\n".to_string())
+            }
+        ));
+        assert!(systemd_unit_owns_pid_with(
+            "bifrost.service",
+            true,
+            1717,
+            |args| {
+                assert_eq!(
+                    args,
+                    &[
+                        "--user",
+                        "show",
+                        "--property=MainPID",
+                        "--value",
+                        "bifrost.service"
+                    ]
+                );
+                Some("1717\n".to_string())
+            }
+        ));
+        assert!(!systemd_unit_owns_pid_with(
+            "bifrost.service",
+            false,
+            1717,
+            |_| Some("9999\n".to_string())
+        ));
+        assert!(!systemd_unit_owns_pid_with(
+            "bifrost.service",
+            false,
+            1717,
+            |_| None
+        ));
+        #[cfg(target_os = "linux")]
+        {
+            assert!(!systemd_unit_owns_pid(
+                "bifrost-nonexistent-unit-coverage-check.service",
+                false,
+                std::process::id()
+            ));
+            assert!(!process_parent_is_systemd(u32::MAX));
+            assert!(resolve_pid_service_manager(std::process::id(), None).is_none());
+        }
+        #[cfg(all(unix, not(target_os = "macos")))]
+        {
+            let key = "BIFROST_HYSTERIA2_COVERAGE_APPLY_ENV_TEST";
+            std::env::remove_var(key);
+            let vars = BTreeMap::from([(key.to_string(), "1".to_string())]);
+            apply_preserved_runtime_env_to_current_process(&vars);
+            assert_eq!(std::env::var(key).ok().as_deref(), Some("1"));
+            let override_vars = BTreeMap::from([(key.to_string(), "2".to_string())]);
+            apply_preserved_runtime_env_to_current_process(&override_vars);
+            assert_eq!(
+                std::env::var(key).ok().as_deref(),
+                Some("1"),
+                "existing caller env must not be overwritten"
+            );
+            std::env::remove_var(key);
+        }
     }
 
     #[test]
