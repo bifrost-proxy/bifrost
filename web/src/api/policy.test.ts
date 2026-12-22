@@ -41,7 +41,12 @@ describe("policy editor", () => {
   });
 });
 
-import { changeDevice, exportDevice, profileFile } from "./policy";
+import {
+  changeDevice,
+  exportDevice,
+  profileFile,
+  suggestedDeviceHosts,
+} from "./policy";
 it("exports only the selected account by POST and preserves the binary profile", async () => {
   changeDevice(3, { action: "enable", id: "abc", enabled: false });
   expect(post).toHaveBeenCalledWith("/policy/devices", {
@@ -80,6 +85,19 @@ it("exports only the selected account by POST and preserves the binary profile",
   expect(JSON.parse(await profileFile(profile, "json").text())).toEqual(
     profile.config,
   );
+});
+
+it("deduplicates and orders suggested device export hosts", () => {
+  expect(
+    suggestedDeviceHosts("192.168.8.48", ["192.168.8.48", "192.168.8.68"]),
+  ).toEqual(["192.168.8.48", "192.168.8.68"]);
+  expect(
+    suggestedDeviceHosts("43.160.209.254", ["10.3.0.3", "43.160.209.254"]),
+  ).toEqual(["43.160.209.254", "10.3.0.3"]);
+  expect(suggestedDeviceHosts("  ", [" 192.168.8.48 ", ""])).toEqual([
+    "192.168.8.48",
+  ]);
+  expect(suggestedDeviceHosts(undefined, undefined)).toEqual([]);
 });
 
 it("round-trips plan rules and rejects broken account drafts", () => {

@@ -51,6 +51,16 @@ fn frames(bytes: &[u8]) -> Vec<String> {
         .collect()
 }
 
+pub(super) fn is_unresolvable_sing_box_host(host: &str) -> bool {
+    let normalized = host.trim().trim_end_matches('.').to_ascii_lowercase();
+    normalized == "local"
+        || normalized.ends_with(".local")
+        || normalized == "invalid"
+        || normalized.ends_with(".invalid")
+        || normalized == "localhost"
+        || normalized.ends_with(".localhost")
+}
+
 pub(super) fn profile(
     id: &str,
     r: &Record,
@@ -58,12 +68,19 @@ pub(super) fn profile(
     host: &str,
     tuic: Option<&Listener>,
 ) -> Result<Value, String> {
+    let host = host.trim();
     if !host_valid(host) && host.parse::<IpAddr>().is_err()
         || host
             .parse::<IpAddr>()
             .is_ok_and(|ip| ip.is_unspecified() || ip.is_multicast())
     {
         return Err("Invalid server host".into());
+    }
+    if is_unresolvable_sing_box_host(host) {
+        return Err(
+            "Server address cannot use .local, .invalid, or localhost; enter a reachable LAN/public IP or DNS hostname"
+                .into(),
+        );
     }
     let mut config: Value = serde_json::from_str(include_str!("sing-box.json")).unwrap();
     config["experimental"]["cache_file"]["cache_id"] =
