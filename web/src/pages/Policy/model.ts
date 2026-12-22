@@ -128,6 +128,23 @@ export interface PolicyOverviewStats {
   activeListenerProtocols: string[];
 }
 
+export interface RollbackFetchEvidenceSummary {
+  autoDevices: number;
+  completeCurrentPullDevices: number;
+  partialCurrentPullDevices: number;
+  noCurrentPullEvidenceDevices: number;
+}
+
+export interface RollbackConfirmGuardInput {
+  pendingTargetRev: number | null;
+  pendingBaseRev: number | null;
+  activePreviewRev: number | null;
+  currentRevision: number;
+  availableHistoryRevs: number[];
+  dirty: boolean;
+  busy: boolean;
+}
+
 export interface HostSimulationResult {
   host: string;
   valid: boolean;
@@ -744,6 +761,66 @@ export function buildOverviewStats(
     ),
     activeListenerProtocols: Array.from(activeListenerSet),
   };
+}
+
+export function summarizeRollbackFetchEvidence(
+  deviceViews: DeviceView[],
+  publishedRevision: number,
+): RollbackFetchEvidenceSummary {
+  let autoDevices = 0;
+  let completeCurrentPullDevices = 0;
+  let partialCurrentPullDevices = 0;
+  let noCurrentPullEvidenceDevices = 0;
+
+  for (const device of deviceViews) {
+    if (!device.enabled || device.target !== "auto") {
+      continue;
+    }
+    autoDevices += 1;
+
+    let currentRoleHits = 0;
+    for (const role of ALL_ROLES) {
+      if (device.fetches.roles[role.key]?.revision === publishedRevision) {
+        currentRoleHits += 1;
+      }
+    }
+
+    if (
+      currentRoleHits === ALL_ROLES.length &&
+      !device.fetches.mixed &&
+      device.fetches.revisionKeys.length === 1 &&
+      device.fetches.revisionKeys[0] === publishedRevision
+    ) {
+      completeCurrentPullDevices += 1;
+    } else if (currentRoleHits > 0) {
+      partialCurrentPullDevices += 1;
+    } else {
+      noCurrentPullEvidenceDevices += 1;
+    }
+  }
+
+  return {
+    autoDevices,
+    completeCurrentPullDevices,
+    partialCurrentPullDevices,
+    noCurrentPullEvidenceDevices,
+  };
+}
+
+export function canConfirmRollbackTarget(
+  input: RollbackConfirmGuardInput,
+): boolean {
+  const {
+    pendingTargetRev,
+    pendingBaseRev,
+    activePreviewRev,
+    currentRevision,
+  } = input;
+  if (input.dirty || input.busy) return false;
+  if (pendingTargetRev === null || activePreviewRev === null) return false;
+  if (pendingTargetRev !== activePreviewRev) return false;
+  if (pendingBaseRev !== currentRevision) return false;
+  return input.availableHistoryRevs.includes(pendingTargetRev);
 }
 
 export function getSetEntries(entity: Entity): string[] {

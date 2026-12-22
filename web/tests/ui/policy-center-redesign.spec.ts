@@ -362,6 +362,7 @@ async function installPolicyMocks(page: Page) {
   const state = createFixtureState();
   const explainCalls: Array<{ protocol: string; user: string; host: string }> =
     [];
+  const rollbackCalls: Array<{ revision: number; to: number }> = [];
   const pageErrors: string[] = [];
   page.on("pageerror", (error) => {
     pageErrors.push(error.message);
@@ -657,6 +658,10 @@ async function installPolicyMocks(page: Page) {
             json: { error: "Revision not found" },
           });
         }
+        rollbackCalls.push({
+          revision: body.revision ?? -1,
+          to: body.to,
+        });
         state.snapshot = {
           revision: state.snapshot.revision + 1,
           document: structuredClone(entry[1]),
@@ -696,7 +701,7 @@ async function installPolicyMocks(page: Page) {
 
   await page.route("**/_bifrost/api/push**", (route) => route.abort());
 
-  return { state, explainCalls, pageErrors };
+  return { state, explainCalls, rollbackCalls, pageErrors };
 }
 
 async function maybeCapture(page: Page, filename: string) {
@@ -848,7 +853,8 @@ test("policy reverse impact lookup, draft semantic diff with unmatched default e
   page,
 }) => {
   await page.setViewportSize({ width: 1440, height: 920 });
-  const { pageErrors } = await installPolicyMocks(page);
+  const { state, rollbackCalls, pageErrors } = await installPolicyMocks(page);
+  const expectedV11Doc = structuredClone(state.snapshot.history[0][1]);
 
   await page.goto("/_bifrost/policy");
   await page.getByRole("tab", { name: /Policy Impact/ }).click();
@@ -913,6 +919,30 @@ test("policy reverse impact lookup, draft semantic diff with unmatched default e
   await expect(page.getByTestId("policy-default-exit-warning")).toContainText(
     "inherit",
   );
+  await page
+    .getByTestId("policy-changes-workspace")
+    .getByText(/History & Rollback/)
+    .click();
+  await expect(page.getByTestId("policy-rollback-evidence")).toContainText(
+    "v12 pull evidence across 7 auto-routed device(s): 1 complete (15/15) · 3 partial/mixed · 3 without v12 pull evidence",
+  );
+  await expect(page.getByTestId("policy-rollback-evidence")).toContainText(
+    "do not confirm client application",
+  );
+  await expect(page.getByTestId("policy-rollback-evidence")).toContainText(
+    "no guarantee",
+  );
+  await expect(page.getByTestId("policy-rollback-evidence")).not.toContainText(
+    "currently on v12",
+  );
+  await expect(page.getByTestId("policy-changes-workspace")).toContainText(
+    "Discard or publish draft edits before rolling back.",
+  );
+  await expect(page.getByTestId("policy-rollback-restore-v11")).toBeDisabled();
+  await page
+    .getByTestId("policy-changes-workspace")
+    .getByText(/Draft Publish/)
+    .click();
   await maybeCapture(page, "03-changes-diff-light-en.png");
 
   await page.getByRole("button", { name: "Publish", exact: true }).click();
@@ -935,11 +965,35 @@ test("policy reverse impact lookup, draft semantic diff with unmatched default e
   await expect(page.getByTestId("policy-changes-workspace")).toContainText(
     "Credentials never roll back",
   );
-  await page.getByRole("button", { name: "Restore" }).first().click();
-  await page.locator(".ant-popconfirm .ant-btn-primary").click();
+  await expect(page.getByTestId("policy-rollback-evidence")).toContainText(
+    "v13 pull evidence across 7 auto-routed device(s): 0 complete (15/15) · 0 partial/mixed · 7 without v13 pull evidence",
+  );
+  await expect(page.getByTestId("policy-rollback-restore-v12")).toBeEnabled();
+  await expect(page.getByTestId("policy-rollback-restore-v11")).toBeDisabled();
+
+  await page.getByTestId("policy-rollback-restore-v12").click();
+  await expect(
+    page.getByRole("button", { name: "Confirm Restore v12 → v14" }),
+  ).toBeVisible();
+  await page.getByTestId("policy-rollback-preview-v11").click();
+  await expect(
+    page.getByRole("button", { name: "Confirm Restore v12 → v14" }),
+  ).toHaveCount(0);
+  expect(rollbackCalls).toEqual([]);
+  await expect(page.getByTestId("policy-rollback-restore-v12")).toBeDisabled();
+  await expect(page.getByTestId("policy-rollback-restore-v11")).toBeEnabled();
+  await expect(page.getByTestId("policy-changes-workspace")).toContainText(
+    "Current v13 → Target v11 (published as v14)",
+  );
+
+  await page.getByTestId("policy-rollback-restore-v11").click();
+  await page.getByRole("button", { name: "Confirm Restore v11 → v14" }).click();
   await expect(page.getByTestId("policy-revision-tag")).toContainText(
     "v14 · Published",
   );
+  expect(rollbackCalls).toEqual([{ revision: 13, to: 11 }]);
+  expect(state.snapshot.revision).toBe(14);
+  expect(state.snapshot.document).toEqual(expectedV11Doc);
 
   await page.getByRole("tab", { name: /Config & Accounts/ }).click();
   await page.getByRole("tab", { name: /Shared plans/ }).click();
@@ -1003,6 +1057,21 @@ test("dark theme, zh-CN locale, 390px narrow mobile layout and prefers-reduced-m
   await expect(page.getByTestId("policy-center-root")).not.toContainText(
     "policy.",
   );
+
+  await page.getByRole("tab", { name: /变更预览与回滚/ }).click();
+  await expect(page.getByTestId("policy-rollback-evidence")).toContainText(
+    "v12 拉取证据（7 台自动分流设备）：完整拉取 (15/15) 1 台 · 部分/混版拉取 3 台 · 无 v12 拉取证据 3 台",
+  );
+  await expect(page.getByTestId("policy-rollback-evidence")).toContainText(
+    "无法确认客户端已应用",
+  );
+  await expect(page.getByTestId("policy-rollback-evidence")).toContainText(
+    "不保证",
+  );
+  await expect(page.getByTestId("policy-center-root")).not.toContainText(
+    "policy.",
+  );
+  await page.getByRole("tab", { name: /总览与设备追踪/ }).click();
 
   const darkSurfaceBg = await page
     .locator(".policy-topbar")

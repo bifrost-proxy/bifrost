@@ -6,12 +6,14 @@ import {
   buildDeviceViews,
   buildOverviewStats,
   buildPolicyImpactItems,
+  canConfirmRollbackTarget,
   classifyAttention,
   computePolicyDiff,
   evaluatePolicyImpact,
   matchesHost,
   simulateDeviceHost,
   summarizeFetches,
+  summarizeRollbackFetchEvidence,
 } from "./model";
 
 function makeBasePolicy(): Policy {
@@ -554,5 +556,129 @@ describe("Policy model layered simulation, impact lookup and diff", () => {
           item.entityId === "tuic/demo-tuic-01",
       ),
     ).toBe(true);
+  });
+
+  it("separates complete 15/15 pulls from partial/mixed and unrecorded pulls in rollback fetch evidence", () => {
+    const mixedAndPartialObserved: Observed = {
+      revision: 12,
+      accounts: {},
+      fetches: {
+        "tuic/demo-tuic-01": makeRoleMap(ALL_ROLES, 12),
+        "trojan/demo-trojan-02": {
+          ...makeRoleMap(ALL_ROLES, 12),
+          "policy:fakeip": { revision: 11, time: 1699999000 },
+        },
+        "hysteria2/demo-hy2-03": makeRoleMap(SHARED_ROLES, 12),
+        "wireguard/demo-wg-04": makeRoleMap(ALL_ROLES, 11),
+        "ss/demo-ss-05": makeRoleMap(ALL_ROLES, 12),
+      },
+    };
+    const extraAccounts: Accounts = {
+      ...accounts,
+      rows: [
+        ...accounts.rows,
+        {
+          id: "demo-tuic-06",
+          protocol: "tuic",
+          name: "Demo-NoRecord",
+          target: "auto",
+          managed: true,
+          export_blocked: null,
+          enabled: true,
+          available: true,
+          online: false,
+          last: null,
+          ip: null,
+          up: 0,
+          down: 0,
+        },
+        {
+          id: "demo-tuic-07",
+          protocol: "tuic",
+          name: "Demo-Disabled",
+          target: "auto",
+          managed: true,
+          export_blocked: null,
+          enabled: false,
+          available: true,
+          online: false,
+          last: null,
+          ip: null,
+          up: 0,
+          down: 0,
+        },
+      ],
+    };
+    const evidenceViews = buildDeviceViews(
+      doc,
+      12,
+      extraAccounts,
+      mixedAndPartialObserved,
+      undefined,
+    );
+    const evidence = summarizeRollbackFetchEvidence(evidenceViews, 12);
+    expect(evidence).toEqual({
+      autoDevices: 5,
+      completeCurrentPullDevices: 1,
+      partialCurrentPullDevices: 2,
+      noCurrentPullEvidenceDevices: 2,
+    });
+
+    const namedOnlyAndExtraMixed: Observed = {
+      revision: 12,
+      accounts: {},
+      fetches: {
+        "tuic/demo-tuic-01": {
+          ...makeRoleMap(ALL_ROLES, 12),
+          "extra:legacy": { revision: 11, time: 1699999000 },
+        },
+        "trojan/demo-trojan-02": {
+          named: { revision: 12, time: 1700000100 },
+        },
+      },
+    };
+    const edgeViews = buildDeviceViews(
+      doc,
+      12,
+      accounts,
+      namedOnlyAndExtraMixed,
+      undefined,
+    );
+    expect(summarizeRollbackFetchEvidence(edgeViews, 12)).toEqual({
+      autoDevices: 4,
+      completeCurrentPullDevices: 0,
+      partialCurrentPullDevices: 1,
+      noCurrentPullEvidenceDevices: 3,
+    });
+  });
+
+  it("blocks rollback confirmation on wrong target, selection change, stale base rev, dirty draft or busy state", () => {
+    const base = {
+      pendingTargetRev: 11,
+      pendingBaseRev: 12,
+      activePreviewRev: 11,
+      currentRevision: 12,
+      availableHistoryRevs: [11, 10],
+      dirty: false,
+      busy: false,
+    };
+    expect(canConfirmRollbackTarget(base)).toBe(true);
+    expect(
+      canConfirmRollbackTarget({ ...base, activePreviewRev: 10 }),
+    ).toBe(false);
+    expect(
+      canConfirmRollbackTarget({ ...base, pendingTargetRev: 10 }),
+    ).toBe(false);
+    expect(
+      canConfirmRollbackTarget({ ...base, pendingTargetRev: null }),
+    ).toBe(false);
+    expect(
+      canConfirmRollbackTarget({ ...base, currentRevision: 13 }),
+    ).toBe(false);
+    expect(
+      canConfirmRollbackTarget({ ...base, availableHistoryRevs: [10] }),
+    ).toBe(false);
+    expect(canConfirmRollbackTarget({ ...base, dirty: true })).toBe(false);
+    expect(canConfirmRollbackTarget({ ...base, busy: true })).toBe(false);
   });
 });

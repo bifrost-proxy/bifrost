@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import {
   Alert,
   Button,
@@ -25,7 +25,9 @@ import {
 } from "../../api/policy";
 import { useI18n, type TranslationKey } from "../../i18n";
 import {
+  canConfirmRollbackTarget,
   computePolicyDiff,
+  summarizeRollbackFetchEvidence,
   type DeviceDiffImpact,
   type DeviceView,
   type PolicyDiffResult,
@@ -276,8 +278,17 @@ export default function ChangesRollback({
     () => [...snap.history].reverse(),
     [snap.history],
   );
-  const [previewRev, setPreviewRev] = useState<number | null>(
-    historyDescending[0]?.[0] ?? null,
+  const [previewSelection, setPreviewSelection] = useState<{
+    targetRev: number;
+    baseRev: number;
+  } | null>(null);
+  const [pendingRollback, setPendingRollback] = useState<{
+    targetRev: number;
+    baseRev: number;
+  } | null>(null);
+  const availableHistoryRevs = useMemo(
+    () => historyDescending.map((item) => item[0]),
+    [historyDescending],
   );
 
   const draftDiff = useMemo(
@@ -286,12 +297,17 @@ export default function ChangesRollback({
   );
 
   const activeRollbackEntry = useMemo(() => {
-    if (previewRev !== null) {
-      const found = historyDescending.find((item) => item[0] === previewRev);
+    if (
+      previewSelection !== null &&
+      previewSelection.baseRev === snap.revision
+    ) {
+      const found = historyDescending.find(
+        (item) => item[0] === previewSelection.targetRev,
+      );
       if (found) return found;
     }
     return historyDescending[0] ?? null;
-  }, [historyDescending, previewRev]);
+  }, [historyDescending, previewSelection, snap.revision]);
 
   const rollbackDiff = useMemo(() => {
     if (!activeRollbackEntry) return null;
@@ -302,18 +318,68 @@ export default function ChangesRollback({
     );
   }, [activeRollbackEntry, deviceViews, snap.document]);
 
-  const devicesOnCurrentRev = useMemo(
-    () =>
-      deviceViews.filter(
-        (device) =>
-          device.enabled &&
-          device.target === "auto" &&
-          device.fetches.currentCount > 0,
-      ).length,
-    [deviceViews],
+  const rollbackFetchEvidence = useMemo(
+    () => summarizeRollbackFetchEvidence(deviceViews, snap.revision),
+    [deviceViews, snap.revision],
   );
 
+  const activeRollbackRev = activeRollbackEntry?.[0] ?? null;
+  const canConfirmCurrent = canConfirmRollbackTarget({
+    pendingTargetRev: pendingRollback?.targetRev ?? null,
+    pendingBaseRev: pendingRollback?.baseRev ?? null,
+    activePreviewRev: activeRollbackRev,
+    currentRevision: snap.revision,
+    availableHistoryRevs,
+    dirty,
+    busy,
+  });
+
+  useEffect(() => {
+    if (dirty || busy) {
+      setPendingRollback(null);
+    }
+  }, [dirty, busy]);
+
   const nextRevision = snap.revision + 1;
+
+  function handleSelectPreview(targetRevision: number) {
+    setPreviewSelection({ targetRev: targetRevision, baseRev: snap.revision });
+    setPendingRollback(null);
+  }
+
+  function handleOpenRollbackConfirm(targetRevision: number) {
+    if (
+      dirty ||
+      busy ||
+      activeRollbackRev === null ||
+      targetRevision !== activeRollbackRev
+    ) {
+      setPendingRollback(null);
+      return;
+    }
+    setPendingRollback({
+      targetRev: targetRevision,
+      baseRev: snap.revision,
+    });
+  }
+
+  async function handleConfirmRollback(targetRevision: number) {
+    const allowed = canConfirmRollbackTarget({
+      pendingTargetRev: pendingRollback?.targetRev ?? null,
+      pendingBaseRev: pendingRollback?.baseRev ?? null,
+      activePreviewRev: activeRollbackRev,
+      currentRevision: snap.revision,
+      availableHistoryRevs,
+      dirty,
+      busy,
+    });
+    if (!allowed || targetRevision !== activeRollbackRev) {
+      setPendingRollback(null);
+      return;
+    }
+    setPendingRollback(null);
+    await onRollback(targetRevision);
+  }
 
   function summarizeDocumentCounts(policyDoc: Policy): string {
     const base = collections.map(
@@ -340,7 +406,10 @@ export default function ChangesRollback({
         </div>
         <Segmented
           value={mode}
-          onChange={(value) => setMode(value as "draft" | "rollback")}
+          onChange={(value) => {
+            setPendingRollback(null);
+            setMode(value as "draft" | "rollback");
+          }}
           options={[
             {
               value: "draft",
@@ -425,7 +494,10 @@ export default function ChangesRollback({
               </div>
               <div>{t("policy.changes.rollbackRule2")}</div>
               <div>
-                {t("policy.changes.rollbackRule3", { rev: snap.revision })}
+                {t("policy.changes.rollbackRule3", {
+                  rev: snap.revision,
+                  nextRev: nextRevision,
+                })}
               </div>
             </div>
 
@@ -472,30 +544,71 @@ export default function ChangesRollback({
                       title: t("policy.changes.colHistoryAction"),
                       width: 210,
                       render: (_, entry) => {
-                        const isPreviewing =
-                          activeRollbackEntry?.[0] === entry[0];
+                        const isPreviewing = activeRollbackRev === entry[0];
+                        const restoreDisabled = dirty || busy || !isPreviewing;
+                        const popconfirmOpen =
+                          isPreviewing &&
+                          canConfirmCurrent &&
+                          pendingRollback?.targetRev === entry[0];
                         return (
                           <Space>
                             <Button
                               size="small"
                               type={isPreviewing ? "primary" : "default"}
-                              onClick={() => setPreviewRev(entry[0])}
+                              data-testid={`policy-rollback-preview-v${entry[0]}`}
+                              onClick={() => handleSelectPreview(entry[0])}
                             >
                               {isPreviewing
                                 ? t("policy.changes.previewing")
                                 : t("policy.changes.previewBtn")}
                             </Button>
                             <Popconfirm
+                              open={popconfirmOpen}
+                              disabled={restoreDisabled}
                               title={t("policy.changes.restoreConfirmTitle", {
                                 target: entry[0],
                                 nextRev: nextRevision,
                               })}
-                              onConfirm={() => void onRollback(entry[0])}
+                              description={t(
+                                "policy.changes.restoreConfirmDesc",
+                                {
+                                  target: entry[0],
+                                  nextRev: nextRevision,
+                                },
+                              )}
+                              okText={t("policy.changes.confirmRestoreBtn", {
+                                target: entry[0],
+                                nextRev: nextRevision,
+                              })}
+                              okButtonProps={{
+                                danger: true,
+                                disabled: !popconfirmOpen,
+                              }}
+                              styles={{ container: { maxWidth: 360 } }}
+                              onOpenChange={(nextOpen) => {
+                                if (!nextOpen) {
+                                  setPendingRollback(null);
+                                  return;
+                                }
+                                handleOpenRollbackConfirm(entry[0]);
+                              }}
+                              onCancel={() => setPendingRollback(null)}
+                              onConfirm={() =>
+                                void handleConfirmRollback(entry[0])
+                              }
                             >
                               <Button
                                 size="small"
                                 icon={<RollbackOutlined />}
-                                disabled={dirty || busy}
+                                disabled={restoreDisabled}
+                                title={
+                                  !isPreviewing
+                                    ? t("policy.changes.restorePreviewFirst")
+                                    : dirty
+                                      ? t("policy.changes.restoreDirtyHint")
+                                      : undefined
+                                }
+                                data-testid={`policy-rollback-restore-v${entry[0]}`}
                               >
                                 {t("policy.changes.restoreBtn")}
                               </Button>
@@ -518,13 +631,22 @@ export default function ChangesRollback({
                     nextRev: nextRevision,
                   })}
                 </Typography.Text>
-                <div className="policy-callout policy-callout-amber">
+                <div
+                  className="policy-callout policy-callout-amber"
+                  data-testid="policy-rollback-evidence"
+                >
                   <strong>
                     {t("policy.changes.rollbackConvergeTitle", {
                       rev: snap.revision,
-                      count: devicesOnCurrentRev,
+                      auto: rollbackFetchEvidence.autoDevices,
+                      complete:
+                        rollbackFetchEvidence.completeCurrentPullDevices,
+                      partial: rollbackFetchEvidence.partialCurrentPullDevices,
+                      unrecorded:
+                        rollbackFetchEvidence.noCurrentPullEvidenceDevices,
                     })}
                   </strong>
+                  <div>{t("policy.changes.rollbackConvergeNote")}</div>
                 </div>
                 {rollbackDiff.hasChanges ? (
                   <PolicyDiffView

@@ -250,18 +250,15 @@ export default function ConfigWorkbench({
           onChange={(value) => onSectionChange(value as ConfigSection)}
         />
       ) : (
-        <Tabs
-          tabPlacement="start"
-          style={{
-            flexShrink: 0,
-            position: "sticky",
-            top: 0,
-            maxHeight: "calc(100vh - 230px)",
-          }}
-          activeKey={section}
-          onChange={(value) => onSectionChange(value as ConfigSection)}
-          items={menuItems}
-        />
+        <div className="policy-config-subnav">
+          <Tabs
+            tabPlacement="start"
+            size="small"
+            activeKey={section}
+            onChange={(value) => onSectionChange(value as ConfigSection)}
+            items={menuItems}
+          />
+        </div>
       )}
 
       <Card

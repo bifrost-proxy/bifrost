@@ -1,6 +1,9 @@
 import { test, expect } from "@playwright/test";
 test("edit a node, validate, publish and restore", async ({ page }) => {
   page.setDefaultTimeout(15000);
+  const beforeSnap = await (
+    await page.request.get("/_bifrost/api/policy")
+  ).json();
   await page.goto("/_bifrost/policy");
   await page.getByRole("tab", { name: /Config & Accounts/ }).click();
   await page.getByRole("tab", { name: /Nodes/ }).click();
@@ -20,15 +23,42 @@ test("edit a node, validate, publish and restore", async ({ page }) => {
     .getByRole("dialog")
     .getByRole("button", { name: /Confirm Publish/ })
     .click();
-  await expect(page.getByText(/v\d+ · Published/)).toBeVisible();
+  const publishedRev = beforeSnap.revision + 1;
+  const restoredRev = publishedRev + 1;
+  await expect(page.getByTestId("policy-revision-tag")).toContainText(
+    `v${publishedRev} · Published`,
+  );
   await page.reload();
   await page.getByRole("tab", { name: /Config & Accounts/ }).click();
   await page.getByRole("tab", { name: /Nodes/ }).click();
   await expect(page.getByText("sg-e2e", { exact: true })).toBeVisible();
   await page.emulateMedia({ colorScheme: "dark" });
   await page.getByRole("tab", { name: /Changes & Rollback/ }).click();
-  await page.getByRole("button", { name: "Restore" }).first().click();
-  await page.locator(".ant-popconfirm .ant-btn-primary").click();
+  await expect(page.getByTestId("policy-changes-workspace")).toContainText(
+    `Current v${publishedRev} → Target v${beforeSnap.revision} (published as v${restoredRev})`,
+  );
+  await expect(page.getByTestId("policy-rollback-evidence")).toContainText(
+    "do not confirm client application",
+  );
+  await expect(page.getByTestId("policy-rollback-evidence")).toContainText(
+    "no guarantee",
+  );
+  await page
+    .getByTestId(`policy-rollback-restore-v${beforeSnap.revision}`)
+    .click();
+  await page
+    .getByRole("button", {
+      name: `Confirm Restore v${beforeSnap.revision} → v${restoredRev}`,
+    })
+    .click();
+  await expect(page.getByTestId("policy-revision-tag")).toContainText(
+    `v${restoredRev} · Published`,
+  );
+  const afterSnap = await (
+    await page.request.get("/_bifrost/api/policy")
+  ).json();
+  expect(afterSnap.revision).toBe(restoredRev);
+  expect(afterSnap.document).toEqual(beforeSnap.document);
   await page.getByRole("tab", { name: /Config & Accounts/ }).click();
   await page.getByRole("tab", { name: /Nodes/ }).click();
   await expect(page.getByText("sg-e2e", { exact: true })).toHaveCount(0);
@@ -133,6 +163,9 @@ test("issue, download and revoke an isolated device", async ({ page }) => {
 test("settings redirects, vertical menu and account policy drafts", async ({
   page,
 }) => {
+  const beforeSnap = await (
+    await page.request.get("/_bifrost/api/policy")
+  ).json();
   await page.goto("/_bifrost/policy");
   await expect(page).toHaveURL(/settings\?tab=policy/);
   const tab = (name: RegExp | string) => page.getByRole("tab", { name });
@@ -207,7 +240,11 @@ test("settings redirects, vertical menu and account policy drafts", async ({
     .getByRole("dialog")
     .getByRole("button", { name: /Confirm Publish/ })
     .click();
-  await expect(page.getByText(/v\d+ · Published/)).toBeVisible();
+  const publishedRev = beforeSnap.revision + 1;
+  const restoredRev = publishedRev + 1;
+  await expect(page.getByTestId("policy-revision-tag")).toContainText(
+    `v${publishedRev} · Published`,
+  );
   await page.reload();
   await tab(/Config & Accounts/).click();
   await tab(/Account policies/).click();
@@ -215,11 +252,30 @@ test("settings redirects, vertical menu and account policy drafts", async ({
     page.getByRole("cell", { name: /^family-test\b/ }),
   ).toBeVisible();
   await page.emulateMedia({ colorScheme: "dark" });
+  await expect(page.locator("html")).toHaveAttribute("data-theme", "dark");
   await tab(/Rule delivery/).click();
+  await expect(tab(/Rule delivery/)).toHaveAttribute("aria-selected", "true");
   await expect(page.getByText(/Fetches since restart/)).toBeVisible();
   await tab(/Changes & Rollback/).click();
-  await page.getByRole("button", { name: "Restore" }).first().click();
-  await page.locator(".ant-popconfirm .ant-btn-primary").click();
+  await expect(page.getByTestId("policy-changes-workspace")).toContainText(
+    `Current v${publishedRev} → Target v${beforeSnap.revision} (published as v${restoredRev})`,
+  );
+  await page
+    .getByTestId(`policy-rollback-restore-v${beforeSnap.revision}`)
+    .click();
+  await page
+    .getByRole("button", {
+      name: `Confirm Restore v${beforeSnap.revision} → v${restoredRev}`,
+    })
+    .click();
+  await expect(page.getByTestId("policy-revision-tag")).toContainText(
+    `v${restoredRev} · Published`,
+  );
+  const afterSnap = await (
+    await page.request.get("/_bifrost/api/policy")
+  ).json();
+  expect(afterSnap.revision).toBe(restoredRev);
+  expect(afterSnap.document).toEqual(beforeSnap.document);
   await tab(/Config & Accounts/).click();
   await tab(/Shared plans/).click();
   await expect(page.getByRole("cell", { name: /^family-test\b/ })).toHaveCount(
@@ -227,6 +283,302 @@ test("settings redirects, vertical menu and account policy drafts", async ({
   );
   await page.setViewportSize({ width: 390, height: 800 });
   await expect(page.getByRole("combobox", { name: "Policies" })).toBeVisible();
+  await expect(
+    page.getByRole("combobox", { name: "Configuration sections" }),
+  ).toBeVisible();
+  const overflowPx = await page.evaluate(
+    () =>
+      document.documentElement.scrollWidth -
+      document.documentElement.clientWidth,
+  );
+  expect(overflowPx).toBeLessThanOrEqual(2);
+});
+
+test("rollback guards block unpreviewed targets, close on selection change, preserve dirty protection, report pull evidence and persist exact revision content", async ({
+  page,
+}) => {
+  const policyEndpoint = "/_bifrost/api/policy";
+  const baseline = await (await page.request.get(policyEndpoint)).json();
+  const docA = {
+    ...structuredClone(baseline.document),
+    nodes: [
+      ...baseline.document.nodes,
+      {
+        id: "rollback-target-a",
+        endpoint: "trojan://a.example.org:8443",
+        credential: "REF_A",
+      },
+    ],
+  };
+  const docB = {
+    ...structuredClone(baseline.document),
+    nodes: [
+      ...baseline.document.nodes,
+      {
+        id: "rollback-target-b",
+        endpoint: "trojan://b.example.org:8443",
+        credential: "REF_B",
+      },
+    ],
+  };
+  const docC = {
+    ...structuredClone(baseline.document),
+    nodes: [
+      ...baseline.document.nodes,
+      {
+        id: "rollback-target-c",
+        endpoint: "trojan://c.example.org:8443",
+        credential: "REF_C",
+      },
+    ],
+  };
+
+  const resA = await page.request.post(policyEndpoint, {
+    data: { action: "publish", revision: baseline.revision, document: docA },
+  });
+  expect(resA.ok()).toBeTruthy();
+  const snapA = await resA.json();
+
+  const resB = await page.request.post(policyEndpoint, {
+    data: { action: "publish", revision: snapA.revision, document: docB },
+  });
+  expect(resB.ok()).toBeTruthy();
+  const snapB = await resB.json();
+
+  const resC = await page.request.post(policyEndpoint, {
+    data: { action: "publish", revision: snapB.revision, document: docC },
+  });
+  expect(resC.ok()).toBeTruthy();
+  const snapC = await resC.json();
+
+  try {
+    const sharedRoles = [
+      "shared:gateway",
+      "shared:local",
+      "shared:tcp",
+      "shared:fakeip",
+      "shared:ipv4",
+    ];
+    const allRoles = [
+      ...sharedRoles,
+      "policy:local",
+      "policy:gateway",
+      "policy:reject",
+      "policy:cn",
+      "policy:global",
+      "policy:system",
+      "policy:fakeip",
+      "policy:ipv4",
+      "policy:tcp",
+      "policy:allow-quic",
+    ];
+    const roleEntries = (roles: string[], revision: number) =>
+      Object.fromEntries(
+        roles.map((role) => [role, { revision, time: 1735000000 }]),
+      );
+
+    await page.route("**/api/policy/devices", (route) =>
+      route.fulfill({
+        json: {
+          revision: 1,
+          listeners: [
+            { protocol: "tuic", host: "127.0.0.1", port: 8446, supported: true },
+          ],
+          rows: [
+            {
+              id: "full-auto",
+              protocol: "tuic",
+              name: "Full Auto",
+              target: "auto",
+              managed: true,
+              export_blocked: null,
+              enabled: true,
+              available: true,
+              online: true,
+              last: 1735000000,
+              ip: "127.0.0.1",
+              up: 0,
+              down: 0,
+            },
+            {
+              id: "partial-auto",
+              protocol: "tuic",
+              name: "Partial Auto",
+              target: "auto",
+              managed: true,
+              export_blocked: null,
+              enabled: true,
+              available: true,
+              online: true,
+              last: 1735000000,
+              ip: "127.0.0.1",
+              up: 0,
+              down: 0,
+            },
+            {
+              id: "older-auto",
+              protocol: "tuic",
+              name: "Older Auto",
+              target: "auto",
+              managed: true,
+              export_blocked: null,
+              enabled: true,
+              available: true,
+              online: false,
+              last: null,
+              ip: null,
+              up: 0,
+              down: 0,
+            },
+          ],
+        },
+      }),
+    );
+    await page.route("**/api/policy/stats", (route) =>
+      route.fulfill({
+        json: {
+          revision: snapC.revision,
+          accounts: {},
+          fetches: {
+            "tuic/full-auto": roleEntries(allRoles, snapC.revision),
+            "tuic/partial-auto": roleEntries(sharedRoles, snapC.revision),
+            "tuic/older-auto": roleEntries(allRoles, snapB.revision),
+          },
+        },
+      }),
+    );
+
+    await page.goto("/_bifrost/policy");
+    await page.getByRole("tab", { name: /Changes & Rollback/ }).click();
+
+    const nextRev = snapC.revision + 1;
+    await expect(page.getByTestId("policy-rollback-evidence")).toContainText(
+      `v${snapC.revision} pull evidence across 3 auto-routed device(s): 1 complete (15/15) · 1 partial/mixed · 1 without v${snapC.revision} pull evidence`,
+    );
+    await expect(page.getByTestId("policy-rollback-evidence")).toContainText(
+      "do not confirm client application",
+    );
+    await expect(page.getByTestId("policy-rollback-evidence")).toContainText(
+      "no guarantee",
+    );
+    await expect(
+      page.getByTestId("policy-rollback-evidence"),
+    ).not.toContainText(`currently on v${snapC.revision}`);
+
+    await expect(
+      page.getByTestId(`policy-rollback-restore-v${snapB.revision}`),
+    ).toBeEnabled();
+    await expect(
+      page.getByTestId(`policy-rollback-restore-v${snapA.revision}`),
+    ).toBeDisabled();
+
+    await page
+      .getByTestId(`policy-rollback-restore-v${snapB.revision}`)
+      .click();
+    await expect(
+      page.getByRole("button", {
+        name: `Confirm Restore v${snapB.revision} → v${nextRev}`,
+      }),
+    ).toBeVisible();
+    await page
+      .getByTestId(`policy-rollback-preview-v${snapA.revision}`)
+      .click();
+    await expect(
+      page.getByRole("button", {
+        name: `Confirm Restore v${snapB.revision} → v${nextRev}`,
+      }),
+    ).toHaveCount(0);
+    await expect(
+      page.getByTestId(`policy-rollback-restore-v${snapB.revision}`),
+    ).toBeDisabled();
+    await expect(
+      page.getByTestId(`policy-rollback-restore-v${snapA.revision}`),
+    ).toBeEnabled();
+    const unchangedSnap = await (
+      await page.request.get(policyEndpoint)
+    ).json();
+    expect(unchangedSnap.revision).toBe(snapC.revision);
+
+    await page
+      .getByTestId(`policy-rollback-restore-v${snapA.revision}`)
+      .click();
+    await expect(
+      page.getByRole("button", {
+        name: `Confirm Restore v${snapA.revision} → v${nextRev}`,
+      }),
+    ).toBeVisible();
+    await page.getByRole("button", { name: "Refresh" }).click();
+    await expect(
+      page.getByRole("button", {
+        name: `Confirm Restore v${snapA.revision} → v${nextRev}`,
+      }),
+    ).toHaveCount(0);
+
+    await page.getByRole("tab", { name: /Config & Accounts/ }).click();
+    await page.getByRole("tab", { name: /Nodes/ }).click();
+    await page.getByRole("button", { name: /Add$/ }).click();
+    const dialog = page.getByRole("dialog");
+    await dialog.locator("#id").fill("dirty-unsaved");
+    await dialog.locator("#endpoint").fill("trojan://dirty.example.org:8443");
+    await dialog.locator("#credential").fill("DIRTY");
+    await dialog.locator(".ant-btn-primary").click();
+    await page.getByRole("tab", { name: /Changes & Rollback/ }).click();
+    await page
+      .getByTestId("policy-changes-workspace")
+      .getByText(/History & Rollback/)
+      .click();
+    await expect(page.getByTestId("policy-changes-workspace")).toContainText(
+      "Discard or publish draft edits before rolling back.",
+    );
+    await expect(
+      page.getByTestId(`policy-rollback-restore-v${snapB.revision}`),
+    ).toBeDisabled();
+    await expect(
+      page.getByTestId(`policy-rollback-restore-v${snapA.revision}`),
+    ).toBeDisabled();
+    await page.getByRole("button", { name: "Discard" }).click();
+
+    await page
+      .getByTestId(`policy-rollback-preview-v${snapA.revision}`)
+      .click();
+    await expect(page.getByTestId("policy-changes-workspace")).toContainText(
+      `Current v${snapC.revision} → Target v${snapA.revision} (published as v${nextRev})`,
+    );
+    await page
+      .getByTestId(`policy-rollback-restore-v${snapA.revision}`)
+      .click();
+    await page
+      .getByRole("button", {
+        name: `Confirm Restore v${snapA.revision} → v${nextRev}`,
+      })
+      .click();
+    await expect(page.getByTestId("policy-revision-tag")).toContainText(
+      `v${nextRev} · Published`,
+    );
+
+    const storedSnap = await (await page.request.get(policyEndpoint)).json();
+    expect(storedSnap.revision).toBe(nextRev);
+    expect(storedSnap.document).toEqual(snapA.document);
+    expect(
+      storedSnap.document.nodes.map((node: { id: string }) => node.id),
+    ).toContain("rollback-target-a");
+    expect(
+      storedSnap.document.nodes.map((node: { id: string }) => node.id),
+    ).not.toContain("rollback-target-b");
+    expect(
+      storedSnap.document.nodes.map((node: { id: string }) => node.id),
+    ).not.toContain("rollback-target-c");
+  } finally {
+    const current = await (await page.request.get(policyEndpoint)).json();
+    const reset = await page.request.post(policyEndpoint, {
+      data: {
+        action: "publish",
+        revision: current.revision,
+        document: baseline.document,
+      },
+    });
+    expect(reset.ok()).toBeTruthy();
+  }
 });
 
 test("protocol status separates live sockets, inactive ports and refresh errors", async ({

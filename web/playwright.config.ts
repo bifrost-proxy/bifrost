@@ -8,6 +8,19 @@ const webRoot = fileURLToPath(new URL(".", import.meta.url));
 const backendPort = env.backendPort;
 const serveBuiltFrontend =
   process.env.BIFROST_UI_TEST_SERVE_BUILT_FRONTEND === "1";
+const extraChromiumArgs = (process.env.PLAYWRIGHT_CHROMIUM_EXTRA_ARGS || "")
+  .split(/\s+/)
+  .filter(Boolean);
+const launchOptions =
+  process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH ||
+  extraChromiumArgs.length > 0
+    ? {
+        ...(process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH
+          ? { executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH }
+          : {}),
+        ...(extraChromiumArgs.length > 0 ? { args: extraChromiumArgs } : {}),
+      }
+    : undefined;
 
 export default defineConfig({
   testDir: "./tests/ui",
@@ -44,9 +57,7 @@ export default defineConfig({
     trace: "retain-on-failure",
     screenshot: "only-on-failure",
     video: "retain-on-failure",
-    launchOptions: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH
-      ? { executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH }
-      : undefined,
+    launchOptions,
   },
   webServer: serveBuiltFrontend
     ? undefined
