@@ -1081,6 +1081,7 @@ mod tests {
             system_proxy_bypass: None,
             health_port: None,
             listener_mode: None,
+            launch: Default::default(),
         };
         let healthy =
             runtime_status_lines_with_process_state(&running, true, true, true).join("\n");
@@ -1157,6 +1158,7 @@ mod tests {
             system_proxy_bypass: None,
             health_port: None,
             listener_mode: None,
+            launch: Default::default(),
         };
         let system_proxy = SystemProxyStatus {
             supported: true,
@@ -1256,6 +1258,7 @@ mod tests {
             system_proxy_bypass: None,
             health_port: None,
             listener_mode: None,
+            launch: Default::default(),
         };
         let addresses = ProxyAddressInfo {
             addresses: vec![
@@ -1358,6 +1361,7 @@ mod tests {
             system_proxy_bypass: None,
             health_port: None,
             listener_mode: None,
+            launch: Default::default(),
         }
     }
 

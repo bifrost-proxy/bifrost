@@ -32,7 +32,9 @@ pub(super) fn prepare_running_proxy_marker_with(
         .as_ref()
         .filter(|info| info.pid == hint.pid && info.port == hint.port);
     if let Some(info) = matching_runtime {
-        if info.restartable_daemon() {
+        if info.restartable_daemon()
+            || crate::process::resolve_runtime_service_manager(info).is_some()
+        {
             return Ok(());
         }
     }
@@ -64,6 +66,10 @@ pub(super) fn prepare_running_proxy_marker_with(
         matching_runtime.and_then(|info| info.system_proxy_config_revision);
     recovered.system_proxy_bypass =
         matching_runtime.and_then(|info| info.system_proxy_bypass.clone());
+    recovered.listener_mode = matching_runtime.and_then(|info| info.listener_mode);
+    if let Some(info) = matching_runtime {
+        recovered.launch = info.launch.clone();
+    }
     write_runtime(&recovered)?;
     println!(
         "{}",
@@ -91,6 +97,18 @@ pub(super) fn maybe_restart_running_proxy(restart_executable: &Path) -> Result<(
         _ => return Ok(()),
     };
 
+    if let Some(service_manager) =
+        crate::process::resolve_pid_service_manager(pid, runtime_info.as_ref())
+    {
+        return handle_supervised_upgrade_restart(
+            pid,
+            runtime_info.as_ref(),
+            &service_manager,
+            restart_executable,
+            crate::process::restart_systemd_service,
+        );
+    }
+
     println!();
     println!(
         "{}",
@@ -101,8 +119,12 @@ pub(super) fn maybe_restart_running_proxy(restart_executable: &Path) -> Result<(
 
     println!("{}", "  Auto-restarting the running proxy...".bright_cyan());
 
-    // Reject unreadable preferences before stopping a working runtime.
+    // Reject unreadable preferences or unrecoverable env-configured listener
+    // settings before stopping a working runtime.
     restart_system_proxy_config(runtime_info.as_ref())?;
+    let data_dir = get_bifrost_dir()?;
+    let preserved_env =
+        crate::process::load_preserved_runtime_env_for_restart(&data_dir, runtime_info.as_ref())?;
 
     println!("{}", "  Stopping current proxy...".bright_cyan());
     crate::commands::upgrade_background::report_restarting_preserving_desktop_handoff(
@@ -131,6 +153,7 @@ pub(super) fn maybe_restart_running_proxy(restart_executable: &Path) -> Result<(
     );
 
     let mut restart_command = Command::new(restart_executable);
+    crate::process::apply_preserved_runtime_env(&mut restart_command, &preserved_env);
     set_restart_intent_revision(
         &mut restart_command,
         Some(restart_system_proxy.intent_revision),
@@ -164,6 +187,84 @@ pub(super) fn maybe_restart_running_proxy(restart_executable: &Path) -> Result<(
     }
 
     Ok(())
+}
+
+pub(super) fn handle_supervised_upgrade_restart(
+    pid: u32,
+    runtime: Option<&RuntimeInfo>,
+    service_manager: &crate::process::RuntimeServiceManager,
+    restart_executable: &Path,
+    restart_service: impl FnOnce(&crate::process::RuntimeServiceManager) -> Result<(), BifrostError>,
+) -> Result<(), BifrostError> {
+    match crate::process::plan_supervised_upgrade_restart(
+        runtime,
+        service_manager,
+        restart_executable,
+    ) {
+        crate::process::SupervisedUpgradeRestartPlan::SkipDifferentExecutable {
+            unit_display,
+            running_binary,
+            upgraded_binary,
+            restart_command,
+        } => {
+            println!();
+            println!(
+                "{}",
+                format!(
+                    "  Running proxy (PID: {}) is managed by systemd ({}) using {}, not {}.",
+                    pid,
+                    unit_display,
+                    running_binary.display(),
+                    upgraded_binary.display()
+                )
+                .bright_yellow()
+            );
+            println!(
+                "{}",
+                format!(
+                    "  Leaving the systemd service running so its Environment/EnvironmentFile configuration stays intact. Update the unit binary and run `{}` when ready.",
+                    restart_command
+                )
+                .bright_cyan()
+            );
+            Ok(())
+        }
+        crate::process::SupervisedUpgradeRestartPlan::DelegateToServiceManager { manager } => {
+            println!();
+            println!(
+                "{}",
+                format!(
+                    "  Detected systemd-managed Bifrost service ({}, PID: {}); restarting via systemd to preserve its environment...",
+                    manager.unit_display(),
+                    pid
+                )
+                .bright_cyan()
+            );
+            match restart_service(&manager) {
+                Ok(()) => {
+                    println!(
+                        "{}",
+                        format!(
+                            "✓ Restarted systemd service {} with the new version!",
+                            manager.unit_display()
+                        )
+                        .bright_green()
+                        .bold()
+                    );
+                }
+                Err(error) => {
+                    println!(
+                        "{}",
+                        format!(
+                            "⚠ Binary upgraded, but systemd service was left untouched: {error}"
+                        )
+                        .bright_yellow()
+                    );
+                }
+            }
+            Ok(())
+        }
+    }
 }
 
 pub(super) fn cli_owns_runtime_restart(runtime_info: Option<&RuntimeInfo>) -> bool {
@@ -242,8 +343,11 @@ fn restart_proxy_after_windows_deferred_install(
         "  Auto-restarting the running proxy so Windows can replace bifrost.exe...".bright_cyan()
     );
 
-    // Reject unreadable preferences before stopping a working runtime.
+    // Reject unreadable preferences or unrecoverable env-configured listener
+    // settings before stopping a working runtime.
     restart_system_proxy_config(runtime_info.as_ref())?;
+    let preserved_env =
+        crate::process::load_preserved_runtime_env_for_restart(&data_dir, runtime_info.as_ref())?;
 
     println!("{}", "  Stopping current proxy...".bright_cyan());
     crate::commands::upgrade_background::report_restarting_preserving_desktop_handoff(
@@ -272,10 +376,11 @@ fn restart_proxy_after_windows_deferred_install(
         args.join(" ")
     );
 
-    schedule_windows_deferred_install(
+    schedule_windows_deferred_install_with_env(
         deferred_install,
         Some(&args),
         Some(restart_system_proxy.intent_revision),
+        &preserved_env,
     )?;
     println!(
         "{}",
@@ -302,11 +407,28 @@ pub(super) fn schedule_windows_deferred_install(
     restart_args: Option<&[String]>,
     intent_revision: Option<u64>,
 ) -> Result<(), BifrostError> {
+    let empty_env = std::collections::BTreeMap::new();
+    schedule_windows_deferred_install_with_env(
+        deferred_install,
+        restart_args,
+        intent_revision,
+        &empty_env,
+    )
+}
+
+#[cfg(windows)]
+pub(super) fn schedule_windows_deferred_install_with_env(
+    deferred_install: WindowsDeferredInstall,
+    restart_args: Option<&[String]>,
+    intent_revision: Option<u64>,
+    preserved_env: &std::collections::BTreeMap<String, String>,
+) -> Result<(), BifrostError> {
     let result = schedule_windows_deferred_install_via_staged_binary(
         &deferred_install,
         restart_args,
         std::process::id(),
         intent_revision,
+        preserved_env,
     );
     cleanup_staged_binary_after_schedule(&deferred_install.staged_binary, result)
 }
@@ -317,6 +439,7 @@ fn schedule_windows_deferred_install_via_staged_binary(
     restart_args: Option<&[String]>,
     parent_pid: u32,
     intent_revision: Option<u64>,
+    preserved_env: &std::collections::BTreeMap<String, String>,
 ) -> Result<(), BifrostError> {
     let deferred_status_path = env::var_os(DESKTOP_MANAGED_DEFERRED_STATUS_ENV).map(PathBuf::from);
     let target_dir = deferred_install.target_path.parent().ok_or_else(|| {
@@ -336,6 +459,10 @@ fn schedule_windows_deferred_install_via_staged_binary(
         &handoff_ready_path,
     );
     let mut command = Command::new(&deferred_install.staged_binary);
+    // Preserve env-configured listener variables in process memory (never
+    // writing secrets to the PowerShell scratch files) so the restarted proxy
+    // inherits them across the handoff.
+    crate::process::apply_preserved_runtime_env(&mut command, preserved_env);
     // The staged helper, PowerShell and final start child inherit this exact
     // source revision, so later user toggles supersede automatic restart flags.
     set_restart_intent_revision(&mut command, intent_revision);
@@ -1182,16 +1309,16 @@ pub(super) fn build_restart_args(
         args.push(info.port.to_string());
 
         if let Some(ref host) = info.host {
-            if host != "127.0.0.1" {
-                args.push("--host".to_string());
-                args.push(host.clone());
-            }
+            args.push("--host".to_string());
+            args.push(host.clone());
         }
 
         if let Some(socks5_port) = info.socks5_port {
             args.push("--socks5-port".to_string());
             args.push(socks5_port.to_string());
         }
+
+        args.extend(crate::process::runtime_launch_extra_args(info));
     }
 
     let (enabled, bypass) = if let Some(intent) = desired_system_proxy {

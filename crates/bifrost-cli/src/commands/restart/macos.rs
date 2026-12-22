@@ -132,6 +132,7 @@ pub(super) fn detach_or_run(
 fn replacement_command(
     argv: &[OsString],
     revision: u64,
+    preserved_env: &std::collections::BTreeMap<String, String>,
 ) -> BifrostResult<(Command, String, u16, u32)> {
     use crate::cli::{Cli, Commands};
     use clap::Parser;
@@ -151,6 +152,7 @@ fn replacement_command(
         ));
     };
     let mut command = Command::new(&argv[0]);
+    crate::process::apply_preserved_runtime_env(&mut command, preserved_env);
     command.args(&argv[1..]).env(
         "BIFROST_SYSTEM_PROXY_INTENT_REVISION_INTERNAL",
         revision.to_string(),
@@ -167,11 +169,12 @@ fn replacement_command(
 pub(super) fn start_replacement(
     argv: &[OsString],
     revision: u64,
+    preserved_env: &std::collections::BTreeMap<String, String>,
     admitted: &mut Option<u32>,
     handoff: &super::super::system_proxy::RestartHandoff,
 ) -> BifrostResult<()> {
     let data_dir = crate::config::get_bifrost_dir()?;
-    let (mut command, host, port, retention) = replacement_command(argv, revision)?;
+    let (mut command, host, port, retention) = replacement_command(argv, revision, preserved_env)?;
     command.arg0(handoff.child_role());
     super::super::start::spawn_detached_daemon(
         command,
@@ -268,17 +271,29 @@ mod tests {
         ]
         .map(Into::into)
         .to_vec();
-        let (cmd, host, port, retention) = replacement_command(&argv, 69).unwrap();
+        let empty = std::collections::BTreeMap::new();
+        let preserved = std::collections::BTreeMap::from([(
+            "BIFROST_HYSTERIA2_LISTEN".to_string(),
+            "0.0.0.0:8445".to_string(),
+        )]);
+        let (cmd, host, port, retention) = replacement_command(&argv, 69, &preserved).unwrap();
         assert_eq!((host.as_str(), port, retention), ("0.0.0.0", 11444, 7));
         assert!(cmd.get_args().eq(argv[1..].iter()));
         assert!(cmd.get_envs().any(|(key, val)| key
             == "BIFROST_SYSTEM_PROXY_INTENT_REVISION_INTERNAL"
             && val == Some(OsStr::new("69"))));
+        assert!(cmd
+            .get_envs()
+            .any(|(key, val)| key == "BIFROST_HYSTERIA2_LISTEN"
+                && val == Some(OsStr::new("0.0.0.0:8445"))));
         argv.extend(["--host".into(), "127.0.0.1".into()]);
-        assert_eq!(replacement_command(&argv, 1).unwrap().1, "127.0.0.1");
+        assert_eq!(
+            replacement_command(&argv, 1, &empty).unwrap().1,
+            "127.0.0.1"
+        );
         argv.push("--yes".into());
-        assert!(replacement_command(&argv, 1).is_err());
-        assert!(replacement_command(&["bifrost".into(), "restart".into()], 1).is_err());
-        assert!(replacement_command(&["bifrost".into(), "invalid".into()], 1).is_err());
+        assert!(replacement_command(&argv, 1, &empty).is_err());
+        assert!(replacement_command(&["bifrost".into(), "restart".into()], 1, &empty).is_err());
+        assert!(replacement_command(&["bifrost".into(), "invalid".into()], 1, &empty).is_err());
     }
 }

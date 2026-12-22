@@ -110,6 +110,18 @@ fn recovered_runtime_preserves_matching_process_lifecycle_metadata() {
         system_proxy_bypass: Some("localhost".to_string()),
         health_port: Some(18890),
         listener_mode: None,
+        launch: RuntimeLaunchMetadata {
+            service_manager: Some(RuntimeServiceManager {
+                kind: ServiceManagerKind::Systemd,
+                unit: Some("bifrost.service".to_string()),
+                user_scope: false,
+            }),
+            env_configured_listeners: vec!["BIFROST_HYSTERIA2_LISTEN".to_string()],
+            access_mode: Some("whitelist".to_string()),
+            whitelist: Some(vec!["10.3.0.3".to_string()]),
+            super_performance_mode: Some(true),
+            no_tray: Some(true),
+        },
     };
     let discovered = RuntimeInfo {
         pid: 42,
@@ -125,6 +137,7 @@ fn recovered_runtime_preserves_matching_process_lifecycle_metadata() {
         system_proxy_bypass: None,
         health_port: None,
         listener_mode: None,
+        launch: RuntimeLaunchMetadata::default(),
     };
 
     let recovered = preserve_recorded_runtime_metadata(discovered, Some(&recorded));
@@ -137,6 +150,7 @@ fn recovered_runtime_preserves_matching_process_lifecycle_metadata() {
     assert_eq!(recovered.health_port, Some(18890));
     assert_eq!(recovered.system_proxy_enabled, Some(true));
     assert_eq!(recovered.system_proxy_config_revision, Some(42));
+    assert_eq!(recovered.launch, recorded.launch);
 }
 
 #[test]

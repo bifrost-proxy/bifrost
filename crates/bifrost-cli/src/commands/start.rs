@@ -42,8 +42,10 @@ use crate::parsing::{
     display_rule_value, parse_cli_rules, DynamicRulesResolver, SharedDynamicRulesResolver,
 };
 use crate::process::{
-    find_process_on_port, is_process_running, kill_process_by_pid, read_pid, read_runtime_info,
-    remove_pid, write_runtime_info, RuntimeInfo, RuntimeStartMode,
+    collect_current_env_configured_listener_keys, collect_current_preserved_runtime_env,
+    detect_current_service_manager, find_process_on_port, is_process_running, kill_process_by_pid,
+    read_pid, read_runtime_info, remove_pid, write_runtime_env_snapshot, write_runtime_info,
+    RuntimeInfo, RuntimeLaunchMetadata, RuntimeStartMode,
 };
 use crate::runtime_health::{spawn_scheduler_heartbeat_task, RuntimeHealthLane};
 
@@ -1355,6 +1357,16 @@ pub fn run_start(
         None => stored_config.access.mode,
     };
 
+    let explicit_whitelist = whitelist
+        .as_deref()
+        .map(|wl| {
+            wl.split(',')
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect::<Vec<_>>()
+        })
+        .filter(|entries| !entries.is_empty());
+
     let client_whitelist: Vec<String> = match whitelist {
         Some(wl) => wl.split(',').map(|s| s.trim().to_string()).collect(),
         None => stored_config.access.whitelist.clone(),
@@ -1586,6 +1598,15 @@ pub fn run_start(
         stored_config.tls.disconnect_on_change
     };
 
+    let launch_metadata = RuntimeLaunchMetadata {
+        service_manager: detect_current_service_manager(),
+        env_configured_listeners: collect_current_env_configured_listener_keys(),
+        access_mode: access_mode.clone(),
+        whitelist: explicit_whitelist,
+        super_performance_mode: super_performance_mode.then_some(true),
+        no_tray: no_tray.then_some(true),
+    };
+
     let should_spawn_daemon_parent =
         should_spawn_daemon_parent_process(daemon, is_detached_daemon_child_process());
     if should_spawn_daemon_parent {
@@ -1605,6 +1626,7 @@ pub fn run_start(
                 log_retention_days,
                 log_level,
                 profile,
+                launch_metadata,
             );
             if daemon_result.is_ok() {
                 if let Some(guard) = restart_handoff_guard.as_mut() {
@@ -1647,6 +1669,7 @@ pub fn run_start(
             skip_cert_check,
             yes,
             profile,
+            launch_metadata,
         );
         if foreground_result.is_ok() {
             if let Some(guard) = restart_handoff_guard.as_mut() {
@@ -1680,8 +1703,10 @@ pub fn run_foreground(
     skip_cert_check: bool,
     yes: bool,
     profile: Option<bifrost_proxy::VpnProfile>,
+    launch_metadata: RuntimeLaunchMetadata,
 ) -> bifrost_core::Result<()> {
     let listener_mode = profile.as_ref().map(|p| p.mode);
+    let preserved_runtime_env = collect_current_preserved_runtime_env();
     let automatic_recovery = automatic_proxy_recovery_launch();
     std::env::remove_var("BIFROST_SYSTEM_PROXY_INTENT_REVISION_INTERNAL");
     let pid = std::process::id();
@@ -2277,12 +2302,27 @@ pub fn run_foreground(
             )
             .with_system_proxy(enable_system_proxy, system_proxy_bypass.clone())
             .with_system_proxy_config_revision(system_proxy_config_revision)
-            .with_health_port(health_port).with_listener_mode(listener_mode);
+            .with_health_port(health_port)
+            .with_listener_mode(listener_mode)
+            .with_launch_metadata(launch_metadata.clone());
             ensure_automatic_recovery_not_stopped(&bifrost_dir, automatic_recovery)?;
-            crate::process::write_runtime_info_guarded(&runtime_info, || {
+            verify_restart_admission(&bifrost_dir, false)?;
+            write_runtime_env_snapshot(
+                &bifrost_dir,
+                runtime_info.pid,
+                runtime_info.started_at_ms,
+                &preserved_runtime_env,
+            )?;
+            if let Err(error) = crate::process::write_runtime_info_guarded(&runtime_info, || {
                 verify_restart_admission(&bifrost_dir, false)?;
                 Ok(true)
-            })?;
+            }) {
+                let _ = crate::process::launch_env::remove_runtime_env_snapshot_at(
+                    &crate::process::launch_env::runtime_env_file_for(&bifrost_dir),
+                    runtime_info.pid,
+                );
+                return Err(error);
+            }
             finish_restart_handoff(&bifrost_dir)?;
             #[cfg(target_os = "macos")]
             spawn_system_proxy_launchd_install_task(bifrost_dir.clone(), enable_system_proxy);
@@ -2539,8 +2579,21 @@ pub fn run_foreground(
                             foreground_runtime_start_mode(),
                         )
                         .with_system_proxy(enable_system_proxy, system_proxy_bypass.clone())
-            .with_system_proxy_config_revision(system_proxy_config_revision)
-                        .with_health_port(health_port).with_listener_mode(listener_mode);
+                        .with_system_proxy_config_revision(system_proxy_config_revision)
+                        .with_health_port(health_port)
+                        .with_listener_mode(listener_mode)
+                        .with_launch_metadata(launch_metadata.clone());
+                        if let Err(error) = write_runtime_env_snapshot(
+                            &bifrost_dir,
+                            runtime_info.pid,
+                            runtime_info.started_at_ms,
+                            &preserved_runtime_env,
+                        ) {
+                            tracing::warn!(
+                                "Failed to refresh runtime launch environment after port rebind: {}",
+                                error
+                            );
+                        }
                         if let Err(error) = write_runtime_info(&runtime_info) {
                             tracing::warn!("Failed to update runtime info after port rebind: {}", error);
                         }
@@ -2943,8 +2996,10 @@ pub fn run_daemon(
     log_retention_days: u32,
     log_level: &str,
     profile: Option<bifrost_proxy::VpnProfile>,
+    launch_metadata: RuntimeLaunchMetadata,
 ) -> bifrost_core::Result<()> {
     let listener_mode = profile.as_ref().map(|p| p.mode);
+    let preserved_runtime_env = collect_current_preserved_runtime_env();
     if cfg!(target_os = "macos") {
         return run_daemon_via_exec(&config, &config_manager, &log_dir, log_retention_days);
     }
@@ -3175,8 +3230,19 @@ pub fn run_daemon(
                     RuntimeStartMode::Daemon,
                 )
                 .with_system_proxy(enable_system_proxy, system_proxy_bypass.clone())
-            .with_system_proxy_config_revision(system_proxy_config_revision)
-                .with_health_port(health_port).with_listener_mode(listener_mode);
+                .with_system_proxy_config_revision(system_proxy_config_revision)
+                .with_health_port(health_port)
+                .with_listener_mode(listener_mode)
+                .with_launch_metadata(launch_metadata.clone());
+                if let Err(error) = write_runtime_env_snapshot(
+                    &bifrost_dir,
+                    runtime_info.pid,
+                    runtime_info.started_at_ms,
+                    &preserved_runtime_env,
+                ) {
+                    eprintln!("Failed to persist runtime launch environment: {error}");
+                    return;
+                }
                 write_runtime_info(&runtime_info).expect("Failed to write runtime info");
                 #[cfg(target_os = "macos")]
                 spawn_system_proxy_launchd_install_task(bifrost_dir.clone(), enable_system_proxy);
