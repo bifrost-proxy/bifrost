@@ -1,4 +1,158 @@
-import { test, expect } from "@playwright/test";
+import { spawn } from "node:child_process";
+import { createWriteStream } from "node:fs";
+import fs from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { test, expect, type Page } from "@playwright/test";
+import { findFreePort } from "./helpers/test-env";
+
+async function openBuiltFrontendVpnOrigin(page: Page): Promise<{
+  origin: string;
+  close: () => Promise<void>;
+}> {
+  if (process.env.BIFROST_UI_TEST_VPN === "1") {
+    return { origin: "", close: async () => {} };
+  }
+
+  const currentFile = fileURLToPath(import.meta.url);
+  const repoRoot = path.resolve(path.dirname(currentFile), "../../..");
+  const binName = process.platform === "win32" ? "bifrost.exe" : "bifrost";
+  const binPath = process.env.BIFROST_UI_TEST_PREBUILT_BINARY
+    ? path.resolve(repoRoot, process.env.BIFROST_UI_TEST_PREBUILT_BINARY)
+    : path.join(
+        process.env.BIFROST_UI_TEST_TARGET_DIR ||
+          path.join(repoRoot, ".bifrost-ui-target"),
+        "debug",
+        binName,
+      );
+
+  const used = new Set<number>([
+    9900,
+    Number(process.env.BIFROST_UI_TEST_PORT || 0),
+    Number(process.env.WEB_PORT || 0),
+  ]);
+  const nextPort = async () => {
+    let port = await findFreePort();
+    while (used.has(port)) {
+      port = await findFreePort();
+    }
+    used.add(port);
+    return port;
+  };
+
+  const adminPort = await nextPort();
+  const listenerArgs = ["--vpn", "--vpn-bind", "127.0.0.1"];
+  for (const option of [
+    "--https",
+    "--ss-port",
+    "--trojan-port",
+    "--hysteria2-port",
+    "--tuic-port",
+    "--wireguard-port",
+  ]) {
+    listenerArgs.push(option, String(await nextPort()));
+  }
+
+  const runtimeDir = await fs.mkdtemp(
+    path.join(os.tmpdir(), "bifrost-ui-policy-vpn-"),
+  );
+  const dataDir = path.join(runtimeDir, "data");
+  const logPath = path.join(runtimeDir, "backend.log");
+  await fs.mkdir(dataDir, { recursive: true });
+  const logStream = createWriteStream(logPath, { flags: "a" });
+
+  const child = spawn(
+    binPath,
+    [
+      "start",
+      "--host",
+      "127.0.0.1",
+      "-p",
+      String(adminPort),
+      "--unsafe-ssl",
+      "--no-system-proxy",
+      "--skip-cert-check",
+      "--access-mode",
+      "allow_all",
+      ...listenerArgs,
+    ],
+    {
+      cwd: repoRoot,
+      env: {
+        ...process.env,
+        BIFROST_DATA_DIR: dataDir,
+        BIFROST_SYNC_DISABLE_AUTO_LOGIN_PROMPT: "1",
+        BIFROST_DISABLE_TRAY: "1",
+      },
+      stdio: ["ignore", "pipe", "pipe"],
+    },
+  );
+  child.stdout?.pipe(logStream);
+  child.stderr?.pipe(logStream);
+
+  const close = async () => {
+    if (child.exitCode === null) {
+      await new Promise<void>((resolve) => {
+        const timer = setTimeout(() => {
+          if (child.exitCode === null) child.kill("SIGKILL");
+        }, 5000);
+        child.once("close", () => {
+          clearTimeout(timer);
+          resolve();
+        });
+        child.kill("SIGTERM");
+      });
+    }
+    child.stdout?.unpipe(logStream);
+    child.stderr?.unpipe(logStream);
+    await new Promise<void>((resolve) => logStream.end(resolve));
+    await fs.rm(runtimeDir, { recursive: true, force: true });
+  };
+
+  const origin = `http://127.0.0.1:${adminPort}`;
+  let ready = false;
+  for (let attempt = 0; attempt < 120; attempt += 1) {
+    if (child.exitCode !== null) break;
+    try {
+      const statusRes = await fetch(`${origin}/_bifrost/api/proxy/address`);
+      const devicesRes = await fetch(`${origin}/_bifrost/api/policy/devices`);
+      if (statusRes.ok && devicesRes.ok) {
+        ready = true;
+        break;
+      }
+    } catch {
+      void 0;
+    }
+    await new Promise((resolve) => setTimeout(resolve, 250));
+  }
+
+  if (!ready) {
+    const logTail = await fs
+      .readFile(logPath, "utf-8")
+      .then((text) => text.slice(-2000))
+      .catch(() => "");
+    await close();
+    throw new Error(
+      `Isolated VPN backend failed to start for policy-center UI test on ${origin}\n${logTail}`,
+    );
+  }
+
+  await page.addInitScript((targetOrigin) => {
+    if (
+      window.location.origin === targetOrigin &&
+      localStorage.getItem("bifrost-locale") === null
+    ) {
+      localStorage.setItem(
+        "bifrost-locale",
+        JSON.stringify({ state: { locale: "en" }, version: 0 }),
+      );
+    }
+  }, origin);
+
+  return { origin, close };
+}
+
 test("edit a node, validate, publish and restore", async ({ page }) => {
   page.setDefaultTimeout(15000);
   const beforeSnap = await (
@@ -83,81 +237,90 @@ test("select a UDP listener for device bindings", async ({ page }) => {
 
 test("issue, download and revoke an isolated device", async ({ page }) => {
   test.skip(
-    process.env.BIFROST_UI_TEST_VPN !== "1" ||
-      process.env.BIFROST_UI_TEST_SERVE_BUILT_FRONTEND !== "1",
+    process.env.BIFROST_UI_TEST_SERVE_BUILT_FRONTEND !== "1",
     "Requires the loopback admin origin with real VPN listeners",
   );
-  await page.goto("/_bifrost/policy");
-  await page.getByRole("tab", { name: /Config & Accounts/ }).click();
-  await page.getByRole("button", { name: /New account$/ }).click();
-  const dialog = page.getByRole("dialog");
-  await dialog.locator("#name").fill("Guest tablet");
-  await dialog.locator("#protocol").click();
-  for (const protocol of [
-    "Hysteria 2",
-    "WireGuard",
-    "Shadowsocks",
-    "TUIC",
-    "Trojan",
-  ]) {
-    await expect(
-      page
-        .locator(".ant-select-item-option-content")
-        .filter({ hasText: protocol }),
-    ).toHaveCount(1);
-  }
-  await page
-    .locator(".ant-select-item-option-content")
-    .filter({ hasText: /^TUIC/ })
-    .click();
-  await dialog.locator(".ant-modal-footer .ant-btn-primary").click();
-  const row = page.getByRole("row").filter({ hasText: "Guest tablet" });
-  await expect(row).toBeVisible();
-  await page.reload();
-  await page.getByRole("tab", { name: /Config & Accounts/ }).click();
-  await row.getByRole("button", { name: /QR & files$/ }).click();
-  await dialog.getByRole("button", { name: "Generate profile" }).click();
-  await expect(dialog.getByText(/^1 \/ \d+$/)).toBeVisible();
-  await expect(dialog.getByText(/^2 \/ \d+$/)).toBeVisible();
-  await dialog.getByRole("button", { name: "Pause" }).click();
-  await expect(dialog.getByRole("button", { name: "Resume" })).toBeVisible();
-  for (const extension of ["json", "bpf"]) {
-    const ready = page.waitForEvent("download");
-    await dialog
-      .getByRole("button", { name: new RegExp("Download ." + extension) })
+  const target = await openBuiltFrontendVpnOrigin(page);
+  try {
+    await page.goto(`${target.origin}/_bifrost/policy`);
+    await page.getByRole("tab", { name: /Config & Accounts/ }).click();
+    await page.getByRole("button", { name: /New account$/ }).click();
+    const dialog = page.getByRole("dialog");
+    await dialog.locator("#name").fill("Guest tablet");
+    await dialog.locator("#protocol").click();
+    for (const protocol of [
+      "Hysteria 2",
+      "WireGuard",
+      "Shadowsocks",
+      "TUIC",
+      "Trojan",
+    ]) {
+      await expect(
+        page
+          .locator(".ant-select-item-option-content")
+          .filter({ hasText: protocol }),
+      ).toHaveCount(1);
+    }
+    await page
+      .locator(".ant-select-item-option-content")
+      .filter({ hasText: /^TUIC/ })
       .click();
-    const file = await ready;
-    expect(file.suggestedFilename()).toMatch(
-      new RegExp("^Bifrost-Guest_tablet-tuic-.+\\." + extension + "$"),
-    );
-    expect(await file.failure()).toBeNull();
-    await file.delete();
+    await dialog.locator(".ant-modal-footer .ant-btn-primary").click();
+    const row = page.getByRole("row").filter({ hasText: "Guest tablet" });
+    await expect(row).toBeVisible();
+    await page.reload();
+    await page.getByRole("tab", { name: /Config & Accounts/ }).click();
+    await row.getByRole("button", { name: /QR & files$/ }).click();
+    await dialog.getByRole("button", { name: "Generate profile" }).click();
+    await expect(dialog.getByText(/^1 \/ \d+$/)).toBeVisible();
+    await expect(dialog.getByText(/^2 \/ \d+$/)).toBeVisible();
+    await dialog.getByRole("button", { name: "Pause" }).click();
+    await expect(dialog.getByRole("button", { name: "Resume" })).toBeVisible();
+    for (const extension of ["json", "bpf"]) {
+      const ready = page.waitForEvent("download");
+      await dialog
+        .getByRole("button", { name: new RegExp("Download ." + extension) })
+        .click();
+      const file = await ready;
+      expect(file.suggestedFilename()).toMatch(
+        new RegExp("^Bifrost-Guest_tablet-tuic-.+\\." + extension + "$"),
+      );
+      expect(await file.failure()).toBeNull();
+      const downloadPath = await file.path();
+      expect(downloadPath).toBeTruthy();
+      expect((await fs.stat(downloadPath!)).size).toBeGreaterThan(0);
+      await file.delete();
+    }
+    await page.keyboard.press("Escape");
+    await expect(dialog).toHaveCount(0);
+    const confirm = async () => {
+      const popover = page.locator(".ant-popconfirm:visible");
+      await popover.locator(".ant-btn-primary").click();
+      await expect(popover).toHaveCount(0);
+    };
+    await row.getByRole("button", { name: "Edit" }).click();
+    await dialog.locator("#name").fill("Guest tablet 2");
+    await dialog.locator(".ant-modal-footer .ant-btn-primary").click();
+    await expect(row).toContainText("Guest tablet 2");
+    await row.getByRole("button", { name: "Disable" }).click();
+    await confirm();
+    await expect(
+      row.getByRole("button", { name: /QR & files$/ }),
+    ).toBeDisabled();
+    await row.getByRole("button", { name: "Enable" }).click();
+    await confirm();
+    await row.getByRole("button", { name: /Reset|Rotate/ }).click();
+    await confirm();
+    await page.emulateMedia({ colorScheme: "dark" });
+    await page.reload();
+    await page.getByRole("tab", { name: /Config & Accounts/ }).click();
+    await expect(row).toContainText("Guest tablet 2");
+    await row.getByRole("button", { name: "Delete" }).click();
+    await confirm();
+    await expect(row).toHaveCount(0);
+  } finally {
+    await target.close();
   }
-  await page.keyboard.press("Escape");
-  await expect(dialog).toHaveCount(0);
-  const confirm = async () => {
-    const popover = page.locator(".ant-popconfirm:visible");
-    await popover.locator(".ant-btn-primary").click();
-    await expect(popover).toHaveCount(0);
-  };
-  await row.getByRole("button", { name: "Edit" }).click();
-  await dialog.locator("#name").fill("Guest tablet 2");
-  await dialog.locator(".ant-modal-footer .ant-btn-primary").click();
-  await expect(row).toContainText("Guest tablet 2");
-  await row.getByRole("button", { name: "Disable" }).click();
-  await confirm();
-  await expect(row.getByRole("button", { name: /QR & files$/ })).toBeDisabled();
-  await row.getByRole("button", { name: "Enable" }).click();
-  await confirm();
-  await row.getByRole("button", { name: /Reset|Rotate/ }).click();
-  await confirm();
-  await page.emulateMedia({ colorScheme: "dark" });
-  await page.reload();
-  await page.getByRole("tab", { name: /Config & Accounts/ }).click();
-  await expect(row).toContainText("Guest tablet 2");
-  await row.getByRole("button", { name: "Delete" }).click();
-  await confirm();
-  await expect(row).toHaveCount(0);
 });
 
 test("settings redirects, vertical menu and account policy drafts", async ({
@@ -770,67 +933,71 @@ test("existing startup account keeps read-only controls and re-exports after pub
   page,
 }) => {
   test.skip(
-    process.env.BIFROST_UI_TEST_VPN !== "1" ||
-      process.env.BIFROST_UI_TEST_SERVE_BUILT_FRONTEND !== "1",
+    process.env.BIFROST_UI_TEST_SERVE_BUILT_FRONTEND !== "1",
     "Needs isolated VPN admin",
   );
-  const policy = "/_bifrost/api/policy";
-  const before = await (await page.request.get(policy)).json();
-  const accounts = await (await page.request.get(policy + "/devices")).json();
-  const user = accounts.rows.find(
-    (r: { protocol: string; managed: boolean }) =>
-      !r.managed && r.protocol === "tuic",
-  ).id;
-  const bindings = [
-    ...before.document.bindings,
-    { protocol: "tuic", user, target: "auto", device: "iphone" },
-  ];
-  const published = await page.request.post(policy, {
-    data: {
-      action: "publish",
-      revision: before.revision,
-      document: { ...before.document, bindings },
-    },
-  });
-  expect(published.ok()).toBeTruthy();
+  const target = await openBuiltFrontendVpnOrigin(page);
   try {
-    await page.setViewportSize({ width: 1380, height: 880 });
-    await page.goto("/_bifrost/policy");
-    await page.getByRole("tab", { name: /Config & Accounts/ }).click();
-    const row = page.getByRole("row").filter({ hasText: "iphone" });
-    await expect(row.getByText("Startup · read only")).toBeVisible();
-    await expect(row.getByRole("button", { name: "Edit" })).toHaveCount(0);
-    await expect(row).toContainText("QUIC / UDP");
-    await row.getByRole("button", { name: /QR & files$/ }).click();
-    const dialog = page.getByRole("dialog");
-    await dialog.getByLabel("Server address").fill("127.0.0.1");
-    await dialog.getByRole("button", { name: "Generate profile" }).click();
-    await expect(dialog.getByText(/^2 \/ \d+$/)).toBeVisible();
-    for (const ext of ["json", "bpf"]) {
-      const ready = page.waitForEvent("download");
-      await dialog.getByRole("button", { name: "Download ." + ext }).click();
-      const file = await ready;
-      expect(await file.failure()).toBeNull();
-      expect(file.suggestedFilename()).toContain("Bifrost-iphone-tuic-");
-      await file.delete();
-    }
-    await page.keyboard.press("Escape");
-  } finally {
-    const restore = await page.request.post(policy, {
+    const policy = `${target.origin}/_bifrost/api/policy`;
+    const before = await (await page.request.get(policy)).json();
+    const accounts = await (await page.request.get(policy + "/devices")).json();
+    const user = accounts.rows.find(
+      (r: { protocol: string; managed: boolean }) =>
+        !r.managed && r.protocol === "tuic",
+    ).id;
+    const bindings = [
+      ...before.document.bindings,
+      { protocol: "tuic", user, target: "auto", device: "iphone" },
+    ];
+    const published = await page.request.post(policy, {
       data: {
         action: "publish",
-        revision: (await published.json()).revision,
-        document: before.document,
+        revision: before.revision,
+        document: { ...before.document, bindings },
       },
     });
-    expect(restore.ok()).toBeTruthy();
+    expect(published.ok()).toBeTruthy();
+    try {
+      await page.setViewportSize({ width: 1380, height: 880 });
+      await page.goto(`${target.origin}/_bifrost/policy`);
+      await page.getByRole("tab", { name: /Config & Accounts/ }).click();
+      const row = page.getByRole("row").filter({ hasText: "iphone" });
+      await expect(row.getByText("Startup · read only")).toBeVisible();
+      await expect(row.getByRole("button", { name: "Edit" })).toHaveCount(0);
+      await expect(row).toContainText("QUIC / UDP");
+      await row.getByRole("button", { name: /QR & files$/ }).click();
+      const dialog = page.getByRole("dialog");
+      await dialog.getByLabel("Server address").fill("127.0.0.1");
+      await dialog.getByRole("button", { name: "Generate profile" }).click();
+      await expect(dialog.getByText(/^2 \/ \d+$/)).toBeVisible();
+      for (const ext of ["json", "bpf"]) {
+        const ready = page.waitForEvent("download");
+        await dialog.getByRole("button", { name: "Download ." + ext }).click();
+        const file = await ready;
+        expect(await file.failure()).toBeNull();
+        expect(file.suggestedFilename()).toContain("Bifrost-iphone-tuic-");
+        await file.delete();
+      }
+      await page.keyboard.press("Escape");
+    } finally {
+      const restore = await page.request.post(policy, {
+        data: {
+          action: "publish",
+          revision: (await published.json()).revision,
+          document: before.document,
+        },
+      });
+      expect(restore.ok()).toBeTruthy();
+    }
+    await page.reload();
+    await page.getByRole("tab", { name: /Config & Accounts/ }).click();
+    await expect(
+      page
+        .getByRole("row")
+        .filter({ hasText: "TUIC" })
+        .getByRole("button", { name: /QR & files$/ }),
+    ).toBeDisabled();
+  } finally {
+    await target.close();
   }
-  await page.reload();
-  await page.getByRole("tab", { name: /Config & Accounts/ }).click();
-  await expect(
-    page
-      .getByRole("row")
-      .filter({ hasText: "TUIC" })
-      .getByRole("button", { name: /QR & files$/ }),
-  ).toBeDisabled();
 });

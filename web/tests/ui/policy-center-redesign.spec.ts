@@ -363,6 +363,12 @@ async function installPolicyMocks(page: Page) {
   const explainCalls: Array<{ protocol: string; user: string; host: string }> =
     [];
   const rollbackCalls: Array<{ revision: number; to: number }> = [];
+  const deviceActions: Array<{
+    action: string;
+    id?: string;
+    name?: string;
+    enabled?: boolean;
+  }> = [];
   const pageErrors: string[] = [];
   page.on("pageerror", (error) => {
     pageErrors.push(error.message);
@@ -561,7 +567,32 @@ async function installPolicyMocks(page: Page) {
         return route.fulfill({ json: state.accounts });
       }
       const body = request.postDataJSON() as Record<string, unknown>;
-      if (body.action === "create") {
+      const action = String(body.action ?? "");
+      deviceActions.push({
+        action,
+        id: typeof body.id === "string" ? body.id : undefined,
+        name: typeof body.name === "string" ? body.name : undefined,
+        enabled: typeof body.enabled === "boolean" ? body.enabled : undefined,
+      });
+      if (action === "export" || action === "export_startup") {
+        return route.fulfill({
+          json: {
+            config: {
+              log: { level: "info" },
+              outbounds: [
+                {
+                  type: String(body.protocol ?? "tuic"),
+                  tag: "proxy",
+                  server: String(body.host ?? "127.0.0.1"),
+                },
+              ],
+            },
+            bpf: Buffer.from("bifrost-demo-bpf-payload").toString("base64"),
+            frames: ["QRS1:demo-frame-1", "QRS1:demo-frame-2"],
+          },
+        });
+      }
+      if (action === "create") {
         state.accounts = {
           ...state.accounts,
           revision: state.accounts.revision + 1,
@@ -583,6 +614,41 @@ async function installPolicyMocks(page: Page) {
               down: 0,
             },
           ],
+        };
+      } else if (action === "edit") {
+        state.accounts = {
+          ...state.accounts,
+          revision: state.accounts.revision + 1,
+          rows: state.accounts.rows.map((row) =>
+            row.id === body.id
+              ? {
+                  ...row,
+                  name: String(body.name ?? row.name),
+                  target: String(body.target ?? row.target),
+                }
+              : row,
+          ),
+        };
+      } else if (action === "enable") {
+        state.accounts = {
+          ...state.accounts,
+          revision: state.accounts.revision + 1,
+          rows: state.accounts.rows.map((row) =>
+            row.id === body.id
+              ? { ...row, enabled: Boolean(body.enabled) }
+              : row,
+          ),
+        };
+      } else if (action === "rotate") {
+        state.accounts = {
+          ...state.accounts,
+          revision: state.accounts.revision + 1,
+        };
+      } else if (action === "delete") {
+        state.accounts = {
+          ...state.accounts,
+          revision: state.accounts.revision + 1,
+          rows: state.accounts.rows.filter((row) => row.id !== body.id),
         };
       }
       return route.fulfill({ json: state.accounts });
@@ -701,7 +767,7 @@ async function installPolicyMocks(page: Page) {
 
   await page.route("**/_bifrost/api/push**", (route) => route.abort());
 
-  return { state, explainCalls, rollbackCalls, pageErrors };
+  return { state, explainCalls, rollbackCalls, deviceActions, pageErrors };
 }
 
 async function maybeCapture(page: Page, filename: string) {
@@ -1103,5 +1169,98 @@ test("dark theme, zh-CN locale, 390px narrow mobile layout and prefers-reduced-m
   );
   expect(overflowPx).toBeLessThanOrEqual(2);
   await maybeCapture(page, "05-mobile-390-dark-zh.png");
+  expect(pageErrors).toEqual([]);
+});
+
+test("device issuance, profile download, edit, disable, rotate and revoke under redesigned Config & Accounts", async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 1440, height: 920 });
+  const { deviceActions, pageErrors } = await installPolicyMocks(page);
+
+  await page.goto("/_bifrost/policy");
+  await page.getByRole("tab", { name: /Config & Accounts/ }).click();
+  await page.getByRole("button", { name: /New account$/ }).click();
+  const dialog = page.getByRole("dialog");
+  await dialog.locator("#name").fill("Guest tablet");
+  await dialog.locator("#protocol").click();
+  await page
+    .locator(".ant-select-item-option-content")
+    .filter({ hasText: /^TUIC/ })
+    .click();
+  await dialog.locator(".ant-modal-footer .ant-btn-primary").click();
+
+  const row = page.getByRole("row").filter({ hasText: "Guest tablet" });
+  await expect(row).toBeVisible();
+
+  await row.getByRole("button", { name: /QR & files$/ }).click();
+  await dialog.getByRole("button", { name: "Generate profile" }).click();
+  await expect(dialog.getByText(/^1 \/ 2$/)).toBeVisible();
+  await expect(dialog.getByText(/^2 \/ 2$/)).toBeVisible();
+  await dialog.getByRole("button", { name: "Pause" }).click();
+  await expect(dialog.getByRole("button", { name: "Resume" })).toBeVisible();
+
+  for (const extension of ["json", "bpf"]) {
+    const ready = page.waitForEvent("download");
+    await dialog
+      .getByRole("button", { name: new RegExp("Download ." + extension) })
+      .click();
+    const file = await ready;
+    expect(file.suggestedFilename()).toMatch(
+      new RegExp("^Bifrost-Guest_tablet-tuic-.+\\." + extension + "$"),
+    );
+    expect(await file.failure()).toBeNull();
+    const downloadPath = await file.path();
+    expect(downloadPath).toBeTruthy();
+    const content = fs.readFileSync(downloadPath!);
+    expect(content.byteLength).toBeGreaterThan(0);
+    if (extension === "json") {
+      const parsed = JSON.parse(content.toString("utf-8")) as {
+        outbounds?: Array<{ type?: string }>;
+      };
+      expect(parsed.outbounds?.[0]?.type).toBe("tuic");
+    }
+    await file.delete();
+  }
+  await page.keyboard.press("Escape");
+  await expect(dialog).toHaveCount(0);
+
+  const confirmPop = async () => {
+    const popover = page.locator(".ant-popconfirm:visible");
+    await popover.locator(".ant-btn-primary").click();
+    await expect(popover).toHaveCount(0);
+  };
+
+  await row.getByRole("button", { name: "Edit" }).click();
+  await dialog.locator("#name").fill("Guest tablet 2");
+  await dialog.locator(".ant-modal-footer .ant-btn-primary").click();
+  await expect(row).toContainText("Guest tablet 2");
+
+  await row.getByRole("button", { name: "Disable" }).click();
+  await confirmPop();
+  await expect(row.getByRole("button", { name: /QR & files$/ })).toBeDisabled();
+
+  await row.getByRole("button", { name: "Enable" }).click();
+  await confirmPop();
+  await expect(row.getByRole("button", { name: /QR & files$/ })).toBeEnabled();
+
+  await row.getByRole("button", { name: /Reset|Rotate/ }).click();
+  await confirmPop();
+
+  await page.emulateMedia({ colorScheme: "dark" });
+  await expect(page.locator("html")).toHaveAttribute("data-theme", "dark");
+  await row.getByRole("button", { name: "Delete" }).click();
+  await confirmPop();
+  await expect(row).toHaveCount(0);
+
+  expect(deviceActions.map((entry) => entry.action)).toEqual([
+    "create",
+    "export",
+    "edit",
+    "enable",
+    "enable",
+    "rotate",
+    "delete",
+  ]);
   expect(pageErrors).toEqual([]);
 });
