@@ -1599,7 +1599,14 @@ pub fn run_start(
     };
 
     let launch_metadata = RuntimeLaunchMetadata {
-        service_manager: detect_current_service_manager(),
+        service_manager: if daemon
+            || is_detached_daemon_child_process()
+            || is_desktop_core_process()
+        {
+            None
+        } else {
+            detect_current_service_manager()
+        },
         env_configured_listeners: collect_current_env_configured_listener_keys(),
         access_mode: access_mode.clone(),
         whitelist: explicit_whitelist,

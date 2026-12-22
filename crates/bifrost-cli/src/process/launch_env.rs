@@ -205,14 +205,51 @@ pub fn parse_systemd_cgroup(content: &str) -> Option<(String, bool)> {
     None
 }
 
+const IGNORED_SYSTEMD_SERVICE_UNITS: &[&str] = &[
+    "sshd.service",
+    "ssh.service",
+    "cron.service",
+    "crond.service",
+    "docker.service",
+    "containerd.service",
+];
+
 fn is_valid_systemd_service_unit(segment: &str) -> bool {
     segment.ends_with(".service")
         && !segment.starts_with("user@")
+        && !segment.starts_with("actions.runner.")
+        && !segment.starts_with("systemd-")
+        && !IGNORED_SYSTEMD_SERVICE_UNITS.contains(&segment)
         && !segment.starts_with('-')
         && !segment.is_empty()
         && segment
             .chars()
             .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '.' | '-' | '_' | '@' | ':'))
+}
+
+pub fn parse_proc_stat_ppid(stat: &str) -> Option<u32> {
+    let after_comm = stat.rsplit_once(')')?.1;
+    // Fields after ')': state (0), ppid (1), ...
+    after_comm.split_whitespace().nth(1)?.parse::<u32>().ok()
+}
+
+pub fn is_systemd_parent(ppid: u32, parent_comm: Option<&str>) -> bool {
+    ppid == 1 || parent_comm.is_some_and(|comm| comm.trim() == "systemd")
+}
+
+#[cfg(target_os = "linux")]
+fn process_parent_is_systemd(pid: u32) -> bool {
+    let Ok(stat) = fs::read_to_string(format!("/proc/{pid}/stat")) else {
+        return false;
+    };
+    let Some(ppid) = parse_proc_stat_ppid(&stat) else {
+        return false;
+    };
+    if ppid == 1 {
+        return true;
+    }
+    let parent_comm = fs::read_to_string(format!("/proc/{ppid}/comm")).ok();
+    is_systemd_parent(ppid, parent_comm.as_deref())
 }
 
 pub fn detect_systemd_from(
@@ -235,12 +272,19 @@ pub fn detect_systemd_from(
 }
 
 pub fn detect_current_service_manager() -> Option<RuntimeServiceManager> {
-    let invocation_id = std::env::var("INVOCATION_ID").ok();
     #[cfg(target_os = "linux")]
-    let cgroup = fs::read_to_string("/proc/self/cgroup").ok();
+    {
+        if !process_parent_is_systemd(std::process::id()) {
+            return None;
+        }
+        let invocation_id = std::env::var("INVOCATION_ID").ok();
+        let cgroup = fs::read_to_string("/proc/self/cgroup").ok();
+        detect_systemd_from(invocation_id.as_deref(), cgroup.as_deref())
+    }
     #[cfg(not(target_os = "linux"))]
-    let cgroup: Option<String> = None;
-    detect_systemd_from(invocation_id.as_deref(), cgroup.as_deref())
+    {
+        None
+    }
 }
 
 pub fn resolve_runtime_service_manager(runtime: &RuntimeInfo) -> Option<RuntimeServiceManager> {
@@ -254,8 +298,19 @@ pub fn resolve_pid_service_manager(
     if let Some(manager) = runtime.and_then(|info| info.launch.service_manager.clone()) {
         return Some(manager);
     }
+    if runtime.is_some_and(|info| {
+        !matches!(
+            info.start_mode,
+            super::RuntimeStartMode::Foreground | super::RuntimeStartMode::Unknown
+        )
+    }) {
+        return None;
+    }
     #[cfg(target_os = "linux")]
     {
+        if !process_parent_is_systemd(pid) {
+            return None;
+        }
         let cgroup = fs::read_to_string(format!("/proc/{pid}/cgroup")).ok();
         detect_systemd_from(None, cgroup.as_deref())
     }
@@ -648,6 +703,20 @@ mod tests {
             Some(("bifrost@sg.service".to_string(), false))
         );
         assert_eq!(
+            parse_systemd_cgroup(
+                "0::/system.slice/actions.runner.bifrost-proxy-bifrost.ubuntu.service\n"
+            ),
+            None
+        );
+        assert_eq!(
+            parse_systemd_cgroup("0::/system.slice/sshd.service\n"),
+            None
+        );
+        assert_eq!(
+            parse_systemd_cgroup("0::/system.slice/systemd-journald.service\n"),
+            None
+        );
+        assert_eq!(
             parse_systemd_cgroup("0::/system.slice/-invalid.service\n"),
             None
         );
@@ -659,6 +728,20 @@ mod tests {
             parse_systemd_cgroup("2:cpu:/system.slice/bifrost.service\n"),
             None
         );
+
+        assert_eq!(
+            parse_proc_stat_ppid("1234 (bifrost) S 1 1234 1234 0"),
+            Some(1)
+        );
+        assert_eq!(
+            parse_proc_stat_ppid("1234 (my (prog)) S 987 1234 1234 0"),
+            Some(987)
+        );
+        assert_eq!(parse_proc_stat_ppid("malformed"), None);
+        assert!(is_systemd_parent(1, None));
+        assert!(is_systemd_parent(2048, Some("systemd\n")));
+        assert!(!is_systemd_parent(2048, Some("Runner.Worker\n")));
+        assert!(!is_systemd_parent(2048, None));
     }
 
     #[test]
