@@ -109,6 +109,10 @@ function formatInspectorTitle(
     suffix = formatTargetLabel(ref.target, t);
   } else if (ref.kind === "inherit_global") {
     suffix = t("policy.dag.inheritGlobalTitle");
+  } else if (ref.kind === "gateway_continue") {
+    suffix = t("policy.dag.gatewayContinueTitle");
+  } else if (ref.kind === "client_private_ip") {
+    suffix = t("policy.dag.clientPrivateIpTitle");
   } else if (ref.kind === "fallback") {
     suffix = t("policy.dag.fallbackTitle");
   }
@@ -222,7 +226,7 @@ export default function PolicyNodeEditor({
       setForm.setFieldsValue({
         id: String(activeSet.id ?? ""),
         entries: listToLines(activeSet.entries),
-        srs: listToLines(activeSet.srs),
+        srs: typeof activeSet.srs === "string" ? activeSet.srs : "",
       });
     }
     if (ref.kind === "plan_rule" && activePlanRule) {
@@ -378,17 +382,13 @@ export default function PolicyNodeEditor({
     if (activeSetIndex < 0 || !activeSet) return;
     const nextSets = doc.sets.slice();
     const nextEntries = linesToList(values.entries);
-    const nextSrs = linesToList(values.srs);
+    const trimmedSrs = typeof values.srs === "string" ? values.srs.trim() : "";
     const updated: Entity = {
       ...activeSet,
       id: values.id.trim(),
       entries: nextEntries,
+      srs: trimmedSrs ? trimmedSrs : null,
     };
-    if (nextSrs.length > 0) {
-      updated.srs = nextSrs;
-    } else if ("srs" in updated) {
-      delete updated.srs;
-    }
     nextSets[activeSetIndex] = updated;
 
     const oldId = String(activeSet.id ?? "");
@@ -789,15 +789,16 @@ export default function PolicyNodeEditor({
                   <Input.TextArea
                     rows={5}
                     style={{ fontFamily: "var(--policy-mono)" }}
-                    placeholder="example.com&#10;10.0.0.0/8"
+                    placeholder={"example.org\n192.0.2.0/24"}
                   />
                 </Form.Item>
                 <Form.Item
                   name="srs"
                   label={t("policy.inspector.editSetSrs")}
                 >
-                  <Input.TextArea
-                    rows={2}
+                  <Input
+                    allowClear
+                    placeholder="https://raw.githubusercontent.com/.../rule.srs"
                     style={{ fontFamily: "var(--policy-mono)" }}
                   />
                 </Form.Item>
@@ -1222,6 +1223,32 @@ export default function PolicyNodeEditor({
           >
             {t("policy.inspector.jumpGlobal")}
           </Button>
+        </Flex>
+      );
+    }
+
+    if (ref.kind === "gateway_continue") {
+      return (
+        <Flex vertical gap={12}>
+          <Typography.Text strong>
+            {t("policy.dag.gatewayContinueTitle")}
+          </Typography.Text>
+          <Typography.Text type="secondary">
+            {t("policy.inspector.gatewayContinueDesc")}
+          </Typography.Text>
+        </Flex>
+      );
+    }
+
+    if (ref.kind === "client_private_ip") {
+      return (
+        <Flex vertical gap={12}>
+          <Typography.Text strong>
+            {t("policy.dag.clientPrivateIpTitle")}
+          </Typography.Text>
+          <Typography.Text type="secondary">
+            {t("policy.inspector.clientPrivateIpDesc")}
+          </Typography.Text>
         </Flex>
       );
     }

@@ -36,7 +36,6 @@ import type { Policy } from "../../api/policy";
 import { useI18n, type TranslationKey } from "../../i18n";
 import {
   buildPolicyDag,
-  buildPolicyListItems,
   scopeKey,
   type DagNode,
   type DagPerspective,
@@ -54,6 +53,7 @@ interface PolicyWorkspaceProps {
   dirty: boolean;
   showRaw: boolean;
   deviceViews: DeviceView[];
+  policyEntries: PolicyListEntry[];
   activeScope: PolicyScope | null;
   onSelectScope: (scope: PolicyScope | null) => void;
   onDocChange: (next: Policy) => void;
@@ -89,6 +89,7 @@ export default function PolicyWorkspace({
   dirty,
   showRaw,
   deviceViews,
+  policyEntries,
   activeScope,
   onSelectScope,
   onDocChange,
@@ -124,11 +125,6 @@ export default function PolicyWorkspace({
     ipv4_only?: boolean;
     no_quic?: boolean;
   }>();
-
-  const policyEntries = useMemo(
-    () => buildPolicyListItems(doc, deviceViews),
-    [deviceViews, doc],
-  );
 
   const resolvedScope = useMemo<PolicyScope | null>(() => {
     if (!activeScope) return null;

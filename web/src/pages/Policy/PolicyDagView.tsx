@@ -60,6 +60,10 @@ function localizeNodeTitle(
       });
     case "inherit_global":
       return t("policy.dag.inheritGlobalTitle");
+    case "gateway_continue":
+      return t("policy.dag.gatewayContinueTitle");
+    case "client_private_ip":
+      return t("policy.dag.clientPrivateIpTitle");
     case "fallback":
       return t("policy.dag.fallbackTitle");
     default:
@@ -291,6 +295,8 @@ export default function PolicyDagView({
         ? t("policy.list.accountsBound", {
             count: Number(node.subtitle.slice(5)) || 0,
           })
+        : node.entityRef.kind === "client_private_ip"
+          ? t("policy.dag.clientPrivateIpSubtitle")
         : node.subtitle;
 
     return (
@@ -504,7 +510,9 @@ export default function PolicyDagView({
             )}
             {projection.dnsNodes.length === 0 ? (
               <Typography.Text type="secondary" style={{ fontSize: 12.5 }}>
-                {t("policy.dag.dnsEmpty")}
+                {projection.perspective === "gateway"
+                  ? t("policy.dag.dnsEmptyGateway")
+                  : t("policy.dag.dnsEmpty")}
               </Typography.Text>
             ) : (
               <Flex vertical gap={8}>
@@ -785,7 +793,9 @@ export default function PolicyDagView({
 
             {projection.dnsNodes.length === 0 ? (
               <Typography.Text type="secondary" style={{ fontSize: 12.5 }}>
-                {t("policy.dag.dnsEmpty")}
+                {projection.perspective === "gateway"
+                  ? t("policy.dag.dnsEmptyGateway")
+                  : t("policy.dag.dnsEmpty")}
               </Typography.Text>
             ) : (
               <div className="policy-dag-dns-row">

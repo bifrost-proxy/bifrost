@@ -359,6 +359,25 @@ function parseIpv6Cidr(input: string): { addr: bigint; prefix: number } | null {
   return { addr, prefix };
 }
 
+function isValidDomainSuffix(domain: string): boolean {
+  if (!domain || domain.length > 253) return false;
+  const labels = domain.split(".");
+  for (const label of labels) {
+    if (!label || label.length > 63 || !/^[a-z0-9-]+$/.test(label)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+export function normalizeDomainSuffix(raw: string): string | null {
+  const trimmed = raw.trim().toLowerCase();
+  if (!trimmed || isIpOrCidr(trimmed)) return null;
+  const domain = trimmed.replace(/^\.+/, "");
+  if (!isValidDomainSuffix(domain)) return null;
+  return domain;
+}
+
 export function matchesHost(entry: string, host: string): boolean {
   const cleanHost = host.trim().toLowerCase().replace(/\.$/, "");
   const cleanEntry = entry.trim().toLowerCase();
@@ -405,7 +424,14 @@ export function patternsOverlap(first: string, second: string): boolean {
     const secondAddr = second.split("/")[0];
     return matchesHost(first, secondAddr) || matchesHost(second, firstAddr);
   }
-  return matchesHost(first, second) || matchesHost(second, first);
+  const domainA = normalizeDomainSuffix(first);
+  const domainB = normalizeDomainSuffix(second);
+  if (!domainA || !domainB) return false;
+  return (
+    domainA === domainB ||
+    domainA.endsWith("." + domainB) ||
+    domainB.endsWith("." + domainA)
+  );
 }
 
 export function summarizeFetches(

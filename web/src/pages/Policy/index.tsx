@@ -158,8 +158,8 @@ export default function PolicyCenter() {
   }, [workspace, activeScope]);
 
   const dirty = useMemo(() => {
-    if (!doc || !snap) return false;
-    return formatJson(doc) !== formatJson(snap.document);
+    if (!doc || !snap || doc === snap.document) return false;
+    return JSON.stringify(doc) !== JSON.stringify(snap.document);
   }, [doc, snap]);
 
   const handleWorkspaceChange = useCallback(
@@ -181,9 +181,9 @@ export default function PolicyCenter() {
     );
   }, [accounts, doc, liveListeners, observed, snap]);
 
-  const policyListCount = useMemo(() => {
-    if (!doc) return 0;
-    return buildPolicyListItems(doc, deviceViews).length;
+  const policyEntries = useMemo(() => {
+    if (!doc) return [];
+    return buildPolicyListItems(doc, deviceViews);
   }, [deviceViews, doc]);
 
   const overviewStats = useMemo(() => {
@@ -196,9 +196,9 @@ export default function PolicyCenter() {
   }, [accounts, deviceViews, liveListeners, snap?.revision]);
 
   const draftDiff = useMemo(() => {
-    if (!doc || !snap) return null;
+    if (!doc || !snap || !dirty) return null;
     return computePolicyDiff(snap.document, doc, deviceViews);
-  }, [deviceViews, doc, snap]);
+  }, [deviceViews, dirty, doc, snap]);
 
   const handleValidate = useCallback(async () => {
     if (!doc) return;
@@ -385,7 +385,7 @@ export default function PolicyCenter() {
           <BranchesOutlined />
           <span>{t("policy.nav.policies")}</span>
           <Tag style={{ marginInlineEnd: 0 }}>
-            {t("policy.nav.policiesBadge", { count: policyListCount })}
+            {t("policy.nav.policiesBadge", { count: policyEntries.length })}
           </Tag>
         </Space>
       ),
@@ -570,6 +570,7 @@ export default function PolicyCenter() {
             dirty={dirty}
             showRaw={showRaw}
             deviceViews={deviceViews}
+            policyEntries={policyEntries}
             activeScope={activeScope}
             onSelectScope={setActiveScope}
             onDocChange={setDoc}

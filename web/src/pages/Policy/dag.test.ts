@@ -353,7 +353,7 @@ describe("Policy JSON-to-DAG projection", () => {
       plans: [
         {
           id: "ip-only",
-          rules: [{ pattern: "10.20.0.0/16", target: "direct" }],
+          rules: [{ pattern: "198.51.100.0/24", target: "direct" }],
         },
       ],
     };
@@ -379,5 +379,301 @@ describe("Policy JSON-to-DAG projection", () => {
     );
     expect(ipOnlyGatewayDag.dnsNodes).toEqual([]);
     expect(ipOnlyGatewayDag.ipBypassedCount).toBe(1);
+  });
+
+  it("matches backend domain-suffix, leading-dot, case and dot-boundary overlap semantics without simulating * wildcards", () => {
+    const checkOverlap = (entriesA: string[], entriesB: string[]) => {
+      const doc = makeDemoPolicy();
+      doc.sets = [
+        { id: "set-gw", entries: entriesA, srs: null },
+        { id: "set-local", entries: entriesB, srs: null },
+      ];
+      doc.routes = [
+        { set: "set-gw", group: "g-asia", transport: "standard" },
+        { set: "set-local", group: "g-local", transport: "standard" },
+      ];
+      return buildPolicyDag(doc, { kind: "global" }, "client", []).overlaps;
+    };
+
+    expect(checkOverlap(["example.org"], ["api.example.org"])).toHaveLength(1);
+    expect(checkOverlap(["api.example.org"], ["example.org"])).toHaveLength(1);
+    expect(checkOverlap([".example.org"], ["example.org"])).toHaveLength(1);
+    expect(checkOverlap([".example.org"], ["sub.example.org"])).toHaveLength(1);
+    expect(checkOverlap(["EXAMPLE.ORG"], ["sub.example.org"])).toHaveLength(1);
+
+    expect(checkOverlap(["example.org"], ["notexample.org"])).toEqual([]);
+    expect(checkOverlap([".example.org"], ["notexample.org"])).toEqual([]);
+    expect(checkOverlap(["*.example.org"], ["api.example.org"])).toEqual([]);
+    expect(checkOverlap(["*.example.org"], ["example.org"])).toEqual([]);
+    expect(checkOverlap(["api-*.example.org"], ["api-v1.example.org"])).toEqual(
+      [],
+    );
+  });
+
+  it("skips non-diverging 1500+1500 sets quickly and detects end-of-list overlaps on all applicable diverging types", () => {
+    const entriesA = Array.from(
+      { length: 1500 },
+      (_, idx) => `svc-${idx}.alpha.example.org`,
+    );
+    const entriesBNoOverlap = Array.from(
+      { length: 1500 },
+      (_, idx) => `svc-${idx}.beta.example.org`,
+    );
+    const entriesBOverlap = entriesBNoOverlap.slice();
+    entriesBOverlap[1499] = "edge.svc-1499.alpha.example.org";
+
+    const nonDivergingDoc: Policy = {
+      ...makeDemoPolicy(),
+      sets: [
+        { id: "big-a", entries: entriesA, srs: null },
+        { id: "big-b", entries: entriesBNoOverlap, srs: null },
+      ],
+      routes: [
+        { set: "big-a", group: "g-asia", transport: "standard" },
+        { set: "big-b", group: "g-jp", transport: "standard" },
+      ],
+    };
+    const t0 = performance.now();
+    const listItems = buildPolicyListItems(nonDivergingDoc, []);
+    const globalDag = buildPolicyDag(
+      nonDivergingDoc,
+      { kind: "global" },
+      "client",
+      [],
+    );
+    const nonDivergingMs = performance.now() - t0;
+    expect(listItems[0].hasOverlap).toBe(false);
+    expect(globalDag.overlaps).toEqual([]);
+    expect(nonDivergingMs).toBeLessThan(200);
+
+    const divergingCases: Array<{
+      label: string;
+      firstGroup: string;
+      firstTransport: string;
+      secondGroup: string;
+      secondTransport: string;
+      expectedClientSummary: string;
+    }> = [
+      {
+        label: "gateway before local",
+        firstGroup: "g-asia",
+        firstTransport: "standard",
+        secondGroup: "g-local",
+        secondTransport: "standard",
+        expectedClientSummary: "policy-local",
+      },
+      {
+        label: "fakeip before tcp",
+        firstGroup: "g-asia",
+        firstTransport: "fakeip",
+        secondGroup: "g-jp",
+        secondTransport: "tcp",
+        expectedClientSummary: "policy-ipv4",
+      },
+      {
+        label: "standard before fakeip",
+        firstGroup: "g-asia",
+        firstTransport: "standard",
+        secondGroup: "g-jp",
+        secondTransport: "fakeip",
+        expectedClientSummary: "policy-fakeip",
+      },
+      {
+        label: "standard before tcp",
+        firstGroup: "g-asia",
+        firstTransport: "standard",
+        secondGroup: "g-jp",
+        secondTransport: "tcp",
+        expectedClientSummary: "policy-tcp",
+      },
+      {
+        label: "fakeip before fakeip-tcp",
+        firstGroup: "g-asia",
+        firstTransport: "fakeip",
+        secondGroup: "g-jp",
+        secondTransport: "fakeip-tcp",
+        expectedClientSummary: "policy-tcp",
+      },
+    ];
+
+    for (const testCase of divergingCases) {
+      const doc: Policy = {
+        ...makeDemoPolicy(),
+        sets: [
+          { id: "big-a", entries: entriesA, srs: null },
+          { id: "big-b", entries: entriesBOverlap, srs: null },
+        ],
+        routes: [
+          {
+            set: "big-a",
+            group: testCase.firstGroup,
+            transport: testCase.firstTransport,
+          },
+          {
+            set: "big-b",
+            group: testCase.secondGroup,
+            transport: testCase.secondTransport,
+          },
+        ],
+      };
+      const start = performance.now();
+      const summary = buildPolicyListItems(doc, []);
+      const dag = buildPolicyDag(doc, { kind: "global" }, "client", []);
+      const elapsedMs = performance.now() - start;
+      expect(summary[0].hasOverlap, testCase.label).toBe(true);
+      expect(dag.overlaps, testCase.label).toHaveLength(1);
+      expect(dag.overlaps[0].pattern, testCase.label).toBe(
+        "svc-1499.alpha.example.org",
+      );
+      expect(dag.overlaps[0].clientSummary, testCase.label).toContain(
+        testCase.expectedClientSummary,
+      );
+      expect(elapsedMs, testCase.label).toBeLessThan(200);
+    }
+  });
+
+  it("matches gateway continuation semantics and shows an explicit conditional client ip_is_private node without overriding CIDRs to deterministic DIRECT", () => {
+    const doc: Policy = {
+      ...makeDemoPolicy(),
+      sets: [
+        {
+          id: "srs-only",
+          entries: [],
+          srs: "https://raw.githubusercontent.com/demo/rules/remote.srs",
+        },
+        { id: "gw-set", entries: ["app.example.org"], srs: null },
+      ],
+      routes: [
+        { set: "srs-only", group: "g-asia", transport: "standard" },
+        { set: "gw-set", group: "g-jp", transport: "standard" },
+      ],
+      plans: [
+        {
+          id: "mixed-plan",
+          rules: [
+            { pattern: "quic-only.example.org", no_quic: false },
+            { pattern: "local.example.org", target: "local" },
+            { pattern: "blocked.example.org", target: "reject" },
+            { pattern: "10.0.0.0/8", target: "sg-edge" },
+            { pattern: "100.64.0.0/10", target: "sg-edge" },
+            { pattern: "192.168.1.0/24", target: "reject" },
+            { pattern: "192.0.2.0/24", target: "sg-edge" },
+          ],
+        },
+      ],
+    };
+
+    const globalGw = buildPolicyDag(doc, { kind: "global" }, "gateway", []);
+    expect(globalGw.dnsNodes).toEqual([]);
+    expect(
+      globalGw.edges.some(
+        (edge) =>
+          edge.from === "match:route:0:srs-only" &&
+          edge.to === "exit:gateway-continue",
+      ),
+    ).toBe(true);
+
+    const planGw = buildPolicyDag(
+      doc,
+      { kind: "plan", planId: "mixed-plan" },
+      "gateway",
+      [],
+    );
+    expect(planGw.dnsNodes).toEqual([]);
+    expect(
+      planGw.edges.some(
+        (edge) =>
+          edge.from === "match:plan_rule:mixed-plan:0" &&
+          edge.to === "exit:gateway-continue",
+      ),
+    ).toBe(true);
+    expect(
+      planGw.edges.some(
+        (edge) =>
+          edge.from === "match:plan_rule:mixed-plan:1" &&
+          edge.to === "exit:inherit-global",
+      ),
+    ).toBe(true);
+    expect(
+      planGw.edges.some(
+        (edge) =>
+          edge.from === "match:plan_rule:mixed-plan:2" &&
+          edge.to === "exit:builtin:deny",
+      ),
+    ).toBe(true);
+    expect(
+      planGw.edges.some(
+        (edge) =>
+          edge.from === "match:plan_rule:mixed-plan:3" &&
+          edge.to === "exit:node:sg-edge",
+      ),
+    ).toBe(true);
+
+    const planClient = buildPolicyDag(
+      doc,
+      { kind: "plan", planId: "mixed-plan" },
+      "client",
+      [],
+    );
+    expect(
+      planClient.matchNodes.some(
+        (node) =>
+          node.id === "match:client-private-ip" &&
+          node.entityRef.kind === "client_private_ip",
+      ),
+    ).toBe(true);
+    expect(
+      planClient.edges.some(
+        (edge) =>
+          edge.from === "match:client-private-ip" &&
+          edge.to === "exit:builtin:local" &&
+          edge.kind === "inherit",
+      ),
+    ).toBe(true);
+    expect(
+      planClient.edges.some(
+        (edge) =>
+          edge.from === "match:plan_rule:mixed-plan:3" &&
+          edge.to === "exit:node:sg-edge",
+      ),
+    ).toBe(true);
+    expect(
+      planClient.edges.some(
+        (edge) =>
+          edge.from === "match:plan_rule:mixed-plan:4" &&
+          edge.to === "exit:node:sg-edge",
+      ),
+    ).toBe(true);
+    expect(
+      planClient.edges.some(
+        (edge) =>
+          edge.from === "match:plan_rule:mixed-plan:5" &&
+          edge.to === "exit:builtin:reject",
+      ),
+    ).toBe(true);
+    expect(
+      planClient.edges.some(
+        (edge) =>
+          edge.from === "match:plan_rule:mixed-plan:6" &&
+          edge.to === "exit:node:sg-edge",
+      ),
+    ).toBe(true);
+  });
+
+  it("keeps lightweight buildPolicyListItems summary strictly consistent with full buildPolicyDag", () => {
+    const doc = makeDemoPolicy();
+    const views = buildDeviceViews(doc, 12, baseAccounts, undefined, undefined);
+    const items = buildPolicyListItems(doc, views);
+    for (const item of items) {
+      const dag = buildPolicyDag(doc, item.scope, "client", views);
+      expect(item.dnsKeys).toEqual(
+        dag.dnsNodes.map((node) =>
+          node.entityRef.kind === "dns" ? node.entityRef.dnsKey : "cn",
+        ),
+      );
+      expect(item.brokenCount).toBe(dag.brokenRefs.length);
+      expect(item.hasOverlap).toBe(dag.overlaps.length > 0);
+      expect(item.isEmpty).toBe(dag.isEmpty);
+    }
   });
 });

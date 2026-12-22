@@ -11,6 +11,7 @@ import {
   computePolicyDiff,
   evaluatePolicyImpact,
   matchesHost,
+  patternsOverlap,
   simulateDeviceHost,
   summarizeFetches,
   summarizeRollbackFetchEvidence,
@@ -932,5 +933,22 @@ describe("Policy model layered simulation, impact lookup and diff", () => {
     );
     expect(phoneImpact?.status).toBe("affected");
     expect(phoneImpact?.droppedPatterns).toContain("private.example.org");
+  });
+
+  it("matches backend domain-suffix, leading-dot, case and CIDR boundary rules without simulating * wildcards", () => {
+    expect(matchesHost("example.org", "api.example.org")).toBe(true);
+    expect(matchesHost(".example.org", "example.org")).toBe(true);
+    expect(matchesHost(".example.org", "sub.example.org")).toBe(true);
+    expect(matchesHost("EXAMPLE.ORG", "sub.example.org")).toBe(true);
+    expect(matchesHost("example.org", "notexample.org")).toBe(false);
+    expect(matchesHost("*.example.org", "api.example.org")).toBe(false);
+
+    expect(patternsOverlap("example.org", "api.example.org")).toBe(true);
+    expect(patternsOverlap(".example.org", "sub.example.org")).toBe(true);
+    expect(patternsOverlap("EXAMPLE.ORG", "example.org")).toBe(true);
+    expect(patternsOverlap("example.org", "notexample.org")).toBe(false);
+    expect(patternsOverlap("*.example.org", "api.example.org")).toBe(false);
+    expect(patternsOverlap("192.0.2.0/24", "192.0.2.42")).toBe(true);
+    expect(patternsOverlap("192.0.2.0/24", "198.51.100.42")).toBe(false);
   });
 });

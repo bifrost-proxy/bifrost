@@ -9,10 +9,15 @@ import {
   getGroupOptions,
   getSetEntries,
   isIpOrCidr,
-  patternsOverlap,
   resolveStartupBindingGate,
   type DeviceView,
 } from "./model";
+import {
+  detectSharedRouteOverlaps,
+  type DagOverlapNotice,
+} from "./dagOverlap";
+
+export type { DagOverlapNotice } from "./dagOverlap";
 
 export type PolicyScope =
   | { kind: "global" }
@@ -39,10 +44,12 @@ export type DagEntityRef =
   | { kind: "node"; nodeId: string }
   | {
       kind: "builtin_exit";
-      target: "local" | "direct" | "gateway" | "reject" | "inherit";
+      target: "local" | "direct" | "gateway" | "reject" | "deny" | "inherit";
     }
   | { kind: "fallback" }
   | { kind: "inherit_global" }
+  | { kind: "gateway_continue" }
+  | { kind: "client_private_ip" }
   | { kind: "dns"; dnsKey: DagDnsKey }
   | {
       kind: "broken";
@@ -72,17 +79,6 @@ export interface DagEdge {
   kind: "route" | "fallback" | "dns" | "inherit" | "broken" | "divergence";
   label?: string;
   dashed?: boolean;
-}
-
-export interface DagOverlapNotice {
-  id: string;
-  pattern: string;
-  firstRouteIndex: number;
-  firstSetId: string;
-  secondRouteIndex: number;
-  secondSetId: string;
-  gatewaySummary: string;
-  clientSummary: string;
 }
 
 export interface DagBrokenRef {
@@ -134,9 +130,18 @@ const BUILTIN_EXITS = new Set([
   "direct",
   "gateway",
   "reject",
+  "deny",
   "inherit",
   "auto",
 ]);
+
+const DNS_PRECEDENCE_ORDER: DagDnsKey[] = [
+  "ipv4",
+  "fakeip",
+  "cn",
+  "global",
+  "system",
+];
 
 export function scopeKey(scope: PolicyScope): string {
   if (scope.kind === "global") return "global";
@@ -160,107 +165,6 @@ function routeTransportDns(
   return { primary: "global", extraIpv4: false };
 }
 
-function detectSharedRouteOverlaps(doc: Policy): DagOverlapNotice[] {
-  const overlaps: DagOverlapNotice[] = [];
-  const seen = new Set<string>();
-  const setsById = new Map<string, Entity>();
-  for (const item of doc.sets) {
-    setsById.set(String(item.id ?? ""), item);
-  }
-  const groupsById = new Map<string, Entity>();
-  for (const item of doc.groups) {
-    groupsById.set(String(item.id ?? ""), item);
-  }
-
-  for (let firstIdx = 0; firstIdx < doc.routes.length; firstIdx += 1) {
-    const firstRoute = doc.routes[firstIdx];
-    const firstSetId = String(firstRoute.set ?? "");
-    const firstSet = setsById.get(firstSetId);
-    const firstGroup = groupsById.get(String(firstRoute.group ?? ""));
-    if (!firstSet || !firstGroup) continue;
-    const firstEntries = getSetEntries(firstSet).filter(
-      (entry) => !isIpOrCidr(entry),
-    );
-    const firstIsLocal = String(firstGroup.default ?? "auto") === "local";
-    const firstTransport = String(firstRoute.transport ?? "standard");
-
-    for (
-      let secondIdx = firstIdx + 1;
-      secondIdx < doc.routes.length;
-      secondIdx += 1
-    ) {
-      const secondRoute = doc.routes[secondIdx];
-      const secondSetId = String(secondRoute.set ?? "");
-      const secondSet = setsById.get(secondSetId);
-      const secondGroup = groupsById.get(String(secondRoute.group ?? ""));
-      if (!secondSet || !secondGroup) continue;
-      const secondEntries = getSetEntries(secondSet).filter(
-        (entry) => !isIpOrCidr(entry),
-      );
-      const secondIsLocal = String(secondGroup.default ?? "auto") === "local";
-      const secondTransport = String(secondRoute.transport ?? "standard");
-
-      const overlappingEntry = firstEntries.find((entryA) =>
-        secondEntries.some((entryB) => patternsOverlap(entryA, entryB)),
-      );
-      if (!overlappingEntry) continue;
-
-      const localOverridesGateway = !firstIsLocal && secondIsLocal;
-      const ipv4OverridesFakeip =
-        !firstIsLocal &&
-        !secondIsLocal &&
-        (firstTransport === "fakeip" || firstTransport === "fakeip-tcp") &&
-        secondTransport === "tcp";
-      const fakeipOverridesStandard =
-        !firstIsLocal &&
-        !secondIsLocal &&
-        firstTransport === "standard" &&
-        (secondTransport === "fakeip" || secondTransport === "fakeip-tcp");
-      const tcpOverridesStandard =
-        !firstIsLocal &&
-        !secondIsLocal &&
-        firstTransport === "standard" &&
-        (secondTransport === "tcp" || secondTransport === "fakeip-tcp");
-
-      if (
-        !localOverridesGateway &&
-        !ipv4OverridesFakeip &&
-        !fakeipOverridesStandard &&
-        !tcpOverridesStandard
-      ) {
-        continue;
-      }
-
-      const dedupKey = `${firstIdx}:${secondIdx}:${overlappingEntry}`;
-      if (seen.has(dedupKey)) continue;
-      seen.add(dedupKey);
-
-      const gatewayExit =
-        String(firstGroup.default ?? "auto") === "auto" || firstIsLocal
-          ? "inherit"
-          : String(firstGroup.default ?? "inherit");
-      const clientSummary = localOverridesGateway
-        ? "policy-local → DIRECT + CN-DNS"
-        : ipv4OverridesFakeip
-          ? "policy-ipv4 → Global-DNS + IPv4-only"
-          : fakeipOverridesStandard
-            ? "policy-fakeip → FakeIP"
-            : "policy-tcp → no-QUIC";
-      overlaps.push({
-        id: dedupKey,
-        pattern: overlappingEntry,
-        firstRouteIndex: firstIdx,
-        firstSetId,
-        secondRouteIndex: secondIdx,
-        secondSetId,
-        gatewaySummary: `#${firstIdx + 1} ${firstSetId} → ${gatewayExit}`,
-        clientSummary,
-      });
-    }
-  }
-  return overlaps;
-}
-
 function resolveAccountGateForScope(
   doc: Policy,
   protocol: string,
@@ -280,11 +184,89 @@ function resolveAccountGateForScope(
   };
 }
 
+function setHasDomainOrSrs(setEntity: Entity): boolean {
+  if (typeof setEntity.srs === "string" && setEntity.srs.trim().length > 0) {
+    return true;
+  }
+  if (Array.isArray(setEntity.srs) && setEntity.srs.length > 0) {
+    return true;
+  }
+  const entries = getSetEntries(setEntity);
+  for (const entry of entries) {
+    if (!isIpOrCidr(entry)) return true;
+  }
+  return false;
+}
+
+function sortDnsKeys(dnsSet: Set<DagDnsKey>): DagDnsKey[] {
+  return DNS_PRECEDENCE_ORDER.filter((key) => dnsSet.has(key));
+}
+
+function collectRuleSummary(
+  rules: AccountRule[],
+  nodeIds: Set<string>,
+  dnsSet: Set<DagDnsKey>,
+): number {
+  let brokenCount = 0;
+  for (const rule of rules) {
+    if (
+      rule.target &&
+      !BUILTIN_EXITS.has(rule.target) &&
+      !nodeIds.has(rule.target)
+    ) {
+      brokenCount += 1;
+    }
+    if (!isIpOrCidr(rule.pattern)) {
+      if (
+        rule.dns === "cn" ||
+        rule.dns === "global" ||
+        rule.dns === "system" ||
+        rule.dns === "fakeip"
+      ) {
+        dnsSet.add(rule.dns);
+      } else if (rule.target === "local") {
+        dnsSet.add("cn");
+      } else if (rule.target && rule.target !== "reject") {
+        dnsSet.add("global");
+      }
+      if (rule.ipv4_only === true) {
+        dnsSet.add("ipv4");
+      }
+    }
+  }
+  return brokenCount;
+}
+
 export function buildPolicyListItems(
   doc: Policy,
   deviceViews: DeviceView[],
 ): PolicyListEntry[] {
   const entries: PolicyListEntry[] = [];
+  const setsById = new Map<string, Entity>();
+  for (const item of doc.sets) {
+    setsById.set(String(item.id ?? ""), item);
+  }
+  const groupsById = new Map<string, Entity>();
+  for (const item of doc.groups) {
+    groupsById.set(String(item.id ?? ""), item);
+  }
+  const nodeIds = new Set<string>();
+  for (const item of doc.nodes) {
+    nodeIds.add(String(item.id ?? ""));
+  }
+  const plansById = new Map<string, Plan>();
+  for (const plan of doc.plans ?? []) {
+    plansById.set(plan.id, plan);
+  }
+  const assignedCountByPlan = new Map<string, number>();
+  for (const assignment of doc.assignments ?? []) {
+    if (assignment.plan) {
+      assignedCountByPlan.set(
+        assignment.plan,
+        (assignedCountByPlan.get(assignment.plan) ?? 0) + 1,
+      );
+    }
+  }
 
   const autoAccountCount = deviceViews.filter((view) => {
     const gate = view.managed
@@ -293,12 +275,44 @@ export function buildPolicyListItems(
     return gate.enabled && gate.target === "auto";
   }).length;
 
-  const globalDag = buildPolicyDag(
-    doc,
-    { kind: "global" },
-    "client",
-    deviceViews,
-  );
+  const globalDnsSet = new Set<DagDnsKey>(["cn"]);
+  const checkedGroupExits = new Set<string>();
+  let globalBrokenCount = 0;
+  for (const route of doc.routes) {
+    const setId = String(route.set ?? "");
+    const groupId = String(route.group ?? "");
+    const setEntity = setsById.get(setId);
+    const groupEntity = groupsById.get(groupId);
+    if (!setEntity) {
+      globalBrokenCount += 1;
+    }
+    if (!groupEntity) {
+      globalBrokenCount += 1;
+      continue;
+    }
+    const defaultTarget = String(groupEntity.default ?? "auto");
+    const isLocalGroup = defaultTarget === "local";
+    const options = getGroupOptions(groupEntity);
+    const exitTargets = options.length > 0 ? options : [defaultTarget];
+    for (const target of exitTargets) {
+      const edgeKey = `${groupId}->${target}`;
+      if (checkedGroupExits.has(edgeKey)) continue;
+      checkedGroupExits.add(edgeKey);
+      if (!BUILTIN_EXITS.has(target) && !nodeIds.has(target)) {
+        globalBrokenCount += 1;
+      }
+    }
+    if (setEntity && setHasDomainOrSrs(setEntity)) {
+      const transport = String(route.transport ?? "standard");
+      const dnsInfo = routeTransportDns(isLocalGroup, transport);
+      globalDnsSet.add(dnsInfo.primary);
+      if (dnsInfo.extraIpv4) {
+        globalDnsSet.add("ipv4");
+      }
+    }
+  }
+  const globalHasOverlap = detectSharedRouteOverlaps(doc, true).length > 0;
+
   entries.push({
     key: "global",
     scope: { kind: "global" },
@@ -306,20 +320,17 @@ export function buildPolicyListItems(
     subtitle: `${doc.routes.length} routes · ${doc.sets.length} sets · ${doc.groups.length} groups · ${doc.nodes.length} nodes`,
     ruleCount: doc.routes.length,
     accountCount: autoAccountCount,
-    dnsKeys: globalDag.dnsNodes.map((node) =>
-      node.entityRef.kind === "dns" ? node.entityRef.dnsKey : "cn",
-    ),
-    brokenCount: globalDag.brokenRefs.length,
-    hasOverlap: globalDag.overlaps.length > 0,
+    dnsKeys: sortDnsKeys(globalDnsSet),
+    brokenCount: globalBrokenCount,
+    hasOverlap: globalHasOverlap,
     isEmpty: doc.routes.length === 0,
   });
 
   for (const plan of doc.plans ?? []) {
     const planScope: PolicyScope = { kind: "plan", planId: plan.id };
-    const planDag = buildPolicyDag(doc, planScope, "client", deviceViews);
-    const assignedCount = (doc.assignments ?? []).filter(
-      (item) => item.plan === plan.id,
-    ).length;
+    const assignedCount = assignedCountByPlan.get(plan.id) ?? 0;
+    const planDnsSet = new Set<DagDnsKey>(["cn"]);
+    const planBrokenCount = collectRuleSummary(plan.rules, nodeIds, planDnsSet);
     entries.push({
       key: scopeKey(planScope),
       scope: planScope,
@@ -327,11 +338,9 @@ export function buildPolicyListItems(
       subtitle: `${plan.rules.length} rules · ${assignedCount} accounts`,
       ruleCount: plan.rules.length,
       accountCount: assignedCount,
-      dnsKeys: planDag.dnsNodes.map((node) =>
-        node.entityRef.kind === "dns" ? node.entityRef.dnsKey : "cn",
-      ),
-      brokenCount: planDag.brokenRefs.length,
-      hasOverlap: planDag.overlaps.length > 0,
+      dnsKeys: sortDnsKeys(planDnsSet),
+      brokenCount: planBrokenCount,
+      hasOverlap: false,
       isEmpty: plan.rules.length === 0,
     });
   }
@@ -342,18 +351,45 @@ export function buildPolicyListItems(
       protocol: assignment.protocol,
       user: assignment.user,
     };
-    const assignmentDag = buildPolicyDag(
-      doc,
-      assignmentScope,
-      "client",
-      deviceViews,
-    );
     const gate = resolveAccountGateForScope(
       doc,
       assignment.protocol,
       assignment.user,
       deviceViews,
     );
+    const isAuto = gate.enabled && gate.target === "auto";
+    const assignmentDnsSet = new Set<DagDnsKey>();
+    let assignmentBrokenCount = 0;
+    let assignmentIsEmpty = assignment.rules.length === 0 && !assignment.plan;
+    if (!isAuto) {
+      const exitTarget =
+        !gate.enabled || gate.target === "deny" ? "reject" : gate.target;
+      if (!BUILTIN_EXITS.has(exitTarget) && !nodeIds.has(exitTarget)) {
+        assignmentBrokenCount += 1;
+      }
+    } else {
+      assignmentDnsSet.add("cn");
+      assignmentBrokenCount += collectRuleSummary(
+        assignment.rules,
+        nodeIds,
+        assignmentDnsSet,
+      );
+      const inheritedPlan = assignment.plan
+        ? (plansById.get(assignment.plan) ?? null)
+        : null;
+      if (assignment.plan && !inheritedPlan) {
+        assignmentBrokenCount += 1;
+      } else if (inheritedPlan) {
+        assignmentBrokenCount += collectRuleSummary(
+          inheritedPlan.rules,
+          nodeIds,
+          assignmentDnsSet,
+        );
+      }
+      assignmentIsEmpty =
+        assignment.rules.length === 0 &&
+        (inheritedPlan?.rules.length ?? 0) === 0;
+    }
     entries.push({
       key: scopeKey(assignmentScope),
       scope: assignmentScope,
@@ -363,12 +399,10 @@ export function buildPolicyListItems(
         : `${assignment.rules.length} rules`,
       ruleCount: assignment.rules.length,
       accountCount: 1,
-      dnsKeys: assignmentDag.dnsNodes.map((node) =>
-        node.entityRef.kind === "dns" ? node.entityRef.dnsKey : "cn",
-      ),
-      brokenCount: assignmentDag.brokenRefs.length,
-      hasOverlap: assignmentDag.overlaps.length > 0,
-      isEmpty: assignment.rules.length === 0 && !assignment.plan,
+      dnsKeys: sortDnsKeys(assignmentDnsSet),
+      brokenCount: assignmentBrokenCount,
+      hasOverlap: false,
+      isEmpty: assignmentIsEmpty,
       gateLabel: !gate.enabled ? "disabled" : gate.target,
     });
   }
@@ -422,6 +456,7 @@ export function buildPolicyDag(
     sourceLabel: string,
     edgeLabel?: string,
   ) => {
+    if (perspective !== "client") return;
     if (!dnsFeedSources[key].includes(sourceLabel)) {
       dnsFeedSources[key].push(sourceLabel);
     }
@@ -438,6 +473,66 @@ export function buildPolicyDag(
     }
   };
 
+  const ensureGatewayContinueExit = (): string => {
+    const id = "exit:gateway-continue";
+    if (!exitNodesMap.has(id)) {
+      exitNodesMap.set(id, {
+        id,
+        column: "exit",
+        title: "gateway_continue",
+        subtitle: "continue to later rules",
+        tone: "muted",
+        entityRef: { kind: "gateway_continue" },
+      });
+    }
+    return id;
+  };
+
+  const ensureInheritGlobalExit = (): string => {
+    const id = "exit:inherit-global";
+    if (!exitNodesMap.has(id)) {
+      exitNodesMap.set(id, {
+        id,
+        column: "exit",
+        title: "inherit_global",
+        subtitle: `routes:${doc.routes.length}`,
+        tone: "muted",
+        entityRef: { kind: "inherit_global" },
+      });
+    }
+    return id;
+  };
+
+  const appendClientPrivateIpCondition = (parentEntryId: string) => {
+    if (perspective !== "client" || ipBypassedCount === 0) return;
+    const condId = "match:client-private-ip";
+    matchNodes.push({
+      id: condId,
+      column: "match",
+      title: "ip_is_private",
+      subtitle: "after account-reject, before account-tcp/gateway",
+      tone: "muted",
+      isFallback: true,
+      entityRef: { kind: "client_private_ip" },
+    });
+    edges.push({
+      id: `edge:${parentEntryId}->${condId}`,
+      from: parentEntryId,
+      to: condId,
+      kind: "inherit",
+      dashed: true,
+    });
+    const localExit = ensureExitNode("local", "sing-box ip_is_private");
+    edges.push({
+      id: `edge:${condId}->${localExit.nodeId}`,
+      from: condId,
+      to: localExit.nodeId,
+      kind: "inherit",
+      label: "ip_is_private",
+      dashed: true,
+    });
+  };
+
   const ensureExitNode = (
     rawTarget: string,
     sourceLabel: string,
@@ -447,6 +542,7 @@ export function buildPolicyDag(
       rawTarget === "direct" ||
       rawTarget === "gateway" ||
       rawTarget === "reject" ||
+      rawTarget === "deny" ||
       rawTarget === "inherit"
     ) {
       const id = `exit:builtin:${rawTarget}`;
@@ -457,7 +553,7 @@ export function buildPolicyDag(
           title: rawTarget,
           subtitle: "builtin",
           tone:
-            rawTarget === "reject"
+            rawTarget === "reject" || rawTarget === "deny"
               ? "danger"
               : rawTarget === "inherit"
                 ? "muted"
@@ -560,6 +656,19 @@ export function buildPolicyDag(
       if (setEntity?.srs) {
         hasRemoteSrs = true;
       }
+      const hasDomainEntries =
+        setEntries.some((entry) => !isIpOrCidr(entry)) ||
+        Boolean(setEntity?.srs);
+      const gatewaySrsOnlySkip =
+        perspective === "gateway" &&
+        Boolean(setEntity) &&
+        setEntries.length === 0 &&
+        Boolean(setEntity?.srs);
+      const clientIpOnlySkip =
+        perspective === "client" &&
+        Boolean(setEntity) &&
+        setEntries.length > 0 &&
+        !hasDomainEntries;
       const isBrokenSet = !setEntity;
       if (isBrokenSet) {
         brokenRefs.push({
@@ -589,12 +698,21 @@ export function buildPolicyDag(
         id: matchId,
         column: "match",
         title: setId || `route #${routeIndex + 1}`,
-        subtitle:
-          setEntries.slice(0, 2).join(", ") ||
-          (setEntity?.srs ? "remote .srs" : "—"),
+        subtitle: gatewaySrsOnlySkip
+          ? "client-only .srs · gateway continues"
+          : clientIpOnlySkip
+            ? `${setEntries.slice(0, 2).join(", ")} · skipped on client shared feeds`
+            : setEntries.slice(0, 2).join(", ") ||
+              (setEntity?.srs ? "remote .srs" : "—"),
         meta,
         rank: routeIndex + 1,
-        tone: isBrokenSet ? "danger" : isOverlapping ? "warn" : "default",
+        tone: isBrokenSet
+          ? "danger"
+          : isOverlapping || clientIpOnlySkip
+            ? "warn"
+            : gatewaySrsOnlySkip
+              ? "muted"
+              : "default",
         broken: isBrokenSet,
         entityRef: isBrokenSet
           ? {
@@ -615,7 +733,16 @@ export function buildPolicyDag(
         dashed: isBrokenSet,
       });
 
-      if (!groupEntity) {
+      if (gatewaySrsOnlySkip) {
+        const continueId = ensureGatewayContinueExit();
+        edges.push({
+          id: `edge:${matchId}->${continueId}`,
+          from: matchId,
+          to: continueId,
+          kind: "inherit",
+          dashed: true,
+        });
+      } else if (!groupEntity) {
         const brokenGroupId = `group:broken:${groupId}`;
         if (!groupNodesMap.has(brokenGroupId)) {
           groupNodesMap.set(brokenGroupId, {
@@ -670,8 +797,11 @@ export function buildPolicyDag(
           from: matchId,
           to: gNodeId,
           kind:
-            isOverlapping && perspective === "client" ? "divergence" : "route",
-          dashed: isOverlapping && perspective === "client",
+            (isOverlapping && perspective === "client") || clientIpOnlySkip
+              ? "divergence"
+              : "route",
+          dashed:
+            (isOverlapping && perspective === "client") || clientIpOnlySkip,
         });
 
         const isLocalGroup = defaultTarget === "local";
@@ -700,9 +830,6 @@ export function buildPolicyDag(
           }
         }
 
-        const hasDomainEntries =
-          setEntries.some((entry) => !isIpOrCidr(entry)) ||
-          Boolean(setEntity?.srs);
         if (hasDomainEntries) {
           const dnsInfo = routeTransportDns(isLocalGroup, transport);
           recordDns(
@@ -791,11 +918,14 @@ export function buildPolicyDag(
       matchNodes,
       edges,
       ensureExitNode,
+      ensureGatewayContinueExit,
+      ensureInheritGlobalExit,
       recordDns,
       onIpBypass: () => {
         ipBypassedCount += 1;
       },
     });
+    appendClientPrivateIpCondition(entryNode.id);
     const inheritId = "match:inherit-global";
     matchNodes.push({
       id: inheritId,
@@ -875,7 +1005,9 @@ export function buildPolicyDag(
       const exitTarget =
         gateShortCircuit.reason === "disabled" ||
         gateShortCircuit.reason === "deny"
-          ? "reject"
+          ? perspective === "gateway"
+            ? "deny"
+            : "reject"
           : gateShortCircuit.target;
       const exitInfo = ensureExitNode(exitTarget, `account ${identity}`);
       edges.push({
@@ -932,6 +1064,8 @@ export function buildPolicyDag(
         matchNodes,
         edges,
         ensureExitNode,
+        ensureGatewayContinueExit,
+        ensureInheritGlobalExit,
         recordDns,
         onIpBypass: () => {
           ipBypassedCount += 1;
@@ -948,12 +1082,15 @@ export function buildPolicyDag(
           matchNodes,
           edges,
           ensureExitNode,
+          ensureGatewayContinueExit,
+          ensureInheritGlobalExit,
           recordDns,
           onIpBypass: () => {
             ipBypassedCount += 1;
           },
         });
       }
+      appendClientPrivateIpCondition(entryNode.id);
       const inheritId = "match:inherit-global";
       matchNodes.push({
         id: inheritId,
@@ -988,9 +1125,8 @@ export function buildPolicyDag(
     }
   }
 
-  const dnsOrder: DagDnsKey[] = ["ipv4", "fakeip", "cn", "global", "system"];
   const dnsNodes: DagNode[] = [];
-  for (const key of dnsOrder) {
+  for (const key of DNS_PRECEDENCE_ORDER) {
     const sources = dnsFeedSources[key];
     if (sources.length === 0) continue;
     dnsNodes.push({
@@ -1005,7 +1141,10 @@ export function buildPolicyDag(
   }
 
   const hasPerspectiveDivergence =
-    overlaps.length > 0 || hasNonFixedGroup || hasRemoteSrs || hasSharedIp;
+    overlaps.length > 0 ||
+    hasNonFixedGroup ||
+    hasRemoteSrs ||
+    hasSharedIp;
 
   return {
     scope,
@@ -1044,6 +1183,8 @@ function appendRuleBranch(params: {
     rawTarget: string,
     sourceLabel: string,
   ) => { nodeId: string; broken: boolean };
+  ensureGatewayContinueExit: () => string;
+  ensureInheritGlobalExit: () => string;
   recordDns: (
     key: DagDnsKey,
     sourceNodeId: string,
@@ -1064,6 +1205,8 @@ function appendRuleBranch(params: {
     matchNodes,
     edges,
     ensureExitNode,
+    ensureGatewayContinueExit,
+    ensureInheritGlobalExit,
     recordDns,
     onIpBypass,
   } = params;
@@ -1075,6 +1218,7 @@ function appendRuleBranch(params: {
     if (patternIsIp) {
       onIpBypass();
     }
+    const gatewayInapplicable = perspective === "gateway" && !rule.target;
     const meta: string[] = [];
     if (rule.target) meta.push(`target:${rule.target}`);
     if (rule.dns && !patternIsIp) meta.push(`dns:${rule.dns}`);
@@ -1082,6 +1226,7 @@ function appendRuleBranch(params: {
     if (rule.no_quic === true) meta.push("no-quic");
     if (rule.no_quic === false) meta.push("allow-quic");
     if (sourceKind === "plan_rule" && planId) meta.push(`plan:${planId}`);
+    if (gatewayInapplicable) meta.push("gateway continues");
 
     matchNodes.push({
       id: nodeId,
@@ -1090,7 +1235,12 @@ function appendRuleBranch(params: {
       subtitle: meta.join(" · ") || "override",
       meta,
       rank,
-      tone: rule.target === "reject" ? "danger" : "default",
+      tone:
+        rule.target === "reject"
+          ? "danger"
+          : gatewayInapplicable
+            ? "muted"
+            : "default",
       entityRef:
         sourceKind === "plan_rule"
           ? { kind: "plan_rule", planId: planId ?? "", ruleIndex: index }
@@ -1110,16 +1260,42 @@ function appendRuleBranch(params: {
       label: `#${rank}`,
     });
 
-    if (rule.target) {
-      const resolvedTarget =
-        perspective === "gateway" &&
-        (rule.target === "local" || rule.target === "gateway")
-          ? "inherit"
-          : perspective === "gateway" && rule.target === "reject"
-            ? "reject"
-            : rule.target;
+    if (perspective === "gateway") {
+      if (!rule.target) {
+        const continueId = ensureGatewayContinueExit();
+        edges.push({
+          id: `edge:${nodeId}->${continueId}`,
+          from: nodeId,
+          to: continueId,
+          kind: "inherit",
+          dashed: true,
+        });
+      } else if (rule.target === "local" || rule.target === "gateway") {
+        const globalExitId = ensureInheritGlobalExit();
+        edges.push({
+          id: `edge:${nodeId}->${globalExitId}`,
+          from: nodeId,
+          to: globalExitId,
+          kind: "inherit",
+          dashed: true,
+        });
+      } else {
+        const resolvedTarget = rule.target === "reject" ? "deny" : rule.target;
+        const exitInfo = ensureExitNode(
+          resolvedTarget,
+          `${sourceKind} #${rank} (${rule.pattern})`,
+        );
+        edges.push({
+          id: `edge:${nodeId}->${exitInfo.nodeId}`,
+          from: nodeId,
+          to: exitInfo.nodeId,
+          kind: exitInfo.broken ? "broken" : "route",
+          dashed: exitInfo.broken,
+        });
+      }
+    } else if (rule.target) {
       const exitInfo = ensureExitNode(
-        resolvedTarget,
+        rule.target,
         `${sourceKind} #${rank} (${rule.pattern})`,
       );
       edges.push({
@@ -1128,6 +1304,15 @@ function appendRuleBranch(params: {
         to: exitInfo.nodeId,
         kind: exitInfo.broken ? "broken" : "route",
         dashed: exitInfo.broken,
+      });
+    } else {
+      const globalExitId = ensureInheritGlobalExit();
+      edges.push({
+        id: `edge:${nodeId}->${globalExitId}`,
+        from: nodeId,
+        to: globalExitId,
+        kind: "inherit",
+        dashed: true,
       });
     }
 
