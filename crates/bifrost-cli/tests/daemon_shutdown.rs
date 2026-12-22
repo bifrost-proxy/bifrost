@@ -635,27 +635,30 @@ mod unix_tests {
         let https_port = pick_free_port();
         let https_addr = format!("127.0.0.1:{https_port}");
 
+        let mut start_args = vec![
+            "start".to_string(),
+            "-d".to_string(),
+            "-y".to_string(),
+            "--host".to_string(),
+            "127.0.0.1".to_string(),
+            "-p".to_string(),
+            main_port.to_string(),
+            "--access-mode".to_string(),
+            "whitelist".to_string(),
+            "--whitelist".to_string(),
+            "127.0.0.1".to_string(),
+            "--no-system-proxy".to_string(),
+            "--skip-cert-check".to_string(),
+            "--super-performance-mode".to_string(),
+        ];
+        #[cfg(not(target_os = "linux"))]
+        start_args.push("--no-tray".to_string());
+
         let start_output = bifrost_command()
             .env("BIFROST_DATA_DIR", &data_dir)
             .env("BIFROST_HTTPS_LISTEN", &https_addr)
             .env("BIFROST_HTTPS_NAME", "127.0.0.1")
-            .args([
-                "start",
-                "-d",
-                "-y",
-                "--host",
-                "127.0.0.1",
-                "-p",
-                &main_port.to_string(),
-                "--access-mode",
-                "whitelist",
-                "--whitelist",
-                "127.0.0.1",
-                "--no-system-proxy",
-                "--skip-cert-check",
-                "--super-performance-mode",
-                "--no-tray",
-            ])
+            .args(&start_args)
             .output()
             .unwrap();
         assert!(
@@ -687,6 +690,7 @@ mod unix_tests {
             assert_eq!(before["access_mode"].as_str(), Some("whitelist"));
             assert_eq!(before["whitelist"], serde_json::json!(["127.0.0.1"]));
             assert_eq!(before["super_performance_mode"].as_bool(), Some(true));
+            #[cfg(not(target_os = "linux"))]
             assert_eq!(before["no_tray"].as_bool(), Some(true));
             assert_eq!(
                 before["env_configured_listeners"],
@@ -727,6 +731,7 @@ mod unix_tests {
                                 assert_eq!(after["access_mode"].as_str(), Some("whitelist"));
                                 assert_eq!(after["whitelist"], serde_json::json!(["127.0.0.1"]));
                                 assert_eq!(after["super_performance_mode"].as_bool(), Some(true));
+                                #[cfg(not(target_os = "linux"))]
                                 assert_eq!(after["no_tray"].as_bool(), Some(true));
                                 assert_eq!(
                                     after["env_configured_listeners"],

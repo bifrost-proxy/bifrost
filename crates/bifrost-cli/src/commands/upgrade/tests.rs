@@ -859,27 +859,26 @@ fn test_build_restart_args_preserves_loopback_host_and_launch_flags() {
     };
 
     let args = build_restart_args(RestartArgsSource::Runtime(&info), None);
-    assert_eq!(
-        args,
-        vec![
-            "start",
-            "-d",
-            "-y",
-            "--skip-cert-check",
-            "-p",
-            "19900",
-            "--host",
-            "127.0.0.1",
-            "--vpn",
-            "--access-mode",
-            "whitelist",
-            "--whitelist",
-            "10.3.0.3",
-            "--super-performance-mode",
-            "--no-tray",
-            "--no-system-proxy"
-        ]
-    );
+    let mut expected = vec![
+        "start",
+        "-d",
+        "-y",
+        "--skip-cert-check",
+        "-p",
+        "19900",
+        "--host",
+        "127.0.0.1",
+        "--vpn",
+        "--access-mode",
+        "whitelist",
+        "--whitelist",
+        "10.3.0.3",
+        "--super-performance-mode",
+    ];
+    #[cfg(not(target_os = "linux"))]
+    expected.push("--no-tray");
+    expected.push("--no-system-proxy");
+    assert_eq!(args, expected);
 }
 
 #[test]

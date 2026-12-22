@@ -656,6 +656,7 @@ pub fn runtime_launch_extra_args(runtime: &RuntimeInfo) -> Vec<String> {
     if runtime.launch.super_performance_mode == Some(true) {
         args.push("--super-performance-mode".to_string());
     }
+    #[cfg(not(target_os = "linux"))]
     if runtime.launch.no_tray == Some(true) {
         args.push("--no-tray".to_string());
     }
@@ -1106,22 +1107,21 @@ mod tests {
         runtime.launch.super_performance_mode = Some(true);
         runtime.launch.no_tray = Some(true);
 
-        assert_eq!(
-            runtime_launch_extra_args(&runtime),
-            vec![
-                "--vpn",
-                "--access-mode",
-                "whitelist",
-                "--whitelist",
-                "10.3.0.3,127.0.0.1",
-                "--super-performance-mode",
-                "--no-tray",
-            ]
-        );
+        let mut expected = vec![
+            "--vpn",
+            "--access-mode",
+            "whitelist",
+            "--whitelist",
+            "10.3.0.3,127.0.0.1",
+            "--super-performance-mode",
+        ];
+        #[cfg(not(target_os = "linux"))]
+        expected.push("--no-tray");
+        assert_eq!(runtime_launch_extra_args(&runtime), expected);
 
         let mut argv = vec![OsString::from("bifrost")];
         append_runtime_launch_extra_args_os(&mut argv, &runtime);
-        assert_eq!(argv.len(), 8);
+        assert_eq!(argv.len(), expected.len() + 1);
 
         let https_only = RuntimeInfo::new(11, 9900, None, None, RuntimeStartMode::Daemon)
             .with_listener_mode(Some(bifrost_storage::ListenerMode::Https));
