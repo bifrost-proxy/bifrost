@@ -635,6 +635,7 @@ mod unix_tests {
         let https_port = pick_free_port();
         let https_addr = format!("127.0.0.1:{https_port}");
 
+        #[allow(unused_mut)]
         let mut start_args = vec![
             "start".to_string(),
             "-d".to_string(),

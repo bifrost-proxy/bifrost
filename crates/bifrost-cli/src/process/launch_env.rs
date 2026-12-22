@@ -1107,6 +1107,7 @@ mod tests {
         runtime.launch.super_performance_mode = Some(true);
         runtime.launch.no_tray = Some(true);
 
+        #[allow(unused_mut)]
         let mut expected = vec![
             "--vpn",
             "--access-mode",
