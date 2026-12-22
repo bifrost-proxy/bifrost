@@ -241,6 +241,185 @@ fn local_admin_origin() {
 }
 
 #[test]
+fn remote_admin_origin_and_headers() {
+    for (host, origin, sec_fetch_site, content_type, method, expected) in [
+        (
+            "43.160.209.254",
+            Some("https://43.160.209.254"),
+            Some("same-origin"),
+            Some("application/json; charset=utf-8"),
+            Method::POST,
+            true,
+        ),
+        (
+            "43.160.209.254:443",
+            Some("https://43.160.209.254"),
+            Some("same-origin"),
+            None,
+            Method::GET,
+            true,
+        ),
+        (
+            "admin.example.net:9443",
+            Some("https://ADMIN.EXAMPLE.NET:9443"),
+            Some("same-origin"),
+            Some("application/json"),
+            Method::POST,
+            true,
+        ),
+        (
+            "[2001:db8::1]:9443",
+            Some("https://[2001:db8::1]:9443"),
+            None,
+            None,
+            Method::GET,
+            true,
+        ),
+        (
+            "192.168.1.25:9900",
+            Some("http://192.168.1.25:9900"),
+            None,
+            Some("application/json"),
+            Method::POST,
+            true,
+        ),
+        (
+            "43.160.209.254",
+            None,
+            None,
+            Some("application/json"),
+            Method::POST,
+            true,
+        ),
+        (
+            "43.160.209.254",
+            Some("https://43.160.209.254"),
+            Some("cross-site"),
+            None,
+            Method::GET,
+            false,
+        ),
+        (
+            "43.160.209.254",
+            Some("https://evil.example"),
+            Some("same-origin"),
+            None,
+            Method::GET,
+            false,
+        ),
+        (
+            "43.160.209.254",
+            Some("tauri://localhost"),
+            None,
+            None,
+            Method::GET,
+            false,
+        ),
+        (
+            "43.160.209.254",
+            Some("https://43.160.209.254:8443"),
+            None,
+            None,
+            Method::GET,
+            false,
+        ),
+        (
+            "43.160.209.254:443",
+            Some("http://43.160.209.254"),
+            None,
+            None,
+            Method::GET,
+            false,
+        ),
+        (
+            "43.160.209.254",
+            Some("null"),
+            None,
+            None,
+            Method::GET,
+            false,
+        ),
+        (
+            "43.160.209.254",
+            Some("https://user@43.160.209.254"),
+            None,
+            None,
+            Method::GET,
+            false,
+        ),
+        (
+            "43.160.209.254",
+            Some("https://43.160.209.254"),
+            None,
+            Some("text/plain"),
+            Method::POST,
+            false,
+        ),
+        ("user@43.160.209.254", None, None, None, Method::GET, false),
+        ("", None, None, None, Method::GET, false),
+    ] {
+        let mut builder = Request::builder().method(method).header("Host", host);
+        if let Some(origin) = origin {
+            builder = builder.header("Origin", origin);
+        }
+        if let Some(site) = sec_fetch_site {
+            builder = builder.header("Sec-Fetch-Site", site);
+        }
+        if let Some(ct) = content_type {
+            builder = builder.header("Content-Type", ct);
+        }
+        let req = builder.body(()).unwrap();
+        assert_eq!(
+            remote_request(&req),
+            expected,
+            "host={host} origin={origin:?} site={sec_fetch_site:?} ct={content_type:?}"
+        );
+    }
+    assert!(!remote_request(&Request::new(())));
+    assert!(!is_same_origin_for_host(
+        "https://43.160.209.254",
+        "bad host"
+    ));
+
+    // Duplicate Origin headers must fail closed for both local and remote requests.
+    let dup_remote = Request::builder()
+        .method(Method::GET)
+        .header("Host", "43.160.209.254")
+        .header("Origin", "https://43.160.209.254")
+        .header("Origin", "https://evil.example")
+        .body(())
+        .unwrap();
+    assert!(!remote_request(&dup_remote));
+
+    let dup_local = Request::builder()
+        .method(Method::GET)
+        .header("Host", "127.0.0.1:9900")
+        .header("Origin", "http://127.0.0.1:9900")
+        .header("Origin", "https://evil.example")
+        .body(())
+        .unwrap();
+    assert!(!local_request(&dup_local));
+
+    // Local cross-site requests without an allowed Origin fail closed, while Tauri WebView passes.
+    let local_cross_site_no_origin = Request::builder()
+        .method(Method::GET)
+        .header("Host", "127.0.0.1:9900")
+        .header("Sec-Fetch-Site", "cross-site")
+        .body(())
+        .unwrap();
+    assert!(!local_request(&local_cross_site_no_origin));
+
+    let tauri_cross_site = Request::builder()
+        .method(Method::GET)
+        .header("Host", "127.0.0.1:9900")
+        .header("Origin", "tauri://localhost")
+        .header("Sec-Fetch-Site", "cross-site")
+        .body(())
+        .unwrap();
+    assert!(local_request(&tauri_cross_site));
+}
+
+#[test]
 fn export_existing_accounts_without_mutation() {
     let dir = tempfile::tempdir().unwrap();
     let c = setup(dir.path());

@@ -378,8 +378,13 @@ impl AdminRouter {
         } else if path.starts_with("/api/capture") {
             handle_capture(req, state, push_manager.clone(), path).await
         } else if path == "/api/policy/devices" {
-            if !is_local_admin(&req, peer_addr) || !crate::policy::devices::local_request(&req) {
-                return error_response(StatusCode::FORBIDDEN, "Local admin only");
+            let allowed = if is_local_admin(&req, peer_addr) {
+                crate::policy::devices::local_request(&req)
+            } else {
+                is_remote_access_enabled(&state) && crate::policy::devices::remote_request(&req)
+            };
+            if !allowed {
+                return error_response(StatusCode::FORBIDDEN, "Forbidden device account request");
             }
             crate::policy::devices::handle(req, state.policies.clone()).await
         } else if path == "/api/policy" || path.starts_with("/api/policy/") {
