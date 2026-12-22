@@ -278,6 +278,135 @@ fn lifecycle_helper_program_keeps_existing_current_exe() {
 }
 
 #[test]
+fn lifecycle_helper_startup_gate_is_lazy_unless_proxy_management_is_active() {
+    assert!(!should_start_lifecycle_helper_on_startup(
+        false, false, false, false, false
+    ));
+    assert!(!should_start_lifecycle_helper_on_startup(
+        false, true, true, false, false
+    ));
+    assert!(!should_start_lifecycle_helper_on_startup(
+        true, false, false, false, false
+    ));
+    assert!(should_start_lifecycle_helper_on_startup(
+        true, true, false, false, false
+    ));
+    assert!(should_start_lifecycle_helper_on_startup(
+        true, false, true, false, false
+    ));
+    assert!(should_start_lifecycle_helper_on_startup(
+        false, false, false, true, false
+    ));
+    assert!(should_start_lifecycle_helper_on_startup(
+        false, false, false, false, true
+    ));
+}
+
+#[test]
+fn lifecycle_helper_startup_skip_returns_false_when_inactive() {
+    let dir = create_test_dir();
+    let state = SystemProxyLifecycleHelperState::new(dir.clone(), std::process::id());
+    if !bifrost_core::CliProxyEnvironmentManager::has_any_managed() {
+        assert!(!state.ensure_started_for_startup_if_needed(false, false));
+    }
+    cleanup_test_dir(&dir);
+}
+
+#[test]
+fn lifecycle_helper_startup_and_parent_spawn_paths_execute_with_override_program() {
+    let dir = create_test_dir();
+    #[cfg(unix)]
+    let helper_script = {
+        use std::os::unix::fs::PermissionsExt;
+        let path = dir.join("fake-helper");
+        fs::write(&path, "#!/bin/sh\nexit 0\n").expect("write helper");
+        let mut perms = fs::metadata(&path).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&path, perms).unwrap();
+        path
+    };
+    #[cfg(not(unix))]
+    let helper_script = {
+        let path = dir.join("fake-helper.cmd");
+        fs::write(&path, "@echo off\r\nexit /b 0\r\n").expect("write helper");
+        path
+    };
+
+    let prev_disable = std::env::var_os("BIFROST_SYSTEM_PROXY_DISABLE_LIFECYCLE_HELPER");
+    let prev_program = std::env::var_os("BIFROST_SYSTEM_PROXY_LIFECYCLE_HELPER_PROGRAM");
+
+    std::env::set_var("BIFROST_SYSTEM_PROXY_DISABLE_LIFECYCLE_HELPER", "1");
+    let disabled_pid = SystemProxyLifecycleHelperState::ensure_started_for_parent(
+        &dir,
+        std::process::id(),
+        Some(123),
+    )
+    .expect("disabled helper returns 0");
+    assert_eq!(disabled_pid, 0);
+
+    std::env::remove_var("BIFROST_SYSTEM_PROXY_DISABLE_LIFECYCLE_HELPER");
+    std::env::set_var(
+        "BIFROST_SYSTEM_PROXY_LIFECYCLE_HELPER_PROGRAM",
+        &helper_script,
+    );
+
+    let state = SystemProxyLifecycleHelperState::new(dir.clone(), std::process::id());
+    assert!(state.ensure_started_for_startup_if_needed(false, true));
+    state.ensure_started_after_cli_proxy_enable();
+    let spawned_pid = SystemProxyLifecycleHelperState::ensure_started_for_parent(
+        &dir,
+        std::process::id(),
+        Some(456),
+    )
+    .expect("spawn helper via override program");
+    assert!(spawned_pid > 0);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let sleeper = dir.join("fake-helper-sleep");
+        fs::write(&sleeper, "#!/bin/sh\necho should-not-inherit\nsleep 2\n")
+            .expect("write sleeping helper");
+        let mut perms = fs::metadata(&sleeper).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&sleeper, perms).unwrap();
+        std::env::set_var("BIFROST_SYSTEM_PROXY_LIFECYCLE_HELPER_PROGRAM", &sleeper);
+        let pipe_pid = SystemProxyLifecycleHelperState::ensure_started_for_parent(
+            &dir,
+            std::process::id(),
+            Some(789),
+        )
+        .expect("spawn sleeping helper with detached stdio");
+        assert!(pipe_pid > 0);
+        let _ = std::process::Command::new("kill")
+            .arg("-9")
+            .arg(pipe_pid.to_string())
+            .status();
+    }
+    assert_eq!(
+        SystemProxyLifecycleHelperStartReason::CliProxyEnable.as_str(),
+        "cli_proxy_enable"
+    );
+    assert!(SystemProxyLifecycleHelperStartReason::CliProxyEnable
+        .started_message()
+        .contains("CLI proxy enable"));
+    state.detach();
+    std::thread::sleep(std::time::Duration::from_millis(50));
+
+    if let Some(value) = prev_disable {
+        std::env::set_var("BIFROST_SYSTEM_PROXY_DISABLE_LIFECYCLE_HELPER", value);
+    } else {
+        std::env::remove_var("BIFROST_SYSTEM_PROXY_DISABLE_LIFECYCLE_HELPER");
+    }
+    if let Some(value) = prev_program {
+        std::env::set_var("BIFROST_SYSTEM_PROXY_LIFECYCLE_HELPER_PROGRAM", value);
+    } else {
+        std::env::remove_var("BIFROST_SYSTEM_PROXY_LIFECYCLE_HELPER_PROGRAM");
+    }
+
+    cleanup_test_dir(&dir);
+}
+
+#[test]
 fn reconcile_socket_summary_closes_stale_open_connections() {
     let dir = create_test_dir();
     let store = Arc::new(TrafficDbStore::new(dir.clone(), 100, 0, None).unwrap());
