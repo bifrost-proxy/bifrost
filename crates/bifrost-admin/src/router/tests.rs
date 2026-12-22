@@ -1060,3 +1060,152 @@ async fn test_policy_devices_http_route_supports_desktop_origin_cors() {
 
     server.abort();
 }
+
+#[tokio::test]
+async fn test_policy_devices_allows_authenticated_remote_and_https_admin_only() {
+    use hyper::server::conn::http1;
+    use hyper::service::service_fn;
+    use hyper_util::rt::TokioIo;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let (state, _tmp) = new_state_remote_enabled();
+    let db = state.auth_db.clone().unwrap();
+    db.set_password_hash("dummy-hash").unwrap();
+    let (token, _) = crate::admin_auth::issue_admin_jwt(&state, "admin").expect("issue jwt");
+    let csrf = state.csrf_token().to_string();
+    let remote = remote_peer().unwrap();
+
+    let send = |raw_request: String, peer: SocketAddr, https: bool| {
+        let state = state.clone();
+        async move {
+            let (mut client, server) = tokio::io::duplex(16384);
+            let service = service_fn(move |req: Request<Incoming>| {
+                let state = state.clone();
+                async move {
+                    let response = if https {
+                        AdminRouter::handle_https(req, state, None, peer).await
+                    } else {
+                        AdminRouter::handle(req, state, None, Some(peer)).await
+                    };
+                    Ok::<_, hyper::Error>(response)
+                }
+            });
+            let request = async {
+                client.write_all(raw_request.as_bytes()).await.unwrap();
+                let mut reply = String::new();
+                client.read_to_string(&mut reply).await.unwrap();
+                reply
+            };
+            let (served, reply) = tokio::join!(
+                http1::Builder::new().serve_connection(TokioIo::new(server), service),
+                request
+            );
+            served.unwrap();
+            reply
+        }
+    };
+
+    // Unauthenticated remote request must still be rejected with 401.
+    let unauth = send(
+        "GET /_bifrost/api/policy/devices HTTP/1.1\r\nHost: 43.160.209.254\r\nConnection: close\r\n\r\n"
+            .to_string(),
+        remote,
+        false,
+    )
+    .await;
+    assert!(unauth.starts_with("HTTP/1.1 401"), "{unauth}");
+
+    // Authenticated remote WebUI GET with matching Origin succeeds with no-store.
+    let authed_get = send(
+        format!(
+            "GET /_bifrost/api/policy/devices HTTP/1.1\r\nHost: 43.160.209.254\r\nOrigin: https://43.160.209.254\r\nSec-Fetch-Site: same-origin\r\nCookie: bifrost_admin_session={token}\r\nConnection: close\r\n\r\n"
+        ),
+        remote,
+        false,
+    )
+    .await;
+    assert!(authed_get.starts_with("HTTP/1.1 200"), "{authed_get}");
+    assert!(
+        authed_get
+            .to_ascii_lowercase()
+            .contains("cache-control: no-store"),
+        "{authed_get}"
+    );
+    assert!(
+        !authed_get
+            .to_ascii_lowercase()
+            .contains("access-control-allow-origin"),
+        "{authed_get}"
+    );
+
+    // Authenticated remote CLI GET without Origin succeeds with Bearer token.
+    let authed_cli = send(
+        format!(
+            "GET /_bifrost/api/policy/devices HTTP/1.1\r\nHost: 43.160.209.254:443\r\nAuthorization: Bearer {token}\r\nConnection: close\r\n\r\n"
+        ),
+        remote,
+        false,
+    )
+    .await;
+    assert!(authed_cli.starts_with("HTTP/1.1 200"), "{authed_cli}");
+
+    // Authenticated remote GET with cross-origin or cross-site headers is rejected with 403.
+    let evil_origin = send(
+        format!(
+            "GET /_bifrost/api/policy/devices HTTP/1.1\r\nHost: 43.160.209.254\r\nOrigin: https://evil.example\r\nAuthorization: Bearer {token}\r\nConnection: close\r\n\r\n"
+        ),
+        remote,
+        false,
+    )
+    .await;
+    assert!(evil_origin.starts_with("HTTP/1.1 403"), "{evil_origin}");
+
+    let cross_site = send(
+        format!(
+            "GET /_bifrost/api/policy/devices HTTP/1.1\r\nHost: 43.160.209.254\r\nSec-Fetch-Site: cross-site\r\nAuthorization: Bearer {token}\r\nConnection: close\r\n\r\n"
+        ),
+        remote,
+        false,
+    )
+    .await;
+    assert!(cross_site.starts_with("HTTP/1.1 403"), "{cross_site}");
+
+    // Authenticated remote browser POST requires JSON content-type and CSRF.
+    let bad_ct = send(
+        format!(
+            "POST /_bifrost/api/policy/devices HTTP/1.1\r\nHost: 43.160.209.254\r\nOrigin: https://43.160.209.254\r\nSec-Fetch-Site: same-origin\r\nX-Bifrost-CSRF: {csrf}\r\nAuthorization: Bearer {token}\r\nContent-Type: text/plain\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}"
+        ),
+        remote,
+        false,
+    )
+    .await;
+    assert!(bad_ct.starts_with("HTTP/1.1 403"), "{bad_ct}");
+
+    // Dedicated AdminHttps transport in HttpsOnly mode also supports /api/policy/devices.
+    db.enable_remote_access(true).unwrap();
+    let https_get = send(
+        format!(
+            "GET /_bifrost/api/policy/devices HTTP/1.1\r\nHost: admin.example.net:9443\r\nOrigin: https://admin.example.net:9443\r\nAuthorization: Bearer {token}\r\nConnection: close\r\n\r\n"
+        ),
+        loopback_peer().unwrap(),
+        true,
+    )
+    .await;
+    assert!(https_get.starts_with("HTTP/1.1 200"), "{https_get}");
+
+    let post_body = r#"{"action":"delete","revision":0,"id":"missing"}"#;
+    let https_post = send(
+        format!(
+            "POST /_bifrost/api/policy/devices HTTP/1.1\r\nHost: admin.example.net:9443\r\nOrigin: https://admin.example.net:9443\r\nSec-Fetch-Site: same-origin\r\nX-Bifrost-CSRF: {csrf}\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{post_body}",
+            post_body.len()
+        ),
+        remote,
+        true,
+    )
+    .await;
+    assert!(https_post.starts_with("HTTP/1.1 400"), "{https_post}");
+    assert!(
+        https_post.contains("Unknown device"),
+        "expected devices handler to execute after auth/origin checks: {https_post}"
+    );
+}

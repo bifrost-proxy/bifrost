@@ -621,6 +621,74 @@ pub(crate) async fn handle(
     response
 }
 
+fn single_header<'a>(
+    headers: &'a hyper::HeaderMap,
+    name: &str,
+) -> std::result::Result<Option<&'a str>, ()> {
+    let mut values = headers.get_all(name).iter();
+    let Some(first) = values.next() else {
+        return Ok(None);
+    };
+    if values.next().is_some() {
+        return Err(());
+    }
+    first.to_str().map(Some).map_err(|_| ())
+}
+
+fn parse_host_authority(host: &str) -> Option<hyper::http::uri::Authority> {
+    let trimmed = host.trim();
+    if trimmed.is_empty() || trimmed.contains('@') {
+        return None;
+    }
+    trimmed.parse::<hyper::http::uri::Authority>().ok()
+}
+
+fn is_loopback_host(authority: &hyper::http::uri::Authority) -> bool {
+    matches!(authority.host(), "127.0.0.1" | "[::1]" | "localhost")
+}
+
+fn is_json_content_type<B>(req: &Request<B>) -> bool {
+    req.method() != Method::POST
+        || req
+            .headers()
+            .get("content-type")
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|s| {
+                s.split(';')
+                    .next()
+                    .is_some_and(|media| media.trim().eq_ignore_ascii_case("application/json"))
+            })
+}
+
+pub(crate) fn is_same_origin_for_host(origin: &str, host: &str) -> bool {
+    let Some((scheme, rest)) = origin.trim().split_once("://") else {
+        return false;
+    };
+    let default_port = if scheme.eq_ignore_ascii_case("http") {
+        80u16
+    } else if scheme.eq_ignore_ascii_case("https") {
+        443u16
+    } else {
+        return false;
+    };
+    let (Some(host_authority), Some(origin_authority)) =
+        (parse_host_authority(host), parse_host_authority(rest))
+    else {
+        return false;
+    };
+    if !origin_authority
+        .host()
+        .eq_ignore_ascii_case(host_authority.host())
+    {
+        return false;
+    }
+    let origin_port = origin_authority.port_u16().unwrap_or(default_port);
+    match host_authority.port_u16() {
+        Some(host_port) => origin_port == host_port,
+        None => origin_port == default_port,
+    }
+}
+
 pub(crate) fn is_allowed_origin_for_local_request(origin: &str, host: &str) -> bool {
     let origin_trimmed = origin.trim();
     if origin_trimmed.is_empty() {
@@ -632,37 +700,52 @@ pub(crate) fn is_allowed_origin_for_local_request(origin: &str, host: &str) -> b
     {
         return true;
     }
-    let Ok(authority) = host.trim().parse::<hyper::http::uri::Authority>() else {
+    let Some(authority) = parse_host_authority(host) else {
         return false;
     };
-    if !matches!(authority.host(), "127.0.0.1" | "[::1]" | "localhost") {
-        return false;
-    }
-    let http_origin = format!("http://{}", host.trim());
-    let https_origin = format!("https://{}", host.trim());
-    origin_trimmed.eq_ignore_ascii_case(&http_origin)
-        || origin_trimmed.eq_ignore_ascii_case(&https_origin)
+    is_loopback_host(&authority) && is_same_origin_for_host(origin_trimmed, host)
 }
 
 pub(crate) fn local_request<B>(req: &Request<B>) -> bool {
     let headers = req.headers();
-    let Some(host) = headers.get("host").and_then(|h| h.to_str().ok()) else {
+    let Ok(Some(host)) = single_header(headers, "host") else {
         return false;
     };
-    let Ok(authority) = host.parse::<hyper::http::uri::Authority>() else {
+    let Some(authority) = parse_host_authority(host) else {
         return false;
     };
-    matches!(authority.host(), "127.0.0.1" | "[::1]" | "localhost")
-        && headers.get("origin").is_none_or(|origin| {
-            origin
-                .to_str()
-                .is_ok_and(|value| is_allowed_origin_for_local_request(value, host))
-        })
-        && (req.method() != Method::POST
-            || headers
-                .get("content-type")
-                .and_then(|v| v.to_str().ok())
-                .is_some_and(|s| s.split(';').next() == Some("application/json")))
+    let (Ok(origin), Ok(site)) = (
+        single_header(headers, "origin"),
+        single_header(headers, "sec-fetch-site"),
+    ) else {
+        return false;
+    };
+    if site.is_some_and(|s| s.trim().eq_ignore_ascii_case("cross-site")) && origin.is_none() {
+        return false;
+    }
+    is_loopback_host(&authority)
+        && origin.is_none_or(|value| is_allowed_origin_for_local_request(value, host))
+        && is_json_content_type(req)
+}
+
+pub(crate) fn remote_request<B>(req: &Request<B>) -> bool {
+    let headers = req.headers();
+    let Ok(Some(host)) = single_header(headers, "host") else {
+        return false;
+    };
+    if parse_host_authority(host).is_none() {
+        return false;
+    }
+    let (Ok(origin), Ok(site)) = (
+        single_header(headers, "origin"),
+        single_header(headers, "sec-fetch-site"),
+    ) else {
+        return false;
+    };
+    if site.is_some_and(|s| s.trim().eq_ignore_ascii_case("cross-site")) {
+        return false;
+    }
+    origin.is_none_or(|value| is_same_origin_for_host(value, host)) && is_json_content_type(req)
 }
 
 #[cfg(test)]

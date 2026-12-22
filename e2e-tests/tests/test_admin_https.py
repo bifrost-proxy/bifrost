@@ -144,6 +144,12 @@ def session(folder, port, name, password, source=None):
     get(CONFIG, headers={"Authorization": "Bearer " + json.loads(payload)["token"]})
     session_header = {"Cookie": cookie.split(";")[0], "Origin": origin}
     get(CONFIG, headers=session_header)
+    get(API + "/policy/devices", 401)
+    devices_headers, devices_body = get(API + "/policy/devices", headers=session_header)
+    assert devices_headers["Cache-Control"] == "no-store"
+    assert "Access-Control-Allow-Origin" not in devices_headers
+    assert isinstance(json.loads(devices_body)["rows"], list)
+    get(API + "/policy/devices", 403, headers=dict(session_header, **{"Sec-Fetch-Site": "cross-site"}))
     get(API + "/mobile-devices", 403, headers=session_header)
     get(API + "/cert/install", 403, headers=session_header)
     proxy_certs = json.loads(get(API + "/cert/proxy", headers=session_header)[1])
