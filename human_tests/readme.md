@@ -17,7 +17,7 @@
 | 文件 | 功能模块 | 测试用例数 | 说明 |
 |------|---------|-----------|------|
 | [admin-https.md](./admin-https.md) | 直连管理 HTTPS | 3 | 专用 CA、远程鉴权、浏览器与代理共存 |
-| [policy-center.md](./policy-center.md) | 策略中心 | 2 | WebUI 发布回滚、CLI 订阅与加密入口身份隔离 |
+| [policy-center.md](./policy-center.md) | 策略中心 | 3 | WebUI 4工作区设备总览/四阶段追踪/反查/发布与回滚差异、CLI 订阅与加密入口身份隔离 |
 | [account-policy.md](./account-policy.md) | 账号策略 | 3 | 设置纵向菜单、双账号覆盖、设备订阅与回滚 |
 | [policy-devices.md](./policy-devices.md) | 策略中心设备账号 | 7 | 已有账号扫码与下载、默认 LAN IP 自动生成二维码回归、远程管理与独立 Admin HTTPS 访问设备账号回归、五种协议授权、撤销、监听状态和端口热切换 |
 | [tuic-rule-feed.md](./tuic-rule-feed.md) | TUIC 策略下发 | 2 | 隧道内订阅、客户端格式、热更新和鉴权回归 |

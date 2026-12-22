@@ -1,29 +1,77 @@
+import fs from "node:fs/promises";
 import { test, expect } from "@playwright/test";
+import {
+  closeActiveDrawer,
+  installRollbackEvidenceRoutes,
+  openBuiltFrontendVpnOrigin,
+} from "./helpers/policy-vpn-origin";
+
 test("edit a node, validate, publish and restore", async ({ page }) => {
   page.setDefaultTimeout(15000);
+  const beforeSnap = await (
+    await page.request.get("/_bifrost/api/policy")
+  ).json();
   await page.goto("/_bifrost/policy");
+  await page.getByRole("button", { name: "Rules & exits" }).click();
   await page.getByRole("tab", { name: /Nodes/ }).click();
   const add = page.getByRole("button", { name: /Add$/ });
   await expect(add).toBeVisible();
   await add.click();
-  const dialog = page.getByRole("dialog");
+  const dialog = page.locator('.ant-modal[role="dialog"]');
   await dialog.locator("#id").fill("sg-e2e");
   await dialog.locator("#endpoint").fill("trojan://sg.example.org:8443");
   await dialog.locator("#credential").fill("SG");
   await dialog.locator(".ant-btn-primary").click();
   await expect(page.getByText("sg-e2e", { exact: true })).toBeVisible();
+  await closeActiveDrawer(page);
   await page.getByRole("button", { name: "Validate" }).click();
   await expect(page.getByText("Valid policy")).toBeVisible();
-  await page.getByRole("button", { name: "Publish", exact: true }).click();
-  await page.locator(".ant-popconfirm .ant-btn-primary").click();
-  await expect(page.getByText(/v\d+ · Published/)).toBeVisible();
+  await page
+    .getByRole("button", { name: "Publish Global Policy", exact: true })
+    .click();
+  await page
+    .getByRole("dialog")
+    .getByRole("button", { name: /Confirm Publish Global/ })
+    .click();
+  const publishedRev = beforeSnap.revision + 1;
+  const restoredRev = publishedRev + 1;
+  await expect(page.getByTestId("policy-revision-tag")).toContainText(
+    `v${publishedRev} · Published`,
+  );
   await page.reload();
+  await page.getByRole("button", { name: "Rules & exits" }).click();
   await page.getByRole("tab", { name: /Nodes/ }).click();
   await expect(page.getByText("sg-e2e", { exact: true })).toBeVisible();
+  await closeActiveDrawer(page);
   await page.emulateMedia({ colorScheme: "dark" });
-  await page.getByRole("tab", { name: "History" }).click();
-  await page.getByRole("button", { name: "Restore" }).first().click();
-  await page.locator(".ant-popconfirm .ant-btn-primary").click();
+  await page.getByRole("button", { name: "Global diff & rollback" }).click();
+  await expect(page.getByTestId("policy-changes-workspace")).toContainText(
+    `Current v${publishedRev} → Target v${beforeSnap.revision} (published as v${restoredRev})`,
+  );
+  await expect(page.getByTestId("policy-rollback-evidence")).toContainText(
+    "do not confirm client application",
+  );
+  await expect(page.getByTestId("policy-rollback-evidence")).toContainText(
+    "no guarantee",
+  );
+  await page
+    .getByTestId(`policy-rollback-restore-v${beforeSnap.revision}`)
+    .click();
+  await page
+    .getByRole("button", {
+      name: `Confirm Global Rollback v${beforeSnap.revision} → v${restoredRev}`,
+    })
+    .click();
+  await expect(page.getByTestId("policy-revision-tag")).toContainText(
+    `v${restoredRev} · Published`,
+  );
+  const afterSnap = await (
+    await page.request.get("/_bifrost/api/policy")
+  ).json();
+  expect(afterSnap.revision).toBe(restoredRev);
+  expect(afterSnap.document).toEqual(beforeSnap.document);
+  await closeActiveDrawer(page);
+  await page.getByRole("button", { name: "Rules & exits" }).click();
   await page.getByRole("tab", { name: /Nodes/ }).click();
   await expect(page.getByText("sg-e2e", { exact: true })).toHaveCount(0);
 });
@@ -31,9 +79,10 @@ test("edit a node, validate, publish and restore", async ({ page }) => {
 test("select a UDP listener for device bindings", async ({ page }) => {
   await page.emulateMedia({ colorScheme: "dark" });
   await page.goto("/_bifrost/policy");
+  await page.getByRole("button", { name: "Rules & exits" }).click();
   await page.getByRole("tab", { name: /Bindings/ }).click();
   await page.getByRole("button", { name: /Add$/ }).click();
-  const dialog = page.getByRole("dialog");
+  const dialog = page.locator('.ant-modal[role="dialog"]');
   for (const protocol of ["hysteria2", "tuic", "wireguard"]) {
     await dialog.locator("#protocol").click();
     await page
@@ -46,97 +95,572 @@ test("select a UDP listener for device bindings", async ({ page }) => {
 
 test("issue, download and revoke an isolated device", async ({ page }) => {
   test.skip(
-    process.env.BIFROST_UI_TEST_VPN !== "1" ||
-      process.env.BIFROST_UI_TEST_SERVE_BUILT_FRONTEND !== "1",
+    process.env.BIFROST_UI_TEST_SERVE_BUILT_FRONTEND !== "1",
     "Requires the loopback admin origin with real VPN listeners",
   );
-  await page.goto("/_bifrost/policy");
-  await page.getByRole("button", { name: /New account$/ }).click();
-  const dialog = page.getByRole("dialog");
-  await dialog.locator("#name").fill("Guest tablet");
-  await dialog.locator("#protocol").click();
-  for (const protocol of [
-    "Hysteria 2",
-    "WireGuard",
-    "Shadowsocks",
-    "TUIC",
-    "Trojan",
-  ]) {
-    await expect(
-      page
-        .locator(".ant-select-item-option-content")
-        .filter({ hasText: protocol }),
-    ).toHaveCount(1);
-  }
-  await page
-    .locator(".ant-select-item-option-content")
-    .filter({ hasText: /^TUIC/ })
-    .click();
-  await dialog.locator(".ant-modal-footer .ant-btn-primary").click();
-  const row = page.getByRole("row").filter({ hasText: "Guest tablet" });
-  await expect(row).toBeVisible();
-  await page.reload();
-  await row.getByRole("button", { name: /QR & files$/ }).click();
-  await dialog.getByRole("button", { name: "Generate profile" }).click();
-  await expect(dialog.getByText(/^1 \/ \d+$/)).toBeVisible();
-  await expect(dialog.getByText(/^2 \/ \d+$/)).toBeVisible();
-  await dialog.getByRole("button", { name: "Pause" }).click();
-  await expect(dialog.getByRole("button", { name: "Resume" })).toBeVisible();
-  for (const extension of ["json", "bpf"]) {
-    const ready = page.waitForEvent("download");
-    await dialog
-      .getByRole("button", { name: new RegExp("Download ." + extension) })
+  const target = await openBuiltFrontendVpnOrigin(page);
+  try {
+    await page.goto(`${target.origin}/_bifrost/policy`);
+    await page.getByRole("tab", { name: /Devices & Accounts/ }).click();
+    await page.getByRole("button", { name: /New account$/ }).click();
+    const dialog = page.getByRole("dialog");
+    await dialog.locator("#name").fill("Guest tablet");
+    await dialog.locator("#protocol").click();
+    for (const protocol of [
+      "Hysteria 2",
+      "WireGuard",
+      "Shadowsocks",
+      "TUIC",
+      "Trojan",
+    ]) {
+      await expect(
+        page
+          .locator(".ant-select-item-option-content")
+          .filter({ hasText: protocol }),
+      ).toHaveCount(1);
+    }
+    await page
+      .locator(".ant-select-item-option-content")
+      .filter({ hasText: /^TUIC/ })
       .click();
-    const file = await ready;
-    expect(file.suggestedFilename()).toMatch(
-      new RegExp("^Bifrost-Guest_tablet-tuic-.+\\." + extension + "$"),
-    );
-    expect(await file.failure()).toBeNull();
-    await file.delete();
+    await dialog.locator(".ant-modal-footer .ant-btn-primary").click();
+    const row = page
+      .getByTestId("accounts-credentials-panel")
+      .locator("table")
+      .first()
+      .getByRole("row")
+      .filter({ hasText: "Guest tablet" });
+    await expect(row).toBeVisible();
+    await page.reload();
+    await page.getByRole("tab", { name: /Devices & Accounts/ }).click();
+    await row.getByRole("button", { name: /QR & files$/ }).click();
+    await dialog.getByRole("button", { name: "Generate profile" }).click();
+    await expect(dialog.getByText(/^1 \/ \d+$/)).toBeVisible();
+    await expect(dialog.getByText(/^2 \/ \d+$/)).toBeVisible();
+    await dialog.getByRole("button", { name: "Pause" }).click();
+    await expect(dialog.getByRole("button", { name: "Resume" })).toBeVisible();
+    for (const extension of ["json", "bpf"]) {
+      const ready = page.waitForEvent("download");
+      await dialog
+        .getByRole("button", { name: new RegExp("Download ." + extension) })
+        .click();
+      const file = await ready;
+      expect(file.suggestedFilename()).toMatch(
+        new RegExp("^Bifrost-Guest_tablet-tuic-.+\\." + extension + "$"),
+      );
+      expect(await file.failure()).toBeNull();
+      const downloadPath = await file.path();
+      expect(downloadPath).toBeTruthy();
+      expect((await fs.stat(downloadPath!)).size).toBeGreaterThan(0);
+      await file.delete();
+    }
+    await page.keyboard.press("Escape");
+    await expect(dialog).toHaveCount(0);
+    const confirm = async () => {
+      const popover = page.locator(".ant-popconfirm:visible");
+      await popover.locator(".ant-btn-primary").click();
+      await expect(popover).toHaveCount(0);
+    };
+    await row.getByRole("button", { name: "Edit" }).click();
+    await dialog.locator("#name").fill("Guest tablet 2");
+    await dialog.locator(".ant-modal-footer .ant-btn-primary").click();
+    await expect(row).toContainText("Guest tablet 2");
+    await row.getByRole("button", { name: "Disable" }).click();
+    await confirm();
+    await expect(
+      row.getByRole("button", { name: /QR & files$/ }),
+    ).toBeDisabled();
+    await row.getByRole("button", { name: "Enable" }).click();
+    await confirm();
+    await row.getByRole("button", { name: /Reset|Rotate/ }).click();
+    await confirm();
+    await page.emulateMedia({ colorScheme: "dark" });
+    await page.reload();
+    await page.getByRole("tab", { name: /Devices & Accounts/ }).click();
+    await expect(row).toContainText("Guest tablet 2");
+    await row.getByRole("button", { name: "Delete" }).click();
+    await confirm();
+    await expect(row).toHaveCount(0);
+  } finally {
+    await target.close();
   }
-  await page.keyboard.press("Escape");
-  await expect(dialog).toHaveCount(0);
-  const confirm = async () => {
-    const popover = page.locator(".ant-popconfirm:visible");
-    await popover.locator(".ant-btn-primary").click();
-    await expect(popover).toHaveCount(0);
+});
+
+test("controlled backend verifies overlapping shared client feed vs gateway explain, removed inherited-plan fallback warning, and publish modal portal theme at narrow viewport", async ({
+  page,
+}) => {
+  const policyEndpoint = "/_bifrost/api/policy";
+  const baseline = await (await page.request.get(policyEndpoint)).json();
+  const controlledDoc = {
+    nodes: [
+      {
+        id: "sg-edge",
+        endpoint: "trojan://sg.example.org:8443",
+        credential: "SG",
+      },
+    ],
+    sets: [
+      { id: "set-gw-first", entries: ["overlap.example.org"], srs: null },
+      { id: "set-local-second", entries: ["overlap.example.org"], srs: null },
+    ],
+    groups: [
+      { id: "g-asia", mode: "fixed", options: ["sg-edge"], default: "sg-edge" },
+      { id: "g-local", mode: "fixed", options: ["local"], default: "local" },
+    ],
+    routes: [
+      { set: "set-gw-first", group: "g-asia", transport: "standard" },
+      { set: "set-local-second", group: "g-local", transport: "standard" },
+    ],
+    bindings: [
+      {
+        protocol: "tuic",
+        user: "ctrl-startup",
+        target: "auto",
+        device: "ctrl-startup",
+      },
+    ],
+    plans: [
+      {
+        id: "private-plan",
+        rules: [
+          {
+            pattern: "private.example.org",
+            target: "sg-edge",
+            dns: "global",
+          },
+        ],
+      },
+    ],
+    assignments: [
+      {
+        protocol: "tuic",
+        user: "ctrl-startup",
+        plan: "private-plan",
+        rules: [],
+      },
+    ],
   };
-  await row.getByRole("button", { name: "Edit" }).click();
-  await dialog.locator("#name").fill("Guest tablet 2");
-  await dialog.locator(".ant-modal-footer .ant-btn-primary").click();
-  await expect(row).toContainText("Guest tablet 2");
-  await row.getByRole("button", { name: "Disable" }).click();
-  await confirm();
-  await expect(row.getByRole("button", { name: /QR & files$/ })).toBeDisabled();
-  await row.getByRole("button", { name: "Enable" }).click();
-  await confirm();
-  await row.getByRole("button", { name: /Reset|Rotate/ }).click();
-  await confirm();
-  await page.emulateMedia({ colorScheme: "dark" });
-  await page.reload();
-  await expect(row).toContainText("Guest tablet 2");
-  await row.getByRole("button", { name: "Delete" }).click();
-  await confirm();
-  await expect(row).toHaveCount(0);
+
+  const seededRes = await page.request.post(policyEndpoint, {
+    data: {
+      action: "publish",
+      revision: baseline.revision,
+      document: controlledDoc,
+    },
+  });
+  expect(seededRes.ok()).toBeTruthy();
+
+  try {
+    const overlapExplain = await (
+      await page.request.post(policyEndpoint, {
+        data: {
+          action: "explain",
+          protocol: "tuic",
+          user: "ctrl-startup",
+          host: "overlap.example.org",
+        },
+      })
+    ).json();
+    expect(overlapExplain.target).toBe("sg-edge");
+    expect(overlapExplain.matched).toBe("set-gw-first");
+
+    const beforePrivateExplain = await (
+      await page.request.post(policyEndpoint, {
+        data: {
+          action: "explain",
+          protocol: "tuic",
+          user: "ctrl-startup",
+          host: "private.example.org",
+        },
+      })
+    ).json();
+    expect(beforePrivateExplain.target).toBe("sg-edge");
+
+    await page.goto("/_bifrost/policy");
+    await expect(page.getByTestId("policy-list-view")).toBeVisible();
+    await page.getByTestId("policy-row-global").click();
+    await expect(page.getByTestId("dag-overlap-alert")).toContainText(
+      "overlap.example.org",
+    );
+    await page.getByRole("button", { name: "Route test" }).click();
+    await page.getByTestId("policy-simulate-account-select").click();
+    await page
+      .locator(".ant-select-item-option-content:visible")
+      .filter({ hasText: "ctrl-startup" })
+      .click();
+    const simBox = page.getByTestId("policy-simulated-track");
+    await simBox
+      .getByLabel("Test domain or IP address")
+      .fill("overlap.example.org");
+    await simBox.getByRole("button", { name: "Simulate" }).click();
+    await expect(simBox).toContainText("Device direct (local / DIRECT)");
+    await expect(simBox).toContainText("Domestic DNS (CN-DNS)");
+    await expect(page.getByTestId("policy-explain-api-result")).toContainText(
+      "sg-edge",
+    );
+    await expect(simBox).toContainText(
+      "Overlapping shared routes diverge across ends",
+    );
+    await closeActiveDrawer(page);
+
+    await page.getByRole("tab", { name: /Devices & Accounts/ }).click();
+    await page
+      .getByTestId("accounts-subtab-switch")
+      .getByText("Policy Bindings & Overrides")
+      .click();
+    const assignmentRow = page
+      .getByRole("row")
+      .filter({ hasText: "ctrl-startup" });
+    await assignmentRow.getByRole("button", { name: "Remove" }).click();
+    await page.locator(".ant-popconfirm:visible .ant-btn-primary").click();
+
+    await page.setViewportSize({ width: 390, height: 844 });
+    await page
+      .getByRole("button", { name: "Publish Global Policy", exact: true })
+      .click();
+    const publishDialog = page.getByRole("dialog");
+    await expect(
+      publishDialog.getByTestId("policy-default-exit-warning"),
+    ).toContainText("private.example.org");
+    await expect(
+      publishDialog.getByTestId("policy-default-exit-warning"),
+    ).toContainText("final: DIRECT");
+    const lightPortalStyles = await publishDialog.evaluate((dialogEl) => {
+      const callout = dialogEl.querySelector(".policy-callout-amber");
+      const diffCard = dialogEl.querySelector(".policy-diff-card");
+      return {
+        calloutBg: callout ? getComputedStyle(callout).backgroundColor : "",
+        calloutColor: callout ? getComputedStyle(callout).color : "",
+        diffBg: diffCard ? getComputedStyle(diffCard).backgroundColor : "",
+        diffBorder: diffCard ? getComputedStyle(diffCard).borderBottomColor : "",
+      };
+    });
+    expect(lightPortalStyles.calloutBg).toBe("rgb(255, 251, 230)");
+    expect(lightPortalStyles.calloutColor).toBe("rgb(135, 77, 0)");
+    expect(lightPortalStyles.diffBg).toBe("rgb(255, 255, 255)");
+    expect(lightPortalStyles.diffBorder).toBe("rgb(229, 231, 235)");
+
+    await page.emulateMedia({ colorScheme: "dark" });
+    await expect(page.locator("html")).toHaveAttribute("data-theme", "dark");
+    const darkPortalStyles = await publishDialog.evaluate((dialogEl) => {
+      const callout = dialogEl.querySelector(".policy-callout-amber");
+      const diffCard = dialogEl.querySelector(".policy-diff-card");
+      return {
+        calloutBg: callout ? getComputedStyle(callout).backgroundColor : "",
+        calloutColor: callout ? getComputedStyle(callout).color : "",
+        diffBg: diffCard ? getComputedStyle(diffCard).backgroundColor : "",
+        diffBorder: diffCard ? getComputedStyle(diffCard).borderBottomColor : "",
+      };
+    });
+    expect(darkPortalStyles.calloutBg).toBe("rgba(240, 154, 67, 0.16)");
+    expect(darkPortalStyles.calloutColor).toBe("rgb(255, 213, 145)");
+    expect(darkPortalStyles.diffBg).toBe("rgb(20, 20, 20)");
+    expect(darkPortalStyles.diffBorder).toBe("rgb(48, 48, 48)");
+
+    await publishDialog
+      .getByRole("button", { name: /Confirm Publish Global/ })
+      .click();
+    await expect(publishDialog).toHaveCount(0);
+
+    const afterPrivateExplain = await (
+      await page.request.post(policyEndpoint, {
+        data: {
+          action: "explain",
+          protocol: "tuic",
+          user: "ctrl-startup",
+          host: "private.example.org",
+        },
+      })
+    ).json();
+    expect(afterPrivateExplain.target).toBe("inherit");
+  } finally {
+    const current = await (await page.request.get(policyEndpoint)).json();
+    const reset = await page.request.post(policyEndpoint, {
+      data: {
+        action: "publish",
+        revision: current.revision,
+        document: baseline.document,
+      },
+    });
+    expect(reset.ok()).toBeTruthy();
+  }
+});
+
+test("live startup account draft deny and binding removal match published backend explain, and exported sing-box template precedence diverges from gateway first-match on overlap", async ({
+  page,
+}) => {
+  test.skip(
+    process.env.BIFROST_UI_TEST_SERVE_BUILT_FRONTEND !== "1",
+    "Requires built frontend served directly from loopback admin origin with live startup VPN accounts",
+  );
+  const target = await openBuiltFrontendVpnOrigin(page);
+  try {
+    const policy = `${target.origin}/_bifrost/api/policy`;
+    const before = await (await page.request.get(policy)).json();
+    const accounts = await (await page.request.get(`${policy}/devices`)).json();
+    const startupTuic = accounts.rows.find(
+      (row: { protocol: string; managed: boolean }) =>
+        !row.managed && row.protocol === "tuic",
+    );
+    expect(startupTuic).toBeTruthy();
+    const user = startupTuic.id as string;
+
+    const overlapDoc = {
+      nodes: [
+        {
+          id: "sg-edge",
+          endpoint: "trojan://sg.example.org:8443",
+          credential: "SG",
+        },
+      ],
+      sets: [
+        { id: "set-gw-first", entries: ["overlap.example.org"], srs: null },
+        { id: "set-local-second", entries: ["overlap.example.org"], srs: null },
+      ],
+      groups: [
+        {
+          id: "g-asia",
+          mode: "fixed",
+          options: ["sg-edge"],
+          default: "sg-edge",
+        },
+        { id: "g-local", mode: "fixed", options: ["local"], default: "local" },
+      ],
+      routes: [
+        { set: "set-gw-first", group: "g-asia", transport: "standard" },
+        { set: "set-local-second", group: "g-local", transport: "standard" },
+      ],
+      bindings: [
+        {
+          protocol: "tuic",
+          user,
+          target: "auto",
+          device: "startup-tuic-real",
+        },
+      ],
+      plans: [],
+      assignments: [],
+    };
+    const pubOverlap = await page.request.post(policy, {
+      data: {
+        action: "publish",
+        revision: before.revision,
+        document: overlapDoc,
+      },
+    });
+    expect(pubOverlap.ok()).toBeTruthy();
+
+    try {
+      const latestAccounts = await (
+        await page.request.get(`${policy}/devices`)
+      ).json();
+      const exported = await (
+        await page.request.post(`${policy}/devices`, {
+          data: {
+            action: "export_startup",
+            protocol: "tuic",
+            id: user,
+            host: "127.0.0.1",
+            revision: latestAccounts.revision,
+          },
+        })
+      ).json();
+      const routeRules = exported.config.route.rules as Array<{
+        rule_set?: string;
+        outbound?: string;
+      }>;
+      const dnsRules = exported.config.dns.rules as Array<{
+        rule_set?: string;
+        server?: string;
+      }>;
+      const localRouteIdx = routeRules.findIndex(
+        (rule) => rule.rule_set === "policy-local",
+      );
+      const gwRouteIdx = routeRules.findIndex(
+        (rule) => rule.rule_set === "policy-gateway",
+      );
+      expect(localRouteIdx).toBeGreaterThanOrEqual(0);
+      expect(gwRouteIdx).toBeGreaterThan(localRouteIdx);
+      expect(routeRules[localRouteIdx].outbound).toBe("DIRECT");
+
+      const localDnsIdx = dnsRules.findIndex(
+        (rule) => rule.rule_set === "policy-local",
+      );
+      const gwDnsIdx = dnsRules.findIndex(
+        (rule) => rule.rule_set === "policy-gateway",
+      );
+      expect(localDnsIdx).toBeGreaterThanOrEqual(0);
+      expect(gwDnsIdx).toBeGreaterThan(localDnsIdx);
+      expect(dnsRules[localDnsIdx].server).toBe("CN-DNS");
+
+      const explainOverlap = await (
+        await page.request.post(policy, {
+          data: {
+            action: "explain",
+            protocol: "tuic",
+            user,
+            host: "overlap.example.org",
+          },
+        })
+      ).json();
+      expect(explainOverlap.target).toBe("sg-edge");
+      expect(explainOverlap.matched).toBe("set-gw-first");
+
+      await page.setViewportSize({ width: 1380, height: 880 });
+      await page.goto(`${target.origin}/_bifrost/policy`);
+      await page.getByTestId("policy-row-global").click();
+      await expect(page.getByTestId("dag-overlap-alert")).toContainText(
+        "overlap.example.org",
+      );
+      await page.getByRole("button", { name: "Route test" }).click();
+      await page.getByTestId("policy-simulate-account-select").click();
+      await page
+        .locator(".ant-select-item-option-content:visible")
+        .filter({ hasText: "startup-tuic-real" })
+        .click();
+      const simBox = page.getByTestId("policy-simulated-track");
+      await simBox
+        .getByLabel("Test domain or IP address")
+        .fill("overlap.example.org");
+      await expect(simBox).toContainText("Device direct (local / DIRECT)");
+      await expect(simBox).toContainText("Domestic DNS (CN-DNS)");
+      await expect(simBox).toContainText("sg-edge");
+      await expect(simBox).toContainText(
+        "Overlapping shared routes diverge across ends",
+      );
+      await closeActiveDrawer(page);
+
+      await page.getByRole("button", { name: "Rules & exits" }).click();
+      await page.getByRole("tab", { name: /Bindings/ }).click();
+      await page
+        .getByRole("row")
+        .filter({ hasText: "startup-tuic-real" })
+        .getByRole("button", { name: "Edit" })
+        .click();
+      const dialog = page.locator('.ant-modal[role="dialog"]');
+      await dialog.locator("#target").click();
+      await page
+        .locator(".ant-select-item-option-content:visible")
+        .getByText("deny", { exact: true })
+        .click();
+      await dialog.locator(".ant-btn-primary").click();
+      await expect(dialog).toHaveCount(0);
+      await closeActiveDrawer(page);
+
+      await page.getByRole("button", { name: "Route test" }).click();
+      await page.getByTestId("policy-simulate-account-select").click();
+      await page
+        .locator(".ant-select-item-option-content:visible")
+        .filter({ hasText: "startup-tuic-real" })
+        .click();
+      await simBox
+        .getByLabel("Test domain or IP address")
+        .fill("overlap.example.org");
+      await expect(simBox).toContainText("Blocked");
+      await expect(simBox).toContainText("Gateway deny");
+      await closeActiveDrawer(page);
+
+      await page
+        .getByRole("button", { name: "Publish Global Policy", exact: true })
+        .click();
+      await page
+        .getByRole("dialog")
+        .getByRole("button", { name: /Confirm Publish Global/ })
+        .click();
+      await expect(page.getByRole("dialog")).toHaveCount(0);
+      const explainDeny = await (
+        await page.request.post(policy, {
+          data: {
+            action: "explain",
+            protocol: "tuic",
+            user,
+            host: "overlap.example.org",
+          },
+        })
+      ).json();
+      expect(explainDeny.target).toBe("deny");
+
+      await page.getByRole("button", { name: "Rules & exits" }).click();
+      await page.getByRole("tab", { name: /Bindings/ }).click();
+      await page
+        .getByRole("row")
+        .filter({ hasText: "startup-tuic-real" })
+        .getByRole("button", { name: "Remove" })
+        .click();
+      await page.locator(".ant-popconfirm:visible .ant-btn-primary").click();
+      await closeActiveDrawer(page);
+
+      await page.getByRole("button", { name: "Route test" }).click();
+      await page.getByTestId("policy-simulate-account-select").click();
+      await page
+        .locator(".ant-select-item-option-content:visible")
+        .filter({ hasText: user })
+        .click();
+      await simBox
+        .getByLabel("Test domain or IP address")
+        .fill("overlap.example.org");
+      await expect(simBox).toContainText("Inherit main Bifrost rules");
+      await closeActiveDrawer(page);
+
+      await page
+        .getByRole("button", { name: "Publish Global Policy", exact: true })
+        .click();
+      await page
+        .getByRole("dialog")
+        .getByRole("button", { name: /Confirm Publish Global/ })
+        .click();
+      await expect(page.getByRole("dialog")).toHaveCount(0);
+      const explainInherit = await (
+        await page.request.post(policy, {
+          data: {
+            action: "explain",
+            protocol: "tuic",
+            user,
+            host: "overlap.example.org",
+          },
+        })
+      ).json();
+      expect(explainInherit.target).toBe("inherit");
+    } finally {
+      const current = await (await page.request.get(policy)).json();
+      const restore = await page.request.post(policy, {
+        data: {
+          action: "publish",
+          revision: current.revision,
+          document: before.document,
+        },
+      });
+      expect(restore.ok()).toBeTruthy();
+    }
+  } finally {
+    await target.close();
+  }
 });
 
 test("settings redirects, vertical menu and account policy drafts", async ({
   page,
 }) => {
+  const beforeSnap = await (
+    await page.request.get("/_bifrost/api/policy")
+  ).json();
   await page.goto("/_bifrost/policy");
   await expect(page).toHaveURL(/settings\?tab=policy/);
-  const tab = (name: string) => page.getByRole("tab", { name, exact: true });
+  const tab = (name: RegExp | string) => page.getByRole("tab", { name });
   await expect(page.getByRole("tab", { name: /Policies$/ })).toHaveAttribute(
     "aria-selected",
     "true",
   );
-  const plans = tab("Shared plans");
+  await expect(page.locator(".policy-workspace-nav [role='tab']")).toHaveCount(
+    2,
+  );
+  await page.getByRole("button", { name: "Rules & exits" }).click();
+  const plans = tab(/Shared plans/);
   await plans.click();
   const box = await plans.boundingBox();
-  const status = await tab("Rule delivery").boundingBox();
+  const status = await tab(/Rule delivery/).boundingBox();
   expect(status!.y).toBeGreaterThan(box!.y);
   await page.getByRole("button", { name: /Add$/ }).click();
-  const dialog = page.getByRole("dialog");
+  const dialog = page.locator('.ant-modal[role="dialog"]');
   await dialog.locator("#id").fill("family-test");
   await dialog.getByText("Add rule").click();
   await dialog
@@ -152,8 +676,10 @@ test("settings redirects, vertical menu and account policy drafts", async ({
   await expect(
     page.getByRole("cell", { name: /^family-test\b/ }),
   ).toBeVisible();
+  await closeActiveDrawer(page);
   await page.getByRole("button", { name: "Validate" }).click();
   await expect(page.getByText("Valid policy")).toBeVisible();
+  await page.getByRole("button", { name: "Rules & exits" }).click();
   await page.getByRole("tab", { name: /Bindings/ }).click();
   await page.getByRole("button", { name: /Add$/ }).click();
   for (const [key, value] of [
@@ -170,8 +696,8 @@ test("settings redirects, vertical menu and account policy drafts", async ({
   await dialog.locator(".ant-btn-primary").click();
   await expect(dialog).toBeHidden();
   await expect(page.getByRole("cell", { name: "family-device" })).toBeVisible();
-  await tab("Account policies").click();
-  await expect(tab("Account policies")).toHaveAttribute(
+  await tab(/Account policies/).click();
+  await expect(tab(/Account policies/)).toHaveAttribute(
     "aria-selected",
     "true",
   );
@@ -191,26 +717,270 @@ test("settings redirects, vertical menu and account policy drafts", async ({
   await expect(
     page.getByRole("cell", { name: /^family-test\b/ }),
   ).toBeVisible();
-  await page.getByRole("button", { name: "Publish", exact: true }).click();
-  await page.locator(".ant-popconfirm .ant-btn-primary").click();
-  await expect(page.getByText(/v\d+ · Published/)).toBeVisible();
-  await page.reload();
-  await tab("Account policies").click();
-  await expect(
-    page.getByRole("cell", { name: /^family-test\b/ }),
-  ).toBeVisible();
-  await page.emulateMedia({ colorScheme: "dark" });
-  await tab("Rule delivery").click();
-  await expect(page.getByText(/Fetches since restart/)).toBeVisible();
-  await tab("History").click();
-  await page.getByRole("button", { name: "Restore" }).first().click();
-  await page.locator(".ant-popconfirm .ant-btn-primary").click();
-  await tab("Shared plans").click();
-  await expect(page.getByRole("cell", { name: /^family-test\b/ })).toHaveCount(
-    0,
+  await closeActiveDrawer(page);
+  await page
+    .getByRole("button", { name: "Publish Global Policy", exact: true })
+    .click();
+  await page
+    .getByRole("dialog")
+    .getByRole("button", { name: /Confirm Publish Global/ })
+    .click();
+  const publishedRev = beforeSnap.revision + 1;
+  const restoredRev = publishedRev + 1;
+  await expect(page.getByTestId("policy-revision-tag")).toContainText(
+    `v${publishedRev} · Published`,
   );
+  await page.reload();
+  await tab(/Devices & Accounts/).click();
+  await page
+    .getByTestId("accounts-subtab-switch")
+    .getByText("Policy Bindings & Overrides")
+    .click();
+  await expect(
+    page.getByRole("cell", { name: "family-test", exact: true }),
+  ).toBeVisible();
+  await expect(page.getByRole("cell", { name: /^family-test\b/ })).toHaveCount(
+    2,
+  );
+  await page.emulateMedia({ colorScheme: "dark" });
+  await expect(page.locator("html")).toHaveAttribute("data-theme", "dark");
+  await page
+    .getByTestId("accounts-subtab-switch")
+    .getByText("Fetch & Gateway Evidence")
+    .click();
+  await expect(page.getByText(/Fetches since restart/)).toBeVisible();
+  await tab(/Policy Management/).click();
+  await page.getByRole("button", { name: "Global diff & rollback" }).click();
+  await expect(page.getByTestId("policy-changes-workspace")).toContainText(
+    `Current v${publishedRev} → Target v${beforeSnap.revision} (published as v${restoredRev})`,
+  );
+  await page
+    .getByTestId(`policy-rollback-restore-v${beforeSnap.revision}`)
+    .click();
+  await page
+    .getByRole("button", {
+      name: `Confirm Global Rollback v${beforeSnap.revision} → v${restoredRev}`,
+    })
+    .click();
+  await expect(page.getByTestId("policy-revision-tag")).toContainText(
+    `v${restoredRev} · Published`,
+  );
+  const afterSnap = await (
+    await page.request.get("/_bifrost/api/policy")
+  ).json();
+  expect(afterSnap.revision).toBe(restoredRev);
+  expect(afterSnap.document).toEqual(beforeSnap.document);
+  await closeActiveDrawer(page);
+  await expect(page.getByTestId("policy-row-plan:family-test")).toHaveCount(0);
   await page.setViewportSize({ width: 390, height: 800 });
-  await expect(page.getByRole("combobox", { name: "Policies" })).toBeVisible();
+  await expect(page.getByTestId("policy-list-mobile")).toBeVisible();
+  await page.getByTestId("policy-row-global").click();
+  await expect(page.getByTestId("policy-dag-mobile-list")).toBeVisible();
+  const overflowPx = await page.evaluate(
+    () =>
+      document.documentElement.scrollWidth -
+      document.documentElement.clientWidth,
+  );
+  expect(overflowPx).toBeLessThanOrEqual(2);
+});
+
+test("rollback guards block unpreviewed targets, close on selection change, preserve dirty protection, report pull evidence and persist exact revision content", async ({
+  page,
+}) => {
+  const policyEndpoint = "/_bifrost/api/policy";
+  const baseline = await (await page.request.get(policyEndpoint)).json();
+  const docA = {
+    ...structuredClone(baseline.document),
+    nodes: [
+      ...baseline.document.nodes,
+      {
+        id: "rollback-target-a",
+        endpoint: "trojan://a.example.org:8443",
+        credential: "REF_A",
+      },
+    ],
+  };
+  const docB = {
+    ...structuredClone(baseline.document),
+    nodes: [
+      ...baseline.document.nodes,
+      {
+        id: "rollback-target-b",
+        endpoint: "trojan://b.example.org:8443",
+        credential: "REF_B",
+      },
+    ],
+  };
+  const docC = {
+    ...structuredClone(baseline.document),
+    nodes: [
+      ...baseline.document.nodes,
+      {
+        id: "rollback-target-c",
+        endpoint: "trojan://c.example.org:8443",
+        credential: "REF_C",
+      },
+    ],
+  };
+
+  const resA = await page.request.post(policyEndpoint, {
+    data: { action: "publish", revision: baseline.revision, document: docA },
+  });
+  expect(resA.ok()).toBeTruthy();
+  const snapA = await resA.json();
+
+  const resB = await page.request.post(policyEndpoint, {
+    data: { action: "publish", revision: snapA.revision, document: docB },
+  });
+  expect(resB.ok()).toBeTruthy();
+  const snapB = await resB.json();
+
+  const resC = await page.request.post(policyEndpoint, {
+    data: { action: "publish", revision: snapB.revision, document: docC },
+  });
+  expect(resC.ok()).toBeTruthy();
+  const snapC = await resC.json();
+
+  try {
+    await installRollbackEvidenceRoutes(page, snapC.revision, snapB.revision);
+
+    await page.goto("/_bifrost/policy");
+    await page.getByRole("button", { name: "Global diff & rollback" }).click();
+
+    const nextRev = snapC.revision + 1;
+    await expect(page.getByTestId("policy-rollback-evidence")).toContainText(
+      `v${snapC.revision} pull evidence across 3 auto-routed device(s): 1 complete (15/15) · 1 partial/mixed · 1 without v${snapC.revision} pull evidence`,
+    );
+    await expect(page.getByTestId("policy-rollback-evidence")).toContainText(
+      "do not confirm client application",
+    );
+    await expect(page.getByTestId("policy-rollback-evidence")).toContainText(
+      "no guarantee",
+    );
+    await expect(
+      page.getByTestId("policy-rollback-evidence"),
+    ).not.toContainText(`currently on v${snapC.revision}`);
+
+    await expect(
+      page.getByTestId(`policy-rollback-restore-v${snapB.revision}`),
+    ).toBeEnabled();
+    await expect(
+      page.getByTestId(`policy-rollback-restore-v${snapA.revision}`),
+    ).toBeDisabled();
+
+    await page
+      .getByTestId(`policy-rollback-restore-v${snapB.revision}`)
+      .click();
+    await expect(
+      page.getByRole("button", {
+        name: `Confirm Global Rollback v${snapB.revision} → v${nextRev}`,
+      }),
+    ).toBeVisible();
+    await page
+      .getByTestId(`policy-rollback-preview-v${snapA.revision}`)
+      .click();
+    await expect(
+      page.getByRole("button", {
+        name: `Confirm Global Rollback v${snapB.revision} → v${nextRev}`,
+      }),
+    ).toHaveCount(0);
+    await expect(
+      page.getByTestId(`policy-rollback-restore-v${snapB.revision}`),
+    ).toBeDisabled();
+    await expect(
+      page.getByTestId(`policy-rollback-restore-v${snapA.revision}`),
+    ).toBeEnabled();
+    const unchangedSnap = await (
+      await page.request.get(policyEndpoint)
+    ).json();
+    expect(unchangedSnap.revision).toBe(snapC.revision);
+
+    await page
+      .getByTestId(`policy-rollback-restore-v${snapA.revision}`)
+      .click();
+    await expect(
+      page.getByRole("button", {
+        name: `Confirm Global Rollback v${snapA.revision} → v${nextRev}`,
+      }),
+    ).toBeVisible();
+    await closeActiveDrawer(page);
+    await page.getByRole("button", { name: "Refresh" }).click();
+    await page.getByRole("button", { name: "Global diff & rollback" }).click();
+    await expect(
+      page.getByRole("button", {
+        name: `Confirm Global Rollback v${snapA.revision} → v${nextRev}`,
+      }),
+    ).toHaveCount(0);
+    await closeActiveDrawer(page);
+
+    await page.getByRole("button", { name: "Rules & exits" }).click();
+    await page.getByRole("tab", { name: /Nodes/ }).click();
+    await page.getByRole("button", { name: /Add$/ }).click();
+    const dialog = page.locator('.ant-modal[role="dialog"]');
+    await dialog.locator("#id").fill("dirty-unsaved");
+    await dialog.locator("#endpoint").fill("trojan://dirty.example.org:8443");
+    await dialog.locator("#credential").fill("DIRTY");
+    await dialog.locator(".ant-btn-primary").click();
+    await closeActiveDrawer(page);
+    await page.getByRole("button", { name: "Global diff & rollback" }).click();
+    await page
+      .getByTestId("policy-changes-workspace")
+      .getByText(/History & Rollback/)
+      .click();
+    await expect(page.getByTestId("policy-changes-workspace")).toContainText(
+      "Discard or publish draft edits before rolling back.",
+    );
+    await expect(
+      page.getByTestId(`policy-rollback-restore-v${snapB.revision}`),
+    ).toBeDisabled();
+    await expect(
+      page.getByTestId(`policy-rollback-restore-v${snapA.revision}`),
+    ).toBeDisabled();
+    await closeActiveDrawer(page);
+    await page.getByRole("button", { name: "Discard" }).click();
+    await page.getByRole("button", { name: "Global diff & rollback" }).click();
+
+    await page
+      .getByTestId(`policy-rollback-preview-v${snapA.revision}`)
+      .click();
+    await expect(page.getByTestId("policy-changes-workspace")).toContainText(
+      `Current v${snapC.revision} → Target v${snapA.revision} (published as v${nextRev})`,
+    );
+    await page
+      .getByTestId(`policy-rollback-restore-v${snapA.revision}`)
+      .click();
+    await page
+      .getByRole("button", {
+        name: `Confirm Global Rollback v${snapA.revision} → v${nextRev}`,
+      })
+      .click();
+    await expect(page.getByTestId("policy-revision-tag")).toContainText(
+      `v${nextRev} · Published`,
+    );
+
+    const storedSnap = await (await page.request.get(policyEndpoint)).json();
+    expect(storedSnap.revision).toBe(nextRev);
+    expect(storedSnap.document).toEqual(snapA.document);
+    expect(
+      storedSnap.document.nodes.map((node: { id: string }) => node.id),
+    ).toContain("rollback-target-a");
+    expect(
+      storedSnap.document.nodes.map((node: { id: string }) => node.id),
+    ).not.toContain("rollback-target-b");
+    expect(
+      storedSnap.document.nodes.map((node: { id: string }) => node.id),
+    ).not.toContain("rollback-target-c");
+  } finally {
+    const current = await (await page.request.get(policyEndpoint)).json();
+    const reset = await page.request.post(policyEndpoint, {
+      data: {
+        action: "publish",
+        revision: current.revision,
+        document: baseline.document,
+      },
+    });
+    expect(reset.ok()).toBeTruthy();
+  }
 });
 
 test("protocol status separates live sockets, inactive ports and refresh errors", async ({
@@ -363,6 +1133,7 @@ test("unified protocol listeners toggle on/off, edit ports, guide empty devices,
     route.fulfill({ json: { revision: 0, listeners: [], rows: [] } }),
   );
   await page.goto("/_bifrost/settings?tab=policy");
+  await page.getByRole("tab", { name: /Devices & Accounts/ }).click();
   await expect(
     page.getByText(/Enable a VPN listener to create accounts|启用 VPN 监听后即可新建账号/),
   ).toBeVisible();
@@ -402,67 +1173,314 @@ test("existing startup account keeps read-only controls and re-exports after pub
   page,
 }) => {
   test.skip(
-    process.env.BIFROST_UI_TEST_VPN !== "1" ||
-      process.env.BIFROST_UI_TEST_SERVE_BUILT_FRONTEND !== "1",
+    process.env.BIFROST_UI_TEST_SERVE_BUILT_FRONTEND !== "1",
     "Needs isolated VPN admin",
   );
-  const policy = "/_bifrost/api/policy";
-  const before = await (await page.request.get(policy)).json();
-  const accounts = await (await page.request.get(policy + "/devices")).json();
-  const user = accounts.rows.find(
-    (r: { protocol: string; managed: boolean }) =>
-      !r.managed && r.protocol === "tuic",
-  ).id;
-  const bindings = [
-    ...before.document.bindings,
-    { protocol: "tuic", user, target: "auto", device: "iphone" },
-  ];
-  const published = await page.request.post(policy, {
-    data: {
-      action: "publish",
-      revision: before.revision,
-      document: { ...before.document, bindings },
-    },
-  });
-  expect(published.ok()).toBeTruthy();
+  const target = await openBuiltFrontendVpnOrigin(page);
   try {
-    await page.setViewportSize({ width: 1380, height: 880 });
-    await page.goto("/_bifrost/policy");
-    const row = page.getByRole("row").filter({ hasText: "iphone" });
-    await expect(row.getByText("Startup · read only")).toBeVisible();
-    await expect(row.getByRole("button", { name: "Edit" })).toHaveCount(0);
-    await expect(row).toContainText("QUIC / UDP");
-    await row.getByRole("button", { name: /QR & files$/ }).click();
-    const dialog = page.getByRole("dialog");
-    await dialog.getByLabel("Server address").fill("127.0.0.1");
-    await dialog.getByRole("button", { name: "Generate profile" }).click();
-    await expect(dialog.getByText(/^2 \/ \d+$/)).toBeVisible();
-    for (const ext of ["json", "bpf"]) {
-      const ready = page.waitForEvent("download");
-      await dialog.getByRole("button", { name: "Download ." + ext }).click();
-      const file = await ready;
-      expect(await file.failure()).toBeNull();
-      expect(file.suggestedFilename()).toContain("Bifrost-iphone-tuic-");
-      await file.delete();
-    }
-    await page.keyboard.press("Escape");
-  } finally {
-    const restore = await page.request.post(policy, {
+    const policy = `${target.origin}/_bifrost/api/policy`;
+    const before = await (await page.request.get(policy)).json();
+    const accounts = await (await page.request.get(policy + "/devices")).json();
+    const user = accounts.rows.find(
+      (r: { protocol: string; managed: boolean }) =>
+        !r.managed && r.protocol === "tuic",
+    ).id;
+    const bindings = [
+      ...before.document.bindings,
+      { protocol: "tuic", user, target: "auto", device: "iphone" },
+    ];
+    const published = await page.request.post(policy, {
       data: {
         action: "publish",
-        revision: (await published.json()).revision,
-        document: before.document,
+        revision: before.revision,
+        document: { ...before.document, bindings },
       },
     });
-    expect(restore.ok()).toBeTruthy();
+    expect(published.ok()).toBeTruthy();
+    try {
+      await page.setViewportSize({ width: 1380, height: 880 });
+      await page.goto(`${target.origin}/_bifrost/policy`);
+      await page.getByRole("tab", { name: /Devices & Accounts/ }).click();
+      const row = page
+        .getByTestId("accounts-credentials-panel")
+        .locator("table")
+        .first()
+        .getByRole("row")
+        .filter({ hasText: "iphone" });
+      await expect(row.getByText("Startup · read only")).toBeVisible();
+      await expect(row.getByRole("button", { name: "Edit" })).toHaveCount(0);
+      await expect(row).toContainText("QUIC / UDP");
+      await row.getByRole("button", { name: /QR & files$/ }).click();
+      const dialog = page.getByRole("dialog");
+      await dialog.getByLabel("Server address").fill("127.0.0.1");
+      await dialog.getByRole("button", { name: "Generate profile" }).click();
+      await expect(dialog.getByText(/^2 \/ \d+$/)).toBeVisible();
+      for (const ext of ["json", "bpf"]) {
+        const ready = page.waitForEvent("download");
+        await dialog.getByRole("button", { name: "Download ." + ext }).click();
+        const file = await ready;
+        expect(await file.failure()).toBeNull();
+        expect(file.suggestedFilename()).toContain("Bifrost-iphone-tuic-");
+        await file.delete();
+      }
+      await page.keyboard.press("Escape");
+    } finally {
+      const restore = await page.request.post(policy, {
+        data: {
+          action: "publish",
+          revision: (await published.json()).revision,
+          document: before.document,
+        },
+      });
+      expect(restore.ok()).toBeTruthy();
+    }
+    await page.reload();
+    await page.getByRole("tab", { name: /Devices & Accounts/ }).click();
+    await expect(
+      page
+        .getByTestId("accounts-credentials-panel")
+        .locator("table")
+        .first()
+        .getByRole("row")
+        .filter({ hasText: "TUIC" })
+        .getByRole("button", { name: /QR & files$/ }),
+    ).toBeDisabled();
+  } finally {
+    await target.close();
   }
-  await page.reload();
-  await expect(
-    page
+});
+
+test("named plan preview, publish and rollback operate on entire instance policy, include unrelated global/shared drafts, keep DNS non-serial and separate accounts from physical device identity", async ({
+  page,
+}) => {
+  const policyEndpoint = "/_bifrost/api/policy";
+  const baseline = await (await page.request.get(policyEndpoint)).json();
+  const seededDoc = {
+    nodes: [
+      {
+        id: "sg-base",
+        endpoint: "trojan://sg-base.example.org:8443",
+        credential: "SG_BASE",
+      },
+    ],
+    sets: [
+      {
+        id: "shared-global-set",
+        entries: ["shared.example.org", "198.51.100.0/24"],
+        srs: null,
+      },
+    ],
+    groups: [
+      {
+        id: "g-shared",
+        mode: "fixed",
+        options: ["sg-base"],
+        default: "sg-base",
+      },
+    ],
+    routes: [
+      { set: "shared-global-set", group: "g-shared", transport: "standard" },
+    ],
+    bindings: [
+      {
+        protocol: "tuic",
+        user: "anon-acct-no-device",
+        target: "auto",
+        device: "anon-acct-no-device",
+      },
+    ],
+    plans: [
+      {
+        id: "plan-alpha",
+        rules: [
+          {
+            pattern: "alpha.example.org",
+            target: "sg-base",
+            dns: "global",
+          },
+          {
+            pattern: "198.51.100.10",
+            target: "direct",
+          },
+        ],
+      },
+    ],
+    assignments: [],
+  };
+  const seededRes = await page.request.post(policyEndpoint, {
+    data: {
+      action: "publish",
+      revision: baseline.revision,
+      document: seededDoc,
+    },
+  });
+  expect(seededRes.ok()).toBeTruthy();
+  const seededSnap = await seededRes.json();
+
+  try {
+    await page.setViewportSize({ width: 1400, height: 900 });
+    await page.goto("/_bifrost/policy");
+    await expect(page.locator(".policy-workspace-nav [role='tab']")).toHaveCount(
+      2,
+    );
+    await expect(
+      page.getByRole("tab", { name: /Devices & Accounts/ }),
+    ).toBeVisible();
+
+    await page.getByRole("button", { name: "Rules & exits" }).click();
+    await page.getByRole("tab", { name: /Nodes/ }).click();
+    await page.getByRole("button", { name: /Add$/ }).click();
+    const modal = page.locator('.ant-modal[role="dialog"]');
+    await modal.locator("#id").fill("unrelated-global-node");
+    await modal
+      .locator("#endpoint")
+      .fill("trojan://unrelated.example.org:8443");
+    await modal.locator("#credential").fill("UNRELATED");
+    await modal.locator(".ant-btn-primary").click();
+    await expect(modal).toHaveCount(0);
+    await page.getByRole("tab", { name: /Rule sets/ }).click();
+    await page
       .getByRole("row")
-      .filter({ hasText: "TUIC" })
-      .getByRole("button", { name: /QR & files$/ }),
-  ).toBeDisabled();
+      .filter({ hasText: "shared-global-set" })
+      .getByRole("button", { name: "Edit" })
+      .click();
+    await modal
+      .locator("#entries")
+      .fill("shared.example.org\n198.51.100.0/24\nunrelated-shared.example.org");
+    await modal.locator(".ant-btn-primary").click();
+    await expect(modal).toHaveCount(0);
+    await closeActiveDrawer(page);
+
+    await page.getByTestId("policy-row-plan:plan-alpha").click();
+    await expect(page.getByTestId("policy-detail-view")).toBeVisible();
+    await expect(page.getByTestId("dag-semantic-legend")).toContainText(
+      "Derived flow",
+    );
+    await expect(page.getByTestId("dag-semantic-legend")).toContainText(
+      "Optional DNS (non-serial)",
+    );
+    await expect(page.getByTestId("policy-dag-dns-branch")).toHaveAttribute(
+      "data-dns-serial",
+      "false",
+    );
+    await expect(
+      page.locator('.policy-dag-svg path[data-edge-from^="dns:"]'),
+    ).toHaveCount(0);
+    const spineBox = await page
+      .getByTestId("policy-dag-main-spine")
+      .boundingBox();
+    const dnsBox = await page
+      .getByTestId("policy-dag-dns-branch")
+      .boundingBox();
+    expect(dnsBox!.y).toBeGreaterThanOrEqual(
+      spineBox!.y + spineBox!.height - 2,
+    );
+
+    await page.getByTestId("dag-add-rule-btn").click();
+    await modal.locator("#pattern").fill("plan-only-change.example.org");
+    await modal.locator("#target").click();
+    await page
+      .locator(".ant-select-item-option-content:visible")
+      .getByText("Device reject", { exact: true })
+      .click();
+    await modal.locator(".ant-modal-footer .ant-btn-primary").click();
+    await closeActiveDrawer(page);
+
+    await page.getByRole("button", { name: "Global diff & rollback" }).click();
+    const changesPanel = page.getByTestId("policy-changes-workspace");
+    await expect(
+      changesPanel.getByTestId("policy-global-scope-notice"),
+    ).toContainText("Instance-wide single versioned policy");
+    await expect(
+      changesPanel.getByTestId("policy-global-scope-notice"),
+    ).toContainText("Shared Plan: plan-alpha");
+    const semanticDiff = changesPanel.getByTestId("policy-semantic-diff");
+    await expect(semanticDiff).toContainText("plan-alpha");
+    await expect(semanticDiff).toContainText("unrelated-global-node");
+    await expect(semanticDiff).toContainText("shared-global-set");
+    await closeActiveDrawer(page);
+
+    const nextRev = seededSnap.revision + 1;
+    const rolledBackRev = nextRev + 1;
+    await page
+      .getByRole("button", { name: "Publish Global Policy", exact: true })
+      .click();
+    const publishDialog = page.getByRole("dialog");
+    await expect(
+      publishDialog.getByTestId("policy-global-scope-notice"),
+    ).toContainText("Shared Plan: plan-alpha");
+    await expect(publishDialog).toContainText("unrelated-global-node");
+    await expect(publishDialog).toContainText("shared-global-set");
+    await expect(publishDialog).toContainText("plan-alpha");
+    await publishDialog
+      .getByRole("button", { name: `Confirm Publish Global v${nextRev}` })
+      .click();
+    await expect(page.getByTestId("policy-revision-tag")).toContainText(
+      `v${nextRev} · Published`,
+    );
+
+    const publishedSnap = await (
+      await page.request.get(policyEndpoint)
+    ).json();
+    expect(publishedSnap.revision).toBe(nextRev);
+    expect(
+      publishedSnap.document.nodes.map((node: { id: string }) => node.id),
+    ).toContain("unrelated-global-node");
+    expect(
+      publishedSnap.document.sets.find(
+        (item: { id: string }) => item.id === "shared-global-set",
+      )?.entries,
+    ).toContain("unrelated-shared.example.org");
+    expect(
+      publishedSnap.document.plans
+        .find((plan: { id: string }) => plan.id === "plan-alpha")
+        ?.rules.map((rule: { pattern: string }) => rule.pattern),
+    ).toContain("plan-only-change.example.org");
+
+    await page.getByRole("button", { name: "Global diff & rollback" }).click();
+    await expect(
+      page.getByTestId(`policy-rollback-restore-v${seededSnap.revision}`),
+    ).toContainText("Rollback Global");
+    await page
+      .getByTestId(`policy-rollback-restore-v${seededSnap.revision}`)
+      .click();
+    await page
+      .getByRole("button", {
+        name: `Confirm Global Rollback v${seededSnap.revision} → v${rolledBackRev}`,
+      })
+      .click();
+    await expect(page.getByTestId("policy-revision-tag")).toContainText(
+      `v${rolledBackRev} · Published`,
+    );
+    await closeActiveDrawer(page);
+
+    const afterRollbackSnap = await (
+      await page.request.get(policyEndpoint)
+    ).json();
+    expect(afterRollbackSnap.revision).toBe(rolledBackRev);
+    expect(afterRollbackSnap.document).toEqual(seededSnap.document);
+
+    await page.getByTestId("dag-open-evidence-btn").click();
+    await expect(page.getByTestId("accounts-evidence-panel")).toBeVisible();
+    await expect(
+      page
+        .getByTestId("accounts-evidence-panel")
+        .locator("table")
+        .first()
+        .getByRole("row")
+        .filter({ hasText: "anon-acct-no-device" }),
+    ).toContainText("No verified physical terminal evidence");
+  } finally {
+    const current = await (await page.request.get(policyEndpoint)).json();
+    const reset = await page.request.post(policyEndpoint, {
+      data: {
+        action: "publish",
+        revision: current.revision,
+        document: baseline.document,
+      },
+    });
+    expect(reset.ok()).toBeTruthy();
+  }
 });
 
 test("device QR modal auto-generates with detected LAN IP and switches candidates in light and dark themes", async ({

@@ -21,6 +21,18 @@ async function findFreePort(): Promise<number> {
 const webPort = Number(process.env.WEB_PORT || 0) || (await findFreePort());
 process.env.WEB_PORT = String(webPort);
 const webRoot = fileURLToPath(new URL(".", import.meta.url));
+const extraChromiumArgs = (process.env.PLAYWRIGHT_CHROMIUM_EXTRA_ARGS || "")
+  .split(/\s+/)
+  .filter(Boolean);
+const launchOptions =
+  process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH || extraChromiumArgs.length > 0
+    ? {
+        ...(process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH
+          ? { executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH }
+          : {}),
+        ...(extraChromiumArgs.length > 0 ? { args: extraChromiumArgs } : {}),
+      }
+    : undefined;
 
 export default defineConfig({
   testDir: "./tests/ui",
@@ -48,9 +60,7 @@ export default defineConfig({
     },
     trace: "retain-on-failure",
     screenshot: "only-on-failure",
-    launchOptions: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH
-      ? { executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH }
-      : undefined,
+    launchOptions,
   },
   webServer: {
     command: `WEB_PORT=${webPort} pnpm exec vite --host 127.0.0.1 --port ${webPort}`,
