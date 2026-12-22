@@ -1,4 +1,5 @@
 import { readFileSync, writeFileSync, mkdirSync, copyFileSync, chmodSync, existsSync } from "node:fs";
+import { alreadyPublished } from "./ci/npm-registry.mjs";
 import { join, dirname } from "node:path";
 import { execSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
@@ -196,6 +197,7 @@ function npmPublishOnce(pkgDir) {
 async function npmPublish(pkgDir) {
   for (let attempt = 1; attempt <= PUBLISH_RETRY_COUNT; attempt++) {
     try {
+      if (!LOCAL_MODE && !DRY_RUN && (await alreadyPublished(pkgDir))) return;
       npmPublishOnce(pkgDir);
       return;
     } catch (err) {

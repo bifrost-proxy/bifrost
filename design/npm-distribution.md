@@ -113,9 +113,9 @@ npm/bifrost/
 
 ### CI 集成（`release.yml`）
 
-`publish-npm` job 依赖 `[prepare, build-cli, release]`，跑在 `ubuntu-latest`：
+`publish-npm` job 依赖 `[prepare, release]`，跑在 `ubuntu-latest`：
 
-1. `actions/checkout@v4` 切到 `prepare.outputs.tag`。
+1. `actions/checkout@v4` 切到 Tag 对应的固定提交 `prepare.outputs.sha`。
 2. `actions/setup-node@v4` 装 Node 22 并配置 `registry-url: https://registry.npmjs.org`。
 3. `actions/download-artifact@v4 pattern: cli-*` 拉全部 CLI 产物到 `artifacts/`。
 4. **Verify artifacts** 步骤遍历 9 个 `EXPECTED_TARGETS`：非 Windows 目标必须同时存在 `bifrost-<tag>-<target>.tar.gz` 与 `.tar.xz`；Windows 目标必须存在 `.zip`；缺失即 `exit 1`。
@@ -128,7 +128,7 @@ npm/bifrost/
   1. 同步 9 个平台包 + 主包 `package.json` 的 `version`；改写主包 `optionalDependencies` 中所有 `@bifrost-proxy/*` 条目为 `BIFROST_VERSION`。
   2. 在 `artifacts/cli-<rustTarget>/` 按 `tar.gz` → `tar.xz` → `zip` → 裸二进制 顺序找产物，解压到对应平台包 `bin/`；先试 `--strip-components=1`，找不到目标文件名再全量解压 + `find` 兜底；非 Windows 二进制 `chmod 0o755`。
   3. 根 `README.md` 复制到每个平台包与主包目录。
-  4. 依次执行 `npm publish --access public --tag <dist-tag> --registry https://registry.npmjs.org/`（`--dry-run` 透传）：稳定版本使用 `latest`，带 prerelease 后缀的版本使用 `next`，避免 beta/alpha/rc 覆盖存量用户的默认安装目标。平台包之间间隔 `PUBLISH_INTERVAL_MS`（5 s）；平台包失败收集到 `failedPlatforms`，全部完成后若有失败 `exit 1` 不再发主包；主包发布前再等 5 s 让平台包传播。
+  4. 正式上传前按包名和版本查询 registry。仅 404 允许新发。已存在时对比 `npm pack --dry-run --json` 与远端的完整性值，一致才跳过，冲突则失败。`--dry-run` 和 `--local` 保持原行为。依次执行 `npm publish --access public --tag <dist-tag> --registry https://registry.npmjs.org/`（`--dry-run` 透传）：稳定版本使用 `latest`，带 prerelease 后缀的版本使用 `next`，避免 beta/alpha/rc 覆盖存量用户的默认安装目标。平台包之间间隔 `PUBLISH_INTERVAL_MS`（5 s）；平台包失败收集到 `failedPlatforms`，全部完成后若有失败 `exit 1` 不再发主包；主包发布前再等 5 s 让平台包传播。
   5. 单包最多 3 次重试（`PUBLISH_RETRY_COUNT`），仅在 `E409` 冲突时按 15 s 间隔（`PUBLISH_RETRY_DELAY_MS`）重试；其它错误立即抛出。
   6. `--token` 传入时，每个包目录写临时 `.npmrc`（`//registry.npmjs.org/:_authToken=${npm_token}`），同时设置 `npm_token` 与 `NODE_AUTH_TOKEN`。
 - **`--local` 模式**：按本机 `platform`/`arch` 选一个平台包，从 `target/release/<binary>` 或 `target/debug/<binary>` 注入二进制，其余平台包写入空 stub（保证主包 `optionalDependencies` 解析成功），最后发主包；README 复制 / 版本同步 / 重试 / 节流与 CI 模式共用。CI 入口不触发 `--local`。
@@ -167,7 +167,7 @@ npm/bifrost/
 
 - `npm install -g` / `npx` 真机跑通。
 - README / 站点文档补 npm 安装段落（planned, not yet shipped as of 2026-06-16）。
-- Release Notes Installation 段已包含 `npm install -g @bifrost-proxy/bifrost` 与 `npx @bifrost-proxy/bifrost start`（`release.yml` 第 612-620 行附近）。
+- Release Notes Installation 段已包含 `npm install -g @bifrost-proxy/bifrost` 与 `npx @bifrost-proxy/bifrost start`（`release.yml` 的 Create GitHub Release 步骤）。
 
 ## 测试方案
 

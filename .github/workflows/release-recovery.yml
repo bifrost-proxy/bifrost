@@ -1,0 +1,52 @@
+name: Release recovery
+
+on:
+  workflow_run:
+    workflows: [Release]
+    types: [completed]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing Bifrost tag (e.g. v0.0.210)
+        required: true
+        type: string
+      run_id:
+        description: Original Release run ID
+        required: true
+        type: string
+      mode:
+        description: Resume failed jobs or restrict recovery to publication
+        required: true
+        type: choice
+        options: [resume, publish-only]
+
+permissions:
+  actions: write
+  checks: read
+  contents: read
+
+concurrency:
+  group: release-recovery-${{ github.event.workflow_run.id || inputs.run_id }}
+  cancel-in-progress: false
+
+jobs:
+  recover:
+    if: >-
+      github.ref == 'refs/heads/main' &&
+      (github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'failure')
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      # Only run recovery code from main. Never execute the failed run's artifacts.
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          persist-credentials: false
+      - name: Recover failed jobs in the original run
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ github.event.workflow_run.id || inputs.run_id }}
+          ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
+          TAG: ${{ inputs.tag }}
+          MODE: ${{ inputs.mode || 'auto' }}
+        run: python3 scripts/ci/release_recovery.py
