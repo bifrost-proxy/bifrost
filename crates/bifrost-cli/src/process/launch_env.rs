@@ -186,6 +186,7 @@ pub fn collect_current_env_configured_listener_keys() -> Vec<String> {
     collect_env_configured_listener_keys_from(std::env::vars())
 }
 
+#[cfg(any(target_os = "linux", test))]
 pub fn parse_systemd_cgroup(content: &str) -> Option<(String, bool)> {
     for line in content.lines() {
         let mut parts = line.splitn(3, ':');
@@ -205,6 +206,7 @@ pub fn parse_systemd_cgroup(content: &str) -> Option<(String, bool)> {
     None
 }
 
+#[cfg(any(target_os = "linux", test))]
 const IGNORED_SYSTEMD_SERVICE_UNITS: &[&str] = &[
     "sshd.service",
     "ssh.service",
@@ -214,6 +216,7 @@ const IGNORED_SYSTEMD_SERVICE_UNITS: &[&str] = &[
     "containerd.service",
 ];
 
+#[cfg(any(target_os = "linux", test))]
 fn is_valid_systemd_service_unit(segment: &str) -> bool {
     segment.ends_with(".service")
         && !segment.starts_with("user@")
@@ -227,12 +230,14 @@ fn is_valid_systemd_service_unit(segment: &str) -> bool {
             .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '.' | '-' | '_' | '@' | ':'))
 }
 
+#[cfg(any(target_os = "linux", test))]
 pub fn parse_proc_stat_ppid(stat: &str) -> Option<u32> {
     let after_comm = stat.rsplit_once(')')?.1;
     // Fields after ')': state (0), ppid (1), ...
     after_comm.split_whitespace().nth(1)?.parse::<u32>().ok()
 }
 
+#[cfg(any(target_os = "linux", test))]
 pub fn is_systemd_parent(ppid: u32, parent_comm: Option<&str>) -> bool {
     ppid == 1 || parent_comm.is_some_and(|comm| comm.trim() == "systemd")
 }
@@ -252,6 +257,7 @@ fn process_parent_is_systemd(pid: u32) -> bool {
     is_systemd_parent(ppid, parent_comm.as_deref())
 }
 
+#[cfg(any(target_os = "linux", test))]
 pub fn detect_systemd_from(
     invocation_id: Option<&str>,
     cgroup_content: Option<&str>,
