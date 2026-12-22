@@ -2,6 +2,7 @@ import type { Assignment, Entity, Policy } from "../../api/policy";
 import {
   getSetEntries,
   matchesHost,
+  resolveStartupBindingGate,
   type DeviceDiffImpact,
   type DeviceView,
   type DroppedPatternWarning,
@@ -351,14 +352,30 @@ export function computePolicyDiff(
           scopedIdentity: identity,
         });
       }
+      if (fromAssignment.plan) {
+        const previousPlan = fromPlans.get(fromAssignment.plan);
+        for (const rule of previousPlan?.rules ?? []) {
+          droppedCandidates.push({
+            pattern: rule.pattern,
+            sourceSection: "assignments",
+            sourceId: identity,
+            scopedIdentity: identity,
+          });
+        }
+      }
     }
   }
 
   const droppedPatterns: DroppedPatternWarning[] = [];
   const seenDropped = new Set<string>();
-  const autoDevices = deviceViews.filter(
-    (device) => device.enabled && device.target === "auto",
-  );
+  const gateForDoc = (targetDoc: Policy, device: DeviceView) =>
+    device.managed
+      ? { target: device.target, enabled: device.enabled }
+      : resolveStartupBindingGate(targetDoc, device.protocol, device.id);
+  const autoDevices = deviceViews.filter((device) => {
+    const beforeGate = gateForDoc(fromDoc, device);
+    return beforeGate.enabled && beforeGate.target === "auto";
+  });
 
   for (const candidate of droppedCandidates) {
     const dedupKey = `${candidate.sourceSection}:${candidate.sourceId}:${candidate.pattern}`;
@@ -378,7 +395,7 @@ export function computePolicyDiff(
       }
       if (
         candidate.scopedPlanId &&
-        device.assignment?.plan !== candidate.scopedPlanId
+        fromAssignments.get(device.identityKey)?.plan !== candidate.scopedPlanId
       ) {
         return false;
       }
@@ -425,13 +442,21 @@ export function computePolicyDiff(
     changedSections.has("plans") || changedSections.has("assignments");
 
   const deviceImpacts: DeviceDiffImpact[] = deviceViews.map((device) => {
-    if (!device.enabled || device.target !== "auto") {
+    const beforeGate = gateForDoc(fromDoc, device);
+    const afterGate = gateForDoc(toDoc, device);
+    const autoInEither =
+      (beforeGate.enabled && beforeGate.target === "auto") ||
+      (afterGate.enabled && afterGate.target === "auto");
+    if (!autoInEither) {
       const bindingChanged = items.some(
         (item) =>
           item.section === "bindings" && item.entityId === device.identityKey,
       );
       const pinnedNodeChanged = items.some(
-        (item) => item.section === "nodes" && item.entityId === device.target,
+        (item) =>
+          item.section === "nodes" &&
+          (item.entityId === beforeGate.target ||
+            item.entityId === afterGate.target),
       );
       if (bindingChanged || pinnedNodeChanged) {
         return {
@@ -442,7 +467,9 @@ export function computePolicyDiff(
               (item) =>
                 (item.section === "bindings" &&
                   item.entityId === device.identityKey) ||
-                (item.section === "nodes" && item.entityId === device.target),
+                (item.section === "nodes" &&
+                  (item.entityId === beforeGate.target ||
+                    item.entityId === afterGate.target)),
             )
             .map((item) => item.summary),
           droppedPatterns: [],

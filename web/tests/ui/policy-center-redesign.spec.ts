@@ -130,6 +130,16 @@ function createFixtureState() {
     group: "g-jp",
     transport: "fakeip-tcp",
   };
+  v12Doc.sets.push({
+    id: "dev-ipv4",
+    entries: ["git.dev.example"],
+    srs: null,
+  });
+  v12Doc.routes.push({
+    set: "dev-ipv4",
+    group: "g-asia",
+    transport: "tcp",
+  });
   v12Doc.assignments = [
     {
       protocol: "tuic",
@@ -777,117 +787,274 @@ async function maybeCapture(page: Page, filename: string) {
   await page.screenshot({ path: path.join(dir, filename), fullPage: false });
 }
 
-test("overview tri-state separation, semantic guardrails, anomaly filters, 4-stage interactive graph, keyboard nav, accessible list and dual-track explain", async ({
+async function measureElementContrast(
+  page: Page,
+  selector: string,
+  fallbackSurfaceRgb: [number, number, number] = [255, 255, 255],
+): Promise<{ color: string; backgroundColor: string; ratio: number }> {
+  return await page.locator(selector).first().evaluate(
+    (el, surface) => {
+      const parseRgba = (
+        cssColor: string,
+      ): [number, number, number, number] => {
+        const match = cssColor.match(
+          /rgba?\(\s*([\d.]+)\s*,\s*([\d.]+)\s*,\s*([\d.]+)(?:\s*,\s*([\d.]+))?\s*\)/,
+        );
+        if (!match) {
+          throw new Error(`Unsupported color format: ${cssColor}`);
+        }
+        return [
+          Number(match[1]),
+          Number(match[2]),
+          Number(match[3]),
+          match[4] === undefined ? 1 : Number(match[4]),
+        ];
+      };
+      const composite = (
+        fg: [number, number, number, number],
+        bg: [number, number, number],
+      ): [number, number, number] => {
+        const alpha = fg[3];
+        return [
+          fg[0] * alpha + bg[0] * (1 - alpha),
+          fg[1] * alpha + bg[1] * (1 - alpha),
+          fg[2] * alpha + bg[2] * (1 - alpha),
+        ];
+      };
+      const luminance = ([r, g, b]: [number, number, number]) => {
+        const [rl, gl, bl] = [r, g, b].map((channel) => {
+          const srgb = channel / 255;
+          return srgb <= 0.03928
+            ? srgb / 12.92
+            : Math.pow((srgb + 0.055) / 1.055, 2.4);
+        });
+        return 0.2126 * rl + 0.7152 * gl + 0.0722 * bl;
+      };
+      const style = getComputedStyle(el);
+      const bgRgb = composite(parseRgba(style.backgroundColor), surface);
+      const fgRgb = composite(parseRgba(style.color), bgRgb);
+      const l1 = luminance(fgRgb);
+      const l2 = luminance(bgRgb);
+      const ratio = (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
+      return {
+        color: style.color,
+        backgroundColor: style.backgroundColor,
+        ratio,
+      };
+    },
+    fallbackSurfaceRgb,
+  );
+}
+
+test("two-tab architecture, policy list 1:1 with JSON, left-to-right DAG, independent DNS branch, perspective divergence, empty policy, broken ref repair, and live JSON edits", async ({
   page,
 }) => {
-  await page.setViewportSize({ width: 1440, height: 920 });
-  const { explainCalls, pageErrors } = await installPolicyMocks(page);
+  await page.setViewportSize({ width: 1440, height: 900 });
+  const { pageErrors } = await installPolicyMocks(page);
 
   await page.goto("/_bifrost/policy");
   await expect(page).toHaveURL(/settings\?tab=policy/);
-  await expect(page.getByTestId("policy-overview-workspace")).toBeVisible();
   await expect(page.getByTestId("policy-revision-tag")).toContainText(
     "v12 · Published",
   );
 
-  const kpiGrid = page.getByTestId("policy-kpi-grid");
-  await expect(kpiGrid).toContainText("v12");
-  await expect(kpiGrid).toContainText("1 / 7");
-  await expect(kpiGrid).toContainText("Unconfirmed");
-  await expect(kpiGrid).toContainText("3 / 8");
+  const topNavTabs = page.locator(".policy-workspace-nav [role='tab']");
+  await expect(topNavTabs).toHaveCount(2);
+  await expect(topNavTabs.nth(0)).toContainText("Policy Management");
+  await expect(topNavTabs.nth(1)).toContainText("Devices & Accounts");
 
+  await expect(page.getByTestId("policy-list-view")).toBeVisible();
+  await expect(page.getByTestId("policy-row-global")).toBeVisible();
+  await expect(page.getByTestId("policy-row-plan:work-default")).toBeVisible();
   await expect(
-    page
-      .getByText("missing records do not prove fetch failure", {
-        exact: false,
-      })
-      .first(),
-  ).toBeVisible();
-  await expect(
-    page
-      .getByText("partial fetch does not prove a legacy template", {
-        exact: false,
-      })
-      .first(),
-  ).toBeVisible();
-  await expect(
-    page.getByText("Device activation unconfirmed (no SFM receipt)").first(),
+    page.getByTestId("policy-row-assignment:tuic/demo-tuic-01"),
   ).toBeVisible();
 
-  await maybeCapture(page, "01-overview-light-en.png");
-
-  await page.getByTestId("policy-filter-version_mixed").click();
+  await page.getByTestId("policy-row-global").click();
+  await expect(page.getByTestId("policy-detail-view")).toBeVisible();
+  await expect(page.getByTestId("dag-derivation-notice")).toContainText(
+    "Static derivation from Policy JSON",
+  );
+  await expect(page.getByTestId("dag-semantic-legend")).toContainText(
+    "Derived flow",
+  );
+  await expect(page.getByTestId("dag-semantic-legend")).toContainText(
+    "Config ref / fallback",
+  );
+  await expect(page.getByTestId("dag-semantic-legend")).toContainText(
+    "Optional DNS (non-serial)",
+  );
+  await expect(page.getByTestId("dag-semantic-legend")).toContainText(
+    "Static derivation · not runtime telemetry",
+  );
+  await expect(page.getByTestId("policy-dag-dns-branch")).toBeVisible();
+  await expect(page.getByTestId("policy-dag-dns-branch")).toHaveAttribute(
+    "data-dns-serial",
+    "false",
+  );
+  await expect(page.getByTestId("dag-ip-bypass-badge")).toContainText(
+    "1 IP/CIDR rule(s) bypass DNS",
+  );
+  await expect(page.getByTestId("dag-node-dns:cn")).toBeVisible();
+  await expect(page.getByTestId("dag-node-dns:global")).toBeVisible();
+  await expect(page.getByTestId("dag-node-dns:fakeip")).toBeVisible();
+  await expect(page.getByTestId("dag-node-dns:ipv4")).toBeVisible();
+  await expect
+    .poll(async () => page.locator(".policy-dag-svg path.policy-dag-edge").count())
+    .toBeGreaterThan(5);
+  const edgeStyles = await page.evaluate(() => {
+    const read = (sel: string) => {
+      const el = document.querySelector(sel);
+      if (!el) return null;
+      const st = getComputedStyle(el);
+      return {
+        stroke: st.stroke,
+        width: st.strokeWidth,
+        dash: st.strokeDasharray,
+      };
+    };
+    return {
+      main: read(".policy-dag-svg path.policy-dag-edge.is-main"),
+      ref: read(".policy-dag-svg path.policy-dag-edge.is-ref"),
+      dns: read(".policy-dag-svg path.policy-dag-edge.is-dns"),
+    };
+  });
+  expect(edgeStyles.main?.stroke).toBe("rgb(51, 65, 85)");
+  expect(edgeStyles.main?.dash).toBe("none");
+  expect(edgeStyles.ref?.stroke).toBe("rgb(100, 116, 139)");
+  expect(edgeStyles.ref?.dash).not.toBe("none");
+  expect(edgeStyles.dns?.stroke).toBe("rgb(22, 119, 255)");
+  expect(edgeStyles.dns?.dash).not.toBe("none");
+  expect(edgeStyles.main?.stroke).not.toBe(edgeStyles.ref?.stroke);
+  expect(edgeStyles.main?.stroke).not.toBe(edgeStyles.dns?.stroke);
   await expect(
-    page.getByRole("row").filter({ hasText: "Demo-MacBook-Work" }),
-  ).toBeVisible();
-  await expect(
-    page.getByRole("row").filter({ hasText: "Demo-iPhone-Daily" }),
+    page.locator('.policy-dag-svg path[data-edge-from^="dns:"]'),
   ).toHaveCount(0);
+  const spineBox = await page
+    .getByTestId("policy-dag-main-spine")
+    .boundingBox();
+  const dnsBox = await page
+    .getByTestId("policy-dag-dns-branch")
+    .boundingBox();
+  expect(spineBox).toBeTruthy();
+  expect(dnsBox).toBeTruthy();
+  expect(dnsBox!.y).toBeGreaterThanOrEqual(
+    spineBox!.y + spineBox!.height - 2,
+  );
 
-  await page.getByTestId("policy-filter-no_fetch_recorded").click();
-  await expect(
-    page.getByRole("row").filter({ hasText: "Demo-Laptop-NoRecord" }),
-  ).toBeVisible();
+  await page.getByText("Gateway view (Bifrost)", { exact: true }).click();
+  await page.getByText("Client view (sing-box)", { exact: true }).click();
 
-  await page.getByTestId("policy-filter-partial_fetch").click();
-  await expect(
-    page.getByRole("row").filter({ hasText: "Demo-Phone-Partial" }),
-  ).toBeVisible();
-
-  await page.getByTestId("policy-filter-all").click();
+  await page.getByTestId("dag-node-dns:fakeip").click();
+  const inspector = page.getByTestId("policy-node-inspector");
+  await expect(inspector).toBeVisible();
+  await expect(inspector).toContainText("FakeIP DNS");
+  await expect(inspector).toContainText("shop-global");
+  await inspector.getByRole("button", { name: "Inspect rule" }).first().click();
+  await expect(inspector).toContainText("Shared Route #3");
+  await inspector.locator("#transport").click();
   await page
+    .locator(".ant-select-item-option-content:visible")
+    .filter({ hasText: /^standard/ })
+    .click();
+  await inspector.getByRole("button", { name: "Apply to draft" }).first().click();
+  await expect(page.getByTestId("policy-revision-tag")).toContainText(
+    "v12 · Draft",
+  );
+  await page.locator(".ant-drawer-close").last().click();
+  await expect(inspector).toHaveCount(0);
+  await expect(page.getByTestId("dag-node-dns:fakeip")).toHaveCount(0);
+
+  await page.getByRole("button", { name: "Discard" }).click();
+  await expect(page.getByTestId("dag-node-dns:fakeip")).toBeVisible();
+
+  await page.getByTestId("policy-back-to-list").click();
+  await page.getByRole("button", { name: "New shared plan" }).click();
+  const planModal = page.getByRole("dialog");
+  await planModal.locator("#id").fill("empty-qa-plan");
+  await planModal.locator(".ant-modal-footer .ant-btn-primary").click();
+  await expect(page.getByTestId("dag-empty-alert")).toBeVisible();
+  await page.getByTestId("dag-add-rule-btn").click();
+  const addRuleModal = page.getByRole("dialog");
+  await addRuleModal.locator("#pattern").fill("blocked.qa.example");
+  await addRuleModal.locator("#target").click();
+  await page
+    .locator(".ant-select-item-option-content:visible")
+    .getByText("Device reject", { exact: true })
+    .click();
+  await addRuleModal.locator(".ant-modal-footer .ant-btn-primary").click();
+  await expect(page.getByTestId("dag-empty-alert")).toHaveCount(0);
+  await expect(page.getByTestId("policy-dag-view")).toContainText(
+    "blocked.qa.example",
+  );
+  await page.locator(".ant-drawer-close").last().click();
+  await expect(page.getByTestId("policy-node-inspector")).toHaveCount(0);
+
+  await page.getByTestId("policy-back-to-list").click();
+  await page.getByRole("button", { name: "JSON" }).click();
+  const jsonModal = page.getByRole("dialog");
+  const rawText = await jsonModal.locator("textarea").inputValue();
+  const mutated = JSON.parse(rawText) as Policy;
+  mutated.sets.push({
+    id: "overlap-cn",
+    entries: ["chat.ai.example"],
+    srs: null,
+  });
+  mutated.routes.push(
+    { set: "overlap-cn", group: "g-local", transport: "standard" },
+    { set: "shop-global", group: "missing-group-e2e", transport: "standard" },
+  );
+  await jsonModal.locator("textarea").fill(JSON.stringify(mutated, null, 2));
+  await jsonModal.getByRole("button", { name: "Apply to draft" }).click();
+
+  await page.getByTestId("policy-row-global").click();
+  await expect(page.getByTestId("dag-overlap-alert")).toContainText(
+    "chat.ai.example",
+  );
+  await expect(page.getByTestId("dag-broken-alert")).toContainText(
+    "1 broken reference(s)",
+  );
+  await page
+    .getByTestId("dag-node-group:broken:missing-group-e2e")
+    .click();
+  await expect(page.getByTestId("inspector-broken-panel")).toBeVisible();
+  await page.getByTestId("inspector-repair-broken-btn").click();
+  await expect(page.getByTestId("dag-broken-alert")).toHaveCount(0);
+  await expect(page.getByTestId("dag-node-group:missing-group-e2e")).toBeVisible();
+  expect(pageErrors).toEqual([]);
+});
+
+test("in-policy impact lookup, pre-publish diff with fallback warning, preview-bound rollback confirmation, and route simulation drawer", async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 1440, height: 900 });
+  const { state, explainCalls, rollbackCalls, pageErrors } =
+    await installPolicyMocks(page);
+  const expectedV11Doc = structuredClone(state.snapshot.history[0][1]);
+
+  await page.goto("/_bifrost/policy");
+  await page.getByRole("button", { name: "Impact lookup" }).click();
+  await expect(page.getByTestId("policy-impact-workspace")).toBeVisible();
+  await page.getByTestId("policy-impact-item-plan:work-default").click();
+  await expect(page.getByTestId("policy-impact-detail")).toContainText(
+    "Priority step 3",
+  );
+  await page
+    .getByTestId("policy-impact-detail")
     .getByRole("row")
     .filter({ hasText: "Demo-iPhone-Daily" })
+    .getByRole("button", { name: /Trace device/ })
     .click();
-  await expect(page.getByTestId("policy-device-trace")).toContainText(
-    "Demo-iPhone-Daily",
-  );
+  await expect(page.getByTestId("accounts-workspace")).toBeVisible();
 
-  const stage1 = page.getByTestId("policy-stage-node-1");
-  const stage2 = page.getByTestId("policy-stage-node-2");
-  const stage4 = page.getByTestId("policy-stage-node-4");
-  await stage1.click();
-  await expect(stage1).toHaveAttribute("aria-pressed", "true");
-  await expect(page.getByTestId("policy-stage-inspector")).toContainText(
-    "Stage 1 · Policy Sources",
-  );
-  await expect(
-    page.locator(".policy-connector-slot.is-highlighted"),
-  ).toHaveCount(1);
-
-  await stage1.focus();
-  await page.keyboard.press("ArrowRight");
-  await expect(stage2).toHaveAttribute("aria-pressed", "true");
-  await expect(page.getByTestId("policy-stage-inspector")).toContainText(
-    "Stage 2 · Rule Overrides",
-  );
-  await expect(
-    page.locator(".policy-connector-slot.is-highlighted"),
-  ).toHaveCount(2);
-
-  await page.keyboard.press("End");
-  await expect(stage4).toHaveAttribute("aria-pressed", "true");
-  await expect(page.getByTestId("policy-feeds-ledger")).toBeVisible();
-  await page.getByTestId("policy-device-trace").scrollIntoViewIfNeeded();
-  await maybeCapture(page, "06-trace-graph-light-en.png");
-
-  await page.getByText("Accessible List", { exact: true }).click();
-  await expect(
-    page.getByTestId("policy-accessible-stage-list"),
-  ).toBeVisible();
+  await page.getByRole("tab", { name: /Policy Management/ }).click();
+  await page.getByTestId("policy-row-global").click();
+  await page.getByRole("button", { name: "Route test" }).click();
+  await page.getByTestId("policy-simulate-account-select").click();
   await page
-    .getByTestId("policy-accessible-stage-list")
-    .getByRole("row")
-    .filter({ hasText: "Rule Overrides" })
+    .locator(".ant-select-item-option-content:visible")
+    .filter({ hasText: "Demo-iPhone-Daily" })
     .click();
-  await expect(page.getByTestId("policy-stage-inspector")).toContainText(
-    "Stage 2 · Rule Overrides",
-  );
-
-  await page.getByText("With raw keys", { exact: true }).click();
-  const firstRawCode = page.locator(".policy-raw-code").first();
-  await expect(firstRawCode).toBeVisible();
-
   const simBox = page.getByTestId("policy-simulated-track");
   await simBox
     .getByLabel("Test domain or IP address")
@@ -901,89 +1068,31 @@ test("overview tri-state separation, semantic guardrails, anomaly filters, 4-sta
     user: "demo-tuic-01",
     host: "video.media.example",
   });
-  await expect(page.getByTestId("policy-observed-track")).toContainText("142");
-  await expect(page.getByTestId("policy-observed-track")).toContainText(
-    "never pass through Bifrost gateway",
-  );
+  await page.locator(".ant-drawer-close").last().click();
+  await expect(page.getByTestId("policy-simulated-track")).toHaveCount(0);
 
-  await page.getByRole("button", { name: /Why "Unconfirmed"\?/ }).click();
-  await expect(page.getByRole("dialog")).toContainText(
-    "Downloaded ≠ Applied by the client.",
-  );
-  await page.keyboard.press("Escape");
-  expect(explainCalls.length).toBeGreaterThan(0);
-  expect(pageErrors).toEqual([]);
-});
-
-test("policy reverse impact lookup, draft semantic diff with unmatched default exit warning, publish, rollback and existing config/JSON/accounts", async ({
-  page,
-}) => {
-  await page.setViewportSize({ width: 1440, height: 920 });
-  const { state, rollbackCalls, pageErrors } = await installPolicyMocks(page);
-  const expectedV11Doc = structuredClone(state.snapshot.history[0][1]);
-
-  await page.goto("/_bifrost/policy");
-  await page.getByRole("tab", { name: /Policy Impact/ }).click();
-  await expect(page.getByTestId("policy-impact-workspace")).toBeVisible();
-  await page.getByTestId("policy-impact-item-plan:work-default").click();
-  await expect(page.getByTestId("policy-impact-detail")).toContainText(
-    "Priority step 3",
-  );
-  await expect(page.getByTestId("policy-impact-detail")).toContainText(
-    "Partially overridden",
-  );
-  await expect(page.getByTestId("policy-impact-detail")).toContainText(
-    "Bypassed by fixed exit",
-  );
-  await maybeCapture(page, "02-impact-light-en.png");
-
-  await page.getByTestId("policy-impact-item-node:sg-edge").click();
-  await expect(page.getByTestId("policy-impact-detail")).toContainText(
-    "Pinned fixed exit",
-  );
-
-  await page
-    .getByTestId("policy-impact-detail")
-    .getByRole("row")
-    .filter({ hasText: "Demo-iPhone-Daily" })
-    .getByRole("button", { name: /Trace device/ })
-    .click();
-  await expect(page.getByTestId("policy-overview-workspace")).toBeVisible();
-
-  await page.getByRole("tab", { name: /Config & Accounts/ }).click();
-  await expect(page.getByRole("button", { name: /New account$/ })).toBeVisible();
-  await expect(
-    page.getByRole("button", { name: /QR & files$/ }).first(),
-  ).toBeVisible();
-
-  await page.getByRole("tab", { name: /Rule sets/ }).click();
-  await page
-    .getByRole("row")
-    .filter({ hasText: "media-ai" })
-    .getByRole("button", { name: "Edit" })
-    .click();
-  const editDialog = page.getByRole("dialog");
-  await editDialog
+  await page.getByTestId("dag-node-match:route:1:media-ai").click();
+  const inspector = page.getByTestId("policy-node-inspector");
+  await inspector
     .locator("#entries")
     .fill("chat.ai.example\nvideo.media.example\n192.0.2.0/24");
-  await editDialog.locator(".ant-btn-primary").click();
+  await inspector.getByRole("button", { name: "Apply to draft" }).nth(1).click();
+  await page.locator(".ant-drawer-close").last().click();
+  await expect(inspector).toHaveCount(0);
 
   await expect(page.getByTestId("policy-revision-tag")).toContainText(
     "v12 · Draft",
   );
   await page.getByTestId("policy-draft-preview-btn").click();
   await expect(page.getByTestId("policy-changes-workspace")).toBeVisible();
-  await expect(
-    page.getByRole("tab", { name: /Changes & Rollback/ }),
-  ).toHaveAttribute("aria-selected", "true");
+  await expect(page.getByTestId("policy-global-scope-notice")).toContainText(
+    "Instance-wide single versioned policy",
+  );
   await expect(page.getByTestId("policy-default-exit-warning")).toContainText(
     "docs.dev.example",
   );
   await expect(page.getByTestId("policy-default-exit-warning")).toContainText(
     "final: DIRECT",
-  );
-  await expect(page.getByTestId("policy-default-exit-warning")).toContainText(
-    "inherit",
   );
   await page
     .getByTestId("policy-changes-workspace")
@@ -998,105 +1107,58 @@ test("policy reverse impact lookup, draft semantic diff with unmatched default e
   await expect(page.getByTestId("policy-rollback-evidence")).toContainText(
     "no guarantee",
   );
-  await expect(page.getByTestId("policy-rollback-evidence")).not.toContainText(
-    "currently on v12",
-  );
-  await expect(page.getByTestId("policy-changes-workspace")).toContainText(
-    "Discard or publish draft edits before rolling back.",
-  );
   await expect(page.getByTestId("policy-rollback-restore-v11")).toBeDisabled();
-  await page
-    .getByTestId("policy-changes-workspace")
-    .getByText(/Draft Publish/)
-    .click();
-  await maybeCapture(page, "03-changes-diff-light-en.png");
+  await page.locator(".ant-drawer-close").last().click();
+  await expect(page.getByTestId("policy-changes-workspace")).toHaveCount(0);
 
-  await page.getByRole("button", { name: "Publish", exact: true }).click();
+  await page
+    .getByRole("button", { name: "Publish Global Policy", exact: true })
+    .click();
   const publishDialog = page.getByRole("dialog");
+  await expect(
+    publishDialog.getByTestId("policy-global-scope-notice"),
+  ).toContainText("Instance-wide single versioned policy");
   await expect(publishDialog).toContainText("docs.dev.example");
   await publishDialog
-    .getByRole("button", { name: /Confirm Publish v13/ })
+    .getByRole("button", { name: /Confirm Publish Global v13/ })
     .click();
   await expect(page.getByTestId("policy-revision-tag")).toContainText(
     "v13 · Published",
   );
 
-  await page.getByRole("tab", { name: /Changes & Rollback/ }).click();
-  await expect(page.getByTestId("policy-changes-workspace")).toContainText(
-    "Shared plans 1",
-  );
-  await expect(page.getByTestId("policy-changes-workspace")).toContainText(
-    "Account policies",
-  );
-  await expect(page.getByTestId("policy-changes-workspace")).toContainText(
-    "Credentials never roll back",
-  );
-  await expect(page.getByTestId("policy-rollback-evidence")).toContainText(
-    "v13 pull evidence across 7 auto-routed device(s): 0 complete (15/15) · 0 partial/mixed · 7 without v13 pull evidence",
-  );
+  await page.getByRole("button", { name: "Global diff & rollback" }).click();
   await expect(page.getByTestId("policy-rollback-restore-v12")).toBeEnabled();
   await expect(page.getByTestId("policy-rollback-restore-v11")).toBeDisabled();
-
   await page.getByTestId("policy-rollback-restore-v12").click();
   await expect(
-    page.getByRole("button", { name: "Confirm Restore v12 → v14" }),
+    page.getByRole("button", { name: "Confirm Global Rollback v12 → v14" }),
   ).toBeVisible();
   await page.getByTestId("policy-rollback-preview-v11").click();
   await expect(
-    page.getByRole("button", { name: "Confirm Restore v12 → v14" }),
+    page.getByRole("button", { name: "Confirm Global Rollback v12 → v14" }),
   ).toHaveCount(0);
   expect(rollbackCalls).toEqual([]);
-  await expect(page.getByTestId("policy-rollback-restore-v12")).toBeDisabled();
   await expect(page.getByTestId("policy-rollback-restore-v11")).toBeEnabled();
-  await expect(page.getByTestId("policy-changes-workspace")).toContainText(
-    "Current v13 → Target v11 (published as v14)",
-  );
-
   await page.getByTestId("policy-rollback-restore-v11").click();
-  await page.getByRole("button", { name: "Confirm Restore v11 → v14" }).click();
+  await page
+    .getByRole("button", { name: "Confirm Global Rollback v11 → v14" })
+    .click();
   await expect(page.getByTestId("policy-revision-tag")).toContainText(
     "v14 · Published",
   );
   expect(rollbackCalls).toEqual([{ revision: 13, to: 11 }]);
   expect(state.snapshot.revision).toBe(14);
   expect(state.snapshot.document).toEqual(expectedV11Doc);
-
-  await page.getByRole("tab", { name: /Config & Accounts/ }).click();
-  await page.getByRole("tab", { name: /Shared plans/ }).click();
-  await page.getByRole("button", { name: /Add$/ }).click();
-  const planDialog = page.getByRole("dialog");
-  await planDialog.locator("#id").fill("qa-plan");
-  await planDialog.getByText("Add rule").click();
-  await planDialog
-    .getByPlaceholder(/example.org \/ 192/)
-    .fill("qa.test.example");
-  await planDialog.locator("#rules_0_target").click();
-  await page
-    .locator(".ant-select-item-option-content:visible")
-    .getByText("Device direct", { exact: true })
-    .click();
-  await planDialog.getByText("Save to draft").click();
-  await expect(planDialog).toBeHidden();
-  await expect(page.getByRole("cell", { name: /^qa-plan\b/ })).toBeVisible();
-  await page.getByRole("button", { name: "Discard" }).click();
-  await expect(page.getByRole("cell", { name: /^qa-plan\b/ })).toHaveCount(0);
-
-  await page.getByRole("button", { name: "JSON" }).click();
-  const jsonDialog = page.getByRole("dialog");
-  await expect(
-    jsonDialog.getByRole("button", { name: /Download \.json/ }),
-  ).toBeVisible();
-  await expect(
-    jsonDialog.getByRole("button", { name: /Import \.json/ }),
-  ).toBeVisible();
-  await page.keyboard.press("Escape");
+  await page.locator(".ant-drawer-close").last().click();
+  await page.getByTestId("dag-open-evidence-btn").click();
+  await expect(page.getByTestId("accounts-evidence-panel")).toBeVisible();
   expect(pageErrors).toEqual([]);
 });
 
-test("dark theme, zh-CN locale, 390px narrow mobile layout and prefers-reduced-motion", async ({
+test("chinese light & dark themes, WCAG AA contrast, reduced motion, 390px narrow mobile grouped DAG list, and real screenshot capture", async ({
   page,
 }) => {
-  await page.setViewportSize({ width: 1440, height: 920 });
+  await page.setViewportSize({ width: 1440, height: 900 });
   const { pageErrors } = await installPolicyMocks(page);
 
   await page.addInitScript(() => {
@@ -1106,46 +1168,156 @@ test("dark theme, zh-CN locale, 390px narrow mobile layout and prefers-reduced-m
     );
     window.localStorage.setItem(
       "bifrost-theme",
-      JSON.stringify({ state: { mode: "dark" }, version: 0 }),
+      JSON.stringify({ state: { mode: "system" }, version: 0 }),
     );
   });
-  await page.emulateMedia({ colorScheme: "dark", reducedMotion: "reduce" });
+  await page.emulateMedia({ colorScheme: "light" });
 
   await page.goto("/_bifrost/policy");
-  await expect(page.locator("html")).toHaveAttribute("data-theme", "dark");
-  await expect(page.getByTestId("policy-overview-workspace")).toBeVisible();
-  await expect(page.getByTestId("policy-center-root")).toContainText(
-    "总览与设备追踪",
+  await expect(page.locator("html")).toHaveAttribute("data-theme", "light");
+  await expect(page.locator(".policy-workspace-nav [role='tab']")).toHaveCount(
+    2,
   );
   await expect(page.getByTestId("policy-center-root")).toContainText(
-    "设备生效未确认",
+    "策略管理",
+  );
+  await expect(page.getByTestId("policy-center-root")).toContainText(
+    "设备与账号",
   );
   await expect(page.getByTestId("policy-center-root")).not.toContainText(
     "policy.",
   );
+  await maybeCapture(page, "01-策略列表-桌面.png");
 
-  await page.getByRole("tab", { name: /变更预览与回滚/ }).click();
-  await expect(page.getByTestId("policy-rollback-evidence")).toContainText(
-    "v12 拉取证据（7 台自动分流设备）：完整拉取 (15/15) 1 台 · 部分/混版拉取 3 台 · 无 v12 拉取证据 3 台",
+  await page.getByTestId("policy-row-global").click();
+  await expect(page.getByTestId("policy-dag-view")).toBeVisible();
+  await expect(page.getByTestId("policy-dag-dns-branch")).toContainText(
+    "独立 DNS 解析支路",
   );
-  await expect(page.getByTestId("policy-rollback-evidence")).toContainText(
-    "无法确认客户端已应用",
+  await expect
+    .poll(
+      async () =>
+        (await measureElementContrast(page, '[data-testid="dag-node-dns:cn"]'))
+          .ratio,
+    )
+    .toBeGreaterThanOrEqual(4.5);
+  await maybeCapture(page, "02-选中策略-DAG.png");
+
+  await page.getByTestId("dag-node-dns:global").click();
+  await expect(page.getByTestId("inspector-dns-panel")).toBeVisible();
+  await expect
+    .poll(async () => {
+      const box = await page.getByTestId("inspector-dns-panel").boundingBox();
+      return box ? box.x + box.width : 9999;
+    })
+    .toBeLessThanOrEqual(1442);
+  await page.waitForTimeout(250);
+  await maybeCapture(page, "03-点开DNS侧边面板.png");
+
+  await page
+    .getByTestId("inspector-dns-panel")
+    .getByRole("button", { name: "查看对应规则" })
+    .first()
+    .click();
+  await expect(page.getByTestId("policy-node-inspector")).toContainText(
+    "全局共享路由",
   );
-  await expect(page.getByTestId("policy-rollback-evidence")).toContainText(
-    "不保证",
+  await page.waitForTimeout(150);
+  await maybeCapture(page, "04-点开规则侧边编辑.png");
+  await page.locator(".ant-drawer-close").last().click();
+  await expect(page.getByTestId("policy-node-inspector")).toHaveCount(0);
+
+  await page.getByRole("tab", { name: /设备与账号/ }).click();
+  await expect(page.getByTestId("accounts-workspace")).toBeVisible();
+  await expect(
+    page.getByRole("button", { name: /新建账号$/ }),
+  ).toBeEnabled();
+  await expect(page.locator(".ant-spin-blur")).toHaveCount(0);
+  await page.waitForTimeout(350);
+  await expect(page.getByTestId("accounts-workspace")).toContainText(
+    "暂无可靠物理终端证据",
   );
-  await expect(page.getByTestId("policy-center-root")).not.toContainText(
-    "policy.",
+  await maybeCapture(page, "05-账号管理页.png");
+
+  await page.getByRole("tab", { name: /策略管理/ }).click();
+  await page.getByTestId("policy-back-to-list").click();
+  await page.setViewportSize({ width: 390, height: 844 });
+  await expect(page.getByTestId("policy-list-mobile")).toBeVisible();
+  const listMoreBtn = page.getByTestId("policy-list-more-actions-btn");
+  await expect(listMoreBtn).toBeVisible();
+  const listToolbarBox = await page
+    .getByTestId("policy-list-toolbar")
+    .boundingBox();
+  expect(listToolbarBox!.height).toBeLessThanOrEqual(130);
+  await listMoreBtn.focus();
+  await page.keyboard.press("Enter");
+  const listMenu = page.locator(".ant-dropdown-menu:visible");
+  await expect(listMenu).toContainText("按策略反查");
+  await expect(listMenu).toContainText("全局变更与回滚");
+  await expect(listMenu).toContainText("规则集与出口库");
+  await page.keyboard.press("Escape");
+  await expect(listMenu).toHaveCount(0);
+  const mobileListOverflow = await page.evaluate(
+    () =>
+      document.documentElement.scrollWidth -
+      document.documentElement.clientWidth,
   );
-  await page.getByRole("tab", { name: /总览与设备追踪/ }).click();
+  expect(mobileListOverflow).toBeLessThanOrEqual(2);
+  await maybeCapture(page, "06-移动端-390-策略列表.png");
+
+  await page.getByTestId("policy-row-global").click();
+  await expect(page.getByTestId("policy-dag-mobile-list")).toBeVisible();
+  const detailToolbarBox = await page
+    .getByTestId("policy-detail-toolbar")
+    .boundingBox();
+  expect(detailToolbarBox!.height).toBeLessThanOrEqual(100);
+  const detailMoreBtn = page.getByTestId("policy-detail-more-actions-btn");
+  await expect(detailMoreBtn).toBeVisible();
+  const mobileDagOverflow = await page.evaluate(
+    () =>
+      document.documentElement.scrollWidth -
+      document.documentElement.clientWidth,
+  );
+  expect(mobileDagOverflow).toBeLessThanOrEqual(2);
+  await maybeCapture(page, "07-移动端-390-策略DAG分组视图.png");
+  await detailMoreBtn.focus();
+  await page.keyboard.press("Enter");
+  const detailMenu = page.locator(".ant-dropdown-menu:visible");
+  await expect(detailMenu).toContainText("按策略反查");
+  await expect(detailMenu).toContainText("全局变更与回滚");
+  await expect(detailMenu).toContainText("规则集与出口库");
+  await expect(detailMenu).toContainText("选路验证");
+  await expect(detailMenu).toContainText("实测与拉取证据");
+  await detailMenu.getByText("按策略反查").click();
+  await expect(page.getByTestId("policy-impact-workspace")).toBeVisible();
+  await page.locator(".ant-drawer-close").last().click();
+  await expect(page.getByTestId("policy-impact-workspace")).toHaveCount(0);
+
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await page.emulateMedia({ colorScheme: "dark", reducedMotion: "reduce" });
+  await expect(page.locator("html")).toHaveAttribute("data-theme", "dark");
+  await expect(page.getByTestId("policy-dag-view")).toBeVisible();
 
   const darkSurfaceBg = await page
     .locator(".policy-topbar")
     .evaluate((el) => getComputedStyle(el).backgroundColor);
-  expect(darkSurfaceBg).toBe("rgb(21, 29, 26)");
+  expect(darkSurfaceBg).toBe("rgb(20, 20, 20)");
+
+  await expect
+    .poll(
+      async () =>
+        (
+          await measureElementContrast(
+            page,
+            '[data-testid="dag-node-dns:cn"]',
+            [20, 20, 20],
+          )
+        ).ratio,
+    )
+    .toBeGreaterThanOrEqual(4.5);
 
   const reducedMotionMetrics = await page
-    .getByTestId("policy-stage-node-1")
+    .getByTestId("dag-node-dns:cn")
     .evaluate((el) => {
       const style = getComputedStyle(el);
       return {
@@ -1155,31 +1327,36 @@ test("dark theme, zh-CN locale, 390px narrow mobile layout and prefers-reduced-m
     });
   expect(reducedMotionMetrics.animationName).toBe("none");
   expect(reducedMotionMetrics.transitionDuration).toBe("0s");
-
-  await maybeCapture(page, "04-overview-dark-zh.png");
-
-  await page.setViewportSize({ width: 390, height: 844 });
-  await expect(
-    page.getByRole("combobox", { name: "策略中心" }),
-  ).toBeVisible();
-  const overflowPx = await page.evaluate(
-    () =>
-      document.documentElement.scrollWidth -
-      document.documentElement.clientWidth,
-  );
-  expect(overflowPx).toBeLessThanOrEqual(2);
-  await maybeCapture(page, "05-mobile-390-dark-zh.png");
+  await maybeCapture(page, "08-暗色主题-DAG.png");
   expect(pageErrors).toEqual([]);
 });
 
-test("device issuance, profile download, edit, disable, rotate and revoke under redesigned Config & Accounts", async ({
+test("account management preserves credential issuance, profile download, edit, disable, rotate, revoke and jump-to-policy", async ({
   page,
 }) => {
-  await page.setViewportSize({ width: 1440, height: 920 });
+  await page.setViewportSize({ width: 1440, height: 900 });
   const { deviceActions, pageErrors } = await installPolicyMocks(page);
 
   await page.goto("/_bifrost/policy");
-  await page.getByRole("tab", { name: /Config & Accounts/ }).click();
+  await page.getByRole("tab", { name: /Devices & Accounts/ }).click();
+  await expect(page.getByTestId("accounts-credentials-panel")).toBeVisible();
+  const noRecordPolicyRow = page
+    .getByTestId("accounts-credentials-panel")
+    .locator("table")
+    .nth(1)
+    .getByRole("row")
+    .filter({ hasText: "Demo-Laptop-NoRecord" });
+  await expect(noRecordPolicyRow).toContainText(
+    "No verified physical terminal evidence",
+  );
+
+  await page.getByTestId("account-jump-policy-tuic/demo-tuic-01").click();
+  await expect(page.getByTestId("policy-detail-view")).toBeVisible();
+  await expect(page.getByTestId("policy-dag-view")).toContainText(
+    "tuic/demo-tuic-01",
+  );
+
+  await page.getByRole("tab", { name: /Devices & Accounts/ }).click();
   await page.getByRole("button", { name: /New account$/ }).click();
   const dialog = page.getByRole("dialog");
   await dialog.locator("#name").fill("Guest tablet");
@@ -1190,7 +1367,12 @@ test("device issuance, profile download, edit, disable, rotate and revoke under 
     .click();
   await dialog.locator(".ant-modal-footer .ant-btn-primary").click();
 
-  const row = page.getByRole("row").filter({ hasText: "Guest tablet" });
+  const row = page
+    .getByTestId("accounts-credentials-panel")
+    .locator("table")
+    .first()
+    .getByRole("row")
+    .filter({ hasText: "Guest tablet" });
   await expect(row).toBeVisible();
 
   await row.getByRole("button", { name: /QR & files$/ }).click();

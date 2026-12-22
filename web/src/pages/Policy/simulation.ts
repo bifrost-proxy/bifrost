@@ -3,6 +3,7 @@ import {
   getSetEntries,
   isIpOrCidr,
   matchesHost,
+  resolveStartupBindingGate,
   type DeviceView,
   type HostSimulationResult,
 } from "./model";
@@ -36,12 +37,16 @@ export function simulateDeviceHost(
     };
   }
 
-  if (!device.enabled || device.target === "deny") {
+  const gate = device.managed
+    ? { target: device.target, enabled: device.enabled }
+    : resolveStartupBindingGate(doc, device.protocol, device.id);
+
+  if (!gate.enabled || gate.target === "deny") {
     return {
       host,
       valid: true,
       layer: "gate",
-      layerDetail: !device.enabled ? "disabled" : "deny",
+      layerDetail: !gate.enabled && gate.target !== "deny" ? "disabled" : "deny",
       matchedPattern: null,
       matchedSetId: null,
       matchedGroupId: null,
@@ -59,31 +64,31 @@ export function simulateDeviceHost(
     };
   }
 
-  if (device.target !== "auto") {
+  if (gate.target !== "auto") {
     const validTarget =
-      device.target === "direct" ||
-      device.target === "inherit" ||
-      doc.nodes.some((node) => String(node.id) === device.target);
+      gate.target === "direct" ||
+      gate.target === "inherit" ||
+      doc.nodes.some((node) => String(node.id) === gate.target);
     return {
       host,
       valid: true,
       layer: "gate",
-      layerDetail: device.target,
+      layerDetail: gate.target,
       matchedPattern: null,
       matchedSetId: null,
       matchedGroupId: null,
       matchedRouteIndex: null,
       clientRouteKind:
-        device.target === "inherit" ? "fallback_direct" : "fixed_tunnel",
+        gate.target === "inherit" ? "fallback_direct" : "fixed_tunnel",
       clientDns: "client_default",
       clientDnsSource: null,
       noQuic: null,
       noQuicSource: null,
       ipv4Only: null,
       ipv4OnlySource: null,
-      gatewayTarget: validTarget ? device.target : "deny",
-      unmatched: device.target === "inherit",
-      warnings: device.target === "inherit" ? [] : ["fixed_exit_short_circuit"],
+      gatewayTarget: validTarget ? gate.target : "deny",
+      unmatched: gate.target === "inherit",
+      warnings: gate.target === "inherit" ? [] : ["fixed_exit_short_circuit"],
     };
   }
 
@@ -176,21 +181,63 @@ export function simulateDeviceHost(
   let matchedSet: Entity | null = null;
   let matchedGroup: Entity | null = null;
   let matchedRouteIndex: number | null = null;
+  let policyLocalSet: string | null = null;
+  let policyGatewaySet: string | null = null;
+  let policyTcpSet: string | null = null;
+  let policyFakeipSet: string | null = null;
+  let policyIpv4Set: string | null = null;
+  let anyMatchedRouteHasSrs = false;
 
   for (let index = 0; index < doc.routes.length; index += 1) {
     const route = doc.routes[index];
     const setId = String(route.set ?? "");
     const foundSet = doc.sets.find((item) => String(item.id) === setId);
     if (!foundSet) continue;
-    if (getSetEntries(foundSet).some((entry) => matchesHost(entry, host))) {
+    const entries = getSetEntries(foundSet);
+    const group =
+      doc.groups.find(
+        (item) => String(item.id) === String(route.group ?? ""),
+      ) ?? null;
+    if (
+      matchedRoute === null &&
+      entries.some((entry) => matchesHost(entry, host))
+    ) {
       matchedRoute = route;
       matchedSet = foundSet;
-      matchedGroup =
-        doc.groups.find(
-          (item) => String(item.id) === String(route.group ?? ""),
-        ) ?? null;
+      matchedGroup = group;
       matchedRouteIndex = index;
-      break;
+    }
+    if (
+      !hostIsIp &&
+      entries.some((entry) => !isIpOrCidr(entry) && matchesHost(entry, host))
+    ) {
+      if (foundSet.srs) {
+        anyMatchedRouteHasSrs = true;
+      }
+      const isLocal = group
+        ? String(group.default ?? "auto") === "local"
+        : false;
+      const transportMode = String(route.transport ?? "standard");
+      if (isLocal) {
+        if (policyLocalSet === null) policyLocalSet = setId;
+      } else {
+        if (policyGatewaySet === null) policyGatewaySet = setId;
+        if (
+          (transportMode === "tcp" || transportMode === "fakeip-tcp") &&
+          policyTcpSet === null
+        ) {
+          policyTcpSet = setId;
+        }
+        if (
+          (transportMode === "fakeip" || transportMode === "fakeip-tcp") &&
+          policyFakeipSet === null
+        ) {
+          policyFakeipSet = setId;
+        }
+        if (transportMode === "tcp" && policyIpv4Set === null) {
+          policyIpv4Set = setId;
+        }
+      }
     }
   }
 
@@ -228,7 +275,10 @@ export function simulateDeviceHost(
       gatewayTarget = routeGatewayExit;
     } else {
       clientRouteKind = "tunnel";
-      gatewayTarget = effectiveTarget;
+      const validNodeTarget =
+        effectiveTarget === "direct" ||
+        doc.nodes.some((node) => String(node.id) === effectiveTarget);
+      gatewayTarget = validNodeTarget ? effectiveTarget : "deny";
     }
   } else if (matchedRoute && matchedSet && matchedGroup) {
     layer = "route";
@@ -237,13 +287,15 @@ export function simulateDeviceHost(
     if (hostIsIp) {
       warnings.push("shared_feeds_skip_ip");
       clientRouteKind = "fallback_direct";
-    } else if (routeDefaultExit === "local") {
+    } else if (policyLocalSet !== null) {
       clientRouteKind = "local";
-    } else {
+    } else if (policyGatewaySet !== null) {
       clientRouteKind = "tunnel";
+    } else {
+      clientRouteKind = "fallback_direct";
     }
     gatewayTarget = routeGatewayExit;
-    if (matchedSet.srs) {
+    if (matchedSet.srs || anyMatchedRouteHasSrs) {
       warnings.push("remote_srs_client_only");
     }
   } else {
@@ -253,6 +305,11 @@ export function simulateDeviceHost(
     clientRouteKind = "fallback_direct";
     gatewayTarget = "inherit";
   }
+
+  const stoppedBeforePolicyIpv4 =
+    Boolean(effectiveDns) ||
+    (Boolean(effectiveTarget) && effectiveTarget !== "reject") ||
+    policyLocalSet !== null;
 
   let clientDns = "cn";
   let clientDnsSource: string | null = "default";
@@ -268,37 +325,79 @@ export function simulateDeviceHost(
   } else if (effectiveTarget && effectiveTarget !== "reject") {
     clientDns = "global";
     clientDnsSource = effectiveTargetSource;
-  } else if (matchedRoute && matchedGroup && routeDefaultExit !== "local") {
-    const transportMode = String(matchedRoute.transport ?? "standard");
-    clientDns =
-      transportMode === "fakeip" || transportMode === "fakeip-tcp"
-        ? "fakeip"
-        : "global";
-    clientDnsSource = `route:${String(matchedRoute.set ?? "")}`;
+  } else if (policyLocalSet !== null) {
+    clientDns = "cn";
+    clientDnsSource = `policy-local:${policyLocalSet}`;
+  } else if (policyIpv4Set !== null) {
+    clientDns = "global";
+    clientDnsSource = `policy-ipv4:${policyIpv4Set}`;
+  } else if (policyFakeipSet !== null) {
+    clientDns = "fakeip";
+    clientDnsSource = `policy-fakeip:${policyFakeipSet}`;
+  } else if (policyGatewaySet !== null) {
+    clientDns = "global";
+    clientDnsSource = `policy-gateway:${policyGatewaySet}`;
   }
 
   let finalNoQuic = effectiveNoQuic;
   let finalNoQuicSource = effectiveNoQuicSource;
-  if (finalNoQuic === null && matchedRoute && routeDefaultExit !== "local") {
-    const transportMode = String(matchedRoute.transport ?? "standard");
-    if (transportMode === "tcp" || transportMode === "fakeip-tcp") {
-      finalNoQuic = true;
-      finalNoQuicSource = `route:${String(matchedRoute.set ?? "")}`;
-    }
+  if (
+    finalNoQuic === null &&
+    effectiveTarget !== "local" &&
+    effectiveTarget !== "reject" &&
+    policyTcpSet !== null
+  ) {
+    finalNoQuic = true;
+    finalNoQuicSource = `policy-tcp:${policyTcpSet}`;
   }
 
   let finalIpv4 = effectiveIpv4;
   let finalIpv4Source = effectiveIpv4Source;
   if (
     !hostIsIp &&
-    finalIpv4 === null &&
-    matchedRoute &&
-    routeDefaultExit !== "local"
+    finalIpv4 !== true &&
+    !stoppedBeforePolicyIpv4 &&
+    policyIpv4Set !== null
   ) {
-    const transportMode = String(matchedRoute.transport ?? "standard");
-    if (transportMode === "tcp") {
-      finalIpv4 = true;
-      finalIpv4Source = `route:${String(matchedRoute.set ?? "")}`;
+    finalIpv4 = true;
+    finalIpv4Source = `policy-ipv4:${policyIpv4Set}`;
+  }
+
+  if (!hostIsIp && matchedRoute && matchedGroup) {
+    const gatewayTransport = String(matchedRoute.transport ?? "standard");
+    const routeOverlapDiverged =
+      !effectiveTarget &&
+      policyLocalSet !== null &&
+      policyGatewaySet !== null &&
+      routeDefaultExit !== "local";
+    const expectedFirstRouteDns =
+      routeDefaultExit === "local"
+        ? "cn"
+        : gatewayTransport === "fakeip" || gatewayTransport === "fakeip-tcp"
+          ? "fakeip"
+          : "global";
+    const dnsOverlapDiverged =
+      !effectiveDns &&
+      !effectiveTarget &&
+      clientDns !== expectedFirstRouteDns;
+    const quicOverlapDiverged =
+      effectiveNoQuic === null &&
+      effectiveTarget !== "local" &&
+      effectiveTarget !== "reject" &&
+      finalNoQuic === true &&
+      (routeDefaultExit === "local" ||
+        (gatewayTransport !== "tcp" && gatewayTransport !== "fakeip-tcp"));
+    const ipv4OverlapDiverged =
+      effectiveIpv4 !== true &&
+      finalIpv4 === true &&
+      (routeDefaultExit === "local" || gatewayTransport !== "tcp");
+    if (
+      routeOverlapDiverged ||
+      dnsOverlapDiverged ||
+      quicOverlapDiverged ||
+      ipv4OverlapDiverged
+    ) {
+      warnings.push("shared_feed_overlap_precedence");
     }
   }
 

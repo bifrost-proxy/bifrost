@@ -27,6 +27,7 @@ interface OverviewTraceProps {
   doc: Policy;
   publishedRevision: number;
   dirty: boolean;
+  showRaw?: boolean;
   deviceViews: DeviceView[];
   overviewStats: PolicyOverviewStats;
   observed: Observed | undefined;
@@ -43,6 +44,7 @@ export default function OverviewTrace({
   doc,
   publishedRevision,
   dirty,
+  showRaw = false,
   deviceViews,
   overviewStats,
   observed,
@@ -579,6 +581,7 @@ export default function OverviewTrace({
 
       <Modal
         open={guideModal !== null}
+        rootClassName={`policy-theme-scope${showRaw ? " policy-show-raw" : ""}`}
         onCancel={() => setGuideModal(null)}
         title={
           guideModal?.kind === "unconfirmed"

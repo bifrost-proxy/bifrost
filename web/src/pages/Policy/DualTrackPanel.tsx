@@ -29,6 +29,7 @@ const WARNING_KEY_MAP: Record<string, TranslationKey> = {
   fixed_exit_short_circuit: "policy.dual.simWarnFixed",
   shared_feeds_skip_ip: "policy.dual.simWarnSharedIp",
   remote_srs_client_only: "policy.dual.simWarnSrs",
+  shared_feed_overlap_precedence: "policy.dual.simWarnFeedOverlap",
   shared_only_account_override_risk: "policy.dual.simWarnSharedOnly",
   version_mixed_drift: "policy.dual.simWarnMixed",
   listener_blocked_stale_cache: "policy.dual.simWarnBlocked",

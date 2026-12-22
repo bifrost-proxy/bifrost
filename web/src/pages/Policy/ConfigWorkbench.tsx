@@ -143,6 +143,8 @@ export default function ConfigWorkbench({
     if (collectionKey === "routes" && !item.transport) {
       item.transport = "standard";
     }
+    form.resetFields();
+    form.setFieldsValue(item);
     setEditInitialValues(item);
     setEditIndex(index);
   }
@@ -563,6 +565,7 @@ export default function ConfigWorkbench({
 
       <Modal
         title={t(`policy.config.${section}` as TranslationKey)}
+        rootClassName="policy-theme-scope"
         open={editIndex !== undefined}
         onCancel={() => setEditIndex(undefined)}
         onOk={() => form.submit()}

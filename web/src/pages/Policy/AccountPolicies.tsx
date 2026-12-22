@@ -347,6 +347,7 @@ export default function AccountPolicies({
       />
       <Modal
         title={text}
+        rootClassName="policy-theme-scope"
         width={780}
         open={editing !== undefined}
         onCancel={() => setEditing(undefined)}

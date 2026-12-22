@@ -46,6 +46,33 @@ export const ALL_ROLES: readonly RoleMeta[] = [
   ...ACCOUNT_ROLES,
 ];
 
+const STARTUP_FEED_PROTOCOLS = new Set(["tuic", "trojan", "ss", "hysteria2"]);
+
+export function resolveStartupBindingGate(
+  doc: Policy,
+  protocol: string,
+  id: string,
+): { target: string; enabled: boolean; binding: Entity | null } {
+  if (!id) {
+    return { target: "inherit", enabled: true, binding: null };
+  }
+  const binding =
+    doc.bindings.find(
+      (item) =>
+        String(item.protocol ?? "") === protocol &&
+        String(item.user ?? "") === id,
+    ) ?? null;
+  const target =
+    binding && typeof binding.target === "string" && binding.target
+      ? binding.target
+      : "inherit";
+  return {
+    target,
+    enabled: target !== "deny",
+    binding,
+  };
+}
+
 export type AttentionKind =
   | "listener_blocked"
   | "version_mixed"
@@ -620,11 +647,25 @@ export function buildDeviceViews(
       seenIdentities.add(identityKey);
     }
     const binding = device.id ? bindingsByIdentity.get(identityKey) : undefined;
-    const resolvedName =
-      device.name ||
-      (binding && typeof binding.device === "string" && binding.device) ||
-      device.id ||
-      "";
+    const startupGate = device.managed
+      ? null
+      : resolveStartupBindingGate(doc, device.protocol, device.id);
+    const resolvedTarget = startupGate ? startupGate.target : device.target;
+    const resolvedEnabled = startupGate ? startupGate.enabled : device.enabled;
+    const resolvedName = device.managed
+      ? device.name || device.id || ""
+      : (binding && typeof binding.device === "string" && binding.device) ||
+        device.id ||
+        "";
+    const resolvedExportBlocked: Device["export_blocked"] = device.managed
+      ? device.export_blocked
+      : device.export_blocked === "missing_credentials" ||
+          device.export_blocked === "conflict"
+        ? device.export_blocked
+        : resolvedTarget === "auto" &&
+            STARTUP_FEED_PROTOCOLS.has(device.protocol)
+          ? null
+          : "requires_auto";
     rows.push(
       makeView({
         rowKey,
@@ -633,15 +674,15 @@ export function buildDeviceViews(
         protocol: device.protocol,
         name: resolvedName,
         managed: device.managed,
-        target: device.target,
-        enabled: device.enabled,
+        target: resolvedTarget,
+        enabled: resolvedEnabled,
         available: device.available,
         online: device.online,
         last: device.last,
         ip: device.ip,
         up: device.up,
         down: device.down,
-        exportBlocked: device.export_blocked,
+        exportBlocked: resolvedExportBlocked,
       }),
     );
   }

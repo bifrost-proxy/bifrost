@@ -681,4 +681,256 @@ describe("Policy model layered simulation, impact lookup and diff", () => {
     expect(canConfirmRollbackTarget({ ...base, dirty: true })).toBe(false);
     expect(canConfirmRollbackTarget({ ...base, busy: true })).toBe(false);
   });
+
+  it("resolves startup-account draft binding changes (deny, fixed, removal) without overwriting managed registry targets", () => {
+    const startupAccounts: Accounts = {
+      revision: 6,
+      listeners: [
+        { protocol: "tuic", host: "127.0.0.1", port: 8446, supported: true },
+      ],
+      rows: [
+        {
+          id: "startup-tuic-01",
+          protocol: "tuic",
+          name: "Startup-Phone",
+          target: "auto",
+          managed: false,
+          export_blocked: null,
+          enabled: true,
+          available: true,
+          online: true,
+          last: 1700000000,
+          ip: "198.51.100.10",
+          up: 10,
+          down: 20,
+        },
+        {
+          id: "managed-tuic-01",
+          protocol: "tuic",
+          name: "Managed-Phone",
+          target: "auto",
+          managed: true,
+          export_blocked: null,
+          enabled: true,
+          available: true,
+          online: true,
+          last: 1700000000,
+          ip: "198.51.100.11",
+          up: 10,
+          down: 20,
+        },
+      ],
+    };
+
+    const denyDraft: Policy = {
+      ...structuredClone(doc),
+      bindings: [
+        {
+          protocol: "tuic",
+          user: "startup-tuic-01",
+          target: "deny",
+          device: "Startup-Phone",
+        },
+        {
+          protocol: "tuic",
+          user: "managed-tuic-01",
+          target: "deny",
+          device: "Ignored-For-Managed",
+        },
+      ],
+    };
+    const denyViews = buildDeviceViews(
+      denyDraft,
+      12,
+      startupAccounts,
+      undefined,
+      undefined,
+    );
+    const deniedStartup = denyViews.find(
+      (item) => item.id === "startup-tuic-01",
+    )!;
+    expect(deniedStartup.target).toBe("deny");
+    expect(deniedStartup.enabled).toBe(false);
+    expect(deniedStartup.exportBlocked).toBe("requires_auto");
+    expect(deniedStartup.attentionKind).toBe("fixed_or_disabled");
+    const deniedSim = simulateDeviceHost(
+      denyDraft,
+      deniedStartup,
+      "chat.ai.example",
+    );
+    expect(deniedSim.layer).toBe("gate");
+    expect(deniedSim.clientRouteKind).toBe("blocked");
+    expect(deniedSim.gatewayTarget).toBe("deny");
+
+    const managedUnchanged = denyViews.find(
+      (item) => item.id === "managed-tuic-01",
+    )!;
+    expect(managedUnchanged.target).toBe("auto");
+    expect(managedUnchanged.enabled).toBe(true);
+    expect(managedUnchanged.name).toBe("Managed-Phone");
+
+    const removedBindingDraft: Policy = {
+      ...structuredClone(doc),
+      bindings: [],
+    };
+    const removedViews = buildDeviceViews(
+      removedBindingDraft,
+      12,
+      startupAccounts,
+      undefined,
+      undefined,
+    );
+    const unboundStartup = removedViews.find(
+      (item) => item.id === "startup-tuic-01",
+    )!;
+    expect(unboundStartup.target).toBe("inherit");
+    expect(unboundStartup.enabled).toBe(true);
+    expect(unboundStartup.exportBlocked).toBe("requires_auto");
+    const unboundSim = simulateDeviceHost(
+      removedBindingDraft,
+      unboundStartup,
+      "chat.ai.example",
+    );
+    expect(unboundSim.layer).toBe("gate");
+    expect(unboundSim.clientRouteKind).toBe("fallback_direct");
+    expect(unboundSim.gatewayTarget).toBe("inherit");
+    expect(unboundSim.unmatched).toBe(true);
+  });
+
+  it("evaluates client sing-box feed precedence independently from gateway first-match order on overlapping shared sets", () => {
+    const overlapDoc: Policy = {
+      ...structuredClone(doc),
+      sets: [
+        { id: "set-gw-first", entries: ["overlap.example.org"], srs: null },
+        { id: "set-local-second", entries: ["overlap.example.org"], srs: null },
+        {
+          id: "set-fakeip-first",
+          entries: ["transport.example.org"],
+          srs: null,
+        },
+        { id: "set-tcp-second", entries: ["transport.example.org"], srs: null },
+      ],
+      routes: [
+        { set: "set-gw-first", group: "g-asia", transport: "standard" },
+        { set: "set-local-second", group: "g-local", transport: "standard" },
+        { set: "set-fakeip-first", group: "g-jp", transport: "fakeip" },
+        { set: "set-tcp-second", group: "g-asia", transport: "tcp" },
+      ],
+      assignments: [],
+    };
+    const overlapViews = buildDeviceViews(
+      overlapDoc,
+      12,
+      accounts,
+      undefined,
+      undefined,
+    );
+    const phone = overlapViews.find((item) => item.id === "demo-tuic-01")!;
+
+    const routeSim = simulateDeviceHost(
+      overlapDoc,
+      phone,
+      "overlap.example.org",
+    );
+    expect(routeSim.gatewayTarget).toBe("sg-edge");
+    expect(routeSim.matchedSetId).toBe("set-gw-first");
+    expect(routeSim.clientRouteKind).toBe("local");
+    expect(routeSim.clientDns).toBe("cn");
+    expect(routeSim.warnings).toContain("shared_feed_overlap_precedence");
+
+    const transportSim = simulateDeviceHost(
+      overlapDoc,
+      phone,
+      "transport.example.org",
+    );
+    expect(transportSim.gatewayTarget).toBe("jp-relay");
+    expect(transportSim.matchedSetId).toBe("set-fakeip-first");
+    expect(transportSim.clientRouteKind).toBe("tunnel");
+    expect(transportSim.clientDns).toBe("global");
+    expect(transportSim.ipv4Only).toBe(true);
+    expect(transportSim.noQuic).toBe(true);
+    expect(transportSim.warnings).toContain("shared_feed_overlap_precedence");
+
+    const accountLocalOverTcpDoc: Policy = {
+      ...structuredClone(overlapDoc),
+      assignments: [
+        {
+          protocol: "tuic",
+          user: "demo-tuic-01",
+          plan: null,
+          rules: [{ pattern: "transport.example.org", target: "local" }],
+        },
+      ],
+    };
+    const localViews = buildDeviceViews(
+      accountLocalOverTcpDoc,
+      12,
+      accounts,
+      undefined,
+      undefined,
+    );
+    const localPhone = localViews.find((item) => item.id === "demo-tuic-01")!;
+    const localOverTcpSim = simulateDeviceHost(
+      accountLocalOverTcpDoc,
+      localPhone,
+      "transport.example.org",
+    );
+    expect(localOverTcpSim.clientRouteKind).toBe("local");
+    expect(localOverTcpSim.noQuic).toBeNull();
+  });
+
+  it("reports dropped inherited plan patterns when deleting an assignment with empty own rules", () => {
+    const baseWithInheritedPlan: Policy = {
+      ...structuredClone(doc),
+      plans: [
+        {
+          id: "private-plan",
+          rules: [
+            {
+              pattern: "private.example.org",
+              target: "sg-edge",
+              dns: "global",
+            },
+          ],
+        },
+      ],
+      assignments: [
+        {
+          protocol: "tuic",
+          user: "demo-tuic-01",
+          plan: "private-plan",
+          rules: [],
+        },
+      ],
+    };
+    const afterDelete: Policy = {
+      ...structuredClone(baseWithInheritedPlan),
+      assignments: [],
+    };
+    const afterViews = buildDeviceViews(
+      afterDelete,
+      12,
+      accounts,
+      observed,
+      undefined,
+    );
+    const diff = computePolicyDiff(
+      baseWithInheritedPlan,
+      afterDelete,
+      afterViews,
+    );
+    expect(
+      diff.droppedPatterns.some(
+        (entry) =>
+          entry.pattern === "private.example.org" &&
+          entry.sourceSection === "assignments" &&
+          entry.sourceId === "tuic/demo-tuic-01",
+      ),
+    ).toBe(true);
+    const phoneImpact = diff.deviceImpacts.find(
+      (entry) => entry.device.id === "demo-tuic-01",
+    );
+    expect(phoneImpact?.status).toBe("affected");
+    expect(phoneImpact?.droppedPatterns).toContain("private.example.org");
+  });
 });

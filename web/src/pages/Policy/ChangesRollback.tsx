@@ -250,6 +250,7 @@ interface ChangesRollbackProps {
   busy: boolean;
   deviceViews: DeviceView[];
   initialMode?: "draft" | "rollback";
+  viewingScopeLabel?: string;
   onValidate: () => Promise<void>;
   onPublish: () => Promise<void>;
   onDiscard: () => void;
@@ -264,6 +265,7 @@ export default function ChangesRollback({
   busy,
   deviceViews,
   initialMode,
+  viewingScopeLabel,
   onValidate,
   onPublish,
   onDiscard,
@@ -431,6 +433,25 @@ export default function ChangesRollback({
       </div>
 
       <div className="policy-panel-body" aria-live="polite">
+        <Alert
+          type="info"
+          showIcon
+          style={{ marginBottom: 14 }}
+          data-testid="policy-global-scope-notice"
+          title={t("policy.changes.globalScopeTitle")}
+          description={
+            <Flex vertical gap={2}>
+              <span>{t("policy.changes.globalScopeDesc")}</span>
+              {viewingScopeLabel && (
+                <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+                  {t("policy.changes.globalScopeViewing", {
+                    scope: viewingScopeLabel,
+                  })}
+                </Typography.Text>
+              )}
+            </Flex>
+          }
+        />
         {mode === "draft" ? (
           !dirty || !draftDiff.hasChanges ? (
             <Empty description={t("policy.changes.noDraftChanges")}>
