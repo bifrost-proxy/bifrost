@@ -299,4 +299,53 @@ describe.each(["light", "dark"] as const)("Policy Devices (%s)", (appearance) =>
       vi.useRealTimers();
     }
   });
+
+  it("clears the previous QR profile while switching to another candidate IP", async () => {
+    let resolveSecond!: (value: Profile) => void;
+    const pendingSecond = new Promise<Profile>((resolve) => {
+      resolveSecond = resolve;
+    });
+    const secondProfile: Profile = {
+      config: { outbounds: [{ tag: "gateway", server: "192.168.8.68" }] },
+      bpf: "AwH/",
+      frames: ["frame-second-1", "frame-second-2", "frame-second-3"],
+    };
+
+    devicesMock.mockResolvedValue(baseAccounts);
+    exportDeviceMock
+      .mockResolvedValueOnce(sampleProfile)
+      .mockReturnValueOnce(pendingSecond);
+
+    await renderDevices();
+    const qrButton = Array.from(document.querySelectorAll("button")).find(
+      (btn) => btn.textContent?.includes("QR & files"),
+    );
+    await act(async () => {
+      qrButton!.click();
+    });
+    await flush();
+
+    expect(document.body.textContent).toContain("1 / 2");
+    expect(document.body.textContent).toContain("Download .bpf");
+
+    const secondaryIpButton = document.querySelector<HTMLButtonElement>(
+      '[data-testid="device-export-host-option-192.168.8.68"]',
+    );
+    await act(async () => {
+      secondaryIpButton!.click();
+    });
+    await flush();
+
+    expect(document.body.textContent).not.toContain("Download .bpf");
+    expect(document.body.textContent).not.toContain("1 / 2");
+    expect(document.body.textContent).toContain("Generating QR code...");
+
+    await act(async () => {
+      resolveSecond(secondProfile);
+    });
+    await flush();
+
+    expect(document.body.textContent).toContain("1 / 3");
+    expect(document.body.textContent).toContain("Download .bpf");
+  });
 });

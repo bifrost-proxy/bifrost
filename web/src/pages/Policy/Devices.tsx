@@ -100,6 +100,7 @@ function ImportProfile({
       const requestId = ++exportSeq.current;
       setLoading(true);
       setError("");
+      setProfile(undefined);
       try {
         const nextProfile = await exportDevice(revision, row, trimmed);
         if (exportSeq.current !== requestId) return;
@@ -124,6 +125,7 @@ function ImportProfile({
     const requestId = ++exportSeq.current;
     setLoading(true);
     setError("");
+    setProfile(undefined);
     void exportDevice(revision, row, initialAutoServer)
       .then((nextProfile) => {
         if (cancelled || exportSeq.current !== requestId) return;
