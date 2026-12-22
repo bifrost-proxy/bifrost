@@ -22,8 +22,25 @@ mod unix_tests {
     }
 
     fn free_loopback_port() -> u16 {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        listener.local_addr().unwrap().port()
+        use std::collections::HashSet;
+        use std::net::UdpSocket;
+        use std::sync::{Mutex, OnceLock};
+
+        static ALLOCATED: OnceLock<Mutex<HashSet<u16>>> = OnceLock::new();
+        let allocated = ALLOCATED.get_or_init(|| Mutex::new(HashSet::new()));
+        let mut guard = allocated.lock().unwrap_or_else(|e| e.into_inner());
+        for _ in 0..128 {
+            let tcp = TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = tcp.local_addr().unwrap().port();
+            if guard.contains(&port) {
+                continue;
+            }
+            if UdpSocket::bind(("127.0.0.1", port)).is_ok() {
+                guard.insert(port);
+                return port;
+            }
+        }
+        panic!("failed to allocate an unused loopback TCP+UDP port");
     }
 
     #[test]
