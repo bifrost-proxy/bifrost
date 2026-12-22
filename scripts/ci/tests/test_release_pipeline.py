@@ -27,8 +27,10 @@ class Assets(unittest.TestCase):
             file.parent.mkdir(exist_ok=True)
             file.write_bytes(rel.name.encode())
             digest = hashlib.sha256(file.read_bytes()).hexdigest()
+            # Git Bash uses the sha256sum binary marker for Windows ZIPs.
+            marker = "*" if file.suffix == ".zip" else " "
             file.with_name(file.name + ".sha256").write_bytes(
-                f"{digest}  {file.name}\r\n".encode()
+                f"{digest} {marker}{file.name}\r\n".encode()
             )
 
     def collect(self):

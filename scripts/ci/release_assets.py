@@ -24,6 +24,12 @@ def expected(tag):
             yield Path(f"desktop-{target}", f"bifrost-desktop-{tag}-{target}.{ext}")
 
 
+def verify_checksum(record, digest, name):
+    # GNU sha256sum marks binary mode with "*" (notably in Windows Git Bash).
+    if record.rstrip("\r\n") not in (f"{digest}  {name}", f"{digest} *{name}"):
+        raise ValueError(f"Incorrect checksum or filename: {name}")
+
+
 def collect(tag, source, destination):
     digests = {}
     for relative in expected(tag):
@@ -33,8 +39,7 @@ def collect(tag, source, destination):
         with path.open("rb") as file:
             digest = hashlib.file_digest(file, "sha256").hexdigest()
         checksum = path.with_name(path.name + ".sha256")
-        if checksum.read_text().split() != [digest, path.name]:
-            raise ValueError(f"Incorrect checksum or filename: {checksum}")
+        verify_checksum(checksum.read_text(), digest, path.name)
         digests[path.name] = digest
 
     destination.mkdir()
