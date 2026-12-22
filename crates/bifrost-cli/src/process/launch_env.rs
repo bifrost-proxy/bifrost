@@ -257,7 +257,7 @@ pub fn resolve_pid_service_manager(
     #[cfg(target_os = "linux")]
     {
         let cgroup = fs::read_to_string(format!("/proc/{pid}/cgroup")).ok();
-        return detect_systemd_from(None, cgroup.as_deref());
+        detect_systemd_from(None, cgroup.as_deref())
     }
     #[cfg(not(target_os = "linux"))]
     {
