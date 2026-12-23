@@ -103,8 +103,11 @@ impl Session {
             routing::Next::Relay(up, n) => (up, n),
             routing::Next::Inspect(http) => return http.tcp(stream).await,
         };
+        // Use 64 KiB directional buffers so high-BDP QUIC streams (e.g. TUIC uploads
+        // immediately after large downloads) drain Quinn receive windows promptly
+        // and send timely MAX_STREAM_DATA updates without stalling on 16 KiB copies.
         let (up, down) =
-            copy_bidirectional_with_sizes(&mut stream, &mut upstream, 16384, 16384).await?;
+            copy_bidirectional_with_sizes(&mut stream, &mut upstream, 65536, 65536).await?;
         tracing::debug!(
             protocol = self.protocol,
             uploaded = up + prefix,

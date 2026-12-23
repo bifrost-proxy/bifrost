@@ -17,6 +17,8 @@ pub struct QuicTuning {
     pub auto_cubic_max_rtt_ms: u32,
     pub bbr_initial_window_bytes: u32,
     pub send_window_bytes: u32,
+    pub stream_receive_window_bytes: u32,
+    pub receive_window_bytes: u32,
     pub initial_rtt_ms: u32,
     pub packet_threshold: u32,
     pub time_threshold_permille: u32,
@@ -31,6 +33,8 @@ impl Default for QuicTuning {
             auto_cubic_max_rtt_ms: 5,
             bbr_initial_window_bytes: 240_000,
             send_window_bytes: 10_000_000,
+            stream_receive_window_bytes: 4_194_304,
+            receive_window_bytes: 16_777_216,
             initial_rtt_ms: 333,
             packet_threshold: 3,
             time_threshold_permille: 1125,
@@ -50,6 +54,16 @@ impl QuicTuning {
         }
         if !(16_384..=67_108_864).contains(&self.send_window_bytes) {
             return Err("send_window_bytes must be 16384..67108864");
+        }
+        if !(65_536..=33_554_432).contains(&self.stream_receive_window_bytes) {
+            return Err("stream_receive_window_bytes must be 65536..33554432");
+        }
+        if !(262_144..=134_217_728).contains(&self.receive_window_bytes)
+            || self.receive_window_bytes < self.stream_receive_window_bytes
+        {
+            return Err(
+                "receive_window_bytes must be 262144..134217728 and >= stream_receive_window_bytes",
+            );
         }
         if !(1..=5000).contains(&self.initial_rtt_ms) {
             return Err("initial_rtt_ms must be 1..5000");
@@ -104,6 +118,8 @@ mod tests {
             "auto_cubic_max_rtt_ms",
             "bbr_initial_window_bytes",
             "send_window_bytes",
+            "stream_receive_window_bytes",
+            "receive_window_bytes",
             "initial_rtt_ms",
             "packet_threshold",
             "time_threshold_permille",

@@ -14,6 +14,10 @@ Each Hysteria 2 or TUIC listener takes its own snapshot from `[vpn.quic.hysteria
 
 `GET /_bifrost/api/config/vpn/quic` returns both snapshots without credentials. A PUT checks the client's previous snapshot for the selected protocol, validates a partial update and checks the stored pair again under the configuration write lock. A stale write fails with 409. The file is saved before publication. Rebinding ports changes only ports so that an intervening tuning update survives. Run the [live configuration test](../e2e-tests/tests/test_quic_tuning.py) with the client and candidate paths below.
 
+### Receive windows and upload-after-download fairness
+
+`QuicTuning` exposes explicit `stream_receive_window_bytes` (default 4 MiB, range 64 KiB–32 MiB) and `receive_window_bytes` (default 16 MiB, range 256 KiB–128 MiB, must be `>= stream_receive_window_bytes`), applied to Quinn's `TransportConfig` alongside `send_fairness(true)`. The bidirectional TCP tunnel copy buffer uses 64 KiB per direction (up from 16 KiB) so upload streams opened immediately after sustained downloads on the same TUIC/Hysteria 2 connection drain Quinn receive buffers and issue `MAX_STREAM_DATA` updates promptly without stalling on high-BDP paths. Run `cargo test -p bifrost-proxy tuic_upload_after_download_same_connection_regression` and `python3 e2e-tests/tests/benchmark_tuic_upload_after_download.py` for regression and cross-environment validation.
+
 ## Optional HTTP/3 resource and QUIC diagnostics
 
 The Hysteria listener reuses its existing Quinn endpoint, certificate rotation and h3 parser. The first request fixes the connection mode. Only a successful Hysteria POST with one valid credential receives 233 and can enter the existing account and relay path. An optional `BIFROST_HYSTERIA2_WEB_HTML` snapshot enables a read-only response for the exact listener authority. The request gate discards credentials, cookies, query strings and private routes. The responder sees only immutable bytes and a HEAD flag or a miss. The visitor loop never creates a session, processes datagrams or attempts authentication again. Without the snapshot the original rejection path remains in effect.
