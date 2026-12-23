@@ -1,7 +1,8 @@
 //! Authenticated UDP transports. Only decoded TCP streams and UDP messages
 //! enter the same rule resolver used by the other encrypted listeners.
-mod packet;
+pub(crate) mod packet;
 pub(crate) mod quic;
+pub(crate) mod quic_client;
 pub(crate) mod wireguard;
 
 use super::routing::{self, DatagramRouter};
@@ -103,8 +104,11 @@ impl Session {
             routing::Next::Relay(up, n) => (up, n),
             routing::Next::Inspect(http) => return http.tcp(stream).await,
         };
+        // Use 64 KiB directional buffers so high-BDP QUIC streams (e.g. TUIC uploads
+        // immediately after large downloads) drain Quinn receive windows promptly
+        // and send timely MAX_STREAM_DATA updates without stalling on 16 KiB copies.
         let (up, down) =
-            copy_bidirectional_with_sizes(&mut stream, &mut upstream, 16384, 16384).await?;
+            copy_bidirectional_with_sizes(&mut stream, &mut upstream, 65536, 65536).await?;
         tracing::debug!(
             protocol = self.protocol,
             uploaded = up + prefix,
@@ -112,6 +116,72 @@ impl Session {
             "UDP tunnel TCP stream closed"
         );
         Ok(())
+    }
+    async fn tcp_metered(
+        &self,
+        stream: impl AsyncRead + AsyncWrite + Unpin + Send + 'static,
+        dest: Address,
+        hy2: bool,
+        metrics: Option<bifrost_admin::vpn::quic_metrics::QuicConnectionHandle>,
+    ) -> io::Result<()> {
+        let Some(handle) = metrics else {
+            return self.tcp(stream, dest, hy2).await;
+        };
+        let _stream_guard = handle.enter_stream();
+        let metered = QuicMeteredStream {
+            inner: stream,
+            handle,
+        };
+        self.tcp(metered, dest, hy2).await
+    }
+}
+
+struct QuicMeteredStream<S> {
+    inner: S,
+    handle: bifrost_admin::vpn::quic_metrics::QuicConnectionHandle,
+}
+
+impl<S: AsyncRead + Unpin> AsyncRead for QuicMeteredStream<S> {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<io::Result<()>> {
+        let before = buf.filled().len();
+        let res = std::pin::Pin::new(&mut self.inner).poll_read(cx, buf);
+        let read = buf.filled().len().saturating_sub(before);
+        if read > 0 {
+            self.handle.add_payload_bytes(read as u64, 0);
+        }
+        res
+    }
+}
+
+impl<S: AsyncWrite + Unpin> AsyncWrite for QuicMeteredStream<S> {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<io::Result<usize>> {
+        let res = std::pin::Pin::new(&mut self.inner).poll_write(cx, buf);
+        if let std::task::Poll::Ready(Ok(n)) = &res {
+            if *n > 0 {
+                self.handle.add_payload_bytes(0, *n as u64);
+            }
+        }
+        res
+    }
+    fn poll_flush(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_flush(cx)
+    }
+    fn poll_shutdown(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_shutdown(cx)
     }
 }
 
@@ -138,7 +208,11 @@ impl<K: Copy + Eq + Hash + Send + 'static> Flows<K> {
     fn remove(&mut self, key: K) {
         self.map.retain(|(id, _), _| *id != key);
     }
-    fn forward(&mut self, s: &Session, key: K, addr: Address, data: Vec<u8>) {
+    fn active_len(&self) -> u32 {
+        self.tasks.len().min(u32::MAX as usize) as u32
+    }
+    /// Returns `true` if the datagram was accepted, `false` if dropped due to queue overflow or flow cap.
+    fn forward(&mut self, s: &Session, key: K, addr: Address, data: Vec<u8>) -> bool {
         while let Some(result) = self.tasks.try_join_next() {
             if !matches!(result, Ok(Ok(()))) {
                 tracing::debug!(protocol = s.protocol, "UDP flow stopped");
@@ -146,18 +220,18 @@ impl<K: Copy + Eq + Hash + Send + 'static> Flows<K> {
         }
         let tuple = (key, addr.clone());
         if let Some(tx) = self.map.get(&tuple).filter(|tx| !tx.is_closed()) {
-            let _ = tx.try_send(data);
-            return;
+            return tx.try_send(data).is_ok();
         }
         self.map.retain(|_, tx| !tx.is_closed());
         if self.tasks.len() >= MAX_FLOWS {
-            return;
+            return false;
         }
         let (tx, rx) = mpsc::channel(16);
-        let _ = tx.try_send(data);
+        let accepted = tx.try_send(data).is_ok();
         self.map.insert(tuple, tx);
         self.tasks
             .spawn(relay(s.clone(), key, addr, rx, self.tx.clone()));
+        accepted
     }
 }
 

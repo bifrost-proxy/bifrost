@@ -1,0 +1,648 @@
+//! Production Hysteria 2 and TUIC v5 upstream QUIC client with pooled connections,
+//! TCP stream opening, and UDP relay (native QUIC datagram or TUIC reliable uni-stream).
+//!
+//! Connection pool entries are isolated by `(protocol, endpoint, server_name,
+//! credential_fingerprint, ca_fingerprint, tuning_fingerprint)` so changing credentials,
+//! TLS roots, or transport config immediately stops reusing old connections.
+
+use super::{packet, quic::transport as quic_transport, HANDSHAKE};
+use crate::proxy::encrypted::{target as parse_target, UdpFlow};
+use crate::UpstreamFeedback;
+use bifrost_core::{BifrostError, Result};
+use bytes::Bytes;
+use quinn::{Connection, Endpoint, RecvStream, SendStream};
+use rustls::pki_types::{pem::PemObject, CertificateDer};
+use sha2::{Digest, Sha256};
+use shadowsocks::relay::socks5::Address;
+use std::{
+    collections::HashMap,
+    io,
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
+    pin::Pin,
+    sync::{
+        atomic::{AtomicU32, Ordering},
+        Arc, LazyLock,
+    },
+    task::{Context, Poll},
+    time::{Duration, Instant},
+};
+use tokio::{
+    io::{AsyncRead, AsyncWrite, ReadBuf},
+    sync::{Mutex, Notify},
+    time::timeout,
+};
+use uuid::Uuid;
+
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+const BACKOFF_BASE: Duration = Duration::from_millis(250);
+const BACKOFF_MAX: Duration = Duration::from_secs(8);
+const MAX_TUIC_FRAME: usize = 10 + 259 + u16::MAX as usize;
+const MAX_UDP_PENDING_BYTES: usize = 65507;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum QuicUpstreamProtocol {
+    Hysteria2,
+    Tuic,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum TuicUdpRelayMode {
+    Native,
+    Quic,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct QuicUpstreamSpec {
+    pub protocol: QuicUpstreamProtocol,
+    pub host: String,
+    pub port: u16,
+    pub server_name: String,
+    pub uuid: Option<Uuid>,
+    pub password: String,
+    pub ca_pem: Option<String>,
+    pub udp_relay_mode: TuicUdpRelayMode,
+    pub tuning: bifrost_storage::QuicTuning,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct PoolKey {
+    protocol: QuicUpstreamProtocol,
+    host: String,
+    port: u16,
+    server_name: String,
+    cred_hash: [u8; 32],
+    ca_hash: [u8; 32],
+    tuning_hash: [u8; 32],
+}
+
+impl QuicUpstreamSpec {
+    fn pool_key(&self) -> PoolKey {
+        let mut ch = Sha256::new();
+        if let Some(u) = self.uuid {
+            ch.update(u.as_bytes());
+        }
+        ch.update(b":");
+        ch.update(self.password.as_bytes());
+
+        let mut cah = Sha256::new();
+        if let Some(pem) = &self.ca_pem {
+            cah.update(pem.as_bytes());
+        }
+
+        let mut th = Sha256::new();
+        if let Ok(bytes) = serde_json::to_vec(&self.tuning) {
+            th.update(&bytes);
+        }
+
+        PoolKey {
+            protocol: self.protocol,
+            host: self.host.clone(),
+            port: self.port,
+            server_name: self.server_name.clone(),
+            cred_hash: ch.finalize().into(),
+            ca_hash: cah.finalize().into(),
+            tuning_hash: th.finalize().into(),
+        }
+    }
+}
+
+/// Bidirectional stream over an upstream Hysteria 2 or TUIC v5 QUIC connection.
+#[derive(Debug)]
+pub(crate) struct QuicClientStream {
+    recv: RecvStream,
+    send: SendStream,
+}
+
+impl QuicClientStream {
+    fn new(send: SendStream, recv: RecvStream) -> Self {
+        Self { recv, send }
+    }
+}
+
+impl AsyncRead for QuicClientStream {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.recv).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for QuicClientStream {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.send)
+            .poll_write(cx, buf)
+            .map_err(io::Error::from)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.send).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.send).poll_shutdown(cx)
+    }
+}
+
+type H3ClientKeepalive = (
+    h3::client::Connection<h3_quinn::Connection, Bytes>,
+    h3::client::SendRequest<h3_quinn::OpenStreams, Bytes>,
+);
+
+struct PooledConnection {
+    _endpoint: Endpoint,
+    connection: Connection,
+    _h3: Option<H3ClientKeepalive>,
+    last_used: Mutex<Instant>,
+    next_assoc: AtomicU32,
+}
+
+impl PooledConnection {
+    fn is_usable(&self) -> bool {
+        self.connection.close_reason().is_none()
+            && self
+                .last_used
+                .try_lock()
+                .map_or(true, |t| t.elapsed() < POOL_IDLE_TIMEOUT)
+    }
+
+    async fn touch(&self) {
+        *self.last_used.lock().await = Instant::now();
+    }
+
+    fn next_assoc_id(&self) -> u32 {
+        self.next_assoc.fetch_add(1, Ordering::Relaxed).max(1)
+    }
+}
+
+#[derive(Default)]
+struct PoolEntry {
+    conn: Option<Arc<PooledConnection>>,
+    connecting: Option<Arc<Notify>>,
+    failures: u32,
+    backoff_until: Option<Instant>,
+}
+
+static POOL: LazyLock<Mutex<HashMap<PoolKey, PoolEntry>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// Drop all pooled upstream QUIC connections (e.g. on config reload or rollback).
+#[allow(dead_code)]
+pub(crate) async fn clear_pool() {
+    let mut guard = POOL.lock().await;
+    for (_, entry) in guard.drain() {
+        if let Some(c) = entry.conn {
+            c.connection.close(0u32.into(), b"pool_cleared");
+        }
+    }
+}
+
+fn build_client_config(spec: &QuicUpstreamSpec) -> Result<quinn::ClientConfig> {
+    crate::ensure_crypto_provider();
+    let mut roots = rustls::RootCertStore::empty();
+    if let Some(pem) = &spec.ca_pem {
+        let mut loaded = 0usize;
+        for cert in CertificateDer::pem_slice_iter(pem.as_bytes()) {
+            let der =
+                cert.map_err(|e| BifrostError::Tls(format!("Invalid upstream CA PEM: {e}")))?;
+            roots
+                .add(der)
+                .map_err(|e| BifrostError::Tls(format!("Failed to add upstream CA cert: {e}")))?;
+            loaded += 1;
+        }
+        if loaded == 0 {
+            return Err(BifrostError::Tls(
+                "Upstream CA PEM contained no valid certificates".into(),
+            ));
+        }
+    } else {
+        roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    }
+
+    let mut tls = rustls::ClientConfig::builder_with_protocol_versions(&[&rustls::version::TLS13])
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    tls.alpn_protocols = vec![b"h3".to_vec()];
+    let crypto = quinn::crypto::rustls::QuicClientConfig::try_from(tls)
+        .map_err(|e| BifrostError::Tls(format!("Invalid QUIC TLS config: {e}")))?;
+    let mut cfg = quinn::ClientConfig::new(Arc::new(crypto));
+    cfg.transport_config(quic_transport(spec.tuning));
+    Ok(cfg)
+}
+
+async fn resolve_remote(host: &str, port: u16) -> Result<SocketAddr> {
+    let trimmed = host.trim_matches(['[', ']']);
+    if let Ok(ip) = trimmed.parse::<IpAddr>() {
+        return Ok(SocketAddr::new(ip, port));
+    }
+    let mut addrs = timeout(CONNECT_TIMEOUT, tokio::net::lookup_host((trimmed, port)))
+        .await
+        .map_err(|_| BifrostError::Network(format!("Timed out resolving {trimmed}:{port}")))?
+        .map_err(|e| BifrostError::Network(format!("Failed to resolve {trimmed}:{port}: {e}")))?;
+    addrs
+        .next()
+        .ok_or_else(|| BifrostError::Network(format!("No IP resolved for {trimmed}:{port}")))
+}
+
+async fn authenticate_hysteria2(conn: &Connection, password: &str) -> Result<H3ClientKeepalive> {
+    let (driver, mut sender) = h3::client::new(h3_quinn::Connection::new(conn.clone()))
+        .await
+        .map_err(|e| BifrostError::Network(format!("Hysteria 2 H3 init failed: {e}")))?;
+    let mut secret = hyper::header::HeaderValue::from_str(password)
+        .map_err(|_| BifrostError::Config("Invalid Hysteria 2 password header".into()))?;
+    secret.set_sensitive(true);
+    let request = hyper::Request::post("https://hysteria/auth")
+        .header("hysteria-auth", secret)
+        .body(())
+        .map_err(|_| BifrostError::Config("Failed to build Hysteria 2 auth request".into()))?;
+    let mut stream = sender
+        .send_request(request)
+        .await
+        .map_err(|e| BifrostError::Network(format!("Hysteria 2 auth send failed: {e}")))?;
+    stream
+        .finish()
+        .await
+        .map_err(|e| BifrostError::Network(format!("Hysteria 2 auth finish failed: {e}")))?;
+    let resp = stream
+        .recv_response()
+        .await
+        .map_err(|e| BifrostError::Network(format!("Hysteria 2 auth response failed: {e}")))?;
+    if resp.status() != 233 {
+        return Err(BifrostError::Config(format!(
+            "Hysteria 2 upstream authentication rejected (status {})",
+            resp.status().as_u16()
+        )));
+    }
+    Ok((driver, sender))
+}
+
+async fn authenticate_tuic(conn: &Connection, uuid: Uuid, password: &str) -> Result<()> {
+    let mut frame = [0u8; 50];
+    frame[..2].copy_from_slice(&[5, 0]);
+    frame[2..18].copy_from_slice(uuid.as_bytes());
+    conn.export_keying_material(&mut frame[18..], uuid.as_bytes(), password.as_bytes())
+        .map_err(|_| BifrostError::Tls("TUIC TLS keying material export failed".into()))?;
+    let mut stream = conn
+        .open_uni()
+        .await
+        .map_err(|e| BifrostError::Network(format!("TUIC auth uni-stream open failed: {e}")))?;
+    stream
+        .write_all(&frame)
+        .await
+        .map_err(|e| BifrostError::Network(format!("TUIC auth write failed: {e}")))?;
+    stream
+        .finish()
+        .map_err(|e| BifrostError::Network(format!("TUIC auth finish failed: {e}")))?;
+    Ok(())
+}
+
+async fn dial_fresh(spec: &QuicUpstreamSpec) -> Result<Arc<PooledConnection>> {
+    let addr = resolve_remote(&spec.host, spec.port).await?;
+    let cfg = build_client_config(spec)?;
+    let bind_ip = if addr.is_ipv4() {
+        IpAddr::V4(Ipv4Addr::UNSPECIFIED)
+    } else {
+        IpAddr::V6(Ipv6Addr::UNSPECIFIED)
+    };
+    let endpoint = Endpoint::client(SocketAddr::new(bind_ip, 0))
+        .map_err(|e| BifrostError::Network(format!("Failed to bind QUIC client socket: {e}")))?;
+    let connecting = endpoint
+        .connect_with(cfg, addr, &spec.server_name)
+        .map_err(|e| BifrostError::Tls(format!("QUIC connect config error: {e}")))?;
+    let connection = timeout(CONNECT_TIMEOUT, connecting)
+        .await
+        .map_err(|_| BifrostError::Network("QUIC upstream handshake timed out".into()))?
+        .map_err(|e| BifrostError::Tls(format!("QUIC upstream handshake failed: {e}")))?;
+
+    let h3 = match spec.protocol {
+        QuicUpstreamProtocol::Hysteria2 => Some(
+            timeout(
+                CONNECT_TIMEOUT,
+                authenticate_hysteria2(&connection, &spec.password),
+            )
+            .await
+            .map_err(|_| BifrostError::Network("Hysteria 2 upstream auth timed out".into()))??,
+        ),
+        QuicUpstreamProtocol::Tuic => {
+            let uuid = spec
+                .uuid
+                .ok_or_else(|| BifrostError::Config("TUIC upstream requires UUID".into()))?;
+            timeout(
+                CONNECT_TIMEOUT,
+                authenticate_tuic(&connection, uuid, &spec.password),
+            )
+            .await
+            .map_err(|_| BifrostError::Network("TUIC upstream auth timed out".into()))??;
+            None
+        }
+    };
+
+    Ok(Arc::new(PooledConnection {
+        _endpoint: endpoint,
+        connection,
+        _h3: h3,
+        last_used: Mutex::new(Instant::now()),
+        next_assoc: AtomicU32::new(1),
+    }))
+}
+
+async fn acquire_connection(
+    spec: &QuicUpstreamSpec,
+    feedback: Option<&dyn UpstreamFeedback>,
+) -> Result<Arc<PooledConnection>> {
+    let key = spec.pool_key();
+    loop {
+        let waiter = {
+            let mut pool = POOL.lock().await;
+            // Opportunistic eviction of stale/closed entries across the pool.
+            pool.retain(|_, e| {
+                e.connecting.is_some()
+                    || e.conn.as_ref().is_some_and(|c| c.is_usable())
+                    || e.backoff_until.is_some_and(|t| Instant::now() < t)
+            });
+            let entry = pool.entry(key.clone()).or_default();
+            if let Some(existing) = entry.conn.as_ref().filter(|c| c.is_usable()) {
+                let c = Arc::clone(existing);
+                drop(pool);
+                c.touch().await;
+                return Ok(c);
+            }
+            entry.conn = None;
+            if let Some(notify) = entry.connecting.as_ref() {
+                Some(Arc::clone(notify))
+            } else {
+                if let Some(until) = entry.backoff_until {
+                    if Instant::now() < until {
+                        return Err(BifrostError::Network(
+                            "QUIC upstream in failure backoff; refusing rapid retry".into(),
+                        ));
+                    }
+                }
+                let notify = Arc::new(Notify::new());
+                entry.connecting = Some(notify);
+                None
+            }
+        };
+
+        if let Some(notify) = waiter {
+            notify.notified().await;
+            continue;
+        }
+
+        let dialed = dial_fresh(spec).await;
+        let mut pool = POOL.lock().await;
+        let entry = pool.entry(key.clone()).or_default();
+        let notify = entry.connecting.take();
+        match dialed {
+            Ok(conn) => {
+                entry.conn = Some(Arc::clone(&conn));
+                entry.failures = 0;
+                entry.backoff_until = None;
+                if let Some(n) = notify {
+                    n.notify_waiters();
+                }
+                return Ok(conn);
+            }
+            Err(err) => {
+                entry.failures = entry.failures.saturating_add(1);
+                let shift = entry.failures.saturating_sub(1).min(5);
+                let delay = BACKOFF_BASE
+                    .checked_mul(1u32 << shift)
+                    .unwrap_or(BACKOFF_MAX)
+                    .min(BACKOFF_MAX);
+                entry.backoff_until = Some(Instant::now() + delay);
+                if let Some(fb) = feedback {
+                    fb.failed();
+                }
+                if let Some(n) = notify {
+                    n.notify_waiters();
+                }
+                return Err(err);
+            }
+        }
+    }
+}
+
+async fn invalidate_connection(spec: &QuicUpstreamSpec, failed: &Arc<PooledConnection>) {
+    let key = spec.pool_key();
+    let mut pool = POOL.lock().await;
+    if let Some(entry) = pool.get_mut(&key) {
+        if entry.conn.as_ref().is_some_and(|c| Arc::ptr_eq(c, failed)) {
+            entry.conn = None;
+        }
+    }
+}
+
+async fn open_tcp_on_conn(
+    conn: &Connection,
+    protocol: QuicUpstreamProtocol,
+    target_addr: &Address,
+) -> Result<QuicClientStream> {
+    let hy = matches!(protocol, QuicUpstreamProtocol::Hysteria2);
+    let (mut send, mut recv) = timeout(CONNECT_TIMEOUT, conn.open_bi())
+        .await
+        .map_err(|_| BifrostError::Network("Timed out opening QUIC bidi stream".into()))?
+        .map_err(|e| BifrostError::Network(format!("Failed to open QUIC bidi stream: {e}")))?;
+
+    let mut frame = if hy { vec![0x44, 0x01] } else { vec![5, 1] };
+    frame.extend(packet::encode_addr(hy, target_addr));
+    if hy {
+        frame.push(0); // zero padding length
+    }
+    timeout(CONNECT_TIMEOUT, send.write_all(&frame))
+        .await
+        .map_err(|_| BifrostError::Network("Timed out writing QUIC TCP connect header".into()))?
+        .map_err(|e| BifrostError::Network(format!("Failed writing QUIC TCP header: {e}")))?;
+
+    if hy {
+        let mut status = [0u8; 3];
+        timeout(CONNECT_TIMEOUT, recv.read_exact(&mut status))
+            .await
+            .map_err(|_| BifrostError::Network("Hysteria 2 TCPResponse timed out".into()))?
+            .map_err(|e| BifrostError::Network(format!("Hysteria 2 TCPResponse failed: {e}")))?;
+        if status[0] != 0 {
+            return Err(BifrostError::Network(format!(
+                "Hysteria 2 upstream rejected TCP target (status={})",
+                status[0]
+            )));
+        }
+        let skip = usize::from(status[1]) + usize::from(status[2]);
+        if skip > 0 {
+            let mut trailer = vec![0u8; skip];
+            recv.read_exact(&mut trailer).await.map_err(|e| {
+                BifrostError::Network(format!("Hysteria 2 TCPResponse trailer failed: {e}"))
+            })?;
+        }
+    }
+
+    Ok(QuicClientStream::new(send, recv))
+}
+
+/// Open a TCP stream through an upstream Hysteria 2 or TUIC v5 server.
+/// Domain targets are preserved as `DomainNameAddress` so DNS resolution runs at the exit.
+pub(crate) async fn open_tcp(
+    spec: &QuicUpstreamSpec,
+    host: &str,
+    port: u16,
+    feedback: Option<&dyn UpstreamFeedback>,
+) -> Result<QuicClientStream> {
+    let target_addr = parse_target(host, port)
+        .map_err(|e| BifrostError::Parse(format!("Invalid target {host}:{port}: {e}")))?;
+    let pooled = acquire_connection(spec, feedback).await?;
+    match open_tcp_on_conn(&pooled.connection, spec.protocol, &target_addr).await {
+        Ok(stream) => {
+            pooled.touch().await;
+            Ok(stream)
+        }
+        Err(first_err) => {
+            if pooled.connection.close_reason().is_some() {
+                invalidate_connection(spec, &pooled).await;
+            }
+            if let Some(fb) = feedback {
+                fb.failed();
+            }
+            Err(first_err)
+        }
+    }
+}
+
+/// Relay a UDP association over an upstream Hysteria 2 or TUIC v5 server.
+/// Preserves native QUIC DATAGRAM mode by default; TUIC only uses reliable
+/// uni-streams when explicitly configured with `TuicUdpRelayMode::Quic`.
+pub(crate) async fn associate_udp(
+    spec: &QuicUpstreamSpec,
+    host: &str,
+    port: u16,
+    mut flow: UdpFlow,
+    feedback: Option<&dyn UpstreamFeedback>,
+) -> Result<()> {
+    let dest = parse_target(host, port)
+        .map_err(|e| BifrostError::Parse(format!("Invalid UDP target {host}:{port}: {e}")))?;
+    let pooled = acquire_connection(spec, feedback).await?;
+    let conn = pooled.connection.clone();
+    let hy = matches!(spec.protocol, QuicUpstreamProtocol::Hysteria2);
+    let reliable = !hy && matches!(spec.udp_relay_mode, TuicUdpRelayMode::Quic);
+    let assoc_id = pooled.next_assoc_id();
+    let mut seq = 0u16;
+    let mut reassembly = packet::Reassembly::default();
+    let mut uni_tasks = tokio::task::JoinSet::new();
+
+    let result: Result<()> = loop {
+        tokio::select! {
+            _ = conn.closed() => {
+                invalidate_connection(spec, &pooled).await;
+                break Ok(());
+            }
+            maybe_pkt = flow.rx.recv() => {
+                let Some(payload) = maybe_pkt else {
+                    if !hy {
+                        // Send TUIC Dissociate command (0x0503 + u16 assoc_id)
+                        let frame = [
+                            0x05,
+                            0x03,
+                            ((assoc_id >> 8) & 0xff) as u8,
+                            (assoc_id & 0xff) as u8,
+                        ];
+                        if let Ok(mut out) = conn.open_uni().await {
+                            let _ = out.write_all(&frame).await;
+                            let _ = out.finish();
+                        }
+                    }
+                    break Ok(());
+                };
+                if payload.len() > MAX_UDP_PENDING_BYTES {
+                    continue;
+                }
+                seq = seq.wrapping_add(1);
+                let max_size = if reliable {
+                    MAX_TUIC_FRAME
+                } else {
+                    conn.max_datagram_size().unwrap_or(1200)
+                };
+                let Ok(packets) = packet::encode(hy, assoc_id, seq, &dest, &payload, max_size) else {
+                    continue;
+                };
+                let mut sent_ok = false;
+                for pkt in packets {
+                    if reliable {
+                        let c = conn.clone();
+                        let res = timeout(HANDSHAKE, async move {
+                            let mut out = c.open_uni().await?;
+                            out.write_all(&pkt).await?;
+                            out.finish().map_err(io::Error::other)
+                        })
+                        .await;
+                        if matches!(res, Ok(Ok(()))) {
+                            sent_ok = true;
+                        }
+                    } else if conn.send_datagram(pkt.into()).is_ok() {
+                        sent_ok = true;
+                    }
+                }
+                if sent_ok {
+                    flow.sent(payload.len());
+                    pooled.touch().await;
+                }
+            }
+            incoming = conn.read_datagram(), if !reliable => {
+                match incoming {
+                    Ok(datagram) => {
+                        if let Ok(packet::Event::Packet(id, (from, data))) =
+                            reassembly.parse(&datagram, hy).await
+                        {
+                            if id == assoc_id {
+                                flow.reply(&from, &dest, &data).await?;
+                                pooled.touch().await;
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        invalidate_connection(spec, &pooled).await;
+                        break Err(BifrostError::Network(format!("QUIC UDP datagram read failed: {e}")));
+                    }
+                }
+            }
+            incoming_uni = conn.accept_uni(), if reliable && uni_tasks.len() < 32 => {
+                match incoming_uni {
+                    Ok(mut stream) => {
+                        uni_tasks.spawn(async move {
+                            timeout(HANDSHAKE, stream.read_to_end(MAX_TUIC_FRAME)).await
+                        });
+                    }
+                    Err(e) => {
+                        invalidate_connection(spec, &pooled).await;
+                        break Err(BifrostError::Network(format!("TUIC reliable UDP accept_uni failed: {e}")));
+                    }
+                }
+            }
+            Some(done) = uni_tasks.join_next(), if reliable => {
+                if let Ok(Ok(Ok(raw))) = done {
+                    if let Ok(packet::Event::Packet(id, (from, data))) =
+                        reassembly.parse(&raw, false).await
+                    {
+                        if id == (assoc_id & 0xffff) {
+                            flow.reply(&from, &dest, &data).await?;
+                            pooled.touch().await;
+                        }
+                    }
+                }
+            }
+            _ = tokio::time::sleep(POOL_IDLE_TIMEOUT) => {
+                break Ok(());
+            }
+        }
+    };
+
+    if result.is_err() {
+        if let Some(fb) = feedback {
+            fb.failed();
+        }
+    }
+    result
+}

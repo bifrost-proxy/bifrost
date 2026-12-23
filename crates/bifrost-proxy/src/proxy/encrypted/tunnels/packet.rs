@@ -66,20 +66,20 @@ pub(super) async fn connect(r: &mut (impl AsyncRead + Unpin), hy: bool) -> io::R
 }
 
 #[derive(Default)]
-pub(super) struct Reassembly(HashMap<(u32, u16), Parts>);
+pub(crate) struct Reassembly(HashMap<(u32, u16), Parts>);
 struct Parts {
     started: Instant,
     addr: Option<Address>,
     chunks: Vec<Option<Vec<u8>>>,
     size: usize,
 }
-pub(super) enum Event {
+pub(crate) enum Event {
     Packet(u32, Message),
     Close(u32),
     Ignore,
 }
 impl Reassembly {
-    pub(super) async fn parse(&mut self, mut b: &[u8], hy: bool) -> io::Result<Event> {
+    pub(crate) async fn parse(&mut self, mut b: &[u8], hy: bool) -> io::Result<Event> {
         let (id, seq, i, count, addr) = if hy {
             (
                 b.read_u32().await?,
@@ -165,7 +165,7 @@ impl Reassembly {
     }
 }
 
-pub(super) fn encode_addr(hy: bool, addr: &Address) -> Vec<u8> {
+pub(crate) fn encode_addr(hy: bool, addr: &Address) -> Vec<u8> {
     let mut v = Vec::new();
     if hy {
         let text = addr.to_string();
@@ -196,7 +196,7 @@ pub(super) fn encode_addr(hy: bool, addr: &Address) -> Vec<u8> {
     v
 }
 
-pub(super) fn encode(
+pub(crate) fn encode(
     hy: bool,
     id: u32,
     seq: u16,

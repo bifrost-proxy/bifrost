@@ -217,6 +217,11 @@ pub async fn handle_config(
             json_response(&state.vpn_listeners.snapshot())
         }
         "/api/config/vpn/quic/diagnose" => crate::vpn::health::handle(req, state).await,
+        p if p == "/api/config/vpn/quic/connections"
+            || p.starts_with("/api/config/vpn/quic/connections/") =>
+        {
+            crate::vpn::quic_metrics::handle_connections(req, state, p).await
+        }
         "/api/config/vpn/listeners/manage" | "/api/config/vpn/listeners/manage/" => {
             crate::vpn::handle_manage(req, state).await
         }
@@ -2650,6 +2655,7 @@ mod coverage_boost_v2 {
         let url = format!("{base}/api/config/vpn/quic");
         let client = ureq::AgentBuilder::new().build();
         crate::vpn::health::tests::check_api(&url, &client, harness.state());
+        crate::vpn::quic_metrics::tests::check_api(&url, &client, harness.state());
     }
 
     #[tokio::test]

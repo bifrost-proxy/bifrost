@@ -270,10 +270,19 @@ export default function PolicyNodeEditor({
       });
     }
     if (ref.kind === "node" && activeNode) {
+      const tlsObj =
+        activeNode.tls && typeof activeNode.tls === "object"
+          ? (activeNode.tls as { server_name?: string })
+          : undefined;
       nodeForm.setFieldsValue({
         id: String(activeNode.id ?? ""),
         endpoint: String(activeNode.endpoint ?? ""),
         credential: String(activeNode.credential ?? ""),
+        server_name: String(tlsObj?.server_name ?? ""),
+        udp_relay_mode:
+          typeof activeNode.udp_relay_mode === "string"
+            ? activeNode.udp_relay_mode
+            : undefined,
       });
     }
   }, [
@@ -572,17 +581,32 @@ export default function PolicyNodeEditor({
     id: string;
     endpoint: string;
     credential: string;
+    server_name?: string;
+    udp_relay_mode?: string;
   }) {
     if (activeNodeIndex < 0 || !activeNode) return;
     const oldId = String(activeNode.id ?? "");
     const newId = values.id.trim();
     const nextNodes = doc.nodes.slice();
-    nextNodes[activeNodeIndex] = {
+    const serverName = values.server_name?.trim();
+    const udpMode = values.udp_relay_mode?.trim();
+    const updatedNode: Entity = {
       ...activeNode,
       id: newId,
       endpoint: values.endpoint.trim(),
       credential: values.credential.trim(),
     };
+    if (serverName) {
+      updatedNode.tls = { server_name: serverName };
+    } else {
+      delete updatedNode.tls;
+    }
+    if (udpMode && values.endpoint.trim().startsWith("tuic://")) {
+      updatedNode.udp_relay_mode = udpMode;
+    } else {
+      delete updatedNode.udp_relay_mode;
+    }
+    nextNodes[activeNodeIndex] = updatedNode;
     const renamed = Boolean(oldId && newId && oldId !== newId);
     const nextGroups = renamed
       ? doc.groups.map((group) => ({
@@ -973,16 +997,36 @@ export default function PolicyNodeEditor({
             <Form.Item
               name="endpoint"
               label={t("policy.field.endpoint")}
-              rules={[{ required: true, whitespace: true }]}
+              rules={[
+                { required: true, whitespace: true },
+                {
+                  pattern: /^(trojan|shadowsocks|hysteria2|tuic):\/\/[^/@?#\s]+:\d+$/,
+                  message:
+                    "Expected trojan://, shadowsocks://, hysteria2://, or tuic:// host:port without credentials",
+                },
+              ]}
             >
-              <Input />
+              <Input placeholder="hysteria2://sg.example.org:8445 or tuic://sg.example.org:8446" />
             </Form.Item>
             <Form.Item
               name="credential"
               label={t("policy.field.credential")}
               rules={[{ required: true, whitespace: true }]}
             >
-              <Input />
+              <Input placeholder="SG_HY2" />
+            </Form.Item>
+            <Form.Item name="server_name" label="TLS Server Name (SNI)">
+              <Input placeholder="sg.example.org (optional)" />
+            </Form.Item>
+            <Form.Item name="udp_relay_mode" label="TUIC UDP Relay Mode">
+              <Select
+                allowClear
+                placeholder="native (default) or quic (reliable stream)"
+                options={[
+                  { value: "native", label: "native (QUIC DATAGRAM)" },
+                  { value: "quic", label: "quic (reliable uni-stream)" },
+                ]}
+              />
             </Form.Item>
             <Button type="primary" htmlType="submit">
               {t("policy.inspector.save")}

@@ -53,7 +53,7 @@ bifrost policy rollback 4 --revision 6
 
 ## 从现有入口开始
 
-先按照[代理协议配置](proxy-setup.md)配置命名 Trojan 或 Shadowsocks 2022 用户，并在网关设置上游的 `BIFROST_PROXY_SG_ENDPOINT`、`BIFROST_PROXY_SG_PASSWORD` 和 `BIFROST_PROXY_SG_PIN`。示例使用虚构的主机名。节点地址必须和服务端已有的端点完全一致，不能指向本机入口或产生转发环路。更换监听参数或认证密钥仍需重启。
+先按照[代理协议配置](proxy-setup.md)配置命名 Trojan、Shadowsocks 2022、Hysteria 2 或 TUIC v5 用户，并在网关设置上游对应的服务端环境变量（例如 Trojan 使用 `BIFROST_PROXY_SG_ENDPOINT` / `PASSWORD` / `PIN`；Hysteria 2 使用 `BIFROST_PROXY_SG_HY2_ENDPOINT` / `PASSWORD` 及可选 `SNI` / `CA_CERT`；TUIC v5 使用 `BIFROST_PROXY_SG_TUIC_ENDPOINT` / `UUID` / `PASSWORD` 及可选 `SNI` / `CA_CERT` / `UDP_RELAY_MODE`）。策略节点支持 `trojan://`、`shadowsocks://`、`hysteria2://`、`tuic://`，拒绝在 URL 中内联明文凭据；上游凭据仅在服务端解析，不会进入手机订阅。节点地址必须和服务端已有的端点完全一致，不能指向本机入口或产生转发环路。更换监听参数或认证密钥仍需重启。
 
 把下列 JSON 保存为 policy.json，或粘贴到策略中心的 JSON 编辑器。把服务器上的三个独立账号绑定到同一个设备。
 

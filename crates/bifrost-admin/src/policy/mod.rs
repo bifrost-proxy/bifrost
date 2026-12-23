@@ -32,12 +32,26 @@ pub struct Document {
     pub plans: Vec<Plan>,
     pub assignments: Vec<Assignment>,
 }
+/// Shared list of supported upstream proxy node schemes.
+pub const UPSTREAM_NODE_SCHEMES: [&str; 4] = ["trojan", "shadowsocks", "hysteria2", "tuic"];
+
+#[derive(Clone, Default, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(default, deny_unknown_fields)]
+pub struct NodeTls {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server_name: Option<String>,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct Node {
     pub id: String,
     pub endpoint: String,
     pub credential: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tls: Option<NodeTls>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub udp_relay_mode: Option<String>,
 }
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
@@ -133,8 +147,9 @@ impl Document {
             }
         }
         for n in &self.nodes {
-            if !url::Url::parse(&n.endpoint).is_ok_and(|u| {
-                matches!(u.scheme(), "trojan" | "shadowsocks")
+            let parsed = url::Url::parse(&n.endpoint).ok();
+            let valid_url = parsed.as_ref().is_some_and(|u| {
+                UPSTREAM_NODE_SCHEMES.contains(&u.scheme())
                     && u.host_str().is_some()
                     && u.port().is_some_and(|p| p > 0)
                     && u.username().is_empty()
@@ -143,7 +158,22 @@ impl Document {
                     && u.fragment().is_none()
                     && u.path().is_empty()
                     && u.as_str() == n.endpoint
-            }) || !valid(&n.credential)
+            });
+            let scheme = parsed.as_ref().map(url::Url::scheme).unwrap_or("");
+            let valid_tls = n.tls.as_ref().is_none_or(|tls| {
+                tls.server_name
+                    .as_deref()
+                    .is_none_or(|sn| host_valid(sn) || sn.parse::<std::net::IpAddr>().is_ok())
+            });
+            let valid_udp_mode = match n.udp_relay_mode.as_deref() {
+                None => true,
+                Some("native" | "quic") => scheme == "tuic",
+                Some(_) => false,
+            };
+            if !valid_url
+                || !valid_tls
+                || !valid_udp_mode
+                || !valid(&n.credential)
                 || !n
                     .credential
                     .bytes()
@@ -248,11 +278,18 @@ impl Document {
                 }
             }
         }
-        let proxy = self
-            .nodes
-            .iter()
-            .find(|n| n.id == target)
-            .map(|n| format!("{}?env={}", n.endpoint, n.credential));
+        let proxy = self.nodes.iter().find(|n| n.id == target).map(|n| {
+            let mut rule = format!("{}?env={}", n.endpoint, n.credential);
+            if let Some(sn) = n.tls.as_ref().and_then(|t| t.server_name.as_deref()) {
+                rule.push_str("&sni=");
+                rule.push_str(sn);
+            }
+            if let Some(mode) = n.udp_relay_mode.as_deref() {
+                rule.push_str("&udp_relay_mode=");
+                rule.push_str(mode);
+            }
+            rule
+        });
         Decision {
             target,
             matched,

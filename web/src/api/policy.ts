@@ -7,7 +7,10 @@ export const collections = [
   "bindings",
 ] as const;
 export type Collection = (typeof collections)[number];
-export type Entity = Record<string, string | string[] | null>;
+export type Entity = Record<
+  string,
+  string | string[] | Record<string, string | undefined> | null
+>;
 export interface AccountRule {
   pattern: string;
   target?: string | null;

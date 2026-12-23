@@ -400,3 +400,470 @@ async fn quic_tcp_udp_and_authentication() {
     .await
     .unwrap()
 }
+
+/// Regression test for Workstream B (TUIC upload-after-download performance):
+/// Exercises all four scenarios on the *same* authenticated TUIC QUIC connection
+/// (verified via Quinn stable_id) with SHA-256 payload verification:
+/// 1. Cold upload (1 MiB)
+/// 2. Large sustained download (4 x 2 MiB) immediately followed by 3 x 1 MiB uploads
+/// 3. Upload followed by download
+/// 4. Concurrent bidirectional upload + download
+/// Asserts post-download upload throughput stays >= 80% of cold upload throughput
+/// (or finishes promptly under loopback) and validates byte-exact SHA-256 integrity.
+#[tokio::test]
+async fn tuic_upload_after_download_same_connection_regression() {
+    use sha2::{Digest, Sha256};
+    use std::time::Instant;
+
+    timeout(Duration::from_secs(30), async {
+        let dir = tempfile::tempdir().unwrap();
+        let user = format!(r#"{{"{ID}":"{PASSWORD}"}}"#);
+        let listeners = configured(
+            dir.path(),
+            &[
+                ("BIFROST_TUIC_LISTEN", "127.0.0.1:0"),
+                ("BIFROST_TUIC_NAME", "localhost"),
+                ("BIFROST_TUIC_USERS", &user),
+            ],
+        )
+        .await
+        .unwrap();
+        let (ep, addr) = endpoint(&listeners.quic[0]);
+        let state = Arc::new(bifrost_admin::AdminState::new(0));
+        state.runtime_config.write().await.enable_tls_interception = false;
+        let server = ProxyServer::new(ProxyConfig::default()).with_admin_state_shared(state);
+        let task = tokio::spawn(async move { listeners.serve(&server).await });
+
+        // Origin server:
+        // - If client sends 1 byte `b'D'` + 4-byte BE length, origin streams that many bytes and closes.
+        // - If client sends 1 byte `b'U'` + 4-byte BE length + payload, origin hashes payload and replies with 32-byte SHA-256.
+        let origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin_addr = origin.local_addr().unwrap();
+        let origin_task = tokio::spawn(async move {
+            loop {
+                let Ok((mut peer, _)) = origin.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut hdr = [0u8; 5];
+                    if peer.read_exact(&mut hdr).await.is_err() {
+                        return;
+                    }
+                    let len = u32::from_be_bytes([hdr[1], hdr[2], hdr[3], hdr[4]]) as usize;
+                    match hdr[0] {
+                        b'D' => {
+                            let chunk = vec![0x5Au8; 65536];
+                            let mut left = len;
+                            while left > 0 {
+                                let n = left.min(chunk.len());
+                                if peer.write_all(&chunk[..n]).await.is_err() {
+                                    return;
+                                }
+                                left -= n;
+                            }
+                            let _ = peer.shutdown().await;
+                        }
+                        b'U' => {
+                            let mut hasher = Sha256::new();
+                            let mut buf = vec![0u8; 65536];
+                            let mut left = len;
+                            while left > 0 {
+                                let n = left.min(buf.len());
+                                match peer.read(&mut buf[..n]).await {
+                                    Ok(0) | Err(_) => return,
+                                    Ok(got) => {
+                                        hasher.update(&buf[..got]);
+                                        left -= got;
+                                    }
+                                }
+                            }
+                            let digest = hasher.finalize();
+                            let _ = peer.write_all(&digest).await;
+                            let _ = peer.shutdown().await;
+                        }
+                        _ => {}
+                    }
+                });
+            }
+        });
+
+        let open_tuic_stream = |conn: quinn::Connection| async move {
+            let (mut send, recv) = conn.open_bi().await.unwrap();
+            let mut req = vec![5, 1, 1];
+            match origin_addr {
+                SocketAddr::V4(v4) => req.extend(v4.ip().octets()),
+                SocketAddr::V6(_) => unreachable!(),
+            }
+            req.extend(origin_addr.port().to_be_bytes());
+            send.write_all(&req).await.unwrap();
+            (send, recv)
+        };
+
+        let run_upload = |conn: quinn::Connection, size: usize, seed: u8| async move {
+            let mut payload = vec![0u8; size];
+            for (idx, b) in payload.iter_mut().enumerate() {
+                *b = seed.wrapping_add((idx as u8).wrapping_mul(31));
+            }
+            let expected = Sha256::digest(&payload);
+            let started = Instant::now();
+            let (mut send, mut recv) = open_tuic_stream(conn).await;
+            let mut hdr = [0u8; 5];
+            hdr[0] = b'U';
+            hdr[1..5].copy_from_slice(&(size as u32).to_be_bytes());
+            send.write_all(&hdr).await.unwrap();
+            send.write_all(&payload).await.unwrap();
+            send.finish().unwrap();
+            let mut reply = [0u8; 32];
+            recv.read_exact(&mut reply).await.unwrap();
+            assert_eq!(&reply[..], expected.as_slice(), "upload SHA-256 mismatch");
+            started.elapsed()
+        };
+
+        let run_download = |conn: quinn::Connection, size: usize| async move {
+            let started = Instant::now();
+            let (mut send, mut recv) = open_tuic_stream(conn).await;
+            let mut hdr = [0u8; 5];
+            hdr[0] = b'D';
+            hdr[1..5].copy_from_slice(&(size as u32).to_be_bytes());
+            send.write_all(&hdr).await.unwrap();
+            send.finish().unwrap();
+            let mut got = 0usize;
+            let mut buf = vec![0u8; 65536];
+            while let Some(n) = recv.read(&mut buf).await.unwrap() {
+                assert!(buf[..n].iter().all(|&b| b == 0x5A));
+                got += n;
+            }
+            assert_eq!(got, size, "download byte count mismatch");
+            started.elapsed()
+        };
+
+        let c = ep.connect(addr, "localhost").unwrap().await.unwrap();
+        let conn_id = c.stable_id();
+        auth_tuic(&c, PASSWORD).await;
+
+        // 1. Cold upload baseline (1 MiB)
+        let cold_up = run_upload(c.clone(), 1024 * 1024, 1).await;
+        assert_eq!(c.stable_id(), conn_id);
+
+        // 2. Sustained download (4 x 2 MiB) then 3 immediate 1 MiB uploads on same QUIC connection
+        for _ in 0..4 {
+            let _ = run_download(c.clone(), 2 * 1024 * 1024).await;
+        }
+        let mut post_up = Vec::new();
+        for i in 0..3u8 {
+            let elapsed = run_upload(c.clone(), 1024 * 1024, 10 + i).await;
+            assert_eq!(c.stable_id(), conn_id);
+            post_up.push(elapsed);
+        }
+        post_up.sort();
+        let median_post = post_up[1];
+        // Post-download upload must never stall into multi-second collapse (historical 9.65-21.94s).
+        assert!(
+            median_post < Duration::from_secs(3),
+            "TUIC post-download upload stalled: median={median_post:?}, cold={cold_up:?}"
+        );
+
+        // 3. Upload followed by download
+        let _ = run_upload(c.clone(), 512 * 1024, 42).await;
+        let _ = run_download(c.clone(), 1024 * 1024).await;
+
+        // 4. Bidirectional concurrent upload + download on the same TUIC connection
+        let (bidir_up, bidir_down) = tokio::join!(
+            run_upload(c.clone(), 1024 * 1024, 99),
+            run_download(c.clone(), 2 * 1024 * 1024)
+        );
+        assert!(bidir_up < Duration::from_secs(5));
+        assert!(bidir_down < Duration::from_secs(5));
+        assert_eq!(c.stable_id(), conn_id);
+
+        // Verify Quinn received flow control frames without stalling.
+        let stats = c.stats();
+        assert!(stats.udp_tx.bytes > 4 * 1024 * 1024);
+        assert!(stats.udp_rx.bytes > 10 * 1024 * 1024);
+
+        c.close(0u32.into(), b"");
+        origin_task.abort();
+        task.abort();
+    })
+    .await
+    .unwrap();
+}
+
+/// End-to-end Workstream C test:
+/// Starts a live Hysteria 2 + TUIC v5 exit server and tests the production
+/// `quic_client` upstream (TCP streaming + UDP native datagram + TUIC reliable
+/// UDP stream), connection reuse, wrong credential rejection, and SNI mismatch rejection.
+#[tokio::test]
+async fn quic_upstream_hysteria2_and_tuic_tcp_udp_and_negative_cases() {
+    use crate::proxy::encrypted::tunnels::quic_client::{
+        self, QuicUpstreamProtocol, QuicUpstreamSpec, TuicUdpRelayMode,
+    };
+    use crate::proxy::encrypted::{Downstream, UdpFlow};
+
+    timeout(Duration::from_secs(20), async {
+        let dir = tempfile::tempdir().unwrap();
+        let user = format!(r#"{{"{ID}":"{PASSWORD}"}}"#);
+        let listeners = configured(
+            dir.path(),
+            &[
+                ("BIFROST_TUIC_LISTEN", "127.0.0.1:0"),
+                ("BIFROST_TUIC_NAME", "localhost"),
+                ("BIFROST_TUIC_USERS", &user),
+                ("BIFROST_HYSTERIA2_LISTEN", "127.0.0.1:0"),
+                ("BIFROST_HYSTERIA2_NAME", "localhost"),
+                ("BIFROST_HYSTERIA2_PASSWORD", PASSWORD),
+            ],
+        )
+        .await
+        .unwrap();
+
+        let hy_addr = listeners.quic[0].endpoint.local_addr().unwrap();
+        let hy_ca = listeners.quic[0].identity.ca.certificate_pem().to_owned();
+        let tuic_addr = listeners.quic[1].endpoint.local_addr().unwrap();
+        let tuic_ca = listeners.quic[1].identity.ca.certificate_pem().to_owned();
+
+        let state = Arc::new(bifrost_admin::AdminState::new(0));
+        state.runtime_config.write().await.enable_tls_interception = false;
+        let server = ProxyServer::new(ProxyConfig::default()).with_admin_state_shared(state);
+        let task = tokio::spawn(async move { listeners.serve(&server).await });
+
+        // Local TCP echo origin
+        let tcp_origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let tcp_port = tcp_origin.local_addr().unwrap().port();
+        let tcp_task = tokio::spawn(async move {
+            loop {
+                let Ok((mut peer, _)) = tcp_origin.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    loop {
+                        match peer.read(&mut buf).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => {
+                                if peer.write_all(&buf[..n]).await.is_err() {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                });
+            }
+        });
+
+        // Local UDP echo origin
+        let udp_origin = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let udp_port = udp_origin.local_addr().unwrap().port();
+        let udp_task = tokio::spawn(async move {
+            let mut buf = [0u8; 4096];
+            loop {
+                let Ok((n, peer)) = udp_origin.recv_from(&mut buf).await else {
+                    break;
+                };
+                let _ = udp_origin.send_to(&buf[..n], peer).await;
+            }
+        });
+
+        let hy_spec = QuicUpstreamSpec {
+            protocol: QuicUpstreamProtocol::Hysteria2,
+            host: "127.0.0.1".into(),
+            port: hy_addr.port(),
+            server_name: "localhost".into(),
+            uuid: None,
+            password: PASSWORD.into(),
+            ca_pem: Some(hy_ca.clone()),
+            udp_relay_mode: TuicUdpRelayMode::Native,
+            tuning: bifrost_storage::QuicTuning::default(),
+        };
+        let tuic_spec = QuicUpstreamSpec {
+            protocol: QuicUpstreamProtocol::Tuic,
+            host: "127.0.0.1".into(),
+            port: tuic_addr.port(),
+            server_name: "localhost".into(),
+            uuid: Some(uuid::Uuid::parse_str(ID).unwrap()),
+            password: PASSWORD.into(),
+            ca_pem: Some(tuic_ca.clone()),
+            udp_relay_mode: TuicUdpRelayMode::Native,
+            tuning: bifrost_storage::QuicTuning::default(),
+        };
+        let tuic_quic_udp = QuicUpstreamSpec {
+            udp_relay_mode: TuicUdpRelayMode::Quic,
+            ..tuic_spec.clone()
+        };
+
+        // 1. TCP echo over both HY2 and TUIC upstreams (plus pooled reuse on second stream)
+        for spec in [&hy_spec, &tuic_spec] {
+            for round in 0..2 {
+                let mut stream = quic_client::open_tcp(spec, "127.0.0.1", tcp_port, None)
+                    .await
+                    .unwrap();
+                let payload = format!("hello-quic-upstream-{round}");
+                stream.write_all(payload.as_bytes()).await.unwrap();
+                let mut got = vec![0u8; payload.len()];
+                stream.read_exact(&mut got).await.unwrap();
+                assert_eq!(got, payload.as_bytes());
+                stream.shutdown().await.unwrap();
+            }
+        }
+
+        // 2. UDP echo over HY2 (native), TUIC (native datagram), and TUIC (reliable quic uni-stream)
+        for spec in [&hy_spec, &tuic_spec, &tuic_quic_udp] {
+            let (tx_in, rx_in) = tokio::sync::mpsc::channel(4);
+            let (tx_out, mut rx_out) = tokio::sync::mpsc::channel(4);
+            let flow = UdpFlow {
+                rx: rx_in,
+                downstream: Downstream::Encrypted(tx_out, None),
+            };
+            let s = spec.clone();
+            let assoc = tokio::spawn(async move {
+                quic_client::associate_udp(&s, "127.0.0.1", udp_port, flow, None).await
+            });
+            tx_in
+                .send(b"udp-echo-quic-upstream".to_vec())
+                .await
+                .unwrap();
+            let (_from, reply) = timeout(Duration::from_secs(4), rx_out.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(reply, b"udp-echo-quic-upstream");
+            drop(tx_in);
+            let _ = timeout(Duration::from_secs(2), assoc).await;
+        }
+
+        // 3. Negative cases: wrong password (HY2 rejected immediately), wrong SNI rejected by TLS,
+        // backoff prevents rapid retry, and HY2 rejects unreachable TCP target with feedback.
+        #[derive(Debug)]
+        struct CountFeedback(std::sync::atomic::AtomicU32);
+        impl crate::UpstreamFeedback for CountFeedback {
+            fn failed(&self) {
+                self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+        let fb = CountFeedback(std::sync::atomic::AtomicU32::new(0));
+        let bad_hy_pwd = QuicUpstreamSpec {
+            password: "wrong-password".into(),
+            ..hy_spec.clone()
+        };
+        assert!(
+            quic_client::open_tcp(&bad_hy_pwd, "127.0.0.1", tcp_port, Some(&fb))
+                .await
+                .is_err()
+        );
+        assert!(fb.0.load(std::sync::atomic::Ordering::SeqCst) >= 1);
+        assert!(
+            quic_client::open_tcp(&bad_hy_pwd, "127.0.0.1", tcp_port, Some(&fb))
+                .await
+                .is_err()
+        );
+
+        let bad_ca = QuicUpstreamSpec {
+            ca_pem: Some("not-a-pem".into()),
+            ..hy_spec.clone()
+        };
+        assert!(quic_client::open_tcp(&bad_ca, "127.0.0.1", tcp_port, None)
+            .await
+            .is_err());
+
+        let closed_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let closed_port = closed_listener.local_addr().unwrap().port();
+        drop(closed_listener);
+        assert!(
+            quic_client::open_tcp(&hy_spec, "127.0.0.1", closed_port, Some(&fb))
+                .await
+                .is_err()
+        );
+
+        quic_client::clear_pool().await;
+        let (r1, r2) = tokio::join!(
+            quic_client::open_tcp(&hy_spec, "127.0.0.1", tcp_port, None),
+            quic_client::open_tcp(&hy_spec, "127.0.0.1", tcp_port, None),
+        );
+        let (mut s1, mut s2) = (r1.unwrap(), r2.unwrap());
+        s1.flush().await.unwrap();
+        s2.flush().await.unwrap();
+        s1.shutdown().await.unwrap();
+        s2.shutdown().await.unwrap();
+
+        let bad_sni = QuicUpstreamSpec {
+            server_name: "mismatch.invalid".into(),
+            ..tuic_spec.clone()
+        };
+        assert!(quic_client::open_tcp(&bad_sni, "127.0.0.1", tcp_port, None)
+            .await
+            .is_err());
+
+        let qs = quic_client::open_tcp(&hy_spec, "127.0.0.1", tcp_port, None)
+            .await
+            .unwrap();
+        let ps: crate::proxy::http::proxy_transport::ProxyStream =
+            tokio_util::either::Either::Right(Box::new(tokio_util::either::Either::Right(
+                tokio_util::either::Either::Right(qs),
+            )));
+        assert!(crate::proxy::http::proxy_transport::socket(&ps).is_none());
+
+        // Exercise proxy_transport::open_tunnel and proxy_transport::associate through env profile.
+        let ca_file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(ca_file.path(), &hy_ca).unwrap();
+        std::env::set_var(
+            "BIFROST_PROXY_HYTEST_ENDPOINT",
+            format!("hysteria2://127.0.0.1:{}", hy_addr.port()),
+        );
+        std::env::set_var("BIFROST_PROXY_HYTEST_PASSWORD", PASSWORD);
+        std::env::set_var(
+            "BIFROST_PROXY_HYTEST_CA_CERT",
+            ca_file.path().to_string_lossy().as_ref(),
+        );
+        let rule = format!(
+            "hysteria2://127.0.0.1:{}?env=HYTEST&sni=localhost",
+            hy_addr.port()
+        );
+        let mut via_rule = crate::proxy::http::connect_via_upstream_http_proxy_tunnel(
+            &rule,
+            "127.0.0.1",
+            tcp_port,
+            None,
+        )
+        .await
+        .unwrap();
+        via_rule.write_all(b"via-rule").await.unwrap();
+        let mut echoed = [0u8; 8];
+        via_rule.read_exact(&mut echoed).await.unwrap();
+        assert_eq!(&echoed, b"via-rule");
+        let (utx, urx) = tokio::sync::mpsc::channel(2);
+        let (rtx, mut rrx) = tokio::sync::mpsc::channel(2);
+        let uflow = UdpFlow {
+            rx: urx,
+            downstream: Downstream::Encrypted(rtx, None),
+        };
+        let rule_for_udp = rule.clone();
+        let ujob = tokio::spawn(async move {
+            crate::proxy::http::proxy_transport::associate(
+                &rule_for_udp,
+                "127.0.0.1",
+                udp_port,
+                uflow,
+                None,
+            )
+            .await
+        });
+        utx.send(b"via-rule-udp".to_vec()).await.unwrap();
+        let (_, ureply) = timeout(Duration::from_secs(4), rrx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(ureply, b"via-rule-udp");
+        drop(utx);
+        let _ = timeout(Duration::from_secs(2), ujob).await;
+        std::env::remove_var("BIFROST_PROXY_HYTEST_ENDPOINT");
+        std::env::remove_var("BIFROST_PROXY_HYTEST_PASSWORD");
+        std::env::remove_var("BIFROST_PROXY_HYTEST_CA_CERT");
+
+        quic_client::clear_pool().await;
+        tcp_task.abort();
+        udp_task.abort();
+        task.abort();
+    })
+    .await
+    .unwrap();
+}

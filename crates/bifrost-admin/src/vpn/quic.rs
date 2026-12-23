@@ -5,10 +5,12 @@ use bifrost_storage::{ConfigManager, QuicTuning};
 use serde_json::{Map, Value};
 
 #[derive(serde::Deserialize)]
-#[serde(rename_all = "lowercase")]
+#[serde(rename_all = "snake_case")]
 enum Protocol {
     Hysteria2,
     Tuic,
+    UpstreamHysteria2,
+    UpstreamTuic,
 }
 
 #[derive(serde::Deserialize)]
@@ -26,7 +28,13 @@ pub(crate) async fn handle(req: Request<Incoming>, state: SharedAdminState) -> R
     match *req.method() {
         Method::GET => json_response(&cm.vpn_quic().await),
         Method::PUT => match Limited::new(req.into_body(), 4096).collect().await {
-            Ok(body) => apply(cm, &body.to_bytes()).await,
+            Ok(body) => {
+                let response = apply(cm, &body.to_bytes()).await;
+                if response.status().is_success() {
+                    state.quic_metrics.bump_config_version();
+                }
+                response
+            }
             Err(_) => error_response(StatusCode::BAD_REQUEST, "Invalid QUIC update"),
         },
         _ => method_not_allowed(),
@@ -54,6 +62,8 @@ async fn apply(cm: &ConfigManager, body: &[u8]) -> Response<BoxBody> {
     let selected = match protocol {
         Protocol::Hysteria2 => &mut next.hysteria2,
         Protocol::Tuic => &mut next.tuic,
+        Protocol::UpstreamHysteria2 => &mut next.upstream_hysteria2,
+        Protocol::UpstreamTuic => &mut next.upstream_tuic,
     };
     let mut merged = serde_json::json!(*selected);
     if expected != merged {
@@ -117,5 +127,11 @@ mod tests {
         let other = request("hysteria2", json!({"segmentation_offload":false}));
         assert_eq!(apply(&cm, &other).await.status(), 200);
         assert!(!cm.vpn_quic().await.hysteria2.segmentation_offload);
+        let up_hy = request("upstream_hysteria2", json!({"packet_threshold": 6}));
+        assert_eq!(apply(&cm, &up_hy).await.status(), 200);
+        assert_eq!(cm.vpn_quic().await.upstream_hysteria2.packet_threshold, 6);
+        let up_tuic = request("upstream_tuic", json!({"packet_threshold": 9}));
+        assert_eq!(apply(&cm, &up_tuic).await.status(), 200);
+        assert_eq!(cm.vpn_quic().await.upstream_tuic.packet_threshold, 9);
     }
 }
