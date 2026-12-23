@@ -622,6 +622,51 @@ run_shell_text_context_case() {
     rm -f "$context_log"
 }
 
+run_live_policy_case() {
+    local url="${CLIENT_ADMIN_URL}/api/remote-invoke/shell-config"
+    local original updated version output
+    local -a command=("$BIFROST_BIN" remote exec --relay-url "$RELAY_URL"
+        --client-id "$CLIENT_INSTANCE_SHORT" --shell-text "printf live-policy")
+    http_patch_json "${CLIENT_ADMIN_URL}/api/remote-invoke/grants/${GRANT_ID}" \
+        '{"grant_scope":"remote_shell_exec","policy_binding":{"mode":"selected","policy_ids":["stream-shell"]}}'
+    assert_status "200" "$HTTP_STATUS" "bind the existing grant to stream-shell" || return 1
+    http_get "$url"
+    assert_status "200" "$HTTP_STATUS" "read original shell policies" || return 1
+    original="$HTTP_BODY"
+    version="$(jq -er '.version' <<<"$original")"
+
+    updated="$(jq '(.policies[] | select(.id=="stream-shell")).name = "Renamed"' <<<"$original")"
+    http_request "$url" PUT "$updated"
+    assert_status "200" "$HTTP_STATUS" "rename the bound policy" || return 1
+    jq -e --argjson old "$version" '.version > $old' <<<"$HTTP_BODY" >/dev/null || return 1
+    output="$(BIFROST_DATA_DIR="$CALLER_DATA_DIR" "${command[@]}")"
+    assert_body_contains "live-policy" "$output" "same grant works after rename" || return 1
+
+    updated="$(jq '(.policies[] | select(.id=="stream-shell")).metadata.allowed_shell_patterns = ["^pwd$"]' <<<"$HTTP_BODY")"
+    http_request "$url" PUT "$updated"
+    assert_status "200" "$HTTP_STATUS" "tighten the bound policy" || return 1
+    if output="$(BIFROST_DATA_DIR="$CALLER_DATA_DIR" "${command[@]}" 2>&1)"; then
+        _log_fail "restricted command must fail" "denied" "$output"
+        return 1
+    fi
+    assert_body_contains "does not match any allowlist rule" "$output" "updated restriction takes effect" || return 1
+
+    updated="$(jq '(.policies[] | select(.id=="stream-shell")).enabled = false' <<<"$original")"
+    http_request "$url" PUT "$updated"
+    assert_status "200" "$HTTP_STATUS" "disable the bound policy" || return 1
+    if output="$(BIFROST_DATA_DIR="$CALLER_DATA_DIR" "${command[@]}" 2>&1)"; then
+        _log_fail "disabled policy must fail" "denied" "$output"
+        return 1
+    fi
+    assert_body_contains "is disabled" "$output" "disabled policy cannot execute" || return 1
+
+    http_request "$url" PUT "$original"
+    assert_status "200" "$HTTP_STATUS" "restore original rules" || return 1
+    output="$(BIFROST_DATA_DIR="$CALLER_DATA_DIR" "${command[@]}")"
+    assert_body_contains "live-policy" "$output" "same grant works after restore" || return 1
+    assert_equals "$GRANT_ID" "$(wait_for_target_grant_id 5)" "grant ID remains unchanged" || return 1
+}
+
 cleanup() {
     if [[ -n "${CALLER_CONNECT_PID:-}" ]] && kill -0 "$CALLER_CONNECT_PID" 2>/dev/null; then
         kill "$CALLER_CONNECT_PID" 2>/dev/null || true
@@ -677,6 +722,7 @@ EOF
     run_argv_streaming_case
     run_stdin_first_frame_case
     run_shell_text_context_case
+    run_live_policy_case
 
     print_test_summary
 }

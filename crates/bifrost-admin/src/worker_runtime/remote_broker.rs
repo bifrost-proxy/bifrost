@@ -4,7 +4,6 @@ use std::time::Duration;
 
 use base64::Engine;
 use bifrost_core::BifrostError;
-use bifrost_storage::RemoteShellStore;
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
@@ -547,16 +546,6 @@ fn enforce_shell_policy(
     // grant check, but that value crosses an untrusted process boundary. Drop
     // it and reconstruct the effective policy from the persisted grant below.
     command.policy_id = None;
-    if let Some(snapshot) = grant.shell_policy_set_version_snapshot {
-        let current = RemoteShellStore::new()
-            .and_then(|store| store.current_version())
-            .map_err(|error| format!("load shell policy set version failed: {error}"))?;
-        if current != snapshot {
-            return Err(format!(
-                "shell policy set version changed (grant={snapshot}, current={current}), reconnect is required"
-            ));
-        }
-    }
     let executor = RemoteInvokeExecutor::new(&runtime.admin_host, runtime.admin_port);
     let policy_id = executor
         .select_policy_id_for_command(command, grant.policy_binding.as_ref())
@@ -1420,8 +1409,12 @@ mod tests {
             "mode": "selected",
             "policy_ids": [bifrost_storage::DEFAULT_SSH_KEY_SHELL_POLICY_ID]
         }));
-        grant.shell_policy_set_version_snapshot =
-            Some(RemoteShellStore::new().unwrap().current_version().unwrap());
+        grant.shell_policy_set_version_snapshot = Some(
+            bifrost_storage::RemoteShellStore::new()
+                .unwrap()
+                .current_version()
+                .unwrap(),
+        );
         GrantInfoStore::new(temp.path())
             .upsert(relay_url, &grant.grant_id, &grant)
             .unwrap();
@@ -1441,11 +1434,22 @@ mod tests {
             admin_host: "127.0.0.1".to_string(),
             admin_port: 0,
         };
-        let authorized = reauthorize_intent(relay_url, envelope(command), &runtime).unwrap();
+        let store = bifrost_storage::RemoteShellStore::new().unwrap();
+        let mut set = store.load().unwrap();
+        set.version += 1;
+        set.policies[0].name = "Renamed".into();
+        store.save(&set).unwrap();
+        let authorized =
+            reauthorize_intent(relay_url, envelope(command.clone()), &runtime).unwrap();
         assert_eq!(
             authorized.policy_id.as_deref(),
             Some(bifrost_storage::DEFAULT_SSH_KEY_SHELL_POLICY_ID)
         );
+        set.version += 1;
+        set.policies[0].id = "replacement".into();
+        store.save(&set).unwrap();
+        let error = reauthorize_intent(relay_url, envelope(command), &runtime).unwrap_err();
+        assert!(error.contains("not found"), "{error}");
         let persisted = GrantInfoStore::new(temp.path())
             .load_for_relay(relay_url)
             .unwrap();

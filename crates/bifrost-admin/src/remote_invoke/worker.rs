@@ -4438,21 +4438,7 @@ fn resolve_shell_command_policy_for_grant(
         );
     }
 
-    if let Some(snapshot) = grant.shell_policy_set_version_snapshot {
-        match RemoteShellStore::new().and_then(|store| store.current_version()) {
-            Ok(current_version) if current_version != snapshot => {
-                return Some(format!(
-                    "shell policy set version changed (grant={}, current={}), reconnect is required",
-                    snapshot, current_version
-                ));
-            }
-            Err(error) => {
-                return Some(format!("load shell policy set version failed: {}", error));
-            }
-            _ => {}
-        }
-    }
-
+    // A grant binds policy IDs. Re-evaluate their current rules on every call.
     match executor.select_policy_id_for_command(command, grant.policy_binding.as_ref()) {
         Ok(policy_id) => {
             command.policy_id = Some(policy_id);
@@ -5691,8 +5677,12 @@ mod tests {
     }
 
     #[test]
-    fn test_resolve_shell_command_policy_for_grant_rejects_version_mismatch() {
+    fn test_resolve_shell_command_policy_for_grant_applies_live_policy_edits() {
         let (_guard, _dir) = setup_remote_shell_store(9);
+        let store = RemoteShellStore::new().unwrap();
+        let mut set = store.load().unwrap();
+        set.policies[0].metadata["allowed_executables"] = serde_json::json!([echo_argv_program()]);
+        store.save(&set).unwrap();
         let grants = Arc::new(RwLock::new(HashMap::new()));
         let mut grant = make_active_grant("g1", GrantMode::Permanent);
         grant.grant_scope = GrantScope::RemoteShellExec;
@@ -5708,9 +5698,19 @@ mod tests {
         };
         let executor = Arc::new(RemoteInvokeExecutor::new("127.0.0.1", 18080));
 
-        let reason = resolve_shell_command_policy_for_grant(&mut command, &grants, "g1", &executor)
-            .expect("reason");
-        assert!(reason.contains("version changed"));
+        assert_eq!(
+            resolve_shell_command_policy_for_grant(&mut command, &grants, "g1", &executor),
+            None
+        );
+        assert_eq!(command.policy_id.as_deref(), Some("echo-argv"));
+
+        set.version += 1;
+        set.policies[0].enabled = false;
+        store.save(&set).unwrap();
+        command.policy_id = None;
+        let reason =
+            resolve_shell_command_policy_for_grant(&mut command, &grants, "g1", &executor).unwrap();
+        assert!(reason.contains("no enabled shell policy"), "{reason}");
     }
 
     #[test]

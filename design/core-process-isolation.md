@@ -1166,7 +1166,7 @@ Remote Worker 完成 transport 层解密和初步 scope 校验后，发送：
 
 Grant 的读取、有效性校验、scope/file-access/caller/SSH fingerprint 校验、单次额度消费、撤销和持久化必须使用同一个跨进程事务锁与原子替换协议。授权失败不得扣减额度；同一 grant 的并发请求不得重复消费同一次额度，也不得覆盖并发撤销结果。
 
-对于 `shell.exec`，Remote Worker 提交的 `policy_id` 不可信。主进程必须从持久化 grant 的 `policy_binding` 重新选择策略，并校验 `shell_policy_set_version_snapshot`；策略集版本变化时要求重新连接授权。Remote Execution Worker 只接收经过该流程重建的命令，不得持有真实 Admin listener 的 host/port 或通过 loopback 绕过 broker。
+对于 `shell.exec`，Remote Worker 提交的 `policy_id` 不可信。主进程必须从持久化 grant 的 `policy_binding` 按当前策略重新校验命令，策略集版本快照仅作记录。Remote Execution Worker 只接收经过该流程重建的命令，不得持有真实 Admin listener 的 host/port 或通过 loopback 绕过 broker。
 
 ### 14.4 执行路由
 
