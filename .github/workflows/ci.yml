@@ -66,6 +66,10 @@ jobs:
         run: bash scripts/ci/sync-cargo-lockfiles.sh --check
       - name: Exercise real version-bump and dependency-retention regression
         run: python3 -m unittest discover -s scripts/ci/tests -p test_cargo_lockfile_sync.py
+      - name: Check release recovery, artifacts and npm replay
+        run: |
+          python3 -m unittest discover -s scripts/ci/tests -p 'test_release*.py'
+          node --test scripts/ci/tests/npm-registry.test.mjs
       - name: Select runtime build inputs
         if: github.event_name == 'pull_request'
         id: paths
