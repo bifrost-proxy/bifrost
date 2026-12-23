@@ -20,6 +20,8 @@ pub struct QuicTuning {
     pub stream_receive_window_bytes: u32,
     pub receive_window_bytes: u32,
     pub initial_rtt_ms: u32,
+    pub initial_mtu: u16,
+    pub mtu_upper_bound: u16,
     pub packet_threshold: u32,
     pub time_threshold_permille: u32,
     pub persistent_congestion_threshold: u32,
@@ -32,10 +34,12 @@ impl Default for QuicTuning {
             congestion_control: CongestionControl::Auto,
             auto_cubic_max_rtt_ms: 5,
             bbr_initial_window_bytes: 240_000,
-            send_window_bytes: 10_000_000,
+            send_window_bytes: 16_777_216,
             stream_receive_window_bytes: 4_194_304,
             receive_window_bytes: 16_777_216,
-            initial_rtt_ms: 333,
+            initial_rtt_ms: 100,
+            initial_mtu: 1350,
+            mtu_upper_bound: 1380,
             packet_threshold: 3,
             time_threshold_permille: 1125,
             persistent_congestion_threshold: 3,
@@ -49,8 +53,8 @@ impl QuicTuning {
         if !(1..=5000).contains(&self.auto_cubic_max_rtt_ms) {
             return Err("auto_cubic_max_rtt_ms must be 1..5000");
         }
-        if !(12_000..=240_000).contains(&self.bbr_initial_window_bytes) {
-            return Err("bbr_initial_window_bytes must be 12000..240000");
+        if !(12_000..=1_048_576).contains(&self.bbr_initial_window_bytes) {
+            return Err("bbr_initial_window_bytes must be 12000..1048576");
         }
         if !(16_384..=67_108_864).contains(&self.send_window_bytes) {
             return Err("send_window_bytes must be 16384..67108864");
@@ -67,6 +71,13 @@ impl QuicTuning {
         }
         if !(1..=5000).contains(&self.initial_rtt_ms) {
             return Err("initial_rtt_ms must be 1..5000");
+        }
+        if !(1200..=1452).contains(&self.initial_mtu) {
+            return Err("initial_mtu must be 1200..1452");
+        }
+        if !(1200..=1452).contains(&self.mtu_upper_bound) || self.mtu_upper_bound < self.initial_mtu
+        {
+            return Err("mtu_upper_bound must be 1200..1452 and >= initial_mtu");
         }
         if !(3..=64).contains(&self.packet_threshold) {
             return Err("packet_threshold must be 3..64");
@@ -134,6 +145,21 @@ mod tests {
                 assert!(t.validate().unwrap_err().contains(field));
             }
         }
+        for field in ["initial_mtu", "mtu_upper_bound"] {
+            for value in [500u16, 2000u16] {
+                let t: QuicTuning = toml::from_str(&format!("{field}={value}")).unwrap();
+                assert!(t.validate().unwrap_err().contains(field));
+            }
+        }
+        let inverted_mtu = QuicTuning {
+            initial_mtu: 1400,
+            mtu_upper_bound: 1300,
+            ..Default::default()
+        };
+        assert!(inverted_mtu
+            .validate()
+            .unwrap_err()
+            .contains("mtu_upper_bound"));
         assert!(toml::from_str::<QuicTuning>("packet_thresh=4").is_err());
         assert!(toml::from_str::<QuicTuning>("congestion_control='unknown'").is_err());
     }

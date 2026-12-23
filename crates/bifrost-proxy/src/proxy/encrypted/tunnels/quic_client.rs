@@ -310,7 +310,7 @@ async fn dial_fresh(spec: &QuicUpstreamSpec) -> Result<Arc<PooledConnection>> {
     } else {
         IpAddr::V6(Ipv6Addr::UNSPECIFIED)
     };
-    let endpoint = Endpoint::client(SocketAddr::new(bind_ip, 0))
+    let endpoint = super::quic::socket::bind_client_endpoint(SocketAddr::new(bind_ip, 0))
         .map_err(|e| BifrostError::Network(format!("Failed to bind QUIC client socket: {e}")))?;
     let connecting = endpoint
         .connect_with(cfg, addr, &spec.server_name)

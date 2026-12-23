@@ -207,7 +207,7 @@ impl QuicListener {
             .map_err(|e| BifrostError::Config(e.to_string()))?;
         let mut cfg = quinn::ServerConfig::with_crypto(Arc::new(crypto));
         cfg.transport_config(quic::transport(Default::default()));
-        let endpoint = quinn::Endpoint::server(cfg.clone(), addr)?;
+        let endpoint = quic::socket::bind_server_endpoint(cfg.clone(), addr)?;
         Ok(Self {
             identity,
             endpoint,

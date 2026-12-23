@@ -2,6 +2,7 @@
 mod congestion;
 mod probe;
 pub(crate) use probe::Loopback;
+pub(crate) mod socket;
 mod web;
 pub(crate) use web::Site;
 
@@ -183,6 +184,12 @@ pub(crate) fn transport(settings: bifrost_storage::QuicTuning) -> Arc<quinn::Tra
         .initial_rtt(std::time::Duration::from_millis(
             settings.initial_rtt_ms.into(),
         ))
+        .initial_mtu(settings.initial_mtu)
+        .mtu_discovery_config(Some({
+            let mut mtu = quinn::MtuDiscoveryConfig::default();
+            mtu.upper_bound(settings.mtu_upper_bound);
+            mtu
+        }))
         .packet_threshold(settings.packet_threshold)
         .time_threshold(settings.time_threshold_permille as f32 / 1000.0)
         .persistent_congestion_threshold(settings.persistent_congestion_threshold)
@@ -193,7 +200,8 @@ pub(crate) fn transport(settings: bifrost_storage::QuicTuning) -> Arc<quinn::Tra
         .enable_segmentation_offload(settings.segmentation_offload)
         .max_concurrent_bidi_streams(128u32.into())
         .max_concurrent_uni_streams(32u32.into())
-        .datagram_receive_buffer_size(Some(1024 * 1024));
+        .datagram_receive_buffer_size(Some(4 * 1024 * 1024))
+        .datagram_send_buffer_size(4 * 1024 * 1024);
     Arc::new(config)
 }
 
