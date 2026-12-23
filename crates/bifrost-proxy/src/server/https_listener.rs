@@ -189,13 +189,20 @@ fn parse_users(key: &str, raw: Option<String>) -> Result<Vec<(String, String)>> 
 struct QuicListener {
     endpoint: quinn::Endpoint,
     config: quinn::ServerConfig,
+    initial_tuning: bifrost_storage::QuicTuning,
     auth: quic::Auth,
     site: Option<Arc<quic::Site>>,
     probe_user: Option<String>,
     identity: Arc<Identity>,
 }
 impl QuicListener {
-    fn bind(dir: &Path, addr: SocketAddr, name: String, auth: quic::Auth) -> Result<Self> {
+    fn bind(
+        dir: &Path,
+        addr: SocketAddr,
+        name: String,
+        auth: quic::Auth,
+        tuning: bifrost_storage::QuicTuning,
+    ) -> Result<Self> {
         crate::ensure_crypto_provider();
         let identity = Identity::load(name, &dir.join(auth.protocol()))?;
         let mut tls = ServerConfig::builder_with_protocol_versions(&[&rustls::version::TLS13])
@@ -206,12 +213,13 @@ impl QuicListener {
         let crypto = quinn::crypto::rustls::QuicServerConfig::try_from(tls)
             .map_err(|e| BifrostError::Config(e.to_string()))?;
         let mut cfg = quinn::ServerConfig::with_crypto(Arc::new(crypto));
-        cfg.transport_config(quic::transport(Default::default()));
-        let endpoint = quinn::Endpoint::server(cfg.clone(), addr)?;
+        cfg.transport_config(quic::transport(tuning));
+        let endpoint = quic::socket::bind_server_endpoint(cfg.clone(), addr, tuning)?;
         Ok(Self {
             identity,
             endpoint,
             config: cfg,
+            initial_tuning: tuning,
             auth,
             site: None,
             probe_user: None,
@@ -251,7 +259,7 @@ impl QuicListener {
                 .register_with_probe(protocol, addr, Some(probe.clone()))
         });
         tokio::select! {
-            result=quic::serve(self.endpoint,self.auth,routes,self.config,self.site,probe)=>Ok(result?),
+            result=quic::serve(self.endpoint,self.auth,routes,self.config,self.initial_tuning,self.site,probe)=>Ok(result?),
             _=self.identity.renew()=>unreachable!(),
         }
     }
@@ -299,6 +307,14 @@ impl ExtraListeners {
     }
 
     async fn load(dir: &Path, read: impl Fn(&str) -> Option<String>) -> Result<Self> {
+        Self::load_with_quic(dir, bifrost_storage::VpnQuic::default(), read).await
+    }
+
+    async fn load_with_quic(
+        dir: &Path,
+        quic_tuning: bifrost_storage::VpnQuic,
+        read: impl Fn(&str) -> Option<String>,
+    ) -> Result<Self> {
         let address = |key: &str| -> Result<Option<SocketAddr>> {
             read(key)
                 .map(|value| {
@@ -366,7 +382,13 @@ impl ExtraListeners {
                     "Set only one of BIFROST_HYSTERIA2_PASSWORD and BIFROST_HYSTERIA2_USERS".into(),
                 ));
             }
-            let mut listener = QuicListener::bind(dir, addr, name, quic::Auth::Hysteria(accounts))?;
+            let mut listener = QuicListener::bind(
+                dir,
+                addr,
+                name,
+                quic::Auth::Hysteria(accounts),
+                quic_tuning.hysteria2,
+            )?;
             if let Some(html) = read("BIFROST_HYSTERIA2_WEB_HTML") {
                 listener.site = Some(Arc::new(
                     quic::Site::new(
@@ -392,7 +414,7 @@ impl ExtraListeners {
             })?;
             listeners
                 .quic
-                .push(QuicListener::bind(dir, addr, name, auth)?);
+                .push(QuicListener::bind(dir, addr, name, auth, quic_tuning.tuic)?);
         }
         for q in &mut listeners.quic {
             let protocol = q.auth.protocol().to_ascii_uppercase();

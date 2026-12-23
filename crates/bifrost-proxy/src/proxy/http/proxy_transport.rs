@@ -327,7 +327,7 @@ fn transport(url: &Url, lookup: impl Fn(&str) -> Option<String>) -> Result<Trans
                 password,
                 ca_pem: resolve_ca_pem(&lookup, q.profile)?,
                 udp_relay_mode: TuicUdpRelayMode::Native,
-                tuning: bifrost_storage::QuicTuning::default(),
+                tuning: quic_client::current_upstream_tuning(QuicUpstreamProtocol::Hysteria2),
             }))
         }
         "tuic" => {
@@ -364,7 +364,7 @@ fn transport(url: &Url, lookup: impl Fn(&str) -> Option<String>) -> Result<Trans
                 password,
                 ca_pem: resolve_ca_pem(&lookup, q.profile)?,
                 udp_relay_mode,
-                tuning: bifrost_storage::QuicTuning::default(),
+                tuning: quic_client::current_upstream_tuning(QuicUpstreamProtocol::Tuic),
             }))
         }
         _ => Err(BifrostError::Config(

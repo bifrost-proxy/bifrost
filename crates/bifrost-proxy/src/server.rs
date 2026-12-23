@@ -769,12 +769,18 @@ impl ProxyServer {
     pub fn with_admin_state(mut self, admin_state: AdminState) -> Self {
         let admin_state = admin_state.with_access_control(Arc::clone(&self.access_control));
         admin_state.set_process_resolver_diagnostics(PROCESS_RESOLVER.diagnostics());
+        if let Some(cm) = &admin_state.config_manager {
+            crate::proxy::encrypted::tunnels::quic_client::register_config_manager(cm);
+        }
         self.admin_state = Some(Arc::new(admin_state));
         self
     }
 
     pub fn with_admin_state_shared(mut self, admin_state: Arc<AdminState>) -> Self {
         admin_state.set_process_resolver_diagnostics(PROCESS_RESOLVER.diagnostics());
+        if let Some(cm) = &admin_state.config_manager {
+            crate::proxy::encrypted::tunnels::quic_client::register_config_manager(cm);
+        }
         self.admin_state = Some(admin_state);
         self
     }

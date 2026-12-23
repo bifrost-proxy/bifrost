@@ -104,11 +104,11 @@ impl Session {
             routing::Next::Relay(up, n) => (up, n),
             routing::Next::Inspect(http) => return http.tcp(stream).await,
         };
-        // Use 64 KiB directional buffers so high-BDP QUIC streams (e.g. TUIC uploads
-        // immediately after large downloads) drain Quinn receive windows promptly
-        // and send timely MAX_STREAM_DATA updates without stalling on 16 KiB copies.
+        // Use 128 KiB directional buffers so high-BDP QUIC streams (e.g. TUIC/HY2 uploads
+        // and downloads on 50-100ms WAN paths) drain Quinn receive windows promptly
+        // and emit timely MAX_STREAM_DATA updates with fewer syscall wakeups.
         let (up, down) =
-            copy_bidirectional_with_sizes(&mut stream, &mut upstream, 65536, 65536).await?;
+            copy_bidirectional_with_sizes(&mut stream, &mut upstream, 131_072, 131_072).await?;
         tracing::debug!(
             protocol = self.protocol,
             uploaded = up + prefix,
@@ -197,7 +197,7 @@ struct Flows<K> {
 }
 impl<K: Copy + Eq + Hash + Send + 'static> Flows<K> {
     fn new() -> Self {
-        let (tx, rx) = mpsc::channel(64);
+        let (tx, rx) = mpsc::channel(256);
         Self {
             map: HashMap::new(),
             tasks: JoinSet::new(),
@@ -226,7 +226,7 @@ impl<K: Copy + Eq + Hash + Send + 'static> Flows<K> {
         if self.tasks.len() >= MAX_FLOWS {
             return false;
         }
-        let (tx, rx) = mpsc::channel(16);
+        let (tx, rx) = mpsc::channel(64);
         let accepted = tx.try_send(data).is_ok();
         self.map.insert(tuple, tx);
         self.tasks

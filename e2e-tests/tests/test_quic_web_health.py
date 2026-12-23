@@ -248,7 +248,7 @@ class Fixture:
                 asyncio.run(public_capacity(self))
             tuning = api(self.admin, "/config/vpn/quic")
             for protocol in PROTOCOLS:
-                assert tuning[protocol]["congestion_control"] == "auto" and tuning[protocol]["segmentation_offload"]
+                assert tuning[protocol]["congestion_control"] == "auto" and not tuning[protocol]["segmentation_offload"]
                 req = {"protocol": protocol}
                 diagnostic(self.admin, req, 403, csrf=False)
                 diagnostic(self.admin, {**req, "target": HOST}, 400)

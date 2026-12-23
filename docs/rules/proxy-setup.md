@@ -51,37 +51,55 @@ curl --http3-only --cacert hysteria2/ca.crt https://127.0.0.1:8445/
 
 ### Hysteria 2 与 TUIC 传输参数
 
-两个入口在 `config.toml` 中独立配置。缺省字段采用默认值。手动编辑文件后重启生效，仅保存配置不会打开监听端口。
+两个入口监听（`hysteria2`、`tuic`）以及对应的上游客户端（`upstream_hysteria2`、`upstream_tuic`）均在 `config.toml` 中独立配置。缺省字段采用默认值。手动编辑文件后重启生效，仅保存配置不会打开监听端口。
 
 ```toml
 [vpn.quic.hysteria2]
 congestion_control = "auto"
 auto_cubic_max_rtt_ms = 5
 bbr_initial_window_bytes = 240000
-send_window_bytes = 10000000
-initial_rtt_ms = 333
-packet_threshold = 3
-time_threshold_permille = 1125
+send_window_bytes = 16777216
+stream_receive_window_bytes = 4194304
+receive_window_bytes = 16777216
+initial_rtt_ms = 100
+initial_mtu = 1350
+mtu_upper_bound = 1380
+max_udp_payload_size = 1380
+udp_socket_buffer_bytes = 4194304
+packet_threshold = 16
+time_threshold_permille = 2000
 persistent_congestion_threshold = 3
-segmentation_offload = true
+segmentation_offload = false
 
 [vpn.quic.tuic]
+congestion_control = "auto"
+
+[vpn.quic.upstream_hysteria2]
+congestion_control = "auto"
+
+[vpn.quic.upstream_tuic]
 congestion_control = "auto"
 ```
 
 | 字段 | 含义与有效范围 |
 | --- | --- |
-| `congestion_control` | 服务端发送侧拥塞控制算法，可选 `auto`、`bbr`、`cubic`、`newreno` |
+| `congestion_control` | 发送侧拥塞控制算法，可选 `auto`、`bbr`、`cubic`、`newreno` |
 | `auto_cubic_max_rtt_ms` | 自动模式下首次确认的往返时延上限，1–5000 毫秒。未发生拥塞且时延不超过上限时选择 Cubic，其余情况保留 BBR。每条连接只选一次 |
-| `bbr_initial_window_bytes` | BBR 的初始拥塞窗口，12000–240000 字节 |
-| `send_window_bytes` | 每条连接可缓存的未确认流数据上限，16384–67108864 字节 |
-| `initial_rtt_ms` | 实测往返时延前使用的初始估计，1–5000 毫秒 |
-| `packet_threshold` | 判定丢包的乱序包数阈值，3–64 |
-| `time_threshold_permille` | 判定丢包的时间阈值，1001–4000，单位为 RTT 的千分之一。1125 表示 1.125 倍 RTT |
+| `bbr_initial_window_bytes` | BBR 的初始拥塞窗口，12000–1048576 字节 |
+| `send_window_bytes` | 每条连接可缓存的未确认流数据上限，16384–67108864 字节（默认 16 MiB） |
+| `stream_receive_window_bytes` | 单条 QUIC 流的接收流控窗口，65536–33554432 字节（默认 4 MiB） |
+| `receive_window_bytes` | 连接级接收流控窗口，262144–134217728 字节且不小于 `stream_receive_window_bytes`（默认 16 MiB） |
+| `initial_rtt_ms` | 实测往返时延前使用的初始估计，1–5000 毫秒（默认 100 ms） |
+| `initial_mtu` | 初始 QUIC 路径 MTU，1200–1452 字节（默认 1350） |
+| `mtu_upper_bound` | PLPMTUD 探测上限，1200–1452 字节且不小于 `initial_mtu`（默认 1380） |
+| `max_udp_payload_size` | 向对端宣告的 QUIC `max_udp_payload_size` 上限，1200–1472 字节（默认 1380，避免对端探测过大 UDP 包在公网 NAT/GRO 路径触发校验和丢包；入站监听器需重启或重绑端口生效，上游客户端新建连接即生效） |
+| `udp_socket_buffer_bytes` | UDP 套接字 `SO_RCVBUF` / `SO_SNDBUF` 申请大小，65536–67108864 字节（默认 4 MiB，受操作系统 sysctl 上限约束；入站监听器需重启或重绑端口生效，上游客户端新建连接即生效） |
+| `packet_threshold` | 判定丢包的乱序包数阈值，3–64（默认 16，兼容公网 ECMP / Wi-Fi 乱序） |
+| `time_threshold_permille` | 判定丢包的时间阈值，1001–4000，单位为 RTT 的千分之一（默认 2000，即 2.0 倍 RTT） |
 | `persistent_congestion_threshold` | 持续拥塞阈值，1–16 个探测超时周期 |
-| `segmentation_offload` | 在可用时允许 UDP 分段卸载，可选 `true`、`false` |
+| `segmentation_offload` | 是否启用 UDP 分段卸载（GSO），可选 `true`、`false`。默认 `false` 以避免云主机 `virtio_net` 软件 GSO 突发丢包；物理机支持硬件 UDP GSO 时可手动开启 |
 
-在线修改时先通过 `GET /_bifrost/api/config/vpn/quic` 读取配置，再向同一路径发送 JSON 格式的 `PUT` 请求。请求体包含 `protocol`（`hysteria2` 或 `tuic`）、`expected`（刚读到的该协议完整配置）和 `changes`（只传要修改的字段）。使用已登录的管理会话，将 `GET /_bifrost/api/security/csrf` 返回的 `csrf_token` 放入 `X-Bifrost-CSRF` 请求头。无效参数返回 400，遇到 409 需重新读取配置。保存成功后写入配置文件，并从下一条 QUIC 连接开始使用。测试时请重连客户端，已有隧道继续使用原参数。QUIC 会恢复丢失的可靠流数据，普通 DATAGRAM 数据报不补发。
+在线修改时先通过 `GET /_bifrost/api/config/vpn/quic` 读取配置，再向同一路径发送 JSON 格式的 `PUT` 请求。请求体包含 `protocol`（`hysteria2`、`tuic`、`upstream_hysteria2` 或 `upstream_tuic`）、`expected`（刚读到的该协议完整配置）和 `changes`（只传要修改的字段）。使用已登录的管理会话，将 `GET /_bifrost/api/security/csrf` 返回的 `csrf_token` 放入 `X-Bifrost-CSRF` 请求头。无效参数返回 400，遇到 409 需重新读取配置。保存成功后写入配置文件：传输层参数从下一条 QUIC 连接开始生效（上游连接池会按参数指纹自动隔离并建立新连接）；入站监听器的 `max_udp_payload_size` 与 `udp_socket_buffer_bytes` 属于套接字绑定参数，在下次重启或重绑端口时生效。测试时请重连客户端，已有隧道继续使用原参数。QUIC 会恢复丢失的可靠流数据，普通 DATAGRAM 数据报不补发。
 
 ### 在手机上调试自己的应用
 
