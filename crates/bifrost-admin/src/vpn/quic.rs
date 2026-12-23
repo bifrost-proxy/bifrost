@@ -127,11 +127,50 @@ mod tests {
         let other = request("hysteria2", json!({"segmentation_offload":true}));
         assert_eq!(apply(&cm, &other).await.status(), 200);
         assert!(cm.vpn_quic().await.hysteria2.segmentation_offload);
-        let up_hy = request("upstream_hysteria2", json!({"packet_threshold": 6}));
+        let up_hy = request(
+            "upstream_hysteria2",
+            json!({
+                "packet_threshold": 6,
+                "max_udp_payload_size": 1360,
+                "udp_socket_buffer_bytes": 2097152
+            }),
+        );
         assert_eq!(apply(&cm, &up_hy).await.status(), 200);
-        assert_eq!(cm.vpn_quic().await.upstream_hysteria2.packet_threshold, 6);
+        let up_hy_after = cm.vpn_quic().await.upstream_hysteria2;
+        assert_eq!(up_hy_after.packet_threshold, 6);
+        assert_eq!(up_hy_after.max_udp_payload_size, 1360);
+        assert_eq!(up_hy_after.udp_socket_buffer_bytes, 2_097_152);
         let up_tuic = request("upstream_tuic", json!({"packet_threshold": 9}));
         assert_eq!(apply(&cm, &up_tuic).await.status(), 200);
         assert_eq!(cm.vpn_quic().await.upstream_tuic.packet_threshold, 9);
+        let hy_current = cm.vpn_quic().await.hysteria2;
+        assert_eq!(
+            apply(
+                &cm,
+                &serde_json::to_vec(&json!({
+                    "protocol": "hysteria2",
+                    "expected": hy_current,
+                    "changes": {"max_udp_payload_size": 500}
+                }))
+                .unwrap()
+            )
+            .await
+            .status(),
+            400
+        );
+        assert_eq!(
+            apply(
+                &cm,
+                &serde_json::to_vec(&json!({
+                    "protocol": "hysteria2",
+                    "expected": hy_current,
+                    "changes": {"udp_socket_buffer_bytes": 1024}
+                }))
+                .unwrap()
+            )
+            .await
+            .status(),
+            400
+        );
     }
 }

@@ -192,6 +192,49 @@ struct PoolEntry {
 static POOL: LazyLock<Mutex<HashMap<PoolKey, PoolEntry>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
+static UPSTREAM_CONFIG: LazyLock<
+    std::sync::RwLock<Option<std::sync::Weak<bifrost_storage::ConfigManager>>>,
+> = LazyLock::new(|| std::sync::RwLock::new(None));
+
+/// Register the active `ConfigManager` so upstream Hysteria 2 / TUIC dials
+/// dynamically pick up `[vpn.quic.upstream_hysteria2]` and `[vpn.quic.upstream_tuic]`.
+/// Uses a `Weak` reference so dropped test/server instances automatically revert
+/// to `QuicTuning::default()`.
+pub(crate) fn register_config_manager(cm: &Arc<bifrost_storage::ConfigManager>) {
+    *UPSTREAM_CONFIG.write().unwrap_or_else(|e| e.into_inner()) = Some(Arc::downgrade(cm));
+}
+
+/// Resolve the live upstream `QuicTuning` for `protocol` from a specific `ConfigManager`.
+pub(crate) fn upstream_tuning_from(
+    cm: &bifrost_storage::ConfigManager,
+    protocol: QuicUpstreamProtocol,
+) -> bifrost_storage::QuicTuning {
+    let Some(cfg) = cm.try_config() else {
+        return bifrost_storage::QuicTuning::default();
+    };
+    let vpn_quic = cfg.vpn.map(|v| v.quic).unwrap_or_default();
+    match protocol {
+        QuicUpstreamProtocol::Hysteria2 => vpn_quic.upstream_hysteria2,
+        QuicUpstreamProtocol::Tuic => vpn_quic.upstream_tuic,
+    }
+}
+
+/// Resolve the live upstream `QuicTuning` for `protocol` from the registered
+/// `ConfigManager`, falling back to `QuicTuning::default()` when unavailable.
+pub(crate) fn current_upstream_tuning(
+    protocol: QuicUpstreamProtocol,
+) -> bifrost_storage::QuicTuning {
+    let cm = UPSTREAM_CONFIG
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .and_then(std::sync::Weak::upgrade);
+    match cm {
+        Some(cm) => upstream_tuning_from(&cm, protocol),
+        None => bifrost_storage::QuicTuning::default(),
+    }
+}
+
 /// Drop all pooled upstream QUIC connections (e.g. on config reload or rollback).
 #[allow(dead_code)]
 pub(crate) async fn clear_pool() {
@@ -310,8 +353,11 @@ async fn dial_fresh(spec: &QuicUpstreamSpec) -> Result<Arc<PooledConnection>> {
     } else {
         IpAddr::V6(Ipv6Addr::UNSPECIFIED)
     };
-    let endpoint = super::quic::socket::bind_client_endpoint(SocketAddr::new(bind_ip, 0))
-        .map_err(|e| BifrostError::Network(format!("Failed to bind QUIC client socket: {e}")))?;
+    let endpoint =
+        super::quic::socket::bind_client_endpoint(SocketAddr::new(bind_ip, 0), spec.tuning)
+            .map_err(|e| {
+                BifrostError::Network(format!("Failed to bind QUIC client socket: {e}"))
+            })?;
     let connecting = endpoint
         .connect_with(cfg, addr, &spec.server_name)
         .map_err(|e| BifrostError::Tls(format!("QUIC connect config error: {e}")))?;
@@ -645,4 +691,85 @@ pub(crate) async fn associate_udp(
         }
     }
     result
+}
+
+#[cfg(test)]
+pub(crate) static UPSTREAM_CONFIG_TEST_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn upstream_tuning_reads_registered_config_manager_and_isolates_pool_key() {
+        let _guard = UPSTREAM_CONFIG_TEST_LOCK.lock().await;
+        let tmp = tempfile::tempdir().unwrap();
+        let cm = Arc::new(bifrost_storage::ConfigManager::new(tmp.path().into()).unwrap());
+        register_config_manager(&cm);
+
+        let initial = cm.vpn_quic().await;
+        assert_eq!(
+            upstream_tuning_from(&cm, QuicUpstreamProtocol::Hysteria2),
+            initial.upstream_hysteria2
+        );
+        assert_eq!(
+            upstream_tuning_from(&cm, QuicUpstreamProtocol::Tuic),
+            initial.upstream_tuic
+        );
+
+        let mut next = initial;
+        next.upstream_hysteria2.max_udp_payload_size = 1320;
+        next.upstream_hysteria2.udp_socket_buffer_bytes = 2 * 1024 * 1024;
+        next.upstream_hysteria2.packet_threshold = 24;
+        next.upstream_tuic.max_udp_payload_size = 1340;
+        next.upstream_tuic.time_threshold_permille = 2500;
+        assert!(cm.replace_vpn_quic(initial, next).await.unwrap());
+
+        let hy_tuning = upstream_tuning_from(&cm, QuicUpstreamProtocol::Hysteria2);
+        let tuic_tuning = upstream_tuning_from(&cm, QuicUpstreamProtocol::Tuic);
+        assert_eq!(hy_tuning.max_udp_payload_size, 1320);
+        assert_eq!(hy_tuning.udp_socket_buffer_bytes, 2 * 1024 * 1024);
+        assert_eq!(hy_tuning.packet_threshold, 24);
+        assert_eq!(tuic_tuning.max_udp_payload_size, 1340);
+        assert_eq!(tuic_tuning.time_threshold_permille, 2500);
+
+        register_config_manager(&cm);
+        assert_eq!(
+            current_upstream_tuning(QuicUpstreamProtocol::Hysteria2),
+            hy_tuning
+        );
+        assert_eq!(
+            current_upstream_tuning(QuicUpstreamProtocol::Tuic),
+            tuic_tuning
+        );
+
+        let spec_before = QuicUpstreamSpec {
+            protocol: QuicUpstreamProtocol::Hysteria2,
+            host: "127.0.0.1".into(),
+            port: 8445,
+            server_name: "localhost".into(),
+            uuid: None,
+            password: "secret".into(),
+            ca_pem: None,
+            udp_relay_mode: TuicUdpRelayMode::Native,
+            tuning: initial.upstream_hysteria2,
+        };
+        let spec_after = QuicUpstreamSpec {
+            tuning: hy_tuning,
+            ..spec_before.clone()
+        };
+        assert_ne!(spec_before.pool_key(), spec_after.pool_key());
+
+        // Dropping the registered ConfigManager reverts the Weak slot to defaults.
+        *UPSTREAM_CONFIG.write().unwrap_or_else(|e| e.into_inner()) = Some(Arc::downgrade(&cm));
+        drop(cm);
+        assert_eq!(
+            current_upstream_tuning(QuicUpstreamProtocol::Hysteria2),
+            bifrost_storage::QuicTuning::default()
+        );
+        assert_eq!(
+            current_upstream_tuning(QuicUpstreamProtocol::Tuic),
+            bifrost_storage::QuicTuning::default()
+        );
+    }
 }

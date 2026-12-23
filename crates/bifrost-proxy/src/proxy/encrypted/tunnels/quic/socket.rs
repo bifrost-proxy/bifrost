@@ -10,27 +10,24 @@
 //!    collapsing upload from ~10–15 MiB/s down to <1.8 MiB/s. Plain `sendto()`
 //!    eliminates all checksum errors (`InCsumErrors = 0`) and restores full throughput.
 
+use bifrost_storage::QuicTuning;
 use quinn::{Endpoint, EndpointConfig, ServerConfig};
 use socket2::{Domain, Protocol, Socket, Type};
 use std::io;
 use std::net::SocketAddr;
 use std::sync::Arc;
 
-/// Target kernel UDP send/receive socket buffer size (4 MiB).
-pub(crate) const QUIC_UDP_SOCKET_BUFFER_BYTES: usize = 4 * 1024 * 1024;
-/// Advertised `max_udp_payload_size` transport parameter (1380 B) so peers such as
-/// sing-box / quic-go do not PLPMTUD-escalate past ~1400 B where WAN NAT/GRO paths
-/// trigger UDP checksum drops (`InCsumErrors`) and post-download upload collapse.
-pub(crate) const QUIC_MAX_UDP_PAYLOAD_SIZE: u16 = 1380;
-
-fn tuned_endpoint_config() -> EndpointConfig {
+fn tuned_endpoint_config(max_udp_payload_size: u16) -> EndpointConfig {
     let mut cfg = EndpointConfig::default();
-    let _ = cfg.max_udp_payload_size(QUIC_MAX_UDP_PAYLOAD_SIZE);
+    let _ = cfg.max_udp_payload_size(max_udp_payload_size);
     cfg
 }
 
 /// Bind a `std::net::UdpSocket` with best-effort enlarged `SO_RCVBUF` / `SO_SNDBUF`.
-pub(crate) fn bind_tuned_udp(addr: SocketAddr) -> io::Result<std::net::UdpSocket> {
+pub(crate) fn bind_tuned_udp(
+    addr: SocketAddr,
+    buffer_bytes: u32,
+) -> io::Result<std::net::UdpSocket> {
     let domain = if addr.is_ipv4() {
         Domain::IPV4
     } else {
@@ -40,34 +37,40 @@ pub(crate) fn bind_tuned_udp(addr: SocketAddr) -> io::Result<std::net::UdpSocket
     if addr.is_ipv6() {
         let _ = sock.set_only_v6(false);
     }
-    let _ = sock.set_recv_buffer_size(QUIC_UDP_SOCKET_BUFFER_BYTES);
-    let _ = sock.set_send_buffer_size(QUIC_UDP_SOCKET_BUFFER_BYTES);
+    let buf_size = buffer_bytes as usize;
+    let _ = sock.set_recv_buffer_size(buf_size);
+    let _ = sock.set_send_buffer_size(buf_size);
     sock.bind(&addr.into())?;
     Ok(sock.into())
 }
 
 /// Create a Quinn server `Endpoint` with tuned UDP buffers (and safe Apple socket).
-pub(crate) fn bind_server_endpoint(config: ServerConfig, addr: SocketAddr) -> io::Result<Endpoint> {
-    let std_sock = bind_tuned_udp(addr)?;
-    build_endpoint(Some(config), std_sock)
+pub(crate) fn bind_server_endpoint(
+    config: ServerConfig,
+    addr: SocketAddr,
+    tuning: QuicTuning,
+) -> io::Result<Endpoint> {
+    let std_sock = bind_tuned_udp(addr, tuning.udp_socket_buffer_bytes)?;
+    build_endpoint(Some(config), std_sock, tuning.max_udp_payload_size)
 }
 
 /// Create a Quinn client `Endpoint` with tuned UDP buffers (and safe Apple socket).
-pub(crate) fn bind_client_endpoint(addr: SocketAddr) -> io::Result<Endpoint> {
-    let std_sock = bind_tuned_udp(addr)?;
-    build_endpoint(None, std_sock)
+pub(crate) fn bind_client_endpoint(addr: SocketAddr, tuning: QuicTuning) -> io::Result<Endpoint> {
+    let std_sock = bind_tuned_udp(addr, tuning.udp_socket_buffer_bytes)?;
+    build_endpoint(None, std_sock, tuning.max_udp_payload_size)
 }
 
 #[cfg(target_vendor = "apple")]
 fn build_endpoint(
     server_config: Option<ServerConfig>,
     std_sock: std::net::UdpSocket,
+    max_udp_payload_size: u16,
 ) -> io::Result<Endpoint> {
     std_sock.set_nonblocking(true)?;
     let local = std_sock.local_addr()?;
     let tokio_sock = tokio::net::UdpSocket::from_std(std_sock)?;
     Endpoint::new_with_abstract_socket(
-        tuned_endpoint_config(),
+        tuned_endpoint_config(max_udp_payload_size),
         server_config,
         Arc::new(PlainUdpSocket {
             io: Arc::new(tokio_sock),
@@ -81,9 +84,10 @@ fn build_endpoint(
 fn build_endpoint(
     server_config: Option<ServerConfig>,
     std_sock: std::net::UdpSocket,
+    max_udp_payload_size: u16,
 ) -> io::Result<Endpoint> {
     Endpoint::new(
-        tuned_endpoint_config(),
+        tuned_endpoint_config(max_udp_payload_size),
         server_config,
         std_sock,
         Arc::new(quinn::TokioRuntime),
@@ -174,8 +178,9 @@ mod tests {
 
     #[tokio::test]
     async fn tuned_udp_socket_enlarges_buffers_and_binds_endpoints() {
+        let default_tuning = QuicTuning::default();
         let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
-        let sock = bind_tuned_udp(addr).unwrap();
+        let sock = bind_tuned_udp(addr, default_tuning.udp_socket_buffer_bytes).unwrap();
         let ref_sock = socket2::SockRef::from(&sock);
         let rcv = ref_sock.recv_buffer_size().unwrap();
         let snd = ref_sock.send_buffer_size().unwrap();
@@ -185,21 +190,31 @@ mod tests {
 
         // IPv6 bind path is also exercised when supported by host.
         let v6_addr = SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), 0);
-        let _ = bind_tuned_udp(v6_addr);
+        let _ = bind_tuned_udp(v6_addr, default_tuning.udp_socket_buffer_bytes);
 
-        let ep = bind_client_endpoint(addr).unwrap();
+        let custom_tuning = QuicTuning {
+            max_udp_payload_size: 1320,
+            udp_socket_buffer_bytes: 512 * 1024,
+            ..default_tuning
+        };
+        let ep = bind_client_endpoint(addr, custom_tuning).unwrap();
         assert!(ep.local_addr().unwrap().port() > 0);
         assert_eq!(
-            tuned_endpoint_config().get_max_udp_payload_size(),
-            u64::from(QUIC_MAX_UDP_PAYLOAD_SIZE)
+            tuned_endpoint_config(default_tuning.max_udp_payload_size).get_max_udp_payload_size(),
+            u64::from(default_tuning.max_udp_payload_size)
+        );
+        assert_eq!(
+            tuned_endpoint_config(custom_tuning.max_udp_payload_size).get_max_udp_payload_size(),
+            1320
         );
     }
 
     #[cfg(target_vendor = "apple")]
     #[tokio::test]
     async fn apple_plain_udp_adapter_roundtrips() {
+        let buf_bytes = QuicTuning::default().udp_socket_buffer_bytes;
         let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
-        let s1 = bind_tuned_udp(addr).unwrap();
+        let s1 = bind_tuned_udp(addr, buf_bytes).unwrap();
         s1.set_nonblocking(true).unwrap();
         let a1 = s1.local_addr().unwrap();
         let p1 = Arc::new(PlainUdpSocket {
@@ -207,7 +222,7 @@ mod tests {
             local: a1,
         });
 
-        let s2 = bind_tuned_udp(addr).unwrap();
+        let s2 = bind_tuned_udp(addr, buf_bytes).unwrap();
         s2.set_nonblocking(true).unwrap();
         let a2 = s2.local_addr().unwrap();
         let p2 = Arc::new(PlainUdpSocket {

@@ -22,6 +22,8 @@ pub struct QuicTuning {
     pub initial_rtt_ms: u32,
     pub initial_mtu: u16,
     pub mtu_upper_bound: u16,
+    pub max_udp_payload_size: u16,
+    pub udp_socket_buffer_bytes: u32,
     pub packet_threshold: u32,
     pub time_threshold_permille: u32,
     pub persistent_congestion_threshold: u32,
@@ -40,6 +42,8 @@ impl Default for QuicTuning {
             initial_rtt_ms: 100,
             initial_mtu: 1350,
             mtu_upper_bound: 1380,
+            max_udp_payload_size: 1380,
+            udp_socket_buffer_bytes: 4_194_304,
             packet_threshold: 16,
             time_threshold_permille: 2000,
             persistent_congestion_threshold: 3,
@@ -78,6 +82,12 @@ impl QuicTuning {
         if !(1200..=1452).contains(&self.mtu_upper_bound) || self.mtu_upper_bound < self.initial_mtu
         {
             return Err("mtu_upper_bound must be 1200..1452 and >= initial_mtu");
+        }
+        if !(1200..=1472).contains(&self.max_udp_payload_size) {
+            return Err("max_udp_payload_size must be 1200..1472");
+        }
+        if !(65_536..=67_108_864).contains(&self.udp_socket_buffer_bytes) {
+            return Err("udp_socket_buffer_bytes must be 65536..67108864");
         }
         if !(3..=64).contains(&self.packet_threshold) {
             return Err("packet_threshold must be 3..64");
@@ -136,6 +146,7 @@ mod tests {
             "stream_receive_window_bytes",
             "receive_window_bytes",
             "initial_rtt_ms",
+            "udp_socket_buffer_bytes",
             "packet_threshold",
             "time_threshold_permille",
             "persistent_congestion_threshold",
@@ -145,7 +156,7 @@ mod tests {
                 assert!(t.validate().unwrap_err().contains(field));
             }
         }
-        for field in ["initial_mtu", "mtu_upper_bound"] {
+        for field in ["initial_mtu", "mtu_upper_bound", "max_udp_payload_size"] {
             for value in [500u16, 2000u16] {
                 let t: QuicTuning = toml::from_str(&format!("{field}={value}")).unwrap();
                 assert!(t.validate().unwrap_err().contains(field));

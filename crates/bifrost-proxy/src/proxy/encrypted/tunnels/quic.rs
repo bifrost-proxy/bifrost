@@ -210,6 +210,7 @@ pub(crate) async fn serve(
     auth: Auth,
     routes: Routes,
     config: quinn::ServerConfig,
+    initial_tuning: bifrost_storage::QuicTuning,
     site: Option<Arc<Site>>,
     probe: Arc<Loopback>,
 ) -> io::Result<()> {
@@ -226,7 +227,7 @@ pub(crate) async fn serve(
         .as_ref()
         .and_then(|i| i.state.config_manager.clone());
     let mut server_config = Arc::new(config);
-    let mut applied = bifrost_storage::QuicTuning::default();
+    let mut applied = initial_tuning;
     let auth = Arc::new(auth);
     let mut sessions = JoinSet::new();
     loop {

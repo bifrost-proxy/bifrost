@@ -622,9 +622,23 @@ async fn quic_upstream_hysteria2_and_tuic_tcp_udp_and_negative_cases() {
         let tuic_addr = listeners.quic[1].endpoint.local_addr().unwrap();
         let tuic_ca = listeners.quic[1].identity.ca.certificate_pem().to_owned();
 
-        let state = Arc::new(bifrost_admin::AdminState::new(0));
+        let _upstream_guard = quic_client::UPSTREAM_CONFIG_TEST_LOCK.lock().await;
+        let cm = Arc::new(bifrost_storage::ConfigManager::new(dir.path().into()).unwrap());
+        let old_quic = cm.vpn_quic().await;
+        let mut custom_quic = old_quic;
+        custom_quic.upstream_hysteria2.max_udp_payload_size = 1340;
+        custom_quic.upstream_hysteria2.udp_socket_buffer_bytes = 2 * 1024 * 1024;
+        custom_quic.upstream_hysteria2.packet_threshold = 20;
+        assert!(cm.replace_vpn_quic(old_quic, custom_quic).await.unwrap());
+        let mut admin = bifrost_admin::AdminState::new(0);
+        admin.config_manager = Some(cm.clone());
+        let state = Arc::new(admin);
         state.runtime_config.write().await.enable_tls_interception = false;
         let server = ProxyServer::new(ProxyConfig::default()).with_admin_state_shared(state);
+        assert_eq!(
+            quic_client::upstream_tuning_from(&cm, QuicUpstreamProtocol::Hysteria2),
+            custom_quic.upstream_hysteria2
+        );
         let task = tokio::spawn(async move { listeners.serve(&server).await });
 
         // Local TCP echo origin

@@ -218,7 +218,12 @@ impl VpnProfile {
         })
     }
 
-    async fn bind(&self, name: &str, port: u16) -> Result<ExtraListeners> {
+    async fn bind(
+        &self,
+        name: &str,
+        port: u16,
+        quic_tuning: bifrost_storage::VpnQuic,
+    ) -> Result<ExtraListeners> {
         let prefix = format!("BIFROST_{name}_");
         let listen = format!("{prefix}LISTEN");
         if env(&listen).is_some() {
@@ -226,7 +231,7 @@ impl VpnProfile {
                 "Remove {listen} before using managed listeners"
             )));
         }
-        ExtraListeners::load(&self.dir, |key| {
+        ExtraListeners::load_with_quic(&self.dir, quic_tuning, |key| {
             if key == listen {
                 Some(SocketAddr::new(self.config.bind, port).to_string())
             } else if key.starts_with(&prefix) {
@@ -256,12 +261,16 @@ impl ExtraListeners {
         profile: Option<VpnProfile>,
         state: &AdminState,
     ) -> Result<Option<Self>> {
-        if let Some(cm) = &state.config_manager {
-            cm.vpn_quic()
-                .await
+        let quic_tuning = if let Some(cm) = &state.config_manager {
+            crate::proxy::encrypted::tunnels::quic_client::register_config_manager(cm);
+            let tuning = cm.vpn_quic().await;
+            tuning
                 .validate()
                 .map_err(|e| BifrostError::Config(e.into()))?;
-        }
+            tuning
+        } else {
+            bifrost_storage::VpnQuic::default()
+        };
         let profile = match profile {
             Some(profile) => profile,
             None => {
@@ -272,7 +281,7 @@ impl ExtraListeners {
                 VpnProfile::managed_idle(dir, stored)?
             }
         };
-        let mut extra = Self::load(dir, |key| {
+        let mut extra = Self::load_with_quic(dir, quic_tuning, |key| {
             if key
                 .strip_prefix("BIFROST_")
                 .and_then(|s| s.strip_suffix("_LISTEN"))
@@ -294,7 +303,7 @@ impl ExtraListeners {
         let mut bound = Bound::new();
         for (name, port) in profile.config.ports.entries() {
             if profile.active(name) {
-                bound.insert(name, profile.bind(name, port).await?);
+                bound.insert(name, profile.bind(name, port, quic_tuning).await?);
             }
         }
         let cm = state
@@ -378,6 +387,7 @@ impl Managed {
         let state = server
             .admin_state()
             .expect("managed server has admin state");
+        let quic_tuning = self.cm.vpn_quic().await;
         let mut certs = state.proxy_certificates.read().clone();
         let mut staged = Bound::new();
         for ((name, port), (_, old)) in ports.entries().into_iter().zip(expected.entries()) {
@@ -388,7 +398,7 @@ impl Managed {
                 return Err(BifrostError::Config("Inactive listener".into()));
             }
             let next = p
-                .bind(name, port)
+                .bind(name, port, quic_tuning)
                 .await
                 .map_err(|_| BifrostError::Config(format!("Cannot bind {name} port {port}")))?;
             certs.retain(|c| !c.protocol.eq_ignore_ascii_case(name));
@@ -459,6 +469,7 @@ impl Managed {
             .validate_selected(next_enabled_set, Some(state.port()))
             .map_err(|e| BifrostError::Config(e.into()))?;
 
+        let quic_tuning = self.cm.vpn_quic().await;
         let mut certs = state.proxy_certificates.read().clone();
         let staged = if next_enabled && (!was_enabled || next_port != old_port) {
             self.profile.ensure_creds()?;
@@ -467,7 +478,7 @@ impl Managed {
             }
             let next = self
                 .profile
-                .bind(canonical_name, next_port)
+                .bind(canonical_name, next_port, quic_tuning)
                 .await
                 .map_err(|_| {
                     BifrostError::Config(format!("Cannot bind {canonical_name} port {next_port}"))
