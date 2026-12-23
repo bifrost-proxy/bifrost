@@ -1211,4 +1211,16 @@ mod tests {
         assert!(prefix.is_empty());
         assert_eq!(reader, payload);
     }
+
+    #[test]
+    fn transport_classifies_quic_and_unknown_schemes() {
+        assert_eq!(transport(None), "direct");
+        assert_eq!(transport(Some("trojan://a:1")), "trojan");
+        assert_eq!(transport(Some("shadowsocks://a:1")), "shadowsocks");
+        assert_eq!(transport(Some("hysteria2://a:1")), "hysteria2");
+        assert_eq!(transport(Some("tuic://a:1")), "tuic");
+        assert_eq!(transport(Some("https://a:1")), "https");
+        assert_eq!(transport(Some("http://a:1")), "http");
+        assert_eq!(transport(Some("custom://a:1")), "unknown");
+    }
 }

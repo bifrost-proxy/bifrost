@@ -121,5 +121,11 @@ mod tests {
         let other = request("hysteria2", json!({"segmentation_offload":false}));
         assert_eq!(apply(&cm, &other).await.status(), 200);
         assert!(!cm.vpn_quic().await.hysteria2.segmentation_offload);
+        let up_hy = request("upstream_hysteria2", json!({"packet_threshold": 6}));
+        assert_eq!(apply(&cm, &up_hy).await.status(), 200);
+        assert_eq!(cm.vpn_quic().await.upstream_hysteria2.packet_threshold, 6);
+        let up_tuic = request("upstream_tuic", json!({"packet_threshold": 9}));
+        assert_eq!(apply(&cm, &up_tuic).await.status(), 200);
+        assert_eq!(cm.vpn_quic().await.upstream_tuic.packet_threshold, 9);
     }
 }

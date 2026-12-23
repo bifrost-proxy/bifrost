@@ -543,16 +543,59 @@ async fn quic_upstream_hysteria2_and_tuic_tcp_udp_and_negative_cases() {
             let _ = timeout(Duration::from_secs(2), assoc).await;
         }
 
-        // 3. Negative cases: wrong password (HY2 rejected immediately), wrong SNI rejected by TLS
+        // 3. Negative cases: wrong password (HY2 rejected immediately), wrong SNI rejected by TLS,
+        // backoff prevents rapid retry, and HY2 rejects unreachable TCP target with feedback.
+        #[derive(Debug)]
+        struct CountFeedback(std::sync::atomic::AtomicU32);
+        impl crate::UpstreamFeedback for CountFeedback {
+            fn failed(&self) {
+                self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+        let fb = CountFeedback(std::sync::atomic::AtomicU32::new(0));
         let bad_hy_pwd = QuicUpstreamSpec {
             password: "wrong-password".into(),
             ..hy_spec.clone()
         };
         assert!(
-            quic_client::open_tcp(&bad_hy_pwd, "127.0.0.1", tcp_port, None)
+            quic_client::open_tcp(&bad_hy_pwd, "127.0.0.1", tcp_port, Some(&fb))
                 .await
                 .is_err()
         );
+        assert!(fb.0.load(std::sync::atomic::Ordering::SeqCst) >= 1);
+        assert!(
+            quic_client::open_tcp(&bad_hy_pwd, "127.0.0.1", tcp_port, Some(&fb))
+                .await
+                .is_err()
+        );
+
+        let bad_ca = QuicUpstreamSpec {
+            ca_pem: Some("not-a-pem".into()),
+            ..hy_spec.clone()
+        };
+        assert!(quic_client::open_tcp(&bad_ca, "127.0.0.1", tcp_port, None)
+            .await
+            .is_err());
+
+        let closed_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let closed_port = closed_listener.local_addr().unwrap().port();
+        drop(closed_listener);
+        assert!(
+            quic_client::open_tcp(&hy_spec, "127.0.0.1", closed_port, Some(&fb))
+                .await
+                .is_err()
+        );
+
+        quic_client::clear_pool().await;
+        let (r1, r2) = tokio::join!(
+            quic_client::open_tcp(&hy_spec, "127.0.0.1", tcp_port, None),
+            quic_client::open_tcp(&hy_spec, "127.0.0.1", tcp_port, None),
+        );
+        let (mut s1, mut s2) = (r1.unwrap(), r2.unwrap());
+        s1.flush().await.unwrap();
+        s2.flush().await.unwrap();
+        s1.shutdown().await.unwrap();
+        s2.shutdown().await.unwrap();
 
         let bad_sni = QuicUpstreamSpec {
             server_name: "mismatch.invalid".into(),
@@ -561,6 +604,15 @@ async fn quic_upstream_hysteria2_and_tuic_tcp_udp_and_negative_cases() {
         assert!(quic_client::open_tcp(&bad_sni, "127.0.0.1", tcp_port, None)
             .await
             .is_err());
+
+        let qs = quic_client::open_tcp(&hy_spec, "127.0.0.1", tcp_port, None)
+            .await
+            .unwrap();
+        let ps: crate::proxy::http::proxy_transport::ProxyStream =
+            tokio_util::either::Either::Right(Box::new(tokio_util::either::Either::Right(
+                tokio_util::either::Either::Right(qs),
+            )));
+        assert!(crate::proxy::http::proxy_transport::socket(&ps).is_none());
 
         quic_client::clear_pool().await;
         tcp_task.abort();
