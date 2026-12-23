@@ -1,4 +1,4 @@
-import { get, post, put } from "./client";
+import { del, get, post, put } from "./client";
 
 export const protocols: Record<string, string> = {
   https: "HTTPS",
@@ -84,3 +84,147 @@ export const updateManagedListener = (payload: UpdateManagedListenerRequest) =>
   put<ManagedListenersState>("/config/vpn/listeners/manage", payload);
 export const updateMainServerPort = (port: number) =>
   put<UpdateMainPortResponse>("/config/server", { port });
+
+export type QuicHopRole = "inbound" | "upstream";
+export type QuicProtocolName = "hysteria2" | "tuic";
+export type QuicConnectionState =
+  | "handshaking"
+  | "authenticated"
+  | "forwarding"
+  | "closed";
+
+export interface QuicStageStatus {
+  handshake_ok: boolean;
+  auth_ok: boolean;
+  forward_ok: boolean;
+}
+
+export interface QuicDirectionMetrics {
+  local_rx_payload_bytes: number;
+  local_tx_payload_bytes: number;
+  local_rx_tunnel_bytes: number;
+  local_tx_tunnel_bytes: number;
+  client_upload_payload_bytes: number;
+  client_download_payload_bytes: number;
+  client_upload_tunnel_bytes: number;
+  client_download_tunnel_bytes: number;
+  retransmit_overhead_bytes: number;
+  client_upload_bps: number | null;
+  client_download_bps: number | null;
+  local_rx_tunnel_bps: number | null;
+  local_tx_tunnel_bps: number | null;
+}
+
+export interface QuicMetricSample {
+  ts_ms: number;
+  elapsed_ms: number;
+  rtt_ms: number | null;
+  min_rtt_ms: number | null;
+  cwnd_bytes: number | null;
+  current_mtu: number | null;
+  bytes_in_flight: number | null;
+  flow_control_blocked_ms: number | null;
+  recovery_events: number | null;
+  sent_packets: number;
+  lost_packets: number;
+  estimated_loss_rate: number | null;
+  congestion_events: number;
+  active_streams: number;
+  active_udp_flows: number;
+  udp_queue_overflows: number;
+  datagram_drops: number;
+  tx_data_blocked_frames: number;
+  rx_data_blocked_frames: number;
+  direction: QuicDirectionMetrics;
+}
+
+export interface QuicMarker {
+  ts_ms: number;
+  kind: string;
+  detail: string;
+}
+
+export interface QuicConnectionSummary {
+  id: string;
+  role: QuicHopRole;
+  protocol: QuicProtocolName;
+  node: string;
+  correlation_scope: string;
+  established_at_ms: number;
+  closed_at_ms: number | null;
+  config_version: number;
+  congestion_control: string;
+  state: QuicConnectionState;
+  stages: QuicStageStatus;
+  handshake_ms: number | null;
+  auth_ms: number | null;
+  close_reason: string | null;
+  active_streams: number;
+  total_streams: number;
+  reused_streams: number;
+  active_udp_flows: number;
+  udp_queue_overflows: number;
+  datagram_drops: number;
+  latest: QuicMetricSample | null;
+}
+
+export interface QuicConnectionsPage {
+  page: number;
+  page_size: number;
+  total: number;
+  active_count: number;
+  sampling_interval_secs: number;
+  retention_secs: number;
+  items: QuicConnectionSummary[];
+}
+
+export interface QuicConnectionDetail {
+  summary: QuicConnectionSummary;
+  sample_interval_secs: number;
+  retention_secs: number;
+  detail_sampling_active: boolean;
+  notes: string[];
+  markers: QuicMarker[];
+  samples: QuicMetricSample[];
+}
+
+export interface LoadQuicConnectionsParams {
+  role?: QuicHopRole;
+  protocol?: QuicProtocolName;
+  include_closed?: boolean;
+  page?: number;
+  page_size?: number;
+}
+
+export function loadQuicConnections(
+  params: LoadQuicConnectionsParams = {},
+  signal?: AbortSignal,
+) {
+  const qs = new URLSearchParams();
+  if (params.role) qs.set("role", params.role);
+  if (params.protocol) qs.set("protocol", params.protocol);
+  if (params.include_closed !== undefined) {
+    qs.set("include_closed", String(params.include_closed));
+  }
+  if (params.page !== undefined) qs.set("page", String(params.page));
+  if (params.page_size !== undefined) {
+    qs.set("page_size", String(params.page_size));
+  }
+  const suffix = qs.toString() ? `?${qs.toString()}` : "";
+  return get<QuicConnectionsPage>(`/config/vpn/quic/connections${suffix}`, {
+    signal,
+  });
+}
+
+export function loadQuicConnectionDetail(id: string, signal?: AbortSignal) {
+  return get<QuicConnectionDetail>(
+    `/config/vpn/quic/connections/${encodeURIComponent(id)}`,
+    { signal },
+  );
+}
+
+export function releaseQuicConnectionSampling(id: string) {
+  return del<{ id: string; released: boolean }>(
+    `/config/vpn/quic/connections/${encodeURIComponent(id)}/sampling`,
+  );
+}

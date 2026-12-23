@@ -26,7 +26,13 @@ pub(crate) async fn handle(req: Request<Incoming>, state: SharedAdminState) -> R
     match *req.method() {
         Method::GET => json_response(&cm.vpn_quic().await),
         Method::PUT => match Limited::new(req.into_body(), 4096).collect().await {
-            Ok(body) => apply(cm, &body.to_bytes()).await,
+            Ok(body) => {
+                let response = apply(cm, &body.to_bytes()).await;
+                if response.status().is_success() {
+                    state.quic_metrics.bump_config_version();
+                }
+                response
+            }
             Err(_) => error_response(StatusCode::BAD_REQUEST, "Invalid QUIC update"),
         },
         _ => method_not_allowed(),

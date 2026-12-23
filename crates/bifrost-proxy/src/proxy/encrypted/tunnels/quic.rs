@@ -10,11 +10,55 @@ use super::{
     packet::{self, Event, Reassembly},
     Flows, Routes, Session, HANDSHAKE, MAX_FLOWS,
 };
+use bifrost_admin::vpn::quic_metrics::{
+    QuicConnectionHandle, QuicConnectionMeta, QuicHopRole, QuicProtocol, TransportSnapshot,
+    SAMPLE_INTERVAL_SECS,
+};
 use quinn::{Connection, Endpoint, RecvStream, SendStream};
-use std::{collections::HashMap, io, sync::Arc};
+use std::{collections::HashMap, io, sync::Arc, time::Instant};
 use subtle::ConstantTimeEq;
 use tokio::{task::JoinSet, time::timeout};
 use uuid::Uuid;
+
+pub(crate) fn snapshot_connection(c: &Connection) -> TransportSnapshot {
+    let stats = c.stats();
+    let rtt_us = stats.path.rtt.as_micros();
+    let min_rtt_us = stats.path.min_rtt.as_micros();
+    TransportSnapshot {
+        rtt_us: (rtt_us > 0).then_some(rtt_us.min(u128::from(u64::MAX)) as u64),
+        min_rtt_us: (min_rtt_us > 0).then_some(min_rtt_us.min(u128::from(u64::MAX)) as u64),
+        cwnd_bytes: (stats.path.cwnd > 0).then_some(stats.path.cwnd),
+        current_mtu: (stats.path.current_mtu > 0).then_some(stats.path.current_mtu),
+        sent_packets: stats.path.sent_packets,
+        lost_packets: stats.path.lost_packets,
+        lost_bytes: stats.path.lost_bytes,
+        congestion_events: stats.path.congestion_events,
+        udp_rx_bytes: stats.udp_rx.bytes,
+        udp_tx_bytes: stats.udp_tx.bytes,
+        udp_rx_datagrams: stats.udp_rx.datagrams,
+        udp_tx_datagrams: stats.udp_tx.datagrams,
+        tx_data_blocked_frames: stats
+            .frame_tx
+            .data_blocked
+            .saturating_add(stats.frame_tx.stream_data_blocked),
+        rx_data_blocked_frames: stats
+            .frame_rx
+            .data_blocked
+            .saturating_add(stats.frame_rx.stream_data_blocked),
+        bytes_in_flight: None,
+        flow_control_blocked_ms: None,
+        recovery_events: None,
+    }
+}
+
+fn congestion_label(cc: bifrost_storage::CongestionControl) -> &'static str {
+    match cc {
+        bifrost_storage::CongestionControl::Auto => "auto",
+        bifrost_storage::CongestionControl::Bbr => "bbr",
+        bifrost_storage::CongestionControl::Cubic => "cubic",
+        bifrost_storage::CongestionControl::NewReno => "newreno",
+    }
+}
 
 // TUIC packet header, maximum domain/address and a complete UDP payload.
 const MAX_FRAME: usize = 10 + 259 + u16::MAX as usize;
@@ -199,9 +243,71 @@ pub(crate) async fn serve(
                 let site = site.clone();
                 let probe = probe.clone();
                 let routes = routes.clone();
+                let applied_cc = congestion_label(applied.congestion_control);
+                let registry = routes
+                    .inspection
+                    .as_ref()
+                    .map(|i| i.state.quic_metrics.clone());
+                let protocol = match auth.as_ref() {
+                    Auth::Hysteria(_) => QuicProtocol::Hysteria2,
+                    Auth::Tuic(_) => QuicProtocol::Tuic,
+                };
                 sessions.spawn(async move {
-                    let c = timeout(HANDSHAKE, incoming.accept_with(config)?).await??;
-                    session(c, &accounts, routes, site.as_deref(), &probe).await
+                    let handle = registry.as_ref().map(|reg| {
+                        reg.register(QuicConnectionMeta {
+                            role: QuicHopRole::Inbound,
+                            protocol,
+                            node: "listener".to_string(),
+                            config_version: reg.current_config_version(),
+                            congestion_control: applied_cc.to_string(),
+                        })
+                    });
+                    let hs_start = Instant::now();
+                    let accepted = match incoming.accept_with(config) {
+                        Ok(connecting) => timeout(HANDSHAKE, connecting).await,
+                        Err(e) => {
+                            if let Some(h) = &handle {
+                                h.mark_closed("handshake_failed");
+                            }
+                            return Err(e.into());
+                        }
+                    };
+                    let c = match accepted {
+                        Ok(Ok(conn)) => {
+                            if let Some(h) = &handle {
+                                h.mark_handshake_ok(hs_start.elapsed().as_millis() as u64);
+                                h.record_sample(snapshot_connection(&conn));
+                            }
+                            conn
+                        }
+                        Ok(Err(e)) => {
+                            if let Some(h) = &handle {
+                                h.mark_closed(&e.to_string());
+                            }
+                            return Err(e.into());
+                        }
+                        Err(e) => {
+                            if let Some(h) = &handle {
+                                h.mark_closed("idle_timeout");
+                            }
+                            return Err(e.into());
+                        }
+                    };
+                    let result =
+                        session(c.clone(), &accounts, routes, site.as_deref(), &probe, handle.clone())
+                            .await;
+                    if let Some(h) = &handle {
+                        h.record_sample(snapshot_connection(&c));
+                        let reason = match &result {
+                            Ok(()) => c
+                                .close_reason()
+                                .map(|r| r.to_string())
+                                .unwrap_or_else(|| "closed".to_string()),
+                            Err(e) => e.to_string(),
+                        };
+                        h.mark_closed(&reason);
+                    }
+                    result
                 });
             }
         }
@@ -213,9 +319,11 @@ async fn session(
     routes: Routes,
     site: Option<&Site>,
     probe: &Loopback,
+    metrics: Option<QuicConnectionHandle>,
 ) -> io::Result<()> {
     // Dropping the HTTP/3 connection also closes its underlying QUIC connection.
     let accounts = routes.policies.devices.accounts(auth.protocol());
+    let auth_start = Instant::now();
     let (user, _http) = match auth {
         Auth::Hysteria(_) => {
             let (user, http) = timeout(HANDSHAKE, hysteria(&c, &accounts, site)).await??;
@@ -233,6 +341,9 @@ async fn session(
             (timeout(HANDSHAKE, tuic(&c, &users)).await??, None)
         }
     };
+    if let Some(h) = &metrics {
+        h.mark_auth_ok(auth_start.elapsed().as_millis() as u64);
+    }
     let mut ctx = routes.session(auth.protocol(), &user, c.remote_address());
     tracing::debug!(protocol = ctx.protocol, "QUIC client authenticated");
     let hy = matches!(auth, Auth::Hysteria(_));
@@ -247,13 +358,20 @@ async fn session(
     }
     probe.authenticated(&user, &mut ctx);
     let meter = account.connect(c.remote_address());
-    let mut tick = tokio::time::interval(std::time::Duration::from_secs(1));
+    let mut tick = tokio::time::interval(std::time::Duration::from_secs(SAMPLE_INTERVAL_SECS));
     let mut prev = (0, 0);
-    let mut record = || {
+    let mut record = |active_udp: u32| {
         let stats = c.stats();
         let totals = (stats.udp_rx.bytes, stats.udp_tx.bytes);
-        meter.record(totals.0 - prev.0, totals.1 - prev.1);
+        meter.record(
+            totals.0.saturating_sub(prev.0),
+            totals.1.saturating_sub(prev.1),
+        );
         prev = totals;
+        if let Some(h) = &metrics {
+            h.set_active_udp_flows(active_udp);
+            h.record_sample(snapshot_connection(&c));
+        }
     };
     let revoked = account.revoked();
     tokio::pin!(revoked);
@@ -264,9 +382,16 @@ async fn session(
     let mut seq = 0u16;
     loop {
         let (data, reliable) = tokio::select! {
-            _=&mut revoked=>{c.close(0u32.into(),b"");return Ok(())},
-            _ = c.closed() => {record();return Ok(())},
-            _ = tick.tick()=>{record();continue},
+            _=&mut revoked=>{
+                record(flows.active_len());
+                if let Some(h) = &metrics {
+                    h.mark_closed("account_revoked");
+                }
+                c.close(0u32.into(),b"");
+                return Ok(())
+            },
+            _ = c.closed() => {record(flows.active_len());return Ok(())},
+            _ = tick.tick()=>{record(flows.active_len());continue},
             Some(result) = streams.join_next() => {
                 if let Ok(Err(e)) = result {
                     tracing::debug!(error=%e, "QUIC relay closed");
@@ -275,7 +400,7 @@ async fn session(
             }
             incoming = c.accept_bi(), if streams.len() < MAX_FLOWS => {
                 let (send, recv) = incoming?;
-                streams.spawn(tcp(ctx.clone(), send, recv, hy));
+                streams.spawn(tcp(ctx.clone(), send, recv, hy, metrics.clone()));
                 continue;
             }
             incoming = c.accept_uni(), if !hy && uni.len() < 32 => {
@@ -289,26 +414,60 @@ async fn session(
             }
             data = c.read_datagram() => (data?, false),
             Some(((id, reliable), (addr, payload))) = flows.rx.recv() => {
+                let payload_len = payload.len() as u64;
                 seq = seq.wrapping_add(1);
                 let size = if reliable { MAX_FRAME } else { c.max_datagram_size().unwrap_or_default() };
-                let Ok(packets) = packet::encode(hy, id, seq, &addr, &payload, size) else { continue };
+                let Ok(packets) = packet::encode(hy, id, seq, &addr, &payload, size) else {
+                    if let Some(h) = &metrics {
+                        h.record_datagram_drop();
+                    }
+                    continue;
+                };
+                let mut sent_any = false;
                 for pkt in packets {
                     if !reliable {
                         if let Err(err) = c.send_datagram(pkt.into()) {
+                            if let Some(h) = &metrics {
+                                h.record_datagram_drop();
+                            }
                             tracing::debug!(%err, "QUIC datagram dropped");
+                        } else {
+                            sent_any = true;
                         }
                     } else if streams.len() < MAX_FLOWS {
                         streams.spawn(send_uni(c.clone(), pkt));
+                        sent_any = true;
+                    } else if let Some(h) = &metrics {
+                        h.record_udp_queue_overflow();
+                    }
+                }
+                if sent_any {
+                    if let Some(h) = &metrics {
+                        h.add_payload_bytes(0, payload_len);
                     }
                 }
                 continue;
             }
         };
         match fragments.parse(&data, hy).await {
-            Ok(Event::Packet(id, (addr, data))) => flows.forward(&ctx, (id, reliable), addr, data),
+            Ok(Event::Packet(id, (addr, data))) => {
+                let payload_len = data.len() as u64;
+                let accepted = flows.forward(&ctx, (id, reliable), addr, data);
+                if let Some(h) = &metrics {
+                    if accepted {
+                        h.add_payload_bytes(payload_len, 0);
+                    } else {
+                        h.record_udp_queue_overflow();
+                    }
+                    h.set_active_udp_flows(flows.active_len());
+                }
+            }
             Ok(Event::Close(id)) => {
                 flows.remove((id, true));
                 flows.remove((id, false));
+                if let Some(h) = &metrics {
+                    h.set_active_udp_flows(flows.active_len());
+                }
             }
             _ => {}
         }
@@ -323,10 +482,16 @@ async fn send_uni(c: Connection, pkt: Vec<u8>) -> io::Result<()> {
     .await?
 }
 
-async fn tcp(ctx: Session, send: SendStream, mut recv: RecvStream, hy: bool) -> io::Result<()> {
+async fn tcp(
+    ctx: Session,
+    send: SendStream,
+    mut recv: RecvStream,
+    hy: bool,
+    metrics: Option<QuicConnectionHandle>,
+) -> io::Result<()> {
     let dest = timeout(HANDSHAKE, packet::connect(&mut recv, hy)).await??;
     let stream = tokio::io::join(recv, send);
-    ctx.tcp(stream, dest, hy).await
+    ctx.tcp_metered(stream, dest, hy, metrics).await
 }
 
 // Rule-only credentials have no path to a relay, datagram handler or resolver.

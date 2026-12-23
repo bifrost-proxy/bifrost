@@ -28,6 +28,7 @@ import {
 } from "../../../api/listeners";
 import { getApiErrorPayload } from "../../../api/client";
 import QuicDiagnostics from "./QuicDiagnostics";
+import QuicConnectionsPanel from "./QuicConnectionsPanel";
 
 interface ProtocolListenersProps {
   mainPort?: number;
@@ -622,6 +623,7 @@ export default function ProtocolListeners({
               )}
           </Flex>
         )}
+        <QuicConnectionsPanel />
       </Flex>
     </Card>
   );
