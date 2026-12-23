@@ -106,6 +106,7 @@ import { copyToClipboard } from "../../../utils/clipboard";
 import { usePairingRequestStore } from "../../../stores/usePairingRequestStore";
 import PairingRequestModal from "../../../components/PairingRequestModal";
 import type { SyncStatus } from "../../../api/sync";
+import { shellGrantState } from "./shellGrant";
 import type { PairingRequest } from "../../../api/remoteInvoke";
 import {
   getPowerStatus,
@@ -792,14 +793,6 @@ function getGrantAccessMode(grant: Grant): "query" | "selected" | "all" {
   return "all";
 }
 
-function getGrantSelectedPolicies(grant: Grant): string[] {
-  const binding = isRecord(grant.policy_binding) ? grant.policy_binding : null;
-  if (!binding || binding.mode !== "selected" || !Array.isArray(binding.policy_ids)) {
-    return [];
-  }
-  return binding.policy_ids.filter((item): item is string => typeof item === "string");
-}
-
 function getCallStatusColor(call: Call): string {
   switch (call.status) {
     case "completed":
@@ -1354,9 +1347,11 @@ export default function RemoteInvokeTab({
     }
 
     setEditingGrant(grant);
-    setGrantEditorPreset(preset);
+    const { stale, selected } = shellGrantState(grant, shellConfig);
+    // A preset can replace the original binding and file permissions.
+    setGrantEditorPreset(stale ? "custom" : preset);
     setGrantEditorAccessMode(accessMode);
-    setGrantEditorSelectedPolicies(getGrantSelectedPolicies(grant));
+    setGrantEditorSelectedPolicies(selected);
     setGrantEditorStdinAllowed(Boolean(grant.stdin_allowed));
     setGrantEditorInteractiveAllowed(Boolean(grant.interactive_allowed));
     setGrantEditorFileAccess(fa as FileAccessScope);
@@ -1367,7 +1362,10 @@ export default function RemoteInvokeTab({
     if (!editingGrant) {
       return;
     }
-    if (grantEditorPreset === "custom" && grantEditorAccessMode === "selected" && grantEditorSelectedPolicies.length === 0) {
+    if (grantEditorPreset === "custom" && grantEditorAccessMode === "selected" && (
+      grantEditorSelectedPolicies.length === 0 ||
+      grantEditorSelectedPolicies.some((id) => !enabledShellPolicies.some((p) => p.id === id))
+    )) {
       message.error(t("remoteInvoke.grants.choosePolicy"));
       return;
     }
@@ -1436,6 +1434,7 @@ export default function RemoteInvokeTab({
     setGrantSaveLoading(true);
     try {
       await updateGrant(editingGrant.grant_id, payload);
+      void refreshShellConfig({ silent: true });
       message.success(t("remoteInvoke.grants.updated"));
       setGrantEditorOpen(false);
       setEditingGrant(null);
@@ -2745,6 +2744,9 @@ export default function RemoteInvokeTab({
                               <Tag color="blue">
                                 {g.file_access === "read_write" ? t("remoteInvoke.grants.fileRw") : t("remoteInvoke.grants.fileRead")}
                               </Tag>
+                            )}
+                            {shellGrantState(g, shellConfig).stale && (
+                              <Tag color="warning">{t("remoteInvoke.grants.shellStale")}</Tag>
                             )}
                             {g.shell_policy_set_version_snapshot != null && (
                               <Tag color="blue">
