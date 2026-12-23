@@ -1129,14 +1129,10 @@ impl SocksHandler {
 
         match connect_result {
             Ok(target_stream) => {
-                let local_addr = if let Some(sock) = socket(&target_stream) {
-                    if let Err(e) = sock.set_nodelay(true) {
-                        debug!("Failed to set TCP_NODELAY on SOCKS5 connection: {}", e);
-                    }
+                let local_addr = socket(&target_stream).and_then(|sock| {
+                    let _ = sock.set_nodelay(true);
                     sock.local_addr().ok()
-                } else {
-                    None
-                };
+                });
                 self.send_reply(SocksReply::Succeeded, local_addr).await?;
                 if upstream_proxy_rule.is_some() {
                     debug!(

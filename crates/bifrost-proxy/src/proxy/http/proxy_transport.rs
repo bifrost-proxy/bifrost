@@ -723,8 +723,46 @@ mod tests {
         assert_eq!(tuic_spec.protocol, QuicUpstreamProtocol::Tuic);
         assert_eq!(tuic_spec.udp_relay_mode, TuicUdpRelayMode::Quic);
 
-        // Negative cases: bad query, bad udp_relay_mode, HY2 with udp_relay_mode, bad UUID
+        // Cover env-sourced SNI, CA_PEM, CA_CERT, default native UDP relay, and malformed query pairs
+        let hy_env_url = Url::parse("hysteria2://sg.example.org:8445?env=SG_HY2").unwrap();
+        let hy_env = transport(&hy_env_url, |k| match k {
+            "BIFROST_PROXY_SG_HY2_ENDPOINT" => Some("hysteria2://sg.example.org:8445".into()),
+            "BIFROST_PROXY_SG_HY2_PASSWORD" => Some("secret".into()),
+            "BIFROST_PROXY_SG_HY2_SNI" => Some("env.example.org".into()),
+            "BIFROST_PROXY_SG_HY2_CA_PEM" => Some("-----BEGIN CERTIFICATE-----\n".into()),
+            _ => None,
+        })
+        .unwrap();
+        if let Transport::Quic(spec) = hy_env {
+            assert_eq!(spec.server_name, "env.example.org");
+            assert!(spec.ca_pem.is_some());
+        } else {
+            panic!("expected Quic");
+        }
+
+        let tmp_ca = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(tmp_ca.path(), "-----BEGIN CERTIFICATE-----\n").unwrap();
+        let ca_path = tmp_ca.path().to_string_lossy().to_string();
+        let tuic_env_url = Url::parse("tuic://sg.example.org:8446?env=SG_TUIC").unwrap();
+        let tuic_env = transport(&tuic_env_url, |k| match k {
+            "BIFROST_PROXY_SG_TUIC_ENDPOINT" => Some("tuic://sg.example.org:8446".into()),
+            "BIFROST_PROXY_SG_TUIC_UUID" => Some("11111111-1111-4111-8111-111111111111".into()),
+            "BIFROST_PROXY_SG_TUIC_PASSWORD" => Some("secret".into()),
+            "BIFROST_PROXY_SG_TUIC_CA_CERT" => Some(ca_path.clone()),
+            _ => None,
+        })
+        .unwrap();
+        if let Transport::Quic(spec) = tuic_env {
+            assert_eq!(spec.udp_relay_mode, TuicUdpRelayMode::Native);
+            assert!(spec.ca_pem.is_some());
+        } else {
+            panic!("expected Quic");
+        }
+
+        // Negative cases: bad query, empty value, bad udp_relay_mode, HY2 with udp_relay_mode, bad CA_CERT
         for bad in [
+            "hysteria2://sg.example.org:8445?barekey",
+            "hysteria2://sg.example.org:8445?env=",
             "hysteria2://sg.example.org:8445?env=SG_HY2&udp_relay_mode=native",
             "hysteria2://sg.example.org:8445?env=SG_HY2&unknown=1",
             "tuic://sg.example.org:8446?env=SG_TUIC&udp_relay_mode=invalid",

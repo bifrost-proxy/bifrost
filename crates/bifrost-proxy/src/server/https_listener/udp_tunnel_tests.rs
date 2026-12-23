@@ -614,6 +614,63 @@ async fn quic_upstream_hysteria2_and_tuic_tcp_udp_and_negative_cases() {
             )));
         assert!(crate::proxy::http::proxy_transport::socket(&ps).is_none());
 
+        // Exercise proxy_transport::open_tunnel and proxy_transport::associate through env profile.
+        let ca_file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(ca_file.path(), &hy_ca).unwrap();
+        std::env::set_var(
+            "BIFROST_PROXY_HYTEST_ENDPOINT",
+            format!("hysteria2://127.0.0.1:{}", hy_addr.port()),
+        );
+        std::env::set_var("BIFROST_PROXY_HYTEST_PASSWORD", PASSWORD);
+        std::env::set_var(
+            "BIFROST_PROXY_HYTEST_CA_CERT",
+            ca_file.path().to_string_lossy().as_ref(),
+        );
+        let rule = format!(
+            "hysteria2://127.0.0.1:{}?env=HYTEST&sni=localhost",
+            hy_addr.port()
+        );
+        let mut via_rule = crate::proxy::http::connect_via_upstream_http_proxy_tunnel(
+            &rule,
+            "127.0.0.1",
+            tcp_port,
+            None,
+        )
+        .await
+        .unwrap();
+        via_rule.write_all(b"via-rule").await.unwrap();
+        let mut echoed = [0u8; 8];
+        via_rule.read_exact(&mut echoed).await.unwrap();
+        assert_eq!(&echoed, b"via-rule");
+        let (utx, urx) = tokio::sync::mpsc::channel(2);
+        let (rtx, mut rrx) = tokio::sync::mpsc::channel(2);
+        let uflow = UdpFlow {
+            rx: urx,
+            downstream: Downstream::Encrypted(rtx, None),
+        };
+        let rule_for_udp = rule.clone();
+        let ujob = tokio::spawn(async move {
+            crate::proxy::http::proxy_transport::associate(
+                &rule_for_udp,
+                "127.0.0.1",
+                udp_port,
+                uflow,
+                None,
+            )
+            .await
+        });
+        utx.send(b"via-rule-udp".to_vec()).await.unwrap();
+        let (_, ureply) = timeout(Duration::from_secs(4), rrx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(ureply, b"via-rule-udp");
+        drop(utx);
+        let _ = timeout(Duration::from_secs(2), ujob).await;
+        std::env::remove_var("BIFROST_PROXY_HYTEST_ENDPOINT");
+        std::env::remove_var("BIFROST_PROXY_HYTEST_PASSWORD");
+        std::env::remove_var("BIFROST_PROXY_HYTEST_CA_CERT");
+
         quic_client::clear_pool().await;
         tcp_task.abort();
         udp_task.abort();

@@ -464,30 +464,19 @@ async fn open_tcp_on_conn(
         let mut status = [0u8; 3];
         timeout(CONNECT_TIMEOUT, recv.read_exact(&mut status))
             .await
-            .map_err(|_| {
-                BifrostError::Network("Timed out waiting for Hysteria 2 TCPResponse".into())
-            })?
-            .map_err(|e| {
-                BifrostError::Network(format!("Failed reading Hysteria 2 TCPResponse: {e}"))
-            })?;
+            .map_err(|_| BifrostError::Network("Hysteria 2 TCPResponse timed out".into()))?
+            .map_err(|e| BifrostError::Network(format!("Hysteria 2 TCPResponse failed: {e}")))?;
         if status[0] != 0 {
             return Err(BifrostError::Network(format!(
                 "Hysteria 2 upstream rejected TCP target (status={})",
                 status[0]
             )));
         }
-        let msg_len = usize::from(status[1]);
-        if msg_len > 0 {
-            let mut msg = vec![0u8; msg_len];
-            recv.read_exact(&mut msg).await.map_err(|e| {
-                BifrostError::Network(format!("Failed reading Hysteria 2 TCPResponse msg: {e}"))
-            })?;
-        }
-        let pad_len = usize::from(status[2]);
-        if pad_len > 0 {
-            let mut pad = vec![0u8; pad_len];
-            recv.read_exact(&mut pad).await.map_err(|e| {
-                BifrostError::Network(format!("Failed reading Hysteria 2 TCPResponse pad: {e}"))
+        let skip = usize::from(status[1]) + usize::from(status[2]);
+        if skip > 0 {
+            let mut trailer = vec![0u8; skip];
+            recv.read_exact(&mut trailer).await.map_err(|e| {
+                BifrostError::Network(format!("Hysteria 2 TCPResponse trailer failed: {e}"))
             })?;
         }
     }
@@ -512,15 +501,8 @@ pub(crate) async fn open_tcp(
             Ok(stream)
         }
         Err(first_err) => {
-            // Only reconnect once if the cached connection had closed before opening the stream.
-            // Never replay application payloads once any stream has been established.
             if pooled.connection.close_reason().is_some() {
                 invalidate_connection(spec, &pooled).await;
-                let fresh = acquire_connection(spec, feedback).await?;
-                let stream =
-                    open_tcp_on_conn(&fresh.connection, spec.protocol, &target_addr).await?;
-                fresh.touch().await;
-                return Ok(stream);
             }
             if let Some(fb) = feedback {
                 fb.failed();
