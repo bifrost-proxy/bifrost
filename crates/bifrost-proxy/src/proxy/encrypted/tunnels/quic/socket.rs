@@ -18,6 +18,16 @@ use std::sync::Arc;
 
 /// Target kernel UDP send/receive socket buffer size (4 MiB).
 pub(crate) const QUIC_UDP_SOCKET_BUFFER_BYTES: usize = 4 * 1024 * 1024;
+/// Advertised `max_udp_payload_size` transport parameter (1380 B) so peers such as
+/// sing-box / quic-go do not PLPMTUD-escalate past ~1400 B where WAN NAT/GRO paths
+/// trigger UDP checksum drops (`InCsumErrors`) and post-download upload collapse.
+pub(crate) const QUIC_MAX_UDP_PAYLOAD_SIZE: u16 = 1380;
+
+fn tuned_endpoint_config() -> EndpointConfig {
+    let mut cfg = EndpointConfig::default();
+    let _ = cfg.max_udp_payload_size(QUIC_MAX_UDP_PAYLOAD_SIZE);
+    cfg
+}
 
 /// Bind a `std::net::UdpSocket` with best-effort enlarged `SO_RCVBUF` / `SO_SNDBUF`.
 pub(crate) fn bind_tuned_udp(addr: SocketAddr) -> io::Result<std::net::UdpSocket> {
@@ -57,7 +67,7 @@ fn build_endpoint(
     let local = std_sock.local_addr()?;
     let tokio_sock = tokio::net::UdpSocket::from_std(std_sock)?;
     Endpoint::new_with_abstract_socket(
-        EndpointConfig::default(),
+        tuned_endpoint_config(),
         server_config,
         Arc::new(PlainUdpSocket {
             io: Arc::new(tokio_sock),
@@ -73,7 +83,7 @@ fn build_endpoint(
     std_sock: std::net::UdpSocket,
 ) -> io::Result<Endpoint> {
     Endpoint::new(
-        EndpointConfig::default(),
+        tuned_endpoint_config(),
         server_config,
         std_sock,
         Arc::new(quinn::TokioRuntime),
@@ -179,6 +189,10 @@ mod tests {
 
         let ep = bind_client_endpoint(addr).unwrap();
         assert!(ep.local_addr().unwrap().port() > 0);
+        assert_eq!(
+            tuned_endpoint_config().get_max_udp_payload_size(),
+            u64::from(QUIC_MAX_UDP_PAYLOAD_SIZE)
+        );
     }
 
     #[cfg(target_vendor = "apple")]
