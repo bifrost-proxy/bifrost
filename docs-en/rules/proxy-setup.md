@@ -58,12 +58,16 @@ Each listener has its own table in `config.toml`. Omitted fields inherit the def
 congestion_control = "auto"
 auto_cubic_max_rtt_ms = 5
 bbr_initial_window_bytes = 240000
-send_window_bytes = 10000000
-initial_rtt_ms = 333
-packet_threshold = 3
-time_threshold_permille = 1125
+send_window_bytes = 16777216
+stream_receive_window_bytes = 4194304
+receive_window_bytes = 16777216
+initial_rtt_ms = 100
+initial_mtu = 1350
+mtu_upper_bound = 1380
+packet_threshold = 16
+time_threshold_permille = 2000
 persistent_congestion_threshold = 3
-segmentation_offload = true
+segmentation_offload = false
 
 [vpn.quic.tuic]
 congestion_control = "auto"
@@ -73,13 +77,17 @@ congestion_control = "auto"
 | --- | --- |
 | `congestion_control` | Server sender algorithm, `auto`, `bbr`, `cubic` or `newreno` |
 | `auto_cubic_max_rtt_ms` | In auto mode, select Cubic once if the first acknowledgement arrives within this interval and no congestion was reported. Otherwise keep BBR. Range 1–5000 ms |
-| `bbr_initial_window_bytes` | Initial congestion window for BBR, 12000–240000 bytes |
-| `send_window_bytes` | Maximum buffered unacknowledged stream data per connection, 16384–67108864 bytes |
-| `initial_rtt_ms` | Initial round-trip estimate until measurements arrive, 1–5000 ms |
-| `packet_threshold` | Packet reordering threshold for declaring loss, 3–64 |
-| `time_threshold_permille` | Time loss threshold as thousandths of RTT, 1001–4000. 1125 means 1.125 times RTT |
+| `bbr_initial_window_bytes` | Initial congestion window for BBR, 12000–1048576 bytes |
+| `send_window_bytes` | Maximum buffered unacknowledged stream data per connection, 16384–67108864 bytes (default 16 MiB) |
+| `stream_receive_window_bytes` | Per-stream QUIC receive flow-control window, 65536–33554432 bytes (default 4 MiB) |
+| `receive_window_bytes` | Connection-level receive flow-control window, 262144–134217728 bytes and `>= stream_receive_window_bytes` (default 16 MiB) |
+| `initial_rtt_ms` | Initial round-trip estimate until measurements arrive, 1–5000 ms (default 100 ms) |
+| `initial_mtu` | Initial QUIC path MTU, 1200–1452 bytes (default 1350) |
+| `mtu_upper_bound` | PLPMTUD upper bound, 1200–1452 bytes and `>= initial_mtu` (default 1380) |
+| `packet_threshold` | Packet reordering threshold for declaring loss, 3–64 (default 16, tolerant of WAN ECMP and Wi-Fi reordering) |
+| `time_threshold_permille` | Time loss threshold as thousandths of RTT, 1001–4000 (default 2000, i.e. 2.0× RTT) |
 | `persistent_congestion_threshold` | Persistent congestion threshold in probe timeout periods, 1–16 |
-| `segmentation_offload` | Allow UDP segmentation offload where available, `true` or `false` |
+| `segmentation_offload` | Enable UDP segmentation offload (GSO), `true` or `false`. Defaults to `false` to prevent software GSO burst loss on cloud `virtio_net` NICs; can be enabled on bare-metal NICs with hardware UDP GSO |
 
 For live changes, read `GET /_bifrost/api/config/vpn/quic`. Send a JSON `PUT` to the same endpoint with `protocol` (`hysteria2` or `tuic`), `expected` (the full object returned for that protocol) and `changes` (only the fields to update). Use an authenticated admin session and the `X-Bifrost-CSRF` header from `GET /_bifrost/api/security/csrf` (field `csrf_token`). Invalid changes return 400. On 409, reload the latest values before editing. A successful update persists both tables and applies to new QUIC connections. Reconnect the client to test the new settings on an existing tunnel. QUIC recovers lost stream data. Unreliable DATAGRAM payloads remain unreliable.
 

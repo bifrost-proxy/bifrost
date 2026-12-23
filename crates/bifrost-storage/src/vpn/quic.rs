@@ -40,10 +40,10 @@ impl Default for QuicTuning {
             initial_rtt_ms: 100,
             initial_mtu: 1350,
             mtu_upper_bound: 1380,
-            packet_threshold: 3,
-            time_threshold_permille: 1125,
+            packet_threshold: 16,
+            time_threshold_permille: 2000,
             persistent_congestion_threshold: 3,
-            segmentation_offload: true,
+            segmentation_offload: false,
         }
     }
 }
