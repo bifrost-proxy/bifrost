@@ -158,6 +158,14 @@ pub(crate) async fn serve(
     site: Option<Arc<Site>>,
     probe: Arc<Loopback>,
 ) -> io::Result<()> {
+    let mut routes = routes;
+    if let Ok(bound) = endpoint.local_addr() {
+        let scheme = match auth {
+            Auth::Hysteria(_) => "hysteria2://",
+            Auth::Tuic(_) => "tuic://",
+        };
+        routes.rules = super::super::routing::quic_listener_rules(routes.rules, scheme, bound);
+    }
     let manager = routes
         .inspection
         .as_ref()

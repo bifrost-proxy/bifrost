@@ -1,3 +1,6 @@
+use crate::proxy::encrypted::tunnels::quic_client::{
+    self, QuicClientStream, QuicUpstreamProtocol, QuicUpstreamSpec, TuicUdpRelayMode,
+};
 use crate::proxy::encrypted::UdpFlow;
 use crate::proxy::encrypted::{ss, trojan};
 use crate::utils::upstream_stability::connect_tcp;
@@ -11,23 +14,30 @@ use tokio_rustls::{client::TlsStream, TlsConnector};
 use tokio_util::either::Either;
 use url::Url;
 
-type Tunnel = Either<TlsStream<TcpStream>, ss::ClientStream>;
+type NonTcpTunnel = Either<ss::ClientStream, QuicClientStream>;
+type Tunnel = Either<TlsStream<TcpStream>, NonTcpTunnel>;
 pub(crate) type ProxyStream = Either<TcpStream, Box<Tunnel>>;
 
 pub(crate) fn is_tunnel(rule: &str) -> bool {
-    rule.starts_with("shadowsocks://") || rule.starts_with("trojan://")
+    rule.starts_with("shadowsocks://")
+        || rule.starts_with("trojan://")
+        || rule.starts_with("hysteria2://")
+        || rule.starts_with("tuic://")
 }
 
 pub(crate) fn passthrough(rule: &str) -> bool {
     rule.starts_with("https://") || is_tunnel(rule)
 }
 
-pub(crate) fn socket(stream: &ProxyStream) -> &TcpStream {
+/// Returns the underlying TCP socket when the transport is backed by TCP.
+/// QUIC tunnels (`hysteria2://`, `tuic://`) run over UDP and return `None`.
+pub(crate) fn socket(stream: &ProxyStream) -> Option<&TcpStream> {
     match stream {
-        Either::Left(tcp) => tcp,
+        Either::Left(tcp) => Some(tcp),
         Either::Right(stream) => match stream.as_ref() {
-            Either::Left(tls) => tls.get_ref().0,
-            Either::Right(ss) => ss.get_ref(),
+            Either::Left(tls) => Some(tls.get_ref().0),
+            Either::Right(Either::Left(ss)) => Some(ss.get_ref()),
+            Either::Right(Either::Right(_quic)) => None,
         },
     }
 }
@@ -204,24 +214,159 @@ pub(super) async fn connect(
 enum Transport {
     Shadowsocks { method: String, password: String },
     Trojan { pin: ProxyPin, password: String },
+    Quic(QuicUpstreamSpec),
+}
+
+struct TunnelQuery<'a> {
+    profile: &'a str,
+    sni: Option<&'a str>,
+    udp_relay_mode: Option<&'a str>,
+}
+
+fn parse_tunnel_query(url: &Url) -> Result<TunnelQuery<'_>> {
+    let query = url
+        .query()
+        .ok_or_else(|| BifrostError::Config("Encrypted proxy requires ?env=PROFILE".into()))?;
+    let mut profile: Option<&str> = None;
+    let mut sni: Option<&str> = None;
+    let mut udp_relay_mode: Option<&str> = None;
+    for pair in query.split('&') {
+        let Some((k, v)) = pair.split_once('=') else {
+            return Err(BifrostError::Config("Invalid encrypted proxy query".into()));
+        };
+        if v.is_empty() {
+            return Err(BifrostError::Config(
+                "Empty encrypted proxy parameter".into(),
+            ));
+        }
+        match k {
+            "env" if profile.is_none() => profile = Some(v),
+            "sni" if sni.is_none() => sni = Some(v),
+            "udp_relay_mode" if udp_relay_mode.is_none() => udp_relay_mode = Some(v),
+            _ => {
+                return Err(BifrostError::Config(format!(
+                    "Unknown or duplicate encrypted proxy query parameter: {k}"
+                )));
+            }
+        }
+    }
+    let profile = profile
+        .ok_or_else(|| BifrostError::Config("Encrypted proxy requires ?env=PROFILE".into()))?;
+    Ok(TunnelQuery {
+        profile,
+        sni,
+        udp_relay_mode,
+    })
+}
+
+fn resolve_ca_pem(
+    lookup: &impl Fn(&str) -> Option<String>,
+    profile: &str,
+) -> Result<Option<String>> {
+    let pem_key = format!("BIFROST_PROXY_{profile}_CA_PEM");
+    if let Some(pem) = lookup(&pem_key).filter(|v| !v.trim().is_empty()) {
+        return Ok(Some(pem));
+    }
+    let path_key = format!("BIFROST_PROXY_{profile}_CA_CERT");
+    if let Some(path) = lookup(&path_key).filter(|v| !v.trim().is_empty()) {
+        let pem = std::fs::read_to_string(&path)
+            .map_err(|e| BifrostError::Config(format!("Failed to read {path_key}: {e}")))?;
+        return Ok(Some(pem));
+    }
+    Ok(None)
 }
 
 fn transport(url: &Url, lookup: impl Fn(&str) -> Option<String>) -> Result<Transport> {
-    let profile = url
-        .query()
-        .and_then(|q| q.strip_prefix("env="))
-        .ok_or_else(|| BifrostError::Config("Encrypted proxy requires ?env=PROFILE".into()))?;
-    let read = profile_reader(url, profile, lookup)?;
+    let q = parse_tunnel_query(url)?;
+    let read = profile_reader(url, q.profile, &lookup)?;
     let password = read("PASSWORD")?;
     match url.scheme() {
-        "shadowsocks" => Ok(Transport::Shadowsocks {
-            method: read("METHOD")?,
-            password,
-        }),
-        "trojan" => Ok(Transport::Trojan {
-            pin: parse_pin(&read("PIN")?)?,
-            password,
-        }),
+        "shadowsocks" => {
+            if q.sni.is_some() || q.udp_relay_mode.is_some() {
+                return Err(BifrostError::Config(
+                    "Invalid parameter for shadowsocks upstream".into(),
+                ));
+            }
+            Ok(Transport::Shadowsocks {
+                method: read("METHOD")?,
+                password,
+            })
+        }
+        "trojan" => {
+            if q.udp_relay_mode.is_some() {
+                return Err(BifrostError::Config(
+                    "Invalid parameter for trojan upstream".into(),
+                ));
+            }
+            Ok(Transport::Trojan {
+                pin: parse_pin(&read("PIN")?)?,
+                password,
+            })
+        }
+        "hysteria2" => {
+            if q.udp_relay_mode.is_some() {
+                return Err(BifrostError::Config(
+                    "udp_relay_mode is only valid for TUIC upstreams".into(),
+                ));
+            }
+            let (host, port) = endpoint(url)?;
+            let server_name = q
+                .sni
+                .map(str::to_owned)
+                .or_else(|| {
+                    lookup(&format!("BIFROST_PROXY_{}_SNI", q.profile))
+                        .filter(|v| !v.trim().is_empty())
+                })
+                .unwrap_or_else(|| host.trim_matches(['[', ']']).to_owned());
+            Ok(Transport::Quic(QuicUpstreamSpec {
+                protocol: QuicUpstreamProtocol::Hysteria2,
+                host: host.trim_matches(['[', ']']).to_owned(),
+                port,
+                server_name,
+                uuid: None,
+                password,
+                ca_pem: resolve_ca_pem(&lookup, q.profile)?,
+                udp_relay_mode: TuicUdpRelayMode::Native,
+                tuning: bifrost_storage::QuicTuning::default(),
+            }))
+        }
+        "tuic" => {
+            let (host, port) = endpoint(url)?;
+            let uuid = uuid::Uuid::parse_str(read("UUID")?.trim())
+                .map_err(|_| BifrostError::Config("TUIC upstream UUID is invalid".into()))?;
+            let server_name = q
+                .sni
+                .map(str::to_owned)
+                .or_else(|| {
+                    lookup(&format!("BIFROST_PROXY_{}_SNI", q.profile))
+                        .filter(|v| !v.trim().is_empty())
+                })
+                .unwrap_or_else(|| host.trim_matches(['[', ']']).to_owned());
+            let mode_str = q.udp_relay_mode.map(str::to_owned).or_else(|| {
+                lookup(&format!("BIFROST_PROXY_{}_UDP_RELAY_MODE", q.profile))
+                    .filter(|v| !v.trim().is_empty())
+            });
+            let udp_relay_mode = match mode_str.as_deref() {
+                None | Some("native") => TuicUdpRelayMode::Native,
+                Some("quic") => TuicUdpRelayMode::Quic,
+                Some(other) => {
+                    return Err(BifrostError::Config(format!(
+                        "Unknown TUIC udp_relay_mode: {other}"
+                    )));
+                }
+            };
+            Ok(Transport::Quic(QuicUpstreamSpec {
+                protocol: QuicUpstreamProtocol::Tuic,
+                host: host.trim_matches(['[', ']']).to_owned(),
+                port,
+                server_name,
+                uuid: Some(uuid),
+                password,
+                ca_pem: resolve_ca_pem(&lookup, q.profile)?,
+                udp_relay_mode,
+                tuning: bifrost_storage::QuicTuning::default(),
+            }))
+        }
         _ => Err(BifrostError::Config(
             "Unknown encrypted proxy protocol".into(),
         )),
@@ -238,12 +383,18 @@ pub(super) async fn open_tunnel(
         Transport::Shadowsocks { method, password } => {
             let stream =
                 ss::client(dial(url, feedback).await?, &method, &password, host, port).await?;
-            Ok(Either::Right(Box::new(Either::Right(stream))))
+            Ok(Either::Right(Box::new(Either::Right(Either::Left(stream)))))
         }
         Transport::Trojan { pin, password } => {
             let mut stream = tls(url, Some(pin), feedback).await?;
             trojan::handshake(&mut stream, &password, host, port, false).await?;
             Ok(tls_stream(stream))
+        }
+        Transport::Quic(spec) => {
+            let stream = quic_client::open_tcp(&spec, host, port, feedback).await?;
+            Ok(Either::Right(Box::new(Either::Right(Either::Right(
+                stream,
+            )))))
         }
     }
 }
@@ -317,6 +468,9 @@ pub(crate) async fn associate(
         Transport::Trojan { pin, password } => {
             let stream = tls(&url, Some(pin), feedback).await?;
             Ok(trojan::associate(stream, &password, host, port, flow).await?)
+        }
+        Transport::Quic(spec) => {
+            quic_client::associate_udp(&spec, host, port, flow, feedback).await
         }
     }
 }
@@ -517,11 +671,90 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(
-            socket(&stream).peer_addr().unwrap().ip().to_string(),
+            socket(&stream)
+                .unwrap()
+                .peer_addr()
+                .unwrap()
+                .ip()
+                .to_string(),
             "127.0.0.1"
         );
         stream.write_u8(42).await.unwrap();
         stream.flush().await.unwrap();
         server.await.unwrap();
+    }
+
+    #[test]
+    fn transport_parses_hysteria2_and_tuic_and_rejects_invalid_params() {
+        assert!(is_tunnel("hysteria2://sg.example.org:8445?env=SG_HY2"));
+        assert!(is_tunnel("tuic://sg.example.org:8446?env=SG_TUIC"));
+        assert!(passthrough("hysteria2://sg.example.org:8445?env=SG_HY2"));
+        assert!(passthrough("tuic://sg.example.org:8446?env=SG_TUIC"));
+
+        let hy_url =
+            Url::parse("hysteria2://sg.example.org:8445?env=SG_HY2&sni=edge.example.org").unwrap();
+        let hy = transport(&hy_url, |k| match k {
+            "BIFROST_PROXY_SG_HY2_ENDPOINT" => Some("hysteria2://sg.example.org:8445".into()),
+            "BIFROST_PROXY_SG_HY2_PASSWORD" => Some("secret".into()),
+            _ => None,
+        })
+        .unwrap();
+        let Transport::Quic(hy_spec) = hy else {
+            panic!("expected Quic transport");
+        };
+        assert_eq!(hy_spec.protocol, QuicUpstreamProtocol::Hysteria2);
+        assert_eq!(hy_spec.server_name, "edge.example.org");
+        assert_eq!(hy_spec.udp_relay_mode, TuicUdpRelayMode::Native);
+
+        let tuic_url = Url::parse(
+            "tuic://sg.example.org:8446?env=SG_TUIC&sni=sg.example.org&udp_relay_mode=quic",
+        )
+        .unwrap();
+        let tuic = transport(&tuic_url, |k| match k {
+            "BIFROST_PROXY_SG_TUIC_ENDPOINT" => Some("tuic://sg.example.org:8446".into()),
+            "BIFROST_PROXY_SG_TUIC_UUID" => Some("11111111-1111-4111-8111-111111111111".into()),
+            "BIFROST_PROXY_SG_TUIC_PASSWORD" => Some("secret".into()),
+            _ => None,
+        })
+        .unwrap();
+        let Transport::Quic(tuic_spec) = tuic else {
+            panic!("expected Quic transport");
+        };
+        assert_eq!(tuic_spec.protocol, QuicUpstreamProtocol::Tuic);
+        assert_eq!(tuic_spec.udp_relay_mode, TuicUdpRelayMode::Quic);
+
+        // Negative cases: bad query, bad udp_relay_mode, HY2 with udp_relay_mode, bad UUID
+        for bad in [
+            "hysteria2://sg.example.org:8445?env=SG_HY2&udp_relay_mode=native",
+            "hysteria2://sg.example.org:8445?env=SG_HY2&unknown=1",
+            "tuic://sg.example.org:8446?env=SG_TUIC&udp_relay_mode=invalid",
+            "shadowsocks://sg.example.org:8388?env=SG_SS&sni=x",
+            "trojan://sg.example.org:8444?env=SG_TR&udp_relay_mode=native",
+        ] {
+            let u = Url::parse(bad).unwrap();
+            assert!(
+                transport(&u, |k| match k {
+                    "BIFROST_PROXY_SG_HY2_ENDPOINT" => {
+                        Some("hysteria2://sg.example.org:8445".into())
+                    }
+                    "BIFROST_PROXY_SG_HY2_PASSWORD" => Some("secret".into()),
+                    "BIFROST_PROXY_SG_TUIC_ENDPOINT" => Some("tuic://sg.example.org:8446".into()),
+                    "BIFROST_PROXY_SG_TUIC_UUID" => {
+                        Some("11111111-1111-4111-8111-111111111111".into())
+                    }
+                    "BIFROST_PROXY_SG_TUIC_PASSWORD" => Some("secret".into()),
+                    "BIFROST_PROXY_SG_SS_ENDPOINT" => {
+                        Some("shadowsocks://sg.example.org:8388".into())
+                    }
+                    "BIFROST_PROXY_SG_SS_PASSWORD" => Some("secret".into()),
+                    "BIFROST_PROXY_SG_SS_METHOD" => Some("aes-256-gcm".into()),
+                    "BIFROST_PROXY_SG_TR_ENDPOINT" => Some("trojan://sg.example.org:8444".into()),
+                    "BIFROST_PROXY_SG_TR_PASSWORD" => Some("secret".into()),
+                    _ => None,
+                })
+                .is_err(),
+                "expected error for {bad}"
+            );
+        }
     }
 }

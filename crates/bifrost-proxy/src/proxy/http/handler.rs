@@ -5296,8 +5296,10 @@ async fn handle_http_websocket(
         connect_websocket_target(&resolved_rules, &target_host, target_port, dns_resolver).await?;
     let tcp_connect_ms = connect_start.elapsed().as_millis() as u64;
 
-    if let Err(e) = proxy_transport::socket(&target_stream).set_nodelay(true) {
-        debug!("Failed to set TCP_NODELAY on WebSocket connection: {}", e);
+    if let Some(sock) = proxy_transport::socket(&target_stream) {
+        if let Err(e) = sock.set_nodelay(true) {
+            debug!("Failed to set TCP_NODELAY on WebSocket connection: {}", e);
+        }
     }
 
     let use_tls = match resolved_rules.host_protocol {

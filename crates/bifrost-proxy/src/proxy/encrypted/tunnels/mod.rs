@@ -1,7 +1,8 @@
 //! Authenticated UDP transports. Only decoded TCP streams and UDP messages
 //! enter the same rule resolver used by the other encrypted listeners.
-mod packet;
+pub(crate) mod packet;
 pub(crate) mod quic;
+pub(crate) mod quic_client;
 pub(crate) mod wireguard;
 
 use super::routing::{self, DatagramRouter};

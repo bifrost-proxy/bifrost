@@ -72,12 +72,16 @@ impl QuicTuning {
 pub struct VpnQuic {
     pub hysteria2: QuicTuning,
     pub tuic: QuicTuning,
+    pub upstream_hysteria2: QuicTuning,
+    pub upstream_tuic: QuicTuning,
 }
 
 impl VpnQuic {
     pub fn validate(self) -> Result<(), &'static str> {
         self.hysteria2.validate()?;
-        self.tuic.validate()
+        self.tuic.validate()?;
+        self.upstream_hysteria2.validate()?;
+        self.upstream_tuic.validate()
     }
 }
 

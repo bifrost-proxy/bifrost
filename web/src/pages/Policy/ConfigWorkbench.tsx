@@ -605,9 +605,9 @@ export default function ConfigWorkbench({
                 <Input
                   placeholder={
                     field === "endpoint"
-                      ? "trojan://sg.example.org:8443"
+                      ? "trojan:// | shadowsocks:// | hysteria2:// | tuic:// host:port"
                       : field === "credential"
-                        ? "SG"
+                        ? "SG_HY2"
                         : ""
                   }
                 />

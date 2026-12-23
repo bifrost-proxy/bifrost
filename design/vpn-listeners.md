@@ -14,6 +14,15 @@ Each Hysteria 2 or TUIC listener takes its own snapshot from `[vpn.quic.hysteria
 
 `GET /_bifrost/api/config/vpn/quic` returns both snapshots without credentials. A PUT checks the client's previous snapshot for the selected protocol, validates a partial update and checks the stored pair again under the configuration write lock. A stale write fails with 409. The file is saved before publication. Rebinding ports changes only ports so that an intervening tuning update survives. Run the [live configuration test](../e2e-tests/tests/test_quic_tuning.py) with the client and candidate paths below.
 
+### Upstream Hysteria 2 and TUIC v5 forwarding
+
+Policy nodes accept `trojan://`, `shadowsocks://`, `hysteria2://`, and `tuic://` endpoints (without inline credentials) alongside optional `tls.server_name` (SNI) and TUIC `udp_relay_mode` (`native` QUIC DATAGRAM default, or explicit `quic` reliable uni-stream). Upstream credentials are resolved exclusively from server-side environment profiles (`BIFROST_PROXY_<PROFILE>_ENDPOINT`, `PASSWORD`, optional `UUID` for TUIC, `SNI`, `CA_CERT`/`CA_PEM`, `UDP_RELAY_MODE`) and never leak into device subscriptions.
+
+- **Optional TCP socket abstraction**: `proxy_transport::ProxyStream` supports `QuicClientStream` alongside TCP, TLS, and Shadowsocks streams; `proxy_transport::socket()` returns `Option<&TcpStream>` so callers apply `TCP_NODELAY` only to TCP-backed streams.
+- **Connection pool isolation**: Upstream QUIC connections are pooled by `(protocol, host, port, server_name, credential_hash, ca_hash, tuning_hash)` with concurrent dial deduplication, 60 s idle eviction, bounded exponential backoff on failures, and no automatic fallback to direct when an explicit upstream fails.
+- **Independent upstream tuning**: `VpnQuic` stores `upstream_hysteria2` and `upstream_tuic` separately from inbound listener snapshots (`GET`/`PUT /_bifrost/api/config/vpn/quic` with `protocol: "upstream_hysteria2" | "upstream_tuic"`).
+- **Loop prevention**: QUIC listeners wrap their rules resolver with `quic_listener_rules` so rules pointing back to the listener's own scheme/host/port terminate their hop instead of recursing.
+
 ## Optional HTTP/3 resource and QUIC diagnostics
 
 The Hysteria listener reuses its existing Quinn endpoint, certificate rotation and h3 parser. The first request fixes the connection mode. Only a successful Hysteria POST with one valid credential receives 233 and can enter the existing account and relay path. An optional `BIFROST_HYSTERIA2_WEB_HTML` snapshot enables a read-only response for the exact listener authority. The request gate discards credentials, cookies, query strings and private routes. The responder sees only immutable bytes and a HEAD flag or a miss. The visitor loop never creates a session, processes datagrams or attempts authentication again. Without the snapshot the original rejection path remains in effect.

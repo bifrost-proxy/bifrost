@@ -5,10 +5,12 @@ use bifrost_storage::{ConfigManager, QuicTuning};
 use serde_json::{Map, Value};
 
 #[derive(serde::Deserialize)]
-#[serde(rename_all = "lowercase")]
+#[serde(rename_all = "snake_case")]
 enum Protocol {
     Hysteria2,
     Tuic,
+    UpstreamHysteria2,
+    UpstreamTuic,
 }
 
 #[derive(serde::Deserialize)]
@@ -54,6 +56,8 @@ async fn apply(cm: &ConfigManager, body: &[u8]) -> Response<BoxBody> {
     let selected = match protocol {
         Protocol::Hysteria2 => &mut next.hysteria2,
         Protocol::Tuic => &mut next.tuic,
+        Protocol::UpstreamHysteria2 => &mut next.upstream_hysteria2,
+        Protocol::UpstreamTuic => &mut next.upstream_tuic,
     };
     let mut merged = serde_json::json!(*selected);
     if expected != merged {
