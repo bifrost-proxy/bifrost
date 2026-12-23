@@ -1179,12 +1179,8 @@ pub(crate) async fn handle_connect_with_process_state(
         )
     };
 
-    if let Err(e) = super::proxy_transport::socket(&target_stream).set_nodelay(true) {
-        warn!(
-            "[{}] Failed to set TCP_NODELAY on tunnel connection: {}",
-            ctx.id_str(),
-            e
-        );
+    if let Some(sock) = super::proxy_transport::socket(&target_stream) {
+        let _ = sock.set_nodelay(true);
     }
 
     if verbose_logging {

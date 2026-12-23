@@ -61,13 +61,67 @@ fn reject_bad_documents() {
     let doc = fixture();
     for change in [
         "trojan://bad:pass@host:88",
+        "hysteria2://bad:pass@host:8445",
+        "tuic://uuid:pass@host:8446",
         "http://host:9",
         "trojan://host:9?env=X",
+        "hysteria2://host:8445?env=X",
         "trojan://host",
     ] {
         let mut d = doc.clone();
         d.nodes[0].endpoint = change.into();
+        assert!(d.validate().is_err(), "expected invalid endpoint: {change}");
+    }
+    // Reject invalid udp_relay_mode or using udp_relay_mode on non-TUIC nodes
+    {
+        let mut d = doc.clone();
+        d.nodes[0].udp_relay_mode = Some("native".into());
         assert!(d.validate().is_err());
+    }
+    {
+        let mut d = doc.clone();
+        d.nodes[0].endpoint = "tuic://sg.example.org:8446".into();
+        d.nodes[0].udp_relay_mode = Some("bogus".into());
+        assert!(d.validate().is_err());
+    }
+    {
+        let mut d = doc.clone();
+        d.nodes[0].endpoint = "hysteria2://sg.example.org:8445".into();
+        d.nodes[0].tls = Some(NodeTls {
+            server_name: Some("bad host!".into()),
+        });
+        assert!(d.validate().is_err());
+    }
+    // Valid hysteria2 and tuic upstream nodes serialize and resolve proxy rules properly.
+    {
+        let mut d = doc.clone();
+        d.nodes.push(Node {
+            id: "sg-hy2".into(),
+            endpoint: "hysteria2://sg.example.org:8445".into(),
+            credential: "SG_HY2".into(),
+            tls: Some(NodeTls {
+                server_name: Some("sg.example.org".into()),
+            }),
+            udp_relay_mode: None,
+        });
+        d.nodes.push(Node {
+            id: "sg-tuic".into(),
+            endpoint: "tuic://sg.example.org:8446".into(),
+            credential: "SG_TUIC".into(),
+            tls: Some(NodeTls {
+                server_name: Some("sg.example.org".into()),
+            }),
+            udp_relay_mode: Some("native".into()),
+        });
+        d.validate().unwrap();
+        assert_eq!(
+            d.decide_target("sg-hy2", "example.org").proxy.as_deref(),
+            Some("hysteria2://sg.example.org:8445?env=SG_HY2&sni=sg.example.org")
+        );
+        assert_eq!(
+            d.decide_target("sg-tuic", "example.org").proxy.as_deref(),
+            Some("tuic://sg.example.org:8446?env=SG_TUIC&sni=sg.example.org&udp_relay_mode=native")
+        );
     }
     let mut d = doc.clone();
     d.bindings.push(d.bindings[0].clone());

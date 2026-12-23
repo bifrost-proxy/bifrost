@@ -147,6 +147,43 @@ async fn quic_health_proves_replies_only_with_trusted_identity_and_named_account
             }
             assert_eq!(report.reason, None);
         }
+        // Verify real-time QUIC metrics captured both inbound protocols with
+        // anonymous IDs, stage flags, payload bytes, and sanitized snapshots.
+        let page = state.quic_metrics.list(
+            Some(bifrost_admin::vpn::quic_metrics::QuicHopRole::Inbound),
+            None,
+            true,
+            1,
+            20,
+        );
+        assert!(
+            page.total >= 2,
+            "expected inbound QUIC metrics for both protocols"
+        );
+        for proto in [
+            bifrost_admin::vpn::quic_metrics::QuicProtocol::Hysteria2,
+            bifrost_admin::vpn::quic_metrics::QuicProtocol::Tuic,
+        ] {
+            let item = page
+                .items
+                .iter()
+                .find(|s| s.protocol == proto && s.stages.forward_ok)
+                .unwrap_or_else(|| panic!("missing forwarding metric for {proto:?}"));
+            assert!(item.id.starts_with("qc-"));
+            assert!(item.stages.handshake_ok);
+            assert!(item.stages.auth_ok);
+            assert!(item.handshake_ms.is_some());
+            assert!(item.auth_ms.is_some());
+            assert!(item.total_streams >= 1);
+            let latest = item.latest.as_ref().expect("latest sample");
+            assert!(latest.direction.client_upload_payload_bytes >= 16);
+            assert!(latest.direction.client_download_payload_bytes >= 16);
+            let detail = state.quic_metrics.detail(&item.id).unwrap();
+            let raw = serde_json::to_string(&detail).unwrap();
+            assert!(!raw.contains(PASSWORD));
+            assert!(!raw.contains("local-check"));
+            assert!(!raw.contains(ID));
+        }
         let probe = |name: &str, destination| {
             quic::Loopback::new(
                 "hysteria2",

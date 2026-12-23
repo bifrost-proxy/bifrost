@@ -152,14 +152,39 @@ pub(super) fn listener_rules(
     }))
 }
 
-// Never log rule text, profile parameters, credentials or payloads.
+pub(super) fn quic_listener_rules(
+    inner: std::sync::Arc<dyn RulesResolver>,
+    scheme: &'static str,
+    bound: SocketAddr,
+) -> std::sync::Arc<dyn RulesResolver> {
+    let dual_stack = bound.is_ipv6() && bound.ip().is_unspecified();
+    let local = if bound.ip().is_unspecified() {
+        local_ip_address::list_afinet_netifas()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(_, addr)| addr)
+            .collect()
+    } else {
+        vec![]
+    };
+    std::sync::Arc::new(ListenerRules {
+        inner,
+        scheme,
+        bound,
+        dual_stack,
+        local,
+    })
+}
 fn transport(rule: Option<&str>) -> &'static str {
     match rule {
         None => "direct",
         Some(s) if s.starts_with("trojan://") => "trojan",
         Some(s) if s.starts_with("shadowsocks://") => "shadowsocks",
+        Some(s) if s.starts_with("hysteria2://") => "hysteria2",
+        Some(s) if s.starts_with("tuic://") => "tuic",
         Some(s) if s.starts_with("https://") => "https",
-        Some(_) => "http",
+        Some(s) if s.starts_with("http://") => "http",
+        Some(_) => "unknown",
     }
 }
 
@@ -489,7 +514,7 @@ impl DatagramRouter {
                     network = "udp",
                     outbound = transport(Some(&rule)),
                     stage = "route",
-                    "HTTP CONNECT does not support UDP; select a Trojan or Shadowsocks upstream"
+                    "HTTP CONNECT does not support UDP; select a Trojan, Shadowsocks, Hysteria 2, or TUIC upstream"
                 );
                 self.reported_unsupported = true;
             }
@@ -1185,5 +1210,17 @@ mod tests {
         };
         assert!(prefix.is_empty());
         assert_eq!(reader, payload);
+    }
+
+    #[test]
+    fn transport_classifies_quic_and_unknown_schemes() {
+        assert_eq!(transport(None), "direct");
+        assert_eq!(transport(Some("trojan://a:1")), "trojan");
+        assert_eq!(transport(Some("shadowsocks://a:1")), "shadowsocks");
+        assert_eq!(transport(Some("hysteria2://a:1")), "hysteria2");
+        assert_eq!(transport(Some("tuic://a:1")), "tuic");
+        assert_eq!(transport(Some("https://a:1")), "https");
+        assert_eq!(transport(Some("http://a:1")), "http");
+        assert_eq!(transport(Some("custom://a:1")), "unknown");
     }
 }

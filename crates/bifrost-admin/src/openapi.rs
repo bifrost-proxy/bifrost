@@ -1099,6 +1099,56 @@ fn generate_paths() -> serde_json::Value {
                 }
             }
         },
+        "/api/config/vpn/quic/connections": {
+            "get": {
+                "tags": ["Config"],
+                "operationId": "listQuicConnections",
+                "summary": "List active and recently closed QUIC connections with sanitized telemetry",
+                "description": "Returns paginated per-connection QUIC summaries with anonymous process-local IDs, stage flags, direction-aware counters, and latest transport snapshot. Never returns credentials, URIs, tokens, payloads, or raw user identifiers.",
+                "parameters": [
+                    {"name": "role", "in": "query", "schema": {"type": "string", "enum": ["inbound", "upstream"]}},
+                    {"name": "protocol", "in": "query", "schema": {"type": "string", "enum": ["hysteria2", "tuic"]}},
+                    {"name": "include_closed", "in": "query", "schema": {"type": "boolean", "default": true}},
+                    {"name": "page", "in": "query", "schema": {"type": "integer", "minimum": 1, "default": 1}},
+                    {"name": "page_size", "in": "query", "schema": {"type": "integer", "minimum": 1, "maximum": 100, "default": 50}}
+                ],
+                "responses": {
+                    "200": {"description": "Paginated sanitized QUIC connection summaries"},
+                    "400": {"description": "Invalid filter or pagination parameter"},
+                    "401": {"description": "Admin authentication required"}
+                }
+            }
+        },
+        "/api/config/vpn/quic/connections/{id}": {
+            "get": {
+                "tags": ["Config"],
+                "operationId": "getQuicConnectionDetail",
+                "summary": "Inspect time-series telemetry for one QUIC connection",
+                "description": "Returns summary, event markers, and 2-second sampled time series (up to 5 minutes) for an anonymous connection ID, renewing its detail sampling lease.",
+                "parameters": [
+                    {"name": "id", "in": "path", "required": true, "schema": {"type": "string"}}
+                ],
+                "responses": {
+                    "200": {"description": "Sanitized QUIC connection detail and samples"},
+                    "401": {"description": "Admin authentication required"},
+                    "404": {"description": "QUIC connection not found"}
+                }
+            }
+        },
+        "/api/config/vpn/quic/connections/{id}/sampling": {
+            "delete": {
+                "tags": ["Config"],
+                "operationId": "releaseQuicConnectionSampling",
+                "summary": "Release detail time-series sampling buffer for a QUIC connection",
+                "parameters": [
+                    {"name": "id", "in": "path", "required": true, "schema": {"type": "string"}}
+                ],
+                "responses": {
+                    "200": {"description": "Detail sampling released"},
+                    "404": {"description": "QUIC connection not found"}
+                }
+            }
+        },
         "/api/config/vpn/quic/diagnose": {
             "post": {
                 "tags": ["Config"],
