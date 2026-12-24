@@ -33,6 +33,7 @@ const STATUS_PANEL_ELEMENT_ID: &str = "agent_status_panel";
 const FOOTER_ELEMENT_ID: &str = "agent_footer";
 const COMPACT_NOTICE_ELEMENT_ID: &str = "agent_compact";
 const THINKING_PANEL_ELEMENT_ID: &str = "agent_thinking_panel";
+const THINKING_CONTENT_ELEMENT_ID: &str = "agent_thinking_content";
 const PROCESS_SUMMARY_ELEMENT_ID: &str = "agent_process_sum";
 const PROCESS_PANEL_ELEMENT_ID: &str = "agent_process_panel";
 const PROCESS_LOG_ELEMENT_ID: &str = "agent_process_log";
@@ -1717,11 +1718,19 @@ impl ImAgentProgressRegistry {
                     .refresh_heartbeat_if_due(Instant::now())
                     .await;
                 if let Err(error) = result {
+                    let error_text = error.to_string();
                     warn!(
                         session_key = session_key,
-                        error = %error,
+                        error = %error_text,
                         "failed to refresh idle Feishu progress card heartbeat"
                     );
+                    if error_text.contains("200850")
+                        || error_text.contains("300309")
+                        || error_text.contains("streaming mode is closed")
+                        || error_text.contains("card streaming timeout")
+                    {
+                        return;
+                    }
                 }
             }
         });
@@ -2226,11 +2235,11 @@ fn build_feishu_progress_card_unchecked(
     serde_json::json!({
         "schema": "2.0",
         "config": {
-            "width_mode": "fill",
+            "width_mode": "default",
             "update_multi": true,
             "streaming_mode": streaming_mode,
             "summary": {
-                "content": if streaming_mode { "[生成中...]".to_string() } else { truncate_str(&snapshot.output, 80) }
+                "content": format_progress_card_summary(snapshot, streaming_mode)
             },
             "streaming_config": {
                 "print_frequency_ms": { "default": 70 },
@@ -2258,11 +2267,15 @@ pub fn build_feishu_compact_progress_card(
     serde_json::json!({
         "schema": "2.0",
         "config": {
-            "width_mode": "fill",
+            "width_mode": "default",
             "update_multi": true,
             "streaming_mode": streaming_mode,
             "summary": {
-                "content": if streaming_mode { "[精简状态更新中...]".to_string() } else { compact_summary(snapshot) }
+                "content": if streaming_mode {
+                    format_progress_card_summary(snapshot, true)
+                } else {
+                    compact_summary(snapshot)
+                }
             },
             "streaming_config": {
                 "print_frequency_ms": { "default": 70 },
@@ -2900,6 +2913,7 @@ fn build_process_panel_element(snapshot: &ImAgentProgressSnapshot) -> serde_json
         "expanded": false,
         "background_color": "default",
         "header": {
+            "width": "auto_when_fold",
             "title": {
                 "tag": "plain_text",
                 "text_color": "default",
@@ -3395,11 +3409,80 @@ fn build_status_panel_element(snapshot: &ImAgentProgressSnapshot) -> serde_json:
     })
 }
 
+fn format_progress_card_summary(
+    snapshot: &ImAgentProgressSnapshot,
+    streaming_mode: bool,
+) -> String {
+    if streaming_mode {
+        if !snapshot.output.trim().is_empty() {
+            return format!("[生成中] {}", truncate_one_line(snapshot.output.trim(), 60));
+        }
+        if let Some(tool) = snapshot
+            .latest_tool
+            .as_ref()
+            .filter(|tool| tool.success.is_none())
+        {
+            return format!("[执行工具] {}", truncate_one_line(&tool.tool_name, 48));
+        }
+        if snapshot
+            .last_thought
+            .as_deref()
+            .is_some_and(|thought| !thought.trim().is_empty())
+        {
+            return "[思考中...]".to_string();
+        }
+        return "[处理中...]".to_string();
+    }
+    if !snapshot.output.trim().is_empty() {
+        truncate_str(&snapshot.output, 80)
+    } else {
+        match snapshot.phase {
+            ImProgressPhase::Running => "[处理中...]".to_string(),
+            ImProgressPhase::Finished => "任务已完成".to_string(),
+            ImProgressPhase::Failed => "任务执行失败".to_string(),
+        }
+    }
+}
+
 fn build_thinking_panel_element(snapshot: &ImAgentProgressSnapshot) -> serde_json::Value {
+    let still_thinking =
+        matches!(snapshot.phase, ImProgressPhase::Running) && snapshot.output.trim().is_empty();
+    let title = if still_thinking {
+        "思考中..."
+    } else {
+        "已深度思考"
+    };
     serde_json::json!({
-        "tag": "markdown",
+        "tag": "collapsible_panel",
         "element_id": THINKING_PANEL_ELEMENT_ID,
-        "content": format!("**思考过程**\n\n{}", format_thinking_markdown(snapshot))
+        "expanded": still_thinking,
+        "background_color": "default",
+        "border": {
+            "color": "grey",
+            "corner_radius": "6px"
+        },
+        "padding": "8px 12px 8px 12px",
+        "header": {
+            "width": "auto_when_fold",
+            "padding": "4px 8px 4px 8px",
+            "icon": {
+                "tag": "standard_icon",
+                "token": "down-small-ccm_outlined",
+                "size": "14px 14px"
+            },
+            "icon_position": "right",
+            "icon_expanded_angle": 180,
+            "title": {
+                "tag": "plain_text",
+                "text_color": "default",
+                "content": title
+            }
+        },
+        "elements": [{
+            "tag": "markdown",
+            "element_id": THINKING_CONTENT_ELEMENT_ID,
+            "content": format_thinking_markdown(snapshot)
+        }]
     })
 }
 

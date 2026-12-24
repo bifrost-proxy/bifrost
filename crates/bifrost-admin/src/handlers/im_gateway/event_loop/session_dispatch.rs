@@ -84,9 +84,18 @@ impl SessionMailboxRegistry {
     /// after its receiver closed. The provider loop records deduplication only
     /// for delivered events; buffered events must be replayed through the
     /// normal path before they become visible to the deduplication window.
+    #[allow(dead_code)]
     pub(super) fn dispatch(&mut self, event: ImEvent) -> SessionDispatchResult {
         let session_key = session_key_for_event(&event);
-        let Some(mailbox) = self.active.get_mut(&session_key) else {
+        self.dispatch_for_session(&session_key, event)
+    }
+
+    pub(super) fn dispatch_for_session(
+        &mut self,
+        session_key: &str,
+        event: ImEvent,
+    ) -> SessionDispatchResult {
+        let Some(mailbox) = self.active.get_mut(session_key) else {
             return SessionDispatchResult {
                 unrouted_event: Some(event),
                 delivered: false,
@@ -194,6 +203,7 @@ pub(super) struct ExternalCliChatTaskContext {
     pub(super) progress_registry: Arc<ImAgentProgressRegistry>,
     pub(super) event_store: Arc<ImEventStore>,
     pub(super) group_context_store: Arc<ImGroupContextStore>,
+    pub(super) manager_context: Option<EventLoopManagerContext>,
 }
 
 pub(super) fn spawn_external_cli_agent_chat(
@@ -239,6 +249,7 @@ pub(super) fn spawn_external_cli_agent_chat(
                 progress_registry: &ctx.progress_registry,
                 event_store: &ctx.event_store,
                 group_context_store: &ctx.group_context_store,
+                manager_context: ctx.manager_context.as_ref(),
             },
             input,
         )

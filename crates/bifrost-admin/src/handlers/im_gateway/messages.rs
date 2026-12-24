@@ -166,6 +166,9 @@ pub(super) enum SendPartRequest {
     Text {
         text: String,
     },
+    Post {
+        text: String,
+    },
     Markdown {
         text: String,
     },
@@ -186,6 +189,7 @@ impl SendPartRequest {
     fn kind(&self) -> &'static str {
         match self {
             Self::Text { .. } => "text",
+            Self::Post { .. } => "post",
             Self::Markdown { .. } => "markdown",
             Self::Image { .. } => "image",
             Self::File { .. } => "file",
@@ -996,7 +1000,11 @@ pub(super) async fn handle_message_bundle_send(
             target_name: Some(log_target_name.clone()),
             message_id: message_id.clone(),
             msg_type: Some(delivered_kind.clone()),
-            content: matches!(part, SendPartRequest::Text { .. }).then(|| preview.clone()),
+            content: matches!(
+                part,
+                SendPartRequest::Text { .. } | SendPartRequest::Post { .. }
+            )
+            .then(|| preview.clone()),
             content_preview: Some(preview),
             trigger: Some(format!("api:{bundle_id}")),
             error: error.clone(),
@@ -1047,7 +1055,9 @@ pub(super) async fn handle_message_bundle_send(
 
 pub(super) fn validate_send_part(part: &SendPartRequest) -> std::result::Result<(), String> {
     match part {
-        SendPartRequest::Text { text } | SendPartRequest::Markdown { text } => {
+        SendPartRequest::Text { text }
+        | SendPartRequest::Post { text }
+        | SendPartRequest::Markdown { text } => {
             if text.trim().is_empty() {
                 return Err("text must not be empty".to_string());
             }
@@ -1214,6 +1224,27 @@ async fn send_bundle_part(
     stable_client_id: Option<&str>,
 ) -> bifrost_core::Result<crate::im_gateway::types::SendResult> {
     match part {
+        SendPartRequest::Post { text } => {
+            if provider.provider_type == crate::im_gateway::types::ImProviderType::Feishu {
+                if let Some(feishu) = client.feishu() {
+                    return feishu
+                        .send_post_markdown(provider, target, text, stable_client_id)
+                        .await;
+                }
+            }
+            if provider.provider_type == crate::im_gateway::types::ImProviderType::Weixin {
+                if let Some(client_id) = stable_client_id {
+                    return service
+                        .connection_manager
+                        .weixin_provider()
+                        .send_text_with_client_id(provider, target, text, client_id)
+                        .await;
+                }
+            }
+            client
+                .send_text_with_uuid(provider, target, text, stable_client_id)
+                .await
+        }
         SendPartRequest::Text { text } | SendPartRequest::Markdown { text } => {
             if provider.provider_type == crate::im_gateway::types::ImProviderType::Weixin {
                 if let Some(client_id) = stable_client_id {
@@ -1256,9 +1287,9 @@ async fn send_bundle_part(
 
 fn bundle_part_preview(part: &SendPartRequest) -> String {
     match part {
-        SendPartRequest::Text { text } | SendPartRequest::Markdown { text } => {
-            truncate_str(text, 200)
-        }
+        SendPartRequest::Text { text }
+        | SendPartRequest::Post { text }
+        | SendPartRequest::Markdown { text } => truncate_str(text, 200),
         SendPartRequest::Image { .. } => "[image]".to_string(),
         SendPartRequest::File { file_name, .. } => file_name
             .as_deref()

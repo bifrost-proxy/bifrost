@@ -237,7 +237,7 @@ async fn handle_busy_guide_command_with_attachments(
                         Some(format!("已收到引导：{}", truncate_str(guide_text, 48))),
                     )
                     .await;
-                if !updated {
+                if !updated && !ctx.provider.is_manager_mode() {
                     send_agent_reply(
                         ctx.client,
                         ctx.provider,
@@ -319,7 +319,7 @@ async fn handle_busy_guide_command_with_attachments(
                     Some(format!("已收到引导：{}", truncate_str(guide_text, 48))),
                 )
                 .await;
-            if !updated {
+            if !updated && !ctx.provider.is_manager_mode() {
                 send_agent_reply(
                     ctx.client,
                     ctx.provider,
@@ -350,7 +350,7 @@ async fn handle_busy_guide_command_with_attachments(
                     )),
                 )
                 .await;
-            if !updated {
+            if !updated && !ctx.provider.is_manager_mode() {
                 let reply = format!(
                     "⚠️ 当前 Runner 不支持运行中引导，已作为排队消息处理（排队 {} 条）",
                     items.len()
@@ -396,6 +396,7 @@ async fn queue_busy_guide_with_attachments(
     ) {
         Ok(items) => {
             let guide_pending = !ctx.queue_manager.guide_status(session_key).is_empty();
+            let has_preparation_error = preparation_error.is_some();
             let (status, reply) = match preparation_error {
                 Some(error) => (
                     format!(
@@ -419,7 +420,7 @@ async fn queue_busy_guide_with_attachments(
                 .progress_registry
                 .update_queue_state(session_key, items.clone(), guide_pending, Some(status))
                 .await;
-            if !updated {
+            if !updated && (!ctx.provider.is_manager_mode() || has_preparation_error) {
                 send_agent_reply(
                     ctx.client,
                     ctx.provider,
@@ -526,7 +527,7 @@ pub(super) async fn handle_busy_default_message(
                         Some(status_message),
                     )
                     .await;
-                if !updated {
+                if !updated && !ctx.provider.is_manager_mode() {
                     let reply = format!(
                         "✅ 消息已收到，将在当前任务完成后处理（排队 {} 条）",
                         items.len()
@@ -581,7 +582,7 @@ pub(super) async fn handle_busy_default_message(
                     Some(format!("已收到引导：{}", truncate_str(message, 48))),
                 )
                 .await;
-            if !updated {
+            if !updated && !ctx.provider.is_manager_mode() {
                 send_agent_reply(
                     ctx.client,
                     ctx.provider,
@@ -603,7 +604,7 @@ pub(super) async fn handle_busy_default_message(
                     Some(format!("消息已排队：{}", truncate_str(message, 48))),
                 )
                 .await;
-            if !updated {
+            if !updated && !ctx.provider.is_manager_mode() {
                 let reply = format!(
                     "✅ 消息已收到，将在当前任务完成后处理（排队 {} 条）",
                     items.len()

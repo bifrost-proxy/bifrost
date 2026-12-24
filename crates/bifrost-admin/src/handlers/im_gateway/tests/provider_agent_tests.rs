@@ -672,6 +672,7 @@ pub(super) fn provider_agent_config_overrides_base_agent_config() {
         base_instructions: Some("provider prompt".to_string()),
         developer_instructions: Some("provider developer".to_string()),
         user_instructions: Some("provider user".to_string()),
+        ..Default::default()
     });
 
     let effective = effective_agent_config_for_provider(&base, &provider);
@@ -796,6 +797,7 @@ pub(super) fn provider_switch_workdir_persists_provider_agent_override() {
         base_instructions: Some("keep provider prompt".to_string()),
         developer_instructions: None,
         user_instructions: None,
+        ..Default::default()
     });
     store.add(provider).expect("add provider");
 
@@ -1048,6 +1050,7 @@ pub(super) fn im_cwd_command_persists_provider_and_reinitializes_idle_session() 
         base_instructions: Some("keep provider prompt".to_string()),
         developer_instructions: None,
         user_instructions: None,
+        ..Default::default()
     });
     store.add(provider).expect("add provider");
 

@@ -162,6 +162,10 @@ struct ProviderAddArgs {
     owner_open_id: Option<String>,
     event_connection_enabled: Option<bool>,
     runner: Option<String>,
+    mode: Option<String>,
+    manager_workspace: Option<String>,
+    manager_max_concurrency: Option<usize>,
+    show_worker_progress_card: Option<bool>,
     brand: Option<String>,
 }
 
@@ -213,10 +217,27 @@ impl ProviderAddArgs {
         if let Some(value) = self.event_connection_enabled {
             body["event_connection_enabled"] = json!(value);
         }
+        let mut agent_cfg = serde_json::Map::new();
         if let Some(value) = self.runner {
-            body["agent_config"] = json!({
-                "runner": value,
-            });
+            agent_cfg.insert("runner".to_string(), json!(value));
+        }
+        if let Some(value) = self.mode {
+            agent_cfg.insert("mode".to_string(), json!(value));
+        }
+        if let Some(value) = self.manager_workspace {
+            agent_cfg.insert("manager_workspace".to_string(), json!(value));
+        }
+        if let Some(value) = self.manager_max_concurrency {
+            agent_cfg.insert("manager_max_concurrency".to_string(), json!(value));
+        }
+        if let Some(value) = self.show_worker_progress_card {
+            agent_cfg.insert(
+                "manager_show_worker_progress_card".to_string(),
+                json!(value),
+            );
+        }
+        if !agent_cfg.is_empty() {
+            body["agent_config"] = Value::Object(agent_cfg);
         }
 
         body
@@ -241,6 +262,10 @@ fn parse_provider_add_args(name: &str, args: &[String]) -> Result<ProviderAddArg
         owner_open_id: None,
         event_connection_enabled: None,
         runner: None,
+        mode: None,
+        manager_workspace: None,
+        manager_max_concurrency: None,
+        show_worker_progress_card: None,
         brand: None,
     };
 
@@ -291,6 +316,44 @@ fn parse_provider_add_args(name: &str, args: &[String]) -> Result<ProviderAddArg
             "--runner" | "--agent-runner" | "--agent-runner-id" => {
                 i += 1;
                 parsed.runner = args.get(i).cloned();
+            }
+            "--mode" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    let normalized = v.trim().to_ascii_lowercase();
+                    if !matches!(normalized.as_str(), "manager" | "direct") {
+                        return Err(bifrost_core::BifrostError::Config(format!(
+                            "invalid --mode '{v}': must be 'manager' or 'direct'"
+                        )));
+                    }
+                    parsed.mode = Some(normalized);
+                }
+            }
+            "--manager-workspace" => {
+                i += 1;
+                parsed.manager_workspace = args.get(i).cloned();
+            }
+            "--manager-max-concurrency" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    let n = v.parse::<usize>().map_err(|_| {
+                        bifrost_core::BifrostError::Config(format!(
+                            "invalid --manager-max-concurrency '{v}': expected positive integer"
+                        ))
+                    })?;
+                    parsed.manager_max_concurrency = Some(n);
+                }
+            }
+            "--show-worker-progress-card" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    let flag = v.parse::<bool>().map_err(|_| {
+                        bifrost_core::BifrostError::Config(format!(
+                            "invalid --show-worker-progress-card '{v}': expected true or false"
+                        ))
+                    })?;
+                    parsed.show_worker_progress_card = Some(flag);
+                }
             }
             "--brand" => {
                 i += 1;
@@ -705,6 +768,7 @@ fn required_string<'a>(value: &'a Value, field: &str) -> Result<&'a str> {
 
 fn parse_provider_update_args(args: &[String]) -> Result<Value> {
     let mut body = json!({});
+    let mut agent_cfg = serde_json::Map::new();
 
     let mut i = 0;
     while i < args.len() {
@@ -727,6 +791,50 @@ fn parse_provider_update_args(args: &[String]) -> Result<Value> {
                     body["enabled"] = json!(v.parse::<bool>().unwrap_or(true));
                 }
             }
+            "--mode" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    let normalized = v.trim().to_ascii_lowercase();
+                    if !matches!(normalized.as_str(), "manager" | "direct") {
+                        return Err(bifrost_core::BifrostError::Config(format!(
+                            "invalid --mode '{v}': must be 'manager' or 'direct'"
+                        )));
+                    }
+                    agent_cfg.insert("mode".to_string(), json!(normalized));
+                }
+            }
+            "--manager-workspace" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    if v.trim().is_empty() {
+                        agent_cfg.insert("manager_workspace".to_string(), Value::Null);
+                    } else {
+                        agent_cfg.insert("manager_workspace".to_string(), json!(v));
+                    }
+                }
+            }
+            "--manager-max-concurrency" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    let n = v.parse::<usize>().map_err(|_| {
+                        bifrost_core::BifrostError::Config(format!(
+                            "invalid --manager-max-concurrency '{v}': expected positive integer"
+                        ))
+                    })?;
+                    agent_cfg.insert("manager_max_concurrency".to_string(), json!(n));
+                }
+            }
+            "--show-worker-progress-card" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    let flag = v.parse::<bool>().map_err(|_| {
+                        bifrost_core::BifrostError::Config(format!(
+                            "invalid --show-worker-progress-card '{v}': expected true or false"
+                        ))
+                    })?;
+                    agent_cfg.insert("manager_show_worker_progress_card".to_string(), json!(flag));
+                }
+            }
             "--base-url" => {
                 return Err(bifrost_core::BifrostError::Config(
                     "base_url is managed by system and cannot be set via CLI".to_string(),
@@ -735,6 +843,10 @@ fn parse_provider_update_args(args: &[String]) -> Result<Value> {
             _ => {}
         }
         i += 1;
+    }
+
+    if !agent_cfg.is_empty() {
+        body["agent_config"] = Value::Object(agent_cfg);
     }
 
     Ok(body)
@@ -749,18 +861,20 @@ fn print_provider_list(resp: &Value) {
     }
 
     println!(
-        "{:<20} {:<10} {:<10} {:<15} {}",
+        "{:<20} {:<10} {:<10} {:<10} {:<15} {}",
         "ID".bold(),
         "TYPE".bold(),
+        "MODE".bold(),
         "ENABLED".bold(),
         "CONNECTION".bold(),
         "APP_ID".bold()
     );
-    println!("{}", "─".repeat(72));
+    println!("{}", "─".repeat(84));
 
     for p in providers {
         let id = p["id"].as_str().unwrap_or("-");
         let ptype = p["provider_type"].as_str().unwrap_or("-");
+        let mode = p["agent_config"]["mode"].as_str().unwrap_or("manager");
         let enabled = p["enabled"].as_bool().unwrap_or(false);
         let conn = if p["event_connection_enabled"].as_bool().unwrap_or(false) {
             "long-conn"
@@ -781,8 +895,8 @@ fn print_provider_list(resp: &Value) {
         };
 
         println!(
-            "{:<20} {:<10} {:<10} {:<15} {}",
-            id, ptype, enabled_str, conn, masked_app_id
+            "{:<20} {:<10} {:<10} {:<10} {:<15} {}",
+            id, ptype, mode, enabled_str, conn, masked_app_id
         );
     }
 }
@@ -1067,7 +1181,7 @@ fn handle_im_send(host: &str, port: u16, args: &[String]) -> Result<()> {
             ))
         })
 }
-#[rustfmt::skip] enum ImSendPartArg { Text(String), Markdown(String), MarkdownFile(String), ImageFile(String), ImageKey(String), File(String), FileKey(String), CardFile(String), CardJson(String) }
+#[rustfmt::skip] enum ImSendPartArg { Text(String), Post(String), PostFile(String), Markdown(String), MarkdownFile(String), ImageFile(String), ImageKey(String), File(String), FileKey(String), CardFile(String), CardJson(String) }
 #[derive(Default)]
 #[rustfmt::skip] struct ImSendArgs { provider: Option<String>, bot_id: Option<String>, bot_name: Option<String>, target: Option<String>, chat_id: Option<String>, receive_id_type: Option<String>, receive_id: Option<String>, owner: bool, parts: Vec<ImSendPartArg>, card_title: Option<String>, card_text: Option<String>, card_image_file: Option<String>, card_image_key: Option<String>, card_image_alt: Option<String>, image_type: Option<String>, idempotency_key: Option<String>, output_format: String, help: bool }
 impl std::fmt::Debug for ImSendArgs {
@@ -1109,6 +1223,12 @@ fn parse_send_args(args: &[String]) -> Result<ImSendArgs> {
             "--text" => parsed
                 .parts
                 .push(ImSendPartArg::Text(next_send_arg(args, &mut i)?)),
+            "--post" => parsed
+                .parts
+                .push(ImSendPartArg::Post(next_send_arg(args, &mut i)?)),
+            "--post-file" => parsed
+                .parts
+                .push(ImSendPartArg::PostFile(next_send_arg(args, &mut i)?)),
             "--markdown" => parsed
                 .parts
                 .push(ImSendPartArg::Markdown(next_send_arg(args, &mut i)?)),
@@ -1191,7 +1311,7 @@ fn parse_send_args(args: &[String]) -> Result<ImSendArgs> {
         || parsed.card_image_key.is_some()
         || parsed.card_image_alt.is_some();
     if parsed.parts.is_empty() && !has_rich_card {
-        return send_config_error("at least one of --text, --markdown, --markdown-file, --image, --file, --card-file, or --card-json is required");
+        return send_config_error("at least one of --text, --post, --post-file, --markdown, --markdown-file, --image, --file, --card-file, or --card-json is required");
     }
     Ok(parsed)
 }
@@ -1250,6 +1370,7 @@ fn prepare_send_parts(
     for part in &args.parts {
         let kind = match part {
             ImSendPartArg::Text(_) => "text",
+            ImSendPartArg::Post(_) | ImSendPartArg::PostFile(_) => "post",
             ImSendPartArg::Markdown(_) | ImSendPartArg::MarkdownFile(_) => "markdown",
             ImSendPartArg::ImageFile(_) | ImSendPartArg::ImageKey(_) => "image",
             ImSendPartArg::File(_) | ImSendPartArg::FileKey(_) => "file",
@@ -1258,6 +1379,10 @@ fn prepare_send_parts(
         ensure_send_capability(capabilities, kind)?;
         let value = match part {
             ImSendPartArg::Text(text) => scalar_send_part("text", "text", text.as_str()),
+            ImSendPartArg::Post(text) => scalar_send_part("post", "text", text.as_str()),
+            ImSendPartArg::PostFile(path) => {
+                scalar_send_part("post", "text", read_text_send_file(path, "post Markdown")?)
+            }
             ImSendPartArg::Markdown(text) => scalar_send_part("markdown", "text", text.as_str()),
             ImSendPartArg::MarkdownFile(path) => {
                 scalar_send_part("markdown", "text", read_text_send_file(path, "Markdown")?)
@@ -1460,7 +1585,13 @@ fn upload_send_file(
     }
     http_post_bytes(&url, &bytes, mime_type)
 }
-#[rustfmt::skip] fn upload_mime_type(kind: &str, file_name: &str) -> &'static str { if kind == "image" { guess_image_mime_type(file_name).unwrap_or("application/octet-stream") } else { "application/octet-stream" } }
+fn upload_mime_type(kind: &str, file_name: &str) -> &'static str {
+    if kind == "image" {
+        guess_image_mime_type(file_name).unwrap_or("application/octet-stream")
+    } else {
+        guess_video_mime_type(file_name).unwrap_or("application/octet-stream")
+    }
+}
 #[rustfmt::skip] fn upload_send_url(host: &str, port: u16, provider_id: &str, kind: &str, file_name: &str, mime_type: &str) -> String { format!("{}?provider_id={}&kind={}&file_name={}&mime_type={}", api_url(host, port, "/messages/upload"), urlencoding::encode(provider_id), urlencoding::encode(kind), urlencoding::encode(file_name), urlencoding::encode(mime_type)) }
 fn print_send_response(response: &Value, format: &str) -> Result<()> {
     let rendered = match format {
@@ -1511,6 +1642,7 @@ fn print_im_send_help() {
     println!();
     println!("CONTENT (repeatable, sent in argument order):");
     println!("    --text <TEXT>");
+    println!("    --post <MARKDOWN> | --post-file <PATH>");
     println!("    --markdown <MARKDOWN> | --markdown-file <PATH>");
     println!("    --image <PATH> | --image-file <PATH> | --image-key <KEY>");
     println!("    --file <PATH> | --file-key <KEY>");
@@ -1540,6 +1672,20 @@ fn guess_image_mime_type(file_name: &str) -> Option<&'static str> {
         "jpg" | "jpeg" => Some("image/jpeg"),
         "gif" => Some("image/gif"),
         "webp" => Some("image/webp"),
+        _ => None,
+    }
+}
+
+fn guess_video_mime_type(file_name: &str) -> Option<&'static str> {
+    let ext = Path::new(file_name)
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    match ext.as_str() {
+        "mp4" | "m4v" => Some("video/mp4"),
+        "mov" => Some("video/quicktime"),
+        "webm" => Some("video/webm"),
         _ => None,
     }
 }

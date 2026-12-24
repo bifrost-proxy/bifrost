@@ -234,6 +234,7 @@ mod weixin_companion_tests {
             reset_group_context: false,
             thread_anchor_message_id: None,
             thread_fallback_message: None,
+            priority_worker_task_id: None,
         }
     }
 
@@ -568,6 +569,7 @@ mod weixin_companion_tests {
             progress_registry: &service.progress_registry,
             event_store: &service.event_store,
             group_context_store: &service.group_context_store,
+            manager_context: None,
         };
 
         let deferred = coalesce_weixin_companion_events(&mut ctx, &mut input).await;
@@ -621,6 +623,7 @@ mod weixin_companion_tests {
                 progress_registry: &service.progress_registry,
                 event_store: &service.event_store,
                 group_context_store: &service.group_context_store,
+                manager_context: None,
             };
 
             assert!(coalesce_weixin_companion_events(&mut ctx, &mut input)
@@ -645,6 +648,7 @@ mod weixin_companion_tests {
             progress_registry: &service.progress_registry,
             event_store: &service.event_store,
             group_context_store: &service.group_context_store,
+            manager_context: None,
         };
         assert!(coalesce_weixin_companion_events(&mut ctx, &mut input)
             .await
@@ -725,6 +729,7 @@ mod weixin_companion_tests {
             progress_registry: &service.progress_registry,
             event_store: &service.event_store,
             group_context_store: &service.group_context_store,
+            manager_context: None,
         };
         assert!(coalesce_weixin_companion_events(&mut ctx, &mut input)
             .await
@@ -761,6 +766,7 @@ mod weixin_companion_tests {
             progress_registry: &service.progress_registry,
             event_store: &service.event_store,
             group_context_store: &service.group_context_store,
+            manager_context: None,
         };
 
         let deferred = coalesce_weixin_companion_events(&mut ctx, &mut input).await;
@@ -806,6 +812,7 @@ mod weixin_companion_tests {
             progress_registry: &service.progress_registry,
             event_store: &service.event_store,
             group_context_store: &service.group_context_store,
+            manager_context: None,
         };
 
         let deferred = coalesce_weixin_companion_events(&mut ctx, &mut input).await;
@@ -957,7 +964,7 @@ async fn coalesce_weixin_companion_events(
     let mut companions = Vec::new();
     let mut deferred_events = Vec::new();
     for next_event in companion_events {
-        let event_session_key = session_key_for_event(&next_event);
+        let event_session_key = session_key_for_provider_event(ctx.provider, &next_event);
         if event_session_key != input.session_key {
             warn!(
                 active_session_key = %input.session_key,
@@ -1446,7 +1453,7 @@ pub(super) async fn run_external_cli_agent_chat(
     }
 
     for deferred_event in deferred_weixin_events {
-        handle_concurrent_event_during_chat(
+        handle_concurrent_event_during_chat_with_manager(
             &deferred_event,
             ctx.provider,
             &input.session_key,
@@ -1461,6 +1468,7 @@ pub(super) async fn run_external_cli_agent_chat(
             ctx.group_context_store,
             ctx.external_cli_config_store,
             busy_default_mode_for_external_adapter(&settings.adapter),
+            ctx.manager_context,
         )
         .await;
     }
@@ -1602,15 +1610,28 @@ pub(super) async fn run_external_cli_agent_chat(
         &settings.adapter,
         Some(&effective.runner_id),
     );
-    let delivery_mode = resolve_external_cli_delivery_mode(
-        ctx.client
-            .channel_capabilities(ctx.provider)
-            .interaction
-            .progress,
-        &settings,
-        &effective.sources,
-        input.delivery_override,
-    );
+    let is_doc_comment = is_feishu_doc_comment_event(ctx.event);
+    let is_manager_natural_chat = ctx.provider.is_manager_mode() && ctx.manager_context.is_some();
+    let delivery_mode = if is_doc_comment {
+        // Feishu cloud doc / Base comments receive direct text replies inside the comment thread
+        // and do not support streaming interactive CardKit progress cards.
+        crate::im_gateway::external_cli::ExternalCliDeliveryMode::FinalReply
+    } else if is_manager_natural_chat && input.delivery_override.is_none() {
+        // In Agent Manager mode, the Manager itself converses with concise
+        // natural-language replies (supporting multiple replies per turn), while
+        // only background Workers render Feishu progress cards.
+        crate::im_gateway::external_cli::ExternalCliDeliveryMode::FinalReply
+    } else {
+        resolve_external_cli_delivery_mode(
+            ctx.client
+                .channel_capabilities(ctx.provider)
+                .interaction
+                .progress,
+            &settings,
+            &effective.sources,
+            input.delivery_override,
+        )
+    };
     let mut resolved_model_config =
         crate::im_gateway::external_cli::resolve_external_cli_model_config(
             &settings.adapter,
@@ -1697,6 +1718,7 @@ pub(super) async fn run_external_cli_agent_chat(
             .and_then(|h| h.max_bytes),
     );
     let mut current_message = input.message_text;
+    let mut current_priority_worker_task_id = input.priority_worker_task_id.clone();
     let thread_fallback_message = input.thread_fallback_message.clone();
     let mut thread_anchor_pending = input.thread_anchor_message_id.clone();
     let mut current_images = input.images;
@@ -1754,6 +1776,20 @@ pub(super) async fn run_external_cli_agent_chat(
                         .as_ref()
                         .and_then(|context| context.group_turn_id.clone());
                     current_event = event_for_queue_item(ctx.event, next_item.context.as_ref());
+                    current_priority_worker_task_id = next_item.context.as_ref().and_then(|qctx| {
+                        let orig = ctx
+                            .event_store
+                            .list_by_provider(&ctx.provider.id)
+                            .into_iter()
+                            .rev()
+                            .find(|ev| ev.event_id == qctx.event_id)?;
+                        resolve_worker_anchor_for_event(
+                            ctx.manager_context,
+                            &ctx.provider.id,
+                            &orig,
+                        )
+                        .map(|(_, task)| task.task_id)
+                    });
                     current_message = next_item.message;
                     current_images = external_cli_images_from_chat_images(next_item.images);
                     current_files = next_item.files;
@@ -1769,8 +1805,44 @@ pub(super) async fn run_external_cli_agent_chat(
             Some(input.session_key.clone()),
             &settings,
         );
-        let outbound_context =
-            build_im_agent_outbound_context(ctx.client, ctx.provider, &current_event);
+        let default_target_work_dir =
+            effective_agent_work_dir_for_provider(&ctx.agent_config_store.load(), ctx.provider);
+        let manager_runtime_block = if ctx.provider.is_manager_mode() {
+            ctx.manager_context.and_then(|mctx| {
+                let priority_worker = current_priority_worker_task_id
+                    .as_deref()
+                    .and_then(|task_id| mctx.manager_store.get_task(task_id).ok().flatten())
+                    .or_else(|| {
+                        resolve_worker_anchor_for_event(
+                            Some(mctx),
+                            &ctx.provider.id,
+                            &current_event,
+                        )
+                        .map(|(_, task)| task)
+                    });
+                let reply_target_ref = agent_reply_target_ref(ctx.provider, &current_event);
+                manager::render_manager_runtime_context(
+                    &mctx.data_dir,
+                    mctx.proxy_port,
+                    &mctx.manager_store,
+                    ctx.provider,
+                    &input.session_key,
+                    reply_target_ref
+                        .as_ref()
+                        .map(|t| (t.receive_id_type.as_str(), t.receive_id.as_str())),
+                    default_target_work_dir.as_deref(),
+                    priority_worker.as_ref(),
+                )
+            })
+        } else {
+            None
+        };
+        let outbound_context = build_im_agent_outbound_context_with_manager(
+            ctx.client,
+            ctx.provider,
+            &current_event,
+            manager_runtime_block.as_deref(),
+        );
         request.instructions = crate::im_gateway::external_cli::
             compose_external_cli_message_instructions_with_channel_context(
                 session.user_turn_count() == 0,
@@ -1804,11 +1876,49 @@ pub(super) async fn run_external_cli_agent_chat(
             )
             .await;
         }
-        apply_session_bound_work_dir(
-            &mut request,
-            session_work_dir.as_deref(),
-            effective_agent_work_dir_for_provider(&ctx.agent_config_store.load(), ctx.provider),
-        );
+        if ctx.provider.is_manager_mode() {
+            if let Some(mctx) = ctx.manager_context {
+                match crate::im_gateway::ensure_manager_workspace(&mctx.data_dir, ctx.provider) {
+                    Ok(ws_path) => {
+                        request.work_dir = Some(ws_path.clone());
+                        let mut allowed = vec![ws_path.display().to_string()];
+                        if let Some(target_dir) = default_target_work_dir.as_ref() {
+                            if target_dir.exists() {
+                                let target_str = target_dir.display().to_string();
+                                if !allowed.contains(&target_str) {
+                                    allowed.push(target_str);
+                                }
+                            }
+                        }
+                        request.allow_work_dirs = allowed;
+                    }
+                    Err(error) => {
+                        tracing::warn!(
+                            provider_id = %ctx.provider.id,
+                            error = %error,
+                            "failed to ensure manager workspace; falling back to default work_dir"
+                        );
+                        apply_session_bound_work_dir(
+                            &mut request,
+                            session_work_dir.as_deref(),
+                            default_target_work_dir.clone(),
+                        );
+                    }
+                }
+            } else {
+                apply_session_bound_work_dir(
+                    &mut request,
+                    session_work_dir.as_deref(),
+                    default_target_work_dir.clone(),
+                );
+            }
+        } else {
+            apply_session_bound_work_dir(
+                &mut request,
+                session_work_dir.as_deref(),
+                default_target_work_dir.clone(),
+            );
+        }
         // Graceful fallback: if the configured work_dir doesn't exist on disk,
         // clear it so the runner uses a default directory instead of failing.
         if let Some(ref work_dir) = request.work_dir {
@@ -2020,6 +2130,38 @@ pub(super) async fn run_external_cli_agent_chat(
                 }
             }
         }
+        let mut manager_typing_reaction: Option<(String, String)> = None;
+        if is_manager_natural_chat
+            && !progress_enabled
+            && !is_feishu_doc_comment_event(&current_event)
+        {
+            if let (Some(feishu), Some(msg_id)) = (
+                ctx.client.feishu(),
+                current_event
+                    .source
+                    .message_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|id| !id.is_empty()),
+            ) {
+                match feishu
+                    .add_reaction_returning_id(ctx.provider, msg_id, "Typing")
+                    .await
+                {
+                    Ok(Some(reaction_id)) => {
+                        manager_typing_reaction = Some((msg_id.to_string(), reaction_id));
+                    }
+                    Ok(None) => {}
+                    Err(error) => {
+                        debug!(
+                            message_id = %msg_id,
+                            error = %error,
+                            "failed to add Feishu Typing reaction for manager turn"
+                        );
+                    }
+                }
+            }
+        }
         let runtime = crate::im_gateway::external_cli::ExternalCliRuntime::new(
             crate::im_gateway::external_cli::default_runs_root(),
         );
@@ -2044,6 +2186,43 @@ pub(super) async fn run_external_cli_agent_chat(
                     .map_err(|error| format!("external runner task failed: {error}"))
                     .and_then(|result| result),
                 Some(progress_event) = external_progress_rx.recv() => {
+                    if let Some(prompt) =
+                        crate::im_gateway::external_cli::parse_user_input_request_event(
+                            &progress_event,
+                        )
+                    {
+                        if let Some(chat_id) = current_event
+                            .source
+                            .chat_id
+                            .as_deref()
+                            .or(ctx.provider.owner_open_id.as_deref())
+                        {
+                            let chat_type = current_event
+                                .source
+                                .chat_type
+                                .as_deref()
+                                .unwrap_or("p2p");
+                            let user_id = current_event
+                                .source
+                                .user_id
+                                .as_deref()
+                                .or(ctx.provider.owner_open_id.as_deref())
+                                .unwrap_or_default();
+                            let _ = send_user_input_choice_card(
+                                ctx.client,
+                                ctx.provider,
+                                chat_id,
+                                chat_type,
+                                user_id,
+                                &input.session_key,
+                                None,
+                                None,
+                                &prompt,
+                                ctx.message_log_store,
+                            )
+                            .await;
+                        }
+                    }
                     if let Some(recorder) = recorder.as_mut() {
                         if let Some(end_index) = super::super::chat_gateway::record_external_cli_progress_event_to_timeline(
                             recorder,
@@ -2141,7 +2320,7 @@ pub(super) async fn run_external_cli_agent_chat(
                 }
                 Some(next_event) = ctx.rx.recv() => {
                     maybe_stop_external_cli_for_event(&next_event, &input.session_key).await;
-                    handle_concurrent_event_during_chat(
+                    handle_concurrent_event_during_chat_with_manager(
                         &next_event,
                         ctx.provider,
                         &input.session_key,
@@ -2156,6 +2335,7 @@ pub(super) async fn run_external_cli_agent_chat(
                         ctx.group_context_store,
                         ctx.external_cli_config_store,
                         busy_default_mode_for_external_adapter(&settings.adapter),
+                        ctx.manager_context,
                     ).await;
                 }
             }
@@ -2206,14 +2386,23 @@ pub(super) async fn run_external_cli_agent_chat(
         }
         match result {
             Ok(mut result) => {
+                let run_stopped = matches!(
+                    result.status,
+                    crate::im_gateway::external_cli::ExternalCliRunStatus::Stopped
+                );
                 let run_succeeded = matches!(
                     result.status,
                     crate::im_gateway::external_cli::ExternalCliRunStatus::Succeeded
                 );
                 if !run_succeeded {
-                    let failure_reply = external_cli_non_success_reply(&result);
-                    result.response = failure_reply.clone();
-                    result.responses = vec![failure_reply];
+                    if run_stopped {
+                        result.response.clear();
+                        result.responses.clear();
+                    } else {
+                        let failure_reply = external_cli_non_success_reply(&result);
+                        result.response = failure_reply.clone();
+                        result.responses = vec![failure_reply];
+                    }
                 }
                 if let Some(turn_id) = current_group_turn_id.take() {
                     let status_result = if run_succeeded {
@@ -2411,10 +2600,12 @@ pub(super) async fn run_external_cli_agent_chat(
                         },
                     )
                     .await;
-                } else if !matches!(
-                    delivery_mode,
-                    crate::im_gateway::external_cli::ExternalCliDeliveryMode::NoIm
-                ) {
+                } else if !run_stopped
+                    && !matches!(
+                        delivery_mode,
+                        crate::im_gateway::external_cli::ExternalCliDeliveryMode::NoIm
+                    )
+                {
                     // Send individual response messages separately when there
                     // are multiple (e.g. ChatGPT thinking + answer).
                     let responses_to_send: Vec<String> = if result.responses.len() > 1 {
@@ -2438,15 +2629,27 @@ pub(super) async fn run_external_cli_agent_chat(
                         } else {
                             reply_text.clone()
                         };
-                        let message_id = send_agent_reply_from_work_dir(
-                            ctx.client,
-                            ctx.provider,
-                            &current_event,
-                            &reply,
-                            ctx.message_log_store,
-                            request.work_dir.as_deref(),
-                        )
-                        .await;
+                        let message_id = if is_manager_natural_chat {
+                            send_manager_natural_reply_from_work_dir(
+                                ctx.client,
+                                ctx.provider,
+                                &current_event,
+                                &reply,
+                                ctx.message_log_store,
+                                request.work_dir.as_deref(),
+                            )
+                            .await
+                        } else {
+                            send_agent_reply_from_work_dir(
+                                ctx.client,
+                                ctx.provider,
+                                &current_event,
+                                &reply,
+                                ctx.message_log_store,
+                                request.work_dir.as_deref(),
+                            )
+                            .await
+                        };
                         if let (Some(message_id), Some(mut anchor)) =
                             (message_id, terminal_anchor.clone())
                         {
@@ -2531,6 +2734,16 @@ pub(super) async fn run_external_cli_agent_chat(
                         },
                     )
                     .await;
+                } else if is_manager_natural_chat {
+                    send_manager_natural_reply_from_work_dir(
+                        ctx.client,
+                        ctx.provider,
+                        &current_event,
+                        &reply,
+                        ctx.message_log_store,
+                        request.work_dir.as_deref(),
+                    )
+                    .await;
                 } else {
                     send_agent_reply(
                         ctx.client,
@@ -2568,6 +2781,22 @@ pub(super) async fn run_external_cli_agent_chat(
             }
         };
 
+        if let Some((msg_id, reaction_id)) = manager_typing_reaction.take() {
+            if let Some(feishu) = ctx.client.feishu() {
+                if let Err(error) = feishu
+                    .delete_reaction(ctx.provider, &msg_id, &reaction_id)
+                    .await
+                {
+                    debug!(
+                        message_id = %msg_id,
+                        reaction_id = %reaction_id,
+                        error = %error,
+                        "failed to delete Feishu Typing reaction after manager turn"
+                    );
+                }
+            }
+        }
+
         let unconsumed_guides: Vec<String> = guide_channel.lock().unwrap().drain(..).collect();
         if let Some(unconsumed) = bifrost_agent::session::combine_guide_messages(unconsumed_guides)
         {
@@ -2589,10 +2818,22 @@ pub(super) async fn run_external_cli_agent_chat(
                     .as_ref()
                     .and_then(|context| context.group_turn_id.clone());
                 current_event = event_for_queue_item(ctx.event, next_item.context.as_ref());
-                if matches!(
-                    delivery_mode,
-                    crate::im_gateway::external_cli::ExternalCliDeliveryMode::ProgressCard
-                ) {
+                current_priority_worker_task_id = next_item.context.as_ref().and_then(|qctx| {
+                    let orig = ctx
+                        .event_store
+                        .list_by_provider(&ctx.provider.id)
+                        .into_iter()
+                        .rev()
+                        .find(|ev| ev.event_id == qctx.event_id)?;
+                    resolve_worker_anchor_for_event(ctx.manager_context, &ctx.provider.id, &orig)
+                        .map(|(_, task)| task.task_id)
+                });
+                if !is_manager_natural_chat
+                    && matches!(
+                        delivery_mode,
+                        crate::im_gateway::external_cli::ExternalCliDeliveryMode::ProgressCard
+                    )
+                {
                     let remaining = ctx.queue_manager.queue_status(&input.session_key).len();
                     send_agent_reply(
                         ctx.client,
@@ -3159,6 +3400,19 @@ pub(super) async fn maybe_stop_external_cli_for_event(event: &ImEvent, active_se
 }
 
 pub(super) fn session_key_for_event(event: &ImEvent) -> String {
+    if let Some(doc_comment) = event
+        .message
+        .as_ref()
+        .and_then(|message| message.doc_comment.as_ref())
+    {
+        return format!(
+            "im:{}:doc:{}:{}:{}",
+            event.provider_id,
+            doc_comment.file_type,
+            doc_comment.file_token,
+            doc_comment.comment_id
+        );
+    }
     if crate::im_gateway::group_context::is_feishu_group_event(event) {
         let chat_id = event.source.chat_id.as_deref().unwrap_or_default();
         if let Some((thread_id, _)) = crate::im_gateway::group_context::feishu_thread_parts(event) {

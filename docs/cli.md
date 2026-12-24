@@ -927,11 +927,13 @@ bifrost im
 bifrost im provider list
 bifrost im provider add feishu-main --type feishu --runner traex
 bifrost im provider add weixin-main --type weixin --runner codex
+bifrost im provider update feishu-main --mode manager --manager-max-concurrency 8 --show-worker-progress-card true
 bifrost im provider add feishu-main --type feishu --app-id cli_xxx --secret env:FEISHU_APP_SECRET --owner-open-id ou_xxx --enabled true
 bifrost im target add oncall --receive-id-type chat_id --receive-id oc_xxx
 bifrost im send --text "hello owner"
+bifrost im send --chat-id oc_xxx --post "**阶段更新**：已完成 `cargo test`"
 bifrost im send --target oncall --text "hello group"
-bifrost im send --image-file ./alert.png
+bifrost im send --image-file ./alert.png --file ./report.pdf
 bifrost im send --card-title "Deploy report" --card-text "**Done**" --card-image-file ./chart.png
 bifrost im route add deploy --event message.receive --regex '^/deploy' --script-file ./deploy.sh
 bifrost im schedule add health --target oncall --cron '*/5 * * * *' --script-file ./check.sh
@@ -991,12 +993,30 @@ IM Gateway 子命令按对象划分：
 | --- | --- | --- |
 | `provider` | IM 平台连接配置，例如 Feishu、WeChat、Webhook | `list/add/update/delete/test` |
 | `target` | 消息接收目标，例如群、用户、owner | `list/add/update/delete` |
-| `send` | 主动发送消息 | `--text`、`--image-file`、`--image-key`、`--card-file`、`--card-json`、`--card-title`、`--card-text`、`--card-image-file`、`--card-image-key`、`--target`、`--provider` |
+| `send` | 主动发送消息（不再基于回复文本路径字符串自动上传文件） | `--text`、`--post`、`--post-file`、`--markdown`、`--markdown-file`、`--image-file`、`--image-key`、`--file`、`--file-key`、`--card-file`、`--card-json`、`--card-title`、`--card-text`、`--target`、`--chat-id`、`--provider` |
 | `route` | 把收到的事件路由到脚本 | 按 event、regex、script 触发 |
 | `schedule` | 定时执行脚本并发送结果 | cron 表达式、目标、脚本文件 |
 | `history` / `messages` | 查看事件、任务、消息历史 | 排查路由和发送结果 |
 
 涉及密钥的参数支持 `env:NAME` 形式，例如 `--secret env:FEISHU_APP_SECRET`，避免把 secret 写进 shell history 或文档。
+
+### Agent Manager 控制面（agent）
+
+IM Provider 默认以 **Agent Manager（管家模式）** 运行（可通过 `--mode manager|direct` 或聊天内 `/mode` 独立切换），支持隔离工作区、异步后台 Worker 进度卡、卡片话题优先上下文、Git Worktree 隔离、本地 CLI 会话接管与跨设备派发。完整工作流与配置见 [IM Agent Manager 使用手册](./agent-manager.md)。
+
+```bash
+bifrost agent spawn "修复并发测试偶发超时" --name "fix-flaky-test" --provider feishu-main --cwd /path/to/repo --worktree --json
+bifrost agent list --provider feishu-main --json
+bifrost agent status <task_id> --json
+bifrost agent logs <task_id> --json
+bifrost agent guide "先补充复现单测" --task <task_id> --json
+bifrost agent send <task_id> "顺便检查 Windows 路径兼容" --json
+bifrost agent stop <task_id>
+bifrost agent archive <task_id> --cleanup-worktree
+bifrost agent sessions --json
+bifrost agent adopt <session_id> --adapter codex --provider feishu-main --json
+bifrost agent devices --json
+```
 
 ### 导入/导出（import / export）
 

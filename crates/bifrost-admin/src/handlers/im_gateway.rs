@@ -41,13 +41,13 @@ mod agent_chat_thread_commands;
 mod agent_choice_card;
 mod agent_outbound_context;
 mod agent_reply;
-mod agent_reply_attachments;
 mod agent_reply_target;
 mod busy_message_mode;
 mod chat_gateway;
 mod debug_inbound;
 mod event_loop;
 mod feishu_group_permission;
+pub(crate) mod manager;
 mod messages;
 mod providers;
 pub(crate) mod schedules;
@@ -68,7 +68,6 @@ use agent_chat_thread_commands::*;
 use agent_choice_card::*;
 use agent_outbound_context::*;
 use agent_reply::*;
-use agent_reply_attachments::*;
 use agent_reply_target::*;
 use busy_message_mode::*;
 use event_loop::*;
@@ -84,9 +83,8 @@ use schedules::*;
 use service::{
     save_pending_feishu_setups, FeishuSetupBrand, ImProviderClient, PendingFeishuSetup,
     PendingWeixinLogin, AGENT_REPLY_IMAGE_UPLOAD_CACHE, IMAGE_ONLY_AGENT_PROMPT,
-    MAX_AGENT_ATTACHMENTS_PER_MESSAGE, MAX_AGENT_REPLY_ATTACHMENT_BYTES,
-    MAX_AGENT_REPLY_IMAGE_BYTES, MAX_FEISHU_REFERENCED_FILE_BYTES,
-    MAX_FEISHU_REFERENCED_TOTAL_FILE_BYTES,
+    MAX_AGENT_ATTACHMENTS_PER_MESSAGE, MAX_AGENT_REPLY_IMAGE_BYTES,
+    MAX_FEISHU_REFERENCED_FILE_BYTES, MAX_FEISHU_REFERENCED_TOTAL_FILE_BYTES,
 };
 pub use service::{ImGatewayService, SharedImGatewayService};
 use utils::*;
@@ -256,6 +254,9 @@ pub async fn handle_im_gateway(
     }
     if let Some(rest) = sub.strip_prefix("/agent") {
         return Box::pin(agent_api::handle_agent(req, &service, rest)).await;
+    }
+    if let Some(rest) = sub.strip_prefix("/manager") {
+        return Box::pin(manager::handle_manager(req, &service, rest)).await;
     }
     if let Some(rest) = sub.strip_prefix("/chat") {
         return Box::pin(chat_gateway::handle_chat_gateway(req, &service, rest)).await;

@@ -25,6 +25,7 @@ editLink: false
 - [代理协议、账号与证书配置](./rules/proxy-setup) — HTTP、SOCKS5、HTTPS、Shadowsocks、Trojan、Hysteria 2、TUIC v5 与 WireGuard 双端配置及证书管理
 - [策略中心](./rules/policy-center) — 设备账号分配、按协议/账号分流、sing-box 规则集订阅与 QUIC 本机诊断
 - [Client 远程管理使用手册](./client-admin) — 通过 Admin API 直连管理另一台 Bifrost（含独立 HTTPS 管理端口）
+- [IM Agent Manager 使用手册](./agent-manager) — Provider 级管家模式、隔离工作区、异步 Worker 进度卡、Git Worktree 与跨设备派发
 - [Agent Skill 安装说明](./agent-skill) — 为 AI Coding Agent 安装通用与远程 Skill，厘清 Client 与 Remote Invoke 边界
 - [Breakpoint 使用手册](./breakpoint) — 在 WebUI 或 API 中暂停、编辑并放行匹配的 HTTP 请求/响应
 - [请求重放说明](./replay) — 请求集合、历史记录与带规则对比重放

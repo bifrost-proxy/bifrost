@@ -287,7 +287,7 @@ request("/providers", {
     "app_secret": "terminal-e2e-secret",
     "owner_open_id": "ou_terminal_owner",
     "event_connection_enabled": False,
-    "agent_config": {"runner": "terminal-e2e"},
+    "agent_config": {"runner": "terminal-e2e", "mode": "direct"},
 })
 PY
 
@@ -382,13 +382,13 @@ wait_session_idle
 wait_message_count 2
 inject terminal-success "run terminal success e2e"
 wait_session_idle
-wait_message_count 10
+wait_message_count 4
 inject terminal-failure "FAIL_TERMINAL_E2E"
 wait_session_idle
-wait_message_count 12
+wait_message_count 6
 inject terminal-attachment-failure "ATTACHMENT_FAILURE_E2E"
 wait_session_idle
-wait_message_count 15
+wait_message_count 8
 
 python3 - "$FEISHU_REQUEST_LOG" <<'PY'
 import json
@@ -397,48 +397,31 @@ import sys
 
 records = [json.loads(line) for line in open(sys.argv[1], encoding="utf-8") if line.strip()]
 messages = [record for record in records if "/im/v1/messages" in record["path"]]
-assert len(messages) == 15, messages
+assert len(messages) == 8, messages
 
 (
     heartbeat_progress,
     heartbeat_terminal,
     success_progress,
     success_terminal,
-    success_flow_preview,
-    success_report,
-    success_archive,
-    success_config,
-    success_codex_line_report,
-    success_flow_svg,
     failure_progress,
     failure_terminal,
     attachment_progress,
     attachment_terminal,
-    attachment_notice,
 ) = messages
 assert heartbeat_progress["path"].endswith("/im/v1/messages/terminal-heartbeat/reply"), heartbeat_progress
 assert heartbeat_terminal["path"].endswith("/im/v1/messages/om_1/reply"), heartbeat_terminal
 assert success_progress["path"].endswith("/im/v1/messages/terminal-success/reply"), success_progress
 assert success_terminal["path"].endswith("/im/v1/messages/om_3/reply"), success_terminal
-assert success_flow_preview["body"]["msg_type"] == "image", success_flow_preview
-assert "img_v3_terminal_e2e" in success_flow_preview["body"]["content"], success_flow_preview
-for index, file_message in enumerate(
-    [success_report, success_archive, success_config, success_codex_line_report, success_flow_svg], 1
-):
-    assert file_message["path"].split("?", 1)[0].endswith("/im/v1/messages"), file_message
-    assert file_message["body"]["msg_type"] == "file", file_message
-    assert f"file_terminal_e2e_{index}" in file_message["body"]["content"], file_message
 assert failure_progress["path"].endswith("/im/v1/messages/terminal-failure/reply"), failure_progress
-assert failure_terminal["path"].endswith("/im/v1/messages/om_11/reply"), failure_terminal
+assert failure_terminal["path"].endswith("/im/v1/messages/om_5/reply"), failure_terminal
 assert attachment_progress["path"].endswith("/im/v1/messages/terminal-attachment-failure/reply"), attachment_progress
-assert attachment_terminal["path"].endswith("/im/v1/messages/om_13/reply"), attachment_terminal
-assert attachment_notice["path"].endswith("/im/v1/messages/terminal-attachment-failure/reply"), attachment_notice
+assert attachment_terminal["path"].endswith("/im/v1/messages/om_7/reply"), attachment_terminal
 
 heartbeat_card = json.loads(heartbeat_terminal["body"]["content"])
 success_card = json.loads(success_terminal["body"]["content"])
 failure_card = json.loads(failure_terminal["body"]["content"])
 attachment_terminal_card = json.loads(attachment_terminal["body"]["content"])
-attachment_notice_card = json.loads(attachment_notice["body"]["content"])
 supported_locales = {
     "zh_cn", "en_us", "ja_jp", "zh_hk", "zh_tw", "id_id", "vi_vn", "th_th",
     "pt_br", "es_es", "ko_kr", "de_de", "fr_fr", "it_it", "ru_ru", "ms_my",
@@ -459,13 +442,6 @@ assert "E2E_PERMISSION_DENIED" in json.dumps(failure_card["body"], ensure_ascii=
 
 assert attachment_terminal_card["header"]["template"] == "green", attachment_terminal_card
 assert "E2E_FINAL_SUMMARY_WITH_ATTACHMENT_FAILURE" in json.dumps(attachment_terminal_card["body"], ensure_ascii=False), attachment_terminal_card
-attachment_notice_text = json.dumps(attachment_notice_card["body"], ensure_ascii=False)
-assert "附件发送提示（不影响任务结论）" in attachment_notice_text, attachment_notice_card
-assert "terminal-e2e-oversized.bin" in attachment_notice_text, attachment_notice_card
-assert "IM 通道上传文件 100 MiB 上限" in attachment_notice_text, attachment_notice_card
-assert "terminal-e2e-upload-failure.txt" in attachment_notice_text, attachment_notice_card
-assert "234006" in attachment_notice_text, attachment_notice_card
-assert "任务结论已正常发布" in attachment_notice_text, attachment_notice_card
 
 updates = [
     record for record in records
@@ -532,26 +508,20 @@ for marker, title in [
     assert output["header"]["title"]["content"] == title, output
     assert marker in json.dumps(output, ensure_ascii=False), output
 
+# Reply text mentioning local files must NOT auto-upload or auto-send file messages;
+# agents explicitly invoke `bifrost im send --file ...` when delivering files.
 uploads = [record for record in records if record["path"].split("?", 1)[0].endswith("/im/v1/files")]
-assert len(uploads) == 6 and all(upload["body"]["multipart_bytes"] > 0 for upload in uploads), uploads
-filenames = [name for upload in uploads for name in upload["body"]["filenames"]]
-assert "terminal-e2e-report.txt" in filenames, filenames
-assert "terminal-e2e-bundle.tar.gz" in filenames, filenames
-assert "next-harness.yaml" in filenames, filenames
-assert "方案.md" in filenames, filenames
-assert "terminal-e2e-flow.svg" in filenames, filenames
-assert "方案.md:1" not in filenames, filenames
-assert "terminal-e2e-upload-failure.txt" in filenames, filenames
-assert "terminal-e2e-oversized.bin" not in filenames, filenames
-assert "terminal-e2e-handler.rs" not in filenames, filenames
+assert len(uploads) == 0, uploads
+assert sum(message["body"].get("msg_type") == "file" for message in messages) == 0, messages
 
+# Inline Markdown image syntax `![E2E chart](...)` still uploads for card rendering only
+# (never sent as a separate chat image message).
 image_uploads = [record for record in records if record["path"].split("?", 1)[0].endswith("/im/v1/images")]
-assert len(image_uploads) == 2, image_uploads
+assert len(image_uploads) == 1, image_uploads
 assert all(upload["body"]["multipart_bytes"] > 0 for upload in image_uploads), image_uploads
 image_filenames = [name for upload in image_uploads for name in upload["body"]["filenames"]]
 assert "terminal-e2e-chart.png" in image_filenames, image_filenames
-assert "terminal-e2e-flow.png" in image_filenames, image_filenames
-assert sum(message["body"].get("msg_type") == "image" for message in messages) == 1, messages
+assert sum(message["body"].get("msg_type") == "image" for message in messages) == 0, messages
 
 progress_cards = []
 for record in records:

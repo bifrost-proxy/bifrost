@@ -371,7 +371,7 @@ request("/providers", {
     "app_secret": "live-model-secret",
     "owner_open_id": "live-model-owner",
     "event_connection_enabled": False,
-    "agent_config": {"runner": "live-model-codex"},
+    "agent_config": {"runner": "live-model-codex", "mode": "direct"},
 }, "POST")
 PY
 

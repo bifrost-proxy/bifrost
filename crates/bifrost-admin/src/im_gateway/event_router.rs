@@ -172,6 +172,7 @@ mod tests {
                 root_id: None,
                 parent_id: None,
                 thread_id: None,
+                doc_comment: None,
             }),
             received_at: 1000,
             raw_digest: None,

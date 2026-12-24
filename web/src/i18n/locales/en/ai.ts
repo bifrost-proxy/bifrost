@@ -32,6 +32,11 @@ const en = {
   "module.runs.title": "Agent Runs",
   "module.runs.cardDescription": "Review basic external agent thread summaries in chronological order.",
   "module.runs.description": "Thread summaries only. Messages, reasoning, and execution details are not retained here.",
+  "module.manager.title": "Agent Manager",
+  "module.manager.cardDescription": "Orchestrate isolated provider workspaces, background workers, worktrees, local CLI sessions, and paired devices.",
+  "module.manager.description": "Manage per-provider isolated Manager workspaces, async background workers, Feishu progress cards, and cross-device dispatch.",
+  "hub.metric.workspaces": "Workspaces",
+  "hub.metric.activeWorkers": "Active workers",
 
   // Detail page
   "detail.home": "AI Home",

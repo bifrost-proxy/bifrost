@@ -955,6 +955,24 @@ pub enum AgentCommands {
         message: String,
         #[arg(long, help = "Runner ID to use (interactive selection if omitted)")]
         runner: Option<String>,
+        #[arg(
+            long,
+            alias = "work-dir",
+            value_hint = ValueHint::DirPath,
+            help = "Working directory for the runner"
+        )]
+        cwd: Option<PathBuf>,
+        #[arg(
+            long,
+            help = "Model override (supported across Codex, Claude Code, and Traex)"
+        )]
+        model: Option<String>,
+        #[arg(
+            long,
+            alias = "reasoning-effort",
+            help = "Reasoning/thinking effort level (e.g. low, medium, high, xhigh)"
+        )]
+        effort: Option<String>,
         #[arg(long, help = "Session key for conversation continuity")]
         session: Option<String>,
         #[arg(
@@ -972,12 +990,292 @@ pub enum AgentCommands {
         #[arg(long, help = "Output raw JSON instead of formatted Markdown")]
         json: bool,
     },
-    #[command(about = "Guide an active Codex or Traex runner turn")]
+    #[command(about = "Guide an active Codex or Traex runner turn (or managed worker task)")]
     Guide {
         #[arg(help = "Guidance message to append to the active turn")]
         message: String,
-        #[arg(long, help = "Active session key returned or selected by agent run")]
-        session: String,
+        #[arg(
+            long,
+            conflicts_with = "task",
+            required_unless_present = "task",
+            help = "Active session key returned or selected by agent run"
+        )]
+        session: Option<String>,
+        #[arg(
+            long,
+            conflicts_with = "session",
+            required_unless_present = "session",
+            help = "Managed worker task ID returned by agent spawn"
+        )]
+        task: Option<String>,
+        #[arg(long, help = "Output raw JSON")]
+        json: bool,
+    },
+    #[command(about = "Asynchronously spawn a managed background worker agent")]
+    Spawn {
+        #[arg(help = "Prompt/task instructions for the worker")]
+        prompt: String,
+        #[arg(long, help = "Short human-readable task name")]
+        name: Option<String>,
+        #[arg(
+            long,
+            help = "Runner ID to execute the worker (e.g. Codex, Traex, Claude-Code)"
+        )]
+        runner: Option<String>,
+        #[arg(
+            long,
+            help = "Model override for the worker (supported across Codex, Claude Code, and Traex)"
+        )]
+        model: Option<String>,
+        #[arg(
+            long,
+            alias = "reasoning-effort",
+            help = "Reasoning/thinking effort level (e.g. low, medium, high, xhigh)"
+        )]
+        effort: Option<String>,
+        #[arg(
+            long,
+            alias = "work-dir",
+            value_hint = ValueHint::DirPath,
+            help = "Target working directory for the worker"
+        )]
+        cwd: Option<PathBuf>,
+        #[arg(long, help = "Create an isolated git worktree for this worker")]
+        worktree: bool,
+        #[arg(long, help = "Custom git branch name when --worktree is enabled")]
+        branch: Option<String>,
+        #[arg(
+            long,
+            help = "Paired remote device ID or name prefix to execute on via Remote Invoke"
+        )]
+        device: Option<String>,
+        #[arg(long, help = "Owning IM provider ID")]
+        provider: Option<String>,
+        #[arg(long, help = "Parent Manager session key for callback notifications")]
+        parent_session: Option<String>,
+        #[arg(
+            long,
+            help = "IM receive_id_type for worker progress card (e.g. chat_id, open_id)"
+        )]
+        receive_id_type: Option<String>,
+        #[arg(long, help = "IM receive_id for worker progress card")]
+        receive_id: Option<String>,
+        #[arg(long, help = "IM message ID to reply to")]
+        reply_to: Option<String>,
+        #[arg(long, help = "IM thread ID to bind worker progress card to")]
+        thread_id: Option<String>,
+        #[arg(long, help = "Do not post a Feishu/IM progress card for this worker")]
+        silent: bool,
+        #[arg(
+            long,
+            help = "Do not wake Manager with an async callback when worker finishes"
+        )]
+        no_notify: bool,
+        #[arg(long, help = "Worker execution timeout in seconds")]
+        timeout_secs: Option<u64>,
+        #[arg(long, help = "Output raw JSON")]
+        json: bool,
+    },
+    #[command(about = "List managed worker tasks")]
+    List {
+        #[arg(long, help = "Filter by IM provider ID")]
+        provider: Option<String>,
+        #[arg(long, help = "Filter by parent Manager session key")]
+        parent_session: Option<String>,
+        #[arg(
+            long,
+            help = "Filter by status (queued, running, needs_input, completed, failed, stopped, archived)"
+        )]
+        status: Option<String>,
+        #[arg(long, help = "Include archived tasks")]
+        include_archived: bool,
+        #[arg(long, help = "Maximum tasks to return")]
+        limit: Option<usize>,
+        #[arg(long, help = "Output raw JSON")]
+        json: bool,
+    },
+    #[command(about = "Inspect status and details of a managed worker task")]
+    Status {
+        #[arg(help = "Managed worker task ID")]
+        task_id: String,
+        #[arg(long, help = "Output raw JSON")]
+        json: bool,
+    },
+    #[command(about = "View recent timeline events and logs for a managed worker task")]
+    Logs {
+        #[arg(help = "Managed worker task ID")]
+        task_id: String,
+        #[arg(long, default_value_t = 50, help = "Maximum number of log events")]
+        limit: usize,
+        #[arg(long, help = "Output raw JSON")]
+        json: bool,
+    },
+    #[command(
+        about = "Send a message to a managed worker (default: live steer when running, or pass --mode queue)"
+    )]
+    Send {
+        #[arg(help = "Managed worker task ID")]
+        task_id: String,
+        #[arg(help = "Follow-up instruction or reply")]
+        message: String,
+        #[arg(
+            long,
+            default_value = "steer",
+            value_parser = ["steer", "queue"],
+            help = "Delivery mode when the worker is currently running: 'steer' (default live mid-turn guidance) or 'queue' (run after current turn finishes)"
+        )]
+        mode: String,
+        #[arg(
+            long,
+            help = "Shorthand for --mode queue (enqueue message to run after current turn finishes)"
+        )]
+        queue: bool,
+        #[arg(long, help = "Optional model override for this and subsequent turns")]
+        model: Option<String>,
+        #[arg(
+            long,
+            alias = "reasoning-effort",
+            help = "Optional reasoning/thinking effort override (e.g. low, medium, high, xhigh)"
+        )]
+        effort: Option<String>,
+        #[arg(long, help = "Turn timeout in seconds")]
+        timeout_secs: Option<u64>,
+        #[arg(long, help = "Output raw JSON")]
+        json: bool,
+    },
+    #[command(about = "Stop a running managed worker task")]
+    Stop {
+        #[arg(help = "Managed worker task ID")]
+        task_id: String,
+        #[arg(long, help = "Output raw JSON")]
+        json: bool,
+    },
+    #[command(about = "Retry or resume a failed, stopped, or finished managed worker task")]
+    Retry {
+        #[arg(help = "Managed worker task ID")]
+        task_id: String,
+        #[arg(long, help = "Optional custom retry/resume prompt")]
+        prompt: Option<String>,
+        #[arg(long, help = "Optional model override")]
+        model: Option<String>,
+        #[arg(
+            long,
+            alias = "reasoning-effort",
+            help = "Optional reasoning/thinking effort override (e.g. low, medium, high, xhigh)"
+        )]
+        effort: Option<String>,
+        #[arg(long, help = "Turn timeout in seconds")]
+        timeout_secs: Option<u64>,
+        #[arg(long, help = "Output raw JSON")]
+        json: bool,
+    },
+    #[command(
+        about = "Archive a finished/stopped worker task, or batch-archive with --all-finished"
+    )]
+    Archive {
+        #[arg(
+            required_unless_present = "all_finished",
+            conflicts_with = "all_finished",
+            help = "Managed worker task ID"
+        )]
+        task_id: Option<String>,
+        #[arg(
+            long,
+            help = "Batch-archive all completed, failed, and stopped worker tasks"
+        )]
+        all_finished: bool,
+        #[arg(long, help = "Filter provider ID when using --all-finished")]
+        provider: Option<String>,
+        #[arg(long, help = "Remove managed git worktree(s) if present")]
+        cleanup_worktree: bool,
+        #[arg(long, help = "Output raw JSON")]
+        json: bool,
+    },
+    #[command(about = "Permanently delete a managed worker task and its event history")]
+    Delete {
+        #[arg(help = "Managed worker task ID")]
+        task_id: String,
+        #[arg(long, help = "Stop the worker first if it is currently active")]
+        force: bool,
+        #[arg(long, help = "Remove the task's managed git worktree if present")]
+        cleanup_worktree: bool,
+        #[arg(long, help = "Output raw JSON")]
+        json: bool,
+    },
+    #[command(about = "Wait until a managed worker task finishes or needs user input")]
+    Wait {
+        #[arg(help = "Managed worker task ID")]
+        task_id: String,
+        #[arg(long, default_value_t = 300, help = "Maximum seconds to wait")]
+        timeout_secs: u64,
+        #[arg(long, help = "Output raw JSON")]
+        json: bool,
+    },
+    #[command(about = "Request a user decision via Feishu Choice Card for a blocked worker")]
+    Ask {
+        #[arg(help = "Managed worker task ID")]
+        task_id: String,
+        #[arg(long, help = "Question requiring user decision")]
+        question: String,
+        #[arg(long = "option", required = true, help = "Choice option (repeatable)")]
+        options: Vec<String>,
+        #[arg(long, help = "Output raw JSON")]
+        json: bool,
+    },
+    #[command(about = "Answer a pending needs_input question for a managed worker task")]
+    Answer {
+        #[arg(help = "Managed worker task ID")]
+        task_id: String,
+        #[arg(
+            long,
+            conflicts_with = "answer",
+            help = "0-based option index from pending question"
+        )]
+        option_index: Option<usize>,
+        #[arg(long, conflicts_with = "option_index", help = "Freeform answer text")]
+        answer: Option<String>,
+        #[arg(long, help = "Output raw JSON")]
+        json: bool,
+    },
+    #[command(
+        about = "Discover local Codex / Traex / Claude Code CLI sessions available to adopt"
+    )]
+    Sessions {
+        #[arg(long, help = "Filter by adapter (codex, traex, claude-code)")]
+        adapter: Option<String>,
+        #[arg(long, default_value_t = 20, help = "Maximum sessions to return")]
+        limit: usize,
+        #[arg(long, help = "Output raw JSON")]
+        json: bool,
+    },
+    #[command(about = "Adopt an existing local external CLI session as a managed worker task")]
+    Adopt {
+        #[arg(help = "External CLI session/thread ID")]
+        external_session_id: String,
+        #[arg(long, help = "CLI adapter (codex, traex, claude-code)")]
+        adapter: String,
+        #[arg(long, help = "Runner ID override")]
+        runner: Option<String>,
+        #[arg(long, value_hint = ValueHint::DirPath, help = "Working directory for future turns")]
+        cwd: Option<PathBuf>,
+        #[arg(long, help = "Display name for the adopted worker")]
+        name: Option<String>,
+        #[arg(long, help = "Owning IM provider ID")]
+        provider: Option<String>,
+        #[arg(long, help = "Parent Manager session key")]
+        parent_session: Option<String>,
+        #[arg(long, help = "Output raw JSON")]
+        json: bool,
+    },
+    #[command(about = "List local and paired Remote Invoke devices available to Agent Manager")]
+    Devices {
+        #[arg(long, help = "Output raw JSON")]
+        json: bool,
+    },
+    #[command(about = "List per-provider isolated Agent Manager workspaces")]
+    Workspaces {
+        #[arg(long, help = "Inspect a single provider workspace")]
+        provider: Option<String>,
         #[arg(long, help = "Output raw JSON")]
         json: bool,
     },

@@ -1,5 +1,9 @@
 import { describe, expect, it } from "vitest";
-import { selectableRunnerIds, type ExternalCliGatewayConfig } from "./imGateway";
+import {
+  effectiveProviderMode,
+  selectableRunnerIds,
+  type ExternalCliGatewayConfig,
+} from "./imGateway";
 
 describe("Runner selection after browser Runner retirement", () => {
   it("keeps supported Runners and leaves retired records available for migration", () => {
@@ -15,5 +19,15 @@ describe("Runner selection after browser Runner retirement", () => {
     expect(selectableRunnerIds(config)).toEqual(["claude_code", "codex", "custom_cli", "traex"]);
     expect(config.defaultRunnerId).toBe("web");
     expect(config.runners.chatgpt_web.adapter).toBe("chatgpt_web");
+  });
+});
+
+describe("effectiveProviderMode", () => {
+  it("defaults to manager mode unless explicitly configured as direct", () => {
+    expect(effectiveProviderMode(undefined)).toBe("manager");
+    expect(effectiveProviderMode({})).toBe("manager");
+    expect(effectiveProviderMode({ agent_config: {} })).toBe("manager");
+    expect(effectiveProviderMode({ agent_config: { mode: "manager" } })).toBe("manager");
+    expect(effectiveProviderMode({ agent_config: { mode: "direct" } })).toBe("direct");
   });
 });

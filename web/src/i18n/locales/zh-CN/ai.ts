@@ -34,6 +34,11 @@ const zhCN: Record<keyof typeof en, string> = {
   "module.runs.title": "Agent 运行记录",
   "module.runs.cardDescription": "按时间顺序查看外部 Agent 会话的基本摘要。",
   "module.runs.description": "仅保留会话摘要，不保存消息、推理过程和执行细节。",
+  "module.manager.title": "Agent Manager",
+  "module.manager.cardDescription": "管理按 Provider 隔离的 Manager 工作区、后台 Worker、并行 worktree、本机 CLI 会话与跨设备调度。",
+  "module.manager.description": "统一编排多 Provider 隔离工作区、异步 Worker 任务、飞书进度卡话题调度与跨设备派发。",
+  "hub.metric.workspaces": "工作区",
+  "hub.metric.activeWorkers": "活跃 Worker",
 
   // Detail page
   "detail.home": "AI 首页",

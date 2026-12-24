@@ -3260,6 +3260,65 @@ pub(crate) fn mock_progress_target() -> ImTarget {
     }
 }
 
+#[test]
+fn thinking_panel_uses_collapsible_panel_auto_collapse_and_dynamic_summary() {
+    let mut snapshot = ImAgentProgressSnapshot::new("s1", "analyze logs");
+    assert_eq!(format_progress_card_summary(&snapshot, true), "[处理中...]");
+
+    snapshot.last_thought = Some("Checking upstream metrics first.".to_string());
+    assert_eq!(format_progress_card_summary(&snapshot, true), "[思考中...]");
+    let thinking_panel = build_thinking_panel_element(&snapshot);
+    assert_eq!(thinking_panel["tag"], "collapsible_panel");
+    assert_eq!(thinking_panel["element_id"], THINKING_PANEL_ELEMENT_ID);
+    assert_eq!(thinking_panel["expanded"], true);
+    assert_eq!(thinking_panel["background_color"], "default");
+    assert_eq!(thinking_panel["header"]["width"], "auto_when_fold");
+    assert_eq!(thinking_panel["header"]["title"]["content"], "思考中...");
+    assert_eq!(thinking_panel["header"]["icon_expanded_angle"], 180);
+    assert_eq!(
+        thinking_panel["elements"][0]["element_id"],
+        THINKING_CONTENT_ELEMENT_ID
+    );
+
+    snapshot.apply_event(AgentTurnProgressEvent::ToolStarted {
+        tool_name: "exec_command".to_string(),
+        arguments: "{}".to_string(),
+    });
+    assert_eq!(
+        format_progress_card_summary(&snapshot, true),
+        "[执行工具] exec_command"
+    );
+
+    snapshot.output = "Found the root cause in handler.rs".to_string();
+    assert!(
+        format_progress_card_summary(&snapshot, true).starts_with("[生成中] Found the root cause")
+    );
+    let collapsed_panel = build_thinking_panel_element(&snapshot);
+    assert_eq!(collapsed_panel["expanded"], false);
+    assert_eq!(collapsed_panel["header"]["title"]["content"], "已深度思考");
+
+    snapshot.phase = ImProgressPhase::Finished;
+    assert_eq!(
+        format_progress_card_summary(&snapshot, false),
+        "Found the root cause in handler.rs"
+    );
+    snapshot.output.clear();
+    assert_eq!(format_progress_card_summary(&snapshot, false), "任务已完成");
+    snapshot.phase = ImProgressPhase::Running;
+    assert_eq!(
+        format_progress_card_summary(&snapshot, false),
+        "[处理中...]"
+    );
+    snapshot.phase = ImProgressPhase::Failed;
+    assert_eq!(
+        format_progress_card_summary(&snapshot, false),
+        "任务执行失败"
+    );
+
+    let compact = build_feishu_compact_progress_card(&snapshot, true);
+    assert_eq!(compact["config"]["width_mode"], "default");
+}
+
 #[tokio::test(flavor = "current_thread")]
 async fn initial_content_size_limit_retries_creation_with_reduced_budget() {
     use std::sync::atomic::Ordering;

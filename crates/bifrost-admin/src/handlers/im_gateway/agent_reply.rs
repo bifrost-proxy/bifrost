@@ -1,9 +1,4 @@
 use super::*;
-use std::collections::HashSet;
-use std::time::Duration;
-
-use sha1::{Digest, Sha1};
-use url::Url;
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub(super) struct AgentReplyImageCacheKey {
@@ -35,598 +30,6 @@ pub(super) async fn render_agent_markdown_for_feishu(
         feishu, provider, markdown, base_dir,
     )
     .await
-}
-
-pub(super) fn detect_markdown_code_fence(trimmed: &str) -> Option<String> {
-    let fence_char = trimmed.chars().next()?;
-    if fence_char != '`' && fence_char != '~' {
-        return None;
-    }
-    let fence_len = trimmed.chars().take_while(|&c| c == fence_char).count();
-    if fence_len < 3 {
-        return None;
-    }
-    Some(trimmed[..fence_len].to_string())
-}
-
-#[cfg(test)]
-pub(super) fn local_image_fallback_markdown(alt: &str, _url: &str) -> String {
-    let label = if alt.trim().is_empty() {
-        "图片".to_string()
-    } else {
-        alt.trim().to_string()
-    };
-    format!("[{} 未能上传]", label)
-}
-
-#[cfg(test)]
-pub(super) fn collect_agent_reply_local_images(
-    markdown: &str,
-    base_dir: Option<&Path>,
-) -> Vec<AgentReplyLocalImage> {
-    if !markdown.contains("![") {
-        return Vec::new();
-    }
-
-    let mut images = Vec::new();
-    let mut seen = HashSet::new();
-    let mut inside_code_block = false;
-    let mut code_fence: Option<String> = None;
-
-    for line in markdown.split('\n') {
-        let trimmed = line.trim_start();
-        if inside_code_block {
-            if let Some(ref fence) = code_fence {
-                if trimmed.starts_with(fence.as_str()) && trimmed[fence.len()..].trim().is_empty() {
-                    inside_code_block = false;
-                    code_fence = None;
-                }
-            }
-            continue;
-        }
-
-        if let Some(fence) = detect_markdown_code_fence(trimmed) {
-            inside_code_block = true;
-            code_fence = Some(fence);
-            continue;
-        }
-
-        let mut pos = 0;
-        while pos < line.len() {
-            if line.as_bytes()[pos] == b'!'
-                && pos + 1 < line.len()
-                && line.as_bytes()[pos + 1] == b'['
-            {
-                if let Some((alt, url, end)) =
-                    crate::im_gateway::markdown_converter::parse_image_syntax(line, pos + 2)
-                {
-                    if let Some(image_path) = resolve_agent_reply_image_path(&url, base_dir) {
-                        let dedupe_key = image_path
-                            .canonicalize()
-                            .unwrap_or_else(|_| image_path.clone());
-                        if seen.insert(dedupe_key) {
-                            images.push(AgentReplyLocalImage {
-                                alt,
-                                path: image_path,
-                            });
-                        }
-                    }
-                    pos = end;
-                    continue;
-                }
-            }
-
-            let ch = line[pos..].chars().next().unwrap();
-            pos += ch.len_utf8();
-        }
-    }
-
-    images
-}
-
-#[cfg(test)]
-pub(super) fn strip_agent_reply_local_images(markdown: &str, base_dir: Option<&Path>) -> String {
-    if !markdown.contains("![") {
-        return markdown.to_string();
-    }
-
-    let mut output = String::with_capacity(markdown.len());
-    let mut inside_code_block = false;
-    let mut code_fence: Option<String> = None;
-
-    for line in markdown.split('\n') {
-        let trimmed = line.trim_start();
-        if inside_code_block {
-            output.push_str(line);
-            output.push('\n');
-            if let Some(ref fence) = code_fence {
-                if trimmed.starts_with(fence.as_str()) && trimmed[fence.len()..].trim().is_empty() {
-                    inside_code_block = false;
-                    code_fence = None;
-                }
-            }
-            continue;
-        }
-
-        if let Some(fence) = detect_markdown_code_fence(trimmed) {
-            inside_code_block = true;
-            code_fence = Some(fence);
-            output.push_str(line);
-            output.push('\n');
-            continue;
-        }
-
-        output.push_str(&strip_agent_reply_local_images_in_line(line, base_dir));
-        output.push('\n');
-    }
-
-    if output.ends_with('\n') && !markdown.ends_with('\n') {
-        output.pop();
-    }
-    let stripped = output.trim();
-    if stripped.is_empty() {
-        "已生成图片，正在发送原图。".to_string()
-    } else {
-        stripped.to_string()
-    }
-}
-
-#[cfg(test)]
-pub(super) fn prepare_agent_reply_text_and_images(
-    markdown: &str,
-    base_dir: Option<&Path>,
-) -> (String, Vec<AgentReplyLocalImage>) {
-    let images = collect_agent_reply_local_images(markdown, base_dir);
-    let text = if images.is_empty() {
-        markdown.to_string()
-    } else {
-        strip_agent_reply_local_images(markdown, base_dir)
-    };
-    (text, images)
-}
-
-#[cfg(test)]
-pub(super) async fn prepare_agent_reply_text_and_images_with_downloads(
-    markdown: &str,
-    base_dir: Option<&Path>,
-) -> (
-    String,
-    Vec<AgentReplyLocalImage>,
-    Vec<AgentReplyLocalAttachment>,
-    Vec<String>,
-) {
-    prepare_agent_reply_text_and_images_with_downloads_limit(
-        markdown,
-        base_dir,
-        MAX_AGENT_REPLY_ATTACHMENT_BYTES,
-    )
-    .await
-}
-
-pub(super) async fn prepare_agent_reply_text_and_images_with_downloads_limit(
-    markdown: &str,
-    base_dir: Option<&Path>,
-    max_attachment_bytes: u64,
-) -> (
-    String,
-    Vec<AgentReplyLocalImage>,
-    Vec<AgentReplyLocalAttachment>,
-    Vec<String>,
-) {
-    let mut images = Vec::new();
-    let mut attachments = Vec::new();
-    let mut attachment_notices = Vec::new();
-    let mut remote_urls_to_strip = HashSet::new();
-    let mut linked_image_urls_to_strip = HashSet::new();
-    collect_agent_reply_local_attachment_links(markdown, base_dir, &mut images, &mut attachments);
-    for remote_image in collect_agent_reply_remote_image_links(markdown) {
-        match download_agent_reply_remote_image(&remote_image).await {
-            Ok(local_image) => {
-                remote_urls_to_strip.insert(remote_image.url);
-                images.push(local_image);
-            }
-            Err(error) => {
-                warn!(
-                    image_url = %remote_image.url,
-                    error = %error,
-                    "failed to download remote image referenced by agent markdown"
-                );
-            }
-        }
-    }
-    for remote_attachment in collect_agent_reply_remote_attachment_links(markdown) {
-        match download_remote_attachment_with_limit(&remote_attachment, max_attachment_bytes).await
-        {
-            Ok(downloaded) => {
-                if is_image_mime_or_path(downloaded.mime_type.as_deref(), &downloaded.path) {
-                    linked_image_urls_to_strip.insert(remote_attachment.url);
-                    images.push(AgentReplyLocalImage {
-                        alt: remote_attachment.label,
-                        path: downloaded.path,
-                    });
-                } else {
-                    attachments.push(AgentReplyLocalAttachment {
-                        label: remote_attachment.label,
-                        path: downloaded.path,
-                        mime_type: downloaded.mime_type,
-                    });
-                }
-            }
-            Err(error) => {
-                let url = &remote_attachment.url;
-                warn!("failed to download agent reply remote attachment {url}: {error}");
-                attachment_notices.push(remote_attachment_download_notice(
-                    &remote_attachment.label,
-                    &error,
-                ));
-            }
-        }
-    }
-
-    let text = if images.is_empty() {
-        markdown.to_string()
-    } else {
-        strip_agent_reply_resolved_images(
-            markdown,
-            base_dir,
-            &remote_urls_to_strip,
-            &linked_image_urls_to_strip,
-        )
-    };
-    (text, images, attachments, attachment_notices)
-}
-
-fn remote_attachment_download_notice(label: &str, error: &bifrost_core::BifrostError) -> String {
-    format!("远程文件「{label}」下载失败：{error}；任务结论已正常发布。")
-}
-
-#[derive(Clone, Debug, Eq, Hash, PartialEq)]
-pub(super) struct AgentReplyRemoteImage {
-    pub(super) alt: String,
-    pub(super) url: String,
-}
-
-pub(super) fn collect_agent_reply_remote_image_links(markdown: &str) -> Vec<AgentReplyRemoteImage> {
-    if !markdown.contains("![") {
-        return Vec::new();
-    }
-
-    let mut images = Vec::new();
-    let mut seen = HashSet::new();
-    let mut inside_code_block = false;
-    let mut code_fence: Option<String> = None;
-
-    for line in markdown.split('\n') {
-        let trimmed = line.trim_start();
-        if inside_code_block {
-            if let Some(ref fence) = code_fence {
-                if trimmed.starts_with(fence.as_str()) && trimmed[fence.len()..].trim().is_empty() {
-                    inside_code_block = false;
-                    code_fence = None;
-                }
-            }
-            continue;
-        }
-
-        if let Some(fence) = detect_markdown_code_fence(trimmed) {
-            inside_code_block = true;
-            code_fence = Some(fence);
-            continue;
-        }
-
-        let mut pos = 0;
-        while pos < line.len() {
-            if line.as_bytes()[pos] == b'!'
-                && pos + 1 < line.len()
-                && line.as_bytes()[pos + 1] == b'['
-            {
-                if let Some((alt, url, end)) =
-                    crate::im_gateway::markdown_converter::parse_image_syntax(line, pos + 2)
-                {
-                    let destination = markdown_image_destination(&url).to_string();
-                    if is_remote_markdown_image_attachment_candidate(&destination)
-                        && seen.insert(destination.clone())
-                    {
-                        images.push(AgentReplyRemoteImage {
-                            alt,
-                            url: destination,
-                        });
-                    }
-                    pos = end;
-                    continue;
-                }
-            }
-
-            let ch = line[pos..].chars().next().unwrap();
-            pos += ch.len_utf8();
-        }
-    }
-
-    images
-}
-
-pub(super) fn is_remote_markdown_image_attachment_candidate(raw_url: &str) -> bool {
-    let destination = markdown_image_destination(raw_url);
-    let Ok(parsed) = Url::parse(destination) else {
-        return false;
-    };
-    if parsed.scheme() != "http" && parsed.scheme() != "https" {
-        return false;
-    }
-    let host = parsed.host_str().unwrap_or_default().to_ascii_lowercase();
-    let path = parsed.path().to_ascii_lowercase();
-    if host == "www.google.com" && path == "/s2/favicons" {
-        return false;
-    }
-    if host.ends_with("chatgpt.com") && path.contains("/backend-api/estuary/content") {
-        return true;
-    }
-    if host.ends_with("files.oaiusercontent.com")
-        || host.ends_with("oaidalleapiprodscus.blob.core.windows.net")
-        || host.ends_with("cdn.openai.com")
-    {
-        return true;
-    }
-    if image_extension_from_path(&path).is_some() {
-        return true;
-    }
-    parsed.query_pairs().any(|(key, value)| {
-        let key = key.to_ascii_lowercase();
-        (key == "filename" || key == "file" || key == "name")
-            && image_extension_from_path(&value.to_ascii_lowercase()).is_some()
-    })
-}
-
-async fn download_agent_reply_remote_image(
-    image: &AgentReplyRemoteImage,
-) -> bifrost_core::Result<AgentReplyLocalImage> {
-    let http = bifrost_core::outbound_reqwest_client().map_err(|error| {
-        bifrost_core::BifrostError::Network(format!(
-            "build agent reply image downloader failed: {error}"
-        ))
-    })?;
-    let response = http
-        .get(&image.url)
-        .timeout(Duration::from_secs(30))
-        .send()
-        .await
-        .map_err(|error| {
-            bifrost_core::BifrostError::Network(format!(
-                "download agent reply image failed: {}",
-                bifrost_core::format_reqwest_error(&error)
-            ))
-        })?;
-    if !response.status().is_success() {
-        return Err(bifrost_core::BifrostError::Network(format!(
-            "download agent reply image returned HTTP {}",
-            response.status()
-        )));
-    }
-    let content_type = response
-        .headers()
-        .get(reqwest::header::CONTENT_TYPE)
-        .and_then(|value| value.to_str().ok())
-        .map(|value| value.split(';').next().unwrap_or(value).trim().to_string());
-    let bytes = response.bytes().await.map_err(|error| {
-        bifrost_core::BifrostError::Network(format!("read agent reply image body failed: {error}"))
-    })?;
-    if bytes.is_empty() {
-        return Err(bifrost_core::BifrostError::Network(
-            "download agent reply image returned empty body".to_string(),
-        ));
-    }
-    if bytes.len() as u64 > MAX_AGENT_REPLY_IMAGE_BYTES {
-        return Err(bifrost_core::BifrostError::Config(format!(
-            "downloaded agent reply image exceeds {MAX_AGENT_REPLY_IMAGE_BYTES} bytes"
-        )));
-    }
-    if let Some(ref content_type) = content_type {
-        if !content_type.starts_with("image/") {
-            return Err(bifrost_core::BifrostError::Network(format!(
-                "download agent reply attachment is not an image: {content_type}"
-            )));
-        }
-    }
-
-    let mut hasher = Sha1::new();
-    hasher.update(image.url.as_bytes());
-    hasher.update(&bytes);
-    let digest = format!("{:x}", hasher.finalize());
-    let ext = content_type
-        .as_deref()
-        .and_then(image_extension_from_content_type)
-        .or_else(|| {
-            Url::parse(&image.url)
-                .ok()
-                .and_then(|url| image_extension_from_path(url.path()))
-        })
-        .unwrap_or("bin");
-    let dir = bifrost_storage::data_dir()
-        .join("agent")
-        .join("im_gateway")
-        .join("attachments")
-        .join("agent_reply_markdown");
-    tokio::fs::create_dir_all(&dir).await.map_err(|error| {
-        bifrost_core::BifrostError::Io(std::io::Error::new(
-            error.kind(),
-            format!("create agent reply markdown attachment dir failed: {error}"),
-        ))
-    })?;
-    let path = dir.join(format!("agent-reply-image-{digest}.{ext}"));
-    tokio::fs::write(&path, &bytes).await.map_err(|error| {
-        bifrost_core::BifrostError::Io(std::io::Error::new(
-            error.kind(),
-            format!(
-                "write agent reply markdown attachment '{}' failed: {error}",
-                path.display()
-            ),
-        ))
-    })?;
-    Ok(AgentReplyLocalImage {
-        alt: image.alt.clone(),
-        path,
-    })
-}
-
-fn strip_agent_reply_resolved_images(
-    markdown: &str,
-    base_dir: Option<&Path>,
-    remote_urls: &HashSet<String>,
-    linked_image_urls: &HashSet<String>,
-) -> String {
-    if !markdown.contains('[') {
-        return markdown.to_string();
-    }
-
-    let mut output = String::with_capacity(markdown.len());
-    let mut inside_code_block = false;
-    let mut code_fence: Option<String> = None;
-
-    for line in markdown.split('\n') {
-        let trimmed = line.trim_start();
-        if inside_code_block {
-            output.push_str(line);
-            output.push('\n');
-            if let Some(ref fence) = code_fence {
-                if trimmed.starts_with(fence.as_str()) && trimmed[fence.len()..].trim().is_empty() {
-                    inside_code_block = false;
-                    code_fence = None;
-                }
-            }
-            continue;
-        }
-
-        if let Some(fence) = detect_markdown_code_fence(trimmed) {
-            inside_code_block = true;
-            code_fence = Some(fence);
-            output.push_str(line);
-            output.push('\n');
-            continue;
-        }
-
-        output.push_str(&strip_agent_reply_resolved_images_in_line(
-            line,
-            base_dir,
-            remote_urls,
-            linked_image_urls,
-        ));
-        output.push('\n');
-    }
-
-    if output.ends_with('\n') && !markdown.ends_with('\n') {
-        output.pop();
-    }
-    let stripped = output.trim();
-    if stripped.is_empty() {
-        "已生成图片，正在发送原图。".to_string()
-    } else {
-        stripped.to_string()
-    }
-}
-
-fn strip_agent_reply_resolved_images_in_line(
-    line: &str,
-    base_dir: Option<&Path>,
-    remote_urls: &HashSet<String>,
-    linked_image_urls: &HashSet<String>,
-) -> String {
-    if !line.contains('[') {
-        return line.to_string();
-    }
-
-    let mut result = String::with_capacity(line.len());
-    let mut pos = 0;
-    while pos < line.len() {
-        if line.as_bytes()[pos] == b'!' && pos + 1 < line.len() && line.as_bytes()[pos + 1] == b'['
-        {
-            if let Some((alt, url, end)) =
-                crate::im_gateway::markdown_converter::parse_image_syntax(line, pos + 2)
-            {
-                let destination = markdown_image_destination(&url);
-                if resolve_agent_reply_artifact_path(destination, base_dir)
-                    .is_some_and(|path| is_allowed_agent_reply_local_artifact(&path, &alt, true))
-                    || remote_urls.contains(destination)
-                {
-                    pos = end;
-                    continue;
-                }
-            }
-        }
-        if line.as_bytes()[pos] == b'['
-            && (pos == 0 || line.as_bytes()[pos.saturating_sub(1)] != b'!')
-        {
-            if let Some((_label, url, end)) =
-                crate::im_gateway::markdown_converter::parse_image_syntax(line, pos + 1)
-            {
-                let destination = markdown_image_destination(&url);
-                if linked_image_urls.contains(destination) {
-                    pos = end;
-                    continue;
-                }
-            }
-        }
-
-        let ch = line[pos..].chars().next().unwrap();
-        result.push(ch);
-        pos += ch.len_utf8();
-    }
-    result
-}
-
-pub(super) fn image_extension_from_content_type(content_type: &str) -> Option<&'static str> {
-    match content_type.to_ascii_lowercase().as_str() {
-        "image/png" => Some("png"),
-        "image/jpeg" | "image/jpg" => Some("jpg"),
-        "image/gif" => Some("gif"),
-        "image/webp" => Some("webp"),
-        "image/bmp" => Some("bmp"),
-        _ => None,
-    }
-}
-
-pub(super) fn image_extension_from_path(path: &str) -> Option<&'static str> {
-    let path = path.split('?').next().unwrap_or(path);
-    let ext = std::path::Path::new(path)
-        .extension()
-        .and_then(|value| value.to_str())
-        .unwrap_or_default()
-        .to_ascii_lowercase();
-    match ext.as_str() {
-        "png" => Some("png"),
-        "jpg" | "jpeg" => Some("jpg"),
-        "gif" => Some("gif"),
-        "webp" => Some("webp"),
-        "bmp" => Some("bmp"),
-        _ => None,
-    }
-}
-
-#[cfg(test)]
-fn strip_agent_reply_local_images_in_line(line: &str, base_dir: Option<&Path>) -> String {
-    if !line.contains("![") {
-        return line.to_string();
-    }
-
-    let mut result = String::with_capacity(line.len());
-    let mut pos = 0;
-    while pos < line.len() {
-        if line.as_bytes()[pos] == b'!' && pos + 1 < line.len() && line.as_bytes()[pos + 1] == b'['
-        {
-            if let Some((_alt, url, end)) =
-                crate::im_gateway::markdown_converter::parse_image_syntax(line, pos + 2)
-            {
-                if resolve_agent_reply_image_path(&url, base_dir).is_some() {
-                    pos = end;
-                    continue;
-                }
-            }
-        }
-
-        let ch = line[pos..].chars().next().unwrap();
-        result.push(ch);
-        pos += ch.len_utf8();
-    }
-    result
 }
 
 pub(super) async fn upload_agent_reply_image_for_im(
@@ -726,86 +129,6 @@ pub(super) fn provider_agent_work_dir(provider: &ImProviderConfig) -> Option<Pat
         .map(PathBuf::from)
 }
 
-#[cfg(test)]
-pub(super) fn resolve_agent_reply_image_path(
-    raw_url: &str,
-    base_dir: Option<&Path>,
-) -> Option<PathBuf> {
-    let destination = markdown_image_destination(raw_url);
-    if !is_local_markdown_image_candidate(destination) {
-        return None;
-    }
-
-    let original_path = resolve_local_markdown_path(destination, base_dir)?;
-    if original_path.exists() {
-        return Some(original_path);
-    }
-
-    let mut candidate = destination;
-    for _ in 0..2 {
-        let Some(stripped) = strip_trailing_source_position(candidate) else {
-            break;
-        };
-        let Some(path) = resolve_local_markdown_path(stripped, base_dir) else {
-            break;
-        };
-        if path.is_file() {
-            return Some(path);
-        }
-        candidate = stripped;
-    }
-
-    Some(original_path)
-}
-
-#[cfg(test)]
-fn resolve_local_markdown_path(destination: &str, base_dir: Option<&Path>) -> Option<PathBuf> {
-    if let Some(path) = destination.strip_prefix("file://") {
-        return Some(PathBuf::from(path));
-    }
-
-    let path = PathBuf::from(destination);
-    if path.is_absolute() {
-        Some(path)
-    } else {
-        base_dir.map(|base_dir| base_dir.join(path))
-    }
-}
-
-pub(super) fn strip_trailing_source_position(destination: &str) -> Option<&str> {
-    let (path, position) = destination.rsplit_once(':')?;
-    (!path.is_empty() && !position.is_empty() && position.bytes().all(|byte| byte.is_ascii_digit()))
-        .then_some(path)
-}
-
-#[cfg(test)]
-pub(super) fn is_local_markdown_image_candidate(raw_url: &str) -> bool {
-    let destination = markdown_image_destination(raw_url);
-    !destination.is_empty()
-        && !destination.starts_with("http://")
-        && !destination.starts_with("https://")
-        && !looks_like_feishu_image_key(destination)
-}
-
-pub(super) fn markdown_image_destination(raw_url: &str) -> &str {
-    let trimmed = raw_url.trim();
-    let trimmed = trimmed
-        .strip_prefix('<')
-        .and_then(|value| value.strip_suffix('>'))
-        .unwrap_or(trimmed);
-    if let Some((path, _title)) = trimmed.split_once(" \"") {
-        path.trim()
-    } else if let Some((path, _title)) = trimmed.split_once(" '") {
-        path.trim()
-    } else {
-        trimmed
-    }
-}
-
-pub(super) fn looks_like_feishu_image_key(value: &str) -> bool {
-    value.starts_with("img_")
-}
-
 pub(super) fn mime_type_for_image_path(path: &Path) -> Option<&'static str> {
     match path
         .extension()
@@ -854,6 +177,176 @@ pub(super) async fn send_agent_reply_from_work_dir(
         AgentReplyCardKind::Standard { title: None },
     )
     .await
+}
+
+/// Send a concise natural-language reply for Agent Manager mode.
+///
+/// On Feishu, Manager replies use native `post` rich-text Markdown bubbles
+/// (`msg_type = "post"` with `{"tag": "md"}`) so the Manager feels conversational
+/// with adaptive bubble width and rich formatting, while only background Workers
+/// render heavy interactive Feishu progress cards. Files and images are NOT
+/// auto-extracted from reply text; agents explicitly invoke `bifrost im send`
+/// when they want to deliver files or images.
+async fn send_feishu_doc_comment_reply_if_applicable(
+    client: &ImProviderClient,
+    provider: &ImProviderConfig,
+    event: &ImEvent,
+    reply_text: &str,
+    message_log_store: &Arc<ImMessageLogStore>,
+) -> Option<Option<String>> {
+    let doc_comment = event.message.as_ref()?.doc_comment.as_ref()?;
+    if provider.provider_type != ImProviderType::Feishu {
+        return None;
+    }
+    let feishu = client.feishu()?;
+    let trimmed = reply_text.trim();
+    if trimmed.is_empty() {
+        return Some(None);
+    }
+    let send_res = feishu
+        .reply_drive_comment(
+            provider,
+            &doc_comment.file_token,
+            &doc_comment.file_type,
+            &doc_comment.comment_id,
+            trimmed,
+            doc_comment.is_whole,
+        )
+        .await;
+    let (status, message_id, error) = match send_res {
+        Ok(res) => (MessageStatus::Success, res.message_id, None),
+        Err(err) => {
+            error!(
+                provider_id = %provider.id,
+                file_token = %doc_comment.file_token,
+                comment_id = %doc_comment.comment_id,
+                error = %err,
+                "failed to reply to Feishu drive comment"
+            );
+            (MessageStatus::Failed, None, Some(err.to_string()))
+        }
+    };
+    let _ = message_log_store.add(ImMessageLog {
+        id: uuid_short(),
+        provider_id: provider.id.clone(),
+        direction: MessageDirection::Outbound,
+        status,
+        timestamp: now_ms(),
+        target_id: Some(format!(
+            "doc:{}:{}:{}",
+            doc_comment.file_type, doc_comment.file_token, doc_comment.comment_id
+        )),
+        target_name: Some("Feishu Doc Comment Reply".to_string()),
+        message_id: message_id.clone(),
+        msg_type: Some("doc_comment_reply".to_string()),
+        content_preview: Some(truncate_str(trimmed, 200)),
+        content: Some(trimmed.to_string()),
+        trigger: Some("doc_comment".to_string()),
+        error,
+        sender_open_id: None,
+        event_id: Some(event.event_id.clone()),
+        reaction_added: None,
+    });
+    Some(message_id)
+}
+
+pub(super) async fn send_manager_natural_reply_from_work_dir(
+    client: &ImProviderClient,
+    provider: &ImProviderConfig,
+    event: &ImEvent,
+    reply_text: &str,
+    message_log_store: &Arc<ImMessageLogStore>,
+    work_dir: Option<&Path>,
+) -> Option<String> {
+    if let Some(comment_reply_id) = send_feishu_doc_comment_reply_if_applicable(
+        client,
+        provider,
+        event,
+        reply_text,
+        message_log_store,
+    )
+    .await
+    {
+        return comment_reply_id;
+    }
+    if provider.provider_type != ImProviderType::Feishu {
+        return send_agent_reply_from_work_dir(
+            client,
+            provider,
+            event,
+            reply_text,
+            message_log_store,
+            work_dir,
+        )
+        .await;
+    }
+    let Some(feishu) = client.feishu() else {
+        return send_agent_reply_from_work_dir(
+            client,
+            provider,
+            event,
+            reply_text,
+            message_log_store,
+            work_dir,
+        )
+        .await;
+    };
+    let reply_target = build_agent_reply_target(
+        provider,
+        event,
+        "__manager_reply__",
+        "Manager Reply",
+        "post",
+    )?;
+    let text_to_send = reply_text.trim().to_string();
+    let mut sent_message_id = None;
+    if !text_to_send.is_empty() {
+        let is_thread = event
+            .message
+            .as_ref()
+            .and_then(|m| m.thread_id.as_deref())
+            .is_some_and(|v| !v.trim().is_empty());
+        let reply_msg_id = event
+            .source
+            .message_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|v| !v.is_empty());
+        let uuid = uuid::Uuid::new_v4().to_string();
+        let send_res = if let Some(msg_id) = reply_msg_id.filter(|_| is_thread) {
+            feishu
+                .reply_post_markdown(provider, msg_id, &text_to_send, true, Some(&uuid))
+                .await
+        } else {
+            feishu
+                .send_post_markdown(provider, &reply_target, &text_to_send, Some(&uuid))
+                .await
+        };
+        let (status, message_id, error) = match send_res {
+            Ok(res) => (MessageStatus::Success, res.message_id, None),
+            Err(err) => (MessageStatus::Failed, None, Some(err.to_string())),
+        };
+        sent_message_id = message_id.clone();
+        let _ = message_log_store.add(ImMessageLog {
+            id: uuid_short(),
+            provider_id: provider.id.clone(),
+            direction: MessageDirection::Outbound,
+            status,
+            timestamp: now_ms(),
+            target_id: Some(reply_target.receive_id.clone()),
+            target_name: Some("Manager Reply".to_string()),
+            message_id,
+            msg_type: Some("post".to_string()),
+            content_preview: Some(truncate_str(&text_to_send, 200)),
+            content: Some(text_to_send),
+            trigger: Some("agent_manager".to_string()),
+            error,
+            sender_open_id: None,
+            event_id: Some(event.event_id.clone()),
+            reaction_added: None,
+        });
+    }
+    sent_message_id
 }
 
 pub(super) struct ExternalRunnerTerminalReply<'a> {
@@ -925,20 +418,24 @@ async fn send_agent_reply_with_title_and_base_dir(
     work_dir: Option<&Path>,
     card_kind: AgentReplyCardKind<'_>,
 ) -> Option<String> {
+    if let Some(comment_reply_id) = send_feishu_doc_comment_reply_if_applicable(
+        client,
+        provider,
+        event,
+        reply_text,
+        message_log_store,
+    )
+    .await
+    {
+        return comment_reply_id;
+    }
     let image_base_dir = agent_reply_base_dir(provider, work_dir);
-    let rendered_reply_text = if let Some(feishu) = client.feishu() {
+    let reply_text_for_card = if let Some(feishu) = client.feishu() {
         render_agent_markdown_for_feishu(&feishu, provider, reply_text, image_base_dir.as_deref())
             .await
     } else {
         reply_text.to_string()
     };
-    let (reply_text_for_card, reply_images, reply_attachments, reply_attachment_notices) =
-        prepare_agent_reply_text_and_images_with_downloads_limit(
-            &rendered_reply_text,
-            image_base_dir.as_deref(),
-            agent_reply_attachment_max_bytes(client, provider),
-        )
-        .await;
 
     let Some(reply_target) = build_agent_reply_target(
         provider,
@@ -962,7 +459,7 @@ async fn send_agent_reply_with_title_and_base_dir(
             serde_json::json!({
                 "schema": "2.0",
                 "config": {
-                    "width_mode": "fill",
+                    "width_mode": "default",
                     "update_multi": true
                 },
                 "header": {
@@ -985,11 +482,48 @@ async fn send_agent_reply_with_title_and_base_dir(
         }
     };
 
+    let interactive_callback_card_id = event
+        .message
+        .as_ref()
+        .filter(|m| m.raw_type.as_deref() == Some("interactive_callback"))
+        .and_then(|m| m.parent_id.as_deref())
+        .map(str::trim)
+        .filter(|id| !id.is_empty());
+
     let reply_to_message_id = match card_kind {
         AgentReplyCardKind::ExternalRunnerTerminal(options) => options.progress_message_id,
         AgentReplyCardKind::Standard { .. } => event.source.message_id.as_deref(),
     };
-    let send_result = if matches!(card_kind, AgentReplyCardKind::ExternalRunnerTerminal(_)) {
+    let send_result = if let (
+        AgentReplyCardKind::Standard { .. },
+        Some(feishu),
+        Some(card_msg_id),
+    ) = (card_kind, client.feishu(), interactive_callback_card_id)
+    {
+        match feishu.patch_card(provider, card_msg_id, card.clone()).await {
+            Ok(()) => Ok(crate::im_gateway::types::SendResult {
+                message_id: Some(card_msg_id.to_string()),
+                request_id: None,
+            }),
+            Err(error) => {
+                debug!(
+                    provider_id = %provider.id,
+                    card_message_id = %card_msg_id,
+                    error = %error,
+                    "failed to patch interactive choice card in place; falling back to new reply card"
+                );
+                client
+                    .send_reply_card(
+                        provider,
+                        &reply_target,
+                        reply_to_message_id,
+                        card,
+                        crate::im_gateway::types::SendOptions::default(),
+                    )
+                    .await
+            }
+        }
+    } else if matches!(card_kind, AgentReplyCardKind::ExternalRunnerTerminal(_)) {
         match (client.feishu(), reply_to_message_id) {
             (Some(feishu), Some(message_id)) => {
                 if crate::im_gateway::group_context::feishu_thread_parts(event).is_some() {
@@ -1083,17 +617,6 @@ async fn send_agent_reply_with_title_and_base_dir(
         Err(e) => error!(error = %e, "failed to send agent reply"),
     }
 
-    send_agent_reply_assets(
-        client,
-        provider,
-        event,
-        &reply_target,
-        &reply_images,
-        &reply_attachments,
-        &reply_attachment_notices,
-        message_log_store,
-    )
-    .await;
     message_id
 }
 
@@ -1166,7 +689,7 @@ fn build_external_runner_terminal_card(converted_text: &str, failed: bool) -> se
     serde_json::json!({
         "schema": "2.0",
         "config": {
-            "width_mode": "fill",
+            "width_mode": "default",
             "update_multi": true
         },
         "header": {
@@ -1272,19 +795,12 @@ pub(super) async fn send_agent_reply_with_plan(
     message_log_store: &Arc<ImMessageLogStore>,
 ) {
     let image_base_dir = provider_agent_work_dir(provider);
-    let rendered_reply_text = if let Some(feishu) = client.feishu() {
+    let reply_text_for_card = if let Some(feishu) = client.feishu() {
         render_agent_markdown_for_feishu(&feishu, provider, reply_text, image_base_dir.as_deref())
             .await
     } else {
         reply_text.to_string()
     };
-    let (reply_text_for_card, reply_images, reply_attachments, reply_attachment_notices) =
-        prepare_agent_reply_text_and_images_with_downloads_limit(
-            &rendered_reply_text,
-            image_base_dir.as_deref(),
-            agent_reply_attachment_max_bytes(client, provider),
-        )
-        .await;
     let Some(reply_target) = build_agent_reply_target(
         provider,
         event,
@@ -1366,7 +882,7 @@ pub(super) async fn send_agent_reply_with_plan(
     let card = serde_json::json!({
         "schema": "2.0",
         "config": {
-            "width_mode": "fill",
+            "width_mode": "default",
             "update_multi": true
         },
         "header": {
@@ -1421,18 +937,6 @@ pub(super) async fn send_agent_reply_with_plan(
         Ok(_) => debug!("agent reply with plan sent successfully"),
         Err(e) => error!(error = %e, "failed to send agent reply with plan"),
     }
-
-    send_agent_reply_assets(
-        client,
-        provider,
-        event,
-        &reply_target,
-        &reply_images,
-        &reply_attachments,
-        &reply_attachment_notices,
-        message_log_store,
-    )
-    .await;
 }
 
 /// Best-effort helper to send an error notification card to the provider owner.
@@ -1463,7 +967,7 @@ pub(super) async fn send_error_card_to_owner(
         crate::im_gateway::markdown_converter::convert_to_feishu_markdown(error_message);
     let card = serde_json::json!({
         "schema": "2.0",
-        "config": { "width_mode": "fill" },
+        "config": { "width_mode": "default" },
         "header": {
             "template": "red",
             "title": { "tag": "plain_text", "content": "Agent Runner Error" }

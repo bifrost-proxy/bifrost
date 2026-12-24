@@ -1,0 +1,4156 @@
+use std::net::SocketAddr;
+use std::process::Command;
+use std::sync::Arc;
+use std::time::Duration;
+
+use bytes::Bytes;
+use http_body_util::{BodyExt, Full};
+use hyper::body::Incoming;
+use hyper::server::conn::http1;
+use hyper::service::service_fn;
+use hyper::{Request, Response, StatusCode};
+use hyper_util::rt::TokioIo;
+use serde_json::{json, Value};
+
+use crate::handlers::im_gateway::handle_im_gateway;
+use crate::im_gateway::external_cli::{
+    ExternalCliAdapterConfig, ExternalCliAgentSettings, ExternalCliDeliveryMode,
+    ExternalCliGatewayConfig,
+};
+use crate::im_gateway::types::{
+    ImEvent, ImEventMessage, ImEventSource, ImProviderAgentConfig, ImProviderAgentMode,
+    ImProviderConfig, ImProviderType,
+};
+
+use super::super::*;
+use super::*;
+
+fn env_lock() -> &'static tokio::sync::Mutex<()> {
+    super::super::tests::IM_GATEWAY_TEST_ENV_LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
+}
+
+async fn spawn_im_gateway_server(
+    service: SharedImGatewayService,
+) -> (SocketAddr, tokio::task::JoinHandle<()>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind test im_gateway server");
+    let addr = listener.local_addr().expect("local addr");
+    let task = tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = listener.accept().await else {
+                break;
+            };
+            let svc = Arc::clone(&service);
+            tokio::spawn(async move {
+                let handler = service_fn(move |req: Request<Incoming>| {
+                    let svc = Arc::clone(&svc);
+                    async move {
+                        let raw_path = req.uri().path().to_string();
+                        let path = raw_path
+                            .strip_prefix("/_bifrost")
+                            .unwrap_or(&raw_path)
+                            .to_string();
+                        let resp = handle_im_gateway(req, Some(svc), &path).await;
+                        Ok::<_, std::convert::Infallible>(resp)
+                    }
+                });
+                let _ = http1::Builder::new()
+                    .keep_alive(false)
+                    .serve_connection(TokioIo::new(stream), handler)
+                    .await;
+            });
+        }
+    });
+    (addr, task)
+}
+
+async fn spawn_fake_feishu_server() -> (
+    String,
+    Arc<parking_lot::Mutex<Vec<(String, Value)>>>,
+    tokio::task::JoinHandle<()>,
+) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind fake feishu");
+    let addr = listener.local_addr().expect("fake feishu addr");
+    let captured = Arc::new(parking_lot::Mutex::new(Vec::new()));
+    let captured_srv = Arc::clone(&captured);
+    let seq = Arc::new(std::sync::atomic::AtomicUsize::new(1));
+    let task = tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = listener.accept().await else {
+                break;
+            };
+            let captured = Arc::clone(&captured_srv);
+            let seq = Arc::clone(&seq);
+            tokio::spawn(async move {
+                let handler = service_fn(move |req: Request<Incoming>| {
+                    let captured = Arc::clone(&captured);
+                    let seq = Arc::clone(&seq);
+                    async move {
+                        let path = req.uri().path().to_string();
+                        let bytes = req
+                            .into_body()
+                            .collect()
+                            .await
+                            .map(|c| c.to_bytes())
+                            .unwrap_or_default();
+                        let payload: Value =
+                            serde_json::from_slice(&bytes).unwrap_or_else(|_| json!({}));
+                        captured.lock().push((path.clone(), payload));
+
+                        let body = if path.ends_with("/auth/v3/tenant_access_token/internal") {
+                            json!({"code": 0, "tenant_access_token": "tok_test", "expire": 7200})
+                        } else if path.ends_with("/bot/v3/info") {
+                            json!({"code": 0, "bot": {"open_id": "ou_bot_self", "app_name": "BifrostBot"}})
+                        } else if path.ends_with("/cardkit/v1/cards") {
+                            let id = seq.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                            json!({"code": 0, "data": {"card_id": format!("card_feishu_{id}")}})
+                        } else {
+                            let id = seq.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                            json!({"code": 0, "data": {"message_id": format!("om_feishu_{id}")}})
+                        };
+                        Ok::<_, std::convert::Infallible>(
+                            Response::builder()
+                                .status(StatusCode::OK)
+                                .header("content-type", "application/json")
+                                .body(Full::new(Bytes::from(body.to_string())))
+                                .unwrap(),
+                        )
+                    }
+                });
+                let _ = http1::Builder::new()
+                    .keep_alive(false)
+                    .serve_connection(TokioIo::new(stream), handler)
+                    .await;
+            });
+        }
+    });
+    (format!("http://{addr}/open-apis"), captured, task)
+}
+
+async fn http_json(
+    addr: SocketAddr,
+    method: &str,
+    path: &str,
+    body: Option<Value>,
+) -> (u16, Value) {
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(15))
+        .build()
+        .expect("build test reqwest client");
+    let url = format!("http://{addr}{path}");
+    let builder = match method {
+        "GET" => client.get(&url),
+        "POST" => client.post(&url).json(&body.unwrap_or_else(|| json!({}))),
+        "PATCH" => client.patch(&url).json(&body.unwrap_or_else(|| json!({}))),
+        "DELETE" => client.delete(&url),
+        _ => unreachable!(),
+    };
+    let resp = builder.send().await.expect("http_json send");
+    let status = resp.status().as_u16();
+    let val: Value = resp.json().await.unwrap_or_else(|_| json!({}));
+    (status, val)
+}
+
+fn test_python_executable() -> &'static str {
+    if cfg!(windows) {
+        "python"
+    } else {
+        "python3"
+    }
+}
+
+fn write_fake_remote_script(
+    dir: &std::path::Path,
+    stem: &str,
+    unix_body: &str,
+    win_body: &str,
+) -> PathBuf {
+    if cfg!(windows) {
+        let path = dir.join(format!("{stem}.cmd"));
+        std::fs::write(&path, win_body).unwrap();
+        path
+    } else {
+        let path = dir.join(format!("{stem}.sh"));
+        std::fs::write(&path, unix_body).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        path
+    }
+}
+
+fn configure_mock_runner(service: &ImGatewayService, script: &str) {
+    let mut cfg = ExternalCliGatewayConfig {
+        version: 1,
+        default_runner_id: "mock-mgr".to_string(),
+        runners: std::collections::BTreeMap::new(),
+        channels: std::collections::BTreeMap::new(),
+    };
+    cfg.runners.insert(
+        "mock-mgr".to_string(),
+        ExternalCliAgentSettings {
+            enabled: true,
+            adapter: "mock".to_string(),
+            instructions: None,
+            adapter_config: ExternalCliAdapterConfig {
+                executable: Some(test_python_executable().to_string()),
+                args: vec!["-c".to_string(), script.to_string()],
+                ..Default::default()
+            },
+            inject_bifrost_tools: false,
+            skill_paths: Vec::new(),
+            delivery_mode: ExternalCliDeliveryMode::FinalReply,
+        },
+    );
+    service
+        .external_cli_config_store
+        .save(cfg)
+        .expect("save mock runner config");
+    let mut agent_cfg = service.agent_config_store.load();
+    agent_cfg.enabled = true;
+    agent_cfg.runner = Some(bifrost_agent::AgentRunnerMode::Custom(
+        "mock-mgr".to_string(),
+    ));
+    service
+        .agent_config_store
+        .save(&agent_cfg)
+        .expect("enable agent config");
+}
+
+fn add_feishu_provider(
+    service: &ImGatewayService,
+    id: &str,
+    feishu_base_url: &str,
+    mode: Option<ImProviderAgentMode>,
+    max_concurrency: Option<usize>,
+) -> ImProviderConfig {
+    let provider = ImProviderConfig {
+        id: id.to_string(),
+        provider_type: ImProviderType::Feishu,
+        display_name: format!("Bot {id}"),
+        enabled: true,
+        base_url: Some(feishu_base_url.to_string()),
+        app_id: Some(format!("cli_{id}")),
+        secret_ref: Some("secret_test".to_string()),
+        owner_open_id: Some("ou_owner".to_string()),
+        event_connection_enabled: false,
+        event_types: vec!["message.receive".to_string()],
+        agent_config: Some(ImProviderAgentConfig {
+            mode,
+            manager_max_concurrency: max_concurrency,
+            ..Default::default()
+        }),
+        created_at: 1,
+        updated_at: 1,
+    };
+    service
+        .provider_store
+        .add(provider.clone())
+        .expect("add test provider");
+    provider
+}
+
+fn init_temp_git_repo() -> tempfile::TempDir {
+    let repo = tempfile::tempdir().expect("temp git repo");
+    for args in [
+        vec!["init"],
+        vec!["config", "user.email", "test@example.com"],
+        vec!["config", "user.name", "Test User"],
+    ] {
+        let status = Command::new("git")
+            .arg("-C")
+            .arg(repo.path())
+            .args(&args)
+            .status()
+            .expect("git init");
+        assert!(status.success());
+    }
+    std::fs::write(repo.path().join("README.md"), "# test\n").unwrap();
+    assert!(Command::new("git")
+        .arg("-C")
+        .arg(repo.path())
+        .args(["add", "README.md"])
+        .status()
+        .unwrap()
+        .success());
+    assert!(Command::new("git")
+        .arg("-C")
+        .arg(repo.path())
+        .args(["commit", "-m", "init"])
+        .status()
+        .unwrap()
+        .success());
+    repo
+}
+
+#[tokio::test]
+async fn manager_http_api_covers_workspaces_devices_spawn_progress_card_ask_answer_adopt_and_archive(
+) {
+    let _guard = env_lock().lock().await;
+    let temp = tempfile::tempdir().expect("temp data dir");
+    let repo = init_temp_git_repo();
+    std::env::set_var("BIFROST_E2E_ALLOW_FEISHU_LOOPBACK_BASE_URL", "1");
+    std::env::set_var("BIFROST_MANAGER_CALLBACK_DEBOUNCE_MS", "50");
+
+    let (feishu_url, captured_feishu, _feishu_task) = spawn_fake_feishu_server().await;
+    let service = Arc::new(ImGatewayService::new(temp.path()));
+    add_feishu_provider(&service, "feishu-alpha", &feishu_url, None, Some(2));
+    add_feishu_provider(
+        &service,
+        "feishu-beta",
+        &feishu_url,
+        Some(ImProviderAgentMode::Direct),
+        Some(2),
+    );
+    configure_mock_runner(
+        &service,
+        r#"import json, sys
+prompt = sys.stdin.buffer.read().decode("utf-8", errors="replace")
+print(json.dumps({"type": "tool_started", "title": "exec", "content": "cargo test"}))
+print(json.dumps({"type": "assistant_final", "content": "WORKER_DONE: ok"}))
+"#,
+    );
+
+    let (addr, _server_task) = spawn_im_gateway_server(Arc::clone(&service)).await;
+
+    // 1. Workspaces list & isolated single workspace inspection
+    let (status, ws_list) =
+        http_json(addr, "GET", "/api/im-gateway/manager/workspaces", None).await;
+    assert_eq!(status, 200);
+    assert_eq!(ws_list["workspaces"].as_array().unwrap().len(), 2);
+
+    let (status, ws_alpha) = http_json(
+        addr,
+        "GET",
+        "/api/im-gateway/manager/workspaces/feishu-alpha",
+        None,
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert_eq!(ws_alpha["workspace"]["mode"], "manager");
+    assert!(ws_alpha["agentsMd"]
+        .as_str()
+        .unwrap()
+        .contains("Bifrost Agent Manager"));
+
+    let (status, _) = http_json(
+        addr,
+        "GET",
+        "/api/im-gateway/manager/workspaces/nonexistent",
+        None,
+    )
+    .await;
+    assert_eq!(status, 404);
+
+    // 2. Devices endpoint returns local device
+    let (status, devices_resp) =
+        http_json(addr, "GET", "/api/im-gateway/manager/devices", None).await;
+    assert_eq!(status, 200);
+    assert!(devices_resp["devices"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|d| d["isLocal"] == true));
+
+    // 3. Spawn worker with git worktree + Feishu progress card!
+    let (status, spawn_resp) = http_json(
+        addr,
+        "POST",
+        "/api/im-gateway/manager/tasks/spawn",
+        Some(json!({
+            "prompt": "Fix proxy test",
+            "name": "Proxy Fix",
+            "providerId": "feishu-alpha",
+            "parentSessionKey": "feishu-alpha:ou_owner",
+            "runnerId": "mock-mgr",
+            "workDir": repo.path().display().to_string(),
+            "worktree": true,
+            "branch": "feat/proxy-fix",
+            "receiveIdType": "chat_id",
+            "receiveId": "oc_mgr_chat"
+        })),
+    )
+    .await;
+    assert_eq!(status, 202, "spawn response: {spawn_resp}");
+    let task_id = spawn_resp["task"]["taskId"].as_str().unwrap().to_string();
+    let card_msg_id = spawn_resp["task"]["progressCardMessageId"]
+        .as_str()
+        .expect("feishu progress card message id")
+        .to_string();
+    assert_eq!(spawn_resp["task"]["worktreeBranch"], "feat/proxy-fix");
+    let wt_path = PathBuf::from(spawn_resp["task"]["worktreePath"].as_str().unwrap());
+    assert!(wt_path.is_dir());
+
+    // Anchor must be persisted for priority worker context!
+    let (_, anchored_task) = service
+        .manager_store
+        .resolve_worker_anchor("feishu-alpha", &[&card_msg_id])
+        .unwrap()
+        .expect("worker card anchor");
+    assert_eq!(anchored_task.task_id, task_id);
+
+    // 4. Recursion guard rejects worker spawning sub-worker
+    let worker_sk = spawn_resp["task"]["workerSessionKey"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let (rec_status, rec_body) = http_json(
+        addr,
+        "POST",
+        "/api/im-gateway/manager/tasks/spawn",
+        Some(json!({
+            "prompt": "Recursive child",
+            "providerId": "feishu-alpha",
+            "parentSessionKey": worker_sk,
+            "workDir": repo.path().display().to_string()
+        })),
+    )
+    .await;
+    assert_eq!(rec_status, 400);
+    assert!(rec_body["error"]
+        .as_str()
+        .unwrap()
+        .contains("recursively spawn"));
+
+    // Wait for worker completion
+    let mut final_task = Value::Null;
+    for _ in 0..80 {
+        let (_, detail) = http_json(
+            addr,
+            "GET",
+            &format!("/api/im-gateway/manager/tasks/{task_id}"),
+            None,
+        )
+        .await;
+        if detail["task"]["status"] == "completed" {
+            final_task = detail["task"].clone();
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(final_task["status"], "completed");
+    assert!(final_task["summary"]
+        .as_str()
+        .unwrap_or("")
+        .contains("WORKER_DONE"));
+
+    // 5. Logs & list endpoints
+    let (status, logs_resp) = http_json(
+        addr,
+        "GET",
+        &format!("/api/im-gateway/manager/tasks/{task_id}/logs?limit=20"),
+        None,
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert!(!logs_resp["events"].as_array().unwrap().is_empty());
+
+    let (status, list_resp) = http_json(
+        addr,
+        "GET",
+        "/api/im-gateway/manager/tasks?provider_id=feishu-alpha&status=completed",
+        None,
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert_eq!(list_resp["tasks"].as_array().unwrap().len(), 1);
+
+    let (bad_status, _) = http_json(
+        addr,
+        "GET",
+        "/api/im-gateway/manager/tasks?status=bogus",
+        None,
+    )
+    .await;
+    assert_eq!(bad_status, 400);
+
+    // 6. Ask & Answer decision loop (Phase 2 Choice Card)
+    let (ask_status, ask_resp) = http_json(
+        addr,
+        "POST",
+        &format!("/api/im-gateway/manager/tasks/{task_id}/ask"),
+        Some(json!({
+            "question": "Deploy to staging?",
+            "options": ["Yes, deploy", "Skip"]
+        })),
+    )
+    .await;
+    assert_eq!(ask_status, 200);
+    assert_eq!(ask_resp["task"]["status"], "needs_input");
+    assert!(ask_resp["choiceCardMessageId"].as_str().is_some());
+
+    let (ans_status, ans_resp) = http_json(
+        addr,
+        "POST",
+        &format!("/api/im-gateway/manager/tasks/{task_id}/answer"),
+        Some(json!({ "optionIndex": 0 })),
+    )
+    .await;
+    assert_eq!(ans_status, 200);
+    assert_eq!(ans_resp["choice"], "Yes, deploy");
+
+    // Wait for follow-up turn triggered by answer to complete
+    for _ in 0..80 {
+        let (_, detail) = http_json(
+            addr,
+            "GET",
+            &format!("/api/im-gateway/manager/tasks/{task_id}"),
+            None,
+        )
+        .await;
+        if detail["task"]["status"] == "completed" {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+
+    // 7. Send follow-up turn to idle worker
+    let (send_status, send_resp) = http_json(
+        addr,
+        "POST",
+        &format!("/api/im-gateway/manager/tasks/{task_id}/send"),
+        Some(json!({ "message": "Verify docs too" })),
+    )
+    .await;
+    assert_eq!(send_status, 202);
+    assert_eq!(send_resp["delivery"], "started");
+    for _ in 0..80 {
+        let (_, detail) = http_json(
+            addr,
+            "GET",
+            &format!("/api/im-gateway/manager/tasks/{task_id}"),
+            None,
+        )
+        .await;
+        if detail["task"]["status"] == "completed" {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+
+    // 8. Archive & cleanup managed git worktree!
+    let (arch_status, arch_resp) = http_json(
+        addr,
+        "POST",
+        &format!("/api/im-gateway/manager/tasks/{task_id}/archive"),
+        Some(json!({ "cleanupWorktree": true })),
+    )
+    .await;
+    assert_eq!(arch_status, 200);
+    assert_eq!(arch_resp["worktreeRemoved"], true);
+    assert_eq!(arch_resp["task"]["status"], "archived");
+    assert!(!wt_path.exists());
+
+    // 9. Adopt local CLI session (Phase 2)
+    let (adopt_status, adopt_resp) = http_json(
+        addr,
+        "POST",
+        "/api/im-gateway/manager/tasks/adopt",
+        Some(json!({
+            "externalSessionId": "ext-session-999",
+            "adapter": "codex",
+            "name": "Existing terminal session",
+            "providerId": "feishu-alpha",
+            "workDir": repo.path().display().to_string()
+        })),
+    )
+    .await;
+    assert_eq!(adopt_status, 201);
+    assert_eq!(adopt_resp["task"]["role"], "adopted");
+    assert_eq!(
+        adopt_resp["task"]["adoptedExternalSessionId"],
+        "ext-session-999"
+    );
+
+    // Local sessions discovery endpoint responds 200
+    let (ls_status, _) = http_json(
+        addr,
+        "GET",
+        "/api/im-gateway/manager/local-sessions?limit=5",
+        None,
+    )
+    .await;
+    assert_eq!(ls_status, 200);
+
+    // Stop endpoint on adopted task marks stopped
+    let adopted_id = adopt_resp["task"]["taskId"].as_str().unwrap();
+    let (stop_status, stop_resp) = http_json(
+        addr,
+        "POST",
+        &format!("/api/im-gateway/manager/tasks/{adopted_id}/stop"),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(stop_status, 200);
+    assert_eq!(stop_resp["task"]["status"], "stopped");
+
+    // Feishu received progress card + choice card + callback notifications!
+    assert!(!captured_feishu.lock().is_empty());
+}
+
+#[tokio::test]
+async fn manager_spawn_enforces_concurrency_limit_and_dispatches_remote_device() {
+    let _guard = env_lock().lock().await;
+    let temp = tempfile::tempdir().expect("temp data dir");
+    std::env::set_var("BIFROST_MANAGER_CALLBACK_DEBOUNCE_MS", "50");
+
+    // Seed a paired remote device in temp data_dir
+    let conn_payload = json!({
+        "version": 2,
+        "connections": [{
+            "client_instance_id": "client-remote-sg",
+            "device_name": "sg-node",
+            "platform": "linux",
+            "relay_url": "https://relay.example.com",
+            "grant_id": "g1",
+            "grant_mode": "permanent",
+            "caller_fingerprint": "fp",
+            "connected_at": 1700000000,
+            "grant_session_expires_at": "2099-01-01T00:00:00Z"
+        }]
+    });
+    std::fs::write(
+        temp.path().join("remote-connections.json"),
+        conn_payload.to_string(),
+    )
+    .unwrap();
+
+    // Fake remote dispatch binary that echoes args and succeeds
+    let fake_bin = write_fake_remote_script(
+        temp.path(),
+        "fake-bifrost-remote",
+        "#!/bin/sh\necho \"REMOTE_EXEC_OK: $*\"\nexit 0\n",
+        "@echo off\r\necho REMOTE_EXEC_OK: %*\r\nexit /b 0\r\n",
+    );
+    std::env::set_var("BIFROST_MANAGER_REMOTE_BIN", &fake_bin);
+
+    let service = Arc::new(ImGatewayService::new(temp.path()));
+    add_feishu_provider(
+        &service,
+        "feishu-conc",
+        "http://127.0.0.1:9/open-apis",
+        None,
+        Some(1),
+    );
+    configure_mock_runner(
+        &service,
+        "import json, sys, time; sys.stdin.buffer.read().decode('utf-8', errors='replace'); time.sleep(0.05); print(json.dumps({'type':'assistant_final','content':'ok'}))",
+    );
+
+    // Pre-insert 1 running task to test concurrency limit = 1
+    let now = now_ms();
+    service
+        .manager_store
+        .create_task(&ManagerTask {
+            task_id: "wt_busy".to_string(),
+            provider_id: "feishu-conc".to_string(),
+            parent_session_key: "feishu-conc:ou_owner".to_string(),
+            worker_session_key: "mgr-worker:feishu-conc:wt_busy".to_string(),
+            name: "Busy task".to_string(),
+            role: ManagerTaskRole::Worker,
+            depth: 1,
+            runner_id: "mock-mgr".to_string(),
+            adapter: "mock".to_string(),
+            model: None,
+            reasoning_effort: None,
+            prompt: "busy".to_string(),
+            work_dir: temp.path().display().to_string(),
+            source_repo_dir: None,
+            worktree_path: None,
+            worktree_branch: None,
+            device_selector: None,
+            device_name: None,
+            remote_call_id: None,
+            status: ManagerTaskStatus::Running,
+            im_receive_id_type: None,
+            im_receive_id: None,
+            im_reply_to_message_id: None,
+            im_thread_id: None,
+            progress_card_message_id: None,
+            show_progress_card: false,
+            notify_parent: false,
+            pending_question: None,
+            latest_run_id: None,
+            summary: None,
+            error: None,
+            last_event_summary: None,
+            adopted_external_session_id: None,
+            created_at: now,
+            updated_at: now,
+            started_at: Some(now),
+            finished_at: None,
+        })
+        .unwrap();
+
+    let (addr, _server_task) = spawn_im_gateway_server(Arc::clone(&service)).await;
+
+    // Hits 429 concurrency limit
+    let (status, body) = http_json(
+        addr,
+        "POST",
+        "/api/im-gateway/manager/tasks/spawn",
+        Some(json!({
+            "prompt": "second task",
+            "providerId": "feishu-conc",
+            "workDir": temp.path().display().to_string(),
+            "silent": true
+        })),
+    )
+    .await;
+    assert_eq!(status, 429);
+    assert!(body["error"]
+        .as_str()
+        .unwrap()
+        .contains("max concurrent worker limit"));
+
+    // Stop busy task to free slot
+    let (stop_st, _) = http_json(
+        addr,
+        "POST",
+        "/api/im-gateway/manager/tasks/wt_busy/stop",
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(stop_st, 200);
+
+    // Reject --worktree combined with --device
+    let (bad_st, _) = http_json(
+        addr,
+        "POST",
+        "/api/im-gateway/manager/tasks/spawn",
+        Some(json!({
+            "prompt": "remote wt",
+            "providerId": "feishu-conc",
+            "device": "sg-node",
+            "worktree": true,
+            "silent": true
+        })),
+    )
+    .await;
+    assert_eq!(bad_st, 400);
+
+    // Dispatch remote worker task!
+    let (rem_st, rem_body) = http_json(
+        addr,
+        "POST",
+        "/api/im-gateway/manager/tasks/spawn",
+        Some(json!({
+            "prompt": "inspect remote disk",
+            "name": "SG Disk Check",
+            "providerId": "feishu-conc",
+            "device": "sg-node",
+            "workDir": "/srv/app",
+            "silent": true,
+            "notifyParent": false
+        })),
+    )
+    .await;
+    assert_eq!(rem_st, 202, "remote spawn resp: {rem_body}");
+    let remote_task_id = rem_body["task"]["taskId"].as_str().unwrap().to_string();
+    assert_eq!(rem_body["task"]["deviceName"], "sg-node");
+
+    let mut finished = Value::Null;
+    for _ in 0..80 {
+        let (_, detail) = http_json(
+            addr,
+            "GET",
+            &format!("/api/im-gateway/manager/tasks/{remote_task_id}"),
+            None,
+        )
+        .await;
+        if detail["task"]["status"] == "completed" {
+            finished = detail["task"].clone();
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(finished["status"], "completed");
+    assert!(finished["summary"]
+        .as_str()
+        .unwrap_or("")
+        .contains("REMOTE_EXEC_OK:"));
+
+    std::env::remove_var("BIFROST_MANAGER_REMOTE_BIN");
+}
+
+#[tokio::test]
+async fn event_loop_injects_priority_worker_context_on_worker_card_thread_reply_and_handles_mode_switch(
+) {
+    let _guard = env_lock().lock().await;
+    let temp = tempfile::tempdir().expect("temp data dir");
+    std::env::set_var("BIFROST_E2E_ALLOW_FEISHU_LOOPBACK_BASE_URL", "1");
+    let (feishu_url, _captured, _feishu_task) = spawn_fake_feishu_server().await;
+    let prompt_log = temp.path().join("prompts.jsonl");
+    let service = Arc::new(ImGatewayService::new(temp.path()));
+    let provider = add_feishu_provider(&service, "feishu-prio", &feishu_url, None, None);
+
+    configure_mock_runner(
+        &service,
+        &format!(
+            r#"import json, os, sys
+prompt = sys.stdin.buffer.read().decode("utf-8", errors="replace")
+with open({:?}, "a", encoding="utf-8") as f:
+    f.write(json.dumps({{"cwd": os.getcwd(), "prompt": prompt}}, ensure_ascii=False) + "\n")
+print(json.dumps({{"type": "assistant_final", "content": "MANAGER_ACK"}}))
+"#,
+            prompt_log.display().to_string()
+        ),
+    );
+
+    // Seed a Worker + its Feishu progress card anchor
+    let now = now_ms();
+    service
+        .manager_store
+        .create_task(&ManagerTask {
+            task_id: "wt_card_target".to_string(),
+            provider_id: provider.id.clone(),
+            parent_session_key: "feishu-prio:ou_owner".to_string(),
+            worker_session_key: "mgr-worker:feishu-prio:wt_card_target".to_string(),
+            name: "Build QUIC metrics".to_string(),
+            role: ManagerTaskRole::Worker,
+            depth: 1,
+            runner_id: "mock-mgr".to_string(),
+            adapter: "mock".to_string(),
+            model: None,
+            reasoning_effort: None,
+            prompt: "Build metrics".to_string(),
+            work_dir: temp.path().display().to_string(),
+            source_repo_dir: None,
+            worktree_path: None,
+            worktree_branch: Some("feat/quic-metrics".to_string()),
+            device_selector: None,
+            device_name: None,
+            remote_call_id: None,
+            status: ManagerTaskStatus::Running,
+            im_receive_id_type: Some("chat_id".to_string()),
+            im_receive_id: Some("oc_p2p".to_string()),
+            im_reply_to_message_id: None,
+            im_thread_id: None,
+            progress_card_message_id: Some("om_worker_card_77".to_string()),
+            show_progress_card: true,
+            notify_parent: false,
+            pending_question: None,
+            latest_run_id: None,
+            summary: Some("Added Prometheus gauges".to_string()),
+            error: None,
+            last_event_summary: None,
+            adopted_external_session_id: None,
+            created_at: now,
+            updated_at: now,
+            started_at: Some(now),
+            finished_at: None,
+        })
+        .unwrap();
+    service
+        .manager_store
+        .upsert_worker_anchor(&ManagerWorkerAnchor {
+            provider_id: provider.id.clone(),
+            message_id: "om_worker_card_77".to_string(),
+            task_id: "wt_card_target".to_string(),
+            chat_id: "oc_p2p".to_string(),
+            worker_session_key: "mgr-worker:feishu-prio:wt_card_target".to_string(),
+            manager_session_key: "feishu-prio:ou_owner".to_string(),
+            kind: "progress_card".to_string(),
+            created_at: now,
+        })
+        .unwrap();
+
+    let (addr, _server_task) = spawn_im_gateway_server(Arc::clone(&service)).await;
+
+    // 1. User opens a thread / replies under the Worker's progress card in Feishu p2p!
+    let (st, _) = http_json(
+        addr,
+        "POST",
+        "/api/im-gateway/debug/mock-inbound",
+        Some(json!({
+            "providerId": "feishu-prio",
+            "chatId": "oc_p2p",
+            "chatType": "p2p",
+            "userId": "ou_owner",
+            "messageId": "om_reply_1",
+            "eventId": "evt_reply_1",
+            "rootId": "om_worker_card_77",
+            "threadId": "omt_worker_77",
+            "text": "请顺便把单测覆盖率也补到 90% 以上"
+        })),
+    )
+    .await;
+    assert_eq!(st, 200);
+
+    // Wait for Manager prompt capture
+    let mut captured_lines = Vec::new();
+    for _ in 0..150 {
+        if let Ok(raw) = std::fs::read_to_string(&prompt_log) {
+            captured_lines = raw.lines().map(ToString::to_string).collect();
+            if !captured_lines.is_empty() {
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(captured_lines.len(), 1);
+    let record: Value = serde_json::from_str(&captured_lines[0]).unwrap();
+    let prompt_text = record["prompt"].as_str().unwrap();
+    let run_cwd = record["cwd"].as_str().unwrap();
+
+    // Manager MUST run in its isolated per-provider workspace!
+    assert!(
+        run_cwd
+            .replace('\\', "/")
+            .contains("agent-manager/feishu-prio"),
+        "expected isolated manager workspace cwd, got {run_cwd}"
+    );
+    // Priority Worker Context MUST be injected into the Manager's outbound context!
+    assert!(prompt_text.contains("[Priority Worker Context"));
+    assert!(prompt_text.contains("Priority Task ID: wt_card_target"));
+    assert!(prompt_text.contains("feat/quic-metrics"));
+    assert!(prompt_text.contains("请顺便把单测覆盖率也补到 90% 以上"));
+
+    // 2. Test `/mode direct` command switches provider mode and isolates session key!
+    let direct_event = ImEvent {
+        event_id: "evt_mode_switch".to_string(),
+        provider_id: provider.id.clone(),
+        provider_type: ImProviderType::Feishu,
+        event_type: "message.receive".to_string(),
+        source: ImEventSource {
+            chat_id: Some("oc_p2p".to_string()),
+            chat_type: Some("p2p".to_string()),
+            user_id: Some("ou_owner".to_string()),
+            message_id: Some("om_mode_1".to_string()),
+            ..Default::default()
+        },
+        message: Some(ImEventMessage {
+            text: "/mode direct".to_string(),
+            ..Default::default()
+        }),
+        received_at: now_ms(),
+        raw_digest: None,
+    };
+    assert_eq!(
+        session_key_for_provider_event(&provider, &direct_event),
+        "feishu-prio:ou_owner"
+    );
+    let switched = persist_provider_agent_mode(
+        &service.provider_store,
+        &provider.id,
+        ImProviderAgentMode::Direct,
+    )
+    .expect("switch to direct");
+    assert_eq!(switched.effective_agent_mode(), ImProviderAgentMode::Direct);
+    assert_eq!(
+        session_key_for_provider_event(&switched, &direct_event),
+        "direct:feishu-prio:ou_owner"
+    );
+}
+
+#[tokio::test]
+async fn manager_http_api_validation_errors_group_worker_anchor_and_choice_card_callbacks() {
+    let _guard = env_lock().lock().await;
+    let temp = tempfile::tempdir().expect("temp data dir");
+    std::env::set_var("BIFROST_E2E_ALLOW_FEISHU_LOOPBACK_BASE_URL", "1");
+    std::env::set_var("BIFROST_MANAGER_CALLBACK_DEBOUNCE_MS", "30");
+
+    let (feishu_url, _captured, _feishu_task) = spawn_fake_feishu_server().await;
+    let prompt_log = temp.path().join("group_prompts.jsonl");
+    let service = Arc::new(ImGatewayService::new(temp.path()));
+    let provider = add_feishu_provider(&service, "feishu-grp", &feishu_url, None, Some(4));
+
+    configure_mock_runner(
+        &service,
+        &format!(
+            r#"import json, sys
+prompt = sys.stdin.buffer.read().decode("utf-8", errors="replace")
+with open({:?}, "a", encoding="utf-8") as f:
+    f.write(json.dumps(prompt, ensure_ascii=False) + "\n")
+if "FAIL_NOW" in prompt:
+    sys.stderr.write("boom stderr\n")
+    sys.exit(1)
+print(json.dumps({{"type": "assistant_final", "content": "GROUP_MGR_OK"}}))
+"#,
+            prompt_log.display().to_string()
+        ),
+    );
+
+    let (addr, _server_task) = spawn_im_gateway_server(Arc::clone(&service)).await;
+
+    // 1. Method-not-allowed & 404 & validation error paths
+    for (method, path) in [
+        ("POST", "/api/im-gateway/manager/workspaces"),
+        ("POST", "/api/im-gateway/manager/workspaces/feishu-grp"),
+        ("POST", "/api/im-gateway/manager/devices"),
+        ("POST", "/api/im-gateway/manager/local-sessions"),
+        ("POST", "/api/im-gateway/manager/tasks"),
+        ("GET", "/api/im-gateway/manager/tasks/spawn"),
+        ("GET", "/api/im-gateway/manager/tasks/adopt"),
+        ("POST", "/api/im-gateway/manager/tasks/wt_x/logs"),
+        ("GET", "/api/im-gateway/manager/tasks/wt_x/send"),
+        ("GET", "/api/im-gateway/manager/tasks/wt_x/guide"),
+        ("GET", "/api/im-gateway/manager/tasks/wt_x/stop"),
+        ("GET", "/api/im-gateway/manager/tasks/wt_x/archive"),
+        ("GET", "/api/im-gateway/manager/tasks/wt_x/ask"),
+        ("GET", "/api/im-gateway/manager/tasks/wt_x/answer"),
+        ("POST", "/api/im-gateway/manager/tasks/wt_x"),
+    ] {
+        let (st, _) = http_json(addr, method, path, None).await;
+        assert_eq!(st, 405, "expected 405 for {method} {path}");
+    }
+    let (st, _) = http_json(addr, "GET", "/api/im-gateway/manager/unknown/path", None).await;
+    assert_eq!(st, 404);
+    let (st, _) = http_json(
+        addr,
+        "GET",
+        "/api/im-gateway/manager/tasks/wt_missing",
+        None,
+    )
+    .await;
+    assert_eq!(st, 404);
+    let (st, _) = http_json(
+        addr,
+        "GET",
+        "/api/im-gateway/manager/tasks/wt_missing/logs",
+        None,
+    )
+    .await;
+    assert_eq!(st, 404);
+    let (st, _) = http_json(
+        addr,
+        "POST",
+        "/api/im-gateway/manager/tasks/wt_missing/stop",
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(st, 404);
+    let (st, _) = http_json(
+        addr,
+        "POST",
+        "/api/im-gateway/manager/tasks/wt_missing/archive",
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(st, 404);
+    let (st, _) = http_json(
+        addr,
+        "POST",
+        "/api/im-gateway/manager/tasks/wt_missing/send",
+        Some(json!({"message":"hi"})),
+    )
+    .await;
+    assert_eq!(st, 404);
+    let (st, _) = http_json(
+        addr,
+        "POST",
+        "/api/im-gateway/manager/tasks/wt_missing/guide",
+        Some(json!({"message":"hi"})),
+    )
+    .await;
+    assert_eq!(st, 404);
+    let (st, _) = http_json(
+        addr,
+        "POST",
+        "/api/im-gateway/manager/tasks/wt_missing/ask",
+        Some(json!({"question":"q","options":["a"]})),
+    )
+    .await;
+    assert_eq!(st, 404);
+    let (st, _) = http_json(
+        addr,
+        "POST",
+        "/api/im-gateway/manager/tasks/wt_missing/answer",
+        Some(json!({"answer":"a"})),
+    )
+    .await;
+    assert_eq!(st, 404);
+
+    // Invalid payloads
+    let (st, _) = http_json(
+        addr,
+        "POST",
+        "/api/im-gateway/manager/tasks/spawn",
+        Some(json!({"prompt":"   "})),
+    )
+    .await;
+    assert_eq!(st, 400);
+    let (st, _) = http_json(
+        addr,
+        "POST",
+        "/api/im-gateway/manager/tasks/spawn",
+        Some(json!({"prompt":"x","workDir":"/nonexistent/dir/xyz"})),
+    )
+    .await;
+    assert_eq!(st, 400);
+    let (st, _) = http_json(
+        addr,
+        "POST",
+        "/api/im-gateway/manager/tasks/spawn",
+        Some(json!({"prompt":"x","device":"unknown-node"})),
+    )
+    .await;
+    assert_eq!(st, 400);
+    let (st, _) = http_json(
+        addr,
+        "POST",
+        "/api/im-gateway/manager/tasks/adopt",
+        Some(json!({"externalSessionId":"","adapter":"codex"})),
+    )
+    .await;
+    assert_eq!(st, 400);
+    let (st, _) = http_json(
+        addr,
+        "POST",
+        "/api/im-gateway/manager/tasks/adopt",
+        Some(json!({"externalSessionId":"s1","adapter":"invalid"})),
+    )
+    .await;
+    assert_eq!(st, 400);
+    let (st, _) = http_json(
+        addr,
+        "POST",
+        "/api/im-gateway/manager/tasks/wt_x/send",
+        Some(json!({"message":"  "})),
+    )
+    .await;
+    assert_eq!(st, 400);
+    let (st, _) = http_json(
+        addr,
+        "POST",
+        "/api/im-gateway/manager/tasks/wt_x/guide",
+        Some(json!({"message":"  "})),
+    )
+    .await;
+    assert_eq!(st, 400);
+    let (st, _) = http_json(
+        addr,
+        "POST",
+        "/api/im-gateway/manager/tasks/wt_x/ask",
+        Some(json!({"question":"","options":["a"]})),
+    )
+    .await;
+    assert_eq!(st, 400);
+    let (st, _) = http_json(
+        addr,
+        "POST",
+        "/api/im-gateway/manager/tasks/wt_x/ask",
+        Some(json!({"question":"q","options":[]})),
+    )
+    .await;
+    assert_eq!(st, 400);
+
+    // 2. Spawn a worker that fails (covers failed runner + error card + callback)
+    let (st, fail_resp) = http_json(
+        addr,
+        "POST",
+        "/api/im-gateway/manager/tasks/spawn",
+        Some(json!({
+            "prompt": "FAIL_NOW please",
+            "name": "Failing Worker",
+            "providerId": "feishu-grp",
+            "parentSessionKey": "im:feishu-grp:group:oc_team",
+            "workDir": temp.path().display().to_string(),
+            "receiveIdType": "chat_id",
+            "receiveId": "oc_team"
+        })),
+    )
+    .await;
+    assert_eq!(st, 202);
+    let fail_id = fail_resp["task"]["taskId"].as_str().unwrap().to_string();
+    let fail_card_id = fail_resp["task"]["progressCardMessageId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    for _ in 0..80 {
+        let (_, detail) = http_json(
+            addr,
+            "GET",
+            &format!("/api/im-gateway/manager/tasks/{fail_id}"),
+            None,
+        )
+        .await;
+        if detail["task"]["status"] == "failed" {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(80)).await;
+    }
+
+    // Guide on non-running task returns 409
+    let (st, _) = http_json(
+        addr,
+        "POST",
+        &format!("/api/im-gateway/manager/tasks/{fail_id}/guide"),
+        Some(json!({"message": "steer"})),
+    )
+    .await;
+    assert_eq!(st, 409);
+
+    // Ask question then answer via `/manager_choice` inbound event!
+    let (st, _) = http_json(
+        addr,
+        "POST",
+        &format!("/api/im-gateway/manager/tasks/{fail_id}/ask"),
+        Some(json!({"question": "Retry?", "options": ["Retry now", "Abort"]})),
+    )
+    .await;
+    assert_eq!(st, 200);
+
+    // Archive active needs_input returns 409
+    let (st, _) = http_json(
+        addr,
+        "POST",
+        &format!("/api/im-gateway/manager/tasks/{fail_id}/archive"),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(st, 409);
+
+    // Answer out-of-range index returns 400; missing answer returns 400
+    let (st, _) = http_json(
+        addr,
+        "POST",
+        &format!("/api/im-gateway/manager/tasks/{fail_id}/answer"),
+        Some(json!({"optionIndex": 9})),
+    )
+    .await;
+    assert_eq!(st, 400);
+    let (st, _) = http_json(
+        addr,
+        "POST",
+        &format!("/api/im-gateway/manager/tasks/{fail_id}/answer"),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(st, 400);
+
+    // Trigger `/manager_choice` via mock-inbound!
+    let (st, _) = http_json(
+        addr,
+        "POST",
+        "/api/im-gateway/debug/mock-inbound",
+        Some(json!({
+            "providerId": "feishu-grp",
+            "chatId": "oc_team",
+            "chatType": "p2p",
+            "userId": "ou_owner",
+            "messageId": "om_choice_click_1",
+            "eventId": "evt_choice_click_1",
+            "text": format!("/manager_choice {fail_id} 0")
+        })),
+    )
+    .await;
+    assert_eq!(st, 200);
+
+    // Wait for follow-up turn triggered by choice click to settle
+    for _ in 0..80 {
+        let (_, detail) = http_json(
+            addr,
+            "GET",
+            &format!("/api/im-gateway/manager/tasks/{fail_id}"),
+            None,
+        )
+        .await;
+        if detail["task"]["status"] == "completed" {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(80)).await;
+    }
+
+    // 3. Group chat thread reply under Worker's Feishu progress card!
+    // First: ambient (without @Bot) -> ignored; Second: with @Bot -> routed to Manager with Priority Worker Context!
+    let (st, _) = http_json(
+        addr,
+        "POST",
+        "/api/im-gateway/debug/mock-inbound",
+        Some(json!({
+            "providerId": "feishu-grp",
+            "chatId": "oc_team",
+            "chatType": "group",
+            "userId": "ou_owner",
+            "messageId": "om_grp_ambient",
+            "eventId": "evt_grp_ambient",
+            "rootId": fail_card_id,
+            "threadId": "omt_grp_1",
+            "text": "just chatting without mention",
+            "mentionBot": false
+        })),
+    )
+    .await;
+    assert_eq!(st, 200);
+
+    let (st, _) = http_json(
+        addr,
+        "POST",
+        "/api/im-gateway/debug/mock-inbound",
+        Some(json!({
+            "providerId": "feishu-grp",
+            "chatId": "oc_team",
+            "chatType": "group",
+            "userId": "ou_owner",
+            "messageId": "om_grp_reply_1",
+            "eventId": "evt_grp_reply_1",
+            "rootId": fail_card_id,
+            "threadId": "omt_grp_1",
+            "text": "@_user_1 请检查一下这个 worker 的日志",
+            "mentionBot": true,
+            "mentionedBotOpenId": "ou_bot_self",
+            "mentionedBotName": "BifrostBot"
+        })),
+    )
+    .await;
+    assert_eq!(st, 200);
+
+    let mut found_group_priority = false;
+    for _ in 0..80 {
+        if let Ok(raw) = std::fs::read_to_string(&prompt_log) {
+            if raw.contains("[Priority Worker Context") && raw.contains(&fail_id) {
+                found_group_priority = true;
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(80)).await;
+    }
+    assert!(
+        found_group_priority,
+        "group thread reply under worker progress card must inject Priority Worker Context"
+    );
+
+    // 4. Test `/mode` show, `/mode direct`, `/mode manager`, `/mode bad` via mock-inbound
+    for (idx, cmd) in ["/mode", "/mode direct", "/mode invalid", "/mode manager"]
+        .iter()
+        .enumerate()
+    {
+        let (st, _) = http_json(
+            addr,
+            "POST",
+            "/api/im-gateway/debug/mock-inbound",
+            Some(json!({
+                "providerId": "feishu-grp",
+                "chatId": "oc_p2p_mode",
+                "chatType": "p2p",
+                "userId": "ou_owner",
+                "messageId": format!("om_mode_cmd_{idx}"),
+                "eventId": format!("evt_mode_cmd_{idx}"),
+                "text": cmd
+            })),
+        )
+        .await;
+        assert_eq!(st, 200);
+        tokio::time::sleep(Duration::from_millis(120)).await;
+    }
+    let reloaded = service.provider_store.get(&provider.id).unwrap();
+    assert_eq!(
+        reloaded.effective_agent_mode(),
+        ImProviderAgentMode::Manager
+    );
+
+    // 5. Test provider PATCH for all new manager config fields in utils.rs
+    let (st, _) = http_json(
+        addr,
+        "PATCH",
+        "/api/im-gateway/providers/feishu-grp",
+        Some(json!({
+            "agent_config": {
+                "mode": "direct",
+                "manager_workspace": "/tmp/custom-mgr-ws",
+                "manager_max_concurrency": 6,
+                "manager_show_worker_progress_card": false
+            }
+        })),
+    )
+    .await;
+    assert_eq!(st, 200);
+    let patched = service.provider_store.get("feishu-grp").unwrap();
+    assert_eq!(patched.effective_agent_mode(), ImProviderAgentMode::Direct);
+    assert_eq!(patched.effective_manager_max_concurrency(), 6);
+    assert!(!patched.effective_show_worker_progress_card());
+
+    // Archive completed task then ensure sending to archived task returns 400
+    let (st, _) = http_json(
+        addr,
+        "POST",
+        &format!("/api/im-gateway/manager/tasks/{fail_id}/archive"),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(st, 200);
+    let (st, _) = http_json(
+        addr,
+        "POST",
+        &format!("/api/im-gateway/manager/tasks/{fail_id}/send"),
+        Some(json!({"message": "too late"})),
+    )
+    .await;
+    assert_eq!(st, 400);
+
+    // 6. Remote device failure + stderr capture
+    let fail_bin = write_fake_remote_script(
+        temp.path(),
+        "fake-remote-fail",
+        "#!/bin/sh\necho 'remote out'\necho 'remote err' >&2\nexit 2\n",
+        "@echo off\r\necho remote out\r\necho remote err 1>&2\r\nexit /b 2\r\n",
+    );
+    let conn_payload = json!({
+        "version": 2,
+        "connections": [{
+            "client_instance_id": "client-remote-fail",
+            "device_name": "fail-node",
+            "platform": "linux",
+            "relay_url": "https://relay.example.com",
+            "grant_id": "g1",
+            "grant_mode": "permanent",
+            "caller_fingerprint": "fp",
+            "connected_at": 1700000000,
+            "grant_session_expires_at": "2099-01-01T00:00:00Z"
+        }]
+    });
+    std::fs::write(
+        temp.path().join("remote-connections.json"),
+        conn_payload.to_string(),
+    )
+    .unwrap();
+    std::env::set_var("BIFROST_MANAGER_REMOTE_BIN", &fail_bin);
+
+    let (st, rem_fail) = http_json(
+        addr,
+        "POST",
+        "/api/im-gateway/manager/tasks/spawn",
+        Some(json!({
+            "prompt": "fail remotely",
+            "providerId": "feishu-grp",
+            "device": "fail-node",
+            "receiveIdType": "chat_id",
+            "receiveId": "oc_team",
+            "silent": false,
+            "notifyParent": false
+        })),
+    )
+    .await;
+    assert_eq!(st, 202);
+    let rf_id = rem_fail["task"]["taskId"].as_str().unwrap().to_string();
+    let mut rf_status = String::new();
+    for _ in 0..80 {
+        let (_, detail) = http_json(
+            addr,
+            "GET",
+            &format!("/api/im-gateway/manager/tasks/{rf_id}"),
+            None,
+        )
+        .await;
+        rf_status = detail["task"]["status"].as_str().unwrap_or("").to_string();
+        if rf_status == "failed" {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(60)).await;
+    }
+    assert_eq!(rf_status, "failed");
+    std::env::remove_var("BIFROST_MANAGER_REMOTE_BIN");
+}
+
+#[tokio::test]
+async fn manager_edge_paths_cover_exec_errors_freeform_answer_direct_mode_and_standalone_choice() {
+    let _guard = env_lock().lock().await;
+    let temp = tempfile::tempdir().expect("temp data dir");
+    std::env::set_var("BIFROST_E2E_ALLOW_FEISHU_LOOPBACK_BASE_URL", "1");
+    std::env::set_var("BIFROST_MANAGER_CALLBACK_DEBOUNCE_MS", "30");
+
+    let (feishu_url, _captured, _feishu_task) = spawn_fake_feishu_server().await;
+    let service = Arc::new(ImGatewayService::new(temp.path()));
+    add_feishu_provider(&service, "feishu-edge", &feishu_url, None, Some(4));
+    let direct_provider = add_feishu_provider(
+        &service,
+        "feishu-direct-only",
+        &feishu_url,
+        Some(ImProviderAgentMode::Direct),
+        Some(4),
+    );
+
+    // Runner with nonexistent binary to exercise local worker launch Err path & callback fallback
+    let mut cfg = ExternalCliGatewayConfig {
+        version: 1,
+        default_runner_id: "broken-runner".to_string(),
+        runners: std::collections::BTreeMap::new(),
+        channels: std::collections::BTreeMap::new(),
+    };
+    cfg.runners.insert(
+        "broken-runner".to_string(),
+        ExternalCliAgentSettings {
+            enabled: true,
+            adapter: "mock".to_string(),
+            instructions: None,
+            adapter_config: ExternalCliAdapterConfig {
+                executable: Some("/nonexistent/binary/bifrost-test-missing".to_string()),
+                args: Vec::new(),
+                ..Default::default()
+            },
+            inject_bifrost_tools: false,
+            skill_paths: Vec::new(),
+            delivery_mode: ExternalCliDeliveryMode::FinalReply,
+        },
+    );
+    cfg.runners.insert(
+        "ok-runner".to_string(),
+        ExternalCliAgentSettings {
+            enabled: true,
+            adapter: "mock".to_string(),
+            instructions: None,
+            adapter_config: ExternalCliAdapterConfig {
+                executable: Some(test_python_executable().to_string()),
+                args: vec![
+                    "-c".to_string(),
+                    "import json, sys; sys.stdin.buffer.read().decode('utf-8', errors='replace'); print(json.dumps({'type':'assistant_final','content':'DIRECT_OK'}))"
+                        .to_string(),
+                ],
+                ..Default::default()
+            },
+            inject_bifrost_tools: false,
+            skill_paths: Vec::new(),
+            delivery_mode: ExternalCliDeliveryMode::FinalReply,
+        },
+    );
+    service.external_cli_config_store.save(cfg).unwrap();
+    let mut agent_cfg = service.agent_config_store.load();
+    agent_cfg.enabled = true;
+    agent_cfg.runner = Some(bifrost_agent::AgentRunnerMode::Custom(
+        "ok-runner".to_string(),
+    ));
+    service.agent_config_store.save(&agent_cfg).unwrap();
+
+    let (addr, _server_task) = spawn_im_gateway_server(Arc::clone(&service)).await;
+
+    // 1. Local worker launch error -> marks failed + finishes error card + triggers callback fallback
+    let (st, broken_resp) = http_json(
+        addr,
+        "POST",
+        "/api/im-gateway/manager/tasks/spawn",
+        Some(json!({
+            "prompt": "broken exec",
+            "providerId": "feishu-edge",
+            "runnerId": "broken-runner",
+            "workDir": temp.path().display().to_string(),
+            "receiveIdType": "chat_id",
+            "receiveId": "oc_edge",
+            "threadId": "omt_edge"
+        })),
+    )
+    .await;
+    assert_eq!(st, 202);
+    let broken_id = broken_resp["task"]["taskId"].as_str().unwrap().to_string();
+    for _ in 0..80 {
+        let (_, detail) = http_json(
+            addr,
+            "GET",
+            &format!("/api/im-gateway/manager/tasks/{broken_id}"),
+            None,
+        )
+        .await;
+        if detail["task"]["status"] == "failed" {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(60)).await;
+    }
+
+    // 2. Remote worker spawn launch error (nonexistent remote binary) -> covers finish_remote_worker_error
+    let conn_payload = json!({
+        "version": 2,
+        "connections": [{
+            "client_instance_id": "client-missing-bin",
+            "device_name": "missing-bin-node",
+            "platform": "linux",
+            "relay_url": "https://relay.example.com",
+            "grant_id": "g1",
+            "grant_mode": "permanent",
+            "caller_fingerprint": "fp",
+            "connected_at": 1700000000,
+            "grant_session_expires_at": "2099-01-01T00:00:00Z"
+        }]
+    });
+    std::fs::write(
+        temp.path().join("remote-connections.json"),
+        conn_payload.to_string(),
+    )
+    .unwrap();
+    std::env::set_var(
+        "BIFROST_MANAGER_REMOTE_BIN",
+        "/nonexistent/bifrost-remote-missing",
+    );
+    let (st, rem_err_resp) = http_json(
+        addr,
+        "POST",
+        "/api/im-gateway/manager/tasks/spawn",
+        Some(json!({
+            "prompt": "remote launch err",
+            "providerId": "feishu-edge",
+            "device": "missing-bin-node",
+            "receiveIdType": "chat_id",
+            "receiveId": "oc_edge",
+            "notifyParent": false
+        })),
+    )
+    .await;
+    assert_eq!(st, 202);
+    let rem_err_id = rem_err_resp["task"]["taskId"].as_str().unwrap().to_string();
+    for _ in 0..80 {
+        let (_, detail) = http_json(
+            addr,
+            "GET",
+            &format!("/api/im-gateway/manager/tasks/{rem_err_id}"),
+            None,
+        )
+        .await;
+        if detail["task"]["status"] == "failed" {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(60)).await;
+    }
+    // Also exercise freeform answer on a remote worker!
+    let (st, _) = http_json(
+        addr,
+        "POST",
+        &format!("/api/im-gateway/manager/tasks/{rem_err_id}/answer"),
+        Some(json!({ "answer": "Use fallback plan" })),
+    )
+    .await;
+    assert_eq!(st, 200);
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    std::env::remove_var("BIFROST_MANAGER_REMOTE_BIN");
+
+    // 3. Direct-mode provider inbound p2p & group messages use isolated direct session keys & non-manager work_dir
+    let (st, _) = http_json(
+        addr,
+        "POST",
+        "/api/im-gateway/debug/mock-inbound",
+        Some(json!({
+            "providerId": "feishu-direct-only",
+            "chatId": "oc_direct",
+            "chatType": "p2p",
+            "userId": "ou_owner",
+            "messageId": "om_direct_1",
+            "eventId": "evt_direct_1",
+            "text": "hello direct mode"
+        })),
+    )
+    .await;
+    assert_eq!(st, 200);
+    let (st, _) = http_json(
+        addr,
+        "POST",
+        "/api/im-gateway/debug/mock-inbound",
+        Some(json!({
+            "providerId": "feishu-direct-only",
+            "chatId": "oc_direct_grp",
+            "chatType": "group",
+            "userId": "ou_owner",
+            "messageId": "om_direct_grp_1",
+            "eventId": "evt_direct_grp_1",
+            "text": "@_user_1 hello direct group",
+            "mentionBot": true
+        })),
+    )
+    .await;
+    assert_eq!(st, 200);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    // 4. Standalone event loop (service: None) handling `/manager_choice` fallback branch
+    let standalone_task_id = "wt_standalone_choice";
+    let now = now_ms();
+    service
+        .manager_store
+        .create_task(&ManagerTask {
+            task_id: standalone_task_id.to_string(),
+            provider_id: direct_provider.id.clone(),
+            parent_session_key: "feishu-direct-only:ou_owner".to_string(),
+            worker_session_key: format!(
+                "{WORKER_SESSION_KEY_PREFIX}feishu-direct-only:{standalone_task_id}"
+            ),
+            name: "Standalone Choice".to_string(),
+            role: ManagerTaskRole::Worker,
+            depth: 1,
+            runner_id: "ok-runner".to_string(),
+            adapter: "mock".to_string(),
+            model: None,
+            reasoning_effort: None,
+            prompt: "p".to_string(),
+            work_dir: temp.path().display().to_string(),
+            source_repo_dir: None,
+            worktree_path: None,
+            worktree_branch: None,
+            device_selector: None,
+            device_name: None,
+            remote_call_id: None,
+            status: ManagerTaskStatus::NeedsInput,
+            im_receive_id_type: None,
+            im_receive_id: None,
+            im_reply_to_message_id: None,
+            im_thread_id: None,
+            progress_card_message_id: None,
+            show_progress_card: false,
+            notify_parent: false,
+            pending_question: Some(PendingWorkerQuestion {
+                question: "Pick one".to_string(),
+                options: vec!["OptA".to_string(), "OptB".to_string()],
+                choice_card_message_id: None,
+                created_at: now,
+            }),
+            latest_run_id: None,
+            summary: None,
+            error: None,
+            last_event_summary: None,
+            adopted_external_session_id: None,
+            created_at: now,
+            updated_at: now,
+            started_at: Some(now),
+            finished_at: None,
+        })
+        .unwrap();
+
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    let loop_handle = tokio::spawn(run_event_loop_with_options(
+        rx,
+        service.provider_client(&direct_provider),
+        direct_provider.clone(),
+        Arc::clone(&service.event_store),
+        Arc::clone(&service.message_log_store),
+        Arc::clone(&service.group_context_store),
+        Arc::clone(&service.feishu_group_permission_store),
+        Arc::clone(&service.route_store),
+        Arc::clone(&service.provider_store),
+        Arc::clone(&service.agent_config_store),
+        Arc::clone(&service.schedule_store),
+        Arc::clone(&service.scheduler),
+        Arc::clone(&service.target_store),
+        Arc::clone(&service.connection_manager),
+        Arc::clone(&service.agent_session_manager),
+        Arc::clone(&service.external_cli_config_store),
+        Arc::clone(&service.queue_manager),
+        Arc::clone(&service.progress_registry),
+        EventLoopOptions {
+            send_online_notification: false,
+            manager_context: Some(EventLoopManagerContext {
+                data_dir: temp.path().to_path_buf(),
+                proxy_port: None,
+                manager_store: Arc::clone(&service.manager_store),
+                service: None,
+            }),
+        },
+    ));
+    for (eid, text) in [
+        ("e_sc_1", format!("/manager_choice {standalone_task_id} 0")),
+        ("e_sc_2", format!("/manager_choice {standalone_task_id} 5")),
+        ("e_sc_3", "/manager_choice wt_does_not_exist 0".to_string()),
+    ] {
+        tx.send(ImEvent {
+            event_id: eid.to_string(),
+            provider_id: direct_provider.id.clone(),
+            provider_type: ImProviderType::Feishu,
+            event_type: "message.receive".to_string(),
+            source: ImEventSource {
+                chat_id: Some("oc_sc".to_string()),
+                chat_type: Some("p2p".to_string()),
+                user_id: Some("ou_owner".to_string()),
+                message_id: Some(format!("m_{eid}")),
+                ..Default::default()
+            },
+            message: Some(ImEventMessage {
+                text,
+                ..Default::default()
+            }),
+            received_at: now_ms(),
+            raw_digest: None,
+        })
+        .unwrap();
+    }
+    drop(tx);
+    tokio::time::timeout(Duration::from_secs(10), loop_handle)
+        .await
+        .expect("standalone event loop completed")
+        .expect("standalone event loop ok");
+
+    let updated = service
+        .manager_store
+        .get_task(standalone_task_id)
+        .unwrap()
+        .unwrap();
+    assert!(updated.pending_question.is_none());
+    assert_eq!(updated.status, ManagerTaskStatus::Running);
+}
+
+#[tokio::test]
+async fn manager_sends_plain_natural_text_replies_and_preserves_worker_progress_cards() {
+    let _guard = env_lock().lock().await;
+    let temp = tempfile::tempdir().expect("temp data dir");
+    std::env::set_var("BIFROST_E2E_ALLOW_FEISHU_LOOPBACK_BASE_URL", "1");
+
+    let (feishu_url, captured, _feishu_task) = spawn_fake_feishu_server().await;
+    let service = Arc::new(ImGatewayService::new_with_agent_proxy_port(
+        temp.path(),
+        Some(19900),
+    ));
+    let provider = add_feishu_provider(&service, "feishu-nat", &feishu_url, None, Some(4));
+    configure_mock_runner(
+        &service,
+        r#"import json, sys
+sys.stdin.buffer.read().decode("utf-8", errors="replace")
+print(json.dumps({"type": "assistant_final", "content": "好的，已经帮你派发后台任务，有进展马上同步你。"}))
+"#,
+    );
+
+    let (addr, _server_task) = spawn_im_gateway_server(Arc::clone(&service)).await;
+
+    // 1. Direct message to Manager -> MUST deliver native Feishu `post` rich-text Markdown bubble (`msg_type == "post"`, `tag == "md"`)!
+    let (st, _) = http_json(
+        addr,
+        "POST",
+        "/api/im-gateway/debug/mock-inbound",
+        Some(json!({
+            "providerId": "feishu-nat",
+            "chatId": "oc_nat_p2p",
+            "chatType": "p2p",
+            "userId": "ou_owner",
+            "messageId": "om_nat_1",
+            "eventId": "evt_nat_1",
+            "text": "帮我看下当前状态"
+        })),
+    )
+    .await;
+    assert_eq!(st, 200);
+
+    let mut saw_post_md = false;
+    for _ in 0..80 {
+        {
+            let calls = captured.lock();
+            if calls.iter().any(|(path, body)| {
+                if !path.ends_with("/im/v1/messages") || body["msg_type"] != "post" {
+                    return false;
+                }
+                let content_str = body["content"].as_str().unwrap_or("");
+                let parsed: Value = serde_json::from_str(content_str).unwrap_or_default();
+                parsed["zh_cn"]["content"][0][0]["tag"] == "md"
+                    && parsed["zh_cn"]["content"][0][0]["text"]
+                        .as_str()
+                        .unwrap_or("")
+                        .contains("好的，已经帮你派发后台任务")
+            }) {
+                saw_post_md = true;
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(60)).await;
+    }
+    assert!(
+        saw_post_md,
+        "Manager reply on Feishu must be delivered directly as a native post rich-text Markdown bubble without intermediate placeholder edits"
+    );
+    // Ensure Manager itself did NOT create a CardKit progress card for its own turn!
+    assert!(
+        !captured
+            .lock()
+            .iter()
+            .any(|(path, _)| path.ends_with("/cardkit/v1/cards")),
+        "Manager own turn must not create a Feishu CardKit progress card"
+    );
+
+    // Verify adaptive width_mode = "default" on Feishu markdown cards!
+    let sample_card = crate::im_gateway::feishu::build_markdown_card("**bold** `code`");
+    assert_eq!(sample_card["config"]["width_mode"], "default");
+
+    // 2. Reply inside a thread -> uses reply_post_markdown with reply_in_thread=true
+    let thread_event = ImEvent {
+        event_id: "evt_nat_thread".to_string(),
+        provider_id: provider.id.clone(),
+        provider_type: ImProviderType::Feishu,
+        event_type: "message.receive".to_string(),
+        source: ImEventSource {
+            chat_id: Some("oc_nat_p2p".to_string()),
+            chat_type: Some("p2p".to_string()),
+            user_id: Some("ou_owner".to_string()),
+            message_id: Some("om_in_thread_9".to_string()),
+            ..Default::default()
+        },
+        message: Some(ImEventMessage {
+            text: "追问一下".to_string(),
+            root_id: Some("om_worker_root".to_string()),
+            thread_id: Some("omt_worker_9".to_string()),
+            ..Default::default()
+        }),
+        received_at: now_ms(),
+        raw_digest: None,
+    };
+    let reply_id = send_manager_natural_reply_from_work_dir(
+        &service.provider_client(&provider),
+        &provider,
+        &thread_event,
+        "收到，已经转发给对应 Worker 了。",
+        &service.message_log_store,
+        None,
+    )
+    .await;
+    assert!(reply_id.is_some());
+    assert!(captured.lock().iter().any(|(path, body)| {
+        path.ends_with("/im/v1/messages/om_in_thread_9/reply")
+            && body["msg_type"] == "post"
+            && body["reply_in_thread"] == true
+    }));
+
+    // 3. Spawning a Worker STILL creates a Feishu CardKit progress card!
+    let (sp_st, sp_body) = http_json(
+        addr,
+        "POST",
+        "/api/im-gateway/manager/tasks/spawn",
+        Some(json!({
+            "prompt": "do heavy work",
+            "name": "Heavy Worker",
+            "providerId": "feishu-nat",
+            "workDir": temp.path().display().to_string(),
+            "receiveIdType": "chat_id",
+            "receiveId": "oc_nat_p2p",
+            "notifyParent": false
+        })),
+    )
+    .await;
+    assert_eq!(sp_st, 202);
+    assert!(sp_body["task"]["progressCardMessageId"].as_str().is_some());
+    assert!(
+        captured
+            .lock()
+            .iter()
+            .any(|(path, _)| path.ends_with("/cardkit/v1/cards")),
+        "Background Worker must still render a Feishu CardKit progress card"
+    );
+
+    // 4. Direct concurrent worker-anchor coverage (p2p & group ambient/elsewhere/trigger)
+    let worker_id = sp_body["task"]["taskId"].as_str().unwrap().to_string();
+    let card_id = sp_body["task"]["progressCardMessageId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let mctx = EventLoopManagerContext {
+        data_dir: temp.path().to_path_buf(),
+        proxy_port: Some(19900),
+        manager_store: Arc::clone(&service.manager_store),
+        service: Some(Arc::clone(&service)),
+    };
+    let conc_group_ambient = ImEvent {
+        event_id: "evt_conc_amb".to_string(),
+        provider_id: provider.id.clone(),
+        provider_type: ImProviderType::Feishu,
+        event_type: "message.receive".to_string(),
+        source: ImEventSource {
+            chat_id: Some("oc_grp".to_string()),
+            chat_type: Some("group".to_string()),
+            user_id: Some("ou_owner".to_string()),
+            message_id: Some("om_ca_1".to_string()),
+            ..Default::default()
+        },
+        message: Some(ImEventMessage {
+            text: "unmentioned banter".to_string(),
+            root_id: Some(card_id.clone()),
+            thread_id: Some("omt_c1".to_string()),
+            ..Default::default()
+        }),
+        received_at: now_ms(),
+        raw_digest: None,
+    };
+    handle_concurrent_event_during_chat_with_manager(
+        &conc_group_ambient,
+        &provider,
+        "feishu-nat:ou_owner",
+        &service.queue_manager,
+        &service.provider_client(&provider),
+        &service.message_log_store,
+        &service.agent_session_manager,
+        &service.progress_registry,
+        &service.agent_config_store,
+        &service.provider_store,
+        &service.event_store,
+        &service.group_context_store,
+        &service.external_cli_config_store,
+        BusyMessageDefaultMode::Queue,
+        Some(&mctx),
+    )
+    .await;
+
+    let conc_p2p = ImEvent {
+        event_id: "evt_conc_p2p".to_string(),
+        provider_id: provider.id.clone(),
+        provider_type: ImProviderType::Feishu,
+        event_type: "message.receive".to_string(),
+        source: ImEventSource {
+            chat_id: Some("oc_nat_p2p".to_string()),
+            chat_type: Some("p2p".to_string()),
+            user_id: Some("ou_owner".to_string()),
+            message_id: Some("om_cp_1".to_string()),
+            ..Default::default()
+        },
+        message: Some(ImEventMessage {
+            text: "concurrent p2p follow-up".to_string(),
+            root_id: Some(card_id),
+            thread_id: Some("omt_c2".to_string()),
+            ..Default::default()
+        }),
+        received_at: now_ms(),
+        raw_digest: None,
+    };
+    handle_concurrent_event_during_chat_with_manager(
+        &conc_p2p,
+        &provider,
+        "feishu-nat:ou_owner",
+        &service.queue_manager,
+        &service.provider_client(&provider),
+        &service.message_log_store,
+        &service.agent_session_manager,
+        &service.progress_registry,
+        &service.agent_config_store,
+        &service.provider_store,
+        &service.event_store,
+        &service.group_context_store,
+        &service.external_cli_config_store,
+        BusyMessageDefaultMode::Queue,
+        Some(&mctx),
+    )
+    .await;
+    assert!(!worker_id.is_empty());
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn feishu_typing_reaction_post_bundle_no_auto_file_and_manager_silent_busy_acks() {
+    use crate::im_gateway::feishu::FeishuProvider;
+    use http_body_util::{BodyExt, Full};
+    use hyper::body::{Bytes, Incoming};
+    use hyper::service::service_fn;
+    use hyper::{Request, Response, StatusCode};
+    use hyper_util::rt::TokioIo;
+
+    let _guard = env_lock().lock().await;
+    std::env::set_var("BIFROST_E2E_ALLOW_FEISHU_LOOPBACK_BASE_URL", "1");
+
+    let temp = tempfile::tempdir().unwrap();
+    let sample_file = temp.path().join("report.pdf");
+    std::fs::write(&sample_file, b"%PDF-1.4 sample").unwrap();
+
+    let recorded_paths: Arc<std::sync::Mutex<Vec<(String, String)>>> =
+        Arc::new(std::sync::Mutex::new(Vec::new()));
+    let recorded_bodies: Arc<std::sync::Mutex<Vec<serde_json::Value>>> =
+        Arc::new(std::sync::Mutex::new(Vec::new()));
+    let paths_srv = Arc::clone(&recorded_paths);
+    let bodies_srv = Arc::clone(&recorded_bodies);
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let base_url = format!("http://127.0.0.1:{port}/open-apis");
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let paths = Arc::clone(&paths_srv);
+            let bodies = Arc::clone(&bodies_srv);
+            tokio::spawn(async move {
+                let io = TokioIo::new(stream);
+                let svc = service_fn(move |req: Request<Incoming>| {
+                    let paths = Arc::clone(&paths);
+                    let bodies = Arc::clone(&bodies);
+                    async move {
+                        let method = req.method().as_str().to_string();
+                        let path = req.uri().path().to_string();
+                        let bytes = req.into_body().collect().await.unwrap().to_bytes();
+                        if path.contains("tenant_access_token") {
+                            return Ok::<_, hyper::Error>(
+                                Response::builder()
+                                    .status(StatusCode::OK)
+                                    .body(Full::new(Bytes::from_static(
+                                        br#"{"code":0,"tenant_access_token":"tok","expire":7200}"#,
+                                    )))
+                                    .unwrap(),
+                            );
+                        }
+                        paths.lock().unwrap().push((method.clone(), path.clone()));
+                        if let Ok(val) = serde_json::from_slice::<serde_json::Value>(&bytes) {
+                            bodies.lock().unwrap().push(val);
+                        }
+                        if method == "POST" && path.ends_with("/reactions") {
+                            if path.contains("om_err") {
+                                return Ok(Response::builder()
+                                    .status(StatusCode::OK)
+                                    .body(Full::new(Bytes::from_static(
+                                        br#"{"code":999,"msg":"bad reaction"}"#,
+                                    )))
+                                    .unwrap());
+                            }
+                            return Ok(Response::builder()
+                                .status(StatusCode::OK)
+                                .body(Full::new(Bytes::from_static(
+                                    br#"{"code":0,"data":{"reaction_id":"react_typing_1"}}"#,
+                                )))
+                                .unwrap());
+                        }
+                        if method == "PUT" && path.contains("/im/v1/messages/") {
+                            if path.contains("om_put_err") {
+                                return Ok(Response::builder()
+                                    .status(StatusCode::OK)
+                                    .body(Full::new(Bytes::from_static(
+                                        br#"{"code":999,"msg":"update failed"}"#,
+                                    )))
+                                    .unwrap());
+                            }
+                            return Ok(Response::builder()
+                                .status(StatusCode::OK)
+                                .body(Full::new(Bytes::from_static(br#"{"code":0}"#)))
+                                .unwrap());
+                        }
+                        if method == "DELETE" && path.contains("/reactions/") {
+                            if path.contains("react_err") {
+                                return Ok(Response::builder()
+                                    .status(StatusCode::OK)
+                                    .body(Full::new(Bytes::from_static(
+                                        br#"{"code":999,"msg":"delete failed"}"#,
+                                    )))
+                                    .unwrap());
+                            }
+                            return Ok(Response::builder()
+                                .status(StatusCode::OK)
+                                .body(Full::new(Bytes::from_static(br#"{"code":0}"#)))
+                                .unwrap());
+                        }
+                        Ok(Response::builder()
+                            .status(StatusCode::OK)
+                            .body(Full::new(Bytes::from_static(
+                                br#"{"code":0,"data":{"message_id":"om_sent_1"}}"#,
+                            )))
+                            .unwrap())
+                    }
+                });
+                let _ = hyper::server::conn::http1::Builder::new()
+                    .serve_connection(io, svc)
+                    .await;
+            });
+        }
+    });
+
+    let service = Arc::new(ImGatewayService::new(temp.path()));
+    let provider = ImProviderConfig {
+        id: "feishu-ux".to_string(),
+        provider_type: ImProviderType::Feishu,
+        display_name: "Feishu UX".to_string(),
+        enabled: true,
+        base_url: Some(base_url),
+        app_id: Some("cli_ux".to_string()),
+        secret_ref: Some("sec_ux".to_string()),
+        owner_open_id: Some("ou_owner".to_string()),
+        event_connection_enabled: false,
+        event_types: Vec::new(),
+        agent_config: Some(ImProviderAgentConfig {
+            mode: Some(ImProviderAgentMode::Manager),
+            ..Default::default()
+        }),
+        created_at: now_ms(),
+        updated_at: now_ms(),
+    };
+    service.provider_store.add(provider.clone()).unwrap();
+
+    // 1. Feishu Typing reaction create + delete (success & API error).
+    let feishu = FeishuProvider::new();
+    let rid = feishu
+        .add_reaction_returning_id(&provider, "om_in_1", "Typing")
+        .await
+        .expect("add Typing reaction");
+    assert_eq!(rid.as_deref(), Some("react_typing_1"));
+    feishu
+        .delete_reaction(&provider, "om_in_1", "react_typing_1")
+        .await
+        .expect("delete Typing reaction");
+    assert!(feishu
+        .add_reaction_returning_id(&provider, "om_err", "Typing")
+        .await
+        .is_err());
+    assert!(feishu
+        .delete_reaction(&provider, "om_in_1", "react_err")
+        .await
+        .is_err());
+
+    // 2. `--post` bundle part (`SendPartRequest::Post`) sends native Feishu `post` Markdown.
+    assert!(validate_send_part(&SendPartRequest::Post {
+        text: "   ".to_string()
+    })
+    .is_err());
+    assert!(validate_send_part(&SendPartRequest::Post {
+        text: "**bold**".to_string()
+    })
+    .is_ok());
+    let send_req: SendMessageRequest = serde_json::from_value(serde_json::json!({
+        "provider_id": provider.id,
+        "destination": {
+            "mode": "direct",
+            "receive_id_type": "chat_id",
+            "receive_id": "oc_ux"
+        },
+        "parts": [
+            { "type": "post", "text": "**Hello** `post`" }
+        ]
+    }))
+    .unwrap();
+    let resp = handle_messages_send_body(&service, send_req).await;
+    let status = resp.status();
+    let body_bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    let bundle_json: serde_json::Value = serde_json::from_slice(&body_bytes).unwrap();
+    assert_eq!(status, StatusCode::OK, "post bundle: {bundle_json}");
+    assert_eq!(bundle_json["receipts"][0]["requested_kind"], "post");
+    assert_eq!(bundle_json["receipts"][0]["delivered_kind"], "post");
+
+    // 3. Reply mentioning an existing local file path must NOT auto-upload or auto-send files.
+    let client = service.provider_client(&provider);
+    let reply_with_file = format!(
+        "请查看 [报告](./report.pdf) 或路径 {}",
+        sample_file.display()
+    );
+    let event = ImEvent {
+        event_id: "evt_ux_1".to_string(),
+        provider_id: provider.id.clone(),
+        provider_type: ImProviderType::Feishu,
+        event_type: "message.receive".to_string(),
+        source: ImEventSource {
+            chat_id: Some("oc_ux".to_string()),
+            chat_type: Some("group".to_string()),
+            user_id: Some("ou_owner".to_string()),
+            message_id: Some("om_in_2".to_string()),
+            ..Default::default()
+        },
+        message: Some(ImEventMessage {
+            text: "hi".to_string(),
+            ..Default::default()
+        }),
+        received_at: now_ms(),
+        raw_digest: None,
+    };
+    send_manager_natural_reply_from_work_dir(
+        &client,
+        &provider,
+        &event,
+        &reply_with_file,
+        &service.message_log_store,
+        Some(temp.path()),
+    )
+    .await;
+    send_agent_reply_from_work_dir(
+        &client,
+        &provider,
+        &event,
+        &reply_with_file,
+        &service.message_log_store,
+        Some(temp.path()),
+    )
+    .await;
+    {
+        let paths = recorded_paths.lock().unwrap();
+        assert!(
+            !paths.iter().any(|(_, p)| p.contains("/im/v1/files")),
+            "no auto file upload should occur: {paths:?}"
+        );
+        let bodies = recorded_bodies.lock().unwrap();
+        assert!(
+            !bodies.iter().any(|b| b["msg_type"] == "file"),
+            "no auto file message should be sent: {bodies:?}"
+        );
+    }
+
+    // 4. Manager mode suppresses noisy robotic busy/queue/guide ack replies.
+    let before_count = recorded_bodies.lock().unwrap().len();
+    let agent_config = service.agent_config_store.load();
+    let bctx = BusyMessageContext {
+        queue_manager: &service.queue_manager,
+        client: &client,
+        provider: &provider,
+        event: &event,
+        message_log_store: &service.message_log_store,
+        agent_session_manager: &service.agent_session_manager,
+        progress_registry: &service.progress_registry,
+        external_cli_config_store: &service.external_cli_config_store,
+        agent_config: &agent_config,
+        group_context_store: &service.group_context_store,
+        group_turn_id: None,
+        default_mode: BusyMessageDefaultMode::Queue,
+        status_context: status_context_from_agent_config(&agent_config),
+        default_work_dir: Some(temp.path().display().to_string()),
+    };
+    handle_busy_default_message("你是谁呢？", "feishu-ux:ou_owner", &bctx).await;
+    let bctx_guide = BusyMessageContext {
+        default_mode: BusyMessageDefaultMode::Guide,
+        ..bctx
+    };
+    handle_busy_default_message("顺便看看日志", "feishu-ux:ou_owner", &bctx_guide).await;
+    let after_count = recorded_bodies.lock().unwrap().len();
+    assert_eq!(
+        before_count, after_count,
+        "Manager mode must not emit robotic busy/queue/guide ack messages"
+    );
+
+    // 5. Manager and Worker External CLI concurrency pools are isolated so workers never starve Manager turns.
+    let manager_sem =
+        crate::im_gateway::external_cli::external_cli_semaphore_for_session("feishu-ux:ou_owner");
+    let worker_sem = crate::im_gateway::external_cli::external_cli_semaphore_for_session(
+        "mgr-worker:feishu-ux:wt_123",
+    );
+    assert!(!std::ptr::eq(manager_sem, worker_sem));
+    assert!(worker_sem.available_permits() >= 16);
+
+    // 6. CLI prefix resolver preserves non-default ports cleanly.
+    assert_eq!(
+        resolve_manager_cli_prefix(temp.path(), Some(19900)),
+        "bifrost -H 127.0.0.1 -p 19900"
+    );
+    assert_eq!(
+        resolve_manager_cli_prefix(temp.path(), Some(9900)),
+        "bifrost"
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn manager_callbacks_store_worktree_and_direct_fallback_cover_edge_branches() {
+    use crate::handlers::im_gateway::manager::callbacks::{
+        dispatch_manager_callback_turn, CallbackBucketKey, CallbackRoute, WorkerCallbackNotice,
+    };
+
+    let _guard = env_lock().lock().await;
+    std::env::set_var("BIFROST_E2E_ALLOW_FEISHU_LOOPBACK_BASE_URL", "1");
+
+    let temp = tempfile::tempdir().unwrap();
+    let (feishu_url, _captured, _feishu_task) = spawn_fake_feishu_server().await;
+    let service = Arc::new(ImGatewayService::new(temp.path()));
+    let provider = add_feishu_provider(&service, "feishu-cb", &feishu_url, None, Some(4));
+
+    let now = now_ms();
+    service
+        .manager_store
+        .create_task(&ManagerTask {
+            task_id: "wt_store_edge".to_string(),
+            provider_id: provider.id.clone(),
+            parent_session_key: "feishu-cb:ou_owner".to_string(),
+            worker_session_key: "mgr-worker:feishu-cb:wt_store_edge".to_string(),
+            name: "Store Edge".to_string(),
+            role: ManagerTaskRole::Worker,
+            depth: 1,
+            runner_id: "mock-mgr".to_string(),
+            adapter: "mock".to_string(),
+            model: None,
+            reasoning_effort: None,
+            prompt: "edge".to_string(),
+            work_dir: temp.path().display().to_string(),
+            source_repo_dir: None,
+            worktree_path: None,
+            worktree_branch: None,
+            device_selector: None,
+            device_name: None,
+            remote_call_id: None,
+            status: ManagerTaskStatus::Running,
+            im_receive_id_type: Some("chat_id".to_string()),
+            im_receive_id: Some("oc_cb".to_string()),
+            im_reply_to_message_id: None,
+            im_thread_id: None,
+            progress_card_message_id: None,
+            show_progress_card: false,
+            notify_parent: true,
+            pending_question: None,
+            latest_run_id: None,
+            summary: Some("Done".to_string()),
+            error: None,
+            last_event_summary: None,
+            adopted_external_session_id: None,
+            created_at: now,
+            updated_at: now,
+            started_at: Some(now),
+            finished_at: None,
+        })
+        .unwrap();
+    service
+        .manager_store
+        .set_pending_question("wt_store_edge", None, None, now + 1)
+        .unwrap();
+    service
+        .manager_store
+        .set_remote_call_id("wt_store_edge", "call_remote_99", now + 2)
+        .unwrap();
+    let reloaded = service
+        .manager_store
+        .get_task("wt_store_edge")
+        .unwrap()
+        .unwrap();
+    assert_eq!(reloaded.remote_call_id.as_deref(), Some("call_remote_99"));
+
+    let route = CallbackRoute {
+        im_receive_id_type: Some("chat_id".to_string()),
+        im_receive_id: Some("oc_cb".to_string()),
+    };
+    let notice = WorkerCallbackNotice::from_task(&reloaded);
+    let key = CallbackBucketKey {
+        provider_id: provider.id.clone(),
+        parent_session_key: "feishu-cb:ou_owner".to_string(),
+    };
+    let short_wait = Duration::from_millis(200);
+    dispatch_manager_callback_turn(&service, &key, &route, &[], short_wait).await;
+    dispatch_manager_callback_turn(
+        &service,
+        &CallbackBucketKey {
+            provider_id: "missing-provider".to_string(),
+            parent_session_key: "missing:ou".to_string(),
+        },
+        &route,
+        std::slice::from_ref(&notice),
+        short_wait,
+    )
+    .await;
+
+    // When the Manager session stays busy beyond the wait budget, the callback must NOT
+    // dump into `queue_manager` (where `clear_session()` at turn end could wipe it) and
+    // instead delivers a direct fallback notice without interrupting the active turn.
+    let held = service
+        .agent_session_manager
+        .try_take_session("feishu-cb:ou_owner")
+        .expect("take session");
+    dispatch_manager_callback_turn(
+        &service,
+        &key,
+        &route,
+        std::slice::from_ref(&notice),
+        Duration::from_millis(50),
+    )
+    .await;
+    assert!(service
+        .queue_manager
+        .queue_status("feishu-cb:ou_owner")
+        .is_empty());
+    service.agent_session_manager.return_session(held);
+
+    {
+        let mut ext = service.external_cli_config_store.load();
+        ext.default_runner_id = "disabled-runner".to_string();
+        ext.runners.insert(
+            "disabled-runner".to_string(),
+            ExternalCliAgentSettings {
+                enabled: false,
+                adapter: "custom".to_string(),
+                instructions: None,
+                adapter_config: ExternalCliAdapterConfig::default(),
+                inject_bifrost_tools: false,
+                skill_paths: Vec::new(),
+                delivery_mode: ExternalCliDeliveryMode::FinalReply,
+            },
+        );
+        service.external_cli_config_store.save(ext).unwrap();
+    }
+    dispatch_manager_callback_turn(
+        &service,
+        &key,
+        &route,
+        std::slice::from_ref(&notice),
+        short_wait,
+    )
+    .await;
+
+    configure_mock_runner(&service, "import sys; sys.stdin.buffer.read(); sys.exit(1)");
+    let queued_evt = ImEvent {
+        event_id: "evt_cb_q1".to_string(),
+        provider_id: provider.id.clone(),
+        provider_type: ImProviderType::Feishu,
+        event_type: "message.receive".to_string(),
+        source: ImEventSource {
+            chat_id: Some("oc_cb".to_string()),
+            chat_type: Some("p2p".to_string()),
+            user_id: Some("ou_owner".to_string()),
+            message_id: Some("om_cb_q1".to_string()),
+            ..Default::default()
+        },
+        message: Some(ImEventMessage {
+            text: "follow up while callback ran".to_string(),
+            root_id: Some("om_card_root".to_string()),
+            parent_id: Some("om_card_parent".to_string()),
+            reply_to: Some(crate::im_gateway::types::ImMessageReference {
+                message_id: Some("om_card_reply".to_string()),
+                created_at_ms: None,
+                text: None,
+            }),
+            ..Default::default()
+        }),
+        received_at: now_ms(),
+        raw_digest: None,
+    };
+    let _ = service.event_store.add(queued_evt);
+    let _ = service
+        .queue_manager
+        .push_queue_with_attachments_and_context(
+            "feishu-cb:ou_owner",
+            "follow up while callback ran".to_string(),
+            Vec::new(),
+            Vec::new(),
+            Some(crate::im_gateway::queue_manager::QueueItemContext {
+                event_id: "evt_cb_q1".to_string(),
+                message_id: Some("om_cb_q1".to_string()),
+                user_id: Some("ou_owner".to_string()),
+                user_name: None,
+                group_turn_id: None,
+            }),
+        );
+    dispatch_manager_callback_turn(
+        &service,
+        &key,
+        &route,
+        std::slice::from_ref(&notice),
+        short_wait,
+    )
+    .await;
+
+    let wx_provider = ImProviderConfig {
+        id: "wx-edge".to_string(),
+        provider_type: ImProviderType::Weixin,
+        display_name: "Weixin Edge".to_string(),
+        enabled: true,
+        base_url: Some("http://127.0.0.1:1".to_string()),
+        app_id: Some("bot@im.bot".to_string()),
+        secret_ref: Some("tok".to_string()),
+        owner_open_id: Some("owner@im.wechat".to_string()),
+        event_connection_enabled: false,
+        event_types: Vec::new(),
+        agent_config: Some(ImProviderAgentConfig {
+            mode: Some(ImProviderAgentMode::Direct),
+            ..Default::default()
+        }),
+        created_at: now,
+        updated_at: now,
+    };
+    service.provider_store.add(wx_provider.clone()).unwrap();
+    let wx_event = ImEvent {
+        event_id: "evt_wx_edge".to_string(),
+        provider_id: wx_provider.id.clone(),
+        provider_type: ImProviderType::Weixin,
+        event_type: "message.receive".to_string(),
+        source: ImEventSource {
+            chat_id: Some("owner@im.wechat".to_string()),
+            chat_type: Some("p2p".to_string()),
+            user_id: Some("owner@im.wechat".to_string()),
+            message_id: Some("msg_wx_1".to_string()),
+            ..Default::default()
+        },
+        message: Some(ImEventMessage {
+            text: "queued in direct mode".to_string(),
+            ..Default::default()
+        }),
+        received_at: now,
+        raw_digest: None,
+    };
+    let wx_client = service.provider_client(&wx_provider);
+    let _ = send_manager_natural_reply_from_work_dir(
+        &wx_client,
+        &wx_provider,
+        &wx_event,
+        "weixin natural fallback",
+        &service.message_log_store,
+        Some(temp.path()),
+    )
+    .await;
+
+    handle_concurrent_event_during_chat_with_manager(
+        &wx_event,
+        &wx_provider,
+        "direct:wx-edge:other_user",
+        &service.queue_manager,
+        &wx_client,
+        &service.message_log_store,
+        &service.agent_session_manager,
+        &service.progress_registry,
+        &service.agent_config_store,
+        &service.provider_store,
+        &service.event_store,
+        &service.group_context_store,
+        &service.external_cli_config_store,
+        BusyMessageDefaultMode::Queue,
+        None,
+    )
+    .await;
+
+    let repo = temp.path().join("repo-err");
+    std::fs::create_dir_all(&repo).unwrap();
+    let git_init = std::process::Command::new("git")
+        .args(["init", "-q"])
+        .current_dir(&repo)
+        .status()
+        .unwrap();
+    assert!(git_init.success());
+    let _ = std::process::Command::new("git")
+        .args(["config", "user.email", "test@example.com"])
+        .current_dir(&repo)
+        .status();
+    let _ = std::process::Command::new("git")
+        .args(["config", "user.name", "Test"])
+        .current_dir(&repo)
+        .status();
+    std::fs::write(repo.join("a.txt"), "hi").unwrap();
+    let _ = std::process::Command::new("git")
+        .args(["add", "."])
+        .current_dir(&repo)
+        .status();
+    let _ = std::process::Command::new("git")
+        .args(["commit", "-q", "-m", "init"])
+        .current_dir(&repo)
+        .status();
+    let ws = temp.path().join("ws-err");
+    let created = crate::handlers::im_gateway::manager::worktree::create_managed_worktree(
+        &repo,
+        &ws,
+        "wt_dup_1",
+        Some("dup-branch"),
+    )
+    .unwrap();
+    assert!(
+        crate::handlers::im_gateway::manager::worktree::create_managed_worktree(
+            &repo,
+            &ws,
+            "wt_dup_2",
+            Some("dup-branch"),
+        )
+        .is_err()
+    );
+    let bogus_repo = temp.path().join("not-a-repo");
+    std::fs::create_dir_all(&bogus_repo).unwrap();
+    assert!(
+        crate::handlers::im_gateway::manager::worktree::remove_managed_worktree(
+            &bogus_repo,
+            &ws,
+            &created.worktree_path,
+        )
+        .is_err()
+    );
+    let _ = crate::handlers::im_gateway::manager::worktree::remove_managed_worktree(
+        &repo,
+        &ws,
+        &created.worktree_path,
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn worker_spawn_and_send_support_model_effort_cwd_and_p2p_quoted_task_context() {
+    let _guard = env_lock().lock().await;
+    std::env::set_var("BIFROST_E2E_ALLOW_FEISHU_LOOPBACK_BASE_URL", "1");
+
+    let temp = tempfile::tempdir().unwrap();
+    let custom_cwd = temp.path().join("custom-repo");
+    std::fs::create_dir_all(&custom_cwd).unwrap();
+    let (feishu_url, _captured, _feishu_task) = spawn_fake_feishu_server().await;
+    let service = Arc::new(ImGatewayService::new(temp.path()));
+    let provider = add_feishu_provider(&service, "feishu-me", &feishu_url, None, Some(4));
+    configure_mock_runner(
+        &service,
+        "import json, sys; sys.stdin.buffer.read(); print(json.dumps({'type':'assistant_final','content':'MODEL_EFFORT_OK'}))",
+    );
+    let (addr, _server_task) = spawn_im_gateway_server(Arc::clone(&service)).await;
+
+    // 1. Spawn rejects invalid model slug & invalid effort level.
+    let (st_bad_model, _) = http_json(
+        addr,
+        "POST",
+        "/api/im-gateway/manager/tasks/spawn",
+        Some(json!({
+            "prompt": "test",
+            "providerId": "feishu-me",
+            "model": "bad model with spaces",
+            "silent": true,
+            "notifyParent": false
+        })),
+    )
+    .await;
+    assert_eq!(st_bad_model, 400);
+
+    let (st_bad_effort, _) = http_json(
+        addr,
+        "POST",
+        "/api/im-gateway/manager/tasks/spawn",
+        Some(json!({
+            "prompt": "test",
+            "providerId": "feishu-me",
+            "effort": "bad effort!",
+            "silent": true,
+            "notifyParent": false
+        })),
+    )
+    .await;
+    assert_eq!(st_bad_effort, 400);
+
+    // 2. Spawn accepts model, reasoningEffort (or effort alias), and workDir (or cwd alias).
+    let (st_ok, body_ok) = http_json(
+        addr,
+        "POST",
+        "/api/im-gateway/manager/tasks/spawn",
+        Some(json!({
+            "prompt": "check model and effort",
+            "name": "Model Effort Worker",
+            "providerId": "feishu-me",
+            "model": "gpt-5.4",
+            "effort": "HIGH",
+            "cwd": custom_cwd.display().to_string(),
+            "silent": true,
+            "notifyParent": false
+        })),
+    )
+    .await;
+    assert_eq!(st_ok, 202, "spawn response: {body_ok}");
+    let task_id = body_ok["task"]["taskId"].as_str().unwrap().to_string();
+    assert_eq!(body_ok["task"]["model"], "gpt-5.4");
+    assert_eq!(body_ok["task"]["reasoningEffort"], "high");
+    assert_eq!(body_ok["task"]["workDir"], custom_cwd.display().to_string());
+
+    // Wait for completion so we can test `send` with model/effort override.
+    for _ in 0..80 {
+        if let Ok(Some(t)) = service.manager_store.get_task(&task_id) {
+            if t.status == ManagerTaskStatus::Completed {
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    let (st_send_bad, _) = http_json(
+        addr,
+        "POST",
+        &format!("/api/im-gateway/manager/tasks/{task_id}/send"),
+        Some(json!({
+            "message": "follow up",
+            "model": "bad model!!"
+        })),
+    )
+    .await;
+    assert_eq!(st_send_bad, 400);
+
+    let (st_send_ok, body_send) = http_json(
+        addr,
+        "POST",
+        &format!("/api/im-gateway/manager/tasks/{task_id}/send"),
+        Some(json!({
+            "message": "follow up with claude model",
+            "model": "claude-sonnet-4-6",
+            "effort": "xhigh"
+        })),
+    )
+    .await;
+    assert_eq!(st_send_ok, 202, "send response: {body_send}");
+    assert_eq!(body_send["task"]["model"], "claude-sonnet-4-6");
+    assert_eq!(body_send["task"]["reasoningEffort"], "xhigh");
+
+    // 3. Feishu p2p quoted message resolves local log content + extracts `wt_*` task ID into structured prompt & priority task!
+    let _ = service.message_log_store.add(ImMessageLog {
+        id: uuid_short(),
+        provider_id: provider.id.clone(),
+        direction: MessageDirection::Outbound,
+        status: MessageStatus::Success,
+        timestamp: now_ms(),
+        target_id: Some("oc_me".to_string()),
+        target_name: Some("Manager Reply".to_string()),
+        message_id: Some("om_prev_summary_1".to_string()),
+        msg_type: Some("post".to_string()),
+        content_preview: Some(format!("任务 {task_id} 已完成")),
+        content: Some(format!("任务 {task_id} 已完成，改动在 custom-repo")),
+        trigger: Some("agent_manager".to_string()),
+        error: None,
+        sender_open_id: None,
+        event_id: None,
+        reaction_added: None,
+    });
+    let quote_event = ImEvent {
+        event_id: "evt_quote_1".to_string(),
+        provider_id: provider.id.clone(),
+        provider_type: ImProviderType::Feishu,
+        event_type: "message.receive".to_string(),
+        source: ImEventSource {
+            chat_id: Some("oc_me".to_string()),
+            chat_type: Some("p2p".to_string()),
+            user_id: Some("ou_owner".to_string()),
+            message_id: Some("om_curr_quote_2".to_string()),
+            ..Default::default()
+        },
+        message: Some(ImEventMessage {
+            text: "帮我继续改这个任务的单测".to_string(),
+            parent_id: Some("om_prev_summary_1".to_string()),
+            ..Default::default()
+        }),
+        received_at: now_ms(),
+        raw_digest: None,
+    };
+    let mctx = EventLoopManagerContext {
+        data_dir: temp.path().to_path_buf(),
+        proxy_port: Some(19900),
+        manager_store: Arc::clone(&service.manager_store),
+        service: Some(Arc::clone(&service)),
+    };
+    let (formatted, priority_id) = resolve_p2p_quoted_message_and_tasks(
+        &service.provider_client(&provider),
+        &provider,
+        &quote_event,
+        &service.message_log_store,
+        Some(&mctx),
+        None,
+    )
+    .await;
+    assert_eq!(priority_id.as_deref(), Some(task_id.as_str()));
+    assert!(formatted.contains("- Message ID: om_prev_summary_1"));
+    assert!(formatted.contains(&task_id));
+    assert!(formatted.contains("Related Worker Tasks:"));
+    assert!(formatted.contains("claude-sonnet-4-6"));
+    assert!(formatted.contains("帮我继续改这个任务的单测"));
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn feishu_choice_card_patches_in_place_and_uir_answer_resumes_without_new_reply() {
+    use http_body_util::{BodyExt, Full};
+    use hyper::body::{Bytes, Incoming};
+    use hyper::service::service_fn;
+    use hyper::{Request, Response, StatusCode};
+    use hyper_util::rt::TokioIo;
+
+    let _guard = env_lock().lock().await;
+    std::env::set_var("BIFROST_E2E_ALLOW_FEISHU_LOOPBACK_BASE_URL", "1");
+
+    let calls: Arc<std::sync::Mutex<Vec<(String, String, serde_json::Value)>>> =
+        Arc::new(std::sync::Mutex::new(Vec::new()));
+    let calls_srv = Arc::clone(&calls);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let base_url = format!("http://127.0.0.1:{port}/open-apis");
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let calls = Arc::clone(&calls_srv);
+            tokio::spawn(async move {
+                let io = TokioIo::new(stream);
+                let svc = service_fn(move |req: Request<Incoming>| {
+                    let calls = Arc::clone(&calls);
+                    async move {
+                        let method = req.method().as_str().to_string();
+                        let path = req.uri().path().to_string();
+                        let bytes = req.into_body().collect().await.unwrap().to_bytes();
+                        if path.contains("tenant_access_token") {
+                            return Ok::<_, hyper::Error>(
+                                Response::builder()
+                                    .status(StatusCode::OK)
+                                    .body(Full::new(Bytes::from_static(
+                                        br#"{"code":0,"tenant_access_token":"tok","expire":7200}"#,
+                                    )))
+                                    .unwrap(),
+                            );
+                        }
+                        let body = serde_json::from_slice::<serde_json::Value>(&bytes)
+                            .unwrap_or_else(|_| json!({}));
+                        calls
+                            .lock()
+                            .unwrap()
+                            .push((method.clone(), path.clone(), body));
+                        Ok(Response::builder()
+                            .status(StatusCode::OK)
+                            .body(Full::new(Bytes::from_static(
+                                br#"{"code":0,"data":{"message_id":"om_choice_card_77"}}"#,
+                            )))
+                            .unwrap())
+                    }
+                });
+                let _ = hyper::server::conn::http1::Builder::new()
+                    .serve_connection(io, svc)
+                    .await;
+            });
+        }
+    });
+
+    let temp = tempfile::tempdir().unwrap();
+    let service = Arc::new(ImGatewayService::new(temp.path()));
+    let provider = add_feishu_provider(&service, "feishu-uir", &base_url, None, Some(4));
+    let client = service.provider_client(&provider);
+
+    // 1. Validate `/uir_answer` command parser & card-action whitelist.
+    assert!(
+        crate::im_gateway::feishu::card_action::is_allowed_choice_command(
+            "/uir_answer uir_abc123 0"
+        )
+    );
+    assert!(
+        !crate::im_gateway::feishu::card_action::is_allowed_choice_command("/uir_answer ../bad 0")
+    );
+    assert_eq!(
+        parse_uir_answer_command("/uir_answer uir_abc123 1"),
+        Some(("uir_abc123".to_string(), 1))
+    );
+    assert_eq!(parse_uir_answer_command("/uir_answer uir_abc123 99"), None);
+
+    // 2. Send native AskUserQuestion Choice Card -> registers pending entry and sends interactive card.
+    let prompt = crate::im_gateway::external_cli::AppServerUserInputPrompt {
+        prompt_id: "uir_test_77".to_string(),
+        question_id: "q_1".to_string(),
+        header: Some("删除范围".to_string()),
+        question: "请确认要删除哪一组技能？".to_string(),
+        options: vec![
+            crate::im_gateway::external_cli::AppServerUserInputOption {
+                label: "只删工作流技能".to_string(),
+                description: Some("保留办公与文档技能".to_string()),
+            },
+            crate::im_gateway::external_cli::AppServerUserInputOption {
+                label: "全部删除".to_string(),
+                description: None,
+            },
+        ],
+    };
+    let card_id = send_user_input_choice_card(
+        &client,
+        &provider,
+        "oc_uir",
+        "p2p",
+        "ou_owner",
+        "feishu-uir:ou_owner",
+        None,
+        None,
+        &prompt,
+        &service.message_log_store,
+    )
+    .await
+    .expect("choice card sent");
+    assert_eq!(card_id, "om_choice_card_77");
+
+    // 3. Clicking the Choice Card updates the card in-place via PATCH without posting a new message!
+    let posts_before = calls
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(m, p, _)| m == "POST" && p.contains("/im/v1/messages"))
+        .count();
+    let click_event = ImEvent {
+        event_id: "evt_uir_click".to_string(),
+        provider_id: provider.id.clone(),
+        provider_type: ImProviderType::Feishu,
+        event_type: "message.receive".to_string(),
+        source: ImEventSource {
+            chat_id: Some("oc_uir".to_string()),
+            chat_type: Some("p2p".to_string()),
+            user_id: Some("ou_owner".to_string()),
+            message_id: None,
+            ..Default::default()
+        },
+        message: Some(ImEventMessage {
+            text: "/uir_answer uir_test_77 0".to_string(),
+            raw_type: Some("interactive_callback".to_string()),
+            parent_id: Some("om_choice_card_77".to_string()),
+            ..Default::default()
+        }),
+        received_at: now_ms(),
+        raw_digest: None,
+    };
+    let entry = take_pending_user_input("uir_test_77").expect("registered entry");
+    patch_choice_card_settled_or_reply(
+        &client,
+        &provider,
+        &click_event,
+        entry.card_message_id.as_deref(),
+        &entry.card_markdown,
+        &entry.options[0],
+        "fallback",
+        &service.message_log_store,
+    )
+    .await;
+
+    // 4. Generic interactive callback reply (e.g. /model, /effort) also patches card in-place!
+    send_agent_reply(
+        &client,
+        &provider,
+        &click_event,
+        "已将模型切换为 `gpt-5.4`",
+        &service.message_log_store,
+    )
+    .await;
+
+    {
+        let recorded = calls.lock().unwrap();
+        let posts_after = recorded
+            .iter()
+            .filter(|(m, p, _)| m == "POST" && p.contains("/im/v1/messages"))
+            .count();
+        let patches: Vec<_> = recorded
+            .iter()
+            .filter(|(m, p, _)| m == "PATCH" && p.ends_with("/im/v1/messages/om_choice_card_77"))
+            .collect();
+        assert_eq!(
+            posts_before, posts_after,
+            "Interactive card clicks must update the card in-place instead of sending a new chat message"
+        );
+        assert_eq!(
+            patches.len(),
+            2,
+            "expected 2 in-place PATCH updates: {patches:?}"
+        );
+        let settled_content = patches[0].2["content"].as_str().unwrap_or_default();
+        assert!(settled_content.contains("已选择：**只删工作流技能**"));
+        assert!(!settled_content.contains("select_static"));
+    }
+
+    // 5. Reproduce auxiliary-worker `/manager_choice` (service: None, proxy_port: Some(port))
+    // on an idle NeedsInput worker: must forward to HTTP /answer, relaunch worker to Completed,
+    // and patch the Choice Card in-place without leaving a zombie `running` task!
+    configure_mock_runner(
+        &service,
+        "import json, sys; prompt = sys.stdin.buffer.read().decode('utf-8', errors='replace'); print(json.dumps({'type':'assistant_final','content':'RELAUNCHED_WITH:' + prompt.strip()[-20:]}))",
+    );
+    let (mgr_addr, _mgr_srv) = spawn_im_gateway_server(Arc::clone(&service)).await;
+    let now = now_ms();
+    service
+        .manager_store
+        .create_task(&ManagerTask {
+            task_id: "wt_relaunch_b".to_string(),
+            provider_id: provider.id.clone(),
+            parent_session_key: "feishu-uir:ou_owner".to_string(),
+            worker_session_key: "mgr-worker:feishu-uir:wt_relaunch_b".to_string(),
+            name: "Idle Choice Worker".to_string(),
+            role: ManagerTaskRole::Worker,
+            depth: 1,
+            runner_id: "mock-mgr".to_string(),
+            adapter: "mock".to_string(),
+            model: None,
+            reasoning_effort: None,
+            prompt: "initial".to_string(),
+            work_dir: temp.path().display().to_string(),
+            source_repo_dir: None,
+            worktree_path: None,
+            worktree_branch: None,
+            device_selector: None,
+            device_name: None,
+            remote_call_id: None,
+            status: ManagerTaskStatus::NeedsInput,
+            im_receive_id_type: Some("chat_id".to_string()),
+            im_receive_id: Some("oc_uir".to_string()),
+            im_reply_to_message_id: None,
+            im_thread_id: None,
+            progress_card_message_id: None,
+            show_progress_card: false,
+            notify_parent: false,
+            pending_question: Some(crate::im_gateway::PendingWorkerQuestion {
+                question: "Pick A or B?".to_string(),
+                options: vec!["A".to_string(), "B".to_string()],
+                choice_card_message_id: Some("om_idle_choice_card".to_string()),
+                created_at: now,
+            }),
+            latest_run_id: None,
+            summary: None,
+            error: None,
+            last_event_summary: None,
+            adopted_external_session_id: None,
+            created_at: now,
+            updated_at: now,
+            started_at: Some(now),
+            finished_at: None,
+        })
+        .unwrap();
+
+    let (ev_tx, ev_rx) = tokio::sync::mpsc::unbounded_channel();
+    let loop_handle = tokio::spawn(run_event_loop_with_options(
+        ev_rx,
+        service.provider_client(&provider),
+        provider.clone(),
+        Arc::clone(&service.event_store),
+        Arc::clone(&service.message_log_store),
+        Arc::clone(&service.group_context_store),
+        Arc::clone(&service.feishu_group_permission_store),
+        Arc::clone(&service.route_store),
+        Arc::clone(&service.provider_store),
+        Arc::clone(&service.agent_config_store),
+        Arc::clone(&service.schedule_store),
+        Arc::clone(&service.scheduler),
+        Arc::clone(&service.target_store),
+        Arc::clone(&service.connection_manager),
+        Arc::clone(&service.agent_session_manager),
+        Arc::clone(&service.external_cli_config_store),
+        Arc::clone(&service.queue_manager),
+        Arc::clone(&service.progress_registry),
+        EventLoopOptions {
+            send_online_notification: false,
+            manager_context: Some(EventLoopManagerContext {
+                data_dir: temp.path().to_path_buf(),
+                proxy_port: Some(mgr_addr.port()),
+                manager_store: Arc::clone(&service.manager_store),
+                service: None,
+            }),
+        },
+    ));
+    ev_tx
+        .send(ImEvent {
+            event_id: "evt_relaunch_b".to_string(),
+            provider_id: provider.id.clone(),
+            provider_type: ImProviderType::Feishu,
+            event_type: "message.receive".to_string(),
+            source: ImEventSource {
+                chat_id: Some("oc_uir".to_string()),
+                chat_type: Some("p2p".to_string()),
+                user_id: Some("ou_owner".to_string()),
+                message_id: None,
+                ..Default::default()
+            },
+            message: Some(ImEventMessage {
+                text: "/manager_choice wt_relaunch_b 1".to_string(),
+                raw_type: Some("interactive_callback".to_string()),
+                parent_id: Some("om_idle_choice_card".to_string()),
+                ..Default::default()
+            }),
+            received_at: now_ms(),
+            raw_digest: None,
+        })
+        .unwrap();
+    drop(ev_tx);
+    tokio::time::timeout(Duration::from_secs(10), loop_handle)
+        .await
+        .expect("aux-worker event loop finished")
+        .expect("aux-worker event loop ok");
+
+    let mut final_task = None;
+    for _ in 0..80 {
+        if let Ok(Some(t)) = service.manager_store.get_task("wt_relaunch_b") {
+            if t.status == ManagerTaskStatus::Completed {
+                final_task = Some(t);
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let final_task = final_task.expect("idle NeedsInput worker must relaunch and reach Completed");
+    assert!(final_task.pending_question.is_none());
+    assert!(
+        final_task
+            .summary
+            .as_deref()
+            .unwrap_or_default()
+            .contains("RELAUNCHED_WITH:"),
+        "expected relaunched output, got {:?}",
+        final_task.summary
+    );
+    let card_patched = calls.lock().unwrap().iter().any(|(m, p, b)| {
+        m == "PATCH"
+            && p.ends_with("/im/v1/messages/om_idle_choice_card")
+            && b["content"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("已选择：**B**")
+    });
+    assert!(
+        card_patched,
+        "Choice Card om_idle_choice_card must be patched in-place with selected choice B"
+    );
+}
+
+#[tokio::test]
+async fn worker_callback_survives_turn_end_clear_session_and_cross_process_active_runner() {
+    let _guard = env_lock().lock().await;
+    std::env::set_var("BIFROST_E2E_ALLOW_FEISHU_LOOPBACK_BASE_URL", "1");
+    let temp = tempfile::tempdir().expect("tempdir");
+    let (feishu_base, captured, _feishu_srv) = spawn_fake_feishu_server().await;
+    let service = Arc::new(ImGatewayService::new(temp.path()));
+
+    let provider = ImProviderConfig {
+        id: "feishu-zero-loss".to_string(),
+        provider_type: ImProviderType::Feishu,
+        display_name: "Feishu Zero Loss".to_string(),
+        enabled: true,
+        base_url: Some(feishu_base),
+        app_id: Some("cli_zero_loss".to_string()),
+        secret_ref: Some("sec_zero_loss".to_string()),
+        owner_open_id: Some("ou_owner".to_string()),
+        event_connection_enabled: false,
+        event_types: Vec::new(),
+        agent_config: Some(ImProviderAgentConfig {
+            mode: Some(ImProviderAgentMode::Manager),
+            ..Default::default()
+        }),
+        created_at: now_ms(),
+        updated_at: now_ms(),
+    };
+    service.provider_store.add(provider.clone()).unwrap();
+    configure_mock_runner(
+        &service,
+        "import sys; msg = sys.stdin.buffer.read().decode('utf-8', errors='replace'); print('MANAGER_SYNCED:' + ('wt_sync1' if 'wt_sync1' in msg else 'other'))",
+    );
+
+    let session_key = "feishu-zero-loss:ou_owner";
+    let task = ManagerTask {
+        task_id: "wt_sync1".to_string(),
+        provider_id: provider.id.clone(),
+        parent_session_key: session_key.to_string(),
+        worker_session_key: format!("{WORKER_SESSION_KEY_PREFIX}feishu-zero-loss:wt_sync1"),
+        name: "Zero Loss Task".to_string(),
+        role: ManagerTaskRole::Worker,
+        depth: 1,
+        runner_id: "mock".to_string(),
+        adapter: "custom".to_string(),
+        model: None,
+        reasoning_effort: None,
+        prompt: "p".to_string(),
+        work_dir: temp.path().display().to_string(),
+        source_repo_dir: None,
+        worktree_path: None,
+        worktree_branch: None,
+        device_selector: None,
+        device_name: None,
+        remote_call_id: None,
+        status: ManagerTaskStatus::Completed,
+        im_receive_id_type: Some("chat_id".to_string()),
+        im_receive_id: Some("oc_zero_loss".to_string()),
+        im_reply_to_message_id: None,
+        im_thread_id: None,
+        progress_card_message_id: None,
+        show_progress_card: false,
+        notify_parent: true,
+        pending_question: None,
+        latest_run_id: None,
+        summary: Some("All checks passed".to_string()),
+        error: None,
+        last_event_summary: Some("Completed".to_string()),
+        adopted_external_session_id: None,
+        created_at: now_ms(),
+        updated_at: now_ms(),
+        started_at: Some(now_ms()),
+        finished_at: Some(now_ms()),
+    };
+    service.manager_store.create_task(&task).unwrap();
+
+    // Simulate BOTH an active in-process Manager session AND a cross-process active runner.
+    let held_session = service
+        .agent_session_manager
+        .try_take_session(session_key)
+        .expect("hold manager session");
+    let _busy_tx = crate::im_gateway::external_cli::test_mark_worker_session_queued(session_key);
+    assert!(crate::im_gateway::external_cli::is_worker_session_active(
+        session_key
+    ));
+
+    std::env::set_var("BIFROST_MANAGER_CALLBACK_DEBOUNCE_MS", "30");
+    service
+        .manager_callbacks
+        .enqueue_task_event(Arc::clone(&service), &task)
+        .await;
+
+    // Wait past debounce while Manager turn is still active: callback MUST NOT fire early
+    // or touch `queue_manager`.
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    assert!(
+        captured
+            .lock()
+            .iter()
+            .all(|(p, _)| !p.ends_with("/im/v1/messages")),
+        "callback must wait while Manager session/runner is active"
+    );
+
+    // Simulate turn-end `clear_session()` right before `return_session` (the old race that
+    // wiped queued callbacks) AND clear the cross-process runner lock.
+    service.queue_manager.clear_session(session_key);
+    service.agent_session_manager.return_session(held_session);
+    crate::im_gateway::external_cli::test_clear_worker_session_queued(session_key);
+
+    // Callback must now execute cleanly and deliver Manager's reply to Feishu!
+    let mut delivered = false;
+    for _ in 0..200 {
+        if captured.lock().iter().any(|(path, body)| {
+            path.ends_with("/im/v1/messages")
+                && body["content"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .contains("MANAGER_SYNCED:wt_sync1")
+        }) {
+            delivered = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    std::env::remove_var("BIFROST_MANAGER_CALLBACK_DEBOUNCE_MS");
+    assert!(
+        delivered,
+        "Worker callback must not be lost after turn-end clear_session and must sync to Manager once idle"
+    );
+}
+
+#[tokio::test]
+async fn worker_send_defaults_to_steer_supports_queue_mode_and_full_lifecycle() {
+    let _guard = env_lock().lock().await;
+    let temp = tempfile::tempdir().expect("tempdir");
+    let service = Arc::new(ImGatewayService::new(temp.path()));
+    let provider = ImProviderConfig {
+        id: "feishu-life".to_string(),
+        provider_type: ImProviderType::Feishu,
+        display_name: "Feishu Lifecycle".to_string(),
+        enabled: true,
+        base_url: None,
+        app_id: None,
+        secret_ref: None,
+        owner_open_id: Some("ou_owner".to_string()),
+        event_connection_enabled: false,
+        event_types: Vec::new(),
+        agent_config: Some(ImProviderAgentConfig {
+            mode: Some(ImProviderAgentMode::Manager),
+            ..Default::default()
+        }),
+        created_at: now_ms(),
+        updated_at: now_ms(),
+    };
+    service.provider_store.add(provider.clone()).unwrap();
+    configure_mock_runner(
+        &service,
+        "import sys, time; msg = sys.stdin.buffer.read().decode('utf-8', errors='replace'); time.sleep(0.8 if 'SLOW_TURN' in msg else 0.05); print('OUT:' + msg.strip().splitlines()[-1])",
+    );
+
+    let (addr, _srv) = spawn_im_gateway_server(Arc::clone(&service)).await;
+    let work_dir = temp.path().display().to_string();
+
+    // 1. Spawn a slow worker task.
+    let (status, spawned) = http_json(
+        addr,
+        "POST",
+        "/_bifrost/api/im-gateway/manager/tasks/spawn",
+        Some(json!({
+            "prompt": "SLOW_TURN initial",
+            "name": "Queue & Lifecycle Worker",
+            "providerId": "feishu-life",
+            "workDir": work_dir,
+            "silent": true,
+            "notifyParent": false
+        })),
+    )
+    .await;
+    assert_eq!(status, 202);
+    let task_id = spawned["task"]["taskId"].as_str().unwrap().to_string();
+
+    // 2. Default `send` (mode omitted => steer) while running on non-steerable custom runner
+    // must return 409 Conflict with a `--mode queue` hint (confirming default is Steer, not Queue).
+    let (steer_status, steer_body) = http_json(
+        addr,
+        "POST",
+        &format!("/_bifrost/api/im-gateway/manager/tasks/{task_id}/send"),
+        Some(json!({ "message": "try steer" })),
+    )
+    .await;
+    assert_eq!(steer_status, 409);
+    assert!(steer_body["error"]
+        .as_str()
+        .unwrap_or_default()
+        .contains("--mode queue"));
+
+    // 3. Explicit `mode: "queue"` while running enqueues the follow-up and runs it automatically
+    // as soon as the initial turn finishes!
+    let (q_status, q_body) = http_json(
+        addr,
+        "POST",
+        &format!("/_bifrost/api/im-gateway/manager/tasks/{task_id}/send"),
+        Some(json!({
+            "message": "QUEUED_SECOND_TURN",
+            "mode": "queue",
+            "model": "gpt-5.4",
+            "reasoningEffort": "high"
+        })),
+    )
+    .await;
+    assert_eq!(q_status, 202);
+    assert_eq!(q_body["delivery"], "queued");
+    assert_eq!(q_body["queuePosition"], 1);
+
+    let (get_status, get_body) = http_json(
+        addr,
+        "GET",
+        &format!("/_bifrost/api/im-gateway/manager/tasks/{task_id}"),
+        None,
+    )
+    .await;
+    assert_eq!(get_status, 200);
+    assert_eq!(get_body["queuedFollowUpCount"], 1);
+
+    // Wait for both turns to complete sequentially.
+    let mut completed = None;
+    for _ in 0..200 {
+        let (_, body) = http_json(
+            addr,
+            "GET",
+            &format!("/_bifrost/api/im-gateway/manager/tasks/{task_id}"),
+            None,
+        )
+        .await;
+        if body["task"]["status"] == "completed" {
+            completed = Some(body["task"].clone());
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let completed = completed.expect("queued follow-up turn must run and complete");
+    assert!(
+        completed["summary"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("QUEUED_SECOND_TURN"),
+        "expected queued follow-up summary, got {:?}",
+        completed["summary"]
+    );
+    assert_eq!(completed["model"], "gpt-5.4");
+    assert_eq!(completed["reasoningEffort"], "high");
+
+    // 4. Retry finished worker via POST /tasks/{id}/retry.
+    let (retry_status, retry_body) = http_json(
+        addr,
+        "POST",
+        &format!("/_bifrost/api/im-gateway/manager/tasks/{task_id}/retry"),
+        Some(json!({ "prompt": "RETRIED_TURN_OK" })),
+    )
+    .await;
+    assert_eq!(retry_status, 202);
+    assert_eq!(retry_body["delivery"], "retried");
+
+    let mut retried_done = false;
+    for _ in 0..150 {
+        let (_, body) = http_json(
+            addr,
+            "GET",
+            &format!("/_bifrost/api/im-gateway/manager/tasks/{task_id}"),
+            None,
+        )
+        .await;
+        if body["task"]["status"] == "completed"
+            && body["task"]["summary"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("RETRIED_TURN_OK")
+        {
+            retried_done = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(
+        retried_done,
+        "retried worker must complete with new summary"
+    );
+
+    // 5. Stop clears queued follow-ups on a running worker.
+    let (_, spawned2) = http_json(
+        addr,
+        "POST",
+        "/_bifrost/api/im-gateway/manager/tasks/spawn",
+        Some(json!({
+            "prompt": "SLOW_TURN to stop",
+            "name": "Stoppable Worker",
+            "providerId": "feishu-life",
+            "workDir": work_dir,
+            "silent": true,
+            "notifyParent": false
+        })),
+    )
+    .await;
+    let task2_id = spawned2["task"]["taskId"].as_str().unwrap().to_string();
+    let (q2_status, _) = http_json(
+        addr,
+        "POST",
+        &format!("/_bifrost/api/im-gateway/manager/tasks/{task2_id}/send"),
+        Some(json!({ "message": "SHOULD_NOT_RUN", "mode": "queue" })),
+    )
+    .await;
+    assert_eq!(q2_status, 202);
+
+    // Deleting an active task without force must return 409 Conflict.
+    let (del_conflict, _) = http_json(
+        addr,
+        "DELETE",
+        &format!("/_bifrost/api/im-gateway/manager/tasks/{task2_id}"),
+        None,
+    )
+    .await;
+    assert_eq!(del_conflict, 409);
+
+    let (stop_status, stop_body) = http_json(
+        addr,
+        "POST",
+        &format!("/_bifrost/api/im-gateway/manager/tasks/{task2_id}/stop"),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(stop_status, 200);
+    assert_eq!(stop_body["clearedQueuedCount"], 1);
+    assert_eq!(stop_body["task"]["status"], "stopped");
+
+    // 6. Batch archive all finished tasks, then physically delete one.
+    let (batch_status, batch_body) = http_json(
+        addr,
+        "POST",
+        "/_bifrost/api/im-gateway/manager/tasks/archive-finished",
+        Some(json!({ "providerId": "feishu-life" })),
+    )
+    .await;
+    assert_eq!(batch_status, 200);
+    assert_eq!(batch_body["archivedCount"], 2);
+
+    let (del_status, del_body) = http_json(
+        addr,
+        "DELETE",
+        &format!("/_bifrost/api/im-gateway/manager/tasks/{task_id}"),
+        None,
+    )
+    .await;
+    assert_eq!(del_status, 200);
+    assert_eq!(del_body["success"], true);
+    let (after_del_status, _) = http_json(
+        addr,
+        "GET",
+        &format!("/_bifrost/api/im-gateway/manager/tasks/{task_id}"),
+        None,
+    )
+    .await;
+    assert_eq!(after_del_status, 404);
+}
+
+#[tokio::test]
+async fn feishu_doc_and_base_comment_mention_end_to_end_receive_hydrate_and_reply() {
+    use crate::im_gateway::feishu::{normalize_feishu_event, DOC_COMMENT_NOTICE_EVENT_TYPE};
+
+    let _guard = env_lock().lock().await;
+    std::env::set_var("BIFROST_E2E_ALLOW_FEISHU_LOOPBACK_BASE_URL", "1");
+
+    // 1. Verify raw `drive.notice.comment_add_v1` normalization for both docx (nested notice_meta)
+    // and bitable/Base (top-level file_token + notice_meta.is_mentioned).
+    let raw_docx = json!({
+        "schema": "2.0",
+        "header": {
+            "event_id": "ev_doc_comment_1",
+            "event_type": "drive.notice.comment_add_v1",
+            "create_time": "1798116991000"
+        },
+        "event": {
+            "comment_id": "7722853629824093424",
+            "reply_id": "7722853672702479600",
+            "file_token": "SHxgd1WADoS5CVxMUccczTnLnfg",
+            "file_type": "docx",
+            "notice_meta": {
+                "notice_type": "add_reply",
+                "is_mentioned": false,
+                "from_user_type": "user",
+                "from_user_id": { "open_id": "ou_human_1" },
+                "to_user_id": { "open_id": "ou_bot_self" }
+            }
+        }
+    });
+    let mut docx_event = normalize_feishu_event(&raw_docx, "feishu-doc").expect("normalize docx");
+    assert_eq!(docx_event.event_type, DOC_COMMENT_NOTICE_EVENT_TYPE);
+    assert_eq!(docx_event.source.chat_type.as_deref(), Some("doc_comment"));
+
+    let raw_base = json!({
+        "schema": "2.0",
+        "header": {
+            "event_id": "ev_base_comment_1",
+            "event_type": "drive.notice.comment_add_v1"
+        },
+        "event": {
+            "comment_id": "cmt_base_1",
+            "reply_id": "rep_base_1",
+            "is_mentioned": true,
+            "notice_meta": {
+                "file_token": "basenBaseToken123",
+                "file_type": "bitable",
+                "notice_type": "add_comment",
+                "from_user_type": "user",
+                "from_user_id": { "open_id": "ou_human_1" },
+                "to_user_id": { "open_id": "ou_bot_self" }
+            }
+        }
+    });
+    let base_event = normalize_feishu_event(&raw_base, "feishu-doc").expect("normalize bitable");
+    assert_eq!(
+        base_event
+            .message
+            .as_ref()
+            .and_then(|m| m.doc_comment.as_ref())
+            .map(|c| (c.file_type.as_str(), c.is_mentioned)),
+        Some(("bitable", true))
+    );
+
+    // 2. Spin up a mock Feishu Drive Comment server covering subscription, batch_query, reply,
+    // and full-document 1069302 fallback.
+    let calls: Arc<std::sync::Mutex<Vec<(String, String, Value)>>> =
+        Arc::new(std::sync::Mutex::new(Vec::new()));
+    let calls_srv = Arc::clone(&calls);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let feishu_addr = listener.local_addr().unwrap();
+    let _srv = tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = listener.accept().await else {
+                break;
+            };
+            let calls_conn = Arc::clone(&calls_srv);
+            tokio::spawn(async move {
+                let svc = service_fn(move |req: Request<Incoming>| {
+                    let calls_req = Arc::clone(&calls_conn);
+                    async move {
+                        let method = req.method().as_str().to_string();
+                        let path_and_query = req
+                            .uri()
+                            .path_and_query()
+                            .map(|pq| pq.as_str().to_string())
+                            .unwrap_or_else(|| req.uri().path().to_string());
+                        let bytes = req
+                            .into_body()
+                            .collect()
+                            .await
+                            .map(|c| c.to_bytes())
+                            .unwrap_or_default();
+                        let payload: Value =
+                            serde_json::from_slice(&bytes).unwrap_or_else(|_| json!({}));
+                        calls_req.lock().unwrap().push((
+                            method.clone(),
+                            path_and_query.clone(),
+                            payload,
+                        ));
+
+                        let body = if path_and_query.contains("/auth/v3/tenant_access_token") {
+                            json!({"code": 0, "tenant_access_token": "tok_doc", "expire": 7200})
+                        } else if path_and_query.contains("/bot/v3/info") {
+                            json!({"code": 0, "bot": {"open_id": "ou_bot_self", "app_name": "BifrostBot"}})
+                        } else if path_and_query.contains("/drive/v1/user/subscription") {
+                            json!({"code": 0, "msg": "success"})
+                        } else if path_and_query.contains("/comments/batch_query") {
+                            json!({
+                                "code": 0,
+                                "data": {
+                                    "items": [{
+                                        "comment_id": "7722853629824093424",
+                                        "user_id": "ou_human_1",
+                                        "is_whole": false,
+                                        "is_solved": false,
+                                        "quote": "新引擎命名为 Lean",
+                                        "reply_list": {
+                                            "replies": [
+                                                {
+                                                    "reply_id": "7722853629845048531",
+                                                    "user_id": "ou_human_1",
+                                                    "content": { "elements": [{ "type": "person", "person": { "user_id": "ou_bot_self" } }] }
+                                                },
+                                                {
+                                                    "reply_id": "7722853672702479600",
+                                                    "user_id": "ou_human_1",
+                                                    "content": { "elements": [{ "type": "text_run", "text_run": { "text": "你看看这个文档" } }] }
+                                                }
+                                            ]
+                                        }
+                                    }]
+                                }
+                            })
+                        } else if path_and_query.contains("/comments/cmt_whole/replies") {
+                            json!({"code": 1069302, "msg": "whole comment cannot reply"})
+                        } else if path_and_query.contains("/replies") {
+                            json!({"code": 0, "data": {"reply_id": "rep_bot_1"}})
+                        } else {
+                            json!({"code": 0, "data": {"comment_id": "cmt_bot_whole_1"}})
+                        };
+                        Ok::<_, std::convert::Infallible>(
+                            Response::builder()
+                                .status(StatusCode::OK)
+                                .header("content-type", "application/json")
+                                .body(Full::new(Bytes::from(body.to_string())))
+                                .unwrap(),
+                        )
+                    }
+                });
+                let _ = http1::Builder::new()
+                    .keep_alive(false)
+                    .serve_connection(TokioIo::new(stream), svc)
+                    .await;
+            });
+        }
+    });
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let service = Arc::new(ImGatewayService::new(temp.path()));
+    let provider = ImProviderConfig {
+        id: "feishu-doc".to_string(),
+        provider_type: ImProviderType::Feishu,
+        display_name: "Feishu Doc".to_string(),
+        enabled: true,
+        base_url: Some(format!("http://{feishu_addr}/open-apis")),
+        app_id: Some("cli_doc".to_string()),
+        secret_ref: Some("sec_doc".to_string()),
+        owner_open_id: Some("ou_human_1".to_string()),
+        event_connection_enabled: false,
+        event_types: Vec::new(),
+        agent_config: Some(ImProviderAgentConfig {
+            mode: Some(ImProviderAgentMode::Manager),
+            ..Default::default()
+        }),
+        created_at: now_ms(),
+        updated_at: now_ms(),
+    };
+    service.provider_store.add(provider.clone()).unwrap();
+    let client = service.provider_client(&provider);
+    let feishu = client.feishu().expect("feishu client");
+
+    // Verify startup subscription API.
+    feishu
+        .subscribe_drive_comment_notices(&provider)
+        .await
+        .expect("subscribe drive.notice.comment_add_v1");
+
+    // Verify bot-self-loop protection drops bot-authored comment notices.
+    let mut self_event = docx_event.clone();
+    self_event.source.user_id = Some("ou_bot_self".to_string());
+    assert!(
+        prepare_feishu_doc_comment_dispatch(&client, &provider, &mut self_event)
+            .await
+            .is_none()
+    );
+
+    // Verify follow-up reply in a thread where @bot appeared in reply #1 triggers hydration!
+    let dispatch = prepare_feishu_doc_comment_dispatch(&client, &provider, &mut docx_event)
+        .await
+        .expect("follow-up reply in @bot comment thread must trigger");
+    assert_eq!(
+        dispatch.session_key,
+        "im:feishu-doc:doc:docx:SHxgd1WADoS5CVxMUccczTnLnfg:7722853629824093424"
+    );
+    assert!(dispatch.message_text.contains("新引擎命名为 Lean"));
+    assert!(dispatch.message_text.contains("你看看这个文档"));
+
+    // Verify Manager natural reply writes directly back to the exact comment thread!
+    let reply_id = send_manager_natural_reply_from_work_dir(
+        &client,
+        &provider,
+        &docx_event,
+        "已看完 Lean 流程引擎章节，整体结构清晰。",
+        &service.message_log_store,
+        None,
+    )
+    .await;
+    assert_eq!(reply_id.as_deref(), Some("rep_bot_1"));
+    assert!(calls.lock().unwrap().iter().any(|(m, p, b)| {
+        m == "POST"
+            && p.contains(
+                "/drive/v1/files/SHxgd1WADoS5CVxMUccczTnLnfg/comments/7722853629824093424/replies",
+            )
+            && p.contains("file_type=docx")
+            && b["content"]["elements"][0]["text_run"]["text"]
+                == "已看完 Lean 流程引擎章节，整体结构清晰。"
+    }));
+
+    // Verify full-document comment (1069302) falls back to creating a new comment on bitable/docx!
+    let fallback_res = feishu
+        .reply_drive_comment(
+            &provider,
+            "basenBaseToken123",
+            "bitable",
+            "cmt_whole",
+            "多维表格全文评论回复",
+            false,
+        )
+        .await
+        .expect("1069302 fallback");
+    assert_eq!(fallback_res.message_id.as_deref(), Some("cmt_bot_whole_1"));
+
+    // Verify direct is_whole=true skips /replies and posts to /comments directly,
+    // plus send_agent_reply routes doc_comment events directly to Drive Comment API
+    // and outbound context includes doc_comment instructions.
+    let direct_whole = feishu
+        .reply_drive_comment(
+            &provider,
+            "SHxgd1WADoS5CVxMUccczTnLnfg",
+            "docx",
+            "cmt_whole_direct",
+            "全文评论直发",
+            true,
+        )
+        .await
+        .expect("is_whole direct comment");
+    assert_eq!(direct_whole.message_id.as_deref(), Some("cmt_bot_whole_1"));
+
+    let outbound_ctx =
+        build_im_agent_outbound_context_with_manager(&client, &provider, &docx_event, None);
+    assert!(outbound_ctx.contains("Conversation kind: doc_comment"));
+    assert!(outbound_ctx.contains("Document Comment Thread Context"));
+    assert!(outbound_ctx.contains("SHxgd1WADoS5CVxMUccczTnLnfg"));
+
+    send_agent_reply(
+        &client,
+        &provider,
+        &docx_event,
+        "普通回复也走评论线程",
+        &service.message_log_store,
+    )
+    .await;
+
+    // Verify sender_type="bot" loop guard drops bot-authored doc comment notices.
+    let mut bot_type_event = docx_event.clone();
+    bot_type_event.source.sender_type = Some("bot".to_string());
+    assert!(
+        prepare_feishu_doc_comment_dispatch(&client, &provider, &mut bot_type_event)
+            .await
+            .is_none()
+    );
+
+    // Verify doc comment event loop runs end-to-end through run_event_loop_with_options!
+    configure_mock_runner(
+        &service,
+        "import sys; msg = sys.stdin.buffer.read().decode('utf-8', errors='replace'); print('DOC_REPLY_OK:' + ('Lean' if 'Lean' in msg else 'none'))",
+    );
+    let (ev_tx, ev_rx) = mpsc::unbounded_channel();
+    let loop_handle = tokio::spawn(run_event_loop_with_options(
+        ev_rx,
+        service.provider_client(&provider),
+        provider.clone(),
+        Arc::clone(&service.event_store),
+        Arc::clone(&service.message_log_store),
+        Arc::clone(&service.group_context_store),
+        Arc::clone(&service.feishu_group_permission_store),
+        Arc::clone(&service.route_store),
+        Arc::clone(&service.provider_store),
+        Arc::clone(&service.agent_config_store),
+        Arc::clone(&service.schedule_store),
+        Arc::clone(&service.scheduler),
+        Arc::clone(&service.target_store),
+        Arc::clone(&service.connection_manager),
+        Arc::clone(&service.agent_session_manager),
+        Arc::clone(&service.external_cli_config_store),
+        Arc::clone(&service.queue_manager),
+        Arc::clone(&service.progress_registry),
+        EventLoopOptions {
+            send_online_notification: false,
+            manager_context: Some(EventLoopManagerContext {
+                data_dir: temp.path().to_path_buf(),
+                proxy_port: None,
+                manager_store: Arc::clone(&service.manager_store),
+                service: Some(Arc::clone(&service)),
+            }),
+        },
+    ));
+    let mut fresh_docx = normalize_feishu_event(&raw_docx, "feishu-doc").expect("normalize");
+    fresh_docx.event_id = "ev_doc_loop_1".to_string();
+    ev_tx.send(fresh_docx).unwrap();
+    drop(ev_tx);
+    tokio::time::timeout(Duration::from_secs(15), loop_handle)
+        .await
+        .expect("doc event loop finished")
+        .expect("doc event loop ok");
+    assert!(calls.lock().unwrap().iter().any(|(m, p, b)| {
+        m == "POST"
+            && p.contains("/comments/7722853629824093424/replies")
+            && b["content"]["elements"][0]["text_run"]["text"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("DOC_REPLY_OK:Lean")
+    }));
+}
+
+#[tokio::test]
+async fn manager_lifecycle_edge_errors_and_doc_comment_error_paths_are_handled_cleanly() {
+    let _guard = env_lock().lock().await;
+    std::env::set_var("BIFROST_E2E_ALLOW_FEISHU_LOOPBACK_BASE_URL", "1");
+    let temp = tempfile::tempdir().expect("tempdir");
+
+    // 1. Mock Feishu error + paginated replies + docs_link + non-mentioned comment thread.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let feishu_addr = listener.local_addr().unwrap();
+    let _srv = tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let svc = service_fn(move |req: Request<Incoming>| async move {
+                    let pq = req
+                        .uri()
+                        .path_and_query()
+                        .map(|v| v.as_str().to_string())
+                        .unwrap_or_default();
+                    let _ = req.into_body().collect().await;
+                    let body = if pq.contains("/auth/v3/tenant_access_token") {
+                        json!({"code": 0, "tenant_access_token": "tok_err", "expire": 7200})
+                    } else if pq.contains("/bot/v3/info") {
+                        json!({"code": 0, "bot": {"open_id": "ou_bot_self", "app_name": "BifrostBot"}})
+                    } else if pq.contains("/drive/v1/user/subscription") {
+                        json!({"code": 99991672, "msg": "missing scope docs:document.comment:read"})
+                    } else if pq.contains("/files/doc_paged/comments/batch_query") {
+                        json!({
+                            "code": 0,
+                            "data": {
+                                "items": [{
+                                    "comment_id": "c_paged",
+                                    "user_id": "ou_human_1",
+                                    "is_whole": false,
+                                    "has_more": true,
+                                    "reply_list": { "replies": [] }
+                                }]
+                            }
+                        })
+                    } else if pq.contains("/files/doc_paged/comments/c_paged/replies") {
+                        json!({
+                            "code": 0,
+                            "data": {
+                                "items": [{
+                                    "reply_id": "r_paged_1",
+                                    "user_id": "ou_human_1",
+                                    "content": {
+                                        "elements": [
+                                            {"type": "person", "person": {"user_id": "ou_other"}},
+                                            {"type": "docs_link", "docs_link": {"url": "https://example.larkoffice.com/docx/abc"}},
+                                            {"type": "text_run", "text_run": {"text": " 看下这个"}}
+                                        ]
+                                    }
+                                }]
+                            }
+                        })
+                    } else if pq.contains("/files/doc_empty/comments/batch_query") {
+                        json!({
+                            "code": 0,
+                            "data": {
+                                "items": [{
+                                    "comment_id": "c_empty",
+                                    "user_id": "ou_human_1",
+                                    "is_whole": false,
+                                    "reply_list": {
+                                        "replies": [{
+                                            "reply_id": "r_empty_1",
+                                            "user_id": "ou_human_1",
+                                            "content": {
+                                                "elements": [
+                                                    {"type": "person", "person": {"user_id": "ou_bot_self"}}
+                                                ]
+                                            }
+                                        }]
+                                    }
+                                }]
+                            }
+                        })
+                    } else if pq.contains("/comments/batch_query") {
+                        json!({"code": 1069001, "msg": "permission denied"})
+                    } else {
+                        json!({"code": 1069002, "msg": "reply forbidden"})
+                    };
+                    Ok::<_, std::convert::Infallible>(
+                        Response::builder()
+                            .status(StatusCode::OK)
+                            .header("content-type", "application/json")
+                            .body(Full::new(Bytes::from(body.to_string())))
+                            .unwrap(),
+                    )
+                });
+                let _ = http1::Builder::new()
+                    .keep_alive(false)
+                    .serve_connection(TokioIo::new(stream), svc)
+                    .await;
+            });
+        }
+    });
+
+    let service = Arc::new(ImGatewayService::new(temp.path()));
+    let provider = ImProviderConfig {
+        id: "feishu-edge2".to_string(),
+        provider_type: ImProviderType::Feishu,
+        display_name: "Feishu Edge2".to_string(),
+        enabled: true,
+        base_url: Some(format!("http://{feishu_addr}/open-apis")),
+        app_id: Some("cli_edge2".to_string()),
+        secret_ref: Some("sec_edge2".to_string()),
+        owner_open_id: Some("ou_human_1".to_string()),
+        event_connection_enabled: false,
+        event_types: Vec::new(),
+        agent_config: Some(ImProviderAgentConfig {
+            mode: Some(ImProviderAgentMode::Manager),
+            ..Default::default()
+        }),
+        created_at: now_ms(),
+        updated_at: now_ms(),
+    };
+    service.provider_store.add(provider.clone()).unwrap();
+    let client = service.provider_client(&provider);
+    let feishu = client.feishu().unwrap();
+
+    // Subscription error, comment fetch error, reply error, and whole-comment error branches.
+    assert!(feishu
+        .subscribe_drive_comment_notices(&provider)
+        .await
+        .is_err());
+    assert!(feishu
+        .fetch_drive_comment(&provider, "doc_denied", "docx", "c_err")
+        .await
+        .is_err());
+    assert!(feishu
+        .reply_drive_comment(&provider, "doc_denied", "docx", "c_err", "hi", false)
+        .await
+        .is_err());
+    assert!(feishu
+        .reply_drive_comment(&provider, "doc_denied", "docx", "c_err", "hi", true)
+        .await
+        .is_err());
+
+    // Paginated reply fetch with docs_link + non-mentioned thread must NOT trigger.
+    let mut non_mentioned = ImEvent {
+        event_id: "ev_nm".to_string(),
+        provider_id: provider.id.clone(),
+        provider_type: ImProviderType::Feishu,
+        event_type: crate::im_gateway::feishu::DOC_COMMENT_NOTICE_EVENT_TYPE.to_string(),
+        source: ImEventSource {
+            chat_id: Some("doc:sheet:doc_paged:c_paged".to_string()),
+            chat_type: Some("doc_comment".to_string()),
+            user_id: Some("ou_human_1".to_string()),
+            sender_type: Some("user".to_string()),
+            message_id: Some("r_paged_1".to_string()),
+            ..Default::default()
+        },
+        message: Some(ImEventMessage {
+            raw_type: Some("doc_comment".to_string()),
+            doc_comment: Some(crate::im_gateway::types::ImDocCommentContext {
+                file_token: "doc_paged".to_string(),
+                file_type: "sheet".to_string(),
+                comment_id: "c_paged".to_string(),
+                reply_id: Some("r_paged_1".to_string()),
+                notice_type: Some("add_reply".to_string()),
+                is_mentioned: false,
+                is_whole: false,
+                to_open_id: Some("ou_bot_self".to_string()),
+                quote: None,
+            }),
+            ..Default::default()
+        }),
+        received_at: now_ms(),
+        raw_digest: None,
+    };
+    assert!(
+        prepare_feishu_doc_comment_dispatch(&client, &provider, &mut non_mentioned)
+            .await
+            .is_none()
+    );
+
+    // Pure @bot mention with no text still triggers with helpful fallback prompt.
+    let mut pure_mention = non_mentioned.clone();
+    if let Some(dc) = pure_mention
+        .message
+        .as_mut()
+        .and_then(|m| m.doc_comment.as_mut())
+    {
+        dc.file_token = "doc_empty".to_string();
+        dc.file_type = "slides".to_string();
+        dc.comment_id = "c_empty".to_string();
+        dc.reply_id = Some("r_empty_1".to_string());
+        dc.is_mentioned = true;
+    }
+    let prepared = prepare_feishu_doc_comment_dispatch(&client, &provider, &mut pure_mention)
+        .await
+        .expect("pure @bot mention must trigger");
+    assert!(prepared.message_text.contains("暂未附加额外文字"));
+
+    // Failed doc comment reply logs failed status cleanly without panicking.
+    let failed_reply = send_manager_natural_reply_from_work_dir(
+        &client,
+        &provider,
+        &pure_mention,
+        "reply will fail",
+        &service.message_log_store,
+        None,
+    )
+    .await;
+    assert!(failed_reply.is_none());
+
+    // 2. Lifecycle HTTP error & force-delete paths.
+    let (addr, _mgr_srv) = spawn_im_gateway_server(Arc::clone(&service)).await;
+    configure_mock_runner(
+        &service,
+        "import sys, time; sys.stdin.buffer.read(); time.sleep(0.6); print('ok')",
+    );
+    let (s, body) = http_json(
+        addr,
+        "POST",
+        "/_bifrost/api/im-gateway/manager/tasks/spawn",
+        Some(json!({
+            "prompt": "work",
+            "providerId": "feishu-edge2",
+            "workDir": temp.path().display().to_string(),
+            "silent": true,
+            "notifyParent": false
+        })),
+    )
+    .await;
+    assert_eq!(s, 202);
+    let tid = body["task"]["taskId"].as_str().unwrap().to_string();
+
+    // Retry while running -> 409; retry missing -> 404; delete missing -> 404.
+    let (r_conflict, _) = http_json(
+        addr,
+        "POST",
+        &format!("/_bifrost/api/im-gateway/manager/tasks/{tid}/retry"),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(r_conflict, 409);
+    let (r_missing, _) = http_json(
+        addr,
+        "POST",
+        "/_bifrost/api/im-gateway/manager/tasks/wt_missing/retry",
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(r_missing, 404);
+    let (d_missing, _) = http_json(
+        addr,
+        "DELETE",
+        "/_bifrost/api/im-gateway/manager/tasks/wt_missing",
+        None,
+    )
+    .await;
+    assert_eq!(d_missing, 404);
+
+    // Force-delete active task stops and deletes it cleanly!
+    let (d_force, d_body) = http_json(
+        addr,
+        "DELETE",
+        &format!("/_bifrost/api/im-gateway/manager/tasks/{tid}?force=true"),
+        None,
+    )
+    .await;
+    assert_eq!(d_force, 200);
+    assert_eq!(d_body["success"], true);
+
+    // Exercise `/uir_answer` invalid option index & expired prompt_id branches in event_loop.
+    let (ev_tx, ev_rx) = mpsc::unbounded_channel();
+    let loop_handle = tokio::spawn(run_event_loop_with_options(
+        ev_rx,
+        service.provider_client(&provider),
+        provider.clone(),
+        Arc::clone(&service.event_store),
+        Arc::clone(&service.message_log_store),
+        Arc::clone(&service.group_context_store),
+        Arc::clone(&service.feishu_group_permission_store),
+        Arc::clone(&service.route_store),
+        Arc::clone(&service.provider_store),
+        Arc::clone(&service.agent_config_store),
+        Arc::clone(&service.schedule_store),
+        Arc::clone(&service.scheduler),
+        Arc::clone(&service.target_store),
+        Arc::clone(&service.connection_manager),
+        Arc::clone(&service.agent_session_manager),
+        Arc::clone(&service.external_cli_config_store),
+        Arc::clone(&service.queue_manager),
+        Arc::clone(&service.progress_registry),
+        EventLoopOptions {
+            send_online_notification: false,
+            manager_context: None,
+        },
+    ));
+    ev_tx
+        .send(ImEvent {
+            event_id: "ev_uir_expired".to_string(),
+            provider_id: provider.id.clone(),
+            provider_type: ImProviderType::Feishu,
+            event_type: "message.receive".to_string(),
+            source: ImEventSource {
+                chat_id: Some("oc_edge2".to_string()),
+                chat_type: Some("p2p".to_string()),
+                user_id: Some("ou_human_1".to_string()),
+                message_id: Some("om_uir_exp".to_string()),
+                ..Default::default()
+            },
+            message: Some(ImEventMessage {
+                text: "/uir_answer missing_prompt 0".to_string(),
+                raw_type: Some("interactive_callback".to_string()),
+                ..Default::default()
+            }),
+            received_at: now_ms(),
+            raw_digest: None,
+        })
+        .unwrap();
+    drop(ev_tx);
+    tokio::time::timeout(Duration::from_secs(10), loop_handle)
+        .await
+        .expect("uir edge loop finished")
+        .expect("uir edge loop ok");
+}

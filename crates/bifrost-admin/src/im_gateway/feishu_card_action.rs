@@ -102,7 +102,7 @@ pub(crate) fn build_feishu_choice_card(
     serde_json::json!({
         "schema": "2.0",
         "config": {
-            "width_mode": "fill",
+            "width_mode": "default",
             "update_multi": true
         },
         "body": {
@@ -155,6 +155,28 @@ pub(super) fn handle_ws_message(text: &str, provider_id: &str, sink: &EventSink)
             );
         }
     }
+}
+
+pub(crate) fn build_feishu_choice_card_settled(
+    markdown: &str,
+    selected_label: &str,
+) -> serde_json::Value {
+    let summary = crate::im_gateway::markdown_converter::convert_to_feishu_markdown(markdown);
+    let settled = format!("{summary}\n\n✅ 已选择：**{}**", selected_label.trim());
+    serde_json::json!({
+        "schema": "2.0",
+        "config": {
+            "width_mode": "default",
+            "update_multi": true
+        },
+        "body": {
+            "elements": [{
+                "tag": "markdown",
+                "content": settled,
+                "element_id": "choice_summary"
+            }]
+        }
+    })
 }
 
 pub(crate) fn normalize_feishu_card_action(
@@ -232,7 +254,7 @@ pub(crate) fn normalize_feishu_card_action(
         .ok_or_else(|| "card action is missing event.context".to_string())?;
     let open_chat_id = non_empty_string(context.get("open_chat_id"))
         .ok_or_else(|| "card action is missing event.context.open_chat_id".to_string())?;
-    non_empty_string(context.get("open_message_id"))
+    let open_message_id = non_empty_string(context.get("open_message_id"))
         .ok_or_else(|| "card action is missing event.context.open_message_id".to_string())?;
 
     validate_slash_choice_value(&value, provider_id, operator_id, &open_chat_id, now_ms)?;
@@ -256,6 +278,7 @@ pub(crate) fn normalize_feishu_card_action(
             text: command,
             raw_type: Some("interactive_callback".to_string()),
             raw_content: Some(raw_payload),
+            parent_id: Some(open_message_id),
             ..ImEventMessage::default()
         }),
         received_at: now_ms,
@@ -302,7 +325,20 @@ pub(crate) fn is_allowed_choice_command(command: &str) -> bool {
     let Some(argument) = parts.next() else {
         return false;
     };
-    if parts.next().is_some() {
+    if let Some(third) = parts.next() {
+        if parts.next().is_some() {
+            return false;
+        }
+        if name.eq_ignore_ascii_case("/manager_choice") || name.eq_ignore_ascii_case("/uir_answer")
+        {
+            let valid_id = !argument.is_empty()
+                && argument.len() <= 64
+                && argument
+                    .chars()
+                    .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-'));
+            let valid_index = third.parse::<usize>().is_ok_and(|idx| idx < 20);
+            return valid_id && valid_index;
+        }
         return false;
     }
 
@@ -658,6 +694,13 @@ mod tests {
         handle_ws_message("not-json", "feishu-main", &sink);
         handle_ws_message(r#"{"type":"pong"}"#, "feishu-main", &sink);
         assert!(events.try_recv().is_err());
+
+        assert!(is_allowed_choice_command("/manager_choice wt_abc123 0"));
+        assert!(is_allowed_choice_command("/manager_choice wt_abc123 19"));
+        assert!(!is_allowed_choice_command("/manager_choice wt_abc123 20"));
+        assert!(!is_allowed_choice_command("/manager_choice ../escape 0"));
+        assert!(!is_allowed_choice_command("/manager_choice wt_1 0 extra"));
+        assert!(!is_allowed_choice_command("/unknown wt_1 0"));
     }
 
     #[test]

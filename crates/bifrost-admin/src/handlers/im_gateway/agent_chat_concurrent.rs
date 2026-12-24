@@ -2,6 +2,7 @@ use super::*;
 
 /// Handle an inbound event while an external runner is active.
 #[allow(clippy::too_many_arguments)]
+#[cfg_attr(not(test), allow(dead_code))]
 pub(super) async fn handle_concurrent_event_during_chat(
     event: &ImEvent,
     provider: &ImProviderConfig,
@@ -18,6 +19,44 @@ pub(super) async fn handle_concurrent_event_during_chat(
     external_cli_config_store: &Arc<crate::im_gateway::external_cli::ExternalCliConfigStore>,
     active_session_default_mode: BusyMessageDefaultMode,
 ) {
+    handle_concurrent_event_during_chat_with_manager(
+        event,
+        provider,
+        active_session_key,
+        queue_manager,
+        client,
+        message_log_store,
+        agent_session_manager,
+        progress_registry,
+        agent_config_store,
+        provider_store,
+        event_store,
+        group_context_store,
+        external_cli_config_store,
+        active_session_default_mode,
+        None,
+    )
+    .await;
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn handle_concurrent_event_during_chat_with_manager(
+    event: &ImEvent,
+    provider: &ImProviderConfig,
+    active_session_key: &str,
+    queue_manager: &Arc<SessionQueueManager>,
+    client: &ImProviderClient,
+    message_log_store: &Arc<ImMessageLogStore>,
+    agent_session_manager: &Arc<ImAgentSessionManager>,
+    progress_registry: &Arc<ImAgentProgressRegistry>,
+    agent_config_store: &Arc<ImAgentConfigStore>,
+    provider_store: &Arc<ImProviderStore>,
+    event_store: &Arc<ImEventStore>,
+    group_context_store: &Arc<ImGroupContextStore>,
+    external_cli_config_store: &Arc<crate::im_gateway::external_cli::ExternalCliConfigStore>,
+    active_session_default_mode: BusyMessageDefaultMode,
+    manager_context: Option<&EventLoopManagerContext>,
+) {
     handle_concurrent_event_during_chat_inner(
         event,
         provider,
@@ -33,6 +72,7 @@ pub(super) async fn handle_concurrent_event_during_chat(
         group_context_store,
         external_cli_config_store,
         active_session_default_mode,
+        manager_context,
     )
     .await;
     if !queue_manager.contains_event(&event.event_id) {
@@ -63,6 +103,7 @@ async fn handle_concurrent_event_during_chat_inner(
     group_context_store: &Arc<ImGroupContextStore>,
     external_cli_config_store: &Arc<crate::im_gateway::external_cli::ExternalCliConfigStore>,
     active_session_default_mode: BusyMessageDefaultMode,
+    manager_context: Option<&EventLoopManagerContext>,
 ) {
     let provider = provider_store
         .get(&event.provider_id)
@@ -71,13 +112,29 @@ async fn handle_concurrent_event_during_chat_inner(
         return;
     }
     let is_group_event = crate::im_gateway::group_context::is_feishu_group_event(event);
-    if provider.provider_type == ImProviderType::Feishu && !is_group_event {
+    let is_doc_comment_event = is_feishu_doc_comment_event(event);
+    if provider.provider_type == ImProviderType::Feishu && !is_group_event && !is_doc_comment_event
+    {
         if let Some(ref owner_id) = provider.owner_open_id {
             if event.source.user_id.as_deref().unwrap_or("") != owner_id {
                 return;
             }
         }
     }
+    let mut hydrated_doc_event: Option<ImEvent> = None;
+    let doc_dispatch = if is_doc_comment_event {
+        let mut cloned = event.clone();
+        let Some(prepared) =
+            prepare_feishu_doc_comment_dispatch(client, &provider, &mut cloned).await
+        else {
+            return;
+        };
+        hydrated_doc_event = Some(cloned);
+        Some(prepared)
+    } else {
+        None
+    };
+    let event = hydrated_doc_event.as_ref().unwrap_or(event);
     let message = match event.message.as_ref() {
         Some(message)
             if !message.text.trim().is_empty()
@@ -88,42 +145,75 @@ async fn handle_concurrent_event_during_chat_inner(
         }
         _ => return,
     };
-    let dispatch = if is_group_event {
-        match prepare_group_inbound_dispatch(
-            client,
-            &provider,
-            event,
-            group_context_store,
-            agent_session_manager.is_session_active(
-                &crate::im_gateway::group_context::build_group_session_key(
-                    &event.provider_id,
-                    event.source.chat_id.as_deref().unwrap_or_default(),
-                ),
-            ),
-        )
-        .await
-        {
-            Ok(GroupInboundDispatch::Dispatch(dispatch)) => *dispatch,
-            Ok(GroupInboundDispatch::Ambient) => {
-                if let Err(error) = event_store.add(event.clone()) {
-                    error!(error = %error, "failed to store concurrent ambient group event");
+    let matched_worker_anchor = if provider.is_manager_mode() && !is_doc_comment_event {
+        resolve_worker_anchor_for_event(manager_context, &provider.id, event)
+    } else {
+        None
+    };
+    let dispatch = if let Some(prepared) = doc_dispatch {
+        if let Err(error) = event_store.add(event.clone()) {
+            error!(error = %error, "failed to store concurrent Feishu doc comment event");
+        }
+        prepared
+    } else if is_group_event {
+        if let Some((ref worker_anchor, ref worker_task)) = matched_worker_anchor {
+            match prepare_group_worker_anchor_dispatch(
+                client,
+                &provider,
+                event,
+                group_context_store,
+                agent_session_manager,
+                worker_anchor,
+                worker_task,
+            )
+            .await
+            {
+                GroupInboundDispatch::Dispatch(dispatch) => *dispatch,
+                GroupInboundDispatch::Ambient => {
+                    if let Err(error) = event_store.add(event.clone()) {
+                        error!(error = %error, "failed to store concurrent ambient worker-thread group event");
+                    }
+                    return;
                 }
-                return;
+                GroupInboundDispatch::AddressedElsewhere => return,
             }
-            Ok(GroupInboundDispatch::AddressedElsewhere) => return,
-            Err(error) => {
-                if let Err(store_error) = event_store.add(event.clone()) {
-                    error!(error = %store_error, "failed to store rejected concurrent group trigger");
+        } else {
+            match prepare_group_inbound_dispatch(
+                client,
+                &provider,
+                event,
+                group_context_store,
+                agent_session_manager.is_session_active(
+                    &crate::im_gateway::group_context::build_group_session_key(
+                        &event.provider_id,
+                        event.source.chat_id.as_deref().unwrap_or_default(),
+                    ),
+                ),
+            )
+            .await
+            {
+                Ok(GroupInboundDispatch::Dispatch(dispatch)) => *dispatch,
+                Ok(GroupInboundDispatch::Ambient) => {
+                    if let Err(error) = event_store.add(event.clone()) {
+                        error!(error = %error, "failed to store concurrent ambient group event");
+                    }
+                    return;
                 }
-                send_agent_reply(
-                    client,
-                    &provider,
-                    event,
-                    &format!("无法准备本次群聊上下文：{error}"),
-                    message_log_store,
-                )
-                .await;
-                return;
+                Ok(GroupInboundDispatch::AddressedElsewhere) => return,
+                Err(error) => {
+                    if let Err(store_error) = event_store.add(event.clone()) {
+                        error!(error = %store_error, "failed to store rejected concurrent group trigger");
+                    }
+                    send_agent_reply(
+                        client,
+                        &provider,
+                        event,
+                        &format!("无法准备本次群聊上下文：{error}"),
+                        message_log_store,
+                    )
+                    .await;
+                    return;
+                }
             }
         }
     } else {
@@ -138,7 +228,10 @@ async fn handle_concurrent_event_during_chat_inner(
                 event.source.message_id.as_deref(),
                 message_log_store,
             ),
-            session_key: build_session_key(&event.provider_id, event.source.user_id.as_deref()),
+            session_key: matched_worker_anchor
+                .as_ref()
+                .map(|(anchor, _)| anchor.manager_session_key.clone())
+                .unwrap_or_else(|| session_key_for_provider_event(&provider, event)),
             group_turn_id: None,
             reset_group_context: false,
             direct_reply: None,
@@ -147,6 +240,9 @@ async fn handle_concurrent_event_during_chat_inner(
             referenced_images: Vec::new(),
             referenced_files: Vec::new(),
             attachment_notices: Vec::new(),
+            priority_worker_task_id: matched_worker_anchor
+                .as_ref()
+                .map(|(_, task)| task.task_id.clone()),
         }
     };
     if is_group_event {
@@ -270,14 +366,16 @@ async fn handle_concurrent_event_during_chat_inner(
         );
         match queued {
             Ok(_) => {
-                send_agent_reply(
-                    client,
-                    &provider,
-                    event,
-                    "⏳ 消息已排队，将在当前任务完成后处理。",
-                    message_log_store,
-                )
-                .await;
+                if !provider.is_manager_mode() {
+                    send_agent_reply(
+                        client,
+                        &provider,
+                        event,
+                        "⏳ 消息已排队，将在当前任务完成后处理。",
+                        message_log_store,
+                    )
+                    .await;
+                }
             }
             Err(error) => {
                 if let Some(turn_id) = group_turn_id.as_deref() {

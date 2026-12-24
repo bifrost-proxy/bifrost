@@ -35,6 +35,7 @@ fn group_event(
             root_id: None,
             parent_id: None,
             thread_id: None,
+            doc_comment: None,
         }),
         received_at,
         raw_digest: None,

@@ -13,10 +13,20 @@ enum OutboundReadiness {
     Unsupported,
 }
 
+#[cfg(test)]
 pub(super) fn build_im_agent_outbound_context(
     client: &ImProviderClient,
     provider: &ImProviderConfig,
     event: &ImEvent,
+) -> String {
+    build_im_agent_outbound_context_with_manager(client, provider, event, None)
+}
+
+pub(super) fn build_im_agent_outbound_context_with_manager(
+    client: &ImProviderClient,
+    provider: &ImProviderConfig,
+    event: &ImEvent,
+    manager_context: Option<&str>,
 ) -> String {
     let capabilities = client.channel_capabilities(provider);
     let target = agent_reply_target_ref(provider, event);
@@ -48,15 +58,41 @@ pub(super) fn build_im_agent_outbound_context(
         OutboundReadiness::Ready
     };
 
-    render_im_agent_outbound_context(provider, event, target.as_ref(), &capabilities, readiness)
+    render_im_agent_outbound_context_with_manager(
+        provider,
+        event,
+        target.as_ref(),
+        &capabilities,
+        readiness,
+        manager_context,
+    )
 }
 
+#[cfg(test)]
 fn render_im_agent_outbound_context(
     provider: &ImProviderConfig,
     event: &ImEvent,
     target: Option<&AgentReplyTargetRef>,
     capabilities: &ImChannelCapabilities,
     readiness: OutboundReadiness,
+) -> String {
+    render_im_agent_outbound_context_with_manager(
+        provider,
+        event,
+        target,
+        capabilities,
+        readiness,
+        None,
+    )
+}
+
+fn render_im_agent_outbound_context_with_manager(
+    provider: &ImProviderConfig,
+    event: &ImEvent,
+    target: Option<&AgentReplyTargetRef>,
+    capabilities: &ImChannelCapabilities,
+    readiness: OutboundReadiness,
+    manager_context: Option<&str>,
 ) -> String {
     let provider_id = safe_route_value(&provider.id);
     let receive_id_type = target.and_then(|target| safe_route_value(&target.receive_id_type));
@@ -129,13 +165,15 @@ fn render_im_agent_outbound_context(
     lines.extend([
         "Bifrost IM send forms supported by the CLI (the runtime capabilities above decide what this provider can actually deliver):".to_string(),
         "- text: --text <TEXT>".to_string(),
-        "- Markdown: --markdown <MARKDOWN> or --markdown-file <PATH>".to_string(),
+        "- rich post bubble (Feishu native post with Markdown): --post <MARKDOWN> or --post-file <PATH>".to_string(),
+        "- Markdown (interactive card): --markdown <MARKDOWN> or --markdown-file <PATH>".to_string(),
         "- image: --image/--image-file <PATH> or --image-key <KEY>".to_string(),
         "- file: --file <PATH> or --file-key <KEY>".to_string(),
         "- native card: --card-file <PATH> or --card-json <JSON>".to_string(),
         "- quick card builder: --card-title, --card-text, --card-image-file/--card-image-key, --card-image-alt".to_string(),
         "- video: use --file <PATH>; a provider with native video capability classifies the uploaded media. There is no --video flag.".to_string(),
-        "Content arguments are repeatable and are sent in command-line order.".to_string(),
+        "Content arguments are repeatable and are sent in command-line order. Choose `--text`, `--post`, `--markdown`/`--card-json`, `--image`, or `--file` autonomously based on the content.".to_string(),
+        "File/image delivery policy: Bifrost does NOT auto-extract or auto-send files from paths mentioned in your text replies. Whenever you want to deliver a local file or image to the chat, explicitly run `bifrost im send ... --file <PATH>` or `--image <PATH>`.".to_string(),
         "Destination forms are --owner, --target <ALIAS>, Feishu --chat-id <ID>, or generic --receive-id-type <TYPE> --receive-id <ID>. For this turn, preserve the exact provider and generic destination above.".to_string(),
     ]);
 
@@ -194,6 +232,28 @@ fn render_im_agent_outbound_context(
         );
     }
     lines.push("4. bifrost im provider list".to_string());
+    if let Some(doc_comment) = event
+        .message
+        .as_ref()
+        .and_then(|message| message.doc_comment.as_ref())
+    {
+        lines.extend([
+            "Document Comment Thread Context (Feishu Cloud Doc / Base):".to_string(),
+            format!(
+                "- Source document: file_type=`{}`, file_token=`{}`, comment_id=`{}`",
+                safe_inline_text(&doc_comment.file_type),
+                safe_inline_text(&doc_comment.file_token),
+                safe_inline_text(&doc_comment.comment_id),
+            ),
+            "- Your normal final response is automatically posted directly back as a reply inside this exact Feishu document/Base comment thread. Keep it concise, clear, and readable as plain text (Feishu document comments do not render IM cards). Do NOT call `bifrost im send` for the ordinary comment reply.".to_string(),
+        ]);
+    }
+    if let Some(manager_block) = manager_context
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        lines.push(manager_block.to_string());
+    }
     lines.extend([
         "After a send, inspect bundle status, every receipt, warnings/errors, and all failed items in partial_success. On failure, preserve the route, report the exact error, and never claim success.".to_string(),
         "[End Bifrost IM Outbound Context]".to_string(),
@@ -211,7 +271,9 @@ fn provider_type_name(provider_type: ImProviderType) -> &'static str {
 }
 
 fn conversation_kind(event: &ImEvent) -> &'static str {
-    if event
+    if is_feishu_doc_comment_event(event) {
+        "doc_comment"
+    } else if event
         .message
         .as_ref()
         .and_then(|message| message.thread_id.as_deref())

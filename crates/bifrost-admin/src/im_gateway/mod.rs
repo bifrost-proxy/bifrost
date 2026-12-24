@@ -6,6 +6,8 @@ pub mod external_cli;
 pub mod feishu;
 pub mod feishu_group_permission;
 pub mod group_context;
+pub mod manager_store;
+pub mod manager_workspace;
 pub mod markdown_converter;
 pub mod message_log_store;
 pub mod outbox_store;
@@ -32,6 +34,16 @@ pub use connection::ImConnectionManager;
 pub use event_store::ImEventStore;
 pub use feishu_group_permission::FeishuGroupPermissionStore;
 pub use group_context::ImGroupContextStore;
+pub use manager_store::{
+    ImManagerStore, ManagerTask, ManagerTaskEvent, ManagerTaskFilter, ManagerTaskRole,
+    ManagerTaskStatus, ManagerWorkerAnchor, PendingWorkerQuestion, MAX_MANAGER_DISPATCH_DEPTH,
+    WORKER_SESSION_KEY_PREFIX,
+};
+pub use manager_workspace::{
+    ensure_manager_workspace, inspect_manager_workspace, manager_worktrees_root,
+    resolve_manager_workspace_path, sanitize_provider_dir_name, validate_custom_manager_workspace,
+    ManagerWorkspaceInfo, ManagerWorkspaceMetadata,
+};
 pub use message_log_store::ImMessageLogStore;
 pub use outbox_store::{ImOutboxBegin, ImOutboxStore};
 pub use progress_card::{ImAgentProgressRegistry, ImProgressCardCapability};

@@ -310,6 +310,40 @@ pub(super) async fn handle_im_new_group_command(
         return true;
     }
 
+    if let Some(parsed_mode) = manager::parse_im_mode_command(trimmed) {
+        let reply = match parsed_mode {
+            Ok(manager::ImModeCommand::Show) => {
+                let mode = ctx.provider.effective_agent_mode();
+                format!(
+                    "当前 Provider `{}` 工作模式：`{}`\n使用 `/mode manager` 切换为 Agent Manager 模式，或 `/mode direct` 切换为直连模式。",
+                    ctx.provider.id,
+                    mode.as_str()
+                )
+            }
+            Ok(manager::ImModeCommand::Switch(target_mode)) => {
+                match persist_provider_agent_mode(ctx.provider_store, &ctx.provider.id, target_mode)
+                {
+                    Ok(_) => format!(
+                        "已将 Provider `{}` 切换为 `{}` 模式（与另一模式会话上下文保持隔离）。",
+                        ctx.provider.id,
+                        target_mode.as_str()
+                    ),
+                    Err(error) => format!("切换工作模式失败：{error}"),
+                }
+            }
+            Err(error) => error,
+        };
+        send_agent_reply(
+            ctx.client,
+            ctx.provider,
+            ctx.event,
+            &reply,
+            ctx.message_log_store,
+        )
+        .await;
+        return true;
+    }
+
     if handle_im_cwd_command(
         trimmed,
         session_key,

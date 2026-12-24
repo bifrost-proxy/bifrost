@@ -876,6 +876,7 @@ impl WeixinProvider {
                 root_id: None,
                 parent_id: None,
                 thread_id: None,
+                doc_comment: None,
             }),
             received_at: now_ms(),
             raw_digest: Some(truncate_chars(&raw_json, 2_000)),
@@ -2310,6 +2311,17 @@ impl ImProvider for WeixinProvider {
             receive_id_types: vec!["open_id".into()],
             parts: BTreeMap::from([
                 ("text".into(), native(None)),
+                (
+                    "post".into(),
+                    ImSendPartCapability {
+                        support: ImSendSupportLevel::Degraded,
+                        delivered_as: Some("text".into()),
+                        max_bytes: None,
+                        reason: Some(
+                            "Weixin renders rich post messages as readable plain text".to_string(),
+                        ),
+                    },
+                ),
                 (
                     "markdown".into(),
                     ImSendPartCapability {
