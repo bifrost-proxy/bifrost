@@ -1314,19 +1314,36 @@ async fn execute_local_worker_task(
                             let user_id = provider.owner_open_id.as_deref().unwrap_or_default();
                             if !chat_id.is_empty() {
                                 let client = service.provider_client(&provider);
+                                let chat_type = if task.parent_session_key.contains(":group:") {
+                                    "group"
+                                } else {
+                                    "p2p"
+                                };
                                 let prefix = format!(
                                     "**Worker 需要你的确认 · {} (`{}`)**",
                                     task.name, task.task_id
                                 );
+                                let reply_in_thread = task
+                                    .im_thread_id
+                                    .as_deref()
+                                    .map(str::trim)
+                                    .is_some_and(|v| !v.is_empty());
+                                let reply_to_message_id = task
+                                    .im_reply_to_message_id
+                                    .as_deref()
+                                    .map(str::trim)
+                                    .filter(|v| !v.is_empty());
                                 let card_msg_id = send_user_input_choice_card(
                                     &client,
                                     &provider,
                                     chat_id,
-                                    "p2p",
+                                    chat_type,
                                     user_id,
                                     &task.worker_session_key,
                                     Some(task.task_id.clone()),
                                     Some(&prefix),
+                                    reply_to_message_id,
+                                    reply_in_thread,
                                     &prompt,
                                     &service.message_log_store,
                                 )
@@ -2729,18 +2746,44 @@ async fn handle_task_ask(
                     updated_at: 0,
                 };
                 let client = service.provider_client(&provider);
-                if let Ok(result) = client
-                    .send_card(
-                        &provider,
-                        &target,
-                        card,
-                        SendOptions {
-                            msg_type: "interactive".to_string(),
-                            uuid: Some(uuid::Uuid::new_v4().to_string()),
-                        },
-                    )
-                    .await
-                {
+                let reply_in_thread = task
+                    .im_thread_id
+                    .as_deref()
+                    .map(str::trim)
+                    .is_some_and(|v| !v.is_empty());
+                let reply_to_message_id = task
+                    .im_reply_to_message_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|v| !v.is_empty());
+                let send_res = if let Some(reply_msg_id) = reply_to_message_id {
+                    client
+                        .send_reply_card_with_thread(
+                            &provider,
+                            &target,
+                            Some(reply_msg_id),
+                            reply_in_thread,
+                            card,
+                            SendOptions {
+                                msg_type: "interactive".to_string(),
+                                uuid: Some(uuid::Uuid::new_v4().to_string()),
+                            },
+                        )
+                        .await
+                } else {
+                    client
+                        .send_card(
+                            &provider,
+                            &target,
+                            card,
+                            SendOptions {
+                                msg_type: "interactive".to_string(),
+                                uuid: Some(uuid::Uuid::new_v4().to_string()),
+                            },
+                        )
+                        .await
+                };
+                if let Ok(result) = send_res {
                     if let Some(msg_id) = result.message_id {
                         choice_card_message_id = Some(msg_id.clone());
                         let _ = service
@@ -3196,6 +3239,8 @@ pub(super) fn render_manager_runtime_context(
     provider: &ImProviderConfig,
     session_key: &str,
     im_route: Option<(&str, &str)>,
+    thread_reply_to: Option<&str>,
+    thread_id: Option<&str>,
     default_target_work_dir: Option<&Path>,
     priority_worker_task: Option<&ManagerTask>,
 ) -> Option<String> {
@@ -3203,7 +3248,7 @@ pub(super) fn render_manager_runtime_context(
         return None;
     }
     let cli_prefix = resolve_manager_cli_prefix(service_data_dir, proxy_port);
-    let route_flags = match im_route {
+    let base_route_flags = match im_route {
         Some((kind, id)) if !kind.trim().is_empty() && !id.trim().is_empty() => {
             format!(
                 " --receive-id-type '{}' --receive-id '{}'",
@@ -3213,6 +3258,12 @@ pub(super) fn render_manager_runtime_context(
         }
         _ => String::new(),
     };
+    let send_thread_flags = thread_reply_to
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .map(|msg_id| format!(" --reply-to '{msg_id}' --reply-in-thread"))
+        .unwrap_or_default();
+    let route_flags = format!("{base_route_flags}{send_thread_flags}");
     let workspace_path = ensure_manager_workspace(service_data_dir, provider)
         .unwrap_or_else(|_| resolve_manager_workspace_path(service_data_dir, provider).0);
     let mut lines = vec![
@@ -3303,7 +3354,14 @@ pub(super) fn render_manager_runtime_context(
             .map(|owner| format!(" --receive-id-type 'open_id' --receive-id '{owner}'"))
             .unwrap_or_default()
     } else {
-        route_flags.clone()
+        let mut flags = base_route_flags.clone();
+        if let Some(reply_id) = thread_reply_to.map(str::trim).filter(|v| !v.is_empty()) {
+            flags.push_str(&format!(" --reply-to '{reply_id}'"));
+        }
+        if let Some(tid) = thread_id.map(str::trim).filter(|v| !v.is_empty()) {
+            flags.push_str(&format!(" --thread-id '{tid}'"));
+        }
+        flags
     };
     let ack_content_flag = if is_doc_comment_route {
         "--text"
@@ -3527,6 +3585,8 @@ mod tests {
             &provider,
             "feishu-mgr:ou_owner",
             Some(("chat_id", "oc_chat")),
+            Some("om_thread_msg_1"),
+            Some("omt_thread_1"),
             Some(Path::new("/tmp/default-repo")),
             Some(&worker),
         )
@@ -3537,6 +3597,8 @@ mod tests {
             .contains("agent-manager/feishu-mgr"));
         assert!(rendered.contains("bifrost -H 127.0.0.1 -p 19900 agent spawn"));
         assert!(rendered.contains("--receive-id-type 'chat_id' --receive-id 'oc_chat'"));
+        assert!(rendered.contains("--reply-to 'om_thread_msg_1' --reply-in-thread"));
+        assert!(rendered.contains("--reply-to 'om_thread_msg_1' --thread-id 'omt_thread_1'"));
         assert!(rendered.contains("native Feishu `post` rich-text Markdown bubbles"));
         assert!(rendered.contains("[Priority Worker Context"));
         assert!(rendered.contains("Priority Task ID: wt_prio1"));
@@ -3554,6 +3616,8 @@ mod tests {
             &store,
             &direct_provider,
             "direct:feishu-mgr:ou_owner",
+            None,
+            None,
             None,
             None,
             None,

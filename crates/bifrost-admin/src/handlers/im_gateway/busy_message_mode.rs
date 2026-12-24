@@ -138,6 +138,16 @@ pub(super) fn queue_item_context(
         user_id: ctx.event.source.user_id.clone(),
         user_name: ctx.event.source.user_name.clone(),
         group_turn_id: ctx.group_turn_id.map(ToString::to_string),
+        thread_id: ctx
+            .event
+            .message
+            .as_ref()
+            .and_then(|message| message.thread_id.clone()),
+        root_id: ctx
+            .event
+            .message
+            .as_ref()
+            .and_then(|message| message.root_id.clone()),
     }
 }
 

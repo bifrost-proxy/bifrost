@@ -615,12 +615,9 @@ fn startup_recovery_replays_persisted_pending_topic_trigger_without_feishu_redel
         .images
         .push(crate::im_gateway::types::ImImageAttachment {
             file_key: "image-key".to_string(),
-            source: Default::default(),
             mime_type: Some("image/png".to_string()),
             data_base64: Some("aW1hZ2U=".to_string()),
-            download_url: None,
-            encrypted_query_param: None,
-            aes_key: None,
+            ..Default::default()
         });
     persisted_message
         .files

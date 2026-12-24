@@ -2379,6 +2379,8 @@ async fn manager_callbacks_store_worktree_and_direct_fallback_cover_edge_branche
     let route = CallbackRoute {
         im_receive_id_type: Some("chat_id".to_string()),
         im_receive_id: Some("oc_cb".to_string()),
+        im_reply_to_message_id: None,
+        im_thread_id: None,
     };
     let notice = WorkerCallbackNotice::from_task(&reloaded);
     let key = CallbackBucketKey {
@@ -2487,6 +2489,8 @@ async fn manager_callbacks_store_worktree_and_direct_fallback_cover_edge_branche
                 user_id: Some("ou_owner".to_string()),
                 user_name: None,
                 group_turn_id: None,
+                thread_id: None,
+                root_id: None,
             }),
         );
     dispatch_manager_callback_turn(
@@ -2778,7 +2782,7 @@ async fn worker_spawn_and_send_support_model_effort_cwd_and_p2p_quoted_task_cont
         manager_store: Arc::clone(&service.manager_store),
         service: Some(Arc::clone(&service)),
     };
-    let (formatted, priority_id) = resolve_p2p_quoted_message_and_tasks(
+    let (formatted, priority_id, resources) = resolve_p2p_quoted_message_and_tasks(
         &service.provider_client(&provider),
         &provider,
         &quote_event,
@@ -2788,6 +2792,7 @@ async fn worker_spawn_and_send_support_model_effort_cwd_and_p2p_quoted_task_cont
     )
     .await;
     assert_eq!(priority_id.as_deref(), Some(task_id.as_str()));
+    assert!(resources.is_none());
     assert!(formatted.contains("- Message ID: om_prev_summary_1"));
     assert!(formatted.contains(&task_id));
     assert!(formatted.contains("Related Worker Tasks:"));
@@ -2900,6 +2905,8 @@ async fn feishu_choice_card_patches_in_place_and_uir_answer_resumes_without_new_
         "feishu-uir:ou_owner",
         None,
         None,
+        None,
+        false,
         &prompt,
         &service.message_log_store,
     )
@@ -3286,9 +3293,24 @@ async fn worker_send_defaults_to_steer_supports_queue_mode_and_full_lifecycle() 
         updated_at: now_ms(),
     };
     service.provider_store.add(provider.clone()).unwrap();
+    // Hold slow turns until the test observes the queue or stops the task.
+    // Fixed sleeps race with the HTTP requests on a loaded test host.
+    let release = temp.path().join("release-initial-turn");
     configure_mock_runner(
         &service,
-        "import sys, time; msg = sys.stdin.buffer.read().decode('utf-8', errors='replace'); time.sleep(0.8 if 'SLOW_TURN' in msg else 0.05); print('OUT:' + msg.strip().splitlines()[-1])",
+        &format!(
+            r#"import pathlib, sys, time
+msg = sys.stdin.buffer.read().decode('utf-8', errors='replace')
+release = pathlib.Path({})
+if 'SLOW_TURN' in msg:
+    deadline = time.monotonic() + 30
+    while 'SLOW_TURN to stop' in msg or not release.exists():
+        if time.monotonic() >= deadline:
+            raise TimeoutError("test did not release the worker")
+        time.sleep(0.02)
+print('OUT:' + msg.strip().splitlines()[-1])"#,
+            json!(release)
+        ),
     );
 
     let (addr, _srv) = spawn_im_gateway_server(Arc::clone(&service)).await;
@@ -3354,6 +3376,8 @@ async fn worker_send_defaults_to_steer_supports_queue_mode_and_full_lifecycle() 
     .await;
     assert_eq!(get_status, 200);
     assert_eq!(get_body["queuedFollowUpCount"], 1);
+
+    std::fs::write(&release, b"ready").unwrap();
 
     // Wait for both turns to complete sequentially.
     let mut completed = None;
@@ -4607,7 +4631,7 @@ async fn feishu_doc_comment_reactions_send_routing_and_merge_forward_hydration()
         received_at: now_ms(),
         raw_digest: None,
     };
-    hydrate_feishu_merge_forward_event(
+    expand_inbound(
         &service.provider_client(&provider),
         &provider,
         &mut no_id_mf,
@@ -4744,6 +4768,8 @@ async fn feishu_doc_comment_reactions_send_routing_and_merge_forward_hydration()
         Some(("chat_id", "doc:docx:SHxg123:cmt_react_1")),
         None,
         None,
+        None,
+        None,
     )
     .expect("manager context");
     assert!(mgr_ctx.contains("--text \"<short ack"));
@@ -4754,7 +4780,10 @@ async fn feishu_doc_comment_reactions_send_routing_and_merge_forward_hydration()
         .fetch_message(&provider, "om_merge_1")
         .await
         .expect("fetch merge_forward");
-    assert!(fetched.text.contains("合并转发消息，共 2 条"));
+    // Image and file messages count even if they have no text.
+    assert!(fetched.text.contains("合并转发消息（共 4 条子消息）"));
+    assert_eq!(fetched.images[0].file_key, "img_v3_child");
+    assert_eq!(fetched.files[0].name.as_deref(), Some("report.pdf"));
     assert!(fetched.text.contains("第一条子消息"));
     assert!(fetched.text.contains("卡片正文内容"));
 
@@ -4874,5 +4903,303 @@ async fn feishu_doc_comment_reactions_send_routing_and_merge_forward_hydration()
                 .as_str()
                 .unwrap_or_default()
                 .contains("SEEN:第一条子消息")
+    }));
+
+    // 7. Bundle send with `reply_to_message_id` + `reply_in_thread` replies directly inside the
+    // Feishu topic thread across post, text, native_card, image, and file parts (both in-thread
+    // and non-thread quote modes), and outbound context injects `--reply-to ... --reply-in-thread`.
+    let thread_evt = ImEvent {
+        event_id: "ev_thread_ctx".to_string(),
+        provider_id: provider.id.clone(),
+        provider_type: ImProviderType::Feishu,
+        event_type: "message.receive".to_string(),
+        source: ImEventSource {
+            chat_id: Some("oc_p2p".to_string()),
+            chat_type: Some("p2p".to_string()),
+            user_id: Some("ou_owner".to_string()),
+            message_id: Some("om_thread_leaf_1".to_string()),
+            ..Default::default()
+        },
+        message: Some(ImEventMessage {
+            text: "话题里追问".to_string(),
+            root_id: Some("om_thread_root_1".to_string()),
+            parent_id: Some("om_thread_root_1".to_string()),
+            thread_id: Some("omt_thread_1".to_string()),
+            ..Default::default()
+        }),
+        received_at: now_ms(),
+        raw_digest: None,
+    };
+    let thread_ctx = build_im_agent_outbound_context_with_manager(
+        &service.provider_client(&provider),
+        &provider,
+        &thread_evt,
+        None,
+    );
+    assert!(thread_ctx.contains("--reply-to 'om_thread_leaf_1' --reply-in-thread"));
+
+    for (reply_in_thread, expected_flag) in [(true, true), (false, false)] {
+        let req_body: super::super::messages::SendMessageRequest = serde_json::from_value(json!({
+            "provider_id": provider.id,
+            "destination": {
+                "mode": "direct",
+                "receive_id_type": "chat_id",
+                "receive_id": "oc_p2p"
+            },
+            "reply_to_message_id": "om_thread_leaf_1",
+            "reply_in_thread": reply_in_thread,
+            "parts": [
+                { "type": "post", "text": "收到，正在排查" },
+                { "type": "text", "text": "纯文本回复" },
+                { "type": "native_card", "card": { "schema": "2.0", "body": { "elements": [{ "tag": "markdown", "content": "卡片回复" }] } } },
+                { "type": "image", "image_key": "img_thread_1" },
+                { "type": "file", "file_key": "file_thread_1", "file_name": "a.txt" }
+            ]
+        }))
+        .unwrap();
+        let resp_raw = super::super::messages::handle_messages_send_body(&service, req_body).await;
+        assert_eq!(resp_raw.status(), StatusCode::OK);
+        let resp_bytes = resp_raw.into_body().collect().await.unwrap().to_bytes();
+        let resp: Value = serde_json::from_slice(&resp_bytes).unwrap();
+        assert_eq!(resp["status"], "success");
+        let after = calls.lock().unwrap().clone();
+        for msg_type in ["post", "interactive", "image", "file"] {
+            assert!(
+                after.iter().any(|(m, p, b)| {
+                    m == "POST"
+                        && p.ends_with("/im/v1/messages/om_thread_leaf_1/reply")
+                        && b["msg_type"] == msg_type
+                        && b["reply_in_thread"] == expected_flag
+                }),
+                "expected reply_in_thread={expected_flag} for msg_type={msg_type}"
+            );
+        }
+    }
+
+    // Reusing an idempotency key with changed `reply_to_message_id` or `reply_in_thread`
+    // must be rejected as a payload conflict rather than silently replaying the old route.
+    let idem_first: super::super::messages::SendMessageRequest = serde_json::from_value(json!({
+        "provider_id": provider.id,
+        "idempotency_key": "idem-thread-route-check",
+        "destination": {
+            "mode": "direct",
+            "receive_id_type": "chat_id",
+            "receive_id": "oc_p2p"
+        },
+        "reply_to_message_id": "om_thread_leaf_1",
+        "reply_in_thread": true,
+        "parts": [{ "type": "post", "text": "幂等路由校验" }]
+    }))
+    .unwrap();
+    let idem_first_resp =
+        super::super::messages::handle_messages_send_body(&service, idem_first).await;
+    assert_eq!(idem_first_resp.status(), StatusCode::OK);
+
+    let idem_conflict: super::super::messages::SendMessageRequest = serde_json::from_value(json!({
+        "provider_id": provider.id,
+        "idempotency_key": "idem-thread-route-check",
+        "destination": {
+            "mode": "direct",
+            "receive_id_type": "chat_id",
+            "receive_id": "oc_p2p"
+        },
+        "reply_to_message_id": "om_thread_leaf_2",
+        "reply_in_thread": true,
+        "parts": [{ "type": "post", "text": "幂等路由校验" }]
+    }))
+    .unwrap();
+    let idem_conflict_resp =
+        super::super::messages::handle_messages_send_body(&service, idem_conflict).await;
+    assert_eq!(idem_conflict_resp.status(), StatusCode::BAD_GATEWAY);
+    let idem_conflict_bytes = idem_conflict_resp
+        .into_body()
+        .collect()
+        .await
+        .unwrap()
+        .to_bytes();
+    let idem_conflict_json: Value = serde_json::from_slice(&idem_conflict_bytes).unwrap();
+    assert_eq!(idem_conflict_json["status"], "failed");
+    assert!(idem_conflict_json["receipts"][0]["error"]
+        .as_str()
+        .unwrap_or_default()
+        .contains("different"));
+
+    // 8. Standard Agent reply cards, user-input choice cards, Worker `/ask` cards, and async
+    // Worker callbacks all preserve `reply_in_thread=true` when triggered inside a Feishu thread.
+    let client = service.provider_client(&provider);
+    let _ = send_agent_reply(
+        &client,
+        &provider,
+        &thread_evt,
+        "标准回复卡也在话题内",
+        &service.message_log_store,
+    )
+    .await;
+    let prompt = crate::im_gateway::external_cli::AppServerUserInputPrompt {
+        prompt_id: "uir_thread_1".to_string(),
+        question_id: "q_thread_1".to_string(),
+        header: Some("话题确认".to_string()),
+        question: "话题内确认方案".to_string(),
+        options: vec![crate::im_gateway::external_cli::AppServerUserInputOption {
+            label: "继续执行".to_string(),
+            description: None,
+        }],
+    };
+    let uir_thread_card_id = send_user_input_choice_card(
+        &client,
+        &provider,
+        "oc_p2p",
+        "p2p",
+        "ou_owner",
+        "feishu-ux2:ou_owner",
+        None,
+        None,
+        Some("om_thread_leaf_1"),
+        true,
+        &prompt,
+        &service.message_log_store,
+    )
+    .await;
+    assert!(uir_thread_card_id.is_some());
+
+    let uir_non_thread_card_id = send_user_input_choice_card(
+        &client,
+        &provider,
+        "oc_p2p",
+        "p2p",
+        "ou_owner",
+        "feishu-ux2:ou_owner",
+        None,
+        None,
+        Some("om_thread_leaf_1"),
+        false,
+        &prompt,
+        &service.message_log_store,
+    )
+    .await;
+    assert!(uir_non_thread_card_id.is_some());
+
+    let thread_task = ManagerTask {
+        task_id: "wt_thread_cb_1".to_string(),
+        provider_id: provider.id.clone(),
+        parent_session_key: "feishu-ux2:ou_owner".to_string(),
+        worker_session_key: "mgr-worker:feishu-ux2:wt_thread_cb_1".to_string(),
+        name: "Thread Worker".to_string(),
+        role: ManagerTaskRole::Worker,
+        depth: 1,
+        runner_id: "mock".to_string(),
+        adapter: "custom".to_string(),
+        model: None,
+        reasoning_effort: None,
+        prompt: "work in thread".to_string(),
+        work_dir: temp.path().display().to_string(),
+        source_repo_dir: None,
+        worktree_path: None,
+        worktree_branch: None,
+        device_selector: None,
+        device_name: None,
+        remote_call_id: None,
+        status: ManagerTaskStatus::Running,
+        im_receive_id_type: Some("chat_id".to_string()),
+        im_receive_id: Some("oc_p2p".to_string()),
+        im_reply_to_message_id: Some("om_thread_leaf_1".to_string()),
+        im_thread_id: Some("omt_thread_1".to_string()),
+        progress_card_message_id: None,
+        show_progress_card: false,
+        notify_parent: true,
+        pending_question: None,
+        latest_run_id: None,
+        summary: Some("Worker in thread finished".to_string()),
+        error: None,
+        last_event_summary: None,
+        adopted_external_session_id: None,
+        created_at: now_ms(),
+        updated_at: now_ms(),
+        started_at: Some(now_ms()),
+        finished_at: None,
+    };
+    service.manager_store.create_task(&thread_task).unwrap();
+    let (mgr_addr, mgr_srv) = spawn_im_gateway_server(Arc::clone(&service)).await;
+    let ask_client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let ask_resp = ask_client
+        .post(format!(
+            "http://{mgr_addr}/_bifrost/api/im-gateway/manager/tasks/wt_thread_cb_1/ask"
+        ))
+        .json(&json!({
+            "question": "Worker 话题决策",
+            "options": ["选项 A", "选项 B"]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ask_resp.status(), reqwest::StatusCode::OK);
+    mgr_srv.abort();
+
+    let mut cb_route = super::callbacks::CallbackRoute::default();
+    cb_route.merge_from(&super::callbacks::CallbackRoute {
+        im_receive_id_type: Some("chat_id".to_string()),
+        im_receive_id: Some("oc_p2p".to_string()),
+        im_reply_to_message_id: Some("om_thread_leaf_1".to_string()),
+        im_thread_id: Some("omt_thread_1".to_string()),
+    });
+    let cb_notice = super::callbacks::WorkerCallbackNotice::from_task(&thread_task);
+    let cb_key = super::callbacks::CallbackBucketKey {
+        provider_id: provider.id.clone(),
+        parent_session_key: "feishu-ux2:ou_owner".to_string(),
+    };
+    let held_session = service
+        .agent_session_manager
+        .try_take_session("feishu-ux2:ou_owner")
+        .expect("hold manager session");
+    super::callbacks::dispatch_manager_callback_turn(
+        &service,
+        &cb_key,
+        &cb_route,
+        std::slice::from_ref(&cb_notice),
+        Duration::from_millis(50),
+    )
+    .await;
+    service.agent_session_manager.return_session(held_session);
+
+    let thread_calls = calls.lock().unwrap().clone();
+    assert!(thread_calls.iter().any(|(m, p, b)| {
+        m == "POST"
+            && p.ends_with("/im/v1/messages/om_thread_leaf_1/reply")
+            && b["msg_type"] == "interactive"
+            && b["reply_in_thread"] == true
+            && b["content"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("标准回复卡也在话题内")
+    }));
+    assert!(thread_calls.iter().any(|(m, p, b)| {
+        m == "POST"
+            && p.ends_with("/im/v1/messages/om_thread_leaf_1/reply")
+            && b["msg_type"] == "interactive"
+            && b["reply_in_thread"] == true
+            && b["content"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("话题内确认方案")
+    }));
+    assert!(thread_calls.iter().any(|(m, p, b)| {
+        m == "POST"
+            && p.ends_with("/im/v1/messages/om_thread_leaf_1/reply")
+            && b["msg_type"] == "interactive"
+            && b["reply_in_thread"] == true
+            && b["content"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("Worker 话题决策")
+    }));
+    assert!(thread_calls.iter().any(|(m, p, b)| {
+        m == "POST"
+            && p.ends_with("/im/v1/messages/om_thread_leaf_1/reply")
+            && b["msg_type"] == "post"
+            && b["reply_in_thread"] == true
+            && b["content"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("wt_thread_cb_1")
     }));
 }

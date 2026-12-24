@@ -177,13 +177,31 @@ fn render_im_agent_outbound_context_with_manager(
         "Destination forms are --owner, --target <ALIAS>, Feishu --chat-id <ID>, or generic --receive-id-type <TYPE> --receive-id <ID>. For this turn, preserve the exact provider and generic destination above.".to_string(),
     ]);
 
+    let thread_reply_flags = event
+        .message
+        .as_ref()
+        .and_then(|m| m.thread_id.as_deref())
+        .map(str::trim)
+        .filter(|tid| !tid.is_empty())
+        .and_then(|_| {
+            event
+                .source
+                .message_id
+                .as_deref()
+                .or_else(|| event.message.as_ref().and_then(|m| m.root_id.as_deref()))
+                .and_then(safe_route_value)
+        })
+        .map(|reply_id| format!(" --reply-to '{reply_id}' --reply-in-thread"))
+        .unwrap_or_default();
+
     if readiness == OutboundReadiness::Ready && route_is_safe {
         lines.push("Only when the user explicitly asks for a separate/proactive IM message, use this exact Bifrost route and append the requested content arguments:".to_string());
         lines.push(format!(
-            "bifrost im send --provider '{}' --receive-id-type '{}' --receive-id '{}' <CONTENT_ARGS> --format json",
+            "bifrost im send --provider '{}' --receive-id-type '{}' --receive-id '{}'{} <CONTENT_ARGS> --format json",
             provider_id.expect("safe provider id"),
             receive_id_type.expect("safe receive id type"),
             receive_id.expect("safe receive id"),
+            thread_reply_flags,
         ));
         let target_mode = if receive_id_type == Some("open_id") {
             "source_user"

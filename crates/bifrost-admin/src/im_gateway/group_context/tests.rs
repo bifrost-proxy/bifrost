@@ -316,10 +316,7 @@ fn image_only_bot_mention_triggers_agent_instead_of_help() {
         file_key: "img-1".to_string(),
         source: ImImageSource::MessageResource,
         mime_type: Some("image/png".to_string()),
-        data_base64: None,
-        download_url: None,
-        encrypted_query_param: None,
-        aes_key: None,
+        ..Default::default()
     }];
 
     assert_eq!(
@@ -671,12 +668,7 @@ fn group_store_freezes_non_overlapping_incremental_turns() {
     next_context.message.as_mut().unwrap().images.push(
         crate::im_gateway::types::ImImageAttachment {
             file_key: "img_1".to_string(),
-            source: Default::default(),
-            mime_type: None,
-            data_base64: None,
-            download_url: None,
-            encrypted_query_param: None,
-            aes_key: None,
+            ..Default::default()
         },
     );
     let next_trigger = group_event(
@@ -1117,11 +1109,7 @@ fn group_prompt_renders_mentions_attachments_and_empty_content_safely() {
         .push(crate::im_gateway::types::ImImageAttachment {
             file_key: "img-1".to_string(),
             source: crate::im_gateway::types::ImImageSource::MessageResource,
-            mime_type: None,
-            data_base64: None,
-            download_url: None,
-            encrypted_query_param: None,
-            aes_key: None,
+            ..Default::default()
         });
     attachment
         .message
@@ -1275,6 +1263,83 @@ fn referenced_attachments_are_rebuilt_from_persisted_message_content() {
     assert_eq!(attachments.files.len(), 1);
     assert_eq!(attachments.files[0].file_key, "file_v3_persisted");
     assert_eq!(attachments.files[0].name.as_deref(), Some("persisted.md"));
+
+    // Fetched-only records are excluded from ambient group context, but when the
+    // real inbound receive event later arrives for the same message_id, its source
+    // is promoted so it is no longer excluded from subsequent turns or trigger lookup.
+    let fetched_only = group_event(
+        "fetched-only-msg",
+        "promote-chat",
+        "u1",
+        "fetched only secret",
+        Vec::new(),
+        10,
+    );
+    store
+        .record_event(&fetched_only, "feishu_message_api")
+        .unwrap();
+    let fetched_then_inbound = group_event(
+        "late-inbound",
+        "promote-chat",
+        "u1",
+        "late root",
+        Vec::new(),
+        11,
+    );
+    store
+        .record_event(&fetched_then_inbound, "feishu_message_api")
+        .unwrap();
+    let real_inbound = group_event(
+        "late-inbound",
+        "promote-chat",
+        "u1",
+        "late root",
+        Vec::new(),
+        12,
+    );
+    store.record_event(&real_inbound, "websocket").unwrap();
+    let stored_source: String = store
+        .connection
+        .lock()
+        .query_row(
+            "SELECT source FROM im_group_messages WHERE provider_id = 'feishu-main' AND message_id = 'late-inbound'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(stored_source, "websocket");
+    let next_trigger = group_event(
+        "trig-2",
+        "promote-chat",
+        "u2",
+        "@_user_1 after",
+        vec![bot_mention()],
+        13,
+    );
+    store.record_event(&next_trigger, "websocket").unwrap();
+    let turn_after = store
+        .prepare_turn(&next_trigger, GroupTriggerKind::Mention, "after")
+        .unwrap();
+    assert!(!turn_after.prompt.contains("fetched only secret"));
+    assert!(turn_after.prompt.contains("late root"));
+
+    // A fetched-first message promoted by a real inbound trigger also succeeds in `prepare_turn`.
+    let fetched_trigger = group_event(
+        "late-trigger",
+        "promote-chat-2",
+        "u1",
+        "@_user_1 run me",
+        vec![bot_mention()],
+        14,
+    );
+    store
+        .record_event(&fetched_trigger, "feishu_message_api")
+        .unwrap();
+    store.record_event(&fetched_trigger, "websocket").unwrap();
+    let promoted_turn = store
+        .prepare_turn(&fetched_trigger, GroupTriggerKind::Mention, "run me")
+        .unwrap();
+    assert!(promoted_turn.prompt.contains("run me"));
 
     store
         .connection

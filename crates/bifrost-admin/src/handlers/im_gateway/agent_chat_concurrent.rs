@@ -121,7 +121,7 @@ async fn handle_concurrent_event_during_chat_inner(
             }
         }
     }
-    let mut hydrated_doc_event: Option<ImEvent> = None;
+    let mut hydrated_event: Option<ImEvent> = None;
     let doc_dispatch = if is_doc_comment_event {
         let mut cloned = event.clone();
         let Some(prepared) =
@@ -129,22 +129,29 @@ async fn handle_concurrent_event_during_chat_inner(
         else {
             return;
         };
-        hydrated_doc_event = Some(cloned);
+        hydrated_event = Some(cloned);
         Some(prepared)
+    } else if provider.provider_type == ImProviderType::Feishu
+        && event.message.as_ref().is_some_and(|m| {
+            matches!(
+                m.raw_type.as_deref(),
+                Some("merge_forward" | "interactive" | "card")
+            )
+        })
+    {
+        let mut cloned = event.clone();
+        expand_inbound(client, &provider, &mut cloned).await;
+        hydrated_event = Some(cloned);
+        None
     } else {
         None
     };
-    let event = hydrated_doc_event.as_ref().unwrap_or(event);
-    let message = match event.message.as_ref() {
-        Some(message)
-            if !message.text.trim().is_empty()
-                || !message.images.is_empty()
-                || !message.files.is_empty() =>
-        {
-            message
-        }
-        _ => return,
-    };
+    let event = hydrated_event.as_ref().unwrap_or(event);
+    if !event.message.as_ref().is_some_and(|message| {
+        !message.text.trim().is_empty() || !message.images.is_empty() || !message.files.is_empty()
+    }) {
+        return;
+    }
     let matched_worker_anchor = if provider.is_manager_mode() && !is_doc_comment_event {
         resolve_worker_anchor_for_event(manager_context, &provider.id, event)
     } else {
@@ -217,36 +224,18 @@ async fn handle_concurrent_event_during_chat_inner(
             }
         }
     } else {
-        let mut hydrated_mf_event = event.clone();
-        hydrate_feishu_merge_forward_event(client, &provider, &mut hydrated_mf_event).await;
-        let effective_msg = hydrated_mf_event.message.as_ref().unwrap_or(message);
-        if let Err(error) = event_store.add(hydrated_mf_event.clone()) {
+        if let Err(error) = event_store.add(event.clone()) {
             error!(error = %error, "failed to store concurrent event");
         }
-        PreparedInboundDispatch {
-            message_text: agent_message_text_with_reference(
-                effective_msg,
-                &hydrated_mf_event.provider_id,
-                hydrated_mf_event.source.user_id.as_deref(),
-                hydrated_mf_event.source.message_id.as_deref(),
-                message_log_store,
-            ),
-            session_key: matched_worker_anchor
-                .as_ref()
-                .map(|(anchor, _)| anchor.manager_session_key.clone())
-                .unwrap_or_else(|| session_key_for_provider_event(&provider, &hydrated_mf_event)),
-            group_turn_id: None,
-            reset_group_context: false,
-            direct_reply: None,
-            thread_anchor_message_id: None,
-            thread_fallback_message: None,
-            referenced_images: Vec::new(),
-            referenced_files: Vec::new(),
-            attachment_notices: Vec::new(),
-            priority_worker_task_id: matched_worker_anchor
-                .as_ref()
-                .map(|(_, task)| task.task_id.clone()),
-        }
+        prepare_p2p_dispatch(
+            client,
+            &provider,
+            event,
+            message_log_store,
+            manager_context,
+            matched_worker_anchor.as_ref(),
+        )
+        .await
     };
     if is_group_event {
         if let Err(error) = event_store.add(event.clone()) {
@@ -349,16 +338,19 @@ async fn handle_concurrent_event_during_chat_inner(
         )
         .await;
     } else {
+        let Some(message) = event.message.as_ref() else {
+            return;
+        };
         let images = resolve_event_images(client, &provider, event, &message.images).await;
         let files = resolve_event_files(client, &provider, event, &message.files).await;
-        let context = group_turn_id.clone().map(|group_turn_id| {
-            crate::im_gateway::queue_manager::QueueItemContext {
-                event_id: event.event_id.clone(),
-                message_id: event.source.message_id.clone(),
-                user_id: event.source.user_id.clone(),
-                user_name: event.source.user_name.clone(),
-                group_turn_id: Some(group_turn_id),
-            }
+        let context = Some(crate::im_gateway::queue_manager::QueueItemContext {
+            event_id: event.event_id.clone(),
+            message_id: event.source.message_id.clone(),
+            user_id: event.source.user_id.clone(),
+            user_name: event.source.user_name.clone(),
+            group_turn_id: group_turn_id.clone(),
+            thread_id: message.thread_id.clone(),
+            root_id: message.root_id.clone(),
         });
         let queued = queue_manager.push_queue_with_attachments_and_context(
             &session_key,

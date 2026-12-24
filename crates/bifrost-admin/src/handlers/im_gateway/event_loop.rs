@@ -39,42 +39,6 @@ impl Default for EventLoopOptions {
     }
 }
 
-pub(super) async fn hydrate_feishu_merge_forward_event(
-    client: &ImProviderClient,
-    provider: &ImProviderConfig,
-    event: &mut ImEvent,
-) {
-    if provider.provider_type != crate::im_gateway::types::ImProviderType::Feishu
-        || event.message.as_ref().and_then(|m| m.raw_type.as_deref()) != Some("merge_forward")
-    {
-        return;
-    }
-    let (Some(feishu), Some(msg_id)) = (
-        client.feishu(),
-        event
-            .source
-            .message_id
-            .as_deref()
-            .map(str::trim)
-            .filter(|v| !v.is_empty()),
-    ) else {
-        return;
-    };
-    if let Ok(fetched) = feishu.fetch_message(provider, msg_id).await {
-        if let Some(msg) = event.message.as_mut() {
-            if !fetched.text.trim().is_empty() {
-                msg.text = fetched.text;
-            }
-            if msg.images.is_empty() && !fetched.images.is_empty() {
-                msg.images = fetched.images;
-            }
-            if msg.files.is_empty() && !fetched.files.is_empty() {
-                msg.files = fetched.files;
-            }
-        }
-    }
-}
-
 pub(super) fn is_feishu_doc_comment_event(event: &ImEvent) -> bool {
     event.event_type == crate::im_gateway::feishu::DOC_COMMENT_NOTICE_EVENT_TYPE
         || event.source.chat_type.as_deref() == Some("doc_comment")
@@ -228,7 +192,7 @@ pub(super) async fn prepare_feishu_doc_comment_dispatch(
         other => other,
     };
     let mut prompt_lines = vec![
-        format!("[飞书文档评论 @机器人通知]"),
+        "[飞书文档评论 @机器人通知]".to_string(),
         format!("文档类型: {doc_kind_label} (`{}`)", doc_ctx.file_type),
         format!("文档 Token: `{}`", doc_ctx.file_token),
         format!("评论 ID: `{}`", doc_ctx.comment_id),
@@ -479,185 +443,11 @@ pub(super) fn extract_worker_task_ids_from_text(text: &str) -> Vec<String> {
     ids
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(super) async fn resolve_p2p_quoted_message_and_tasks(
-    client: &ImProviderClient,
-    provider: &ImProviderConfig,
-    event: &ImEvent,
-    message_log_store: &Arc<ImMessageLogStore>,
-    manager_context: Option<&EventLoopManagerContext>,
-    matched_worker_anchor: Option<&(
-        crate::im_gateway::ManagerWorkerAnchor,
-        crate::im_gateway::ManagerTask,
-    )>,
-) -> (String, Option<String>) {
-    let Some(message) = event.message.as_ref() else {
-        return (
-            String::new(),
-            matched_worker_anchor.map(|(_, task)| task.task_id.clone()),
-        );
-    };
-    let current = agent_message_text(message);
-    if current.trim_start().starts_with('/') {
-        return (
-            current,
-            matched_worker_anchor.map(|(_, task)| task.task_id.clone()),
-        );
-    }
-
-    let current_msg_id = event
-        .source
-        .message_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|v| !v.is_empty());
-    let quoted_msg_id = message
-        .parent_id
-        .as_deref()
-        .or_else(|| {
-            message
-                .reply_to
-                .as_ref()
-                .and_then(|r| r.message_id.as_deref())
-        })
-        .or(message.root_id.as_deref())
-        .map(str::trim)
-        .filter(|v| !v.is_empty() && Some(*v) != current_msg_id);
-
-    let Some(quoted_id) = quoted_msg_id else {
-        // Non-Feishu providers (e.g. Weixin) may provide timestamp/text reply_to without message_id.
-        let text = agent_message_text_with_reference(
-            message,
-            &event.provider_id,
-            event.source.user_id.as_deref(),
-            current_msg_id,
-            message_log_store,
-        );
-        return (
-            text,
-            matched_worker_anchor.map(|(_, task)| task.task_id.clone()),
-        );
-    };
-
-    // 1. Resolve quoted text from local message log store first, then Feishu OpenAPI fallback.
-    let lookup_ref =
-        message
-            .reply_to
-            .clone()
-            .unwrap_or(crate::im_gateway::types::ImMessageReference {
-                message_id: Some(quoted_id.to_string()),
-                created_at_ms: None,
-                text: None,
-            });
-    let mut quoted_text = message_log_store
-        .resolve_reference_text(
-            &event.provider_id,
-            event.source.chat_id.as_deref(),
-            current_msg_id,
-            &lookup_ref,
-        )
-        .or_else(|| {
-            message_log_store.resolve_reference_text(
-                &event.provider_id,
-                event.source.user_id.as_deref(),
-                current_msg_id,
-                &lookup_ref,
-            )
-        });
-    if quoted_text.is_none() && provider.provider_type == ImProviderType::Feishu {
-        if let Some(feishu) = client.feishu() {
-            match feishu.fetch_message(provider, quoted_id).await {
-                Ok(fetched) => {
-                    let chat_matches = event
-                        .source
-                        .chat_id
-                        .as_deref()
-                        .map(str::trim)
-                        .filter(|v| !v.is_empty())
-                        .is_none_or(|chat_id| {
-                            fetched.chat_id.trim().is_empty() || fetched.chat_id.trim() == chat_id
-                        });
-                    if chat_matches && !fetched.text.trim().is_empty() {
-                        quoted_text = Some(fetched.text.trim().to_string());
-                    }
-                }
-                Err(error) => {
-                    debug!(
-                        provider_id = %provider.id,
-                        quoted_message_id = %quoted_id,
-                        error = %error,
-                        "failed to fetch Feishu p2p quoted message via OpenAPI"
-                    );
-                }
-            }
-        }
-    }
-
-    // 2. Collect related Worker tasks from direct anchor hit + `wt_*` task IDs inside the quoted text.
-    let mut related_tasks: Vec<crate::im_gateway::ManagerTask> = Vec::new();
-    if let Some((_, task)) = matched_worker_anchor {
-        related_tasks.push(task.clone());
-    }
-    if let (Some(mctx), Some(qtext)) = (manager_context, quoted_text.as_deref()) {
-        for task_id in extract_worker_task_ids_from_text(qtext) {
-            if related_tasks.iter().any(|t| t.task_id == task_id) {
-                continue;
-            }
-            if let Ok(Some(task)) = mctx.manager_store.get_task(&task_id) {
-                if task.provider_id == provider.id {
-                    related_tasks.push(task);
-                }
-            }
-        }
-    }
-
-    let priority_task_id = matched_worker_anchor
-        .map(|(_, task)| task.task_id.clone())
-        .or_else(|| {
-            if related_tasks.len() == 1 {
-                Some(related_tasks[0].task_id.clone())
-            } else {
-                None
-            }
-        });
-
-    let mut header_lines = vec![format!("- Message ID: {quoted_id}")];
-    if !related_tasks.is_empty() {
-        header_lines.push("- Related Worker Tasks:".to_string());
-        for task in &related_tasks {
-            let mut details = vec![format!("runner={}", task.runner_id)];
-            if let Some(model) = task.model.as_deref() {
-                details.push(format!("model={model}"));
-            }
-            if let Some(effort) = task.reasoning_effort.as_deref() {
-                details.push(format!("effort={effort}"));
-            }
-            details.push(format!("cwd={}", task.work_dir));
-            header_lines.push(format!(
-                "  - {} [{}] \"{}\" ({})",
-                task.task_id,
-                task.status.as_str(),
-                task.name,
-                details.join(", ")
-            ));
-        }
-    }
-    if let Some(qtext) = quoted_text
-        .as_deref()
-        .map(str::trim)
-        .filter(|v| !v.is_empty())
-    {
-        let truncated = bifrost_core::text::truncate_chars_with_ellipsis(qtext, 1500);
-        header_lines.push(format!("- Content:\n{truncated}"));
-    }
-
-    let formatted = format!(
-        "【引用消息（仅作为上下文）】\n{}\n\n【当前消息】\n{}",
-        header_lines.join("\n"),
-        current.trim()
-    );
-    (formatted, priority_task_id)
-}
+mod message_context;
+use message_context::hydrate_quote;
+#[cfg(test)]
+pub(super) use message_context::resolve_p2p_quoted_message_and_tasks;
+pub(super) use message_context::{expand_inbound, prepare_p2p_dispatch};
 
 impl EventDedup {
     pub(super) fn new() -> Self {
@@ -1325,6 +1115,7 @@ pub(super) async fn run_event_loop_with_options(
             }
         }
 
+        expand_inbound(&client, &provider, &mut event).await;
         info!(
             provider_id = %event.provider_id,
             event_id = %event.event_id,
@@ -1460,11 +1251,10 @@ pub(super) async fn run_event_loop_with_options(
                 }
             }
         } else {
-            hydrate_feishu_merge_forward_event(&client, &provider, &mut event).await;
             if let Err(error) = event_store.add(event.clone()) {
                 error!(error = %error, "failed to store event");
             }
-            let (message_text, priority_worker_task_id) = resolve_p2p_quoted_message_and_tasks(
+            prepare_p2p_dispatch(
                 &client,
                 &provider,
                 &event,
@@ -1472,23 +1262,7 @@ pub(super) async fn run_event_loop_with_options(
                 options.manager_context.as_ref(),
                 matched_worker_anchor.as_ref(),
             )
-            .await;
-            PreparedInboundDispatch {
-                message_text,
-                session_key: matched_worker_anchor
-                    .as_ref()
-                    .map(|(anchor, _)| anchor.manager_session_key.clone())
-                    .unwrap_or_else(|| session_key_for_provider_event(&provider, &event)),
-                group_turn_id: None,
-                reset_group_context: false,
-                direct_reply: None,
-                thread_anchor_message_id: None,
-                thread_fallback_message: None,
-                referenced_images: Vec::new(),
-                referenced_files: Vec::new(),
-                attachment_notices: Vec::new(),
-                priority_worker_task_id,
-            }
+            .await
         };
         if inbound_dispatch.priority_worker_task_id.is_none() && provider.is_manager_mode() {
             if let Some(mctx) = options.manager_context.as_ref() {
@@ -1733,15 +1507,16 @@ pub(super) async fn run_event_loop_with_options(
                     pending_completion.complete();
                     continue;
                 }
-                let message_text = if is_group_event {
-                    inbound_dispatch.message_text.clone()
-                } else {
-                    event
-                        .message
-                        .as_ref()
-                        .map(agent_message_text)
-                        .unwrap_or_else(|| raw_message_text.to_string())
-                };
+                let message_text =
+                    if is_group_event || provider.provider_type == ImProviderType::Feishu {
+                        inbound_dispatch.message_text.clone()
+                    } else {
+                        event
+                            .message
+                            .as_ref()
+                            .map(agent_message_text)
+                            .unwrap_or_else(|| raw_message_text.to_string())
+                    };
                 let session_key = inbound_dispatch.session_key.clone();
                 let agent_config =
                     effective_agent_config_for_provider(&agent_config_store.load(), &provider);
@@ -1878,15 +1653,16 @@ pub(super) async fn run_event_loop_with_options(
                     pending_completion.complete();
                     continue;
                 }
-                let message_text = if is_group_event {
-                    inbound_dispatch.message_text.clone()
-                } else {
-                    event
-                        .message
-                        .as_ref()
-                        .map(agent_message_text)
-                        .unwrap_or_else(|| raw_message_text.to_string())
-                };
+                let message_text =
+                    if is_group_event || provider.provider_type == ImProviderType::Feishu {
+                        inbound_dispatch.message_text.clone()
+                    } else {
+                        event
+                            .message
+                            .as_ref()
+                            .map(agent_message_text)
+                            .unwrap_or_else(|| raw_message_text.to_string())
+                    };
                 let session_key = inbound_dispatch.session_key.clone();
 
                 if matches!(message_text.trim(), "/q" | "/pwd")
@@ -2409,10 +2185,21 @@ pub(super) async fn prepare_group_inbound_dispatch(
                     binding.state.as_str(),
                     "waiting_source" | "initializing" | "recovering"
                 );
+            let mut initial_message = binding.initial_message.clone();
+            let resources = if recovering && binding.source_kind == "message_context" {
+                store.referenced_attachments_for_trigger(
+                    &event.provider_id,
+                    &binding.trigger_message_id,
+                )?
+            } else {
+                None
+            };
+            let (referenced_images, referenced_files, attachment_notices) =
+                hydrate_quote(client, provider, resources, &mut initial_message).await;
             return Ok(GroupInboundDispatch::Dispatch(Box::new(
                 PreparedInboundDispatch {
                     message_text: if recovering {
-                        binding.initial_message.clone()
+                        initial_message
                     } else if let Some((command, _)) = topic_command.as_ref() {
                         command.clone()
                     } else if let GroupMessageDisposition::AgentTrigger { active_request, .. } =
@@ -2434,9 +2221,9 @@ pub(super) async fn prepare_group_inbound_dispatch(
                     thread_anchor_message_id: recovering
                         .then_some(binding.source_message_id.clone()),
                     thread_fallback_message: binding.fallback_message,
-                    referenced_images: Vec::new(),
-                    referenced_files: Vec::new(),
-                    attachment_notices: Vec::new(),
+                    referenced_images,
+                    referenced_files,
+                    attachment_notices,
                     priority_worker_task_id: None,
                 },
             )));
@@ -2485,8 +2272,9 @@ pub(super) async fn prepare_group_inbound_dispatch(
             ),
         };
         store.record_event(event, "event")?;
+        let mut resources = None;
         let (
-            message_text,
+            mut message_text,
             fallback_message,
             source_kind,
             source_adapter,
@@ -2538,6 +2326,21 @@ pub(super) async fn prepare_group_inbound_dispatch(
                 .map_err(|error| error.to_string())?;
             if root.chat_id != chat_id {
                 return Err("话题根消息不属于当前群聊，已拒绝读取以避免跨群泄露。".to_string());
+            }
+            if !root.images.is_empty() || !root.files.is_empty() {
+                store.record_fetched_message(
+                    &event.provider_id,
+                    chat_id,
+                    &root,
+                    event.received_at,
+                )?;
+                resources = Some(
+                    crate::im_gateway::group_context::ReferencedGroupAttachments {
+                        message_id: root.message_id,
+                        images: root.images,
+                        files: root.files,
+                    },
+                );
             }
             (
                 crate::im_gateway::group_context::build_feishu_thread_prompt(
@@ -2592,6 +2395,8 @@ pub(super) async fn prepare_group_inbound_dispatch(
             anchor.as_ref().map(|anchor| anchor.runner_id.as_str()),
             event.received_at,
         )?;
+        let (referenced_images, referenced_files, attachment_notices) =
+            hydrate_quote(client, provider, resources, &mut message_text).await;
         return Ok(GroupInboundDispatch::Dispatch(Box::new(
             PreparedInboundDispatch {
                 message_text,
@@ -2601,9 +2406,9 @@ pub(super) async fn prepare_group_inbound_dispatch(
                 direct_reply: None,
                 thread_anchor_message_id: anchor.map(|_| root_message_id.to_string()),
                 thread_fallback_message: fallback_message,
-                referenced_images: Vec::new(),
-                referenced_files: Vec::new(),
-                attachment_notices: Vec::new(),
+                referenced_images,
+                referenced_files,
+                attachment_notices,
                 priority_worker_task_id: None,
             },
         )));
@@ -2757,14 +2562,8 @@ pub(super) async fn prepare_group_inbound_dispatch(
                 .map(|turn| turn.trigger_message_id.as_str())
                 .or(event.source.message_id.as_deref())
                 .ok_or_else(|| "group event is missing message_id".to_string())?;
-            let (referenced_images, referenced_files, attachment_notices) = match store
-                .referenced_attachments_for_trigger(&event.provider_id, trigger_message_id)?
-            {
-                Some(referenced) => {
-                    hydrate_referenced_group_attachments(client, provider, referenced).await
-                }
-                None => (Vec::new(), Vec::new(), Vec::new()),
-            };
+            let resources =
+                store.referenced_attachments_for_trigger(&event.provider_id, trigger_message_id)?;
             let prepared = match existing_turn {
                 Some(mut existing) => {
                     existing.duplicate = true;
@@ -2774,17 +2573,8 @@ pub(super) async fn prepare_group_inbound_dispatch(
             };
             store.mark_turn_dispatched(&prepared.turn_id, now_ms())?;
             let mut message_text = prepared.delivery_message(command_prefix);
-            if !referenced_images.is_empty() || !referenced_files.is_empty() {
-                message_text.push_str("\n\n");
-                message_text.push_str(&referenced_attachment_prompt_note(
-                    referenced_images.len(),
-                    referenced_files.len(),
-                ));
-            }
-            if !attachment_notices.is_empty() {
-                message_text.push_str("\n\n");
-                message_text.push_str(&attachment_notice_message(&attachment_notices));
-            }
+            let (referenced_images, referenced_files, attachment_notices) =
+                hydrate_quote(client, provider, resources, &mut message_text).await;
             Ok(GroupInboundDispatch::Dispatch(Box::new(PreparedInboundDispatch {
                 message_text,
                 session_key: prepared.session_key,

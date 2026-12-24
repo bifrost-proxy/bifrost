@@ -250,6 +250,23 @@ async fn send_feishu_doc_comment_reply_if_applicable(
     Some(message_id)
 }
 
+pub(super) fn event_thread_reply_context(event: &ImEvent) -> Option<(&str, &str)> {
+    let thread_id = event
+        .message
+        .as_ref()
+        .and_then(|message| message.thread_id.as_deref())
+        .map(str::trim)
+        .filter(|value| !value.is_empty())?;
+    let reply_msg_id = event
+        .source
+        .message_id
+        .as_deref()
+        .or_else(|| event.message.as_ref().and_then(|m| m.root_id.as_deref()))
+        .map(str::trim)
+        .filter(|value| !value.is_empty())?;
+    Some((thread_id, reply_msg_id))
+}
+
 pub(super) async fn send_manager_natural_reply_from_work_dir(
     client: &ImProviderClient,
     provider: &ImProviderConfig,
@@ -301,19 +318,9 @@ pub(super) async fn send_manager_natural_reply_from_work_dir(
     let text_to_send = reply_text.trim().to_string();
     let mut sent_message_id = None;
     if !text_to_send.is_empty() {
-        let is_thread = event
-            .message
-            .as_ref()
-            .and_then(|m| m.thread_id.as_deref())
-            .is_some_and(|v| !v.trim().is_empty());
-        let reply_msg_id = event
-            .source
-            .message_id
-            .as_deref()
-            .map(str::trim)
-            .filter(|v| !v.is_empty());
+        let thread_reply_msg_id = event_thread_reply_context(event).map(|(_, msg_id)| msg_id);
         let uuid = uuid::Uuid::new_v4().to_string();
-        let send_res = if let Some(msg_id) = reply_msg_id.filter(|_| is_thread) {
+        let send_res = if let Some(msg_id) = thread_reply_msg_id {
             feishu
                 .reply_post_markdown(provider, msg_id, &text_to_send, true, Some(&uuid))
                 .await
@@ -490,9 +497,13 @@ async fn send_agent_reply_with_title_and_base_dir(
         .map(str::trim)
         .filter(|id| !id.is_empty());
 
+    let thread_reply = event_thread_reply_context(event);
+    let reply_in_thread = thread_reply.is_some();
     let reply_to_message_id = match card_kind {
         AgentReplyCardKind::ExternalRunnerTerminal(options) => options.progress_message_id,
-        AgentReplyCardKind::Standard { .. } => event.source.message_id.as_deref(),
+        AgentReplyCardKind::Standard { .. } => thread_reply
+            .map(|(_, msg_id)| msg_id)
+            .or(event.source.message_id.as_deref()),
     };
     let send_result = if let (
         AgentReplyCardKind::Standard { .. },
@@ -513,10 +524,11 @@ async fn send_agent_reply_with_title_and_base_dir(
                     "failed to patch interactive choice card in place; falling back to new reply card"
                 );
                 client
-                    .send_reply_card(
+                    .send_reply_card_with_thread(
                         provider,
                         &reply_target,
                         reply_to_message_id,
+                        reply_in_thread,
                         card,
                         crate::im_gateway::types::SendOptions::default(),
                     )
@@ -526,7 +538,7 @@ async fn send_agent_reply_with_title_and_base_dir(
     } else if matches!(card_kind, AgentReplyCardKind::ExternalRunnerTerminal(_)) {
         match (client.feishu(), reply_to_message_id) {
             (Some(feishu), Some(message_id)) => {
-                if crate::im_gateway::group_context::feishu_thread_parts(event).is_some() {
+                if reply_in_thread {
                     feishu
                         .reply_card_preserving_header_in_thread(provider, message_id, card, None)
                         .await
@@ -536,10 +548,8 @@ async fn send_agent_reply_with_title_and_base_dir(
                         .await
                 }
             }
-            (Some(feishu), None)
-                if crate::im_gateway::group_context::feishu_thread_parts(event).is_some() =>
-            {
-                match event.source.message_id.as_deref() {
+            (Some(feishu), None) if reply_in_thread => {
+                match thread_reply.map(|(_, msg_id)| msg_id) {
                     Some(message_id) => {
                         feishu
                             .reply_card_preserving_header_in_thread(
@@ -564,10 +574,11 @@ async fn send_agent_reply_with_title_and_base_dir(
             }
             _ => {
                 client
-                    .send_reply_card(
+                    .send_reply_card_with_thread(
                         provider,
                         &reply_target,
                         reply_to_message_id,
+                        reply_in_thread,
                         card,
                         crate::im_gateway::types::SendOptions::default(),
                     )
@@ -576,10 +587,11 @@ async fn send_agent_reply_with_title_and_base_dir(
         }
     } else {
         client
-            .send_reply_card(
+            .send_reply_card_with_thread(
                 provider,
                 &reply_target,
                 reply_to_message_id,
+                reply_in_thread,
                 card,
                 crate::im_gateway::types::SendOptions::default(),
             )
@@ -897,11 +909,15 @@ pub(super) async fn send_agent_reply_with_plan(
         }
     });
 
+    let thread_reply = event_thread_reply_context(event);
     let send_result = client
-        .send_reply_card(
+        .send_reply_card_with_thread(
             provider,
             &reply_target,
-            event.source.message_id.as_deref(),
+            thread_reply
+                .map(|(_, msg_id)| msg_id)
+                .or(event.source.message_id.as_deref()),
+            thread_reply.is_some(),
             card,
             crate::im_gateway::types::SendOptions::default(),
         )

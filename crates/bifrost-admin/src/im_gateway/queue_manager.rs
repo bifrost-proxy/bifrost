@@ -27,6 +27,8 @@ pub struct QueueItemContext {
     pub user_id: Option<String>,
     pub user_name: Option<String>,
     pub group_turn_id: Option<String>,
+    pub thread_id: Option<String>,
+    pub root_id: Option<String>,
 }
 
 /// A queued message with a sequence number.
@@ -1033,6 +1035,8 @@ mod tests {
             user_id: Some("user-2".to_string()),
             user_name: Some("Bob".to_string()),
             group_turn_id: Some("turn-2".to_string()),
+            thread_id: Some("omt_q_1".to_string()),
+            root_id: Some("message-1".to_string()),
         };
         mgr.push_queue_with_images_and_context(
             "s1",

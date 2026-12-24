@@ -65,10 +65,42 @@ pub(super) struct CallbackBucketKey {
     pub(super) parent_session_key: String,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub(super) struct CallbackRoute {
     pub(super) im_receive_id_type: Option<String>,
     pub(super) im_receive_id: Option<String>,
+    pub(super) im_reply_to_message_id: Option<String>,
+    pub(super) im_thread_id: Option<String>,
+}
+
+impl CallbackRoute {
+    pub(super) fn thread_reply_target(&self) -> Option<&str> {
+        let has_thread = self
+            .im_thread_id
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|v| !v.is_empty());
+        if !has_thread {
+            return None;
+        }
+        self.im_reply_to_message_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+    }
+
+    pub(super) fn merge_from(&mut self, other: &Self) {
+        if self.im_receive_id.is_none() && other.im_receive_id.is_some() {
+            self.im_receive_id_type = other.im_receive_id_type.clone();
+            self.im_receive_id = other.im_receive_id.clone();
+        }
+        if self.im_thread_id.is_none() && other.im_thread_id.is_some() {
+            self.im_thread_id = other.im_thread_id.clone();
+        }
+        if self.im_reply_to_message_id.is_none() && other.im_reply_to_message_id.is_some() {
+            self.im_reply_to_message_id = other.im_reply_to_message_id.clone();
+        }
+    }
 }
 
 struct PendingCallbackBucket {
@@ -113,6 +145,8 @@ impl ManagerCallbackDispatcher {
         let route = CallbackRoute {
             im_receive_id_type: task.im_receive_id_type.clone(),
             im_receive_id: task.im_receive_id.clone(),
+            im_reply_to_message_id: task.im_reply_to_message_id.clone(),
+            im_thread_id: task.im_thread_id.clone(),
         };
 
         let should_spawn = {
@@ -126,9 +160,7 @@ impl ManagerCallbackDispatcher {
                     last_enqueued_at: Instant::now(),
                     preempt_retries: 0,
                 });
-            if entry.route.im_receive_id.is_none() && route.im_receive_id.is_some() {
-                entry.route = route;
-            }
+            entry.route.merge_from(&route);
             upsert_coalesced_notice(&mut entry.notices, notice);
             entry.last_enqueued_at = Instant::now();
             if !entry.draining {
@@ -431,6 +463,18 @@ fn build_synthetic_callback_event(
             None
         }
     });
+    let thread_id = route
+        .im_thread_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .map(ToString::to_string);
+    let reply_to_message_id = route
+        .im_reply_to_message_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .map(ToString::to_string);
     ImEvent {
         event_id: format!("mgr-cb-{}", uuid_short()),
         provider_id: provider.id.clone(),
@@ -442,11 +486,13 @@ fn build_synthetic_callback_event(
             user_id,
             user_name: None,
             sender_type: Some("system".to_string()),
-            message_id: None,
+            message_id: reply_to_message_id.clone(),
         },
         message: Some(ImEventMessage {
             text: prompt.to_string(),
             raw_type: Some("text".to_string()),
+            thread_id,
+            root_id: reply_to_message_id,
             ..Default::default()
         }),
         received_at: now_ms(),
@@ -548,6 +594,7 @@ pub(super) async fn dispatch_manager_callback_turn(
     };
 
     let mut current_prompt = prompt;
+    let mut current_route = route.clone();
     let mut is_callback_turn = true;
     let mut current_priority_worker_id: Option<String> = None;
     let mut outcome = CallbackTurnOutcome::Completed;
@@ -581,16 +628,26 @@ pub(super) async fn dispatch_manager_callback_turn(
             let priority_worker = current_priority_worker_id
                 .as_deref()
                 .and_then(|tid| service.manager_store.get_task(tid).ok().flatten());
+            let thread_reply_to = current_route.thread_reply_target();
+            let thread_id = thread_reply_to.and_then(|_| {
+                current_route
+                    .im_thread_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|v| !v.is_empty())
+            });
             super::render_manager_runtime_context(
                 &service.data_dir,
                 service.proxy_port,
                 &service.manager_store,
                 &provider,
                 &key.parent_session_key,
-                route
+                current_route
                     .im_receive_id_type
                     .as_deref()
-                    .zip(route.im_receive_id.as_deref()),
+                    .zip(current_route.im_receive_id.as_deref()),
+                thread_reply_to,
+                thread_id,
                 default_target.as_deref(),
                 priority_worker.as_ref(),
             )
@@ -599,7 +656,7 @@ pub(super) async fn dispatch_manager_callback_turn(
         };
         let synthetic_event = build_synthetic_callback_event(
             &provider,
-            route,
+            &current_route,
             &key.parent_session_key,
             &current_prompt,
         );
@@ -714,7 +771,7 @@ pub(super) async fn dispatch_manager_callback_turn(
             deliver_manager_callback_to_im(
                 service,
                 &provider,
-                route,
+                &current_route,
                 &key.parent_session_key,
                 if is_callback_turn { notices } else { &[] },
                 &reply_text,
@@ -731,6 +788,14 @@ pub(super) async fn dispatch_manager_callback_turn(
             Some(next_item) => {
                 is_callback_turn = false;
                 current_prompt = next_item.message;
+                if let Some(qctx) = next_item.context.as_ref() {
+                    current_route.im_thread_id = qctx.thread_id.clone();
+                    current_route.im_reply_to_message_id =
+                        qctx.message_id.clone().or_else(|| qctx.root_id.clone());
+                } else {
+                    current_route.im_thread_id = None;
+                    current_route.im_reply_to_message_id = None;
+                }
                 current_priority_worker_id = next_item.context.as_ref().and_then(|ctx| {
                     let event_id = ctx.event_id.as_str();
                     let orig = service
@@ -836,9 +901,29 @@ async fn deliver_manager_callback_to_im(
     let send_result = match (provider.provider_type, client.feishu()) {
         (crate::im_gateway::types::ImProviderType::Feishu, Some(feishu)) => {
             let uuid = uuid::Uuid::new_v4().to_string();
-            feishu
-                .send_post_markdown(provider, &target, text, Some(&uuid))
-                .await
+            if let Some(reply_msg_id) = route.thread_reply_target() {
+                match feishu
+                    .reply_post_markdown(provider, reply_msg_id, text, true, Some(&uuid))
+                    .await
+                {
+                    Ok(res) => Ok(res),
+                    Err(reply_err) => {
+                        warn!(
+                            provider_id = %provider.id,
+                            reply_to_message_id = %reply_msg_id,
+                            error = %reply_err,
+                            "Feishu thread callback reply failed; falling back to direct send"
+                        );
+                        feishu
+                            .send_post_markdown(provider, &target, text, Some(&uuid))
+                            .await
+                    }
+                }
+            } else {
+                feishu
+                    .send_post_markdown(provider, &target, text, Some(&uuid))
+                    .await
+            }
         }
         _ => client.send_text(provider, &target, text).await,
     };

@@ -1,4 +1,6 @@
+use super::message_content::field;
 use super::*;
+use serde_json::{json, Value};
 
 #[derive(Clone, Debug)]
 pub struct FeishuFetchedMessage {
@@ -26,15 +28,45 @@ impl FeishuProvider {
         config: &ImProviderConfig,
         message_id: &str,
     ) -> Result<FeishuFetchedMessage> {
-        let original = self
+        let message_id = message_id.trim();
+        let mut items = self
             .fetch_message_with_card_format(config, message_id, true)
             .await?;
-        if original.msg_type == "interactive" && original.text.trim().is_empty() {
-            return self
+        // CardKit IDs need the default presentation. Retry the whole envelope
+        // at most once, including when the ID is inside a forwarded conversation.
+        let missing: Vec<_> = items
+            .iter()
+            .enumerate()
+            .filter_map(|(index, item)| {
+                (is_card(item)
+                    && item["deleted"] != true
+                    && extract_card_text(&decode_content(&item["body"]["content"])).is_empty())
+                .then_some(index)
+            })
+            .collect();
+        if !missing.is_empty() {
+            match self
                 .fetch_message_with_card_format(config, message_id, false)
-                .await;
+                .await
+            {
+                Ok(visible) => {
+                    for index in missing {
+                        let item = &mut items[index];
+                        if let Some(other) = visible.iter().find(|v| {
+                            is_card(v)
+                                && v["message_id"] == item["message_id"]
+                                && v["chat_id"] == item["chat_id"]
+                                && v["upper_message_id"] == item["upper_message_id"]
+                        }) {
+                            item["body"] = other["body"].clone();
+                            item["deleted"] = other["deleted"].clone();
+                        }
+                    }
+                }
+                Err(error) => warn!(%message_id,%error,"Feishu card presentation unavailable"),
+            }
         }
-        Ok(original)
+        parse_items(message_id, &items)
     }
 
     async fn fetch_message_with_card_format(
@@ -42,7 +74,7 @@ impl FeishuProvider {
         config: &ImProviderConfig,
         message_id: &str,
         original_card_json: bool,
-    ) -> Result<FeishuFetchedMessage> {
+    ) -> Result<Vec<Value>> {
         let message_id = message_id.trim();
         if message_id.is_empty() {
             return Err(bifrost_core::BifrostError::Config(
@@ -65,7 +97,7 @@ impl FeishuProvider {
                 "fetch Feishu referenced message request failed: {error}"
             ))
         })?;
-        let value: serde_json::Value = response.json().await.map_err(|error| {
+        let mut value: serde_json::Value = response.json().await.map_err(|error| {
             bifrost_core::BifrostError::Network(format!(
                 "fetch Feishu referenced message response parse failed: {error}"
             ))
@@ -88,120 +120,101 @@ impl FeishuProvider {
                 "fetch Feishu referenced message failed: code={code}, msg={message}"
             )));
         }
-        let items = value
-            .get("data")
-            .and_then(|data| data.get("items"))
-            .and_then(serde_json::Value::as_array)
-            .filter(|items| !items.is_empty())
-            .ok_or_else(|| {
-                bifrost_core::BifrostError::NotFound(format!(
-                    "Feishu referenced message not found: {message_id}"
-                ))
-            })?;
-        let item = &items[0];
-        let raw_content = item
-            .get("body")
-            .and_then(|body| body.get("content"))
-            .and_then(serde_json::Value::as_str)
-            .and_then(|content| serde_json::from_str::<serde_json::Value>(content).ok())
-            .unwrap_or_else(|| serde_json::json!({}));
-        let msg_type = item
-            .get("msg_type")
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or("unknown")
-            .to_string();
-        let mentions = parse_feishu_mentions(item.get("mentions"));
-        let (text, images, files) = if msg_type == "merge_forward" && items.len() > 1 {
-            let mut merged_lines = Vec::new();
-            let mut merged_images = Vec::new();
-            let mut merged_files = Vec::new();
-            for child in &items[1..] {
-                let child_type = child
-                    .get("msg_type")
-                    .and_then(serde_json::Value::as_str)
-                    .unwrap_or("unknown");
-                let child_raw = child
-                    .get("body")
-                    .and_then(|body| body.get("content"))
-                    .and_then(serde_json::Value::as_str)
-                    .and_then(|content| serde_json::from_str::<serde_json::Value>(content).ok())
-                    .unwrap_or_else(|| serde_json::json!({}));
-                let child_mentions = parse_feishu_mentions(child.get("mentions"));
-                let child_text = if child_type == "interactive" {
-                    extract_card_text(&child_raw)
-                } else {
-                    extract_feishu_message_text(&child_raw, &child_mentions)
-                };
-                let child_sender = child
-                    .get("sender")
-                    .and_then(|sender| sender.get("id"))
-                    .and_then(serde_json::Value::as_str)
-                    .unwrap_or("unknown");
-                let (c_imgs, c_files) = parse_feishu_message_attachments(child_type, &child_raw);
-                merged_images.extend(c_imgs);
-                merged_files.extend(c_files);
-                if !child_text.trim().is_empty() {
-                    merged_lines.push(format!(
-                        "[{child_sender} ({child_type})]: {}",
-                        child_text.trim()
-                    ));
-                }
+        Ok(value
+            .pointer_mut("/data/items")
+            .and_then(Value::as_array_mut)
+            .map(std::mem::take)
+            .unwrap_or_default())
+    }
+}
+
+fn is_card(item: &Value) -> bool {
+    matches!(field(item, "msg_type"), Some("interactive" | "card"))
+}
+
+pub(super) fn parse_items(message_id: &str, items: &[Value]) -> Result<FeishuFetchedMessage> {
+    let item = items
+        .iter()
+        .find(|v| field(v, "message_id") == Some(message_id))
+        .ok_or_else(|| {
+            bifrost_core::BifrostError::NotFound(format!(
+                "Feishu referenced message not found: {message_id}"
+            ))
+        })?;
+    let mut raw_content = decode_content(&item["body"]["content"]);
+    let msg_type = field(item, "msg_type").unwrap_or("unknown").to_owned();
+    let mentions = parse_feishu_mentions(item.get("mentions"));
+    let message_content::Parsed {
+        text,
+        images,
+        files,
+    } = if item["deleted"] == true {
+        raw_content = Value::Null;
+        message_content::Parsed {
+            text: "[已撤回/删除的消息]".into(),
+            ..Default::default()
+        }
+    } else if msg_type == "merge_forward" {
+        let (mut text, children) = forwarded_messages(message_id, field(item, "chat_id"), items);
+        // Some clients forward an excerpt on the envelope with blank text children.
+        if items.iter().all(|item| item["deleted"] != true)
+            && children.iter().all(|child| {
+                child["msg_type"] == "text"
+                    && field(&child["content"], "text").is_none()
+                    && child["content"]
+                        .as_str()
+                        .is_none_or(|s| s.trim().is_empty())
+            })
+        {
+            if let Some(excerpt) = field(&raw_content, "text") {
+                text = bifrost_core::text::truncate_chars_with_ellipsis(excerpt, 16_000);
             }
-            let combined = if merged_lines.is_empty() {
-                extract_feishu_message_text(&raw_content, &mentions)
-            } else {
-                format!(
-                    "[合并转发消息，共 {} 条]\n{}",
-                    merged_lines.len(),
-                    merged_lines.join("\n")
-                )
-            };
-            (combined, merged_images, merged_files)
-        } else {
-            let text = if msg_type == "interactive" {
-                extract_card_text(&raw_content)
-            } else {
-                extract_feishu_message_text(&raw_content, &mentions)
-            };
-            let (images, files) = parse_feishu_message_attachments(&msg_type, &raw_content);
-            (text, images, files)
-        };
-        Ok(FeishuFetchedMessage {
-            message_id: item
-                .get("message_id")
-                .and_then(serde_json::Value::as_str)
-                .unwrap_or(message_id)
-                .to_string(),
-            chat_id: item
-                .get("chat_id")
-                .and_then(serde_json::Value::as_str)
-                .unwrap_or_default()
-                .to_string(),
-            sender_id: item
-                .get("sender")
-                .and_then(|sender| sender.get("id"))
-                .and_then(serde_json::Value::as_str)
-                .unwrap_or("unknown")
-                .to_string(),
-            sender_type: item
-                .get("sender")
-                .and_then(|sender| sender.get("sender_type"))
-                .and_then(serde_json::Value::as_str)
-                .map(str::to_string),
-            msg_type,
+        }
+        raw_content = json!({"_bifrost_merge_forward_items":children});
+        let (images, files) = parse_feishu_message_attachments(&msg_type, &raw_content);
+        message_content::Parsed {
             text,
-            mentions,
             images,
             files,
-            raw_content,
-            create_time: item
-                .get("create_time")
-                .and_then(json_u64_from_string_or_number),
-            update_time: item
-                .get("update_time")
-                .and_then(json_u64_from_string_or_number),
-        })
-    }
+        }
+    } else {
+        parse_message(&msg_type, &raw_content, &mentions)
+    };
+    Ok(FeishuFetchedMessage {
+        message_id: item
+            .get("message_id")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or(message_id)
+            .to_string(),
+        chat_id: item
+            .get("chat_id")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default()
+            .to_string(),
+        sender_id: item
+            .get("sender")
+            .and_then(|sender| sender.get("id"))
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("unknown")
+            .to_string(),
+        sender_type: item
+            .get("sender")
+            .and_then(|sender| sender.get("sender_type"))
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_string),
+        msg_type,
+        text,
+        mentions,
+        images,
+        files,
+        raw_content,
+        create_time: item
+            .get("create_time")
+            .and_then(json_u64_from_string_or_number),
+        update_time: item
+            .get("update_time")
+            .and_then(json_u64_from_string_or_number),
+    })
 }
 
 pub(super) fn is_message_read_permission_error(code: i64, message: &str) -> bool {
@@ -245,30 +258,73 @@ pub(super) fn extract_card_text(card: &serde_json::Value) -> String {
                 ) {
                     return;
                 }
-                const VISUAL_KEYS: &[&str] = &[
-                    "header", "title", "subtitle", "body", "elements", "summary", "content", "text",
-                ];
-                for key in VISUAL_KEYS {
-                    if let Some(child) = map.get(*key) {
-                        collect(child, Some(key), parts);
+                if tag == "a" && (value["text"].is_string() || value["href"].is_string()) {
+                    let link = message_content::extract_feishu_message_text(value, &[]);
+                    if !link.is_empty() && parts.last() != Some(&link) {
+                        parts.push(link);
+                    }
+                    return;
+                }
+                if tag == "table" {
+                    if let (Some(columns), Some(rows)) =
+                        (value["columns"].as_array(), value["rows"].as_array())
+                    {
+                        for row in rows {
+                            let cells = columns
+                                .iter()
+                                .filter_map(|col| {
+                                    let name = message_content::field(col, "name")?;
+                                    let text = message_content::scalar(&row[name]);
+                                    let label =
+                                        message_content::field(col, "display_name").unwrap_or(name);
+                                    (!text.is_empty()).then(|| format!("{label}={text}"))
+                                })
+                                .collect::<Vec<_>>();
+                            if !cells.is_empty() {
+                                parts.push(cells.join(" | "));
+                            }
+                        }
+                    }
+                    return;
+                }
+                if matches!(tag, "img" | "image") {
+                    parts.push("[卡片图片]".to_owned());
+                }
+                if tag == "at" {
+                    if let Some(user) = message_content::field(value, "user_name")
+                        .or_else(|| message_content::field(value, "user_id"))
+                    {
+                        parts.push(user.to_owned());
                     }
                 }
-                for (key, child) in map {
-                    if VISUAL_KEYS.contains(&key.as_str())
-                        || matches!(
-                            key.as_str(),
-                            "url"
-                                | "multi_url"
-                                | "behaviors"
-                                | "value"
-                                | "tag"
-                                | "schema"
-                                | "config"
-                        )
-                    {
-                        continue;
+                // Walk only display containers. Callback payloads, behaviour,
+                // configuration, URLs and template variables are not text.
+                for key in [
+                    "header",
+                    "title",
+                    "subtitle",
+                    "body",
+                    "elements",
+                    "columns",
+                    "text_tag_list",
+                    "img_list",
+                    "fields",
+                    "rows",
+                    "summary",
+                    "content",
+                    "text",
+                    "alt",
+                    "i18n_elements",
+                    "i18n_content",
+                    "i18n_text",
+                ] {
+                    if let Some(child) = map.get(key) {
+                        if key.starts_with("i18n_") {
+                            collect(message_content::locale(child), Some("content"), parts);
+                        } else {
+                            collect(child, Some(key), parts);
+                        }
                     }
-                    collect(child, Some(key), parts);
                 }
             }
             serde_json::Value::Array(items) => {
@@ -277,7 +333,10 @@ pub(super) fn extract_card_text(card: &serde_json::Value) -> String {
                 }
             }
             serde_json::Value::String(text)
-                if matches!(field, Some("content" | "text" | "title" | "summary")) =>
+                if matches!(
+                    field,
+                    Some("content" | "text" | "title" | "summary" | "subtitle" | "alt")
+                ) =>
             {
                 let text = text.trim();
                 if !text.is_empty() && parts.last().is_none_or(|last| last != text) {
@@ -291,6 +350,113 @@ pub(super) fn extract_card_text(card: &serde_json::Value) -> String {
     let mut parts = Vec::new();
     collect(card, None, &mut parts);
     bifrost_core::text::truncate_chars(&parts.join("\n"), MAX_CARD_TEXT_CHARS)
+}
+
+// GET returns a flat list. Only follow upper_message_id edges reachable
+// from the requested container. Never issue a GET for a child identifier.
+fn forwarded_messages(root: &str, chat: Option<&str>, items: &[Value]) -> (String, Vec<Value>) {
+    use std::collections::HashSet;
+    let mut by_parent: HashMap<&str, Vec<&Value>> = HashMap::new();
+    for item in items {
+        // Forwarding can cross chats. Explicit edges identify the forwarded
+        // children. Do not attach unrelated top-level items from other chats.
+        if field(item, "upper_message_id").is_none()
+            && field(item, "chat_id").is_some_and(|id| Some(id) != chat)
+        {
+            continue;
+        }
+        if field(item, "message_id") != Some(root) {
+            by_parent
+                .entry(field(item, "upper_message_id").unwrap_or(root))
+                .or_default()
+                .push(item);
+        }
+    }
+    for siblings in by_parent.values_mut() {
+        siblings.sort_by_key(|item| {
+            json_u64_from_string_or_number(&item["create_time"]).unwrap_or(u64::MAX)
+        });
+    }
+    let mut leaf_count = 0;
+    let mut stack = Vec::new();
+    let mut seen = HashSet::from([root]);
+    let mut children = Vec::new();
+    let mut lines = vec!["[合并转发]".to_owned()];
+    let mut length = 0;
+    let mut push_children = |id: &str, depth: usize, stack: &mut Vec<_>| {
+        if let Some(group) = by_parent.remove(id) {
+            stack.extend(group.into_iter().rev().map(|v| (v, depth)));
+        }
+    };
+    push_children(root, 0, &mut stack);
+    while let Some((item, depth)) = stack.pop() {
+        if lines.len() > 200 || length >= 16000 {
+            lines.push("[其余转发内容已截断]".into());
+            break;
+        }
+        let id = field(item, "message_id");
+        if id.is_some_and(|id| !seen.insert(id)) {
+            continue;
+        }
+        let kind = field(item, "msg_type").unwrap_or("unknown");
+        let sender = field(&item["sender"], "name")
+            .or_else(|| field(&item["sender"], "id"))
+            .unwrap_or("未知发送者");
+        let role = if item["sender"]["sender_type"] == "app" {
+            " (bot)"
+        } else {
+            ""
+        };
+        let prefix = format!("{}- {sender}{role}：", "  ".repeat(depth));
+        if item["deleted"] == true {
+            let line = format!("{prefix}[已撤回/删除的消息]");
+            length += line.chars().count();
+            lines.push(line);
+            continue;
+        }
+        let body = decode_content(&item["body"]["content"]);
+        let text = if kind == "merge_forward" {
+            if let Some(id) = id.filter(|_| depth < 8) {
+                let before = stack.len();
+                push_children(id, depth + 1, &mut stack);
+                if stack.len() == before {
+                    "[嵌套合并转发（无子消息）]".to_owned()
+                } else {
+                    "[嵌套合并转发]".to_owned()
+                }
+            } else {
+                "[嵌套转发未展开]".to_owned()
+            }
+        } else {
+            leaf_count += 1;
+            let mentions = parse_feishu_mentions(item.get("mentions"));
+            let parsed = parse_message(kind, &body, &mentions);
+            let mut text =
+                super::super::group_context::render_message_mentions(&parsed.text, &mentions);
+            if !parsed.images.is_empty() {
+                text.push_str("[图片]");
+            }
+            for file in parsed.files {
+                text.push_str(&format!(
+                    "[文件 {}]",
+                    file.name.as_deref().unwrap_or(&file.file_key)
+                ));
+            }
+            text
+        };
+        let line = bifrost_core::text::truncate_chars_with_ellipsis(
+            &format!("{prefix}{text}"),
+            16000 - length,
+        );
+        length += line.chars().count();
+        lines.push(line);
+        children.push(json!({"message_id":id,"msg_type":kind,"content":body}));
+    }
+    if lines.len() == 1 {
+        return ("[合并转发消息（暂无可读取的子消息）]".into(), children);
+    }
+    lines[0] = format!("[合并转发消息（共 {leaf_count} 条子消息）]");
+    (lines.join("\n"), children)
 }
 
 #[cfg(test)]

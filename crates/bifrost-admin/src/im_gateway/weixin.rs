@@ -1117,6 +1117,7 @@ impl WeixinProvider {
         });
         files.push(ImFileAttachment {
             file_key,
+            source_message_id: None,
             name: Some(name),
             mime_type: Some(mime_type),
             size_bytes,
@@ -1188,6 +1189,7 @@ impl WeixinProvider {
         }
         images.push(ImImageAttachment {
             file_key,
+            source_message_id: None,
             source: ImImageSource::MessageResource,
             mime_type: Self::string_field(image, &["mime_type", "content_type"])
                 .or_else(|| Some("image/png".to_string())),

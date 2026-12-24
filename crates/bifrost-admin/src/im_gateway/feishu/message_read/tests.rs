@@ -9,6 +9,13 @@ use hyper_util::rt::TokioIo;
 use std::sync::Arc;
 
 async fn spawn_message_api(reply_body: &'static str) -> (String, tokio::task::JoinHandle<()>) {
+    spawn_message_variants(reply_body, reply_body).await
+}
+
+async fn spawn_message_variants(
+    original: &'static str,
+    visible: &'static str,
+) -> (String, tokio::task::JoinHandle<()>) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
         .expect("bind loopback Feishu message fixture");
@@ -26,8 +33,15 @@ async fn spawn_message_api(reply_body: &'static str) -> (String, tokio::task::Jo
                         .ends_with("/auth/v3/tenant_access_token/internal")
                     {
                         r#"{"code":0,"tenant_access_token":"token","expire":7200}"#
+                    } else if request
+                        .uri()
+                        .query()
+                        .unwrap_or_default()
+                        .contains("card_msg_content_type")
+                    {
+                        original
                     } else {
-                        reply_body
+                        visible
                     };
                     Ok::<_, hyper::Error>(
                         Response::builder()
@@ -280,4 +294,404 @@ fn message_read_permission_help_is_actionable() {
     assert!(help.contains("im:message:readonly"));
     assert!(help.contains("im:message.group_msg"));
     assert!(help.contains("创建并发布新版本"));
+}
+
+#[test]
+fn feishu_forward_tree_uses_requested_root_and_keeps_media_for_recovery() {
+    let root = json!({"msg_type":"merge_forward","message_id":"root","chat_id":"chat"});
+    let nested =
+        json!({"msg_type":"merge_forward","message_id":"nested","upper_message_id":"root"});
+    let text = json!({"msg_type":"text","message_id":"first","upper_message_id":"nested","sender":{"id":"ou_a"},"body":{"content":{"text":"hello @_user_1"}},"mentions":[{"key":"@_user_1","id":"ou_b","name":"Bob"}]});
+    let file = json!({"msg_type":"media","message_id":"video","upper_message_id":"nested","body":{"content":{"file_name":"demo.mp4","image_key":"img_cover","file_key":"file_video"}}});
+    let removed = json!({"message_id":"gone","deleted":true,"msg_type":"text","body":{"content":{"text":"secret"}}});
+    let other = json!({"message_id":"wrong","upper_message_id":"not_here","msg_type":"text","body":{"content":{"text":"secret"}}});
+    let tail =
+        json!({"message_id":"last","msg_type":"interactive","body":{"content":{"title":"end"}}});
+    let m = parse_items(
+        "root",
+        &[
+            text.clone(),
+            root.clone(),
+            nested,
+            text,
+            file,
+            removed.clone(),
+            other,
+            json!({"message_id":"other_chat","chat_id":"elsewhere","msg_type":"text","body":{"content":{"text":"secret"}}}),
+            tail,
+        ],
+    )
+    .unwrap();
+    assert_eq!(m.chat_id, "chat");
+    assert_eq!(m.text.matches("hello").count(), 1);
+    assert!(m.text.contains("ou_b") && m.text.contains("ou_a") && m.text.contains("撤回"));
+    assert!(m.text.find("hello").unwrap() < m.text.find("demo.mp4").unwrap());
+    assert!(m.text.ends_with("end") && !m.text.contains("secret"));
+    assert!(!m.raw_content.to_string().contains("secret"));
+    let (images, files) = parse_feishu_message_attachments(&m.msg_type, &m.raw_content);
+    assert_eq!(files[0].file_key, "file_video");
+    assert_eq!(images[0].file_key, "img_cover");
+    assert!(parse_items("gone", &[removed])
+        .unwrap()
+        .text
+        .contains("撤回"));
+    assert!(parse_items("root", &[root])
+        .unwrap()
+        .text
+        .contains("暂无可读取"));
+}
+
+#[test]
+fn feishu_card_and_forward_limits() {
+    let card = json!({"header":{"title":{"i18n_content":{"zh_cn":"标题","en_us":"Title"}}},"i18n_elements":{"zh_cn":[{"tag":"column_set","columns":[{"elements":[{"tag":"at","user_id":"@_user_1"},{"tag":"img","alt":"示意图"}]}]}]},"callback":{"text":"secret"}});
+    assert_eq!(
+        extract_card_text(&card),
+        "标题\n@_user_1\n[卡片图片]\n示意图"
+    );
+    let mut items = vec![json!({"message_id":"0","msg_type":"merge_forward"})];
+    for i in 1..=12 {
+        items.push(json!({"message_id":i.to_string(),"upper_message_id":(i-1).to_string(),"msg_type":"merge_forward"}));
+    }
+    items.push(
+        json!({"message_id":"a","msg_type":"text","body":{"content":{"text":"大".repeat(20000)}}}),
+    );
+    items.push(
+        json!({"message_id":"b","msg_type":"text","body":{"content":{"text":"unreachable"}}}),
+    );
+    let m = parse_items("0", &items).unwrap();
+    assert!(m.text.contains("嵌套转发未展开") && m.text.contains("已截断"));
+    assert!(!m.text.contains("unreachable"));
+}
+
+#[tokio::test]
+async fn feishu_nested_cardkit_uses_matching_visible_item_or_keeps_siblings() {
+    let original = r#"{"code":0,"data":{"items":[
+        {"message_id":"root","chat_id":"chat","msg_type":"merge_forward"},
+        {"message_id":"card","upper_message_id":"root","msg_type":"interactive","body":{"content":{"type":"card","data":{"card_id":"secret"}}}},
+        {"message_id":"plain","upper_message_id":"root","msg_type":"text","body":{"content":{"text":"keep me"}}}
+    ]}}"#;
+    let visible = r#"{"code":0,"data":{"items":[
+        {"message_id":"card","upper_message_id":"other","msg_type":"interactive","body":{"content":{"title":"secret"}}},
+        {"message_id":"card","upper_message_id":"root","msg_type":"interactive","body":{"content":{"title":"visible card"}}}
+    ]}}"#;
+    for (fallback, expected) in [
+        (visible, "visible card"),
+        (r#"{"code":230027}"#, "[interactive]"),
+    ] {
+        let (url, server) = spawn_message_variants(original, fallback).await;
+        let result = FeishuProvider::new()
+            .fetch_message(&config(url), "root")
+            .await
+            .unwrap();
+        assert!(result.text.contains(expected) && result.text.contains("keep me"));
+        assert!(!result.text.contains("secret"));
+        server.abort();
+    }
+}
+
+#[tokio::test]
+async fn fetch_message_expands_merge_forward_children_and_nested_items() {
+    let payload = serde_json::json!({
+        "code": 0,
+        "data": {
+            "items": [
+                {
+                    "message_id": "om_root_mf",
+                    "chat_id": "oc_group",
+                    "msg_type": "merge_forward",
+                    "sender": {"id": "ou_forwarder", "sender_type": "user"},
+                    "body": {"content": "Merged and Forwarded Message"},
+                    "create_time": "1710000099000"
+                },
+                {
+                    "message_id": "om_child_2",
+                    "upper_message_id": "om_root_mf",
+                    "chat_id": "oc_group",
+                    "msg_type": "interactive",
+                    "sender": {"id": "cli_bot", "sender_type": "app"},
+                    "body": {
+                        "content": serde_json::json!({
+                            "schema": "2.0",
+                            "header": {"title": {"tag": "plain_text", "content": "构建报告"}},
+                            "body": {"elements": [{"tag": "markdown", "content": "CI 全部通过"}]}
+                        }).to_string()
+                    },
+                    "create_time": "1710000002000"
+                },
+                {
+                    "message_id": "om_child_1",
+                    "upper_message_id": "om_root_mf",
+                    "chat_id": "oc_group",
+                    "msg_type": "text",
+                    "sender": {"id": "ou_alice", "sender_type": "user"},
+                    "body": {"content": r#"{"text":"先看第一条消息"}"#},
+                    "create_time": "1710000001000"
+                },
+                {
+                    "message_id": "om_child_3",
+                    "upper_message_id": "om_root_mf",
+                    "chat_id": "oc_group",
+                    "msg_type": "image",
+                    "sender": {"id": "ou_bob", "sender_type": "user"},
+                    "body": {"content": r#"{"image_key":"img_v3_child"}"#},
+                    "create_time": "1710000003000"
+                },
+                {
+                    "message_id": "om_child_4",
+                    "upper_message_id": "om_root_mf",
+                    "chat_id": "oc_group",
+                    "msg_type": "file",
+                    "sender": {"id": "ou_bob", "sender_type": "user"},
+                    "body": {"content": r#"{"file_key":"file_v3_child","file_name":"trace.log","file_size":42}"#},
+                    "create_time": "1710000004000"
+                },
+                {
+                    "message_id": "om_nested_mf",
+                    "upper_message_id": "om_root_mf",
+                    "chat_id": "oc_group",
+                    "msg_type": "merge_forward",
+                    "sender": {"id": "ou_carol", "sender_type": "user"},
+                    "body": {"content": r#"{"content":"Merged and Forwarded Message"}"#},
+                    "create_time": "1710000005000"
+                },
+                {
+                    "message_id": "om_nested_leaf",
+                    "upper_message_id": "om_nested_mf",
+                    "chat_id": "oc_group",
+                    "msg_type": "post",
+                    "sender": {"id": "ou_dave", "sender_type": "user"},
+                    "body": {
+                        "content": serde_json::json!({
+                            "title": "嵌套富文本",
+                            "content": [[{"tag": "text", "text": "嵌套内容"}]]
+                        }).to_string()
+                    },
+                    "create_time": "1710000006000"
+                }
+            ]
+        }
+    })
+    .to_string();
+    let body: &'static str = Box::leak(payload.into_boxed_str());
+    let (base_url, task) = spawn_message_api(body).await;
+    let message = FeishuProvider::new()
+        .fetch_message(&config(base_url), "om_root_mf")
+        .await
+        .expect("fetch expanded merge_forward");
+
+    assert_eq!(message.msg_type, "merge_forward");
+    assert!(message.text.contains("[合并转发消息（共 5 条子消息）]"));
+    let pos_first = message.text.find("先看第一条消息").expect("first child");
+    let pos_second = message.text.find("构建报告").expect("second child");
+    assert!(
+        pos_first < pos_second,
+        "children must be sorted by create_time"
+    );
+    assert!(message.text.contains("cli_bot (bot)"));
+    assert!(message.text.contains("CI 全部通过"));
+    assert!(message.text.contains("[嵌套合并转发]"));
+    assert!(message.text.contains("嵌套富文本"));
+    assert!(message.text.contains("嵌套内容"));
+
+    assert_eq!(message.images.len(), 1);
+    assert_eq!(message.images[0].file_key, "img_v3_child");
+    assert_eq!(
+        message.images[0].source_message_id.as_deref(),
+        Some("om_child_3")
+    );
+    assert_eq!(message.files.len(), 1);
+    assert_eq!(message.files[0].file_key, "file_v3_child");
+    assert_eq!(message.files[0].name.as_deref(), Some("trace.log"));
+    assert_eq!(
+        message.files[0].source_message_id.as_deref(),
+        Some("om_child_4")
+    );
+
+    // Persisted raw_content snapshot allows group_context to recover child attachments later.
+    let (re_images, re_files) =
+        parse_feishu_message_attachments("merge_forward", &message.raw_content);
+    assert_eq!(re_images.len(), 1);
+    assert_eq!(
+        re_images[0].source_message_id.as_deref(),
+        Some("om_child_3")
+    );
+    assert_eq!(re_files.len(), 1);
+    assert_eq!(re_files[0].source_message_id.as_deref(), Some("om_child_4"));
+    task.abort();
+}
+
+#[tokio::test]
+async fn fetch_message_merge_forward_retries_cardkit_child_and_handles_empty_children() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    // 1. Empty merge_forward fallback
+    let (empty_url, empty_task) = spawn_message_api(
+        r#"{"code":0,"data":{"items":[{"message_id":"om_empty_mf","chat_id":"oc_group","msg_type":"merge_forward","sender":{"id":"ou_sender","sender_type":"user"},"body":{"content":"Merged and Forwarded Message"}}]}}"#,
+    )
+    .await;
+    let empty = FeishuProvider::new()
+        .fetch_message(&config(empty_url), "om_empty_mf")
+        .await
+        .expect("empty merge_forward fallback");
+    assert_eq!(empty.text, "[合并转发消息（暂无可读取的子消息）]");
+    assert!(empty.images.is_empty());
+    assert!(empty.files.is_empty());
+    empty_task.abort();
+
+    // 2. Deleted message
+    let (del_url, del_task) = spawn_message_api(
+        r#"{"code":0,"data":{"items":[{"message_id":"om_del","chat_id":"oc_group","msg_type":"text","deleted":true,"sender":{"id":"ou_sender","sender_type":"user"},"body":{"content":""}}]}}"#,
+    )
+    .await;
+    let deleted = FeishuProvider::new()
+        .fetch_message(&config(del_url), "om_del")
+        .await
+        .expect("deleted message fallback");
+    assert_eq!(deleted.text, "[已撤回/删除的消息]");
+    del_task.abort();
+
+    // 3. Merge forward containing an unexpanded CardKit child triggers fallback retry
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let reads = Arc::new(AtomicUsize::new(0));
+    let server_reads = Arc::clone(&reads);
+    let task = tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = listener.accept().await else {
+                break;
+            };
+            let reads = Arc::clone(&server_reads);
+            tokio::spawn(async move {
+                let service = service_fn(move |request: Request<Incoming>| {
+                    let reads = Arc::clone(&reads);
+                    async move {
+                        let body = if request
+                            .uri()
+                            .path()
+                            .ends_with("/auth/v3/tenant_access_token/internal")
+                        {
+                            r#"{"code":0,"tenant_access_token":"token","expire":7200}"#
+                        } else if reads.fetch_add(1, Ordering::SeqCst) == 0 {
+                            r#"{"code":0,"data":{"items":[{"message_id":"om_mf_ck","chat_id":"oc_group","msg_type":"merge_forward","body":{"content":"Merged and Forwarded Message"}},{"message_id":"om_ck_child","upper_message_id":"om_mf_ck","chat_id":"oc_group","msg_type":"interactive","sender":{"id":"cli_app","sender_type":"app"},"body":{"content":"{\"card_id\":\"AAq9child\"}"}}]}}"#
+                        } else {
+                            r#"{"code":0,"data":{"items":[{"message_id":"om_mf_ck","chat_id":"oc_group","msg_type":"merge_forward","body":{"content":"Merged and Forwarded Message"}},{"message_id":"om_ck_child","upper_message_id":"om_mf_ck","chat_id":"oc_group","msg_type":"interactive","sender":{"id":"cli_app","sender_type":"app"},"body":{"content":"{\"title\":\"可见卡片\",\"elements\":[[{\"tag\":\"text\",\"text\":\"展开后正文\"}]]}"}}]}}"#
+                        };
+                        Ok::<_, hyper::Error>(Response::new(Full::new(Bytes::from_static(
+                            body.as_bytes(),
+                        ))))
+                    }
+                });
+                let _ = http1::Builder::new()
+                    .serve_connection(TokioIo::new(stream), service)
+                    .await;
+            });
+        }
+    });
+    let mf = FeishuProvider::new()
+        .fetch_message(&config(format!("http://{address}/open-apis")), "om_mf_ck")
+        .await
+        .expect("fetch merge_forward with cardkit child");
+    assert_eq!(reads.load(Ordering::SeqCst), 2);
+    assert!(mf.text.contains("可见卡片"));
+    assert!(mf.text.contains("展开后正文"));
+    task.abort();
+}
+
+#[test]
+fn merge_forward_handles_deleted_root_empty_nested_depth_limit_and_card_links() {
+    let deleted_root = parse_items(
+        "om_del_mf",
+        &[serde_json::json!({
+            "message_id": "om_del_mf",
+            "chat_id": "oc_g",
+            "msg_type": "merge_forward",
+            "deleted": true,
+            "body": {"content": ""}
+        })],
+    )
+    .unwrap();
+    assert_eq!(deleted_root.text, "[已撤回/删除的消息]");
+
+    let items = vec![
+        serde_json::json!({
+            "message_id": "om_root",
+            "chat_id": "oc_g",
+            "msg_type": "merge_forward",
+            "body": {"content": "Merged and Forwarded Message"}
+        }),
+        serde_json::json!({
+            "message_id": "om_nested_empty",
+            "upper_message_id": "om_root",
+            "msg_type": "merge_forward",
+            "sender": {"id": "ou_1", "sender_type": "user"},
+            "body": {"content": "Merged and Forwarded Message"}
+        }),
+        serde_json::json!({
+            "message_id": "om_mention_child",
+            "upper_message_id": "om_root",
+            "msg_type": "text",
+            "sender": {"id": "ou_1", "sender_type": "user"},
+            "mentions": [{"key": "@_user_1", "id": "ou_a", "name": "Alice"}],
+            "body": {"content": r#"{"text":"@_user_1 hi"}"#}
+        }),
+        serde_json::json!({
+            "message_id": "om_empty_child",
+            "upper_message_id": "om_root",
+            "msg_type": "image",
+            "sender": {"id": "ou_2", "sender_type": "user"},
+            "body": {"content": "{}"}
+        }),
+    ];
+    let parsed = parse_items("om_root", &items).unwrap();
+    assert!(parsed.text.contains("[嵌套合并转发（无子消息）]"));
+    assert!(parsed.text.contains("[image]"));
+    assert!(parsed.mentions.is_empty());
+    assert!(parsed.text.contains("ou_a"));
+
+    let mut deep_items = vec![serde_json::json!({
+        "message_id": "mf_0",
+        "chat_id": "oc_g",
+        "msg_type": "merge_forward",
+        "body": {"content": "Merged and Forwarded Message"}
+    })];
+    for level in 1..=10 {
+        deep_items.push(serde_json::json!({
+            "message_id": format!("mf_{level}"),
+            "upper_message_id": format!("mf_{}", level - 1),
+            "msg_type": "merge_forward",
+            "sender": {"id": "ou_deep", "sender_type": "user"},
+            "body": {"content": "Merged and Forwarded Message"}
+        }));
+    }
+    let deep = parse_items("mf_0", &deep_items).unwrap();
+    assert!(deep.text.contains("[嵌套转发未展开]"));
+
+    let card = serde_json::json!({
+        "elements": [[
+            {"tag": "a", "text": "Docs", "href": "https://docs.example"},
+            {"tag": "a", "text": "https://same.example", "href": "https://same.example"},
+            {"tag": "a", "href": "https://href-only.example"},
+            {"tag": "at", "user_name": "Alice"},
+            {"tag": "at", "user_id": "@_user_2"}
+        ]]
+    });
+    let card_text = extract_card_text(&card);
+    assert!(card_text.contains("[Docs](https://docs.example)"));
+    assert!(card_text.contains("https://same.example"));
+    assert!(card_text.contains("https://href-only.example"));
+    assert!(card_text.contains("Alice"));
+    assert!(card_text.contains("@_user_2"));
+}
+
+#[test]
+fn feishu_forward_excerpt_never_restores_a_deleted_child() {
+    let root = json!({"message_id":"root", "msg_type":"merge_forward","body":{"content":{"text":"private excerpt"}}});
+    let child = json!({"message_id":"gone","upper_message_id":"root","msg_type":"text","deleted":true,"body":{"content":{"text":"private child"}}});
+    let message = parse_items("root", &[root.clone(), child]).unwrap();
+    assert!(message.text.contains("撤回"));
+    assert!(!message.text.contains("private"));
+    assert_eq!(
+        parse_items("root", &[root]).unwrap().text,
+        "private excerpt"
+    );
 }

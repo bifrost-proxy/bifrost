@@ -1183,7 +1183,7 @@ fn handle_im_send(host: &str, port: u16, args: &[String]) -> Result<()> {
 }
 #[rustfmt::skip] enum ImSendPartArg { Text(String), Post(String), PostFile(String), Markdown(String), MarkdownFile(String), ImageFile(String), ImageKey(String), File(String), FileKey(String), CardFile(String), CardJson(String) }
 #[derive(Default)]
-#[rustfmt::skip] struct ImSendArgs { provider: Option<String>, bot_id: Option<String>, bot_name: Option<String>, target: Option<String>, chat_id: Option<String>, receive_id_type: Option<String>, receive_id: Option<String>, owner: bool, parts: Vec<ImSendPartArg>, card_title: Option<String>, card_text: Option<String>, card_image_file: Option<String>, card_image_key: Option<String>, card_image_alt: Option<String>, image_type: Option<String>, idempotency_key: Option<String>, output_format: String, help: bool }
+#[rustfmt::skip] struct ImSendArgs { provider: Option<String>, bot_id: Option<String>, bot_name: Option<String>, target: Option<String>, chat_id: Option<String>, receive_id_type: Option<String>, receive_id: Option<String>, reply_to: Option<String>, reply_in_thread: bool, owner: bool, parts: Vec<ImSendPartArg>, card_title: Option<String>, card_text: Option<String>, card_image_file: Option<String>, card_image_key: Option<String>, card_image_alt: Option<String>, image_type: Option<String>, idempotency_key: Option<String>, output_format: String, help: bool }
 impl std::fmt::Debug for ImSendArgs {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
@@ -1220,6 +1220,10 @@ fn parse_send_args(args: &[String]) -> Result<ImSendArgs> {
             "--chat-id" => parsed.chat_id = Some(next_send_arg(args, &mut i)?),
             "--receive-id-type" => parsed.receive_id_type = Some(next_send_arg(args, &mut i)?),
             "--receive-id" => parsed.receive_id = Some(next_send_arg(args, &mut i)?),
+            "--reply-to" | "--reply-to-message-id" => {
+                parsed.reply_to = Some(next_send_arg(args, &mut i)?)
+            }
+            "--reply-in-thread" => parsed.reply_in_thread = true,
             "--text" => parsed
                 .parts
                 .push(ImSendPartArg::Text(next_send_arg(args, &mut i)?)),
@@ -1354,6 +1358,12 @@ fn build_send_body(provider_id: &str, args: &ImSendArgs, parts: Vec<Value>) -> R
     };
     let mut body =
         json!({ "provider_id": provider_id, "destination": destination, "parts": parts });
+    if let Some(reply_to) = &args.reply_to {
+        body["reply_to_message_id"] = json!(reply_to);
+    }
+    if args.reply_in_thread {
+        body["reply_in_thread"] = json!(true);
+    }
     if let Some(key) = &args.idempotency_key {
         body["idempotency_key"] = json!(key);
     }
