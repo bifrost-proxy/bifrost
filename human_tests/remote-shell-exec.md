@@ -347,15 +347,14 @@ pnpm --dir packages/bifrost-sync-server exec tsx src/cli.ts -p "$RELAY_PORT" -d 
 - PTY 输出按 `pty_merged` 合流返回，不要求 stderr 单独还原。
 - interactive 命令退出后本地 raw mode guard 由 caller 主任务生命周期释放，即使 stdin reader 线程仍阻塞在 `stdin.read()`，终端也恢复到可正常回显/换行的 cooked 状态。
 
-### TC-RSE-08：策略版本变化后旧 grant 失效
+### TC-RSE-08：原授权跟随当前策略
 
-步骤：
-1. 建立一个可用 shell grant
-2. 修改 target 侧 `remote_shell.json`，让 version 递增
-3. 不重新 connect，直接再次执行 shell.exec
+使用隔离的 caller、relay 和 target，运行 `e2e-tests/tests/test_remote_shell_exec_streaming_e2e.sh` 中的 `run_live_policy_case`。
 
-预期：
-- caller 收到 `shell policy set version changed ... reconnect is required`
+1. 配对一次，给原授权绑定 `stream-shell`。改名并确认版本递增，原连接执行 `printf live-policy` 应输出 `live-policy`。
+2. 收紧同一策略至只允许 `pwd`，相同命令应被白名单拒绝。
+3. 停用该策略，相同命令应因策略停用被拒绝。
+4. 恢复原规则，相同命令应成功。全程不重新配对、不再次保存授权，授权 ID 不变。
 
 ### TC-RSE-09：删除指定 caller 的 grant 不影响其他 caller
 
@@ -472,7 +471,7 @@ rm -rf "$TARGET_DATA_DIR" "$CALLER_DATA_DIR" "$CALLER_2_DATA_DIR" "$RELAY_DATA_D
 | TC-RSE-05 | ✅ PASS | 新增 worker 回归后，caller 如果携带 `policy_id`，target 直接拒绝：`shell.exec caller must not specify policy_id; the target device selects policy`。 |
 | TC-RSE-06 | ✅ PASS | 新增 executor 回归后，`mode=all` 下若 `shell_text` 同时命中多条策略，target 返回 `matched multiple policies`，不会让 caller 选。 |
 | TC-RSE-07 | ✅ PASS | 真实隔离环境下，`Full Access` 成功执行 `printf full-access && /bin/pwd`；`Default Sandbox` 明确返回未实现拒绝。 |
-| TC-RSE-08 | ✅ PASS | target 改动 shell policy version 后，旧 grant 再执行会返回 `shell policy set version changed ... reconnect is required`。 |
+| TC-RSE-08 | ✅ PASS | 2026-12-24 隔离环境实测，改名和恢复后成功，收紧和停用后拒绝，授权 ID 不变。 |
 | TC-RSE-09 | ✅ PASS | 双 caller 真链路下只删除 caller A 的 grant，caller B 继续可执行，不受影响。 |
 | TC-RSE-10 | ✅ PASS | 2026-04-23 在隔离环境 `target=65323`、`relay=65324`、`TARGET_DATA_DIR=/tmp/bifrost-grant-target-lz76j2ye`、`CALLER_DATA_DIR=/tmp/bifrost-grant-caller-7d1nkfjp` 真实执行。先用 pair-code 建立 `remote_query` grant `VkQTKYzVCCokjPCrU6gKv`，caller 执行 `remote command exec -- /bin/pwd` 明确报 `saved remote authorization is read-only and does not allow shell.exec`。随后通过 target 本地 CLI `cargo run --bin bifrost -- --port 65323 remote grant update VkQTKYzVCCokjPCrU6gKv --access selected --policy pwd-argv` 将 grant 升级到 `selected[pwd-argv]`，返回 payload 中已包含 `policy_binding={mode:selected,policy_ids:[pwd-argv]}` 与 `shell_policy_set_version_snapshot=10`；caller 再执行 `/bin/pwd` 成功输出 `<REPO_ROOT>`，执行 `/bin/date` 被 target 拒绝：`program '/bin/date' is not allowed by policy 'pwd-argv'`。之后用真实浏览器打开 `http://127.0.0.1:65323/_bifrost/settings?tab=remote-invoke`，点击 Grants 的 `Edit Access`，把同一 grant 改为 `All enabled shell policies`，页面提示 `Grant access updated`；`GET /_bifrost/api/remote-invoke/grants` 随后返回 `policy_binding={mode:all}`，caller 执行 `--shell-text 'printf full-open && /bin/pwd'` 成功输出 `full-open<REPO_ROOT>`。最后直接检查 relay SQLite `/tmp/bifrost-grant-relay-k45bp4q4/bifrost-sync.db`：`bifrost_remote_invoke_grants` 表只有 `grant_scope` / `ssh_key_id` / `ssh_key_fingerprint` 等最小列，没有 `policy_binding` / `shell_policy_set_version_snapshot` / `interactive_allowed` / `stdin_allowed`；该 grant 在 relay 中仅记录 `grant_scope=remote_shell_exec`。target 本地 `/tmp/bifrost-grant-target-lz76j2ye/admin/remote_invoke_grant_policy.json` 则保存了 `policy_binding={mode:all}`、`shell_policy_set_version_snapshot=10`、`stdin_allowed=false`、`interactive_allowed=false`，证明策略细节只留在执行侧。 |
 | TC-RSE-11 | ✅ PASS | 2026-04-23 在隔离环境 `target=65461`、`relay=65462`、`TARGET_DATA_DIR=/var/folders/2k/nc0_nn9976l02sftpyhc9tz40000gn/T/bifrost-rse11-target-1ol13h2w`、`CALLER_DATA_DIR=/var/folders/2k/nc0_nn9976l02sftpyhc9tz40000gn/T/bifrost-rse11-caller-099y45el`、`RELAY_DATA_DIR=/var/folders/2k/nc0_nn9976l02sftpyhc9tz40000gn/T/bifrost-rse11-relay-4wrcjkru` 真实执行。对同一 `client_instance_id=a32cac09-ce8c-4ebf-8e9f-43238cd189ff` 和 caller 指纹连续完成两次 pair-code connect，第一次 grant 为 `p8DEHNdigh_dKEud4kOT6`，第二次 grant 为 `hOpA0_uoFILU5WqDFMJ4a`。第二次 connect 后直接执行 `target/debug/bifrost remote status --relay-url http://127.0.0.1:65462`，成功返回远端状态 JSON，不再出现 `saved connection transport no longer matches relay reusable authorization`。随后查询 relay `grants/reusable`，返回的正是第二次最新 grant `hOpA0_uoFILU5WqDFMJ4a`。再执行 `target/debug/bifrost remote disconnect --all --relay-url http://127.0.0.1:65462`，CLI 输出 `Revoking 1 connection(s)… ✓ hOpA0_uoFILU (eden)`；之后再次查询 `grants/reusable` 返回 `data=null`。最后直接检查 relay SQLite，两个 grant 都存在但状态均为 `removed`：`p8DEHNdigh_dKEud4kOT6 -> removed`、`hOpA0_uoFILU5WqDFMJ4a -> removed`，证明 reconnect 会覆盖旧 grant，而 `disconnect --all` 会清空该 caller 在该设备上的全部残留 reusable grants。 |

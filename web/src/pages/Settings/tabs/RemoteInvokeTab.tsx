@@ -106,6 +106,7 @@ import { copyToClipboard } from "../../../utils/clipboard";
 import { usePairingRequestStore } from "../../../stores/usePairingRequestStore";
 import PairingRequestModal from "../../../components/PairingRequestModal";
 import type { SyncStatus } from "../../../api/sync";
+import { selectedShellPolicies } from "./shellGrant";
 import type { PairingRequest } from "../../../api/remoteInvoke";
 import {
   getPowerStatus,
@@ -792,14 +793,6 @@ function getGrantAccessMode(grant: Grant): "query" | "selected" | "all" {
   return "all";
 }
 
-function getGrantSelectedPolicies(grant: Grant): string[] {
-  const binding = isRecord(grant.policy_binding) ? grant.policy_binding : null;
-  if (!binding || binding.mode !== "selected" || !Array.isArray(binding.policy_ids)) {
-    return [];
-  }
-  return binding.policy_ids.filter((item): item is string => typeof item === "string");
-}
-
 function getCallStatusColor(call: Call): string {
   switch (call.status) {
     case "completed":
@@ -1336,27 +1329,12 @@ export default function RemoteInvokeTab({
   const openGrantEditor = (grant: Grant) => {
     const accessMode = getGrantAccessMode(grant);
     const fa = grant.file_access || "none";
-    const isShell = accessMode === "selected" || accessMode === "all";
-    const hasFile = fa === "read" || fa === "read_write";
-
-    // Derive preset from current grant state
-    let preset: "query" | "full" | "shell_only" | "file_only" | "custom";
-    if (isShell && hasFile && grant.interactive_allowed) {
-      preset = "full";
-    } else if (isShell && hasFile && !grant.interactive_allowed) {
-      preset = "shell_only";
-    } else if (!isShell && hasFile) {
-      preset = "file_only";
-    } else if (!isShell && !hasFile) {
-      preset = "query";
-    } else {
-      preset = "custom";
-    }
-
+    // Presets rewrite the binding and file permissions. Preserve the exact
+    // grant until the user explicitly chooses a different preset.
     setEditingGrant(grant);
-    setGrantEditorPreset(preset);
+    setGrantEditorPreset(accessMode === "query" && fa === "none" ? "query" : "custom");
     setGrantEditorAccessMode(accessMode);
-    setGrantEditorSelectedPolicies(getGrantSelectedPolicies(grant));
+    setGrantEditorSelectedPolicies(selectedShellPolicies(grant));
     setGrantEditorStdinAllowed(Boolean(grant.stdin_allowed));
     setGrantEditorInteractiveAllowed(Boolean(grant.interactive_allowed));
     setGrantEditorFileAccess(fa as FileAccessScope);
@@ -1367,7 +1345,10 @@ export default function RemoteInvokeTab({
     if (!editingGrant) {
       return;
     }
-    if (grantEditorPreset === "custom" && grantEditorAccessMode === "selected" && grantEditorSelectedPolicies.length === 0) {
+    if (grantEditorPreset === "custom" && grantEditorAccessMode === "selected" && (
+      grantEditorSelectedPolicies.length === 0 ||
+      grantEditorSelectedPolicies.some((id) => !enabledShellPolicies.some((p) => p.id === id))
+    )) {
       message.error(t("remoteInvoke.grants.choosePolicy"));
       return;
     }
@@ -1436,6 +1417,7 @@ export default function RemoteInvokeTab({
     setGrantSaveLoading(true);
     try {
       await updateGrant(editingGrant.grant_id, payload);
+      void refreshShellConfig({ silent: true });
       message.success(t("remoteInvoke.grants.updated"));
       setGrantEditorOpen(false);
       setEditingGrant(null);
@@ -2744,11 +2726,6 @@ export default function RemoteInvokeTab({
                             {g.file_access && g.file_access !== "none" && (
                               <Tag color="blue">
                                 {g.file_access === "read_write" ? t("remoteInvoke.grants.fileRw") : t("remoteInvoke.grants.fileRead")}
-                              </Tag>
-                            )}
-                            {g.shell_policy_set_version_snapshot != null && (
-                              <Tag color="blue">
-                                {t("remoteInvoke.grants.shellSetVersion", { version: g.shell_policy_set_version_snapshot })}
                               </Tag>
                             )}
                           </Space>

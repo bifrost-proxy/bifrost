@@ -21,7 +21,7 @@ Bifrost Remote Invoke 除了远程只读诊断（status / traffic / search），
 - target 本地 `remote_shell.json` 独立存储 profile / policy set，`bifrost setting shell` 直接编辑。
 - grant scope 严格区分 `remote_query`（只读）与 `shell.exec`（可执行），只读 grant 拒绝执行 shell。
 - target 执行前校验 executable allowlist、shell_text regex allowlist、cwd allowlist、env key allowlist、stdin / pty 开关、timeout 上限、输出截断。
-- grant 与 `shell_policy_set_version_snapshot` 绑定；策略版本变更后旧 grant 自动失效。
+- grant 绑定策略范围，策略更新后下一次调用直接使用当前规则。
 - caller 侧 Recent Calls 记录 target 最终命中的 `policy_id` / `exec_mode`；命令内容通过 E2E 加密传输。
 - `--interactive` / `--pty` 支持 stdin 流式输入、Ctrl-C 转发、window resize、真实分配 Unix PTY 或 Windows ConPTY。
 - `--detach` 支持长任务：open_call 后立即返回 `call_id` / `relay_token`，后续通过 `bifrost remote job status|logs|watch` 复用 stream resume 通道恢复。
@@ -59,15 +59,13 @@ Bifrost Remote Invoke 除了远程只读诊断（status / traffic / search），
 - 通用参数：`--cwd`、`--env KEY=VAL`（多次）、`--timeout-ms`、`--stdin file|-`、`--interactive`、`--pty`、`--login`、`--detach`、`--no-verify-digest`。
 - 不允许 `--policy` / `policy_id`；target 侧根据 `mode`(single/all) 与命令内容自动选。
 
-### grant 与 policy set 版本绑定
+### grant 与当前策略
 
-grant 创建时快照 target 当前 `shell_policy_set_version`。target 每次执行前比对；不一致则返回：
+目标机在每次调用时检查授权状态、有效期、次数和 scope。Remote Worker 和主进程分别根据授权绑定和当前配置选出唯一允许该命令的策略。授权时的 `shell_policy_set_version_snapshot` 仅用于记录，不参与放行或拒绝。
 
-```
-shell policy set version changed on target (was v3, now v4); reconnect is required
-```
-
-CLI 在 caller 侧展示为 `run 'bifrost remote connect ...' to refresh grant`。
+- `selected` 保留原策略 ID。同一 ID 的规则收紧或放宽都会影响下一次调用。停用、删除或更换 ID 不会自动改绑。
+- `all` 使用当前所有启用的策略，包括新增的策略。无匹配或匹配多条时仍拒绝。
+- 修改策略无需重新配对或保存授权。需要改绑时可在原连接编辑权限。
 
 ### 输出与审计
 
@@ -164,7 +162,7 @@ Settings → Remote Invoke → Shell Access：`web/src/pages/Settings/tabs/Remot
 - allowlist / regex / cwd / env / stdin / pty / timeout / max output 全量校验。
 - `EncryptedEnvelope v2` 强制 ChaCha20-Poly1305 + X25519 ECDH + HKDF per-call 会话密钥。
 - Recent Calls / call meta 只保留路由级字段。
-- 策略版本变化让旧 grant 失效。
+- 策略变更后用原 grant 验证最新规则。
 
 ### Phase 3：stdin / PTY 交互能力（已完成）
 
@@ -216,7 +214,7 @@ Settings → Remote Invoke → Shell Access：`web/src/pages/Settings/tabs/Remot
 | TC-RSE-05 | caller 伪造 `policy_id` 被拒 |
 | TC-RSE-06 | `mode=all` 命中多条策略歧义拒绝 |
 | TC-RSE-07 | Full Access shell_text 可执行、Default Sandbox 拒绝 |
-| TC-RSE-08 | 策略版本变化后旧 grant 失效 |
+| TC-RSE-08 | 原 grant 跟随当前策略 |
 | TC-RSE-09 | 删除 caller A grant 不影响 caller B |
 | TC-RSE-10 | 编辑 grant 策略只落 target 本地 |
 | TC-RSE-11 | 重新 connect 覆盖同 caller/device 旧 grant，disconnect 清残留 |
