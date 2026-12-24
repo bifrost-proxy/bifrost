@@ -63,9 +63,10 @@ impl WorkerCallbackNotice {
 pub(super) struct CallbackBucketKey {
     pub(super) provider_id: String,
     pub(super) parent_session_key: String,
+    pub(super) route: CallbackRoute,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, Hash, PartialEq, Eq)]
 pub(super) struct CallbackRoute {
     pub(super) im_receive_id_type: Option<String>,
     pub(super) im_receive_id: Option<String>,
@@ -74,6 +75,28 @@ pub(super) struct CallbackRoute {
 }
 
 impl CallbackRoute {
+    pub(super) fn normalized(&self) -> Self {
+        let trim_opt = |value: &Option<String>| {
+            value
+                .as_deref()
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+                .map(ToString::to_string)
+        };
+        let im_thread_id = trim_opt(&self.im_thread_id);
+        let im_reply_to_message_id = if im_thread_id.is_some() {
+            trim_opt(&self.im_reply_to_message_id)
+        } else {
+            None
+        };
+        Self {
+            im_receive_id_type: trim_opt(&self.im_receive_id_type),
+            im_receive_id: trim_opt(&self.im_receive_id),
+            im_reply_to_message_id,
+            im_thread_id,
+        }
+    }
+
     pub(super) fn thread_reply_target(&self) -> Option<&str> {
         let has_thread = self
             .im_thread_id
@@ -87,19 +110,6 @@ impl CallbackRoute {
             .as_deref()
             .map(str::trim)
             .filter(|v| !v.is_empty())
-    }
-
-    pub(super) fn merge_from(&mut self, other: &Self) {
-        if self.im_receive_id.is_none() && other.im_receive_id.is_some() {
-            self.im_receive_id_type = other.im_receive_id_type.clone();
-            self.im_receive_id = other.im_receive_id.clone();
-        }
-        if self.im_thread_id.is_none() && other.im_thread_id.is_some() {
-            self.im_thread_id = other.im_thread_id.clone();
-        }
-        if self.im_reply_to_message_id.is_none() && other.im_reply_to_message_id.is_some() {
-            self.im_reply_to_message_id = other.im_reply_to_message_id.clone();
-        }
     }
 }
 
@@ -137,16 +147,18 @@ impl ManagerCallbackDispatcher {
             return;
         }
 
-        let key = CallbackBucketKey {
-            provider_id: task.provider_id.clone(),
-            parent_session_key: task.parent_session_key.clone(),
-        };
         let notice = WorkerCallbackNotice::from_task(task);
         let route = CallbackRoute {
             im_receive_id_type: task.im_receive_id_type.clone(),
             im_receive_id: task.im_receive_id.clone(),
             im_reply_to_message_id: task.im_reply_to_message_id.clone(),
             im_thread_id: task.im_thread_id.clone(),
+        }
+        .normalized();
+        let key = CallbackBucketKey {
+            provider_id: task.provider_id.clone(),
+            parent_session_key: task.parent_session_key.clone(),
+            route: route.clone(),
         };
 
         let should_spawn = {
@@ -160,7 +172,6 @@ impl ManagerCallbackDispatcher {
                     last_enqueued_at: Instant::now(),
                     preempt_retries: 0,
                 });
-            entry.route.merge_from(&route);
             upsert_coalesced_notice(&mut entry.notices, notice);
             entry.last_enqueued_at = Instant::now();
             if !entry.draining {
@@ -1052,5 +1063,43 @@ mod tests {
         assert_eq!(notices[0].summary.as_deref(), Some("v2"));
         assert_eq!(notices[1].status, ManagerTaskStatus::Completed);
         assert_eq!(notices[2].task_id, "wt_2");
+    }
+
+    #[test]
+    fn callback_bucket_keys_isolate_distinct_threads_and_strip_non_thread_reply_id() {
+        let thread_a = CallbackRoute {
+            im_receive_id_type: Some(" chat_id ".to_string()),
+            im_receive_id: Some("oc_1".to_string()),
+            im_reply_to_message_id: Some("om_a".to_string()),
+            im_thread_id: Some("omt_a".to_string()),
+        }
+        .normalized();
+        let thread_b = CallbackRoute {
+            im_receive_id_type: Some("chat_id".to_string()),
+            im_receive_id: Some("oc_1".to_string()),
+            im_reply_to_message_id: Some("om_b".to_string()),
+            im_thread_id: Some("omt_b".to_string()),
+        }
+        .normalized();
+        let main_chat_with_quote = CallbackRoute {
+            im_receive_id_type: Some("chat_id".to_string()),
+            im_receive_id: Some("oc_1".to_string()),
+            im_reply_to_message_id: Some("om_quote".to_string()),
+            im_thread_id: None,
+        }
+        .normalized();
+        let main_chat_plain = CallbackRoute {
+            im_receive_id_type: Some("chat_id".to_string()),
+            im_receive_id: Some("oc_1".to_string()),
+            im_reply_to_message_id: None,
+            im_thread_id: Some("   ".to_string()),
+        }
+        .normalized();
+
+        assert_ne!(thread_a, thread_b);
+        assert_ne!(thread_a, main_chat_with_quote);
+        assert_eq!(main_chat_with_quote, main_chat_plain);
+        assert_eq!(main_chat_with_quote.thread_reply_target(), None);
+        assert_eq!(thread_a.thread_reply_target(), Some("om_a"));
     }
 }

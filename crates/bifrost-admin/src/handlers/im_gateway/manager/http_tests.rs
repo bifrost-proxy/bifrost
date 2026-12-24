@@ -2386,6 +2386,7 @@ async fn manager_callbacks_store_worktree_and_direct_fallback_cover_edge_branche
     let key = CallbackBucketKey {
         provider_id: provider.id.clone(),
         parent_session_key: "feishu-cb:ou_owner".to_string(),
+        route: route.clone(),
     };
     let short_wait = Duration::from_millis(200);
     dispatch_manager_callback_turn(&service, &key, &route, &[], short_wait).await;
@@ -2394,6 +2395,7 @@ async fn manager_callbacks_store_worktree_and_direct_fallback_cover_edge_branche
         &CallbackBucketKey {
             provider_id: "missing-provider".to_string(),
             parent_session_key: "missing:ou".to_string(),
+            route: route.clone(),
         },
         &route,
         std::slice::from_ref(&notice),
@@ -5135,17 +5137,18 @@ async fn feishu_doc_comment_reactions_send_routing_and_merge_forward_hydration()
     assert_eq!(ask_resp.status(), reqwest::StatusCode::OK);
     mgr_srv.abort();
 
-    let mut cb_route = super::callbacks::CallbackRoute::default();
-    cb_route.merge_from(&super::callbacks::CallbackRoute {
+    let cb_route = super::callbacks::CallbackRoute {
         im_receive_id_type: Some("chat_id".to_string()),
         im_receive_id: Some("oc_p2p".to_string()),
         im_reply_to_message_id: Some("om_thread_leaf_1".to_string()),
         im_thread_id: Some("omt_thread_1".to_string()),
-    });
+    }
+    .normalized();
     let cb_notice = super::callbacks::WorkerCallbackNotice::from_task(&thread_task);
     let cb_key = super::callbacks::CallbackBucketKey {
         provider_id: provider.id.clone(),
         parent_session_key: "feishu-ux2:ou_owner".to_string(),
+        route: cb_route.clone(),
     };
     let held_session = service
         .agent_session_manager
