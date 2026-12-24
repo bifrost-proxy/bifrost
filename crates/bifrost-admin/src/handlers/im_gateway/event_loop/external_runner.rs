@@ -2131,10 +2131,42 @@ pub(super) async fn run_external_cli_agent_chat(
             }
         }
         let mut manager_typing_reaction: Option<(String, String)> = None;
-        if is_manager_natural_chat
-            && !progress_enabled
-            && !is_feishu_doc_comment_event(&current_event)
-        {
+        let mut doc_comment_typing_reaction: Option<(String, String, String)> = None;
+        if is_feishu_doc_comment_event(&current_event) {
+            if let (Some(feishu), Some(doc_ctx)) = (
+                ctx.client.feishu(),
+                current_event
+                    .message
+                    .as_ref()
+                    .and_then(|m| m.doc_comment.as_ref()),
+            ) {
+                if let Some(reply_id) = doc_ctx
+                    .reply_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|id| !id.is_empty())
+                {
+                    if feishu
+                        .update_drive_comment_reply_reaction(
+                            ctx.provider,
+                            &doc_ctx.file_token,
+                            &doc_ctx.file_type,
+                            reply_id,
+                            "add",
+                            "Typing",
+                        )
+                        .await
+                        .is_ok()
+                    {
+                        doc_comment_typing_reaction = Some((
+                            doc_ctx.file_token.clone(),
+                            doc_ctx.file_type.clone(),
+                            reply_id.to_string(),
+                        ));
+                    }
+                }
+            }
+        } else if is_manager_natural_chat && !progress_enabled {
             if let (Some(feishu), Some(msg_id)) = (
                 ctx.client.feishu(),
                 current_event
@@ -2781,6 +2813,20 @@ pub(super) async fn run_external_cli_agent_chat(
             }
         };
 
+        if let Some((file_token, file_type, reply_id)) = doc_comment_typing_reaction.take() {
+            if let Some(feishu) = ctx.client.feishu() {
+                let _ = feishu
+                    .update_drive_comment_reply_reaction(
+                        ctx.provider,
+                        &file_token,
+                        &file_type,
+                        &reply_id,
+                        "delete",
+                        "Typing",
+                    )
+                    .await;
+            }
+        }
         if let Some((msg_id, reaction_id)) = manager_typing_reaction.take() {
             if let Some(feishu) = ctx.client.feishu() {
                 if let Err(error) = feishu

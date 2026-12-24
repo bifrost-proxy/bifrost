@@ -39,6 +39,42 @@ impl Default for EventLoopOptions {
     }
 }
 
+pub(super) async fn hydrate_feishu_merge_forward_event(
+    client: &ImProviderClient,
+    provider: &ImProviderConfig,
+    event: &mut ImEvent,
+) {
+    if provider.provider_type != crate::im_gateway::types::ImProviderType::Feishu
+        || event.message.as_ref().and_then(|m| m.raw_type.as_deref()) != Some("merge_forward")
+    {
+        return;
+    }
+    let (Some(feishu), Some(msg_id)) = (
+        client.feishu(),
+        event
+            .source
+            .message_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|v| !v.is_empty()),
+    ) else {
+        return;
+    };
+    if let Ok(fetched) = feishu.fetch_message(provider, msg_id).await {
+        if let Some(msg) = event.message.as_mut() {
+            if !fetched.text.trim().is_empty() {
+                msg.text = fetched.text;
+            }
+            if msg.images.is_empty() && !fetched.images.is_empty() {
+                msg.images = fetched.images;
+            }
+            if msg.files.is_empty() && !fetched.files.is_empty() {
+                msg.files = fetched.files;
+            }
+        }
+    }
+}
+
 pub(super) fn is_feishu_doc_comment_event(event: &ImEvent) -> bool {
     event.event_type == crate::im_gateway::feishu::DOC_COMMENT_NOTICE_EVENT_TYPE
         || event.source.chat_type.as_deref() == Some("doc_comment")
@@ -204,7 +240,50 @@ pub(super) async fn prepare_feishu_doc_comment_dispatch(
         prompt_lines.push(format!("划词引用原文:\n> {q}"));
     }
     if thread_history.len() > 1 {
-        prompt_lines.push(format!("评论线程历史:\n{}", thread_history.join("\n")));
+        prompt_lines.push(format!(
+            "当前评论线程历史（共 {} 条）:\n{}",
+            thread_history.len(),
+            thread_history.join("\n")
+        ));
+    }
+    // Also fetch recent open comments on the same document (best-effort) so the
+    // Manager/Agent knows surrounding discussions and avoids repeating existing points.
+    if let Ok(other_comments) = feishu
+        .list_drive_comments(provider, &doc_ctx.file_token, &doc_ctx.file_type, 10)
+        .await
+    {
+        let mut sibling_summaries = Vec::new();
+        for item in other_comments
+            .iter()
+            .filter(|c| c.comment_id != doc_ctx.comment_id)
+            .take(5)
+        {
+            let first_text = item
+                .replies
+                .first()
+                .map(|r| truncate_str(r.text.trim(), 120))
+                .unwrap_or_default();
+            let q_preview = item
+                .quote
+                .as_deref()
+                .map(|q| format!("（引用「{}」）", truncate_str(q, 50)))
+                .unwrap_or_default();
+            if !first_text.is_empty() || !q_preview.is_empty() {
+                sibling_summaries.push(format!(
+                    "- 评论 `{}`{}（共 {} 条回复）：{}",
+                    item.comment_id,
+                    q_preview,
+                    item.replies.len(),
+                    first_text
+                ));
+            }
+        }
+        if !sibling_summaries.is_empty() {
+            prompt_lines.push(format!(
+                "同文档其他未解决评论参考:\n{}",
+                sibling_summaries.join("\n")
+            ));
+        }
     }
     if latest_text.is_empty() {
         prompt_lines.push(
@@ -868,6 +947,23 @@ pub(super) async fn run_event_loop_with_options(
             continue;
         }
 
+        if event.event_type == crate::im_gateway::feishu::CHAT_LIFECYCLE_CLEANUP_EVENT_TYPE {
+            if let Some(chat_id) = event.source.chat_id.as_deref() {
+                let group_sk = crate::im_gateway::group_context::build_group_session_key(
+                    &provider.id,
+                    chat_id,
+                );
+                let direct_group_sk = format!("im:{}:direct:group:{chat_id}", provider.id);
+                queue_manager.clear_session(&group_sk);
+                queue_manager.clear_session(&direct_group_sk);
+                agent_session_manager.clear_session(&group_sk);
+                agent_session_manager.clear_session(&direct_group_sk);
+                info!(provider_id = %provider.id, chat_id = %chat_id, "cleaned up Feishu group session state");
+            }
+            pending_completion.complete();
+            continue;
+        }
+
         // Deduplication: per Feishu docs, use message_id for idempotency
         // ("如有幂等需求请使用 message_id 去重，不要依赖 event_id").
         // Falls back to event_id for non-message events.
@@ -1243,6 +1339,7 @@ pub(super) async fn run_event_loop_with_options(
         let mut inbound_dispatch = if is_doc_comment_event {
             match prepare_feishu_doc_comment_dispatch(&client, &provider, &mut event).await {
                 Some(dispatch) => {
+                    info!(provider_id = %event.provider_id, event_id = %event.event_id, session_key = %dispatch.session_key, hydrated_text_len = dispatch.message_text.len(), "hydrated Feishu doc comment notice");
                     if let Err(error) = event_store.add(event.clone()) {
                         error!(error = %error, "failed to store Feishu doc comment event");
                     }
@@ -1363,6 +1460,7 @@ pub(super) async fn run_event_loop_with_options(
                 }
             }
         } else {
+            hydrate_feishu_merge_forward_event(&client, &provider, &mut event).await;
             if let Err(error) = event_store.add(event.clone()) {
                 error!(error = %error, "failed to store event");
             }
@@ -1913,6 +2011,11 @@ async fn feishu_new_group_command_text(
 }
 
 fn event_dedup_key(event: &ImEvent) -> &str {
+    if event.event_type == crate::im_gateway::feishu::MESSAGE_REACTION_CREATED_EVENT_TYPE
+        || event.event_type == crate::im_gateway::feishu::BOT_MENU_EVENT_TYPE
+    {
+        return &event.event_id;
+    }
     event
         .source
         .message_id
@@ -1993,7 +2096,39 @@ pub(super) async fn acknowledge_and_log_inbound_event(
     message_log_store: &Arc<ImMessageLogStore>,
 ) {
     let mut reaction_added = None;
-    if !is_feishu_doc_comment_event(event) {
+    if is_feishu_doc_comment_event(event) {
+        if let (Some(feishu), Some(doc_ctx)) = (
+            client.feishu(),
+            event.message.as_ref().and_then(|m| m.doc_comment.as_ref()),
+        ) {
+            if let Some(reply_id) = doc_ctx
+                .reply_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+            {
+                match feishu
+                    .update_drive_comment_reply_reaction(
+                        provider,
+                        &doc_ctx.file_token,
+                        &doc_ctx.file_type,
+                        reply_id,
+                        "add",
+                        "OK",
+                    )
+                    .await
+                {
+                    Ok(()) => reaction_added = Some(true),
+                    Err(error) => {
+                        debug!(error = %error, "failed to add OK reaction to Feishu doc comment");
+                        reaction_added = Some(false);
+                    }
+                }
+            }
+        }
+    } else if event.event_type != crate::im_gateway::feishu::MESSAGE_REACTION_CREATED_EVENT_TYPE
+        && event.event_type != crate::im_gateway::feishu::BOT_MENU_EVENT_TYPE
+    {
         if let Some(ref message_id) = event.source.message_id {
             match client.add_reaction(provider, message_id, "OK").await {
                 Ok(true) => {

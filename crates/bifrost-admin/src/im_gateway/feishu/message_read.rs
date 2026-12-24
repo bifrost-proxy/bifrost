@@ -88,16 +88,17 @@ impl FeishuProvider {
                 "fetch Feishu referenced message failed: code={code}, msg={message}"
             )));
         }
-        let item = value
+        let items = value
             .get("data")
             .and_then(|data| data.get("items"))
             .and_then(serde_json::Value::as_array)
-            .and_then(|items| items.first())
+            .filter(|items| !items.is_empty())
             .ok_or_else(|| {
                 bifrost_core::BifrostError::NotFound(format!(
                     "Feishu referenced message not found: {message_id}"
                 ))
             })?;
+        let item = &items[0];
         let raw_content = item
             .get("body")
             .and_then(|body| body.get("content"))
@@ -110,12 +111,61 @@ impl FeishuProvider {
             .unwrap_or("unknown")
             .to_string();
         let mentions = parse_feishu_mentions(item.get("mentions"));
-        let text = if msg_type == "interactive" {
-            extract_card_text(&raw_content)
+        let (text, images, files) = if msg_type == "merge_forward" && items.len() > 1 {
+            let mut merged_lines = Vec::new();
+            let mut merged_images = Vec::new();
+            let mut merged_files = Vec::new();
+            for child in &items[1..] {
+                let child_type = child
+                    .get("msg_type")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("unknown");
+                let child_raw = child
+                    .get("body")
+                    .and_then(|body| body.get("content"))
+                    .and_then(serde_json::Value::as_str)
+                    .and_then(|content| serde_json::from_str::<serde_json::Value>(content).ok())
+                    .unwrap_or_else(|| serde_json::json!({}));
+                let child_mentions = parse_feishu_mentions(child.get("mentions"));
+                let child_text = if child_type == "interactive" {
+                    extract_card_text(&child_raw)
+                } else {
+                    extract_feishu_message_text(&child_raw, &child_mentions)
+                };
+                let child_sender = child
+                    .get("sender")
+                    .and_then(|sender| sender.get("id"))
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("unknown");
+                let (c_imgs, c_files) = parse_feishu_message_attachments(child_type, &child_raw);
+                merged_images.extend(c_imgs);
+                merged_files.extend(c_files);
+                if !child_text.trim().is_empty() {
+                    merged_lines.push(format!(
+                        "[{child_sender} ({child_type})]: {}",
+                        child_text.trim()
+                    ));
+                }
+            }
+            let combined = if merged_lines.is_empty() {
+                extract_feishu_message_text(&raw_content, &mentions)
+            } else {
+                format!(
+                    "[合并转发消息，共 {} 条]\n{}",
+                    merged_lines.len(),
+                    merged_lines.join("\n")
+                )
+            };
+            (combined, merged_images, merged_files)
         } else {
-            extract_feishu_message_text(&raw_content, &mentions)
+            let text = if msg_type == "interactive" {
+                extract_card_text(&raw_content)
+            } else {
+                extract_feishu_message_text(&raw_content, &mentions)
+            };
+            let (images, files) = parse_feishu_message_attachments(&msg_type, &raw_content);
+            (text, images, files)
         };
-        let (images, files) = parse_feishu_message_attachments(&msg_type, &raw_content);
         Ok(FeishuFetchedMessage {
             message_id: item
                 .get("message_id")

@@ -3291,23 +3291,46 @@ pub(super) fn render_manager_runtime_context(
         }
     }
 
+    let is_doc_comment_route = im_route
+        .map(|(_, id)| crate::im_gateway::feishu::parse_feishu_doc_comment_target(id).is_some())
+        .unwrap_or(false);
+    let spawn_route_flags = if is_doc_comment_route {
+        provider
+            .owner_open_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .map(|owner| format!(" --receive-id-type 'open_id' --receive-id '{owner}'"))
+            .unwrap_or_default()
+    } else {
+        route_flags.clone()
+    };
+    let ack_content_flag = if is_doc_comment_route {
+        "--text"
+    } else {
+        "--post"
+    };
     lines.extend([
         "Manager Reply Style (Feishu/IM):".to_string(),
-        "- Your own replies automatically render as native Feishu `post` rich-text Markdown bubbles (adaptive bubble width with bold, inline code, lists, and links). Keep them concise, human, and scannable.".to_string(),
+        if is_doc_comment_route {
+            "- You are replying inside a Feishu Cloud Document / Base comment thread. Keep replies concise, plain-text readable, and scannable (comments render plain text, not cards).".to_string()
+        } else {
+            "- Your own replies automatically render as native Feishu `post` rich-text Markdown bubbles (adaptive bubble width with bold, inline code, lists, and links). Keep them concise, human, and scannable.".to_string()
+        },
         format!(
-            "- Immediate first-ack rule (avoid silent waiting): whenever a user request requires running commands, reading logs/files, inspecting tasks, or spawning background Workers (anything beyond an instant 1-second greeting/simple answer), understand the user's intent first and IMMEDIATELY send a brief 1-line acknowledgment via `{cli_prefix} im send --provider '{}'{} --post \"<short ack of what you're doing>\" --format json` BEFORE doing the heavy work, so the user immediately sees you are working on it instead of staring at an empty chat.",
+            "- Immediate first-ack rule (avoid silent waiting): whenever a user request requires running commands, reading logs/files, inspecting tasks, or spawning background Workers (anything beyond an instant 1-second greeting/simple answer), understand the user's intent first and IMMEDIATELY send a brief 1-line acknowledgment via `{cli_prefix} im send --provider '{}'{} {ack_content_flag} \"<short ack of what you're doing>\" --format json` BEFORE doing the heavy work, so the user immediately sees you are working on it instead of staring at an empty chat.",
             provider.id, route_flags
         ),
         "- Only background Workers render interactive Feishu progress cards because Workers carry detailed execution telemetry; you can autonomously choose `--text`, `--post` (adaptive Markdown bubble), `--markdown`/`--card-json` (adaptive-width Feishu card), `--file`, or `--image` via `bifrost im send` whenever needed.".to_string(),
         format!(
-            "- Multi-message & multi-topic reply rule: when the user sends multiple consecutive messages, asks 2+ distinct questions, or combines an action (like spawning a worker or sending a file) with other questions, do NOT wait to dump everything into one giant final wall of text. Reply to each distinct topic or completed milestone immediately as its own short bubble via `{cli_prefix} im send --provider '{}'{} --post \"<short reply for this topic>\" --format json`, and use your final response only for the remaining point or a brief wrap-up without repeating what you already sent.",
+            "- Multi-message & multi-topic reply rule: when the user sends multiple consecutive messages, asks 2+ distinct questions, or combines an action (like spawning a worker or sending a file) with other questions, do NOT wait to dump everything into one giant final wall of text. Reply to each distinct topic or completed milestone immediately as its own short bubble via `{cli_prefix} im send --provider '{}'{} {ack_content_flag} \"<short reply for this topic>\" --format json`, and use your final response only for the remaining point or a brief wrap-up without repeating what you already sent.",
             provider.id, route_flags
         ),
         "- If you need a structured decision from the user, you may either ask in chat or use `AskUserQuestion` (Bifrost renders it as an interactive Feishu Choice Card and resumes your turn automatically once the user selects an option or replies).".to_string(),
         "Agent Manager Control Plane CLI (delegate heavy/parallel work asynchronously without blocking this IM turn):".to_string(),
         format!(
             "- Spawn worker: {cli_prefix} agent spawn \"<PROMPT>\" --name \"<TITLE>\" --provider '{}' --parent-session '{}'{} [--cwd \"<ABS_PATH>\"] [--runner <RUNNER>] [--model <MODEL>] [--effort <low|medium|high|xhigh>] [--worktree] [--branch <BRANCH>] [--device <REMOTE_DEVICE>] --json",
-            provider.id, session_key, route_flags
+            provider.id, session_key, spawn_route_flags
         ),
         format!("- List workers: {cli_prefix} agent list --provider '{}' --json", provider.id),
         format!("- Inspect worker: {cli_prefix} agent status <TASK_ID> --json | {cli_prefix} agent logs <TASK_ID> --json"),
