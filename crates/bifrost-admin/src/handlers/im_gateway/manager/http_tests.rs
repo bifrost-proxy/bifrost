@@ -4793,7 +4793,7 @@ async fn feishu_doc_comment_reactions_send_routing_and_merge_forward_hydration()
     // completion, AND hydrates inbound `merge_forward` p2p messages!
     configure_mock_runner(
         &service,
-        "import sys; msg = sys.stdin.buffer.read().decode('utf-8', errors='replace'); print('SEEN:' + ('第一条子消息' if '第一条子消息' in msg else 'DOC_OK'))",
+        "import sys; msg = sys.stdin.buffer.read().decode('utf-8', errors='replace'); sys.stdout.buffer.write(('SEEN:' + ('FIRST_CHILD_OK' if '第一条子消息' in msg else 'DOC_OK') + '\\n').encode('utf-8'))",
     );
     let (ev_tx, ev_rx) = mpsc::unbounded_channel();
     let loop_handle = tokio::spawn(run_event_loop_with_options(
@@ -4904,7 +4904,7 @@ async fn feishu_doc_comment_reactions_send_routing_and_merge_forward_hydration()
             && b["content"]
                 .as_str()
                 .unwrap_or_default()
-                .contains("SEEN:第一条子消息")
+                .contains("SEEN:FIRST_CHILD_OK")
     }));
 
     // 7. Bundle send with `reply_to_message_id` + `reply_in_thread` replies directly inside the
