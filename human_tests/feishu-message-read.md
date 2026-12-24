@@ -3,7 +3,7 @@
 包含自动化回环基线和真实飞书端到端验证两部分。
 
 - **自动化回环基线**：运行 `bash e2e-tests/tests/test_feishu_group_session_context.sh`（使用调试版 Bifrost 与本机回环飞书/Runner 服务，校验入账、资源下载、提示拼装与 SQLite 存储）。
-- **真实飞书验证前提**：启动隔离预览实例（例如 `BIFROST_DISABLE_TRAY=1 BIFROST_SYNC_DISABLE_AUTO_LOGIN_PROMPT=1 BIFROST_DATA_DIR=./.bifrost-feishu-preview bifrost start -H 127.0.0.1 -p 19900 --no-system-proxy`），连接真实飞书测试机器人（需具备 `im:message:readonly`、`im:message.group_msg` 权限），在测试私聊/群聊中实测以下用例。
+- **真实飞书验证前提**：立即编译并启动隔离预览实例（例如 `BIFROST_DISABLE_TRAY=1 BIFROST_SYNC_DISABLE_AUTO_LOGIN_PROMPT=1 BIFROST_DATA_DIR=./.bifrost-feishu-preview cargo run --bin bifrost -- start -H 127.0.0.1 -p 19900 --no-system-proxy`），连接真实飞书测试机器人（需具备 `im:message:readonly`、`im:message.group_msg` 权限），在测试私聊/群聊中实测以下用例；验证结束后停止预览实例并清理 `./.bifrost-feishu-preview`。
 
 ## TC-FMR-01 引用与入站嵌套合并转发
 
