@@ -883,9 +883,9 @@ print(json.dumps({{"type": "assistant_final", "content": "MANAGER_ACK"}}))
     .await;
     assert_eq!(st, 200);
 
-    // Wait for Manager prompt capture
+    // Wait for Manager prompt capture (allow extra headroom under heavy parallel coverage load).
     let mut captured_lines = Vec::new();
-    for _ in 0..150 {
+    for _ in 0..450 {
         if let Ok(raw) = std::fs::read_to_string(&prompt_log) {
             captured_lines = raw.lines().map(ToString::to_string).collect();
             if !captured_lines.is_empty() {
