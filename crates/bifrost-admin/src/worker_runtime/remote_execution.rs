@@ -11,7 +11,7 @@ use once_cell::sync::Lazy;
 use serde::{Deserialize, Serialize};
 use tokio::sync::{mpsc, Mutex};
 
-use crate::remote_invoke::types::{FileAccessScope, RemoteCommand};
+use crate::remote_invoke::types::{AutomationScope, FileAccessScope, RemoteCommand};
 use crate::remote_invoke::{RemoteInvokeExecutor, RemoteInvokeResponse};
 
 use super::{
@@ -44,6 +44,10 @@ pub(crate) struct RemoteExecutionEnvelope {
     ssh_fingerprint: Option<String>,
     #[serde(default)]
     file_access: FileAccessScope,
+    #[serde(default)]
+    computer_use: AutomationScope,
+    #[serde(default)]
+    browser_use: AutomationScope,
 }
 
 impl RemoteExecutionEnvelope {
@@ -54,6 +58,8 @@ impl RemoteExecutionEnvelope {
             caller_fingerprint: command.caller_fingerprint.clone(),
             ssh_fingerprint: command.ssh_fingerprint.clone(),
             file_access: command.file_access,
+            computer_use: command.computer_use,
+            browser_use: command.browser_use,
         }
     }
 
@@ -62,6 +68,8 @@ impl RemoteExecutionEnvelope {
         self.command.caller_fingerprint = self.caller_fingerprint;
         self.command.ssh_fingerprint = self.ssh_fingerprint;
         self.command.file_access = self.file_access;
+        self.command.computer_use = self.computer_use;
+        self.command.browser_use = self.browser_use;
         self.command
     }
 
@@ -79,6 +87,14 @@ impl RemoteExecutionEnvelope {
 
     pub(crate) fn file_access(&self) -> FileAccessScope {
         self.file_access
+    }
+
+    pub(crate) fn computer_use(&self) -> AutomationScope {
+        self.computer_use
+    }
+
+    pub(crate) fn browser_use(&self) -> AutomationScope {
+        self.browser_use
     }
 
     pub(crate) fn command_kind(&self) -> crate::remote_invoke::types::CommandKind {

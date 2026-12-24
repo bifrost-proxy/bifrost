@@ -7,7 +7,7 @@ use serde_json::Value;
 
 use bifrost_core::{BifrostError, Result};
 
-use super::types::{FileAccessScope, GrantScope};
+use super::types::{AutomationScope, FileAccessScope, GrantScope};
 
 const GRANT_POLICY_STORE_FILE: &str = "remote_invoke_grant_policy.json";
 const GRANT_POLICY_STORE_VERSION: u32 = 1;
@@ -17,6 +17,10 @@ pub struct StoredGrantPolicy {
     pub grant_scope: GrantScope,
     #[serde(default)]
     pub file_access: FileAccessScope,
+    #[serde(default)]
+    pub computer_use: AutomationScope,
+    #[serde(default)]
+    pub browser_use: AutomationScope,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub policy_binding: Option<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]

@@ -414,6 +414,7 @@ dependencies = [
  "bcrypt",
  "bifrost-agent",
  "bifrost-asr",
+ "bifrost-automation",
  "bifrost-command",
  "bifrost-core",
  "bifrost-device",
@@ -534,6 +535,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "bifrost-automation"
+version = "0.0.213"
+dependencies = [
+ "base64 0.22.1",
+ "core-foundation 0.10.1",
+ "core-foundation-sys",
+ "futures-util",
+ "parking_lot",
+ "reqwest",
+ "rquickjs",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.19",
+ "tokio",
+ "tokio-tungstenite",
+ "tracing",
+ "url",
+ "uuid",
+]
+
+[[package]]
 name = "bifrost-cli"
 version = "0.0.213"
 dependencies = [
@@ -543,6 +566,7 @@ dependencies = [
  "bcrypt",
  "bifrost-admin",
  "bifrost-asr",
+ "bifrost-automation",
  "bifrost-command",
  "bifrost-core",
  "bifrost-device",

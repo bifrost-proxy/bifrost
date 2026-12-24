@@ -507,7 +507,7 @@ fn validate_client_command(command: &Commands) -> Result<()> {
         | Commands::Admin { .. }
         | Commands::Traffic { .. }
         | Commands::Capture { .. }
-        | Commands::Search { .. }
+        | Commands::Search(_)
         | Commands::Metrics { .. }
         | Commands::Login { .. }
         | Commands::Sync { .. }
@@ -521,7 +521,7 @@ fn validate_client_command(command: &Commands) -> Result<()> {
         Commands::Remote { .. } => {
             Some("Remote Invoke is a separate transport; use `bifrost remote` directly")
         }
-        Commands::Start { .. } | Commands::Stop | Commands::Restart { .. } => Some(
+        Commands::Start(_) | Commands::Stop | Commands::Restart { .. } => Some(
             "service lifecycle commands require local access or an explicit Remote Invoke workflow",
         ),
         Commands::CliProxy { .. }

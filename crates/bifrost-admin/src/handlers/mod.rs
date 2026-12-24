@@ -28,6 +28,7 @@ pub mod notification;
 pub mod ports;
 pub mod power;
 pub mod proxy;
+pub mod remote_automation;
 pub mod remote_invoke;
 pub mod replay;
 mod replay_ws;

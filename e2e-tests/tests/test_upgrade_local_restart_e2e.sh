@@ -329,26 +329,23 @@ assert_no_tray_helper_for_test_data_dir() {
 assert_post_upgrade_skills_installed() {
     local test_home="$1"
     local primary_skill="${test_home}/.codex/skills/bifrost/SKILL.md"
-    local remote_skill="${test_home}/.codex/skills/bifrost-remote/SKILL.md"
+    local remote_invoke_ref="${test_home}/.codex/skills/bifrost/references/remote-invoke.md"
+    local remote_automation_ref="${test_home}/.codex/skills/bifrost/references/remote-automation.md"
 
     if [[ ! -s "$primary_skill" ]]; then
         _log_fail "upgrade auto-installs primary Bifrost skill" "$primary_skill exists" "missing"
         return 1
     fi
-    if [[ ! -s "$remote_skill" ]]; then
-        _log_fail "upgrade auto-installs remote Bifrost skill" "$remote_skill exists" "missing"
+    if [[ ! -s "$remote_invoke_ref" || ! -s "$remote_automation_ref" ]]; then
+        _log_fail "upgrade auto-installs unified Bifrost remote reference skills" "$remote_invoke_ref and $remote_automation_ref exist" "missing"
         return 1
     fi
     if ! grep -Eq '^name: "?bifrost"?$' "$primary_skill"; then
         _log_fail "primary Bifrost skill has frontmatter" 'name: bifrost or name: "bifrost"' "$(head -n 5 "$primary_skill")"
         return 1
     fi
-    if ! grep -Eq '^name: "?bifrost-remote"?$' "$remote_skill"; then
-        _log_fail "remote Bifrost skill has frontmatter" 'name: bifrost-remote or name: "bifrost-remote"' "$(head -n 5 "$remote_skill")"
-        return 1
-    fi
 
-    _log_pass "upgrade auto-installs Bifrost skills into isolated HOME"
+    _log_pass "upgrade auto-installs unified Bifrost multi-file skill into isolated HOME"
 }
 
 copy_binary_with_version() {

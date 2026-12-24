@@ -1729,6 +1729,7 @@ pub fn run_foreground(
     let tls_config = load_tls_config(&config)?;
 
     let bifrost_dir = config_manager.data_dir().to_path_buf();
+    crate::commands::remote_automation::print_startup_automation_hint(&bifrost_dir);
     verify_restart_admission(&bifrost_dir, false)?;
     let system_proxy_manager = std::sync::Arc::new(tokio::sync::RwLock::new(
         bifrost_core::SystemProxyManager::new(bifrost_dir.clone()),

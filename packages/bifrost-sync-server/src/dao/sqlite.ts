@@ -519,7 +519,7 @@ export class SqliteRemoteInvokeDao implements IRemoteInvokeDao {
   async createGrant(g: RemoteInvokeGrant): Promise<RemoteInvokeGrant> {
     const callerPubkeyFp = g.caller_pubkey_fp ?? g.caller_fingerprint;
     this.db.prepare(
-      `INSERT INTO bifrost_remote_invoke_grants (id, user_id, client_instance_id, caller_fingerprint, caller_display_name, caller_pubkey, caller_pubkey_fp, caller_ephemeral_pub, client_ephemeral_pub, grant_mode, grant_scope, file_access, ssh_key_id, ssh_key_fingerprint, status, first_authorized_at, expires_at, session_token_hash, session_token_expires_at, last_nonce_seen, revoked_at, last_used_at, max_calls, remaining_calls, created_by, update_time) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      `INSERT INTO bifrost_remote_invoke_grants (id, user_id, client_instance_id, caller_fingerprint, caller_display_name, caller_pubkey, caller_pubkey_fp, caller_ephemeral_pub, client_ephemeral_pub, grant_mode, grant_scope, file_access, computer_use, browser_use, ssh_key_id, ssh_key_fingerprint, status, first_authorized_at, expires_at, session_token_hash, session_token_expires_at, last_nonce_seen, revoked_at, last_used_at, max_calls, remaining_calls, created_by, update_time) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     ).run(
       g.id,
       g.user_id,
@@ -533,6 +533,8 @@ export class SqliteRemoteInvokeDao implements IRemoteInvokeDao {
       g.grant_mode,
       g.grant_scope,
       g.file_access ?? 'none',
+      g.computer_use ?? 'none',
+      g.browser_use ?? 'none',
       g.ssh_key_id ?? '',
       g.ssh_key_fingerprint ?? '',
       g.status,
@@ -993,6 +995,8 @@ export class SqliteStorage implements IStorage {
         grant_mode            TEXT NOT NULL DEFAULT 'once',
         grant_scope           TEXT NOT NULL DEFAULT 'remote_query',
         file_access           TEXT NOT NULL DEFAULT 'none',
+        computer_use          TEXT NOT NULL DEFAULT 'none',
+        browser_use           TEXT NOT NULL DEFAULT 'none',
         ssh_key_id            TEXT NOT NULL DEFAULT '',
         ssh_key_fingerprint   TEXT NOT NULL DEFAULT '',
         status                TEXT NOT NULL DEFAULT 'active',
@@ -1094,6 +1098,8 @@ export class SqliteStorage implements IStorage {
       'ssh_key_id',
       'ssh_key_fingerprint',
       'file_access',
+      'computer_use',
+      'browser_use',
       'caller_pubkey',
       'caller_pubkey_fp',
       'session_token_hash',

@@ -29,6 +29,7 @@ import {
   grantModeTtlMs,
   normalizeGrantScope,
   normalizeFileAccess,
+  normalizeAutomationScope,
   resolveCommandKind,
   grantScopeAllowsCommand,
 } from './types';
@@ -531,6 +532,8 @@ export class RemoteInvokeService {
       grant_mode: grantMode as any,
       grant_scope: normalizeGrantScope(req.grant_scope),
       file_access: normalizeFileAccess(req.file_access),
+      computer_use: normalizeAutomationScope(req.computer_use),
+      browser_use: normalizeAutomationScope(req.browser_use),
       ssh_key_id: '',
       ssh_key_fingerprint: '',
       status: 'active',
@@ -576,6 +579,8 @@ export class RemoteInvokeService {
       grant_mode: grantMode,
       grant_scope: normalizeGrantScope(req.grant_scope),
       file_access: normalizeFileAccess(req.file_access),
+      computer_use: normalizeAutomationScope(req.computer_use),
+      browser_use: normalizeAutomationScope(req.browser_use),
       caller_ephemeral_pub: pairing.caller_ephemeral_pub,
       client_ephemeral_pub: req.client_ephemeral_pub,
     });
@@ -795,7 +800,7 @@ export class RemoteInvokeService {
     }
 
     const commandKind = resolveCommandKind(req.command_kind);
-    if (!grantScopeAllowsCommand(grant.grant_scope, commandKind, grant.file_access)) {
+    if (!grantScopeAllowsCommand(grant.grant_scope, commandKind, grant.file_access, grant.computer_use, grant.browser_use)) {
       throw new Error('grant_scope_mismatch');
     }
 
@@ -888,6 +893,8 @@ export class RemoteInvokeService {
       grant_id: grant.id,
       grant_scope: normalizeGrantScope(grant.grant_scope),
       file_access: normalizeFileAccess(grant.file_access),
+      computer_use: normalizeAutomationScope(grant.computer_use),
+      browser_use: normalizeAutomationScope(grant.browser_use),
       caller_fingerprint: grant.caller_fingerprint,
       ssh_key_fingerprint: grant.ssh_key_fingerprint || '',
       caller_pubkey: req.caller_pubkey ?? grant.caller_pubkey ?? '',
@@ -933,6 +940,8 @@ export class RemoteInvokeService {
       scope: normalizeGrantScope(grant.grant_scope),
       mode: grant.grant_mode,
       file_access: normalizeFileAccess(grant.file_access),
+      computer_use: normalizeAutomationScope(grant.computer_use),
+      browser_use: normalizeAutomationScope(grant.browser_use),
     };
     if (includeCryptoContext && grant.client_ephemeral_pub) {
       summary.client_ephemeral_pub = grant.client_ephemeral_pub;
@@ -1418,11 +1427,15 @@ export class RemoteInvokeService {
 
     const normalizedScope = normalizeGrantScope(req.grant_scope ?? grant.grant_scope);
     const normalizedFileAccess = normalizeFileAccess(req.file_access ?? grant.file_access);
+    const normalizedComputerUse = normalizeAutomationScope(req.computer_use ?? grant.computer_use);
+    const normalizedBrowserUse = normalizeAutomationScope(req.browser_use ?? grant.browser_use);
     const now = new Date().toISOString();
 
     await this.storage.remoteInvoke.updateGrant(grantId, {
       grant_scope: normalizedScope,
       file_access: normalizedFileAccess,
+      computer_use: normalizedComputerUse,
+      browser_use: normalizedBrowserUse,
       update_time: now,
     });
 
@@ -1435,6 +1448,8 @@ export class RemoteInvokeService {
       grant_id: grantId,
       grant_scope: normalizedScope,
       file_access: normalizedFileAccess,
+      computer_use: normalizedComputerUse,
+      browser_use: normalizedBrowserUse,
     });
 
     await this.storage.remoteInvoke.appendEvent({

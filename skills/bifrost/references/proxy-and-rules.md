@@ -1,0 +1,40 @@
+# 代理、Client 直连、规则与路由策略
+
+## 实例选择、安装与升级
+
+- 本机用 `bifrost <命令>`。操作服务前先看 `bifrost status --format json`，核对运行状态、端口和数据目录，复用已有实例。直接运行 `bifrost` 会启动代理。
+- 像 WebUI 一样管理另一台 Bifrost，用下文的 `bifrost client`。通过 Relay 配对、执行远端命令、传文件（`bifrost remote file upload` / `bifrost remote file download`）或桌面/浏览器自动化，见 [remote-invoke.md](remote-invoke.md) 与 [remote-automation.md](remote-automation.md)。
+- 用 `bifrost --version` 和 `bifrost --help` 确认本机能力，再查到具体操作，如 `bifrost traffic get --help`。参数、格式和可用子命令以当前版本为准。优先走 CLI，避免直接改数据文件。
+- 仅在任务需要时安装或执行 `bifrost upgrade`。`bifrost install-skill` 默认从主干覆盖更新技能目录，内容可能领先于已安装版本。缺少 CLI 时可用[官方安装脚本](https://github.com/bifrost-proxy/bifrost/blob/main/install-binary.sh)，仅装 CLI 可传 `--no-desktop --no-post-install`，避免额外安装桌面端、信任 CA、安装技能和启动服务。升级前可用 `version-check`，私有 CA 按需配置 `BIFROST_UPGRADE_CA_BUNDLE` 或 `BIFROST_GITHUB_CA_BUNDLE`，避免用 `BIFROST_UNSAFE_SSL` 全局关闭校验。
+
+## Client 直连 Admin API
+
+先查 `bifrost client target list`。新目标需在目标机开启 Admin Remote Access，优先使用 HTTPS。以下以 `devbox` 为例，按需添加目标和登录。
+
+```bash
+bifrost client target add devbox --url https://devbox.example.com:8443
+bifrost client target login devbox
+bifrost client --target devbox traffic list
+bifrost client --target devbox rule list
+```
+
+- 多目标显式传 `--target`，后续命令始终保留 Client 前缀。非交互登录用 `--password-stdin`。401 重新登录，403、网络错误或命令不支持时说明原因，不得改走本机数据目录或自动降级到 Remote Invoke。
+- 可查流量、管理规则、配置和 `policy`。Client 的 `status` 返回远端概览，字段与本机不同。启停服务、系统代理、CA、AI 和 IM 等本机操作不走 Client。
+
+## 代理与访问范围
+
+流量查询、运行时配置、路由策略和 IM Gateway 需要运行中的服务。本机规则、变量和脚本可离线管理。
+
+- 普通 `start` 沿用系统代理设置，新配置默认开启。无需接管系统流量时用 `bifrost start --no-system-proxy`。变更 `system-proxy`、会写入 shell 配置的 `cli-proxy`、CA 信任或对外开放端口前，确认用户授权和影响范围。
+- HTTPS 只有 CONNECT 时，先查 `ca` 信任与 `config show --section tls`。仅对需要的域名或应用启用解包，检查规则、域名、应用和 IP 策略的优先级。`--unsafe-ssl` 会跳过上游证书校验，无法代替客户端信任 CA。
+- `start --https` 开启 HTTPS 代理监听，`start --vpn` 同时开启 HTTPS、Shadowsocks、Trojan、Hysteria 2、TUIC 和 WireGuard。核对 `--vpn-bind` 和 `account` 认证，监听器公有 CA 或指纹查 `account certificates`。限制远程管理只走专用 HTTPS 监听用 `admin remote enable --https-only`。这些监听选项与 HTTPS 流量解包相互独立。
+- `whitelist` 管理来源 IP。用 `config connections`、`config performance`、`config memory` 和 `metrics` 排查连接与资源，用 `keep-awake` 管理本机 macOS 防休眠，`app` 管理桌面端。
+
+## 规则和路由策略
+
+- 普通规则用 `rule`，团队规则用 `group rule`，配合 `value` 和 `script`。按需查[规则语法](https://github.com/bifrost-proxy/bifrost/blob/main/docs/rule.md)和[脚本接口](https://github.com/bifrost-proxy/bifrost/blob/main/docs/scripts.md)。`script run` 使用模拟输入。修改后查 `rule active`，用经代理的测试请求和 `traffic list --has-rule-hit true` 核对命中与实际响应。
+- 临时对照用 `port bind`，绑定端口采用 Default 加指定规则，和主端口共享流量库。用 `--listener-port` 区分流量，完成后销毁本次创建的临时端口。批量迁移用 `import` / `export`，云同步用 `login` / `sync`。
+- 分享用 `rule share` 生成链接，对最终完整 URL 执行 `bifrost rule verify '<URL>' --json`。仅在退出码为 0 且 `valid=true` 时交付，改动后重新生成和校验。离线校验不证明业务请求已命中。
+- 加密监听的路由策略用 `policy`。从 `policy show` 取出 `document` 和 `revision`，对完整候选文档执行 `policy validate`、`policy diff`：
+  - `policy publish` 发布整份文档，`policy put` 新增或替换单个完整实体，`policy rollback` 恢复历史版本。三者都带读取时的 `--revision`，版本冲突时重读最新文档，合并变更后再校验。
+  - 用 `policy explain` 预测决策，`policy stats` 核对实际计数，`policy history` 查可回滚版本。

@@ -25,6 +25,7 @@ bifrost-tls = { path = "../bifrost-tls" }
 bifrost-storage = { path = "../bifrost-storage" }
 bifrost-script = { path = "../bifrost-script" }
 bifrost-power = { path = "../bifrost-power" }
+bifrost-automation = { path = "../bifrost-automation" }
 bifrost-asr = { path = "../bifrost-asr", default-features = false, features = ["core"] }
 parking_lot.workspace = true
 tracing.workspace = true

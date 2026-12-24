@@ -139,18 +139,18 @@ fn replacement_command(
 
     let parsed = Cli::try_parse_from(argv)
         .map_err(|_| BifrostError::Config("Invalid restart launch arguments".into()))?;
-    let Some(Commands::Start {
-        daemon: true,
-        yes: false,
-        host,
-        port,
-        ..
-    }) = parsed.command
-    else {
+    let Some(Commands::Start(start_args)) = parsed.command else {
         return Err(BifrostError::Config(
             "Expected daemon start for restart".into(),
         ));
     };
+    if !start_args.daemon || start_args.yes {
+        return Err(BifrostError::Config(
+            "Expected daemon start for restart".into(),
+        ));
+    }
+    let host = start_args.host;
+    let port = start_args.port;
     let mut command = Command::new(&argv[0]);
     crate::process::apply_preserved_runtime_env(&mut command, preserved_env);
     command.args(&argv[1..]).env(

@@ -1548,7 +1548,15 @@ fn install_skill_options_parse() {
 #[test]
 fn install_skill_installs_remote_skill_from_embedded_bundle() {
     let temp = tempfile::tempdir().expect("temp dir");
-    let target_dir = temp.path().join("skills").join("bifrost");
+    let skills_root = temp.path().join("skills");
+    let target_dir = skills_root.join("bifrost");
+    let legacy_remote_dir = skills_root.join("bifrost-remote");
+    fs::create_dir_all(&legacy_remote_dir).expect("seed legacy remote dir");
+    fs::write(
+        legacy_remote_dir.join("SKILL.md"),
+        "---\nname: \"bifrost-remote\"\ndescription: legacy\n---\n",
+    )
+    .expect("seed legacy remote skill");
 
     std::env::set_var("BIFROST_INSTALL_SKILL_SOURCE", "embedded");
     handle_install_skill(
@@ -1561,23 +1569,32 @@ fn install_skill_installs_remote_skill_from_embedded_bundle() {
     std::env::remove_var("BIFROST_INSTALL_SKILL_SOURCE");
 
     let primary_skill = target_dir.join("SKILL.md");
-    let remote_skill = target_dir
-        .parent()
-        .expect("target dir parent")
-        .join("bifrost-remote")
-        .join("SKILL.md");
+    let remote_ref = target_dir.join("references").join("remote-invoke.md");
+    let automation_ref = target_dir.join("references").join("remote-automation.md");
 
     assert!(
         primary_skill.exists(),
         "main bifrost skill should be installed"
     );
     assert!(
-        remote_skill.exists(),
-        "bifrost-remote skill should be installed as sibling"
+        remote_ref.exists(),
+        "remote-invoke reference should be installed under bifrost/references/"
+    );
+    assert!(
+        automation_ref.exists(),
+        "remote-automation reference should be installed under bifrost/references/"
+    );
+    assert!(
+        !legacy_remote_dir.exists(),
+        "legacy bifrost-remote sibling directory should be removed"
     );
 
-    let remote_content = fs::read_to_string(remote_skill).expect("remote skill content");
-    assert!(remote_content.contains("name: \"bifrost-remote\""));
+    let primary_content = fs::read_to_string(primary_skill).expect("primary skill content");
+    assert!(primary_content.contains("name: \"bifrost\""));
+    assert!(primary_content.contains("references/remote-invoke.md"));
+    assert!(primary_content.contains("references/remote-automation.md"));
+
+    let remote_content = fs::read_to_string(remote_ref).expect("remote reference content");
     // Current namespace: `bifrost setting shell ...`. The doc is kept lean
     // and should describe the current command surface, not legacy aliases.
     assert!(remote_content.contains("bifrost setting shell profile add"));
@@ -1599,6 +1616,13 @@ fn install_skill_installs_remote_skill_from_embedded_bundle() {
     // remote skill.
     assert!(!remote_content.contains("traffic.clear"));
     assert!(remote_content.contains("remote traffic {list,get,search}"));
+
+    let automation_content =
+        fs::read_to_string(automation_ref).expect("remote automation reference content");
+    assert!(automation_content.contains("bifrost remote doctor"));
+    assert!(automation_content.contains("bifrost remote setup"));
+    assert!(automation_content.contains("bifrost remote repl"));
+    assert!(automation_content.contains("bifrost remote mcp"));
 }
 
 #[test]

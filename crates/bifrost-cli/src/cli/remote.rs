@@ -44,6 +44,41 @@ pub enum RemoteCommands {
         #[command(subcommand)]
         action: crate::commands::keepawake::KeepAwakeAction,
     },
+    #[command(flatten)]
+    Automation(RemoteAutomationCommands),
+}
+
+#[derive(Subcommand, Clone, Debug)]
+pub enum RemoteAutomationCommands {
+    #[command(
+        about = "Remote or local Computer Use (AX tree, screenshot, click, set-value, perform-action, select-text, type, key, scroll, drag, paste, approve/deny app)"
+    )]
+    Computer(Box<crate::commands::remote_automation::RemoteComputerArgs>),
+    #[command(
+        about = "Remote or local Browser Use via native CDP (tabs, navigate, AX tree, screenshot, click, hover, drag, select, upload, dialog, wait, console, eval, raw CDP)"
+    )]
+    Browser(Box<crate::commands::remote_automation::RemoteBrowserArgs>),
+    #[command(
+        about = "Execute JavaScript in a persistent Computer Use + Browser Use REPL session (local or remote)"
+    )]
+    Repl(Box<crate::commands::remote_automation::RemoteReplArgs>),
+    #[command(
+        about = "Interactive setup & permission onboarding for Computer Use and Browser Use"
+    )]
+    Setup(Box<crate::commands::remote_automation::RemoteSetupArgs>),
+    #[command(
+        about = "Diagnose OS permissions (Accessibility, Screen Recording), carrier app, and Browser CDP readiness"
+    )]
+    Doctor(Box<crate::commands::remote_automation::RemoteDoctorArgs>),
+    #[command(
+        about = "Run a standard MCP (Model Context Protocol) stdio server exposing local or Remote Invoke Computer Use and Browser Use tools"
+    )]
+    Mcp(Box<crate::commands::remote_mcp::RemoteMcpArgs>),
+    #[command(
+        hide = true,
+        about = "Internal Chrome/Edge Native Messaging Host bridge for Browser Use extensions"
+    )]
+    BrowserHost(Box<crate::commands::remote_automation::RemoteBrowserHostArgs>),
 }
 
 #[derive(Subcommand, Clone, Debug)]

@@ -15,6 +15,7 @@ bifrost-sync = { path = "../bifrost-sync" }
 bifrost-device = { path = "../bifrost-device" }
 bifrost-script = { path = "../bifrost-script" }
 bifrost-power = { path = "../bifrost-power" }
+bifrost-automation = { path = "../bifrost-automation" }
 bifrost-asr = { path = "../bifrost-asr", default-features = false, features = ["core"] }
 
 tokio = { version = "1", features = ["full", "sync"] }

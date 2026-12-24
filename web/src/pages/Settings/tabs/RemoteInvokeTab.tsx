@@ -87,6 +87,7 @@ import {
   type RemoteInvokeStatus,
   type RemoteShellSet,
   type FileAccessScope,
+  type AutomationScope,
   getFileAccessConfig,
   updateFileAccessConfig,
   type FileAccessConfig,
@@ -107,6 +108,7 @@ import { usePairingRequestStore } from "../../../stores/usePairingRequestStore";
 import PairingRequestModal from "../../../components/PairingRequestModal";
 import type { SyncStatus } from "../../../api/sync";
 import { selectedShellPolicies } from "./shellGrant";
+import AutomationPanel from "./AutomationPanel";
 import type { PairingRequest } from "../../../api/remoteInvoke";
 import {
   getPowerStatus,
@@ -1028,6 +1030,8 @@ export default function RemoteInvokeTab({
   const [grantEditorStdinAllowed, setGrantEditorStdinAllowed] = useState(false);
   const [grantEditorInteractiveAllowed, setGrantEditorInteractiveAllowed] = useState(false);
   const [grantEditorFileAccess, setGrantEditorFileAccess] = useState<FileAccessScope>("none");
+  const [grantEditorComputerUse, setGrantEditorComputerUse] = useState<AutomationScope>("none");
+  const [grantEditorBrowserUse, setGrantEditorBrowserUse] = useState<AutomationScope>("none");
   const [grantSaveLoading, setGrantSaveLoading] = useState(false);
   const [callDetailOpen, setCallDetailOpen] = useState(false);
   const [callDetailLoading, setCallDetailLoading] = useState(false);
@@ -1338,6 +1342,8 @@ export default function RemoteInvokeTab({
     setGrantEditorStdinAllowed(Boolean(grant.stdin_allowed));
     setGrantEditorInteractiveAllowed(Boolean(grant.interactive_allowed));
     setGrantEditorFileAccess(fa as FileAccessScope);
+    setGrantEditorComputerUse((grant.computer_use || "none") as AutomationScope);
+    setGrantEditorBrowserUse((grant.browser_use || "none") as AutomationScope);
     setGrantEditorOpen(true);
   };
 
@@ -1413,7 +1419,11 @@ export default function RemoteInvokeTab({
       }
     };
 
-    const payload = resolvePayload();
+    const payload = {
+      ...resolvePayload(),
+      computer_use: grantEditorComputerUse,
+      browser_use: grantEditorBrowserUse,
+    };
     setGrantSaveLoading(true);
     try {
       await updateGrant(editingGrant.grant_id, payload);
@@ -1821,6 +1831,10 @@ export default function RemoteInvokeTab({
             message={t("remoteInvoke.intro.title")}
             description={t("remoteInvoke.intro.description")}
           />
+        </Col>
+
+        <Col xs={24}>
+          <AutomationPanel />
         </Col>
 
         <Col xs={24} md={12} style={{ display: "flex" }}>
@@ -2728,6 +2742,16 @@ export default function RemoteInvokeTab({
                                 {g.file_access === "read_write" ? t("remoteInvoke.grants.fileRw") : t("remoteInvoke.grants.fileRead")}
                               </Tag>
                             )}
+                            {g.computer_use && g.computer_use !== "none" && (
+                              <Tag color="purple">
+                                {g.computer_use === "control" ? "Computer Control" : "Computer Observe"}
+                              </Tag>
+                            )}
+                            {g.browser_use && g.browser_use !== "none" && (
+                              <Tag color="cyan">
+                                {g.browser_use === "control" ? "Browser Control" : "Browser Observe"}
+                              </Tag>
+                            )}
                           </Space>
                         }
                         description={
@@ -3293,6 +3317,47 @@ export default function RemoteInvokeTab({
               </Space>
             </div>
           )}
+          <div
+            style={{
+              padding: 12,
+              borderRadius: token.borderRadiusLG,
+              border: `1px solid ${token.colorBorderSecondary}`,
+              background: token.colorBgElevated,
+            }}
+          >
+            <Space direction="vertical" size={10} style={{ width: "100%" }}>
+              <div>
+                <Text type="secondary" style={{ fontSize: 12 }}>
+                  Computer Use (Orthogonal)
+                </Text>
+                <Select
+                  value={grantEditorComputerUse}
+                  onChange={setGrantEditorComputerUse}
+                  style={{ width: "100%", marginTop: 4 }}
+                  options={[
+                    { value: "none", label: "None (Disabled)" },
+                    { value: "observe", label: "Observe (AX Tree & Screenshots only)" },
+                    { value: "control", label: "Control (Observe + Click / Type / Keys / Scroll)" },
+                  ]}
+                />
+              </div>
+              <div>
+                <Text type="secondary" style={{ fontSize: 12 }}>
+                  Browser Use (Orthogonal CDP)
+                </Text>
+                <Select
+                  value={grantEditorBrowserUse}
+                  onChange={setGrantEditorBrowserUse}
+                  style={{ width: "100%", marginTop: 4 }}
+                  options={[
+                    { value: "none", label: "None (Disabled)" },
+                    { value: "observe", label: "Observe (Tabs, AX Tree & Screenshots only)" },
+                    { value: "control", label: "Control (Observe + Navigate / Click / Input / Eval / CDP)" },
+                  ]}
+                />
+              </div>
+            </Space>
+          </div>
         </Space>
       </Modal>
       <Modal

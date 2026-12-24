@@ -10,6 +10,7 @@ import type {
   CommandSummary,
   RemoteCommand,
   FileAccessScope,
+  AutomationScope,
 } from '../types';
 
 export type {
@@ -143,6 +144,8 @@ export interface GrantDecisionRequest {
   grant_mode?: GrantMode;
   grant_scope?: RemoteInvokeGrantScope;
   file_access?: FileAccessScope;
+  computer_use?: AutomationScope;
+  browser_use?: AutomationScope;
   client_ephemeral_pub?: string;
 }
 
@@ -150,6 +153,8 @@ export interface UpdateGrantRequest {
   client_instance_id?: string;
   grant_scope?: RemoteInvokeGrantScope;
   file_access?: FileAccessScope;
+  computer_use?: AutomationScope;
+  browser_use?: AutomationScope;
 }
 
 export interface PublishPairCodeRequest {
@@ -237,6 +242,8 @@ export interface GrantSummary {
   scope: RemoteInvokeGrantScope;
   mode: GrantMode;
   file_access: FileAccessScope;
+  computer_use?: AutomationScope;
+  browser_use?: AutomationScope;
   client_ephemeral_pub?: string;
 }
 
@@ -392,6 +399,24 @@ export function normalizeFileAccess(fileAccess?: string | null): FileAccessScope
   }
 }
 
+export function normalizeAutomationScope(scope?: string | null): AutomationScope {
+  switch (scope) {
+    case 'observe':
+    case 'control':
+      return scope;
+    case 'none':
+    case undefined:
+    case null:
+    case '':
+      return 'none';
+    default:
+      throw Object.assign(new Error('invalid_automation_scope'), {
+        status: 400,
+        details: `"${scope}" is not a valid automation scope value`,
+      });
+  }
+}
+
 export function isShellCommandKind(kind?: string | null): kind is 'shell.exec' {
   return kind === 'shell.exec';
 }
@@ -404,16 +429,32 @@ export function resolveCommandKind(
     || explicitKind === 'query.readonly'
     || explicitKind === 'file'
     || explicitKind === 'power.mgmt'
+    || explicitKind === 'computer.use'
+    || explicitKind === 'browser.use'
   ) {
     return explicitKind;
   }
   throw new Error('command_kind_required');
 }
 
-export function grantScopeAllowsCommand(scope: string | undefined, commandKind: RemoteCommandKind, fileAccess?: string | null): boolean {
+export function grantScopeAllowsCommand(
+  scope: string | undefined,
+  commandKind: RemoteCommandKind,
+  fileAccess?: string | null,
+  computerUse?: string | null,
+  browserUse?: string | null,
+): boolean {
   if (commandKind === 'file') {
     const normalized = normalizeFileAccess(fileAccess);
     return normalized === 'read' || normalized === 'read_write';
+  }
+  if (commandKind === 'computer.use') {
+    const normalized = normalizeAutomationScope(computerUse);
+    return normalized === 'observe' || normalized === 'control';
+  }
+  if (commandKind === 'browser.use') {
+    const normalized = normalizeAutomationScope(browserUse);
+    return normalized === 'observe' || normalized === 'control';
   }
   const normalizedScope = normalizeGrantScope(scope);
   if (commandKind === 'shell.exec') {

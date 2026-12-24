@@ -227,10 +227,10 @@ else
     exit 1
 fi
 assert_contains_text "$api_skills_message" "embedded desktop bundle" "CLI install API reports embedded desktop skill setup"
-if [[ -f "$API_SKILL_DIR/SKILL.md" && -f "${TEST_ROOT}/api-skills/bifrost-remote/SKILL.md" ]]; then
-    _log_pass "CLI install API writes AI skill files to isolated test dir"
+if [[ -f "$API_SKILL_DIR/SKILL.md" && -f "$API_SKILL_DIR/references/remote-invoke.md" && -f "$API_SKILL_DIR/references/remote-automation.md" ]]; then
+    _log_pass "CLI install API writes unified AI skill files to isolated test dir"
 else
-    _log_fail "CLI install API writes AI skill files to isolated test dir" "primary and remote SKILL.md exist" "missing"
+    _log_fail "CLI install API writes unified AI skill files to isolated test dir" "SKILL.md and references/remote-*.md exist" "missing"
     exit 1
 fi
 

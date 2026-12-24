@@ -238,6 +238,8 @@ mod tests {
             grant_mode: GrantMode::Permanent,
             grant_scope: GrantScope::RemoteQuery,
             file_access: FileAccessScope::None,
+            computer_use: Default::default(),
+            browser_use: Default::default(),
             auth_method: AuthMethod::PairCode,
             status: GrantStatus::Active,
             first_authorized_at: 1,

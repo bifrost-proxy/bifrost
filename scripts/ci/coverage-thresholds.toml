@@ -134,6 +134,14 @@ macos_min = 90.0
 # Current baseline 91.42%; the merge gate is intentionally standardized at 90%.
 min = 90.0
 
+[crates.bifrost-automation]
+# Cross-platform core (config/policy/ax/keymap/permissions/computer/browser CDP)
+# exceeds 92% on Linux CI. On macOS local coverage, `computer/macos.rs` compiles
+# native CGEvent/AXUIElement/screencapture TCC FFI paths that cannot synthesize
+# live desktop mouse/keyboard input during unit tests (verified via human_tests).
+min = 90.0
+macos_min = 78.0
+
 [crates.skills]
 # Reached 95.4% on Linux CI. All modules (executor/validator/store/registry/
 # authoring/packager/tool_bridge) exercised via real shell-script harnesses,

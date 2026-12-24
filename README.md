@@ -172,6 +172,13 @@ bifrost rule add local-dev --content "example.com host://127.0.0.1:3000"
 
 # 编辑全局默认规则，主端口和所有临时端口都会自动生效
 bifrost rule update Default --content "internal.example.test dns://10.0.0.53"
+
+# Remote Computer Use & Browser Use 权限体检、一键引导与 MCP Server
+bifrost remote doctor
+bifrost remote setup --open --launch-browser
+bifrost remote computer --local status
+bifrost remote browser --local status
+bifrost remote mcp
 ```
 
 搜索命令补充说明：

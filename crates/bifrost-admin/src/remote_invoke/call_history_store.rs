@@ -793,6 +793,8 @@ mod tests {
                 caller_fingerprint: None,
                 ssh_fingerprint: None,
                 file_access: FileAccessScope::default(),
+                computer_use: Default::default(),
+                browser_use: Default::default(),
                 grant_id: None,
             },
             source_ip: None,

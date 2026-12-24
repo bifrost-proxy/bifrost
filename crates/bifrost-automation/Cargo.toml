@@ -1,0 +1,32 @@
+[package]
+name = "bifrost-automation"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+description = "Cross-platform Computer Use and Browser Use (CDP) automation engine with OS permission onboarding for Bifrost"
+
+[dependencies]
+base64 = "0.22"
+futures-util = "0.3"
+parking_lot = { workspace = true }
+reqwest = { workspace = true }
+rquickjs = { version = "0.9", features = ["futures", "macro"] }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tokio-tungstenite = "0.26"
+tracing = { workspace = true }
+url = { workspace = true }
+uuid = { workspace = true }
+
+[target.'cfg(any(target_arch = "arm", all(target_arch = "aarch64", target_os = "windows")))'.dependencies]
+rquickjs = { version = "0.9", features = ["futures", "macro", "bindgen"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+core-foundation = "0.10"
+core-foundation-sys = "0.8"
+
+[dev-dependencies]
+tempfile = { workspace = true }

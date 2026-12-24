@@ -10,7 +10,8 @@ use bifrost_core::BifrostError;
 
 use crate::handlers::{error_response, json_response, method_not_allowed, BoxBody};
 use crate::remote_invoke::types::{
-    CommandKind, FileAccessScope, GrantMode, GrantScope, RemoteCommand, ShellExecMode,
+    AutomationScope, CommandKind, FileAccessScope, GrantMode, GrantScope, RemoteCommand,
+    ShellExecMode,
 };
 use crate::remote_invoke::worker::RemoteInvokeWorker;
 
@@ -37,11 +38,14 @@ pub async fn handle_remote_invoke(
         }
     }
 
+    let sub = path.strip_prefix("/api/remote-invoke").unwrap_or(path);
+    if sub == "/automation" || sub.starts_with("/automation/") {
+        return crate::handlers::remote_automation::handle_remote_automation(req, sub, None).await;
+    }
+
     let Some(worker) = worker else {
         return error_response(StatusCode::SERVICE_UNAVAILABLE, "Remote invoke not enabled");
     };
-
-    let sub = path.strip_prefix("/api/remote-invoke").unwrap_or(path);
 
     if sub == "/status" || sub == "/status/" {
         return handle_status(&req, &worker);
@@ -132,6 +136,9 @@ fn supports_control_plane_fallback(method: &Method, path: &str) -> bool {
     }
     let sub = path.strip_prefix("/api/remote-invoke").unwrap_or(path);
     let sub = sub.trim_end_matches('/');
+    if sub == "/automation" || sub.starts_with("/automation/") {
+        return true;
+    }
     matches!(
         (method, sub),
         (&Method::PUT, "/shell-config")
@@ -421,6 +428,10 @@ async fn handle_pairing_approve(
         #[serde(default)]
         file_access: Option<FileAccessScope>,
         #[serde(default)]
+        computer_use: Option<AutomationScope>,
+        #[serde(default)]
+        browser_use: Option<AutomationScope>,
+        #[serde(default)]
         policy_binding: Option<serde_json::Value>,
         #[serde(default)]
         interactive_allowed: Option<bool>,
@@ -439,11 +450,13 @@ async fn handle_pairing_approve(
     };
 
     match worker
-        .approve_pairing(
+        .approve_pairing_with_automation(
             pairing_id,
             parsed.grant_mode,
             parsed.grant_scope,
             parsed.file_access,
+            parsed.computer_use,
+            parsed.browser_use,
             parsed.policy_binding,
             parsed.interactive_allowed,
             parsed.stdin_allowed,
@@ -748,6 +761,10 @@ async fn handle_grant_action(
                 #[serde(default)]
                 file_access: Option<FileAccessScope>,
                 #[serde(default)]
+                computer_use: Option<AutomationScope>,
+                #[serde(default)]
+                browser_use: Option<AutomationScope>,
+                #[serde(default)]
                 policy_binding: Option<serde_json::Value>,
                 #[serde(default)]
                 interactive_allowed: Option<bool>,
@@ -766,10 +783,12 @@ async fn handle_grant_action(
             };
 
             match worker
-                .update_grant(
+                .update_grant_with_automation(
                     grant_id,
                     parsed.grant_scope,
                     parsed.file_access,
+                    parsed.computer_use,
+                    parsed.browser_use,
                     parsed.policy_binding,
                     parsed.interactive_allowed,
                     parsed.stdin_allowed,

@@ -1,16 +1,24 @@
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
 use bifrost_cli::commands::handle_install_skill;
 
 use crate::TestCase;
 
+const EXPECTED_REFERENCE_FILES: &[&str] = &[
+    "references/proxy-and-rules.md",
+    "references/traffic-and-replay.md",
+    "references/im-agent-voice.md",
+    "references/remote-invoke.md",
+    "references/remote-automation.md",
+];
+
 pub fn get_all_tests() -> Vec<TestCase> {
     vec![
         TestCase::standalone(
             "install_skill_single_tool_to_temp_dir",
-            "Install skill to a single supported target in a temp directory",
+            "Install unified skill bundle to a single supported target in a temp directory",
             "install_skill",
             || async move {
                 std::env::set_var("BIFROST_INSTALL_SKILL_SOURCE", "embedded");
@@ -23,14 +31,14 @@ pub fn get_all_tests() -> Vec<TestCase> {
                 )
                 .map_err(|e| format!("handle_install_skill failed: {e}"))?;
 
-                assert_installed_skill(&tmp.join("SKILL.md"))?;
+                assert_installed_skill_bundle(&tmp)?;
                 cleanup_dir(&tmp);
                 Ok(())
             },
         ),
         TestCase::standalone(
             "install_skill_overwrite_existing",
-            "Install skill overwrites existing file with latest content",
+            "Install skill overwrites existing files and prunes stale references",
             "install_skill",
             || async move {
                 std::env::set_var("BIFROST_INSTALL_SKILL_SOURCE", "embedded");
@@ -39,6 +47,11 @@ pub fn get_all_tests() -> Vec<TestCase> {
                 let target = tmp.join("SKILL.md");
                 fs::write(&target, "old content that should be replaced")
                     .map_err(|e| format!("Failed to write seed file: {e}"))?;
+                let stale_ref = tmp.join("references").join("stale-reference.md");
+                fs::create_dir_all(tmp.join("references"))
+                    .map_err(|e| format!("Failed to create references dir: {e}"))?;
+                fs::write(&stale_ref, "stale reference content")
+                    .map_err(|e| format!("Failed to write stale ref: {e}"))?;
 
                 handle_install_skill(
                     Some("universal".to_string()),
@@ -53,7 +66,10 @@ pub fn get_all_tests() -> Vec<TestCase> {
                 if new_content == "old content that should be replaced" {
                     return Err("File was NOT overwritten — still contains old content".to_string());
                 }
-                assert_skill_content(&new_content)?;
+                assert_installed_skill_bundle(&tmp)?;
+                if stale_ref.exists() {
+                    return Err("Stale reference file was NOT pruned".to_string());
+                }
 
                 cleanup_dir(&tmp);
                 Ok(())
@@ -158,7 +174,7 @@ pub fn get_all_tests() -> Vec<TestCase> {
         ),
         TestCase::standalone(
             "install_skill_all_targets_to_temp_dir",
-            "Default install writes the skill for both supported targets",
+            "Default install writes the unified skill bundle for both supported targets",
             "install_skill",
             || async move {
                 std::env::set_var("BIFROST_INSTALL_SKILL_SOURCE", "embedded");
@@ -167,14 +183,14 @@ pub fn get_all_tests() -> Vec<TestCase> {
                 handle_install_skill(None, Some(tmp.clone()), false, true)
                     .map_err(|e| format!("handle_install_skill (all) failed: {e}"))?;
 
-                assert_installed_skill(&tmp.join("SKILL.md"))?;
+                assert_installed_skill_bundle(&tmp)?;
                 cleanup_dir(&tmp);
                 Ok(())
             },
         ),
         TestCase::standalone(
             "install_skill_cwd_claude_mode",
-            "Project-local Claude install writes .claude/skills/bifrost",
+            "Project-local Claude install writes .claude/skills/bifrost bundle",
             "install_skill",
             || async move {
                 std::env::set_var("BIFROST_INSTALL_SKILL_SOURCE", "embedded");
@@ -184,12 +200,8 @@ pub fn get_all_tests() -> Vec<TestCase> {
                         .map_err(|e| format!("handle_install_skill --cwd failed: {e}"))
                 })?;
 
-                let target = tmp
-                    .join(".claude")
-                    .join("skills")
-                    .join("bifrost")
-                    .join("SKILL.md");
-                assert_installed_skill(&target)?;
+                let target_dir = tmp.join(".claude").join("skills").join("bifrost");
+                assert_installed_skill_bundle(&target_dir)?;
 
                 cleanup_dir(&tmp);
                 Ok(())
@@ -197,35 +209,56 @@ pub fn get_all_tests() -> Vec<TestCase> {
         ),
         TestCase::standalone(
             "install_skill_cwd_universal_mode",
-            "Project-local universal install writes .agents/skills/bifrost",
+            "Project-local universal install writes .agents/skills/bifrost bundle and cleans legacy bifrost-remote",
             "install_skill",
             || async move {
                 std::env::set_var("BIFROST_INSTALL_SKILL_SOURCE", "embedded");
                 let tmp = tempdir("install_skill_cwd_universal")?;
+
+                let legacy_remote_dir = tmp
+                    .join(".agents")
+                    .join("skills")
+                    .join("bifrost-remote");
+                fs::create_dir_all(&legacy_remote_dir)
+                    .map_err(|e| format!("Failed to seed legacy dir: {e}"))?;
+                fs::write(
+                    legacy_remote_dir.join("SKILL.md"),
+                    "---\nname: \"bifrost-remote\"\ndescription: legacy\n---\n",
+                )
+                .map_err(|e| format!("Failed to seed legacy SKILL.md: {e}"))?;
+
                 with_temp_cwd(&tmp, || {
                     handle_install_skill(Some("universal".to_string()), None, true, true)
                         .map_err(|e| format!("handle_install_skill universal --cwd failed: {e}"))
                 })?;
 
-                let target = tmp
-                    .join(".agents")
-                    .join("skills")
-                    .join("bifrost")
-                    .join("SKILL.md");
-                assert_installed_skill(&target)?;
-                let client_skill = fs::read_to_string(&target)
-                    .map_err(|e| format!("Failed to read Client skill: {e}"))?;
-                assert_client_skill_content(&client_skill)?;
+                let skill_dir = tmp.join(".agents").join("skills").join("bifrost");
+                assert_installed_skill_bundle(&skill_dir)?;
 
-                let remote_target = tmp
-                    .join(".agents")
-                    .join("skills")
-                    .join("bifrost-remote")
-                    .join("SKILL.md");
-                assert_installed_skill(&remote_target)?;
-                let remote_skill = fs::read_to_string(&remote_target)
-                    .map_err(|e| format!("Failed to read Remote Invoke skill: {e}"))?;
-                assert_remote_skill_content(&remote_skill)?;
+                let proxy_ref = fs::read_to_string(
+                    skill_dir.join("references").join("proxy-and-rules.md"),
+                )
+                .map_err(|e| format!("Failed to read proxy-and-rules.md: {e}"))?;
+                assert_client_skill_content(&proxy_ref)?;
+
+                let remote_ref = fs::read_to_string(
+                    skill_dir.join("references").join("remote-invoke.md"),
+                )
+                .map_err(|e| format!("Failed to read remote-invoke.md: {e}"))?;
+                assert_remote_skill_content(&remote_ref)?;
+
+                let automation_ref = fs::read_to_string(
+                    skill_dir.join("references").join("remote-automation.md"),
+                )
+                .map_err(|e| format!("Failed to read remote-automation.md: {e}"))?;
+                assert_remote_automation_skill_content(&automation_ref)?;
+
+                if legacy_remote_dir.exists() {
+                    return Err(
+                        "Legacy .agents/skills/bifrost-remote directory should be removed"
+                            .to_string(),
+                    );
+                }
 
                 cleanup_dir(&tmp);
                 Ok(())
@@ -268,7 +301,29 @@ pub fn get_all_tests() -> Vec<TestCase> {
     ]
 }
 
-fn assert_installed_skill(target: &PathBuf) -> Result<(), String> {
+fn assert_installed_skill_bundle(skill_dir: &Path) -> Result<(), String> {
+    assert_installed_skill(&skill_dir.join("SKILL.md"))?;
+    for rel in EXPECTED_REFERENCE_FILES {
+        let ref_file = skill_dir.join(rel);
+        if !ref_file.is_file() {
+            return Err(format!(
+                "Expected reference file not found: {}",
+                ref_file.display()
+            ));
+        }
+        let content = fs::read_to_string(&ref_file)
+            .map_err(|e| format!("Failed to read reference file {}: {e}", ref_file.display()))?;
+        if content.trim().is_empty() {
+            return Err(format!(
+                "Installed reference file is empty: {}",
+                ref_file.display()
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn assert_installed_skill(target: &Path) -> Result<(), String> {
     if !target.exists() {
         return Err(format!("Expected file not found: {}", target.display()));
     }
@@ -312,7 +367,25 @@ fn assert_remote_skill_content(content: &str) -> Result<(), String> {
     ] {
         if !content.contains(required) {
             return Err(format!(
-                "Installed bifrost-remote skill is missing mode boundary: {required}"
+                "Installed remote-invoke reference is missing mode boundary: {required}"
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn assert_remote_automation_skill_content(content: &str) -> Result<(), String> {
+    for required in [
+        "bifrost remote doctor",
+        "bifrost remote setup",
+        "bifrost remote repl",
+        "bifrost remote mcp",
+        "remote computer",
+        "remote browser",
+    ] {
+        if !content.contains(required) {
+            return Err(format!(
+                "Installed remote-automation reference is missing automation guidance: {required}"
             ));
         }
     }
