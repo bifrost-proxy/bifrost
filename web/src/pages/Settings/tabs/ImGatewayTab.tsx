@@ -2643,7 +2643,11 @@ function SchedulesPanel({
       key: "runner",
       width: 130,
       render: (_: unknown, record: ImSchedule) =>
-        record.task_type === "agent" ? record.agent?.runner_id || externalCliConfig?.defaultRunnerId || "Codex" : "-",
+        record.task_type === "manager"
+          ? record.manager?.runner_id || externalCliConfig?.defaultRunnerId || "Codex"
+          : record.task_type === "agent"
+            ? record.agent?.runner_id || externalCliConfig?.defaultRunnerId || "Codex"
+            : "-",
     },
     {
       title: t("imGateway.schedules.trigger"),
@@ -2652,6 +2656,9 @@ function SchedulesPanel({
       render: (_: unknown, record: ImSchedule) => {
         if (record.trigger?.type === "cron") {
           return <Text code style={{ fontSize: 12 }}>{record.trigger.expr}</Text>;
+        }
+        if (record.trigger?.type === "once" && record.trigger.run_at) {
+          return <Text code style={{ fontSize: 12 }}>{new Date(record.trigger.run_at).toLocaleString()}</Text>;
         }
         if (record.trigger?.type === "interval" && record.trigger.every_ms) {
           return <Text code style={{ fontSize: 12 }}>{t("imGateway.schedules.everyMs", { ms: record.trigger.every_ms })}</Text>;
@@ -3015,17 +3022,32 @@ function ScheduleDetailModal({
       <Descriptions size="small" bordered column={2}>
         <Descriptions.Item label="ID">{schedule.id}</Descriptions.Item>
         <Descriptions.Item label={t("common.type")}>
-          <Tag color={schedule.task_type === "agent" ? "blue" : "default"}>
-            {schedule.task_type === "agent" ? t("imGateway.taskType.agent") : t("imGateway.taskType.script")}
+          <Tag
+            color={
+              schedule.task_type === "manager"
+                ? "purple"
+                : schedule.task_type === "agent"
+                  ? "blue"
+                  : "default"
+            }
+          >
+            {schedule.task_type === "manager"
+              ? t("imGateway.taskType.manager")
+              : schedule.task_type === "agent"
+                ? t("imGateway.taskType.agent")
+                : t("imGateway.taskType.script")}
           </Tag>
         </Descriptions.Item>
         <Descriptions.Item label={t("common.enabled")}>
           {schedule.enabled ? t("common.yes") : t("common.no")}
         </Descriptions.Item>
         <Descriptions.Item label={t("imGateway.schedules.imChannel")}>{renderTarget()}</Descriptions.Item>
-        {schedule.task_type === "agent" && (
+        {(schedule.task_type === "agent" || schedule.task_type === "manager") && (
           <Descriptions.Item label={t("imGateway.schedules.runner")}>
-            {schedule.agent?.runner_id || t("imGateway.schedules.defaultExternalRunner")}
+            {(schedule.task_type === "manager"
+              ? schedule.manager?.runner_id
+              : schedule.agent?.runner_id) ||
+              t("imGateway.schedules.defaultExternalRunner")}
           </Descriptions.Item>
         )}
         {schedule.task_type === "agent" && (
@@ -3034,7 +3056,9 @@ function ScheduleDetailModal({
         <Descriptions.Item label={t("imGateway.schedules.trigger")}>
           {schedule.trigger.type === "cron"
             ? `${schedule.trigger.expr || "-"} (${schedule.trigger.timezone || "UTC"})`
-            : t("imGateway.schedules.everyMs", { ms: schedule.trigger.every_ms })}
+            : schedule.trigger.type === "once" && schedule.trigger.run_at
+              ? new Date(schedule.trigger.run_at).toLocaleString()
+              : t("imGateway.schedules.everyMs", { ms: schedule.trigger.every_ms })}
         </Descriptions.Item>
         <Descriptions.Item label={t("imGateway.schedules.nextRun")}>{renderTime(schedule.next_run_at)}</Descriptions.Item>
         <Descriptions.Item label={t("imGateway.schedules.lastRun")}>{renderTime(schedule.last_run_at)}</Descriptions.Item>
@@ -3050,9 +3074,11 @@ function ScheduleDetailModal({
       <div style={{ marginTop: 16 }}>
         <Text strong>{t("imGateway.schedules.task")}</Text>
         <div style={{ marginTop: 8 }}>
-          {schedule.task_type === "agent"
-            ? renderBlock(schedule.agent?.prompt)
-            : renderBlock(schedule.script?.script_text || schedule.script?.script_file)}
+          {schedule.task_type === "manager"
+            ? renderBlock(schedule.manager?.prompt)
+            : schedule.task_type === "agent"
+              ? renderBlock(schedule.agent?.prompt)
+              : renderBlock(schedule.script?.script_text || schedule.script?.script_file)}
         </div>
       </div>
       {schedule.task_type === "agent" && schedule.agent?.initial_prompt && (

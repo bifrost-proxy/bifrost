@@ -1,5 +1,8 @@
+use super::manager_schedule_types::{
+    schedule_min_interval_ms, DEFAULT_MANAGER_SCHEDULE_MAX_FAILURES,
+};
 use super::scheduler::ImScheduler;
-use super::types::{ImSchedule, ScheduleTaskType};
+use super::types::{ImSchedule, ScheduleTaskType, ScheduleTrigger};
 
 pub fn normalize_schedule(schedule: &mut ImSchedule) -> Result<(), String> {
     let now = now_ms();
@@ -12,9 +15,53 @@ pub fn normalize_schedule(schedule: &mut ImSchedule) -> Result<(), String> {
         schedule.id = uuid::Uuid::new_v4().as_simple().to_string();
     }
     schedule.infer_task_type();
+    if schedule.task_type == ScheduleTaskType::Manager {
+        if let Some(manager) = schedule.manager.as_mut() {
+            manager.prompt = manager.prompt.trim().to_string();
+            manager.parent_session_key = manager
+                .parent_session_key
+                .take()
+                .map(|value| value.trim().to_string())
+                .filter(|value| !value.is_empty());
+            manager.runner_id = manager
+                .runner_id
+                .take()
+                .map(|value| value.trim().to_string())
+                .filter(|value| !value.is_empty());
+            manager.model = manager
+                .model
+                .take()
+                .map(|value| value.trim().to_string())
+                .filter(|value| !value.is_empty());
+            manager.reasoning_effort = manager
+                .reasoning_effort
+                .take()
+                .map(|value| value.trim().to_string())
+                .filter(|value| !value.is_empty());
+            manager.work_dir = manager
+                .work_dir
+                .take()
+                .map(|value| value.trim().to_string())
+                .filter(|value| !value.is_empty());
+        }
+        if schedule.max_consecutive_failures.is_none() {
+            schedule.max_consecutive_failures = Some(DEFAULT_MANAGER_SCHEDULE_MAX_FAILURES);
+        }
+    }
     normalize_message_channel(schedule)?;
     schedule.validate_for_save()?;
+    if let ScheduleTrigger::Once { run_at } = &schedule.trigger {
+        if schedule.enabled && schedule.run_count == 0 && *run_at <= now {
+            return Err("once trigger run_at must be in the future".to_string());
+        }
+    }
+    if schedule.expires_at.is_some_and(|exp| exp <= now) && schedule.enabled {
+        return Err("schedule expires_at must be in the future".to_string());
+    }
     ImScheduler::compute_next_run_result(&schedule.trigger, now)?;
+    if schedule.task_type == ScheduleTaskType::Manager {
+        ImScheduler::validate_min_interval(&schedule.trigger, now, schedule_min_interval_ms())?;
+    }
     if schedule.created_at == 0 {
         schedule.created_at = now;
     }
@@ -80,7 +127,7 @@ fn normalize_message_channel(schedule: &mut ImSchedule) -> Result<(), String> {
 
     if matches!(
         schedule.task_type,
-        ScheduleTaskType::Agent | ScheduleTaskType::Script
+        ScheduleTaskType::Agent | ScheduleTaskType::Script | ScheduleTaskType::Manager
     ) {
         return Err("schedule requires message_channel".to_string());
     }

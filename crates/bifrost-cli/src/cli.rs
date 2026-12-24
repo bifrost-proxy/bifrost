@@ -1283,8 +1283,224 @@ pub enum AgentCommands {
         #[arg(long, help = "Output raw JSON")]
         json: bool,
     },
+    #[command(about = "Manage scheduled wakeups for Agent Manager")]
+    Schedule {
+        #[command(subcommand)]
+        action: AgentScheduleCommands,
+    },
     #[command(hide = true, about = "Run isolated external runner worker over stdio")]
     ExternalRunnerWorker,
+}
+
+#[derive(clap::Args, Clone)]
+pub struct AgentScheduleUpsertArgs {
+    #[arg(help = "Human-readable schedule name")]
+    pub name: String,
+    #[arg(long, help = "Task instructions delivered to Manager on wakeup")]
+    pub prompt: Option<String>,
+    #[arg(
+        long,
+        value_hint = ValueHint::FilePath,
+        help = "Read task instructions from a file"
+    )]
+    pub prompt_file: Option<PathBuf>,
+    #[arg(long, help = "Cron expression (5, 6, or 7 fields)")]
+    pub cron: Option<String>,
+    #[arg(long, help = "IANA timezone for --cron (e.g. Asia/Shanghai, UTC)")]
+    pub timezone: Option<String>,
+    #[arg(long, help = "Fixed repeat interval (e.g. 15m, 2h, or milliseconds)")]
+    pub every: Option<String>,
+    #[arg(long, help = "One-shot absolute trigger time (RFC3339 or Unix ms)")]
+    pub at: Option<String>,
+    #[arg(
+        long = "in",
+        help = "One-shot relative delay from now (e.g. 15m, 2h, 1d)"
+    )]
+    pub delay_in: Option<String>,
+    #[arg(long, help = "Owning IM provider ID")]
+    pub provider: Option<String>,
+    #[arg(long, help = "IM destination target ID or chat_id/open_id")]
+    pub target: Option<String>,
+    #[arg(
+        long,
+        value_parser = ["owner", "configured_target", "source_thread", "source_user"],
+        help = "IM destination target mode"
+    )]
+    pub target_mode: Option<String>,
+    #[arg(long, help = "Canonical Manager session key to wake or associate with")]
+    pub parent_session: Option<String>,
+    #[arg(
+        long,
+        value_parser = ["manager_session", "isolated_manager"],
+        help = "Execution session mode: manager_session (default) or isolated_manager"
+    )]
+    pub session_mode: Option<String>,
+    #[arg(
+        long,
+        help = "Reuse external conversation across runs in isolated_manager mode"
+    )]
+    pub keep_isolated_session: bool,
+    #[arg(
+        long,
+        value_parser = ["auto", "always", "silent"],
+        help = "IM delivery policy: auto (NO_ACTION stays silent), always, or silent"
+    )]
+    pub delivery: Option<String>,
+    #[arg(
+        long,
+        value_parser = ["skip", "coalesce_one"],
+        help = "Misfire policy after sleep/downtime: skip or coalesce_one"
+    )]
+    pub misfire: Option<String>,
+    #[arg(long, help = "Misfire catch-up grace window (e.g. 1h, 24h)")]
+    pub misfire_grace: Option<String>,
+    #[arg(
+        long,
+        value_parser = ["skip_if_running", "queue_one", "forbid"],
+        help = "Concurrency policy if a previous run is still active"
+    )]
+    pub concurrency: Option<String>,
+    #[arg(long, help = "External runner ID override")]
+    pub runner: Option<String>,
+    #[arg(long, help = "Model override for this scheduled task")]
+    pub model: Option<String>,
+    #[arg(
+        long,
+        alias = "reasoning-effort",
+        help = "Reasoning effort override (low, medium, high, xhigh)"
+    )]
+    pub effort: Option<String>,
+    #[arg(long, value_hint = ValueHint::DirPath, help = "Default target directory hint for spawned workers")]
+    pub cwd: Option<PathBuf>,
+    #[arg(long, help = "Per-run execution timeout in seconds")]
+    pub timeout_secs: Option<u64>,
+    #[arg(long, help = "Automatically disable schedule after N total runs")]
+    pub max_runs: Option<u32>,
+    #[arg(
+        long,
+        help = "Automatically disable schedule after RFC3339/Unix-ms timestamp"
+    )]
+    pub expires_at: Option<String>,
+    #[arg(
+        long,
+        help = "Circuit breaker: auto-pause after N consecutive failures (0 disables)"
+    )]
+    pub max_failures: Option<u32>,
+    #[arg(long, help = "Maximum retries per failed run (0..=10)")]
+    pub retry_max: Option<u32>,
+    #[arg(long, help = "Delay between retries in milliseconds")]
+    pub retry_delay_ms: Option<u64>,
+    #[arg(long, help = "Idempotency key for safe retries")]
+    pub idempotency_key: Option<String>,
+    #[arg(long, help = "Create schedule in paused state")]
+    pub disabled: bool,
+    #[arg(long, help = "Output raw JSON")]
+    pub json: bool,
+}
+
+#[derive(clap::Args, Clone)]
+pub struct AgentScheduleUpdateArgs {
+    #[arg(help = "Schedule ID")]
+    pub id: String,
+    #[arg(long, help = "New schedule name")]
+    pub name: Option<String>,
+    #[arg(long, help = "New task prompt")]
+    pub prompt: Option<String>,
+    #[arg(long, help = "New cron expression")]
+    pub cron: Option<String>,
+    #[arg(long, help = "New IANA timezone for --cron")]
+    pub timezone: Option<String>,
+    #[arg(long, help = "New repeat interval (e.g. 15m, 60000)")]
+    pub every: Option<String>,
+    #[arg(long, help = "New one-shot trigger timestamp (RFC3339 or Unix ms)")]
+    pub at: Option<String>,
+    #[arg(long = "in", help = "New one-shot relative delay (e.g. 30m)")]
+    pub delay_in: Option<String>,
+    #[arg(long, value_parser = ["manager_session", "isolated_manager"])]
+    pub session_mode: Option<String>,
+    #[arg(long, value_parser = ["auto", "always", "silent"])]
+    pub delivery: Option<String>,
+    #[arg(long, value_parser = ["skip", "coalesce_one"])]
+    pub misfire: Option<String>,
+    #[arg(long)]
+    pub runner: Option<String>,
+    #[arg(long)]
+    pub model: Option<String>,
+    #[arg(long, alias = "reasoning-effort")]
+    pub effort: Option<String>,
+    #[arg(long)]
+    pub timeout_secs: Option<u64>,
+    #[arg(long)]
+    pub max_runs: Option<u32>,
+    #[arg(long)]
+    pub max_failures: Option<u32>,
+    #[arg(long, help = "Output raw JSON")]
+    pub json: bool,
+}
+
+#[derive(Subcommand, Clone)]
+pub enum AgentScheduleCommands {
+    #[command(about = "List Manager scheduled wakeup tasks")]
+    List {
+        #[arg(long, help = "Filter by IM provider ID")]
+        provider: Option<String>,
+        #[arg(long, help = "Include legacy script and agent schedules")]
+        all: bool,
+        #[arg(long, help = "Filter by enabled status (true/false)")]
+        enabled: Option<bool>,
+        #[arg(long, help = "Output raw JSON")]
+        json: bool,
+    },
+    #[command(about = "Validate a Manager schedule and preview its upcoming run times")]
+    Preview(Box<AgentScheduleUpsertArgs>),
+    #[command(about = "Create a Manager scheduled wakeup task")]
+    Add(Box<AgentScheduleUpsertArgs>),
+    #[command(about = "Inspect a Manager schedule and its recent runs")]
+    Get {
+        #[arg(help = "Schedule ID")]
+        id: String,
+        #[arg(long, help = "Output raw JSON")]
+        json: bool,
+    },
+    #[command(about = "Update an existing Manager schedule")]
+    Update(Box<AgentScheduleUpdateArgs>),
+    #[command(about = "Pause a Manager schedule")]
+    Pause {
+        #[arg(help = "Schedule ID")]
+        id: String,
+        #[arg(long, help = "Output raw JSON")]
+        json: bool,
+    },
+    #[command(about = "Resume a paused or auto-paused Manager schedule (resets failure count)")]
+    Resume {
+        #[arg(help = "Schedule ID")]
+        id: String,
+        #[arg(long, help = "Output raw JSON")]
+        json: bool,
+    },
+    #[command(about = "Trigger a Manager schedule immediately")]
+    Run {
+        #[arg(help = "Schedule ID")]
+        id: String,
+        #[arg(long, help = "Output raw JSON")]
+        json: bool,
+    },
+    #[command(about = "Show execution history for a Manager schedule")]
+    Logs {
+        #[arg(help = "Schedule ID")]
+        id: String,
+        #[arg(long, default_value_t = 20, help = "Maximum runs to display")]
+        limit: usize,
+        #[arg(long, help = "Output raw JSON")]
+        json: bool,
+    },
+    #[command(about = "Delete a Manager schedule")]
+    Delete {
+        #[arg(help = "Schedule ID")]
+        id: String,
+        #[arg(long, help = "Output raw JSON")]
+        json: bool,
+    },
 }
 
 #[derive(Subcommand, Clone)]

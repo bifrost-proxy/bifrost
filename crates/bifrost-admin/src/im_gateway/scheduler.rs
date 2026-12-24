@@ -5,14 +5,28 @@ use std::sync::Arc;
 use chrono::{TimeZone, Utc};
 use chrono_tz::Tz;
 use parking_lot::RwLock;
-use tokio::sync::Notify;
+use tokio::sync::{Notify, Semaphore};
 use tracing::{debug, info, warn};
 
+use crate::im_gateway::manager_schedule_types::{
+    scheduler_max_concurrent_runs, ScheduleMisfirePolicy, DEFAULT_MISFIRE_GRACE_MS,
+    DEFAULT_ONCE_MISFIRE_GRACE_MS,
+};
 use crate::im_gateway::types::*;
+
+const NORMAL_TICK_JITTER_MS: u64 = 60_000;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DueScheduleAction {
+    Run { misfired: bool },
+    SkipMissed,
+    DisableExpired(&'static str),
+}
 
 pub struct ImScheduler {
     running_tasks: RwLock<HashMap<String, RunningTask>>,
     notify: Arc<Notify>,
+    concurrency_semaphore: Arc<Semaphore>,
 }
 
 struct RunningTask {
@@ -33,7 +47,12 @@ impl ImScheduler {
         Self {
             running_tasks: RwLock::new(HashMap::new()),
             notify: Arc::new(Notify::new()),
+            concurrency_semaphore: Arc::new(Semaphore::new(scheduler_max_concurrent_runs())),
         }
+    }
+
+    pub fn concurrency_semaphore(&self) -> Arc<Semaphore> {
+        self.concurrency_semaphore.clone()
     }
 
     /// Compute the next run time for a given schedule trigger.
@@ -76,6 +95,12 @@ impl ImScheduler {
                     .next()
                     .and_then(|next| u64::try_from(next.timestamp_millis()).ok()))
             }
+            ScheduleTrigger::Once { run_at } => {
+                if *run_at == 0 {
+                    return Err("once trigger run_at must be greater than 0".to_string());
+                }
+                Ok((*run_at > now_ms).then_some(*run_at))
+            }
         }
     }
 
@@ -113,6 +138,98 @@ impl ImScheduler {
                     .take(count)
                     .filter_map(|next| u64::try_from(next.timestamp_millis()).ok())
                     .collect())
+            }
+            ScheduleTrigger::Once { run_at } => {
+                if *run_at == 0 {
+                    return Err("once trigger run_at must be greater than 0".to_string());
+                }
+                if count == 0 || *run_at <= now_ms {
+                    Ok(Vec::new())
+                } else {
+                    Ok(vec![*run_at])
+                }
+            }
+        }
+    }
+
+    /// Validate that a trigger's cadence respects a minimum interval guardrail.
+    pub fn validate_min_interval(
+        trigger: &ScheduleTrigger,
+        now_ms: u64,
+        min_interval_ms: u64,
+    ) -> Result<(), String> {
+        if min_interval_ms == 0 {
+            return Ok(());
+        }
+        match trigger {
+            ScheduleTrigger::Interval { every_ms } => {
+                if *every_ms < min_interval_ms {
+                    return Err(format!(
+                        "schedule interval {every_ms}ms is below minimum allowed interval of {min_interval_ms}ms"
+                    ));
+                }
+                Ok(())
+            }
+            ScheduleTrigger::Cron { .. } => {
+                let upcoming = Self::preview_next_runs(trigger, now_ms, 2)?;
+                if upcoming.len() == 2 {
+                    let gap = upcoming[1].saturating_sub(upcoming[0]);
+                    if gap < min_interval_ms {
+                        return Err(format!(
+                            "cron cadence ({gap}ms between runs) is below minimum allowed interval of {min_interval_ms}ms"
+                        ));
+                    }
+                }
+                Ok(())
+            }
+            ScheduleTrigger::Once { .. } => Ok(()),
+        }
+    }
+
+    /// Evaluate lifecycle limits and misfire policy when a schedule becomes due.
+    pub fn evaluate_due_schedule(schedule: &ImSchedule, now_ms: u64) -> DueScheduleAction {
+        if schedule.expires_at.is_some_and(|exp| now_ms >= exp) {
+            return DueScheduleAction::DisableExpired("Schedule reached expires_at");
+        }
+        if schedule
+            .max_runs
+            .is_some_and(|max| schedule.run_count >= max as u64)
+        {
+            return DueScheduleAction::DisableExpired("Schedule reached max_runs limit");
+        }
+        let scheduled_for = schedule.next_run_at.unwrap_or(now_ms);
+        let lag_ms = now_ms.saturating_sub(scheduled_for);
+        if lag_ms <= NORMAL_TICK_JITTER_MS {
+            return DueScheduleAction::Run { misfired: false };
+        }
+        let default_grace = if matches!(schedule.trigger, ScheduleTrigger::Once { .. }) {
+            DEFAULT_ONCE_MISFIRE_GRACE_MS
+        } else {
+            DEFAULT_MISFIRE_GRACE_MS
+        };
+        let grace_ms = schedule.misfire_grace_ms.unwrap_or(default_grace);
+        match (schedule.effective_misfire_policy(), &schedule.trigger) {
+            (ScheduleMisfirePolicy::Skip, ScheduleTrigger::Once { .. }) => {
+                DueScheduleAction::DisableExpired(
+                    "One-shot schedule missed its scheduled time (misfire_policy=skip)",
+                )
+            }
+            (ScheduleMisfirePolicy::Skip, _) => DueScheduleAction::SkipMissed,
+            (ScheduleMisfirePolicy::CoalesceOne, ScheduleTrigger::Once { .. }) => {
+                if lag_ms <= grace_ms {
+                    DueScheduleAction::Run { misfired: true }
+                } else {
+                    DueScheduleAction::DisableExpired(
+                        "One-shot schedule exceeded misfire grace window",
+                    )
+                }
+            }
+            (ScheduleMisfirePolicy::CoalesceOne, _) => {
+                if lag_ms <= grace_ms {
+                    DueScheduleAction::Run { misfired: true }
+                } else {
+                    DueScheduleAction::SkipMissed
+                }
             }
         }
     }
@@ -224,7 +341,13 @@ impl ImScheduler {
     /// Compute next_run_at for a schedule based on its trigger and current time,
     /// taking into account last_run_at for interval schedules.
     pub fn compute_next_run_for_schedule(schedule: &ImSchedule, now_ms: u64) -> Option<u64> {
-        match &schedule.trigger {
+        if schedule
+            .max_runs
+            .is_some_and(|max| schedule.run_count >= max as u64)
+        {
+            return None;
+        }
+        let next = match &schedule.trigger {
             ScheduleTrigger::Interval { every_ms } => {
                 if *every_ms == 0 {
                     return None;
@@ -240,6 +363,18 @@ impl ImScheduler {
                 }
             }
             ScheduleTrigger::Cron { .. } => Self::compute_next_run(&schedule.trigger, now_ms),
+            ScheduleTrigger::Once { run_at } => {
+                if schedule.run_count > 0 || schedule.last_run_at.is_some() {
+                    None
+                } else {
+                    (*run_at > now_ms).then_some(*run_at)
+                }
+            }
+        }?;
+        if schedule.expires_at.is_some_and(|exp| next >= exp) {
+            None
+        } else {
+            Some(next)
         }
     }
 }
@@ -472,14 +607,23 @@ mod tests {
                     env: BTreeMap::new(),
                 },
                 agent: None,
+                manager: None,
                 timeout_ms: 30000,
                 max_output_bytes: 4096,
                 concurrency_policy: ConcurrencyPolicy::SkipIfRunning,
+                misfire_policy: None,
+                misfire_grace_ms: None,
+                max_runs: None,
+                expires_at: None,
+                max_consecutive_failures: None,
                 retry: RetryPolicy::default(),
                 next_run_at: Some(now - 1000), // past due
                 last_run_at: None,
+                last_run_id: None,
                 last_run_status: None,
+                run_count: 0,
                 consecutive_failures: 0,
+                auto_paused_reason: None,
                 created_at: 0,
                 updated_at: 0,
             },
@@ -502,14 +646,23 @@ mod tests {
                     env: BTreeMap::new(),
                 },
                 agent: None,
+                manager: None,
                 timeout_ms: 30000,
                 max_output_bytes: 4096,
                 concurrency_policy: ConcurrencyPolicy::SkipIfRunning,
+                misfire_policy: None,
+                misfire_grace_ms: None,
+                max_runs: None,
+                expires_at: None,
+                max_consecutive_failures: None,
                 retry: RetryPolicy::default(),
                 next_run_at: Some(now + 5000), // future
                 last_run_at: None,
+                last_run_id: None,
                 last_run_status: None,
+                run_count: 0,
                 consecutive_failures: 0,
+                auto_paused_reason: None,
                 created_at: 0,
                 updated_at: 0,
             },
@@ -532,14 +685,23 @@ mod tests {
                     env: BTreeMap::new(),
                 },
                 agent: None,
+                manager: None,
                 timeout_ms: 30000,
                 max_output_bytes: 4096,
                 concurrency_policy: ConcurrencyPolicy::SkipIfRunning,
+                misfire_policy: None,
+                misfire_grace_ms: None,
+                max_runs: None,
+                expires_at: None,
+                max_consecutive_failures: None,
                 retry: RetryPolicy::default(),
                 next_run_at: Some(now - 1000), // past due but disabled
                 last_run_at: None,
+                last_run_id: None,
                 last_run_status: None,
+                run_count: 0,
                 consecutive_failures: 0,
+                auto_paused_reason: None,
                 created_at: 0,
                 updated_at: 0,
             },

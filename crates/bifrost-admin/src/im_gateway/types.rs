@@ -543,6 +543,9 @@ pub enum ScheduleTrigger {
     Interval {
         every_ms: u64,
     },
+    Once {
+        run_at: u64,
+    },
 }
 
 fn default_schedule_timezone() -> String {
@@ -617,6 +620,7 @@ pub enum ScheduleTaskType {
     #[default]
     Script,
     Agent,
+    Manager,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -692,12 +696,24 @@ pub struct ImSchedule {
     pub script: TaskScript,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent: Option<ScheduleAgentTask>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manager: Option<super::manager_schedule_types::ScheduleManagerTask>,
     #[serde(default = "default_timeout_ms")]
     pub timeout_ms: u64,
     #[serde(default = "default_max_output_bytes")]
     pub max_output_bytes: u64,
     #[serde(default)]
     pub concurrency_policy: ConcurrencyPolicy,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub misfire_policy: Option<super::manager_schedule_types::ScheduleMisfirePolicy>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub misfire_grace_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_runs: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_consecutive_failures: Option<u32>,
     #[serde(default)]
     pub retry: RetryPolicy,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -705,84 +721,19 @@ pub struct ImSchedule {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_run_at: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_run_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_run_status: Option<TaskRunStatus>,
     #[serde(default)]
+    pub run_count: u64,
+    #[serde(default)]
     pub consecutive_failures: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_paused_reason: Option<String>,
     #[serde(default)]
     pub created_at: u64,
     #[serde(default)]
     pub updated_at: u64,
-}
-
-impl ImSchedule {
-    pub fn infer_task_type(&mut self) {
-        if self.task_type == ScheduleTaskType::Script
-            && self
-                .agent
-                .as_ref()
-                .is_some_and(|agent| !agent.prompt.trim().is_empty())
-            && self.script.is_empty()
-        {
-            self.task_type = ScheduleTaskType::Agent;
-        }
-    }
-
-    pub fn validate_for_save(&self) -> Result<(), String> {
-        if self.name.trim().is_empty() {
-            return Err("schedule name cannot be empty".to_string());
-        }
-        if self
-            .idempotency_key
-            .as_deref()
-            .is_some_and(|key| key.trim().is_empty() || key.len() > 256)
-        {
-            return Err("schedule idempotency_key must be 1..=256 bytes".to_string());
-        }
-        if self.retry.max_retries > 10 {
-            return Err("schedule retry.max_retries cannot exceed 10".to_string());
-        }
-        if self.retry.delay_ms > 86_400_000 {
-            return Err("schedule retry.delay_ms cannot exceed 86400000".to_string());
-        }
-        match &self.trigger {
-            ScheduleTrigger::Cron { expr, .. } if expr.trim().is_empty() => {
-                return Err("cron expression cannot be empty".to_string());
-            }
-            ScheduleTrigger::Interval { every_ms } if *every_ms == 0 => {
-                return Err("interval every_ms must be greater than 0".to_string());
-            }
-            _ => {}
-        }
-
-        match self.task_type {
-            ScheduleTaskType::Script => {
-                if self.message_channel.is_none() {
-                    return Err("script schedules require message_channel".to_string());
-                }
-                if self.script.is_empty() {
-                    return Err(
-                        "script schedules require script.script_text or script.script_file"
-                            .to_string(),
-                    );
-                }
-            }
-            ScheduleTaskType::Agent => {
-                if self.message_channel.is_none() {
-                    return Err("agent schedules require message_channel".to_string());
-                }
-                let prompt = self
-                    .agent
-                    .as_ref()
-                    .map(|agent| agent.prompt.trim())
-                    .unwrap_or_default();
-                if prompt.is_empty() {
-                    return Err("agent schedules require agent.prompt".to_string());
-                }
-            }
-        }
-
-        Ok(())
-    }
 }
 
 #[cfg(test)]
@@ -895,6 +846,12 @@ pub struct ImTaskRun {
     pub agent_tool_calls: Vec<ToolCallLog>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub agent_plan_steps: Option<Vec<PlanStep>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivery_status: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub misfired: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scheduled_for_at: Option<u64>,
 }
 
 // ---------------------------------------------------------------------------

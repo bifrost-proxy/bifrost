@@ -15,6 +15,7 @@ vi.mock("../../../../api/imGateway", async () => {
     listManagerWorkspaces: vi.fn(),
     listManagerTasks: vi.fn(),
     listManagerDevices: vi.fn(),
+    listManagerSchedules: vi.fn(),
     getExternalCliConfig: vi.fn(),
     updateProvider: vi.fn(),
     stopManagerTask: vi.fn(),
@@ -112,6 +113,16 @@ describe("AgentManagerPanel", () => {
         expired: false,
       },
     ]);
+    vi.mocked(imGatewayApi.listManagerSchedules).mockResolvedValue({
+      schedules: [],
+      summary: {
+        total: 0,
+        active: 0,
+        paused: 0,
+        autoPaused: 0,
+        maxPerProvider: 30,
+      },
+    });
     vi.mocked(imGatewayApi.getExternalCliConfig).mockResolvedValue({
       version: 1,
       defaultRunnerId: "Codex",

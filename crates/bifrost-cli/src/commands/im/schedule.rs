@@ -185,10 +185,30 @@ pub(super) fn parse_schedule_add_args(name: &str, args: &[String]) -> Result<Val
             "--every" => {
                 i += 1;
                 if let Some(v) = args.get(i) {
-                    if let Ok(ms) = v.parse::<u64>() {
+                    if let Ok(ms) = crate::commands::agent_schedule::parse_duration_ms(v) {
                         trigger["type"] = json!("interval");
                         trigger["every_ms"] = json!(ms);
                     }
+                }
+            }
+            "--at" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    let run_at = crate::commands::agent_schedule::parse_run_at_ms(v)?;
+                    trigger["type"] = json!("once");
+                    trigger["run_at"] = json!(run_at);
+                }
+            }
+            "--in" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    let delay = crate::commands::agent_schedule::parse_duration_ms(v)?;
+                    let now = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .unwrap_or_default()
+                        .as_millis() as u64;
+                    trigger["type"] = json!("once");
+                    trigger["run_at"] = json!(now.saturating_add(delay));
                 }
             }
             "--timezone" => {
@@ -784,5 +804,41 @@ fn print_schedule_list(resp: &Value) {
             "{:<20} {:<20} {:<10} {:<10} {}",
             name, target, trigger_type, enabled_str, schedule_expr
         );
+    }
+}
+
+#[cfg(test)]
+mod once_trigger_cli_tests {
+    use super::*;
+
+    #[test]
+    fn parse_schedule_add_args_supports_at_in_and_human_every() {
+        let args = vec![
+            "--provider".to_string(),
+            "feishu-main".to_string(),
+            "--target".to_string(),
+            "owner".to_string(),
+            "--at".to_string(),
+            "1800000000000".to_string(),
+            "--script".to_string(),
+            "echo ok".to_string(),
+        ];
+        let parsed = parse_schedule_add_args("once-at", &args).unwrap();
+        assert_eq!(parsed["trigger"]["type"], "once");
+        assert_eq!(parsed["trigger"]["run_at"], 1_800_000_000_000u64);
+
+        let args_in = vec![
+            "--provider".to_string(),
+            "feishu-main".to_string(),
+            "--target".to_string(),
+            "owner".to_string(),
+            "--in".to_string(),
+            "15m".to_string(),
+            "--script".to_string(),
+            "echo ok".to_string(),
+        ];
+        let parsed_in = parse_schedule_add_args("once-in", &args_in).unwrap();
+        assert_eq!(parsed_in["trigger"]["type"], "once");
+        assert!(parsed_in["trigger"]["run_at"].as_u64().unwrap() > 0);
     }
 }

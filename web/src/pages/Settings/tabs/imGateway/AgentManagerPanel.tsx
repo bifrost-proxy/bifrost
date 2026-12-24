@@ -52,6 +52,7 @@ import type {
 } from "../../../../api/imGateway";
 import { normalizeApiErrorMessage } from "../../../../api/client";
 import { useI18n } from "../../../../i18n";
+import ManagerSchedulesSection from "./ManagerSchedulesSection";
 
 const { Text, Title } = Typography;
 
@@ -764,6 +765,13 @@ export default function AgentManagerPanel() {
           data-testid="manager-workers-table"
         />
       </Card>
+
+      <ManagerSchedulesSection
+        workspaces={workspaces}
+        providerFilter={providerFilter}
+        runnerIds={runnerIds}
+        defaultRunnerId={externalCliConfig?.defaultRunnerId}
+      />
 
       {/* Spawn Worker Modal */}
       <Modal

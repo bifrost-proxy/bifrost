@@ -6,6 +6,7 @@ pub mod external_cli;
 pub mod feishu;
 pub mod feishu_group_permission;
 pub mod group_context;
+pub mod manager_schedule_types;
 pub mod manager_store;
 pub mod manager_workspace;
 pub mod markdown_converter;
@@ -34,6 +35,13 @@ pub use connection::ImConnectionManager;
 pub use event_store::ImEventStore;
 pub use feishu_group_permission::FeishuGroupPermissionStore;
 pub use group_context::ImGroupContextStore;
+pub use manager_schedule_types::{
+    is_no_action_response, schedule_max_per_provider, schedule_min_interval_ms,
+    scheduler_max_concurrent_runs, ManagerScheduleDeliveryMode, ManagerScheduleSessionMode,
+    ScheduleManagerTask, ScheduleMisfirePolicy, DEFAULT_MANAGER_SCHEDULE_MAX_FAILURES,
+    DEFAULT_MANAGER_SCHEDULE_MAX_PER_PROVIDER, DEFAULT_MANAGER_SCHEDULE_MIN_INTERVAL_MS,
+    DEFAULT_MISFIRE_GRACE_MS, DEFAULT_ONCE_MISFIRE_GRACE_MS, DEFAULT_SCHEDULER_MAX_CONCURRENT_RUNS,
+};
 pub use manager_store::{
     ImManagerStore, ManagerTask, ManagerTaskEvent, ManagerTaskFilter, ManagerTaskRole,
     ManagerTaskStatus, ManagerWorkerAnchor, PendingWorkerQuestion, MAX_MANAGER_DISPATCH_DEPTH,

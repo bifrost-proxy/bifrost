@@ -154,3 +154,9 @@ Bifrost 现有 IM Gateway 将每条 IM 会话 1:1 透传给单个 External Runne
 - **前端验证**：`pnpm typecheck`、`pnpm lint`、Vitest 单元/组件测试、`pnpm build`。
 - **E2E 测试**：`e2e-tests/tests/test_im_agent_manager_e2e.sh` 使用 mock External Runner 与 fake Feishu OpenAPI 覆盖三阶段全部主链路与隔离边界。
 - **真实场景验证**：`human_tests/im-agent-manager.md` 逐条在独立端口 Bifrost 实例上真实验证并记录结果。
+
+---
+
+## 演进与扩展
+
+- **管家定时任务与周期唤醒（Manager Scheduled Tasks）**：详见 `design/im-agent-manager-schedules.md`（支持 `Once`/`Cron`/`Interval` 触发器、双会话模式、静默 `NO_ACTION` 协议、Misfire、自动熔断、最小间隔与配额护栏、`bifrost agent schedule` 控制面与 WebUI 总控集成）。
