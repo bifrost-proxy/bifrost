@@ -4154,3 +4154,725 @@ async fn manager_lifecycle_edge_errors_and_doc_comment_error_paths_are_handled_c
         .expect("uir edge loop finished")
         .expect("uir edge loop ok");
 }
+
+#[tokio::test]
+async fn feishu_doc_comment_reactions_send_routing_and_merge_forward_hydration() {
+    use crate::im_gateway::feishu::{
+        normalize_feishu_event, parse_feishu_doc_comment_target, FeishuProvider,
+    };
+    use crate::im_gateway::provider::ImProvider;
+
+    let _guard = env_lock().lock().await;
+    std::env::set_var("BIFROST_E2E_ALLOW_FEISHU_LOOPBACK_BASE_URL", "1");
+
+    // 1. Target parser unit checks.
+    assert_eq!(
+        parse_feishu_doc_comment_target("doc:docx:SHxg123:7722853"),
+        Some(("docx", "SHxg123", "7722853"))
+    );
+    assert_eq!(
+        parse_feishu_doc_comment_target("doc:bitable:bascn1:9988"),
+        Some(("bitable", "bascn1", "9988"))
+    );
+    assert_eq!(parse_feishu_doc_comment_target("oc_regular_chat"), None);
+    assert_eq!(parse_feishu_doc_comment_target("doc:docx::123"), None);
+
+    // 2. Mock Feishu API covering Drive comment reactions v2, comment replies, and merge_forward fetch.
+    let calls: Arc<std::sync::Mutex<Vec<(String, String, Value)>>> =
+        Arc::new(std::sync::Mutex::new(Vec::new()));
+    let calls_srv = Arc::clone(&calls);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let feishu_addr = listener.local_addr().unwrap();
+    let _srv = tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = listener.accept().await else {
+                break;
+            };
+            let calls_conn = Arc::clone(&calls_srv);
+            tokio::spawn(async move {
+                let svc = service_fn(move |req: Request<Incoming>| {
+                    let calls_req = Arc::clone(&calls_conn);
+                    async move {
+                        let method = req.method().as_str().to_string();
+                        let pq = req
+                            .uri()
+                            .path_and_query()
+                            .map(|v| v.as_str().to_string())
+                            .unwrap_or_default();
+                        let bytes = req
+                            .into_body()
+                            .collect()
+                            .await
+                            .map(|c| c.to_bytes())
+                            .unwrap_or_default();
+                        let payload: Value =
+                            serde_json::from_slice(&bytes).unwrap_or_else(|_| json!({}));
+                        calls_req.lock().unwrap().push((
+                            method.clone(),
+                            pq.clone(),
+                            payload.clone(),
+                        ));
+
+                        let body = if pq.contains("/auth/v3/tenant_access_token") {
+                            json!({"code": 0, "tenant_access_token": "tok_mf", "expire": 7200})
+                        } else if pq.contains("/bot/v3/info") {
+                            json!({"code": 0, "bot": {"open_id": "ou_bot_self", "app_name": "BifrostBot"}})
+                        } else if pq.contains("/drive/v2/files/doc_bad_json/comments/reaction")
+                            || pq.contains("/drive/v1/files/doc_bad_json/comments?")
+                        {
+                            return Ok::<_, std::convert::Infallible>(
+                                Response::builder()
+                                    .status(StatusCode::OK)
+                                    .header("content-type", "text/plain")
+                                    .body(Full::new(Bytes::from("not-json")))
+                                    .unwrap(),
+                            );
+                        } else if pq.contains("/drive/v2/files/doc_fail_react/comments/reaction") {
+                            json!({"code": 1069003, "msg": "reaction forbidden"})
+                        } else if pq.contains("/drive/v2/files/SHxg123/comments/reaction")
+                            && payload["action"] == "delete"
+                        {
+                            json!({"code": 1069004, "msg": "delete typing failed"})
+                        } else if pq.contains("/drive/v2/files/")
+                            && pq.contains("/comments/reaction")
+                        {
+                            json!({"code": 0, "msg": "success"})
+                        } else if pq.contains("/drive/v1/files/doc_pages/comments/batch_query") {
+                            json!({
+                                "code": 0,
+                                "data": {
+                                    "items": [{
+                                        "comment_id": "cmt_pages_1",
+                                        "user_id": "ou_owner",
+                                        "is_whole": false,
+                                        "has_more": true,
+                                        "reply_list": { "replies": [] }
+                                    }]
+                                }
+                            })
+                        } else if pq.contains("/comments/batch_query") {
+                            json!({
+                                "code": 0,
+                                "data": {
+                                    "items": [{
+                                        "comment_id": "cmt_react_1",
+                                        "user_id": "ou_owner",
+                                        "is_whole": false,
+                                        "reply_list": {
+                                            "replies": [{
+                                                "reply_id": "rep_react_1",
+                                                "user_id": "ou_owner",
+                                                "content": { "elements": [
+                                                    { "type": "person", "person": { "user_id": "ou_bot_self" } },
+                                                    { "type": "text_run", "text_run": { "text": " 看看这里" } }
+                                                ] }
+                                            }]
+                                        }
+                                    }]
+                                }
+                            })
+                        } else if pq.contains("/comments/cmt_react_1/replies") && method == "POST" {
+                            json!({"code": 0, "data": {"reply_id": "rep_bot_ack"}})
+                        } else if pq.contains("/drive/v1/files/doc_list_err/comments?") {
+                            json!({"code": 1069005, "msg": "list comments denied"})
+                        } else if pq.contains("/drive/v1/files/SHxg123/comments?")
+                            && method == "GET"
+                        {
+                            json!({
+                                "code": 0,
+                                "data": {
+                                    "items": [
+                                        {
+                                            "comment_id": "cmt_sibling_1",
+                                            "user_id": "ou_alice",
+                                            "is_whole": false,
+                                            "is_solved": false,
+                                            "quote": "监控章节设计",
+                                            "reply_list": {
+                                                "replies": [{
+                                                    "reply_id": "rep_sib_1",
+                                                    "user_id": "ou_alice",
+                                                    "content": { "elements": [{ "type": "text_run", "text_run": { "text": "建议补充指标告警" } }] }
+                                                }]
+                                            }
+                                        }
+                                    ]
+                                }
+                            })
+                        } else if pq
+                            .contains("/drive/v1/files/doc_pages/comments/cmt_pages_1/replies")
+                            && !pq.contains("page_token=p2")
+                        {
+                            json!({
+                                "code": 0,
+                                "data": {
+                                    "has_more": true,
+                                    "page_token": "p2",
+                                    "items": [{
+                                        "reply_id": "rep_p1",
+                                        "user_id": "ou_owner",
+                                        "content": { "elements": [{ "type": "text_run", "text_run": { "text": "第1页评论" } }] }
+                                    }]
+                                }
+                            })
+                        } else if pq
+                            .contains("/drive/v1/files/doc_pages/comments/cmt_pages_1/replies")
+                            && pq.contains("page_token=p2")
+                        {
+                            json!({
+                                "code": 0,
+                                "data": {
+                                    "has_more": false,
+                                    "items": [{
+                                        "reply_id": "rep_p2",
+                                        "user_id": "ou_owner",
+                                        "content": { "elements": [{ "type": "text_run", "text_run": { "text": "第2页评论" } }] }
+                                    }]
+                                }
+                            })
+                        } else if pq.contains("/im/v1/messages/om_merge_1") {
+                            json!({
+                                "code": 0,
+                                "data": {
+                                    "items": [
+                                        {
+                                            "message_id": "om_merge_1",
+                                            "chat_id": "oc_p2p",
+                                            "msg_type": "merge_forward",
+                                            "sender": {"id": "ou_owner", "sender_type": "user"},
+                                            "body": {"content": "\"Merged and Forwarded Message\""}
+                                        },
+                                        {
+                                            "message_id": "om_child_1",
+                                            "chat_id": "oc_p2p",
+                                            "msg_type": "text",
+                                            "sender": {"id": "ou_alice", "sender_type": "user"},
+                                            "body": {"content": "{\"text\":\"第一条子消息\"}"}
+                                        },
+                                        {
+                                            "message_id": "om_child_2",
+                                            "chat_id": "oc_p2p",
+                                            "msg_type": "interactive",
+                                            "sender": {"id": "ou_bot_other", "sender_type": "app"},
+                                            "body": {"content": "{\"title\":\"卡片标题\",\"elements\":[[{\"tag\":\"text\",\"text\":\"卡片正文内容\"}]]}"}
+                                        },
+                                        {
+                                            "message_id": "om_child_3",
+                                            "chat_id": "oc_p2p",
+                                            "msg_type": "image",
+                                            "sender": {"id": "ou_alice", "sender_type": "user"},
+                                            "body": {"content": "{\"image_key\":\"img_v3_child\"}"}
+                                        },
+                                        {
+                                            "message_id": "om_child_4",
+                                            "chat_id": "oc_p2p",
+                                            "msg_type": "file",
+                                            "sender": {"id": "ou_alice", "sender_type": "user"},
+                                            "body": {"content": "{\"file_key\":\"file_v3_child\",\"file_name\":\"report.pdf\"}"}
+                                        }
+                                    ]
+                                }
+                            })
+                        } else if pq.contains("/im/v1/messages/om_merge_empty") {
+                            json!({
+                                "code": 0,
+                                "data": {
+                                    "items": [
+                                        {
+                                            "message_id": "om_merge_empty",
+                                            "chat_id": "oc_p2p",
+                                            "msg_type": "merge_forward",
+                                            "sender": {"id": "ou_owner", "sender_type": "user"},
+                                            "body": {"content": "{\"text\":\"fallback text\"}"}
+                                        },
+                                        {
+                                            "message_id": "om_child_blank",
+                                            "chat_id": "oc_p2p",
+                                            "msg_type": "text",
+                                            "sender": {"id": "ou_alice", "sender_type": "user"},
+                                            "body": {"content": "{\"text\":\"   \"}"}
+                                        }
+                                    ]
+                                }
+                            })
+                        } else if pq.contains("/im/v1/messages/om_plain_1") {
+                            json!({
+                                "code": 0,
+                                "data": {
+                                    "items": [{
+                                        "message_id": "om_plain_1",
+                                        "chat_id": "oc_p2p",
+                                        "msg_type": "text",
+                                        "sender": {"id": "ou_owner", "sender_type": "user"},
+                                        "body": {"content": "{\"text\":\"普通单条消息\"}"}
+                                    }]
+                                }
+                            })
+                        } else if pq.contains("/im/v1/messages/om_card_1") {
+                            json!({
+                                "code": 0,
+                                "data": {
+                                    "items": [{
+                                        "message_id": "om_card_1",
+                                        "chat_id": "oc_p2p",
+                                        "msg_type": "interactive",
+                                        "sender": {"id": "ou_bot_other", "sender_type": "app"},
+                                        "body": {"content": "{\"title\":\"独立卡片\",\"elements\":[[{\"tag\":\"text\",\"text\":\"独立卡片正文\"}]]}"}
+                                    }]
+                                }
+                            })
+                        } else if pq.contains("/drive/v2/files/doc_bad_json/comments/reaction")
+                            || pq.contains("/drive/v1/files/doc_bad_json/comments?")
+                        {
+                            return Ok::<_, std::convert::Infallible>(
+                                Response::builder()
+                                    .status(StatusCode::OK)
+                                    .header("content-type", "text/plain")
+                                    .body(Full::new(Bytes::from("not-json")))
+                                    .unwrap(),
+                            );
+                        } else {
+                            json!({"code": 0, "data": {"message_id": "om_sent_1"}})
+                        };
+                        Ok::<_, std::convert::Infallible>(
+                            Response::builder()
+                                .status(StatusCode::OK)
+                                .header("content-type", "application/json")
+                                .body(Full::new(Bytes::from(body.to_string())))
+                                .unwrap(),
+                        )
+                    }
+                });
+                let _ = http1::Builder::new()
+                    .keep_alive(false)
+                    .serve_connection(TokioIo::new(stream), svc)
+                    .await;
+            });
+        }
+    });
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let service = Arc::new(ImGatewayService::new(temp.path()));
+    let provider = ImProviderConfig {
+        id: "feishu-ux2".to_string(),
+        provider_type: ImProviderType::Feishu,
+        display_name: "Feishu UX2".to_string(),
+        enabled: true,
+        base_url: Some(format!("http://{feishu_addr}/open-apis")),
+        app_id: Some("cli_ux2".to_string()),
+        secret_ref: Some("sec_ux2".to_string()),
+        owner_open_id: Some("ou_owner".to_string()),
+        event_connection_enabled: false,
+        event_types: Vec::new(),
+        agent_config: Some(ImProviderAgentConfig {
+            mode: Some(ImProviderAgentMode::Manager),
+            ..Default::default()
+        }),
+        created_at: now_ms(),
+        updated_at: now_ms(),
+    };
+    service.provider_store.add(provider.clone()).unwrap();
+
+    // 3. `im send` with `doc:<type>:<token>:<comment_id>` routes to Drive Comment Reply API
+    // for send_text, send_post_markdown, and send_card_preserving_header!
+    let feishu = FeishuProvider::new();
+    let doc_target = ImTarget {
+        id: "t_doc".to_string(),
+        provider_id: provider.id.clone(),
+        display_name: "Doc Comment".to_string(),
+        receive_id_type: "chat_id".to_string(),
+        receive_id: "doc:docx:SHxg123:cmt_react_1".to_string(),
+        default_msg_type: "text".to_string(),
+        enabled: true,
+        created_at: 0,
+        updated_at: 0,
+    };
+    assert_eq!(
+        feishu
+            .send_text(&provider, &doc_target, "收到，正在看文档")
+            .await
+            .unwrap()
+            .message_id
+            .as_deref(),
+        Some("rep_bot_ack")
+    );
+    assert_eq!(
+        feishu
+            .send_post_markdown(&provider, &doc_target, "收到（post路由）", None)
+            .await
+            .unwrap()
+            .message_id
+            .as_deref(),
+        Some("rep_bot_ack")
+    );
+    assert_eq!(
+        feishu
+            .send_card_preserving_header(
+                &provider,
+                &doc_target,
+                json!({"header":{"title":{"content":"标题"}},"body":{"elements":[{"tag":"markdown","content":"卡片转评论"}]}}),
+                SendOptions::default(),
+            )
+            .await
+            .unwrap()
+            .message_id
+            .as_deref(),
+        Some("rep_bot_ack")
+    );
+
+    // Reaction error + default file_type + empty-card fallback coverage.
+    assert!(feishu
+        .update_drive_comment_reply_reaction(&provider, "doc_fail_react", "", "r1", "add", "OK")
+        .await
+        .is_err());
+    assert_eq!(
+        feishu
+            .send_card_preserving_header(&provider, &doc_target, json!({}), SendOptions::default(),)
+            .await
+            .unwrap()
+            .message_id
+            .as_deref(),
+        Some("rep_bot_ack")
+    );
+    let plain_fetched = feishu
+        .fetch_message(&provider, "om_plain_1")
+        .await
+        .expect("fetch plain text");
+    assert_eq!(plain_fetched.text, "普通单条消息");
+    let empty_mf = feishu
+        .fetch_message(&provider, "om_merge_empty")
+        .await
+        .expect("fetch empty merge_forward");
+    assert_eq!(empty_mf.text, "fallback text");
+
+    // Multi-page comment replies & sibling document comments listing coverage.
+    let paged_comment = feishu
+        .fetch_drive_comment(&provider, "doc_pages", "docx", "cmt_pages_1")
+        .await
+        .expect("paged fetch")
+        .expect("comment exists");
+    assert_eq!(paged_comment.replies.len(), 2);
+    assert_eq!(paged_comment.replies[0].text, "第1页评论");
+    assert_eq!(paged_comment.replies[1].text, "第2页评论");
+    let listed_comments = feishu
+        .list_drive_comments(&provider, "SHxg123", "", 10)
+        .await
+        .expect("list comments");
+    assert_eq!(listed_comments.len(), 1);
+    assert!(feishu
+        .list_drive_comments(&provider, "doc_list_err", "docx", 10)
+        .await
+        .is_err());
+    assert!(feishu
+        .list_drive_comments(&provider, "doc_bad_json", "docx", 10)
+        .await
+        .is_err());
+    assert!(feishu
+        .update_drive_comment_reply_reaction(&provider, "doc_bad_json", "docx", "r1", "add", "OK")
+        .await
+        .is_err());
+    let mut bad_provider = provider.clone();
+    bad_provider.base_url = Some("http://127.0.0.1:1/open-apis".to_string());
+    assert!(feishu
+        .update_drive_comment_reply_reaction(
+            &bad_provider,
+            "doc_net_err",
+            "docx",
+            "r1",
+            "add",
+            "OK"
+        )
+        .await
+        .is_err());
+    assert!(feishu
+        .list_drive_comments(&bad_provider, "doc_net_err", "docx", 5)
+        .await
+        .is_err());
+
+    let card_fetched = feishu
+        .fetch_message(&provider, "om_card_1")
+        .await
+        .expect("fetch interactive card");
+    assert!(card_fetched.text.contains("独立卡片正文"));
+    let mut no_id_mf = ImEvent {
+        event_id: "ev_mf_noid".to_string(),
+        provider_id: provider.id.clone(),
+        provider_type: ImProviderType::Feishu,
+        event_type: "message.receive".to_string(),
+        source: ImEventSource::default(),
+        message: Some(ImEventMessage {
+            raw_type: Some("merge_forward".to_string()),
+            ..Default::default()
+        }),
+        received_at: now_ms(),
+        raw_digest: None,
+    };
+    hydrate_feishu_merge_forward_event(
+        &service.provider_client(&provider),
+        &provider,
+        &mut no_id_mf,
+    )
+    .await;
+
+    // Normalize bot menu, message reaction, and chat removal/disband events.
+    let menu_evt = normalize_feishu_event(
+        &json!({
+            "schema": "2.0",
+            "header": { "event_id": "ev_menu_1", "event_type": "application.bot.menu_v6", "create_time": "1798128000000" },
+            "event": {
+                "event_key": "list_running_workers",
+                "operator": {
+                    "operator_id": { "open_id": "ou_owner" },
+                    "operator_name": "Eden"
+                }
+            }
+        }),
+        &provider.id,
+    )
+    .expect("normalize menu");
+    assert_eq!(
+        menu_evt.event_type,
+        crate::im_gateway::feishu::BOT_MENU_EVENT_TYPE
+    );
+    assert!(menu_evt
+        .message
+        .as_ref()
+        .unwrap()
+        .text
+        .contains("list_running_workers"));
+
+    let slash_menu_evt = normalize_feishu_event(
+        &json!({
+            "schema": "2.0",
+            "header": { "event_id": "ev_menu_slash", "event_type": "application.bot.menu_v6" },
+            "event": {
+                "event_key": "/help",
+                "operator": { "operator_id": { "open_id": "ou_owner" } }
+            }
+        }),
+        &provider.id,
+    )
+    .expect("normalize slash menu");
+    assert_eq!(slash_menu_evt.message.as_ref().unwrap().text, "/help");
+
+    // Bot-authored reaction must be ignored to prevent self-loops.
+    assert!(normalize_feishu_event(
+        &json!({
+            "schema": "2.0",
+            "header": { "event_id": "ev_react_bot", "event_type": "im.message.reaction.created_v1" },
+            "event": {
+                "message_id": "om_1",
+                "operator_type": "app",
+                "reaction_type": { "emoji_type": "OK" },
+                "user_id": { "open_id": "ou_bot_self" }
+            }
+        }),
+        &provider.id,
+    )
+    .is_none());
+
+    let user_react_evt = normalize_feishu_event(
+        &json!({
+            "schema": "2.0",
+            "header": { "event_id": "ev_react_user", "event_type": "im.message.reaction.created_v1" },
+            "event": {
+                "message_id": "om_1",
+                "operator_type": "user",
+                "reaction_type": { "emoji_type": "THUMBSUP" },
+                "user_id": { "open_id": "ou_owner" }
+            }
+        }),
+        &provider.id,
+    )
+    .expect("normalize user reaction");
+    assert_eq!(
+        user_react_evt.event_type,
+        crate::im_gateway::feishu::MESSAGE_REACTION_CREATED_EVENT_TYPE
+    );
+    assert!(user_react_evt
+        .message
+        .as_ref()
+        .unwrap()
+        .text
+        .contains("THUMBSUP"));
+
+    let bot_removed_evt = normalize_feishu_event(
+        &json!({
+            "schema": "2.0",
+            "header": { "event_id": "ev_removed_1", "event_type": "im.chat.member.bot.deleted_v1" },
+            "event": { "chat_id": "oc_cleanup_group" }
+        }),
+        &provider.id,
+    )
+    .expect("normalize bot removed");
+    assert_eq!(
+        bot_removed_evt.event_type,
+        crate::im_gateway::feishu::CHAT_LIFECYCLE_CLEANUP_EVENT_TYPE
+    );
+
+    // Acknowledge error branch for doc comment reply reaction failure.
+    let fail_doc_evt = normalize_feishu_event(
+        &json!({
+            "schema": "2.0",
+            "header": { "event_id": "ev_doc_fail_ok", "event_type": "drive.notice.comment_add_v1" },
+            "event": {
+                "comment_id": "cmt_react_1",
+                "reply_id": "rep_fail_1",
+                "file_token": "doc_fail_react",
+                "file_type": "docx",
+                "is_mentioned": true
+            }
+        }),
+        &provider.id,
+    )
+    .expect("normalize fail doc event");
+    acknowledge_and_log_inbound_event(
+        &service.provider_client(&provider),
+        &provider,
+        &fail_doc_evt,
+        &service.message_log_store,
+    )
+    .await;
+
+    // 4. Manager prompt for `doc:` route uses `--text` ack and `owner_open_id` for `agent spawn`.
+    let mgr_ctx = render_manager_runtime_context(
+        temp.path(),
+        Some(19900),
+        &service.manager_store,
+        &provider,
+        "im:feishu-ux2:doc:docx:SHxg123:cmt_react_1",
+        Some(("chat_id", "doc:docx:SHxg123:cmt_react_1")),
+        None,
+        None,
+    )
+    .expect("manager context");
+    assert!(mgr_ctx.contains("--text \"<short ack"));
+    assert!(mgr_ctx.contains("--receive-id-type 'open_id' --receive-id 'ou_owner'"));
+
+    // 5. `fetch_message` on `merge_forward` extracts ALL child text & card messages!
+    let fetched = feishu
+        .fetch_message(&provider, "om_merge_1")
+        .await
+        .expect("fetch merge_forward");
+    assert!(fetched.text.contains("合并转发消息，共 2 条"));
+    assert!(fetched.text.contains("第一条子消息"));
+    assert!(fetched.text.contains("卡片正文内容"));
+
+    // 6. End-to-end event loop adds OK + Typing reactions on doc comment reply, removes Typing on
+    // completion, AND hydrates inbound `merge_forward` p2p messages!
+    configure_mock_runner(
+        &service,
+        "import sys; msg = sys.stdin.buffer.read().decode('utf-8', errors='replace'); print('SEEN:' + ('第一条子消息' if '第一条子消息' in msg else 'DOC_OK'))",
+    );
+    let (ev_tx, ev_rx) = mpsc::unbounded_channel();
+    let loop_handle = tokio::spawn(run_event_loop_with_options(
+        ev_rx,
+        service.provider_client(&provider),
+        provider.clone(),
+        Arc::clone(&service.event_store),
+        Arc::clone(&service.message_log_store),
+        Arc::clone(&service.group_context_store),
+        Arc::clone(&service.feishu_group_permission_store),
+        Arc::clone(&service.route_store),
+        Arc::clone(&service.provider_store),
+        Arc::clone(&service.agent_config_store),
+        Arc::clone(&service.schedule_store),
+        Arc::clone(&service.scheduler),
+        Arc::clone(&service.target_store),
+        Arc::clone(&service.connection_manager),
+        Arc::clone(&service.agent_session_manager),
+        Arc::clone(&service.external_cli_config_store),
+        Arc::clone(&service.queue_manager),
+        Arc::clone(&service.progress_registry),
+        EventLoopOptions {
+            send_online_notification: false,
+            manager_context: Some(EventLoopManagerContext {
+                data_dir: temp.path().to_path_buf(),
+                proxy_port: None,
+                manager_store: Arc::clone(&service.manager_store),
+                service: Some(Arc::clone(&service)),
+            }),
+        },
+    ));
+    let doc_evt = normalize_feishu_event(
+        &json!({
+            "schema": "2.0",
+            "header": { "event_id": "ev_doc_react_1", "event_type": "drive.notice.comment_add_v1" },
+            "event": {
+                "comment_id": "cmt_react_1",
+                "reply_id": "rep_react_1",
+                "file_token": "SHxg123",
+                "file_type": "docx",
+                "is_mentioned": true,
+                "notice_meta": {
+                    "notice_type": "add_reply",
+                    "from_user_type": "user",
+                    "from_user_id": { "open_id": "ou_owner" },
+                    "to_user_id": { "open_id": "ou_bot_self" }
+                }
+            }
+        }),
+        &provider.id,
+    )
+    .expect("normalize doc event");
+    ev_tx.send(doc_evt).unwrap();
+    ev_tx.send(bot_removed_evt).unwrap();
+    ev_tx
+        .send(ImEvent {
+            event_id: "ev_mf_1".to_string(),
+            provider_id: provider.id.clone(),
+            provider_type: ImProviderType::Feishu,
+            event_type: "message.receive".to_string(),
+            source: ImEventSource {
+                chat_id: Some("oc_p2p".to_string()),
+                chat_type: Some("p2p".to_string()),
+                user_id: Some("ou_owner".to_string()),
+                message_id: Some("om_merge_1".to_string()),
+                ..Default::default()
+            },
+            message: Some(ImEventMessage {
+                text: "Merged and Forwarded Message".to_string(),
+                raw_type: Some("merge_forward".to_string()),
+                ..Default::default()
+            }),
+            received_at: now_ms(),
+            raw_digest: None,
+        })
+        .unwrap();
+    ev_tx.send(menu_evt).unwrap();
+    ev_tx.send(user_react_evt).unwrap();
+    drop(ev_tx);
+    tokio::time::timeout(Duration::from_secs(15), loop_handle)
+        .await
+        .expect("event loop finished")
+        .expect("event loop ok");
+
+    let recorded = calls.lock().unwrap().clone();
+    assert!(recorded.iter().any(|(m, p, b)| {
+        m == "POST"
+            && p.contains("/drive/v2/files/SHxg123/comments/reaction")
+            && b["action"] == "add"
+            && b["reaction_type"] == "OK"
+            && b["reply_id"] == "rep_react_1"
+    }));
+    assert!(recorded.iter().any(|(m, p, b)| {
+        m == "POST"
+            && p.contains("/drive/v2/files/SHxg123/comments/reaction")
+            && b["action"] == "add"
+            && b["reaction_type"] == "Typing"
+    }));
+    assert!(recorded.iter().any(|(m, p, b)| {
+        m == "POST"
+            && p.contains("/drive/v2/files/SHxg123/comments/reaction")
+            && b["action"] == "delete"
+            && b["reaction_type"] == "Typing"
+    }));
+    assert!(recorded.iter().any(|(m, p, b)| {
+        m == "POST"
+            && p.contains("/im/v1/messages")
+            && b["content"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("SEEN:第一条子消息")
+    }));
+}

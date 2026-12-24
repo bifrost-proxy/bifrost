@@ -217,21 +217,24 @@ async fn handle_concurrent_event_during_chat_inner(
             }
         }
     } else {
-        if let Err(error) = event_store.add(event.clone()) {
+        let mut hydrated_mf_event = event.clone();
+        hydrate_feishu_merge_forward_event(client, &provider, &mut hydrated_mf_event).await;
+        let effective_msg = hydrated_mf_event.message.as_ref().unwrap_or(message);
+        if let Err(error) = event_store.add(hydrated_mf_event.clone()) {
             error!(error = %error, "failed to store concurrent event");
         }
         PreparedInboundDispatch {
             message_text: agent_message_text_with_reference(
-                message,
-                &event.provider_id,
-                event.source.user_id.as_deref(),
-                event.source.message_id.as_deref(),
+                effective_msg,
+                &hydrated_mf_event.provider_id,
+                hydrated_mf_event.source.user_id.as_deref(),
+                hydrated_mf_event.source.message_id.as_deref(),
                 message_log_store,
             ),
             session_key: matched_worker_anchor
                 .as_ref()
                 .map(|(anchor, _)| anchor.manager_session_key.clone())
-                .unwrap_or_else(|| session_key_for_provider_event(&provider, event)),
+                .unwrap_or_else(|| session_key_for_provider_event(&provider, &hydrated_mf_event)),
             group_turn_id: None,
             reset_group_context: false,
             direct_reply: None,

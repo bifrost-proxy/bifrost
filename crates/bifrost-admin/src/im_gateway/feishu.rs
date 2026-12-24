@@ -864,6 +864,13 @@ impl ImProvider for FeishuProvider {
     }
 
     #[rustfmt::skip]    async fn send_text_with_uuid(&self, config: &ImProviderConfig, target: &ImTarget, text: &str, uuid: Option<&str>) -> Result<SendResult> {
+        if let Some((file_type, file_token, comment_id)) =
+            parse_feishu_doc_comment_target(&target.receive_id)
+        {
+            return self
+                .reply_drive_comment(config, file_token, file_type, comment_id, text, false)
+                .await;
+        }
         let base_url = Self::base_url(config);
         let app_secret = config.secret_ref.as_deref().unwrap_or_default();
         let token = self.get_tenant_token(config, app_secret).await?;
@@ -958,6 +965,19 @@ impl FeishuProvider {
         opts: SendOptions,
         preserve_header: bool,
     ) -> Result<SendResult> {
+        if let Some((file_type, file_token, comment_id)) =
+            parse_feishu_doc_comment_target(&target.receive_id)
+        {
+            let plain = message_read::extract_card_text(&card);
+            let fallback = if plain.trim().is_empty() {
+                card.to_string()
+            } else {
+                plain
+            };
+            return self
+                .reply_drive_comment(config, file_token, file_type, comment_id, &fallback, false)
+                .await;
+        }
         let base_url = Self::base_url(config);
         let app_secret = config.secret_ref.as_deref().unwrap_or_default();
         let token = self.get_tenant_token(config, app_secret).await?;
@@ -992,6 +1012,13 @@ impl FeishuProvider {
         markdown: &str,
         uuid: Option<&str>,
     ) -> Result<SendResult> {
+        if let Some((file_type, file_token, comment_id)) =
+            parse_feishu_doc_comment_target(&target.receive_id)
+        {
+            return self
+                .reply_drive_comment(config, file_token, file_type, comment_id, markdown, false)
+                .await;
+        }
         let base_url = Self::base_url(config);
         let app_secret = config.secret_ref.as_deref().unwrap_or_default();
         let token = self.get_tenant_token(config, app_secret).await?;
@@ -2222,36 +2249,57 @@ impl FeishuProvider {
             .and_then(serde_json::Value::as_bool)
             .unwrap_or(false);
         if has_more || replies.is_empty() {
-            let list_url = format!(
-                "{}/drive/v1/files/{}/comments/{}/replies?file_type={}&user_id_type=open_id&page_size=100",
-                base_url,
-                urlencoding::encode(file_token.trim()),
-                urlencoding::encode(comment_id.trim()),
-                urlencoding::encode(normalized_type),
-            );
-            if let Ok(list_resp) = self
-                .http
-                .get(&list_url)
-                .header("Authorization", format!("Bearer {}", token))
-                .send()
-                .await
-            {
-                if let Ok(list_body) = list_resp.json::<serde_json::Value>().await {
-                    if list_body.get("code").and_then(serde_json::Value::as_i64) == Some(0) {
-                        if let Some(items) = list_body
-                            .pointer("/data/items")
-                            .and_then(serde_json::Value::as_array)
-                        {
-                            let listed: Vec<_> = items
-                                .iter()
-                                .filter_map(parse_drive_comment_reply_node)
-                                .collect();
-                            if !listed.is_empty() {
-                                replies = listed;
-                            }
-                        }
-                    }
+            let mut all_replies = Vec::new();
+            let mut page_token: Option<String> = None;
+            for _ in 0..5 {
+                let mut list_url = format!(
+                    "{}/drive/v1/files/{}/comments/{}/replies?file_type={}&user_id_type=open_id&page_size=100",
+                    base_url,
+                    urlencoding::encode(file_token.trim()),
+                    urlencoding::encode(comment_id.trim()),
+                    urlencoding::encode(normalized_type),
+                );
+                if let Some(ref pt) = page_token {
+                    list_url.push_str(&format!("&page_token={}", urlencoding::encode(pt)));
                 }
+                let Ok(list_resp) = self
+                    .http
+                    .get(&list_url)
+                    .header("Authorization", format!("Bearer {}", token))
+                    .send()
+                    .await
+                else {
+                    break;
+                };
+                let Ok(list_body) = list_resp.json::<serde_json::Value>().await else {
+                    break;
+                };
+                if list_body.get("code").and_then(serde_json::Value::as_i64) != Some(0) {
+                    break;
+                }
+                if let Some(items) = list_body
+                    .pointer("/data/items")
+                    .and_then(serde_json::Value::as_array)
+                {
+                    all_replies.extend(items.iter().filter_map(parse_drive_comment_reply_node));
+                }
+                let more = list_body
+                    .pointer("/data/has_more")
+                    .and_then(serde_json::Value::as_bool)
+                    .unwrap_or(false);
+                let next_token = list_body
+                    .pointer("/data/page_token")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::trim)
+                    .filter(|v| !v.is_empty())
+                    .map(ToString::to_string);
+                if !more || next_token.is_none() {
+                    break;
+                }
+                page_token = next_token;
+            }
+            if !all_replies.is_empty() {
+                replies = all_replies;
             }
         }
 
@@ -2283,6 +2331,106 @@ impl FeishuProvider {
                 .map(ToString::to_string),
             replies,
         }))
+    }
+
+    /// List open/recent comments on a Feishu cloud document or Base so the Manager/Agent
+    /// can see surrounding document discussion when mentioned in a comment thread.
+    pub async fn list_drive_comments(
+        &self,
+        config: &ImProviderConfig,
+        file_token: &str,
+        file_type: &str,
+        page_size: usize,
+    ) -> Result<Vec<FeishuDriveComment>> {
+        let base_url = Self::base_url(config);
+        let app_secret = config.secret_ref.as_deref().unwrap_or_default();
+        let token = self.get_tenant_token(config, app_secret).await?;
+        let normalized_type = if file_type.trim().is_empty() {
+            "docx"
+        } else {
+            file_type.trim()
+        };
+        let clamped_size = page_size.clamp(1, 50);
+        let url = format!(
+            "{}/drive/v1/files/{}/comments?file_type={}&is_solved=false&page_size={}&user_id_type=open_id",
+            base_url,
+            urlencoding::encode(file_token.trim()),
+            urlencoding::encode(normalized_type),
+            clamped_size,
+        );
+        let resp = self
+            .http
+            .get(&url)
+            .header("Authorization", format!("Bearer {}", token))
+            .send()
+            .await
+            .map_err(|e| {
+                bifrost_core::BifrostError::Network(format!("list_drive_comments failed: {e}"))
+            })?;
+        let body: serde_json::Value = resp.json().await.map_err(|e| {
+            bifrost_core::BifrostError::Network(format!("list_drive_comments parse failed: {e}"))
+        })?;
+        let code = body
+            .get("code")
+            .and_then(serde_json::Value::as_i64)
+            .unwrap_or(-1);
+        if code != 0 {
+            let msg = body
+                .get("msg")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("unknown error");
+            return Err(bifrost_core::BifrostError::Network(format!(
+                "list_drive_comments error: code={}, msg={}",
+                code, msg
+            )));
+        }
+        let items = body
+            .pointer("/data/items")
+            .and_then(serde_json::Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        Ok(items
+            .iter()
+            .filter_map(|item| {
+                let cid = item
+                    .get("comment_id")
+                    .and_then(serde_json::Value::as_str)?
+                    .to_string();
+                let replies = item
+                    .pointer("/reply_list/replies")
+                    .and_then(serde_json::Value::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(parse_drive_comment_reply_node)
+                            .collect::<Vec<_>>()
+                    })
+                    .unwrap_or_default();
+                Some(FeishuDriveComment {
+                    comment_id: cid,
+                    user_id: item
+                        .get("user_id")
+                        .and_then(serde_json::Value::as_str)
+                        .map(str::trim)
+                        .filter(|v| !v.is_empty())
+                        .map(ToString::to_string),
+                    is_whole: item
+                        .get("is_whole")
+                        .and_then(serde_json::Value::as_bool)
+                        .unwrap_or(false),
+                    is_solved: item
+                        .get("is_solved")
+                        .and_then(serde_json::Value::as_bool)
+                        .unwrap_or(false),
+                    quote: item
+                        .get("quote")
+                        .and_then(serde_json::Value::as_str)
+                        .map(str::trim)
+                        .filter(|v| !v.is_empty())
+                        .map(ToString::to_string),
+                    replies,
+                })
+            })
+            .collect())
     }
 
     /// Reply directly inside a Feishu cloud document / Base comment thread.
@@ -2432,6 +2580,68 @@ impl FeishuProvider {
             message_id: created_id,
             request_id: None,
         })
+    }
+
+    /// Add or delete an emoji reaction (e.g. `OK`, `Typing`) on a Feishu cloud document / Base
+    /// comment reply using Drive Comment Reaction v2 API (`POST /drive/v2/files/{token}/comments/reaction`).
+    pub async fn update_drive_comment_reply_reaction(
+        &self,
+        config: &ImProviderConfig,
+        file_token: &str,
+        file_type: &str,
+        reply_id: &str,
+        action: &str,
+        reaction_type: &str,
+    ) -> Result<()> {
+        let base_url = Self::base_url(config);
+        let app_secret = config.secret_ref.as_deref().unwrap_or_default();
+        let token = self.get_tenant_token(config, app_secret).await?;
+        let normalized_type = if file_type.trim().is_empty() {
+            "docx"
+        } else {
+            file_type.trim()
+        };
+        let url = format!(
+            "{}/drive/v2/files/{}/comments/reaction?file_type={}",
+            base_url,
+            urlencoding::encode(file_token.trim()),
+            urlencoding::encode(normalized_type),
+        );
+        let resp = self
+            .http
+            .post(&url)
+            .header("Authorization", format!("Bearer {}", token))
+            .json(&serde_json::json!({
+                "action": action,
+                "reaction_type": reaction_type,
+                "reply_id": reply_id.trim(),
+            }))
+            .send()
+            .await
+            .map_err(|e| {
+                bifrost_core::BifrostError::Network(format!(
+                    "update_drive_comment_reply_reaction failed: {e}"
+                ))
+            })?;
+        let body: serde_json::Value = resp.json().await.map_err(|e| {
+            bifrost_core::BifrostError::Network(format!(
+                "update_drive_comment_reply_reaction parse failed: {e}"
+            ))
+        })?;
+        let code = body
+            .get("code")
+            .and_then(serde_json::Value::as_i64)
+            .unwrap_or(-1);
+        if code != 0 {
+            let msg = body
+                .get("msg")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("unknown error");
+            return Err(bifrost_core::BifrostError::Network(format!(
+                "update_drive_comment_reply_reaction error: code={code}, msg={msg}"
+            )));
+        }
+        Ok(())
     }
 
     /// Delete a previously added reaction emoji from a message.
@@ -3017,6 +3227,23 @@ async fn run_connection_loop(
 // ---------------------------------------------------------------------------
 
 pub const DOC_COMMENT_NOTICE_EVENT_TYPE: &str = "doc.comment.notice";
+pub const BOT_MENU_EVENT_TYPE: &str = "bot.menu";
+pub const MESSAGE_REACTION_CREATED_EVENT_TYPE: &str = "message.reaction.created";
+pub const CHAT_LIFECYCLE_CLEANUP_EVENT_TYPE: &str = "conversation.bot_removed";
+
+/// Parse synthetic Feishu cloud doc / Base comment destination IDs of the form
+/// `doc:<file_type>:<file_token>:<comment_id>` into `(file_type, file_token, comment_id)`.
+pub fn parse_feishu_doc_comment_target(receive_id: &str) -> Option<(&str, &str, &str)> {
+    let rest = receive_id.trim().strip_prefix("doc:")?;
+    let mut parts = rest.splitn(3, ':');
+    let file_type = parts.next()?.trim();
+    let file_token = parts.next()?.trim();
+    let comment_id = parts.next()?.trim();
+    if file_type.is_empty() || file_token.is_empty() || comment_id.is_empty() {
+        return None;
+    }
+    Some((file_type, file_token, comment_id))
+}
 
 #[derive(Debug, Clone, Default)]
 pub struct FeishuDriveCommentReply {
@@ -3256,6 +3483,114 @@ pub fn normalize_feishu_event(raw: &serde_json::Value, provider_id: &str) -> Opt
                     ..ImEventSource::default()
                 },
                 message: None,
+                received_at: current_timestamp_ms(),
+                raw_digest: Some(format!("sha256:{}", hex_encode(digest_value.as_ref()))),
+            });
+        }
+        "im.chat.member.bot.deleted_v1" | "im.chat.disbanded_v1" => {
+            let event = raw.get("event")?;
+            let chat_id = json_non_empty_string(event.get("chat_id"))?;
+            let raw_bytes = raw.to_string();
+            let digest_value = digest(&SHA256, raw_bytes.as_bytes());
+            return Some(ImEvent {
+                event_id,
+                provider_id: provider_id.to_string(),
+                provider_type: ImProviderType::Feishu,
+                event_type: CHAT_LIFECYCLE_CLEANUP_EVENT_TYPE.to_string(),
+                source: ImEventSource {
+                    chat_id: Some(chat_id),
+                    chat_type: Some("group".to_string()),
+                    ..ImEventSource::default()
+                },
+                message: None,
+                received_at: current_timestamp_ms(),
+                raw_digest: Some(format!("sha256:{}", hex_encode(digest_value.as_ref()))),
+            });
+        }
+        "application.bot.menu_v6" => {
+            let event = raw.get("event")?;
+            let event_key = json_non_empty_string(event.get("event_key"))?;
+            let operator = event.get("operator");
+            let operator_open_id =
+                extract_comment_user_open_id(operator.and_then(|op| op.get("operator_id")))?;
+            let operator_name =
+                operator.and_then(|op| json_non_empty_string(op.get("operator_name")));
+            let raw_bytes = raw.to_string();
+            let digest_value = digest(&SHA256, raw_bytes.as_bytes());
+            let menu_text = if event_key.starts_with('/') {
+                event_key.clone()
+            } else {
+                format!("[飞书机器人自定义菜单触发] event_key=`{event_key}`")
+            };
+            return Some(ImEvent {
+                event_id,
+                provider_id: provider_id.to_string(),
+                provider_type: ImProviderType::Feishu,
+                event_type: BOT_MENU_EVENT_TYPE.to_string(),
+                source: ImEventSource {
+                    chat_id: None,
+                    chat_type: Some("p2p".to_string()),
+                    user_id: Some(operator_open_id),
+                    user_name: operator_name,
+                    sender_type: Some("user".to_string()),
+                    message_id: None,
+                },
+                message: Some(ImEventMessage {
+                    text: menu_text,
+                    raw_type: Some("bot_menu".to_string()),
+                    raw_content: Some(event.clone()),
+                    create_time: header
+                        .get("create_time")
+                        .and_then(json_u64_from_string_or_number),
+                    ..Default::default()
+                }),
+                received_at: current_timestamp_ms(),
+                raw_digest: Some(format!("sha256:{}", hex_encode(digest_value.as_ref()))),
+            });
+        }
+        "im.message.reaction.created_v1" => {
+            let event = raw.get("event")?;
+            // Ignore reactions added by apps/bots themselves (e.g. our own OK/Typing ack).
+            if event
+                .get("operator_type")
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|op| !op.eq_ignore_ascii_case("user"))
+            {
+                return None;
+            }
+            let message_id = json_non_empty_string(event.get("message_id"))?;
+            let emoji_type = event
+                .pointer("/reaction_type/emoji_type")
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|v| !v.is_empty())?
+                .to_string();
+            let user_open_id = extract_comment_user_open_id(event.get("user_id"))?;
+            let raw_bytes = raw.to_string();
+            let digest_value = digest(&SHA256, raw_bytes.as_bytes());
+            return Some(ImEvent {
+                event_id,
+                provider_id: provider_id.to_string(),
+                provider_type: ImProviderType::Feishu,
+                event_type: MESSAGE_REACTION_CREATED_EVENT_TYPE.to_string(),
+                source: ImEventSource {
+                    chat_id: None,
+                    chat_type: Some("p2p".to_string()),
+                    user_id: Some(user_open_id),
+                    user_name: None,
+                    sender_type: Some("user".to_string()),
+                    message_id: Some(message_id.clone()),
+                },
+                message: Some(ImEventMessage {
+                    text: format!("[用户表情回应] 对消息 `{message_id}` 添加了表情 `{emoji_type}`"),
+                    raw_type: Some("reaction".to_string()),
+                    raw_content: Some(event.clone()),
+                    parent_id: Some(message_id),
+                    create_time: header
+                        .get("create_time")
+                        .and_then(json_u64_from_string_or_number),
+                    ..Default::default()
+                }),
                 received_at: current_timestamp_ms(),
                 raw_digest: Some(format!("sha256:{}", hex_encode(digest_value.as_ref()))),
             });
