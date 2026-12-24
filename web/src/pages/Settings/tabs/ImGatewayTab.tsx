@@ -511,6 +511,10 @@ function ConnectionsPanel({
     const payload: Record<string, unknown> = { ...values };
     const agentConfig = values.agent_config as
       | {
+          mode?: "manager" | "direct";
+          manager_workspace?: string;
+          manager_max_concurrency?: number;
+          manager_show_worker_progress_card?: boolean;
           work_dir?: string;
           runner?: string;
           base_instructions?: string;
@@ -518,15 +522,41 @@ function ConnectionsPanel({
           user_instructions?: string;
         }
       | undefined;
+    const mode = agentConfig?.mode;
+    const managerWorkspace = agentConfig?.manager_workspace?.trim();
+    const managerMaxConcurrency =
+      typeof agentConfig?.manager_max_concurrency === "number" &&
+      Number.isFinite(agentConfig.manager_max_concurrency)
+        ? Math.min(16, Math.max(1, Math.round(agentConfig.manager_max_concurrency)))
+        : undefined;
+    const managerShowCard =
+      typeof agentConfig?.manager_show_worker_progress_card === "boolean"
+        ? agentConfig.manager_show_worker_progress_card
+        : undefined;
     const workDir = agentConfig?.work_dir?.trim();
     const runnerValue = agentConfig?.runner;
     const runner = runnerValue === "__inherit__" ? undefined : runnerValue;
     const baseInstructions = agentConfig?.base_instructions?.trim();
     const developerInstructions = agentConfig?.developer_instructions?.trim();
     const userInstructions = agentConfig?.user_instructions?.trim();
+    const hasAnyAgentConfig = Boolean(
+      mode ||
+        managerWorkspace ||
+        managerMaxConcurrency !== undefined ||
+        managerShowCard !== undefined ||
+        runner ||
+        workDir ||
+        baseInstructions ||
+        developerInstructions ||
+        userInstructions,
+    );
     if (clearEmptyAgentConfig) {
-      if (runner || workDir || baseInstructions || developerInstructions || userInstructions) {
+      if (hasAnyAgentConfig) {
         payload.agent_config = {
+          mode: mode || "manager",
+          manager_workspace: managerWorkspace || null,
+          manager_max_concurrency: managerMaxConcurrency ?? null,
+          manager_show_worker_progress_card: managerShowCard ?? true,
           runner: runner || null,
           work_dir: workDir || null,
           base_instructions: baseInstructions || null,
@@ -538,8 +568,16 @@ function ConnectionsPanel({
       }
       return payload;
     }
-    if (runner || workDir || baseInstructions || developerInstructions || userInstructions) {
+    if (hasAnyAgentConfig) {
       payload.agent_config = {
+        ...(mode ? { mode } : {}),
+        ...(managerWorkspace ? { manager_workspace: managerWorkspace } : {}),
+        ...(managerMaxConcurrency !== undefined
+          ? { manager_max_concurrency: managerMaxConcurrency }
+          : {}),
+        ...(managerShowCard !== undefined
+          ? { manager_show_worker_progress_card: managerShowCard }
+          : {}),
         ...(runner ? { runner } : {}),
         ...(workDir ? { work_dir: workDir } : {}),
         ...(baseInstructions ? { base_instructions: baseInstructions } : {}),
@@ -593,6 +631,9 @@ function ConnectionsPanel({
       enabled: true,
       event_connection_enabled: true,
       agent_config: {
+        mode: "manager",
+        manager_max_concurrency: 4,
+        manager_show_worker_progress_card: true,
         runner: "__inherit__",
       },
     });
@@ -610,6 +651,11 @@ function ConnectionsPanel({
       ...provider,
       app_secret: undefined,
       agent_config: {
+        mode: imGatewayApi.effectiveProviderMode(provider),
+        manager_workspace: provider.agent_config?.manager_workspace,
+        manager_max_concurrency: provider.agent_config?.manager_max_concurrency ?? 4,
+        manager_show_worker_progress_card:
+          provider.agent_config?.manager_show_worker_progress_card ?? true,
         runner: providerRunnerFormValue(provider),
         work_dir: provider.agent_config?.work_dir,
         base_instructions: provider.agent_config?.base_instructions,
@@ -1209,6 +1255,53 @@ function ConnectionsPanel({
                       <Tag color={p.enabled ? "green" : undefined}>
                         {p.enabled ? t("common.enabled") : t("common.disabled")}
                       </Tag>
+                      <Tag
+                        color={
+                          imGatewayApi.effectiveProviderMode(p) === "manager"
+                            ? "cyan"
+                            : "default"
+                        }
+                      >
+                        {imGatewayApi.effectiveProviderMode(p) === "manager"
+                          ? t("imGateway.mode.manager")
+                          : t("imGateway.mode.direct")}
+                      </Tag>
+                      <Tooltip title={t("imGateway.mode.hint")}>
+                        <Switch
+                          size="small"
+                          checked={imGatewayApi.effectiveProviderMode(p) === "manager"}
+                          checkedChildren="Manager"
+                          unCheckedChildren="Direct"
+                          data-testid={`settings-im-provider-mode-switch-${p.id}`}
+                          onChange={(checked) => {
+                            void imGatewayApi
+                              .updateProvider(p.id, {
+                                agent_config: {
+                                  ...p.agent_config,
+                                  mode: checked ? "manager" : "direct",
+                                },
+                              })
+                              .then(() => {
+                                message.success(
+                                  t("imGateway.mode.switched", {
+                                    mode: checked
+                                      ? t("imGateway.mode.manager")
+                                      : t("imGateway.mode.direct"),
+                                  }),
+                                );
+                                onRefresh();
+                              })
+                              .catch((err) => {
+                                message.error(
+                                  normalizeApiErrorMessage(
+                                    err,
+                                    t("imGateway.mode.switchFailed"),
+                                  ),
+                                );
+                              });
+                          }}
+                        />
+                      </Tooltip>
                       <Tag>
                         {p.event_connection_enabled ? t("imGateway.connectionMode.longConnection") : t("imGateway.connectionMode.webhook")}
                       </Tag>
@@ -1302,6 +1395,53 @@ function ConnectionsPanel({
                         <Tag color={p.enabled ? "green" : undefined}>
                           {p.enabled ? t("common.enabled") : t("common.disabled")}
                         </Tag>
+                        <Tag
+                          color={
+                            imGatewayApi.effectiveProviderMode(p) === "manager"
+                              ? "cyan"
+                              : "default"
+                          }
+                        >
+                          {imGatewayApi.effectiveProviderMode(p) === "manager"
+                            ? t("imGateway.mode.manager")
+                            : t("imGateway.mode.direct")}
+                        </Tag>
+                        <Tooltip title={t("imGateway.mode.hint")}>
+                          <Switch
+                            size="small"
+                            checked={imGatewayApi.effectiveProviderMode(p) === "manager"}
+                            checkedChildren="Manager"
+                            unCheckedChildren="Direct"
+                            data-testid={`settings-im-provider-mode-switch-${p.id}`}
+                            onChange={(checked) => {
+                              void imGatewayApi
+                                .updateProvider(p.id, {
+                                  agent_config: {
+                                    ...p.agent_config,
+                                    mode: checked ? "manager" : "direct",
+                                  },
+                                })
+                                .then(() => {
+                                  message.success(
+                                    t("imGateway.mode.switched", {
+                                      mode: checked
+                                        ? t("imGateway.mode.manager")
+                                        : t("imGateway.mode.direct"),
+                                    }),
+                                  );
+                                  onRefresh();
+                                })
+                                .catch((err) => {
+                                  message.error(
+                                    normalizeApiErrorMessage(
+                                      err,
+                                      t("imGateway.mode.switchFailed"),
+                                    ),
+                                  );
+                                });
+                            }}
+                          />
+                        </Tooltip>
                         <Tag>
                           {p.event_connection_enabled ? t("imGateway.connectionMode.longConnection") : t("imGateway.connectionMode.webhook")}
                         </Tag>
@@ -1744,6 +1884,59 @@ function ConnectionsPanel({
               </Form.Item>
             </>
           )}
+          <Form.Item
+            name={["agent_config", "mode"]}
+            label={t("imGateway.mode.label")}
+            extra={
+              <Text type="secondary">
+                {t("imGateway.mode.hint")}
+              </Text>
+            }
+          >
+            <Select
+              data-testid="settings-im-provider-mode-select"
+              options={[
+                { label: t("imGateway.mode.managerOption"), value: "manager" },
+                { label: t("imGateway.mode.directOption"), value: "direct" },
+              ]}
+            />
+          </Form.Item>
+          <Form.Item
+            name={["agent_config", "manager_workspace"]}
+            label={t("imGateway.manager.workspaceOverride")}
+            extra={
+              <Text type="secondary">
+                {t("imGateway.manager.workspaceOverrideHint")}
+              </Text>
+            }
+          >
+            <Input
+              placeholder={t("imGateway.manager.workspaceOverridePlaceholder")}
+            />
+          </Form.Item>
+          <Form.Item
+            name={["agent_config", "manager_max_concurrency"]}
+            label={t("imGateway.manager.maxConcurrency")}
+          >
+            <Select
+              options={[1, 2, 3, 4, 6, 8, 12, 16].map((n) => ({
+                label: String(n),
+                value: n,
+              }))}
+            />
+          </Form.Item>
+          <Form.Item
+            name={["agent_config", "manager_show_worker_progress_card"]}
+            label={t("imGateway.manager.showWorkerProgressCard")}
+            valuePropName="checked"
+            extra={
+              <Text type="secondary">
+                {t("imGateway.manager.showWorkerProgressCardHint")}
+              </Text>
+            }
+          >
+            <Switch />
+          </Form.Item>
           <Form.Item
             name={["agent_config", "runner"]}
             label={t("imGateway.field.agentRunner")}

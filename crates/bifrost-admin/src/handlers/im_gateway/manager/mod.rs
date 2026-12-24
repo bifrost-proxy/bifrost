@@ -1,0 +1,3540 @@
+use std::collections::VecDeque;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+use dashmap::DashMap;
+use hyper::{body::Incoming, Method, Request, Response, StatusCode};
+use serde::{Deserialize, Serialize};
+use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::process::Command as TokioCommand;
+use tokio::sync::mpsc;
+use tracing::{info, warn};
+
+use crate::handlers::{
+    error_response, json_response, json_response_with_status, method_not_allowed, BoxBody,
+};
+use crate::im_gateway::external_cli::{
+    discover_local_sessions, effective_config_for_provider_and_runner,
+    external_progress_to_agent_turn_event, request_managed_session_guide,
+    request_managed_session_stop, run_request_from_settings, ExternalCliProgressEvent,
+    ExternalCliProgressStatusContext, ExternalCliRuntime,
+};
+use crate::im_gateway::manager_store::{
+    ManagerTask, ManagerTaskFilter, ManagerTaskRole, ManagerTaskStatus, ManagerWorkerAnchor,
+    PendingWorkerQuestion, MAX_MANAGER_DISPATCH_DEPTH, WORKER_SESSION_KEY_PREFIX,
+};
+use crate::im_gateway::manager_workspace::{
+    ensure_manager_workspace, inspect_manager_workspace, resolve_manager_workspace_path,
+};
+use crate::im_gateway::types::{ImProviderConfig, ImProviderType, ImTarget, SendOptions};
+
+use super::*;
+
+pub(crate) mod callbacks;
+pub(crate) mod devices;
+#[cfg(test)]
+mod http_tests;
+pub(crate) mod worktree;
+
+pub use callbacks::ManagerCallbackDispatcher;
+
+const WORKER_CARD_FOOTER_HINT: &str =
+    "💬 在此进度卡下回复或开话题，Manager 将优先把你的消息调度给此 Worker。";
+
+const MAX_QUEUED_WORKER_FOLLOW_UPS: usize = 16;
+
+#[derive(Debug, Clone)]
+pub(crate) struct QueuedWorkerFollowUp {
+    pub message: String,
+    pub model: Option<String>,
+    pub reasoning_effort: Option<String>,
+    pub timeout_secs: Option<u64>,
+}
+
+/// Active background execution handles and per-task follow-up queues so `stop`
+/// can terminate local or remote tasks immediately and `send --mode queue` can
+/// seamlessly chain follow-up turns once the running turn finishes.
+#[derive(Default)]
+pub struct ActiveManagerWorkers {
+    handles: DashMap<String, tokio::task::AbortHandle>,
+    follow_up_queues: DashMap<String, VecDeque<QueuedWorkerFollowUp>>,
+}
+
+impl ActiveManagerWorkers {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn register(&self, task_id: String, handle: tokio::task::AbortHandle) {
+        if let Some(prev) = self.handles.insert(task_id, handle) {
+            prev.abort();
+        }
+    }
+
+    pub fn remove(&self, task_id: &str) {
+        self.handles.remove(task_id);
+    }
+
+    pub fn abort(&self, task_id: &str) -> bool {
+        if let Some((_, handle)) = self.handles.remove(task_id) {
+            handle.abort();
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(crate) fn push_follow_up(
+        &self,
+        task_id: &str,
+        item: QueuedWorkerFollowUp,
+    ) -> Result<usize, &'static str> {
+        let mut entry = self
+            .follow_up_queues
+            .entry(task_id.to_string())
+            .or_default();
+        if entry.len() >= MAX_QUEUED_WORKER_FOLLOW_UPS {
+            return Err("worker follow-up queue is full (max 16 queued messages)");
+        }
+        entry.push_back(item);
+        Ok(entry.len())
+    }
+
+    pub(crate) fn pop_follow_up(&self, task_id: &str) -> Option<QueuedWorkerFollowUp> {
+        let mut entry = self.follow_up_queues.get_mut(task_id)?;
+        let item = entry.pop_front();
+        let is_empty = entry.is_empty();
+        drop(entry);
+        if is_empty {
+            self.follow_up_queues.remove(task_id);
+        }
+        item
+    }
+
+    pub(crate) fn clear_follow_ups(&self, task_id: &str) -> usize {
+        self.follow_up_queues
+            .remove(task_id)
+            .map(|(_, queue)| queue.len())
+            .unwrap_or(0)
+    }
+
+    pub(crate) fn queued_previews(&self, task_id: &str) -> Vec<String> {
+        self.follow_up_queues
+            .get(task_id)
+            .map(|entry| {
+                entry
+                    .iter()
+                    .map(|item| truncate_str(&item.message, 160))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SpawnTaskRequest {
+    prompt: String,
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    provider_id: Option<String>,
+    #[serde(default)]
+    parent_session_key: Option<String>,
+    #[serde(default)]
+    runner_id: Option<String>,
+    #[serde(default)]
+    model: Option<String>,
+    #[serde(default, alias = "effort")]
+    reasoning_effort: Option<String>,
+    #[serde(default, alias = "cwd")]
+    work_dir: Option<String>,
+    #[serde(default)]
+    worktree: bool,
+    #[serde(default)]
+    branch: Option<String>,
+    #[serde(default)]
+    device: Option<String>,
+    #[serde(default)]
+    receive_id_type: Option<String>,
+    #[serde(default)]
+    receive_id: Option<String>,
+    #[serde(default)]
+    reply_to_message_id: Option<String>,
+    #[serde(default)]
+    thread_id: Option<String>,
+    #[serde(default)]
+    silent: Option<bool>,
+    #[serde(default)]
+    notify_parent: Option<bool>,
+    #[serde(default)]
+    timeout_secs: Option<u64>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum WorkerSendMode {
+    #[default]
+    #[serde(alias = "guide")]
+    Steer,
+    Queue,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct TaskMessageRequest {
+    message: String,
+    #[serde(default, alias = "deliveryMode")]
+    mode: WorkerSendMode,
+    #[serde(default)]
+    model: Option<String>,
+    #[serde(default, alias = "effort")]
+    reasoning_effort: Option<String>,
+    #[serde(default)]
+    timeout_secs: Option<u64>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RetryTaskRequest {
+    #[serde(default)]
+    prompt: Option<String>,
+    #[serde(default)]
+    model: Option<String>,
+    #[serde(default, alias = "effort")]
+    reasoning_effort: Option<String>,
+    #[serde(default)]
+    timeout_secs: Option<u64>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ArchiveTaskRequest {
+    #[serde(default)]
+    cleanup_worktree: bool,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ArchiveFinishedRequest {
+    #[serde(default)]
+    provider_id: Option<String>,
+    #[serde(default)]
+    cleanup_worktree: bool,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DeleteTaskRequest {
+    #[serde(default)]
+    force: bool,
+    #[serde(default)]
+    cleanup_worktree: bool,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AskWorkerQuestionRequest {
+    question: String,
+    options: Vec<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AnswerWorkerQuestionRequest {
+    #[serde(default)]
+    option_index: Option<usize>,
+    #[serde(default)]
+    answer: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AdoptLocalSessionRequest {
+    external_session_id: String,
+    adapter: String,
+    #[serde(default)]
+    runner_id: Option<String>,
+    #[serde(default)]
+    work_dir: Option<String>,
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    provider_id: Option<String>,
+    #[serde(default)]
+    parent_session_key: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct LocalSessionEntry {
+    adapter: String,
+    id: String,
+    title: String,
+    datetime: String,
+    updated_at_millis: u64,
+}
+
+pub(super) async fn handle_manager(
+    req: Request<Incoming>,
+    service: &SharedImGatewayService,
+    rest: &str,
+) -> Response<BoxBody> {
+    let rest = rest.trim_end_matches('/');
+
+    if rest == "/workspaces" {
+        return match *req.method() {
+            Method::GET => handle_list_workspaces(service),
+            _ => method_not_allowed(),
+        };
+    }
+    if let Some(provider_id) = rest.strip_prefix("/workspaces/") {
+        return match *req.method() {
+            Method::GET => handle_get_workspace(service, provider_id),
+            _ => method_not_allowed(),
+        };
+    }
+
+    if rest == "/devices" {
+        return match *req.method() {
+            Method::GET => {
+                let devices = devices::list_managed_devices(&service.data_dir);
+                json_response(&serde_json::json!({ "devices": devices }))
+            }
+            _ => method_not_allowed(),
+        };
+    }
+
+    if rest == "/local-sessions" {
+        return match *req.method() {
+            Method::GET => handle_list_local_sessions(&req).await,
+            _ => method_not_allowed(),
+        };
+    }
+
+    if rest == "/tasks" {
+        return match *req.method() {
+            Method::GET => handle_list_tasks(&req, service),
+            _ => method_not_allowed(),
+        };
+    }
+    if rest == "/tasks/spawn" {
+        return match *req.method() {
+            Method::POST => handle_spawn_task(req, service).await,
+            _ => method_not_allowed(),
+        };
+    }
+    if rest == "/tasks/adopt" {
+        return match *req.method() {
+            Method::POST => handle_adopt_task(req, service).await,
+            _ => method_not_allowed(),
+        };
+    }
+    if rest == "/tasks/archive-finished" {
+        return match *req.method() {
+            Method::POST => handle_archive_finished_tasks(req, service).await,
+            _ => method_not_allowed(),
+        };
+    }
+
+    if let Some(task_rest) = rest.strip_prefix("/tasks/") {
+        if let Some(task_id) = task_rest.strip_suffix("/logs") {
+            return match *req.method() {
+                Method::GET => handle_task_logs(&req, service, task_id),
+                _ => method_not_allowed(),
+            };
+        }
+        if let Some(task_id) = task_rest.strip_suffix("/send") {
+            return match *req.method() {
+                Method::POST => handle_task_send(req, service, task_id).await,
+                _ => method_not_allowed(),
+            };
+        }
+        if let Some(task_id) = task_rest.strip_suffix("/guide") {
+            return match *req.method() {
+                Method::POST => handle_task_guide(req, service, task_id).await,
+                _ => method_not_allowed(),
+            };
+        }
+        if let Some(task_id) = task_rest.strip_suffix("/stop") {
+            return match *req.method() {
+                Method::POST => handle_task_stop(service, task_id).await,
+                _ => method_not_allowed(),
+            };
+        }
+        if let Some(task_id) = task_rest.strip_suffix("/retry") {
+            return match *req.method() {
+                Method::POST => handle_task_retry(req, service, task_id).await,
+                _ => method_not_allowed(),
+            };
+        }
+        if let Some(task_id) = task_rest.strip_suffix("/archive") {
+            return match *req.method() {
+                Method::POST => handle_task_archive(req, service, task_id).await,
+                _ => method_not_allowed(),
+            };
+        }
+        if let Some(task_id) = task_rest.strip_suffix("/ask") {
+            return match *req.method() {
+                Method::POST => handle_task_ask(req, service, task_id).await,
+                _ => method_not_allowed(),
+            };
+        }
+        if let Some(task_id) = task_rest.strip_suffix("/answer") {
+            return match *req.method() {
+                Method::POST => handle_task_answer(req, service, task_id).await,
+                _ => method_not_allowed(),
+            };
+        }
+        if !task_rest.contains('/') {
+            return match *req.method() {
+                Method::GET => handle_get_task(service, task_rest),
+                Method::DELETE => handle_task_delete(req, service, task_rest).await,
+                _ => method_not_allowed(),
+            };
+        }
+    }
+
+    error_response(StatusCode::NOT_FOUND, "Agent Manager endpoint not found")
+}
+
+fn handle_list_workspaces(service: &ImGatewayService) -> Response<BoxBody> {
+    let base_agent = service.agent_config_store.load();
+    let providers = service.provider_store.list();
+    let workspaces: Vec<_> = providers
+        .iter()
+        .map(|provider| {
+            let (active, total) = service
+                .manager_store
+                .count_provider_tasks(&provider.id)
+                .unwrap_or((0, 0));
+            let default_target_work_dir = Some(
+                effective_agent_config_for_provider(&base_agent, provider)
+                    .resolve_work_dir()
+                    .display()
+                    .to_string(),
+            );
+            inspect_manager_workspace(
+                &service.data_dir,
+                provider,
+                default_target_work_dir,
+                active,
+                total,
+            )
+        })
+        .collect();
+    json_response(&serde_json::json!({ "workspaces": workspaces }))
+}
+
+fn handle_get_workspace(service: &ImGatewayService, provider_id: &str) -> Response<BoxBody> {
+    let Some(provider) = service.provider_store.get(provider_id) else {
+        return error_response(StatusCode::NOT_FOUND, "Provider not found");
+    };
+    if provider.is_manager_mode() {
+        if let Err(error) = ensure_manager_workspace(&service.data_dir, &provider) {
+            return error_response(StatusCode::INTERNAL_SERVER_ERROR, &error);
+        }
+    }
+    let base_agent = service.agent_config_store.load();
+    let (active, total) = service
+        .manager_store
+        .count_provider_tasks(&provider.id)
+        .unwrap_or((0, 0));
+    let default_target_work_dir = Some(
+        effective_agent_config_for_provider(&base_agent, &provider)
+            .resolve_work_dir()
+            .display()
+            .to_string(),
+    );
+    let info = inspect_manager_workspace(
+        &service.data_dir,
+        &provider,
+        default_target_work_dir,
+        active,
+        total,
+    );
+    let ws_path = PathBuf::from(&info.workspace_path);
+    let agents_md = std::fs::read_to_string(ws_path.join("AGENTS.md")).ok();
+    let memory_md = std::fs::read_to_string(ws_path.join("MEMORY.md")).ok();
+    let user_md = std::fs::read_to_string(ws_path.join("USER.md")).ok();
+    json_response(&serde_json::json!({
+        "workspace": info,
+        "agentsMd": agents_md,
+        "memoryMd": memory_md,
+        "userMd": user_md,
+    }))
+}
+
+async fn handle_list_local_sessions(req: &Request<Incoming>) -> Response<BoxBody> {
+    let params = parse_query_params(req.uri().query().unwrap_or(""));
+    let requested_adapter = params
+        .get("adapter")
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty());
+    let limit = params
+        .get("limit")
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(20)
+        .clamp(1, 100);
+
+    let result = tokio::task::spawn_blocking(move || {
+        let adapters: Vec<String> = match requested_adapter {
+            Some(adapter) => vec![adapter],
+            None => vec![
+                "codex".to_string(),
+                "traex".to_string(),
+                "claude-code".to_string(),
+            ],
+        };
+        let mut sessions = Vec::new();
+        let mut warnings = Vec::new();
+        for adapter in adapters {
+            match discover_local_sessions(&adapter, Some(limit)) {
+                Ok(items) => {
+                    for item in items {
+                        sessions.push(LocalSessionEntry {
+                            adapter: adapter.clone(),
+                            id: item.id,
+                            title: item.title,
+                            datetime: item.datetime,
+                            updated_at_millis: item.updated_at_millis,
+                        });
+                    }
+                }
+                Err(error) => warnings.push(format!("{adapter}: {error}")),
+            }
+        }
+        sessions.sort_by_key(|b| std::cmp::Reverse(b.updated_at_millis));
+        sessions.truncate(limit);
+        (sessions, warnings)
+    })
+    .await;
+
+    match result {
+        Ok((sessions, warnings)) => json_response(&serde_json::json!({
+            "sessions": sessions,
+            "warnings": warnings,
+        })),
+        Err(error) => error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            &format!("discover local sessions failed: {error}"),
+        ),
+    }
+}
+
+fn handle_list_tasks(req: &Request<Incoming>, service: &ImGatewayService) -> Response<BoxBody> {
+    let params = parse_query_params(req.uri().query().unwrap_or(""));
+    let status = match params
+        .get("status")
+        .map(|v| v.trim())
+        .filter(|v| !v.is_empty())
+    {
+        Some(raw) => match ManagerTaskStatus::parse(raw) {
+            Some(parsed) => Some(parsed),
+            None => {
+                return error_response(
+                    StatusCode::BAD_REQUEST,
+                    &format!("invalid task status '{raw}'"),
+                );
+            }
+        },
+        None => None,
+    };
+    let include_archived = params
+        .get("include_archived")
+        .or_else(|| params.get("includeArchived"))
+        .is_some_and(|v| matches!(v.as_str(), "1" | "true" | "yes"));
+    let limit = params
+        .get("limit")
+        .and_then(|v| v.parse::<usize>().ok())
+        .map(|v| v.clamp(1, 200));
+    let filter = ManagerTaskFilter {
+        provider_id: params
+            .get("provider_id")
+            .or_else(|| params.get("providerId"))
+            .cloned(),
+        parent_session_key: params
+            .get("parent_session_key")
+            .or_else(|| params.get("parentSessionKey"))
+            .cloned(),
+        status,
+        include_archived,
+        limit,
+    };
+    match service.manager_store.list_tasks(&filter) {
+        Ok(tasks) => json_response(&serde_json::json!({ "tasks": tasks })),
+        Err(error) => error_response(StatusCode::INTERNAL_SERVER_ERROR, &error),
+    }
+}
+
+fn handle_get_task(service: &ImGatewayService, task_id: &str) -> Response<BoxBody> {
+    match service.manager_store.get_task(task_id) {
+        Ok(Some(task)) => {
+            let events = service
+                .manager_store
+                .list_task_events(&task.task_id, 50)
+                .unwrap_or_default();
+            let queued_follow_ups = service
+                .active_manager_workers
+                .queued_previews(&task.task_id);
+            json_response(&serde_json::json!({
+                "task": task,
+                "events": events,
+                "queuedFollowUpCount": queued_follow_ups.len(),
+                "queuedFollowUps": queued_follow_ups,
+            }))
+        }
+        Ok(None) => error_response(StatusCode::NOT_FOUND, "Manager task not found"),
+        Err(error) => error_response(StatusCode::INTERNAL_SERVER_ERROR, &error),
+    }
+}
+
+fn handle_task_logs(
+    req: &Request<Incoming>,
+    service: &ImGatewayService,
+    task_id: &str,
+) -> Response<BoxBody> {
+    let params = parse_query_params(req.uri().query().unwrap_or(""));
+    let limit = params
+        .get("limit")
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(50)
+        .clamp(1, 200);
+    match service.manager_store.get_task(task_id) {
+        Ok(Some(task)) => match service.manager_store.list_task_events(&task.task_id, limit) {
+            Ok(events) => json_response(&serde_json::json!({
+                "taskId": task.task_id,
+                "status": task.status,
+                "events": events,
+            })),
+            Err(error) => error_response(StatusCode::INTERNAL_SERVER_ERROR, &error),
+        },
+        Ok(None) => error_response(StatusCode::NOT_FOUND, "Manager task not found"),
+        Err(error) => error_response(StatusCode::INTERNAL_SERVER_ERROR, &error),
+    }
+}
+
+fn resolve_target_provider(
+    service: &ImGatewayService,
+    requested_provider_id: Option<&str>,
+    parent_session_key: Option<&str>,
+) -> Option<ImProviderConfig> {
+    if let Some(pid) = requested_provider_id
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        return service.provider_store.get(pid);
+    }
+    if let Some(session) = parent_session_key
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        if let Some(pid) = infer_provider_id_from_session_key(session) {
+            if let Some(provider) = service.provider_store.get(&pid) {
+                return Some(provider);
+            }
+        }
+    }
+    let providers = service.provider_store.list();
+    providers
+        .iter()
+        .find(|p| p.enabled && p.is_manager_mode())
+        .or_else(|| providers.iter().find(|p| p.enabled))
+        .or_else(|| providers.first())
+        .cloned()
+}
+
+pub(super) fn infer_provider_id_from_session_key(session_key: &str) -> Option<String> {
+    let trimmed = session_key.trim();
+    if let Some(rest) = trimmed.strip_prefix("im:") {
+        let provider = rest.split(':').next()?.trim();
+        return (!provider.is_empty()).then(|| provider.to_string());
+    }
+    if let Some(rest) = trimmed.strip_prefix("direct:") {
+        let provider = rest.split(':').next()?.trim();
+        return (!provider.is_empty()).then(|| provider.to_string());
+    }
+    if let Some(rest) = trimmed.strip_prefix(WORKER_SESSION_KEY_PREFIX) {
+        let provider = rest.split(':').next()?.trim();
+        return (!provider.is_empty()).then(|| provider.to_string());
+    }
+    let (provider, _) = trimmed.split_once(':')?;
+    let provider = provider.trim();
+    (!provider.is_empty()).then(|| provider.to_string())
+}
+
+fn default_task_name(prompt: &str) -> String {
+    let first_line = prompt
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .unwrap_or("Worker task");
+    let mut chars = first_line.chars();
+    let prefix: String = chars.by_ref().take(48).collect();
+    if chars.next().is_some() {
+        format!("{prefix}…")
+    } else {
+        prefix
+    }
+}
+
+async fn handle_spawn_task(
+    req: Request<Incoming>,
+    service: &SharedImGatewayService,
+) -> Response<BoxBody> {
+    let body: SpawnTaskRequest = match read_body_json(req).await {
+        Ok(value) => value,
+        Err(resp) => return resp,
+    };
+    let prompt = body.prompt.trim().to_string();
+    if prompt.is_empty() {
+        return error_response(StatusCode::BAD_REQUEST, "prompt is required");
+    }
+
+    let parent_session_key = body
+        .parent_session_key
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(ToString::to_string);
+
+    // Recursion guard: worker sessions cannot spawn sub-workers (max depth = 1).
+    if let Some(parent) = parent_session_key.as_deref() {
+        if service.manager_store.is_worker_session(parent) {
+            return error_response(
+                StatusCode::BAD_REQUEST,
+                &format!(
+                    "worker sessions cannot recursively spawn sub-workers (max dispatch depth is {MAX_MANAGER_DISPATCH_DEPTH})"
+                ),
+            );
+        }
+    }
+
+    let provider = resolve_target_provider(
+        service,
+        body.provider_id.as_deref(),
+        parent_session_key.as_deref(),
+    );
+    let provider_id = provider
+        .as_ref()
+        .map(|p| p.id.clone())
+        .or_else(|| {
+            body.provider_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+                .map(ToString::to_string)
+        })
+        .unwrap_or_else(|| "default".to_string());
+
+    let max_concurrency = provider
+        .as_ref()
+        .map(|p| p.effective_manager_max_concurrency())
+        .unwrap_or(crate::im_gateway::types::DEFAULT_MANAGER_MAX_CONCURRENCY);
+    match service.manager_store.count_active_tasks(&provider_id) {
+        Ok(active) if active >= max_concurrency => {
+            return error_response(
+                StatusCode::TOO_MANY_REQUESTS,
+                &format!(
+                    "provider '{provider_id}' reached max concurrent worker limit ({active}/{max_concurrency}); stop or wait for existing workers"
+                ),
+            );
+        }
+        Ok(_) => {}
+        Err(error) => return error_response(StatusCode::INTERNAL_SERVER_ERROR, &error),
+    }
+
+    // Resolve remote device (Phase 3) if requested.
+    let remote_device = match body
+        .device
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty() && !value.eq_ignore_ascii_case("local"))
+    {
+        Some(selector) => {
+            match devices::resolve_remote_device_selector(&service.data_dir, selector) {
+                Ok(device) => Some(device),
+                Err(error) => return error_response(StatusCode::BAD_REQUEST, &error),
+            }
+        }
+        None => None,
+    };
+
+    let external_config = service.external_cli_config_store.load();
+    let effective = effective_config_for_provider_and_runner(
+        &external_config,
+        Some(&provider_id),
+        body.runner_id.as_deref(),
+    );
+    if remote_device.is_none() && !effective.settings.enabled {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            &format!("runner '{}' is not enabled", effective.runner_id),
+        );
+    }
+
+    let requested_model = match body
+        .model
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        Some(value) => {
+            if let Err(reason) =
+                crate::im_gateway::external_cli::validate_external_model_slug(value)
+            {
+                return error_response(StatusCode::BAD_REQUEST, &reason);
+            }
+            Some(value.to_string())
+        }
+        None => None,
+    };
+    let requested_effort = match body
+        .reasoning_effort
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        Some(value) => {
+            if let Err(reason) =
+                crate::im_gateway::external_cli::validate_external_effort_value(value)
+            {
+                return error_response(StatusCode::BAD_REQUEST, &reason);
+            }
+            Some(value.to_ascii_lowercase())
+        }
+        None => None,
+    };
+
+    let task_id = format!("wt_{}", uuid_short());
+    let worker_session_key = format!("{WORKER_SESSION_KEY_PREFIX}{provider_id}:{task_id}");
+
+    let base_agent = service.agent_config_store.load();
+    let default_target_dir = provider
+        .as_ref()
+        .map(|p| effective_agent_config_for_provider(&base_agent, p).resolve_work_dir())
+        .unwrap_or_else(|| base_agent.resolve_work_dir());
+
+    let requested_work_dir = body
+        .work_dir
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from);
+
+    let (effective_work_dir, source_repo_dir, worktree_path, worktree_branch) =
+        if remote_device.is_some() {
+            if body.worktree {
+                return error_response(
+                    StatusCode::BAD_REQUEST,
+                    "--worktree is only supported for local worker tasks",
+                );
+            }
+            let remote_cwd = requested_work_dir
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|| ".".to_string());
+            (remote_cwd, None, None, None)
+        } else {
+            let candidate_dir = requested_work_dir.unwrap_or(default_target_dir);
+            if !candidate_dir.is_dir() {
+                return error_response(
+                    StatusCode::BAD_REQUEST,
+                    &format!(
+                        "work_dir does not exist or is not a directory: {}",
+                        candidate_dir.display()
+                    ),
+                );
+            }
+            if body.worktree {
+                let workspace_path = provider
+                    .as_ref()
+                    .and_then(|p| ensure_manager_workspace(&service.data_dir, p).ok())
+                    .unwrap_or_else(|| {
+                        service
+                            .data_dir
+                            .join("agent-manager")
+                            .join(crate::im_gateway::sanitize_provider_dir_name(&provider_id))
+                    });
+                match worktree::create_managed_worktree(
+                    &candidate_dir,
+                    &workspace_path,
+                    &task_id,
+                    body.branch.as_deref(),
+                ) {
+                    Ok(created) => (
+                        created.worktree_path.display().to_string(),
+                        Some(created.source_repo_dir.display().to_string()),
+                        Some(created.worktree_path.display().to_string()),
+                        Some(created.branch_name),
+                    ),
+                    Err(error) => return error_response(StatusCode::BAD_REQUEST, &error),
+                }
+            } else {
+                (candidate_dir.display().to_string(), None, None, None)
+            }
+        };
+
+    let show_progress_card = match body.silent {
+        Some(silent) => !silent,
+        None => provider
+            .as_ref()
+            .map(|p| p.effective_show_worker_progress_card())
+            .unwrap_or(true),
+    };
+    let notify_parent = body.notify_parent.unwrap_or(true);
+    let resolved_parent_session = parent_session_key.unwrap_or_else(|| {
+        provider
+            .as_ref()
+            .and_then(|p| p.owner_open_id.as_deref())
+            .map(|owner| build_session_key(&provider_id, Some(owner)))
+            .unwrap_or_else(|| format!("{provider_id}:manager"))
+    });
+
+    let im_receive_id = body
+        .receive_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .map(ToString::to_string)
+        .or_else(|| provider.as_ref().and_then(|p| p.owner_open_id.clone()));
+    let im_receive_id_type = body
+        .receive_id_type
+        .as_deref()
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .map(ToString::to_string)
+        .or_else(|| {
+            im_receive_id.as_deref().map(|id| {
+                if id.starts_with("oc_") {
+                    "chat_id".to_string()
+                } else {
+                    "open_id".to_string()
+                }
+            })
+        });
+
+    let now = now_ms();
+    let task_name = body
+        .name
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(ToString::to_string)
+        .unwrap_or_else(|| default_task_name(&prompt));
+
+    let mut task = ManagerTask {
+        task_id: task_id.clone(),
+        provider_id: provider_id.clone(),
+        parent_session_key: resolved_parent_session,
+        worker_session_key: worker_session_key.clone(),
+        name: task_name,
+        role: ManagerTaskRole::Worker,
+        depth: 1,
+        runner_id: effective.runner_id.clone(),
+        adapter: effective.settings.adapter.clone(),
+        model: requested_model,
+        reasoning_effort: requested_effort,
+        prompt: prompt.clone(),
+        work_dir: effective_work_dir,
+        source_repo_dir,
+        worktree_path,
+        worktree_branch,
+        device_selector: remote_device.as_ref().map(|d| d.id.clone()),
+        device_name: remote_device.as_ref().map(|d| d.device_name.clone()),
+        remote_call_id: None,
+        status: ManagerTaskStatus::Running,
+        im_receive_id_type,
+        im_receive_id,
+        im_reply_to_message_id: body.reply_to_message_id.clone(),
+        im_thread_id: body.thread_id.clone(),
+        progress_card_message_id: None,
+        show_progress_card,
+        notify_parent,
+        pending_question: None,
+        latest_run_id: None,
+        summary: None,
+        error: None,
+        last_event_summary: Some("Worker spawned".to_string()),
+        adopted_external_session_id: None,
+        created_at: now,
+        updated_at: now,
+        started_at: Some(now),
+        finished_at: None,
+    };
+
+    if let Err(error) = service.manager_store.create_task(&task) {
+        return error_response(StatusCode::INTERNAL_SERVER_ERROR, &error);
+    }
+    let _ = service.manager_store.append_task_event(
+        &task.task_id,
+        "spawned",
+        Some(&task.name),
+        &format!(
+            "Runner={} WorkDir={}{}",
+            task.runner_id,
+            task.work_dir,
+            task.device_name
+                .as_deref()
+                .map(|d| format!(" Device={d}"))
+                .unwrap_or_default()
+        ),
+        now,
+    );
+
+    // Send initial Feishu progress card synchronously so we immediately capture & persist
+    // `progress_card_message_id` and `im_manager_worker_anchors` before returning!
+    if task.show_progress_card {
+        if let Some(provider_cfg) = provider.as_ref() {
+            if let Some(message_id) =
+                start_worker_feishu_progress_card(service, provider_cfg, &task).await
+            {
+                task.progress_card_message_id = Some(message_id.clone());
+                let _ = service.manager_store.set_progress_card_message_id(
+                    &task.task_id,
+                    &message_id,
+                    now_ms(),
+                );
+                let anchor_chat_id = task
+                    .im_receive_id
+                    .clone()
+                    .unwrap_or_else(|| provider_cfg.id.clone());
+                let _ = service
+                    .manager_store
+                    .upsert_worker_anchor(&ManagerWorkerAnchor {
+                        provider_id: provider_cfg.id.clone(),
+                        message_id,
+                        task_id: task.task_id.clone(),
+                        chat_id: anchor_chat_id,
+                        worker_session_key: task.worker_session_key.clone(),
+                        manager_session_key: task.parent_session_key.clone(),
+                        kind: "progress_card".to_string(),
+                        created_at: now_ms(),
+                    });
+            }
+        }
+    }
+
+    launch_worker_execution(
+        Arc::clone(service),
+        task.clone(),
+        prompt,
+        body.timeout_secs,
+        remote_device,
+    );
+
+    json_response_with_status(
+        StatusCode::ACCEPTED,
+        &serde_json::json!({
+            "success": true,
+            "task": task,
+        }),
+    )
+}
+
+fn worker_progress_card_title(task: &ManagerTask) -> String {
+    let mut meta = vec![task.task_id.as_str(), task.runner_id.as_str()];
+    if let Some(branch) = task.worktree_branch.as_deref() {
+        meta.push(branch);
+    } else if let Some(device) = task.device_name.as_deref() {
+        meta.push(device);
+    }
+    format!("[Worker] {} ({})", task.name, meta.join(" · "))
+}
+
+async fn start_worker_feishu_progress_card(
+    service: &ImGatewayService,
+    provider: &ImProviderConfig,
+    task: &ManagerTask,
+) -> Option<String> {
+    if provider.provider_type != ImProviderType::Feishu {
+        return None;
+    }
+    let receive_id = task.im_receive_id.as_deref()?.trim();
+    let receive_id_type = task.im_receive_id_type.as_deref()?.trim();
+    if receive_id.is_empty() || receive_id_type.is_empty() {
+        return None;
+    }
+    let feishu = service.provider_client(provider).feishu()?;
+    let target = ImTarget {
+        id: format!("worker-progress-{}", task.task_id),
+        provider_id: provider.id.clone(),
+        display_name: task.name.clone(),
+        receive_id_type: receive_id_type.to_string(),
+        receive_id: receive_id.to_string(),
+        default_msg_type: "interactive".to_string(),
+        enabled: true,
+        created_at: 0,
+        updated_at: 0,
+    };
+    let card_title = worker_progress_card_title(task);
+    let start_result = if task.im_thread_id.is_some() {
+        service
+            .progress_registry
+            .start_feishu_replying_in_thread(
+                &task.worker_session_key,
+                feishu,
+                provider.clone(),
+                target,
+                &card_title,
+                task.im_reply_to_message_id.as_deref(),
+            )
+            .await
+    } else {
+        service
+            .progress_registry
+            .start_feishu_replying_to(
+                &task.worker_session_key,
+                feishu,
+                provider.clone(),
+                target,
+                &card_title,
+                task.im_reply_to_message_id.as_deref(),
+            )
+            .await
+    };
+    match start_result {
+        Ok(session) => {
+            let info = session.lock().await.message_info();
+            info.and_then(|item| item.message_id)
+        }
+        Err(error) => {
+            warn!(
+                task_id = %task.task_id,
+                provider_id = %provider.id,
+                error = %error,
+                "failed to start worker Feishu progress card; continuing worker in background"
+            );
+            None
+        }
+    }
+}
+
+fn build_worker_runtime_instructions(task: &ManagerTask, cli_prefix: &str) -> String {
+    let mut lines = vec![
+        "[Bifrost Managed Worker Context]".to_string(),
+        format!("Task ID: {}", task.task_id),
+        format!("Task Name: {}", task.name),
+        format!("Role: {} (max_depth=1)", task.role.as_str()),
+        format!("WorkDir: {}", task.work_dir),
+    ];
+    if let Some(branch) = task.worktree_branch.as_deref() {
+        lines.push(format!("Isolated Git Worktree Branch: {branch}"));
+    }
+    lines.extend([
+        "Rules:".to_string(),
+        "- You are an asynchronous background Worker dispatched by Bifrost Agent Manager.".to_string(),
+        "- Complete your assigned task thoroughly and return a concise structured summary (outcome, changed files/artifacts, verification results, and any remaining risks).".to_string(),
+        "- Do NOT call `bifrost agent spawn` to create recursive sub-workers.".to_string(),
+        format!(
+            "- If you are genuinely blocked on a user decision, you may either call `AskUserQuestion` (rendered directly as an interactive Feishu Choice Card) or run: {cli_prefix} agent ask {} --question \"<question>\" --option \"<choice1>\" --option \"<choice2>\"",
+            task.task_id
+        ),
+        "[End Bifrost Managed Worker Context]".to_string(),
+    ]);
+    lines.join("\n")
+}
+
+fn launch_worker_execution(
+    service: SharedImGatewayService,
+    task: ManagerTask,
+    turn_message: String,
+    timeout_secs: Option<u64>,
+    remote_device: Option<devices::ManagedDeviceInfo>,
+) {
+    let task_id = task.task_id.clone();
+    let task_id_for_cleanup = task_id.clone();
+    let workers_registry = Arc::clone(&service.active_manager_workers);
+    let handle = tokio::spawn(async move {
+        if let Some(device) = remote_device {
+            execute_remote_worker_task(
+                Arc::clone(&service),
+                task,
+                device,
+                turn_message,
+                timeout_secs,
+            )
+            .await;
+        } else {
+            execute_local_worker_task(Arc::clone(&service), task, turn_message, timeout_secs).await;
+        }
+        service.active_manager_workers.remove(&task_id_for_cleanup);
+    });
+    workers_registry.register(task_id_for_reg(&task_id), handle.abort_handle());
+}
+
+fn task_id_for_reg(task_id: &str) -> String {
+    task_id.to_string()
+}
+
+async fn execute_local_worker_task(
+    service: SharedImGatewayService,
+    mut task: ManagerTask,
+    mut turn_message: String,
+    mut timeout_secs: Option<u64>,
+) {
+    loop {
+        let external_config = service.external_cli_config_store.load();
+        let effective = effective_config_for_provider_and_runner(
+            &external_config,
+            Some(&task.provider_id),
+            Some(&task.runner_id),
+        );
+        let mut settings = effective.settings;
+        if let Some(timeout) = timeout_secs.filter(|v| *v > 0) {
+            settings.adapter_config.timeout_secs = Some(timeout);
+        }
+        if let Some(model) = task
+            .model
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        {
+            settings.adapter_config.model = Some(model.to_string());
+        }
+        if let Some(effort) = task
+            .reasoning_effort
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        {
+            settings.adapter_config.reasoning_effort = Some(effort.to_string());
+        }
+
+        let mut request = run_request_from_settings(
+            turn_message.clone(),
+            Some(task.provider_id.clone()),
+            Some(task.worker_session_key.clone()),
+            &settings,
+        );
+        request.work_dir = Some(PathBuf::from(&task.work_dir));
+        request.allow_work_dirs = vec![task.work_dir.clone()];
+
+        let cli_prefix = resolve_manager_cli_prefix(&service.data_dir, service.proxy_port);
+        let worker_instructions = build_worker_runtime_instructions(&task, &cli_prefix);
+        request.instructions = Some(match settings.instructions.as_deref() {
+            Some(existing) if !existing.trim().is_empty() => {
+                format!("{}\n\n{}", existing.trim(), worker_instructions)
+            }
+            _ => worker_instructions,
+        });
+
+        if let Some(state) = crate::im_gateway::session_state::load_session_state(
+            &task.worker_session_key,
+            &settings.adapter,
+            Some(&effective.runner_id),
+        ) {
+            crate::im_gateway::external_cli::apply_external_cli_session_overrides_to_run_request(
+                &mut request,
+                Some(&state),
+            );
+            let metadata = crate::im_gateway::session_state::metadata_from_state(&state);
+            apply_external_cli_resume_metadata(&mut request, &metadata);
+        }
+        // Task-explicit model and reasoning effort overrides always take precedence
+        // across Codex, Claude Code, Traex, and custom adapters.
+        if let Some(model) = task
+            .model
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        {
+            request.adapter_config.model = Some(model.to_string());
+        }
+        if let Some(effort) = task
+            .reasoning_effort
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        {
+            request.adapter_config.reasoning_effort = Some(effort.to_string());
+        }
+
+        let _ = service
+            .agent_session_manager
+            .try_start_external_session_preview(
+                &task.worker_session_key,
+                Some(task.name.clone()),
+                Some(task.work_dir.clone()),
+                Some("agent-manager".to_string()),
+                Some(settings.adapter.clone()),
+                Some(effective.runner_id.clone()),
+            );
+
+        let has_progress_card = task.progress_card_message_id.is_some();
+        if has_progress_card {
+            let runner_summary = external_cli_progress_runner_summary(
+                &effective.runner_id,
+                &settings.adapter,
+                &request,
+                None,
+            );
+            let _ = service
+                .progress_registry
+                .update_runner_summary(&task.worker_session_key, runner_summary)
+                .await;
+        }
+        let (progress_tx_opt, progress_coalescer) = if has_progress_card {
+            let (tx, mut rx) = mpsc::unbounded_channel();
+            let registry = Arc::clone(&service.progress_registry);
+            let sk = task.worker_session_key.clone();
+            let join = tokio::spawn(async move {
+                agent_chat_progress::run_progress_event_coalescer(registry, sk, &mut rx).await;
+            });
+            (Some(tx), Some(join))
+        } else {
+            (None, None)
+        };
+
+        let (ext_tx, mut ext_rx) = mpsc::channel::<ExternalCliProgressEvent>(
+            crate::im_gateway::external_cli::EXTERNAL_CLI_PROGRESS_CHANNEL_CAPACITY,
+        );
+        let runtime = ExternalCliRuntime::new(crate::im_gateway::external_cli::default_runs_root());
+        let run_request = request.clone();
+        let mut run_handle =
+            tokio::spawn(async move { runtime.run_with_progress(run_request, Some(ext_tx)).await });
+
+        let run_outcome = loop {
+            tokio::select! {
+                res = &mut run_handle => {
+                    break res
+                        .map_err(|error| format!("worker runner task panicked: {error}"))
+                        .and_then(|inner| inner);
+                }
+                Some(ev) = ext_rx.recv() => {
+                    if let Some(prompt) =
+                        crate::im_gateway::external_cli::parse_user_input_request_event(&ev)
+                    {
+                        if let Some(provider) = service.provider_store.get(&task.provider_id) {
+                            let chat_id = task
+                                .im_receive_id
+                                .as_deref()
+                                .or(provider.owner_open_id.as_deref())
+                                .unwrap_or_default();
+                            let user_id = provider.owner_open_id.as_deref().unwrap_or_default();
+                            if !chat_id.is_empty() {
+                                let client = service.provider_client(&provider);
+                                let prefix = format!(
+                                    "**Worker 需要你的确认 · {} (`{}`)**",
+                                    task.name, task.task_id
+                                );
+                                let card_msg_id = send_user_input_choice_card(
+                                    &client,
+                                    &provider,
+                                    chat_id,
+                                    "p2p",
+                                    user_id,
+                                    &task.worker_session_key,
+                                    Some(task.task_id.clone()),
+                                    Some(&prefix),
+                                    &prompt,
+                                    &service.message_log_store,
+                                )
+                                .await;
+                                let now = now_ms();
+                                let pending_q = PendingWorkerQuestion {
+                                    question: prompt.question.clone(),
+                                    options: prompt.options.iter().map(|o| o.label.clone()).collect(),
+                                    choice_card_message_id: card_msg_id.clone(),
+                                    created_at: now,
+                                };
+                                let _ = service.manager_store.set_pending_question(
+                                    &task.task_id,
+                                    Some(&pending_q),
+                                    Some(ManagerTaskStatus::NeedsInput),
+                                    now,
+                                );
+                                if let Some(card_id) = card_msg_id {
+                                    let _ = service.manager_store.upsert_worker_anchor(
+                                        &ManagerWorkerAnchor {
+                                            provider_id: provider.id.clone(),
+                                            message_id: card_id,
+                                            task_id: task.task_id.clone(),
+                                            chat_id: chat_id.to_string(),
+                                            worker_session_key: task.worker_session_key.clone(),
+                                            manager_session_key: task.parent_session_key.clone(),
+                                            kind: "choice_card".to_string(),
+                                            created_at: now,
+                                        },
+                                    );
+                                }
+                                if let Ok(Some(updated_task)) =
+                                    service.manager_store.get_task(&task.task_id)
+                                {
+                                    service
+                                        .manager_callbacks
+                                        .enqueue_task_event(Arc::clone(&service), &updated_task)
+                                        .await;
+                                }
+                            }
+                        }
+                    }
+                    let event_type_label = format!("{:?}", ev.event_type).to_lowercase();
+                    let _ = service.manager_store.append_task_event(
+                        &task.task_id,
+                        &event_type_label,
+                        ev.title.as_deref(),
+                        &ev.content,
+                        now_ms(),
+                    );
+                    if let Some(progress_tx) = progress_tx_opt.as_ref() {
+                        if let Some(agent_ev) = external_progress_to_agent_turn_event(
+                            &task.worker_session_key,
+                            &settings.adapter,
+                            ExternalCliProgressStatusContext::new(
+                                Some(&effective.runner_id),
+                                request.adapter_config.model.as_deref(),
+                                request.adapter_config.reasoning_effort.as_deref(),
+                                None,
+                                None,
+                                request.work_dir.as_deref(),
+                            ),
+                            &ev,
+                        ) {
+                            let _ = progress_tx.send(agent_ev);
+                        }
+                    }
+                }
+            }
+        };
+
+        drop(progress_tx_opt);
+        if let Some(join) = progress_coalescer {
+            let _ = tokio::time::timeout(Duration::from_secs(3), join).await;
+        }
+        service
+            .agent_session_manager
+            .release_active(&task.worker_session_key);
+
+        // Re-read task status in case `/stop` or `/ask` transitioned it while running.
+        let latest_status = service
+            .manager_store
+            .get_task(&task.task_id)
+            .ok()
+            .flatten()
+            .map(|t| t.status);
+        if matches!(
+            latest_status,
+            Some(ManagerTaskStatus::Stopped | ManagerTaskStatus::Archived)
+        ) {
+            service
+                .active_manager_workers
+                .clear_follow_ups(&task.task_id);
+            return;
+        }
+
+        let finished_at = now_ms();
+        let mut already_notified_needs_input = false;
+        let mut can_drain_follow_up = false;
+        match run_outcome {
+            Ok(result) => {
+                let response_text = result.response.trim().to_string();
+                let failed = matches!(
+                    result.status,
+                    crate::im_gateway::external_cli::ExternalCliRunStatus::Failed
+                        | crate::im_gateway::external_cli::ExternalCliRunStatus::TimedOut
+                );
+                let status_label = format!("{:?}", result.status).to_lowercase();
+                let next_status = if latest_status == Some(ManagerTaskStatus::NeedsInput) && !failed
+                {
+                    already_notified_needs_input = true;
+                    ManagerTaskStatus::NeedsInput
+                } else if failed {
+                    ManagerTaskStatus::Failed
+                } else {
+                    can_drain_follow_up = true;
+                    ManagerTaskStatus::Completed
+                };
+                let error_msg = failed.then(|| {
+                    if response_text.is_empty() {
+                        format!("worker exited with status '{status_label}'")
+                    } else {
+                        response_text.clone()
+                    }
+                });
+                let _ = crate::im_gateway::session_state::upsert_session_state(
+                    &task.worker_session_key,
+                    &settings.adapter,
+                    Some(&effective.runner_id),
+                    |state| {
+                        state.work_dir = Some(task.work_dir.clone());
+                        state.latest_run_id = Some(result.run_id.clone());
+                        if let Some(conv) = result.metadata.get("conversationId") {
+                            state.external_conversation_id = Some(conv.clone());
+                        }
+                        if let Some(thread) = result.metadata.get("threadId") {
+                            state.external_thread_id = Some(thread.clone());
+                        }
+                        state.last_user_message = Some(turn_message.clone());
+                        if !response_text.is_empty() {
+                            state.last_response = Some(response_text.clone());
+                        }
+                        state.status = Some(status_label.clone());
+                    },
+                );
+
+                // If another follow-up message was explicitly queued (`--mode queue`) while this
+                // turn was running, keep the task in `running` state and execute the next queued
+                // turn immediately without leaving it half-finished.
+                if can_drain_follow_up {
+                    if let Some(next_follow_up) =
+                        service.active_manager_workers.pop_follow_up(&task.task_id)
+                    {
+                        let next_now = now_ms();
+                        if next_follow_up.model.is_some()
+                            || next_follow_up.reasoning_effort.is_some()
+                        {
+                            let _ = service.manager_store.update_task_model_options(
+                                &task.task_id,
+                                next_follow_up.model.as_deref(),
+                                next_follow_up.reasoning_effort.as_deref(),
+                                next_now,
+                            );
+                        }
+                        let _ = service.manager_store.update_task_state(
+                            &task.task_id,
+                            ManagerTaskStatus::Running,
+                            Some(&result.run_id),
+                            (!response_text.is_empty()).then_some(response_text.as_str()),
+                            None,
+                            Some("Running queued follow-up"),
+                            None,
+                            None,
+                            next_now,
+                        );
+                        let _ = service.manager_store.append_task_event(
+                            &task.task_id,
+                            "follow_up",
+                            Some("Queued follow-up"),
+                            &next_follow_up.message,
+                            next_now,
+                        );
+                        if task.show_progress_card {
+                            let _ = service
+                                .progress_registry
+                                .restart_existing(
+                                    &task.worker_session_key,
+                                    &worker_progress_card_title(&task),
+                                )
+                                .await;
+                        }
+                        if let Ok(Some(refreshed)) = service.manager_store.get_task(&task.task_id) {
+                            task = refreshed;
+                        }
+                        turn_message = next_follow_up.message;
+                        timeout_secs = next_follow_up.timeout_secs.or(timeout_secs);
+                        continue;
+                    }
+                }
+
+                let _ = service.manager_store.update_task_state(
+                    &task.task_id,
+                    next_status,
+                    Some(&result.run_id),
+                    (!response_text.is_empty()).then_some(response_text.as_str()),
+                    error_msg.as_deref(),
+                    Some(if failed {
+                        "Worker failed"
+                    } else if next_status == ManagerTaskStatus::NeedsInput {
+                        "Waiting for user decision"
+                    } else {
+                        "Worker completed"
+                    }),
+                    None,
+                    Some(finished_at),
+                    finished_at,
+                );
+                let _ = service.manager_store.append_task_event(
+                    &task.task_id,
+                    next_status.as_str(),
+                    None,
+                    if response_text.is_empty() {
+                        next_status.as_str()
+                    } else {
+                        &response_text
+                    },
+                    finished_at,
+                );
+                if has_progress_card {
+                    let card_body =
+                        format_worker_card_terminal_body(&task, next_status, &response_text);
+                    let _ = service
+                        .progress_registry
+                        .finish(&task.worker_session_key, Some(card_body), failed)
+                        .await;
+                }
+            }
+            Err(error) => {
+                let _ = service.manager_store.update_task_state(
+                    &task.task_id,
+                    ManagerTaskStatus::Failed,
+                    None,
+                    None,
+                    Some(&error),
+                    Some("Worker execution error"),
+                    None,
+                    Some(finished_at),
+                    finished_at,
+                );
+                let _ = service.manager_store.append_task_event(
+                    &task.task_id,
+                    "failed",
+                    None,
+                    &error,
+                    finished_at,
+                );
+                if has_progress_card {
+                    let card_body =
+                        format_worker_card_terminal_body(&task, ManagerTaskStatus::Failed, &error);
+                    let _ = service
+                        .progress_registry
+                        .finish(&task.worker_session_key, Some(card_body), true)
+                        .await;
+                }
+            }
+        }
+
+        if !already_notified_needs_input {
+            if let Ok(Some(updated_task)) = service.manager_store.get_task(&task.task_id) {
+                service
+                    .manager_callbacks
+                    .enqueue_task_event(Arc::clone(&service), &updated_task)
+                    .await;
+            }
+        }
+        break;
+    }
+}
+
+async fn execute_remote_worker_task(
+    service: SharedImGatewayService,
+    mut task: ManagerTask,
+    device: devices::ManagedDeviceInfo,
+    mut turn_message: String,
+    mut timeout_secs: Option<u64>,
+) {
+    loop {
+        let bin = devices::resolve_remote_dispatch_binary();
+        let args = devices::build_remote_worker_exec_args(
+            &device.id,
+            (!task.work_dir.trim().is_empty() && task.work_dir.trim() != ".")
+                .then_some(task.work_dir.as_str()),
+            &task.runner_id,
+            &task.worker_session_key,
+            task.model.as_deref(),
+            task.reasoning_effort.as_deref(),
+            &turn_message,
+        );
+        let _ = service.manager_store.append_task_event(
+            &task.task_id,
+            "remote_dispatch",
+            Some(&device.device_name),
+            &format!(
+                "Dispatching worker to remote device '{}' ({})",
+                device.device_name, device.id
+            ),
+            now_ms(),
+        );
+
+        let mut cmd = TokioCommand::new(&bin);
+        cmd.args(&args)
+            .env("BIFROST_DATA_DIR", &service.data_dir)
+            .kill_on_drop(true)
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+
+        let mut child = match cmd.spawn() {
+            Ok(child) => child,
+            Err(error) => {
+                let msg = format!(
+                    "failed to launch remote worker dispatch via '{}': {error}",
+                    bin.display()
+                );
+                finish_remote_worker_error(&service, &task, &msg).await;
+                return;
+            }
+        };
+
+        let stdout = child.stdout.take();
+        let stderr = child.stderr.take();
+        let mut output_lines = Vec::new();
+        let timeout = Duration::from_secs(timeout_secs.unwrap_or(600).clamp(5, 3600));
+
+        let collect_future = async {
+            let mut stdout_reader = stdout.map(|s| BufReader::new(s).lines());
+            let mut stderr_reader = stderr.map(|s| BufReader::new(s).lines());
+            let mut stdout_done = stdout_reader.is_none();
+            let mut stderr_done = stderr_reader.is_none();
+
+            while !stdout_done || !stderr_done {
+                tokio::select! {
+                    line = async {
+                        if let Some(reader) = stdout_reader.as_mut() {
+                            reader.next_line().await
+                        } else {
+                            Ok(None)
+                        }
+                    }, if !stdout_done => {
+                        match line {
+                            Ok(Some(text)) => {
+                                let _ = service.manager_store.append_task_event(
+                                    &task.task_id,
+                                    "remote_stdout",
+                                    Some(&device.device_name),
+                                    &text,
+                                    now_ms(),
+                                );
+                                if task.progress_card_message_id.is_some() {
+                                    service.progress_registry.apply_event(
+                                        &task.worker_session_key,
+                                        bifrost_agent::AgentTurnProgressEvent::AssistantDelta {
+                                            content: format!("{text}\n"),
+                                        },
+                                    ).await;
+                                }
+                                output_lines.push(text);
+                            }
+                            _ => stdout_done = true,
+                        }
+                    }
+                    line = async {
+                        if let Some(reader) = stderr_reader.as_mut() {
+                            reader.next_line().await
+                        } else {
+                            Ok(None)
+                        }
+                    }, if !stderr_done => {
+                        match line {
+                            Ok(Some(text)) => {
+                                let _ = service.manager_store.append_task_event(
+                                    &task.task_id,
+                                    "remote_stderr",
+                                    Some(&device.device_name),
+                                    &text,
+                                    now_ms(),
+                                );
+                                output_lines.push(format!("[stderr] {text}"));
+                            }
+                            _ => stderr_done = true,
+                        }
+                    }
+                }
+            }
+            child.wait().await
+        };
+
+        match tokio::time::timeout(timeout, collect_future).await {
+            Ok(Ok(exit_status)) => {
+                let latest_status = service
+                    .manager_store
+                    .get_task(&task.task_id)
+                    .ok()
+                    .flatten()
+                    .map(|t| t.status);
+                if matches!(
+                    latest_status,
+                    Some(ManagerTaskStatus::Stopped | ManagerTaskStatus::Archived)
+                ) {
+                    service
+                        .active_manager_workers
+                        .clear_follow_ups(&task.task_id);
+                    return;
+                }
+                let finished_at = now_ms();
+                let combined = output_lines.join("\n").trim().to_string();
+                let succeeded = exit_status.success();
+                if succeeded {
+                    if let Some(next_follow_up) =
+                        service.active_manager_workers.pop_follow_up(&task.task_id)
+                    {
+                        let next_now = now_ms();
+                        if next_follow_up.model.is_some()
+                            || next_follow_up.reasoning_effort.is_some()
+                        {
+                            let _ = service.manager_store.update_task_model_options(
+                                &task.task_id,
+                                next_follow_up.model.as_deref(),
+                                next_follow_up.reasoning_effort.as_deref(),
+                                next_now,
+                            );
+                        }
+                        let _ = service.manager_store.update_task_state(
+                            &task.task_id,
+                            ManagerTaskStatus::Running,
+                            None,
+                            (!combined.is_empty()).then_some(combined.as_str()),
+                            None,
+                            Some("Running queued remote follow-up"),
+                            None,
+                            None,
+                            next_now,
+                        );
+                        let _ = service.manager_store.append_task_event(
+                            &task.task_id,
+                            "follow_up",
+                            Some("Queued follow-up"),
+                            &next_follow_up.message,
+                            next_now,
+                        );
+                        if let Ok(Some(refreshed)) = service.manager_store.get_task(&task.task_id) {
+                            task = refreshed;
+                        }
+                        turn_message = next_follow_up.message;
+                        timeout_secs = next_follow_up.timeout_secs.or(timeout_secs);
+                        continue;
+                    }
+                }
+                let status = if succeeded {
+                    ManagerTaskStatus::Completed
+                } else {
+                    ManagerTaskStatus::Failed
+                };
+                let error_msg = (!succeeded).then(|| {
+                    if combined.is_empty() {
+                        format!("remote worker exited with {exit_status}")
+                    } else {
+                        combined.clone()
+                    }
+                });
+                let _ = service.manager_store.update_task_state(
+                    &task.task_id,
+                    status,
+                    None,
+                    (!combined.is_empty()).then_some(combined.as_str()),
+                    error_msg.as_deref(),
+                    Some(if succeeded {
+                        "Remote worker completed"
+                    } else {
+                        "Remote worker failed"
+                    }),
+                    None,
+                    Some(finished_at),
+                    finished_at,
+                );
+                if task.progress_card_message_id.is_some() {
+                    let card_body = format_worker_card_terminal_body(&task, status, &combined);
+                    let _ = service
+                        .progress_registry
+                        .finish(&task.worker_session_key, Some(card_body), !succeeded)
+                        .await;
+                }
+                if let Ok(Some(updated)) = service.manager_store.get_task(&task.task_id) {
+                    service
+                        .manager_callbacks
+                        .enqueue_task_event(Arc::clone(&service), &updated)
+                        .await;
+                }
+            }
+            Ok(Err(error)) => {
+                finish_remote_worker_error(
+                    &service,
+                    &task,
+                    &format!("remote worker wait failed: {error}"),
+                )
+                .await;
+            }
+            Err(_) => {
+                let _ = child.kill().await;
+                finish_remote_worker_error(
+                    &service,
+                    &task,
+                    &format!("remote worker timed out after {}s", timeout.as_secs()),
+                )
+                .await;
+            }
+        }
+        break;
+    }
+}
+
+async fn finish_remote_worker_error(
+    service: &SharedImGatewayService,
+    task: &ManagerTask,
+    error_message: &str,
+) {
+    let finished_at = now_ms();
+    let _ = service.manager_store.update_task_state(
+        &task.task_id,
+        ManagerTaskStatus::Failed,
+        None,
+        None,
+        Some(error_message),
+        Some("Remote worker failed"),
+        None,
+        Some(finished_at),
+        finished_at,
+    );
+    let _ = service.manager_store.append_task_event(
+        &task.task_id,
+        "failed",
+        None,
+        error_message,
+        finished_at,
+    );
+    if task.progress_card_message_id.is_some() {
+        let card_body =
+            format_worker_card_terminal_body(task, ManagerTaskStatus::Failed, error_message);
+        let _ = service
+            .progress_registry
+            .finish(&task.worker_session_key, Some(card_body), true)
+            .await;
+    }
+    if let Ok(Some(updated)) = service.manager_store.get_task(&task.task_id) {
+        service
+            .manager_callbacks
+            .enqueue_task_event(Arc::clone(service), &updated)
+            .await;
+    }
+}
+
+fn format_worker_card_terminal_body(
+    task: &ManagerTask,
+    status: ManagerTaskStatus,
+    content: &str,
+) -> String {
+    let mut header = format!(
+        "**Worker `{}` ({})** · 状态：`{}` · Runner：`{}`",
+        task.task_id,
+        task.name,
+        status.as_str(),
+        task.runner_id
+    );
+    if let Some(branch) = task.worktree_branch.as_deref() {
+        header.push_str(&format!(" · 分支：`{branch}`"));
+    }
+    if let Some(device) = task.device_name.as_deref() {
+        header.push_str(&format!(" · 设备：`{device}`"));
+    }
+    let body = content.trim();
+    if body.is_empty() {
+        format!("{header}\n\n{WORKER_CARD_FOOTER_HINT}")
+    } else {
+        format!("{header}\n\n{body}\n\n---\n{WORKER_CARD_FOOTER_HINT}")
+    }
+}
+
+async fn handle_task_send(
+    req: Request<Incoming>,
+    service: &SharedImGatewayService,
+    task_id: &str,
+) -> Response<BoxBody> {
+    let body: TaskMessageRequest = match read_body_json(req).await {
+        Ok(value) => value,
+        Err(resp) => return resp,
+    };
+    let message = body.message.trim().to_string();
+    if message.is_empty() {
+        return error_response(StatusCode::BAD_REQUEST, "message is required");
+    }
+    let Some(task) = (match service.manager_store.get_task(task_id) {
+        Ok(t) => t,
+        Err(error) => return error_response(StatusCode::INTERNAL_SERVER_ERROR, &error),
+    }) else {
+        return error_response(StatusCode::NOT_FOUND, "Manager task not found");
+    };
+    if task.status == ManagerTaskStatus::Archived {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            "cannot send message to an archived task",
+        );
+    }
+
+    let override_model = match body
+        .model
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        Some(value) => {
+            if let Err(reason) =
+                crate::im_gateway::external_cli::validate_external_model_slug(value)
+            {
+                return error_response(StatusCode::BAD_REQUEST, &reason);
+            }
+            Some(value.to_string())
+        }
+        None => None,
+    };
+    let override_effort = match body
+        .reasoning_effort
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        Some(value) => {
+            if let Err(reason) =
+                crate::im_gateway::external_cli::validate_external_effort_value(value)
+            {
+                return error_response(StatusCode::BAD_REQUEST, &reason);
+            }
+            Some(value.to_ascii_lowercase())
+        }
+        None => None,
+    };
+
+    // When the worker is actively running:
+    // - Default (`mode = steer`): deliver as a live mid-turn Steer/Guide message.
+    // - Explicit (`mode = queue`): enqueue into the worker's FIFO follow-up queue so it runs
+    //   automatically as soon as the current turn finishes.
+    if task.status == ManagerTaskStatus::Running {
+        match body.mode {
+            WorkerSendMode::Queue => {
+                let now = now_ms();
+                match service.active_manager_workers.push_follow_up(
+                    &task.task_id,
+                    QueuedWorkerFollowUp {
+                        message: message.clone(),
+                        model: override_model,
+                        reasoning_effort: override_effort,
+                        timeout_secs: body.timeout_secs,
+                    },
+                ) {
+                    Ok(position) => {
+                        let _ = service.manager_store.append_task_event(
+                            &task.task_id,
+                            "queued_follow_up",
+                            Some(&format!("Queue #{position}")),
+                            &message,
+                            now,
+                        );
+                        return json_response_with_status(
+                            StatusCode::ACCEPTED,
+                            &serde_json::json!({
+                                "success": true,
+                                "delivery": "queued",
+                                "mode": "queue",
+                                "queuePosition": position,
+                                "queuedCount": position,
+                                "taskId": task.task_id,
+                                "workerSessionKey": task.worker_session_key,
+                            }),
+                        );
+                    }
+                    Err(reason) => return error_response(StatusCode::TOO_MANY_REQUESTS, reason),
+                }
+            }
+            WorkerSendMode::Steer => {
+                if task.device_selector.is_none() {
+                    let guide_id = format!("mgr-guide-{}", uuid_short());
+                    if let Ok(result) = request_managed_session_guide(
+                        &task.worker_session_key,
+                        guide_id,
+                        message.clone(),
+                    )
+                    .await
+                    {
+                        if result.accepted {
+                            let _ = service.manager_store.append_task_event(
+                                &task.task_id,
+                                "guided",
+                                None,
+                                &message,
+                                now_ms(),
+                            );
+                            return json_response(&serde_json::json!({
+                                "success": true,
+                                "delivery": "guided",
+                                "mode": "steer",
+                                "taskId": task.task_id,
+                                "workerSessionKey": task.worker_session_key,
+                            }));
+                        }
+                    }
+                }
+                return error_response(
+                    StatusCode::CONFLICT,
+                    "worker task is currently running and did not accept live steer; pass --mode queue to enqueue for the next turn, or stop it first",
+                );
+            }
+        }
+    }
+
+    let remote_device = if let Some(selector) = task.device_selector.as_deref() {
+        match devices::resolve_remote_device_selector(&service.data_dir, selector) {
+            Ok(device) => Some(device),
+            Err(error) => return error_response(StatusCode::BAD_REQUEST, &error),
+        }
+    } else {
+        None
+    };
+
+    let now = now_ms();
+    if override_model.is_some() || override_effort.is_some() {
+        let _ = service.manager_store.update_task_model_options(
+            &task.task_id,
+            override_model.as_deref(),
+            override_effort.as_deref(),
+            now,
+        );
+    }
+    let _ = service.manager_store.set_pending_question(
+        &task.task_id,
+        None,
+        Some(ManagerTaskStatus::Running),
+        now,
+    );
+    let _ = service.manager_store.update_task_state(
+        &task.task_id,
+        ManagerTaskStatus::Running,
+        None,
+        None,
+        None,
+        Some("Continuing worker turn"),
+        None,
+        None,
+        now,
+    );
+    let _ =
+        service
+            .manager_store
+            .append_task_event(&task.task_id, "follow_up", None, &message, now);
+
+    if task.show_progress_card {
+        let _ = service
+            .progress_registry
+            .restart_existing(&task.worker_session_key, &worker_progress_card_title(&task))
+            .await;
+    }
+
+    let updated = service
+        .manager_store
+        .get_task(&task.task_id)
+        .ok()
+        .flatten()
+        .unwrap_or(task);
+    launch_worker_execution(
+        Arc::clone(service),
+        updated.clone(),
+        message,
+        body.timeout_secs,
+        remote_device,
+    );
+
+    json_response_with_status(
+        StatusCode::ACCEPTED,
+        &serde_json::json!({
+            "success": true,
+            "delivery": "started",
+            "task": updated,
+        }),
+    )
+}
+
+async fn handle_task_guide(
+    req: Request<Incoming>,
+    service: &SharedImGatewayService,
+    task_id: &str,
+) -> Response<BoxBody> {
+    let body: TaskMessageRequest = match read_body_json(req).await {
+        Ok(value) => value,
+        Err(resp) => return resp,
+    };
+    let message = body.message.trim().to_string();
+    if message.is_empty() {
+        return error_response(StatusCode::BAD_REQUEST, "message is required");
+    }
+    let Some(task) = (match service.manager_store.get_task(task_id) {
+        Ok(t) => t,
+        Err(error) => return error_response(StatusCode::INTERNAL_SERVER_ERROR, &error),
+    }) else {
+        return error_response(StatusCode::NOT_FOUND, "Manager task not found");
+    };
+    let guide_id = format!("mgr-guide-{}", uuid_short());
+    match request_managed_session_guide(&task.worker_session_key, guide_id, message.clone()).await {
+        Ok(result) if result.accepted => {
+            let _ = service.manager_store.append_task_event(
+                &task.task_id,
+                "guided",
+                None,
+                &message,
+                now_ms(),
+            );
+            json_response(&serde_json::json!({
+                "success": true,
+                "delivery": "steered",
+                "taskId": task.task_id,
+                "workerSessionKey": task.worker_session_key,
+                "turnId": result.turn_id,
+                "threadId": result.thread_id,
+            }))
+        }
+        Ok(result) => error_response(
+            StatusCode::CONFLICT,
+            result
+                .reason
+                .as_deref()
+                .unwrap_or("worker runner did not accept live guide"),
+        ),
+        Err(error) => error_response(StatusCode::CONFLICT, &error),
+    }
+}
+
+async fn handle_task_stop(service: &SharedImGatewayService, task_id: &str) -> Response<BoxBody> {
+    let Some(task) = (match service.manager_store.get_task(task_id) {
+        Ok(t) => t,
+        Err(error) => return error_response(StatusCode::INTERNAL_SERVER_ERROR, &error),
+    }) else {
+        return error_response(StatusCode::NOT_FOUND, "Manager task not found");
+    };
+
+    let _ = request_managed_session_stop(
+        crate::im_gateway::external_cli::default_runs_root(),
+        &task.worker_session_key,
+    )
+    .await;
+    let cleared_queued_count = service
+        .active_manager_workers
+        .clear_follow_ups(&task.task_id);
+    let aborted = service.active_manager_workers.abort(&task.task_id);
+    service
+        .agent_session_manager
+        .release_active(&task.worker_session_key);
+
+    let now = now_ms();
+    let _ = service.manager_store.set_pending_question(
+        &task.task_id,
+        None,
+        Some(ManagerTaskStatus::Stopped),
+        now,
+    );
+    let _ = service.manager_store.update_task_state(
+        &task.task_id,
+        ManagerTaskStatus::Stopped,
+        None,
+        None,
+        None,
+        Some("Stopped by Manager"),
+        None,
+        Some(now),
+        now,
+    );
+    let _ = service.manager_store.append_task_event(
+        &task.task_id,
+        "stopped",
+        None,
+        if cleared_queued_count > 0 {
+            "Stopped by Manager (cleared queued follow-ups)"
+        } else {
+            "Stopped by Manager"
+        },
+        now,
+    );
+    if task.progress_card_message_id.is_some() {
+        let card_body =
+            format_worker_card_terminal_body(&task, ManagerTaskStatus::Stopped, "任务已被停止。");
+        let _ = service
+            .progress_registry
+            .finish(&task.worker_session_key, Some(card_body), false)
+            .await;
+    }
+
+    let updated = service
+        .manager_store
+        .get_task(&task.task_id)
+        .ok()
+        .flatten()
+        .unwrap_or(task);
+    json_response(&serde_json::json!({
+        "success": true,
+        "aborted": aborted,
+        "clearedQueuedCount": cleared_queued_count,
+        "task": updated,
+    }))
+}
+
+async fn handle_task_retry(
+    req: Request<Incoming>,
+    service: &SharedImGatewayService,
+    task_id: &str,
+) -> Response<BoxBody> {
+    let body: RetryTaskRequest = read_body_json(req).await.unwrap_or_default();
+    let Some(task) = (match service.manager_store.get_task(task_id) {
+        Ok(t) => t,
+        Err(error) => return error_response(StatusCode::INTERNAL_SERVER_ERROR, &error),
+    }) else {
+        return error_response(StatusCode::NOT_FOUND, "Manager task not found");
+    };
+    if task.status == ManagerTaskStatus::Running {
+        return error_response(
+            StatusCode::CONFLICT,
+            "worker task is already running; steer it with send/guide or stop it first",
+        );
+    }
+    if task.status == ManagerTaskStatus::Archived {
+        return error_response(StatusCode::BAD_REQUEST, "cannot retry an archived task");
+    }
+
+    let override_model = match body
+        .model
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        Some(value) => {
+            if let Err(reason) =
+                crate::im_gateway::external_cli::validate_external_model_slug(value)
+            {
+                return error_response(StatusCode::BAD_REQUEST, &reason);
+            }
+            Some(value.to_string())
+        }
+        None => None,
+    };
+    let override_effort = match body
+        .reasoning_effort
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        Some(value) => {
+            if let Err(reason) =
+                crate::im_gateway::external_cli::validate_external_effort_value(value)
+            {
+                return error_response(StatusCode::BAD_REQUEST, &reason);
+            }
+            Some(value.to_ascii_lowercase())
+        }
+        None => None,
+    };
+
+    let remote_device = if let Some(selector) = task.device_selector.as_deref() {
+        match devices::resolve_remote_device_selector(&service.data_dir, selector) {
+            Ok(device) => Some(device),
+            Err(error) => return error_response(StatusCode::BAD_REQUEST, &error),
+        }
+    } else {
+        None
+    };
+
+    let retry_prompt = body
+        .prompt
+        .as_deref()
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .map(ToString::to_string)
+        .unwrap_or_else(|| {
+            if task.summary.is_some() || task.latest_run_id.is_some() {
+                format!(
+                    "任务之前处于 `{}` 状态，请检查当前进度并继续完成原目标：{}",
+                    task.status.as_str(),
+                    task.prompt
+                )
+            } else {
+                task.prompt.clone()
+            }
+        });
+
+    let now = now_ms();
+    if override_model.is_some() || override_effort.is_some() {
+        let _ = service.manager_store.update_task_model_options(
+            &task.task_id,
+            override_model.as_deref(),
+            override_effort.as_deref(),
+            now,
+        );
+    }
+    let _ = service.manager_store.set_pending_question(
+        &task.task_id,
+        None,
+        Some(ManagerTaskStatus::Running),
+        now,
+    );
+    let _ = service.manager_store.update_task_state(
+        &task.task_id,
+        ManagerTaskStatus::Running,
+        None,
+        None,
+        None,
+        Some("Retrying worker task"),
+        None,
+        None,
+        now,
+    );
+    let _ =
+        service
+            .manager_store
+            .append_task_event(&task.task_id, "retried", None, &retry_prompt, now);
+
+    if task.show_progress_card {
+        let _ = service
+            .progress_registry
+            .restart_existing(&task.worker_session_key, &worker_progress_card_title(&task))
+            .await;
+    }
+
+    let updated = service
+        .manager_store
+        .get_task(&task.task_id)
+        .ok()
+        .flatten()
+        .unwrap_or(task);
+    launch_worker_execution(
+        Arc::clone(service),
+        updated.clone(),
+        retry_prompt,
+        body.timeout_secs,
+        remote_device,
+    );
+
+    json_response_with_status(
+        StatusCode::ACCEPTED,
+        &serde_json::json!({
+            "success": true,
+            "delivery": "retried",
+            "task": updated,
+        }),
+    )
+}
+
+fn cleanup_task_worktree_if_requested(
+    service: &ImGatewayService,
+    task: &ManagerTask,
+    cleanup_worktree: bool,
+) -> Result<bool, String> {
+    if !cleanup_worktree {
+        return Ok(false);
+    }
+    let (Some(source_repo), Some(wt_path)) = (
+        task.source_repo_dir.as_deref(),
+        task.worktree_path.as_deref(),
+    ) else {
+        return Ok(false);
+    };
+    let workspace_path = service
+        .provider_store
+        .get(&task.provider_id)
+        .map(|p| resolve_manager_workspace_path(&service.data_dir, &p).0)
+        .unwrap_or_else(|| {
+            service.data_dir.join("agent-manager").join(
+                crate::im_gateway::sanitize_provider_dir_name(&task.provider_id),
+            )
+        });
+    let removed = worktree::remove_managed_worktree(
+        Path::new(source_repo),
+        &workspace_path,
+        Path::new(wt_path),
+    )?;
+    if removed {
+        let _ = service
+            .manager_store
+            .clear_worktree_metadata(&task.task_id, now_ms());
+    }
+    Ok(removed)
+}
+
+async fn handle_archive_finished_tasks(
+    req: Request<Incoming>,
+    service: &SharedImGatewayService,
+) -> Response<BoxBody> {
+    let body: ArchiveFinishedRequest = read_body_json(req).await.unwrap_or_default();
+    let finished_tasks = match service
+        .manager_store
+        .list_finished_tasks(body.provider_id.as_deref())
+    {
+        Ok(list) => list,
+        Err(error) => return error_response(StatusCode::INTERNAL_SERVER_ERROR, &error),
+    };
+    let mut archived_ids = Vec::new();
+    let mut worktrees_removed = 0usize;
+    let mut warnings = Vec::new();
+    let now = now_ms();
+    for task in finished_tasks {
+        let removed =
+            match cleanup_task_worktree_if_requested(service, &task, body.cleanup_worktree) {
+                Ok(removed) => {
+                    if removed {
+                        worktrees_removed += 1;
+                    }
+                    removed
+                }
+                Err(error) => {
+                    warnings.push(format!("{}: {error}", task.task_id));
+                    false
+                }
+            };
+        if service
+            .manager_store
+            .update_task_state(
+                &task.task_id,
+                ManagerTaskStatus::Archived,
+                None,
+                None,
+                None,
+                Some("Archived"),
+                None,
+                None,
+                now,
+            )
+            .is_ok()
+        {
+            let _ = service.manager_store.append_task_event(
+                &task.task_id,
+                "archived",
+                None,
+                if removed {
+                    "Batch archived and removed managed worktree"
+                } else {
+                    "Batch archived"
+                },
+                now,
+            );
+            archived_ids.push(task.task_id);
+        }
+    }
+    json_response(&serde_json::json!({
+        "success": true,
+        "archivedCount": archived_ids.len(),
+        "worktreesRemoved": worktrees_removed,
+        "taskIds": archived_ids,
+        "warnings": warnings,
+    }))
+}
+
+async fn handle_task_delete(
+    req: Request<Incoming>,
+    service: &SharedImGatewayService,
+    task_id: &str,
+) -> Response<BoxBody> {
+    let params = parse_query_params(req.uri().query().unwrap_or(""));
+    let query_force = params
+        .get("force")
+        .is_some_and(|v| matches!(v.as_str(), "1" | "true" | "yes"));
+    let query_cleanup = params
+        .get("cleanup_worktree")
+        .or_else(|| params.get("cleanupWorktree"))
+        .is_some_and(|v| matches!(v.as_str(), "1" | "true" | "yes"));
+    let body: DeleteTaskRequest = read_body_json(req).await.unwrap_or_default();
+    let force = query_force || body.force;
+    let cleanup_worktree = query_cleanup || body.cleanup_worktree;
+
+    let Some(task) = (match service.manager_store.get_task(task_id) {
+        Ok(t) => t,
+        Err(error) => return error_response(StatusCode::INTERNAL_SERVER_ERROR, &error),
+    }) else {
+        return error_response(StatusCode::NOT_FOUND, "Manager task not found");
+    };
+
+    if task.status.is_active() {
+        if !force {
+            return error_response(
+                StatusCode::CONFLICT,
+                "cannot delete an active task; stop it first or pass force=true",
+            );
+        }
+        let _ = request_managed_session_stop(
+            crate::im_gateway::external_cli::default_runs_root(),
+            &task.worker_session_key,
+        )
+        .await;
+        service
+            .active_manager_workers
+            .clear_follow_ups(&task.task_id);
+        service.active_manager_workers.abort(&task.task_id);
+        service
+            .agent_session_manager
+            .release_active(&task.worker_session_key);
+    }
+
+    let worktree_removed =
+        match cleanup_task_worktree_if_requested(service, &task, cleanup_worktree) {
+            Ok(removed) => removed,
+            Err(error) => return error_response(StatusCode::BAD_REQUEST, &error),
+        };
+
+    match service.manager_store.delete_task(&task.task_id) {
+        Ok(deleted) => json_response(&serde_json::json!({
+            "success": deleted,
+            "taskId": task.task_id,
+            "worktreeRemoved": worktree_removed,
+        })),
+        Err(error) => error_response(StatusCode::INTERNAL_SERVER_ERROR, &error),
+    }
+}
+
+async fn handle_task_archive(
+    req: Request<Incoming>,
+    service: &SharedImGatewayService,
+    task_id: &str,
+) -> Response<BoxBody> {
+    let body: ArchiveTaskRequest = match read_body_json(req).await {
+        Ok(value) => value,
+        Err(_) => ArchiveTaskRequest {
+            cleanup_worktree: false,
+        },
+    };
+    let Some(task) = (match service.manager_store.get_task(task_id) {
+        Ok(t) => t,
+        Err(error) => return error_response(StatusCode::INTERNAL_SERVER_ERROR, &error),
+    }) else {
+        return error_response(StatusCode::NOT_FOUND, "Manager task not found");
+    };
+    if task.status.is_active() {
+        return error_response(
+            StatusCode::CONFLICT,
+            "cannot archive an active task; stop it first",
+        );
+    }
+
+    let mut worktree_removed = false;
+    if body.cleanup_worktree {
+        if let (Some(source_repo), Some(wt_path)) = (
+            task.source_repo_dir.as_deref(),
+            task.worktree_path.as_deref(),
+        ) {
+            let workspace_path = service
+                .provider_store
+                .get(&task.provider_id)
+                .map(|p| resolve_manager_workspace_path(&service.data_dir, &p).0)
+                .unwrap_or_else(|| {
+                    service.data_dir.join("agent-manager").join(
+                        crate::im_gateway::sanitize_provider_dir_name(&task.provider_id),
+                    )
+                });
+            match worktree::remove_managed_worktree(
+                Path::new(source_repo),
+                &workspace_path,
+                Path::new(wt_path),
+            ) {
+                Ok(removed) => {
+                    worktree_removed = removed;
+                    let _ = service
+                        .manager_store
+                        .clear_worktree_metadata(&task.task_id, now_ms());
+                }
+                Err(error) => return error_response(StatusCode::BAD_REQUEST, &error),
+            }
+        }
+    }
+
+    let now = now_ms();
+    let _ = service.manager_store.update_task_state(
+        &task.task_id,
+        ManagerTaskStatus::Archived,
+        None,
+        None,
+        None,
+        Some("Archived"),
+        None,
+        None,
+        now,
+    );
+    let _ = service.manager_store.append_task_event(
+        &task.task_id,
+        "archived",
+        None,
+        if worktree_removed {
+            "Archived and removed managed worktree"
+        } else {
+            "Archived"
+        },
+        now,
+    );
+    let updated = service
+        .manager_store
+        .get_task(&task.task_id)
+        .ok()
+        .flatten()
+        .unwrap_or(task);
+    json_response(&serde_json::json!({
+        "success": true,
+        "worktreeRemoved": worktree_removed,
+        "task": updated,
+    }))
+}
+
+async fn handle_task_ask(
+    req: Request<Incoming>,
+    service: &SharedImGatewayService,
+    task_id: &str,
+) -> Response<BoxBody> {
+    let body: AskWorkerQuestionRequest = match read_body_json(req).await {
+        Ok(value) => value,
+        Err(resp) => return resp,
+    };
+    let question = body.question.trim().to_string();
+    let options: Vec<String> = body
+        .options
+        .into_iter()
+        .map(|o| o.trim().to_string())
+        .filter(|o| !o.is_empty())
+        .collect();
+    if question.is_empty() {
+        return error_response(StatusCode::BAD_REQUEST, "question is required");
+    }
+    if options.is_empty() || options.len() > 20 {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            "options must contain between 1 and 20 non-empty choices",
+        );
+    }
+
+    let Some(task) = (match service.manager_store.get_task(task_id) {
+        Ok(t) => t,
+        Err(error) => return error_response(StatusCode::INTERNAL_SERVER_ERROR, &error),
+    }) else {
+        return error_response(StatusCode::NOT_FOUND, "Manager task not found");
+    };
+
+    let now = now_ms();
+    let mut choice_card_message_id = None;
+    if let Some(provider) = service.provider_store.get(&task.provider_id) {
+        if provider.provider_type == ImProviderType::Feishu {
+            if let (Some(receive_id), Some(receive_id_type)) = (
+                task.im_receive_id.as_deref(),
+                task.im_receive_id_type.as_deref(),
+            ) {
+                let user_id = provider
+                    .owner_open_id
+                    .clone()
+                    .unwrap_or_else(|| receive_id.to_string());
+                let chat_type = if task.parent_session_key.contains(":group:") {
+                    "group"
+                } else {
+                    "p2p"
+                };
+                let choice_options: Vec<_> = options
+                    .iter()
+                    .enumerate()
+                    .map(|(idx, label)| {
+                        crate::im_gateway::feishu::card_action::FeishuChoiceCardOption {
+                            label: label.clone(),
+                            command: format!("/manager_choice {} {}", task.task_id, idx),
+                        }
+                    })
+                    .collect();
+                let markdown = format!(
+                    "**Worker `{}`（{}）需要你的决策**\n\n{}",
+                    task.task_id, task.name, question
+                );
+                let card = crate::im_gateway::feishu::card_action::build_feishu_choice_card(
+                    &markdown,
+                    &crate::im_gateway::feishu::card_action::FeishuChoiceCardBinding {
+                        provider_id: provider.id.clone(),
+                        chat_id: receive_id.to_string(),
+                        chat_type: chat_type.to_string(),
+                        user_id,
+                    },
+                    &choice_options,
+                    now,
+                );
+                let target = ImTarget {
+                    id: format!("worker-choice-{}", task.task_id),
+                    provider_id: provider.id.clone(),
+                    display_name: task.name.clone(),
+                    receive_id_type: receive_id_type.to_string(),
+                    receive_id: receive_id.to_string(),
+                    default_msg_type: "interactive".to_string(),
+                    enabled: true,
+                    created_at: 0,
+                    updated_at: 0,
+                };
+                let client = service.provider_client(&provider);
+                if let Ok(result) = client
+                    .send_card(
+                        &provider,
+                        &target,
+                        card,
+                        SendOptions {
+                            msg_type: "interactive".to_string(),
+                            uuid: Some(uuid::Uuid::new_v4().to_string()),
+                        },
+                    )
+                    .await
+                {
+                    if let Some(msg_id) = result.message_id {
+                        choice_card_message_id = Some(msg_id.clone());
+                        let _ = service
+                            .manager_store
+                            .upsert_worker_anchor(&ManagerWorkerAnchor {
+                                provider_id: provider.id.clone(),
+                                message_id: msg_id,
+                                task_id: task.task_id.clone(),
+                                chat_id: receive_id.to_string(),
+                                worker_session_key: task.worker_session_key.clone(),
+                                manager_session_key: task.parent_session_key.clone(),
+                                kind: "choice_card".to_string(),
+                                created_at: now,
+                            });
+                    }
+                }
+            }
+        }
+    }
+
+    let pending = PendingWorkerQuestion {
+        question: question.clone(),
+        options,
+        choice_card_message_id: choice_card_message_id.clone(),
+        created_at: now,
+    };
+    if let Err(error) = service.manager_store.set_pending_question(
+        &task.task_id,
+        Some(&pending),
+        Some(ManagerTaskStatus::NeedsInput),
+        now,
+    ) {
+        return error_response(StatusCode::INTERNAL_SERVER_ERROR, &error);
+    }
+    let _ = service.manager_store.append_task_event(
+        &task.task_id,
+        "needs_input",
+        Some("Question"),
+        &question,
+        now,
+    );
+
+    if let Ok(Some(updated)) = service.manager_store.get_task(&task.task_id) {
+        service
+            .manager_callbacks
+            .enqueue_task_event(Arc::clone(service), &updated)
+            .await;
+        json_response(&serde_json::json!({
+            "success": true,
+            "choiceCardMessageId": choice_card_message_id,
+            "task": updated,
+        }))
+    } else {
+        error_response(StatusCode::INTERNAL_SERVER_ERROR, "failed to reload task")
+    }
+}
+
+async fn handle_task_answer(
+    req: Request<Incoming>,
+    service: &SharedImGatewayService,
+    task_id: &str,
+) -> Response<BoxBody> {
+    let body: AnswerWorkerQuestionRequest = match read_body_json(req).await {
+        Ok(value) => value,
+        Err(resp) => return resp,
+    };
+    match resolve_and_forward_worker_answer(service, task_id, body.option_index, body.answer).await
+    {
+        Ok(payload) => json_response(&payload),
+        Err((status, message)) => error_response(status, &message),
+    }
+}
+
+pub(super) async fn resolve_and_forward_worker_answer(
+    service: &SharedImGatewayService,
+    task_id: &str,
+    option_index: Option<usize>,
+    freeform_answer: Option<String>,
+) -> Result<serde_json::Value, (StatusCode, String)> {
+    let task = service
+        .manager_store
+        .get_task(task_id)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?
+        .ok_or_else(|| (StatusCode::NOT_FOUND, "Manager task not found".to_string()))?;
+
+    let chosen_text = if let Some(index) = option_index {
+        let pending = task.pending_question.as_ref().ok_or_else(|| {
+            (
+                StatusCode::BAD_REQUEST,
+                "task does not have a pending question".to_string(),
+            )
+        })?;
+        pending.options.get(index).cloned().ok_or_else(|| {
+            (
+                StatusCode::BAD_REQUEST,
+                format!("option index {index} out of range"),
+            )
+        })?
+    } else if let Some(answer) = freeform_answer
+        .as_deref()
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+    {
+        answer.to_string()
+    } else {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "either optionIndex or answer is required".to_string(),
+        ));
+    };
+
+    let now = now_ms();
+    service
+        .manager_store
+        .set_pending_question(&task.task_id, None, Some(ManagerTaskStatus::Running), now)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    let _ = service.manager_store.append_task_event(
+        &task.task_id,
+        "user_decision",
+        None,
+        &chosen_text,
+        now,
+    );
+
+    let forward_prompt = format!("用户已做出决策选择：{chosen_text}\n请基于该决定继续执行任务。");
+    let delivery = if task.device_selector.is_none()
+        && service
+            .agent_session_manager
+            .is_session_active(&task.worker_session_key)
+    {
+        let guide_id = format!("mgr-choice-{}", uuid_short());
+        match request_managed_session_guide(
+            &task.worker_session_key,
+            guide_id,
+            forward_prompt.clone(),
+        )
+        .await
+        {
+            Ok(res) if res.accepted => "guided",
+            _ => {
+                launch_worker_execution(
+                    Arc::clone(service),
+                    task.clone(),
+                    forward_prompt,
+                    None,
+                    None,
+                );
+                "started"
+            }
+        }
+    } else {
+        let remote_device = if let Some(selector) = task.device_selector.as_deref() {
+            devices::resolve_remote_device_selector(&service.data_dir, selector).ok()
+        } else {
+            None
+        };
+        launch_worker_execution(
+            Arc::clone(service),
+            task.clone(),
+            forward_prompt,
+            None,
+            remote_device,
+        );
+        "started"
+    };
+
+    info!(
+        task_id = %task.task_id,
+        choice = %chosen_text,
+        delivery,
+        "forwarded user decision to managed worker"
+    );
+    Ok(serde_json::json!({
+        "success": true,
+        "taskId": task.task_id,
+        "taskName": task.name,
+        "choice": chosen_text,
+        "delivery": delivery,
+    }))
+}
+
+async fn handle_adopt_task(
+    req: Request<Incoming>,
+    service: &SharedImGatewayService,
+) -> Response<BoxBody> {
+    let body: AdoptLocalSessionRequest = match read_body_json(req).await {
+        Ok(value) => value,
+        Err(resp) => return resp,
+    };
+    let external_session_id = body.external_session_id.trim().to_string();
+    let adapter = body.adapter.trim().to_ascii_lowercase();
+    if external_session_id.is_empty() {
+        return error_response(StatusCode::BAD_REQUEST, "externalSessionId is required");
+    }
+    if !matches!(adapter.as_str(), "codex" | "traex" | "claude-code") {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            "adapter must be one of: codex, traex, claude-code",
+        );
+    }
+
+    let provider = resolve_target_provider(
+        service,
+        body.provider_id.as_deref(),
+        body.parent_session_key.as_deref(),
+    );
+    let provider_id = provider
+        .as_ref()
+        .map(|p| p.id.clone())
+        .or_else(|| body.provider_id.clone())
+        .unwrap_or_else(|| "default".to_string());
+
+    let external_config = service.external_cli_config_store.load();
+    let runner_id = body
+        .runner_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .map(ToString::to_string)
+        .or_else(|| {
+            external_config
+                .runners
+                .iter()
+                .find(|(_, settings)| settings.adapter.eq_ignore_ascii_case(&adapter))
+                .map(|(id, _)| id.clone())
+        })
+        .unwrap_or_else(|| adapter.clone());
+
+    let base_agent = service.agent_config_store.load();
+    let work_dir = body
+        .work_dir
+        .as_deref()
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .map(ToString::to_string)
+        .unwrap_or_else(|| {
+            provider
+                .as_ref()
+                .map(|p| effective_agent_config_for_provider(&base_agent, p).resolve_work_dir())
+                .unwrap_or_else(|| base_agent.resolve_work_dir())
+                .display()
+                .to_string()
+        });
+
+    let task_id = format!("wt_{}", uuid_short());
+    let worker_session_key = format!("{WORKER_SESSION_KEY_PREFIX}{provider_id}:{task_id}");
+    let now = now_ms();
+    let name = body
+        .name
+        .as_deref()
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .map(ToString::to_string)
+        .unwrap_or_else(|| {
+            format!(
+                "Adopted {adapter} ({})",
+                &external_session_id[..external_session_id.len().min(12)]
+            )
+        });
+    let parent_session_key = body
+        .parent_session_key
+        .as_deref()
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .map(ToString::to_string)
+        .unwrap_or_else(|| {
+            provider
+                .as_ref()
+                .and_then(|p| p.owner_open_id.as_deref())
+                .map(|owner| build_session_key(&provider_id, Some(owner)))
+                .unwrap_or_else(|| format!("{provider_id}:manager"))
+        });
+
+    let task = ManagerTask {
+        task_id: task_id.clone(),
+        provider_id: provider_id.clone(),
+        parent_session_key,
+        worker_session_key: worker_session_key.clone(),
+        name,
+        role: ManagerTaskRole::Adopted,
+        depth: 1,
+        runner_id: runner_id.clone(),
+        adapter: adapter.clone(),
+        model: None,
+        reasoning_effort: None,
+        prompt: format!("Adopted local {adapter} session {external_session_id}"),
+        work_dir: work_dir.clone(),
+        source_repo_dir: None,
+        worktree_path: None,
+        worktree_branch: None,
+        device_selector: None,
+        device_name: None,
+        remote_call_id: None,
+        status: ManagerTaskStatus::Completed,
+        im_receive_id_type: provider
+            .as_ref()
+            .and_then(|p| p.owner_open_id.as_ref())
+            .map(|_| "open_id".to_string()),
+        im_receive_id: provider.as_ref().and_then(|p| p.owner_open_id.clone()),
+        im_reply_to_message_id: None,
+        im_thread_id: None,
+        progress_card_message_id: None,
+        show_progress_card: provider
+            .as_ref()
+            .map(|p| p.effective_show_worker_progress_card())
+            .unwrap_or(true),
+        notify_parent: true,
+        pending_question: None,
+        latest_run_id: None,
+        summary: Some(format!(
+            "Adopted existing local {adapter} session `{external_session_id}`. Use `bifrost agent send {task_id} \"<message>\"` to continue."
+        )),
+        error: None,
+        last_event_summary: Some("Adopted local CLI session".to_string()),
+        adopted_external_session_id: Some(external_session_id.clone()),
+        created_at: now,
+        updated_at: now,
+        started_at: Some(now),
+        finished_at: Some(now),
+    };
+
+    if let Err(error) = service.manager_store.create_task(&task) {
+        return error_response(StatusCode::INTERNAL_SERVER_ERROR, &error);
+    }
+    let _ = crate::im_gateway::session_state::upsert_session_state(
+        &worker_session_key,
+        &adapter,
+        Some(&runner_id),
+        |state| {
+            state.work_dir = Some(work_dir.clone());
+            state.external_conversation_id = Some(external_session_id.clone());
+            state.external_thread_id = Some(external_session_id.clone());
+            state.title = Some(task.name.clone());
+            state.status = Some("adopted".to_string());
+        },
+    );
+    let _ = service.manager_store.append_task_event(
+        &task.task_id,
+        "adopted",
+        Some(&adapter),
+        &format!("Adopted local session '{external_session_id}'"),
+        now,
+    );
+
+    json_response_with_status(
+        StatusCode::CREATED,
+        &serde_json::json!({
+            "success": true,
+            "task": task,
+        }),
+    )
+}
+
+/// Parse `/manager_choice <task_id> <option_index>` emitted by Feishu Choice Card clicks.
+pub(crate) fn parse_manager_choice_command(message: &str) -> Option<(String, usize)> {
+    let mut parts = message.split_whitespace();
+    let cmd = parts.next()?;
+    if !cmd.eq_ignore_ascii_case("/manager_choice") {
+        return None;
+    }
+    let task_id = parts.next()?.trim();
+    let index_str = parts.next()?.trim();
+    if parts.next().is_some() || task_id.is_empty() || task_id.len() > 64 {
+        return None;
+    }
+    if !task_id
+        .chars()
+        .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-'))
+    {
+        return None;
+    }
+    let index = index_str.parse::<usize>().ok()?;
+    if index >= 20 {
+        return None;
+    }
+    Some((task_id.to_string(), index))
+}
+
+/// Parse `/mode [manager|direct]` IM slash command.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ImModeCommand {
+    Show,
+    Switch(crate::im_gateway::types::ImProviderAgentMode),
+}
+
+pub(super) fn parse_im_mode_command(message: &str) -> Option<Result<ImModeCommand, String>> {
+    let trimmed = message.trim();
+    let mut parts = trimmed.split_whitespace();
+    let cmd = parts.next()?;
+    if !cmd.eq_ignore_ascii_case("/mode") {
+        return None;
+    }
+    let Some(arg) = parts.next() else {
+        return Some(Ok(ImModeCommand::Show));
+    };
+    if parts.next().is_some() {
+        return Some(Err("用法: /mode [manager | direct]".to_string()));
+    }
+    match crate::im_gateway::types::ImProviderAgentMode::parse(arg) {
+        Some(mode) => Some(Ok(ImModeCommand::Switch(mode))),
+        None => Some(Err(format!(
+            "不支持的模式 `{arg}`，可选值为 `manager` 或 `direct`。"
+        ))),
+    }
+}
+
+/// Render the Manager runtime context section embedded inside `[Bifrost IM Outbound Context]`.
+pub(super) fn resolve_manager_cli_prefix(
+    service_data_dir: &Path,
+    proxy_port: Option<u16>,
+) -> String {
+    let exe = std::env::current_exe().ok().filter(|path| {
+        path.file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| {
+                let lower = name.to_ascii_lowercase();
+                lower == "bifrost" || lower == "bifrost.exe"
+            })
+    });
+    let bin = match exe {
+        Some(ref path) => {
+            let rendered = path.display().to_string();
+            if rendered.contains(' ') {
+                format!("'{rendered}'")
+            } else {
+                rendered
+            }
+        }
+        None => "bifrost".to_string(),
+    };
+    let port_flags = match proxy_port {
+        Some(port) if port != 9900 => format!(" -H 127.0.0.1 -p {port}"),
+        _ => String::new(),
+    };
+    let default_home_dir = dirs::home_dir().map(|home| home.join(".bifrost"));
+    let is_custom_data_dir = !service_data_dir.as_os_str().is_empty()
+        && default_home_dir
+            .as_deref()
+            .is_none_or(|default| service_data_dir != default);
+    let data_dir_prefix = if is_custom_data_dir && exe.is_some() {
+        format!("BIFROST_DATA_DIR='{}' ", service_data_dir.display())
+    } else {
+        String::new()
+    };
+    format!("{data_dir_prefix}{bin}{port_flags}")
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn render_manager_runtime_context(
+    service_data_dir: &Path,
+    proxy_port: Option<u16>,
+    manager_store: &crate::im_gateway::ImManagerStore,
+    provider: &ImProviderConfig,
+    session_key: &str,
+    im_route: Option<(&str, &str)>,
+    default_target_work_dir: Option<&Path>,
+    priority_worker_task: Option<&ManagerTask>,
+) -> Option<String> {
+    if !provider.is_manager_mode() {
+        return None;
+    }
+    let cli_prefix = resolve_manager_cli_prefix(service_data_dir, proxy_port);
+    let route_flags = match im_route {
+        Some((kind, id)) if !kind.trim().is_empty() && !id.trim().is_empty() => {
+            format!(
+                " --receive-id-type '{}' --receive-id '{}'",
+                kind.trim(),
+                id.trim()
+            )
+        }
+        _ => String::new(),
+    };
+    let workspace_path = ensure_manager_workspace(service_data_dir, provider)
+        .unwrap_or_else(|_| resolve_manager_workspace_path(service_data_dir, provider).0);
+    let mut lines = vec![
+        "Agent Manager Mode: enabled (provider-isolated workspace)".to_string(),
+        format!("Manager Workspace: {}", workspace_path.display()),
+        format!("Manager Session Key: {session_key}"),
+    ];
+    if let Some(target_dir) = default_target_work_dir {
+        lines.push(format!(
+            "Default Worker Target Directory: {}",
+            target_dir.display()
+        ));
+    }
+    lines.push(format!(
+        "Max Concurrent Workers: {} | Worker Progress Cards: {}",
+        provider.effective_manager_max_concurrency(),
+        provider.effective_show_worker_progress_card()
+    ));
+
+    // Active / recent workers summary for this provider.
+    if let Ok(tasks) = manager_store.list_tasks(&ManagerTaskFilter {
+        provider_id: Some(provider.id.clone()),
+        limit: Some(8),
+        ..Default::default()
+    }) {
+        if tasks.is_empty() {
+            lines.push("Managed Workers: none yet".to_string());
+        } else {
+            lines.push("Managed Workers (recent):".to_string());
+            for task in &tasks {
+                let mut extra = Vec::new();
+                if let Some(model) = task.model.as_deref() {
+                    extra.push(format!("model={model}"));
+                }
+                if let Some(effort) = task.reasoning_effort.as_deref() {
+                    extra.push(format!("effort={effort}"));
+                }
+                if let Some(branch) = task.worktree_branch.as_deref() {
+                    extra.push(format!("branch={branch}"));
+                }
+                if let Some(device) = task.device_name.as_deref() {
+                    extra.push(format!("device={device}"));
+                }
+                let extra_str = if extra.is_empty() {
+                    String::new()
+                } else {
+                    format!(" ({})", extra.join(", "))
+                };
+                lines.push(format!(
+                    "- {} [{}] \"{}\" runner={} cwd={}{}",
+                    task.task_id,
+                    task.status.as_str(),
+                    task.name,
+                    task.runner_id,
+                    task.work_dir,
+                    extra_str
+                ));
+            }
+        }
+    }
+
+    // Paired remote devices summary (sanitized).
+    let remote_devices: Vec<_> = devices::list_managed_devices(service_data_dir)
+        .into_iter()
+        .filter(|d| !d.is_local)
+        .collect();
+    if !remote_devices.is_empty() {
+        lines.push("Paired Remote Devices:".to_string());
+        for device in remote_devices.iter().take(6) {
+            let short_id = &device.id[..device.id.len().min(12)];
+            let state = if device.expired { "expired" } else { "ready" };
+            lines.push(format!(
+                "- {} (id={}, platform={}, status={})",
+                device.device_name, short_id, device.platform, state
+            ));
+        }
+    }
+
+    lines.extend([
+        "Manager Reply Style (Feishu/IM):".to_string(),
+        "- Your own replies automatically render as native Feishu `post` rich-text Markdown bubbles (adaptive bubble width with bold, inline code, lists, and links). Keep them concise, human, and scannable.".to_string(),
+        format!(
+            "- Immediate first-ack rule (avoid silent waiting): whenever a user request requires running commands, reading logs/files, inspecting tasks, or spawning background Workers (anything beyond an instant 1-second greeting/simple answer), understand the user's intent first and IMMEDIATELY send a brief 1-line acknowledgment via `{cli_prefix} im send --provider '{}'{} --post \"<short ack of what you're doing>\" --format json` BEFORE doing the heavy work, so the user immediately sees you are working on it instead of staring at an empty chat.",
+            provider.id, route_flags
+        ),
+        "- Only background Workers render interactive Feishu progress cards because Workers carry detailed execution telemetry; you can autonomously choose `--text`, `--post` (adaptive Markdown bubble), `--markdown`/`--card-json` (adaptive-width Feishu card), `--file`, or `--image` via `bifrost im send` whenever needed.".to_string(),
+        format!(
+            "- Multi-message & multi-topic reply rule: when the user sends multiple consecutive messages, asks 2+ distinct questions, or combines an action (like spawning a worker or sending a file) with other questions, do NOT wait to dump everything into one giant final wall of text. Reply to each distinct topic or completed milestone immediately as its own short bubble via `{cli_prefix} im send --provider '{}'{} --post \"<short reply for this topic>\" --format json`, and use your final response only for the remaining point or a brief wrap-up without repeating what you already sent.",
+            provider.id, route_flags
+        ),
+        "- If you need a structured decision from the user, you may either ask in chat or use `AskUserQuestion` (Bifrost renders it as an interactive Feishu Choice Card and resumes your turn automatically once the user selects an option or replies).".to_string(),
+        "Agent Manager Control Plane CLI (delegate heavy/parallel work asynchronously without blocking this IM turn):".to_string(),
+        format!(
+            "- Spawn worker: {cli_prefix} agent spawn \"<PROMPT>\" --name \"<TITLE>\" --provider '{}' --parent-session '{}'{} [--cwd \"<ABS_PATH>\"] [--runner <RUNNER>] [--model <MODEL>] [--effort <low|medium|high|xhigh>] [--worktree] [--branch <BRANCH>] [--device <REMOTE_DEVICE>] --json",
+            provider.id, session_key, route_flags
+        ),
+        format!("- List workers: {cli_prefix} agent list --provider '{}' --json", provider.id),
+        format!("- Inspect worker: {cli_prefix} agent status <TASK_ID> --json | {cli_prefix} agent logs <TASK_ID> --json"),
+        format!("- Steer or follow up worker (default `--mode steer` when running; pass `--mode queue` to enqueue after current turn): {cli_prefix} agent send <TASK_ID> \"<MESSAGE>\" [--mode steer|queue] [--model <MODEL>] [--effort <LEVEL>] --json | {cli_prefix} agent guide \"<MESSAGE>\" --task <TASK_ID> --json"),
+        format!("- Lifecycle (stop / retry / archive / batch-archive / delete / wait): {cli_prefix} agent stop <TASK_ID> | {cli_prefix} agent retry <TASK_ID> [--prompt \"<MSG>\"] | {cli_prefix} agent archive <TASK_ID> [--cleanup-worktree] | {cli_prefix} agent archive --all-finished --provider '{}' | {cli_prefix} agent delete <TASK_ID> [--force] [--cleanup-worktree] | {cli_prefix} agent wait <TASK_ID>", provider.id),
+        format!("- Discover / adopt local CLI sessions: {cli_prefix} agent sessions --json | {cli_prefix} agent adopt <SESSION_ID> --adapter <codex|traex|claude-code>"),
+        format!("- Devices: {cli_prefix} agent devices --json | direct control via `{cli_prefix} remote --client-id <ID> ...`"),
+    ]);
+
+    // Priority Worker Context when user replies or opens a thread under a Worker's Feishu progress card!
+    if let Some(worker) = priority_worker_task {
+        lines.push(String::new());
+        lines.push(
+            "[Priority Worker Context — user replied/opened a thread under this Worker's progress card]"
+                .to_string(),
+        );
+        lines.push(format!("Priority Task ID: {}", worker.task_id));
+        lines.push(format!("Priority Task Name: {}", worker.name));
+        lines.push(format!(
+            "Priority Worker Status: {}",
+            worker.status.as_str()
+        ));
+        lines.push(format!(
+            "Priority Worker Session: {}",
+            worker.worker_session_key
+        ));
+        lines.push(format!("Priority Worker Runner: {}", worker.runner_id));
+        lines.push(format!("Priority Worker WorkDir: {}", worker.work_dir));
+        if let Some(branch) = worker.worktree_branch.as_deref() {
+            lines.push(format!("Priority Worker Branch: {branch}"));
+        }
+        if let Some(device) = worker.device_name.as_deref() {
+            lines.push(format!("Priority Worker Device: {device}"));
+        }
+        if let Some(summary) = worker.summary.as_deref() {
+            lines.push(format!("Latest Summary: {}", truncate_str(summary, 400)));
+        }
+        if let Some(error) = worker.error.as_deref() {
+            lines.push(format!("Latest Error: {}", truncate_str(error, 300)));
+        }
+        if let Ok(recent_events) = manager_store.list_task_events(&worker.task_id, 5) {
+            if !recent_events.is_empty() {
+                lines.push("Recent Worker Events:".to_string());
+                for ev in recent_events {
+                    lines.push(format!(
+                        "  - [{}] {}",
+                        ev.event_type,
+                        truncate_str(&ev.content, 160)
+                    ));
+                }
+            }
+        }
+        lines.extend([
+            "Priority Routing Rule: The user is replying directly inside this Worker's Feishu progress card thread. Treat this Worker as the primary target of the user's message (steer with `bifrost agent guide`, continue with `bifrost agent send`, inspect with `status`/`logs`, or `stop`), unless the user explicitly asks to act on another task.".to_string(),
+            format!(
+                "Quick dispatch commands: {cli_prefix} agent guide \"<MSG>\" --task {} --json | {cli_prefix} agent send {} \"<MSG>\" --json",
+                worker.task_id, worker.task_id
+            ),
+            "[End Priority Worker Context]".to_string(),
+        ]);
+    }
+
+    Some(lines.join("\n"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::im_gateway::types::ImProviderAgentMode;
+
+    #[test]
+    fn parse_manager_choice_and_mode_commands() {
+        assert_eq!(
+            parse_manager_choice_command("/manager_choice wt_abc123 1"),
+            Some(("wt_abc123".to_string(), 1))
+        );
+        assert_eq!(
+            parse_manager_choice_command("/manager_choice ../bad 0"),
+            None
+        );
+        assert_eq!(
+            parse_manager_choice_command("/manager_choice wt_1 99"),
+            None
+        );
+        assert_eq!(parse_manager_choice_command("/manager_choice wt_1"), None);
+        assert_eq!(parse_manager_choice_command("/other wt_1 0"), None);
+
+        assert_eq!(
+            parse_im_mode_command("/mode"),
+            Some(Ok(ImModeCommand::Show))
+        );
+        assert_eq!(
+            parse_im_mode_command("/mode manager"),
+            Some(Ok(ImModeCommand::Switch(ImProviderAgentMode::Manager)))
+        );
+        assert_eq!(
+            parse_im_mode_command("/mode direct"),
+            Some(Ok(ImModeCommand::Switch(ImProviderAgentMode::Direct)))
+        );
+        assert!(parse_im_mode_command("/mode invalid").unwrap().is_err());
+        assert!(parse_im_mode_command("/mode manager extra")
+            .unwrap()
+            .is_err());
+        assert_eq!(parse_im_mode_command("/model gpt-5"), None);
+    }
+
+    #[test]
+    fn infer_provider_id_handles_all_session_key_namespaces() {
+        assert_eq!(
+            infer_provider_id_from_session_key("feishu-main:ou_1"),
+            Some("feishu-main".to_string())
+        );
+        assert_eq!(
+            infer_provider_id_from_session_key("direct:feishu-main:ou_1"),
+            Some("feishu-main".to_string())
+        );
+        assert_eq!(
+            infer_provider_id_from_session_key("im:feishu-main:group:oc_1"),
+            Some("feishu-main".to_string())
+        );
+        assert_eq!(
+            infer_provider_id_from_session_key("mgr-worker:feishu-main:wt_1"),
+            Some("feishu-main".to_string())
+        );
+    }
+
+    #[test]
+    fn render_manager_runtime_context_includes_workspace_workers_devices_and_priority_worker() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let store = crate::im_gateway::ImManagerStore::new(temp.path());
+        let provider = ImProviderConfig {
+            id: "feishu-mgr".to_string(),
+            provider_type: ImProviderType::Feishu,
+            display_name: "Manager Bot".to_string(),
+            enabled: true,
+            base_url: None,
+            app_id: None,
+            secret_ref: None,
+            owner_open_id: Some("ou_owner".to_string()),
+            event_connection_enabled: false,
+            event_types: Vec::new(),
+            agent_config: None,
+            created_at: 0,
+            updated_at: 0,
+        };
+        let worker = ManagerTask {
+            task_id: "wt_prio1".to_string(),
+            provider_id: "feishu-mgr".to_string(),
+            parent_session_key: "feishu-mgr:ou_owner".to_string(),
+            worker_session_key: "mgr-worker:feishu-mgr:wt_prio1".to_string(),
+            name: "Refactor proxy".to_string(),
+            role: ManagerTaskRole::Worker,
+            depth: 1,
+            runner_id: "codex".to_string(),
+            adapter: "codex".to_string(),
+            model: Some("gpt-5.4".to_string()),
+            reasoning_effort: Some("high".to_string()),
+            prompt: "refactor".to_string(),
+            work_dir: "/tmp/repo".to_string(),
+            source_repo_dir: None,
+            worktree_path: None,
+            worktree_branch: Some("feat/refactor".to_string()),
+            device_selector: None,
+            device_name: None,
+            remote_call_id: None,
+            status: ManagerTaskStatus::Running,
+            im_receive_id_type: Some("chat_id".to_string()),
+            im_receive_id: Some("oc_chat".to_string()),
+            im_reply_to_message_id: None,
+            im_thread_id: None,
+            progress_card_message_id: Some("om_card_1".to_string()),
+            show_progress_card: true,
+            notify_parent: true,
+            pending_question: None,
+            latest_run_id: None,
+            summary: Some("Updated handler".to_string()),
+            error: None,
+            last_event_summary: None,
+            adopted_external_session_id: None,
+            created_at: 100,
+            updated_at: 100,
+            started_at: Some(100),
+            finished_at: None,
+        };
+        store.create_task(&worker).unwrap();
+        store
+            .append_task_event("wt_prio1", "tool_started", None, "cargo test", 110)
+            .unwrap();
+
+        let rendered = render_manager_runtime_context(
+            temp.path(),
+            Some(19900),
+            &store,
+            &provider,
+            "feishu-mgr:ou_owner",
+            Some(("chat_id", "oc_chat")),
+            Some(Path::new("/tmp/default-repo")),
+            Some(&worker),
+        )
+        .expect("manager context");
+        assert!(rendered.contains("Agent Manager Mode: enabled"));
+        assert!(rendered
+            .replace('\\', "/")
+            .contains("agent-manager/feishu-mgr"));
+        assert!(rendered.contains("bifrost -H 127.0.0.1 -p 19900 agent spawn"));
+        assert!(rendered.contains("--receive-id-type 'chat_id' --receive-id 'oc_chat'"));
+        assert!(rendered.contains("native Feishu `post` rich-text Markdown bubbles"));
+        assert!(rendered.contains("[Priority Worker Context"));
+        assert!(rendered.contains("Priority Task ID: wt_prio1"));
+        assert!(rendered.contains("feat/refactor"));
+        assert!(rendered.contains("cargo test"));
+
+        let mut direct_provider = provider.clone();
+        direct_provider.agent_config = Some(ImProviderAgentConfig {
+            mode: Some(ImProviderAgentMode::Direct),
+            ..Default::default()
+        });
+        assert!(render_manager_runtime_context(
+            temp.path(),
+            None,
+            &store,
+            &direct_provider,
+            "direct:feishu-mgr:ou_owner",
+            None,
+            None,
+            None,
+        )
+        .is_none());
+    }
+}

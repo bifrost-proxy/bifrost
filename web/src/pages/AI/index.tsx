@@ -1,6 +1,7 @@
 import {
   ArrowLeftOutlined,
   ArrowRightOutlined,
+  ClusterOutlined,
   FieldTimeOutlined,
   MessageOutlined,
   ReloadOutlined,
@@ -47,11 +48,14 @@ import { getAsrCapabilities, listAsrTasks } from "../../api/asr";
 import {
   getExternalCliConfig,
   getProviderStatus,
+  listManagerTasks,
+  listManagerWorkspaces,
   listProviders,
 } from "../../api/imGateway";
 import ASR from "../ASR";
 import AgentTab from "../Settings/tabs/AgentTab";
 import ImGatewayTab from "../Settings/tabs/ImGatewayTab";
+import AgentManagerPanel from "../Settings/tabs/imGateway/AgentManagerPanel";
 import { resolveLegacyAiRedirect } from "./aiLayout";
 import {
   formatRunDuration,
@@ -152,7 +156,8 @@ interface HubSnapshot {
   channels?: { enabledCount: number; connectedCount: number };
   agents?: { enabledRunnerCount: number; defaultRunner: string | null };
   runs?: AgentRunSummaryResponse["summary"];
-  errors: Set<"asr" | "channels" | "agents" | "runs">;
+  manager?: { workspaceCount: number; activeWorkerCount: number };
+  errors: Set<"asr" | "channels" | "agents" | "runs" | "manager">;
 }
 
 function AIHubPage() {
@@ -167,7 +172,7 @@ function AIHubPage() {
     if (!silent) {
       setSnapshot((current) => ({ ...current, loading: true }));
     }
-    const [asrResult, channelResult, agentResult, runResult] =
+    const [asrResult, channelResult, agentResult, runResult, managerResult] =
       await Promise.allSettled([
         Promise.all([getAsrCapabilities(), listAsrTasks()]),
         listProviders().then(async (providers) => {
@@ -186,12 +191,24 @@ function AIHubPage() {
         }),
         getExternalCliConfig(),
         getAgentRunSummaries({ limit: 1 }),
+        Promise.all([listManagerWorkspaces(), listManagerTasks({ limit: 100 })]).then(
+          ([workspaces, tasks]) => ({
+            workspaceCount: workspaces.length,
+            activeWorkerCount: tasks.filter(
+              (item) =>
+                item.status === "running" ||
+                item.status === "queued" ||
+                item.status === "needs_input",
+            ).length,
+          }),
+        ),
       ]);
-    const errors = new Set<"asr" | "channels" | "agents" | "runs">();
+    const errors = new Set<"asr" | "channels" | "agents" | "runs" | "manager">();
     if (asrResult.status === "rejected") errors.add("asr");
     if (channelResult.status === "rejected") errors.add("channels");
     if (agentResult.status === "rejected") errors.add("agents");
     if (runResult.status === "rejected") errors.add("runs");
+    if (managerResult.status === "rejected") errors.add("manager");
     setSnapshot({
       loading: false,
       errors,
@@ -220,6 +237,8 @@ function AIHubPage() {
           : undefined,
       runs:
         runResult.status === "fulfilled" ? runResult.value.summary : undefined,
+      manager:
+        managerResult.status === "fulfilled" ? managerResult.value : undefined,
     });
   }, []);
 
@@ -325,6 +344,34 @@ function AIHubPage() {
                 value: snapshot.agents
                   ? (snapshot.agents.defaultRunner ?? t("ai.hub.notSet"))
                   : "—",
+              },
+            ]}
+          />
+          <ModuleCard
+            to="/ai/manager"
+            testId="ai-module-card-manager"
+            icon={<ClusterOutlined />}
+            title={t("ai.module.manager.title")}
+            description={t("ai.module.manager.cardDescription")}
+            loading={snapshot.loading}
+            error={snapshot.errors.has("manager")}
+            badge={
+              snapshot.manager && snapshot.manager.activeWorkerCount > 0 ? (
+                <Tag color="processing">
+                  {t("ai.hub.runningCount", {
+                    count: snapshot.manager.activeWorkerCount,
+                  })}
+                </Tag>
+              ) : undefined
+            }
+            metrics={[
+              {
+                label: t("ai.hub.metric.workspaces"),
+                value: snapshot.manager?.workspaceCount ?? 0,
+              },
+              {
+                label: t("ai.hub.metric.activeWorkers"),
+                value: snapshot.manager?.activeWorkerCount ?? 0,
               },
             ]}
           />
@@ -805,6 +852,18 @@ export default function AI() {
             description={t("ai.module.channels.description")}
           >
             <ImGatewayTab hideSectionNav cardGrid />
+          </AIDetailPage>
+        }
+      />
+      <Route
+        path="manager"
+        element={
+          <AIDetailPage
+            title={t("ai.module.manager.title")}
+            description={t("ai.module.manager.description")}
+            scroll
+          >
+            <AgentManagerPanel />
           </AIDetailPage>
         }
       />

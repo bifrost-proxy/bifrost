@@ -324,12 +324,34 @@ Open a new shell or reload the profiles printed by the command. `disable` remove
 bifrost im provider list
 bifrost im provider add feishu-main --type feishu --runner traex
 bifrost im provider add weixin-main --type weixin --runner codex
+bifrost im provider update feishu-main --mode manager --manager-max-concurrency 8 --show-worker-progress-card true
 bifrost im provider add feishu-main --type feishu --app-id cli_xxx --secret env:FEISHU_APP_SECRET --owner-open-id ou_xxx --runner "Claude Code"
 bifrost im target add oncall --receive-id-type chat_id --receive-id oc_xxx
 bifrost im send --provider feishu-main --text "hello owner"
+bifrost im send --provider feishu-main --chat-id oc_xxx --post "**Update**: `cargo test` passed" --file ./report.pdf
 bifrost im route add deploy --provider feishu-main --event message.receive --regex '^/deploy' --script-file ./deploy.sh
 bifrost im schedule add agent-daily --target oncall --cron '0 9 * * *' --agent-prompt 'Summarize traffic' --agent-runner-id codex --agent-model gpt-5 --agent-reasoning-effort high
 bifrost im messages list --provider feishu-main --direction inbound
+```
+
+`bifrost im send` supports repeatable `--text`, `--post` / `--post-file` (native Feishu rich-text Markdown bubble), `--markdown` / `--markdown-file`, `--image` / `--image-file`, `--file` (including automatic `video/*` MIME classification for `.mp4`/`.mov`/`.webm`), and `--card-file` / `--card-json`. Bifrost does not auto-extract or auto-send files from paths mentioned in reply text; agents explicitly invoke `bifrost im send` whenever delivering files or images.
+
+## Agent Manager (`bifrost agent`)
+
+IM providers default to **Agent Manager mode** (`--mode manager|direct` or in-chat `/mode`), giving each provider an isolated workspace, asynchronous background workers with adaptive Feishu Card 2.0 progress cards, card-thread Priority Worker Context, Git worktree isolation, local CLI session adoption, cross-device dispatch, and isolated Manager/Worker CLI concurrency pools. See the [IM Agent Manager guide](./agent-manager.md) for the full workflow and configuration reference.
+
+```bash
+bifrost agent spawn "Fix flaky concurrency test" --name "fix-flaky-test" --provider feishu-main --cwd /path/to/repo --worktree --json
+bifrost agent list --provider feishu-main --json
+bifrost agent status <task_id> --json
+bifrost agent logs <task_id> --json
+bifrost agent guide "Add a repro unit test first" --task <task_id> --json
+bifrost agent send <task_id> "Check Windows path portability too" --json
+bifrost agent stop <task_id>
+bifrost agent archive <task_id> --cleanup-worktree
+bifrost agent sessions --json
+bifrost agent adopt <session_id> --adapter codex --provider feishu-main --json
+bifrost agent devices --json
 ```
 
 For Feishu and Weixin, the shortest interactive setup only needs a provider ID, `--type`, and a Runner. Feishu prints an authorization URL plus a terminal QR code, then keeps the CLI running until the authorization completes and the provider is created and connected. Weixin prints a terminal QR code and waits for scan confirmation before finishing the same provider creation and connection flow.

@@ -1,6 +1,7 @@
 mod account;
 mod admin;
 pub mod agent;
+mod agent_manager;
 mod app;
 mod asr;
 mod asr_tui;

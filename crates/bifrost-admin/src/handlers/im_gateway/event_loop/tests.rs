@@ -346,6 +346,7 @@ async fn lifecycle_event_loop_completes_granted_permission_check() {
         Arc::clone(&service.progress_registry),
         EventLoopOptions {
             send_online_notification: false,
+            manager_context: None,
         },
     ));
     tx.send(event).unwrap();
@@ -511,6 +512,7 @@ fn referenced_attachments_are_prepended_before_current_message_attachments() {
             ..Default::default()
         }],
         attachment_notices: Vec::new(),
+        priority_worker_task_id: None,
     };
 
     prepend_referenced_attachments(&mut event, &dispatch);
@@ -1320,6 +1322,7 @@ fn group_test_event(
             root_id: None,
             parent_id: None,
             thread_id: None,
+            doc_comment: None,
         }),
         received_at,
         raw_digest: None,

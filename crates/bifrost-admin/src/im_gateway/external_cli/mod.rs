@@ -106,6 +106,7 @@ const EXTERNAL_CLI_WORKER_HEARTBEAT_TIMEOUT_SECS: u64 = 45;
 // keeping the isolated worker fan-out bounded. A single global slot lets one
 // long-running agent block every unrelated IM conversation.
 const DEFAULT_EXTERNAL_CLI_MAX_CONCURRENCY: usize = 4;
+const DEFAULT_EXTERNAL_CLI_WORKER_MAX_CONCURRENCY: usize = 16;
 const DEFAULT_EXTERNAL_CLI_QUEUE_TIMEOUT_SECS: u64 = 30;
 pub const EXTERNAL_CLI_PROGRESS_CHANNEL_CAPACITY: usize = 256;
 const CODEX_WEEKLY_WINDOW_MINUTES: u64 = 7 * 24 * 60;
@@ -127,6 +128,13 @@ static QUEUED_WORKER_SESSIONS: once_cell::sync::Lazy<
 > = once_cell::sync::Lazy::new(dashmap::DashMap::new);
 static EXTERNAL_CLI_RUN_SEMAPHORE: once_cell::sync::Lazy<tokio::sync::Semaphore> =
     once_cell::sync::Lazy::new(|| tokio::sync::Semaphore::new(external_cli_max_concurrency()));
+// Background Agent Manager workers (`mgr-worker:*`) use a dedicated concurrency
+// pool so parallel workers never starve interactive Manager/Direct chat turns
+// and align with per-provider `manager_max_concurrency` (up to 16 by default).
+static EXTERNAL_CLI_WORKER_RUN_SEMAPHORE: once_cell::sync::Lazy<tokio::sync::Semaphore> =
+    once_cell::sync::Lazy::new(|| {
+        tokio::sync::Semaphore::new(external_cli_worker_max_concurrency())
+    });
 static ACTIVE_WORKERS: once_cell::sync::Lazy<
     dashmap::DashMap<u32, mpsc::UnboundedSender<oneshot::Sender<()>>>,
 > = once_cell::sync::Lazy::new(dashmap::DashMap::new);
@@ -457,6 +465,38 @@ pub async fn shutdown_all_active_runs() {
     }
     ACTIVE_WORKER_SESSIONS.clear();
     kill_all_active_runs();
+}
+
+/// Returns true when an isolated external CLI runner is currently active or
+/// queued in the main process for `session_key`. Because both in-process runs
+/// and auxiliary-worker brokered runs register in these maps, this provides a
+/// cross-process busy check for Manager callback scheduling.
+pub fn is_worker_session_active(session_key: &str) -> bool {
+    let key = session_key.trim();
+    if key.is_empty() {
+        return false;
+    }
+    ACTIVE_WORKER_SESSIONS.contains_key(key) || QUEUED_WORKER_SESSIONS.contains_key(key)
+}
+
+#[cfg(test)]
+pub(crate) fn test_mark_worker_session_queued(
+    session_key: &str,
+) -> tokio::sync::watch::Sender<bool> {
+    let (cancel_tx, _cancel_rx) = watch::channel(false);
+    QUEUED_WORKER_SESSIONS.insert(
+        session_key.to_string(),
+        QueuedExternalCliWorkerControl {
+            queue_id: format!("test-{}", uuid::Uuid::new_v4()),
+            cancel_tx: cancel_tx.clone(),
+        },
+    );
+    cancel_tx
+}
+
+#[cfg(test)]
+pub(crate) fn test_clear_worker_session_queued(session_key: &str) {
+    QUEUED_WORKER_SESSIONS.remove(session_key);
 }
 
 pub async fn request_worker_session_guide(
@@ -1029,6 +1069,10 @@ async fn request_registered_worker_run_stop(runs_root: &Path, session_key: &str)
 }
 
 mod app_server;
+pub use app_server::{
+    format_user_input_answer_guide, parse_user_input_request_event, AppServerUserInputOption,
+    AppServerUserInputPrompt,
+};
 mod command_spec;
 mod live_guide;
 mod live_model;
@@ -2330,7 +2374,9 @@ impl ExternalCliRuntime {
                 },
             );
         }
-        let acquire = EXTERNAL_CLI_RUN_SEMAPHORE.acquire();
+        let semaphore =
+            external_cli_semaphore_for_session(request.session_key.as_deref().unwrap_or_default());
+        let acquire = semaphore.acquire();
         tokio::pin!(acquire);
         let queue_timeout = tokio::time::sleep(Duration::from_secs(queue_timeout_secs));
         tokio::pin!(queue_timeout);
@@ -4489,7 +4535,7 @@ fn default_claude_code_model_catalog() -> Vec<ExternalCliModelInfo> {
         .collect()
 }
 
-fn validate_external_model_slug(value: &str) -> Result<(), String> {
+pub fn validate_external_model_slug(value: &str) -> Result<(), String> {
     let value = value.trim();
     if value.is_empty() {
         return Err("用法: /model <model-slug>".to_string());
@@ -4506,7 +4552,7 @@ fn validate_external_model_slug(value: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn validate_external_effort_value(value: &str) -> Result<(), String> {
+pub fn validate_external_effort_value(value: &str) -> Result<(), String> {
     let value = value.trim();
     if value.is_empty() {
         return Err("用法: /effort <level>".to_string());
@@ -6160,6 +6206,25 @@ fn external_cli_max_concurrency() -> usize {
         .filter(|value| *value > 0)
         .map(|value| value.min(16))
         .unwrap_or(DEFAULT_EXTERNAL_CLI_MAX_CONCURRENCY)
+}
+
+fn external_cli_worker_max_concurrency() -> usize {
+    std::env::var("BIFROST_EXTERNAL_CLI_WORKER_MAX_CONCURRENCY")
+        .ok()
+        .and_then(|value| value.trim().parse::<usize>().ok())
+        .filter(|value| *value > 0)
+        .map(|value| value.min(32))
+        .unwrap_or(DEFAULT_EXTERNAL_CLI_WORKER_MAX_CONCURRENCY)
+}
+
+pub(crate) fn external_cli_semaphore_for_session(
+    session_key: &str,
+) -> &'static tokio::sync::Semaphore {
+    if session_key.starts_with("mgr-worker:") {
+        &EXTERNAL_CLI_WORKER_RUN_SEMAPHORE
+    } else {
+        &EXTERNAL_CLI_RUN_SEMAPHORE
+    }
 }
 
 fn external_cli_queue_timeout_secs() -> u64 {

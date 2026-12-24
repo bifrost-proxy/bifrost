@@ -1375,6 +1375,7 @@ async fn group_event_loop_records_ambient_and_releases_turn_when_agent_is_disabl
         Arc::clone(&service.progress_registry),
         EventLoopOptions {
             send_online_notification: false,
+            manager_context: None,
         },
     ));
     let mut malformed = group_test_event(&provider.id, "malformed", "ignored", false, 0);
@@ -1459,6 +1460,7 @@ async fn event_loop_exit_tolerates_topic_recovery_store_failure() {
         Arc::clone(&service.progress_registry),
         EventLoopOptions {
             send_online_notification: false,
+            manager_context: None,
         },
     ));
     drop(tx);
@@ -1504,6 +1506,7 @@ async fn new_group_command_event_loop_runs_before_dedup_and_runner_dispatch() {
         Arc::clone(&service.progress_registry),
         EventLoopOptions {
             send_online_notification: false,
+            manager_context: None,
         },
     ));
     let event = group_test_event(&provider.id, "new-loop", "/new 事件循环群", false, 1);
@@ -1580,6 +1583,7 @@ async fn group_clear_reports_baseline_persistence_failure_after_runtime_reset() 
         Arc::clone(&service.progress_registry),
         EventLoopOptions {
             send_online_notification: false,
+            manager_context: None,
         },
     ));
     tx.send(group_test_event(
@@ -1711,6 +1715,7 @@ async fn group_event_loop_uses_group_workdir_for_busy_default_and_route_paths() 
         Arc::clone(&service.progress_registry),
         EventLoopOptions {
             send_online_notification: false,
+            manager_context: None,
         },
     ));
     tx.send(group_test_event(
@@ -1782,6 +1787,7 @@ async fn group_event_loop_busy_session_falls_back_to_agent_workdir() {
         Arc::clone(&service.progress_registry),
         EventLoopOptions {
             send_online_notification: false,
+            manager_context: None,
         },
     ));
     tx.send(group_test_event(
@@ -1863,6 +1869,7 @@ async fn group_event_loop_status_uses_bound_group_workdir() {
         Arc::clone(&service.progress_registry),
         EventLoopOptions {
             send_online_notification: false,
+            manager_context: None,
         },
     ));
     tx.send(group_test_event(
@@ -1954,6 +1961,7 @@ async fn group_event_loop_routes_concurrent_context_to_the_active_external_sessi
         Arc::clone(&service.progress_registry),
         EventLoopOptions {
             send_online_notification: false,
+            manager_context: None,
         },
     ));
     tx.send(group_test_event(
@@ -2237,6 +2245,7 @@ async fn disabled_and_busy_external_runner_paths_preserve_group_queue_state() {
             progress_registry: &service.progress_registry,
             event_store: &service.event_store,
             group_context_store: &service.group_context_store,
+            manager_context: None,
         },
         ExternalCliChatInput {
             message_text: "investigate".to_string(),
@@ -2252,6 +2261,7 @@ async fn disabled_and_busy_external_runner_paths_preserve_group_queue_state() {
             reset_group_context: false,
             thread_anchor_message_id: None,
             thread_fallback_message: None,
+            priority_worker_task_id: None,
         },
     )
     .await;
@@ -2298,6 +2308,7 @@ async fn disabled_and_busy_external_runner_paths_preserve_group_queue_state() {
             progress_registry: &service.progress_registry,
             event_store: &service.event_store,
             group_context_store: &service.group_context_store,
+            manager_context: None,
         },
         ExternalCliChatInput {
             message_text: "queued while busy".to_string(),
@@ -2313,6 +2324,7 @@ async fn disabled_and_busy_external_runner_paths_preserve_group_queue_state() {
             reset_group_context: false,
             thread_anchor_message_id: None,
             thread_fallback_message: None,
+            priority_worker_task_id: None,
         },
     )
     .await;
@@ -2348,6 +2360,7 @@ async fn external_runner_reset_reports_stop_control_failure() {
             progress_registry: &service.progress_registry,
             event_store: &service.event_store,
             group_context_store: &service.group_context_store,
+            manager_context: None,
         },
         ExternalCliChatInput {
             message_text: "/clear".to_string(),
@@ -2363,6 +2376,7 @@ async fn external_runner_reset_reports_stop_control_failure() {
             reset_group_context: false,
             thread_anchor_message_id: None,
             thread_fallback_message: None,
+            priority_worker_task_id: None,
         },
     )
     .await;

@@ -10,6 +10,8 @@ export type ConnectionState =
   | "authentication_required"
   | "failed";
 
+export type ImProviderAgentMode = "manager" | "direct";
+
 export interface ImProviderConfig {
   id: string;
   provider_type: ImProviderType;
@@ -22,6 +24,10 @@ export interface ImProviderConfig {
   event_connection_enabled: boolean;
   event_types: string[];
   agent_config?: {
+    mode?: ImProviderAgentMode;
+    manager_workspace?: string;
+    manager_max_concurrency?: number;
+    manager_show_worker_progress_card?: boolean;
     runner?: string;
     work_dir?: string;
     base_instructions?: string;
@@ -599,4 +605,318 @@ export function selectableRunnerIds(
     .filter(([, runner]) => !isRetiredRunnerAdapter(runner.adapter))
     .map(([id]) => id)
     .sort();
+}
+
+export function effectiveProviderMode(
+  provider: Pick<ImProviderConfig, "agent_config"> | null | undefined,
+): ImProviderAgentMode {
+  return provider?.agent_config?.mode === "direct" ? "direct" : "manager";
+}
+
+// ─── Agent Manager API ───────────────────────────────────────────────────────
+
+export type ManagerTaskStatus =
+  | "queued"
+  | "running"
+  | "needs_input"
+  | "completed"
+  | "failed"
+  | "stopped"
+  | "archived";
+
+export interface PendingWorkerQuestion {
+  question: string;
+  options: string[];
+  choiceCardMessageId?: string;
+  createdAt: number;
+}
+
+export interface ManagerTask {
+  taskId: string;
+  providerId: string;
+  parentSessionKey: string;
+  workerSessionKey: string;
+  name: string;
+  role: "worker" | "adopted";
+  depth: number;
+  runnerId: string;
+  adapter: string;
+  model?: string;
+  reasoningEffort?: string;
+  prompt: string;
+  workDir: string;
+  sourceRepoDir?: string;
+  worktreePath?: string;
+  worktreeBranch?: string;
+  deviceSelector?: string;
+  deviceName?: string;
+  remoteCallId?: string;
+  status: ManagerTaskStatus;
+  imReceiveIdType?: string;
+  imReceiveId?: string;
+  progressCardMessageId?: string;
+  showProgressCard: boolean;
+  notifyParent: boolean;
+  pendingQuestion?: PendingWorkerQuestion;
+  latestRunId?: string;
+  summary?: string;
+  error?: string;
+  lastEventSummary?: string;
+  adoptedExternalSessionId?: string;
+  createdAt: number;
+  updatedAt: number;
+  startedAt?: number;
+  finishedAt?: number;
+}
+
+export interface ManagerTaskEvent {
+  id: number;
+  taskId: string;
+  eventType: string;
+  title?: string;
+  content: string;
+  createdAt: number;
+}
+
+export interface ManagerWorkspaceInfo {
+  providerId: string;
+  displayName: string;
+  mode: ImProviderAgentMode;
+  workspacePath: string;
+  isCustomWorkspace: boolean;
+  exists: boolean;
+  maxConcurrency: number;
+  showWorkerProgressCard: boolean;
+  defaultTargetWorkDir?: string;
+  files: string[];
+  activeTaskCount: number;
+  totalTaskCount: number;
+}
+
+export interface LocalCliSessionEntry {
+  adapter: string;
+  id: string;
+  title: string;
+  datetime: string;
+  updatedAtMillis: number;
+}
+
+export interface ManagedDeviceInfo {
+  id: string;
+  deviceName: string;
+  platform: string;
+  isLocal: boolean;
+  relayUrl?: string;
+  grantMode?: string;
+  authMethod?: string;
+  connectedAt?: number;
+  expiresAt?: string;
+  expired: boolean;
+}
+
+export interface SpawnManagerTaskRequest {
+  prompt: string;
+  name?: string;
+  providerId?: string;
+  parentSessionKey?: string;
+  runnerId?: string;
+  model?: string;
+  reasoningEffort?: string;
+  workDir?: string;
+  worktree?: boolean;
+  branch?: string;
+  device?: string;
+  silent?: boolean;
+  notifyParent?: boolean;
+  timeoutSecs?: number;
+}
+
+export async function listManagerWorkspaces(): Promise<ManagerWorkspaceInfo[]> {
+  const res = await get<{ workspaces: ManagerWorkspaceInfo[] }>(
+    `${BASE}/manager/workspaces`,
+  );
+  return res.workspaces || [];
+}
+
+export async function getManagerWorkspace(providerId: string): Promise<{
+  workspace: ManagerWorkspaceInfo;
+  agentsMd?: string;
+  memoryMd?: string;
+  userMd?: string;
+}> {
+  return get(`${BASE}/manager/workspaces/${encodeURIComponent(providerId)}`);
+}
+
+export async function listManagerTasks(params?: {
+  providerId?: string;
+  status?: string;
+  includeArchived?: boolean;
+  limit?: number;
+}): Promise<ManagerTask[]> {
+  const search = new URLSearchParams();
+  if (params?.providerId) search.set("provider_id", params.providerId);
+  if (params?.status) search.set("status", params.status);
+  if (params?.includeArchived) search.set("include_archived", "true");
+  if (params?.limit) search.set("limit", String(params.limit));
+  const qs = search.toString();
+  const res = await get<{ tasks: ManagerTask[] }>(
+    `${BASE}/manager/tasks${qs ? `?${qs}` : ""}`,
+  );
+  return res.tasks || [];
+}
+
+export async function getManagerTask(taskId: string): Promise<{
+  task: ManagerTask;
+  events: ManagerTaskEvent[];
+  queuedFollowUpCount?: number;
+  queuedFollowUps?: string[];
+}> {
+  return get(`${BASE}/manager/tasks/${encodeURIComponent(taskId)}`);
+}
+
+export async function getManagerTaskLogs(
+  taskId: string,
+  limit = 50,
+): Promise<{ taskId: string; status: ManagerTaskStatus; events: ManagerTaskEvent[] }> {
+  return get(
+    `${BASE}/manager/tasks/${encodeURIComponent(taskId)}/logs?limit=${limit}`,
+  );
+}
+
+export async function spawnManagerTask(
+  payload: SpawnManagerTaskRequest,
+): Promise<{ success: boolean; task: ManagerTask }> {
+  return post(`${BASE}/manager/tasks/spawn`, payload);
+}
+
+export type WorkerSendMode = "steer" | "queue";
+
+export async function sendManagerTaskMessage(
+  taskId: string,
+  message: string,
+  options?: {
+    mode?: WorkerSendMode;
+    model?: string;
+    reasoningEffort?: string;
+    timeoutSecs?: number;
+  },
+): Promise<{
+  success: boolean;
+  delivery: string;
+  queuePosition?: number;
+  task?: ManagerTask;
+}> {
+  return post(`${BASE}/manager/tasks/${encodeURIComponent(taskId)}/send`, {
+    message,
+    mode: options?.mode ?? "steer",
+    ...(options?.model ? { model: options.model } : {}),
+    ...(options?.reasoningEffort
+      ? { reasoningEffort: options.reasoningEffort }
+      : {}),
+    ...(options?.timeoutSecs ? { timeoutSecs: options.timeoutSecs } : {}),
+  });
+}
+
+export async function guideManagerTask(
+  taskId: string,
+  message: string,
+): Promise<{ success: boolean; delivery: string }> {
+  return post(`${BASE}/manager/tasks/${encodeURIComponent(taskId)}/guide`, {
+    message,
+  });
+}
+
+export async function stopManagerTask(
+  taskId: string,
+): Promise<{
+  success: boolean;
+  aborted: boolean;
+  clearedQueuedCount?: number;
+  task: ManagerTask;
+}> {
+  return post(`${BASE}/manager/tasks/${encodeURIComponent(taskId)}/stop`, {});
+}
+
+export async function retryManagerTask(
+  taskId: string,
+  payload?: {
+    prompt?: string;
+    model?: string;
+    reasoningEffort?: string;
+    timeoutSecs?: number;
+  },
+): Promise<{ success: boolean; delivery: string; task: ManagerTask }> {
+  return post(
+    `${BASE}/manager/tasks/${encodeURIComponent(taskId)}/retry`,
+    payload ?? {},
+  );
+}
+
+export async function archiveManagerTask(
+  taskId: string,
+  cleanupWorktree = false,
+): Promise<{ success: boolean; worktreeRemoved: boolean; task: ManagerTask }> {
+  return post(`${BASE}/manager/tasks/${encodeURIComponent(taskId)}/archive`, {
+    cleanupWorktree,
+  });
+}
+
+export async function archiveFinishedManagerTasks(payload?: {
+  providerId?: string;
+  cleanupWorktree?: boolean;
+}): Promise<{
+  success: boolean;
+  archivedCount: number;
+  worktreesRemoved: number;
+  taskIds: string[];
+}> {
+  return post(`${BASE}/manager/tasks/archive-finished`, payload ?? {});
+}
+
+export async function deleteManagerTask(
+  taskId: string,
+  options?: { force?: boolean; cleanupWorktree?: boolean },
+): Promise<{ success: boolean; taskId: string; worktreeRemoved: boolean }> {
+  const params = new URLSearchParams();
+  if (options?.force) params.set("force", "true");
+  if (options?.cleanupWorktree) params.set("cleanup_worktree", "true");
+  const suffix = params.toString() ? `?${params.toString()}` : "";
+  return del(`${BASE}/manager/tasks/${encodeURIComponent(taskId)}${suffix}`);
+}
+
+export async function answerManagerTask(
+  taskId: string,
+  payload: { optionIndex?: number; answer?: string },
+): Promise<{ success: boolean; choice: string; delivery: string }> {
+  return post(
+    `${BASE}/manager/tasks/${encodeURIComponent(taskId)}/answer`,
+    payload,
+  );
+}
+
+export async function listManagerLocalSessions(
+  adapter?: string,
+  limit = 20,
+): Promise<{ sessions: LocalCliSessionEntry[]; warnings: string[] }> {
+  const search = new URLSearchParams({ limit: String(limit) });
+  if (adapter) search.set("adapter", adapter);
+  return get(`${BASE}/manager/local-sessions?${search.toString()}`);
+}
+
+export async function adoptManagerLocalSession(payload: {
+  externalSessionId: string;
+  adapter: string;
+  runnerId?: string;
+  workDir?: string;
+  name?: string;
+  providerId?: string;
+}): Promise<{ success: boolean; task: ManagerTask }> {
+  return post(`${BASE}/manager/tasks/adopt`, payload);
+}
+
+export async function listManagerDevices(): Promise<ManagedDeviceInfo[]> {
+  const res = await get<{ devices: ManagedDeviceInfo[] }>(
+    `${BASE}/manager/devices`,
+  );
+  return res.devices || [];
 }

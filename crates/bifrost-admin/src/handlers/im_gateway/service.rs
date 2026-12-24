@@ -3,8 +3,6 @@ use super::*;
 pub(super) const IMAGE_ONLY_AGENT_PROMPT: &str = "请理解这张图片，并根据图片内容回答。";
 pub(super) const MAX_AGENT_ATTACHMENTS_PER_MESSAGE: usize = 6;
 pub(super) const MAX_AGENT_REPLY_IMAGE_BYTES: u64 = 10 * 1024 * 1024;
-/// Fallback for providers that do not publish a file-size capability.
-pub(super) const MAX_AGENT_REPLY_ATTACHMENT_BYTES: u64 = 30 * 1024 * 1024;
 pub(super) const MAX_FEISHU_REFERENCED_FILE_BYTES: u64 = 100 * 1024 * 1024;
 pub(super) const MAX_FEISHU_REFERENCED_TOTAL_FILE_BYTES: u64 = 250 * 1024 * 1024;
 const FEISHU_DRY_RUN_FILE_ENV: &str = "BIFROST_FEISHU_DRY_RUN_FILE";
@@ -483,6 +481,7 @@ struct ProviderEventPipeline {
 
 pub struct ImGatewayService {
     pub(super) data_dir: PathBuf,
+    pub(super) proxy_port: Option<u16>,
     pub provider_store: Arc<ImProviderStore>,
     pub target_store: Arc<ImTargetStore>,
     pub route_store: Arc<ImRouteStore>,
@@ -494,6 +493,9 @@ pub struct ImGatewayService {
     pub outbox_store: Arc<crate::im_gateway::ImOutboxStore>,
     pub group_context_store: Arc<ImGroupContextStore>,
     pub feishu_group_permission_store: Arc<crate::im_gateway::FeishuGroupPermissionStore>,
+    pub manager_store: Arc<crate::im_gateway::ImManagerStore>,
+    pub manager_callbacks: Arc<manager::ManagerCallbackDispatcher>,
+    pub active_manager_workers: Arc<manager::ActiveManagerWorkers>,
     pub connection_manager: Arc<ImConnectionManager>,
     pub agent_config_store: Arc<ImAgentConfigStore>,
     pub agent_session_manager: Arc<ImAgentSessionManager>,
@@ -512,7 +514,7 @@ impl ImGatewayService {
         Self::new_with_agent_proxy_port(data_dir, None)
     }
 
-    pub fn new_with_agent_proxy_port(data_dir: &std::path::Path, _proxy_port: Option<u16>) -> Self {
+    pub fn new_with_agent_proxy_port(data_dir: &std::path::Path, proxy_port: Option<u16>) -> Self {
         // Store agent config under data_dir/agent/ for unified directory structure
         let agent_data_dir = data_dir.join("agent");
         let _ = std::fs::create_dir_all(&agent_data_dir);
@@ -531,8 +533,24 @@ impl ImGatewayService {
         let schedule_store = Arc::new(ImScheduleStore::new(data_dir));
         let scheduler = Arc::new(ImScheduler::new());
         let target_store = Arc::new(ImTargetStore::new(data_dir));
+        let manager_store = Arc::new(crate::im_gateway::ImManagerStore::new(data_dir));
+        if !crate::worker_runtime::im_gateway::is_im_gateway_worker_process() {
+            match manager_store.reconcile_interrupted_tasks(now_ms()) {
+                Ok(count) if count > 0 => {
+                    info!(
+                        reconciled_tasks = count,
+                        "reconciled interrupted Agent Manager worker tasks from previous runtime"
+                    );
+                }
+                Ok(_) => {}
+                Err(error) => {
+                    warn!(error = %error, "failed to reconcile interrupted Agent Manager tasks");
+                }
+            }
+        }
         Self {
             data_dir: data_dir.to_path_buf(),
+            proxy_port,
             provider_store: Arc::new(ImProviderStore::new(data_dir)),
             target_store,
             route_store: Arc::new(ImRouteStore::new(data_dir)),
@@ -546,6 +564,9 @@ impl ImGatewayService {
             feishu_group_permission_store: Arc::new(
                 crate::im_gateway::FeishuGroupPermissionStore::new(data_dir),
             ),
+            manager_store,
+            manager_callbacks: Arc::new(manager::ManagerCallbackDispatcher::new()),
+            active_manager_workers: Arc::new(manager::ActiveManagerWorkers::new()),
             connection_manager: Arc::new(ImConnectionManager::new_with_data_dir(data_dir)),
             agent_config_store,
             agent_session_manager: Arc::new(ImAgentSessionManager::new(
@@ -621,8 +642,14 @@ impl ImGatewayService {
         let external_cli_config_store = Arc::clone(&self.external_cli_config_store);
         let queue_manager = Arc::clone(&self.queue_manager);
         let progress_registry = Arc::clone(&self.progress_registry);
+        let manager_context = EventLoopManagerContext {
+            data_dir: self.data_dir.clone(),
+            proxy_port: self.proxy_port,
+            manager_store: Arc::clone(&self.manager_store),
+            service: None,
+        };
         let task = tokio::spawn(async move {
-            run_event_loop(
+            run_event_loop_with_options(
                 rx,
                 client,
                 provider,
@@ -641,6 +668,10 @@ impl ImGatewayService {
                 external_cli_config_store,
                 queue_manager,
                 progress_registry,
+                EventLoopOptions {
+                    send_online_notification: true,
+                    manager_context: Some(manager_context),
+                },
             )
             .await;
         });

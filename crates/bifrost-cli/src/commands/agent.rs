@@ -21,6 +21,9 @@ pub fn handle_agent_command(
         AgentCommands::Run {
             message,
             runner,
+            cwd,
+            model,
+            effort,
             session,
             new,
             output_dir,
@@ -31,6 +34,9 @@ pub fn handle_agent_command(
             AgentRunOptions {
                 message: &message,
                 runner,
+                cwd,
+                model,
+                effort,
                 session,
                 new_conversation: new,
                 output_dir,
@@ -40,8 +46,224 @@ pub fn handle_agent_command(
         AgentCommands::Guide {
             message,
             session,
+            task,
             json,
-        } => handle_agent_guide(host, port, &session, &message, json),
+        } => {
+            if let Some(task_id) = task {
+                super::agent_manager::handle_agent_guide_task(host, port, &task_id, &message, json)
+            } else {
+                let session = session.unwrap_or_default();
+                handle_agent_guide(host, port, &session, &message, json)
+            }
+        }
+        AgentCommands::Spawn {
+            prompt,
+            name,
+            runner,
+            model,
+            effort,
+            cwd,
+            worktree,
+            branch,
+            device,
+            provider,
+            parent_session,
+            receive_id_type,
+            receive_id,
+            reply_to,
+            thread_id,
+            silent,
+            no_notify,
+            timeout_secs,
+            json,
+        } => super::agent_manager::handle_agent_spawn(
+            host,
+            port,
+            super::agent_manager::SpawnCommandArgs {
+                prompt,
+                name,
+                runner,
+                model,
+                effort,
+                cwd,
+                worktree,
+                branch,
+                device,
+                provider,
+                parent_session,
+                receive_id_type,
+                receive_id,
+                reply_to,
+                thread_id,
+                silent,
+                no_notify,
+                timeout_secs,
+                raw_json: json,
+            },
+        ),
+        AgentCommands::List {
+            provider,
+            parent_session,
+            status,
+            include_archived,
+            limit,
+            json,
+        } => super::agent_manager::handle_agent_list(
+            host,
+            port,
+            provider,
+            parent_session,
+            status,
+            include_archived,
+            limit,
+            json,
+        ),
+        AgentCommands::Status { task_id, json } => {
+            super::agent_manager::handle_agent_status(host, port, &task_id, json)
+        }
+        AgentCommands::Logs {
+            task_id,
+            limit,
+            json,
+        } => super::agent_manager::handle_agent_logs(host, port, &task_id, limit, json),
+        AgentCommands::Send {
+            task_id,
+            message,
+            mode,
+            queue,
+            model,
+            effort,
+            timeout_secs,
+            json,
+        } => {
+            let effective_mode = if queue { "queue" } else { mode.as_str() };
+            super::agent_manager::handle_agent_send(
+                host,
+                port,
+                &task_id,
+                &message,
+                effective_mode,
+                model,
+                effort,
+                timeout_secs,
+                json,
+            )
+        }
+        AgentCommands::Stop { task_id, json } => {
+            super::agent_manager::handle_agent_stop(host, port, &task_id, json)
+        }
+        AgentCommands::Retry {
+            task_id,
+            prompt,
+            model,
+            effort,
+            timeout_secs,
+            json,
+        } => super::agent_manager::handle_agent_retry(
+            host,
+            port,
+            &task_id,
+            prompt,
+            model,
+            effort,
+            timeout_secs,
+            json,
+        ),
+        AgentCommands::Archive {
+            task_id,
+            all_finished,
+            provider,
+            cleanup_worktree,
+            json,
+        } => {
+            if all_finished {
+                super::agent_manager::handle_agent_archive_finished(
+                    host,
+                    port,
+                    provider,
+                    cleanup_worktree,
+                    json,
+                )
+            } else {
+                let task_id = task_id.unwrap_or_default();
+                super::agent_manager::handle_agent_archive(
+                    host,
+                    port,
+                    &task_id,
+                    cleanup_worktree,
+                    json,
+                )
+            }
+        }
+        AgentCommands::Delete {
+            task_id,
+            force,
+            cleanup_worktree,
+            json,
+        } => super::agent_manager::handle_agent_delete(
+            host,
+            port,
+            &task_id,
+            force,
+            cleanup_worktree,
+            json,
+        ),
+        AgentCommands::Wait {
+            task_id,
+            timeout_secs,
+            json,
+        } => super::agent_manager::handle_agent_wait(host, port, &task_id, timeout_secs, json),
+        AgentCommands::Ask {
+            task_id,
+            question,
+            options,
+            json,
+        } => super::agent_manager::handle_agent_ask(host, port, &task_id, &question, options, json),
+        AgentCommands::Answer {
+            task_id,
+            option_index,
+            answer,
+            json,
+        } => super::agent_manager::handle_agent_answer(
+            host,
+            port,
+            &task_id,
+            option_index,
+            answer,
+            json,
+        ),
+        AgentCommands::Sessions {
+            adapter,
+            limit,
+            json,
+        } => super::agent_manager::handle_agent_sessions(host, port, adapter, limit, json),
+        AgentCommands::Adopt {
+            external_session_id,
+            adapter,
+            runner,
+            cwd,
+            name,
+            provider,
+            parent_session,
+            json,
+        } => super::agent_manager::handle_agent_adopt(
+            host,
+            port,
+            &external_session_id,
+            &adapter,
+            runner,
+            cwd,
+            name,
+            provider,
+            parent_session,
+            json,
+        ),
+        AgentCommands::Devices { json } => {
+            super::agent_manager::handle_agent_devices(host, port, json)
+        }
+        AgentCommands::Workspaces { provider, json } => {
+            super::agent_manager::handle_agent_workspaces(host, port, provider, json)
+        }
         AgentCommands::ExternalRunnerWorker => {
             bifrost_admin::im_gateway::external_cli::run_worker_stdio()
                 .map_err(bifrost_core::BifrostError::Config)
@@ -142,6 +364,9 @@ fn handle_agent_guide(
 struct AgentRunOptions<'a> {
     message: &'a str,
     runner: Option<String>,
+    cwd: Option<PathBuf>,
+    model: Option<String>,
+    effort: Option<String>,
     session: Option<String>,
     new_conversation: bool,
     output_dir: Option<PathBuf>,
@@ -152,6 +377,9 @@ fn handle_agent_run(host: &str, port: u16, options: AgentRunOptions<'_>) -> Resu
     let AgentRunOptions {
         message,
         runner,
+        cwd,
+        model,
+        effort,
         session,
         new_conversation,
         output_dir,
@@ -188,6 +416,27 @@ fn handle_agent_run(host: &str, port: u16, options: AgentRunOptions<'_>) -> Resu
     });
     if let Some(ref session_key) = session_key {
         body["sessionKey"] = json!(session_key);
+    }
+    if let Some(ref cwd) = cwd {
+        body["workDir"] = json!(cwd.display().to_string());
+    }
+    let mut adapter_cfg = serde_json::Map::new();
+    if let Some(m) = model
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        adapter_cfg.insert("model".to_string(), json!(m));
+    }
+    if let Some(e) = effort
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        adapter_cfg.insert("reasoningEffort".to_string(), json!(e));
+    }
+    if !adapter_cfg.is_empty() {
+        body["adapterConfig"] = Value::Object(adapter_cfg);
     }
 
     // Execute the run via streaming endpoint
@@ -646,6 +895,9 @@ mod tests {
         let opts = AgentRunOptions {
             message: "   ",
             runner: Some("test-runner".to_string()),
+            cwd: None,
+            model: None,
+            effort: None,
             session: None,
             new_conversation: false,
             output_dir: None,
@@ -707,6 +959,9 @@ mod tests {
         let opts = AgentRunOptions {
             message: "Hello",
             runner: Some("test-runner".to_string()),
+            cwd: Some(PathBuf::from("/tmp")),
+            model: Some("gpt-5.4".to_string()),
+            effort: Some("high".to_string()),
             session: Some("test-session".to_string()),
             new_conversation: false,
             output_dir: None,
@@ -728,6 +983,9 @@ mod tests {
         let opts = AgentRunOptions {
             message: "Hello",
             runner: Some("test-runner".to_string()),
+            cwd: None,
+            model: None,
+            effort: None,
             session: None,
             new_conversation: false,
             output_dir: None,

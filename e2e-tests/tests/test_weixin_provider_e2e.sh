@@ -501,7 +501,7 @@ request("/providers", {
     "app_secret": "mock-token",
     "owner_open_id": "owner@im.wechat",
     "event_connection_enabled": True,
-    "agent_config": {"runner": "weixin-native-e2e", "work_dir": repo_dir},
+    "agent_config": {"runner": "weixin-native-e2e", "work_dir": repo_dir, "mode": "direct"},
 })
 provider = request("/providers/weixin-native-e2e", None, "GET")
 assert provider["base_url"] == f"http://127.0.0.1:{weixin_port}", provider
@@ -509,7 +509,7 @@ request("/providers/weixin-native-e2e/connect")
 PY
 
 for _ in $(seq 1 400); do
-  VIDEO_COUNT="$(python3 - "$WEIXIN_REQUEST_LOG" <<'PY'
+  FINAL_TEXT_COUNT="$(python3 - "$WEIXIN_REQUEST_LOG" <<'PY'
 import json
 import pathlib
 import sys
@@ -521,19 +521,39 @@ else:
     print(sum(
         1 for record in records
         if record["path"].endswith("/ilink/bot/sendmessage")
-        and record["body"]["msg"].get("item_list", [{}])[0].get("type") == 5
+        and record["body"]["msg"].get("item_list", [{}])[0].get("type") == 1
+        and "WEIXIN_NATIVE_E2E_FINAL" in record["body"]["msg"].get("item_list", [{}])[0].get("text_item", {}).get("text", "")
     ))
 PY
 )"
-  [[ "$VIDEO_COUNT" -ge 1 ]] && break
+  [[ "$FINAL_TEXT_COUNT" -ge 1 ]] && break
   sleep 0.1
 done
-[[ "$VIDEO_COUNT" -ge 1 ]] || {
-  echo "[weixin-provider] native agent flow did not emit expected messages" >&2
+[[ "$FINAL_TEXT_COUNT" -ge 1 ]] || {
+  echo "[weixin-provider] native agent flow did not emit final text message" >&2
   cat "$WEIXIN_REQUEST_LOG" >&2 || true
   tail -160 "$BIFROST_LOG" >&2 || true
   exit 1
 }
+
+# Mentioning local file paths in agent reply text must NOT auto-upload or auto-send
+# files/images/videos; agents explicitly invoke `bifrost im send` on demand.
+python3 - "$WEIXIN_REQUEST_LOG" <<'PY'
+import json
+import pathlib
+import sys
+records = [json.loads(line) for line in pathlib.Path(sys.argv[1]).read_text(encoding="utf-8").splitlines() if line.strip()]
+uploads = [record for record in records if record["path"].endswith("/ilink/bot/getuploadurl")]
+assert len(uploads) == 0, f"unexpected auto-uploads before explicit bifrost im send: {uploads}"
+PY
+
+"$BIFROST_BIN" -H 127.0.0.1 -p "$BIFROST_PORT" im send weixin-native-e2e \
+  --receive-id-type open_id \
+  --receive-id "owner@im.wechat" \
+  --image "$TEST_DIR/weixin-e2e-chart.png" \
+  --file "$TEST_DIR/weixin-e2e-report.md" \
+  --file "$TEST_DIR/weixin-e2e-video.mp4" \
+  --format json >/dev/null
 
 python3 - "$WEIXIN_REQUEST_LOG" "$TEST_DIR" <<'PY'
 import base64
@@ -560,13 +580,16 @@ statuses = [record["body"]["status"] for record in typing]
 assert statuses[0] == 1 and statuses[-1] == 2, statuses
 assert statuses.count(1) >= 2, statuses
 
-messages = [
+all_messages = [
     record["body"]["msg"] for record in records
     if record["path"].endswith("/ilink/bot/sendmessage")
-    and record["body"]["msg"].get("run_id")
+]
+messages = [
+    message for message in all_messages
+    if message.get("run_id")
 ]
 item_types = [message["item_list"][0]["type"] for message in messages]
-for required in [11, 12, 1, 2, 4, 5]:
+for required in [11, 12, 1]:
     assert required in item_types, (required, item_types, messages)
 run_ids = {message.get("run_id") for message in messages}
 assert None not in run_ids and len(run_ids) == 1, run_ids
@@ -575,12 +598,16 @@ assert len(client_ids) == len(set(client_ids)), client_ids
 assert item_types.index(11) < item_types.index(12) < item_types.index(1), item_types
 assert all(message["message_state"] == 2 for message in messages), messages
 
+all_item_types = [message["item_list"][0]["type"] for message in all_messages]
+for required in [2, 4, 5]:
+    assert required in all_item_types, (required, all_item_types, all_messages)
+
 text_message = next(message for message in messages if message["item_list"][0]["type"] == 1)
 rendered_text = text_message["item_list"][0]["text_item"]["text"]
 assert "WEIXIN_NATIVE_E2E_FINAL\n\nWEIXIN_NATIVE_E2E_SECOND_LINE" in rendered_text, text_message
-file_message = next(message for message in messages if message["item_list"][0]["type"] == 4)
+file_message = next(message for message in all_messages if message["item_list"][0]["type"] == 4)
 assert file_message["item_list"][0]["file_item"]["file_name"] == "weixin-e2e-report.md", file_message
-video_message = next(message for message in messages if message["item_list"][0]["type"] == 5)
+video_message = next(message for message in all_messages if message["item_list"][0]["type"] == 5)
 assert video_message["item_list"][0]["video_item"]["video_size"] > 0, video_message
 
 cancel_index = next(

@@ -25,6 +25,7 @@ This directory is the complete English documentation index for Bifrost, mirrorin
 - [Proxy protocols, accounts and certificates](./rules/proxy-setup) — HTTP, SOCKS5, HTTPS, Shadowsocks, Trojan, Hysteria 2, TUIC v5, and WireGuard setup and CAs
 - [Policy Center](./rules/policy-center) — Device account issuance, protocol/account routing, sing-box rule sets, and local QUIC diagnostics
 - [Client remote administration guide](./client-admin) — Manage another Bifrost directly over its Admin API, including the dedicated HTTPS admin listener
+- [IM Agent Manager guide](./agent-manager) — Per-provider Manager mode, isolated workspaces, async worker progress cards, Git worktrees, and cross-device dispatch
 - [Agent Skill installation guide](./agent-skill) — Install Bifrost Agent Skills and understand the Client vs. Remote Invoke boundary
 - [Breakpoint user guide](./breakpoint) — Pause, inspect, edit, and resume matched HTTP requests and responses
 - [Request replay guide](./replay) — Request collections, history, and rule-aware replay

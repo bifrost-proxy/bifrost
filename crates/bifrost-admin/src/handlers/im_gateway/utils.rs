@@ -688,13 +688,43 @@ pub(super) fn apply_provider_patch(provider: &mut ImProviderConfig, patch: &serd
         if agent_config_value.is_null() {
             provider.agent_config = None;
         } else if let Some(agent_config_obj) = agent_config_value.as_object() {
-            let agent_config = provider.agent_config.get_or_insert(ImProviderAgentConfig {
-                runner: None,
-                work_dir: None,
-                base_instructions: None,
-                developer_instructions: None,
-                user_instructions: None,
-            });
+            let agent_config = provider
+                .agent_config
+                .get_or_insert_with(ImProviderAgentConfig::default);
+            if let Some(mode_value) = agent_config_obj.get("mode") {
+                if mode_value.is_null() {
+                    agent_config.mode = None;
+                } else if let Some(raw_mode) = mode_value.as_str() {
+                    if let Some(parsed_mode) =
+                        crate::im_gateway::types::ImProviderAgentMode::parse(raw_mode)
+                    {
+                        agent_config.mode = Some(parsed_mode);
+                    }
+                }
+            }
+            apply_provider_agent_config_string(
+                &mut agent_config.manager_workspace,
+                agent_config_obj.get("manager_workspace"),
+            );
+            if let Some(concurrency_value) = agent_config_obj.get("manager_max_concurrency") {
+                if concurrency_value.is_null() {
+                    agent_config.manager_max_concurrency = None;
+                } else if let Some(value) = concurrency_value.as_u64() {
+                    let clamped = (value as usize).clamp(
+                        crate::im_gateway::types::MIN_MANAGER_MAX_CONCURRENCY,
+                        crate::im_gateway::types::MAX_MANAGER_MAX_CONCURRENCY,
+                    );
+                    agent_config.manager_max_concurrency = Some(clamped);
+                }
+            }
+            if let Some(show_card_value) = agent_config_obj.get("manager_show_worker_progress_card")
+            {
+                if show_card_value.is_null() {
+                    agent_config.manager_show_worker_progress_card = None;
+                } else if let Some(value) = show_card_value.as_bool() {
+                    agent_config.manager_show_worker_progress_card = Some(value);
+                }
+            }
             if let Some(runner_value) = agent_config_obj.get("runner") {
                 if runner_value.is_null() {
                     agent_config.runner = None;
@@ -724,19 +754,31 @@ pub(super) fn apply_provider_patch(provider: &mut ImProviderConfig, patch: &serd
                 &mut agent_config.user_instructions,
                 agent_config_obj.get("user_instructions"),
             );
-            if agent_config.work_dir.is_none()
-                && agent_config.runner.is_none()
-                && agent_config.base_instructions.is_none()
-                && agent_config.developer_instructions.is_none()
-                && agent_config.user_instructions.is_none()
-            {
-                provider.agent_config = None;
-            }
         }
     }
     normalize_provider_base_url(provider);
     normalize_provider_agent_config(provider);
     provider.updated_at = now_ms();
+}
+
+pub(super) fn persist_provider_agent_mode(
+    provider_store: &Arc<ImProviderStore>,
+    provider_id: &str,
+    mode: crate::im_gateway::types::ImProviderAgentMode,
+) -> Result<ImProviderConfig, String> {
+    let Some(mut provider) = provider_store.get(provider_id) else {
+        return Err(format!("provider '{provider_id}' not found"));
+    };
+    let agent_config = provider
+        .agent_config
+        .get_or_insert_with(ImProviderAgentConfig::default);
+    agent_config.mode = Some(mode);
+    normalize_provider_agent_config(&mut provider);
+    provider.updated_at = now_ms();
+    provider_store
+        .update(provider.clone())
+        .map_err(|error| error.to_string())?;
+    Ok(provider)
 }
 
 pub(super) fn persist_provider_agent_work_dir(
@@ -758,13 +800,9 @@ pub(super) fn persist_provider_agent_work_dir(
         return;
     };
 
-    let agent_config = provider.agent_config.get_or_insert(ImProviderAgentConfig {
-        runner: None,
-        work_dir: None,
-        base_instructions: None,
-        developer_instructions: None,
-        user_instructions: None,
-    });
+    let agent_config = provider
+        .agent_config
+        .get_or_insert_with(ImProviderAgentConfig::default);
     if agent_config.work_dir.as_deref() == Some(work_dir) {
         return;
     }
@@ -794,13 +832,9 @@ pub(super) fn persist_provider_agent_runner(
         return;
     };
 
-    let agent_config = provider.agent_config.get_or_insert(ImProviderAgentConfig {
-        runner: None,
-        work_dir: None,
-        base_instructions: None,
-        developer_instructions: None,
-        user_instructions: None,
-    });
+    let agent_config = provider
+        .agent_config
+        .get_or_insert_with(ImProviderAgentConfig::default);
     if agent_config.runner.as_ref() == Some(&runner) {
         return;
     }
@@ -819,6 +853,19 @@ pub(super) fn normalize_provider_agent_config(provider: &mut ImProviderConfig) {
     let Some(agent_config) = provider.agent_config.as_mut() else {
         return;
     };
+    agent_config.manager_workspace = agent_config
+        .manager_workspace
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .filter(|value| crate::im_gateway::validate_custom_manager_workspace(value).is_ok())
+        .map(ToString::to_string);
+    if let Some(concurrency) = agent_config.manager_max_concurrency {
+        agent_config.manager_max_concurrency = Some(concurrency.clamp(
+            crate::im_gateway::types::MIN_MANAGER_MAX_CONCURRENCY,
+            crate::im_gateway::types::MAX_MANAGER_MAX_CONCURRENCY,
+        ));
+    }
     agent_config.work_dir = agent_config
         .work_dir
         .as_deref()
@@ -843,7 +890,11 @@ pub(super) fn normalize_provider_agent_config(provider: &mut ImProviderConfig) {
         .map(str::trim)
         .filter(|value| !value.is_empty())
         .map(ToString::to_string);
-    if agent_config.work_dir.is_none()
+    if agent_config.mode.is_none()
+        && agent_config.manager_workspace.is_none()
+        && agent_config.manager_max_concurrency.is_none()
+        && agent_config.manager_show_worker_progress_card.is_none()
+        && agent_config.work_dir.is_none()
         && agent_config.runner.is_none()
         && agent_config.base_instructions.is_none()
         && agent_config.developer_instructions.is_none()

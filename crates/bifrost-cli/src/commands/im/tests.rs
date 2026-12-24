@@ -2192,3 +2192,130 @@ fn target_add_requires_ids_rejects_unknown_flags_and_has_defaults() {
     .to_string()
     .contains("unknown im target add option"));
 }
+
+#[test]
+fn provider_add_and_update_parse_manager_mode_and_workspace_options() {
+    let added = parse_provider_add_args(
+        "feishu-mgr",
+        &[
+            "--type".into(),
+            "feishu".into(),
+            "--runner".into(),
+            "Codex".into(),
+            "--mode".into(),
+            "manager".into(),
+            "--manager-workspace".into(),
+            "/tmp/custom-ws".into(),
+            "--manager-max-concurrency".into(),
+            "6".into(),
+            "--show-worker-progress-card".into(),
+            "false".into(),
+        ],
+    )
+    .expect("parse add args")
+    .into_create_body();
+    assert_eq!(added["agent_config"]["mode"], "manager");
+    assert_eq!(added["agent_config"]["manager_workspace"], "/tmp/custom-ws");
+    assert_eq!(added["agent_config"]["manager_max_concurrency"], 6);
+    assert_eq!(
+        added["agent_config"]["manager_show_worker_progress_card"],
+        false
+    );
+
+    assert!(parse_provider_add_args("bad", &["--mode".into(), "bogus".into()]).is_err());
+    assert!(
+        parse_provider_add_args("bad", &["--manager-max-concurrency".into(), "abc".into()])
+            .is_err()
+    );
+    assert!(parse_provider_add_args(
+        "bad",
+        &["--show-worker-progress-card".into(), "maybe".into()]
+    )
+    .is_err());
+
+    let updated = parse_provider_update_args(&[
+        "--mode".into(),
+        "direct".into(),
+        "--manager-workspace".into(),
+        "".into(),
+        "--manager-max-concurrency".into(),
+        "8".into(),
+        "--show-worker-progress-card".into(),
+        "true".into(),
+    ])
+    .expect("parse update args");
+    assert_eq!(updated["agent_config"]["mode"], "direct");
+    assert!(updated["agent_config"]["manager_workspace"].is_null());
+    assert_eq!(updated["agent_config"]["manager_max_concurrency"], 8);
+    assert_eq!(
+        updated["agent_config"]["manager_show_worker_progress_card"],
+        true
+    );
+
+    assert!(parse_provider_update_args(&["--mode".into(), "invalid".into()]).is_err());
+    assert!(parse_provider_update_args(&["--manager-max-concurrency".into(), "x".into()]).is_err());
+    assert!(
+        parse_provider_update_args(&["--show-worker-progress-card".into(), "x".into()]).is_err()
+    );
+
+    print_provider_list(&serde_json::json!([
+        {
+            "id": "feishu-mgr",
+            "provider_type": "feishu",
+            "enabled": true,
+            "event_connection_enabled": true,
+            "app_id": "cli_1234567890",
+            "agent_config": { "mode": "manager" }
+        },
+        {
+            "id": "feishu-direct",
+            "provider_type": "feishu",
+            "enabled": false,
+            "event_connection_enabled": false,
+            "app_id": "short",
+            "agent_config": { "mode": "direct" }
+        }
+    ]));
+}
+
+#[test]
+fn parse_send_args_supports_post_and_post_file_parts() {
+    let dir = tempfile::tempdir().unwrap();
+    let post_file = dir.path().join("bubble.md");
+    std::fs::write(&post_file, "**from file**").unwrap();
+
+    let parsed = parse_send_args(&[
+        "feishu-main".into(),
+        "--chat-id".into(),
+        "oc_1".into(),
+        "--post".into(),
+        "**inline** `post`".into(),
+        "--post-file".into(),
+        post_file.display().to_string(),
+    ])
+    .expect("parse --post and --post-file");
+    assert_eq!(parsed.parts.len(), 2);
+    assert!(matches!(parsed.parts[0], ImSendPartArg::Post(ref s) if s == "**inline** `post`"));
+    assert!(matches!(parsed.parts[1], ImSendPartArg::PostFile(_)));
+
+    let caps = json!({
+        "parts": {
+            "post": { "support": "native" }
+        }
+    });
+    let parts = prepare_send_parts("127.0.0.1", 1, "feishu-main", &parsed, &caps)
+        .expect("build post parts");
+    assert_eq!(parts.len(), 2);
+    assert_eq!(
+        parts[0],
+        json!({ "type": "post", "text": "**inline** `post`" })
+    );
+    assert_eq!(parts[1], json!({ "type": "post", "text": "**from file**" }));
+    assert_eq!(upload_mime_type("file", "demo.mp4"), "video/mp4");
+    assert_eq!(upload_mime_type("file", "clip.mov"), "video/quicktime");
+    assert_eq!(upload_mime_type("file", "clip.webm"), "video/webm");
+    assert_eq!(
+        upload_mime_type("file", "doc.pdf"),
+        "application/octet-stream"
+    );
+}

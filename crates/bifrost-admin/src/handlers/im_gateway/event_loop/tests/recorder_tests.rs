@@ -755,6 +755,7 @@ async fn exercise_external_runner_control_flow_with_progress(
             progress_registry: &service.progress_registry,
             event_store: &service.event_store,
             group_context_store: &service.group_context_store,
+            manager_context: None,
         },
         ExternalCliChatInput {
             message_text: "run the terminal notification test".to_string(),
@@ -772,6 +773,7 @@ async fn exercise_external_runner_control_flow_with_progress(
             reset_group_context: false,
             thread_anchor_message_id: None,
             thread_fallback_message: None,
+            priority_worker_task_id: None,
         },
     )
     .await;
@@ -865,6 +867,7 @@ async fn external_runner_topic_commands_finalize_the_binding() {
                 progress_registry: &service.progress_registry,
                 event_store: &service.event_store,
                 group_context_store: &service.group_context_store,
+                manager_context: None,
             },
             ExternalCliChatInput {
                 message_text: command.to_string(),
@@ -880,6 +883,7 @@ async fn external_runner_topic_commands_finalize_the_binding() {
                 reset_group_context: false,
                 thread_anchor_message_id: None,
                 thread_fallback_message: None,
+                priority_worker_task_id: None,
             },
         )
         .await;
@@ -1070,6 +1074,7 @@ for line in sys.stdin:
             progress_registry: &service.progress_registry,
             event_store: &service.event_store,
             group_context_store: &service.group_context_store,
+            manager_context: None,
         },
         ExternalCliChatInput {
             message_text: "continue from the card".to_string(),
@@ -1087,6 +1092,7 @@ for line in sys.stdin:
             reset_group_context: false,
             thread_anchor_message_id: Some("source-card".to_string()),
             thread_fallback_message: None,
+            priority_worker_task_id: None,
         },
     )
     .await;
@@ -1225,6 +1231,7 @@ for line in sys.stdin:
             progress_registry: &service.progress_registry,
             event_store: &service.event_store,
             group_context_store: &service.group_context_store,
+            manager_context: None,
         },
         ExternalCliChatInput {
             message_text: "run Traex in this topic".to_string(),
@@ -1242,6 +1249,7 @@ for line in sys.stdin:
             reset_group_context: false,
             thread_anchor_message_id: None,
             thread_fallback_message: None,
+            priority_worker_task_id: None,
         },
     )
     .await;

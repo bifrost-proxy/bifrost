@@ -112,6 +112,16 @@ const knownPages = new Map(
       },
     ],
     [
+      "docs/agent-manager.md",
+      {
+        target: "reference/agent-manager.md",
+        section: "core",
+        title: "IM Agent Manager",
+        description: "Provider 级管家模式、隔离工作区、后台 Worker 调度、飞书富文本气泡与进度卡、Git Worktree 与跨设备派发指南。",
+        order: 117,
+      },
+    ],
+    [
       "docs/agent-skill.md",
       {
         target: "reference/agent-skill.md",
@@ -430,6 +440,16 @@ const knownEnglishPages = new Map(
         title: "Client Remote Administration",
         description: "Configure targets, authenticate, and manage another Bifrost directly through its Admin API.",
         order: 115,
+      },
+    ],
+    [
+      "docs-en/agent-manager.md",
+      {
+        target: "en/reference/agent-manager.md",
+        section: "core",
+        title: "IM Agent Manager",
+        description: "Per-provider Manager mode, isolated workspaces, background workers, Feishu post bubbles & progress cards, Git worktrees, and cross-device dispatch.",
+        order: 117,
       },
     ],
     [

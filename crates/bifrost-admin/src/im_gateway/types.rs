@@ -124,22 +124,63 @@ fn normalize_weixin_base_url_with_loopback(base_url: Option<&str>, allow_loopbac
     normalize_weixin_base_url(base_url)
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+pub const DEFAULT_MANAGER_MAX_CONCURRENCY: usize = 4;
+pub const MIN_MANAGER_MAX_CONCURRENCY: usize = 1;
+pub const MAX_MANAGER_MAX_CONCURRENCY: usize = 16;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ImProviderAgentMode {
+    #[default]
+    Manager,
+    Direct,
+}
+
+impl ImProviderAgentMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Manager => "manager",
+            Self::Direct => "direct",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "manager" | "agent_manager" | "agent-manager" => Some(Self::Manager),
+            "direct" | "bot" => Some(Self::Direct),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ImProviderAgentConfig {
+    /// Working mode for this provider: `manager` (default) or `direct`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<ImProviderAgentMode>,
+    /// Optional custom isolated workspace directory for Agent Manager mode.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manager_workspace: Option<String>,
+    /// Maximum concurrent background workers allowed for this provider's Manager.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manager_max_concurrency: Option<usize>,
+    /// Whether spawned workers post and update Feishu/IM progress cards (default true).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manager_show_worker_progress_card: Option<bool>,
     /// Provider-specific IM runner override. Empty inherits the global Agent runner.
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub runner: Option<AgentRunnerMode>,
-    /// Provider-specific default working directory for agent sessions.
-    #[serde(skip_serializing_if = "Option::is_none")]
+    /// Provider-specific default working directory for agent sessions (or default worker repo dir in Manager mode).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub work_dir: Option<String>,
     /// Provider-specific base/system instructions override.
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub base_instructions: Option<String>,
     /// Provider-specific developer instructions override.
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub developer_instructions: Option<String>,
     /// Provider-specific user instructions override.
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub user_instructions: Option<String>,
 }
 
@@ -170,6 +211,35 @@ pub struct ImProviderConfig {
     pub created_at: u64,
     #[serde(default)]
     pub updated_at: u64,
+}
+
+impl ImProviderConfig {
+    /// Effective working mode for this provider; defaults to Agent Manager mode.
+    pub fn effective_agent_mode(&self) -> ImProviderAgentMode {
+        self.agent_config
+            .as_ref()
+            .and_then(|cfg| cfg.mode)
+            .unwrap_or_default()
+    }
+
+    pub fn is_manager_mode(&self) -> bool {
+        self.effective_agent_mode() == ImProviderAgentMode::Manager
+    }
+
+    pub fn effective_manager_max_concurrency(&self) -> usize {
+        self.agent_config
+            .as_ref()
+            .and_then(|cfg| cfg.manager_max_concurrency)
+            .unwrap_or(DEFAULT_MANAGER_MAX_CONCURRENCY)
+            .clamp(MIN_MANAGER_MAX_CONCURRENCY, MAX_MANAGER_MAX_CONCURRENCY)
+    }
+
+    pub fn effective_show_worker_progress_card(&self) -> bool {
+        self.agent_config
+            .as_ref()
+            .and_then(|cfg| cfg.manager_show_worker_progress_card)
+            .unwrap_or(true)
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -906,6 +976,25 @@ impl<'de> Deserialize<'de> for ImMention {
     }
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImDocCommentContext {
+    pub file_token: String,
+    pub file_type: String,
+    pub comment_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notice_type: Option<String>,
+    #[serde(default)]
+    pub is_mentioned: bool,
+    #[serde(default)]
+    pub is_whole: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub to_open_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quote: Option<String>,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ImEventMessage {
     #[serde(default)]
@@ -932,6 +1021,8 @@ pub struct ImEventMessage {
     pub parent_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thread_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub doc_comment: Option<ImDocCommentContext>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

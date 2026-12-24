@@ -453,6 +453,8 @@ pub(super) async fn run_command(
     let mut turn_has_side_effects = false;
     let mut stop_request_id = None::<u64>;
     let mut stop_deadline = None::<std::pin::Pin<Box<tokio::time::Sleep>>>;
+    let mut pending_user_input = None::<PendingAppServerUserInput>;
+    let mut user_input_deadline = None::<std::pin::Pin<Box<tokio::time::Sleep>>>;
 
     while !terminal {
         tokio::select! {
@@ -464,6 +466,60 @@ pub(super) async fn run_command(
                 record_stdout_line(&mut stdout_bytes, &line);
                 let frame: serde_json::Value = serde_json::from_str(&line)
                     .map_err(|error| format!("parse app-server frame failed: {error}; line={line}"))?;
+                if let (Some(method), Some(req_id)) = (
+                    frame.get("method").and_then(serde_json::Value::as_str),
+                    frame.get("id").filter(|id| !id.is_null()),
+                ) {
+                    if method == "item/tool/requestUserInput" {
+                        if let (Some(tx), Some(prompt)) = (
+                            progress_tx.as_ref(),
+                            extract_user_input_prompt_from_frame(&frame),
+                        ) {
+                            if let Some(prev) = pending_user_input.take() {
+                                let _ = respond_to_app_server_request(
+                                    &mut stdin,
+                                    &prev.req_id,
+                                    "item/tool/requestUserInput",
+                                )
+                                .await;
+                            }
+                            let event = ExternalCliProgressEvent {
+                                event_type: ExternalCliProgressEventType::Status,
+                                title: Some("waiting_user_input".to_string()),
+                                content: prompt.question.clone(),
+                                raw: serde_json::json!({
+                                    "kind": USER_INPUT_REQUEST_EVENT_KIND,
+                                    "promptId": prompt.prompt_id,
+                                    "questionId": prompt.question_id,
+                                    "header": prompt.header,
+                                    "question": prompt.question,
+                                    "options": prompt.options,
+                                }),
+                            };
+                            let _ = tx.try_send(event.clone());
+                            events.push(event);
+                            pending_user_input = Some(PendingAppServerUserInput {
+                                prompt_id: prompt.prompt_id,
+                                req_id: req_id.clone(),
+                                question_id: prompt.question_id,
+                            });
+                            user_input_deadline = Some(Box::pin(sleep(Duration::from_secs(
+                                user_input_timeout_secs(),
+                            ))));
+                            continue;
+                        }
+                    }
+                    if let Err(error) =
+                        respond_to_app_server_request(&mut stdin, req_id, method).await
+                    {
+                        tracing::warn!(
+                            method = method,
+                            error = %error,
+                            "failed to respond to app-server server request"
+                        );
+                    }
+                    continue;
+                }
                 if let Some(id) = frame.get("id").and_then(serde_json::Value::as_u64) {
                     if stop_request_id == Some(id) {
                         if let Some(error) = frame.get("error") {
@@ -666,6 +722,39 @@ pub(super) async fn run_command(
                     ));
                     continue;
                 }
+                if let Some(pending) = pending_user_input.as_ref() {
+                    let resolved_answer =
+                        extract_user_input_answer_for_prompt(&command.message, &pending.prompt_id);
+                    if let Some(answer_text) = resolved_answer {
+                        let pending = pending_user_input.take().expect("checked pending");
+                        user_input_deadline = None;
+                        let response = build_user_input_jsonrpc_response(
+                            &pending.req_id,
+                            &pending.question_id,
+                            &answer_text,
+                        );
+                        match write_jsonrpc_frame(&mut stdin, &response).await {
+                            Ok(()) => {
+                                let _ = command.ack_tx.send(ExternalCliGuideResult {
+                                    guide_id: command.guide_id,
+                                    accepted: true,
+                                    thread_id: Some(thread_id.clone()),
+                                    turn_id: Some(turn_id.clone()),
+                                    reason: None,
+                                });
+                            }
+                            Err(error) => {
+                                let _ = command.ack_tx.send(rejected_guide(
+                                    command.guide_id,
+                                    Some(thread_id.clone()),
+                                    Some(turn_id.clone()),
+                                    error,
+                                ));
+                            }
+                        }
+                        continue;
+                    }
+                }
                 next_request_id = next_request_id.saturating_add(1);
                 let request_id = next_request_id;
                 let params = build_turn_steer_request(
@@ -735,6 +824,24 @@ pub(super) async fn run_command(
                             error,
                         ));
                     }
+                }
+            }
+            _ = async {
+                if let Some(deadline) = user_input_deadline.as_mut() {
+                    deadline.await;
+                }
+            }, if user_input_deadline.is_some() => {
+                user_input_deadline = None;
+                if let Some(pending) = pending_user_input.take() {
+                    let timeout_resp = serde_json::json!({
+                        "jsonrpc": "2.0",
+                        "id": pending.req_id,
+                        "error": {
+                            "code": -32601,
+                            "message": "Timed out waiting for user input on IM card; continue or ask the user in a normal chat message."
+                        }
+                    });
+                    let _ = write_jsonrpc_frame(&mut stdin, &timeout_resp).await;
                 }
             }
             _ = wait_for_stop_marker(stop_marker_path.clone()), if stop_request_id.is_none() => {
@@ -1236,6 +1343,196 @@ async fn send_jsonrpc_notification(
     .await
 }
 
+pub const USER_INPUT_REQUEST_EVENT_KIND: &str = "user_input_request";
+pub const USER_INPUT_ANSWER_PREFIX: &str = "__BIFROST_USER_INPUT_ANSWER__:";
+const DEFAULT_USER_INPUT_TIMEOUT_SECS: u64 = 600;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AppServerUserInputOption {
+    pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AppServerUserInputPrompt {
+    pub prompt_id: String,
+    pub question_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub header: Option<String>,
+    pub question: String,
+    #[serde(default)]
+    pub options: Vec<AppServerUserInputOption>,
+}
+
+struct PendingAppServerUserInput {
+    prompt_id: String,
+    req_id: serde_json::Value,
+    question_id: String,
+}
+
+fn user_input_timeout_secs() -> u64 {
+    std::env::var("BIFROST_EXTERNAL_CLI_USER_INPUT_TIMEOUT_SECS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|v| *v > 0)
+        .map(|v| v.min(3600))
+        .unwrap_or(DEFAULT_USER_INPUT_TIMEOUT_SECS)
+}
+
+pub fn format_user_input_answer_guide(prompt_id: &str, answer: &str) -> String {
+    format!("{USER_INPUT_ANSWER_PREFIX}{prompt_id}\n{answer}")
+}
+
+pub fn parse_user_input_request_event(
+    event: &ExternalCliProgressEvent,
+) -> Option<AppServerUserInputPrompt> {
+    if event.raw.get("kind").and_then(serde_json::Value::as_str)
+        != Some(USER_INPUT_REQUEST_EVENT_KIND)
+    {
+        return None;
+    }
+    serde_json::from_value(event.raw.clone()).ok()
+}
+
+fn extract_user_input_prompt_from_frame(
+    frame: &serde_json::Value,
+) -> Option<AppServerUserInputPrompt> {
+    let first = frame
+        .get("params")
+        .and_then(|p| p.get("questions"))
+        .and_then(serde_json::Value::as_array)?
+        .first()?;
+    let question_id = first
+        .get("id")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|v| !v.is_empty())?
+        .to_string();
+    let question = first
+        .get("question")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .unwrap_or(&question_id)
+        .to_string();
+    let header = first
+        .get("header")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .map(ToString::to_string);
+    let options = first
+        .get("options")
+        .and_then(serde_json::Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|item| {
+                    let label = item
+                        .get("label")
+                        .and_then(serde_json::Value::as_str)
+                        .map(str::trim)
+                        .filter(|v| !v.is_empty())?
+                        .to_string();
+                    let description = item
+                        .get("description")
+                        .and_then(serde_json::Value::as_str)
+                        .map(str::trim)
+                        .filter(|v| !v.is_empty())
+                        .map(ToString::to_string);
+                    Some(AppServerUserInputOption { label, description })
+                })
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    let short = &uuid::Uuid::new_v4().simple().to_string()[..10];
+    Some(AppServerUserInputPrompt {
+        prompt_id: format!("uir_{short}"),
+        question_id,
+        header,
+        question,
+        options,
+    })
+}
+
+fn extract_user_input_answer_for_prompt(message: &str, active_prompt_id: &str) -> Option<String> {
+    if let Some(rest) = message.strip_prefix(USER_INPUT_ANSWER_PREFIX) {
+        let (pid, answer) = rest.split_once('\n')?;
+        if pid.trim() == active_prompt_id {
+            return Some(answer.trim().to_string());
+        }
+        return None;
+    }
+    let trimmed = message.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_string())
+}
+
+fn build_user_input_jsonrpc_response(
+    req_id: &serde_json::Value,
+    question_id: &str,
+    answer: &str,
+) -> serde_json::Value {
+    serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": req_id,
+        "result": {
+            "answers": {
+                question_id: {
+                    "answers": [answer]
+                }
+            }
+        }
+    })
+}
+
+async fn respond_to_app_server_request(
+    stdin: &mut tokio::process::ChildStdin,
+    req_id: &serde_json::Value,
+    method: &str,
+) -> Result<(), String> {
+    let response = build_app_server_request_rejection(req_id, method);
+    tracing::warn!(
+        method = method,
+        request_id = %req_id,
+        "rejecting unsupported headless app-server server request to avoid turn deadlock"
+    );
+    write_jsonrpc_frame(stdin, &response).await
+}
+
+fn build_app_server_request_rejection(
+    req_id: &serde_json::Value,
+    method: &str,
+) -> serde_json::Value {
+    let message = match method {
+        "item/tool/requestUserInput" => {
+            "Interactive AskUserQuestion/requestUserInput tool is unavailable in headless IM mode; ask the user directly in your normal chat reply instead."
+        }
+        other => {
+            return serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "error": {
+                    "code": -32601,
+                    "message": format!(
+                        "Headless Bifrost app-server client does not support server request '{other}'"
+                    )
+                }
+            });
+        }
+    };
+    serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": req_id,
+        "error": {
+            "code": -32601,
+            "message": message
+        }
+    })
+}
+
 async fn write_jsonrpc_frame(
     stdin: &mut tokio::process::ChildStdin,
     frame: &serde_json::Value,
@@ -1720,6 +2017,30 @@ fn string_or_string_array(value: &serde_json::Value) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn app_server_rejects_server_requests_including_request_user_input() {
+        let ui_resp =
+            build_app_server_request_rejection(&serde_json::json!(0), "item/tool/requestUserInput");
+        assert_eq!(ui_resp["jsonrpc"], "2.0");
+        assert_eq!(ui_resp["id"], 0);
+        assert_eq!(ui_resp["error"]["code"], -32601);
+        assert!(ui_resp["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("AskUserQuestion"));
+
+        let other_resp = build_app_server_request_rejection(
+            &serde_json::json!("req-7"),
+            "item/commandExecution/requestApproval",
+        );
+        assert_eq!(other_resp["id"], "req-7");
+        assert_eq!(other_resp["error"]["code"], -32601);
+        assert!(other_resp["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("item/commandExecution/requestApproval"));
+    }
 
     #[cfg(unix)]
     #[tokio::test]
@@ -3092,6 +3413,134 @@ for line in sys.stdin:
         assert!(!ACTIVE_RUNS.contains_key("mock-app-server-run"));
         assert!(!ACTIVE_SESSIONS.contains_key(session_key));
         assert!(live_guide::active_handle(session_key).is_none());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn mock_app_server_bridges_request_user_input_and_resumes_same_turn() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp_dir = tempfile::tempdir().unwrap();
+        let executable = temp_dir.path().join("mock-traex-uir");
+        std::fs::write(
+            &executable,
+            r#"#!/usr/bin/env python3
+import json
+import sys
+
+def send(value):
+    print(json.dumps(value, separators=(",", ":")), flush=True)
+
+for line in sys.stdin:
+    frame = json.loads(line)
+    method = frame.get("method")
+    request_id = frame.get("id")
+    if method == "initialize":
+        send({"jsonrpc":"2.0","id":request_id,"result":{}})
+    elif method == "thread/start":
+        send({"jsonrpc":"2.0","method":"thread/started","params":{"thread":{"id":"thread-uir"}}})
+        send({"jsonrpc":"2.0","id":request_id,"result":{"thread":{"id":"thread-uir"}}})
+    elif method == "turn/start":
+        send({"jsonrpc":"2.0","id":request_id,"result":{"turn":{"id":"turn-uir"}}})
+        send({
+            "jsonrpc":"2.0",
+            "id":0,
+            "method":"item/tool/requestUserInput",
+            "params":{
+                "threadId":"thread-uir",
+                "turnId":"turn-uir",
+                "itemId":"call_uir_1",
+                "questions":[{
+                    "id":"q_scope",
+                    "header":"删除范围",
+                    "question":"具体删除哪一组技能？",
+                    "options":[
+                        {"label":"只删 2 个工作流技能","description":"保留其余技能"},
+                        {"label":"全部删除","description":"删除全部"}
+                    ]
+                }]
+            }
+        })
+    elif method is None and request_id == 0:
+        answers = frame["result"]["answers"]["q_scope"]["answers"]
+        chosen = answers[0]
+        send({
+            "jsonrpc":"2.0",
+            "method":"item/completed",
+            "params":{
+                "threadId":"thread-uir",
+                "turnId":"turn-uir",
+                "item":{"id":"msg-uir","type":"agentMessage","text":f"USER_CHOSE:{chosen}"}
+            }
+        })
+        send({
+            "jsonrpc":"2.0",
+            "method":"turn/completed",
+            "params":{"threadId":"thread-uir","turn":{"id":"turn-uir","status":"completed"}}
+        })
+"#,
+        )
+        .unwrap();
+        let mut permissions = std::fs::metadata(&executable).unwrap().permissions();
+        permissions.set_mode(0o755);
+        std::fs::set_permissions(&executable, permissions).unwrap();
+
+        let mut req = request(TRAEX_ADAPTER);
+        req.adapter_config.transport = Some(ExternalCliTransport::AppServer);
+        req.adapter_config.executable = Some(executable.display().to_string());
+        let session_key = "mock-app-server-uir-session";
+        let (progress_tx, mut progress_rx) = mpsc::channel(EXTERNAL_CLI_PROGRESS_CHANNEL_CAPACITY);
+        let run_task = tokio::spawn({
+            let stop_marker = temp_dir.path().join("stop");
+            async move {
+                run_command(
+                    "mock-app-server-uir-run",
+                    Some(session_key),
+                    &req,
+                    "help me clean skills".to_string(),
+                    stop_marker,
+                    Some(progress_tx),
+                )
+                .await
+            }
+        });
+
+        let mut uir_prompt = None;
+        for _ in 0..80 {
+            if let Ok(Some(ev)) = timeout(Duration::from_millis(100), progress_rx.recv()).await {
+                if let Some(prompt) = parse_user_input_request_event(&ev) {
+                    uir_prompt = Some(prompt);
+                    break;
+                }
+            }
+        }
+        let prompt = uir_prompt.expect("expected user_input_request progress event");
+        assert_eq!(prompt.question_id, "q_scope");
+        assert_eq!(prompt.header.as_deref(), Some("删除范围"));
+        assert_eq!(prompt.options.len(), 2);
+
+        let ack = request_session_guide(
+            session_key,
+            "uir-ack-1".to_string(),
+            format_user_input_answer_guide(&prompt.prompt_id, "只删 2 个工作流技能"),
+        )
+        .await;
+        assert!(ack.accepted, "expected user input answer accepted: {ack:?}");
+
+        let output = timeout(Duration::from_secs(10), run_task)
+            .await
+            .expect("turn completed after answering requestUserInput")
+            .unwrap()
+            .unwrap();
+        assert_eq!(output.status, ExternalCliRunStatus::Succeeded);
+        assert!(
+            output.events.iter().any(|ev| {
+                ev.event_type == ExternalCliProgressEventType::AssistantFinal
+                    && ev.content.contains("USER_CHOSE:只删 2 个工作流技能")
+            }),
+            "unexpected events: {:?}",
+            output.events
+        );
     }
 
     #[cfg(unix)]

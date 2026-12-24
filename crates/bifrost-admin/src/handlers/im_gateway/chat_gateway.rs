@@ -142,7 +142,9 @@ fn bound_web_im_progress_target(
                 .as_deref()
                 .map(str::trim)
                 .filter(|value| !value.is_empty())?;
-            if build_session_key(&provider.id, Some(owner_open_id)) != session_key {
+            let canonical_key = build_session_key(&provider.id, Some(owner_open_id));
+            let direct_key = format!("direct:{canonical_key}");
+            if canonical_key != session_key && direct_key != session_key {
                 return None;
             }
             Some(BoundWebImProgressTarget {
@@ -5593,6 +5595,7 @@ mod coverage_boost {
                 base_instructions: None,
                 developer_instructions: None,
                 user_instructions: None,
+                ..Default::default()
             }),
             created_at: 0,
             updated_at: 0,

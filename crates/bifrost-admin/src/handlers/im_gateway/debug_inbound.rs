@@ -428,6 +428,7 @@ async fn inject_mock_inbound(
             root_id: body.root_id,
             parent_id: body.parent_id,
             thread_id: body.thread_id,
+            doc_comment: None,
         }),
         received_at: now_ms(),
         raw_digest: Some("mock_inbound".to_string()),
@@ -491,6 +492,12 @@ fn ensure_mock_event_sink(
     let external_cli_config_store = service.external_cli_config_store.clone();
     let queue_manager = service.queue_manager.clone();
     let progress_registry = service.progress_registry.clone();
+    let manager_context = EventLoopManagerContext {
+        data_dir: service.data_dir.clone(),
+        proxy_port: service.proxy_port,
+        manager_store: Arc::clone(&service.manager_store),
+        service: Some(Arc::clone(service)),
+    };
     tokio::spawn(async move {
         run_event_loop_with_options(
             rx,
@@ -513,6 +520,7 @@ fn ensure_mock_event_sink(
             progress_registry,
             EventLoopOptions {
                 send_online_notification: false,
+                manager_context: Some(manager_context),
             },
         )
         .await;
