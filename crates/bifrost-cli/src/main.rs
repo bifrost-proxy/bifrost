@@ -216,6 +216,7 @@ fn run_cli_main_with_parser(parse_cli: impl FnOnce() -> Cli) {
     // tray helper in this process and never return. Must run before clap
     // parsing and logging init (the tray installs its own tracing subscriber).
     commands::tray::run_if_tray_process();
+    commands::remote_automation::run_if_cua_helper_process();
 
     install_panic_hook();
     init_crypto_provider();
@@ -247,7 +248,7 @@ fn run_cli_main_with_parser(parse_cli: impl FnOnce() -> Cli) {
     }
 
     let is_detached_daemon_child = commands::is_detached_daemon_child_process();
-    let is_daemon_mode = matches!(&cli.command, Some(Commands::Start { daemon: true, .. }))
+    let is_daemon_mode = matches!(&cli.command, Some(Commands::Start(args)) if args.daemon)
         && !is_detached_daemon_child;
 
     let is_client_mode =
@@ -285,8 +286,8 @@ fn run_cli_main_with_parser(parse_cli: impl FnOnce() -> Cli) {
 
     if should_run_update_notice(std::io::stdout().is_terminal(), cli.command.as_ref()) {
         match &cli.command {
-            Some(Commands::Start { daemon: false, .. }) => spawn_update_check_notice(),
-            Some(Commands::Start { daemon: true, .. }) => {}
+            Some(Commands::Start(args)) if !args.daemon => spawn_update_check_notice(),
+            Some(Commands::Start(_)) => {}
             _ => check_and_print_update_notice(),
         }
     }
@@ -306,40 +307,41 @@ fn run_cli_main_with_parser(parse_cli: impl FnOnce() -> Cli) {
         Some(Commands::AppIconWorker { path, output }) => {
             bifrost_admin::run_app_icon_worker(&path, &output).map_err(BifrostError::Config)
         }
-        Some(Commands::Start {
-            ref listeners,
-            port,
-            host,
-            socks5_port,
-            daemon,
-            skip_cert_check,
-            ref access_mode,
-            ref whitelist,
-            allow_lan,
-            ref proxy_user,
-            intercept,
-            no_intercept,
-            ref intercept_exclude,
-            ref intercept_include,
-            ref app_intercept_exclude,
-            ref app_intercept_include,
-            unsafe_ssl,
-            super_performance_mode,
-            process_attribution,
-            enable_badge_injection,
-            disable_badge_injection,
-            no_disconnect_on_config_change,
-            ref rules,
-            ref rules_file,
-            system_proxy,
-            no_system_proxy,
-            ref proxy_bypass,
-            cli_proxy,
-            ref cli_proxy_no_proxy,
-            yes,
-            #[cfg(not(target_os = "linux"))]
-            no_tray,
-        }) => {
+        Some(Commands::Start(start_args)) => {
+            let cli::StartCommandArgs {
+                ref listeners,
+                port,
+                host,
+                socks5_port,
+                daemon,
+                skip_cert_check,
+                ref access_mode,
+                ref whitelist,
+                allow_lan,
+                ref proxy_user,
+                intercept,
+                no_intercept,
+                ref intercept_exclude,
+                ref intercept_include,
+                ref app_intercept_exclude,
+                ref app_intercept_include,
+                unsafe_ssl,
+                super_performance_mode,
+                process_attribution,
+                enable_badge_injection,
+                disable_badge_injection,
+                no_disconnect_on_config_change,
+                ref rules,
+                ref rules_file,
+                system_proxy,
+                no_system_proxy,
+                ref proxy_bypass,
+                cli_proxy,
+                ref cli_proxy_no_proxy,
+                yes,
+                #[cfg(not(target_os = "linux"))]
+                no_tray,
+            } = *start_args;
             let effective_port = port.unwrap_or(cli.port);
             let effective_host = host.clone().unwrap_or_else(|| {
                 if listeners.enabled() && cli.host == "0.0.0.0" {
@@ -467,39 +469,40 @@ fn run_cli_main_with_parser(parse_cli: impl FnOnce() -> Cli) {
         Some(Commands::Config { action }) => {
             handle_config_command(action, "127.0.0.1", get_effective_port(cli.port))
         }
-        Some(Commands::Search {
-            keyword,
-            interactive,
-            limit,
-            format,
-            url,
-            headers,
-            body,
-            req_header,
-            res_header,
-            req_body,
-            res_body,
-            status,
-            method,
-            host,
-            path,
-            protocol,
-            content_type,
-            domain,
-            listener_port,
-            no_color,
-            max_scan,
-            max_results,
-            req_json,
-            res_json,
-            req_header_eq,
-            res_header_eq,
-            since,
-            until,
-            latest,
-            include,
-            max_body,
-        }) => {
+        Some(Commands::Search(search_args)) => {
+            let cli::SearchCommandArgs {
+                keyword,
+                interactive,
+                limit,
+                format,
+                url,
+                headers,
+                body,
+                req_header,
+                res_header,
+                req_body,
+                res_body,
+                status,
+                method,
+                host,
+                path,
+                protocol,
+                content_type,
+                domain,
+                listener_port,
+                no_color,
+                max_scan,
+                max_results,
+                req_json,
+                res_json,
+                req_header_eq,
+                res_header_eq,
+                since,
+                until,
+                latest,
+                include,
+                max_body,
+            } = *search_args;
             let is_interactive = interactive
                 || (keyword.is_none() && std::io::stdin().is_terminal() && format == "table");
             let (inc_req_body, inc_res_body, inc_req_hdr, inc_res_hdr) =
@@ -639,7 +642,7 @@ fn run_cli_main_with_parser(parse_cli: impl FnOnce() -> Cli) {
                 std::process::exit(exit_code);
             }
         },
-        Some(Commands::Traffic { action }) => match action {
+        Some(Commands::Traffic { action }) => match *action {
             TrafficCommands::List {
                 port,
                 limit,

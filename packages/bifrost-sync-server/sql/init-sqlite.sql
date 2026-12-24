@@ -110,6 +110,8 @@ CREATE TABLE IF NOT EXISTS bifrost_remote_invoke_grants (
   grant_mode            TEXT NOT NULL DEFAULT 'once',
   grant_scope           TEXT NOT NULL DEFAULT 'remote_query',
   file_access           TEXT NOT NULL DEFAULT 'none',
+  computer_use          TEXT NOT NULL DEFAULT 'none',
+  browser_use           TEXT NOT NULL DEFAULT 'none',
   ssh_key_id            TEXT NOT NULL DEFAULT '',
   ssh_key_fingerprint   TEXT NOT NULL DEFAULT '',
   status                TEXT NOT NULL DEFAULT 'active',

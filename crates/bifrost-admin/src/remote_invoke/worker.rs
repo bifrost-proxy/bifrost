@@ -44,9 +44,9 @@ use super::stream_emit;
 use super::types::{
     build_registration_signature_payload, decrypt_encrypted_payload_without_aad,
     decrypt_remote_command_payload, derive_call_session_key, derive_open_call_session_key,
-    encrypt_encrypted_payload_counter, grant_mode_ttl_ms, scope_allows_command,
-    verify_encrypted_payload_counter_nonce, AuthMethod, CallInfo, CallStatus, CallerInfo,
-    ClientCallExitRequest, ClientCallFrameRequest, ClientCallStreamFrameRequest,
+    encrypt_encrypted_payload_counter, grant_mode_ttl_ms, scope_allows_command_with_automation,
+    verify_encrypted_payload_counter_nonce, AuthMethod, AutomationScope, CallInfo, CallStatus,
+    CallerInfo, ClientCallExitRequest, ClientCallFrameRequest, ClientCallStreamFrameRequest,
     ClientHeartbeatRequest, ClientRegistrationChallengeRequest, ClientRegistrationRequest,
     CommandKind, CommandSummary, DiscoverySession, EncryptedEnvelope, EncryptedPayload,
     EnvelopeAad, FileAccessScope, FrameDirection, GrantDecision, GrantDecisionRequest, GrantInfo,
@@ -941,6 +941,33 @@ impl RemoteInvokeWorker {
         requested_interactive_allowed: Option<bool>,
         requested_stdin_allowed: Option<bool>,
     ) -> Result<Value> {
+        self.approve_pairing_with_automation(
+            pairing_id,
+            grant_mode,
+            requested_grant_scope,
+            requested_file_access,
+            None,
+            None,
+            requested_policy_binding,
+            requested_interactive_allowed,
+            requested_stdin_allowed,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn approve_pairing_with_automation(
+        &self,
+        pairing_id: &str,
+        grant_mode: GrantMode,
+        requested_grant_scope: Option<GrantScope>,
+        requested_file_access: Option<FileAccessScope>,
+        requested_computer_use: Option<AutomationScope>,
+        requested_browser_use: Option<AutomationScope>,
+        requested_policy_binding: Option<Value>,
+        requested_interactive_allowed: Option<bool>,
+        requested_stdin_allowed: Option<bool>,
+    ) -> Result<Value> {
         let found = {
             let pairings = self.pending_pairings.read();
             pairings.contains_key(pairing_id)
@@ -1049,6 +1076,8 @@ impl RemoteInvokeWorker {
             grant_mode: Some(grant_mode),
             grant_scope: Some(shell_grant.grant_scope),
             file_access: Some(shell_grant.file_access),
+            computer_use: requested_computer_use,
+            browser_use: requested_browser_use,
             client_ephemeral_pub: Some(crypto_material.client_ephemeral_pub.clone()),
         };
 
@@ -1138,6 +1167,8 @@ impl RemoteInvokeWorker {
                 .and_then(|v| v.as_str())
                 .map(|s| s.to_string())
                 .or(caller_arch_from_pairing);
+            let computer_use = requested_computer_use.unwrap_or(AutomationScope::None);
+            let browser_use = requested_browser_use.unwrap_or(AutomationScope::None);
             let grant_info = GrantInfo {
                 grant_id: grant_id.clone(),
                 client_instance_id,
@@ -1147,6 +1178,8 @@ impl RemoteInvokeWorker {
                 grant_mode,
                 grant_scope: shell_grant.grant_scope,
                 file_access: shell_grant.file_access,
+                computer_use,
+                browser_use,
                 auth_method: AuthMethod::PairCode,
                 status: GrantStatus::Active,
                 first_authorized_at: now,
@@ -1184,6 +1217,8 @@ impl RemoteInvokeWorker {
                 &StoredGrantPolicy {
                     grant_scope: shell_grant.grant_scope,
                     file_access: shell_grant.file_access,
+                    computer_use,
+                    browser_use,
                     policy_binding: shell_grant.policy_binding.clone(),
                     shell_policy_set_version_snapshot: shell_grant
                         .shell_policy_set_version_snapshot,
@@ -1224,6 +1259,8 @@ impl RemoteInvokeWorker {
             grant_mode: None,
             grant_scope: None,
             file_access: None,
+            computer_use: None,
+            browser_use: None,
             client_ephemeral_pub: None,
         };
 
@@ -1957,6 +1994,31 @@ impl RemoteInvokeWorker {
         requested_interactive_allowed: Option<bool>,
         requested_stdin_allowed: Option<bool>,
     ) -> Result<Value> {
+        self.update_grant_with_automation(
+            grant_id,
+            requested_grant_scope,
+            requested_file_access,
+            None,
+            None,
+            requested_policy_binding,
+            requested_interactive_allowed,
+            requested_stdin_allowed,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn update_grant_with_automation(
+        &self,
+        grant_id: &str,
+        requested_grant_scope: Option<GrantScope>,
+        requested_file_access: Option<FileAccessScope>,
+        requested_computer_use: Option<AutomationScope>,
+        requested_browser_use: Option<AutomationScope>,
+        requested_policy_binding: Option<Value>,
+        requested_interactive_allowed: Option<bool>,
+        requested_stdin_allowed: Option<bool>,
+    ) -> Result<Value> {
         let existing = self
             .local_grants
             .read()
@@ -1976,11 +2038,15 @@ impl RemoteInvokeWorker {
             requested_interactive_allowed,
             requested_stdin_allowed,
         )?;
+        let computer_use = requested_computer_use.unwrap_or(existing.computer_use);
+        let browser_use = requested_browser_use.unwrap_or(existing.browser_use);
 
         let req = UpdateGrantRequest {
             client_instance_id: self.identity.instance_id.clone(),
             grant_scope: Some(updated_shell_grant.grant_scope),
             file_access: Some(updated_shell_grant.file_access),
+            computer_use: Some(computer_use),
+            browser_use: Some(browser_use),
         };
 
         let result = self.relay_client.update_grant(grant_id, &req).await?;
@@ -1998,6 +2064,8 @@ impl RemoteInvokeWorker {
             grant_mode: existing.grant_mode,
             grant_scope: updated_shell_grant.grant_scope,
             file_access: updated_shell_grant.file_access,
+            computer_use,
+            browser_use,
             auth_method: existing.auth_method,
             status: existing.status,
             first_authorized_at: existing.first_authorized_at,
@@ -2021,6 +2089,8 @@ impl RemoteInvokeWorker {
         });
         updated_info.policy_binding = updated_shell_grant.policy_binding.clone();
         updated_info.file_access = updated_shell_grant.file_access;
+        updated_info.computer_use = computer_use;
+        updated_info.browser_use = browser_use;
         updated_info.shell_policy_set_version_snapshot =
             updated_shell_grant.shell_policy_set_version_snapshot;
         updated_info.interactive_allowed = updated_shell_grant.interactive_allowed;
@@ -2040,6 +2110,8 @@ impl RemoteInvokeWorker {
             &StoredGrantPolicy {
                 grant_scope: updated_shell_grant.grant_scope,
                 file_access: updated_shell_grant.file_access,
+                computer_use,
+                browser_use,
                 policy_binding: updated_shell_grant.policy_binding.clone(),
                 shell_policy_set_version_snapshot: updated_shell_grant
                     .shell_policy_set_version_snapshot,
@@ -2322,6 +2394,10 @@ impl RemoteInvokeWorker {
                 if let Some(existing) = self.local_grants.read().get(&grant_id) {
                     preserve_existing_grant_runtime_state(&mut grant_info, existing);
                 }
+                {
+                    let stored = self.grant_policy.read();
+                    grant_info = apply_stored_grant_policy(grant_info, stored.get(&grant_id));
+                }
                 if has_usable_grant_crypto(&self.grant_crypto.read(), &grant_info) {
                     info!(grant_id = %grant_id, "grant crypto arrived after bounded wait; accepting grant");
                     self.persist_grant_info(&grant_id, &grant_info);
@@ -2549,6 +2625,8 @@ impl RemoteInvokeWorker {
             grant_mode,
             grant_scope: shell_grant.grant_scope,
             file_access: shell_grant.file_access,
+            computer_use: AutomationScope::None,
+            browser_use: AutomationScope::None,
             auth_method: AuthMethod::SshPublickey,
             status: GrantStatus::Active,
             first_authorized_at: now,
@@ -2586,6 +2664,8 @@ impl RemoteInvokeWorker {
             &StoredGrantPolicy {
                 grant_scope: shell_grant.grant_scope,
                 file_access: shell_grant.file_access,
+                computer_use: AutomationScope::None,
+                browser_use: AutomationScope::None,
                 policy_binding: shell_grant.policy_binding.clone(),
                 shell_policy_set_version_snapshot: shell_grant.shell_policy_set_version_snapshot,
                 interactive_allowed: shell_grant.interactive_allowed,
@@ -2846,7 +2926,7 @@ impl RemoteInvokeWorker {
 
         let active_ssh_key_for_repair = self.get_active_ssh_key().ok().flatten();
         let mut repaired_grant_info: Option<GrantInfo> = None;
-        let (grant_scope, file_access, caller_fp, ssh_fp) = {
+        let (grant_scope, file_access, computer_use, browser_use, caller_fp, ssh_fp) = {
             let mut grants = self.local_grants.write();
             grants
                 .get_mut(&grant_id)
@@ -2857,6 +2937,8 @@ impl RemoteInvokeWorker {
                     (
                         grant.grant_scope,
                         grant.file_access,
+                        grant.computer_use,
+                        grant.browser_use,
                         Some(grant.caller_fingerprint.clone()),
                         grant.ssh_key_fingerprint.clone(),
                     )
@@ -2906,10 +2988,16 @@ impl RemoteInvokeWorker {
             return;
         }
 
-        if !scope_allows_command(grant_scope, file_access, command_kind) {
+        if !scope_allows_command_with_automation(
+            grant_scope,
+            file_access,
+            computer_use,
+            browser_use,
+            command_kind,
+        ) {
             let reason = format!(
-                "grant scope {:?} / file_access {:?} does not allow command kind {:?}",
-                grant_scope, file_access, command_kind
+                "grant scope {:?} / file_access {:?} / computer_use {:?} / browser_use {:?} does not allow command kind {:?}",
+                grant_scope, file_access, computer_use, browser_use, command_kind
             );
             warn!(
                 call_id = %call_id,
@@ -2972,6 +3060,8 @@ impl RemoteInvokeWorker {
         command.caller_fingerprint = caller_fp.clone();
         command.ssh_fingerprint = ssh_fp.clone();
         command.file_access = file_access;
+        command.computer_use = computer_use;
+        command.browser_use = browser_use;
 
         if let Some(query) = &command.query {
             if command_kind == CommandKind::QueryReadonly
@@ -3118,6 +3208,8 @@ impl RemoteInvokeWorker {
                 caller_fingerprint: None,
                 ssh_fingerprint: None,
                 file_access: Default::default(),
+                computer_use: Default::default(),
+                browser_use: Default::default(),
             },
             source_ip: None,
             caller_display_name,
@@ -4595,6 +4687,14 @@ fn build_grant_info_from_grant_created(
         grant_mode,
         grant_scope,
         file_access,
+        computer_use: data
+            .get("computer_use")
+            .and_then(|v| serde_json::from_value(v.clone()).ok())
+            .unwrap_or_default(),
+        browser_use: data
+            .get("browser_use")
+            .and_then(|v| serde_json::from_value(v.clone()).ok())
+            .unwrap_or_default(),
         auth_method,
         status: GrantStatus::Active,
         first_authorized_at: authorized_at,
@@ -4709,6 +4809,14 @@ fn recover_grant_info_from_call_open(
         grant_mode: GrantMode::Permanent,
         grant_scope,
         file_access,
+        computer_use: data
+            .get("computer_use")
+            .and_then(|v| serde_json::from_value(v.clone()).ok())
+            .unwrap_or_default(),
+        browser_use: data
+            .get("browser_use")
+            .and_then(|v| serde_json::from_value(v.clone()).ok())
+            .unwrap_or_default(),
         auth_method: if active_ssh_key.is_some() {
             AuthMethod::SshPublickey
         } else {
@@ -4776,6 +4884,8 @@ fn apply_stored_grant_policy(
         } else {
             stored.file_access
         };
+        grant.computer_use = stored.computer_use;
+        grant.browser_use = stored.browser_use;
         grant.policy_binding = stored.policy_binding.clone();
         grant.shell_policy_set_version_snapshot = stored.shell_policy_set_version_snapshot;
         grant.interactive_allowed = stored.interactive_allowed;
@@ -4863,7 +4973,7 @@ mod tests {
         load_raw_config, save_raw_config, GrantMatch, RawConfig, RawGrantPolicy,
     };
     use crate::remote_invoke::ssh_keys::SshKeyStatus;
-    use crate::remote_invoke::types::{ShellExecMode, StdinMode};
+    use crate::remote_invoke::types::{scope_allows_command, ShellExecMode, StdinMode};
     use crate::state::AdminState;
     use base64::Engine;
     use bifrost_command::{CanonicalQueryCommand, SearchArgs};
@@ -4901,6 +5011,8 @@ mod tests {
             grant_mode: mode,
             grant_scope: GrantScope::RemoteQuery,
             file_access: Default::default(),
+            computer_use: Default::default(),
+            browser_use: Default::default(),
             auth_method: AuthMethod::PairCode,
             status: GrantStatus::Active,
             first_authorized_at: 1000,
@@ -4983,6 +5095,8 @@ mod tests {
             caller_fingerprint: None,
             ssh_fingerprint: None,
             file_access: Default::default(),
+            computer_use: Default::default(),
+            browser_use: Default::default(),
         };
 
         assert!(!command_accepts_stdin(&command));
@@ -5858,6 +5972,8 @@ mod tests {
             caller_fingerprint: None,
             ssh_fingerprint: None,
             file_access: Default::default(),
+            computer_use: Default::default(),
+            browser_use: Default::default(),
         };
 
         let summary = build_call_command_summary(
@@ -5896,6 +6012,8 @@ mod tests {
             caller_fingerprint: None,
             ssh_fingerprint: None,
             file_access: Default::default(),
+            computer_use: Default::default(),
+            browser_use: Default::default(),
         };
 
         let summary = build_call_command_summary(
@@ -5933,6 +6051,8 @@ mod tests {
             caller_fingerprint: None,
             ssh_fingerprint: None,
             file_access: Default::default(),
+            computer_use: Default::default(),
+            browser_use: Default::default(),
         };
 
         let summary = build_call_command_summary(
@@ -5972,6 +6092,8 @@ mod tests {
             caller_fingerprint: None,
             ssh_fingerprint: None,
             file_access: Default::default(),
+            computer_use: Default::default(),
+            browser_use: Default::default(),
         };
 
         let summary = build_call_command_summary(
@@ -6018,6 +6140,8 @@ mod tests {
             caller_fingerprint: None,
             ssh_fingerprint: None,
             file_access: Default::default(),
+            computer_use: Default::default(),
+            browser_use: Default::default(),
         };
 
         let summary = build_call_command_summary(None, &command, CommandKind::QueryReadonly);
@@ -6067,6 +6191,8 @@ mod tests {
                 caller_fingerprint: None,
                 ssh_fingerprint: None,
                 file_access: Default::default(),
+                computer_use: Default::default(),
+                browser_use: Default::default(),
             },
             source_ip: None,
             caller_display_name: Some("TestCaller".to_string()),
@@ -6345,6 +6471,8 @@ mod tests {
             grant_mode: GrantMode::Permanent,
             grant_scope: GrantScope::RemoteQuery,
             file_access: Default::default(),
+            computer_use: Default::default(),
+            browser_use: Default::default(),
             auth_method: AuthMethod::PairCode,
             status: GrantStatus::Active,
             first_authorized_at: 1000,
@@ -6578,6 +6706,8 @@ mod helper_tests {
             grant_mode: mode,
             grant_scope: GrantScope::RemoteQuery,
             file_access: FileAccessScope::None,
+            computer_use: Default::default(),
+            browser_use: Default::default(),
             auth_method: AuthMethod::PairCode,
             status: GrantStatus::Active,
             first_authorized_at: 1,
@@ -6606,6 +6736,8 @@ mod helper_tests {
         let stored = StoredGrantPolicy {
             grant_scope: GrantScope::RemoteShellExec,
             file_access: FileAccessScope::Read,
+            computer_use: AutomationScope::Observe,
+            browser_use: AutomationScope::Control,
             policy_binding: Some(serde_json::json!({"mode":"all"})),
             shell_policy_set_version_snapshot: Some(3),
             interactive_allowed: Some(true),
@@ -6615,6 +6747,8 @@ mod helper_tests {
         let updated = apply_stored_grant_policy(grant, Some(&stored));
         assert_eq!(updated.grant_scope, GrantScope::RemoteShellExec);
         assert_eq!(updated.file_access, FileAccessScope::Read);
+        assert_eq!(updated.computer_use, AutomationScope::Observe);
+        assert_eq!(updated.browser_use, AutomationScope::Control);
         assert_eq!(updated.policy_binding, stored.policy_binding);
         assert_eq!(
             updated.shell_policy_set_version_snapshot,
@@ -6915,6 +7049,8 @@ mod coverage_boost {
                 caller_fingerprint: None,
                 ssh_fingerprint: None,
                 file_access: Default::default(),
+                computer_use: Default::default(),
+                browser_use: Default::default(),
             },
             source_ip: None,
             caller_display_name: Some("TestCaller".to_string()),
@@ -7573,6 +7709,8 @@ mod coverage_boost {
             grant_mode: GrantMode::Permanent,
             grant_scope: GrantScope::RemoteQuery,
             file_access: FileAccessScope::None,
+            computer_use: Default::default(),
+            browser_use: Default::default(),
             auth_method: AuthMethod::SshPublickey,
             status: GrantStatus::Active,
             first_authorized_at: now_millis(),
@@ -7778,6 +7916,8 @@ mod coverage_boost {
             grant_mode: GrantMode::Permanent,
             grant_scope: GrantScope::RemoteQuery,
             file_access: FileAccessScope::None,
+            computer_use: Default::default(),
+            browser_use: Default::default(),
             auth_method: AuthMethod::PairCode,
             status: GrantStatus::Active,
             first_authorized_at: timestamp,
@@ -7968,6 +8108,8 @@ mod coverage_boost {
             grant_mode: GrantMode::Permanent,
             grant_scope: GrantScope::RemoteQuery,
             file_access: FileAccessScope::None,
+            computer_use: Default::default(),
+            browser_use: Default::default(),
             auth_method: AuthMethod::SshPublickey,
             status: GrantStatus::Active,
             first_authorized_at: now_millis(),
@@ -8010,6 +8152,8 @@ mod coverage_boost {
             grant_mode: GrantMode::Permanent,
             grant_scope: GrantScope::RemoteQuery,
             file_access: FileAccessScope::None,
+            computer_use: Default::default(),
+            browser_use: Default::default(),
             auth_method: AuthMethod::PairCode,
             status: GrantStatus::Active,
             first_authorized_at: now_millis(),
@@ -9014,6 +9158,8 @@ mod coverage_boost {
                 grant_mode: GrantMode::Permanent,
                 grant_scope: GrantScope::RemoteQuery,
                 file_access: FileAccessScope::None,
+                computer_use: Default::default(),
+                browser_use: Default::default(),
                 auth_method: AuthMethod::PairCode,
                 status: GrantStatus::Active,
                 first_authorized_at: now_millis(),

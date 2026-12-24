@@ -121,7 +121,7 @@ fn remote_call_idle_timeout_message(timeout_secs: u64) -> String {
     )
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct RemoteOptions {
     pub relay_url: String,
     pub client_id: Option<String>,
@@ -918,7 +918,7 @@ struct OpenCallTransportContext {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-enum CommandKind {
+pub(crate) enum CommandKind {
     #[serde(rename = "query.readonly")]
     QueryReadonly,
     #[serde(rename = "shell.exec")]
@@ -927,6 +927,10 @@ enum CommandKind {
     File,
     #[serde(rename = "power.mgmt")]
     PowerMgmt,
+    #[serde(rename = "computer.use")]
+    ComputerUse,
+    #[serde(rename = "browser.use")]
+    BrowserUse,
 }
 
 impl CommandKind {
@@ -936,6 +940,8 @@ impl CommandKind {
             Self::ShellExec => "shell.exec",
             Self::File => "file",
             Self::PowerMgmt => "power.mgmt",
+            Self::ComputerUse => "computer.use",
+            Self::BrowserUse => "browser.use",
         }
     }
 }
@@ -1815,6 +1821,37 @@ pub fn handle_remote_command(opts: RemoteOptions) -> bifrost_core::Result<()> {
 }
 
 async fn async_handle_remote_command(opts: RemoteOptions) -> bifrost_core::Result<()> {
+    match &opts.action {
+        RemoteCommands::Automation(crate::cli::RemoteAutomationCommands::Setup(args)) => {
+            return crate::commands::remote_automation::handle_remote_setup(args).await;
+        }
+        RemoteCommands::Automation(crate::cli::RemoteAutomationCommands::Doctor(args)) => {
+            return crate::commands::remote_automation::handle_remote_doctor(args).await;
+        }
+        RemoteCommands::Automation(crate::cli::RemoteAutomationCommands::Mcp(args)) => {
+            return crate::commands::remote_mcp::run_mcp_stdio_server(args, Some(&opts)).await;
+        }
+        RemoteCommands::Automation(crate::cli::RemoteAutomationCommands::BrowserHost(args)) => {
+            return crate::commands::remote_automation::handle_browser_host(args).await;
+        }
+        RemoteCommands::Automation(crate::cli::RemoteAutomationCommands::Computer(args))
+            if args.local =>
+        {
+            return crate::commands::remote_automation::handle_local_computer(args).await;
+        }
+        RemoteCommands::Automation(crate::cli::RemoteAutomationCommands::Browser(args))
+            if args.local =>
+        {
+            return crate::commands::remote_automation::handle_local_browser(args).await;
+        }
+        RemoteCommands::Automation(crate::cli::RemoteAutomationCommands::Repl(args))
+            if args.local =>
+        {
+            return crate::commands::remote_automation::handle_local_repl(args).await;
+        }
+        _ => {}
+    }
+
     let caller = CallerRelayClient::new(&opts.relay_url);
     let hostname = get_hostname();
     let username = get_username();
@@ -2912,6 +2949,59 @@ fn build_remote_command_checked(
                 streaming_prefs: None,
             })
         }
+        RemoteCommands::Automation(crate::cli::RemoteAutomationCommands::Computer(args)) => {
+            let (op, payload) =
+                crate::commands::remote_automation::build_computer_remote_args(&args.action);
+            Ok(BuiltRemoteCommand {
+                kind: CommandKind::ComputerUse,
+                label: format!("computer.{op}"),
+                command: Some(op),
+                args_json: Some(payload.to_string()),
+                query: None,
+                shell_exec: None,
+                render: RemoteRenderMode::Raw,
+                streaming_prefs: None,
+            })
+        }
+        RemoteCommands::Automation(crate::cli::RemoteAutomationCommands::Browser(args)) => {
+            let (op, payload) = crate::commands::remote_automation::build_browser_remote_args(
+                &args.action,
+                args.endpoint.as_deref(),
+            )?;
+            Ok(BuiltRemoteCommand {
+                kind: CommandKind::BrowserUse,
+                label: format!("browser.{op}"),
+                command: Some(op),
+                args_json: Some(payload.to_string()),
+                query: None,
+                shell_exec: None,
+                render: RemoteRenderMode::Raw,
+                streaming_prefs: None,
+            })
+        }
+        RemoteCommands::Automation(crate::cli::RemoteAutomationCommands::Repl(args)) => {
+            let (op, payload) = crate::commands::remote_automation::build_repl_remote_args(args)?;
+            Ok(BuiltRemoteCommand {
+                kind: CommandKind::BrowserUse,
+                label: format!("automation.{op}"),
+                command: Some(op),
+                args_json: Some(payload.to_string()),
+                query: None,
+                shell_exec: None,
+                render: RemoteRenderMode::Raw,
+                streaming_prefs: None,
+            })
+        }
+        RemoteCommands::Automation(
+            crate::cli::RemoteAutomationCommands::Setup(_)
+            | crate::cli::RemoteAutomationCommands::Doctor(_)
+            | crate::cli::RemoteAutomationCommands::Mcp(_)
+            | crate::cli::RemoteAutomationCommands::BrowserHost(_),
+        ) => {
+            unreachable!(
+                "local automation setup/doctor/mcp/browser-host handled before remote open_call"
+            )
+        }
         RemoteCommands::Traffic {
             action: RemoteTrafficCommands::Search(search_args),
         } => {
@@ -3073,6 +3163,123 @@ async fn open_and_wait_remote_command(
             timeout_secs,
         )
         .await
+}
+
+/// Executes a Computer Use or Browser Use command over Remote Invoke using
+/// `RemoteRenderMode::Capture` (never writing to local stdout so callers such
+/// as the MCP stdio server stay protocol-clean) and parses the returned JSON.
+pub(crate) async fn execute_remote_automation_json(
+    opts: &RemoteOptions,
+    kind: CommandKind,
+    op: &str,
+    payload: &Value,
+) -> bifrost_core::Result<Value> {
+    let caller = CallerRelayClient::new(&opts.relay_url);
+    let caller_identity = load_or_create_caller_identity()?;
+    let mut connections = load_connections()?;
+    let mut conn = resolve_local_connection(&connections, opts.client_id.as_deref())?;
+
+    let grant = if !grant_session_needs_refresh(&conn) {
+        local_grant_from_saved_session(&conn)
+    } else {
+        None
+    };
+    let grant = if let Some(local_grant) = grant {
+        local_grant
+    } else {
+        match caller
+            .find_reusable_grant(&conn.client_instance_id, &caller_identity, Some(&conn))
+            .await?
+        {
+            Some(g) => g,
+            None => {
+                let conn_label = if conn.device_name.is_empty() {
+                    conn.client_instance_id.clone()
+                } else {
+                    conn.device_name.clone()
+                };
+                connections.retain(|c| {
+                    !(c.client_instance_id == conn.client_instance_id
+                        && c.relay_url == conn.relay_url)
+                });
+                let _ = save_connections(&connections);
+                return Err(BifrostError::Config(format!(
+                    "authorization for '{conn_label}' expired or revoked on the relay; run `bifrost remote conn up <pair-code>` to re-authorize"
+                )));
+            }
+        }
+    };
+
+    let grant = reconcile_reusable_grant_for_transport(&mut conn, grant)?;
+    if let Some(existing) = connections.iter_mut().find(|existing| {
+        existing.client_instance_id == conn.client_instance_id
+            && existing.relay_url == conn.relay_url
+    }) {
+        *existing = conn.clone();
+        save_connections(&connections)?;
+    }
+
+    let transport = merge_transport_context(&conn, &grant)?;
+    let prefix = match kind {
+        CommandKind::ComputerUse => "computer",
+        CommandKind::BrowserUse => "browser",
+        other => other.as_str(),
+    };
+    let command = BuiltRemoteCommand {
+        kind,
+        label: format!("{prefix}.{op}"),
+        command: Some(op.to_string()),
+        args_json: Some(payload.to_string()),
+        query: None,
+        shell_exec: None,
+        render: RemoteRenderMode::Capture,
+        streaming_prefs: None,
+    };
+
+    let result = open_and_wait_remote_command(
+        &caller,
+        &conn,
+        &grant,
+        &caller_identity,
+        &transport,
+        &command,
+        CALL_EVENT_TIMEOUT_SECS,
+    )
+    .await?;
+
+    if result.cancelled {
+        return Err(BifrostError::Config(format!(
+            "remote automation command '{prefix}.{op}' was cancelled"
+        )));
+    }
+    if result.exit_code != 0 {
+        let detail = result
+            .stderr
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                result
+                    .stdout
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            })
+            .unwrap_or("remote automation command failed");
+        return Err(BifrostError::Config(format!(
+            "remote {prefix}.{op} failed (exit {}): {detail}",
+            result.exit_code
+        )));
+    }
+
+    let stdout = result.stdout.unwrap_or_default();
+    let trimmed = stdout.trim();
+    if trimmed.is_empty() {
+        return Ok(serde_json::json!({}));
+    }
+    serde_json::from_str::<Value>(trimmed).map_err(|e| {
+        BifrostError::Config(format!("remote {prefix}.{op} returned invalid JSON: {e}"))
+    })
 }
 
 async fn run_remote_file_command_or_fail(

@@ -46,6 +46,13 @@ sign_executables_in_dir() {
 sign_executables_in_dir "${APP_PATH}/Contents/MacOS"
 sign_executables_in_dir "${APP_PATH}/Contents/Resources/resources/bin"
 
+if [[ -d "${APP_PATH}/Contents/Helpers" ]]; then
+  while IFS= read -r -d '' helper_app; do
+    sign_executables_in_dir "${helper_app}/Contents/MacOS"
+    codesign "${sign_args[@]}" --deep "${helper_app}"
+  done < <(find "${APP_PATH}/Contents/Helpers" -maxdepth 1 -type d -name "*.app" -print0)
+fi
+
 codesign "${sign_args[@]}" --deep "${APP_PATH}"
 codesign --verify --deep --strict --verbose=4 "${APP_PATH}"
 

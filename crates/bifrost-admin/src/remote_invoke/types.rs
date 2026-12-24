@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 
 use base64::Engine;
+pub use bifrost_automation::policy::AutomationScope;
 use bifrost_command::CanonicalQueryCommand;
 use bifrost_core::{BifrostError, Result};
 use bifrost_storage::DEFAULT_REMOTE_BASE_URL;
@@ -124,8 +125,27 @@ pub fn scope_allows_command(
     file_access: FileAccessScope,
     kind: CommandKind,
 ) -> bool {
+    scope_allows_command_with_automation(
+        grant_scope,
+        file_access,
+        AutomationScope::None,
+        AutomationScope::None,
+        kind,
+    )
+}
+
+/// Full orthogonal permission check including Computer Use and Browser Use scopes.
+pub fn scope_allows_command_with_automation(
+    grant_scope: GrantScope,
+    file_access: FileAccessScope,
+    computer_use: AutomationScope,
+    browser_use: AutomationScope,
+    kind: CommandKind,
+) -> bool {
     match kind {
         CommandKind::File => file_access.allows_command(kind),
+        CommandKind::ComputerUse => computer_use.allows_observe(),
+        CommandKind::BrowserUse => browser_use.allows_observe(),
         _ => grant_scope.allows_command(kind),
     }
 }
@@ -143,6 +163,10 @@ pub enum CommandKind {
     PowerMgmt,
     #[serde(rename = "im.gateway")]
     ImGateway,
+    #[serde(rename = "computer.use")]
+    ComputerUse,
+    #[serde(rename = "browser.use")]
+    BrowserUse,
 }
 
 impl CommandKind {
@@ -153,6 +177,8 @@ impl CommandKind {
             Self::File => "file",
             Self::PowerMgmt => "power.mgmt",
             Self::ImGateway => "im.gateway",
+            Self::ComputerUse => "computer.use",
+            Self::BrowserUse => "browser.use",
         }
     }
 }
@@ -451,6 +477,12 @@ pub struct RemoteCommand {
     /// Used by the executor to reject write ops when the grant only allows read.
     #[serde(skip)]
     pub file_access: FileAccessScope,
+    /// Orthogonal Computer Use access scope injected by the worker before execution.
+    #[serde(skip)]
+    pub computer_use: AutomationScope,
+    /// Orthogonal Browser Use access scope injected by the worker before execution.
+    #[serde(skip)]
+    pub browser_use: AutomationScope,
 }
 
 impl RemoteCommand {
@@ -469,6 +501,8 @@ impl RemoteCommand {
             CommandKind::File => "file",
             CommandKind::PowerMgmt => "power.mgmt",
             CommandKind::ImGateway => "im.gateway",
+            CommandKind::ComputerUse => "computer.use",
+            CommandKind::BrowserUse => "browser.use",
         }
     }
 
@@ -1034,6 +1068,10 @@ pub struct GrantInfo {
     pub grant_scope: GrantScope,
     #[serde(default)]
     pub file_access: FileAccessScope,
+    #[serde(default)]
+    pub computer_use: AutomationScope,
+    #[serde(default)]
+    pub browser_use: AutomationScope,
     #[serde(default = "default_auth_method")]
     pub auth_method: AuthMethod,
     pub status: GrantStatus,
@@ -1321,6 +1359,10 @@ pub struct GrantDecisionRequest {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub file_access: Option<FileAccessScope>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub computer_use: Option<AutomationScope>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub browser_use: Option<AutomationScope>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub client_ephemeral_pub: Option<String>,
 }
 
@@ -1331,6 +1373,10 @@ pub struct UpdateGrantRequest {
     pub grant_scope: Option<GrantScope>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub file_access: Option<FileAccessScope>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub computer_use: Option<AutomationScope>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub browser_use: Option<AutomationScope>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1622,6 +1668,38 @@ mod tests {
             FileAccessScope::Read,
             CommandKind::File
         ));
+
+        // Orthogonal Computer Use and Browser Use scopes
+        assert!(!scope_allows_command_with_automation(
+            GrantScope::RemoteShellInteractive,
+            FileAccessScope::ReadWrite,
+            AutomationScope::None,
+            AutomationScope::None,
+            CommandKind::ComputerUse
+        ));
+        assert!(scope_allows_command_with_automation(
+            GrantScope::RemoteQuery,
+            FileAccessScope::None,
+            AutomationScope::Observe,
+            AutomationScope::None,
+            CommandKind::ComputerUse
+        ));
+        assert!(!scope_allows_command_with_automation(
+            GrantScope::RemoteQuery,
+            FileAccessScope::None,
+            AutomationScope::Observe,
+            AutomationScope::None,
+            CommandKind::BrowserUse
+        ));
+        assert!(scope_allows_command_with_automation(
+            GrantScope::RemoteQuery,
+            FileAccessScope::None,
+            AutomationScope::None,
+            AutomationScope::Control,
+            CommandKind::BrowserUse
+        ));
+        assert_eq!(CommandKind::ComputerUse.as_str(), "computer.use");
+        assert_eq!(CommandKind::BrowserUse.as_str(), "browser.use");
         assert!(scope_allows_command(
             GrantScope::RemoteShellExec,
             FileAccessScope::Read,

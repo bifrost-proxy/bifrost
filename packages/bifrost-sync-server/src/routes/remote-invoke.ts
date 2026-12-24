@@ -682,6 +682,8 @@ async function handleGrantDecision(
       grant_mode: body.grant_mode,
       grant_scope: body.grant_scope,
       file_access: body.file_access,
+      computer_use: body.computer_use,
+      browser_use: body.browser_use,
       client_ephemeral_pub: body.client_ephemeral_pub,
     });
     sendJson(ctx.res, 200, { code: 0, message: 'ok', data: result });
@@ -865,6 +867,8 @@ async function handleUpdateGrantByClient(
     const grant = await service.updateGrantByClient(clientId, grantId, {
       grant_scope: body?.grant_scope,
       file_access: body?.file_access,
+      computer_use: body?.computer_use,
+      browser_use: body?.browser_use,
     });
     sendJson(ctx.res, 200, { code: 0, message: 'ok', data: toGrantApi(grant) });
   } catch (e: unknown) {
@@ -1158,6 +1162,8 @@ function toGrantApi(g: RemoteInvokeGrant) {
     ssh_key_id: g.ssh_key_id || null,
     ssh_key_fingerprint: g.ssh_key_fingerprint || null,
     file_access: g.file_access || 'none',
+    computer_use: g.computer_use || 'none',
+    browser_use: g.browser_use || 'none',
   };
 }
 

@@ -10,7 +10,8 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, Semaphore};
 
 use crate::remote_invoke::types::{
-    scope_allows_command, GrantInfo, GrantStatus, RemoteCommand, RemoteInvokeResponse,
+    scope_allows_command_with_automation, GrantInfo, GrantStatus, RemoteCommand,
+    RemoteInvokeResponse,
 };
 use crate::remote_invoke::{GrantInfoStore, RemoteInvokeExecutor};
 use crate::state::SharedAdminState;
@@ -497,9 +498,21 @@ fn validate_grant(
             "Remote Execution file access scope does not match persisted grant".to_string(),
         );
     }
-    if !scope_allows_command(
+    if envelope.computer_use() != grant.computer_use {
+        return Err(
+            "Remote Execution computer_use scope does not match persisted grant".to_string(),
+        );
+    }
+    if envelope.browser_use() != grant.browser_use {
+        return Err(
+            "Remote Execution browser_use scope does not match persisted grant".to_string(),
+        );
+    }
+    if !scope_allows_command_with_automation(
         grant.grant_scope,
         grant.file_access,
+        grant.computer_use,
+        grant.browser_use,
         envelope.command_kind(),
     ) {
         return Err(format!(
@@ -669,6 +682,8 @@ mod tests {
             grant_mode: GrantMode::Permanent,
             grant_scope: GrantScope::RemoteQuery,
             file_access: FileAccessScope::None,
+            computer_use: Default::default(),
+            browser_use: Default::default(),
             auth_method: AuthMethod::PairCode,
             status: GrantStatus::Active,
             first_authorized_at: 1,

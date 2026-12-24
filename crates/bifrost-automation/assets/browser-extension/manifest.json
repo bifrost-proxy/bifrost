@@ -1,0 +1,21 @@
+{
+  "manifest_version": 3,
+  "name": "Bifrost Browser Bridge",
+  "version": "1.0.0",
+  "description": "Local Native Messaging CDP bridge for Bifrost Remote Browser Use.",
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAnbXKqPwz4n3MXXOkV+leBijBN4Xyp01xsOHL/iy+OnGQ3y/ZJHXbEHhWG4TwoPckCtMtI1li4IwVau4CmcnCMaTT6VC+ySMWRxFn9g1i1IeJOBYVOdFxpQEMXmLaSSIK1m+h+MdEIm7EjuvHn6XJmXUAxUuQpj4LRq/a1G7g6TLu5fEg241RZErXVzx2f66l7wDYwS6hQhYnJClZnXzX9RmOdXUWtbd5MX4TU7g8bf/4i57iNSdqC/kBoLE5O65wRYoRGo6XnmAlUP69ormCaX5vZrqlZWQwsl5t5QlUR4IeWprvn22wqB11P0R38dfUIKUv7r8yF+YEKWQE3EYCNQIDAQAB",
+  "minimum_chrome_version": "116",
+  "permissions": [
+    "alarms",
+    "debugger",
+    "nativeMessaging",
+    "tabs"
+  ],
+  "host_permissions": [
+    "<all_urls>"
+  ],
+  "background": {
+    "service_worker": "background.js",
+    "type": "module"
+  }
+}

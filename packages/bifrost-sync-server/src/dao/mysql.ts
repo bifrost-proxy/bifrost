@@ -86,6 +86,8 @@ const REQUIRED_REMOTE_INVOKE_GRANT_COLUMNS = [
   'ssh_key_id',
   'ssh_key_fingerprint',
   'file_access',
+  'computer_use',
+  'browser_use',
   'caller_pubkey',
   'caller_pubkey_fp',
   'session_token_hash',
@@ -712,6 +714,8 @@ export class MysqlRemoteInvokeDao implements IRemoteInvokeDao {
         grant_mode            VARCHAR(32)  NOT NULL DEFAULT 'once',
         grant_scope           VARCHAR(64)  NOT NULL DEFAULT 'remote_query',
         file_access           VARCHAR(32)  NOT NULL DEFAULT 'none',
+        computer_use          VARCHAR(32)  NOT NULL DEFAULT 'none',
+        browser_use           VARCHAR(32)  NOT NULL DEFAULT 'none',
         ssh_key_id            VARCHAR(128) NOT NULL DEFAULT '',
         ssh_key_fingerprint   VARCHAR(128) NOT NULL DEFAULT '',
         status                VARCHAR(32)  NOT NULL DEFAULT 'active',
@@ -889,8 +893,8 @@ export class MysqlRemoteInvokeDao implements IRemoteInvokeDao {
   async createGrant(g: RemoteInvokeGrant): Promise<RemoteInvokeGrant> {
     const callerPubkeyFp = g.caller_pubkey_fp ?? g.caller_fingerprint;
     await this.pool.execute(
-      `INSERT INTO bifrost_remote_invoke_grants (id, user_id, client_instance_id, caller_fingerprint, caller_display_name, caller_pubkey, caller_pubkey_fp, caller_ephemeral_pub, client_ephemeral_pub, grant_mode, grant_scope, file_access, ssh_key_id, ssh_key_fingerprint, status, first_authorized_at, expires_at, session_token_hash, session_token_expires_at, last_nonce_seen, revoked_at, last_used_at, max_calls, remaining_calls, created_by, update_time) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      [g.id, g.user_id, g.client_instance_id, g.caller_fingerprint, g.caller_display_name, g.caller_pubkey ?? '', callerPubkeyFp, g.caller_ephemeral_pub ?? '', g.client_ephemeral_pub ?? '', g.grant_mode, g.grant_scope, g.file_access ?? 'none', g.ssh_key_id ?? '', g.ssh_key_fingerprint ?? '', g.status, g.first_authorized_at, g.expires_at, g.session_token_hash ?? '', g.session_token_expires_at ?? '', g.last_nonce_seen ?? '', g.revoked_at ?? '', g.last_used_at, g.max_calls, g.remaining_calls, g.created_by, g.update_time],
+      `INSERT INTO bifrost_remote_invoke_grants (id, user_id, client_instance_id, caller_fingerprint, caller_display_name, caller_pubkey, caller_pubkey_fp, caller_ephemeral_pub, client_ephemeral_pub, grant_mode, grant_scope, file_access, computer_use, browser_use, ssh_key_id, ssh_key_fingerprint, status, first_authorized_at, expires_at, session_token_hash, session_token_expires_at, last_nonce_seen, revoked_at, last_used_at, max_calls, remaining_calls, created_by, update_time) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [g.id, g.user_id, g.client_instance_id, g.caller_fingerprint, g.caller_display_name, g.caller_pubkey ?? '', callerPubkeyFp, g.caller_ephemeral_pub ?? '', g.client_ephemeral_pub ?? '', g.grant_mode, g.grant_scope, g.file_access ?? 'none', g.computer_use ?? 'none', g.browser_use ?? 'none', g.ssh_key_id ?? '', g.ssh_key_fingerprint ?? '', g.status, g.first_authorized_at, g.expires_at, g.session_token_hash ?? '', g.session_token_expires_at ?? '', g.last_nonce_seen ?? '', g.revoked_at ?? '', g.last_used_at, g.max_calls, g.remaining_calls, g.created_by, g.update_time],
     );
     return g;
   }

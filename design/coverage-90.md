@@ -217,6 +217,7 @@ design/
 | `bifrost-device` | 90.0 | Linux CI 92.4% |
 | `bifrost-asr` | 90.0 | 当前基线 94.52%；Linux/macOS 合入门禁统一为 90% |
 | `bifrost-script` | 90.0 | 当前基线 91.42%；合入门禁统一为 90% |
+| `bifrost-automation` | 90.0 | Linux CI 跨平台核心 > 92%；macOS 本地 `macos_min=78.0`（`computer/macos.rs` 为桌面 TCC/CGEvent 原生 FFI，通过 `human_tests` 真机验证） |
 | `skills` | 90.0 | Linux CI 95.4% |
 | `bifrost-e2e` | exempt | 测试运行器自身；质量由可执行 Rules/Shell/Runner 契约约束，不统计自覆盖率 |
 | `agent` | 78.0 | 当前基线 78.78% |
@@ -230,6 +231,7 @@ design/
 | `bifrost-e2e` | 测试运行器自身 | `metric="exempt"` 显式排除 crate 与 workspace 百分比门禁；`coverage-e2e.sh` 也通过 `--ignore-filename-regex=crates/bifrost-e2e/` 排除，质量由 Rules/Shell/Runner 实际执行结果保证 |
 | `bifrost-power` | 平台 hooks | macOS / Windows IOKit 分支 Linux 不可达 |
 | `bifrost-device` | 平台特性 | macOS-only ioreg / Apple Configurator |
+| `bifrost-automation` | macOS 桌面 FFI | `computer/macos.rs` 的 `CGEvent`/`AXUIElement`/`screencapture` 依赖桌面 TCC 权限且不应在单测中向宿主机合成键鼠输入；Linux CI 保持 90% 严格门禁，macOS 本地设置 `macos_min=78.0` 并由 `human_tests/remote-computer-browser-use.md` 真机验证 |
 | `bifrost-asr` | 依赖 sherpa-onnx | 部分模型文件在 CI 缺失，用 mock 走通核心路径 |
 | `bifrost-core` | 平台 + 网络 | `system_proxy_launchd.rs` macOS-only；`version_check.rs` 需要真实网络；`logging.rs` 全局 subscriber 单例 |
 

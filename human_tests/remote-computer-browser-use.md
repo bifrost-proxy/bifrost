@@ -1,0 +1,267 @@
+# Remote Computer Use & Browser Use 真实场景测试用例
+
+## 功能模块说明
+
+验证 Bifrost Remote Invoke 新增的专用 **Computer Use** 与 **Browser Use (Native CDP)** 能力，包括：
+- 启动权限体检（macOS Accessibility / Screen Recording / Automation + 载体识别）与一键系统设置深链（dry-run 验证）
+- CLI `bifrost remote doctor`、`bifrost remote setup`、`bifrost remote computer --local`、`bifrost remote browser --local`
+- 标准 stdio MCP Server (`bifrost remote mcp`) 的 `initialize`、`tools/list`、`tools/call`（含截图 `image` block）
+- 原生 Rust CDP 客户端连接真实 Chromium/Chrome/Edge 进程完成导航、AX 树提取与 Diff、截图、DOM 点击/设值/JS 执行
+- 本地 Admin API (`/api/remote-invoke/automation/*`) 状态、配置持久化、紧急中止开关（AbortSwitch）与策略拒绝边界
+- WebUI `Settings → Remote Invoke` 中的 `Computer Use & Browser Use` 面板与启动引导弹窗在亮色/暗色双主题下可读性与交互验证
+
+## 前置条件
+
+1. 在项目根目录编译最新二进制：
+   ```bash
+   cargo build --bin bifrost
+   ```
+2. 使用隔离临时数据目录与非 9900 端口，并启用测试启动护栏：
+   ```bash
+   export BIFROST_DATA_DIR=./.bifrost-human-test-automation
+   export BIFROST_DISABLE_TRAY=1
+   export BIFROST_SYNC_DISABLE_AUTO_LOGIN_PROMPT=1
+   export BIFROST_DISABLE_AUTOMATION_PROMPT=1
+   ```
+3. 准备可用的 Chromium 系浏览器（Google Chrome / Microsoft Edge / Chromium），用于在隔离 profile 与随机空闲 CDP 端口上执行真实 Browser Use 测试。
+
+## 测试用例列表
+
+### TC-RCB-01：权限体检与载体识别（`bifrost remote doctor`）
+- **操作步骤**：
+  1. 执行 `BIFROST_DATA_DIR=./.bifrost-human-test-automation ./target/debug/bifrost remote doctor`
+  2. 执行 `BIFROST_DATA_DIR=./.bifrost-human-test-automation ./target/debug/bifrost remote doctor --json`
+- **预期结果**：
+  - 文本输出包含 `Bifrost Remote Automation Doctor`、当前平台、运行载体（`cli_terminal` 或 `desktop_app`）、Computer Use 权限项与 Browser Use (CDP) 区块。
+  - JSON 输出为合法 JSON，包含 `permissions.platform`、`permissions.carrier`、`permissions.items`、`browser.endpoint`、`browser.installed_browsers`、`should_prompt_onboarding` 字段。
+
+### TC-RCB-02：权限引导与配置持久化（`bifrost remote setup`）
+- **操作步骤**：
+  1. 执行 `BIFROST_DATA_DIR=./.bifrost-human-test-automation BIFROST_AUTOMATION_DRY_RUN_OPEN=1 ./target/debug/bifrost remote setup --open --dismiss --json`
+  2. 检查 `./.bifrost-human-test-automation/automation.json` 内容。
+  3. 执行 `BIFROST_DATA_DIR=./.bifrost-human-test-automation ./target/debug/bifrost remote setup --reset-onboarding --json`
+- **预期结果**：
+  - 第 1 步返回 `config.onboarding.dismissed == true` 且 `should_prompt_onboarding == false`，dry-run 下不弹出系统窗口。
+  - `automation.json` 已原子落盘。
+  - 第 3 步恢复 `config.onboarding.dismissed == false`。
+
+### TC-RCB-03：真实 Browser Use (CDP) 全链路验证（导航 + AX 树 + Diff + 截图 + 点击 + 设值 + JS）
+- **操作步骤**：
+  1. 在本机启动一个临时本地 HTML 服务（提供含 `<input id="q">`、`<button id="go">` 和结果区 `<div id="out">` 的测试页面）。
+  2. 使用隔离临时 profile 和独立空闲端口以 `--headless=new --remote-debugging-port=<PORT>` 启动本机 Chrome/Edge。
+  3. 依次执行：
+     - `bifrost remote browser --local --endpoint http://127.0.0.1:<PORT> status`
+     - `bifrost remote browser --local --endpoint http://127.0.0.1:<PORT> tabs`
+     - `bifrost remote browser --local --endpoint http://127.0.0.1:<PORT> navigate http://127.0.0.1:<HTML_PORT>/`
+     - `bifrost remote browser --local --endpoint http://127.0.0.1:<PORT> state --include-screenshot`
+     - `bifrost remote browser --local --endpoint http://127.0.0.1:<PORT> eval "document.title"`
+     - `bifrost remote browser --local --endpoint http://127.0.0.1:<PORT> screenshot --output ./.bifrost-human-test-automation/page.png`
+- **预期结果**：
+  - `status` 返回 `connected: true` 且 `open_tabs >= 1`。
+  - `state` 返回非空 `ax_text`（包含页面按钮与输入框角色/名称）与非空 `screenshot.data_base64`。
+  - `eval` 返回测试页面真实标题。
+  - `page.png` 存在且文件头为合法 PNG (`\x89PNG`)。
+
+### TC-RCB-04：本地 Computer Use 只读观测与策略拒绝验证
+- **操作步骤**：
+  1. 执行 `bifrost remote computer --local status`
+  2. 执行 `bifrost remote computer --local windows`
+  3. 执行 `bifrost remote computer --local activate "1Password"`（验证默认敏感 App 黑名单拦截）
+- **预期结果**：
+  - `status` 返回 `enabled: true` 与完整权限报告。
+  - `windows` 在 macOS 上返回可见窗口数组（JSON 格式）。
+  - `activate "1Password"` 返回非零退出码，错误信息明确指出被本地 `computer_use` 策略拦截。
+
+### TC-RCB-05：标准 MCP stdio Server (`bifrost remote mcp`) 协议验证
+- **操作步骤**：
+  1. 通过管道向 `bifrost remote mcp` 发送 3 条 NDJSON JSON-RPC 2.0 请求：`initialize`、`tools/list`、`tools/call`（`computer_status` 与 `browser_status`）。
+- **预期结果**：
+  - `initialize` 返回 `serverInfo.name == "bifrost-remote-automation"` 与 `capabilities.tools`。
+  - `tools/list` 包含 `computer_state`、`computer_click`、`browser_state`、`browser_navigate`、`browser_cdp` 等专用工具。
+  - `tools/call` 返回 `isError: false` 与合法 `content` 文本块。
+
+### TC-RCB-06：Admin API 自动化状态、配置与紧急中止开关验证
+- **操作步骤**：
+  1. 使用临时数据目录与空闲端口（非 9900）启动 Bifrost：`BIFROST_DATA_DIR=./.bifrost-human-test-automation BIFROST_DISABLE_TRAY=1 BIFROST_SYNC_DISABLE_AUTO_LOGIN_PROMPT=1 BIFROST_DISABLE_AUTOMATION_PROMPT=1 ./target/debug/bifrost start -p <PORT> --no-system-proxy`
+  2. 调用 `GET /_bifrost/api/remote-invoke/automation/status`
+  3. 调用 `POST /_bifrost/api/remote-invoke/automation/abort`（`{"reason":"human test stop"}`），再调用 `POST /_bifrost/api/remote-invoke/automation/computer`（`{"command":"windows","args":{}}`）
+  4. 调用 `POST /_bifrost/api/remote-invoke/automation/abort`（`{"reset":true}`）
+- **预期结果**：
+  - `GET /status` 返回 HTTP 200 与完整权限/浏览器/配置 JSON（即使未开启 Sync/Remote Invoke 也可用）。
+  - 触发紧急中止后，后续 `/computer` 调用返回 HTTP 409 Conflict（`automation aborted`）。
+  - 重置中止开关后恢复 `aborted: false`。
+
+### TC-RCB-07：WebUI 启动引导与 Settings → Remote Invoke 双主题检查
+- **操作步骤**：
+  1. 访问运行中的临时实例 WebUI `http://127.0.0.1:<PORT>/_bifrost/settings?tab=remote-invoke`（及生产构建静态产物校验）。
+  2. 分别检查亮色（Light）与暗色（Dark）主题下的 `AutomationPanel` 与 `AutomationOnboardingModal`。
+- **预期结果**：
+  - 所有背景/边框/文本颜色均由 Ant Design token / CSS 变量驱动，无硬编码亮/暗背景色。
+  - 页面正确展示 Computer Use 权限项、Browser Use (CDP) 连接状态、Browser Extension Bridge（Install Local Extension / Open Folder / Copy Path / Enable Codex Bridge）、Emergency Stop 按钮、App 白名单/黑名单输入框以及 Grant 编辑器中的 Computer Use / Browser Use 下拉选择器。
+
+### TC-RCB-08：内置本地扩展一键释放与 Codex 扩展协议兼容桥验证
+- **操作步骤**：
+  1. 在隔离临时目录执行 `BIFROST_DATA_DIR=./.bifrost-human-test-automation ./target/debug/bifrost remote doctor --json`，检查 `browser.extension` 字段。
+  2. 通过 Admin API `POST /_bifrost/api/remote-invoke/automation/extension/open-dir`（`BIFROST_AUTOMATION_DRY_RUN_OPEN=1`）验证自动释放 `./.bifrost-human-test-automation/browser-extension/`（含 `manifest.json`、`background.js`、`README.txt`）。
+  3. 验证 `node --check ./.bifrost-human-test-automation/browser-extension/background.js` 与 `manifest.json` 合法性。
+- **预期结果**：
+  - `browser.extension` 包含 `bifrost_extension_id`、`bifrost_extension_dir`、`codex_extension_installed`、`recommended_action`、`chrome_store_codex_url`、`edge_addons_codex_url`。
+  - 释放的 `manifest.json` 为合法 MV3 且锁定扩展 ID，`background.js` 通过 Node 语法检查。
+
+### TC-RCB-09：Computer Use P0/P1 加固、原生 AX 动作与远程 MCP 模式回归验证
+- **操作步骤**：
+  1. 执行 `bifrost remote computer --local state --query "Button" --max-depth 6 --max-nodes 200` 与 `bifrost remote computer --local screenshot --app Finder --output ./.bifrost-human-test-automation/finder.png`，检查返回的缩放比例元数据（`scale_x` / `scale_y` / `logical_width` / `logical_height` / `origin_x` / `origin_y`）。
+  2. 验证高危快捷键拦截：`bifrost remote computer --local press-key Super+q`；验证会话级应用审批开关开启后的 `approve-app` / `deny-app` 流程。
+  3. 验证新增 CLI 子命令参数解析与原生 AX 动作路由：`set-value`、`perform-action`、`perform-secondary-action`、`select-text`、`key-down`、`key-up`、`click --coordinate-space image --no-ax-press`、`drag --steps 8 --duration-ms 200 --coordinate-space logical`、`paste "hello" --html "<b>hello</b>" --markdown "**hello**"`。
+  4. 通过管道向 `bifrost remote mcp` 发送 `tools/list`，确认返回所有新增 `computer_*` 与 `browser_*` 工具；向 `bifrost remote mcp --target <CLIENT_ID>`（或已连接的远端目标）发送 `tools/call` (`computer_screenshot`)，验证远端调用通过 Relay 返回原生 MCP `image` 内容块且不向 stdout 输出杂散文本。
+  5. 检查 WebUI `Settings → Remote Invoke` 中 `AutomationPanel` 的 Rate Limit、Post-Action Settle、Block High-Risk Shortcuts、Require Per-App Approval、Physical Esc Emergency Abort 控件及 `takeover_active` 告警横幅在亮/暗主题下可读且可持久化保存。
+- **预期结果**：
+  - `Super+q` 被 `block_high_risk_shortcuts` 策略拒绝并返回明确错误信息；`deny-app` 立即拦截后续目标应用操作。
+  - 截图包含完整坐标映射元数据，CLI 与 MCP 工具清单覆盖全部 P0/P1 CUA 动作。
+  - `bifrost remote mcp --target <CLIENT_ID>` 仅在 stdout 输出合法 JSON-RPC 2.0 NDJSON 响应，并将截图数据提升为 `{ "type": "image", "mimeType": "image/png", "data": "..." }`。
+  - WebUI 策略项修改保存后刷新仍保持一致。
+
+### TC-RCB-10：Browser Use Codex 对齐原语回归验证（选择器、悬停、拖拽、下拉、上传、弹窗、等待、控制台）
+- **操作步骤**：
+  1. 启动临时本地 HTML 测试页，包含 React/受控或标准 `<input id="q">`、`<div contenteditable="true" id="ed">`、`<select id="city">`、`<input type="file" id="up">`、触发 `alert()`/`prompt()` 的按钮、延迟出现 DOM 节点 `#ready` 的按钮、以及调用 `console.error("demo-err")` 的按钮。
+  2. 以隔离 profile 与空闲端口启动本地 Chrome/Edge（`--remote-debugging-port=<PORT>`），依次执行：
+     - `bifrost remote browser --local --endpoint http://127.0.0.1:<PORT> navigate http://127.0.0.1:<HTML_PORT>/ --wait-until domcontentloaded --timeout-ms 5000`
+     - `bifrost remote browser --local --endpoint http://127.0.0.1:<PORT> state --query "city" --max-depth 8 --max-nodes 300`
+     - `bifrost remote browser --local --endpoint http://127.0.0.1:<PORT> set-value --selector "#q" --value "bifrost-test"`
+     - `bifrost remote browser --local --endpoint http://127.0.0.1:<PORT> hover --selector "#city"`
+     - `bifrost remote browser --local --endpoint http://127.0.0.1:<PORT> select-option --selector "#city" --value "sg"`
+     - `bifrost remote browser --local --endpoint http://127.0.0.1:<PORT> upload-file --selector "#up" --files ./.bifrost-human-test-automation/sample.txt`
+     - `bifrost remote browser --local --endpoint http://127.0.0.1:<PORT> drag --from-selector "#src" --to-selector "#dst" --steps 6 --duration-ms 200`
+     - `bifrost remote browser --local --endpoint http://127.0.0.1:<PORT> wait-for --selector "#ready" --timeout-ms 3000`
+     - `bifrost remote browser --local --endpoint http://127.0.0.1:<PORT> handle-dialog --dismiss`（及带 `--prompt-text` 接受）
+     - `bifrost remote browser --local --endpoint http://127.0.0.1:<PORT> console --level error --clear`
+- **预期结果**：
+  - `navigate --wait-until domcontentloaded` 等待页面就绪后返回。
+  - `set-value --selector` 成功更新输入框并触发 `input`/`change` 事件；`select-option` 成功切换选中项；`upload-file` 使 `input.files.length == 1`。
+  - `wait-for` 在 `#ready` 出现时返回成功；`handle-dialog` 正确处理活动 JS 弹窗；`console --level error` 返回捕获到的 `demo-err` 并在 `--clear` 后清空缓冲。
+
+### TC-RCB-11：Computer Use P1 扩展原语与持久化每应用审批（Admin API + CLI + WebUI 双主题）
+- **操作步骤**：
+  1. 启动隔离临时 Bifrost 服务（非 9900 端口，开启测试护栏），依次验证新增 CUA CLI 参数与动作：
+     - `bifrost remote computer --local launch-app com.apple.TextEdit`
+     - `bifrost remote computer --local window-manage --app TextEdit --focus --x 120 --y 120 --width 800 --height 600`
+     - `bifrost remote computer --local mouse-move --x 200 --y 200 --coordinate-space logical` 与 `mouse-move --dx 20 --dy -10 --relative`
+     - `bifrost remote computer --local click --x 220 --y 190 --modifiers Super --modifiers Shift --duration-ms 120`
+     - `bifrost remote computer --local scroll --direction down --unit page --pages 1.5` 与 `--unit pixel --amount 120`
+     - `bifrost remote computer --local select-text --element-index 1 --text "demo" --selection-type cursor_after`
+     - `bifrost remote computer --local screenshot --display-index 0 --output ./.bifrost-human-test-automation/display0.png`
+  2. 验证持久化每应用审批 CLI 与 Admin API：
+     - `bifrost remote computer --local approve-app Safari --mode always`
+     - `bifrost remote computer --local approve-app Notes --mode session`
+     - `bifrost remote computer --local deny-app Mail`
+     - `bifrost remote computer --local clear-app-approval Mail`
+     - 调用 `POST /_bifrost/api/remote-invoke/automation/approvals` 依次传入 `decision` 为 `always`、`session`、`deny`、`clear`、非法值（预期 HTTP 400），并对 `GET /_bifrost/api/remote-invoke/automation/approvals` 验证 HTTP 405。
+  3. 在浏览器打开 `http://127.0.0.1:<PORT>/_bifrost/settings?tab=remote-invoke`，在亮色（Light）与暗色（Dark）双主题下操作 `Per-App Approvals (Always / Session / Deny)` 卡片：输入应用名分别点击 `Approve Always`、`Approve Session`、`Deny`，再点击标签右侧关闭按钮清除对应决策。
+- **预期结果**：
+  - 所有新增 CUA CLI 子命令与标志正确解析并分发至对应后端 op；`display0.png` 为合法 PNG 且与分屏敏感应用遮挡策略协同工作。
+  - `GET /_bifrost/api/remote-invoke/automation/status` 中 `approvals` 精确反映 `always`、`session`、`denied` 数组；重启后 `always` 与 `denied` 仍保持持久化，`session` 自动清空。
+  - WebUI 在亮/暗双主题下无硬编码亮色背景，绿/蓝/红三色标签清晰可读，增删决策后状态立即刷新一致。
+
+### TC-RCB-12：Browser Use P1 原语（历史导航、Tab 激活、Markdown 提取、下载/Cookie/Storage、Shadow DOM/OOPIF、Per-Origin 策略与 MCP 全量工具）
+- **操作步骤**：
+  1. 启动临时本地 HTML 服务（提供含 Shadow DOM 按钮、延迟可见元素、同源/跨域 iframe、可下载链接及两页跳转链接的测试页），并在隔离 profile 与空闲端口启动本地 Chrome/Edge（`--remote-debugging-port=<PORT>`）。
+  2. 依次执行：
+     - `bifrost remote browser --local --endpoint http://127.0.0.1:<PORT> open-tab http://127.0.0.1:<HTML_PORT>/page2`
+     - `bifrost remote browser --local --endpoint http://127.0.0.1:<PORT> activate-tab <TAB_ID>`
+     - `bifrost remote browser --local --endpoint http://127.0.0.1:<PORT> back --tab-id <TAB_ID>`
+     - `bifrost remote browser --local --endpoint http://127.0.0.1:<PORT> forward --tab-id <TAB_ID>`
+     - `bifrost remote browser --local --endpoint http://127.0.0.1:<PORT> reload --ignore-cache --wait-until load --tab-id <TAB_ID>`
+     - `bifrost remote browser --local --endpoint http://127.0.0.1:<PORT> extract-content --selector main --max-chars 4000 --tab-id <TAB_ID>`
+     - `bifrost remote browser --local --endpoint http://127.0.0.1:<PORT> cookies --action set --name demo_sid --value v1 --url http://127.0.0.1:<HTML_PORT>/ --tab-id <TAB_ID>` 后执行 `--action get` 与 `--action clear`
+     - `bifrost remote browser --local --endpoint http://127.0.0.1:<PORT> storage --kind local --action set --key theme --value dark --tab-id <TAB_ID>` 后执行 `--action get`、`--action remove --key theme`、`--action clear`
+     - `bifrost remote browser --local --endpoint http://127.0.0.1:<PORT> downloads --download-dir ./.bifrost-human-test-automation/downloads --wait-ms 2000 --tab-id <TAB_ID>`
+  3. 在 `./.bifrost-human-test-automation/automation.json` 配置 `browser_use.origin_policies`（对目标 origin 设 `allow_cookies: false` 或 `allow_raw_cdp: false`），复测对应 `cookies` / `cdp` 命令验证策略拒绝。
+  4. 通过管道向 `bifrost remote mcp` 发送 `tools/list`，核对全部新增工具（`computer_launch_app`、`computer_mouse_move`、`computer_window_manage`、`computer_clear_app_approval`、`browser_activate_tab`、`browser_back`、`browser_forward`、`browser_reload`、`browser_extract_content`、`browser_downloads`、`browser_cookies`、`browser_storage`）均存在于 schema 中。
+- **预期结果**：
+  - `activate-tab`、`back`、`forward`、`reload` 均成功驱动浏览器历史与焦点切换。
+  - `extract-content` 返回规整 Markdown 正文且长度不超过 `--max-chars`。
+  - `cookies` 与 `storage` 完整验证读写删除周期；`downloads` 返回下载目录配置与下载条目状态。
+  - Per-Origin 策略拒绝受限操作并返回明确 `policy denied` 错误。
+  - `bifrost remote mcp` 的 `tools/list` 完整包含所有新增 CUA/BUA 工具及其参数字段。
+
+### TC-RCB-13：Computer Use 进阶原语（分段拖拽、剪贴板、已安装应用、窗口动作、AX 感知稳定等待、批处理与实时待审授权流）
+- **操作步骤**：
+  1. 启动隔离临时 Bifrost 服务（非 9900 端口，开启测试护栏），依次验证新增 CUA CLI 子命令与标志：
+     - `bifrost remote computer --local apps --include-installed`
+     - `bifrost remote computer --local state --app TextEdit --include-document-text`
+     - `bifrost remote computer --local screenshot --all-displays --output ./.bifrost-human-test-automation/all-displays.png`
+     - `bifrost remote computer --local window-manage --app TextEdit --action minimize`（以及 `--action fullscreen`、`--action close` 校验）
+     - `bifrost remote computer --local clipboard-set "bifrost-clip" --html "<b>bifrost-clip</b>" --markdown "**bifrost-clip**"` 后执行 `bifrost remote computer --local clipboard-get`
+     - 分段拖拽闭环：`bifrost remote computer --local drag-start --x 200 --y 200 --coordinate-space logical` → `drag-move --x 260 --y 240 --steps 6 --duration-ms 120` → `drag-end --x 320 --y 280`
+     - 多步批处理：`bifrost remote computer --local batch --steps '[{"command":"status","args":{}},{"command":"clipboard_get","args":{}}]'` 及带 `--continue-on-error` 与非法 JSON `--steps "{bad"` 拒绝校验
+  2. 验证实时 Pending App Approval WebUI 交互流：
+     - 在 WebUI `http://127.0.0.1:<PORT>/_bifrost/settings?tab=remote-invoke` 开启 `Require Per-App Approval`，保持页面打开不手动点击刷新。
+     - 通过 API 或 CLI 触发对未批准应用的控制操作：`POST /_bifrost/api/remote-invoke/automation/computer`（`{"command":"activate","args":{"app":"TextEdit"}}`），观察返回 HTTP 403 且 `GET /_bifrost/api/remote-invoke/automation/status` 中 `approvals.pending` 包含 `"textedit"`。
+     - 等待 WebUI 4 秒自动轮询出现 `Pending App Approval Requests` 警示卡片，分别在亮色（Light）与暗色（Dark）主题下检查对比度，然后点击该行 `Approve Session` / `Approve Always` / `Deny` 按钮。
+  3. 核对主动 Esc 吞噬与原生桌面接管 HUD 状态：操控期间确认 `abort.takeover_active == true`，触发物理 `Esc` 后立即进入 `aborted: true` 且不向目标窗口透传 `Esc` 键。
+- **预期结果**：
+  - `apps --include-installed` 同时返回运行中与已安装应用；`state --include-document-text` 返回完整文档正文；`screenshot --all-displays` 写出合法多屏拼合 PNG。
+  - `clipboard-set` / `clipboard-get` 完整回环读写纯文本与富文本类型；`drag-start`/`drag-move`/`drag-end` 顺序维持拖拽句柄并平滑释放。
+  - `batch` 顺序返回每步结果并在非法 `--steps` JSON 时立即返回错误。
+  - WebUI 无需手动刷新即在 4 秒内弹出 `Pending App Approval Requests` 卡片；点击审批按钮后 `approvals.pending` 立即清空并移入对应已批/拒绝分组，且后台轮询不清空用户正在编辑的策略输入框。
+
+### TC-RCB-14：Browser Use 进阶原语（OOPIF 全交互、遮挡/动画可操作性、Readability+表格提取、视口/PDF/网络响应等待、Profile/Tab 认领、历史与批处理）
+- **操作步骤**：
+  1. 启动临时本地 HTML 服务（提供含跨域 OOPIF 表单、CSS 动画/遮挡浮层按钮、含 `<article>` 与 `<table>` 的新闻正文页、触发 `/api/demo-data` 返回 JSON 的按钮以及可下载文件的测试页），并以隔离 profile 与空闲端口启动本地 Chrome/Edge（`--remote-debugging-port=<PORT>`）。
+  2. 依次执行：
+     - `bifrost remote browser --local --endpoint http://127.0.0.1:<PORT> profiles`
+     - `bifrost remote browser --local --endpoint http://127.0.0.1:<PORT> open-tab http://127.0.0.1:<HTML_PORT>/` 并获取 `<TAB_ID>`
+     - Tab 认领周期：`claim-tab <TAB_ID>` → `tabs --claimed-only` → `release-tab <TAB_ID>` → 重新 `claim-tab <TAB_ID>`
+     - `set-viewport --width 390 --height 844 --device-scale-factor 3 --mobile --color-scheme dark --tab-id <TAB_ID>` 后执行 `set-viewport --reset --tab-id <TAB_ID>`
+     - Readability 与表格提取：`extract-content --tab-id <TAB_ID>`（默认 `main_only: true` 过滤导航噪点并保留 Markdown 表格）与 `extract-content --full-page --tab-id <TAB_ID>`
+     - 遮挡可操作性检查：对被浮层遮挡的按钮执行 `click --selector "#covered-btn" --tab-id <TAB_ID>` 验证遮挡拦截，再执行 `click --selector "#covered-btn" --force --tab-id <TAB_ID>` 验证旁路成功；验证 OOPIF 内按钮/输入框的 `state` + `click`/`set-value` 闭环
+     - `wait-for-response --url-pattern "/api/demo-data" --status 200 --include-body --timeout-ms 5000 --tab-id <TAB_ID>`
+     - `print-pdf --landscape --no-background --paper-width 8.5 --paper-height 11 --output ./.bifrost-human-test-automation/page.pdf --tab-id <TAB_ID>`
+     - `history --limit 20 --tab-id <TAB_ID>`
+     - `batch --steps '[{"command":"tabs","args":{"claimed_only":true}},{"command":"history","args":{"limit":5}}]' --continue-on-error`
+     - `finalize-tabs` 清理已认领标签页
+  3. 通过管道向 `bifrost remote mcp` 发送 `tools/list`，核对全部新增 MCP 工具（`computer_drag_start`、`computer_drag_move`、`computer_drag_end`、`computer_clipboard_get`、`computer_clipboard_set`、`computer_batch`、`browser_set_viewport`、`browser_print_pdf`、`browser_wait_for_response`、`browser_profiles`、`browser_claim_tab`、`browser_release_tab`、`browser_finalize_tabs`、`browser_history`、`browser_batch`）及其参数字段均存在。
+- **预期结果**：
+  - `profiles` 返回本机已发现 Chromium Profile 列表；`tabs --claimed-only` 仅返回已认领标签页；`finalize-tabs` 收尾已认领标签页且不误关未认领标签页。
+  - `set-viewport` 切换视口与 `prefers-color-scheme: dark` 并在 `--reset` 后恢复默认。
+  - `extract-content` 默认返回 Readability 提纯正文及合法 Markdown `| ... |` 表格，`--full-page` 返回整页内容。
+  - 被遮挡元素未传 `--force` 时返回明确遮挡错误，传 `--force` 后成功触发；OOPIF 子文档元素可通过统一索引交互。
+  - `wait-for-response` 命中 `/api/demo-data` 并返回状态码 200 与响应体；`page.pdf` 存在且文件头为合法 PDF（`%PDF-`）；`history` 返回导航条目；`batch` 顺序返回各步结果；MCP `tools/list` 完整覆盖全部新增 CUA/BUA 工具且 `browser_print_pdf` 载荷不被误提升为 MCP `image` 块。
+
+### TC-RCB-15：持久化 JavaScript REPL 会话、正交双权限门禁与 MCP `--mode repl` 精简模式验证
+- **操作步骤**：
+  1. 执行 `bifrost remote repl --local --docs all` 与 `bifrost remote repl --local --docs computer`，验证按需文档输出。
+  2. 在隔离临时 Bifrost 服务（非 9900 端口）上通过 Admin API 连续调用 `POST /_bifrost/api/remote-invoke/automation/repl`：
+     - 第 1 次：`{"session_id":"demo","code":"globalThis.counter = 41; computer.status().enabled"}`
+     - 第 2 次：`{"session_id":"demo","code":"globalThis.counter + 1"}`（验证跨调用持久化状态）
+     - 第 3 次：`{"session_id":"demo","reset":true,"code":"typeof globalThis.counter"}`（验证 `--reset` 清空 VM 状态）
+     - 第 4 次：`{"session_id":"demo","close":true}`（验证释放会话）
+     - 并调用 `GET /_bifrost/api/remote-invoke/automation/repl/docs` 与 `GET /_bifrost/api/remote-invoke/automation/repl`（预期 HTTP 405）。
+  3. 测试 CLI `--code`、`--file <PATH>`、标准输入管道（`printf '6 * 7' | ./target/debug/bifrost remote repl --local --session cli-demo`）与 `--close`。
+  4. 通过管道向 `bifrost remote mcp --mode repl` 发送 `tools/list` 与 `tools/call`（`automation_repl` 与 `automation_docs`），再测试返回 `images: [{ mime_type, data_base64 }]` 时的多图 MCP `image` 内容块提升。
+  5. 验证 E2EE Remote Invoke Executor 对 `command == "repl"` 同时强制执行 `computer_use` 与 `browser_use` 正交双权限（如 `computer_use=observe, browser_use=control` 允许 `computer.status()` 拒绝 `computer.click()`）。
+- **预期结果**：
+  - 同一 `session_id` 在连续求值间保留全局状态，`--reset` 后重新初始化，`--close` 后安全释放；`--code`、`--file` 与 stdin 三种输入模式均返回合法 JSON。
+  - `bifrost remote mcp --mode repl` 的 `tools/list` 精确仅返回 4 个工具（`automation_repl`、`automation_docs`、`computer_status`、`browser_status`），`--mode full` 包含 `automation_repl`、`automation_docs` 及全量 `computer_*` / `browser_*` 工具。
+  - `emitImage(...)` 产出的每一项均被提升为独立 MCP `{ "type": "image", "data": ..., "mimeType": ... }` 块，且 JSON 文本摘要中不再冗余包含原始 base64 字符串。
+  - Executor 严格校验两个正交权限，越权操作立即被拒绝。
+
+### TC-RCB-16：`Bifrost Computer Use.app` Helper 安装启动、TCC 载体与全屏接管覆盖层验证
+- **操作步骤**：
+  1. 在隔离临时数据目录执行 `BIFROST_DATA_DIR=./.bifrost-human-test-automation BIFROST_AUTOMATION_DRY_RUN_OPEN=1 ./target/debug/bifrost remote setup --install-helper --launch-helper --json`。
+  2. 通过隔离运行中的临时 Bifrost 实例调用 Admin API：
+     - `GET /_bifrost/api/remote-invoke/automation/helper/status`
+     - `POST /_bifrost/api/remote-invoke/automation/helper/install`
+     - `POST /_bifrost/api/remote-invoke/automation/helper/launch`
+     - `POST /_bifrost/api/remote-invoke/automation/helper/status`（预期 HTTP 405）与 `GET /_bifrost/api/remote-invoke/automation/helper/install`（预期 HTTP 405）。
+  3. 检查快速入口识别：`argv[0]` 为 `BifrostComputerUse` 或 `bifrost __cua-helper [--data-dir <PATH>]` 在 clap 解析前即分流至 macOS helper 主循环（非 macOS 返回明确不支持错误并退出码 1）。
+  4. 在浏览器打开 `http://127.0.0.1:<PORT>/_bifrost/settings?tab=remote-invoke` 与首次启动引导弹窗，在亮色（Light）和暗色（Dark）双主题下检查 `Bifrost Computer Use.app Helper (TCC + Overlay)` 卡片的 `Installed / Running / TCC Ready` 状态标签与一键 `Install & Launch Helper App` 按钮。
+- **预期结果**：
+  - `GET /helper/status` 返回完整状态 JSON（`installed`、`app_path`、`bundle_id`、`signed`、`running`、`accessibility_trusted`、`screen_recording_granted`、`overlay_available`）。
+  - macOS 下安装流程创建并签名 `Bifrost Computer Use.app` 载体包（解耦终端 TCC 身份并支持全屏发光接管边框与虚拟光标）；Admin API 错误方法返回 HTTP 405。
+  - WebUI `AutomationPanel` 与 `AutomationOnboardingModal` 在亮/暗双主题下均使用 Ant Design token 渲染，状态标签对比度清晰，点击 `Install & Launch Helper App` 后完成安装启动并自动刷新状态。
+
+## 清理步骤
+
+1. 终止本次测试派生的临时 Bifrost 实例、临时本地 HTML 服务和临时 Chromium 进程（仅按记录 PID 清理，严禁 `pkill -f bifrost`）。
+2. 删除临时目录 `./.bifrost-human-test-automation`。

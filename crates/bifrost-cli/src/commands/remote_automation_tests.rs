@@ -1,0 +1,677 @@
+use super::*;
+use bifrost_automation::browser::discovery::InstalledBrowser;
+use bifrost_automation::config::AutomationConfig;
+use bifrost_automation::permissions::PermissionItem;
+use tempfile::tempdir;
+
+static CLI_ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+struct ScopedEnvVar {
+    key: &'static str,
+    previous: Option<std::ffi::OsString>,
+}
+
+impl ScopedEnvVar {
+    fn set(key: &'static str, value: impl AsRef<std::ffi::OsStr>) -> Self {
+        let previous = std::env::var_os(key);
+        std::env::set_var(key, value);
+        Self { key, previous }
+    }
+
+    fn unset(key: &'static str) -> Self {
+        let previous = std::env::var_os(key);
+        std::env::remove_var(key);
+        Self { key, previous }
+    }
+}
+
+impl Drop for ScopedEnvVar {
+    fn drop(&mut self) {
+        if let Some(prev) = &self.previous {
+            std::env::set_var(self.key, prev);
+        } else {
+            std::env::remove_var(self.key);
+        }
+    }
+}
+
+#[tokio::test]
+async fn handle_remote_doctor_and_setup_cover_all_flags_isolated() {
+    let _lock = CLI_ENV_LOCK.lock().await;
+    let dir = tempdir().unwrap();
+    let native_hosts = dir.path().join("native-messaging-hosts");
+    std::fs::create_dir_all(&native_hosts).unwrap();
+
+    let _native_override = ScopedEnvVar::set(
+        "BIFROST_NATIVE_MESSAGING_DIR_OVERRIDE",
+        native_hosts.as_os_str(),
+    );
+    let _dry_open = ScopedEnvVar::set("BIFROST_AUTOMATION_DRY_RUN_OPEN", "1");
+
+    // Exercise handle_remote_doctor_in in both json and text modes.
+    handle_remote_doctor_in(dir.path(), &RemoteDoctorArgs { json: true })
+        .await
+        .expect("doctor json");
+    handle_remote_doctor_in(dir.path(), &RemoteDoctorArgs { json: false })
+        .await
+        .expect("doctor text");
+
+    // Exercise handle_remote_setup_in with --install-extension, --enable-codex-compat, --dismiss, --open, --json.
+    handle_remote_setup_in(
+        dir.path(),
+        &RemoteSetupArgs {
+            open: true,
+            launch_browser: false,
+            install_extension: true,
+            enable_codex_compat: true,
+            restore_codex_host: false,
+            install_helper: false,
+            launch_helper: false,
+            dismiss: true,
+            reset_onboarding: false,
+            json: true,
+        },
+    )
+    .await
+    .expect("setup install + codex compat + dismiss");
+
+    let cfg = AutomationConfig::load(dir.path()).unwrap();
+    assert!(cfg.onboarding.dismissed);
+    assert!(dir.path().join("browser-extension").exists());
+
+    // Exercise handle_remote_setup_in with --restore-codex-host, --reset-onboarding, text mode.
+    handle_remote_setup_in(
+        dir.path(),
+        &RemoteSetupArgs {
+            open: false,
+            launch_browser: false,
+            install_extension: false,
+            enable_codex_compat: false,
+            restore_codex_host: true,
+            install_helper: false,
+            launch_helper: false,
+            dismiss: false,
+            reset_onboarding: true,
+            json: false,
+        },
+    )
+    .await
+    .expect("setup restore codex + reset onboarding");
+
+    let cfg2 = AutomationConfig::load(dir.path()).unwrap();
+    assert!(!cfg2.onboarding.dismissed);
+}
+
+#[tokio::test]
+async fn handle_local_computer_and_browser_cover_status_abort_and_errors() {
+    let _lock = CLI_ENV_LOCK.lock().await;
+    let dir = tempdir().unwrap();
+
+    // Exercise handle_local_computer_in: status, abort trigger, abort reset, and error path.
+    handle_local_computer_in(
+        dir.path(),
+        &RemoteComputerArgs {
+            local: true,
+            action: RemoteComputerAction::Status,
+        },
+    )
+    .await
+    .expect("local computer status");
+
+    handle_local_computer_in(
+        dir.path(),
+        &RemoteComputerArgs {
+            local: true,
+            action: RemoteComputerAction::Abort {
+                reset: false,
+                reason: Some("test stop".into()),
+            },
+        },
+    )
+    .await
+    .expect("local computer abort");
+
+    handle_local_computer_in(
+        dir.path(),
+        &RemoteComputerArgs {
+            local: true,
+            action: RemoteComputerAction::Abort {
+                reset: true,
+                reason: None,
+            },
+        },
+    )
+    .await
+    .expect("local computer abort reset");
+
+    let click_err = handle_local_computer_in(
+        dir.path(),
+        &RemoteComputerArgs {
+            local: true,
+            action: RemoteComputerAction::Click(Box::new(ComputerClickArgs {
+                element_index: None,
+                x: None,
+                y: None,
+                button: "left".into(),
+                click_count: 1,
+                app: Some("Notes".into()),
+                coordinate_space: None,
+                no_ax_press: false,
+                modifiers: Vec::new(),
+                duration_ms: None,
+            })),
+        },
+    )
+    .await;
+    assert!(click_err.is_err());
+
+    // Exercise handle_local_browser_in: status, invalid CDP params error, and disconnected command error.
+    handle_local_browser_in(
+        dir.path(),
+        &RemoteBrowserArgs {
+            local: true,
+            endpoint: None,
+            action: RemoteBrowserAction::Status,
+        },
+    )
+    .await
+    .expect("local browser status");
+
+    let bad_cdp = handle_local_browser_in(
+        dir.path(),
+        &RemoteBrowserArgs {
+            local: true,
+            endpoint: None,
+            action: RemoteBrowserAction::Cdp(Box::new(BrowserCdpArgs {
+                method: "Page.reload".into(),
+                params: "{invalid".into(),
+                tab_id: None,
+            })),
+        },
+    )
+    .await;
+    assert!(bad_cdp.is_err());
+
+    let disconnected_err = handle_local_browser_in(
+        dir.path(),
+        &RemoteBrowserArgs {
+            local: true,
+            endpoint: Some("http://127.0.0.1:1".into()),
+            action: RemoteBrowserAction::CloseTab {
+                tab_id: "missing".into(),
+            },
+        },
+    )
+    .await;
+    assert!(disconnected_err.is_err());
+}
+
+#[test]
+fn write_screenshot_if_present_handles_missing_valid_and_invalid_base64() {
+    let dir = tempdir().unwrap();
+    let noop_path = dir.path().join("noop.png");
+    write_screenshot_if_present(&json!({"width": 10}), noop_path.to_str().unwrap())
+        .expect("missing data_base64 is noop");
+    assert!(!noop_path.exists());
+
+    let ok_path = dir.path().join("ok.png");
+    write_screenshot_if_present(&json!({"data_base64": "AQID"}), ok_path.to_str().unwrap())
+        .expect("valid base64 writes file");
+    assert_eq!(std::fs::read(&ok_path).unwrap(), vec![1, 2, 3]);
+
+    let bad_path = dir.path().join("bad.png");
+    let err = write_screenshot_if_present(
+        &json!({"data_base64": "!!!not-base64!!!"}),
+        bad_path.to_str().unwrap(),
+    );
+    assert!(err.is_err());
+
+    // PrintPdf --output writes decoded PDF bytes and rejects invalid base64.
+    let pdf_path = dir.path().join("out.pdf");
+    write_browser_action_output_if_present(
+        &RemoteBrowserAction::PrintPdf(Box::new(BrowserPrintPdfArgs {
+            landscape: true,
+            no_background: false,
+            paper_width: Some(8.5),
+            paper_height: Some(11.0),
+            output: Some(pdf_path.to_str().unwrap().to_string()),
+            tab_id: None,
+        })),
+        &json!({"mime_type": "application/pdf", "data_base64": "JVBERi0xLjQK"}),
+    )
+    .expect("valid pdf base64 writes file");
+    assert_eq!(std::fs::read(&pdf_path).unwrap(), b"%PDF-1.4\n");
+
+    let bad_pdf_err = write_browser_action_output_if_present(
+        &RemoteBrowserAction::PrintPdf(Box::new(BrowserPrintPdfArgs {
+            landscape: false,
+            no_background: true,
+            paper_width: None,
+            paper_height: None,
+            output: Some(dir.path().join("bad.pdf").to_str().unwrap().to_string()),
+            tab_id: None,
+        })),
+        &json!({"data_base64": "!!!invalid!!!"}),
+    );
+    assert!(bad_pdf_err.is_err());
+
+    // Screenshot without --output and non-output actions are no-ops.
+    write_browser_action_output_if_present(
+        &RemoteBrowserAction::Screenshot(Box::new(BrowserScreenshotArgs {
+            tab_id: None,
+            full_page: false,
+            output: None,
+        })),
+        &json!({"data_base64": "AQID"}),
+    )
+    .expect("screenshot without output is noop");
+    write_browser_action_output_if_present(&RemoteBrowserAction::Status, &json!({}))
+        .expect("status action is noop");
+}
+
+#[tokio::test]
+async fn batch_json_validation_rejects_malformed_and_non_array_steps() {
+    let dir = tempdir().unwrap();
+
+    assert!(parse_batch_steps(r#"[{"command":"status"}]"#, "computer").is_ok());
+    assert!(parse_batch_steps("{not-json", "computer").is_err());
+    assert!(parse_batch_steps(r#"{"command":"status"}"#, "browser").is_err());
+
+    let comp_err = handle_local_computer_in(
+        dir.path(),
+        &RemoteComputerArgs {
+            local: true,
+            action: RemoteComputerAction::Batch(Box::new(AutomationBatchArgs {
+                steps: "{bad-json".into(),
+                stop_on_error: true,
+                continue_on_error: false,
+            })),
+        },
+    )
+    .await;
+    assert!(comp_err.is_err());
+
+    let brow_err = handle_local_browser_in(
+        dir.path(),
+        &RemoteBrowserArgs {
+            local: true,
+            endpoint: None,
+            action: RemoteBrowserAction::Batch(Box::new(AutomationBatchArgs {
+                steps: r#"{"not":"an-array"}"#.into(),
+                stop_on_error: true,
+                continue_on_error: false,
+            })),
+        },
+    )
+    .await;
+    assert!(brow_err.is_err());
+}
+
+#[tokio::test]
+async fn format_doctor_report_covers_all_permission_states_and_branches() {
+    let dir = tempdir().unwrap();
+    let mgr = AutomationManager::new(dir.path().to_path_buf(), None);
+    let mut report = mgr.status_report().await;
+
+    // Branch A: carrier warning present, all 4 PermissionState variants, disconnected, no browsers, prompt onboarding.
+    report.permissions.carrier.warning = Some("CLI carrier warning".into());
+    report.permissions.items = vec![
+        PermissionItem {
+            id: "p1".into(),
+            title: "Accessibility".into(),
+            state: PermissionState::Granted,
+            required_for: "computer_use".into(),
+            settings_url: None,
+            guidance: "granted".into(),
+        },
+        PermissionItem {
+            id: "p2".into(),
+            title: "Screen Recording".into(),
+            state: PermissionState::Denied,
+            required_for: "computer_use".into(),
+            settings_url: None,
+            guidance: "enable it".into(),
+        },
+        PermissionItem {
+            id: "p3".into(),
+            title: "Automation".into(),
+            state: PermissionState::Unknown,
+            required_for: "computer_use".into(),
+            settings_url: None,
+            guidance: "check it".into(),
+        },
+        PermissionItem {
+            id: "p4".into(),
+            title: "Other".into(),
+            state: PermissionState::NotRequired,
+            required_for: "none".into(),
+            settings_url: None,
+            guidance: "n/a".into(),
+        },
+    ];
+    report.browser.connected = false;
+    report.browser.installed_browsers.clear();
+    report.should_prompt_onboarding = true;
+
+    let text_a = format_doctor_report(&report);
+    assert!(text_a.contains("Notice: CLI carrier warning"));
+    assert!(text_a.contains("[OK] Accessibility"));
+    assert!(text_a.contains("[MISSING] Screen Recording"));
+    assert!(text_a.contains("[CHECK] Automation"));
+    assert!(text_a.contains("[N/A] Other"));
+    assert!(text_a.contains("Guidance:"));
+    assert!(text_a.contains("Installed Chromium Browsers: none detected"));
+    assert!(text_a.contains("Tip: Run `bifrost remote setup --open --launch-browser`"));
+
+    // Branch B: no carrier warning, connected, browsers detected, onboarding ready.
+    report.permissions.carrier.warning = None;
+    report.browser.connected = true;
+    report.browser.installed_browsers = vec![
+        InstalledBrowser {
+            family: "chrome".into(),
+            name: "Google Chrome".into(),
+            executable_path: "/Applications/Google Chrome.app".into(),
+        },
+        InstalledBrowser {
+            family: "edge".into(),
+            name: "Microsoft Edge".into(),
+            executable_path: "/Applications/Microsoft Edge.app".into(),
+        },
+    ];
+    report.should_prompt_onboarding = false;
+
+    let text_b = format_doctor_report(&report);
+    assert!(!text_b.contains("Notice:"));
+    assert!(!text_b.contains("Guidance:"));
+    assert!(text_b.contains("Installed Chromium Browsers: Google Chrome, Microsoft Edge"));
+    assert!(text_b.contains("Status: Ready for remote Computer Use & Browser Use."));
+}
+
+#[tokio::test]
+async fn print_startup_automation_hint_respects_env_and_dismissed_config() {
+    let _lock = CLI_ENV_LOCK.lock().await;
+    let dir = tempdir().unwrap();
+
+    // 1. Disabled via env var -> early return.
+    {
+        let _disable = ScopedEnvVar::set(DISABLE_AUTOMATION_PROMPT_ENV, "1");
+        print_startup_automation_hint(dir.path());
+    }
+
+    // 2. Env unset, onboarding dismissed -> early return.
+    {
+        let _enable = ScopedEnvVar::unset(DISABLE_AUTOMATION_PROMPT_ENV);
+        let mut cfg = AutomationConfig::default();
+        cfg.onboarding.dismissed = true;
+        cfg.save(dir.path()).unwrap();
+        print_startup_automation_hint(dir.path());
+
+        // 3. Env unset, onboarding NOT dismissed -> probes permissions and prints hint if incomplete.
+        cfg.onboarding.dismissed = false;
+        cfg.save(dir.path()).unwrap();
+        print_startup_automation_hint(dir.path());
+    }
+
+    // 4. Pure hint formatter covers all branches deterministically regardless of host TCC state.
+    let mut cfg = AutomationConfig::default();
+    let mut perms = bifrost_automation::permissions::probe_permissions();
+    perms.computer_use_supported = true;
+    perms.computer_use_ready = false;
+    let hint = format_startup_automation_hint(&cfg, &perms).expect("expected hint");
+    assert!(hint.contains("OS permissions incomplete"));
+    assert!(hint.contains("bifrost remote setup --open"));
+
+    perms.computer_use_ready = true;
+    assert!(format_startup_automation_hint(&cfg, &perms).is_none());
+
+    cfg.onboarding.dismissed = true;
+    perms.computer_use_ready = false;
+    assert!(format_startup_automation_hint(&cfg, &perms).is_none());
+}
+
+#[tokio::test]
+async fn handle_remote_setup_launch_browser_and_error_paths() {
+    let _lock = CLI_ENV_LOCK.lock().await;
+    let dir = tempdir().unwrap();
+    let native_hosts = dir.path().join("native-hosts");
+    std::fs::create_dir_all(&native_hosts).unwrap();
+    let _native_override = ScopedEnvVar::set(
+        "BIFROST_NATIVE_MESSAGING_DIR_OVERRIDE",
+        native_hosts.as_os_str(),
+    );
+
+    // launch_browser=true with a non-existent preferred_browser fails fast without spawning a real browser.
+    let mut cfg = AutomationConfig::default();
+    cfg.browser_use.preferred_browser = "/nonexistent/bifrost-test-browser-bin".into();
+    cfg.browser_use.cdp_endpoint = Some("http://127.0.0.1:1".into());
+    cfg.save(dir.path()).unwrap();
+
+    handle_remote_setup_in(
+        dir.path(),
+        &RemoteSetupArgs {
+            open: false,
+            launch_browser: true,
+            install_extension: false,
+            enable_codex_compat: false,
+            restore_codex_host: false,
+            install_helper: false,
+            launch_helper: false,
+            dismiss: false,
+            reset_onboarding: false,
+            json: true,
+        },
+    )
+    .await
+    .expect("setup with launch_browser swallows launch failure gracefully");
+
+    // Regular file as data_dir exercises error propagation in dismiss, install_extension, and codex_compat.
+    let blocking_file = dir.path().join("file_not_dir");
+    std::fs::write(&blocking_file, b"x").unwrap();
+
+    let dismiss_err = handle_remote_setup_in(
+        &blocking_file,
+        &RemoteSetupArgs {
+            open: false,
+            launch_browser: false,
+            install_extension: false,
+            enable_codex_compat: false,
+            restore_codex_host: false,
+            install_helper: false,
+            launch_helper: false,
+            dismiss: true,
+            reset_onboarding: false,
+            json: false,
+        },
+    )
+    .await;
+    assert!(dismiss_err.is_err());
+
+    let install_err = handle_remote_setup_in(
+        &blocking_file,
+        &RemoteSetupArgs {
+            open: false,
+            launch_browser: false,
+            install_extension: true,
+            enable_codex_compat: false,
+            restore_codex_host: false,
+            install_helper: false,
+            launch_helper: false,
+            dismiss: false,
+            reset_onboarding: false,
+            json: false,
+        },
+    )
+    .await;
+    assert!(install_err.is_err());
+}
+
+#[test]
+fn cua_helper_invocation_parser_matches_bundle_and_hidden_subcommand() {
+    let default_dir = Path::new("/tmp/default-bifrost-dir");
+
+    // Normal CLI invocation does not trigger helper fast-path.
+    assert_eq!(
+        parse_cua_helper_invocation_with_default(["bifrost", "remote", "doctor"], default_dir),
+        None
+    );
+
+    // Invoked via macOS bundle binary name (`BifrostComputerUse`) with default or custom --data-dir.
+    assert_eq!(
+        parse_cua_helper_invocation_with_default(
+            ["/Applications/Bifrost Computer Use.app/Contents/MacOS/BifrostComputerUse"],
+            default_dir
+        ),
+        Some(default_dir.to_path_buf())
+    );
+    assert_eq!(
+        parse_cua_helper_invocation_with_default(
+            [
+                "/Applications/Bifrost Computer Use.app/Contents/MacOS/BifrostComputerUse",
+                "--data-dir",
+                "/tmp/custom-dir"
+            ],
+            default_dir
+        ),
+        Some(PathBuf::from("/tmp/custom-dir"))
+    );
+
+    // Invoked via hidden subcommand `bifrost __cua-helper --data-dir=...`.
+    assert_eq!(
+        parse_cua_helper_invocation_with_default(["bifrost", "__cua-helper"], default_dir),
+        Some(default_dir.to_path_buf())
+    );
+    assert_eq!(
+        parse_cua_helper_invocation_with_default(
+            ["bifrost", "__cua-helper", "--data-dir=/tmp/eq-dir"],
+            default_dir
+        ),
+        Some(PathBuf::from("/tmp/eq-dir"))
+    );
+}
+
+#[tokio::test]
+async fn repl_args_builder_and_local_execution_cover_all_modes() {
+    use clap::Parser;
+    use std::io::Cursor;
+
+    #[derive(Parser)]
+    struct TestReplCli {
+        #[command(flatten)]
+        args: RemoteReplArgs,
+    }
+
+    let dir = tempdir().unwrap();
+
+    // 1. --docs mode routes to repl_docs.
+    let parsed_docs = TestReplCli::try_parse_from(["repl", "--docs", "computer"]).unwrap();
+    let (op, payload) =
+        build_repl_remote_args_with_reader(&parsed_docs.args, Option::<Cursor<&[u8]>>::None)
+            .unwrap();
+    assert_eq!(op, "repl_docs");
+    assert_eq!(payload["topic"], "computer");
+
+    // 2. --code mode forwards session, timeout, endpoint, reset, close.
+    let parsed_code = TestReplCli::try_parse_from([
+        "repl",
+        "--local",
+        "--session",
+        "s1",
+        "--reset",
+        "--timeout-ms",
+        "12000",
+        "--endpoint",
+        "http://127.0.0.1:9222",
+        "--code",
+        "1 + 2",
+    ])
+    .unwrap();
+    let (op, payload) =
+        build_repl_remote_args_with_reader(&parsed_code.args, Option::<Cursor<&[u8]>>::None)
+            .unwrap();
+    assert_eq!(op, "repl");
+    assert_eq!(payload["session_id"], "s1");
+    assert_eq!(payload["reset"], true);
+    assert_eq!(payload["close"], false);
+    assert_eq!(payload["timeout_ms"], 12000);
+    assert_eq!(payload["endpoint"], "http://127.0.0.1:9222");
+    assert_eq!(payload["code"], "1 + 2");
+
+    // 3. --file mode reads JavaScript file contents.
+    let script_path = dir.path().join("demo.js");
+    std::fs::write(&script_path, "const x = 40; x + 2;").unwrap();
+    let parsed_file =
+        TestReplCli::try_parse_from(["repl", "--file", script_path.to_str().unwrap()]).unwrap();
+    let (op, payload) =
+        build_repl_remote_args_with_reader(&parsed_file.args, Option::<Cursor<&[u8]>>::None)
+            .unwrap();
+    assert_eq!(op, "repl");
+    assert_eq!(payload["code"], "const x = 40; x + 2;");
+
+    // Missing file fails cleanly.
+    let missing =
+        TestReplCli::try_parse_from(["repl", "--file", "/nonexistent/bifrost-repl-missing.js"])
+            .unwrap();
+    assert!(
+        build_repl_remote_args_with_reader(&missing.args, Option::<Cursor<&[u8]>>::None).is_err()
+    );
+
+    // 4. Stdin fallback reads code when neither --code nor --file is supplied.
+    let parsed_stdin = TestReplCli::try_parse_from(["repl", "--session", "stdin-s"]).unwrap();
+    let (op, payload) = build_repl_remote_args_with_reader(
+        &parsed_stdin.args,
+        Some(Cursor::new(b"6 * 7".as_slice())),
+    )
+    .unwrap();
+    assert_eq!(op, "repl");
+    assert_eq!(payload["code"], "6 * 7");
+
+    // Empty stdin without --reset/--close fails cleanly.
+    assert!(build_repl_remote_args_with_reader(
+        &parsed_stdin.args,
+        Some(Cursor::new(b"   \n".as_slice())),
+    )
+    .is_err());
+
+    // 5. Standalone --reset and --close do not require code or stdin.
+    let parsed_close = TestReplCli::try_parse_from(["repl", "--session", "s2", "--close"]).unwrap();
+    let (op, payload) =
+        build_repl_remote_args_with_reader(&parsed_close.args, Option::<Cursor<&[u8]>>::None)
+            .unwrap();
+    assert_eq!(op, "repl");
+    assert_eq!(payload["close"], true);
+    assert!(payload.get("code").is_none());
+
+    // 6. Local execution via handle_local_repl_in for --docs, --code, and --close.
+    handle_local_repl_in(dir.path(), &parsed_docs.args)
+        .await
+        .expect("local repl docs");
+    handle_local_repl_in(dir.path(), &parsed_code.args)
+        .await
+        .expect("local repl code");
+    handle_local_repl_in(dir.path(), &parsed_close.args)
+        .await
+        .expect("local repl close");
+}
+
+#[tokio::test]
+async fn handle_remote_setup_install_and_launch_helper_flags_work_in_dry_run() {
+    let _lock = CLI_ENV_LOCK.lock().await;
+    let dir = tempdir().unwrap();
+    let _dry_open = ScopedEnvVar::set("BIFROST_AUTOMATION_DRY_RUN_OPEN", "1");
+
+    let res = handle_remote_setup_in(
+        dir.path(),
+        &RemoteSetupArgs {
+            install_helper: true,
+            launch_helper: true,
+            json: true,
+            ..Default::default()
+        },
+    )
+    .await;
+
+    #[cfg(target_os = "macos")]
+    res.expect("setup --install-helper --launch-helper succeeds in dry-run on macOS");
+    #[cfg(not(target_os = "macos"))]
+    let _ = res;
+}

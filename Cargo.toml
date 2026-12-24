@@ -11,6 +11,7 @@ members = [
   "crates/bifrost-sync",
   "crates/bifrost-device",
   "crates/bifrost-asr",
+  "crates/bifrost-automation",
   "crates/bifrost-admin",
   "crates/bifrost-cli",
   "crates/bifrost-power",

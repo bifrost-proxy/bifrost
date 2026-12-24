@@ -4,7 +4,7 @@
 
 Bifrost 的 skill 体系覆盖两个交叉面：
 
-1. **对外分发**：`bifrost-cli` 的 `install-skill` 子命令负责把 `SKILL.md` 与 `skill_remote.md` 安装到标准 `.agents/skills` 与 Claude Code `.claude/skills` 的全局或项目级路径，让支持 Agent Skills 标准的不同 agent 通过同一目录发现 Bifrost 技能。目标是覆盖式安装、脱机可用（内嵌兜底）、支持自定义目录与项目级安装、脚本友好。
+1. **对外分发**：仓库根目录 `skills/` 是所有可分发技能的唯一源码目录（当前包含 `skills/bifrost/`，采用 OpenAI Agent Skills 多文件目录规范：精简低 token 路由 `SKILL.md` + `references/*.md` 按需参考文档）。`bifrost-cli` 的 `build.rs` 在编译期自动递归扫描 `skills/` 生成嵌入式清单，`install-skill` 子命令在线通过 GitHub Trees API 发现并下载 `skills/` 下全部文件（失败/离线或 `BIFROST_INSTALL_SKILL_SOURCE=embedded` 时无缝回退到内嵌完整目录），释放到标准 `.agents/skills` 与 Claude Code `.claude/skills` 的全局或项目级路径，并安全清理标准目录中遗留的旧 `bifrost-remote/` 目录。
 2. **对内 runtime**：`crates/skills` crate 承载 skill executor、registry watcher、packager、authoring 状态机；`crates/agent` 里 `SkillsManager::build_skills_instructions()` 把 enabled skill 的名称/描述/路径注入 system prompt（不 eager 注入 body），`AgentSession::new_with_work_dir()` 在真实 session 中装配 `SkillRegistry`。Admin API `POST /agent/skills/import` 接收原始包 bytes，前端 Skill Creator Wizard/Editor 共享 form schema，IM CLI 的 secret 解析走强类型错误。
 
 feat/agent review fixpass 已经把多个 review 结论沉到代码：executor env 白名单、watcher 精准 reload、checksum 缺失处理、packager scope 保留、authoring 状态机、runtime 装配 SkillRegistry、prompt digest 有界、长期记忆 append 加 advisory lock、admin import 拒收 client PathBuf、CLI secret 强类型、Web 表单 fence 转义、IM Gateway loading/error 清理、E2E env 隔离与 storage size guard。本设计把上述方案统一固化，并按标准模板给出验证与切分。
@@ -14,14 +14,14 @@ feat/agent review fixpass 已经把多个 review 结论沉到代码：executor e
 ### 必须实现
 
 - **install-skill CLI**：
-  - `bifrost install-skill [OPTIONS]` 覆盖式安装最新 `SKILL.md` + `skill_remote.md` 到各工具目录，遵循 Standard Agent Skills Format。
+  - 仓库根目录 `skills/` 采用 OpenAI Agent Skills 多文件目录布局：当前为 `skills/bifrost/`（精简入口路由 `SKILL.md` + `references/proxy-and-rules.md`、`references/traffic-and-replay.md`、`references/im-agent-voice.md`、`references/remote-invoke.md`、`references/remote-automation.md`）；仓库根 `SKILL.md` 保持精简同步路由，`skill_remote.md` 作为薄兼容入口指向 `skills/bifrost/`。
+  - `crates/bifrost-cli/build.rs` 编译期自动递归扫描 `skills/`，为每个目录/文件输出 `cargo:rerun-if-changed`，校验每个一级技能子目录均包含 `SKILL.md`，并生成 `OUT_DIR/embedded_skills.rs`（`EmbeddedSkillFile` + `EMBEDDED_SKILL_FILES`），后续新增参考文档或新技能子目录无需修改 Rust 代码。
+  - `bifrost install-skill [OPTIONS]` 在线优先查询 GitHub Git Trees API 发现 `skills/<skill>/<rel_path>`（拒绝 `..`、前导 `/`、反斜杠等路径遍历项）并逐个拉取；网络失败、返回截断/不完整或 >45s 超时回退到 `EMBEDDED_SKILL_FILES` 完整副本；`BIFROST_INSTALL_SKILL_SOURCE=embedded` 强制走嵌入。
   - 支持 `--tool/-t`（`universal`/`claude-code`/`all`，默认 `all`）；历史 vendor target 返回 `Unknown tool`。
-  - 支持 `--dir/-d` 自定义目录（与 `--cwd` 互斥）；支持 `--cwd` 项目级安装。
-  - 支持 `-y`/`--yes` 跳过确认。
-  - 网络失败或 >45s 超时回退到 `include_str!` 嵌入副本；`BIFROST_INSTALL_SKILL_SOURCE=embedded` 强制走嵌入。
-  - `universal` 只写入 `.agents/skills`，作为跨 agent 的标准可发现目录。
-  - `claude-code` 只写入 `.claude/skills`，保留 Claude Code 的显式兼容目录。
-  - `all` 恰好覆盖上述两个目录，不再复制到历史 vendor 专用目录。
+  - 支持 `--dir/-d` 自定义目录（与 `--cwd` 互斥）；支持 `--cwd` 项目级安装；支持 `-y`/`--yes` 跳过确认。
+  - 释放目录时自动创建子目录（如 `references/`）、覆盖写入并清理 `references/` 中已失效的旧文件；在标准技能根目录（如 `~/.agents/skills`、`~/.claude/skills`、`./.agents/skills`、`./.claude/skills` 或 `.../skills/bifrost`）安装统一 `bifrost` 技能时，若同级 `bifrost-remote/SKILL.md` 确认为旧版 `name: "bifrost-remote"` / `name: bifrost-remote`，则安全清理该遗留目录。
+  - `bifrost-admin` 启动安装校验（`crates/bifrost-admin/src/handlers/system/skill_install.rs`）改为验证统一 `bifrost` 多文件包（`SKILL.md` + `references/remote-invoke.md` + `references/remote-automation.md`）。
+  - `universal` 只写入 `.agents/skills`，`claude-code` 只写入 `.claude/skills`，`all` 恰好覆盖上述两个目录，不再复制到历史 vendor 专用目录。
 - **Skills runtime**：
   - Executor `env_clear()` 后保留白名单：`PATH`、`HOME`、`USER`、`LOGNAME`、`LANG`、`LC_ALL`、`LC_CTYPE`、`TMPDIR`、`TEMP`、`TMP`、`TERM`、`SHELL`、`SSL_CERT_FILE`、`SSL_CERT_DIR`、`CARGO_HOME`、`RUSTUP_HOME`，再叠加 `SkillManifest.env`。
   - `SkillRegistry::reload_one(slug)` 仅重建对应 slug；目录不存在则删除索引；其他 skill 不受影响；watcher 从事件路径反推 root 下第一级 slug 触发差异重载。
@@ -85,43 +85,44 @@ feat/agent review fixpass 已经把多个 review 结论沉到代码：executor e
 
 ## 技术细节
 
-### 1. install-skill 下载源与嵌入副本
+### 1. install-skill 下载源与编译期自动嵌入
+
+`crates/bifrost-cli/build.rs` 在编译期递归遍历仓库根目录 `skills/`，按 `(skill_name, rel_path)` 排序并生成 `OUT_DIR/embedded_skills.rs`：
+
+```rust
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EmbeddedSkillFile {
+    pub skill_name: &'static str,
+    pub rel_path: &'static str,
+    pub content: &'static str,
+}
+
+pub const EMBEDDED_SKILL_FILES: &[EmbeddedSkillFile] = &[ /* generated from skills/ */ ];
+```
 
 `crates/bifrost-cli/src/commands/install_skill.rs`：
 
-```rust
-const SKILL_RAW_URL: &str = "https://raw.githubusercontent.com/bifrost-proxy/bifrost/main/SKILL.md";
-const REMOTE_SKILL_RAW_URL: &str =
-    "https://raw.githubusercontent.com/bifrost-proxy/bifrost/main/skill_remote.md";
-const EMBEDDED_SKILL_MD: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../SKILL.md"));
-const EMBEDDED_REMOTE_SKILL_MD: &str =
-    include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../skill_remote.md"));
+- `download_skill_bundle()`：
+  - `BIFROST_INSTALL_SKILL_SOURCE=embedded` 时直接返回 `EMBEDDED_SKILL_FILES` 构造的完整 `SkillBundle`。
+  - 在线模式通过 `bifrost_core::github_blocking_reqwest_client_builder()` 请求 `https://api.github.com/repos/bifrost-proxy/bifrost/git/trees/main?recursive=1`（整体 45s 硬超时），过滤 `skills/<skill>/<rel_path>` 的 `blob` 条目并执行安全路径校验（拒绝 `..`、前导 `/`、反斜杠、空段、截断或缺少 `SKILL.md` 的树），再从 `https://raw.githubusercontent.com/bifrost-proxy/bifrost/main/skills/<skill>/<rel_path>` 拉取各文件。
+  - 任一网络/HTTP/超时/校验失败统一回退到完整内嵌 `EMBEDDED_SKILL_FILES`，避免产出半残目录。
+- frontmatter warning：下载的 `SKILL.md` 缺标准 YAML frontmatter `---` 时输出提示（不阻塞安装）。
 
-const SKILL_SOURCES: &[SkillSource] = &[
-    SkillSource::Bifrost { url: SKILL_RAW_URL, embedded: EMBEDDED_SKILL_MD, sub_dir: "bifrost" },
-    SkillSource::BifrostRemote { url: REMOTE_SKILL_RAW_URL, embedded: EMBEDDED_REMOTE_SKILL_MD, sub_dir: "bifrost-remote" },
-];
-```
+### 2. 工具映射与多文件目录布局
 
-- `download_skill_source(source)`：`ureq` GET，45s 超时；失败或 non-2xx 回退 `embedded`。
-- `download_skill_bundle()` 顺序下载两份 skill；`BIFROST_INSTALL_SKILL_SOURCE=embedded` 强制嵌入。
-- frontmatter warning：下载内容缺 `---` 时 stderr warning（不 fail），提示各 agent 需要 name/description frontmatter。
-
-### 2. 工具映射与目录
-
-统一 `skills/bifrost/SKILL.md` + `skills/bifrost-remote/SKILL.md` 双子目录：
+统一分发 `skills/bifrost/` 多文件目录（含 `SKILL.md` 与 `references/*.md`），并支持未来在 `skills/<other>/` 下扩展新技能：
 
 | 目标 | 标识 | 全局路径 | `--cwd` 项目路径 |
 | --- | --- | --- | --- |
-| Standard Agent Skills | `universal` | `~/.agents/skills/bifrost/SKILL.md` | `./.agents/skills/bifrost/SKILL.md` |
-| Claude Code | `claude-code` | `~/.claude/skills/bifrost/SKILL.md` | `./.claude/skills/bifrost/SKILL.md` |
+| Standard Agent Skills | `universal` | `~/.agents/skills/bifrost/{SKILL.md,references/*.md}` | `./.agents/skills/bifrost/{SKILL.md,references/*.md}` |
+| Claude Code | `claude-code` | `~/.claude/skills/bifrost/{SKILL.md,references/*.md}` | `./.claude/skills/bifrost/{SKILL.md,references/*.md}` |
 
 `all` 返回以上两个目标。`codex`、`trae`、`cursor`、`github-copilot` 等历史标识返回 `Unknown tool`，不写入任何历史目录。
 
 - `all` 展开：Standard Agent Skills（`.agents/skills`）+ Claude Code（`.claude/skills`）。
-- `resolve_target_dirs(tool, custom_dir, cwd)`：`--dir` 只替换父目录；`--cwd` 走项目路径；`--dir` 与 `--cwd` 互斥。
-- `install_to_dir()`：创建父目录 → 写入文件（覆盖）。
-- `install_to_tool()`：一个 tool 可映射多个目录，逐个写。
+- `resolve_target_dirs(tool, custom_dir, cwd)`：`--dir` 直接作为主技能 `bifrost` 的目标目录（其余未来技能落于其同级目录）；`--cwd` 走项目路径；`--dir` 与 `--cwd` 互斥。
+- `install_skill_dir()`：校验相对路径安全拼接 → 创建父目录（如 `references/`）→ 覆盖写入全部文件 → 清理 `references/` 下已从 manifest 移除的过期文件。
+- `cleanup_legacy_remote_skill_dir()`：在标准技能根目录安装统一 `bifrost` 技能后，检查同级 `bifrost-remote/SKILL.md` 是否确实包含 `name: "bifrost-remote"` 或 `name: bifrost-remote`，确认后移除旧 `bifrost-remote/` 目录，绝不误删无关用户目录。
 
 ### 3. CLI 参数与错误处理
 

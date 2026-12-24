@@ -182,7 +182,8 @@ export type CallStatus = 'pending' | 'authorized' | 'key_exchanged' | 'streaming
 export type PairingStatus = 'created' | 'code_verified' | 'pending_approval' | 'approved' | 'rejected' | 'expired' | 'cancelled';
 export type RemoteInvokeGrantScope = 'remote_query' | 'remote_shell_exec' | 'remote_shell_interactive' | 'remote_power_mgmt';
 export type FileAccessScope = 'none' | 'read' | 'read_write';
-export type RemoteCommandKind = 'query.readonly' | 'shell.exec' | 'file' | 'power.mgmt';
+export type AutomationScope = 'none' | 'observe' | 'control';
+export type RemoteCommandKind = 'query.readonly' | 'shell.exec' | 'file' | 'power.mgmt' | 'computer.use' | 'browser.use';
 
 export interface RemoteInvokeConfig {
   enabled: boolean;
@@ -276,6 +277,8 @@ export interface RemoteInvokeGrant {
   grant_mode: GrantMode;
   grant_scope: RemoteInvokeGrantScope;
   file_access?: FileAccessScope;
+  computer_use?: AutomationScope;
+  browser_use?: AutomationScope;
   ssh_key_id?: string;
   ssh_key_fingerprint?: string;
   status: GrantStatus;

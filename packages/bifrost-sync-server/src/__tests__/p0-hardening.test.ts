@@ -17,6 +17,8 @@ const V5_GRANT_COLUMNS = [
   'ssh_key_id',
   'ssh_key_fingerprint',
   'file_access',
+  'computer_use',
+  'browser_use',
   'caller_pubkey',
   'caller_pubkey_fp',
   'session_token_hash',

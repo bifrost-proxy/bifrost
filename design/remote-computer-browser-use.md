@@ -1,0 +1,206 @@
+# Remote Computer Use & Browser Use 设计方案
+
+> 状态：开发中 | 更新时间：2026-12-24
+
+## 1. 背景与目标
+
+Bifrost Remote Invoke 当前已支持只读诊断（`query.readonly`）、受控 Shell（`shell.exec`）、受控文件（`file`）、防休眠（`power.mgmt`）和 IM Gateway（`im.gateway`），但缺少面向桌面应用与浏览器的专用 **Computer Use** 与 **Browser Use** 能力。导致远程接入的 Agent 或操作端无法安全、结构化地查看屏幕/无障碍树、操作桌面 GUI 或复用本机浏览器会话。
+
+借鉴 Codex 现有的 `unified-computer-use` / `@oai/sky` / `browser` 架构经验，本方案在 Bifrost 中原生集成 **Computer Use** 与 **Browser Use**，并提供**启动权限体检与一键引导**，实现“本机一次授权、远端随时受控操作”。
+
+### 用户目标验证清单
+
+- **必须实现**
+  1. **权限体检与启动引导**：检测 macOS TCC 系统权限（Accessibility 辅助功能、Screen Recording 屏幕录制、Automation 自动化）、识别运行载体（`Bifrost.app` vs 终端宿主）、检测已安装浏览器与 CDP 连接状态，提供一键打开系统隐私设置、启动向导弹窗/CLI 提示与 `bifrost remote setup` / `bifrost remote doctor`。
+  2. **专用 Computer Use 引擎（`crates/bifrost-automation`）**：一期完整实现 macOS 原生能力（`AXUIElement` 窗口/元素无障碍树 + Diff、屏幕/窗口截图、`CGEvent` 点击/输入/快捷键/滚动/拖拽/粘贴 + App 黑白名单策略 + 紧急中止标记），Windows / Linux 提供完整 trait 骨架与明确平台提示。
+  3. **专用 Browser Use 引擎（`crates/bifrost-automation`）**：一期基于原生 Rust WebSocket CDP 实现，支持接管已开启远程调试端口的 Chrome/Edge 以及拉起/复用 `~/.bifrost/browser-profile/` 持久化受管浏览器（可选继承 Bifrost 代理），支持 Tab 管理、导航、`Accessibility.getFullAXTree` 索引化与 Diff、截图、点击/输入/设值/按键/滚动、JS 执行与原始 CDP 发送。
+  4. **Remote Invoke 正交权限与 E2E 执行链路**：在 `crates/bifrost-admin` 中扩展正交权限 `ComputerUseScope` / `BrowserUseScope`（`none | observe | control`）与 `CommandKind::ComputerUse` / `CommandKind::BrowserUse`，支持 Target 本地策略持久化、观测/控制分级鉴权、审计日志与 Admin API。
+  5. **Caller 侧 CLI + MCP 双入口**：提供 `bifrost remote computer ...`、`bifrost remote browser ...`、`bifrost remote setup`、`bifrost remote doctor` 以及标准 stdio JSON-RPC 2.0 MCP Server（`bifrost remote mcp`），直接返回文本与 `ImageContent` 截图供 Codex / Claude Code / TraeX 调用。
+  6. **WebUI 设置页与启动引导（双主题）**：在 `Settings → Remote Invoke` 增加自动化权限体检、App 策略与 Browser 接入管理，在配对审批/Grant 编辑支持配置 `computer_use` 与 `browser_use` 权限；首次启动且未完成引导时展示非阻塞引导弹窗（支持亮/暗主题与不再提示）。
+- **必须不破坏**
+  - 现有 `query.readonly`、`shell.exec`、`file`、`power.mgmt`、`im.gateway` 远程调用与 Relay 协议完全向后兼容。
+  - 现有代理主流程、系统代理、托盘与自动化测试护栏不受阻塞（支持 `BIFROST_DISABLE_AUTOMATION_PROMPT=1` 禁用启动提示）。
+  - 所有新建/修改文件严格遵守单文件 `<= 1500` 行约束。
+- **必须真实验证**
+  - 本机真实执行权限体检、系统设置深链构建、Browser Use 真实连接本地 Chrome/Edge（或 headless Chromium）完成导航 + AX 树 + 截图 + 点击/输入。
+  - 真实执行 `bifrost remote setup` / `bifrost remote doctor` / `bifrost remote mcp` 工具列表与本地调用。
+  - 真实验证 Admin API 与 WebUI 亮暗双主题渲染。
+- **必须交付**
+  - 设计文档 `design/remote-computer-browser-use.md`
+  - `human_tests/remote-computer-browser-use.md` 及 `human_tests/readme.md` 索引同步与逐条真实执行
+  - Rust `make coverage-changed` >= 90%、`cargo fmt`、`cargo clippy -D warnings`、`cargo test --workspace --all-features`、前端 lint/typecheck/build
+  - 提交推送独立分支、创建 PR 并看护远端 CI 全绿
+
+---
+
+## 2. 架构与模块划分
+
+### 2.1 新增 Crate：`crates/bifrost-automation`
+
+职责单一、跨平台可测、零外部 Node 运行时依赖，拆分为以下子模块：
+
+```text
+crates/bifrost-automation/src/
+├── lib.rs                 # 统一导出、AutomationManager、配置与状态聚合
+├── config.rs              # ~/.bifrost/automation.json 持久化（开关、App 黑白名单、Browser Profile、引导 dismissed）
+├── permissions.rs         # 系统权限体检、运行载体识别、系统设置深链、浏览器就绪探测
+├── ax.rs                  # 统一 AX 节点模型、扁平索引化、紧凑文本渲染与增量 Diff 算法
+├── keymap.rs              # X11/Codex 风格快捷键解析（Return、Super+c、Ctrl+Shift+p 等）与键码映射
+├── policy.rs              # App 黑白名单评估、observe vs control 动作分级校验、紧急中止标志（AbortSwitch）
+├── computer/
+│   ├── mod.rs             # ComputerBackend trait、ComputerService（策略+Diff+紧急停止+分发）
+│   ├── macos.rs           # macOS 原生实现（AXIsProcessTrusted、CGPreflightScreenCaptureAccess、CGEvent、AXUIElement、screencapture）
+│   ├── helper_protocol.rs # Bifrost Computer Use.app 安装/签名/启动/探测与本机受保护 JSON-RPC 桥接协议
+│   ├── macos_helper_app.rs# macOS Bifrost Computer Use.app 载体主循环（独立 TCC 身份 + 全屏发光接管边框与虚拟光标）
+│   └── stub.rs            # Windows/Linux trait 骨架与明确平台提示
+├── browser/
+│   ├── mod.rs             # BrowserService（受管浏览器启动/发现、Tab 会话、AX Diff 缓存、Origin 白名单）
+│   ├── cdp.rs             # 原生 Rust tokio-tungstenite CDP WebSocket 客户端（含 DevToolsActivePort 浏览器级 WebSocket + Extension Bridge 传输抽象）
+│   ├── discovery.rs       # Chrome/Edge 可执行文件探测、DevToolsActivePort 自动发现、CDP `/json/version` & `/json/list` 探测、启动参数构建
+│   └── extension.rs       # 内置 MV3 本地解压扩展一键释放、com.bifrost.browserhost 与 Codex com.openai.codexextension 透明多路复用兼容桥接宿主
+└── repl/
+    ├── mod.rs             # 基于 QuickJS (rquickjs) 的持久化多会话 JS REPL 引擎（computer.* / browser.* / sleep / emitImage / 超时与 Abort 中断）
+    └── docs.rs            # 按需加载的 REPL API 精简参考文档（all / computer / browser / examples）
+```
+
+### 2.2 Remote Invoke 协议与权限模型（`crates/bifrost-admin`）
+
+1. **正交权限（对齐 `FileAccessScope` 模式）**：
+   - `ComputerUseScope`: `none` | `observe` | `control`
+   - `BrowserUseScope`: `none` | `observe` | `control`
+   - 均以 `#[serde(default)]` 和 `#[serde(skip_serializing_if = "Option::is_none")]` 扩展到 `GrantInfo`、`StoredGrantPolicy`、`GrantDecisionRequest`、`UpdateGrantRequest`，不破坏旧 Relay 与旧客户端。
+   - **分级鉴权**：
+     - `observe` 仅放行只读操作：Computer（`status` / `apps` / `windows` / `state` / `screenshot`）、Browser（`status` / `tabs` / `profiles` / `state` / `screenshot` / `console` / `extract_content` / `history` / `print_pdf` / `wait_for_response`）。
+     - `control` 放行完整操作：Computer（`activate` / `launch_app` / `mouse_move` / `window_manage` / `click` / `set_value` / `perform_action` / `perform_secondary_action` / `select_text` / `type_text` / `press_key` / `key_down` / `key_up` / `scroll` / `drag` / `drag_start` / `drag_move` / `drag_end` / `clipboard_get` / `clipboard_set` / `paste` / `batch` / `approve_app` / `deny_app` / `clear_app_approval` / `abort`）、Browser（`launch` / `open_tab` / `close_tab` / `activate_tab` / `claim_tab` / `release_tab` / `finalize_tabs` / `navigate` / `back` / `forward` / `reload` / `set_viewport` / `click` / `type_text` / `set_value` / `hover` / `drag` / `select_option` / `upload_file` / `handle_dialog` / `wait_for` / `downloads` / `cookies` / `storage` / `press_key` / `scroll` / `eval` / `batch` / `cdp`）。
+2. **新增 `CommandKind` 与持久化 JS REPL 透传**：
+   - `CommandKind::ComputerUse`（`"computer.use"`）
+   - `CommandKind::BrowserUse`（`"browser.use"`）
+   - 两者在 Executor 中均支持 `command = "repl"` 与 `command = "repl_docs"`：调用 `AutomationManager::execute_repl` / `AutomationManager::repl_docs` 时同时传入当前 Grant 的正交双权限（`command.computer_use` 与 `command.browser_use`），无需修改任何 Relay 协议即可在单次 E2EE 脚本中无缝编排 `computer.*` 与 `browser.*`。
+3. **Target 本地 Admin API（`/api/remote-invoke/automation/*`）**：
+   - `GET /api/remote-invoke/automation/status`：返回系统权限体检报告、运行载体、浏览器就绪状态、当前配置、每应用持久化审批快照（`approvals: { always, session, denied, pending }`）、是否应显示引导弹窗、紧急中止与接管状态。
+   - `GET /api/remote-invoke/automation/config` / `PUT /api/remote-invoke/automation/config`：读写本机自动化策略（含 `browser_use.origin_policies` 与 `browser_use.download_dir`）与引导状态。
+   - `POST /api/remote-invoke/automation/permissions/open`：打开对应系统隐私设置页（如 `accessibility` / `screen_recording` / `automation`）。
+   - `POST /api/remote-invoke/automation/abort`：触发/重置紧急中止开关，立即阻断正在进行的远端操控。
+   - `POST /api/remote-invoke/automation/approvals`：设置每应用审批决策（`{ "app": "<name|bundle_id>", "decision": "always" | "session" | "deny" | "clear" }`），并转发至 `approve_app` / `deny_app` / `clear_app_approval`，自动从 `approvals.pending` 清除待审条目。
+   - `POST /api/remote-invoke/automation/computer` / `POST /api/remote-invoke/automation/browser`：供本机 WebUI 自检、本机 CLI `--local` 与 MCP 本地模式调用。
+   - `POST /api/remote-invoke/automation/repl` / `GET /api/remote-invoke/automation/repl/docs`：执行持久化 JS REPL 会话与按需获取 REPL API 文档。
+   - `GET /api/remote-invoke/automation/helper/status` / `POST /api/remote-invoke/automation/helper/install` / `POST /api/remote-invoke/automation/helper/launch`：探测、一键安装签名并启动 macOS `Bifrost Computer Use.app` 载体（独立 TCC 身份 + 全屏发光接管边框与虚拟光标）。
+   - `POST /api/remote-invoke/automation/extension/install` / `codex-compat` / `open-dir`：内置 MV3 本地扩展释放、Native Messaging Host 注册与 Codex 扩展协议兼容桥接管理。
+
+### 2.3 Caller 侧 CLI 与 MCP Server（`crates/bifrost-cli`）
+
+1. **CLI 子命令与 Helper 快速入口**：
+   - **Helper 快速入口**：`bifrost` 启动最前期（紧邻 `__tray` 检测）识别 `argv[0]` 为 `BifrostComputerUse` 或 `argv[1] == "__cua-helper"`（支持 `--data-dir <PATH>`），直接进入 macOS `run_macos_cua_helper_app`，跳过常规 CLI 解析与日志初始化。
+   - `bifrost remote setup` / `bifrost remote doctor`：打印权限与浏览器就绪检查表，支持 `--install-helper` / `--launch-helper` 一键安装签名并启动 `Bifrost Computer Use.app`，以及一键打开系统隐私设置、拉起受管浏览器、安装本地扩展或切换 Codex 协议兼容桥。
+   - `bifrost remote repl [--local] [--code <JS> | --file <PATH> | stdin] [--session <ID>] [--reset] [--close] [--timeout-ms <N>] [--docs <all|computer|browser|examples>] [--endpoint <CDP_URL>]`：在持久化 QuickJS VM 会话中执行组合了 `computer.*` 与 `browser.*` 的 JavaScript 脚本（支持本机直连与 E2EE Remote Invoke 远端执行）。
+   - `bifrost remote computer <status|apps|windows|state|screenshot|activate|launch-app|mouse-move|window-manage|click|set-value|perform-action|perform-secondary-action|select-text|type-text|press-key|key-down|key-up|scroll|drag|drag-start|drag-move|drag-end|clipboard-get|clipboard-set|paste|batch|approve-app|deny-app|clear-app-approval|abort>`（支持 `--local` 直连本机或走 Remote Invoke 到远端目标机；全部多字段参数结构体均以 `Box<...Args>` 装箱以控制调试栈深）。
+   - `bifrost remote browser <status|launch|tabs|profiles|claim-tab|release-tab|finalize-tabs|open-tab|close-tab|activate-tab|navigate|back|forward|history|reload|set-viewport|print-pdf|state|extract-content|downloads|cookies|storage|screenshot|click|type-text|set-value|hover|drag|select-option|upload-file|handle-dialog|wait-for|wait-for-response|console|press-key|scroll|eval|batch|cdp>`（支持 `--local` 或远端目标机；`print-pdf --output <PATH>` 自动解码写入本地 PDF 文件）。
+   - `bifrost remote mcp [--local | --remote | --target <CLIENT_ID>] [--endpoint <CDP_URL>] [--mode <full|repl>]`：标准 MCP stdio JSON-RPC 2.0 服务端。`--mode full`（默认）暴露 `automation_repl`、`automation_docs` 及全部 `computer_*` / `browser_*` 工具；`--mode repl` 仅暴露 4 个精简工具（`automation_repl`、`automation_docs`、`computer_status`、`browser_status`），将工具 schema token 占用降低 90% 以上。`format_mcp_tool_content` 自动将顶层 `data_base64`、`screenshot.data_base64` 与 JS REPL `emitImage(...)` 产生的 `images[]` 数组逐项提升为原生 MCP `image` 内容块（并从 JSON 文本摘要中剥离原始 base64），同时保持 `application/pdf` 等非图像二进制载荷为完整 JSON 文本块。
+2. **启动提示（`bifrost start`）**：
+   - 在启动完成后非阻塞检测自动化权限就绪状态；若启用了 Remote Invoke 且存在缺失权限，输出 2-3 行精简提示指引运行 `bifrost remote setup` 或打开 WebUI 完成授权。
+   - 受 `BIFROST_DISABLE_AUTOMATION_PROMPT=1` 环境变量控制，自动化测试与 E2E 默认静默。
+
+### 2.4 CUA P0/P1 与 BUA Codex 对齐增强能力
+
+1. **Computer Use P0/P1 增强**：
+   - **应用激活、已安装应用发现与自动拉起（Bundle ID 支持）**：`apps --include-installed` 同时枚举运行中应用与系统已安装应用（`/Applications`、`~/Applications` 等）；`activate` 与 `launch_app` 同时支持应用显示名与 macOS `bundle_id`（如 `com.apple.Notes`）；目标应用未运行时自动拉起并等待就绪。
+   - **多显示器/全虚拟桌面截图与高分屏坐标映射**：`screenshot` 支持 `--window-id`、`--app`、单屏 `--display-index <N>` 与全景拼合 `--all-displays`，返回编码尺寸、逻辑尺寸（`logical_width` / `logical_height`）、缩放比（`scale_x` / `scale_y`）及全局原点（`origin_x` / `origin_y`）；`click`、`mouse_move`、`drag` 及分段拖拽支持 `--coordinate-space logical|image`，在图像像素坐标与系统逻辑点坐标之间自动转换。
+   - **分屏屏蔽敏感应用保护（Split-Screen Blocked-App Protection）**：除显式目标 App、当前前台应用及点击/拖拽/移动命中点窗口黑名单校验外，截屏与多窗口场景下同步识别屏幕上与受控窗口并排/分屏显示的 `blocked_apps` 窗口区域，执行遮挡/脱敏保护与命中拒绝，防止敏感密码管理器或钥匙串窗口泄露。
+   - **完整指针、分段拖拽、剪贴板、滚轮、文本选区、窗口管理与批量编排原语**：
+     - `click` 支持可重复 `--modifiers <MOD>`（如 `Super`、`Shift`、`Alt`、`Ctrl`）与按键长按 `--duration-ms <N>`，默认优先原生 `AXPress` 并支持 `--no-ax-press`（`prefer_ax: false`）回退指针点击。
+     - `mouse_move` 支持按 `--element-index`、绝对 `(x, y)` 或相对 `--relative --dx --dy` 移动指针。
+     - **Staged `DragHandle`（`drag_start` / `drag_move` / `drag_end`）**：支持跨多次工具调用维持按住拖拽句柄，途中可插入 `state`/`screenshot` 观测再精确落点释放，同样支持 `--coordinate-space`、`--modifiers`、`--steps` 与 `--duration-ms`。
+     - `window_manage` 扩展 `--action <minimize|fullscreen|close>`，配合 `--window-id` / `--app`、聚焦（`--focus`）、定位（`--x --y`）与尺寸调整（`--width --height`）覆盖完整窗口生命周期。
+     - **剪贴板原语（`clipboard_get` / `clipboard_set`）**：独立读取或写入桌面剪贴板（纯文本、HTML、Markdown），与保留原剪贴板的 `paste` 形成互补。
+     - `scroll` 支持 `--unit <line|pixel|page>` 与按页滚动 `--pages <F64>`。
+     - `select_text` 支持 `--selection-type <select|cursor_before|cursor_after>`，可精确选中文本或定位光标至目标片段前后。
+     - `state` 支持 `--query`、`--max-depth`、`--max-nodes` 与 `--include-document-text`（从文档/编辑器/WebArea 提取完整 `document_text`）；配合 `set_value`、`perform_action`、`perform_secondary_action`、`paste`（支持 `--html` / `--markdown` 并保留原多类型剪贴板 UTI）。
+     - **多步骤批处理（`batch`）**：通过 `--steps <JSON>`（默认 `--stop-on-error`，可选 `--continue-on-error`）在单次往返内顺序执行多个 Computer Use 步骤，显著降低远端高延迟场景下的 RTT。
+   - **AX 感知自适应稳定等待、防休眠、主动吞噬 Esc 与原生桌面接管 HUD**：
+     - **AX-Aware Adaptive Settle**：控制变更后综合窗口布局与 AX 树摘要收敛状态执行自适应稳定等待，兼顾快速响应与动画/渲染完成。
+     - **Keep-Awake**：活跃 Computer Use 操控期间自动维持系统防休眠断言，避免长时间自动化任务途中锁屏中断。
+     - **Active Esc Swallowing + Native Takeover HUD**：操控激活时在桌面展示原生悬浮接管提示 HUD，并同步上报 `abort.takeover_active` / `abort.escape_listener_active`；`enable_escape_abort` 在接管期间通过主动事件拦截吞噬物理 `Esc` 键（不透传误关前台窗口）并立刻触发全局紧急中止，同时配合锁屏态拒绝、滑动窗口速率限制（`max_actions_per_minute`）与高危快捷键拦截（`block_high_risk_shortcuts`）。
+   - **持久化每应用审批与实时待审队列（Always / Session / Deny / Pending）**：`AppApprovalStore` 将 `Always` 与 `Deny` 决策持久化至数据目录，`Session` 仅在当前会话生效；开启 `require_app_approval` 时未获批目标自动登记至 `approvals.pending`，通过 CLI `approve-app <APP> --mode <session|always>` / `deny-app <APP>` / `clear-app-approval <APP>`、Admin API `POST /automation/approvals` 或 WebUI 实时弹窗卡片一键批准/拒绝。
+2. **Browser Use P0/P1（Codex 对齐）增强**：
+   - **扩展通道全双工事件（`chrome.debugger.onEvent` + `drainEvents`）**：内置 MV3 扩展宿主与 Codex 协议兼容桥接均捕获并缓冲 `chrome.debugger.onEvent`（Console、异常、JS Dialog、下载事件），通过 `drainEvents` 与原生 WebSocket CDP 会话保持一致的事件消费语义。
+   - **多 Profile 发现与会话级 Tab Claiming**：
+     - `profiles`：自动发现本机已安装的 Chromium/Chrome/Edge Profile 清单，辅助选择或排查浏览器上下文。
+     - **Tab Claiming（`claim_tab` / `release_tab` / `finalize_tabs` / `tabs --claimed-only`）**：支持自动化会话认领/释放专属标签页、按 `--claimed-only` 过滤工作集，并在任务结束时通过 `finalize_tabs` 统一收尾，避免误关用户日常标签页。
+   - **历史导航、导航历史查看与标签页切换**：支持 `back`、`forward`、`history`（`--limit`）、`reload`（`--ignore-cache`、`--wait-until`）与 `activate_tab`，完善多 Tab 切换与页面生命周期控制。
+   - **Shadow DOM 穿透与跨进程 iframe（OOPIF）完整交互闭环**：选择器定位、AX 树拼接与 `click`/`hover`/`set_value`/`select_option`/`type_text` 完整穿透开放 Shadow Root 与跨进程 OOPIF（Out-of-Process iframe），并将子树坐标映射至主视口完成真实交互。
+   - **Playwright 级可操作性检查（遮挡检测 + 动画稳定 + `--force` 旁路）**：`click`、`hover`、`set_value`、`select_option` 在派发输入前自动校验元素挂载、可见、非禁用、布局/动画稳定及命中测试无遮挡（Hit-Test Occlusion）；特殊浮层或自定义控件场景可通过 `--force` 显式跳过遮挡校验。
+   - **Readability 正文提取与 Markdown 表格渲染（`extract_content`）**：默认启用 Readability `main_only` 正文提纯并完整转换 HTML `<table>` 为标准 Markdown 表格，支持 `--full-page`（`main_only: false`）回退整页提取以及 `--selector` / `--max-chars` 精确控制输出。
+   - **视口仿真、PDF 导出、网络响应等待与多步骤批处理**：
+     - `set_viewport`：支持 `--width`、`--height`、`--device-scale-factor`、`--mobile`、`--color-scheme <light|dark>` 与 `--reset`，一键验证响应式布局与亮/暗主题。
+     - `print_pdf`：基于 CDP `Page.printToPDF` 生成 PDF（支持 `--landscape`、`--no-background`、`--paper-width`、`--paper-height` 与本地 `--output <PATH>` 落盘）。
+     - `wait_for_response`：按 `--url-pattern`、`--status`、`--include-body`、`--timeout-ms` 阻塞等待目标 HTTP 响应并可选返回响应体，消除盲目 sleep。
+     - `batch`：通过 `--steps <JSON>`（默认 `--stop-on-error`，可选 `--continue-on-error`）在单次调用内顺序执行多步浏览器动作。
+   - **磁盘校验下载、Cookie 与 Web Storage 管理**：
+     - `downloads`：配置下载目录（`--download-dir` 或 `browser_use.download_dir`），对完成的下载条目执行磁盘文件存在性与大小校验（Disk-Verified Downloads）并支持 `--wait-ms`。
+     - `cookies`：按 `--action <get|set|clear>` 读取、写入或清理指定 `--url`/`--domain`/`--name` 的 Cookie。
+     - `storage`：按 `--kind <local|session>` 与 `--action <get|set|remove|clear>` 读写页面 `localStorage` / `sessionStorage`。
+   - **每源站细粒度能力策略（Per-Origin Capability Policy）**：`BrowserUseConfig.origin_policies` 支持按源站模式（精确源站、`*.example.com` 或 `*`）独立开关 `allow_read`、`allow_write`、`allow_upload`、`allow_download`、`allow_raw_cdp`、`allow_cookies`，按首条命中规则执行最小权限隔离。
+   - **持久 CDP 会话池与完整交互原语**：复用 Tab 级 CDP WebSocket 会话，持续支持 `console`、`handle_dialog`、`hover`、`drag`、`select_option`、`upload_file`、`wait_for`、`eval`、`cdp` 与 React/`contenteditable` 兼容 `set_value`。
+
+### 2.5 WebUI 启动引导与设置页（`web/`）
+
+- `web/src/api/remoteInvoke.ts`：扩展 `ComputerUseScope`、`BrowserUseScope`、`AppApprovalsSnapshot`（含 `pending?: string[]`）、`BrowserOriginPolicy`、`ComputerUseConfig`、`BrowserUseConfig`（含 `origin_policies` 与 `download_dir`）、`AbortStatus`、`CuaHelperStatus`、`AutomationReplRequest`、`AutomationStatusReport.approvals` 与 `setAutomationAppApproval`、`getCuaHelperStatus`、`installCuaHelperApp`、`launchCuaHelperApp`、`runAutomationRepl` 等自动化 API。
+- `web/src/pages/Settings/tabs/AutomationPanel.tsx`：独立的 Computer Use & Browser Use 配置与权限体检面板（含接管态醒目告警横幅、**`Bifrost Computer Use.app` Helper (TCC + Overlay) 状态卡与一键 `Install & Launch Helper App` 按钮**、**实时 `Pending App Approval Requests` 双主题警告卡片（支持一键 `Approve Always` / `Approve Session` / `Deny` 并即时刷新）**、在开启 `require_app_approval` 或 `takeover_active` 时每 4 秒静默轮询 `getAutomationStatus()` 不覆盖未保存表单、Esc 监听状态徽章、一键打开系统设置、刷新体检、紧急停止开关、App 放行/阻止列表、Per-App Approvals 管理卡片、速率限制/稳定等待/高危快捷键/按应用审批/物理 Esc 策略控件、受管浏览器启动与探测），严格遵守亮/暗双主题 Ant Design token 与 CSS 变量。
+- `web/src/components/AutomationOnboardingModal.tsx`：首次启动/权限未就绪时的非阻塞引导弹窗，在 Step 1 中内置 **`Bifrost Computer Use.app` Helper (TCC + Overlay)** 状态行与一键安装启动按钮，支持逐项查看状态、一键打开系统设置、暂不提醒/不再提示，严格双主题兼容。
+- `web/src/pages/Settings/tabs/RemoteInvokeTab.tsx` 与配对审批组件：挂接 `AutomationPanel` 并在 Grant 审批/编辑中支持配置 `computer_use` 与 `browser_use` 权限。
+
+### 2.6 P2 延期规划（明确边界）
+
+以下能力明确归入 P2 后续迭代，不在本期承诺范围内：
+
+1. **Windows / Linux 原生 Computer Use 后端**：当前保留 `ComputerBackend` trait 抽象与 `stub.rs` 明确平台错误提示，后续分别基于 Windows UI Automation + `SendInput` 与 Linux AT-SPI2 + X11/Wayland 补齐原生实现。
+
+> 注：macOS 独立签名 `Bifrost Computer Use.app` TCC 载体 + 全屏发光接管边框/虚拟光标覆盖层，以及持久化跨调用 QuickJS JavaScript REPL（支持 `computer.*` + `browser.*` + `emitImage()` + MCP `--mode repl`）已在本期完成落地。
+
+---
+
+## 3. 依赖项
+
+全部复用现有 workspace 依赖版本，不引入高风险重型依赖：
+
+- `tokio`、`serde`、`serde_json`、`thiserror`、`tracing`、`parking_lot`、`chrono`、`base64`、`url`、`reqwest`
+- `tokio-tungstenite = "0.26"`（原生 Rust CDP WebSocket 客户端）
+- macOS 条件依赖：`core-foundation = "0.10"`、`core-foundation-sys = "0.8"` 及系统框架链接（`ApplicationServices`、`CoreGraphics`）
+
+---
+
+## 4. 验证方案
+
+### 4.1 变更类型与验证路由
+
+混合变更：Rust 后端/协议/CLI（新增 `bifrost-automation` + 修改 `bifrost-admin` / `bifrost-cli`）+ 前端 WebUI 行为与双主题 UI（`web/`）+ 设计文档 + `human_tests/`。
+
+### 4.2 适用验证项
+
+1. **单元测试**：
+   - `crates/bifrost-automation`：AX 索引/Diff、快捷键解析、App 策略与分级鉴权、配置持久化、权限报告与深链、Mock `ComputerBackend` 完整调度、Mock WebSocket CDP 服务器全链路测试（`tabs` / `navigate` / `state` + AX Diff / `screenshot` / `click` / `type` / `set_value` / `press_key` / `scroll` / `eval` / `cdp`）。
+   - `crates/bifrost-admin`：正交权限矩阵测试、`GrantPolicyStore` 持久化兼容测试、Executor `computer.use` / `browser.use` 分发与降权拒绝测试、Admin API 路由测试。
+   - `crates/bifrost-cli`：CLI 参数解析与命令构建测试、MCP JSON-RPC `initialize` / `tools/list` / `tools/call` 单元测试、`remote doctor` 渲染测试。
+2. **Rust 覆盖率与质量门禁**：
+   - `make coverage-changed`（changed-lines >= 90%）
+   - `cargo fmt --all -- --check`
+   - `cargo clippy --workspace --all-targets --all-features -- -D warnings`
+   - `cargo test --workspace --all-features`
+   - `bash scripts/ci/local-ci.sh --skip-e2e`
+3. **前端校验**：
+   - `web/` 目录类型检查、lint、单测与 build，以及亮/暗双主题视觉验证。
+4. **真实场景测试（`human_tests/`）**：
+   - 新增 `human_tests/remote-computer-browser-use.md` 并同步 `human_tests/readme.md` 索引，逐条真实执行（真实权限检测、真实浏览器 CDP 操控、真实 CLI & MCP 协议调用、真实 Admin API & WebUI 双主题）。
+
+### 4.3 Review/Fix/Test 两轮闭环方案
+
+- **第 1 轮**：复核用户目标验证清单、`git status --short` + `git diff`，检查并发/锁/边界条件、单文件行数、跨平台 `cfg`、权限越权边界、绝对路径规范；发现问题即时修复并复跑对应单测与 `make coverage-changed`。
+- **第 2 轮**：基于第 1 轮修复后的最新 `git diff` 与 `git diff --cached` 复查新风险、文档/README/human_tests 一致性，复跑完整 Rust/前端校验与真实场景回归。
+
+---
+
+## 5. 文档更新要求
+
+- `design/remote-computer-browser-use.md`（本文档）
+- `README.md`（补充 Remote Computer Use / Browser Use / MCP 能力说明）
+- `human_tests/remote-computer-browser-use.md` 与 `human_tests/readme.md`

@@ -375,6 +375,18 @@ impl RemoteInvokeExecutor {
                 super::types::CommandKind::ImGateway => {
                     return self.execute_im_gateway_op(command).await;
                 }
+                super::types::CommandKind::ComputerUse => {
+                    match Box::pin(self.execute_computer_op(command)).await {
+                        Ok(body) => self.emit_stdout(&mut on_stdout, body).await,
+                        Err(e) => Err(e),
+                    }
+                }
+                super::types::CommandKind::BrowserUse => {
+                    match Box::pin(self.execute_browser_op(command)).await {
+                        Ok(body) => self.emit_stdout(&mut on_stdout, body).await,
+                        Err(e) => Err(e),
+                    }
+                }
             },
         };
         let duration_ms = start.elapsed().as_millis() as u64;
@@ -547,6 +559,67 @@ impl RemoteInvokeExecutor {
                 "power.{operation} returned HTTP {status}: {body}"
             )))
         }
+    }
+
+    async fn execute_computer_op(&self, command: &RemoteCommand) -> Result<String> {
+        let args: serde_json::Value = match command.args_json.as_deref().map(str::trim) {
+            Some(raw) if !raw.is_empty() => serde_json::from_str(raw).map_err(|e| {
+                BifrostError::Config(format!("invalid computer_use args_json: {e}"))
+            })?,
+            _ => serde_json::json!({}),
+        };
+        let manager =
+            crate::handlers::remote_automation::shared_automation_manager(Some(self.admin_port));
+        let value = match command.command.as_str() {
+            "repl" => manager
+                .execute_repl(&args, command.computer_use, command.browser_use)
+                .await
+                .map_err(|e| BifrostError::Config(e.to_string()))?,
+            "repl_docs" => manager.repl_docs(
+                args.get("topic").and_then(serde_json::Value::as_str),
+                command.computer_use,
+                command.browser_use,
+            ),
+            _ => {
+                let op = command.command.clone();
+                let scope = command.computer_use;
+                tokio::task::spawn_blocking(move || manager.execute_computer(&op, &args, scope))
+                    .await
+                    .map_err(|e| {
+                        BifrostError::Config(format!("computer_use task join error: {e}"))
+                    })?
+                    .map_err(|e| BifrostError::Config(e.to_string()))?
+            }
+        };
+        serde_json::to_string(&value)
+            .map_err(|e| BifrostError::Config(format!("serialize computer_use response: {e}")))
+    }
+
+    async fn execute_browser_op(&self, command: &RemoteCommand) -> Result<String> {
+        let args: serde_json::Value = match command.args_json.as_deref().map(str::trim) {
+            Some(raw) if !raw.is_empty() => serde_json::from_str(raw)
+                .map_err(|e| BifrostError::Config(format!("invalid browser_use args_json: {e}")))?,
+            _ => serde_json::json!({}),
+        };
+        let manager =
+            crate::handlers::remote_automation::shared_automation_manager(Some(self.admin_port));
+        let value = match command.command.as_str() {
+            "repl" => manager
+                .execute_repl(&args, command.computer_use, command.browser_use)
+                .await
+                .map_err(|e| BifrostError::Config(e.to_string()))?,
+            "repl_docs" => manager.repl_docs(
+                args.get("topic").and_then(serde_json::Value::as_str),
+                command.computer_use,
+                command.browser_use,
+            ),
+            _ => manager
+                .execute_browser(&command.command, &args, command.browser_use)
+                .await
+                .map_err(|e| BifrostError::Config(e.to_string()))?,
+        };
+        serde_json::to_string(&value)
+            .map_err(|e| BifrostError::Config(format!("serialize browser_use response: {e}")))
     }
 
     /// Execute an IM Gateway remote operation.
@@ -3175,8 +3248,14 @@ impl RemoteInvokeExecutor {
         F: FnMut(Vec<u8>) -> Fut,
         Fut: Future<Output = Result<()>>,
     {
+        // Keep each encrypted stdout frame well below Relay's 2 MiB body cap
+        // (even after base64 + JSON envelope overhead) so large screenshots and
+        // AX snapshots stream reliably end-to-end.
+        const MAX_STDOUT_CHUNK_BYTES: usize = 256 * 1024;
         if !body.is_empty() {
-            on_stdout(body.clone().into_bytes()).await?;
+            for chunk in body.as_bytes().chunks(MAX_STDOUT_CHUNK_BYTES) {
+                on_stdout(chunk.to_vec()).await?;
+            }
         }
         Ok(body)
     }
@@ -6495,6 +6574,221 @@ mod coverage_boost {
                 .decode(content)
                 .expect("decode content"),
             b"hello ppe remote\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn execute_computer_and_browser_ops_enforce_scopes() {
+        let executor = RemoteInvokeExecutor::new("127.0.0.1", 18800);
+
+        let computer_status = RemoteCommand {
+            kind: super::super::types::CommandKind::ComputerUse,
+            command: "status".to_string(),
+            args_json: Some("{}".to_string()),
+            computer_use: super::super::types::AutomationScope::Observe,
+            ..Default::default()
+        };
+        let resp = Box::pin(executor.execute(&computer_status))
+            .await
+            .expect("computer status");
+        assert_eq!(resp.exit_code, 0);
+        let parsed: serde_json::Value =
+            serde_json::from_str(resp.stdout.as_deref().unwrap()).expect("json");
+        assert_eq!(parsed["enabled"], true);
+
+        let computer_click_denied = RemoteCommand {
+            kind: super::super::types::CommandKind::ComputerUse,
+            command: "click".to_string(),
+            args_json: Some(r#"{"x":10,"y":20}"#.to_string()),
+            computer_use: super::super::types::AutomationScope::Observe,
+            ..Default::default()
+        };
+        let denied = Box::pin(executor.execute(&computer_click_denied))
+            .await
+            .expect("returns response");
+        assert_eq!(denied.exit_code, -1);
+        assert!(denied
+            .stderr
+            .as_deref()
+            .unwrap_or("")
+            .contains("does not allow operation"));
+
+        let browser_status = RemoteCommand {
+            kind: super::super::types::CommandKind::BrowserUse,
+            command: "status".to_string(),
+            args_json: Some("{}".to_string()),
+            browser_use: super::super::types::AutomationScope::Observe,
+            ..Default::default()
+        };
+        let b_resp = Box::pin(executor.execute(&browser_status))
+            .await
+            .expect("browser status");
+        assert_eq!(b_resp.exit_code, 0);
+        let b_parsed: serde_json::Value =
+            serde_json::from_str(b_resp.stdout.as_deref().unwrap()).expect("json");
+        assert_eq!(b_parsed["enabled"], true);
+
+        let browser_nav_denied = RemoteCommand {
+            kind: super::super::types::CommandKind::BrowserUse,
+            command: "navigate".to_string(),
+            args_json: Some(r#"{"url":"https://example.com"}"#.to_string()),
+            browser_use: super::super::types::AutomationScope::Observe,
+            ..Default::default()
+        };
+        let b_denied = Box::pin(executor.execute(&browser_nav_denied))
+            .await
+            .expect("returns response");
+        assert_eq!(b_denied.exit_code, -1);
+        assert!(b_denied
+            .stderr
+            .as_deref()
+            .unwrap_or("")
+            .contains("does not allow operation"));
+    }
+
+    #[tokio::test]
+    async fn execute_repl_enforces_both_orthogonal_scopes() {
+        let executor = RemoteInvokeExecutor::new("127.0.0.1", 18801);
+
+        let repl_failed = |resp: &RemoteInvokeResponse| -> bool {
+            if resp.exit_code != 0 {
+                return true;
+            }
+            let Some(raw) = resp.stdout.as_deref() else {
+                return true;
+            };
+            let Ok(parsed) = serde_json::from_str::<serde_json::Value>(raw) else {
+                return true;
+            };
+            parsed.get("ok").and_then(serde_json::Value::as_bool) == Some(false)
+                || parsed
+                    .get("error")
+                    .is_some_and(|v| !v.is_null() && v.as_str().is_none_or(|s| !s.is_empty()))
+        };
+
+        // 1. repl_docs works over both ComputerUse and BrowserUse kinds.
+        for kind in [
+            super::super::types::CommandKind::ComputerUse,
+            super::super::types::CommandKind::BrowserUse,
+        ] {
+            let docs_cmd = RemoteCommand {
+                kind,
+                command: "repl_docs".to_string(),
+                args_json: Some(r#"{"topic":"all"}"#.to_string()),
+                computer_use: super::super::types::AutomationScope::Observe,
+                browser_use: super::super::types::AutomationScope::Observe,
+                ..Default::default()
+            };
+            let resp = Box::pin(executor.execute(&docs_cmd))
+                .await
+                .expect("repl_docs response");
+            assert_eq!(resp.exit_code, 0);
+            let parsed: serde_json::Value =
+                serde_json::from_str(resp.stdout.as_deref().unwrap()).expect("valid json");
+            assert!(parsed.is_object());
+        }
+
+        // 2. computer_use=None + browser_use=None rejects REPL execution.
+        let both_none = RemoteCommand {
+            kind: super::super::types::CommandKind::BrowserUse,
+            command: "repl".to_string(),
+            args_json: Some(r#"{"session_id":"exec-none","code":"1 + 1"}"#.to_string()),
+            computer_use: super::super::types::AutomationScope::None,
+            browser_use: super::super::types::AutomationScope::None,
+            ..Default::default()
+        };
+        let resp = Box::pin(executor.execute(&both_none))
+            .await
+            .expect("repl response");
+        assert!(
+            repl_failed(&resp),
+            "expected repl with both scopes=None to fail"
+        );
+
+        // 3. computer_use=Observe + browser_use=None allows computer.status(), denies computer.click() and browser.status().
+        let comp_observe_ok = RemoteCommand {
+            kind: super::super::types::CommandKind::ComputerUse,
+            command: "repl".to_string(),
+            args_json: Some(
+                r#"{"session_id":"exec-cobs","code":"computer.status().enabled"}"#.to_string(),
+            ),
+            computer_use: super::super::types::AutomationScope::Observe,
+            browser_use: super::super::types::AutomationScope::None,
+            ..Default::default()
+        };
+        let resp = Box::pin(executor.execute(&comp_observe_ok))
+            .await
+            .expect("computer.status via repl");
+        assert_eq!(resp.exit_code, 0);
+
+        let comp_control_denied = RemoteCommand {
+            kind: super::super::types::CommandKind::ComputerUse,
+            command: "repl".to_string(),
+            args_json: Some(
+                r#"{"session_id":"exec-cobs","code":"computer.click({ x: 10, y: 20 })"}"#
+                    .to_string(),
+            ),
+            computer_use: super::super::types::AutomationScope::Observe,
+            browser_use: super::super::types::AutomationScope::Control,
+            ..Default::default()
+        };
+        let resp = Box::pin(executor.execute(&comp_control_denied))
+            .await
+            .expect("computer.click denied via repl");
+        assert!(
+            repl_failed(&resp),
+            "expected computer.click to be denied under computer_use=Observe even when browser_use=Control"
+        );
+
+        let browser_none_denied = RemoteCommand {
+            kind: super::super::types::CommandKind::ComputerUse,
+            command: "repl".to_string(),
+            args_json: Some(r#"{"session_id":"exec-cobs","code":"browser.status()"}"#.to_string()),
+            computer_use: super::super::types::AutomationScope::Control,
+            browser_use: super::super::types::AutomationScope::None,
+            ..Default::default()
+        };
+        let resp = Box::pin(executor.execute(&browser_none_denied))
+            .await
+            .expect("browser.status denied via repl");
+        assert!(
+            repl_failed(&resp),
+            "expected browser.status to be denied under browser_use=None even when computer_use=Control"
+        );
+
+        // 4. computer_use=None + browser_use=Observe allows browser.status(), denies browser.navigate() and computer.status().
+        let browser_observe_ok = RemoteCommand {
+            kind: super::super::types::CommandKind::BrowserUse,
+            command: "repl".to_string(),
+            args_json: Some(
+                r#"{"session_id":"exec-bobs","code":"browser.status().enabled"}"#.to_string(),
+            ),
+            computer_use: super::super::types::AutomationScope::None,
+            browser_use: super::super::types::AutomationScope::Observe,
+            ..Default::default()
+        };
+        let resp = Box::pin(executor.execute(&browser_observe_ok))
+            .await
+            .expect("browser.status via repl");
+        assert_eq!(resp.exit_code, 0);
+
+        let browser_control_denied = RemoteCommand {
+            kind: super::super::types::CommandKind::BrowserUse,
+            command: "repl".to_string(),
+            args_json: Some(
+                r#"{"session_id":"exec-bobs","code":"browser.navigate({ url: 'https://example.com' })"}"#
+                    .to_string(),
+            ),
+            computer_use: super::super::types::AutomationScope::Control,
+            browser_use: super::super::types::AutomationScope::Observe,
+            ..Default::default()
+        };
+        let resp = Box::pin(executor.execute(&browser_control_denied))
+            .await
+            .expect("browser.navigate denied via repl");
+        assert!(
+            repl_failed(&resp),
+            "expected browser.navigate to be denied under browser_use=Observe even when computer_use=Control"
         );
     }
 }

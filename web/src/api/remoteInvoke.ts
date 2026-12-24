@@ -13,7 +13,170 @@ export type GrantScope =
   | "remote_shell_exec"
   | "remote_shell_interactive";
 export type FileAccessScope = "none" | "read" | "read_write";
+export type AutomationScope = "none" | "observe" | "control";
+export type PermissionState = "granted" | "denied" | "unknown" | "not_required";
 export type RemoteInvokeAuthMethod = "pair_code" | "ssh_publickey";
+
+export interface PermissionItem {
+  id: string;
+  title: string;
+  state: PermissionState;
+  required_for: string;
+  settings_url?: string;
+  guidance: string;
+}
+
+export interface CarrierInfo {
+  kind: string;
+  display_name: string;
+  executable_path: string;
+  warning?: string;
+}
+
+export interface PermissionsReport {
+  platform: string;
+  carrier: CarrierInfo;
+  computer_use_supported: boolean;
+  computer_use_ready: boolean;
+  items: PermissionItem[];
+}
+
+export interface InstalledBrowser {
+  family: string;
+  name: string;
+  executable_path: string;
+}
+
+export interface DevToolsActivePortInfo {
+  browser_name: string;
+  port: number;
+  ws_url: string;
+  http_endpoint: string;
+  file_path: string;
+}
+
+export interface ExtensionBridgeStatus {
+  bifrost_extension_id: string;
+  bifrost_extension_dir: string;
+  bifrost_extension_extracted: boolean;
+  bifrost_native_host_registered: boolean;
+  codex_extension_installed: boolean;
+  codex_compat_enabled: boolean;
+  codex_backup_exists: boolean;
+  bridge_connected: boolean;
+  bridge_mode?: "bifrost" | "codex_compat" | null;
+  recommended_action: string;
+  chrome_store_codex_url: string;
+  edge_addons_codex_url: string;
+}
+
+export interface BrowserStatusReport {
+  enabled: boolean;
+  endpoint: string;
+  connected: boolean;
+  connection_mode?: string;
+  browser_version?: string;
+  open_tabs: number;
+  installed_browsers: InstalledBrowser[];
+  devtools_active_ports?: DevToolsActivePortInfo[];
+  codex_extension_detected?: boolean;
+  extension?: ExtensionBridgeStatus;
+  setup_guidance?: string;
+  managed_profile_dir: string;
+}
+
+export interface ComputerUseConfig {
+  enabled: boolean;
+  allowed_apps: string[];
+  blocked_apps: string[];
+  max_screenshot_width: number;
+  max_actions_per_minute?: number;
+  settle_ms?: number;
+  block_high_risk_shortcuts?: boolean;
+  require_app_approval?: boolean;
+  enable_escape_abort?: boolean;
+}
+
+export interface BrowserOriginPolicy {
+  origin: string;
+  allow_read: boolean;
+  allow_write: boolean;
+  allow_upload: boolean;
+  allow_download: boolean;
+  allow_raw_cdp: boolean;
+  allow_cookies: boolean;
+}
+
+export interface BrowserUseConfig {
+  enabled: boolean;
+  cdp_endpoint?: string | null;
+  managed_cdp_port: number;
+  preferred_browser: string;
+  profile_dir?: string | null;
+  use_bifrost_proxy: boolean;
+  allowed_origins: string[];
+  origin_policies?: BrowserOriginPolicy[];
+  download_dir?: string | null;
+  headless: boolean;
+}
+
+export interface AppApprovalsSnapshot {
+  always: string[];
+  session: string[];
+  denied: string[];
+  pending?: string[];
+}
+
+export type AppApprovalDecision = "always" | "session" | "deny" | "clear";
+
+export interface AutomationConfig {
+  computer_use: ComputerUseConfig;
+  browser_use: BrowserUseConfig;
+  onboarding: {
+    dismissed: boolean;
+    updated_at?: number | null;
+  };
+}
+
+export interface AbortStatus {
+  aborted: boolean;
+  reason?: string | null;
+  takeover_active?: boolean;
+  escape_listener_active?: boolean;
+}
+
+export interface CuaHelperStatus {
+  installed: boolean;
+  app_path: string;
+  bundle_id: string;
+  signed: boolean;
+  running: boolean;
+  pid?: number | null;
+  accessibility_trusted: boolean;
+  screen_recording_granted: boolean;
+  overlay_available: boolean;
+}
+
+export interface AutomationReplRequest {
+  code?: string;
+  session_id?: string;
+  reset?: boolean;
+  close?: boolean;
+  timeout_ms?: number;
+  endpoint?: string;
+  include_docs?: boolean;
+  docs_topic?: string;
+}
+
+export interface AutomationStatusReport {
+  permissions: PermissionsReport;
+  browser: BrowserStatusReport;
+  config: AutomationConfig;
+  abort: AbortStatus;
+  approvals?: AppApprovalsSnapshot;
+  cua_helper?: CuaHelperStatus;
+  should_prompt_onboarding: boolean;
+}
 
 export interface DiscoverySession {
   session_id: string;
@@ -118,6 +281,8 @@ export interface PairingApprovalInput {
   interactive_allowed?: boolean;
   stdin_allowed?: boolean;
   file_access?: FileAccessScope;
+  computer_use?: AutomationScope;
+  browser_use?: AutomationScope;
 }
 
 export async function approvePairing(
@@ -163,6 +328,8 @@ export interface Grant {
   interactive_allowed?: boolean | null;
   stdin_allowed?: boolean | null;
   file_access?: FileAccessScope;
+  computer_use?: AutomationScope;
+  browser_use?: AutomationScope;
 }
 
 export interface GrantsListResponse {
@@ -272,6 +439,105 @@ export async function getCall(
   callId: string,
 ): Promise<CallDetailResponse> {
   return get<CallDetailResponse>(`/remote-invoke/calls/${callId}`);
+}
+
+export async function getAutomationStatus(): Promise<AutomationStatusReport> {
+  return get<AutomationStatusReport>("/remote-invoke/automation/status");
+}
+
+export async function getAutomationConfig(): Promise<AutomationConfig> {
+  return get<AutomationConfig>("/remote-invoke/automation/config");
+}
+
+export async function updateAutomationConfig(
+  config: AutomationConfig,
+): Promise<AutomationConfig> {
+  return put<AutomationConfig>("/remote-invoke/automation/config", config);
+}
+
+export async function openAutomationPermission(
+  permissionId: string,
+): Promise<{ success: boolean; permission_id: string; opened_url: string }> {
+  return post("/remote-invoke/automation/permissions/open", {
+    permission_id: permissionId,
+  });
+}
+
+export async function setAutomationAbort(payload: {
+  reset?: boolean;
+  reason?: string;
+}): Promise<AbortStatus> {
+  return post<AbortStatus>("/remote-invoke/automation/abort", payload);
+}
+
+export async function setAutomationAppApproval(
+  app: string,
+  decision: AppApprovalDecision,
+): Promise<{ success: boolean; data: unknown }> {
+  return post("/remote-invoke/automation/approvals", { app, decision });
+}
+
+export async function runLocalBrowserCommand(
+  command: string,
+  args: Record<string, unknown> = {},
+): Promise<{ success: boolean; data: unknown }> {
+  return post("/remote-invoke/automation/browser", { command, args });
+}
+
+export async function runLocalComputerCommand(
+  command: string,
+  args: Record<string, unknown> = {},
+): Promise<{ success: boolean; data: unknown }> {
+  return post("/remote-invoke/automation/computer", { command, args });
+}
+
+export async function installLocalBrowserExtension(): Promise<{
+  success: boolean;
+  data: {
+    extension_id: string;
+    extension_dir: string;
+    registered_manifests: string[];
+  };
+}> {
+  return post("/remote-invoke/automation/extension/install", {});
+}
+
+export async function setCodexCompatBridge(enable: boolean): Promise<{
+  success: boolean;
+  data: unknown;
+}> {
+  return post("/remote-invoke/automation/extension/codex-compat", { enable });
+}
+
+export async function openBrowserExtensionDir(): Promise<{
+  success: boolean;
+  opened_path: string;
+}> {
+  return post("/remote-invoke/automation/extension/open-dir", {});
+}
+
+export async function getCuaHelperStatus(): Promise<CuaHelperStatus> {
+  return get<CuaHelperStatus>("/remote-invoke/automation/helper/status");
+}
+
+export async function installCuaHelperApp(): Promise<{
+  success: boolean;
+  data: CuaHelperStatus;
+}> {
+  return post("/remote-invoke/automation/helper/install", {});
+}
+
+export async function launchCuaHelperApp(): Promise<{
+  success: boolean;
+  data: CuaHelperStatus;
+}> {
+  return post("/remote-invoke/automation/helper/launch", {});
+}
+
+export async function runAutomationRepl(
+  input: AutomationReplRequest,
+): Promise<{ success: boolean; data: unknown }> {
+  return post("/remote-invoke/automation/repl", input);
 }
 
 export interface RemoteShellPolicy {

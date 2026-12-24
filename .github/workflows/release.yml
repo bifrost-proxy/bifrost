@@ -450,6 +450,26 @@ jobs:
           APPLE_SIGNING_IDENTITY: ${{ env.APPLE_SIGNING_IDENTITY }}
         run: pnpm exec tauri build --config desktop/src-tauri/tauri.conf.json --target ${{ matrix.target }} --bundles app
 
+      - name: Package Bifrost Computer Use helper app
+        if: runner.os == 'macOS'
+        shell: bash
+        env:
+          BIFROST_VERSION: ${{ needs.prepare.outputs.version }}
+          APPLE_SIGNING_IDENTITY: ${{ env.APPLE_SIGNING_IDENTITY }}
+        run: |
+          APP_PATH=$(find "desktop/src-tauri/target/${{ matrix.target }}/release/bundle/macos" -maxdepth 1 -type d -name "*.app" | head -n 1)
+          if [[ -z "${APP_PATH}" ]]; then
+            echo "macOS app bundle not found"
+            exit 1
+          fi
+
+          SIDECAR_BIN="${APP_PATH}/Contents/Resources/resources/bin/bifrost"
+          if [[ ! -f "${SIDECAR_BIN}" ]]; then
+            SIDECAR_BIN="target/${{ matrix.target }}/release/bifrost"
+          fi
+          mkdir -p "${APP_PATH}/Contents/Helpers"
+          bash scripts/package-cua-helper-app.sh "${SIDECAR_BIN}" "${APP_PATH}/Contents/Helpers"
+
       - name: Re-sign macOS app bundle
         if: runner.os == 'macOS'
         shell: bash

@@ -258,6 +258,271 @@ pub enum ClientTargetCommands {
     Remove { name: String },
 }
 
+#[derive(Args, Clone, Debug)]
+pub struct StartCommandArgs {
+    #[command(flatten)]
+    pub listeners: listeners::ListenerArgs,
+    #[arg(short, long, help = "HTTP proxy port (overrides global -p)")]
+    pub port: Option<u16>,
+    #[arg(short = 'H', long, value_hint = ValueHint::Hostname, help = "Listen address (overrides global -H)")]
+    pub host: Option<String>,
+    #[arg(
+        long,
+        help = "Separate SOCKS5 port (overrides global; omit to share main port)"
+    )]
+    pub socks5_port: Option<u16>,
+    #[arg(short, long, help = "Run as daemon")]
+    pub daemon: bool,
+    #[arg(long, help = "Skip CA certificate installation check")]
+    pub skip_cert_check: bool,
+    #[arg(
+        long,
+        value_parser = ["local_only", "whitelist", "interactive", "allow_all"],
+        help = "Access control mode: local_only, whitelist, interactive (default), allow_all"
+    )]
+    pub access_mode: Option<String>,
+    #[arg(
+        long,
+        help = "Client IP whitelist (comma-separated, supports CIDR notation)"
+    )]
+    pub whitelist: Option<String>,
+    #[arg(long, help = "Allow LAN (private network) clients")]
+    pub allow_lan: bool,
+    #[arg(
+        long,
+        help = "Proxy user credentials in USER:PASS format. Can be specified multiple times."
+    )]
+    pub proxy_user: Vec<String>,
+    #[arg(
+        long,
+        conflicts_with = "no_intercept",
+        help = "Enable TLS/HTTPS interception"
+    )]
+    pub intercept: bool,
+    #[arg(long, help = "Disable TLS/HTTPS interception (default: disabled)")]
+    pub no_intercept: bool,
+    #[arg(
+        long,
+        help = "Domains to exclude from TLS interception (comma-separated, supports wildcards like *.example.com). Lower priority than rules; higher priority than domain force-intercept and all app/IP/global policies."
+    )]
+    pub intercept_exclude: Option<String>,
+    #[arg(
+        long,
+        help = "Domains to force TLS interception (comma-separated, supports wildcards). Lower priority than rules and domain passthrough; higher priority than app/IP/global policies."
+    )]
+    pub intercept_include: Option<String>,
+    #[arg(
+        long,
+        help = "Applications to exclude from TLS interception (comma-separated, supports wildcards like *Safari). Lower priority than rules/domain; higher priority than app force-intercept and IP/global policies."
+    )]
+    pub app_intercept_exclude: Option<String>,
+    #[arg(
+        long,
+        help = "Applications to force TLS interception (comma-separated, supports wildcards). Lower priority than rules, domain policies, and app passthrough; higher priority than IP/global policies."
+    )]
+    pub app_intercept_include: Option<String>,
+    #[arg(
+        long,
+        help = "Skip upstream server TLS certificate verification (dangerous, for testing only)"
+    )]
+    pub unsafe_ssl: bool,
+    #[arg(
+        long,
+        help = "Keep traffic metadata and metrics in memory without capturing bodies, frames or writing traffic to disk"
+    )]
+    pub super_performance_mode: bool,
+    #[arg(
+        long,
+        value_name = "full|policy-only",
+        help = "Set optional process attribution for this run. Standalone enable://processInfo or disable://processInfo rules take precedence. Application TLS policy stays active."
+    )]
+    pub process_attribution: Option<bifrost_storage::ProcessAttribution>,
+    #[arg(
+        long,
+        conflicts_with = "disable_badge_injection",
+        help = "Enable injecting Bifrost badge into HTML pages"
+    )]
+    pub enable_badge_injection: bool,
+    #[arg(
+        long,
+        conflicts_with = "enable_badge_injection",
+        help = "Disable injecting Bifrost badge into HTML pages"
+    )]
+    pub disable_badge_injection: bool,
+    #[arg(
+        long,
+        help = "Disable automatic disconnect of affected connections when TLS config changes"
+    )]
+    pub no_disconnect_on_config_change: bool,
+    #[arg(
+        long,
+        help = "Proxy rules (e.g., 'example.com host://127.0.0.1:3000' or 'chatgpt.com http3://'). Can be specified multiple times."
+    )]
+    pub rules: Vec<String>,
+    #[arg(long, value_hint = ValueHint::FilePath, help = "Path to rules file (one rule per line)")]
+    pub rules_file: Option<PathBuf>,
+    #[arg(long, help = "Enable system proxy configuration")]
+    pub system_proxy: bool,
+    #[arg(
+        long,
+        conflicts_with = "system_proxy",
+        help = "Disable system proxy configuration"
+    )]
+    pub no_system_proxy: bool,
+    #[arg(
+        long,
+        help = "System proxy bypass list (comma-separated, e.g., 'localhost,127.0.0.1')"
+    )]
+    pub proxy_bypass: Option<String>,
+    #[arg(
+        long,
+        help = "Enable CLI proxy env vars while proxy is running (writes to shell rc files)"
+    )]
+    pub cli_proxy: bool,
+    #[arg(
+        long,
+        help = "CLI proxy no-proxy list (comma-separated, e.g., 'localhost,127.0.0.1')"
+    )]
+    pub cli_proxy_no_proxy: Option<String>,
+    #[arg(short = 'y', long, help = "Automatically answer yes to prompts")]
+    pub yes: bool,
+    #[cfg(not(target_os = "linux"))]
+    #[arg(long, help = "Disable tray icon helper")]
+    pub no_tray: bool,
+}
+
+#[derive(Args, Clone, Debug)]
+pub struct SearchCommandArgs {
+    #[arg(help = "Search keyword (searches URL, headers, body)")]
+    pub keyword: Option<String>,
+    #[arg(
+        short,
+        long,
+        help = "Interactive TUI mode (default without keyword only for terminal table output)"
+    )]
+    pub interactive: bool,
+    #[arg(short, long, default_value = "50", help = "Maximum results to return")]
+    pub limit: usize,
+    #[arg(
+        short,
+        long,
+        default_value = "table",
+        value_parser = ["table", "compact", "json", "json-pretty", "ndjson"],
+        help = "Output format: table, compact, json, json-pretty, ndjson"
+    )]
+    pub format: String,
+    #[arg(
+        long = "req-json",
+        value_name = "PATH=VALUE",
+        value_parser = search_args::json_filter,
+        help = "JSONPath filter on request body, e.g. $.user.name=alice (repeatable)"
+    )]
+    pub req_json: Vec<String>,
+    #[arg(
+        long = "res-json",
+        value_name = "PATH=VALUE",
+        value_parser = search_args::json_filter,
+        help = "JSONPath filter on response body, e.g. $.data.errno=0 (repeatable)"
+    )]
+    pub res_json: Vec<String>,
+    #[arg(
+        long = "req-header-eq",
+        value_name = "NAME=VALUE",
+        value_parser = search_args::header_filter,
+        help = "Request header equals filter (repeatable, case-insensitive)"
+    )]
+    pub req_header_eq: Vec<String>,
+    #[arg(
+        long = "res-header-eq",
+        value_name = "NAME=VALUE",
+        value_parser = search_args::header_filter,
+        help = "Response header equals filter (repeatable, case-insensitive)"
+    )]
+    pub res_header_eq: Vec<String>,
+    #[arg(
+        long,
+        value_name = "TIME",
+        value_parser = search_args::time,
+        help = "Restrict to records since this time (RFC3339 or relative: 30s/5m/2h/1d)"
+    )]
+    pub since: Option<String>,
+    #[arg(
+        long,
+        value_name = "TIME",
+        value_parser = search_args::time,
+        help = "Restrict to records until this time (RFC3339 or relative)"
+    )]
+    pub until: Option<String>,
+    #[arg(
+        long,
+        value_name = "DURATION",
+        value_parser = search_args::duration,
+        help = "Shortcut for --since now-DURATION (e.g. 5m, 2h)"
+    )]
+    pub latest: Option<String>,
+    #[arg(long, help = "Search only in URL/path")]
+    pub url: bool,
+    #[arg(long, help = "Search only in headers")]
+    pub headers: bool,
+    #[arg(long, help = "Search only in body")]
+    pub body: bool,
+    #[arg(long = "req-header", help = "Search only in request headers")]
+    pub req_header: bool,
+    #[arg(long = "res-header", help = "Search only in response headers")]
+    pub res_header: bool,
+    #[arg(long = "req-body", help = "Search only in request body")]
+    pub req_body: bool,
+    #[arg(long = "res-body", help = "Search only in response body")]
+    pub res_body: bool,
+    #[arg(long, value_parser = ["2xx", "3xx", "4xx", "5xx", "error"], help = "Filter by status: 2xx, 3xx, 4xx, 5xx, error")]
+    pub status: Option<String>,
+    #[arg(long, value_parser = ["GET", "POST", "PUT", "DELETE", "PATCH", "HEAD", "OPTIONS", "CONNECT", "TRACE"], help = "Filter by HTTP method: GET, POST, PUT, DELETE, etc.")]
+    pub method: Option<String>,
+    #[arg(long, help = "Filter host contains")]
+    pub host: Option<String>,
+    #[arg(long, help = "Filter path contains")]
+    pub path: Option<String>,
+    #[arg(
+        long = "listener-port",
+        visible_alias = "proxy-port",
+        help = "Filter by proxy listener port"
+    )]
+    pub listener_port: Option<u16>,
+    #[arg(long, value_parser = ["HTTP", "HTTPS", "WS", "WSS"], help = "Filter by protocol: HTTP, HTTPS, WS, WSS")]
+    pub protocol: Option<String>,
+    #[arg(long, value_parser = ["json", "xml", "html", "form", "text", "javascript", "css", "image", "font", "binary"], help = "Filter by content type: json, xml, html, form, etc.")]
+    pub content_type: Option<String>,
+    #[arg(long, help = "Filter by domain pattern")]
+    pub domain: Option<String>,
+    #[arg(long, help = "Disable colored output")]
+    pub no_color: bool,
+    #[arg(
+        long = "max-scan",
+        default_value = "10000",
+        help = "Maximum records to scan (default: 10000, use larger value for broader search)"
+    )]
+    pub max_scan: Option<usize>,
+    #[arg(
+        long = "max-results",
+        help = "Maximum matching results to return (overrides --limit)"
+    )]
+    pub max_results: Option<usize>,
+    #[arg(
+        long = "include",
+        value_name = "PARTS",
+        value_parser = search_args::include,
+        value_delimiter = ',',
+        help = "Attach extras to each result: request-body, response-body, request-headers, response-headers (aliases: req-body, res-body, req-headers, res-headers; shortcuts: bodies, headers)"
+    )]
+    pub include: Vec<String>,
+    #[arg(
+        long = "max-body",
+        value_name = "BYTES",
+        help = "Max bytes per body when --include includes a body (default: 65536)"
+    )]
+    pub max_body: Option<usize>,
+}
+
 #[derive(Subcommand)]
 pub enum Commands {
     #[command(hide = true)]
@@ -284,139 +549,7 @@ pub enum Commands {
         admin_port: u16,
     },
     #[command(about = "Start the proxy server (default when no subcommand provided)")]
-    Start {
-        #[command(flatten)]
-        listeners: listeners::ListenerArgs,
-        #[arg(short, long, help = "HTTP proxy port (overrides global -p)")]
-        port: Option<u16>,
-        #[arg(short = 'H', long, value_hint = ValueHint::Hostname, help = "Listen address (overrides global -H)")]
-        host: Option<String>,
-        #[arg(
-            long,
-            help = "Separate SOCKS5 port (overrides global; omit to share main port)"
-        )]
-        socks5_port: Option<u16>,
-        #[arg(short, long, help = "Run as daemon")]
-        daemon: bool,
-        #[arg(long, help = "Skip CA certificate installation check")]
-        skip_cert_check: bool,
-        #[arg(
-            long,
-            value_parser = ["local_only", "whitelist", "interactive", "allow_all"],
-            help = "Access control mode: local_only, whitelist, interactive (default), allow_all"
-        )]
-        access_mode: Option<String>,
-        #[arg(
-            long,
-            help = "Client IP whitelist (comma-separated, supports CIDR notation)"
-        )]
-        whitelist: Option<String>,
-        #[arg(long, help = "Allow LAN (private network) clients")]
-        allow_lan: bool,
-        #[arg(
-            long,
-            help = "Proxy user credentials in USER:PASS format. Can be specified multiple times."
-        )]
-        proxy_user: Vec<String>,
-        #[arg(
-            long,
-            conflicts_with = "no_intercept",
-            help = "Enable TLS/HTTPS interception"
-        )]
-        intercept: bool,
-        #[arg(long, help = "Disable TLS/HTTPS interception (default: disabled)")]
-        no_intercept: bool,
-        #[arg(
-            long,
-            help = "Domains to exclude from TLS interception (comma-separated, supports wildcards like *.example.com). Lower priority than rules; higher priority than domain force-intercept and all app/IP/global policies."
-        )]
-        intercept_exclude: Option<String>,
-        #[arg(
-            long,
-            help = "Domains to force TLS interception (comma-separated, supports wildcards). Lower priority than rules and domain passthrough; higher priority than app/IP/global policies."
-        )]
-        intercept_include: Option<String>,
-        #[arg(
-            long,
-            help = "Applications to exclude from TLS interception (comma-separated, supports wildcards like *Safari). Lower priority than rules/domain; higher priority than app force-intercept and IP/global policies."
-        )]
-        app_intercept_exclude: Option<String>,
-        #[arg(
-            long,
-            help = "Applications to force TLS interception (comma-separated, supports wildcards). Lower priority than rules, domain policies, and app passthrough; higher priority than IP/global policies."
-        )]
-        app_intercept_include: Option<String>,
-        #[arg(
-            long,
-            help = "Skip upstream server TLS certificate verification (dangerous, for testing only)"
-        )]
-        unsafe_ssl: bool,
-        #[arg(
-            long,
-            help = "Keep traffic metadata and metrics in memory without capturing bodies, frames or writing traffic to disk"
-        )]
-        super_performance_mode: bool,
-        #[arg(
-            long,
-            value_name = "full|policy-only",
-            help = "Set optional process attribution for this run. Standalone enable://processInfo or disable://processInfo rules take precedence. Application TLS policy stays active."
-        )]
-        process_attribution: Option<bifrost_storage::ProcessAttribution>,
-        #[arg(
-            long,
-            conflicts_with = "disable_badge_injection",
-            help = "Enable injecting Bifrost badge into HTML pages"
-        )]
-        enable_badge_injection: bool,
-        #[arg(
-            long,
-            conflicts_with = "enable_badge_injection",
-            help = "Disable injecting Bifrost badge into HTML pages"
-        )]
-        disable_badge_injection: bool,
-        #[arg(
-            long,
-            help = "Disable automatic disconnect of affected connections when TLS config changes"
-        )]
-        no_disconnect_on_config_change: bool,
-        #[arg(
-            long,
-            help = "Proxy rules (e.g., 'example.com host://127.0.0.1:3000' or 'chatgpt.com http3://'). Can be specified multiple times."
-        )]
-        rules: Vec<String>,
-        #[arg(long, value_hint = ValueHint::FilePath, help = "Path to rules file (one rule per line)")]
-        rules_file: Option<PathBuf>,
-        #[arg(long, help = "Enable system proxy configuration")]
-        system_proxy: bool,
-        #[arg(
-            long,
-            conflicts_with = "system_proxy",
-            help = "Disable system proxy configuration"
-        )]
-        no_system_proxy: bool,
-        #[arg(
-            long,
-            help = "System proxy bypass list (comma-separated, e.g., 'localhost,127.0.0.1')"
-        )]
-        proxy_bypass: Option<String>,
-        #[arg(
-            long,
-            help = "Enable CLI proxy env vars while proxy is running (writes to shell rc files)"
-        )]
-        cli_proxy: bool,
-        #[arg(
-            long,
-            help = "CLI proxy no-proxy list (comma-separated, e.g., 'localhost,127.0.0.1')"
-        )]
-        cli_proxy_no_proxy: Option<String>,
-
-        #[arg(short = 'y', long, help = "Automatically answer yes to prompts")]
-        yes: bool,
-
-        #[cfg(not(target_os = "linux"))]
-        #[arg(long, help = "Disable tray icon helper")]
-        no_tray: bool,
-    },
+    Start(Box<StartCommandArgs>),
     #[command(about = "Stop the proxy server")]
     Stop,
     #[command(
@@ -635,7 +768,7 @@ previous runtime settings."
     #[command(about = "Inspect and query traffic records")]
     Traffic {
         #[command(subcommand)]
-        action: TrafficCommands,
+        action: Box<TrafficCommands>,
     },
     #[command(about = "Wait for the next traffic record matching a filter")]
     Capture {
@@ -669,136 +802,7 @@ previous runtime settings."
         yes: bool,
     },
     #[command(about = "Search traffic records with advanced filtering, newest request time first")]
-    Search {
-        #[arg(help = "Search keyword (searches URL, headers, body)")]
-        keyword: Option<String>,
-        #[arg(
-            short,
-            long,
-            help = "Interactive TUI mode (default without keyword only for terminal table output)"
-        )]
-        interactive: bool,
-        #[arg(short, long, default_value = "50", help = "Maximum results to return")]
-        limit: usize,
-        #[arg(
-            short,
-            long,
-            default_value = "table",
-            value_parser = ["table", "compact", "json", "json-pretty", "ndjson"],
-            help = "Output format: table, compact, json, json-pretty, ndjson"
-        )]
-        format: String,
-        #[arg(
-            long = "req-json",
-            value_name = "PATH=VALUE",
-            value_parser = search_args::json_filter,
-            help = "JSONPath filter on request body, e.g. $.user.name=alice (repeatable)"
-        )]
-        req_json: Vec<String>,
-        #[arg(
-            long = "res-json",
-            value_name = "PATH=VALUE",
-            value_parser = search_args::json_filter,
-            help = "JSONPath filter on response body, e.g. $.data.errno=0 (repeatable)"
-        )]
-        res_json: Vec<String>,
-        #[arg(
-            long = "req-header-eq",
-            value_name = "NAME=VALUE",
-            value_parser = search_args::header_filter,
-            help = "Request header equals filter (repeatable, case-insensitive)"
-        )]
-        req_header_eq: Vec<String>,
-        #[arg(
-            long = "res-header-eq",
-            value_name = "NAME=VALUE",
-            value_parser = search_args::header_filter,
-            help = "Response header equals filter (repeatable, case-insensitive)"
-        )]
-        res_header_eq: Vec<String>,
-        #[arg(
-            long,
-            value_name = "TIME",
-            value_parser = search_args::time,
-            help = "Restrict to records since this time (RFC3339 or relative: 30s/5m/2h/1d)"
-        )]
-        since: Option<String>,
-        #[arg(
-            long,
-            value_name = "TIME",
-            value_parser = search_args::time,
-            help = "Restrict to records until this time (RFC3339 or relative)"
-        )]
-        until: Option<String>,
-        #[arg(
-            long,
-            value_name = "DURATION",
-            value_parser = search_args::duration,
-            help = "Shortcut for --since now-DURATION (e.g. 5m, 2h)"
-        )]
-        latest: Option<String>,
-        #[arg(long, help = "Search only in URL/path")]
-        url: bool,
-        #[arg(long, help = "Search only in headers")]
-        headers: bool,
-        #[arg(long, help = "Search only in body")]
-        body: bool,
-        #[arg(long = "req-header", help = "Search only in request headers")]
-        req_header: bool,
-        #[arg(long = "res-header", help = "Search only in response headers")]
-        res_header: bool,
-        #[arg(long = "req-body", help = "Search only in request body")]
-        req_body: bool,
-        #[arg(long = "res-body", help = "Search only in response body")]
-        res_body: bool,
-        #[arg(long, value_parser = ["2xx", "3xx", "4xx", "5xx", "error"], help = "Filter by status: 2xx, 3xx, 4xx, 5xx, error")]
-        status: Option<String>,
-        #[arg(long, value_parser = ["GET", "POST", "PUT", "DELETE", "PATCH", "HEAD", "OPTIONS", "CONNECT", "TRACE"], help = "Filter by HTTP method: GET, POST, PUT, DELETE, etc.")]
-        method: Option<String>,
-        #[arg(long, help = "Filter host contains")]
-        host: Option<String>,
-        #[arg(long, help = "Filter path contains")]
-        path: Option<String>,
-        #[arg(
-            long = "listener-port",
-            visible_alias = "proxy-port",
-            help = "Filter by proxy listener port"
-        )]
-        listener_port: Option<u16>,
-        #[arg(long, value_parser = ["HTTP", "HTTPS", "WS", "WSS"], help = "Filter by protocol: HTTP, HTTPS, WS, WSS")]
-        protocol: Option<String>,
-        #[arg(long, value_parser = ["json", "xml", "html", "form", "text", "javascript", "css", "image", "font", "binary"], help = "Filter by content type: json, xml, html, form, etc.")]
-        content_type: Option<String>,
-        #[arg(long, help = "Filter by domain pattern")]
-        domain: Option<String>,
-        #[arg(long, help = "Disable colored output")]
-        no_color: bool,
-        #[arg(
-            long = "max-scan",
-            default_value = "10000",
-            help = "Maximum records to scan (default: 10000, use larger value for broader search)"
-        )]
-        max_scan: Option<usize>,
-        #[arg(
-            long = "max-results",
-            help = "Maximum matching results to return (overrides --limit)"
-        )]
-        max_results: Option<usize>,
-        #[arg(
-            long = "include",
-            value_name = "PARTS",
-            value_parser = search_args::include,
-            value_delimiter = ',',
-            help = "Attach extras to each result: request-body, response-body, request-headers, response-headers (aliases: req-body, res-body, req-headers, res-headers; shortcuts: bodies, headers)"
-        )]
-        include: Vec<String>,
-        #[arg(
-            long = "max-body",
-            value_name = "BYTES",
-            help = "Max bytes per body when --include includes a body (default: 65536)"
-        )]
-        max_body: Option<usize>,
-    },
+    Search(Box<SearchCommandArgs>),
     #[command(visible_alias = "comp", about = "Generate shell completion scripts")]
     Completions {
         #[arg(
