@@ -327,13 +327,166 @@ fn validate_skill_md_frontmatter(skill_name: &str, content: &str) {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum SkillDownloadError {
+    RateLimited(String),
+    Other(String),
+}
+
+fn github_user_agent() -> String {
+    format!("bifrost-cli/{}", env!("CARGO_PKG_VERSION"))
+}
+
+fn github_api_token_from_env() -> Option<String> {
+    for key in ["GITHUB_TOKEN", "GH_TOKEN"] {
+        if let Ok(val) = std::env::var(key) {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn send_github_tree_request(
+    client: &reqwest::blocking::Client,
+    tree_url: &str,
+    user_agent: &str,
+    token: Option<&str>,
+) -> Result<reqwest::blocking::Response, SkillDownloadError> {
+    let mut req = client
+        .get(tree_url)
+        .header(reqwest::header::ACCEPT, "application/vnd.github+json")
+        .header(reqwest::header::USER_AGENT, user_agent)
+        .header("X-GitHub-Api-Version", "2022-11-28");
+    if let Some(tok) = token {
+        req = req.header(reqwest::header::AUTHORIZATION, format!("Bearer {tok}"));
+    }
+    req.send().map_err(|e| {
+        SkillDownloadError::Other(format!(
+            "Network error: {}",
+            bifrost_core::format_reqwest_error(&e)
+        ))
+    })
+}
+
+fn fetch_remote_skill_bundle_from(
+    tree_url: &str,
+    raw_base_url: &str,
+    token: Option<&str>,
+) -> Result<Vec<SkillFile>, SkillDownloadError> {
+    let user_agent = github_user_agent();
+    let client = bifrost_core::github_blocking_reqwest_client_builder()
+        .connect_timeout(Duration::from_secs(10))
+        .timeout(Duration::from_secs(30))
+        .build()
+        .map_err(|e| {
+            SkillDownloadError::Other(format!("Failed to build GitHub HTTP client: {e}"))
+        })?;
+
+    let mut tree_response = send_github_tree_request(&client, tree_url, &user_agent, token)?;
+    if token.is_some()
+        && matches!(
+            tree_response.status(),
+            reqwest::StatusCode::UNAUTHORIZED | reqwest::StatusCode::FORBIDDEN
+        )
+    {
+        tree_response = send_github_tree_request(&client, tree_url, &user_agent, None)?;
+    }
+
+    if !tree_response.status().is_success() {
+        let status = tree_response.status();
+        let rate_remaining = tree_response
+            .headers()
+            .get("x-ratelimit-remaining")
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string);
+        if status == reqwest::StatusCode::FORBIDDEN
+            || status == reqwest::StatusCode::TOO_MANY_REQUESTS
+        {
+            let suffix = match rate_remaining.as_deref() {
+                Some("0") => " (x-ratelimit-remaining: 0)",
+                _ => "",
+            };
+            return Err(SkillDownloadError::RateLimited(format!(
+                "GitHub API returned {status}{suffix}"
+            )));
+        }
+        return Err(SkillDownloadError::Other(format!(
+            "HTTP error: {tree_url} returned {status}"
+        )));
+    }
+
+    let tree: GitTreeResponse = tree_response.json().map_err(|e| {
+        SkillDownloadError::Other(format!("Failed to parse GitHub skills tree JSON: {e}"))
+    })?;
+    let entries = extract_remote_skill_entries(&tree).map_err(SkillDownloadError::Other)?;
+
+    let mut files = Vec::with_capacity(entries.len());
+    for (skill_name, rel_path) in entries {
+        let raw_url = format!("{raw_base_url}/{skill_name}/{rel_path}");
+        let response = client
+            .get(&raw_url)
+            .header(reqwest::header::USER_AGENT, &user_agent)
+            .send()
+            .map_err(|e| {
+                SkillDownloadError::Other(format!(
+                    "Network error fetching '{raw_url}': {}",
+                    bifrost_core::format_reqwest_error(&e)
+                ))
+            })?;
+
+        if !response.status().is_success() {
+            return Err(SkillDownloadError::Other(format!(
+                "HTTP error: {raw_url} returned {}",
+                response.status()
+            )));
+        }
+
+        let content = response.text().map_err(|e| {
+            SkillDownloadError::Other(format!("Failed to read response body for '{raw_url}': {e}"))
+        })?;
+        if content.trim().is_empty() {
+            return Err(SkillDownloadError::Other(format!(
+                "Remote skill file '{raw_url}' is empty"
+            )));
+        }
+
+        files.push(SkillFile {
+            skill_name,
+            rel_path,
+            content,
+        });
+    }
+
+    Ok(files)
+}
+
 fn finish_bundle_download_attempt(
     hard_timeout: Duration,
-    attempt: Result<Result<Vec<SkillFile>, String>, mpsc::RecvTimeoutError>,
+    attempt: Result<Result<Vec<SkillFile>, SkillDownloadError>, mpsc::RecvTimeoutError>,
 ) -> Result<SkillBundle, BifrostError> {
     let files = match attempt {
         Ok(Ok(files)) => files,
-        Ok(Err(err_msg)) => {
+        Ok(Err(SkillDownloadError::RateLimited(detail))) => {
+            println!(
+                "  {} {}",
+                "ℹ".bright_cyan(),
+                format!(
+                    "Remote GitHub lookup skipped ({detail}); using built-in embedded skills bundle (v{}).",
+                    env!("CARGO_PKG_VERSION")
+                )
+                .bright_cyan()
+            );
+            println!(
+                "    {}",
+                "Tip: set GITHUB_TOKEN for authenticated GitHub API lookup, or BIFROST_INSTALL_SKILL_SOURCE=embedded to use built-in skills directly."
+                    .dimmed()
+            );
+            return Ok(SkillBundle::from_embedded());
+        }
+        Ok(Err(SkillDownloadError::Other(err_msg))) => {
             println!(
                 "  {} {}",
                 "⚠".bright_yellow(),
@@ -427,70 +580,14 @@ fn download_skill_bundle() -> Result<SkillBundle, BifrostError> {
     // Even with per-socket timeouts, DNS/TLS can hang in some environments.
     // Guard the whole attempt and fall back to the bundle compiled into the CLI.
     let hard_timeout = Duration::from_secs(45);
+    let token = github_api_token_from_env();
     let (tx, rx) = mpsc::channel();
     thread::spawn(move || {
-        let attempt = (|| -> Result<Vec<SkillFile>, String> {
-            let client = bifrost_core::github_blocking_reqwest_client_builder()
-                .connect_timeout(Duration::from_secs(10))
-                .timeout(Duration::from_secs(30))
-                .build()
-                .map_err(|e| format!("Failed to build GitHub HTTP client: {e}"))?;
-
-            let tree_response = client
-                .get(SKILLS_TREE_API_URL)
-                .header(reqwest::header::ACCEPT, "application/vnd.github+json")
-                .send()
-                .map_err(|e| {
-                    format!("Network error: {}", bifrost_core::format_reqwest_error(&e))
-                })?;
-
-            if !tree_response.status().is_success() {
-                return Err(format!(
-                    "HTTP error: {} returned {}",
-                    SKILLS_TREE_API_URL,
-                    tree_response.status()
-                ));
-            }
-
-            let tree: GitTreeResponse = tree_response
-                .json()
-                .map_err(|e| format!("Failed to parse GitHub skills tree JSON: {e}"))?;
-            let entries = extract_remote_skill_entries(&tree)?;
-
-            let mut files = Vec::with_capacity(entries.len());
-            for (skill_name, rel_path) in entries {
-                let raw_url = format!("{SKILLS_RAW_BASE_URL}/{skill_name}/{rel_path}");
-                let response = client.get(&raw_url).send().map_err(|e| {
-                    format!(
-                        "Network error fetching '{raw_url}': {}",
-                        bifrost_core::format_reqwest_error(&e)
-                    )
-                })?;
-
-                if !response.status().is_success() {
-                    return Err(format!(
-                        "HTTP error: {} returned {}",
-                        raw_url,
-                        response.status()
-                    ));
-                }
-
-                let content = response
-                    .text()
-                    .map_err(|e| format!("Failed to read response body for '{raw_url}': {e}"))?;
-                if content.trim().is_empty() {
-                    return Err(format!("Remote skill file '{raw_url}' is empty"));
-                }
-
-                files.push(SkillFile {
-                    skill_name,
-                    rel_path,
-                    content,
-                });
-            }
-
-            Ok(files)
-        })();
+        let attempt = fetch_remote_skill_bundle_from(
+            SKILLS_TREE_API_URL,
+            SKILLS_RAW_BASE_URL,
+            token.as_deref(),
+        );
         let _ = tx.send(attempt);
     });
 

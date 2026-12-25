@@ -1,4 +1,6 @@
+use std::collections::HashSet;
 use std::ffi::c_void;
+use std::hash::{Hash, Hasher};
 use std::process::Command;
 use std::time::Duration;
 
@@ -7,6 +9,7 @@ use core_foundation::base::{CFRelease, CFType, CFTypeRef, TCFType};
 use core_foundation::boolean::CFBoolean;
 use core_foundation::number::CFNumber;
 use core_foundation::string::CFString;
+use core_foundation_sys::base::CFHashCode;
 use parking_lot::Mutex;
 use serde_json::{json, Value};
 
@@ -17,7 +20,8 @@ use crate::computer::macos_overlay::{
 };
 use crate::computer::{
     macos_capture, macos_objc, AppSummary, AxQueryOptions, ComputerBackend, DisplayBounds,
-    KeyAction, MouseButton, ScreenshotOutput, ScrollDirection, ScrollUnit, WindowSummary,
+    KeyAction, MouseButton, ScreenshotFormat, ScreenshotOutput, ScrollDirection, ScrollUnit,
+    WindowSummary,
 };
 use crate::config::{AutomationError, Result};
 use crate::keymap::{KeyChord, Modifiers};
@@ -50,6 +54,7 @@ struct CFRangeC {
     length: isize,
 }
 
+#[derive(Debug)]
 struct OwnedAxRef(AXUIElementRef);
 
 // SAFETY: AXUIElementRef is a CoreFoundation reference-counted handle guarded by Mutex.
@@ -61,6 +66,33 @@ impl OwnedAxRef {
     unsafe fn retain(raw: AXUIElementRef) -> Self {
         CFRetain(raw.cast());
         Self(raw)
+    }
+}
+
+impl PartialEq for OwnedAxRef {
+    fn eq(&self, other: &Self) -> bool {
+        if self.0 == other.0 {
+            return true;
+        }
+        if self.0.is_null() || other.0.is_null() {
+            return false;
+        }
+        // SAFETY: Both pointers are retained non-null CoreFoundation AXUIElementRefs.
+        unsafe { CFEqual(self.0.cast(), other.0.cast()) != 0 }
+    }
+}
+
+impl Eq for OwnedAxRef {}
+
+impl Hash for OwnedAxRef {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        let code = if self.0.is_null() {
+            0
+        } else {
+            // SAFETY: Non-null retained CoreFoundation AXUIElementRef.
+            unsafe { CFHash(self.0.cast()) }
+        };
+        code.hash(state);
     }
 }
 
@@ -190,6 +222,7 @@ const K_CG_MOUSE_EVENT_CLICK_STATE: u32 = 1;
 extern "C" {
     fn CFRetain(cf: CFTypeRef) -> CFTypeRef;
     fn CFEqual(cf1: CFTypeRef, cf2: CFTypeRef) -> u8;
+    fn CFHash(cf: CFTypeRef) -> CFHashCode;
 }
 
 #[link(name = "CoreGraphics", kind = "framework")]
@@ -368,13 +401,21 @@ fn find_document_text_in_tree(
     element: AXUIElementRef,
     depth: usize,
     visited: &mut usize,
+    visited_refs: &mut HashSet<OwnedAxRef>,
     max_chars: usize,
 ) -> Option<String> {
-    if depth > 10 || *visited >= 400 {
+    if element.is_null() || depth > 10 || *visited >= 400 {
+        return None;
+    }
+    // SAFETY: Retaining valid non-null AXUIElementRef to break cyclic AX trees (e.g. Chromium).
+    if !visited_refs.insert(unsafe { OwnedAxRef::retain(element) }) {
         return None;
     }
     *visited += 1;
     if let Some(role) = ax_string_attr(element, "AXRole") {
+        if depth > 0 && role == "AXApplication" {
+            return None;
+        }
         if matches!(role.as_str(), "AXTextArea" | "AXWebArea") {
             if let Some(text) = ax_element_doc_text(element, max_chars) {
                 return Some(text);
@@ -389,6 +430,7 @@ fn find_document_text_in_tree(
             child.as_CFTypeRef() as AXUIElementRef,
             depth + 1,
             visited,
+            visited_refs,
             max_chars,
         ) {
             return Some(found);
@@ -404,6 +446,7 @@ struct AxWalkState {
     focused_index: Option<usize>,
     elements: Vec<AxElement>,
     handles: Vec<OwnedAxRef>,
+    visited: HashSet<OwnedAxRef>,
 }
 
 fn non_empty(s: &Option<String>) -> bool {
@@ -411,11 +454,22 @@ fn non_empty(s: &Option<String>) -> bool {
 }
 
 fn walk_ax(element: AXUIElementRef, depth: usize, state: &mut AxWalkState) {
-    if depth > state.max_depth || state.elements.len() >= state.max_nodes {
+    if element.is_null() || depth > state.max_depth || state.elements.len() >= state.max_nodes {
+        return;
+    }
+    // SAFETY: Retain element inside `visited` (keyed by CFHash + CFEqual) to prevent cyclic
+    // or self-referential AXChildren loops (such as Chromium/Edge AXApplication self-loops).
+    if !state.visited.insert(unsafe { OwnedAxRef::retain(element) }) {
         return;
     }
 
     let role = ax_string_attr(element, "AXRole").unwrap_or_else(|| "AXUnknown".to_string());
+    // Chromium/Edge can expose nested AXApplication proxies inside AXChildren even when their
+    // underlying CF references differ; an AXApplication is only valid as the depth-0 root.
+    if depth > 0 && role == "AXApplication" {
+        return;
+    }
+    let is_app_root = depth == 0 && role == "AXApplication";
     let subrole = ax_string_attr(element, "AXSubrole");
     let title = ax_string_attr(element, "AXTitle");
     let desc = ax_string_attr(element, "AXDescription");
@@ -486,6 +540,20 @@ fn walk_ax(element: AXUIElementRef, depth: usize, state: &mut AxWalkState) {
                 break;
             }
             walk_ax(child.as_CFTypeRef() as AXUIElementRef, depth + 1, state);
+        }
+    }
+    if is_app_root && state.elements.len() < state.max_nodes {
+        if let Some(windows_raw) = ax_copy_attr(element, "AXWindows") {
+            // SAFETY: Owned CFArray of AXUIElementRef windows; visited set deduplicates any
+            // windows already traversed via AXChildren.
+            let windows: CFArray<CFType> =
+                unsafe { CFArray::wrap_under_create_rule(windows_raw.cast()) };
+            for win in windows.iter() {
+                if state.elements.len() >= state.max_nodes {
+                    break;
+                }
+                walk_ax(win.as_CFTypeRef() as AXUIElementRef, depth + 1, state);
+            }
         }
     }
 }
@@ -659,15 +727,17 @@ impl ComputerBackend for MacOsComputerBackend {
             }
         }
         let mut visited = 0usize;
+        let mut visited_refs = HashSet::new();
         let text = if let Some(win_raw) = ax_copy_attr(root, "AXFocusedWindow") {
             let win_ref = win_raw as AXUIElementRef;
-            let found = find_document_text_in_tree(win_ref, 0, &mut visited, limit)
-                .or_else(|| ax_element_doc_text(win_ref, limit));
+            let found =
+                find_document_text_in_tree(win_ref, 0, &mut visited, &mut visited_refs, limit)
+                    .or_else(|| ax_element_doc_text(win_ref, limit));
             // SAFETY: Releases owned AXFocusedWindow reference.
             unsafe { CFRelease(win_raw) };
             found
         } else {
-            find_document_text_in_tree(root, 0, &mut visited, limit)
+            find_document_text_in_tree(root, 0, &mut visited, &mut visited_refs, limit)
         };
         // SAFETY: Releases owned root AXUIElementRef.
         unsafe { CFRelease(root.cast()) };
@@ -920,6 +990,7 @@ impl ComputerBackend for MacOsComputerBackend {
             focused_index: None,
             elements: Vec::new(),
             handles: Vec::new(),
+            visited: HashSet::new(),
         };
         walk_ax(root, 0, &mut walk_state);
 
@@ -1059,11 +1130,31 @@ impl ComputerBackend for MacOsComputerBackend {
         max_width: u32,
         blocked_window_ids: &[u64],
     ) -> Result<ScreenshotOutput> {
-        let windows = self.list_windows().unwrap_or_default();
-        macos_capture::capture_screenshot_with_options(
+        self.screenshot_with_format(
             window_id,
             display_index,
             all_displays,
+            ScreenshotFormat::Jpeg,
+            max_width,
+            blocked_window_ids,
+        )
+    }
+
+    fn screenshot_with_format(
+        &self,
+        window_id: Option<u64>,
+        display_index: Option<usize>,
+        all_displays: bool,
+        format: ScreenshotFormat,
+        max_width: u32,
+        blocked_window_ids: &[u64],
+    ) -> Result<ScreenshotOutput> {
+        let windows = self.list_windows().unwrap_or_default();
+        macos_capture::capture_screenshot_with_format(
+            window_id,
+            display_index,
+            all_displays,
+            format,
             max_width,
             blocked_window_ids,
             &windows,
@@ -1374,5 +1465,90 @@ mod tests {
                 | K_CG_EVENT_FLAG_MASK_SHIFT
                 | K_CG_EVENT_FLAG_MASK_COMMAND
         );
+    }
+
+    #[test]
+    fn owned_ax_ref_and_walk_ax_deduplicate_cyclic_elements() {
+        let pid = std::process::id() as i32;
+        // SAFETY: Creating valid owned CoreFoundation AXUIElementRefs for current process + system-wide.
+        let raw_a = unsafe { AXUIElementCreateApplication(pid) };
+        let raw_b = unsafe { AXUIElementCreateApplication(pid) };
+        let raw_sys = unsafe { AXUIElementCreateSystemWide() };
+        assert!(!raw_a.is_null() && !raw_b.is_null() && !raw_sys.is_null());
+
+        let ref_a = OwnedAxRef(raw_a);
+        let ref_b = OwnedAxRef(raw_b);
+        let ref_sys = OwnedAxRef(raw_sys);
+
+        // Two independently created AXUIElementRefs for the same PID must hash and compare equal.
+        assert_eq!(ref_a, ref_b);
+        assert_ne!(ref_a, ref_sys);
+        let null_a = OwnedAxRef(std::ptr::null_mut());
+        let null_b = OwnedAxRef(std::ptr::null_mut());
+        assert_eq!(null_a, null_b);
+        assert_ne!(null_a, ref_a);
+        assert_ne!(ref_a, null_a);
+
+        let mut set = HashSet::new();
+        assert!(set.insert(OwnedAxRef(std::ptr::null_mut())));
+        assert!(set.insert(unsafe { OwnedAxRef::retain(ref_a.0) }));
+        assert!(
+            !set.insert(unsafe { OwnedAxRef::retain(ref_b.0) }),
+            "CFEqual AXUIElementRef must be deduplicated in HashSet"
+        );
+        assert!(set.insert(unsafe { OwnedAxRef::retain(ref_sys.0) }));
+        assert_eq!(set.len(), 3);
+
+        // walk_ax ignores null and skips already-visited elements (breaking self-loops).
+        let mut walk_state = AxWalkState {
+            max_depth: 3,
+            max_nodes: 50,
+            focused_ref: None,
+            focused_index: None,
+            elements: Vec::new(),
+            handles: Vec::new(),
+            visited: HashSet::new(),
+        };
+        walk_ax(std::ptr::null_mut(), 0, &mut walk_state);
+        assert!(walk_state.elements.is_empty());
+
+        walk_ax(ref_a.0, 0, &mut walk_state);
+        let count_after_first = walk_state.elements.len();
+        assert!(count_after_first >= 1);
+        // Re-entering with a distinct CF handle for the same AXApplication must be skipped.
+        walk_ax(ref_b.0, 1, &mut walk_state);
+        assert_eq!(walk_state.elements.len(), count_after_first);
+
+        // find_document_text_in_tree also skips already-visited refs without incrementing visit count.
+        let mut doc_visited_count = 0usize;
+        let mut doc_visited_refs = HashSet::new();
+        doc_visited_refs.insert(unsafe { OwnedAxRef::retain(ref_a.0) });
+        assert_eq!(
+            find_document_text_in_tree(
+                ref_b.0,
+                0,
+                &mut doc_visited_count,
+                &mut doc_visited_refs,
+                256
+            ),
+            None
+        );
+        assert_eq!(doc_visited_count, 0);
+        assert_eq!(
+            find_document_text_in_tree(
+                std::ptr::null_mut(),
+                0,
+                &mut doc_visited_count,
+                &mut doc_visited_refs,
+                256
+            ),
+            None
+        );
+
+        // Exercise screenshot_with_options & screenshot_with_format dispatch safely (passes with or without Screen Recording permission).
+        let backend = MacOsComputerBackend::new();
+        let _ = backend.screenshot_with_options(None, Some(999), false, 320, &[]);
+        let _ =
+            backend.screenshot_with_format(None, Some(999), false, ScreenshotFormat::Png, 320, &[]);
     }
 }

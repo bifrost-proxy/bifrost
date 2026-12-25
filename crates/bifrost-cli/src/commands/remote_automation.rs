@@ -1,6 +1,10 @@
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
+use bifrost_automation::local_host::{
+    configured_idle_ttl, in_process_override_enabled, run_local_automation_host,
+    LocalAutomationHostClient, LOCAL_AUTOMATION_HOST_SUBCOMMAND,
+};
 use bifrost_automation::permissions::PermissionState;
 use bifrost_automation::policy::AutomationScope;
 use bifrost_automation::AutomationManager;
@@ -93,6 +97,182 @@ pub fn run_if_cua_helper_process() {
     }
 }
 
+pub(crate) fn parse_local_automation_host_invocation_with_default<I, S>(
+    args: I,
+    default_dir: &Path,
+) -> Option<(PathBuf, Option<u64>)>
+where
+    I: IntoIterator<Item = S>,
+    S: Into<OsString>,
+{
+    let mut iter = args.into_iter().map(Into::into);
+    let _arg0 = iter.next()?;
+    let first = iter.next()?;
+    if first.to_str() != Some(LOCAL_AUTOMATION_HOST_SUBCOMMAND) {
+        return None;
+    }
+
+    let remaining: Vec<OsString> = iter.collect();
+    let mut data_dir = default_dir.to_path_buf();
+    let mut idle_ttl_secs: Option<u64> = None;
+    let mut idx = 0;
+    while idx < remaining.len() {
+        if let Some(flag) = remaining[idx].to_str() {
+            if flag == "--data-dir" {
+                if let Some(val) = remaining.get(idx + 1) {
+                    data_dir = PathBuf::from(val);
+                    idx += 2;
+                    continue;
+                }
+            } else if let Some(val) = flag.strip_prefix("--data-dir=") {
+                if !val.is_empty() {
+                    data_dir = PathBuf::from(val);
+                }
+            } else if flag == "--idle-ttl-secs" {
+                if let Some(val) = remaining.get(idx + 1).and_then(|v| v.to_str()) {
+                    idle_ttl_secs = val.trim().parse::<u64>().ok();
+                    idx += 2;
+                    continue;
+                }
+            } else if let Some(val) = flag.strip_prefix("--idle-ttl-secs=") {
+                idle_ttl_secs = val.trim().parse::<u64>().ok();
+            }
+        }
+        idx += 1;
+    }
+    Some((data_dir, idle_ttl_secs))
+}
+
+pub(crate) fn build_local_automation_host_command(
+    exe: &Path,
+    data_dir: &Path,
+) -> std::process::Command {
+    let mut cmd = std::process::Command::new(exe);
+    cmd.arg(LOCAL_AUTOMATION_HOST_SUBCOMMAND)
+        .arg("--data-dir")
+        .arg(data_dir)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+        const DETACHED_PROCESS: u32 = 0x0000_0008;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NEW_PROCESS_GROUP | DETACHED_PROCESS | CREATE_NO_WINDOW);
+    }
+    cmd
+}
+
+pub(crate) fn run_local_automation_host_from_args<I, S>(args: I, default_dir: &Path) -> Option<i32>
+where
+    I: IntoIterator<Item = S>,
+    S: Into<OsString>,
+{
+    let (dir, idle_secs) = parse_local_automation_host_invocation_with_default(args, default_dir)?;
+    bifrost_storage::set_data_dir(dir.clone());
+    let code = match tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| format!("runtime init failed: {e}"))
+        .and_then(|rt| {
+            rt.block_on(run_local_automation_host(
+                dir,
+                configured_idle_ttl(idle_secs),
+            ))
+            .map_err(|e| e.to_string())
+        }) {
+        Ok(()) => 0,
+        Err(err) => {
+            eprintln!("bifrost {LOCAL_AUTOMATION_HOST_SUBCOMMAND}: {err}");
+            1
+        }
+    };
+    Some(code)
+}
+
+/// Fast-path entrypoint when invoked as the hidden background local automation host
+/// (`bifrost __automation-host --data-dir <dir>`). Must run after crypto provider init and
+/// before clap parsing / update checks so stdin/stdout stay silent and detached.
+pub fn run_if_local_automation_host_process() {
+    if let Some(code) =
+        run_local_automation_host_from_args(std::env::args_os(), &bifrost_storage::data_dir())
+    {
+        std::process::exit(code);
+    }
+}
+
+fn should_auto_spawn_local_host() -> bool {
+    !cfg!(test) && !in_process_override_enabled()
+}
+
+fn spawn_local_automation_host_process(data_dir: &Path) -> bifrost_automation::config::Result<()> {
+    let exe = std::env::current_exe().map_err(bifrost_automation::config::AutomationError::Io)?;
+    build_local_automation_host_command(&exe, data_dir)
+        .spawn()
+        .map_err(bifrost_automation::config::AutomationError::Io)?;
+    Ok(())
+}
+
+pub(crate) fn repl_should_spawn_host(op: &str, payload: &Value) -> bool {
+    op != "repl_docs"
+        && !payload
+            .get("close")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+}
+
+pub(crate) fn computer_should_spawn_host(op: &str, payload: &Value) -> bool {
+    match op {
+        "status" | "apps" | "windows" | "clipboard_get" => false,
+        "abort" => !payload
+            .get("reset")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        _ => true,
+    }
+}
+
+pub(crate) fn browser_should_spawn_host(op: &str, payload: &Value) -> bool {
+    match op {
+        "status" | "profiles" | "tabs" | "release_tab" => false,
+        "history" => payload
+            .get("scope")
+            .and_then(Value::as_str)
+            .map(|s| !s.eq_ignore_ascii_case("browser"))
+            .unwrap_or(true),
+        _ => true,
+    }
+}
+
+async fn resolve_local_host_client(
+    data_dir: &Path,
+    should_spawn: bool,
+) -> Result<Option<LocalAutomationHostClient>> {
+    if in_process_override_enabled() {
+        return Ok(None);
+    }
+    if let Some(client) = LocalAutomationHostClient::connect_live(data_dir).await {
+        return Ok(Some(client));
+    }
+    if should_spawn && should_auto_spawn_local_host() {
+        let client = LocalAutomationHostClient::connect_or_spawn(
+            data_dir,
+            spawn_local_automation_host_process,
+        )
+        .await
+        .map_err(|e| BifrostError::Config(e.to_string()))?;
+        return Ok(Some(client));
+    }
+    Ok(None)
+}
+
 pub fn parse_batch_steps(raw: &str, domain: &str) -> Result<Value> {
     let parsed: Value = serde_json::from_str(raw).map_err(|e| {
         BifrostError::Config(format!("invalid --steps JSON for {domain} batch: {e}"))
@@ -123,13 +303,26 @@ pub fn build_computer_remote_args(action: &RemoteComputerAction) -> (String, Val
                 "include_document_text": a.include_document_text,
             }),
         ),
-        A::Screenshot(a) => (
-            "screenshot".into(),
-            json!({
+        A::Screenshot(a) => {
+            let inferred_format = a.format.clone().or_else(|| {
+                a.output
+                    .as_deref()
+                    .and_then(|p| Path::new(p).extension().and_then(|e| e.to_str()))
+                    .and_then(|ext| match ext.to_ascii_lowercase().as_str() {
+                        "png" => Some("png".to_string()),
+                        "jpg" | "jpeg" => Some("jpeg".to_string()),
+                        _ => None,
+                    })
+            });
+            let mut payload = json!({
                 "window_id": a.window_id, "app": a.app, "display_index": a.display_index,
                 "all_displays": a.all_displays,
-            }),
-        ),
+            });
+            if let Some(fmt) = inferred_format {
+                payload["format"] = json!(fmt);
+            }
+            ("screenshot".into(), payload)
+        }
         A::Activate { app } => ("activate".into(), json!({ "app": app })),
         A::LaunchApp { app } => ("launch_app".into(), json!({ "app": app })),
         A::MouseMove(a) => (
@@ -508,21 +701,34 @@ pub async fn handle_local_repl(args: &RemoteReplArgs) -> Result<()> {
     handle_local_repl_in(&bifrost_storage::data_dir(), args).await
 }
 
-pub async fn handle_local_repl_in(data_dir: &Path, args: &RemoteReplArgs) -> Result<()> {
+pub(crate) async fn execute_local_repl_in(data_dir: &Path, args: &RemoteReplArgs) -> Result<Value> {
     let (op, payload) = build_repl_remote_args(args)?;
-    let mgr = AutomationManager::new(data_dir.to_path_buf(), None);
-    let result = if op == "repl_docs" {
-        mgr.repl_docs(
+    if op == "repl_docs" {
+        let mgr = AutomationManager::new(data_dir.to_path_buf(), None);
+        return Ok(mgr.repl_docs(
             payload.get("topic").and_then(Value::as_str),
             AutomationScope::Control,
             AutomationScope::Control,
-        )
-    } else {
-        mgr.execute_repl(&payload, AutomationScope::Control, AutomationScope::Control)
-            .await
-            .map_err(|e| BifrostError::Config(e.to_string()))?
-    };
+        ));
+    }
 
+    if let Some(client) =
+        resolve_local_host_client(data_dir, repl_should_spawn_host(&op, &payload)).await?
+    {
+        return client
+            .execute_repl(&payload)
+            .await
+            .map_err(|e| BifrostError::Config(e.to_string()));
+    }
+
+    let mgr = AutomationManager::new(data_dir.to_path_buf(), None);
+    mgr.execute_repl(&payload, AutomationScope::Control, AutomationScope::Control)
+        .await
+        .map_err(|e| BifrostError::Config(e.to_string()))
+}
+
+pub async fn handle_local_repl_in(data_dir: &Path, args: &RemoteReplArgs) -> Result<()> {
+    let result = execute_local_repl_in(data_dir, args).await?;
     println!(
         "{}",
         serde_json::to_string_pretty(&result)
@@ -546,15 +752,26 @@ pub async fn handle_local_computer(args: &RemoteComputerArgs) -> Result<()> {
     handle_local_computer_in(&bifrost_storage::data_dir(), args).await
 }
 
-pub async fn handle_local_computer_in(data_dir: &Path, args: &RemoteComputerArgs) -> Result<()> {
+pub(crate) async fn execute_local_computer_in(
+    data_dir: &Path,
+    args: &RemoteComputerArgs,
+) -> Result<Value> {
     if let RemoteComputerAction::Batch(batch_args) = &args.action {
         parse_batch_steps(&batch_args.steps, "computer")?;
     }
-    let mgr = AutomationManager::new(data_dir.to_path_buf(), None);
     let (op, payload) = build_computer_remote_args(&args.action);
-    let mut result = mgr
-        .execute_computer(&op, &payload, AutomationScope::Control)
-        .map_err(|e| BifrostError::Config(e.to_string()))?;
+    let mut result = if let Some(client) =
+        resolve_local_host_client(data_dir, computer_should_spawn_host(&op, &payload)).await?
+    {
+        client
+            .execute_computer(&op, &payload)
+            .await
+            .map_err(|e| BifrostError::Config(e.to_string()))?
+    } else {
+        let mgr = AutomationManager::new(data_dir.to_path_buf(), None);
+        mgr.execute_computer(&op, &payload, AutomationScope::Control)
+            .map_err(|e| BifrostError::Config(e.to_string()))?
+    };
 
     if matches!(args.action, RemoteComputerAction::Status) {
         if let Some(obj) = result.as_object_mut() {
@@ -567,10 +784,15 @@ pub async fn handle_local_computer_in(data_dir: &Path, args: &RemoteComputerArgs
 
     if let RemoteComputerAction::Screenshot(shot_args) = &args.action {
         if let Some(path) = shot_args.output.as_deref() {
-            write_screenshot_if_present(&result, path)?;
+            write_screenshot_if_present(&mut result, path)?;
         }
     }
 
+    Ok(result)
+}
+
+pub async fn handle_local_computer_in(data_dir: &Path, args: &RemoteComputerArgs) -> Result<()> {
+    let result = execute_local_computer_in(data_dir, args).await?;
     println!(
         "{}",
         serde_json::to_string_pretty(&result)
@@ -583,13 +805,24 @@ pub async fn handle_local_browser(args: &RemoteBrowserArgs) -> Result<()> {
     handle_local_browser_in(&bifrost_storage::data_dir(), args).await
 }
 
-pub async fn handle_local_browser_in(data_dir: &Path, args: &RemoteBrowserArgs) -> Result<()> {
-    let mgr = AutomationManager::new(data_dir.to_path_buf(), None);
+pub(crate) async fn execute_local_browser_in(
+    data_dir: &Path,
+    args: &RemoteBrowserArgs,
+) -> Result<Value> {
     let (op, payload) = build_browser_remote_args(&args.action, args.endpoint.as_deref())?;
-    let mut result = mgr
-        .execute_browser(&op, &payload, AutomationScope::Control)
-        .await
-        .map_err(|e| BifrostError::Config(e.to_string()))?;
+    let mut result = if let Some(client) =
+        resolve_local_host_client(data_dir, browser_should_spawn_host(&op, &payload)).await?
+    {
+        client
+            .execute_browser(&op, &payload)
+            .await
+            .map_err(|e| BifrostError::Config(e.to_string()))?
+    } else {
+        let mgr = AutomationManager::new(data_dir.to_path_buf(), None);
+        mgr.execute_browser(&op, &payload, AutomationScope::Control)
+            .await
+            .map_err(|e| BifrostError::Config(e.to_string()))?
+    };
 
     if matches!(args.action, RemoteBrowserAction::Status) {
         if let Some(obj) = result.as_object_mut() {
@@ -600,8 +833,12 @@ pub async fn handle_local_browser_in(data_dir: &Path, args: &RemoteBrowserArgs) 
         }
     }
 
-    write_browser_action_output_if_present(&args.action, &result)?;
+    write_browser_action_output_if_present(&args.action, &mut result)?;
+    Ok(result)
+}
 
+pub async fn handle_local_browser_in(data_dir: &Path, args: &RemoteBrowserArgs) -> Result<()> {
+    let result = execute_local_browser_in(data_dir, args).await?;
     println!(
         "{}",
         serde_json::to_string_pretty(&result)
@@ -745,7 +982,7 @@ pub fn apply_install_mcp(
 
 fn write_browser_action_output_if_present(
     action: &RemoteBrowserAction,
-    result: &Value,
+    result: &mut Value,
 ) -> Result<()> {
     match action {
         RemoteBrowserAction::Screenshot(shot_args) => {
@@ -763,17 +1000,23 @@ fn write_browser_action_output_if_present(
     Ok(())
 }
 
-fn write_screenshot_if_present(result: &Value, path: &str) -> Result<()> {
+fn write_screenshot_if_present(result: &mut Value, path: &str) -> Result<()> {
     write_base64_output_if_present(result, path, "screenshot")
 }
 
-fn write_base64_output_if_present(result: &Value, path: &str, kind: &str) -> Result<()> {
+fn write_base64_output_if_present(result: &mut Value, path: &str, kind: &str) -> Result<()> {
     use base64::Engine;
     if let Some(b64) = result.get("data_base64").and_then(Value::as_str) {
         let raw = base64::engine::general_purpose::STANDARD
             .decode(b64)
             .map_err(|e| BifrostError::Config(format!("decode {kind} base64: {e}")))?;
-        std::fs::write(path, raw)?;
+        let byte_length = raw.len();
+        std::fs::write(path, &raw)?;
+        if let Some(obj) = result.as_object_mut() {
+            obj.remove("data_base64");
+            obj.insert("saved_to".to_string(), json!(path));
+            obj.insert("byte_length".to_string(), json!(byte_length));
+        }
     }
     Ok(())
 }

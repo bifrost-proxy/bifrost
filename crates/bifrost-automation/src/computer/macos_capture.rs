@@ -51,6 +51,110 @@ pub struct WindowSummary {
     pub height: f64,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ScreenshotFormat {
+    #[default]
+    Jpeg,
+    Png,
+}
+
+impl ScreenshotFormat {
+    pub fn parse(raw: Option<&str>) -> Result<Self> {
+        match raw.map(str::trim).filter(|s| !s.is_empty()) {
+            None => Ok(Self::Jpeg),
+            Some(s) => match s.to_ascii_lowercase().as_str() {
+                "jpeg" | "jpg" | "image/jpeg" => Ok(Self::Jpeg),
+                "png" | "image/png" => Ok(Self::Png),
+                other => Err(AutomationError::InvalidArgument(format!(
+                    "unsupported screenshot format '{other}' (expected 'jpeg' or 'png')"
+                ))),
+            },
+        }
+    }
+
+    pub fn mime_type(self) -> &'static str {
+        match self {
+            Self::Jpeg => "image/jpeg",
+            Self::Png => "image/png",
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn uti(self) -> &'static str {
+        match self {
+            Self::Jpeg => "public.jpeg",
+            Self::Png => "public.png",
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn ext(self) -> &'static str {
+        match self {
+            Self::Jpeg => "jpg",
+            Self::Png => "png",
+        }
+    }
+}
+
+/// Resolves the primary (frontmost in z-order) on-screen window matching `app` and/or `bundle_id`.
+/// Prefers exact case-insensitive matches over substring matches, and prefers substantial windows
+/// (`width >= 50 && height >= 50`) over tiny invisible helper windows.
+pub fn resolve_app_primary_window<'a>(
+    windows: &'a [WindowSummary],
+    app: Option<&str>,
+    bundle_id: Option<&str>,
+) -> Option<&'a WindowSummary> {
+    let app_needle = app
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_lowercase);
+    let bundle_needle = bundle_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_lowercase);
+    if app_needle.is_none() && bundle_needle.is_none() {
+        return None;
+    }
+
+    let is_substantial = |w: &&WindowSummary| w.width >= 50.0 && w.height >= 50.0;
+    let exact_match = |w: &&WindowSummary| {
+        app_needle.as_deref().is_some_and(|n| {
+            w.app.eq_ignore_ascii_case(n)
+                || w.bundle_id
+                    .as_deref()
+                    .is_some_and(|b| b.eq_ignore_ascii_case(n))
+        }) || bundle_needle.as_deref().is_some_and(|n| {
+            w.bundle_id
+                .as_deref()
+                .is_some_and(|b| b.eq_ignore_ascii_case(n))
+        })
+    };
+    let contains_match = |w: &&WindowSummary| {
+        app_needle.as_deref().is_some_and(|n| {
+            w.app.to_ascii_lowercase().contains(n)
+                || w.bundle_id
+                    .as_deref()
+                    .is_some_and(|b| b.to_ascii_lowercase().contains(n))
+        }) || bundle_needle.as_deref().is_some_and(|n| {
+            w.bundle_id
+                .as_deref()
+                .is_some_and(|b| b.to_ascii_lowercase().contains(n))
+        })
+    };
+
+    windows
+        .iter()
+        .find(|w| exact_match(w) && is_substantial(w))
+        .or_else(|| windows.iter().find(|w| exact_match(w)))
+        .or_else(|| {
+            windows
+                .iter()
+                .find(|w| contains_match(w) && is_substantial(w))
+        })
+        .or_else(|| windows.iter().find(|w| contains_match(w)))
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ScreenshotOutput {
     pub mime_type: String,
@@ -828,7 +932,7 @@ pub fn active_displays() -> Vec<DisplayBounds> {
 }
 
 #[cfg(target_os = "macos")]
-fn encode_cgimage_jpeg(image: CGImageRef, max_width: u32) -> Option<Vec<u8>> {
+fn encode_cgimage(image: CGImageRef, max_width: u32, format: ScreenshotFormat) -> Option<Vec<u8>> {
     if image.is_null() {
         return None;
     }
@@ -845,7 +949,7 @@ fn encode_cgimage_jpeg(image: CGImageRef, max_width: u32) -> Option<Vec<u8>> {
         if data.is_null() {
             return None;
         }
-        let uti = CFString::new("public.jpeg");
+        let uti = CFString::new(format.uti());
         let dest = CGImageDestinationCreateWithData(
             data,
             uti.as_concrete_TypeRef() as CFTypeRef,
@@ -859,10 +963,13 @@ fn encode_cgimage_jpeg(image: CGImageRef, max_width: u32) -> Option<Vec<u8>> {
         let cf_key = |k: CFTypeRef| {
             CFString::wrap_under_get_rule(k as core_foundation_sys::string::CFStringRef)
         };
-        let mut pairs = vec![(
-            cf_key(kCGImageDestinationLossyCompressionQuality),
-            CFNumber::from(0.80f64).as_CFType(),
-        )];
+        let mut pairs: Vec<(CFString, CFType)> = Vec::new();
+        if format == ScreenshotFormat::Jpeg {
+            pairs.push((
+                cf_key(kCGImageDestinationLossyCompressionQuality),
+                CFNumber::from(0.80f64).as_CFType(),
+            ));
+        }
         if max_width > 0 && (img_w > max_width || img_h > max_width) {
             pairs.push((
                 cf_key(kCGImageDestinationImageMaxPixelSize),
@@ -906,22 +1013,23 @@ fn create_rgba_bitmap_ctx(w: usize, h: usize) -> Option<CGContextRef> {
 }
 
 #[cfg(target_os = "macos")]
-fn redact_blocked_windows_jpeg(
-    jpeg_bytes: &[u8],
+fn redact_blocked_windows_image(
+    image_bytes: &[u8],
     rects: &[(f64, f64, f64, f64)],
+    format: ScreenshotFormat,
 ) -> Option<Vec<u8>> {
-    if jpeg_bytes.is_empty() {
+    if image_bytes.is_empty() {
         return None;
     }
     if rects.is_empty() {
-        return read_image_dimensions(jpeg_bytes).map(|_| jpeg_bytes.to_vec());
+        return read_image_dimensions(image_bytes).map(|_| image_bytes.to_vec());
     }
-    // SAFETY: Valid JPEG bytes; every allocated CF/CG object is released before returning.
+    // SAFETY: Valid image bytes; every allocated CF/CG object is released before returning.
     unsafe {
         let cf_data = CFDataCreate(
             kCFAllocatorDefault,
-            jpeg_bytes.as_ptr(),
-            jpeg_bytes.len() as isize,
+            image_bytes.as_ptr(),
+            image_bytes.len() as isize,
         );
         if cf_data.is_null() {
             return None;
@@ -953,7 +1061,7 @@ fn redact_blocked_windows_jpeg(
         if redacted.is_null() {
             return None;
         }
-        let out = encode_cgimage_jpeg(redacted, 0);
+        let out = encode_cgimage(redacted, 0, format);
         CGImageRelease(redacted);
         out
     }
@@ -966,6 +1074,7 @@ fn try_cgimage_capture(
     explicit_rect: bool,
     max_width: u32,
     blocked_window_ids: &[u64],
+    format: ScreenshotFormat,
 ) -> Option<Vec<u8>> {
     // SAFETY: CoreGraphics image capture functions; returned CGImageRef is always released.
     let img: CGImageRef = unsafe {
@@ -1030,22 +1139,20 @@ fn try_cgimage_capture(
     if img.is_null() {
         return None;
     }
-    let encoded = encode_cgimage_jpeg(img, max_width);
+    let encoded = encode_cgimage(img, max_width, format);
     // SAFETY: Non-null CGImageRef owned by this function.
     unsafe { CGImageRelease(img) };
     encoded
 }
 
 #[cfg(target_os = "macos")]
-fn run_sips_resize(path: &Path, max_width: u32) {
-    let _ = Command::new("sips")
-        .args([
-            "-Z",
-            &max_width.to_string(),
-            "--setProperty",
-            "formatOptions",
-            "80",
-        ])
+fn run_sips_resize(path: &Path, max_width: u32, format: ScreenshotFormat) {
+    let mut cmd = Command::new("sips");
+    cmd.args(["-Z", &max_width.to_string()]);
+    if format == ScreenshotFormat::Jpeg {
+        cmd.args(["--setProperty", "formatOptions", "80"]);
+    }
+    let _ = cmd
         .arg(path)
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -1053,7 +1160,7 @@ fn run_sips_resize(path: &Path, max_width: u32) {
 }
 
 #[cfg(target_os = "macos")]
-fn downscale_jpeg_with_sips(bytes: Vec<u8>, max_width: u32) -> Vec<u8> {
+fn downscale_image_with_sips(bytes: Vec<u8>, max_width: u32, format: ScreenshotFormat) -> Vec<u8> {
     if max_width == 0 {
         return bytes;
     }
@@ -1062,11 +1169,15 @@ fn downscale_jpeg_with_sips(bytes: Vec<u8>, max_width: u32) -> Vec<u8> {
             return bytes;
         }
     }
-    let tmp = std::env::temp_dir().join(format!("bifrost-cua-sips-{}.jpg", uuid::Uuid::new_v4()));
+    let tmp = std::env::temp_dir().join(format!(
+        "bifrost-cua-sips-{}.{}",
+        uuid::Uuid::new_v4(),
+        format.ext()
+    ));
     if std::fs::write(&tmp, &bytes).is_err() {
         return bytes;
     }
-    run_sips_resize(&tmp, max_width);
+    run_sips_resize(&tmp, max_width, format);
     let out = std::fs::read(&tmp).unwrap_or(bytes);
     let _ = std::fs::remove_file(&tmp);
     out
@@ -1075,18 +1186,23 @@ fn downscale_jpeg_with_sips(bytes: Vec<u8>, max_width: u32) -> Vec<u8> {
 /// ScreenCaptureKit-backed window capture helper for macOS 15+ / 26.
 ///
 /// On macOS 15+, `CGWindowListCreateImage` is deprecated and may return null; Apple's
-/// `screencapture -x -t jpg -l <wid> -o` internally executes through the ScreenCaptureKit
+/// `screencapture -x -t <jpg|png> -l <wid> -o` internally executes through the ScreenCaptureKit
 /// pipeline without requiring a Swift/ObjC2 SCK async runtime.
 #[cfg(target_os = "macos")]
-pub(crate) fn screencapture_sck_window_bytes(window_id: u64, max_width: u32) -> Result<Vec<u8>> {
-    capture_via_screencapture(Some(window_id), None, None, max_width)
+pub(crate) fn screencapture_sck_window_bytes(
+    window_id: u64,
+    max_width: u32,
+    format: ScreenshotFormat,
+) -> Result<Vec<u8>> {
+    capture_via_screencapture(Some(window_id), None, None, max_width, format)
 }
 
 #[cfg(target_os = "macos")]
-pub fn capture_screenshot_with_options(
+pub fn capture_screenshot_with_format(
     window_id: Option<u64>,
     display_index: Option<usize>,
     all_displays: bool,
+    format: ScreenshotFormat,
     max_width: u32,
     blocked_window_ids: &[u64],
     windows: &[WindowSummary],
@@ -1125,14 +1241,20 @@ pub fn capture_screenshot_with_options(
             explicit_rect,
             max_width,
             blocked_window_ids,
+            format,
         ) {
-            downscale_jpeg_with_sips(in_mem, max_width)
+            downscale_image_with_sips(in_mem, max_width, format)
         } else if let Some(wid) = window_id {
-            screencapture_sck_window_bytes(wid, max_width)?
+            screencapture_sck_window_bytes(wid, max_width, format)?
         } else {
             let union_rect = use_union.then_some((disp_x, disp_y, disp_w, disp_h));
-            let raw =
-                capture_via_screencapture(None, resolved_display_index, union_rect, max_width)?;
+            let raw = capture_via_screencapture(
+                None,
+                resolved_display_index,
+                union_rect,
+                max_width,
+                format,
+            )?;
             if !blocked_window_ids.is_empty() {
                 let blocked_set: HashSet<u64> = blocked_window_ids.iter().copied().collect();
                 let blocked_wins: Vec<WindowSummary> = windows
@@ -1155,7 +1277,7 @@ pub fn capture_screenshot_with_options(
                             h,
                             &blocked_wins,
                         );
-                        redact_blocked_windows_jpeg(&raw, &rects)
+                        redact_blocked_windows_image(&raw, &rects, format)
                     });
                 if let Some(out) = redacted {
                     out
@@ -1168,7 +1290,7 @@ pub fn capture_screenshot_with_options(
             }
         }
     } else {
-        capture_via_screencapture(None, None, None, max_width)?
+        capture_via_screencapture(None, None, None, max_width, format)?
     };
 
     let dims = read_image_dimensions(&bytes);
@@ -1181,7 +1303,7 @@ pub fn capture_screenshot_with_options(
     };
 
     Ok(ScreenshotOutput {
-        mime_type: "image/jpeg".to_string(),
+        mime_type: format.mime_type().to_string(),
         data_base64: base64::engine::general_purpose::STANDARD.encode(bytes),
         width: dims.map(|d| d.0),
         height: dims.map(|d| d.1),
@@ -1204,10 +1326,15 @@ fn capture_via_screencapture(
     display_index: Option<usize>,
     rect: Option<(f64, f64, f64, f64)>,
     max_width: u32,
+    format: ScreenshotFormat,
 ) -> Result<Vec<u8>> {
-    let tmp = std::env::temp_dir().join(format!("bifrost-cua-shot-{}.jpg", uuid::Uuid::new_v4()));
+    let tmp = std::env::temp_dir().join(format!(
+        "bifrost-cua-shot-{}.{}",
+        uuid::Uuid::new_v4(),
+        format.ext()
+    ));
     let mut cmd = Command::new("screencapture");
-    cmd.arg("-x").arg("-t").arg("jpg");
+    cmd.arg("-x").arg("-t").arg(format.ext());
     if let Some(wid) = window_id {
         cmd.arg("-l").arg(wid.to_string()).arg("-o");
     } else if let Some(idx) = display_index {
@@ -1236,7 +1363,7 @@ fn capture_via_screencapture(
             .map(|(w, h)| w > max_width || h > max_width)
             .unwrap_or(true);
         if needs_resize {
-            run_sips_resize(&tmp, max_width);
+            run_sips_resize(&tmp, max_width, format);
         }
     }
     let bytes = std::fs::read(&tmp)?;
@@ -1422,28 +1549,161 @@ mod tests {
         assert!(displays.iter().any(|d| d.is_main));
     }
 
+    #[test]
+    fn screenshot_format_parsing_and_app_primary_window_resolution() {
+        assert_eq!(
+            ScreenshotFormat::parse(None).unwrap(),
+            ScreenshotFormat::Jpeg
+        );
+        assert_eq!(
+            ScreenshotFormat::parse(Some("  ")).unwrap(),
+            ScreenshotFormat::Jpeg
+        );
+        assert_eq!(
+            ScreenshotFormat::parse(Some("jpg")).unwrap(),
+            ScreenshotFormat::Jpeg
+        );
+        assert_eq!(
+            ScreenshotFormat::parse(Some("image/jpeg")).unwrap(),
+            ScreenshotFormat::Jpeg
+        );
+        assert_eq!(
+            ScreenshotFormat::parse(Some("PNG")).unwrap(),
+            ScreenshotFormat::Png
+        );
+        assert_eq!(
+            ScreenshotFormat::parse(Some("image/png")).unwrap(),
+            ScreenshotFormat::Png
+        );
+        assert!(ScreenshotFormat::parse(Some("webp")).is_err());
+        assert_eq!(ScreenshotFormat::Jpeg.mime_type(), "image/jpeg");
+        assert_eq!(ScreenshotFormat::Png.mime_type(), "image/png");
+
+        let windows = vec![
+            WindowSummary {
+                id: 1,
+                app: "Microsoft Edge".into(),
+                bundle_id: Some("com.microsoft.edgemac".into()),
+                pid: 10,
+                title: "Helper".into(),
+                x: 0.0,
+                y: 0.0,
+                width: 10.0,
+                height: 10.0,
+            },
+            WindowSummary {
+                id: 2,
+                app: "Microsoft Edge Helper".into(),
+                bundle_id: Some("com.microsoft.edgemac.helper".into()),
+                pid: 11,
+                title: "Overlay".into(),
+                x: 0.0,
+                y: 0.0,
+                width: 800.0,
+                height: 600.0,
+            },
+            WindowSummary {
+                id: 3,
+                app: "Microsoft Edge".into(),
+                bundle_id: Some("com.microsoft.edgemac".into()),
+                pid: 10,
+                title: "Main Window".into(),
+                x: 20.0,
+                y: 30.0,
+                width: 1200.0,
+                height: 900.0,
+            },
+        ];
+
+        // Prefers exact app name + substantial window over tiny exact match and substring match.
+        assert_eq!(
+            resolve_app_primary_window(&windows, Some("Microsoft Edge"), None).map(|w| w.id),
+            Some(3)
+        );
+        // Substring match resolves cleanly when exact match does not exist.
+        assert_eq!(
+            resolve_app_primary_window(&windows, Some("edge"), None).map(|w| w.id),
+            Some(2)
+        );
+        // Bundle ID exact match resolves substantial window.
+        assert_eq!(
+            resolve_app_primary_window(&windows, None, Some("com.microsoft.edgemac")).map(|w| w.id),
+            Some(3)
+        );
+        // Tiny-only exact match and tiny-only substring match still resolve when no substantial window exists.
+        assert_eq!(
+            resolve_app_primary_window(&windows[..1], Some("Microsoft Edge"), None).map(|w| w.id),
+            Some(1)
+        );
+        assert_eq!(
+            resolve_app_primary_window(&windows[..1], Some("edge"), None).map(|w| w.id),
+            Some(1)
+        );
+        assert!(resolve_app_primary_window(&windows, Some("NonExistent"), None).is_none());
+        assert!(resolve_app_primary_window(&windows, None, None).is_none());
+    }
+
     #[cfg(target_os = "macos")]
     #[test]
-    fn redact_blocked_windows_jpeg_blacks_out_rects_and_rejects_invalid_bytes() {
-        assert!(redact_blocked_windows_jpeg(&[], &[(0.0, 0.0, 4.0, 4.0)]).is_none());
-        assert!(redact_blocked_windows_jpeg(b"not-a-jpeg", &[(0.0, 0.0, 4.0, 4.0)]).is_none());
-        let sample_jpeg = unsafe {
+    fn redact_blocked_windows_image_supports_jpeg_and_png_and_rejects_invalid_bytes() {
+        assert!(
+            redact_blocked_windows_image(&[], &[(0.0, 0.0, 4.0, 4.0)], ScreenshotFormat::Jpeg)
+                .is_none()
+        );
+        assert!(redact_blocked_windows_image(
+            b"not-an-image",
+            &[(0.0, 0.0, 4.0, 4.0)],
+            ScreenshotFormat::Jpeg
+        )
+        .is_none());
+        let (sample_jpeg, sample_png) = unsafe {
             let ctx = create_rgba_bitmap_ctx(16, 16).expect("ctx");
             CGContextSetRGBFillColor(ctx, 1.0, 1.0, 1.0, 1.0);
             CGContextFillRect(ctx, CGRect::new(0.0, 0.0, 16.0, 16.0));
             let img = CGBitmapContextCreateImage(ctx);
             CGContextRelease(ctx);
-            let encoded = encode_cgimage_jpeg(img, 0).expect("encode jpeg");
+            let jpeg = encode_cgimage(img, 0, ScreenshotFormat::Jpeg).expect("encode jpeg");
+            let png = encode_cgimage(img, 0, ScreenshotFormat::Png).expect("encode png");
             CGImageRelease(img);
-            encoded
+            (jpeg, png)
         };
+        assert!(sample_png.starts_with(b"\x89PNG\r\n\x1a\n"));
+        assert_eq!(read_image_dimensions(&sample_png), Some((16, 16)));
         assert_eq!(
-            redact_blocked_windows_jpeg(&sample_jpeg, &[]).as_deref(),
+            redact_blocked_windows_image(&sample_jpeg, &[], ScreenshotFormat::Jpeg).as_deref(),
             Some(sample_jpeg.as_slice())
         );
-        let redacted =
-            redact_blocked_windows_jpeg(&sample_jpeg, &[(0.0, 0.0, 8.0, 8.0)]).expect("redacted");
+        let redacted = redact_blocked_windows_image(
+            &sample_jpeg,
+            &[(0.0, 0.0, 8.0, 8.0)],
+            ScreenshotFormat::Jpeg,
+        )
+        .expect("redacted jpeg");
         assert_eq!(read_image_dimensions(&redacted), Some((16, 16)));
         assert_ne!(redacted, sample_jpeg);
+
+        let redacted_png = redact_blocked_windows_image(
+            &sample_png,
+            &[(0.0, 0.0, 8.0, 8.0)],
+            ScreenshotFormat::Png,
+        )
+        .expect("redacted png");
+        assert!(redacted_png.starts_with(b"\x89PNG\r\n\x1a\n"));
+        assert_eq!(read_image_dimensions(&redacted_png), Some((16, 16)));
+        assert_ne!(redacted_png, sample_png);
+
+        assert_eq!(
+            downscale_image_with_sips(sample_jpeg.clone(), 0, ScreenshotFormat::Jpeg),
+            sample_jpeg
+        );
+        assert_eq!(
+            downscale_image_with_sips(sample_jpeg.clone(), 32, ScreenshotFormat::Jpeg),
+            sample_jpeg
+        );
+        let resized_jpg = downscale_image_with_sips(sample_jpeg, 8, ScreenshotFormat::Jpeg);
+        assert_eq!(read_image_dimensions(&resized_jpg), Some((8, 8)));
+        let resized_png = downscale_image_with_sips(sample_png, 8, ScreenshotFormat::Png);
+        assert!(resized_png.starts_with(b"\x89PNG\r\n\x1a\n"));
+        assert_eq!(read_image_dimensions(&resized_png), Some((8, 8)));
     }
 }

@@ -98,6 +98,10 @@ impl BrowserService {
         }
     }
 
+    pub fn has_persistent_state(&self) -> bool {
+        !self.tab_snapshots.read().is_empty() || !self.claimed_tabs.read().is_empty()
+    }
+
     fn session_pool_key(endpoint: &str, tab_id: &str) -> String {
         format!("{endpoint}\0{tab_id}")
     }
@@ -445,6 +449,18 @@ impl BrowserService {
         data_dir: &Path,
         proxy_port: Option<u16>,
     ) -> Result<Value> {
+        Box::pin(self.execute_command_inner(op, args, scope, config, data_dir, proxy_port)).await
+    }
+
+    async fn execute_command_inner(
+        &self,
+        op: &str,
+        args: &Value,
+        scope: AutomationScope,
+        config: &AutomationConfig,
+        data_dir: &Path,
+        proxy_port: Option<u16>,
+    ) -> Result<Value> {
         let tier = browser_action_tier(op);
         enforce_scope(scope, tier, "browser_use", op)?;
 
@@ -531,21 +547,18 @@ impl BrowserService {
                 }));
             }
             "batch" => {
-                return self
-                    .exec_batch(args, scope, config, data_dir, proxy_port)
-                    .await;
+                return Box::pin(self.exec_batch(args, scope, config, data_dir, proxy_port)).await;
             }
             _ => {}
         }
 
-        let endpoint = self.resolve_endpoint(op, args, config, data_dir).await;
+        let endpoint = Box::pin(self.resolve_endpoint(op, args, config, data_dir)).await;
         debug!(op = %op, endpoint = %endpoint, "executing browser use operation");
 
         match op {
             "launch" => {
                 let url = args.get("url").and_then(Value::as_str);
-                self.launch_managed_browser(config, data_dir, proxy_port, url)
-                    .await
+                Box::pin(self.launch_managed_browser(config, data_dir, proxy_port, url)).await
             }
             "tabs" => {
                 let claimed_only = args
@@ -594,8 +607,8 @@ impl BrowserService {
                 self.remove_tab_sessions(&endpoint, tab_id).await;
                 self.close_tab_any(&endpoint, data_dir, tab_id).await
             }
-            "finalize_tabs" => self.exec_finalize_tabs(&endpoint, data_dir).await,
-            "state" => self.exec_state(&endpoint, data_dir, args, config).await,
+            "finalize_tabs" => Box::pin(self.exec_finalize_tabs(&endpoint, data_dir)).await,
+            "state" => Box::pin(self.exec_state(&endpoint, data_dir, args, config)).await,
             "navigate" | "back" | "forward" | "reload" | "activate_tab" | "screenshot"
             | "extract_content" | "click" | "hover" | "drag" | "type_text" | "set_value"
             | "select_option" | "upload_file" | "press_key" | "scroll" | "handle_dialog"
@@ -637,15 +650,17 @@ impl BrowserService {
                         }
                     }
                 }
-                self.with_tab_session(&endpoint, &target, data_dir, |session| {
-                    let op_s = op_owned.clone();
-                    let tid = tab_id.clone();
-                    let a = args_owned.clone();
-                    let idx = indices.clone();
-                    Box::pin(
-                        async move { dispatch_tab_command(session, &op_s, &tid, &a, &idx).await },
-                    )
-                })
+                Box::pin(
+                    self.with_tab_session(&endpoint, &target, data_dir, |session| {
+                        let op_s = op_owned.clone();
+                        let tid = tab_id.clone();
+                        let a = args_owned.clone();
+                        let idx = indices.clone();
+                        Box::pin(async move {
+                            dispatch_tab_command(session, &op_s, &tid, &a, &idx).await
+                        })
+                    }),
+                )
                 .await
             }
             other => Err(AutomationError::InvalidArgument(format!(
