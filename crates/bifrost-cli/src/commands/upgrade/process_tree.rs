@@ -1,0 +1,921 @@
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+
+use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
+
+use super::desktop_companion;
+
+pub(crate) const MAX_ANCESTOR_WALK_DEPTH: usize = 256;
+const EXTERNAL_CLI_WORKER_BOOTSTRAP_RUNS_ROOT_ENV: &str =
+    "BIFROST_EXTERNAL_CLI_WORKER_BOOTSTRAP_RUNS_ROOT";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ProcessNode {
+    pub(crate) pid: u32,
+    pub(crate) parent_pid: Option<u32>,
+    pub(crate) exe: Option<PathBuf>,
+    pub(crate) cmd: Vec<String>,
+    pub(crate) env_data_dir: Option<PathBuf>,
+    pub(crate) env_runs_root: Option<PathBuf>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ProcessTreeTarget {
+    pub(crate) data_dir: PathBuf,
+    pub(crate) default_data_dir: Option<PathBuf>,
+    pub(crate) target_core_pids: Vec<u32>,
+    pub(crate) target_desktop_app_path: Option<PathBuf>,
+    pub(crate) has_live_target_runtime: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum SelfTerminationRisk {
+    ExternalWorkerEnv,
+    TargetCoreAncestor {
+        pid: u32,
+    },
+    AuxiliaryWorkerAncestor {
+        pid: u32,
+        kind: Option<String>,
+        admin_port: Option<u16>,
+    },
+    ExternalRunnerWorkerAncestor {
+        pid: u32,
+    },
+    TargetDesktopAncestor {
+        pid: u32,
+        exe: PathBuf,
+    },
+}
+
+impl SelfTerminationRisk {
+    pub(crate) fn admin_port_hint(&self) -> Option<u16> {
+        match self {
+            Self::AuxiliaryWorkerAncestor { admin_port, .. } => *admin_port,
+            _ => None,
+        }
+    }
+
+    pub(crate) fn describe(&self) -> String {
+        match self {
+            Self::ExternalWorkerEnv => "BIFROST_EXTERNAL_CLI_WORKER environment marker".to_string(),
+            Self::TargetCoreAncestor { pid } => {
+                format!("target Bifrost core ancestor process (PID {pid})")
+            }
+            Self::AuxiliaryWorkerAncestor { pid, kind, .. } => match kind {
+                Some(kind) => format!("Bifrost auxiliary-worker ({kind}) ancestor (PID {pid})"),
+                None => format!("Bifrost auxiliary-worker ancestor (PID {pid})"),
+            },
+            Self::ExternalRunnerWorkerAncestor { pid } => {
+                format!("Bifrost external-runner-worker ancestor (PID {pid})")
+            }
+            Self::TargetDesktopAncestor { pid, exe } => format!(
+                "target Bifrost Desktop ancestor (PID {pid}, {})",
+                exe.display()
+            ),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct AuxiliaryWorkerInvocation {
+    kind: Option<String>,
+    data_dir: Option<PathBuf>,
+    admin_port: Option<u16>,
+}
+
+pub(crate) fn collect_current_ancestry_snapshot() -> Option<(u32, HashMap<u32, ProcessNode>)> {
+    let self_pid = sysinfo::get_current_pid().ok()?;
+    let mut system = System::new();
+    let refresh_kind = ProcessRefreshKind::new()
+        .with_exe(UpdateKind::Always)
+        .with_cmd(UpdateKind::Always)
+        .with_environ(UpdateKind::Always);
+    system.refresh_processes_specifics(ProcessesToUpdate::All, refresh_kind);
+
+    let mut nodes = HashMap::new();
+    let mut visited = HashSet::new();
+    let mut cursor = Some(self_pid);
+
+    for _ in 0..=MAX_ANCESTOR_WALK_DEPTH {
+        let Some(pid) = cursor else {
+            break;
+        };
+        let pid_u32 = pid.as_u32();
+        if pid_u32 == 0 || !visited.insert(pid_u32) {
+            break;
+        }
+        let Some(process) = system.process(pid) else {
+            break;
+        };
+        let parent_pid = process.parent().map(Pid::as_u32).filter(|p| *p != 0);
+        let exe = process.exe().map(Path::to_path_buf);
+        let cmd = process
+            .cmd()
+            .iter()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        let (env_data_dir, env_runs_root) = extract_process_env_dirs(process.environ());
+        nodes.insert(
+            pid_u32,
+            ProcessNode {
+                pid: pid_u32,
+                parent_pid,
+                exe,
+                cmd,
+                env_data_dir,
+                env_runs_root,
+            },
+        );
+        cursor = process.parent();
+    }
+
+    Some((self_pid.as_u32(), nodes))
+}
+
+fn extract_process_env_dirs(environ: &[std::ffi::OsString]) -> (Option<PathBuf>, Option<PathBuf>) {
+    let mut data_dir = None;
+    let mut runs_root = None;
+    for entry in environ {
+        let text = entry.to_string_lossy();
+        if let Some(value) = text.strip_prefix("BIFROST_DATA_DIR=") {
+            if !value.is_empty() {
+                data_dir = Some(PathBuf::from(value));
+            }
+        } else if let Some(value) =
+            text.strip_prefix(&format!("{EXTERNAL_CLI_WORKER_BOOTSTRAP_RUNS_ROOT_ENV}="))
+        {
+            if !value.is_empty() {
+                runs_root = Some(PathBuf::from(value));
+            }
+        }
+    }
+    (data_dir, runs_root)
+}
+
+pub(crate) fn detect_ancestor_self_termination_risk(
+    self_pid: u32,
+    processes: &HashMap<u32, ProcessNode>,
+    target: &ProcessTreeTarget,
+) -> Option<SelfTerminationRisk> {
+    let mut visited = HashSet::new();
+    visited.insert(self_pid);
+    let mut cursor = processes.get(&self_pid).and_then(|node| node.parent_pid);
+    let mut unscoped_external_runner_pid: Option<u32> = None;
+    let mut saw_foreign_bifrost_scope = false;
+
+    for _ in 0..MAX_ANCESTOR_WALK_DEPTH {
+        let Some(pid) = cursor else {
+            break;
+        };
+        if pid == 0 || !visited.insert(pid) {
+            break;
+        }
+        let Some(node) = processes.get(&pid) else {
+            break;
+        };
+
+        if target.target_core_pids.contains(&node.pid) {
+            return Some(SelfTerminationRisk::TargetCoreAncestor { pid: node.pid });
+        }
+
+        if let (Some(app_path), Some(exe)) = (
+            target.target_desktop_app_path.as_deref(),
+            node.exe.as_deref(),
+        ) {
+            if exe_belongs_to_desktop_app(exe, app_path) {
+                return Some(SelfTerminationRisk::TargetDesktopAncestor {
+                    pid: node.pid,
+                    exe: exe.to_path_buf(),
+                });
+            }
+        }
+
+        if let Some(aux) = parse_auxiliary_worker_invocation(&node.cmd, node.exe.as_deref()) {
+            let scoped_dir = aux.data_dir.as_deref().or(node.env_data_dir.as_deref());
+            if matches_target_data_dir(scoped_dir, target) {
+                return Some(SelfTerminationRisk::AuxiliaryWorkerAncestor {
+                    pid: node.pid,
+                    kind: aux.kind,
+                    admin_port: aux.admin_port,
+                });
+            }
+            saw_foreign_bifrost_scope = true;
+        }
+
+        if is_external_runner_worker_invocation(&node.cmd, node.exe.as_deref()) {
+            if let Some(runs_root) = node.env_runs_root.as_deref() {
+                if path_is_within_dir(runs_root, &target.data_dir) {
+                    return Some(SelfTerminationRisk::ExternalRunnerWorkerAncestor {
+                        pid: node.pid,
+                    });
+                }
+                saw_foreign_bifrost_scope = true;
+            } else if let Some(scoped_dir) = extract_flag_value(&node.cmd, "--data-dir")
+                .map(PathBuf::from)
+                .or_else(|| node.env_data_dir.clone())
+            {
+                if paths_equivalent(&scoped_dir, &target.data_dir) {
+                    return Some(SelfTerminationRisk::ExternalRunnerWorkerAncestor {
+                        pid: node.pid,
+                    });
+                }
+                saw_foreign_bifrost_scope = true;
+            } else if unscoped_external_runner_pid.is_none() {
+                unscoped_external_runner_pid = Some(node.pid);
+            }
+        }
+
+        cursor = node.parent_pid;
+    }
+
+    // Fallback for an orphaned/reparented external-runner-worker whose
+    // environment could not be read: only flag when targeting the default data
+    // dir with a live runtime and no ancestor proved it belongs to a foreign dir.
+    if let Some(pid) = unscoped_external_runner_pid {
+        if !saw_foreign_bifrost_scope
+            && target.has_live_target_runtime
+            && target
+                .default_data_dir
+                .as_deref()
+                .is_some_and(|default_dir| paths_equivalent(default_dir, &target.data_dir))
+        {
+            return Some(SelfTerminationRisk::ExternalRunnerWorkerAncestor { pid });
+        }
+    }
+
+    None
+}
+
+fn matches_target_data_dir(scoped_dir: Option<&Path>, target: &ProcessTreeTarget) -> bool {
+    match scoped_dir {
+        Some(dir) => paths_equivalent(dir, &target.data_dir),
+        None => target
+            .default_data_dir
+            .as_deref()
+            .is_some_and(|default_dir| paths_equivalent(default_dir, &target.data_dir)),
+    }
+}
+
+pub(crate) fn exe_belongs_to_desktop_app(exe: &Path, app_path: &Path) -> bool {
+    let app_str = app_path.to_string_lossy();
+    let is_macos_bundle = app_path
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("app"));
+    if is_macos_bundle {
+        return path_is_within_dir(exe, app_path);
+    }
+
+    let is_windows_app = app_path
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("exe"))
+        || app_str.contains('\\');
+    if is_windows_app {
+        if desktop_companion::windows_paths_match(exe, app_path) {
+            return true;
+        }
+        if let Some(install_dir) = windows_parent_dir(app_path) {
+            return windows_path_is_within(exe, &install_dir);
+        }
+        return false;
+    }
+
+    paths_equivalent(exe, app_path) || path_is_within_dir(exe, app_path)
+}
+
+fn is_bifrost_binary_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    let stem = lower.strip_suffix(".exe").unwrap_or(&lower);
+    stem == "bifrost" || stem.starts_with("bifrost-")
+}
+
+fn command_looks_like_bifrost(cmd: &[String], exe: Option<&Path>) -> bool {
+    if let Some(exe_name) = exe
+        .and_then(|path| path.file_name())
+        .and_then(|n| n.to_str())
+    {
+        if is_bifrost_binary_name(exe_name) {
+            return true;
+        }
+    }
+    cmd.first()
+        .and_then(|arg0| Path::new(arg0).file_name().and_then(|n| n.to_str()))
+        .is_some_and(is_bifrost_binary_name)
+}
+
+fn parse_auxiliary_worker_invocation(
+    cmd: &[String],
+    exe: Option<&Path>,
+) -> Option<AuxiliaryWorkerInvocation> {
+    if !command_looks_like_bifrost(cmd, exe) {
+        return None;
+    }
+    if !cmd.iter().skip(1).any(|arg| arg == "auxiliary-worker") {
+        return None;
+    }
+    let kind = extract_flag_value(cmd, "--kind").map(str::to_owned);
+    let data_dir = extract_flag_value(cmd, "--data-dir").map(PathBuf::from);
+    let admin_port = extract_flag_value(cmd, "--admin-port")
+        .and_then(|value| value.parse::<u16>().ok())
+        .filter(|port| *port != 0);
+    Some(AuxiliaryWorkerInvocation {
+        kind,
+        data_dir,
+        admin_port,
+    })
+}
+
+fn is_external_runner_worker_invocation(cmd: &[String], exe: Option<&Path>) -> bool {
+    if !command_looks_like_bifrost(cmd, exe) {
+        return false;
+    }
+    cmd.windows(2)
+        .any(|pair| pair[0] == "agent" && pair[1] == "external-runner-worker")
+}
+
+fn extract_flag_value<'a>(cmd: &'a [String], flag: &str) -> Option<&'a str> {
+    let prefix = format!("{flag}=");
+    let mut iter = cmd.iter().skip(1);
+    while let Some(arg) = iter.next() {
+        if arg == flag {
+            return iter.next().map(String::as_str).filter(|v| !v.is_empty());
+        }
+        if let Some(value) = arg.strip_prefix(&prefix) {
+            if !value.is_empty() {
+                return Some(value);
+            }
+        }
+    }
+    None
+}
+
+fn normalize_path_for_compare(path: &Path) -> PathBuf {
+    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+pub(crate) fn paths_equivalent(left: &Path, right: &Path) -> bool {
+    if left == right {
+        return true;
+    }
+    if desktop_companion::windows_paths_match(left, right)
+        && (cfg!(windows) || is_windows_style_path(left) || is_windows_style_path(right))
+    {
+        return true;
+    }
+    normalize_path_for_compare(left) == normalize_path_for_compare(right)
+}
+
+fn is_windows_style_path(path: &Path) -> bool {
+    let text = path.to_string_lossy();
+    text.contains('\\')
+        || (text.len() >= 2
+            && text.as_bytes()[0].is_ascii_alphabetic()
+            && text.as_bytes()[1] == b':')
+}
+
+fn path_is_within_dir(candidate: &Path, root: &Path) -> bool {
+    if is_windows_style_path(candidate) || is_windows_style_path(root) {
+        return windows_path_is_within(candidate, root);
+    }
+    candidate.starts_with(root)
+        || normalize_path_for_compare(candidate).starts_with(normalize_path_for_compare(root))
+}
+
+fn windows_parent_dir(path: &Path) -> Option<PathBuf> {
+    let normalized = path
+        .to_string_lossy()
+        .replace('/', "\\")
+        .trim_end_matches('\\')
+        .to_string();
+    let idx = normalized.rfind('\\')?;
+    let parent = &normalized[..idx];
+    let is_drive_root = parent.len() == 2
+        && parent.as_bytes()[0].is_ascii_alphabetic()
+        && parent.as_bytes()[1] == b':';
+    (!parent.is_empty() && !is_drive_root).then(|| PathBuf::from(parent))
+}
+
+fn windows_path_is_within(candidate: &Path, root: &Path) -> bool {
+    fn normalize(path: &Path) -> String {
+        path.to_string_lossy()
+            .replace('/', "\\")
+            .trim_start_matches(r"\\?\")
+            .trim_end_matches('\\')
+            .to_ascii_lowercase()
+    }
+    let candidate = normalize(candidate);
+    let root = normalize(root);
+    if root.is_empty() {
+        return false;
+    }
+    candidate == root
+        || candidate
+            .strip_prefix(&root)
+            .is_some_and(|rest| rest.starts_with('\\'))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn node(pid: u32, parent_pid: Option<u32>, exe: Option<&str>, cmd: &[&str]) -> ProcessNode {
+        ProcessNode {
+            pid,
+            parent_pid,
+            exe: exe.map(PathBuf::from),
+            cmd: cmd.iter().map(|s| (*s).to_string()).collect(),
+            env_data_dir: None,
+            env_runs_root: None,
+        }
+    }
+
+    fn map(nodes: Vec<ProcessNode>) -> HashMap<u32, ProcessNode> {
+        nodes.into_iter().map(|n| (n.pid, n)).collect()
+    }
+
+    #[test]
+    fn detects_target_core_ancestor_even_without_env_marker() {
+        let data_dir = PathBuf::from("/tmp/bifrost-target");
+        let target = ProcessTreeTarget {
+            data_dir: data_dir.clone(),
+            default_data_dir: Some(PathBuf::from("/home/u/.bifrost")),
+            target_core_pids: vec![100],
+            target_desktop_app_path: None,
+            has_live_target_runtime: true,
+        };
+        let tree = map(vec![
+            node(
+                100,
+                Some(1),
+                Some("/usr/local/bin/bifrost"),
+                &["bifrost", "start"],
+            ),
+            node(
+                200,
+                Some(100),
+                Some("/bin/zsh"),
+                &[
+                    "zsh",
+                    "-c",
+                    "env -u BIFROST_EXTERNAL_CLI_WORKER bifrost upgrade",
+                ],
+            ),
+            node(
+                300,
+                Some(200),
+                Some("/usr/local/bin/bifrost"),
+                &["bifrost", "upgrade"],
+            ),
+        ]);
+
+        let risk = detect_ancestor_self_termination_risk(300, &tree, &target);
+        assert_eq!(
+            risk,
+            Some(SelfTerminationRisk::TargetCoreAncestor { pid: 100 })
+        );
+        assert!(risk.unwrap().describe().contains("PID 100"));
+    }
+
+    #[test]
+    fn detects_target_desktop_ancestor_on_macos_and_windows_paths() {
+        let mac_target = ProcessTreeTarget {
+            data_dir: PathBuf::from("/Users/u/.bifrost"),
+            default_data_dir: Some(PathBuf::from("/Users/u/.bifrost")),
+            target_core_pids: vec![],
+            target_desktop_app_path: Some(PathBuf::from("/Applications/Bifrost.app")),
+            has_live_target_runtime: true,
+        };
+        let mac_tree = map(vec![
+            node(
+                50,
+                Some(1),
+                Some("/Applications/Bifrost.app/Contents/MacOS/bifrost-desktop"),
+                &["bifrost-desktop"],
+            ),
+            node(60, Some(50), Some("/bin/sh"), &["sh"]),
+            node(
+                70,
+                Some(60),
+                Some("/usr/local/bin/bifrost"),
+                &["bifrost", "upgrade"],
+            ),
+        ]);
+        let risk = detect_ancestor_self_termination_risk(70, &mac_tree, &mac_target)
+            .expect("macOS desktop ancestor must be detected");
+        assert!(matches!(
+            risk,
+            SelfTerminationRisk::TargetDesktopAncestor { pid: 50, .. }
+        ));
+        assert!(risk.describe().contains("PID 50"));
+
+        let win_target = ProcessTreeTarget {
+            data_dir: PathBuf::from(r"C:\Users\u\.bifrost"),
+            default_data_dir: Some(PathBuf::from(r"C:\Users\u\.bifrost")),
+            target_core_pids: vec![],
+            target_desktop_app_path: Some(PathBuf::from(
+                r"C:\Users\u\AppData\Local\Bifrost\bifrost-desktop.exe",
+            )),
+            has_live_target_runtime: true,
+        };
+        let win_tree = map(vec![
+            node(
+                51,
+                Some(1),
+                Some(r"\\?\c:\users\u\appdata\local\bifrost\resources\bin\bifrost.exe"),
+                &["bifrost.exe", "start"],
+            ),
+            node(
+                61,
+                Some(51),
+                Some(r"C:\Windows\System32\cmd.exe"),
+                &["cmd.exe"],
+            ),
+            node(
+                71,
+                Some(61),
+                Some(r"C:\Users\u\.local\bin\bifrost.exe"),
+                &["bifrost.exe", "app", "upgrade"],
+            ),
+        ]);
+        let win_risk = detect_ancestor_self_termination_risk(71, &win_tree, &win_target)
+            .expect("Windows desktop install directory ancestor must be detected");
+        assert!(matches!(
+            win_risk,
+            SelfTerminationRisk::TargetDesktopAncestor { pid: 51, .. }
+        ));
+    }
+
+    #[test]
+    fn detects_auxiliary_worker_for_matching_data_dir_and_ignores_foreign_data_dir() {
+        let target = ProcessTreeTarget {
+            data_dir: PathBuf::from("/Users/u/.bifrost"),
+            default_data_dir: Some(PathBuf::from("/Users/u/.bifrost")),
+            target_core_pids: vec![],
+            target_desktop_app_path: None,
+            has_live_target_runtime: true,
+        };
+        let tree = map(vec![
+            node(
+                400,
+                Some(1),
+                Some("/Users/u/.bifrost/workers/bifrost-remote-invoke-worker"),
+                &[
+                    "bifrost-remote-invoke-worker",
+                    "auxiliary-worker",
+                    "--kind",
+                    "remote_invoke",
+                    "--data-dir",
+                    "/Users/u/.bifrost",
+                    "--admin-port=9900",
+                ],
+            ),
+            node(
+                401,
+                Some(400),
+                Some("/bin/sh"),
+                &["sh", "-c", "bifrost upgrade"],
+            ),
+            node(
+                402,
+                Some(401),
+                Some("/usr/local/bin/bifrost"),
+                &["bifrost", "upgrade"],
+            ),
+        ]);
+
+        let risk = detect_ancestor_self_termination_risk(402, &tree, &target)
+            .expect("remote_invoke auxiliary-worker ancestor must trigger delegation");
+        assert_eq!(
+            risk,
+            SelfTerminationRisk::AuxiliaryWorkerAncestor {
+                pid: 400,
+                kind: Some("remote_invoke".to_string()),
+                admin_port: Some(9900),
+            }
+        );
+        assert_eq!(risk.admin_port_hint(), Some(9900));
+        assert!(risk.describe().contains("remote_invoke"));
+
+        // An isolated test targeting a different BIFROST_DATA_DIR must NOT be
+        // flagged by the outer production auxiliary-worker.
+        let isolated_target = ProcessTreeTarget {
+            data_dir: PathBuf::from("/tmp/bifrost-e2e-isolated"),
+            default_data_dir: Some(PathBuf::from("/Users/u/.bifrost")),
+            target_core_pids: vec![99999],
+            target_desktop_app_path: Some(PathBuf::from("/tmp/isolated-apps/Bifrost.app")),
+            has_live_target_runtime: true,
+        };
+        assert_eq!(
+            detect_ancestor_self_termination_risk(402, &tree, &isolated_target),
+            None
+        );
+    }
+
+    #[test]
+    fn detects_orphaned_external_runner_worker_with_scope_isolation() {
+        let mut worker = node(
+            500,
+            Some(1),
+            Some("/usr/local/bin/bifrost"),
+            &["bifrost", "agent", "external-runner-worker"],
+        );
+        worker.env_runs_root = Some(PathBuf::from("/Users/u/.bifrost/im-gateway/runs"));
+        let tree = map(vec![
+            worker,
+            node(501, Some(500), Some("/usr/local/bin/codex"), &["codex"]),
+            node(
+                502,
+                Some(501),
+                Some("/usr/local/bin/bifrost"),
+                &["bifrost", "upgrade"],
+            ),
+        ]);
+
+        let matching_target = ProcessTreeTarget {
+            data_dir: PathBuf::from("/Users/u/.bifrost"),
+            default_data_dir: Some(PathBuf::from("/Users/u/.bifrost")),
+            target_core_pids: vec![],
+            target_desktop_app_path: None,
+            has_live_target_runtime: true,
+        };
+        assert_eq!(
+            detect_ancestor_self_termination_risk(502, &tree, &matching_target),
+            Some(SelfTerminationRisk::ExternalRunnerWorkerAncestor { pid: 500 })
+        );
+
+        let foreign_target = ProcessTreeTarget {
+            data_dir: PathBuf::from("/tmp/other-data-dir"),
+            default_data_dir: Some(PathBuf::from("/Users/u/.bifrost")),
+            target_core_pids: vec![],
+            target_desktop_app_path: None,
+            has_live_target_runtime: true,
+        };
+        assert_eq!(
+            detect_ancestor_self_termination_risk(502, &tree, &foreign_target),
+            None
+        );
+
+        // Unscoped orphaned external-runner-worker falls back conservatively
+        // only when targeting the live default data dir.
+        let unscoped_tree = map(vec![
+            node(
+                600,
+                Some(1),
+                Some("/usr/local/bin/bifrost"),
+                &["bifrost", "agent", "external-runner-worker"],
+            ),
+            node(601, Some(600), Some("/bin/sh"), &["sh"]),
+            node(
+                602,
+                Some(601),
+                Some("/usr/local/bin/bifrost"),
+                &["bifrost", "upgrade"],
+            ),
+        ]);
+        assert_eq!(
+            detect_ancestor_self_termination_risk(602, &unscoped_tree, &matching_target),
+            Some(SelfTerminationRisk::ExternalRunnerWorkerAncestor { pid: 600 })
+        );
+        assert_eq!(
+            detect_ancestor_self_termination_risk(602, &unscoped_tree, &foreign_target),
+            None
+        );
+
+        // External runner scoped via env_data_dir matches target and ignores foreign dir.
+        let mut env_scoped_worker = node(
+            700,
+            Some(1),
+            Some("/usr/local/bin/bifrost"),
+            &["bifrost", "agent", "external-runner-worker"],
+        );
+        env_scoped_worker.env_data_dir = Some(PathBuf::from("/Users/u/.bifrost"));
+        let env_scoped_tree = map(vec![
+            env_scoped_worker,
+            node(701, Some(700), Some("/bin/sh"), &["sh"]),
+        ]);
+        assert_eq!(
+            detect_ancestor_self_termination_risk(701, &env_scoped_tree, &matching_target),
+            Some(SelfTerminationRisk::ExternalRunnerWorkerAncestor { pid: 700 })
+        );
+        assert_eq!(
+            detect_ancestor_self_termination_risk(701, &env_scoped_tree, &foreign_target),
+            None
+        );
+
+        // Auxiliary worker without --data-dir falls back to default_data_dir.
+        let aux_default_tree = map(vec![
+            node(
+                800,
+                Some(1),
+                Some("/usr/local/bin/bifrost"),
+                &["bifrost", "auxiliary-worker", "--kind", "im_gateway"],
+            ),
+            node(801, Some(800), Some("/bin/sh"), &["sh"]),
+        ]);
+        assert_eq!(
+            detect_ancestor_self_termination_risk(801, &aux_default_tree, &matching_target),
+            Some(SelfTerminationRisk::AuxiliaryWorkerAncestor {
+                pid: 800,
+                kind: Some("im_gateway".to_string()),
+                admin_port: None,
+            })
+        );
+        assert_eq!(
+            detect_ancestor_self_termination_risk(801, &aux_default_tree, &foreign_target),
+            None
+        );
+    }
+
+    #[test]
+    fn handles_cycles_self_references_missing_parents_and_depth_limit() {
+        let target = ProcessTreeTarget {
+            data_dir: PathBuf::from("/Users/u/.bifrost"),
+            default_data_dir: Some(PathBuf::from("/Users/u/.bifrost")),
+            target_core_pids: vec![99999],
+            target_desktop_app_path: Some(PathBuf::from("/Applications/Bifrost.app")),
+            has_live_target_runtime: true,
+        };
+
+        // Direct self-reference
+        let self_cycle = map(vec![node(10, Some(10), Some("/bin/sh"), &["sh"])]);
+        assert_eq!(
+            detect_ancestor_self_termination_risk(10, &self_cycle, &target),
+            None
+        );
+
+        // Two-node parent cycle
+        let two_cycle = map(vec![
+            node(10, Some(20), Some("/bin/sh"), &["sh"]),
+            node(20, Some(30), Some("/bin/sh"), &["sh"]),
+            node(30, Some(20), Some("/bin/sh"), &["sh"]),
+        ]);
+        assert_eq!(
+            detect_ancestor_self_termination_risk(10, &two_cycle, &target),
+            None
+        );
+
+        // Missing parent PID and zero parent PID
+        let missing_parent = map(vec![
+            node(10, Some(20), Some("/bin/sh"), &["sh"]),
+            node(20, Some(999), Some("/bin/sh"), &["sh"]),
+        ]);
+        assert_eq!(
+            detect_ancestor_self_termination_risk(10, &missing_parent, &target),
+            None
+        );
+        let zero_parent = map(vec![node(10, Some(0), Some("/bin/sh"), &["sh"])]);
+        assert_eq!(
+            detect_ancestor_self_termination_risk(10, &zero_parent, &target),
+            None
+        );
+
+        // Deep chain exceeding MAX_ANCESTOR_WALK_DEPTH terminates cleanly
+        let mut deep_nodes = Vec::new();
+        for pid in 1..=(MAX_ANCESTOR_WALK_DEPTH as u32 + 20) {
+            deep_nodes.push(node(pid + 1, Some(pid), Some("/bin/sh"), &["sh"]));
+        }
+        deep_nodes.push(node(1, None, Some("/sbin/launchd"), &["launchd"]));
+        let deep_tree = map(deep_nodes);
+        assert_eq!(
+            detect_ancestor_self_termination_risk(
+                MAX_ANCESTOR_WALK_DEPTH as u32 + 21,
+                &deep_tree,
+                &target
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn ordinary_terminal_ancestry_is_not_flagged() {
+        let target = ProcessTreeTarget {
+            data_dir: PathBuf::from("/Users/u/.bifrost"),
+            default_data_dir: Some(PathBuf::from("/Users/u/.bifrost")),
+            target_core_pids: vec![8888],
+            target_desktop_app_path: Some(PathBuf::from("/Applications/Bifrost.app")),
+            has_live_target_runtime: true,
+        };
+        let tree = map(vec![
+            node(1, None, Some("/sbin/launchd"), &["launchd"]),
+            node(
+                10,
+                Some(1),
+                Some("/Applications/iTerm.app/Contents/MacOS/iTerm2"),
+                &["iTerm2"],
+            ),
+            node(20, Some(10), Some("/bin/zsh"), &["-zsh"]),
+            node(
+                30,
+                Some(20),
+                Some("/usr/local/bin/bifrost"),
+                &["bifrost", "upgrade"],
+            ),
+        ]);
+        assert_eq!(
+            detect_ancestor_self_termination_risk(30, &tree, &target),
+            None
+        );
+    }
+
+    #[test]
+    fn live_ancestry_snapshot_includes_current_process() {
+        let (self_pid, snapshot) =
+            collect_current_ancestry_snapshot().expect("collect live ancestry");
+        assert_eq!(self_pid, std::process::id());
+        assert!(snapshot.contains_key(&self_pid));
+    }
+
+    #[test]
+    fn helper_parsers_handle_env_flags_and_edge_cases() {
+        let (data_dir, runs_root) = extract_process_env_dirs(&[
+            std::ffi::OsString::from("BIFROST_DATA_DIR="),
+            std::ffi::OsString::from("BIFROST_DATA_DIR=/tmp/a"),
+            std::ffi::OsString::from(format!(
+                "{EXTERNAL_CLI_WORKER_BOOTSTRAP_RUNS_ROOT_ENV}=/tmp/a/runs"
+            )),
+        ]);
+        assert_eq!(data_dir, Some(PathBuf::from("/tmp/a")));
+        assert_eq!(runs_root, Some(PathBuf::from("/tmp/a/runs")));
+
+        assert_eq!(
+            extract_flag_value(
+                &[
+                    "bifrost".to_string(),
+                    "auxiliary-worker".to_string(),
+                    "--data-dir=/tmp/b".to_string(),
+                    "--kind".to_string(),
+                    "im_gateway".to_string(),
+                ],
+                "--data-dir"
+            ),
+            Some("/tmp/b")
+        );
+        assert_eq!(
+            extract_flag_value(&["bifrost".to_string(), "--kind=".to_string()], "--kind"),
+            None
+        );
+
+        assert!(!is_external_runner_worker_invocation(
+            &[
+                "python3".to_string(),
+                "agent".to_string(),
+                "external-runner-worker".to_string()
+            ],
+            Some(Path::new("/usr/bin/python3"))
+        ));
+        assert!(parse_auxiliary_worker_invocation(
+            &["python3".to_string(), "auxiliary-worker".to_string()],
+            Some(Path::new("/usr/bin/python3"))
+        )
+        .is_none());
+        assert!(!windows_path_is_within(Path::new(r"C:\Foo"), Path::new("")));
+        assert_eq!(
+            windows_parent_dir(Path::new(r"C:\bifrost-desktop.exe")),
+            None
+        );
+        assert!(!exe_belongs_to_desktop_app(
+            Path::new(r"C:\Windows\System32\cmd.exe"),
+            Path::new(r"C:\bifrost-desktop.exe")
+        ));
+        assert!(exe_belongs_to_desktop_app(
+            Path::new(r"c:\users\u\appdata\local\bifrost\bifrost-desktop.exe"),
+            Path::new(r"C:\Users\u\AppData\Local\Bifrost\bifrost-desktop.exe")
+        ));
+        assert!(paths_equivalent(
+            Path::new(r"C:\Users\U\.bifrost"),
+            Path::new("c:/users/u/.bifrost")
+        ));
+        assert!(is_windows_style_path(Path::new("C:/Users/u")));
+        assert!(path_is_within_dir(
+            Path::new(r"C:\Users\u\.bifrost\im-gateway\runs"),
+            Path::new(r"c:\users\u\.bifrost")
+        ));
+        assert!(exe_belongs_to_desktop_app(
+            Path::new("/opt/bifrost/bifrost-desktop"),
+            Path::new("/opt/bifrost/bifrost-desktop")
+        ));
+        assert!(!exe_belongs_to_desktop_app(
+            Path::new("/usr/bin/zsh"),
+            Path::new("/Applications/Bifrost.app")
+        ));
+        assert_eq!(
+            SelfTerminationRisk::ExternalWorkerEnv.admin_port_hint(),
+            None
+        );
+        assert!(SelfTerminationRisk::ExternalWorkerEnv
+            .describe()
+            .contains("BIFROST_EXTERNAL_CLI_WORKER"));
+        assert!(SelfTerminationRisk::AuxiliaryWorkerAncestor {
+            pid: 7,
+            kind: None,
+            admin_port: None,
+        }
+        .describe()
+        .contains("PID 7"));
+        assert!(SelfTerminationRisk::ExternalRunnerWorkerAncestor { pid: 8 }
+            .describe()
+            .contains("PID 8"));
+    }
+}

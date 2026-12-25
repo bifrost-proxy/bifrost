@@ -1,18 +1,20 @@
 mod behavior;
 use behavior::*;
 mod desktop_companion;
-mod external_worker;
+pub(crate) mod external_worker;
 mod install_method;
 mod integrity;
 mod local_assets;
 mod manual;
+pub(crate) mod process_tree;
 mod tuning;
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 pub(crate) use desktop_companion::DESKTOP_UPGRADE_SHUTDOWN_ARG;
 use desktop_companion::*;
 pub(crate) use desktop_companion::{
-    desktop_app_is_running, restore_desktop_after_failed_app_upgrade,
-    shutdown_running_desktop_for_app_upgrade,
+    cleanup_relaunch_marker_if_unchanged, desktop_app_is_running,
+    restore_desktop_after_failed_app_upgrade, shutdown_running_desktop_for_app_upgrade,
+    write_relaunch_marker_for_running_desktop,
 };
 use install_method::*;
 use integrity::{verify_release_archive_checksum, ReleaseChecksums};
@@ -829,7 +831,7 @@ fn restore_binary_backup_best_effort(target_path: &Path) {
     }
 }
 
-fn verify_installed_cli_target_version_or_restore(
+fn verify_installed_cli_target_version_keeping_backup(
     target_path: &Path,
     target_version: &str,
 ) -> Result<(), BifrostError> {
@@ -837,6 +839,14 @@ fn verify_installed_cli_target_version_or_restore(
         restore_binary_backup_best_effort(target_path);
         return Err(error);
     }
+    Ok(())
+}
+
+fn verify_installed_cli_target_version_or_restore(
+    target_path: &Path,
+    target_version: &str,
+) -> Result<(), BifrostError> {
+    verify_installed_cli_target_version_keeping_backup(target_path, target_version)?;
     cleanup_binary_backup(target_path);
     Ok(())
 }
@@ -1157,9 +1167,6 @@ pub fn handle_upgrade(_yes: bool, local_assets: Option<PathBuf>) -> Result<(), B
     if local_assets.is_active() {
         ensure_local_assets_install_method_is_safe(&detect_install_method())?;
     }
-    if external_worker::is_external_cli_worker() && !local_assets.is_active() {
-        return external_worker::delegate_upgrade();
-    }
 
     let skip_app = env_flag(DESKTOP_MANAGED_SKIP_APP_ENV);
     let skip_restart = env_flag(DESKTOP_MANAGED_SKIP_RESTART_ENV);
@@ -1170,6 +1177,24 @@ pub fn handle_upgrade(_yes: bool, local_assets: Option<PathBuf>) -> Result<(), B
         && skip_app
         && skip_restart
         && pinned_target.is_some();
+
+    if !managed_child {
+        let desktop_target = (!skip_app).then(installed_desktop_app_path).flatten();
+        if let Some(risk) =
+            external_worker::detect_self_termination_risk(&data_dir, desktop_target.as_deref())
+        {
+            if !local_assets.is_active() {
+                return external_worker::delegate_upgrade_for_risk(&risk);
+            }
+            if !matches!(risk, process_tree::SelfTerminationRisk::ExternalWorkerEnv) {
+                return Err(BifrostError::Config(format!(
+                    "Cannot run inline --local-assets upgrade from inside {} because stopping Bifrost would terminate this process. Run the upgrade from an external terminal instead.",
+                    risk.describe()
+                )));
+            }
+        }
+    }
+
     let _upgrade_lock = if managed_child {
         None
     } else {
@@ -1211,10 +1236,10 @@ fn handle_upgrade_inner(
         crate::process::discover_bifrost_runtime(runtime.port)
             .is_some_and(|observed| observed.pid == runtime.pid)
     });
-    if runtime
+    let runtime_is_desktop_owned = runtime
         .as_ref()
-        .is_some_and(|runtime| runtime.start_mode == RuntimeStartMode::Desktop)
-    {
+        .is_some_and(|runtime| runtime.start_mode == RuntimeStartMode::Desktop);
+    if runtime_is_desktop_owned {
         println!(
             "  Running proxy is owned by the desktop app; leaving restart to the app handoff."
         );
@@ -1293,6 +1318,8 @@ fn handle_upgrade_inner(
     };
 
     if !is_newer_version(current_version, &cache.latest_version) {
+        let resolved = companion_target_without_cli_upgrade(current_version, &cache.latest_version);
+        super::upgrade_background::set_target_version(resolved);
         println!(
             "{}",
             format!(
@@ -1305,13 +1332,17 @@ fn handle_upgrade_inner(
         // A fallback source can legitimately know only an older release. The
         // CLI is already newer in that case, so companion convergence must use
         // the running version instead of downgrading the desktop app.
-        return finish_already_latest_upgrade(
-            companion_target_without_cli_upgrade(current_version, &cache.latest_version),
-            behavior,
-        );
+        return finish_already_latest_upgrade(resolved, behavior);
     }
 
+    super::upgrade_background::set_target_version(&cache.latest_version);
     print_update_info(current_version, &cache);
+
+    let mut prepared_desktop_package = prepare_desktop_package_before_cli_mutation(
+        &cache.latest_version,
+        behavior,
+        runtime_is_desktop_owned,
+    )?;
 
     let install_method = detect_install_method();
     println!(
@@ -1372,19 +1403,26 @@ fn handle_upgrade_inner(
 
     match upgrade_outcome {
         UpgradeInstallOutcome::Installed => {
-            if install_method.is_node_package_manager() {
-                // Package-manager installs own their files and rollback. Do
-                // not inspect or clean the manual-upgrade backup path inside
-                // node_modules; only validate the resolved new executable.
-                verify_installed_cli_target_version(&restart_executable, &cache.latest_version)?;
-            } else {
-                verify_installed_cli_target_version_or_restore(
-                    &restart_executable,
-                    &cache.latest_version,
-                )?;
-            }
-            install_skills_after_upgrade_best_effort(&restart_executable);
-            finish_installed_upgrade(&restart_executable, &cache.latest_version, behavior)?;
+            let finish_result = finalize_installed_cli_upgrade(
+                &restart_executable,
+                &cache.latest_version,
+                behavior,
+                install_method.is_node_package_manager(),
+                runtime_is_desktop_owned,
+                || {
+                    finish_installed_upgrade_with_package(
+                        &restart_executable,
+                        &cache.latest_version,
+                        behavior,
+                        prepared_desktop_package.as_ref().map(|p| p.path()),
+                    )
+                },
+            );
+            retain_prepared_desktop_package_if_pending(
+                prepared_desktop_package.as_mut(),
+                finish_result.is_ok(),
+            );
+            finish_result?;
         }
         #[cfg(windows)]
         UpgradeInstallOutcome::DeferredWindows(deferred_install) => {
@@ -1414,11 +1452,17 @@ fn handle_upgrade_inner(
                 env::remove_var("BIFROST_WINDOWS_EXPECTED_CLI_PORT_INTERNAL");
                 result?;
             } else {
-                update_desktop_companion(
+                let companion_result = update_desktop_companion_with_package(
                     windows_deferred_desktop_companion_executable(&deferred_install),
                     &cache.latest_version,
                     behavior,
-                )?;
+                    prepared_desktop_package.as_ref().map(|p| p.path()),
+                );
+                retain_prepared_desktop_package_if_pending(
+                    prepared_desktop_package.as_mut(),
+                    companion_result.is_ok(),
+                );
+                companion_result?;
                 maybe_restart_running_proxy_after_windows_deferred_install(
                     deferred_install,
                     behavior.restart_proxy,

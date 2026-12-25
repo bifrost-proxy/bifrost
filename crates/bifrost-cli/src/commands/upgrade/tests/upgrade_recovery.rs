@@ -345,3 +345,394 @@ fn caller_managed_relaunch_preserves_runtime_owner_and_custom_port() {
         }
     }
 }
+
+#[test]
+fn desktop_owned_interactive_upgrade_requires_desktop_convergence() {
+    let desktop_runtime = RuntimeInfo::new(123, 19900, None, None, RuntimeStartMode::Desktop);
+    let interactive_desktop =
+        UpgradeBehavior::interactive(false, false).for_runtime_owner(Some(&desktop_runtime));
+    assert!(!interactive_desktop.restart_proxy);
+    assert!(
+        interactive_desktop.require_desktop_app_update,
+        "Desktop-owned interactive upgrades must require Desktop convergence to avoid split state"
+    );
+
+    let skip_app_desktop =
+        UpgradeBehavior::interactive(true, false).for_runtime_owner(Some(&desktop_runtime));
+    assert!(!skip_app_desktop.require_desktop_app_update);
+}
+
+#[test]
+fn prepared_desktop_package_cleans_only_owned_temp_files_and_formats_args() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let owned = temp.path().join("owned.dmg");
+    let external = temp.path().join("external.dmg");
+    fs::write(&owned, b"owned").expect("write owned");
+    fs::write(&external, b"external").expect("write external");
+
+    let args = post_upgrade_desktop_app_args_with_package(
+        "0.0.215",
+        Some(Path::new("/Applications")),
+        DesktopCompanionMode::CallerManaged,
+        Some(&owned),
+    );
+    assert!(args
+        .windows(2)
+        .any(|w| w[0] == "--package" && w[1] == owned.to_string_lossy()));
+
+    {
+        let _owned_guard = PreparedDesktopPackage::new(owned.clone(), true);
+        let _external_guard = PreparedDesktopPackage::new(external.clone(), false);
+        assert!(owned.exists());
+        assert!(external.exists());
+    }
+    assert!(
+        !owned.exists(),
+        "owned temp desktop package must be cleaned on drop"
+    );
+    assert!(
+        external.exists(),
+        "caller-owned desktop package must be preserved"
+    );
+
+    // When a Windows deferred desktop install guard is active, the staged temp
+    // installer must be retained for the desktop restart handoff helper.
+    let pending_data_dir = temp.path().join("pending-data");
+    fs::create_dir_all(&pending_data_dir).expect("pending data dir");
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    fs::write(
+        pending_data_dir.join("desktop-upgrade-pending-install.json"),
+        serde_json::json!({
+            "schema_version": 1,
+            "created_at_ms": now_ms,
+            "package_path": owned.display().to_string(),
+            "target_version": "0.0.215",
+            "package_owned_by_updater": false
+        })
+        .to_string(),
+    )
+    .expect("write pending install guard");
+    let retained = temp.path().join("deferred.msi");
+    fs::write(&retained, b"msi").expect("write deferred msi");
+    {
+        let mut guard = PreparedDesktopPackage::new(retained.clone(), true);
+        guard.retain_if_pending_desktop_install(&pending_data_dir);
+    }
+    assert!(
+        retained.exists(),
+        "pending Windows desktop handoff must retain staged temp installer"
+    );
+    let mut failed_guard = PreparedDesktopPackage::new(temp.path().join("failed.msi"), true);
+    fs::write(failed_guard.path(), b"msi").expect("write failed msi");
+    retain_prepared_desktop_package_if_pending(Some(&mut failed_guard), false);
+    let failed_path = failed_guard.path().to_path_buf();
+    drop(failed_guard);
+    assert!(
+        !failed_path.exists(),
+        "failed companion run must still clean owned temp installer"
+    );
+    retain_prepared_desktop_package_if_pending(None, true);
+}
+
+#[cfg(unix)]
+#[test]
+fn verify_cli_keeping_backup_retains_backup_for_post_companion_rollback() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let target = temp.path().join("bifrost");
+    let backup = binary_backup_path(&target);
+    fs::write(&backup, "#!/bin/sh\necho 'bifrost 0.0.213'\n").expect("write old backup");
+    fs::write(&target, "#!/bin/sh\necho 'bifrost 0.0.214'\n").expect("write new cli");
+    fs::set_permissions(&backup, fs::Permissions::from_mode(0o755)).expect("chmod backup");
+    fs::set_permissions(&target, fs::Permissions::from_mode(0o755)).expect("chmod target");
+
+    verify_installed_cli_target_version_keeping_backup(&target, "0.0.214")
+        .expect("matching version passes while keeping backup");
+    assert!(
+        backup.exists(),
+        "backup must remain for Desktop failure rollback"
+    );
+
+    restore_binary_backup_best_effort(&target);
+    let restored = fs::read_to_string(&target).expect("read restored binary");
+    assert!(restored.contains("0.0.213"));
+    assert!(!backup.exists());
+
+    fs::write(&backup, "#!/bin/sh\necho 'bifrost 0.0.213'\n").expect("write old backup");
+    fs::write(&target, "#!/bin/sh\necho 'bifrost 0.0.999'\n").expect("write wrong cli");
+    fs::set_permissions(&backup, fs::Permissions::from_mode(0o755)).expect("chmod backup");
+    fs::set_permissions(&target, fs::Permissions::from_mode(0o755)).expect("chmod target");
+    assert!(verify_installed_cli_target_version_keeping_backup(&target, "0.0.214").is_err());
+    assert!(fs::read_to_string(&target).unwrap().contains("0.0.213"));
+}
+
+#[test]
+fn relaunch_marker_helper_respects_existing_marker_and_cleans_only_unchanged_payload() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let app_path = temp.path().join("Bifrost.app");
+    let marker_path = temp.path().join("desktop-upgrade-relaunch.json");
+
+    fs::write(&marker_path, r#"{"existing":true}"#).expect("write existing marker");
+    assert_eq!(
+        write_relaunch_marker_for_running_desktop(temp.path(), &app_path, "0.0.214")
+            .expect("check existing marker"),
+        None
+    );
+    cleanup_relaunch_marker_if_unchanged(temp.path(), r#"{"different":true}"#);
+    assert!(marker_path.exists());
+    cleanup_relaunch_marker_if_unchanged(temp.path(), r#"{"existing":true}"#);
+    assert!(!marker_path.exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn finalize_installed_cli_upgrade_rolls_back_on_desktop_owned_companion_failure() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let target = temp.path().join("bifrost");
+    let backup = binary_backup_path(&target);
+    let runtime = RuntimeInfo::new(123, 19900, None, None, RuntimeStartMode::Desktop);
+    let desktop_behavior =
+        UpgradeBehavior::interactive(false, false).for_runtime_owner(Some(&runtime));
+
+    // Failure path: backup is restored so CLI and Desktop do not split.
+    fs::write(&backup, "#!/bin/sh\necho 'bifrost 0.0.213'\n").expect("write old backup");
+    fs::write(&target, "#!/bin/sh\necho 'bifrost 0.0.214'\n").expect("write new cli");
+    fs::set_permissions(&backup, fs::Permissions::from_mode(0o755)).expect("chmod backup");
+    fs::set_permissions(&target, fs::Permissions::from_mode(0o755)).expect("chmod target");
+    let err =
+        finalize_installed_cli_upgrade(&target, "0.0.214", desktop_behavior, false, true, || {
+            Err(BifrostError::Config("desktop install failed".to_string()))
+        })
+        .expect_err("desktop companion failure must propagate");
+    assert!(err.to_string().contains("desktop install failed"));
+    assert!(fs::read_to_string(&target).unwrap().contains("0.0.213"));
+    assert!(!backup.exists());
+
+    // Success path: backup is cleaned up after companion succeeds.
+    fs::write(&backup, "#!/bin/sh\necho 'bifrost 0.0.213'\n").expect("write old backup");
+    fs::write(&target, "#!/bin/sh\necho 'bifrost 0.0.214'\n").expect("write new cli");
+    fs::set_permissions(&backup, fs::Permissions::from_mode(0o755)).expect("chmod backup");
+    fs::set_permissions(&target, fs::Permissions::from_mode(0o755)).expect("chmod target");
+    finalize_installed_cli_upgrade(&target, "0.0.214", desktop_behavior, false, true, || Ok(()))
+        .expect("desktop companion success cleans backup");
+    assert!(fs::read_to_string(&target).unwrap().contains("0.0.214"));
+    assert!(!backup.exists());
+
+    // Non-desktop & node package manager paths do not keep a backup.
+    finalize_installed_cli_upgrade(
+        &target,
+        "0.0.214",
+        UpgradeBehavior::interactive(true, true),
+        true,
+        false,
+        || Ok(()),
+    )
+    .expect("node package manager verification succeeds");
+    finalize_installed_cli_upgrade(
+        &target,
+        "0.0.214",
+        UpgradeBehavior::interactive(true, true),
+        false,
+        false,
+        || Ok(()),
+    )
+    .expect("non-desktop manual verification succeeds");
+}
+
+#[test]
+fn prepare_desktop_package_early_returns_are_cross_platform() {
+    let _guard = crate::commands::UPGRADE_ENV_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let temp = tempfile::tempdir().expect("tempdir");
+    let prev_app_dir = env::var_os("BIFROST_APP_INSTALL_DIR");
+    let prev_pkg = env::var_os("BIFROST_APP_UPGRADE_TEST_PACKAGE");
+    env::set_var("BIFROST_APP_INSTALL_DIR", temp.path());
+    env::remove_var("BIFROST_APP_UPGRADE_TEST_PACKAGE");
+
+    let behavior = UpgradeBehavior::interactive(false, false);
+    assert!(
+        prepare_desktop_package_before_cli_mutation("99.0.1", behavior, false)
+            .unwrap()
+            .is_none()
+    );
+    assert!(prepare_desktop_package_before_cli_mutation(
+        "99.0.1",
+        UpgradeBehavior::interactive(true, false),
+        true,
+    )
+    .unwrap()
+    .is_none());
+    assert!(
+        prepare_desktop_package_before_cli_mutation("99.0.1", behavior, true)
+            .unwrap()
+            .is_none()
+    );
+    let override_pkg = temp.path().join("override.pkg");
+    env::set_var("BIFROST_APP_UPGRADE_TEST_PACKAGE", &override_pkg);
+    let (resolved, owned) =
+        crate::commands::app::download_desktop_package_for_companion("99.0.1", "cli-upgrade")
+            .expect("override package resolves cross-platform");
+    assert_eq!(resolved, override_pkg);
+    assert!(!owned);
+
+    match prev_app_dir {
+        Some(v) => env::set_var("BIFROST_APP_INSTALL_DIR", v),
+        None => env::remove_var("BIFROST_APP_INSTALL_DIR"),
+    }
+    match prev_pkg {
+        Some(v) => env::set_var("BIFROST_APP_UPGRADE_TEST_PACKAGE", v),
+        None => env::remove_var("BIFROST_APP_UPGRADE_TEST_PACKAGE"),
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn prepare_desktop_package_and_relaunch_marker_cover_live_runtime_and_download() {
+    use std::io::{Read as _, Write as _};
+    use std::net::TcpListener;
+
+    const CHILD_ENV: &str = "BIFROST_TEST_PREPARE_DESKTOP_PACKAGE_CHILD";
+    const TEST_NAME: &str = "commands::upgrade::tests::upgrade_recovery::prepare_desktop_package_and_relaunch_marker_cover_live_runtime_and_download";
+    if env::var(CHILD_ENV).ok().as_deref() != Some("1") {
+        let status = Command::new(env::current_exe().expect("test exe"))
+            .args(["--exact", TEST_NAME, "--nocapture"])
+            .env(CHILD_ENV, "1")
+            .env_remove(bifrost_core::EXTERNAL_CLI_WORKER_ENV)
+            .status()
+            .expect("spawn isolated prepare desktop test");
+        assert!(status.success(), "isolated prepare desktop test failed");
+        return;
+    }
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let data_dir = temp.path().join("data");
+    let app_dir = temp.path().join("apps");
+    fs::create_dir_all(&data_dir).expect("data dir");
+    fs::create_dir_all(&app_dir).expect("app dir");
+    env::set_var("BIFROST_DATA_DIR", &data_dir);
+    env::set_var("BIFROST_APP_INSTALL_DIR", &app_dir);
+    env::remove_var("BIFROST_APP_UPGRADE_TEST_PACKAGE");
+
+    let behavior = UpgradeBehavior::interactive(false, false);
+    assert!(
+        prepare_desktop_package_before_cli_mutation("99.0.1", behavior, false)
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        prepare_desktop_package_before_cli_mutation("99.0.1", behavior, true)
+            .unwrap()
+            .is_none()
+    );
+
+    let app_path = app_dir.join("Bifrost.app");
+    fs::create_dir_all(app_path.join("Contents")).expect("create app contents");
+    fs::write(
+        app_path.join("Contents/Info.plist"),
+        r#"<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict><key>CFBundleShortVersionString</key><string>99.0.1</string></dict></plist>"#,
+    )
+    .expect("write current plist");
+    assert!(
+        prepare_desktop_package_before_cli_mutation("99.0.1", behavior, true)
+            .unwrap()
+            .is_none()
+    );
+
+    fs::write(
+        app_path.join("Contents/Info.plist"),
+        r#"<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict><key>CFBundleShortVersionString</key><string>0.0.1</string></dict></plist>"#,
+    )
+    .expect("write older plist");
+
+    env::set_var(
+        "BIFROST_APP_UPGRADE_TEST_PACKAGE",
+        temp.path().join("override.dmg"),
+    );
+    assert!(
+        prepare_desktop_package_before_cli_mutation("99.0.1", behavior, true)
+            .unwrap()
+            .is_none()
+    );
+    let (override_path, owned) =
+        crate::commands::app::download_desktop_package_for_companion("99.0.1", "cli-upgrade")
+            .expect("override package returns caller-owned path");
+    assert!(!owned);
+    assert!(override_path.ends_with("override.dmg"));
+    env::remove_var("BIFROST_APP_UPGRADE_TEST_PACKAGE");
+
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind download mock");
+    let dl_port = listener.local_addr().expect("addr").port();
+    let server = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().expect("accept download");
+        let mut buf = [0_u8; 1024];
+        let _ = stream.read(&mut buf);
+        let body = b"fake-dmg-payload";
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        );
+        stream.write_all(resp.as_bytes()).expect("headers");
+        stream.write_all(body).expect("body");
+    });
+    env::set_var("BIFROST_UPGRADE_TEST_ALLOW_RELEASE_OVERRIDES", "1");
+    env::set_var(
+        "BIFROST_APP_UPGRADE_TEST_URL",
+        format!("http://127.0.0.1:{dl_port}/bifrost-desktop.dmg"),
+    );
+    let prepared = prepare_desktop_package_before_cli_mutation("99.0.1", behavior, true)
+        .expect("prepare downloads package")
+        .expect("prepared desktop package");
+    server.join().expect("join download mock");
+    let downloaded_path = prepared.path().to_path_buf();
+    assert!(downloaded_path.is_file());
+    drop(prepared);
+    assert!(!downloaded_path.exists());
+
+    // Live runtime relaunch marker write test.
+    assert!(
+        write_relaunch_marker_for_running_desktop(&data_dir, &app_path, "99.0.1")
+            .unwrap()
+            .is_none()
+    );
+    let admin = TcpListener::bind("127.0.0.1:0").expect("bind live runtime");
+    let admin_port = admin.local_addr().expect("admin port").port();
+    let pid = std::process::id();
+    let fingerprint = bifrost_storage::data_dir_fingerprint_for(&data_dir);
+    let runtime = RuntimeInfo::new(
+        pid,
+        admin_port,
+        None,
+        Some("127.0.0.1".to_string()),
+        RuntimeStartMode::Desktop,
+    );
+    write_runtime_info(&runtime).expect("write live runtime");
+    let admin_thread = thread::spawn(move || {
+        let (mut stream, _) = admin.accept().expect("accept overview");
+        let mut buf = [0_u8; 2048];
+        let _ = stream.read(&mut buf);
+        let body = format!(
+            r#"{{"server":{{"port":{admin_port}}},"system":{{"pid":{pid},"uptime_secs":1,"version":"0.0.1","data_dir_fingerprint":"{fingerprint}"}}}}"#
+        );
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        stream.write_all(resp.as_bytes()).expect("write overview");
+    });
+    let payload = write_relaunch_marker_for_running_desktop(&data_dir, &app_path, "99.0.1")
+        .expect("write relaunch marker")
+        .expect("marker payload");
+    admin_thread.join().expect("join admin");
+    let parsed: serde_json::Value = serde_json::from_str(&payload).expect("parse marker");
+    assert_eq!(parsed["target_version"], "99.0.1");
+    assert_eq!(parsed["old_core_pid"], pid);
+    cleanup_relaunch_marker_if_unchanged(&data_dir, &payload);
+    assert!(!data_dir.join("desktop-upgrade-relaunch.json").exists());
+}

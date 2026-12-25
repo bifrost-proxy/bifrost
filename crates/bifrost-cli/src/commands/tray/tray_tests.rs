@@ -1053,6 +1053,27 @@
         assert_eq!(state.generation.load(Ordering::Relaxed), 2);
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn test_spawn_self_update_detaches_and_strips_worker_env() {
+        let temp = tempfile::tempdir().unwrap();
+        let ok_bin = temp.path().join("fake-bifrost");
+        std::fs::write(&ok_bin, "#!/bin/sh\nexit 0\n").unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&ok_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        assert!(spawn_self_update(
+            &ok_bin,
+            &temp.path().to_string_lossy(),
+            "0.0.215"
+        ));
+        assert!(!spawn_self_update(
+            &temp.path().join("missing-bifrost"),
+            &temp.path().to_string_lossy(),
+            "0.0.215"
+        ));
+    }
+
     #[cfg(target_os = "macos")]
     #[test]
     fn test_dashboard_refresh_only_while_menu_is_open() {
