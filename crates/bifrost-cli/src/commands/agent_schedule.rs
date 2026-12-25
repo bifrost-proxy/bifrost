@@ -1291,12 +1291,16 @@ mod tests {
             true
         );
 
+        let abs_gate = std::env::temp_dir().join("gate.sh");
         let mut set_file = base_update();
-        set_file.check_script_file = Some(std::path::PathBuf::from("/tmp/gate.sh"));
+        set_file.check_script_file = Some(abs_gate.clone());
         set_file.check_timeout_secs = Some(90);
         set_file.delivery = Some("on_failure_only".to_string());
         let file_patch = build_update_patch(&set_file, base_now).unwrap();
-        assert_eq!(file_patch["checkScriptFile"], "/tmp/gate.sh");
+        assert_eq!(
+            file_patch["checkScriptFile"],
+            abs_gate.display().to_string()
+        );
         assert_eq!(file_patch["checkTimeoutSecs"], 90);
         assert_eq!(file_patch["deliveryMode"], "on_failure_only");
 
