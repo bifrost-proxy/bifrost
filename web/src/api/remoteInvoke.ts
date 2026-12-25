@@ -168,6 +168,56 @@ export interface AutomationReplRequest {
   docs_topic?: string;
 }
 
+export type AgentKind =
+  | "codex"
+  | "traex"
+  | "trae"
+  | "trae-cn"
+  | "claude-code"
+  | "cursor"
+  | "opencode";
+
+export interface AgentMcpStatus {
+  id: AgentKind;
+  name: string;
+  config_path: string;
+  config_format: "toml" | "json" | string;
+  detected: boolean;
+  config_exists: boolean;
+  registered: boolean;
+  command?: string;
+  args?: string[];
+  mode?: "repl" | "full" | "custom" | string;
+  error?: string;
+}
+
+export interface AgentMcpStatusResponse {
+  agents: AgentMcpStatus[];
+  detected_count: number;
+  registered_count: number;
+}
+
+export interface AgentMcpApplyItem {
+  id: AgentKind;
+  name: string;
+  config_path: string;
+  action: string;
+  changed: boolean;
+  detected: boolean;
+  registered: boolean;
+  error?: string;
+}
+
+export interface AgentMcpApplyReport {
+  mode: string;
+  command: string;
+  args: string[];
+  uninstall: boolean;
+  dry_run: boolean;
+  results: AgentMcpApplyItem[];
+  agents: AgentMcpStatus[];
+}
+
 export interface AutomationStatusReport {
   permissions: PermissionsReport;
   browser: BrowserStatusReport;
@@ -175,6 +225,7 @@ export interface AutomationStatusReport {
   abort: AbortStatus;
   approvals?: AppApprovalsSnapshot;
   cua_helper?: CuaHelperStatus;
+  local_agents?: AgentMcpStatus[];
   should_prompt_onboarding: boolean;
 }
 
@@ -538,6 +589,25 @@ export async function runAutomationRepl(
   input: AutomationReplRequest,
 ): Promise<{ success: boolean; data: unknown }> {
   return post("/remote-invoke/automation/repl", input);
+}
+
+export async function getAutomationAgents(): Promise<AgentMcpStatusResponse> {
+  return get<AgentMcpStatusResponse>("/remote-invoke/automation/agents");
+}
+
+export async function registerAutomationAgents(payload: {
+  agents?: string[];
+  mode?: "repl" | "full";
+  dry_run?: boolean;
+} = {}): Promise<{ success: boolean; data: AgentMcpApplyReport }> {
+  return post("/remote-invoke/automation/agents/register", payload);
+}
+
+export async function uninstallAutomationAgents(payload: {
+  agents?: string[];
+  dry_run?: boolean;
+} = {}): Promise<{ success: boolean; data: AgentMcpApplyReport }> {
+  return post("/remote-invoke/automation/agents/uninstall", payload);
 }
 
 export interface RemoteShellPolicy {

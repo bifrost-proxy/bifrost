@@ -68,7 +68,8 @@ pub use cli_proxy::handle_cli_proxy_command;
 pub use client::handle_client;
 pub use config::handle_config_command;
 pub use group::handle_group_command;
-pub use install_skill::handle_install_skill;
+#[allow(unused_imports)]
+pub use install_skill::{handle_install_skill, handle_install_skill_with_options};
 pub use restart::{run_restart, RestartOptions};
 pub use rule::*;
 pub use script::*;

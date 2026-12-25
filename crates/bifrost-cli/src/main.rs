@@ -23,12 +23,12 @@ use cli::{
 use commands::{
     check_and_print_update_notice, handle_account_command, handle_admin_command, handle_ai_command,
     handle_app_command, handle_ca_command, handle_cli_proxy_command, handle_config_command,
-    handle_export_command, handle_group_command, handle_import_command, handle_install_skill,
-    handle_metrics_command, handle_port_command, handle_rule_command, handle_script_command,
-    handle_sync_command, handle_system_proxy_command, handle_upgrade, handle_value_command,
-    handle_whitelist_command, remote, run_restart, run_search, run_start, run_status,
-    run_status_tui, run_stop_on_port, run_traffic_auth_status, run_traffic_clear,
-    run_traffic_export, run_traffic_get, run_traffic_list, run_traffic_replay,
+    handle_export_command, handle_group_command, handle_import_command,
+    handle_install_skill_with_options, handle_metrics_command, handle_port_command,
+    handle_rule_command, handle_script_command, handle_sync_command, handle_system_proxy_command,
+    handle_upgrade, handle_value_command, handle_whitelist_command, remote, run_restart,
+    run_search, run_start, run_status, run_status_tui, run_stop_on_port, run_traffic_auth_status,
+    run_traffic_clear, run_traffic_export, run_traffic_get, run_traffic_list, run_traffic_replay,
     spawn_update_check_notice, OutputFormat, RestartOptions, SearchOptions,
     TrafficAuthStatusOptions, TrafficExportOptions, TrafficGetOptions, TrafficListOptions,
     TrafficReplayOptions,
@@ -96,6 +96,67 @@ fn resolve_remote_relay_url(explicit: Option<String>, cli_port: u16) -> String {
     select_remote_relay_url(explicit, runtime, configured)
 }
 
+fn resolve_local_first_relay_url() -> String {
+    let configured = read_configured_relay_url(&data_dir());
+    select_remote_relay_url(None, None, configured)
+}
+
+fn resolve_top_level_automation_relay_url(
+    remote: bool,
+    target: Option<&str>,
+    cli_port: u16,
+) -> String {
+    if remote || target.is_some() {
+        resolve_remote_relay_url(None, cli_port)
+    } else {
+        resolve_local_first_relay_url()
+    }
+}
+
+fn dispatch_top_level_automation_command(
+    command: Commands,
+    cli_port: u16,
+) -> Result<(), BifrostError> {
+    match command {
+        Commands::InstallMcp(args) => commands::remote_automation::handle_install_mcp(&args),
+        Commands::Browser(args) => {
+            let relay_url = resolve_top_level_automation_relay_url(
+                args.remote,
+                args.target.as_deref(),
+                cli_port,
+            );
+            commands::remote_automation::handle_top_level_browser(*args, relay_url)
+        }
+        Commands::Computer(args) => {
+            let relay_url = resolve_top_level_automation_relay_url(
+                args.remote,
+                args.target.as_deref(),
+                cli_port,
+            );
+            commands::remote_automation::handle_top_level_computer(*args, relay_url)
+        }
+        Commands::Repl(args) => {
+            let relay_url = resolve_top_level_automation_relay_url(
+                args.remote,
+                args.target.as_deref(),
+                cli_port,
+            );
+            commands::remote_automation::handle_top_level_repl(*args, relay_url)
+        }
+        Commands::Mcp(args) => {
+            let relay_url = resolve_top_level_automation_relay_url(
+                args.remote,
+                args.target.as_deref(),
+                cli_port,
+            );
+            commands::remote_automation::handle_top_level_mcp(*args, relay_url)
+        }
+        _ => Err(BifrostError::Config(
+            "expected top-level automation command".to_string(),
+        )),
+    }
+}
+
 fn should_run_update_notice(stdout_is_terminal: bool, command: Option<&Commands>) -> bool {
     if !stdout_is_terminal && std::env::var_os("BIFROST_FORCE_UPDATE_CHECK").is_none() {
         return false;
@@ -109,6 +170,14 @@ fn should_run_update_notice(stdout_is_terminal: bool, command: Option<&Commands>
             | Some(Commands::App { .. })
             | Some(Commands::SelfUpdate { .. })
             | Some(Commands::WindowsUpgradeHandoff { .. })
+            | Some(Commands::Mcp(_))
+            | Some(Commands::Remote {
+                action: cli::RemoteCommands::Automation(
+                    cli::RemoteAutomationCommands::Mcp(_)
+                        | cli::RemoteAutomationCommands::BrowserHost(_)
+                ),
+                ..
+            })
     )
 }
 
@@ -149,6 +218,14 @@ fn command_uses_stdout_protocol(command: Option<&Commands>) -> bool {
             action: cli::AgentCommands::ExternalRunnerWorker,
         }) | Some(Commands::AsrDiarizationWorker { .. })
             | Some(Commands::AuxiliaryWorker { .. })
+            | Some(Commands::Mcp(_))
+            | Some(Commands::Remote {
+                action: cli::RemoteCommands::Automation(
+                    cli::RemoteAutomationCommands::Mcp(_)
+                        | cli::RemoteAutomationCommands::BrowserHost(_)
+                ),
+                ..
+            })
     )
 }
 
@@ -464,8 +541,16 @@ fn run_cli_main_with_parser(parse_cli: impl FnOnce() -> Cli) {
             tool,
             dir,
             cwd,
+            with_mcp,
             yes,
-        }) => handle_install_skill(tool, dir, cwd, yes),
+        }) => handle_install_skill_with_options(tool, dir, cwd, yes, with_mcp),
+        Some(
+            command @ (Commands::InstallMcp(_)
+            | Commands::Browser(_)
+            | Commands::Computer(_)
+            | Commands::Repl(_)
+            | Commands::Mcp(_)),
+        ) => dispatch_top_level_automation_command(command, cli.port),
         Some(Commands::Config { action }) => {
             handle_config_command(action, "127.0.0.1", get_effective_port(cli.port))
         }
@@ -1162,6 +1247,68 @@ mod tests {
 
         assert_eq!(ssh_key.as_deref(), Some("env:BIFROST_REMOTE_SSH_KEY"));
         assert_eq!(label.as_deref(), Some("ci-agent"));
+    }
+
+    #[test]
+    fn mcp_commands_suppress_stdout_logs_and_update_notice() {
+        let top_mcp = Cli::parse_from([
+            "bifrost",
+            "--log-output",
+            "console",
+            "mcp",
+            "--mode",
+            "repl",
+        ]);
+        assert!(command_uses_stdout_protocol(top_mcp.command.as_ref()));
+        assert_eq!(effective_log_outputs(&top_mcp), vec![LogOutput::File]);
+        assert!(!should_run_update_notice(true, top_mcp.command.as_ref()));
+
+        let remote_mcp = Cli::parse_from(["bifrost", "remote", "mcp", "--mode", "full"]);
+        assert!(command_uses_stdout_protocol(remote_mcp.command.as_ref()));
+        assert!(!should_run_update_notice(true, remote_mcp.command.as_ref()));
+
+        assert!(!resolve_top_level_automation_relay_url(false, None, 19999).is_empty());
+        assert!(!resolve_top_level_automation_relay_url(true, Some("dev"), 19999).is_empty());
+
+        let fake_home = TempDir::new().unwrap();
+        let fake_data = TempDir::new().unwrap();
+        let _env_lock = lock_update_notice_env();
+        let prev_home = std::env::var_os(bifrost_automation::agent_mcp::AGENT_HOME_DIR_ENV);
+        let prev_data = std::env::var_os("BIFROST_DATA_DIR");
+        unsafe {
+            std::env::set_var(
+                bifrost_automation::agent_mcp::AGENT_HOME_DIR_ENV,
+                fake_home.path(),
+            );
+            std::env::set_var("BIFROST_DATA_DIR", fake_data.path());
+        }
+        for argv in [
+            vec!["bifrost", "install-mcp", "--dry-run", "--json"],
+            vec!["bifrost", "browser", "status"],
+            vec!["bifrost", "computer", "status"],
+            vec!["bifrost", "repl", "--docs", "browser"],
+        ] {
+            let parsed = Cli::parse_from(argv);
+            dispatch_top_level_automation_command(parsed.command.unwrap(), 19999)
+                .expect("top-level automation dispatch should succeed");
+        }
+        assert!(dispatch_top_level_automation_command(Commands::VersionCheck, 19999).is_err());
+        match prev_home {
+            Some(v) => unsafe {
+                std::env::set_var(bifrost_automation::agent_mcp::AGENT_HOME_DIR_ENV, v);
+            },
+            None => unsafe {
+                std::env::remove_var(bifrost_automation::agent_mcp::AGENT_HOME_DIR_ENV);
+            },
+        }
+        match prev_data {
+            Some(v) => unsafe {
+                std::env::set_var("BIFROST_DATA_DIR", v);
+            },
+            None => unsafe {
+                std::env::remove_var("BIFROST_DATA_DIR");
+            },
+        }
     }
 
     #[test]

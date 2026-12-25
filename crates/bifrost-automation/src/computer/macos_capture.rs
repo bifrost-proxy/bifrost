@@ -1093,7 +1093,7 @@ pub fn capture_screenshot_with_options(
 ) -> Result<ScreenshotOutput> {
     if !macos_has_screen_recording_permission() {
         return Err(AutomationError::PermissionDenied(
-            "macOS Screen Recording permission is required. Open System Settings -> Privacy & Security -> Screen & System Audio Recording (or run `bifrost remote setup`).".to_string(),
+            "macOS Screen Recording permission is required. Open System Settings -> Privacy & Security -> Screen & System Audio Recording, or run `bifrost remote setup --install-helper --launch-helper --open` (and check `bifrost computer status`).".to_string(),
         ));
     }
 

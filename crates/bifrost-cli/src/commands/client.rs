@@ -530,8 +530,12 @@ fn validate_client_command(command: &Commands) -> Result<()> {
         | Commands::Upgrade { .. }
         | Commands::Completions { .. }
         | Commands::InstallSkill { .. }
+        | Commands::InstallMcp(_)
         | Commands::App { .. }
         | Commands::Ca { .. } => Some("this command changes the client machine and is local-only"),
+        Commands::Browser(_) | Commands::Computer(_) | Commands::Repl(_) | Commands::Mcp(_) => {
+            Some("automation commands run locally or via Remote Invoke (`--target`), not Client transport")
+        }
         Commands::SelfUpdate { .. }
         | Commands::WindowsUpgradeHandoff { .. }
         | Commands::AsrDiarizationWorker { .. }
@@ -746,6 +750,22 @@ mod tests {
         assert!(normalize_base_url("http://user:pass@example.com").is_err());
         assert!(normalize_base_url("http://example.com/path").is_err());
         assert!(normalize_base_url("http://example.com#fragment").is_err());
+    }
+
+    #[test]
+    fn rejects_automation_and_install_mcp_commands_in_client_mode() {
+        for argv in [
+            vec!["bifrost", "browser", "status"],
+            vec!["bifrost", "computer", "status"],
+            vec!["bifrost", "repl", "--docs", "all"],
+            vec!["bifrost", "mcp", "--mode", "repl"],
+            vec!["bifrost", "install-mcp", "--dry-run"],
+        ] {
+            let parsed = crate::cli::Cli::try_parse_from(argv).expect("parse top-level cmd");
+            let err = validate_client_command(parsed.command.as_ref().unwrap())
+                .expect_err("must reject in client mode");
+            assert!(err.to_string().contains("not supported in Client mode"));
+        }
     }
 
     #[test]

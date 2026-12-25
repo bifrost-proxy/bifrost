@@ -8,6 +8,7 @@ description = "Cross-platform Computer Use and Browser Use (CDP) automation engi
 
 [dependencies]
 base64 = "0.22"
+dirs = { workspace = true }
 futures-util = "0.3"
 parking_lot = { workspace = true }
 reqwest = { workspace = true }
@@ -17,6 +18,7 @@ serde_json = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }
 tokio-tungstenite = "0.26"
+toml_edit = { workspace = true }
 tracing = { workspace = true }
 url = { workspace = true }
 uuid = { workspace = true }

@@ -42,6 +42,7 @@ import {
   type CuaHelperStatus,
   type PermissionState,
 } from "../../../api/remoteInvoke";
+import LocalAgentsMcpSection from "../../../components/LocalAgentsMcpSection";
 
 const { Text } = Typography;
 
@@ -961,6 +962,11 @@ export default function AutomationPanel() {
           </Space>
         </Col>
       </Row>
+
+      <LocalAgentsMcpSection
+        agents={report.local_agents ?? []}
+        onRefresh={refresh}
+      />
 
       <Divider style={{ margin: "12px 0" }} />
 

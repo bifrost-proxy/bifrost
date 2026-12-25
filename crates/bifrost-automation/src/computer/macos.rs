@@ -248,7 +248,7 @@ extern "C" {
 fn require_accessibility() -> Result<()> {
     if !macos_is_accessibility_trusted() {
         return Err(AutomationError::PermissionDenied(
-            "macOS Accessibility permission is required. Open System Settings -> Privacy & Security -> Accessibility (or run `bifrost remote setup`).".to_string(),
+            "macOS Accessibility permission is required. Open System Settings -> Privacy & Security -> Accessibility, or run `bifrost remote setup --install-helper --launch-helper --open` (and check `bifrost computer status`).".to_string(),
         ));
     }
     Ok(())

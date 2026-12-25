@@ -275,6 +275,78 @@ pub async fn handle_remote_automation_with_manager(
                 Err(e) => automation_error_response(&e),
             }
         }
+        (&Method::GET, "/agents") => {
+            let agents = bifrost_automation::agent_mcp::probe_local_agents();
+            let detected_count = agents.iter().filter(|a| a.detected).count();
+            let registered_count = agents.iter().filter(|a| a.registered).count();
+            json_response(&json!({
+                "agents": agents,
+                "detected_count": detected_count,
+                "registered_count": registered_count,
+            }))
+        }
+        (&Method::POST, "/agents/register") => {
+            #[derive(Deserialize, Default)]
+            #[serde(default)]
+            struct RegisterAgentsBody {
+                agents: Vec<String>,
+                mode: Option<String>,
+                dry_run: bool,
+            }
+            let body: RegisterAgentsBody = match read_optional_json_body(req).await {
+                Ok(v) => v,
+                Err(resp) => return resp,
+            };
+            let (selected, explicit_selection) =
+                match bifrost_automation::agent_mcp::parse_agent_selectors(&body.agents) {
+                    Ok(v) => v,
+                    Err(e) => return automation_error_response(&e),
+                };
+            let mode = body.mode.unwrap_or_else(|| {
+                bifrost_automation::agent_mcp::DEFAULT_AGENT_MCP_MODE.to_string()
+            });
+            let options = bifrost_automation::agent_mcp::AgentMcpApplyOptions {
+                agents: selected,
+                explicit_selection,
+                mode,
+                bifrost_bin: bifrost_automation::agent_mcp::default_bifrost_bin(),
+                uninstall: false,
+                dry_run: body.dry_run,
+            };
+            match bifrost_automation::agent_mcp::apply_agent_mcp(&options) {
+                Ok(report) => json_response(&json!({ "success": true, "data": report })),
+                Err(e) => automation_error_response(&e),
+            }
+        }
+        (&Method::POST, "/agents/uninstall") => {
+            #[derive(Deserialize, Default)]
+            #[serde(default)]
+            struct UninstallAgentsBody {
+                agents: Vec<String>,
+                dry_run: bool,
+            }
+            let body: UninstallAgentsBody = match read_optional_json_body(req).await {
+                Ok(v) => v,
+                Err(resp) => return resp,
+            };
+            let (selected, explicit_selection) =
+                match bifrost_automation::agent_mcp::parse_agent_selectors(&body.agents) {
+                    Ok(v) => v,
+                    Err(e) => return automation_error_response(&e),
+                };
+            let options = bifrost_automation::agent_mcp::AgentMcpApplyOptions {
+                agents: selected,
+                explicit_selection,
+                mode: bifrost_automation::agent_mcp::DEFAULT_AGENT_MCP_MODE.to_string(),
+                bifrost_bin: bifrost_automation::agent_mcp::default_bifrost_bin(),
+                uninstall: true,
+                dry_run: body.dry_run,
+            };
+            match bifrost_automation::agent_mcp::apply_agent_mcp(&options) {
+                Ok(report) => json_response(&json!({ "success": true, "data": report })),
+                Err(e) => automation_error_response(&e),
+            }
+        }
         (
             _,
             ""
@@ -292,7 +364,10 @@ pub async fn handle_remote_automation_with_manager(
             | "/repl/docs"
             | "/helper/status"
             | "/helper/install"
-            | "/helper/launch",
+            | "/helper/launch"
+            | "/agents"
+            | "/agents/register"
+            | "/agents/uninstall",
         ) => method_not_allowed(),
         _ => error_response(
             StatusCode::NOT_FOUND,
@@ -311,6 +386,27 @@ async fn read_json_body<T: serde::de::DeserializeOwned>(
         )
     })?;
     serde_json::from_slice(&bytes.to_bytes()).map_err(|e| {
+        error_response(
+            StatusCode::BAD_REQUEST,
+            &format!("Invalid request body: {e}"),
+        )
+    })
+}
+
+async fn read_optional_json_body<T: serde::de::DeserializeOwned + Default>(
+    req: Request<Incoming>,
+) -> std::result::Result<T, Response<BoxBody>> {
+    let bytes = req.collect().await.map_err(|e| {
+        error_response(
+            StatusCode::BAD_REQUEST,
+            &format!("Failed to read request body: {e}"),
+        )
+    })?;
+    let raw = bytes.to_bytes();
+    if raw.iter().all(|b| b.is_ascii_whitespace()) {
+        return Ok(T::default());
+    }
+    serde_json::from_slice(&raw).map_err(|e| {
         error_response(
             StatusCode::BAD_REQUEST,
             &format!("Invalid request body: {e}"),
@@ -1079,6 +1175,131 @@ mod tests {
                 StatusCode::METHOD_NOT_ALLOWED,
                 "expected 405 for {path}"
             );
+        }
+    }
+
+    #[tokio::test]
+    async fn automation_agents_endpoints_probe_register_uninstall_and_validate_errors() {
+        let _env_lock = TEST_ENV_LOCK.lock().await;
+        let dir = tempdir().unwrap();
+        let fake_home = tempdir().unwrap();
+        std::fs::create_dir_all(fake_home.path().join(".codex")).unwrap();
+        std::fs::write(
+            fake_home.path().join(".codex/config.toml"),
+            "# keep comment\nmodel = \"gpt-5\"\n",
+        )
+        .unwrap();
+        std::fs::write(fake_home.path().join(".claude.json"), r#"{"keep":true}"#).unwrap();
+
+        let _home_guard = ScopedEnvVar::set(
+            bifrost_automation::agent_mcp::AGENT_HOME_DIR_ENV,
+            fake_home.path().as_os_str(),
+        );
+
+        let mgr = Arc::new(AutomationManager::new(
+            dir.path().to_path_buf(),
+            Some(18894),
+        ));
+
+        // GET /automation/agents detects seeded agents.
+        let (st, agents_resp) =
+            send_test_req(mgr.clone(), Method::GET, "/automation/agents", None).await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(agents_resp["detected_count"], 2);
+        assert_eq!(agents_resp["registered_count"], 0);
+
+        // POST /automation/agents/register with empty body registers all detected agents.
+        let (st, reg_resp) = send_test_req(
+            mgr.clone(),
+            Method::POST,
+            "/automation/agents/register",
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(reg_resp["success"], true);
+        assert_eq!(reg_resp["data"]["results"].as_array().unwrap().len(), 2);
+
+        let (st, after_reg) =
+            send_test_req(mgr.clone(), Method::GET, "/automation/agents", None).await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(after_reg["registered_count"], 2);
+
+        // GET /automation/status also carries local_agents.
+        let (st, status_resp) =
+            send_test_req(mgr.clone(), Method::GET, "/automation/status", None).await;
+        assert_eq!(st, StatusCode::OK);
+        assert!(status_resp["local_agents"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|a| a["id"] == "codex" && a["registered"] == true));
+
+        // POST /automation/agents/uninstall removes entries cleanly.
+        let (st, unreg_resp) = send_test_req(
+            mgr.clone(),
+            Method::POST,
+            "/automation/agents/uninstall",
+            Some(json!({ "agents": ["codex"] })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(unreg_resp["success"], true);
+        assert_eq!(unreg_resp["data"]["results"][0]["action"], "uninstalled");
+
+        // Invalid selector, invalid mode, invalid JSON, and 405 Method Not Allowed.
+        let (st, _) = send_test_req(
+            mgr.clone(),
+            Method::POST,
+            "/automation/agents/register",
+            Some(json!({ "agents": ["unknown-agent"] })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
+
+        let (st, _) = send_test_req(
+            mgr.clone(),
+            Method::POST,
+            "/automation/agents/register",
+            Some(json!({ "mode": "bad-mode" })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
+
+        let (st, _) = send_test_req(
+            mgr.clone(),
+            Method::POST,
+            "/automation/agents/uninstall",
+            Some(json!({ "agents": ["unknown-agent"] })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
+
+        let (st, _) = send_raw_test_req(
+            mgr.clone(),
+            Method::POST,
+            "/automation/agents/register",
+            Bytes::from_static(b"{invalid"),
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
+
+        let (st, _) = send_raw_test_req(
+            mgr.clone(),
+            Method::POST,
+            "/automation/agents/uninstall",
+            Bytes::from_static(b"{invalid"),
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
+
+        for (method, path) in [
+            (Method::POST, "/automation/agents"),
+            (Method::GET, "/automation/agents/register"),
+            (Method::GET, "/automation/agents/uninstall"),
+        ] {
+            let (st, _) = send_test_req(mgr.clone(), method, path, None).await;
+            assert_eq!(st, StatusCode::METHOD_NOT_ALLOWED);
         }
     }
 }

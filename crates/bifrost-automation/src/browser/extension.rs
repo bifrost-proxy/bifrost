@@ -656,15 +656,15 @@ pub(crate) async fn probe_extension_bridge_status_with_dirs(
     let recommended_action = if bridge_connected {
         "Extension bridge is connected and ready.".to_string()
     } else if codex_extension_installed && !codex_compat_enabled {
-        "Codex Chrome/Edge extension detected! Click 'Enable Codex Extension Bridge' to reuse it immediately with zero new plugins (transparently coexists with Codex).".to_string()
+        "Codex Chrome/Edge extension detected! Click 'Enable Codex Extension Bridge' or run `bifrost remote setup --enable-codex-compat` to reuse it immediately with zero new plugins (transparently coexists with Codex).".to_string()
     } else if !bifrost_extension_extracted || !bifrost_native_host_registered {
         format!(
-            "Click 'Install Local Extension' to extract Bifrost Browser Bridge into {}, then load unpacked in chrome://extensions or edge://extensions (Developer mode).",
+            "Click 'Install Local Extension' or run `bifrost remote setup --install-extension` to extract Bifrost Browser Bridge into {}, then load unpacked in chrome://extensions or edge://extensions (or run `bifrost browser launch` for a managed browser).",
             ext_dir.display()
         )
     } else {
         format!(
-            "Extension extracted at {}. Enable Developer mode in chrome://extensions (or edge://extensions) and click 'Load unpacked' to activate.",
+            "Extension extracted at {}. Enable Developer mode in chrome://extensions (or edge://extensions) and click 'Load unpacked' to activate (or run `bifrost browser status` / `bifrost browser launch`).",
             ext_dir.display()
         )
     };

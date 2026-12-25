@@ -61,15 +61,11 @@ async fn handle_remote_doctor_and_setup_cover_all_flags_isolated() {
         dir.path(),
         &RemoteSetupArgs {
             open: true,
-            launch_browser: false,
             install_extension: true,
             enable_codex_compat: true,
-            restore_codex_host: false,
-            install_helper: false,
-            launch_helper: false,
             dismiss: true,
-            reset_onboarding: false,
             json: true,
+            ..Default::default()
         },
     )
     .await
@@ -83,16 +79,10 @@ async fn handle_remote_doctor_and_setup_cover_all_flags_isolated() {
     handle_remote_setup_in(
         dir.path(),
         &RemoteSetupArgs {
-            open: false,
-            launch_browser: false,
-            install_extension: false,
-            enable_codex_compat: false,
             restore_codex_host: true,
-            install_helper: false,
-            launch_helper: false,
-            dismiss: false,
             reset_onboarding: true,
             json: false,
+            ..Default::default()
         },
     )
     .await
@@ -384,7 +374,8 @@ async fn format_doctor_report_covers_all_permission_states_and_branches() {
     assert!(!text_b.contains("Notice:"));
     assert!(!text_b.contains("Guidance:"));
     assert!(text_b.contains("Installed Chromium Browsers: Google Chrome, Microsoft Edge"));
-    assert!(text_b.contains("Status: Ready for remote Computer Use & Browser Use."));
+    assert!(text_b.contains("Local Coding Agents (MCP):"));
+    assert!(text_b.contains("Status: Ready for Computer Use & Browser Use."));
 }
 
 #[tokio::test]
@@ -449,16 +440,9 @@ async fn handle_remote_setup_launch_browser_and_error_paths() {
     handle_remote_setup_in(
         dir.path(),
         &RemoteSetupArgs {
-            open: false,
             launch_browser: true,
-            install_extension: false,
-            enable_codex_compat: false,
-            restore_codex_host: false,
-            install_helper: false,
-            launch_helper: false,
-            dismiss: false,
-            reset_onboarding: false,
             json: true,
+            ..Default::default()
         },
     )
     .await
@@ -471,16 +455,8 @@ async fn handle_remote_setup_launch_browser_and_error_paths() {
     let dismiss_err = handle_remote_setup_in(
         &blocking_file,
         &RemoteSetupArgs {
-            open: false,
-            launch_browser: false,
-            install_extension: false,
-            enable_codex_compat: false,
-            restore_codex_host: false,
-            install_helper: false,
-            launch_helper: false,
             dismiss: true,
-            reset_onboarding: false,
-            json: false,
+            ..Default::default()
         },
     )
     .await;
@@ -489,16 +465,8 @@ async fn handle_remote_setup_launch_browser_and_error_paths() {
     let install_err = handle_remote_setup_in(
         &blocking_file,
         &RemoteSetupArgs {
-            open: false,
-            launch_browser: false,
             install_extension: true,
-            enable_codex_compat: false,
-            restore_codex_host: false,
-            install_helper: false,
-            launch_helper: false,
-            dismiss: false,
-            reset_onboarding: false,
-            json: false,
+            ..Default::default()
         },
     )
     .await;
@@ -674,4 +642,247 @@ async fn handle_remote_setup_install_and_launch_helper_flags_work_in_dry_run() {
     res.expect("setup --install-helper --launch-helper succeeds in dry-run on macOS");
     #[cfg(not(target_os = "macos"))]
     let _ = res;
+}
+
+#[tokio::test]
+async fn handle_install_mcp_and_setup_install_agents_are_isolated() {
+    let _lock = CLI_ENV_LOCK.lock().await;
+    let dir = tempdir().unwrap();
+    let fake_home = tempdir().unwrap();
+    std::fs::create_dir_all(fake_home.path().join(".codex")).unwrap();
+    std::fs::write(
+        fake_home.path().join(".codex/config.toml"),
+        "# keep me\nmodel = \"o3\"\n",
+    )
+    .unwrap();
+    std::fs::write(fake_home.path().join(".claude.json"), "{}").unwrap();
+
+    let _home_guard = ScopedEnvVar::set(
+        bifrost_automation::agent_mcp::AGENT_HOME_DIR_ENV,
+        fake_home.path().as_os_str(),
+    );
+
+    // Dry-run JSON & text do not mutate files.
+    let dry = apply_install_mcp(&InstallMcpArgs {
+        dry_run: true,
+        ..Default::default()
+    })
+    .expect("dry run install-mcp");
+    assert_eq!(dry.results.len(), 2);
+    assert!(dry.results.iter().all(|r| r.action == "would_install"));
+    handle_install_mcp(&InstallMcpArgs {
+        dry_run: true,
+        json: true,
+        ..Default::default()
+    })
+    .expect("handle_install_mcp dry json");
+
+    // `remote setup --install-agents` registers detected local agents.
+    handle_remote_setup_in(
+        dir.path(),
+        &RemoteSetupArgs {
+            install_agents: true,
+            agent_mode: "repl".to_string(),
+            json: true,
+            ..Default::default()
+        },
+    )
+    .await
+    .expect("setup --install-agents");
+
+    let codex_content =
+        std::fs::read_to_string(fake_home.path().join(".codex/config.toml")).unwrap();
+    assert!(codex_content.contains("# keep me"));
+    assert!(codex_content.contains("[mcp_servers.bifrost]"));
+
+    // Doctor report formats detected registered, unregistered, and error agents cleanly.
+    let mgr = AutomationManager::new(dir.path().to_path_buf(), None);
+    let mut report = mgr.status_report().await;
+    report
+        .local_agents
+        .push(bifrost_automation::agent_mcp::AgentMcpStatus {
+            id: bifrost_automation::agent_mcp::AgentKind::Cursor,
+            name: "Cursor".into(),
+            config_path: "~/.cursor/mcp.json".into(),
+            config_format: "json".into(),
+            detected: true,
+            config_exists: false,
+            registered: false,
+            command: None,
+            args: Vec::new(),
+            mode: None,
+            error: None,
+        });
+    report
+        .local_agents
+        .push(bifrost_automation::agent_mcp::AgentMcpStatus {
+            id: bifrost_automation::agent_mcp::AgentKind::OpenCode,
+            name: "OpenCode".into(),
+            config_path: "~/.config/opencode/opencode.json".into(),
+            config_format: "json".into(),
+            detected: true,
+            config_exists: true,
+            registered: false,
+            command: None,
+            args: Vec::new(),
+            mode: None,
+            error: Some("invalid JSON".into()),
+        });
+    let doctor_text = format_doctor_report(&report);
+    assert!(doctor_text.contains("[MCP OK] Codex"));
+    assert!(doctor_text.contains("[UNREGISTERED] Cursor"));
+    assert!(doctor_text.contains("[ERR] OpenCode"));
+    assert!(doctor_text.contains("bifrost install-mcp"));
+
+    // `remote setup --uninstall-agents` removes entries cleanly.
+    handle_remote_setup_in(
+        dir.path(),
+        &RemoteSetupArgs {
+            uninstall_agents: true,
+            ..Default::default()
+        },
+    )
+    .await
+    .expect("setup --uninstall-agents");
+    let codex_after = std::fs::read_to_string(fake_home.path().join(".codex/config.toml")).unwrap();
+    assert!(!codex_after.contains("mcp_servers.bifrost"));
+
+    // `handle_install_mcp` text mode and invalid agent error branch.
+    handle_install_mcp(&InstallMcpArgs {
+        agent: vec!["codex".to_string()],
+        mode: "full".to_string(),
+        ..Default::default()
+    })
+    .expect("install codex full");
+    assert!(handle_install_mcp(&InstallMcpArgs {
+        agent: vec!["invalid-agent".to_string()],
+        ..Default::default()
+    })
+    .is_err());
+
+    // LocalReplArgs conversion honors default local vs remote target.
+    let local_repl = LocalReplArgs {
+        target: None,
+        remote: false,
+        local: false,
+        code: Some("1+1".into()),
+        file: None,
+        session: "s1".into(),
+        reset: false,
+        close: false,
+        timeout_ms: 5000,
+        docs: None,
+        endpoint: None,
+    };
+    assert!(RemoteReplArgs::from(&local_repl).local);
+    let remote_repl = LocalReplArgs {
+        target: Some("mac-mini".into()),
+        ..local_repl
+    };
+    assert!(!RemoteReplArgs::from(&remote_repl).local);
+
+    // Doctor report when no local coding agents are detected.
+    report.local_agents.clear();
+    let empty_agents_doc = format_doctor_report(&report);
+    assert!(empty_agents_doc.contains("None detected"));
+}
+
+#[tokio::test]
+async fn top_level_local_first_handlers_run_locally_and_error_on_missing_remote_target() {
+    let _lock = CLI_ENV_LOCK.lock().await;
+    let dir = tempdir().unwrap();
+    let fake_home = tempdir().unwrap();
+    let _data_guard = ScopedEnvVar::set("BIFROST_DATA_DIR", dir.path().as_os_str());
+    let _home_guard = ScopedEnvVar::set(
+        bifrost_automation::agent_mcp::AGENT_HOME_DIR_ENV,
+        fake_home.path().as_os_str(),
+    );
+
+    let relay = "://invalid-relay".to_string();
+
+    std::thread::spawn(move || {
+        handle_top_level_computer(
+            LocalComputerArgs {
+                target: None,
+                remote: false,
+                local: false,
+                action: RemoteComputerAction::Status,
+            },
+            relay.clone(),
+        )
+        .expect("top-level local computer status");
+
+        handle_top_level_browser(
+            LocalBrowserArgs {
+                endpoint: None,
+                target: None,
+                remote: false,
+                local: false,
+                action: RemoteBrowserAction::Status,
+            },
+            relay.clone(),
+        )
+        .expect("top-level local browser status");
+
+        handle_top_level_repl(
+            LocalReplArgs {
+                target: None,
+                remote: false,
+                local: false,
+                code: None,
+                file: None,
+                session: "top-repl".into(),
+                reset: false,
+                close: false,
+                timeout_ms: 5000,
+                docs: Some("browser".into()),
+                endpoint: None,
+            },
+            relay.clone(),
+        )
+        .expect("top-level local repl docs");
+
+        assert!(handle_top_level_computer(
+            LocalComputerArgs {
+                target: Some("nonexistent-device".into()),
+                remote: false,
+                local: false,
+                action: RemoteComputerAction::Status,
+            },
+            relay.clone(),
+        )
+        .is_err());
+
+        assert!(handle_top_level_browser(
+            LocalBrowserArgs {
+                endpoint: None,
+                target: Some("nonexistent-device".into()),
+                remote: false,
+                local: false,
+                action: RemoteBrowserAction::Status,
+            },
+            relay.clone(),
+        )
+        .is_err());
+
+        assert!(handle_top_level_repl(
+            LocalReplArgs {
+                target: Some("nonexistent-device".into()),
+                remote: false,
+                local: false,
+                code: Some("1+1".into()),
+                file: None,
+                session: "s".into(),
+                reset: false,
+                close: false,
+                timeout_ms: 5000,
+                docs: None,
+                endpoint: None,
+            },
+            relay,
+        )
+        .is_err());
+    })
+    .join()
+    .expect("top-level handler thread panicked");
 }

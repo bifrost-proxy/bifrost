@@ -261,6 +261,43 @@
   - macOS 下安装流程创建并签名 `Bifrost Computer Use.app` 载体包（解耦终端 TCC 身份并支持全屏发光接管边框与虚拟光标）；Admin API 错误方法返回 HTTP 405。
   - WebUI `AutomationPanel` 与 `AutomationOnboardingModal` 在亮/暗双主题下均使用 Ant Design token 渲染，状态标签对比度清晰，点击 `Install & Launch Helper App` 后完成安装启动并自动刷新状态。
 
+### TC-RCB-17：顶层本机优先 CLI、本机 Coding Agent MCP 自动探测/幂等注册、跨设备 MCP `list_devices` 与三套高召回 Skills 验证
+- **操作步骤**：
+  1. 使用隔离临时 HOME 与临时数据目录（严禁触碰真实 `~/.codex` / `~/.trae` / `~/.claude.json`）：
+     ```bash
+     export ISO_HOME=./.bifrost-human-test-automation/fake-home
+     mkdir -p "$ISO_HOME/.codex" "$ISO_HOME/.trae" "$ISO_HOME/.trae-cn" "$ISO_HOME/.cursor" "$ISO_HOME/.config/opencode"
+     printf '# keep my comment\nmodel = "o3"\n\n[mcp_servers.github]\ncommand = "npx"\nargs = ["-y", "github-mcp"]\n' > "$ISO_HOME/.codex/config.toml"
+     printf '# traex comment\nprofile = "default"\n' > "$ISO_HOME/.trae/traecli.toml"
+     printf '{"theme":"dark","mcpServers":{"keep":{"command":"node","args":["a.js"]}}}\n' > "$ISO_HOME/.claude.json"
+     printf '{"$schema":"https://opencode.ai/config.json","mcp":{"other":{"type":"local","command":["echo","ok"]}}}\n' > "$ISO_HOME/.config/opencode/opencode.json"
+     ```
+  2. 零守护进程/零 Relay 状态下直接运行顶层本机优先命令：
+     - `BIFROST_DATA_DIR=./.bifrost-human-test-automation BIFROST_AGENT_HOME_DIR="$ISO_HOME" ./target/debug/bifrost browser status`
+     - `BIFROST_DATA_DIR=./.bifrost-human-test-automation BIFROST_AGENT_HOME_DIR="$ISO_HOME" ./target/debug/bifrost computer status`
+     - `BIFROST_DATA_DIR=./.bifrost-human-test-automation ./target/debug/bifrost repl --session local-demo --code '21 * 2'`
+  3. 验证 `bifrost install-mcp` 干跑、幂等注册、模式切换与卸载：
+     - `BIFROST_AGENT_HOME_DIR="$ISO_HOME" ./target/debug/bifrost install-mcp --dry-run --json`（确认不落盘）
+     - 连续执行两次 `BIFROST_AGENT_HOME_DIR="$ISO_HOME" ./target/debug/bifrost install-mcp --json`（第 1 次 `installed`，第 2 次 `unchanged`；核对 Codex/TraeX TOML 注释与 `mcp_servers.github` 完好、Claude Code `theme`/`keep` 完好、OpenCode `mcp.bifrost` 为 `type: "local"` 数组命令）
+     - 执行 `BIFROST_DATA_DIR=./.bifrost-human-test-automation BIFROST_AGENT_HOME_DIR="$ISO_HOME" ./target/debug/bifrost remote doctor` 验证输出包含 `Local Coding Agents (MCP):` 与 `[MCP OK]`
+     - 执行 `BIFROST_AGENT_HOME_DIR="$ISO_HOME" ./target/debug/bifrost install-mcp --uninstall --json`（验证仅移除 `bifrost` 条目，原有配置与注释全部保留）
+     - 执行 `BIFROST_DATA_DIR=./.bifrost-human-test-automation BIFROST_AGENT_HOME_DIR="$ISO_HOME" ./target/debug/bifrost remote setup --install-agents --json` 与 `--uninstall-agents --json`
+  4. 验证顶层 `bifrost mcp --mode repl` 的 `tools/list`（含 5 工具：`list_devices`、`automation_repl`、`automation_docs`、`computer_status`、`browser_status`）、`list_devices` 调用、`device: "local"` 路由以及缺失远端设备时的自愈提示（含 `Next step:` 与 `list_devices` / `bifrost remote conn up`）。
+  5. 验证升级后的 `bifrost install-skill --with-mcp`：
+     - `BIFROST_INSTALL_SKILL_SOURCE=embedded BIFROST_AGENT_HOME_DIR="$ISO_HOME" ./target/debug/bifrost install-skill --tool all --with-mcp -y`
+     - 检查 `$ISO_HOME/.agents/skills/`、`$ISO_HOME/.claude/skills/`、`$ISO_HOME/.codex/skills/`、`$ISO_HOME/.trae/skills/`、`$ISO_HOME/.cursor/skills/`、`$ISO_HOME/.config/opencode/skills/` 下均包含 `bifrost/SKILL.md`、`bifrost-browser-use/SKILL.md`、`bifrost-computer-use/SKILL.md`，且 Codex/Claude 等配置中已自动注册 `bifrost` MCP。
+  6. 在隔离端口（非 9900）启动临时 Bifrost 实例（设置 `BIFROST_AGENT_HOME_DIR="$ISO_HOME"` 与完整测试护栏），依次调用 Admin API：
+     - `GET /_bifrost/api/remote-invoke/automation/agents`
+     - `POST /_bifrost/api/remote-invoke/automation/agents/uninstall`（`{"agents":["codex"]}`）
+     - `POST /_bifrost/api/remote-invoke/automation/agents/register`（`{"mode":"repl"}`）
+     - 验证 WebUI `LocalAgentsMcpSection`、`AutomationPanel` 与 `AutomationOnboardingModal` 在亮色/暗色双主题下渲染正常且一键 `Register to Local Agents` 可用。
+- **预期结果**：
+  - 顶层 `bifrost browser`/`computer`/`repl`/`mcp` 在未启动代理守护进程且无 Relay 配对时直接返回本机合法 JSON，输出无杂散日志/更新提示。
+  - `install-mcp` 与 `remote setup --install-agents/--uninstall-agents` 对 7 个 Agent 配置实现严格幂等合并与无损卸载，原有用户注释、字段与 sibling MCP 服务器 100% 保留。
+  - `bifrost mcp --mode repl` 的 `tools/list` 精确暴露 5 个工具（所有自动化工具含可选 `device` 与 `target` 参数），`list_devices` 返回本机就绪态与远端列表，异常路径附带可执行自愈指引。
+  - `install-skill --with-mcp` 将三套技能完整写入 6 个标准 Agent skills 目录并同步完成 MCP 注册。
+  - Admin API `/agents` 读写准确，WebUI 双主题 Vitest 单测全部通过。
+
 ## 清理步骤
 
 1. 终止本次测试派生的临时 Bifrost 实例、临时本地 HTML 服务和临时 Chromium 进程（仅按记录 PID 清理，严禁 `pkill -f bifrost`）。

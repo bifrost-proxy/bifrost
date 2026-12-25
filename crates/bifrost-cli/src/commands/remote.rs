@@ -3282,6 +3282,102 @@ pub(crate) async fn execute_remote_automation_json(
     })
 }
 
+/// Looks up the saved relay URL for a paired remote device matching `selector`
+/// (client instance ID prefix or device name), falling back to the single saved
+/// connection when `selector` is omitted.
+pub(crate) fn lookup_saved_connection_relay_url(selector: Option<&str>) -> Option<String> {
+    let connections = load_connections().ok()?;
+    lookup_saved_connection_relay_url_in(&connections, selector)
+}
+
+fn lookup_saved_connection_relay_url_in(
+    connections: &[LocalConnection],
+    selector: Option<&str>,
+) -> Option<String> {
+    let matched = if let Some(sel) = selector.map(str::trim).filter(|s| !s.is_empty()) {
+        connections
+            .iter()
+            .find(|c| saved_connection_selector_matches(c, sel))
+    } else if connections.len() == 1 {
+        connections.first()
+    } else {
+        None
+    };
+    matched
+        .map(|c| c.relay_url.trim().to_string())
+        .filter(|url| !url.is_empty())
+}
+
+/// Lists paired remote devices from the local Remote Invoke connection store,
+/// optionally probing the relay (with a bounded 2.5s timeout per device) to
+/// report whether each saved grant is currently active/online.
+pub(crate) async fn list_paired_remote_devices(probe_relay: bool) -> Vec<Value> {
+    let connections = match load_connections() {
+        Ok(conns) if !conns.is_empty() => conns,
+        _ => return Vec::new(),
+    };
+    let caller_identity = if probe_relay {
+        load_or_create_caller_identity().ok()
+    } else {
+        None
+    };
+    list_paired_remote_devices_from(connections, caller_identity, probe_relay).await
+}
+
+async fn list_paired_remote_devices_from(
+    connections: Vec<LocalConnection>,
+    caller_identity: Option<CallerPopIdentity>,
+    probe_relay: bool,
+) -> Vec<Value> {
+    let identity_ref = caller_identity.as_ref();
+    let futures = connections.into_iter().map(|conn| async move {
+        let short_id = remote_client_short_id(&conn.client_instance_id).to_string();
+        let (online, status, error) = if !probe_relay {
+            (false, "paired_unverified".to_string(), None)
+        } else if !grant_session_needs_refresh(&conn)
+            && local_grant_from_saved_session(&conn).is_some()
+        {
+            (true, "online".to_string(), None)
+        } else if let Some(ident) = identity_ref {
+            let caller = CallerRelayClient::new(&conn.relay_url);
+            match tokio::time::timeout(
+                std::time::Duration::from_millis(2_500),
+                caller.find_reusable_grant(&conn.client_instance_id, ident, Some(&conn)),
+            )
+            .await
+            {
+                Ok(Ok(Some(_))) => (true, "online".to_string(), None),
+                Ok(Ok(None)) => (false, "expired_or_revoked".to_string(), None),
+                Ok(Err(e)) => (false, "unreachable".to_string(), Some(e.to_string())),
+                Err(_) => (
+                    false,
+                    "unreachable".to_string(),
+                    Some("relay probe timed out".to_string()),
+                ),
+            }
+        } else {
+            (false, "paired_unverified".to_string(), None)
+        };
+
+        let mut entry = serde_json::json!({
+            "id": conn.client_instance_id,
+            "short_id": short_id,
+            "device_name": conn.device_name,
+            "platform": conn.platform,
+            "relay_url": conn.relay_url,
+            "grant_mode": conn.grant_mode,
+            "online": online,
+            "status": status,
+        });
+        if let Some(err) = error {
+            entry["error"] = serde_json::json!(err);
+        }
+        entry
+    });
+
+    futures::future::join_all(futures).await
+}
+
 async fn run_remote_file_command_or_fail(
     caller: &CallerRelayClient,
     conn: &LocalConnection,
@@ -11572,6 +11668,78 @@ mod coverage_boost_v2 {
             .await
             .expect_err("should fail");
         assert!(err.to_string().contains("call events returned"));
+    }
+
+    #[tokio::test]
+    async fn lookup_relay_url_and_list_paired_remote_devices_cover_all_states() {
+        let mock_server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v5/remote-invoke/grants/lookup"))
+            .respond_with(ResponseTemplate::new(404).set_body_string("grant_not_found"))
+            .mount(&mock_server)
+            .await;
+
+        let make_conn = |id: &str, name: &str, relay_url: &str| LocalConnection {
+            client_instance_id: id.to_string(),
+            device_name: name.to_string(),
+            platform: "macos".to_string(),
+            relay_url: relay_url.to_string(),
+            grant_id: "g-1".to_string(),
+            grant_mode: "permanent".to_string(),
+            caller_fingerprint: "caller-fp".to_string(),
+            connected_at: 1,
+            auth_method: None,
+            ssh_key_fingerprint: None,
+            ssh_key_source: None,
+            device_code: None,
+            transport_context_version: Some(5),
+            caller_ephemeral_pub: Some("caller-pub".to_string()),
+            client_ephemeral_pub: Some("client-pub".to_string()),
+            shared_secret_encrypted: None,
+            grant_session_token: None,
+            grant_session_expires_at: None,
+        };
+
+        let conns = vec![
+            make_conn("cid-alpha-1234", "mac-studio", &mock_server.uri()),
+            make_conn("cid-beta-5678", "linux-box", "://bad-relay"),
+        ];
+
+        assert_eq!(
+            lookup_saved_connection_relay_url_in(&conns, Some("mac-studio")).as_deref(),
+            Some(mock_server.uri().as_str())
+        );
+        assert_eq!(lookup_saved_connection_relay_url_in(&conns, None), None);
+        assert_eq!(
+            lookup_saved_connection_relay_url_in(&conns[..1], None).as_deref(),
+            Some(mock_server.uri().as_str())
+        );
+        assert_eq!(
+            lookup_saved_connection_relay_url_in(&conns, Some("missing")),
+            None
+        );
+
+        // probe_relay = false returns paired_unverified without network traffic.
+        let unverified = list_paired_remote_devices_from(conns.clone(), None, false).await;
+        assert_eq!(unverified.len(), 2);
+        assert_eq!(unverified[0]["status"], "paired_unverified");
+
+        // probe_relay = true without identity falls back to paired_unverified.
+        let no_ident = list_paired_remote_devices_from(conns[..1].to_vec(), None, true).await;
+        assert_eq!(no_ident[0]["status"], "paired_unverified");
+
+        // probe_relay = true with real identity probes expired (404) & unreachable relay.
+        let rng = SystemRandom::new();
+        let pkcs8 = Ed25519KeyPair::generate_pkcs8(&rng).expect("generate pkcs8");
+        let ident = CallerPopIdentity {
+            caller_fingerprint: "caller-fp".to_string(),
+            key_pair: Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).expect("keypair"),
+        };
+        let probed = list_paired_remote_devices_from(conns, Some(ident), true).await;
+        assert_eq!(probed[0]["status"], "expired_or_revoked");
+        assert_eq!(probed[0]["online"], false);
+        assert_eq!(probed[1]["status"], "unreachable");
+        assert!(probed[1]["error"].as_str().is_some());
     }
 }
 
