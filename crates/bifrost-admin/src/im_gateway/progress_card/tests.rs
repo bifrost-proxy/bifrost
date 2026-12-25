@@ -2746,12 +2746,12 @@ fn assert_feishu_element_id_is_valid(element_id: &str) {
 
 pub(crate) struct MockFeishuProgressServer {
     pub(crate) base_url: String,
-    card_counter: Arc<std::sync::atomic::AtomicUsize>,
-    message_counter: Arc<std::sync::atomic::AtomicUsize>,
-    recall_counter: Arc<std::sync::atomic::AtomicUsize>,
-    card_update_counter: Arc<std::sync::atomic::AtomicUsize>,
+    pub(super) card_counter: Arc<std::sync::atomic::AtomicUsize>,
+    pub(super) message_counter: Arc<std::sync::atomic::AtomicUsize>,
+    pub(super) recall_counter: Arc<std::sync::atomic::AtomicUsize>,
+    pub(super) card_update_counter: Arc<std::sync::atomic::AtomicUsize>,
     element_update_counter: Arc<std::sync::atomic::AtomicUsize>,
-    settings_update_counter: Arc<std::sync::atomic::AtomicUsize>,
+    pub(super) settings_update_counter: Arc<std::sync::atomic::AtomicUsize>,
     pub(crate) card_create_payloads: Arc<std::sync::Mutex<Vec<String>>>,
     pub(crate) card_update_payloads: Arc<std::sync::Mutex<Vec<String>>>,
     element_update_paths: Arc<std::sync::Mutex<Vec<String>>>,
@@ -2789,7 +2789,7 @@ async fn spawn_mock_feishu_progress_server_with_invalid_card_id_send_failure(
     .await
 }
 
-async fn spawn_mock_feishu_progress_server_with_card_update_failure(
+pub(super) async fn spawn_mock_feishu_progress_server_with_card_update_failure(
     fail_card_update_number: Option<usize>,
 ) -> MockFeishuProgressServer {
     spawn_mock_feishu_progress_server_with_failures(

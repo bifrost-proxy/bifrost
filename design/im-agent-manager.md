@@ -95,6 +95,11 @@ Bifrost 现有 IM Gateway 将每条 IM 会话 1:1 透传给单个 External Runne
 2. Manager 调用 `bifrost agent spawn` 时，若提供或继承了 IM 路由（`provider_id` + `receive_id_type` + `receive_id`，提示词模板已自动预填当前会话目标与实际端口）且 `show_progress_card = true`：
    - Bifrost 为该 Worker 创建专属 `ImAgentProgressRegistry` 快照，标题形如 `[Worker] <name> (<task_id> · <runner> · <branch|device>)`，展示实时工具调用流与底部提示“在此进度卡下回复或开话题，Manager 将优先把你的消息调度给此 Worker”。
    - 卡片首次发往飞书获得 `message_id` 后，立即写入 `im_manager_tasks.progress_card_message_id` 与 `im_manager_worker_anchors(provider_id, message_id -> task_id)`。
+   - **Worker 进度卡冻结与滚动（Freeze & Rollover on New Input）**：当受管 Worker 收到新输入（包括闲置/已完成/失败/停止/等待决策状态下经 `bifrost agent send`、`retry`、`/answer` 或 Choice Card 续跑；运行中经 `bifrost agent send --mode steer` / `guide` 实时引导；以及 `mode=queue` 排队追问开始新一轮执行）时：
+     - **冻结旧卡**：永不删除或撤回旧卡片；通过 `FeishuProgressCardSession::force_rollover_turn` 先将新卡发往会话/话题底部，再将旧卡以 `streaming_mode = false` 冻结并保留其历史输出与阶段状态（如 `Failed` 保持失败态、排队追问前保留上一轮终态摘要），并在状态栏标题、卡片正文末尾（`> 🔒 ...`）与会话摘要写入明确冻结提示，后续轮次不再修改旧卡。
+     - **底部新卡与话题保持**：新进度卡沿用原 Worker 的线程/回复路由（`im_thread_id` 非空时保持 `reply_in_thread = true`），让用户在飞书聊天或话题底部直接看到最新活跃进度。
+     - **双锚点与账本同步**：`im_manager_tasks.progress_card_message_id` 更新为新卡 `message_id`，`im_manager_worker_anchors` 追加新卡锚点并保留所有历史冻结卡锚点——用户在任意一张旧卡或新卡下回复/开话题均可命中同一 Worker 的 `[Priority Worker Context]`。
+     - **优雅降级**：若旧卡冻结接口失败，仅记告警且不阻塞新卡发送、账本更新与 Worker 执行；若发新卡遇飞书瞬时错误，恢复原会话句柄并不丢弃 Worker 执行；若服务重启导致内存 `progress_registry` 冷启动，仍直接发出底部新卡并保留历史 SQLite 锚点。
 3. 当用户在飞书里对这张卡片**回复或开启话题**（携带 `root_id` / `parent_id` / `reply_to.message_id`）：
    - 入站调度在普通群话题 fork **之前**优先查询 `im_manager_worker_anchors`。
    - 群聊仍执行显式 `@当前 Bot` 门禁，避免普通讨论误触发 Manager；私聊直接命中。
@@ -119,7 +124,9 @@ Bifrost 现有 IM Gateway 将每条 IM 会话 1:1 透传给单个 External Runne
 - `crates/bifrost-admin/src/im_gateway/types.rs`：新增 `ImProviderAgentMode` 与 `ImProviderAgentConfig` 扩展字段及辅助方法。
 - `crates/bifrost-admin/src/im_gateway/manager_workspace.rs`：隔离工作区路径解析、防穿越清洗、幂等初始化与文件列表读取。
 - `crates/bifrost-admin/src/im_gateway/manager_store.rs`：SQLite (`im_manager.db`) 存储 `ManagerTask`、`ManagerWorkerAnchor`、`ManagerTaskEvent`、`PendingWorkerQuestion` 与事务操作。
-- `crates/bifrost-admin/src/handlers/im_gateway/manager.rs`：
+- `crates/bifrost-admin/src/im_gateway/progress_card/rollover.rs`：扩展 `FeishuProgressCardSession::force_rollover_turn` 与 `ImAgentProgressRegistry::force_rollover_existing` / `start_feishu_with_routing`，支持任意阶段卡片（`Running` / `Finished` / `Failed`）先发底部新卡再冻结旧卡、保留话题路由、重建空闲心跳与瞬时错误回滚降级。
+- `crates/bifrost-admin/src/handlers/im_gateway/manager/progress_card.rs`：集中封装 Worker 飞书进度卡标题/终态渲染、线程路由解析、冻结滚动调度与 `im_manager_tasks.progress_card_message_id` / `im_manager_worker_anchors` 多锚点同步。
+- `crates/bifrost-admin/src/handlers/im_gateway/manager/mod.rs`：
   - HTTP 路由 `/api/im-gateway/manager/*`：
     - `GET /manager/workspaces`、`GET /manager/workspaces/:provider_id`
     - `GET /manager/tasks`、`POST /manager/tasks/spawn`
