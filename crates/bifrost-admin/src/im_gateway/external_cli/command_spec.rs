@@ -532,6 +532,9 @@ fn claude_code_session_id_from_params(request: &ExternalCliRunRequest) -> Option
 }
 
 fn ensure_codex_work_dir_arg(args: &mut Vec<String>, work_dir: &Path) {
+    if !args.iter().any(|arg| matches!(arg.as_str(), "exec" | "e")) {
+        return;
+    }
     if args.iter().any(|arg| arg == "--cd" || arg == "-C") {
         return;
     }
@@ -544,6 +547,9 @@ fn ensure_codex_work_dir_arg(args: &mut Vec<String>, work_dir: &Path) {
 }
 
 fn ensure_traex_work_dir_arg(args: &mut Vec<String>, work_dir: &Path) {
+    if !args.iter().any(|arg| matches!(arg.as_str(), "exec" | "e")) {
+        return;
+    }
     if args.iter().any(|arg| arg == "--cd" || arg == "-C") {
         return;
     }

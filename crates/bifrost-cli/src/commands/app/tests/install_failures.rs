@@ -731,8 +731,13 @@ fn app_upgrade_downloads_desktop_package_before_mutating_standalone_cli() {
 
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind 404 server");
     let port = listener.local_addr().expect("addr").port();
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stop_server = std::sync::Arc::clone(&stop);
     let server = thread::spawn(move || {
         if let Ok((mut stream, _)) = listener.accept() {
+            if stop_server.load(std::sync::atomic::Ordering::Acquire) {
+                return;
+            }
             let mut buf = [0_u8; 1024];
             let _ = stream.read(&mut buf);
             let _ = stream.write_all(
@@ -761,6 +766,8 @@ fn app_upgrade_downloads_desktop_package_before_mutating_standalone_cli() {
         yes: true,
     })
     .expect_err("404 desktop download must fail");
+    stop.store(true, std::sync::atomic::Ordering::Release);
+    let _ = std::net::TcpStream::connect(("127.0.0.1", port));
     server.join().expect("join 404 server");
     assert!(error.to_string().contains("404") || error.to_string().contains("supported on macOS"));
     assert!(

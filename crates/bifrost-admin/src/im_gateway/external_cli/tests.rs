@@ -3394,6 +3394,49 @@ fn codex_adapter_injects_work_dir_with_custom_args() {
 }
 
 #[test]
+fn codex_and_traex_adapters_do_not_inject_cd_into_non_exec_custom_shell_args() {
+    for adapter in [DEFAULT_ADAPTER, TRAEX_ADAPTER] {
+        let request = ExternalCliRunRequest {
+            images: Vec::new(),
+            files: Vec::new(),
+            message: "hello".to_string(),
+            operation: default_operation(),
+            params: serde_json::Value::Null,
+            provider_id: None,
+            runner_id: None,
+            session_key: Some("runner-call:test".to_string()),
+            runtime: DEFAULT_RUNTIME.to_string(),
+            adapter: adapter.to_string(),
+            work_dir: Some(PathBuf::from("/tmp/work")),
+            instructions: None,
+            adapter_config: ExternalCliAdapterConfig {
+                executable: Some("/bin/sh".to_string()),
+                args: vec!["-c".to_string(), "echo ok".to_string()],
+                ..Default::default()
+            },
+            allow_work_dirs: Vec::new(),
+            inject_bifrost_tools: false,
+            skill_paths: Vec::new(),
+        };
+
+        let spec = build_command_spec(&request, Path::new("/tmp/last.md")).unwrap();
+
+        assert_eq!(spec.executable, "/bin/sh");
+        assert_eq!(
+            spec.args[0], "-c",
+            "adapter={adapter}, args={:?}",
+            spec.args
+        );
+        assert!(
+            !spec.args.contains(&"--cd".to_string()),
+            "adapter={adapter}, args={:?}",
+            spec.args
+        );
+        assert_eq!(spec.work_dir.as_deref(), Some(Path::new("/tmp/work")));
+    }
+}
+
+#[test]
 fn codex_adapter_applies_config_flags_to_custom_args() {
     let request = ExternalCliRunRequest {
         images: Vec::new(),

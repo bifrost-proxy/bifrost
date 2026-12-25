@@ -3726,7 +3726,7 @@ fn daily_agent_mock_file_runner_settings(
                 "-NonInteractive".to_string(),
                 "-Command".to_string(),
                 format!(
-                    "$input | Out-Null; {write_report}[Console]::Out.WriteLine('{}')",
+                    "$input | Out-Null; {write_report}$bytes = [System.Text.Encoding]::UTF8.GetBytes('{}' + [char]10); $out = [Console]::OpenStandardOutput(); $out.Write($bytes, 0, $bytes.Length); $out.Flush()",
                     powershell_escape(&event)
                 ),
             ],
