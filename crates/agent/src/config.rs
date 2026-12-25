@@ -296,10 +296,7 @@ impl AgentConfig {
 
     /// Resolve the working directory path.
     pub fn resolve_work_dir(&self) -> PathBuf {
-        self.work_dir
-            .as_ref()
-            .map(PathBuf::from)
-            .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/")))
+        bifrost_core::resolve_default_work_dir(self.work_dir.as_deref())
     }
 }
 
@@ -336,7 +333,7 @@ pub fn load_config(work_dir: Option<&Path>) -> AgentConfig {
     // 2. Project-level config: .bifrost/agent/config.toml
     let project_dir = work_dir
         .map(PathBuf::from)
-        .unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
+        .unwrap_or_else(|| bifrost_core::resolve_default_work_dir(None));
     let project_config_path = project_dir
         .join(".bifrost")
         .join(AGENT_SUBDIR)
@@ -575,5 +572,28 @@ work_dir = "/tmp/external-runner"
                 "removed runner alias should be rejected: {value:?}"
             );
         }
+    }
+
+    #[test]
+    fn resolve_work_dir_prefers_explicit_and_ignores_blank() {
+        let explicit = AgentConfig {
+            work_dir: Some("  /custom/project  ".to_string()),
+            ..Default::default()
+        };
+        assert_eq!(
+            explicit.resolve_work_dir(),
+            PathBuf::from("/custom/project")
+        );
+
+        let blank = AgentConfig {
+            work_dir: Some("   ".to_string()),
+            ..Default::default()
+        };
+        let default = AgentConfig {
+            work_dir: None,
+            ..Default::default()
+        };
+        assert_eq!(blank.resolve_work_dir(), default.resolve_work_dir());
+        assert!(!default.resolve_work_dir().as_os_str().is_empty());
     }
 }

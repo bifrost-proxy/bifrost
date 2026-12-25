@@ -200,18 +200,12 @@ pub(super) fn current_device_name() -> String {
 }
 
 fn online_notification_work_dir(provider: &ImProviderConfig) -> String {
-    provider
+    let configured = provider
         .agent_config
         .as_ref()
-        .and_then(|config| config.work_dir.as_deref())
-        .map(str::trim)
-        .filter(|work_dir| !work_dir.is_empty())
-        .map(ToString::to_string)
-        .or_else(|| {
-            std::env::current_dir()
-                .map(|path| path.display().to_string())
-                .ok()
-        })
+        .and_then(|config| config.work_dir.as_deref());
+    bifrost_core::resolve_default_work_dir_opt(configured)
+        .map(|path| path.display().to_string())
         .unwrap_or_else(|| "unknown".to_string())
 }
 

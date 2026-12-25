@@ -3099,7 +3099,7 @@ fn apply_provider_work_dir_to_external_cli_request(
             .get(provider_id)
             .and_then(|provider| effective_agent_work_dir_for_provider(&agent_config, &provider))
     } else {
-        agent_config.work_dir.as_ref().map(PathBuf::from)
+        Some(agent_config.resolve_work_dir())
     };
     if let Some(work_dir) = work_dir {
         request.work_dir = Some(work_dir.clone());

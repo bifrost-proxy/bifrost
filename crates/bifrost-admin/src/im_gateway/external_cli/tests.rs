@@ -6378,6 +6378,249 @@ fn external_cli_worker_command_sets_internal_worker_marker() {
 }
 
 #[test]
+fn build_command_from_resolved_wraps_windows_batch_shim_and_respects_explicit_path() {
+    let work_dir = tempfile::tempdir().expect("work dir");
+    let mut env = BTreeMap::new();
+    env.insert("PATH".to_string(), "/custom/npm/bin".to_string());
+    let args = vec![
+        "app-server".to_string(),
+        "--config".to_string(),
+        r#"approval_policy="never""#.to_string(),
+    ];
+
+    let wrapped = build_command_from_resolved(
+        bifrost_core::ResolvedExecutable::WindowsBatchShim(PathBuf::from(
+            r"C:\Users\My User\AppData\Roaming\npm\codex.cmd",
+        )),
+        &args,
+        &env,
+        Some(work_dir.path()),
+    )
+    .expect("wrapped batch command");
+    let std_cmd = wrapped.as_std();
+    assert_eq!(std_cmd.get_current_dir(), Some(work_dir.path()));
+    let cmd_args = std_cmd
+        .get_args()
+        .map(|arg| arg.to_string_lossy().into_owned())
+        .collect::<Vec<_>>();
+    assert_eq!(&cmd_args[..3], ["/d", "/s", "/c"]);
+    assert!(
+        cmd_args[3].contains(r"C:\Users\My User\AppData\Roaming\npm\codex.cmd"),
+        "raw command line={}",
+        cmd_args[3]
+    );
+    assert!(
+        cmd_args[3].contains(r#""approval_policy=""never""""#),
+        "raw command line={}",
+        cmd_args[3]
+    );
+    let configured_path = std_cmd
+        .get_envs()
+        .find_map(|(key, value)| (key == OsStr::new("PATH")).then_some(value).flatten());
+    assert_eq!(configured_path, Some(OsStr::new("/custom/npm/bin")));
+
+    // Direct executable keeps args untouched.
+    let direct = build_command_from_resolved(
+        bifrost_core::ResolvedExecutable::Direct(PathBuf::from("/usr/local/bin/codex")),
+        &args,
+        &env,
+        None,
+    )
+    .expect("direct command");
+    let direct_args = direct
+        .as_std()
+        .get_args()
+        .map(|arg| arg.to_string_lossy().into_owned())
+        .collect::<Vec<_>>();
+    assert_eq!(direct_args, args);
+
+    // Unsafe newline arguments are rejected for Windows batch shims.
+    assert!(build_command_from_resolved(
+        bifrost_core::ResolvedExecutable::WindowsBatchShim(PathBuf::from(r"C:\npm\codex.cmd")),
+        &["bad\narg".to_string()],
+        &env,
+        None,
+    )
+    .is_err());
+}
+
+#[tokio::test]
+async fn run_command_output_with_timeout_handles_success_spawn_error_and_timeout() {
+    #[cfg(unix)]
+    let (ok_cmd, slow_cmd) = {
+        let mut ok = Command::new("sh");
+        ok.args(["-c", "printf 'hello-ok\\n'; printf 'err-ok\\n' >&2"]);
+        let mut slow = Command::new("sh");
+        slow.args(["-c", "sleep 30"]);
+        (ok, slow)
+    };
+    #[cfg(windows)]
+    let (ok_cmd, slow_cmd) = {
+        let mut ok = Command::new("cmd.exe");
+        ok.args(["/d", "/c", "echo hello-ok & echo err-ok 1>&2"]);
+        let mut slow = Command::new("cmd.exe");
+        slow.args(["/d", "/c", "ping -n 30 127.0.0.1 >nul"]);
+        (ok, slow)
+    };
+
+    let output = run_command_output_with_timeout(ok_cmd, Duration::from_secs(5))
+        .await
+        .expect("quick command succeeds");
+    assert!(output.status.success());
+    assert!(String::from_utf8_lossy(&output.stdout).contains("hello-ok"));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("err-ok"));
+
+    let missing = Command::new("/definitely/missing/bifrost-cli-binary");
+    assert!(matches!(
+        run_command_output_with_timeout(missing, Duration::from_secs(5)).await,
+        Err(CommandOutputError::Spawn(_))
+    ));
+
+    assert!(matches!(
+        run_command_output_with_timeout(slow_cmd, Duration::from_millis(150)).await,
+        Err(CommandOutputError::TimedOut)
+    ));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn exec_run_cleanup_terminates_process_on_early_drop() {
+    let mut child = Command::new("sh")
+        .args(["-c", "sleep 30"])
+        .process_group(0)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn sleep");
+    let pid = child.id().expect("child pid");
+    ACTIVE_RUNS.insert("cleanup-drop-test".to_string(), pid);
+    {
+        let _cleanup = ExecRunCleanup {
+            run_id: "cleanup-drop-test".to_string(),
+            pid,
+            armed: true,
+        };
+    }
+    assert!(!ACTIVE_RUNS.contains_key("cleanup-drop-test"));
+    let _ = timeout(Duration::from_secs(3), child.wait()).await;
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn windows_external_cli_resolves_cmd_shim_for_version_catalog_exec_and_tree_cleanup() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let shim_dir = temp.path().join("npm shims");
+    let runs_root = temp.path().join("runs");
+    std::fs::create_dir_all(&shim_dir).unwrap();
+    std::fs::create_dir_all(&runs_root).unwrap();
+
+    // Place an extensionless POSIX shim next to codex.cmd; resolver must skip the POSIX shim.
+    std::fs::write(shim_dir.join("mycodex"), "#!/bin/sh\nexit 99\n").unwrap();
+    std::fs::write(
+        shim_dir.join("mycodex.cmd"),
+        concat!(
+            "@echo off\r\n",
+            "if \"%~1\"==\"--version\" (\r\n",
+            "  echo mycodex 1.2.3-win-cmd\r\n",
+            "  exit /b 0\r\n",
+            ")\r\n",
+            "if \"%~1\"==\"debug\" if \"%~2\"==\"models\" (\r\n",
+            "  echo {\"models\":[{\"slug\":\"gpt-5-win\",\"displayName\":\"GPT-5 Win\"}]}\r\n",
+            "  exit /b 0\r\n",
+            ")\r\n",
+            "if \"%~1\"==\"sleep\" (\r\n",
+            "  \"%SystemRoot%\\System32\\ping.exe\" -n 30 127.0.0.1 >nul\r\n",
+            "  exit /b 0\r\n",
+            ")\r\n",
+            "set /p PROMPT_LINE=\r\n",
+            "echo {\"type\":\"assistant_final\",\"content\":\"CMD_SHIM_OK:%PROMPT_LINE%\"}\r\n",
+            "exit /b 0\r\n",
+        ),
+    )
+    .unwrap();
+
+    let mut env = BTreeMap::new();
+    env.insert("PATH".to_string(), shim_dir.to_string_lossy().into_owned());
+
+    // 1. Version probe via .cmd shim
+    let version_spec = CommandSpec {
+        executable: "mycodex".to_string(),
+        args: Vec::new(),
+        env: env.clone(),
+        work_dir: Some(temp.path().to_path_buf()),
+        timeout_secs: Some(10),
+    };
+    let version = detect_cli_version(DEFAULT_ADAPTER, &version_spec).await;
+    assert_eq!(version.as_deref(), Some("mycodex 1.2.3-win-cmd"));
+
+    // 2. Model catalog probe via .cmd shim
+    let catalog_config = ExternalCliAdapterConfig {
+        executable: Some("mycodex".to_string()),
+        env: env.clone(),
+        ..Default::default()
+    };
+    let models =
+        load_external_cli_model_catalog(DEFAULT_ADAPTER, &catalog_config, Some(temp.path()))
+            .await
+            .expect("model catalog via .cmd shim");
+    assert_eq!(models.len(), 1);
+    assert_eq!(models[0].slug, "gpt-5-win");
+
+    // 3. Exec run with stdin prompt + stdout parsing via .cmd shim
+    let exec_spec = CommandSpec {
+        executable: "mycodex".to_string(),
+        args: vec![
+            "--config".to_string(),
+            r#"approval_policy="never""#.to_string(),
+        ],
+        env: env.clone(),
+        work_dir: Some(temp.path().to_path_buf()),
+        timeout_secs: Some(10),
+    };
+    let stop_marker = runs_root.join("run-ok").join("stop_requested");
+    std::fs::create_dir_all(stop_marker.parent().unwrap()).unwrap();
+    let output = run_command(
+        "win-cmd-ok",
+        None,
+        exec_spec,
+        "hello-windows\r\n".to_string(),
+        stop_marker,
+        None,
+    )
+    .await
+    .expect("exec run via .cmd shim");
+    assert_eq!(output.status, ExternalCliRunStatus::Succeeded);
+    assert!(
+        String::from_utf8_lossy(&output.stdout).contains("CMD_SHIM_OK:hello-windows"),
+        "stdout={}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+
+    // 4. Timeout terminates cmd.exe + child process tree cleanly
+    let slow_spec = CommandSpec {
+        executable: "mycodex".to_string(),
+        args: vec!["sleep".to_string()],
+        env,
+        work_dir: Some(temp.path().to_path_buf()),
+        timeout_secs: Some(1),
+    };
+    let slow_marker = runs_root.join("run-slow").join("stop_requested");
+    std::fs::create_dir_all(slow_marker.parent().unwrap()).unwrap();
+    let timed_out = run_command(
+        "win-cmd-timeout",
+        None,
+        slow_spec,
+        String::new(),
+        slow_marker,
+        None,
+    )
+    .await
+    .expect("timed-out cmd shim terminates cleanly");
+    assert_eq!(timed_out.status, ExternalCliRunStatus::TimedOut);
+}
+
+#[test]
 fn ambient_worker_marker_does_not_override_forced_worker_delegation() {
     let _guard = external_cli_env_guard();
     let _worker_marker = EnvGuard::set(EXTERNAL_CLI_WORKER_ENV, Path::new("1"));

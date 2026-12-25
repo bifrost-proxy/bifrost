@@ -129,14 +129,14 @@ fn default_executable_supports_app_server(request: &ExternalCliRunRequest) -> bo
     let Some(executable) = request.adapter_config.executable.as_deref() else {
         return true;
     };
-    let executable_name = Path::new(executable)
-        .file_name()
-        .and_then(|value| value.to_str())
-        .unwrap_or_default()
-        .trim_end_matches(".exe");
+    let file_name = executable.rsplit(['/', '\\']).next().unwrap_or(executable);
+    let executable_name = bifrost_core::strip_windows_executable_extension(file_name);
     match request.adapter.as_str() {
-        DEFAULT_ADAPTER => executable_name == "codex",
-        TRAEX_ADAPTER => matches!(executable_name, "traex" | "traecli"),
+        DEFAULT_ADAPTER => executable_name.eq_ignore_ascii_case("codex"),
+        TRAEX_ADAPTER => {
+            executable_name.eq_ignore_ascii_case("traex")
+                || executable_name.eq_ignore_ascii_case("traecli")
+        }
         _ => false,
     }
 }
@@ -205,25 +205,27 @@ fn rejected_guide(
     live_guide::rejected_guide(guide_id, thread_id, turn_id, reason)
 }
 
-fn app_server_command(spec: &CommandSpec) -> Command {
-    let mut command = Command::new(&spec.executable);
+fn app_server_command(spec: &CommandSpec) -> Result<Command, String> {
+    let mut command = build_external_cli_command(
+        &spec.executable,
+        &spec.args,
+        &spec.env,
+        spec.work_dir.as_deref(),
+    )?;
     command
-        .args(&spec.args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
     #[cfg(unix)]
     command.process_group(0);
-    if let Some(work_dir) = spec.work_dir.as_ref() {
-        command.current_dir(work_dir);
-    }
-    apply_command_environment(&mut command, &spec.env);
-    command
+    Ok(command)
 }
 
 async fn spawn_app_server(spec: &CommandSpec) -> std::io::Result<tokio::process::Child> {
-    spawn_app_server_with_retry(|| app_server_command(spec).spawn()).await
+    let mut command = app_server_command(spec)
+        .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidInput, error))?;
+    spawn_app_server_with_retry(|| command.spawn()).await
 }
 
 pub(super) async fn run_command(
@@ -2620,6 +2622,38 @@ for line in sys.stdin:
             resolved_transport(&custom_claude).unwrap(),
             ExternalCliTransport::Exec
         );
+    }
+
+    #[test]
+    fn default_executable_supports_app_server_recognizes_windows_shim_and_exe_paths() {
+        for (adapter, exe, expected) in [
+            (
+                DEFAULT_ADAPTER,
+                r"C:\Users\alice\AppData\Roaming\npm\codex.cmd",
+                true,
+            ),
+            (DEFAULT_ADAPTER, r"C:\Tools\CODEX.EXE", true),
+            (
+                TRAEX_ADAPTER,
+                r"C:\Users\alice\AppData\Roaming\npm\traex.bat",
+                true,
+            ),
+            (TRAEX_ADAPTER, r"C:\Tools\TRAECLI.CMD", true),
+            (
+                DEFAULT_ADAPTER,
+                r"C:\Users\alice\AppData\Roaming\npm\mock-codex.cmd",
+                false,
+            ),
+            (CLAUDE_CODE_ADAPTER, r"C:\Tools\claude.cmd", false),
+        ] {
+            let mut req = request(adapter);
+            req.adapter_config.executable = Some(exe.to_string());
+            assert_eq!(
+                default_executable_supports_app_server(&req),
+                expected,
+                "adapter={adapter}, exe={exe}"
+            );
+        }
     }
 
     #[test]
