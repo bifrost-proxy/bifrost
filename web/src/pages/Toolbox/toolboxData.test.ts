@@ -19,6 +19,11 @@ describe("Toolbox catalog and route matching", () => {
       "/ai",
       "/ai/asr",
     ]);
+    for (const group of TOOLBOX_GROUPS) {
+      for (const tool of group.tools) {
+        expect(["teal", "blue", "amber"]).toContain(tool.accent);
+      }
+    }
   });
 
   it("highlights Toolbox for /toolbox and every tool detail path", () => {

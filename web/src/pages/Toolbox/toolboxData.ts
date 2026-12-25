@@ -1,6 +1,6 @@
 import type { TranslationKey } from "../../i18n";
 
-export type ToolboxAccent = "cyan" | "blue" | "teal" | "sky" | "emerald";
+export type ToolboxAccent = "teal" | "blue" | "amber";
 
 export type ToolboxToolId =
   | "values"
@@ -58,7 +58,7 @@ export const TOOLBOX_GROUPS: ToolboxGroup[] = [
         titleKey: "toolbox.tool.values.title",
         descriptionKey: "toolbox.tool.values.description",
         tag: "KV",
-        accent: "cyan",
+        accent: "teal",
       },
       {
         id: "scripts",
@@ -82,7 +82,7 @@ export const TOOLBOX_GROUPS: ToolboxGroup[] = [
         titleKey: "toolbox.tool.devtools.title",
         descriptionKey: "toolbox.tool.devtools.description",
         tag: "DOM",
-        accent: "sky",
+        accent: "blue",
       },
       {
         id: "policy",
@@ -90,7 +90,7 @@ export const TOOLBOX_GROUPS: ToolboxGroup[] = [
         titleKey: "toolbox.tool.policy.title",
         descriptionKey: "toolbox.tool.policy.description",
         tag: "VPN",
-        accent: "emerald",
+        accent: "amber",
       },
     ],
   },
@@ -122,7 +122,7 @@ export const TOOLBOX_GROUPS: ToolboxGroup[] = [
         titleKey: "toolbox.tool.asr.title",
         descriptionKey: "toolbox.tool.asr.description",
         tag: "ASR",
-        accent: "cyan",
+        accent: "amber",
       },
     ],
   },

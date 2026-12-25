@@ -419,12 +419,13 @@ test("6-tab sidebar, Toolbox hub with ion hover, Observe views, and slim 5-tab S
     await expect(page.getByTestId(`toolbox-card-${id}`)).toBeVisible();
   }
 
-  // Hover activates ion/spotlight state on card without errors
+  // Hover activates cursor spotlight/tilt state on card with homepage prism backdrop (zero particle canvases)
   const replayCard = page.getByTestId("toolbox-card-replay");
   await replayCard.hover();
   await expect(replayCard).toHaveAttribute("data-hovered", "true");
-  await expect(page.getByTestId("toolbox-ion-bg-canvas")).toBeVisible();
-  await expect(page.getByTestId("toolbox-ion-fg-canvas")).toBeVisible();
+  await expect(page.getByTestId("toolbox-prism-canvas")).toBeVisible();
+  await expect(page.getByTestId("toolbox-ion-bg-canvas")).toHaveCount(0);
+  await expect(page.getByTestId("toolbox-ion-fg-canvas")).toHaveCount(0);
 
   // Entering a tool renders unified breadcrumb and keeps Toolbox highlighted
   await page.getByTestId("toolbox-card-values").click();
