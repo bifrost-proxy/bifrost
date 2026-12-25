@@ -60,5 +60,10 @@ export const protocolDisplayNames: Partial<Record<ProtocolMetricKey, string>> = 
   wireguard: "WireGuard",
 };
 export function viewKey(raw: string | null) {
-  return raw === "health" || raw === "breakdown" ? raw : "usage";
+  return raw === "health" ||
+    raw === "breakdown" ||
+    raw === "runs" ||
+    raw === "notifications"
+    ? raw
+    : "usage";
 }

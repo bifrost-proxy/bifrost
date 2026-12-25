@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState } from "react";
 import {
   Alert,
+  Badge,
   Button,
   Segmented,
   Space,
@@ -16,7 +17,10 @@ import { ReloadOutlined, InfoCircleOutlined } from "@ant-design/icons";
 import { Link, useSearchParams } from "react-router-dom";
 import MetricsChart from "../../../components/MetricsChart";
 import { useI18n } from "../../../i18n";
+import { useNotificationStore } from "../../../stores/useNotificationStore";
 import { usePerformanceModeStore } from "../../../stores/usePerformanceModeStore";
+import { RunRecordsPanel } from "../../AI";
+import Notifications from "../../Notifications";
 import type {
   AppMetrics,
   HostMetrics,
@@ -303,6 +307,7 @@ export default function MetricsTab(props: Props) {
   const view = viewKey(params.get("view"));
   const mode = usePerformanceModeStore((s) => s.superPerformanceMode);
   const fetchMode = usePerformanceModeStore((s) => s.fetchPerformanceMode);
+  const unreadCount = useNotificationStore((s) => s.unreadCount);
   useEffect(() => {
     if (active) void fetchMode(true);
   }, [active, fetchMode]);
@@ -385,6 +390,21 @@ export default function MetricsTab(props: Props) {
             key: "health",
             label: t("settings.observe.health"),
             children: <Health source={props} />,
+          },
+          {
+            key: "runs",
+            label: t("settings.observe.runs"),
+            children: <RunRecordsPanel />,
+          },
+          {
+            key: "notifications",
+            label: (
+              <Space size={6}>
+                <span>{t("settings.observe.notifications")}</span>
+                {unreadCount > 0 && <Badge count={unreadCount} size="small" />}
+              </Space>
+            ),
+            children: <Notifications embedded />,
           },
         ]}
       />

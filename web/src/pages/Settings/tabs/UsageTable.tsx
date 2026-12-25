@@ -103,7 +103,9 @@ let returnSelection:
   | undefined;
 let preference = defaults;
 const scrollParent = (panel: HTMLDivElement | null) =>
-  panel?.closest<HTMLElement>(".settings-tabs > .ant-tabs-content-holder");
+  panel?.closest<HTMLElement>(".observe-scroll-container") ??
+  panel?.closest<HTMLElement>(".settings-tabs > .ant-tabs-content-holder") ??
+  panel?.closest<HTMLElement>(".app-content");
 const tableScroller = (panel: HTMLDivElement | null) =>
   panel?.querySelector<HTMLElement>(".ant-table-content");
 
@@ -346,7 +348,7 @@ export default function UsageTable({
     navigate(
       openObservation(
         { group, name: row.name, overflow: false },
-        "/settings?tab=metrics",
+        "/observe",
       ),
     );
   }

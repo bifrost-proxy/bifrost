@@ -133,7 +133,7 @@ try {
   }
   // The name column stays accessible even when the table scrolls.
   await page.setViewportSize({ width: 390, height: 710 });
-  const scroller = page.locator(".settings-tabs > .ant-tabs-content-holder");
+  const scroller = page.locator(".observe-scroll-container");
   const horizontal = usage.locator(".ant-table-content");
   const phone = usage.getByRole("button", {
     name: "gateway-phone",

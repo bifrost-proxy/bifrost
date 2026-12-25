@@ -38,13 +38,11 @@ for (const colorScheme of ["light", "dark"] as const) {
     await expect(team).toHaveAttribute("data-folder-expanded", "false");
     await expect(other).toHaveAttribute("data-folder-expanded", "false");
     await page
-      .getByTestId("app-sidebar-nav-item")
-      .filter({ hasText: "Values" })
+      .locator('[data-testid="app-sidebar-nav-item"][data-nav-label="Toolbox"]')
       .click();
     await expect(page.getByTestId("rules-list")).toHaveCount(0);
     await page
-      .getByTestId("app-sidebar-nav-item")
-      .filter({ hasText: "Rules" })
+      .locator('[data-testid="app-sidebar-nav-item"][data-nav-label="Rules"]')
       .click();
     await expect(team).toHaveAttribute("data-folder-expanded", "false");
 

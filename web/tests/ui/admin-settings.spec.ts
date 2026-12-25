@@ -171,7 +171,7 @@ test("底部 Sync 状态栏点击后跳转到 Settings Sync", async ({ page }) =
 
   await page.getByTestId("statusbar-sync").click();
 
-  await expect(page).toHaveURL(/\/_bifrost\/settings\?tab=sync/);
+  await expect(page).toHaveURL(/\/_bifrost\/settings\?tab=general/);
   await expect(page.getByRole("tab", { name: /Sync/ })).toHaveAttribute(
     "aria-selected",
     "true",
@@ -180,12 +180,12 @@ test("底部 Sync 状态栏点击后跳转到 Settings Sync", async ({ page }) =
   await openPage(page, "traffic");
   await page.getByTestId("statusbar-sync").focus();
   await page.keyboard.press("Enter");
-  await expect(page).toHaveURL(/\/_bifrost\/settings\?tab=sync/);
+  await expect(page).toHaveURL(/\/_bifrost\/settings\?tab=general/);
 
   await openPage(page, "traffic");
   await page.getByTestId("statusbar-sync").focus();
   await page.keyboard.press("Space");
-  await expect(page).toHaveURL(/\/_bifrost\/settings\?tab=sync/);
+  await expect(page).toHaveURL(/\/_bifrost\/settings\?tab=general/);
 });
 
 test("底部状态栏展示全局 HTTPS Interception 动画警示", async ({
@@ -257,7 +257,7 @@ test("底部状态栏展示全局 HTTPS Interception 动画警示", async ({
     await expectTlsStatusReadable();
 
     await tlsStatus.click();
-    await expect(page).toHaveURL(/\/_bifrost\/settings\?tab=tls/);
+    await expect(page).toHaveURL(/\/_bifrost\/settings\?tab=proxy/);
   } finally {
     await request.put(`${apiBase}/config/tls`, { data: originalTls });
   }
@@ -267,8 +267,8 @@ test("Settings 访问控制支持模式切换、白名单、临时白名单和 L
   page,
 }) => {
   await openPage(page, "settings");
-  await page.getByRole("tab", { name: /Access Control/ }).click();
-  await expect(page.getByRole("tab", { name: /Access Control/, exact: false })).toHaveAttribute(
+  await page.getByRole("tab", { name: /Security & Access/ }).click();
+  await expect(page.getByRole("tab", { name: /Security & Access/, exact: false })).toHaveAttribute(
     "aria-selected",
     "true",
   );
@@ -345,7 +345,7 @@ test("Settings 访问控制重新挂载和保存后保留 CLI 账号与认证开
   expect(saved.ok()).toBe(true);
 
   await openPage(page, "settings?tab=access");
-  await expect(page.getByRole("tab", { name: /Access Control/, exact: false })).toHaveAttribute(
+  await expect(page.getByRole("tab", { name: /Security & Access/, exact: false })).toHaveAttribute(
     "aria-selected",
     "true",
   );
@@ -369,7 +369,7 @@ test("Settings 访问控制重新挂载和保存后保留 CLI 账号与认证开
 
   await page.locator('[data-testid="app-sidebar-nav-item"][data-nav-label="Activity"]').click();
   await page.locator('[data-testid="app-sidebar-nav-item"][data-nav-label="Settings"]').click();
-  await page.getByRole("tab", { name: /Access Control/ }).click();
+  await page.getByRole("tab", { name: /Security & Access/ }).click();
 
   await expect(
     page.getByTestId(`settings-access-userpass-username-${username}`),
@@ -416,7 +416,7 @@ test("Settings 访问控制重新挂载和保存后保留 CLI 账号与认证开
     });
 
   await page.reload();
-  await expect(page).toHaveURL(/settings\?tab=access/);
+  await expect(page).toHaveURL(/settings\?tab=(access|security)/);
   await expect(
     page.getByTestId(`settings-access-userpass-username-${username}`),
   ).toHaveValue(username);
@@ -992,7 +992,7 @@ test("Settings Tray tab 支持独立开关系统状态两排展示", async ({ pa
   });
 
   await openPage(page, "settings?tab=tray");
-  await expect(page.getByRole("tab", { name: /Tray/ })).toHaveAttribute(
+  await expect(page.getByRole("tab", { name: /Sync & General/ })).toHaveAttribute(
     "aria-selected",
     "true",
   );
@@ -1116,7 +1116,7 @@ test("Settings Tray tab 在系统状态不支持的平台只展示托盘开关",
   });
 
   await openPage(page, "settings?tab=tray");
-  await expect(page.getByRole("tab", { name: /Tray/ })).toHaveAttribute(
+  await expect(page.getByRole("tab", { name: /Sync & General/ })).toHaveAttribute(
     "aria-selected",
     "true",
   );
@@ -3030,8 +3030,7 @@ test("Settings Remote Invoke 将 Connection Status 与 Discovery Mode 合并到�
     });
   });
 
-  await openPage(page, "settings");
-  await page.getByRole("tab", { name: /Remote Invoke/ }).click({ force: true });
+  await openPage(page, "remote-invoke");
 
   const statusCard = page.getByTestId("settings-remote-invoke-status-card");
   const connectionSection = page.getByTestId(
@@ -3111,8 +3110,7 @@ test("Settings Remote Invoke Grants 展示 SSH key 与 Pair code 连接方式", 
     });
   });
 
-  await openPage(page, "settings");
-  await page.getByRole("tab", { name: /Remote Invoke/ }).click({ force: true });
+  await openPage(page, "remote-invoke");
 
   const grantsCard = page.getByTestId("settings-remote-invoke-grants-card");
   await expect(grantsCard).toContainText("ssh caller");
@@ -3148,8 +3146,7 @@ test("Settings Remote Invoke 未登录 Sync 的 Remote Status 提示兼容黑色
     });
   });
 
-  await openPage(page, "settings");
-  await page.getByRole("tab", { name: /Remote Invoke/ }).click({ force: true });
+  await openPage(page, "remote-invoke");
 
   const prompt = page.getByTestId("settings-remote-invoke-sync-signin-prompt");
   await expect(page.locator("html")).toHaveAttribute("data-theme", "dark");
@@ -3249,8 +3246,7 @@ test("Settings Remote Invoke 的 Shell Access 仅允许修改名称，Policy/Pro
       });
     });
 
-    await openPage(page, "settings");
-    await page.getByRole("tab", { name: /Remote Invoke/ }).click({ force: true });
+    await openPage(page, "remote-invoke");
     await page.getByText("Shell Access", { exact: true }).scrollIntoViewIfNeeded();
     const manageAccessButton = page.getByTestId("settings-remote-invoke-manage-shell-access");
     await expect(manageAccessButton).toBeVisible();
@@ -3355,8 +3351,7 @@ test("Settings Remote Invoke File Access 从 grant 行配置并绑定已连接 g
     });
   });
 
-  await openPage(page, "settings");
-  await page.getByText("Remote Invoke", { exact: true }).click();
+  await openPage(page, "remote-invoke");
   await expect(page.getByRole("button", { name: "Manage Policies" })).toHaveCount(0);
   await page.locator('button:has-text("File Access")').first().dispatchEvent("click");
 
@@ -3452,8 +3447,7 @@ test("Settings Remote Invoke File Access 继承 SSH key 默认 All Directories �
     });
   });
 
-  await openPage(page, "settings");
-  await page.getByText("Remote Invoke", { exact: true }).click();
+  await openPage(page, "remote-invoke");
   await page.locator('button:has-text("File Access")').first().dispatchEvent("click");
 
   const dialog = page.getByRole("dialog", { name: /File Access: ssh caller/ });

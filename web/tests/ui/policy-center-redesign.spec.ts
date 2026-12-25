@@ -853,7 +853,8 @@ test("two-tab architecture, policy list 1:1 with JSON, left-to-right DAG, indepe
   const { pageErrors } = await installPolicyMocks(page);
 
   await page.goto("/_bifrost/policy");
-  await expect(page).toHaveURL(/settings\?tab=policy/);
+  await expect(page).toHaveURL(/\/_bifrost\/policy$/);
+  await expect(page.getByTestId("toolbox-breadcrumb")).toBeVisible();
   await expect(page.getByTestId("policy-revision-tag")).toContainText(
     "v12 · Published",
   );

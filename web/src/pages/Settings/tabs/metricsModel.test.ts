@@ -40,6 +40,8 @@ describe("Observability snapshots", () => {
     expect(raw[0].timestamp).toBe(33);
     expect(viewKey("health")).toBe("health");
     expect(viewKey("breakdown")).toBe("breakdown");
+    expect(viewKey("runs")).toBe("runs");
+    expect(viewKey("notifications")).toBe("notifications");
     expect(viewKey("invalid")).toBe("usage");
     expect(viewKey(null)).toBe("usage");
   });

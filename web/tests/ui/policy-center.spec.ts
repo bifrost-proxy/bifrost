@@ -643,13 +643,10 @@ test("settings redirects, vertical menu and account policy drafts", async ({
   const beforeSnap = await (
     await page.request.get("/_bifrost/api/policy")
   ).json();
-  await page.goto("/_bifrost/policy");
-  await expect(page).toHaveURL(/settings\?tab=policy/);
+  await page.goto("/_bifrost/settings?tab=policy");
+  await expect(page).toHaveURL(/\/_bifrost\/policy$/);
   const tab = (name: RegExp | string) => page.getByRole("tab", { name });
-  await expect(page.getByRole("tab", { name: /Policies$/ })).toHaveAttribute(
-    "aria-selected",
-    "true",
-  );
+  await expect(page.getByTestId("toolbox-breadcrumb")).toBeVisible();
   await expect(page.locator(".policy-workspace-nav [role='tab']")).toHaveCount(
     2,
   );

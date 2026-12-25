@@ -1,0 +1,129 @@
+import type { TranslationKey } from "../../i18n";
+
+export type ToolboxAccent = "teal" | "blue" | "amber";
+
+export type ToolboxToolId =
+  | "values"
+  | "scripts"
+  | "replay"
+  | "devtools"
+  | "policy"
+  | "remote-invoke"
+  | "ai"
+  | "asr";
+
+export interface ToolboxToolItem {
+  id: ToolboxToolId;
+  to: string;
+  titleKey: TranslationKey;
+  descriptionKey: TranslationKey;
+  tag: string;
+  accent: ToolboxAccent;
+  subTags?: string[];
+}
+
+export interface ToolboxGroup {
+  id: "proxy-debug" | "remote-ai";
+  titleKey: TranslationKey;
+  subtitleKey: TranslationKey;
+  tools: ToolboxToolItem[];
+}
+
+export const TOOLBOX_ROUTE_PREFIXES = [
+  "/toolbox",
+  "/values",
+  "/scripts",
+  "/replay",
+  "/devtools",
+  "/policy",
+  "/remote-invoke",
+  "/ai",
+] as const;
+
+export function isToolboxRoute(pathname: string): boolean {
+  return TOOLBOX_ROUTE_PREFIXES.some(
+    (prefix) => pathname === prefix || pathname.startsWith(`${prefix}/`),
+  );
+}
+
+export const TOOLBOX_GROUPS: ToolboxGroup[] = [
+  {
+    id: "proxy-debug",
+    titleKey: "toolbox.group.proxyDebug.title",
+    subtitleKey: "toolbox.group.proxyDebug.subtitle",
+    tools: [
+      {
+        id: "values",
+        to: "/values",
+        titleKey: "toolbox.tool.values.title",
+        descriptionKey: "toolbox.tool.values.description",
+        tag: "KV",
+        accent: "teal",
+      },
+      {
+        id: "scripts",
+        to: "/scripts",
+        titleKey: "toolbox.tool.scripts.title",
+        descriptionKey: "toolbox.tool.scripts.description",
+        tag: "JS",
+        accent: "blue",
+      },
+      {
+        id: "replay",
+        to: "/replay",
+        titleKey: "toolbox.tool.replay.title",
+        descriptionKey: "toolbox.tool.replay.description",
+        tag: "HTTP",
+        accent: "teal",
+      },
+      {
+        id: "devtools",
+        to: "/devtools",
+        titleKey: "toolbox.tool.devtools.title",
+        descriptionKey: "toolbox.tool.devtools.description",
+        tag: "DOM",
+        accent: "blue",
+      },
+      {
+        id: "policy",
+        to: "/policy",
+        titleKey: "toolbox.tool.policy.title",
+        descriptionKey: "toolbox.tool.policy.description",
+        tag: "VPN",
+        accent: "amber",
+      },
+    ],
+  },
+  {
+    id: "remote-ai",
+    titleKey: "toolbox.group.remoteAi.title",
+    subtitleKey: "toolbox.group.remoteAi.subtitle",
+    tools: [
+      {
+        id: "remote-invoke",
+        to: "/remote-invoke",
+        titleKey: "toolbox.tool.remoteInvoke.title",
+        descriptionKey: "toolbox.tool.remoteInvoke.description",
+        tag: "RELAY",
+        accent: "blue",
+      },
+      {
+        id: "ai",
+        to: "/ai",
+        titleKey: "toolbox.tool.ai.title",
+        descriptionKey: "toolbox.tool.ai.description",
+        tag: "AI",
+        accent: "teal",
+        subTags: ["Manager", "IM", "Agents"],
+      },
+      {
+        id: "asr",
+        to: "/ai/asr",
+        titleKey: "toolbox.tool.asr.title",
+        descriptionKey: "toolbox.tool.asr.description",
+        tag: "ASR",
+        accent: "amber",
+      },
+    ],
+  },
+];

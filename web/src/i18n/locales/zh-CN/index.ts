@@ -18,6 +18,7 @@ import shared from "./shared";
 import asr from "./asr";
 import asrTasks from "./asrTasks";
 import policy from "./policy";
+import toolbox from "./toolbox";
 
 const messages = {
   common,
@@ -40,6 +41,7 @@ const messages = {
   asr,
   asrTasks,
   policy,
+  toolbox,
 };
 
 export default messages;

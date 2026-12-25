@@ -1,29 +1,27 @@
 import { useNavigate, useLocation } from "react-router-dom";
-import { Tooltip, theme } from "antd";
+import { Badge, Tooltip, theme } from "antd";
 import {
-  GlobalOutlined,
-  FileTextOutlined,
-  TeamOutlined,
-  SettingOutlined,
-  CodeOutlined,
-  ThunderboltOutlined,
-  SunOutlined,
-  MoonOutlined,
-  RobotOutlined,
-  UsergroupAddOutlined,
+  ApiOutlined,
   BellOutlined,
-  BugOutlined,
+  DashboardOutlined,
+  FileTextOutlined,
+  GlobalOutlined,
+  LineChartOutlined,
+  MoonOutlined,
+  SettingOutlined,
+  SunOutlined,
+  ToolOutlined,
 } from "@ant-design/icons";
 import { useEffect, type CSSProperties } from "react";
 import { useThemeStore } from "../../stores/useThemeStore";
-import { useSyncStore } from "../../stores/useSyncStore";
+import { useNotificationStore } from "../../stores/useNotificationStore";
+import { isToolboxRoute } from "../../pages/Toolbox/toolboxData";
 import { useI18n } from "../../i18n";
 
 interface MenuItem {
   key: string;
   icon: React.ReactNode;
   label: string;
-  hidden?: boolean;
 }
 
 export default function IconSidebar() {
@@ -34,34 +32,50 @@ export default function IconSidebar() {
   const resolvedTheme = useThemeStore((state) => state.resolvedTheme);
   const setThemeMode = useThemeStore((state) => state.setMode);
   const isDark = resolvedTheme === "dark";
-  const syncStatus = useSyncStore((state) => state.syncStatus);
-  const startSyncPolling = useSyncStore((state) => state.startPolling);
-  const stopSyncPolling = useSyncStore((state) => state.stopPolling);
-  const showGroups = syncStatus?.enabled ?? false;
+  const { unreadCount, fetchUnreadCount } = useNotificationStore();
 
   useEffect(() => {
-    startSyncPolling();
-    return () => {
-      stopSyncPolling();
-    };
-  }, [startSyncPolling, stopSyncPolling]);
+    fetchUnreadCount();
+    const timer = setInterval(fetchUnreadCount, 5000);
+    return () => clearInterval(timer);
+  }, [fetchUnreadCount]);
 
   const menuItems: MenuItem[] = [
+    { key: "/activity", icon: <DashboardOutlined />, label: t("app.navActivity") },
     { key: "/traffic", icon: <GlobalOutlined />, label: t("app.navTraffic") },
-    { key: "/replay", icon: <ThunderboltOutlined />, label: t("app.navReplay") },
     { key: "/rules", icon: <FileTextOutlined />, label: t("app.navRules") },
-    { key: "/scripts", icon: <CodeOutlined />, label: t("app.navScripts") },
-    { key: "/ai", icon: <RobotOutlined />, label: t("app.navAi") },
-    { key: "/devtools", icon: <BugOutlined />, label: t("app.navDevtools") },
-    { key: "/values", icon: <TeamOutlined />, label: t("app.navValues") },
-    { key: "/groups", icon: <UsergroupAddOutlined />, label: t("app.navGroups"), hidden: !showGroups },
-    { key: "/notifications", icon: <BellOutlined />, label: t("app.navNotifications") },
+    { key: "/observe", icon: <LineChartOutlined />, label: t("app.navObserve") },
+    { key: "/toolbox", icon: <ToolOutlined />, label: t("app.navToolbox") },
     { key: "/settings", icon: <SettingOutlined />, label: t("app.navSettings") },
   ];
 
   const handleThemeToggle = () => {
     setThemeMode(isDark ? "light" : "dark");
   };
+
+  const handleOpenApiClick = () => {
+    window.open("/_bifrost/swagger", "_blank", "noopener,noreferrer");
+  };
+
+  const isActive = (key: string) => {
+    if (key === "/activity" && location.pathname === "/") return true;
+    if (key === "/rules") {
+      return (
+        location.pathname === "/rules" ||
+        location.pathname.startsWith("/rules/") ||
+        location.pathname === "/groups" ||
+        location.pathname.startsWith("/groups/")
+      );
+    }
+    if (key === "/toolbox") {
+      return isToolboxRoute(location.pathname);
+    }
+    return location.pathname === key || location.pathname.startsWith(key + "/");
+  };
+
+  const isNotificationsActive =
+    location.pathname === "/notifications" ||
+    location.pathname.startsWith("/notifications/");
 
   const styles: Record<string, CSSProperties> = {
     sidebar: {
@@ -99,36 +113,70 @@ export default function IconSidebar() {
       backgroundColor: token.colorPrimary,
       borderRadius: "0 2px 2px 0",
     },
-  };
-
-  const handleClick = (key: string) => {
-    navigate(key);
+    bottomAction: {
+      width: 34,
+      height: 34,
+      display: "flex",
+      alignItems: "center",
+      justifyContent: "center",
+      cursor: "pointer",
+      fontSize: 16,
+      borderRadius: 8,
+      marginBottom: 6,
+      color: token.colorTextSecondary,
+      transition: "all 0.2s",
+    },
   };
 
   return (
     <div style={styles.sidebar}>
-      {menuItems.filter((item) => !item.hidden).map((item) => {
-        const isActive = location.pathname === item.key || location.pathname.startsWith(item.key + "/");
+      {menuItems.map((item) => {
+        const active = isActive(item.key);
         return (
           <Tooltip key={item.key} title={item.label} placement="right">
             <div
               style={{
                 ...styles.menuItem,
-                ...(isActive ? styles.menuItemActive : {}),
+                ...(active ? styles.menuItemActive : {}),
               }}
-              onClick={() => handleClick(item.key)}
+              onClick={() => navigate(item.key)}
             >
-              {isActive && <div style={styles.activeBorder as CSSProperties} />}
+              {active && <div style={styles.activeBorder as CSSProperties} />}
               {item.icon}
             </div>
           </Tooltip>
         );
       })}
-      <Tooltip title={isDark ? t("app.switchToLight") : t("app.switchToDark")} placement="right">
+      <Tooltip title={t("app.navNotifications")} placement="right">
+        <div
+          style={{
+            ...styles.bottomAction,
+            marginTop: "auto",
+            ...(isNotificationsActive ? styles.menuItemActive : {}),
+          }}
+          onClick={() => navigate("/notifications")}
+        >
+          {unreadCount > 0 ? (
+            <Badge count={unreadCount} size="small" offset={[4, -4]}>
+              <BellOutlined />
+            </Badge>
+          ) : (
+            <BellOutlined />
+          )}
+        </div>
+      </Tooltip>
+      <Tooltip title={t("app.openApiTooltip")} placement="right">
+        <div style={styles.bottomAction} onClick={handleOpenApiClick}>
+          <ApiOutlined />
+        </div>
+      </Tooltip>
+      <Tooltip
+        title={isDark ? t("app.switchToLight") : t("app.switchToDark")}
+        placement="right"
+      >
         <div
           data-testid="theme-toggle"
           style={{
-            marginTop: "auto",
             marginBottom: 8,
             width: 34,
             height: 34,

@@ -1233,7 +1233,7 @@ export default function Traffic() {
     return (
       <div style={{ padding: 16 }}>
         {t("settings.observe.expired")}
-        <Button type="link" onClick={() => navigate("/settings?tab=metrics")}>
+        <Button type="link" onClick={() => navigate("/observe")}>
           {t("settings.observe.back")}
         </Button>
       </div>

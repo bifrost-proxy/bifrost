@@ -39,7 +39,7 @@ test("VPN ports reject collisions and keep edits on a failed rebind", async ({
   const occupiedPort = addr.port;
   try {
     await page.goto("/_bifrost/settings");
-    await page.getByRole("tab", { name: /Access Control/ }).click();
+    await page.getByRole("tab", { name: /Security & Access/ }).click();
     const card = page.getByTestId("vpn-ports");
     await expect(card.getByRole("spinbutton")).toHaveCount(6);
     const port = card.locator("#https_port");
@@ -57,7 +57,7 @@ test("VPN ports reject collisions and keep edits on a failed rebind", async ({
     await expect(page.getByText("Ports updated")).toBeVisible();
     await expect(apply).toBeDisabled();
     await page.reload();
-    await page.getByRole("tab", { name: /Access Control/ }).click();
+    await page.getByRole("tab", { name: /Security & Access/ }).click();
     await expect(port).toHaveValue(next);
     if (real)
       await expect(

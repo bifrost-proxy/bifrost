@@ -402,7 +402,7 @@ const StatusBar = memo(function StatusBar() {
   }, [checkVersion, setModalVisible]);
 
   const handleSyncClick = useCallback(() => {
-    navigate("/settings?tab=sync");
+    navigate("/settings?tab=general");
   }, [navigate]);
 
   const handleSyncKeyDown = useCallback(
@@ -591,13 +591,13 @@ const StatusBar = memo(function StatusBar() {
             aria-label={t("app.statusBar.openTlsSettings")}
             data-testid="statusbar-tls-interception"
             data-tls-state={tlsIndicator.state}
-            onClick={() => navigate("/settings?tab=tls")}
+            onClick={() => navigate("/settings?tab=proxy")}
             onKeyDown={(event) => {
               if (event.key !== "Enter" && event.key !== " ") {
                 return;
               }
               event.preventDefault();
-              navigate("/settings?tab=tls");
+              navigate("/settings?tab=proxy");
             }}
             onMouseEnter={(e) => {
               e.currentTarget.style.backgroundColor = token.colorFillSecondary;
@@ -651,7 +651,7 @@ const StatusBar = memo(function StatusBar() {
         <div style={styles.separator} />
 
         <Link
-          to="/settings?tab=metrics"
+          to="/observe"
           style={{ ...styles.item, gap: styles.container.gap, color: "inherit" }}
           title={t("settings.observe.analysis")}
           data-testid="statusbar-analysis"
@@ -677,7 +677,7 @@ const StatusBar = memo(function StatusBar() {
         </Link>
 
         <Link
-          to="/settings?tab=metrics&view=health"
+          to="/observe?view=health"
           style={{ ...styles.item, gap: styles.container.gap, color: "inherit" }}
           title={t("settings.observe.health")}
           data-testid="statusbar-health"

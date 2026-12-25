@@ -475,7 +475,7 @@ function ClientTrustTable() {
 
 const VALID_TABS = ['all', 'tls_trust_change', 'pending_authorization', 'client_trust'];
 
-export default function Notifications() {
+export default function Notifications({ embedded = false }: { embedded?: boolean } = {}) {
   const { token } = theme.useToken();
   const { t } = useI18n();
   const [searchParams, setSearchParams] = useSearchParams();
@@ -487,11 +487,12 @@ export default function Notifications() {
   const { unreadCount, activeTab, setActiveTab, fetchClientTrust } = useNotificationStore();
 
   useEffect(() => {
+    if (embedded) return;
     const urlTab = searchParams.get('tab');
     if (urlTab && VALID_TABS.includes(urlTab) && urlTab !== activeTab) {
       setActiveTab(urlTab);
     }
-  }, [activeTab, searchParams, setActiveTab]);
+  }, [activeTab, embedded, searchParams, setActiveTab]);
 
   useEffect(() => {
     fetchClientTrust();
@@ -500,9 +501,11 @@ export default function Notifications() {
   const handleTabChange = useCallback(
     (tab: string) => {
       setActiveTab(tab);
-      setSearchParams({ tab }, { replace: true });
+      if (!embedded) {
+        setSearchParams({ tab }, { replace: true });
+      }
     },
-    [setActiveTab, setSearchParams],
+    [embedded, setActiveTab, setSearchParams],
   );
 
   const handleStatusFilterChange = useCallback(
@@ -512,14 +515,20 @@ export default function Notifications() {
     [],
   );
 
-  const containerStyle: CSSProperties = {
-    height: '100%',
-    display: 'flex',
-    flexDirection: 'column',
-    overflow: 'hidden',
-    padding: '0 20px 0',
-    background: isMacDesktopShell() ? 'transparent' : token.colorBgLayout,
-  };
+  const containerStyle: CSSProperties = embedded
+    ? {
+        display: 'flex',
+        flexDirection: 'column',
+        minHeight: 0,
+      }
+    : {
+        height: '100%',
+        display: 'flex',
+        flexDirection: 'column',
+        overflow: 'hidden',
+        padding: '0 20px 0',
+        background: isMacDesktopShell() ? 'transparent' : token.colorBgLayout,
+      };
 
   const tabContentStyle = `
     .notif-tabs .ant-tabs-content-holder {

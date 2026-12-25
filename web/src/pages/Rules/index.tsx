@@ -1,17 +1,23 @@
-import { useEffect, useRef } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useRef } from 'react';
 import { parsePath, useSearchParams } from 'react-router-dom';
-import { theme } from 'antd';
+import { Segmented, Spin, theme } from 'antd';
+import { FileTextOutlined, UsergroupAddOutlined } from '@ant-design/icons';
 import SplitPane from '../../components/SplitPane';
 import RuleList from './RuleList';
 import RuleEditor from './RuleEditor';
 import { useRulesStore } from '../../stores/useRulesStore';
 import { useValuesStore } from '../../stores/useValuesStore';
+import { useSyncStore } from '../../stores/useSyncStore';
 import { notifyApiBusinessError } from '../../api/client';
 import pushService from '../../services/pushService';
 import { isDesktopShell, isMacDesktopShell } from '../../runtime';
+import { useI18n } from '../../i18n';
+
+const Groups = lazy(() => import('../Groups'));
 
 const GROUP_PARAM = 'group';
 const RULE_PARAM = 'rule';
+const VIEW_PARAM = 'view';
 
 function selectionKey(groupId: string | null, ruleName: string | null): string {
   return `${groupId ?? ''}\n${ruleName ?? ''}`;
@@ -46,9 +52,15 @@ syncGroupFromUrl();
 
 export default function Rules() {
   const { token } = theme.useToken();
+  const { t } = useI18n();
   const [searchParams, setSearchParams] = useSearchParams();
   const targetGroupParam = searchParams.get(GROUP_PARAM);
   const targetRuleParam = searchParams.get(RULE_PARAM);
+  const viewParam = searchParams.get(VIEW_PARAM);
+  const syncEnabled = useSyncStore((state) => state.syncStatus?.enabled ?? false);
+  const showGroupsSwitcher = syncEnabled || viewParam === 'groups';
+  const activeView: 'local' | 'groups' =
+    showGroupsSwitcher && viewParam === 'groups' ? 'groups' : 'local';
   const error = useRulesStore((state) => state.error);
   const clearError = useRulesStore((state) => state.clearError);
   const rules = useRulesStore((state) => state.rules);
@@ -191,6 +203,25 @@ export default function Rules() {
     }
   }, [error, clearError]);
 
+  const handleViewChange = useCallback(
+    (nextView: 'local' | 'groups') => {
+      setSearchParams(
+        (prev) => {
+          const next = new URLSearchParams(prev);
+          if (nextView === 'groups') {
+            next.set(VIEW_PARAM, 'groups');
+          } else {
+            next.delete(VIEW_PARAM);
+          }
+          if (next.toString() === prev.toString()) return prev;
+          return next;
+        },
+        { replace: true },
+      );
+    },
+    [setSearchParams],
+  );
+
   const containerStyle = {
     width: '100%',
     height: '100%',
@@ -202,16 +233,58 @@ export default function Rules() {
   };
 
   return (
-    <div style={containerStyle}>
-      <div style={{ flex: 1, overflow: 'hidden' }}>
-        <SplitPane
-          selection={selectedRuleName}
-          left={<RuleList />}
-          right={<RuleEditor />}
-          defaultLeftWidth="250px"
-          minLeftWidth={200}
-          minRightWidth={400}
-        />
+    <div style={containerStyle} data-testid="rules-page">
+      {showGroupsSwitcher && (
+        <div
+          data-testid="rules-view-switcher"
+          style={{
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            padding: '8px 16px',
+            borderBottom: `1px solid ${token.colorBorderSecondary}`,
+            backgroundColor: isMacDesktopShell() ? 'transparent' : token.colorBgContainer,
+            flexShrink: 0,
+          }}
+        >
+          <Segmented<'local' | 'groups'>
+            size="small"
+            value={activeView}
+            onChange={handleViewChange}
+            options={[
+              {
+                value: 'local',
+                label: t('rules.view.local'),
+                icon: <FileTextOutlined />,
+              },
+              {
+                value: 'groups',
+                label: t('rules.view.groups'),
+                icon: <UsergroupAddOutlined />,
+              },
+            ]}
+          />
+        </div>
+      )}
+      <div style={{ flex: 1, minHeight: 0, overflow: 'hidden' }}>
+        {activeView === 'groups' ? (
+          <Suspense
+            fallback={
+              <Spin size="large" style={{ display: 'block', margin: '80px auto' }} />
+            }
+          >
+            <Groups />
+          </Suspense>
+        ) : (
+          <SplitPane
+            selection={selectedRuleName}
+            left={<RuleList />}
+            right={<RuleEditor />}
+            defaultLeftWidth="250px"
+            minLeftWidth={200}
+            minRightWidth={400}
+          />
+        )}
       </div>
     </div>
   );
