@@ -173,7 +173,7 @@ pub(super) async fn handle_schedule_by_id(
     }
 }
 
-fn validate_schedule_destination(
+pub(super) fn validate_schedule_destination(
     service: &ImGatewayService,
     schedule: &ImSchedule,
 ) -> Result<(), String> {
@@ -183,6 +183,19 @@ fn validate_schedule_destination(
             &config,
             None,
             agent.runner_id.as_deref(),
+        );
+        crate::im_gateway::external_cli::validate_supported_adapter(&effective.settings.adapter)?;
+    }
+    if let Some(manager) = schedule.manager.as_ref() {
+        let config = service.external_cli_config_store.load();
+        let provider_id = schedule
+            .message_channel
+            .as_ref()
+            .map(|c| c.provider_id.as_str());
+        let effective = crate::im_gateway::external_cli::effective_config_for_provider_and_runner(
+            &config,
+            provider_id,
+            manager.runner_id.as_deref(),
         );
         crate::im_gateway::external_cli::validate_supported_adapter(&effective.settings.adapter)?;
     }
@@ -205,19 +218,25 @@ fn validate_schedule_destination(
     )
 }
 
-fn schedule_create_equivalent(existing: &ImSchedule, requested: &ImSchedule) -> bool {
+pub(super) fn schedule_create_equivalent(existing: &ImSchedule, requested: &ImSchedule) -> bool {
     let mut existing = existing.clone();
     let mut requested = requested.clone();
     for schedule in [&mut existing, &mut requested] {
         schedule.id.clear();
         schedule.next_run_at = None;
         schedule.last_run_at = None;
+        schedule.last_run_id = None;
         schedule.last_run_status = None;
+        schedule.run_count = 0;
         schedule.consecutive_failures = 0;
+        schedule.auto_paused_reason = None;
         schedule.created_at = 0;
         schedule.updated_at = 0;
         if let Some(agent) = schedule.agent.as_mut() {
             agent.conversation_ref = None;
+        }
+        if let Some(manager) = schedule.manager.as_mut() {
+            manager.conversation_ref = None;
         }
     }
     serde_json::to_value(existing).ok() == serde_json::to_value(requested).ok()
@@ -257,6 +276,8 @@ pub(super) async fn handle_schedule_resume(
         return error_response(StatusCode::NOT_FOUND, "Schedule not found");
     };
     schedule.enabled = true;
+    schedule.consecutive_failures = 0;
+    schedule.auto_paused_reason = None;
     schedule.updated_at = now_ms();
     schedule.next_run_at = crate::im_gateway::scheduler::ImScheduler::compute_next_run_for_schedule(
         &schedule,
@@ -305,24 +326,51 @@ pub(crate) async fn execute_manual_schedule(
         .schedule_store
         .get(id)
         .ok_or_else(|| format!("Schedule '{id}' not found"))?;
-    let task_run = execute_schedule_with_retry(
+    let (mut task_run, auto_paused_reason) = execute_schedule_with_retry_ex(
         service,
         &schedule,
         crate::im_gateway::types::TriggerSource::ManualRun,
+        false,
+        None,
     )
     .await?;
-    send_schedule_run_notification(service, &schedule, &task_run).await;
+    send_schedule_run_notification(service, &schedule, &mut task_run).await;
+    if let Some(reason) = auto_paused_reason {
+        super::manager::schedule_exec::send_schedule_auto_paused_alert(service, &schedule, &reason)
+            .await;
+    }
     Ok(task_run)
 }
 
+#[allow(dead_code)]
 pub(super) async fn execute_schedule_with_retry(
     service: &ImGatewayService,
     schedule: &ImSchedule,
     trigger_source: crate::im_gateway::types::TriggerSource,
 ) -> Result<crate::im_gateway::types::ImTaskRun, String> {
+    execute_schedule_with_retry_ex(service, schedule, trigger_source, false, None)
+        .await
+        .map(|(run, _)| run)
+}
+
+pub(super) async fn execute_schedule_with_retry_ex(
+    service: &ImGatewayService,
+    schedule: &ImSchedule,
+    trigger_source: crate::im_gateway::types::TriggerSource,
+    misfired: bool,
+    scheduled_for_at: Option<u64>,
+) -> Result<(crate::im_gateway::types::ImTaskRun, Option<String>), String> {
     let mut attempt = 0_u32;
     loop {
-        let task_run = execute_schedule_once(service, schedule, uuid_short(), trigger_source).await;
+        let task_run = execute_schedule_once_ex(
+            service,
+            schedule,
+            uuid_short(),
+            trigger_source,
+            misfired,
+            scheduled_for_at,
+        )
+        .await;
         service
             .run_store
             .add(task_run.clone())
@@ -334,8 +382,8 @@ pub(super) async fn execute_schedule_with_retry(
                 | crate::im_gateway::types::TaskRunStatus::Timeout
         ) && attempt < schedule.retry.max_retries;
         if !should_retry {
-            update_schedule_run_state(service, schedule, &task_run);
-            return Ok(task_run);
+            let auto_paused_reason = update_schedule_run_state(service, schedule, &task_run);
+            return Ok((task_run, auto_paused_reason));
         }
 
         attempt += 1;
@@ -357,12 +405,15 @@ pub(super) fn update_schedule_run_state(
     service: &ImGatewayService,
     schedule: &ImSchedule,
     task_run: &crate::im_gateway::types::ImTaskRun,
-) {
-    let Some(mut current) = service.schedule_store.get(&schedule.id) else {
-        return;
-    };
+) -> Option<String> {
+    let mut current = service.schedule_store.get(&schedule.id)?;
+    let now = now_ms();
     current.last_run_at = Some(task_run.started_at);
+    current.last_run_id = Some(task_run.run_id.clone());
     current.last_run_status = Some(task_run.status);
+    if task_run.status != crate::im_gateway::types::TaskRunStatus::Rejected {
+        current.run_count = current.run_count.saturating_add(1);
+    }
     current.consecutive_failures = match task_run.status {
         crate::im_gateway::types::TaskRunStatus::Success => 0,
         crate::im_gateway::types::TaskRunStatus::Failed
@@ -371,7 +422,37 @@ pub(super) fn update_schedule_run_state(
         }
         _ => current.consecutive_failures,
     };
-    current.updated_at = now_ms();
+
+    let mut auto_paused_reason: Option<String> = None;
+    if let Some(limit) = current.effective_max_consecutive_failures() {
+        if current.enabled && current.consecutive_failures >= limit {
+            let reason = format!(
+                "auto-paused after {} consecutive failures (limit: {})",
+                current.consecutive_failures, limit
+            );
+            current.enabled = false;
+            current.next_run_at = None;
+            current.auto_paused_reason = Some(reason.clone());
+            auto_paused_reason = Some(reason);
+        }
+    }
+
+    if current.enabled {
+        let reached_once = matches!(
+            current.trigger,
+            crate::im_gateway::types::ScheduleTrigger::Once { .. }
+        );
+        let reached_max_runs = current
+            .max_runs
+            .is_some_and(|max| current.run_count >= max as u64);
+        let reached_expiry = current.expires_at.is_some_and(|exp| now >= exp);
+        if reached_once || reached_max_runs || reached_expiry {
+            current.enabled = false;
+            current.next_run_at = None;
+        }
+    }
+
+    current.updated_at = now;
     if let Err(error) = service.schedule_store.update(current) {
         warn!(
             schedule_id = %schedule.id,
@@ -379,20 +460,52 @@ pub(super) fn update_schedule_run_state(
             "failed to persist schedule run state"
         );
     }
+    auto_paused_reason
 }
 
+#[allow(dead_code)]
 pub(super) async fn execute_schedule_once(
     service: &ImGatewayService,
     schedule: &ImSchedule,
     run_id: String,
     trigger_source: crate::im_gateway::types::TriggerSource,
 ) -> crate::im_gateway::types::ImTaskRun {
+    execute_schedule_once_ex(service, schedule, run_id, trigger_source, false, None).await
+}
+
+pub(super) async fn execute_schedule_once_ex(
+    service: &ImGatewayService,
+    schedule: &ImSchedule,
+    run_id: String,
+    trigger_source: crate::im_gateway::types::TriggerSource,
+    misfired: bool,
+    scheduled_for_at: Option<u64>,
+) -> crate::im_gateway::types::ImTaskRun {
     match schedule.task_type {
         crate::im_gateway::types::ScheduleTaskType::Script => {
-            execute_script_schedule_once(service, schedule, run_id, trigger_source).await
+            let mut run =
+                execute_script_schedule_once(service, schedule, run_id, trigger_source).await;
+            run.misfired = misfired.then_some(true);
+            run.scheduled_for_at = scheduled_for_at;
+            run
         }
         crate::im_gateway::types::ScheduleTaskType::Agent => {
-            execute_agent_schedule_once(service, schedule, run_id, trigger_source).await
+            let mut run =
+                execute_agent_schedule_once(service, schedule, run_id, trigger_source).await;
+            run.misfired = misfired.then_some(true);
+            run.scheduled_for_at = scheduled_for_at;
+            run
+        }
+        crate::im_gateway::types::ScheduleTaskType::Manager => {
+            super::manager::schedule_exec::execute_manager_schedule_once(
+                service,
+                schedule,
+                run_id,
+                trigger_source,
+                misfired,
+                scheduled_for_at,
+            )
+            .await
         }
     }
 }
@@ -451,7 +564,7 @@ pub(super) async fn execute_script_schedule_once(
     task_run
 }
 
-fn resolve_schedule_message_target(
+pub(super) fn resolve_schedule_message_target(
     service: &ImGatewayService,
     schedule: &ImSchedule,
 ) -> (Option<ImTarget>, Option<ImProviderConfig>) {
@@ -567,6 +680,9 @@ pub(super) async fn execute_agent_schedule_once(
         agent_final_response: None,
         agent_tool_calls: Vec::new(),
         agent_plan_steps: None,
+        delivery_status: None,
+        misfired: None,
+        scheduled_for_at: None,
     };
 
     let Some(agent_task) = schedule.agent.as_ref() else {
@@ -1165,6 +1281,9 @@ pub(super) fn failed_schedule_run(
         agent_final_response: None,
         agent_tool_calls: Vec::new(),
         agent_plan_steps: None,
+        delivery_status: None,
+        misfired: None,
+        scheduled_for_at: None,
     }
 }
 
@@ -1179,8 +1298,13 @@ pub(super) fn finish_failed_run(run: &mut crate::im_gateway::types::ImTaskRun, e
 pub(super) async fn send_schedule_run_notification(
     service: &ImGatewayService,
     schedule: &ImSchedule,
-    task_run: &crate::im_gateway::types::ImTaskRun,
+    task_run: &mut crate::im_gateway::types::ImTaskRun,
 ) {
+    if schedule.task_type == crate::im_gateway::types::ScheduleTaskType::Manager {
+        super::manager::schedule_exec::deliver_manager_schedule_result(service, schedule, task_run)
+            .await;
+        return;
+    }
     let (target, provider) = resolve_schedule_message_target(service, schedule);
     let Some(provider) = provider else {
         return;

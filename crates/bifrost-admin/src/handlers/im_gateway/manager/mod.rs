@@ -35,6 +35,10 @@ pub(crate) mod callbacks;
 pub(crate) mod devices;
 #[cfg(test)]
 mod http_tests;
+pub(crate) mod schedule_exec;
+#[cfg(test)]
+mod schedule_tests;
+pub(crate) mod schedules;
 pub(crate) mod worktree;
 
 pub use callbacks::ManagerCallbackDispatcher;
@@ -311,6 +315,13 @@ pub(super) async fn handle_manager(
             Method::GET => handle_list_local_sessions(&req).await,
             _ => method_not_allowed(),
         };
+    }
+
+    if let Some(sched_rest) = rest.strip_prefix("/schedules") {
+        return Box::pin(schedules::handle_manager_schedules(
+            req, service, sched_rest,
+        ))
+        .await;
     }
 
     if rest == "/tasks" {
@@ -3397,6 +3408,15 @@ pub(super) fn render_manager_runtime_context(
         format!("- Discover / adopt local CLI sessions: {cli_prefix} agent sessions --json | {cli_prefix} agent adopt <SESSION_ID> --adapter <codex|traex|claude-code>"),
         format!("- Devices: {cli_prefix} agent devices --json | direct control via `{cli_prefix} remote --client-id <ID> ...`"),
     ]);
+
+    let schedule_store = crate::im_gateway::ImScheduleStore::new(service_data_dir);
+    lines.extend(schedules::render_manager_schedules_context(
+        &cli_prefix,
+        &schedule_store,
+        provider,
+        session_key,
+        im_route,
+    ));
 
     // Priority Worker Context when user replies or opens a thread under a Worker's Feishu progress card!
     if let Some(worker) = priority_worker_task {

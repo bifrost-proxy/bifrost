@@ -607,14 +607,24 @@ fn runtime_signature() -> Result<Option<String>, String> {
     for schedule in &mut schedules {
         schedule.next_run_at = None;
         schedule.last_run_at = None;
+        schedule.last_run_id = None;
         schedule.last_run_status = None;
+        schedule.run_count = 0;
         schedule.consecutive_failures = 0;
+        schedule.auto_paused_reason = None;
         schedule.created_at = 0;
         schedule.updated_at = 0;
         if let Some(conversation_ref) = schedule
             .agent
             .as_mut()
             .and_then(|agent| agent.conversation_ref.as_mut())
+        {
+            conversation_ref.updated_at = 0;
+        }
+        if let Some(conversation_ref) = schedule
+            .manager
+            .as_mut()
+            .and_then(|manager| manager.conversation_ref.as_mut())
         {
             conversation_ref.updated_at = 0;
         }
@@ -1711,14 +1721,23 @@ mod tests {
                 }),
                 ..Default::default()
             }),
+            manager: None,
             timeout_ms: 10_000,
             max_output_bytes: 1024,
             concurrency_policy: Default::default(),
+            misfire_policy: None,
+            misfire_grace_ms: None,
+            max_runs: None,
+            expires_at: None,
+            max_consecutive_failures: None,
             retry: Default::default(),
             next_run_at: Some(30),
             last_run_at: Some(40),
+            last_run_id: None,
             last_run_status: None,
+            run_count: 0,
             consecutive_failures: 0,
+            auto_paused_reason: None,
             created_at: 10,
             updated_at: 20,
         };

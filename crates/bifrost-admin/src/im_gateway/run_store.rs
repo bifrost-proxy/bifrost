@@ -217,6 +217,9 @@ mod tests {
             agent_final_response: None,
             agent_tool_calls: Vec::new(),
             agent_plan_steps: None,
+            delivery_status: None,
+            misfired: None,
+            scheduled_for_at: None,
         }
     }
 

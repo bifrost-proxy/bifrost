@@ -868,11 +868,28 @@ impl ImGatewayService {
         });
     }
 
-    fn process_due_schedule(self: &Arc<Self>, schedule: ImSchedule, now: u64) {
+    pub(super) fn process_due_schedule(self: &Arc<Self>, schedule: ImSchedule, now: u64) {
         self.scheduler.remove_completed(&schedule.id);
+        let scheduled_for_at = schedule.next_run_at;
+        let Some(misfired) =
+            super::manager::schedule_exec::prepare_due_schedule_run(self, &schedule, now)
+        else {
+            return;
+        };
+
         let mut scheduled = schedule.clone();
         scheduled.last_run_at = Some(now);
-        scheduled.next_run_at = ImScheduler::compute_next_run_for_schedule(&scheduled, now);
+        if matches!(
+            scheduled.trigger,
+            crate::im_gateway::types::ScheduleTrigger::Once { .. }
+        ) {
+            // Immediately clear `next_run_at` & disable one-shot schedules before spawning so a
+            // process restart can never double-fire them.
+            scheduled.enabled = false;
+            scheduled.next_run_at = None;
+        } else {
+            scheduled.next_run_at = ImScheduler::compute_next_run_for_schedule(&scheduled, now);
+        }
         scheduled.updated_at = now;
         if let Err(error) = self.schedule_store.update(scheduled.clone()) {
             warn!(
@@ -903,7 +920,7 @@ impl ImGatewayService {
                     if let Err(error) = self.run_store.add(run.clone()) {
                         warn!(schedule_id = %schedule.id, error = %error, "failed to persist rejected schedule run");
                     }
-                    update_schedule_run_state(self, &schedule, &run);
+                    let _ = update_schedule_run_state(self, &schedule, &run);
                 }
                 crate::im_gateway::types::ConcurrencyPolicy::SkipIfRunning => {
                     debug!(schedule_id = %schedule.id, "schedule already running, skipping due tick");
@@ -918,24 +935,38 @@ impl ImGatewayService {
 
         let task_service = self.clone();
         let schedule_id = scheduled.id.clone();
+        let semaphore = self.scheduler.concurrency_semaphore();
         let handle = tokio::spawn(async move {
-            let mut next_schedule = Some(scheduled);
-            while let Some(current) = next_schedule.take() {
-                match execute_schedule_with_retry(
+            let mut next_schedule = Some((scheduled, misfired, scheduled_for_at));
+            while let Some((current, run_misfired, run_scheduled_for)) = next_schedule.take() {
+                let _permit = semaphore.acquire().await.ok();
+                match execute_schedule_with_retry_ex(
                     &task_service,
                     &current,
                     crate::im_gateway::types::TriggerSource::Schedule,
+                    run_misfired,
+                    run_scheduled_for,
                 )
                 .await
                 {
-                    Ok(task_run) => {
-                        send_schedule_run_notification(&task_service, &current, &task_run).await;
+                    Ok((mut task_run, auto_paused_reason)) => {
+                        send_schedule_run_notification(&task_service, &current, &mut task_run)
+                            .await;
+                        if let Some(reason) = auto_paused_reason {
+                            super::manager::schedule_exec::send_schedule_auto_paused_alert(
+                                &task_service,
+                                &current,
+                                &reason,
+                            )
+                            .await;
+                        }
                     }
                     Err(error) => {
                         warn!(schedule_id = %current.id, error = %error, "scheduled execution could not be persisted")
                     }
                 }
-                next_schedule = queued_enabled_schedule(&task_service, &current.id);
+                next_schedule = queued_enabled_schedule(&task_service, &current.id)
+                    .map(|queued| (queued, false, None));
             }
         });
         self.scheduler.register_running(&schedule_id, handle);

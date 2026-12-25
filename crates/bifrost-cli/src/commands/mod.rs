@@ -2,6 +2,7 @@ mod account;
 mod admin;
 pub mod agent;
 mod agent_manager;
+pub(crate) mod agent_schedule;
 mod app;
 mod asr;
 mod asr_tui;

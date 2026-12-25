@@ -194,6 +194,30 @@ export interface ImRoute {
   updated_at: number;
 }
 
+export type ManagerScheduleSessionMode =
+  | "manager_session"
+  | "isolated_manager";
+export type ManagerScheduleDeliveryMode = "auto" | "always" | "silent";
+export type ScheduleMisfirePolicy = "skip" | "coalesce_one";
+
+export interface ScheduleManagerTask {
+  prompt: string;
+  parent_session_key?: string;
+  session_mode?: ManagerScheduleSessionMode;
+  reset_session_each_run?: boolean;
+  delivery_mode?: ManagerScheduleDeliveryMode;
+  runner_id?: string;
+  model?: string;
+  reasoning_effort?: string;
+  work_dir?: string;
+  conversation_ref?: {
+    adapter: string;
+    conversationId?: string;
+    threadId?: string;
+    updatedAt?: number;
+  };
+}
+
 export interface ImSchedule {
   id: string;
   name: string;
@@ -201,12 +225,13 @@ export interface ImSchedule {
   idempotency_key?: string;
   message_channel?: ImMessageChannelBinding;
   trigger: {
-    type: "cron" | "interval";
+    type: "cron" | "interval" | "once";
     expr?: string;
     timezone?: string;
     every_ms?: number;
+    run_at?: number;
   };
-  task_type?: "script" | "agent";
+  task_type?: "script" | "agent" | "manager";
   script: {
     script_text?: string;
     script_file?: string;
@@ -228,17 +253,26 @@ export interface ImSchedule {
       updatedAt?: number;
     };
   };
+  manager?: ScheduleManagerTask;
   timeout_ms: number;
   max_output_bytes: number;
   concurrency_policy?: "forbid" | "skip_if_running" | "queue_one";
+  misfire_policy?: ScheduleMisfirePolicy;
+  misfire_grace_ms?: number;
+  max_runs?: number;
+  expires_at?: number;
+  max_consecutive_failures?: number;
   retry?: {
     max_retries: number;
     delay_ms: number;
   };
   next_run_at?: number;
   last_run_at?: number;
+  last_run_id?: string;
   last_run_status?: string;
+  run_count?: number;
   consecutive_failures?: number;
+  auto_paused_reason?: string;
   created_at: number;
   updated_at: number;
 }
@@ -261,7 +295,7 @@ export interface ImTaskRun {
   stdout_digest?: string;
   stderr_digest?: string;
   error?: string;
-  task_type?: "script" | "agent";
+  task_type?: "script" | "agent" | "manager";
   runner_id?: string;
   agent_final_response?: string;
   agent_tool_calls?: Array<{
@@ -274,6 +308,9 @@ export interface ImTaskRun {
     step: string;
     status: string;
   }>;
+  delivery_status?: string;
+  misfired?: boolean;
+  scheduled_for_at?: number;
 }
 
 export interface ImEvent {
@@ -919,4 +956,108 @@ export async function listManagerDevices(): Promise<ManagedDeviceInfo[]> {
     `${BASE}/manager/devices`,
   );
   return res.devices || [];
+}
+
+export interface ManagerSchedulesSummary {
+  total: number;
+  active: number;
+  paused: number;
+  autoPaused: number;
+  maxPerProvider: number;
+}
+
+export interface CreateManagerScheduleRequest {
+  name: string;
+  providerId?: string;
+  targetId?: string;
+  targetMode?: ImMessageChannelBinding["target_mode"];
+  trigger: ImSchedule["trigger"];
+  prompt: string;
+  parentSessionKey?: string;
+  sessionMode?: ManagerScheduleSessionMode;
+  resetSessionEachRun?: boolean;
+  deliveryMode?: ManagerScheduleDeliveryMode;
+  misfirePolicy?: ScheduleMisfirePolicy;
+  misfireGraceMs?: number;
+  concurrencyPolicy?: ImSchedule["concurrency_policy"];
+  runnerId?: string;
+  model?: string;
+  reasoningEffort?: string;
+  workDir?: string;
+  timeoutMs?: number;
+  maxRuns?: number;
+  expiresAt?: number;
+  maxConsecutiveFailures?: number;
+  idempotencyKey?: string;
+  enabled?: boolean;
+}
+
+export interface ManagerSchedulePreviewResponse {
+  schedule: ImSchedule;
+  upcoming_run_times: number[];
+  warnings?: string[];
+}
+
+export async function listManagerSchedules(params?: {
+  providerId?: string;
+  enabled?: boolean;
+  taskType?: "manager" | "all";
+}): Promise<{ schedules: ImSchedule[]; summary: ManagerSchedulesSummary }> {
+  const search = new URLSearchParams();
+  if (params?.providerId) search.set("provider_id", params.providerId);
+  if (typeof params?.enabled === "boolean") {
+    search.set("enabled", String(params.enabled));
+  }
+  if (params?.taskType) search.set("task_type", params.taskType);
+  const suffix = search.toString() ? `?${search.toString()}` : "";
+  return get(`${BASE}/manager/schedules${suffix}`);
+}
+
+export async function previewManagerSchedule(
+  payload: CreateManagerScheduleRequest,
+): Promise<ManagerSchedulePreviewResponse> {
+  return post(`${BASE}/manager/schedules/preview`, payload);
+}
+
+export async function createManagerSchedule(
+  payload: CreateManagerScheduleRequest,
+): Promise<{ success: boolean; schedule: ImSchedule; idempotentReplay?: boolean }> {
+  return post(`${BASE}/manager/schedules`, payload);
+}
+
+export async function getManagerSchedule(
+  id: string,
+): Promise<{ schedule: ImSchedule; runs: ImTaskRun[] }> {
+  return get(`${BASE}/manager/schedules/${encodeURIComponent(id)}`);
+}
+
+export async function updateManagerSchedule(
+  id: string,
+  payload: Record<string, unknown>,
+): Promise<{ success: boolean; schedule: ImSchedule }> {
+  return patch(`${BASE}/manager/schedules/${encodeURIComponent(id)}`, payload);
+}
+
+export async function pauseManagerSchedule(
+  id: string,
+): Promise<{ success: boolean; schedule: ImSchedule }> {
+  return post(`${BASE}/manager/schedules/${encodeURIComponent(id)}/pause`, {});
+}
+
+export async function resumeManagerSchedule(
+  id: string,
+): Promise<{ success: boolean; schedule: ImSchedule }> {
+  return post(`${BASE}/manager/schedules/${encodeURIComponent(id)}/resume`, {});
+}
+
+export async function runManagerSchedule(
+  id: string,
+): Promise<{ success: boolean; run: ImTaskRun }> {
+  return post(`${BASE}/manager/schedules/${encodeURIComponent(id)}/run`, {});
+}
+
+export async function deleteManagerSchedule(
+  id: string,
+): Promise<{ success: boolean }> {
+  return del(`${BASE}/manager/schedules/${encodeURIComponent(id)}`);
 }

@@ -264,6 +264,9 @@ pub fn handle_agent_command(
         AgentCommands::Workspaces { provider, json } => {
             super::agent_manager::handle_agent_workspaces(host, port, provider, json)
         }
+        AgentCommands::Schedule { action } => {
+            super::agent_schedule::handle_agent_schedule_command(host, port, action)
+        }
         AgentCommands::ExternalRunnerWorker => {
             bifrost_admin::im_gateway::external_cli::run_worker_stdio()
                 .map_err(bifrost_core::BifrostError::Config)

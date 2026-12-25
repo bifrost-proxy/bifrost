@@ -1015,9 +1015,69 @@ pub(super) fn apply_schedule_patch(schedule: &mut ImSchedule, patch: &serde_json
             schedule.agent = Some(a);
         }
     }
-    if let Some(concurrency) = patch.get("concurrency_policy") {
+    if let Some(manager) = patch.get("manager") {
+        if manager.is_null() {
+            schedule.manager = None;
+        } else if let Some(existing_manager) = schedule.manager.as_mut() {
+            apply_schedule_manager_patch(existing_manager, manager);
+        } else if let Ok(m) = serde_json::from_value(manager.clone()) {
+            schedule.manager = Some(m);
+        }
+    } else if schedule.task_type == crate::im_gateway::types::ScheduleTaskType::Manager {
+        if let Some(existing_manager) = schedule.manager.as_mut() {
+            apply_schedule_manager_patch(existing_manager, patch);
+        }
+    }
+    if let Some(concurrency) = patch
+        .get("concurrency_policy")
+        .or_else(|| patch.get("concurrencyPolicy"))
+    {
         if let Ok(c) = serde_json::from_value(concurrency.clone()) {
             schedule.concurrency_policy = c;
+        }
+    }
+    if let Some(misfire) = patch
+        .get("misfire_policy")
+        .or_else(|| patch.get("misfirePolicy"))
+    {
+        if misfire.is_null() {
+            schedule.misfire_policy = None;
+        } else if let Ok(m) = serde_json::from_value(misfire.clone()) {
+            schedule.misfire_policy = Some(m);
+        }
+    }
+    if let Some(grace) = patch
+        .get("misfire_grace_ms")
+        .or_else(|| patch.get("misfireGraceMs"))
+    {
+        if grace.is_null() {
+            schedule.misfire_grace_ms = None;
+        } else if let Some(v) = grace.as_u64() {
+            schedule.misfire_grace_ms = Some(v);
+        }
+    }
+    if let Some(max_runs) = patch.get("max_runs").or_else(|| patch.get("maxRuns")) {
+        if max_runs.is_null() {
+            schedule.max_runs = None;
+        } else if let Some(v) = max_runs.as_u64() {
+            schedule.max_runs = u32::try_from(v).ok();
+        }
+    }
+    if let Some(expires) = patch.get("expires_at").or_else(|| patch.get("expiresAt")) {
+        if expires.is_null() {
+            schedule.expires_at = None;
+        } else if let Some(v) = expires.as_u64() {
+            schedule.expires_at = Some(v);
+        }
+    }
+    if let Some(max_failures) = patch
+        .get("max_consecutive_failures")
+        .or_else(|| patch.get("maxConsecutiveFailures"))
+    {
+        if max_failures.is_null() {
+            schedule.max_consecutive_failures = None;
+        } else if let Some(v) = max_failures.as_u64() {
+            schedule.max_consecutive_failures = u32::try_from(v).ok();
         }
     }
     if let Some(retry) = patch.get("retry") {
@@ -1026,6 +1086,74 @@ pub(super) fn apply_schedule_patch(schedule: &mut ImSchedule, patch: &serde_json
         }
     }
     schedule.updated_at = now_ms();
+}
+
+fn apply_schedule_manager_patch(
+    manager: &mut crate::im_gateway::manager_schedule_types::ScheduleManagerTask,
+    patch: &serde_json::Value,
+) {
+    if let Some(prompt) = patch.get("prompt").and_then(|v| v.as_str()) {
+        manager.prompt = prompt.to_string();
+    }
+    if let Some(v) = patch
+        .get("parent_session_key")
+        .or_else(|| patch.get("parentSessionKey"))
+    {
+        manager.parent_session_key = optional_string_patch(Some(v));
+    }
+    if let Some(mode) = patch
+        .get("session_mode")
+        .or_else(|| patch.get("sessionMode"))
+    {
+        if let Ok(m) = serde_json::from_value(mode.clone()) {
+            manager.session_mode = m;
+        }
+    }
+    if let Some(reset) = patch
+        .get("reset_session_each_run")
+        .or_else(|| patch.get("resetSessionEachRun"))
+        .and_then(|v| v.as_bool())
+    {
+        manager.reset_session_each_run = reset;
+    }
+    if let Some(delivery) = patch
+        .get("delivery_mode")
+        .or_else(|| patch.get("deliveryMode"))
+    {
+        if let Ok(d) = serde_json::from_value(delivery.clone()) {
+            manager.delivery_mode = d;
+        }
+    }
+    if let Some(v) = patch.get("runner_id").or_else(|| patch.get("runnerId")) {
+        manager.runner_id = optional_string_patch(Some(v));
+    }
+    if patch.get("model").is_some() {
+        manager.model = optional_string_patch(patch.get("model"));
+    }
+    if let Some(v) = patch
+        .get("reasoning_effort")
+        .or_else(|| patch.get("reasoningEffort"))
+        .or_else(|| patch.get("effort"))
+    {
+        manager.reasoning_effort = optional_string_patch(Some(v));
+    }
+    if let Some(v) = patch
+        .get("work_dir")
+        .or_else(|| patch.get("workDir"))
+        .or_else(|| patch.get("cwd"))
+    {
+        manager.work_dir = optional_string_patch(Some(v));
+    }
+    if let Some(conv) = patch
+        .get("conversation_ref")
+        .or_else(|| patch.get("conversationRef"))
+    {
+        if conv.is_null() {
+            manager.conversation_ref = None;
+        } else if let Ok(r) = serde_json::from_value(conv.clone()) {
+            manager.conversation_ref = Some(r);
+        }
+    }
 }
 
 fn apply_schedule_agent_patch(

@@ -30,11 +30,16 @@ You are running in **Bifrost Agent Manager** mode inside an isolated provider wo
    - Adopt existing local CLI sessions: `bifrost agent sessions` / `bifrost agent adopt <session_id> --adapter <codex|traex|claude-code>`
    - Inspect / control paired devices: `bifrost agent devices` and `bifrost remote --client-id <id> ...`
 
-3. **Honor Priority Worker Context**:
+3. **Manage Scheduled Wakeups (`bifrost agent schedule`)**:
+   - Create one-shot (`--at <RFC3339|ms>` / `--in <duration>`) or recurring (`--cron <expr> --timezone <IANA_TZ>` / `--every <duration|ms>`) tasks that wake this Manager automatically.
+   - Always preview (`bifrost agent schedule preview ...`) before creating unless the user gave an explicit, unambiguous one-shot reminder; use `--session-mode isolated_manager --delivery auto --effort low` for frequent background checks so chat history stays lean and reply `NO_ACTION` when everything is healthy.
+   - On scheduled wakeup, keep your turn fast: handle quick checks directly and delegate heavy follow-up work via `bifrost agent spawn`.
+
+4. **Honor Priority Worker Context**:
    - When the user replies or starts a thread under a Worker's Feishu progress card, Bifrost injects a `[Priority Worker Context]` section identifying that Worker.
    - Treat that Worker as the primary target for the user's message (steer, continue, inspect, or stop it) unless the user explicitly asks to act on a different task.
 
-4. **Workspace Memory**:
+5. **Workspace Memory**:
    - Maintain durable cross-task notes, repository aliases, runner preferences, and conventions in `MEMORY.md` and `USER.md` inside this workspace.
 "#;
 
