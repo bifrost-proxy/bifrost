@@ -2101,12 +2101,15 @@ async fn handle_task_guide(
     }
 }
 
-async fn handle_task_stop(service: &SharedImGatewayService, task_id: &str) -> Response<BoxBody> {
+pub(super) async fn stop_manager_task_by_id(
+    service: &SharedImGatewayService,
+    task_id: &str,
+) -> Result<(bool, usize, ManagerTask), (StatusCode, String)> {
     let Some(task) = (match service.manager_store.get_task(task_id) {
         Ok(t) => t,
-        Err(error) => return error_response(StatusCode::INTERNAL_SERVER_ERROR, &error),
+        Err(error) => return Err((StatusCode::INTERNAL_SERVER_ERROR, error)),
     }) else {
-        return error_response(StatusCode::NOT_FOUND, "Manager task not found");
+        return Err((StatusCode::NOT_FOUND, "Manager task not found".to_string()));
     };
 
     let _ = request_managed_session_stop(
@@ -2166,12 +2169,19 @@ async fn handle_task_stop(service: &SharedImGatewayService, task_id: &str) -> Re
         .ok()
         .flatten()
         .unwrap_or(task);
-    json_response(&serde_json::json!({
-        "success": true,
-        "aborted": aborted,
-        "clearedQueuedCount": cleared_queued_count,
-        "task": updated,
-    }))
+    Ok((aborted, cleared_queued_count, updated))
+}
+
+async fn handle_task_stop(service: &SharedImGatewayService, task_id: &str) -> Response<BoxBody> {
+    match stop_manager_task_by_id(service, task_id).await {
+        Ok((aborted, cleared_queued_count, updated)) => json_response(&serde_json::json!({
+            "success": true,
+            "aborted": aborted,
+            "clearedQueuedCount": cleared_queued_count,
+            "task": updated,
+        })),
+        Err((status, msg)) => error_response(status, &msg),
+    }
 }
 
 async fn handle_task_retry(
@@ -2641,17 +2651,24 @@ async fn handle_task_ask(
                     "**Worker `{}`（{}）需要你的决策**\n\n{}",
                     task.task_id, task.name, question
                 );
-                let card = crate::im_gateway::feishu::card_action::build_feishu_choice_card(
-                    &markdown,
-                    &crate::im_gateway::feishu::card_action::FeishuChoiceCardBinding {
-                        provider_id: provider.id.clone(),
-                        chat_id: receive_id.to_string(),
-                        chat_type: chat_type.to_string(),
-                        user_id,
-                    },
-                    &choice_options,
-                    now,
-                );
+                let card =
+                    crate::im_gateway::feishu::card_action::build_feishu_choice_card_with_options(
+                        &markdown,
+                        &crate::im_gateway::feishu::card_action::FeishuChoiceCardBinding {
+                            provider_id: provider.id.clone(),
+                            chat_id: if receive_id.starts_with("oc_") {
+                                receive_id.to_string()
+                            } else {
+                                String::new()
+                            },
+                            chat_type: chat_type.to_string(),
+                            user_id,
+                        },
+                        &choice_options,
+                        now,
+                        false,
+                        provider.secret_ref.as_deref(),
+                    );
                 let target = ImTarget {
                     id: format!("worker-choice-{}", task.task_id),
                     provider_id: provider.id.clone(),
@@ -3075,6 +3092,24 @@ async fn handle_adopt_task(
 }
 
 /// Parse `/manager_choice <task_id> <option_index>` emitted by Feishu Choice Card clicks.
+pub(crate) fn parse_task_stop_command(message: &str) -> Option<String> {
+    let mut parts = message.split_whitespace();
+    if !parts.next()?.eq_ignore_ascii_case("/task_stop") {
+        return None;
+    }
+    let task_id = parts.next()?.trim();
+    if parts.next().is_some()
+        || task_id.is_empty()
+        || task_id.len() > 64
+        || !task_id
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-'))
+    {
+        return None;
+    }
+    Some(task_id.to_string())
+}
+
 pub(crate) fn parse_manager_choice_command(message: &str) -> Option<(String, usize)> {
     let mut parts = message.split_whitespace();
     let cmd = parts.next()?;

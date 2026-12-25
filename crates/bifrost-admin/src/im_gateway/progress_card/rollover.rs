@@ -67,6 +67,7 @@ impl FeishuProgressCardSession {
 
         let session_key = self.snapshot.session_key.clone();
         let mut next_snapshot = ImAgentProgressSnapshot::new(session_key, options.initial_message);
+        next_snapshot.action_context = previous_snapshot.action_context.clone();
         if options.preserve_runner_summary {
             next_snapshot.runner = previous_snapshot.runner.clone();
         }
@@ -99,6 +100,7 @@ impl FeishuProgressCardSession {
         if matches!(frozen_snapshot.phase, ImProgressPhase::Running) {
             frozen_snapshot.phase = ImProgressPhase::Finished;
         }
+        frozen_snapshot.action_context = None;
         let freeze_notice = truncate_one_line(options.freeze_notice, 80);
         frozen_snapshot.activity_notice = Some(freeze_notice.clone());
         frozen_snapshot.output = format_frozen_rollover_output(
@@ -182,7 +184,35 @@ impl ImAgentProgressRegistry {
         reply_in_thread: bool,
         activity_notice: Option<&str>,
     ) -> Result<Arc<tokio::sync::Mutex<FeishuProgressCardSession>>> {
+        self.start_feishu_with_routing_and_action_context(
+            session_key,
+            feishu,
+            provider,
+            target,
+            initial_message,
+            reply_to_message_id,
+            reply_in_thread,
+            activity_notice,
+            None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn start_feishu_with_routing_and_action_context(
+        &self,
+        session_key: &str,
+        feishu: Arc<FeishuProvider>,
+        provider: ImProviderConfig,
+        target: ImTarget,
+        initial_message: &str,
+        reply_to_message_id: Option<&str>,
+        reply_in_thread: bool,
+        activity_notice: Option<&str>,
+        action_context: Option<super::ProgressCardActionContext>,
+    ) -> Result<Arc<tokio::sync::Mutex<FeishuProgressCardSession>>> {
         let mut snapshot = ImAgentProgressSnapshot::new(session_key, initial_message);
+        snapshot.action_context = action_context;
         if let Some(notice) = activity_notice
             .map(str::trim)
             .filter(|value| !value.is_empty())

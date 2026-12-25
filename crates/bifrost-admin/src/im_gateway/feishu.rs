@@ -32,6 +32,19 @@ pub(super) use message_content::parse_feishu_message_attachments;
 use message_content::{decode_content, parse_message};
 mod message_read;
 pub use message_read::FeishuFetchedMessage;
+mod chat_ui;
+#[cfg(test)]
+pub(crate) use chat_ui::{
+    build_safe_markdown_fallback_notice, feishu_post_markdown_exceeds_limit,
+    FEISHU_INTERACTIVE_CARD_MAX_BYTES, FEISHU_POST_CONTENT_MAX_BYTES,
+};
+pub(crate) use chat_ui::{
+    feishu_card_exceeds_limit, is_feishu_message_oversize_error, FeishuMarkdownOverflowOptions,
+};
+pub use chat_ui::{
+    format_feishu_chat_ui_error, FeishuChatInfo, FeishuChatTab, FeishuChatTabContent,
+    FeishuChatTopNotice, FeishuPin, FeishuPinListPage,
+};
 
 // ---------------------------------------------------------------------------
 // Constants
@@ -140,11 +153,174 @@ fn build_ping_frame(service_id: i32) -> Vec<u8> {
     frame.encode_to_vec()
 }
 
+const WS_FRAGMENT_TTL: Duration = Duration::from_secs(30);
+const WS_FRAGMENT_MAX_INFLIGHT: usize = 128;
+const WS_FRAGMENT_MAX_PARTS: usize = 64;
+const WS_FRAGMENT_MAX_BYTES: usize = 4 * 1024 * 1024;
+
+struct WsFragmentEntry {
+    parts: Vec<Option<Vec<u8>>>,
+    received: usize,
+    total_bytes: usize,
+    created_at: std::time::Instant,
+}
+
+/// Reassembles multi-frame Feishu WebSocket messages (`sum > 1`) keyed by
+/// `message_id`, enforcing TTL expiry, max in-flight entries, and byte bounds
+/// to prevent memory leaks on dropped/corrupted streams.
+struct WsFragmentAssembler {
+    entries: HashMap<String, WsFragmentEntry>,
+    ttl: Duration,
+    max_inflight: usize,
+}
+
+impl WsFragmentAssembler {
+    fn new() -> Self {
+        Self::with_limits(WS_FRAGMENT_TTL, WS_FRAGMENT_MAX_INFLIGHT)
+    }
+
+    fn with_limits(ttl: Duration, max_inflight: usize) -> Self {
+        Self {
+            entries: HashMap::new(),
+            ttl,
+            max_inflight,
+        }
+    }
+
+    fn evict_expired(&mut self, now: std::time::Instant) {
+        let ttl = self.ttl;
+        self.entries
+            .retain(|_, entry| now.saturating_duration_since(entry.created_at) < ttl);
+    }
+
+    /// Feed a DATA frame into the assembler. Returns:
+    /// - `Ok(Some(bytes))` when a complete payload (single-part or newly
+    ///   completed multi-part) is ready;
+    /// - `Ok(None)` when waiting for additional fragments;
+    /// - `Err(reason)` when the frame's fragment metadata is malformed or
+    ///   exceeds safety limits.
+    fn push(&mut self, frame: &PbFrame) -> std::result::Result<Option<Vec<u8>>, String> {
+        self.push_at(frame, std::time::Instant::now())
+    }
+
+    fn push_at(
+        &mut self,
+        frame: &PbFrame,
+        now: std::time::Instant,
+    ) -> std::result::Result<Option<Vec<u8>>, String> {
+        let sum = get_header_value(&frame.headers, "sum")
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(1);
+        let seq = get_header_value(&frame.headers, "seq")
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(0);
+        let payload = frame.payload.clone().unwrap_or_default();
+
+        if sum <= 1 {
+            return Ok(Some(payload));
+        }
+        if sum > WS_FRAGMENT_MAX_PARTS {
+            return Err(format!(
+                "ws fragment sum={sum} exceeds max {WS_FRAGMENT_MAX_PARTS}"
+            ));
+        }
+        if seq >= sum {
+            return Err(format!("ws fragment seq={seq} out of bounds for sum={sum}"));
+        }
+        let message_id = get_header_value(&frame.headers, "message_id")
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .ok_or_else(|| "ws fragmented frame missing message_id header".to_string())?
+            .to_string();
+
+        self.evict_expired(now);
+        if !self.entries.contains_key(&message_id) && self.entries.len() >= self.max_inflight {
+            if let Some(oldest_key) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, entry)| entry.created_at)
+                .map(|(k, _)| k.clone())
+            {
+                self.entries.remove(&oldest_key);
+            }
+        }
+
+        let entry = self
+            .entries
+            .entry(message_id.clone())
+            .or_insert_with(|| WsFragmentEntry {
+                parts: vec![None; sum],
+                received: 0,
+                total_bytes: 0,
+                created_at: now,
+            });
+        if entry.parts.len() != sum {
+            self.entries.remove(&message_id);
+            return Err(format!(
+                "ws fragment sum mismatch for message_id={message_id}"
+            ));
+        }
+        if entry.parts[seq].is_none() {
+            let next_bytes = entry.total_bytes.saturating_add(payload.len());
+            if next_bytes > WS_FRAGMENT_MAX_BYTES {
+                self.entries.remove(&message_id);
+                return Err(format!(
+                    "ws fragment payload exceeds max {WS_FRAGMENT_MAX_BYTES} bytes"
+                ));
+            }
+            entry.total_bytes = next_bytes;
+            entry.parts[seq] = Some(payload);
+            entry.received += 1;
+        }
+        if entry.received < sum {
+            return Ok(None);
+        }
+        let completed = self
+            .entries
+            .remove(&message_id)
+            .expect("fragment entry present");
+        let mut combined = Vec::with_capacity(completed.total_bytes);
+        for part in completed.parts.into_iter().flatten() {
+            combined.extend_from_slice(&part);
+        }
+        Ok(Some(combined))
+    }
+}
+
+#[cfg(test)]
 fn build_response_frame(original: &PbFrame, success: bool) -> Vec<u8> {
+    build_response_frame_with_payload(original, success, None, None)
+}
+
+fn build_response_frame_with_payload(
+    original: &PbFrame,
+    success: bool,
+    data: Option<&serde_json::Value>,
+    biz_rt_ms: Option<u64>,
+) -> Vec<u8> {
+    use base64::Engine as _;
+
     let code = if success { 200 } else { 500 };
-    let resp_json = serde_json::json!({"code": code}).to_string();
+    let resp_json = match data {
+        Some(value) => {
+            let encoded = base64::engine::general_purpose::STANDARD.encode(value.to_string());
+            serde_json::json!({ "code": code, "data": encoded }).to_string()
+        }
+        None => serde_json::json!({ "code": code }).to_string(),
+    };
 
     let mut resp_frame = original.clone();
+    if let Some(ms) = biz_rt_ms {
+        let ms_str = ms.to_string();
+        if let Some(existing) = resp_frame.headers.iter_mut().find(|h| h.key == "biz_rt") {
+            existing.value = ms_str;
+        } else {
+            resp_frame.headers.push(PbHeader {
+                key: "biz_rt".to_string(),
+                value: ms_str,
+            });
+        }
+    }
     resp_frame.payload = Some(resp_json.into_bytes());
     resp_frame.encode_to_vec()
 }
@@ -243,6 +419,8 @@ pub struct FeishuProvider {
     http: reqwest::Client,
     token_cache: RwLock<HashMap<TokenCacheKey, TokenCache>>,
     bot_identity_cache: RwLock<HashMap<TokenCacheKey, FeishuBotIdentity>>,
+    chat_info_cache: RwLock<HashMap<(String, String), (FeishuChatInfo, u64)>>,
+    message_cache: RwLock<HashMap<(String, String), (FeishuFetchedMessage, u64)>>,
 }
 
 impl Default for FeishuProvider {
@@ -259,6 +437,8 @@ impl FeishuProvider {
             http,
             token_cache: RwLock::new(HashMap::new()),
             bot_identity_cache: RwLock::new(HashMap::new()),
+            chat_info_cache: RwLock::new(HashMap::new()),
+            message_cache: RwLock::new(HashMap::new()),
         }
     }
 
@@ -269,6 +449,18 @@ impl FeishuProvider {
         owner_open_id: &str,
         uuid: &str,
     ) -> Result<FeishuCreatedChat> {
+        self.create_group_chat_with_thread(config, name, owner_open_id, uuid, false)
+            .await
+    }
+
+    pub async fn create_group_chat_with_thread(
+        &self,
+        config: &ImProviderConfig,
+        name: &str,
+        owner_open_id: &str,
+        uuid: &str,
+        thread_mode: bool,
+    ) -> Result<FeishuCreatedChat> {
         let base_url = Self::base_url(config);
         let app_secret = config.secret_ref.as_deref().unwrap_or_default();
         let token = self.get_tenant_token(config, app_secret).await?;
@@ -276,16 +468,20 @@ impl FeishuProvider {
             "{base_url}/im/v1/chats?user_id_type=open_id&set_bot_manager=true&uuid={}",
             urlencoding::encode(uuid)
         );
+        let mut body = serde_json::json!({
+            "name": name,
+            "owner_id": owner_open_id,
+            "chat_mode": "group",
+            "chat_type": "private"
+        });
+        if thread_mode {
+            body["group_message_type"] = serde_json::json!("thread");
+        }
         let response = self
             .http
             .post(&url)
             .header("Authorization", format!("Bearer {token}"))
-            .json(&serde_json::json!({
-                "name": name,
-                "owner_id": owner_open_id,
-                "chat_mode": "group",
-                "chat_type": "private"
-            }))
+            .json(&body)
             .send()
             .await
             .map_err(|error| {
@@ -2103,37 +2299,18 @@ impl FeishuProvider {
     }
 
     /// Resolve the display name for a group that this provider's bot belongs
-    /// to. Message receive events only contain `chat_id`, so initialization
-    /// must enrich the group session through the chat information API.
+    /// to. Delegates to [`Self::fetch_chat_info`] so results share the TTL cache.
     pub async fn fetch_chat_name(
         &self,
         config: &ImProviderConfig,
         chat_id: &str,
     ) -> Result<String> {
-        let base_url = Self::base_url(config);
-        let app_secret = config.secret_ref.as_deref().unwrap_or_default();
-        let token = self.get_tenant_token(config, app_secret).await?;
-        let url = format!(
-            "{base_url}/im/v1/chats/{}?user_id_type=open_id",
-            chat_id.trim()
-        );
-        let response = self
-            .http
-            .get(&url)
-            .header("Authorization", format!("Bearer {token}"))
-            .send()
-            .await
-            .map_err(|error| {
-                bifrost_core::BifrostError::Network(format!(
-                    "fetch Feishu chat information request failed: {error}"
-                ))
-            })?;
-        let value: serde_json::Value = response.json().await.map_err(|error| {
-            bifrost_core::BifrostError::Network(format!(
-                "fetch Feishu chat information response parse failed: {error}"
-            ))
-        })?;
-        parse_feishu_chat_name(&value).map_err(bifrost_core::BifrostError::Network)
+        let info = self.fetch_chat_info(config, chat_id).await?;
+        info.name.ok_or_else(|| {
+            bifrost_core::BifrostError::Network(
+                "fetch Feishu chat information response missing data.name".to_string(),
+            )
+        })
     }
 
     /// Add a reaction emoji to a message.
@@ -2941,28 +3118,12 @@ fn feishu_resource_size_error(resource_kind: &str, max_bytes: u64) -> bifrost_co
     ))
 }
 
+#[cfg(test)]
 fn parse_feishu_chat_name(value: &serde_json::Value) -> std::result::Result<String, String> {
-    let code = value
-        .get("code")
-        .and_then(serde_json::Value::as_i64)
-        .unwrap_or_default();
-    if code != 0 {
-        let message = value
-            .get("msg")
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or_default();
-        return Err(format!(
-            "fetch Feishu chat information failed: code={code}, msg={message}"
-        ));
-    }
-    value
-        .get("data")
-        .and_then(|data| data.get("name"))
-        .and_then(serde_json::Value::as_str)
-        .map(str::trim)
-        .filter(|name| !name.is_empty())
-        .map(str::to_string)
-        .ok_or_else(|| "fetch Feishu chat information response missing data.name".to_string())
+    chat_ui::parse_feishu_chat_info("", value).and_then(|info| {
+        info.name
+            .ok_or_else(|| "fetch Feishu chat information response missing data.name".to_string())
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -3099,6 +3260,65 @@ enum ConnectionLoopResult {
     Disconnected(String),
 }
 
+/// Process one inbound WebSocket DATA frame (`type=event` or `type=card`),
+/// performing `sum > 1` fragment reassembly and returning the encoded response
+/// frame bytes once a complete payload has been handled. Returns `None` while
+/// waiting for additional fragments of a multi-part message.
+fn process_ws_data_frame(
+    frame: &PbFrame,
+    type_val: &str,
+    provider_id: &str,
+    signing_secret: Option<&str>,
+    fragment_assembler: &mut WsFragmentAssembler,
+    sink: &EventSink,
+) -> Option<Vec<u8>> {
+    if !matches!(type_val, "event" | "card") {
+        return None;
+    }
+    let started_at = std::time::Instant::now();
+    let assembled = match fragment_assembler.push(frame) {
+        Ok(Some(bytes)) => Some(bytes),
+        Ok(None) => return None,
+        Err(reason) => {
+            warn!(
+                provider_id,
+                reason = %reason,
+                "dropping malformed fragmented ws frame"
+            );
+            None
+        }
+    };
+    let (success, callback_response) = match assembled {
+        Some(payload) if !payload.is_empty() => match std::str::from_utf8(&payload) {
+            Ok(text) => {
+                let response = card_action::handle_ws_message_with_response(
+                    text,
+                    provider_id,
+                    signing_secret,
+                    sink,
+                );
+                (true, response)
+            }
+            Err(e) => {
+                warn!(provider_id, error = %e, "invalid utf8 in event payload");
+                (false, None)
+            }
+        },
+        Some(_) => {
+            warn!(provider_id, frame_type = %type_val, "DATA frame has empty payload");
+            (false, None)
+        }
+        None => (false, None),
+    };
+    let biz_rt_ms = started_at.elapsed().as_millis() as u64;
+    Some(build_response_frame_with_payload(
+        frame,
+        success,
+        callback_response.as_ref(),
+        Some(biz_rt_ms),
+    ))
+}
+
 async fn run_connection_loop(
     config: &ImProviderConfig,
     app_secret: &str,
@@ -3145,6 +3365,8 @@ async fn run_connection_loop(
     }
 
     let (mut ws_write, mut ws_read) = ws_stream.split();
+    let mut fragment_assembler = WsFragmentAssembler::new();
+    let signing_secret = Some(app_secret).filter(|s| !s.trim().is_empty());
 
     // Track the last moment we observed any server-originated traffic. Used
     // by the silence watchdog below to detect a silently-dead TCP connection
@@ -3221,29 +3443,20 @@ async fn run_connection_loop(
                                         debug!(provider_id = %config.id, "received pong from server");
                                     }
                                 } else if method == 1 {
-                                    // DATA frame
-                                    if type_val == "event" {
-                                        let success = if let Some(ref payload) = frame.payload {
-                                            match std::str::from_utf8(payload) {
-                                                Ok(text) => {
-                                                    card_action::handle_ws_message(text, &config.id, sink);
-                                                    true
-                                                }
-                                                Err(e) => {
-                                                    warn!(provider_id = %config.id, error = %e, "invalid utf8 in event payload");
-                                                    false
-                                                }
-                                            }
-                                        } else {
-                                            warn!(provider_id = %config.id, "DATA frame with type=event but no payload");
-                                            false
-                                        };
-
-                                        // Send response frame back
-                                        let resp = build_response_frame(&frame, success);
-                                        if let Err(e) = ws_write.send(Message::Binary(resp.into())).await {
+                                    // DATA frame (`type=event` or `type=card` for interactive card callbacks)
+                                    if let Some(resp) = process_ws_data_frame(
+                                        &frame,
+                                        &type_val,
+                                        &config.id,
+                                        signing_secret,
+                                        &mut fragment_assembler,
+                                        sink,
+                                    ) {
+                                        if let Err(e) =
+                                            ws_write.send(Message::Binary(resp.into())).await
+                                        {
                                             return ConnectionLoopResult::ConnectedThenDisconnected(
-                                                format!("response send failed: {}", e)
+                                                format!("response send failed: {}", e),
                                             );
                                         }
                                     }
@@ -3302,6 +3515,37 @@ pub const DOC_COMMENT_NOTICE_EVENT_TYPE: &str = "doc.comment.notice";
 pub const BOT_MENU_EVENT_TYPE: &str = "bot.menu";
 pub const MESSAGE_REACTION_CREATED_EVENT_TYPE: &str = "message.reaction.created";
 pub const CHAT_LIFECYCLE_CLEANUP_EVENT_TYPE: &str = "conversation.bot_removed";
+pub const P2P_CHAT_ENTERED_EVENT_TYPE: &str = "conversation.p2p_entered";
+pub const GROUP_MEMBER_ADDED_EVENT_TYPE: &str = "conversation.member_added";
+
+/// Map standard Feishu `application.bot.menu_v6` `event_key` values to real
+/// Bifrost slash commands. Keys already starting with `/` pass through as-is;
+/// unrecognized keys preserve the descriptive menu trigger envelope.
+pub fn map_feishu_bot_menu_event_key(event_key: &str) -> String {
+    let trimmed = event_key.trim();
+    if trimmed.starts_with('/') {
+        return trimmed.to_string();
+    }
+    let normalized = trimmed.to_ascii_lowercase().replace('-', "_");
+    match normalized.as_str() {
+        "status" | "menu_status" | "bifrost_status" => "/status".to_string(),
+        "tasks" | "menu_tasks" | "list_tasks" | "bifrost_tasks" => "/tasks".to_string(),
+        "schedules" | "menu_schedules" | "list_schedules" | "bifrost_schedules" => {
+            "/schedules".to_string()
+        }
+        "model" | "menu_model" | "switch_model" | "bifrost_model" => "/model".to_string(),
+        "effort" | "menu_effort" | "reasoning_effort" | "bifrost_effort" => "/effort".to_string(),
+        "resume" | "menu_resume" | "sessions" | "bifrost_resume" => "/resume".to_string(),
+        "new_session" | "menu_new_session" | "clear" | "reset" | "bifrost_new_session" => {
+            "/resume new".to_string()
+        }
+        "stop" | "menu_stop" | "bifrost_stop" => "/stop".to_string(),
+        "help" | "menu_help" | "bifrost_help" => "/help".to_string(),
+        "pwd" | "menu_pwd" | "bifrost_pwd" => "/pwd".to_string(),
+        "queue" | "menu_queue" | "bifrost_queue" => "/q".to_string(),
+        _ => format!("[飞书机器人自定义菜单触发] event_key=`{trimmed}`"),
+    }
+}
 
 /// Parse synthetic Feishu cloud doc / Base comment destination IDs of the form
 /// `doc:<file_type>:<file_token>:<comment_id>` into `(file_type, file_token, comment_id)`.
@@ -3525,14 +3769,129 @@ fn extract_comment_user_open_id(val: Option<&serde_json::Value>) -> Option<Strin
 
 /// Normalize a raw Feishu event into the unified ImEvent model.
 ///
-/// Handles message receive, bot-added lifecycle, and cloud document/Base comment notice events.
+/// Handles v2 events (message receive, lifecycle, bot menu, reaction, p2p enter,
+/// member join, cloud document/Base comment notices) as well as legacy v1
+/// `p2p_chat_create` payloads (which carry no `header` object).
 pub fn normalize_feishu_event(raw: &serde_json::Value, provider_id: &str) -> Option<ImEvent> {
-    let header = raw.get("header")?;
+    let Some(header) = raw.get("header") else {
+        // Legacy Event 1.0 compatibility: `p2p_chat_create` has no `header`.
+        let event = raw.get("event")?;
+        if event.get("type").and_then(serde_json::Value::as_str) != Some("p2p_chat_create") {
+            return None;
+        }
+        let chat_id = json_non_empty_string(event.get("chat_id"))?;
+        let user = event.get("user").or_else(|| event.get("operator"));
+        let user_open_id = extract_comment_user_open_id(user)?;
+        let user_name = user.and_then(|u| json_non_empty_string(u.get("name")));
+        let event_id = json_non_empty_string(raw.get("uuid"))
+            .unwrap_or_else(|| format!("p2p_chat_create:{chat_id}:{user_open_id}"));
+        let raw_bytes = raw.to_string();
+        let digest_value = digest(&SHA256, raw_bytes.as_bytes());
+        return Some(ImEvent {
+            event_id,
+            provider_id: provider_id.to_string(),
+            provider_type: ImProviderType::Feishu,
+            event_type: P2P_CHAT_ENTERED_EVENT_TYPE.to_string(),
+            source: ImEventSource {
+                chat_id: Some(chat_id),
+                chat_type: Some("p2p".to_string()),
+                user_id: Some(user_open_id),
+                user_name,
+                sender_type: Some("user".to_string()),
+                message_id: None,
+            },
+            message: Some(ImEventMessage {
+                text: String::new(),
+                raw_type: Some("p2p_chat_create".to_string()),
+                raw_content: Some(event.clone()),
+                ..Default::default()
+            }),
+            received_at: current_timestamp_ms(),
+            raw_digest: Some(format!("sha256:{}", hex_encode(digest_value.as_ref()))),
+        });
+    };
     let event_id = header.get("event_id").and_then(|v| v.as_str())?.to_string();
     let event_type_raw = header.get("event_type").and_then(|v| v.as_str())?;
 
     let normalized_event_type = match event_type_raw {
         "im.message.receive_v1" => "message.receive",
+        "im.chat.access_event.bot_p2p_chat_entered_v1" => {
+            let event = raw.get("event")?;
+            let chat_id = json_non_empty_string(event.get("chat_id"))?;
+            let operator_open_id = extract_comment_user_open_id(event.get("operator_id"))?;
+            let raw_bytes = raw.to_string();
+            let digest_value = digest(&SHA256, raw_bytes.as_bytes());
+            return Some(ImEvent {
+                event_id,
+                provider_id: provider_id.to_string(),
+                provider_type: ImProviderType::Feishu,
+                event_type: P2P_CHAT_ENTERED_EVENT_TYPE.to_string(),
+                source: ImEventSource {
+                    chat_id: Some(chat_id),
+                    chat_type: Some("p2p".to_string()),
+                    user_id: Some(operator_open_id),
+                    user_name: None,
+                    sender_type: Some("user".to_string()),
+                    message_id: None,
+                },
+                message: Some(ImEventMessage {
+                    text: String::new(),
+                    raw_type: Some("bot_p2p_chat_entered".to_string()),
+                    raw_content: Some(event.clone()),
+                    create_time: header
+                        .get("create_time")
+                        .and_then(json_u64_from_string_or_number),
+                    ..Default::default()
+                }),
+                received_at: current_timestamp_ms(),
+                raw_digest: Some(format!("sha256:{}", hex_encode(digest_value.as_ref()))),
+            });
+        }
+        "im.chat.member.user.added_v1" => {
+            let event = raw.get("event")?;
+            let chat_id = json_non_empty_string(event.get("chat_id"))?;
+            let first_user = event
+                .get("users")
+                .and_then(serde_json::Value::as_array)
+                .and_then(|users| {
+                    users.iter().find_map(|u| {
+                        let open_id = extract_comment_user_open_id(u.get("user_id"))?;
+                        let name = json_non_empty_string(u.get("name"));
+                        Some((open_id, name))
+                    })
+                });
+            let (first_user_id, first_user_name) = match first_user {
+                Some((id, name)) => (Some(id), name),
+                None => (None, None),
+            };
+            let raw_bytes = raw.to_string();
+            let digest_value = digest(&SHA256, raw_bytes.as_bytes());
+            return Some(ImEvent {
+                event_id,
+                provider_id: provider_id.to_string(),
+                provider_type: ImProviderType::Feishu,
+                event_type: GROUP_MEMBER_ADDED_EVENT_TYPE.to_string(),
+                source: ImEventSource {
+                    chat_id: Some(chat_id),
+                    chat_type: Some("group".to_string()),
+                    user_id: first_user_id,
+                    user_name: first_user_name,
+                    sender_type: Some("user".to_string()),
+                    message_id: None,
+                },
+                message: Some(ImEventMessage {
+                    text: String::new(),
+                    raw_type: Some("member_added".to_string()),
+                    raw_content: Some(event.clone()),
+                    create_time: header
+                        .get("create_time")
+                        .and_then(json_u64_from_string_or_number),
+                    ..Default::default()
+                }),
+                received_at: current_timestamp_ms(),
+                raw_digest: Some(format!("sha256:{}", hex_encode(digest_value.as_ref()))),
+            });
+        }
         "im.chat.member.bot.added_v1" => {
             let event = raw.get("event")?;
             let chat_id = event
@@ -3589,11 +3948,7 @@ pub fn normalize_feishu_event(raw: &serde_json::Value, provider_id: &str) -> Opt
                 operator.and_then(|op| json_non_empty_string(op.get("operator_name")));
             let raw_bytes = raw.to_string();
             let digest_value = digest(&SHA256, raw_bytes.as_bytes());
-            let menu_text = if event_key.starts_with('/') {
-                event_key.clone()
-            } else {
-                format!("[飞书机器人自定义菜单触发] event_key=`{event_key}`")
-            };
+            let menu_text = map_feishu_bot_menu_event_key(&event_key);
             return Some(ImEvent {
                 event_id,
                 provider_id: provider_id.to_string(),
@@ -3647,7 +4002,7 @@ pub fn normalize_feishu_event(raw: &serde_json::Value, provider_id: &str) -> Opt
                 event_type: MESSAGE_REACTION_CREATED_EVENT_TYPE.to_string(),
                 source: ImEventSource {
                     chat_id: None,
-                    chat_type: Some("p2p".to_string()),
+                    chat_type: None,
                     user_id: Some(user_open_id),
                     user_name: None,
                     sender_type: Some("user".to_string()),
@@ -6095,5 +6450,1017 @@ mod tests {
         .unwrap();
         assert_eq!(unknown.text, "[future_widget]");
         assert!(!unknown.text.contains("bar"));
+    }
+
+    #[test]
+    fn ws_response_frame_with_payload_encodes_base64_data_and_biz_rt_header() {
+        use base64::Engine as _;
+
+        let original = PbFrame {
+            seq_id: 7,
+            log_id: 99,
+            service: 3,
+            method: 1,
+            headers: vec![
+                PbHeader {
+                    key: "type".to_string(),
+                    value: "card".to_string(),
+                },
+                PbHeader {
+                    key: "biz_rt".to_string(),
+                    value: "old".to_string(),
+                },
+            ],
+            payload_encoding: None,
+            payload_type: None,
+            payload: Some(b"{}".to_vec()),
+            log_id_new: None,
+        };
+        let toast = serde_json::json!({
+            "toast": { "type": "success", "content": "已切换" }
+        });
+        let encoded = build_response_frame_with_payload(&original, true, Some(&toast), Some(42));
+        let decoded = PbFrame::decode(&*encoded).expect("decode response frame");
+        assert_eq!(get_header_value(&decoded.headers, "biz_rt"), Some("42"));
+        assert_eq!(
+            decoded.headers.iter().filter(|h| h.key == "biz_rt").count(),
+            1
+        );
+        let body: serde_json::Value =
+            serde_json::from_slice(decoded.payload.as_deref().unwrap()).unwrap();
+        assert_eq!(body["code"], 200);
+        let decoded_data = base64::engine::general_purpose::STANDARD
+            .decode(body["data"].as_str().expect("base64 data"))
+            .unwrap();
+        let data_json: serde_json::Value = serde_json::from_slice(&decoded_data).unwrap();
+        assert_eq!(data_json["toast"]["type"], "success");
+        assert_eq!(data_json["toast"]["content"], "已切换");
+
+        // Without payload: compatible `{"code":200}` and appends biz_rt when absent
+        let mut no_rt = original.clone();
+        no_rt.headers.retain(|h| h.key != "biz_rt");
+        let plain = build_response_frame_with_payload(&no_rt, true, None, Some(5));
+        let plain_decoded = PbFrame::decode(&*plain).unwrap();
+        assert_eq!(
+            get_header_value(&plain_decoded.headers, "biz_rt"),
+            Some("5")
+        );
+        let plain_body: serde_json::Value =
+            serde_json::from_slice(plain_decoded.payload.as_deref().unwrap()).unwrap();
+        assert_eq!(plain_body, serde_json::json!({"code": 200}));
+    }
+
+    #[test]
+    fn ws_fragment_assembler_reassembles_out_of_order_and_enforces_ttl_and_limits() {
+        let make_frame = |msg_id: Option<&str>, sum: &str, seq: &str, payload: &[u8]| {
+            let mut headers = vec![
+                PbHeader {
+                    key: "sum".to_string(),
+                    value: sum.to_string(),
+                },
+                PbHeader {
+                    key: "seq".to_string(),
+                    value: seq.to_string(),
+                },
+            ];
+            if let Some(id) = msg_id {
+                headers.push(PbHeader {
+                    key: "message_id".to_string(),
+                    value: id.to_string(),
+                });
+            }
+            PbFrame {
+                seq_id: 1,
+                log_id: 1,
+                service: 1,
+                method: 1,
+                headers,
+                payload_encoding: None,
+                payload_type: None,
+                payload: Some(payload.to_vec()),
+                log_id_new: None,
+            }
+        };
+
+        let mut assembler = WsFragmentAssembler::with_limits(Duration::from_secs(10), 2);
+        let t0 = std::time::Instant::now();
+
+        // Single-part passthrough
+        let single = make_frame(None, "1", "0", b"hello");
+        assert_eq!(
+            assembler.push_at(&single, t0).unwrap(),
+            Some(b"hello".to_vec())
+        );
+
+        // Out-of-order 3-part assembly with duplicate seq
+        assert_eq!(
+            assembler
+                .push_at(&make_frame(Some("m1"), "3", "2", b"world"), t0)
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            assembler
+                .push_at(&make_frame(Some("m1"), "3", "0", b"hello "), t0)
+                .unwrap(),
+            None
+        );
+        // Duplicate seq=0 ignored without corrupting count
+        assert_eq!(
+            assembler
+                .push_at(&make_frame(Some("m1"), "3", "0", b"hello "), t0)
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            assembler
+                .push_at(&make_frame(Some("m1"), "3", "1", b"feishu "), t0)
+                .unwrap(),
+            Some(b"hello feishu world".to_vec())
+        );
+        assert!(assembler.entries.is_empty());
+
+        // TTL expiry evicts stale partial messages
+        assert_eq!(
+            assembler
+                .push_at(&make_frame(Some("stale"), "2", "0", b"part0"), t0)
+                .unwrap(),
+            None
+        );
+        let t_after = t0 + Duration::from_secs(15);
+        assert_eq!(
+            assembler
+                .push_at(&make_frame(Some("fresh"), "2", "0", b"a"), t_after)
+                .unwrap(),
+            None
+        );
+        assert!(!assembler.entries.contains_key("stale"));
+
+        // Capacity bound evicts oldest when max_inflight reached
+        assert_eq!(
+            assembler
+                .push_at(&make_frame(Some("k1"), "2", "0", b"1"), t_after)
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            assembler
+                .push_at(
+                    &make_frame(Some("k2"), "2", "0", b"2"),
+                    t_after + Duration::from_millis(1)
+                )
+                .unwrap(),
+            None
+        );
+        assert_eq!(assembler.entries.len(), 2);
+
+        // Error branches: missing message_id, out-of-bounds seq, sum too large, sum mismatch
+        assert!(assembler
+            .push_at(&make_frame(None, "2", "0", b"x"), t_after)
+            .is_err());
+        assert!(assembler
+            .push_at(&make_frame(Some("bad"), "2", "2", b"x"), t_after)
+            .is_err());
+        assert!(assembler
+            .push_at(&make_frame(Some("bad"), "99", "0", b"x"), t_after)
+            .is_err());
+        assert!(assembler
+            .push_at(&make_frame(Some("k2"), "3", "1", b"x"), t_after)
+            .is_err());
+    }
+
+    #[test]
+    fn feishu_bot_menu_event_keys_and_lifecycle_event_normalizations() {
+        for (key, expected) in [
+            ("status", "/status"),
+            ("menu_status", "/status"),
+            ("tasks", "/tasks"),
+            ("schedules", "/schedules"),
+            ("model", "/model"),
+            ("effort", "/effort"),
+            ("resume", "/resume"),
+            ("new_session", "/resume new"),
+            ("stop", "/stop"),
+            ("help", "/help"),
+            ("pwd", "/pwd"),
+            ("queue", "/q"),
+            ("/status", "/status"),
+        ] {
+            assert_eq!(map_feishu_bot_menu_event_key(key), expected);
+        }
+        assert!(map_feishu_bot_menu_event_key("custom_action").contains("custom_action"));
+
+        // v2 bot_p2p_chat_entered_v1
+        let entered = normalize_feishu_event(
+            &serde_json::json!({
+                "schema": "2.0",
+                "header": {
+                    "event_id": "evt_p2p_enter_1",
+                    "event_type": "im.chat.access_event.bot_p2p_chat_entered_v1",
+                    "create_time": "1710000000000"
+                },
+                "event": {
+                    "chat_id": "oc_p2p_1",
+                    "operator_id": { "open_id": "ou_owner" }
+                }
+            }),
+            "feishu-main",
+        )
+        .expect("normalize p2p entered");
+        assert_eq!(entered.event_type, P2P_CHAT_ENTERED_EVENT_TYPE);
+        assert_eq!(entered.source.chat_id.as_deref(), Some("oc_p2p_1"));
+        assert_eq!(entered.source.chat_type.as_deref(), Some("p2p"));
+        assert_eq!(entered.source.user_id.as_deref(), Some("ou_owner"));
+
+        // Legacy v1 p2p_chat_create (no header)
+        let v1_create = normalize_feishu_event(
+            &serde_json::json!({
+                "uuid": "v1_evt_1",
+                "type": "event_callback",
+                "event": {
+                    "type": "p2p_chat_create",
+                    "chat_id": "oc_p2p_v1",
+                    "user": { "open_id": "ou_owner", "name": "Eden" }
+                }
+            }),
+            "feishu-main",
+        )
+        .expect("normalize v1 p2p_chat_create");
+        assert_eq!(v1_create.event_id, "v1_evt_1");
+        assert_eq!(v1_create.event_type, P2P_CHAT_ENTERED_EVENT_TYPE);
+        assert_eq!(v1_create.source.chat_id.as_deref(), Some("oc_p2p_v1"));
+        assert_eq!(v1_create.source.user_id.as_deref(), Some("ou_owner"));
+        assert_eq!(v1_create.source.user_name.as_deref(), Some("Eden"));
+
+        // v2 user.added_v1
+        let member_added = normalize_feishu_event(
+            &serde_json::json!({
+                "schema": "2.0",
+                "header": {
+                    "event_id": "evt_member_add_1",
+                    "event_type": "im.chat.member.user.added_v1"
+                },
+                "event": {
+                    "chat_id": "oc_group_9",
+                    "users": [
+                        { "user_id": { "open_id": "ou_new_1" }, "name": "Alice" },
+                        { "user_id": { "open_id": "ou_new_2" }, "name": "Bob" }
+                    ]
+                }
+            }),
+            "feishu-main",
+        )
+        .expect("normalize member added");
+        assert_eq!(member_added.event_type, GROUP_MEMBER_ADDED_EVENT_TYPE);
+        assert_eq!(member_added.source.chat_id.as_deref(), Some("oc_group_9"));
+        assert_eq!(member_added.source.user_id.as_deref(), Some("ou_new_1"));
+
+        // reaction.created_v1 no longer hardcodes chat_type="p2p"
+        let reaction = normalize_feishu_event(
+            &serde_json::json!({
+                "schema": "2.0",
+                "header": {
+                    "event_id": "evt_react_none",
+                    "event_type": "im.message.reaction.created_v1"
+                },
+                "event": {
+                    "message_id": "om_bot_1",
+                    "operator_type": "user",
+                    "reaction_type": { "emoji_type": "PIN" },
+                    "user_id": { "open_id": "ou_owner" }
+                }
+            }),
+            "feishu-main",
+        )
+        .expect("normalize reaction");
+        assert_eq!(reaction.source.chat_id, None);
+        assert_eq!(reaction.source.chat_type, None);
+    }
+
+    #[tokio::test]
+    async fn feishu_chat_info_follow_up_ephemeral_thread_group_and_chat_ui_openapis() {
+        use http_body_util::{BodyExt, Full};
+        use hyper::{body::Bytes, service::service_fn, Request, Response};
+        use hyper_util::rt::TokioIo;
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc, Mutex,
+        };
+
+        let chat_info_hits = Arc::new(AtomicUsize::new(0));
+        let msg_fetch_hits = Arc::new(AtomicUsize::new(0));
+        let recorded = Arc::new(Mutex::new(Vec::<(String, String, serde_json::Value)>::new()));
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base_url = format!("http://{addr}/open-apis");
+
+        let hits_chat = Arc::clone(&chat_info_hits);
+        let hits_msg = Arc::clone(&msg_fetch_hits);
+        let rec = Arc::clone(&recorded);
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let hits_chat = Arc::clone(&hits_chat);
+                let hits_msg = Arc::clone(&hits_msg);
+                let rec = Arc::clone(&rec);
+                tokio::spawn(async move {
+                    let io = TokioIo::new(stream);
+                    let _ = hyper::server::conn::http1::Builder::new()
+                        .serve_connection(
+                            io,
+                            service_fn(move |req: Request<hyper::body::Incoming>| {
+                                let hits_chat = Arc::clone(&hits_chat);
+                                let hits_msg = Arc::clone(&hits_msg);
+                                let rec = Arc::clone(&rec);
+                                async move {
+                                    let method = req.method().as_str().to_string();
+                                    let path = req
+                                        .uri()
+                                        .path_and_query()
+                                        .map(|pq| pq.as_str().to_string())
+                                        .unwrap_or_default();
+                                    let body_bytes = req
+                                        .into_body()
+                                        .collect()
+                                        .await
+                                        .map(|c| c.to_bytes())
+                                        .unwrap_or_default();
+                                    let body_json: serde_json::Value =
+                                        serde_json::from_slice(&body_bytes).unwrap_or_default();
+                                    rec.lock().unwrap().push((method.clone(), path.clone(), body_json));
+
+                                    let resp_json = if path.contains("/auth/v3/tenant_access_token") {
+                                        serde_json::json!({"code": 0, "tenant_access_token": "tok_1", "expire": 7200})
+                                    } else if path.contains("/im/v1/chats/oc_group_1?") {
+                                        hits_chat.fetch_add(1, Ordering::SeqCst);
+                                        serde_json::json!({
+                                            "code": 0,
+                                            "data": {
+                                                "chat_id": "oc_group_1",
+                                                "name": "Dev Group",
+                                                "chat_mode": "group",
+                                                "group_message_type": "thread",
+                                                "external": false
+                                            }
+                                        })
+                                    } else if path.contains("/im/v1/chats/oc_topic_1?") {
+                                        serde_json::json!({
+                                            "code": 0,
+                                            "data": {
+                                                "chat_id": "oc_topic_1",
+                                                "name": "Topic Group",
+                                                "chat_mode": "topic",
+                                                "external": true
+                                            }
+                                        })
+                                    } else if path.contains("/im/v1/chats?user_id_type=open_id") {
+                                        serde_json::json!({"code": 0, "data": {"chat_id": "oc_new_thread", "name": "Thread Group"}})
+                                    } else if path.contains("/im/v1/messages/om_fu_ok/push_follow_up") {
+                                        serde_json::json!({"code": 0, "msg": "ok"})
+                                    } else if path.contains("/im/v1/messages/om_fu_230006/push_follow_up") {
+                                        serde_json::json!({"code": 230006, "msg": "not supported"})
+                                    } else if path.contains("/im/v1/messages/om_fu_err/push_follow_up") {
+                                        serde_json::json!({"code": 99999, "msg": "boom"})
+                                    } else if path.ends_with("/ephemeral/v1/send") {
+                                        serde_json::json!({"code": 0, "data": {"message_id": "om_eph_1"}})
+                                    } else if path.ends_with("/ephemeral/v1/delete") {
+                                        serde_json::json!({"code": 0})
+                                    } else if path.contains("/im/v1/messages/om_cached_1") {
+                                        hits_msg.fetch_add(1, Ordering::SeqCst);
+                                        serde_json::json!({
+                                            "code": 0,
+                                            "data": {
+                                                "items": [{
+                                                    "message_id": "om_cached_1",
+                                                    "chat_id": "oc_group_1",
+                                                    "msg_type": "text",
+                                                    "sender": { "id": "cli_test", "sender_type": "app" },
+                                                    "body": { "content": "{\"text\":\"hi\"}" }
+                                                }]
+                                            }
+                                        })
+                                    } else if path.contains("/chat_tabs") {
+                                        serde_json::json!({
+                                            "code": 0,
+                                            "data": {
+                                                "chat_tabs": [{
+                                                    "tab_id": "tab_1",
+                                                    "tab_name": "Docs",
+                                                    "tab_type": "url",
+                                                    "tab_content": { "url": "https://example.com" }
+                                                }]
+                                            }
+                                        })
+                                    } else if path.contains("/top_notice/") {
+                                        serde_json::json!({"code": 0})
+                                    } else if path.contains("/im/v1/pins") && method == "POST" {
+                                        serde_json::json!({"code": 0, "data": {"pin": {"message_id": "om_pin_1", "chat_id": "oc_group_1"}}})
+                                    } else if path.contains("/im/v1/pins/om_pin_admin") && method == "DELETE" {
+                                        serde_json::json!({"code": 232055, "msg": "bot is not group admin"})
+                                    } else if path.contains("/im/v1/pins/") && method == "DELETE" {
+                                        serde_json::json!({"code": 0})
+                                    } else if path.contains("/im/v1/pins?") && method == "GET" {
+                                        serde_json::json!({"code": 0, "data": {"items": [{"message_id": "om_pin_1"}], "has_more": true, "page_token": "pt_2"}})
+                                    } else if path.contains("/menu_tree") && path.contains("oc_ext_err") {
+                                        serde_json::json!({"code": 232033, "msg": "external chat sharing disabled"})
+                                    } else if path.contains("/menu_tree") {
+                                        serde_json::json!({"code": 0, "data": {"menu_tree": {"chat_menu_top_levels": []}}})
+                                    } else if path.contains("/menu_items/") {
+                                        serde_json::json!({"code": 0, "data": {"chat_menu_item": {"id": "mi_1"}}})
+                                    } else {
+                                        serde_json::json!({"code": 0})
+                                    };
+                                    Ok::<_, hyper::Error>(Response::new(Full::new(Bytes::from(
+                                        resp_json.to_string(),
+                                    ))))
+                                }
+                            }),
+                        )
+                        .await;
+                });
+            }
+        });
+
+        let mut config = provider_with_base_url(Some(&base_url));
+        config.secret_ref = Some("secret".to_string());
+        let provider = FeishuProvider::new();
+
+        // 1. fetch_chat_info + TTL cache hit
+        let info = provider
+            .fetch_chat_info(&config, "oc_group_1")
+            .await
+            .unwrap();
+        assert_eq!(info.name.as_deref(), Some("Dev Group"));
+        assert_eq!(info.chat_mode.as_deref(), Some("group"));
+        assert_eq!(info.group_message_type.as_deref(), Some("thread"));
+        assert!(info.supports_ephemeral());
+        let info_cached = provider
+            .fetch_chat_info(&config, "oc_group_1")
+            .await
+            .unwrap();
+        assert_eq!(info_cached, info);
+        assert_eq!(chat_info_hits.load(Ordering::SeqCst), 1);
+
+        let topic_info = provider
+            .fetch_chat_info(&config, "oc_topic_1")
+            .await
+            .unwrap();
+        assert!(!topic_info.supports_ephemeral());
+        assert!(topic_info.external);
+
+        // 2. create_group_chat_with_thread sends group_message_type="thread"
+        let created = provider
+            .create_group_chat_with_thread(&config, "Thread Group", "ou_owner", "u-1", true)
+            .await
+            .unwrap();
+        assert_eq!(created.chat_id, "oc_new_thread");
+
+        // 3. push_follow_up clamps to 3, ignores 230006, errors on 99999, no-ops empty
+        provider
+            .push_follow_up(
+                &config,
+                "om_fu_ok",
+                &["a".into(), "b".into(), "c".into(), "d".into()],
+            )
+            .await
+            .unwrap();
+        provider
+            .push_follow_up(&config, "om_fu_230006", &["a".into()])
+            .await
+            .unwrap();
+        assert!(provider
+            .push_follow_up(&config, "om_fu_err", &["a".into()])
+            .await
+            .is_err());
+        provider
+            .push_follow_up(&config, "om_fu_ok", &[])
+            .await
+            .unwrap();
+
+        // 4. send_ephemeral_card & delete_ephemeral_card
+        let eph = provider
+            .send_ephemeral_card(
+                &config,
+                "oc_group_1",
+                "ou_owner",
+                serde_json::json!({"schema":"2.0","header":{"title":{"content":"x"}},"body":{"elements":[]}}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(eph.message_id.as_deref(), Some("om_eph_1"));
+        provider
+            .delete_ephemeral_card(&config, "om_eph_1")
+            .await
+            .unwrap();
+
+        // 5. fetch_message_cached caches hit
+        let m1 = provider
+            .fetch_message_cached(&config, "om_cached_1")
+            .await
+            .unwrap();
+        let m2 = provider
+            .fetch_message_cached(&config, "om_cached_1")
+            .await
+            .unwrap();
+        assert_eq!(m1.chat_id, "oc_group_1");
+        assert_eq!(m2.sender_id, "cli_test");
+        assert_eq!(msg_fetch_hits.load(Ordering::SeqCst), 1);
+
+        // 6. chat_tabs / top_notice / pins / menu_tree + error degradation
+        let tab = FeishuChatTab {
+            tab_id: Some("tab_1".to_string()),
+            tab_name: Some("Docs".to_string()),
+            tab_type: "url".to_string(),
+            tab_content: Some(FeishuChatTabContent {
+                url: Some("https://example.com".to_string()),
+                doc: None,
+                meeting_minute: None,
+                task: None,
+            }),
+            tab_config: None,
+        };
+        assert_eq!(
+            provider
+                .list_chat_tabs(&config, "oc_group_1")
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            provider
+                .create_chat_tabs(&config, "oc_group_1", std::slice::from_ref(&tab))
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            provider
+                .update_chat_tabs(&config, "oc_group_1", &[tab])
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            provider
+                .delete_chat_tabs(&config, "oc_group_1", &["tab_1".to_string()])
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            provider
+                .sort_chat_tabs(&config, "oc_group_1", &["tab_1".to_string()])
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+
+        provider
+            .put_top_notice(
+                &config,
+                "oc_group_1",
+                &[FeishuChatTopNotice {
+                    action_type: "1".to_string(),
+                    message_id: Some("om_1".to_string()),
+                }],
+            )
+            .await
+            .unwrap();
+        provider
+            .delete_top_notice(&config, "oc_group_1")
+            .await
+            .unwrap();
+
+        let pin = provider.create_pin(&config, "om_pin_1").await.unwrap();
+        assert_eq!(pin.message_id, "om_pin_1");
+        let pins = provider
+            .list_pins(
+                &config,
+                "oc_group_1",
+                Some("1"),
+                Some("2"),
+                Some(20),
+                Some("pt_1"),
+            )
+            .await
+            .unwrap();
+        assert_eq!(pins.items.len(), 1);
+        assert!(pins.has_more);
+        assert_eq!(pins.page_token.as_deref(), Some("pt_2"));
+        provider.delete_pin(&config, "om_pin_1").await.unwrap();
+
+        // Error code 232055 -> admin role hint
+        let admin_err = provider
+            .delete_pin(&config, "om_pin_admin")
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(admin_err.contains("群管理员"), "{admin_err}");
+
+        // menu_tree + error code 232033 -> external group hint
+        assert!(provider
+            .get_chat_menu_tree(&config, "oc_group_1")
+            .await
+            .unwrap()
+            .is_object());
+        assert!(provider
+            .create_chat_menu_tree(&config, "oc_group_1", &serde_json::json!({}))
+            .await
+            .unwrap()
+            .is_object());
+        assert!(provider
+            .delete_chat_menu_tree(&config, "oc_group_1", &["tl_1".to_string()])
+            .await
+            .unwrap()
+            .is_object());
+        assert!(provider
+            .sort_chat_menu_tree(&config, "oc_group_1", &["tl_1".to_string()])
+            .await
+            .unwrap()
+            .is_object());
+        assert_eq!(
+            provider
+                .patch_chat_menu_item(
+                    &config,
+                    "oc_group_1",
+                    "mi_1",
+                    &["NAME".to_string()],
+                    &serde_json::json!({"name": "New"}),
+                )
+                .await
+                .unwrap()["id"],
+            "mi_1"
+        );
+        let ext_err = provider
+            .get_chat_menu_tree(&config, "oc_ext_err")
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(ext_err.contains("外部群"), "{ext_err}");
+
+        // Verify request bodies for create_group_chat_with_thread and push_follow_up clamping
+        {
+            let calls = recorded.lock().unwrap();
+            let create_call = calls
+                .iter()
+                .find(|(m, p, _)| m == "POST" && p.contains("/im/v1/chats?user_id_type=open_id"))
+                .expect("create group call");
+            assert_eq!(create_call.2["group_message_type"], "thread");
+            let fu_call = calls
+                .iter()
+                .find(|(_, p, _)| p.contains("om_fu_ok/push_follow_up"))
+                .expect("follow up call");
+            assert_eq!(fu_call.2["follow_ups"].as_array().unwrap().len(), 3);
+            let eph_call = calls
+                .iter()
+                .find(|(_, p, _)| p.ends_with("/ephemeral/v1/send"))
+                .expect("ephemeral call");
+            assert!(eph_call.2["card"].get("header").is_none());
+        }
+
+        // Edge-case guards & error formatting coverage
+        assert!(provider.fetch_chat_info(&config, " ").await.is_err());
+        assert!(provider
+            .send_ephemeral_card(&config, "", "ou_1", serde_json::json!({}))
+            .await
+            .is_err());
+        provider.delete_ephemeral_card(&config, " ").await.unwrap();
+        provider
+            .push_follow_up(&config, " ", &["x".to_string()])
+            .await
+            .unwrap();
+        provider
+            .push_follow_up(&config, "om_fu_ok", &["长".repeat(120)])
+            .await
+            .unwrap();
+        assert!(format_feishu_chat_ui_error("op", 99991672, "no scope")
+            .to_string()
+            .contains("Scope"));
+        assert!(format_feishu_chat_ui_error("op", 12345, "other")
+            .to_string()
+            .contains("code=12345"));
+
+        server.abort();
+    }
+
+    #[test]
+    fn process_ws_data_frame_handles_fragmented_card_callbacks_and_error_paths() {
+        use base64::Engine as _;
+
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let sink = EventSink::from(tx);
+        let mut assembler = WsFragmentAssembler::new();
+        let secret = "ws-secret";
+        let now = current_timestamp_ms();
+        let sig = card_action::compute_card_action_signature(
+            secret,
+            "feishu-main",
+            "oc_1",
+            "p2p",
+            "ou_1",
+            "/stop",
+            now + 60_000,
+            false,
+            None,
+        );
+        let card_json = serde_json::json!({
+            "schema": "2.0",
+            "header": { "event_id": "evt_ws_card", "event_type": "card.action.trigger" },
+            "event": {
+                "operator": { "open_id": "ou_1" },
+                "action": {
+                    "tag": "button",
+                    "value": {
+                        "bifrostAction": "slash_choice",
+                        "providerId": "feishu-main",
+                        "chatId": "oc_1",
+                        "chatType": "p2p",
+                        "userId": "ou_1",
+                        "command": "/stop",
+                        "expiresAtMs": now + 60_000,
+                        "sig": sig
+                    }
+                },
+                "context": { "open_message_id": "om_card_1", "open_chat_id": "oc_1" }
+            }
+        })
+        .to_string();
+        let mid = card_json.len() / 2;
+        let part0 = PbFrame {
+            seq_id: 1,
+            log_id: 1,
+            service: 1,
+            method: 1,
+            headers: vec![
+                PbHeader {
+                    key: "type".into(),
+                    value: "card".into(),
+                },
+                PbHeader {
+                    key: "message_id".into(),
+                    value: "frag_1".into(),
+                },
+                PbHeader {
+                    key: "sum".into(),
+                    value: "2".into(),
+                },
+                PbHeader {
+                    key: "seq".into(),
+                    value: "0".into(),
+                },
+            ],
+            payload_encoding: None,
+            payload_type: None,
+            payload: Some(card_json.as_bytes()[..mid].to_vec()),
+            log_id_new: None,
+        };
+        assert!(process_ws_data_frame(
+            &part0,
+            "card",
+            "feishu-main",
+            Some(secret),
+            &mut assembler,
+            &sink,
+        )
+        .is_none());
+
+        let part1 = PbFrame {
+            headers: vec![
+                PbHeader {
+                    key: "type".into(),
+                    value: "card".into(),
+                },
+                PbHeader {
+                    key: "message_id".into(),
+                    value: "frag_1".into(),
+                },
+                PbHeader {
+                    key: "sum".into(),
+                    value: "2".into(),
+                },
+                PbHeader {
+                    key: "seq".into(),
+                    value: "1".into(),
+                },
+            ],
+            payload: Some(card_json.as_bytes()[mid..].to_vec()),
+            ..part0.clone()
+        };
+        let resp_bytes = process_ws_data_frame(
+            &part1,
+            "card",
+            "feishu-main",
+            Some(secret),
+            &mut assembler,
+            &sink,
+        )
+        .expect("assembled response frame");
+        let resp_frame = PbFrame::decode(&*resp_bytes).unwrap();
+        assert!(get_header_value(&resp_frame.headers, "biz_rt").is_some());
+        let resp_json: serde_json::Value =
+            serde_json::from_slice(resp_frame.payload.as_deref().unwrap()).unwrap();
+        assert_eq!(resp_json["code"], 200);
+        let data_bytes = base64::engine::general_purpose::STANDARD
+            .decode(resp_json["data"].as_str().unwrap())
+            .unwrap();
+        let data_val: serde_json::Value = serde_json::from_slice(&data_bytes).unwrap();
+        assert_eq!(data_val["toast"]["type"], "info");
+        assert_eq!(rx.try_recv().unwrap().message.unwrap().text, "/stop");
+
+        // Non-event/card type returns None
+        assert!(process_ws_data_frame(
+            &part0,
+            "other",
+            "feishu-main",
+            Some(secret),
+            &mut assembler,
+            &sink,
+        )
+        .is_none());
+
+        // Empty payload -> code 500
+        let empty = PbFrame {
+            headers: vec![PbHeader {
+                key: "type".into(),
+                value: "event".into(),
+            }],
+            payload: Some(Vec::new()),
+            ..part0.clone()
+        };
+        let empty_resp = process_ws_data_frame(
+            &empty,
+            "event",
+            "feishu-main",
+            Some(secret),
+            &mut assembler,
+            &sink,
+        )
+        .unwrap();
+        let empty_body: serde_json::Value = serde_json::from_slice(
+            PbFrame::decode(&*empty_resp)
+                .unwrap()
+                .payload
+                .as_deref()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(empty_body["code"], 500);
+
+        // Invalid UTF-8 -> code 500
+        let bad_utf8 = PbFrame {
+            payload: Some(vec![0xff, 0xfe]),
+            ..empty.clone()
+        };
+        let utf8_resp = process_ws_data_frame(
+            &bad_utf8,
+            "event",
+            "feishu-main",
+            Some(secret),
+            &mut assembler,
+            &sink,
+        )
+        .unwrap();
+        let utf8_body: serde_json::Value = serde_json::from_slice(
+            PbFrame::decode(&*utf8_resp)
+                .unwrap()
+                .payload
+                .as_deref()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(utf8_body["code"], 500);
+
+        // Malformed fragment (sum=2, no message_id) -> code 500
+        let malformed = PbFrame {
+            headers: vec![
+                PbHeader {
+                    key: "type".into(),
+                    value: "event".into(),
+                },
+                PbHeader {
+                    key: "sum".into(),
+                    value: "2".into(),
+                },
+            ],
+            payload: Some(b"abc".to_vec()),
+            ..part0
+        };
+        let mal_resp = process_ws_data_frame(
+            &malformed,
+            "event",
+            "feishu-main",
+            Some(secret),
+            &mut assembler,
+            &sink,
+        )
+        .unwrap();
+        let mal_body: serde_json::Value = serde_json::from_slice(
+            PbFrame::decode(&*mal_resp)
+                .unwrap()
+                .payload
+                .as_deref()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(mal_body["code"], 500);
+    }
+
+    #[test]
+    fn feishu_overflow_helpers_detect_limits_errors_and_preserve_markdown_syntax() {
+        assert!(!feishu_post_markdown_exceeds_limit("短文本"));
+        assert!(feishu_post_markdown_exceeds_limit(
+            &"中".repeat(FEISHU_POST_CONTENT_MAX_BYTES)
+        ));
+        assert!(!feishu_card_exceeds_limit(&serde_json::json!({"a": 1})));
+        assert!(feishu_card_exceeds_limit(&serde_json::json!({
+            "big": "x".repeat(FEISHU_INTERACTIVE_CARD_MAX_BYTES + 128)
+        })));
+
+        assert!(is_feishu_message_oversize_error(
+            &bifrost_core::BifrostError::Network(
+                "feishu send error: code=230025, msg=limit".into()
+            )
+        ));
+        assert!(is_feishu_message_oversize_error(
+            &bifrost_core::BifrostError::Network("feishu card code=200860".into())
+        ));
+        assert!(is_feishu_message_oversize_error(
+            &bifrost_core::BifrostError::Network(
+                "feishu reply error: code=230001, msg=content length exceeds limit".into()
+            )
+        ));
+        assert!(!is_feishu_message_oversize_error(
+            &bifrost_core::BifrostError::Network(
+                "feishu send error: code=99991663, msg=token".into()
+            )
+        ));
+
+        // Safe fallback never splits a Markdown table or leaves an unclosed code fence
+        let mut with_table = String::from("标题说明\n\n");
+        with_table.push_str(&"正文段落。".repeat(300));
+        with_table.push_str("\n\n| A | B |\n| --- | --- |\n");
+        for i in 0..100 {
+            with_table.push_str(&format!("| row-{i} | {} |\n", "x".repeat(80)));
+        }
+        let degraded = build_safe_markdown_fallback_notice(&with_table, "report.md", "denied");
+        assert!(degraded.contains("标题说明"));
+        assert!(degraded.contains("report.md"));
+        assert!(!degraded.contains("| A | B |"));
+
+        let mut with_fence = String::from("```rust\n");
+        with_fence.push_str(&"let x = 1;\n".repeat(600));
+        with_fence.push_str("```\n");
+        let fenced_degraded = build_safe_markdown_fallback_notice(&with_fence, "code.md", "err");
+        assert_eq!(fenced_degraded.matches("```").count() % 2, 0);
+
+        let mut immediate_table = String::from("| H1 | H2 |\n| --- | --- |\n");
+        for i in 0..100 {
+            immediate_table.push_str(&format!("| k{i} | {} |\n", "v".repeat(80)));
+        }
+        let table_only_degraded =
+            build_safe_markdown_fallback_notice(&immediate_table, "only-table.md", "denied");
+        assert!(table_only_degraded.starts_with("⚠️ 完整内容超过飞书单条消息上限"));
+        assert!(!table_only_degraded.contains("| H1 |"));
+    }
+
+    #[tokio::test]
+    async fn chat_ui_and_ephemeral_apis_report_network_errors_cleanly() {
+        let mut unreachable = provider_with_base_url(Some("http://127.0.0.1:9/open-apis"));
+        unreachable.secret_ref = Some("secret".to_string());
+        let provider = FeishuProvider::new();
+        let cache_key = FeishuProvider::token_cache_key(
+            FeishuProvider::base_url(&unreachable),
+            unreachable.app_id.as_deref().unwrap(),
+            "secret",
+        );
+        provider.token_cache.write().insert(
+            cache_key,
+            TokenCache {
+                token: "cached".to_string(),
+                expires_at: u64::MAX,
+            },
+        );
+        assert!(provider
+            .push_follow_up(&unreachable, "om_1", &["hi".to_string()])
+            .await
+            .is_err());
+        assert!(provider
+            .send_ephemeral_card(&unreachable, "oc_1", "ou_1", serde_json::json!({}))
+            .await
+            .is_err());
+        assert!(provider
+            .delete_ephemeral_card(&unreachable, "om_1")
+            .await
+            .is_err());
+        assert!(provider.list_chat_tabs(&unreachable, "oc_1").await.is_err());
+        assert!(provider.create_pin(&unreachable, "om_1").await.is_err());
     }
 }

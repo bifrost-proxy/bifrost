@@ -1236,6 +1236,123 @@ impl ImGroupContextStore {
         Ok(())
     }
 
+    /// Persist or refresh the P2P `chat_id` (`oc_...`) associated with a user's
+    /// `open_id` (`ou_...`) under a Feishu provider so `application.bot.menu_v6`
+    /// events (which omit `chat_id`) can reliably resolve the P2P chat.
+    pub fn upsert_feishu_p2p_chat(
+        &self,
+        provider_id: &str,
+        open_id: &str,
+        chat_id: &str,
+        now: u64,
+    ) -> Result<(), String> {
+        let provider_id = provider_id.trim();
+        let open_id = open_id.trim();
+        let chat_id = chat_id.trim();
+        if provider_id.is_empty() || open_id.is_empty() || chat_id.is_empty() {
+            return Ok(());
+        }
+        let connection = self.connection.lock();
+        connection
+            .execute(
+                "INSERT INTO im_feishu_p2p_chats (provider_id, open_id, chat_id, updated_at)
+                 VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT(provider_id, open_id) DO UPDATE SET
+                    chat_id = excluded.chat_id,
+                    updated_at = excluded.updated_at",
+                params![provider_id, open_id, chat_id, now],
+            )
+            .map_err(|error| format!("upsert Feishu p2p chat cache: {error}"))?;
+        Ok(())
+    }
+
+    pub fn feishu_p2p_chat_id(
+        &self,
+        provider_id: &str,
+        open_id: &str,
+    ) -> Result<Option<String>, String> {
+        let provider_id = provider_id.trim();
+        let open_id = open_id.trim();
+        if provider_id.is_empty() || open_id.is_empty() {
+            return Ok(None);
+        }
+        let connection = self.connection.lock();
+        connection
+            .query_row(
+                "SELECT chat_id FROM im_feishu_p2p_chats WHERE provider_id = ?1 AND open_id = ?2",
+                params![provider_id, open_id],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()
+            .map_err(|error| format!("read Feishu p2p chat cache: {error}"))
+    }
+
+    /// Atomically claim a welcome-card send slot for `(provider_id, chat_id, user_id)`
+    /// if no welcome card was sent within `cooldown_ms`. Returns `Ok(true)` when
+    /// claimed and `Ok(false)` when suppressed by cooldown.
+    pub fn try_claim_welcome_cooldown(
+        &self,
+        provider_id: &str,
+        chat_id: &str,
+        user_id: &str,
+        cooldown_ms: u64,
+        now: u64,
+    ) -> Result<bool, String> {
+        let provider_id = provider_id.trim();
+        let chat_id = chat_id.trim();
+        let user_id = user_id.trim();
+        if provider_id.is_empty() || chat_id.is_empty() || user_id.is_empty() {
+            return Ok(false);
+        }
+        let mut connection = self.connection.lock();
+        let tx = connection
+            .transaction()
+            .map_err(|error| format!("begin welcome cooldown transaction: {error}"))?;
+        let last_sent_at: Option<u64> = tx
+            .query_row(
+                "SELECT last_sent_at FROM im_feishu_welcome_cooldowns
+                 WHERE provider_id = ?1 AND chat_id = ?2 AND user_id = ?3",
+                params![provider_id, chat_id, user_id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|error| format!("read Feishu welcome cooldown: {error}"))?;
+        if let Some(last) = last_sent_at {
+            if now.saturating_sub(last) < cooldown_ms {
+                return Ok(false);
+            }
+        }
+        tx.execute(
+            "INSERT INTO im_feishu_welcome_cooldowns (provider_id, chat_id, user_id, last_sent_at)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(provider_id, chat_id, user_id) DO UPDATE SET
+                last_sent_at = excluded.last_sent_at",
+            params![provider_id, chat_id, user_id, now],
+        )
+        .map_err(|error| format!("write Feishu welcome cooldown: {error}"))?;
+        tx.commit()
+            .map_err(|error| format!("commit Feishu welcome cooldown: {error}"))?;
+        Ok(true)
+    }
+
+    pub fn feishu_welcome_last_sent_at(
+        &self,
+        provider_id: &str,
+        chat_id: &str,
+        user_id: &str,
+    ) -> Result<Option<u64>, String> {
+        let connection = self.connection.lock();
+        connection
+            .query_row(
+                "SELECT last_sent_at FROM im_feishu_welcome_cooldowns
+                 WHERE provider_id = ?1 AND chat_id = ?2 AND user_id = ?3",
+                params![provider_id.trim(), chat_id.trim(), user_id.trim()],
+                |row| row.get::<_, u64>(0),
+            )
+            .optional()
+            .map_err(|error| format!("read Feishu welcome cooldown timestamp: {error}"))
+    }
+
     fn update_turn_status(
         &self,
         turn_id: &str,
@@ -1455,7 +1572,9 @@ fn classify_slash(message: &str, session_busy: bool) -> GroupMessageDisposition 
             command: message.to_string(),
             reset_context: true,
         },
-        "/help" | "/status" | "/stop" | "/q" | "/pwd" if rest.is_empty() => {
+        "/help" | "/status" | "/stop" | "/q" | "/pwd" | "/tasks" | "/schedules"
+            if rest.is_empty() =>
+        {
             GroupMessageDisposition::SystemCommand {
                 command: message.to_string(),
                 reset_context: false,
@@ -1661,6 +1780,20 @@ fn init_schema(connection: &Connection) -> Result<(), String> {
                 created_at INTEGER NOT NULL,
                 updated_at INTEGER NOT NULL,
                 PRIMARY KEY(provider_id, chat_id, feishu_thread_id)
+             );
+             CREATE TABLE IF NOT EXISTS im_feishu_p2p_chats (
+                provider_id TEXT NOT NULL,
+                open_id TEXT NOT NULL,
+                chat_id TEXT NOT NULL,
+                updated_at INTEGER NOT NULL,
+                PRIMARY KEY(provider_id, open_id)
+             );
+             CREATE TABLE IF NOT EXISTS im_feishu_welcome_cooldowns (
+                provider_id TEXT NOT NULL,
+                chat_id TEXT NOT NULL,
+                user_id TEXT NOT NULL,
+                last_sent_at INTEGER NOT NULL,
+                PRIMARY KEY(provider_id, chat_id, user_id)
              );",
         )
         .map_err(|error| format!("initialize group context schema: {error}"))?;

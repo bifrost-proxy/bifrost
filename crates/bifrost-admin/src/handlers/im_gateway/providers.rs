@@ -845,14 +845,13 @@ async fn maybe_create_pending_feishu_setup_provider(
     payload["app_id"] = serde_json::Value::String(app_id);
     payload["app_secret"] = serde_json::Value::String(app_secret);
     payload["base_url"] = serde_json::Value::String(pending.brand.provider_base_url().to_string());
-    if payload
-        .get("owner_open_id")
-        .and_then(|value| value.as_str())
-        .is_none_or(|value| value.trim().is_empty())
+    if let Some(owner) = pending
+        .owner_open_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
     {
-        if let Some(owner) = pending.owner_open_id.as_deref() {
-            payload["owner_open_id"] = serde_json::Value::String(owner.to_string());
-        }
+        payload["owner_open_id"] = serde_json::Value::String(owner.to_string());
     }
     let config = parse_feishu_setup_provider_payload(payload)?;
     let provider_id = config.id.clone();
@@ -997,14 +996,13 @@ pub(super) async fn handle_provider_feishu_setup_create_provider(
     payload["app_id"] = serde_json::Value::String(app_id);
     payload["app_secret"] = serde_json::Value::String(app_secret);
     payload["base_url"] = serde_json::Value::String(pending.brand.provider_base_url().to_string());
-    if payload
-        .get("owner_open_id")
-        .and_then(|value| value.as_str())
-        .is_none_or(|value| value.trim().is_empty())
+    if let Some(owner) = pending
+        .owner_open_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
     {
-        if let Some(owner) = pending.owner_open_id.as_deref() {
-            payload["owner_open_id"] = serde_json::Value::String(owner.to_string());
-        }
+        payload["owner_open_id"] = serde_json::Value::String(owner.to_string());
     }
     let mut config = match parse_provider_create_payload(payload) {
         Ok(v) => v,

@@ -288,9 +288,33 @@ pub(super) async fn start_worker_feishu_progress_card(
     };
     let card_title = worker_progress_card_title(task);
     let (reply_to_message_id, reply_in_thread) = resolve_worker_card_thread_routing(task);
+    let action_context = provider
+        .owner_open_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .map(|owner_open_id| {
+            let is_group = task.parent_session_key.contains(":group:");
+            crate::im_gateway::progress_card::ProgressCardActionContext {
+                provider_id: provider.id.clone(),
+                chat_id: if receive_id.starts_with("oc_") {
+                    receive_id.to_string()
+                } else {
+                    String::new()
+                },
+                chat_type: if is_group {
+                    "group".to_string()
+                } else {
+                    "p2p".to_string()
+                },
+                user_id: owner_open_id.to_string(),
+                signing_secret: provider.secret_ref.clone(),
+                worker_task_id: Some(task.task_id.clone()),
+            }
+        });
     let start_result = service
         .progress_registry
-        .start_feishu_with_routing(
+        .start_feishu_with_routing_and_action_context(
             &task.worker_session_key,
             feishu,
             provider.clone(),
@@ -299,6 +323,7 @@ pub(super) async fn start_worker_feishu_progress_card(
             reply_to_message_id.as_deref(),
             reply_in_thread,
             activity_notice,
+            action_context,
         )
         .await;
     match start_result {

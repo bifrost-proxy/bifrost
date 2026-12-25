@@ -218,16 +218,10 @@ pub(super) async fn send_feishu_choice_card(
     options: Vec<crate::im_gateway::feishu::card_action::FeishuChoiceCardOption>,
     message_log_store: &Arc<ImMessageLogStore>,
 ) -> bool {
-    if provider.provider_type != ImProviderType::Feishu || client.feishu().is_none() {
+    if provider.provider_type != ImProviderType::Feishu {
         return false;
     }
-    let Some(chat_id) = event
-        .source
-        .chat_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-    else {
+    let Some(feishu) = client.feishu() else {
         return false;
     };
     let Some(user_id) = event
@@ -247,17 +241,94 @@ pub(super) async fn send_feishu_choice_card(
     } else {
         "p2p"
     };
+    let chat_id = event
+        .source
+        .chat_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    // Group choice cards require a real `chat_id`. P2P choice cards (e.g.
+    // `application.bot.menu_v6` before `p2p_chat_id` is cached) may fall back
+    // to `receive_id_type="open_id"` with `binding.chat_id = ""`.
+    if chat_type == "group" && chat_id.is_none() {
+        return false;
+    }
     let binding = crate::im_gateway::feishu::card_action::FeishuChoiceCardBinding {
         provider_id: provider.id.clone(),
-        chat_id: chat_id.to_string(),
+        chat_id: chat_id.unwrap_or_default().to_string(),
         chat_type: chat_type.to_string(),
         user_id: user_id.to_string(),
     };
-    let card = crate::im_gateway::feishu::card_action::build_feishu_choice_card(
+    let signing_secret = provider.secret_ref.as_deref();
+
+    // P0-3: In standard and thread-style Feishu groups (`chat_mode != "topic"`),
+    // prefer sending an ephemeral card visible only to the triggering user to
+    // prevent configuration card spam. Pure `topic` groups and API failures
+    // gracefully fall back to a regular card reply.
+    if chat_type == "group" {
+        if let Some(group_chat_id) = chat_id {
+            if feishu_group_allows_ephemeral(&feishu, provider, group_chat_id).await {
+                let ephemeral_card =
+                    crate::im_gateway::feishu::card_action::build_feishu_choice_card_with_options(
+                        markdown,
+                        &binding,
+                        &options,
+                        now_ms(),
+                        true,
+                        signing_secret,
+                    );
+                match feishu
+                    .send_ephemeral_card(provider, group_chat_id, user_id, ephemeral_card)
+                    .await
+                {
+                    Ok(res) => {
+                        let log = ImMessageLog {
+                            id: uuid_short(),
+                            provider_id: provider.id.clone(),
+                            direction: MessageDirection::Outbound,
+                            status: MessageStatus::Success,
+                            timestamp: now_ms(),
+                            target_id: Some(group_chat_id.to_string()),
+                            target_name: Some("Agent Choice (Ephemeral)".to_string()),
+                            message_id: res.message_id,
+                            msg_type: Some("ephemeral_interactive".to_string()),
+                            content_preview: Some(truncate_str(markdown, 200)),
+                            content: Some(markdown.to_string()),
+                            trigger: Some("agent_choice".to_string()),
+                            error: None,
+                            sender_open_id: Some(user_id.to_string()),
+                            event_id: Some(event.event_id.clone()),
+                            reaction_added: None,
+                        };
+                        if let Err(error) = message_log_store.add(log) {
+                            error!(
+                                error = %error,
+                                "failed to store Feishu ephemeral choice card outbound message log"
+                            );
+                        }
+                        return true;
+                    }
+                    Err(error) => {
+                        debug!(
+                            provider_id = %provider.id,
+                            chat_id = group_chat_id,
+                            user_id,
+                            error = %error,
+                            "Feishu ephemeral choice card failed; falling back to normal group choice card"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    let card = crate::im_gateway::feishu::card_action::build_feishu_choice_card_with_options(
         markdown,
         &binding,
         &options,
         now_ms(),
+        false,
+        signing_secret,
     );
     let Some(target) = build_agent_reply_target(
         provider,
@@ -472,11 +543,15 @@ pub(super) async fn send_user_input_choice_card(
                 },
             )
             .collect();
-        crate::im_gateway::feishu::card_action::build_feishu_choice_card(
+        crate::im_gateway::feishu::card_action::build_feishu_choice_card_with_options(
             &markdown,
             &crate::im_gateway::feishu::card_action::FeishuChoiceCardBinding {
                 provider_id: provider.id.clone(),
-                chat_id: chat_id.to_string(),
+                chat_id: if chat_id.starts_with("oc_") {
+                    chat_id.to_string()
+                } else {
+                    String::new()
+                },
                 chat_type: if chat_type == "group" {
                     "group".to_string()
                 } else {
@@ -486,6 +561,8 @@ pub(super) async fn send_user_input_choice_card(
             },
             &choice_options,
             now_ms(),
+            false,
+            provider.secret_ref.as_deref(),
         )
     } else {
         crate::im_gateway::feishu::build_markdown_card(&markdown)

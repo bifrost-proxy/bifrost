@@ -360,7 +360,16 @@ async fn lifecycle_event_loop_completes_granted_permission_check() {
         .feishu_group_permission_store
         .is_complete(&key)
         .unwrap());
-    assert_eq!(sends.load(std::sync::atomic::Ordering::SeqCst), 0);
+    // When group permission self-check passes on bot.added, no missing-permission
+    // warning is sent; instead, one concise group onboarding card is delivered.
+    assert_eq!(sends.load(std::sync::atomic::Ordering::SeqCst), 1);
+    let logs = service.message_log_store.list();
+    assert!(!logs
+        .iter()
+        .any(|entry| entry.trigger.as_deref() == Some("feishu_group_permission")));
+    assert!(logs
+        .iter()
+        .any(|entry| entry.trigger.as_deref() == Some("welcome_group_bot_added")));
     server.abort();
 }
 

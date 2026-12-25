@@ -18,7 +18,54 @@ pub struct FeishuFetchedMessage {
     pub update_time: Option<u64>,
 }
 
+const MESSAGE_CACHE_TTL_SECS: u64 = 60;
+const MESSAGE_CACHE_MAX_ENTRIES: usize = 512;
+
 impl FeishuProvider {
+    /// Fetch one referenced message with a short-lived in-memory cache (60s TTL).
+    /// Useful for high-frequency lookups such as reaction event hydration.
+    pub async fn fetch_message_cached(
+        &self,
+        config: &ImProviderConfig,
+        message_id: &str,
+    ) -> Result<FeishuFetchedMessage> {
+        let trimmed = message_id.trim();
+        let cache_key = (
+            format!(
+                "{}|{}",
+                Self::base_url(config),
+                config.app_id.as_deref().unwrap_or_default()
+            ),
+            trimmed.to_string(),
+        );
+        let now = current_timestamp_secs();
+        {
+            let cache = self.message_cache.read();
+            if let Some((msg, expires_at)) = cache.get(&cache_key) {
+                if now < *expires_at {
+                    return Ok(msg.clone());
+                }
+            }
+        }
+        let fetched = self.fetch_message(config, trimmed).await?;
+        {
+            let mut cache = self.message_cache.write();
+            if cache.len() >= MESSAGE_CACHE_MAX_ENTRIES {
+                cache.retain(|_, (_, exp)| *exp > now);
+                if cache.len() >= MESSAGE_CACHE_MAX_ENTRIES {
+                    if let Some(first_key) = cache.keys().next().cloned() {
+                        cache.remove(&first_key);
+                    }
+                }
+            }
+            cache.insert(
+                cache_key,
+                (fetched.clone(), now.saturating_add(MESSAGE_CACHE_TTL_SECS)),
+            );
+        }
+        Ok(fetched)
+    }
+
     /// Fetch one referenced message from Feishu. This is intentionally the
     /// source of truth for group replies: multiple Bifrost providers may run on
     /// different machines and therefore cannot depend on shared process memory

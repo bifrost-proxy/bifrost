@@ -15,20 +15,49 @@ pub(super) struct IdleImCommandContext<'a> {
     pub(super) queue_manager: &'a Arc<SessionQueueManager>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct ParsedNewGroupCommand {
+    pub(super) name: String,
+    pub(super) thread_mode: bool,
+}
+
 pub(super) fn parse_im_new_group_command(message: &str) -> Option<Result<String, String>> {
+    parse_im_new_group_command_options(message).map(|res| res.map(|parsed| parsed.name))
+}
+
+pub(super) fn parse_im_new_group_command_options(
+    message: &str,
+) -> Option<Result<ParsedNewGroupCommand, String>> {
     let trimmed = message.trim();
     let mut parts = trimmed.splitn(2, char::is_whitespace);
     if parts.next()? != "/new" {
         return None;
     }
-    let name = parts.next().unwrap_or_default().trim();
-    if name.is_empty() {
+    let rest = parts.next().unwrap_or_default().trim();
+    if rest.is_empty() {
         return Some(Err("用法: /new <群名>".to_string()));
+    }
+    let (thread_mode, name) = if rest == "--thread" {
+        return Some(Err("用法: /new [--thread] <群名>".to_string()));
+    } else if let Some(after_flag) = rest.strip_prefix("--thread") {
+        if after_flag.starts_with(char::is_whitespace) {
+            (true, after_flag.trim())
+        } else {
+            (false, rest)
+        }
+    } else {
+        (false, rest)
+    };
+    if name.is_empty() {
+        return Some(Err("用法: /new [--thread] <群名>".to_string()));
     }
     if name.chars().count() > 60 {
         return Some(Err("群名不能超过 60 个字符。".to_string()));
     }
-    Some(Ok(name.to_string()))
+    Some(Ok(ParsedNewGroupCommand {
+        name: name.to_string(),
+        thread_mode,
+    }))
 }
 
 pub(super) async fn handle_im_new_group_command(
@@ -42,16 +71,18 @@ pub(super) async fn handle_im_new_group_command(
     if provider.provider_type != ImProviderType::Feishu {
         return false;
     }
-    let Some(parsed) = parse_im_new_group_command(message) else {
+    let Some(parsed) = parse_im_new_group_command_options(message) else {
         return false;
     };
-    let group_name = match parsed {
-        Ok(name) => name,
+    let parsed_cmd = match parsed {
+        Ok(cmd) => cmd,
         Err(error) => {
             send_agent_reply(client, provider, event, &error, message_log_store).await;
             return true;
         }
     };
+    let group_name = parsed_cmd.name;
+    let thread_mode = parsed_cmd.thread_mode;
     let Some(configured_owner) = provider
         .owner_open_id
         .as_deref()
@@ -135,7 +166,13 @@ pub(super) async fn handle_im_new_group_command(
     let digest = sha2::Sha256::digest(format!("{}:{source_message_id}", provider.id));
     let uuid = format!("bifrost-{}", &format!("{digest:x}")[..32]);
     let created = match client
-        .create_feishu_group_chat(provider, &group_name, sender_open_id, &uuid)
+        .create_feishu_group_chat_with_thread(
+            provider,
+            &group_name,
+            sender_open_id,
+            &uuid,
+            thread_mode,
+        )
         .await
     {
         Ok(created) => created,
@@ -185,19 +222,30 @@ pub(super) async fn handle_im_new_group_command(
         created_at: now,
         updated_at: now,
     };
+    let mode_suffix = if thread_mode {
+        "（话题形式群）"
+    } else {
+        ""
+    };
     let welcome_error = client
         .send_text(
             provider,
             &welcome_target,
-            &format!("群「{}」已创建，Bifrost 机器人已加入。", created.name),
+            &format!(
+                "群「{}」{}已创建，Bifrost 机器人已加入。",
+                created.name, mode_suffix
+            ),
         )
         .await
         .err();
     let reply = match welcome_error {
-        None => format!("群已创建：{}\n群 ID：{}", created.name, created.chat_id),
+        None => format!(
+            "群已创建：{}{}\n群 ID：{}",
+            created.name, mode_suffix, created.chat_id
+        ),
         Some(error) => format!(
-            "群已创建：{}\n群 ID：{}\n但欢迎消息发送失败：{}",
-            created.name, created.chat_id, error
+            "群已创建：{}{}\n群 ID：{}\n但欢迎消息发送失败：{}",
+            created.name, mode_suffix, created.chat_id, error
         ),
     };
     send_agent_reply(client, provider, event, &reply, message_log_store).await;
@@ -219,12 +267,13 @@ pub(super) async fn handle_im_new_group_command(
             Some(ctx.provider.id.as_str()),
             ctx.provider.provider_type,
         );
-        send_agent_reply(
+        send_agent_ephemeral_or_reply(
             ctx.client,
             ctx.provider,
             ctx.event,
             &response,
             ctx.message_log_store,
+            Some(FollowUpContext::Help),
         )
         .await;
         return true;
@@ -249,12 +298,13 @@ pub(super) async fn handle_im_new_group_command(
             Some(default_work_dir.as_str()),
             &ImStatusChannelContext { provider: ctx.provider, device_name: &device_name, session_key, queue_info: "无排队消息", status: "Ready" },
         );
-        send_agent_reply(
+        send_agent_ephemeral_or_reply(
             ctx.client,
             ctx.provider,
             ctx.event,
             &reply,
             ctx.message_log_store,
+            Some(FollowUpContext::Status),
         )
         .await;
         return true;
@@ -535,7 +585,8 @@ pub(super) fn build_im_channel_help_sections(
         .to_string();
     if provider_type == ImProviderType::Feishu {
         channel_commands.push_str(
-            "\n/new <群名>      创建同名飞书私有群，将命令发送者设为群主，并自动加入当前机器人（仅 Provider owner）",
+            "\n/new <群名>      创建同名飞书私有群，将命令发送者设为群主，并自动加入当前机器人（仅 Provider owner）\n\
+             /new --thread <群名>  创建话题形式飞书私有群（group_message_type=thread，仅 Provider owner）",
         );
     }
     channel_commands.push_str(
@@ -1093,6 +1144,26 @@ pub(super) fn inbound_message_preview(
     let progress_registry = ctx.progress_registry;
     let trimmed = msg_text.trim();
 
+    if trimmed == "/help" {
+        let config = ctx.external_cli_config_store.load();
+        let response = build_im_help_text_for_agent_config(
+            ctx.agent_config,
+            &config,
+            Some(provider.id.as_str()),
+            provider.provider_type,
+        );
+        send_agent_ephemeral_or_reply(
+            client,
+            provider,
+            event,
+            &response,
+            message_log_store,
+            Some(FollowUpContext::Help),
+        )
+        .await;
+        return;
+    }
+
     // /status — show session status or busy indicator
     if trimmed == "/status" {
         let runner_id_override = ctx.group_context_store.runner_id_by_session(session_key).ok().flatten();
@@ -1109,14 +1180,14 @@ pub(super) fn inbound_message_preview(
                 ctx.default_work_dir.as_deref(),
                 &ImStatusChannelContext { provider, device_name: &device_name, session_key, queue_info: &queue_info, status: "Ready" },
             );
-            send_agent_reply(client, provider, event, &reply, message_log_store).await;
+            send_agent_ephemeral_or_reply(client, provider, event, &reply, message_log_store, Some(FollowUpContext::Status)).await;
         } else if let Some(mut status) = agent_session_manager.get_active_turn_status(session_key) {
             status.pending_guide_messages = merge_pending_guide_messages(
                 &status.pending_guide_messages,
                 queue_manager.guide_status(session_key),
             );
             let reply = build_active_im_status_text(&status, &status_context, ctx.default_work_dir.as_deref(), &ImStatusChannelContext { provider, device_name: &device_name, session_key, queue_info: &queue_info, status: "Running" });
-            send_agent_reply(client, provider, event, &reply, message_log_store).await;
+            send_agent_ephemeral_or_reply(client, provider, event, &reply, message_log_store, Some(FollowUpContext::Status)).await;
         } else {
             // Session is currently being processed (taken out of the pool)
             let guide_info = format_pending_guide_status(&queue_manager.guide_status(session_key));
@@ -1133,7 +1204,7 @@ pub(super) fn inbound_message_preview(
                 },
             );
             reply.push_str(&format!("\n{guide_info}"));
-            send_agent_reply(client, provider, event, &reply, message_log_store).await;
+            send_agent_ephemeral_or_reply(client, provider, event, &reply, message_log_store, Some(FollowUpContext::Status)).await;
         }
         return;
     }

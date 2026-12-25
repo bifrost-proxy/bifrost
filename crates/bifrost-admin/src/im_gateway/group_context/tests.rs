@@ -1224,6 +1224,75 @@ fn group_prompt_renders_mentions_attachments_and_empty_content_safely() {
 }
 
 #[test]
+fn feishu_p2p_chat_cache_and_welcome_cooldown_persist_and_enforce_24h_window() {
+    let temp = tempfile::tempdir().unwrap();
+    let store = ImGroupContextStore::new(temp.path());
+
+    // Empty inputs are safe no-ops
+    store
+        .upsert_feishu_p2p_chat("feishu-main", "", "oc_1", 100)
+        .unwrap();
+    assert_eq!(store.feishu_p2p_chat_id("feishu-main", "").unwrap(), None);
+
+    // Persist and overwrite p2p_chat_id
+    store
+        .upsert_feishu_p2p_chat("feishu-main", "ou_owner", "oc_p2p_old", 1_000)
+        .unwrap();
+    assert_eq!(
+        store
+            .feishu_p2p_chat_id("feishu-main", "ou_owner")
+            .unwrap()
+            .as_deref(),
+        Some("oc_p2p_old")
+    );
+    store
+        .upsert_feishu_p2p_chat("feishu-main", "ou_owner", "oc_p2p_new", 2_000)
+        .unwrap();
+    assert_eq!(
+        store
+            .feishu_p2p_chat_id("feishu-main", "ou_owner")
+            .unwrap()
+            .as_deref(),
+        Some("oc_p2p_new")
+    );
+
+    // Welcome cooldown: first claim succeeds, repeat within 24h fails, after 24h succeeds
+    let day_ms = 24 * 60 * 60 * 1000;
+    assert!(store
+        .try_claim_welcome_cooldown("feishu-main", "oc_p2p_new", "ou_owner", day_ms, 10_000)
+        .unwrap());
+    assert_eq!(
+        store
+            .feishu_welcome_last_sent_at("feishu-main", "oc_p2p_new", "ou_owner")
+            .unwrap(),
+        Some(10_000)
+    );
+    assert!(!store
+        .try_claim_welcome_cooldown(
+            "feishu-main",
+            "oc_p2p_new",
+            "ou_owner",
+            day_ms,
+            10_000 + day_ms - 1
+        )
+        .unwrap());
+    // Different user in same chat is independent
+    assert!(store
+        .try_claim_welcome_cooldown("feishu-main", "oc_p2p_new", "ou_other", day_ms, 15_000)
+        .unwrap());
+    // Same user after 24h succeeds again
+    assert!(store
+        .try_claim_welcome_cooldown(
+            "feishu-main",
+            "oc_p2p_new",
+            "ou_owner",
+            day_ms,
+            10_000 + day_ms
+        )
+        .unwrap());
+}
+
+#[test]
 fn referenced_attachments_are_rebuilt_from_persisted_message_content() {
     let temp = tempfile::tempdir().unwrap();
     let store = ImGroupContextStore::new(temp.path());

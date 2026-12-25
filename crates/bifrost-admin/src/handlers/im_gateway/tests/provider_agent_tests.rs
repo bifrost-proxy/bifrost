@@ -497,6 +497,7 @@ pub(super) async fn feishu_setup_confirmed_session_creates_provider_from_draft()
                 "provider_type": "feishu",
                 "display_name": "Feishu Main",
                 "enabled": false,
+                "owner_open_id": "ou_stale_draft_owner",
                 "base_url": "https://evil.example/open-apis",
                 "event_connection_enabled": false,
                 "event_types": [],

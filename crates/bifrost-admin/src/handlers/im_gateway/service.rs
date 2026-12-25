@@ -117,6 +117,8 @@ impl ImProviderClient {
             Self::Unsupported(_) => false,
         }
     }
+    #[cfg(test)]
+    #[allow(dead_code)]
     pub(super) async fn create_feishu_group_chat(
         &self,
         config: &ImProviderConfig,
@@ -124,10 +126,22 @@ impl ImProviderClient {
         owner_open_id: &str,
         uuid: &str,
     ) -> bifrost_core::Result<crate::im_gateway::feishu::FeishuCreatedChat> {
+        self.create_feishu_group_chat_with_thread(config, name, owner_open_id, uuid, false)
+            .await
+    }
+
+    pub(super) async fn create_feishu_group_chat_with_thread(
+        &self,
+        config: &ImProviderConfig,
+        name: &str,
+        owner_open_id: &str,
+        uuid: &str,
+        thread_mode: bool,
+    ) -> bifrost_core::Result<crate::im_gateway::feishu::FeishuCreatedChat> {
         match self {
             Self::Feishu(provider) => {
                 provider
-                    .create_group_chat(config, name, owner_open_id, uuid)
+                    .create_group_chat_with_thread(config, name, owner_open_id, uuid, thread_mode)
                     .await
             }
             Self::Weixin(_) => Err(bifrost_core::BifrostError::Config(

@@ -4911,3 +4911,151 @@ async fn streaming_session_updates_top_title_element_when_title_changes() {
 
     let _ = session;
 }
+
+#[test]
+fn progress_card_renders_quick_action_bar_for_running_worker_and_terminal_phases() {
+    let mut snapshot = ImAgentProgressSnapshot::new("s-actions", "跑测试");
+    snapshot.action_context = Some(ProgressCardActionContext {
+        provider_id: "feishu-main".to_string(),
+        chat_id: "oc_chat".to_string(),
+        chat_type: "p2p".to_string(),
+        user_id: "ou_owner".to_string(),
+        signing_secret: Some("app-secret".to_string()),
+        worker_task_id: None,
+    });
+
+    // Running normal session -> [⏹ 停止 (/stop), 📊 状态 (/status)]
+    let running_card = build_feishu_progress_card(&snapshot, true);
+    let actions = running_card["body"]["elements"]
+        .as_array()
+        .unwrap()
+        .last()
+        .expect("action bar");
+    assert_eq!(actions["element_id"], ACTIONS_ELEMENT_ID);
+    assert_eq!(actions["tag"], "column_set");
+    let cols = actions["columns"].as_array().unwrap();
+    assert_eq!(cols.len(), 2);
+    assert_eq!(
+        cols[0]["elements"][0]["behaviors"][0]["value"]["command"],
+        "/stop"
+    );
+    assert!(cols[0]["elements"][0]["behaviors"][0]["value"]["sig"]
+        .as_str()
+        .is_some_and(|s| s.len() == 32));
+    assert_eq!(
+        cols[1]["elements"][0]["behaviors"][0]["value"]["command"],
+        "/status"
+    );
+
+    // Running Worker session -> [⏹ 停止 (/task_stop wt_99), 📊 状态 (/status)]
+    snapshot.action_context.as_mut().unwrap().worker_task_id = Some("wt_99".to_string());
+    let worker_card = build_feishu_progress_card(&snapshot, true);
+    let worker_cols = worker_card["body"]["elements"]
+        .as_array()
+        .unwrap()
+        .last()
+        .unwrap()["columns"]
+        .as_array()
+        .unwrap();
+    assert_eq!(
+        worker_cols[0]["elements"][0]["behaviors"][0]["value"]["command"],
+        "/task_stop wt_99"
+    );
+
+    // Finished -> [🔄 切模型 (/model), 🧭 新会话 (/resume new)]
+    snapshot.phase = ImProgressPhase::Finished;
+    let finished_card = build_feishu_progress_card(&snapshot, false);
+    let finished_cols = finished_card["body"]["elements"]
+        .as_array()
+        .unwrap()
+        .last()
+        .unwrap()["columns"]
+        .as_array()
+        .unwrap();
+    assert_eq!(
+        finished_cols[0]["elements"][0]["behaviors"][0]["value"]["command"],
+        "/model"
+    );
+    assert_eq!(
+        finished_cols[1]["elements"][0]["behaviors"][0]["value"]["command"],
+        "/resume new"
+    );
+
+    // Compact card also carries the action bar
+    let compact_card = build_feishu_compact_progress_card(&snapshot, false);
+    assert_eq!(
+        compact_card["body"]["elements"]
+            .as_array()
+            .unwrap()
+            .last()
+            .unwrap()["element_id"],
+        ACTIONS_ELEMENT_ID
+    );
+}
+
+#[tokio::test]
+async fn progress_registry_resolves_session_and_initiator_by_feishu_message_id() {
+    let registry = ImAgentProgressRegistry::new();
+    assert_eq!(
+        registry.session_and_initiator_for_feishu_message(" ").await,
+        None
+    );
+    assert_eq!(
+        registry
+            .session_and_initiator_for_feishu_message("om_missing")
+            .await,
+        None
+    );
+
+    let feishu = Arc::new(FeishuProvider::new());
+    let provider = ImProviderConfig {
+        id: "feishu-main".to_string(),
+        provider_type: crate::im_gateway::types::ImProviderType::Feishu,
+        display_name: "Feishu".to_string(),
+        enabled: true,
+        base_url: Some("http://127.0.0.1:9/open-apis".to_string()),
+        app_id: Some("cli_1".to_string()),
+        secret_ref: Some("sec_1".to_string()),
+        owner_open_id: Some("ou_owner".to_string()),
+        event_connection_enabled: false,
+        event_types: Vec::new(),
+        agent_config: None,
+        created_at: 0,
+        updated_at: 0,
+    };
+    let target = ImTarget {
+        id: "t1".to_string(),
+        provider_id: "feishu-main".to_string(),
+        display_name: "Chat".to_string(),
+        receive_id_type: "chat_id".to_string(),
+        receive_id: "oc_1".to_string(),
+        default_msg_type: "interactive".to_string(),
+        enabled: true,
+        created_at: 0,
+        updated_at: 0,
+    };
+    let mut snapshot = ImAgentProgressSnapshot::new("sk-init-1", "test");
+    snapshot.action_context = Some(ProgressCardActionContext {
+        provider_id: "feishu-main".to_string(),
+        chat_id: "oc_1".to_string(),
+        chat_type: "group".to_string(),
+        user_id: "ou_initiator".to_string(),
+        signing_secret: None,
+        worker_task_id: None,
+    });
+    let mut session = FeishuProgressCardSession::new(feishu, provider, target, snapshot);
+    session.message_history.push(ProgressCardMessageInfo {
+        card_id: "card_1".to_string(),
+        message_id: Some("om_prog_1".to_string()),
+    });
+    registry
+        .sessions
+        .insert("sk-init-1".to_string(), Arc::new(Mutex::new(session)));
+
+    assert_eq!(
+        registry
+            .session_and_initiator_for_feishu_message("om_prog_1")
+            .await,
+        Some(("sk-init-1".to_string(), Some("ou_initiator".to_string())))
+    );
+}

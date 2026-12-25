@@ -33,6 +33,7 @@ const TOOL_PANEL_ELEMENT_ID: &str = "agent_tool_panel";
 const TOOL_LOG_ELEMENT_ID: &str = "agent_tool_log";
 const STATUS_PANEL_ELEMENT_ID: &str = "agent_status_panel";
 const FOOTER_ELEMENT_ID: &str = "agent_footer";
+const ACTIONS_ELEMENT_ID: &str = "agent_actions";
 const COMPACT_NOTICE_ELEMENT_ID: &str = "agent_compact";
 const THINKING_PANEL_ELEMENT_ID: &str = "agent_thinking_panel";
 const THINKING_CONTENT_ELEMENT_ID: &str = "agent_thinking_content";
@@ -91,6 +92,16 @@ pub enum ImProgressPhase {
     Failed,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProgressCardActionContext {
+    pub provider_id: String,
+    pub chat_id: String,
+    pub chat_type: String,
+    pub user_id: String,
+    pub signing_secret: Option<String>,
+    pub worker_task_id: Option<String>,
+}
+
 #[derive(Debug, Clone)]
 pub struct ImAgentProgressSnapshot {
     pub session_key: String,
@@ -111,6 +122,7 @@ pub struct ImAgentProgressSnapshot {
     pub phase: ImProgressPhase,
     pub turn_started_at: Option<u64>,
     pub turn_updated_at: Option<u64>,
+    pub action_context: Option<ProgressCardActionContext>,
     turn_timing_observed_at_ms: Option<u64>,
     card_started_at_ms: u64,
     card_updated_at_ms: u64,
@@ -140,6 +152,7 @@ impl ImAgentProgressSnapshot {
             phase: ImProgressPhase::Running,
             turn_started_at: None,
             turn_updated_at: None,
+            action_context: None,
             turn_timing_observed_at_ms: None,
             card_started_at_ms: now_ms,
             card_updated_at_ms: now_ms,
@@ -964,7 +977,9 @@ impl FeishuProgressCardSession {
 
     pub async fn restart_turn(&mut self, initial_message: &str) -> Result<()> {
         let session_key = self.snapshot.session_key.clone();
+        let action_context = self.snapshot.action_context.clone();
         self.snapshot = ImAgentProgressSnapshot::new(session_key, initial_message);
+        self.snapshot.action_context = action_context;
         self.flush_snapshot_with_limit_rollover(
             "上一张进度卡片已达到飞书大小限制，后续进展见下方新卡片",
         )
@@ -993,7 +1008,9 @@ impl FeishuProgressCardSession {
         let previous_reply_to_message_id = self.reply_to_message_id.clone();
         let previous_turn_message_start = self.turn_message_start;
         let session_key = self.snapshot.session_key.clone();
+        let action_context = self.snapshot.action_context.clone();
         self.snapshot = ImAgentProgressSnapshot::new(session_key, initial_message);
+        self.snapshot.action_context = action_context;
         self.reply_to_message_id = normalized_message_id(reply_to_message_id);
         self.turn_message_start = self.message_history.len();
         if let Err(error) = self.send_initial_card().await {
@@ -1079,6 +1096,7 @@ impl FeishuProgressCardSession {
         };
         let mut frozen_snapshot = previous_snapshot.clone();
         frozen_snapshot.phase = ImProgressPhase::Finished;
+        frozen_snapshot.action_context = None;
         frozen_snapshot.activity_notice = Some(truncate_one_line(freeze_notice, 80));
         let card = build_feishu_progress_card(&frozen_snapshot, false);
         let (sequence, uuid) = handle.next_sequence();
@@ -1814,19 +1832,17 @@ impl ImAgentProgressRegistry {
         initial_message: &str,
         reply_to_message_id: Option<&str>,
     ) -> Result<Arc<Mutex<FeishuProgressCardSession>>> {
-        let snapshot = ImAgentProgressSnapshot::new(session_key, initial_message);
-        let mut session = FeishuProgressCardSession::new_replying_to(
+        self.start_feishu_with_action_context(
+            session_key,
             feishu,
             provider,
             target,
-            snapshot,
+            initial_message,
             reply_to_message_id,
-        );
-        session.start().await?;
-        let session = Arc::new(Mutex::new(session));
-        self.register_feishu_session(session_key, Arc::clone(&session))
-            .await;
-        Ok(session)
+            false,
+            None,
+        )
+        .await
     }
 
     pub async fn start_feishu_replying_in_thread(
@@ -1838,19 +1854,88 @@ impl ImAgentProgressRegistry {
         initial_message: &str,
         reply_to_message_id: Option<&str>,
     ) -> Result<Arc<Mutex<FeishuProgressCardSession>>> {
-        let snapshot = ImAgentProgressSnapshot::new(session_key, initial_message);
-        let mut session = FeishuProgressCardSession::new_replying_in_thread(
+        self.start_feishu_with_action_context(
+            session_key,
             feishu,
             provider,
             target,
-            snapshot,
+            initial_message,
             reply_to_message_id,
-        );
+            true,
+            None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn start_feishu_with_action_context(
+        &self,
+        session_key: &str,
+        feishu: Arc<FeishuProvider>,
+        provider: ImProviderConfig,
+        target: ImTarget,
+        initial_message: &str,
+        reply_to_message_id: Option<&str>,
+        reply_in_thread: bool,
+        action_context: Option<ProgressCardActionContext>,
+    ) -> Result<Arc<Mutex<FeishuProgressCardSession>>> {
+        let mut snapshot = ImAgentProgressSnapshot::new(session_key, initial_message);
+        snapshot.action_context = action_context;
+        let mut session = if reply_in_thread {
+            FeishuProgressCardSession::new_replying_in_thread(
+                feishu,
+                provider,
+                target,
+                snapshot,
+                reply_to_message_id,
+            )
+        } else {
+            FeishuProgressCardSession::new_replying_to(
+                feishu,
+                provider,
+                target,
+                snapshot,
+                reply_to_message_id,
+            )
+        };
         session.start().await?;
         let session = Arc::new(Mutex::new(session));
         self.register_feishu_session(session_key, Arc::clone(&session))
             .await;
         Ok(session)
+    }
+
+    /// Find the session key and optional initiator `user_id` whose active
+    /// Feishu progress card owns `message_id`.
+    pub async fn session_and_initiator_for_feishu_message(
+        &self,
+        message_id: &str,
+    ) -> Option<(String, Option<String>)> {
+        let message_id = message_id.trim();
+        if message_id.is_empty() {
+            return None;
+        }
+        let entries: Vec<(String, Arc<Mutex<FeishuProgressCardSession>>)> = self
+            .sessions
+            .iter()
+            .map(|entry| (entry.key().clone(), Arc::clone(entry.value())))
+            .collect();
+        for (session_key, session) in entries {
+            let guard = session.lock().await;
+            if guard
+                .message_history
+                .iter()
+                .any(|info| info.message_id.as_deref() == Some(message_id))
+            {
+                let initiator = guard
+                    .snapshot
+                    .action_context
+                    .as_ref()
+                    .map(|ctx| ctx.user_id.clone());
+                return Some((session_key, initiator));
+            }
+        }
+        None
     }
 
     pub async fn apply_event(&self, session_key: &str, event: AgentTurnProgressEvent) {
@@ -2266,6 +2351,9 @@ fn build_feishu_progress_card_unchecked(
         }
     }
     elements.push(output_element);
+    if let Some(action_bar) = build_progress_action_bar_element(snapshot) {
+        elements.push(action_bar);
+    }
 
     serde_json::json!({
         "schema": "2.0",
@@ -2302,6 +2390,9 @@ pub fn build_feishu_compact_progress_card(
     }
     elements.push(build_compact_notice_element(snapshot));
     elements.push(build_output_element(snapshot, true));
+    if let Some(action_bar) = build_progress_action_bar_element(snapshot) {
+        elements.push(action_bar);
+    }
 
     serde_json::json!({
         "schema": "2.0",
@@ -2791,6 +2882,70 @@ fn build_plan_panel_element(snapshot: &ImAgentProgressSnapshot) -> serde_json::V
             "element_id": PLAN_ELEMENT_ID
         }]
     })
+}
+
+fn build_progress_action_bar_element(
+    snapshot: &ImAgentProgressSnapshot,
+) -> Option<serde_json::Value> {
+    let ctx = snapshot.action_context.as_ref()?;
+    if ctx.provider_id.trim().is_empty() || ctx.user_id.trim().is_empty() {
+        return None;
+    }
+    if ctx.chat_type == "group" && ctx.chat_id.trim().is_empty() {
+        return None;
+    }
+    let binding = crate::im_gateway::feishu::card_action::FeishuChoiceCardBinding {
+        provider_id: ctx.provider_id.clone(),
+        chat_id: ctx.chat_id.clone(),
+        chat_type: if ctx.chat_type == "group" {
+            "group".to_string()
+        } else {
+            "p2p".to_string()
+        },
+        user_id: ctx.user_id.clone(),
+    };
+    let buttons = match snapshot.phase {
+        ImProgressPhase::Running => {
+            let stop_command = ctx
+                .worker_task_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|id| !id.is_empty())
+                .map(|id| format!("/task_stop {id}"))
+                .unwrap_or_else(|| "/stop".to_string());
+            vec![
+                crate::im_gateway::feishu::card_action::FeishuQuickActionButton {
+                    label: "⏹ 停止".to_string(),
+                    command: stop_command,
+                    danger: true,
+                },
+                crate::im_gateway::feishu::card_action::FeishuQuickActionButton {
+                    label: "📊 状态".to_string(),
+                    command: "/status".to_string(),
+                    danger: false,
+                },
+            ]
+        }
+        ImProgressPhase::Finished | ImProgressPhase::Failed => vec![
+            crate::im_gateway::feishu::card_action::FeishuQuickActionButton {
+                label: "🔄 切模型".to_string(),
+                command: "/model".to_string(),
+                danger: false,
+            },
+            crate::im_gateway::feishu::card_action::FeishuQuickActionButton {
+                label: "🧭 新会话".to_string(),
+                command: "/resume new".to_string(),
+                danger: false,
+            },
+        ],
+    };
+    crate::im_gateway::feishu::card_action::build_feishu_quick_action_bar(
+        ACTIONS_ELEMENT_ID,
+        &binding,
+        &buttons,
+        snapshot.card_started_at_ms,
+        ctx.signing_secret.as_deref(),
+    )
 }
 
 fn build_output_element(snapshot: &ImAgentProgressSnapshot, compact: bool) -> serde_json::Value {
