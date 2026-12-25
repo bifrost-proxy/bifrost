@@ -38,8 +38,7 @@ impl Identity {
         std::fs::create_dir_all(data_dir)?;
         harden_private_dir(data_dir)?;
         let json = serde_json::to_string_pretty(&identity)?;
-        std::fs::write(&path, json)?;
-        harden_private_file(&path)?;
+        super::types::write_private_file_atomic(&path, json.as_bytes())?;
 
         Ok(identity)
     }

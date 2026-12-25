@@ -68,7 +68,7 @@ describe('remote invoke v5 grants lookup', () => {
     expect(response.data.data.grant_summary.client_ephemeral_pub).toBe(clientEphemeralPub);
   });
 
-  it('garbage collects PoP nonces older than 60 seconds before marking the new nonce', async () => {
+  it('garbage collects PoP nonces older than 180 seconds while retaining recent nonces (F-12)', async () => {
     const keypair = makeCallerKeypair();
     const callerEphemeralPub = base64X25519Pub('lookup-caller-gc');
     await seedActiveGrant(app.server, {
@@ -80,6 +80,11 @@ describe('remote invoke v5 grants lookup', () => {
     await app.server.storage.remoteInvoke.markNonceUsed(
       keypair.caller_pubkey_fp,
       'oldnonceoldnonceoldnonceoldnonce',
+      new Date(Date.now() - 240_000).toISOString(),
+    );
+    await app.server.storage.remoteInvoke.markNonceUsed(
+      keypair.caller_pubkey_fp,
+      'midnoncemidnoncemidnoncemidnonce',
       new Date(Date.now() - 120_000).toISOString(),
     );
 
@@ -89,10 +94,16 @@ describe('remote invoke v5 grants lookup', () => {
     }, keypair));
 
     expectOk(response);
-    const remainingOldNonces = await app.server.storage.remoteInvoke.gcNonces(
+    // 240s-old nonce MUST already be GC'd by the 180s window.
+    const remainingExpired = await app.server.storage.remoteInvoke.gcNonces(
+      new Date(Date.now() - 180_000).toISOString(),
+    );
+    expect(remainingExpired).toBe(0);
+    // 120s-old nonce MUST still be retained (no early GC at 60s).
+    const retainedMid = await app.server.storage.remoteInvoke.gcNonces(
       new Date(Date.now() - 60_000).toISOString(),
     );
-    expect(remainingOldNonces).toBe(0);
+    expect(retainedMid).toBe(1);
   });
 
   it('rejects caller_ephemeral_pub rotation once frozen (P0-2)', async () => {

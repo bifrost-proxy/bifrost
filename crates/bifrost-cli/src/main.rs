@@ -592,6 +592,7 @@ fn run_cli_main_with_parser(parse_cli: impl FnOnce() -> Cli) {
             action,
             relay_url,
             client_id,
+            allow_insecure_http,
         }) => {
             let relay_url = resolve_remote_relay_url(relay_url, cli.port);
             let client_id = client_id.or_else(|| {
@@ -603,6 +604,7 @@ fn run_cli_main_with_parser(parse_cli: impl FnOnce() -> Cli) {
             remote::handle_remote_command(remote::RemoteOptions {
                 relay_url,
                 client_id,
+                allow_insecure_http,
                 action,
             })
         }

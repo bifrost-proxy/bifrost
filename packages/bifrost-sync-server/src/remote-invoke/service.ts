@@ -110,6 +110,28 @@ function isoTimestampToMillis(value: string | undefined | null): number | null {
 export class RemoteInvokeService {
   private callTokens = new Map<string, { token: string; expiresAt?: number }>();
   private callRuntimeMeta = new Map<string, CallRuntimeMeta>();
+  private recordGrantTargetAuth(
+    grantId: string,
+    clientLongTermPubkey?: string,
+    clientEphemeralSig?: string,
+  ): void {
+    if (!clientLongTermPubkey && !clientEphemeralSig) return;
+    if (this.grantTargetAuth.size >= 10_000 && !this.grantTargetAuth.has(grantId)) {
+      const oldest = this.grantTargetAuth.keys().next().value;
+      if (oldest !== undefined) {
+        this.grantTargetAuth.delete(oldest);
+      }
+    }
+    this.grantTargetAuth.set(grantId, {
+      client_long_term_pubkey: clientLongTermPubkey,
+      client_ephemeral_sig: clientEphemeralSig,
+    });
+  }
+
+  private grantTargetAuth = new Map<
+    string,
+    { client_long_term_pubkey?: string; client_ephemeral_sig?: string }
+  >();
   private sshAuth = new SshAuthService();
   private registrationChallenges = new Map<
     string,
@@ -339,6 +361,7 @@ export class RemoteInvokeService {
         caller_fingerprint: p.caller_fingerprint || callerInfo.fingerprint || '',
         caller_display_name: callerInfo.display_name || '',
         caller_info: callerInfo,
+        caller_pubkey: p.caller_pubkey || callerInfo.caller_pubkey || '',
         caller_ephemeral_pub: p.caller_ephemeral_pub ?? '',
         caller_ephemeral_sig: p.caller_ephemeral_sig ?? '',
         source_ip: callerInfo.source_ip || '',
@@ -437,6 +460,7 @@ export class RemoteInvokeService {
       caller_fingerprint: derivedCallerFp,
       caller_display_name: req.caller_info.display_name ?? '',
       caller_info: { ...req.caller_info, fingerprint: derivedCallerFp },
+      caller_pubkey: callerPubkey,
       caller_ephemeral_pub: req.caller_ephemeral_pub ?? '',
       caller_ephemeral_sig: req.caller_ephemeral_sig ?? '',
       source_ip: sourceIp,
@@ -546,6 +570,7 @@ export class RemoteInvokeService {
       update_time: now,
     };
     await this.storage.remoteInvoke.createGrant(grant);
+    this.recordGrantTargetAuth(grantId, req.client_long_term_pubkey, req.client_ephemeral_sig);
 
     await this.storage.remoteInvoke.updatePairing(pairing.id, {
       status: 'approved',
@@ -745,6 +770,7 @@ export class RemoteInvokeService {
     if (grant.caller_pubkey_fp !== callerFp) throw new Error('caller_pubkey_mismatch');
     const revokedAt = new Date().toISOString();
     await this.storage.remoteInvoke.revokeGrant(grant.id, revokedAt);
+    this.grantTargetAuth.delete(grant.id);
     pushToClient(grant.client_instance_id, 'grant_revoked', {
       grant_id: grant.id,
     });
@@ -825,8 +851,19 @@ export class RemoteInvokeService {
     const relayTokenTtlMs = commandKind === 'shell.exec'
       ? Math.max(timeoutHintMs * 2, SHELL_CALL_TOKEN_GRACE_MS)
       : Math.max(timeoutHintMs * 2, CALL_TOKEN_GRACE_MS);
-    const commandSummary = {
-      ...(req.command_summary ?? { command_preview: commandKind }),
+    const rawPreview =
+      typeof req.command_summary?.command_preview === 'string' &&
+      req.command_summary.command_preview.trim()
+        ? req.command_summary.command_preview.trim().slice(0, 128)
+        : commandKind;
+    const isHighRiskKind =
+      commandKind === 'file' ||
+      commandKind === 'shell.exec' ||
+      commandKind === 'computer.use' ||
+      commandKind === 'browser.use';
+    // F-02: never persist or relay plaintext masked_args_json for payload-bearing command kinds.
+    const commandSummary: Record<string, unknown> = {
+      command_preview: isHighRiskKind ? commandKind : rawPreview,
       command_kind: commandKind,
       encrypted_payload_present: true,
       pty_enabled: ptyEnabled,
@@ -945,6 +982,13 @@ export class RemoteInvokeService {
     };
     if (includeCryptoContext && grant.client_ephemeral_pub) {
       summary.client_ephemeral_pub = grant.client_ephemeral_pub;
+      const targetAuth = this.grantTargetAuth.get(grant.id);
+      if (targetAuth?.client_long_term_pubkey) {
+        summary.client_long_term_pubkey = targetAuth.client_long_term_pubkey;
+      }
+      if (targetAuth?.client_ephemeral_sig) {
+        summary.client_ephemeral_sig = targetAuth.client_ephemeral_sig;
+      }
     }
     return summary;
   }
@@ -1150,11 +1194,15 @@ export class RemoteInvokeService {
 
   async verifySshConnect(req: SshConnectRequest): Promise<SshConnectResponse> {
     const verified = this.sshAuth.verifyAndPrepareConnect(req);
+    const callerPubkey = req.caller_pubkey ?? req.caller_info?.caller_pubkey ?? '';
     const eventPayload = {
       connect_id: verified.connect_id,
       device_code: req.device_code,
       ssh_key_fingerprint: verified.ssh_key_fingerprint,
       caller_ephemeral_pub: req.caller_ephemeral_pub ?? '',
+      caller_pubkey: callerPubkey,
+      caller_ephemeral_sig: req.caller_ephemeral_sig ?? req.caller_info?.caller_ephemeral_sig,
+      ssh_auth_proof: req.ssh_auth_proof ?? req.caller_info?.ssh_auth_proof,
       caller_info: req.caller_info ?? {},
       relay_verified: true,
     };
@@ -1235,6 +1283,11 @@ export class RemoteInvokeService {
         update_time: now,
       };
       await this.storage.remoteInvoke.createGrant(grant);
+      this.recordGrantTargetAuth(
+        result.grant_id,
+        req.client_long_term_pubkey,
+        req.client_ephemeral_sig,
+      );
 
       // P0-3: do NOT issue a grant_session_token here. Instead mint a single-use
       // claim_token; the caller must redeem it via PoP at /v5/remote-invoke/grants/ssh-claim.
@@ -1277,6 +1330,8 @@ export class RemoteInvokeService {
       caller_fingerprint: effectiveCallerFingerprint,
       caller_ephemeral_pub: req.caller_ephemeral_pub ?? null,
       client_ephemeral_pub: req.client_ephemeral_pub ?? null,
+      client_long_term_pubkey: req.client_long_term_pubkey ?? null,
+      client_ephemeral_sig: req.client_ephemeral_sig ?? null,
       claim_token: claimToken,
       claim_expires_at: claimExpiresAt,
       grant_id: grantIdForClaim,

@@ -44,13 +44,28 @@ pub fn sign_envelope(mut body: Value, key_pair: &Ed25519KeyPair) -> Result<Value
     Ok(body)
 }
 
-/// P0-A: sign a caller ephemeral X25519 public key with the caller PoP Ed25519
-/// long-term key. The signed message MUST be byte-identical to what the target
-/// reconstructs via `types::build_ephemeral_signature_payload`, so the payload
-/// layout is fixed here and mirrored on the admin side. `binding_id` and
-/// `signer_instance_id` are both the caller fingerprint (a value both peers see
-/// via the relay-forwarded pairing request); `peer_fingerprint` is empty because
-/// the caller has no trusted knowledge of the target long-term key at pair time.
+/// F-05: sign a caller ephemeral X25519 public key with the caller PoP Ed25519
+/// long-term key using the context-bound, timestamped v2 format verified by the
+/// target (`types::verify_caller_ephemeral_sig_v2`).
+pub fn sign_ephemeral_pub_v2(
+    key_pair: &Ed25519KeyPair,
+    context_binding: &str,
+    caller_long_term_fp: &str,
+    caller_ephemeral_pub_b64: &str,
+    timestamp_ms: u64,
+) -> String {
+    let payload = bifrost_admin::remote_invoke::types::build_ephemeral_signature_payload_v2(
+        context_binding,
+        caller_long_term_fp,
+        caller_ephemeral_pub_b64,
+        timestamp_ms,
+    );
+    let signature = key_pair.sign(payload.as_bytes());
+    let sig_b64 = base64::engine::general_purpose::STANDARD.encode(signature.as_ref());
+    bifrost_admin::remote_invoke::types::encode_ephemeral_sig_v2(timestamp_ms, &sig_b64)
+}
+
+#[cfg(test)]
 pub fn sign_ephemeral_pub(
     key_pair: &Ed25519KeyPair,
     caller_fingerprint: &str,
@@ -61,11 +76,10 @@ pub fn sign_ephemeral_pub(
     base64::engine::general_purpose::STANDARD.encode(signature.as_ref())
 }
 
-/// Domain-separation tag; MUST equal `types::EPHEMERAL_SIG_DOMAIN`.
+#[cfg(test)]
 const EPHEMERAL_SIG_DOMAIN: &str = "bifrost-remote-ephemeral-v1";
 
-/// Canonical JSON payload signed over the caller ephemeral pubkey. Field order
-/// and values MUST match `types::build_ephemeral_signature_payload` exactly.
+#[cfg(test)]
 fn ephemeral_signature_payload(caller_fingerprint: &str, caller_ephemeral_pub_b64: &str) -> String {
     serde_json::json!([
         EPHEMERAL_SIG_DOMAIN,
@@ -210,6 +224,43 @@ mod tests {
             UnparsedPublicKey::new(&ED25519, key_pair.public_key().as_ref())
                 .verify(tampered.as_bytes(), &sig)
                 .is_err()
+        );
+    }
+
+    #[test]
+    fn sign_ephemeral_pub_v2_roundtrips_with_admin_verifier() {
+        let rng = SystemRandom::new();
+        let pkcs8 = Ed25519KeyPair::generate_pkcs8(&rng).expect("pkcs8");
+        let key_pair = Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).expect("keypair");
+        let pub_b64 = caller_pubkey_b64(&key_pair);
+        let caller_fp = bifrost_admin::remote_invoke::types::fingerprint_long_term_pubkey(&pub_b64)
+            .expect("caller fp");
+        let ctx = bifrost_admin::remote_invoke::types::pair_code_binding_context("654321");
+        let eph = "oaNKFHB0HF2375h+0cywBEOqPbh1zUga5nvlpAaxhk0=";
+        let ts = now_millis();
+
+        let wire_sig = sign_ephemeral_pub_v2(&key_pair, &ctx, &caller_fp, eph, ts);
+        let verified = bifrost_admin::remote_invoke::types::verify_caller_ephemeral_sig_v2(
+            &pub_b64,
+            eph,
+            &wire_sig,
+            std::slice::from_ref(&ctx),
+            ts,
+        )
+        .expect("v2 sig verifies");
+        assert_eq!(verified, caller_fp);
+
+        // Wrong context must fail verification.
+        let wrong_ctx = bifrost_admin::remote_invoke::types::pair_code_binding_context("000000");
+        assert!(
+            bifrost_admin::remote_invoke::types::verify_caller_ephemeral_sig_v2(
+                &pub_b64,
+                eph,
+                &wire_sig,
+                &[wrong_ctx],
+                ts,
+            )
+            .is_err()
         );
     }
 }

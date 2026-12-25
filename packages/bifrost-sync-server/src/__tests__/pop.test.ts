@@ -71,4 +71,48 @@ describe('remote invoke v5 PoP', () => {
 
     await expect(verifyPoP({ ...body, signature } as any, {}, () => true)).rejects.toThrow('invalid_caller_pubkey');
   });
+
+  it('verifies signature BEFORE recording nonce so unauthenticated requests cannot pollute nonce table (F-12)', async () => {
+    const keypair = makeCallerKeypair();
+    const seen = new Set<string>();
+    let markCalls = 0;
+    const body = signPopBody({ client_instance_id: 'client-1' }, keypair);
+    const tampered = { ...body, client_instance_id: 'tampered-client' };
+
+    await expect(
+      verifyPoP(tampered as any, {}, (_fp, nonce) => {
+        markCalls += 1;
+        seen.add(nonce);
+        return true;
+      }),
+    ).rejects.toThrow('signature_invalid');
+
+    expect(markCalls).toBe(0);
+    expect(seen.size).toBe(0);
+
+    // Original validly signed envelope using the same nonce must still succeed once.
+    const verified = await verifyPoP(body as any, {}, (_fp, nonce) => {
+      markCalls += 1;
+      if (seen.has(nonce)) return false;
+      seen.add(nonce);
+      return true;
+    });
+    expect(verified.callerPubkeyFp).toBe(keypair.caller_pubkey_fp);
+    expect(markCalls).toBe(1);
+  });
+
+  it('rejects non-64-byte Ed25519 signatures without polluting the nonce store (F-12)', async () => {
+    const keypair = makeCallerKeypair();
+    let markCalls = 0;
+    const body = signPopBody({ client_instance_id: 'client-1' }, keypair);
+    const shortSig = { ...body, signature: Buffer.alloc(32, 7).toString('base64') };
+
+    await expect(
+      verifyPoP(shortSig as any, {}, () => {
+        markCalls += 1;
+        return true;
+      }),
+    ).rejects.toThrow('signature_invalid');
+    expect(markCalls).toBe(0);
+  });
 });

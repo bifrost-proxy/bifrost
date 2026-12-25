@@ -942,11 +942,99 @@ describe('Remote Invoke security', () => {
     const commandSummary = JSON.parse(storedCall!.command_summary_json);
     const commandDetail = JSON.parse(storedCall!.command_json);
     expect(commandSummary.command_kind).toBe('shell.exec');
+    expect(commandSummary.command_preview).toBe('shell.exec');
+    expect(commandSummary.masked_args_json).toBeUndefined();
     expect(commandSummary.encrypted_payload_present).toBe(true);
     expect(commandSummary.pty_enabled).toBe(true);
     expect(commandSummary.timeout_hint_ms).toBe(120_000);
     expect(commandDetail).toEqual({ kind: 'shell.exec' });
 
+    clientStream.close();
+  });
+
+  it('supports Bearer watch_token header and forwards target reverse-auth fields in grant_summary (F-05, F-06)', async () => {
+    const token = await registerUser('ri_e2ee_v3_owner', 'password123');
+    const clientKeys = generateClientKeypair();
+    const clientPubkey = clientKeys.publicKey.export({ type: 'spki', format: 'der' }).toString('base64');
+    const registration = await registerClient(
+      'ri-e2ee-v3-client',
+      clientPubkey,
+      clientKeys.privateKey,
+      token,
+      { device_name: 'e2ee-v3-client' },
+    );
+    const clientAuthToken = registration.data.data.client_auth_token as string;
+
+    const clientStream = await openSseWithEvents(
+      '/v4/remote-invoke/client/stream?client_instance_id=ri-e2ee-v3-client&stream_id=ri-e2ee-v3-stream',
+      { Authorization: `Bearer ${clientAuthToken}` },
+    );
+    expect(clientStream.status).toBe(200);
+    await clientStream.nextEvent('client_hello_ack');
+
+    const pairCode = '987654';
+    const publish = await req(
+      'POST',
+      '/v4/remote-invoke/client/pair-code',
+      { client_instance_id: 'ri-e2ee-v3-client', pair_code: pairCode, expires_at: Date.now() + 120_000 },
+      { Authorization: `Bearer ${clientAuthToken}` },
+    );
+    expect(publish.status).toBe(200);
+
+    const callerKeypair = makeCallerKeypair();
+    const callerEph = base64X25519Pub('caller-e2ee-v3');
+    const clientEph = base64X25519Pub('client-e2ee-v3');
+    const start = await req('POST', '/v5/remote-invoke/pairings/start', {
+      pair_code: pairCode,
+      caller_pubkey: callerKeypair.caller_pubkey,
+      caller_ephemeral_pub: callerEph,
+      caller_ephemeral_sig: 'v2:1700000000000:c2ln',
+      caller_info: { display_name: 'e2ee-v3-caller', caller_pubkey: callerKeypair.caller_pubkey },
+    });
+    expect(start.status).toBe(200);
+    const pairingId = start.data.data.pairing_id as string;
+    const watchToken = start.data.data.watch_token as string;
+
+    // F-06: authenticate pairing watch strictly via Authorization Bearer header (no query param).
+    const watcher = await openSseWithEvents(
+      `/v5/remote-invoke/pairings/${pairingId}/watch`,
+      { Authorization: `Bearer ${watchToken}` },
+    );
+    expect(watcher.status).toBe(200);
+    await watcher.nextEvent('connected');
+
+    const decision = await req(
+      'POST',
+      `/v4/remote-invoke/client/grants/${pairingId}/decision`,
+      {
+        decision: 'approve',
+        grant_mode: 'permanent',
+        grant_scope: 'remote_shell_exec',
+        client_instance_id: 'ri-e2ee-v3-client',
+        client_ephemeral_pub: clientEph,
+        client_long_term_pubkey: clientPubkey,
+        client_ephemeral_sig: 'v1:1700000000000:dGFyZ2V0c2ln',
+      },
+      { Authorization: `Bearer ${clientAuthToken}` },
+    );
+    expect(decision.status).toBe(200);
+
+    const approved = (await watcher.nextEvent('approved')) as { claim_token?: string };
+    const claimToken = approved.claim_token ?? '';
+    expect(claimToken).toBeTruthy();
+
+    const claim = await req('POST', '/v5/remote-invoke/grants/claim', signPopBody({
+      client_instance_id: 'ri-e2ee-v3-client',
+      pair_code: pairCode,
+      claim_token: claimToken,
+      caller_ephemeral_pub: callerEph,
+    }, callerKeypair));
+    expect(claim.status).toBe(200);
+    expect(claim.data.data.grant_summary.client_ephemeral_pub).toBe(clientEph);
+    expect(claim.data.data.grant_summary.client_long_term_pubkey).toBe(clientPubkey);
+    expect(claim.data.data.grant_summary.client_ephemeral_sig).toBe('v1:1700000000000:dGFyZ2V0c2ln');
+
+    watcher.close();
     clientStream.close();
   });
 });

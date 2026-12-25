@@ -912,6 +912,13 @@ previous runtime settings."
             help = "Target client instance ID / label prefix. Put this after `remote`, before the subcommand; env fallback: BIFROST_REMOTE_CLIENT_ID"
         )]
         client_id: Option<String>,
+        #[arg(
+            long,
+            global = true,
+            default_value_t = false,
+            help = "Allow non-loopback plain http:// relay URL (unsafe; for local/isolated testing only)"
+        )]
+        allow_insecure_http: bool,
     },
     #[command(
         about = "Manage macOS keep-awake (prevent sleep while Bifrost is running)",

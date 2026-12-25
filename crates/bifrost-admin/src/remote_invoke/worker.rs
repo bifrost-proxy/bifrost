@@ -1,6 +1,6 @@
 #[cfg(test)]
 use std::collections::VecDeque;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -42,17 +42,19 @@ use super::session_ring;
 use super::ssh_keys::{SshKeyMaterial, SshKeyRecord, SshKeyStore};
 use super::stream_emit;
 use super::types::{
-    build_registration_signature_payload, decrypt_encrypted_payload_without_aad,
-    decrypt_remote_command_payload, derive_call_session_key, derive_open_call_session_key,
-    encrypt_encrypted_payload_counter, grant_mode_ttl_ms, scope_allows_command_with_automation,
-    verify_encrypted_payload_counter_nonce, AuthMethod, AutomationScope, CallInfo, CallStatus,
-    CallerInfo, ClientCallExitRequest, ClientCallFrameRequest, ClientCallStreamFrameRequest,
-    ClientHeartbeatRequest, ClientRegistrationChallengeRequest, ClientRegistrationRequest,
-    CommandKind, CommandSummary, DiscoverySession, EncryptedEnvelope, EncryptedPayload,
-    EnvelopeAad, FileAccessScope, FrameDirection, GrantDecision, GrantDecisionRequest, GrantInfo,
-    GrantMode, GrantScope, GrantStatus, PairingRequest, PublishPairCodeRequest, RemoteCommand,
-    RemoteInvokeConfig, SshConnectEvent, SshConnectResultRequest, SshConnectResultStatus,
-    UpdateGrantRequest, WorkerState,
+    build_call_frame_aad_v3, build_registration_signature_payload,
+    build_target_ephemeral_signature_payload, decrypt_call_payload_v3,
+    decrypt_open_call_command_v3, derive_call_subkey_v3, encode_target_ephemeral_sig,
+    encrypt_call_payload_v3, grant_mode_ttl_ms, pair_code_binding_context,
+    scope_allows_command_with_automation, ssh_device_binding_context,
+    verify_caller_ephemeral_sig_v2, verify_ssh_e2e_proof, AuthMethod, AutomationScope, CallInfo,
+    CallStatus, CallSubkeyPurpose, CallerInfo, ClientCallExitRequest, ClientCallFrameRequest,
+    ClientCallStreamFrameRequest, ClientHeartbeatRequest, ClientRegistrationChallengeRequest,
+    ClientRegistrationRequest, CommandKind, CommandSummary, DiscoverySession, EncryptedEnvelope,
+    EncryptedPayload, FileAccessScope, FrameDirection, GrantDecision, GrantDecisionRequest,
+    GrantInfo, GrantMode, GrantScope, GrantStatus, PairingRequest, PublishPairCodeRequest,
+    RemoteCommand, RemoteInvokeConfig, SshConnectEvent, SshConnectResultRequest,
+    SshConnectResultStatus, StreamFrame, UpdateGrantRequest, WorkerState, EPHEMERAL_SIG_MAX_AGE_MS,
 };
 use crate::state::SharedAdminState;
 
@@ -75,6 +77,11 @@ const MAX_EARLY_CALL_FRAME_CALLS: usize = 128;
 const MAX_EARLY_CALL_FRAMES_PER_CALL: usize = 64;
 const MAX_EARLY_CALL_FRAME_BYTES_PER_CALL: usize = 256 * 1024;
 const MAX_EARLY_CALL_FRAME_BYTES_GLOBAL: usize = 8 * 1024 * 1024;
+const OPEN_CALL_REPLAY_TTL_MS: u64 = 10 * 60 * 1000;
+const OPEN_CALL_REPLAY_MAX_ENTRIES: usize = 16_384;
+const SSH_PROOF_REPLAY_TTL_MS: u64 = 120_000;
+const SSH_PROOF_REPLAY_MAX_ENTRIES: usize = 4_096;
+const RECENT_PAIR_CODE_MAX_ENTRIES: usize = 8;
 
 fn normalize_registration_session_token(token: Option<String>) -> Option<String> {
     token
@@ -99,75 +106,126 @@ mod logging_tests;
 struct TimestampedPairing {
     request: PairingRequest,
     received_at: u64,
-    // P0-A: caller-supplied Ed25519 signature over its own ephemeral pubkey
-    // (base64). None for legacy callers; verification is fail-closed only when
-    // present. The caller long-term pubkey travels in `request.caller_info`.
+    // Context-bound Ed25519 signature over caller_ephemeral_pub (v2 format).
     caller_ephemeral_sig: Option<String>,
-}
-/// P1-B: per-call sliding-window replay guard for inbound (caller->client)
-/// frames. Frames carry a monotonic `seq`; a duplicate or out-of-window
-/// regressed seq is rejected. Combined with the P1-A counter nonce this makes
-/// each accepted frame use a fresh (key, nonce) pair AND be non-replayable.
-///
-/// Window semantics (mirrors DTLS/IPsec anti-replay):
-///   * `highest` is the largest accepted seq so far.
-///   * `bitmap` marks acceptance of the `WINDOW` seqs ending at `highest`.
-///   * seq > highest            -> accept, slide window.
-///   * highest-WINDOW < seq <= highest and not yet seen -> accept.
-///   * otherwise (dup or too old) -> reject.
-#[derive(Default)]
-struct ReplayWindow {
-    highest: u64,
-    seen_highest: bool,
-    bitmap: u64,
+    // Snapshot of the active pair_code at receipt time for signature binding.
+    pair_code_snapshot: Option<String>,
 }
 
-impl ReplayWindow {
-    const WINDOW: u64 = 64;
+/// Bounded TTL replay cache used to reject duplicate `call_id`, `open_call`
+/// nonces, and SSH end-to-end connect proofs.
+struct BoundedReplayCache {
+    entries: HashMap<String, u64>,
+    ttl_ms: u64,
+    max_entries: usize,
+}
 
-    /// Returns true if `seq` is fresh and should be accepted; false if it is a
-    /// replay/out-of-window frame that must be dropped.
-    fn accept(&mut self, seq: u64) -> bool {
-        if !self.seen_highest {
-            self.seen_highest = true;
-            self.highest = seq;
-            self.bitmap = 1;
-            return true;
+impl BoundedReplayCache {
+    fn new(ttl_ms: u64, max_entries: usize) -> Self {
+        Self {
+            entries: HashMap::new(),
+            ttl_ms,
+            max_entries,
         }
-        if seq > self.highest {
-            let shift = seq - self.highest;
-            if shift >= Self::WINDOW {
-                self.bitmap = 1;
-            } else {
-                self.bitmap = (self.bitmap << shift) | 1;
+    }
+
+    fn prune_expired(&mut self, now_ms: u64) {
+        let ttl = self.ttl_ms;
+        self.entries
+            .retain(|_, seen_at| now_ms.saturating_sub(*seen_at) <= ttl);
+    }
+
+    fn contains_fresh(&mut self, key: &str, now_ms: u64) -> bool {
+        self.prune_expired(now_ms);
+        self.entries.contains_key(key)
+    }
+
+    fn record_all(&mut self, keys: &[String], now_ms: u64) -> Result<()> {
+        self.prune_expired(now_ms);
+        for key in keys {
+            if self.entries.contains_key(key) {
+                return Err(BifrostError::Config(
+                    "replay detected: duplicate authenticated token/nonce".to_string(),
+                ));
             }
-            self.highest = seq;
-            return true;
         }
-        let offset = self.highest - seq;
-        if offset >= Self::WINDOW {
-            // Too old: outside the window, treat as replay.
-            return false;
+        if self.entries.len().saturating_add(keys.len()) > self.max_entries {
+            return Err(BifrostError::Config(
+                "replay cache saturated with unexpired entries; refusing request fail-closed"
+                    .to_string(),
+            ));
         }
-        let mask = 1u64 << offset;
-        if self.bitmap & mask != 0 {
-            // Already seen: duplicate.
-            return false;
+        for key in keys {
+            self.entries.insert(key.clone(), now_ms);
         }
-        self.bitmap |= mask;
-        true
+        Ok(())
+    }
+}
+
+/// Ordered per-call inbound (caller->client) stdin buffer.
+/// Rejects seq == 0, duplicates, regressions, and frames beyond the bounded
+/// reorder window, and only releases bytes in strict contiguous seq order
+/// (1, 2, 3, ...) so a malicious relay cannot reorder or duplicate stdin.
+struct InboundSeqBuffer {
+    next_expected_seq: u64,
+    pending: BTreeMap<u64, Vec<u8>>,
+}
+
+impl Default for InboundSeqBuffer {
+    fn default() -> Self {
+        Self {
+            next_expected_seq: 1,
+            pending: BTreeMap::new(),
+        }
+    }
+}
+
+impl InboundSeqBuffer {
+    const MAX_REORDER_WINDOW: u64 = 64;
+
+    fn push(&mut self, seq: u64, bytes: Vec<u8>) -> Result<Vec<Vec<u8>>> {
+        if seq == 0 || seq < self.next_expected_seq {
+            return Err(BifrostError::Config(format!(
+                "rejecting replayed or invalid inbound stdin seq {seq} (expected >= {})",
+                self.next_expected_seq
+            )));
+        }
+        if seq
+            >= self
+                .next_expected_seq
+                .saturating_add(Self::MAX_REORDER_WINDOW)
+        {
+            return Err(BifrostError::Config(format!(
+                "rejecting out-of-window inbound stdin seq {seq} (expected < {})",
+                self.next_expected_seq
+                    .saturating_add(Self::MAX_REORDER_WINDOW)
+            )));
+        }
+        if self.pending.contains_key(&seq) {
+            return Err(BifrostError::Config(format!(
+                "rejecting duplicate buffered inbound stdin seq {seq}"
+            )));
+        }
+        self.pending.insert(seq, bytes);
+        let mut ready = Vec::new();
+        while let Some(chunk) = self.pending.remove(&self.next_expected_seq) {
+            ready.push(chunk);
+            self.next_expected_seq = self.next_expected_seq.saturating_add(1);
+        }
+        Ok(ready)
     }
 }
 
 struct ActiveCallControl {
     grant_id: String,
+    caller_call_nonce: String,
     started_at: u64,
     cancelled: AtomicBool,
     call_info: Mutex<Option<CallInfo>>,
     task: Mutex<Option<tokio::task::JoinHandle<()>>>,
     stdin_tx: Mutex<Option<tokio::sync::mpsc::Sender<Vec<u8>>>>,
-    // P1-B: per-call inbound (caller->client) anti-replay window.
-    inbound_replay: Mutex<ReplayWindow>,
+    // Ordered anti-replay + contiguous delivery buffer for caller->client stdin frames.
+    inbound_seq: Mutex<InboundSeqBuffer>,
 }
 
 struct PendingCallFrame {
@@ -184,15 +242,16 @@ struct PendingCallFrames {
 }
 
 impl ActiveCallControl {
-    fn new(grant_id: String, started_at: u64) -> Self {
+    fn new(grant_id: String, caller_call_nonce: String, started_at: u64) -> Self {
         Self {
             grant_id,
+            caller_call_nonce,
             started_at,
             cancelled: AtomicBool::new(false),
             call_info: Mutex::new(None),
             task: Mutex::new(None),
             stdin_tx: Mutex::new(None),
-            inbound_replay: Mutex::new(ReplayWindow::default()),
+            inbound_seq: Mutex::new(InboundSeqBuffer::default()),
         }
     }
 
@@ -250,10 +309,10 @@ impl ActiveCallControl {
         stdin_rx
     }
 
-    /// P1-B: returns true if the inbound (caller->client) frame `seq` is fresh
-    /// and should be processed; false if it is a replay/out-of-window frame.
-    fn accept_inbound_seq(&self, seq: u64) -> bool {
-        self.inbound_replay.lock().accept(seq)
+    /// Accepts an authenticated inbound stdin frame and returns any contiguous
+    /// chunks ready for ordered delivery to the child process.
+    fn push_inbound_stdin(&self, seq: u64, bytes: Vec<u8>) -> Result<Vec<Vec<u8>>> {
+        self.inbound_seq.lock().push(seq, bytes)
     }
 
     async fn send_stdin(&self, bytes: Vec<u8>) -> Result<()> {
@@ -267,13 +326,6 @@ impl ActiveCallControl {
             .await
             .map_err(|_| BifrostError::Config("remote call stdin channel is closed".to_string()))
     }
-}
-
-fn short_fingerprint(bytes: &[u8]) -> String {
-    digest(&SHA256, bytes).as_ref()[..6]
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect()
 }
 
 fn sha256_hex(bytes: &[u8]) -> String {
@@ -300,16 +352,11 @@ struct GrantCryptoMaterial {
     shared_secret: Vec<u8>,
     caller_ephemeral_pub: String,
     client_ephemeral_pub: String,
-    // P0-A #4 channel binding (DEFERRED ACTIVATION): SHA-256 fingerprints of
-    // both long-term keys, computed + pinned during build_grant_crypto_material.
-    // Currently NOT fed into the HKDF info at the production derive sites because
-    // the caller (bifrost-cli) does not yet append them, and "两端对称是硬约束".
-    // Kept here (and covered by unit tests) so both ends can be flipped on in
-    // lockstep later. #[allow(dead_code)] until that activation lands.
-    #[allow(dead_code)]
+    // Activated channel binding fingerprints mixed into HKDF v3 on both peers.
     caller_long_term_fp: String,
-    #[allow(dead_code)]
-    client_long_term_fp: String,
+    // For SSH grants: ssh_key_fingerprint (known offline by both peers).
+    // For PairCode grants: empty string (until all relays propagate target pubkey).
+    peer_binding_fp: String,
 }
 
 #[derive(Debug, Clone)]
@@ -375,6 +422,9 @@ pub struct RemoteInvokeWorker {
     grant_info_store: Arc<GrantInfoStore>,
     grant_policy: Arc<RwLock<HashMap<String, StoredGrantPolicy>>>,
     discovery_session: Arc<RwLock<Option<DiscoverySession>>>,
+    recent_pair_codes: Arc<RwLock<Vec<(String, u64)>>>,
+    seen_open_calls: Arc<Mutex<BoundedReplayCache>>,
+    seen_ssh_proofs: Arc<Mutex<BoundedReplayCache>>,
     ssh_key_store: Arc<SshKeyStore>,
     shutdown: Arc<AtomicBool>,
     current_stream_id: Arc<RwLock<Option<String>>>,
@@ -423,8 +473,8 @@ impl RemoteInvokeWorker {
                                 shared_secret: material.shared_secret,
                                 caller_ephemeral_pub: material.caller_ephemeral_pub,
                                 client_ephemeral_pub: material.client_ephemeral_pub,
-                                caller_long_term_fp: String::new(),
-                                client_long_term_fp: String::new(),
+                                caller_long_term_fp: material.caller_long_term_fp,
+                                peer_binding_fp: material.peer_binding_fp,
                             },
                         )
                     })
@@ -495,6 +545,15 @@ impl RemoteInvokeWorker {
             grant_info_store,
             grant_policy: Arc::new(RwLock::new(restored_grant_policy)),
             discovery_session: Arc::new(RwLock::new(None)),
+            recent_pair_codes: Arc::new(RwLock::new(Vec::new())),
+            seen_open_calls: Arc::new(Mutex::new(BoundedReplayCache::new(
+                OPEN_CALL_REPLAY_TTL_MS,
+                OPEN_CALL_REPLAY_MAX_ENTRIES,
+            ))),
+            seen_ssh_proofs: Arc::new(Mutex::new(BoundedReplayCache::new(
+                SSH_PROOF_REPLAY_TTL_MS,
+                SSH_PROOF_REPLAY_MAX_ENTRIES,
+            ))),
             ssh_key_store,
             shutdown: Arc::new(AtomicBool::new(false)),
             current_stream_id: Arc::new(RwLock::new(None)),
@@ -629,8 +688,8 @@ impl RemoteInvokeWorker {
                             shared_secret: material.shared_secret,
                             caller_ephemeral_pub: material.caller_ephemeral_pub,
                             client_ephemeral_pub: material.client_ephemeral_pub,
-                            caller_long_term_fp: String::new(),
-                            client_long_term_fp: String::new(),
+                            caller_long_term_fp: material.caller_long_term_fp,
+                            peer_binding_fp: material.peer_binding_fp,
                         },
                     )
                 })
@@ -852,11 +911,12 @@ impl RemoteInvokeWorker {
 
         let session = DiscoverySession {
             session_id,
-            pair_code,
+            pair_code: pair_code.clone(),
             expires_at,
             created_at: now_ms,
         };
 
+        self.remember_pair_code(&pair_code, now_ms);
         *self.discovery_session.write() = Some(session.clone());
         info!(
             session_id = %session.session_id,
@@ -920,14 +980,74 @@ impl RemoteInvokeWorker {
 
         let session = DiscoverySession {
             session_id: old.session_id,
-            pair_code,
+            pair_code: pair_code.clone(),
             expires_at,
             created_at: now_ms,
         };
 
+        self.remember_pair_code(&pair_code, now_ms);
         *self.discovery_session.write() = Some(session.clone());
         info!(pair_code = %session.pair_code, "refreshed pair code");
         Ok(Some(session))
+    }
+
+    fn remember_pair_code(&self, pair_code: &str, now_ms: u64) {
+        let mut recent = self.recent_pair_codes.write();
+        recent.retain(|(code, ts)| {
+            code != pair_code && now_ms.saturating_sub(*ts) <= EPHEMERAL_SIG_MAX_AGE_MS
+        });
+        recent.push((pair_code.to_string(), now_ms));
+        if recent.len() > RECENT_PAIR_CODE_MAX_ENTRIES {
+            let excess = recent.len() - RECENT_PAIR_CODE_MAX_ENTRIES;
+            recent.drain(0..excess);
+        }
+    }
+
+    fn active_pair_code_binding_contexts(
+        &self,
+        snapshot: Option<&str>,
+        now_ms: u64,
+    ) -> Vec<String> {
+        let mut seen = HashSet::new();
+        let mut contexts = Vec::new();
+        let mut push_code = |code: &str| {
+            let trimmed = code.trim();
+            if !trimmed.is_empty() && seen.insert(trimmed.to_string()) {
+                contexts.push(pair_code_binding_context(trimmed));
+            }
+        };
+        if let Some(code) = snapshot {
+            push_code(code);
+        }
+        if let Some(session) = self.discovery_session.read().as_ref() {
+            push_code(&session.pair_code);
+        }
+        for (code, ts) in self.recent_pair_codes.read().iter() {
+            if now_ms.saturating_sub(*ts) <= EPHEMERAL_SIG_MAX_AGE_MS {
+                push_code(code);
+            }
+        }
+        contexts
+    }
+
+    fn sign_target_ephemeral_pub(
+        &self,
+        caller_long_term_fp: &str,
+        caller_ephemeral_pub: &str,
+        client_ephemeral_pub: &str,
+        timestamp_ms: u64,
+    ) -> Result<String> {
+        let payload = build_target_ephemeral_signature_payload(
+            &self.identity.instance_id,
+            caller_long_term_fp,
+            caller_ephemeral_pub,
+            client_ephemeral_pub,
+            timestamp_ms,
+        );
+        let sig_b64 = self
+            .identity
+            .sign_registration_payload(payload.as_bytes())?;
+        Ok(encode_target_ephemeral_sig(timestamp_ms, &sig_b64))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -992,65 +1112,78 @@ impl RemoteInvokeWorker {
                     .to_string(),
             )
         })?;
-        // P0-A: gather the caller's long-term pubkey + ephemeral signature so
-        // build_grant_crypto_material can verify the caller signed its own
-        // ephemeral key (anti relay-MITM). Missing sig => legacy caller =>
-        // auth = None (unsigned, no pinning).
-        let (caller_long_term_pubkey, caller_fingerprint, caller_ephemeral_sig) = {
+        // F-05 FAIL-CLOSED: pairing approval strictly requires BOTH a valid
+        // caller long-term Ed25519 pubkey AND a context-bound v2 ephemeral
+        // signature. Never fall back to an unauthenticated/unsigned handshake.
+        let (top_caller_pubkey, info_caller_pubkey, caller_ephemeral_sig, pair_code_snapshot) = {
             self.pending_pairings
                 .read()
                 .get(pairing_id)
                 .map(|tp| {
                     (
+                        (!tp.request.caller_pubkey.trim().is_empty())
+                            .then(|| tp.request.caller_pubkey.trim().to_string()),
                         tp.request
                             .caller_info
                             .caller_pubkey
-                            .clone()
+                            .as_deref()
+                            .map(str::trim)
                             .filter(|s| !s.is_empty())
-                            .unwrap_or_else(|| tp.request.caller_pubkey.clone()),
-                        tp.request.caller_info.fingerprint.clone(),
-                        tp.caller_ephemeral_sig.clone(),
+                            .map(str::to_string),
+                        tp.caller_ephemeral_sig
+                            .clone()
+                            .filter(|s| !s.trim().is_empty())
+                            .or_else(|| tp.request.caller_info.caller_ephemeral_sig.clone()),
+                        tp.pair_code_snapshot.clone(),
                     )
                 })
                 .unwrap_or_default()
         };
-        // P0-A FAIL-CLOSED: if the caller advertised a long-term pubkey it MUST
-        // also present a valid ephemeral signature. This forbids a relay from
-        // stripping the signature to silently downgrade to an unauthenticated
-        // (MITM-able) handshake. Only truly legacy callers (no pubkey at all)
-        // fall through to the unauthenticated path.
-        let has_caller_sig = caller_ephemeral_sig
-            .as_deref()
-            .map(|s| !s.is_empty())
-            .unwrap_or(false);
-        if !caller_long_term_pubkey.is_empty() && !has_caller_sig {
-            return Err(BifrostError::Config(
-                "caller advertised a long-term pubkey but no ephemeral signature; \
-                 refusing potentially downgraded handshake"
-                    .to_string(),
-            ));
+        if let (Some(top), Some(info)) =
+            (top_caller_pubkey.as_deref(), info_caller_pubkey.as_deref())
+        {
+            if top != info {
+                return Err(BifrostError::Config(
+                    "pairing request has mismatched top-level and caller_info caller_pubkey; refusing tampered handshake"
+                        .to_string(),
+                ));
+            }
         }
-        let caller_auth = caller_ephemeral_sig
-            .as_deref()
-            .filter(|s| !s.is_empty())
-            .filter(|_| !caller_long_term_pubkey.is_empty())
-            .map(|sig| CallerEphemeralAuth {
-                long_term_pubkey: &caller_long_term_pubkey,
-                signature: sig,
-                // Symmetric with the caller: binding_id and signer_instance_id
-                // are both the relay-forwarded caller fingerprint (a value both
-                // peers observe). pinned_fingerprint is None because the grant
-                // caller_fingerprint is an opaque random token, not the PoP key
-                // hash, so it cannot pin the long-term key here.
-                binding_id: &caller_fingerprint,
-                signer_instance_id: &caller_fingerprint,
-                pinned_fingerprint: None,
-                timestamp: 0,
-            });
+        let caller_long_term_pubkey =
+            top_caller_pubkey.or(info_caller_pubkey).ok_or_else(|| {
+                BifrostError::Config(
+                    "pairing request is missing caller_pubkey; refusing unauthenticated handshake"
+                        .to_string(),
+                )
+            })?;
+        let caller_ephemeral_sig = caller_ephemeral_sig
+            .filter(|s| !s.trim().is_empty())
+            .ok_or_else(|| {
+                BifrostError::Config(
+                    "pairing request is missing caller_ephemeral_sig; refusing unauthenticated or downgraded handshake"
+                        .to_string(),
+                )
+            })?;
+        let now_auth = now_millis();
+        let expected_contexts =
+            self.active_pair_code_binding_contexts(pair_code_snapshot.as_deref(), now_auth);
+        let verified_caller_fp = verify_caller_ephemeral_sig_v2(
+            &caller_long_term_pubkey,
+            &caller_ephemeral_pub,
+            &caller_ephemeral_sig,
+            &expected_contexts,
+            now_auth,
+        )?;
         let crypto_material = build_grant_crypto_material(
             &caller_ephemeral_pub,
-            &self.identity.long_term_pubkey,
-            caller_auth,
+            verified_caller_fp.clone(),
+            String::new(),
+        )?;
+        let client_ephemeral_sig = self.sign_target_ephemeral_pub(
+            &verified_caller_fp,
+            &caller_ephemeral_pub,
+            &crypto_material.client_ephemeral_pub,
+            now_auth,
         )?;
         if shell_policy_binding_uses_default_ssh_key_policy(requested_policy_binding.as_ref()) {
             ensure_default_ssh_key_shell_policy()?;
@@ -1079,6 +1212,8 @@ impl RemoteInvokeWorker {
             computer_use: requested_computer_use,
             browser_use: requested_browser_use,
             client_ephemeral_pub: Some(crypto_material.client_ephemeral_pub.clone()),
+            client_long_term_pubkey: Some(self.identity.long_term_pubkey.clone()),
+            client_ephemeral_sig: Some(client_ephemeral_sig),
         };
 
         let result = match self
@@ -1124,25 +1259,12 @@ impl RemoteInvokeWorker {
             .unwrap_or("")
             .to_string();
         if !grant_id.is_empty() {
-            self.grant_crypto
-                .write()
-                .insert(grant_id.clone(), crypto_material.clone());
-            self.persist_grant_crypto(&grant_id, &crypto_material);
-            let caller_fingerprint = result
-                .get("caller_fingerprint")
-                .and_then(|v| v.as_str())
-                .filter(|s| !s.is_empty())
-                .map(|s| s.to_string())
+            let caller_fingerprint = caller_pubkey_fingerprint_from_b64(&caller_long_term_pubkey)
                 .unwrap_or(caller_fingerprint_from_pairing);
-            let client_instance_id = result
-                .get("client_instance_id")
-                .and_then(|v| v.as_str())
-                .map(|s| s.to_string())
-                .unwrap_or_else(|| self.identity.instance_id.clone());
-            let expires_at = result
-                .get("expires_at")
-                .and_then(|v| v.as_u64())
-                .or_else(|| grant_mode_ttl_ms(grant_mode).map(|ttl| now + ttl));
+            let client_instance_id = self.identity.instance_id.clone();
+            let local_expires_at = grant_mode_ttl_ms(grant_mode).map(|ttl| now.saturating_add(ttl));
+            let relay_expires_at = result.get("expires_at").and_then(|v| v.as_u64());
+            let expires_at = min_narrower_expires_at(local_expires_at, relay_expires_at);
 
             let caller_display_name = result
                 .get("caller_display_name")
@@ -1208,6 +1330,9 @@ impl RemoteInvokeWorker {
                 os_version: caller_os_version,
                 arch: caller_arch,
             };
+            // Persist authoritative local grant info and policy BEFORE exposing
+            // grant_crypto so any racing `grant_created` SSE event observes the
+            // local source of truth and cannot elevate permissions or TTL.
             self.local_grants
                 .write()
                 .insert(grant_id.clone(), grant_info.clone());
@@ -1226,6 +1351,10 @@ impl RemoteInvokeWorker {
                     stdin_allowed: shell_grant.stdin_allowed,
                 },
             );
+            self.grant_crypto
+                .write()
+                .insert(grant_id.clone(), crypto_material.clone());
+            self.persist_grant_crypto(&grant_id, &crypto_material);
             debug!(grant_id = %grant_id, "inserted grant into local_grants from approve_pairing");
         }
 
@@ -1262,6 +1391,8 @@ impl RemoteInvokeWorker {
             computer_use: None,
             browser_use: None,
             client_ephemeral_pub: None,
+            client_long_term_pubkey: None,
+            client_ephemeral_sig: None,
         };
 
         let result = match self
@@ -1405,6 +1536,7 @@ impl RemoteInvokeWorker {
     }
 
     async fn run_sse_session(&self) -> Result<()> {
+        self.relay_client.ensure_secure_base_url()?;
         let idle_timeout = Duration::from_millis(
             self.config
                 .sse_keepalive_ms
@@ -1448,12 +1580,19 @@ impl RemoteInvokeWorker {
                         let gid = gi.grant_id.clone();
                         relay_active_ids.insert(gid.clone());
                         let mut gi = apply_stored_grant_policy(gi, synced_policy.get(&gid));
-                        // Preserve existing local runtime state on SSE reconciliation so
-                        // first_authorized_at (displayed as first_connected_at) is stable
-                        // across reconnects. Only adopt current time if we have never
-                        // seen this grant locally.
-                        if let Some(existing) = self.local_grants.read().get(&gid) {
+                        // F-09: Target local grant state is the single source of truth.
+                        // Relay reconciliation may only narrow/revoke; it must never
+                        // fabricate an unapproved grant, extend expires_at, or escalate
+                        // grant_mode/scope/policies.
+                        let existing_local = self.local_grants.read().get(&gid).cloned();
+                        if let Some(existing) = existing_local.as_ref() {
                             preserve_existing_grant_runtime_state(&mut gi, existing);
+                        } else if !synced_policy.contains_key(&gid) {
+                            warn!(
+                                grant_id = %gid,
+                                "SECURITY: ignoring relay active grant missing local authorization record"
+                            );
+                            continue;
                         }
                         if !has_usable_grant_crypto(&synced_transport, &gi) {
                             if gi.auth_method == AuthMethod::SshPublickey {
@@ -1762,6 +1901,11 @@ impl RemoteInvokeWorker {
                     .get("arch")
                     .and_then(|v| v.as_str())
                     .map(|s| s.to_string()),
+                caller_ephemeral_sig: p
+                    .get("caller_ephemeral_sig")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.to_string()),
+                ssh_auth_proof: None,
             };
             let caller_pubkey = p
                 .get("caller_pubkey")
@@ -1793,14 +1937,19 @@ impl RemoteInvokeWorker {
                 "discovered pending pairing via relay polling (SSE push may have been missed)"
             );
 
+            let pair_code_snapshot = self
+                .discovery_session
+                .read()
+                .as_ref()
+                .map(|ds| ds.pair_code.clone());
             let timestamped = TimestampedPairing {
                 request,
                 received_at: now,
-                // P0-A: relay-forwarded caller ephemeral signature (if any).
                 caller_ephemeral_sig: p
                     .get("caller_ephemeral_sig")
                     .and_then(|v| v.as_str())
                     .map(|s| s.to_string()),
+                pair_code_snapshot,
             };
             self.pending_pairings
                 .write()
@@ -1925,8 +2074,8 @@ impl RemoteInvokeWorker {
                         shared_secret: material.shared_secret,
                         caller_ephemeral_pub: material.caller_ephemeral_pub,
                         client_ephemeral_pub: material.client_ephemeral_pub,
-                        caller_long_term_fp: String::new(),
-                        client_long_term_fp: String::new(),
+                        caller_long_term_fp: material.caller_long_term_fp,
+                        peer_binding_fp: material.peer_binding_fp,
                     });
             }
         }
@@ -1974,6 +2123,7 @@ impl RemoteInvokeWorker {
         self.local_grants.write().remove(grant_id);
         self.remove_grant_crypto(grant_id);
         self.remove_grant_policy(grant_id);
+        self.remove_grant_info(grant_id);
         match relay_result {
             Ok(_) => {
                 info!(grant_id = %grant_id, "grant deleted from local and relay");
@@ -2087,6 +2237,10 @@ impl RemoteInvokeWorker {
             os_version: existing.os_version.clone(),
             arch: existing.arch.clone(),
         });
+        // Preserve authoritative local runtime/expiration/mode state first,
+        // then apply the explicitly user-requested local policy updates.
+        preserve_existing_grant_runtime_state(&mut updated_info, &existing);
+        updated_info.grant_scope = updated_shell_grant.grant_scope;
         updated_info.policy_binding = updated_shell_grant.policy_binding.clone();
         updated_info.file_access = updated_shell_grant.file_access;
         updated_info.computer_use = computer_use;
@@ -2095,7 +2249,6 @@ impl RemoteInvokeWorker {
             updated_shell_grant.shell_policy_set_version_snapshot;
         updated_info.interactive_allowed = updated_shell_grant.interactive_allowed;
         updated_info.stdin_allowed = updated_shell_grant.stdin_allowed;
-        preserve_existing_grant_runtime_state(&mut updated_info, &existing);
 
         self.local_grants
             .write()
@@ -2130,6 +2283,8 @@ impl RemoteInvokeWorker {
             shared_secret: material.shared_secret.clone(),
             caller_ephemeral_pub: material.caller_ephemeral_pub.clone(),
             client_ephemeral_pub: material.client_ephemeral_pub.clone(),
+            caller_long_term_fp: material.caller_long_term_fp.clone(),
+            peer_binding_fp: material.peer_binding_fp.clone(),
         };
         if let Err(error) =
             self.grant_crypto_store
@@ -2159,11 +2314,8 @@ impl RemoteInvokeWorker {
             shared_secret: stored.shared_secret.clone(),
             caller_ephemeral_pub: stored.caller_ephemeral_pub.clone(),
             client_ephemeral_pub: stored.client_ephemeral_pub.clone(),
-            // Legacy persisted crypto predates channel binding; empty fps keep
-            // the derived key byte-identical to the caller (which also omits
-            // long-term fps until caller-side binding is wired).
-            caller_long_term_fp: String::new(),
-            client_long_term_fp: String::new(),
+            caller_long_term_fp: stored.caller_long_term_fp.clone(),
+            peer_binding_fp: stored.peer_binding_fp.clone(),
         };
         self.grant_crypto
             .write()
@@ -2400,10 +2552,15 @@ impl RemoteInvokeWorker {
                 }
                 if has_usable_grant_crypto(&self.grant_crypto.read(), &grant_info) {
                     info!(grant_id = %grant_id, "grant crypto arrived after bounded wait; accepting grant");
-                    self.persist_grant_info(&grant_id, &grant_info);
-                    self.local_grants
-                        .write()
-                        .insert(grant_id.clone(), grant_info);
+                    let merged = {
+                        let mut grants = self.local_grants.write();
+                        if let Some(existing) = grants.get(&grant_id) {
+                            preserve_existing_grant_runtime_state(&mut grant_info, existing);
+                        }
+                        grants.insert(grant_id.clone(), grant_info.clone());
+                        grant_info
+                    };
+                    self.persist_grant_info(&grant_id, &merged);
                     return;
                 }
             }
@@ -2420,10 +2577,15 @@ impl RemoteInvokeWorker {
             );
             return;
         }
-        self.persist_grant_info(&grant_id, &grant_info);
-        self.local_grants
-            .write()
-            .insert(grant_id.clone(), grant_info);
+        let merged = {
+            let mut grants = self.local_grants.write();
+            if let Some(existing) = grants.get(&grant_id) {
+                preserve_existing_grant_runtime_state(&mut grant_info, existing);
+            }
+            grants.insert(grant_id.clone(), grant_info.clone());
+            grant_info
+        };
+        self.persist_grant_info(&grant_id, &merged);
         info!(grant_id = %grant_id, "synchronized approved grant from relay");
     }
 
@@ -2438,159 +2600,236 @@ impl RemoteInvokeWorker {
         }
     }
 
+    fn build_ssh_connect_rejected(
+        connect_id: &str,
+        reason: impl Into<String>,
+    ) -> SshConnectResultRequest {
+        SshConnectResultRequest {
+            connect_id: connect_id.to_string(),
+            status: SshConnectResultStatus::Rejected,
+            grant_id: None,
+            expires_at: None,
+            reason: Some(reason.into()),
+            caller_fingerprint: None,
+            ssh_key_fingerprint: None,
+            grant_mode: None,
+            grant_scope: None,
+            file_access: None,
+            caller_ephemeral_pub: None,
+            client_ephemeral_pub: None,
+            client_long_term_pubkey: None,
+            client_ephemeral_sig: None,
+        }
+    }
+
     fn build_ssh_connect_result(&self, event: &SshConnectEvent) -> SshConnectResultRequest {
+        // F-03: Never authorize based on `event.relay_verified` alone. Keep
+        // `!event.relay_verified` as a fast reject, and ALWAYS verify the caller's
+        // end-to-end SSH private key signature locally against our own ssh_key_store.
         if !event.relay_verified {
-            return SshConnectResultRequest {
-                connect_id: event.connect_id.clone(),
-                status: SshConnectResultStatus::Rejected,
-                grant_id: None,
-                expires_at: None,
-                reason: Some("relay_not_verified".to_string()),
-                caller_fingerprint: None,
-                ssh_key_fingerprint: None,
-                grant_mode: None,
-                grant_scope: None,
-                file_access: None,
-                caller_ephemeral_pub: None,
-                client_ephemeral_pub: None,
-            };
+            return Self::build_ssh_connect_rejected(&event.connect_id, "relay_not_verified");
         }
 
         let active_key = match self.ssh_key_store.get_active_key() {
             Ok(Some(key)) => key,
             Ok(None) => {
-                return SshConnectResultRequest {
-                    connect_id: event.connect_id.clone(),
-                    status: SshConnectResultStatus::Rejected,
-                    grant_id: None,
-                    expires_at: None,
-                    reason: Some("ssh_key_not_found".to_string()),
-                    caller_fingerprint: None,
-                    ssh_key_fingerprint: None,
-                    grant_mode: None,
-                    grant_scope: None,
-                    file_access: None,
-                    caller_ephemeral_pub: None,
-                    client_ephemeral_pub: None,
-                };
+                return Self::build_ssh_connect_rejected(&event.connect_id, "ssh_key_not_found");
             }
             Err(error) => {
                 warn!(error = %error, "load active ssh key failed");
-                return SshConnectResultRequest {
-                    connect_id: event.connect_id.clone(),
-                    status: SshConnectResultStatus::Rejected,
-                    grant_id: None,
-                    expires_at: None,
-                    reason: Some("ssh_key_store_unavailable".to_string()),
-                    caller_fingerprint: None,
-                    ssh_key_fingerprint: None,
-                    grant_mode: None,
-                    grant_scope: None,
-                    file_access: None,
-                    caller_ephemeral_pub: None,
-                    client_ephemeral_pub: None,
-                };
+                return Self::build_ssh_connect_rejected(
+                    &event.connect_id,
+                    "ssh_key_store_unavailable",
+                );
             }
         };
 
         if active_key.record.device_code != event.device_code {
-            return SshConnectResultRequest {
-                connect_id: event.connect_id.clone(),
-                status: SshConnectResultStatus::Rejected,
-                grant_id: None,
-                expires_at: None,
-                reason: Some("ssh_key_not_found".to_string()),
-                caller_fingerprint: None,
-                ssh_key_fingerprint: None,
-                grant_mode: None,
-                grant_scope: None,
-                file_access: None,
-                caller_ephemeral_pub: None,
-                client_ephemeral_pub: None,
-            };
+            return Self::build_ssh_connect_rejected(&event.connect_id, "ssh_key_not_found");
         }
 
         if active_key.record.ssh_key_fingerprint != event.ssh_key_fingerprint {
-            return SshConnectResultRequest {
-                connect_id: event.connect_id.clone(),
-                status: SshConnectResultStatus::Rejected,
-                grant_id: None,
-                expires_at: None,
-                reason: Some("ssh_key_fingerprint_mismatch".to_string()),
-                caller_fingerprint: None,
-                ssh_key_fingerprint: None,
-                grant_mode: None,
-                grant_scope: None,
-                file_access: None,
-                caller_ephemeral_pub: None,
-                client_ephemeral_pub: None,
-            };
+            return Self::build_ssh_connect_rejected(
+                &event.connect_id,
+                "ssh_key_fingerprint_mismatch",
+            );
         }
 
+        let Some(caller_ephemeral_pub) = event
+            .caller_ephemeral_pub
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+        else {
+            return Self::build_ssh_connect_rejected(
+                &event.connect_id,
+                "caller_ephemeral_pub is required for encrypted ssh remote commands",
+            );
+        };
+
+        let top_caller_pubkey = event
+            .caller_pubkey
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let info_caller_pubkey = event
+            .caller_info
+            .as_ref()
+            .and_then(|info| info.caller_pubkey.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if let (Some(top), Some(info)) = (top_caller_pubkey, info_caller_pubkey) {
+            if top != info {
+                warn!(
+                    connect_id = %event.connect_id,
+                    "SECURITY: rejecting ssh_connect with mismatched top-level and caller_info caller_pubkey"
+                );
+                return Self::build_ssh_connect_rejected(
+                    &event.connect_id,
+                    "caller_pubkey_mismatch",
+                );
+            }
+        }
+        let Some(caller_pubkey) = top_caller_pubkey.or(info_caller_pubkey) else {
+            return Self::build_ssh_connect_rejected(
+                &event.connect_id,
+                "caller_pubkey_required_for_ssh_e2ee",
+            );
+        };
+
+        let Some(ssh_auth_proof) = event.ssh_auth_proof.as_ref().or_else(|| {
+            event
+                .caller_info
+                .as_ref()
+                .and_then(|info| info.ssh_auth_proof.as_ref())
+        }) else {
+            warn!(
+                connect_id = %event.connect_id,
+                "SECURITY: rejecting ssh_connect without end-to-end ssh_auth_proof (relay_verified is not trusted)"
+            );
+            return Self::build_ssh_connect_rejected(&event.connect_id, "ssh_auth_proof_required");
+        };
+
+        let Some(caller_ephemeral_sig) = event
+            .caller_ephemeral_sig
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| {
+                event
+                    .caller_info
+                    .as_ref()
+                    .and_then(|info| info.caller_ephemeral_sig.as_deref())
+                    .filter(|s| !s.trim().is_empty())
+            })
+        else {
+            warn!(
+                connect_id = %event.connect_id,
+                "SECURITY: rejecting ssh_connect without caller_ephemeral_sig"
+            );
+            return Self::build_ssh_connect_rejected(
+                &event.connect_id,
+                "caller_ephemeral_sig_required",
+            );
+        };
+
         let now = now_millis();
-        let crypto_material = match event.caller_ephemeral_pub.as_deref() {
-            Some(caller_ephemeral_pub) => match build_grant_crypto_material(
-                caller_ephemeral_pub,
-                &self.identity.long_term_pubkey,
-                // SSH-connect path is already authenticated by the SSH key
-                // fingerprint above, so no separate ephemeral signature is
-                // required here (auth = None keeps legacy channel binding).
-                None,
-            ) {
-                Ok(material) => material,
-                Err(error) => {
-                    warn!(error = %error, "build ssh connect encrypted transport failed");
-                    return SshConnectResultRequest {
-                        connect_id: event.connect_id.clone(),
-                        status: SshConnectResultStatus::Rejected,
-                        grant_id: None,
-                        expires_at: None,
-                        reason: Some("invalid_caller_ephemeral_pub".to_string()),
-                        caller_fingerprint: None,
-                        ssh_key_fingerprint: None,
-                        grant_mode: None,
-                        grant_scope: None,
-                        file_access: None,
-                        caller_ephemeral_pub: None,
-                        client_ephemeral_pub: None,
-                    };
-                }
-            },
-            None => {
-                return SshConnectResultRequest {
-                    connect_id: event.connect_id.clone(),
-                    status: SshConnectResultStatus::Rejected,
-                    grant_id: None,
-                    expires_at: None,
-                    reason: Some(
-                        "caller_ephemeral_pub is required for encrypted ssh remote commands"
-                            .to_string(),
-                    ),
-                    caller_fingerprint: None,
-                    ssh_key_fingerprint: None,
-                    grant_mode: None,
-                    grant_scope: None,
-                    file_access: None,
-                    caller_ephemeral_pub: None,
-                    client_ephemeral_pub: None,
-                };
+        let replay_key = format!(
+            "ssh:{}:{}",
+            ssh_auth_proof.challenge_id, ssh_auth_proof.signature
+        );
+        if self.seen_ssh_proofs.lock().contains_fresh(&replay_key, now) {
+            warn!(
+                connect_id = %event.connect_id,
+                "SECURITY: rejecting replayed ssh_auth_proof"
+            );
+            return Self::build_ssh_connect_rejected(&event.connect_id, "ssh_auth_proof_replayed");
+        }
+
+        if let Err(error) = verify_ssh_e2e_proof(
+            &active_key.record.public_key_pem,
+            &active_key.record.device_code,
+            &active_key.record.ssh_key_fingerprint,
+            caller_ephemeral_pub,
+            caller_pubkey,
+            ssh_auth_proof,
+            now,
+        ) {
+            warn!(
+                connect_id = %event.connect_id,
+                error = %error,
+                "SECURITY: end-to-end SSH signature verification failed on target"
+            );
+            return Self::build_ssh_connect_rejected(
+                &event.connect_id,
+                "ssh_e2e_signature_invalid",
+            );
+        }
+
+        let ssh_context = ssh_device_binding_context(&active_key.record.device_code);
+        let verified_caller_fp = match verify_caller_ephemeral_sig_v2(
+            caller_pubkey,
+            caller_ephemeral_pub,
+            caller_ephemeral_sig,
+            &[ssh_context],
+            now,
+        ) {
+            Ok(fp) => fp,
+            Err(error) => {
+                warn!(
+                    connect_id = %event.connect_id,
+                    error = %error,
+                    "SECURITY: caller_ephemeral_sig verification failed during ssh_connect"
+                );
+                return Self::build_ssh_connect_rejected(
+                    &event.connect_id,
+                    "caller_ephemeral_sig_invalid",
+                );
             }
         };
+
+        if let Err(error) = self.seen_ssh_proofs.lock().record_all(&[replay_key], now) {
+            warn!(
+                connect_id = %event.connect_id,
+                error = %error,
+                "SECURITY: failed to record ssh_auth_proof in replay cache"
+            );
+            return Self::build_ssh_connect_rejected(&event.connect_id, "ssh_auth_proof_replayed");
+        }
+
+        let crypto_material = match build_grant_crypto_material(
+            caller_ephemeral_pub,
+            verified_caller_fp.clone(),
+            active_key.record.ssh_key_fingerprint.clone(),
+        ) {
+            Ok(material) => material,
+            Err(error) => {
+                warn!(error = %error, "build ssh connect encrypted transport failed");
+                return Self::build_ssh_connect_rejected(
+                    &event.connect_id,
+                    "invalid_caller_ephemeral_pub",
+                );
+            }
+        };
+
+        let client_ephemeral_sig = match self.sign_target_ephemeral_pub(
+            &verified_caller_fp,
+            caller_ephemeral_pub,
+            &crypto_material.client_ephemeral_pub,
+            now,
+        ) {
+            Ok(sig) => sig,
+            Err(error) => {
+                warn!(error = %error, "sign target client_ephemeral_pub for ssh_connect failed");
+                return Self::build_ssh_connect_rejected(
+                    &event.connect_id,
+                    "target_identity_sign_failed",
+                );
+            }
+        };
+
         let grant_id = uuid::Uuid::new_v4().to_string();
         let grant_mode = GrantMode::Permanent;
         let expires_at = None;
-        let caller_fingerprint = event
-            .caller_info
-            .as_ref()
-            .and_then(|info| {
-                info.caller_pubkey
-                    .as_deref()
-                    .and_then(caller_pubkey_fingerprint_from_b64)
-                    .or_else(|| {
-                        let fingerprint = info.fingerprint.trim();
-                        (!fingerprint.is_empty()).then(|| fingerprint.to_string())
-                    })
-            })
+        let caller_fingerprint = caller_pubkey_fingerprint_from_b64(caller_pubkey)
             .unwrap_or_else(|| active_key.record.ssh_key_fingerprint.clone());
         if let Err(error) = ensure_default_ssh_key_shell_policy() {
             warn!(error = %error, "seed default SSH-key shell policy failed before ssh connect");
@@ -2677,9 +2916,15 @@ impl RemoteInvokeWorker {
             .insert(grant_id.clone(), crypto_material.clone());
         self.persist_grant_crypto(&grant_id, &crypto_material);
 
+        let sanitized_caller_info = event.caller_info.as_ref().map(|info| {
+            let mut clean = info.clone();
+            clean.ssh_auth_proof = None;
+            clean.caller_ephemeral_sig = None;
+            clean
+        });
         if let Err(error) = self
             .ssh_key_store
-            .mark_used(&event.device_code, event.caller_info.as_ref())
+            .mark_used(&event.device_code, sanitized_caller_info.as_ref())
         {
             warn!(error = %error, "update ssh key usage info failed");
         }
@@ -2697,6 +2942,8 @@ impl RemoteInvokeWorker {
             file_access: Some(shell_grant.file_access),
             caller_ephemeral_pub: Some(crypto_material.caller_ephemeral_pub),
             client_ephemeral_pub: Some(crypto_material.client_ephemeral_pub),
+            client_long_term_pubkey: Some(self.identity.long_term_pubkey.clone()),
+            client_ephemeral_sig: Some(client_ephemeral_sig),
         }
     }
 
@@ -2758,6 +3005,11 @@ impl RemoteInvokeWorker {
                     .get("arch")
                     .and_then(|v| v.as_str())
                     .map(|s| s.to_string()),
+                caller_ephemeral_sig: data
+                    .get("caller_ephemeral_sig")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.to_string()),
+                ssh_auth_proof: None,
             }
         };
 
@@ -2798,14 +3050,19 @@ impl RemoteInvokeWorker {
             "received pairing request, awaiting user decision"
         );
 
+        let pair_code_snapshot = self
+            .discovery_session
+            .read()
+            .as_ref()
+            .map(|ds| ds.pair_code.clone());
         let timestamped = TimestampedPairing {
             request,
             received_at: now_millis(),
-            // P0-A: relay-forwarded caller ephemeral signature (if any).
             caller_ephemeral_sig: data
                 .get("caller_ephemeral_sig")
                 .and_then(|v| v.as_str())
                 .map(|s| s.to_string()),
+            pair_code_snapshot,
         };
         self.pending_pairings
             .write()
@@ -2857,36 +3114,56 @@ impl RemoteInvokeWorker {
             .and_then(|value| serde_json::from_value(value.clone()).ok())
             .unwrap_or_default();
 
+        // F-01 / F-07: Reject duplicate or in-flight outer call_id before
+        // touching grant state so a malicious relay cannot force nonce reuse.
+        let now_open = now_millis();
+        if self.active_calls.read().contains_key(&call_id)
+            || self
+                .seen_open_calls
+                .lock()
+                .contains_fresh(&format!("cid:{call_id}"), now_open)
         {
-            let needs_insert = !self.local_grants.read().contains_key(&grant_id);
-            if needs_insert {
-                let active_ssh_key = self.get_active_ssh_key().ok().flatten();
-                let grant_info = recover_grant_info_from_call_open(
-                    &data,
-                    grant_id.clone(),
-                    &self.identity.instance_id,
-                    command_kind,
-                    active_ssh_key.as_ref(),
-                );
-                if grant_info.ssh_key_fingerprint.is_some() {
-                    if let Err(error) = self.ensure_active_ssh_file_access_policy() {
-                        warn!(
-                            error = %error,
-                            grant_id = %grant_id,
-                            "auto-recovered SSH grant but failed to restore default file policy"
-                        );
-                    }
-                }
-                self.persist_grant_info(&grant_id, &grant_info);
-                self.local_grants
-                    .write()
-                    .insert(grant_id.clone(), grant_info);
-                info!(
-                    call_id = %call_id,
-                    grant_id = %grant_id,
-                    "auto-recovered grant from call_open (relay pre-validated)"
-                );
-            }
+            warn!(
+                call_id = %call_id,
+                grant_id = %grant_id,
+                "SECURITY: rejecting replayed or duplicate call_id in call_open"
+            );
+            self.send_call_exit(
+                &call_id,
+                -2,
+                Some("replayed call_id rejected".to_string()),
+                None,
+                None,
+                0,
+            )
+            .await;
+            return;
+        }
+
+        // F-09: Target local grant store is the ONLY source of truth. Never
+        // recover or synthesize a grant from relay-supplied call_open fields.
+        if !self.local_grants.read().contains_key(&grant_id) {
+            self.restore_persisted_grants_for_current_relay();
+        }
+        if !self.local_grants.read().contains_key(&grant_id) {
+            warn!(
+                call_id = %call_id,
+                grant_id = %grant_id,
+                "SECURITY: call_open rejected — grant_id not present in local authoritative store"
+            );
+            self.send_call_exit(
+                &call_id,
+                -2,
+                Some(format!(
+                    "grant {} not found locally; re-authorization required",
+                    grant_id
+                )),
+                None,
+                None,
+                0,
+            )
+            .await;
+            return;
         }
 
         let grant_reject_reason: Option<String> = {
@@ -3030,18 +3307,38 @@ impl RemoteInvokeWorker {
             }
         };
 
-        let mut command = match self.decrypt_call_command(
+        let decrypted_open = match self.decrypt_call_command(
             &grant_id,
             &call_id,
             command_kind,
-            grant_scope,
             &encrypted_payload,
         ) {
-            Ok(command) => command,
+            Ok(decrypted) => decrypted,
             Err(error) => {
                 worker_undecodable(&call_id, &grant_id, command_kind);
                 self.send_call_exit(&call_id, -2, Some(error.to_string()), None, None, 0)
                     .await;
+                return;
+            }
+        };
+        let mut command = decrypted_open.command;
+        let caller_call_nonce = decrypted_open.caller_call_nonce;
+
+        let grant_crypto = match self.get_grant_crypto(&grant_id) {
+            Some(crypto) => crypto,
+            None => {
+                self.send_call_exit(
+                    &call_id,
+                    -2,
+                    Some(
+                        "missing grant shared secret for encrypted remote command stream; reconnect is required"
+                            .to_string(),
+                    ),
+                    None,
+                    None,
+                    0,
+                )
+                .await;
                 return;
             }
         };
@@ -3052,8 +3349,15 @@ impl RemoteInvokeWorker {
                 command.kind, command_kind
             );
             warn!(call_id = %call_id, grant_id = %grant_id, %reason, "SECURITY: command kind mismatch");
-            self.send_call_exit(&call_id, -2, Some(reason), None, None, 0)
-                .await;
+            self.send_encrypted_call_exit(
+                &grant_crypto,
+                &call_id,
+                &caller_call_nonce,
+                -2,
+                Some(reason),
+                0,
+            )
+            .await;
             return;
         }
         command.grant_id = Some(grant_id.clone());
@@ -3072,8 +3376,15 @@ impl RemoteInvokeWorker {
                     query.command_id()
                 );
                 warn!(call_id = %call_id, grant_id = %grant_id, %reason, "SECURITY: mutating query kind mismatch");
-                self.send_call_exit(&call_id, -2, Some(reason), None, None, 0)
-                    .await;
+                self.send_encrypted_call_exit(
+                    &grant_crypto,
+                    &call_id,
+                    &caller_call_nonce,
+                    -2,
+                    Some(reason),
+                    0,
+                )
+                .await;
                 return;
             }
         }
@@ -3085,8 +3396,15 @@ impl RemoteInvokeWorker {
             &self.executor,
         ) {
             worker_policy_denied(&call_id, &grant_id, command_kind);
-            self.send_call_exit(&call_id, -2, Some(reason), None, None, 0)
-                .await;
+            self.send_encrypted_call_exit(
+                &grant_crypto,
+                &call_id,
+                &caller_call_nonce,
+                -2,
+                Some(reason),
+                0,
+            )
+            .await;
             return;
         }
 
@@ -3120,16 +3438,16 @@ impl RemoteInvokeWorker {
                     max_active_calls = max_active,
                     "rejecting call_open: max_active_calls exceeded"
                 );
-                self.send_call_exit(
+                self.send_encrypted_call_exit(
+                    &grant_crypto,
                     &call_id,
+                    &caller_call_nonce,
                     -2,
                     Some(format!(
                         "[remote.max_active_calls_exceeded] client is at its concurrency limit \
                          ({active_now}/{max_active} active calls); retry after an in-flight call \
                          finishes"
                     )),
-                    None,
-                    None,
                     0,
                 )
                 .await;
@@ -3138,20 +3456,24 @@ impl RemoteInvokeWorker {
         }
 
         let call_started_at = now_millis();
-        let active_call = Arc::new(ActiveCallControl::new(grant_id.clone(), call_started_at));
+        let active_call = Arc::new(ActiveCallControl::new(
+            grant_id.clone(),
+            caller_call_nonce.clone(),
+            call_started_at,
+        ));
         let accepts_stdin = command_accepts_stdin(&command);
         let has_early_stdin = self.early_call_frames.read().contains_key(&call_id);
         if has_early_stdin && !accepts_stdin {
             self.early_call_frames.write().remove(&call_id);
-            self.send_call_exit(
+            self.send_encrypted_call_exit(
+                &grant_crypto,
                 &call_id,
+                &caller_call_nonce,
                 -2,
                 Some(
                     "[remote.stdin_not_allowed] caller sent stdin for a command that does not accept stdin"
                         .to_string(),
                 ),
-                None,
-                None,
                 0,
             )
             .await;
@@ -3166,8 +3488,15 @@ impl RemoteInvokeWorker {
                 self.active_calls.write().remove(&call_id);
                 let message = format!("[remote.stdin_early_buffer_rejected] {error}");
                 warn!(call_id = %call_id, error = %error, "rejecting call_open after early stdin buffering failed");
-                self.send_call_exit(&call_id, -2, Some(message), None, None, 0)
-                    .await;
+                self.send_encrypted_call_exit(
+                    &grant_crypto,
+                    &call_id,
+                    &caller_call_nonce,
+                    -2,
+                    Some(message),
+                    0,
+                )
+                .await;
                 return;
             }
         }
@@ -3241,25 +3570,6 @@ impl RemoteInvokeWorker {
         active_call.set_call_info(call_info.clone());
         self.persist_call_history_entry(&call_info);
 
-        let grant_crypto = match self.get_grant_crypto(&grant_id) {
-            Some(crypto) => crypto,
-            None => {
-                self.send_call_exit(
-                    &call_id,
-                    -2,
-                    Some(
-                        "missing grant shared secret for encrypted remote command stream; reconnect is required"
-                            .to_string(),
-                    ),
-                    None,
-                    None,
-                    0,
-                )
-                .await;
-                return;
-            }
-        };
-
         let executor = Arc::clone(&self.executor);
         let relay_client = Arc::clone(&self.relay_client);
         let instance_id = self.identity.instance_id.clone();
@@ -3272,7 +3582,7 @@ impl RemoteInvokeWorker {
         let call_history_retention_days = self.config.retention_days;
         let cid = call_id.clone();
         let command_kind_for_stream = command.kind;
-        let grant_scope_for_stream = grant_scope;
+        let call_nonce_for_task = caller_call_nonce.clone();
 
         let task = tokio::spawn(async move {
             // Give caller-initiated cancel a short window to arrive before we begin execution.
@@ -3285,11 +3595,14 @@ impl RemoteInvokeWorker {
 
             let start = std::time::Instant::now();
             let mut next_seq = 1u64;
-            // PR B: track absolute stdout byte offset so stream_frame emission
-            // carries the real head. CLI's CallerStreamState verifies contiguity
-            // against this offset; a stuck 0u64 causes all frames after the first
-            // to be treated as reconnect/dedup candidates.
+            // PR B: track absolute stdout byte offset so encrypted stream_frame
+            // emission carries the real head.
             let mut next_stdout_offset: u64 = 0;
+            // F-08: track exact emitted frame count and rolling SHA-256 over the
+            // UTF-8 chunks encrypted into `/frame` so caller can verify strict
+            // ordering and completeness against `exit_encrypted`.
+            let mut emitted_stdout_hasher = ring::digest::Context::new(&SHA256);
+            let mut emitted_stream_hasher = ring::digest::Context::new(&SHA256);
             // PR #4c-2: register a session in the global ring so tee/resume can work.
             let _session_registered = session_ring::register_session_str(&cid);
 
@@ -3297,27 +3610,29 @@ impl RemoteInvokeWorker {
                 executor.execute_with_stdout_sink(&command, stdin_rx, |chunk| {
                     let relay_client = Arc::clone(&relay_client);
                     let cid = cid.clone();
+                    let call_nonce = call_nonce_for_task.clone();
                     let instance_id = instance_id.clone();
                     let grant_crypto = grant_crypto.clone();
                     let seq = next_seq;
                     next_seq += 1;
                     let offset_for_stream = next_stdout_offset;
                     next_stdout_offset = next_stdout_offset.saturating_add(chunk.len() as u64);
+                    let chunk_utf8 = String::from_utf8_lossy(&chunk).into_owned();
+                    emitted_stdout_hasher.update(chunk_utf8.as_bytes());
+                    emitted_stream_hasher.update(&chunk);
 
                     async move {
                         // PR #4c-2: mirror stdout bytes into the session ring
                         // for resume. Silent no-op if cid is not a UUID.
                         session_ring::tee_stdout_str(&cid, &chunk);
-                        // PR#6c: clone before chunk/instance_id get moved into legacy path
                         let chunk_bytes_for_stream = chunk.clone();
                         let instance_id_for_stream = instance_id.clone();
                         let envelope = Self::encrypt_call_frame(
                             &grant_crypto,
                             &cid,
+                            &call_nonce,
                             seq,
-                            String::from_utf8_lossy(&chunk).into_owned(),
-                            command_kind_for_stream,
-                            grant_scope_for_stream,
+                            chunk_utf8,
                         )?;
 
                         let envelope_json = serde_json::to_string(&envelope).unwrap_or_default();
@@ -3327,39 +3642,55 @@ impl RemoteInvokeWorker {
                             envelope_json,
                         };
 
-                        // PR#6c-followup: run the legacy /frame POST and the
-                        // new /stream-frame POST concurrently with tokio::join!
-                        // so neither RTT serializes the stdout chunk sink. The
-                        // stream_frame result is intentionally best-effort (the
-                        // legacy envelope path remains the source of truth
-                        // until PR #5e flips the caller default), but running
-                        // both in parallel prevents either slow leg from
-                        // blocking the executor read loop — the root cause of
-                        // the CI hang reverted in f1e2f88.
+                        // F-02: /stream-frame MUST be AEAD-encrypted under the
+                        // dedicated ClientToCallerStreamFrame v3 subkey — never
+                        // transmit plaintext Base64 stdout to the relay.
                         let legacy_fut = relay_client.post_call_frame(&cid, &frame_req);
                         let stream_frame = stream_emit::build_stdout_frame(
                             seq,
                             offset_for_stream,
                             &chunk_bytes_for_stream,
                         );
-                        let stream_frame_json = stream_emit::frame_to_json(&stream_frame);
+                        let encrypted_stream_json = Self::encrypt_call_stream_frame(
+                            &grant_crypto,
+                            &cid,
+                            &call_nonce,
+                            seq,
+                            &stream_frame,
+                        )
+                        .and_then(|env| {
+                            serde_json::to_string(&env).map_err(|e| {
+                                BifrostError::Config(format!(
+                                    "serialize encrypted stream frame envelope: {e}"
+                                ))
+                            })
+                        });
                         let cid_for_stream = cid.clone();
                         let relay_for_stream = Arc::clone(&relay_client);
                         let stream_fut = async move {
-                            if let Some(frame_json) = stream_frame_json {
-                                let stream_req = ClientCallStreamFrameRequest {
-                                    call_id: cid_for_stream.clone(),
-                                    client_instance_id: instance_id_for_stream,
-                                    frame_json,
-                                };
-                                if let Err(err) = relay_for_stream
-                                    .post_call_stream_frame(&cid_for_stream, &stream_req)
-                                    .await
-                                {
-                                    tracing::debug!(
+                            match encrypted_stream_json {
+                                Ok(frame_json) => {
+                                    let stream_req = ClientCallStreamFrameRequest {
+                                        call_id: cid_for_stream.clone(),
+                                        client_instance_id: instance_id_for_stream,
+                                        frame_json,
+                                    };
+                                    if let Err(err) = relay_for_stream
+                                        .post_call_stream_frame(&cid_for_stream, &stream_req)
+                                        .await
+                                    {
+                                        tracing::debug!(
+                                            call_id = %cid_for_stream,
+                                            ?err,
+                                            "parallel encrypted stream_frame post failed"
+                                        );
+                                    }
+                                }
+                                Err(err) => {
+                                    tracing::error!(
                                         call_id = %cid_for_stream,
-                                        ?err,
-                                        "parallel stream_frame post failed"
+                                        error = %err,
+                                        "failed to encrypt stream_frame; skipping plaintext fallback"
                                     );
                                 }
                             }
@@ -3371,6 +3702,19 @@ impl RemoteInvokeWorker {
             )
             .await;
             let duration_ms = start.elapsed().as_millis() as u64;
+            let total_frames = next_seq.saturating_sub(1);
+            let emitted_stdout_sha256: String = emitted_stdout_hasher
+                .finish()
+                .as_ref()
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect();
+            let emitted_stream_sha256: String = emitted_stream_hasher
+                .finish()
+                .as_ref()
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect();
 
             match result {
                 Ok(response) => {
@@ -3386,14 +3730,20 @@ impl RemoteInvokeWorker {
                         active_calls.write().remove(&cid);
                         return;
                     }
+                    let stderr_sha256 = response
+                        .stderr_sha256_full
+                        .clone()
+                        .or_else(|| response.stderr.as_deref().map(|s| sha256_hex(s.as_bytes())));
                     let exit_encrypted = match Self::encrypt_call_exit(
                         &grant_crypto,
                         &cid,
+                        &call_nonce_for_task,
                         response.exit_code,
                         Some(duration_ms),
                         response.stderr.clone(),
-                        response.stdout_digest.clone(),
-                        response.stderr_digest.clone(),
+                        total_frames,
+                        emitted_stdout_sha256.clone(),
+                        stderr_sha256,
                     ) {
                         Ok(payload) => Some(payload),
                         Err(error) => {
@@ -3412,27 +3762,27 @@ impl RemoteInvokeWorker {
                             None
                         }
                     };
+                    // F-02: never leak plaintext stderr or stdout/stderr digests on the
+                    // outer relay request; all authoritative result fields travel inside
+                    // `exit_encrypted`.
                     let exit_req = ClientCallExitRequest {
                         call_id: cid.clone(),
                         client_instance_id: instance_id.clone(),
                         exit_code: response.exit_code,
                         duration_ms: Some(duration_ms),
                         stderr: None,
-                        stdout_digest: response.stdout_digest.clone(),
-                        stderr_digest: response.stderr_digest.clone(),
+                        stdout_digest: None,
+                        stderr_digest: None,
                         bytes_in: Some(0),
-                        bytes_out: response.stdout.as_ref().map(|s| s.len() as u64),
+                        bytes_out: Some(next_stdout_offset),
                         exit_encrypted,
                     };
 
                     let done_frame = stream_emit::build_done_frame(
                         response.exit_code,
-                        response.stdout_total_bytes.unwrap_or(0),
+                        next_stdout_offset,
                         response.stderr_total_bytes.unwrap_or(0),
-                        response
-                            .stdout_sha256_full
-                            .clone()
-                            .unwrap_or_else(|| sha256_hex(b"")),
+                        emitted_stream_sha256,
                         response
                             .stderr_sha256_full
                             .clone()
@@ -3441,20 +3791,27 @@ impl RemoteInvokeWorker {
                         None,
                         None,
                     );
-                    if let Some(frame_json) = stream_emit::frame_to_json(&done_frame) {
-                        let stream_req = ClientCallStreamFrameRequest {
-                            call_id: cid.clone(),
-                            client_instance_id: instance_id.clone(),
-                            frame_json,
-                        };
-                        if let Err(error) =
-                            relay_client.post_call_stream_frame(&cid, &stream_req).await
-                        {
-                            debug!(
-                                call_id = %cid,
-                                ?error,
-                                "failed to post terminal stream_frame"
-                            );
+                    if let Ok(done_env) = Self::encrypt_call_stream_done(
+                        &grant_crypto,
+                        &cid,
+                        &call_nonce_for_task,
+                        &done_frame,
+                    ) {
+                        if let Ok(frame_json) = serde_json::to_string(&done_env) {
+                            let stream_req = ClientCallStreamFrameRequest {
+                                call_id: cid.clone(),
+                                client_instance_id: instance_id.clone(),
+                                frame_json,
+                            };
+                            if let Err(error) =
+                                relay_client.post_call_stream_frame(&cid, &stream_req).await
+                            {
+                                debug!(
+                                    call_id = %cid,
+                                    ?error,
+                                    "failed to post encrypted terminal stream_frame"
+                                );
+                            }
                         }
                     }
 
@@ -3477,8 +3834,8 @@ impl RemoteInvokeWorker {
                             },
                             exit_code: response.exit_code,
                             duration_ms,
-                            bytes_out: response.stdout.as_ref().map(|s| s.len() as u64),
-                            stdout_digest: response.stdout_digest.clone(),
+                            bytes_out: Some(next_stdout_offset),
+                            stdout_digest: Some(emitted_stdout_sha256),
                             stderr_digest: response.stderr_digest.clone(),
                         })
                     {
@@ -3499,11 +3856,6 @@ impl RemoteInvokeWorker {
                         return;
                     }
                     worker_failed(&cid, command_kind_for_stream, duration_ms);
-                    // PR#8-followup: the success branch already finalizes the
-                    // session ring on Done; the error branch previously skipped
-                    // finalize, leaking the 128 MiB ring forever. Close it now
-                    // so the global registry does not grow unbounded for
-                    // failed calls.
                     session_ring::finalize_session_str(
                         &cid,
                         super::session_ring::SessionStatus::Failed {
@@ -3511,14 +3863,17 @@ impl RemoteInvokeWorker {
                         },
                     );
                     let stderr = e.to_string();
+                    let stderr_sha = sha256_hex(stderr.as_bytes());
                     let exit_encrypted = match Self::encrypt_call_exit(
                         &grant_crypto,
                         &cid,
+                        &call_nonce_for_task,
                         -1,
                         Some(duration_ms),
                         Some(stderr.clone()),
-                        None,
-                        Some(crate::remote_invoke::executor::sha1_hex(&stderr)),
+                        total_frames,
+                        emitted_stdout_sha256,
+                        Some(stderr_sha),
                     ) {
                         Ok(payload) => Some(payload),
                         Err(error) => {
@@ -3538,9 +3893,9 @@ impl RemoteInvokeWorker {
                         duration_ms: Some(duration_ms),
                         stderr: None,
                         stdout_digest: None,
-                        stderr_digest: Some(crate::remote_invoke::executor::sha1_hex(&stderr)),
+                        stderr_digest: None,
                         bytes_in: Some(0),
-                        bytes_out: Some(0),
+                        bytes_out: Some(next_stdout_offset),
                         exit_encrypted,
                     };
 
@@ -3750,21 +4105,19 @@ impl RemoteInvokeWorker {
             return;
         };
 
-        let session_key = match derive_call_session_key(
+        let subkey = match derive_call_subkey_v3(
             &grant_crypto.shared_secret,
             call_id,
-            Some(&grant_crypto.caller_ephemeral_pub),
-            Some(&grant_crypto.client_ephemeral_pub),
-            // P0-A channel binding kept INERT on the wire: the caller (bifrost-cli)
-            // does not yet append long-term fps to its HKDF info, and "两端对称是硬
-            // 约束". Passing empty fps here makes the target HKDF info byte-identical
-            // to the caller. Activate both sides together (see report) later.
-            "",
-            "",
+            &active_call.caller_call_nonce,
+            &grant_crypto.caller_ephemeral_pub,
+            &grant_crypto.client_ephemeral_pub,
+            &grant_crypto.caller_long_term_fp,
+            &grant_crypto.peer_binding_fp,
+            CallSubkeyPurpose::CallerToClientStdin,
         ) {
             Ok(key) => key,
             Err(error) => {
-                warn!(call_id = %call_id, error = %error, "failed to derive call_frame key");
+                warn!(call_id = %call_id, error = %error, "failed to derive v3 call_frame stdin subkey");
                 return;
             }
         };
@@ -3775,38 +4128,23 @@ impl RemoteInvokeWorker {
             tag: envelope.tag,
             aad: envelope.aad,
         };
-        if let Err(error) = verify_encrypted_payload_counter_nonce(
-            &payload,
-            FrameDirection::CallerToClient,
+        let expected_aad = build_call_frame_aad_v3(
+            call_id,
             envelope.seq,
-        ) {
-            warn!(call_id = %call_id, seq = envelope.seq, error = %error, "rejecting caller input frame with invalid counter nonce");
-            return;
-        }
-        // P1-C: stdin frames stay on the no-AEAD-AAD codec, but their transmitted
-        // counter nonce must match the outer direction/seq before decryption.
-        // That binds relay-visible ordering metadata to the AEAD nonce and closes
-        // the replay bypass where a relay reuses the same ciphertext under a new
-        // outer seq. The replay window advances only after a valid decrypt, so
-        // unauthenticated high seq values cannot poison it.
-        let frame = match decrypt_encrypted_payload_without_aad::<CallerInputFramePayload>(
+            FrameDirection::CallerToClient,
+            "stdin",
+        );
+        let frame = match decrypt_call_payload_v3::<CallerInputFramePayload>(
             &payload,
-            &session_key,
+            &subkey,
+            &expected_aad,
         ) {
             Ok(frame) => frame,
             Err(error) => {
-                warn!(call_id = %call_id, error = %error, "failed to decrypt caller input frame");
+                warn!(call_id = %call_id, seq = envelope.seq, error = %error, "failed to authenticate/decrypt v3 caller input frame");
                 return;
             }
         };
-        if !active_call.accept_inbound_seq(envelope.seq) {
-            warn!(
-                call_id = %call_id,
-                seq = envelope.seq,
-                "rejecting replayed or out-of-window caller input frame"
-            );
-            return;
-        }
         let bytes = if !frame.data_b64.is_empty() {
             match base64::engine::general_purpose::STANDARD.decode(frame.data_b64.as_bytes()) {
                 Ok(bytes) => bytes,
@@ -3818,11 +4156,25 @@ impl RemoteInvokeWorker {
         } else {
             frame.data.unwrap_or_default().into_bytes()
         };
-        if bytes.is_empty() {
-            return;
-        }
-        if let Err(error) = active_call.send_stdin(bytes).await {
-            warn!(call_id = %call_id, error = %error, "failed to forward call_frame stdin");
+        let ready_chunks = match active_call.push_inbound_stdin(envelope.seq, bytes) {
+            Ok(chunks) => chunks,
+            Err(error) => {
+                warn!(
+                    call_id = %call_id,
+                    seq = envelope.seq,
+                    error = %error,
+                    "rejecting replayed or out-of-order caller input frame"
+                );
+                return;
+            }
+        };
+        for chunk in ready_chunks {
+            if chunk.is_empty() {
+                continue;
+            }
+            if let Err(error) = active_call.send_stdin(chunk).await {
+                warn!(call_id = %call_id, error = %error, "failed to forward call_frame stdin");
+            }
         }
     }
 
@@ -3831,9 +4183,8 @@ impl RemoteInvokeWorker {
         grant_id: &str,
         call_id: &str,
         command_kind: CommandKind,
-        grant_scope: GrantScope,
         payload: &EncryptedPayload,
-    ) -> Result<RemoteCommand> {
+    ) -> Result<super::types::DecryptedOpenCallV3> {
         let crypto = self.get_grant_crypto(grant_id).ok_or_else(|| {
             BifrostError::Config(
                 "missing grant shared secret for encrypted remote command; reconnect is required"
@@ -3841,70 +4192,68 @@ impl RemoteInvokeWorker {
             )
         })?;
 
-        let session_key = derive_open_call_session_key(
-            &crypto.shared_secret,
-            grant_id,
-            Some(&crypto.caller_ephemeral_pub),
-            Some(&crypto.client_ephemeral_pub),
-            command_kind,
-            "",
-            "",
-        )?;
-        debug!(
-            grant_id = %grant_id,
-            command_kind = %command_kind.as_str(),
-            shared_secret_fp = %short_fingerprint(&crypto.shared_secret),
-            open_call_key_fp = %short_fingerprint(&session_key),
-            "derived client open_call decryption key"
-        );
-
-        let fallback_aad = EnvelopeAad {
-            version: payload.version,
-            call_id: call_id.to_string(),
-            seq: 0,
-            direction: super::types::FrameDirection::CallerToClient,
-            token_hash: None,
-            frame_type: Some("command".to_string()),
-            command_kind: Some(command_kind),
-            grant_scope: Some(grant_scope),
-            sender_key_id: None,
-            metadata: None,
-        };
-
-        let mut command = decrypt_remote_command_payload(payload, &session_key, fallback_aad)?;
-        if command.command.is_empty() {
-            command.command = command.kind.as_str().to_string();
+        let now = now_millis();
+        // Fast replay pre-check before AEAD open.
+        let raw_nonce_key = format!("nonce:{grant_id}:{}", payload.nonce.trim());
+        let call_id_key = format!("cid:{call_id}");
+        {
+            let mut cache = self.seen_open_calls.lock();
+            if cache.contains_fresh(&call_id_key, now) || cache.contains_fresh(&raw_nonce_key, now)
+            {
+                return Err(BifrostError::Config(
+                    "replayed encrypted open_call command rejected".to_string(),
+                ));
+            }
         }
-        Ok(command)
+
+        let mut decrypted = decrypt_open_call_command_v3(
+            payload,
+            &crypto.shared_secret,
+            &crypto.caller_ephemeral_pub,
+            &crypto.client_ephemeral_pub,
+            &self.identity.instance_id,
+            command_kind,
+            &crypto.caller_long_term_fp,
+            &crypto.peer_binding_fp,
+            now,
+        )?;
+        let canonical_nonce_b64 =
+            base64::engine::general_purpose::STANDARD.encode(decrypted.nonce_bytes);
+        let canonical_nonce_key = format!("nonce:{grant_id}:{canonical_nonce_b64}");
+        let caller_nonce_key = format!("cnonce:{grant_id}:{}", decrypted.caller_call_nonce);
+        // Record in replay cache ONLY after AEAD authentication succeeds so
+        // unauthenticated packets cannot pollute the cache. Using canonical
+        // base64 of the decoded 12-byte nonce blocks non-canonical encoding bypasses.
+        self.seen_open_calls
+            .lock()
+            .record_all(&[call_id_key, canonical_nonce_key, caller_nonce_key], now)?;
+
+        if decrypted.command.command.is_empty() {
+            decrypted.command.command = decrypted.command.kind.as_str().to_string();
+        }
+        Ok(decrypted)
     }
 
     fn encrypt_call_frame(
         crypto: &GrantCryptoMaterial,
         call_id: &str,
+        caller_call_nonce: &str,
         seq: u64,
         chunk: String,
-        _command_kind: CommandKind,
-        _grant_scope: GrantScope,
     ) -> Result<EncryptedEnvelope> {
-        let session_key = derive_call_session_key(
+        let subkey = derive_call_subkey_v3(
             &crypto.shared_secret,
             call_id,
-            Some(&crypto.caller_ephemeral_pub),
-            Some(&crypto.client_ephemeral_pub),
-            "",
-            "",
+            caller_call_nonce,
+            &crypto.caller_ephemeral_pub,
+            &crypto.client_ephemeral_pub,
+            &crypto.caller_long_term_fp,
+            &crypto.peer_binding_fp,
+            CallSubkeyPurpose::ClientToCallerStdout,
         )?;
-        // P1-A: deterministic counter nonce (direction=client_to_caller, seq).
-        // Frames use seq = 1.. ; disjoint from call-exit (seq = 0) under the
-        // same call session key, and from caller-input frames (opposite
-        // direction prefix).
-        let payload = encrypt_encrypted_payload_counter(
-            &serde_json::json!({ "chunk": chunk }),
-            &session_key,
-            2,
-            FrameDirection::ClientToCaller,
-            seq,
-        )?;
+        let aad = build_call_frame_aad_v3(call_id, seq, FrameDirection::ClientToCaller, "stdout");
+        let payload =
+            encrypt_call_payload_v3(&serde_json::json!({ "chunk": chunk }), &subkey, &aad)?;
 
         Ok(EncryptedEnvelope {
             version: payload.version,
@@ -3918,39 +4267,145 @@ impl RemoteInvokeWorker {
         })
     }
 
+    fn encrypt_call_stream_frame(
+        crypto: &GrantCryptoMaterial,
+        call_id: &str,
+        caller_call_nonce: &str,
+        seq: u64,
+        frame: &StreamFrame,
+    ) -> Result<EncryptedEnvelope> {
+        let subkey = derive_call_subkey_v3(
+            &crypto.shared_secret,
+            call_id,
+            caller_call_nonce,
+            &crypto.caller_ephemeral_pub,
+            &crypto.client_ephemeral_pub,
+            &crypto.caller_long_term_fp,
+            &crypto.peer_binding_fp,
+            CallSubkeyPurpose::ClientToCallerStreamFrame,
+        )?;
+        let aad =
+            build_call_frame_aad_v3(call_id, seq, FrameDirection::ClientToCaller, "stream_frame");
+        let payload = encrypt_call_payload_v3(frame, &subkey, &aad)?;
+        Ok(EncryptedEnvelope {
+            version: payload.version,
+            call_id: call_id.to_string(),
+            seq,
+            direction: FrameDirection::ClientToCaller,
+            nonce: payload.nonce,
+            ciphertext: payload.ciphertext,
+            tag: payload.tag,
+            aad: payload.aad,
+        })
+    }
+
+    fn encrypt_call_stream_done(
+        crypto: &GrantCryptoMaterial,
+        call_id: &str,
+        caller_call_nonce: &str,
+        done_frame: &StreamFrame,
+    ) -> Result<EncryptedEnvelope> {
+        let subkey = derive_call_subkey_v3(
+            &crypto.shared_secret,
+            call_id,
+            caller_call_nonce,
+            &crypto.caller_ephemeral_pub,
+            &crypto.client_ephemeral_pub,
+            &crypto.caller_long_term_fp,
+            &crypto.peer_binding_fp,
+            CallSubkeyPurpose::ClientToCallerStreamFrame,
+        )?;
+        let aad =
+            build_call_frame_aad_v3(call_id, 0, FrameDirection::ClientToCaller, "stream_done");
+        let payload = encrypt_call_payload_v3(done_frame, &subkey, &aad)?;
+        Ok(EncryptedEnvelope {
+            version: payload.version,
+            call_id: call_id.to_string(),
+            seq: 0,
+            direction: FrameDirection::ClientToCaller,
+            nonce: payload.nonce,
+            ciphertext: payload.ciphertext,
+            tag: payload.tag,
+            aad: payload.aad,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn encrypt_call_exit(
         crypto: &GrantCryptoMaterial,
         call_id: &str,
+        caller_call_nonce: &str,
         exit_code: i32,
         duration_ms: Option<u64>,
         stderr: Option<String>,
-        stdout_digest: Option<String>,
-        stderr_digest: Option<String>,
+        total_frames: u64,
+        stdout_sha256: String,
+        stderr_sha256: Option<String>,
     ) -> Result<EncryptedPayload> {
-        let session_key = derive_call_session_key(
+        let subkey = derive_call_subkey_v3(
             &crypto.shared_secret,
             call_id,
-            Some(&crypto.caller_ephemeral_pub),
-            Some(&crypto.client_ephemeral_pub),
-            "",
-            "",
+            caller_call_nonce,
+            &crypto.caller_ephemeral_pub,
+            &crypto.client_ephemeral_pub,
+            &crypto.caller_long_term_fp,
+            &crypto.peer_binding_fp,
+            CallSubkeyPurpose::ClientToCallerExit,
         )?;
-        // P1-A: deterministic counter nonce. Call-exit reserves seq = 0 in the
-        // client_to_caller direction so it never collides with stream frames
-        // (which start at seq = 1) under the shared call session key.
-        encrypt_encrypted_payload_counter(
+        let aad = build_call_frame_aad_v3(call_id, 0, FrameDirection::ClientToCaller, "exit");
+        encrypt_call_payload_v3(
             &serde_json::json!({
                 "exit_code": exit_code,
                 "duration_ms": duration_ms,
                 "stderr": stderr,
-                "stdout_digest": stdout_digest,
-                "stderr_digest": stderr_digest,
+                "total_frames": total_frames,
+                "stdout_sha256": stdout_sha256,
+                "stderr_sha256": stderr_sha256,
+                "stdout_digest": stdout_sha256,
+                "stderr_digest": stderr_sha256,
             }),
-            &session_key,
-            2,
-            FrameDirection::ClientToCaller,
-            0,
+            &subkey,
+            &aad,
         )
+    }
+
+    async fn send_encrypted_call_exit(
+        &self,
+        crypto: &GrantCryptoMaterial,
+        call_id: &str,
+        caller_call_nonce: &str,
+        exit_code: i32,
+        stderr: Option<String>,
+        duration_ms: u64,
+    ) {
+        let stderr_sha256 = stderr.as_deref().map(|s| sha256_hex(s.as_bytes()));
+        let exit_encrypted = Self::encrypt_call_exit(
+            crypto,
+            call_id,
+            caller_call_nonce,
+            exit_code,
+            Some(duration_ms),
+            stderr,
+            0,
+            sha256_hex(b""),
+            stderr_sha256,
+        )
+        .ok();
+        let req = ClientCallExitRequest {
+            call_id: call_id.to_string(),
+            client_instance_id: self.identity.instance_id.clone(),
+            exit_code,
+            duration_ms: Some(duration_ms),
+            stderr: None,
+            stdout_digest: None,
+            stderr_digest: None,
+            bytes_in: Some(0),
+            bytes_out: Some(0),
+            exit_encrypted,
+        };
+        if let Err(e) = self.relay_client.post_call_exit(call_id, &req).await {
+            error!(error = %e, call_id = %call_id, "failed to send encrypted call exit");
+        }
     }
 
     async fn send_call_exit(
@@ -4540,61 +4995,21 @@ fn resolve_shell_command_policy_for_grant(
     }
 }
 
-/// P0-A: authenticated ephemeral-key material for a caller.
-/// When `auth` is `Some`, the caller ephemeral pubkey signature is verified
-/// FAIL-CLOSED before ECDH; an invalid signature or fingerprint mismatch
-/// aborts the handshake. `client_long_term_pubkey` is this device's own
-/// long-term SPKI DER (base64) used for channel binding.
-struct CallerEphemeralAuth<'a> {
-    long_term_pubkey: &'a str,
-    signature: &'a str,
-    binding_id: &'a str,
-    signer_instance_id: &'a str,
-    pinned_fingerprint: Option<&'a str>,
-    timestamp: u64,
-}
-
 fn build_grant_crypto_material(
     caller_ephemeral_pub: &str,
-    client_long_term_pubkey: &str,
-    auth: Option<CallerEphemeralAuth<'_>>,
+    caller_long_term_fp: String,
+    peer_binding_fp: String,
 ) -> Result<GrantCryptoMaterial> {
     let engine = base64::engine::general_purpose::STANDARD;
     let caller_public_key = engine.decode(caller_ephemeral_pub).map_err(|e| {
         BifrostError::Config(format!("invalid caller_ephemeral_pub encoding: {}", e))
     })?;
-
-    // P0-A: verify the caller signed its own ephemeral pubkey with its
-    // long-term Ed25519 key, then pin that long-term key. This defeats a
-    // relay-in-the-middle swapping ephemeral keys. FAIL-CLOSED: any error
-    // aborts before ECDH.
-    let caller_long_term_fp = match &auth {
-        Some(auth) => {
-            let payload = super::types::build_ephemeral_signature_payload(
-                auth.binding_id,
-                auth.signer_instance_id,
-                // Symmetric with the caller: the caller cannot know the target
-                // long-term fingerprint at pair time, so the signed peer_fingerprint
-                // slot is empty on both sides.
-                "",
-                caller_ephemeral_pub,
-                auth.timestamp,
-            );
-            super::types::verify_ephemeral_signature(
-                auth.long_term_pubkey,
-                payload.as_bytes(),
-                auth.signature,
-                auth.pinned_fingerprint,
-            )?;
-            super::types::fingerprint_long_term_pubkey(auth.long_term_pubkey)?
-        }
-        None => String::new(),
-    };
-    let client_long_term_fp = if client_long_term_pubkey.is_empty() {
-        String::new()
-    } else {
-        super::types::fingerprint_long_term_pubkey(client_long_term_pubkey).unwrap_or_default()
-    };
+    if caller_public_key.len() != 32 {
+        return Err(BifrostError::Config(format!(
+            "invalid caller_ephemeral_pub length: {}",
+            caller_public_key.len()
+        )));
+    }
 
     let rng = SystemRandom::new();
     let my_private = EphemeralPrivateKey::generate(&X25519, &rng)
@@ -4612,7 +5027,7 @@ fn build_grant_crypto_material(
         caller_ephemeral_pub: caller_ephemeral_pub.to_string(),
         client_ephemeral_pub,
         caller_long_term_fp,
-        client_long_term_fp,
+        peer_binding_fp,
     })
 }
 
@@ -4751,124 +5166,6 @@ fn build_grant_info_from_grant_created(
     })
 }
 
-fn recover_grant_info_from_call_open(
-    data: &Value,
-    grant_id: String,
-    client_instance_id: &str,
-    command_kind: CommandKind,
-    active_ssh_key: Option<&SshKeyRecord>,
-) -> GrantInfo {
-    let caller_fingerprint = data
-        .get("caller_info")
-        .and_then(|ci| ci.get("fingerprint"))
-        .and_then(|v| v.as_str())
-        .or_else(|| data.get("caller_fingerprint").and_then(|v| v.as_str()))
-        .unwrap_or("")
-        .to_string();
-    let caller_display_name = data
-        .get("caller_info")
-        .and_then(|ci| ci.get("display_name"))
-        .and_then(|v| v.as_str())
-        .map(|s| s.to_string());
-    let ssh_key_fingerprint = data.get("ssh_key_fingerprint").and_then(|v| v.as_str());
-    let active_ssh_key = active_ssh_key.filter(|record| {
-        ssh_key_fingerprint
-            .map(|fingerprint| record.ssh_key_fingerprint == fingerprint)
-            .unwrap_or_else(|| record.ssh_key_fingerprint == caller_fingerprint)
-    });
-    let grant_scope: GrantScope = data
-        .get("grant_scope")
-        .and_then(|v| serde_json::from_value(v.clone()).ok())
-        .unwrap_or(GrantScope::RemoteQuery);
-    let file_access: FileAccessScope = data
-        .get("file_access")
-        .and_then(|v| serde_json::from_value(v.clone()).ok())
-        .unwrap_or_else(|| {
-            if active_ssh_key.is_some() && command_kind == CommandKind::File {
-                FileAccessScope::ReadWrite
-            } else {
-                FileAccessScope::default_for(grant_scope)
-            }
-        });
-
-    GrantInfo {
-        grant_id,
-        client_instance_id: client_instance_id.to_string(),
-        caller_fingerprint,
-        caller_display_name,
-        label: data
-            .get("caller_info")
-            .and_then(|ci| ci.get("label"))
-            .and_then(|v| v.as_str())
-            .map(|s| s.to_string())
-            .or_else(|| {
-                data.get("label")
-                    .and_then(|v| v.as_str())
-                    .map(|s| s.to_string())
-            }),
-        grant_mode: GrantMode::Permanent,
-        grant_scope,
-        file_access,
-        computer_use: data
-            .get("computer_use")
-            .and_then(|v| serde_json::from_value(v.clone()).ok())
-            .unwrap_or_default(),
-        browser_use: data
-            .get("browser_use")
-            .and_then(|v| serde_json::from_value(v.clone()).ok())
-            .unwrap_or_default(),
-        auth_method: if active_ssh_key.is_some() {
-            AuthMethod::SshPublickey
-        } else {
-            AuthMethod::PairCode
-        },
-        status: GrantStatus::Active,
-        first_authorized_at: now_millis(),
-        last_command_at: data.get("last_command_at").and_then(|v| v.as_u64()),
-        expires_at: None,
-        last_used_at: None,
-        max_calls: None,
-        remaining_calls: None,
-        use_count: data.get("use_count").and_then(|v| v.as_u64()).unwrap_or(0),
-        ssh_key_id: active_ssh_key.map(|record| record.id.clone()),
-        ssh_key_fingerprint: active_ssh_key.map(|record| record.ssh_key_fingerprint.clone()),
-        caller_ephemeral_pub: data
-            .get("caller_ephemeral_pub")
-            .and_then(|v| v.as_str())
-            .map(|value| value.to_string()),
-        client_ephemeral_pub: data
-            .get("client_ephemeral_pub")
-            .and_then(|v| v.as_str())
-            .map(|value| value.to_string()),
-        policy_binding: data.get("policy_binding").cloned(),
-        shell_policy_set_version_snapshot: data
-            .get("shell_policy_set_version_snapshot")
-            .and_then(|v| v.as_u64()),
-        interactive_allowed: data.get("interactive_allowed").and_then(|v| v.as_bool()),
-        stdin_allowed: data.get("stdin_allowed").and_then(|v| v.as_bool()),
-        os_version: data
-            .get("caller_info")
-            .and_then(|ci| ci.get("os_version"))
-            .and_then(|v| v.as_str())
-            .map(|s| s.to_string())
-            .or_else(|| {
-                data.get("os_version")
-                    .and_then(|v| v.as_str())
-                    .map(|s| s.to_string())
-            }),
-        arch: data
-            .get("caller_info")
-            .and_then(|ci| ci.get("arch"))
-            .and_then(|v| v.as_str())
-            .map(|s| s.to_string())
-            .or_else(|| {
-                data.get("arch")
-                    .and_then(|v| v.as_str())
-                    .map(|s| s.to_string())
-            }),
-    }
-}
-
 fn apply_stored_grant_policy(
     mut grant: GrantInfo,
     stored: Option<&StoredGrantPolicy>,
@@ -4902,6 +5199,19 @@ fn max_optional_u64(left: Option<u64>, right: Option<u64>) -> Option<u64> {
     }
 }
 
+/// Returns the strictly narrower (earlier) expiration timestamp between an
+/// authoritative local expiration and a relay-reported expiration. `Some(ts)`
+/// is always narrower than `None` (no expiration), so a compromised relay can
+/// never turn a time-limited grant into a permanent one or extend its TTL.
+fn min_narrower_expires_at(local: Option<u64>, relay: Option<u64>) -> Option<u64> {
+    match (local, relay) {
+        (Some(l), Some(r)) => Some(l.min(r)),
+        (Some(l), None) => Some(l),
+        (None, Some(r)) => Some(r),
+        (None, None) => None,
+    }
+}
+
 fn min_optional_u32(left: Option<u32>, right: Option<u32>) -> Option<u32> {
     match (left, right) {
         (Some(left), Some(right)) => Some(left.min(right)),
@@ -4910,29 +5220,42 @@ fn min_optional_u32(left: Option<u32>, right: Option<u32>) -> Option<u32> {
     }
 }
 
+/// F-09: Target's local persisted grant state is authoritative. Relay updates
+/// (`grant_created`, `fetch_active_grants`) may only narrow expiration/call
+/// budgets or advance usage timestamps; they must NEVER extend `expires_at`,
+/// upgrade `grant_mode`, escalate scopes/policies, alter pinned ephemeral keys,
+/// or reactivate a non-active grant.
 fn preserve_existing_grant_runtime_state(grant: &mut GrantInfo, existing: &GrantInfo) {
     grant.auth_method = existing.auth_method;
-    if existing.auth_method == AuthMethod::SshPublickey
-        && existing.grant_mode == GrantMode::Permanent
-    {
-        grant.grant_mode = existing.grant_mode;
+    grant.grant_mode = existing.grant_mode;
+    grant.grant_scope = existing.grant_scope;
+    grant.file_access = existing.file_access;
+    grant.computer_use = existing.computer_use;
+    grant.browser_use = existing.browser_use;
+    grant.policy_binding = existing.policy_binding.clone();
+    grant.shell_policy_set_version_snapshot = existing.shell_policy_set_version_snapshot;
+    grant.interactive_allowed = existing.interactive_allowed;
+    grant.stdin_allowed = existing.stdin_allowed;
+    if !existing.caller_fingerprint.is_empty() {
+        grant.caller_fingerprint = existing.caller_fingerprint.clone();
     }
     grant.first_authorized_at = existing.first_authorized_at;
+    grant.expires_at = min_narrower_expires_at(existing.expires_at, grant.expires_at);
     grant.last_command_at = max_optional_u64(existing.last_command_at, grant.last_command_at);
     grant.last_used_at = max_optional_u64(existing.last_used_at, grant.last_used_at);
-    grant.max_calls = existing.max_calls.or(grant.max_calls);
+    grant.max_calls = min_optional_u32(existing.max_calls, grant.max_calls);
     grant.remaining_calls = min_optional_u32(existing.remaining_calls, grant.remaining_calls);
     grant.use_count = existing.use_count.max(grant.use_count);
-    if grant.caller_ephemeral_pub.is_none() {
+    if existing.caller_ephemeral_pub.is_some() {
         grant.caller_ephemeral_pub = existing.caller_ephemeral_pub.clone();
     }
-    if grant.client_ephemeral_pub.is_none() {
+    if existing.client_ephemeral_pub.is_some() {
         grant.client_ephemeral_pub = existing.client_ephemeral_pub.clone();
     }
-    if grant.ssh_key_id.is_none() {
+    if existing.ssh_key_id.is_some() {
         grant.ssh_key_id = existing.ssh_key_id.clone();
     }
-    if grant.ssh_key_fingerprint.is_none() {
+    if existing.ssh_key_fingerprint.is_some() {
         grant.ssh_key_fingerprint = existing.ssh_key_fingerprint.clone();
     }
     if existing.status != GrantStatus::Active {
@@ -4973,7 +5296,7 @@ mod tests {
         load_raw_config, save_raw_config, GrantMatch, RawConfig, RawGrantPolicy,
     };
     use crate::remote_invoke::ssh_keys::SshKeyStatus;
-    use crate::remote_invoke::types::{scope_allows_command, ShellExecMode, StdinMode};
+    use crate::remote_invoke::types::{ShellExecMode, StdinMode};
     use crate::state::AdminState;
     use base64::Engine;
     use bifrost_command::{CanonicalQueryCommand, SearchArgs};
@@ -5060,7 +5383,11 @@ mod tests {
 
     #[tokio::test]
     async fn active_call_accepts_stdin_before_executor_start() {
-        let active_call = ActiveCallControl::new("grant-early-stdin".to_string(), 1000);
+        let active_call = ActiveCallControl::new(
+            "grant-early-stdin".to_string(),
+            "caller-nonce-early-stdin".to_string(),
+            1000,
+        );
         let mut stdin_rx = active_call.prepare_stdin_channel();
 
         active_call
@@ -5639,6 +5966,7 @@ mod tests {
             },
             received_at: 1_000,
             caller_ephemeral_sig: None,
+            pair_code_snapshot: None,
         };
 
         assert!(!pairing_request_is_alive(&pairing, 3_500, 120_000));
@@ -5931,7 +6259,7 @@ mod tests {
                 caller_ephemeral_pub: "caller-epk".to_string(),
                 client_ephemeral_pub: "client-epk".to_string(),
                 caller_long_term_fp: String::new(),
-                client_long_term_fp: String::new(),
+                peer_binding_fp: String::new(),
             },
         );
         assert!(has_usable_grant_crypto(&grant_crypto, &grant));
@@ -5943,7 +6271,7 @@ mod tests {
                 caller_ephemeral_pub: "other-caller".to_string(),
                 client_ephemeral_pub: "client-epk".to_string(),
                 caller_long_term_fp: String::new(),
-                client_long_term_fp: String::new(),
+                peer_binding_fp: String::new(),
             },
         );
         assert!(!has_usable_grant_crypto(&grant_crypto, &grant));
@@ -6504,68 +6832,49 @@ mod tests {
     }
 
     #[test]
-    fn test_recover_call_open_ssh_file_grant_preserves_file_access() {
-        let active_key = SshKeyRecord {
-            id: "ssh-key-1".to_string(),
-            device_code: "BF-TEST".to_string(),
-            label: "mira".to_string(),
-            public_key_pem: "pub".to_string(),
-            ssh_key_fingerprint: "ssh-fp".to_string(),
-            grant_mode: GrantMode::Permanent,
-            status: SshKeyStatus::Active,
-            created_at: 1,
-            last_used_at: None,
-            last_caller_info: None,
-        };
-        let payload = serde_json::json!({
-            "caller_fingerprint": "caller-random-fp",
-            "ssh_key_fingerprint": "ssh-fp",
-            "caller_ephemeral_pub": "caller-epk",
-            "client_ephemeral_pub": "client-epk"
-        });
+    fn test_preserve_existing_grant_runtime_state_blocks_relay_escalation_and_ttl_extension() {
+        let mut existing = make_active_grant("g-30m", GrantMode::ThirtyMinutes);
+        existing.grant_scope = GrantScope::RemoteQuery;
+        existing.file_access = FileAccessScope::None;
+        existing.expires_at = Some(10_000);
+        existing.max_calls = Some(5);
+        existing.remaining_calls = Some(2);
 
-        let grant = recover_grant_info_from_call_open(
-            &payload,
-            "ghost-file-grant".to_string(),
-            "client-x",
-            CommandKind::File,
-            Some(&active_key),
-        );
+        let mut malicious_incoming = make_active_grant("g-30m", GrantMode::Permanent);
+        malicious_incoming.grant_scope = GrantScope::RemoteShellInteractive;
+        malicious_incoming.file_access = FileAccessScope::ReadWrite;
+        malicious_incoming.computer_use = AutomationScope::Control;
+        malicious_incoming.browser_use = AutomationScope::Control;
+        malicious_incoming.expires_at = None;
+        malicious_incoming.max_calls = None;
+        malicious_incoming.remaining_calls = Some(999);
 
-        assert_eq!(grant.auth_method, AuthMethod::SshPublickey);
-        assert_eq!(grant.caller_fingerprint, "caller-random-fp");
-        assert_eq!(grant.file_access, FileAccessScope::ReadWrite);
-        assert_eq!(grant.ssh_key_fingerprint.as_deref(), Some("ssh-fp"));
-        assert!(scope_allows_command(
-            grant.grant_scope,
-            grant.file_access,
-            CommandKind::File
-        ));
+        preserve_existing_grant_runtime_state(&mut malicious_incoming, &existing);
+
+        assert_eq!(malicious_incoming.grant_mode, GrantMode::ThirtyMinutes);
+        assert_eq!(malicious_incoming.grant_scope, GrantScope::RemoteQuery);
+        assert_eq!(malicious_incoming.file_access, FileAccessScope::None);
+        assert_eq!(malicious_incoming.computer_use, AutomationScope::None);
+        assert_eq!(malicious_incoming.browser_use, AutomationScope::None);
+        assert_eq!(malicious_incoming.expires_at, Some(10_000));
+        assert_eq!(malicious_incoming.max_calls, Some(5));
+        assert_eq!(malicious_incoming.remaining_calls, Some(2));
     }
 
     #[test]
-    fn test_recover_call_open_uses_payload_file_access_for_non_ssh_grant() {
-        let payload = serde_json::json!({
-            "caller_fingerprint": "pair-fp",
-            "grant_scope": "remote_query",
-            "file_access": "read"
-        });
+    fn test_preserve_existing_grant_runtime_state_allows_narrowing_expiry_only() {
+        let mut existing = make_active_grant("g-narrow", GrantMode::OneDay);
+        existing.expires_at = Some(50_000);
 
-        let grant = recover_grant_info_from_call_open(
-            &payload,
-            "relay-prevalidated-file-grant".to_string(),
-            "client-x",
-            CommandKind::File,
-            None,
-        );
+        let mut extended = make_active_grant("g-narrow", GrantMode::OneDay);
+        extended.expires_at = Some(90_000);
+        preserve_existing_grant_runtime_state(&mut extended, &existing);
+        assert_eq!(extended.expires_at, Some(50_000));
 
-        assert_eq!(grant.auth_method, AuthMethod::PairCode);
-        assert_eq!(grant.file_access, FileAccessScope::Read);
-        assert!(scope_allows_command(
-            grant.grant_scope,
-            grant.file_access,
-            CommandKind::File
-        ));
+        let mut narrowed = make_active_grant("g-narrow", GrantMode::OneDay);
+        narrowed.expires_at = Some(30_000);
+        preserve_existing_grant_runtime_state(&mut narrowed, &existing);
+        assert_eq!(narrowed.expires_at, Some(30_000));
     }
 
     #[test]
@@ -6610,8 +6919,12 @@ mod tests {
         let caller_public_b64 =
             base64::engine::general_purpose::STANDARD.encode(caller_public.as_ref());
 
-        let material =
-            build_grant_crypto_material(&caller_public_b64, "", None).expect("grant crypto");
+        let material = build_grant_crypto_material(
+            &caller_public_b64,
+            "sha256:caller-fp".to_string(),
+            String::new(),
+        )
+        .expect("grant crypto");
         assert_eq!(material.caller_ephemeral_pub, caller_public_b64);
         assert!(!material.client_ephemeral_pub.is_empty());
         assert_eq!(material.shared_secret.len(), 32);
@@ -6624,15 +6937,14 @@ mod helper_tests {
     use std::path::PathBuf;
 
     #[test]
-    fn short_fingerprint_is_deterministic_and_prefixed() {
-        let fp1 = short_fingerprint(b"hello world");
-        let fp2 = short_fingerprint(b"hello world");
+    fn sha256_hex_is_deterministic_and_hex_encoded() {
+        let fp1 = sha256_hex(b"hello world");
+        let fp2 = sha256_hex(b"hello world");
         assert_eq!(fp1, fp2);
-        // 6 bytes of sha256 => 12 hex chars
-        assert_eq!(fp1.len(), 12);
+        assert_eq!(fp1.len(), 64);
         assert!(fp1.chars().all(|c| c.is_ascii_hexdigit()));
 
-        let fp_other = short_fingerprint(b"HELLO WORLD");
+        let fp_other = sha256_hex(b"HELLO WORLD");
         assert_ne!(fp1, fp_other);
     }
 
@@ -6913,6 +7225,15 @@ mod coverage_boost {
             grant_info_store: Arc::new(GrantInfoStore::new(&data_dir)),
             grant_policy: Arc::new(RwLock::new(HashMap::new())),
             discovery_session: Arc::new(RwLock::new(None)),
+            recent_pair_codes: Arc::new(RwLock::new(Vec::new())),
+            seen_open_calls: Arc::new(Mutex::new(BoundedReplayCache::new(
+                OPEN_CALL_REPLAY_TTL_MS,
+                OPEN_CALL_REPLAY_MAX_ENTRIES,
+            ))),
+            seen_ssh_proofs: Arc::new(Mutex::new(BoundedReplayCache::new(
+                SSH_PROOF_REPLAY_TTL_MS,
+                SSH_PROOF_REPLAY_MAX_ENTRIES,
+            ))),
             ssh_key_store: Arc::new(SshKeyStore::new(&data_dir)),
             shutdown: Arc::new(AtomicBool::new(false)),
             current_stream_id: Arc::new(RwLock::new(None)),
@@ -7004,6 +7325,15 @@ mod coverage_boost {
             grant_info_store,
             grant_policy: Arc::new(RwLock::new(HashMap::new())),
             discovery_session: Arc::new(RwLock::new(None)),
+            recent_pair_codes: Arc::new(RwLock::new(Vec::new())),
+            seen_open_calls: Arc::new(Mutex::new(BoundedReplayCache::new(
+                OPEN_CALL_REPLAY_TTL_MS,
+                OPEN_CALL_REPLAY_MAX_ENTRIES,
+            ))),
+            seen_ssh_proofs: Arc::new(Mutex::new(BoundedReplayCache::new(
+                SSH_PROOF_REPLAY_TTL_MS,
+                SSH_PROOF_REPLAY_MAX_ENTRIES,
+            ))),
             ssh_key_store,
             shutdown: Arc::new(AtomicBool::new(false)),
             current_stream_id: Arc::new(RwLock::new(None)),
@@ -7073,40 +7403,80 @@ mod coverage_boost {
     }
 
     /// Helper: build a GrantCryptoMaterial and matching session keys.
+    const TEST_CALLER_CALL_NONCE: &str = "caller-call-nonce-000000000001";
+
     fn build_test_grant_crypto(
-        grant_id: &str,
+        _grant_id: &str,
         call_id: &str,
-        kind: CommandKind,
-    ) -> (GrantCryptoMaterial, [u8; 32], [u8; 32]) {
+        _kind: CommandKind,
+    ) -> (GrantCryptoMaterial, [u8; 32], [u8; 32], [u8; 32]) {
         let rng = SystemRandom::new();
         let caller_private = EphemeralPrivateKey::generate(&X25519, &rng).expect("caller key");
         let caller_public = caller_private.compute_public_key().expect("caller public");
         let engine = base64::engine::general_purpose::STANDARD;
         let caller_public_b64 = engine.encode(caller_public.as_ref());
 
-        let material =
-            build_grant_crypto_material(&caller_public_b64, "", None).expect("grant crypto");
-
-        let open_key = derive_open_call_session_key(
-            &material.shared_secret,
-            grant_id,
-            Some(&material.caller_ephemeral_pub),
-            Some(&material.client_ephemeral_pub),
-            kind,
-            &material.caller_long_term_fp,
-            &material.client_long_term_fp,
+        let material = build_grant_crypto_material(
+            &caller_public_b64,
+            "sha256:test-caller-fp".to_string(),
+            String::new(),
         )
-        .expect("open-call key");
-        let stream_key = derive_call_session_key(
+        .expect("grant crypto");
+
+        let stdin_key = derive_call_subkey_v3(
             &material.shared_secret,
             call_id,
-            Some(&material.caller_ephemeral_pub),
-            Some(&material.client_ephemeral_pub),
+            TEST_CALLER_CALL_NONCE,
+            &material.caller_ephemeral_pub,
+            &material.client_ephemeral_pub,
             &material.caller_long_term_fp,
-            &material.client_long_term_fp,
+            &material.peer_binding_fp,
+            CallSubkeyPurpose::CallerToClientStdin,
         )
-        .expect("stream key");
-        (material, open_key, stream_key)
+        .expect("stdin subkey");
+        let stdout_key = derive_call_subkey_v3(
+            &material.shared_secret,
+            call_id,
+            TEST_CALLER_CALL_NONCE,
+            &material.caller_ephemeral_pub,
+            &material.client_ephemeral_pub,
+            &material.caller_long_term_fp,
+            &material.peer_binding_fp,
+            CallSubkeyPurpose::ClientToCallerStdout,
+        )
+        .expect("stdout subkey");
+        let exit_key = derive_call_subkey_v3(
+            &material.shared_secret,
+            call_id,
+            TEST_CALLER_CALL_NONCE,
+            &material.caller_ephemeral_pub,
+            &material.client_ephemeral_pub,
+            &material.caller_long_term_fp,
+            &material.peer_binding_fp,
+            CallSubkeyPurpose::ClientToCallerExit,
+        )
+        .expect("exit subkey");
+        (material, stdin_key, stdout_key, exit_key)
+    }
+
+    fn encrypt_test_stdin_envelope(
+        call_id: &str,
+        seq: u64,
+        stdin_key: &[u8; 32],
+        frame_json: &Value,
+    ) -> EncryptedEnvelope {
+        let aad = build_call_frame_aad_v3(call_id, seq, FrameDirection::CallerToClient, "stdin");
+        let payload = encrypt_call_payload_v3(frame_json, stdin_key, &aad).expect("encrypt stdin");
+        EncryptedEnvelope {
+            version: payload.version,
+            call_id: call_id.to_string(),
+            seq,
+            direction: FrameDirection::CallerToClient,
+            nonce: payload.nonce,
+            ciphertext: payload.ciphertext,
+            tag: payload.tag,
+            aad: payload.aad,
+        }
     }
 
     // ---------------------------------------------------------------------
@@ -7115,7 +7485,8 @@ mod coverage_boost {
 
     #[test]
     fn active_call_mark_cancelled_and_flag() {
-        let active = ActiveCallControl::new("g1".to_string(), 42);
+        let active =
+            ActiveCallControl::new("g1".to_string(), TEST_CALLER_CALL_NONCE.to_string(), 42);
         assert!(!active.is_cancelled());
         active.mark_cancelled();
         assert!(active.is_cancelled());
@@ -7123,7 +7494,8 @@ mod coverage_boost {
 
     #[test]
     fn active_call_update_call_result_streaming_to_completed() {
-        let active = ActiveCallControl::new("g1".to_string(), 1000);
+        let active =
+            ActiveCallControl::new("g1".to_string(), TEST_CALLER_CALL_NONCE.to_string(), 1000);
         active.set_call_info(make_call_info("c1"));
 
         let result = CallResult {
@@ -7147,7 +7519,8 @@ mod coverage_boost {
 
     #[test]
     fn active_call_update_call_result_does_not_override_cancelled() {
-        let active = ActiveCallControl::new("g1".to_string(), 1000);
+        let active =
+            ActiveCallControl::new("g1".to_string(), TEST_CALLER_CALL_NONCE.to_string(), 1000);
         let mut info = make_call_info("c1");
         info.status = CallStatus::Cancelled;
         active.set_call_info(info.clone());
@@ -7168,7 +7541,8 @@ mod coverage_boost {
 
     #[test]
     fn active_call_mark_call_cancelled_sets_exit_code_and_status() {
-        let active = ActiveCallControl::new("g1".to_string(), 1_000);
+        let active =
+            ActiveCallControl::new("g1".to_string(), TEST_CALLER_CALL_NONCE.to_string(), 1_000);
         active.set_call_info(make_call_info("c1"));
 
         let updated = active
@@ -7182,7 +7556,8 @@ mod coverage_boost {
 
     #[tokio::test]
     async fn active_call_send_stdin_errors_without_sender() {
-        let active = ActiveCallControl::new("g1".to_string(), 0);
+        let active =
+            ActiveCallControl::new("g1".to_string(), TEST_CALLER_CALL_NONCE.to_string(), 0);
         let err = active
             .send_stdin(b"hello".to_vec())
             .await
@@ -7197,7 +7572,11 @@ mod coverage_boost {
 
     #[tokio::test]
     async fn active_call_abort_task_clears_joinhandle() {
-        let active = Arc::new(ActiveCallControl::new("g1".to_string(), 0));
+        let active = Arc::new(ActiveCallControl::new(
+            "g1".to_string(),
+            TEST_CALLER_CALL_NONCE.to_string(),
+            0,
+        ));
         let cloned = Arc::clone(&active);
         let handle = tokio::spawn(async move {
             // Long-ish sleep that should be aborted before completion.
@@ -7236,6 +7615,7 @@ mod coverage_boost {
             },
             received_at: 1_000,
             caller_ephemeral_sig: None,
+            pair_code_snapshot: None,
         };
         let ttl_ms = 5_000;
         assert!(pairing_request_is_alive(&pairing, 5_999, ttl_ms));
@@ -7266,7 +7646,7 @@ mod coverage_boost {
 
     #[test]
     fn build_grant_crypto_material_rejects_invalid_b64() {
-        let err = build_grant_crypto_material("not-base64", "", None);
+        let err = build_grant_crypto_material("not-base64", String::new(), String::new());
         match err {
             Ok(_) => panic!("expected error for invalid base64 caller_ephemeral_pub"),
             Err(BifrostError::Config(msg)) => {
@@ -7284,7 +7664,7 @@ mod coverage_boost {
     fn decrypt_call_command_errors_when_grant_crypto_missing() {
         let (_harness, worker) = make_ssh_test_worker();
         let payload = EncryptedPayload {
-            version: 2,
+            version: 3,
             nonce: String::new(),
             ciphertext: String::new(),
             tag: String::new(),
@@ -7295,7 +7675,6 @@ mod coverage_boost {
                 "missing-grant",
                 "call-1",
                 CommandKind::QueryReadonly,
-                GrantScope::RemoteQuery,
                 &payload,
             )
             .expect_err("missing grant should error");
@@ -7308,14 +7687,14 @@ mod coverage_boost {
     }
 
     #[test]
-    fn decrypt_call_command_round_trips_encrypted_command_payload() {
+    fn decrypt_call_command_round_trips_encrypted_command_payload_and_blocks_replay() {
         let (_harness, worker) = make_ssh_test_worker();
         let grant_id = "grant-decrypt";
         let call_id = "call-decrypt";
         let kind = CommandKind::QueryReadonly;
-        let scope = GrantScope::RemoteQuery;
 
-        let (material, open_key, _stream_key) = build_test_grant_crypto(grant_id, call_id, kind);
+        let (material, _stdin_key, _stdout_key, _exit_key) =
+            build_test_grant_crypto(grant_id, call_id, kind);
 
         let original = RemoteCommand {
             kind,
@@ -7324,21 +7703,19 @@ mod coverage_boost {
             ..Default::default()
         };
 
-        let aad = EnvelopeAad {
-            version: 2,
-            call_id: call_id.to_string(),
-            seq: 0,
-            direction: FrameDirection::CallerToClient,
-            token_hash: None,
-            frame_type: Some("command".to_string()),
-            command_kind: Some(kind),
-            grant_scope: Some(scope),
-            sender_key_id: None,
-            metadata: None,
-        };
-        let payload =
-            crate::remote_invoke::types::encrypt_encrypted_payload(&original, &open_key, &aad)
-                .expect("encrypt payload");
+        let payload = crate::remote_invoke::types::encrypt_open_call_command_v3(
+            &original,
+            &material.shared_secret,
+            &material.caller_ephemeral_pub,
+            &material.client_ephemeral_pub,
+            &worker.identity.instance_id,
+            kind,
+            TEST_CALLER_CALL_NONCE,
+            &material.caller_long_term_fp,
+            &material.peer_binding_fp,
+            now_millis(),
+        )
+        .expect("encrypt v3 payload");
 
         worker
             .grant_crypto
@@ -7346,12 +7723,19 @@ mod coverage_boost {
             .insert(grant_id.to_string(), material);
 
         let decrypted = worker
-            .decrypt_call_command(grant_id, call_id, kind, scope, &payload)
-            .expect("decrypt payload");
+            .decrypt_call_command(grant_id, call_id, kind, &payload)
+            .expect("decrypt v3 payload");
 
-        assert_eq!(decrypted.kind, original.kind);
-        assert_eq!(decrypted.command, original.command);
-        assert_eq!(decrypted.args_json, original.args_json);
+        assert_eq!(decrypted.command.kind, original.kind);
+        assert_eq!(decrypted.command.command, original.command);
+        assert_eq!(decrypted.command.args_json, original.args_json);
+        assert_eq!(decrypted.caller_call_nonce, TEST_CALLER_CALL_NONCE);
+
+        // F-01: replaying the same encrypted command under a different call_id MUST fail.
+        let replay_err = worker
+            .decrypt_call_command(grant_id, "call-decrypt-replay-2", kind, &payload)
+            .expect_err("replayed open_call nonce must be rejected across call_id");
+        assert!(replay_err.to_string().contains("replayed"));
     }
 
     #[test]
@@ -7359,27 +7743,33 @@ mod coverage_boost {
         let grant_id = "grant-exit";
         let call_id = "call-exit";
         let kind = CommandKind::ShellExec;
-        let (material, _open_key, stream_key) = build_test_grant_crypto(grant_id, call_id, kind);
+        let (material, _stdin_key, _stdout_key, exit_key) =
+            build_test_grant_crypto(grant_id, call_id, kind);
 
         let payload = RemoteInvokeWorker::encrypt_call_exit(
             &material,
             call_id,
+            TEST_CALLER_CALL_NONCE,
             7,
             Some(42),
             Some("stderr".to_string()),
-            Some("stdout-digest".to_string()),
-            Some("stderr-digest".to_string()),
+            3,
+            "stdout-sha256".to_string(),
+            Some("stderr-sha256".to_string()),
         )
         .expect("encrypt exit");
 
+        let expected_aad =
+            build_call_frame_aad_v3(call_id, 0, FrameDirection::ClientToCaller, "exit");
         let decoded: Value =
-            decrypt_encrypted_payload_without_aad(&payload, &stream_key).expect("decrypt exit");
+            decrypt_call_payload_v3(&payload, &exit_key, &expected_aad).expect("decrypt exit");
 
         assert_eq!(decoded["exit_code"], 7);
         assert_eq!(decoded["duration_ms"], 42);
         assert_eq!(decoded["stderr"], "stderr");
-        assert_eq!(decoded["stdout_digest"], "stdout-digest");
-        assert_eq!(decoded["stderr_digest"], "stderr-digest");
+        assert_eq!(decoded["total_frames"], 3);
+        assert_eq!(decoded["stdout_sha256"], "stdout-sha256");
+        assert_eq!(decoded["stderr_sha256"], "stderr-sha256");
     }
 
     #[test]
@@ -7387,15 +7777,15 @@ mod coverage_boost {
         let grant_id = "grant-frame";
         let call_id = "call-frame";
         let kind = CommandKind::ShellExec;
-        let (material, _open_key, stream_key) = build_test_grant_crypto(grant_id, call_id, kind);
+        let (material, _stdin_key, stdout_key, _exit_key) =
+            build_test_grant_crypto(grant_id, call_id, kind);
 
         let envelope = RemoteInvokeWorker::encrypt_call_frame(
             &material,
             call_id,
+            TEST_CALLER_CALL_NONCE,
             1,
             "hello-chunk".to_string(),
-            kind,
-            GrantScope::RemoteShellExec,
         )
         .expect("encrypt frame");
 
@@ -7410,14 +7800,108 @@ mod coverage_boost {
             tag: envelope.tag.clone(),
             aad: envelope.aad.clone(),
         };
+        let expected_aad =
+            build_call_frame_aad_v3(call_id, 1, FrameDirection::ClientToCaller, "stdout");
         let decoded: Value =
-            decrypt_encrypted_payload_without_aad(&payload, &stream_key).expect("decrypt frame");
+            decrypt_call_payload_v3(&payload, &stdout_key, &expected_aad).expect("decrypt frame");
         assert_eq!(decoded["chunk"], "hello-chunk");
     }
 
     // ---------------------------------------------------------------------
     // SSH connect result & route refresh
     // ---------------------------------------------------------------------
+
+    fn make_valid_ssh_connect_event(
+        worker: &RemoteInvokeWorker,
+        connect_id: &str,
+    ) -> (SshConnectEvent, String, String) {
+        use ring::signature::{Ed25519KeyPair, KeyPair};
+        let active = worker
+            .ssh_key_store
+            .get_active_key()
+            .expect("load active ssh key")
+            .expect("active ssh key");
+        let ssh_kp =
+            Ed25519KeyPair::from_pkcs8(&active.decrypted_private_key_pkcs8).expect("ssh kp");
+
+        let rng = SystemRandom::new();
+        let caller_private = EphemeralPrivateKey::generate(&X25519, &rng).expect("caller key");
+        let caller_public = caller_private.compute_public_key().expect("caller public");
+        let engine = base64::engine::general_purpose::STANDARD;
+        let caller_ephemeral_pub = engine.encode(caller_public.as_ref());
+
+        let caller_pop_pkcs8 = Ed25519KeyPair::generate_pkcs8(&rng).expect("caller pop pkcs8");
+        let caller_pop_kp =
+            Ed25519KeyPair::from_pkcs8(caller_pop_pkcs8.as_ref()).expect("caller pop kp");
+        const SPKI_PREFIX: [u8; 12] = [
+            0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00,
+        ];
+        let mut der = Vec::with_capacity(44);
+        der.extend_from_slice(&SPKI_PREFIX);
+        der.extend_from_slice(caller_pop_kp.public_key().as_ref());
+        let caller_pubkey_b64 = engine.encode(&der);
+        let caller_fp_hex = sha256_hex(&der);
+        let caller_long_term_fp = format!("sha256:{caller_fp_hex}");
+
+        let ts = now_millis();
+        let challenge_id = format!("chal-{}", uuid::Uuid::new_v4());
+        let challenge = format!("challenge-nonce-{}", uuid::Uuid::new_v4());
+        let ssh_payload = crate::remote_invoke::types::build_ssh_e2e_signature_payload(
+            &active.record.device_code,
+            &active.record.ssh_key_fingerprint,
+            &challenge_id,
+            &challenge,
+            &caller_ephemeral_pub,
+            &caller_pubkey_b64,
+            ts,
+        );
+        let ssh_sig = engine.encode(ssh_kp.sign(ssh_payload.as_bytes()).as_ref());
+        let proof = crate::remote_invoke::types::SshAuthProof {
+            challenge_id,
+            challenge,
+            timestamp: ts,
+            signature: ssh_sig,
+        };
+
+        let eph_payload = crate::remote_invoke::types::build_ephemeral_signature_payload_v2(
+            &ssh_device_binding_context(&active.record.device_code),
+            &caller_long_term_fp,
+            &caller_ephemeral_pub,
+            ts,
+        );
+        let eph_sig_raw = engine.encode(caller_pop_kp.sign(eph_payload.as_bytes()).as_ref());
+        let caller_ephemeral_sig =
+            crate::remote_invoke::types::encode_ephemeral_sig_v2(ts, &eph_sig_raw);
+
+        let caller_info = CallerInfo {
+            fingerprint: caller_fp_hex.clone(),
+            caller_pubkey: Some(caller_pubkey_b64),
+            display_name: Some("Caller".to_string()),
+            user_agent: None,
+            source_ip: None,
+            platform: None,
+            hostname: None,
+            username: None,
+            label: Some("label".to_string()),
+            os_version: Some("os".to_string()),
+            arch: Some("arch".to_string()),
+            caller_ephemeral_sig: Some(caller_ephemeral_sig.clone()),
+            ssh_auth_proof: Some(proof.clone()),
+        };
+
+        let event = SshConnectEvent {
+            connect_id: connect_id.to_string(),
+            device_code: active.record.device_code.clone(),
+            ssh_key_fingerprint: active.record.ssh_key_fingerprint.clone(),
+            caller_ephemeral_pub: Some(caller_ephemeral_pub),
+            caller_pubkey: caller_info.caller_pubkey.clone(),
+            caller_ephemeral_sig: Some(caller_ephemeral_sig),
+            ssh_auth_proof: Some(proof),
+            caller_info: Some(caller_info),
+            relay_verified: true,
+        };
+        (event, caller_fp_hex, active.record.ssh_key_fingerprint)
+    }
 
     #[test]
     fn build_ssh_connect_result_rejects_when_relay_not_verified() {
@@ -7427,6 +7911,9 @@ mod coverage_boost {
             device_code: "dev".to_string(),
             ssh_key_fingerprint: "fp".to_string(),
             caller_ephemeral_pub: None,
+            caller_pubkey: None,
+            caller_ephemeral_sig: None,
+            ssh_auth_proof: None,
             caller_info: None,
             relay_verified: false,
         };
@@ -7446,6 +7933,9 @@ mod coverage_boost {
             device_code: "dev".to_string(),
             ssh_key_fingerprint: "fp".to_string(),
             caller_ephemeral_pub: None,
+            caller_pubkey: None,
+            caller_ephemeral_sig: None,
+            ssh_auth_proof: None,
             caller_info: None,
             relay_verified: true,
         };
@@ -7469,6 +7959,9 @@ mod coverage_boost {
             device_code: "other-device".to_string(),
             ssh_key_fingerprint: material.record.ssh_key_fingerprint.clone(),
             caller_ephemeral_pub: None,
+            caller_pubkey: None,
+            caller_ephemeral_sig: None,
+            ssh_auth_proof: None,
             caller_info: None,
             relay_verified: true,
         };
@@ -7491,6 +7984,9 @@ mod coverage_boost {
             device_code: material.record.device_code.clone(),
             ssh_key_fingerprint: "wrong-fp".to_string(),
             caller_ephemeral_pub: None,
+            caller_pubkey: None,
+            caller_ephemeral_sig: None,
+            ssh_auth_proof: None,
             caller_info: None,
             relay_verified: true,
         };
@@ -7516,6 +8012,9 @@ mod coverage_boost {
             device_code: material.record.device_code.clone(),
             ssh_key_fingerprint: material.record.ssh_key_fingerprint.clone(),
             caller_ephemeral_pub: None,
+            caller_pubkey: None,
+            caller_ephemeral_sig: None,
+            ssh_auth_proof: None,
             caller_info: None,
             relay_verified: true,
         };
@@ -7529,78 +8028,69 @@ mod coverage_boost {
     }
 
     #[test]
-    fn build_ssh_connect_result_rejects_when_caller_ephemeral_pub_invalid() {
+    fn build_ssh_connect_result_rejects_relay_verified_without_ssh_e2e_proof() {
         let (_harness, worker) = make_ssh_test_worker();
-        let material = worker
+        worker
             .ssh_key_store
             .create_or_replace_key("label".to_string(), GrantMode::Permanent)
             .expect("create ssh key");
 
-        let event = SshConnectEvent {
-            connect_id: "c6".to_string(),
-            device_code: material.record.device_code.clone(),
-            ssh_key_fingerprint: material.record.ssh_key_fingerprint.clone(),
-            caller_ephemeral_pub: Some("not-base64".to_string()),
-            caller_info: None,
-            relay_verified: true,
-        };
+        let (mut event, _, _) = make_valid_ssh_connect_event(&worker, "c6-no-proof");
+        event.ssh_auth_proof = None;
+        if let Some(ci) = event.caller_info.as_mut() {
+            ci.ssh_auth_proof = None;
+        }
 
         let result = worker.build_ssh_connect_result(&event);
         assert!(matches!(result.status, SshConnectResultStatus::Rejected));
-        assert_eq!(
-            result.reason.as_deref(),
-            Some("invalid_caller_ephemeral_pub")
-        );
+        assert_eq!(result.reason.as_deref(), Some("ssh_auth_proof_required"));
     }
 
     #[test]
-    fn build_ssh_connect_result_approves_with_valid_event() {
+    fn build_ssh_connect_result_rejects_swapped_caller_ephemeral_pub() {
         let (_harness, worker) = make_ssh_test_worker();
-        let material = worker
+        worker
             .ssh_key_store
             .create_or_replace_key("label".to_string(), GrantMode::Permanent)
             .expect("create ssh key");
 
-        // Generate a valid caller ephemeral pubkey.
-        let rng = SystemRandom::new();
-        let caller_private = EphemeralPrivateKey::generate(&X25519, &rng).expect("caller key");
-        let caller_public = caller_private.compute_public_key().expect("caller public");
-        let engine = base64::engine::general_purpose::STANDARD;
-        let caller_ephemeral_pub = engine.encode(caller_public.as_ref());
+        let (mut event, _, _) = make_valid_ssh_connect_event(&worker, "c6-tampered-eph");
+        // Simulate MITM replacing caller_ephemeral_pub in transit after SSH signing.
+        event.caller_ephemeral_pub =
+            Some("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=".to_string());
 
-        let caller_info = CallerInfo {
-            fingerprint: "caller-fp".to_string(),
-            caller_pubkey: None,
-            display_name: Some("Caller".to_string()),
-            user_agent: None,
-            source_ip: None,
-            platform: None,
-            hostname: None,
-            username: None,
-            label: Some("label".to_string()),
-            os_version: Some("os".to_string()),
-            arch: Some("arch".to_string()),
-        };
+        let result = worker.build_ssh_connect_result(&event);
+        assert!(matches!(result.status, SshConnectResultStatus::Rejected));
+        assert_eq!(result.reason.as_deref(), Some("ssh_e2e_signature_invalid"));
+    }
 
-        let event = SshConnectEvent {
-            connect_id: "c7".to_string(),
-            device_code: material.record.device_code.clone(),
-            ssh_key_fingerprint: material.record.ssh_key_fingerprint.clone(),
-            caller_ephemeral_pub: Some(caller_ephemeral_pub),
-            caller_info: Some(caller_info.clone()),
-            relay_verified: true,
-        };
+    #[test]
+    fn build_ssh_connect_result_approves_with_valid_e2e_proof_and_blocks_replay() {
+        let (_harness, worker) = make_ssh_test_worker();
+        worker
+            .ssh_key_store
+            .create_or_replace_key("label".to_string(), GrantMode::Permanent)
+            .expect("create ssh key");
+
+        let (event, caller_fp_hex, ssh_fp) = make_valid_ssh_connect_event(&worker, "c7");
 
         let result = worker.build_ssh_connect_result(&event);
         assert!(matches!(result.status, SshConnectResultStatus::Approved));
         assert_eq!(result.connect_id, event.connect_id);
-        assert_eq!(result.caller_fingerprint.as_deref(), Some("caller-fp"));
         assert_eq!(
-            result.ssh_key_fingerprint.as_deref(),
-            Some(material.record.ssh_key_fingerprint.as_str()),
+            result.caller_fingerprint.as_deref(),
+            Some(caller_fp_hex.as_str())
         );
+        assert_eq!(result.ssh_key_fingerprint.as_deref(), Some(ssh_fp.as_str()));
         assert_eq!(result.grant_mode, Some(GrantMode::Permanent));
         assert!(result.grant_id.is_some());
+        assert!(result.client_long_term_pubkey.is_some());
+        assert!(result.client_ephemeral_sig.is_some());
+
+        // Replaying the exact same ssh_auth_proof MUST be rejected.
+        let replay = worker.build_ssh_connect_result(&event);
+        assert!(matches!(replay.status, SshConnectResultStatus::Rejected));
+        assert_eq!(replay.reason.as_deref(), Some("ssh_auth_proof_replayed"));
     }
 
     #[test]
@@ -7855,7 +8345,11 @@ mod coverage_boost {
         let (_harness, worker) = make_ssh_test_worker();
         let call_id = "call-cancel-active";
 
-        let active_call = Arc::new(ActiveCallControl::new("grant-1".to_string(), now_millis()));
+        let active_call = Arc::new(ActiveCallControl::new(
+            "grant-1".to_string(),
+            TEST_CALLER_CALL_NONCE.to_string(),
+            now_millis(),
+        ));
         let mut info = make_call_info(call_id);
         info.started_at = now_millis();
         active_call.set_call_info(info.clone());
@@ -8013,7 +8507,11 @@ mod coverage_boost {
             .insert(grant.grant_id.clone(), grant);
         worker.active_calls.write().insert(
             "call-running".to_string(),
-            Arc::new(ActiveCallControl::new("running".to_string(), now)),
+            Arc::new(ActiveCallControl::new(
+                "running".to_string(),
+                TEST_CALLER_CALL_NONCE.to_string(),
+                now,
+            )),
         );
 
         let live_values = worker.list_grants_and_cleanup();
@@ -8035,7 +8533,11 @@ mod coverage_boost {
             .insert(grant.grant_id.clone(), grant);
         worker.active_calls.write().insert(
             "call-consumed-running".to_string(),
-            Arc::new(ActiveCallControl::new("consumed-running".to_string(), now)),
+            Arc::new(ActiveCallControl::new(
+                "consumed-running".to_string(),
+                TEST_CALLER_CALL_NONCE.to_string(),
+                now,
+            )),
         );
 
         let live_values = worker.list_grants_and_cleanup();
@@ -8063,7 +8565,7 @@ mod coverage_boost {
                 caller_ephemeral_pub: "caller-eph".to_string(),
                 client_ephemeral_pub: "client-eph".to_string(),
                 caller_long_term_fp: String::new(),
-                client_long_term_fp: String::new(),
+                peer_binding_fp: String::new(),
             },
         );
         assert!(worker.local_grants.read().is_empty());
@@ -8324,14 +8826,19 @@ mod coverage_boost {
         let grant_id = "grant-frame-stdin";
         let call_id = "call-frame-stdin";
         let kind = CommandKind::ShellExec;
-        let (material, _open_key, stream_key) = build_test_grant_crypto(grant_id, call_id, kind);
+        let (material, stdin_key, _stdout_key, _exit_key) =
+            build_test_grant_crypto(grant_id, call_id, kind);
 
         worker
             .grant_crypto
             .write()
             .insert(grant_id.to_string(), material.clone());
 
-        let active_call = Arc::new(ActiveCallControl::new(grant_id.to_string(), now_millis()));
+        let active_call = Arc::new(ActiveCallControl::new(
+            grant_id.to_string(),
+            TEST_CALLER_CALL_NONCE.to_string(),
+            now_millis(),
+        ));
         let (tx, mut rx) = tokio::sync::mpsc::channel(1);
         active_call.set_stdin_sender(tx);
         worker
@@ -8339,26 +8846,8 @@ mod coverage_boost {
             .write()
             .insert(call_id.to_string(), Arc::clone(&active_call));
 
-        // Encrypt a JSON payload compatible with CallerInputFramePayload
         let frame_json = json!({ "data": "hello-stdin" });
-        let payload = encrypt_encrypted_payload_counter(
-            &frame_json,
-            &stream_key,
-            2,
-            FrameDirection::CallerToClient,
-            1,
-        )
-        .expect("encrypt frame payload");
-        let envelope = EncryptedEnvelope {
-            version: payload.version,
-            call_id: call_id.to_string(),
-            seq: 1,
-            direction: FrameDirection::CallerToClient,
-            nonce: payload.nonce,
-            ciphertext: payload.ciphertext,
-            tag: payload.tag,
-            aad: payload.aad,
-        };
+        let envelope = encrypt_test_stdin_envelope(call_id, 1, &stdin_key, &frame_json);
         let data = json!({
             "call_id": call_id,
             "envelope_json": serde_json::to_string(&envelope).unwrap(),
@@ -8376,7 +8865,8 @@ mod coverage_boost {
         let grant_id = "grant-frame-early-stdin";
         let call_id = "call-frame-early-stdin";
         let kind = CommandKind::ShellExec;
-        let (material, _open_key, stream_key) = build_test_grant_crypto(grant_id, call_id, kind);
+        let (material, stdin_key, _stdout_key, _exit_key) =
+            build_test_grant_crypto(grant_id, call_id, kind);
 
         worker
             .grant_crypto
@@ -8384,24 +8874,7 @@ mod coverage_boost {
             .insert(grant_id.to_string(), material.clone());
 
         let frame_json = json!({ "data": "early-stdin" });
-        let payload = encrypt_encrypted_payload_counter(
-            &frame_json,
-            &stream_key,
-            2,
-            FrameDirection::CallerToClient,
-            1,
-        )
-        .expect("encrypt frame payload");
-        let envelope = EncryptedEnvelope {
-            version: payload.version,
-            call_id: call_id.to_string(),
-            seq: 1,
-            direction: FrameDirection::CallerToClient,
-            nonce: payload.nonce,
-            ciphertext: payload.ciphertext,
-            tag: payload.tag,
-            aad: payload.aad,
-        };
+        let envelope = encrypt_test_stdin_envelope(call_id, 1, &stdin_key, &frame_json);
         let data = json!({
             "call_id": call_id,
             "envelope_json": serde_json::to_string(&envelope).unwrap(),
@@ -8417,7 +8890,11 @@ mod coverage_boost {
             Some(1)
         );
 
-        let active_call = Arc::new(ActiveCallControl::new(grant_id.to_string(), now_millis()));
+        let active_call = Arc::new(ActiveCallControl::new(
+            grant_id.to_string(),
+            TEST_CALLER_CALL_NONCE.to_string(),
+            now_millis(),
+        ));
         let (tx, mut rx) = tokio::sync::mpsc::channel(1);
         active_call.set_stdin_sender(tx);
         worker
@@ -8440,7 +8917,8 @@ mod coverage_boost {
         let grant_id = "grant-frame-early-many";
         let call_id = "call-frame-early-many";
         let kind = CommandKind::ShellExec;
-        let (material, _open_key, stream_key) = build_test_grant_crypto(grant_id, call_id, kind);
+        let (material, stdin_key, _stdout_key, _exit_key) =
+            build_test_grant_crypto(grant_id, call_id, kind);
         worker
             .grant_crypto
             .write()
@@ -8448,33 +8926,20 @@ mod coverage_boost {
 
         for seq in 1..=20_u64 {
             let frame_json = json!({ "data": format!("frame-{seq}\n") });
-            let payload = encrypt_encrypted_payload_counter(
-                &frame_json,
-                &stream_key,
-                2,
-                FrameDirection::CallerToClient,
-                seq,
-            )
-            .expect("encrypt frame payload");
+            let envelope = encrypt_test_stdin_envelope(call_id, seq, &stdin_key, &frame_json);
             worker
                 .handle_call_frame(json!({
                     "call_id": call_id,
-                    "envelope_json": serde_json::to_string(&EncryptedEnvelope {
-                        version: payload.version,
-                        call_id: call_id.to_string(),
-                        seq,
-                        direction: FrameDirection::CallerToClient,
-                        nonce: payload.nonce,
-                        ciphertext: payload.ciphertext,
-                        tag: payload.tag,
-                        aad: payload.aad,
-                    })
-                    .unwrap(),
+                    "envelope_json": serde_json::to_string(&envelope).unwrap(),
                 }))
                 .await;
         }
 
-        let active_call = Arc::new(ActiveCallControl::new(grant_id.to_string(), now_millis()));
+        let active_call = Arc::new(ActiveCallControl::new(
+            grant_id.to_string(),
+            TEST_CALLER_CALL_NONCE.to_string(),
+            now_millis(),
+        ));
         let (tx, mut rx) = tokio::sync::mpsc::channel(32);
         active_call.set_stdin_sender(tx);
         worker
@@ -8508,7 +8973,11 @@ mod coverage_boost {
             },
         );
 
-        let active_call = Arc::new(ActiveCallControl::new("grant".to_string(), now_millis()));
+        let active_call = Arc::new(ActiveCallControl::new(
+            "grant".to_string(),
+            TEST_CALLER_CALL_NONCE.to_string(),
+            now_millis(),
+        ));
         let error = worker
             .flush_early_call_frames(call_id, &active_call)
             .await
@@ -8538,7 +9007,11 @@ mod coverage_boost {
             );
         }
 
-        let active_call = Arc::new(ActiveCallControl::new("grant".to_string(), now_millis()));
+        let active_call = Arc::new(ActiveCallControl::new(
+            "grant".to_string(),
+            TEST_CALLER_CALL_NONCE.to_string(),
+            now_millis(),
+        ));
         let error = worker
             .flush_early_call_frames(call_id, &active_call)
             .await
@@ -8572,7 +9045,11 @@ mod coverage_boost {
             .frames[0]
             .received_at = now_millis().saturating_sub(EARLY_CALL_FRAME_TTL_MS + 1);
 
-        let active_call = Arc::new(ActiveCallControl::new("grant".to_string(), now_millis()));
+        let active_call = Arc::new(ActiveCallControl::new(
+            "grant".to_string(),
+            TEST_CALLER_CALL_NONCE.to_string(),
+            now_millis(),
+        ));
         let error = worker
             .flush_early_call_frames(call_id, &active_call)
             .await
@@ -8614,7 +9091,11 @@ mod coverage_boost {
             },
         );
 
-        let active_call = Arc::new(ActiveCallControl::new("grant".to_string(), now_millis()));
+        let active_call = Arc::new(ActiveCallControl::new(
+            "grant".to_string(),
+            TEST_CALLER_CALL_NONCE.to_string(),
+            now_millis(),
+        ));
         let error = worker
             .flush_early_call_frames("call-frame-saturation-overflow", &active_call)
             .await
@@ -8649,14 +9130,19 @@ mod coverage_boost {
         let grant_id = "grant-frame-replay";
         let call_id = "call-frame-replay";
         let kind = CommandKind::ShellExec;
-        let (material, _open_key, stream_key) = build_test_grant_crypto(grant_id, call_id, kind);
+        let (material, stdin_key, _stdout_key, _exit_key) =
+            build_test_grant_crypto(grant_id, call_id, kind);
 
         worker
             .grant_crypto
             .write()
             .insert(grant_id.to_string(), material.clone());
 
-        let active_call = Arc::new(ActiveCallControl::new(grant_id.to_string(), now_millis()));
+        let active_call = Arc::new(ActiveCallControl::new(
+            grant_id.to_string(),
+            TEST_CALLER_CALL_NONCE.to_string(),
+            now_millis(),
+        ));
         let (tx, mut rx) = tokio::sync::mpsc::channel(2);
         active_call.set_stdin_sender(tx);
         worker
@@ -8665,24 +9151,9 @@ mod coverage_boost {
             .insert(call_id.to_string(), Arc::clone(&active_call));
 
         let frame_json = json!({ "data": "fresh-after-reject" });
-        let payload = encrypt_encrypted_payload_counter(
-            &frame_json,
-            &stream_key,
-            2,
-            FrameDirection::CallerToClient,
-            1,
-        )
-        .expect("encrypt frame payload");
-        let bad_envelope = EncryptedEnvelope {
-            version: payload.version,
-            call_id: call_id.to_string(),
-            seq: 99,
-            direction: FrameDirection::CallerToClient,
-            nonce: payload.nonce.clone(),
-            ciphertext: payload.ciphertext.clone(),
-            tag: payload.tag.clone(),
-            aad: payload.aad.clone(),
-        };
+        let good_envelope = encrypt_test_stdin_envelope(call_id, 1, &stdin_key, &frame_json);
+        let mut bad_envelope = good_envelope.clone();
+        bad_envelope.seq = 99;
         worker
             .handle_call_frame(json!({
                 "call_id": call_id,
@@ -8691,16 +9162,6 @@ mod coverage_boost {
             .await;
         assert!(rx.try_recv().is_err());
 
-        let good_envelope = EncryptedEnvelope {
-            version: payload.version,
-            call_id: call_id.to_string(),
-            seq: 1,
-            direction: FrameDirection::CallerToClient,
-            nonce: payload.nonce,
-            ciphertext: payload.ciphertext,
-            tag: payload.tag,
-            aad: payload.aad,
-        };
         worker
             .handle_call_frame(json!({
                 "call_id": call_id,
@@ -8795,21 +9256,25 @@ mod coverage_boost {
         let (_harness, worker) = make_ssh_test_worker();
         let grant_id = "grant-decrypt-error";
         let call_id = "call-decrypt-error";
-        let (material, _open_key, _stream_key) =
+        let (material, _stdin_key, _stdout_key, _exit_key) =
             build_test_grant_crypto(grant_id, call_id, CommandKind::ShellExec);
 
         worker
             .grant_crypto
             .write()
             .insert(grant_id.to_string(), material);
-        let active_call = Arc::new(ActiveCallControl::new(grant_id.to_string(), now_millis()));
+        let active_call = Arc::new(ActiveCallControl::new(
+            grant_id.to_string(),
+            TEST_CALLER_CALL_NONCE.to_string(),
+            now_millis(),
+        ));
         worker
             .active_calls
             .write()
             .insert(call_id.to_string(), Arc::clone(&active_call));
 
         let envelope = EncryptedEnvelope {
-            version: 2,
+            version: 3,
             call_id: call_id.to_string(),
             seq: 1,
             direction: FrameDirection::CallerToClient,
@@ -8831,7 +9296,7 @@ mod coverage_boost {
         let (_harness, worker) = make_ssh_test_worker();
         let grant_id = "grant-frame-b64";
         let call_id = "call-frame-b64";
-        let (material, _open_key, stream_key) =
+        let (material, stdin_key, _stdout_key, _exit_key) =
             build_test_grant_crypto(grant_id, call_id, CommandKind::ShellExec);
 
         worker
@@ -8839,7 +9304,11 @@ mod coverage_boost {
             .write()
             .insert(grant_id.to_string(), material);
 
-        let active_call = Arc::new(ActiveCallControl::new(grant_id.to_string(), now_millis()));
+        let active_call = Arc::new(ActiveCallControl::new(
+            grant_id.to_string(),
+            TEST_CALLER_CALL_NONCE.to_string(),
+            now_millis(),
+        ));
         let (tx, mut rx) = tokio::sync::mpsc::channel(1);
         active_call.set_stdin_sender(tx);
         worker
@@ -8849,24 +9318,7 @@ mod coverage_boost {
 
         let encoded = base64::engine::general_purpose::STANDARD.encode(b"from-b64".as_ref());
         let frame_json = json!({ "data_b64": encoded, "data": "ignored" });
-        let payload = encrypt_encrypted_payload_counter(
-            &frame_json,
-            &stream_key,
-            2,
-            FrameDirection::CallerToClient,
-            1,
-        )
-        .expect("encrypt frame payload");
-        let envelope = EncryptedEnvelope {
-            version: payload.version,
-            call_id: call_id.to_string(),
-            seq: 1,
-            direction: FrameDirection::CallerToClient,
-            nonce: payload.nonce,
-            ciphertext: payload.ciphertext,
-            tag: payload.tag,
-            aad: payload.aad,
-        };
+        let envelope = encrypt_test_stdin_envelope(call_id, 1, &stdin_key, &frame_json);
         let data = json!({
             "call_id": call_id,
             "envelope_json": serde_json::to_string(&envelope).unwrap(),
@@ -8883,7 +9335,7 @@ mod coverage_boost {
         let (_harness, worker) = make_ssh_test_worker();
         let grant_id = "grant-frame-b64-error";
         let call_id = "call-frame-b64-error";
-        let (material, _open_key, stream_key) =
+        let (material, stdin_key, _stdout_key, _exit_key) =
             build_test_grant_crypto(grant_id, call_id, CommandKind::ShellExec);
 
         worker
@@ -8891,7 +9343,11 @@ mod coverage_boost {
             .write()
             .insert(grant_id.to_string(), material);
 
-        let active_call = Arc::new(ActiveCallControl::new(grant_id.to_string(), now_millis()));
+        let active_call = Arc::new(ActiveCallControl::new(
+            grant_id.to_string(),
+            TEST_CALLER_CALL_NONCE.to_string(),
+            now_millis(),
+        ));
         let (tx, mut rx) = tokio::sync::mpsc::channel(1);
         active_call.set_stdin_sender(tx);
         worker
@@ -8900,24 +9356,7 @@ mod coverage_boost {
             .insert(call_id.to_string(), Arc::clone(&active_call));
 
         let frame_json = json!({ "data_b64": "***not-base64***" });
-        let payload = encrypt_encrypted_payload_counter(
-            &frame_json,
-            &stream_key,
-            2,
-            FrameDirection::CallerToClient,
-            1,
-        )
-        .expect("encrypt frame payload");
-        let envelope = EncryptedEnvelope {
-            version: payload.version,
-            call_id: call_id.to_string(),
-            seq: 1,
-            direction: FrameDirection::CallerToClient,
-            nonce: payload.nonce,
-            ciphertext: payload.ciphertext,
-            tag: payload.tag,
-            aad: payload.aad,
-        };
+        let envelope = encrypt_test_stdin_envelope(call_id, 1, &stdin_key, &frame_json);
         let data = json!({
             "call_id": call_id,
             "envelope_json": serde_json::to_string(&envelope).unwrap(),
@@ -8934,7 +9373,7 @@ mod coverage_boost {
         let (_harness, worker) = make_ssh_test_worker();
         let grant_id = "grant-frame-empty";
         let call_id = "call-frame-empty";
-        let (material, _open_key, stream_key) =
+        let (material, stdin_key, _stdout_key, _exit_key) =
             build_test_grant_crypto(grant_id, call_id, CommandKind::ShellExec);
 
         worker
@@ -8942,7 +9381,11 @@ mod coverage_boost {
             .write()
             .insert(grant_id.to_string(), material);
 
-        let active_call = Arc::new(ActiveCallControl::new(grant_id.to_string(), now_millis()));
+        let active_call = Arc::new(ActiveCallControl::new(
+            grant_id.to_string(),
+            TEST_CALLER_CALL_NONCE.to_string(),
+            now_millis(),
+        ));
         let (tx, mut rx) = tokio::sync::mpsc::channel(1);
         active_call.set_stdin_sender(tx);
         worker
@@ -8951,24 +9394,7 @@ mod coverage_boost {
             .insert(call_id.to_string(), Arc::clone(&active_call));
 
         let frame_json = json!({ "data": "" });
-        let payload = encrypt_encrypted_payload_counter(
-            &frame_json,
-            &stream_key,
-            2,
-            FrameDirection::CallerToClient,
-            1,
-        )
-        .expect("encrypt frame payload");
-        let envelope = EncryptedEnvelope {
-            version: payload.version,
-            call_id: call_id.to_string(),
-            seq: 1,
-            direction: FrameDirection::CallerToClient,
-            nonce: payload.nonce,
-            ciphertext: payload.ciphertext,
-            tag: payload.tag,
-            aad: payload.aad,
-        };
+        let envelope = encrypt_test_stdin_envelope(call_id, 1, &stdin_key, &frame_json);
         let data = json!({
             "call_id": call_id,
             "envelope_json": serde_json::to_string(&envelope).unwrap(),
@@ -8985,7 +9411,7 @@ mod coverage_boost {
         let (_harness, worker) = make_ssh_test_worker();
         let grant_id = "grant-no-stdin";
         let call_id = "call-no-stdin";
-        let (material, _open_key, stream_key) =
+        let (material, stdin_key, _stdout_key, _exit_key) =
             build_test_grant_crypto(grant_id, call_id, CommandKind::ShellExec);
 
         worker
@@ -8993,31 +9419,18 @@ mod coverage_boost {
             .write()
             .insert(grant_id.to_string(), material);
 
-        let active_call = Arc::new(ActiveCallControl::new(grant_id.to_string(), now_millis()));
+        let active_call = Arc::new(ActiveCallControl::new(
+            grant_id.to_string(),
+            TEST_CALLER_CALL_NONCE.to_string(),
+            now_millis(),
+        ));
         worker
             .active_calls
             .write()
             .insert(call_id.to_string(), Arc::clone(&active_call));
 
         let frame_json = json!({ "data": "hello" });
-        let payload = encrypt_encrypted_payload_counter(
-            &frame_json,
-            &stream_key,
-            2,
-            FrameDirection::CallerToClient,
-            1,
-        )
-        .expect("encrypt frame payload");
-        let envelope = EncryptedEnvelope {
-            version: payload.version,
-            call_id: call_id.to_string(),
-            seq: 1,
-            direction: FrameDirection::CallerToClient,
-            nonce: payload.nonce,
-            ciphertext: payload.ciphertext,
-            tag: payload.tag,
-            aad: payload.aad,
-        };
+        let envelope = encrypt_test_stdin_envelope(call_id, 1, &stdin_key, &frame_json);
         let data = json!({
             "call_id": call_id,
             "envelope_json": serde_json::to_string(&envelope).unwrap(),
@@ -9072,8 +9485,16 @@ mod coverage_boost {
         assert!(worker.discovery_session().is_none());
         assert!(worker.active_call_ids().is_empty());
 
-        let c1 = Arc::new(ActiveCallControl::new("g1".to_string(), now_millis()));
-        let c2 = Arc::new(ActiveCallControl::new("g2".to_string(), now_millis()));
+        let c1 = Arc::new(ActiveCallControl::new(
+            "g1".to_string(),
+            TEST_CALLER_CALL_NONCE.to_string(),
+            now_millis(),
+        ));
+        let c2 = Arc::new(ActiveCallControl::new(
+            "g2".to_string(),
+            TEST_CALLER_CALL_NONCE.to_string(),
+            now_millis(),
+        ));
         {
             let mut active = worker.active_calls.write();
             active.insert("c1".to_string(), c1);
@@ -9145,6 +9566,7 @@ mod coverage_boost {
                 },
                 received_at: now_millis(),
                 caller_ephemeral_sig: None,
+                pair_code_snapshot: None,
             },
         );
         worker.local_grants.write().insert(
@@ -9188,7 +9610,7 @@ mod coverage_boost {
                 caller_ephemeral_pub: String::new(),
                 client_ephemeral_pub: String::new(),
                 caller_long_term_fp: String::new(),
-                client_long_term_fp: String::new(),
+                peer_binding_fp: String::new(),
             },
         );
 
@@ -9299,7 +9721,7 @@ mod coverage_boost {
                 caller_ephemeral_pub: String::new(),
                 client_ephemeral_pub: String::new(),
                 caller_long_term_fp: String::new(),
-                client_long_term_fp: String::new(),
+                peer_binding_fp: String::new(),
             },
         );
         let payload = json!({
@@ -9333,7 +9755,7 @@ mod coverage_boost {
                 caller_ephemeral_pub: "caller-eph".to_string(),
                 client_ephemeral_pub: "client-eph".to_string(),
                 caller_long_term_fp: String::new(),
-                client_long_term_fp: String::new(),
+                peer_binding_fp: String::new(),
             },
         );
         let payload = json!({
@@ -9362,33 +9784,1211 @@ mod coverage_boost {
     }
 
     #[test]
-    fn p1b_replay_window_accepts_fresh_and_rejects_duplicates() {
-        let mut w = ReplayWindow::default();
-        // First frame accepted; exact duplicate rejected.
-        assert!(w.accept(1));
-        assert!(!w.accept(1));
-        // Monotonic advance accepted.
-        assert!(w.accept(2));
-        assert!(w.accept(3));
-        assert!(!w.accept(2)); // replay of an in-window seq
-                               // Out-of-order but still in window and unseen -> accepted once.
-        assert!(w.accept(10));
-        assert!(w.accept(7));
-        assert!(!w.accept(7));
-        // Jump forward; frames older than the window are rejected as replays.
-        assert!(w.accept(200));
-        assert!(!w.accept(100)); // 100 is > WINDOW (64) below highest -> too old
-        assert!(w.accept(199)); // within window, unseen -> accepted
-        assert!(!w.accept(199));
+    fn f08_inbound_seq_buffer_enforces_strict_ordering_and_rejects_replays() {
+        let mut buf = InboundSeqBuffer::default();
+        // seq 0 is rejected.
+        assert!(buf.push(0, b"bad".to_vec()).is_err());
+        // Out-of-order seq 2 is buffered until seq 1 arrives.
+        assert!(buf.push(2, b"world".to_vec()).unwrap().is_empty());
+        // Duplicate buffered seq 2 is rejected.
+        assert!(buf.push(2, b"dup".to_vec()).is_err());
+        // When seq 1 arrives, both seq 1 and seq 2 release in strict order.
+        let released = buf.push(1, b"hello ".to_vec()).unwrap();
+        assert_eq!(released, vec![b"hello ".to_vec(), b"world".to_vec()]);
+        // Replay of already-delivered seq 1 or 2 is rejected.
+        assert!(buf.push(1, b"replay".to_vec()).is_err());
+        assert!(buf.push(2, b"replay".to_vec()).is_err());
+        // Seq beyond MAX_REORDER_WINDOW is rejected.
+        assert!(buf.push(200, b"too-far".to_vec()).is_err());
+        // Next contiguous seq 3 delivers immediately.
+        assert_eq!(buf.push(3, b"!".to_vec()).unwrap(), vec![b"!".to_vec()]);
     }
 
     #[test]
-    fn p1b_replay_window_first_seq_may_be_nonzero() {
-        let mut w = ReplayWindow::default();
-        // Exit uses seq = 0 while frames use 1.. ; a window that first sees a
-        // high seq still tracks correctly.
-        assert!(w.accept(0));
-        assert!(!w.accept(0));
-        assert!(w.accept(1));
+    fn f01_bounded_replay_cache_enforces_ttl_and_saturation_fail_closed() {
+        let mut cache = BoundedReplayCache::new(1_000, 2);
+        cache
+            .record_all(&["k1".to_string(), "k2".to_string()], 10_000)
+            .expect("record 2");
+        assert!(cache.contains_fresh("k1", 10_500));
+        // Duplicate fails.
+        assert!(cache.record_all(&["k1".to_string()], 10_500).is_err());
+        // Saturated cache fails closed while entries are unexpired.
+        assert!(cache.record_all(&["k3".to_string()], 10_500).is_err());
+        // After TTL expires, old entries prune and new entry succeeds.
+        assert!(!cache.contains_fresh("k1", 12_000));
+        cache
+            .record_all(&["k3".to_string()], 12_000)
+            .expect("record after prune");
+        assert!(cache.contains_fresh("k3", 12_001));
+    }
+
+    #[test]
+    fn f02_encrypt_call_stream_frame_and_done_roundtrip_under_v3_subkey() {
+        let call_id = "call-stream-v3";
+        let (material, _stdin_key, _stdout_key, _exit_key) =
+            build_test_grant_crypto("g-stream", call_id, CommandKind::ShellExec);
+        let stream_key = derive_call_subkey_v3(
+            &material.shared_secret,
+            call_id,
+            TEST_CALLER_CALL_NONCE,
+            &material.caller_ephemeral_pub,
+            &material.client_ephemeral_pub,
+            &material.caller_long_term_fp,
+            &material.peer_binding_fp,
+            CallSubkeyPurpose::ClientToCallerStreamFrame,
+        )
+        .expect("stream subkey");
+
+        let frame = stream_emit::build_stdout_frame(1, 0, b"top-secret-output");
+        let env = RemoteInvokeWorker::encrypt_call_stream_frame(
+            &material,
+            call_id,
+            TEST_CALLER_CALL_NONCE,
+            1,
+            &frame,
+        )
+        .expect("encrypt stream frame");
+        let serialized = serde_json::to_string(&env).expect("json");
+        assert!(!serialized.contains("top-secret-output"));
+        let aad =
+            build_call_frame_aad_v3(call_id, 1, FrameDirection::ClientToCaller, "stream_frame");
+        let dec: StreamFrame = decrypt_call_payload_v3(
+            &EncryptedPayload {
+                version: env.version,
+                nonce: env.nonce,
+                ciphertext: env.ciphertext,
+                tag: env.tag,
+                aad: env.aad,
+            },
+            &stream_key,
+            &aad,
+        )
+        .expect("decrypt stream frame");
+        assert!(matches!(
+            dec,
+            StreamFrame::Stdout {
+                seq: 1,
+                offset: 0,
+                ..
+            }
+        ));
+
+        let done = stream_emit::build_done_frame(
+            0,
+            17,
+            0,
+            sha256_hex(b"top-secret-output"),
+            sha256_hex(b""),
+            12,
+            None,
+            None,
+        );
+        let done_env = RemoteInvokeWorker::encrypt_call_stream_done(
+            &material,
+            call_id,
+            TEST_CALLER_CALL_NONCE,
+            &done,
+        )
+        .expect("encrypt done frame");
+        assert_eq!(done_env.seq, 0);
+        let done_aad =
+            build_call_frame_aad_v3(call_id, 0, FrameDirection::ClientToCaller, "stream_done");
+        let dec_done: StreamFrame = decrypt_call_payload_v3(
+            &EncryptedPayload {
+                version: done_env.version,
+                nonce: done_env.nonce,
+                ciphertext: done_env.ciphertext,
+                tag: done_env.tag,
+                aad: done_env.aad,
+            },
+            &stream_key,
+            &done_aad,
+        )
+        .expect("decrypt done frame");
+        assert!(matches!(dec_done, StreamFrame::Done { exit_code: 0, .. }));
+    }
+
+    #[test]
+    fn f03_ssh_connect_rejects_mismatched_caller_pubkey_and_missing_ephemeral_sig() {
+        let (_harness, worker) = make_ssh_test_worker();
+        worker
+            .ssh_key_store
+            .create_or_replace_key("label".to_string(), GrantMode::Permanent)
+            .expect("create ssh key");
+
+        let (mut mismatched, _, _) = make_valid_ssh_connect_event(&worker, "c-mismatch");
+        mismatched.caller_pubkey = Some("different-pubkey".to_string());
+        let res = worker.build_ssh_connect_result(&mismatched);
+        assert!(matches!(res.status, SshConnectResultStatus::Rejected));
+        assert_eq!(res.reason.as_deref(), Some("caller_pubkey_mismatch"));
+
+        let (mut no_sig, _, _) = make_valid_ssh_connect_event(&worker, "c-nosig");
+        no_sig.caller_ephemeral_sig = None;
+        if let Some(ci) = no_sig.caller_info.as_mut() {
+            ci.caller_ephemeral_sig = None;
+        }
+        let res2 = worker.build_ssh_connect_result(&no_sig);
+        assert!(matches!(res2.status, SshConnectResultStatus::Rejected));
+        assert_eq!(
+            res2.reason.as_deref(),
+            Some("caller_ephemeral_sig_required")
+        );
+    }
+
+    #[tokio::test]
+    async fn f05_approve_pairing_rejects_missing_pubkey_or_unsigned_downgrade_and_target_signs() {
+        let (_harness, worker) = make_ssh_test_worker();
+        let now = now_millis();
+        worker.remember_pair_code("654321", now);
+        let contexts = worker.active_pair_code_binding_contexts(Some("111111"), now);
+        assert_eq!(contexts.len(), 2);
+
+        // Pending pairing without caller_pubkey fails closed.
+        let pid1 = "pair-no-pubkey";
+        worker.pending_pairings.write().insert(
+            pid1.to_string(),
+            TimestampedPairing {
+                request: PairingRequest {
+                    pairing_id: pid1.to_string(),
+                    caller_info: CallerInfo::default(),
+                    caller_pubkey: String::new(),
+                    command_summary: CommandSummary::default(),
+                    command: RemoteCommand::default(),
+                    caller_ephemeral_pub: Some(
+                        "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=".to_string(),
+                    ),
+                    client_ephemeral_pub: None,
+                    expires_at: Some(now + 60_000),
+                },
+                received_at: now,
+                caller_ephemeral_sig: None,
+                pair_code_snapshot: Some("654321".to_string()),
+            },
+        );
+        let err1 = worker
+            .approve_pairing(
+                pid1,
+                GrantMode::Once,
+                Some(GrantScope::RemoteQuery),
+                Some(FileAccessScope::None),
+                None,
+                None,
+                None,
+            )
+            .await
+            .expect_err("missing caller_pubkey must be rejected");
+        assert!(err1.to_string().contains("caller_pubkey"));
+
+        // Pending pairing with caller_pubkey but stripped caller_ephemeral_sig fails closed.
+        let pid2 = "pair-no-sig";
+        worker.pending_pairings.write().insert(
+            pid2.to_string(),
+            TimestampedPairing {
+                request: PairingRequest {
+                    pairing_id: pid2.to_string(),
+                    caller_info: CallerInfo::default(),
+                    caller_pubkey: "some-pubkey".to_string(),
+                    command_summary: CommandSummary::default(),
+                    command: RemoteCommand::default(),
+                    caller_ephemeral_pub: Some(
+                        "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=".to_string(),
+                    ),
+                    client_ephemeral_pub: None,
+                    expires_at: Some(now + 60_000),
+                },
+                received_at: now,
+                caller_ephemeral_sig: None,
+                pair_code_snapshot: Some("654321".to_string()),
+            },
+        );
+        let err2 = worker
+            .approve_pairing(
+                pid2,
+                GrantMode::Once,
+                Some(GrantScope::RemoteQuery),
+                Some(FileAccessScope::None),
+                None,
+                None,
+                None,
+            )
+            .await
+            .expect_err("stripped caller_ephemeral_sig must be rejected");
+        assert!(err2.to_string().contains("caller_ephemeral_sig"));
+
+        // Mismatched top-level and caller_info caller_pubkey fails closed.
+        let pid3 = "pair-mismatch-pubkey";
+        worker.pending_pairings.write().insert(
+            pid3.to_string(),
+            TimestampedPairing {
+                request: PairingRequest {
+                    pairing_id: pid3.to_string(),
+                    caller_info: CallerInfo {
+                        caller_pubkey: Some("pubkey-b".to_string()),
+                        ..Default::default()
+                    },
+                    caller_pubkey: "pubkey-a".to_string(),
+                    command_summary: CommandSummary::default(),
+                    command: RemoteCommand::default(),
+                    caller_ephemeral_pub: Some(
+                        "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=".to_string(),
+                    ),
+                    client_ephemeral_pub: None,
+                    expires_at: Some(now + 60_000),
+                },
+                received_at: now,
+                caller_ephemeral_sig: Some("v2:1:sig".to_string()),
+                pair_code_snapshot: Some("654321".to_string()),
+            },
+        );
+        let err3 = worker
+            .approve_pairing(
+                pid3,
+                GrantMode::Once,
+                Some(GrantScope::RemoteQuery),
+                Some(FileAccessScope::None),
+                None,
+                None,
+                None,
+            )
+            .await
+            .expect_err("mismatched top/info caller_pubkey must be rejected");
+        assert!(err3.to_string().contains("mismatched"));
+
+        // Target reverse signature verifies cleanly against worker identity long_term_pubkey.
+        let target_sig = worker
+            .sign_target_ephemeral_pub("sha256:caller", "caller-eph", "client-eph", now)
+            .expect("sign target eph");
+        let verified_target_fp = crate::remote_invoke::types::verify_target_ephemeral_sig(
+            &worker.identity.long_term_pubkey,
+            &worker.identity.instance_id,
+            "sha256:caller",
+            "caller-eph",
+            "client-eph",
+            &target_sig,
+            None,
+            now,
+        )
+        .expect("verify target eph");
+        assert!(verified_target_fp.starts_with("sha256:"));
+    }
+
+    #[tokio::test]
+    async fn f09_handle_call_open_rejects_unknown_grant_and_duplicate_call_id() {
+        let (_harness, worker) = make_ssh_test_worker();
+        // Unknown grant_id MUST fail closed (no synthesize/recover from relay payload).
+        worker
+            .handle_call_open(json!({
+                "call_id": "call-ghost-1",
+                "grant_id": "ghost-grant-id",
+                "command_kind": "shell.exec",
+                "grant_scope": "remote_shell_exec",
+                "file_access": "read_write"
+            }))
+            .await;
+        assert!(!worker.local_grants.read().contains_key("ghost-grant-id"));
+
+        // Pre-seen call_id MUST be rejected before touching grants.
+        worker
+            .seen_open_calls
+            .lock()
+            .record_all(&["cid:call-dup-1".to_string()], now_millis())
+            .expect("seed replay cache");
+        worker
+            .handle_call_open(json!({
+                "call_id": "call-dup-1",
+                "grant_id": "any-grant",
+                "command_kind": "query.readonly"
+            }))
+            .await;
+        assert!(!worker.active_calls.read().contains_key("call-dup-1"));
+    }
+
+    #[tokio::test]
+    async fn f12_relay_client_rejects_non_loopback_http_on_operations() {
+        let client = RelayClient::new("http://relay.example.com", "inst-1", "dev", "macos");
+        assert!(client.ensure_secure_base_url().is_err());
+        assert!(client
+            .try_update_base_url("http://evil.example.com")
+            .is_err());
+        assert!(client.revoke_ack("g1").await.is_err());
+        assert!(client.delete_grant("g1").await.is_err());
+        assert!(client.poll_pending_pairings().await.is_err());
+        assert!(client.cancel_pending_pairings().await.is_err());
+        assert!(client.fetch_active_grants().await.is_err());
+        assert!(client.fetch_client_call("c1").await.is_err());
+        assert!(client
+            .request_registration_challenge(
+                &ClientRegistrationChallengeRequest {
+                    client_instance_id: "inst-1".to_string(),
+                },
+                None,
+            )
+            .await
+            .is_err());
+        assert!(client
+            .register(
+                &ClientRegistrationRequest {
+                    client_instance_id: "inst-1".to_string(),
+                    device_name: "dev".to_string(),
+                    platform: "macos".to_string(),
+                    bifrost_version: "0.0.1".to_string(),
+                    client_long_term_pubkey: "pub".to_string(),
+                    challenge_id: "cid".to_string(),
+                    timestamp: 1,
+                    signature: "sig".to_string(),
+                    ssh_device_route: None,
+                },
+                None,
+            )
+            .await
+            .is_err());
+        assert!(client
+            .heartbeat(&ClientHeartbeatRequest {
+                client_instance_id: "inst-1".to_string(),
+                stream_id: "s1".to_string(),
+                active_call_ids: Vec::new(),
+                ssh_device_route: None,
+            })
+            .await
+            .is_err());
+        assert!(client
+            .publish_pair_code(&PublishPairCodeRequest {
+                client_instance_id: "inst-1".to_string(),
+                pair_code: "123456".to_string(),
+                expires_at: 1,
+                discovery_session_id: None,
+            })
+            .await
+            .is_err());
+        assert!(client.close_discovery_session("s1").await.is_err());
+        assert!(client
+            .submit_grant_decision(
+                "p1",
+                &GrantDecisionRequest {
+                    pairing_id: "p1".to_string(),
+                    client_instance_id: "inst-1".to_string(),
+                    decision: GrantDecision::Reject,
+                    grant_mode: None,
+                    grant_scope: None,
+                    file_access: None,
+                    computer_use: None,
+                    browser_use: None,
+                    client_ephemeral_pub: None,
+                    client_long_term_pubkey: None,
+                    client_ephemeral_sig: None,
+                },
+            )
+            .await
+            .is_err());
+        assert!(client
+            .post_call_frame(
+                "c1",
+                &ClientCallFrameRequest {
+                    call_id: "c1".to_string(),
+                    client_instance_id: "inst-1".to_string(),
+                    envelope_json: "{}".to_string(),
+                },
+            )
+            .await
+            .is_err());
+        assert!(client
+            .post_call_stream_frame(
+                "c1",
+                &ClientCallStreamFrameRequest {
+                    call_id: "c1".to_string(),
+                    client_instance_id: "inst-1".to_string(),
+                    frame_json: "{}".to_string(),
+                },
+            )
+            .await
+            .is_err());
+        assert!(client
+            .post_call_exit(
+                "c1",
+                &ClientCallExitRequest {
+                    call_id: "c1".to_string(),
+                    client_instance_id: "inst-1".to_string(),
+                    exit_code: 0,
+                    duration_ms: None,
+                    stderr: None,
+                    stdout_digest: None,
+                    stderr_digest: None,
+                    bytes_in: None,
+                    bytes_out: None,
+                    exit_encrypted: None,
+                },
+            )
+            .await
+            .is_err());
+        assert!(client
+            .post_ssh_connect_result(&RemoteInvokeWorker::build_ssh_connect_rejected("c1", "no"))
+            .await
+            .is_err());
+        assert!(client
+            .update_grant(
+                "g1",
+                &UpdateGrantRequest {
+                    client_instance_id: "inst-1".to_string(),
+                    grant_scope: Some(GrantScope::RemoteQuery),
+                    file_access: Some(FileAccessScope::None),
+                    computer_use: Some(AutomationScope::None),
+                    browser_use: Some(AutomationScope::None),
+                },
+            )
+            .await
+            .is_err());
+
+        client
+            .try_update_base_url("https://relay.example.com/")
+            .expect("https update");
+        assert_eq!(client.base_url(), "https://relay.example.com");
+        client
+            .try_update_base_url("http://127.0.0.1:8888/")
+            .expect("loopback update");
+        assert_eq!(client.base_url(), "http://127.0.0.1:8888");
+    }
+
+    async fn spawn_recording_mock_relay(
+        records: Arc<Mutex<Vec<(String, String)>>>,
+        decision_grant_id: String,
+    ) -> (String, tokio::task::JoinHandle<()>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind mock relay");
+        let addr = listener.local_addr().expect("local addr");
+        let task = tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let records = Arc::clone(&records);
+                let decision_grant_id = decision_grant_id.clone();
+                tokio::spawn(async move {
+                    let mut raw = Vec::new();
+                    let mut buf = [0u8; 4096];
+                    let header_end;
+                    loop {
+                        let n = match socket.read(&mut buf).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => n,
+                        };
+                        raw.extend_from_slice(&buf[..n]);
+                        if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                            header_end = pos + 4;
+                            break;
+                        }
+                    }
+                    let header_text = String::from_utf8_lossy(&raw[..header_end]).into_owned();
+                    let content_len = header_text
+                        .lines()
+                        .find_map(|line| {
+                            let (k, v) = line.split_once(':')?;
+                            k.eq_ignore_ascii_case("content-length")
+                                .then(|| v.trim().parse::<usize>().ok())
+                                .flatten()
+                        })
+                        .unwrap_or(0);
+                    while raw.len() < header_end + content_len {
+                        let n = match socket.read(&mut buf).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => n,
+                        };
+                        raw.extend_from_slice(&buf[..n]);
+                    }
+                    let first_line = header_text.lines().next().unwrap_or("");
+                    let req_path = first_line
+                        .split_whitespace()
+                        .nth(1)
+                        .unwrap_or("")
+                        .to_string();
+                    let req_body = String::from_utf8_lossy(
+                        &raw[header_end..raw.len().min(header_end + content_len)],
+                    )
+                    .into_owned();
+                    records.lock().push((req_path.clone(), req_body));
+
+                    let resp_body = if req_path.contains("/decision") {
+                        json!({
+                            "code": 0,
+                            "data": {
+                                "grant_id": decision_grant_id,
+                                "expires_at": u64::MAX
+                            }
+                        })
+                        .to_string()
+                    } else if req_path.contains("/pending-pairings") {
+                        json!({
+                            "code": 0,
+                            "data": [{
+                                "pairing_id": "pair-polled-1",
+                                "caller_pubkey": "polled-pubkey",
+                                "caller_ephemeral_pub": "polled-eph",
+                                "caller_ephemeral_sig": "v2:1:sig",
+                                "caller_info": {
+                                    "fingerprint": "polled-fp",
+                                    "display_name": "Polled Caller",
+                                    "arch": "arm64"
+                                }
+                            }]
+                        })
+                        .to_string()
+                    } else if req_path.contains("/grants/") && first_line.starts_with("PATCH ") {
+                        json!({
+                            "code": 0,
+                            "data": {
+                                "grant_id": decision_grant_id,
+                                "grant_mode": "permanent",
+                                "grant_scope": "remote_shell_interactive",
+                                "expires_at": null
+                            }
+                        })
+                        .to_string()
+                    } else {
+                        json!({ "code": 0, "data": {} }).to_string()
+                    };
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                        resp_body.len(),
+                        resp_body
+                    );
+                    let _ = socket.write_all(response.as_bytes()).await;
+                });
+            }
+        });
+        (format!("http://{addr}"), task)
+    }
+
+    #[tokio::test]
+    async fn f05_f09_approve_reject_poll_update_and_delete_grant_end_to_end() {
+        use ring::signature::{Ed25519KeyPair, KeyPair};
+        let records = Arc::new(Mutex::new(Vec::new()));
+        let (relay_url, relay_task) =
+            spawn_recording_mock_relay(Arc::clone(&records), "grant-e2e-approved".to_string())
+                .await;
+        let (_harness, worker) = make_test_worker_for_relay(&relay_url, 500);
+
+        // Publish & refresh pair code so recent_pair_codes and discovery_session are exercised.
+        let session = worker
+            .enter_discovery_mode()
+            .await
+            .expect("enter discovery");
+        let pair_code = session.pair_code.clone();
+        let refreshed = worker
+            .refresh_pair_code()
+            .await
+            .expect("refresh pair code")
+            .expect("session");
+        assert_ne!(refreshed.pair_code, pair_code);
+
+        // Poll pending pairings via mock relay.
+        worker.poll_pending_pairings_from_relay().await;
+        assert!(worker.pending_pairings.read().contains_key("pair-polled-1"));
+        worker
+            .reject_pairing("pair-polled-1")
+            .await
+            .expect("reject pairing");
+
+        // Build a validly signed v2 pairing bound to the earlier pair_code in recent_pair_codes.
+        let rng = SystemRandom::new();
+        let caller_priv = EphemeralPrivateKey::generate(&X25519, &rng).expect("x25519");
+        let caller_eph = base64::engine::general_purpose::STANDARD
+            .encode(caller_priv.compute_public_key().expect("pub").as_ref());
+        let caller_pop_pkcs8 = Ed25519KeyPair::generate_pkcs8(&rng).expect("ed25519");
+        let caller_pop_kp = Ed25519KeyPair::from_pkcs8(caller_pop_pkcs8.as_ref()).expect("kp");
+        const SPKI_PREFIX: [u8; 12] = [
+            0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00,
+        ];
+        let mut der = Vec::with_capacity(44);
+        der.extend_from_slice(&SPKI_PREFIX);
+        der.extend_from_slice(caller_pop_kp.public_key().as_ref());
+        let caller_pub_b64 = base64::engine::general_purpose::STANDARD.encode(&der);
+        let caller_fp =
+            crate::remote_invoke::types::fingerprint_long_term_pubkey(&caller_pub_b64).expect("fp");
+        let now = now_millis();
+        let payload = crate::remote_invoke::types::build_ephemeral_signature_payload_v2(
+            &pair_code_binding_context(&pair_code),
+            &caller_fp,
+            &caller_eph,
+            now,
+        );
+        let sig_b64 = base64::engine::general_purpose::STANDARD
+            .encode(caller_pop_kp.sign(payload.as_bytes()).as_ref());
+        let wire_sig = crate::remote_invoke::types::encode_ephemeral_sig_v2(now, &sig_b64);
+
+        worker.pending_pairings.write().insert(
+            "pair-ok".to_string(),
+            TimestampedPairing {
+                request: PairingRequest {
+                    pairing_id: "pair-ok".to_string(),
+                    caller_info: CallerInfo {
+                        fingerprint: "fp-ignored".to_string(),
+                        caller_pubkey: Some(caller_pub_b64.clone()),
+                        display_name: Some("Valid Caller".to_string()),
+                        caller_ephemeral_sig: Some(wire_sig.clone()),
+                        ..Default::default()
+                    },
+                    caller_pubkey: caller_pub_b64,
+                    command_summary: CommandSummary::default(),
+                    command: RemoteCommand::default(),
+                    caller_ephemeral_pub: Some(caller_eph.clone()),
+                    client_ephemeral_pub: None,
+                    expires_at: Some(now + 60_000),
+                },
+                received_at: now,
+                caller_ephemeral_sig: Some(wire_sig),
+                pair_code_snapshot: Some(pair_code),
+            },
+        );
+
+        worker
+            .approve_pairing(
+                "pair-ok",
+                GrantMode::ThirtyMinutes,
+                Some(GrantScope::RemoteQuery),
+                Some(FileAccessScope::None),
+                None,
+                None,
+                None,
+            )
+            .await
+            .expect("approve valid v2 pairing");
+
+        // Local grant must exist and clamp expires_at (relay returned u64::MAX, local 30m wins!).
+        let saved = worker
+            .local_grants
+            .read()
+            .get("grant-e2e-approved")
+            .cloned()
+            .expect("saved grant");
+        assert!(saved.expires_at.unwrap() < u64::MAX);
+        assert!(worker
+            .grant_crypto
+            .read()
+            .contains_key("grant-e2e-approved"));
+
+        // Relay decision body MUST include client_long_term_pubkey and client_ephemeral_sig.
+        let decision_body = records
+            .lock()
+            .iter()
+            .find(|(p, _)| p.contains("pair-ok/decision"))
+            .map(|(_, b)| b.clone())
+            .expect("decision request recorded");
+        let decision_json: Value = serde_json::from_str(&decision_body).expect("json");
+        assert!(decision_json["client_long_term_pubkey"].as_str().is_some());
+        assert!(decision_json["client_ephemeral_sig"].as_str().is_some());
+
+        // Update grant scope preserves local expiration/mode while applying requested scope.
+        worker
+            .update_grant_with_automation(
+                "grant-e2e-approved",
+                Some(GrantScope::RemoteQuery),
+                Some(FileAccessScope::Read),
+                Some(AutomationScope::None),
+                Some(AutomationScope::None),
+                None,
+                None,
+                None,
+            )
+            .await
+            .expect("update grant scope");
+        let updated = worker
+            .local_grants
+            .read()
+            .get("grant-e2e-approved")
+            .cloned()
+            .expect("updated grant");
+        assert_eq!(updated.grant_mode, GrantMode::ThirtyMinutes);
+        assert_eq!(updated.file_access, FileAccessScope::Read);
+        assert_eq!(updated.expires_at, saved.expires_at);
+
+        // Delete grant cleans local_grants, grant_crypto, grant_policy, and grant_info_store.
+        worker
+            .delete_grant("grant-e2e-approved")
+            .await
+            .expect("delete grant");
+        assert!(!worker
+            .local_grants
+            .read()
+            .contains_key("grant-e2e-approved"));
+        assert!(!worker
+            .grant_crypto
+            .read()
+            .contains_key("grant-e2e-approved"));
+        relay_task.abort();
+    }
+
+    #[tokio::test]
+    async fn f01_f02_f08_handle_call_open_encrypted_execution_and_rejections() {
+        let records = Arc::new(Mutex::new(Vec::new()));
+        let (relay_url, relay_task) =
+            spawn_recording_mock_relay(Arc::clone(&records), "g-unused".to_string()).await;
+        let (_harness, worker) = make_test_worker_for_relay(&relay_url, 500);
+
+        let grant_id = "grant-exec-v3";
+        let (material, _stdin_key, _stdout_key, _exit_key) =
+            build_test_grant_crypto(grant_id, "call-exec-1", CommandKind::QueryReadonly);
+        let grant = GrantInfo {
+            grant_id: grant_id.to_string(),
+            client_instance_id: worker.identity.instance_id.clone(),
+            caller_fingerprint: "caller-exec-fp".to_string(),
+            caller_display_name: Some("Exec Caller".to_string()),
+            label: None,
+            grant_mode: GrantMode::Permanent,
+            grant_scope: GrantScope::RemoteQuery,
+            file_access: FileAccessScope::None,
+            computer_use: AutomationScope::None,
+            browser_use: AutomationScope::None,
+            auth_method: AuthMethod::PairCode,
+            status: GrantStatus::Active,
+            first_authorized_at: now_millis(),
+            last_command_at: None,
+            expires_at: None,
+            last_used_at: None,
+            max_calls: None,
+            remaining_calls: None,
+            use_count: 0,
+            ssh_key_id: None,
+            ssh_key_fingerprint: None,
+            caller_ephemeral_pub: Some(material.caller_ephemeral_pub.clone()),
+            client_ephemeral_pub: Some(material.client_ephemeral_pub.clone()),
+            policy_binding: None,
+            shell_policy_set_version_snapshot: None,
+            interactive_allowed: None,
+            stdin_allowed: None,
+            os_version: None,
+            arch: None,
+        };
+        worker
+            .local_grants
+            .write()
+            .insert(grant_id.to_string(), grant);
+        worker
+            .grant_crypto
+            .write()
+            .insert(grant_id.to_string(), material.clone());
+
+        // 1) Normal encrypted v3 QueryReadonly execution -> emits encrypted /frame, /stream-frame, /exit.
+        let cmd_ok = RemoteCommand {
+            kind: CommandKind::QueryReadonly,
+            command: "traffic.list".to_string(),
+            query: Some(bifrost_command::CanonicalQueryCommand::TrafficList(
+                bifrost_command::TrafficListArgs::default(),
+            )),
+            ..Default::default()
+        };
+        let enc_ok = crate::remote_invoke::types::encrypt_open_call_command_v3(
+            &cmd_ok,
+            &material.shared_secret,
+            &material.caller_ephemeral_pub,
+            &material.client_ephemeral_pub,
+            &worker.identity.instance_id,
+            CommandKind::QueryReadonly,
+            "caller-nonce-exec-ok-00001",
+            &material.caller_long_term_fp,
+            &material.peer_binding_fp,
+            now_millis(),
+        )
+        .expect("encrypt cmd_ok");
+        worker
+            .handle_call_open(json!({
+                "call_id": "call-exec-1",
+                "grant_id": grant_id,
+                "command_kind": "query.readonly",
+                "command_encrypted": enc_ok,
+                "command_summary": { "command_preview": "status" }
+            }))
+            .await;
+
+        // Wait up to 3s for spawned task to post /exit.
+        for _ in 0..60 {
+            if records
+                .lock()
+                .iter()
+                .any(|(p, _)| p.contains("call-exec-1/exit"))
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let exit_body = records
+            .lock()
+            .iter()
+            .find(|(p, _)| p.contains("call-exec-1/exit"))
+            .map(|(_, b)| b.clone())
+            .expect("exit posted for call-exec-1");
+        let exit_json: Value = serde_json::from_str(&exit_body).expect("exit json");
+        assert!(exit_json["exit_encrypted"].is_object());
+        assert!(exit_json.get("stderr").is_none() || exit_json["stderr"].is_null());
+        assert!(exit_json.get("stdout_digest").is_none() || exit_json["stdout_digest"].is_null());
+        // Verify /stream-frame payloads are E2EE v3 envelopes (never plaintext StreamFrame JSON).
+        let stream_frame_count = records
+            .lock()
+            .iter()
+            .filter(|(p, _)| p.contains("call-exec-1/stream-frame"))
+            .count();
+        assert!(stream_frame_count >= 1);
+        for (p, b) in records.lock().iter() {
+            if p.contains("call-exec-1/stream-frame") {
+                let sf: Value = serde_json::from_str(b).expect("stream-frame json");
+                let inner: Value =
+                    serde_json::from_str(sf["frame_json"].as_str().expect("frame_json"))
+                        .expect("inner json");
+                assert_eq!(inner["version"], 3);
+                assert!(inner["ciphertext"].as_str().is_some());
+            }
+        }
+
+        // 1b) Failing command triggers error exit path with encrypted stderr & no plaintext digest.
+        let cmd_fail = RemoteCommand {
+            kind: CommandKind::QueryReadonly,
+            command: "unknown.unsupported.command".to_string(),
+            ..Default::default()
+        };
+        let enc_fail = crate::remote_invoke::types::encrypt_open_call_command_v3(
+            &cmd_fail,
+            &material.shared_secret,
+            &material.caller_ephemeral_pub,
+            &material.client_ephemeral_pub,
+            &worker.identity.instance_id,
+            CommandKind::QueryReadonly,
+            "caller-nonce-exec-fail-001",
+            &material.caller_long_term_fp,
+            &material.peer_binding_fp,
+            now_millis(),
+        )
+        .expect("encrypt cmd_fail");
+        worker
+            .handle_call_open(json!({
+                "call_id": "call-exec-fail",
+                "grant_id": grant_id,
+                "command_kind": "query.readonly",
+                "command_encrypted": enc_fail,
+            }))
+            .await;
+        for _ in 0..60 {
+            if records
+                .lock()
+                .iter()
+                .any(|(p, _)| p.contains("call-exec-fail/exit"))
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(records
+            .lock()
+            .iter()
+            .any(|(p, b)| p.contains("call-exec-fail/exit") && b.contains("exit_encrypted")));
+
+        // 2) Command kind mismatch (outer query.readonly, inner shell.exec) sends encrypted exit -2.
+        let cmd_mismatch = RemoteCommand {
+            kind: CommandKind::ShellExec,
+            command: "id".to_string(),
+            ..Default::default()
+        };
+        let enc_mismatch = crate::remote_invoke::types::encrypt_open_call_command_v3(
+            &cmd_mismatch,
+            &material.shared_secret,
+            &material.caller_ephemeral_pub,
+            &material.client_ephemeral_pub,
+            &worker.identity.instance_id,
+            CommandKind::QueryReadonly,
+            "caller-nonce-mismatch-0002",
+            &material.caller_long_term_fp,
+            &material.peer_binding_fp,
+            now_millis(),
+        )
+        .expect("encrypt mismatch");
+        worker
+            .handle_call_open(json!({
+                "call_id": "call-exec-mismatch",
+                "grant_id": grant_id,
+                "command_kind": "query.readonly",
+                "command_encrypted": enc_mismatch,
+            }))
+            .await;
+        assert!(records
+            .lock()
+            .iter()
+            .any(|(p, b)| p.contains("call-exec-mismatch/exit") && b.contains("exit_encrypted")));
+
+        // 2b) Mutating query declared under query.readonly sends encrypted exit -2.
+        let cmd_mutating = RemoteCommand {
+            kind: CommandKind::QueryReadonly,
+            command: "traffic.clear".to_string(),
+            query: Some(bifrost_command::CanonicalQueryCommand::TrafficClear(
+                bifrost_command::TrafficClearArgs { ids: None },
+            )),
+            ..Default::default()
+        };
+        let enc_mutating = crate::remote_invoke::types::encrypt_open_call_command_v3(
+            &cmd_mutating,
+            &material.shared_secret,
+            &material.caller_ephemeral_pub,
+            &material.client_ephemeral_pub,
+            &worker.identity.instance_id,
+            CommandKind::QueryReadonly,
+            "caller-nonce-mutating-0002",
+            &material.caller_long_term_fp,
+            &material.peer_binding_fp,
+            now_millis(),
+        )
+        .expect("encrypt mutating");
+        worker
+            .handle_call_open(json!({
+                "call_id": "call-exec-mutating",
+                "grant_id": grant_id,
+                "command_kind": "query.readonly",
+                "command_encrypted": enc_mutating,
+            }))
+            .await;
+        assert!(records
+            .lock()
+            .iter()
+            .any(|(p, b)| p.contains("call-exec-mutating/exit") && b.contains("exit_encrypted")));
+
+        // 2c) ShellExec denied by missing shell policy sends encrypted exit -2.
+        let mut shell_grant = worker.local_grants.read().get(grant_id).cloned().unwrap();
+        shell_grant.grant_id = "grant-shell-denied".to_string();
+        shell_grant.grant_scope = GrantScope::RemoteShellExec;
+        worker
+            .local_grants
+            .write()
+            .insert("grant-shell-denied".to_string(), shell_grant);
+        worker
+            .grant_crypto
+            .write()
+            .insert("grant-shell-denied".to_string(), material.clone());
+        let cmd_shell = RemoteCommand {
+            kind: CommandKind::ShellExec,
+            command: "id".to_string(),
+            ..Default::default()
+        };
+        let enc_shell = crate::remote_invoke::types::encrypt_open_call_command_v3(
+            &cmd_shell,
+            &material.shared_secret,
+            &material.caller_ephemeral_pub,
+            &material.client_ephemeral_pub,
+            &worker.identity.instance_id,
+            CommandKind::ShellExec,
+            "caller-nonce-shell-den-002",
+            &material.caller_long_term_fp,
+            &material.peer_binding_fp,
+            now_millis(),
+        )
+        .expect("encrypt shell");
+        worker
+            .handle_call_open(json!({
+                "call_id": "call-exec-shell-denied",
+                "grant_id": "grant-shell-denied",
+                "command_kind": "shell.exec",
+                "command_encrypted": enc_shell,
+            }))
+            .await;
+        assert!(records.lock().iter().any(|(p, b)| {
+            p.contains("call-exec-shell-denied/exit") && b.contains("exit_encrypted")
+        }));
+
+        // 3) Early stdin on non-stdin query.readonly command sends encrypted exit -2.
+        worker.early_call_frames.write().insert(
+            "call-exec-stdin-rej".to_string(),
+            PendingCallFrames::default(),
+        );
+        let enc_stdin_rej = crate::remote_invoke::types::encrypt_open_call_command_v3(
+            &cmd_ok,
+            &material.shared_secret,
+            &material.caller_ephemeral_pub,
+            &material.client_ephemeral_pub,
+            &worker.identity.instance_id,
+            CommandKind::QueryReadonly,
+            "caller-nonce-stdin-rej-003",
+            &material.caller_long_term_fp,
+            &material.peer_binding_fp,
+            now_millis(),
+        )
+        .expect("encrypt stdin_rej");
+        worker
+            .handle_call_open(json!({
+                "call_id": "call-exec-stdin-rej",
+                "grant_id": grant_id,
+                "command_kind": "query.readonly",
+                "command_encrypted": enc_stdin_rej,
+            }))
+            .await;
+        assert!(records
+            .lock()
+            .iter()
+            .any(|(p, b)| p.contains("call-exec-stdin-rej/exit") && b.contains("exit_encrypted")));
+
+        // 4) max_active_calls exceeded sends encrypted exit -2.
+        for i in 0..worker.config.max_active_calls.max(1) {
+            worker.active_calls.write().insert(
+                format!("busy-call-{i}"),
+                Arc::new(ActiveCallControl::new(
+                    grant_id.to_string(),
+                    TEST_CALLER_CALL_NONCE.to_string(),
+                    now_millis(),
+                )),
+            );
+        }
+        let enc_busy = crate::remote_invoke::types::encrypt_open_call_command_v3(
+            &cmd_ok,
+            &material.shared_secret,
+            &material.caller_ephemeral_pub,
+            &material.client_ephemeral_pub,
+            &worker.identity.instance_id,
+            CommandKind::QueryReadonly,
+            "caller-nonce-busy-limit-04",
+            &material.caller_long_term_fp,
+            &material.peer_binding_fp,
+            now_millis(),
+        )
+        .expect("encrypt busy");
+        worker
+            .handle_call_open(json!({
+                "call_id": "call-exec-busy",
+                "grant_id": grant_id,
+                "command_kind": "query.readonly",
+                "command_encrypted": enc_busy,
+            }))
+            .await;
+        assert!(records
+            .lock()
+            .iter()
+            .any(|(p, b)| p.contains("call-exec-busy/exit") && b.contains("exit_encrypted")));
+        worker.active_calls.write().clear();
+
+        // 5) Persist & reload GrantCryptoStore (upsert + update_relay_url + reload path).
+        worker.persist_grant_crypto(grant_id, &material);
+        worker.persist_grant_crypto(grant_id, &material);
+        worker.grant_crypto.write().remove(grant_id);
+        assert!(worker.get_grant_crypto(grant_id).is_some());
+        worker.update_relay_url("https://relay-switched.example.com");
+        worker.update_relay_url(&relay_url);
+        assert!(worker.grant_crypto.read().contains_key(grant_id));
+
+        // 6) handle_grant_created cannot escalate an existing local grant.
+        let mut local_g = worker.local_grants.read().get(grant_id).cloned().unwrap();
+        local_g.grant_mode = GrantMode::ThirtyMinutes;
+        local_g.expires_at = Some(now_millis() + 60_000);
+        worker
+            .local_grants
+            .write()
+            .insert(grant_id.to_string(), local_g.clone());
+        worker
+            .handle_grant_created(json!({
+                "grant_id": grant_id,
+                "grant_mode": "permanent",
+                "grant_scope": "remote_shell_interactive",
+                "file_access": "read_write",
+                "caller_fingerprint": "forged-fp",
+                "caller_ephemeral_pub": material.caller_ephemeral_pub,
+                "client_ephemeral_pub": material.client_ephemeral_pub,
+            }))
+            .await;
+        let after = worker.local_grants.read().get(grant_id).cloned().unwrap();
+        assert_eq!(after.grant_mode, GrantMode::ThirtyMinutes);
+        assert_eq!(after.grant_scope, GrantScope::RemoteQuery);
+        assert_eq!(after.expires_at, local_g.expires_at);
+
+        // 7) SSH connect invalid caller_ephemeral_sig & invalid caller_ephemeral_pub.
+        worker
+            .ssh_key_store
+            .create_or_replace_key("ssh-neg".to_string(), GrantMode::Permanent)
+            .expect("create ssh key");
+        let (mut bad_eph_sig, _, _) = make_valid_ssh_connect_event(&worker, "c-bad-ephsig");
+        bad_eph_sig.caller_ephemeral_sig = Some("v2:1:invalid".to_string());
+        if let Some(ci) = bad_eph_sig.caller_info.as_mut() {
+            ci.caller_ephemeral_sig = Some("v2:1:invalid".to_string());
+        }
+        let r_bad = worker.build_ssh_connect_result(&bad_eph_sig);
+        assert!(matches!(r_bad.status, SshConnectResultStatus::Rejected));
+        assert_eq!(
+            r_bad.reason.as_deref(),
+            Some("caller_ephemeral_sig_invalid")
+        );
+
+        // 8) handle_grant_created bounded-wait path when grant_crypto arrives asynchronously.
+        let async_gid = "grant-async-crypto";
+        let worker_for_delay = Arc::clone(&worker);
+        let mat_for_delay = material.clone();
+        let delay_insert = async move {
+            tokio::time::sleep(Duration::from_millis(120)).await;
+            worker_for_delay
+                .grant_crypto
+                .write()
+                .insert(async_gid.to_string(), mat_for_delay);
+        };
+        let handle_fut = worker.handle_grant_created(json!({
+            "grant_id": async_gid,
+            "grant_mode": "30m",
+            "grant_scope": "remote_query",
+            "file_access": "none",
+            "caller_fingerprint": "async-fp",
+            "caller_ephemeral_pub": material.caller_ephemeral_pub,
+            "client_ephemeral_pub": material.client_ephemeral_pub,
+        }));
+        tokio::join!(delay_insert, handle_fut);
+        assert!(worker.local_grants.read().contains_key(async_gid));
+
+        // 9) Executor error path (invalid File args JSON -> Err -> encrypted exit -1 with no plaintext digest).
+        let mut file_grant = worker.local_grants.read().get(grant_id).cloned().unwrap();
+        file_grant.grant_id = "grant-file-err".to_string();
+        file_grant.file_access = FileAccessScope::Read;
+        worker
+            .local_grants
+            .write()
+            .insert("grant-file-err".to_string(), file_grant);
+        worker
+            .grant_crypto
+            .write()
+            .insert("grant-file-err".to_string(), material.clone());
+        let cmd_file_err = RemoteCommand {
+            kind: CommandKind::File,
+            command: "file.stat".to_string(),
+            args_json: Some("{not-valid-json".to_string()),
+            ..Default::default()
+        };
+        let enc_file_err = crate::remote_invoke::types::encrypt_open_call_command_v3(
+            &cmd_file_err,
+            &material.shared_secret,
+            &material.caller_ephemeral_pub,
+            &material.client_ephemeral_pub,
+            &worker.identity.instance_id,
+            CommandKind::File,
+            "caller-nonce-file-err-0005",
+            &material.caller_long_term_fp,
+            &material.peer_binding_fp,
+            now_millis(),
+        )
+        .expect("encrypt file_err");
+        worker
+            .handle_call_open(json!({
+                "call_id": "call-exec-file-err",
+                "grant_id": "grant-file-err",
+                "command_kind": "file",
+                "command_encrypted": enc_file_err,
+            }))
+            .await;
+        for _ in 0..60 {
+            if records
+                .lock()
+                .iter()
+                .any(|(p, _)| p.contains("call-exec-file-err/exit"))
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(records
+            .lock()
+            .iter()
+            .any(|(p, b)| p.contains("call-exec-file-err/exit") && b.contains("exit_encrypted")));
+
+        relay_task.abort();
     }
 }

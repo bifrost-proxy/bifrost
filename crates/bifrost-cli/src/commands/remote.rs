@@ -1,13 +1,20 @@
-use std::collections::{BTreeMap, HashSet};
+use std::collections::BTreeMap;
 use std::io::{IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use crate::commands::caller_stream_frame::{
-    parse_stream_frame_from_sse_data, CallerStreamState, StreamDecision,
-};
+use crate::commands::caller_stream_frame::{CallerStreamState, StreamDecision};
 use base64::Engine;
+use bifrost_admin::remote_invoke::types::{
+    self as admin_types, build_call_frame_aad_v3, build_ssh_e2e_signature_payload,
+    decrypt_call_payload_v3, derive_call_subkey_v3, encrypt_call_payload_v3,
+    encrypt_open_call_command_v3, fingerprint_long_term_pubkey, pair_code_binding_context,
+    persist_or_load_private_key_32, ssh_device_binding_context, validate_relay_url,
+    verify_target_ephemeral_sig, write_private_file_atomic, CallSubkeyPurpose,
+    EncryptedEnvelope as AdminEncryptedEnvelope, EncryptedPayload as AdminEncryptedPayload,
+    FrameDirection, SshAuthProof, StreamFrame, E2EE_PROTOCOL_VERSION,
+};
 use bifrost_command::{
     CanonicalQueryCommand, FilterCondition, SearchArgs, SearchFilters, SearchScope, TrafficGetArgs,
     TrafficListArgs, TrafficListDirection,
@@ -20,10 +27,9 @@ use colored::Colorize;
 use dialoguer::{theme::ColorfulTheme, Select};
 use futures::StreamExt;
 use reqwest::header::{HeaderMap, ACCEPT_ENCODING};
-use ring::aead::{Aad, LessSafeKey, Nonce, UnboundKey, AES_256_GCM, CHACHA20_POLY1305, NONCE_LEN};
+use ring::aead::{Aad, LessSafeKey, Nonce, UnboundKey, AES_256_GCM, NONCE_LEN};
 use ring::agreement::{self, UnparsedPublicKey, X25519};
-use ring::digest::{digest, SHA256};
-use ring::hkdf;
+use ring::digest::{digest, Context as DigestContext, SHA256};
 use ring::rand::{SecureRandom, SystemRandom};
 use ring::signature::{Ed25519KeyPair, KeyPair};
 use serde::{Deserialize, Serialize};
@@ -62,11 +68,8 @@ const BIFROST_KEY_BEGIN: &str = "-----BEGIN BIFROST KEY-----";
 const BIFROST_KEY_END: &str = "-----END BIFROST KEY-----";
 const PKCS8_KEY_BEGIN: &str = "-----BEGIN PRIVATE KEY-----";
 const PKCS8_KEY_END: &str = "-----END PRIVATE KEY-----";
-const TRANSPORT_CONTEXT_VERSION: u32 = 2;
-const ENCRYPTED_OPEN_CALL_VERSION: u32 = 2;
+const TRANSPORT_CONTEXT_VERSION: u32 = E2EE_PROTOCOL_VERSION;
 const LOCAL_SECRET_FORMAT_VERSION: u32 = 1;
-const OPEN_CALL_HKDF_INFO_PREFIX: &[u8] = b"bifrost-open-call-v2";
-const CALL_EVENT_HKDF_INFO_PREFIX: &[u8] = b"bifrost-e2e-v1";
 const GRANT_SESSION_REFRESH_SKEW_SECS: i64 = 60;
 
 #[cfg(test)]
@@ -125,6 +128,7 @@ fn remote_call_idle_timeout_message(timeout_secs: u64) -> String {
 pub struct RemoteOptions {
     pub relay_url: String,
     pub client_id: Option<String>,
+    pub allow_insecure_http: bool,
     pub action: RemoteCommands,
 }
 
@@ -350,6 +354,12 @@ struct LocalConnection {
     grant_session_token: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     grant_session_expires_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    caller_long_term_fp: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    peer_binding_fp: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    client_long_term_fp: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -369,6 +379,8 @@ struct RemoteJobRecord {
     status: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     exit_code: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    call_nonce: Option<String>,
     created_at: u64,
     updated_at: u64,
 }
@@ -476,27 +488,13 @@ fn write_caller_identity_file(
     caller_fingerprint: &str,
     caller_pubkey_b64: Option<&str>,
 ) -> bifrost_core::Result<()> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| {
-            BifrostError::Io(std::io::Error::other(format!(
-                "mkdir {}: {e}",
-                parent.display()
-            )))
-        })?;
-    }
     let content = serde_json::to_string_pretty(&CallerIdentityFile {
         version: 1,
         caller_fingerprint: caller_fingerprint.to_string(),
         caller_pubkey_b64: caller_pubkey_b64.map(str::to_string),
     })
     .map_err(|e| BifrostError::Config(format!("serialize caller identity: {e}")))?;
-    std::fs::write(path, content).map_err(|e| {
-        BifrostError::Io(std::io::Error::other(format!(
-            "write {}: {e}",
-            path.display()
-        )))
-    })?;
-    Ok(())
+    write_private_file_atomic(path, content.as_bytes())
 }
 
 fn load_or_create_caller_pop_key(path: &Path) -> bifrost_core::Result<Ed25519KeyPair> {
@@ -513,27 +511,7 @@ fn load_or_create_caller_pop_key(path: &Path) -> bifrost_core::Result<Ed25519Key
     let device_code = derive_device_code(&public_key_der);
     let rendered = render_bifrost_key_file(&device_code, pkcs8.as_ref());
 
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| {
-            BifrostError::Io(std::io::Error::other(format!(
-                "mkdir {}: {e}",
-                parent.display()
-            )))
-        })?;
-    }
-    std::fs::write(path, rendered).map_err(|e| {
-        BifrostError::Io(std::io::Error::other(format!(
-            "write {}: {e}",
-            path.display()
-        )))
-    })?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        if let Err(e) = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)) {
-            tracing::warn!("failed to set 0600 permissions on {}: {e}", path.display());
-        }
-    }
+    write_private_file_atomic(path, rendered.as_bytes())?;
     Ok(key_pair)
 }
 
@@ -574,27 +552,13 @@ fn load_connections() -> bifrost_core::Result<Vec<LocalConnection>> {
 
 fn save_connections(connections: &[LocalConnection]) -> bifrost_core::Result<()> {
     let path = connections_path();
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| {
-            BifrostError::Io(std::io::Error::other(format!(
-                "mkdir {}: {e}",
-                parent.display()
-            )))
-        })?;
-    }
     let file = ConnectionsFile {
         version: 2,
         connections: connections.to_vec(),
     };
     let content = serde_json::to_string_pretty(&file)
         .map_err(|e| BifrostError::Config(format!("serialize connections: {e}")))?;
-    std::fs::write(&path, content).map_err(|e| {
-        BifrostError::Io(std::io::Error::other(format!(
-            "write {}: {e}",
-            path.display()
-        )))
-    })?;
-    Ok(())
+    write_private_file_atomic(&path, content.as_bytes())
 }
 
 fn load_remote_jobs() -> bifrost_core::Result<Vec<RemoteJobRecord>> {
@@ -618,34 +582,13 @@ fn load_remote_jobs_from_path(path: &Path) -> bifrost_core::Result<Vec<RemoteJob
 }
 
 fn save_remote_jobs_to_path(path: &Path, jobs: &[RemoteJobRecord]) -> bifrost_core::Result<()> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| {
-            BifrostError::Io(std::io::Error::other(format!(
-                "mkdir {}: {e}",
-                parent.display()
-            )))
-        })?;
-    }
     let file = RemoteJobsFile {
         version: 1,
         jobs: jobs.to_vec(),
     };
     let content = serde_json::to_string_pretty(&file)
         .map_err(|e| BifrostError::Config(format!("serialize remote jobs: {e}")))?;
-    std::fs::write(path, content).map_err(|e| {
-        BifrostError::Io(std::io::Error::other(format!(
-            "write {}: {e}",
-            path.display()
-        )))
-    })?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        if let Err(e) = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)) {
-            tracing::warn!("failed to set 0600 permissions on {}: {e}", path.display());
-        }
-    }
-    Ok(())
+    write_private_file_atomic(path, content.as_bytes())
 }
 
 fn remember_remote_job(record: RemoteJobRecord) -> bifrost_core::Result<()> {
@@ -662,6 +605,18 @@ fn remember_remote_job_at(path: &Path, record: RemoteJobRecord) -> bifrost_core:
 }
 
 fn resolve_remote_job(call_id: &str) -> bifrost_core::Result<(String, String)> {
+    let resolved = resolve_remote_job_full(call_id)?;
+    Ok((resolved.relay_token, resolved.relay_url))
+}
+
+struct ResolvedRemoteJob {
+    relay_token: String,
+    relay_url: String,
+    client_instance_id: Option<String>,
+    call_nonce: Option<String>,
+}
+
+fn resolve_remote_job_full(call_id: &str) -> bifrost_core::Result<ResolvedRemoteJob> {
     let jobs = load_remote_jobs()?;
     let job = jobs
         .iter()
@@ -675,7 +630,12 @@ fn resolve_remote_job(call_id: &str) -> bifrost_core::Result<(String, String)> {
         String::from_utf8(bytes)
             .map_err(|e| BifrostError::Config(format!("decode cached relay token failed: {e}")))
     })?;
-    Ok((token, job.relay_url.clone()))
+    Ok(ResolvedRemoteJob {
+        relay_token: token,
+        relay_url: job.relay_url.clone(),
+        client_instance_id: job.client_instance_id.clone(),
+        call_nonce: job.call_nonce.clone(),
+    })
 }
 
 fn update_remote_job_status(
@@ -912,9 +872,21 @@ impl PendingCallerTransport {
 
 #[derive(Debug, Clone)]
 struct OpenCallTransportContext {
+    client_instance_id: String,
     caller_ephemeral_pub: String,
     client_ephemeral_pub: String,
     shared_secret: Vec<u8>,
+    caller_long_term_fp: String,
+    peer_binding_fp: String,
+    caller_call_nonce: String,
+}
+
+impl OpenCallTransportContext {
+    fn with_call_nonce(&self, call_nonce: &str) -> Self {
+        let mut next = self.clone();
+        next.caller_call_nonce = call_nonce.to_string();
+        next
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -944,18 +916,20 @@ impl CommandKind {
             Self::BrowserUse => "browser.use",
         }
     }
+
+    fn to_admin_kind(self) -> admin_types::CommandKind {
+        match self {
+            Self::QueryReadonly => admin_types::CommandKind::QueryReadonly,
+            Self::ShellExec => admin_types::CommandKind::ShellExec,
+            Self::File => admin_types::CommandKind::File,
+            Self::PowerMgmt => admin_types::CommandKind::PowerMgmt,
+            Self::ComputerUse => admin_types::CommandKind::ComputerUse,
+            Self::BrowserUse => admin_types::CommandKind::BrowserUse,
+        }
+    }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-struct EncryptedPayload {
-    #[serde(default = "default_encrypted_open_call_version")]
-    version: u32,
-    nonce: String,
-    ciphertext: String,
-    tag: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    aad: Option<FrameEnvelopeAad>,
-}
+type EncryptedPayload = AdminEncryptedPayload;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct CommandEnvelope {
@@ -988,18 +962,6 @@ struct CommandEnvelope {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-struct FrameEnvelopeAad {
-    version: u32,
-    call_id: String,
-    seq: u64,
-    direction: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    frame_type: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    command_kind: Option<String>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
 struct EncryptedFramePayload {
     chunk: String,
 }
@@ -1016,6 +978,12 @@ struct EncryptedExitPayload {
     duration_ms: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     stderr: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    total_frames: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    stdout_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    stderr_sha256: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     stdout_digest: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1027,19 +995,6 @@ struct LocalSecretEnvelope {
     version: u32,
     nonce: String,
     ciphertext: String,
-}
-
-fn default_encrypted_open_call_version() -> u32 {
-    ENCRYPTED_OPEN_CALL_VERSION
-}
-
-#[derive(Debug, Clone, Copy)]
-struct HkdfLen(usize);
-
-impl hkdf::KeyType for HkdfLen {
-    fn len(&self) -> usize {
-        self.0
-    }
 }
 
 fn load_or_create_connections_key() -> bifrost_core::Result<[u8; 32]> {
@@ -1086,22 +1041,7 @@ fn load_or_create_connections_key() -> bifrost_core::Result<[u8; 32]> {
     SystemRandom::new()
         .fill(&mut key)
         .map_err(|_| BifrostError::Config("generate local transport key failed".to_string()))?;
-    let encoded = base64::engine::general_purpose::STANDARD.encode(key);
-    std::fs::write(&path, format!("{encoded}\n")).map_err(|e| {
-        BifrostError::Io(std::io::Error::other(format!(
-            "write {}: {e}",
-            path.display()
-        )))
-    })?;
-    // The transport master key must only be readable by its owner.
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        if let Err(e) = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)) {
-            tracing::warn!("failed to set 0600 permissions on {}: {e}", path.display());
-        }
-    }
-    Ok(key)
+    persist_or_load_private_key_32(&path, key)
 }
 
 fn encrypt_local_secret(plaintext: &[u8]) -> bifrost_core::Result<String> {
@@ -1194,6 +1134,12 @@ fn merge_transport_context(
     conn: &LocalConnection,
     grant: &GrantInfo,
 ) -> bifrost_core::Result<OpenCallTransportContext> {
+    if conn.transport_context_version != Some(TRANSPORT_CONTEXT_VERSION) {
+        return Err(BifrostError::Config(format!(
+            "saved connection uses legacy E2EE transport version ({:?}, required v{TRANSPORT_CONTEXT_VERSION}); run `bifrost remote conn up` to re-authorize",
+            conn.transport_context_version
+        )));
+    }
     let caller_ephemeral_pub = conn
         .caller_ephemeral_pub
         .clone()
@@ -1234,9 +1180,13 @@ fn merge_transport_context(
     }
 
     Ok(OpenCallTransportContext {
+        client_instance_id: conn.client_instance_id.clone(),
         caller_ephemeral_pub,
         client_ephemeral_pub,
         shared_secret: decrypt_local_secret(&shared_secret_encrypted)?,
+        caller_long_term_fp: conn.caller_long_term_fp.clone().unwrap_or_default(),
+        peer_binding_fp: conn.peer_binding_fp.clone().unwrap_or_default(),
+        caller_call_nonce: String::new(),
     })
 }
 
@@ -1378,9 +1328,13 @@ fn is_stale_remote_grant_error(err: &BifrostError) -> bool {
         || msg.contains("grant_not_found")
 }
 
+fn is_stale_grant_crypto_error_msg(message: &str) -> bool {
+    message.contains("missing grant shared secret")
+}
+
 fn is_stale_grant_crypto_error(result: &CallResult) -> bool {
     if let Some(ref stderr) = result.stderr {
-        return stderr.contains("missing grant shared secret");
+        return is_stale_grant_crypto_error_msg(stderr);
     }
     false
 }
@@ -1435,148 +1389,15 @@ fn shell_scope_upgrade_error(conn: &LocalConnection) -> BifrostError {
     )
 }
 
-fn derive_open_call_key(
-    shared_secret: &[u8],
-    _grant_id: &str,
-    caller_ephemeral_pub: &str,
-    client_ephemeral_pub: &str,
-    command_kind: CommandKind,
-) -> bifrost_core::Result<[u8; 32]> {
-    // v5 keeps grant_id server-side, so caller and client derive this key from
-    // the ECDH context and command kind only.
-    let salt = hkdf::Salt::new(hkdf::HKDF_SHA256, b"bifrost-open-call-v5");
-    let prk = salt.extract(shared_secret);
-    let caller_pub = decode_base64_or_raw(caller_ephemeral_pub);
-    let client_pub = decode_base64_or_raw(client_ephemeral_pub);
-    let info = [
-        OPEN_CALL_HKDF_INFO_PREFIX,
-        caller_pub.as_slice(),
-        client_pub.as_slice(),
-        command_kind.as_str().as_bytes(),
-    ];
-    let okm = prk
-        .expand(&info, HkdfLen(32))
-        .map_err(|_| BifrostError::Config("derive open_call session key failed".to_string()))?;
-    let mut key = [0u8; 32];
-    okm.fill(&mut key)
-        .map_err(|_| BifrostError::Config("fill open_call session key failed".to_string()))?;
-    Ok(key)
-}
-
-fn derive_call_event_key(
-    shared_secret: &[u8],
-    call_id: &str,
-    caller_ephemeral_pub: &str,
-    client_ephemeral_pub: &str,
-) -> bifrost_core::Result<[u8; 32]> {
-    let salt = hkdf::Salt::new(hkdf::HKDF_SHA256, call_id.as_bytes());
-    let prk = salt.extract(shared_secret);
-    let caller_pub = decode_base64_or_raw(caller_ephemeral_pub);
-    let client_pub = decode_base64_or_raw(client_ephemeral_pub);
-    let info = [
-        CALL_EVENT_HKDF_INFO_PREFIX,
-        caller_pub.as_slice(),
-        client_pub.as_slice(),
-    ];
-    let okm = prk
-        .expand(&info, HkdfLen(32))
-        .map_err(|_| BifrostError::Config("derive call event session key failed".to_string()))?;
-    let mut key = [0u8; 32];
-    okm.fill(&mut key)
-        .map_err(|_| BifrostError::Config("fill call event session key failed".to_string()))?;
-    Ok(key)
-}
-
-fn decode_base64_or_raw(value: &str) -> Vec<u8> {
-    if value.is_empty() {
-        return Vec::new();
-    }
-
-    match base64::engine::general_purpose::STANDARD.decode(value) {
-        Ok(decoded) if !decoded.is_empty() => decoded,
-        _ => value.as_bytes().to_vec(),
-    }
-}
-/// P1-A: caller-side deterministic counter nonce.
-///
-/// The caller always encrypts in the `caller_to_client` direction, so the nonce
-/// prefix is fixed at `[0, 0, 0, 0]`; the target uses `[0, 0, 0, 1]` for its
-/// `client_to_caller` frames. Encoding the direction into the prefix keeps the
-/// two peers' nonce spaces disjoint under the shared call session key, and the
-/// 8-byte big-endian seq keeps each direction collision-free. Must byte-match
-/// `bifrost_admin::remote_invoke::types::counter_nonce` for the caller side.
-const CALLER_NONCE_DIRECTION_PREFIX: [u8; 4] = [0, 0, 0, 0];
-const CLIENT_NONCE_DIRECTION_PREFIX: [u8; 4] = [0, 0, 0, 1];
-
-fn caller_counter_nonce(seq: u64) -> [u8; NONCE_LEN] {
-    let mut nonce = [0u8; NONCE_LEN];
-    nonce[..4].copy_from_slice(&CALLER_NONCE_DIRECTION_PREFIX);
-    nonce[4..].copy_from_slice(&seq.to_be_bytes());
-    nonce
-}
-
-fn client_counter_nonce(seq: u64) -> [u8; NONCE_LEN] {
-    let mut nonce = [0u8; NONCE_LEN];
-    nonce[..4].copy_from_slice(&CLIENT_NONCE_DIRECTION_PREFIX);
-    nonce[4..].copy_from_slice(&seq.to_be_bytes());
-    nonce
-}
-
-fn verify_payload_counter_nonce(
-    payload: &EncryptedPayload,
-    expected: [u8; NONCE_LEN],
-) -> bifrost_core::Result<()> {
-    let nonce_raw = base64::engine::general_purpose::STANDARD
-        .decode(&payload.nonce)
-        .map_err(|e| BifrostError::Config(format!("decode encrypted payload nonce failed: {e}")))?;
-    let nonce: [u8; NONCE_LEN] = nonce_raw.try_into().map_err(|_| {
-        BifrostError::Config("encrypted payload nonce must be 12 bytes".to_string())
-    })?;
-    if nonce != expected {
-        return Err(BifrostError::Config(
-            "encrypted payload counter nonce does not match envelope direction/seq".to_string(),
-        ));
-    }
-    Ok(())
-}
-fn short_fingerprint(bytes: &[u8]) -> String {
-    digest(&SHA256, bytes).as_ref()[..6]
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect()
-}
-
 fn encrypt_remote_command(
     call_id: &str,
     command: &BuiltRemoteCommand,
-    grant_id: &str,
+    _grant_id: &str,
     transport: &OpenCallTransportContext,
 ) -> bifrost_core::Result<EncryptedPayload> {
     let command_kind = command.kind;
     let shell_exec = command.shell_exec.as_ref();
-    let key_bytes = derive_open_call_key(
-        &transport.shared_secret,
-        grant_id,
-        &transport.caller_ephemeral_pub,
-        &transport.client_ephemeral_pub,
-        command_kind,
-    )?;
-    debug!(
-        grant_id = %grant_id,
-        command_kind = %command_kind.as_str(),
-        shared_secret_fp = %short_fingerprint(&transport.shared_secret),
-        open_call_key_fp = %short_fingerprint(&key_bytes),
-        "derived caller open_call encryption key"
-    );
-    let unbound = UnboundKey::new(&CHACHA20_POLY1305, &key_bytes).map_err(|_| {
-        BifrostError::Config("initialize open_call command encryption failed".to_string())
-    })?;
-    let key = LessSafeKey::new(unbound);
-    // P1-A: deterministic counter nonce. The open_call command is the sole
-    // encryption under its per-command key, so seq = 0 is unique.
-    let nonce = caller_counter_nonce(0);
-
-    let plaintext = serde_json::to_vec(&CommandEnvelope {
+    let envelope = CommandEnvelope {
         kind: command_kind.as_str().to_string(),
         command: command.command.as_deref().unwrap_or_default().to_string(),
         args_json: command.args_json.clone(),
@@ -1591,152 +1412,138 @@ fn encrypt_remote_command(
         stdin_mode: shell_exec.and_then(|payload| payload.stdin_mode.clone()),
         pty: shell_exec.and_then(|payload| payload.pty.clone()),
         output_mode: shell_exec.and_then(|payload| payload.output_mode.clone()),
-    })
-    .map_err(|e| {
-        BifrostError::Config(format!("serialize encrypted command payload failed: {e}"))
-    })?;
-    let aad = FrameEnvelopeAad {
-        version: ENCRYPTED_OPEN_CALL_VERSION,
-        call_id: call_id.to_string(),
-        seq: 0,
-        direction: "caller_to_client".to_string(),
-        frame_type: Some("command".to_string()),
-        command_kind: Some(command_kind.as_str().to_string()),
     };
-    let aad_bytes = serde_json::to_vec(&aad)
-        .map_err(|e| BifrostError::Config(format!("serialize command payload aad failed: {e}")))?;
-    let mut sealed = plaintext;
-    key.seal_in_place_append_tag(
-        Nonce::assume_unique_for_key(nonce),
-        Aad::from(aad_bytes.as_slice()),
-        &mut sealed,
+    encrypt_open_call_command_v3(
+        &envelope,
+        &transport.shared_secret,
+        &transport.caller_ephemeral_pub,
+        &transport.client_ephemeral_pub,
+        &transport.client_instance_id,
+        command_kind.to_admin_kind(),
+        call_id,
+        &transport.caller_long_term_fp,
+        &transport.peer_binding_fp,
+        now_millis(),
     )
-    .map_err(|_| BifrostError::Config("encrypt remote command payload failed".to_string()))?;
-    let tag = sealed.split_off(sealed.len().saturating_sub(16));
-
-    Ok(EncryptedPayload {
-        version: ENCRYPTED_OPEN_CALL_VERSION,
-        nonce: base64::engine::general_purpose::STANDARD.encode(nonce),
-        ciphertext: base64::engine::general_purpose::STANDARD.encode(sealed),
-        tag: base64::engine::general_purpose::STANDARD.encode(tag),
-        aad: Some(aad),
-    })
-}
-
-fn decrypt_payload_bytes(
-    payload: &EncryptedPayload,
-    key_bytes: &[u8; 32],
-    aad_bytes: Option<&[u8]>,
-) -> bifrost_core::Result<Vec<u8>> {
-    let nonce_raw = base64::engine::general_purpose::STANDARD
-        .decode(&payload.nonce)
-        .map_err(|e| BifrostError::Config(format!("decode encrypted payload nonce failed: {e}")))?;
-    let nonce: [u8; NONCE_LEN] = nonce_raw.try_into().map_err(|_| {
-        BifrostError::Config("encrypted payload nonce must be 12 bytes".to_string())
-    })?;
-
-    let mut sealed = base64::engine::general_purpose::STANDARD
-        .decode(&payload.ciphertext)
-        .map_err(|e| {
-            BifrostError::Config(format!("decode encrypted payload ciphertext failed: {e}"))
-        })?;
-    let tag = base64::engine::general_purpose::STANDARD
-        .decode(&payload.tag)
-        .map_err(|e| BifrostError::Config(format!("decode encrypted payload tag failed: {e}")))?;
-    sealed.extend_from_slice(&tag);
-
-    let unbound = UnboundKey::new(&CHACHA20_POLY1305, key_bytes).map_err(|_| {
-        BifrostError::Config("initialize encrypted payload decrypt key failed".to_string())
-    })?;
-    let key = LessSafeKey::new(unbound);
-    let plaintext = match aad_bytes {
-        Some(aad_bytes) => key
-            .open_in_place(
-                Nonce::assume_unique_for_key(nonce),
-                Aad::from(aad_bytes),
-                &mut sealed,
-            )
-            .map_err(|_| {
-                BifrostError::Config("encrypted payload authentication failed".to_string())
-            })?,
-        None => key
-            .open_in_place(
-                Nonce::assume_unique_for_key(nonce),
-                Aad::empty(),
-                &mut sealed,
-            )
-            .map_err(|_| {
-                BifrostError::Config("encrypted payload authentication failed".to_string())
-            })?,
-    };
-    Ok(plaintext.to_vec())
 }
 
 fn decrypt_frame_chunk(
     transport: &OpenCallTransportContext,
     call_id: &str,
     envelope: &Value,
-) -> bifrost_core::Result<String> {
-    let payload = EncryptedPayload {
-        version: envelope
-            .get("version")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(2) as u32,
-        nonce: envelope
-            .get("nonce")
-            .and_then(|v| v.as_str())
-            .unwrap_or_default()
-            .to_string(),
-        ciphertext: envelope
-            .get("ciphertext")
-            .and_then(|v| v.as_str())
-            .unwrap_or_default()
-            .to_string(),
-        tag: envelope
-            .get("tag")
-            .and_then(|v| v.as_str())
-            .unwrap_or_default()
-            .to_string(),
-        aad: envelope
-            .get("aad")
-            .cloned()
-            .and_then(|value| serde_json::from_value(value).ok()),
-    };
-    if payload.nonce.is_empty() || payload.tag.is_empty() {
-        return Ok(payload.ciphertext);
+) -> bifrost_core::Result<(u64, String)> {
+    let parsed: AdminEncryptedEnvelope = serde_json::from_value(envelope.clone())
+        .map_err(|e| BifrostError::Config(format!("invalid encrypted frame envelope JSON: {e}")))?;
+    if parsed.direction != FrameDirection::ClientToCaller {
+        return Err(BifrostError::Config(
+            "encrypted frame direction must be client_to_caller".to_string(),
+        ));
     }
-    if payload.aad.is_none() {
-        let seq = envelope.get("seq").and_then(|s| s.as_u64()).unwrap_or(0);
-        let direction = envelope
-            .get("direction")
-            .and_then(|value| value.as_str())
-            .unwrap_or_default();
-        if direction != "client_to_caller" {
-            return Err(BifrostError::Config(
-                "encrypted frame direction must be client_to_caller".to_string(),
-            ));
-        }
-        verify_payload_counter_nonce(&payload, client_counter_nonce(seq))?;
+    if parsed.call_id != call_id {
+        return Err(BifrostError::Config(
+            "encrypted frame call_id does not match active call".to_string(),
+        ));
+    }
+    if parsed.seq == 0 {
+        return Err(BifrostError::Config(
+            "encrypted stdout frame seq must be >= 1".to_string(),
+        ));
+    }
+    if parsed.nonce.is_empty() || parsed.tag.is_empty() {
+        return Err(BifrostError::Config(
+            "encrypted frame missing nonce or authentication tag; refusing plaintext downgrade"
+                .to_string(),
+        ));
     }
 
-    let key = derive_call_event_key(
+    let subkey = derive_call_subkey_v3(
         &transport.shared_secret,
         call_id,
+        &transport.caller_call_nonce,
         &transport.caller_ephemeral_pub,
         &transport.client_ephemeral_pub,
+        &transport.caller_long_term_fp,
+        &transport.peer_binding_fp,
+        CallSubkeyPurpose::ClientToCallerStdout,
     )?;
-    let aad_bytes = if let Some(aad) = &payload.aad {
-        Some(
-            serde_json::to_vec(aad)
-                .map_err(|e| BifrostError::Config(format!("serialize frame aad failed: {e}")))?,
-        )
-    } else {
-        None
+    let expected_aad = build_call_frame_aad_v3(
+        call_id,
+        parsed.seq,
+        FrameDirection::ClientToCaller,
+        "stdout",
+    );
+    let payload = AdminEncryptedPayload {
+        version: parsed.version,
+        nonce: parsed.nonce,
+        ciphertext: parsed.ciphertext,
+        tag: parsed.tag,
+        aad: parsed.aad,
     };
-    let plaintext = decrypt_payload_bytes(&payload, &key, aad_bytes.as_deref())?;
-    let frame: EncryptedFramePayload = serde_json::from_slice(&plaintext)
-        .map_err(|e| BifrostError::Config(format!("decode encrypted frame payload failed: {e}")))?;
-    Ok(frame.chunk)
+    let frame: EncryptedFramePayload = decrypt_call_payload_v3(&payload, &subkey, &expected_aad)?;
+    Ok((parsed.seq, frame.chunk))
+}
+
+fn decrypt_stream_frame_envelope(
+    transport: &OpenCallTransportContext,
+    call_id: &str,
+    sse_data: &str,
+) -> bifrost_core::Result<StreamFrame> {
+    let outer: Value = serde_json::from_str(sse_data)
+        .map_err(|e| BifrostError::Config(format!("invalid stream_frame SSE payload JSON: {e}")))?;
+    let frame_json = outer
+        .get("frame_json")
+        .and_then(Value::as_str)
+        .ok_or_else(|| {
+            BifrostError::Config(
+                "stream_frame SSE event missing encrypted frame_json; refusing plaintext"
+                    .to_string(),
+            )
+        })?;
+    let parsed: AdminEncryptedEnvelope = serde_json::from_str(frame_json).map_err(|_| {
+        BifrostError::Config(
+            "stream_frame payload is not a valid E2EE v3 EncryptedEnvelope; refusing plaintext"
+                .to_string(),
+        )
+    })?;
+    if parsed.direction != FrameDirection::ClientToCaller {
+        return Err(BifrostError::Config(
+            "encrypted stream_frame direction must be client_to_caller".to_string(),
+        ));
+    }
+    if parsed.call_id != call_id {
+        return Err(BifrostError::Config(
+            "encrypted stream_frame call_id does not match active call".to_string(),
+        ));
+    }
+    let frame_type = if parsed.seq == 0 {
+        "stream_done"
+    } else {
+        "stream_frame"
+    };
+    let expected_aad = build_call_frame_aad_v3(
+        call_id,
+        parsed.seq,
+        FrameDirection::ClientToCaller,
+        frame_type,
+    );
+    let subkey = derive_call_subkey_v3(
+        &transport.shared_secret,
+        call_id,
+        &transport.caller_call_nonce,
+        &transport.caller_ephemeral_pub,
+        &transport.client_ephemeral_pub,
+        &transport.caller_long_term_fp,
+        &transport.peer_binding_fp,
+        CallSubkeyPurpose::ClientToCallerStreamFrame,
+    )?;
+    let payload = AdminEncryptedPayload {
+        version: parsed.version,
+        nonce: parsed.nonce,
+        ciphertext: parsed.ciphertext,
+        tag: parsed.tag,
+        aad: parsed.aad,
+    };
+    decrypt_call_payload_v3::<StreamFrame>(&payload, &subkey, &expected_aad)
 }
 
 fn encrypt_caller_input_frame(
@@ -1745,44 +1552,34 @@ fn encrypt_caller_input_frame(
     seq: u64,
     bytes: &[u8],
 ) -> bifrost_core::Result<String> {
-    // P1-C: caller stdin frames intentionally use Aad::empty() (no AEAD-AAD)
-    // to stay wire-compatible with the deployed target decrypt path. The frame
-    // is still authenticated by the channel-bound session key, made
-    // nonce-unique by the P1-A counter nonce (caller_to_client || seq), and
-    // replay-protected on the receiver by P1-B. Converging to AEAD-AAD needs a
-    // coordinated protocol bump on both ends and is deferred.
-    let key_bytes = derive_call_event_key(
+    let subkey = derive_call_subkey_v3(
         &transport.shared_secret,
         call_id,
+        &transport.caller_call_nonce,
         &transport.caller_ephemeral_pub,
         &transport.client_ephemeral_pub,
+        &transport.caller_long_term_fp,
+        &transport.peer_binding_fp,
+        CallSubkeyPurpose::CallerToClientStdin,
     )?;
-    let unbound = UnboundKey::new(&CHACHA20_POLY1305, &key_bytes).map_err(|_| {
-        BifrostError::Config("initialize caller input frame encryption failed".to_string())
-    })?;
-    let key = LessSafeKey::new(unbound);
-    // P1-A: deterministic counter nonce (caller_to_client || seq).
-    let nonce = caller_counter_nonce(seq);
-    let mut sealed = serde_json::to_vec(&CallerInputFramePayload {
-        data_b64: base64::engine::general_purpose::STANDARD.encode(bytes),
+    let aad = build_call_frame_aad_v3(call_id, seq, FrameDirection::CallerToClient, "stdin");
+    let payload = encrypt_call_payload_v3(
+        &CallerInputFramePayload {
+            data_b64: base64::engine::general_purpose::STANDARD.encode(bytes),
+        },
+        &subkey,
+        &aad,
+    )?;
+    serde_json::to_string(&AdminEncryptedEnvelope {
+        version: payload.version,
+        call_id: call_id.to_string(),
+        seq,
+        direction: FrameDirection::CallerToClient,
+        nonce: payload.nonce,
+        ciphertext: payload.ciphertext,
+        tag: payload.tag,
+        aad: payload.aad,
     })
-    .map_err(|e| BifrostError::Config(format!("serialize caller input frame failed: {e}")))?;
-    key.seal_in_place_append_tag(
-        Nonce::assume_unique_for_key(nonce),
-        Aad::empty(),
-        &mut sealed,
-    )
-    .map_err(|_| BifrostError::Config("encrypt caller input frame failed".to_string()))?;
-    let tag = sealed.split_off(sealed.len().saturating_sub(16));
-    serde_json::to_string(&serde_json::json!({
-        "version": ENCRYPTED_OPEN_CALL_VERSION,
-        "call_id": call_id,
-        "seq": seq,
-        "direction": "caller_to_client",
-        "nonce": base64::engine::general_purpose::STANDARD.encode(nonce),
-        "ciphertext": base64::engine::general_purpose::STANDARD.encode(sealed),
-        "tag": base64::engine::general_purpose::STANDARD.encode(tag),
-    }))
     .map_err(|e| BifrostError::Config(format!("serialize caller input envelope failed: {e}")))
 }
 
@@ -1791,24 +1588,18 @@ fn decrypt_exit_payload(
     call_id: &str,
     payload: &EncryptedPayload,
 ) -> bifrost_core::Result<EncryptedExitPayload> {
-    let key = derive_call_event_key(
+    let subkey = derive_call_subkey_v3(
         &transport.shared_secret,
         call_id,
+        &transport.caller_call_nonce,
         &transport.caller_ephemeral_pub,
         &transport.client_ephemeral_pub,
+        &transport.caller_long_term_fp,
+        &transport.peer_binding_fp,
+        CallSubkeyPurpose::ClientToCallerExit,
     )?;
-    let aad_bytes = if let Some(aad) = &payload.aad {
-        Some(
-            serde_json::to_vec(aad)
-                .map_err(|e| BifrostError::Config(format!("serialize exit aad failed: {e}")))?,
-        )
-    } else {
-        verify_payload_counter_nonce(payload, client_counter_nonce(0))?;
-        None
-    };
-    let plaintext = decrypt_payload_bytes(payload, &key, aad_bytes.as_deref())?;
-    serde_json::from_slice(&plaintext)
-        .map_err(|e| BifrostError::Config(format!("decode encrypted exit payload failed: {e}")))
+    let expected_aad = build_call_frame_aad_v3(call_id, 0, FrameDirection::ClientToCaller, "exit");
+    decrypt_call_payload_v3(payload, &subkey, &expected_aad)
 }
 
 pub fn handle_remote_command(opts: RemoteOptions) -> bifrost_core::Result<()> {
@@ -1852,7 +1643,7 @@ async fn async_handle_remote_command(opts: RemoteOptions) -> bifrost_core::Resul
         _ => {}
     }
 
-    let caller = CallerRelayClient::new(&opts.relay_url);
+    let caller = CallerRelayClient::try_new(&opts.relay_url, opts.allow_insecure_http)?;
     let hostname = get_hostname();
     let username = get_username();
     let caller_identity = load_or_create_caller_identity()?;
@@ -1880,6 +1671,8 @@ async fn async_handle_remote_command(opts: RemoteOptions) -> bifrost_core::Resul
         label,
         os_version: get_os_version(),
         arch: Some(std::env::consts::ARCH.to_string()),
+        caller_ephemeral_sig: None,
+        ssh_auth_proof: None,
     };
 
     if let RemoteCommands::Conn {
@@ -1938,7 +1731,14 @@ async fn async_handle_remote_command(opts: RemoteOptions) -> bifrost_core::Resul
     }
 
     if let RemoteCommands::Job { action } = &opts.action {
-        return handle_remote_job_command(&caller, action, &opts.relay_url).await;
+        return handle_remote_job_command(
+            &caller,
+            action,
+            &opts.relay_url,
+            opts.allow_insecure_http,
+            &connections,
+        )
+        .await;
     }
 
     let mut conn = resolve_local_connection(&connections, opts.client_id.as_deref())?;
@@ -2033,10 +1833,7 @@ async fn async_handle_remote_command(opts: RemoteOptions) -> bifrost_core::Resul
         );
     }
 
-    // PR #5e-3: if the caller passed `--resume-call-id` together with
-    // `--resume-relay-token`, skip open_call entirely and dive straight into
-    // the streaming subscriber, seeded with offsets (0, 0). Validation of the
-    // pair is performed via `validate_streaming_prefs`.
+    let transport = merge_transport_context(&conn, &grant)?;
     if let Some(prefs) = command
         .as_ref()
         .and_then(|command| command.streaming_prefs.as_ref())
@@ -2059,11 +1856,17 @@ async fn async_handle_remote_command(opts: RemoteOptions) -> bifrost_core::Resul
                     .dimmed()
                 );
             }
+            let resume_call_nonce = resolve_remote_job_full(resume_id)
+                .ok()
+                .and_then(|job| job.call_nonce)
+                .unwrap_or_else(|| resume_id.clone());
+            let resume_transport = transport.with_call_nonce(&resume_call_nonce);
             let stream_result = tokio::select! {
                 result = run_streaming_dispatch(
                     &caller,
                     resume_id,
                     resume_token,
+                    &resume_transport,
                     prefs,
                 ) => result?,
                 _ = wait_for_remote_call_cancel_signal() => {
@@ -2080,8 +1883,6 @@ async fn async_handle_remote_command(opts: RemoteOptions) -> bifrost_core::Resul
             return Ok(());
         }
     }
-
-    let transport = merge_transport_context(&conn, &grant)?;
     if let RemoteCommands::File { action } = &opts.action {
         if matches!(
             action.as_ref(),
@@ -2132,11 +1933,12 @@ async fn async_handle_remote_command(opts: RemoteOptions) -> bifrost_core::Resul
     let command = command.expect("remote command should be built before open_call");
     let active_grant_id = grant.grant_id.clone();
     let call_id = uuid::Uuid::new_v4().to_string();
+    let call_transport = transport.with_call_nonce(&call_id);
     let command_summary = build_open_call_command_summary(&command);
     let command_encrypted =
-        encrypt_remote_command(&call_id, &command, &active_grant_id, &transport)?;
+        encrypt_remote_command(&call_id, &command, &active_grant_id, &call_transport)?;
     let open_request = OpenCallRequest {
-        call_id,
+        call_id: call_id.clone(),
         client_instance_id: conn.client_instance_id.clone(),
         command_summary: command_summary.clone(),
         command_kind: command.kind,
@@ -2221,6 +2023,7 @@ async fn async_handle_remote_command(opts: RemoteOptions) -> bifrost_core::Resul
             command_preview: Some(command_summary.command_preview.clone()),
             status: "running".to_string(),
             exit_code: None,
+            call_nonce: Some(call_id.clone()),
             created_at: now,
             updated_at: now,
         })?;
@@ -2249,7 +2052,7 @@ async fn async_handle_remote_command(opts: RemoteOptions) -> bifrost_core::Resul
                 Arc::new(caller.clone()),
                 call_result.call_id.clone(),
                 call_result.relay_token.clone(),
-                transport.clone(),
+                call_transport.clone(),
                 prefs.interactive,
             )
         });
@@ -2258,6 +2061,7 @@ async fn async_handle_remote_command(opts: RemoteOptions) -> bifrost_core::Resul
                 &caller,
                 &call_result.call_id,
                 &call_result.relay_token,
+                &call_transport,
                 prefs,
             ) => result?,
             _ = wait_for_remote_call_cancel_signal() => {
@@ -2298,18 +2102,18 @@ async fn async_handle_remote_command(opts: RemoteOptions) -> bifrost_core::Resul
                 Arc::new(caller.clone()),
                 call_result.call_id.clone(),
                 call_result.relay_token.clone(),
-                transport.clone(),
+                call_transport.clone(),
                 prefs.interactive,
             )
         });
-    let result = tokio::select! {
+    let subscribe_outcome = tokio::select! {
         result = caller.subscribe_call_events(
             &call_result.call_id,
             &call_result.relay_token,
-            &transport,
+            &call_transport,
             &command.render,
             CALL_EVENT_TIMEOUT_SECS,
-        ) => result?,
+        ) => result,
         _ = wait_for_remote_call_cancel_signal() => {
             eprintln!("{}", "→ Cancellation requested, notifying remote device...".bright_yellow());
             let cancel_requested = match caller.cancel_call(&call_result.call_id, &call_result.relay_token).await {
@@ -2324,20 +2128,20 @@ async fn async_handle_remote_command(opts: RemoteOptions) -> bifrost_core::Resul
                 caller.settle_cancelled_call(
                     &call_result.call_id,
                     &call_result.relay_token,
-                    &transport,
+                    &call_transport,
                     &command.render,
                     cancel_requested,
                 ),
             )
             .await
             {
-                Ok(result) => result?,
+                Ok(result) => result,
                 Err(_) => {
                     warn!(
                         call_id = %call_result.call_id,
                         "cancel settle exceeded total timeout, synthesizing cancelled result"
                     );
-                    synthesized_cancelled_result()
+                    Ok(synthesized_cancelled_result())
                 }
             }
         }
@@ -2345,6 +2149,42 @@ async fn async_handle_remote_command(opts: RemoteOptions) -> bifrost_core::Resul
     if let Some(handle) = stdin_forwarder {
         handle.abort();
     }
+
+    let result = match subscribe_outcome {
+        Ok(result) => result,
+        Err(err) if is_stale_grant_crypto_error_msg(&err.to_string()) => {
+            let conn_label = if conn.device_name.is_empty() {
+                &conn.client_instance_id
+            } else {
+                &conn.device_name
+            };
+            eprintln!(
+                "{}",
+                format!(
+                    "✗ Authorization for '{}' expired or revoked on the relay.",
+                    conn_label
+                )
+                .bright_red()
+            );
+            connections.retain(|c| {
+                !(c.client_instance_id == conn.client_instance_id && c.relay_url == conn.relay_url)
+            });
+            if let Err(error) = save_connections(&connections) {
+                warn!(error = %error, "failed to remove stale connection");
+            } else {
+                eprintln!(
+                    "  {} Stale connection removed from local cache.",
+                    "→".bright_yellow()
+                );
+            }
+            eprintln!(
+                "  {} Run `bifrost remote conn up <pair-code>` to re-authorize.",
+                "→".bright_yellow()
+            );
+            std::process::exit(1);
+        }
+        Err(err) => return Err(err),
+    };
 
     // If the remote client lost its grant crypto (e.g. data corruption / reinstall),
     // the call will fail with a "missing grant shared secret" error.
@@ -2403,6 +2243,55 @@ async fn async_handle_remote_command(opts: RemoteOptions) -> bifrost_core::Resul
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
+fn verify_and_pin_target_identity(
+    client_instance_id: &str,
+    relay_url: &str,
+    caller_long_term_fp: &str,
+    caller_ephemeral_pub: &str,
+    client_ephemeral_pub: &str,
+    client_long_term_pubkey: Option<&str>,
+    client_ephemeral_sig: Option<&str>,
+    existing_connections: &[LocalConnection],
+) -> bifrost_core::Result<Option<String>> {
+    let existing_pinned = existing_connections
+        .iter()
+        .find(|c| c.client_instance_id == client_instance_id && c.relay_url == relay_url)
+        .and_then(|c| c.client_long_term_fp.as_deref());
+
+    match (client_long_term_pubkey, client_ephemeral_sig) {
+        (Some(pub_b64), Some(sig)) if !pub_b64.trim().is_empty() && !sig.trim().is_empty() => {
+            let fp = verify_target_ephemeral_sig(
+                pub_b64,
+                client_instance_id,
+                caller_long_term_fp,
+                caller_ephemeral_pub,
+                client_ephemeral_pub,
+                sig,
+                existing_pinned,
+                now_millis(),
+            )?;
+            Ok(Some(fp))
+        }
+        (Some(pub_b64), _) if !pub_b64.trim().is_empty() => Err(BifrostError::Config(
+            "target advertised client_long_term_pubkey without client_ephemeral_sig; refusing potentially downgraded handshake"
+                .to_string(),
+        )),
+        (_, Some(sig)) if !sig.trim().is_empty() => Err(BifrostError::Config(
+            "target sent client_ephemeral_sig without client_long_term_pubkey; refusing malformed handshake"
+                .to_string(),
+        )),
+        _ => {
+            if let Some(pinned) = existing_pinned {
+                return Err(BifrostError::Config(format!(
+                    "target identity was previously pinned ({pinned}) but relay omitted client_long_term_pubkey/client_ephemeral_sig; refusing downgrade"
+                )));
+            }
+            Ok(None)
+        }
+    }
+}
+
 async fn handle_connect(
     caller: &CallerRelayClient,
     pair_code: &str,
@@ -2411,6 +2300,19 @@ async fn handle_connect(
     relay_url: &str,
 ) -> bifrost_core::Result<()> {
     let pending_transport = PendingCallerTransport::generate()?;
+    let caller_pubkey_b64 = pop::caller_pubkey_b64(&caller_identity.key_pair);
+    let caller_long_term_fp = fingerprint_long_term_pubkey(&caller_pubkey_b64)?;
+    let sig_ts = now_millis();
+    let caller_ephemeral_sig = pop::sign_ephemeral_pub_v2(
+        &caller_identity.key_pair,
+        &pair_code_binding_context(pair_code),
+        &caller_long_term_fp,
+        &pending_transport.caller_ephemeral_pub,
+        sig_ts,
+    );
+    let mut enriched_caller_info = caller_info.clone();
+    enriched_caller_info.caller_ephemeral_sig = Some(caller_ephemeral_sig.clone());
+
     println!(
         "{}",
         format!(
@@ -2424,19 +2326,19 @@ async fn handle_connect(
         caller,
         &StartPairingRequest {
             pair_code: pair_code.to_string(),
-            caller_info: caller_info.clone(),
-            caller_pubkey: pop::caller_pubkey_b64(&caller_identity.key_pair),
+            caller_info: enriched_caller_info,
+            caller_pubkey: caller_pubkey_b64,
             caller_ephemeral_pub: pending_transport.caller_ephemeral_pub.clone(),
-            // P0-A: authenticate the ephemeral key with the PoP long-term key.
-            caller_ephemeral_sig: Some(pop::sign_ephemeral_pub(
-                &caller_identity.key_pair,
-                &caller_info.fingerprint,
-                &pending_transport.caller_ephemeral_pub,
-            )),
+            caller_ephemeral_sig: Some(caller_ephemeral_sig),
         },
     )
     .await?;
 
+    let short_caller_fp = &caller_info.fingerprint[..caller_info.fingerprint.len().min(16)];
+    println!(
+        "  Caller Fingerprint: {} (verify on remote device before approving)",
+        short_caller_fp.bright_cyan()
+    );
     println!(
         "{}",
         "⏳ Waiting for approval on the remote device...".bright_yellow()
@@ -2451,6 +2353,7 @@ async fn handle_connect(
             let claim_token = approval.claim_token.as_deref().ok_or_else(|| {
                 BifrostError::Config("pairing approved without claim_token".to_string())
             })?;
+            let caller_eph_for_verify = pending_transport.caller_ephemeral_pub.clone();
             let grant = caller
                 .claim_grant(
                     &pairing_result.client_instance_id,
@@ -2460,6 +2363,24 @@ async fn handle_connect(
                     caller_identity,
                 )
                 .await?;
+            let mut connections = load_connections().unwrap_or_default();
+            let client_eph_for_verify = grant.client_ephemeral_pub.as_deref().unwrap_or_default();
+            let pinned_client_fp = verify_and_pin_target_identity(
+                &pairing_result.client_instance_id,
+                relay_url,
+                &caller_long_term_fp,
+                &caller_eph_for_verify,
+                client_eph_for_verify,
+                grant
+                    .grant_summary
+                    .as_ref()
+                    .and_then(|s| s.client_long_term_pubkey.as_deref()),
+                grant
+                    .grant_summary
+                    .as_ref()
+                    .and_then(|s| s.client_ephemeral_sig.as_deref()),
+                &connections,
+            )?;
             let device_name =
                 remote_client_short_id(&pairing_result.client_instance_id).to_string();
             let short_id = remote_client_short_id(&pairing_result.client_instance_id);
@@ -2497,9 +2418,11 @@ async fn handle_connect(
                 shared_secret_encrypted: grant.shared_secret_encrypted,
                 grant_session_token,
                 grant_session_expires_at: grant.expires_at,
+                caller_long_term_fp: Some(caller_long_term_fp),
+                peer_binding_fp: None,
+                client_long_term_fp: pinned_client_fp,
             };
 
-            let mut connections = load_connections().unwrap_or_default();
             upsert_local_connection(&mut connections, new_conn);
             save_connections(&connections)?;
 
@@ -2553,6 +2476,8 @@ async fn handle_connect_with_ssh(
 ) -> bifrost_core::Result<()> {
     let pending_transport = PendingCallerTransport::generate()?;
     let loaded_key = load_ssh_key(ssh_key, device_code_override)?;
+    let caller_pubkey_b64 = pop::caller_pubkey_b64(&caller_identity.key_pair);
+    let caller_long_term_fp = fingerprint_long_term_pubkey(&caller_pubkey_b64)?;
 
     println!(
         "{}",
@@ -2576,14 +2501,47 @@ async fn handle_connect_with_ssh(
     let signature = base64::engine::general_purpose::STANDARD
         .encode(loaded_key.key_pair.sign(payload.as_bytes()).as_ref());
 
+    // F-03: End-to-end SSH signature covering caller_ephemeral_pub and caller_pubkey,
+    // verified directly by the target against its local ssh_key_store (no trust in relay_verified).
+    let e2e_payload = build_ssh_e2e_signature_payload(
+        &loaded_key.device_code,
+        &loaded_key.ssh_key_fingerprint,
+        &challenge.challenge_id,
+        &challenge.challenge,
+        &pending_transport.caller_ephemeral_pub,
+        &caller_pubkey_b64,
+        timestamp,
+    );
+    let e2e_sig = base64::engine::general_purpose::STANDARD
+        .encode(loaded_key.key_pair.sign(e2e_payload.as_bytes()).as_ref());
+    let ssh_auth_proof = SshAuthProof {
+        challenge_id: challenge.challenge_id.clone(),
+        challenge: challenge.challenge.clone(),
+        timestamp,
+        signature: e2e_sig,
+    };
+    let caller_ephemeral_sig = pop::sign_ephemeral_pub_v2(
+        &caller_identity.key_pair,
+        &ssh_device_binding_context(&loaded_key.device_code),
+        &caller_long_term_fp,
+        &pending_transport.caller_ephemeral_pub,
+        timestamp,
+    );
+    let mut enriched_caller_info = caller_info.clone();
+    enriched_caller_info.caller_ephemeral_sig = Some(caller_ephemeral_sig.clone());
+    enriched_caller_info.ssh_auth_proof = Some(ssh_auth_proof.clone());
+
     let response = caller
         .ssh_connect(&SshConnectRequest {
             device_code: loaded_key.device_code.clone(),
             challenge_id: challenge.challenge_id,
             signature,
             timestamp,
-            caller_info: Some(caller_info.clone()),
+            caller_pubkey: Some(caller_pubkey_b64),
+            caller_info: Some(enriched_caller_info),
             caller_ephemeral_pub: Some(pending_transport.caller_ephemeral_pub.clone()),
+            caller_ephemeral_sig: Some(caller_ephemeral_sig),
+            ssh_auth_proof: Some(ssh_auth_proof),
         })
         .await?;
 
@@ -2616,6 +2574,10 @@ async fn handle_connect_with_ssh(
                 .clone()
                 .unwrap_or_else(|| caller_info.fingerprint.clone());
 
+            let caller_eph_for_verify = pending_transport.caller_ephemeral_pub.clone();
+            let mut target_lt_pubkey = result.client_long_term_pubkey.clone();
+            let mut target_eph_sig = result.client_ephemeral_sig.clone();
+
             // P0-3: prefer single-use claim_token exchanged for a real grant_session_token via PoP.
             let (grant_session_token_plain, grant_session_expires_at, transport) =
                 if let Some(claim_token) = result.claim_token.as_deref() {
@@ -2627,6 +2589,18 @@ async fn handle_connect_with_ssh(
                             caller_identity,
                         )
                         .await?;
+                    if target_lt_pubkey.is_none() {
+                        target_lt_pubkey = redeemed
+                            .grant_summary
+                            .as_ref()
+                            .and_then(|s| s.client_long_term_pubkey.clone());
+                    }
+                    if target_eph_sig.is_none() {
+                        target_eph_sig = redeemed
+                            .grant_summary
+                            .as_ref()
+                            .and_then(|s| s.client_ephemeral_sig.clone());
+                    }
                     let transport_finalized = redeemed
                         .client_ephemeral_pub
                         .as_deref()
@@ -2653,7 +2627,7 @@ async fn handle_connect_with_ssh(
                         transport_finalized,
                     )
                 } else {
-                    // Legacy path (should not occur after P0-3 server changes).
+                    // Legacy path when talking to bifrost-server-v4 before P0-3 SSH claim_token rollout.
                     let client_ephemeral_pub =
                         result.client_ephemeral_pub.as_deref().ok_or_else(|| {
                             BifrostError::Config(
@@ -2668,6 +2642,18 @@ async fn handle_connect_with_ssh(
                         t,
                     )
                 };
+
+            let mut connections = load_connections().unwrap_or_default();
+            let pinned_client_fp = verify_and_pin_target_identity(
+                &client_instance_id,
+                relay_url,
+                &caller_long_term_fp,
+                &caller_eph_for_verify,
+                &transport.client_ephemeral_pub,
+                target_lt_pubkey.as_deref(),
+                target_eph_sig.as_deref(),
+                &connections,
+            )?;
 
             let grant_session_token = grant_session_token_plain
                 .as_deref()
@@ -2693,9 +2679,11 @@ async fn handle_connect_with_ssh(
                 shared_secret_encrypted: Some(transport.shared_secret_encrypted),
                 grant_session_token,
                 grant_session_expires_at,
+                caller_long_term_fp: Some(caller_long_term_fp),
+                peer_binding_fp: Some(loaded_key.ssh_key_fingerprint.clone()),
+                client_long_term_fp: pinned_client_fp,
             };
 
-            let mut connections = load_connections().unwrap_or_default();
             upsert_local_connection(&mut connections, new_conn);
             save_connections(&connections)?;
 
@@ -3100,10 +3088,45 @@ fn build_remote_command_checked(
     }
 }
 
+fn is_safe_coarse_command_preview(value: &str) -> bool {
+    let len = value.len();
+    if len == 0 || len > 64 {
+        return false;
+    }
+    let mut bytes = value.bytes();
+    let Some(first) = bytes.next() else {
+        return false;
+    };
+    if !first.is_ascii_lowercase() && !first.is_ascii_digit() {
+        return false;
+    }
+    bytes.all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'_' | b'-'))
+}
+
 fn build_open_call_command_summary(command: &BuiltRemoteCommand) -> OpenCallCommandSummary {
+    // F-02: Never transmit unredacted args_json, shell command text, file paths,
+    // or payloads in plaintext command_summary to the relay. Only send a coarse
+    // allowlisted operation identifier; full command text and arguments travel
+    // exclusively inside AEAD ciphertext.
+    let preview = match command.kind {
+        CommandKind::ShellExec => {
+            if command.label == "remote.run" {
+                "remote.run".to_string()
+            } else {
+                "shell.exec".to_string()
+            }
+        }
+        _ => command
+            .command
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| is_safe_coarse_command_preview(s))
+            .unwrap_or_else(|| command.kind.as_str())
+            .to_string(),
+    };
     OpenCallCommandSummary {
-        command_preview: command.label.clone(),
-        masked_args_json: command.args_json.clone(),
+        command_preview: preview,
+        masked_args_json: None,
     }
 }
 
@@ -3118,7 +3141,9 @@ async fn open_and_wait_remote_command(
 ) -> bifrost_core::Result<CallResult> {
     let command_summary = build_open_call_command_summary(command);
     let call_id = uuid::Uuid::new_v4().to_string();
-    let command_encrypted = encrypt_remote_command(&call_id, command, &grant.grant_id, transport)?;
+    let call_transport = transport.with_call_nonce(&call_id);
+    let command_encrypted =
+        encrypt_remote_command(&call_id, command, &grant.grant_id, &call_transport)?;
     let open_request = OpenCallRequest {
         call_id,
         client_instance_id: conn.client_instance_id.clone(),
@@ -3158,7 +3183,7 @@ async fn open_and_wait_remote_command(
         .subscribe_call_events(
             &call_result.call_id,
             &call_result.relay_token,
-            transport,
+            &call_transport,
             &command.render,
             timeout_secs,
         )
@@ -3174,7 +3199,7 @@ pub(crate) async fn execute_remote_automation_json(
     op: &str,
     payload: &Value,
 ) -> bifrost_core::Result<Value> {
-    let caller = CallerRelayClient::new(&opts.relay_url);
+    let caller = CallerRelayClient::try_new(&opts.relay_url, opts.allow_insecure_http)?;
     let caller_identity = load_or_create_caller_identity()?;
     let mut connections = load_connections()?;
     let mut conn = resolve_local_connection(&connections, opts.client_id.as_deref())?;
@@ -4052,6 +4077,8 @@ async fn handle_remote_job_command(
     caller: &CallerRelayClient,
     action: &RemoteJobCommands,
     default_relay_url: &str,
+    allow_insecure_http: bool,
+    connections: &[LocalConnection],
 ) -> bifrost_core::Result<()> {
     match action {
         RemoteJobCommands::List => {
@@ -4063,7 +4090,7 @@ async fn handle_remote_job_command(
             let (resolved_token, relay_url) = resolve_remote_job(call_id)?;
             let job_caller;
             let caller = if !relay_url.is_empty() && relay_url != default_relay_url {
-                job_caller = CallerRelayClient::new(&relay_url);
+                job_caller = CallerRelayClient::try_new(&relay_url, allow_insecure_http)?;
                 &job_caller
             } else {
                 caller
@@ -4104,24 +4131,44 @@ async fn handle_remote_job_command(
             output_file,
             no_verify_digest,
         } => {
-            let (resolved_token, relay_url) = resolve_remote_job(call_id)?;
+            let resolved = resolve_remote_job_full(call_id)?;
             let job_caller;
-            let caller = if !relay_url.is_empty() && relay_url != default_relay_url {
-                job_caller = CallerRelayClient::new(&relay_url);
+            let caller = if !resolved.relay_url.is_empty()
+                && resolved.relay_url != default_relay_url
+            {
+                job_caller = CallerRelayClient::try_new(&resolved.relay_url, allow_insecure_http)?;
                 &job_caller
             } else {
                 caller
             };
+            let conn =
+                resolve_local_connection(connections, resolved.client_instance_id.as_deref())?;
+            let local_grant = local_grant_from_saved_session(&conn).ok_or_else(|| {
+                BifrostError::Config(
+                    "saved connection is missing encrypted transport context for job stream decryption; reconnect required"
+                        .to_string(),
+                )
+            })?;
+            let base_transport = merge_transport_context(&conn, &local_grant)?;
+            let call_nonce = resolved.call_nonce.unwrap_or_else(|| call_id.to_string());
+            let job_transport = base_transport.with_call_nonce(&call_nonce);
             let prefs = StreamingPrefs {
                 stream: true,
                 output_file: output_file.as_ref().map(PathBuf::from),
                 resume_call_id: Some(call_id.clone()),
-                resume_relay_token: Some(resolved_token.clone()),
+                resume_relay_token: Some(resolved.relay_token.clone()),
                 no_verify_digest: *no_verify_digest,
                 interactive: false,
                 stdin: false,
             };
-            let result = run_streaming_dispatch(caller, call_id, &resolved_token, &prefs).await?;
+            let result = run_streaming_dispatch(
+                caller,
+                call_id,
+                &resolved.relay_token,
+                &job_transport,
+                &prefs,
+            )
+            .await?;
             if matches!(action, RemoteJobCommands::Watch { .. }) {
                 update_remote_job_status(call_id, "exited", Some(result.exit_code))?;
                 if result.exit_code != 0 {
@@ -5585,6 +5632,10 @@ struct CallerInfo {
     os_version: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     arch: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    caller_ephemeral_sig: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    ssh_auth_proof: Option<SshAuthProof>,
 }
 
 fn get_os_version() -> Option<String> {
@@ -5675,10 +5726,16 @@ struct SshConnectRequest {
     challenge_id: String,
     signature: String,
     timestamp: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    caller_pubkey: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     caller_info: Option<CallerInfo>,
     #[serde(skip_serializing_if = "Option::is_none")]
     caller_ephemeral_pub: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    caller_ephemeral_sig: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    ssh_auth_proof: Option<SshAuthProof>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -5706,6 +5763,10 @@ struct SshConnectResult {
     caller_ephemeral_pub: Option<String>,
     #[serde(default)]
     client_ephemeral_pub: Option<String>,
+    #[serde(default)]
+    client_long_term_pubkey: Option<String>,
+    #[serde(default)]
+    client_ephemeral_sig: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     shared_secret_encrypted: Option<String>,
     #[serde(default)]
@@ -5756,6 +5817,10 @@ struct GrantSummary {
     file_access: Option<String>,
     #[serde(default)]
     client_ephemeral_pub: Option<String>,
+    #[serde(default)]
+    client_long_term_pubkey: Option<String>,
+    #[serde(default)]
+    client_ephemeral_sig: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -5826,13 +5891,16 @@ struct RelayApiResponse<T> {
 }
 
 impl CallerRelayClient {
-    fn new(base_url: &str) -> Self {
+    fn try_new(base_url: &str, allow_insecure_http: bool) -> bifrost_core::Result<Self> {
+        let validated_url = validate_relay_url(base_url, allow_insecure_http)?;
         let http = remote_relay_reqwest_client_builder()
             .connect_timeout(Duration::from_secs(10))
             .timeout(Duration::from_secs(30))
             .redirect(reqwest::redirect::Policy::limited(5))
             .build()
-            .expect("failed to build caller http client");
+            .map_err(|e| {
+                BifrostError::Network(format!("failed to build caller http client: {e}"))
+            })?;
         let relay_headers = remote_relay_headers_from_env().unwrap_or_else(|error| {
             warn!(
                 env = REMOTE_RELAY_HEADERS_ENV,
@@ -5842,11 +5910,16 @@ impl CallerRelayClient {
             HeaderMap::new()
         });
 
-        Self {
+        Ok(Self {
             http,
-            base_url: base_url.trim_end_matches('/').to_string(),
+            base_url: validated_url,
             relay_headers,
-        }
+        })
+    }
+
+    #[cfg(test)]
+    fn new(base_url: &str) -> Self {
+        Self::try_new(base_url, false).expect("test relay url must be valid https or loopback http")
     }
 
     fn post(&self, url: &str) -> reqwest::RequestBuilder {
@@ -6030,11 +6103,11 @@ impl CallerRelayClient {
         pairing_id: &str,
         watch_token: &str,
     ) -> bifrost_core::Result<PairingWatchResult> {
+        // F-06: Pass watch_token exclusively via Authorization Bearer header so it
+        // never leaks into relay/proxy URL access logs or Referer headers.
         let url = format!(
-            "{}/v5/remote-invoke/pairings/{}/watch?watch_token={}",
-            self.base_url,
-            pairing_id,
-            urlencoding::encode(watch_token),
+            "{}/v5/remote-invoke/pairings/{}/watch",
+            self.base_url, pairing_id,
         );
 
         let sse_http = remote_relay_sse_reqwest_client_builder()
@@ -6044,6 +6117,7 @@ impl CallerRelayClient {
 
         let response = self
             .sse_get(&sse_http, &url)
+            .header("Authorization", format!("Bearer {watch_token}"))
             .send()
             .await
             .map_err(|e| BifrostError::Network(format!("watch pairing failed: {e}")))?;
@@ -6457,48 +6531,92 @@ impl CallerRelayClient {
         let mut event_name = String::new();
         let mut data_buf = String::new();
         let mut partial_line = String::new();
-        let mut result = CallResult::default();
         let mut stdout_parts: Vec<String> = Vec::new();
-        let mut seen_frame_seqs: HashSet<u64> = HashSet::new();
+        let mut next_expected_seq: u64 = 1;
+        let mut pending_frames: BTreeMap<u64, String> = BTreeMap::new();
+        let mut stdout_hasher = DigestContext::new(&SHA256);
+        let mut received_frame_count: u64 = 0;
+        let mut authenticated_exit: Option<EncryptedExitPayload> = None;
         let mut exit_received = false;
         let mut search_renderer = RemoteSearchRenderer::from_render_mode(render_mode);
+        let has_search_renderer = search_renderer.is_some();
         let stream_stdout = should_stream_remote_render(render_mode);
+        const MAX_PENDING_STDOUT_REORDER_FRAMES: usize = 2048;
+
+        let finalize_if_complete = |exit: &EncryptedExitPayload,
+                                    received_count: u64,
+                                    pending: &BTreeMap<u64, String>,
+                                    hasher: &DigestContext,
+                                    stdout_parts: &[String]|
+         -> bifrost_core::Result<Option<CallResult>> {
+            let total_frames = exit.total_frames.ok_or_else(|| {
+                BifrostError::Config(
+                    "encrypted exit payload missing total_frames; refusing unverified stream"
+                        .to_string(),
+                )
+            })?;
+            let expected_sha256 = exit.stdout_sha256.as_deref().ok_or_else(|| {
+                BifrostError::Config(
+                    "encrypted exit payload missing stdout_sha256; refusing unverified stream"
+                        .to_string(),
+                )
+            })?;
+            if received_count > total_frames || pending.keys().any(|&seq| seq > total_frames) {
+                return Err(BifrostError::Config(format!(
+                    "encrypted stdout frame count/seq exceeded authenticated total_frames ({total_frames})"
+                )));
+            }
+            if received_count < total_frames || !pending.is_empty() {
+                return Ok(None);
+            }
+            let actual_digest = hasher.clone().finish();
+            let actual_sha256 = hex_lower(actual_digest.as_ref());
+            if !actual_sha256.eq_ignore_ascii_case(expected_sha256) {
+                return Err(BifrostError::Config(format!(
+                    "encrypted stdout SHA-256 mismatch (expected {expected_sha256}, got {actual_sha256}); possible truncation or tampering"
+                )));
+            }
+            let stdout = if !stream_stdout && !has_search_renderer {
+                Some(stdout_parts.join(""))
+            } else {
+                None
+            };
+            Ok(Some(CallResult {
+                exit_code: exit.exit_code,
+                stdout,
+                stderr: exit.stderr.clone().filter(|s| !s.is_empty()),
+                duration_ms: exit.duration_ms,
+                cancelled: false,
+            }))
+        };
 
         loop {
             tokio::select! {
                 _ = &mut timeout => {
-                    if exit_received {
-                        debug!("grace timeout after exit, no late frame arrived");
-                        if !stream_stdout {
-                            result.stdout = Some(stdout_parts.join(""));
+                    if let Some(exit) = authenticated_exit.as_ref() {
+                        if let Some(completed) = finalize_if_complete(
+                            exit,
+                            received_frame_count,
+                            &pending_frames,
+                            &stdout_hasher,
+                            &stdout_parts,
+                        )? {
+                            return Ok(completed);
                         }
-                        return Ok(result);
+                        return Err(BifrostError::Config(format!(
+                            "encrypted stdout stream truncated: received {} of {} expected frames before grace timeout",
+                            received_frame_count,
+                            exit.total_frames.unwrap_or(0)
+                        )));
                     }
-                    warn!("call events timed out");
-                    if !stream_stdout && stdout_parts.is_empty() {
-                        return Err(BifrostError::Config(remote_call_idle_timeout_message(timeout_secs)));
-                    }
-                    eprintln!(
-                        "  {} {}",
-                        "→".bright_yellow(),
-                        remote_call_idle_timeout_message(timeout_secs).bright_yellow()
-                    );
-                    if !stream_stdout {
-                        result.stdout = Some(stdout_parts.join(""));
-                    }
-                    return Ok(result);
+                    warn!("call events timed out before authenticated exit");
+                    return Err(BifrostError::Config(remote_call_idle_timeout_message(timeout_secs)));
                 }
                 chunk = stream.next() => {
                     match chunk {
                         Some(Ok(bytes)) => {
                             let text = String::from_utf8_lossy(&bytes);
                             partial_line.push_str(&text);
-                            // PR #5a: reset idle deadline on each received chunk.
-                            // Phase 6 (review fix): the should_reset_idle_deadline_on_chunk
-                            // helper expresses the post-exit-grace contract as a pure fn
-                            // that is unit-testable; keep the 3s grace authoritative and
-                            // do NOT let late stream_frame chunks / keep-alives seed it
-                            // back to the 300s idle window.
                             if should_reset_idle_deadline_on_chunk(exit_received) {
                                 timeout.as_mut().reset(tokio::time::Instant::now() + idle);
                             }
@@ -6512,132 +6630,139 @@ impl CallerRelayClient {
                                         debug!(event = %event_name, "call event");
                                         match event_name.as_str() {
                                             "frame" => {
-                                                if let Ok(v) = serde_json::from_str::<Value>(&data_buf) {
-                                                    if let Some(envelope_json) = v.get("envelope_json").and_then(|e| e.as_str()) {
-                                                        if let Ok(envelope) = serde_json::from_str::<Value>(envelope_json) {
-                                                            let seq = envelope.get("seq").and_then(|s| s.as_u64()).unwrap_or(0);
-                                                            if seen_frame_seqs.insert(seq) {
-                                                                let chunk = decrypt_frame_chunk(transport, call_id, &envelope)?;
-                                                                if !chunk.is_empty() {
-                                                                    if let Some(renderer) = search_renderer.as_mut() {
-                                                                        renderer.consume_chunk(&chunk)?;
-                                                                    } else if stream_stdout {
-                                                                        print!("{chunk}");
-                                                                        std::io::stdout().flush().ok();
-                                                                    } else {
-                                                                        stdout_parts.push(chunk);
-                                                                    }
-                                                                }
+                                                let v = serde_json::from_str::<Value>(&data_buf).map_err(|e| {
+                                                    BifrostError::Config(format!("invalid frame SSE event JSON: {e}"))
+                                                })?;
+                                                let envelope_json = v
+                                                    .get("envelope_json")
+                                                    .and_then(|e| e.as_str())
+                                                    .ok_or_else(|| {
+                                                        BifrostError::Config(
+                                                            "frame event missing envelope_json; refusing plaintext fallback".to_string(),
+                                                        )
+                                                    })?;
+                                                let envelope = serde_json::from_str::<Value>(envelope_json).map_err(|e| {
+                                                    BifrostError::Config(format!("invalid frame envelope_json: {e}"))
+                                                })?;
+                                                let (seq, chunk) = decrypt_frame_chunk(transport, call_id, &envelope)?;
+                                                if seq < next_expected_seq || pending_frames.contains_key(&seq) {
+                                                    debug!(seq = seq, "skipping already-authenticated duplicate frame");
+                                                } else {
+                                                    if pending_frames.len() >= MAX_PENDING_STDOUT_REORDER_FRAMES {
+                                                        return Err(BifrostError::Config(
+                                                            "stdout reorder buffer overflow while waiting for missing sequence number".to_string(),
+                                                        ));
+                                                    }
+                                                    pending_frames.insert(seq, chunk);
+                                                    while let Some(ordered_chunk) = pending_frames.remove(&next_expected_seq) {
+                                                        stdout_hasher.update(ordered_chunk.as_bytes());
+                                                        received_frame_count = received_frame_count.saturating_add(1);
+                                                        next_expected_seq = next_expected_seq.saturating_add(1);
+                                                        if !ordered_chunk.is_empty() {
+                                                            if let Some(renderer) = search_renderer.as_mut() {
+                                                                renderer.consume_chunk(&ordered_chunk)?;
+                                                            } else if stream_stdout {
+                                                                print!("{ordered_chunk}");
+                                                                std::io::stdout().flush().ok();
                                                             } else {
-                                                                debug!(seq = seq, "skipping duplicate frame");
+                                                                stdout_parts.push(ordered_chunk);
                                                             }
-                                                        }
-                                                    } else if let Some(ct) = v.get("ciphertext").and_then(|c| c.as_str()) {
-                                                        if let Some(renderer) = search_renderer.as_mut() {
-                                                            renderer.consume_chunk(ct)?;
-                                                        } else if stream_stdout {
-                                                            print!("{ct}");
-                                                            std::io::stdout().flush().ok();
-                                                        } else {
-                                                            stdout_parts.push(ct.to_string());
                                                         }
                                                     }
                                                 }
-                                                if exit_received {
-                                                    // Phase 6 (review fix): do NOT re-arm the 3s grace
-                                                    // sleep on every late frame. The grace deadline is
-                                                    // set exactly once when `exit_received` flips true;
-                                                    // otherwise a post-exit stream_frame cadence tighter
-                                                    // than 3s keeps the loop alive indefinitely and the
-                                                    // caller never returns after the remote has finished.
+                                                if let Some(exit) = authenticated_exit.as_ref() {
+                                                    if let Some(completed) = finalize_if_complete(
+                                                        exit,
+                                                        received_frame_count,
+                                                        &pending_frames,
+                                                        &stdout_hasher,
+                                                        &stdout_parts,
+                                                    )? {
+                                                        return Ok(completed);
+                                                    }
                                                     debug!("late frame after exit; ignoring grace extension");
                                                 }
                                             }
                                             "exit" => {
-                                                if let Ok(v) = serde_json::from_str::<Value>(&data_buf) {
-                                                    if let Some(exit_payload) = v
-                                                        .get("exit_encrypted")
-                                                        .cloned()
-                                                        .and_then(|value| serde_json::from_value::<EncryptedPayload>(value).ok())
-                                                    {
-                                                        let decrypted = decrypt_exit_payload(transport, call_id, &exit_payload)?;
-                                                        result.exit_code = decrypted.exit_code;
-                                                        result.duration_ms = decrypted.duration_ms;
-                                                        result.stderr = decrypted.stderr.filter(|s| !s.is_empty());
-                                                    } else {
-                                                        result.exit_code = v.get("exit_code")
-                                                            .and_then(|c| c.as_i64())
-                                                            .unwrap_or(0) as i32;
-                                                        result.duration_ms = v.get("duration_ms")
-                                                            .and_then(|d| d.as_u64());
-                                                        result.stderr = v.get("stderr")
-                                                            .and_then(|s| s.as_str())
-                                                            .filter(|s| !s.is_empty())
-                                                            .map(|s| s.to_string());
-                                                    }
+                                                let v = serde_json::from_str::<Value>(&data_buf).map_err(|e| {
+                                                    BifrostError::Config(format!("invalid exit SSE event JSON: {e}"))
+                                                })?;
+                                                let exit_payload = v
+                                                    .get("exit_encrypted")
+                                                    .cloned()
+                                                    .filter(|value| !value.is_null())
+                                                    .map(serde_json::from_value::<EncryptedPayload>)
+                                                    .transpose()
+                                                    .map_err(|e| {
+                                                        BifrostError::Config(format!("invalid exit_encrypted payload: {e}"))
+                                                    })?;
+                                                let Some(exit_payload) = exit_payload else {
+                                                    // F-04 Fail-Closed: NEVER accept an unencrypted exit event
+                                                    // as a trusted command result. Surface as a transport error.
+                                                    let relay_stderr = v
+                                                        .get("stderr")
+                                                        .and_then(|s| s.as_str())
+                                                        .map(str::trim)
+                                                        .filter(|s| !s.is_empty())
+                                                        .unwrap_or("missing exit_encrypted");
+                                                    return Err(BifrostError::Network(format!(
+                                                        "unauthenticated exit event from relay (refusing plaintext fallback): {relay_stderr}"
+                                                    )));
+                                                };
+                                                let decrypted = decrypt_exit_payload(transport, call_id, &exit_payload)?;
+                                                if let Some(completed) = finalize_if_complete(
+                                                    &decrypted,
+                                                    received_frame_count,
+                                                    &pending_frames,
+                                                    &stdout_hasher,
+                                                    &stdout_parts,
+                                                )? {
+                                                    return Ok(completed);
                                                 }
-                                                if !stream_stdout && !stdout_parts.is_empty() {
-                                                    result.stdout = Some(stdout_parts.join(""));
-                                                    return Ok(result);
+                                                authenticated_exit = Some(decrypted);
+                                                if !exit_received {
+                                                    debug!("exit received before all frames arrived, waiting up to 3s for delayed frames");
+                                                    exit_received = true;
+                                                    timeout = Box::pin(tokio::time::sleep(Duration::from_secs(3)));
                                                 }
-                                                // Consuming renderer (search/traffic) drains frames
-                                                // directly into renderer state, so stdout_parts is
-                                                // empty at exit-time. Treat exit as terminal here —
-                                                // the "delayed frame" grace path is for the raw
-                                                // stdout-buffering case and risks holding the idle
-                                                // timer open forever under post-exit stream_frame
-                                                // races + 30s relay keep-alives.
-                                                if !stream_stdout && search_renderer.is_some() {
-                                                    return Ok(result);
-                                                }
-                                                debug!("exit received with empty stdout, waiting for delayed frame");
-                                                exit_received = true;
-                                                timeout = Box::pin(tokio::time::sleep(Duration::from_secs(3)));
                                             }
                                             "error" => {
                                                 if exit_received {
-                                                    // Phase 6 (review fix): after a terminal exit,
-                                                    // a trailing `error` event from the relay (most
-                                                    // commonly a harmless race against the exit
-                                                    // finalize) must not overwrite the captured exit
-                                                    // code back to -1. Ignore and keep waiting for
-                                                    // the grace deadline or stream close.
                                                     debug!("ignoring post-exit error event");
                                                 } else {
-                                                    if let Ok(v) = serde_json::from_str::<Value>(&data_buf) {
-                                                        let msg = v.get("message")
-                                                            .or_else(|| v.get("error"))
-                                                            .and_then(|m| m.as_str())
-                                                            .unwrap_or("unknown error");
-                                                        error!(error = %msg, "call error from relay");
-                                                        result.exit_code = -1;
-                                                        result.stderr = Some(msg.to_string());
-                                                    }
-                                                    if !stream_stdout {
-                                                        result.stdout = Some(stdout_parts.join(""));
-                                                    }
-                                                    return Ok(result);
+                                                    let msg = serde_json::from_str::<Value>(&data_buf)
+                                                        .ok()
+                                                        .and_then(|v| {
+                                                            v.get("message")
+                                                                .or_else(|| v.get("error"))
+                                                                .and_then(|m| m.as_str())
+                                                                .map(str::to_string)
+                                                        })
+                                                        .unwrap_or_else(|| "unknown relay error".to_string());
+                                                    error!(error = %msg, "call error from relay");
+                                                    return Err(BifrostError::Network(format!(
+                                                        "relay call error: {msg}"
+                                                    )));
                                                 }
                                             }
                                             "status" => {
                                                 if exit_received {
-                                                    // Phase 6 (review fix): a trailing status event
-                                                    // after the exit has been observed must not flip
-                                                    // exit_code to 130 / cancelled=true. This can
-                                                    // happen when the caller cancels late and the
-                                                    // relay finalizes the status after exit has
-                                                    // already landed.
                                                     debug!("ignoring post-exit status event");
                                                 } else if let Ok(v) = serde_json::from_str::<Value>(&data_buf) {
                                                     if let Some(status) = parse_call_terminal_status(&v) {
                                                         if status == "cancelled" {
-                                                            result.exit_code = 130;
-                                                            result.stderr = Some("remote call cancelled by caller".to_string());
-                                                            result.cancelled = true;
-                                                            if !stream_stdout {
-                                                                result.stdout = Some(stdout_parts.join(""));
-                                                            }
-                                                            return Ok(result);
+                                                            let stdout = if !stream_stdout && search_renderer.is_none() {
+                                                                Some(stdout_parts.join(""))
+                                                            } else {
+                                                                None
+                                                            };
+                                                            return Ok(CallResult {
+                                                                exit_code: 130,
+                                                                stdout,
+                                                                stderr: Some("remote call cancelled by caller".to_string()),
+                                                                duration_ms: None,
+                                                                cancelled: true,
+                                                            });
                                                         }
                                                     }
                                                 }
@@ -6664,10 +6789,25 @@ impl CallerRelayClient {
                         }
                         None => {
                             debug!("call events stream closed");
-                            if !stream_stdout {
-                                result.stdout = Some(stdout_parts.join(""));
+                            if let Some(exit) = authenticated_exit.as_ref() {
+                                if let Some(completed) = finalize_if_complete(
+                                    exit,
+                                    received_frame_count,
+                                    &pending_frames,
+                                    &stdout_hasher,
+                                    &stdout_parts,
+                                )? {
+                                    return Ok(completed);
+                                }
+                                return Err(BifrostError::Config(format!(
+                                    "encrypted stdout stream closed early: received {} of {} expected frames",
+                                    received_frame_count,
+                                    exit.total_frames.unwrap_or(0)
+                                )));
                             }
-                            return Ok(result);
+                            return Err(BifrostError::Network(
+                                "call events stream closed before receiving authenticated exit_encrypted".to_string(),
+                            ));
                         }
                     }
                 }
@@ -6675,22 +6815,11 @@ impl CallerRelayClient {
         }
     }
 
-    /// PR #5d-2: streaming variant of subscribe_call_events that routes
-    /// recognised StreamFrame-shaped payloads through CallerStreamState
-    /// and surfaces a structured outcome so the dispatcher can implement an
-    /// outer reconnect-with-offset loop.
-    ///
-    /// Legacy envelope payloads (envelope_json / ciphertext) are NOT handled
-    /// here; callers should fall back to `subscribe_call_events` when the
-    /// remote does not yet emit StreamFrames. Detection is strict via
-    /// `parse_stream_frame_from_sse_data`.
-    ///
-    /// The `resume_from` parameter, when Some, pre-positions the state
-    /// machine heads so duplicate bytes across a reconnect are deduped.
     async fn subscribe_call_events_streaming<W: std::io::Write, E: std::io::Write>(
         &self,
         call_id: &str,
         relay_token: &str,
+        transport: &OpenCallTransportContext,
         state: &mut CallerStreamState<W, E>,
         resume_from: Option<(u64, u64)>,
         timeout_secs: u64,
@@ -6758,29 +6887,28 @@ impl CallerRelayClient {
                                 if line.is_empty() {
                                     if !event_name.is_empty() && !data_buf.is_empty() {
                                         if event_name == "stream_frame" {
-                                            if let Some(frame) = parse_stream_frame_from_sse_data(&data_buf) {
-                                                match state.feed(&frame).map_err(|e| BifrostError::Config(format!("stream ingest error: {e:?}")))? {
-                                                    StreamDecision::Continue => {}
-                                                    StreamDecision::ReconnectAt { stdout_offset, stderr_offset, reason } => {
-                                                        return Ok(StreamingSubscriptionOutcome::ReconnectNeeded {
-                                                            stdout_offset,
-                                                            stderr_offset,
-                                                            reason,
-                                                        });
-                                                    }
-                                                    StreamDecision::Done { exit_code, duration_ms, digest_ok, .. } => {
-                                                        return Ok(StreamingSubscriptionOutcome::Completed {
-                                                            exit_code,
-                                                            duration_ms: Some(duration_ms),
-                                                            digest_ok,
-                                                        });
-                                                    }
-                                                    StreamDecision::Error { code, message } => {
-                                                        return Ok(StreamingSubscriptionOutcome::ErrorFrame { code, message });
-                                                    }
+                                            // F-02 Fail-Closed: every stream_frame MUST be an E2EE v3
+                                            // AEAD EncryptedEnvelope. Plaintext StreamFrame JSON is rejected.
+                                            let frame = decrypt_stream_frame_envelope(transport, call_id, &data_buf)?;
+                                            match state.feed(&frame).map_err(|e| BifrostError::Config(format!("stream ingest error: {e:?}")))? {
+                                                StreamDecision::Continue => {}
+                                                StreamDecision::ReconnectAt { stdout_offset, stderr_offset, reason } => {
+                                                    return Ok(StreamingSubscriptionOutcome::ReconnectNeeded {
+                                                        stdout_offset,
+                                                        stderr_offset,
+                                                        reason,
+                                                    });
                                                 }
-                                            } else {
-                                                debug!("streaming path saw non-StreamFrame frame payload; ignoring");
+                                                StreamDecision::Done { exit_code, duration_ms, digest_ok, .. } => {
+                                                    return Ok(StreamingSubscriptionOutcome::Completed {
+                                                        exit_code,
+                                                        duration_ms: Some(duration_ms),
+                                                        digest_ok,
+                                                    });
+                                                }
+                                                StreamDecision::Error { code, message } => {
+                                                    return Ok(StreamingSubscriptionOutcome::ErrorFrame { code, message });
+                                                }
                                             }
                                         } else if event_name == "status" {
                                             if let Ok(v) = serde_json::from_str::<Value>(&data_buf) {
@@ -6791,28 +6919,59 @@ impl CallerRelayClient {
                                                 }
                                             }
                                         } else if event_name == "exit" {
-                                            // PR E: relay pushes the terminal `exit` event when the target
-                                            // finishes executing. Treat it as a Completed outcome so the
-                                            // streaming caller loop can terminate rather than entering an
-                                            // infinite reconnect loop waiting for a Done frame that worker
-                                            // never emits today.
-                                            //
-                                            // PR review fix: mark digest_ok=false so the outer dispatcher
-                                            // does not silently mask a missing digest check when
-                                            // --no-verify-digest is not set. A warn! documents the
-                                            // downgrade for operators.
-                                            if let Ok(v) = serde_json::from_str::<Value>(&data_buf) {
-                                                let exit_code = v.get("exit_code").and_then(|x| x.as_i64()).unwrap_or(0) as i32;
-                                                let duration_ms = v.get("duration_ms").and_then(|x| x.as_u64());
-                                                if state.digest_verification_enabled() {
-                                                    warn!("streaming subscribe ended on legacy exit event; digest not verified");
-                                                }
-                                                return Ok(StreamingSubscriptionOutcome::Completed {
-                                                    exit_code,
-                                                    duration_ms,
-                                                    digest_ok: !state.digest_verification_enabled(),
-                                                });
+                                            // F-04 Fail-Closed: require authenticated `exit_encrypted` on streaming path too.
+                                            let v = serde_json::from_str::<Value>(&data_buf).map_err(|e| {
+                                                BifrostError::Config(format!("invalid exit SSE event JSON: {e}"))
+                                            })?;
+                                            let exit_payload = v
+                                                .get("exit_encrypted")
+                                                .cloned()
+                                                .filter(|value| !value.is_null())
+                                                .map(serde_json::from_value::<EncryptedPayload>)
+                                                .transpose()
+                                                .map_err(|e| {
+                                                    BifrostError::Config(format!("invalid exit_encrypted payload: {e}"))
+                                                })?;
+                                            let Some(exit_payload) = exit_payload else {
+                                                let relay_stderr = v
+                                                    .get("stderr")
+                                                    .and_then(|s| s.as_str())
+                                                    .map(str::trim)
+                                                    .filter(|s| !s.is_empty())
+                                                    .unwrap_or("missing exit_encrypted");
+                                                return Err(BifrostError::Network(format!(
+                                                    "unauthenticated exit event on streaming channel (refusing plaintext fallback): {relay_stderr}"
+                                                )));
+                                            };
+                                            let decrypted = decrypt_exit_payload(transport, call_id, &exit_payload)?;
+                                            if let Some(ref stderr_text) = decrypted.stderr {
+                                                let _ = state.write_exit_stderr(stderr_text);
                                             }
+                                            let digest_ok = if !state.digest_verification_enabled() {
+                                                true
+                                            } else if let Some(expected_stdout_sha) =
+                                                decrypted.stdout_sha256.as_deref()
+                                            {
+                                                let actual_stdout_sha = state.stdout_sha256_hex();
+                                                let matched = actual_stdout_sha
+                                                    .eq_ignore_ascii_case(expected_stdout_sha);
+                                                if !matched {
+                                                    warn!(
+                                                        expected = %expected_stdout_sha,
+                                                        actual = %actual_stdout_sha,
+                                                        "streaming exit_encrypted stdout SHA-256 mismatch"
+                                                    );
+                                                }
+                                                matched
+                                            } else {
+                                                warn!("streaming subscribe ended on exit_encrypted without stdout_sha256; digest not verified");
+                                                false
+                                            };
+                                            return Ok(StreamingSubscriptionOutcome::Completed {
+                                                exit_code: decrypted.exit_code,
+                                                duration_ms: decrypted.duration_ms,
+                                                digest_ok,
+                                            });
                                         }
                                     }
                                     event_name.clear();
@@ -7395,6 +7554,7 @@ async fn run_streaming_dispatch(
     caller: &CallerRelayClient,
     call_id: &str,
     relay_token: &str,
+    transport: &OpenCallTransportContext,
     prefs: &StreamingPrefs,
 ) -> bifrost_core::Result<CallResult> {
     let stdout_sink: Box<dyn std::io::Write + Send> = match prefs.output_file.as_ref() {
@@ -7434,6 +7594,7 @@ async fn run_streaming_dispatch(
             .subscribe_call_events_streaming(
                 call_id,
                 relay_token,
+                transport,
                 &mut state,
                 resume_from,
                 CALL_EVENT_TIMEOUT_SECS,
@@ -7499,6 +7660,29 @@ async fn run_streaming_dispatch(
                         .await
                     {
                         Ok(Some(status)) => {
+                            if status.status == "cancelled" {
+                                if let Err(e) = state.finish() {
+                                    return Err(BifrostError::Network(format!(
+                                        "flush output sinks on completion: {e}"
+                                    )));
+                                }
+                                return Ok(CallResult {
+                                    exit_code: 130,
+                                    stdout: None,
+                                    stderr: Some("remote call cancelled by caller".to_string()),
+                                    duration_ms: status.duration_ms,
+                                    cancelled: true,
+                                });
+                            }
+                            if verify_digest {
+                                // F-04 Fail-Closed: never trust an unauthenticated
+                                // plaintext relay `/status` response as a verified
+                                // command completion unless `--no-verify-digest` was
+                                // explicitly passed by the operator.
+                                return Err(BifrostError::Network(
+                                    "remote call ended without receiving an authenticated encrypted Done/exit_encrypted frame; refusing unauthenticated relay terminal status (re-run or pass --no-verify-digest only when inspecting an already-finished job)".to_string(),
+                                ));
+                            }
                             if let Err(e) = state.finish() {
                                 return Err(BifrostError::Network(format!(
                                     "flush output sinks on completion: {e}"
@@ -7513,7 +7697,7 @@ async fn run_streaming_dispatch(
                                 stdout: None,
                                 stderr: None,
                                 duration_ms: status.duration_ms,
-                                cancelled: status.status == "cancelled",
+                                cancelled: false,
                             });
                         }
                         Ok(None) => {
@@ -7648,6 +7832,9 @@ mod tests {
             shared_secret_encrypted: None,
             grant_session_token: None,
             grant_session_expires_at: Some("2099-01-01T00:00:00Z".to_string()),
+            caller_long_term_fp: None,
+            peer_binding_fp: None,
+            client_long_term_fp: None,
         }
     }
 
@@ -7690,47 +7877,22 @@ mod tests {
 
     fn decrypt_remote_command_for_test(
         payload: &EncryptedPayload,
-        shared_secret: &[u8],
-        grant_id: &str,
-        caller_ephemeral_pub: &str,
-        client_ephemeral_pub: &str,
+        transport: &OpenCallTransportContext,
         command_kind: CommandKind,
-    ) -> CommandEnvelope {
-        let key_bytes = derive_open_call_key(
-            shared_secret,
-            grant_id,
-            caller_ephemeral_pub,
-            client_ephemeral_pub,
-            command_kind,
+    ) -> admin_types::RemoteCommand {
+        admin_types::decrypt_open_call_command_v3(
+            payload,
+            &transport.shared_secret,
+            &transport.caller_ephemeral_pub,
+            &transport.client_ephemeral_pub,
+            &transport.client_instance_id,
+            command_kind.to_admin_kind(),
+            &transport.caller_long_term_fp,
+            &transport.peer_binding_fp,
+            now_millis(),
         )
-        .expect("derive key");
-        let unbound =
-            UnboundKey::new(&CHACHA20_POLY1305, &key_bytes).expect("build decryption key");
-        let key = LessSafeKey::new(unbound);
-        let nonce_raw = base64::engine::general_purpose::STANDARD
-            .decode(&payload.nonce)
-            .expect("decode nonce");
-        let nonce: [u8; NONCE_LEN] = nonce_raw.try_into().expect("nonce length");
-        let mut sealed = base64::engine::general_purpose::STANDARD
-            .decode(&payload.ciphertext)
-            .expect("decode ciphertext");
-        sealed.extend(
-            base64::engine::general_purpose::STANDARD
-                .decode(&payload.tag)
-                .expect("decode tag"),
-        );
-        let plaintext = key
-            .open_in_place(
-                Nonce::assume_unique_for_key(nonce),
-                Aad::from(
-                    serde_json::to_vec(payload.aad.as_ref().expect("payload aad"))
-                        .expect("serialize aad")
-                        .as_slice(),
-                ),
-                &mut sealed,
-            )
-            .expect("decrypt payload");
-        serde_json::from_slice(plaintext).expect("parse command envelope")
+        .expect("decrypt v3 command")
+        .command
     }
 
     #[test]
@@ -8695,11 +8857,15 @@ mod tests {
     }
 
     #[test]
-    fn test_encrypt_remote_command_uses_encrypted_only_payload() {
+    fn test_encrypt_remote_command_uses_encrypted_only_payload_and_random_nonce() {
         let transport = OpenCallTransportContext {
+            client_instance_id: "client-123".to_string(),
             caller_ephemeral_pub: "caller-epk".to_string(),
             client_ephemeral_pub: "client-epk".to_string(),
             shared_secret: b"01234567890123456789012345678901".to_vec(),
+            caller_long_term_fp: "sha256:caller-fp".to_string(),
+            peer_binding_fp: String::new(),
+            caller_call_nonce: "call-nonce-000000000123".to_string(),
         };
         let command = BuiltRemoteCommand {
             kind: CommandKind::QueryReadonly,
@@ -8712,20 +8878,29 @@ mod tests {
             streaming_prefs: None,
         };
 
-        let payload = encrypt_remote_command("call-123", &command, "grant-123", &transport)
-            .expect("encrypt command");
+        let payload1 =
+            encrypt_remote_command("call-nonce-000000000123", &command, "grant-123", &transport)
+                .expect("encrypt command 1");
+        let payload2 =
+            encrypt_remote_command("call-nonce-000000000124", &command, "grant-123", &transport)
+                .expect("encrypt command 2");
 
-        assert_eq!(payload.version, ENCRYPTED_OPEN_CALL_VERSION);
-        assert_eq!(payload.aad.as_ref().unwrap().call_id, "call-123");
-        let decrypted = decrypt_remote_command_for_test(
-            &payload,
-            &transport.shared_secret,
-            "grant-123",
-            &transport.caller_ephemeral_pub,
-            &transport.client_ephemeral_pub,
-            CommandKind::QueryReadonly,
+        assert_eq!(payload1.version, E2EE_PROTOCOL_VERSION);
+        assert_eq!(
+            payload1.aad.as_ref().unwrap().call_id,
+            "call-nonce-000000000123"
         );
-        assert_eq!(decrypted.kind, "query.readonly");
+        // F-01: two open_call encryptions MUST use distinct non-zero random nonces.
+        assert_ne!(payload1.nonce, payload2.nonce);
+        let decoded_nonce = base64::engine::general_purpose::STANDARD
+            .decode(&payload1.nonce)
+            .expect("decode nonce");
+        assert_eq!(decoded_nonce.len(), 12);
+        assert_ne!(decoded_nonce, vec![0u8; 12]);
+
+        let decrypted =
+            decrypt_remote_command_for_test(&payload1, &transport, CommandKind::QueryReadonly);
+        assert_eq!(decrypted.kind, admin_types::CommandKind::QueryReadonly);
         assert_eq!(decrypted.command, "status");
         assert_eq!(decrypted.args_json, None);
         assert_eq!(decrypted.query, None);
@@ -8734,9 +8909,13 @@ mod tests {
     #[test]
     fn test_encrypt_remote_command_includes_shell_exec_fields() {
         let transport = OpenCallTransportContext {
+            client_instance_id: "client-shell".to_string(),
             caller_ephemeral_pub: "caller-epk".to_string(),
             client_ephemeral_pub: "client-epk".to_string(),
             shared_secret: b"01234567890123456789012345678901".to_vec(),
+            caller_long_term_fp: "sha256:caller-fp".to_string(),
+            peer_binding_fp: String::new(),
+            caller_call_nonce: "call-shell-nonce-000001".to_string(),
         };
 
         let shell_exec = ShellExecPayload {
@@ -8769,20 +8948,18 @@ mod tests {
             streaming_prefs: None,
         };
 
-        let payload = encrypt_remote_command("call-shell", &command, "grant-123", &transport)
-            .expect("encrypt command");
+        let payload =
+            encrypt_remote_command("call-shell-nonce-000001", &command, "grant-123", &transport)
+                .expect("encrypt command");
 
-        let decrypted = decrypt_remote_command_for_test(
-            &payload,
-            &transport.shared_secret,
-            "grant-123",
-            &transport.caller_ephemeral_pub,
-            &transport.client_ephemeral_pub,
-            CommandKind::ShellExec,
-        );
-        assert_eq!(decrypted.kind, "shell.exec");
+        let decrypted =
+            decrypt_remote_command_for_test(&payload, &transport, CommandKind::ShellExec);
+        assert_eq!(decrypted.kind, admin_types::CommandKind::ShellExec);
         assert_eq!(decrypted.command, "./deploy.sh");
-        assert_eq!(decrypted.exec_mode.as_deref(), Some("argv_exec"));
+        assert_eq!(
+            decrypted.exec_mode,
+            Some(admin_types::ShellExecMode::ArgvExec)
+        );
         assert_eq!(
             decrypted.argv,
             Some(vec![
@@ -8806,13 +8983,11 @@ mod tests {
             client_instance_id: "client-1".to_string(),
             command_summary: OpenCallCommandSummary {
                 command_preview: "traffic.get".to_string(),
-                masked_args_json: Some(
-                    r#"{"id":"REQ-1","request_body":true,"response_body":true}"#.to_string(),
-                ),
+                masked_args_json: None,
             },
             command_kind: CommandKind::QueryReadonly,
             command_encrypted: EncryptedPayload {
-                version: ENCRYPTED_OPEN_CALL_VERSION,
+                version: E2EE_PROTOCOL_VERSION,
                 nonce: "nonce".to_string(),
                 ciphertext: "ciphertext".to_string(),
                 tag: "tag".to_string(),
@@ -8828,19 +9003,17 @@ mod tests {
         assert!(json.get("caller_fingerprint").is_none());
         assert!(json.get("command").is_none());
         assert_eq!(json["command_summary"]["command_preview"], "traffic.get");
-        assert_eq!(
-            json["command_summary"]["masked_args_json"],
-            r#"{"id":"REQ-1","request_body":true,"response_body":true}"#
-        );
+        assert!(json["command_summary"].get("masked_args_json").is_none());
     }
 
     #[test]
-    fn test_build_open_call_command_summary_uses_label_and_args_json() {
+    fn test_build_open_call_command_summary_strips_plaintext_args_json() {
+        // F-02: args_json must NEVER be sent in plaintext command_summary.masked_args_json.
         let command = BuiltRemoteCommand {
-            kind: CommandKind::QueryReadonly,
-            label: "traffic.list".to_string(),
-            command: Some("traffic.list".to_string()),
-            args_json: Some(r#"{"limit":7,"host":"127.0.0.1"}"#.to_string()),
+            kind: CommandKind::File,
+            label: "upload commit /etc/secret.key".to_string(),
+            command: Some("file.upload_small".to_string()),
+            args_json: Some(r#"{"path":"/etc/secret.key","chunk_b64":"c2VjcmV0"}"#.to_string()),
             query: None,
             shell_exec: None,
             render: RemoteRenderMode::Raw,
@@ -8848,11 +9021,8 @@ mod tests {
         };
 
         let summary = build_open_call_command_summary(&command);
-        assert_eq!(summary.command_preview, "traffic.list");
-        assert_eq!(
-            summary.masked_args_json.as_deref(),
-            Some(r#"{"limit":7,"host":"127.0.0.1"}"#)
-        );
+        assert_eq!(summary.command_preview, "file.upload_small");
+        assert!(summary.masked_args_json.is_none());
     }
 
     #[test]
@@ -8876,6 +9046,9 @@ mod tests {
             shared_secret_encrypted: None,
             grant_session_token: None,
             grant_session_expires_at: None,
+            caller_long_term_fp: None,
+            peer_binding_fp: None,
+            client_long_term_fp: None,
         };
         let grant = GrantInfo {
             grant_id: "grant-1".to_string(),
@@ -8919,6 +9092,9 @@ mod tests {
                     encrypt_grant_session_token("session-token").expect("encrypt grant session"),
                 ),
                 grant_session_expires_at: Some("2099-01-01T00:00:00Z".to_string()),
+                caller_long_term_fp: None,
+                peer_binding_fp: None,
+                client_long_term_fp: None,
             };
             let relay_grant = GrantInfo {
                 grant_id: "relay-grant".to_string(),
@@ -8969,6 +9145,9 @@ mod tests {
                     encrypt_grant_session_token("session-token").expect("encrypt grant session"),
                 ),
                 grant_session_expires_at: Some("2099-01-01T00:00:00Z".to_string()),
+                caller_long_term_fp: None,
+                peer_binding_fp: None,
+                client_long_term_fp: None,
             };
             let relay_grant = GrantInfo {
                 grant_id: "relay-grant".to_string(),
@@ -9015,6 +9194,9 @@ mod tests {
                         encrypt_grant_session_token("session-old").expect("encrypt grant session"),
                     ),
                     grant_session_expires_at: Some("2099-01-01T00:00:00Z".to_string()),
+                    caller_long_term_fp: None,
+                    peer_binding_fp: None,
+                    client_long_term_fp: None,
                 },
                 LocalConnection {
                     client_instance_id: "client-2".to_string(),
@@ -9038,6 +9220,9 @@ mod tests {
                             .expect("encrypt grant session"),
                     ),
                     grant_session_expires_at: Some("2099-01-01T00:00:00Z".to_string()),
+                    caller_long_term_fp: None,
+                    peer_binding_fp: None,
+                    client_long_term_fp: None,
                 },
             ];
 
@@ -9064,6 +9249,9 @@ mod tests {
                         encrypt_grant_session_token("session-new").expect("encrypt grant session"),
                     ),
                     grant_session_expires_at: Some("2099-01-01T00:00:00Z".to_string()),
+                    caller_long_term_fp: None,
+                    peer_binding_fp: None,
+                    client_long_term_fp: None,
                 },
             );
 
@@ -9868,6 +10056,9 @@ mod coverage_boost {
             shared_secret_encrypted: None,
             grant_session_token: None,
             grant_session_expires_at: Some("2099-01-01T00:00:00Z".to_string()),
+            caller_long_term_fp: None,
+            peer_binding_fp: None,
+            client_long_term_fp: None,
         }
     }
 
@@ -9890,35 +10081,21 @@ mod coverage_boost {
             command_preview: Some("cargo test".to_string()),
             status: "running".to_string(),
             exit_code: None,
+            call_nonce: Some("job-call-nonce-0000000001".to_string()),
             created_at: 10,
             updated_at: 10,
         }
     }
 
-    // --- Base64 helpers and fingerprints ---
+    // --- Digest helpers ---
 
     #[test]
-    fn decode_base64_or_raw_empty_returns_empty_vec() {
-        assert!(decode_base64_or_raw("").is_empty());
-    }
-
-    #[test]
-    fn decode_base64_or_raw_valid_base64_decodes() {
-        let bytes = decode_base64_or_raw("aGVsbG8=");
-        assert_eq!(bytes, b"hello");
-    }
-
-    #[test]
-    fn decode_base64_or_raw_invalid_returns_raw_bytes() {
-        let input = "not-base64??";
-        let output = decode_base64_or_raw(input);
-        assert_eq!(output, input.as_bytes());
-    }
-
-    #[test]
-    fn short_fingerprint_uses_first_six_sha256_bytes() {
-        let fp = short_fingerprint(b"abc");
-        assert_eq!(fp, "ba7816bf8f01");
+    fn sha256_hex_computes_known_digest() {
+        let digest = sha256_hex(b"abc");
+        assert_eq!(
+            digest,
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
     }
 
     // --- Shell exec env and query args JSON ---
@@ -10560,55 +10737,105 @@ mod coverage_boost {
 
     // --- Encrypted frame and exit payload helpers ---
 
-    #[test]
-    fn encrypt_caller_input_frame_roundtrip_decrypts_payload() {
-        let transport = OpenCallTransportContext {
+    fn test_transport_v3(call_nonce: &str) -> OpenCallTransportContext {
+        OpenCallTransportContext {
+            client_instance_id: "client-test-1".to_string(),
             caller_ephemeral_pub: "caller-epk".to_string(),
             client_ephemeral_pub: "client-epk".to_string(),
             shared_secret: b"01234567890123456789012345678901".to_vec(),
-        };
+            caller_long_term_fp: "sha256:caller-fp".to_string(),
+            peer_binding_fp: String::new(),
+            caller_call_nonce: call_nonce.to_string(),
+        }
+    }
+
+    fn encrypt_test_stdout_envelope(
+        transport: &OpenCallTransportContext,
+        call_id: &str,
+        seq: u64,
+        chunk: &str,
+    ) -> Value {
+        let subkey = derive_call_subkey_v3(
+            &transport.shared_secret,
+            call_id,
+            &transport.caller_call_nonce,
+            &transport.caller_ephemeral_pub,
+            &transport.client_ephemeral_pub,
+            &transport.caller_long_term_fp,
+            &transport.peer_binding_fp,
+            CallSubkeyPurpose::ClientToCallerStdout,
+        )
+        .expect("stdout subkey");
+        let aad = build_call_frame_aad_v3(call_id, seq, FrameDirection::ClientToCaller, "stdout");
+        let payload = encrypt_call_payload_v3(&json!({ "chunk": chunk }), &subkey, &aad)
+            .expect("encrypt stdout");
+        serde_json::to_value(AdminEncryptedEnvelope {
+            version: payload.version,
+            call_id: call_id.to_string(),
+            seq,
+            direction: FrameDirection::ClientToCaller,
+            nonce: payload.nonce,
+            ciphertext: payload.ciphertext,
+            tag: payload.tag,
+            aad: payload.aad,
+        })
+        .expect("serialize envelope")
+    }
+
+    fn encrypt_test_exit_payload(
+        transport: &OpenCallTransportContext,
+        call_id: &str,
+        exit: &EncryptedExitPayload,
+    ) -> EncryptedPayload {
+        let subkey = derive_call_subkey_v3(
+            &transport.shared_secret,
+            call_id,
+            &transport.caller_call_nonce,
+            &transport.caller_ephemeral_pub,
+            &transport.client_ephemeral_pub,
+            &transport.caller_long_term_fp,
+            &transport.peer_binding_fp,
+            CallSubkeyPurpose::ClientToCallerExit,
+        )
+        .expect("exit subkey");
+        let aad = build_call_frame_aad_v3(call_id, 0, FrameDirection::ClientToCaller, "exit");
+        encrypt_call_payload_v3(exit, &subkey, &aad).expect("encrypt exit")
+    }
+
+    #[test]
+    fn encrypt_caller_input_frame_roundtrip_decrypts_payload() {
+        let transport = test_transport_v3("call-nonce-input-000001");
         let call_id = "call-1";
         let seq = 5u64;
         let plaintext = b"hello-input";
 
         let envelope_json = encrypt_caller_input_frame(&transport, call_id, seq, plaintext)
             .expect("encrypt input frame");
-        let envelope: Value = serde_json::from_str(&envelope_json).expect("parse envelope");
-
+        let envelope: AdminEncryptedEnvelope =
+            serde_json::from_str(&envelope_json).expect("parse envelope");
         let payload = EncryptedPayload {
-            version: envelope
-                .get("version")
-                .and_then(|v| v.as_u64())
-                .unwrap_or(ENCRYPTED_OPEN_CALL_VERSION as u64) as u32,
-            nonce: envelope
-                .get("nonce")
-                .and_then(|v| v.as_str())
-                .unwrap()
-                .to_string(),
-            ciphertext: envelope
-                .get("ciphertext")
-                .and_then(|v| v.as_str())
-                .unwrap()
-                .to_string(),
-            tag: envelope
-                .get("tag")
-                .and_then(|v| v.as_str())
-                .unwrap()
-                .to_string(),
-            aad: None,
+            version: envelope.version,
+            nonce: envelope.nonce,
+            ciphertext: envelope.ciphertext,
+            tag: envelope.tag,
+            aad: envelope.aad,
         };
 
-        let key_bytes = derive_call_event_key(
+        let subkey = derive_call_subkey_v3(
             &transport.shared_secret,
             call_id,
+            &transport.caller_call_nonce,
             &transport.caller_ephemeral_pub,
             &transport.client_ephemeral_pub,
+            &transport.caller_long_term_fp,
+            &transport.peer_binding_fp,
+            CallSubkeyPurpose::CallerToClientStdin,
         )
-        .expect("derive key");
-        let plaintext_bytes =
-            decrypt_payload_bytes(&payload, &key_bytes, None).expect("decrypt payload");
+        .expect("derive stdin subkey");
+        let expected_aad =
+            build_call_frame_aad_v3(call_id, seq, FrameDirection::CallerToClient, "stdin");
         let frame: CallerInputFramePayload =
-            serde_json::from_slice(&plaintext_bytes).expect("decode frame");
+            decrypt_call_payload_v3(&payload, &subkey, &expected_aad).expect("decrypt payload");
         assert_eq!(
             frame.data_b64,
             base64::engine::general_purpose::STANDARD.encode(plaintext)
@@ -10616,152 +10843,92 @@ mod coverage_boost {
     }
 
     #[test]
-    fn decrypt_frame_chunk_rejects_outer_seq_tamper_for_counter_nonce() {
-        let transport = OpenCallTransportContext {
-            caller_ephemeral_pub: "caller-epk".to_string(),
-            client_ephemeral_pub: "client-epk".to_string(),
-            shared_secret: b"01234567890123456789012345678901".to_vec(),
-        };
+    fn decrypt_frame_chunk_rejects_outer_seq_tamper_and_plaintext_downgrade() {
+        let transport = test_transport_v3("call-nonce-frame-000001");
         let call_id = "call-frame-counter";
-        let key_bytes = derive_call_event_key(
-            &transport.shared_secret,
-            call_id,
-            &transport.caller_ephemeral_pub,
-            &transport.client_ephemeral_pub,
-        )
-        .expect("derive key");
-        let unbound =
-            UnboundKey::new(&CHACHA20_POLY1305, &key_bytes).expect("build encryption key");
-        let key = LessSafeKey::new(unbound);
-        let nonce = client_counter_nonce(1);
-        let mut sealed = serde_json::to_vec(&EncryptedFramePayload {
-            chunk: "hello".into(),
-        })
-        .expect("frame");
-        key.seal_in_place_append_tag(
-            Nonce::assume_unique_for_key(nonce),
-            Aad::empty(),
-            &mut sealed,
-        )
-        .expect("seal frame");
-        let tag = sealed.split_off(sealed.len().saturating_sub(16));
-        let envelope = json!({
-            "version": ENCRYPTED_OPEN_CALL_VERSION,
-            "call_id": call_id,
-            "seq": 2u64,
-            "direction": "client_to_caller",
-            "nonce": base64::engine::general_purpose::STANDARD.encode(nonce),
-            "ciphertext": base64::engine::general_purpose::STANDARD.encode(sealed),
-            "tag": base64::engine::general_purpose::STANDARD.encode(tag),
-        });
-
+        let mut envelope = encrypt_test_stdout_envelope(&transport, call_id, 1, "hello");
+        // Positive check.
+        assert_eq!(
+            decrypt_frame_chunk(&transport, call_id, &envelope).expect("valid frame"),
+            (1, "hello".to_string())
+        );
+        // F-08: tampering outer seq MUST fail counter nonce / AAD check.
+        envelope["seq"] = json!(2u64);
         let err = decrypt_frame_chunk(&transport, call_id, &envelope)
             .expect_err("outer seq tamper must be rejected");
         assert!(err.to_string().contains("counter nonce"));
+
+        // F-04: empty nonce/tag plaintext backdoor MUST be rejected fail-closed.
+        let plaintext_attempt = json!({
+            "version": E2EE_PROTOCOL_VERSION,
+            "call_id": call_id,
+            "seq": 1u64,
+            "direction": "client_to_caller",
+            "nonce": "",
+            "ciphertext": "forged-plaintext",
+            "tag": "",
+        });
+        assert!(decrypt_frame_chunk(&transport, call_id, &plaintext_attempt).is_err());
     }
 
     #[test]
-    fn decrypt_exit_payload_with_aad_roundtrip() {
-        let transport = OpenCallTransportContext {
-            caller_ephemeral_pub: "caller-epk".to_string(),
-            client_ephemeral_pub: "client-epk".to_string(),
-            shared_secret: b"01234567890123456789012345678901".to_vec(),
-        };
+    fn decrypt_exit_payload_v3_roundtrip_and_rejects_tampered_aad() {
+        let transport = test_transport_v3("call-nonce-exit-000001");
         let call_id = "call-exit";
         let exit = EncryptedExitPayload {
             exit_code: 7,
             duration_ms: Some(42),
             stderr: Some("boom".to_string()),
+            total_frames: Some(0),
+            stdout_sha256: Some(sha256_hex(b"")),
+            stderr_sha256: Some(sha256_hex(b"boom")),
             stdout_digest: None,
             stderr_digest: None,
         };
-
-        let aad = FrameEnvelopeAad {
-            version: ENCRYPTED_OPEN_CALL_VERSION,
-            call_id: call_id.to_string(),
-            seq: 1,
-            direction: "client_to_caller".to_string(),
-            frame_type: Some("exit".to_string()),
-            command_kind: None,
-        };
-        let aad_bytes = serde_json::to_vec(&aad).expect("encode aad");
-
-        let key_bytes = derive_call_event_key(
-            &transport.shared_secret,
-            call_id,
-            &transport.caller_ephemeral_pub,
-            &transport.client_ephemeral_pub,
-        )
-        .expect("derive key");
-        let unbound =
-            UnboundKey::new(&CHACHA20_POLY1305, &key_bytes).expect("build encryption key");
-        let key = LessSafeKey::new(unbound);
-        let mut nonce = [0u8; NONCE_LEN];
-        SystemRandom::new().fill(&mut nonce).expect("nonce");
-        let mut sealed = serde_json::to_vec(&exit).expect("encode exit");
-        key.seal_in_place_append_tag(
-            Nonce::assume_unique_for_key(nonce),
-            Aad::from(&aad_bytes[..]),
-            &mut sealed,
-        )
-        .expect("seal exit");
-        let tag = sealed.split_off(sealed.len().saturating_sub(16));
-        let payload = EncryptedPayload {
-            version: ENCRYPTED_OPEN_CALL_VERSION,
-            nonce: base64::engine::general_purpose::STANDARD.encode(nonce),
-            ciphertext: base64::engine::general_purpose::STANDARD.encode(&sealed),
-            tag: base64::engine::general_purpose::STANDARD.encode(tag),
-            aad: Some(aad),
-        };
+        let payload = encrypt_test_exit_payload(&transport, call_id, &exit);
 
         let decrypted =
             decrypt_exit_payload(&transport, call_id, &payload).expect("decrypt exit payload");
         assert_eq!(decrypted.exit_code, 7);
         assert_eq!(decrypted.duration_ms, Some(42));
         assert_eq!(decrypted.stderr.as_deref(), Some("boom"));
+        assert_eq!(decrypted.total_frames, Some(0));
+
+        // Wrong call_id MUST fail AAD verification.
+        assert!(decrypt_exit_payload(&transport, "other-call-id", &payload).is_err());
     }
 
     #[test]
-    fn decrypt_exit_payload_without_aad_requires_exit_counter_nonce() {
-        let transport = OpenCallTransportContext {
-            caller_ephemeral_pub: "caller-epk".to_string(),
-            client_ephemeral_pub: "client-epk".to_string(),
-            shared_secret: b"01234567890123456789012345678901".to_vec(),
-        };
+    fn decrypt_exit_payload_rejects_wrong_counter_nonce_seq() {
+        let transport = test_transport_v3("call-nonce-exit-000002");
         let call_id = "call-exit-counter";
-        let key_bytes = derive_call_event_key(
+        let subkey = derive_call_subkey_v3(
             &transport.shared_secret,
             call_id,
+            &transport.caller_call_nonce,
             &transport.caller_ephemeral_pub,
             &transport.client_ephemeral_pub,
+            &transport.caller_long_term_fp,
+            &transport.peer_binding_fp,
+            CallSubkeyPurpose::ClientToCallerExit,
         )
-        .expect("derive key");
-        let unbound =
-            UnboundKey::new(&CHACHA20_POLY1305, &key_bytes).expect("build encryption key");
-        let key = LessSafeKey::new(unbound);
-        let nonce = client_counter_nonce(1);
-        let mut sealed = serde_json::to_vec(&EncryptedExitPayload {
-            exit_code: 0,
-            duration_ms: Some(1),
-            stderr: None,
-            stdout_digest: None,
-            stderr_digest: None,
-        })
-        .expect("encode exit");
-        key.seal_in_place_append_tag(
-            Nonce::assume_unique_for_key(nonce),
-            Aad::empty(),
-            &mut sealed,
+        .expect("exit subkey");
+        let wrong_aad = build_call_frame_aad_v3(call_id, 1, FrameDirection::ClientToCaller, "exit");
+        let payload = encrypt_call_payload_v3(
+            &EncryptedExitPayload {
+                exit_code: 0,
+                duration_ms: Some(1),
+                stderr: None,
+                total_frames: Some(0),
+                stdout_sha256: Some(sha256_hex(b"")),
+                stderr_sha256: None,
+                stdout_digest: None,
+                stderr_digest: None,
+            },
+            &subkey,
+            &wrong_aad,
         )
-        .expect("seal exit");
-        let tag = sealed.split_off(sealed.len().saturating_sub(16));
-        let payload = EncryptedPayload {
-            version: ENCRYPTED_OPEN_CALL_VERSION,
-            nonce: base64::engine::general_purpose::STANDARD.encode(nonce),
-            ciphertext: base64::engine::general_purpose::STANDARD.encode(sealed),
-            tag: base64::engine::general_purpose::STANDARD.encode(tag),
-            aad: None,
-        };
+        .expect("encrypt exit with seq 1");
 
         let err = decrypt_exit_payload(&transport, call_id, &payload)
             .expect_err("exit must reserve seq 0 counter nonce");
@@ -10883,6 +11050,8 @@ mod coverage_boost {
 
     #[tokio::test]
     async fn find_reusable_grant_returns_some_for_valid_grant() {
+        let _guard = REMOTE_TEST_DATA_DIR_ASYNC_LOCK.lock().await;
+        init_test_data_dir();
         let mock_server = MockServer::start().await;
         let client_ephemeral_pub = test_x25519_pub_b64();
         Mock::given(method("POST"))
@@ -10918,6 +11087,8 @@ mod coverage_boost {
 
     #[tokio::test]
     async fn find_reusable_grant_reuses_saved_transport_for_session_refresh() {
+        let _guard = REMOTE_TEST_DATA_DIR_ASYNC_LOCK.lock().await;
+        init_test_data_dir();
         let mock_server = MockServer::start().await;
         let saved_conn = sample_authorized_connection("client-1", &mock_server.uri());
         let saved_caller_ephemeral_pub = saved_conn.caller_ephemeral_pub.clone().unwrap();
@@ -11000,6 +11171,8 @@ mod coverage_boost {
                 label: None,
                 os_version: None,
                 arch: None,
+                caller_ephemeral_sig: None,
+                ssh_auth_proof: None,
             },
             caller_pubkey: "pubkey".to_string(),
             caller_ephemeral_pub: "epk".to_string(),
@@ -11012,17 +11185,20 @@ mod coverage_boost {
     }
 
     #[tokio::test]
-    async fn subscribe_call_events_processes_frame_and_exit_plaintext() {
+    async fn subscribe_call_events_rejects_plaintext_frame_and_exit_fail_closed() {
         let mock_server = MockServer::start().await;
         let call_id = "call-1";
         let exit_json = json!({
-            "exit_code": 7,
+            "exit_code": 0,
             "duration_ms": 42u64,
-            "stderr": "boom",
         });
 
+        // F-04: Plaintext frame with empty nonce/tag MUST be rejected fail-closed.
         let envelope = json!({
-            "version": ENCRYPTED_OPEN_CALL_VERSION,
+            "version": E2EE_PROTOCOL_VERSION,
+            "call_id": call_id,
+            "seq": 1u64,
+            "direction": "client_to_caller",
             "nonce": "",
             "ciphertext": "hello-chunk",
             "tag": "",
@@ -11049,28 +11225,122 @@ mod coverage_boost {
             .await;
 
         let client = CallerRelayClient::new(&mock_server.uri());
-        let transport = OpenCallTransportContext {
-            caller_ephemeral_pub: "caller-epk".to_string(),
-            client_ephemeral_pub: "client-epk".to_string(),
-            shared_secret: Vec::new(),
-        };
+        let transport = test_transport_v3("call-nonce-plain-000001");
 
+        let err = client
+            .subscribe_call_events(
+                call_id,
+                "relay-token",
+                &transport,
+                &RemoteRenderMode::Capture,
+                5,
+            )
+            .await
+            .expect_err("plaintext frame/exit MUST fail closed");
+        assert!(err.to_string().contains("refusing plaintext"));
+    }
+
+    #[tokio::test]
+    async fn subscribe_call_events_authenticates_ordered_frames_and_sha256_exit() {
+        let mock_server = MockServer::start().await;
+        let call_id = "call-enc-ok";
+        let transport = test_transport_v3("call-nonce-enc-ok-000001");
+
+        // Deliberately deliver seq 2 before seq 1 to verify ordered reassembly + SHA-256.
+        let env1 = encrypt_test_stdout_envelope(&transport, call_id, 1, "hello ");
+        let env2 = encrypt_test_stdout_envelope(&transport, call_id, 2, "world");
+        let exit_enc = encrypt_test_exit_payload(
+            &transport,
+            call_id,
+            &EncryptedExitPayload {
+                exit_code: 7,
+                duration_ms: Some(42),
+                stderr: Some("boom".to_string()),
+                total_frames: Some(2),
+                stdout_sha256: Some(sha256_hex(b"hello world")),
+                stderr_sha256: Some(sha256_hex(b"boom")),
+                stdout_digest: None,
+                stderr_digest: None,
+            },
+        );
+        let sse_body = format!(
+            "event: frame\ndata: {}\n\nevent: frame\ndata: {}\n\nevent: exit\ndata: {}\n\n",
+            json!({ "envelope_json": env2.to_string() }),
+            json!({ "envelope_json": env1.to_string() }),
+            json!({ "exit_code": 7, "exit_encrypted": exit_enc }),
+        );
+
+        Mock::given(method("GET"))
+            .and(path(format!("/v4/remote-invoke/calls/{call_id}/events")))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(sse_body, "text/event-stream"))
+            .mount(&mock_server)
+            .await;
+
+        let client = CallerRelayClient::new(&mock_server.uri());
         let result = client
             .subscribe_call_events(
                 call_id,
                 "relay-token",
                 &transport,
-                &RemoteRenderMode::Raw,
+                &RemoteRenderMode::Capture,
                 5,
             )
             .await
-            .expect("subscribe should succeed");
+            .expect("authenticated encrypted call must succeed");
 
         assert_eq!(result.exit_code, 7);
         assert_eq!(result.duration_ms, Some(42));
         assert_eq!(result.stderr.as_deref(), Some("boom"));
-        assert!(result.stdout.is_none());
+        assert_eq!(result.stdout.as_deref(), Some("hello world"));
         assert!(!result.cancelled);
+    }
+
+    #[tokio::test]
+    async fn subscribe_call_events_rejects_truncated_stream_and_sha256_mismatch() {
+        let mock_server = MockServer::start().await;
+        let call_id = "call-truncated";
+        let transport = test_transport_v3("call-nonce-trunc-000001");
+
+        // Only send frame 1, while exit claims total_frames = 2 -> MUST fail closed.
+        let env1 = encrypt_test_stdout_envelope(&transport, call_id, 1, "only-part-1");
+        let exit_enc = encrypt_test_exit_payload(
+            &transport,
+            call_id,
+            &EncryptedExitPayload {
+                exit_code: 0,
+                duration_ms: Some(10),
+                stderr: None,
+                total_frames: Some(2),
+                stdout_sha256: Some(sha256_hex(b"only-part-1part-2")),
+                stderr_sha256: None,
+                stdout_digest: None,
+                stderr_digest: None,
+            },
+        );
+        let sse_body = format!(
+            "event: frame\ndata: {}\n\nevent: exit\ndata: {}\n\n",
+            json!({ "envelope_json": env1.to_string() }),
+            json!({ "exit_code": 0, "exit_encrypted": exit_enc }),
+        );
+
+        Mock::given(method("GET"))
+            .and(path(format!("/v4/remote-invoke/calls/{call_id}/events")))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(sse_body, "text/event-stream"))
+            .mount(&mock_server)
+            .await;
+
+        let client = CallerRelayClient::new(&mock_server.uri());
+        let err = client
+            .subscribe_call_events(
+                call_id,
+                "relay-token",
+                &transport,
+                &RemoteRenderMode::Capture,
+                5,
+            )
+            .await
+            .expect_err("truncated stream must be rejected");
+        assert!(err.to_string().contains("closed early") || err.to_string().contains("truncated"));
     }
 
     #[tokio::test]
@@ -11097,11 +11367,7 @@ mod coverage_boost {
             .await;
 
         let client = CallerRelayClient::new(&mock_server.uri());
-        let transport = OpenCallTransportContext {
-            caller_ephemeral_pub: "caller-epk".to_string(),
-            client_ephemeral_pub: "client-epk".to_string(),
-            shared_secret: Vec::new(),
-        };
+        let transport = test_transport_v3("call-nonce-cancel-000001");
 
         let result = client
             .subscribe_call_events(
@@ -11370,6 +11636,10 @@ mod coverage_boost_v2 {
                     data: {\"type\":\"approved\",\"claim_token\":\"claim-1\",\"claim_expires_at\":\"2099-01-01T00:00:00Z\",\"grant_summary\":{\"scope\":\"remote_shell_exec\",\"mode\":\"permanent\",\"file_access\":\"read_write\"}}\n\n";
         Mock::given(method("GET"))
             .and(path("/v5/remote-invoke/pairings/p1/watch"))
+            .and(wiremock::matchers::header(
+                "authorization",
+                "Bearer watch-token",
+            ))
             .respond_with(ResponseTemplate::new(200).set_body_raw(body, "text/event-stream"))
             .mount(&mock_server)
             .await;
@@ -11379,6 +11649,13 @@ mod coverage_boost_v2 {
             .watch_pairing("p1", "watch-token")
             .await
             .expect("watch_pairing");
+        // F-06: watch_token must NEVER appear in the URL query string.
+        let received = mock_server
+            .received_requests()
+            .await
+            .expect("received requests");
+        assert_eq!(received.len(), 1);
+        assert!(received[0].url.query().is_none());
         assert_eq!(result.status, "approved");
         assert_eq!(result.claim_token.as_deref(), Some("claim-1"));
         assert_eq!(
@@ -11478,8 +11755,11 @@ mod coverage_boost_v2 {
             challenge_id: "ch".to_string(),
             signature: "sig".to_string(),
             timestamp: 1,
+            caller_pubkey: None,
             caller_info: None,
             caller_ephemeral_pub: None,
+            caller_ephemeral_sig: None,
+            ssh_auth_proof: None,
         };
         let resp = client.ssh_connect(&req).await.expect("ssh_connect");
         assert_eq!(resp.connect_id, "cid");
@@ -11506,8 +11786,11 @@ mod coverage_boost_v2 {
             challenge_id: "ch".to_string(),
             signature: "sig".to_string(),
             timestamp: 1,
+            caller_pubkey: None,
             caller_info: None,
             caller_ephemeral_pub: None,
+            caller_ephemeral_sig: None,
+            ssh_auth_proof: None,
         };
         let err = client.ssh_connect(&req).await.expect_err("should fail");
         assert!(err.to_string().contains("ssh_connect error code"));
@@ -11563,9 +11846,13 @@ mod coverage_boost_v2 {
 
         let client = CallerRelayClient::new(&mock_server.uri());
         let transport = OpenCallTransportContext {
+            client_instance_id: "client-err".to_string(),
             caller_ephemeral_pub: "caller".to_string(),
             client_ephemeral_pub: "client".to_string(),
             shared_secret: Vec::new(),
+            caller_long_term_fp: String::new(),
+            peer_binding_fp: String::new(),
+            caller_call_nonce: "call-err-nonce-0000000001".to_string(),
         };
         let err = client
             .subscribe_call_events("call-err", "tok", &transport, &RemoteRenderMode::Raw, 1)
@@ -12128,5 +12415,1599 @@ mod coverage_boost_v3 {
         assert_eq!(built.kind, CommandKind::File);
         assert!(matches!(built.render, RemoteRenderMode::File { .. }));
         assert_eq!(built.command.as_deref(), Some("file.stat"));
+    }
+
+    #[test]
+    fn f02_command_summary_strips_shell_text_script_path_and_args_json() {
+        let shell_cmd = BuiltRemoteCommand {
+            kind: CommandKind::ShellExec,
+            label: "shell.exec".to_string(),
+            command: Some(
+                "curl -H 'Authorization: Bearer sk-super-secret' https://internal".to_string(),
+            ),
+            args_json: Some(r#"{"token":"secret"}"#.to_string()),
+            query: None,
+            shell_exec: None,
+            render: RemoteRenderMode::Raw,
+            streaming_prefs: None,
+        };
+        let shell_summary = build_open_call_command_summary(&shell_cmd);
+        assert_eq!(shell_summary.command_preview, "shell.exec");
+        assert!(shell_summary.masked_args_json.is_none());
+
+        let run_cmd = BuiltRemoteCommand {
+            kind: CommandKind::ShellExec,
+            label: "remote.run".to_string(),
+            command: Some("run bash /Users/alice/.secret/deploy.sh".to_string()),
+            args_json: None,
+            query: None,
+            shell_exec: None,
+            render: RemoteRenderMode::Raw,
+            streaming_prefs: None,
+        };
+        let run_summary = build_open_call_command_summary(&run_cmd);
+        assert_eq!(run_summary.command_preview, "remote.run");
+        assert!(run_summary.masked_args_json.is_none());
+
+        let unsafe_query = BuiltRemoteCommand {
+            kind: CommandKind::QueryReadonly,
+            label: "query".to_string(),
+            command: Some("/etc/passwd with spaces".to_string()),
+            args_json: Some(r#"{"path":"/etc/passwd"}"#.to_string()),
+            query: None,
+            shell_exec: None,
+            render: RemoteRenderMode::Raw,
+            streaming_prefs: None,
+        };
+        let query_summary = build_open_call_command_summary(&unsafe_query);
+        assert_eq!(query_summary.command_preview, "query.readonly");
+        assert!(query_summary.masked_args_json.is_none());
+    }
+
+    #[test]
+    fn f05_verify_and_pin_target_identity_enforces_pinning_and_anti_downgrade() {
+        let rng = SystemRandom::new();
+        let target_pkcs8 = Ed25519KeyPair::generate_pkcs8(&rng).expect("target pkcs8");
+        let target_kp = Ed25519KeyPair::from_pkcs8(target_pkcs8.as_ref()).expect("target kp");
+        let target_pub_b64 = pop::caller_pubkey_b64(&target_kp);
+        let caller_fp = "sha256:caller-fp";
+        let caller_eph = "oaNKFHB0HF2375h+0cywBEOqPbh1zUga5nvlpAaxhk0=";
+        let client_eph = "+28VjQSK28Z+0Ckn9lRCn/D1Lq84MyU9DZTO5X/oZHs=";
+        let now = now_millis();
+
+        let payload = admin_types::build_target_ephemeral_signature_payload(
+            "client-pin",
+            caller_fp,
+            caller_eph,
+            client_eph,
+            now,
+        );
+        let sig_b64 = base64::engine::general_purpose::STANDARD
+            .encode(target_kp.sign(payload.as_bytes()).as_ref());
+        let wire_sig = admin_types::encode_target_ephemeral_sig(now, &sig_b64);
+
+        // First connection without prior pin: verifies & returns pinned fp.
+        let pinned_fp = verify_and_pin_target_identity(
+            "client-pin",
+            "https://relay.example.com",
+            caller_fp,
+            caller_eph,
+            client_eph,
+            Some(&target_pub_b64),
+            Some(&wire_sig),
+            &[],
+        )
+        .expect("verify target")
+        .expect("pinned fp");
+
+        // Partial/stripped pairs fail closed.
+        assert!(verify_and_pin_target_identity(
+            "client-pin",
+            "https://relay.example.com",
+            caller_fp,
+            caller_eph,
+            client_eph,
+            Some(&target_pub_b64),
+            None,
+            &[],
+        )
+        .is_err());
+        assert!(verify_and_pin_target_identity(
+            "client-pin",
+            "https://relay.example.com",
+            caller_fp,
+            caller_eph,
+            client_eph,
+            None,
+            Some(&wire_sig),
+            &[],
+        )
+        .is_err());
+
+        // Legacy relay (bifrost-server-v4) omitting both fields succeeds when not previously pinned.
+        assert_eq!(
+            verify_and_pin_target_identity(
+                "client-pin",
+                "https://relay.example.com",
+                caller_fp,
+                caller_eph,
+                client_eph,
+                None,
+                None,
+                &[],
+            )
+            .expect("compat when unpinned"),
+            None
+        );
+
+        // Once pinned, omitting fields OR presenting a different target key fails closed.
+        let mut pinned_conn = LocalConnection {
+            client_instance_id: "client-pin".to_string(),
+            device_name: "dev".to_string(),
+            platform: "macos".to_string(),
+            relay_url: "https://relay.example.com".to_string(),
+            grant_id: "g1".to_string(),
+            grant_mode: "permanent".to_string(),
+            caller_fingerprint: "fp".to_string(),
+            connected_at: 1,
+            auth_method: Some("pair_code".to_string()),
+            ssh_key_fingerprint: None,
+            ssh_key_source: None,
+            device_code: None,
+            transport_context_version: Some(TRANSPORT_CONTEXT_VERSION),
+            caller_ephemeral_pub: Some(caller_eph.to_string()),
+            client_ephemeral_pub: Some(client_eph.to_string()),
+            shared_secret_encrypted: None,
+            grant_session_token: None,
+            grant_session_expires_at: None,
+            caller_long_term_fp: Some(caller_fp.to_string()),
+            peer_binding_fp: None,
+            client_long_term_fp: Some(pinned_fp.clone()),
+        };
+        assert!(verify_and_pin_target_identity(
+            "client-pin",
+            "https://relay.example.com",
+            caller_fp,
+            caller_eph,
+            client_eph,
+            None,
+            None,
+            std::slice::from_ref(&pinned_conn),
+        )
+        .is_err());
+        pinned_conn.client_long_term_fp = Some("sha256:other-pinned-fp".to_string());
+        assert!(verify_and_pin_target_identity(
+            "client-pin",
+            "https://relay.example.com",
+            caller_fp,
+            caller_eph,
+            client_eph,
+            Some(&target_pub_b64),
+            Some(&wire_sig),
+            &[pinned_conn],
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn f12_caller_relay_client_rejects_non_loopback_http_unless_allowed() {
+        assert!(CallerRelayClient::try_new("http://relay.example.com", false).is_err());
+        assert!(CallerRelayClient::try_new("http://relay.example.com", true).is_ok());
+        assert!(CallerRelayClient::try_new("http://127.0.0.1:8080", false).is_ok());
+        assert!(CallerRelayClient::try_new("https://relay.example.com", false).is_ok());
+    }
+
+    #[tokio::test]
+    async fn f02_f04_f08_streaming_and_call_events_security_regressions() {
+        let transport = OpenCallTransportContext {
+            client_instance_id: "client-sec".to_string(),
+            caller_ephemeral_pub: "caller-epk".to_string(),
+            client_ephemeral_pub: "client-epk".to_string(),
+            shared_secret: b"01234567890123456789012345678901".to_vec(),
+            caller_long_term_fp: "sha256:caller-sec".to_string(),
+            peer_binding_fp: String::new(),
+            caller_call_nonce: "call-nonce-stream-sec-0001".to_string(),
+        };
+        let call_id = "call-stream-sec";
+
+        // Build encrypted Stdout + Done stream_frame envelopes.
+        let stream_key = derive_call_subkey_v3(
+            &transport.shared_secret,
+            call_id,
+            &transport.caller_call_nonce,
+            &transport.caller_ephemeral_pub,
+            &transport.client_ephemeral_pub,
+            &transport.caller_long_term_fp,
+            &transport.peer_binding_fp,
+            CallSubkeyPurpose::ClientToCallerStreamFrame,
+        )
+        .expect("stream subkey");
+        let stdout_frame = StreamFrame::Stdout {
+            seq: 1,
+            offset: 0,
+            data_b64: base64::engine::general_purpose::STANDARD.encode(b"secret-stream"),
+        };
+        let stdout_aad =
+            build_call_frame_aad_v3(call_id, 1, FrameDirection::ClientToCaller, "stream_frame");
+        let stdout_payload =
+            encrypt_call_payload_v3(&stdout_frame, &stream_key, &stdout_aad).expect("enc stdout");
+        let stdout_env = AdminEncryptedEnvelope {
+            version: stdout_payload.version,
+            call_id: call_id.to_string(),
+            seq: 1,
+            direction: FrameDirection::ClientToCaller,
+            nonce: stdout_payload.nonce,
+            ciphertext: stdout_payload.ciphertext,
+            tag: stdout_payload.tag,
+            aad: stdout_payload.aad,
+        };
+        let done_frame = StreamFrame::Done {
+            exit_code: 0,
+            total_stdout: 13,
+            total_stderr: 0,
+            stdout_sha256: sha256_hex(b"secret-stream"),
+            stderr_sha256: sha256_hex(b""),
+            duration_ms: 9,
+            stdout_object: None,
+            stderr_object: None,
+        };
+        let done_aad =
+            build_call_frame_aad_v3(call_id, 0, FrameDirection::ClientToCaller, "stream_done");
+        let done_payload =
+            encrypt_call_payload_v3(&done_frame, &stream_key, &done_aad).expect("enc done");
+        let done_env = AdminEncryptedEnvelope {
+            version: done_payload.version,
+            call_id: call_id.to_string(),
+            seq: 0,
+            direction: FrameDirection::ClientToCaller,
+            nonce: done_payload.nonce,
+            ciphertext: done_payload.ciphertext,
+            tag: done_payload.tag,
+            aad: done_payload.aad,
+        };
+
+        // F-02: Plaintext stream_frame SSE payload MUST fail closed.
+        let plaintext_sse = serde_json::json!({
+            "frame_json": serde_json::to_string(&stdout_frame).unwrap()
+        })
+        .to_string();
+        assert!(decrypt_stream_frame_envelope(&transport, call_id, &plaintext_sse).is_err());
+
+        // Valid encrypted stream_frame SSE roundtrips cleanly via subscribe_call_events_streaming.
+        let mock_server = wiremock::MockServer::start().await;
+        let sse_ok = format!(
+            "event: stream_frame\ndata: {}\n\nevent: stream_frame\ndata: {}\n\n",
+            serde_json::json!({ "frame_json": serde_json::to_string(&stdout_env).unwrap() }),
+            serde_json::json!({ "frame_json": serde_json::to_string(&done_env).unwrap() }),
+        );
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path(format!(
+                "/v4/remote-invoke/calls/{call_id}/events"
+            )))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_raw(sse_ok, "text/event-stream"),
+            )
+            .mount(&mock_server)
+            .await;
+
+        let client = CallerRelayClient::new(&mock_server.uri());
+        let mut out_buf = Vec::new();
+        let mut err_buf = Vec::new();
+        let mut state = CallerStreamState::new(&mut out_buf, &mut err_buf, true);
+        let outcome = client
+            .subscribe_call_events_streaming(call_id, "tok", &transport, &mut state, None, 5)
+            .await
+            .expect("encrypted stream_frame must succeed");
+        assert!(matches!(
+            outcome,
+            StreamingSubscriptionOutcome::Completed {
+                exit_code: 0,
+                digest_ok: true,
+                ..
+            }
+        ));
+        assert_eq!(out_buf, b"secret-stream");
+
+        // F-04: Streaming path rejects unencrypted exit event fail-closed.
+        let mock_plain_exit = wiremock::MockServer::start().await;
+        let sse_plain_exit = "event: exit\ndata: {\"exit_code\":0,\"stderr\":\"forged\"}\n\n";
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path(format!(
+                "/v4/remote-invoke/calls/{call_id}/events"
+            )))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_raw(sse_plain_exit, "text/event-stream"),
+            )
+            .mount(&mock_plain_exit)
+            .await;
+        let client2 = CallerRelayClient::new(&mock_plain_exit.uri());
+        let mut out2 = Vec::new();
+        let mut err2 = Vec::new();
+        let mut state2 = CallerStreamState::new(&mut out2, &mut err2, true);
+        assert!(client2
+            .subscribe_call_events_streaming(call_id, "tok", &transport, &mut state2, None, 5)
+            .await
+            .is_err());
+
+        // F-04/F-08: Authenticated exit_encrypted on streaming path verifies stdout_sha256 & writes stderr.
+        let exit_key = derive_call_subkey_v3(
+            &transport.shared_secret,
+            call_id,
+            &transport.caller_call_nonce,
+            &transport.caller_ephemeral_pub,
+            &transport.client_ephemeral_pub,
+            &transport.caller_long_term_fp,
+            &transport.peer_binding_fp,
+            CallSubkeyPurpose::ClientToCallerExit,
+        )
+        .expect("exit subkey");
+        let exit_aad = build_call_frame_aad_v3(call_id, 0, FrameDirection::ClientToCaller, "exit");
+        let exit_enc = encrypt_call_payload_v3(
+            &EncryptedExitPayload {
+                exit_code: -2,
+                duration_ms: Some(5),
+                stderr: Some("policy denied".to_string()),
+                total_frames: Some(0),
+                stdout_sha256: Some(sha256_hex(b"")),
+                stderr_sha256: Some(sha256_hex(b"policy denied")),
+                stdout_digest: None,
+                stderr_digest: None,
+            },
+            &exit_key,
+            &exit_aad,
+        )
+        .expect("encrypt exit");
+        let mock_enc_exit = wiremock::MockServer::start().await;
+        let sse_enc_exit = format!(
+            "event: exit\ndata: {}\n\n",
+            serde_json::json!({ "exit_code": -2, "exit_encrypted": exit_enc })
+        );
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path(format!(
+                "/v4/remote-invoke/calls/{call_id}/events"
+            )))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_raw(sse_enc_exit, "text/event-stream"),
+            )
+            .mount(&mock_enc_exit)
+            .await;
+        let client3 = CallerRelayClient::new(&mock_enc_exit.uri());
+        let mut out3 = Vec::new();
+        let mut err3 = Vec::new();
+        let mut state3 = CallerStreamState::new(&mut out3, &mut err3, true);
+        let outcome3 = client3
+            .subscribe_call_events_streaming(call_id, "tok", &transport, &mut state3, None, 5)
+            .await
+            .expect("authenticated exit_encrypted must succeed");
+        assert!(matches!(
+            outcome3,
+            StreamingSubscriptionOutcome::Completed {
+                exit_code: -2,
+                digest_ok: true,
+                ..
+            }
+        ));
+        assert_eq!(err3, b"policy denied");
+    }
+
+    #[tokio::test]
+    async fn f05_handle_connect_end_to_end_with_wiremock() {
+        let _guard = REMOTE_TEST_DATA_DIR_ASYNC_LOCK.lock().await;
+        let temp = tempfile::tempdir().expect("tempdir");
+        bifrost_storage::set_data_dir(temp.path().to_path_buf());
+
+        let rng = SystemRandom::new();
+        let caller_pkcs8 = Ed25519KeyPair::generate_pkcs8(&rng).expect("caller pkcs8");
+        let caller_kp = Ed25519KeyPair::from_pkcs8(caller_pkcs8.as_ref()).expect("caller kp");
+        let caller_pub_b64 = pop::caller_pubkey_b64(&caller_kp);
+        let caller_fp = fingerprint_long_term_pubkey(&caller_pub_b64).expect("caller fp");
+        let caller_identity = CallerPopIdentity {
+            key_pair: caller_kp,
+            caller_fingerprint: "caller-fp-1234567890abcdef".to_string(),
+        };
+        let caller_info = CallerInfo {
+            fingerprint: caller_identity.caller_fingerprint.clone(),
+            caller_pubkey: Some(caller_pub_b64),
+            display_name: Some("Test Caller".to_string()),
+            user_agent: None,
+            platform: Some("macos".to_string()),
+            hostname: Some("test-host".to_string()),
+            username: Some("tester".to_string()),
+            label: None,
+            os_version: None,
+            arch: None,
+            caller_ephemeral_sig: None,
+            ssh_auth_proof: None,
+        };
+
+        let target_pkcs8 = Ed25519KeyPair::generate_pkcs8(&rng).expect("target pkcs8");
+        let target_kp = Ed25519KeyPair::from_pkcs8(target_pkcs8.as_ref()).expect("target kp");
+        let target_pub_b64 = pop::caller_pubkey_b64(&target_kp);
+        let target_eph_priv =
+            agreement::EphemeralPrivateKey::generate(&X25519, &rng).expect("target x25519");
+        let target_eph_pub = base64::engine::general_purpose::STANDARD.encode(
+            target_eph_priv
+                .compute_public_key()
+                .expect("target pub")
+                .as_ref(),
+        );
+
+        let mock_server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path("/v5/remote-invoke/pairings/start"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "code": 0,
+                    "data": {
+                        "pairing_id": "pair-e2e-1",
+                        "watch_token": "watch-secret-1",
+                        "client_instance_id": "target-client-e2e",
+                        "approval_sse_url": "/v5/remote-invoke/pairings/pair-e2e-1/watch"
+                    }
+                })),
+            )
+            .mount(&mock_server)
+            .await;
+
+        let watch_sse = "event: approved\ndata: {\"status\":\"approved\",\"claim_token\":\"claim-e2e-1\",\"claim_expires_at\":\"2099-01-01T00:00:00Z\",\"grant_summary\":{\"scope\":\"remote_query\",\"mode\":\"permanent\",\"file_access\":\"none\"}}\n\n";
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path(
+                "/v5/remote-invoke/pairings/pair-e2e-1/watch",
+            ))
+            .and(wiremock::matchers::header(
+                "authorization",
+                "Bearer watch-secret-1",
+            ))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_raw(watch_sse, "text/event-stream"),
+            )
+            .mount(&mock_server)
+            .await;
+
+        // Dynamic responder on /grants/claim that signs target_eph_pub over the received caller_ephemeral_pub.
+        let target_kp_arc = Arc::new(target_kp);
+        let target_pub_for_claim = target_pub_b64.clone();
+        let target_eph_for_claim = target_eph_pub.clone();
+        let caller_fp_for_claim = caller_fp.clone();
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path("/v5/remote-invoke/grants/claim"))
+            .respond_with(move |req: &wiremock::Request| {
+                let body: serde_json::Value =
+                    serde_json::from_slice(&req.body).expect("claim body json");
+                let caller_eph = body["caller_ephemeral_pub"].as_str().expect("caller_eph");
+                let now = now_millis();
+                let payload = admin_types::build_target_ephemeral_signature_payload(
+                    "target-client-e2e",
+                    &caller_fp_for_claim,
+                    caller_eph,
+                    &target_eph_for_claim,
+                    now,
+                );
+                let sig = base64::engine::general_purpose::STANDARD
+                    .encode(target_kp_arc.sign(payload.as_bytes()).as_ref());
+                let wire_sig = admin_types::encode_target_ephemeral_sig(now, &sig);
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "code": 0,
+                    "data": {
+                        "grant_session_token": "session-e2e-1",
+                        "expires_at": "2099-01-01T00:00:00Z",
+                        "grant_summary": {
+                            "scope": "remote_query",
+                            "mode": "permanent",
+                            "file_access": "none",
+                            "client_ephemeral_pub": target_eph_for_claim,
+                            "client_long_term_pubkey": target_pub_for_claim,
+                            "client_ephemeral_sig": wire_sig
+                        }
+                    }
+                }))
+            })
+            .mount(&mock_server)
+            .await;
+
+        let caller = CallerRelayClient::new(&mock_server.uri());
+        handle_connect(
+            &caller,
+            "123456",
+            &caller_info,
+            &caller_identity,
+            &mock_server.uri(),
+        )
+        .await
+        .expect("handle_connect should succeed");
+
+        let saved = load_connections().expect("load saved connections");
+        assert_eq!(saved.len(), 1);
+        assert_eq!(saved[0].client_instance_id, "target-client-e2e");
+        assert_eq!(
+            saved[0].caller_long_term_fp.as_deref(),
+            Some(caller_fp.as_str())
+        );
+        assert!(saved[0].client_long_term_fp.is_some());
+    }
+
+    #[tokio::test]
+    async fn f03_handle_connect_with_ssh_end_to_end_with_wiremock() {
+        let _guard = REMOTE_TEST_DATA_DIR_ASYNC_LOCK.lock().await;
+        let temp = tempfile::tempdir().expect("tempdir");
+        bifrost_storage::set_data_dir(temp.path().to_path_buf());
+
+        let rng = SystemRandom::new();
+        let ssh_pkcs8 = Ed25519KeyPair::generate_pkcs8(&rng).expect("ssh pkcs8");
+        let ssh_kp = Ed25519KeyPair::from_pkcs8(ssh_pkcs8.as_ref()).expect("ssh kp");
+        let ssh_pub_b64 = pop::caller_pubkey_b64(&ssh_kp);
+        let ssh_der = base64::engine::general_purpose::STANDARD
+            .decode(&ssh_pub_b64)
+            .expect("ssh der");
+        let device_code = derive_device_code(&ssh_der);
+        let key_path = temp.path().join("remote-ssh-test.key");
+        let rendered = render_bifrost_key_file(&device_code, ssh_pkcs8.as_ref());
+        write_private_file_atomic(&key_path, rendered.as_bytes()).expect("write ssh key");
+
+        let caller_pkcs8 = Ed25519KeyPair::generate_pkcs8(&rng).expect("caller pkcs8");
+        let caller_kp = Ed25519KeyPair::from_pkcs8(caller_pkcs8.as_ref()).expect("caller kp");
+        let caller_pub_b64 = pop::caller_pubkey_b64(&caller_kp);
+        let caller_fp = fingerprint_long_term_pubkey(&caller_pub_b64).expect("caller fp");
+        let caller_identity = CallerPopIdentity {
+            key_pair: caller_kp,
+            caller_fingerprint: "caller-ssh-fp-12345678".to_string(),
+        };
+        let caller_info = CallerInfo {
+            fingerprint: caller_identity.caller_fingerprint.clone(),
+            caller_pubkey: Some(caller_pub_b64),
+            display_name: Some("SSH Caller".to_string()),
+            user_agent: None,
+            platform: Some("macos".to_string()),
+            hostname: Some("ssh-host".to_string()),
+            username: Some("tester".to_string()),
+            label: None,
+            os_version: None,
+            arch: None,
+            caller_ephemeral_sig: None,
+            ssh_auth_proof: None,
+        };
+
+        let target_pkcs8 = Ed25519KeyPair::generate_pkcs8(&rng).expect("target pkcs8");
+        let target_kp = Ed25519KeyPair::from_pkcs8(target_pkcs8.as_ref()).expect("target kp");
+        let target_pub_b64 = pop::caller_pubkey_b64(&target_kp);
+        let target_eph_priv =
+            agreement::EphemeralPrivateKey::generate(&X25519, &rng).expect("target x25519");
+        let target_eph_pub = base64::engine::general_purpose::STANDARD.encode(
+            target_eph_priv
+                .compute_public_key()
+                .expect("target pub")
+                .as_ref(),
+        );
+
+        let mock_server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path("/v4/remote-invoke/ssh/challenge"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "code": 0,
+                    "data": {
+                        "challenge_id": "ssh-chal-id-1",
+                        "challenge": "ssh-challenge-nonce-0123456789abcdef",
+                        "expires_at": now_millis() + 30_000
+                    }
+                })),
+            )
+            .mount(&mock_server)
+            .await;
+
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path("/v4/remote-invoke/ssh/connect"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "code": 0,
+                    "data": {
+                        "connect_id": "ssh-conn-1",
+                        "relay_token": "ssh-relay-tok-1",
+                        "expires_at": now_millis() + 30_000
+                    }
+                })),
+            )
+            .mount(&mock_server)
+            .await;
+
+        let ssh_sse = format!(
+            "event: ssh_connect_result\ndata: {}\n\n",
+            serde_json::json!({
+                "status": "approved",
+                "grant_id": "ssh-grant-e2e-1",
+                "claim_token": "ssh-claim-tok-1",
+                "grant_mode": "permanent",
+                "client_instance_id": "target-ssh-e2e",
+                "client_ephemeral_pub": target_eph_pub
+            })
+        );
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path(
+                "/v4/remote-invoke/calls/ssh-conn-1/events",
+            ))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_raw(ssh_sse, "text/event-stream"),
+            )
+            .mount(&mock_server)
+            .await;
+
+        let target_kp_arc = Arc::new(target_kp);
+        let target_pub_for_claim = target_pub_b64.clone();
+        let target_eph_for_claim = target_eph_pub.clone();
+        let caller_fp_for_claim = caller_fp.clone();
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path(
+                "/v5/remote-invoke/grants/ssh-claim",
+            ))
+            .respond_with(move |req: &wiremock::Request| {
+                let body: serde_json::Value =
+                    serde_json::from_slice(&req.body).expect("ssh-claim body json");
+                let caller_eph = body["caller_ephemeral_pub"].as_str().expect("caller_eph");
+                let now = now_millis();
+                let payload = admin_types::build_target_ephemeral_signature_payload(
+                    "target-ssh-e2e",
+                    &caller_fp_for_claim,
+                    caller_eph,
+                    &target_eph_for_claim,
+                    now,
+                );
+                let sig = base64::engine::general_purpose::STANDARD
+                    .encode(target_kp_arc.sign(payload.as_bytes()).as_ref());
+                let wire_sig = admin_types::encode_target_ephemeral_sig(now, &sig);
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "code": 0,
+                    "data": {
+                        "grant_session_token": "ssh-session-e2e-1",
+                        "expires_at": "2099-01-01T00:00:00Z",
+                        "grant_summary": {
+                            "scope": "remote_shell_exec",
+                            "mode": "permanent",
+                            "file_access": "read_write",
+                            "client_ephemeral_pub": target_eph_for_claim,
+                            "client_long_term_pubkey": target_pub_for_claim,
+                            "client_ephemeral_sig": wire_sig
+                        }
+                    }
+                }))
+            })
+            .mount(&mock_server)
+            .await;
+
+        let caller = CallerRelayClient::new(&mock_server.uri());
+        handle_connect_with_ssh(
+            &caller,
+            key_path.to_str().expect("key path"),
+            None,
+            &caller_info,
+            &caller_identity,
+            &mock_server.uri(),
+        )
+        .await
+        .expect("handle_connect_with_ssh should succeed");
+
+        let saved = load_connections().expect("load saved ssh connections");
+        assert_eq!(saved.len(), 1);
+        assert_eq!(saved[0].client_instance_id, "target-ssh-e2e");
+        assert_eq!(
+            saved[0].caller_long_term_fp.as_deref(),
+            Some(caller_fp.as_str())
+        );
+        assert!(saved[0].peer_binding_fp.is_some());
+        assert!(saved[0].client_long_term_fp.is_some());
+    }
+
+    #[tokio::test]
+    async fn f04_f08_subscribe_call_events_edge_cases_and_streaming_status_fail_closed() {
+        // Cover all CommandKind::to_admin_kind variants and stale grant helper.
+        assert_eq!(
+            CommandKind::QueryReadonly.to_admin_kind(),
+            admin_types::CommandKind::QueryReadonly
+        );
+        assert_eq!(
+            CommandKind::ShellExec.to_admin_kind(),
+            admin_types::CommandKind::ShellExec
+        );
+        assert_eq!(
+            CommandKind::File.to_admin_kind(),
+            admin_types::CommandKind::File
+        );
+        assert_eq!(
+            CommandKind::PowerMgmt.to_admin_kind(),
+            admin_types::CommandKind::PowerMgmt
+        );
+        assert_eq!(
+            CommandKind::ComputerUse.to_admin_kind(),
+            admin_types::CommandKind::ComputerUse
+        );
+        assert_eq!(
+            CommandKind::BrowserUse.to_admin_kind(),
+            admin_types::CommandKind::BrowserUse
+        );
+        assert!(is_stale_grant_crypto_error(&CallResult {
+            exit_code: -2,
+            stdout: None,
+            stderr: Some("missing grant shared secret".to_string()),
+            duration_ms: None,
+            cancelled: false,
+        }));
+
+        let transport = OpenCallTransportContext {
+            client_instance_id: "client-edge".to_string(),
+            caller_ephemeral_pub: "caller-epk".to_string(),
+            client_ephemeral_pub: "client-epk".to_string(),
+            shared_secret: b"01234567890123456789012345678901".to_vec(),
+            caller_long_term_fp: "sha256:caller-edge".to_string(),
+            peer_binding_fp: String::new(),
+            caller_call_nonce: "call-nonce-edge-cases-0001".to_string(),
+        };
+        let call_id = "call-edge";
+
+        // decrypt_frame_chunk negative branches (wrong direction, wrong call_id, seq 0).
+        let wrong_dir = serde_json::json!({
+            "version": 3, "call_id": call_id, "seq": 1, "direction": "caller_to_client",
+            "nonce": "n", "ciphertext": "c", "tag": "t"
+        });
+        assert!(decrypt_frame_chunk(&transport, call_id, &wrong_dir).is_err());
+        let wrong_cid = serde_json::json!({
+            "version": 3, "call_id": "other-call", "seq": 1, "direction": "client_to_caller",
+            "nonce": "n", "ciphertext": "c", "tag": "t"
+        });
+        assert!(decrypt_frame_chunk(&transport, call_id, &wrong_cid).is_err());
+        let zero_seq = serde_json::json!({
+            "version": 3, "call_id": call_id, "seq": 0, "direction": "client_to_caller",
+            "nonce": "n", "ciphertext": "c", "tag": "t"
+        });
+        assert!(decrypt_frame_chunk(&transport, call_id, &zero_seq).is_err());
+
+        // decrypt_stream_frame_envelope negative branches (invalid json, missing frame_json, wrong dir/cid).
+        assert!(decrypt_stream_frame_envelope(&transport, call_id, "not-json").is_err());
+        assert!(decrypt_stream_frame_envelope(&transport, call_id, "{}").is_err());
+        let wrong_dir_sf = serde_json::json!({
+            "frame_json": wrong_dir.to_string()
+        })
+        .to_string();
+        assert!(decrypt_stream_frame_envelope(&transport, call_id, &wrong_dir_sf).is_err());
+        let wrong_cid_sf = serde_json::json!({
+            "frame_json": wrong_cid.to_string()
+        })
+        .to_string();
+        assert!(decrypt_stream_frame_envelope(&transport, call_id, &wrong_cid_sf).is_err());
+
+        let stdout_key = derive_call_subkey_v3(
+            &transport.shared_secret,
+            call_id,
+            &transport.caller_call_nonce,
+            &transport.caller_ephemeral_pub,
+            &transport.client_ephemeral_pub,
+            &transport.caller_long_term_fp,
+            &transport.peer_binding_fp,
+            CallSubkeyPurpose::ClientToCallerStdout,
+        )
+        .expect("stdout key");
+        let exit_key = derive_call_subkey_v3(
+            &transport.shared_secret,
+            call_id,
+            &transport.caller_call_nonce,
+            &transport.caller_ephemeral_pub,
+            &transport.client_ephemeral_pub,
+            &transport.caller_long_term_fp,
+            &transport.peer_binding_fp,
+            CallSubkeyPurpose::ClientToCallerExit,
+        )
+        .expect("exit key");
+
+        let make_frame = |seq: u64, chunk: &str| {
+            let aad =
+                build_call_frame_aad_v3(call_id, seq, FrameDirection::ClientToCaller, "stdout");
+            let payload =
+                encrypt_call_payload_v3(&serde_json::json!({ "chunk": chunk }), &stdout_key, &aad)
+                    .expect("enc frame");
+            serde_json::to_string(&AdminEncryptedEnvelope {
+                version: payload.version,
+                call_id: call_id.to_string(),
+                seq,
+                direction: FrameDirection::ClientToCaller,
+                nonce: payload.nonce,
+                ciphertext: payload.ciphertext,
+                tag: payload.tag,
+                aad: payload.aad,
+            })
+            .expect("frame json")
+        };
+        let make_exit = |exit: &EncryptedExitPayload| {
+            let aad = build_call_frame_aad_v3(call_id, 0, FrameDirection::ClientToCaller, "exit");
+            encrypt_call_payload_v3(exit, &exit_key, &aad).expect("enc exit")
+        };
+
+        // Case 1: exit arrives BEFORE late frame 1 + duplicate frame 1 skipped -> completes cleanly!
+        let f1 = make_frame(1, "late-ok");
+        let exit_ok = make_exit(&EncryptedExitPayload {
+            exit_code: 0,
+            duration_ms: Some(15),
+            stderr: None,
+            total_frames: Some(1),
+            stdout_sha256: Some(sha256_hex(b"late-ok")),
+            stderr_sha256: None,
+            stdout_digest: None,
+            stderr_digest: None,
+        });
+        let sse_late = format!(
+            "event: exit\ndata: {}\n\nevent: error\ndata: {{\"message\":\"post-exit-ignored\"}}\n\nevent: status\ndata: {{\"status\":\"cancelled\"}}\n\nevent: frame\ndata: {}\n\nevent: frame\ndata: {}\n\n",
+            serde_json::json!({ "exit_code": 0, "exit_encrypted": exit_ok }),
+            serde_json::json!({ "envelope_json": f1 }),
+            serde_json::json!({ "envelope_json": f1 }),
+        );
+        let srv_late = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path(format!(
+                "/v4/remote-invoke/calls/{call_id}/events"
+            )))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_raw(sse_late, "text/event-stream"),
+            )
+            .mount(&srv_late)
+            .await;
+        let res = CallerRelayClient::new(&srv_late.uri())
+            .subscribe_call_events(call_id, "tok", &transport, &RemoteRenderMode::Capture, 5)
+            .await
+            .expect("late frame completes after exit");
+        assert_eq!(res.stdout.as_deref(), Some("late-ok"));
+
+        // Case 2: SHA-256 mismatch fails closed.
+        let exit_bad_sha = make_exit(&EncryptedExitPayload {
+            exit_code: 0,
+            duration_ms: Some(5),
+            stderr: None,
+            total_frames: Some(1),
+            stdout_sha256: Some(
+                "0000000000000000000000000000000000000000000000000000000000000000".to_string(),
+            ),
+            stderr_sha256: None,
+            stdout_digest: None,
+            stderr_digest: None,
+        });
+        let sse_bad_sha = format!(
+            "event: frame\ndata: {}\n\nevent: exit\ndata: {}\n\n",
+            serde_json::json!({ "envelope_json": f1 }),
+            serde_json::json!({ "exit_code": 0, "exit_encrypted": exit_bad_sha }),
+        );
+        let srv_sha = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path(format!(
+                "/v4/remote-invoke/calls/{call_id}/events"
+            )))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_raw(sse_bad_sha, "text/event-stream"),
+            )
+            .mount(&srv_sha)
+            .await;
+        assert!(CallerRelayClient::new(&srv_sha.uri())
+            .subscribe_call_events(call_id, "tok", &transport, &RemoteRenderMode::Capture, 5)
+            .await
+            .is_err());
+
+        // Case 3: Missing total_frames / missing stdout_sha256 / frame count > total_frames / error event / EOF before exit.
+        for sse_body in [
+            format!(
+                "event: exit\ndata: {}\n\n",
+                serde_json::json!({
+                    "exit_code": 0,
+                    "exit_encrypted": make_exit(&EncryptedExitPayload {
+                        exit_code: 0, duration_ms: None, stderr: None,
+                        total_frames: None, stdout_sha256: Some(sha256_hex(b"")),
+                        stderr_sha256: None, stdout_digest: None, stderr_digest: None,
+                    })
+                })
+            ),
+            format!(
+                "event: exit\ndata: {}\n\n",
+                serde_json::json!({
+                    "exit_code": 0,
+                    "exit_encrypted": make_exit(&EncryptedExitPayload {
+                        exit_code: 0, duration_ms: None, stderr: None,
+                        total_frames: Some(0), stdout_sha256: None,
+                        stderr_sha256: None, stdout_digest: None, stderr_digest: None,
+                    })
+                })
+            ),
+            format!(
+                "event: frame\ndata: {}\n\nevent: exit\ndata: {}\n\n",
+                serde_json::json!({ "envelope_json": f1 }),
+                serde_json::json!({
+                    "exit_code": 0,
+                    "exit_encrypted": make_exit(&EncryptedExitPayload {
+                        exit_code: 0, duration_ms: None, stderr: None,
+                        total_frames: Some(0), stdout_sha256: Some(sha256_hex(b"")),
+                        stderr_sha256: None, stdout_digest: None, stderr_digest: None,
+                    })
+                })
+            ),
+            "event: frame\ndata: {\"ciphertext\":\"bare-plaintext\"}\n\n".to_string(),
+            "event: error\ndata: {\"message\":\"relay-failed\"}\n\n".to_string(),
+            "event: ping\ndata: {}\n\n".to_string(),
+        ] {
+            let srv = wiremock::MockServer::start().await;
+            wiremock::Mock::given(wiremock::matchers::method("GET"))
+                .and(wiremock::matchers::path(format!(
+                    "/v4/remote-invoke/calls/{call_id}/events"
+                )))
+                .respond_with(
+                    wiremock::ResponseTemplate::new(200)
+                        .set_body_raw(sse_body, "text/event-stream"),
+                )
+                .mount(&srv)
+                .await;
+            assert!(CallerRelayClient::new(&srv.uri())
+                .subscribe_call_events(call_id, "tok", &transport, &RemoteRenderMode::Capture, 5)
+                .await
+                .is_err());
+        }
+
+        // Case 4 (F-04): run_streaming_dispatch refuses unauthenticated relay `/status`
+        // terminal completion when verify_digest=true.
+        let srv_status = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path(format!(
+                "/v4/remote-invoke/calls/{call_id}/events"
+            )))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_raw("", "text/event-stream"),
+            )
+            .mount(&srv_status)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path(format!(
+                "/v4/remote-invoke/calls/{call_id}/status"
+            )))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "code": 0,
+                    "data": { "status": "completed", "exit_code": 0, "duration_ms": 10 }
+                })),
+            )
+            .mount(&srv_status)
+            .await;
+        let prefs = StreamingPrefs {
+            stream: true,
+            output_file: None,
+            resume_call_id: None,
+            resume_relay_token: None,
+            no_verify_digest: false,
+            interactive: false,
+            stdin: false,
+        };
+        let err = run_streaming_dispatch(
+            &CallerRelayClient::new(&srv_status.uri()),
+            call_id,
+            "tok",
+            &transport,
+            &prefs,
+        )
+        .await
+        .expect_err("unauthenticated relay /status completion MUST fail closed");
+        assert!(err
+            .to_string()
+            .contains("refusing unauthenticated relay terminal status"));
+
+        let mut no_verify_prefs = prefs.clone();
+        no_verify_prefs.no_verify_digest = true;
+        let res_no_verify = run_streaming_dispatch(
+            &CallerRelayClient::new(&srv_status.uri()),
+            call_id,
+            "tok",
+            &transport,
+            &no_verify_prefs,
+        )
+        .await
+        .expect("--no-verify-digest fallback should succeed");
+        assert_eq!(res_no_verify.exit_code, 0);
+
+        // Case 5: run_streaming_dispatch with /status returning cancelled returns exit_code 130.
+        let srv_cancel = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path(format!(
+                "/v4/remote-invoke/calls/{call_id}/events"
+            )))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_raw("", "text/event-stream"),
+            )
+            .mount(&srv_cancel)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path(format!(
+                "/v4/remote-invoke/calls/{call_id}/status"
+            )))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "code": 0,
+                    "data": { "status": "cancelled", "duration_ms": 4 }
+                })),
+            )
+            .mount(&srv_cancel)
+            .await;
+        let res_cancel = run_streaming_dispatch(
+            &CallerRelayClient::new(&srv_cancel.uri()),
+            call_id,
+            "tok",
+            &transport,
+            &prefs,
+        )
+        .await
+        .expect("cancelled status should return cancelled CallResult");
+        assert!(res_cancel.cancelled);
+        assert_eq!(res_cancel.exit_code, 130);
+
+        // Case 6: RemoteRenderMode::Raw streaming stdout, invalid SSE JSON, and streaming exit_encrypted mismatches.
+        let sse_raw = format!(
+            "event: frame\ndata: {}\n\nevent: exit\ndata: {}\n\n",
+            serde_json::json!({ "envelope_json": f1 }),
+            serde_json::json!({ "exit_code": 0, "exit_encrypted": exit_ok }),
+        );
+        let srv_raw = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path(format!(
+                "/v4/remote-invoke/calls/{call_id}/events"
+            )))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_raw(sse_raw, "text/event-stream"),
+            )
+            .mount(&srv_raw)
+            .await;
+        let res_raw = CallerRelayClient::new(&srv_raw.uri())
+            .subscribe_call_events(call_id, "tok", &transport, &RemoteRenderMode::Raw, 5)
+            .await
+            .expect("Raw mode should succeed");
+        assert!(res_raw.stdout.is_none());
+
+        for bad_sse in [
+            "event: frame\ndata: not-json\n\n",
+            "event: frame\ndata: {\"envelope_json\":\"not-json\"}\n\n",
+            "event: exit\ndata: not-json\n\n",
+            "event: exit\ndata: {\"exit_encrypted\":\"bad\"}\n\n",
+        ] {
+            let srv = wiremock::MockServer::start().await;
+            wiremock::Mock::given(wiremock::matchers::method("GET"))
+                .and(wiremock::matchers::path(format!(
+                    "/v4/remote-invoke/calls/{call_id}/events"
+                )))
+                .respond_with(
+                    wiremock::ResponseTemplate::new(200).set_body_raw(bad_sse, "text/event-stream"),
+                )
+                .mount(&srv)
+                .await;
+            assert!(CallerRelayClient::new(&srv.uri())
+                .subscribe_call_events(call_id, "tok", &transport, &RemoteRenderMode::Capture, 5)
+                .await
+                .is_err());
+        }
+
+        // Streaming exit_encrypted with mismatched stdout_sha256 & missing stdout_sha256 & invalid exit JSON.
+        let exit_no_sha = make_exit(&EncryptedExitPayload {
+            exit_code: 0,
+            duration_ms: Some(1),
+            stderr: None,
+            total_frames: Some(0),
+            stdout_sha256: None,
+            stderr_sha256: None,
+            stdout_digest: None,
+            stderr_digest: None,
+        });
+        for (sse, expect_err, expect_digest_ok) in [
+            (
+                format!(
+                    "event: exit\ndata: {}\n\n",
+                    serde_json::json!({ "exit_code": 0, "exit_encrypted": exit_bad_sha })
+                ),
+                false,
+                false,
+            ),
+            (
+                format!(
+                    "event: exit\ndata: {}\n\n",
+                    serde_json::json!({ "exit_code": 0, "exit_encrypted": exit_no_sha })
+                ),
+                false,
+                false,
+            ),
+            ("event: exit\ndata: not-json\n\n".to_string(), true, false),
+            (
+                "event: exit\ndata: {\"exit_encrypted\":\"bad\"}\n\n".to_string(),
+                true,
+                false,
+            ),
+        ] {
+            let srv = wiremock::MockServer::start().await;
+            wiremock::Mock::given(wiremock::matchers::method("GET"))
+                .and(wiremock::matchers::path(format!(
+                    "/v4/remote-invoke/calls/{call_id}/events"
+                )))
+                .respond_with(
+                    wiremock::ResponseTemplate::new(200).set_body_raw(sse, "text/event-stream"),
+                )
+                .mount(&srv)
+                .await;
+            let mut o = Vec::new();
+            let mut e = Vec::new();
+            let mut st = CallerStreamState::new(&mut o, &mut e, true);
+            let out = CallerRelayClient::new(&srv.uri())
+                .subscribe_call_events_streaming(call_id, "tok", &transport, &mut st, None, 5)
+                .await;
+            if expect_err {
+                assert!(out.is_err());
+            } else {
+                assert!(matches!(
+                    out.expect("completed"),
+                    StreamingSubscriptionOutcome::Completed { digest_ok, .. } if digest_ok == expect_digest_ok
+                ));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn f01_f02_open_and_wait_and_remote_job_commands_end_to_end() {
+        let _guard = REMOTE_TEST_DATA_DIR_ASYNC_LOCK.lock().await;
+        let temp = tempfile::tempdir().expect("tempdir");
+        bifrost_storage::set_data_dir(temp.path().to_path_buf());
+
+        let rng = SystemRandom::new();
+        let caller_pkcs8 = Ed25519KeyPair::generate_pkcs8(&rng).expect("caller pkcs8");
+        let caller_kp = Ed25519KeyPair::from_pkcs8(caller_pkcs8.as_ref()).expect("caller kp");
+        let caller_pub_b64 = pop::caller_pubkey_b64(&caller_kp);
+        let caller_fp = fingerprint_long_term_pubkey(&caller_pub_b64).expect("caller fp");
+        let caller_identity = CallerPopIdentity {
+            key_pair: caller_kp,
+            caller_fingerprint: "caller-job-fp-1234".to_string(),
+        };
+        let shared_secret = b"01234567890123456789012345678901".to_vec();
+        let shared_enc = encrypt_local_secret(&shared_secret).expect("enc shared");
+        let session_enc = encrypt_grant_session_token("session-tok-job").expect("enc session");
+
+        let mock_server = wiremock::MockServer::start().await;
+        let conn = LocalConnection {
+            client_instance_id: "client-job-1".to_string(),
+            device_name: "dev".to_string(),
+            platform: "macos".to_string(),
+            relay_url: mock_server.uri(),
+            grant_id: "grant-job-1".to_string(),
+            grant_mode: "permanent".to_string(),
+            caller_fingerprint: "fp-job".to_string(),
+            connected_at: 1,
+            auth_method: Some("pair_code".to_string()),
+            ssh_key_fingerprint: None,
+            ssh_key_source: None,
+            device_code: None,
+            transport_context_version: Some(TRANSPORT_CONTEXT_VERSION),
+            caller_ephemeral_pub: Some("caller-epk".to_string()),
+            client_ephemeral_pub: Some("client-epk".to_string()),
+            shared_secret_encrypted: Some(shared_enc),
+            grant_session_token: Some(session_enc),
+            grant_session_expires_at: Some("2099-01-01T00:00:00Z".to_string()),
+            caller_long_term_fp: Some(caller_fp.clone()),
+            peer_binding_fp: None,
+            client_long_term_fp: None,
+        };
+        let grant = local_grant_from_saved_session(&conn).expect("local grant");
+        let transport = merge_transport_context(&conn, &grant).expect("transport");
+
+        // Dynamic /calls/open handler captures caller_call_nonce so /events can encrypt matching exit_encrypted.
+        let captured_nonce = Arc::new(std::sync::Mutex::new(String::new()));
+        let nonce_for_open = Arc::clone(&captured_nonce);
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path("/v5/remote-invoke/calls/open"))
+            .respond_with(move |req: &wiremock::Request| {
+                let body: serde_json::Value = serde_json::from_slice(&req.body).expect("open body");
+                // F-02: masked_args_json must never be sent.
+                assert!(body["command_summary"].get("masked_args_json").is_none());
+                *nonce_for_open.lock().unwrap() =
+                    body["call_id"].as_str().unwrap_or_default().to_string();
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "code": 0,
+                    "data": { "call_id": "relay-call-open-1", "relay_token": "rtok-open-1" }
+                }))
+            })
+            .mount(&mock_server)
+            .await;
+
+        let nonce_for_events = Arc::clone(&captured_nonce);
+        let transport_for_events = transport.clone();
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path(
+                "/v4/remote-invoke/calls/relay-call-open-1/events",
+            ))
+            .respond_with(move |_req: &wiremock::Request| {
+                let call_nonce = nonce_for_events.lock().unwrap().clone();
+                let exit_key = derive_call_subkey_v3(
+                    &transport_for_events.shared_secret,
+                    "relay-call-open-1",
+                    &call_nonce,
+                    &transport_for_events.caller_ephemeral_pub,
+                    &transport_for_events.client_ephemeral_pub,
+                    &transport_for_events.caller_long_term_fp,
+                    &transport_for_events.peer_binding_fp,
+                    CallSubkeyPurpose::ClientToCallerExit,
+                )
+                .expect("exit key");
+                let exit_aad = build_call_frame_aad_v3(
+                    "relay-call-open-1",
+                    0,
+                    FrameDirection::ClientToCaller,
+                    "exit",
+                );
+                let exit_enc = encrypt_call_payload_v3(
+                    &EncryptedExitPayload {
+                        exit_code: 0,
+                        duration_ms: Some(12),
+                        stderr: None,
+                        total_frames: Some(0),
+                        stdout_sha256: Some(sha256_hex(b"")),
+                        stderr_sha256: None,
+                        stdout_digest: None,
+                        stderr_digest: None,
+                    },
+                    &exit_key,
+                    &exit_aad,
+                )
+                .expect("enc exit");
+                let sse = format!(
+                    "event: exit\ndata: {}\n\n",
+                    serde_json::json!({ "exit_code": 0, "exit_encrypted": exit_enc })
+                );
+                wiremock::ResponseTemplate::new(200).set_body_raw(sse, "text/event-stream")
+            })
+            .mount(&mock_server)
+            .await;
+
+        let caller = CallerRelayClient::new(&mock_server.uri());
+        let cmd = BuiltRemoteCommand {
+            kind: CommandKind::QueryReadonly,
+            label: "status".to_string(),
+            command: Some("status".to_string()),
+            args_json: Some(r#"{"secret":"do-not-leak"}"#.to_string()),
+            query: None,
+            shell_exec: None,
+            render: RemoteRenderMode::Capture,
+            streaming_prefs: None,
+        };
+        let connections = vec![conn.clone()];
+        let res = open_and_wait_remote_command(
+            &caller,
+            &conn,
+            &grant,
+            &caller_identity,
+            &transport,
+            &cmd,
+            5,
+        )
+        .await
+        .expect("open_and_wait_remote_command should succeed");
+        assert_eq!(res.exit_code, 0);
+
+        // Exercise handle_remote_job_command (Watch + Status) with a cached RemoteJobRecord.
+        let job_call_id = "relay-job-call-1";
+        let job_nonce = "job-call-nonce-00000000001";
+        remember_remote_job(RemoteJobRecord {
+            call_id: job_call_id.to_string(),
+            relay_url: mock_server.uri(),
+            relay_token_encrypted: encrypt_local_secret(b"job-rtok").expect("enc rtok"),
+            client_instance_id: Some(conn.client_instance_id.clone()),
+            device_name: Some("dev".to_string()),
+            command_preview: Some("shell.exec".to_string()),
+            status: "running".to_string(),
+            exit_code: None,
+            call_nonce: Some(job_nonce.to_string()),
+            created_at: 1,
+            updated_at: 1,
+        })
+        .expect("remember job");
+
+        let job_stream_key = derive_call_subkey_v3(
+            &transport.shared_secret,
+            job_call_id,
+            job_nonce,
+            &transport.caller_ephemeral_pub,
+            &transport.client_ephemeral_pub,
+            &transport.caller_long_term_fp,
+            &transport.peer_binding_fp,
+            CallSubkeyPurpose::ClientToCallerStreamFrame,
+        )
+        .expect("stream key");
+        let job_done = StreamFrame::Done {
+            exit_code: 0,
+            total_stdout: 0,
+            total_stderr: 0,
+            stdout_sha256: sha256_hex(b""),
+            stderr_sha256: sha256_hex(b""),
+            duration_ms: 3,
+            stdout_object: None,
+            stderr_object: None,
+        };
+        let done_aad = build_call_frame_aad_v3(
+            job_call_id,
+            0,
+            FrameDirection::ClientToCaller,
+            "stream_done",
+        );
+        let done_p =
+            encrypt_call_payload_v3(&job_done, &job_stream_key, &done_aad).expect("enc done");
+        let done_env = AdminEncryptedEnvelope {
+            version: done_p.version,
+            call_id: job_call_id.to_string(),
+            seq: 0,
+            direction: FrameDirection::ClientToCaller,
+            nonce: done_p.nonce,
+            ciphertext: done_p.ciphertext,
+            tag: done_p.tag,
+            aad: done_p.aad,
+        };
+        let job_sse = format!(
+            "event: stream_frame\ndata: {}\n\n",
+            serde_json::json!({ "frame_json": serde_json::to_string(&done_env).unwrap() })
+        );
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path(format!(
+                "/v4/remote-invoke/calls/{job_call_id}/events"
+            )))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_raw(job_sse, "text/event-stream"),
+            )
+            .mount(&mock_server)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path(format!(
+                "/v4/remote-invoke/calls/{job_call_id}/status"
+            )))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "code": 0,
+                    "data": { "status": "completed", "exit_code": 0, "duration_ms": 3 }
+                })),
+            )
+            .mount(&mock_server)
+            .await;
+
+        handle_remote_job_command(
+            &caller,
+            &crate::cli::RemoteJobCommands::Watch {
+                call_id: job_call_id.to_string(),
+                output_file: None,
+                no_verify_digest: false,
+            },
+            "https://different-default-relay.example.com",
+            false,
+            &connections,
+        )
+        .await
+        .expect("job watch should succeed");
+        handle_remote_job_command(
+            &caller,
+            &crate::cli::RemoteJobCommands::Status {
+                call_id: job_call_id.to_string(),
+                wait_ms: 100,
+            },
+            "https://different-default-relay.example.com",
+            false,
+            &connections,
+        )
+        .await
+        .expect("job status should succeed");
+
+        // Exercise async_handle_remote_command Job List AND full Status call path via wiremock.
+        save_connections(&connections).expect("save local connections");
+        async_handle_remote_command(RemoteOptions {
+            relay_url: mock_server.uri(),
+            client_id: None,
+            allow_insecure_http: false,
+            action: RemoteCommands::Job {
+                action: crate::cli::RemoteJobCommands::List,
+            },
+        })
+        .await
+        .expect("async job list should succeed");
+
+        async_handle_remote_command(RemoteOptions {
+            relay_url: mock_server.uri(),
+            client_id: Some(conn.client_instance_id.clone()),
+            allow_insecure_http: false,
+            action: RemoteCommands::Conn {
+                action: crate::cli::RemoteConnCommands::Status,
+            },
+        })
+        .await
+        .expect("async remote status should succeed");
+
+        // Exercise streaming Reconnect & Error encrypted StreamFrames + idle/grace timeouts.
+        let make_stream_sse = |seq: u64, frame_type: &str, frame: &StreamFrame| {
+            let aad = build_call_frame_aad_v3(
+                job_call_id,
+                seq,
+                FrameDirection::ClientToCaller,
+                frame_type,
+            );
+            let p = encrypt_call_payload_v3(frame, &job_stream_key, &aad).expect("enc sf");
+            let env = AdminEncryptedEnvelope {
+                version: p.version,
+                call_id: job_call_id.to_string(),
+                seq,
+                direction: FrameDirection::ClientToCaller,
+                nonce: p.nonce,
+                ciphertext: p.ciphertext,
+                tag: p.tag,
+                aad: p.aad,
+            };
+            format!(
+                "event: stream_frame\ndata: {}\n\n",
+                serde_json::json!({ "frame_json": serde_json::to_string(&env).unwrap() })
+            )
+        };
+        let reconnect_sse = make_stream_sse(
+            1,
+            "stream_frame",
+            &StreamFrame::Reconnect {
+                reason: "rotate".to_string(),
+                stdout_offset: 0,
+                stderr_offset: 0,
+            },
+        );
+        let error_sse = make_stream_sse(
+            1,
+            "stream_frame",
+            &StreamFrame::Error {
+                code: "E_TEST".to_string(),
+                message: "boom".to_string(),
+            },
+        );
+        let job_transport = transport.with_call_nonce(job_nonce);
+        for (sse, expect_reconnect) in [(reconnect_sse, true), (error_sse, false)] {
+            let srv = wiremock::MockServer::start().await;
+            wiremock::Mock::given(wiremock::matchers::method("GET"))
+                .and(wiremock::matchers::path(format!(
+                    "/v4/remote-invoke/calls/{job_call_id}/events"
+                )))
+                .respond_with(
+                    wiremock::ResponseTemplate::new(200).set_body_raw(sse, "text/event-stream"),
+                )
+                .mount(&srv)
+                .await;
+            let mut o = Vec::new();
+            let mut e = Vec::new();
+            let mut st = CallerStreamState::new(&mut o, &mut e, true);
+            let out = CallerRelayClient::new(&srv.uri())
+                .subscribe_call_events_streaming(
+                    job_call_id,
+                    "tok",
+                    &job_transport,
+                    &mut st,
+                    None,
+                    5,
+                )
+                .await
+                .expect("stream outcome");
+            if expect_reconnect {
+                assert!(matches!(
+                    out,
+                    StreamingSubscriptionOutcome::ReconnectNeeded { .. }
+                ));
+            } else {
+                assert!(matches!(
+                    out,
+                    StreamingSubscriptionOutcome::ErrorFrame { .. }
+                ));
+            }
+        }
+
+        // Idle timeout before authenticated exit_encrypted MUST fail closed.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind silent sse");
+        let addr = listener.local_addr().expect("addr");
+        let silent_task = tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            if let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = [0u8; 1024];
+                let _ = sock.read(&mut buf).await;
+                let _ = sock
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\n\r\nevent: ping\ndata: {}\n\n",
+                    )
+                    .await;
+                tokio::time::sleep(Duration::from_secs(3)).await;
+            }
+        });
+        let timeout_err = CallerRelayClient::new(&format!("http://{addr}"))
+            .subscribe_call_events(
+                job_call_id,
+                "tok",
+                &job_transport,
+                &RemoteRenderMode::Capture,
+                1,
+            )
+            .await
+            .expect_err("idle timeout before exit_encrypted must fail closed");
+        assert!(timeout_err.to_string().contains("idle timeout"));
+        silent_task.abort();
+
+        // Grace timeout after authenticated exit_encrypted with missing frame MUST fail closed.
+        let exit_missing = make_exit_for_grace(&job_transport, job_call_id);
+        let grace_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind grace sse");
+        let grace_addr = grace_listener.local_addr().expect("grace addr");
+        let grace_task = tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            if let Ok((mut sock, _)) = grace_listener.accept().await {
+                let mut buf = [0u8; 1024];
+                let _ = sock.read(&mut buf).await;
+                let sse = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\n\r\nevent: exit\ndata: {}\n\n",
+                    serde_json::json!({ "exit_code": 0, "exit_encrypted": exit_missing })
+                );
+                let _ = sock.write_all(sse.as_bytes()).await;
+                tokio::time::sleep(Duration::from_secs(5)).await;
+            }
+        });
+        let grace_err = CallerRelayClient::new(&format!("http://{grace_addr}"))
+            .subscribe_call_events(
+                job_call_id,
+                "tok",
+                &job_transport,
+                &RemoteRenderMode::Capture,
+                5,
+            )
+            .await
+            .expect_err("grace timeout with missing frames must fail closed");
+        assert!(grace_err.to_string().contains("truncated"));
+        grace_task.abort();
+
+        // Cover empty/uppercase command preview guard & empty write_exit_stderr early return.
+        assert!(!is_safe_coarse_command_preview(""));
+        assert!(!is_safe_coarse_command_preview("BadPreview"));
+        let mut o = Vec::new();
+        let mut e = Vec::new();
+        let mut st = CallerStreamState::new(&mut o, &mut e, true);
+        st.write_exit_stderr("").expect("empty stderr noop");
+
+        // Legacy E2EE v2 LocalConnection must fail fast with actionable upgrade error.
+        let mut legacy_conn = conn.clone();
+        legacy_conn.transport_context_version = Some(2);
+        let legacy_err = merge_transport_context(&legacy_conn, &grant)
+            .expect_err("legacy transport version v2 must be rejected");
+        assert!(legacy_err
+            .to_string()
+            .contains("legacy E2EE transport version"));
+    }
+
+    fn make_exit_for_grace(
+        transport: &OpenCallTransportContext,
+        call_id: &str,
+    ) -> EncryptedPayload {
+        let exit_key = derive_call_subkey_v3(
+            &transport.shared_secret,
+            call_id,
+            &transport.caller_call_nonce,
+            &transport.caller_ephemeral_pub,
+            &transport.client_ephemeral_pub,
+            &transport.caller_long_term_fp,
+            &transport.peer_binding_fp,
+            CallSubkeyPurpose::ClientToCallerExit,
+        )
+        .expect("exit key");
+        let exit_aad = build_call_frame_aad_v3(call_id, 0, FrameDirection::ClientToCaller, "exit");
+        encrypt_call_payload_v3(
+            &EncryptedExitPayload {
+                exit_code: 0,
+                duration_ms: Some(1),
+                stderr: None,
+                total_frames: Some(2),
+                stdout_sha256: Some(sha256_hex(b"missing-frames")),
+                stderr_sha256: None,
+                stdout_digest: None,
+                stderr_digest: None,
+            },
+            &exit_key,
+            &exit_aad,
+        )
+        .expect("enc grace exit")
     }
 }
