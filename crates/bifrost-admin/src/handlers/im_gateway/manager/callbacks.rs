@@ -844,22 +844,69 @@ pub(super) async fn dispatch_manager_callback_turn(
 }
 
 fn format_fallback_user_notice(notices: &[WorkerCallbackNotice]) -> String {
-    let mut lines = vec!["**Worker 任务状态更新**".to_string()];
+    let mut sections = vec!["**Worker 任务状态更新**".to_string()];
     for notice in notices {
         let detail = notice
             .error
             .as_deref()
             .or(notice.summary.as_deref())
             .or(notice.pending_question.as_deref())
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
             .unwrap_or("-");
-        lines.push(format!(
-            "- `{}` ({}) → **{}**：{}",
-            notice.task_id,
-            notice.name,
-            notice.status.as_str(),
-            truncate_chars(detail, 240)
-        ));
+        if detail.contains('\n') {
+            sections.push(format!(
+                "- `{}` ({}) → **{}**\n\n{}",
+                notice.task_id,
+                notice.name,
+                notice.status.as_str(),
+                detail
+            ));
+        } else {
+            sections.push(format!(
+                "- `{}` ({}) → **{}**：{}",
+                notice.task_id,
+                notice.name,
+                notice.status.as_str(),
+                detail
+            ));
+        }
     }
+    sections.join("\n")
+}
+
+fn callback_markdown_attachment_name(notices: &[WorkerCallbackNotice]) -> String {
+    if let [single] = notices {
+        let sanitized: String = single
+            .task_id
+            .chars()
+            .filter(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-'))
+            .take(48)
+            .collect();
+        if !sanitized.is_empty() {
+            return format!("worker-status-{sanitized}.md");
+        }
+    }
+    "worker-update.md".to_string()
+}
+
+fn callback_markdown_guide_message(notices: &[WorkerCallbackNotice], file_name: &str) -> String {
+    let mut lines = Vec::new();
+    if !notices.is_empty() {
+        lines.push("**Worker 任务状态更新**".to_string());
+        for notice in notices {
+            lines.push(format!(
+                "- `{}` ({}) → **{}**",
+                notice.task_id,
+                notice.name,
+                notice.status.as_str()
+            ));
+        }
+        lines.push(String::new());
+    }
+    lines.push(format!(
+        "📄 完整内容已超过飞书单条消息上限，已作为 Markdown 文档 `{file_name}` 发送，请点击上方附件查看完整内容。"
+    ));
     lines.join("\n")
 }
 
@@ -909,44 +956,62 @@ async fn deliver_manager_callback_to_im(
         updated_at: 0,
     };
     let client = service.provider_client(provider);
-    let send_result = match (provider.provider_type, client.feishu()) {
+    let (status, message_id, msg_type, error) = match (provider.provider_type, client.feishu()) {
         (crate::im_gateway::types::ImProviderType::Feishu, Some(feishu)) => {
-            let uuid = uuid::Uuid::new_v4().to_string();
-            if let Some(reply_msg_id) = route.thread_reply_target() {
-                match feishu
-                    .reply_post_markdown(provider, reply_msg_id, text, true, Some(&uuid))
-                    .await
-                {
-                    Ok(res) => Ok(res),
-                    Err(reply_err) => {
-                        warn!(
-                            provider_id = %provider.id,
-                            reply_to_message_id = %reply_msg_id,
-                            error = %reply_err,
-                            "Feishu thread callback reply failed; falling back to direct send"
-                        );
-                        feishu
-                            .send_post_markdown(provider, &target, text, Some(&uuid))
-                            .await
-                    }
+            let file_name = callback_markdown_attachment_name(notices);
+            let guide_message = callback_markdown_guide_message(notices, &file_name);
+            let reply_target = route.thread_reply_target();
+            match feishu
+                .send_post_markdown_or_file(
+                    provider,
+                    &target,
+                    text,
+                    crate::im_gateway::feishu::FeishuMarkdownOverflowOptions {
+                        file_name: &file_name,
+                        guide_message: &guide_message,
+                        reply_to_message_id: reply_target,
+                        reply_in_thread: reply_target.is_some(),
+                        fallback_reply_to_root_id: None,
+                    },
+                )
+                .await
+            {
+                Ok(delivery) => {
+                    let msg_type = if delivery.delivered_as_file() {
+                        "file".to_string()
+                    } else {
+                        "manager_callback".to_string()
+                    };
+                    (
+                        MessageStatus::Success,
+                        delivery.primary_message_id().map(ToString::to_string),
+                        msg_type,
+                        None,
+                    )
                 }
-            } else {
-                feishu
-                    .send_post_markdown(provider, &target, text, Some(&uuid))
-                    .await
+                Err(err) => (
+                    MessageStatus::Failed,
+                    None,
+                    "manager_callback".to_string(),
+                    Some(err.to_string()),
+                ),
             }
         }
-        _ => client.send_text(provider, &target, text).await,
+        _ => match client.send_text(provider, &target, text).await {
+            Ok(res) => (
+                MessageStatus::Success,
+                res.message_id,
+                "manager_callback".to_string(),
+                None,
+            ),
+            Err(err) => (
+                MessageStatus::Failed,
+                None,
+                "manager_callback".to_string(),
+                Some(err.to_string()),
+            ),
+        },
     };
-    let status = if send_result.is_ok() {
-        MessageStatus::Success
-    } else {
-        MessageStatus::Failed
-    };
-    let message_id = send_result
-        .as_ref()
-        .ok()
-        .and_then(|res| res.message_id.clone());
     if let (Some(msg_id), [single_notice]) = (message_id.as_deref(), notices) {
         if let Ok(Some(task)) = service.manager_store.get_task(&single_notice.task_id) {
             let _ = service.manager_store.upsert_worker_anchor(
@@ -963,7 +1028,6 @@ async fn deliver_manager_callback_to_im(
             );
         }
     }
-    let error = send_result.err().map(|err| err.to_string());
     let _ = service.message_log_store.add(ImMessageLog {
         id: uuid_short(),
         provider_id: provider.id.clone(),
@@ -973,7 +1037,7 @@ async fn deliver_manager_callback_to_im(
         target_id: Some(receive_id.to_string()),
         target_name: Some("Manager Callback".to_string()),
         message_id,
-        msg_type: Some("manager_callback".to_string()),
+        msg_type: Some(msg_type),
         content_preview: Some(truncate_chars(text, 200)),
         content: Some(text.to_string()),
         trigger: Some("manager_callback".to_string()),
@@ -1101,5 +1165,440 @@ mod tests {
         assert_eq!(main_chat_with_quote, main_chat_plain);
         assert_eq!(main_chat_with_quote.thread_reply_target(), None);
         assert_eq!(thread_a.thread_reply_target(), Some("om_a"));
+    }
+
+    #[test]
+    fn fallback_notice_preserves_long_markdown_tables_without_240_char_truncation() {
+        let mut table =
+            String::from("### 验证结果汇总\n\n| 模块 | 状态 | 说明 |\n| --- | --- | --- |\n");
+        for i in 1..=15 {
+            table.push_str(&format!(
+                "| **模块 {i}** | ✅ 通过 | 完整保留第 {i} 行内容，绝不在 240 字符处硬截断 Markdown 表格 |\n"
+            ));
+        }
+        assert!(table.chars().count() > 600);
+
+        let notices = vec![WorkerCallbackNotice {
+            task_id: "wt_table_1".to_string(),
+            name: "表格汇报".to_string(),
+            status: ManagerTaskStatus::Completed,
+            runner_id: "codex".to_string(),
+            work_dir: "/tmp".to_string(),
+            worktree_branch: None,
+            device_name: None,
+            summary: Some(table.clone()),
+            error: None,
+            pending_question: None,
+            progress_card_message_id: None,
+        }];
+        let rendered = format_fallback_user_notice(&notices);
+        assert!(rendered.contains(table.trim()));
+        assert!(rendered.contains("| **模块 15** | ✅ 通过 |"));
+        assert!(!rendered.ends_with('…'));
+        assert_eq!(
+            callback_markdown_attachment_name(&notices),
+            "worker-status-wt_table_1.md"
+        );
+
+        let multi = vec![notices[0].clone(), notices[0].clone()];
+        assert_eq!(
+            callback_markdown_attachment_name(&multi),
+            "worker-update.md"
+        );
+        let guide = callback_markdown_guide_message(&multi, "worker-update.md");
+        assert!(guide.contains("wt_table_1"));
+        assert!(guide.contains("worker-update.md"));
+        let empty_guide = callback_markdown_guide_message(&[], "worker-update.md");
+        assert!(empty_guide.contains("worker-update.md"));
+
+        // Single-line error / pending_question / empty fallback notice
+        let mut single_line = notices[0].clone();
+        single_line.summary = None;
+        single_line.pending_question = Some("请选择方案".to_string());
+        let rendered_q = format_fallback_user_notice(&[single_line.clone()]);
+        assert!(rendered_q.contains("：请选择方案"));
+        single_line.pending_question = None;
+        let rendered_empty = format_fallback_user_notice(&[single_line]);
+        assert!(rendered_empty.contains("：-"));
+    }
+
+    #[tokio::test]
+    async fn deliver_manager_callback_handles_inline_md_overflow_runtime_230025_and_upload_failure()
+    {
+        use http_body_util::{BodyExt, Full};
+        use hyper::{body::Bytes, service::service_fn, Request, Response};
+        use hyper_util::rt::TokioIo;
+        use std::sync::{
+            atomic::{AtomicBool, AtomicUsize, Ordering},
+            Mutex as StdMutex,
+        };
+
+        let calls = Arc::new(StdMutex::new(Vec::<(String, String, String)>::new()));
+        let fail_upload = Arc::new(AtomicBool::new(false));
+        let force_post_230025 = Arc::new(AtomicBool::new(false));
+        let force_card_200860 = Arc::new(AtomicBool::new(false));
+        let fail_thread_reply = Arc::new(AtomicBool::new(false));
+        let post_seq = Arc::new(AtomicUsize::new(0));
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base_url = format!("http://{addr}/open-apis");
+
+        let rec = Arc::clone(&calls);
+        let fail_up = Arc::clone(&fail_upload);
+        let force_230025 = Arc::clone(&force_post_230025);
+        let force_200860 = Arc::clone(&force_card_200860);
+        let fail_tr = Arc::clone(&fail_thread_reply);
+        let pseq = Arc::clone(&post_seq);
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let rec = Arc::clone(&rec);
+                let fail_up = Arc::clone(&fail_up);
+                let force_230025 = Arc::clone(&force_230025);
+                let force_200860 = Arc::clone(&force_200860);
+                let fail_tr = Arc::clone(&fail_tr);
+                let pseq = Arc::clone(&pseq);
+                tokio::spawn(async move {
+                    let io = TokioIo::new(stream);
+                    let _ = hyper::server::conn::http1::Builder::new()
+                        .serve_connection(
+                            io,
+                            service_fn(move |req: Request<hyper::body::Incoming>| {
+                                let rec = Arc::clone(&rec);
+                                let fail_up = Arc::clone(&fail_up);
+                                let force_230025 = Arc::clone(&force_230025);
+                                let force_200860 = Arc::clone(&force_200860);
+                                let fail_tr = Arc::clone(&fail_tr);
+                                let pseq = Arc::clone(&pseq);
+                                async move {
+                                    let method = req.method().as_str().to_string();
+                                    let path = req
+                                        .uri()
+                                        .path_and_query()
+                                        .map(|pq| pq.as_str().to_string())
+                                        .unwrap_or_default();
+                                    let bytes = req
+                                        .into_body()
+                                        .collect()
+                                        .await
+                                        .map(|c| c.to_bytes())
+                                        .unwrap_or_default();
+                                    let body_text = String::from_utf8_lossy(&bytes).to_string();
+                                    rec.lock()
+                                        .unwrap()
+                                        .push((method.clone(), path.clone(), body_text.clone()));
+
+                                    let resp = if path.contains("/auth/v3/tenant_access_token") {
+                                        serde_json::json!({"code": 0, "tenant_access_token": "tok", "expire": 7200})
+                                    } else if path.ends_with("/im/v1/files") {
+                                        if fail_up.load(Ordering::SeqCst) {
+                                            serde_json::json!({"code": 234001, "msg": "upload denied"})
+                                        } else {
+                                            serde_json::json!({"code": 0, "data": {"file_key": "file_md_001"}})
+                                        }
+                                    } else if path.contains("/im/v1/messages") && method == "POST" {
+                                        let is_post = body_text.contains("\"msg_type\":\"post\"");
+                                        let is_card =
+                                            body_text.contains("\"msg_type\":\"interactive\"");
+                                        if path.contains("/reply")
+                                            && fail_tr.load(Ordering::SeqCst)
+                                            && !path.contains("om_root_ok")
+                                        {
+                                            serde_json::json!({"code": 230011, "msg": "recalled"})
+                                        } else if is_post
+                                            && force_230025.swap(false, Ordering::SeqCst)
+                                        {
+                                            serde_json::json!({"code": 230025, "msg": "content length exceeds limit"})
+                                        } else if is_card
+                                            && force_200860.swap(false, Ordering::SeqCst)
+                                        {
+                                            serde_json::json!({"code": 200860, "msg": "card content exceeds size limit"})
+                                        } else {
+                                            let n = pseq.fetch_add(1, Ordering::SeqCst) + 1;
+                                            serde_json::json!({"code": 0, "data": {"message_id": format!("om_cb_{n}")}})
+                                        }
+                                    } else {
+                                        serde_json::json!({"code": 0})
+                                    };
+                                    Ok::<_, hyper::Error>(Response::new(Full::new(Bytes::from(
+                                        resp.to_string(),
+                                    ))))
+                                }
+                            }),
+                        )
+                        .await;
+                });
+            }
+        });
+
+        let temp = tempfile::tempdir().unwrap();
+        let service = Arc::new(ImGatewayService::new(temp.path()));
+        let mut provider = crate::handlers::im_gateway::tests::test_provider();
+        provider.id = "feishu-cb-overflow".to_string();
+        provider.base_url = Some(base_url);
+        provider.app_id = Some("cli_cb".to_string());
+        provider.secret_ref = Some("sec_cb".to_string());
+        provider.owner_open_id = Some("ou_owner".to_string());
+
+        let route = CallbackRoute {
+            im_receive_id_type: Some("chat_id".to_string()),
+            im_receive_id: Some("oc_chat_1".to_string()),
+            im_reply_to_message_id: None,
+            im_thread_id: None,
+        };
+        let notice = |id: &str, summary: String| WorkerCallbackNotice {
+            task_id: id.to_string(),
+            name: format!("Task {id}"),
+            status: ManagerTaskStatus::Completed,
+            runner_id: "codex".to_string(),
+            work_dir: "/tmp".to_string(),
+            worktree_branch: None,
+            device_name: None,
+            summary: Some(summary),
+            error: None,
+            pending_question: None,
+            progress_card_message_id: None,
+        };
+
+        // Case 1: 1KB Markdown table (>240 chars, <24KB) sends inline completely intact (no file upload)
+        let medium_table = format!(
+            "| 列A | 列B |\n| --- | --- |\n{}",
+            "| **完整行** | 不截断 |\n".repeat(30)
+        );
+        let n1 = vec![notice("wt_ok1", medium_table.clone())];
+        let text1 = format_fallback_user_notice(&n1);
+        deliver_manager_callback_to_im(&service, &provider, &route, "im:p:u", &n1, &text1).await;
+        {
+            let recorded = calls.lock().unwrap();
+            assert!(!recorded.iter().any(|(_, p, _)| p.ends_with("/im/v1/files")));
+            let sent_post = recorded
+                .iter()
+                .find(|(_, p, b)| {
+                    p.contains("/im/v1/messages") && b.contains("\"msg_type\":\"post\"")
+                })
+                .expect("inline post sent");
+            assert!(sent_post.2.contains("完整行"));
+        }
+
+        // Case 2: Oversized (>24KB) single notice -> uploads worker-status-wt_big.md + sends file + guide bubble
+        calls.lock().unwrap().clear();
+        let huge_table = format!(
+            "| 编号 | 详情 |\n| --- | --- |\n{}",
+            "| row | ".to_string() + &"数据".repeat(30) + " |\n"
+        );
+        let huge_md = huge_table.repeat(180);
+        assert!(crate::im_gateway::feishu::feishu_post_markdown_exceeds_limit(&huge_md));
+        let n2 = vec![notice("wt_big", huge_md)];
+        let text2 = format_fallback_user_notice(&n2);
+        let thread_route = CallbackRoute {
+            im_receive_id_type: Some("chat_id".to_string()),
+            im_receive_id: Some("oc_chat_1".to_string()),
+            im_reply_to_message_id: Some("om_thread_root".to_string()),
+            im_thread_id: Some("omt_1".to_string()),
+        };
+        deliver_manager_callback_to_im(&service, &provider, &thread_route, "im:p:u", &n2, &text2)
+            .await;
+        {
+            let recorded = calls.lock().unwrap();
+            let upload = recorded
+                .iter()
+                .find(|(_, p, _)| p.ends_with("/im/v1/files"))
+                .expect("md file uploaded");
+            assert!(upload.2.contains("worker-status-wt_big.md"));
+            assert!(recorded.iter().any(|(_, p, b)| {
+                p.contains("/om_thread_root/reply") && b.contains("\"msg_type\":\"file\"")
+            }));
+            let guide = recorded
+                .iter()
+                .find(|(_, p, b)| {
+                    p.contains("/om_thread_root/reply") && b.contains("\"msg_type\":\"post\"")
+                })
+                .expect("guide post sent");
+            assert!(guide.2.contains("worker-status-wt_big.md"));
+        }
+
+        // Case 3: Multi-notice + runtime code=230025 -> retries automatically with worker-update.md
+        calls.lock().unwrap().clear();
+        force_post_230025.store(true, Ordering::SeqCst);
+        let multi = vec![
+            notice("wt_m1", "第一份摘要".to_string()),
+            notice("wt_m2", "第二份摘要".to_string()),
+        ];
+        let text3 = format_fallback_user_notice(&multi);
+        deliver_manager_callback_to_im(&service, &provider, &route, "im:p:u", &multi, &text3).await;
+        {
+            let recorded = calls.lock().unwrap();
+            let upload = recorded
+                .iter()
+                .find(|(_, p, _)| p.ends_with("/im/v1/files"))
+                .expect("runtime 230025 triggered md upload");
+            assert!(upload.2.contains("worker-update.md"));
+            assert!(recorded.iter().any(|(_, p, b)| {
+                p.contains("/im/v1/messages") && b.contains("\"msg_type\":\"file\"")
+            }));
+        }
+
+        // Case 4: Upload fails on oversized payload -> sends syntax-safe degraded notice (never cuts table)
+        calls.lock().unwrap().clear();
+        fail_upload.store(true, Ordering::SeqCst);
+        let table_overflow = format!(
+            "开场说明。\n\n| 列1 | 列2 |\n| --- | --- |\n{}",
+            "| cell1 | ".to_string() + &"很长的内容".repeat(20) + " |\n"
+        )
+        .repeat(120);
+        let n4 = vec![notice("wt_upfail", table_overflow)];
+        let text4 = format_fallback_user_notice(&n4);
+        deliver_manager_callback_to_im(&service, &provider, &route, "im:p:u", &n4, &text4).await;
+        {
+            let recorded = calls.lock().unwrap();
+            assert!(recorded.iter().any(|(_, p, _)| p.ends_with("/im/v1/files")));
+            let degraded = recorded
+                .iter()
+                .find(|(_, p, b)| {
+                    p.contains("/im/v1/messages") && b.contains("\"msg_type\":\"post\"")
+                })
+                .expect("degraded post sent");
+            assert!(degraded.2.contains("自动上传 Markdown 文档"));
+        }
+
+        // Case 5: General agent_reply (Manager natural reply & standard card) overflow -> reply.md
+        calls.lock().unwrap().clear();
+        fail_upload.store(false, Ordering::SeqCst);
+        let client = service.provider_client(&provider);
+        let evt = ImEvent {
+            event_id: "ev_reply_big".to_string(),
+            provider_id: provider.id.clone(),
+            provider_type: crate::im_gateway::types::ImProviderType::Feishu,
+            event_type: "message.receive".to_string(),
+            source: crate::im_gateway::types::ImEventSource {
+                chat_id: Some("oc_chat_1".to_string()),
+                chat_type: Some("p2p".to_string()),
+                user_id: Some("ou_owner".to_string()),
+                ..Default::default()
+            },
+            message: None,
+            received_at: now_ms(),
+            raw_digest: None,
+        };
+        let huge_reply = "段落内容。".repeat(3000);
+        let mid1 = send_manager_natural_reply_from_work_dir(
+            &client,
+            &provider,
+            &evt,
+            &huge_reply,
+            &service.message_log_store,
+            None,
+        )
+        .await;
+        assert!(mid1.is_some());
+        let mid2 = send_agent_reply_from_work_dir(
+            &client,
+            &provider,
+            &evt,
+            &huge_reply,
+            &service.message_log_store,
+            None,
+        )
+        .await;
+        assert!(mid2.is_some());
+        {
+            let recorded = calls.lock().unwrap();
+            let reply_uploads = recorded
+                .iter()
+                .filter(|(_, p, b)| p.ends_with("/im/v1/files") && b.contains("reply.md"))
+                .count();
+            assert_eq!(reply_uploads, 2);
+        }
+
+        // Case 6: Runtime card oversize error (code=200860) retries as reply.md;
+        // thread reply failure falls back to root_id and direct send for both post & file
+        calls.lock().unwrap().clear();
+        force_card_200860.store(true, Ordering::SeqCst);
+        let mid3 = send_agent_reply_from_work_dir(
+            &client,
+            &provider,
+            &evt,
+            "正常长度但服务端返回 200860",
+            &service.message_log_store,
+            None,
+        )
+        .await;
+        assert!(mid3.is_some());
+        {
+            let recorded = calls.lock().unwrap();
+            assert!(recorded
+                .iter()
+                .any(|(_, p, b)| p.ends_with("/im/v1/files") && b.contains("reply.md")));
+        }
+
+        calls.lock().unwrap().clear();
+        fail_thread_reply.store(true, Ordering::SeqCst);
+        let mut thread_evt = evt.clone();
+        thread_evt.source.message_id = Some("om_recalled_leaf".to_string());
+        thread_evt.message = Some(crate::im_gateway::types::ImEventMessage {
+            thread_id: Some("omt_fb".to_string()),
+            root_id: Some("om_root_ok".to_string()),
+            ..Default::default()
+        });
+        assert!(send_manager_natural_reply_from_work_dir(
+            &client,
+            &provider,
+            &thread_evt,
+            &huge_reply,
+            &service.message_log_store,
+            None,
+        )
+        .await
+        .is_some());
+        assert!(send_manager_natural_reply_from_work_dir(
+            &client,
+            &provider,
+            &thread_evt,
+            "短回复走 root_id 兜底",
+            &service.message_log_store,
+            None,
+        )
+        .await
+        .is_some());
+        // Direct fallback when even root_id fails in thread
+        thread_evt.message.as_mut().unwrap().root_id = Some("om_recalled_root".to_string());
+        assert!(send_manager_natural_reply_from_work_dir(
+            &client,
+            &provider,
+            &thread_evt,
+            &huge_reply,
+            &service.message_log_store,
+            None,
+        )
+        .await
+        .is_some());
+        // Callback thread fallback to direct send when thread reply fails
+        deliver_manager_callback_to_im(
+            &service,
+            &provider,
+            &thread_route,
+            "im:p:u",
+            &[],
+            "线程回调失败兜底直发",
+        )
+        .await;
+        fail_thread_reply.store(false, Ordering::SeqCst);
+
+        // Feishu non-oversize error path in deliver_manager_callback_to_im
+        let mut bad_feishu = provider.clone();
+        bad_feishu.base_url = Some("http://127.0.0.1:9/open-apis".to_string());
+        deliver_manager_callback_to_im(&service, &bad_feishu, &route, "im:p:u", &[], "err path")
+            .await;
+
+        // Non-Feishu provider error path in deliver_manager_callback_to_im
+        let mut weixin_provider = provider.clone();
+        weixin_provider.provider_type = crate::im_gateway::types::ImProviderType::Weixin;
+        deliver_manager_callback_to_im(&service, &weixin_provider, &route, "im:wx:u", &[], "hello")
+            .await;
+
+        server.abort();
     }
 }

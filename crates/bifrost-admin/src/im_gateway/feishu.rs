@@ -33,6 +33,14 @@ use message_content::{decode_content, parse_message};
 mod message_read;
 pub use message_read::FeishuFetchedMessage;
 mod chat_ui;
+#[cfg(test)]
+pub(crate) use chat_ui::{
+    build_safe_markdown_fallback_notice, feishu_post_markdown_exceeds_limit,
+    FEISHU_INTERACTIVE_CARD_MAX_BYTES, FEISHU_POST_CONTENT_MAX_BYTES,
+};
+pub(crate) use chat_ui::{
+    feishu_card_exceeds_limit, is_feishu_message_oversize_error, FeishuMarkdownOverflowOptions,
+};
 pub use chat_ui::{
     format_feishu_chat_ui_error, FeishuChatInfo, FeishuChatTab, FeishuChatTabContent,
     FeishuChatTopNotice, FeishuPin, FeishuPinListPage,
@@ -7363,5 +7371,96 @@ mod tests {
         )
         .unwrap();
         assert_eq!(mal_body["code"], 500);
+    }
+
+    #[test]
+    fn feishu_overflow_helpers_detect_limits_errors_and_preserve_markdown_syntax() {
+        assert!(!feishu_post_markdown_exceeds_limit("短文本"));
+        assert!(feishu_post_markdown_exceeds_limit(
+            &"中".repeat(FEISHU_POST_CONTENT_MAX_BYTES)
+        ));
+        assert!(!feishu_card_exceeds_limit(&serde_json::json!({"a": 1})));
+        assert!(feishu_card_exceeds_limit(&serde_json::json!({
+            "big": "x".repeat(FEISHU_INTERACTIVE_CARD_MAX_BYTES + 128)
+        })));
+
+        assert!(is_feishu_message_oversize_error(
+            &bifrost_core::BifrostError::Network(
+                "feishu send error: code=230025, msg=limit".into()
+            )
+        ));
+        assert!(is_feishu_message_oversize_error(
+            &bifrost_core::BifrostError::Network("feishu card code=200860".into())
+        ));
+        assert!(is_feishu_message_oversize_error(
+            &bifrost_core::BifrostError::Network(
+                "feishu reply error: code=230001, msg=content length exceeds limit".into()
+            )
+        ));
+        assert!(!is_feishu_message_oversize_error(
+            &bifrost_core::BifrostError::Network(
+                "feishu send error: code=99991663, msg=token".into()
+            )
+        ));
+
+        // Safe fallback never splits a Markdown table or leaves an unclosed code fence
+        let mut with_table = String::from("标题说明\n\n");
+        with_table.push_str(&"正文段落。".repeat(300));
+        with_table.push_str("\n\n| A | B |\n| --- | --- |\n");
+        for i in 0..100 {
+            with_table.push_str(&format!("| row-{i} | {} |\n", "x".repeat(80)));
+        }
+        let degraded = build_safe_markdown_fallback_notice(&with_table, "report.md", "denied");
+        assert!(degraded.contains("标题说明"));
+        assert!(degraded.contains("report.md"));
+        assert!(!degraded.contains("| A | B |"));
+
+        let mut with_fence = String::from("```rust\n");
+        with_fence.push_str(&"let x = 1;\n".repeat(600));
+        with_fence.push_str("```\n");
+        let fenced_degraded = build_safe_markdown_fallback_notice(&with_fence, "code.md", "err");
+        assert_eq!(fenced_degraded.matches("```").count() % 2, 0);
+
+        let mut immediate_table = String::from("| H1 | H2 |\n| --- | --- |\n");
+        for i in 0..100 {
+            immediate_table.push_str(&format!("| k{i} | {} |\n", "v".repeat(80)));
+        }
+        let table_only_degraded =
+            build_safe_markdown_fallback_notice(&immediate_table, "only-table.md", "denied");
+        assert!(table_only_degraded.starts_with("⚠️ 完整内容超过飞书单条消息上限"));
+        assert!(!table_only_degraded.contains("| H1 |"));
+    }
+
+    #[tokio::test]
+    async fn chat_ui_and_ephemeral_apis_report_network_errors_cleanly() {
+        let mut unreachable = provider_with_base_url(Some("http://127.0.0.1:9/open-apis"));
+        unreachable.secret_ref = Some("secret".to_string());
+        let provider = FeishuProvider::new();
+        let cache_key = FeishuProvider::token_cache_key(
+            FeishuProvider::base_url(&unreachable),
+            unreachable.app_id.as_deref().unwrap(),
+            "secret",
+        );
+        provider.token_cache.write().insert(
+            cache_key,
+            TokenCache {
+                token: "cached".to_string(),
+                expires_at: u64::MAX,
+            },
+        );
+        assert!(provider
+            .push_follow_up(&unreachable, "om_1", &["hi".to_string()])
+            .await
+            .is_err());
+        assert!(provider
+            .send_ephemeral_card(&unreachable, "oc_1", "ou_1", serde_json::json!({}))
+            .await
+            .is_err());
+        assert!(provider
+            .delete_ephemeral_card(&unreachable, "om_1")
+            .await
+            .is_err());
+        assert!(provider.list_chat_tabs(&unreachable, "oc_1").await.is_err());
+        assert!(provider.create_pin(&unreachable, "om_1").await.is_err());
     }
 }

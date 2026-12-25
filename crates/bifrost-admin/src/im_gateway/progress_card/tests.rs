@@ -4992,3 +4992,70 @@ fn progress_card_renders_quick_action_bar_for_running_worker_and_terminal_phases
         ACTIONS_ELEMENT_ID
     );
 }
+
+#[tokio::test]
+async fn progress_registry_resolves_session_and_initiator_by_feishu_message_id() {
+    let registry = ImAgentProgressRegistry::new();
+    assert_eq!(
+        registry.session_and_initiator_for_feishu_message(" ").await,
+        None
+    );
+    assert_eq!(
+        registry
+            .session_and_initiator_for_feishu_message("om_missing")
+            .await,
+        None
+    );
+
+    let feishu = Arc::new(FeishuProvider::new());
+    let provider = ImProviderConfig {
+        id: "feishu-main".to_string(),
+        provider_type: crate::im_gateway::types::ImProviderType::Feishu,
+        display_name: "Feishu".to_string(),
+        enabled: true,
+        base_url: Some("http://127.0.0.1:9/open-apis".to_string()),
+        app_id: Some("cli_1".to_string()),
+        secret_ref: Some("sec_1".to_string()),
+        owner_open_id: Some("ou_owner".to_string()),
+        event_connection_enabled: false,
+        event_types: Vec::new(),
+        agent_config: None,
+        created_at: 0,
+        updated_at: 0,
+    };
+    let target = ImTarget {
+        id: "t1".to_string(),
+        provider_id: "feishu-main".to_string(),
+        display_name: "Chat".to_string(),
+        receive_id_type: "chat_id".to_string(),
+        receive_id: "oc_1".to_string(),
+        default_msg_type: "interactive".to_string(),
+        enabled: true,
+        created_at: 0,
+        updated_at: 0,
+    };
+    let mut snapshot = ImAgentProgressSnapshot::new("sk-init-1", "test");
+    snapshot.action_context = Some(ProgressCardActionContext {
+        provider_id: "feishu-main".to_string(),
+        chat_id: "oc_1".to_string(),
+        chat_type: "group".to_string(),
+        user_id: "ou_initiator".to_string(),
+        signing_secret: None,
+        worker_task_id: None,
+    });
+    let mut session = FeishuProgressCardSession::new(feishu, provider, target, snapshot);
+    session.message_history.push(ProgressCardMessageInfo {
+        card_id: "card_1".to_string(),
+        message_id: Some("om_prog_1".to_string()),
+    });
+    registry
+        .sessions
+        .insert("sk-init-1".to_string(), Arc::new(Mutex::new(session)));
+
+    assert_eq!(
+        registry
+            .session_and_initiator_for_feishu_message("om_prog_1")
+            .await,
+        Some(("sk-init-1".to_string(), Some("ou_initiator".to_string())))
+    );
+}

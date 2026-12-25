@@ -1169,8 +1169,16 @@ pub(super) async fn run_event_loop_with_options(
             && !is_group_event
             && !is_doc_comment_event
         {
-            if let Some(ref owner_id) = provider.owner_open_id {
-                let sender_id = event.source.user_id.as_deref().unwrap_or("");
+            let latest_owner_open_id = provider_store
+                .get(&event.provider_id)
+                .map(|latest| latest.owner_open_id)
+                .unwrap_or_else(|| provider.owner_open_id.clone());
+            if let Some(owner_id) = latest_owner_open_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+            {
+                let sender_id = event.source.user_id.as_deref().map(str::trim).unwrap_or("");
                 if sender_id != owner_id {
                     info!(
                         provider_id = %event.provider_id,

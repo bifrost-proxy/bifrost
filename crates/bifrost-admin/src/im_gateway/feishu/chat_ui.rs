@@ -4,13 +4,29 @@ use tracing::debug;
 
 use bifrost_core::{BifrostError, Result};
 
-use super::{current_timestamp_secs, without_root_card_header, FeishuProvider};
-use crate::im_gateway::types::{ImProviderConfig, SendResult};
+use super::{
+    build_post_markdown_content, current_timestamp_secs, without_root_card_header, FeishuProvider,
+};
+use crate::im_gateway::types::{ImProviderConfig, ImTarget, SendResult};
 
 pub(super) const CHAT_INFO_CACHE_TTL_SECS: u64 = 600;
 pub(super) const CHAT_INFO_CACHE_MAX_ENTRIES: usize = 1024;
 const MAX_FOLLOW_UPS: usize = 3;
 const MAX_FOLLOW_UP_CHARS: usize = 100;
+
+/// Conservative byte budget for serialized Feishu `post` rich-text JSON
+/// `content` payloads (official Feishu limit is 30 KB; 24 KiB leaves 6 KiB
+/// safety headroom for Unicode/JSON escaping).
+pub(crate) const FEISHU_POST_CONTENT_MAX_BYTES: usize = 24 * 1024;
+
+/// Conservative byte budget for serialized Feishu interactive Card JSON 2.0
+/// payloads (matching `progress_card.rs`'s 24 KiB standard budget).
+pub(crate) const FEISHU_INTERACTIVE_CARD_MAX_BYTES: usize = 24 * 1024;
+
+/// Safe byte cap used ONLY when both inline message send AND `.md` file upload
+/// fail, ensuring the emergency degraded notice fits comfortably under Feishu
+/// limits without cutting Markdown tables or code fences in half.
+const FEISHU_EMERGENCY_FALLBACK_MAX_BYTES: usize = 4 * 1024;
 
 /// Non-fatal Feishu `push_follow_up` error codes that should be silently
 /// ignored so follow-up suggestions never disrupt the primary reply.
@@ -825,4 +841,341 @@ fn parse_chat_tabs(body: &Value) -> Result<Vec<FeishuChatTab>> {
             BifrostError::Network(format!("feishu chat_tabs response decode failed: {error}"))
         })
         .map(Option::unwrap_or_default)
+}
+
+// ---------------------------------------------------------------------------
+// Feishu Message Overflow -> `.md` File Attachment Delivery
+// ---------------------------------------------------------------------------
+
+pub(crate) fn feishu_post_markdown_exceeds_limit(markdown: &str) -> bool {
+    build_post_markdown_content(markdown).to_string().len() > FEISHU_POST_CONTENT_MAX_BYTES
+}
+
+pub(crate) fn feishu_card_exceeds_limit(card: &Value) -> bool {
+    serde_json::to_vec(card)
+        .map(|bytes| bytes.len() > FEISHU_INTERACTIVE_CARD_MAX_BYTES)
+        .unwrap_or(true)
+}
+
+/// Detect Feishu OpenAPI errors caused by message/card payload size overflow so
+/// senders can transparently retry by uploading the full Markdown as a `.md`
+/// document attachment.
+pub(crate) fn is_feishu_message_oversize_error(error: &BifrostError) -> bool {
+    let message = error.to_string();
+    let lower = message.to_ascii_lowercase();
+    if message.contains("code=230025") || message.contains("code=200860") {
+        return true;
+    }
+    let mentions_size = lower.contains("content length exceeds")
+        || lower.contains("exceeds the limit")
+        || lower.contains("exceeds max")
+        || lower.contains("message size")
+        || lower.contains("too large")
+        || lower.contains("too long")
+        || message.contains("超限")
+        || message.contains("过大")
+        || message.contains("超出限制");
+    mentions_size && (message.contains("feishu") || message.contains("code=2300"))
+}
+
+/// Build a syntax-safe emergency degraded Markdown preview when BOTH inline
+/// delivery and `.md` file upload fail. Never cuts a Markdown table row or
+/// fenced code block in half.
+pub(crate) fn build_safe_markdown_fallback_notice(
+    full_markdown: &str,
+    file_name: &str,
+    upload_error: &str,
+) -> String {
+    let footer = format!(
+        "\n\n⚠️ 完整内容超过飞书单条消息上限，且自动上传 Markdown 文档 `{file_name}` 失败（{}），已安全省略后续内容以避免破坏格式。",
+        upload_error.trim()
+    );
+    let mut kept_lines: Vec<&str> = Vec::new();
+    let mut used_bytes = 0usize;
+    let mut in_code_fence = false;
+    let mut table_start_idx: Option<usize> = None;
+    let mut truncated = false;
+
+    for line in full_markdown.lines() {
+        let trimmed = line.trim_start();
+        let line_bytes = line.len() + 1;
+        if used_bytes.saturating_add(line_bytes) > FEISHU_EMERGENCY_FALLBACK_MAX_BYTES {
+            truncated = true;
+            // Never emit a half-sliced Markdown table: rewind to before the
+            // table block if we ran out of space mid-table.
+            if let Some(start) = table_start_idx {
+                kept_lines.truncate(start);
+            }
+            break;
+        }
+        if trimmed.starts_with("```") {
+            in_code_fence = !in_code_fence;
+            table_start_idx = None;
+        } else if !in_code_fence && trimmed.starts_with('|') {
+            if table_start_idx.is_none() {
+                table_start_idx = Some(kept_lines.len());
+            }
+        } else if !in_code_fence {
+            table_start_idx = None;
+        }
+        kept_lines.push(line);
+        used_bytes = used_bytes.saturating_add(line_bytes);
+    }
+
+    let mut body = kept_lines.join("\n").trim_end().to_string();
+    if truncated && in_code_fence {
+        body.push_str("\n```");
+    }
+    if body.is_empty() {
+        footer.trim_start().to_string()
+    } else {
+        format!("{body}{footer}")
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct FeishuMarkdownOverflowOptions<'a> {
+    pub file_name: &'a str,
+    pub guide_message: &'a str,
+    pub reply_to_message_id: Option<&'a str>,
+    pub reply_in_thread: bool,
+    pub fallback_reply_to_root_id: Option<&'a str>,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) enum FeishuMarkdownDelivery {
+    Inline(SendResult),
+    MarkdownFile {
+        file_result: SendResult,
+        notice_result: Option<SendResult>,
+    },
+    EmergencyFallback(SendResult),
+}
+
+impl FeishuMarkdownDelivery {
+    pub(crate) fn primary_message_id(&self) -> Option<&str> {
+        match self {
+            Self::Inline(res) | Self::EmergencyFallback(res) => res.message_id.as_deref(),
+            Self::MarkdownFile {
+                file_result,
+                notice_result,
+            } => notice_result
+                .as_ref()
+                .and_then(|res| res.message_id.as_deref())
+                .or(file_result.message_id.as_deref()),
+        }
+    }
+
+    pub(crate) fn delivered_as_file(&self) -> bool {
+        matches!(self, Self::MarkdownFile { .. })
+    }
+}
+
+impl FeishuProvider {
+    async fn send_post_markdown_with_routing(
+        &self,
+        config: &ImProviderConfig,
+        target: &ImTarget,
+        markdown: &str,
+        reply_to_message_id: Option<&str>,
+        reply_in_thread: bool,
+        fallback_reply_to_root_id: Option<&str>,
+    ) -> Result<SendResult> {
+        let uuid = uuid::Uuid::new_v4().to_string();
+        let reply_msg_id = reply_to_message_id.map(str::trim).filter(|v| !v.is_empty());
+        if let Some(msg_id) = reply_msg_id {
+            match self
+                .reply_post_markdown(config, msg_id, markdown, reply_in_thread, Some(&uuid))
+                .await
+            {
+                Ok(res) => Ok(res),
+                Err(primary_err) if is_feishu_message_oversize_error(&primary_err) => {
+                    Err(primary_err)
+                }
+                Err(primary_err) => {
+                    if let Some(root_id) = fallback_reply_to_root_id
+                        .map(str::trim)
+                        .filter(|v| !v.is_empty() && *v != msg_id)
+                    {
+                        let retry_uuid = uuid::Uuid::new_v4().to_string();
+                        self.reply_post_markdown(
+                            config,
+                            root_id,
+                            markdown,
+                            reply_in_thread,
+                            Some(&retry_uuid),
+                        )
+                        .await
+                    } else if reply_in_thread {
+                        let fallback_uuid = uuid::Uuid::new_v4().to_string();
+                        self.send_post_markdown(config, target, markdown, Some(&fallback_uuid))
+                            .await
+                    } else {
+                        Err(primary_err)
+                    }
+                }
+            }
+        } else {
+            self.send_post_markdown(config, target, markdown, Some(&uuid))
+                .await
+        }
+    }
+
+    /// Upload `full_markdown` as a `.md` file attachment and deliver it to the
+    /// target chat/thread, followed by a concise syntactically clean guide
+    /// message. If uploading or sending the `.md` file fails, gracefully falls
+    /// back to a syntax-safe truncated notice without splitting Markdown tables.
+    pub(crate) async fn send_markdown_as_file_attachment(
+        &self,
+        config: &ImProviderConfig,
+        target: &ImTarget,
+        full_markdown: &str,
+        opts: FeishuMarkdownOverflowOptions<'_>,
+    ) -> Result<FeishuMarkdownDelivery> {
+        let upload_and_send = async {
+            let file_key = self
+                .upload_file(
+                    config,
+                    opts.file_name,
+                    full_markdown.as_bytes().to_vec(),
+                    Some("text/markdown; charset=utf-8"),
+                )
+                .await?;
+            let uuid = uuid::Uuid::new_v4().to_string();
+            let reply_msg_id = opts
+                .reply_to_message_id
+                .map(str::trim)
+                .filter(|v| !v.is_empty());
+            let file_result = if let Some(msg_id) = reply_msg_id {
+                match self
+                    .reply_file(config, msg_id, &file_key, opts.reply_in_thread, Some(&uuid))
+                    .await
+                {
+                    Ok(res) => res,
+                    Err(_) => {
+                        if let Some(root_id) = opts
+                            .fallback_reply_to_root_id
+                            .map(str::trim)
+                            .filter(|v| !v.is_empty() && *v != msg_id)
+                        {
+                            let retry_uuid = uuid::Uuid::new_v4().to_string();
+                            match self
+                                .reply_file(
+                                    config,
+                                    root_id,
+                                    &file_key,
+                                    opts.reply_in_thread,
+                                    Some(&retry_uuid),
+                                )
+                                .await
+                            {
+                                Ok(res) => res,
+                                Err(_) => {
+                                    let direct_uuid = uuid::Uuid::new_v4().to_string();
+                                    self.send_file(config, target, &file_key, Some(&direct_uuid))
+                                        .await?
+                                }
+                            }
+                        } else {
+                            let direct_uuid = uuid::Uuid::new_v4().to_string();
+                            self.send_file(config, target, &file_key, Some(&direct_uuid))
+                                .await?
+                        }
+                    }
+                }
+            } else {
+                self.send_file(config, target, &file_key, Some(&uuid))
+                    .await?
+            };
+            Ok::<SendResult, BifrostError>(file_result)
+        }
+        .await;
+
+        match upload_and_send {
+            Ok(file_result) => {
+                let notice_result = self
+                    .send_post_markdown_with_routing(
+                        config,
+                        target,
+                        opts.guide_message,
+                        opts.reply_to_message_id,
+                        opts.reply_in_thread,
+                        opts.fallback_reply_to_root_id,
+                    )
+                    .await
+                    .ok();
+                Ok(FeishuMarkdownDelivery::MarkdownFile {
+                    file_result,
+                    notice_result,
+                })
+            }
+            Err(upload_err) => {
+                tracing::warn!(
+                    provider_id = %config.id,
+                    file_name = opts.file_name,
+                    error = %upload_err,
+                    "Feishu .md overflow attachment upload/send failed; sending syntax-safe degraded summary"
+                );
+                let safe_notice = build_safe_markdown_fallback_notice(
+                    full_markdown,
+                    opts.file_name,
+                    &upload_err.to_string(),
+                );
+                let res = self
+                    .send_post_markdown_with_routing(
+                        config,
+                        target,
+                        &safe_notice,
+                        opts.reply_to_message_id,
+                        opts.reply_in_thread,
+                        opts.fallback_reply_to_root_id,
+                    )
+                    .await?;
+                Ok(FeishuMarkdownDelivery::EmergencyFallback(res))
+            }
+        }
+    }
+
+    /// Send Markdown via Feishu `post` rich-text when within Feishu's single
+    /// message byte budget; automatically switch to uploading a `.md` document
+    /// attachment + concise guide bubble if the serialized payload exceeds
+    /// [`FEISHU_POST_CONTENT_MAX_BYTES`] OR if Feishu rejects the inline post
+    /// with an oversize error code at runtime.
+    pub(crate) async fn send_post_markdown_or_file(
+        &self,
+        config: &ImProviderConfig,
+        target: &ImTarget,
+        markdown: &str,
+        opts: FeishuMarkdownOverflowOptions<'_>,
+    ) -> Result<FeishuMarkdownDelivery> {
+        if feishu_post_markdown_exceeds_limit(markdown) {
+            return self
+                .send_markdown_as_file_attachment(config, target, markdown, opts)
+                .await;
+        }
+        match self
+            .send_post_markdown_with_routing(
+                config,
+                target,
+                markdown,
+                opts.reply_to_message_id,
+                opts.reply_in_thread,
+                opts.fallback_reply_to_root_id,
+            )
+            .await
+        {
+            Ok(res) => Ok(FeishuMarkdownDelivery::Inline(res)),
+            Err(err) if is_feishu_message_oversize_error(&err) => {
+                tracing::warn!(
+                    provider_id = %config.id,
+                    file_name = opts.file_name,
+                    error = %err,
+                    "Feishu rejected inline post as oversized; retrying as .md file attachment"
+                );
+                self.send_markdown_as_file_attachment(config, target, markdown, opts)
+                    .await
+            }
+            Err(err) => Err(err),
+        }
+    }
 }

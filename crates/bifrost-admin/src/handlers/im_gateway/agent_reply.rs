@@ -599,45 +599,35 @@ pub(super) async fn send_manager_natural_reply_from_work_dir(
     let mut sent_message_id = None;
     if !text_to_send.is_empty() {
         let thread_reply_msg_id = event_thread_reply_context(event).map(|(_, msg_id)| msg_id);
-        let uuid = uuid::Uuid::new_v4().to_string();
-        let send_res = if let Some(msg_id) = thread_reply_msg_id {
-            match feishu
-                .reply_post_markdown(provider, msg_id, &text_to_send, true, Some(&uuid))
-                .await
-            {
-                Ok(res) => Ok(res),
-                Err(primary_err) => {
-                    if let Some(root_id) = event_thread_reply_fallback_root_id(event, msg_id) {
-                        log_feishu_thread_root_fallback(
-                            provider,
-                            event,
-                            msg_id,
-                            root_id,
-                            &primary_err,
-                        );
-                        let retry_uuid = uuid::Uuid::new_v4().to_string();
-                        feishu
-                            .reply_post_markdown(
-                                provider,
-                                root_id,
-                                &text_to_send,
-                                true,
-                                Some(&retry_uuid),
-                            )
-                            .await
-                    } else {
-                        Err(primary_err)
-                    }
-                }
-            }
-        } else {
-            feishu
-                .send_post_markdown(provider, &reply_target, &text_to_send, Some(&uuid))
-                .await
-        };
-        let (status, message_id, error) = match send_res {
-            Ok(res) => (MessageStatus::Success, res.message_id, None),
-            Err(err) => (MessageStatus::Failed, None, Some(err.to_string())),
+        let fallback_root_id = thread_reply_msg_id
+            .and_then(|msg_id| event_thread_reply_fallback_root_id(event, msg_id));
+        let guide_message = "📄 回复内容较长（已超过飞书单条消息上限），已将完整 Markdown 作为文档 `reply.md` 发送，请点击上方附件查看完整内容。";
+        let (status, message_id, msg_type, error) = match feishu
+            .send_post_markdown_or_file(
+                provider,
+                &reply_target,
+                &text_to_send,
+                crate::im_gateway::feishu::FeishuMarkdownOverflowOptions {
+                    file_name: "reply.md",
+                    guide_message,
+                    reply_to_message_id: thread_reply_msg_id,
+                    reply_in_thread: thread_reply_msg_id.is_some(),
+                    fallback_reply_to_root_id: fallback_root_id,
+                },
+            )
+            .await
+        {
+            Ok(delivery) => (
+                MessageStatus::Success,
+                delivery.primary_message_id().map(ToString::to_string),
+                if delivery.delivered_as_file() {
+                    "file"
+                } else {
+                    "post"
+                },
+                None,
+            ),
+            Err(err) => (MessageStatus::Failed, None, "post", Some(err.to_string())),
         };
         sent_message_id = message_id.clone();
         let _ = message_log_store.add(ImMessageLog {
@@ -649,7 +639,7 @@ pub(super) async fn send_manager_natural_reply_from_work_dir(
             target_id: Some(reply_target.receive_id.clone()),
             target_name: Some("Manager Reply".to_string()),
             message_id,
-            msg_type: Some("post".to_string()),
+            msg_type: Some(msg_type.to_string()),
             content_preview: Some(truncate_str(&text_to_send, 200)),
             content: Some(text_to_send),
             trigger: Some("agent_manager".to_string()),
@@ -866,11 +856,27 @@ async fn send_agent_reply_with_title_and_base_dir(
             .map(|(_, msg_id)| msg_id)
             .or(event.source.message_id.as_deref()),
     };
-    let send_result = if let (
-        AgentReplyCardKind::Standard { .. },
-        Some(feishu),
-        Some(card_msg_id),
-    ) = (card_kind, client.feishu(), interactive_callback_card_id)
+    let fallback_root_id =
+        reply_to_message_id.and_then(|msg_id| event_thread_reply_fallback_root_id(event, msg_id));
+    let mut delivered_as_md_file = false;
+    let mut send_result = if let (Some(feishu), true) = (
+        client.feishu(),
+        provider.provider_type == ImProviderType::Feishu
+            && crate::im_gateway::feishu::feishu_card_exceeds_limit(&card),
+    ) {
+        send_feishu_reply_as_md_file(
+            &feishu,
+            provider,
+            &reply_target,
+            reply_text,
+            reply_to_message_id,
+            reply_in_thread,
+            fallback_root_id,
+            &mut delivered_as_md_file,
+        )
+        .await
+    } else if let (AgentReplyCardKind::Standard { .. }, Some(feishu), Some(card_msg_id)) =
+        (card_kind, client.feishu(), interactive_callback_card_id)
     {
         match feishu.patch_card(provider, card_msg_id, card.clone()).await {
             Ok(()) => Ok(crate::im_gateway::types::SendResult {
@@ -958,6 +964,24 @@ async fn send_agent_reply_with_title_and_base_dir(
         )
         .await
     };
+    if let (Err(err), Some(feishu)) = (&send_result, client.feishu()) {
+        if provider.provider_type == ImProviderType::Feishu
+            && crate::im_gateway::feishu::is_feishu_message_oversize_error(err)
+        {
+            warn!(provider_id = %provider.id, error = %err, "Feishu rejected reply card as oversized; retrying as .md file attachment");
+            send_result = send_feishu_reply_as_md_file(
+                &feishu,
+                provider,
+                &reply_target,
+                reply_text,
+                reply_to_message_id,
+                reply_in_thread,
+                fallback_root_id,
+                &mut delivered_as_md_file,
+            )
+            .await;
+        }
+    }
 
     let (status, message_id, error_msg) = match &send_result {
         Ok(r) => (MessageStatus::Success, r.message_id.clone(), None),
@@ -972,7 +996,11 @@ async fn send_agent_reply_with_title_and_base_dir(
         target_id: Some(reply_target.receive_id.clone()),
         target_name: Some(reply_target.display_name.clone()),
         message_id: message_id.clone(),
-        msg_type: Some("interactive".to_string()),
+        msg_type: Some(if delivered_as_md_file {
+            "file".to_string()
+        } else {
+            "interactive".to_string()
+        }),
         content_preview: Some(truncate_str(&reply_text_for_card, 200)),
         content: Some(reply_text_for_card.clone()),
         trigger: Some("agent".to_string()),
@@ -991,6 +1019,39 @@ async fn send_agent_reply_with_title_and_base_dir(
     }
 
     message_id
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn send_feishu_reply_as_md_file(
+    feishu: &crate::im_gateway::feishu::FeishuProvider,
+    provider: &ImProviderConfig,
+    reply_target: &ImTarget,
+    reply_text: &str,
+    reply_to_message_id: Option<&str>,
+    reply_in_thread: bool,
+    fallback_reply_to_root_id: Option<&str>,
+    delivered_as_md_file: &mut bool,
+) -> bifrost_core::Result<crate::im_gateway::types::SendResult> {
+    let guide_message = "📄 回复内容较长（已超过飞书单条消息上限），已将完整 Markdown 作为文档 `reply.md` 发送，请点击上方附件查看完整内容。";
+    let delivery = feishu
+        .send_markdown_as_file_attachment(
+            provider,
+            reply_target,
+            reply_text,
+            crate::im_gateway::feishu::FeishuMarkdownOverflowOptions {
+                file_name: "reply.md",
+                guide_message,
+                reply_to_message_id,
+                reply_in_thread,
+                fallback_reply_to_root_id,
+            },
+        )
+        .await?;
+    *delivered_as_md_file = delivery.delivered_as_file();
+    Ok(crate::im_gateway::types::SendResult {
+        message_id: delivery.primary_message_id().map(ToString::to_string),
+        request_id: None,
+    })
 }
 
 #[derive(Clone, Copy)]

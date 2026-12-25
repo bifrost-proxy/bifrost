@@ -2504,7 +2504,8 @@ mod tests {
             .await
         );
 
-        // 5. Reaction on P2P message from non-owner PIN is unauthorized; missing message_id ignored
+        // 5. Reaction on P2P message from non-owner PIN is unauthorized; missing message_id ignored;
+        // reaction when fetch_chat_info fails falls back to local chat_type inference
         let mut empty_react = bot_join_evt.clone();
         empty_react.event_type =
             crate::im_gateway::feishu::MESSAGE_REACTION_CREATED_EVENT_TYPE.to_string();
@@ -2524,7 +2525,183 @@ mod tests {
             ReactionActionOutcome::IgnoredNotBotMessage
         );
 
+        let p2p_anchor = crate::im_gateway::group_context::FeishuMessageAnchor {
+            provider_id: provider.id.clone(),
+            chat_id: "oc_p2p_1".to_string(),
+            message_id: "om_p2p_anchor_1".to_string(),
+            source_session_key: format!("im:{}:ou_owner", provider.id),
+            run_id: None,
+            runner_id: "codex".to_string(),
+            adapter: "codex".to_string(),
+            transport: "exec".to_string(),
+            external_thread_id: None,
+            external_turn_id: None,
+            checkpoint_thread_id: None,
+            status: "ready".to_string(),
+        };
+        service
+            .group_context_store
+            .upsert_feishu_message_anchor(&p2p_anchor, now)
+            .unwrap();
+        let mut p2p_pin_non_owner = ImEvent {
+            event_id: "ev_p2p_pin_stranger".to_string(),
+            provider_id: provider.id.clone(),
+            provider_type: ImProviderType::Feishu,
+            event_type: crate::im_gateway::feishu::MESSAGE_REACTION_CREATED_EVENT_TYPE.to_string(),
+            source: crate::im_gateway::types::ImEventSource {
+                chat_id: None,
+                chat_type: None,
+                user_id: Some("ou_stranger".to_string()),
+                message_id: Some("om_p2p_anchor_1".to_string()),
+                ..Default::default()
+            },
+            message: Some(crate::im_gateway::types::ImEventMessage {
+                raw_type: Some("reaction".to_string()),
+                raw_content: Some(serde_json::json!({
+                    "message_id": "om_p2p_anchor_1",
+                    "reaction_type": { "emoji_type": "PIN" }
+                })),
+                ..Default::default()
+            }),
+            received_at: now,
+            raw_digest: None,
+        };
+        assert_eq!(
+            handle_feishu_reaction_event(
+                &client,
+                &provider,
+                &mut p2p_pin_non_owner,
+                &service.group_context_store,
+                &service.message_log_store,
+                &service.agent_session_manager,
+                &service.progress_registry,
+                None,
+            )
+            .await,
+            ReactionActionOutcome::IgnoredUnauthorized
+        );
+
+        let mut offline_anchor = p2p_anchor;
+        offline_anchor.chat_id = "oc_p2p_recent".to_string();
+        offline_anchor.message_id = "om_offline_anchor".to_string();
+        service
+            .group_context_store
+            .upsert_feishu_message_anchor(&offline_anchor, now)
+            .unwrap();
+        let mut offline_provider = provider.clone();
+        offline_provider.base_url = Some("http://127.0.0.1:9/open-apis".to_string());
+        let mut offline_thumb = p2p_pin_non_owner;
+        offline_thumb.source.user_id = Some("ou_owner".to_string());
+        offline_thumb.source.message_id = Some("om_offline_anchor".to_string());
+        offline_thumb.message.as_mut().unwrap().raw_content = Some(serde_json::json!({
+            "message_id": "om_offline_anchor",
+            "reaction_type": { "emoji_type": "THUMBSUP" }
+        }));
+        assert_eq!(
+            handle_feishu_reaction_event(
+                &client,
+                &offline_provider,
+                &mut offline_thumb,
+                &service.group_context_store,
+                &service.message_log_store,
+                &service.agent_session_manager,
+                &service.progress_registry,
+                None,
+            )
+            .await,
+            ReactionActionOutcome::LoggedFeedbackOnly
+        );
+        assert_eq!(offline_thumb.source.chat_type.as_deref(), Some("p2p"));
+
         // 6. format_manager_tasks_summary with None manager_context
         assert!(format_manager_tasks_summary(&provider, None).contains("未启用"));
+    }
+
+    #[tokio::test]
+    async fn event_loop_owner_open_id_hot_reloads_from_provider_store() {
+        let server = spawn_ux_mock_server(0).await;
+        let temp = tempfile::tempdir().unwrap();
+        let service = Arc::new(ImGatewayService::new(temp.path()));
+        let mut initial_provider = test_provider(&server.base_url);
+        initial_provider.owner_open_id = Some("ou_old_owner".to_string());
+        service
+            .provider_store
+            .add(initial_provider.clone())
+            .unwrap();
+
+        // Hot-update owner_open_id in provider_store (as PATCH /providers/:id does)
+        // while the event loop still holds `initial_provider` from startup.
+        let mut updated_provider = initial_provider.clone();
+        updated_provider.owner_open_id = Some("ou_new_owner".to_string());
+        service.provider_store.update(updated_provider).unwrap();
+
+        let client =
+            ImProviderClient::Feishu(Arc::clone(service.connection_manager.feishu_provider()));
+        let (tx, rx) = mpsc::unbounded_channel();
+        let loop_handle = tokio::spawn(run_event_loop_with_options(
+            rx,
+            client,
+            initial_provider.clone(),
+            Arc::clone(&service.event_store),
+            Arc::clone(&service.message_log_store),
+            Arc::clone(&service.group_context_store),
+            Arc::clone(&service.feishu_group_permission_store),
+            Arc::clone(&service.route_store),
+            Arc::clone(&service.provider_store),
+            Arc::clone(&service.agent_config_store),
+            Arc::clone(&service.schedule_store),
+            Arc::clone(&service.scheduler),
+            Arc::clone(&service.target_store),
+            Arc::clone(&service.connection_manager),
+            Arc::clone(&service.agent_session_manager),
+            Arc::clone(&service.external_cli_config_store),
+            Arc::clone(&service.queue_manager),
+            Arc::clone(&service.progress_registry),
+            EventLoopOptions {
+                send_online_notification: false,
+                manager_context: None,
+            },
+        ));
+
+        let make_msg = |event_id: &str, sender: &str, text: &str| ImEvent {
+            event_id: event_id.to_string(),
+            provider_id: initial_provider.id.clone(),
+            provider_type: ImProviderType::Feishu,
+            event_type: "message.receive".to_string(),
+            source: crate::im_gateway::types::ImEventSource {
+                chat_id: Some("oc_p2p_1".to_string()),
+                chat_type: Some("p2p".to_string()),
+                user_id: Some(sender.to_string()),
+                message_id: Some(format!("om_{event_id}")),
+                ..Default::default()
+            },
+            message: Some(crate::im_gateway::types::ImEventMessage {
+                text: text.to_string(),
+                raw_type: Some("text".to_string()),
+                ..Default::default()
+            }),
+            received_at: now_ms(),
+            raw_digest: None,
+        };
+
+        tx.send(make_msg("ev_old", "ou_old_owner", "/help"))
+            .unwrap();
+        tx.send(make_msg("ev_new", "ou_new_owner", "/help"))
+            .unwrap();
+        drop(tx);
+        tokio::time::timeout(std::time::Duration::from_secs(10), loop_handle)
+            .await
+            .expect("owner hot-reload event loop timeout")
+            .expect("owner hot-reload event loop panic");
+
+        let logs = service.message_log_store.list();
+        assert!(logs.iter().any(|l| {
+            l.event_id.as_deref() == Some("ev_old") && l.status == MessageStatus::Rejected
+        }));
+        assert!(logs.iter().any(|l| {
+            l.event_id.as_deref() == Some("ev_new")
+                && l.direction == MessageDirection::Inbound
+                && l.status == MessageStatus::Success
+        }));
     }
 }
