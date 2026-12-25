@@ -197,7 +197,15 @@ fn make_feishu_provider(id: &str, base_url: &str, mode: ImProviderAgentMode) -> 
     }
 }
 
-fn configure_mock_runner(service: &ImGatewayService, runner_id: &str, shell_script: &str) {
+fn test_python_executable() -> &'static str {
+    if cfg!(windows) {
+        "python"
+    } else {
+        "python3"
+    }
+}
+
+fn configure_mock_runner(service: &ImGatewayService, runner_id: &str, python_script: &str) {
     let mut cfg = service.external_cli_config_store.load();
     cfg.default_runner_id = runner_id.to_string();
     cfg.runners.insert(
@@ -207,8 +215,8 @@ fn configure_mock_runner(service: &ImGatewayService, runner_id: &str, shell_scri
             adapter: "mock".to_string(),
             instructions: None,
             adapter_config: ExternalCliAdapterConfig {
-                executable: Some("sh".to_string()),
-                args: vec!["-c".to_string(), shell_script.to_string()],
+                executable: Some(test_python_executable().to_string()),
+                args: vec!["-c".to_string(), python_script.to_string()],
                 ..Default::default()
             },
             inject_bifrost_tools: false,
@@ -414,16 +422,18 @@ async fn manager_schedules_http_crud_security_guardrails_and_execution_flow() {
     configure_mock_runner(
         &service,
         "mock-mgr",
-        r#"input=$(cat)
-if printf '%s' "$input" | grep -q "SILENT_CHECK"; then
-  printf '%s\n' '{"type":"assistant_final","content":"NO_ACTION"}'
-elif printf '%s' "$input" | grep -q "FAIL_NOW"; then
-  exit 2
-elif printf '%s' "$input" | grep -q "Bifrost Manager Scheduled Wakeup" && printf '%s' "$input" | grep -q "Agent Manager Mode: enabled"; then
-  printf '%s\n' '{"type":"assistant_final","content":"Morning digest: all services healthy."}'
-else
-  printf '%s\n' '{"type":"assistant_final","content":"MISSING_MANAGER_CONTEXT"}'
-fi"#,
+        r#"import json, sys
+text = sys.stdin.buffer.read().decode("utf-8", errors="replace")
+if "SILENT_CHECK" in text:
+    out = {"type": "assistant_final", "content": "NO_ACTION"}
+elif "FAIL_NOW" in text:
+    sys.exit(2)
+elif "Bifrost Manager Scheduled Wakeup" in text and "Agent Manager Mode: enabled" in text:
+    out = {"type": "assistant_final", "content": "Morning digest: all services healthy."}
+else:
+    out = {"type": "assistant_final", "content": "MISSING_MANAGER_CONTEXT"}
+sys.stdout.buffer.write((json.dumps(out) + "\n").encode("utf-8"))
+"#,
     );
 
     let (addr, server_task) = spawn_test_server(Arc::clone(&service)).await;
@@ -683,6 +693,8 @@ fi"#,
         Some(("chat_id", "oc_chat_1")),
         None,
         None,
+        None,
+        None,
     )
     .expect("manager runtime context");
     assert!(runtime_ctx.contains("Managed Schedules ("));
@@ -800,7 +812,10 @@ async fn process_due_schedule_handles_misfire_skip_expiry_once_and_silent_delive
     configure_mock_runner(
         &service,
         "mock-due",
-        r#"printf '%s\n' '{"type":"assistant_final","content":"Silent audit completed"}'"#,
+        r#"import json, sys
+sys.stdin.buffer.read()
+sys.stdout.buffer.write((json.dumps({"type": "assistant_final", "content": "Silent audit completed"}) + "\n").encode("utf-8"))
+"#,
     );
 
     let now = now_ms();
@@ -952,12 +967,11 @@ async fn manager_schedule_edge_paths_patch_delivery_queue_drain_and_context_cove
     configure_mock_runner(
         &service,
         "mock-edge",
-        r#"input=$(cat)
-if printf '%s' "$input" | grep -q "EMPTY_OK"; then
-  printf '%s\n' '{"type":"assistant_final","content":""}'
-else
-  printf '%s\n' '{"type":"assistant_final","content":"Followup handled"}'
-fi"#,
+        r#"import json, sys
+text = sys.stdin.buffer.read().decode("utf-8", errors="replace")
+content = "" if "EMPTY_OK" in text else "Followup handled"
+sys.stdout.buffer.write((json.dumps({"type": "assistant_final", "content": content}) + "\n").encode("utf-8"))
+"#,
     );
     {
         let mut cfg = service.external_cli_config_store.load();
