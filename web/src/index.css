@@ -383,6 +383,7 @@ body:has(.web-layout) {
   overscroll-behavior-y: none;
 }
 .web-layout .app-content,
+.web-layout .observe-scroll-container,
 .web-layout .settings-tabs > .ant-tabs-content-holder {
   overscroll-behavior-y: contain;
   scroll-padding-block: 8px;
@@ -390,6 +391,7 @@ body:has(.web-layout) {
 :root[data-keyboard-open="true"]
   :is(
     .web-layout .app-content,
+    .web-layout .observe-scroll-container,
     .web-layout .settings-tabs > .ant-tabs-content-holder,
     .standalone-page,
     .bifrost-login

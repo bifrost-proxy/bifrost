@@ -65,6 +65,7 @@ import {
   runSourceLabel,
 } from "./runSummary";
 import { useI18n } from "../../i18n";
+import ToolboxBreadcrumb from "../../components/ToolboxBreadcrumb";
 import styles from "./index.module.css";
 
 const { Text, Title, Paragraph } = Typography;
@@ -254,11 +255,21 @@ function AIHubPage() {
       .join(", ") || t("ai.hub.none");
 
   return (
-    <main
-      className={styles.hubPage}
-      data-testid="ai-module-hub"
-      style={{ background: token.colorBgLayout }}
+    <div
+      style={{
+        display: "flex",
+        flexDirection: "column",
+        height: "100%",
+        minHeight: 0,
+        overflow: "hidden",
+      }}
     >
+      <ToolboxBreadcrumb title={t("toolbox.tool.ai.title")} />
+      <main
+        className={styles.hubPage}
+        data-testid="ai-module-hub"
+        style={{ flex: 1, minHeight: 0, background: token.colorBgLayout }}
+      >
       <div className={styles.hubContent} data-testid="ai-hub-content">
         <div className={styles.hubHeading}>
           <div>
@@ -409,7 +420,8 @@ function AIHubPage() {
           />
         </div>
       </div>
-    </main>
+      </main>
+    </div>
   );
 }
 
@@ -418,11 +430,13 @@ function AIDetailPage({
   description,
   children,
   scroll = false,
+  directFromToolbox = false,
 }: {
   title: string;
   description: string;
   children: ReactNode;
   scroll?: boolean;
+  directFromToolbox?: boolean;
 }) {
   const { token } = theme.useToken();
   const { t } = useI18n();
@@ -441,6 +455,14 @@ function AIDetailPage({
       }
       data-testid="ai-detail-page"
     >
+      <ToolboxBreadcrumb
+        title={title}
+        parentCrumb={
+          directFromToolbox
+            ? undefined
+            : { to: "/ai", label: t("toolbox.tool.ai.title") }
+        }
+      />
       <header
         className={styles.detailHeader}
         style={{
@@ -482,7 +504,8 @@ function AIDetailPage({
   );
 }
 
-function RunRecordsPage() {
+export function RunRecordsPanel() {
+  const { token } = theme.useToken();
   const screens = useBreakpoint();
   const { t, locale } = useI18n();
   const dateLocale = locale === "zh-CN" ? "zh-CN" : "en-US";
@@ -631,12 +654,19 @@ function RunRecordsPage() {
   ];
 
   return (
-    <AIDetailPage
-      title={t("ai.module.runs.title")}
-      description={t("ai.module.runs.description")}
-      scroll
+    <div
+      className={styles.runPage}
+      data-testid="agent-run-summaries"
+      style={
+        {
+          "--ai-bg-container": token.colorBgContainer,
+          "--ai-border-secondary": token.colorBorderSecondary,
+          "--ai-text": token.colorText,
+          "--ai-text-secondary": token.colorTextSecondary,
+          "--ai-text-tertiary": token.colorTextTertiary,
+        } as CSSProperties
+      }
     >
-      <div className={styles.runPage} data-testid="agent-run-summaries">
         <section className={styles.runOverview} aria-label={t("ai.runs.overview")}>
           <div>
             <span className={styles.overviewValue}>
@@ -815,7 +845,19 @@ function RunRecordsPage() {
             </Button>
           </div>
         )}
-      </div>
+    </div>
+  );
+}
+
+function RunRecordsPage() {
+  const { t } = useI18n();
+  return (
+    <AIDetailPage
+      title={t("ai.module.runs.title")}
+      description={t("ai.module.runs.description")}
+      scroll
+    >
+      <RunRecordsPanel />
     </AIDetailPage>
   );
 }
@@ -839,6 +881,7 @@ export default function AI() {
           <AIDetailPage
             title={t("ai.module.asr.title")}
             description={t("ai.module.asr.description")}
+            directFromToolbox
           >
             <ASR />
           </AIDetailPage>

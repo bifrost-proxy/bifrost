@@ -261,7 +261,7 @@ export default function Activity() {
                 {stat.view ? (
                   <Link
                     className={styles.statLink}
-                    to={stat.view === "usage" ? "/settings?tab=metrics" : "/settings?tab=metrics&view=health"}
+                    to={stat.view === "usage" ? "/observe" : "/observe?view=health"}
                     title={t(stat.view === "usage" ? "settings.observe.analysis" : "settings.observe.health")}
                   >
                     {stat.label}

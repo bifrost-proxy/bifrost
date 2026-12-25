@@ -1,0 +1,28 @@
+const en = {
+  title: "Toolbox",
+  subtitle: "Modular proxy, debugging, routing, and AI automation utilities.",
+  backToToolbox: "Toolbox",
+  openToolAria: "Open {title}",
+  "group.proxyDebug.title": "Proxy & Debugging",
+  "group.proxyDebug.subtitle": "Inspect, script, replay, and route traffic with precision.",
+  "group.remoteAi.title": "Remote & AI Automation",
+  "group.remoteAi.subtitle": "Cross-device execution, IM agent workspaces, and local speech.",
+  "tool.values.title": "Values",
+  "tool.values.description": "Reusable variables and payload templates referenced by rules.",
+  "tool.scripts.title": "Scripts",
+  "tool.scripts.description": "Custom JavaScript hooks for request, response, and decode flows.",
+  "tool.replay.title": "Replay",
+  "tool.replay.description": "Compose, edit, and replay HTTP/HTTPS requests with collections.",
+  "tool.devtools.title": "DevTools",
+  "tool.devtools.description": "Inspect remote DOM, console, storage, and bridged page traffic.",
+  "tool.policy.title": "VPN Routing Policy",
+  "tool.policy.description": "Orchestrate routing rules, shared plans, exits, and device accounts.",
+  "tool.remoteInvoke.title": "Remote Invoke",
+  "tool.remoteInvoke.description": "Device pairing, remote shell policies, file access, and automation.",
+  "tool.ai.title": "Agent Manager & IM",
+  "tool.ai.description": "Feishu & Weixin channels, Agent Manager workspaces, and runners.",
+  "tool.asr.title": "Speech Transcription (ASR)",
+  "tool.asr.description": "Local speech recognition, directory tasks, and voiceprint workbench.",
+};
+
+export default en;

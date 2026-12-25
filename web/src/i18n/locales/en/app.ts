@@ -4,6 +4,8 @@ const en = {
   navReplay: "Replay",
   navPolicy: "Policies",
   navRules: "Rules",
+  navObserve: "Observe",
+  navToolbox: "Toolbox",
   navScripts: "Scripts",
   navAi: "AI",
   navDevtools: "DevTools",

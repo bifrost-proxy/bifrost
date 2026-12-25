@@ -38,6 +38,7 @@ const BIFROST_CLOUD_URL_PLACEHOLDER = "https://your-sync.example.com";
 interface SyncTabProps {
   syncStatus: SyncStatus | null;
   syncLoading: boolean;
+  suppressFirstRunPrompt?: boolean;
   onSignIn: () => void;
   onProviderSignIn?: (
     provider: SyncProviderStatus,
@@ -239,6 +240,7 @@ function localizeProviderDescription(
 export default function SyncTab({
   syncStatus,
   syncLoading,
+  suppressFirstRunPrompt = false,
   onSignIn,
   onProviderSignIn,
   onProviderRemoteBaseUrlSave,
@@ -272,10 +274,10 @@ export default function SyncTab({
   const showOverviewAlert = shouldShowSyncProviderOverviewAlert(providers);
 
   useEffect(() => {
-    if (syncStatus?.first_run_prompt_required) {
+    if (syncStatus?.first_run_prompt_required && !suppressFirstRunPrompt) {
       setFirstRunOpen(true);
     }
-  }, [syncStatus?.first_run_prompt_required]);
+  }, [syncStatus?.first_run_prompt_required, suppressFirstRunPrompt]);
 
   useEffect(() => {
     if (!providers.some((provider) => provider.id === selectedProviderId)) {

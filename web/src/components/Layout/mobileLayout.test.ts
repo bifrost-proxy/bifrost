@@ -12,17 +12,12 @@ describe("mobile layout", () => {
     const routes = [
       "/activity",
       "/traffic",
-      "/replay",
       "/rules",
-      "/values",
-      "/scripts",
-      "/ai",
-      "/devtools",
-      "/groups",
-      "/notifications",
+      "/observe",
+      "/toolbox",
       "/settings",
     ];
-    const entries = routes.map((key) => ({ key, hidden: key === "/groups" }));
+    const entries = routes.map((key) => ({ key, hidden: key === "/observe" }));
     const { primary, others } = mobileMenu(entries);
     expect(primary.map((e) => e.key)).toEqual([
       "/activity",
@@ -30,19 +25,10 @@ describe("mobile layout", () => {
       "/rules",
       "/settings",
     ]);
-    expect(others.map((e) => e.key)).toEqual([
-      "/replay",
-      "/values",
-      "/scripts",
-      "/ai",
-      "/devtools",
-      "/notifications",
-    ]);
+    expect(others.map((e) => e.key)).toEqual(["/toolbox"]);
     expect(
-      mobileMenu(routes.map((key) => ({ key }))).others.some(
-        (i) => i.key === "/groups",
-      ),
-    ).toBe(true);
+      mobileMenu(routes.map((key) => ({ key }))).others.map((i) => i.key),
+    ).toEqual(["/observe", "/toolbox"]);
     expect(mobileMenu([])).toEqual({ primary: [], others: [] });
   });
   it("reserves only occluded pixels and ignores pinch zoom or incomplete geometry", () => {

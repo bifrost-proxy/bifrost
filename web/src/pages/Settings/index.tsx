@@ -1,28 +1,24 @@
 import { Activity, useEffect, useLayoutEffect, useState, useCallback, useMemo, useRef, type CSSProperties } from "react";
-import { useSearchParams } from "react-router-dom";
+import { Navigate, useSearchParams } from "react-router-dom";
 import { useShallow } from "zustand/react/shallow";
 import {
   Alert,
+  Divider,
   Spin,
   Tabs,
+  Typography,
   message,
 } from "antd";
 import {
-  DashboardOutlined,
-  BranchesOutlined,
   CloudOutlined,
   GlobalOutlined,
-  KeyOutlined,
   SafetyCertificateOutlined,
   ThunderboltOutlined,
   SafetyOutlined,
-  ApiOutlined,
-  AppstoreOutlined,
-  TranslationOutlined,
 } from "@ant-design/icons";
 import { useMetricsStore } from "../../stores/useMetricsStore";
 import { useProxyStore } from "../../stores/useProxyStore";
-import { getAppMetrics, getHostMetrics } from "../../api/metrics";
+import { getAppMetrics } from "../../api/metrics";
 import {
   getProxyAddressInfo,
   type ProxyAddressInfo,
@@ -62,19 +58,17 @@ import {
   getCertQRCodeUrl,
   type CertInfo,
 } from "../../api/cert";
-import type { AppMetrics, HostMetrics, MetricsAggregateSummary } from "../../types";
+import type { AppMetrics } from "../../types";
 import { useWhitelistStore } from "../../stores/useWhitelistStore";
-import PolicyCenter from "../Policy";
 import ProxyTab from "./tabs/ProxyTab";
 import CertificateTab from "./tabs/CertificateTab";
-import MetricsTab from "./tabs/MetricsTab";
 import AccessControlTab from "./tabs/AccessControlTab";
 import PerformanceTab from "./tabs/PerformanceTab";
 import SyncTab from "./tabs/SyncTab";
 import TrayTab from "./tabs/TrayTab";
 import RemoteAccessTab from "./tabs/RemoteAccessTab";
-import RemoteInvokeTab from "./tabs/RemoteInvokeTab";
 import LanguageTab from "./tabs/LanguageTab";
+import { resolveSettingsRoute } from "./settingsRouting";
 import { useI18n } from "../../i18n";
 import { updateDesktopProxyPort } from "../../desktop/tauri";
 import {
@@ -90,22 +84,8 @@ import { showTlsWhitelistChangeSuccess } from "../../utils/tlsInterceptionNotice
 
 const TAB_PARAM = "tab";
 const HIGHLIGHT_PARAM = "highlight";
-const DEFAULT_TAB = "proxy";
 const MAX_BODY_PROBE_NEAR_LEFT_LABEL_GAP_PX = 16;
 const MAX_BODY_PROBE_SECOND_NEAR_LEFT_LABEL_GAP_PX = 28;
-const VALID_TABS = [
-  "proxy",
-  "certificate",
-  "policy",
-  "metrics",
-  "access",
-  "performance",
-  "tray",
-  "sync",
-  "remote",
-  "remote-invoke",
-  "language",
-];
 
 const maxBodyProbeLeftMarkStyle: CSSProperties = {
   transform: "translateX(0)",
@@ -146,42 +126,59 @@ function getErrorMessage(error: unknown, fallback: string): string {
 
 export default function Settings() {
   const { t } = useI18n();
-  const { overview, history, loading, error, fetchOverview, fetchHistory } =
+  const { overview, loading, error, fetchOverview } =
     useMetricsStore(
       useShallow((state) => ({
         overview: state.overview,
-        history: state.history,
         loading: state.loading,
         error: state.error,
         fetchOverview: state.fetchOverview,
-        fetchHistory: state.fetchHistory,
       })),
     );
   const [searchParams, setSearchParams] = useSearchParams();
 
-  const tabFromUrl = searchParams.get(TAB_PARAM);
-  const highlightFromUrl = searchParams.get(HIGHLIGHT_PARAM);
+  const routeResolution = resolveSettingsRoute(searchParams);
+  const isRedirect = routeResolution.kind === "redirect";
   const activeTab =
-    tabFromUrl && VALID_TABS.includes(tabFromUrl) ? tabFromUrl : DEFAULT_TAB;
+    routeResolution.kind === "tab" ? routeResolution.tab : "proxy";
+  const legacySection =
+    routeResolution.kind === "tab" ? routeResolution.legacySection : null;
+  const highlightFromUrl = searchParams.get(HIGHLIGHT_PARAM);
 
   const pageRef = useRef<HTMLDivElement>(null);
-  const subview = activeTab === "metrics" ? searchParams.get("view") : null;
   useLayoutEffect(() => {
+    if (isRedirect) return;
     const holder = pageRef.current?.querySelector<HTMLElement>(
       ".settings-tabs > .ant-tabs-content-holder",
     );
-    if (holder) {
-      holder.scrollTop = 0;
-      holder.scrollLeft = 0;
+    if (!holder) return;
+    if (
+      legacySection === "remote" ||
+      legacySection === "tray" ||
+      legacySection === "language"
+    ) {
+      const target = holder.querySelector<HTMLElement>(
+        `[data-settings-section="${legacySection}"]`,
+      );
+      if (target) {
+        target.scrollIntoView({ block: "start" });
+        return;
+      }
     }
-  }, [activeTab, subview]);
+    holder.scrollTop = 0;
+    holder.scrollLeft = 0;
+  }, [activeTab, isRedirect, legacySection]);
 
   const handleTabChange = useCallback(
     (key: string) => {
       setSearchParams(
         (prev) => {
-          prev.set(TAB_PARAM, key);
-          return prev;
+          const next = new URLSearchParams(prev);
+          next.set(TAB_PARAM, key);
+          if (key !== "performance") {
+            next.delete(HIGHLIGHT_PARAM);
+          }
+          return next;
         },
         { replace: true },
       );
@@ -215,26 +212,7 @@ export default function Settings() {
   const [breakpointPerfDraft, setBreakpointPerfDraft] =
     useState<BreakpointPerformanceConfig | null>(null);
   const perfUpdateTimers = useRef<Record<string, number>>({});
-  const [appMetricsError, setAppMetricsError] = useState(false);
-  const [hostMetricsError, setHostMetricsError] = useState(false);
   const [appMetrics, setAppMetrics] = useState<AppMetrics[]>([]);
-  const [appMetricsSummary, setAppMetricsSummary] = useState<MetricsAggregateSummary>({
-    total: 0,
-    requests: 0,
-    bytes_sent: 0,
-    bytes_received: 0,
-    total_traffic_bytes: 0,
-  });
-  const [appMetricsLoading, setAppMetricsLoading] = useState(false);
-  const [hostMetrics, setHostMetrics] = useState<HostMetrics[]>([]);
-  const [hostMetricsSummary, setHostMetricsSummary] = useState<MetricsAggregateSummary>({
-    total: 0,
-    requests: 0,
-    bytes_sent: 0,
-    bytes_received: 0,
-    total_traffic_bytes: 0,
-  });
-  const [hostMetricsLoading, setHostMetricsLoading] = useState(false);
   const [proxyAddressInfo, setProxyAddressInfo] =
     useState<ProxyAddressInfo | null>(null);
   const [proxySettings, setProxySettings] = useState<ProxySettings | null>(null);
@@ -356,36 +334,13 @@ export default function Settings() {
   }, [suppressRestartErrors]);
 
   const fetchAppMetricsData = useCallback(async () => {
-    setAppMetricsLoading(true);
     try {
       const response = await getAppMetrics();
-      setAppMetricsError(false);
       setAppMetrics(response.items);
-      setAppMetricsSummary(response.summary);
     } catch (error) {
-      setAppMetricsError(true);
       if (!suppressRestartErrors && !isConnectionIssueError(error)) {
         console.error("Failed to fetch app metrics");
       }
-    } finally {
-      setAppMetricsLoading(false);
-    }
-  }, [suppressRestartErrors]);
-
-  const fetchHostMetricsData = useCallback(async () => {
-    setHostMetricsLoading(true);
-    try {
-      const response = await getHostMetrics();
-      setHostMetricsError(false);
-      setHostMetrics(response.items);
-      setHostMetricsSummary(response.summary);
-    } catch (error) {
-      setHostMetricsError(true);
-      if (!suppressRestartErrors && !isConnectionIssueError(error)) {
-        console.error("Failed to fetch host metrics");
-      }
-    } finally {
-      setHostMetricsLoading(false);
     }
   }, [suppressRestartErrors]);
 
@@ -876,6 +831,7 @@ export default function Settings() {
   };
 
   useEffect(() => {
+    if (isRedirect) return;
     switch (activeTab) {
       case "proxy":
         void Promise.all([
@@ -893,24 +849,21 @@ export default function Settings() {
       case "certificate":
         void Promise.all([fetchCertInfoData(), fetchProxyAddressInfo()]);
         break;
-      case "access":
+      case "security":
         void fetchWhitelistStatus();
         break;
       case "performance":
         void fetchPerformanceConfig();
         break;
-      case "tray":
-        void fetchProxySettings();
-        break;
-      case "sync":
-      case "remote-invoke":
-        void fetchSyncStatusData();
+      case "general":
+        void Promise.all([fetchSyncStatusData(), fetchProxySettings()]);
         break;
       default:
         break;
     }
   }, [
     activeTab,
+    isRedirect,
     fetchAppMetricsData,
     fetchCertInfoData,
     fetchCliProxy,
@@ -926,7 +879,7 @@ export default function Settings() {
   ]);
 
   useEffect(() => {
-    if (activeTab !== "sync" && activeTab !== "remote-invoke") {
+    if (isRedirect || activeTab !== "general") {
       return;
     }
 
@@ -950,7 +903,7 @@ export default function Settings() {
       stopped = true;
       window.clearInterval(timer);
     };
-  }, [activeTab, applySyncStatus, suppressRestartErrors]);
+  }, [activeTab, applySyncStatus, isRedirect, suppressRestartErrors]);
 
   useEffect(() => {
     const timers = perfUpdateTimers.current;
@@ -1203,6 +1156,10 @@ HTTPS Proxy: 127.0.0.1:${overview?.server.port || 9900}`;
     [appMetrics],
   );
 
+  if (routeResolution.kind === "redirect") {
+    return <Navigate to={routeResolution.to} replace />;
+  }
+
   const shouldDeferToDesktopOverlay = !overview;
 
   if (loading && !overview && !suppressRestartErrors) {
@@ -1229,10 +1186,6 @@ HTTPS Proxy: 127.0.0.1:${overview?.server.port || 9900}`;
     return `${(bytes / Math.pow(k, i)).toFixed(1)} ${sizes[i]}`;
   };
 
-  const formatBytesRate = (bytesPerSec: number) => {
-    return `${formatBytes(bytesPerSec)}/s`;
-  };
-
   const buildSliderMarks = (
     min: number,
     max: number,
@@ -1257,8 +1210,6 @@ HTTPS Proxy: 127.0.0.1:${overview?.server.port || 9900}`;
       });
     return marks;
   };
-
-  const memoryPercent = overview?.metrics.memory_usage_percent ?? 0;
 
   const trafficDraft = perfDraft ?? performanceConfig?.traffic;
   const breakpointDraft = breakpointPerfDraft ?? performanceConfig?.breakpoint;
@@ -1379,15 +1330,6 @@ HTTPS Proxy: 127.0.0.1:${overview?.server.port || 9900}`;
       ),
     },
     {
-      key: "policy",
-      label: (
-        <span>
-          <BranchesOutlined /> {t("app.navPolicy")}
-        </span>
-      ),
-      children: <PolicyCenter />,
-    },
-    {
       key: "certificate",
       label: (
         <span>
@@ -1402,44 +1344,6 @@ HTTPS Proxy: 127.0.0.1:${overview?.server.port || 9900}`;
           onCertInfoChange={setCertInfo}
         />
       ),
-    },
-    {
-      key: "metrics",
-      label: (
-        <span>
-          <DashboardOutlined /> {t("settings.tabMetrics")}
-        </span>
-      ),
-      children: (
-        <MetricsTab
-          active={activeTab === "metrics"}
-          onHistory={fetchHistory}
-          appError={appMetricsError}
-          hostError={hostMetricsError}
-          overview={overview}
-          history={activeTab === "metrics" ? history : []}
-          memoryPercent={memoryPercent}
-          appMetrics={appMetrics}
-          appMetricsSummary={appMetricsSummary}
-          appMetricsLoading={appMetricsLoading}
-          hostMetrics={hostMetrics}
-          hostMetricsSummary={hostMetricsSummary}
-          hostMetricsLoading={hostMetricsLoading}
-          formatBytes={formatBytes}
-          formatBytesRate={formatBytesRate}
-          onRefreshAppMetrics={fetchAppMetricsData}
-          onRefreshHostMetrics={fetchHostMetricsData}
-        />
-      ),
-    },
-    {
-      key: "access",
-      label: (
-        <span>
-          <SafetyOutlined /> {t("settings.tabAccessControl")}
-        </span>
-      ),
-      children: <AccessControlTab />,
     },
     {
       key: "performance",
@@ -1473,84 +1377,95 @@ HTTPS Proxy: 127.0.0.1:${overview?.server.port || 9900}`;
           handleMaxRecordsChange={handleMaxRecordsChange}
           handleMaxDbSizeChange={handleMaxDbSizeChange}
           handleMaxBodyMemorySizeChange={handleMaxBodyMemorySizeChange}
-              handleMaxBodyBufferSizeChange={handleMaxBodyBufferSizeChange}
-              handleMaxBodyProbeSizeChange={handleMaxBodyProbeSizeChange}
-              handleEnableBinaryTrafficCaptureChange={handleEnableBinaryTrafficCaptureChange}
-              handleFileRetentionDaysChange={handleFileRetentionDaysChange}
-              handleBreakpointTimeoutChange={handleBreakpointTimeoutChange}
-              handleClearBodyCache={handleClearBodyCache}
-              formatBytes={formatBytes}
+          handleMaxBodyBufferSizeChange={handleMaxBodyBufferSizeChange}
+          handleMaxBodyProbeSizeChange={handleMaxBodyProbeSizeChange}
+          handleEnableBinaryTrafficCaptureChange={handleEnableBinaryTrafficCaptureChange}
+          handleFileRetentionDaysChange={handleFileRetentionDaysChange}
+          handleBreakpointTimeoutChange={handleBreakpointTimeoutChange}
+          handleClearBodyCache={handleClearBodyCache}
+          formatBytes={formatBytes}
         />
       ),
     },
     {
-      key: "tray",
+      key: "security",
       label: (
         <span>
-          <AppstoreOutlined /> {t("settings.tabTray")}
+          <SafetyOutlined /> {t("settings.tabSecurity")}
         </span>
       ),
       children: (
-        <TrayTab
-          trayConfig={proxySettings?.tray ?? null}
-          trayLoading={trayLoading}
-          onToggleTray={handleTrayToggle}
-          onToggleSystemStats={handleTraySystemStatsToggle}
-          onToggleSystemStatsItem={handleTraySystemStatsItemToggle}
-        />
+        <div
+          data-testid="settings-security-tab"
+          style={{ paddingBottom: 24, display: "flex", flexDirection: "column", gap: 8 }}
+        >
+          <section data-settings-section="access">
+            <Typography.Title level={5} style={{ marginTop: 0, marginBottom: 12 }}>
+              {t("settings.security.accessHeading")}
+            </Typography.Title>
+            <AccessControlTab />
+          </section>
+          <Divider style={{ margin: "12px 0" }} />
+          <section data-settings-section="remote">
+            <Typography.Title level={5} style={{ marginTop: 0, marginBottom: 12 }}>
+              {t("settings.security.remoteHeading")}
+            </Typography.Title>
+            <RemoteAccessTab />
+          </section>
+        </div>
       ),
     },
     {
-      key: "sync",
+      key: "general",
       label: (
         <span>
-          <CloudOutlined /> {t("settings.tabSync")}
+          <CloudOutlined /> {t("settings.tabGeneral")}
         </span>
       ),
       children: (
-        <SyncTab
-          syncStatus={syncStatus}
-          syncLoading={syncLoading}
-          onSignIn={handleSyncSignIn}
-          onProviderSignIn={handleSyncProviderSignIn}
-          onProviderRemoteBaseUrlSave={handleSyncProviderRemoteBaseUrlSave}
-          onProviderSignOut={handleSyncProviderSignOut}
-          onSignOut={handleSyncSignOut}
-        />
+        <div
+          data-testid="settings-general-tab"
+          style={{ paddingBottom: 24, display: "flex", flexDirection: "column", gap: 8 }}
+        >
+          <section data-settings-section="sync">
+            <Typography.Title level={5} style={{ marginTop: 0, marginBottom: 12 }}>
+              {t("settings.general.syncHeading")}
+            </Typography.Title>
+            <SyncTab
+              syncStatus={syncStatus}
+              syncLoading={syncLoading}
+              suppressFirstRunPrompt={
+                legacySection === "tray" || legacySection === "language"
+              }
+              onSignIn={handleSyncSignIn}
+              onProviderSignIn={handleSyncProviderSignIn}
+              onProviderRemoteBaseUrlSave={handleSyncProviderRemoteBaseUrlSave}
+              onProviderSignOut={handleSyncProviderSignOut}
+              onSignOut={handleSyncSignOut}
+            />
+          </section>
+          <Divider style={{ margin: "12px 0" }} />
+          <section data-settings-section="tray">
+            <Typography.Title level={5} style={{ marginTop: 0, marginBottom: 12 }}>
+              {t("settings.general.trayHeading")}
+            </Typography.Title>
+            <TrayTab
+              trayConfig={proxySettings?.tray ?? null}
+              trayLoading={trayLoading}
+              onToggleTray={handleTrayToggle}
+              onToggleSystemStats={handleTraySystemStatsToggle}
+              onToggleSystemStatsItem={handleTraySystemStatsItemToggle}
+            />
+          </section>
+          <Divider style={{ margin: "12px 0" }} />
+          <section data-settings-section="language">
+            <Typography.Title level={5} style={{ marginTop: 0, marginBottom: 12 }}>
+              {t("settings.general.appearanceHeading")}
+            </Typography.Title>
+            <LanguageTab />
+          </section>
+        </div>
       ),
-    },
-    {
-      key: "remote",
-      label: (
-        <span>
-          <KeyOutlined /> {t("settings.tabRemoteAccess")}
-        </span>
-      ),
-      children: <RemoteAccessTab />,
-    },
-    {
-      key: "remote-invoke",
-      label: (
-        <span>
-          <ApiOutlined /> {t("settings.tabRemoteInvoke")}
-        </span>
-      ),
-      children: (
-        <RemoteInvokeTab
-          syncStatus={syncStatus}
-          onGoToSyncTab={() => handleTabChange("sync")}
-          onSyncSignIn={handleSyncSignIn}
-        />
-      ),
-    },
-    {
-      key: "language",
-      label: (
-        <span>
-          <TranslationOutlined /> {t("settings.tabLanguage")}
-        </span>
-      ),
-      children: <LanguageTab />,
     },
   ];
 

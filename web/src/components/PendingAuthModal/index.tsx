@@ -101,7 +101,7 @@ export default function PendingAuthModal() {
 
   const handleOpenAccessControl = useCallback(() => {
     dismissCurrentPending();
-    navigate("/settings?tab=access");
+    navigate("/settings?tab=security");
   }, [dismissCurrentPending, navigate]);
 
   return (

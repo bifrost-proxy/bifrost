@@ -84,7 +84,7 @@ describe("Observation drill-down", () => {
       name: "phone",
       overflow: false,
     } as const;
-    const url = openObservation(target, "/settings?tab=metrics");
+    const url = openObservation(target, "/observe");
     expect(url).not.toContain("phone");
     const key = new URL(url, "http://localhost").searchParams.get(
       "observation",
@@ -107,7 +107,7 @@ describe("Observation drill-down", () => {
         focus.conditions,
       ),
     ).toEqual([]);
-    openObservation({ ...target, name: "different" }, "/settings?tab=metrics");
+    openObservation({ ...target, name: "different" }, "/observe");
     expect(getObservation(key)).toBeUndefined();
     expect(filterRecords([phone], options, focus.conditions)).toEqual([]);
   });

@@ -212,7 +212,7 @@ export default function PairingApprovalModal() {
 
   const handleGoToSettings = useCallback(() => {
     storeIgnoreAll();
-    navigate("/settings?tab=remote-invoke");
+    navigate("/remote-invoke");
   }, [storeIgnoreAll, navigate]);
 
   if (activePairings.length === 0) {

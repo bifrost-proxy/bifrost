@@ -9,16 +9,12 @@ import {
   GlobalOutlined,
   DashboardOutlined,
   FileTextOutlined,
+  LineChartOutlined,
+  ToolOutlined,
   SettingOutlined,
-  DatabaseOutlined,
-  CodeOutlined,
-  ThunderboltOutlined,
   SunOutlined,
   MoonOutlined,
-  RobotOutlined,
-  UsergroupAddOutlined,
   BellOutlined,
-  BugOutlined,
   BorderOutlined,
   CloseOutlined,
   MinusOutlined,
@@ -30,6 +26,7 @@ import { usePendingAuthStore } from "../../stores/usePendingAuthStore";
 import { usePendingIpTlsStore } from "../../stores/usePendingIpTlsStore";
 import { usePairingRequestStore } from "../../stores/usePairingRequestStore";
 import { useNotificationStore } from "../../stores/useNotificationStore";
+import { isToolboxRoute } from "../../pages/Toolbox/toolboxData";
 import StatusBar from "../StatusBar";
 import MobileNavigation from "./MobileNavigation";
 import { useMobileNavigation } from "./mobileLayout";
@@ -148,7 +145,6 @@ export default function AppLayout() {
   const resolvedTheme = useThemeStore((state) => state.resolvedTheme);
   const setThemeMode = useThemeStore((state) => state.setMode);
   const isDark = resolvedTheme === "dark";
-  const syncStatus = useSyncStore((state) => state.syncStatus);
   const startSyncPolling = useSyncStore((state) => state.startPolling);
   const stopSyncPolling = useSyncStore((state) => state.stopPolling);
 
@@ -158,8 +154,6 @@ export default function AppLayout() {
       stopSyncPolling();
     };
   }, [startSyncPolling, stopSyncPolling]);
-
-  const showGroups = syncStatus?.enabled ?? false;
 
   const { unreadCount, fetchUnreadCount } = useNotificationStore();
 
@@ -173,17 +167,12 @@ export default function AppLayout() {
     () => [
       { key: "/activity", icon: <DashboardOutlined />, navId: "Activity", label: t("app.navActivity") },
       { key: "/traffic", icon: <GlobalOutlined />, navId: "Network", label: t("app.navTraffic") },
-      { key: "/replay", icon: <ThunderboltOutlined />, navId: "Replay", label: t("app.navReplay") },
       { key: "/rules", icon: <FileTextOutlined />, navId: "Rules", label: t("app.navRules") },
-      { key: "/values", icon: <DatabaseOutlined />, navId: "Values", label: t("app.navValues") },
-      { key: "/scripts", icon: <CodeOutlined />, navId: "Scripts", label: t("app.navScripts") },
-      { key: "/ai", icon: <RobotOutlined />, navId: "AI", label: t("app.navAi") },
-      { key: "/devtools", icon: <BugOutlined />, navId: "DevTools", label: t("app.navDevtools") },
-      { key: "/groups", icon: <UsergroupAddOutlined />, navId: "Groups", label: t("app.navGroups"), hidden: !showGroups },
-      { key: "/notifications", icon: <BellOutlined />, navId: "Notify", label: t("app.navNotify") },
+      { key: "/observe", icon: <LineChartOutlined />, navId: "Observe", label: t("app.navObserve") },
+      { key: "/toolbox", icon: <ToolOutlined />, navId: "Toolbox", label: t("app.navToolbox") },
       { key: "/settings", icon: <SettingOutlined />, navId: "Settings", label: t("app.navSettings") },
     ],
-    [showGroups, t],
+    [t],
   );
 
   useEffect(() => {
@@ -463,20 +452,28 @@ export default function AppLayout() {
 
   const isActive = (key: string) => {
     if (key === "/activity" && location.pathname === "/") return true;
+    if (key === "/rules") {
+      return (
+        location.pathname === "/rules" ||
+        location.pathname.startsWith("/rules/") ||
+        location.pathname === "/groups" ||
+        location.pathname.startsWith("/groups/")
+      );
+    }
+    if (key === "/toolbox") {
+      return isToolboxRoute(location.pathname);
+    }
     return location.pathname === key || location.pathname.startsWith(key + "/");
   };
+
+  const isNotificationsActive =
+    location.pathname === "/notifications" ||
+    location.pathname.startsWith("/notifications/");
 
   const renderMenuIcon = (item: MenuItem) => {
     if (item.key === "/settings" && pendingCount > 0) {
       return (
         <Badge count={pendingCount} size="small" offset={[4, -4]}>
-          {item.icon}
-        </Badge>
-      );
-    }
-    if (item.key === "/notifications" && unreadCount > 0) {
-      return (
-        <Badge count={unreadCount} size="small" offset={[4, -4]}>
           {item.icon}
         </Badge>
       );
@@ -608,6 +605,51 @@ export default function AppLayout() {
               );
             })}
           </div>
+          <button
+            type="button"
+            data-testid="app-sidebar-notifications"
+            data-nav-label="Notify"
+            data-nav-key="/notifications"
+            aria-label={t("app.navNotifications")}
+            aria-current={isNotificationsActive ? "page" : undefined}
+            title={t("app.navNotifications")}
+            style={{
+              flexShrink: 0,
+              marginBottom: 6,
+              width: 36,
+              height: 36,
+              border: 0,
+              display: "flex",
+              alignItems: "center",
+              justifyContent: "center",
+              cursor: "pointer",
+              fontSize: 16,
+              borderRadius: 8,
+              color: isNotificationsActive
+                ? token.colorPrimary
+                : token.colorTextSecondary,
+              background: isNotificationsActive
+                ? token.colorPrimaryBg
+                : "transparent",
+              transition: "all 0.2s",
+            }}
+            onClick={() => handleClick("/notifications")}
+          >
+            <span style={styles.menuItemIcon}>
+              {unreadCount > 0 ? (
+                <Badge
+                  count={unreadCount}
+                  overflowCount={99}
+                  size="small"
+                  offset={[2, -2]}
+                >
+                  <BellOutlined />
+                </Badge>
+              ) : (
+                <BellOutlined />
+              )}
+            </span>
+          </button>
           <div
             data-testid="app-sidebar-openapi"
             style={styles.openApiLink}
@@ -618,6 +660,7 @@ export default function AppLayout() {
           </div>
           <div
             data-testid="theme-toggle"
+            title={isDark ? t("app.switchToLight") : t("app.switchToDark")}
             style={{
               flexShrink: 0,
               marginBottom: 8,

@@ -21,6 +21,10 @@ import Traffic from "./pages/Traffic";
 import TrafficDetailPage from "./pages/TrafficDetailPage";
 import Replay from "./pages/Replay";
 import Activity from "./pages/Activity";
+import Observe from "./pages/Observe";
+import Toolbox from "./pages/Toolbox";
+import PolicyCenter from "./pages/Policy";
+import RemoteInvokePage from "./pages/RemoteInvoke";
 import Settings from "./pages/Settings";
 import SyncLogin from "./pages/SyncLogin";
 import Login from "./pages/Login";
@@ -31,6 +35,7 @@ import Groups from "./pages/Groups";
 import GroupDetail from "./pages/Groups/GroupDetail";
 import Notifications from "./pages/Notifications";
 import DevTools from "./pages/DevTools";
+import { ToolboxToolLayout } from "./components/ToolboxBreadcrumb";
 import {
   DESKTOP_HANDOFF_COMPLETE_EVENT,
   DESKTOP_OPEN_REQUEST_EVENT,
@@ -311,87 +316,113 @@ function AppShell({ desktopPlatform }: { desktopPlatform: ReturnType<typeof getD
         </Modal>
         {isDesktopShell() ? (
           <HashRouter>
-            <BifrostFileDropZone>
-              <GlobalRouteEffects />
-              <DesktopOpenRequestBridge />
-              <PendingAuthModal />
-              <PendingIpTlsModal />
-              <PairingApprovalModal />
-              <AutomationOnboardingModal />
-              <Routes>
-                <Route path="/login" element={<Login />} />
-                <Route path="/sync-login" element={<SyncLogin />} />
-                <Route path="/traffic/detail" element={<TrafficDetailPage />} />
-                <Route
-                  path="/"
-                  element={
-                    <AdminAuthGate>
-                      <AppLayout />
-                    </AdminAuthGate>
-                  }
-                >
-                  <Route index element={<Navigate to="/activity" replace />} />
-                  <Route path="activity" element={<Activity />} />
-                  <Route path="traffic" element={<Traffic />} />
-                  <Route path="replay" element={<Replay />} />
-                  <Route path="rules" element={<Rules />} />
-                  <Route path="policy" element={<Navigate to="/settings?tab=policy" replace />} />
-                  <Route path="values" element={<Values />} />
-                  <Route path="scripts" element={<Scripts />} />
-                  <Route path="ai/*" element={<AI />} />
-                  <Route path="devtools" element={<DevTools />} />
-                  <Route path="devtools/:pageId" element={<DevTools />} />
-                  <Route path="groups" element={<Groups />} />
-                  <Route path="groups/:id" element={<GroupDetail />} />
-                  <Route path="notifications" element={<Notifications />} />
-                  <Route path="settings" element={<Settings />} />
-                </Route>
-              </Routes>
-            </BifrostFileDropZone>
+            <AppRoutes />
           </HashRouter>
         ) : (
           <BrowserRouter basename={getAdminPrefix()}>
-            <BifrostFileDropZone>
-              <GlobalRouteEffects />
-              <DesktopOpenRequestBridge />
-              <PendingAuthModal />
-              <PendingIpTlsModal />
-              <PairingApprovalModal />
-              <AutomationOnboardingModal />
-              <Routes>
-                <Route path="/login" element={<Login />} />
-                <Route path="/sync-login" element={<SyncLogin />} />
-                <Route path="/traffic/detail" element={<TrafficDetailPage />} />
-                <Route
-                  path="/"
-                  element={
-                    <AdminAuthGate>
-                      <AppLayout />
-                    </AdminAuthGate>
-                  }
-                >
-                  <Route index element={<Navigate to="/activity" replace />} />
-                  <Route path="activity" element={<Activity />} />
-                  <Route path="traffic" element={<Traffic />} />
-                  <Route path="replay" element={<Replay />} />
-                  <Route path="rules" element={<Rules />} />
-                  <Route path="policy" element={<Navigate to="/settings?tab=policy" replace />} />
-                  <Route path="values" element={<Values />} />
-                  <Route path="scripts" element={<Scripts />} />
-                  <Route path="ai/*" element={<AI />} />
-                  <Route path="devtools" element={<DevTools />} />
-                  <Route path="devtools/:pageId" element={<DevTools />} />
-                  <Route path="groups" element={<Groups />} />
-                  <Route path="groups/:id" element={<GroupDetail />} />
-                  <Route path="notifications" element={<Notifications />} />
-                  <Route path="settings" element={<Settings />} />
-                </Route>
-              </Routes>
-            </BifrostFileDropZone>
+            <AppRoutes />
           </BrowserRouter>
         )}
       </AntApp>
     </ConfigProvider>
+  );
+}
+
+function AppRoutes() {
+  return (
+    <BifrostFileDropZone>
+      <GlobalRouteEffects />
+      <DesktopOpenRequestBridge />
+      <PendingAuthModal />
+      <PendingIpTlsModal />
+      <PairingApprovalModal />
+      <AutomationOnboardingModal />
+      <Routes>
+        <Route path="/login" element={<Login />} />
+        <Route path="/sync-login" element={<SyncLogin />} />
+        <Route path="/traffic/detail" element={<TrafficDetailPage />} />
+        <Route
+          path="/"
+          element={
+            <AdminAuthGate>
+              <AppLayout />
+            </AdminAuthGate>
+          }
+        >
+          <Route index element={<Navigate to="/activity" replace />} />
+          <Route path="activity" element={<Activity />} />
+          <Route path="traffic" element={<Traffic />} />
+          <Route path="rules" element={<Rules />} />
+          <Route path="observe" element={<Observe />} />
+          <Route path="toolbox" element={<Toolbox />} />
+          <Route
+            path="replay"
+            element={
+              <ToolboxToolLayout titleKey="toolbox.tool.replay.title">
+                <Replay />
+              </ToolboxToolLayout>
+            }
+          />
+          <Route
+            path="policy"
+            element={
+              <ToolboxToolLayout titleKey="toolbox.tool.policy.title" scroll padded>
+                <PolicyCenter />
+              </ToolboxToolLayout>
+            }
+          />
+          <Route
+            path="remote-invoke"
+            element={
+              <ToolboxToolLayout
+                titleKey="toolbox.tool.remoteInvoke.title"
+                scroll
+                padded
+              >
+                <RemoteInvokePage />
+              </ToolboxToolLayout>
+            }
+          />
+          <Route
+            path="values"
+            element={
+              <ToolboxToolLayout titleKey="toolbox.tool.values.title">
+                <Values />
+              </ToolboxToolLayout>
+            }
+          />
+          <Route
+            path="scripts"
+            element={
+              <ToolboxToolLayout titleKey="toolbox.tool.scripts.title">
+                <Scripts />
+              </ToolboxToolLayout>
+            }
+          />
+          <Route path="ai/*" element={<AI />} />
+          <Route
+            path="devtools"
+            element={
+              <ToolboxToolLayout titleKey="toolbox.tool.devtools.title">
+                <DevTools />
+              </ToolboxToolLayout>
+            }
+          />
+          <Route
+            path="devtools/:pageId"
+            element={
+              <ToolboxToolLayout titleKey="toolbox.tool.devtools.title">
+                <DevTools />
+              </ToolboxToolLayout>
+            }
+          />
+          <Route path="groups" element={<Groups />} />
+          <Route path="groups/:id" element={<GroupDetail />} />
+          <Route path="notifications" element={<Notifications />} />
+          <Route path="settings" element={<Settings />} />
+        </Route>
+      </Routes>
+    </BifrostFileDropZone>
   );
 }
 

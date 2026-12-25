@@ -383,7 +383,7 @@ test.describe("Global Pending Auth Modal", () => {
     await expect(page.locator(".ant-modal")).toBeVisible({ timeout: 10000 });
 
     await page.getByTestId("pending-auth-modal-settings").click();
-    await expect(page).toHaveURL(/settings.*tab=access/);
+    await expect(page).toHaveURL(/settings.*tab=security/);
     await expect(
       page.locator(".ant-modal").filter({ hasText: "Pending Authorization" }),
     ).not.toBeVisible();

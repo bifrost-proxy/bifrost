@@ -2,6 +2,8 @@ import type en from "../en/rules";
 
 const zhCN: Record<keyof typeof en, string> = {
   // RuleList
+  "view.local": "本地规则",
+  "view.groups": "云端规则组",
   "list.title": "规则",
   "list.newRule": "新建规则",
   "list.searchPlaceholder": "搜索规则…",

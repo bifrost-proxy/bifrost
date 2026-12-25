@@ -74,7 +74,7 @@ export default function PendingIpTlsModal() {
   }, [clearPending, t]);
 
   const handleGoToSettings = useCallback(() => {
-    navigate("/settings?tab=tls");
+    navigate("/settings?tab=proxy");
   }, [navigate]);
 
   return (

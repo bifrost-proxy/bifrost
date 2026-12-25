@@ -254,6 +254,10 @@ async function expectSidebarGeometry(page: Page) {
     await expectHorizontallyContained(item.getByTestId("app-sidebar-nav-icon"), sidebar);
     await expectHorizontallyContained(item.getByTestId("app-sidebar-nav-label"), sidebar);
   }
+  await expectHorizontallyContained(
+    page.getByTestId("app-sidebar-notifications"),
+    sidebar,
+  );
   await expectHorizontallyContained(page.getByTestId("app-sidebar-openapi"), sidebar);
   await expectHorizontallyContained(page.getByTestId("theme-toggle"), sidebar);
 }

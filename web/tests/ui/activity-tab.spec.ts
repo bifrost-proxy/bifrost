@@ -446,12 +446,18 @@ test("Metrics charts unmount off tab and return with history", async ({
     ]),
   );
   await page.goto("/_bifrost/settings?tab=metrics");
+  await expect(page).toHaveURL(/\/_bifrost\/observe$/);
   await page.getByRole("tab", { name: "Runtime health" }).click();
-  const charts = page.locator(".settings-tabs .echarts-for-react canvas");
+  const charts = page.locator('[data-testid="observability"] .echarts-for-react canvas');
   await expect(charts).toHaveCount(2);
-  await page.getByRole("tab", { name: /Proxy/ }).click();
+  await page
+    .locator('[data-testid="app-sidebar-nav-item"][data-nav-label="Settings"]')
+    .click();
   await expect(charts).toHaveCount(0);
-  await page.getByRole("tab", { name: /Observability/ }).click();
+  await page
+    .locator('[data-testid="app-sidebar-nav-item"][data-nav-label="Observe"]')
+    .click();
+  await page.getByRole("tab", { name: "Runtime health" }).click();
   await expect(charts).toHaveCount(2);
 });
 

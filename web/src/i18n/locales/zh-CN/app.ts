@@ -6,6 +6,8 @@ const zhCN: Record<keyof typeof en, string> = {
   navReplay: "重放",
   navPolicy: "策略中心",
   navRules: "规则",
+  navObserve: "观测",
+  navToolbox: "工具箱",
   navScripts: "脚本",
   navAi: "AI",
   navDevtools: "DevTools",

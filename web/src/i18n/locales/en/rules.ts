@@ -1,5 +1,7 @@
 const en = {
   // RuleList
+  "view.local": "Local Rules",
+  "view.groups": "Cloud Groups",
   "list.title": "Rules",
   "list.newRule": "New Rule",
   "list.searchPlaceholder": "Search rules...",

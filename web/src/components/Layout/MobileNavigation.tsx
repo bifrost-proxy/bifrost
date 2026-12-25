@@ -8,6 +8,7 @@ import { Badge, Drawer, theme } from "antd";
 import {
   AppstoreOutlined,
   ApiOutlined,
+  BellOutlined,
   MoonOutlined,
   SunOutlined,
 } from "@ant-design/icons";
@@ -49,7 +50,10 @@ export default function MobileNavigation({
     setOpen(false);
   }, [location.key]);
   const { primary, others } = mobileMenu(menu);
-  const selected = others.some((item) => item.active);
+  const notificationsActive =
+    location.pathname === "/notifications" ||
+    location.pathname.startsWith("/notifications/");
+  const selected = others.some((item) => item.active) || notificationsActive;
   const tokens = {
     "--nav-ink": token.colorTextSecondary,
     "--nav-surface": token.colorBgContainer,
@@ -119,6 +123,24 @@ export default function MobileNavigation({
       >
         <div className={styles.sheet} style={tokens} data-testid="mobile-sheet">
           {others.map(button)}
+          <button
+            type="button"
+            aria-current={notificationsActive ? "page" : undefined}
+            data-nav-key="/notifications"
+            onClick={() => {
+              setOpen(false);
+              onNavigate("/notifications");
+            }}
+          >
+            {unread > 0 ? (
+              <Badge count={unread} size="small" offset={[4, -4]}>
+                <BellOutlined />
+              </Badge>
+            ) : (
+              <BellOutlined />
+            )}
+            <span>{t("app.navNotify")}</span>
+          </button>
           <button type="button" onClick={onApi} title={t("app.openApiTooltip")}>
             <ApiOutlined />
             <span>OpenAPI</span>

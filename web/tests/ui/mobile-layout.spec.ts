@@ -106,14 +106,15 @@ test("mobile navigation stays fixed on first paint, scroll, focus, rotation and 
   await checkBottom(page);
   await nav.locator('[data-nav-key="/settings"]').tap();
   await expect(
-    page.getByRole("tab", { name: /\bProxy$/, selected: true }),
+    page.getByRole("tab", { name: /\bProxy/, selected: true }),
   ).toBeVisible();
   await expect.poll(() => content.evaluate((el) => el.scrollTop)).toBe(0);
   await checkBottom(page);
   await page.goto("/_bifrost/settings?tab=metrics");
+  await expect(page).toHaveURL(/\/_bifrost\/observe$/);
   const usage = page.getByTestId("usage-panel");
   await expect(usage).toBeVisible();
-  const holder = page.locator(".settings-tabs > .ant-tabs-content-holder");
+  const holder = page.locator(".observe-scroll-container");
   await expect.poll(() => holder.evaluate((el) => el.scrollTop)).toBe(0);
   await expect(
     page.getByRole("heading", { name: "Observability", exact: true }),
@@ -159,12 +160,12 @@ test("mobile rules capsule floats without moving content or blocking the toolbar
     await ready;
     await route.continue();
   });
-  await page.goto("/_bifrost/settings?tab=metrics");
+  await page.goto("/_bifrost/settings?tab=proxy");
   const content = page.locator(".app-content");
   const tabs = page.locator(".settings-tabs > .ant-tabs-nav");
   const trigger = page.getByTestId("rules-dynamic-island-trigger");
   const panel = page.getByTestId("rules-dynamic-island-panel");
-  await expect(page.getByTestId("usage-panel")).toBeVisible();
+  await expect(tabs).toBeVisible();
   const top = async () => [
     (await content.boundingBox())!.y,
     (await tabs.boundingBox())!.y,
@@ -225,19 +226,14 @@ test("mobile More exposes every workspace and keeps both editor panes usable", a
   await checkBottom(page);
   await page.getByTestId("mobile-more").tap();
   const sheet = page.getByTestId("mobile-sheet");
-  for (const route of [
-    "replay",
-    "values",
-    "scripts",
-    "ai",
-    "devtools",
-    "notifications",
-  ])
+  for (const route of ["observe", "toolbox", "notifications"])
     await expect(
       sheet.locator('[data-nav-key="/' + route + '"]'),
     ).toBeVisible();
-  await sheet.locator('[data-nav-key="/replay"]').tap();
+  await sheet.locator('[data-nav-key="/toolbox"]').tap();
   await expect(sheet).not.toBeVisible();
+  await expect(page.getByTestId("toolbox-page")).toBeVisible();
+  await page.getByTestId("toolbox-card-replay").tap();
   await expect(page.getByTestId("replay-url-input")).toBeInViewport();
   await expect(page.getByTestId("replay-send-button")).toBeInViewport();
   await page.getByTestId("replay-mode-history").tap();
@@ -306,6 +302,7 @@ test("mobile viewport accounts for Safari focus pan and restores insets on pages
     Reflect.deleteProperty(window.visualViewport!, "height");
     Reflect.deleteProperty(window.visualViewport!, "offsetTop");
   });
+  await page.goto("/_bifrost/settings?tab=proxy");
   const tabs = page.locator(".settings-tabs > .ant-tabs-content-holder");
   await page.setViewportSize({ width: 390, height: 460 });
   await tabs.evaluate((el) => {
@@ -315,7 +312,7 @@ test("mobile viewport accounts for Safari focus pan and restores insets on pages
     .poll(() => tabs.evaluate((el) => el.scrollTop))
     .toBeGreaterThan(0);
   await page
-    .getByRole("tab", { name: /\bCertificate$/ })
+    .getByRole("tab", { name: /\bCertificates?$/ })
     .first()
     .tap({ timeout: 5000 });
   await expect.poll(() => tabs.evaluate((el) => el.scrollTop)).toBe(0);
@@ -332,9 +329,13 @@ test("mobile route sweep keeps shared navigation above the safe area and standal
     "activity",
     "traffic",
     "rules",
+    "observe",
+    "toolbox",
     "values",
     "scripts",
     "replay",
+    "policy",
+    "remote-invoke",
     "ai",
     "ai/asr",
     "ai/channels",
@@ -345,11 +346,13 @@ test("mobile route sweep keeps shared navigation above the safe area and standal
     "notifications",
     ...[
       "proxy",
-      "policy",
       "certificate",
+      "performance",
+      "security",
+      "general",
+      "policy",
       "metrics",
       "access",
-      "performance",
       "tray",
       "sync",
       "remote",
@@ -372,16 +375,22 @@ test("mobile route sweep keeps shared navigation above the safe area and standal
       const content = page.locator(".app-content");
       await expect(content).not.toBeEmpty();
       await expect.poll(() => content.evaluate((el) => el.scrollTop)).toBe(0);
-      const group = path.split(/[/?]/)[0];
+      const resolvedPath = new URL(page.url()).pathname.replace(/^\/_bifrost\//, "");
+      const group = resolvedPath.split(/[/?]/)[0];
       if (["activity", "traffic", "rules", "settings"].includes(group)) {
         await expect(
           page.getByTestId("mobile-nav").locator("[aria-current=page]"),
         ).toHaveAttribute("data-nav-key", "/" + group);
-      } else if (group !== "groups")
+      } else if (group === "groups") {
+        await expect(
+          page.getByTestId("mobile-nav").locator("[aria-current=page]"),
+        ).toHaveAttribute("data-nav-key", "/rules");
+      } else {
         await expect(page.getByTestId("mobile-more")).toHaveAttribute(
           "data-selected",
           "true",
         );
+      }
       if (group === "settings")
         await expect(
           page.locator(".settings-tabs > .ant-tabs-nav"),
