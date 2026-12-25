@@ -1913,16 +1913,33 @@ print(json.dumps({"type": "assistant_final", "content": "好的，已经帮你�
     .await;
     assert_eq!(sp_st, 202);
     assert!(sp_body["task"]["progressCardMessageId"].as_str().is_some());
-    assert!(
-        captured
-            .lock()
-            .iter()
-            .any(|(path, _)| path.ends_with("/cardkit/v1/cards")),
-        "Background Worker must still render a Feishu CardKit progress card"
-    );
+    let worker_id = sp_body["task"]["taskId"].as_str().unwrap().to_string();
+    let created_worker_card = captured
+        .lock()
+        .iter()
+        .find(|(path, _)| path.ends_with("/cardkit/v1/cards"))
+        .map(|(_, payload)| payload.clone())
+        .expect("Background Worker must still render a Feishu CardKit progress card");
+    let worker_card_data: Value = serde_json::from_str(
+        created_worker_card["data"]
+            .as_str()
+            .expect("cardkit data json string"),
+    )
+    .expect("parse cardkit data json");
+    assert!(worker_card_data.get("header").is_none());
+    let worker_card_elements = worker_card_data["body"]["elements"]
+        .as_array()
+        .expect("worker card body elements");
+    assert_eq!(worker_card_elements[0]["element_id"], "agent_title");
+    assert_eq!(worker_card_elements[0]["tag"], "markdown");
+    let worker_title_md = worker_card_elements[0]["content"]
+        .as_str()
+        .expect("worker title markdown");
+    assert!(worker_title_md.contains("Heavy Worker"));
+    assert!(worker_title_md.contains(&worker_id));
+    assert_eq!(worker_card_elements[1]["element_id"], "agent_status_panel");
 
     // 4. Direct concurrent worker-anchor coverage (p2p & group ambient/elsewhere/trigger)
-    let worker_id = sp_body["task"]["taskId"].as_str().unwrap().to_string();
     let card_id = sp_body["task"]["progressCardMessageId"]
         .as_str()
         .unwrap()

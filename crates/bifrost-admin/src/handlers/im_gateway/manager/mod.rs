@@ -675,19 +675,24 @@ pub(super) fn infer_provider_id_from_session_key(session_key: &str) -> Option<St
     (!provider.is_empty()).then(|| provider.to_string())
 }
 
+fn truncate_worker_title_text(raw: &str, max_chars: usize) -> String {
+    let compact = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut chars = compact.chars();
+    let prefix: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{prefix}…")
+    } else {
+        prefix
+    }
+}
+
 fn default_task_name(prompt: &str) -> String {
     let first_line = prompt
         .lines()
         .map(str::trim)
         .find(|line| !line.is_empty())
         .unwrap_or("Worker task");
-    let mut chars = first_line.chars();
-    let prefix: String = chars.by_ref().take(48).collect();
-    if chars.next().is_some() {
-        format!("{prefix}…")
-    } else {
-        prefix
-    }
+    truncate_worker_title_text(first_line, 48)
 }
 
 async fn handle_spawn_task(
@@ -931,7 +936,7 @@ async fn handle_spawn_task(
         .as_deref()
         .map(str::trim)
         .filter(|value| !value.is_empty())
-        .map(ToString::to_string)
+        .map(|value| truncate_worker_title_text(value, 64))
         .unwrap_or_else(|| default_task_name(&prompt));
 
     let mut task = ManagerTask {
@@ -1044,13 +1049,39 @@ async fn handle_spawn_task(
 }
 
 fn worker_progress_card_title(task: &ManagerTask) -> String {
-    let mut meta = vec![task.task_id.as_str(), task.runner_id.as_str()];
-    if let Some(branch) = task.worktree_branch.as_deref() {
+    let display_name = {
+        let trimmed = task.name.trim();
+        if trimmed.is_empty() {
+            default_task_name(&task.prompt)
+        } else {
+            truncate_worker_title_text(trimmed, 48)
+        }
+    };
+    let mut meta = Vec::new();
+    let task_id = task.task_id.trim();
+    if !task_id.is_empty() {
+        meta.push(task_id);
+    }
+    if let Some(branch) = task
+        .worktree_branch
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
         meta.push(branch);
-    } else if let Some(device) = task.device_name.as_deref() {
+    } else if let Some(device) = task
+        .device_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
         meta.push(device);
     }
-    format!("[Worker] {} ({})", task.name, meta.join(" · "))
+    if meta.is_empty() {
+        display_name
+    } else {
+        format!("{display_name} · {}", meta.join(" · "))
+    }
 }
 
 async fn start_worker_feishu_progress_card(
@@ -3398,7 +3429,7 @@ pub(super) fn render_manager_runtime_context(
         "- If you need a structured decision from the user, you may either ask in chat or use `AskUserQuestion` (Bifrost renders it as an interactive Feishu Choice Card and resumes your turn automatically once the user selects an option or replies).".to_string(),
         "Agent Manager Control Plane CLI (delegate heavy/parallel work asynchronously without blocking this IM turn):".to_string(),
         format!(
-            "- Spawn worker: {cli_prefix} agent spawn \"<PROMPT>\" --name \"<TITLE>\" --provider '{}' --parent-session '{}'{} [--cwd \"<ABS_PATH>\"] [--runner <RUNNER>] [--model <MODEL>] [--effort <low|medium|high|xhigh>] [--worktree] [--branch <BRANCH>] [--device <REMOTE_DEVICE>] --json",
+            "- Spawn worker (always pass a concise natural-language `--name`, e.g. \"修复飞书卡片标题\", because it is rendered at the top of the Worker's Feishu progress card): {cli_prefix} agent spawn \"<PROMPT>\" --name \"<CONCISE_NATURAL_TITLE>\" --provider '{}' --parent-session '{}'{} [--cwd \"<ABS_PATH>\"] [--runner <RUNNER>] [--model <MODEL>] [--effort <low|medium|high|xhigh>] [--worktree] [--branch <BRANCH>] [--device <REMOTE_DEVICE>] --json",
             provider.id, session_key, spawn_route_flags
         ),
         format!("- List workers: {cli_prefix} agent list --provider '{}' --json", provider.id),
@@ -3616,6 +3647,8 @@ mod tests {
             .replace('\\', "/")
             .contains("agent-manager/feishu-mgr"));
         assert!(rendered.contains("bifrost -H 127.0.0.1 -p 19900 agent spawn"));
+        assert!(rendered.contains("--name \"<CONCISE_NATURAL_TITLE>\""));
+        assert!(rendered.contains("rendered at the top of the Worker's Feishu progress card"));
         assert!(rendered.contains("--receive-id-type 'chat_id' --receive-id 'oc_chat'"));
         assert!(rendered.contains("--reply-to 'om_thread_msg_1' --reply-in-thread"));
         assert!(rendered.contains("--reply-to 'om_thread_msg_1' --thread-id 'omt_thread_1'"));
@@ -3643,5 +3676,75 @@ mod tests {
             None,
         )
         .is_none());
+    }
+
+    #[test]
+    fn worker_progress_card_title_prefers_natural_name_and_falls_back_to_truncated_prompt() {
+        let mut task = ManagerTask {
+            task_id: "wt_86e11003".to_string(),
+            provider_id: "feishu-mgr".to_string(),
+            parent_session_key: "feishu-mgr:ou_owner".to_string(),
+            worker_session_key: "mgr-worker:feishu-mgr:wt_86e11003".to_string(),
+            name: "修复飞书 Worker 进度卡片标题".to_string(),
+            role: ManagerTaskRole::Worker,
+            depth: 1,
+            runner_id: "traex".to_string(),
+            adapter: "traex".to_string(),
+            model: None,
+            reasoning_effort: None,
+            prompt: "详细修复说明".to_string(),
+            work_dir: "/tmp/repo".to_string(),
+            source_repo_dir: None,
+            worktree_path: None,
+            worktree_branch: Some("fix/feishu-worker-card-title".to_string()),
+            device_selector: None,
+            device_name: Some("sg-node".to_string()),
+            remote_call_id: None,
+            status: ManagerTaskStatus::Running,
+            im_receive_id_type: None,
+            im_receive_id: None,
+            im_reply_to_message_id: None,
+            im_thread_id: None,
+            progress_card_message_id: None,
+            show_progress_card: true,
+            notify_parent: true,
+            pending_question: None,
+            latest_run_id: None,
+            summary: None,
+            error: None,
+            last_event_summary: None,
+            adopted_external_session_id: None,
+            created_at: 0,
+            updated_at: 0,
+            started_at: None,
+            finished_at: None,
+        };
+
+        assert_eq!(
+            worker_progress_card_title(&task),
+            "修复飞书 Worker 进度卡片标题 · wt_86e11003 · fix/feishu-worker-card-title"
+        );
+
+        task.worktree_branch = Some("   ".to_string());
+        assert_eq!(
+            worker_progress_card_title(&task),
+            "修复飞书 Worker 进度卡片标题 · wt_86e11003 · sg-node"
+        );
+
+        task.worktree_branch = None;
+        task.device_name = None;
+        task.name = "   ".to_string();
+        task.prompt = format!("\n  {}\n第二行细节", "排查代理超时问题".repeat(10));
+        let fallback = worker_progress_card_title(&task);
+        assert!(fallback.ends_with("… · wt_86e11003"), "fallback={fallback}");
+        assert!(fallback.starts_with("排查代理超时问题"));
+
+        task.task_id = "  ".to_string();
+        task.prompt = "   ".to_string();
+        assert_eq!(worker_progress_card_title(&task), "Worker task");
+        assert_eq!(
+            default_task_name("  \n  单行   短任务  \n第二行"),
+            "单行 短任务"
+        );
     }
 }
