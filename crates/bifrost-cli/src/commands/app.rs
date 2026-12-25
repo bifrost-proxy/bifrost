@@ -261,7 +261,7 @@ fn install_or_upgrade_app(request: AppInstallRequest) -> Result<(), BifrostError
         );
         println!(
             "{}",
-            if desktop_handoff_managed {
+            if progress_source == "desktop" {
                 "Would let the current desktop shell restart after a successful install.".dimmed()
             } else {
                 "Would restart the desktop app after a successful install.".dimmed()
