@@ -833,30 +833,62 @@ fn upgrade_request_plan(
 fn resolve_detached_upgrade_program(
     current_exe: &Path,
     is_windows: bool,
+    is_macos: bool,
     detached_desktop: bool,
-) -> std::io::Result<PathBuf> {
-    if !is_windows || !detached_desktop {
-        return Ok(current_exe.to_path_buf());
+) -> std::io::Result<(PathBuf, Option<PathBuf>)> {
+    if !detached_desktop {
+        return Ok((current_exe.to_path_buf(), None));
     }
-    // On Windows, a bundled sidecar executable running inside the Desktop
-    // install directory locks that directory against MSI/EXE replacement. Copy
-    // it to a temporary detached path before spawning the updater. Avoid
-    // treating `bifrost.exe` itself as legacy `Bifrost.exe` on case-insensitive
-    // filesystems.
-    let exe_parent = current_exe.parent();
-    let inside_desktop_install_dir = current_exe.ancestors().skip(1).any(|ancestor| {
-        ancestor.join("bifrost-desktop.exe").is_file()
-            || (Some(ancestor) != exe_parent && ancestor.join("Bifrost.exe").is_file())
-    });
-    if !inside_desktop_install_dir {
-        return Ok(current_exe.to_path_buf());
+    if is_windows {
+        // On Windows, a bundled sidecar executable running inside the Desktop
+        // install directory locks that directory against MSI/EXE replacement.
+        // Copy it to a temporary detached path before spawning the updater.
+        // Avoid treating `bifrost.exe` itself as legacy `Bifrost.exe` on
+        // case-insensitive filesystems.
+        let exe_parent = current_exe.parent();
+        let desktop_install_dir = current_exe.ancestors().skip(1).find(|ancestor| {
+            ancestor.join("bifrost-desktop.exe").is_file()
+                || (Some(*ancestor) != exe_parent && ancestor.join("Bifrost.exe").is_file())
+        });
+        let Some(install_dir) = desktop_install_dir else {
+            return Ok((current_exe.to_path_buf(), None));
+        };
+        let staged = std::env::temp_dir().join(format!(
+            "bifrost-detached-updater-{}.exe",
+            uuid::Uuid::new_v4().simple()
+        ));
+        fs::copy(current_exe, &staged)?;
+        return Ok((staged, Some(install_dir.to_path_buf())));
     }
-    let staged = std::env::temp_dir().join(format!(
-        "bifrost-detached-updater-{}.exe",
-        uuid::Uuid::new_v4().simple()
-    ));
-    fs::copy(current_exe, &staged)?;
-    Ok(staged)
+    if is_macos {
+        // On macOS, a bundled sidecar executing from inside `Bifrost.app`
+        // would both run inside the bundle being replaced and appear in bundle
+        // process scans during shutdown. Stage a detached copy outside the
+        // `.app` bundle and forward the bundle's parent directory so custom
+        // install locations (e.g. `~/Applications`) are preserved.
+        let app_bundle = current_exe.ancestors().skip(1).find(|ancestor| {
+            ancestor
+                .extension()
+                .and_then(|ext| ext.to_str())
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("app"))
+                && ancestor.join("Contents").is_dir()
+        });
+        let Some(bundle) = app_bundle else {
+            return Ok((current_exe.to_path_buf(), None));
+        };
+        let staged = std::env::temp_dir().join(format!(
+            "bifrost-detached-updater-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        fs::copy(current_exe, &staged)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&staged, fs::Permissions::from_mode(0o755));
+        }
+        return Ok((staged, bundle.parent().map(Path::to_path_buf)));
+    }
+    Ok((current_exe.to_path_buf(), None))
 }
 
 fn spawn_upgrade_process(
@@ -875,7 +907,13 @@ fn spawn_upgrade_process(
     } else {
         None
     };
-    let program = resolve_detached_upgrade_program(&current_exe, cfg!(windows), detached_desktop)?;
+    let (program, inferred_app_dir) = resolve_detached_upgrade_program(
+        &current_exe,
+        cfg!(windows),
+        cfg!(target_os = "macos"),
+        detached_desktop,
+    )?;
+    let effective_app_dir = app_dir.or(inferred_app_dir.as_deref());
 
     let mut command = Command::new(&program);
     command
@@ -883,7 +921,7 @@ fn spawn_upgrade_process(
             channel,
             target_version,
             running_proxy,
-            app_dir,
+            effective_app_dir,
         ))
         .env_remove(EXTERNAL_CLI_WORKER_ENV);
     for (key, value) in

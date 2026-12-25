@@ -314,13 +314,14 @@ pub(super) fn consume_detached_upgrade_exec_authorization(data_dir: &Path) -> (b
 pub(super) enum AppUpgradeEntryDecision {
     ProceedInline,
     DelegateToAdmin,
-    RejectInlinePackageInProcessTree,
+    RejectInlineInProcessTree,
 }
 
 pub(super) fn decide_app_upgrade_entry(
     operation: AppOperation,
     dry_run: bool,
     package_provided: bool,
+    has_undelegatable_options: bool,
     desktop_running: bool,
     managed_or_detached: bool,
     risk: Option<&crate::commands::upgrade::process_tree::SelfTerminationRisk>,
@@ -331,17 +332,18 @@ pub(super) fn decide_app_upgrade_entry(
     let Some(risk) = risk else {
         return AppUpgradeEntryDecision::ProceedInline;
     };
-    if !package_provided {
+    if !has_undelegatable_options {
         return AppUpgradeEntryDecision::DelegateToAdmin;
     }
-    if !matches!(
+    if matches!(
         risk,
         crate::commands::upgrade::process_tree::SelfTerminationRisk::ExternalWorkerEnv
-    ) || desktop_running
+    ) && package_provided
+        && !desktop_running
     {
-        return AppUpgradeEntryDecision::RejectInlinePackageInProcessTree;
+        return AppUpgradeEntryDecision::ProceedInline;
     }
-    AppUpgradeEntryDecision::ProceedInline
+    AppUpgradeEntryDecision::RejectInlineInProcessTree
 }
 
 pub(super) struct AppUpgradeGuardContext<'a> {
@@ -350,6 +352,7 @@ pub(super) struct AppUpgradeGuardContext<'a> {
     pub(super) operation: AppOperation,
     pub(super) dry_run: bool,
     pub(super) package_provided: bool,
+    pub(super) has_undelegatable_options: bool,
     pub(super) progress_source: &'a str,
     pub(super) desktop_handoff_managed: bool,
     pub(super) detached_exec_authorized: bool,
@@ -376,6 +379,7 @@ pub(super) fn guard_app_upgrade_process_tree(
         ctx.operation,
         ctx.dry_run,
         ctx.package_provided,
+        ctx.has_undelegatable_options,
         crate::commands::upgrade::desktop_app_is_running(ctx.install_path),
         managed_or_detached,
         risk.as_ref(),
@@ -386,10 +390,10 @@ pub(super) fn guard_app_upgrade_process_tree(
             crate::commands::upgrade::external_worker::delegate_upgrade_for_risk(&risk)?;
             Ok(true)
         }
-        AppUpgradeEntryDecision::RejectInlinePackageInProcessTree => {
+        AppUpgradeEntryDecision::RejectInlineInProcessTree => {
             let risk = risk.expect("rejection requires detected risk");
             Err(BifrostError::Config(format!(
-                "Cannot run inline `bifrost app upgrade --package` from inside {} because stopping Desktop would terminate this process. Run the upgrade from an external terminal instead.",
+                "Cannot run inline `bifrost app upgrade` with custom options (--package/--version/--app-dir/--no-cli) from inside {} because Admin delegation cannot faithfully preserve those options and stopping Desktop would terminate this process. Run the upgrade from an external terminal instead.",
                 risk.describe()
             )))
         }
