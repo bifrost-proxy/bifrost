@@ -267,6 +267,96 @@ pub(super) fn event_thread_reply_context(event: &ImEvent) -> Option<(&str, &str)
     Some((thread_id, reply_msg_id))
 }
 
+pub(super) fn event_thread_reply_fallback_root_id<'a>(
+    event: &'a ImEvent,
+    attempted_message_id: &str,
+) -> Option<&'a str> {
+    let attempted = attempted_message_id.trim();
+    event
+        .message
+        .as_ref()
+        .and_then(|message| message.root_id.as_deref())
+        .map(str::trim)
+        .filter(|root_id| !root_id.is_empty() && *root_id != attempted)
+}
+
+fn log_feishu_thread_root_fallback(
+    provider: &ImProviderConfig,
+    event: &ImEvent,
+    attempted_id: &str,
+    root_id: &str,
+    error: &bifrost_core::BifrostError,
+) {
+    warn!(provider_id = %provider.id, event_id = %event.event_id, message_id = %attempted_id, root_id = %root_id, error = %error, "Feishu thread reply to child message_id failed; retrying against root_id");
+}
+
+async fn send_reply_card_with_thread_fallback(
+    client: &ImProviderClient,
+    provider: &ImProviderConfig,
+    event: &ImEvent,
+    reply_target: &ImTarget,
+    reply_to_message_id: Option<&str>,
+    reply_in_thread: bool,
+    card: serde_json::Value,
+) -> bifrost_core::Result<crate::im_gateway::types::SendResult> {
+    let primary = client
+        .send_reply_card_with_thread(
+            provider,
+            reply_target,
+            reply_to_message_id,
+            reply_in_thread,
+            card.clone(),
+            crate::im_gateway::types::SendOptions::default(),
+        )
+        .await;
+    let Err(primary_err) = primary else {
+        return primary;
+    };
+    let Some(root_id) = reply_in_thread
+        .then_some(reply_to_message_id)
+        .flatten()
+        .and_then(|attempted_id| {
+            event_thread_reply_fallback_root_id(event, attempted_id)
+                .map(|root_id| (attempted_id, root_id))
+        })
+    else {
+        return Err(primary_err);
+    };
+    log_feishu_thread_root_fallback(provider, event, root_id.0, root_id.1, &primary_err);
+    client
+        .send_reply_card_with_thread(
+            provider,
+            reply_target,
+            Some(root_id.1),
+            true,
+            card,
+            crate::im_gateway::types::SendOptions::default(),
+        )
+        .await
+}
+
+async fn reply_feishu_card_preserving_header_in_thread_with_fallback(
+    feishu: &Arc<crate::im_gateway::feishu::FeishuProvider>,
+    provider: &ImProviderConfig,
+    event: &ImEvent,
+    message_id: &str,
+    card: serde_json::Value,
+) -> bifrost_core::Result<crate::im_gateway::types::SendResult> {
+    let primary = feishu
+        .reply_card_preserving_header_in_thread(provider, message_id, card.clone(), None)
+        .await;
+    let Err(primary_err) = primary else {
+        return primary;
+    };
+    let Some(root_id) = event_thread_reply_fallback_root_id(event, message_id) else {
+        return Err(primary_err);
+    };
+    log_feishu_thread_root_fallback(provider, event, message_id, root_id, &primary_err);
+    feishu
+        .reply_card_preserving_header_in_thread(provider, root_id, card, None)
+        .await
+}
+
 pub(super) async fn send_manager_natural_reply_from_work_dir(
     client: &ImProviderClient,
     provider: &ImProviderConfig,
@@ -321,9 +411,35 @@ pub(super) async fn send_manager_natural_reply_from_work_dir(
         let thread_reply_msg_id = event_thread_reply_context(event).map(|(_, msg_id)| msg_id);
         let uuid = uuid::Uuid::new_v4().to_string();
         let send_res = if let Some(msg_id) = thread_reply_msg_id {
-            feishu
+            match feishu
                 .reply_post_markdown(provider, msg_id, &text_to_send, true, Some(&uuid))
                 .await
+            {
+                Ok(res) => Ok(res),
+                Err(primary_err) => {
+                    if let Some(root_id) = event_thread_reply_fallback_root_id(event, msg_id) {
+                        log_feishu_thread_root_fallback(
+                            provider,
+                            event,
+                            msg_id,
+                            root_id,
+                            &primary_err,
+                        );
+                        let retry_uuid = uuid::Uuid::new_v4().to_string();
+                        feishu
+                            .reply_post_markdown(
+                                provider,
+                                root_id,
+                                &text_to_send,
+                                true,
+                                Some(&retry_uuid),
+                            )
+                            .await
+                    } else {
+                        Err(primary_err)
+                    }
+                }
+            }
         } else {
             feishu
                 .send_post_markdown(provider, &reply_target, &text_to_send, Some(&uuid))
@@ -523,25 +639,26 @@ async fn send_agent_reply_with_title_and_base_dir(
                     error = %error,
                     "failed to patch interactive choice card in place; falling back to new reply card"
                 );
-                client
-                    .send_reply_card_with_thread(
-                        provider,
-                        &reply_target,
-                        reply_to_message_id,
-                        reply_in_thread,
-                        card,
-                        crate::im_gateway::types::SendOptions::default(),
-                    )
-                    .await
+                send_reply_card_with_thread_fallback(
+                    client,
+                    provider,
+                    event,
+                    &reply_target,
+                    reply_to_message_id,
+                    reply_in_thread,
+                    card,
+                )
+                .await
             }
         }
     } else if matches!(card_kind, AgentReplyCardKind::ExternalRunnerTerminal(_)) {
         match (client.feishu(), reply_to_message_id) {
             (Some(feishu), Some(message_id)) => {
                 if reply_in_thread {
-                    feishu
-                        .reply_card_preserving_header_in_thread(provider, message_id, card, None)
-                        .await
+                    reply_feishu_card_preserving_header_in_thread_with_fallback(
+                        &feishu, provider, event, message_id, card,
+                    )
+                    .await
                 } else {
                     feishu
                         .reply_card_preserving_header(provider, message_id, card, None)
@@ -551,11 +668,10 @@ async fn send_agent_reply_with_title_and_base_dir(
             (Some(feishu), None) if reply_in_thread => {
                 match thread_reply.map(|(_, msg_id)| msg_id) {
                     Some(message_id) => {
-                        feishu
-                            .reply_card_preserving_header_in_thread(
-                                provider, message_id, card, None,
-                            )
-                            .await
+                        reply_feishu_card_preserving_header_in_thread_with_fallback(
+                            &feishu, provider, event, message_id, card,
+                        )
+                        .await
                     }
                     None => Err(bifrost_core::BifrostError::Config(
                         "Feishu topic terminal reply has no message target".to_string(),
@@ -586,16 +702,16 @@ async fn send_agent_reply_with_title_and_base_dir(
             }
         }
     } else {
-        client
-            .send_reply_card_with_thread(
-                provider,
-                &reply_target,
-                reply_to_message_id,
-                reply_in_thread,
-                card,
-                crate::im_gateway::types::SendOptions::default(),
-            )
-            .await
+        send_reply_card_with_thread_fallback(
+            client,
+            provider,
+            event,
+            &reply_target,
+            reply_to_message_id,
+            reply_in_thread,
+            card,
+        )
+        .await
     };
 
     let (status, message_id, error_msg) = match &send_result {
@@ -910,18 +1026,18 @@ pub(super) async fn send_agent_reply_with_plan(
     });
 
     let thread_reply = event_thread_reply_context(event);
-    let send_result = client
-        .send_reply_card_with_thread(
-            provider,
-            &reply_target,
-            thread_reply
-                .map(|(_, msg_id)| msg_id)
-                .or(event.source.message_id.as_deref()),
-            thread_reply.is_some(),
-            card,
-            crate::im_gateway::types::SendOptions::default(),
-        )
-        .await;
+    let send_result = send_reply_card_with_thread_fallback(
+        client,
+        provider,
+        event,
+        &reply_target,
+        thread_reply
+            .map(|(_, msg_id)| msg_id)
+            .or(event.source.message_id.as_deref()),
+        thread_reply.is_some(),
+        card,
+    )
+    .await;
 
     let (status, message_id, error_msg) = match &send_result {
         Ok(r) => (MessageStatus::Success, r.message_id.clone(), None),

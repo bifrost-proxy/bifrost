@@ -1101,7 +1101,7 @@ pub(super) fn external_cli_images_from_chat_images(
         .collect()
 }
 
-pub(super) fn event_for_queue_item(
+pub(in crate::handlers::im_gateway) fn event_for_queue_item(
     base: &ImEvent,
     context: Option<&crate::im_gateway::queue_manager::QueueItemContext>,
 ) -> ImEvent {
@@ -1740,7 +1740,29 @@ pub(super) async fn run_external_cli_agent_chat(
         .map(crate::im_gateway::session_state::metadata_from_state)
         .unwrap_or_default();
 
+    struct ActiveTurnThreadGuard {
+        queue_manager: Arc<SessionQueueManager>,
+        session_key: String,
+    }
+    impl Drop for ActiveTurnThreadGuard {
+        fn drop(&mut self) {
+            self.queue_manager
+                .clear_active_turn_thread_id(&self.session_key);
+        }
+    }
+    let _active_turn_thread_guard = ActiveTurnThreadGuard {
+        queue_manager: Arc::clone(ctx.queue_manager),
+        session_key: input.session_key.clone(),
+    };
+
     loop {
+        ctx.queue_manager.set_active_turn_thread_id(
+            &input.session_key,
+            current_event
+                .message
+                .as_ref()
+                .and_then(|message| message.thread_id.as_deref()),
+        );
         if let Some(command) = parse_im_cwd_command(&current_message) {
             let reply = match command {
                 Ok(path) => apply_im_cwd_switch_to_session(

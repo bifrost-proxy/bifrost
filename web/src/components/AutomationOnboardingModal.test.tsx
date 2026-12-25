@@ -24,6 +24,8 @@ vi.mock("../api/remoteInvoke", async () => {
     runLocalBrowserCommand: vi.fn(),
     setCodexCompatBridge: vi.fn(),
     updateAutomationConfig: vi.fn(),
+    registerAutomationAgents: vi.fn(),
+    uninstallAutomationAgents: vi.fn(),
   };
 });
 
@@ -48,6 +50,17 @@ function buildHelper(
 function buildReport(
   automationState: remoteInvokeApi.PermissionState,
   helper: remoteInvokeApi.CuaHelperStatus,
+  localAgents: remoteInvokeApi.AgentMcpStatus[] = [
+    {
+      id: "codex",
+      name: "Codex",
+      config_path: "~/.codex/config.toml",
+      config_format: "toml",
+      detected: true,
+      config_exists: true,
+      registered: false,
+    },
+  ],
 ): remoteInvokeApi.AutomationStatusReport {
   return {
     permissions: {
@@ -116,6 +129,7 @@ function buildReport(
     },
     abort: { aborted: false },
     cua_helper: helper,
+    local_agents: localAgents,
     should_prompt_onboarding: true,
   };
 }
@@ -261,6 +275,56 @@ describe.each(["light", "dark"] as const)(
         "helper",
       );
       expect(helperAutoRow.textContent).toContain("Granted");
+    });
+
+    it("shows Local Coding Agents MCP section and one-click registration inside onboarding modal", async () => {
+      const helper = buildHelper({ automation_permission: "unknown" });
+      const report = buildReport("unknown", helper);
+
+      vi.mocked(remoteInvokeApi.getAutomationStatus).mockResolvedValue(report);
+      vi.mocked(remoteInvokeApi.getCuaHelperStatus).mockResolvedValue(helper);
+      vi.mocked(remoteInvokeApi.registerAutomationAgents).mockResolvedValue({
+        success: true,
+        data: {
+          mode: "repl",
+          command: "bifrost",
+          args: ["mcp", "--mode", "repl"],
+          uninstall: false,
+          dry_run: false,
+          results: [
+            {
+              id: "codex",
+              name: "Codex",
+              config_path: "~/.codex/config.toml",
+              action: "installed",
+              changed: true,
+              detected: true,
+              registered: true,
+            },
+          ],
+          agents: report.local_agents ?? [],
+        },
+      });
+
+      await renderModal();
+
+      const section = document.body.querySelector(
+        '[data-testid="automation-local-agents-mcp"]',
+      );
+      expect(section).not.toBeNull();
+      expect(document.body.textContent).toContain("Codex");
+
+      const regBtn = document.body.querySelector<HTMLButtonElement>(
+        '[data-testid="register-local-agents-mcp-btn"]',
+      )!;
+      await act(async () => {
+        regBtn.click();
+      });
+      await flushMicrotasks();
+
+      expect(remoteInvokeApi.registerAutomationAgents).toHaveBeenCalledWith({
+        mode: "repl",
+      });
     });
   },
 );

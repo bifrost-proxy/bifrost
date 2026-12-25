@@ -111,13 +111,14 @@ pub fn get_all_tests() -> Vec<TestCase> {
         ),
         TestCase::standalone(
             "install_skill_legacy_targets_rejected",
-            "Legacy vendor-specific skill targets are rejected",
+            "Unsupported skill targets are rejected while standard agent targets succeed",
             "install_skill",
             || async move {
+                std::env::set_var("BIFROST_INSTALL_SKILL_SOURCE", "embedded");
                 let tmp = tempdir("install_skill_legacy")?;
-                for legacy in ["codex", "trae", "cursor", "github-copilot"] {
+                for unsupported in ["github-copilot", "windsurf"] {
                     let result = handle_install_skill(
-                        Some(legacy.to_string()),
+                        Some(unsupported.to_string()),
                         Some(tmp.clone()),
                         false,
                         true,
@@ -126,17 +127,30 @@ pub fn get_all_tests() -> Vec<TestCase> {
                         Ok(()) => {
                             cleanup_dir(&tmp);
                             return Err(format!(
-                                "Expected legacy target '{legacy}' to be rejected"
+                                "Expected unsupported target '{unsupported}' to be rejected"
                             ));
                         }
                         Err(e) if e.to_string().contains("Unknown tool") => {}
                         Err(e) => {
                             cleanup_dir(&tmp);
                             return Err(format!(
-                                "Legacy target '{legacy}' returned unexpected error: {e}"
+                                "Unsupported target '{unsupported}' returned unexpected error: {e}"
                             ));
                         }
                     }
+                }
+                for supported in ["codex", "trae", "cursor", "opencode"] {
+                    let target = tmp.join(supported).join("bifrost");
+                    handle_install_skill(
+                        Some(supported.to_string()),
+                        Some(target.clone()),
+                        false,
+                        true,
+                    )
+                    .map_err(|e| format!("Expected supported target '{supported}' to succeed: {e}"))?;
+                    assert_installed_skill_bundle(&target)?;
+                    assert_installed_skill(&tmp.join(supported).join("bifrost-browser-use").join("SKILL.md"))?;
+                    assert_installed_skill(&tmp.join(supported).join("bifrost-computer-use").join("SKILL.md"))?;
                 }
                 cleanup_dir(&tmp);
                 Ok(())

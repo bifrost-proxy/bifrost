@@ -86,20 +86,40 @@ struct GitTreeEntry {
 pub enum AiTool {
     Universal,
     ClaudeCode,
+    Codex,
+    Trae,
+    Cursor,
+    OpenCode,
 }
 
 impl AiTool {
     fn all() -> Vec<AiTool> {
-        vec![AiTool::Universal, AiTool::ClaudeCode]
+        vec![
+            AiTool::Universal,
+            AiTool::ClaudeCode,
+            AiTool::Codex,
+            AiTool::Trae,
+            AiTool::Cursor,
+            AiTool::OpenCode,
+        ]
     }
 
     fn default_global_dirs(&self) -> Vec<PathBuf> {
-        let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("~"));
+        let home = bifrost_automation::agent_mcp::resolve_agent_home_dir()
+            .unwrap_or_else(|| PathBuf::from("~"));
         match self {
             AiTool::Universal => vec![home.join(".agents").join("skills").join(PRIMARY_SKILL_NAME)],
             AiTool::ClaudeCode => {
                 vec![home.join(".claude").join("skills").join(PRIMARY_SKILL_NAME)]
             }
+            AiTool::Codex => vec![home.join(".codex").join("skills").join(PRIMARY_SKILL_NAME)],
+            AiTool::Trae => vec![home.join(".trae").join("skills").join(PRIMARY_SKILL_NAME)],
+            AiTool::Cursor => vec![home.join(".cursor").join("skills").join(PRIMARY_SKILL_NAME)],
+            AiTool::OpenCode => vec![home
+                .join(".config")
+                .join("opencode")
+                .join("skills")
+                .join(PRIMARY_SKILL_NAME)],
         }
     }
 
@@ -108,6 +128,15 @@ impl AiTool {
             AiTool::Universal => vec![base.join(".agents").join("skills").join(PRIMARY_SKILL_NAME)],
             AiTool::ClaudeCode => {
                 vec![base.join(".claude").join("skills").join(PRIMARY_SKILL_NAME)]
+            }
+            AiTool::Codex => vec![base.join(".codex").join("skills").join(PRIMARY_SKILL_NAME)],
+            AiTool::Trae => vec![base.join(".trae").join("skills").join(PRIMARY_SKILL_NAME)],
+            AiTool::Cursor => vec![base.join(".cursor").join("skills").join(PRIMARY_SKILL_NAME)],
+            AiTool::OpenCode => {
+                vec![base
+                    .join(".opencode")
+                    .join("skills")
+                    .join(PRIMARY_SKILL_NAME)]
             }
         }
     }
@@ -122,6 +151,10 @@ impl fmt::Display for AiTool {
         match self {
             AiTool::Universal => write!(f, "Universal Agent Skills"),
             AiTool::ClaudeCode => write!(f, "Claude Code"),
+            AiTool::Codex => write!(f, "Codex"),
+            AiTool::Trae => write!(f, "TRAE / TraeX"),
+            AiTool::Cursor => write!(f, "Cursor"),
+            AiTool::OpenCode => write!(f, "OpenCode"),
         }
     }
 }
@@ -131,8 +164,12 @@ fn parse_tool(s: &str) -> Result<Vec<AiTool>, BifrostError> {
         "all" => Ok(AiTool::all()),
         "universal" | "agent-skills" => Ok(vec![AiTool::Universal]),
         "claude-code" | "claude" => Ok(vec![AiTool::ClaudeCode]),
+        "codex" => Ok(vec![AiTool::Codex]),
+        "trae" | "traex" | "trae-cli" | "traecli" => Ok(vec![AiTool::Trae]),
+        "cursor" => Ok(vec![AiTool::Cursor]),
+        "opencode" | "open-code" => Ok(vec![AiTool::OpenCode]),
         _ => Err(BifrostError::Config(format!(
-            "Unknown tool: '{}'. Available: universal, claude-code, all",
+            "Unknown tool: '{}'. Available: universal, claude-code, codex, trae, cursor, opencode, all",
             s
         ))),
     }
@@ -713,11 +750,22 @@ fn install_to_tool(
     Ok(())
 }
 
+#[allow(dead_code)]
 pub fn handle_install_skill(
     tool: Option<String>,
     dir: Option<PathBuf>,
     cwd: bool,
     yes: bool,
+) -> Result<(), BifrostError> {
+    handle_install_skill_with_options(tool, dir, cwd, yes, false)
+}
+
+pub fn handle_install_skill_with_options(
+    tool: Option<String>,
+    dir: Option<PathBuf>,
+    cwd: bool,
+    yes: bool,
+    with_mcp: bool,
 ) -> Result<(), BifrostError> {
     if dir.is_some() && cwd {
         return Err(BifrostError::Config(
@@ -860,445 +908,27 @@ pub fn handle_install_skill(
     println!("{}", separator.bright_cyan());
     println!();
 
+    if with_mcp {
+        let agent_filter: Vec<String> = match tool.as_deref().map(str::trim) {
+            Some("claude-code" | "claude") => vec!["claude-code".to_string()],
+            Some("codex") => vec!["codex".to_string()],
+            Some("trae" | "traex" | "trae-cli" | "traecli") => {
+                vec!["traex".to_string(), "trae".to_string()]
+            }
+            Some("cursor") => vec!["cursor".to_string()],
+            Some("opencode" | "open-code") => vec!["opencode".to_string()],
+            _ => Vec::new(),
+        };
+        let mcp_args = crate::commands::remote_automation::InstallMcpArgs {
+            agent: agent_filter,
+            ..Default::default()
+        };
+        crate::commands::remote_automation::handle_install_mcp(&mcp_args)?;
+    }
+
     Ok(())
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use std::path::{Path, PathBuf};
-    use std::sync::Mutex;
-    use tempfile::TempDir;
-
-    static INSTALL_SKILL_ENV_LOCK: Mutex<()> = Mutex::new(());
-
-    #[test]
-    fn embedded_skill_manifest_includes_unified_skill_and_references() {
-        let bundle = SkillBundle::from_embedded();
-        let rel_paths: BTreeSet<(&str, &str)> = bundle
-            .files
-            .iter()
-            .map(|f| (f.skill_name.as_str(), f.rel_path.as_str()))
-            .collect();
-
-        for expected in [
-            ("bifrost", "SKILL.md"),
-            ("bifrost", "references/proxy-and-rules.md"),
-            ("bifrost", "references/traffic-and-replay.md"),
-            ("bifrost", "references/im-agent-voice.md"),
-            ("bifrost", "references/remote-invoke.md"),
-            ("bifrost", "references/remote-automation.md"),
-        ] {
-            assert!(
-                rel_paths.contains(&expected),
-                "embedded bundle missing {expected:?}"
-            );
-        }
-        assert!(!bundle.contains_skill(LEGACY_REMOTE_SKILL_NAME));
-    }
-
-    #[test]
-    fn parse_tool_supports_only_universal_and_claude() {
-        let all = parse_tool("all").unwrap();
-        assert_eq!(all, vec![AiTool::Universal, AiTool::ClaudeCode]);
-
-        assert_eq!(parse_tool("universal").unwrap(), vec![AiTool::Universal]);
-        assert_eq!(parse_tool("agent-skills").unwrap(), vec![AiTool::Universal]);
-        assert_eq!(parse_tool("claude-code").unwrap(), vec![AiTool::ClaudeCode]);
-        assert_eq!(parse_tool("Claude Code").unwrap(), vec![AiTool::ClaudeCode]);
-
-        for legacy in ["codex", "trae", "cursor", "github-copilot", "copilot"] {
-            assert!(
-                parse_tool(legacy).is_err(),
-                "legacy target should be rejected: {legacy}"
-            );
-        }
-    }
-
-    #[test]
-    fn default_global_dirs_are_standard_agents_and_claude_only() {
-        assert_eq!(AiTool::Universal.to_string(), "Universal Agent Skills");
-        assert_eq!(AiTool::ClaudeCode.to_string(), "Claude Code");
-
-        let universal = AiTool::Universal.default_global_dirs();
-        assert_eq!(universal.len(), 1);
-        assert!(universal[0].ends_with(Path::new(".agents/skills/bifrost")));
-
-        let claude = AiTool::ClaudeCode.default_global_dirs();
-        assert_eq!(claude.len(), 1);
-        assert!(claude[0].ends_with(Path::new(".claude/skills/bifrost")));
-    }
-
-    #[test]
-    fn resolve_target_dirs_prefers_custom_dir() {
-        let custom = PathBuf::from("/tmp/custom-dir");
-        let dirs = resolve_target_dirs(&AiTool::Universal, &Some(custom.clone()), false);
-        assert_eq!(dirs, vec![custom]);
-    }
-
-    #[test]
-    fn resolve_target_dirs_uses_cwd_project_dirs() {
-        let temp_dir = TempDir::new().unwrap();
-        let universal = resolve_target_dirs_with_base(&AiTool::Universal, &None, true, || {
-            temp_dir.path().into()
-        });
-        assert_eq!(
-            universal,
-            vec![temp_dir
-                .path()
-                .join(".agents")
-                .join("skills")
-                .join("bifrost")]
-        );
-
-        let claude = resolve_target_dirs_with_base(&AiTool::ClaudeCode, &None, true, || {
-            temp_dir.path().into()
-        });
-        assert_eq!(
-            claude,
-            vec![temp_dir
-                .path()
-                .join(".claude")
-                .join("skills")
-                .join("bifrost")]
-        );
-    }
-
-    #[test]
-    fn resolve_target_dirs_uses_env_dir_for_global_installs() {
-        let env_dir = PathBuf::from("/tmp/env-skill-dir");
-        let dirs = resolve_target_dirs_with_base_and_env(
-            &AiTool::Universal,
-            &None,
-            false,
-            || PathBuf::from("/tmp/project"),
-            Some(env_dir.clone()),
-        );
-        assert_eq!(dirs, vec![env_dir]);
-    }
-
-    #[test]
-    fn resolve_target_dirs_keeps_explicit_targets_ahead_of_env_dir() {
-        let custom = PathBuf::from("/tmp/custom-dir");
-        let env_dir = Some(PathBuf::from("/tmp/env-skill-dir"));
-        let dirs = resolve_target_dirs_with_base_and_env(
-            &AiTool::Universal,
-            &Some(custom.clone()),
-            false,
-            || PathBuf::from("/tmp/project"),
-            env_dir.clone(),
-        );
-        assert_eq!(dirs, vec![custom]);
-
-        let project = PathBuf::from("/tmp/project");
-        let dirs = resolve_target_dirs_with_base_and_env(
-            &AiTool::Universal,
-            &None,
-            true,
-            || project.clone(),
-            env_dir,
-        );
-        assert_eq!(dirs, AiTool::Universal.project_local_dirs(&project));
-    }
-
-    #[test]
-    fn skill_target_dir_routes_primary_and_sibling_skills() {
-        let base = PathBuf::from("/home/user/.agents/skills/bifrost");
-        assert_eq!(skill_target_dir(&base, "bifrost"), base);
-        assert_eq!(
-            skill_target_dir(&base, "extra-skill"),
-            PathBuf::from("/home/user/.agents/skills/extra-skill")
-        );
-    }
-
-    #[test]
-    fn remote_tree_path_validation_rejects_traversal_and_malformed_paths() {
-        assert_eq!(
-            parse_remote_skill_tree_path("skills/bifrost/SKILL.md").unwrap(),
-            Some(("bifrost".to_string(), "SKILL.md".to_string()))
-        );
-        assert_eq!(
-            parse_remote_skill_tree_path("skills/bifrost/references/remote-invoke.md").unwrap(),
-            Some((
-                "bifrost".to_string(),
-                "references/remote-invoke.md".to_string()
-            ))
-        );
-        assert_eq!(parse_remote_skill_tree_path("README.md").unwrap(), None);
-        assert_eq!(
-            parse_remote_skill_tree_path("skills/.DS_Store").unwrap(),
-            None
-        );
-        assert_eq!(
-            parse_remote_skill_tree_path("skills/bifrost/.hidden").unwrap(),
-            None
-        );
-
-        for malicious in [
-            "skills/../etc/passwd",
-            "skills/bifrost/../../evil.md",
-            "skills//bifrost/SKILL.md",
-            "skills/bifrost\\SKILL.md",
-            "skills/bifrost/./SKILL.md",
-            "skills/bifrost/",
-            "skills/C:/SKILL.md",
-        ] {
-            assert!(
-                parse_remote_skill_tree_path(malicious).is_err(),
-                "malicious path should be rejected: {malicious}"
-            );
-        }
-    }
-
-    #[test]
-    fn extract_remote_skill_entries_validates_tree_completeness_and_safety() {
-        let valid_tree = GitTreeResponse {
-            truncated: false,
-            tree: vec![
-                GitTreeEntry {
-                    path: "README.md".to_string(),
-                    entry_type: "blob".to_string(),
-                },
-                GitTreeEntry {
-                    path: "skills/bifrost".to_string(),
-                    entry_type: "tree".to_string(),
-                },
-                GitTreeEntry {
-                    path: "skills/bifrost/SKILL.md".to_string(),
-                    entry_type: "blob".to_string(),
-                },
-                GitTreeEntry {
-                    path: "skills/bifrost/references/remote-automation.md".to_string(),
-                    entry_type: "blob".to_string(),
-                },
-            ],
-        };
-        let entries = extract_remote_skill_entries(&valid_tree).unwrap();
-        assert_eq!(
-            entries,
-            vec![
-                ("bifrost".to_string(), "SKILL.md".to_string()),
-                (
-                    "bifrost".to_string(),
-                    "references/remote-automation.md".to_string()
-                ),
-            ]
-        );
-
-        let truncated_tree = GitTreeResponse {
-            truncated: true,
-            tree: valid_tree.tree.clone(),
-        };
-        assert!(extract_remote_skill_entries(&truncated_tree).is_err());
-
-        let missing_entry_md = GitTreeResponse {
-            truncated: false,
-            tree: vec![GitTreeEntry {
-                path: "skills/bifrost/references/only.md".to_string(),
-                entry_type: "blob".to_string(),
-            }],
-        };
-        assert!(extract_remote_skill_entries(&missing_entry_md).is_err());
-
-        let traversal_tree = GitTreeResponse {
-            truncated: false,
-            tree: vec![
-                GitTreeEntry {
-                    path: "skills/bifrost/SKILL.md".to_string(),
-                    entry_type: "blob".to_string(),
-                },
-                GitTreeEntry {
-                    path: "skills/bifrost/../escape.md".to_string(),
-                    entry_type: "blob".to_string(),
-                },
-            ],
-        };
-        assert!(extract_remote_skill_entries(&traversal_tree).is_err());
-    }
-
-    #[test]
-    fn install_skill_releases_multi_file_bundle_prunes_stale_and_cleans_legacy_remote() {
-        let _guard = INSTALL_SKILL_ENV_LOCK.lock().unwrap();
-        let old = std::env::var("BIFROST_INSTALL_SKILL_SOURCE").ok();
-        std::env::set_var("BIFROST_INSTALL_SKILL_SOURCE", "embedded");
-
-        let temp_dir = TempDir::new().unwrap();
-        let skills_root = temp_dir.path().join(".agents").join("skills");
-        let primary_dir = skills_root.join("bifrost");
-        let legacy_remote_dir = skills_root.join("bifrost-remote");
-
-        fs::create_dir_all(primary_dir.join("references")).unwrap();
-        fs::write(primary_dir.join("SKILL.md"), "stale-entry").unwrap();
-        fs::write(primary_dir.join("references/obsolete.md"), "stale-ref").unwrap();
-
-        fs::create_dir_all(&legacy_remote_dir).unwrap();
-        fs::write(
-            legacy_remote_dir.join("SKILL.md"),
-            "---\nname: \"bifrost-remote\"\ndescription: old\n---\n",
-        )
-        .unwrap();
-
-        let result = handle_install_skill(
-            Some("universal".to_string()),
-            Some(primary_dir.clone()),
-            false,
-            true,
-        );
-
-        if let Some(old) = old {
-            std::env::set_var("BIFROST_INSTALL_SKILL_SOURCE", old);
-        } else {
-            std::env::remove_var("BIFROST_INSTALL_SKILL_SOURCE");
-        }
-
-        result.unwrap();
-
-        let entry = fs::read_to_string(primary_dir.join("SKILL.md")).unwrap();
-        assert!(entry.contains("name: \"bifrost\""));
-        assert!(entry.contains("references/remote-automation.md"));
-
-        for rel in [
-            "references/proxy-and-rules.md",
-            "references/traffic-and-replay.md",
-            "references/im-agent-voice.md",
-            "references/remote-invoke.md",
-            "references/remote-automation.md",
-        ] {
-            assert!(
-                primary_dir.join(rel).is_file(),
-                "expected reference file to be installed: {rel}"
-            );
-        }
-
-        assert!(
-            !primary_dir.join("references/obsolete.md").exists(),
-            "stale file under references/ should be pruned"
-        );
-        assert!(
-            !legacy_remote_dir.exists(),
-            "legacy bifrost-remote directory should be cleaned up in skills root"
-        );
-    }
-
-    #[test]
-    fn cleanup_legacy_remote_preserves_unrelated_user_directory() {
-        let temp_dir = TempDir::new().unwrap();
-        let skills_root = temp_dir.path().join(".agents").join("skills");
-        let primary_dir = skills_root.join("bifrost");
-        let unrelated_dir = skills_root.join("bifrost-remote");
-        fs::create_dir_all(&unrelated_dir).unwrap();
-        fs::write(
-            unrelated_dir.join("SKILL.md"),
-            "---\nname: \"custom-user-skill\"\n---\nkeep me\n",
-        )
-        .unwrap();
-
-        cleanup_legacy_remote_skill_dir(&primary_dir, &SkillBundle::from_embedded(), false);
-
-        assert!(
-            unrelated_dir.join("SKILL.md").is_file(),
-            "unrelated directory must never be deleted"
-        );
-    }
-
-    #[test]
-    fn download_skill_bundle_uses_embedded_when_requested() {
-        let _guard = INSTALL_SKILL_ENV_LOCK.lock().unwrap();
-        let old = std::env::var("BIFROST_INSTALL_SKILL_SOURCE").ok();
-        std::env::set_var("BIFROST_INSTALL_SKILL_SOURCE", "embedded");
-
-        let bundle = download_skill_bundle().unwrap();
-        assert!(!bundle.files.is_empty());
-
-        if let Some(old) = old {
-            std::env::set_var("BIFROST_INSTALL_SKILL_SOURCE", old);
-        } else {
-            std::env::remove_var("BIFROST_INSTALL_SKILL_SOURCE");
-        }
-    }
-
-    #[test]
-    fn finish_bundle_download_attempt_covers_fallback_and_validation_paths() {
-        let timeout = Duration::from_secs(45);
-        let embedded = SkillBundle::from_embedded();
-
-        let fallback =
-            finish_bundle_download_attempt(timeout, Ok(Err("offline fixture".to_string())))
-                .unwrap();
-        assert_eq!(fallback, embedded);
-
-        let timeout_fallback =
-            finish_bundle_download_attempt(timeout, Err(mpsc::RecvTimeoutError::Timeout)).unwrap();
-        assert_eq!(timeout_fallback, embedded);
-
-        let empty_bundle = finish_bundle_download_attempt(timeout, Ok(Ok(Vec::new())))
-            .unwrap_err()
-            .to_string();
-        assert!(empty_bundle.contains("Downloaded skill bundle is empty"));
-
-        let empty_file = finish_bundle_download_attempt(
-            timeout,
-            Ok(Ok(vec![SkillFile {
-                skill_name: "bifrost".to_string(),
-                rel_path: "SKILL.md".to_string(),
-                content: " \n".to_string(),
-            }])),
-        )
-        .unwrap_err()
-        .to_string();
-        assert!(empty_file.contains("is empty"));
-
-        let without_frontmatter = vec![SkillFile {
-            skill_name: "bifrost".to_string(),
-            rel_path: "SKILL.md".to_string(),
-            content: "name: bifrost\n".to_string(),
-        }];
-        let accepted =
-            finish_bundle_download_attempt(timeout, Ok(Ok(without_frontmatter.clone()))).unwrap();
-        assert_eq!(accepted.files, without_frontmatter);
-    }
-
-    #[test]
-    fn handle_install_skill_reports_each_target_write_failure() {
-        let _guard = INSTALL_SKILL_ENV_LOCK.lock().unwrap();
-        let old = std::env::var("BIFROST_INSTALL_SKILL_SOURCE").ok();
-        std::env::set_var("BIFROST_INSTALL_SKILL_SOURCE", "embedded");
-
-        let temp_dir = TempDir::new().unwrap();
-        let invalid_target = temp_dir.path().join("not-a-directory");
-        std::fs::write(&invalid_target, "file blocks create_dir_all").unwrap();
-
-        let result =
-            handle_install_skill(Some("all".to_string()), Some(invalid_target), false, true);
-
-        if let Some(old) = old {
-            std::env::set_var("BIFROST_INSTALL_SKILL_SOURCE", old);
-        } else {
-            std::env::remove_var("BIFROST_INSTALL_SKILL_SOURCE");
-        }
-
-        assert!(result.is_ok());
-    }
-
-    #[test]
-    fn format_io_error_special_cases() {
-        use std::io::{Error, ErrorKind};
-
-        let path = Path::new("/tmp/test");
-        let err = Error::new(ErrorKind::PermissionDenied, "denied");
-        let msg = format_io_error(&err, path, "write file").to_string();
-        assert!(msg.contains("Permission denied"));
-
-        let err = Error::new(ErrorKind::NotFound, "missing");
-        let msg = format_io_error(&err, path, "read file").to_string();
-        assert!(msg.contains("Path not found"));
-
-        let err = Error::new(ErrorKind::AlreadyExists, "exists");
-        let msg = format_io_error(&err, path, "create directory").to_string();
-        assert!(msg.contains("already exists"));
-
-        let err = Error::other("disk full");
-        let msg = format_io_error(&err, path, "write file").to_string();
-        assert!(msg.contains("disk may be full"));
-    }
-}
+#[path = "install_skill_tests.rs"]
+mod tests;

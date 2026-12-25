@@ -1,3 +1,4 @@
+pub mod agent_mcp;
 pub mod ax;
 pub mod browser;
 pub mod computer;
@@ -34,6 +35,8 @@ pub struct AutomationStatusReport {
     pub should_prompt_onboarding: bool,
     #[serde(default)]
     pub approvals: AppApprovalsSnapshot,
+    #[serde(default)]
+    pub local_agents: Vec<agent_mcp::AgentMcpStatus>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cua_helper: Option<computer::CuaHelperStatus>,
 }
@@ -292,6 +295,7 @@ impl AutomationManager {
             abort,
             should_prompt_onboarding,
             approvals: self.approvals.snapshot(),
+            local_agents: agent_mcp::probe_local_agents(),
             cua_helper,
         }
     }

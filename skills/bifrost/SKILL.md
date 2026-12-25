@@ -20,4 +20,4 @@ description: "用 Bifrost CLI 管理本机代理、TLS、规则脚本、VPN 监�
 | [references/traffic-and-replay.md](references/traffic-and-replay.md) | `traffic list/get/export/replay/auth-status`、`search`、`capture wait`、超高性能模式与脱敏 |
 | [references/im-agent-voice.md](references/im-agent-voice.md) | 飞书/微信 IM Gateway（`im provider/target/route/send/schedule`）、`agent run/guide`、`ai asr`、`ai voice` |
 | [references/remote-invoke.md](references/remote-invoke.md) | 经 Relay 远端配对连接（`remote conn`）、`remote exec`/`run`/`job`、`remote file`（读写/编辑/补丁/上传下载）、`remote traffic`/`search`、`remote keep-awake` |
-| [references/remote-automation.md](references/remote-automation.md) | 远端/本机桌面与浏览器自动化：`remote doctor`/`setup`（独立签名 `Bifrost Computer Use.app` 载体与扩展桥接）、`remote repl`（持久化 QuickJS REPL，多步首选）、`remote mcp --mode repl\|full --target`、`remote computer`（CUA）与 `remote browser`（BUA） |
+| [references/remote-automation.md](references/remote-automation.md) | 本机优先与远端桌面/浏览器自动化：顶层直连 `bifrost browser`/`computer`/`repl`/`mcp`/`install-mcp`（零代理/零 Relay 依赖，另有专用技能 `bifrost-browser-use` / `bifrost-computer-use`），以及 `remote doctor`/`setup`、`remote repl`、`remote mcp`、`remote computer`（CUA）与 `remote browser`（BUA） |

@@ -89,6 +89,23 @@
 - **预期结果**：
   - WebUI 首页与 `/ai/manager` 路由返回 HTTP 200 且包含新版打包后的前端资源；所有 Manager API 返回 200 合法 JSON。
 
+### TC-IAM-09：Worker 收到新输入时冻结旧飞书进度卡并滚动发送底部新卡（双锚点与话题路由回归）
+- **步骤**：
+  1. 使用新编译的 `./target/debug/bifrost` 二进制在独立临时端口与独立 `BIFROST_DATA_DIR`（显式设置 `BIFROST_DISABLE_TRAY=1`、`BIFROST_SYNC_DISABLE_AUTO_LOGIN_PROMPT=1`、`--no-system-proxy`、`BIFROST_E2E_ALLOW_FEISHU_LOOPBACK_BASE_URL=1`）启动服务，并挂载本地 fake Feishu OpenAPI 与可控 mock External Runner。
+  2. 通过 `bifrost agent spawn` 派发绑定飞书群话题（`--reply-to om_ht_root --thread-id omt_ht_1`）的 Worker，等待首轮完成，记录首张进度卡 `CARD_1`。
+  3. 对已完成的 Worker 执行 `bifrost agent send <task_id> "HT_FOLLOW_UP"`，等待第 2 轮完成，记录新卡 `CARD_2`。
+  4. 对该 Worker 执行 `bifrost agent retry <task_id> --prompt "HT_RETRY"`，等待第 3 轮完成，记录新卡 `CARD_3`。
+  5. 通过 `/_bifrost/api/im-gateway/debug/mock-inbound` 分别在已冻结旧卡 `CARD_1` 与最新卡片 `CARD_3` 下模拟话题回复。
+  6. 派发慢速 Worker 并携带 `--mode queue` 排队追问 `HT_QUEUED_TURN_2`，放行首轮后等待第 2 轮完成；验证排队入队时不提前建卡、第 2 轮启动时才冻结首轮卡（保留首轮输出）并滚动新卡。
+  7. 按 PID 定向清理测试派生进程并删除临时目录（严禁触碰正式端口 `9900` 与 `~/.bifrost`）。
+- **预期结果**：
+  - `CARD_1`、`CARD_2`、`CARD_3` 为三条不同 `message_id`，fake Feishu 收到零次 `DELETE`/撤回调用。
+  - `CARD_1` 与 `CARD_2` 均被 `PUT /cardkit/v1/cards/{card_id}` 与 `PUT .../settings` 冻结（`streaming_mode: false`），保留各自历史输出并附带明确冻结提示，且后续轮次输出绝不再写入已冻结旧卡。
+  - 所有滚动新卡均保持 `/open-apis/im/v1/messages/om_ht_root/reply` 且 `reply_in_thread: true`。
+  - `bifrost agent status <task_id> --json` 的 `progressCardMessageId` 更新为最新卡片 `CARD_3`。
+  - 在已冻结旧卡 `CARD_1` 与最新卡片 `CARD_3` 下回复均成功向 Manager 注入针对同一 `task_id` 的 `[Priority Worker Context]`。
+  - `mode=queue` 排队消息在首轮结束切入第 2 轮时冻结首轮卡（含首轮输出）并发送底部新卡完成第 2 轮。
+
 ---
 
 ## 执行记录
@@ -104,3 +121,4 @@
   - **TC-IAM-06**：PASS — `bifrost agent devices --json` 返回本机与 `sg-ht-node` 且不含任何 secret/token；`bifrost agent spawn --device sg-ht-node` 成功经受控远端派发完成并回传输出。
   - **TC-IAM-07**：PASS — `bifrost im provider update --mode manager` 及 IM 内 `/mode direct`、`/mode manager` 均准确切换单 Provider 模式。
   - **TC-IAM-08**：PASS — 携带 `Accept-Encoding: gzip` 访问 `/_bifrost/` 与 `/_bifrost/ai/manager` 返回 HTTP 200 HTML SPA，`/manager/workspaces`、`/manager/tasks`、`/manager/devices` 均返回 200 合法 JSON。
+  - **TC-IAM-09**（2026-12-25）：PASS — 新编译 `./target/debug/bifrost` 在独立临时端口与独立 `BIFROST_DATA_DIR`（禁用系统代理/托盘/Sync 自动登录弹窗）实测通过：`spawn`→`send`→`retry` 依次生成 3 张不同底部卡片（`om_ht_1` / `om_ht_2` / `om_ht_3`），全部保持 `/im/v1/messages/om_ht_root/reply` 与 `reply_in_thread: true`；fake Feishu 零次 `DELETE`/撤回调用，`card_ht_1` 与 `card_ht_2` 均以 `streaming_mode: false` 冻结并保留各自历史输出与明确冻结提示、不再被后续轮次覆写；`status` 更新为 `om_ht_3`；在旧卡 `om_ht_1` 与新卡 `om_ht_3` 下回复均成功注入同一 Worker 的 `[Priority Worker Context]`；`--mode queue` 排队追问入队时不提前发卡，首轮完成切入第 2 轮时冻结首轮卡（含 `HT_Q1_DONE`）并滚动至底部新卡完成 `HT_Q2_DONE`。同期复跑 `e2e-tests/tests/test_im_agent_manager_e2e.sh` 全部 3 阶段通过。

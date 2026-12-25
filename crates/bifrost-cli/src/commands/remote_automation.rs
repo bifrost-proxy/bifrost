@@ -531,6 +531,17 @@ pub async fn handle_local_repl_in(data_dir: &Path, args: &RemoteReplArgs) -> Res
     Ok(())
 }
 
+fn local_agents_diagnostics_summary() -> Value {
+    let agents = bifrost_automation::agent_mcp::probe_local_agents();
+    let detected = agents.iter().filter(|a| a.detected).count();
+    let registered = agents.iter().filter(|a| a.registered).count();
+    json!({
+        "detected_count": detected,
+        "registered_count": registered,
+        "agents": agents,
+    })
+}
+
 pub async fn handle_local_computer(args: &RemoteComputerArgs) -> Result<()> {
     handle_local_computer_in(&bifrost_storage::data_dir(), args).await
 }
@@ -541,9 +552,18 @@ pub async fn handle_local_computer_in(data_dir: &Path, args: &RemoteComputerArgs
     }
     let mgr = AutomationManager::new(data_dir.to_path_buf(), None);
     let (op, payload) = build_computer_remote_args(&args.action);
-    let result = mgr
+    let mut result = mgr
         .execute_computer(&op, &payload, AutomationScope::Control)
         .map_err(|e| BifrostError::Config(e.to_string()))?;
+
+    if matches!(args.action, RemoteComputerAction::Status) {
+        if let Some(obj) = result.as_object_mut() {
+            obj.insert(
+                "local_agents".to_string(),
+                local_agents_diagnostics_summary(),
+            );
+        }
+    }
 
     if let RemoteComputerAction::Screenshot(shot_args) = &args.action {
         if let Some(path) = shot_args.output.as_deref() {
@@ -566,10 +586,19 @@ pub async fn handle_local_browser(args: &RemoteBrowserArgs) -> Result<()> {
 pub async fn handle_local_browser_in(data_dir: &Path, args: &RemoteBrowserArgs) -> Result<()> {
     let mgr = AutomationManager::new(data_dir.to_path_buf(), None);
     let (op, payload) = build_browser_remote_args(&args.action, args.endpoint.as_deref())?;
-    let result = mgr
+    let mut result = mgr
         .execute_browser(&op, &payload, AutomationScope::Control)
         .await
         .map_err(|e| BifrostError::Config(e.to_string()))?;
+
+    if matches!(args.action, RemoteBrowserAction::Status) {
+        if let Some(obj) = result.as_object_mut() {
+            obj.insert(
+                "local_agents".to_string(),
+                local_agents_diagnostics_summary(),
+            );
+        }
+    }
 
     write_browser_action_output_if_present(&args.action, &result)?;
 
@@ -579,6 +608,139 @@ pub async fn handle_local_browser_in(data_dir: &Path, args: &RemoteBrowserArgs) 
             .map_err(|e| BifrostError::Config(format!("format json: {e}")))?
     );
     Ok(())
+}
+
+fn run_local_async<F>(future: F) -> Result<()>
+where
+    F: std::future::Future<Output = Result<()>>,
+{
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| BifrostError::Config(format!("failed to build tokio runtime: {e}")))?;
+    rt.block_on(future)
+}
+
+pub fn handle_top_level_computer(args: LocalComputerArgs, relay_url: String) -> Result<()> {
+    if args.remote || args.target.is_some() {
+        return crate::commands::remote::handle_remote_command(
+            crate::commands::remote::RemoteOptions {
+                relay_url,
+                client_id: args.target,
+                allow_insecure_http: false,
+                action: crate::cli::RemoteCommands::Automation(
+                    crate::cli::RemoteAutomationCommands::Computer(Box::new(RemoteComputerArgs {
+                        local: false,
+                        action: args.action,
+                    })),
+                ),
+            },
+        );
+    }
+    let local_args = RemoteComputerArgs {
+        local: true,
+        action: args.action,
+    };
+    run_local_async(handle_local_computer(&local_args))
+}
+
+pub fn handle_top_level_browser(args: LocalBrowserArgs, relay_url: String) -> Result<()> {
+    if args.remote || args.target.is_some() {
+        return crate::commands::remote::handle_remote_command(
+            crate::commands::remote::RemoteOptions {
+                relay_url,
+                client_id: args.target,
+                allow_insecure_http: false,
+                action: crate::cli::RemoteCommands::Automation(
+                    crate::cli::RemoteAutomationCommands::Browser(Box::new(RemoteBrowserArgs {
+                        local: false,
+                        endpoint: args.endpoint,
+                        action: args.action,
+                    })),
+                ),
+            },
+        );
+    }
+    let local_args = RemoteBrowserArgs {
+        local: true,
+        endpoint: args.endpoint,
+        action: args.action,
+    };
+    run_local_async(handle_local_browser(&local_args))
+}
+
+pub fn handle_top_level_repl(args: LocalReplArgs, relay_url: String) -> Result<()> {
+    let converted = RemoteReplArgs::from(&args);
+    if args.remote || args.target.is_some() {
+        return crate::commands::remote::handle_remote_command(
+            crate::commands::remote::RemoteOptions {
+                relay_url,
+                client_id: args.target,
+                allow_insecure_http: false,
+                action: crate::cli::RemoteCommands::Automation(
+                    crate::cli::RemoteAutomationCommands::Repl(Box::new(converted)),
+                ),
+            },
+        );
+    }
+    run_local_async(handle_local_repl(&converted))
+}
+
+pub fn handle_top_level_mcp(
+    args: crate::commands::remote_mcp::RemoteMcpArgs,
+    relay_url: String,
+) -> Result<()> {
+    let remote_opts = if args.remote || args.target.is_some() {
+        Some(crate::commands::remote::RemoteOptions {
+            relay_url,
+            client_id: args.target.clone(),
+            allow_insecure_http: false,
+            action: crate::cli::RemoteCommands::Automation(
+                crate::cli::RemoteAutomationCommands::Mcp(Box::new(args.clone())),
+            ),
+        })
+    } else {
+        None
+    };
+    run_local_async(crate::commands::remote_mcp::run_mcp_stdio_server(
+        &args,
+        remote_opts.as_ref(),
+    ))
+}
+
+pub fn handle_install_mcp(args: &InstallMcpArgs) -> Result<()> {
+    let report = apply_install_mcp(args)?;
+    if args.json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&report)
+                .map_err(|e| BifrostError::Config(format!("format json: {e}")))?
+        );
+    } else {
+        print!(
+            "{}",
+            bifrost_automation::agent_mcp::format_agent_mcp_apply_report(&report)
+        );
+    }
+    Ok(())
+}
+
+pub fn apply_install_mcp(
+    args: &InstallMcpArgs,
+) -> Result<bifrost_automation::agent_mcp::AgentMcpApplyReport> {
+    let (agents, explicit_selection) =
+        bifrost_automation::agent_mcp::parse_agent_selectors(&args.agent)
+            .map_err(|e| BifrostError::Config(e.to_string()))?;
+    let options = bifrost_automation::agent_mcp::AgentMcpApplyOptions {
+        agents,
+        explicit_selection,
+        mode: args.mode.clone(),
+        bifrost_bin: bifrost_automation::agent_mcp::default_bifrost_bin(),
+        uninstall: args.uninstall,
+        dry_run: args.dry_run,
+    };
+    bifrost_automation::agent_mcp::apply_agent_mcp(&options)
+        .map_err(|e| BifrostError::Config(e.to_string()))
 }
 
 fn write_browser_action_output_if_present(
@@ -652,6 +814,23 @@ pub async fn handle_remote_setup_in(data_dir: &Path, args: &RemoteSetupArgs) -> 
     }
     if args.launch_helper {
         bifrost_automation::computer::helper_protocol::launch_cua_helper_app(data_dir)
+            .map_err(|e| BifrostError::Config(e.to_string()))?;
+    }
+    if args.install_agents || args.uninstall_agents {
+        let mode = if args.agent_mode.trim().is_empty() {
+            bifrost_automation::agent_mcp::DEFAULT_AGENT_MCP_MODE.to_string()
+        } else {
+            args.agent_mode.clone()
+        };
+        let options = bifrost_automation::agent_mcp::AgentMcpApplyOptions {
+            agents: Vec::new(),
+            explicit_selection: false,
+            mode,
+            bifrost_bin: bifrost_automation::agent_mcp::default_bifrost_bin(),
+            uninstall: args.uninstall_agents,
+            dry_run: false,
+        };
+        bifrost_automation::agent_mcp::apply_agent_mcp(&options)
             .map_err(|e| BifrostError::Config(e.to_string()))?;
     }
 
@@ -770,13 +949,54 @@ pub fn format_doctor_report(report: &bifrost_automation::AutomationStatusReport)
         report.browser.managed_profile_dir
     ));
     lines.push(String::new());
+    lines.push("  Local Coding Agents (MCP):".to_string());
+    let detected_agents: Vec<_> = report.local_agents.iter().filter(|a| a.detected).collect();
+    if detected_agents.is_empty() {
+        lines.push(
+            "    None detected (run `bifrost install-mcp --agent <name>` to pre-configure)"
+                .to_string(),
+        );
+    } else {
+        for agent in &detected_agents {
+            let badge = if agent.error.is_some() {
+                "ERR"
+            } else if agent.registered {
+                "MCP OK"
+            } else {
+                "UNREGISTERED"
+            };
+            let detail = if let Some(err) = agent.error.as_deref() {
+                format!("error: {err}")
+            } else if agent.registered {
+                format!(
+                    "mode={} ({})",
+                    agent.mode.as_deref().unwrap_or("full"),
+                    agent.config_path
+                )
+            } else {
+                format!("not registered ({})", agent.config_path)
+            };
+            lines.push(format!(
+                "    [{badge}] {} ({}) - {detail}",
+                agent.name,
+                agent.id.id()
+            ));
+        }
+        if detected_agents.iter().any(|a| !a.registered) {
+            lines.push(
+                "    Tip: Run `bifrost install-mcp` to register Bifrost MCP into detected local agents."
+                    .to_string(),
+            );
+        }
+    }
+    lines.push(String::new());
     if report.should_prompt_onboarding {
         lines.push(
             "  Tip: Run `bifrost remote setup --open --launch-browser` to grant OS permissions and launch the managed browser."
                 .to_string(),
         );
     } else {
-        lines.push("  Status: Ready for remote Computer Use & Browser Use.".to_string());
+        lines.push("  Status: Ready for Computer Use & Browser Use.".to_string());
     }
     lines.push(String::new());
     lines.join("\n")
@@ -815,471 +1035,8 @@ pub fn print_startup_automation_hint(data_dir: &Path) {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use clap::Parser;
-    use tempfile::tempdir;
-
-    #[derive(Parser)]
-    struct TestComputerCli {
-        #[command(flatten)]
-        args: RemoteComputerArgs,
-    }
-
-    #[derive(Parser)]
-    struct TestBrowserCli {
-        #[command(flatten)]
-        args: RemoteBrowserArgs,
-    }
-
-    fn parse_computer(cmdline: &str) -> (String, Value) {
-        let mut full = vec!["computer"];
-        full.extend(cmdline.split_whitespace());
-        let parsed = TestComputerCli::try_parse_from(full).expect("parse computer cli");
-        build_computer_remote_args(&parsed.args.action)
-    }
-
-    fn parse_browser(cmdline: &str) -> (String, Value) {
-        let mut full = vec!["browser", "--endpoint", "http://127.0.0.1:9222"];
-        full.extend(cmdline.split_whitespace());
-        let parsed = TestBrowserCli::try_parse_from(full).expect("parse browser cli");
-        build_browser_remote_args(&parsed.args.action, parsed.args.endpoint.as_deref())
-            .expect("build browser args")
-    }
-
-    #[test]
-    fn builds_computer_and_browser_remote_args() {
-        let computer_cases = [
-            ("status", "status"),
-            ("apps --include-installed", "apps"),
-            ("windows --app Safari", "windows"),
-            ("state --app Notes --pid 12 --disable-diff --window-id 7 --query Save --max-depth 6 --max-nodes 300 --include-document-text", "state"),
-            ("screenshot --window-id 7 --app Notes --display-index 1 --all-displays", "screenshot"),
-            ("activate Notes", "activate"),
-            ("launch-app com.apple.Notes", "launch_app"),
-            ("mouse-move --element-index 2 --x 100 --y 200 --dx 5 --dy -5 --relative --coordinate-space image", "mouse_move"),
-            ("window-manage --window-id 9 --app Safari --focus --x 10 --y 20 --width 800 --height 600 --action minimize", "window_manage"),
-            ("click --element-index 3 --app Notes --coordinate-space image --no-ax-press --modifiers Super --modifiers Shift --duration-ms 120", "click"),
-            ("set-value --element-index 4 --value abc --app Notes", "set_value"),
-            ("perform-action --element-index 4 --action AXPress", "perform_action"),
-            ("perform-secondary-action --element-index 4 --action AXShowMenu", "perform_secondary_action"),
-            ("select-text --element-index 4 --text hello --prefix pre --suffix suf --start 0 --length 5 --selection-type cursor_after", "select_text"),
-            ("type-text hi", "type_text"),
-            ("press-key Return --duration-ms 150 --action press", "press_key"),
-            ("key-down Shift", "key_down"),
-            ("key-up Shift", "key_up"),
-            ("scroll --direction down --amount 4 --x 10 --y 20 --unit page --pages 1.5", "scroll"),
-            ("drag --from-x 1 --from-y 2 --to-x 3 --to-y 4 --steps 10 --duration-ms 200 --coordinate-space logical", "drag"),
-            ("drag-start --x 10 --y 20 --coordinate-space image --modifiers Shift", "drag_start"),
-            ("drag-move --x 30 --y 40 --steps 6 --duration-ms 150 --coordinate-space image --modifiers Shift", "drag_move"),
-            ("drag-end --x 50 --y 60 --coordinate-space image --modifiers Shift", "drag_end"),
-            ("clipboard-get", "clipboard_get"),
-            ("clipboard-set hello --html <b>hello</b> --markdown **hello**", "clipboard_set"),
-            ("paste p --html <b>p</b> --markdown **p**", "paste"),
-            (r#"batch --steps [{"command":"status","args":{}}] --continue-on-error"#, "batch"),
-            ("approve-app Notes --mode always", "approve_app"),
-            ("deny-app 1Password", "deny_app"),
-            ("clear-app-approval Notes", "clear_app_approval"),
-            ("abort --reason esc", "abort"),
-        ];
-        for (cmdline, expected_op) in computer_cases {
-            let (op, args) = parse_computer(cmdline);
-            assert_eq!(op, expected_op);
-            match op.as_str() {
-                "apps" => assert_eq!(args["include_installed"], true),
-                "state" => {
-                    assert_eq!(args["query"], "Save");
-                    assert_eq!(args["max_depth"], 6);
-                    assert_eq!(args["max_nodes"], 300);
-                    assert_eq!(args["include_document_text"], true);
-                }
-                "screenshot" => {
-                    assert_eq!(args["app"], "Notes");
-                    assert_eq!(args["display_index"], 1);
-                    assert_eq!(args["all_displays"], true);
-                }
-                "launch_app" => assert_eq!(args["app"], "com.apple.Notes"),
-                "mouse_move" => {
-                    assert_eq!(args["element_index"], 2);
-                    assert_eq!(args["x"], 100.0);
-                    assert_eq!(args["y"], 200.0);
-                    assert_eq!(args["dx"], 5.0);
-                    assert_eq!(args["dy"], -5.0);
-                    assert_eq!(args["relative"], true);
-                    assert_eq!(args["coordinate_space"], "image");
-                }
-                "window_manage" => {
-                    assert_eq!(args["window_id"], 9);
-                    assert_eq!(args["app"], "Safari");
-                    assert_eq!(args["focus"], true);
-                    assert_eq!(args["width"], 800.0);
-                    assert_eq!(args["height"], 600.0);
-                    assert_eq!(args["action"], "minimize");
-                }
-                "click" => {
-                    assert_eq!(args["prefer_ax"], false);
-                    assert_eq!(args["coordinate_space"], "image");
-                    assert_eq!(args["modifiers"], json!(["Super", "Shift"]));
-                    assert_eq!(args["duration_ms"], 120);
-                }
-                "select_text" => assert_eq!(args["selection_type"], "cursor_after"),
-                "scroll" => {
-                    assert_eq!(args["unit"], "page");
-                    assert_eq!(args["pages"], 1.5);
-                }
-                "press_key" => {
-                    assert_eq!(args["duration_ms"], 150);
-                    assert_eq!(args["action"], "press");
-                }
-                "drag" => {
-                    assert_eq!(args["steps"], 10);
-                    assert_eq!(args["duration_ms"], 200);
-                    assert_eq!(args["coordinate_space"], "logical");
-                }
-                "drag_start" => {
-                    assert_eq!(args["x"], 10.0);
-                    assert_eq!(args["y"], 20.0);
-                    assert_eq!(args["coordinate_space"], "image");
-                    assert_eq!(args["modifiers"], json!(["Shift"]));
-                }
-                "drag_move" => {
-                    assert_eq!(args["x"], 30.0);
-                    assert_eq!(args["y"], 40.0);
-                    assert_eq!(args["steps"], 6);
-                    assert_eq!(args["duration_ms"], 150);
-                    assert_eq!(args["coordinate_space"], "image");
-                    assert_eq!(args["modifiers"], json!(["Shift"]));
-                }
-                "drag_end" => {
-                    assert_eq!(args["x"], 50.0);
-                    assert_eq!(args["y"], 60.0);
-                    assert_eq!(args["coordinate_space"], "image");
-                    assert_eq!(args["modifiers"], json!(["Shift"]));
-                }
-                "clipboard_set" => {
-                    assert_eq!(args["text"], "hello");
-                    assert_eq!(args["html"], "<b>hello</b>");
-                    assert_eq!(args["markdown"], "**hello**");
-                }
-                "paste" => {
-                    assert_eq!(args["html"], "<b>p</b>");
-                    assert_eq!(args["markdown"], "**p**");
-                }
-                "batch" => {
-                    assert_eq!(args["steps"], json!([{"command": "status", "args": {}}]));
-                    assert_eq!(args["stop_on_error"], false);
-                }
-                "approve_app" => {
-                    assert_eq!(args["app"], "Notes");
-                    assert_eq!(args["mode"], "always");
-                }
-                "clear_app_approval" => assert_eq!(args["app"], "Notes"),
-                _ => {}
-            }
-        }
-        let (batch_default_op, batch_default_args) =
-            parse_computer(r#"batch --steps [{"command":"status"}]"#);
-        assert_eq!(batch_default_op, "batch");
-        assert_eq!(batch_default_args["stop_on_error"], true);
-
-        let (approve_default_op, approve_default_args) = parse_computer("approve-app Safari");
-        assert_eq!(approve_default_op, "approve_app");
-        assert_eq!(approve_default_args["app"], "Safari");
-        assert_eq!(approve_default_args["mode"], "session");
-
-        let browser_cases = [
-            ("status", "status"),
-            ("launch --url https://example.com", "launch"),
-            ("tabs --claimed-only", "tabs"),
-            ("profiles", "profiles"),
-            ("claim-tab t1", "claim_tab"),
-            ("release-tab t1", "release_tab"),
-            ("finalize-tabs", "finalize_tabs"),
-            ("open-tab https://example.com", "open_tab"),
-            ("close-tab t1", "close_tab"),
-            ("activate-tab t1", "activate_tab"),
-            ("navigate https://example.com --tab-id t1 --wait-until domcontentloaded --timeout-ms 5000", "navigate"),
-            ("back --tab-id t1", "back"),
-            ("forward --tab-id t1", "forward"),
-            ("history --scope browser --query github --limit 25 --tab-id t1", "history"),
-            ("reload --ignore-cache --wait-until load --tab-id t1", "reload"),
-            ("set-viewport --width 390 --height 844 --device-scale-factor 3 --mobile --color-scheme dark --reset --tab-id t1", "set_viewport"),
-            ("print-pdf --landscape --no-background --paper-width 8.5 --paper-height 11 --output out.pdf --tab-id t1", "print_pdf"),
-            ("state --tab-id t1 --include-screenshot --query submit --max-depth 8 --max-nodes 500", "state"),
-            ("extract-content --selector article --max-chars 4000 --full-page --tab-id t1", "extract_content"),
-            ("downloads --download-dir ./dl --wait-ms 2500 --tab-id t1", "downloads"),
-            ("cookies --action set --name sid --value abc --url https://example.com --domain example.com --tab-id t1", "cookies"),
-            ("storage --kind session --action set --key theme --value dark --tab-id t1", "storage"),
-            ("screenshot --tab-id t1 --full-page", "screenshot"),
-            ("click --element-index 2 --selector #go --force", "click"),
-            ("type-text hi --selector #q", "type_text"),
-            ("set-value --selector #q --value v --force", "set_value"),
-            ("hover --selector .menu --tab-id t1 --force", "hover"),
-            ("drag --from-selector #a --to-selector #b --steps 8 --duration-ms 250", "drag"),
-            ("select-option --selector select#city --value sg --force", "select_option"),
-            ("upload-file --selector input[type=file] --files a.txt b.txt", "upload_file"),
-            ("handle-dialog --dismiss --prompt-text ok", "handle_dialog"),
-            ("wait-for --selector #done --text Ready --network-idle --timeout-ms 3000", "wait_for"),
-            ("wait-for-response --url-pattern /api/items --status 200 --include-body --timeout-ms 4000 --tab-id t1", "wait_for_response"),
-            ("console --level error --clear --tab-id t1", "console"),
-            ("press-key Return", "press_key"),
-            ("scroll --direction up --amount 200 --x 10 --y 20", "scroll"),
-            ("eval 1+1", "eval"),
-            (r#"batch --steps [{"command":"tabs","args":{}}] --continue-on-error"#, "batch"),
-            (r#"cdp Page.reload --params {"ignoreCache":true} --tab-id t1"#, "cdp"),
-        ];
-        for (cmdline, expected_op) in browser_cases {
-            let (op, args) = parse_browser(cmdline);
-            assert_eq!(op, expected_op);
-            assert_eq!(args["endpoint"], "http://127.0.0.1:9222");
-            match op.as_str() {
-                "tabs" => assert_eq!(args["claimed_only"], true),
-                "claim_tab" | "release_tab" => assert_eq!(args["tab_id"], "t1"),
-                "activate_tab" => assert_eq!(args["tab_id"], "t1"),
-                "back" | "forward" => assert_eq!(args["tab_id"], "t1"),
-                "history" => {
-                    assert_eq!(args["scope"], "browser");
-                    assert_eq!(args["query"], "github");
-                    assert_eq!(args["limit"], 25);
-                    assert_eq!(args["tab_id"], "t1");
-                }
-                "reload" => {
-                    assert_eq!(args["ignore_cache"], true);
-                    assert_eq!(args["wait_until"], "load");
-                    assert_eq!(args["tab_id"], "t1");
-                }
-                "set_viewport" => {
-                    assert_eq!(args["width"], 390);
-                    assert_eq!(args["height"], 844);
-                    assert_eq!(args["device_scale_factor"], 3.0);
-                    assert_eq!(args["mobile"], true);
-                    assert_eq!(args["color_scheme"], "dark");
-                    assert_eq!(args["reset"], true);
-                    assert_eq!(args["tab_id"], "t1");
-                }
-                "print_pdf" => {
-                    assert_eq!(args["landscape"], true);
-                    assert_eq!(args["print_background"], false);
-                    assert_eq!(args["paper_width"], 8.5);
-                    assert_eq!(args["paper_height"], 11.0);
-                    assert_eq!(args["tab_id"], "t1");
-                }
-                "navigate" => {
-                    assert_eq!(args["wait_until"], "domcontentloaded");
-                    assert_eq!(args["timeout_ms"], 5000);
-                }
-                "state" => {
-                    assert_eq!(args["query"], "submit");
-                    assert_eq!(args["max_depth"], 8);
-                    assert_eq!(args["max_nodes"], 500);
-                }
-                "extract_content" => {
-                    assert_eq!(args["selector"], "article");
-                    assert_eq!(args["max_chars"], 4000);
-                    assert_eq!(args["full_page"], true);
-                    assert_eq!(args["tab_id"], "t1");
-                }
-                "downloads" => {
-                    assert_eq!(args["download_dir"], "./dl");
-                    assert_eq!(args["wait_ms"], 2500);
-                    assert_eq!(args["tab_id"], "t1");
-                }
-                "cookies" => {
-                    assert_eq!(args["action"], "set");
-                    assert_eq!(args["name"], "sid");
-                    assert_eq!(args["value"], "abc");
-                    assert_eq!(args["url"], "https://example.com");
-                    assert_eq!(args["domain"], "example.com");
-                    assert_eq!(args["tab_id"], "t1");
-                }
-                "storage" => {
-                    assert_eq!(args["kind"], "session");
-                    assert_eq!(args["action"], "set");
-                    assert_eq!(args["key"], "theme");
-                    assert_eq!(args["value"], "dark");
-                    assert_eq!(args["tab_id"], "t1");
-                }
-                "click" | "hover" | "select_option" => assert_eq!(args["force"], true),
-                "set_value" => {
-                    assert_eq!(args["selector"], "#q");
-                    assert_eq!(args["value"], "v");
-                    assert_eq!(args["force"], true);
-                }
-                "upload_file" => assert_eq!(args["files"], json!(["a.txt", "b.txt"])),
-                "handle_dialog" => {
-                    assert_eq!(args["accept"], false);
-                    assert_eq!(args["prompt_text"], "ok");
-                }
-                "wait_for" => {
-                    assert_eq!(args["network_idle"], true);
-                    assert_eq!(args["timeout_ms"], 3000);
-                }
-                "wait_for_response" => {
-                    assert_eq!(args["url_pattern"], "/api/items");
-                    assert_eq!(args["status"], 200);
-                    assert_eq!(args["include_body"], true);
-                    assert_eq!(args["timeout_ms"], 4000);
-                    assert_eq!(args["tab_id"], "t1");
-                }
-                "console" => {
-                    assert_eq!(args["level"], "error");
-                    assert_eq!(args["clear"], true);
-                }
-                "batch" => {
-                    assert_eq!(args["steps"], json!([{"command": "tabs", "args": {}}]));
-                    assert_eq!(args["stop_on_error"], false);
-                }
-                _ => {}
-            }
-        }
-
-        // Verify default extract-content keeps full_page=false (enabling Readability main_only), print-pdf enables print_background, and invalid history --scope fails clap.
-        let (_, ec_default) = parse_browser("extract-content");
-        assert_eq!(ec_default["full_page"], false);
-        let (_, pdf_default) = parse_browser("print-pdf");
-        assert_eq!(pdf_default["print_background"], true);
-        let (_, hist_default) = parse_browser("history");
-        assert!(hist_default["scope"].is_null());
-        assert!(
-            TestBrowserCli::try_parse_from(["browser", "history", "--scope", "bogus"]).is_err()
-        );
-
-        // Verify invalid batch --steps JSON and non-array JSON fail both at CLI parse and builder level.
-        assert!(TestComputerCli::try_parse_from(["computer", "batch", "--steps", "{bad"]).is_err());
-        assert!(TestComputerCli::try_parse_from(["computer", "batch", "--steps", "{}"]).is_err());
-        assert!(TestBrowserCli::try_parse_from(["browser", "batch", "--steps", "{bad"]).is_err());
-        assert!(build_browser_remote_args(
-            &RemoteBrowserAction::Batch(Box::new(AutomationBatchArgs {
-                steps: "{bad".to_string(),
-                stop_on_error: true,
-                continue_on_error: false,
-            })),
-            None
-        )
-        .is_err());
-        assert!(build_browser_remote_args(
-            &RemoteBrowserAction::Batch(Box::new(AutomationBatchArgs {
-                steps: r#"{"not":"array"}"#.to_string(),
-                stop_on_error: true,
-                continue_on_error: false,
-            })),
-            None
-        )
-        .is_err());
-
-        assert!(build_browser_remote_args(
-            &RemoteBrowserAction::Cdp(Box::new(BrowserCdpArgs {
-                method: "Page.reload".to_string(),
-                params: "{bad".to_string(),
-                tab_id: None,
-            })),
-            None
-        )
-        .is_err());
-
-        let dir = tempdir().unwrap();
-        let shot_path = dir.path().join("shot.png");
-        write_screenshot_if_present(
-            &json!({"data_base64": "aGVsbG8="}),
-            shot_path.to_str().unwrap(),
-        )
-        .expect("write png");
-        assert_eq!(std::fs::read(&shot_path).unwrap(), b"hello");
-
-        let pdf_path = dir.path().join("page.pdf");
-        write_browser_action_output_if_present(
-            &RemoteBrowserAction::PrintPdf(Box::new(BrowserPrintPdfArgs {
-                landscape: false,
-                no_background: false,
-                paper_width: None,
-                paper_height: None,
-                output: Some(pdf_path.to_str().unwrap().to_string()),
-                tab_id: None,
-            })),
-            &json!({"mime_type": "application/pdf", "data_base64": "JVBERi0xLjQK"}),
-        )
-        .expect("write pdf");
-        assert_eq!(std::fs::read(&pdf_path).unwrap(), b"%PDF-1.4\n");
-    }
-
-    #[tokio::test]
-    async fn format_doctor_report_and_startup_hint_work() {
-        let dir = tempdir().unwrap();
-        let mgr = AutomationManager::new(dir.path().to_path_buf(), None);
-        let report = mgr.status_report().await;
-        let text = format_doctor_report(&report);
-        assert!(text.contains("Bifrost Remote Automation Doctor"));
-        assert!(text.contains("Browser Use (CDP)"));
-
-        std::env::set_var(DISABLE_AUTOMATION_PROMPT_ENV, "1");
-        print_startup_automation_hint(dir.path());
-        std::env::remove_var(DISABLE_AUTOMATION_PROMPT_ENV);
-
-        std::env::set_var("BIFROST_AUTOMATION_DRY_RUN_OPEN", "1");
-        handle_remote_setup_in(
-            dir.path(),
-            &RemoteSetupArgs {
-                open: true,
-                launch_browser: false,
-                install_extension: false,
-                enable_codex_compat: false,
-                restore_codex_host: false,
-                install_helper: false,
-                launch_helper: false,
-                dismiss: true,
-                reset_onboarding: false,
-                json: true,
-            },
-        )
-        .await
-        .expect("setup dismiss");
-        handle_remote_setup_in(
-            dir.path(),
-            &RemoteSetupArgs {
-                open: false,
-                launch_browser: false,
-                install_extension: false,
-                enable_codex_compat: false,
-                restore_codex_host: false,
-                install_helper: false,
-                launch_helper: false,
-                dismiss: false,
-                reset_onboarding: true,
-                json: false,
-            },
-        )
-        .await
-        .expect("setup reset");
-        std::env::remove_var("BIFROST_AUTOMATION_DRY_RUN_OPEN");
-
-        handle_remote_doctor_in(dir.path(), &RemoteDoctorArgs { json: true })
-            .await
-            .expect("doctor json");
-        handle_remote_doctor_in(dir.path(), &RemoteDoctorArgs { json: false })
-            .await
-            .expect("doctor text");
-
-        handle_local_computer_in(
-            dir.path(),
-            &RemoteComputerArgs {
-                local: true,
-                action: RemoteComputerAction::Status,
-            },
-        )
-        .await
-        .expect("local computer status");
-        handle_local_browser_in(
-            dir.path(),
-            &RemoteBrowserArgs {
-                local: true,
-                endpoint: None,
-                action: RemoteBrowserAction::Status,
-            },
-        )
-        .await
-        .expect("local browser status");
-    }
-}
+#[path = "remote_automation_arg_tests.rs"]
+mod tests;
 
 #[cfg(test)]
 #[path = "remote_automation_tests.rs"]

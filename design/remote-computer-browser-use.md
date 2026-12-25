@@ -1,6 +1,6 @@
 # Remote Computer Use & Browser Use 设计方案
 
-> 状态：开发中 | 更新时间：2026-12-25
+> 状态：已实现 | 更新时间：2026-12-25
 
 ## 1. 背景与目标
 
@@ -41,7 +41,8 @@ Bifrost Remote Invoke 当前已支持只读诊断（`query.readonly`）、受控
 
 ```text
 crates/bifrost-automation/src/
-├── lib.rs                 # 统一导出、AutomationManager、配置与状态聚合
+├── lib.rs                 # 统一导出、AutomationManager、配置与状态聚合（含 local_agents MCP 状态）
+├── agent_mcp.rs           # 本机 Coding Agent 自动探测（Codex/TraeX/TRAE IDE/TRAE CN/Claude Code/Cursor/OpenCode）与 TOML(toml_edit)/JSON 幂等 MCP 注册/卸载引擎
 ├── config.rs              # ~/.bifrost/automation.json 持久化（开关、App 黑白名单、Browser Profile、引导 dismissed）
 ├── permissions.rs         # 系统权限体检、运行载体识别、系统设置深链、浏览器就绪探测
 ├── ax.rs                  # 统一 AX 节点模型、扁平索引化、紧凑文本渲染与增量 Diff 算法
@@ -85,17 +86,29 @@ crates/bifrost-automation/src/
    - `POST /api/remote-invoke/automation/computer` / `POST /api/remote-invoke/automation/browser`：供本机 WebUI 自检、本机 CLI `--local` 与 MCP 本地模式调用。
    - `POST /api/remote-invoke/automation/repl` / `GET /api/remote-invoke/automation/repl/docs`：执行持久化 JS REPL 会话与按需获取 REPL API 文档。
    - `GET /api/remote-invoke/automation/helper/status` / `POST /api/remote-invoke/automation/helper/install` / `POST /api/remote-invoke/automation/helper/launch`：探测、一键安装签名并启动 macOS `Bifrost Computer Use.app` 载体（独立 TCC 身份 + 全屏发光接管边框与虚拟光标）。
+   - `GET /api/remote-invoke/automation/agents` / `POST /api/remote-invoke/automation/agents/register` / `POST /api/remote-invoke/automation/agents/uninstall`：探测本机已安装 Coding Agents（Codex、TraeX、TRAE IDE、TRAE CN、Claude Code、Cursor、OpenCode）的 Bifrost MCP 注册状态，并提供一键幂等注册与卸载。
    - `POST /api/remote-invoke/automation/extension/install` / `codex-compat` / `open-dir`：内置 MV3 本地扩展释放、Native Messaging Host 注册与 Codex 扩展协议兼容桥接管理。
 
-### 2.3 Caller 侧 CLI 与 MCP Server（`crates/bifrost-cli`）
+### 2.3 Caller 侧 CLI、本机优先顶层命令与跨设备 MCP Server（`crates/bifrost-cli`）
 
-1. **CLI 子命令与 Helper 快速入口**：
+1. **顶层本机优先 CLI 与一键 Agent MCP 注册（零 Relay / 零代理守护进程依赖）**：
+   - `bifrost browser <subcommand>`、`bifrost computer <subcommand>`、`bifrost repl ...`、`bifrost mcp [--mode repl|full] [--target <device>] [--remote]`：顶层子命令默认直连本机（无需 `--local`，不依赖 `bifrost start` 或 Relay），与 `bifrost remote browser/computer/repl/mcp` 共享完全一致的实现，同时支持 `--target <device>` / `--remote` 切换至已配对远端设备；所有既有 `bifrost remote ...` 子命令保持 100% 向后兼容。
+   - `bifrost install-mcp [--agent <list>] [--mode repl|full] [--uninstall] [--dry-run] [--json]`：自动探测本机已安装的 Coding Agent，使用 `toml_edit`（保留注释与无关表项）和 JSON 深度合并幂等写入/移除 `bifrost` MCP 入口（默认 `<bifrost-bin> mcp --mode repl`）：
+     - Codex（`~/.codex/config.toml` `[mcp_servers.bifrost]`）
+     - TraeX（`~/.trae/traecli.toml` `[mcp_servers.bifrost]`）
+     - TRAE IDE / TRAE CN（`~/.trae/mcp.json` / `~/.trae-cn/mcp.json` `mcpServers.bifrost`）
+     - Claude Code（`~/.claude.json` `mcpServers.bifrost`）
+     - Cursor（`~/.cursor/mcp.json` `mcpServers.bifrost`）
+     - OpenCode（`~/.config/opencode/opencode.json` `mcp.bifrost`）
+   - `bifrost remote setup` 支持 `--install-agents` / `--uninstall-agents`（及 `--agent-mode repl|full`）；`bifrost remote doctor` 与 `bifrost browser/computer status` 同步上报本机 Coding Agents 探测与 MCP 注册状态。
+   - 内置三套随二进制分发的 Skills：`skills/bifrost/`（原有统一技能保持完整）、`skills/bifrost-browser-use/SKILL.md` 与 `skills/bifrost-computer-use/SKILL.md`（高召回本机优先+远端自动化技能，固化先查 `tabs` 复用已登录标签、优先 `repl`、高危操作确认、`release-tab` 收尾等最佳实践）；`bifrost install-skill` 升级支持 `--tool universal|claude-code|codex|trae|cursor|opencode|all` 及 `--with-mcp`。
+2. **Helper 快速入口、Remote 子命令与跨设备 MCP（`list_devices` + `device`/`target` + 自愈指引）**：
    - **Helper 快速入口**：`bifrost` 启动最前期（紧邻 `__tray` 检测）识别 `argv[0]` 为 `BifrostComputerUse` 或 `argv[1] == "__cua-helper"`（支持 `--data-dir <PATH>`），直接进入 macOS `run_macos_cua_helper_app`，跳过常规 CLI 解析与日志初始化。
-   - `bifrost remote setup` / `bifrost remote doctor`：打印权限与浏览器就绪检查表，支持 `--install-helper` / `--launch-helper` 一键安装签名并启动 `Bifrost Computer Use.app`，以及一键打开系统隐私设置、拉起受管浏览器、安装本地扩展或切换 Codex 协议兼容桥。
+   - `bifrost remote setup` / `bifrost remote doctor`：打印权限、浏览器与本机 Coding Agents MCP 就绪检查表，支持 `--install-helper` / `--launch-helper` 一键安装签名并启动 `Bifrost Computer Use.app`，以及一键打开系统隐私设置、拉起受管浏览器、安装本地扩展、切换 Codex 协议兼容桥或注册/卸载本机 Agent MCP。
    - `bifrost remote repl [--local] [--code <JS> | --file <PATH> | stdin] [--session <ID>] [--reset] [--close] [--timeout-ms <N>] [--docs <all|computer|browser|examples>] [--endpoint <CDP_URL>]`：在持久化 QuickJS VM 会话中执行组合了 `computer.*` 与 `browser.*` 的 JavaScript 脚本（支持本机直连与 E2EE Remote Invoke 远端执行）。
    - `bifrost remote computer <status|apps|windows|state|screenshot|activate|launch-app|mouse-move|window-manage|click|set-value|perform-action|perform-secondary-action|select-text|type-text|press-key|key-down|key-up|scroll|drag|drag-start|drag-move|drag-end|clipboard-get|clipboard-set|paste|batch|approve-app|deny-app|clear-app-approval|abort>`（支持 `--local` 直连本机或走 Remote Invoke 到远端目标机；全部多字段参数结构体均以 `Box<...Args>` 装箱以控制调试栈深）。
    - `bifrost remote browser <status|launch|tabs|profiles|claim-tab|release-tab|finalize-tabs|open-tab|close-tab|activate-tab|navigate|back|forward|history|reload|set-viewport|print-pdf|state|extract-content|downloads|cookies|storage|screenshot|click|type-text|set-value|hover|drag|select-option|upload-file|handle-dialog|wait-for|wait-for-response|console|press-key|scroll|eval|batch|cdp>`（支持 `--local` 或远端目标机；`print-pdf --output <PATH>` 自动解码写入本地 PDF 文件）。
-   - `bifrost remote mcp [--local | --remote | --target <CLIENT_ID>] [--endpoint <CDP_URL>] [--mode <full|repl>]`：标准 MCP stdio JSON-RPC 2.0 服务端。`--mode full`（默认）暴露 `automation_repl`、`automation_docs` 及全部 `computer_*` / `browser_*` 工具；`--mode repl` 仅暴露 4 个精简工具（`automation_repl`、`automation_docs`、`computer_status`、`browser_status`），将工具 schema token 占用降低 90% 以上。`format_mcp_tool_content` 自动将顶层 `data_base64`、`screenshot.data_base64` 与 JS REPL `emitImage(...)` 产生的 `images[]` 数组逐项提升为原生 MCP `image` 内容块（并从 JSON 文本摘要中剥离原始 base64），同时保持 `application/pdf` 等非图像二进制载荷为完整 JSON 文本块。
+   - `bifrost mcp` / `bifrost remote mcp [--local | --remote | --target <CLIENT_ID>] [--endpoint <CDP_URL>] [--mode <full|repl>]`：标准 MCP stdio JSON-RPC 2.0 服务端（自动屏蔽 stdout 日志与更新提示 banner）。`--mode full`（默认）暴露 `list_devices`、`automation_repl`、`automation_docs` 及全部 `computer_*` / `browser_*` 工具；`--mode repl` 仅暴露 5 个精简工具（`list_devices`、`automation_repl`、`automation_docs`、`computer_status`、`browser_status`），将工具 schema token 占用降低 90% 以上。任意自动化工具均支持可选 `device` / `target` 参数（省略或 `"local"` 操作本机，传入 `list_devices` 返回的远端设备名或 ID 前缀则自动经 Relay 路由至远端），实现单个注册 MCP Server 无缝操控本机与多台远端设备。当缺失权限、浏览器未连通、远端未配对或急停触发时，返回携带精确 CLI 自愈命令（如 `bifrost remote setup --install-helper --launch-helper --open`、`bifrost browser status`）的错误指引。`format_mcp_tool_content` 自动将顶层 `data_base64`、`screenshot.data_base64` 与 JS REPL `emitImage(...)` 产生的 `images[]` 数组逐项提升为原生 MCP `image` 内容块（并从 JSON 文本摘要中剥离原始 base64），同时保持 `application/pdf` 等非图像二进制载荷为完整 JSON 文本块。
 2. **启动提示（`bifrost start`）**：
    - 在启动完成后非阻塞检测自动化权限就绪状态；若启用了 Remote Invoke 且存在缺失权限，输出 2-3 行精简提示指引运行 `bifrost remote setup` 或打开 WebUI 完成授权。
    - 受 `BIFROST_DISABLE_AUTOMATION_PROMPT=1` 环境变量控制，自动化测试与 E2E 默认静默。
@@ -149,9 +162,10 @@ crates/bifrost-automation/src/
 
 ### 2.5 WebUI 启动引导与设置页（`web/`）
 
-- `web/src/api/remoteInvoke.ts`：扩展 `ComputerUseScope`、`BrowserUseScope`、`PermissionTarget`、`AppApprovalsSnapshot`（含 `pending?: string[]`）、`BrowserOriginPolicy`、`ComputerUseConfig`、`BrowserUseConfig`（含 `origin_policies` 与 `download_dir`）、`AbortStatus`、`CuaHelperStatus`（含 `automation_permission`）、`AutomationReplRequest`、`AutomationStatusReport.approvals` 与 `setAutomationAppApproval`、`openAutomationPermission(id, target?)`、`getCuaHelperStatus`、`installCuaHelperApp`、`launchCuaHelperApp`、`runAutomationRepl` 等自动化 API。
+- `web/src/api/remoteInvoke.ts`：扩展 `ComputerUseScope`、`BrowserUseScope`、`PermissionTarget`、`AppApprovalsSnapshot`（含 `pending?: string[]`）、`BrowserOriginPolicy`、`ComputerUseConfig`、`BrowserUseConfig`（含 `origin_policies` 与 `download_dir`）、`AbortStatus`、`CuaHelperStatus`（含 `automation_permission`）、`AgentMcpStatus`、`AutomationReplRequest`、`AutomationStatusReport.approvals`、`AutomationStatusReport.local_agents` 与 `setAutomationAppApproval`、`openAutomationPermission(id, target?)`、`getCuaHelperStatus`、`installCuaHelperApp`、`launchCuaHelperApp`、`runAutomationRepl`、`getAutomationAgents`、`registerAutomationAgents`、`uninstallAutomationAgents` 等自动化 API。
 - `web/src/pages/Settings/tabs/AutomationPanel.tsx`：独立的 Computer Use & Browser Use 配置与权限体检面板（含接管态醒目告警横幅、**`Bifrost Computer Use.app` Helper (TCC + Overlay) 状态卡（展示 Accessibility / Screen Recording / Automation 三项 TCC 实时状态，运行中支持逐项转发授权）与一键 `Install & Launch Helper App` 按钮**、点击 `Authorize` 后立即刷新并短轮询（同时监听窗口回到焦点）自动收敛徽章到 `Granted` 且不覆盖未保存表单、**实时 `Pending App Approval Requests` 双主题警告卡片（支持一键 `Approve Always` / `Approve Session` / `Deny` 并即时刷新）**、在开启 `require_app_approval` 或 `takeover_active` 时每 4 秒静默轮询 `getAutomationStatus()` 不覆盖未保存表单、Esc 监听状态徽章、一键打开系统设置、刷新体检、紧急停止开关、App 放行/阻止列表、Per-App Approvals 管理卡片、速率限制/稳定等待/高危快捷键/按应用审批/物理 Esc 策略控件、受管浏览器启动与探测），严格遵守亮/暗双主题 Ant Design token 与 CSS 变量。
-- `web/src/components/AutomationOnboardingModal.tsx`：首次启动/权限未就绪时的非阻塞引导弹窗，在 Step 1 中内置 **`Bifrost Computer Use.app` Helper (TCC + Overlay)** 状态行（含 Accessibility / Screen Recording / Automation 三项 TCC 状态与运行态逐项授权转发）与一键安装启动按钮，支持点击 `Authorize` 后立即刷新并短轮询自动更新状态、暂不提醒/不再提示，严格双主题兼容。
+- `web/src/components/LocalAgentsMcpSection.tsx`：独立的 `Local Coding Agents (MCP)` 状态与一键 `Register to Local Agents` 组件（同时嵌入 `AutomationPanel` 与 `AutomationOnboardingModal`），展示已探测本机 Agent 的 MCP 注册状态与配置路径，支持全量一键注册与单 Agent 注册/移除，严格使用 Ant Design token 兼容亮/暗双主题并配齐双主题 Vitest 单元测试。
+- `web/src/components/AutomationOnboardingModal.tsx`：首次启动/权限未就绪时的非阻塞引导弹窗，在 Step 1 中内置 **`Bifrost Computer Use.app` Helper (TCC + Overlay)** 状态行（含 Accessibility / Screen Recording / Automation 三项 TCC 状态与运行态逐项授权转发）与一键安装启动按钮，并集成 `LocalAgentsMcpSection` 支持一键注册本机 Agent MCP，支持点击 `Authorize` 后立即刷新并短轮询自动更新状态、暂不提醒/不再提示，严格双主题兼容。
 - `web/src/pages/Settings/tabs/RemoteInvokeTab.tsx` 与配对审批组件：挂接 `AutomationPanel` 并在 Grant 审批/编辑中支持配置 `computer_use` 与 `browser_use` 权限。
 
 ### 2.6 P2 延期规划（明确边界）

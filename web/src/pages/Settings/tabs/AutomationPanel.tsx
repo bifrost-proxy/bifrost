@@ -43,6 +43,7 @@ import {
   type PermissionState,
   type PermissionTarget,
 } from "../../../api/remoteInvoke";
+import LocalAgentsMcpSection from "../../../components/LocalAgentsMcpSection";
 import {
   PERMISSION_REFRESH_POLL_INTERVAL_MS,
   PERMISSION_REFRESH_POLL_MAX_ATTEMPTS,
@@ -1121,6 +1122,13 @@ export default function AutomationPanel() {
           </Space>
         </Col>
       </Row>
+
+      <LocalAgentsMcpSection
+        agents={report.local_agents ?? []}
+        onRefresh={async () => {
+          await refreshStatusOnly();
+        }}
+      />
 
       <Divider style={{ margin: "12px 0" }} />
 

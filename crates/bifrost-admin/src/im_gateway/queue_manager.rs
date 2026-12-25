@@ -112,6 +112,11 @@ pub struct SessionQueueManager {
     /// Companion events merged into the active turn. Completion ownership is
     /// retained until the runner task returns normally.
     pending_turn_events: DashMap<String, Vec<ImEvent>>,
+
+    /// Feishu thread_id (`None` = main chat, `Some(tid)` = specific topic/thread)
+    /// belonging to the currently executing turn for each session. Used to prevent
+    /// live-steering a follow-up from a different thread into the wrong reply route.
+    active_turn_thread_ids: DashMap<String, Option<String>>,
 }
 
 /// Maximum number of queued messages per session.
@@ -134,6 +139,7 @@ impl SessionQueueManager {
             max_session_attachment_bytes: MAX_SESSION_QUEUE_ATTACHMENT_BYTES,
             max_global_attachment_bytes: MAX_GLOBAL_QUEUE_ATTACHMENT_BYTES,
             pending_turn_events: DashMap::new(),
+            active_turn_thread_ids: DashMap::new(),
         }
     }
 
@@ -451,12 +457,50 @@ impl SessionQueueManager {
             .unwrap_or_default()
     }
 
+    pub fn set_active_turn_thread_id(&self, session_key: &str, thread_id: Option<&str>) {
+        let normalized = thread_id
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(ToString::to_string);
+        self.active_turn_thread_ids
+            .insert(session_key.to_string(), normalized);
+    }
+
+    pub fn clear_active_turn_thread_id(&self, session_key: &str) {
+        self.active_turn_thread_ids.remove(session_key);
+    }
+
+    #[cfg(test)]
+    pub fn active_turn_thread_id(&self, session_key: &str) -> Option<Option<String>> {
+        self.active_turn_thread_ids
+            .get(session_key)
+            .map(|entry| entry.value().clone())
+    }
+
+    /// Returns `true` when `session_key` has an active turn whose Feishu
+    /// `thread_id` differs from `incoming_thread_id` (e.g. main chat vs
+    /// thread B, or thread A vs thread B).
+    pub fn is_cross_thread_message(
+        &self,
+        session_key: &str,
+        incoming_thread_id: Option<&str>,
+    ) -> bool {
+        let Some(active) = self.active_turn_thread_ids.get(session_key) else {
+            return false;
+        };
+        let incoming = incoming_thread_id
+            .map(str::trim)
+            .filter(|value| !value.is_empty());
+        active.value().as_deref() != incoming
+    }
+
     /// Clear user-visible guide and queue state for a session. Live group-turn
     /// tracking deliberately survives until the active runner reports its
     /// terminal outcome, including when an API request stops/deletes a session.
     pub fn clear_session(&self, session_key: &str) {
         self.guide_slots.remove(session_key);
         self.handed_off_guides.remove(session_key);
+        self.active_turn_thread_ids.remove(session_key);
         let mut entry = self.queues.entry(session_key.to_string()).or_default();
         let queue = entry.value_mut();
         self.release_global_attachment_bytes(queue.attachment_bytes);
@@ -492,6 +536,8 @@ impl SessionQueueManager {
             self.clear_session(&session_key);
         }
         self.pending_turn_events
+            .retain(|session_key, _| !belongs_to_provider(session_key));
+        self.active_turn_thread_ids
             .retain(|session_key, _| !belongs_to_provider(session_key));
     }
 
@@ -1135,5 +1181,46 @@ mod tests {
         // Queue should have some items (up to MAX_QUEUE_SIZE)
         let remaining = mgr.queue_status("s1");
         assert!(remaining.len() <= MAX_QUEUE_SIZE);
+    }
+
+    #[test]
+    fn active_turn_thread_tracking_isolates_cross_thread_and_clears_cleanly() {
+        let mgr = SessionQueueManager::new();
+        let sk = "feishu-main:user-1";
+
+        // No active turn recorded -> never cross-thread.
+        assert_eq!(mgr.active_turn_thread_id(sk), None);
+        assert!(!mgr.is_cross_thread_message(sk, None));
+        assert!(!mgr.is_cross_thread_message(sk, Some("omt_B")));
+
+        // Active turn in main chat (None).
+        mgr.set_active_turn_thread_id(sk, None);
+        assert_eq!(mgr.active_turn_thread_id(sk), Some(None));
+        assert!(!mgr.is_cross_thread_message(sk, None));
+        assert!(!mgr.is_cross_thread_message(sk, Some("   ")));
+        assert!(mgr.is_cross_thread_message(sk, Some("omt_B")));
+
+        // Active turn in thread A (Some("omt_A")).
+        mgr.set_active_turn_thread_id(sk, Some(" omt_A "));
+        assert_eq!(
+            mgr.active_turn_thread_id(sk),
+            Some(Some("omt_A".to_string()))
+        );
+        assert!(!mgr.is_cross_thread_message(sk, Some("omt_A")));
+        assert!(mgr.is_cross_thread_message(sk, Some("omt_B")));
+        assert!(mgr.is_cross_thread_message(sk, None));
+
+        // clear_session and clear_provider remove tracked active thread IDs.
+        mgr.clear_session(sk);
+        assert_eq!(mgr.active_turn_thread_id(sk), None);
+        assert!(!mgr.is_cross_thread_message(sk, Some("omt_B")));
+
+        mgr.set_active_turn_thread_id(sk, Some("omt_A"));
+        mgr.clear_provider("feishu-main");
+        assert_eq!(mgr.active_turn_thread_id(sk), None);
+
+        mgr.set_active_turn_thread_id(sk, Some("omt_A"));
+        mgr.clear_active_turn_thread_id(sk);
+        assert_eq!(mgr.active_turn_thread_id(sk), None);
     }
 }

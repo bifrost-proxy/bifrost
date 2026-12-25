@@ -48,6 +48,7 @@ import {
   isPermissionGranted,
 } from "../utils/automationPermissions";
 import { copyToClipboard } from "../utils/clipboard";
+import LocalAgentsMcpSection from "./LocalAgentsMcpSection";
 
 const { Text, Paragraph } = Typography;
 
@@ -733,6 +734,14 @@ export default function AutomationOnboardingModal() {
           {report.browser.managed_profile_dir}
         </Text>
       </div>
+
+      <Divider style={{ margin: "12px 0" }} />
+
+      <LocalAgentsMcpSection
+        compact
+        agents={report.local_agents ?? []}
+        onRefresh={() => fetchStatus(false)}
+      />
     </Modal>
   );
 }

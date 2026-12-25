@@ -2,11 +2,15 @@
 
 ## 权限边界与目标选择
 
+- **本机优先直连（零代理守护进程、零 Relay 依赖）**：
+  - 直接运行顶层子命令 `bifrost browser ...`、`bifrost computer ...`、`bifrost repl ...`、`bifrost mcp ...` 默认操作本机，无需 `--local`，也无需启动 `bifrost start` 或配对 Relay；需要操作远端时可加 `--target <设备名或前缀>` 或 `--remote`。
+  - 使用 `bifrost install-mcp`（或 `bifrost install-skill --with-mcp`、`bifrost remote setup --install-agents`）可一键探测并幂等注册本机 Codex / TraeX / TRAE IDE / Claude Code / Cursor / OpenCode 的 `bifrost` MCP 服务。
+  - 聚焦浏览器或桌面任务时，可直接参考随包附带的专用高召回技能 `bifrost-browser-use` 与 `bifrost-computer-use`。
 - `computer_use` 与 `browser_use` 各自独立授权为 `none | observe | control`，与 `query`、`file`、`shell` 正交：
   - `observe`：只读状态、AX 树、截图、网页内容提取、控制台与浏览历史。
   - `control`：点击、输入、按键、拖拽、导航、剪贴板写入、窗口管理与批量操作。
   - 仅需观察时只申请 `observe`，不要顺手申请 `shell` 或更高权限。
-- 远端操作在 `bifrost remote` 后显式带 `--client-id <唯一前缀>`；本机调试对 `repl` / `computer` / `browser` / `mcp` 加 `--local`。
+- 远端操作可在 `bifrost remote` 后显式带 `--client-id <唯一前缀>`（或顶层命令带 `--target <前缀>`）；兼容旧写法 `bifrost remote computer/browser/repl/mcp --local`。
 
 ## 环境诊断与初始化（`remote doctor` / `remote setup`）
 
@@ -45,19 +49,23 @@ bifrost remote repl --session demo --code 'const s = browser.state(); emitImage(
   - `--timeout-ms <ms>`（默认 `30000`）、`--docs all|computer|browser|examples`（按需查阅完整 JS API）
   - `--local`（直连本机）、`--endpoint <http://127.0.0.1:9222>`（覆盖 CDP 地址）
 
-## MCP Stdio 服务（`remote mcp`）
+## MCP Stdio 服务（`bifrost mcp` / `remote mcp`）
 
-为 AI 客户端直接暴露自动化 MCP 工具时使用 `bifrost remote mcp`：
+为 AI 客户端直接暴露自动化 MCP 工具时使用 `bifrost mcp`（兼容 `bifrost remote mcp`）：
 
 ```bash
-# 推荐：精简 4 工具模式（repl_eval / repl_docs / computer_status / browser_status），大幅节省上下文
+# 一键自动探测并注册到本机 Coding Agents（Codex/TraeX/TRAE IDE/Claude Code/Cursor/OpenCode）
+bifrost install-mcp
+
+# 推荐：精简 5 工具模式（list_devices / automation_repl / automation_docs / computer_status / browser_status），大幅节省上下文
+bifrost mcp --mode repl
 bifrost remote mcp --mode repl --target <client-id前缀或设备名>
 
-# 全量模式：暴露全部 computer_*、browser_* 与 REPL 工具
-bifrost remote mcp --mode full --target <client-id前缀或设备名>
+# 全量模式：暴露 list_devices + automation_repl + automation_docs + 全部 computer_* 与 browser_* 工具
+bifrost mcp --mode full --target <client-id前缀或设备名>
 ```
 
-- 目标路由：传 `--target <id>` 或 `--remote` 经 Relay 转发；省略或传 `--local` 直连本机；支持 `--endpoint <cdp-url>`。
+- 目标路由：默认本机直连；传 `--target <id>` 或 `--remote` 设默认远端目标；单个 MCP 实例也可在任意工具调用参数中传 `device` / `target`（`"local"` 或 `list_devices` 返回的远端设备名/前缀）实现本机与远端无缝切换；支持 `--endpoint <cdp-url>`。
 
 ## 单步桌面自动化（`remote computer`）
 

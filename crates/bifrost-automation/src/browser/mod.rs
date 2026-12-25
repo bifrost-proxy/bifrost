@@ -755,7 +755,10 @@ impl BrowserService {
     async fn list_tabs_any(&self, endpoint: &str, data_dir: &Path) -> Result<Vec<CdpTargetInfo>> {
         if endpoint.starts_with(EXTENSION_ENDPOINT_PREFIX) {
             let client = ExtensionBridgeClient::load_from(data_dir).ok_or_else(|| {
-                AutomationError::BrowserCdp("extension bridge is not running".to_string())
+                AutomationError::BrowserCdp(
+                    "extension bridge is not running. Run `bifrost browser status` to inspect connectivity, `bifrost remote setup --install-extension` to set up the extension bridge, or `bifrost browser launch` to start a managed browser."
+                        .to_string(),
+                )
             })?;
             let val = client.call("listTabs", json!({})).await?;
             let mut tabs = normalize_extension_tabs(&val);
@@ -779,7 +782,10 @@ impl BrowserService {
     ) -> Result<CdpTargetInfo> {
         if endpoint.starts_with(EXTENSION_ENDPOINT_PREFIX) {
             let client = ExtensionBridgeClient::load_from(data_dir).ok_or_else(|| {
-                AutomationError::BrowserCdp("extension bridge is not running".to_string())
+                AutomationError::BrowserCdp(
+                    "extension bridge is not running. Run `bifrost browser status` to inspect connectivity, `bifrost remote setup --install-extension` to set up the extension bridge, or `bifrost browser launch` to start a managed browser."
+                        .to_string(),
+                )
             })?;
             let val = client.call("createTab", json!({ "url": url })).await?;
             let id = val
@@ -862,7 +868,10 @@ impl BrowserService {
     ) -> Result<Value> {
         if endpoint.starts_with(EXTENSION_ENDPOINT_PREFIX) {
             let client = ExtensionBridgeClient::load_from(data_dir).ok_or_else(|| {
-                AutomationError::BrowserCdp("extension bridge is not running".to_string())
+                AutomationError::BrowserCdp(
+                    "extension bridge is not running. Run `bifrost browser status` to inspect connectivity, `bifrost remote setup --install-extension` to set up the extension bridge, or `bifrost browser launch` to start a managed browser."
+                        .to_string(),
+                )
             })?;
             let numeric_id: i64 = tab_id.parse().map_err(|_| {
                 AutomationError::InvalidArgument(format!("invalid extension tab_id '{tab_id}'"))

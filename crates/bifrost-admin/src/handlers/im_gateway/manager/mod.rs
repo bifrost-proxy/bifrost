@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::Command as TokioCommand;
 use tokio::sync::mpsc;
-use tracing::{info, warn};
+use tracing::info;
 
 use crate::handlers::{
     error_response, json_response, json_response_with_status, method_not_allowed, BoxBody,
@@ -35,6 +35,9 @@ pub(crate) mod callbacks;
 pub(crate) mod devices;
 #[cfg(test)]
 mod http_tests;
+pub(crate) mod progress_card;
+#[cfg(test)]
+mod progress_card_tests;
 pub(crate) mod schedule_exec;
 #[cfg(test)]
 mod schedule_tests;
@@ -43,8 +46,11 @@ pub(crate) mod worktree;
 
 pub use callbacks::ManagerCallbackDispatcher;
 
-const WORKER_CARD_FOOTER_HINT: &str =
-    "💬 在此进度卡下回复或开话题，Manager 将优先把你的消息调度给此 Worker。";
+use progress_card::{
+    finish_worker_feishu_progress_card, rollover_worker_card_for_queued_follow_up,
+    rollover_worker_feishu_progress_card, start_and_bind_worker_progress_card,
+    WorkerCardRolloverReason,
+};
 
 const MAX_QUEUED_WORKER_FOLLOW_UPS: usize = 16;
 
@@ -675,7 +681,7 @@ pub(super) fn infer_provider_id_from_session_key(session_key: &str) -> Option<St
     (!provider.is_empty()).then(|| provider.to_string())
 }
 
-fn truncate_worker_title_text(raw: &str, max_chars: usize) -> String {
+pub(super) fn truncate_worker_title_text(raw: &str, max_chars: usize) -> String {
     let compact = raw.split_whitespace().collect::<Vec<_>>().join(" ");
     let mut chars = compact.chars();
     let prefix: String = chars.by_ref().take(max_chars).collect();
@@ -686,7 +692,7 @@ fn truncate_worker_title_text(raw: &str, max_chars: usize) -> String {
     }
 }
 
-fn default_task_name(prompt: &str) -> String {
+pub(super) fn default_task_name(prompt: &str) -> String {
     let first_line = prompt
         .lines()
         .map(str::trim)
@@ -1002,32 +1008,7 @@ async fn handle_spawn_task(
     // `progress_card_message_id` and `im_manager_worker_anchors` before returning!
     if task.show_progress_card {
         if let Some(provider_cfg) = provider.as_ref() {
-            if let Some(message_id) =
-                start_worker_feishu_progress_card(service, provider_cfg, &task).await
-            {
-                task.progress_card_message_id = Some(message_id.clone());
-                let _ = service.manager_store.set_progress_card_message_id(
-                    &task.task_id,
-                    &message_id,
-                    now_ms(),
-                );
-                let anchor_chat_id = task
-                    .im_receive_id
-                    .clone()
-                    .unwrap_or_else(|| provider_cfg.id.clone());
-                let _ = service
-                    .manager_store
-                    .upsert_worker_anchor(&ManagerWorkerAnchor {
-                        provider_id: provider_cfg.id.clone(),
-                        message_id,
-                        task_id: task.task_id.clone(),
-                        chat_id: anchor_chat_id,
-                        worker_session_key: task.worker_session_key.clone(),
-                        manager_session_key: task.parent_session_key.clone(),
-                        kind: "progress_card".to_string(),
-                        created_at: now_ms(),
-                    });
-            }
+            let _ = start_and_bind_worker_progress_card(service, provider_cfg, &mut task).await;
         }
     }
 
@@ -1046,110 +1027,6 @@ async fn handle_spawn_task(
             "task": task,
         }),
     )
-}
-
-fn worker_progress_card_title(task: &ManagerTask) -> String {
-    let display_name = {
-        let trimmed = task.name.trim();
-        if trimmed.is_empty() {
-            default_task_name(&task.prompt)
-        } else {
-            truncate_worker_title_text(trimmed, 48)
-        }
-    };
-    let mut meta = Vec::new();
-    let task_id = task.task_id.trim();
-    if !task_id.is_empty() {
-        meta.push(task_id);
-    }
-    if let Some(branch) = task
-        .worktree_branch
-        .as_deref()
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-    {
-        meta.push(branch);
-    } else if let Some(device) = task
-        .device_name
-        .as_deref()
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-    {
-        meta.push(device);
-    }
-    if meta.is_empty() {
-        display_name
-    } else {
-        format!("{display_name} · {}", meta.join(" · "))
-    }
-}
-
-async fn start_worker_feishu_progress_card(
-    service: &ImGatewayService,
-    provider: &ImProviderConfig,
-    task: &ManagerTask,
-) -> Option<String> {
-    if provider.provider_type != ImProviderType::Feishu {
-        return None;
-    }
-    let receive_id = task.im_receive_id.as_deref()?.trim();
-    let receive_id_type = task.im_receive_id_type.as_deref()?.trim();
-    if receive_id.is_empty() || receive_id_type.is_empty() {
-        return None;
-    }
-    let feishu = service.provider_client(provider).feishu()?;
-    let target = ImTarget {
-        id: format!("worker-progress-{}", task.task_id),
-        provider_id: provider.id.clone(),
-        display_name: task.name.clone(),
-        receive_id_type: receive_id_type.to_string(),
-        receive_id: receive_id.to_string(),
-        default_msg_type: "interactive".to_string(),
-        enabled: true,
-        created_at: 0,
-        updated_at: 0,
-    };
-    let card_title = worker_progress_card_title(task);
-    let start_result = if task.im_thread_id.is_some() {
-        service
-            .progress_registry
-            .start_feishu_replying_in_thread(
-                &task.worker_session_key,
-                feishu,
-                provider.clone(),
-                target,
-                &card_title,
-                task.im_reply_to_message_id.as_deref(),
-            )
-            .await
-    } else {
-        service
-            .progress_registry
-            .start_feishu_replying_to(
-                &task.worker_session_key,
-                feishu,
-                provider.clone(),
-                target,
-                &card_title,
-                task.im_reply_to_message_id.as_deref(),
-            )
-            .await
-    };
-    match start_result {
-        Ok(session) => {
-            let info = session.lock().await.message_info();
-            info.and_then(|item| item.message_id)
-        }
-        Err(error) => {
-            warn!(
-                task_id = %task.task_id,
-                provider_id = %provider.id,
-                error = %error,
-                "failed to start worker Feishu progress card; continuing worker in background"
-            );
-            None
-        }
-    }
 }
 
 fn build_worker_runtime_instructions(task: &ManagerTask, cli_prefix: &str) -> String {
@@ -1304,6 +1181,8 @@ async fn execute_local_worker_task(
             );
 
         let has_progress_card = task.progress_card_message_id.is_some();
+        let may_stream_progress =
+            has_progress_card || (task.show_progress_card && task.im_receive_id.is_some());
         if has_progress_card {
             let runner_summary = external_cli_progress_runner_summary(
                 &effective.runner_id,
@@ -1316,7 +1195,7 @@ async fn execute_local_worker_task(
                 .update_runner_summary(&task.worker_session_key, runner_summary)
                 .await;
         }
-        let (progress_tx_opt, progress_coalescer) = if has_progress_card {
+        let (progress_tx_opt, progress_coalescer) = if may_stream_progress {
             let (tx, mut rx) = mpsc::unbounded_channel();
             let registry = Arc::clone(&service.progress_registry);
             let sk = task.worker_session_key.clone();
@@ -1568,15 +1447,12 @@ async fn execute_local_worker_task(
                             &next_follow_up.message,
                             next_now,
                         );
-                        if task.show_progress_card {
-                            let _ = service
-                                .progress_registry
-                                .restart_existing(
-                                    &task.worker_session_key,
-                                    &worker_progress_card_title(&task),
-                                )
-                                .await;
-                        }
+                        let _ = rollover_worker_card_for_queued_follow_up(
+                            &service,
+                            &task,
+                            &response_text,
+                        )
+                        .await;
                         if let Ok(Some(refreshed)) = service.manager_store.get_task(&task.task_id) {
                             task = refreshed;
                         }
@@ -1614,14 +1490,14 @@ async fn execute_local_worker_task(
                     },
                     finished_at,
                 );
-                if has_progress_card {
-                    let card_body =
-                        format_worker_card_terminal_body(&task, next_status, &response_text);
-                    let _ = service
-                        .progress_registry
-                        .finish(&task.worker_session_key, Some(card_body), failed)
-                        .await;
-                }
+                finish_worker_feishu_progress_card(
+                    &service,
+                    &task,
+                    next_status,
+                    &response_text,
+                    failed,
+                )
+                .await;
             }
             Err(error) => {
                 let _ = service.manager_store.update_task_state(
@@ -1642,14 +1518,14 @@ async fn execute_local_worker_task(
                     &error,
                     finished_at,
                 );
-                if has_progress_card {
-                    let card_body =
-                        format_worker_card_terminal_body(&task, ManagerTaskStatus::Failed, &error);
-                    let _ = service
-                        .progress_registry
-                        .finish(&task.worker_session_key, Some(card_body), true)
-                        .await;
-                }
+                finish_worker_feishu_progress_card(
+                    &service,
+                    &task,
+                    ManagerTaskStatus::Failed,
+                    &error,
+                    true,
+                )
+                .await;
             }
         }
 
@@ -1743,7 +1619,9 @@ async fn execute_remote_worker_task(
                                     &text,
                                     now_ms(),
                                 );
-                                if task.progress_card_message_id.is_some() {
+                                if task.progress_card_message_id.is_some()
+                                    || (task.show_progress_card && task.im_receive_id.is_some())
+                                {
                                     service.progress_registry.apply_event(
                                         &task.worker_session_key,
                                         bifrost_agent::AgentTurnProgressEvent::AssistantDelta {
@@ -1835,6 +1713,9 @@ async fn execute_remote_worker_task(
                             &next_follow_up.message,
                             next_now,
                         );
+                        let _ =
+                            rollover_worker_card_for_queued_follow_up(&service, &task, &combined)
+                                .await;
                         if let Ok(Some(refreshed)) = service.manager_store.get_task(&task.task_id) {
                             task = refreshed;
                         }
@@ -1870,13 +1751,8 @@ async fn execute_remote_worker_task(
                     Some(finished_at),
                     finished_at,
                 );
-                if task.progress_card_message_id.is_some() {
-                    let card_body = format_worker_card_terminal_body(&task, status, &combined);
-                    let _ = service
-                        .progress_registry
-                        .finish(&task.worker_session_key, Some(card_body), !succeeded)
-                        .await;
-                }
+                finish_worker_feishu_progress_card(&service, &task, status, &combined, !succeeded)
+                    .await;
                 if let Ok(Some(updated)) = service.manager_store.get_task(&task.task_id) {
                     service
                         .manager_callbacks
@@ -1930,45 +1806,19 @@ async fn finish_remote_worker_error(
         error_message,
         finished_at,
     );
-    if task.progress_card_message_id.is_some() {
-        let card_body =
-            format_worker_card_terminal_body(task, ManagerTaskStatus::Failed, error_message);
-        let _ = service
-            .progress_registry
-            .finish(&task.worker_session_key, Some(card_body), true)
-            .await;
-    }
+    finish_worker_feishu_progress_card(
+        service,
+        task,
+        ManagerTaskStatus::Failed,
+        error_message,
+        true,
+    )
+    .await;
     if let Ok(Some(updated)) = service.manager_store.get_task(&task.task_id) {
         service
             .manager_callbacks
             .enqueue_task_event(Arc::clone(service), &updated)
             .await;
-    }
-}
-
-fn format_worker_card_terminal_body(
-    task: &ManagerTask,
-    status: ManagerTaskStatus,
-    content: &str,
-) -> String {
-    let mut header = format!(
-        "**Worker `{}` ({})** · 状态：`{}` · Runner：`{}`",
-        task.task_id,
-        task.name,
-        status.as_str(),
-        task.runner_id
-    );
-    if let Some(branch) = task.worktree_branch.as_deref() {
-        header.push_str(&format!(" · 分支：`{branch}`"));
-    }
-    if let Some(device) = task.device_name.as_deref() {
-        header.push_str(&format!(" · 设备：`{device}`"));
-    }
-    let body = content.trim();
-    if body.is_empty() {
-        format!("{header}\n\n{WORKER_CARD_FOOTER_HINT}")
-    } else {
-        format!("{header}\n\n{body}\n\n---\n{WORKER_CARD_FOOTER_HINT}")
     }
 }
 
@@ -2090,12 +1940,22 @@ async fn handle_task_send(
                                 &message,
                                 now_ms(),
                             );
+                            let new_card_msg_id = rollover_worker_feishu_progress_card(
+                                service,
+                                &task,
+                                WorkerCardRolloverReason::Steer,
+                                None,
+                            )
+                            .await;
+                            let progress_card_message_id =
+                                new_card_msg_id.or_else(|| task.progress_card_message_id.clone());
                             return json_response(&serde_json::json!({
                                 "success": true,
                                 "delivery": "guided",
                                 "mode": "steer",
                                 "taskId": task.task_id,
                                 "workerSessionKey": task.worker_session_key,
+                                "progressCardMessageId": progress_card_message_id,
                             }));
                         }
                     }
@@ -2149,10 +2009,13 @@ async fn handle_task_send(
             .append_task_event(&task.task_id, "follow_up", None, &message, now);
 
     if task.show_progress_card {
-        let _ = service
-            .progress_registry
-            .restart_existing(&task.worker_session_key, &worker_progress_card_title(&task))
-            .await;
+        let _ = rollover_worker_feishu_progress_card(
+            service,
+            &task,
+            WorkerCardRolloverReason::FollowUp,
+            None,
+        )
+        .await;
     }
 
     let updated = service
@@ -2208,6 +2071,15 @@ async fn handle_task_guide(
                 &message,
                 now_ms(),
             );
+            let new_card_msg_id = rollover_worker_feishu_progress_card(
+                service,
+                &task,
+                WorkerCardRolloverReason::Steer,
+                None,
+            )
+            .await;
+            let progress_card_message_id =
+                new_card_msg_id.or_else(|| task.progress_card_message_id.clone());
             json_response(&serde_json::json!({
                 "success": true,
                 "delivery": "steered",
@@ -2215,6 +2087,7 @@ async fn handle_task_guide(
                 "workerSessionKey": task.worker_session_key,
                 "turnId": result.turn_id,
                 "threadId": result.thread_id,
+                "progressCardMessageId": progress_card_message_id,
             }))
         }
         Ok(result) => error_response(
@@ -2278,14 +2151,14 @@ async fn handle_task_stop(service: &SharedImGatewayService, task_id: &str) -> Re
         },
         now,
     );
-    if task.progress_card_message_id.is_some() {
-        let card_body =
-            format_worker_card_terminal_body(&task, ManagerTaskStatus::Stopped, "任务已被停止。");
-        let _ = service
-            .progress_registry
-            .finish(&task.worker_session_key, Some(card_body), false)
-            .await;
-    }
+    finish_worker_feishu_progress_card(
+        service,
+        &task,
+        ManagerTaskStatus::Stopped,
+        "任务已被停止。",
+        false,
+    )
+    .await;
 
     let updated = service
         .manager_store
@@ -2415,10 +2288,13 @@ async fn handle_task_retry(
             .append_task_event(&task.task_id, "retried", None, &retry_prompt, now);
 
     if task.show_progress_card {
-        let _ = service
-            .progress_registry
-            .restart_existing(&task.worker_session_key, &worker_progress_card_title(&task))
-            .await;
+        let _ = rollover_worker_feishu_progress_card(
+            service,
+            &task,
+            WorkerCardRolloverReason::Retry,
+            None,
+        )
+        .await;
     }
 
     let updated = service
@@ -2951,46 +2827,64 @@ pub(super) async fn resolve_and_forward_worker_answer(
     );
 
     let forward_prompt = format!("用户已做出决策选择：{chosen_text}\n请基于该决定继续执行任务。");
-    let delivery = if task.device_selector.is_none()
+    let guided = if task.device_selector.is_none()
         && service
             .agent_session_manager
             .is_session_active(&task.worker_session_key)
     {
         let guide_id = format!("mgr-choice-{}", uuid_short());
-        match request_managed_session_guide(
-            &task.worker_session_key,
-            guide_id,
-            forward_prompt.clone(),
+        matches!(
+            request_managed_session_guide(
+                &task.worker_session_key,
+                guide_id,
+                forward_prompt.clone(),
+            )
+            .await,
+            Ok(res) if res.accepted
         )
-        .await
-        {
-            Ok(res) if res.accepted => "guided",
-            _ => {
-                launch_worker_execution(
-                    Arc::clone(service),
-                    task.clone(),
-                    forward_prompt,
-                    None,
-                    None,
-                );
-                "started"
-            }
-        }
+    } else {
+        false
+    };
+    if task.show_progress_card {
+        let _ = rollover_worker_feishu_progress_card(
+            service,
+            &task,
+            WorkerCardRolloverReason::UserDecision,
+            None,
+        )
+        .await;
+    }
+    let delivery = if guided {
+        "guided"
     } else {
         let remote_device = if let Some(selector) = task.device_selector.as_deref() {
             devices::resolve_remote_device_selector(&service.data_dir, selector).ok()
         } else {
             None
         };
+        let updated = service
+            .manager_store
+            .get_task(&task.task_id)
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| task.clone());
         launch_worker_execution(
             Arc::clone(service),
-            task.clone(),
+            updated,
             forward_prompt,
             None,
             remote_device,
         );
         "started"
     };
+
+    let progress_card_message_id = service
+        .manager_store
+        .get_task(&task.task_id)
+        .ok()
+        .flatten()
+        .and_then(|latest| latest.progress_card_message_id)
+        .or_else(|| task.progress_card_message_id.clone());
 
     info!(
         task_id = %task.task_id,
@@ -3004,6 +2898,7 @@ pub(super) async fn resolve_and_forward_worker_answer(
         "taskName": task.name,
         "choice": chosen_text,
         "delivery": delivery,
+        "progressCardMessageId": progress_card_message_id,
     }))
 }
 
@@ -3680,6 +3575,7 @@ mod tests {
 
     #[test]
     fn worker_progress_card_title_prefers_natural_name_and_falls_back_to_truncated_prompt() {
+        use super::progress_card::worker_progress_card_title;
         let mut task = ManagerTask {
             task_id: "wt_86e11003".to_string(),
             provider_id: "feishu-mgr".to_string(),

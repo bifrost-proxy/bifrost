@@ -23,6 +23,15 @@ pub struct RemoteSetupArgs {
     /// Launch the installed macOS Bifrost Computer Use.app helper bundle
     #[arg(long)]
     pub launch_helper: bool,
+    /// Auto-detect local coding agents (Codex, TraeX, TRAE IDE, Claude Code, Cursor, OpenCode) and register the Bifrost MCP server
+    #[arg(long, conflicts_with = "uninstall_agents")]
+    pub install_agents: bool,
+    /// Remove the Bifrost MCP server entry from detected local coding agents
+    #[arg(long, conflicts_with = "install_agents")]
+    pub uninstall_agents: bool,
+    /// MCP tool exposure mode when used with --install-agents (repl | full)
+    #[arg(long, default_value = "repl", value_parser = ["repl", "full"])]
+    pub agent_mode: String,
     /// Dismiss future startup automation onboarding prompts
     #[arg(long)]
     pub dismiss: bool,
@@ -32,6 +41,123 @@ pub struct RemoteSetupArgs {
     /// Output machine-readable JSON
     #[arg(long)]
     pub json: bool,
+}
+
+#[derive(Args, Clone, Debug)]
+pub struct InstallMcpArgs {
+    /// Target local coding agent(s), comma-separated or repeatable: codex, traex, trae, trae-cn, claude-code, cursor, opencode, all (default: auto-detect installed agents)
+    #[arg(long, value_delimiter = ',')]
+    pub agent: Vec<String>,
+    /// MCP tool exposure mode to register: 'repl' (lean 5-tool schema, default) or 'full'
+    #[arg(long, default_value = "repl", value_parser = ["repl", "full"])]
+    pub mode: String,
+    /// Remove the Bifrost MCP server entry instead of registering it
+    #[arg(long)]
+    pub uninstall: bool,
+    /// Preview planned config changes without writing any files
+    #[arg(long)]
+    pub dry_run: bool,
+    /// Output machine-readable JSON
+    #[arg(long)]
+    pub json: bool,
+}
+
+impl Default for InstallMcpArgs {
+    fn default() -> Self {
+        Self {
+            agent: Vec::new(),
+            mode: "repl".to_string(),
+            uninstall: false,
+            dry_run: false,
+            json: false,
+        }
+    }
+}
+
+#[derive(Args, Clone, Debug)]
+pub struct LocalComputerArgs {
+    /// Target a paired remote device (name or client ID prefix) instead of the local machine
+    #[arg(long, conflicts_with = "local")]
+    pub target: Option<String>,
+    /// Execute against the default paired remote device over Relay instead of locally
+    #[arg(long, conflicts_with = "local")]
+    pub remote: bool,
+    /// Execute against the local machine (default for top-level `bifrost computer`)
+    #[arg(long, hide = true)]
+    pub local: bool,
+    #[command(subcommand)]
+    pub action: RemoteComputerAction,
+}
+
+#[derive(Args, Clone, Debug)]
+pub struct LocalBrowserArgs {
+    /// Optional explicit CDP HTTP endpoint (e.g. http://127.0.0.1:9222)
+    #[arg(long)]
+    pub endpoint: Option<String>,
+    /// Target a paired remote device (name or client ID prefix) instead of the local machine
+    #[arg(long, conflicts_with = "local")]
+    pub target: Option<String>,
+    /// Execute against the default paired remote device over Relay instead of locally
+    #[arg(long, conflicts_with = "local")]
+    pub remote: bool,
+    /// Execute against the local machine (default for top-level `bifrost browser`)
+    #[arg(long, hide = true)]
+    pub local: bool,
+    #[command(subcommand)]
+    pub action: RemoteBrowserAction,
+}
+
+#[derive(Args, Clone, Debug)]
+pub struct LocalReplArgs {
+    /// Target a paired remote device (name or client ID prefix) instead of the local machine
+    #[arg(long, conflicts_with = "local")]
+    pub target: Option<String>,
+    /// Execute against the default paired remote device over Relay instead of locally
+    #[arg(long, conflicts_with = "local")]
+    pub remote: bool,
+    /// Execute against the local machine (default for top-level `bifrost repl`)
+    #[arg(long, hide = true)]
+    pub local: bool,
+    /// Inline JavaScript code to evaluate in the persistent REPL session
+    #[arg(long, conflicts_with = "file")]
+    pub code: Option<String>,
+    /// Path to a JavaScript file to evaluate in the persistent REPL session
+    #[arg(long, conflicts_with = "code")]
+    pub file: Option<std::path::PathBuf>,
+    /// Persistent REPL session identifier
+    #[arg(long, default_value = "default")]
+    pub session: String,
+    /// Reset the persistent session VM before evaluating
+    #[arg(long)]
+    pub reset: bool,
+    /// Close and release the persistent REPL session
+    #[arg(long)]
+    pub close: bool,
+    /// Execution timeout in milliseconds
+    #[arg(long, default_value_t = 30_000)]
+    pub timeout_ms: u64,
+    /// Return on-demand API documentation instead of evaluating code
+    #[arg(long, value_parser = ["all", "computer", "browser", "examples"])]
+    pub docs: Option<String>,
+    /// Optional explicit CDP HTTP endpoint override (e.g. http://127.0.0.1:9222)
+    #[arg(long)]
+    pub endpoint: Option<String>,
+}
+
+impl From<&LocalReplArgs> for RemoteReplArgs {
+    fn from(args: &LocalReplArgs) -> Self {
+        Self {
+            local: !args.remote && args.target.is_none(),
+            code: args.code.clone(),
+            file: args.file.clone(),
+            session: args.session.clone(),
+            reset: args.reset,
+            close: args.close,
+            timeout_ms: args.timeout_ms,
+            docs: args.docs.clone(),
+            endpoint: args.endpoint.clone(),
+        }
+    }
 }
 
 #[derive(Args, Clone, Debug)]

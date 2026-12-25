@@ -1,0 +1,990 @@
+use super::*;
+use crate::cli::RemoteCommands;
+use parking_lot::Mutex;
+use tempfile::tempdir;
+
+type RecordedCall = (Option<String>, String, String, Value);
+
+struct MockRemoteMcpExecutor {
+    calls: Mutex<Vec<RecordedCall>>,
+    fail_next: Mutex<Option<String>>,
+}
+
+impl MockRemoteMcpExecutor {
+    fn new() -> Self {
+        Self {
+            calls: Mutex::new(Vec::new()),
+            fail_next: Mutex::new(None),
+        }
+    }
+}
+
+impl McpExecutor for MockRemoteMcpExecutor {
+    fn execute_computer<'a>(&'a self, op: &'a str, args: &'a Value) -> McpExecFuture<'a> {
+        self.execute_computer_on(None, op, args)
+    }
+
+    fn execute_browser<'a>(&'a self, op: &'a str, args: &'a Value) -> McpExecFuture<'a> {
+        self.execute_browser_on(None, op, args)
+    }
+
+    fn execute_repl<'a>(&'a self, args: &'a Value) -> McpExecFuture<'a> {
+        self.execute_repl_on(None, args)
+    }
+
+    fn execute_repl_docs<'a>(&'a self, args: &'a Value) -> McpExecFuture<'a> {
+        self.execute_repl_docs_on(None, args)
+    }
+
+    fn list_devices<'a>(&'a self, args: &'a Value) -> McpExecFuture<'a> {
+        self.calls.lock().push((
+            None,
+            "devices".to_string(),
+            "list_devices".to_string(),
+            args.clone(),
+        ));
+        Box::pin(async move {
+            Ok(json!({
+                "default_target": "local",
+                "local": { "id": "local", "computer_use_ready": true, "browser_connected": true },
+                "remote_devices": [
+                    { "id": "cli-mac-studio", "device_name": "mac-studio", "online": true, "status": "online" }
+                ]
+            }))
+        })
+    }
+
+    fn execute_computer_on<'a>(
+        &'a self,
+        device: Option<&'a str>,
+        op: &'a str,
+        args: &'a Value,
+    ) -> McpExecFuture<'a> {
+        self.calls.lock().push((
+            device.map(str::to_string),
+            "computer".to_string(),
+            op.to_string(),
+            args.clone(),
+        ));
+        let fail = self.fail_next.lock().take();
+        let op_owned = op.to_string();
+        Box::pin(async move {
+            if let Some(msg) = fail {
+                return Err(msg);
+            }
+            if op_owned == "screenshot" {
+                Ok(json!({
+                    "mime_type": "image/png",
+                    "data_base64": "iVBORw0KGgo=",
+                    "width": 1280,
+                    "height": 720,
+                    "scale_x": 2.0,
+                    "scale_y": 2.0
+                }))
+            } else {
+                Ok(json!({
+                    "ax_text": "[1] button \"Save\"",
+                    "screenshot": { "mime_type": "image/png", "data_base64": "AAAA" }
+                }))
+            }
+        })
+    }
+
+    fn execute_browser_on<'a>(
+        &'a self,
+        device: Option<&'a str>,
+        op: &'a str,
+        args: &'a Value,
+    ) -> McpExecFuture<'a> {
+        self.calls.lock().push((
+            device.map(str::to_string),
+            "browser".to_string(),
+            op.to_string(),
+            args.clone(),
+        ));
+        let fail = self.fail_next.lock().take();
+        Box::pin(async move {
+            if let Some(msg) = fail {
+                return Err(msg);
+            }
+            Ok(json!({
+                "tab_id": "t-remote",
+                "mime_type": "image/png",
+                "data_base64": "BBBB"
+            }))
+        })
+    }
+
+    fn execute_repl_on<'a>(
+        &'a self,
+        device: Option<&'a str>,
+        args: &'a Value,
+    ) -> McpExecFuture<'a> {
+        self.calls.lock().push((
+            device.map(str::to_string),
+            "repl".to_string(),
+            "repl".to_string(),
+            args.clone(),
+        ));
+        let fail = self.fail_next.lock().take();
+        Box::pin(async move {
+            if let Some(msg) = fail {
+                return Err(msg);
+            }
+            Ok(json!({
+                "ok": true,
+                "session_id": "default",
+                "value": 42,
+                "images": [
+                    { "label": "before", "mime_type": "image/png", "data_base64": "IMG1==" },
+                    { "label": "after", "mime_type": "image/jpeg", "data_base64": "IMG2==" }
+                ]
+            }))
+        })
+    }
+
+    fn execute_repl_docs_on<'a>(
+        &'a self,
+        device: Option<&'a str>,
+        args: &'a Value,
+    ) -> McpExecFuture<'a> {
+        self.calls.lock().push((
+            device.map(str::to_string),
+            "repl".to_string(),
+            "repl_docs".to_string(),
+            args.clone(),
+        ));
+        Box::pin(async move { Ok(json!({ "topic": "all", "globals": ["computer", "browser"] })) })
+    }
+}
+
+#[test]
+fn resolves_local_vs_remote_mcp_mode() {
+    let base_opts = RemoteOptions {
+        relay_url: "https://relay.example.com".to_string(),
+        client_id: None,
+        allow_insecure_http: false,
+        action: RemoteCommands::Automation(crate::cli::RemoteAutomationCommands::Mcp(
+            Box::default(),
+        )),
+    };
+
+    assert!(resolve_mcp_remote_options(&RemoteMcpArgs::default(), Some(&base_opts)).is_none());
+    assert!(resolve_mcp_remote_options(&RemoteMcpArgs::default(), None).is_none());
+
+    let with_target = RemoteMcpArgs {
+        target: Some("mac-studio".to_string()),
+        ..Default::default()
+    };
+    let resolved = resolve_mcp_remote_options(&with_target, Some(&base_opts)).unwrap();
+    assert_eq!(resolved.relay_url, "https://relay.example.com");
+    assert_eq!(resolved.client_id.as_deref(), Some("mac-studio"));
+
+    let with_remote_flag = RemoteMcpArgs {
+        remote: true,
+        ..Default::default()
+    };
+    let resolved = resolve_mcp_remote_options(&with_remote_flag, Some(&base_opts)).unwrap();
+    assert!(resolved.client_id.is_none());
+
+    let parent_with_client = RemoteOptions {
+        relay_url: "https://relay.example.com".to_string(),
+        client_id: Some("parent-client".to_string()),
+        allow_insecure_http: false,
+        action: RemoteCommands::Automation(crate::cli::RemoteAutomationCommands::Mcp(
+            Box::default(),
+        )),
+    };
+    let resolved =
+        resolve_mcp_remote_options(&RemoteMcpArgs::default(), Some(&parent_with_client)).unwrap();
+    assert_eq!(resolved.client_id.as_deref(), Some("parent-client"));
+
+    // Explicit --target overrides parent --client-id.
+    let resolved = resolve_mcp_remote_options(&with_target, Some(&parent_with_client)).unwrap();
+    assert_eq!(resolved.client_id.as_deref(), Some("mac-studio"));
+
+    // Explicit --local forces local mode even when parent --client-id is set.
+    let forced_local = RemoteMcpArgs {
+        local: true,
+        ..Default::default()
+    };
+    assert!(resolve_mcp_remote_options(&forced_local, Some(&parent_with_client)).is_none());
+}
+
+#[tokio::test]
+async fn mcp_remote_executor_dispatches_and_lifts_image_blocks() {
+    let mock = MockRemoteMcpExecutor::new();
+
+    // Direct screenshot payload lifts into native MCP image block.
+    let shot = handle_mcp_request(
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 10,
+            "method": "tools/call",
+            "params": { "name": "computer_screenshot", "arguments": { "app": "Notes" } }
+        }),
+        &mock,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(shot["result"]["isError"], false);
+    let content = shot["result"]["content"].as_array().unwrap();
+    assert_eq!(content.len(), 2);
+    assert_eq!(content[1]["type"], "image");
+    assert_eq!(content[1]["data"], "iVBORw0KGgo=");
+    assert_eq!(content[1]["mimeType"], "image/png");
+
+    // Nested state screenshot payload lifts into text + json + image blocks.
+    let state = handle_mcp_request(
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 11,
+            "method": "tools/call",
+            "params": { "name": "computer_state", "arguments": { "query": "Save", "max_depth": 6 } }
+        }),
+        &mock,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(state["result"]["isError"], false);
+    let content = state["result"]["content"].as_array().unwrap();
+    assert_eq!(content.len(), 3);
+    assert_eq!(content[0]["text"], "[1] button \"Save\"");
+    assert_eq!(content[2]["type"], "image");
+    assert_eq!(content[2]["data"], "AAAA");
+
+    // Browser call forwards endpoint_override and lifts image block.
+    let browser = handle_mcp_request(
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 12,
+            "method": "tools/call",
+            "params": { "name": "browser_screenshot", "arguments": { "full_page": true } }
+        }),
+        &mock,
+        Some("http://127.0.0.1:9222"),
+    )
+    .await
+    .unwrap();
+    assert_eq!(browser["result"]["isError"], false);
+    let bcontent = browser["result"]["content"].as_array().unwrap();
+    assert_eq!(bcontent[1]["type"], "image");
+    assert_eq!(bcontent[1]["data"], "BBBB");
+
+    // Error propagation surfaces as MCP isError = true.
+    *mock.fail_next.lock() = Some("remote grant denied".to_string());
+    let err_resp = handle_mcp_request(
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 13,
+            "method": "tools/call",
+            "params": { "name": "computer_click", "arguments": { "element_index": 1 } }
+        }),
+        &mock,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(err_resp["result"]["isError"], true);
+    assert_eq!(
+        err_resp["result"]["content"][0]["text"],
+        "remote grant denied"
+    );
+
+    // Verify dispatch for CUA & BUA MCP tools.
+    let dispatch_cases = [
+        ("computer_launch_app", r#"{"app":"com.apple.Notes"}"#),
+        ("computer_mouse_move", r#"{"x":10,"y":20,"relative":false}"#),
+        (
+            "computer_window_manage",
+            r#"{"app":"Safari","focus":true,"width":1024}"#,
+        ),
+        ("computer_clear_app_approval", r#"{"app":"Notes"}"#),
+        ("browser_activate_tab", r#"{"tab_id":"t1"}"#),
+        ("browser_back", r#"{"tab_id":"t1"}"#),
+        ("browser_forward", r#"{"tab_id":"t1"}"#),
+        (
+            "browser_reload",
+            r#"{"ignore_cache":true,"wait_until":"load"}"#,
+        ),
+        (
+            "browser_extract_content",
+            r#"{"selector":"main","max_chars":2000}"#,
+        ),
+        (
+            "browser_downloads",
+            r#"{"download_dir":"./dl","wait_ms":500}"#,
+        ),
+        (
+            "browser_cookies",
+            r#"{"action":"get","domain":"example.com"}"#,
+        ),
+        (
+            "browser_storage",
+            r#"{"kind":"local","action":"get","key":"token"}"#,
+        ),
+        ("computer_drag_start", r#"{"x":10,"y":20}"#),
+        ("computer_drag_move", r#"{"x":30,"y":40,"steps":5}"#),
+        ("computer_drag_end", r#"{"x":50,"y":60}"#),
+        ("computer_clipboard_get", r#"{}"#),
+        (
+            "computer_clipboard_set",
+            r#"{"text":"hello","html":"<b>hello</b>"}"#,
+        ),
+        (
+            "computer_batch",
+            r#"{"steps":[{"command":"status","args":{}}],"stop_on_error":true}"#,
+        ),
+        (
+            "browser_set_viewport",
+            r#"{"width":390,"height":844,"color_scheme":"dark"}"#,
+        ),
+        (
+            "browser_print_pdf",
+            r#"{"landscape":true,"print_background":false}"#,
+        ),
+        (
+            "browser_wait_for_response",
+            r#"{"url_pattern":"/api/ok","status":200,"include_body":true}"#,
+        ),
+        ("browser_profiles", r#"{}"#),
+        ("browser_claim_tab", r#"{"tab_id":"t1"}"#),
+        ("browser_release_tab", r#"{"tab_id":"t1"}"#),
+        ("browser_finalize_tabs", r#"{}"#),
+        (
+            "browser_history",
+            r#"{"scope":"browser","query":"example","limit":10,"tab_id":"t1"}"#,
+        ),
+        (
+            "browser_batch",
+            r#"{"steps":[{"command":"tabs","args":{}}],"stop_on_error":false}"#,
+        ),
+    ];
+    for (idx, (tool_name, raw_args)) in dispatch_cases.into_iter().enumerate() {
+        let (expected_kind, expected_op) = tool_name.split_once('_').unwrap();
+        let args: Value = serde_json::from_str(raw_args).unwrap();
+        let resp = handle_mcp_request(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 14 + idx,
+                "method": "tools/call",
+                "params": { "name": tool_name, "arguments": args }
+            }),
+            &mock,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(resp["result"]["isError"], false, "failed for {tool_name}");
+        let recorded = mock.calls.lock();
+        let last = recorded.last().unwrap();
+        assert_eq!(last.1, expected_kind);
+        assert_eq!(last.2, expected_op);
+    }
+
+    let recorded = mock.calls.lock();
+    assert_eq!(recorded.len(), 31);
+    assert_eq!(recorded[0].1, "computer");
+    assert_eq!(recorded[0].2, "screenshot");
+    assert_eq!(recorded[0].3["app"], "Notes");
+    assert_eq!(recorded[2].1, "browser");
+    assert_eq!(recorded[2].2, "screenshot");
+    assert_eq!(recorded[2].3["endpoint"], "http://127.0.0.1:9222");
+}
+
+#[tokio::test]
+async fn mcp_protocol_initialize_list_call_and_image_blocks() {
+    let dir = tempdir().unwrap();
+    let exec = LocalMcpExecutor(AutomationManager::new(dir.path().to_path_buf(), None));
+
+    assert!(handle_mcp_request(
+        &json!({"jsonrpc":"2.0","method":"notifications/initialized"}),
+        &exec,
+        None
+    )
+    .await
+    .is_none());
+
+    let init = handle_mcp_request(
+        &json!({"jsonrpc":"2.0","id":1,"method":"initialize"}),
+        &exec,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        init["result"]["serverInfo"]["name"],
+        "bifrost-remote-automation"
+    );
+
+    let list = handle_mcp_request(
+        &json!({"jsonrpc":"2.0","id":2,"method":"tools/list"}),
+        &exec,
+        None,
+    )
+    .await
+    .unwrap();
+    let tools = list["result"]["tools"].as_array().unwrap();
+    for required_tool in [
+        "list_devices",
+        "automation_repl",
+        "automation_docs",
+        "computer_apps",
+        "computer_state",
+        "computer_screenshot",
+        "computer_launch_app",
+        "computer_mouse_move",
+        "computer_window_manage",
+        "computer_click",
+        "computer_set_value",
+        "computer_perform_action",
+        "computer_perform_secondary_action",
+        "computer_select_text",
+        "computer_scroll",
+        "computer_drag_start",
+        "computer_drag_move",
+        "computer_drag_end",
+        "computer_clipboard_get",
+        "computer_clipboard_set",
+        "computer_batch",
+        "computer_key_down",
+        "computer_key_up",
+        "computer_approve_app",
+        "computer_deny_app",
+        "computer_clear_app_approval",
+        "computer_abort",
+        "browser_tabs",
+        "browser_profiles",
+        "browser_claim_tab",
+        "browser_release_tab",
+        "browser_finalize_tabs",
+        "browser_activate_tab",
+        "browser_back",
+        "browser_forward",
+        "browser_history",
+        "browser_reload",
+        "browser_set_viewport",
+        "browser_print_pdf",
+        "browser_state",
+        "browser_extract_content",
+        "browser_downloads",
+        "browser_cookies",
+        "browser_storage",
+        "browser_hover",
+        "browser_drag",
+        "browser_select_option",
+        "browser_upload_file",
+        "browser_handle_dialog",
+        "browser_wait_for",
+        "browser_wait_for_response",
+        "browser_console",
+        "browser_batch",
+    ] {
+        assert!(
+            tools.iter().any(|t| t["name"] == required_tool),
+            "missing MCP tool schema: {required_tool}"
+        );
+    }
+
+    let find_props = |tool_name: &str| {
+        &tools.iter().find(|t| t["name"] == tool_name).unwrap()["inputSchema"]["properties"]
+    };
+    assert!(find_props("automation_repl").get("device").is_some());
+    assert!(find_props("automation_repl").get("target").is_some());
+    assert!(find_props("computer_status").get("device").is_some());
+    assert!(find_props("browser_status").get("target").is_some());
+
+    let devices_call = handle_mcp_request(
+        &json!({"jsonrpc":"2.0","id":20,"method":"tools/call","params":{"name":"list_devices","arguments":{"probe_remote":false}}}),
+        &exec,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(devices_call["result"]["isError"], false);
+    assert!(devices_call["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("\"default_target\": \"local\""));
+
+    let call = handle_mcp_request(
+        &json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"computer_status","arguments":{}}}),
+        &exec,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(call["result"]["isError"], false);
+
+    let bcall = handle_mcp_request(
+        &json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"browser_status","arguments":{}}}),
+        &exec,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(bcall["result"]["isError"], false);
+
+    let unknown = handle_mcp_request(
+        &json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"does_not_exist","arguments":{}}}),
+        &exec,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(unknown["result"]["isError"], true);
+
+    let unknown_method = handle_mcp_request(
+        &json!({"jsonrpc":"2.0","id":6,"method":"foo/bar"}),
+        &exec,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(unknown_method["error"]["code"], -32601);
+
+    let ping = handle_mcp_request(
+        &json!({"jsonrpc":"2.0","id":7,"method":"ping"}),
+        &exec,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(ping["result"], json!({}));
+
+    let with_ep = handle_mcp_request(
+        &json!({"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"browser_status","arguments":null}}),
+        &exec,
+        Some("http://127.0.0.1:9222"),
+    )
+    .await
+    .unwrap();
+    assert_eq!(with_ep["result"]["isError"], false);
+
+    let comp_err = handle_mcp_request(
+        &json!({"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"computer_nonexistent","arguments":{"app":"Notes"}}}),
+        &exec,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(comp_err["result"]["isError"], true);
+
+    let brow_err = handle_mcp_request(
+        &json!({"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"browser_nonexistent","arguments":123}}),
+        &exec,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(brow_err["result"]["isError"], true);
+}
+
+#[tokio::test]
+async fn mcp_io_loop_and_content_formatting_edge_cases() {
+    let mock = MockRemoteMcpExecutor::new();
+
+    let _ = handle_mcp_request(
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 20,
+            "method": "tools/call",
+            "params": {
+                "name": "browser_status",
+                "arguments": { "endpoint": "http://127.0.0.1:9333" }
+            }
+        }),
+        &mock,
+        Some("http://127.0.0.1:9222"),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        mock.calls.lock().last().unwrap().3["endpoint"],
+        "http://127.0.0.1:9333"
+    );
+
+    let top_default_mime = format_mcp_tool_content(json!({
+        "ax_text": "[1] input",
+        "data_base64": "CCCC"
+    }));
+    assert_eq!(top_default_mime.len(), 3);
+    assert_eq!(top_default_mime[2]["mimeType"], "image/png");
+
+    let nested_default_mime = format_mcp_tool_content(json!({
+        "ax_text": "[2] link",
+        "screenshot": { "data_base64": "DDDD" }
+    }));
+    assert_eq!(nested_default_mime.len(), 3);
+    assert_eq!(nested_default_mime[2]["data"], "DDDD");
+
+    let shot_no_b64 = format_mcp_tool_content(json!({
+        "screenshot": { "width": 800 }
+    }));
+    assert_eq!(shot_no_b64.len(), 1);
+
+    let pdf_payload = format_mcp_tool_content(json!({
+        "mime_type": "application/pdf",
+        "data_base64": "JVBERi0xLjQK"
+    }));
+    assert_eq!(pdf_payload.len(), 1);
+    assert_eq!(pdf_payload[0]["type"], "text");
+
+    let non_obj = format_mcp_tool_content(json!(["plain", "array"]));
+    assert_eq!(non_obj.len(), 1);
+
+    let input = [
+        "",
+        "   ",
+        "{malformed json",
+        r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,
+        r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#,
+        r#"{"jsonrpc":"2.0","id":2,"method":"unknown/method"}"#,
+        r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"computer_screenshot","arguments":{}}}"#,
+        r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"no_such_tool","arguments":{}}}"#,
+    ]
+    .join("\n");
+
+    let mut out = Vec::<u8>::new();
+    run_mcp_io_loop(io::Cursor::new(input.as_bytes()), &mut out, &mock, None)
+        .await
+        .expect("io loop succeeds");
+
+    let lines: Vec<Value> = String::from_utf8(out)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(lines.len(), 5);
+    assert_eq!(lines[0]["error"]["code"], -32700);
+    assert_eq!(lines[1]["id"], 1);
+    assert_eq!(lines[2]["error"]["code"], -32601);
+    assert_eq!(lines[3]["result"]["isError"], false);
+    assert_eq!(lines[4]["result"]["isError"], true);
+
+    let remote_exec = RemoteMcpExecutor(RemoteOptions {
+        relay_url: "://invalid-relay-url".to_string(),
+        client_id: Some("test-client".to_string()),
+        allow_insecure_http: false,
+        action: RemoteCommands::Automation(crate::cli::RemoteAutomationCommands::Mcp(
+            Box::default(),
+        )),
+    });
+    assert!(remote_exec
+        .execute_computer("status", &json!({}))
+        .await
+        .is_err());
+    assert!(remote_exec
+        .execute_browser("status", &json!({}))
+        .await
+        .is_err());
+    assert!(remote_exec
+        .execute_repl(&json!({ "code": "1+1" }))
+        .await
+        .is_err());
+    assert!(remote_exec
+        .execute_repl_docs(&json!({ "topic": "all" }))
+        .await
+        .is_err());
+}
+
+#[tokio::test]
+async fn mcp_repl_mode_cross_device_routing_and_self_healing_errors() {
+    let mock = MockRemoteMcpExecutor::new();
+
+    // --mode repl exposes exactly 5 lean tools (including list_devices).
+    let repl_list = handle_mcp_request_with_mode(
+        &json!({"jsonrpc":"2.0","id":1,"method":"tools/list"}),
+        &mock,
+        None,
+        "repl",
+    )
+    .await
+    .unwrap();
+    let repl_names: Vec<&str> = repl_list["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|t| t["name"].as_str())
+        .collect();
+    assert_eq!(
+        repl_names,
+        vec![
+            "list_devices",
+            "automation_repl",
+            "automation_docs",
+            "computer_status",
+            "browser_status"
+        ]
+    );
+
+    // --mode full exposes list_devices + automation_repl + automation_docs + full toolset.
+    let full_tools = mcp_tools_schema_for_mode("full");
+    let full_arr = full_tools.as_array().unwrap();
+    assert!(full_arr.len() > 60);
+    assert!(full_arr.iter().any(|t| t["name"] == "list_devices"));
+
+    // Cross-device `device` & `target` parameters are extracted, forwarded to executor, and stripped from inner args.
+    let repl_resp = handle_mcp_request_with_mode(
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "automation_repl",
+                "arguments": { "device": "mac-studio", "code": "emitImage('a')" }
+            }
+        }),
+        &mock,
+        Some("http://127.0.0.1:9222"),
+        "repl",
+    )
+    .await
+    .unwrap();
+    assert_eq!(repl_resp["result"]["isError"], false);
+    let content = repl_resp["result"]["content"].as_array().unwrap();
+    assert_eq!(content.len(), 3);
+    assert_eq!(
+        content[1],
+        json!({ "type": "image", "data": "IMG1==", "mimeType": "image/png" })
+    );
+    {
+        let calls = mock.calls.lock();
+        let last = calls.last().unwrap();
+        assert_eq!(last.0.as_deref(), Some("mac-studio"));
+        assert!(last.3.get("device").is_none());
+        assert_eq!(last.3["endpoint"], "http://127.0.0.1:9222");
+    }
+
+    let docs_resp = handle_mcp_request_with_mode(
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": { "name": "automation_docs", "arguments": { "target": "local", "topic": "browser" } }
+        }),
+        &mock,
+        None,
+        "repl",
+    )
+    .await
+    .unwrap();
+    assert_eq!(docs_resp["result"]["isError"], false);
+    assert_eq!(
+        mock.calls.lock().last().unwrap().0.as_deref(),
+        Some("local")
+    );
+
+    // list_devices dispatch.
+    let dev_resp = handle_mcp_request_with_mode(
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "tools/call",
+            "params": { "name": "list_devices", "arguments": {} }
+        }),
+        &mock,
+        None,
+        "repl",
+    )
+    .await
+    .unwrap();
+    assert_eq!(dev_resp["result"]["isError"], false);
+    assert!(dev_resp["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("mac-studio"));
+
+    // Self-healing error enrichment covers missing device, permissions, CDP/extension, abort, and per-app approval.
+    let no_conn = enrich_mcp_error_guidance("browser_tabs", "no saved connection".to_string());
+    assert!(no_conn.contains("list_devices"));
+    assert!(no_conn.contains("bifrost remote conn up"));
+
+    let perm = enrich_mcp_error_guidance(
+        "computer_state",
+        "permission denied: missing macOS Accessibility permission".to_string(),
+    );
+    assert!(perm.contains("bifrost remote setup --install-helper"));
+
+    let cdp = enrich_mcp_error_guidance(
+        "browser_tabs",
+        "CDP version probe failed: connection refused".to_string(),
+    );
+    assert!(cdp.contains("bifrost browser status"));
+    assert!(cdp.contains("bifrost browser launch"));
+
+    let aborted =
+        enrich_mcp_error_guidance("computer_click", "automation aborted: esc".to_string());
+    assert!(aborted.contains("bifrost computer abort --reset"));
+
+    let approval = enrich_mcp_error_guidance(
+        "computer_activate",
+        "policy denied: per-app approval required".to_string(),
+    );
+    assert!(approval.contains("bifrost computer approve-app"));
+
+    // Already-enriched errors are not duplicated.
+    assert_eq!(enrich_mcp_error_guidance("browser_tabs", cdp.clone()), cdp);
+
+    // UnifiedMcpExecutor routes local, remote override, and explicit local override accurately.
+    let dir = tempdir().unwrap();
+    let default_remote = RemoteOptions {
+        relay_url: "://invalid-relay".to_string(),
+        client_id: Some("remote-box".to_string()),
+        allow_insecure_http: false,
+        action: RemoteCommands::Automation(crate::cli::RemoteAutomationCommands::Mcp(
+            Box::default(),
+        )),
+    };
+    let unified = UnifiedMcpExecutor::new(
+        AutomationManager::new(dir.path().to_path_buf(), None),
+        Some(default_remote),
+        "://invalid-relay".to_string(),
+    );
+    assert!(unified.resolve_remote_for_device(Some("local")).is_none());
+    assert!(unified
+        .resolve_remote_for_device(Some("localhost"))
+        .is_none());
+    assert_eq!(
+        unified
+            .resolve_remote_for_device(Some("other-mac"))
+            .unwrap()
+            .client_id
+            .as_deref(),
+        Some("other-mac")
+    );
+    assert_eq!(
+        unified
+            .resolve_remote_for_device(None)
+            .unwrap()
+            .client_id
+            .as_deref(),
+        Some("remote-box")
+    );
+
+    // Explicit `device: "local"` succeeds locally even when default is remote.
+    let local_override = handle_mcp_request_with_mode(
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 5,
+            "method": "tools/call",
+            "params": { "name": "automation_repl", "arguments": { "device": "local", "session_id": "u-local", "code": "21 * 2" } }
+        }),
+        &unified,
+        None,
+        "repl",
+    )
+    .await
+    .unwrap();
+    assert_eq!(local_override["result"]["isError"], false);
+
+    let local_docs = handle_mcp_request_with_mode(
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 6,
+            "method": "tools/call",
+            "params": { "name": "automation_docs", "arguments": { "device": "local", "topic": "all" } }
+        }),
+        &unified,
+        None,
+        "repl",
+    )
+    .await
+    .unwrap();
+    assert_eq!(local_docs["result"]["isError"], false);
+
+    let unified_devices = handle_mcp_request_with_mode(
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 7,
+            "method": "tools/call",
+            "params": { "name": "list_devices", "arguments": { "probe_remote": false } }
+        }),
+        &unified,
+        None,
+        "repl",
+    )
+    .await
+    .unwrap();
+    assert_eq!(unified_devices["result"]["isError"], false);
+    assert!(unified_devices["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("\"default_target\": \"remote-box\""));
+
+    // Exercise UnifiedMcpExecutor direct trait methods (local & remote branches) + default McpExecutor methods.
+    let unified_local = UnifiedMcpExecutor::new(
+        AutomationManager::new(dir.path().to_path_buf(), None),
+        None,
+        "://invalid-relay".to_string(),
+    );
+    assert!(unified_local
+        .execute_computer("status", &json!({}))
+        .await
+        .is_ok());
+    assert!(unified_local
+        .execute_browser("status", &json!({}))
+        .await
+        .is_ok());
+    assert!(unified_local
+        .execute_repl(&json!({ "session_id": "u2", "code": "2+2" }))
+        .await
+        .is_ok());
+    assert!(unified_local
+        .execute_repl_docs(&json!({ "topic": "browser" }))
+        .await
+        .is_ok());
+
+    assert!(unified_local
+        .execute_computer_on(Some("missing-box"), "status", &json!({}))
+        .await
+        .is_err());
+    assert!(unified_local
+        .execute_browser_on(Some("missing-box"), "status", &json!({}))
+        .await
+        .is_err());
+    assert!(unified_local
+        .execute_repl_on(Some("missing-box"), &json!({ "code": "1" }))
+        .await
+        .is_err());
+    assert!(unified_local
+        .execute_repl_docs_on(Some("missing-box"), &json!({ "topic": "all" }))
+        .await
+        .is_err());
+
+    let remote_only = RemoteMcpExecutor(RemoteOptions {
+        relay_url: "://invalid-relay".to_string(),
+        client_id: Some("x".to_string()),
+        allow_insecure_http: false,
+        action: RemoteCommands::Automation(crate::cli::RemoteAutomationCommands::Mcp(
+            Box::default(),
+        )),
+    });
+    let default_devices = remote_only.list_devices(&json!({})).await.unwrap();
+    assert_eq!(default_devices["default_target"], "local");
+    assert!(remote_only
+        .execute_repl_on(None, &json!({ "code": "1" }))
+        .await
+        .is_err());
+    assert!(remote_only
+        .execute_repl_docs_on(None, &json!({ "topic": "all" }))
+        .await
+        .is_err());
+
+    // Verify enrich_mcp_error_guidance preserves errors that already include CLI setup commands.
+    let existing_setup =
+        "permission denied: Accessibility permission missing. Run `bifrost remote setup`."
+            .to_string();
+    assert_eq!(
+        enrich_mcp_error_guidance("computer_state", existing_setup.clone()),
+        existing_setup
+    );
+    let existing_browser =
+        "extension bridge not running; run `bifrost browser status`.".to_string();
+    assert_eq!(
+        enrich_mcp_error_guidance("browser_tabs", existing_browser.clone()),
+        existing_browser
+    );
+}

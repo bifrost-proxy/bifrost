@@ -1332,6 +1332,10 @@ fn completions_install_skill_tool_values() {
     assert!(
         completions.contains("claude-code")
             && completions.contains("universal")
+            && completions.contains("codex")
+            && completions.contains("trae")
+            && completions.contains("cursor")
+            && completions.contains("opencode")
             && completions.contains("all"),
         "completions should include supported install-skill target values"
     );
@@ -1526,23 +1530,118 @@ fn install_skill_options_parse() {
         "install-skill should have --cwd option"
     );
     assert!(
+        help.contains("--with-mcp"),
+        "install-skill should have --with-mcp option"
+    );
+    assert!(
         help.contains("--yes"),
         "install-skill should have --yes option"
     );
-    assert!(
-        help.contains("universal") && help.contains("claude-code") && help.contains("all"),
-        "install-skill help should include all supported targets"
-    );
-    for legacy in ["codex", "trae", "cursor", "github-copilot"] {
+    for supported in [
+        "universal",
+        "claude-code",
+        "codex",
+        "trae",
+        "cursor",
+        "opencode",
+        "all",
+    ] {
         assert!(
-            !help.contains(legacy),
-            "install-skill help should not advertise legacy target {legacy}"
+            help.contains(supported),
+            "install-skill help should include supported target {supported}"
         );
         assert!(
-            Cli::try_parse_from(["bifrost", "install-skill", "--tool", legacy]).is_err(),
-            "install-skill should reject legacy target {legacy} during argument parsing"
+            Cli::try_parse_from([
+                "bifrost",
+                "install-skill",
+                "--tool",
+                supported,
+                "--with-mcp"
+            ])
+            .is_ok(),
+            "install-skill should accept supported target {supported}"
         );
     }
+    for unsupported in ["github-copilot", "windsurf"] {
+        assert!(
+            Cli::try_parse_from(["bifrost", "install-skill", "--tool", unsupported]).is_err(),
+            "install-skill should reject unsupported target {unsupported}"
+        );
+    }
+}
+
+#[test]
+fn top_level_local_first_automation_and_install_mcp_commands_parse() {
+    let help = run_help(&[]);
+    for cmd in ["browser", "computer", "repl", "mcp", "install-mcp"] {
+        assert!(
+            help.contains(cmd),
+            "main help should list top-level command '{cmd}'"
+        );
+    }
+
+    assert!(matches!(
+        Cli::try_parse_from(["bifrost", "browser", "status"])
+            .expect("parse browser status")
+            .command,
+        Some(Commands::Browser(_))
+    ));
+    assert!(matches!(
+        Cli::try_parse_from(["bifrost", "browser", "--target", "mac-studio", "tabs"])
+            .expect("parse browser --target")
+            .command,
+        Some(Commands::Browser(_))
+    ));
+    assert!(matches!(
+        Cli::try_parse_from(["bifrost", "computer", "status"])
+            .expect("parse computer status")
+            .command,
+        Some(Commands::Computer(_))
+    ));
+    assert!(matches!(
+        Cli::try_parse_from(["bifrost", "repl", "--docs", "browser"])
+            .expect("parse repl --docs")
+            .command,
+        Some(Commands::Repl(_))
+    ));
+    assert!(matches!(
+        Cli::try_parse_from(["bifrost", "mcp", "--mode", "repl"])
+            .expect("parse mcp --mode repl")
+            .command,
+        Some(Commands::Mcp(_))
+    ));
+    assert!(matches!(
+        Cli::try_parse_from([
+            "bifrost",
+            "install-mcp",
+            "--agent",
+            "codex,claude-code",
+            "--mode",
+            "repl",
+            "--dry-run",
+            "--json"
+        ])
+        .expect("parse install-mcp")
+        .command,
+        Some(Commands::InstallMcp(_))
+    ));
+    assert!(matches!(
+        Cli::try_parse_from(["bifrost", "remote", "setup", "--install-agents", "--json"])
+            .expect("parse remote setup --install-agents")
+            .command,
+        Some(Commands::Remote { .. })
+    ));
+    assert!(
+        Cli::try_parse_from([
+            "bifrost",
+            "remote",
+            "setup",
+            "--install-agents",
+            "--uninstall-agents"
+        ])
+        .is_err(),
+        "--install-agents and --uninstall-agents must conflict"
+    );
 }
 
 #[test]
@@ -1583,6 +1682,20 @@ fn install_skill_installs_remote_skill_from_embedded_bundle() {
     assert!(
         automation_ref.exists(),
         "remote-automation reference should be installed under bifrost/references/"
+    );
+    assert!(
+        skills_root
+            .join("bifrost-browser-use")
+            .join("SKILL.md")
+            .exists(),
+        "dedicated bifrost-browser-use skill should be installed alongside bifrost"
+    );
+    assert!(
+        skills_root
+            .join("bifrost-computer-use")
+            .join("SKILL.md")
+            .exists(),
+        "dedicated bifrost-computer-use skill should be installed alongside bifrost"
     );
     assert!(
         !legacy_remote_dir.exists(),

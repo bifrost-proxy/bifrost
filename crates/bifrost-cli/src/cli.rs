@@ -776,14 +776,14 @@ previous runtime settings."
         action: CaptureCommands,
     },
     #[command(
-        about = "Install bifrost SKILL.md to standard Agent Skills and Claude Code directories"
+        about = "Install bifrost, bifrost-browser-use, and bifrost-computer-use skills to standard Agent Skills directories"
     )]
     InstallSkill {
         #[arg(
             short,
             long,
-            value_parser = ["universal", "claude-code", "all"],
-            help = "Target directory set: universal, claude-code, or 'all' (default: all)"
+            value_parser = ["universal", "claude-code", "codex", "trae", "cursor", "opencode", "all"],
+            help = "Target directory set: universal, claude-code, codex, trae, cursor, opencode, or 'all' (default: all)"
         )]
         tool: Option<String>,
         #[arg(
@@ -798,9 +798,34 @@ previous runtime settings."
             help = "Install to current directory (project-level) instead of global directory"
         )]
         cwd: bool,
+        #[arg(
+            long,
+            help = "Also auto-detect local coding agents and register the Bifrost MCP server (`bifrost mcp --mode repl`)"
+        )]
+        with_mcp: bool,
         #[arg(short = 'y', long, help = "Skip confirmation prompt")]
         yes: bool,
     },
+    #[command(
+        about = "Auto-detect local coding agents (Codex, TraeX, TRAE IDE, Claude Code, Cursor, OpenCode) and register/remove Bifrost MCP"
+    )]
+    InstallMcp(Box<crate::commands::remote_automation::InstallMcpArgs>),
+    #[command(
+        about = "Local-first Browser Use via native CDP / extension bridge (zero proxy/Relay required; supports --target for remote devices)"
+    )]
+    Browser(Box<crate::commands::remote_automation::LocalBrowserArgs>),
+    #[command(
+        about = "Local-first desktop Computer Use (zero proxy/Relay required; supports --target for remote devices)"
+    )]
+    Computer(Box<crate::commands::remote_automation::LocalComputerArgs>),
+    #[command(
+        about = "Local-first persistent Computer Use + Browser Use JavaScript REPL (zero proxy/Relay required; supports --target for remote devices)"
+    )]
+    Repl(Box<crate::commands::remote_automation::LocalReplArgs>),
+    #[command(
+        about = "Run a standard MCP stdio server for local & paired remote Computer Use and Browser Use (supports list_devices + device/target routing)"
+    )]
+    Mcp(Box<crate::commands::remote_mcp::RemoteMcpArgs>),
     #[command(about = "Search traffic records with advanced filtering, newest request time first")]
     Search(Box<SearchCommandArgs>),
     #[command(visible_alias = "comp", about = "Generate shell completion scripts")]

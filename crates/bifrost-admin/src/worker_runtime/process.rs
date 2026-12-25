@@ -52,6 +52,7 @@ const WORKER_ENV_ALLOWLIST: &[&str] = &[
     "APPDATA",
     "LOCALAPPDATA",
     "PROGRAMDATA",
+    "BIFROST_AGENT_HOME_DIR",
 ];
 
 static WORKER_PROCESS_SYSTEM: Lazy<parking_lot::Mutex<System>> =

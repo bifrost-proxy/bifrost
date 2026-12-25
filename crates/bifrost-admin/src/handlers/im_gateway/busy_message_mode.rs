@@ -58,6 +58,18 @@ pub(super) fn busy_default_mode_for_external_adapter(_adapter: &str) -> BusyMess
     BusyMessageDefaultMode::ExternalGuide
 }
 
+pub(super) fn should_isolate_cross_thread_busy_message(
+    queue_manager: &SessionQueueManager,
+    session_key: &str,
+    event: &ImEvent,
+) -> bool {
+    let incoming_thread_id = event
+        .message
+        .as_ref()
+        .and_then(|message| message.thread_id.as_deref());
+    queue_manager.is_cross_thread_message(session_key, incoming_thread_id)
+}
+
 #[cfg(test)]
 pub(super) fn apply_busy_message_default(
     queue_manager: &SessionQueueManager,
@@ -68,7 +80,7 @@ pub(super) fn apply_busy_message_default(
     apply_busy_message_default_with_context(queue_manager, session_key, message, mode, None)
 }
 
-fn apply_busy_message_default_with_context(
+pub(super) fn apply_busy_message_default_with_context(
     queue_manager: &SessionQueueManager,
     session_key: &str,
     message: &str,
@@ -78,6 +90,18 @@ fn apply_busy_message_default_with_context(
     let message = message.trim();
     if message.is_empty() {
         return Err("消息内容不能为空");
+    }
+
+    let incoming_thread_id = context.as_ref().and_then(|ctx| ctx.thread_id.as_deref());
+    if queue_manager.is_cross_thread_message(session_key, incoming_thread_id) {
+        return queue_manager
+            .push_queue_with_images_and_context(
+                session_key,
+                message.to_string(),
+                Vec::new(),
+                context,
+            )
+            .map(|items| BusyMessageDefaultResult::Queue { items });
     }
 
     match mode {
@@ -185,6 +209,19 @@ async fn handle_busy_guide_command_with_attachments(
     images: Vec<bifrost_agent::ChatImageInput>,
     files: Vec<crate::im_gateway::external_cli::ExternalCliFileInput>,
 ) {
+    if should_isolate_cross_thread_busy_message(ctx.queue_manager, session_key, ctx.event) {
+        info!(session_key = %session_key, "busy guide arrived from a different Feishu thread; queueing separately");
+        return queue_busy_guide_with_attachments(
+            guide_text,
+            session_key,
+            ctx,
+            images,
+            files,
+            None,
+        )
+        .await;
+    }
+
     if ctx.default_mode == BusyMessageDefaultMode::ExternalGuide {
         let guide_id = format!("guide-{}", uuid::Uuid::new_v4());
         let guide_payload = if images.is_empty() && files.is_empty() {
@@ -473,7 +510,17 @@ pub(super) async fn handle_busy_default_message(
         .await;
         return;
     }
-    if ctx.default_mode == BusyMessageDefaultMode::ExternalGuide
+    let effective_mode = if should_isolate_cross_thread_busy_message(
+        ctx.queue_manager,
+        session_key,
+        ctx.event,
+    ) {
+        info!(session_key = %session_key, "busy default message arrived from a different Feishu thread; queueing separately");
+        BusyMessageDefaultMode::Queue
+    } else {
+        ctx.default_mode
+    };
+    if effective_mode == BusyMessageDefaultMode::ExternalGuide
         && ctx.event.message.as_ref().is_none_or(|event_message| {
             event_message.images.is_empty() && event_message.files.is_empty()
         })
@@ -482,7 +529,7 @@ pub(super) async fn handle_busy_default_message(
         return;
     }
     if matches!(
-        ctx.default_mode,
+        effective_mode,
         BusyMessageDefaultMode::ExternalGuide | BusyMessageDefaultMode::Queue
     ) {
         let images = match ctx.event.message.as_ref() {
@@ -498,7 +545,7 @@ pub(super) async fn handle_busy_default_message(
             }
             _ => Vec::new(),
         };
-        if ctx.default_mode == BusyMessageDefaultMode::ExternalGuide {
+        if effective_mode == BusyMessageDefaultMode::ExternalGuide {
             let source_has_attachments = ctx.event.message.as_ref().is_some_and(|event_message| {
                 !event_message.images.is_empty() || !event_message.files.is_empty()
             });

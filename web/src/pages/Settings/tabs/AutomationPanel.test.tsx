@@ -22,6 +22,8 @@ vi.mock("../../../api/remoteInvoke", async () => {
     runLocalBrowserCommand: vi.fn(),
     setAutomationAbort: vi.fn(),
     setAutomationAppApproval: vi.fn(),
+    registerAutomationAgents: vi.fn(),
+    uninstallAutomationAgents: vi.fn(),
   };
 });
 
@@ -46,6 +48,17 @@ function buildHelperStatus(
 function buildStatusReport(
   automationState: remoteInvokeApi.PermissionState,
   helper: remoteInvokeApi.CuaHelperStatus,
+  localAgents: remoteInvokeApi.AgentMcpStatus[] = [
+    {
+      id: "traex",
+      name: "TraeX",
+      config_path: "~/.trae/traecli.toml",
+      config_format: "toml",
+      detected: true,
+      config_exists: true,
+      registered: false,
+    },
+  ],
 ): remoteInvokeApi.AutomationStatusReport {
   return {
     permissions: {
@@ -115,6 +128,7 @@ function buildStatusReport(
     abort: { aborted: false },
     approvals: { always: [], session: [], denied: [], pending: [] },
     cua_helper: helper,
+    local_agents: localAgents,
     should_prompt_onboarding: false,
   };
 }
@@ -363,5 +377,55 @@ describe.each(["light", "dark"] as const)("AutomationPanel (%s)", (appearance) =
     expect(automationRow.textContent).toContain("Granted");
     // Unsaved draft input must still be preserved.
     expect(allowedInput.value).toBe("Safari, Notes");
+  });
+
+  it("displays Local Coding Agents MCP section and registers agents cleanly", async () => {
+    const helper = buildHelperStatus({ automation_permission: "granted" });
+    const report = buildStatusReport("granted", helper);
+
+    vi.mocked(remoteInvokeApi.getAutomationStatus).mockResolvedValue(report);
+    vi.mocked(remoteInvokeApi.getCuaHelperStatus).mockResolvedValue(helper);
+    vi.mocked(remoteInvokeApi.registerAutomationAgents).mockResolvedValue({
+      success: true,
+      data: {
+        mode: "repl",
+        command: "bifrost",
+        args: ["mcp", "--mode", "repl"],
+        uninstall: false,
+        dry_run: false,
+        results: [
+          {
+            id: "traex",
+            name: "TraeX",
+            config_path: "~/.trae/traecli.toml",
+            action: "installed",
+            changed: true,
+            detected: true,
+            registered: true,
+          },
+        ],
+        agents: report.local_agents ?? [],
+      },
+    });
+
+    await renderPanel();
+
+    expect(
+      container.querySelector('[data-testid="automation-local-agents-mcp"]'),
+    ).not.toBeNull();
+    expect(container.textContent).toContain("TraeX");
+    expect(container.textContent).toContain("0/1 Registered");
+
+    const regBtn = container.querySelector<HTMLButtonElement>(
+      '[data-testid="register-local-agents-mcp-btn"]',
+    )!;
+    await act(async () => {
+      regBtn.click();
+    });
+    await flushMicrotasks();
+
+    expect(remoteInvokeApi.registerAutomationAgents).toHaveBeenCalledWith({
+      mode: "repl",
+    });
   });
 });
