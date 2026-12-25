@@ -602,9 +602,7 @@ mod tests {
                 trigger: ScheduleTrigger::Interval { every_ms: 5000 },
                 script: TaskScript {
                     script_text: Some("echo ok".to_string()),
-                    script_file: None,
-                    cwd: None,
-                    env: BTreeMap::new(),
+                    ..Default::default()
                 },
                 agent: None,
                 manager: None,
@@ -641,9 +639,7 @@ mod tests {
                 trigger: ScheduleTrigger::Interval { every_ms: 5000 },
                 script: TaskScript {
                     script_text: Some("echo ok".to_string()),
-                    script_file: None,
-                    cwd: None,
-                    env: BTreeMap::new(),
+                    ..Default::default()
                 },
                 agent: None,
                 manager: None,
@@ -680,9 +676,7 @@ mod tests {
                 trigger: ScheduleTrigger::Interval { every_ms: 5000 },
                 script: TaskScript {
                     script_text: Some("echo ok".to_string()),
-                    script_file: None,
-                    cwd: None,
-                    env: BTreeMap::new(),
+                    ..Default::default()
                 },
                 agent: None,
                 manager: None,
@@ -717,6 +711,4 @@ mod tests {
         let scheduler = ImScheduler::new();
         assert!(!scheduler.is_running("nonexistent"));
     }
-
-    use std::collections::BTreeMap;
 }

@@ -70,6 +70,10 @@ describe("ManagerSchedulesSection", () => {
         session_mode: "isolated_manager",
         delivery_mode: "auto",
         runner_id: "Codex",
+        preflight: {
+          script_text: "python3 check.py --gate",
+          timeout_ms: 45000,
+        },
       },
       timeout_ms: 300000,
       max_output_bytes: 65536,
@@ -204,6 +208,7 @@ describe("ManagerSchedulesSection", () => {
     expect(container.textContent).toContain("Flaky Health Check");
     expect(container.textContent).toContain("0 9 * * 1-5 (Asia/Shanghai)");
     expect(container.textContent).toContain("isolated");
+    expect(container.textContent).toContain("preflight");
     expect(container.textContent).toContain("auto");
     expect(container.textContent).toContain("Active");
   });

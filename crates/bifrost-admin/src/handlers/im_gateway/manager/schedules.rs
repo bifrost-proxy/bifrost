@@ -7,7 +7,7 @@ use crate::im_gateway::external_cli::{
 };
 use crate::im_gateway::manager_schedule_types::{
     schedule_max_per_provider, ManagerScheduleDeliveryMode, ManagerScheduleSessionMode,
-    ScheduleManagerTask, ScheduleMisfirePolicy,
+    ScheduleManagerTask, ScheduleMisfirePolicy, SchedulePreflightCheck,
 };
 use crate::im_gateway::scheduler::ImScheduler;
 use crate::im_gateway::types::{
@@ -63,6 +63,20 @@ struct ManagerScheduleCreateRequest {
     work_dir: Option<String>,
     #[serde(default)]
     manager: Option<ScheduleManagerTask>,
+    #[serde(default)]
+    preflight: Option<SchedulePreflightCheck>,
+    #[serde(default, alias = "check_cmd")]
+    check_cmd: Option<String>,
+    #[serde(default, alias = "check_script_file")]
+    check_script_file: Option<String>,
+    #[serde(default, alias = "check_cwd")]
+    check_cwd: Option<String>,
+    #[serde(default, alias = "check_timeout_secs")]
+    check_timeout_secs: Option<u64>,
+    #[serde(default, alias = "check_timeout_ms")]
+    check_timeout_ms: Option<u64>,
+    #[serde(default, alias = "check_max_output_bytes")]
+    check_max_output_bytes: Option<u64>,
     #[serde(default, alias = "timeout_ms")]
     timeout_ms: Option<u64>,
     #[serde(default, alias = "max_output_bytes")]
@@ -242,6 +256,54 @@ fn build_manager_schedule_from_request(
     }
     if let Some(work_dir) = req.work_dir {
         manager.work_dir = Some(work_dir);
+    }
+    if let Some(preflight) = req.preflight {
+        manager.preflight = Some(preflight);
+    }
+    let has_check_cmd = req
+        .check_cmd
+        .as_deref()
+        .is_some_and(|v| !v.trim().is_empty());
+    let has_check_file = req
+        .check_script_file
+        .as_deref()
+        .is_some_and(|v| !v.trim().is_empty());
+    if has_check_cmd && has_check_file {
+        return Err("cannot specify both checkCmd and checkScriptFile".to_string());
+    }
+    if req.check_cmd.is_some()
+        || req.check_script_file.is_some()
+        || req.check_cwd.is_some()
+        || req.check_timeout_secs.is_some()
+        || req.check_timeout_ms.is_some()
+        || req.check_max_output_bytes.is_some()
+    {
+        let pf = manager
+            .preflight
+            .get_or_insert_with(SchedulePreflightCheck::default);
+        if let Some(cmd) = req.check_cmd {
+            pf.script_text = Some(cmd);
+            if has_check_cmd {
+                pf.script_file = None;
+            }
+        }
+        if let Some(file) = req.check_script_file {
+            pf.script_file = Some(file);
+            if has_check_file {
+                pf.script_text = None;
+            }
+        }
+        if let Some(cwd) = req.check_cwd {
+            pf.cwd = Some(cwd);
+        }
+        if let Some(timeout_ms) = req.check_timeout_ms {
+            pf.timeout_ms = Some(timeout_ms);
+        } else if let Some(timeout_secs) = req.check_timeout_secs {
+            pf.timeout_ms = Some(timeout_secs.saturating_mul(1_000));
+        }
+        if let Some(max_output_bytes) = req.check_max_output_bytes {
+            pf.max_output_bytes = Some(max_output_bytes);
+        }
     }
 
     let message_channel = if let Some(channel) = req.message_channel {
@@ -804,7 +866,18 @@ pub(super) fn render_manager_schedules_context(
             let mode = schedule
                 .manager
                 .as_ref()
-                .map(|m| format!("{}/{}", m.session_mode.as_str(), m.delivery_mode.as_str()))
+                .map(|m| {
+                    let preflight_tag = if m.preflight.is_some() {
+                        ", preflight"
+                    } else {
+                        ""
+                    };
+                    format!(
+                        "{}/{}{preflight_tag}",
+                        m.session_mode.as_str(),
+                        m.delivery_mode.as_str()
+                    )
+                })
                 .unwrap_or_else(|| "manager_session/auto".to_string());
             lines.push(format!(
                 "- {} [{}] \"{}\" ({}, {}, runs={})",
@@ -828,14 +901,14 @@ pub(super) fn render_manager_schedules_context(
     lines.extend([
         "Agent Manager Scheduled Wakeup CLI (schedule future or recurring Manager wakeups — never use external OS cron):".to_string(),
         format!(
-            "- Preview / Create schedule: {cli_prefix} agent schedule <preview|add> \"<NAME>\" --provider '{}'{} --parent-session '{}' (--cron \"<EXPR>\" --timezone \"<IANA_TZ>\" | --every <DURATION_OR_MS> | --at <RFC3339_OR_MS> | --in <DURATION>) --prompt \"<INSTRUCTIONS>\" [--session-mode manager_session|isolated_manager] [--delivery auto|always|silent] [--misfire skip|coalesce_one] [--runner <RUNNER>] [--model <MODEL>] [--effort <LEVEL>] [--max-runs <N>] [--max-failures <N>] [--idempotency-key \"<KEY>\"] --json",
+            "- Preview / Create schedule: {cli_prefix} agent schedule <preview|add> \"<NAME>\" --provider '{}'{} --parent-session '{}' (--cron \"<EXPR>\" --timezone \"<IANA_TZ>\" | --every <DURATION_OR_MS> | --at <RFC3339_OR_MS> | --in <DURATION>) --prompt \"<INSTRUCTIONS>\" [--check-cmd \"<CMD>\" | --check-script-file <PATH>] [--check-timeout-secs <N>] [--session-mode manager_session|isolated_manager] [--delivery auto|always|on_failure_only|silent] [--misfire skip|coalesce_one] [--runner <RUNNER>] [--model <MODEL>] [--effort <LEVEL>] [--max-runs <N>] [--max-failures <N>] [--idempotency-key \"<KEY>\"] --json",
             provider.id, route_args, session_key
         ),
         format!(
             "- Manage schedules: {cli_prefix} agent schedule list --provider '{}' --json | get <ID> --json | update <ID> ... --json | pause <ID> | resume <ID> | run <ID> | logs <ID> --json | delete <ID>",
             provider.id
         ),
-        "- Cost & noise hygiene: prefer `--session-mode isolated_manager --delivery auto` with lightweight `--effort low` for frequent recurring checks (reply `NO_ACTION` when healthy); use `--session-mode manager_session` for reminders or workflows that depend on the main conversation.".to_string(),
+        "- Cost & noise hygiene: for polling/change-detection tasks, attach `--check-cmd \"<CMD>\"` (exit 0 with empty/`NO_ACTION` skips the LLM completely with 0 tokens; non-empty stdout is injected under `[Preflight Check Output]`). Otherwise prefer `--session-mode isolated_manager --delivery auto` with lightweight `--effort low` (reply `NO_ACTION` when healthy); use `--session-mode manager_session` for reminders or workflows that depend on the main conversation.".to_string(),
     ]);
     lines
 }

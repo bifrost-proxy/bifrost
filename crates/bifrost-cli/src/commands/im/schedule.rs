@@ -398,6 +398,21 @@ pub(super) fn parse_schedule_add_args(name: &str, args: &[String]) -> Result<Val
                     script["cwd"] = json!(v);
                 }
             }
+            "--delivery" | "--delivery-mode" => {
+                i += 1;
+                let mode = args.get(i).map(|s| s.trim()).ok_or_else(|| {
+                    bifrost_core::BifrostError::Config(
+                        "--delivery requires a value: always, auto, on_failure_only, or silent"
+                            .to_string(),
+                    )
+                })?;
+                if !matches!(mode, "always" | "auto" | "on_failure_only" | "silent") {
+                    return Err(bifrost_core::BifrostError::Config(format!(
+                        "invalid --delivery '{mode}': expected one of always, auto, on_failure_only, silent"
+                    )));
+                }
+                script["delivery_mode"] = json!(mode);
+            }
             "--timeout-ms" => {
                 i += 1;
                 if let Some(v) = args.get(i) {
@@ -502,6 +517,21 @@ pub(super) fn parse_schedule_update_args(args: &[String]) -> Result<Value> {
                     body["task_type"] = json!("script");
                     script["script_text"] = json!(v);
                 }
+            }
+            "--delivery" | "--delivery-mode" => {
+                i += 1;
+                let mode = args.get(i).map(|s| s.trim()).ok_or_else(|| {
+                    bifrost_core::BifrostError::Config(
+                        "--delivery requires a value: always, auto, on_failure_only, or silent"
+                            .to_string(),
+                    )
+                })?;
+                if !matches!(mode, "always" | "auto" | "on_failure_only" | "silent") {
+                    return Err(bifrost_core::BifrostError::Config(format!(
+                        "invalid --delivery '{mode}': expected one of always, auto, on_failure_only, silent"
+                    )));
+                }
+                script["delivery_mode"] = json!(mode);
             }
             "--agent-prompt" => {
                 i += 1;
@@ -840,5 +870,56 @@ mod once_trigger_cli_tests {
         let parsed_in = parse_schedule_add_args("once-in", &args_in).unwrap();
         assert_eq!(parsed_in["trigger"]["type"], "once");
         assert!(parsed_in["trigger"]["run_at"].as_u64().unwrap() > 0);
+    }
+
+    #[test]
+    fn parse_schedule_add_and_update_args_support_script_delivery_mode() {
+        let add_args = vec![
+            "--provider".to_string(),
+            "feishu-main".to_string(),
+            "--target".to_string(),
+            "owner".to_string(),
+            "--every".to_string(),
+            "5m".to_string(),
+            "--script".to_string(),
+            "echo NO_ACTION".to_string(),
+            "--delivery".to_string(),
+            "auto".to_string(),
+        ];
+        let parsed = parse_schedule_add_args("script-auto", &add_args).unwrap();
+        assert_eq!(parsed["script"]["delivery_mode"], "auto");
+
+        let upd_args = vec!["--delivery".to_string(), "silent".to_string()];
+        let updated = parse_schedule_update_args(&upd_args).unwrap();
+        assert_eq!(updated["script"]["delivery_mode"], "silent");
+
+        let on_fail_add = vec![
+            "--provider".to_string(),
+            "feishu-main".to_string(),
+            "--target".to_string(),
+            "owner".to_string(),
+            "--every".to_string(),
+            "5m".to_string(),
+            "--script".to_string(),
+            "echo ok".to_string(),
+            "--delivery".to_string(),
+            "on_failure_only".to_string(),
+        ];
+        let parsed_ofo = parse_schedule_add_args("script-ofo", &on_fail_add).unwrap();
+        assert_eq!(parsed_ofo["script"]["delivery_mode"], "on_failure_only");
+
+        let upd_ofo = vec!["--delivery".to_string(), "on_failure_only".to_string()];
+        assert_eq!(
+            parse_schedule_update_args(&upd_ofo).unwrap()["script"]["delivery_mode"],
+            "on_failure_only"
+        );
+
+        let bad_add = vec!["--delivery".to_string(), "bogus".to_string()];
+        assert!(parse_schedule_add_args("bad", &bad_add).is_err());
+
+        let missing_val = vec!["--delivery".to_string()];
+        assert!(parse_schedule_add_args("missing", &missing_val).is_err());
+        assert!(parse_schedule_update_args(&bad_add).is_err());
+        assert!(parse_schedule_update_args(&missing_val).is_err());
     }
 }

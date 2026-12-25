@@ -1,6 +1,10 @@
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 
-use super::types::{ImSchedule, ScheduleConversationRef, ScheduleTaskType, ScheduleTrigger};
+use super::types::{
+    ImSchedule, ScheduleConversationRef, ScheduleTaskType, ScheduleTrigger, TaskScript,
+};
 
 pub const DEFAULT_MANAGER_SCHEDULE_MAX_FAILURES: u32 = 5;
 pub const DEFAULT_MANAGER_SCHEDULE_MIN_INTERVAL_MS: u64 = 60_000;
@@ -8,6 +12,11 @@ pub const DEFAULT_MANAGER_SCHEDULE_MAX_PER_PROVIDER: usize = 30;
 pub const DEFAULT_MISFIRE_GRACE_MS: u64 = 3_600_000;
 pub const DEFAULT_ONCE_MISFIRE_GRACE_MS: u64 = 86_400_000;
 pub const DEFAULT_SCHEDULER_MAX_CONCURRENT_RUNS: usize = 2;
+pub const DEFAULT_PREFLIGHT_CHECK_TIMEOUT_MS: u64 = 60_000;
+pub const MAX_PREFLIGHT_CHECK_TIMEOUT_MS: u64 = 600_000;
+pub const DEFAULT_PREFLIGHT_MAX_OUTPUT_BYTES: u64 = 65_536;
+pub const DELIVERY_STATUS_PREFLIGHT_NO_CHANGE: &str = "preflight_no_change";
+pub const DELIVERY_STATUS_SILENT_ON_SUCCESS: &str = "silent_on_success";
 
 const MIN_INTERVAL_ENV: &str = "BIFROST_SCHEDULE_MIN_INTERVAL_MS";
 const MAX_PER_PROVIDER_ENV: &str = "BIFROST_SCHEDULE_MAX_PER_PROVIDER";
@@ -42,6 +51,8 @@ pub enum ManagerScheduleDeliveryMode {
     Auto,
     /// Always deliver Manager's response to IM.
     Always,
+    /// Stay silent on successful runs regardless of output; only send IM alert when the run fails or times out.
+    OnFailureOnly,
     /// Record run history silently without automatically posting Manager's response to IM.
     Silent,
 }
@@ -51,6 +62,7 @@ impl ManagerScheduleDeliveryMode {
         match self {
             Self::Auto => "auto",
             Self::Always => "always",
+            Self::OnFailureOnly => "on_failure_only",
             Self::Silent => "silent",
         }
     }
@@ -79,6 +91,120 @@ fn default_reset_session_each_run() -> bool {
     true
 }
 
+/// Optional zero-token preflight check executed via the OS shell before waking
+/// any LLM runner for a Manager schedule.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct SchedulePreflightCheck {
+    /// Inline shell command executed before waking any LLM runner.
+    #[serde(default, alias = "scriptText", skip_serializing_if = "Option::is_none")]
+    pub script_text: Option<String>,
+    /// Path to a script file executed before waking any LLM runner.
+    #[serde(default, alias = "scriptFile", skip_serializing_if = "Option::is_none")]
+    pub script_file: Option<String>,
+    /// Optional working directory override (defaults to Manager work_dir or Manager Workspace).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
+    /// Optional extra environment variables passed to the preflight script.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub env: BTreeMap<String, String>,
+    /// Optional preflight timeout in milliseconds (defaults to 60_000ms).
+    #[serde(default, alias = "timeoutMs", skip_serializing_if = "Option::is_none")]
+    pub timeout_ms: Option<u64>,
+    /// Optional stdout/stderr capture limit in bytes (defaults to 65_536 bytes).
+    #[serde(
+        default,
+        alias = "maxOutputBytes",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub max_output_bytes: Option<u64>,
+}
+
+impl SchedulePreflightCheck {
+    pub fn is_empty(&self) -> bool {
+        self.script_text
+            .as_deref()
+            .is_none_or(|value| value.trim().is_empty())
+            && self
+                .script_file
+                .as_deref()
+                .is_none_or(|value| value.trim().is_empty())
+    }
+
+    pub fn normalize(&mut self) {
+        self.script_text = self
+            .script_text
+            .take()
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty());
+        self.script_file = self
+            .script_file
+            .take()
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty());
+        self.cwd = self
+            .cwd
+            .take()
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty());
+    }
+
+    pub fn validate(&self) -> Result<(), String> {
+        let has_text = self
+            .script_text
+            .as_deref()
+            .is_some_and(|value| !value.trim().is_empty());
+        let has_file = self
+            .script_file
+            .as_deref()
+            .is_some_and(|value| !value.trim().is_empty());
+        if !has_text && !has_file {
+            return Err("manager.preflight requires script_text or script_file".to_string());
+        }
+        if has_text && has_file {
+            return Err(
+                "manager.preflight cannot specify both script_text and script_file".to_string(),
+            );
+        }
+        if let Some(timeout_ms) = self.timeout_ms {
+            if timeout_ms == 0 {
+                return Err("manager.preflight.timeout_ms must be greater than 0".to_string());
+            }
+            if timeout_ms > MAX_PREFLIGHT_CHECK_TIMEOUT_MS {
+                return Err(format!(
+                    "manager.preflight.timeout_ms cannot exceed {MAX_PREFLIGHT_CHECK_TIMEOUT_MS}"
+                ));
+            }
+        }
+        if let Some(max_output_bytes) = self.max_output_bytes {
+            if max_output_bytes == 0 {
+                return Err("manager.preflight.max_output_bytes must be greater than 0".to_string());
+            }
+        }
+        Ok(())
+    }
+
+    pub fn effective_timeout_ms(&self) -> u64 {
+        self.timeout_ms
+            .unwrap_or(DEFAULT_PREFLIGHT_CHECK_TIMEOUT_MS)
+            .clamp(1, MAX_PREFLIGHT_CHECK_TIMEOUT_MS)
+    }
+
+    pub fn effective_max_output_bytes(&self, schedule_max: u64) -> u64 {
+        self.max_output_bytes
+            .unwrap_or_else(|| schedule_max.clamp(4096, DEFAULT_PREFLIGHT_MAX_OUTPUT_BYTES))
+    }
+
+    pub fn to_task_script(&self, default_cwd: Option<String>) -> TaskScript {
+        TaskScript {
+            script_text: self.script_text.clone(),
+            script_file: self.script_file.clone(),
+            cwd: self.cwd.clone().or(default_cwd),
+            env: self.env.clone(),
+            delivery_mode: None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ScheduleManagerTask {
     /// Instructions delivered to the Agent Manager when the schedule fires.
@@ -105,6 +231,9 @@ pub struct ScheduleManagerTask {
     /// Persisted external thread reference when `isolated_manager` + `reset_session_each_run = false`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub conversation_ref: Option<ScheduleConversationRef>,
+    /// Optional zero-token preflight check executed before waking any LLM runner.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preflight: Option<SchedulePreflightCheck>,
 }
 
 impl Default for ScheduleManagerTask {
@@ -120,6 +249,7 @@ impl Default for ScheduleManagerTask {
             reasoning_effort: None,
             work_dir: None,
             conversation_ref: None,
+            preflight: None,
         }
     }
 }
@@ -276,6 +406,13 @@ impl ImSchedule {
                 if prompt.is_empty() {
                     return Err("manager schedules require manager.prompt".to_string());
                 }
+                if let Some(preflight) = self
+                    .manager
+                    .as_ref()
+                    .and_then(|manager| manager.preflight.as_ref())
+                {
+                    preflight.validate()?;
+                }
             }
         }
 
@@ -328,7 +465,21 @@ mod tests {
         );
         assert_eq!(ManagerScheduleDeliveryMode::Auto.as_str(), "auto");
         assert_eq!(ManagerScheduleDeliveryMode::Always.as_str(), "always");
+        assert_eq!(
+            ManagerScheduleDeliveryMode::OnFailureOnly.as_str(),
+            "on_failure_only"
+        );
         assert_eq!(ManagerScheduleDeliveryMode::Silent.as_str(), "silent");
+        let parsed_on_failure: ManagerScheduleDeliveryMode =
+            serde_json::from_str("\"on_failure_only\"").unwrap();
+        assert_eq!(
+            parsed_on_failure,
+            ManagerScheduleDeliveryMode::OnFailureOnly
+        );
+        assert_eq!(
+            serde_json::to_string(&ManagerScheduleDeliveryMode::OnFailureOnly).unwrap(),
+            "\"on_failure_only\""
+        );
         assert_eq!(ScheduleMisfirePolicy::Skip.as_str(), "skip");
         assert_eq!(ScheduleMisfirePolicy::CoalesceOne.as_str(), "coalesce_one");
 
@@ -342,5 +493,90 @@ mod tests {
             default_task.delivery_mode,
             ManagerScheduleDeliveryMode::Auto
         );
+        assert!(default_task.preflight.is_none());
+    }
+
+    #[test]
+    fn preflight_check_validation_normalization_and_backward_compat_json() {
+        // Legacy persisted JSON without preflight deserializes cleanly and omits preflight on re-serialize.
+        let legacy: ScheduleManagerTask = serde_json::from_value(serde_json::json!({
+            "prompt": "Check CI status"
+        }))
+        .unwrap();
+        assert!(legacy.preflight.is_none());
+        let serialized = serde_json::to_value(&legacy).unwrap();
+        assert!(serialized.get("preflight").is_none());
+
+        // CamelCase alias deserialization works.
+        let mut camel: SchedulePreflightCheck = serde_json::from_value(serde_json::json!({
+            "scriptText": "  echo NO_ACTION  ",
+            "cwd": "   ",
+            "timeoutMs": 30000,
+            "maxOutputBytes": 8192
+        }))
+        .unwrap();
+        camel.normalize();
+        assert_eq!(camel.script_text.as_deref(), Some("echo NO_ACTION"));
+        assert!(camel.cwd.is_none());
+        assert_eq!(camel.effective_timeout_ms(), 30_000);
+        assert_eq!(camel.effective_max_output_bytes(65_536), 8192);
+        camel.validate().unwrap();
+
+        let task_script = camel.to_task_script(Some("/workspace".to_string()));
+        assert_eq!(task_script.script_text.as_deref(), Some("echo NO_ACTION"));
+        assert_eq!(task_script.cwd.as_deref(), Some("/workspace"));
+        assert!(task_script.delivery_mode.is_none());
+
+        // Defaults when optional fields omitted.
+        let minimal = SchedulePreflightCheck {
+            script_file: Some("/tmp/check.sh".to_string()),
+            ..Default::default()
+        };
+        assert_eq!(
+            minimal.effective_timeout_ms(),
+            DEFAULT_PREFLIGHT_CHECK_TIMEOUT_MS
+        );
+        assert_eq!(minimal.effective_max_output_bytes(1024), 4096);
+        minimal.validate().unwrap();
+
+        // Validation error branches.
+        assert!(SchedulePreflightCheck::default().validate().is_err());
+        assert!(SchedulePreflightCheck {
+            script_text: Some("echo ok".to_string()),
+            script_file: Some("/tmp/check.sh".to_string()),
+            ..Default::default()
+        }
+        .validate()
+        .is_err());
+        assert!(SchedulePreflightCheck {
+            script_text: Some("echo ok".to_string()),
+            timeout_ms: Some(0),
+            ..Default::default()
+        }
+        .validate()
+        .is_err());
+        assert!(SchedulePreflightCheck {
+            script_text: Some("echo ok".to_string()),
+            timeout_ms: Some(MAX_PREFLIGHT_CHECK_TIMEOUT_MS + 1),
+            ..Default::default()
+        }
+        .validate()
+        .is_err());
+        assert!(SchedulePreflightCheck {
+            script_text: Some("echo ok".to_string()),
+            max_output_bytes: Some(0),
+            ..Default::default()
+        }
+        .validate()
+        .is_err());
+
+        // Legacy TaskScript JSON without delivery_mode remains compatible.
+        let legacy_script: TaskScript = serde_json::from_value(serde_json::json!({
+            "script_text": "echo hi"
+        }))
+        .unwrap();
+        assert!(legacy_script.delivery_mode.is_none());
+        let serialized_script = serde_json::to_value(&legacy_script).unwrap();
+        assert!(serialized_script.get("delivery_mode").is_none());
     }
 }

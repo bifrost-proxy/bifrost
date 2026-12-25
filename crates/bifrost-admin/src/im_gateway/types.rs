@@ -562,6 +562,11 @@ pub struct TaskScript {
     pub cwd: Option<String>,
     #[serde(default)]
     pub env: BTreeMap<String, String>,
+    /// Optional delivery mode for pure `script` schedules:
+    /// `always` (default, backward compatible), `auto` (silent when stdout is empty or `NO_ACTION`,
+    /// otherwise delivers script stdout directly), or `silent` (record run history only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivery_mode: Option<super::manager_schedule_types::ManagerScheduleDeliveryMode>,
 }
 
 impl TaskScript {

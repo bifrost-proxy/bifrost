@@ -92,6 +92,11 @@ pub enum ScheduleMisfirePolicy {
 - `delivery_mode: ManagerScheduleDeliveryMode` — `auto` / `always` / `silent`
 - `runner_id: Option<String>` / `model: Option<String>` / `reasoning_effort: Option<String>` — 任务级成本/模型路由覆写
 - `work_dir: Option<String>` — 默认目标项目目录提示（管家自身始终在 Provider 隔离工作区执行，此目录仅作为默认派发 Worker 目标）
+- `preflight: Option<SchedulePreflightCheck>` — 可选零 Token 前置检查门控（`script_text` / `script_file` / `cwd` / `env` / `timeout_ms` / `max_output_bytes`，默认超时 60s）。在获取会话锁与唤醒任何外部 LLM Runner 之前直接由 OS 执行：
+  - 退出码 `0` 且 `stdout.trim()` 为空或满足 `is_no_action_response` → 直接短路成功（`delivery_status = "preflight_no_change"`、`stdout_preview = "NO_ACTION (preflight skipped LLM)"`），0 Token、0 IM 消息、不增加 `consecutive_failures`；
+  - 退出码 `0` 且输出非空非 `NO_ACTION` → 正常唤醒管家并将前置输出注入 `[Preflight Check Output]`；
+  - 非 0 退出码或超时 → 不调用模型，记为失败/超时并计入 `consecutive_failures` 熔断计数。
+- 纯 `Script` 定时任务与 `Manager` 定时任务同步支持 `delivery_mode` 的四种策略：`always`（`script` 默认向后兼容）、`auto`（`manager` 默认；空/`NO_ACTION` 静默且非空直发）、`on_failure_only`（成功时无论输出如何均静默，仅失败/超时告警）、`silent`（仅记录日志）。
 
 `ImSchedule` 新增向后兼容字段（全部 `#[serde(default)]`）：
 - `manager: Option<ScheduleManagerTask>`

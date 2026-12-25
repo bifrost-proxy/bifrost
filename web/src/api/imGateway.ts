@@ -197,8 +197,21 @@ export interface ImRoute {
 export type ManagerScheduleSessionMode =
   | "manager_session"
   | "isolated_manager";
-export type ManagerScheduleDeliveryMode = "auto" | "always" | "silent";
+export type ManagerScheduleDeliveryMode =
+  | "auto"
+  | "always"
+  | "on_failure_only"
+  | "silent";
 export type ScheduleMisfirePolicy = "skip" | "coalesce_one";
+
+export interface SchedulePreflightCheck {
+  script_text?: string;
+  script_file?: string;
+  cwd?: string;
+  env?: Record<string, string>;
+  timeout_ms?: number;
+  max_output_bytes?: number;
+}
 
 export interface ScheduleManagerTask {
   prompt: string;
@@ -216,6 +229,7 @@ export interface ScheduleManagerTask {
     threadId?: string;
     updatedAt?: number;
   };
+  preflight?: SchedulePreflightCheck;
 }
 
 export interface ImSchedule {
@@ -237,6 +251,7 @@ export interface ImSchedule {
     script_file?: string;
     cwd?: string;
     env?: Record<string, string>;
+    delivery_mode?: ManagerScheduleDeliveryMode;
   };
   agent?: {
     prompt: string;
@@ -984,6 +999,10 @@ export interface CreateManagerScheduleRequest {
   model?: string;
   reasoningEffort?: string;
   workDir?: string;
+  preflight?: SchedulePreflightCheck;
+  checkCmd?: string;
+  checkScriptFile?: string;
+  checkTimeoutSecs?: number;
   timeoutMs?: number;
   maxRuns?: number;
   expiresAt?: number;

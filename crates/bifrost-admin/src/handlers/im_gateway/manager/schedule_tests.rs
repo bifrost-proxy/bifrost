@@ -1331,3 +1331,1038 @@ sys.stdout.buffer.write((json.dumps({"type": "assistant_final", "content": conte
     server_task.abort();
     feishu_task.abort();
 }
+
+#[tokio::test]
+async fn manager_schedule_preflight_zero_token_gate_context_injection_and_failure_circuit_breaker()
+{
+    let _guard = env_lock().lock().await;
+    let temp = tempfile::tempdir().expect("temp dir");
+    let _data_dir_guard = crate::test_env::BifrostDataDirGuard::set(temp.path());
+    let _exec_mode_guard = ScopedEnvVar::set("BIFROST_IM_GATEWAY_EXECUTION_MODE", "inline");
+    let _loopback_guard = ScopedEnvVar::set("BIFROST_E2E_ALLOW_FEISHU_LOOPBACK_BASE_URL", "1");
+
+    let (feishu_url, feishu_calls, feishu_task) = spawn_fake_feishu().await;
+    let service = Arc::new(ImGatewayService::new_with_agent_proxy_port(
+        temp.path(),
+        Some(18896),
+    ));
+    let provider = make_feishu_provider("feishu-pf", &feishu_url, ImProviderAgentMode::Manager);
+    service.provider_store.add(provider.clone()).unwrap();
+
+    // Marker file incremented every time the LLM runner is actually spawned!
+    let llm_calls_file = temp.path().join("llm_calls.log");
+    let llm_calls_json_path = serde_json::to_string(&llm_calls_file.display().to_string()).unwrap();
+    let mock_py = format!(
+        r#"import json, pathlib, sys
+text = sys.stdin.buffer.read().decode("utf-8", errors="replace")
+with open({llm_calls_json_path}, "a", encoding="utf-8") as fh:
+    fh.write("CALL\n")
+if "[Preflight Check Output]" in text and "MR #42 updated" in text and "[Scheduled Task Instructions]" in text:
+    reply = "Processed preflight payload: MR #42 updated."
+else:
+    reply = "Normal wakeup without preflight."
+sys.stdout.buffer.write((json.dumps({{"type": "assistant_final", "content": reply}}) + "\n").encode("utf-8"))
+"#
+    );
+    configure_mock_runner(&service, "mock-pf", &mock_py);
+
+    let llm_call_count = || -> usize {
+        std::fs::read_to_string(&llm_calls_file)
+            .map(|s| s.lines().count())
+            .unwrap_or(0)
+    };
+    let py = test_python_executable();
+    let (addr, server_task) = spawn_test_server(Arc::clone(&service)).await;
+
+    // Validation guardrails: conflicting checkCmd + checkScriptFile or timeout without script -> HTTP 400
+    let (status, _) = http_json(
+        addr,
+        "POST",
+        "/_bifrost/api/im-gateway/manager/schedules/preview",
+        Some(json!({
+            "name": "Bad Conflict",
+            "providerId": "feishu-pf",
+            "trigger": { "type": "interval", "every_ms": 120_000 },
+            "prompt": "Handle updates",
+            "checkCmd": "echo NO_ACTION",
+            "checkScriptFile": "/tmp/gate.sh",
+            "runnerId": "mock-pf"
+        })),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    let (status, _) = http_json(
+        addr,
+        "POST",
+        "/_bifrost/api/im-gateway/manager/schedules/preview",
+        Some(json!({
+            "name": "Timeout Without Script",
+            "providerId": "feishu-pf",
+            "trigger": { "type": "interval", "every_ms": 120_000 },
+            "prompt": "Handle updates",
+            "checkTimeoutSecs": 30,
+            "runnerId": "mock-pf"
+        })),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    // 1. Create schedule with checkCmd outputting NO_ACTION (even under deliveryMode=always!)
+    let (status, created) = http_json(
+        addr,
+        "POST",
+        "/_bifrost/api/im-gateway/manager/schedules",
+        Some(json!({
+            "name": "MR Preflight Gate",
+            "providerId": "feishu-pf",
+            "trigger": { "type": "interval", "every_ms": 120_000 },
+            "prompt": "Dispatch CR workers from preflight output.",
+            "sessionMode": "isolated_manager",
+            "deliveryMode": "always",
+            "checkCmd": format!("{py} -c \"print('NO_ACTION')\""),
+            "checkTimeoutSecs": 30,
+            "maxConsecutiveFailures": 2,
+            "runnerId": "mock-pf"
+        })),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "body={created}");
+    let sched_id = created["schedule"]["id"].as_str().unwrap().to_string();
+    assert_eq!(
+        created["schedule"]["manager"]["preflight"]["timeout_ms"],
+        30_000
+    );
+
+    // Runtime context reflects preflight badge and --check-cmd CLI template.
+    let runtime_ctx = super::render_manager_runtime_context(
+        temp.path(),
+        Some(18896),
+        &service.manager_store,
+        &provider,
+        "feishu-pf:ou_owner_sched",
+        None,
+        None,
+        None,
+        None,
+        None,
+    )
+    .expect("runtime context");
+    assert!(runtime_ctx.contains(", preflight"));
+    assert!(runtime_ctx.contains("--check-cmd"));
+
+    // Run 1: NO_ACTION -> 0 LLM calls, 0 Feishu messages, status=success, delivery=preflight_no_change
+    let (status, run_no_action) = http_json(
+        addr,
+        "POST",
+        &format!("/_bifrost/api/im-gateway/manager/schedules/{sched_id}/run"),
+        Some(json!({})),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "body={run_no_action}");
+    assert_eq!(run_no_action["run"]["status"], "success");
+    assert_eq!(
+        run_no_action["run"]["delivery_status"],
+        "preflight_no_change"
+    );
+    assert_eq!(
+        run_no_action["run"]["stdout_preview"],
+        "NO_ACTION (preflight skipped LLM)"
+    );
+    assert!(run_no_action["run"]["runner_id"].is_null());
+    assert_eq!(llm_call_count(), 0, "NO_ACTION must invoke LLM 0 times");
+    assert!(
+        feishu_calls.lock().is_empty(),
+        "NO_ACTION preflight must send 0 IM messages"
+    );
+
+    // Run 2: Empty whitespace stdout -> also 0 LLM calls, 0 Feishu messages
+    let (status, _) = http_json(
+        addr,
+        "PATCH",
+        &format!("/_bifrost/api/im-gateway/manager/schedules/{sched_id}"),
+        Some(json!({
+            "checkCmd": format!("{py} -c \"print('   \\n  ')\"")
+        })),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, run_empty) = http_json(
+        addr,
+        "POST",
+        &format!("/_bifrost/api/im-gateway/manager/schedules/{sched_id}/run"),
+        Some(json!({})),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(run_empty["run"]["status"], "success");
+    assert_eq!(run_empty["run"]["delivery_status"], "preflight_no_change");
+    assert_eq!(
+        llm_call_count(),
+        0,
+        "empty preflight must invoke LLM 0 times"
+    );
+    assert!(feishu_calls.lock().is_empty());
+
+    // Run 3: Actionable stdout via checkScriptFile -> wakes LLM once, injects [Preflight Check Output], sends 1 Feishu post
+    let gate_script_path = if cfg!(windows) {
+        let p = temp.path().join("emit_update.cmd");
+        std::fs::write(
+            &p,
+            "@echo off\r\necho {\"has_updates\":true,\"events\":[\"MR #42 updated\"]}\r\n",
+        )
+        .unwrap();
+        p
+    } else {
+        let p = temp.path().join("emit_update.sh");
+        std::fs::write(
+            &p,
+            "printf '%s\\n' '{\"has_updates\":true,\"events\":[\"MR #42 updated\"]}'\n",
+        )
+        .unwrap();
+        p
+    };
+    let (status, patched_file) = http_json(
+        addr,
+        "PATCH",
+        &format!("/_bifrost/api/im-gateway/manager/schedules/{sched_id}"),
+        Some(json!({
+            "checkScriptFile": gate_script_path.display().to_string(),
+            "checkTimeoutSecs": 20
+        })),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "body={patched_file}");
+    assert!(patched_file["schedule"]["manager"]["preflight"]["script_text"].is_null());
+    assert_eq!(
+        patched_file["schedule"]["manager"]["preflight"]["timeout_ms"],
+        20_000
+    );
+
+    let (status, run_updated) = http_json(
+        addr,
+        "POST",
+        &format!("/_bifrost/api/im-gateway/manager/schedules/{sched_id}/run"),
+        Some(json!({})),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "body={run_updated}");
+    assert_eq!(run_updated["run"]["status"], "success");
+    assert_eq!(run_updated["run"]["delivery_status"], "delivered");
+    assert_eq!(
+        run_updated["run"]["agent_final_response"],
+        "Processed preflight payload: MR #42 updated."
+    );
+    assert_eq!(
+        llm_call_count(),
+        1,
+        "actionable preflight must wake LLM once"
+    );
+    let sent_posts: Vec<_> = feishu_calls
+        .lock()
+        .iter()
+        .filter(|(p, b)| p.contains("/im/v1/messages") && b["msg_type"] == "post")
+        .cloned()
+        .collect();
+    assert_eq!(sent_posts.len(), 1);
+
+    // Run 4 & 5: Non-zero exit code -> 0 LLM calls, records stderr/exit_code, increments consecutive_failures -> circuit breaker auto-pauses!
+    let (status, _) = http_json(
+        addr,
+        "PATCH",
+        &format!("/_bifrost/api/im-gateway/manager/schedules/{sched_id}"),
+        Some(json!({
+            "checkCmd": format!("{py} -c \"import sys; sys.stderr.write('token expired\\n'); sys.exit(7)\"")
+        })),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    for _ in 0..2 {
+        let (status, fail_run) = http_json(
+            addr,
+            "POST",
+            &format!("/_bifrost/api/im-gateway/manager/schedules/{sched_id}/run"),
+            Some(json!({})),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "body={fail_run}");
+        assert_eq!(fail_run["run"]["status"], "failed");
+        assert_eq!(fail_run["run"]["exit_code"], 7);
+        assert!(fail_run["run"]["error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("token expired"));
+    }
+    assert_eq!(
+        llm_call_count(),
+        1,
+        "failed preflight must never invoke LLM"
+    );
+    let (_, after_cb) = http_json(
+        addr,
+        "GET",
+        &format!("/_bifrost/api/im-gateway/manager/schedules/{sched_id}"),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(after_cb["schedule"]["enabled"], false);
+    assert_eq!(after_cb["schedule"]["consecutive_failures"], 2);
+    assert!(after_cb["schedule"]["auto_paused_reason"]
+        .as_str()
+        .unwrap_or("")
+        .contains("auto-paused after 2 consecutive failures"));
+
+    // Run 6: Timeout -> status=timeout, 0 extra LLM calls
+    let (status, _) = http_json(
+        addr,
+        "POST",
+        &format!("/_bifrost/api/im-gateway/manager/schedules/{sched_id}/resume"),
+        Some(json!({})),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _) = http_json(
+        addr,
+        "PATCH",
+        &format!("/_bifrost/api/im-gateway/manager/schedules/{sched_id}"),
+        Some(json!({
+            "checkCmd": format!("{py} -c \"import time; time.sleep(5)\""),
+            "checkTimeoutMs": 150
+        })),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, timeout_run) = http_json(
+        addr,
+        "POST",
+        &format!("/_bifrost/api/im-gateway/manager/schedules/{sched_id}/run"),
+        Some(json!({})),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(timeout_run["run"]["status"], "timeout");
+    assert!(timeout_run["run"]["error"]
+        .as_str()
+        .unwrap_or("")
+        .contains("timed out"));
+    assert_eq!(
+        llm_call_count(),
+        1,
+        "timed out preflight must not invoke LLM"
+    );
+
+    // Run 7: Missing script_file preparation error -> status=failed, 0 extra LLM calls
+    let (status, _) = http_json(
+        addr,
+        "PATCH",
+        &format!("/_bifrost/api/im-gateway/manager/schedules/{sched_id}"),
+        Some(json!({
+            "checkScriptFile": temp.path().join("does_not_exist.sh").display().to_string()
+        })),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, missing_run) = http_json(
+        addr,
+        "POST",
+        &format!("/_bifrost/api/im-gateway/manager/schedules/{sched_id}/run"),
+        Some(json!({})),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(missing_run["run"]["status"], "failed");
+    assert!(missing_run["run"]["error"]
+        .as_str()
+        .unwrap_or("")
+        .contains("preflight check error"));
+    assert_eq!(llm_call_count(), 1);
+
+    // Run 8: clearCheck clears preflight -> restores normal LLM invocation
+    let (status, cleared) = http_json(
+        addr,
+        "PATCH",
+        &format!("/_bifrost/api/im-gateway/manager/schedules/{sched_id}"),
+        Some(json!({ "clearCheck": true })),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "body={cleared}");
+    assert!(cleared["schedule"]["manager"]["preflight"].is_null());
+
+    let (status, normal_run) = http_json(
+        addr,
+        "POST",
+        &format!("/_bifrost/api/im-gateway/manager/schedules/{sched_id}/run"),
+        Some(json!({})),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(normal_run["run"]["status"], "success");
+    assert_eq!(
+        normal_run["run"]["agent_final_response"],
+        "Normal wakeup without preflight."
+    );
+    assert_eq!(llm_call_count(), 2);
+
+    server_task.abort();
+    feishu_task.abort();
+}
+
+#[tokio::test]
+async fn script_schedule_delivery_modes_auto_silent_and_always_backward_compat() {
+    let _guard = env_lock().lock().await;
+    let temp = tempfile::tempdir().expect("temp dir");
+    let _data_dir_guard = crate::test_env::BifrostDataDirGuard::set(temp.path());
+    let _exec_mode_guard = ScopedEnvVar::set("BIFROST_IM_GATEWAY_EXECUTION_MODE", "inline");
+    let _loopback_guard = ScopedEnvVar::set("BIFROST_E2E_ALLOW_FEISHU_LOOPBACK_BASE_URL", "1");
+
+    let (feishu_url, feishu_calls, feishu_task) = spawn_fake_feishu().await;
+    let service = Arc::new(ImGatewayService::new_with_agent_proxy_port(
+        temp.path(),
+        Some(18895),
+    ));
+    let provider = make_feishu_provider("feishu-script", &feishu_url, ImProviderAgentMode::Manager);
+    service.provider_store.add(provider).unwrap();
+
+    let (addr, server_task) = spawn_test_server(Arc::clone(&service)).await;
+    let py = test_python_executable();
+
+    // 1. Script with delivery_mode = auto and NO_ACTION stdout -> 0 IM messages!
+    let (status, created) = http_json(
+        addr,
+        "POST",
+        "/_bifrost/api/im-gateway/schedules",
+        Some(json!({
+            "name": "TeamPlan Balance Guard",
+            "message_channel": {
+                "provider_id": "feishu-script",
+                "target_id": "owner",
+                "target_mode": "owner"
+            },
+            "trigger": { "type": "interval", "every_ms": 60_000 },
+            "task_type": "script",
+            "script": {
+                "script_text": format!("{py} -c \"print('NO_ACTION')\""),
+                "delivery_mode": "auto"
+            }
+        })),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "body={created}");
+    let sched_id = created["id"].as_str().unwrap().to_string();
+
+    let (status, run_silent) = http_json(
+        addr,
+        "POST",
+        &format!("/_bifrost/api/im-gateway/schedules/{sched_id}/run"),
+        Some(json!({})),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "body={run_silent}");
+    assert_eq!(run_silent["status"], "success");
+    assert_eq!(run_silent["delivery_status"], "silent_no_action");
+    assert!(
+        feishu_calls.lock().is_empty(),
+        "auto + NO_ACTION script must send 0 messages"
+    );
+
+    // 2. PATCH script_text only (delivery_mode preserved!) to emit alert -> sends raw script output directly!
+    let (status, patched) = http_json(
+        addr,
+        "PATCH",
+        &format!("/_bifrost/api/im-gateway/schedules/{sched_id}"),
+        Some(json!({
+            "script": {
+                "script_text": format!("{py} -c \"print('TeamPlan balance alert: 420 remaining')\"")
+            }
+        })),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "body={patched}");
+    assert_eq!(patched["script"]["delivery_mode"], "auto");
+
+    let (status, run_alert) = http_json(
+        addr,
+        "POST",
+        &format!("/_bifrost/api/im-gateway/schedules/{sched_id}/run"),
+        Some(json!({})),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "body={run_alert}");
+    assert_eq!(run_alert["status"], "success");
+    assert_eq!(run_alert["delivery_status"], "delivered");
+    let logs = service.message_log_store.list();
+    assert_eq!(logs.len(), 1);
+    assert_eq!(
+        logs[0].content.as_deref(),
+        Some("TeamPlan balance alert: 420 remaining")
+    );
+
+    // 3. PATCH delivery_mode = silent (script_text preserved!) -> 0 additional IM messages!
+    let (status, patched_silent) = http_json(
+        addr,
+        "PATCH",
+        &format!("/_bifrost/api/im-gateway/schedules/{sched_id}"),
+        Some(json!({ "delivery_mode": "silent" })),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "body={patched_silent}");
+    assert_eq!(patched_silent["script"]["delivery_mode"], "silent");
+    assert!(patched_silent["script"]["script_text"].is_string());
+
+    let msg_count_before = service.message_log_store.list().len();
+    let (status, run_policy_silent) = http_json(
+        addr,
+        "POST",
+        &format!("/_bifrost/api/im-gateway/schedules/{sched_id}/run"),
+        Some(json!({})),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(run_policy_silent["delivery_status"], "silent_policy");
+    assert_eq!(service.message_log_store.list().len(), msg_count_before);
+
+    // 4. PATCH delivery_mode = null (default always) + NO_ACTION -> backward compatible template sent!
+    let (status, _) = http_json(
+        addr,
+        "PATCH",
+        &format!("/_bifrost/api/im-gateway/schedules/{sched_id}"),
+        Some(json!({
+            "script": {
+                "script_text": format!("{py} -c \"print('NO_ACTION')\""),
+                "delivery_mode": null
+            }
+        })),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, run_always) = http_json(
+        addr,
+        "POST",
+        &format!("/_bifrost/api/im-gateway/schedules/{sched_id}/run"),
+        Some(json!({})),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(run_always["delivery_status"], "delivered");
+    let logs_after = service.message_log_store.list();
+    assert_eq!(logs_after.len(), msg_count_before + 1);
+    assert!(logs_after
+        .first()
+        .and_then(|l| l.content.as_deref())
+        .unwrap_or("")
+        .contains("executed"));
+
+    // 5. Auto mode with failing script -> delivers failure alert
+    let (status, _) = http_json(
+        addr,
+        "PATCH",
+        &format!("/_bifrost/api/im-gateway/schedules/{sched_id}"),
+        Some(json!({
+            "script": {
+                "script_text": format!("{py} -c \"import sys; sys.stderr.write('boom\\n'); sys.exit(2)\""),
+                "delivery_mode": "auto"
+            }
+        })),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, run_fail) = http_json(
+        addr,
+        "POST",
+        &format!("/_bifrost/api/im-gateway/schedules/{sched_id}/run"),
+        Some(json!({})),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(run_fail["status"], "failed");
+    assert_eq!(run_fail["delivery_status"], "delivered");
+
+    server_task.abort();
+    feishu_task.abort();
+}
+
+#[tokio::test]
+async fn preflight_patch_and_create_variants_and_non_feishu_script_delivery_cover_all_branches() {
+    let _guard = env_lock().lock().await;
+    let temp = tempfile::tempdir().expect("temp dir");
+    let _data_dir_guard = crate::test_env::BifrostDataDirGuard::set(temp.path());
+    let _exec_mode_guard = ScopedEnvVar::set("BIFROST_IM_GATEWAY_EXECUTION_MODE", "inline");
+    let _loopback_guard = ScopedEnvVar::set("BIFROST_E2E_ALLOW_FEISHU_LOOPBACK_BASE_URL", "1");
+
+    let (feishu_url, _, feishu_task) = spawn_fake_feishu().await;
+    let service = Arc::new(ImGatewayService::new_with_agent_proxy_port(
+        temp.path(),
+        Some(18894),
+    ));
+    let provider = make_feishu_provider("feishu-patch", &feishu_url, ImProviderAgentMode::Manager);
+    service.provider_store.add(provider).unwrap();
+    configure_mock_runner(
+        &service,
+        "mock-patch",
+        r#"import json, sys
+sys.stdin.buffer.read()
+sys.stdout.buffer.write((json.dumps({"type": "assistant_final", "content": "ok"}) + "\n").encode("utf-8"))
+"#,
+    );
+
+    let (addr, server_task) = spawn_test_server(Arc::clone(&service)).await;
+    let py = test_python_executable();
+
+    let (status, preview) = http_json(
+        addr,
+        "POST",
+        "/_bifrost/api/im-gateway/manager/schedules/preview",
+        Some(json!({
+            "name": "Preflight Full Options",
+            "providerId": "feishu-patch",
+            "trigger": { "type": "interval", "every_ms": 120_000 },
+            "prompt": "Act on output",
+            "preflight": { "script_text": "echo old" },
+            "checkScriptFile": "/tmp/gate.sh",
+            "checkCwd": temp.path().display().to_string(),
+            "checkTimeoutMs": 25_000,
+            "checkMaxOutputBytes": 16_384,
+            "runnerId": "mock-patch"
+        })),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "body={preview}");
+    let pf = &preview["schedule"]["manager"]["preflight"];
+    assert!(pf["script_text"].is_null());
+    assert_eq!(pf["script_file"], "/tmp/gate.sh");
+    assert_eq!(pf["timeout_ms"], 25_000);
+    assert_eq!(pf["max_output_bytes"], 16_384);
+
+    let mut sched: ImSchedule = serde_json::from_value(preview["schedule"].clone()).unwrap();
+    apply_schedule_patch(
+        &mut sched,
+        &json!({
+            "preflight": { "script_text": "echo hi", "timeout_ms": 10000 }
+        }),
+    );
+    assert_eq!(
+        sched
+            .manager
+            .as_ref()
+            .unwrap()
+            .preflight
+            .as_ref()
+            .unwrap()
+            .script_text
+            .as_deref(),
+        Some("echo hi")
+    );
+    apply_schedule_patch(
+        &mut sched,
+        &json!({
+            "checkCwd": "/tmp",
+            "checkTimeoutMs": null,
+            "checkMaxOutputBytes": 8192
+        }),
+    );
+    {
+        let pf = sched.manager.as_ref().unwrap().preflight.as_ref().unwrap();
+        assert_eq!(pf.cwd.as_deref(), Some("/tmp"));
+        assert!(pf.timeout_ms.is_none());
+        assert_eq!(pf.max_output_bytes, Some(8192));
+    }
+    apply_schedule_patch(
+        &mut sched,
+        &json!({
+            "checkCwd": "",
+            "checkTimeoutSecs": null,
+            "checkMaxOutputBytes": null
+        }),
+    );
+    {
+        let pf = sched.manager.as_ref().unwrap().preflight.as_ref().unwrap();
+        assert!(pf.cwd.is_none());
+        assert!(pf.max_output_bytes.is_none());
+    }
+    apply_schedule_patch(&mut sched, &json!({ "checkCmd": "" }));
+    assert!(sched.manager.as_ref().unwrap().preflight.is_none());
+
+    apply_schedule_patch(&mut sched, &json!({ "checkScriptFile": "/tmp/a.sh" }));
+    assert!(sched.manager.as_ref().unwrap().preflight.is_some());
+    apply_schedule_patch(&mut sched, &json!({ "checkScriptFile": "" }));
+    assert!(sched.manager.as_ref().unwrap().preflight.is_none());
+
+    apply_schedule_patch(
+        &mut sched,
+        &json!({ "preflight": { "script_text": "echo x" } }),
+    );
+    apply_schedule_patch(&mut sched, &json!({ "preflight": null }));
+    assert!(sched.manager.as_ref().unwrap().preflight.is_none());
+
+    let mut stdout_fail = sched.clone();
+    stdout_fail.manager.as_mut().unwrap().preflight =
+        Some(crate::im_gateway::SchedulePreflightCheck {
+            script_text: Some(format!(
+                "{py} -c \"import sys; print('stdout fail reason'); sys.exit(4)\""
+            )),
+            ..Default::default()
+        });
+    let r1 = super::schedule_exec::execute_manager_schedule_once(
+        &service,
+        &stdout_fail,
+        "r-stdout-fail".to_string(),
+        crate::im_gateway::types::TriggerSource::ManualRun,
+        false,
+        None,
+    )
+    .await;
+    assert_eq!(r1.status, crate::im_gateway::types::TaskRunStatus::Failed);
+    assert!(r1
+        .error
+        .as_deref()
+        .unwrap_or("")
+        .contains("stdout fail reason"));
+
+    let mut quiet_fail = sched.clone();
+    quiet_fail.manager.as_mut().unwrap().preflight =
+        Some(crate::im_gateway::SchedulePreflightCheck {
+            script_text: Some(format!("{py} -c \"import sys; sys.exit(5)\"")),
+            ..Default::default()
+        });
+    let r2 = super::schedule_exec::execute_manager_schedule_once(
+        &service,
+        &quiet_fail,
+        "r-quiet-fail".to_string(),
+        crate::im_gateway::types::TriggerSource::ManualRun,
+        false,
+        None,
+    )
+    .await;
+    assert_eq!(r2.status, crate::im_gateway::types::TaskRunStatus::Failed);
+    assert_eq!(
+        r2.error.as_deref(),
+        Some("preflight check failed with exit code 5")
+    );
+
+    let mut script_sched: ImSchedule = serde_json::from_value(json!({
+        "id": "script-patch-1",
+        "name": "Script Patch",
+        "message_channel": {
+            "provider_id": "feishu-patch",
+            "target_id": "owner",
+            "target_mode": "owner"
+        },
+        "trigger": { "type": "interval", "every_ms": 60_000 },
+        "task_type": "script",
+        "script": { "script_text": "echo hi", "delivery_mode": "auto" }
+    }))
+    .unwrap();
+    apply_schedule_patch(
+        &mut script_sched,
+        &json!({
+            "script": {
+                "script_file": "/tmp/run.sh",
+                "cwd": "/tmp",
+                "env": { "FOO": "bar" }
+            }
+        }),
+    );
+    assert_eq!(
+        script_sched.script.script_file.as_deref(),
+        Some("/tmp/run.sh")
+    );
+    assert_eq!(script_sched.script.cwd.as_deref(), Some("/tmp"));
+    assert_eq!(
+        script_sched.script.env.get("FOO").map(String::as_str),
+        Some("bar")
+    );
+    apply_schedule_patch(&mut script_sched, &json!({ "delivery_mode": null }));
+    assert!(script_sched.script.delivery_mode.is_none());
+    apply_schedule_patch(&mut script_sched, &json!({ "script": "not-an-object" }));
+
+    let webhook_provider = ImProviderConfig {
+        id: "webhook-1".to_string(),
+        provider_type: ImProviderType::Webhook,
+        display_name: "Webhook".to_string(),
+        enabled: true,
+        base_url: Some(format!("{feishu_url}/webhook")),
+        app_id: None,
+        secret_ref: None,
+        owner_open_id: Some("owner-1".to_string()),
+        event_connection_enabled: false,
+        event_types: Vec::new(),
+        agent_config: None,
+        created_at: 1,
+        updated_at: 1,
+    };
+    service.provider_store.add(webhook_provider).unwrap();
+    let mut wh_sched = script_sched.clone();
+    wh_sched.id = "wh-script".to_string();
+    wh_sched.message_channel.as_mut().unwrap().provider_id = "webhook-1".to_string();
+    wh_sched.script.delivery_mode = Some(crate::im_gateway::ManagerScheduleDeliveryMode::Auto);
+    let mut wh_run = crate::im_gateway::types::ImTaskRun {
+        run_id: "r-wh".to_string(),
+        trigger_source: crate::im_gateway::types::TriggerSource::ManualRun,
+        route_id: None,
+        schedule_id: Some(wh_sched.id.clone()),
+        provider_id: Some("webhook-1".to_string()),
+        target_id: Some("owner".to_string()),
+        status: crate::im_gateway::types::TaskRunStatus::Success,
+        started_at: 1,
+        ended_at: Some(2),
+        duration_ms: Some(1),
+        exit_code: Some(0),
+        input_preview: None,
+        stdout_preview: Some("webhook alert text".to_string()),
+        stderr_preview: None,
+        stdout_digest: None,
+        stderr_digest: None,
+        error: None,
+        task_type: Some(ScheduleTaskType::Script),
+        runner_id: None,
+        agent_final_response: None,
+        agent_tool_calls: Vec::new(),
+        agent_plan_steps: None,
+        delivery_status: None,
+        misfired: None,
+        scheduled_for_at: None,
+    };
+    service.run_store.add(wh_run.clone()).unwrap();
+    super::super::schedules::send_schedule_run_notification(&service, &wh_sched, &mut wh_run).await;
+    assert!(wh_run.delivery_status.is_some());
+
+    wh_sched.message_channel = None;
+    super::super::schedules::send_schedule_run_notification(&service, &wh_sched, &mut wh_run).await;
+
+    server_task.abort();
+    feishu_task.abort();
+}
+
+#[tokio::test]
+async fn delivery_mode_on_failure_only_is_silent_on_success_and_alerts_on_failure_for_script_and_manager(
+) {
+    let _guard = env_lock().lock().await;
+    let temp = tempfile::tempdir().expect("temp dir");
+    let _data_dir_guard = crate::test_env::BifrostDataDirGuard::set(temp.path());
+    let _exec_mode_guard = ScopedEnvVar::set("BIFROST_IM_GATEWAY_EXECUTION_MODE", "inline");
+    let _loopback_guard = ScopedEnvVar::set("BIFROST_E2E_ALLOW_FEISHU_LOOPBACK_BASE_URL", "1");
+
+    let (feishu_url, feishu_calls, feishu_task) = spawn_fake_feishu().await;
+    let service = Arc::new(ImGatewayService::new_with_agent_proxy_port(
+        temp.path(),
+        Some(18893),
+    ));
+    let provider = make_feishu_provider("feishu-ofo", &feishu_url, ImProviderAgentMode::Manager);
+    service.provider_store.add(provider).unwrap();
+
+    configure_mock_runner(
+        &service,
+        "mock-ofo",
+        r#"import json, sys
+text = sys.stdin.buffer.read().decode("utf-8", errors="replace")
+if "FAIL_MGR" in text:
+    sys.exit(3)
+assert "on_failure_only" in text
+sys.stdout.buffer.write((json.dumps({"type": "assistant_final", "content": "All healthy with verbose details"}) + "\n").encode("utf-8"))
+"#,
+    );
+
+    let (addr, server_task) = spawn_test_server(Arc::clone(&service)).await;
+    let py = test_python_executable();
+
+    // 1. Script schedule with delivery_mode = on_failure_only
+    let (status, script_created) = http_json(
+        addr,
+        "POST",
+        "/_bifrost/api/im-gateway/schedules",
+        Some(json!({
+            "name": "Nightly Backup Script",
+            "message_channel": {
+                "provider_id": "feishu-ofo",
+                "target_id": "owner",
+                "target_mode": "owner"
+            },
+            "trigger": { "type": "interval", "every_ms": 60_000 },
+            "task_type": "script",
+            "script": {
+                "script_text": format!("{py} -c \"print('Backup completed: 120 files archived')\""),
+                "delivery_mode": "on_failure_only"
+            }
+        })),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "body={script_created}");
+    let script_id = script_created["id"].as_str().unwrap().to_string();
+
+    // Script success with non-empty stdout -> silent (0 IM messages!)
+    let (status, script_ok_run) = http_json(
+        addr,
+        "POST",
+        &format!("/_bifrost/api/im-gateway/schedules/{script_id}/run"),
+        Some(json!({})),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(script_ok_run["status"], "success");
+    assert_eq!(script_ok_run["delivery_status"], "silent_on_success");
+    assert!(
+        feishu_calls.lock().is_empty(),
+        "script on_failure_only must stay silent on success even with stdout"
+    );
+
+    // Script failure -> delivers failure alert!
+    let (status, _) = http_json(
+        addr,
+        "PATCH",
+        &format!("/_bifrost/api/im-gateway/schedules/{script_id}"),
+        Some(json!({
+            "script": {
+                "script_text": format!("{py} -c \"import sys; sys.stderr.write('disk full\\n'); sys.exit(1)\"")
+            }
+        })),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, script_fail_run) = http_json(
+        addr,
+        "POST",
+        &format!("/_bifrost/api/im-gateway/schedules/{script_id}/run"),
+        Some(json!({})),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(script_fail_run["status"], "failed");
+    assert_eq!(script_fail_run["delivery_status"], "delivered");
+    let logs_after_script_fail = service.message_log_store.list();
+    assert_eq!(logs_after_script_fail.len(), 1);
+    assert!(logs_after_script_fail[0]
+        .content
+        .as_deref()
+        .unwrap_or("")
+        .contains("disk full"));
+
+    // 2. Manager schedule with deliveryMode = on_failure_only
+    let (status, mgr_created) = http_json(
+        addr,
+        "POST",
+        "/_bifrost/api/im-gateway/manager/schedules",
+        Some(json!({
+            "name": "Silent-On-Success Manager Check",
+            "providerId": "feishu-ofo",
+            "trigger": { "type": "interval", "every_ms": 120_000 },
+            "prompt": "Run background audit",
+            "sessionMode": "isolated_manager",
+            "deliveryMode": "on_failure_only",
+            "runnerId": "mock-ofo"
+        })),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "body={mgr_created}");
+    let mgr_id = mgr_created["schedule"]["id"].as_str().unwrap().to_string();
+
+    // Manager success with verbose reply -> silent (0 extra IM messages!)
+    let msg_count_before_mgr_ok = service.message_log_store.list().len();
+    let (status, mgr_ok_run) = http_json(
+        addr,
+        "POST",
+        &format!("/_bifrost/api/im-gateway/manager/schedules/{mgr_id}/run"),
+        Some(json!({})),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "body={mgr_ok_run}");
+    assert_eq!(mgr_ok_run["run"]["status"], "success");
+    assert_eq!(mgr_ok_run["run"]["delivery_status"], "silent_on_success");
+    assert_eq!(
+        service.message_log_store.list().len(),
+        msg_count_before_mgr_ok,
+        "manager on_failure_only must stay silent on success"
+    );
+
+    // Manager failure -> delivers failure alert!
+    let (status, _) = http_json(
+        addr,
+        "PATCH",
+        &format!("/_bifrost/api/im-gateway/manager/schedules/{mgr_id}"),
+        Some(json!({ "prompt": "FAIL_MGR" })),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, mgr_fail_run) = http_json(
+        addr,
+        "POST",
+        &format!("/_bifrost/api/im-gateway/manager/schedules/{mgr_id}/run"),
+        Some(json!({})),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(mgr_fail_run["run"]["status"], "failed");
+    assert_eq!(mgr_fail_run["run"]["delivery_status"], "delivered");
+    assert_eq!(
+        service.message_log_store.list().len(),
+        msg_count_before_mgr_ok + 1
+    );
+
+    // Manager preflight failure under on_failure_only -> delivers failure alert!
+    let (status, _) = http_json(
+        addr,
+        "PATCH",
+        &format!("/_bifrost/api/im-gateway/manager/schedules/{mgr_id}"),
+        Some(json!({
+            "checkCmd": format!("{py} -c \"import sys; sys.stderr.write('preflight broke\\n'); sys.exit(2)\"")
+        })),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, pf_fail_run) = http_json(
+        addr,
+        "POST",
+        &format!("/_bifrost/api/im-gateway/manager/schedules/{mgr_id}/run"),
+        Some(json!({})),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(pf_fail_run["run"]["status"], "failed");
+    assert_eq!(pf_fail_run["run"]["delivery_status"], "delivered");
+    assert_eq!(
+        service.message_log_store.list().len(),
+        msg_count_before_mgr_ok + 2
+    );
+
+    server_task.abort();
+    feishu_task.abort();
+}

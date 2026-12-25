@@ -1374,8 +1374,8 @@ pub struct AgentScheduleUpsertArgs {
     pub keep_isolated_session: bool,
     #[arg(
         long,
-        value_parser = ["auto", "always", "silent"],
-        help = "IM delivery policy: auto (NO_ACTION stays silent), always, or silent"
+        value_parser = ["auto", "always", "on_failure_only", "silent"],
+        help = "IM delivery policy: auto (NO_ACTION stays silent), always, on_failure_only (silent on success), or silent"
     )]
     pub delivery: Option<String>,
     #[arg(
@@ -1404,6 +1404,22 @@ pub struct AgentScheduleUpsertArgs {
     pub effort: Option<String>,
     #[arg(long, value_hint = ValueHint::DirPath, help = "Default target directory hint for spawned workers")]
     pub cwd: Option<PathBuf>,
+    #[arg(
+        long,
+        help = "Inline shell command executed before waking any LLM runner (exit 0 + empty/NO_ACTION skips LLM with 0 tokens)"
+    )]
+    pub check_cmd: Option<String>,
+    #[arg(
+        long,
+        value_hint = ValueHint::FilePath,
+        help = "Script file executed before waking any LLM runner (exit 0 + empty/NO_ACTION skips LLM with 0 tokens)"
+    )]
+    pub check_script_file: Option<PathBuf>,
+    #[arg(
+        long,
+        help = "Preflight check execution timeout in seconds (default: 60)"
+    )]
+    pub check_timeout_secs: Option<u64>,
     #[arg(long, help = "Per-run execution timeout in seconds")]
     pub timeout_secs: Option<u64>,
     #[arg(long, help = "Automatically disable schedule after N total runs")]
@@ -1450,7 +1466,7 @@ pub struct AgentScheduleUpdateArgs {
     pub delay_in: Option<String>,
     #[arg(long, value_parser = ["manager_session", "isolated_manager"])]
     pub session_mode: Option<String>,
-    #[arg(long, value_parser = ["auto", "always", "silent"])]
+    #[arg(long, value_parser = ["auto", "always", "on_failure_only", "silent"])]
     pub delivery: Option<String>,
     #[arg(long, value_parser = ["skip", "coalesce_one"])]
     pub misfire: Option<String>,
@@ -1460,6 +1476,24 @@ pub struct AgentScheduleUpdateArgs {
     pub model: Option<String>,
     #[arg(long, alias = "reasoning-effort")]
     pub effort: Option<String>,
+    #[arg(
+        long,
+        help = "Inline shell command for zero-token preflight check (pass empty string to clear)"
+    )]
+    pub check_cmd: Option<String>,
+    #[arg(
+        long,
+        value_hint = ValueHint::FilePath,
+        help = "Script file for zero-token preflight check"
+    )]
+    pub check_script_file: Option<PathBuf>,
+    #[arg(
+        long,
+        help = "Preflight check execution timeout in seconds (default: 60)"
+    )]
+    pub check_timeout_secs: Option<u64>,
+    #[arg(long, help = "Clear existing zero-token preflight check configuration")]
+    pub clear_check: bool,
     #[arg(long)]
     pub timeout_secs: Option<u64>,
     #[arg(long)]
