@@ -650,6 +650,7 @@ fn find_file_named(root: &Path, file_name: &str) -> Option<PathBuf> {
     None
 }
 
+#[cfg(any(target_os = "macos", target_os = "windows", test))]
 pub(super) fn sanitize_relaunch_desktop_command(command: &mut Command) {
     command
         .env_remove(bifrost_core::EXTERNAL_CLI_WORKER_ENV)
