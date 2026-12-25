@@ -1,6 +1,6 @@
 # Remote Computer Use & Browser Use 设计方案
 
-> 状态：开发中 | 更新时间：2026-12-24
+> 状态：开发中 | 更新时间：2026-12-25
 
 ## 1. 背景与目标
 
@@ -77,9 +77,9 @@ crates/bifrost-automation/src/
    - `CommandKind::BrowserUse`（`"browser.use"`）
    - 两者在 Executor 中均支持 `command = "repl"` 与 `command = "repl_docs"`：调用 `AutomationManager::execute_repl` / `AutomationManager::repl_docs` 时同时传入当前 Grant 的正交双权限（`command.computer_use` 与 `command.browser_use`），无需修改任何 Relay 协议即可在单次 E2EE 脚本中无缝编排 `computer.*` 与 `browser.*`。
 3. **Target 本地 Admin API（`/api/remote-invoke/automation/*`）**：
-   - `GET /api/remote-invoke/automation/status`：返回系统权限体检报告、运行载体、浏览器就绪状态、当前配置、每应用持久化审批快照（`approvals: { always, session, denied, pending }`）、是否应显示引导弹窗、紧急中止与接管状态。
+   - `GET /api/remote-invoke/automation/status`：返回系统权限体检报告（macOS 通过 `AXIsProcessTrusted`、`CGPreflightScreenCaptureAccess` 与 CoreServices `AEDeterminePermissionToAutomateTarget(..., com.apple.systemevents, askUserIfNeeded=false)` 实时探测三项 TCC 状态）、运行载体、Helper TCC 状态（含 `cua_helper.automation_permission`）、浏览器就绪状态、当前配置、每应用持久化审批快照（`approvals: { always, session, denied, pending }`）、是否应显示引导弹窗、紧急中止与接管状态。
    - `GET /api/remote-invoke/automation/config` / `PUT /api/remote-invoke/automation/config`：读写本机自动化策略（含 `browser_use.origin_policies` 与 `browser_use.download_dir`）与引导状态。
-   - `POST /api/remote-invoke/automation/permissions/open`：打开对应系统隐私设置页（如 `accessibility` / `screen_recording` / `automation`）。
+   - `POST /api/remote-invoke/automation/permissions/open`：支持 `{ permission_id, target?: "local" | "helper" }`，在打开对应系统隐私设置页前触发对应 macOS 原生授权/注册（`accessibility` 调用 `AXIsProcessTrustedWithOptions({ kAXTrustedCheckOptionPrompt: true })`、`screen_recording` 调用 `CGRequestScreenCaptureAccess()` 并执行一次 1x1 `CGWindowListCreateImage` 探针后立即 `CGImageRelease` 以在 macOS 15/26 写入系统设置列表、`automation` 调用 `AEDeterminePermissionToAutomateTarget(..., askUserIfNeeded=true)` 并在 `-600 procNotFound` 时后台静默拉起 `com.apple.systemevents` 重试）；同时 `desktop/src-tauri/Info.plist` 声明 `NSAppleEventsUsageDescription` 与 `NSScreenCaptureUsageDescription` 供 Tauri v2 自动合入 `Bifrost.app/Contents/Info.plist`；当 `Bifrost Computer Use.app` 载体运行中时，默认打开设置还会先向载体最佳努力转发 `permissions.request` RPC，`target="helper"` 则直接转发 `permissions.open` RPC 到载体进程。
    - `POST /api/remote-invoke/automation/abort`：触发/重置紧急中止开关，立即阻断正在进行的远端操控。
    - `POST /api/remote-invoke/automation/approvals`：设置每应用审批决策（`{ "app": "<name|bundle_id>", "decision": "always" | "session" | "deny" | "clear" }`），并转发至 `approve_app` / `deny_app` / `clear_app_approval`，自动从 `approvals.pending` 清除待审条目。
    - `POST /api/remote-invoke/automation/computer` / `POST /api/remote-invoke/automation/browser`：供本机 WebUI 自检、本机 CLI `--local` 与 MCP 本地模式调用。
@@ -149,9 +149,9 @@ crates/bifrost-automation/src/
 
 ### 2.5 WebUI 启动引导与设置页（`web/`）
 
-- `web/src/api/remoteInvoke.ts`：扩展 `ComputerUseScope`、`BrowserUseScope`、`AppApprovalsSnapshot`（含 `pending?: string[]`）、`BrowserOriginPolicy`、`ComputerUseConfig`、`BrowserUseConfig`（含 `origin_policies` 与 `download_dir`）、`AbortStatus`、`CuaHelperStatus`、`AutomationReplRequest`、`AutomationStatusReport.approvals` 与 `setAutomationAppApproval`、`getCuaHelperStatus`、`installCuaHelperApp`、`launchCuaHelperApp`、`runAutomationRepl` 等自动化 API。
-- `web/src/pages/Settings/tabs/AutomationPanel.tsx`：独立的 Computer Use & Browser Use 配置与权限体检面板（含接管态醒目告警横幅、**`Bifrost Computer Use.app` Helper (TCC + Overlay) 状态卡与一键 `Install & Launch Helper App` 按钮**、**实时 `Pending App Approval Requests` 双主题警告卡片（支持一键 `Approve Always` / `Approve Session` / `Deny` 并即时刷新）**、在开启 `require_app_approval` 或 `takeover_active` 时每 4 秒静默轮询 `getAutomationStatus()` 不覆盖未保存表单、Esc 监听状态徽章、一键打开系统设置、刷新体检、紧急停止开关、App 放行/阻止列表、Per-App Approvals 管理卡片、速率限制/稳定等待/高危快捷键/按应用审批/物理 Esc 策略控件、受管浏览器启动与探测），严格遵守亮/暗双主题 Ant Design token 与 CSS 变量。
-- `web/src/components/AutomationOnboardingModal.tsx`：首次启动/权限未就绪时的非阻塞引导弹窗，在 Step 1 中内置 **`Bifrost Computer Use.app` Helper (TCC + Overlay)** 状态行与一键安装启动按钮，支持逐项查看状态、一键打开系统设置、暂不提醒/不再提示，严格双主题兼容。
+- `web/src/api/remoteInvoke.ts`：扩展 `ComputerUseScope`、`BrowserUseScope`、`PermissionTarget`、`AppApprovalsSnapshot`（含 `pending?: string[]`）、`BrowserOriginPolicy`、`ComputerUseConfig`、`BrowserUseConfig`（含 `origin_policies` 与 `download_dir`）、`AbortStatus`、`CuaHelperStatus`（含 `automation_permission`）、`AutomationReplRequest`、`AutomationStatusReport.approvals` 与 `setAutomationAppApproval`、`openAutomationPermission(id, target?)`、`getCuaHelperStatus`、`installCuaHelperApp`、`launchCuaHelperApp`、`runAutomationRepl` 等自动化 API。
+- `web/src/pages/Settings/tabs/AutomationPanel.tsx`：独立的 Computer Use & Browser Use 配置与权限体检面板（含接管态醒目告警横幅、**`Bifrost Computer Use.app` Helper (TCC + Overlay) 状态卡（展示 Accessibility / Screen Recording / Automation 三项 TCC 实时状态，运行中支持逐项转发授权）与一键 `Install & Launch Helper App` 按钮**、点击 `Authorize` 后立即刷新并短轮询（同时监听窗口回到焦点）自动收敛徽章到 `Granted` 且不覆盖未保存表单、**实时 `Pending App Approval Requests` 双主题警告卡片（支持一键 `Approve Always` / `Approve Session` / `Deny` 并即时刷新）**、在开启 `require_app_approval` 或 `takeover_active` 时每 4 秒静默轮询 `getAutomationStatus()` 不覆盖未保存表单、Esc 监听状态徽章、一键打开系统设置、刷新体检、紧急停止开关、App 放行/阻止列表、Per-App Approvals 管理卡片、速率限制/稳定等待/高危快捷键/按应用审批/物理 Esc 策略控件、受管浏览器启动与探测），严格遵守亮/暗双主题 Ant Design token 与 CSS 变量。
+- `web/src/components/AutomationOnboardingModal.tsx`：首次启动/权限未就绪时的非阻塞引导弹窗，在 Step 1 中内置 **`Bifrost Computer Use.app` Helper (TCC + Overlay)** 状态行（含 Accessibility / Screen Recording / Automation 三项 TCC 状态与运行态逐项授权转发）与一键安装启动按钮，支持点击 `Authorize` 后立即刷新并短轮询自动更新状态、暂不提醒/不再提示，严格双主题兼容。
 - `web/src/pages/Settings/tabs/RemoteInvokeTab.tsx` 与配对审批组件：挂接 `AutomationPanel` 并在 Grant 审批/编辑中支持配置 `computer_use` 与 `browser_use` 权限。
 
 ### 2.6 P2 延期规划（明确边界）

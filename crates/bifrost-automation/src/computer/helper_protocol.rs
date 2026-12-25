@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::config::{AutomationConfig, AutomationError, Result};
+use crate::permissions::{require_permission_settings_url, PermissionState};
 
 pub const CUA_HELPER_APP_NAME: &str = "Bifrost Computer Use.app";
 pub const CUA_HELPER_EXECUTABLE_NAME: &str = "BifrostComputerUse";
@@ -16,6 +17,11 @@ const CONNECT_TIMEOUT: Duration = Duration::from_millis(300);
 const WRITE_TIMEOUT: Duration = Duration::from_millis(500);
 const OVERLAY_READ_TIMEOUT: Duration = Duration::from_millis(300);
 const CUA_READ_TIMEOUT: Duration = Duration::from_secs(15);
+const PERMISSION_READ_TIMEOUT: Duration = Duration::from_secs(30);
+
+fn default_unknown_permission_state() -> PermissionState {
+    PermissionState::Unknown
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CuaHelperEndpoint {
@@ -25,6 +31,8 @@ pub struct CuaHelperEndpoint {
     pub bundle_id: String,
     pub accessibility_trusted: bool,
     pub screen_recording_granted: bool,
+    #[serde(default = "default_unknown_permission_state")]
+    pub automation_permission: PermissionState,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -37,6 +45,8 @@ pub struct CuaHelperStatus {
     pub pid: Option<u32>,
     pub accessibility_trusted: bool,
     pub screen_recording_granted: bool,
+    #[serde(default = "default_unknown_permission_state")]
+    pub automation_permission: PermissionState,
     pub overlay_available: bool,
 }
 
@@ -482,6 +492,22 @@ impl CuaHelperClient {
         self.call_overlay("abort.reset", json!({}))
     }
 
+    pub fn request_permission_consent(&self, permission_id: &str) -> Result<Value> {
+        self.call_with_timeout(
+            "permissions.request",
+            json!({ "permission_id": permission_id }),
+            PERMISSION_READ_TIMEOUT,
+        )
+    }
+
+    pub fn open_permission_settings(&self, permission_id: &str) -> Result<Value> {
+        self.call_with_timeout(
+            "permissions.open",
+            json!({ "permission_id": permission_id }),
+            PERMISSION_READ_TIMEOUT,
+        )
+    }
+
     pub fn shutdown(&self) -> Result<Value> {
         self.call_overlay("shutdown", json!({}))
     }
@@ -547,6 +573,11 @@ pub fn probe_cua_helper_status_with_path(
                 .get("screen_recording_granted")
                 .and_then(Value::as_bool)
                 .unwrap_or(client.endpoint.screen_recording_granted);
+            let automation_permission = ping
+                .get("automation_permission")
+                .cloned()
+                .and_then(|v| serde_json::from_value::<PermissionState>(v).ok())
+                .unwrap_or(client.endpoint.automation_permission);
             return CuaHelperStatus {
                 installed,
                 app_path,
@@ -556,6 +587,7 @@ pub fn probe_cua_helper_status_with_path(
                 pid,
                 accessibility_trusted: ax,
                 screen_recording_granted: sr,
+                automation_permission,
                 overlay_available: true,
             };
         }
@@ -570,6 +602,7 @@ pub fn probe_cua_helper_status_with_path(
         pid: None,
         accessibility_trusted: false,
         screen_recording_granted: false,
+        automation_permission: PermissionState::Unknown,
         overlay_available: false,
     }
 }
@@ -577,6 +610,37 @@ pub fn probe_cua_helper_status_with_path(
 pub fn probe_cua_helper_status(data_dir: &Path) -> CuaHelperStatus {
     let installed = find_installed_cua_helper_app(data_dir);
     probe_cua_helper_status_with_path(data_dir, installed)
+}
+
+/// Best-effort forwards a macOS TCC permission registration/consent request
+/// (`permissions.request`) to a running `Bifrost Computer Use.app` helper without opening a
+/// duplicate System Settings window. Returns `true` if a live helper handled the request.
+pub fn try_request_cua_helper_permission_consent(data_dir: &Path, permission_id: &str) -> bool {
+    if require_permission_settings_url(permission_id).is_err() {
+        return false;
+    }
+    let Some(client) = CuaHelperClient::connect(data_dir) else {
+        return false;
+    };
+    client.request_permission_consent(permission_id).is_ok()
+}
+
+/// Forwards a macOS TCC permission consent/settings request to the running
+/// `Bifrost Computer Use.app` helper so the consent dialog and System Settings entry
+/// bind to `com.bifrost.computer-use`.
+pub fn open_cua_helper_permission_settings(data_dir: &Path, permission_id: &str) -> Result<String> {
+    let url = require_permission_settings_url(permission_id)?;
+    let client = CuaHelperClient::connect(data_dir).ok_or_else(|| {
+        AutomationError::NotFound(format!(
+            "{CUA_HELPER_APP_NAME} helper is not running; install and launch it first"
+        ))
+    })?;
+    let resp = client.open_permission_settings(permission_id)?;
+    Ok(resp
+        .get("opened_url")
+        .and_then(Value::as_str)
+        .unwrap_or(url)
+        .to_string())
 }
 
 /// Decides whether `op` should be delegated to the running `Bifrost Computer Use.app` helper
@@ -684,9 +748,45 @@ mod tests {
                                     "pid": 4242,
                                     "accessibility_trusted": true,
                                     "screen_recording_granted": true,
+                                    "automation_permission": "granted",
                                     "overlay_visible": true,
                                     "aborted": aborted,
                                 })),
+                                "permissions.request" => {
+                                    let perm_id = req
+                                        .params
+                                        .get("permission_id")
+                                        .and_then(Value::as_str)
+                                        .unwrap_or("");
+                                    match require_permission_settings_url(perm_id) {
+                                        Ok(_) => HelperRpcResponse::ok(json!({
+                                            "permission_id": perm_id,
+                                            "accessibility_trusted": true,
+                                            "screen_recording_granted": true,
+                                            "automation_permission": "granted",
+                                        })),
+                                        Err(err) => {
+                                            HelperRpcResponse::err(encode_helper_error(&err))
+                                        }
+                                    }
+                                }
+                                "permissions.open" => {
+                                    let perm_id = req
+                                        .params
+                                        .get("permission_id")
+                                        .and_then(Value::as_str)
+                                        .unwrap_or("");
+                                    match require_permission_settings_url(perm_id) {
+                                        Ok(url) => HelperRpcResponse::ok(json!({
+                                            "permission_id": perm_id,
+                                            "opened_url": url,
+                                            "automation_permission": "granted",
+                                        })),
+                                        Err(err) => {
+                                            HelperRpcResponse::err(encode_helper_error(&err))
+                                        }
+                                    }
+                                }
                                 "overlay.show"
                                 | "overlay.hide"
                                 | "overlay.cursor_move"
@@ -838,6 +938,7 @@ mod tests {
             bundle_id: CUA_HELPER_BUNDLE_ID.to_string(),
             accessibility_trusted: true,
             screen_recording_granted: true,
+            automation_permission: PermissionState::Granted,
         };
         let ep_path = write_cua_helper_endpoint(dir.path(), &ep).expect("write endpoint");
         assert!(ep_path.is_file());
@@ -880,13 +981,43 @@ mod tests {
         assert!(!client.poll_abort().unwrap());
         assert_eq!(client.reset_abort().unwrap()["aborted"], false);
 
-        // Probe status detects live running helper.
+        // Probe status detects live running helper including automation permission.
         let live_status = probe_cua_helper_status(dir.path());
         assert!(live_status.running);
         assert_eq!(live_status.pid, Some(4242));
         assert!(live_status.accessibility_trusted);
         assert!(live_status.screen_recording_granted);
+        assert_eq!(live_status.automation_permission, PermissionState::Granted);
         assert!(live_status.overlay_available);
+
+        // Permission request & open forwarding to live helper succeed and validate permission IDs.
+        assert!(try_request_cua_helper_permission_consent(
+            dir.path(),
+            "screen_recording"
+        ));
+        assert!(!try_request_cua_helper_permission_consent(
+            dir.path(),
+            "bogus"
+        ));
+        let opened_auto = open_cua_helper_permission_settings(dir.path(), "automation")
+            .expect("forward automation permission");
+        assert!(opened_auto.contains("Privacy_Automation"));
+        assert!(matches!(
+            open_cua_helper_permission_settings(dir.path(), "bogus"),
+            Err(AutomationError::InvalidArgument(_))
+        ));
+
+        // Legacy endpoint JSON without automation_permission deserializes as Unknown.
+        let legacy_ep: CuaHelperEndpoint = serde_json::from_value(json!({
+            "port": port,
+            "token": "legacy",
+            "pid": 100,
+            "bundle_id": CUA_HELPER_BUNDLE_ID,
+            "accessibility_trusted": true,
+            "screen_recording_granted": false,
+        }))
+        .expect("legacy endpoint deser");
+        assert_eq!(legacy_ep.automation_permission, PermissionState::Unknown);
 
         // Invalid token is rejected.
         let bad_client = CuaHelperClient::from_endpoint(CuaHelperEndpoint {
@@ -900,10 +1031,22 @@ mod tests {
         stop.store(true, Ordering::SeqCst);
         let _ = handle.join();
 
-        // Unreachable endpoint returns None on connect and non-running on probe.
+        // Unreachable endpoint returns None on connect, false on best-effort consent, NotFound on permission forward, and non-running on probe.
         assert!(CuaHelperClient::connect(dir.path()).is_none());
+        assert!(!try_request_cua_helper_permission_consent(
+            dir.path(),
+            "automation"
+        ));
+        assert!(matches!(
+            open_cua_helper_permission_settings(dir.path(), "automation"),
+            Err(AutomationError::NotFound(_))
+        ));
         let stopped_status = probe_cua_helper_status(dir.path());
         assert!(!stopped_status.running);
+        assert_eq!(
+            stopped_status.automation_permission,
+            PermissionState::Unknown
+        );
         assert!(!stopped_status.overlay_available);
 
         // Empty token / zero port endpoint is rejected without connecting.
@@ -916,6 +1059,7 @@ mod tests {
                 bundle_id: CUA_HELPER_BUNDLE_ID.to_string(),
                 accessibility_trusted: false,
                 screen_recording_granted: false,
+                automation_permission: PermissionState::Unknown,
             },
         )
         .unwrap();
@@ -1037,6 +1181,7 @@ mod tests {
             bundle_id: CUA_HELPER_BUNDLE_ID.into(),
             accessibility_trusted: false,
             screen_recording_granted: false,
+            automation_permission: PermissionState::Unknown,
         });
         assert!(eof_client.ping().is_err());
         let _ = eof_thread.join();
@@ -1049,6 +1194,7 @@ mod tests {
             bundle_id: CUA_HELPER_BUNDLE_ID.into(),
             accessibility_trusted: false,
             screen_recording_granted: false,
+            automation_permission: PermissionState::Unknown,
         });
         assert!(dead_client.ping().is_err());
 
@@ -1067,6 +1213,7 @@ mod tests {
                 bundle_id: CUA_HELPER_BUNDLE_ID.into(),
                 accessibility_trusted: true,
                 screen_recording_granted: true,
+                automation_permission: PermissionState::Granted,
             },
         )
         .unwrap();

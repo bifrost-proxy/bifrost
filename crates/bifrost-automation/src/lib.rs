@@ -34,6 +34,18 @@ pub struct AutomationStatusReport {
     pub should_prompt_onboarding: bool,
     #[serde(default)]
     pub approvals: AppApprovalsSnapshot,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cua_helper: Option<computer::CuaHelperStatus>,
+}
+
+#[cfg(target_os = "macos")]
+fn probe_platform_cua_helper(data_dir: &Path) -> Option<computer::CuaHelperStatus> {
+    Some(computer::helper_protocol::probe_cua_helper_status(data_dir))
+}
+
+#[cfg(not(target_os = "macos"))]
+fn probe_platform_cua_helper(_data_dir: &Path) -> Option<computer::CuaHelperStatus> {
+    None
 }
 
 pub struct AutomationManager {
@@ -171,7 +183,33 @@ impl AutomationManager {
     }
 
     pub fn open_permission_settings(&self, permission_id: &str) -> Result<String> {
-        open_system_permission_settings(permission_id)
+        self.open_permission_settings_for_target(permission_id, None)
+    }
+
+    pub fn open_permission_settings_for_target(
+        &self,
+        permission_id: &str,
+        target: Option<&str>,
+    ) -> Result<String> {
+        match target.map(str::trim).filter(|s| !s.is_empty()) {
+            None | Some("local") | Some("carrier") => {
+                // Best-effort register permission inside the running Bifrost Computer Use.app
+                // helper before running local consent + opening System Settings so both apps
+                // appear automatically in macOS System Settings -> Privacy & Security.
+                let _ = computer::helper_protocol::try_request_cua_helper_permission_consent(
+                    &self.data_dir,
+                    permission_id,
+                );
+                open_system_permission_settings(permission_id)
+            }
+            Some("helper") => computer::helper_protocol::open_cua_helper_permission_settings(
+                &self.data_dir,
+                permission_id,
+            ),
+            Some(other) => Err(config::AutomationError::InvalidArgument(format!(
+                "unknown permission target '{other}' (expected 'local' or 'helper')"
+            ))),
+        }
     }
 
     pub fn install_local_extension(&self, bifrost_exe: &Path) -> Result<serde_json::Value> {
@@ -245,6 +283,8 @@ impl AutomationManager {
             && !cfg.onboarding.dismissed
             && (needs_computer_perm || needs_browser);
 
+        let cua_helper = probe_platform_cua_helper(&self.data_dir);
+
         AutomationStatusReport {
             permissions,
             browser,
@@ -252,6 +292,7 @@ impl AutomationManager {
             abort,
             should_prompt_onboarding,
             approvals: self.approvals.snapshot(),
+            cua_helper,
         }
     }
 
@@ -405,13 +446,30 @@ mod tests {
         assert!(!mgr.abort_status().aborted);
 
         {
+            let _dry_lock = permissions::DRY_RUN_OPEN_LOCK.lock();
             let _dry = ScopedEnvVar::set("BIFROST_AUTOMATION_DRY_RUN_OPEN", "1");
             let url = mgr.open_permission_settings("accessibility").unwrap();
             assert!(url.contains("Privacy_Accessibility"));
             let sr = mgr.open_permission_settings("screen_recording").unwrap();
             assert!(sr.contains("Privacy_ScreenCapture"));
+            let auto = mgr
+                .open_permission_settings_for_target("automation", Some("local"))
+                .unwrap();
+            assert!(auto.contains("Privacy_Automation"));
+            let carrier = mgr
+                .open_permission_settings_for_target("automation", Some("carrier"))
+                .unwrap();
+            assert!(carrier.contains("Privacy_Automation"));
             assert!(matches!(
                 mgr.open_permission_settings("invalid_perm_id"),
+                Err(AutomationError::InvalidArgument(_))
+            ));
+            assert!(matches!(
+                mgr.open_permission_settings_for_target("automation", Some("helper")),
+                Err(AutomationError::NotFound(_))
+            ));
+            assert!(matches!(
+                mgr.open_permission_settings_for_target("automation", Some("bogus")),
                 Err(AutomationError::InvalidArgument(_))
             ));
         }
@@ -435,6 +493,7 @@ mod tests {
             "BIFROST_NATIVE_MESSAGING_DIR_OVERRIDE",
             native_hosts.as_os_str(),
         );
+        let _dry_lock = permissions::DRY_RUN_OPEN_LOCK.lock();
         let _dry_guard = ScopedEnvVar::set("BIFROST_AUTOMATION_DRY_RUN_OPEN", "1");
 
         let mgr = AutomationManager::new(dir.path().to_path_buf(), Some(18888));
@@ -499,5 +558,87 @@ mod tests {
         let cleared = reloaded.clear_app_approval("Terminal");
         assert!(cleared.denied.is_empty());
         assert_eq!(cleared.always, vec!["com.apple.notes"]);
+    }
+
+    #[tokio::test]
+    async fn open_permission_settings_forwards_permissions_request_to_running_helper() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::net::TcpListener;
+        use std::sync::Mutex;
+
+        let _guard = ENV_LOCK.lock().await;
+        let dir = tempdir().unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let seen = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
+        let seen_bg = seen.clone();
+        let token = "mgr-helper-test-tok".to_string();
+        let tok_bg = token.clone();
+
+        let server = std::thread::spawn(move || {
+            for _ in 0..2 {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    break;
+                };
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                    continue;
+                }
+                let req: computer::helper_protocol::HelperRpcRequest =
+                    serde_json::from_str(line.trim()).unwrap();
+                assert_eq!(req.token, tok_bg);
+                let perm = req
+                    .params
+                    .get("permission_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string();
+                seen_bg.lock().unwrap().push((req.method.clone(), perm));
+                let resp = computer::helper_protocol::HelperRpcResponse::ok(json!({
+                    "accessibility_trusted": true,
+                    "screen_recording_granted": true,
+                    "automation_permission": "granted",
+                }));
+                let mut out = serde_json::to_string(&resp).unwrap();
+                out.push('\n');
+                let _ = stream.write_all(out.as_bytes());
+                let _ = stream.flush();
+            }
+        });
+
+        computer::helper_protocol::write_cua_helper_endpoint(
+            dir.path(),
+            &computer::CuaHelperEndpoint {
+                port,
+                token,
+                pid: 4321,
+                bundle_id: computer::helper_protocol::CUA_HELPER_BUNDLE_ID.to_string(),
+                accessibility_trusted: true,
+                screen_recording_granted: false,
+                automation_permission: permissions::PermissionState::Unknown,
+            },
+        )
+        .unwrap();
+
+        let mgr = AutomationManager::new(dir.path().to_path_buf(), None);
+        {
+            let _dry_lock = permissions::DRY_RUN_OPEN_LOCK.lock();
+            let _dry = ScopedEnvVar::set("BIFROST_AUTOMATION_DRY_RUN_OPEN", "1");
+            let url = mgr
+                .open_permission_settings("screen_recording")
+                .expect("open screen_recording with live helper");
+            assert!(url.contains("Privacy_ScreenCapture"));
+        }
+
+        let _ = server.join();
+        let recorded = seen.lock().unwrap();
+        assert_eq!(
+            recorded.as_slice(),
+            &[(
+                "permissions.request".to_string(),
+                "screen_recording".to_string()
+            )]
+        );
     }
 }

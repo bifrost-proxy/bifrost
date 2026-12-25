@@ -1684,9 +1684,11 @@ fn feishu_progress_card_collapses_process_with_inline_current_round_status() {
 
     let finished_card = build_feishu_progress_card(&snapshot, false);
     let elements = finished_card["body"]["elements"].as_array().unwrap();
-    assert_eq!(elements[0]["element_id"], STATUS_PANEL_ELEMENT_ID);
-    assert_eq!(elements[1]["element_id"], PROCESS_PANEL_ELEMENT_ID);
-    assert_eq!(elements[1]["expanded"], false);
+    assert_eq!(elements[0]["element_id"], TITLE_ELEMENT_ID);
+    assert_eq!(elements[0]["tag"], "markdown");
+    assert_eq!(elements[1]["element_id"], STATUS_PANEL_ELEMENT_ID);
+    assert_eq!(elements[2]["element_id"], PROCESS_PANEL_ELEMENT_ID);
+    assert_eq!(elements[2]["expanded"], false);
     assert!(elements
         .iter()
         .all(|element| element["element_id"] != PROCESS_SUMMARY_ELEMENT_ID));
@@ -1713,7 +1715,7 @@ fn feishu_progress_card_collapses_process_with_inline_current_round_status() {
     assert!(!finished_serialized.contains("Pipeline"));
     assert!(!finished_serialized.contains("Loop"));
     assert!(!finished_serialized.contains("工具摘要"));
-    assert!(elements[1].to_string().contains("已完成：exec_command"));
+    assert!(elements[2].to_string().contains("已完成：exec_command"));
 }
 
 #[test]
@@ -1847,17 +1849,24 @@ fn terminal_progress_card_collapses_status_plan_process_and_conclusion() {
 
     let running_card = build_feishu_progress_card(&snapshot, true);
     let running_elements = running_card["body"]["elements"].as_array().unwrap();
-    assert_eq!(running_elements[0]["expanded"], false);
-    assert_eq!(running_elements[1]["element_id"], PLAN_PANEL_ELEMENT_ID);
-    assert_eq!(running_elements[1]["expanded"], true);
+    assert_eq!(running_elements[0]["element_id"], TITLE_ELEMENT_ID);
+    assert_eq!(running_elements[0]["tag"], "markdown");
     assert_eq!(
-        running_elements[2]["element_id"],
+        running_elements[0]["content"],
+        "**Implement terminal layout**"
+    );
+    assert_eq!(running_elements[1]["element_id"], STATUS_PANEL_ELEMENT_ID);
+    assert_eq!(running_elements[1]["expanded"], false);
+    assert_eq!(running_elements[2]["element_id"], PLAN_PANEL_ELEMENT_ID);
+    assert_eq!(running_elements[2]["expanded"], true);
+    assert_eq!(
+        running_elements[3]["element_id"],
         PROCESS_SUMMARY_ELEMENT_ID
     );
-    assert_eq!(running_elements[3]["element_id"], PROCESS_PANEL_ELEMENT_ID);
-    assert_eq!(running_elements[3]["expanded"], false);
-    assert_eq!(running_elements[4]["element_id"], OUTPUT_ELEMENT_ID);
-    assert_eq!(running_elements[4]["tag"], "markdown");
+    assert_eq!(running_elements[4]["element_id"], PROCESS_PANEL_ELEMENT_ID);
+    assert_eq!(running_elements[4]["expanded"], false);
+    assert_eq!(running_elements[5]["element_id"], OUTPUT_ELEMENT_ID);
+    assert_eq!(running_elements[5]["tag"], "markdown");
 
     snapshot.apply_event(AgentTurnProgressEvent::TurnFinished {
         content: "TERMINAL_COLLAPSED_CONCLUSION".to_string(),
@@ -1871,13 +1880,16 @@ fn terminal_progress_card_collapses_status_plan_process_and_conclusion() {
             .map(|element| element["element_id"].as_str().unwrap())
             .collect::<Vec<_>>(),
         vec![
+            TITLE_ELEMENT_ID,
             STATUS_PANEL_ELEMENT_ID,
             PLAN_PANEL_ELEMENT_ID,
             PROCESS_PANEL_ELEMENT_ID,
             OUTPUT_ELEMENT_ID,
         ]
     );
-    for element in elements {
+    assert_eq!(elements[0]["tag"], "markdown");
+    assert_eq!(elements[0]["content"], "**Implement terminal layout**");
+    for element in &elements[1..] {
         assert_eq!(
             element["tag"], "collapsible_panel",
             "terminal section must be collapsible: {element}"
@@ -1887,8 +1899,8 @@ fn terminal_progress_card_collapses_status_plan_process_and_conclusion() {
             "terminal section must default to collapsed: {element}"
         );
     }
-    assert_eq!(elements[3]["header"]["title"]["content"], "最终结论");
-    assert!(serde_json::to_string(&elements[3])
+    assert_eq!(elements[4]["header"]["title"]["content"], "最终结论");
+    assert!(serde_json::to_string(&elements[4])
         .unwrap()
         .contains("TERMINAL_COLLAPSED_CONCLUSION"));
 }
@@ -2631,9 +2643,12 @@ fn feishu_progress_card_uses_json_2_streaming_and_stable_elements() {
         );
     }
     assert!(populated_card.get("header").is_none());
-    assert_eq!(populated_body[0]["element_id"], STATUS_PANEL_ELEMENT_ID);
+    assert_eq!(populated_body[0]["element_id"], TITLE_ELEMENT_ID);
+    assert_eq!(populated_body[0]["tag"], "markdown");
+    assert_eq!(populated_body[0]["content"], "**Build**");
+    assert_eq!(populated_body[1]["element_id"], STATUS_PANEL_ELEMENT_ID);
     assert_eq!(
-        populated_body[1]["header"]["title"]["content"],
+        populated_body[2]["header"]["title"]["content"],
         "任务计划：Run tests"
     );
     assert_eq!(
@@ -4766,4 +4781,133 @@ async fn recall_message_sends_delete_with_tenant_token() {
         .await
         .expect("recall message should succeed");
     assert!(*seen_delete.lock().expect("lock seen delete"));
+}
+
+#[test]
+fn progress_cards_render_top_title_markdown_before_status_panel_in_standard_and_compact_modes() {
+    let mut snapshot = ImAgentProgressSnapshot::new(
+        "mgr-worker:feishu-main:wt_86e11003",
+        "修复飞书 Worker 进度卡片标题 · wt_86e11003 · fix/feishu-worker-card-title",
+    );
+
+    for card in [
+        build_feishu_progress_card(&snapshot, true),
+        build_feishu_compact_progress_card(&snapshot, true),
+    ] {
+        assert!(card.get("header").is_none());
+        let elements = card["body"]["elements"].as_array().unwrap();
+        assert_eq!(elements[0]["element_id"], TITLE_ELEMENT_ID);
+        assert_eq!(elements[0]["tag"], "markdown");
+        assert_eq!(
+            elements[0]["content"],
+            "**修复飞书 Worker 进度卡片标题 · wt_86e11003 · fix/feishu-worker-card-title**"
+        );
+        assert_eq!(elements[1]["element_id"], STATUS_PANEL_ELEMENT_ID);
+    }
+
+    snapshot.apply_event(AgentTurnProgressEvent::TitleUpdated {
+        title: "排查 *重点*\\目录\n多行标题".to_string(),
+    });
+    for card in [
+        build_feishu_progress_card(&snapshot, false),
+        build_feishu_compact_progress_card(&snapshot, false),
+    ] {
+        let elements = card["body"]["elements"].as_array().unwrap();
+        assert_eq!(elements[0]["element_id"], TITLE_ELEMENT_ID);
+        assert_eq!(
+            elements[0]["content"],
+            "**排查 \\*重点\\*\\\\目录 多行标题**"
+        );
+        assert_eq!(elements[1]["element_id"], STATUS_PANEL_ELEMENT_ID);
+    }
+}
+
+#[test]
+fn progress_cards_omit_top_title_for_empty_or_default_placeholder_titles() {
+    let cases = [
+        ImAgentProgressSnapshot::new("s-empty", ""),
+        ImAgentProgressSnapshot::new("s-spaces", "   \n\t  "),
+        ImAgentProgressSnapshot::new("s-default", DEFAULT_CARD_TITLE),
+        ImAgentProgressSnapshot::new("s-default-spaced", "  Bifrost   AI  "),
+        {
+            let mut snap = ImAgentProgressSnapshot::new("s-none", "placeholder");
+            snap.title = None;
+            snap
+        },
+        {
+            let mut snap = ImAgentProgressSnapshot::new("s-blank", "placeholder");
+            snap.title = Some("   ".to_string());
+            snap
+        },
+        {
+            let mut snap = ImAgentProgressSnapshot::new("s-raw-default-spaced", "placeholder");
+            snap.title = Some("  Bifrost   AI  ".to_string());
+            snap
+        },
+    ];
+
+    for snapshot in &cases {
+        for card in [
+            build_feishu_progress_card(snapshot, true),
+            build_feishu_compact_progress_card(snapshot, true),
+        ] {
+            assert!(card.get("header").is_none());
+            let elements = card["body"]["elements"].as_array().unwrap();
+            assert_eq!(elements[0]["element_id"], STATUS_PANEL_ELEMENT_ID);
+            assert!(elements
+                .iter()
+                .all(|element| element["element_id"] != TITLE_ELEMENT_ID));
+        }
+    }
+    assert_eq!(header_title(&cases[0]), DEFAULT_CARD_TITLE);
+    assert_eq!(header_title(&cases[4]), DEFAULT_CARD_TITLE);
+    assert_eq!(header_title(&cases[5]), DEFAULT_CARD_TITLE);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn streaming_session_updates_top_title_element_when_title_changes() {
+    let server = spawn_mock_feishu_progress_server().await;
+    let registry = ImAgentProgressRegistry::new();
+    let provider = mock_feishu_provider(&server.base_url);
+    let target = mock_progress_target();
+
+    let session = registry
+        .start_feishu(
+            "s-title-update",
+            Arc::new(FeishuProvider::new()),
+            provider,
+            target,
+            "",
+        )
+        .await
+        .expect("start feishu card with default placeholder title");
+
+    {
+        let created = server.card_create_payloads.lock().unwrap();
+        assert_eq!(created.len(), 1);
+        let card: serde_json::Value = serde_json::from_str(&created[0]).unwrap();
+        let elements = card["body"]["elements"].as_array().unwrap();
+        assert_eq!(elements[0]["element_id"], STATUS_PANEL_ELEMENT_ID);
+    }
+
+    registry
+        .apply_event(
+            "s-title-update",
+            AgentTurnProgressEvent::TitleUpdated {
+                title: "修复 Worker 标题渲染 · wt_101".to_string(),
+            },
+        )
+        .await;
+
+    {
+        let updates = server.card_update_payloads.lock().unwrap();
+        let latest = updates.last().expect("title change should update card");
+        let card: serde_json::Value = serde_json::from_str(latest).unwrap();
+        let elements = card["body"]["elements"].as_array().unwrap();
+        assert_eq!(elements[0]["element_id"], TITLE_ELEMENT_ID);
+        assert_eq!(elements[0]["content"], "**修复 Worker 标题渲染 · wt_101**");
+        assert_eq!(elements[1]["element_id"], STATUS_PANEL_ELEMENT_ID);
+    }
+
+    let _ = session;
 }

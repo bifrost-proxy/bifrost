@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>NSAppleEventsUsageDescription</key>
+	<string>Bifrost uses Automation (Apple Events) to activate applications and coordinate window focus for Remote Computer Use.</string>
+	<key>NSScreenCaptureUsageDescription</key>
+	<string>Bifrost uses Screen Recording to capture desktop and window screenshots for Remote Computer Use.</string>
+</dict>
+</plist>

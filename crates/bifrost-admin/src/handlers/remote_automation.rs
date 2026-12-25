@@ -77,15 +77,30 @@ pub async fn handle_remote_automation_with_manager(
             #[derive(Deserialize)]
             struct OpenPermBody {
                 permission_id: String,
+                #[serde(default)]
+                target: Option<String>,
             }
             let body: OpenPermBody = match read_json_body(req).await {
                 Ok(v) => v,
                 Err(resp) => return resp,
             };
-            match manager.open_permission_settings(&body.permission_id) {
+            let mgr = manager.clone();
+            let permission_id = body.permission_id.clone();
+            let target = body.target.clone();
+            let result = tokio::task::spawn_blocking(move || {
+                mgr.open_permission_settings_for_target(&permission_id, target.as_deref())
+            })
+            .await
+            .unwrap_or_else(|e| {
+                Err(AutomationError::ComputerUse(format!(
+                    "permission task failed: {e}"
+                )))
+            });
+            match result {
                 Ok(url) => json_response(&json!({
                     "success": true,
                     "permission_id": body.permission_id,
+                    "target": body.target.as_deref().unwrap_or("local"),
                     "opened_url": url,
                 })),
                 Err(e) => automation_error_response(&e),
@@ -459,6 +474,38 @@ mod tests {
         };
         assert_eq!(opened.0, StatusCode::OK);
         assert_eq!(opened.1["success"], true);
+        assert_eq!(opened.1["target"], "local");
+
+        let opened_auto = {
+            let _dry = ScopedEnvVar::set("BIFROST_AUTOMATION_DRY_RUN_OPEN", "1");
+            send_test_req(
+                mgr.clone(),
+                Method::POST,
+                "/automation/permissions/open",
+                Some(json!({ "permission_id": "automation", "target": "local" })),
+            )
+            .await
+        };
+        assert_eq!(opened_auto.0, StatusCode::OK);
+        assert_eq!(opened_auto.1["target"], "local");
+
+        let (st_helper_missing, _) = send_test_req(
+            mgr.clone(),
+            Method::POST,
+            "/automation/permissions/open",
+            Some(json!({ "permission_id": "automation", "target": "helper" })),
+        )
+        .await;
+        assert_eq!(st_helper_missing, StatusCode::NOT_FOUND);
+
+        let (st_bad_target, _) = send_test_req(
+            mgr.clone(),
+            Method::POST,
+            "/automation/permissions/open",
+            Some(json!({ "permission_id": "automation", "target": "invalid" })),
+        )
+        .await;
+        assert_eq!(st_bad_target, StatusCode::BAD_REQUEST);
 
         let (st, abort_on) = send_test_req(
             mgr.clone(),

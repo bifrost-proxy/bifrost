@@ -1,0 +1,367 @@
+// @vitest-environment jsdom
+import { act } from "react";
+import { createRoot, type Root } from "react-dom/client";
+import { ConfigProvider, theme } from "antd";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import * as remoteInvokeApi from "../../../api/remoteInvoke";
+import { PERMISSION_REFRESH_POLL_INTERVAL_MS } from "../../../utils/automationPermissions";
+import AutomationPanel from "./AutomationPanel";
+
+vi.mock("../../../api/remoteInvoke", async () => {
+  const actual = await vi.importActual<typeof import("../../../api/remoteInvoke")>(
+    "../../../api/remoteInvoke",
+  );
+  return {
+    ...actual,
+    getAutomationStatus: vi.fn(),
+    getCuaHelperStatus: vi.fn(),
+    openAutomationPermission: vi.fn(),
+    installCuaHelperApp: vi.fn(),
+    launchCuaHelperApp: vi.fn(),
+    updateAutomationConfig: vi.fn(),
+    runLocalBrowserCommand: vi.fn(),
+    setAutomationAbort: vi.fn(),
+    setAutomationAppApproval: vi.fn(),
+  };
+});
+
+function buildHelperStatus(
+  overrides: Partial<remoteInvokeApi.CuaHelperStatus> = {},
+): remoteInvokeApi.CuaHelperStatus {
+  return {
+    installed: true,
+    app_path: "~/.bifrost/helpers/Bifrost Computer Use.app",
+    bundle_id: "com.bifrost.computer-use",
+    signed: true,
+    running: true,
+    pid: 4242,
+    accessibility_trusted: true,
+    screen_recording_granted: true,
+    automation_permission: "unknown",
+    overlay_available: true,
+    ...overrides,
+  };
+}
+
+function buildStatusReport(
+  automationState: remoteInvokeApi.PermissionState,
+  helper: remoteInvokeApi.CuaHelperStatus,
+): remoteInvokeApi.AutomationStatusReport {
+  return {
+    permissions: {
+      platform: "macos",
+      carrier: {
+        kind: "desktop_app",
+        display_name: "Bifrost.app",
+        executable_path: "/Applications/Bifrost.app/Contents/MacOS/bifrost",
+      },
+      computer_use_supported: true,
+      computer_use_ready: true,
+      items: [
+        {
+          id: "accessibility",
+          title: "Accessibility (辅助功能)",
+          state: "granted",
+          required_for: "Reading AX trees",
+          settings_url:
+            "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility",
+          guidance: "Enable Accessibility",
+        },
+        {
+          id: "screen_recording",
+          title: "Screen Recording (屏幕录制)",
+          state: "granted",
+          required_for: "Capturing screenshots",
+          settings_url:
+            "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture",
+          guidance: "Enable Screen Recording",
+        },
+        {
+          id: "automation",
+          title: "Automation (自动化)",
+          state: automationState,
+          required_for: "Activating applications",
+          settings_url:
+            "x-apple.systempreferences:com.apple.preference.security?Privacy_Automation",
+          guidance: "Approve Automation",
+        },
+      ],
+    },
+    browser: {
+      enabled: true,
+      endpoint: "http://127.0.0.1:9222",
+      connected: true,
+      open_tabs: 1,
+      installed_browsers: [],
+      managed_profile_dir: "~/.bifrost/browser-profile",
+    },
+    config: {
+      computer_use: {
+        enabled: true,
+        allowed_apps: ["Safari"],
+        blocked_apps: ["1Password"],
+        max_screenshot_width: 1920,
+      },
+      browser_use: {
+        enabled: true,
+        managed_cdp_port: 9222,
+        preferred_browser: "auto",
+        use_bifrost_proxy: false,
+        allowed_origins: [],
+        headless: false,
+      },
+      onboarding: { dismissed: false },
+    },
+    abort: { aborted: false },
+    approvals: { always: [], session: [], denied: [], pending: [] },
+    cua_helper: helper,
+    should_prompt_onboarding: false,
+  };
+}
+
+async function flushMicrotasks() {
+  await act(async () => {
+    await Promise.resolve();
+    await Promise.resolve();
+    await Promise.resolve();
+  });
+}
+
+describe.each(["light", "dark"] as const)("AutomationPanel (%s)", (appearance) => {
+  let container: HTMLDivElement;
+  let root: Root;
+
+  beforeEach(() => {
+    vi.useFakeTimers();
+    vi.clearAllMocks();
+    (globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT = true;
+    Object.defineProperty(window, "matchMedia", {
+      writable: true,
+      value: vi.fn().mockImplementation((query: string) => ({
+        matches: false,
+        media: query,
+        onchange: null,
+        addListener: vi.fn(),
+        removeListener: vi.fn(),
+        addEventListener: vi.fn(),
+        removeEventListener: vi.fn(),
+        dispatchEvent: vi.fn(),
+      })),
+    });
+    if (typeof ResizeObserver === "undefined") {
+      (globalThis as Record<string, unknown>).ResizeObserver = class {
+        observe() {}
+        unobserve() {}
+        disconnect() {}
+      };
+    }
+
+    container = document.createElement("div");
+    document.body.append(container);
+    root = createRoot(container);
+  });
+
+  afterEach(async () => {
+    await act(async () => root.unmount());
+    container.remove();
+    vi.useRealTimers();
+  });
+
+  async function renderPanel() {
+    await act(async () => {
+      root.render(
+        <ConfigProvider
+          theme={{
+            algorithm:
+              appearance === "dark"
+                ? theme.darkAlgorithm
+                : theme.defaultAlgorithm,
+          }}
+        >
+          <AutomationPanel />
+        </ConfigProvider>,
+      );
+    });
+    await flushMicrotasks();
+  }
+
+  it("refreshes immediately and polls briefly after Authorize until Automation becomes Granted", async () => {
+    const initialHelper = buildHelperStatus({ automation_permission: "unknown" });
+    const grantedHelper = buildHelperStatus({ automation_permission: "granted" });
+
+    vi.mocked(remoteInvokeApi.getAutomationStatus)
+      .mockResolvedValueOnce(buildStatusReport("unknown", initialHelper))
+      .mockResolvedValueOnce(buildStatusReport("unknown", initialHelper))
+      .mockResolvedValueOnce(buildStatusReport("granted", grantedHelper));
+    vi.mocked(remoteInvokeApi.getCuaHelperStatus)
+      .mockResolvedValueOnce(initialHelper)
+      .mockResolvedValueOnce(initialHelper)
+      .mockResolvedValueOnce(grantedHelper);
+    vi.mocked(remoteInvokeApi.openAutomationPermission).mockResolvedValue({
+      success: true,
+      permission_id: "automation",
+      target: "local",
+      opened_url:
+        "x-apple.systempreferences:com.apple.preference.security?Privacy_Automation",
+    });
+
+    await renderPanel();
+
+    const automationRow = container.querySelector(
+      '[data-testid="automation-permission-item-automation"]',
+    )!;
+    expect(automationRow.textContent).toContain("Check");
+
+    const authBtn = container.querySelector<HTMLButtonElement>(
+      '[data-testid="automation-authorize-automation"]',
+    )!;
+    await act(async () => {
+      authBtn.click();
+    });
+    await flushMicrotasks();
+
+    expect(remoteInvokeApi.openAutomationPermission).toHaveBeenCalledWith(
+      "automation",
+      "local",
+    );
+    // Initial load + immediate post-Authorize refresh.
+    expect(remoteInvokeApi.getAutomationStatus).toHaveBeenCalledTimes(2);
+    expect(automationRow.textContent).toContain("Check");
+
+    // Advance one poll interval -> status transitions automatically to Granted.
+    await act(async () => {
+      vi.advanceTimersByTime(PERMISSION_REFRESH_POLL_INTERVAL_MS);
+    });
+    await flushMicrotasks();
+
+    expect(remoteInvokeApi.getAutomationStatus).toHaveBeenCalledTimes(3);
+    expect(automationRow.textContent).toContain("Granted");
+
+    // Polling stops early once granted (no further calls on subsequent ticks).
+    await act(async () => {
+      vi.advanceTimersByTime(PERMISSION_REFRESH_POLL_INTERVAL_MS * 4);
+    });
+    await flushMicrotasks();
+    expect(remoteInvokeApi.getAutomationStatus).toHaveBeenCalledTimes(3);
+  });
+
+  it("displays helper TCC states and forwards helper permission requests", async () => {
+    const initialHelper = buildHelperStatus({
+      accessibility_trusted: true,
+      screen_recording_granted: false,
+      automation_permission: "denied",
+    });
+    const grantedHelper = buildHelperStatus({
+      accessibility_trusted: true,
+      screen_recording_granted: false,
+      automation_permission: "granted",
+    });
+
+    vi.mocked(remoteInvokeApi.getAutomationStatus)
+      .mockResolvedValueOnce(buildStatusReport("granted", initialHelper))
+      .mockResolvedValueOnce(buildStatusReport("granted", grantedHelper));
+    vi.mocked(remoteInvokeApi.getCuaHelperStatus)
+      .mockResolvedValueOnce(initialHelper)
+      .mockResolvedValueOnce(grantedHelper);
+    vi.mocked(remoteInvokeApi.openAutomationPermission).mockResolvedValue({
+      success: true,
+      permission_id: "automation",
+      target: "helper",
+      opened_url:
+        "x-apple.systempreferences:com.apple.preference.security?Privacy_Automation",
+    });
+
+    await renderPanel();
+
+    const helperAx = container.querySelector(
+      '[data-testid="automation-helper-tcc-accessibility"]',
+    )!;
+    const helperSr = container.querySelector(
+      '[data-testid="automation-helper-tcc-screen_recording"]',
+    )!;
+    const helperAuto = container.querySelector(
+      '[data-testid="automation-helper-tcc-automation"]',
+    )!;
+    expect(helperAx.textContent).toContain("Granted");
+    expect(helperSr.textContent).toContain("Missing");
+    expect(helperAuto.textContent).toContain("Missing");
+
+    const helperAuthBtn = container.querySelector<HTMLButtonElement>(
+      '[data-testid="automation-helper-authorize-automation"]',
+    )!;
+    await act(async () => {
+      helperAuthBtn.click();
+    });
+    await flushMicrotasks();
+
+    expect(remoteInvokeApi.openAutomationPermission).toHaveBeenCalledWith(
+      "automation",
+      "helper",
+    );
+    expect(helperAuto.textContent).toContain("Granted");
+
+    // Immediate grant stops polling right away without scheduling extra fetches.
+    await act(async () => {
+      vi.advanceTimersByTime(PERMISSION_REFRESH_POLL_INTERVAL_MS * 3);
+    });
+    await flushMicrotasks();
+    expect(remoteInvokeApi.getAutomationStatus).toHaveBeenCalledTimes(2);
+  });
+
+  it("preserves unsaved form edits during post-Authorize refresh and refreshes on window focus", async () => {
+    const initialHelper = buildHelperStatus({ automation_permission: "unknown" });
+    const grantedHelper = buildHelperStatus({ automation_permission: "granted" });
+
+    vi.mocked(remoteInvokeApi.getAutomationStatus)
+      .mockResolvedValueOnce(buildStatusReport("unknown", initialHelper))
+      .mockResolvedValueOnce(buildStatusReport("unknown", initialHelper))
+      .mockResolvedValueOnce(buildStatusReport("granted", grantedHelper));
+    vi.mocked(remoteInvokeApi.getCuaHelperStatus)
+      .mockResolvedValueOnce(initialHelper)
+      .mockResolvedValueOnce(initialHelper)
+      .mockResolvedValueOnce(grantedHelper);
+    vi.mocked(remoteInvokeApi.openAutomationPermission).mockResolvedValue({
+      success: true,
+      permission_id: "automation",
+      target: "local",
+      opened_url:
+        "x-apple.systempreferences:com.apple.preference.security?Privacy_Automation",
+    });
+
+    await renderPanel();
+
+    const allowedInput = container.querySelector<HTMLInputElement>(
+      'input[placeholder="e.g. Safari, com.google.*"]',
+    )!;
+    const setter = Object.getOwnPropertyDescriptor(
+      HTMLInputElement.prototype,
+      "value",
+    )!.set!;
+    await act(async () => {
+      setter.call(allowedInput, "Safari, Notes");
+      allowedInput.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    expect(allowedInput.value).toBe("Safari, Notes");
+
+    const authBtn = container.querySelector<HTMLButtonElement>(
+      '[data-testid="automation-authorize-automation"]',
+    )!;
+    await act(async () => {
+      authBtn.click();
+    });
+    await flushMicrotasks();
+
+    // Returning focus from macOS System Settings triggers an immediate refresh.
+    await act(async () => {
+      window.dispatchEvent(new Event("focus"));
+    });
+    await flushMicrotasks();
+
+    const automationRow = container.querySelector(
+      '[data-testid="automation-permission-item-automation"]',
+    )!;
+    expect(automationRow.textContent).toContain("Granted");
+    // Unsaved draft input must still be preserved.
+    expect(allowedInput.value).toBe("Safari, Notes");
+  });
+});

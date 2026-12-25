@@ -23,6 +23,8 @@ use super::weixin_progress::WeixinProgressSession;
 #[path = "feishu_markdown.rs"]
 pub(crate) mod feishu_markdown;
 
+const TITLE_ELEMENT_ID: &str = "agent_title";
+const DEFAULT_CARD_TITLE: &str = "Bifrost AI";
 const OUTPUT_ELEMENT_ID: &str = "agent_output";
 const OUTPUT_CONTENT_ELEMENT_ID: &str = "agent_output_content";
 const PLAN_PANEL_ELEMENT_ID: &str = "agent_plan_panel";
@@ -2216,6 +2218,9 @@ fn build_feishu_progress_card_unchecked(
     let mut elements = Vec::new();
     let output_element = build_output_element(snapshot, false);
 
+    if let Some(title_element) = build_title_element(snapshot) {
+        elements.push(title_element);
+    }
     elements.push(build_status_panel_element(snapshot));
     if !snapshot.plan_steps.is_empty() || snapshot.proposed_plan.is_some() {
         elements.push(build_plan_panel_element(snapshot));
@@ -2257,7 +2262,11 @@ pub fn build_feishu_compact_progress_card(
     snapshot: &ImAgentProgressSnapshot,
     streaming_mode: bool,
 ) -> serde_json::Value {
-    let mut elements = vec![build_status_panel_element(snapshot)];
+    let mut elements = Vec::new();
+    if let Some(title_element) = build_title_element(snapshot) {
+        elements.push(title_element);
+    }
+    elements.push(build_status_panel_element(snapshot));
     if has_process_state(snapshot) && matches!(snapshot.phase, ImProgressPhase::Running) {
         elements.push(build_process_summary_element(snapshot));
     }
@@ -2442,16 +2451,50 @@ fn count_feishu_card_components(value: &serde_json::Value) -> usize {
 }
 
 fn header_title(snapshot: &ImAgentProgressSnapshot) -> &str {
-    snapshot.title.as_deref().unwrap_or("Bifrost AI")
+    snapshot
+        .title
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .unwrap_or(DEFAULT_CARD_TITLE)
 }
 
 fn default_card_title(initial_message: &str) -> String {
     let title = initial_message.trim();
     if title.is_empty() {
-        "Bifrost AI".to_string()
+        DEFAULT_CARD_TITLE.to_string()
     } else {
-        truncate_str(title, 80)
+        truncate_one_line(title, 120)
     }
+}
+
+fn visible_card_title(snapshot: &ImAgentProgressSnapshot) -> Option<String> {
+    let raw = snapshot.title.as_deref()?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let normalized = truncate_one_line(raw, 120);
+    (normalized != DEFAULT_CARD_TITLE).then_some(normalized)
+}
+
+fn escape_markdown_bold_text(input: &str) -> String {
+    let mut escaped = String::with_capacity(input.len());
+    for ch in input.chars() {
+        if matches!(ch, '\\' | '*') {
+            escaped.push('\\');
+        }
+        escaped.push(ch);
+    }
+    escaped
+}
+
+fn build_title_element(snapshot: &ImAgentProgressSnapshot) -> Option<serde_json::Value> {
+    let title = visible_card_title(snapshot)?;
+    Some(serde_json::json!({
+        "tag": "markdown",
+        "element_id": TITLE_ELEMENT_ID,
+        "content": format!("**{}**", escape_markdown_bold_text(&title))
+    }))
 }
 
 fn has_tool_state(snapshot: &ImAgentProgressSnapshot) -> bool {

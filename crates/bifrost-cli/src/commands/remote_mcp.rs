@@ -698,6 +698,7 @@ mod tests {
         let base_opts = RemoteOptions {
             relay_url: "https://relay.example.com".to_string(),
             client_id: None,
+            allow_insecure_http: false,
             action: RemoteCommands::Automation(crate::cli::RemoteAutomationCommands::Mcp(
                 Box::default(),
             )),
@@ -724,6 +725,7 @@ mod tests {
         let parent_with_client = RemoteOptions {
             relay_url: "https://relay.example.com".to_string(),
             client_id: Some("parent-client".to_string()),
+            allow_insecure_http: false,
             action: RemoteCommands::Automation(crate::cli::RemoteAutomationCommands::Mcp(
                 Box::default(),
             )),
@@ -1267,6 +1269,7 @@ mod tests {
         let remote_exec = RemoteMcpExecutor(RemoteOptions {
             relay_url: "://invalid-relay-url".to_string(),
             client_id: Some("test-client".to_string()),
+            allow_insecure_http: false,
             action: RemoteCommands::Automation(crate::cli::RemoteAutomationCommands::Mcp(
                 Box::default(),
             )),
