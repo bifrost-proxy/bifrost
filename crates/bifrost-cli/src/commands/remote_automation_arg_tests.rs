@@ -355,16 +355,26 @@ fn builds_computer_and_browser_remote_args() {
     )
     .is_err());
 
+    let (_, png_shot) = parse_computer("screenshot --app Notes --output /tmp/shot.png");
+    assert_eq!(png_shot["app"], "Notes");
+    assert_eq!(png_shot["format"], "png");
+    let (_, jpg_shot) = parse_computer("screenshot --app Notes --output /tmp/shot.jpg");
+    assert_eq!(jpg_shot["format"], "jpeg");
+    let (_, explicit_fmt) =
+        parse_computer("screenshot --app Notes --format png --output /tmp/shot.bin");
+    assert_eq!(explicit_fmt["format"], "png");
+
     let dir = tempdir().unwrap();
     let shot_path = dir.path().join("shot.png");
-    write_screenshot_if_present(
-        &json!({"data_base64": "aGVsbG8="}),
-        shot_path.to_str().unwrap(),
-    )
-    .expect("write png");
+    let mut shot_val = json!({"data_base64": "aGVsbG8=", "mime_type": "image/png"});
+    write_screenshot_if_present(&mut shot_val, shot_path.to_str().unwrap()).expect("write png");
     assert_eq!(std::fs::read(&shot_path).unwrap(), b"hello");
+    assert!(shot_val.get("data_base64").is_none());
+    assert_eq!(shot_val["saved_to"], shot_path.to_str().unwrap());
+    assert_eq!(shot_val["byte_length"], 5);
 
     let pdf_path = dir.path().join("page.pdf");
+    let mut pdf_val = json!({"mime_type": "application/pdf", "data_base64": "JVBERi0xLjQK"});
     write_browser_action_output_if_present(
         &RemoteBrowserAction::PrintPdf(Box::new(BrowserPrintPdfArgs {
             landscape: false,
@@ -374,10 +384,13 @@ fn builds_computer_and_browser_remote_args() {
             output: Some(pdf_path.to_str().unwrap().to_string()),
             tab_id: None,
         })),
-        &json!({"mime_type": "application/pdf", "data_base64": "JVBERi0xLjQK"}),
+        &mut pdf_val,
     )
     .expect("write pdf");
     assert_eq!(std::fs::read(&pdf_path).unwrap(), b"%PDF-1.4\n");
+    assert!(pdf_val.get("data_base64").is_none());
+    assert_eq!(pdf_val["saved_to"], pdf_path.to_str().unwrap());
+    assert_eq!(pdf_val["byte_length"], 9);
 }
 
 #[tokio::test]

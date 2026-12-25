@@ -405,13 +405,31 @@ fn finish_bundle_download_attempt_covers_fallback_and_validation_paths() {
     let timeout = Duration::from_secs(45);
     let embedded = SkillBundle::from_embedded();
 
-    let fallback =
-        finish_bundle_download_attempt(timeout, Ok(Err("offline fixture".to_string()))).unwrap();
+    let fallback = finish_bundle_download_attempt(
+        timeout,
+        Ok(Err(SkillDownloadError::Other(
+            "offline fixture".to_string(),
+        ))),
+    )
+    .unwrap();
     assert_eq!(fallback, embedded);
+
+    let rate_limited_fallback = finish_bundle_download_attempt(
+        timeout,
+        Ok(Err(SkillDownloadError::RateLimited(
+            "GitHub API returned 403 Forbidden (x-ratelimit-remaining: 0)".to_string(),
+        ))),
+    )
+    .unwrap();
+    assert_eq!(rate_limited_fallback, embedded);
 
     let timeout_fallback =
         finish_bundle_download_attempt(timeout, Err(mpsc::RecvTimeoutError::Timeout)).unwrap();
     assert_eq!(timeout_fallback, embedded);
+
+    let disconnected_fallback =
+        finish_bundle_download_attempt(timeout, Err(mpsc::RecvTimeoutError::Disconnected)).unwrap();
+    assert_eq!(disconnected_fallback, embedded);
 
     let empty_bundle = finish_bundle_download_attempt(timeout, Ok(Ok(Vec::new())))
         .unwrap_err()
@@ -438,6 +456,160 @@ fn finish_bundle_download_attempt_covers_fallback_and_validation_paths() {
     let accepted =
         finish_bundle_download_attempt(timeout, Ok(Ok(without_frontmatter.clone()))).unwrap();
     assert_eq!(accepted.files, without_frontmatter);
+}
+
+#[test]
+fn fetch_remote_skill_bundle_sends_user_agent_retries_stale_token_and_classifies_403() {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::{
+        atomic::{AtomicU8, Ordering},
+        Arc,
+    };
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    // Mode 0: require User-Agent, reject stale Bearer token with 401, serve tree + raw SKILL.md on unauth retry.
+    // Mode 1: return 403 rate-limited with x-ratelimit-remaining: 0.
+    // Mode 2: return 403 without x-ratelimit-remaining header.
+    // Mode 3: return 500 on tree URL.
+    // Mode 4: return invalid JSON on tree URL.
+    // Mode 5: return 404 on raw SKILL.md.
+    // Mode 6: return whitespace-only raw SKILL.md.
+    let mode = Arc::new(AtomicU8::new(0));
+    let mode_srv = mode.clone();
+
+    thread::spawn(move || {
+        while let Ok((mut stream, _)) = listener.accept() {
+            let mut buf = [0u8; 4096];
+            let n = stream.read(&mut buf).unwrap_or(0);
+            let req = String::from_utf8_lossy(&buf[..n]);
+            let req_line = req.lines().next().unwrap_or("");
+            let path = req_line.split_whitespace().nth(1).unwrap_or("/");
+            let lower = req.to_ascii_lowercase();
+            let has_ua = lower.contains("user-agent: bifrost-cli/");
+            let has_stale_auth = lower.contains("authorization: bearer stale-tok");
+            let cur_mode = mode_srv.load(Ordering::SeqCst);
+
+            let resp = if !has_ua {
+                "HTTP/1.1 403 Forbidden\r\nContent-Length: 10\r\nConnection: close\r\n\r\nMissing UA"
+                    .to_string()
+            } else if cur_mode == 1 {
+                "HTTP/1.1 403 Forbidden\r\nx-ratelimit-remaining: 0\r\nContent-Length: 12\r\nConnection: close\r\n\r\nRate limited"
+                    .to_string()
+            } else if cur_mode == 2 {
+                "HTTP/1.1 403 Forbidden\r\nContent-Length: 9\r\nConnection: close\r\n\r\nForbidden"
+                    .to_string()
+            } else if cur_mode == 3 && path == "/tree" {
+                "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 5\r\nConnection: close\r\n\r\nError"
+                    .to_string()
+            } else if cur_mode == 4 && path == "/tree" {
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 8\r\nConnection: close\r\n\r\n{invalid"
+                    .to_string()
+            } else if path == "/tree" && has_stale_auth {
+                "HTTP/1.1 401 Unauthorized\r\nContent-Length: 12\r\nConnection: close\r\n\r\nBad token!!!"
+                    .to_string()
+            } else if path == "/tree" {
+                let body = r#"{"truncated":false,"tree":[{"path":"skills/bifrost/SKILL.md","type":"blob"}]}"#;
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+            } else if path == "/raw/bifrost/SKILL.md" && cur_mode == 5 {
+                "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    .to_string()
+            } else if path == "/raw/bifrost/SKILL.md" && cur_mode == 6 {
+                "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 3\r\nConnection: close\r\n\r\n   "
+                    .to_string()
+            } else if path == "/raw/bifrost/SKILL.md" {
+                let body = "---\nname: \"bifrost\"\ndescription: \"test\"\n---\n# Test\n";
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+            } else {
+                "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    .to_string()
+            };
+            let _ = stream.write_all(resp.as_bytes());
+            let _ = stream.flush();
+        }
+    });
+
+    let tree_url = format!("http://{addr}/tree");
+    let raw_base = format!("http://{addr}/raw");
+
+    // 1. Stale Bearer token gets 401 -> retries without auth (keeping User-Agent) -> downloads bundle!
+    let files = fetch_remote_skill_bundle_from(&tree_url, &raw_base, Some("stale-tok"))
+        .expect("should succeed after unauthenticated retry with User-Agent");
+    assert_eq!(files.len(), 1);
+    assert_eq!(files[0].skill_name, "bifrost");
+    assert_eq!(files[0].rel_path, "SKILL.md");
+
+    // 2. 403 rate limit is classified as RateLimited (with and without x-ratelimit-remaining header).
+    mode.store(1, Ordering::SeqCst);
+    let err = fetch_remote_skill_bundle_from(&tree_url, &raw_base, None).unwrap_err();
+    match err {
+        SkillDownloadError::RateLimited(msg) => {
+            assert!(msg.contains("403"));
+            assert!(msg.contains("x-ratelimit-remaining: 0"));
+        }
+        other => panic!("expected RateLimited, got {other:?}"),
+    }
+
+    mode.store(2, Ordering::SeqCst);
+    assert!(matches!(
+        fetch_remote_skill_bundle_from(&tree_url, &raw_base, None),
+        Err(SkillDownloadError::RateLimited(_))
+    ));
+
+    // 3. 500 tree error, invalid tree JSON, 404 raw file, empty raw file, and network error return Other.
+    for m in [3u8, 4, 5, 6] {
+        mode.store(m, Ordering::SeqCst);
+        assert!(matches!(
+            fetch_remote_skill_bundle_from(&tree_url, &raw_base, None),
+            Err(SkillDownloadError::Other(_))
+        ));
+    }
+    assert!(matches!(
+        fetch_remote_skill_bundle_from("http://127.0.0.1:1/tree", "http://127.0.0.1:1/raw", None),
+        Err(SkillDownloadError::Other(_))
+    ));
+    mode.store(0, Ordering::SeqCst);
+    assert!(matches!(
+        fetch_remote_skill_bundle_from(&tree_url, "http://127.0.0.1:1/raw", None),
+        Err(SkillDownloadError::Other(_))
+    ));
+}
+
+#[test]
+fn github_api_token_from_env_prefers_github_token_and_ignores_blank() {
+    let _guard = INSTALL_SKILL_ENV_LOCK.lock().unwrap();
+    let old_github = std::env::var_os("GITHUB_TOKEN");
+    let old_gh = std::env::var_os("GH_TOKEN");
+
+    std::env::set_var("GITHUB_TOKEN", "  ");
+    std::env::set_var("GH_TOKEN", "gh_tok_123");
+    assert_eq!(github_api_token_from_env().as_deref(), Some("gh_tok_123"));
+
+    std::env::set_var("GITHUB_TOKEN", "github_tok_456");
+    assert_eq!(
+        github_api_token_from_env().as_deref(),
+        Some("github_tok_456")
+    );
+
+    std::env::remove_var("GITHUB_TOKEN");
+    std::env::remove_var("GH_TOKEN");
+    assert_eq!(github_api_token_from_env(), None);
+
+    match old_github {
+        Some(v) => std::env::set_var("GITHUB_TOKEN", v),
+        None => std::env::remove_var("GITHUB_TOKEN"),
+    }
+    match old_gh {
+        Some(v) => std::env::set_var("GH_TOKEN", v),
+        None => std::env::remove_var("GH_TOKEN"),
+    }
 }
 
 #[test]

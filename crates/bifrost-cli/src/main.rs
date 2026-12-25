@@ -171,6 +171,9 @@ fn should_run_update_notice(stdout_is_terminal: bool, command: Option<&Commands>
             | Some(Commands::SelfUpdate { .. })
             | Some(Commands::WindowsUpgradeHandoff { .. })
             | Some(Commands::Mcp(_))
+            | Some(Commands::Browser(_))
+            | Some(Commands::Computer(_))
+            | Some(Commands::Repl(_))
             | Some(Commands::Remote {
                 action: cli::RemoteCommands::Automation(
                     cli::RemoteAutomationCommands::Mcp(_)
@@ -178,7 +181,7 @@ fn should_run_update_notice(stdout_is_terminal: bool, command: Option<&Commands>
                 ),
                 ..
             })
-    )
+    ) && !matches!(command, Some(Commands::InstallMcp(args)) if args.json)
 }
 
 fn handle_windows_upgrade_handoff_command(command: Commands) -> Result<(), BifrostError> {
@@ -297,6 +300,7 @@ fn run_cli_main_with_parser(parse_cli: impl FnOnce() -> Cli) {
 
     install_panic_hook();
     init_crypto_provider();
+    commands::remote_automation::run_if_local_automation_host_process();
 
     let cli = parse_cli();
 
@@ -1268,6 +1272,17 @@ mod tests {
         let remote_mcp = Cli::parse_from(["bifrost", "remote", "mcp", "--mode", "full"]);
         assert!(command_uses_stdout_protocol(remote_mcp.command.as_ref()));
         assert!(!should_run_update_notice(true, remote_mcp.command.as_ref()));
+
+        // JSON-producing automation CLI commands must never pollute stdout with update notices.
+        for argv in [
+            vec!["bifrost", "install-mcp", "--json"],
+            vec!["bifrost", "browser", "status"],
+            vec!["bifrost", "computer", "status"],
+            vec!["bifrost", "repl", "--docs", "all"],
+        ] {
+            let parsed = Cli::parse_from(argv);
+            assert!(!should_run_update_notice(true, parsed.command.as_ref()));
+        }
 
         assert!(!resolve_top_level_automation_relay_url(false, None, 19999).is_empty());
         assert!(!resolve_top_level_automation_relay_url(true, Some("dev"), 19999).is_empty());

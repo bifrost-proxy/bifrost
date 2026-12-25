@@ -500,6 +500,7 @@ fn read_existing_entry(
     match kind {
         AgentKind::Codex | AgentKind::Traex => {
             let doc = raw
+                .trim_start_matches('\u{feff}')
                 .parse::<DocumentMut>()
                 .map_err(|e| format!("invalid TOML: {e}"))?;
             let Some(table) = doc
@@ -757,10 +758,12 @@ fn upsert_toml_mcp_entry(
     } else {
         String::new()
     };
-    let mut doc = if raw.trim().is_empty() {
+    let clean_raw = raw.trim_start_matches('\u{feff}');
+    let mut doc = if clean_raw.trim().is_empty() {
         DocumentMut::new()
     } else {
-        raw.parse::<DocumentMut>()
+        clean_raw
+            .parse::<DocumentMut>()
             .map_err(|e| format!("invalid TOML config: {e}"))?
     };
 
@@ -778,24 +781,18 @@ fn upsert_toml_mcp_entry(
         .get(BIFROST_MCP_SERVER_KEY)
         .and_then(Item::as_table_like)
         .map(|entry| {
-            let prev_cmd = entry
-                .get("command")
-                .and_then(Item::as_str)
-                .unwrap_or_default()
-                .to_string();
-            let prev_args = entry
-                .get("args")
-                .and_then(Item::as_array)
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(|v| v.as_str().map(str::to_string))
-                        .collect::<Vec<_>>()
-                })
-                .unwrap_or_default();
-            (prev_cmd, prev_args)
+            let prev_cmd = entry.get("command").and_then(Item::as_str);
+            let prev_args = entry.get("args").and_then(Item::as_array).and_then(|arr| {
+                let mut out = Vec::with_capacity(arr.len());
+                for item in arr.iter() {
+                    out.push(item.as_str()?.to_string());
+                }
+                Some(out)
+            });
+            (prev_cmd.map(str::to_string), prev_args)
         });
 
-    if let Some((ref prev_cmd, ref prev_args)) = existing {
+    if let Some((Some(ref prev_cmd), Some(ref prev_args))) = existing {
         if prev_cmd == command && prev_args == args {
             return Ok(UpsertOutcome::Unchanged);
         }
@@ -838,10 +835,11 @@ fn upsert_toml_mcp_entry(
 
 fn remove_toml_mcp_entry(path: &Path, dry_run: bool) -> std::result::Result<bool, String> {
     let raw = fs::read_to_string(path).map_err(|e| format!("failed to read TOML config: {e}"))?;
-    if raw.trim().is_empty() {
+    let clean_raw = raw.trim_start_matches('\u{feff}');
+    if clean_raw.trim().is_empty() {
         return Ok(false);
     }
-    let mut doc = raw
+    let mut doc = clean_raw
         .parse::<DocumentMut>()
         .map_err(|e| format!("invalid TOML config: {e}"))?;
     let Some(servers_table) = doc.get_mut("mcp_servers").and_then(Item::as_table_like_mut) else {
@@ -952,6 +950,7 @@ fn upsert_opencode_json_entry(
     full_cmd.push(command.to_string());
     full_cmd.extend(args.iter().cloned());
 
+    desired.remove("args");
     desired.insert("type".to_string(), json!("local"));
     desired.insert("command".to_string(), json!(full_cmd));
     desired.insert("enabled".to_string(), json!(true));
@@ -1005,15 +1004,21 @@ fn atomic_write_string(path: &Path, content: &str) -> std::result::Result<(), St
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("config");
-    let tmp_path = path.with_file_name(format!(".{file_name}.bifrost.tmp"));
+    let tmp_path = path.with_file_name(format!(
+        ".{file_name}.bifrost.{}.{}.tmp",
+        std::process::id(),
+        uuid::Uuid::new_v4()
+    ));
     fs::write(&tmp_path, content).map_err(|e| {
         format!(
             "failed to write temporary file '{}': {e}",
             tmp_path.display()
         )
     })?;
-    fs::rename(&tmp_path, path)
-        .map_err(|e| format!("failed to replace '{}': {e}", path.display()))?;
+    if let Err(e) = fs::rename(&tmp_path, path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!("failed to replace '{}': {e}", path.display()));
+    }
     Ok(())
 }
 

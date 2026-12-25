@@ -4,6 +4,7 @@ pub mod browser;
 pub mod computer;
 pub mod config;
 pub mod keymap;
+pub mod local_host;
 pub mod permissions;
 pub mod policy;
 pub mod repl;
@@ -134,6 +135,12 @@ impl AutomationManager {
 
     pub fn data_dir(&self) -> &Path {
         &self.data_dir
+    }
+
+    pub fn has_persistent_state(&self) -> bool {
+        self.repl.active_session_count() > 0
+            || self.browser.has_persistent_state()
+            || self.computer.has_persistent_state()
     }
 
     pub fn config(&self) -> AutomationConfig {

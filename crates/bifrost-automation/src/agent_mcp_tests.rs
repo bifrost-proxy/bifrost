@@ -652,3 +652,80 @@ fn detects_agents_from_path_env_and_mode_variants() {
     );
     assert_eq!(detect_registered_mode(&["mcp".into()]), "full");
 }
+
+#[test]
+fn handles_bom_toml_strict_toml_args_and_opencode_legacy_migration() {
+    let home = tempdir().unwrap();
+
+    // 1. UTF-8 BOM-prefixed TOML installs cleanly with action="installed", changed=true.
+    fs::create_dir_all(home.path().join(".codex")).unwrap();
+    let codex_cfg = home.path().join(".codex/config.toml");
+    fs::write(&codex_cfg, "\u{feff}# BOM header\nmodel = \"o3\"\n").unwrap();
+
+    // 2. Existing TOML with non-string arg must be updated (not misreported as unchanged).
+    fs::create_dir_all(home.path().join(".trae")).unwrap();
+    let traex_cfg = home.path().join(".trae/traecli.toml");
+    fs::write(
+        &traex_cfg,
+        "[mcp_servers.bifrost]\ncommand = \"/bin/bifrost\"\nargs = [\"mcp\", \"--mode\", \"repl\", 123]\n",
+    )
+    .unwrap();
+
+    // 3. Legacy OpenCode entry with string command + separate args migrates to array command
+    //    and drops stale "args", reporting action="updated", changed=true.
+    fs::create_dir_all(home.path().join(".config/opencode")).unwrap();
+    let oc_cfg = home.path().join(".config/opencode/opencode.json");
+    fs::write(
+        &oc_cfg,
+        r#"{"mcp":{"bifrost":{"command":"/bin/bifrost","args":["mcp","--mode","repl"]}}}"#,
+    )
+    .unwrap();
+
+    let report = apply_agent_mcp_in(
+        home.path(),
+        None,
+        &AgentMcpApplyOptions {
+            agents: vec![AgentKind::Codex, AgentKind::Traex, AgentKind::OpenCode],
+            explicit_selection: true,
+            mode: "repl".to_string(),
+            bifrost_bin: "/bin/bifrost".to_string(),
+            uninstall: false,
+            dry_run: false,
+        },
+    )
+    .unwrap();
+
+    let by_id = |k: AgentKind| report.results.iter().find(|r| r.id == k).unwrap();
+    assert_eq!(by_id(AgentKind::Codex).action, "installed");
+    assert!(by_id(AgentKind::Codex).changed);
+    assert_eq!(by_id(AgentKind::Traex).action, "updated");
+    assert!(by_id(AgentKind::Traex).changed);
+    assert_eq!(by_id(AgentKind::OpenCode).action, "updated");
+    assert!(by_id(AgentKind::OpenCode).changed);
+
+    let oc_after: Value = serde_json::from_str(&fs::read_to_string(&oc_cfg).unwrap()).unwrap();
+    assert!(oc_after["mcp"]["bifrost"].get("args").is_none());
+    assert_eq!(
+        oc_after["mcp"]["bifrost"]["command"],
+        json!(["/bin/bifrost", "mcp", "--mode", "repl"])
+    );
+
+    // Idempotent second run reports unchanged + changed=false for all three.
+    let rerun = apply_agent_mcp_in(
+        home.path(),
+        None,
+        &AgentMcpApplyOptions {
+            agents: vec![AgentKind::Codex, AgentKind::Traex, AgentKind::OpenCode],
+            explicit_selection: true,
+            mode: "repl".to_string(),
+            bifrost_bin: "/bin/bifrost".to_string(),
+            uninstall: false,
+            dry_run: false,
+        },
+    )
+    .unwrap();
+    assert!(rerun
+        .results
+        .iter()
+        .all(|r| r.action == "unchanged" && !r.changed));
+}

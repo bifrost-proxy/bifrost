@@ -20,6 +20,64 @@ const DEFAULT_NAVIGATE_TIMEOUT_MS: u64 = 15_000;
 const MIN_NAVIGATE_TIMEOUT_MS: u64 = 500;
 const MAX_NAVIGATE_TIMEOUT_MS: u64 = 60_000;
 
+pub(crate) fn mouse_button_dom_code(button: MouseButton) -> u8 {
+    match button {
+        MouseButton::Left => 0,
+        MouseButton::Middle => 1,
+        MouseButton::Right => 2,
+    }
+}
+
+pub(crate) const DOM_CLICK_ELEMENT_JS: &str = r#"function(x, y, buttonCode, clickCount) {
+  const el = this;
+  if (!el) return { found: false, reason: 'target element is null' };
+  if (typeof el.scrollIntoView === 'function') {
+    el.scrollIntoView({ block: 'center', inline: 'center' });
+  }
+  if (typeof el.focus === 'function') {
+    try { el.focus(); } catch (_) {}
+  }
+  const count = Math.max(1, Number(clickCount) || 1);
+  const btn = Number(buttonCode) || 0;
+  const buttons = btn === 0 ? 1 : btn === 2 ? 2 : 4;
+  const mkInit = (detail, curButtons) => ({
+    bubbles: true,
+    cancelable: true,
+    composed: true,
+    view: window,
+    clientX: x,
+    clientY: y,
+    button: btn,
+    buttons: curButtons,
+    detail: detail,
+  });
+  for (let i = 1; i <= count; i++) {
+    if (typeof PointerEvent === 'function') {
+      el.dispatchEvent(new PointerEvent('pointerdown', Object.assign({ pointerId: 1, pointerType: 'mouse', isPrimary: true }, mkInit(i, buttons))));
+    }
+    el.dispatchEvent(new MouseEvent('mousedown', mkInit(i, buttons)));
+    if (typeof PointerEvent === 'function') {
+      el.dispatchEvent(new PointerEvent('pointerup', Object.assign({ pointerId: 1, pointerType: 'mouse', isPrimary: true }, mkInit(i, 0))));
+    }
+    el.dispatchEvent(new MouseEvent('mouseup', mkInit(i, 0)));
+    if (btn === 0) {
+      if (typeof el.click === 'function') {
+        el.click();
+      } else {
+        el.dispatchEvent(new MouseEvent('click', mkInit(i, 0)));
+      }
+      if (i === 2) {
+        el.dispatchEvent(new MouseEvent('dblclick', mkInit(2, 0)));
+      }
+    } else if (btn === 2) {
+      el.dispatchEvent(new MouseEvent('contextmenu', mkInit(i, 0)));
+    } else {
+      el.dispatchEvent(new MouseEvent('auxclick', mkInit(i, 0)));
+    }
+  }
+  return { found: true, tag: (el.tagName || '').toLowerCase() };
+}"#;
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ConsoleEvent {
     pub level: String,
@@ -71,6 +129,8 @@ pub(crate) struct CdpEventStore {
     pub(crate) pending_dialog: Option<DialogEvent>,
     pub(crate) downloads: VecDeque<DownloadEvent>,
     pub(crate) network_responses: VecDeque<NetworkResponseEvent>,
+    pub(crate) network_finished: VecDeque<String>,
+    pub(crate) network_failed: VecDeque<(String, String)>,
     pub(crate) load_event_seq: u64,
     pub(crate) page_load_seq: u64,
 }
@@ -272,6 +332,30 @@ impl CdpEventStore {
                     timestamp_ms,
                 });
             }
+            "Network.loadingFinished" => {
+                if let Some(request_id) = params
+                    .get("requestId")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                {
+                    self.push_network_finished(request_id.to_string());
+                }
+            }
+            "Network.loadingFailed" => {
+                if let Some(request_id) = params
+                    .get("requestId")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                {
+                    let reason = params
+                        .get("errorText")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("loading failed")
+                        .to_string();
+                    self.push_network_failed(request_id.to_string(), reason);
+                }
+            }
             "Page.loadEventFired" => {
                 self.load_event_seq = self.load_event_seq.saturating_add(1);
                 self.page_load_seq = self.page_load_seq.saturating_add(1);
@@ -302,6 +386,43 @@ impl CdpEventStore {
             self.network_responses.pop_front();
         }
         self.network_responses.push_back(event);
+    }
+
+    fn push_network_finished(&mut self, request_id: String) {
+        if self.network_finished.iter().any(|id| id == &request_id) {
+            return;
+        }
+        if self.network_finished.len() >= MAX_EVENT_BUFFER * 2 {
+            self.network_finished.pop_front();
+        }
+        self.network_finished.push_back(request_id);
+    }
+
+    fn push_network_failed(&mut self, request_id: String, error_text: String) {
+        if let Some((_, existing)) = self
+            .network_failed
+            .iter_mut()
+            .find(|(id, _)| id == &request_id)
+        {
+            *existing = error_text;
+            return;
+        }
+        if self.network_failed.len() >= MAX_EVENT_BUFFER * 2 {
+            self.network_failed.pop_front();
+        }
+        self.network_failed.push_back((request_id, error_text));
+    }
+
+    pub(crate) fn is_request_loading_finished(&self, request_id: &str) -> bool {
+        self.network_finished.iter().any(|id| id == request_id)
+    }
+
+    pub(crate) fn request_loading_failed(&self, request_id: &str) -> Option<&str> {
+        self.network_failed
+            .iter()
+            .rev()
+            .find(|(id, _)| id == request_id)
+            .map(|(_, reason)| reason.as_str())
     }
 
     pub(crate) fn console_error_count(&self) -> usize {
@@ -461,6 +582,14 @@ impl CdpSession {
 
     pub fn network_responses(&self) -> &VecDeque<NetworkResponseEvent> {
         &self.events.network_responses
+    }
+
+    pub fn is_request_loading_finished(&self, request_id: &str) -> bool {
+        self.events.is_request_loading_finished(request_id)
+    }
+
+    pub fn request_loading_failed(&self, request_id: &str) -> Option<&str> {
+        self.events.request_loading_failed(request_id)
     }
 
     pub fn load_event_seq(&self) -> u64 {
@@ -995,6 +1124,22 @@ impl CdpSession {
         button: MouseButton,
         click_count: u32,
     ) -> Result<()> {
+        if Box::pin(self.ensure_visible_for_mouse_input()).await? {
+            Box::pin(self.dispatch_cdp_mouse_click(x, y, button, click_count)).await
+        } else {
+            Box::pin(self.dispatch_dom_click_at_point(x, y, button, click_count))
+                .await
+                .map(|_| ())
+        }
+    }
+
+    pub(crate) async fn dispatch_cdp_mouse_click(
+        &mut self,
+        x: f64,
+        y: f64,
+        button: MouseButton,
+        click_count: u32,
+    ) -> Result<()> {
         let btn = match button {
             MouseButton::Left => "left",
             MouseButton::Right => "right",
@@ -1030,6 +1175,85 @@ impl CdpSession {
             .await?;
         }
         Ok(())
+    }
+
+    /// Returns `true` only when `document.visibilityState` explicitly reports `"hidden"`.
+    pub(crate) async fn is_document_hidden(&mut self) -> Result<bool> {
+        match self.eval_js("document.visibilityState").await {
+            Ok(val) => Ok(val.as_str() == Some("hidden")),
+            Err(err) if self.transport_broken => Err(err),
+            Err(_) => Ok(false),
+        }
+    }
+
+    /// Ensures the target page is visible before sending compositor-backed `Input.dispatchMouseEvent`.
+    /// When a tab is backgrounded (`visibilityState === "hidden"`), calls `Page.bringToFront` once
+    /// and re-checks visibility briefly so Chromium resumes the compositor instead of stalling ~5s
+    /// and silently dropping mouse clicks. Returns `Ok(false)` if the page remains hidden (e.g.
+    /// screen locked or minimized browser window) so callers can use a DOM event fallback.
+    pub(crate) async fn ensure_visible_for_mouse_input(&mut self) -> Result<bool> {
+        if !self.is_document_hidden().await? {
+            return Ok(true);
+        }
+        if let Err(err) = self.send_command("Page.bringToFront", json!({})).await {
+            if self.transport_broken {
+                return Err(err);
+            }
+        }
+        for attempt in 0..3 {
+            if !self.is_document_hidden().await? {
+                return Ok(true);
+            }
+            if attempt < 2 {
+                tokio::time::sleep(Duration::from_millis(40)).await;
+            }
+        }
+        Ok(false)
+    }
+
+    pub(crate) async fn dispatch_dom_click_at_point(
+        &mut self,
+        x: f64,
+        y: f64,
+        button: MouseButton,
+        click_count: u32,
+    ) -> Result<Value> {
+        let sx = if x.is_finite() { x } else { 0.0 };
+        let sy = if y.is_finite() { y } else { 0.0 };
+        let btn_code = mouse_button_dom_code(button);
+        let count = click_count.max(1);
+        let expr = format!(
+            "(() => {{\
+                function deepElementFromPoint(root, px, py) {{\
+                    if (!root || typeof root.elementFromPoint !== 'function') return null;\
+                    let hit = root.elementFromPoint(px, py);\
+                    let depth = 0;\
+                    while (hit && hit.shadowRoot && depth < 16) {{\
+                        const inner = typeof hit.shadowRoot.elementFromPoint === 'function'\
+                            ? hit.shadowRoot.elementFromPoint(px, py)\
+                            : null;\
+                        if (!inner || inner === hit) break;\
+                        hit = inner;\
+                        depth++;\
+                    }}\
+                    return hit;\
+                }}\
+                const el = deepElementFromPoint(document, {sx}, {sy});\
+                if (!el) return {{ found: false, reason: 'no DOM element at coordinates' }};\
+                return ({DOM_CLICK_ELEMENT_JS}).call(el, {sx}, {sy}, {btn_code}, {count});\
+            }})()"
+        );
+        let val = self.eval_js(&expr).await?;
+        if val.get("found").and_then(Value::as_bool) != Some(true) {
+            let reason = val
+                .get("reason")
+                .and_then(Value::as_str)
+                .unwrap_or("target element not found");
+            return Err(AutomationError::BrowserCdp(format!(
+                "tab is hidden (visibilityState='hidden') and DOM click fallback at ({sx}, {sy}) failed: {reason}"
+            )));
+        }
+        Ok(val)
     }
 
     pub async fn insert_text(&mut self, text: &str) -> Result<()> {
@@ -1364,6 +1588,37 @@ mod tests {
             store.network_responses.back().unwrap().request_id,
             format!("r-{}", MAX_EVENT_BUFFER + 9)
         );
+
+        // Network.loadingFinished and Network.loadingFailed tracking + dedup + cap
+        store.record("Network.loadingFinished", &json!({ "requestId": "req-1" }));
+        store.record("Network.loadingFinished", &json!({ "requestId": "req-1" }));
+        assert!(store.is_request_loading_finished("req-1"));
+        assert!(!store.is_request_loading_finished("req-missing"));
+        assert_eq!(store.network_finished.len(), 1);
+        store.record(
+            "Network.loadingFailed",
+            &json!({ "requestId": "req-err", "errorText": "net::ERR_ABORTED" }),
+        );
+        store.record(
+            "Network.loadingFailed",
+            &json!({ "requestId": "req-err", "errorText": "net::ERR_FAILED" }),
+        );
+        assert_eq!(
+            store.request_loading_failed("req-err"),
+            Some("net::ERR_FAILED")
+        );
+        for i in 0..(MAX_EVENT_BUFFER * 2 + 5) {
+            store.record(
+                "Network.loadingFinished",
+                &json!({ "requestId": format!("fin-{i}") }),
+            );
+            store.record(
+                "Network.loadingFailed",
+                &json!({ "requestId": format!("fail-{i}") }),
+            );
+        }
+        assert_eq!(store.network_finished.len(), MAX_EVENT_BUFFER * 2);
+        assert_eq!(store.network_failed.len(), MAX_EVENT_BUFFER * 2);
 
         // Ring buffer cap at 200
         for i in 0..(MAX_EVENT_BUFFER + 25) {
