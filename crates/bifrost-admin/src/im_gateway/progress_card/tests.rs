@@ -4839,10 +4839,14 @@ fn progress_cards_omit_top_title_for_empty_or_default_placeholder_titles() {
             snap.title = Some("   ".to_string());
             snap
         },
+        {
+            let mut snap = ImAgentProgressSnapshot::new("s-raw-default-spaced", "placeholder");
+            snap.title = Some("  Bifrost   AI  ".to_string());
+            snap
+        },
     ];
 
     for snapshot in &cases {
-        assert_eq!(header_title(snapshot), DEFAULT_CARD_TITLE);
         for card in [
             build_feishu_progress_card(snapshot, true),
             build_feishu_compact_progress_card(snapshot, true),
@@ -4855,6 +4859,9 @@ fn progress_cards_omit_top_title_for_empty_or_default_placeholder_titles() {
                 .all(|element| element["element_id"] != TITLE_ELEMENT_ID));
         }
     }
+    assert_eq!(header_title(&cases[0]), DEFAULT_CARD_TITLE);
+    assert_eq!(header_title(&cases[4]), DEFAULT_CARD_TITLE);
+    assert_eq!(header_title(&cases[5]), DEFAULT_CARD_TITLE);
 }
 
 #[tokio::test(flavor = "current_thread")]

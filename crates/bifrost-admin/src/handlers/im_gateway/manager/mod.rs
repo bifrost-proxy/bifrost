@@ -3733,6 +3733,14 @@ mod tests {
 
         task.worktree_branch = None;
         task.device_name = None;
+        task.name = format!("  {}\n附加行  ", "长任务标题测试".repeat(12));
+        let long_named = worker_progress_card_title(&task);
+        assert!(
+            long_named.ends_with("… · wt_86e11003"),
+            "long_named={long_named}"
+        );
+        assert!(long_named.starts_with("长任务标题测试"));
+
         task.name = "   ".to_string();
         task.prompt = format!("\n  {}\n第二行细节", "排查代理超时问题".repeat(10));
         let fallback = worker_progress_card_title(&task);

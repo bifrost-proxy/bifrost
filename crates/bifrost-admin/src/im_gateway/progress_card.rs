@@ -2470,15 +2470,11 @@ fn default_card_title(initial_message: &str) -> String {
 
 fn visible_card_title(snapshot: &ImAgentProgressSnapshot) -> Option<String> {
     let raw = snapshot.title.as_deref()?.trim();
-    if raw.is_empty() || raw == DEFAULT_CARD_TITLE {
+    if raw.is_empty() {
         return None;
     }
     let normalized = truncate_one_line(raw, 120);
-    if normalized == DEFAULT_CARD_TITLE {
-        None
-    } else {
-        Some(normalized)
-    }
+    (normalized != DEFAULT_CARD_TITLE).then_some(normalized)
 }
 
 fn escape_markdown_bold_text(input: &str) -> String {
