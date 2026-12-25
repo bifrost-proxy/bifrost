@@ -218,13 +218,7 @@ assert_json "$(client target show lan)" '.name == "lan" and .logged_in == true' 
 
 ADMIN_TOKEN="$(sed -n 's/^token = "\([^"]*\)"/\1/p' "${CALLER_DATA_DIR}/cli/admin-credentials.toml")"
 [[ -n "$ADMIN_TOKEN" ]] || fail "failed to read the test-only saved Admin token"
-set +e
-insecure_temporary_output="$(BIFROST_ADMIN_TOKEN="$ADMIN_TOKEN" client --target "$TARGET_URL" status --format json 2>&1)"
-insecure_temporary_rc=$?
-set -e
-[[ "$insecure_temporary_rc" -ne 0 ]] || fail "non-loopback plain HTTP temporary target unexpectedly succeeded without opt-in"
-assert_contains "$insecure_temporary_output" "refusing plain HTTP temporary target" "non-loopback plain HTTP temporary target fails closed by default"
-temporary_status_json="$(BIFROST_CLIENT_ALLOW_INSECURE_HTTP=1 BIFROST_ADMIN_TOKEN="$ADMIN_TOKEN" client --target "$TARGET_URL" status --format json)"
+temporary_status_json="$(BIFROST_ADMIN_TOKEN="$ADMIN_TOKEN" client --target "$TARGET_URL" status --format json)"
 assert_json "$temporary_status_json" ".server.port == ${TARGET_PORT}" "temporary URL target accepts only an explicit Admin token"
 
 credential_backup="${RUN_ROOT}/admin-credentials.backup.toml"
@@ -291,6 +285,8 @@ printf '%s\n' 'this is not valid = [' >"${MALFORMED_CALLER_DATA_DIR}/cli/admin-t
 set +e
 no_target_output="$(BIFROST_DATA_DIR="$EMPTY_CALLER_DATA_DIR" "$BIFROST_BIN" client status 2>&1)"
 no_target_rc=$?
+insecure_temporary_output="$(BIFROST_DATA_DIR="$EMPTY_CALLER_DATA_DIR" BIFROST_ADMIN_TOKEN="$ADMIN_TOKEN" "$BIFROST_BIN" client --target "$TARGET_URL" status --format json 2>&1)"
+insecure_temporary_rc=$?
 temporary_target_output="$(BIFROST_CLIENT_ALLOW_INSECURE_HTTP=1 client --target "http://${LAN_IP}:${TEMPORARY_TARGET_PORT}" status 2>&1)"
 temporary_target_rc=$?
 malformed_store_output="$(BIFROST_DATA_DIR="$MALFORMED_CALLER_DATA_DIR" "$BIFROST_BIN" client target list 2>&1)"
@@ -298,6 +294,10 @@ malformed_store_rc=$?
 set -e
 [[ "$no_target_rc" -ne 0 ]] || fail "Client without configured targets unexpectedly succeeded"
 assert_contains "$no_target_output" "no client targets configured" "Client reports an empty target store"
+[[ "$insecure_temporary_rc" -ne 0 ]] || fail "non-loopback plain HTTP temporary target unexpectedly succeeded without opt-in"
+assert_contains "$insecure_temporary_output" "refusing plain HTTP temporary target" "non-loopback plain HTTP temporary target fails closed by default"
+temporary_opt_in_json="$(BIFROST_DATA_DIR="$EMPTY_CALLER_DATA_DIR" BIFROST_CLIENT_ALLOW_INSECURE_HTTP=1 BIFROST_ADMIN_TOKEN="$ADMIN_TOKEN" "$BIFROST_BIN" client --target "$TARGET_URL" status --format json)"
+assert_json "$temporary_opt_in_json" ".server.port == ${TARGET_PORT}" "temporary plain HTTP target works with explicit BIFROST_CLIENT_ALLOW_INSECURE_HTTP=1 opt-in"
 [[ "$temporary_target_rc" -ne 0 ]] || fail "temporary target without token unexpectedly succeeded"
 assert_contains "$temporary_target_output" "temporary target requires" "temporary targets require an explicit token"
 [[ "$malformed_store_rc" -ne 0 ]] || fail "malformed target store unexpectedly loaded"
