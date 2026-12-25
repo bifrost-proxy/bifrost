@@ -214,6 +214,8 @@ fn install_or_upgrade_app(request: AppInstallRequest) -> Result<(), BifrostError
     let data_dir = data_dir();
     let (detached_exec_authorized, is_detached_desktop_upgrade) =
         consume_detached_upgrade_exec_authorization(&data_dir);
+    let explicit_app_dir = app_dir.is_some();
+    let explicit_version = version.is_some();
     let install_dir = resolve_app_dir_for_source(app_dir, &progress_source)?;
     let install_path = resolve_app_path(&install_dir);
 
@@ -223,6 +225,10 @@ fn install_or_upgrade_app(request: AppInstallRequest) -> Result<(), BifrostError
         operation,
         dry_run,
         package_provided: package.is_some(),
+        has_undelegatable_options: package.is_some()
+            || explicit_version
+            || explicit_app_dir
+            || !include_cli,
         progress_source: &progress_source,
         desktop_handoff_managed,
         detached_exec_authorized,
@@ -261,7 +267,7 @@ fn install_or_upgrade_app(request: AppInstallRequest) -> Result<(), BifrostError
         );
         println!(
             "{}",
-            if desktop_handoff_managed {
+            if progress_source == "desktop" {
                 "Would let the current desktop shell restart after a successful install.".dimmed()
             } else {
                 "Would restart the desktop app after a successful install.".dimmed()

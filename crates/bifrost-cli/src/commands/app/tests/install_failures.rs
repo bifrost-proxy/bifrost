@@ -330,16 +330,6 @@ fn app_upgrade_entry_decision_guards_all_process_tree_and_package_cases() {
             AppOperation::Install,
             false,
             false,
-            true,
-            false,
-            Some(&core_risk)
-        ),
-        AppUpgradeEntryDecision::ProceedInline
-    );
-    assert_eq!(
-        decide_app_upgrade_entry(
-            AppOperation::Upgrade,
-            true,
             false,
             true,
             false,
@@ -350,6 +340,19 @@ fn app_upgrade_entry_decision_guards_all_process_tree_and_package_cases() {
     assert_eq!(
         decide_app_upgrade_entry(
             AppOperation::Upgrade,
+            true,
+            false,
+            false,
+            true,
+            false,
+            Some(&core_risk)
+        ),
+        AppUpgradeEntryDecision::ProceedInline
+    );
+    assert_eq!(
+        decide_app_upgrade_entry(
+            AppOperation::Upgrade,
+            false,
             false,
             false,
             true,
@@ -359,12 +362,21 @@ fn app_upgrade_entry_decision_guards_all_process_tree_and_package_cases() {
         AppUpgradeEntryDecision::ProceedInline
     );
     assert_eq!(
-        decide_app_upgrade_entry(AppOperation::Upgrade, false, false, true, false, None),
+        decide_app_upgrade_entry(
+            AppOperation::Upgrade,
+            false,
+            false,
+            false,
+            true,
+            false,
+            None
+        ),
         AppUpgradeEntryDecision::ProceedInline
     );
     assert_eq!(
         decide_app_upgrade_entry(
             AppOperation::Upgrade,
+            false,
             false,
             false,
             false,
@@ -380,6 +392,7 @@ fn app_upgrade_entry_decision_guards_all_process_tree_and_package_cases() {
             false,
             false,
             false,
+            false,
             Some(&env_risk)
         ),
         AppUpgradeEntryDecision::DelegateToAdmin
@@ -389,27 +402,42 @@ fn app_upgrade_entry_decision_guards_all_process_tree_and_package_cases() {
             AppOperation::Upgrade,
             false,
             true,
+            true,
             false,
             false,
             Some(&core_risk)
         ),
-        AppUpgradeEntryDecision::RejectInlinePackageInProcessTree
+        AppUpgradeEntryDecision::RejectInlineInProcessTree
     );
     assert_eq!(
         decide_app_upgrade_entry(
             AppOperation::Upgrade,
             false,
+            false,
+            true,
+            false,
+            false,
+            Some(&core_risk)
+        ),
+        AppUpgradeEntryDecision::RejectInlineInProcessTree
+    );
+    assert_eq!(
+        decide_app_upgrade_entry(
+            AppOperation::Upgrade,
+            false,
+            true,
             true,
             true,
             false,
             Some(&env_risk)
         ),
-        AppUpgradeEntryDecision::RejectInlinePackageInProcessTree
+        AppUpgradeEntryDecision::RejectInlineInProcessTree
     );
     assert_eq!(
         decide_app_upgrade_entry(
             AppOperation::Upgrade,
             false,
+            true,
             true,
             false,
             false,
@@ -487,22 +515,22 @@ fn app_upgrade_delegates_from_ancestor_chain_without_env_marker_and_rejects_inli
                 install_or_upgrade_app(AppInstallRequest {
                     operation: AppOperation::Upgrade,
                     package: None,
-                    app_dir: Some(app_dir),
-                    version: Some("99.0.1".to_string()),
+                    app_dir: None,
+                    version: None,
                     include_cli: true,
                     source: None,
                     dry_run: false,
                     yes: true,
                 })
-                .expect("app upgrade must delegate safely through parent Admin");
+                .expect("default app upgrade must delegate safely through parent Admin");
             }
             "reject-package" => {
                 let pkg = app_dir.join("dummy.dmg");
                 let error = install_or_upgrade_app(AppInstallRequest {
                     operation: AppOperation::Upgrade,
                     package: Some(pkg),
-                    app_dir: Some(app_dir),
-                    version: Some("99.0.1".to_string()),
+                    app_dir: None,
+                    version: None,
                     include_cli: true,
                     source: None,
                     dry_run: false,
@@ -510,6 +538,45 @@ fn app_upgrade_delegates_from_ancestor_chain_without_env_marker_and_rejects_inli
                 })
                 .expect_err("inline --package app upgrade inside target tree must fail closed");
                 assert!(error.to_string().contains("terminate this process"));
+            }
+            "reject-custom-options" => {
+                for req in [
+                    AppInstallRequest {
+                        operation: AppOperation::Upgrade,
+                        package: None,
+                        app_dir: None,
+                        version: Some("99.0.1".to_string()),
+                        include_cli: true,
+                        source: None,
+                        dry_run: false,
+                        yes: true,
+                    },
+                    AppInstallRequest {
+                        operation: AppOperation::Upgrade,
+                        package: None,
+                        app_dir: Some(app_dir.clone()),
+                        version: None,
+                        include_cli: true,
+                        source: None,
+                        dry_run: false,
+                        yes: true,
+                    },
+                    AppInstallRequest {
+                        operation: AppOperation::Upgrade,
+                        package: None,
+                        app_dir: None,
+                        version: None,
+                        include_cli: false,
+                        source: None,
+                        dry_run: false,
+                        yes: true,
+                    },
+                ] {
+                    let error = install_or_upgrade_app(req).expect_err(
+                        "custom app upgrade options inside target tree must fail closed instead of being discarded",
+                    );
+                    assert!(error.to_string().contains("terminate this process"));
+                }
             }
             other => panic!("unexpected child mode: {other}"),
         }
@@ -607,6 +674,19 @@ fn app_upgrade_delegates_from_ancestor_chain_without_env_marker_and_rejects_inli
     assert!(
         reject_status.success(),
         "inline package rejection child failed"
+    );
+
+    let reject_custom_status = Command::new(env::current_exe().expect("test exe"))
+        .args(["--exact", TEST_NAME, "--nocapture"])
+        .env(CHILD_ENV, "reject-custom-options")
+        .env("BIFROST_DATA_DIR", &data_dir)
+        .env("BIFROST_APP_INSTALL_DIR", &app_dir)
+        .env_remove(bifrost_core::EXTERNAL_CLI_WORKER_ENV)
+        .status()
+        .expect("spawn reject custom options child");
+    assert!(
+        reject_custom_status.success(),
+        "custom options (--version/--app-dir/--no-cli) rejection child failed"
     );
 }
 

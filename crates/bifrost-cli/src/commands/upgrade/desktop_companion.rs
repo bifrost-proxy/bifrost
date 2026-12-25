@@ -96,13 +96,41 @@ fn running_desktop_process(app_path: &Path) -> Option<(u32, PathBuf)> {
 
     let mut system = System::new();
     system.refresh_processes(ProcessesToUpdate::All);
-    system.processes().iter().find_map(|(pid, process)| {
-        let executable = process.exe()?;
-        #[cfg(target_os = "windows")]
-        let matches = windows_paths_match(executable, app_path);
-        #[cfg(target_os = "macos")]
-        let matches = path_is_within(executable, app_path);
-        matches.then(|| (pid.as_u32(), executable.to_path_buf()))
+    select_running_desktop_process(
+        app_path,
+        std::process::id(),
+        cfg!(target_os = "windows"),
+        system.processes().iter().filter_map(|(pid, process)| {
+            process
+                .exe()
+                .map(|executable| (pid.as_u32(), executable.to_path_buf()))
+        }),
+    )
+}
+
+#[cfg(any(test, target_os = "macos", target_os = "windows"))]
+pub(super) fn select_running_desktop_process(
+    app_path: &Path,
+    self_pid: u32,
+    is_windows: bool,
+    processes: impl IntoIterator<Item = (u32, PathBuf)>,
+) -> Option<(u32, PathBuf)> {
+    processes.into_iter().find(|(pid, executable)| {
+        if *pid == self_pid {
+            return false;
+        }
+        if is_windows {
+            windows_paths_match(executable, app_path)
+        } else {
+            #[cfg(any(test, target_os = "macos"))]
+            {
+                path_is_within(executable, app_path)
+            }
+            #[cfg(not(any(test, target_os = "macos")))]
+            {
+                executable.starts_with(app_path)
+            }
+        }
     })
 }
 
@@ -133,12 +161,18 @@ fn running_desktop_shell_process(app_path: &Path) -> Option<(u32, PathBuf)> {
     let expected_executable = desktop_shell_executable(app_path);
     let mut system = System::new();
     system.refresh_processes(ProcessesToUpdate::All);
+    let self_pid = std::process::id();
     select_running_desktop_shell_process(
         &expected_executable,
         system.processes().iter().filter_map(|(pid, process)| {
-            process
-                .exe()
-                .map(|executable| (pid.as_u32(), executable.to_path_buf()))
+            let pid_u32 = pid.as_u32();
+            (pid_u32 != self_pid)
+                .then(|| {
+                    process
+                        .exe()
+                        .map(|executable| (pid_u32, executable.to_path_buf()))
+                })
+                .flatten()
         }),
     )
 }
@@ -897,6 +931,33 @@ pub(super) fn finalize_installed_cli_upgrade(
     runtime_is_desktop_owned: bool,
     finish: impl FnOnce() -> Result<(), BifrostError>,
 ) -> Result<(), BifrostError> {
+    finalize_installed_cli_upgrade_with_desktop_check(
+        restart_executable,
+        target_version,
+        behavior,
+        is_node_package_manager,
+        runtime_is_desktop_owned,
+        finish,
+        || {
+            installed_desktop_app_path().is_some_and(|app_path| {
+                crate::commands::app::installed_desktop_app_is_target_version(
+                    &app_path,
+                    target_version,
+                )
+            })
+        },
+    )
+}
+
+pub(super) fn finalize_installed_cli_upgrade_with_desktop_check(
+    restart_executable: &Path,
+    target_version: &str,
+    behavior: UpgradeBehavior,
+    is_node_package_manager: bool,
+    runtime_is_desktop_owned: bool,
+    finish: impl FnOnce() -> Result<(), BifrostError>,
+    desktop_is_at_target: impl FnOnce() -> bool,
+) -> Result<(), BifrostError> {
     let preserve_cli_rollback = runtime_is_desktop_owned
         && !behavior.restart_proxy
         && behavior.update_desktop_app
@@ -912,7 +973,11 @@ pub(super) fn finalize_installed_cli_upgrade(
     install_skills_after_upgrade_best_effort(restart_executable);
     let finish_result = finish();
     if preserve_cli_rollback {
-        if finish_result.is_ok() {
+        // Only roll back the CLI binary when Desktop did not already reach the
+        // target version (for example, if Desktop was already replaced and only
+        // post-install relaunch failed, rolling back the CLI would create a
+        // split old-CLI / new-Desktop state).
+        if finish_result.is_ok() || desktop_is_at_target() {
             cleanup_binary_backup(restart_executable);
         } else {
             restore_binary_backup_best_effort(restart_executable);

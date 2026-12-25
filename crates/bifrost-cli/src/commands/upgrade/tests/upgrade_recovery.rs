@@ -347,6 +347,57 @@ fn caller_managed_relaunch_preserves_runtime_owner_and_custom_port() {
 }
 
 #[test]
+fn select_running_desktop_process_excludes_current_updater_pid_on_macos_and_windows() {
+    let mac_app = PathBuf::from("/Applications/Bifrost.app");
+    let mac_updater =
+        PathBuf::from("/Applications/Bifrost.app/Contents/Resources/resources/bin/bifrost");
+    let mac_shell = PathBuf::from("/Applications/Bifrost.app/Contents/MacOS/bifrost-desktop");
+    assert_eq!(
+        select_running_desktop_process(&mac_app, 700, false, vec![(700, mac_updater.clone())]),
+        None,
+        "detached updater running from inside Bifrost.app must never match itself"
+    );
+    assert_eq!(
+        select_running_desktop_process(
+            &mac_app,
+            700,
+            false,
+            vec![(700, mac_updater), (701, mac_shell.clone())],
+        ),
+        Some((701, mac_shell))
+    );
+
+    let win_app = PathBuf::from(r"C:\Users\u\AppData\Local\Bifrost\bifrost-desktop.exe");
+    assert_eq!(
+        select_running_desktop_process(
+            &win_app,
+            800,
+            true,
+            vec![(
+                800,
+                PathBuf::from(r"c:\users\u\appdata\local\bifrost\bifrost-desktop.exe")
+            )],
+        ),
+        None
+    );
+    assert_eq!(
+        select_running_desktop_process(
+            &win_app,
+            800,
+            true,
+            vec![(
+                801,
+                PathBuf::from(r"c:\users\u\appdata\local\bifrost\bifrost-desktop.exe")
+            )],
+        ),
+        Some((
+            801,
+            PathBuf::from(r"c:\users\u\appdata\local\bifrost\bifrost-desktop.exe")
+        ))
+    );
+}
+
+#[test]
 fn desktop_owned_interactive_upgrade_requires_desktop_convergence() {
     let desktop_runtime = RuntimeInfo::new(123, 19900, None, None, RuntimeStartMode::Desktop);
     let interactive_desktop =
@@ -512,6 +563,29 @@ fn finalize_installed_cli_upgrade_rolls_back_on_desktop_owned_companion_failure(
         .expect_err("desktop companion failure must propagate");
     assert!(err.to_string().contains("desktop install failed"));
     assert!(fs::read_to_string(&target).unwrap().contains("0.0.213"));
+    assert!(!backup.exists());
+
+    // Failure path AFTER Desktop already reached target (e.g. relaunch failure):
+    // do NOT roll back the CLI alone, which would create an old-CLI / new-Desktop split.
+    fs::write(&backup, "#!/bin/sh\necho 'bifrost 0.0.213'\n").expect("write old backup");
+    fs::write(&target, "#!/bin/sh\necho 'bifrost 0.0.214'\n").expect("write new cli");
+    fs::set_permissions(&backup, fs::Permissions::from_mode(0o755)).expect("chmod backup");
+    fs::set_permissions(&target, fs::Permissions::from_mode(0o755)).expect("chmod target");
+    let relaunch_err = finalize_installed_cli_upgrade_with_desktop_check(
+        &target,
+        "0.0.214",
+        desktop_behavior,
+        false,
+        true,
+        || Err(BifrostError::Config("desktop relaunch failed".to_string())),
+        || true,
+    )
+    .expect_err("relaunch failure must still propagate");
+    assert!(relaunch_err.to_string().contains("desktop relaunch failed"));
+    assert!(
+        fs::read_to_string(&target).unwrap().contains("0.0.214"),
+        "CLI must stay at target version once Desktop already reached target"
+    );
     assert!(!backup.exists());
 
     // Success path: backup is cleaned up after companion succeeds.

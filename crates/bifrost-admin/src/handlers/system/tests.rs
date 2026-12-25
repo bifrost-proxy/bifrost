@@ -422,7 +422,7 @@ fn upgrade_process_args_separate_cli_and_desktop_channels() {
 }
 
 #[test]
-fn detached_windows_upgrade_stages_executable_outside_desktop_install_dir() {
+fn detached_upgrade_stages_executable_outside_windows_and_macos_desktop_installs() {
     let temp = tempfile::tempdir().expect("tempdir");
     let install_root = temp.path().join("Bifrost");
     let bundled_bin_dir = install_root.join("resources").join("bin");
@@ -432,27 +432,71 @@ fn detached_windows_upgrade_stages_executable_outside_desktop_install_dir() {
     let bundled_cli = bundled_bin_dir.join("bifrost.exe");
     std::fs::write(&bundled_cli, b"cli-binary").expect("write fake bundled cli");
 
-    let non_windows = resolve_detached_upgrade_program(&bundled_cli, false, true)
-        .expect("non-windows returns original path");
-    assert_eq!(non_windows, bundled_cli);
+    let (non_desktop_os, app_dir) =
+        resolve_detached_upgrade_program(&bundled_cli, false, false, true)
+            .expect("linux returns original path");
+    assert_eq!(non_desktop_os, bundled_cli);
+    assert_eq!(app_dir, None);
 
-    let non_detached = resolve_detached_upgrade_program(&bundled_cli, true, false)
-        .expect("webview handoff returns original path");
+    let (non_detached, app_dir) =
+        resolve_detached_upgrade_program(&bundled_cli, true, false, false)
+            .expect("webview handoff returns original path");
     assert_eq!(non_detached, bundled_cli);
+    assert_eq!(app_dir, None);
 
-    let staged = resolve_detached_upgrade_program(&bundled_cli, true, true)
+    let (staged, win_app_dir) = resolve_detached_upgrade_program(&bundled_cli, true, false, true)
         .expect("windows detached desktop stages binary outside install dir");
     assert_ne!(staged, bundled_cli);
     assert!(!staged.starts_with(&install_root));
+    assert_eq!(win_app_dir.as_deref(), Some(install_root.as_path()));
     assert_eq!(std::fs::read(&staged).expect("read staged"), b"cli-binary");
     let _ = std::fs::remove_file(&staged);
 
     let standalone = temp.path().join("standalone").join("bifrost.exe");
     std::fs::create_dir_all(standalone.parent().unwrap()).expect("create standalone dir");
     std::fs::write(&standalone, b"standalone").expect("write standalone");
-    let unchanged = resolve_detached_upgrade_program(&standalone, true, true)
+    let (unchanged, app_dir) = resolve_detached_upgrade_program(&standalone, true, false, true)
         .expect("standalone cli outside desktop dir is used directly");
     assert_eq!(unchanged, standalone);
+    assert_eq!(app_dir, None);
+
+    // macOS: bundled sidecar inside `Bifrost.app` must also be staged outside
+    // the bundle while preserving the bundle's parent directory as `--app-dir`.
+    let custom_apps = temp.path().join("CustomApplications");
+    let mac_bundled_bin = custom_apps
+        .join("Bifrost.app")
+        .join("Contents")
+        .join("Resources")
+        .join("resources")
+        .join("bin")
+        .join("bifrost");
+    std::fs::create_dir_all(mac_bundled_bin.parent().unwrap()).expect("create mac bundle bin");
+    std::fs::write(&mac_bundled_bin, b"#!/bin/sh\nexit 0\n").expect("write fake mac cli");
+
+    let (mac_staged, mac_app_dir) =
+        resolve_detached_upgrade_program(&mac_bundled_bin, false, true, true)
+            .expect("macOS detached desktop stages binary outside .app bundle");
+    assert_ne!(mac_staged, mac_bundled_bin);
+    assert!(!mac_staged.starts_with(custom_apps.join("Bifrost.app")));
+    assert_eq!(mac_app_dir.as_deref(), Some(custom_apps.as_path()));
+    assert_eq!(
+        std::fs::read(&mac_staged).expect("read staged mac"),
+        b"#!/bin/sh\nexit 0\n"
+    );
+    #[cfg(unix)]
+    {
+        let status = std::process::Command::new(&mac_staged)
+            .status()
+            .expect("staged unix updater must be executable");
+        assert!(status.success());
+    }
+    let _ = std::fs::remove_file(&mac_staged);
+
+    let (mac_standalone, app_dir) =
+        resolve_detached_upgrade_program(&standalone, false, true, true)
+            .expect("standalone cli outside .app bundle is used directly");
+    assert_eq!(mac_standalone, standalone);
+    assert_eq!(app_dir, None);
 }
 
 #[test]
