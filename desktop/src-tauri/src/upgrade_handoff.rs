@@ -426,15 +426,56 @@ pub(super) fn abort_cancelled_upgrade_relaunch(state: &BackendState, shutdown_er
     true
 }
 
+pub(super) fn resolve_desktop_upgrade_terminal_target_version(
+    explicit_target: Option<&str>,
+    previous: &UpgradeProgress,
+    phase: UpgradePhase,
+    current_app_version: &str,
+) -> Option<String> {
+    let normalize = |raw: &str| {
+        let trimmed = raw.trim().trim_start_matches('v');
+        (!trimmed.is_empty()).then(|| trimmed.to_string())
+    };
+    if let Some(target) = explicit_target.and_then(normalize) {
+        return Some(target);
+    }
+    if previous.is_active() {
+        if let Some(prev_target) = previous.target_version.as_deref().and_then(normalize) {
+            return Some(prev_target);
+        }
+    }
+    match phase {
+        UpgradePhase::Completed => normalize(current_app_version),
+        _ => previous.target_version.as_deref().and_then(normalize),
+    }
+}
+
+#[cfg(test)]
 pub(super) fn write_desktop_upgrade_terminal_progress(
     data_dir: &Path,
     phase: UpgradePhase,
     message: &str,
     error: Option<String>,
 ) {
+    write_desktop_upgrade_terminal_progress_with_target(data_dir, phase, message, None, error);
+}
+
+pub(super) fn write_desktop_upgrade_terminal_progress_with_target(
+    data_dir: &Path,
+    phase: UpgradePhase,
+    message: &str,
+    explicit_target: Option<&str>,
+    error: Option<String>,
+) {
     let previous = read_progress(data_dir);
+    let target_version = resolve_desktop_upgrade_terminal_target_version(
+        explicit_target,
+        &previous,
+        phase,
+        env!("CARGO_PKG_VERSION"),
+    );
     let progress = UpgradeProgress::new(phase, message)
-        .with_target(previous.target_version)
+        .with_target(target_version)
         .with_source(Some(
             previous.source.unwrap_or_else(|| "desktop".to_string()),
         ))
@@ -443,14 +484,23 @@ pub(super) fn write_desktop_upgrade_terminal_progress(
 }
 
 pub(super) fn persist_desktop_upgrade_handoff_failure(data_dir: &Path, message: String) -> String {
+    persist_desktop_upgrade_handoff_failure_with_target(data_dir, None, message)
+}
+
+pub(super) fn persist_desktop_upgrade_handoff_failure_with_target(
+    data_dir: &Path,
+    explicit_target: Option<&str>,
+    message: String,
+) -> String {
     append_desktop_bootstrap_log(
         data_dir,
         format!("desktop upgrade restart handoff failed: {message}"),
     );
-    write_desktop_upgrade_terminal_progress(
+    write_desktop_upgrade_terminal_progress_with_target(
         data_dir,
         UpgradePhase::Failed,
         "Desktop restart handoff failed",
+        explicit_target,
         Some(message.clone()),
     );
     message
@@ -706,7 +756,11 @@ pub(super) fn run_desktop_upgrade_relaunch_helper_from_env() -> bool {
                 marker.old_app_pid,
                 Some(marker.created_at_ms),
             );
-            let _ = persist_desktop_upgrade_handoff_failure(&data_dir, reason);
+            let _ = persist_desktop_upgrade_handoff_failure_with_target(
+                &data_dir,
+                marker.target_version.as_deref(),
+                reason,
+            );
             return true;
         }
         UpgradeRelaunchHelperDecision::LaunchTarget => {}
@@ -731,10 +785,11 @@ pub(super) fn run_desktop_upgrade_relaunch_helper_from_env() -> bool {
         Err(error) => {
             let message = format!("desktop upgrade relaunch helper failed to open target: {error}");
             append_desktop_bootstrap_log(&data_dir, &message);
-            write_desktop_upgrade_terminal_progress(
+            write_desktop_upgrade_terminal_progress_with_target(
                 &data_dir,
                 UpgradePhase::Failed,
                 "Desktop app restart failed",
+                marker.target_version.as_deref(),
                 Some(message),
             );
         }
@@ -760,7 +815,12 @@ pub(super) fn sanitize_desktop_upgrade_relaunch_command(command: &mut Command) {
     command
         .env_remove(DESKTOP_UPGRADE_RELAUNCH_HELPER_ENV)
         .env_remove(DESKTOP_UPGRADE_RELAUNCH_MARKER_ENV)
-        .env_remove(DESKTOP_UPGRADE_RELAUNCH_TARGET_ENV);
+        .env_remove(DESKTOP_UPGRADE_RELAUNCH_TARGET_ENV)
+        .env_remove(EXTERNAL_CLI_WORKER_ENV)
+        .env_remove(bifrost_core::upgrade_progress::DETACHED_UPGRADE_EXEC_TOKEN_ENV)
+        .env_remove(bifrost_core::upgrade_progress::DETACHED_DESKTOP_UPGRADE_ENV)
+        .env_remove("BIFROST_PARENT_UPGRADE_LOCK_TOKEN_INTERNAL")
+        .env_remove("BIFROST_PARENT_UPGRADE_LOCK_OWNER_PID_INTERNAL");
 }
 
 pub(super) fn wait_for_process_exit_until(
@@ -894,11 +954,16 @@ pub(super) fn restart_desktop_after_update(app: AppHandle) -> Result<(), String>
             format!("failed to prepare deferred desktop install: {error}"),
         )
     })?;
-    let target_version = read_progress(&state.data_dir).target_version.or_else(|| {
-        pending_install
-            .as_ref()
-            .map(|pending| pending.target_version.clone())
-    });
+    let previous_progress = read_progress(&state.data_dir);
+    let target_version = pending_install
+        .as_ref()
+        .map(|pending| pending.target_version.clone())
+        .or_else(|| {
+            previous_progress
+                .is_active()
+                .then_some(previous_progress.target_version)
+                .flatten()
+        });
     let app_target = desktop_relaunch_target(&exe);
     let marker = DesktopUpgradeRelaunchMarker {
         schema_version: DESKTOP_UPGRADE_RELAUNCH_SCHEMA_VERSION,

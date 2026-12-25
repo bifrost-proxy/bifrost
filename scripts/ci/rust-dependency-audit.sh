@@ -32,4 +32,5 @@ nightly_rustc="$(rustup which --toolchain nightly rustc)"
 RUSTUP_TOOLCHAIN=nightly \
   RUSTC="$nightly_rustc" \
   SKIP_FRONTEND_BUILD=1 \
+  CARGO_BUILD_JOBS="${CARGO_UDEPS_JOBS:-2}" \
   cargo udeps --workspace --all-targets --all-features --locked

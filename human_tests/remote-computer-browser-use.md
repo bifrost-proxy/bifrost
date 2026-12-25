@@ -261,7 +261,27 @@
   - macOS 下安装流程创建并签名 `Bifrost Computer Use.app` 载体包（解耦终端 TCC 身份并支持全屏发光接管边框与虚拟光标）；Admin API 错误方法返回 HTTP 405。
   - WebUI `AutomationPanel` 与 `AutomationOnboardingModal` 在亮/暗双主题下均使用 Ant Design token 渲染，状态标签对比度清晰，点击 `Install & Launch Helper App` 后完成安装启动并自动刷新状态。
 
-### TC-RCB-17：顶层本机优先 CLI、本机 Coding Agent MCP 自动探测/幂等注册、跨设备 MCP `list_devices` 与三套高召回 Skills 验证
+### TC-RCB-17：macOS Automation / Accessibility TCC 实时探测、Helper 权限状态暴露与 WebUI 授权后自动刷新回归
+- **原 Bug 复现背景**：
+  - `probe_permissions()` 此前对 macOS `automation` 固定返回 `PermissionState::Unknown`，即使用户已授权也持续展示黄色 `Check` 徽章。
+  - `open_system_permission_settings("automation")` / `("accessibility")` 此前只打开系统设置 URL，未先调用 `AEDeterminePermissionToAutomateTarget(..., askUserIfNeeded=true)` 或 `AXIsProcessTrustedWithOptions({ kAXTrustedCheckOptionPrompt: true })`，导致应用不出现在系统设置 → 隐私与安全性 → 自动化列表中；WebUI 点击 `Authorize` 后也不会自动刷新/轮询状态。
+- **操作步骤**：
+  1. 校验 `desktop/src-tauri/Info.plist`（`plutil -lint desktop/src-tauri/Info.plist`）包含 `NSAppleEventsUsageDescription` 与 `NSScreenCaptureUsageDescription`，确保 Tauri v2 打包 `Bifrost.app` 时自动合入 TCC 描述。
+  2. 在隔离临时数据目录执行 `BIFROST_DATA_DIR=./.bifrost-human-test-automation ./target/debug/bifrost remote doctor --json`，检查 `permissions.items` 中 `id == "automation"` 的 `state` 字段以及 `cua_helper.automation_permission` 字段。
+  3. 使用隔离临时数据目录与空闲端口（非 9900，启用 `BIFROST_DISABLE_TRAY=1 BIFROST_SYNC_DISABLE_AUTO_LOGIN_PROMPT=1 BIFROST_DISABLE_AUTOMATION_PROMPT=1 BIFROST_AUTOMATION_DRY_RUN_OPEN=1 --no-system-proxy`）启动临时 Bifrost 实例，依次调用：
+     - `GET /_bifrost/api/remote-invoke/automation/status`
+     - `GET /_bifrost/api/remote-invoke/automation/helper/status`
+     - `POST /_bifrost/api/remote-invoke/automation/permissions/open`（依次传入 `{"permission_id":"automation"}`、`{"permission_id":"screen_recording"}`、`{"permission_id":"accessibility","target":"local"}`、`{"permission_id":"automation","target":"helper"}` 与 `{"permission_id":"automation","target":"invalid"}`，并在运行模拟 Helper 时确认默认请求自动先向 Helper 转发 `permissions.request`、显式 `target: "helper"` 转发 `permissions.open`）
+  4. 验证前端 `AutomationPanel` 与 `AutomationOnboardingModal` 在亮色（Light）与暗色（Dark）双主题下的渲染与交互：
+     - 点击 `Authorize` 后立即刷新并在未立即授权时按有界短轮询自动收敛徽章到 `Granted` 后提前停止轮询，不覆盖未保存表单。
+     - Helper 卡片清晰展示 `Accessibility`、`Screen Recording`、`Automation` 三项 TCC 状态，并在 Helper 运行时支持点击各行 `Authorize` 转发 `target: "helper"` 请求。
+- **预期结果**：
+  - `desktop/src-tauri/Info.plist` 通过 plist 语法校验并完整声明两项 macOS TCC 用途说明。
+  - macOS 下 `bifrost remote doctor --json` 与 `GET /automation/status` 返回真实 `AEDeterminePermissionToAutomateTarget` 探测结果（System Events 运行且已授权时返回 `"granted"`，未运行时被动探测返回 `"unknown"` 不误拉起进程），且 `GET /automation/helper/status` 与 `cua_helper` 包含 `automation_permission` 字段；Screen Recording 授权路径执行 `CGRequestScreenCaptureAccess` + 1x1 `CGWindowListCreateImage` 探针后立即释放图像。
+  - `POST /permissions/open` 对 `local` 返回 HTTP 200（含 `target: "local"` 与对应 `opened_url`，运行中 Helper 自动收到 `permissions.request`），对未运行 Helper 时的 `target: "helper"` 返回 HTTP 404（运行中时转发 `permissions.open` 并返回 200），对非法 `target` 返回 HTTP 400。
+  - WebUI 亮/暗双主题均由 Ant Design token 驱动，无硬编码色值，点击 `Authorize` 后徽章自动收敛且 Helper 三项 TCC 状态及转发交互全部正常。
+
+### TC-RCB-18：顶层本机优先 CLI、本机 Coding Agent MCP 自动探测/幂等注册、跨设备 MCP `list_devices` 与三套高召回 Skills 验证
 - **操作步骤**：
   1. 使用隔离临时 HOME 与临时数据目录（严禁触碰真实 `~/.codex` / `~/.trae` / `~/.claude.json`）：
      ```bash

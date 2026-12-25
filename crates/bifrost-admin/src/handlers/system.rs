@@ -13,9 +13,11 @@ use std::os::unix::process::CommandExt;
 use std::os::windows::process::CommandExt;
 
 use bifrost_core::upgrade_progress::{
-    consume_desktop_upgrade_origin_token, is_stale, read_progress, write_progress, UpgradePhase,
-    UpgradeProgress, DEFAULT_STALE_SECS,
+    consume_desktop_upgrade_origin_token_kind, is_stale, issue_detached_upgrade_exec_token,
+    read_progress, write_progress, DesktopUpgradeOriginKind, UpgradePhase, UpgradeProgress,
+    DEFAULT_STALE_SECS, DETACHED_DESKTOP_UPGRADE_ENV, DETACHED_UPGRADE_EXEC_TOKEN_ENV,
 };
+use bifrost_core::EXTERNAL_CLI_WORKER_ENV;
 use bifrost_storage::data_dir;
 use http_body_util::BodyExt;
 use hyper::{body::Incoming, Method, Request, Response, StatusCode};
@@ -292,10 +294,10 @@ async fn start_upgrade(
         std::process::id(),
         state.port(),
     );
-    let webview_origin =
-        validated_webview_upgrade_origin(&dir, requested_channel, desktop_origin_token);
+    let desktop_origin =
+        validated_desktop_upgrade_origin(&dir, requested_channel, desktop_origin_token);
     if let Err(message) =
-        validate_upgrade_request_channel(requested_channel, channel, webview_origin)
+        validate_upgrade_request_channel(requested_channel, channel, desktop_origin)
     {
         return error_response(StatusCode::CONFLICT, message);
     }
@@ -325,11 +327,12 @@ async fn start_upgrade(
     write_progress(&dir, &initial);
 
     if let Err(error) = spawn_upgrade_process(
+        &dir,
         channel,
         Some(target_version.as_str()),
         running_proxy,
         None,
-        webview_origin,
+        desktop_origin,
     ) {
         warn!(error = %error, "[SYSTEM] failed to spawn self-update subprocess");
         let failed = UpgradeProgress::new(UpgradePhase::Failed, "Upgrade failed to start")
@@ -784,23 +787,35 @@ fn effective_upgrade_channel(_requested: UpgradeChannel, desktop_core: bool) -> 
 fn validate_upgrade_request_channel(
     requested: UpgradeChannel,
     orchestrator: UpgradeChannel,
-    webview_origin: bool,
+    desktop_origin: Option<DesktopUpgradeOriginKind>,
 ) -> Result<(), &'static str> {
     if orchestrator == UpgradeChannel::Desktop
-        && (requested != UpgradeChannel::Desktop || !webview_origin)
+        && (requested != UpgradeChannel::Desktop || desktop_origin.is_none())
     {
         return Err("A desktop-owned core must be upgraded from the Bifrost desktop app");
     }
     Ok(())
 }
 
+fn validated_desktop_upgrade_origin(
+    data_dir: &Path,
+    requested: UpgradeChannel,
+    token: Option<&str>,
+) -> Option<DesktopUpgradeOriginKind> {
+    if requested != UpgradeChannel::Desktop {
+        return None;
+    }
+    token.and_then(|token| consume_desktop_upgrade_origin_token_kind(data_dir, token))
+}
+
+#[cfg(test)]
 fn validated_webview_upgrade_origin(
     data_dir: &Path,
     requested: UpgradeChannel,
     token: Option<&str>,
 ) -> bool {
-    requested == UpgradeChannel::Desktop
-        && token.is_some_and(|token| consume_desktop_upgrade_origin_token(data_dir, token))
+    validated_desktop_upgrade_origin(data_dir, requested, token)
+        == Some(DesktopUpgradeOriginKind::Webview)
 }
 
 fn upgrade_request_plan(
@@ -815,23 +830,103 @@ fn upgrade_request_plan(
     (requested, orchestrator, running_proxy)
 }
 
+fn resolve_detached_upgrade_program(
+    current_exe: &Path,
+    is_windows: bool,
+    is_macos: bool,
+    detached_desktop: bool,
+) -> std::io::Result<(PathBuf, Option<PathBuf>)> {
+    if !detached_desktop {
+        return Ok((current_exe.to_path_buf(), None));
+    }
+    if is_windows {
+        // On Windows, a bundled sidecar executable running inside the Desktop
+        // install directory locks that directory against MSI/EXE replacement.
+        // Copy it to a temporary detached path before spawning the updater.
+        // Avoid treating `bifrost.exe` itself as legacy `Bifrost.exe` on
+        // case-insensitive filesystems.
+        let exe_parent = current_exe.parent();
+        let desktop_install_dir = current_exe.ancestors().skip(1).find(|ancestor| {
+            ancestor.join("bifrost-desktop.exe").is_file()
+                || (Some(*ancestor) != exe_parent && ancestor.join("Bifrost.exe").is_file())
+        });
+        let Some(install_dir) = desktop_install_dir else {
+            return Ok((current_exe.to_path_buf(), None));
+        };
+        let staged = std::env::temp_dir().join(format!(
+            "bifrost-detached-updater-{}.exe",
+            uuid::Uuid::new_v4().simple()
+        ));
+        fs::copy(current_exe, &staged)?;
+        return Ok((staged, Some(install_dir.to_path_buf())));
+    }
+    if is_macos {
+        // On macOS, a bundled sidecar executing from inside `Bifrost.app`
+        // would both run inside the bundle being replaced and appear in bundle
+        // process scans during shutdown. Stage a detached copy outside the
+        // `.app` bundle and forward the bundle's parent directory so custom
+        // install locations (e.g. `~/Applications`) are preserved.
+        let app_bundle = current_exe.ancestors().skip(1).find(|ancestor| {
+            ancestor
+                .extension()
+                .and_then(|ext| ext.to_str())
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("app"))
+                && ancestor.join("Contents").is_dir()
+        });
+        let Some(bundle) = app_bundle else {
+            return Ok((current_exe.to_path_buf(), None));
+        };
+        let staged = std::env::temp_dir().join(format!(
+            "bifrost-detached-updater-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        fs::copy(current_exe, &staged)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&staged, fs::Permissions::from_mode(0o755));
+        }
+        return Ok((staged, bundle.parent().map(Path::to_path_buf)));
+    }
+    Ok((current_exe.to_path_buf(), None))
+}
+
 fn spawn_upgrade_process(
+    data_dir: &Path,
     channel: UpgradeChannel,
     target_version: Option<&str>,
     running_proxy: Option<(u32, u16)>,
     app_dir: Option<&Path>,
-    webview_origin: bool,
+    desktop_origin: Option<DesktopUpgradeOriginKind>,
 ) -> std::io::Result<()> {
-    let program = std::env::current_exe().unwrap_or_else(|_| "bifrost".into());
+    let detached_desktop = channel == UpgradeChannel::Desktop
+        && desktop_origin == Some(DesktopUpgradeOriginKind::DetachedCli);
+    let current_exe = std::env::current_exe().unwrap_or_else(|_| "bifrost".into());
+    let detached_exec_token = if detached_desktop {
+        Some(issue_detached_upgrade_exec_token(data_dir)?)
+    } else {
+        None
+    };
+    let (program, inferred_app_dir) = resolve_detached_upgrade_program(
+        &current_exe,
+        cfg!(windows),
+        cfg!(target_os = "macos"),
+        detached_desktop,
+    )?;
+    let effective_app_dir = app_dir.or(inferred_app_dir.as_deref());
 
     let mut command = Command::new(&program);
-    command.args(upgrade_process_args(
-        channel,
-        target_version,
-        running_proxy,
-        app_dir,
-    ));
-    for (key, value) in upgrade_process_environment(channel, webview_origin) {
+    command
+        .args(upgrade_process_args(
+            channel,
+            target_version,
+            running_proxy,
+            effective_app_dir,
+        ))
+        .env_remove(EXTERNAL_CLI_WORKER_ENV);
+    for (key, value) in
+        upgrade_process_environment(channel, desktop_origin, detached_exec_token.as_deref())
+    {
         command.env(key, value);
     }
     command
@@ -841,13 +936,24 @@ fn spawn_upgrade_process(
 
     #[cfg(unix)]
     {
-        command.process_group(0);
+        // Start a brand-new session and process group so the updater is
+        // completely detached from the caller's worker group and controlling
+        // terminal, surviving both core shutdown and Desktop quit.
+        // Do not combine with `.process_group(0)` because `setsid(2)` fails
+        // with EPERM when the child is already a process-group leader.
+        unsafe {
+            command.pre_exec(|| {
+                let _ = nix::unistd::setsid();
+                Ok(())
+            });
+        }
     }
     #[cfg(windows)]
     {
         const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
         const DETACHED_PROCESS: u32 = 0x0000_0008;
-        command.creation_flags(CREATE_NEW_PROCESS_GROUP | DETACHED_PROCESS);
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        command.creation_flags(CREATE_NEW_PROCESS_GROUP | DETACHED_PROCESS | CREATE_NO_WINDOW);
     }
 
     let mut child = command.spawn()?;
@@ -857,6 +963,7 @@ fn spawn_upgrade_process(
         child_pid,
         program = %program.display(),
         channel = ?channel,
+        desktop_origin = ?desktop_origin,
         target_version = target_version.unwrap_or("latest"),
         "spawned background self-update subprocess"
     );
@@ -879,19 +986,30 @@ fn spawn_upgrade_process(
 
 fn upgrade_process_environment(
     channel: UpgradeChannel,
-    webview_origin: bool,
-) -> Vec<(&'static str, &'static str)> {
+    desktop_origin: Option<DesktopUpgradeOriginKind>,
+    detached_exec_token: Option<&str>,
+) -> Vec<(&'static str, String)> {
     let mut environment = Vec::new();
+    let webview_origin = desktop_origin == Some(DesktopUpgradeOriginKind::Webview);
     if webview_origin {
         // Preserve the initiating surface independently from runtime owner.
         // A CLI-owned core can still be controlled by the desktop WebView.
-        environment.push((WEBVIEW_UPGRADE_ORIGIN_ENV, "1"));
+        environment.push((WEBVIEW_UPGRADE_ORIGIN_ENV, "1".to_string()));
     }
     if channel == UpgradeChannel::Desktop {
-        // Only the App-owned orchestrator itself leaves installation/restart
-        // work for the Tauri shell. CLI-owned orchestration decides this later
-        // after it has also checked whether the installed shell is running.
-        environment.push((DESKTOP_UPGRADE_HANDOFF_ENV, "1"));
+        if desktop_origin == Some(DesktopUpgradeOriginKind::DetachedCli) {
+            // Delegated from a local CLI/worker without an active WebView poll
+            // loop: let the detached updater itself shut down, replace, and
+            // relaunch Desktop reliably.
+            environment.push((DETACHED_DESKTOP_UPGRADE_ENV, "1".to_string()));
+            if let Some(token) = detached_exec_token {
+                environment.push((DETACHED_UPGRADE_EXEC_TOKEN_ENV, token.to_string()));
+            }
+        } else {
+            // WebView-initiated App-owned upgrade hands the final restart off
+            // to the Tauri shell once files are staged/replaced.
+            environment.push((DESKTOP_UPGRADE_HANDOFF_ENV, "1".to_string()));
+        }
     }
     environment
 }
@@ -950,517 +1068,4 @@ fn upgrade_log_stdio() -> Stdio {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::{
-        build_cli_install_status, check_unified_version_for_channel, check_version,
-        desktop_core_env_enabled, desktop_version_check_uses_standalone_cli,
-        effective_upgrade_channel, install_binary_atomically, install_cli_from_current_exe,
-        merge_companion_update, normalize_progress, parse_upgrade_channel, spawn_upgrade_process,
-        start_upgrade, upgrade_process_args, upgrade_process_environment, upgrade_request_plan,
-        upgrade_start_lock, validate_upgrade_request_channel, validated_webview_upgrade_origin,
-        CliInstallRequest, StatusCode, UpgradeChannel,
-    };
-    use bifrost_core::upgrade_progress::{UpgradePhase, UpgradeProgress, DEFAULT_STALE_SECS};
-    use chrono::Utc;
-    use std::path::Path;
-    use std::sync::Arc;
-
-    fn version_response(
-        current: &str,
-        latest: &str,
-        has_update: bool,
-    ) -> crate::VersionCheckResponse {
-        crate::VersionCheckResponse {
-            has_update,
-            current_version: current.to_string(),
-            latest_version: Some(latest.to_string()),
-            release_highlights: vec![format!("release {latest}")],
-            release_url: Some(format!("https://example.test/v{latest}")),
-            checked_at: Some("2026-07-18T00:00:00Z".to_string()),
-        }
-    }
-
-    #[test]
-    fn companion_version_drift_keeps_the_unified_update_available() {
-        let primary = version_response("0.0.156", "0.0.156", false);
-        let companion = version_response("0.0.155", "0.0.156", true);
-        let merged = merge_companion_update(primary, companion);
-        assert!(merged.has_update);
-        assert_eq!(merged.current_version, "0.0.155");
-        assert_eq!(merged.latest_version.as_deref(), Some("0.0.156"));
-
-        let primary_update = version_response("0.0.154", "0.0.156", true);
-        let companion_update = version_response("0.0.155", "0.0.157", true);
-        assert_eq!(
-            merge_companion_update(primary_update, companion_update)
-                .latest_version
-                .as_deref(),
-            Some("0.0.156"),
-            "the primary target remains pinned when both components need an update"
-        );
-    }
-
-    #[test]
-    fn desktop_version_check_only_probes_standalone_cli_for_desktop_owned_core() {
-        assert!(desktop_version_check_uses_standalone_cli(true));
-        assert!(!desktop_version_check_uses_standalone_cli(false));
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn desktop_unified_version_check_executes_both_runtime_owner_paths() {
-        const CHILD_ENV: &str = "BIFROST_TEST_DESKTOP_VERSION_OWNER_CHILD";
-        if std::env::var(CHILD_ENV).ok().as_deref() != Some("1") {
-            let status = std::process::Command::new(
-                std::env::current_exe().expect("current test executable"),
-            )
-            .args([
-                "--exact",
-                "handlers::system::tests::desktop_unified_version_check_executes_both_runtime_owner_paths",
-                "--nocapture",
-            ])
-            .env(CHILD_ENV, "1")
-            .env_remove("BIFROST_DATA_DIR")
-            .env_remove("BIFROST_APP_INSTALL_DIR")
-            .env_remove("BIFROST_INSTALL_DIR")
-            .env_remove(super::DESKTOP_CORE_ENV)
-            .status()
-            .expect("spawn isolated desktop version owner test");
-            assert!(
-                status.success(),
-                "isolated desktop version owner test failed"
-            );
-            return;
-        }
-        use std::os::unix::fs::PermissionsExt;
-        let dir = tempfile::tempdir().expect("tempdir");
-        let cli_dir = dir.path().join("bin");
-        std::fs::create_dir_all(&cli_dir).expect("create CLI dir");
-        let cli_path = cli_dir.join("bifrost");
-        std::fs::write(&cli_path, "#!/bin/sh\nprintf 'bifrost 0.0.1\\n'\n")
-            .expect("write stale CLI fixture");
-        let mut permissions = std::fs::metadata(&cli_path)
-            .expect("stale CLI metadata")
-            .permissions();
-        permissions.set_mode(0o755);
-        std::fs::set_permissions(&cli_path, permissions).expect("make stale CLI executable");
-        let _data_dir_guard = crate::test_env::BifrostDataDirGuard::set(dir.path());
-        std::env::set_var("BIFROST_APP_INSTALL_DIR", dir.path().join("missing-app"));
-        std::env::set_var("PATH", &cli_dir);
-        std::fs::write(
-            dir.path().join("version_cache.json"),
-            serde_json::json!({
-                "latest_version": env!("CARGO_PKG_VERSION"),
-                "release_highlights": ["runtime owner test"],
-                "checked_at": Utc::now(),
-            })
-            .to_string(),
-        )
-        .expect("write fresh version cache");
-        let state = Arc::new(crate::state::AdminState::new(0));
-        std::env::remove_var(super::DESKTOP_CORE_ENV);
-        let cli_owned =
-            check_unified_version_for_channel(state.clone(), false, UpgradeChannel::Desktop).await;
-        assert!(!cli_owned.has_update);
-        assert_eq!(cli_owned.current_version, env!("CARGO_PKG_VERSION"));
-        std::env::set_var(super::DESKTOP_CORE_ENV, "1");
-        let app_owned =
-            check_unified_version_for_channel(state.clone(), false, UpgradeChannel::Desktop).await;
-        assert!(app_owned.has_update);
-        assert_eq!(app_owned.current_version, "0.0.1");
-        assert_eq!(
-            app_owned.latest_version.as_deref(),
-            Some(env!("CARGO_PKG_VERSION"))
-        );
-        std::fs::write(&cli_path, "#!/bin/sh\nexit 1\n").expect("break CLI version fixture");
-        let app_owned_without_cli_version =
-            check_unified_version_for_channel(state, false, UpgradeChannel::Desktop).await;
-        assert!(!app_owned_without_cli_version.has_update);
-        assert_eq!(
-            app_owned_without_cli_version.current_version,
-            env!("CARGO_PKG_VERSION")
-        );
-    }
-
-    #[test]
-    fn stale_active_progress_is_normalized_to_failed() {
-        let mut progress = UpgradeProgress::new(UpgradePhase::Downloading, "Downloading…")
-            .with_target(Some("0.0.104".to_string()))
-            .with_source(Some("admin".to_string()));
-        progress.updated_at =
-            (Utc::now() - chrono::Duration::seconds(DEFAULT_STALE_SECS + 30)).to_rfc3339();
-
-        let normalized = normalize_progress(progress);
-        assert_eq!(normalized.phase, UpgradePhase::Failed);
-        assert_eq!(normalized.target_version, Some("0.0.104".to_string()));
-        assert_eq!(normalized.source, Some("admin".to_string()));
-        assert!(normalized.error.is_some());
-    }
-
-    #[test]
-    fn fresh_active_progress_passes_through() {
-        let progress = UpgradeProgress::new(UpgradePhase::Downloading, "Downloading…")
-            .with_percent(Some(42.0));
-        let normalized = normalize_progress(progress.clone());
-        assert_eq!(normalized.phase, UpgradePhase::Downloading);
-        assert_eq!(normalized.percent, Some(42.0));
-    }
-
-    #[test]
-    fn terminal_progress_passes_through_even_when_old() {
-        let mut completed = UpgradeProgress::new(UpgradePhase::Completed, "Done");
-        completed.updated_at =
-            (Utc::now() - chrono::Duration::seconds(DEFAULT_STALE_SECS + 300)).to_rfc3339();
-        assert_eq!(normalize_progress(completed).phase, UpgradePhase::Completed);
-
-        let idle = UpgradeProgress::idle();
-        assert_eq!(normalize_progress(idle).phase, UpgradePhase::Idle);
-    }
-
-    #[test]
-    fn parse_upgrade_channel_defaults_to_cli_and_accepts_desktop_aliases() {
-        assert_eq!(parse_upgrade_channel(None), UpgradeChannel::Cli);
-        assert_eq!(
-            parse_upgrade_channel(Some("refresh=true")),
-            UpgradeChannel::Cli
-        );
-        assert_eq!(
-            parse_upgrade_channel(Some("channel=desktop")),
-            UpgradeChannel::Desktop
-        );
-        assert_eq!(
-            parse_upgrade_channel(Some("refresh=true&target=desktop")),
-            UpgradeChannel::Desktop
-        );
-        assert_eq!(
-            parse_upgrade_channel(Some("source=desktop")),
-            UpgradeChannel::Desktop
-        );
-    }
-
-    #[test]
-    fn runtime_owner_overrides_the_request_channel() {
-        assert_eq!(
-            effective_upgrade_channel(UpgradeChannel::Desktop, false),
-            UpgradeChannel::Cli
-        );
-        assert_eq!(
-            effective_upgrade_channel(UpgradeChannel::Cli, true),
-            UpgradeChannel::Desktop
-        );
-        assert!(desktop_core_env_enabled(Some("true".into())));
-        assert!(desktop_core_env_enabled(Some("1".into())));
-        assert!(!desktop_core_env_enabled(Some("0".into())));
-        assert!(!desktop_core_env_enabled(None));
-
-        assert_eq!(
-            upgrade_request_plan(Some("channel=desktop"), false, 12345, 19900),
-            (
-                UpgradeChannel::Desktop,
-                UpgradeChannel::Cli,
-                Some((12345, 19900))
-            )
-        );
-        assert_eq!(
-            upgrade_request_plan(Some("channel=cli"), true, 12345, 19900),
-            (UpgradeChannel::Cli, UpgradeChannel::Desktop, None)
-        );
-        assert_eq!(
-            validate_upgrade_request_channel(UpgradeChannel::Cli, UpgradeChannel::Desktop, false,),
-            Err("A desktop-owned core must be upgraded from the Bifrost desktop app")
-        );
-        assert_eq!(
-            validate_upgrade_request_channel(
-                UpgradeChannel::Desktop,
-                UpgradeChannel::Desktop,
-                false,
-            ),
-            Err("A desktop-owned core must be upgraded from the Bifrost desktop app")
-        );
-        assert!(validate_upgrade_request_channel(
-            UpgradeChannel::Desktop,
-            UpgradeChannel::Desktop,
-            true,
-        )
-        .is_ok());
-        assert!(
-            validate_upgrade_request_channel(UpgradeChannel::Cli, UpgradeChannel::Cli, false,)
-                .is_ok()
-        );
-        assert!(validate_upgrade_request_channel(
-            UpgradeChannel::Desktop,
-            UpgradeChannel::Cli,
-            false,
-        )
-        .is_ok());
-
-        let dir = tempfile::tempdir().expect("tempdir");
-        assert!(!validated_webview_upgrade_origin(
-            dir.path(),
-            UpgradeChannel::Desktop,
-            None,
-        ));
-        let token = bifrost_core::upgrade_progress::issue_desktop_upgrade_origin_token(dir.path())
-            .expect("issue desktop origin");
-        assert!(!validated_webview_upgrade_origin(
-            dir.path(),
-            UpgradeChannel::Cli,
-            Some(&token),
-        ));
-        assert!(validated_webview_upgrade_origin(
-            dir.path(),
-            UpgradeChannel::Desktop,
-            Some(&token),
-        ));
-        assert!(!validated_webview_upgrade_origin(
-            dir.path(),
-            UpgradeChannel::Desktop,
-            Some(&token),
-        ));
-    }
-
-    #[tokio::test]
-    async fn upgrade_start_lock_serializes_claims() {
-        let first = upgrade_start_lock().lock().await;
-        assert!(upgrade_start_lock().try_lock().is_err());
-        drop(first);
-        assert!(upgrade_start_lock().try_lock().is_ok());
-    }
-
-    #[tokio::test]
-    async fn admin_upgrade_claims_once_and_pins_the_cached_target() {
-        const CHILD_ENV: &str = "BIFROST_TEST_ADMIN_UPGRADE_HANDLER_CHILD";
-        if std::env::var(CHILD_ENV).ok().as_deref() != Some("1") {
-            let status = std::process::Command::new(
-                std::env::current_exe().expect("current test executable"),
-            )
-            .args([
-                "--exact",
-                "handlers::system::tests::admin_upgrade_claims_once_and_pins_the_cached_target",
-                "--nocapture",
-            ])
-            .env(CHILD_ENV, "1")
-            .env_remove(super::DESKTOP_CORE_ENV)
-            .status()
-            .expect("spawn isolated Admin handler test");
-            assert!(status.success(), "isolated Admin handler test failed");
-            return;
-        }
-
-        let dir = tempfile::tempdir().expect("tempdir");
-        std::env::set_var("BIFROST_DATA_DIR", dir.path());
-        std::fs::write(
-            dir.path().join("version_cache.json"),
-            serde_json::json!({
-                "latest_version": "999.0.0",
-                "release_highlights": ["test release"],
-                "checked_at": Utc::now(),
-            })
-            .to_string(),
-        )
-        .expect("write fresh version cache");
-        let state = Arc::new(crate::state::AdminState::new(19990));
-
-        let version = check_version(state.clone(), Some("channel=desktop")).await;
-        assert_eq!(version.status(), StatusCode::OK);
-
-        let token = bifrost_core::upgrade_progress::issue_desktop_upgrade_origin_token(dir.path())
-            .expect("issue desktop origin");
-        let accepted =
-            start_upgrade(state.clone(), Some("channel=desktop"), Some(token.as_str())).await;
-        assert_eq!(accepted.status(), StatusCode::ACCEPTED);
-        let progress = bifrost_core::upgrade_progress::read_progress(dir.path());
-        assert_eq!(progress.target_version.as_deref(), Some("999.0.0"));
-        assert_eq!(progress.source.as_deref(), Some("admin"));
-
-        let conflict = start_upgrade(state, Some("channel=cli"), None).await;
-        assert_eq!(conflict.status(), StatusCode::CONFLICT);
-    }
-
-    #[test]
-    fn upgrade_process_args_separate_cli_and_desktop_channels() {
-        assert_eq!(
-            upgrade_process_args(
-                UpgradeChannel::Cli,
-                Some("0.0.139"),
-                Some((12345, 19900)),
-                None,
-            ),
-            vec![
-                "self-update",
-                "--target",
-                "0.0.139",
-                "--source",
-                "admin",
-                "--running-proxy-pid",
-                "12345",
-                "--running-proxy-port",
-                "19900",
-            ]
-        );
-        assert_eq!(
-            upgrade_process_args(
-                UpgradeChannel::Desktop,
-                Some("0.0.139"),
-                Some((12345, 19900)),
-                Some(Path::new("/Users/test/Applications")),
-            ),
-            vec![
-                "app",
-                "upgrade",
-                "--version",
-                "0.0.139",
-                "--source",
-                "desktop",
-                "--app-dir",
-                "/Users/test/Applications",
-                "-y"
-            ]
-        );
-        assert_eq!(
-            upgrade_process_args(UpgradeChannel::Desktop, Some("0.0.139"), None, None),
-            vec![
-                "app",
-                "upgrade",
-                "--version",
-                "0.0.139",
-                "--source",
-                "desktop",
-                "-y"
-            ],
-            "desktop-owned Admin dispatch must let the bundled core resolve its active App path"
-        );
-        assert_eq!(
-            upgrade_process_environment(UpgradeChannel::Cli, true),
-            vec![(super::WEBVIEW_UPGRADE_ORIGIN_ENV, "1")],
-            "a desktop WebView can initiate the CLI-owned orchestrator"
-        );
-        assert!(upgrade_process_environment(UpgradeChannel::Cli, false).is_empty());
-        assert_eq!(
-            upgrade_process_environment(UpgradeChannel::Desktop, true),
-            vec![
-                (super::WEBVIEW_UPGRADE_ORIGIN_ENV, "1"),
-                (super::DESKTOP_UPGRADE_HANDOFF_ENV, "1")
-            ]
-        );
-    }
-
-    #[test]
-    fn upgrade_process_spawn_runs_in_an_isolated_data_dir() {
-        const CHILD_ENV: &str = "BIFROST_TEST_ADMIN_UPGRADE_SPAWN_CHILD";
-        if std::env::var(CHILD_ENV).ok().as_deref() != Some("1") {
-            let status = std::process::Command::new(
-                std::env::current_exe().expect("current test executable"),
-            )
-            .args([
-                "--exact",
-                "handlers::system::tests::upgrade_process_spawn_runs_in_an_isolated_data_dir",
-                "--nocapture",
-            ])
-            .env(CHILD_ENV, "1")
-            .status()
-            .expect("spawn isolated Admin upgrade test");
-            assert!(status.success(), "isolated Admin upgrade test failed");
-            return;
-        }
-
-        let dir = tempfile::tempdir().expect("tempdir");
-        std::env::set_var("BIFROST_DATA_DIR", dir.path());
-        spawn_upgrade_process(UpgradeChannel::Desktop, None, None, None, true)
-            .expect("spawn detached desktop upgrade command");
-        std::thread::sleep(std::time::Duration::from_millis(100));
-    }
-
-    #[test]
-    fn cli_install_status_uses_override_dir_and_path_hint() {
-        let dir =
-            std::env::temp_dir().join(format!("bifrost-cli-install-status-{}", std::process::id()));
-        let current_exe = std::env::current_exe().expect("current exe");
-        let status =
-            build_cli_install_status(Some(dir.clone()), Some(current_exe), true).expect("status");
-
-        assert_eq!(status.install_dir, dir.display().to_string());
-        assert_eq!(
-            status.install_path,
-            dir.join(super::cli_binary_name()).display().to_string()
-        );
-        assert!(status.path_hint.is_some());
-        assert!(status.dry_run);
-    }
-
-    #[test]
-    fn cli_install_copies_current_exe_to_override_dir_without_skills() {
-        let dir = std::env::temp_dir().join(format!(
-            "bifrost-cli-install-copy-{}-{}",
-            std::process::id(),
-            Utc::now().timestamp_nanos_opt().unwrap_or_default()
-        ));
-        let response = install_cli_from_current_exe(CliInstallRequest {
-            install_dir: Some(dir.clone()),
-            install_skills: Some(false),
-            dry_run: Some(false),
-        })
-        .expect("install cli");
-
-        let install_path = dir.join(super::cli_binary_name());
-        assert!(install_path.exists());
-        assert!(response.installed);
-        assert_eq!(response.install_path, install_path.display().to_string());
-        assert_eq!(response.skills_installed, None);
-        assert_eq!(
-            response.skills_message,
-            Some("Bifrost AI skill installation skipped".to_string())
-        );
-
-        let _ = std::fs::remove_dir_all(dir);
-    }
-
-    #[test]
-    fn cli_install_with_skill_failure_still_installs_cli_binary() {
-        let dir = std::env::temp_dir().join(format!(
-            "bifrost-cli-install-with-skills-{}-{}",
-            std::process::id(),
-            Utc::now().timestamp_nanos_opt().unwrap_or_default()
-        ));
-        let response = install_cli_from_current_exe(CliInstallRequest {
-            install_dir: Some(dir.clone()),
-            install_skills: Some(true),
-            dry_run: Some(false),
-        })
-        .expect("install cli");
-
-        let install_path = dir.join(super::cli_binary_name());
-        assert!(install_path.exists());
-        assert!(response.installed);
-        assert_eq!(response.install_path, install_path.display().to_string());
-        assert_eq!(response.skills_installed, Some(false));
-        assert!(response
-            .skills_message
-            .as_deref()
-            .unwrap_or_default()
-            .contains("install-skill"));
-
-        let _ = std::fs::remove_dir_all(dir);
-    }
-
-    #[test]
-    fn install_binary_atomically_skips_when_source_is_target() {
-        let dir = std::env::temp_dir().join(format!(
-            "bifrost-cli-install-same-file-{}-{}",
-            std::process::id(),
-            Utc::now().timestamp_nanos_opt().unwrap_or_default()
-        ));
-        std::fs::create_dir_all(&dir).expect("create dir");
-        let path = dir.join(super::cli_binary_name());
-        std::fs::write(&path, b"same-file").expect("write source");
-
-        install_binary_atomically(&path, &path).expect("same file install");
-
-        assert_eq!(
-            std::fs::read(&path).expect("read source"),
-            b"same-file".to_vec()
-        );
-
-        let _ = std::fs::remove_dir_all(dir);
-    }
-}
+mod tests;

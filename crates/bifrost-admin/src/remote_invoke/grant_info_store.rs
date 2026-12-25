@@ -1,6 +1,5 @@
 use std::collections::{HashMap, HashSet};
 use std::fs::{File, OpenOptions};
-use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use fs2::FileExt;
@@ -9,7 +8,7 @@ use serde::{Deserialize, Serialize};
 
 use bifrost_core::{BifrostError, Result};
 
-use super::types::GrantInfo;
+use super::types::{write_private_file_atomic, GrantInfo};
 
 const GRANT_INFO_STORE_FILE: &str = "remote_invoke_grant_info.json";
 const GRANT_INFO_STORE_VERSION: u32 = 1;
@@ -172,32 +171,9 @@ impl GrantInfoStore {
     }
 
     fn write_store_file(&self, file: &GrantInfoStoreFile) -> Result<()> {
-        if let Some(parent) = self.file_path.parent() {
-            std::fs::create_dir_all(parent).map_err(|e| {
-                BifrostError::Io(std::io::Error::other(format!(
-                    "mkdir {}: {e}",
-                    parent.display()
-                )))
-            })?;
-        }
         let content = serde_json::to_vec_pretty(file)
             .map_err(|e| BifrostError::Config(format!("serialize grant info store: {e}")))?;
-        let parent = self.file_path.parent().unwrap_or_else(|| Path::new("."));
-        let mut temporary = tempfile::NamedTempFile::new_in(parent).map_err(|e| {
-            BifrostError::Io(std::io::Error::other(format!(
-                "create temporary grant info store for {}: {e}",
-                self.file_path.display()
-            )))
-        })?;
-        temporary.write_all(&content)?;
-        temporary.as_file().sync_all()?;
-        temporary.persist(&self.file_path).map_err(|error| {
-            BifrostError::Io(std::io::Error::other(format!(
-                "atomically replace {}: {}",
-                self.file_path.display(),
-                error.error
-            )))
-        })?;
+        write_private_file_atomic(&self.file_path, &content)?;
         Ok(())
     }
 
@@ -320,7 +296,7 @@ mod tests {
             })
             .unwrap_err()
             .to_string();
-        assert!(error.contains("atomically replace"), "{error}");
+        assert!(error.contains("persist "), "{error}");
 
         std::fs::remove_dir(&store.file_path).unwrap();
         let oversized = std::fs::File::create(&store.file_path).unwrap();
@@ -346,10 +322,7 @@ mod tests {
                 .unwrap_err()
                 .to_string();
             std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700)).unwrap();
-            assert!(
-                error.contains("create temporary grant info store"),
-                "{error}"
-            );
+            assert!(error.contains("create temp file in "), "{error}");
         }
     }
 }

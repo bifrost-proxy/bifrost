@@ -163,6 +163,7 @@ fn resolves_local_vs_remote_mcp_mode() {
     let base_opts = RemoteOptions {
         relay_url: "https://relay.example.com".to_string(),
         client_id: None,
+        allow_insecure_http: false,
         action: RemoteCommands::Automation(crate::cli::RemoteAutomationCommands::Mcp(
             Box::default(),
         )),
@@ -189,6 +190,7 @@ fn resolves_local_vs_remote_mcp_mode() {
     let parent_with_client = RemoteOptions {
         relay_url: "https://relay.example.com".to_string(),
         client_id: Some("parent-client".to_string()),
+        allow_insecure_http: false,
         action: RemoteCommands::Automation(crate::cli::RemoteAutomationCommands::Mcp(
             Box::default(),
         )),
@@ -665,6 +667,7 @@ async fn mcp_io_loop_and_content_formatting_edge_cases() {
     let remote_exec = RemoteMcpExecutor(RemoteOptions {
         relay_url: "://invalid-relay-url".to_string(),
         client_id: Some("test-client".to_string()),
+        allow_insecure_http: false,
         action: RemoteCommands::Automation(crate::cli::RemoteAutomationCommands::Mcp(
             Box::default(),
         )),
@@ -830,6 +833,7 @@ async fn mcp_repl_mode_cross_device_routing_and_self_healing_errors() {
     let default_remote = RemoteOptions {
         relay_url: "://invalid-relay".to_string(),
         client_id: Some("remote-box".to_string()),
+        allow_insecure_http: false,
         action: RemoteCommands::Automation(crate::cli::RemoteAutomationCommands::Mcp(
             Box::default(),
         )),
@@ -953,6 +957,7 @@ async fn mcp_repl_mode_cross_device_routing_and_self_healing_errors() {
     let remote_only = RemoteMcpExecutor(RemoteOptions {
         relay_url: "://invalid-relay".to_string(),
         client_id: Some("x".to_string()),
+        allow_insecure_http: false,
         action: RemoteCommands::Automation(crate::cli::RemoteAutomationCommands::Mcp(
             Box::default(),
         )),

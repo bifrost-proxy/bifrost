@@ -627,6 +627,7 @@ pub fn handle_top_level_computer(args: LocalComputerArgs, relay_url: String) -> 
             crate::commands::remote::RemoteOptions {
                 relay_url,
                 client_id: args.target,
+                allow_insecure_http: false,
                 action: crate::cli::RemoteCommands::Automation(
                     crate::cli::RemoteAutomationCommands::Computer(Box::new(RemoteComputerArgs {
                         local: false,
@@ -649,6 +650,7 @@ pub fn handle_top_level_browser(args: LocalBrowserArgs, relay_url: String) -> Re
             crate::commands::remote::RemoteOptions {
                 relay_url,
                 client_id: args.target,
+                allow_insecure_http: false,
                 action: crate::cli::RemoteCommands::Automation(
                     crate::cli::RemoteAutomationCommands::Browser(Box::new(RemoteBrowserArgs {
                         local: false,
@@ -674,6 +676,7 @@ pub fn handle_top_level_repl(args: LocalReplArgs, relay_url: String) -> Result<(
             crate::commands::remote::RemoteOptions {
                 relay_url,
                 client_id: args.target,
+                allow_insecure_http: false,
                 action: crate::cli::RemoteCommands::Automation(
                     crate::cli::RemoteAutomationCommands::Repl(Box::new(converted)),
                 ),
@@ -691,6 +694,7 @@ pub fn handle_top_level_mcp(
         Some(crate::commands::remote::RemoteOptions {
             relay_url,
             client_id: args.target.clone(),
+            allow_insecure_http: false,
             action: crate::cli::RemoteCommands::Automation(
                 crate::cli::RemoteAutomationCommands::Mcp(Box::new(args.clone())),
             ),

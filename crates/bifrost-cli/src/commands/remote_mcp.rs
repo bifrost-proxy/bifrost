@@ -215,6 +215,10 @@ impl UnifiedMcpExecutor {
                 Some(RemoteOptions {
                     relay_url,
                     client_id: Some(sel.to_string()),
+                    allow_insecure_http: self
+                        .default_remote
+                        .as_ref()
+                        .is_some_and(|r| r.allow_insecure_http),
                     action: crate::cli::RemoteCommands::Automation(
                         crate::cli::RemoteAutomationCommands::Mcp(Box::default()),
                     ),

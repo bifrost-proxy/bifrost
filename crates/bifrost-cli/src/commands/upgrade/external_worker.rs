@@ -1,9 +1,20 @@
-use bifrost_core::{start_times_match, BifrostError, StartTimeMatch, EXTERNAL_CLI_WORKER_ENV};
+use bifrost_core::{
+    get_process_start_time_ms, start_times_match, BifrostError, StartTimeMatch,
+    EXTERNAL_CLI_WORKER_ENV,
+};
 use colored::Colorize;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use super::process_tree::{
+    collect_current_ancestry_snapshot, detect_ancestor_self_termination_risk, ProcessTreeTarget,
+    SelfTerminationRisk,
+};
 use crate::config::get_bifrost_dir;
-use crate::process::{read_runtime_info, recover_bifrost_runtime, RuntimeInfo, RuntimeStartMode};
+use crate::process::{
+    is_process_running, read_pid, read_runtime_info, recover_bifrost_runtime, RuntimeInfo,
+    RuntimeStartMode,
+};
 
 const ADMIN_UPGRADE_REQUEST_TIMEOUT_SECS: u64 = 45;
 const DESKTOP_UPGRADE_ORIGIN_HEADER: &str = "x-bifrost-desktop-upgrade-origin";
@@ -19,15 +30,83 @@ pub(super) fn is_external_cli_worker() -> bool {
     super::env_flag(EXTERNAL_CLI_WORKER_ENV)
 }
 
-/// Delegate out of the daemon-owned worker process tree before replacing Bifrost.
-pub(super) fn delegate_upgrade() -> Result<(), BifrostError> {
-    let runtime = read_runtime_info().and_then(|runtime| {
-        let discovered = recover_bifrost_runtime(runtime.port)?;
-        runtime_identity_matches(&runtime, &discovered).then_some(runtime)
-    });
+/// Detect whether running an inline upgrade from this process risks killing
+/// itself (and leaving a partial upgrade) when the target Bifrost core or
+/// Desktop app shuts down.
+///
+/// Checks both the explicit `BIFROST_EXTERNAL_CLI_WORKER` environment marker
+/// and the live OS parent-process ancestry chain (PPID walk), scoped strictly
+/// to the target `data_dir` and `target_desktop_app_path` so isolated test
+/// runs against temporary directories are never misclassified.
+pub(crate) fn detect_self_termination_risk(
+    data_dir: &Path,
+    target_desktop_app_path: Option<&Path>,
+) -> Option<SelfTerminationRisk> {
+    if let Some((self_pid, snapshot)) = collect_current_ancestry_snapshot() {
+        let target = build_process_tree_target(data_dir, target_desktop_app_path);
+        if let Some(risk) = detect_ancestor_self_termination_risk(self_pid, &snapshot, &target) {
+            return Some(risk);
+        }
+    }
+
+    is_external_cli_worker().then_some(SelfTerminationRisk::ExternalWorkerEnv)
+}
+
+fn build_process_tree_target(
+    data_dir: &Path,
+    target_desktop_app_path: Option<&Path>,
+) -> ProcessTreeTarget {
+    let mut target_core_pids = Vec::new();
+    let mut has_live_target_runtime = false;
+
+    if let Some(runtime) = read_runtime_info() {
+        let alive = is_process_running(runtime.pid);
+        let start_match = start_times_match(
+            runtime.started_at_ms,
+            get_process_start_time_ms(runtime.pid),
+        );
+        if alive && !matches!(start_match, StartTimeMatch::Mismatch { .. }) {
+            target_core_pids.push(runtime.pid);
+            has_live_target_runtime = true;
+        }
+    } else if let Some(pid) = read_pid().filter(|pid| is_process_running(*pid)) {
+        target_core_pids.push(pid);
+        has_live_target_runtime = true;
+    }
+
+    let default_data_dir = dirs::home_dir().map(|home| home.join(".bifrost"));
+    ProcessTreeTarget {
+        data_dir: data_dir.to_path_buf(),
+        default_data_dir,
+        target_core_pids,
+        target_desktop_app_path: target_desktop_app_path.map(PathBuf::from),
+        has_live_target_runtime,
+    }
+}
+
+/// Delegate out of the daemon-owned or Desktop-owned process tree before
+/// replacing Bifrost.
+pub(crate) fn delegate_upgrade_for_risk(risk: &SelfTerminationRisk) -> Result<(), BifrostError> {
+    tracing::info!(
+        target: "bifrost_cli::upgrade",
+        reason = %risk.describe(),
+        "delegating upgrade to running Bifrost Admin to avoid self-termination"
+    );
+    let runtime = resolve_delegation_runtime(risk);
     let outcome = delegate_upgrade_with(runtime, request_admin_upgrade)?;
     println!("{}", outcome.bright_green().bold());
     Ok(())
+}
+
+fn resolve_delegation_runtime(risk: &SelfTerminationRisk) -> Option<RuntimeInfo> {
+    let recorded_match = read_runtime_info().and_then(|runtime| {
+        let discovered = recover_bifrost_runtime(runtime.port)?;
+        runtime_identity_matches(&runtime, &discovered).then_some(runtime)
+    });
+    if recorded_match.is_some() {
+        return recorded_match;
+    }
+    risk.admin_port_hint().and_then(recover_bifrost_runtime)
 }
 
 fn runtime_identity_matches(recorded: &RuntimeInfo, discovered: &RuntimeInfo) -> bool {
@@ -43,7 +122,7 @@ fn delegate_upgrade_with(
 ) -> Result<AdminUpgradeDelegationOutcome, BifrostError> {
     let runtime = runtime.ok_or_else(|| {
         BifrostError::Config(
-            "Cannot safely schedule an upgrade from an external CLI worker because the owning Bifrost service is not reachable. The running service was left unchanged."
+            "Cannot safely schedule an upgrade from inside the running Bifrost process tree because the owning Bifrost service is not reachable. The running service was left unchanged."
                 .to_string(),
         )
     })?;
@@ -59,10 +138,11 @@ fn request_admin_upgrade(runtime: &RuntimeInfo) -> Result<(u16, String), String>
     let (channel, desktop_origin_token) = if runtime.start_mode == RuntimeStartMode::Desktop {
         let data_dir = get_bifrost_dir()
             .map_err(|error| format!("failed to resolve the Bifrost data directory: {error}"))?;
-        let token = bifrost_core::upgrade_progress::issue_desktop_upgrade_origin_token(&data_dir)
-            .map_err(|error| {
-            format!("failed to authorize the desktop upgrade handoff: {error}")
-        })?;
+        let token =
+            bifrost_core::upgrade_progress::issue_detached_desktop_upgrade_origin_token(&data_dir)
+                .map_err(|error| {
+                    format!("failed to authorize the detached desktop upgrade handoff: {error}")
+                })?;
         ("desktop", Some(token))
     } else {
         ("cli", None)
@@ -295,6 +375,23 @@ mod tests {
                         assert!(request_lower
                             .starts_with("post /_bifrost/api/system/upgrade?channel=desktop "));
                         assert!(request_lower.contains("x-bifrost-desktop-upgrade-origin:"));
+                        let token = upgrade_request
+                            .lines()
+                            .find_map(|line| {
+                                let (name, value) = line.split_once(':')?;
+                                name.trim()
+                                    .eq_ignore_ascii_case("x-bifrost-desktop-upgrade-origin")
+                                    .then(|| value.trim().to_string())
+                            })
+                            .expect("desktop origin header value");
+                        assert_eq!(
+                            bifrost_core::upgrade_progress::consume_desktop_upgrade_origin_token_kind(
+                                &get_bifrost_dir().expect("data dir"),
+                                &token,
+                            ),
+                            Some(bifrost_core::upgrade_progress::DesktopUpgradeOriginKind::DetachedCli),
+                            "CLI delegation must request detached desktop orchestration rather than WebView handoff"
+                        );
                     }
                     _ => {
                         assert!(request_lower
@@ -354,6 +451,137 @@ mod tests {
             Some(value) => std::env::set_var(EXTERNAL_CLI_WORKER_ENV, value),
             None => std::env::remove_var(EXTERNAL_CLI_WORKER_ENV),
         }
+    }
+
+    #[test]
+    fn ancestor_chain_triggers_delegation_even_when_env_marker_is_unset() {
+        const CHILD_ENV: &str = "BIFROST_TEST_ANCESTOR_DELEGATION_CHILD";
+        const TEST_NAME: &str =
+            "commands::upgrade::external_worker::tests::ancestor_chain_triggers_delegation_even_when_env_marker_is_unset";
+
+        if let Ok(mode) = std::env::var(CHILD_ENV) {
+            let data_dir = get_bifrost_dir().expect("child data dir");
+            if mode == "hint" {
+                // Verify pid-file fallback detects TargetCoreAncestor before
+                // runtime.json is repaired, even when EXTERNAL_CLI_WORKER_ENV=1.
+                let pid_risk = detect_self_termination_risk(&data_dir, None)
+                    .expect("pid-file fallback detects parent core ancestor");
+                assert!(matches!(
+                    pid_risk,
+                    SelfTerminationRisk::TargetCoreAncestor { .. }
+                ));
+                let hint_port: u16 = std::env::var("BIFROST_TEST_HINT_PORT")
+                    .expect("hint port")
+                    .parse()
+                    .expect("parse hint port");
+                let recovered =
+                    resolve_delegation_runtime(&SelfTerminationRisk::AuxiliaryWorkerAncestor {
+                        pid: 1,
+                        kind: Some("remote_invoke".to_string()),
+                        admin_port: Some(hint_port),
+                    });
+                assert_eq!(recovered.map(|r| r.port), Some(hint_port));
+                return;
+            }
+            let risk = detect_self_termination_risk(&data_dir, None).expect(
+                "child process must detect parent PID in ancestry chain without env marker",
+            );
+            assert!(matches!(
+                risk,
+                SelfTerminationRisk::TargetCoreAncestor { .. }
+            ));
+            super::super::handle_upgrade(true, None)
+                .expect("handle_upgrade must delegate via parent mock Admin");
+            return;
+        }
+
+        let data_dir = tempfile::tempdir().expect("temp data dir");
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock Admin");
+        let port = listener.local_addr().expect("mock Admin port").port();
+        let parent_pid = std::process::id();
+        let fingerprint = bifrost_storage::data_dir_fingerprint_for(data_dir.path());
+
+        let mut runtime = RuntimeInfo::new(
+            parent_pid,
+            port,
+            None,
+            Some("127.0.0.1".to_string()),
+            RuntimeStartMode::Daemon,
+        );
+        runtime.started_at_ms = None;
+        let runtime_json = serde_json::to_string_pretty(&runtime).expect("encode runtime");
+        std::fs::write(data_dir.path().join("runtime.json"), runtime_json)
+            .expect("write runtime.json");
+        std::fs::write(data_dir.path().join("bifrost.pid"), parent_pid.to_string())
+            .expect("write pid");
+
+        let server = std::thread::spawn(move || {
+            let overview = format!(
+                r#"{{"server":{{"port":{port}}},"system":{{"pid":{parent_pid},"uptime_secs":1,"version":"test","data_dir_fingerprint":"{fingerprint}"}}}}"#
+            );
+            for (status, body) in [
+                ("200 OK", overview.as_str()),
+                ("202 Accepted", r#"{"phase":"checking"}"#),
+            ] {
+                let (mut stream, _) = listener.accept().expect("accept request");
+                let mut buf = [0_u8; 4096];
+                let _ = stream.read(&mut buf);
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                stream.write_all(resp.as_bytes()).expect("write response");
+            }
+        });
+
+        let status =
+            std::process::Command::new(std::env::current_exe().expect("current test executable"))
+                .args(["--exact", TEST_NAME, "--nocapture"])
+                .env(CHILD_ENV, "1")
+                .env("BIFROST_DATA_DIR", data_dir.path())
+                .env("BIFROST_APP_INSTALL_DIR", data_dir.path().join("no-app"))
+                .env_remove(EXTERNAL_CLI_WORKER_ENV)
+                .status()
+                .expect("spawn child process without EXTERNAL_CLI_WORKER_ENV");
+        server.join().expect("join mock Admin");
+        assert!(
+            status.success(),
+            "child upgrade must delegate via ancestry detection even with env -u BIFROST_EXTERNAL_CLI_WORKER"
+        );
+
+        // Also verify admin_port_hint fallback when runtime.json is absent.
+        let _ = std::fs::remove_file(data_dir.path().join("runtime.json"));
+        let hint_listener = TcpListener::bind("127.0.0.1:0").expect("bind hint mock Admin");
+        let hint_port = hint_listener.local_addr().expect("hint port").port();
+        let fingerprint = bifrost_storage::data_dir_fingerprint_for(data_dir.path());
+        let hint_server = std::thread::spawn(move || {
+            let overview = format!(
+                r#"{{"server":{{"port":{hint_port}}},"system":{{"pid":{parent_pid},"uptime_secs":1,"version":"test","data_dir_fingerprint":"{fingerprint}"}}}}"#
+            );
+            let (mut stream, _) = hint_listener.accept().expect("accept hint overview");
+            let mut buf = [0_u8; 4096];
+            let _ = stream.read(&mut buf);
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{overview}",
+                overview.len()
+            );
+            stream.write_all(resp.as_bytes()).expect("write overview");
+        });
+        let hint_status =
+            std::process::Command::new(std::env::current_exe().expect("current test executable"))
+                .args(["--exact", TEST_NAME, "--nocapture"])
+                .env(CHILD_ENV, "hint")
+                .env("BIFROST_TEST_HINT_PORT", hint_port.to_string())
+                .env("BIFROST_DATA_DIR", data_dir.path())
+                .env("BIFROST_APP_INSTALL_DIR", data_dir.path().join("no-app"))
+                .env(EXTERNAL_CLI_WORKER_ENV, "1")
+                .status()
+                .expect("spawn hint fallback child");
+        hint_server.join().expect("join hint mock Admin");
+        assert!(
+            hint_status.success(),
+            "admin_port_hint fallback child failed"
+        );
     }
 
     #[test]

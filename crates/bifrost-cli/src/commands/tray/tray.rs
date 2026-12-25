@@ -4557,6 +4557,7 @@ fn spawn_self_update(bin: &Path, data_dir: &str, target_version: &str) -> bool {
     let mut cmd = Command::new(bin);
     cmd.env("BIFROST_DATA_DIR", data_dir)
         .env("BIFROST_SYNC_DISABLE_AUTO_LOGIN_PROMPT", "1")
+        .env_remove(EXTERNAL_CLI_WORKER_ENV)
         .args([
             "self-update",
             "--target",
@@ -4564,7 +4565,7 @@ fn spawn_self_update(bin: &Path, data_dir: &str, target_version: &str) -> bool {
             "--source",
             "tray",
         ]);
-    configure_service_command(&mut cmd);
+    configure_detached_upgrade_command(&mut cmd);
     match cmd.spawn() {
         Ok(child) => {
             tracing::info!(pid = child.id(), target = %target_version, "bifrost self-update spawned");
@@ -4574,6 +4575,29 @@ fn spawn_self_update(bin: &Path, data_dir: &str, target_version: &str) -> bool {
             tracing::error!(error = %e, "failed to spawn bifrost self-update");
             false
         }
+    }
+}
+
+fn configure_detached_upgrade_command(cmd: &mut Command) {
+    configure_service_command(cmd);
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        unsafe {
+            cmd.pre_exec(|| {
+                let _ = nix::unistd::setsid();
+                Ok(())
+            });
+        }
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+        const DETACHED_PROCESS: u32 = 0x0000_0008;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NEW_PROCESS_GROUP | DETACHED_PROCESS | CREATE_NO_WINDOW);
     }
 }
 

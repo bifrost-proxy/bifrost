@@ -27,8 +27,11 @@ use super::upgrade::{
 #[cfg(test)]
 use super::upgrade_background::{PARENT_UPGRADE_LOCK_OWNER_PID_ENV, PARENT_UPGRADE_LOCK_TOKEN_ENV};
 mod installer;
-pub(crate) use installer::desktop_pending_install_guard_is_active;
 use installer::*;
+pub(crate) use installer::{
+    desktop_pending_install_guard_is_active, download_desktop_package_for_companion,
+    restart_desktop_app,
+};
 mod version;
 pub(crate) use version::installed_desktop_app_is_target_version;
 #[cfg(test)]
@@ -208,9 +211,32 @@ fn install_or_upgrade_app(request: AppInstallRequest) -> Result<(), BifrostError
     } = request;
     let progress_source = source.unwrap_or_else(|| "cli".to_string());
     let desktop_handoff_managed = desktop_upgrade_handoff_managed(&progress_source);
-    let target_version = resolve_target_version(version)?;
+    let data_dir = data_dir();
+    let (detached_exec_authorized, is_detached_desktop_upgrade) =
+        consume_detached_upgrade_exec_authorization(&data_dir);
+    let explicit_app_dir = app_dir.is_some();
+    let explicit_version = version.is_some();
     let install_dir = resolve_app_dir_for_source(app_dir, &progress_source)?;
     let install_path = resolve_app_path(&install_dir);
+
+    if guard_app_upgrade_process_tree(&AppUpgradeGuardContext {
+        data_dir: &data_dir,
+        install_path: &install_path,
+        operation,
+        dry_run,
+        package_provided: package.is_some(),
+        has_undelegatable_options: package.is_some()
+            || explicit_version
+            || explicit_app_dir
+            || !include_cli,
+        progress_source: &progress_source,
+        desktop_handoff_managed,
+        detached_exec_authorized,
+    })? {
+        return Ok(());
+    }
+
+    let target_version = resolve_target_version(version)?;
 
     println!(
         "{} {}",
@@ -261,16 +287,15 @@ fn install_or_upgrade_app(request: AppInstallRequest) -> Result<(), BifrostError
         None,
     );
 
-    if include_cli {
-        upgrade_cli_if_present(&progress_source, &target_version).inspect_err(|error| {
-            write_app_failed_progress(&target_version, &progress_source, error);
-        })?;
-    }
-
-    if operation == AppOperation::Upgrade
+    let desktop_already_at_target = operation == AppOperation::Upgrade
         && package.is_none()
-        && installed_desktop_app_is_target_version(&install_path, &target_version)
-    {
+        && installed_desktop_app_is_target_version(&install_path, &target_version);
+    if desktop_already_at_target {
+        if include_cli {
+            upgrade_cli_if_present(&progress_source, &target_version).inspect_err(|error| {
+                write_app_failed_progress(&target_version, &progress_source, error);
+            })?;
+        }
         write_app_progress(
             UpgradePhase::Completed,
             "Desktop app is already up to date",
@@ -290,6 +315,10 @@ fn install_or_upgrade_app(request: AppInstallRequest) -> Result<(), BifrostError
         );
         return Ok(());
     }
+
+    // Download the desktop package BEFORE mutating the standalone CLI or
+    // stopping the running Desktop app so network/release failures never leave
+    // a partial "new CLI + old Desktop" split state.
     #[cfg(target_os = "windows")]
     let package_owned_by_updater = package.is_none();
     let package_path = match package {
@@ -301,13 +330,40 @@ fn install_or_upgrade_app(request: AppInstallRequest) -> Result<(), BifrostError
         }
     };
 
+    if include_cli {
+        upgrade_cli_if_present(&progress_source, &target_version).inspect_err(|error| {
+            write_app_failed_progress(&target_version, &progress_source, error);
+        })?;
+    }
+
+    let desktop_running_before_install = super::upgrade::desktop_app_is_running(&install_path);
+    let owned_relaunch_marker = if should_shutdown_running_desktop_before_install(
+        operation,
+        desktop_handoff_managed,
+        desktop_running_before_install,
+    ) {
+        super::upgrade::write_relaunch_marker_for_running_desktop(
+            &data_dir,
+            &install_path,
+            &target_version,
+        )
+        .inspect_err(|error| {
+            write_app_failed_progress(&target_version, &progress_source, error);
+        })?
+    } else {
+        None
+    };
+
     let desktop_was_shut_down = shutdown_running_desktop_before_install(
         operation,
         desktop_handoff_managed,
-        super::upgrade::desktop_app_is_running(&install_path),
+        desktop_running_before_install,
         || super::upgrade::shutdown_running_desktop_for_app_upgrade(&install_path),
     )
     .inspect_err(|error| {
+        if let Some(payload) = owned_relaunch_marker.as_deref() {
+            super::upgrade::cleanup_relaunch_marker_if_unchanged(&data_dir, payload);
+        }
         write_app_failed_progress(&target_version, &progress_source, error);
     })?;
 
@@ -350,6 +406,9 @@ fn install_or_upgrade_app(request: AppInstallRequest) -> Result<(), BifrostError
         &progress_source,
     )
     .inspect_err(|error| {
+        if let Some(payload) = owned_relaunch_marker.as_deref() {
+            super::upgrade::cleanup_relaunch_marker_if_unchanged(&data_dir, payload);
+        }
         write_app_failed_progress(&target_version, &progress_source, error);
     });
     restore_desktop_on_install_failure(
@@ -362,7 +421,7 @@ fn install_or_upgrade_app(request: AppInstallRequest) -> Result<(), BifrostError
 
     write_app_progress(
         UpgradePhase::Restarting,
-        if progress_source == "desktop" {
+        if desktop_handoff_managed {
             "Waiting for desktop shell to restart…"
         } else {
             "Restarting desktop app…"
@@ -374,7 +433,7 @@ fn install_or_upgrade_app(request: AppInstallRequest) -> Result<(), BifrostError
     );
     println!(
         "{}",
-        if progress_source == "desktop" {
+        if desktop_handoff_managed {
             "Waiting for desktop shell to restart..."
         } else {
             "Restarting desktop app..."
@@ -390,10 +449,28 @@ fn install_or_upgrade_app(request: AppInstallRequest) -> Result<(), BifrostError
         );
         return Ok(());
     }
-    if !skip_desktop_restart() {
+    let skip_restart = skip_desktop_restart();
+    if !skip_restart {
         restart_desktop_app(&install_path).inspect_err(|error| {
+            if let Some(payload) = owned_relaunch_marker.as_deref() {
+                super::upgrade::cleanup_relaunch_marker_if_unchanged(&data_dir, payload);
+            }
             write_app_failed_progress(&target_version, &progress_source, error);
         })?;
+    }
+
+    if should_defer_completed_progress_to_relaunched_desktop(
+        is_detached_desktop_upgrade,
+        skip_restart,
+        owned_relaunch_marker.is_some(),
+    ) {
+        println!(
+            "{}",
+            "✓ Desktop app relaunched; awaiting restarted core readiness."
+                .bright_green()
+                .bold()
+        );
+        return Ok(());
     }
 
     write_app_progress(
@@ -1058,116 +1135,6 @@ fn release_asset_url(version: &str) -> Result<String, BifrostError> {
     ))
 }
 
-fn download_desktop_package(version: &str, progress_source: &str) -> Result<PathBuf, BifrostError> {
-    if let Some(path) = env::var_os("BIFROST_APP_UPGRADE_TEST_PACKAGE") {
-        return Ok(PathBuf::from(path));
-    }
-
-    let url = release_asset_url(version)?;
-    let target = DesktopTarget::current().ok_or_else(|| {
-        BifrostError::Config(
-            "desktop app update is supported on macOS and Windows only".to_string(),
-        )
-    })?;
-    let package_name = release_asset_name(version, target);
-    let package_path = env::temp_dir().join(format!(
-        "bifrost-desktop-upgrade-{}-{}",
-        std::process::id(),
-        package_name
-    ));
-
-    println!(
-        "{} {}",
-        "Downloading desktop app:".bright_cyan(),
-        url.dimmed()
-    );
-    write_app_progress(
-        UpgradePhase::Downloading,
-        "Downloading desktop app…",
-        Some(version.to_string()),
-        progress_source,
-        Some(0.0),
-        None,
-    );
-    let mut response = bifrost_core::github_blocking_reqwest_client_builder()
-        .build()
-        .map_err(|error| BifrostError::Network(format!("failed to build HTTP client: {error}")))?
-        .get(&url)
-        .send()
-        .map_err(|error| BifrostError::Network(format!("failed to download {url}: {error}")))?;
-    if !response.status().is_success() {
-        return Err(BifrostError::Network(format!(
-            "failed to download {url}: HTTP {}",
-            response.status()
-        )));
-    }
-    let total = response.content_length();
-    let mut file = fs::File::create(&package_path)?;
-    let mut downloaded = 0_u64;
-    let mut buffer = [0_u8; 64 * 1024];
-    let mut last_report = Instant::now() - Duration::from_secs(1);
-    let started = Instant::now();
-
-    loop {
-        let read = response.read(&mut buffer).map_err(BifrostError::Io)?;
-        if read == 0 {
-            break;
-        }
-        file.write_all(&buffer[..read]).map_err(BifrostError::Io)?;
-        downloaded += read as u64;
-
-        if last_report.elapsed() >= Duration::from_millis(250) {
-            let percent = total
-                .filter(|total| *total > 0)
-                .map(|total| ((downloaded as f64 / total as f64) * 100.0).clamp(0.0, 100.0));
-            let progress_line = download_progress_line(downloaded, total, started);
-            let _ = write_terminal_download_progress(&progress_line, false, &mut io::stdout());
-            write_app_progress(
-                UpgradePhase::Downloading,
-                progress_line,
-                Some(version.to_string()),
-                progress_source,
-                percent,
-                None,
-            );
-            last_report = Instant::now();
-        }
-    }
-    file.flush().map_err(BifrostError::Io)?;
-
-    let progress_line = download_progress_line(downloaded, total, started);
-    let _ = write_terminal_download_progress(&progress_line, true, &mut io::stdout());
-
-    if downloaded == 0 {
-        return Err(BifrostError::Network(format!(
-            "failed to download {url}: empty response"
-        )));
-    }
-
-    write_app_progress(
-        UpgradePhase::Downloading,
-        "Desktop app downloaded",
-        Some(version.to_string()),
-        progress_source,
-        Some(100.0),
-        None,
-    );
-    Ok(package_path)
-}
-
-fn write_terminal_download_progress(
-    progress_line: &str,
-    finish_line: bool,
-    output: &mut impl Write,
-) -> io::Result<()> {
-    if finish_line {
-        writeln!(output, "\r{progress_line}")?;
-    } else {
-        write!(output, "\r{progress_line}")?;
-    }
-    output.flush()
-}
-
 fn install_desktop_package(
     package: &Path,
     install_dir: &Path,
@@ -1289,77 +1256,6 @@ fn copy_dir_recursive(source: &Path, target: &Path) -> Result<(), BifrostError> 
     Ok(())
 }
 
-#[cfg(target_os = "macos")]
-fn install_macos_dmg(
-    package: &Path,
-    install_path: &Path,
-    target_version: &str,
-    progress_source: &str,
-) -> Result<(), BifrostError> {
-    let mut command = Command::new("hdiutil");
-    command
-        .args(["attach", "-nobrowse", "-readonly"])
-        .arg(package);
-    let output = run_desktop_install_command_output(command, target_version, progress_source)?;
-    if !output.status.success() {
-        return Err(BifrostError::Config(format!(
-            "failed to attach dmg: {}",
-            output.stderr.trim()
-        )));
-    }
-    let stdout = output.stdout;
-    let mount = stdout
-        .lines()
-        .filter_map(|line| line.split('\t').next_back())
-        .map(str::trim)
-        .find(|part| part.starts_with("/Volumes/"))
-        .map(PathBuf::from)
-        .ok_or_else(|| BifrostError::Parse("failed to find mounted dmg volume".to_string()))?;
-    let source_app = mount.join(MACOS_APP_BUNDLE);
-    let result = copy_dir_replace(&source_app, install_path, target_version, progress_source);
-    let _ = Command::new("hdiutil").arg("detach").arg(&mount).status();
-    result?;
-    clear_macos_xattrs(install_path);
-    Ok(())
-}
-
-#[cfg(not(target_os = "macos"))]
-fn install_macos_dmg(
-    _package: &Path,
-    _install_path: &Path,
-    _target_version: &str,
-    _progress_source: &str,
-) -> Result<(), BifrostError> {
-    Err(BifrostError::Config(
-        "dmg desktop packages can only be installed on macOS".to_string(),
-    ))
-}
-
-#[cfg(target_os = "macos")]
-fn clear_macos_xattrs(path: &Path) {
-    let _ = Command::new("xattr")
-        .args(["-cr"])
-        .arg(path)
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status();
-    let _ = Command::new("xattr")
-        .args(["-d", "com.apple.provenance"])
-        .arg(path)
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status();
-    let _ = Command::new("xattr")
-        .args(["-d", "com.apple.quarantine"])
-        .arg(path)
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status();
-}
-
-#[cfg(not(target_os = "macos"))]
-fn clear_macos_xattrs(_path: &Path) {}
-
 #[cfg(any(target_os = "windows", test))]
 fn normalize_windows_path_for_compare(path: &Path) -> String {
     normalize_windows_path_for_compare_str(&path.display().to_string())
@@ -1372,82 +1268,6 @@ fn normalize_windows_path_for_compare_str(path: &str) -> String {
         .trim_end_matches(['\\', '/'])
         .replace('/', "\\")
         .to_ascii_lowercase()
-}
-
-#[cfg(target_os = "windows")]
-fn install_windows_zip(package: &Path, install_path: &Path) -> Result<(), BifrostError> {
-    let bytes = fs::read(package)?;
-    let reader = Cursor::new(bytes);
-    let mut archive = zip::ZipArchive::new(reader)
-        .map_err(|error| BifrostError::Parse(format!("failed to open zip: {error}")))?;
-    let temp_dir =
-        tempfile::tempdir().map_err(|error| BifrostError::Io(io::Error::other(error)))?;
-    archive
-        .extract(temp_dir.path())
-        .map_err(|error| BifrostError::Parse(format!("failed to extract zip: {error}")))?;
-    let source = find_file_named(temp_dir.path(), WINDOWS_APP_EXE)
-        .or_else(|| find_file_named(temp_dir.path(), WINDOWS_LEGACY_APP_EXE))
-        .ok_or_else(|| {
-            BifrostError::NotFound(format!(
-                "{WINDOWS_APP_EXE} not found in {}",
-                package.display()
-            ))
-        })?;
-    if let Some(parent) = install_path.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    fs::copy(source, install_path)?;
-    Ok(())
-}
-
-#[cfg(not(target_os = "windows"))]
-fn install_windows_zip(_package: &Path, _install_path: &Path) -> Result<(), BifrostError> {
-    Err(BifrostError::Config(
-        "zip desktop packages are only supported for Windows installs".to_string(),
-    ))
-}
-
-#[cfg(target_os = "windows")]
-fn find_file_named(root: &Path, file_name: &str) -> Option<PathBuf> {
-    for entry in fs::read_dir(root).ok()? {
-        let entry = entry.ok()?;
-        let path = entry.path();
-        if path.is_dir() {
-            if let Some(found) = find_file_named(&path, file_name) {
-                return Some(found);
-            }
-        } else if path.file_name().and_then(|name| name.to_str()) == Some(file_name) {
-            return Some(path);
-        }
-    }
-    None
-}
-
-pub(crate) fn restart_desktop_app(install_path: &Path) -> Result<(), BifrostError> {
-    #[cfg(target_os = "macos")]
-    {
-        Command::new("open")
-            .arg(install_path)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .map_err(BifrostError::Io)?;
-    }
-    #[cfg(target_os = "windows")]
-    {
-        Command::new(install_path)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .map_err(BifrostError::Io)?;
-    }
-    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-    {
-        let _ = install_path;
-    }
-    Ok(())
 }
 
 fn write_app_progress(

@@ -177,6 +177,32 @@ fn take_sink() -> Option<ProgressSink> {
         .map(|active| active.sink)
 }
 
+/// Update the active sink's resolved target version once the upgrade engine
+/// determines the exact release version, so terminal `upgrade-progress.json`
+/// records never stay empty or retain an older version.
+pub(crate) fn set_target_version(version: &str) {
+    let normalized = version.trim().trim_start_matches('v');
+    if normalized.is_empty() {
+        return;
+    }
+    if let Ok(mut slot) = sink_slot().lock() {
+        if let Some(active) = slot
+            .as_mut()
+            .filter(|active| active.owner_thread == std::thread::current().id())
+        {
+            active.sink.target_version = Some(normalized.to_string());
+        }
+    }
+}
+
+fn current_sink_target_version() -> Option<String> {
+    sink_slot().lock().ok().and_then(|slot| {
+        slot.as_ref()
+            .filter(|active| active.owner_thread == std::thread::current().id())
+            .and_then(|active| active.sink.target_version.clone())
+    })
+}
+
 pub(crate) fn try_acquire_upgrade_lock(data_dir: &Path) -> Result<Option<File>, BifrostError> {
     match try_acquire_upgrade_lock_attempt(data_dir)? {
         UpgradeLockAttempt::Acquired(lock) => Ok(Some(lock)),
@@ -403,6 +429,7 @@ fn handle_upgrade_background_with(
     let result = engine(restart_hint);
     let deferred_terminal_pending =
         take_deferred_install_scheduled() || take_desktop_handoff_scheduled();
+    let resolved_target = current_sink_target_version().or_else(|| target.clone());
 
     match &result {
         Ok(()) if deferred_terminal_pending => {
@@ -411,12 +438,11 @@ fn handle_upgrade_background_with(
             );
         }
         Ok(()) => {
-            let target_version = target.clone();
             let source_label = source.clone();
             write_progress(
                 &data_dir,
                 &UpgradeProgress::new(UpgradePhase::Completed, "Upgrade complete")
-                    .with_target(target_version)
+                    .with_target(resolved_target)
                     .with_source(Some(source_label)),
             );
         }
@@ -426,7 +452,7 @@ fn handle_upgrade_background_with(
             write_progress(
                 &data_dir,
                 &UpgradeProgress::new(UpgradePhase::Failed, "Upgrade failed")
-                    .with_target(target.clone())
+                    .with_target(resolved_target)
                     .with_source(Some(source.clone()))
                     .with_error(Some(message)),
             );
@@ -1026,6 +1052,37 @@ mod tests {
             }
         }
         let _ = take_sink();
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn background_upgrade_records_resolved_target_version_when_initial_target_is_none() {
+        let _guard = lock_tests();
+        let dir = temp_dir();
+        handle_upgrade_background_with(
+            None,
+            "admin".to_string(),
+            None,
+            None,
+            Ok(dir.clone()),
+            |_| {
+                set_target_version("   ");
+                set_target_version("v0.0.214");
+                std::thread::spawn(|| set_target_version("0.0.100"))
+                    .join()
+                    .expect("non-owner thread");
+                Ok(())
+            },
+        )
+        .expect("background upgrade succeeds");
+
+        let progress = read_progress(&dir);
+        assert_eq!(progress.phase, UpgradePhase::Completed);
+        assert_eq!(
+            progress.target_version.as_deref(),
+            Some("0.0.214"),
+            "resolved target version must populate terminal progress"
+        );
         std::fs::remove_dir_all(&dir).ok();
     }
 

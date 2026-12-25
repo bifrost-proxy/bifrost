@@ -209,6 +209,30 @@ fn find_target<'a>(store: &'a TargetStore, selector: &str) -> Result<&'a ClientT
         .ok_or_else(|| BifrostError::NotFound(format!("client target '{selector}'")))
 }
 
+const CLIENT_ALLOW_INSECURE_HTTP_ENV: &str = "BIFROST_CLIENT_ALLOW_INSECURE_HTTP";
+
+fn allow_insecure_http_client_from_env() -> bool {
+    std::env::var(CLIENT_ALLOW_INSECURE_HTTP_ENV)
+        .ok()
+        .map(|value| {
+            let trimmed = value.trim();
+            trimmed == "1"
+                || trimmed.eq_ignore_ascii_case("true")
+                || trimmed.eq_ignore_ascii_case("yes")
+        })
+        .unwrap_or(false)
+}
+
+fn is_loopback_http_target(base_url: &str) -> bool {
+    Url::parse(base_url)
+        .ok()
+        .and_then(|url| {
+            url.host_str()
+                .map(bifrost_admin::remote_invoke::types::is_loopback_host)
+        })
+        .unwrap_or(false)
+}
+
 fn select_target(store: &TargetStore, explicit: Option<&str>) -> Result<ClientTarget> {
     let selector = explicit
         .map(str::to_string)
@@ -217,12 +241,20 @@ fn select_target(store: &TargetStore, explicit: Option<&str>) -> Result<ClientTa
         if let Ok(target) = find_target(store, &selector) {
             return Ok(target.clone());
         }
+        let base_url = normalize_base_url(&selector)?;
+        let is_loopback = is_loopback_http_target(&base_url);
+        let allow_insecure_http = is_loopback || allow_insecure_http_client_from_env();
+        if base_url.starts_with("http://") && !allow_insecure_http {
+            return Err(BifrostError::Config(format!(
+                "refusing plain HTTP temporary target '{base_url}' (exposes BIFROST_ADMIN_TOKEN); use https://, localhost/127.0.0.1, save a target with `bifrost client target add --allow-insecure-http`, or set {CLIENT_ALLOW_INSECURE_HTTP_ENV}=1"
+            )));
+        }
         return Ok(ClientTarget {
-            id: format!("temporary:{}", normalize_base_url(&selector)?),
+            id: format!("temporary:{base_url}"),
             name: selector.clone(),
-            base_url: normalize_base_url(&selector)?,
+            base_url,
             username: default_admin_username(),
-            allow_insecure_http: true,
+            allow_insecure_http,
         });
     }
     match store.targets.as_slice() {
@@ -693,9 +725,29 @@ mod tests {
 
         let empty = TargetStore::default();
         assert!(select_target(&empty, None).is_err());
-        let temporary = select_target(&empty, Some("192.0.2.20:8811")).unwrap();
-        assert!(temporary.id.starts_with("temporary:"));
-        assert!(credential_for(&temporary, false).is_err());
+        // F-12: non-loopback plain HTTP temporary targets must be rejected by default.
+        assert!(select_target(&empty, Some("192.0.2.20:8811")).is_err());
+        let temporary_https = select_target(&empty, Some("https://192.0.2.20:8811")).unwrap();
+        assert!(temporary_https.id.starts_with("temporary:"));
+        assert!(!temporary_https.allow_insecure_http);
+        assert!(credential_for(&temporary_https, false).is_err());
+        let temporary_loopback = select_target(&empty, Some("127.0.0.1:8811")).unwrap();
+        assert!(temporary_loopback.id.starts_with("temporary:"));
+        assert!(temporary_loopback.allow_insecure_http);
+        {
+            static CLIENT_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+            let _env_guard = CLIENT_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let prev = std::env::var(CLIENT_ALLOW_INSECURE_HTTP_ENV).ok();
+            unsafe {
+                std::env::set_var(CLIENT_ALLOW_INSECURE_HTTP_ENV, "1");
+            }
+            let temporary_opt_in = select_target(&empty, Some("192.0.2.20:8811")).unwrap();
+            assert!(temporary_opt_in.allow_insecure_http);
+            match prev {
+                Some(v) => unsafe { std::env::set_var(CLIENT_ALLOW_INSECURE_HTTP_ENV, v) },
+                None => unsafe { std::env::remove_var(CLIENT_ALLOW_INSECURE_HTTP_ENV) },
+            }
+        }
 
         assert!(handle_client(ClientInvocation {
             target: None,

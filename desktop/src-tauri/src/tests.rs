@@ -19,7 +19,8 @@ use super::{
     probe_backend_health_with_timeout, publish_startup_ready, read_active_upgrade_relaunch_marker,
     read_pending_desktop_install, record_startup_deadline_error, recovery_generation_is_compatible,
     relaunch_command_for_target, resolve_backend_start_handoff, resolve_bifrost_binary_from_env,
-    resolve_desktop_config_path, resolve_desktop_data_dir, resolve_external_cli_backend_handoff,
+    resolve_desktop_config_path, resolve_desktop_data_dir,
+    resolve_desktop_upgrade_terminal_target_version, resolve_external_cli_backend_handoff,
     resolve_upgrade_relaunch_backend_pids, runtime_marker_matches_active_backend,
     sanitize_desktop_upgrade_relaunch_command, save_desktop_config,
     should_allow_multiple_instances, should_handoff_to_main, should_retry_backend_candidate,
@@ -28,16 +29,16 @@ use super::{
     upgrade_handoff_requires_backend_release, upgrade_relaunch_uses_external_cli_backend,
     uses_borderless_desktop_chrome_for_platform, wait_for_backend, wait_for_backend_stop_helper,
     wait_for_child_exit, wait_for_external_cli_backend, windows_desktop_upgrade_handoff_command,
-    write_desktop_upgrade_terminal_progress, write_upgrade_relaunch_marker, BackendRecoveryBudget,
-    BackendRecoveryResult, BackendRecoverySnapshot, BackendSignalSnapshot, BackendState,
-    BackendSystemIdentity, BackendWaitFailureKind, BackendWatchdogHealth, DesktopConfig,
-    DesktopInstallRollback, DesktopRuntimeMarker, DesktopShutdownBackendAction,
-    DesktopUpgradeRelaunchMarker, HostWindowCloseBehavior, ManagedBackendExit,
-    PendingDesktopInstall, StartupDeadlineDisposition, SustainedReadinessAction,
-    WatchdogProbeDisposition, BACKEND_WATCHDOG_MAX_RECOVERIES, BACKEND_WATCHDOG_RECOVERY_WINDOW,
-    DESKTOP_TEST_ALLOW_MULTIPLE_INSTANCES_ENV, DESKTOP_UPGRADE_SHUTDOWN_ARG,
-    DETACHED_DAEMON_CHILD_ENV, EXTERNAL_CLI_WORKER_ENV, SYSTEM_PROXY_RECOVERY_GENERATION_ENV,
-    WINDOWS_DESKTOP_UPGRADE_HANDOFF_SCRIPT,
+    write_desktop_upgrade_terminal_progress, write_desktop_upgrade_terminal_progress_with_target,
+    write_upgrade_relaunch_marker, BackendRecoveryBudget, BackendRecoveryResult,
+    BackendRecoverySnapshot, BackendSignalSnapshot, BackendState, BackendSystemIdentity,
+    BackendWaitFailureKind, BackendWatchdogHealth, DesktopConfig, DesktopInstallRollback,
+    DesktopRuntimeMarker, DesktopShutdownBackendAction, DesktopUpgradeRelaunchMarker,
+    HostWindowCloseBehavior, ManagedBackendExit, PendingDesktopInstall, StartupDeadlineDisposition,
+    SustainedReadinessAction, WatchdogProbeDisposition, BACKEND_WATCHDOG_MAX_RECOVERIES,
+    BACKEND_WATCHDOG_RECOVERY_WINDOW, DESKTOP_TEST_ALLOW_MULTIPLE_INSTANCES_ENV,
+    DESKTOP_UPGRADE_SHUTDOWN_ARG, DETACHED_DAEMON_CHILD_ENV, EXTERNAL_CLI_WORKER_ENV,
+    SYSTEM_PROXY_RECOVERY_GENERATION_ENV, WINDOWS_DESKTOP_UPGRADE_HANDOFF_SCRIPT,
 };
 #[cfg(target_os = "macos")]
 use super::{macos_menu_action, MacosMenuAction, MACOS_APP_QUIT_MENU_ID};
@@ -70,6 +71,37 @@ fn macos_app_quit_menu_enters_desktop_shutdown_coordinator() {
         macos_menu_action(MACOS_APP_QUIT_MENU_ID),
         MacosMenuAction::Quit
     );
+}
+
+#[test]
+fn macos_info_plist_declares_computer_use_tcc_usage_descriptions() {
+    let plist_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("Info.plist");
+    let raw = fs::read_to_string(&plist_path)
+        .expect("desktop/src-tauri/Info.plist must exist for Tauri v2 bundle merge");
+    assert!(
+        raw.contains("<key>NSAppleEventsUsageDescription</key>"),
+        "Info.plist must declare NSAppleEventsUsageDescription for macOS Automation TCC"
+    );
+    assert!(
+        raw.contains("<key>NSScreenCaptureUsageDescription</key>"),
+        "Info.plist must declare NSScreenCaptureUsageDescription for macOS Screen Recording TCC"
+    );
+    assert!(
+        raw.contains("Remote Computer Use."),
+        "Info.plist usage descriptions must explain Remote Computer Use"
+    );
+    #[cfg(target_os = "macos")]
+    {
+        let status = Command::new("plutil")
+            .arg("-lint")
+            .arg(&plist_path)
+            .status()
+            .expect("plutil must run on macOS");
+        assert!(
+            status.success(),
+            "desktop/src-tauri/Info.plist must pass plutil -lint"
+        );
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -819,6 +851,78 @@ fn restart_handoff_setup_failure_overwrites_completed_progress() {
         .error
         .as_deref()
         .is_some_and(|error| error.contains("denied")));
+}
+
+#[test]
+fn completed_progress_prefers_explicit_target_and_never_reuses_stale_completed_version() {
+    use bifrost_core::upgrade_progress::{
+        read_progress, write_progress, UpgradePhase, UpgradeProgress,
+    };
+
+    let temp_dir = tempfile::tempdir().expect("temp dir");
+    // Simulate a previous older upgrade (e.g. 0.0.212) left on disk before a
+    // caller-managed CLI upgrade to 0.0.214 relaunched Desktop.
+    write_progress(
+        temp_dir.path(),
+        &UpgradeProgress::new(
+            UpgradePhase::Completed,
+            "Desktop app and core update complete",
+        )
+        .with_target(Some("0.0.212".to_string()))
+        .with_source(Some("desktop".to_string())),
+    );
+
+    write_desktop_upgrade_terminal_progress_with_target(
+        temp_dir.path(),
+        UpgradePhase::Completed,
+        "Desktop app and core update complete",
+        Some("v0.0.214"),
+        None,
+    );
+    let progress = read_progress(temp_dir.path());
+    assert_eq!(progress.phase, UpgradePhase::Completed);
+    assert_eq!(
+        progress.target_version.as_deref(),
+        Some("0.0.214"),
+        "explicit marker target must override stale completed progress"
+    );
+
+    // Even when a legacy marker omits target_version, a stale Completed record
+    // must never bleed an older version into the new Completed progress.
+    let stale_completed = UpgradeProgress::new(UpgradePhase::Completed, "old")
+        .with_target(Some("0.0.212".to_string()));
+    assert_eq!(
+        resolve_desktop_upgrade_terminal_target_version(
+            None,
+            &stale_completed,
+            UpgradePhase::Completed,
+            "0.0.214",
+        ),
+        Some("0.0.214".to_string())
+    );
+
+    // An active in-flight record still supplies its target when no explicit
+    // marker target is passed.
+    let active_restarting = UpgradeProgress::new(UpgradePhase::Restarting, "restarting")
+        .with_target(Some("0.0.215".to_string()));
+    assert_eq!(
+        resolve_desktop_upgrade_terminal_target_version(
+            None,
+            &active_restarting,
+            UpgradePhase::Completed,
+            "0.0.214",
+        ),
+        Some("0.0.215".to_string())
+    );
+    assert_eq!(
+        resolve_desktop_upgrade_terminal_target_version(
+            Some("0.0.216"),
+            &active_restarting,
+            UpgradePhase::Failed,
+            "0.0.214",
+        ),
+        Some("0.0.216".to_string())
+    );
 }
 
 #[test]

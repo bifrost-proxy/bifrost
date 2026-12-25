@@ -177,7 +177,9 @@ async function requirePoP(
     return null;
   }
   try {
-    const nonceGcBefore = new Date(Date.now() - 60_000).toISOString();
+    // F-12: keep nonce GC window >= 180s (matching bifrost-server-v4 POP_NONCE_MIN_TTL_SECS)
+    // so valid-window requests cannot be replayed after early GC.
+    const nonceGcBefore = new Date(Date.now() - 180_000).toISOString();
     await storage.remoteInvoke.gcNonces(nonceGcBefore);
     const result = await verifyPoP(
       body,
@@ -685,6 +687,8 @@ async function handleGrantDecision(
       computer_use: body.computer_use,
       browser_use: body.browser_use,
       client_ephemeral_pub: body.client_ephemeral_pub,
+      client_long_term_pubkey: body.client_long_term_pubkey,
+      client_ephemeral_sig: body.client_ephemeral_sig,
     });
     sendJson(ctx.res, 200, { code: 0, message: 'ok', data: result });
   } catch (e: unknown) {
@@ -934,7 +938,9 @@ async function handleStartPairing(ctx: RequestContext, service: RemoteInvokeServ
 async function handlePairingWatchV5(ctx: RequestContext, storage: IStorage): Promise<boolean> {
   const parts = ctx.url.pathname.match(/\/v5\/remote-invoke\/pairings\/([^/]+)\/watch/);
   const pairingId = parts?.[1] ?? '';
-  const watchToken = ctx.url.searchParams.get('watch_token') ?? '';
+  ctx.res.setHeader('Cache-Control', 'no-store');
+  ctx.res.setHeader('Referrer-Policy', 'no-referrer');
+  const watchToken = extractBearerToken(ctx) ?? ctx.url.searchParams.get('watch_token') ?? '';
   if (!watchToken) {
     sendError(ctx.res, 401, 'watch_token_invalid');
     return true;

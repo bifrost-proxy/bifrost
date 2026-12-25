@@ -3,8 +3,14 @@ use super::*;
 impl UpgradeBehavior {
     pub(super) fn for_runtime_owner(mut self, runtime: Option<&RuntimeInfo>) -> Self {
         // Freeze ownership before installers or Desktop shutdown can replace the
-        // shared runtime marker. A Desktop-owned core has exactly one restarter.
-        self.restart_proxy &= cli_owns_runtime_restart(runtime);
+        // shared runtime marker. A Desktop-owned core has exactly one restarter,
+        // and when Desktop owns the live runtime, the desktop companion update
+        // must succeed instead of silently leaving a split CLI/Desktop state.
+        let cli_owned = cli_owns_runtime_restart(runtime);
+        self.restart_proxy &= cli_owned;
+        if !cli_owned && self.update_desktop_app {
+            self.require_desktop_app_update = true;
+        }
         self.expected_cli_port = self.expected_cli_port.or_else(|| {
             runtime
                 .filter(|runtime| cli_owns_runtime_restart(Some(runtime)))

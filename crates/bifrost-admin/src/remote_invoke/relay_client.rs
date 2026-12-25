@@ -9,8 +9,8 @@ use reqwest::header::{HeaderMap, ACCEPT_ENCODING};
 use serde::{Deserialize, Serialize};
 
 use super::types::{
-    ClientCallExitRequest, ClientCallFrameRequest, ClientCallStreamFrameRequest,
-    ClientHeartbeatRequest, ClientRegistrationChallengeRequest,
+    validate_relay_url, ClientCallExitRequest, ClientCallFrameRequest,
+    ClientCallStreamFrameRequest, ClientHeartbeatRequest, ClientRegistrationChallengeRequest,
     ClientRegistrationChallengeResponse, ClientRegistrationRequest, ClientRegistrationResponse,
     GrantDecisionRequest, PublishPairCodeRequest, SshConnectResultRequest, UpdateGrantRequest,
 };
@@ -80,6 +80,19 @@ impl RelayClient {
         *self.client_auth_token.write() = None;
     }
 
+    pub fn try_update_base_url(&self, new_url: &str) -> Result<()> {
+        let normalized = validate_relay_url(new_url, false)?;
+        *self.base_url.write() = normalized;
+        *self.client_auth_token.write() = None;
+        Ok(())
+    }
+
+    pub fn ensure_secure_base_url(&self) -> Result<()> {
+        let current = self.base_url.read().clone();
+        validate_relay_url(&current, false)?;
+        Ok(())
+    }
+
     pub fn base_url(&self) -> String {
         self.base_url.read().clone()
     }
@@ -89,6 +102,7 @@ impl RelayClient {
         req: &ClientRegistrationRequest,
         user_auth_token: Option<&str>,
     ) -> Result<ClientRegistrationResponse> {
+        self.ensure_secure_base_url()?;
         let url = format!("{}/v4/remote-invoke/client/register", self.base_url());
         let mut request = self.relay_post(&url).json(req);
         if let Some(token) = user_auth_token {
@@ -107,6 +121,7 @@ impl RelayClient {
         req: &ClientRegistrationChallengeRequest,
         user_auth_token: Option<&str>,
     ) -> Result<ClientRegistrationChallengeResponse> {
+        self.ensure_secure_base_url()?;
         let url = format!(
             "{}/v4/remote-invoke/client/register/challenge",
             self.base_url()
@@ -134,6 +149,7 @@ impl RelayClient {
     }
 
     pub async fn heartbeat(&self, req: &ClientHeartbeatRequest) -> Result<()> {
+        self.ensure_secure_base_url()?;
         let url = format!("{}/v4/remote-invoke/client/heartbeat", self.base_url());
         let response = self
             .authorized_post(&url)
@@ -145,6 +161,7 @@ impl RelayClient {
     }
 
     pub async fn publish_pair_code(&self, req: &PublishPairCodeRequest) -> Result<()> {
+        self.ensure_secure_base_url()?;
         let url = format!("{}/v4/remote-invoke/client/pair-code", self.base_url());
         let response = self
             .authorized_post(&url)
@@ -159,6 +176,7 @@ impl RelayClient {
     }
 
     pub async fn close_discovery_session(&self, session_id: &str) -> Result<()> {
+        self.ensure_secure_base_url()?;
         let url = format!(
             "{}/v4/remote-invoke/client/discovery-session/{}?client_instance_id={}",
             self.base_url(),
@@ -177,6 +195,7 @@ impl RelayClient {
         pairing_id: &str,
         req: &GrantDecisionRequest,
     ) -> Result<serde_json::Value> {
+        self.ensure_secure_base_url()?;
         let url = format!(
             "{}/v4/remote-invoke/client/grants/{}/decision",
             self.base_url(),
@@ -195,6 +214,7 @@ impl RelayClient {
     }
 
     pub async fn post_call_frame(&self, call_id: &str, req: &ClientCallFrameRequest) -> Result<()> {
+        self.ensure_secure_base_url()?;
         let url = format!(
             "{}/v4/remote-invoke/client/calls/{}/frame",
             self.base_url(),
@@ -206,12 +226,13 @@ impl RelayClient {
         self.parse_response_empty(response, "post_call_frame").await
     }
 
-    /// PR#6c: post a StreamFrame JSON to the relay `/stream-frame` endpoint.
+    /// PR#6c: post an encrypted StreamFrame envelope JSON to the relay `/stream-frame` endpoint.
     pub async fn post_call_stream_frame(
         &self,
         call_id: &str,
         req: &ClientCallStreamFrameRequest,
     ) -> Result<()> {
+        self.ensure_secure_base_url()?;
         let url = format!(
             "{}/v4/remote-invoke/client/calls/{}/stream-frame",
             self.base_url(),
@@ -225,6 +246,7 @@ impl RelayClient {
     }
 
     pub async fn post_call_exit(&self, call_id: &str, req: &ClientCallExitRequest) -> Result<()> {
+        self.ensure_secure_base_url()?;
         let url = format!(
             "{}/v4/remote-invoke/client/calls/{}/exit",
             self.base_url(),
@@ -242,6 +264,7 @@ impl RelayClient {
     }
 
     pub async fn post_ssh_connect_result(&self, req: &SshConnectResultRequest) -> Result<()> {
+        self.ensure_secure_base_url()?;
         let url = format!(
             "{}/v4/remote-invoke/ssh/connect-result?client_instance_id={}",
             self.base_url(),
@@ -260,6 +283,7 @@ impl RelayClient {
     }
 
     pub async fn revoke_ack(&self, grant_id: &str) -> Result<()> {
+        self.ensure_secure_base_url()?;
         let url = format!(
             "{}/v4/remote-invoke/client/grants/{}/revoke-ack",
             self.base_url(),
@@ -278,6 +302,7 @@ impl RelayClient {
     }
 
     pub async fn delete_grant(&self, grant_id: &str) -> Result<()> {
+        self.ensure_secure_base_url()?;
         let url = format!(
             "{}/v4/remote-invoke/client/grants/{}",
             self.base_url(),
@@ -302,6 +327,7 @@ impl RelayClient {
         grant_id: &str,
         req: &UpdateGrantRequest,
     ) -> Result<serde_json::Value> {
+        self.ensure_secure_base_url()?;
         let url = format!(
             "{}/v4/remote-invoke/client/grants/{}",
             self.base_url(),
@@ -320,6 +346,7 @@ impl RelayClient {
     }
 
     pub async fn poll_pending_pairings(&self) -> Result<Vec<serde_json::Value>> {
+        self.ensure_secure_base_url()?;
         let url = format!(
             "{}/v4/remote-invoke/client/pending-pairings?client_instance_id={}",
             self.base_url(),
@@ -333,6 +360,7 @@ impl RelayClient {
     }
 
     pub async fn cancel_pending_pairings(&self) -> Result<()> {
+        self.ensure_secure_base_url()?;
         let url = format!(
             "{}/v4/remote-invoke/client/pending-pairings?client_instance_id={}",
             self.base_url(),
@@ -346,6 +374,7 @@ impl RelayClient {
     }
 
     pub async fn fetch_active_grants(&self) -> Result<Vec<serde_json::Value>> {
+        self.ensure_secure_base_url()?;
         let url = format!(
             "{}/v4/remote-invoke/client/active-grants?client_instance_id={}",
             self.base_url(),
@@ -359,6 +388,7 @@ impl RelayClient {
     }
 
     pub async fn fetch_client_call(&self, call_id: &str) -> Result<serde_json::Value> {
+        self.ensure_secure_base_url()?;
         let url = format!(
             "{}/v4/remote-invoke/client/calls/{}?client_instance_id={}",
             self.base_url(),

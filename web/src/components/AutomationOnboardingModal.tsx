@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { useLocation } from "react-router-dom";
 import {
   Alert,
@@ -38,7 +38,15 @@ import {
   type AutomationStatusReport,
   type CuaHelperStatus,
   type PermissionState,
+  type PermissionTarget,
 } from "../api/remoteInvoke";
+import {
+  PERMISSION_REFRESH_POLL_INTERVAL_MS,
+  PERMISSION_REFRESH_POLL_MAX_ATTEMPTS,
+  formatPermissionOpenFeedback,
+  getHelperPermissionItems,
+  isPermissionGranted,
+} from "../utils/automationPermissions";
 import { copyToClipboard } from "../utils/clipboard";
 import LocalAgentsMcpSection from "./LocalAgentsMcpSection";
 
@@ -75,32 +83,120 @@ export default function AutomationOnboardingModal() {
   const [helperStatus, setHelperStatus] = useState<CuaHelperStatus | null>(null);
   const [loading, setLoading] = useState(false);
   const [busyAction, setBusyAction] = useState<string | null>(null);
+  const permPollCleanupRef = useRef<(() => void) | null>(null);
+  const mountedRef = useRef(true);
+  const openRef = useRef(false);
 
   const isAuthPage =
     location.pathname.startsWith("/login") ||
     location.pathname.startsWith("/sync-login");
 
-  const fetchStatus = useCallback(async (autoOpen: boolean) => {
-    setLoading(true);
-    try {
-      const [data, helper] = await Promise.all([
-        getAutomationStatus(),
-        getCuaHelperStatus().catch(() => null),
-      ]);
-      setReport(data);
-      setHelperStatus(helper ?? data.cua_helper ?? null);
-      if (autoOpen && data.should_prompt_onboarding) {
-        setOpen(true);
-      }
-      if (!data.should_prompt_onboarding && autoOpen) {
-        setOpen(false);
-      }
-    } catch {
-      // Never block startup if backend is warming up or auth gate is active.
-    } finally {
-      setLoading(false);
-    }
+  const fetchStatusSilent = useCallback(async () => {
+    const [data, helper] = await Promise.all([
+      getAutomationStatus(),
+      getCuaHelperStatus().catch(() => null),
+    ]);
+    const resolvedHelper = helper ?? data.cua_helper ?? null;
+    setReport(data);
+    setHelperStatus(resolvedHelper);
+    return { data, helper: resolvedHelper };
   }, []);
+
+  const fetchStatus = useCallback(
+    async (autoOpen: boolean) => {
+      setLoading(true);
+      try {
+        const { data } = await fetchStatusSilent();
+        if (autoOpen && data.should_prompt_onboarding) {
+          setOpen(true);
+        }
+        if (!data.should_prompt_onboarding && autoOpen) {
+          setOpen(false);
+        }
+      } catch {
+        // Never block startup if backend is warming up or auth gate is active.
+      } finally {
+        setLoading(false);
+      }
+    },
+    [fetchStatusSilent],
+  );
+
+  const stopPermissionRefreshPoll = useCallback(() => {
+    permPollCleanupRef.current?.();
+    permPollCleanupRef.current = null;
+  }, []);
+
+  const startPermissionRefreshPoll = useCallback(
+    (permissionId: string, target: PermissionTarget) => {
+      stopPermissionRefreshPoll();
+      let cancelled = false;
+      let inFlight = false;
+      let attempts = 0;
+
+      const stop = () => {
+        if (cancelled) return;
+        cancelled = true;
+        window.clearInterval(timer);
+        window.removeEventListener("focus", onFocus);
+        if (permPollCleanupRef.current === stop) {
+          permPollCleanupRef.current = null;
+        }
+      };
+
+      const checkOnce = async (countAttempt: boolean) => {
+        if (cancelled || inFlight) return;
+        if (countAttempt) {
+          attempts += 1;
+        }
+        inFlight = true;
+        try {
+          const { data, helper } = await fetchStatusSilent();
+          if (
+            !cancelled &&
+            isPermissionGranted(data, helper, permissionId, target)
+          ) {
+            stop();
+            return;
+          }
+        } catch {
+          // Silent background poll; explicit re-check surfaces errors.
+        } finally {
+          inFlight = false;
+        }
+        if (attempts >= PERMISSION_REFRESH_POLL_MAX_ATTEMPTS) {
+          stop();
+        }
+      };
+
+      const onFocus = () => {
+        void checkOnce(false);
+      };
+
+      const timer = window.setInterval(() => {
+        void checkOnce(true);
+      }, PERMISSION_REFRESH_POLL_INTERVAL_MS);
+
+      window.addEventListener("focus", onFocus);
+      permPollCleanupRef.current = stop;
+    },
+    [fetchStatusSilent, stopPermissionRefreshPoll],
+  );
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      stopPermissionRefreshPoll();
+    };
+  }, [stopPermissionRefreshPoll]);
+
+  useEffect(() => {
+    openRef.current = open;
+    if (!open) {
+      stopPermissionRefreshPoll();
+    }
+  }, [open, stopPermissionRefreshPoll]);
 
   useEffect(() => {
     if (
@@ -131,6 +227,56 @@ export default function AutomationOnboardingModal() {
       message.error(err instanceof Error ? err.message : "Operation failed");
     } finally {
       setBusyAction(null);
+    }
+  };
+
+  const handleOpenPermission = async (
+    permissionId: string,
+    target: PermissionTarget = "local",
+  ) => {
+    const busyKey =
+      target === "helper" ? `helper-perm:${permissionId}` : `perm:${permissionId}`;
+    setBusyAction(busyKey);
+    try {
+      await openAutomationPermission(permissionId, target);
+      let grantedNow = false;
+      try {
+        const latest = await fetchStatusSilent();
+        grantedNow = isPermissionGranted(
+          latest.data,
+          latest.helper,
+          permissionId,
+          target,
+        );
+      } catch {
+        // Keep going so bounded background poll can pick up status.
+      }
+      if (!mountedRef.current) {
+        return;
+      }
+      const feedback = formatPermissionOpenFeedback(
+        permissionId,
+        target,
+        grantedNow,
+      );
+      if (feedback.kind === "success") {
+        message.success(feedback.text);
+      } else {
+        message.info(feedback.text);
+      }
+      if (grantedNow || !openRef.current) {
+        stopPermissionRefreshPoll();
+      } else {
+        startPermissionRefreshPoll(permissionId, target);
+      }
+    } catch (err) {
+      if (mountedRef.current) {
+        message.error(err instanceof Error ? err.message : "Operation failed");
+      }
+    } finally {
+      if (mountedRef.current) {
+        setBusyAction(null);
+      }
     }
   };
 
@@ -257,24 +403,19 @@ export default function AutomationOnboardingModal() {
           dataSource={report.permissions.items}
           renderItem={(item) => (
             <List.Item
+              data-testid={`onboarding-permission-item-${item.id}`}
               actions={
                 item.settings_url
                   ? [
                       <Button
                         key="open"
                         size="small"
+                        data-testid={`onboarding-authorize-${item.id}`}
                         icon={<SettingOutlined />}
                         loading={busyAction === `perm:${item.id}`}
-                        onClick={() =>
-                          void runAction(`perm:${item.id}`, async () => {
-                            await openAutomationPermission(item.id);
-                            message.info(
-                              "Opened System Settings. Grant permission, then click Re-check.",
-                            );
-                          })
-                        }
+                        onClick={() => void handleOpenPermission(item.id, "local")}
                       >
-                        Open Settings
+                        Authorize
                       </Button>,
                     ]
                   : []
@@ -363,6 +504,49 @@ export default function AutomationOnboardingModal() {
               stable signed macOS TCC identity independent of Terminal and
               enables the full-screen glowing takeover border + virtual cursor.
             </Text>
+            <div
+              data-testid="onboarding-helper-tcc-list"
+              style={{
+                display: "flex",
+                flexDirection: "column",
+                gap: 6,
+                marginTop: 8,
+              }}
+            >
+              {getHelperPermissionItems(helperStatus).map((entry) => (
+                <div
+                  key={`onboarding-helper-tcc-${entry.id}`}
+                  data-testid={`onboarding-helper-tcc-${entry.id}`}
+                  style={{
+                    display: "flex",
+                    alignItems: "center",
+                    justifyContent: "space-between",
+                    flexWrap: "wrap",
+                    gap: 8,
+                    padding: "4px 8px",
+                    borderRadius: token.borderRadiusSM,
+                    background: token.colorBgElevated,
+                    border: `1px solid ${token.colorBorderSecondary}`,
+                  }}
+                >
+                  <Space size={6}>
+                    <Text style={{ fontSize: 12 }}>{entry.label}</Text>
+                    {permissionTag(entry.state)}
+                  </Space>
+                  {helperStatus?.running && (
+                    <Button
+                      size="small"
+                      data-testid={`onboarding-helper-authorize-${entry.id}`}
+                      icon={<SettingOutlined />}
+                      loading={busyAction === `helper-perm:${entry.id}`}
+                      onClick={() => void handleOpenPermission(entry.id, "helper")}
+                    >
+                      Authorize
+                    </Button>
+                  )}
+                </div>
+              ))}
+            </div>
           </div>
         )}
       </div>
