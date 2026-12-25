@@ -3099,7 +3099,7 @@ fn apply_provider_work_dir_to_external_cli_request(
             .get(provider_id)
             .and_then(|provider| effective_agent_work_dir_for_provider(&agent_config, &provider))
     } else {
-        agent_config.work_dir.as_ref().map(PathBuf::from)
+        Some(agent_config.resolve_work_dir())
     };
     if let Some(work_dir) = work_dir {
         request.work_dir = Some(work_dir.clone());
@@ -5624,6 +5624,16 @@ mod coverage_boost {
         assert_eq!(
             req.allow_work_dirs,
             vec![expected_work_dir.display().to_string()]
+        );
+
+        let mut no_provider_req = sample_run_request();
+        no_provider_req.provider_id = None;
+        no_provider_req.work_dir = None;
+        no_provider_req.allow_work_dirs.clear();
+        apply_provider_work_dir_to_external_cli_request(&service, &mut no_provider_req);
+        assert_eq!(
+            no_provider_req.work_dir.as_ref(),
+            Some(&agent_config.resolve_work_dir())
         );
     }
 

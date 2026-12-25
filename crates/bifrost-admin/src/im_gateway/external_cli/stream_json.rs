@@ -45,19 +45,20 @@ pub(super) async fn run_command(
     progress_tx: Option<mpsc::Sender<ExternalCliProgressEvent>>,
 ) -> Result<CommandOutput, String> {
     let (stdout_path, stderr_path) = external_cli_log_paths(&stop_marker_path);
-    let mut command = Command::new(&spec.executable);
+    let mut command = build_external_cli_command(
+        &spec.executable,
+        &spec.args,
+        &spec.env,
+        spec.work_dir.as_deref(),
+    )
+    .map_err(|error| format!("spawn stream-json external cli failed: {error}"))?;
     command
-        .args(&spec.args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
     #[cfg(unix)]
     command.process_group(0);
-    if let Some(work_dir) = spec.work_dir.as_ref() {
-        command.current_dir(work_dir);
-    }
-    apply_command_environment(&mut command, &spec.env);
 
     let mut child = command
         .spawn()

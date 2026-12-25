@@ -3,6 +3,7 @@ pub mod bifrost_file;
 mod cli_proxy_env;
 pub mod dns_endpoint;
 pub mod error;
+pub mod executable_resolver;
 pub mod file_access;
 pub mod http_client;
 pub mod limits;
@@ -38,6 +39,14 @@ pub use cli_proxy_env::{
     CliProxyEnvironmentResult, CliProxyShell,
 };
 pub use error::{BifrostError, Result};
+pub use executable_resolver::{
+    build_windows_batch_invocation, effective_executable_path_for_env, explicit_env_value,
+    has_explicit_path_env, is_windows_batch_shim_path, is_windows_native_executable_path,
+    parse_windows_pathext, quote_windows_cmd_arg, resolve_executable_for_env,
+    resolve_windows_cmd_exe, resolve_windows_cmd_exe_from, resolve_windows_executable_in_dirs,
+    strip_windows_executable_extension, ResolvedExecutable, WindowsBatchInvocation,
+    DEFAULT_WINDOWS_PATHEXT,
+};
 pub use http_client::{
     apply_remote_relay_headers, direct_blocking_reqwest_client_builder,
     direct_reqwest_client_builder, direct_sse_reqwest_client_builder, direct_ureq_agent,
@@ -64,7 +73,12 @@ pub use native_cert_cache::{invalidate_native_certificate_cache, native_certific
 pub use panic_handler::{install_panic_hook, spawn_with_panic_guard};
 pub use process_alias::process_alias_executable;
 pub use process_environment::{
-    augment_executable_path, inherited_executable_path, EXTERNAL_CLI_WORKER_ENV,
+    augment_executable_path, expand_windows_env_vars, inherited_executable_path,
+    is_unix_root_work_dir, is_windows_system_work_dir, join_windows_path_entries,
+    merge_windows_executable_path_entries, normalize_windows_path_dedup_key,
+    resolve_default_work_dir, resolve_default_work_dir_for_platform, resolve_default_work_dir_opt,
+    split_windows_path_entries, windows_common_executable_directories, WindowsExecutablePathInputs,
+    EXTERNAL_CLI_WORKER_ENV,
 };
 pub use process_resolver_diagnostics::{
     ProcessResolverDiagnostics, ProcessResolverDiagnosticsSnapshot,

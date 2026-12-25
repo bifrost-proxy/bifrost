@@ -1913,13 +1913,154 @@ fn apply_command_environment(command: &mut Command, env: &BTreeMap<String, Strin
 }
 
 fn has_explicit_path_environment(env: &BTreeMap<String, String>) -> bool {
+    bifrost_core::has_explicit_path_env(env, cfg!(windows))
+}
+
+fn build_command_from_resolved(
+    resolved: bifrost_core::ResolvedExecutable,
+    args: &[String],
+    env: &BTreeMap<String, String>,
+    work_dir: Option<&Path>,
+) -> Result<Command, String> {
+    let mut command = match resolved {
+        bifrost_core::ResolvedExecutable::Direct(path) => {
+            let mut command = Command::new(path);
+            command.args(args);
+            command
+        }
+        bifrost_core::ResolvedExecutable::WindowsBatchShim(path) => {
+            let invocation = bifrost_core::build_windows_batch_invocation(&path, args, None)?;
+            let mut command = Command::new(&invocation.cmd_exe);
+            command.args(invocation.flags);
+            #[cfg(windows)]
+            {
+                command.raw_arg(&invocation.raw_command_line);
+            }
+            #[cfg(not(windows))]
+            {
+                command.arg(&invocation.raw_command_line);
+            }
+            command
+        }
+    };
     #[cfg(windows)]
     {
-        env.keys().any(|key| key.eq_ignore_ascii_case("PATH"))
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        command.creation_flags(CREATE_NO_WINDOW);
     }
-    #[cfg(not(windows))]
-    {
-        env.contains_key("PATH")
+    if let Some(work_dir) = work_dir {
+        command.current_dir(work_dir);
+    } else if let Some(safe_default_dir) = fallback_work_dir_if_daemon_system_cwd() {
+        command.current_dir(safe_default_dir);
+    }
+    apply_command_environment(&mut command, env);
+    Ok(command)
+}
+
+fn fallback_work_dir_if_daemon_system_cwd() -> Option<PathBuf> {
+    let cwd = std::env::current_dir().ok();
+    let resolved = bifrost_core::resolve_default_work_dir_opt(None)?;
+    if cwd.as_deref() != Some(resolved.as_path()) {
+        Some(resolved)
+    } else {
+        None
+    }
+}
+
+pub(super) fn build_external_cli_command(
+    executable: &str,
+    args: &[String],
+    env: &BTreeMap<String, String>,
+    work_dir: Option<&Path>,
+) -> Result<Command, String> {
+    let resolved = bifrost_core::resolve_executable_for_env(executable, env, work_dir);
+    build_command_from_resolved(resolved, args, env, work_dir)
+}
+
+#[derive(Debug)]
+enum CommandOutputError {
+    Spawn(std::io::Error),
+    Wait(std::io::Error),
+    TimedOut,
+}
+
+struct ChildProcessTreeGuard {
+    pid: u32,
+    armed: bool,
+}
+
+impl ChildProcessTreeGuard {
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for ChildProcessTreeGuard {
+    fn drop(&mut self) {
+        if self.armed && self.pid != 0 {
+            let _ = terminate_process(self.pid);
+        }
+    }
+}
+
+async fn run_command_output_with_timeout(
+    mut command: Command,
+    timeout_duration: Duration,
+) -> Result<std::process::Output, CommandOutputError> {
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    #[cfg(unix)]
+    command.process_group(0);
+
+    let mut child = command.spawn().map_err(CommandOutputError::Spawn)?;
+    let pid = child.id().unwrap_or(0);
+    // Declared after `child` so drop terminates the full process tree while
+    // the root process (such as cmd.exe on Windows) is still alive.
+    let mut tree_guard = ChildProcessTreeGuard { pid, armed: true };
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+    let read_stdout = async move {
+        let mut buf = Vec::new();
+        if let Some(mut reader) = stdout {
+            let _ = reader.read_to_end(&mut buf).await;
+        }
+        buf
+    };
+    let read_stderr = async move {
+        let mut buf = Vec::new();
+        if let Some(mut reader) = stderr {
+            let _ = reader.read_to_end(&mut buf).await;
+        }
+        buf
+    };
+    let run = async {
+        let (status, stdout, stderr) = tokio::join!(child.wait(), read_stdout, read_stderr);
+        status.map(|status| std::process::Output {
+            status,
+            stdout,
+            stderr,
+        })
+    };
+    match timeout(timeout_duration, run).await {
+        Ok(Ok(output)) => {
+            tree_guard.disarm();
+            Ok(output)
+        }
+        Ok(Err(error)) => {
+            tree_guard.disarm();
+            Err(CommandOutputError::Wait(error))
+        }
+        Err(_) => {
+            if pid != 0 {
+                let _ = terminate_process(pid);
+            }
+            let _ = child.kill().await;
+            tree_guard.disarm();
+            Err(CommandOutputError::TimedOut)
+        }
     }
 }
 
@@ -4043,20 +4184,19 @@ pub async fn load_external_cli_model_catalog(
         .map(str::trim)
         .filter(|value| !value.is_empty())
         .unwrap_or(default_executable);
-    let mut command = Command::new(executable);
-    command
-        .arg("debug")
-        .arg("models")
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    if let Some(work_dir) = work_dir {
-        command.current_dir(work_dir);
-    }
-    apply_command_environment(&mut command, &config.env);
-    let output = timeout(Duration::from_secs(10), command.output())
-        .await
-        .map_err(|_| format!("{adapter} model catalog command timed out"))?
+    let args = vec!["debug".to_string(), "models".to_string()];
+    let command = build_external_cli_command(executable, &args, &config.env, work_dir)
         .map_err(|error| format!("spawn {adapter} model catalog command failed: {error}"))?;
+    let output = run_command_output_with_timeout(command, Duration::from_secs(10))
+        .await
+        .map_err(|error| match error {
+            CommandOutputError::TimedOut => {
+                format!("{adapter} model catalog command timed out")
+            }
+            CommandOutputError::Spawn(error) | CommandOutputError::Wait(error) => {
+                format!("spawn {adapter} model catalog command failed: {error}")
+            }
+        })?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         let stdout = String::from_utf8_lossy(&output.stdout);
@@ -5075,21 +5215,15 @@ async fn detect_cli_version(adapter: &str, spec: &CommandSpec) -> Option<String>
     if !is_codex_like_adapter(adapter) {
         return None;
     }
-    let mut command = Command::new(&spec.executable);
-    command
-        .arg("--version")
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    if let Some(work_dir) = spec.work_dir.as_ref() {
-        command.current_dir(work_dir);
-    }
-    apply_command_environment(&mut command, &spec.env);
-    let output = timeout(
+    let args = vec!["--version".to_string()];
+    let command =
+        build_external_cli_command(&spec.executable, &args, &spec.env, spec.work_dir.as_deref())
+            .ok()?;
+    let output = run_command_output_with_timeout(
+        command,
         Duration::from_secs(CLI_VERSION_DETECTION_TIMEOUT_SECS),
-        command.output(),
     )
     .await
-    .ok()?
     .ok()?;
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
@@ -5529,6 +5663,31 @@ fn plan_status_count(plan: &[serde_json::Value], status: &str) -> u64 {
         .count() as u64
 }
 
+struct ExecRunCleanup {
+    run_id: String,
+    pid: u32,
+    armed: bool,
+}
+
+impl ExecRunCleanup {
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for ExecRunCleanup {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        if self.pid != 0 {
+            let _ = terminate_process(self.pid);
+        }
+        ACTIVE_RUNS.remove(&self.run_id);
+        remove_active_sessions_for_run(&self.run_id);
+    }
+}
+
 async fn run_command(
     run_id: &str,
     session_key: Option<&str>,
@@ -5538,19 +5697,20 @@ async fn run_command(
     progress_tx: Option<mpsc::Sender<ExternalCliProgressEvent>>,
 ) -> Result<CommandOutput, String> {
     let (stdout_path, stderr_path) = external_cli_log_paths(&stop_marker_path);
-    let mut command = Command::new(&spec.executable);
+    let mut command = build_external_cli_command(
+        &spec.executable,
+        &spec.args,
+        &spec.env,
+        spec.work_dir.as_deref(),
+    )
+    .map_err(|error| format!("spawn external cli failed: {error}"))?;
     command
-        .args(&spec.args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
     #[cfg(unix)]
     command.process_group(0);
-    if let Some(work_dir) = spec.work_dir.as_ref() {
-        command.current_dir(work_dir);
-    }
-    apply_command_environment(&mut command, &spec.env);
 
     let mut child = command
         .spawn()
@@ -5562,6 +5722,13 @@ async fn run_command(
     if let Some(session_key) = session_key {
         ACTIVE_SESSIONS.insert(session_key.to_string(), run_id.to_string());
     }
+    // Declared after `child` so an early drop terminates the full process tree
+    // before `kill_on_drop` terminates only the root wrapper process.
+    let mut cleanup = ExecRunCleanup {
+        run_id: run_id.to_string(),
+        pid,
+        armed: true,
+    };
     if let Some(mut stdin) = child.stdin.take() {
         stdin
             .write_all(prompt.as_bytes())
@@ -5617,6 +5784,7 @@ async fn run_command(
             };
             ACTIVE_RUNS.remove(run_id);
             remove_active_sessions_for_run(run_id);
+            cleanup.disarm();
             Ok(CommandOutput {
                 status,
                 exit_code: exit_status.code(),
@@ -5628,10 +5796,11 @@ async fn run_command(
         CommandWaitOutcome::Exited(Err(error)) => {
             ACTIVE_RUNS.remove(run_id);
             remove_active_sessions_for_run(run_id);
+            cleanup.disarm();
             Err(format!("wait external cli failed: {error}"))
         }
         CommandWaitOutcome::TimedOut => {
-            collect_interrupted_command_output(
+            let result = collect_interrupted_command_output(
                 run_id,
                 pid,
                 child,
@@ -5648,10 +5817,12 @@ async fn run_command(
                     spec.timeout_secs.unwrap_or_default()
                 ),
             )
-            .await
+            .await;
+            cleanup.disarm();
+            result
         }
         CommandWaitOutcome::Stopped => {
-            collect_interrupted_command_output(
+            let result = collect_interrupted_command_output(
                 run_id,
                 pid,
                 child,
@@ -5665,7 +5836,9 @@ async fn run_command(
                 ExternalCliRunStatus::Stopped,
                 "external cli stopped by request\n".to_string(),
             )
-            .await
+            .await;
+            cleanup.disarm();
+            result
         }
     }
 }
@@ -6487,10 +6660,17 @@ fn external_cli_worker_stderr_file() -> Result<std::fs::File, String> {
 }
 
 fn external_cli_worker_process_command(executable: &Path) -> Command {
-    let mut command = Command::new(executable);
+    let args = vec!["agent".to_string(), "external-runner-worker".to_string()];
+    let env = BTreeMap::new();
+    let executable_str = executable.to_string_lossy();
+    let mut command = build_external_cli_command(&executable_str, &args, &env, None)
+        .unwrap_or_else(|_| {
+            let mut fallback = Command::new(executable);
+            fallback.args(&args);
+            apply_command_environment(&mut fallback, &env);
+            fallback
+        });
     command
-        .arg("agent")
-        .arg("external-runner-worker")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -6720,11 +6900,15 @@ fn schedule_process_group_force_kill(pid: u32) {
 
 #[cfg(windows)]
 fn terminate_process_impl(pid: u32) -> Result<(), String> {
+    use std::os::windows::process::CommandExt;
+
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     let output = StdCommand::new("taskkill")
         .arg("/PID")
         .arg(pid.to_string())
         .arg("/T")
         .arg("/F")
+        .creation_flags(CREATE_NO_WINDOW)
         .output()
         .map_err(|error| format!("failed to invoke taskkill for pid {pid}: {error}"))?;
     if output.status.success()
@@ -6756,12 +6940,16 @@ fn taskkill_message_indicates_missing_process(stdout: &[u8], stderr: &[u8]) -> b
 
 #[cfg(windows)]
 fn windows_process_exists(pid: u32) -> bool {
+    use std::os::windows::process::CommandExt;
+
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     let Ok(output) = StdCommand::new("tasklist")
         .arg("/FI")
         .arg(format!("PID eq {pid}"))
         .arg("/FO")
         .arg("CSV")
         .arg("/NH")
+        .creation_flags(CREATE_NO_WINDOW)
         .output()
     else {
         return true;
