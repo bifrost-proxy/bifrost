@@ -268,11 +268,15 @@ pub(super) async fn send_feishu_choice_card(
     ) else {
         return false;
     };
+    let thread_reply = event_thread_reply_context(event);
     let result = client
-        .send_reply_card(
+        .send_reply_card_with_thread(
             provider,
             &target,
-            event.source.message_id.as_deref(),
+            thread_reply
+                .map(|(_, msg_id)| msg_id)
+                .or(event.source.message_id.as_deref()),
+            thread_reply.is_some(),
             card,
             crate::im_gateway::types::SendOptions::default(),
         )
@@ -425,6 +429,8 @@ pub(super) async fn send_user_input_choice_card(
     session_key: &str,
     task_id: Option<String>,
     title_prefix: Option<&str>,
+    reply_to_message_id: Option<&str>,
+    reply_in_thread: bool,
     prompt: &crate::im_gateway::external_cli::AppServerUserInputPrompt,
     message_log_store: &Arc<ImMessageLogStore>,
 ) -> Option<String> {
@@ -485,14 +491,30 @@ pub(super) async fn send_user_input_choice_card(
         crate::im_gateway::feishu::build_markdown_card(&markdown)
     };
 
-    let send_res = feishu
-        .send_card(
-            provider,
-            &target,
-            card,
-            crate::im_gateway::types::SendOptions::default(),
-        )
-        .await;
+    let send_res = if let Some(msg_id) = reply_to_message_id
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        client
+            .send_reply_card_with_thread(
+                provider,
+                &target,
+                Some(msg_id),
+                reply_in_thread,
+                card,
+                crate::im_gateway::types::SendOptions::default(),
+            )
+            .await
+    } else {
+        feishu
+            .send_card(
+                provider,
+                &target,
+                card,
+                crate::im_gateway::types::SendOptions::default(),
+            )
+            .await
+    };
     let card_message_id = send_res.as_ref().ok().and_then(|r| r.message_id.clone());
     let (status, error) = match &send_res {
         Ok(_) => (MessageStatus::Success, None),

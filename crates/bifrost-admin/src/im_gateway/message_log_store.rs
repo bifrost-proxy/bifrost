@@ -63,6 +63,14 @@ impl ImMessageLogStore {
         self.save_locked(&data)
     }
 
+    pub(crate) fn is_inbound(&self, provider_id: &str, message_id: &str) -> bool {
+        self.data.read().messages.iter().rev().any(|m| {
+            m.provider_id == provider_id
+                && m.message_id.as_deref() == Some(message_id)
+                && m.direction == MessageDirection::Inbound
+        })
+    }
+
     pub fn resolve_reference_text(
         &self,
         provider_id: &str,

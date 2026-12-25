@@ -144,6 +144,10 @@ pub(crate) struct SendMessageRequest {
     #[serde(default)]
     pub(super) parts: Vec<SendPartRequest>,
     #[serde(default)]
+    pub(super) reply_to_message_id: Option<String>,
+    #[serde(default)]
+    pub(super) reply_in_thread: bool,
+    #[serde(default)]
     pub(super) idempotency_key: Option<String>,
 }
 
@@ -898,9 +902,22 @@ pub(super) async fn handle_message_bundle_send(
             continue;
         }
 
+        let normalized_reply_to = body
+            .reply_to_message_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|v| !v.is_empty());
         use sha2::{Digest, Sha256};
-        let part_payload = serde_json::to_vec(part).unwrap_or_default();
-        let payload_sha256 = format!("{:x}", Sha256::digest(part_payload));
+        let mut hasher = Sha256::new();
+        hasher.update(serde_json::to_vec(part).unwrap_or_default());
+        if let Some(reply_to) = normalized_reply_to {
+            hasher.update(b"\x1freply_to:");
+            hasher.update(reply_to.as_bytes());
+        }
+        if body.reply_in_thread {
+            hasher.update(b"\x1freply_in_thread:1");
+        }
+        let payload_sha256 = format!("{:x}", hasher.finalize());
         let part_key = idempotency_key.map(|key| format!("{key}:{index:03}"));
         let stable_client_id = if let Some(key) = part_key.as_deref() {
             match service.outbox_store.begin(
@@ -951,6 +968,8 @@ pub(super) async fn handle_message_bundle_send(
             &target,
             part,
             stable_client_id.as_deref(),
+            normalized_reply_to,
+            body.reply_in_thread,
         )
         .await;
         let (status, message_id, request_id, error) = match send_result {
@@ -1215,6 +1234,7 @@ pub(super) fn resolve_bundle_destination(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn send_bundle_part(
     service: &ImGatewayService,
     client: &ImProviderClient,
@@ -1222,7 +1242,93 @@ async fn send_bundle_part(
     target: &ImTarget,
     part: &SendPartRequest,
     stable_client_id: Option<&str>,
+    reply_to_message_id: Option<&str>,
+    reply_in_thread: bool,
 ) -> bifrost_core::Result<crate::im_gateway::types::SendResult> {
+    if provider.provider_type == crate::im_gateway::types::ImProviderType::Feishu
+        && crate::im_gateway::feishu::parse_feishu_doc_comment_target(&target.receive_id).is_none()
+    {
+        if let (Some(feishu), Some(reply_msg_id)) = (client.feishu(), reply_to_message_id) {
+            return match part {
+                SendPartRequest::Post { text } => {
+                    feishu
+                        .reply_post_markdown(
+                            provider,
+                            reply_msg_id,
+                            text,
+                            reply_in_thread,
+                            stable_client_id,
+                        )
+                        .await
+                }
+                SendPartRequest::Text { text } | SendPartRequest::Markdown { text } => {
+                    let card = crate::im_gateway::feishu::build_default_text_card(text);
+                    if reply_in_thread {
+                        feishu
+                            .reply_card_preserving_header_in_thread(
+                                provider,
+                                reply_msg_id,
+                                card,
+                                stable_client_id,
+                            )
+                            .await
+                    } else {
+                        feishu
+                            .reply_card_preserving_header(
+                                provider,
+                                reply_msg_id,
+                                card,
+                                stable_client_id,
+                            )
+                            .await
+                    }
+                }
+                SendPartRequest::Image { image_key } => {
+                    feishu
+                        .reply_image(
+                            provider,
+                            reply_msg_id,
+                            image_key,
+                            reply_in_thread,
+                            stable_client_id,
+                        )
+                        .await
+                }
+                SendPartRequest::File { file_key, .. } => {
+                    feishu
+                        .reply_file(
+                            provider,
+                            reply_msg_id,
+                            file_key,
+                            reply_in_thread,
+                            stable_client_id,
+                        )
+                        .await
+                }
+                SendPartRequest::NativeCard { card } => {
+                    if reply_in_thread {
+                        feishu
+                            .reply_card_preserving_header_in_thread(
+                                provider,
+                                reply_msg_id,
+                                card.clone(),
+                                stable_client_id,
+                            )
+                            .await
+                    } else {
+                        feishu
+                            .reply_card_preserving_header(
+                                provider,
+                                reply_msg_id,
+                                card.clone(),
+                                stable_client_id,
+                            )
+                            .await
+                    }
+                }
+            };
+        }
+    }
     match part {
         SendPartRequest::Post { text } => {
             if provider.provider_type == crate::im_gateway::types::ImProviderType::Feishu {

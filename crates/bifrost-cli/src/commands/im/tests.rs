@@ -1220,6 +1220,31 @@ fn parse_send_args_preserves_order_and_direct_chat_destination() {
     assert!(matches!(args.parts[0], ImSendPartArg::Text(ref text) if text == "first"));
     assert!(matches!(args.parts[1], ImSendPartArg::ImageKey(ref key) if key == "img_key"));
     assert!(matches!(args.parts[2], ImSendPartArg::Markdown(ref text) if text == "**last**"));
+
+    let thread_args = parse_send_args(&[
+        "--provider".into(),
+        "feishu-main".into(),
+        "--receive-id-type".into(),
+        "chat_id".into(),
+        "--receive-id".into(),
+        "oc_group".into(),
+        "--reply-to".into(),
+        "om_thread_1".into(),
+        "--reply-in-thread".into(),
+        "--post".into(),
+        "thread ack".into(),
+    ])
+    .expect("parse thread reply send args");
+    assert_eq!(thread_args.reply_to.as_deref(), Some("om_thread_1"));
+    assert!(thread_args.reply_in_thread);
+    let body = build_send_body(
+        "feishu-main",
+        &thread_args,
+        vec![json!({"type": "post", "text": "thread ack"})],
+    )
+    .expect("build thread send body");
+    assert_eq!(body["reply_to_message_id"], "om_thread_1");
+    assert_eq!(body["reply_in_thread"], true);
 }
 
 #[test]

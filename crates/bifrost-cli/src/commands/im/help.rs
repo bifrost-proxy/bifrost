@@ -43,6 +43,8 @@ fn im_option_takes_value(value: &str) -> bool {
                 | "--provider"
                 | "--receive-id-type"
                 | "--receive-id"
+                | "--reply-to"
+                | "--reply-to-message-id"
                 | "--msg-type"
                 | "--target"
                 | "--event"

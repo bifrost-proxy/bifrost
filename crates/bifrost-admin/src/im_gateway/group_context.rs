@@ -514,13 +514,15 @@ impl ImGroupContextStore {
                  ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)
                  ON CONFLICT(provider_id, message_id) DO UPDATE SET
                     update_time = MAX(im_group_messages.update_time, excluded.update_time),
-                    text = CASE WHEN excluded.text != '' THEN excluded.text ELSE im_group_messages.text END,
+                    text = CASE WHEN excluded.source = 'feishu_message_api' OR excluded.text != '' THEN excluded.text ELSE im_group_messages.text END,
+                    message_type = CASE WHEN excluded.source = 'feishu_message_api' THEN excluded.message_type ELSE im_group_messages.message_type END,
                     content_json = COALESCE(excluded.content_json, im_group_messages.content_json),
                     mentions_json = CASE WHEN excluded.mentions_json != '[]' THEN excluded.mentions_json ELSE im_group_messages.mentions_json END,
                     root_id = COALESCE(excluded.root_id, im_group_messages.root_id),
                     parent_id = COALESCE(excluded.parent_id, im_group_messages.parent_id),
                     thread_id = COALESCE(excluded.thread_id, im_group_messages.thread_id),
-                    attachment_count = MAX(im_group_messages.attachment_count, excluded.attachment_count)",
+                    attachment_count = CASE WHEN excluded.source = 'feishu_message_api' THEN excluded.attachment_count ELSE MAX(im_group_messages.attachment_count, excluded.attachment_count) END,
+                    source = CASE WHEN im_group_messages.source = 'feishu_message_api' AND excluded.source != 'feishu_message_api' THEN excluded.source ELSE im_group_messages.source END",
                 params![
                     event.provider_id,
                     chat_id,
@@ -605,9 +607,21 @@ impl ImGroupContextStore {
         let connection = self.connection.lock();
         let row = connection
             .query_row(
-                "SELECT quoted.message_id, quoted.message_type, quoted.content_json FROM im_group_messages AS trigger JOIN im_group_messages AS quoted ON quoted.provider_id = trigger.provider_id AND quoted.chat_id = trigger.chat_id AND quoted.message_id = trigger.parent_id WHERE trigger.provider_id = ?1 AND trigger.message_id = ?2",
+                "SELECT quoted.message_id, quoted.message_type, quoted.content_json
+                 FROM im_group_messages AS trigger
+                 JOIN im_group_messages AS quoted
+                   ON quoted.provider_id = trigger.provider_id AND quoted.chat_id = trigger.chat_id
+                  AND quoted.message_id = CASE WHEN COALESCE(trigger.thread_id, '') != ''
+                      THEN COALESCE(trigger.root_id, trigger.parent_id) ELSE trigger.parent_id END
+                 WHERE trigger.provider_id = ?1 AND trigger.message_id = ?2",
                 params![provider_id, trigger_message_id],
-                |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, Option<String>>(2)?)),
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, Option<String>>(2)?,
+                    ))
+                },
             )
             .optional()
             .map_err(|error| format!("load referenced group attachments: {error}"))?;
@@ -1337,6 +1351,13 @@ pub fn classify_group_message(
     }
     if mentions_bot {
         if trimmed.is_empty() {
+            if !message.files.is_empty() {
+                return GroupMessageDisposition::AgentTrigger {
+                    kind: GroupTriggerKind::Mention,
+                    active_request: "请阅读附件，并根据附件内容回答。".to_string(),
+                    command_prefix: None,
+                };
+            }
             if !message.images.is_empty() {
                 return GroupMessageDisposition::AgentTrigger {
                     kind: GroupTriggerKind::Mention,
@@ -1797,6 +1818,7 @@ fn load_message_range(
              FROM im_group_messages
              WHERE provider_id = ?1 AND chat_id = ?2 AND seq > ?3 AND seq <= ?4
                AND (thread_id IS NULL OR thread_id = '')
+               AND source != 'feishu_message_api'
              ORDER BY seq ASC",
         )
         .map_err(|error| format!("prepare group context range query: {error}"))?;

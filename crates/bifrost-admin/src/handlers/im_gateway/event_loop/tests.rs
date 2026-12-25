@@ -396,6 +396,8 @@ fn queued_event_restores_the_triggering_reply_target() {
         user_id: Some("ou_second".to_string()),
         user_name: Some("Bob".to_string()),
         group_turn_id: Some("turn-m2".to_string()),
+        thread_id: Some("omt_queue_thread".to_string()),
+        root_id: Some("m1".to_string()),
     };
 
     let queued = event_for_queue_item(&base, Some(&context));
@@ -404,6 +406,25 @@ fn queued_event_restores_the_triggering_reply_target() {
     assert_eq!(queued.source.user_id.as_deref(), Some("ou_second"));
     assert_eq!(queued.source.user_name.as_deref(), Some("Bob"));
     assert_eq!(queued.source.chat_id, base.source.chat_id);
+    assert_eq!(
+        queued.message.as_ref().and_then(|m| m.thread_id.as_deref()),
+        Some("omt_queue_thread")
+    );
+    assert_eq!(
+        queued.message.as_ref().and_then(|m| m.root_id.as_deref()),
+        Some("m1")
+    );
+
+    let mut base_no_message = base.clone();
+    base_no_message.message = None;
+    let queued_no_msg = event_for_queue_item(&base_no_message, Some(&context));
+    assert_eq!(
+        queued_no_msg
+            .message
+            .as_ref()
+            .and_then(|m| m.thread_id.as_deref()),
+        Some("omt_queue_thread")
+    );
 
     let unchanged = event_for_queue_item(&base, None);
     assert_eq!(unchanged.event_id, base.event_id);
@@ -467,12 +488,7 @@ fn referenced_attachments_are_prepended_before_current_message_attachments() {
         .images
         .push(crate::im_gateway::types::ImImageAttachment {
             file_key: "current-image".to_string(),
-            source: Default::default(),
-            mime_type: None,
-            data_base64: None,
-            download_url: None,
-            encrypted_query_param: None,
-            aes_key: None,
+            ..Default::default()
         });
     message
         .files
@@ -495,12 +511,7 @@ fn referenced_attachments_are_prepended_before_current_message_attachments() {
         thread_fallback_message: None,
         referenced_images: vec![crate::im_gateway::types::ImImageAttachment {
             file_key: "quoted-image".to_string(),
-            source: Default::default(),
-            mime_type: None,
-            data_base64: None,
-            download_url: None,
-            encrypted_query_param: None,
-            aes_key: None,
+            ..Default::default()
         }],
         referenced_files: vec![crate::im_gateway::types::ImFileAttachment {
             file_key: "quoted-file".to_string(),
@@ -554,12 +565,9 @@ async fn referenced_attachment_hydration_truncates_preloaded_payloads_and_checks
     let images = (0..=MAX_AGENT_ATTACHMENTS_PER_MESSAGE)
         .map(|index| crate::im_gateway::types::ImImageAttachment {
             file_key: format!("image-{index}"),
-            source: Default::default(),
             mime_type: Some("image/png".to_string()),
             data_base64: Some("aW1hZ2U=".to_string()),
-            download_url: None,
-            encrypted_query_param: None,
-            aes_key: None,
+            ..Default::default()
         })
         .collect();
     let files = (0..=MAX_AGENT_ATTACHMENTS_PER_MESSAGE)
@@ -650,12 +658,9 @@ async fn referenced_attachment_hydration_truncates_preloaded_payloads_and_checks
             message_id: "quoted-invalid-base64".to_string(),
             images: vec![crate::im_gateway::types::ImImageAttachment {
                 file_key: "invalid-image".to_string(),
-                source: Default::default(),
                 mime_type: Some("image/png".to_string()),
                 data_base64: Some("not base64".to_string()),
-                download_url: None,
-                encrypted_query_param: None,
-                aes_key: None,
+                ..Default::default()
             }],
             files: vec![crate::im_gateway::types::ImFileAttachment {
                 file_key: "invalid-file".to_string(),
@@ -731,12 +736,7 @@ async fn referenced_attachment_hydration_rejects_oversized_downloaded_payloads()
             message_id: "quoted-oversized-image".to_string(),
             images: vec![crate::im_gateway::types::ImImageAttachment {
                 file_key: "oversized-image".to_string(),
-                source: Default::default(),
-                mime_type: None,
-                data_base64: None,
-                download_url: None,
-                encrypted_query_param: None,
-                aes_key: None,
+                ..Default::default()
             }],
             files: Vec::new(),
         },
@@ -829,12 +829,8 @@ async fn referenced_attachment_hydration_covers_small_limit_error_matrix() {
 
     let image = |key: &str, data_base64: Option<&str>| ImImageAttachment {
         file_key: key.to_string(),
-        source: Default::default(),
-        mime_type: None,
         data_base64: data_base64.map(ToString::to_string),
-        download_url: None,
-        encrypted_query_param: None,
-        aes_key: None,
+        ..Default::default()
     };
     let file = |key: &str, size_bytes: Option<u64>, data_base64: Option<&str>| ImFileAttachment {
         file_key: key.to_string(),
@@ -1074,6 +1070,8 @@ async fn spawn_referenced_file_server() -> (
                                     "text/markdown; charset=utf-8",
                                     bytes::Bytes::from_static(b"# quoted attachment"),
                                 )
+                            } else if path.ends_with("/im/v1/messages/om_forward") {
+                                ("application/json",bytes::Bytes::from_static(br#"{"code":0,"data":{"items":[{"message_id":"om_forward","chat_id":"oc_group","msg_type":"merge_forward"},{"message_id":"child","upper_message_id":"om_forward","msg_type":"post","body":{"content":{"content":[[{"tag":"text","text":"review now"},{"tag":"img","image_key":"img_new"}]]}}}]}}"#))
                             } else if path.ends_with("/im/v1/messages/om_quoted_file") {
                                 message_reads.fetch_add(1, Ordering::SeqCst);
                                 (
@@ -1331,6 +1329,8 @@ fn group_test_event(
 
 #[path = "tests/group_flow_tests.rs"]
 mod group_flow_tests;
+#[path = "tests/message_context_tests.rs"]
+mod message_context_tests;
 
 #[path = "tests/recorder_tests.rs"]
 mod recorder_tests;

@@ -1115,6 +1115,16 @@ pub(super) fn event_for_queue_item(
     event.source.message_id = context.message_id.clone();
     event.source.user_id = context.user_id.clone();
     event.source.user_name = context.user_name.clone();
+    if let Some(message) = event.message.as_mut() {
+        message.thread_id = context.thread_id.clone();
+        message.root_id = context.root_id.clone();
+    } else if context.thread_id.is_some() || context.root_id.is_some() {
+        event.message = Some(crate::im_gateway::types::ImEventMessage {
+            thread_id: context.thread_id.clone(),
+            root_id: context.root_id.clone(),
+            ..Default::default()
+        });
+    }
     event
 }
 
@@ -1821,6 +1831,9 @@ pub(super) async fn run_external_cli_agent_chat(
                         .map(|(_, task)| task)
                     });
                 let reply_target_ref = agent_reply_target_ref(ctx.provider, &current_event);
+                let thread_context = event_thread_reply_context(&current_event);
+                let thread_id = thread_context.map(|(tid, _)| tid);
+                let thread_reply_to = thread_context.map(|(_, msg_id)| msg_id);
                 manager::render_manager_runtime_context(
                     &mctx.data_dir,
                     mctx.proxy_port,
@@ -1830,6 +1843,8 @@ pub(super) async fn run_external_cli_agent_chat(
                     reply_target_ref
                         .as_ref()
                         .map(|t| (t.receive_id_type.as_str(), t.receive_id.as_str())),
+                    thread_reply_to,
+                    thread_id,
                     default_target_work_dir.as_deref(),
                     priority_worker.as_ref(),
                 )
@@ -2240,6 +2255,7 @@ pub(super) async fn run_external_cli_agent_chat(
                                 .as_deref()
                                 .or(ctx.provider.owner_open_id.as_deref())
                                 .unwrap_or_default();
+                            let thread_reply = event_thread_reply_context(&current_event);
                             let _ = send_user_input_choice_card(
                                 ctx.client,
                                 ctx.provider,
@@ -2249,6 +2265,8 @@ pub(super) async fn run_external_cli_agent_chat(
                                 &input.session_key,
                                 None,
                                 None,
+                                thread_reply.map(|(_, msg_id)| msg_id),
+                                thread_reply.is_some(),
                                 &prompt,
                                 ctx.message_log_store,
                             )

@@ -640,9 +640,7 @@ pub(super) fn agent_chat_message_text_prefers_trimmed_text_and_uses_image_prompt
             source: crate::im_gateway::types::ImImageSource::UploadedImage,
             mime_type: Some("image/png".to_string()),
             data_base64: Some("AA==".to_string()),
-            download_url: None,
-            encrypted_query_param: None,
-            aes_key: None,
+            ..Default::default()
         }],
         files: Vec::new(),
         reply_to: None,
@@ -657,11 +655,7 @@ pub(super) fn agent_chat_message_text_prefers_trimmed_text_and_uses_image_prompt
         images: vec![crate::im_gateway::types::ImImageAttachment {
             file_key: "img-v3-2".to_string(),
             source: crate::im_gateway::types::ImImageSource::MessageResource,
-            mime_type: None,
-            data_base64: None,
-            download_url: None,
-            encrypted_query_param: None,
-            aes_key: None,
+            ..Default::default()
         }],
         files: Vec::new(),
         reply_to: None,
@@ -1374,18 +1368,12 @@ pub(super) fn inbound_message_preview_summarizes_image_only_and_truncates_text()
                 source: crate::im_gateway::types::ImImageSource::UploadedImage,
                 mime_type: Some("image/png".to_string()),
                 data_base64: Some("AA==".to_string()),
-                download_url: None,
-                encrypted_query_param: None,
-                aes_key: None,
+                ..Default::default()
             },
             crate::im_gateway::types::ImImageAttachment {
                 file_key: "img-v3-2".to_string(),
                 source: crate::im_gateway::types::ImImageSource::MessageResource,
-                mime_type: None,
-                data_base64: None,
-                download_url: None,
-                encrypted_query_param: None,
-                aes_key: None,
+                ..Default::default()
             },
         ],
         files: Vec::new(),
@@ -2726,6 +2714,8 @@ pub(super) fn send_message_request_resolves_owner_target_from_provider() {
         idempotency_key: None,
         destination: None,
         parts: Vec::new(),
+        reply_to_message_id: None,
+        reply_in_thread: false,
     };
 
     let resolved =
@@ -2756,6 +2746,8 @@ pub(super) fn send_message_request_rejects_owner_without_provider() {
         idempotency_key: None,
         destination: None,
         parts: Vec::new(),
+        reply_to_message_id: None,
+        reply_in_thread: false,
     };
 
     let error = resolve_send_message_request(&service, &body)
@@ -2785,6 +2777,8 @@ pub(super) fn send_message_request_accepts_image_key_payload() {
         idempotency_key: None,
         destination: None,
         parts: Vec::new(),
+        reply_to_message_id: None,
+        reply_in_thread: false,
     };
 
     let content = normalized_send_content(&body).expect("image content");
@@ -3062,12 +3056,7 @@ pub(super) async fn outbound_capabilities_endpoint_and_unsupported_dispatch_are_
         .is_err());
     let image = crate::im_gateway::types::ImImageAttachment {
         file_key: "img".to_string(),
-        source: Default::default(),
-        mime_type: None,
-        data_base64: None,
-        download_url: None,
-        encrypted_query_param: None,
-        aes_key: None,
+        ..Default::default()
     };
     assert!(unsupported
         .download_message_image_resource(&provider, "om_message", &image)
@@ -4711,18 +4700,14 @@ pub(super) async fn im_event_loop_external_cli_route_processes_image_only_messag
                     source: crate::im_gateway::types::ImImageSource::MessageResource,
                     mime_type: Some("image/png".to_string()),
                     data_base64: Some("b25l".to_string()),
-                    download_url: None,
-                    encrypted_query_param: None,
-                    aes_key: None,
+                    ..Default::default()
                 },
                 crate::im_gateway::types::ImImageAttachment {
                     file_key: "img-route-2".to_string(),
                     source: crate::im_gateway::types::ImImageSource::MessageResource,
                     mime_type: Some("image/jpeg".to_string()),
                     data_base64: Some("dHdv".to_string()),
-                    download_url: None,
-                    encrypted_query_param: None,
-                    aes_key: None,
+                    ..Default::default()
                 },
             ],
             files: Vec::new(),

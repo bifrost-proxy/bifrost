@@ -137,6 +137,24 @@ class Handler(BaseHTTPRequestHandler):
                 "sender": {"id": "user-alice", "sender_type": "user"},
                 "body": {"content": content}, "create_time": "1"
             }]}})
+        elif path.endswith("/im/v1/messages/forward-parent/resources/img_restricted"):
+            self.send_error_bytes(400, b'{"code":234043,"msg":"Unsupported message type"}')
+        elif path.endswith("/im/v1/messages/forward-parent/resources/file_demo"):
+            self.send_bytes(b"forwarded-file", "text/plain")
+        elif path.endswith("/im/v1/messages/forward-parent"):
+            def item(mid, parent, kind, content):
+                return {"message_id": mid, "chat_id": "chat-alpha", "upper_message_id": parent,
+                        "msg_type": kind, "sender": {"id": "ou_author", "sender_type": "user"},
+                        "body": {"content": json.dumps(content, ensure_ascii=False)}}
+            self.send_json({"code": 0, "data": {"items": [
+                item("child", "nested", "post", {"content_v2": [[{"tag": "md", "text": "嵌套发布记录"}]]}),
+                item("forward-parent", "", "merge_forward", {"content": "合并转发的消息"}),
+                item("nested", "forward-parent", "merge_forward", {}),
+                item("file", "nested", "file", {"file_key": "file_demo", "file_name": "forwarded.txt"}),
+                item("image", "nested", "image", {"image_key": "img_restricted"}),
+                item("poll", "forward-parent", "vote", {"topic": "上线时间", "options": ["周一", "周四"]}),
+                item("new", "forward-parent", "future", {"title": "新消息摘要", "value": "hidden-action"}),
+            ]}})
         elif path.endswith("/im/v1/messages/invisible-parent"):
             self.send_json({"code": 230027, "msg": "Lack of necessary permissions"})
         elif path.endswith("/im/v1/messages/card-parent"):
@@ -807,6 +825,11 @@ PY
   sleep 0.25
 done
 
+inject chat-alpha user-alice Alice a15 "@_user_1 总结这段对话" true group forward-parent
+wait_prompt_count 19
+wait_run_count 38
+wait_group_turn_completed a15
+
 python3 - "$PROMPT_LOG" "$RUN_LOG" "$TEST_DIR/admin/im_group_context.db" "$REPO_DIR" "$TEST_DIR/admin/im_gateway_message_logs.json" <<'PY'
 import json
 import pathlib
@@ -816,7 +839,14 @@ import sys
 
 prompt_path, run_path, db_path, repo_dir, message_log_path = sys.argv[1:6]
 prompts = [json.loads(line) for line in open(prompt_path, encoding="utf-8") if line.strip()]
-assert len(prompts) == 18, prompts
+assert len(prompts) == 19, prompts
+forward = prompts[18]
+assert "img_restricted" in forward and "下载失败" in forward, forward
+assert forward.count("嵌套发布记录") == 1 and "总结这段对话" in forward, forward
+assert forward.index("嵌套发布记录") < forward.index("上线时间 | 选项: 周一 / 周四"), forward
+assert "[future] 新消息摘要" in forward and "hidden-action" not in forward, forward
+files = [pathlib.Path(p) for p in re.findall(r"`([^`]+)`", forward) if p.endswith("1-forwarded.txt")]
+assert len(files) == 1 and files[0].read_bytes() == b"forwarded-file", files
 first, second, slash_fallback, third, queued = prompts[:5]
 queued_second = prompts[5]
 concurrent_prompts = prompts[6:9]
@@ -912,13 +942,15 @@ assert len(human_argument_prompts) == 2, human_argument_prompts
 assert all("ask <at id=ou_human>" in prompt and "to review" in prompt for prompt in human_argument_prompts), human_argument_prompts
 
 runner_events = [json.loads(line) for line in open(run_path, encoding="utf-8") if line.strip()]
-assert len(runner_events) == 36, runner_events
+assert len(runner_events) == 38, runner_events
 concurrent_events = runner_events[12:18]
 assert [event["phase"] for event in concurrent_events[:3]] == ["start"] * 3, concurrent_events
 assert len({event["pid"] for event in concurrent_events[:3]}) == 3, concurrent_events
 assert all(event["phase"] == "finish" for event in concurrent_events[3:]), concurrent_events
 
 connection = sqlite3.connect(db_path)
+stored = connection.execute("SELECT text, content_json FROM im_group_messages WHERE message_id='forward-parent'").fetchone()
+assert "嵌套发布记录" in stored[0] and "file_demo" in stored[1] and "data_base64" not in stored[1], stored
 bindings = connection.execute(
     "SELECT chat_id, session_key, last_assigned_seq, chat_name, work_dir, runner_id "
     "FROM im_group_bindings WHERE provider_id = 'feishu-group-e2e' "
@@ -934,7 +966,7 @@ messages = connection.execute(
     "SELECT chat_id, COUNT(*) FROM im_group_messages WHERE provider_id = 'feishu-group-e2e' "
     "AND chat_id IN ('chat-alpha', 'chat-beta') GROUP BY chat_id ORDER BY chat_id"
 ).fetchall()
-assert messages == [("chat-alpha", 27), ("chat-beta", 8)], messages
+assert messages == [("chat-alpha", 29), ("chat-beta", 8)], messages
 topic_bindings = connection.execute(
     "SELECT feishu_thread_id, root_message_id, derived_session_key, source_kind "
     "FROM im_feishu_thread_bindings WHERE provider_id='feishu-group-e2e'"

@@ -181,12 +181,15 @@ impl ImProviderClient {
     }
 
     /// Reply to the triggering message when Feishu provides a source message
-    /// id. Other providers keep their existing send-to-target behavior.
-    pub(super) async fn send_reply_card(
+    /// id, optionally keeping the reply inside the triggering Feishu thread
+    /// (`reply_in_thread = true`). Other providers keep their existing
+    /// send-to-target behavior.
+    pub(super) async fn send_reply_card_with_thread(
         &self,
         config: &ImProviderConfig,
         target: &ImTarget,
         source_message_id: Option<&str>,
+        reply_in_thread: bool,
         card: serde_json::Value,
         opts: crate::im_gateway::types::SendOptions,
     ) -> bifrost_core::Result<crate::im_gateway::types::SendResult> {
@@ -206,14 +209,26 @@ impl ImProviderClient {
             source_message_id.map(str::trim).filter(|id| !id.is_empty()),
         ) {
             (Self::Feishu(provider), Some(message_id)) => {
-                match provider
-                    .reply_card(config, message_id, card.clone(), opts.uuid.as_deref())
-                    .await
-                {
+                let reply_res = if reply_in_thread {
+                    provider
+                        .reply_card_in_thread(
+                            config,
+                            message_id,
+                            card.clone(),
+                            opts.uuid.as_deref(),
+                        )
+                        .await
+                } else {
+                    provider
+                        .reply_card(config, message_id, card.clone(), opts.uuid.as_deref())
+                        .await
+                };
+                match reply_res {
                     Ok(result) => Ok(result),
                     Err(reply_error) => {
                         warn!(
                             message_id,
+                            reply_in_thread,
                             error = %reply_error,
                             "Feishu native card reply failed; falling back to direct send"
                         );

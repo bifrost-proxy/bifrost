@@ -812,11 +812,8 @@ async fn download_message_image_resource_fetches_plain_full_url() {
     let image = ImImageAttachment {
         file_key: "img-full-url".to_string(),
         source: ImImageSource::MessageResource,
-        mime_type: None,
-        data_base64: None,
         download_url: Some(format!("http://127.0.0.1:{port}/image.png")),
-        encrypted_query_param: None,
-        aes_key: None,
+        ..Default::default()
     };
 
     let (mime_type, bytes) = provider

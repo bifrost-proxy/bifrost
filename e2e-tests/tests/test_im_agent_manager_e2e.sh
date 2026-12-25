@@ -9,17 +9,34 @@ unset BIFROST_EXTERNAL_CLI_WORKER_BOOTSTRAP_REQUEST_PATH
 unset BIFROST_EXTERNAL_CLI_WORKER_BOOTSTRAP_RUNS_ROOT
 export BIFROST_SYNC_DISABLE_AUTO_LOGIN_PROMPT=1
 export BIFROST_DISABLE_TRAY=1
+export CARGO_NET_OFFLINE="${CARGO_NET_OFFLINE:-true}"
+export HTTP_PROXY=http://127.0.0.1:9
+export HTTPS_PROXY=http://127.0.0.1:9
+export ALL_PROXY=http://127.0.0.1:9
+export NO_PROXY=127.0.0.1,localhost
+export http_proxy="$HTTP_PROXY"
+export https_proxy="$HTTPS_PROXY"
+export all_proxy="$ALL_PROXY"
+export no_proxy="$NO_PROXY"
 export BIFROST_E2E_ALLOW_FEISHU_LOOPBACK_BASE_URL=1
 export BIFROST_MANAGER_CALLBACK_DEBOUNCE_MS=80
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_DIR="$(cd "$SCRIPT_DIR/../.." && pwd)"
+BIFROST_BIN="${BIFROST_BIN:-$REPO_DIR/target/debug/bifrost}"
+
+case "${BIFROST_BIN//\\//}" in
+  target/release/bifrost|*/target/release/bifrost|target/release/bifrost.exe|*/target/release/bifrost.exe)
+    echo "[im-agent-manager-e2e] SKIP fake OpenAPI: release build rejects Feishu loopback by design"
+    exit 0
+    ;;
+esac
+
 TEST_DIR="$(mktemp -d "${TMPDIR:-/tmp}/bifrost-agent-manager-e2e.XXXXXX")"
 BIFROST_LOG="$TEST_DIR/bifrost.log"
 FEISHU_LOG="$TEST_DIR/feishu_requests.jsonl"
 PROMPT_LOG="$TEST_DIR/prompts.jsonl"
 REPO_FIXTURE="$TEST_DIR/demo-repo"
-BIFROST_BIN="${BIFROST_BIN:-$REPO_DIR/target/debug/bifrost}"
 
 pick_port() {
   python3 - <<'PY'

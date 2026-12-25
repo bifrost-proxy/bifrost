@@ -17,7 +17,7 @@ use crate::im_gateway::provider::{EventSink, ImProvider};
 use crate::im_gateway::types::{
     ConnectionHandle, ConnectionState, ImChannelCapabilities, ImConversationCapabilities,
     ImDocCommentContext, ImEvent, ImEventMessage, ImEventSource, ImFileAttachment,
-    ImImageAttachment, ImImageSource, ImInteractionCapabilities, ImMention, ImProgressPresentation,
+    ImImageAttachment, ImInteractionCapabilities, ImMention, ImProgressPresentation,
     ImProviderConfig, ImProviderType, ImSendCapabilities, ImSendPartCapability, ImSendSupportLevel,
     ImTarget, ProviderValidation, SendOptions, SendResult, UploadedImage,
 };
@@ -25,6 +25,11 @@ use crate::im_gateway::types::{
 #[path = "feishu_card_action.rs"]
 pub(crate) mod card_action;
 
+mod message_content;
+#[cfg(test)]
+use message_content::extract_feishu_message_text;
+pub(super) use message_content::parse_feishu_message_attachments;
+use message_content::{decode_content, parse_message};
 mod message_read;
 pub use message_read::FeishuFetchedMessage;
 
@@ -1074,6 +1079,17 @@ impl FeishuProvider {
             .await
     }
 
+    pub async fn reply_card_in_thread(
+        &self,
+        config: &ImProviderConfig,
+        message_id: &str,
+        card: serde_json::Value,
+        uuid: Option<&str>,
+    ) -> Result<SendResult> {
+        self.reply_card_with_header_policy(config, message_id, card, uuid, false, true)
+            .await
+    }
+
     pub(crate) async fn reply_card_preserving_header(
         &self,
         config: &ImProviderConfig,
@@ -1121,6 +1137,62 @@ impl FeishuProvider {
             &token,
             message_id,
             "interactive",
+            &content,
+            FeishuReplyOptions {
+                uuid,
+                reply_in_thread,
+            },
+        )
+        .await
+    }
+
+    /// Reply to an existing Feishu message with an uploaded image (`msg_type = "image"`),
+    /// optionally staying inside the same thread (`reply_in_thread = true`).
+    pub async fn reply_image(
+        &self,
+        config: &ImProviderConfig,
+        message_id: &str,
+        image_key: &str,
+        reply_in_thread: bool,
+        uuid: Option<&str>,
+    ) -> Result<SendResult> {
+        let base_url = Self::base_url(config);
+        let app_secret = config.secret_ref.as_deref().unwrap_or_default();
+        let token = self.get_tenant_token(config, app_secret).await?;
+        let content = serde_json::json!({ "image_key": image_key }).to_string();
+        self.reply_message_internal(
+            base_url,
+            &token,
+            message_id,
+            "image",
+            &content,
+            FeishuReplyOptions {
+                uuid,
+                reply_in_thread,
+            },
+        )
+        .await
+    }
+
+    /// Reply to an existing Feishu message with an uploaded file (`msg_type = "file"`),
+    /// optionally staying inside the same thread (`reply_in_thread = true`).
+    pub async fn reply_file(
+        &self,
+        config: &ImProviderConfig,
+        message_id: &str,
+        file_key: &str,
+        reply_in_thread: bool,
+        uuid: Option<&str>,
+    ) -> Result<SendResult> {
+        let base_url = Self::base_url(config);
+        let app_secret = config.secret_ref.as_deref().unwrap_or_default();
+        let token = self.get_tenant_token(config, app_secret).await?;
+        let content = serde_json::json!({ "file_key": file_key }).to_string();
+        self.reply_message_internal(
+            base_url,
+            &token,
+            message_id,
+            "file",
             &content,
             FeishuReplyOptions {
                 uuid,
@@ -3732,24 +3804,16 @@ pub fn normalize_feishu_event(raw: &serde_json::Value, provider_id: &str) -> Opt
     let parent_id = json_non_empty_string(message.get("parent_id"));
     let thread_id = json_non_empty_string(message.get("thread_id"));
 
-    let content_obj = message
-        .get("content")
-        .and_then(|v| v.as_str())
-        .and_then(|content_str| serde_json::from_str::<serde_json::Value>(content_str).ok())
-        .unwrap_or_else(|| serde_json::json!({}));
-
+    let content_obj = decode_content(&message["content"]);
     let mentions = parse_feishu_mentions(message.get("mentions"));
-
-    // Extract text content from message.content. Feishu rich text (`post`)
-    // stores plain text in nested `content` arrays rather than top-level text.
-    // Its `at` nodes contain display names/IDs instead of the stable mention
-    // placeholders supplied alongside the message, so normalize them back to
-    // those placeholders before group classification and prompt rendering.
-    let text = extract_feishu_message_text(&content_obj, &mentions);
-
-    let (images, files) = parse_feishu_message_attachments(
+    let message_content::Parsed {
+        text,
+        images,
+        files,
+    } = parse_message(
         message_type.as_deref().unwrap_or("unknown"),
         &content_obj,
+        &mentions,
     );
 
     info!(
@@ -3999,7 +4063,14 @@ async fn fetch_ws_endpoint(
 }
 
 pub(crate) fn build_feishu_http_client() -> reqwest::Client {
-    bifrost_core::outbound_reqwest_client_builder()
+    let builder = bifrost_core::outbound_reqwest_client_builder();
+    // Only explicit loopback fixtures may receive unit-test traffic. A
+    // normalized or missing test URL must never send test credentials to SaaS.
+    #[cfg(test)]
+    let builder = builder
+        .resolve("open.feishu.cn", ([127, 0, 0, 1], 9).into())
+        .resolve("open.larksuite.com", ([127, 0, 0, 1], 9).into());
+    builder
         .timeout(Duration::from_secs(30))
         .build()
         .expect("static Feishu HTTP client configuration should be valid")
@@ -4052,150 +4123,6 @@ fn hex_encode(bytes: &[u8]) -> String {
     s
 }
 
-fn collect_rich_text_image_keys(value: &serde_json::Value, images: &mut Vec<ImImageAttachment>) {
-    match value {
-        serde_json::Value::Object(map) => {
-            if let Some(image_key) = map
-                .get("image_key")
-                .and_then(serde_json::Value::as_str)
-                .map(str::trim)
-                .filter(|value| !value.is_empty())
-            {
-                if !images.iter().any(|image| image.file_key == image_key) {
-                    images.push(ImImageAttachment {
-                        file_key: image_key.to_string(),
-                        source: ImImageSource::MessageResource,
-                        ..Default::default()
-                    });
-                }
-            }
-            for child in map.values() {
-                collect_rich_text_image_keys(child, images);
-            }
-        }
-        serde_json::Value::Array(items) => {
-            for item in items {
-                collect_rich_text_image_keys(item, images);
-            }
-        }
-        _ => {}
-    }
-}
-
-pub(super) fn parse_feishu_message_attachments(
-    message_type: &str,
-    content: &serde_json::Value,
-) -> (Vec<ImImageAttachment>, Vec<ImFileAttachment>) {
-    let mut images = Vec::new();
-    let mut files = Vec::new();
-    if message_type == "image" {
-        if let Some(image_key) = content
-            .get("image_key")
-            .and_then(serde_json::Value::as_str)
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-        {
-            images.push(ImImageAttachment {
-                file_key: image_key.to_string(),
-                source: ImImageSource::MessageResource,
-                ..Default::default()
-            });
-        }
-    }
-    if message_type == "file" {
-        if let Some(file_key) = content
-            .get("file_key")
-            .and_then(serde_json::Value::as_str)
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-        {
-            files.push(ImFileAttachment {
-                file_key: file_key.to_string(),
-                name: content
-                    .get("file_name")
-                    .or_else(|| content.get("name"))
-                    .and_then(serde_json::Value::as_str)
-                    .map(ToString::to_string),
-                mime_type: content
-                    .get("mime_type")
-                    .or_else(|| content.get("mimeType"))
-                    .and_then(serde_json::Value::as_str)
-                    .map(ToString::to_string),
-                size_bytes: content
-                    .get("file_size")
-                    .or_else(|| content.get("size"))
-                    .or_else(|| content.get("size_bytes"))
-                    .and_then(serde_json::Value::as_u64),
-                ..Default::default()
-            });
-        }
-    }
-    collect_rich_text_image_keys(content, &mut images);
-    (images, files)
-}
-
-fn extract_feishu_message_text(value: &serde_json::Value, mentions: &[ImMention]) -> String {
-    if let Some(text) = value.get("text").and_then(|v| v.as_str()) {
-        return text.to_string();
-    }
-    let mut parts = Vec::new();
-    collect_feishu_text_nodes(value, mentions, &mut parts);
-    parts.join("").trim().to_string()
-}
-
-fn collect_feishu_text_nodes(
-    value: &serde_json::Value,
-    mentions: &[ImMention],
-    parts: &mut Vec<String>,
-) {
-    match value {
-        serde_json::Value::Object(map) => {
-            let tag = map.get("tag").and_then(|v| v.as_str());
-            if matches!(tag, Some("text" | "md" | "a" | "code_block")) {
-                if let Some(text) = map.get("text").and_then(|v| v.as_str()) {
-                    parts.push(text.to_string());
-                }
-            }
-            if tag == Some("at") {
-                if let Some(text) = rich_text_mention_placeholder(map, mentions).or_else(|| {
-                    map.get("user_name")
-                        .or_else(|| map.get("user_id"))
-                        .and_then(|v| v.as_str())
-                }) {
-                    parts.push(text.to_string());
-                }
-            }
-            if tag == Some("br") {
-                parts.push("\n".to_string());
-            }
-            if let (Some(content_v2), Some(content)) = (map.get("content_v2"), map.get("content")) {
-                let mut v2_parts = Vec::new();
-                collect_feishu_text_nodes(content_v2, mentions, &mut v2_parts);
-                if v2_parts.iter().any(|part| !part.trim().is_empty()) {
-                    parts.extend(v2_parts);
-                } else {
-                    collect_feishu_text_nodes(content, mentions, parts);
-                }
-                for (key, child) in map {
-                    if key != "content_v2" && key != "content" {
-                        collect_feishu_text_nodes(child, mentions, parts);
-                    }
-                }
-            } else {
-                for child in map.values() {
-                    collect_feishu_text_nodes(child, mentions, parts);
-                }
-            }
-        }
-        serde_json::Value::Array(items) => {
-            for item in items {
-                collect_feishu_text_nodes(item, mentions, parts);
-            }
-        }
-        _ => {}
-    }
-}
-
 fn rich_text_mention_placeholder<'a>(
     node: &serde_json::Map<String, serde_json::Value>,
     mentions: &'a [ImMention],
@@ -4214,7 +4141,8 @@ fn rich_text_mention_placeholder<'a>(
     user_id
         .and_then(|id| {
             mentions.iter().find(|mention| {
-                !mention.key.trim().is_empty() && mention.open_id.as_deref() == Some(id)
+                !mention.key.trim().is_empty()
+                    && (mention.open_id.as_deref() == Some(id) || mention.key == id)
             })
         })
         .or_else(|| {
@@ -5042,7 +4970,10 @@ mod tests {
         assert_eq!(msg.raw_type.as_deref(), Some("image"));
         assert_eq!(msg.images.len(), 1);
         assert_eq!(msg.images[0].file_key, "img_v3_abc");
-        assert_eq!(msg.images[0].source, ImImageSource::MessageResource);
+        assert_eq!(
+            msg.images[0].source,
+            crate::im_gateway::types::ImImageSource::MessageResource
+        );
     }
 
     #[test]
@@ -5465,7 +5396,7 @@ mod tests {
         let event = normalize_feishu_event(&raw, "feishu-main").unwrap();
         let msg = event.message.unwrap();
         assert_eq!(msg.raw_type.as_deref(), Some("post"));
-        assert_eq!(msg.text, "请看这张图");
+        assert_eq!(msg.text, "标题\n请看这张图");
         assert_eq!(msg.images.len(), 2);
         assert_eq!(msg.images[0].file_key, "img_v3_post");
         assert_eq!(msg.images[1].file_key, "img_v3_post_2");
@@ -5618,7 +5549,6 @@ mod tests {
 
     #[test]
     fn test_collect_rich_text_image_keys_recurses_and_deduplicates() {
-        let mut images = Vec::new();
         let value = serde_json::json!({
             "tag": "root",
             "content": [
@@ -5633,7 +5563,7 @@ mod tests {
             ]
         });
 
-        collect_rich_text_image_keys(&value, &mut images);
+        let (images, _) = parse_feishu_message_attachments("post", &value);
         let keys: Vec<_> = images.iter().map(|img| img.file_key.as_str()).collect();
         assert_eq!(keys, vec!["img_v3_1", "img_v3_2"]);
     }
@@ -5809,5 +5739,361 @@ mod tests {
         );
         assert!(images.is_empty());
         assert!(files.is_empty());
+    }
+    #[test]
+    fn test_normalize_feishu_all_official_message_types() {
+        use crate::im_gateway::ImFileMediaKind;
+        let make_raw = |msg_type: &str, content: serde_json::Value| {
+            serde_json::json!({
+                "header": {
+                    "event_id": format!("evt_{msg_type}"),
+                    "event_type": "im.message.receive_v1",
+                    "create_time": "1710000000000"
+                },
+                "event": {
+                    "message": {
+                        "chat_id": "oc_xxx",
+                        "message_id": format!("om_{msg_type}"),
+                        "message_type": msg_type,
+                        "content": content.to_string()
+                    },
+                    "sender": { "sender_id": { "open_id": "ou_abc" } }
+                }
+            })
+        };
+
+        // 1. Rich post with title, links, emotion, hr, code_block, media, img
+        let post = normalize_feishu_event(
+            &make_raw(
+                "post",
+                serde_json::json!({
+                    "title": "发布总结",
+                    "content": [
+                        [
+                            {"tag": "text", "text": "详情见 "},
+                            {"tag": "a", "text": "飞书文档", "href": "https://open.feishu.cn"},
+                            {"tag": "emotion", "emoji_type": "SMILE"}
+                        ],
+                        [{"tag": "hr"}],
+                        [{"tag": "code_block", "language": "RUST", "text": "fn main() {}"}],
+                        [{"tag": "img", "image_key": "img_post_1"}],
+                        [{"tag": "media", "file_key": "file_vid_1", "image_key": "img_cover_1", "duration": 3500}]
+                    ]
+                }),
+            ),
+            "feishu-main",
+        )
+        .unwrap()
+        .message
+        .unwrap();
+        assert!(post.text.contains("发布总结"));
+        assert!(post.text.contains("[飞书文档](https://open.feishu.cn)"));
+        assert!(post.text.contains("[表情:SMILE]"));
+        assert!(post.text.contains("---"));
+        assert!(post.text.contains("```rust\nfn main() {}\n```"));
+        assert_eq!(post.images.len(), 2);
+        assert_eq!(post.files.len(), 1);
+        assert_eq!(post.files[0].file_key, "file_vid_1");
+        assert_eq!(post.files[0].media_kind, ImFileMediaKind::Video);
+        assert_eq!(post.files[0].duration_ms, Some(3500));
+
+        // 1b. Localized post (zh_cn wrapper)
+        let localized_post = normalize_feishu_event(
+            &make_raw(
+                "post",
+                serde_json::json!({
+                    "zh_cn": {
+                        "title": "周报",
+                        "content": [[{"tag": "text", "text": "本周已完成"}]]
+                    }
+                }),
+            ),
+            "feishu-main",
+        )
+        .unwrap()
+        .message
+        .unwrap();
+        assert_eq!(localized_post.text, "周报\n本周已完成");
+
+        // 2. Audio
+        let audio = normalize_feishu_event(
+            &make_raw(
+                "audio",
+                serde_json::json!({"file_key": "file_audio_1", "duration": 2500}),
+            ),
+            "feishu-main",
+        )
+        .unwrap()
+        .message
+        .unwrap();
+        assert!(audio.text.contains("[语音消息]"));
+        assert!(audio.text.contains("2.5s"));
+        assert_eq!(audio.files.len(), 1);
+        assert_eq!(audio.files[0].file_key, "file_audio_1");
+        assert_eq!(audio.files[0].media_kind, ImFileMediaKind::Voice);
+        assert_eq!(audio.files[0].duration_ms, Some(2500));
+
+        // 3. Media (video + cover image)
+        let media = normalize_feishu_event(
+            &make_raw(
+                "media",
+                serde_json::json!({
+                    "file_key": "file_video_1",
+                    "image_key": "img_video_cover",
+                    "file_name": "demo.mp4",
+                    "duration": 4000
+                }),
+            ),
+            "feishu-main",
+        )
+        .unwrap()
+        .message
+        .unwrap();
+        assert!(media.text.contains("[视频消息]"));
+        assert!(media.text.contains("demo.mp4"));
+        assert!(media.text.contains("4s"));
+        assert_eq!(media.files.len(), 1);
+        assert_eq!(media.files[0].file_key, "file_video_1");
+        assert_eq!(media.files[0].media_kind, ImFileMediaKind::Video);
+        assert_eq!(media.images.len(), 1);
+        assert_eq!(media.images[0].file_key, "img_video_cover");
+
+        // 4. Sticker (not downloadable via message resource API)
+        let sticker = normalize_feishu_event(
+            &make_raw("sticker", serde_json::json!({"file_key": "sticker_key_1"})),
+            "feishu-main",
+        )
+        .unwrap()
+        .message
+        .unwrap();
+        assert!(sticker.text.contains("[表情包消息]"));
+        assert!(sticker.text.contains("sticker_key_1"));
+        assert!(sticker.files.is_empty());
+        assert!(sticker.images.is_empty());
+
+        // 5. Folder (not downloadable via API)
+        let folder = normalize_feishu_event(
+            &make_raw(
+                "folder",
+                serde_json::json!({"file_key": "folder_key_1", "file_name": "设计稿"}),
+            ),
+            "feishu-main",
+        )
+        .unwrap()
+        .message
+        .unwrap();
+        assert!(folder.text.contains("[文件夹消息]"));
+        assert!(folder.text.contains("设计稿"));
+        assert!(folder.files.is_empty());
+
+        // 6. Interactive card (v1 receive format, v2 schema, and CardKit card_id)
+        let card_v1 = normalize_feishu_event(
+            &make_raw(
+                "interactive",
+                serde_json::json!({
+                    "title": "告警卡片",
+                    "elements": [
+                        [
+                            {"tag": "button", "text": "忽略"},
+                            {"tag": "a", "href": "https://status.example", "text": "查看详情"},
+                            {"tag": "text", "text": "CPU 超过阈值"}
+                        ]
+                    ]
+                }),
+            ),
+            "feishu-main",
+        )
+        .unwrap()
+        .message
+        .unwrap();
+        assert!(card_v1.text.contains("告警卡片"));
+        assert!(card_v1.text.contains("[查看详情](https://status.example)"));
+        assert!(card_v1.text.contains("CPU 超过阈值"));
+        assert!(!card_v1.text.contains("忽略"));
+
+        let cardkit = normalize_feishu_event(
+            &make_raw("interactive", serde_json::json!({"card_id": "AAq9card"})),
+            "feishu-main",
+        )
+        .unwrap()
+        .message
+        .unwrap();
+        assert_eq!(cardkit.text, "[飞书卡片] card_id=AAq9card");
+
+        // 7. Share chat & share user
+        let share_chat = normalize_feishu_event(
+            &make_raw("share_chat", serde_json::json!({"chat_id": "oc_shared_1"})),
+            "feishu-main",
+        )
+        .unwrap()
+        .message
+        .unwrap();
+        assert_eq!(share_chat.text, "[群名片] chat_id=oc_shared_1");
+
+        let share_user = normalize_feishu_event(
+            &make_raw("share_user", serde_json::json!({"user_id": "ou_shared_1"})),
+            "feishu-main",
+        )
+        .unwrap()
+        .message
+        .unwrap();
+        assert_eq!(share_user.text, "[个人名片] user_id=ou_shared_1");
+
+        // 8. System (invite template & divider i18n template)
+        let sys_invite = normalize_feishu_event(
+            &make_raw(
+                "system",
+                serde_json::json!({
+                    "template": "{from_user} invited {to_chatters} to this chat.",
+                    "from_user": ["Alice"],
+                    "to_chatters": ["Bob", "Carol"]
+                }),
+            ),
+            "feishu-main",
+        )
+        .unwrap()
+        .message
+        .unwrap();
+        assert_eq!(
+            sys_invite.text,
+            "[系统消息] Alice invited Bob, Carol to this chat."
+        );
+
+        let sys_divider = normalize_feishu_event(
+            &make_raw(
+                "system",
+                serde_json::json!({
+                    "template": "{divider_text}",
+                    "divider_text": {
+                        "text": "新会话",
+                        "i18n_text": { "zh_cn": "新话题", "en_us": "New Session" }
+                    }
+                }),
+            ),
+            "feishu-main",
+        )
+        .unwrap()
+        .message
+        .unwrap();
+        assert_eq!(sys_divider.text, "[系统消息] 新话题");
+
+        // 9. Location
+        let loc = normalize_feishu_event(
+            &make_raw(
+                "location",
+                serde_json::json!({"name": "北京市海淀区", "longitude": "116.31", "latitude": "39.98"}),
+            ),
+            "feishu-main",
+        )
+        .unwrap()
+        .message
+        .unwrap();
+        assert_eq!(loc.text, "[位置消息] 北京市海淀区 (39.98, 116.31)");
+
+        // 10. Hongbao
+        let hongbao = normalize_feishu_event(
+            &make_raw("hongbao", serde_json::json!({"text": "[红包]"})),
+            "feishu-main",
+        )
+        .unwrap()
+        .message
+        .unwrap();
+        assert_eq!(hongbao.text, "[红包]");
+
+        // 11. Calendar variants
+        for (cal_type, label) in [
+            ("calendar", "[日程邀请]"),
+            ("share_calendar_event", "[日程分享]"),
+            ("general_calendar", "[日程卡片]"),
+        ] {
+            let cal = normalize_feishu_event(
+                &make_raw(
+                    cal_type,
+                    serde_json::json!({
+                        "summary": "评审会议",
+                        "start_time": "1710000000000",
+                        "end_time": "1710003600000"
+                    }),
+                ),
+                "feishu-main",
+            )
+            .unwrap()
+            .message
+            .unwrap();
+            assert!(cal.text.starts_with(label));
+            assert!(cal.text.contains("评审会议"));
+            assert!(cal.text.contains("UTC"));
+        }
+
+        // 12. Video chat
+        let vc = normalize_feishu_event(
+            &make_raw(
+                "video_chat",
+                serde_json::json!({"topic": "紧急排障", "start_time": "1710000000000"}),
+            ),
+            "feishu-main",
+        )
+        .unwrap()
+        .message
+        .unwrap();
+        assert!(vc.text.starts_with("[视频通话]"));
+        assert!(vc.text.contains("紧急排障"));
+
+        // 13. Todo (rich-text summary)
+        let todo = normalize_feishu_event(
+            &make_raw(
+                "todo",
+                serde_json::json!({
+                    "task_id": "task_123",
+                    "summary": {"title": "", "content": [[{"tag": "text", "text": "完成合并转发兼容"}]]},
+                    "due_time": "1710000000000"
+                }),
+            ),
+            "feishu-main",
+        )
+        .unwrap()
+        .message
+        .unwrap();
+        assert!(todo.text.starts_with("[飞书任务]"));
+        assert!(todo.text.contains("完成合并转发兼容"));
+        assert!(todo.text.contains("task_id=task_123"));
+
+        // 14. Vote
+        let vote = normalize_feishu_event(
+            &make_raw(
+                "vote",
+                serde_json::json!({"topic": "发布时间", "options": ["周三", "周四"]}),
+            ),
+            "feishu-main",
+        )
+        .unwrap()
+        .message
+        .unwrap();
+        assert_eq!(vote.text, "[投票消息] 发布时间 | 选项: 周三 / 周四");
+
+        // 15. Merge forward has a readable placeholder before expansion
+        let mf = normalize_feishu_event(
+            &make_raw(
+                "merge_forward",
+                serde_json::json!({"content": "Merged and Forwarded Message"}),
+            ),
+            "feishu-main",
+        )
+        .unwrap()
+        .message
+        .unwrap();
+        assert_eq!(mf.raw_type.as_deref(), Some("merge_forward"));
+        assert_eq!(mf.text, "[合并转发]");
+
+        // 16. Unknown custom message type gets readable fallback (never silently empty)
+        let unknown = normalize_feishu_event(
+            &make_raw("future_widget", serde_json::json!({"foo": "bar"})),
+            "feishu-main",
+        )
+        .unwrap()
+        .message
+        .unwrap();
+        assert_eq!(unknown.text, "[future_widget]");
+        assert!(!unknown.text.contains("bar"));
     }
 }
