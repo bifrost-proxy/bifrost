@@ -72,6 +72,37 @@ fn macos_app_quit_menu_enters_desktop_shutdown_coordinator() {
     );
 }
 
+#[test]
+fn macos_info_plist_declares_computer_use_tcc_usage_descriptions() {
+    let plist_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("Info.plist");
+    let raw = fs::read_to_string(&plist_path)
+        .expect("desktop/src-tauri/Info.plist must exist for Tauri v2 bundle merge");
+    assert!(
+        raw.contains("<key>NSAppleEventsUsageDescription</key>"),
+        "Info.plist must declare NSAppleEventsUsageDescription for macOS Automation TCC"
+    );
+    assert!(
+        raw.contains("<key>NSScreenCaptureUsageDescription</key>"),
+        "Info.plist must declare NSScreenCaptureUsageDescription for macOS Screen Recording TCC"
+    );
+    assert!(
+        raw.contains("Remote Computer Use."),
+        "Info.plist usage descriptions must explain Remote Computer Use"
+    );
+    #[cfg(target_os = "macos")]
+    {
+        let status = Command::new("plutil")
+            .arg("-lint")
+            .arg(&plist_path)
+            .status()
+            .expect("plutil must run on macOS");
+        assert!(
+            status.success(),
+            "desktop/src-tauri/Info.plist must pass plutil -lint"
+        );
+    }
+}
+
 #[cfg(target_os = "macos")]
 #[test]
 fn macos_edit_and_unknown_menu_actions_keep_their_existing_routing() {

@@ -18,7 +18,11 @@ use crate::computer::macos_capture::{active_displays, DisplayBounds};
 use crate::computer::macos_overlay::HUD_TEXT;
 use crate::computer::{macos_objc, ComputerService};
 use crate::config::{AutomationConfig, AutomationError, Result};
-use crate::permissions::{macos_has_screen_recording_permission, macos_is_accessibility_trusted};
+use crate::permissions::{
+    macos_has_screen_recording_permission, macos_is_accessibility_trusted,
+    macos_probe_automation_permission, open_system_permission_settings,
+    request_system_permission_consent,
+};
 use crate::policy::{AbortSwitch, AppApprovalStore, AutomationScope};
 
 type ObjcId = *mut c_void;
@@ -440,9 +444,44 @@ fn handle_helper_rpc_request(
                 "pid": std::process::id(),
                 "accessibility_trusted": macos_is_accessibility_trusted(),
                 "screen_recording_granted": macos_has_screen_recording_permission(),
+                "automation_permission": macos_probe_automation_permission(false),
                 "overlay_visible": visible,
                 "aborted": abort.is_aborted(),
             }))
+        }
+        "permissions.request" | "permissions.open" => {
+            let Some(permission_id) = req
+                .params
+                .get("permission_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                return HelperRpcResponse::err(format!(
+                    "invalid_argument: {} requires 'permission_id'",
+                    req.method
+                ));
+            };
+            let result = if req.method == "permissions.request" {
+                request_system_permission_consent(permission_id).map(|()| None)
+            } else {
+                open_system_permission_settings(permission_id).map(Some)
+            };
+            match result {
+                Ok(opened_url) => {
+                    let mut payload = json!({
+                        "permission_id": permission_id,
+                        "accessibility_trusted": macos_is_accessibility_trusted(),
+                        "screen_recording_granted": macos_has_screen_recording_permission(),
+                        "automation_permission": macos_probe_automation_permission(false),
+                    });
+                    if let Some(url) = opened_url {
+                        payload["opened_url"] = json!(url);
+                    }
+                    HelperRpcResponse::ok(payload)
+                }
+                Err(err) => HelperRpcResponse::err(encode_helper_error(&err)),
+            }
         }
         "overlay.show" => {
             abort.mark_takeover_active(15_000);
@@ -1087,6 +1126,7 @@ pub fn run_macos_cua_helper_app(data_dir: &Path) -> Result<()> {
         bundle_id: CUA_HELPER_BUNDLE_ID.to_string(),
         accessibility_trusted: macos_is_accessibility_trusted(),
         screen_recording_granted: macos_has_screen_recording_permission(),
+        automation_permission: macos_probe_automation_permission(false),
     };
     write_cua_helper_endpoint(data_dir, &endpoint)?;
     let _cleanup_guard = EndpointFileGuard(data_dir.to_path_buf());
@@ -1346,7 +1386,51 @@ mod tests {
 
         let ping = call(tok, "ping", json!({}));
         assert!(ping.ok);
-        assert_eq!(ping.result.unwrap()["bundle_id"], CUA_HELPER_BUNDLE_ID);
+        let ping_body = ping.result.unwrap();
+        assert_eq!(ping_body["bundle_id"], CUA_HELPER_BUNDLE_ID);
+        assert!(ping_body["automation_permission"].is_string());
+
+        {
+            let _lock = crate::permissions::DRY_RUN_OPEN_LOCK.lock();
+            std::env::set_var("BIFROST_AUTOMATION_DRY_RUN_OPEN", "1");
+            let req_perm = call(
+                tok,
+                "permissions.request",
+                json!({"permission_id": "screen_recording"}),
+            );
+            assert!(req_perm.ok);
+            let req_body = req_perm.result.unwrap();
+            assert_eq!(req_body["permission_id"], "screen_recording");
+            assert!(req_body["accessibility_trusted"].is_boolean());
+            assert!(req_body["screen_recording_granted"].is_boolean());
+            assert!(req_body["automation_permission"].is_string());
+            assert!(req_body.get("opened_url").is_none());
+            assert!(
+                !call(
+                    tok,
+                    "permissions.request",
+                    json!({"permission_id": "unknown"})
+                )
+                .ok
+            );
+            assert!(!call(tok, "permissions.request", json!({})).ok);
+
+            let opened = call(
+                tok,
+                "permissions.open",
+                json!({"permission_id": "automation"}),
+            );
+            assert!(opened.ok);
+            let opened_body = opened.result.unwrap();
+            assert_eq!(opened_body["permission_id"], "automation");
+            assert!(opened_body["opened_url"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("Privacy_Automation"));
+            assert!(!call(tok, "permissions.open", json!({"permission_id": "unknown"})).ok);
+            assert!(!call(tok, "permissions.open", json!({})).ok);
+            std::env::remove_var("BIFROST_AUTOMATION_DRY_RUN_OPEN");
+        }
 
         assert!(call(tok, "overlay.show", json!({})).ok);
         assert!(state.lock().visible);

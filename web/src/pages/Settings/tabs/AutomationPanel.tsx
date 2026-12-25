@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   Alert,
   Button,
@@ -41,7 +41,15 @@ import {
   type AutomationStatusReport,
   type CuaHelperStatus,
   type PermissionState,
+  type PermissionTarget,
 } from "../../../api/remoteInvoke";
+import {
+  PERMISSION_REFRESH_POLL_INTERVAL_MS,
+  PERMISSION_REFRESH_POLL_MAX_ATTEMPTS,
+  formatPermissionOpenFeedback,
+  getHelperPermissionItems,
+  isPermissionGranted,
+} from "../../../utils/automationPermissions";
 
 const { Text } = Typography;
 
@@ -87,6 +95,8 @@ export default function AutomationPanel() {
   const [managedPort, setManagedPort] = useState<number>(9222);
   const [approvalAppInput, setApprovalAppInput] = useState("");
   const [updatingApproval, setUpdatingApproval] = useState(false);
+  const permPollCleanupRef = useRef<(() => void) | null>(null);
+  const mountedRef = useRef(true);
 
   const syncForm = (cfg: AutomationConfig) => {
     setAllowedAppsText(cfg.computer_use.allowed_apps.join(", "));
@@ -101,15 +111,21 @@ export default function AutomationPanel() {
     setManagedPort(cfg.browser_use.managed_cdp_port);
   };
 
+  const refreshStatusOnly = useCallback(async () => {
+    const [data, helper] = await Promise.all([
+      getAutomationStatus(),
+      getCuaHelperStatus().catch(() => null),
+    ]);
+    const resolvedHelper = helper ?? data.cua_helper ?? null;
+    setReport(data);
+    setHelperStatus(resolvedHelper);
+    return { data, helper: resolvedHelper };
+  }, []);
+
   const refresh = useCallback(async () => {
     setLoading(true);
     try {
-      const [data, helper] = await Promise.all([
-        getAutomationStatus(),
-        getCuaHelperStatus().catch(() => null),
-      ]);
-      setReport(data);
-      setHelperStatus(helper ?? data.cua_helper ?? null);
+      const { data } = await refreshStatusOnly();
       syncForm(data.config);
     } catch (err) {
       message.error(
@@ -118,11 +134,80 @@ export default function AutomationPanel() {
     } finally {
       setLoading(false);
     }
+  }, [refreshStatusOnly]);
+
+  const stopPermissionRefreshPoll = useCallback(() => {
+    permPollCleanupRef.current?.();
+    permPollCleanupRef.current = null;
   }, []);
+
+  const startPermissionRefreshPoll = useCallback(
+    (permissionId: string, target: PermissionTarget) => {
+      stopPermissionRefreshPoll();
+      let cancelled = false;
+      let inFlight = false;
+      let attempts = 0;
+
+      const stop = () => {
+        if (cancelled) return;
+        cancelled = true;
+        window.clearInterval(timer);
+        window.removeEventListener("focus", onFocus);
+        if (permPollCleanupRef.current === stop) {
+          permPollCleanupRef.current = null;
+        }
+      };
+
+      const checkOnce = async (countAttempt: boolean) => {
+        if (cancelled || inFlight) return;
+        if (countAttempt) {
+          attempts += 1;
+        }
+        inFlight = true;
+        try {
+          const { data, helper } = await refreshStatusOnly();
+          if (
+            !cancelled &&
+            isPermissionGranted(data, helper, permissionId, target)
+          ) {
+            stop();
+            return;
+          }
+        } catch {
+          // Silent background poll; explicit refresh surfaces errors.
+        } finally {
+          inFlight = false;
+        }
+        if (attempts >= PERMISSION_REFRESH_POLL_MAX_ATTEMPTS) {
+          stop();
+        }
+      };
+
+      const onFocus = () => {
+        void checkOnce(false);
+      };
+
+      const timer = window.setInterval(() => {
+        void checkOnce(true);
+      }, PERMISSION_REFRESH_POLL_INTERVAL_MS);
+
+      window.addEventListener("focus", onFocus);
+      permPollCleanupRef.current = stop;
+    },
+    [refreshStatusOnly, stopPermissionRefreshPoll],
+  );
 
   useEffect(() => {
     void refresh();
   }, [refresh]);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      stopPermissionRefreshPoll();
+    };
+  }, [stopPermissionRefreshPoll]);
 
   const pendingApprovals = report?.approvals?.pending ?? [];
   const shouldPollLiveStatus = Boolean(
@@ -139,6 +224,9 @@ export default function AutomationPanel() {
         .then((data) => {
           if (!cancelled) {
             setReport(data);
+            if (data.cua_helper) {
+              setHelperStatus(data.cua_helper);
+            }
           }
         })
         .catch(() => {
@@ -195,17 +283,45 @@ export default function AutomationPanel() {
     await saveConfig(next);
   };
 
-  const handleOpenPerm = async (id: string) => {
-    setOpeningPerm(id);
+  const handleOpenPerm = async (
+    id: string,
+    target: PermissionTarget = "local",
+  ) => {
+    const busyKey = target === "helper" ? `helper:${id}` : id;
+    setOpeningPerm(busyKey);
     try {
-      await openAutomationPermission(id);
-      message.info("Opened macOS System Settings.");
+      await openAutomationPermission(id, target);
+      let grantedNow = false;
+      try {
+        const latest = await refreshStatusOnly();
+        grantedNow = isPermissionGranted(latest.data, latest.helper, id, target);
+      } catch {
+        // Keep going and allow short background poll to pick up status.
+      }
+      if (!mountedRef.current) {
+        return;
+      }
+      const feedback = formatPermissionOpenFeedback(id, target, grantedNow);
+      if (feedback.kind === "success") {
+        message.success(feedback.text);
+      } else {
+        message.info(feedback.text);
+      }
+      if (grantedNow) {
+        stopPermissionRefreshPoll();
+      } else {
+        startPermissionRefreshPoll(id, target);
+      }
     } catch (err) {
-      message.error(
-        err instanceof Error ? err.message : "Failed to open system settings",
-      );
+      if (mountedRef.current) {
+        message.error(
+          err instanceof Error ? err.message : "Failed to open system settings",
+        );
+      }
     } finally {
-      setOpeningPerm(null);
+      if (mountedRef.current) {
+        setOpeningPerm(null);
+      }
     }
   };
 
@@ -478,15 +594,17 @@ export default function AutomationPanel() {
             dataSource={report.permissions.items}
             renderItem={(item) => (
               <List.Item
+                data-testid={`automation-permission-item-${item.id}`}
                 actions={
                   item.settings_url
                     ? [
                         <Button
                           key="open"
                           size="small"
+                          data-testid={`automation-authorize-${item.id}`}
                           icon={<SettingOutlined />}
                           loading={openingPerm === item.id}
-                          onClick={() => void handleOpenPerm(item.id)}
+                          onClick={() => void handleOpenPerm(item.id, "local")}
                         >
                           Authorize
                         </Button>,
@@ -564,6 +682,48 @@ export default function AutomationPanel() {
                   Terminal and enables the full-screen glowing takeover border +
                   virtual cursor overlay.
                 </Text>
+                <div
+                  data-testid="automation-helper-tcc-list"
+                  style={{
+                    display: "flex",
+                    flexDirection: "column",
+                    gap: 6,
+                  }}
+                >
+                  {getHelperPermissionItems(helperStatus).map((entry) => (
+                    <div
+                      key={`helper-tcc-${entry.id}`}
+                      data-testid={`automation-helper-tcc-${entry.id}`}
+                      style={{
+                        display: "flex",
+                        alignItems: "center",
+                        justifyContent: "space-between",
+                        flexWrap: "wrap",
+                        gap: 8,
+                        padding: "4px 8px",
+                        borderRadius: token.borderRadiusSM,
+                        background: token.colorBgContainer,
+                        border: `1px solid ${token.colorBorderSecondary}`,
+                      }}
+                    >
+                      <Space size={6}>
+                        <Text style={{ fontSize: 12 }}>{entry.label}</Text>
+                        {renderPermissionTag(entry.state)}
+                      </Space>
+                      {helperStatus?.running && (
+                        <Button
+                          size="small"
+                          data-testid={`automation-helper-authorize-${entry.id}`}
+                          icon={<SettingOutlined />}
+                          loading={openingPerm === `helper:${entry.id}`}
+                          onClick={() => void handleOpenPerm(entry.id, "helper")}
+                        >
+                          Authorize
+                        </Button>
+                      )}
+                    </div>
+                  ))}
+                </div>
                 <Space wrap size={8}>
                   <Button
                     size="small"

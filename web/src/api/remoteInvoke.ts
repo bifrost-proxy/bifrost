@@ -15,6 +15,7 @@ export type GrantScope =
 export type FileAccessScope = "none" | "read" | "read_write";
 export type AutomationScope = "none" | "observe" | "control";
 export type PermissionState = "granted" | "denied" | "unknown" | "not_required";
+export type PermissionTarget = "local" | "helper";
 export type RemoteInvokeAuthMethod = "pair_code" | "ssh_publickey";
 
 export interface PermissionItem {
@@ -154,6 +155,7 @@ export interface CuaHelperStatus {
   pid?: number | null;
   accessibility_trusted: boolean;
   screen_recording_granted: boolean;
+  automation_permission?: PermissionState;
   overlay_available: boolean;
 }
 
@@ -457,9 +459,16 @@ export async function updateAutomationConfig(
 
 export async function openAutomationPermission(
   permissionId: string,
-): Promise<{ success: boolean; permission_id: string; opened_url: string }> {
+  target?: PermissionTarget,
+): Promise<{
+  success: boolean;
+  permission_id: string;
+  target?: PermissionTarget;
+  opened_url: string;
+}> {
   return post("/remote-invoke/automation/permissions/open", {
     permission_id: permissionId,
+    ...(target ? { target } : {}),
   });
 }
 
