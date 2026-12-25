@@ -1,6 +1,8 @@
 use std::collections::{HashMap, HashSet};
+use std::path::Path;
 use std::time::{Duration, Instant};
 
+use base64::Engine as _;
 use serde_json::{json, Value};
 
 use crate::ax::{AxElement, AxSnapshot};
@@ -96,6 +98,26 @@ const SELECT_OPTION_JS: &str = r#"function(value, label, index) {
   el.dispatchEvent(new Event('input', { bubbles: true, composed: true }));
   el.dispatchEvent(new Event('change', { bubbles: true, composed: true }));
   return { selected_value: m.value, selected_label: (m.textContent || '').trim(), selected_index: idx };
+}"#;
+
+// Chrome Native Messaging caps host -> extension messages at 1 MiB; bounding total raw upload
+// bytes to 512 KiB guarantees base64 + JSON framing stays safely below the 1 MiB wire limit.
+const MAX_EXTENSION_UPLOAD_TOTAL_BYTES: u64 = 512 * 1024;
+
+const EXTENSION_UPLOAD_FILES_JS: &str = r#"function(entries) {
+  const el = this;
+  if (!el) throw new Error('target file input is null');
+  const dt = new DataTransfer();
+  for (const item of entries) {
+    const bin = atob(item.b64);
+    const bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+    dt.items.add(new File([bytes], item.name, { type: item.mime || 'application/octet-stream' }));
+  }
+  el.files = dt.files;
+  el.dispatchEvent(new Event('input', { bubbles: true, composed: true }));
+  el.dispatchEvent(new Event('change', { bubbles: true, composed: true }));
+  return el.files.length;
 }"#;
 
 pub(crate) async fn dispatch_tab_command(
@@ -1008,24 +1030,87 @@ impl CdpSession {
             ));
         }
         self.enable_default_domains().await?;
-        if let Some(node_id) = backend_node_id {
+        let mut resolved_object_id: Option<String> = None;
+        let cdp_res = if let Some(node_id) = backend_node_id {
             self.send_scoped_command(
                 oopif_session_id,
                 "DOM.setFileInputFiles",
                 json!({ "files": files, "backendNodeId": node_id }),
             )
-            .await?;
+            .await
         } else if let Some(sel) = selector.map(str::trim).filter(|s| !s.is_empty()) {
             let object_id = self.resolve_selector_object_id(sel).await?;
+            resolved_object_id = Some(object_id.clone());
             self.send_command(
                 "DOM.setFileInputFiles",
                 json!({ "files": files, "objectId": object_id }),
             )
-            .await?;
+            .await
         } else {
             return Err(AutomationError::InvalidArgument(
                 "upload_file requires either 'element_index' or 'selector'".to_string(),
             ));
+        };
+
+        if let Err(err) = cdp_res {
+            let not_allowed = err.to_string().to_ascii_lowercase().contains("not allowed");
+            if !self.is_extension_transport() || !not_allowed {
+                return Err(err);
+            }
+            // Chromium blocks `DOM.setFileInputFiles` over `chrome.debugger.sendCommand`
+            // with `-32000 Not allowed`; fall back to constructing a real `FileList` via
+            // `DataTransfer` inside the target `<input type="file">`.
+            let object_id = match resolved_object_id {
+                Some(oid) => oid,
+                None => {
+                    self.resolve_target_object_id_in_session(
+                        backend_node_id,
+                        selector,
+                        oopif_session_id,
+                    )
+                    .await?
+                }
+            };
+            let mut entries = Vec::with_capacity(files.len());
+            let mut total_bytes: u64 = 0;
+            for raw_path in files {
+                let path = Path::new(raw_path);
+                let meta = std::fs::metadata(path)?;
+                total_bytes = total_bytes.saturating_add(meta.len());
+                if total_bytes > MAX_EXTENSION_UPLOAD_TOTAL_BYTES {
+                    return Err(AutomationError::InvalidArgument(format!(
+                        "upload_file total size exceeds extension native messaging limit ({} bytes)",
+                        MAX_EXTENSION_UPLOAD_TOTAL_BYTES
+                    )));
+                }
+                let bytes = std::fs::read(path)?;
+                let name = path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("upload.bin");
+                entries.push(json!({
+                    "name": name,
+                    "mime": "application/octet-stream",
+                    "b64": base64::engine::general_purpose::STANDARD.encode(&bytes),
+                }));
+            }
+            let res = self
+                .send_scoped_command(
+                    oopif_session_id,
+                    "Runtime.callFunctionOn",
+                    json!({
+                        "objectId": object_id,
+                        "functionDeclaration": EXTENSION_UPLOAD_FILES_JS,
+                        "arguments": [{ "value": entries }],
+                        "returnByValue": true
+                    }),
+                )
+                .await?;
+            if let Some(exc) = res.get("exceptionDetails") {
+                return Err(AutomationError::BrowserCdp(format!(
+                    "upload_file DataTransfer fallback failed: {exc}"
+                )));
+            }
         }
         Ok(json!({ "uploaded_count": files.len(), "files": files }))
     }

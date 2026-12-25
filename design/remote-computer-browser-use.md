@@ -122,7 +122,12 @@ crates/bifrost-automation/src/
      - **Active Esc Swallowing + Native Takeover HUD**：操控激活时在桌面展示原生悬浮接管提示 HUD，并同步上报 `abort.takeover_active` / `abort.escape_listener_active`；`enable_escape_abort` 在接管期间通过主动事件拦截吞噬物理 `Esc` 键（不透传误关前台窗口）并立刻触发全局紧急中止，同时配合锁屏态拒绝、滑动窗口速率限制（`max_actions_per_minute`）与高危快捷键拦截（`block_high_risk_shortcuts`）。
    - **持久化每应用审批与实时待审队列（Always / Session / Deny / Pending）**：`AppApprovalStore` 将 `Always` 与 `Deny` 决策持久化至数据目录，`Session` 仅在当前会话生效；开启 `require_app_approval` 时未获批目标自动登记至 `approvals.pending`，通过 CLI `approve-app <APP> --mode <session|always>` / `deny-app <APP>` / `clear-app-approval <APP>`、Admin API `POST /automation/approvals` 或 WebUI 实时弹窗卡片一键批准/拒绝。
 2. **Browser Use P0/P1（Codex 对齐）增强**：
-   - **扩展通道全双工事件（`chrome.debugger.onEvent` + `drainEvents`）**：内置 MV3 扩展宿主与 Codex 协议兼容桥接均捕获并缓冲 `chrome.debugger.onEvent`（Console、异常、JS Dialog、下载事件），通过 `drainEvents` 与原生 WebSocket CDP 会话保持一致的事件消费语义。
+   - **扩展通道全双工事件（`chrome.debugger.onEvent` + `drainEvents`）**：内置 MV3 扩展宿主与 Codex 协议兼容桥接均捕获并缓冲 `chrome.debugger.onEvent`（Console、异常、JS Dialog、网络响应与下载事件；CodexCompat 完整解析 `onCDPEvent` JSON-RPC 通知中的 `params.source.tabId` / `params.method` / `params.params`），通过 `drainEvents` 与原生 WebSocket CDP 会话保持一致的事件消费语义。
+   - **CodexCompat 原生扩展线协议精确对齐**：
+     - `attach` 发送 `networkPolicy: { "constraints": [] }`（避免旧版 `rules` 字段触发空指针），并完整透传 `attach` 错误；对既有用户标签页自动执行 `claimUserTab` → 重试 `attach`，池化会话遭遇外部断连（`Debugger unattached`）时自动重连并重挂。
+     - `executeCdp` 与 `activateTab` 使用 `commandParams` 透传 CDP 参数，并支持 `focusTab` 聚焦标签页与窗口、`detach` 显式分离、`getTabs` 读取当前会话标签页。
+     - `open_tab` 在 `createTab` 返回 `about:blank` 后自动 `attach` + `Page.navigate` 至目标 URL；单标签页 `close_tab` 通过 `executeCdp("Page.close", commandParams: {})` 关闭（兼容关闭竞态下的 `listTabs` 二次核验）；`finalize_tabs` 按 `keep: [{ tabId, status: "handoff" }]` 语义调用 `finalizeTabs` 并在结束后自动轮换 `turn_id` 避免命中 `endedTurnIds`。
+     - 独立运行（无上游 Codex 宿主）时自动回复扩展 30 秒心跳 `ping`（`"pong"`），防止扩展自动分离所有调试会话。
    - **多 Profile 发现与会话级 Tab Claiming**：
      - `profiles`：自动发现本机已安装的 Chromium/Chrome/Edge Profile 清单，辅助选择或排查浏览器上下文。
      - **Tab Claiming（`claim_tab` / `release_tab` / `finalize_tabs` / `tabs --claimed-only`）**：支持自动化会话认领/释放专属标签页、按 `--claimed-only` 过滤工作集，并在任务结束时通过 `finalize_tabs` 统一收尾，避免误关用户日常标签页。

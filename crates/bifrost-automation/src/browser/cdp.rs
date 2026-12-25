@@ -617,7 +617,7 @@ impl CdpSession {
 
         match transport {
             CdpTransport::Extension { client, tab_id } => {
-                client
+                match client
                     .call(
                         "executeCdp",
                         json!({
@@ -627,6 +627,15 @@ impl CdpSession {
                         }),
                     )
                     .await
+                {
+                    Ok(val) => Ok(if val.is_null() { json!({}) } else { val }),
+                    Err(err) => {
+                        if is_extension_session_broken_error(&err) {
+                            *transport_broken = true;
+                        }
+                        Err(err)
+                    }
+                }
             }
             CdpTransport::WebSocket(ws) => {
                 let id = *next_id;
@@ -1061,6 +1070,37 @@ impl CdpSession {
     }
 
     pub async fn scroll(&mut self, x: f64, y: f64, delta_x: f64, delta_y: f64) -> Result<()> {
+        // Chrome/Edge `chrome.debugger.sendCommand` stalls indefinitely on `mouseWheel`
+        // compositor ACKs for unfocused/background windows on macOS, triggering a 10s CDP timeout
+        // and forced debugger detach. Scroll the nearest scrollable container under (x, y) or
+        // the viewport directly over extension transport.
+        if self.is_extension_transport() {
+            let sx = if x.is_finite() { x } else { 0.0 };
+            let sy = if y.is_finite() { y } else { 0.0 };
+            let sdx = if delta_x.is_finite() { delta_x } else { 0.0 };
+            let sdy = if delta_y.is_finite() { delta_y } else { 0.0 };
+            let expr = format!(
+                "(() => {{\
+                    const x = {sx}, y = {sy}, dx = {sdx}, dy = {sdy};\
+                    let el = document.elementFromPoint ? document.elementFromPoint(x, y) : null;\
+                    while (el && el !== document.body && el !== document.documentElement) {{\
+                        const st = window.getComputedStyle ? window.getComputedStyle(el) : null;\
+                        const canY = dy !== 0 && el.scrollHeight > el.clientHeight && st && /(auto|scroll|overlay)/.test(st.overflowY || '');\
+                        const canX = dx !== 0 && el.scrollWidth > el.clientWidth && st && /(auto|scroll|overlay)/.test(st.overflowX || '');\
+                        if (canY || canX) {{\
+                            const bx = el.scrollLeft, by = el.scrollTop;\
+                            el.scrollBy({{ left: dx, top: dy, behavior: 'instant' }});\
+                            if (el.scrollLeft !== bx || el.scrollTop !== by) return true;\
+                        }}\
+                        el = el.parentElement;\
+                    }}\
+                    window.scrollBy({{ left: dx, top: dy, behavior: 'instant' }});\
+                    return true;\
+                }})()"
+            );
+            self.eval_js(&expr).await?;
+            return Ok(());
+        }
         self.send_command(
             "Input.dispatchMouseEvent",
             json!({
@@ -1096,6 +1136,18 @@ impl CdpSession {
             .cloned()
             .unwrap_or_else(|| res.get("result").cloned().unwrap_or(Value::Null)))
     }
+}
+
+fn is_extension_session_broken_error(err: &AutomationError) -> bool {
+    let msg = err.to_string().to_ascii_lowercase();
+    msg.contains("debugger unattached")
+        || msg.contains("debugger is not attached")
+        || msg.contains("chrome_debugger_detached")
+        || msg.contains("not part of browser session")
+        || msg.contains("is not active")
+        || msg.contains("extension bridge unreachable")
+        || msg.contains("extension bridge connect timeout")
+        || msg.contains("extension bridge closed without response")
 }
 
 fn record_if_event(
