@@ -11,7 +11,9 @@ use crate::browser::cdp_actions::{
     is_interactive_ax_role, parse_cdp_ax_nodes, MAX_BOUNDS_ELEMENTS,
 };
 use crate::browser::discovery::{parse_history_scope, query_browser_history};
-use crate::browser::extension::ExtensionBridgeClient;
+use crate::browser::extension::{
+    normalize_extension_tabs, BridgeProtocolMode, ExtensionBridgeClient,
+};
 use crate::browser::{BrowserService, EXTENSION_ENDPOINT_PREFIX};
 use crate::config::{AutomationConfig, AutomationError, Result};
 use crate::policy::AutomationScope;
@@ -743,10 +745,22 @@ impl BrowserService {
                 AutomationError::BrowserCdp("extension bridge is not running".to_string())
             })?;
             let numeric_ids: Vec<i64> = claimed.iter().filter_map(|s| s.parse().ok()).collect();
-            if let Ok(res) = client
-                .call("finalizeTabs", json!({ "tabIds": numeric_ids }))
-                .await
-            {
+            let call_params = if client.mode == BridgeProtocolMode::CodexCompat {
+                let claimed_set: HashSet<i64> = numeric_ids.iter().copied().collect();
+                let keep: Vec<Value> = match client.call("listSessionTabs", json!({})).await {
+                    Ok(val) => normalize_extension_tabs(&val)
+                        .into_iter()
+                        .filter_map(|t| t.id.parse::<i64>().ok())
+                        .filter(|id| !claimed_set.contains(id))
+                        .map(|id| json!({ "tabId": id, "status": "handoff" }))
+                        .collect(),
+                    Err(_) => Vec::new(),
+                };
+                json!({ "tabIds": numeric_ids, "keep": keep })
+            } else {
+                json!({ "tabIds": numeric_ids })
+            };
+            if let Ok(res) = client.call("finalizeTabs", call_params).await {
                 let closed = res.get("closed").cloned().unwrap_or_else(|| json!(claimed));
                 let count = closed.as_array().map(|a| a.len()).unwrap_or(claimed.len());
                 return Ok(json!({ "closed": closed, "errors": [], "count": count }));

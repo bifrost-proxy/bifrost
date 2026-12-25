@@ -367,14 +367,21 @@ impl CdpSession {
 
     /// Brings the target tab to the foreground across WebSocket and Extension transports.
     pub async fn activate_tab(&mut self, target_id: &str) -> Result<Value> {
-        if let Err(err) = self.send_command("Page.bringToFront", json!({})).await {
-            if self.is_broken() {
-                return Err(err);
-            }
-        }
+        let bring_err = match self.send_command("Page.bringToFront", json!({})).await {
+            Ok(_) => None,
+            Err(err) if self.is_broken() => return Err(err),
+            Err(err) => Some(err),
+        };
         if let Some((client, tab_id)) = self.extension_bridge() {
             let client = client.clone();
-            let _ = client.call("activateTab", json!({ "tabId": tab_id })).await;
+            if let Err(err) = client.call("activateTab", json!({ "tabId": tab_id })).await {
+                if bring_err.is_some() {
+                    return Err(err);
+                }
+            }
+            if client.mode == crate::browser::extension::BridgeProtocolMode::CodexCompat {
+                let _ = client.call("focusTab", json!({ "tabId": tab_id })).await;
+            }
         } else if let Err(err) = self
             .send_browser_command("Target.activateTarget", json!({ "targetId": target_id }))
             .await

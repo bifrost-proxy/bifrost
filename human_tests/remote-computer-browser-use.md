@@ -281,6 +281,27 @@
   - `POST /permissions/open` 对 `local` 返回 HTTP 200（含 `target: "local"` 与对应 `opened_url`，运行中 Helper 自动收到 `permissions.request`），对未运行 Helper 时的 `target: "helper"` 返回 HTTP 404（运行中时转发 `permissions.open` 并返回 200），对非法 `target` 返回 HTTP 400。
   - WebUI 亮/暗双主题均由 Ant Design token 驱动，无硬编码色值，点击 `Authorize` 后徽章自动收敛且 Helper 三项 TCC 状态及转发交互全部正常。
 
+### TC-RCB-18：Browser Use CodexCompat 协议修复与全量 BUA 工具回归验证
+- **原 Bug 复现背景**：
+  - 旧版 CodexCompat 协议实现在 `attach` 中误传 `networkPolicy: { "rules": [] }`（应为 `{ "constraints": [] }`）且吞掉 `attach` 失败错误导致后续 `executeCdp` 全报 `Debugger unattached`；`executeCdp` 与 `activateTab` 误传 `params`（应为 `commandParams`）；既有用户标签页未先调用 `claimUserTab`；`closeTab` 误发 `finalizeTabs { tabIds }`（单标签页关闭应发 `executeCdp("Page.close", commandParams: {})`，`finalizeTabs` 应传 `keep` 数组并轮换 `turn_id`）；`open_tab` 未对 `createTab` 返回的 `about:blank` 导航；未解析 Codex `onCDPEvent` 通知；未回复独立模式心跳 `ping`；扩展通道下 `scroll` 触发 10s `mouseWheel` 超时、`upload_file` 触发 `-32000 Not allowed`。
+- **操作步骤**：
+  1. 编译最新二进制 `cargo build --bin bifrost`，确认不触碰正式 9900 端口。
+  2. 运行严格模拟真实 Codex 扩展 `background.js` 线协议的自动化集成测试：`cargo test -p bifrost-automation codex_compat_tests`，验证拒绝旧错误字段并无错通过全量 BUA 工具。
+  3. 通过安装有 OpenAI Codex 扩展的真实 Microsoft Edge 连接到隔离数据目录 `./.bifrost-human-test-automation` 下的最新 `bifrost remote browser-host --codex-compat --data-dir ./.bifrost-human-test-automation`（不重启 Edge、不触碰 9900 端口），依次执行：
+     - `bifrost remote browser --local status`、`tabs`、`profiles`
+     - `bifrost remote browser --local open-tab https://www.google.com` 并记录临时 `<G_TAB>`
+     - `activate-tab <G_TAB>`、`navigate https://www.google.com --tab-id <G_TAB> --wait-until load`、`wait-for --selector "textarea[name=q], input[name=q]" --tab-id <G_TAB>`
+     - `state --include-screenshot --tab-id <G_TAB>`、`extract-content --tab-id <G_TAB>`
+     - `hover`、`click`、`type-text "你好"`、`set-value --value "你好"`、`press-key Enter`、`wait-for --text "你好"`、`scroll --direction down --amount 400`、`eval`、`screenshot --output ./.bifrost-human-test-automation/google-nihao.png`、`cookies`（`set`/`get`/`clear`）
+     - 启动临时本地 HTML 服务并打开临时 `<L_TAB>`，执行 `scroll`（验证 `scrollY` 增长）、`select-option`、`drag`、`upload-file`（验证 `DataTransfer` 回退使 `input.files.length == 1`）、`storage`（`set`/`get`/`remove`）、`batch`（含 `console`、`wait_for_response` 与 `downloads`，验证真实 `onCDPEvent` 实时消费）、通过 `bifrost remote repl --local` 验证 `handle_dialog`（`prompt` 弹窗捕获与接受）和 `finalize_tabs`（轮换 `turn_id` 后下一轮 `eval` 仍成功）、`back`/`forward`/`reload`/`history`、`set-viewport`（含 `--reset`）、`print-pdf --output ./.bifrost-human-test-automation/lab.pdf`、`cdp`、`claim-tab`/`release-tab`、`bifrost remote mcp --local`（`browser_status` + `browser_eval`）
+     - 仅执行 `close-tab <G_TAB>` 与 `close-tab <L_TAB>` 清理临时测试标签页，确认用户原有标签页数量与内容不受影响。
+- **预期结果**：
+  - `codex_compat_tests` 全绿通过，严格校验拒绝 `networkPolicy.rules`、`executeCdp.params`、无 `keep` 的 `finalizeTabs` 及复用已结束 `turn_id`。
+  - `status` 返回 `connected: true`、`connection_mode: "codex_extension"`。
+  - Google 搜索 `"你好"` 完整到达搜索结果页（标题含 `"你好"`），`scroll` 在毫秒级完成且 `window.scrollY > 0`，`google-nihao.png` 含合法 PNG 头（`\x89PNG`），`lab.pdf` 含合法 PDF 头（`%PDF-`）。
+  - `upload-file` 成功附加本地文件（`input.files.length == 1`），`console` / `wait_for_response` / `handle_dialog` 通过真实 `onCDPEvent` 完整闭环，`finalize_tabs` 关闭临时标签页后下一轮调用仍正常。
+  - 仅临时测试标签页被关闭，原有浏览器标签页及原 `browser-host` 连接状态恢复如初。
+
 ## 清理步骤
 
 1. 终止本次测试派生的临时 Bifrost 实例、临时本地 HTML 服务和临时 Chromium 进程（仅按记录 PID 清理，严禁 `pkill -f bifrost`）。
