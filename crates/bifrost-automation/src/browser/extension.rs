@@ -82,6 +82,34 @@ pub fn bridge_endpoint_file_path(data_dir: &Path) -> PathBuf {
     data_dir.join("run").join("browser-host.json")
 }
 
+pub fn host_session_id_file_path(data_dir: &Path) -> PathBuf {
+    data_dir.join("run").join("browser-host-session-id")
+}
+
+/// Persists a stable CodexCompat `session_id` per `data_dir` so `browser-host` restarts
+/// retain ownership of previously leased tabs instead of orphaning them with `ownership_conflict`.
+pub(crate) fn load_or_create_host_session_id(data_dir: &Path) -> String {
+    let path = host_session_id_file_path(data_dir);
+    if let Ok(raw) = std::fs::read_to_string(&path) {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            return trimmed.to_string();
+        }
+    }
+    let id = uuid::Uuid::new_v4().to_string();
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if std::fs::write(&path, &id).is_ok() {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+        }
+    }
+    id
+}
+
 pub fn codex_backup_file_path(data_dir: &Path) -> PathBuf {
     data_dir
         .join("backups")
@@ -451,10 +479,15 @@ pub fn build_extension_wire_request(
             "params": params,
         }),
         BridgeProtocolMode::CodexCompat => {
+            let tab_id = params.get("tabId").and_then(Value::as_i64).unwrap_or(0);
             let (method, mapped_params) = match op {
                 "ping" => ("ping", json!({})),
                 "listTabs" => (
                     "getUserTabs",
+                    json!({ "session_id": session_id, "turn_id": turn_id }),
+                ),
+                "listSessionTabs" => (
+                    "getTabs",
                     json!({ "session_id": session_id, "turn_id": turn_id }),
                 ),
                 "createTab" => (
@@ -465,31 +498,65 @@ pub fn build_extension_wire_request(
                         "url": params.get("url").and_then(Value::as_str).unwrap_or("about:blank"),
                     }),
                 ),
+                "claimTab" | "claimUserTab" => (
+                    "claimUserTab",
+                    json!({
+                        "session_id": session_id,
+                        "turn_id": turn_id,
+                        "tabId": tab_id,
+                    }),
+                ),
                 "attach" => (
                     "attach",
                     json!({
                         "session_id": session_id,
                         "turn_id": turn_id,
-                        "tabId": params.get("tabId").and_then(Value::as_i64).unwrap_or(0),
-                        "networkPolicy": { "rules": [] },
+                        "tabId": tab_id,
+                        "networkPolicy": { "constraints": [] },
                     }),
                 ),
-                "executeCdp" => (
+                "detach" => (
+                    "detach",
+                    json!({
+                        "session_id": session_id,
+                        "turn_id": turn_id,
+                        "tabId": tab_id,
+                    }),
+                ),
+                "executeCdp" => {
+                    let command_params = params
+                        .get("commandParams")
+                        .or_else(|| params.get("params"))
+                        .cloned()
+                        .unwrap_or_else(|| json!({}));
+                    let mut body = json!({
+                        "session_id": session_id,
+                        "turn_id": turn_id,
+                        "target": { "tabId": tab_id },
+                        "method": params.get("method").and_then(Value::as_str).unwrap_or(""),
+                        "commandParams": command_params,
+                    });
+                    if let Some(timeout_ms) = params.get("timeoutMs").and_then(Value::as_u64) {
+                        body["timeoutMs"] = json!(timeout_ms);
+                    }
+                    ("executeCdp", body)
+                }
+                "closeTab" => (
                     "executeCdp",
                     json!({
                         "session_id": session_id,
                         "turn_id": turn_id,
-                        "target": { "tabId": params.get("tabId").and_then(Value::as_i64).unwrap_or(0) },
-                        "method": params.get("method").and_then(Value::as_str).unwrap_or(""),
-                        "params": params.get("params").cloned().unwrap_or_else(|| json!({})),
+                        "target": { "tabId": tab_id },
+                        "method": "Page.close",
+                        "commandParams": {},
                     }),
                 ),
-                "closeTab" => (
+                "finalizeTabs" => (
                     "finalizeTabs",
                     json!({
                         "session_id": session_id,
                         "turn_id": turn_id,
-                        "tabIds": [params.get("tabId").and_then(Value::as_i64).unwrap_or(0)],
+                        "keep": params.get("keep").cloned().unwrap_or_else(|| json!([])),
                     }),
                 ),
                 "activateTab" => (
@@ -497,11 +564,12 @@ pub fn build_extension_wire_request(
                     json!({
                         "session_id": session_id,
                         "turn_id": turn_id,
-                        "target": { "tabId": params.get("tabId").and_then(Value::as_i64).unwrap_or(0) },
+                        "target": { "tabId": tab_id },
                         "method": "Page.bringToFront",
-                        "params": {},
+                        "commandParams": {},
                     }),
                 ),
+                "focusTab" => ("focusTab", json!({ "tabId": tab_id })),
                 other => (other, params.clone()),
             };
             json!({
@@ -607,7 +675,7 @@ impl ExtensionBridgeClient {
             ));
         }
         let parsed: Value = serde_json::from_str(resp_line.trim())?;
-        if let Some(err) = parsed.get("error") {
+        if let Some(err) = parsed.get("error").filter(|v| !v.is_null()) {
             return Err(AutomationError::BrowserCdp(format!(
                 "extension bridge '{op}' error: {err}"
             )));
@@ -618,6 +686,41 @@ impl ExtensionBridgeClient {
     pub async fn ping(&self) -> bool {
         self.call("ping", json!({})).await.is_ok()
     }
+
+    /// Ensures a tab is owned by the Codex session and has the Chrome debugger attached.
+    /// Pre-existing user tabs are automatically claimed via `claimUserTab` before retrying `attach`.
+    pub(crate) async fn ensure_codex_attached(&self, tab_id: i64) -> Result<()> {
+        if self.mode != BridgeProtocolMode::CodexCompat {
+            return Ok(());
+        }
+        match self.call("attach", json!({ "tabId": tab_id })).await {
+            Ok(_) => Ok(()),
+            Err(first_err) if is_codex_unowned_tab_error(&first_err) => {
+                self.call("claimUserTab", json!({ "tabId": tab_id }))
+                    .await?;
+                self.call("attach", json!({ "tabId": tab_id })).await?;
+                Ok(())
+            }
+            Err(first_err) => Err(first_err),
+        }
+    }
+}
+
+pub(crate) fn is_codex_unowned_tab_error(err: &AutomationError) -> bool {
+    let msg = err.to_string().to_ascii_lowercase();
+    msg.contains("not part of browser session")
+        || msg.contains("not owned")
+        || msg.contains("unowned")
+}
+
+pub(crate) fn is_codex_close_race_error(err: &AutomationError) -> bool {
+    let msg = err.to_string().to_ascii_lowercase();
+    msg.contains("target closed")
+        || msg.contains("debugger is not attached")
+        || msg.contains("debugger unattached")
+        || msg.contains("detached while handling command")
+        || msg.contains("no tab with given id")
+        || msg.contains("chrome_debugger_detached")
 }
 
 pub async fn probe_extension_bridge_status(data_dir: &Path) -> ExtensionBridgeStatus {
@@ -708,6 +811,19 @@ pub(crate) fn extract_cdp_push_event(msg: &Value) -> Option<(i64, Value)> {
         v.as_i64()
             .or_else(|| v.as_str().and_then(|s| s.parse::<i64>().ok()))
     };
+    if msg.get("method").and_then(Value::as_str) == Some("onCDPEvent") {
+        let inner = msg.get("params")?;
+        let tab_id = inner
+            .pointer("/source/tabId")
+            .or_else(|| inner.get("tabId"))
+            .and_then(parse_tab_id)?;
+        let cdp_method = inner.get("method").and_then(Value::as_str)?;
+        let cdp_params = inner.get("params").cloned().unwrap_or_else(|| json!({}));
+        return Some((
+            tab_id,
+            json!({ "method": cdp_method, "params": cdp_params }),
+        ));
+    }
     let is_cdp_event = msg.get("event").and_then(Value::as_str) == Some("cdpEvent");
     let method = msg.get("method").and_then(Value::as_str)?;
     let tab_id = msg
@@ -745,8 +861,8 @@ where
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let port = listener.local_addr()?.port();
     let token = uuid::Uuid::new_v4().to_string();
-    let session_id = uuid::Uuid::new_v4().to_string();
-    let turn_id = uuid::Uuid::new_v4().to_string();
+    let session_id = load_or_create_host_session_id(data_dir);
+    let turn_id = Arc::new(Mutex::new(uuid::Uuid::new_v4().to_string()));
 
     let ep_path = bridge_endpoint_file_path(data_dir);
     if let Some(parent) = ep_path.parent() {
@@ -819,6 +935,7 @@ where
     let pending_reader = pending.clone();
     let event_buffers_reader = event_buffers.clone();
     let upstream_in_reader = upstream_stdin.clone();
+    let stdout_reader = stdout_lock.clone();
     let (shutdown_tx, mut shutdown_rx) = oneshot::channel::<()>();
     std::thread::spawn(move || {
         while let Ok(Some(msg)) = read_native_message(&mut stdin) {
@@ -838,6 +955,22 @@ where
                 if msg.get("event").and_then(Value::as_str) == Some("cdpEvent") {
                     continue;
                 }
+            }
+            // In standalone CodexCompat mode (no upstream Codex host), answer the extension's
+            // 30s heartbeat ping directly so the extension does not auto-detach all debuggers.
+            if mode == BridgeProtocolMode::CodexCompat
+                && msg.get("method").and_then(Value::as_str) == Some("ping")
+                && msg.get("id").is_some()
+                && upstream_in_reader.lock().is_none()
+            {
+                let pong = json!({
+                    "jsonrpc": "2.0",
+                    "id": msg["id"],
+                    "result": "pong",
+                });
+                let mut out = stdout_reader.lock();
+                let _ = write_native_message(&mut *out, &pong);
+                continue;
             }
             // Not a Bifrost-originated response -> forward transparently to upstream Codex host if running.
             if let Some(ref mut up_in) = *upstream_in_reader.lock() {
@@ -867,7 +1000,7 @@ where
                 let stdout_c = stdout_lock.clone();
                 let seq_c = next_req_id.clone();
                 let sid = session_id.clone();
-                let tid = turn_id.clone();
+                let turn_id_c = turn_id.clone();
                 tokio::spawn(async move {
                     let (read_half, mut write_half) = stream.into_split();
                     let mut reader = BufReader::new(read_half);
@@ -909,6 +1042,7 @@ where
                         }
                     }
 
+                    let tid = turn_id_c.lock().clone();
                     let wire_msg = build_extension_wire_request(mode, &wire_id, op, &params, &sid, &tid);
 
                     let (tx, rx) = oneshot::channel();
@@ -929,6 +1063,27 @@ where
                             json!({"error": format!("extension timed out handling '{op}'")})
                         }
                     };
+                    let has_err = reply.get("error").is_some_and(|v| !v.is_null());
+                    if !has_err {
+                        if matches!(op, "closeTab" | "detach") {
+                            if let Some(tab_id) = params.get("tabId").and_then(Value::as_i64) {
+                                events_c.lock().remove(&tab_id);
+                            }
+                        } else if op == "finalizeTabs" && mode == BridgeProtocolMode::CodexCompat {
+                            let keep_ids: std::collections::HashSet<i64> = params
+                                .get("keep")
+                                .and_then(Value::as_array)
+                                .into_iter()
+                                .flatten()
+                                .filter_map(|entry| entry.get("tabId").and_then(Value::as_i64))
+                                .collect();
+                            events_c.lock().retain(|tab_id, _| keep_ids.contains(tab_id));
+                            let mut guard = turn_id_c.lock();
+                            if *guard == tid {
+                                *guard = uuid::Uuid::new_v4().to_string();
+                            }
+                        }
+                    }
                     let _ = write_half.write_all(format!("{reply}\n").as_bytes()).await;
                     let _ = write_half.flush().await;
                 });
@@ -1046,6 +1201,8 @@ mod tests {
         assert_eq!(req_c["method"], "executeCdp");
         assert_eq!(req_c["params"]["target"]["tabId"], 7);
         assert_eq!(req_c["params"]["session_id"], "s1");
+        assert_eq!(req_c["params"]["commandParams"]["url"], "https://a.com");
+        assert!(req_c["params"].get("params").is_none());
 
         let list_c = build_extension_wire_request(
             BridgeProtocolMode::CodexCompat,

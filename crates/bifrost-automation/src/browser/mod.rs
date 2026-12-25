@@ -6,6 +6,10 @@ pub mod discovery;
 pub mod extension;
 
 #[cfg(test)]
+mod codex_compat_mock;
+#[cfg(test)]
+mod codex_compat_tests;
+#[cfg(test)]
 mod coverage_tests;
 #[cfg(test)]
 mod extension_tests;
@@ -38,8 +42,8 @@ use crate::browser::discovery::{
     CdpTargetInfo, DevToolsActivePortInfo, InstalledBrowser,
 };
 use crate::browser::extension::{
-    normalize_extension_tabs, probe_extension_bridge_status, BridgeProtocolMode,
-    ExtensionBridgeClient, ExtensionBridgeStatus,
+    is_codex_close_race_error, normalize_extension_tabs, probe_extension_bridge_status,
+    BridgeProtocolMode, ExtensionBridgeClient, ExtensionBridgeStatus,
 };
 use crate::config::{AutomationConfig, AutomationError, Result};
 use crate::policy::{
@@ -486,6 +490,25 @@ impl BrowserService {
                             "claim_tab requires non-empty 'tab_id'".to_string(),
                         )
                     })?;
+                let use_extension = args
+                    .get("endpoint")
+                    .and_then(Value::as_str)
+                    .map(|s| s.trim().starts_with(EXTENSION_ENDPOINT_PREFIX))
+                    .unwrap_or_else(|| config.browser_use.cdp_endpoint.is_none());
+                if use_extension {
+                    if let Some(client) = ExtensionBridgeClient::load_from(data_dir) {
+                        if client.mode == BridgeProtocolMode::CodexCompat && client.ping().await {
+                            let numeric_id: i64 = tab_id.parse().map_err(|_| {
+                                AutomationError::InvalidArgument(format!(
+                                    "invalid extension tab_id '{tab_id}'"
+                                ))
+                            })?;
+                            client
+                                .call("claimUserTab", json!({ "tabId": numeric_id }))
+                                .await?;
+                        }
+                    }
+                }
                 self.claimed_tabs.write().insert(tab_id.to_string());
                 return Ok(json!({ "tab_id": tab_id, "claimed": true }));
             }
@@ -774,6 +797,43 @@ impl BrowserService {
                         .or_else(|| v.as_i64().map(|n| n.to_string()))
                 })
                 .unwrap_or_default();
+            let mut resolved_url = val
+                .get("url")
+                .and_then(Value::as_str)
+                .unwrap_or(url)
+                .to_string();
+            // OpenAI Codex extension's `createTab` always creates `about:blank` and ignores `url`.
+            // Attach and navigate the new tab via CDP when a concrete non-blank URL was requested.
+            if client.mode == BridgeProtocolMode::CodexCompat
+                && !url.is_empty()
+                && url != "about:blank"
+                && !id.is_empty()
+            {
+                let numeric_id: i64 = id.parse().map_err(|_| {
+                    AutomationError::InvalidArgument(format!("invalid extension tab_id '{id}'"))
+                })?;
+                client.ensure_codex_attached(numeric_id).await?;
+                let nav = client
+                    .call(
+                        "executeCdp",
+                        json!({
+                            "tabId": numeric_id,
+                            "method": "Page.navigate",
+                            "params": { "url": url },
+                        }),
+                    )
+                    .await?;
+                if let Some(err_text) = nav
+                    .get("errorText")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                {
+                    return Err(AutomationError::BrowserCdp(format!(
+                        "Page.navigate failed for '{url}': {err_text}"
+                    )));
+                }
+                resolved_url = url.to_string();
+            }
             Ok(CdpTargetInfo {
                 id,
                 target_type: "page".to_string(),
@@ -782,11 +842,7 @@ impl BrowserService {
                     .and_then(Value::as_str)
                     .unwrap_or_default()
                     .to_string(),
-                url: val
-                    .get("url")
-                    .and_then(Value::as_str)
-                    .unwrap_or(url)
-                    .to_string(),
+                url: resolved_url,
                 ws_debugger_url: Some(endpoint.to_string()),
             })
         } else if endpoint.starts_with("ws://") || endpoint.starts_with("wss://") {
@@ -820,6 +876,28 @@ impl BrowserService {
             let numeric_id: i64 = tab_id.parse().map_err(|_| {
                 AutomationError::InvalidArgument(format!("invalid extension tab_id '{tab_id}'"))
             })?;
+            if client.mode == BridgeProtocolMode::CodexCompat {
+                client.ensure_codex_attached(numeric_id).await?;
+                return match client
+                    .call("closeTab", json!({ "tabId": numeric_id }))
+                    .await
+                {
+                    Ok(val) if val.is_null() || val == json!({}) => Ok(json!({ "closed": tab_id })),
+                    Ok(val) => Ok(val),
+                    Err(err) if is_codex_close_race_error(&err) => {
+                        if let Ok(tabs_val) = client.call("listTabs", json!({})).await {
+                            if !normalize_extension_tabs(&tabs_val)
+                                .iter()
+                                .any(|t| t.id == tab_id)
+                            {
+                                return Ok(json!({ "closed": tab_id }));
+                            }
+                        }
+                        Err(err)
+                    }
+                    Err(err) => Err(err),
+                };
+            }
             client
                 .call("closeTab", json!({ "tabId": numeric_id }))
                 .await
@@ -875,9 +953,7 @@ impl BrowserService {
                     target.id
                 ))
             })?;
-            if client.mode == BridgeProtocolMode::CodexCompat {
-                let _ = client.call("attach", json!({ "tabId": numeric_id })).await;
-            }
+            client.ensure_codex_attached(numeric_id).await?;
             return Ok(CdpSession::from_extension_bridge(client, numeric_id));
         }
         let mut session = CdpSession::connect(ws_url).await?;

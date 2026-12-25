@@ -250,6 +250,43 @@ fn codex_compat_wire_requests_tabs_and_manifest_edge_cases() {
     );
     assert_eq!(attach["method"], "attach");
     assert_eq!(attach["params"]["tabId"], 42);
+    assert_eq!(attach["params"]["networkPolicy"]["constraints"], json!([]));
+    assert!(attach["params"]["networkPolicy"].get("rules").is_none());
+
+    let claim = build_extension_wire_request(
+        BridgeProtocolMode::CodexCompat,
+        "w3b",
+        "claimUserTab",
+        &json!({"tabId": 42}),
+        "s",
+        "t",
+    );
+    assert_eq!(claim["method"], "claimUserTab");
+    assert_eq!(claim["params"]["tabId"], 42);
+    assert_eq!(claim["params"]["session_id"], "s");
+    assert_eq!(claim["params"]["turn_id"], "t");
+
+    let detach = build_extension_wire_request(
+        BridgeProtocolMode::CodexCompat,
+        "w3c",
+        "detach",
+        &json!({"tabId": 42}),
+        "s",
+        "t",
+    );
+    assert_eq!(detach["method"], "detach");
+    assert_eq!(detach["params"]["tabId"], 42);
+
+    let session_tabs = build_extension_wire_request(
+        BridgeProtocolMode::CodexCompat,
+        "w3d",
+        "listSessionTabs",
+        &json!({}),
+        "s",
+        "t",
+    );
+    assert_eq!(session_tabs["method"], "getTabs");
+    assert_eq!(session_tabs["params"]["session_id"], "s");
 
     let close = build_extension_wire_request(
         BridgeProtocolMode::CodexCompat,
@@ -259,8 +296,47 @@ fn codex_compat_wire_requests_tabs_and_manifest_edge_cases() {
         "s",
         "t",
     );
-    assert_eq!(close["method"], "finalizeTabs");
-    assert_eq!(close["params"]["tabIds"][0], 42);
+    assert_eq!(close["method"], "executeCdp");
+    assert_eq!(close["params"]["target"]["tabId"], 42);
+    assert_eq!(close["params"]["method"], "Page.close");
+    assert_eq!(close["params"]["commandParams"], json!({}));
+    assert!(close["params"].get("params").is_none());
+
+    let finalize = build_extension_wire_request(
+        BridgeProtocolMode::CodexCompat,
+        "w4b",
+        "finalizeTabs",
+        &json!({"keep": [{"tabId": 99, "status": "handoff"}]}),
+        "s",
+        "t",
+    );
+    assert_eq!(finalize["method"], "finalizeTabs");
+    assert_eq!(finalize["params"]["keep"][0]["tabId"], 99);
+    assert_eq!(finalize["params"]["keep"][0]["status"], "handoff");
+    assert!(finalize["params"].get("tabIds").is_none());
+
+    let focus = build_extension_wire_request(
+        BridgeProtocolMode::CodexCompat,
+        "w4c",
+        "focusTab",
+        &json!({"tabId": 42}),
+        "s",
+        "t",
+    );
+    assert_eq!(focus["method"], "focusTab");
+    assert_eq!(focus["params"]["tabId"], 42);
+
+    let exec_timeout = build_extension_wire_request(
+        BridgeProtocolMode::CodexCompat,
+        "w4d",
+        "executeCdp",
+        &json!({"tabId": 42, "method": "Runtime.evaluate", "commandParams": {"expression": "1"}, "timeoutMs": 5000}),
+        "s",
+        "t",
+    );
+    assert_eq!(exec_timeout["params"]["commandParams"]["expression"], "1");
+    assert_eq!(exec_timeout["params"]["timeoutMs"], 5000);
+    assert!(exec_timeout["params"].get("params").is_none());
 
     let custom = build_extension_wire_request(
         BridgeProtocolMode::CodexCompat,
@@ -815,6 +891,27 @@ fn cdp_push_event_extraction_and_activate_tab_wire_translation() {
     assert_eq!(tid2, 77);
     assert_eq!(ev2["method"], "Page.loadEventFired");
 
+    // Codex extension onCDPEvent notification shape
+    let (tid3, ev3) = extract_cdp_push_event(&json!({
+        "jsonrpc": "2.0",
+        "method": "onCDPEvent",
+        "params": {
+            "source": { "tabId": 88 },
+            "method": "Network.responseReceived",
+            "params": { "requestId": "r1", "response": { "url": "https://example.com", "status": 200 } }
+        }
+    }))
+    .unwrap();
+    assert_eq!(tid3, 88);
+    assert_eq!(ev3["method"], "Network.responseReceived");
+    assert_eq!(ev3["params"]["requestId"], "r1");
+    assert!(extract_cdp_push_event(&json!({
+        "jsonrpc": "2.0",
+        "method": "onCDPEvent",
+        "params": { "source": {}, "method": "Page.loadEventFired" }
+    }))
+    .is_none());
+
     // activateTab wire translation in both Bifrost and CodexCompat modes
     let act_b = build_extension_wire_request(
         BridgeProtocolMode::Bifrost,
@@ -838,6 +935,8 @@ fn cdp_push_event_extraction_and_activate_tab_wire_translation() {
     assert_eq!(act_c["method"], "executeCdp");
     assert_eq!(act_c["params"]["target"]["tabId"], 12);
     assert_eq!(act_c["params"]["method"], "Page.bringToFront");
+    assert_eq!(act_c["params"]["commandParams"], json!({}));
+    assert!(act_c["params"].get("params").is_none());
 }
 
 #[tokio::test]
