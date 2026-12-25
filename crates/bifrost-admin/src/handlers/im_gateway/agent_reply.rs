@@ -146,6 +146,196 @@ pub(super) fn mime_type_for_image_path(path: &Path) -> Option<&'static str> {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum FollowUpContext {
+    Help,
+    Status,
+    Welcome,
+    TaskCompleted { failed: bool },
+    NormalReply,
+}
+
+pub(super) fn follow_up_suggestions(ctx: FollowUpContext) -> Vec<String> {
+    match ctx {
+        FollowUpContext::Help => vec![
+            "/status".to_string(),
+            "/model".to_string(),
+            "/resume".to_string(),
+        ],
+        FollowUpContext::Status => vec![
+            "/model".to_string(),
+            "/effort".to_string(),
+            "/resume".to_string(),
+        ],
+        FollowUpContext::Welcome => vec![
+            "/status".to_string(),
+            "/model".to_string(),
+            "/help".to_string(),
+        ],
+        FollowUpContext::TaskCompleted { failed: false } => vec![
+            "继续优化一下".to_string(),
+            "/status".to_string(),
+            "/resume new".to_string(),
+        ],
+        FollowUpContext::TaskCompleted { failed: true } => vec![
+            "分析失败原因并重试".to_string(),
+            "/status".to_string(),
+            "/help".to_string(),
+        ],
+        FollowUpContext::NormalReply => vec![
+            "继续展开说明".to_string(),
+            "/status".to_string(),
+            "/model".to_string(),
+        ],
+    }
+}
+
+/// Best-effort P2P follow-up suggestion bubbles (`push_follow_up`).
+/// Never runs for group chats or doc-comment replies and never blocks or fails
+/// the primary reply.
+pub(super) async fn push_feishu_follow_up_best_effort(
+    client: &ImProviderClient,
+    provider: &ImProviderConfig,
+    event: &ImEvent,
+    message_id: Option<&str>,
+    ctx: FollowUpContext,
+) {
+    if provider.provider_type != ImProviderType::Feishu {
+        return;
+    }
+    if event.source.chat_type.as_deref() == Some("group") || is_feishu_doc_comment_event(event) {
+        return;
+    }
+    let Some(msg_id) = message_id.map(str::trim).filter(|v| !v.is_empty()) else {
+        return;
+    };
+    if msg_id.starts_with("dry-run-") {
+        return;
+    }
+    let Some(feishu) = client.feishu() else {
+        return;
+    };
+    let suggestions = follow_up_suggestions(ctx);
+    if let Err(error) = feishu.push_follow_up(provider, msg_id, &suggestions).await {
+        debug!(
+            provider_id = %provider.id,
+            message_id = msg_id,
+            error = %error,
+            "best-effort Feishu push_follow_up failed; ignoring"
+        );
+    }
+}
+
+/// Check whether a Feishu group chat supports ephemeral cards (`chat_mode != "topic"`).
+/// When `fetch_chat_info` succeeds and reports `chat_mode == "topic"`, returns
+/// `false` so callers fall back directly to ordinary replies; when `fetch_chat_info`
+/// fails (e.g. missing optional `im:chat:readonly` scope), returns `true` so callers
+/// can still attempt ephemeral delivery and fall back gracefully on send error.
+pub(super) async fn feishu_group_allows_ephemeral(
+    feishu: &crate::im_gateway::feishu::FeishuProvider,
+    provider: &ImProviderConfig,
+    chat_id: &str,
+) -> bool {
+    match feishu.fetch_chat_info(provider, chat_id).await {
+        Ok(info) => info.supports_ephemeral(),
+        Err(error) => {
+            debug!(
+                provider_id = %provider.id,
+                chat_id,
+                error = %error,
+                "fetch_chat_info unavailable; attempting ephemeral card with fallback"
+            );
+            true
+        }
+    }
+}
+
+/// Send an ephemeral card visible only to the triggering user in Feishu groups
+/// (except pure `topic` groups), falling back to a normal reply in P2P chats,
+/// topic groups, non-Feishu providers, or when the ephemeral API fails.
+pub(super) async fn send_agent_ephemeral_or_reply(
+    client: &ImProviderClient,
+    provider: &ImProviderConfig,
+    event: &ImEvent,
+    reply_text: &str,
+    message_log_store: &Arc<ImMessageLogStore>,
+    follow_up_ctx: Option<FollowUpContext>,
+) -> Option<String> {
+    if provider.provider_type == ImProviderType::Feishu
+        && event.source.chat_type.as_deref() == Some("group")
+    {
+        if let (Some(feishu), Some(chat_id), Some(open_id)) = (
+            client.feishu(),
+            event
+                .source
+                .chat_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|v| !v.is_empty()),
+            event
+                .source
+                .user_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|v| !v.is_empty()),
+        ) {
+            if feishu_group_allows_ephemeral(&feishu, provider, chat_id).await {
+                let card = crate::im_gateway::feishu::build_markdown_card(reply_text);
+                match feishu
+                    .send_ephemeral_card(provider, chat_id, open_id, card)
+                    .await
+                {
+                    Ok(res) => {
+                        let _ = message_log_store.add(ImMessageLog {
+                            id: uuid_short(),
+                            provider_id: provider.id.clone(),
+                            direction: MessageDirection::Outbound,
+                            status: MessageStatus::Success,
+                            timestamp: now_ms(),
+                            target_id: Some(chat_id.to_string()),
+                            target_name: Some("Ephemeral Reply".to_string()),
+                            message_id: res.message_id.clone(),
+                            msg_type: Some("ephemeral_interactive".to_string()),
+                            content_preview: Some(truncate_str(reply_text, 200)),
+                            content: Some(reply_text.to_string()),
+                            trigger: Some("agent".to_string()),
+                            error: None,
+                            sender_open_id: Some(open_id.to_string()),
+                            event_id: Some(event.event_id.clone()),
+                            reaction_added: None,
+                        });
+                        return res.message_id;
+                    }
+                    Err(error) => {
+                        debug!(
+                            provider_id = %provider.id,
+                            chat_id,
+                            open_id,
+                            error = %error,
+                            "ephemeral reply failed; falling back to normal group reply"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    let message_id = send_agent_reply_from_work_dir(
+        client,
+        provider,
+        event,
+        reply_text,
+        message_log_store,
+        None,
+    )
+    .await;
+    if let Some(ctx) = follow_up_ctx {
+        push_feishu_follow_up_best_effort(client, provider, event, message_id.as_deref(), ctx)
+            .await;
+    }
+    message_id
+}
+
 /// Send an agent reply text via Feishu card and log the outbound message.
 ///
 /// Extracted helper to share between the main turn loop and session-free command fast path.
@@ -605,13 +795,68 @@ async fn send_agent_reply_with_title_and_base_dir(
         }
     };
 
-    let interactive_callback_card_id = event
-        .message
-        .as_ref()
-        .filter(|m| m.raw_type.as_deref() == Some("interactive_callback"))
-        .and_then(|m| m.parent_id.as_deref())
-        .map(str::trim)
-        .filter(|id| !id.is_empty());
+    let is_ephemeral_callback =
+        crate::im_gateway::feishu::card_action::is_ephemeral_card_callback_event(event);
+    let interactive_callback_card_id = (!is_ephemeral_callback)
+        .then(|| {
+            event
+                .message
+                .as_ref()
+                .filter(|m| m.raw_type.as_deref() == Some("interactive_callback"))
+                .and_then(|m| m.parent_id.as_deref())
+                .map(str::trim)
+                .filter(|id| !id.is_empty())
+        })
+        .flatten();
+
+    // Ephemeral card callbacks in groups already deleted the temporary card;
+    // deliver the command confirmation privately via ephemeral card as well
+    // (falling back to a normal reply if ephemeral is unavailable).
+    if is_ephemeral_callback
+        && matches!(card_kind, AgentReplyCardKind::Standard { .. })
+        && event.source.chat_type.as_deref() == Some("group")
+    {
+        if let (Some(feishu), Some(chat_id), Some(open_id)) = (
+            client.feishu(),
+            event
+                .source
+                .chat_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|v| !v.is_empty()),
+            event
+                .source
+                .user_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|v| !v.is_empty()),
+        ) {
+            if let Ok(res) = feishu
+                .send_ephemeral_card(provider, chat_id, open_id, card.clone())
+                .await
+            {
+                let _ = message_log_store.add(ImMessageLog {
+                    id: uuid_short(),
+                    provider_id: provider.id.clone(),
+                    direction: MessageDirection::Outbound,
+                    status: MessageStatus::Success,
+                    timestamp: now_ms(),
+                    target_id: Some(chat_id.to_string()),
+                    target_name: Some("Ephemeral Reply".to_string()),
+                    message_id: res.message_id.clone(),
+                    msg_type: Some("ephemeral_interactive".to_string()),
+                    content_preview: Some(truncate_str(&reply_text_for_card, 200)),
+                    content: Some(reply_text_for_card.clone()),
+                    trigger: Some("agent".to_string()),
+                    error: None,
+                    sender_open_id: Some(open_id.to_string()),
+                    event_id: Some(event.event_id.clone()),
+                    reaction_added: None,
+                });
+                return res.message_id;
+            }
+        }
+    }
 
     let thread_reply = event_thread_reply_context(event);
     let reply_in_thread = thread_reply.is_some();

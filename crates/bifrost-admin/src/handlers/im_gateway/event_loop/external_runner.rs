@@ -1393,6 +1393,16 @@ pub(super) async fn finish_external_runner_progress_and_notify(
         ctx.message_log_store,
     )
     .await;
+    push_feishu_follow_up_best_effort(
+        ctx.client,
+        ctx.provider,
+        ctx.event,
+        terminal_message_id.as_deref(),
+        FollowUpContext::TaskCompleted {
+            failed: finish.failed,
+        },
+    )
+    .await;
     if let (Some(message_id), Some(mut anchor)) = (terminal_message_id, finish.anchor) {
         anchor.message_id = message_id;
         let _ = ctx
@@ -1494,12 +1504,13 @@ pub(super) async fn run_external_cli_agent_chat(
             },
             ctx.provider.provider_type,
         );
-        send_agent_reply(
+        send_agent_ephemeral_or_reply(
             ctx.client,
             ctx.provider,
             ctx.event,
             &response,
             ctx.message_log_store,
+            Some(FollowUpContext::Help),
         )
         .await;
         finalize_current_feishu_thread_binding(
@@ -2042,27 +2053,45 @@ pub(super) async fn run_external_cli_agent_chat(
                                 .await
                             {
                                 Ok(())
-                            } else if is_feishu_thread {
-                                ctx.progress_registry
-                                    .start_feishu_replying_in_thread(
-                                        &input.session_key,
-                                        feishu,
-                                        ctx.provider.clone(),
-                                        progress_target.clone(),
-                                        &current_message,
-                                        current_event.source.message_id.as_deref(),
-                                    )
-                                    .await
-                                    .map(|_| ())
                             } else {
+                                let action_context = current_event
+                                    .source
+                                    .user_id
+                                    .as_deref()
+                                    .or(ctx.provider.owner_open_id.as_deref())
+                                    .map(str::trim)
+                                    .filter(|v| !v.is_empty())
+                                    .map(|user_id| {
+                                        let chat_type = if current_event.source.chat_type.as_deref()
+                                            == Some("group")
+                                        {
+                                            "group"
+                                        } else {
+                                            "p2p"
+                                        };
+                                        crate::im_gateway::progress_card::ProgressCardActionContext {
+                                            provider_id: ctx.provider.id.clone(),
+                                            chat_id: current_event
+                                                .source
+                                                .chat_id
+                                                .clone()
+                                                .unwrap_or_default(),
+                                            chat_type: chat_type.to_string(),
+                                            user_id: user_id.to_string(),
+                                            signing_secret: ctx.provider.secret_ref.clone(),
+                                            worker_task_id: None,
+                                        }
+                                    });
                                 ctx.progress_registry
-                                    .start_feishu_replying_to(
+                                    .start_feishu_with_action_context(
                                         &input.session_key,
                                         feishu,
                                         ctx.provider.clone(),
                                         progress_target.clone(),
                                         &current_message,
                                         current_event.source.message_id.as_deref(),
+                                        is_feishu_thread,
+                                        action_context,
                                     )
                                     .await
                                     .map(|_| ())
@@ -2690,6 +2719,7 @@ pub(super) async fn run_external_cli_agent_chat(
                     } else {
                         vec![result.response.trim().to_string()]
                     };
+                    let mut latest_reply_message_id: Option<String> = None;
                     for (idx, reply_text) in responses_to_send.iter().enumerate() {
                         let reply = if matches!(
                             delivery_mode,
@@ -2722,6 +2752,9 @@ pub(super) async fn run_external_cli_agent_chat(
                             )
                             .await
                         };
+                        if message_id.is_some() {
+                            latest_reply_message_id = message_id.clone();
+                        }
                         if let (Some(message_id), Some(mut anchor)) =
                             (message_id, terminal_anchor.clone())
                         {
@@ -2731,6 +2764,14 @@ pub(super) async fn run_external_cli_agent_chat(
                                 .upsert_feishu_message_anchor(&anchor, now_ms());
                         }
                     }
+                    push_feishu_follow_up_best_effort(
+                        ctx.client,
+                        ctx.provider,
+                        &current_event,
+                        latest_reply_message_id.as_deref(),
+                        FollowUpContext::NormalReply,
+                    )
+                    .await;
                 }
             }
             Err(error) => {
@@ -2807,7 +2848,7 @@ pub(super) async fn run_external_cli_agent_chat(
                     )
                     .await;
                 } else if is_manager_natural_chat {
-                    send_manager_natural_reply_from_work_dir(
+                    let err_msg_id = send_manager_natural_reply_from_work_dir(
                         ctx.client,
                         ctx.provider,
                         &current_event,
@@ -2816,13 +2857,30 @@ pub(super) async fn run_external_cli_agent_chat(
                         request.work_dir.as_deref(),
                     )
                     .await;
+                    push_feishu_follow_up_best_effort(
+                        ctx.client,
+                        ctx.provider,
+                        &current_event,
+                        err_msg_id.as_deref(),
+                        FollowUpContext::TaskCompleted { failed: true },
+                    )
+                    .await;
                 } else {
-                    send_agent_reply(
+                    let err_msg_id = send_agent_reply_from_work_dir(
                         ctx.client,
                         ctx.provider,
                         &current_event,
                         &reply,
                         ctx.message_log_store,
+                        request.work_dir.as_deref(),
+                    )
+                    .await;
+                    push_feishu_follow_up_best_effort(
+                        ctx.client,
+                        ctx.provider,
+                        &current_event,
+                        err_msg_id.as_deref(),
+                        FollowUpContext::TaskCompleted { failed: true },
                     )
                     .await;
                 }

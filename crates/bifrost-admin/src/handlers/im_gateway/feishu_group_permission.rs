@@ -4,6 +4,20 @@ use tracing::{error, info, warn};
 
 use super::*;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum FeishuGroupPermissionOutcome {
+    AlreadyComplete,
+    FreshlyGranted,
+    NoticeSent,
+    Pending,
+}
+
+impl FeishuGroupPermissionOutcome {
+    pub(super) fn is_completed(self) -> bool {
+        !matches!(self, Self::Pending)
+    }
+}
+
 pub(super) async fn handle_feishu_group_permission_check(
     client: &ImProviderClient,
     provider: &ImProviderConfig,
@@ -12,8 +26,28 @@ pub(super) async fn handle_feishu_group_permission_check(
     message_log_store: &Arc<ImMessageLogStore>,
     legacy_group: bool,
 ) -> bool {
+    handle_feishu_group_permission_check_detailed(
+        client,
+        provider,
+        event,
+        store,
+        message_log_store,
+        legacy_group,
+    )
+    .await
+    .is_completed()
+}
+
+pub(super) async fn handle_feishu_group_permission_check_detailed(
+    client: &ImProviderClient,
+    provider: &ImProviderConfig,
+    event: &ImEvent,
+    store: &Arc<crate::im_gateway::FeishuGroupPermissionStore>,
+    message_log_store: &Arc<ImMessageLogStore>,
+    legacy_group: bool,
+) -> FeishuGroupPermissionOutcome {
     if provider.provider_type != ImProviderType::Feishu {
-        return true;
+        return FeishuGroupPermissionOutcome::AlreadyComplete;
     }
     let Some(chat_id) = event
         .source
@@ -27,7 +61,7 @@ pub(super) async fn handle_feishu_group_permission_check(
             event_id = %event.event_id,
             "Feishu group permission check skipped because chat_id is missing"
         );
-        return true;
+        return FeishuGroupPermissionOutcome::AlreadyComplete;
     };
     let trigger_id = if legacy_group {
         "first-visible-message"
@@ -40,7 +74,7 @@ pub(super) async fn handle_feishu_group_permission_check(
         store.join_check_key(&provider.id, chat_id, &event.event_id)
     };
     match store.is_complete(&check_key) {
-        Ok(true) => return true,
+        Ok(true) => return FeishuGroupPermissionOutcome::AlreadyComplete,
         Ok(false) => {}
         Err(error) => {
             error!(
@@ -50,12 +84,16 @@ pub(super) async fn handle_feishu_group_permission_check(
                 error = %error,
                 "failed to read Feishu group permission check state"
             );
-            return legacy_group;
+            return if legacy_group {
+                FeishuGroupPermissionOutcome::AlreadyComplete
+            } else {
+                FeishuGroupPermissionOutcome::Pending
+            };
         }
     }
 
     let Some(feishu) = client.feishu() else {
-        return true;
+        return FeishuGroupPermissionOutcome::AlreadyComplete;
     };
     let scope_status = match feishu
         .scope_grant_status(
@@ -73,7 +111,11 @@ pub(super) async fn handle_feishu_group_permission_check(
                 error = %error,
                 "unable to determine Feishu group-message permission; leaving check pending"
             );
-            return legacy_group;
+            return if legacy_group {
+                FeishuGroupPermissionOutcome::AlreadyComplete
+            } else {
+                FeishuGroupPermissionOutcome::Pending
+            };
         }
     };
 
@@ -86,7 +128,11 @@ pub(super) async fn handle_feishu_group_permission_check(
                 error = %error,
                 "failed to persist granted Feishu group-message permission"
             );
-            return legacy_group;
+            return if legacy_group {
+                FeishuGroupPermissionOutcome::AlreadyComplete
+            } else {
+                FeishuGroupPermissionOutcome::Pending
+            };
         }
         if !legacy_group {
             let legacy_key = store.legacy_check_key(&provider.id, chat_id);
@@ -108,7 +154,7 @@ pub(super) async fn handle_feishu_group_permission_check(
             event_id = %event.event_id,
             "Feishu group-message permission is granted"
         );
-        return true;
+        return FeishuGroupPermissionOutcome::FreshlyGranted;
     }
 
     let app_id = provider.app_id.as_deref().unwrap_or_default().trim();
@@ -119,7 +165,11 @@ pub(super) async fn handle_feishu_group_permission_check(
             event_id = %event.event_id,
             "cannot build Feishu permission application link because app_id is empty"
         );
-        return legacy_group;
+        return if legacy_group {
+            FeishuGroupPermissionOutcome::AlreadyComplete
+        } else {
+            FeishuGroupPermissionOutcome::Pending
+        };
     }
     let stable_uuid = match store.mark_sending_notice(&check_key, &provider.id, chat_id, trigger_id)
     {
@@ -132,7 +182,11 @@ pub(super) async fn handle_feishu_group_permission_check(
                 error = %error,
                 "failed to persist pending Feishu permission notice"
             );
-            return legacy_group;
+            return if legacy_group {
+                FeishuGroupPermissionOutcome::AlreadyComplete
+            } else {
+                FeishuGroupPermissionOutcome::Pending
+            };
         }
     };
     let target = ImTarget {
@@ -184,7 +238,11 @@ pub(super) async fn handle_feishu_group_permission_check(
                     error = %error,
                     "Feishu permission notice was sent but completion state was not persisted"
                 );
-                return legacy_group;
+                return if legacy_group {
+                    FeishuGroupPermissionOutcome::AlreadyComplete
+                } else {
+                    FeishuGroupPermissionOutcome::Pending
+                };
             }
             if !legacy_group {
                 let legacy_key = store.legacy_check_key(&provider.id, chat_id);
@@ -212,7 +270,7 @@ pub(super) async fn handle_feishu_group_permission_check(
                 event_id = %event.event_id,
                 "sent Feishu group-message permission application notice"
             );
-            true
+            FeishuGroupPermissionOutcome::NoticeSent
         }
         Err(error) => {
             if let Err(store_error) = store.mark_notice_pending(&check_key, &error.to_string()) {
@@ -231,7 +289,11 @@ pub(super) async fn handle_feishu_group_permission_check(
                 error = %error,
                 "failed to send Feishu permission notice; leaving check pending"
             );
-            legacy_group
+            if legacy_group {
+                FeishuGroupPermissionOutcome::AlreadyComplete
+            } else {
+                FeishuGroupPermissionOutcome::Pending
+            }
         }
     }
 }

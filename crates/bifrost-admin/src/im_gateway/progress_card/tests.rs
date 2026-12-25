@@ -4911,3 +4911,84 @@ async fn streaming_session_updates_top_title_element_when_title_changes() {
 
     let _ = session;
 }
+
+#[test]
+fn progress_card_renders_quick_action_bar_for_running_worker_and_terminal_phases() {
+    let mut snapshot = ImAgentProgressSnapshot::new("s-actions", "跑测试");
+    snapshot.action_context = Some(ProgressCardActionContext {
+        provider_id: "feishu-main".to_string(),
+        chat_id: "oc_chat".to_string(),
+        chat_type: "p2p".to_string(),
+        user_id: "ou_owner".to_string(),
+        signing_secret: Some("app-secret".to_string()),
+        worker_task_id: None,
+    });
+
+    // Running normal session -> [⏹ 停止 (/stop), 📊 状态 (/status)]
+    let running_card = build_feishu_progress_card(&snapshot, true);
+    let actions = running_card["body"]["elements"]
+        .as_array()
+        .unwrap()
+        .last()
+        .expect("action bar");
+    assert_eq!(actions["element_id"], ACTIONS_ELEMENT_ID);
+    assert_eq!(actions["tag"], "column_set");
+    let cols = actions["columns"].as_array().unwrap();
+    assert_eq!(cols.len(), 2);
+    assert_eq!(
+        cols[0]["elements"][0]["behaviors"][0]["value"]["command"],
+        "/stop"
+    );
+    assert!(cols[0]["elements"][0]["behaviors"][0]["value"]["sig"]
+        .as_str()
+        .is_some_and(|s| s.len() == 32));
+    assert_eq!(
+        cols[1]["elements"][0]["behaviors"][0]["value"]["command"],
+        "/status"
+    );
+
+    // Running Worker session -> [⏹ 停止 (/task_stop wt_99), 📊 状态 (/status)]
+    snapshot.action_context.as_mut().unwrap().worker_task_id = Some("wt_99".to_string());
+    let worker_card = build_feishu_progress_card(&snapshot, true);
+    let worker_cols = worker_card["body"]["elements"]
+        .as_array()
+        .unwrap()
+        .last()
+        .unwrap()["columns"]
+        .as_array()
+        .unwrap();
+    assert_eq!(
+        worker_cols[0]["elements"][0]["behaviors"][0]["value"]["command"],
+        "/task_stop wt_99"
+    );
+
+    // Finished -> [🔄 切模型 (/model), 🧭 新会话 (/resume new)]
+    snapshot.phase = ImProgressPhase::Finished;
+    let finished_card = build_feishu_progress_card(&snapshot, false);
+    let finished_cols = finished_card["body"]["elements"]
+        .as_array()
+        .unwrap()
+        .last()
+        .unwrap()["columns"]
+        .as_array()
+        .unwrap();
+    assert_eq!(
+        finished_cols[0]["elements"][0]["behaviors"][0]["value"]["command"],
+        "/model"
+    );
+    assert_eq!(
+        finished_cols[1]["elements"][0]["behaviors"][0]["value"]["command"],
+        "/resume new"
+    );
+
+    // Compact card also carries the action bar
+    let compact_card = build_feishu_compact_progress_card(&snapshot, false);
+    assert_eq!(
+        compact_card["body"]["elements"]
+            .as_array()
+            .unwrap()
+            .last()
+            .unwrap()["element_id"],
+        ACTIONS_ELEMENT_ID
+    );
+}

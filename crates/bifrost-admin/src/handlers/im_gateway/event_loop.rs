@@ -443,6 +443,7 @@ pub(super) fn extract_worker_task_ids_from_text(text: &str) -> Vec<String> {
     ids
 }
 
+mod feishu_ux;
 mod message_context;
 use message_context::hydrate_quote;
 #[cfg(test)]
@@ -552,7 +553,7 @@ pub(super) async fn run_event_loop_with_options(
     route_store: Arc<ImRouteStore>,
     provider_store: Arc<ImProviderStore>,
     agent_config_store: Arc<ImAgentConfigStore>,
-    _schedule_store: Arc<ImScheduleStore>,
+    schedule_store: Arc<ImScheduleStore>,
     _scheduler: Arc<ImScheduler>,
     _target_store: Arc<ImTargetStore>,
     _connection_manager: Arc<ImConnectionManager>,
@@ -670,7 +671,7 @@ pub(super) async fn run_event_loop_with_options(
         if !inbound_open && session_mailboxes.is_empty() && recovered_session_events.is_empty() {
             break;
         }
-        let event = match recovered_session_events.pop_front() {
+        let mut event = match recovered_session_events.pop_front() {
             Some(event) => event,
             None if inbound_open => {
                 tokio::select! {
@@ -722,7 +723,7 @@ pub(super) async fn run_event_loop_with_options(
         }
 
         if event.event_type == crate::im_gateway::feishu_group_permission::BOT_JOINED_EVENT_TYPE {
-            let completed = handle_feishu_group_permission_check(
+            let outcome = handle_feishu_group_permission_check_detailed(
                 &client,
                 &provider,
                 &event,
@@ -731,9 +732,48 @@ pub(super) async fn run_event_loop_with_options(
                 false,
             )
             .await;
-            if completed {
+            if outcome == FeishuGroupPermissionOutcome::FreshlyGranted {
+                feishu_ux::send_feishu_group_onboarding_card(
+                    &client,
+                    &provider,
+                    &event,
+                    &group_context_store,
+                    &message_log_store,
+                )
+                .await;
+            }
+            if outcome.is_completed() {
                 pending_completion.complete();
             }
+            continue;
+        }
+
+        if event.event_type == crate::im_gateway::feishu::P2P_CHAT_ENTERED_EVENT_TYPE {
+            feishu_ux::handle_feishu_p2p_entered_event(
+                &client,
+                &provider,
+                &event,
+                &group_context_store,
+                &agent_config_store,
+                &external_cli_config_store,
+                &message_log_store,
+                options.manager_context.as_ref(),
+            )
+            .await;
+            pending_completion.complete();
+            continue;
+        }
+
+        if event.event_type == crate::im_gateway::feishu::GROUP_MEMBER_ADDED_EVENT_TYPE {
+            feishu_ux::handle_feishu_group_member_added_event(
+                &client,
+                &provider,
+                &event,
+                &group_context_store,
+                &message_log_store,
+            )
+            .await;
+            pending_completion.complete();
             continue;
         }
 
@@ -754,6 +794,9 @@ pub(super) async fn run_event_loop_with_options(
             continue;
         }
 
+        // P0-4: Refresh persistent `p2p_chat_id` cache and backfill `bot.menu` events.
+        feishu_ux::refresh_or_backfill_p2p_chat_id(&mut event, &provider, &group_context_store);
+
         // Deduplication: per Feishu docs, use message_id for idempotency
         // ("如有幂等需求请使用 message_id 去重，不要依赖 event_id").
         // Falls back to event_id for non-message events.
@@ -772,6 +815,52 @@ pub(super) async fn run_event_loop_with_options(
             } else {
                 pending_completion.complete();
             }
+            continue;
+        }
+
+        // P1-5: Deterministic reaction handling (hydrates true chat_id/chat_type,
+        // filters out non-bot messages, handles CrossMark/NO/PIN/THUMBSUP without LLM).
+        if event.event_type == crate::im_gateway::feishu::MESSAGE_REACTION_CREATED_EVENT_TYPE {
+            if !dedup_key.is_empty() {
+                dedup.record(&dedup_key);
+            }
+            feishu_ux::handle_feishu_reaction_event(
+                &client,
+                &provider,
+                &mut event,
+                &group_context_store,
+                &message_log_store,
+                &agent_session_manager,
+                &progress_registry,
+                options.manager_context.as_ref(),
+            )
+            .await;
+            pending_completion.complete();
+            continue;
+        }
+
+        // P0-3: Auto-delete ephemeral choice card once clicked.
+        feishu_ux::cleanup_ephemeral_card_if_needed(&client, &provider, &event).await;
+
+        // P0-1: Intercept `/task_stop <task_id>` from Worker progress card buttons.
+        if let Some(task_id) = event
+            .message
+            .as_ref()
+            .and_then(|msg| manager::parse_task_stop_command(&msg.text))
+        {
+            if !dedup_key.is_empty() {
+                dedup.record(&dedup_key);
+            }
+            feishu_ux::handle_task_stop_command(
+                &client,
+                &provider,
+                &event,
+                &task_id,
+                options.manager_context.as_ref(),
+                &message_log_store,
+            )
+            .await;
+            pending_completion.complete();
             continue;
         }
 
@@ -1346,6 +1435,21 @@ pub(super) async fn run_event_loop_with_options(
                             Some(provider.id.as_str()),
                         );
 
+                        if feishu_ux::handle_manager_quick_list_command(
+                            agent_message.trim(),
+                            &client,
+                            &provider,
+                            &event,
+                            options.manager_context.as_ref(),
+                            &schedule_store,
+                            &message_log_store,
+                        )
+                        .await
+                        {
+                            pending_completion.complete();
+                            continue;
+                        }
+
                         // ── Guide/Queue mode: check if session is busy ──
                         if agent_session_manager.is_session_active(&session_key) {
                             handle_busy_message(
@@ -1525,6 +1629,21 @@ pub(super) async fn run_event_loop_with_options(
                     &external_cli_config_store.load(),
                     Some(provider.id.as_str()),
                 );
+
+                if feishu_ux::handle_manager_quick_list_command(
+                    message_text.trim(),
+                    &client,
+                    &provider,
+                    &event,
+                    options.manager_context.as_ref(),
+                    &schedule_store,
+                    &message_log_store,
+                )
+                .await
+                {
+                    pending_completion.complete();
+                    continue;
+                }
 
                 // ── Guide/Queue mode: check if session is busy ──
                 if agent_session_manager.is_session_active(&session_key) {
