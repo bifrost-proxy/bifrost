@@ -5625,6 +5625,16 @@ mod coverage_boost {
             req.allow_work_dirs,
             vec![expected_work_dir.display().to_string()]
         );
+
+        let mut no_provider_req = sample_run_request();
+        no_provider_req.provider_id = None;
+        no_provider_req.work_dir = None;
+        no_provider_req.allow_work_dirs.clear();
+        apply_provider_work_dir_to_external_cli_request(&service, &mut no_provider_req);
+        assert_eq!(
+            no_provider_req.work_dir.as_ref(),
+            Some(&agent_config.resolve_work_dir())
+        );
     }
 
     #[test]
