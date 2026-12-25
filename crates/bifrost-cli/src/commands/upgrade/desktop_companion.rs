@@ -335,7 +335,6 @@ pub(super) fn macos_desktop_quit_args(app_path: &Path) -> Vec<std::ffi::OsString
     .collect()
 }
 
-#[cfg(any(target_os = "windows", test))]
 pub(super) fn windows_paths_match(left: &Path, right: &Path) -> bool {
     fn normalized(path: &Path) -> String {
         path.to_string_lossy()
@@ -431,10 +430,95 @@ pub(super) fn resolve_desktop_app_path(app_dir: &Path) -> PathBuf {
     }
 }
 
+pub(super) struct PreparedDesktopPackage {
+    path: PathBuf,
+    owned_temp_file: bool,
+}
+
+impl PreparedDesktopPackage {
+    pub(super) fn new(path: PathBuf, owned_temp_file: bool) -> Self {
+        Self {
+            path,
+            owned_temp_file,
+        }
+    }
+
+    pub(super) fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub(super) fn retain_if_pending_desktop_install(&mut self, data_dir: &Path) {
+        if crate::commands::app::desktop_pending_install_guard_is_active(data_dir) {
+            self.owned_temp_file = false;
+        }
+    }
+}
+
+pub(super) fn retain_prepared_desktop_package_if_pending(
+    prepared: Option<&mut PreparedDesktopPackage>,
+    succeeded: bool,
+) {
+    if !succeeded {
+        return;
+    }
+    if let (Some(pkg), Ok(data_dir)) = (prepared, get_bifrost_dir()) {
+        pkg.retain_if_pending_desktop_install(&data_dir);
+    }
+}
+
+impl Drop for PreparedDesktopPackage {
+    fn drop(&mut self) {
+        if self.owned_temp_file {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
+}
+
+pub(super) fn prepare_desktop_package_before_cli_mutation(
+    target_version: &str,
+    behavior: UpgradeBehavior,
+    runtime_is_desktop_owned: bool,
+) -> Result<Option<PreparedDesktopPackage>, BifrostError> {
+    if !runtime_is_desktop_owned || !behavior.update_desktop_app {
+        return Ok(None);
+    }
+    let Some(app_path) = installed_desktop_app_path() else {
+        return Ok(None);
+    };
+    if crate::commands::app::installed_desktop_app_is_target_version(&app_path, target_version) {
+        return Ok(None);
+    }
+    if env::var_os("BIFROST_APP_UPGRADE_TEST_PACKAGE").is_some() {
+        return Ok(None);
+    }
+    let desktop_process_running = installed_desktop_app_is_running(&app_path);
+    let webview_origin = env_flag(WEBVIEW_UPGRADE_ORIGIN_ENV);
+    let mode = desktop_companion_mode(
+        cfg!(any(target_os = "macos", target_os = "windows")),
+        desktop_process_running,
+        webview_origin,
+    );
+    let (path, owned) = crate::commands::app::download_desktop_package_for_companion(
+        target_version,
+        mode.progress_source(),
+    )?;
+    Ok(Some(PreparedDesktopPackage::new(path, owned)))
+}
+
+#[cfg(test)]
 pub(super) fn post_upgrade_desktop_app_args(
     target_version: &str,
     app_dir: Option<&Path>,
     mode: DesktopCompanionMode,
+) -> Vec<String> {
+    post_upgrade_desktop_app_args_with_package(target_version, app_dir, mode, None)
+}
+
+pub(super) fn post_upgrade_desktop_app_args_with_package(
+    target_version: &str,
+    app_dir: Option<&Path>,
+    mode: DesktopCompanionMode,
+    package_path: Option<&Path>,
 ) -> Vec<String> {
     let mut args = vec![
         "app".to_string(),
@@ -445,6 +529,10 @@ pub(super) fn post_upgrade_desktop_app_args(
         "--version".to_string(),
         target_version.to_string(),
     ];
+    if let Some(package) = package_path {
+        args.push("--package".to_string());
+        args.push(package.to_string_lossy().into_owned());
+    }
     if let Some(app_dir) = app_dir {
         args.push("--app-dir".to_string());
         args.push(app_dir.to_string_lossy().into_owned());
@@ -489,8 +577,9 @@ pub(super) fn report_desktop_app_update_best_effort(result: Result<(), BifrostEr
 }
 
 // Same schema consumed by Desktop's upgrade_handoff module. Terminal-driven
-// upgrades need this marker too: a normal App launch otherwise loses both the
-// original owner and a non-default port during the shutdown gap.
+// and detached CLI-delegated upgrades need this marker too: a normal App launch
+// otherwise loses both the original owner and a non-default port during the
+// shutdown gap, and also needs the pinned target_version for terminal progress.
 #[cfg(any(test, target_os = "macos", target_os = "windows"))]
 pub(super) fn caller_managed_relaunch_marker(
     runtime: &RuntimeInfo,
@@ -511,6 +600,48 @@ pub(super) fn caller_managed_relaunch_marker(
     })
 }
 
+/// Write `desktop-upgrade-relaunch.json` before shutting down a running Desktop
+/// shell from `bifrost app upgrade`, unless an outer caller (such as
+/// `desktop_companion`) has already persisted a handoff marker.
+pub(crate) fn write_relaunch_marker_for_running_desktop(
+    data_dir: &Path,
+    app_path: &Path,
+    target_version: &str,
+) -> Result<Option<String>, BifrostError> {
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    {
+        let marker_path = data_dir.join("desktop-upgrade-relaunch.json");
+        if marker_path.is_file() {
+            return Ok(None);
+        }
+        let live_runtime = read_runtime_info().filter(|runtime| {
+            crate::process::discover_bifrost_runtime(runtime.port)
+                .is_some_and(|observed| observed.pid == runtime.pid)
+        });
+        let Some(runtime) = live_runtime else {
+            return Ok(None);
+        };
+        let app_pid = running_desktop_shell_process(app_path).map_or(0, |(pid, _)| pid);
+        let payload =
+            caller_managed_relaunch_marker(&runtime, app_pid, app_path, target_version).to_string();
+        fs::create_dir_all(data_dir).map_err(BifrostError::Io)?;
+        fs::write(&marker_path, &payload).map_err(BifrostError::Io)?;
+        Ok(Some(payload))
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        let _ = (data_dir, app_path, target_version);
+        Ok(None)
+    }
+}
+
+pub(crate) fn cleanup_relaunch_marker_if_unchanged(data_dir: &Path, expected_payload: &str) {
+    let path = data_dir.join("desktop-upgrade-relaunch.json");
+    if fs::read_to_string(&path).ok().as_deref() == Some(expected_payload) {
+        let _ = fs::remove_file(path);
+    }
+}
+
 #[cfg(test)]
 pub(super) fn update_desktop_app_after_upgrade(
     executable: &Path,
@@ -519,10 +650,20 @@ pub(super) fn update_desktop_app_after_upgrade(
     update_desktop_app_with_runtime(executable, target_version, None)
 }
 
+#[cfg(test)]
 pub(super) fn update_desktop_app_with_runtime(
     executable: &Path,
     target_version: &str,
     runtime_snapshot: Option<RuntimeInfo>,
+) -> Result<(), BifrostError> {
+    update_desktop_app_with_runtime_and_package(executable, target_version, runtime_snapshot, None)
+}
+
+pub(super) fn update_desktop_app_with_runtime_and_package(
+    executable: &Path,
+    target_version: &str,
+    runtime_snapshot: Option<RuntimeInfo>,
+    prepared_package: Option<&Path>,
 ) -> Result<(), BifrostError> {
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     let _ = &runtime_snapshot;
@@ -564,6 +705,25 @@ pub(super) fn update_desktop_app_with_runtime(
     );
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     let desktop_was_shut_down = false;
+
+    // Never shut down a running Desktop app before its installer package is
+    // already staged locally: a download failure must leave the running Desktop
+    // untouched instead of tearing down the active proxy mid-flight.
+    let downloaded_package = if desktop_was_shut_down
+        && prepared_package.is_none()
+        && env::var_os("BIFROST_APP_UPGRADE_TEST_PACKAGE").is_none()
+    {
+        let (path, owned) = crate::commands::app::download_desktop_package_for_companion(
+            target_version,
+            mode.progress_source(),
+        )?;
+        Some(PreparedDesktopPackage::new(path, owned))
+    } else {
+        None
+    };
+    let effective_package =
+        prepared_package.or_else(|| downloaded_package.as_ref().map(|p| p.path()));
+
     #[cfg(any(target_os = "macos", target_os = "windows"))]
     let relaunch_snapshot = if mode == DesktopCompanionMode::CallerManaged {
         runtime_snapshot
@@ -602,7 +762,12 @@ pub(super) fn update_desktop_app_with_runtime(
             )
         })?;
     }
-    let args = post_upgrade_desktop_app_args(target_version, app_path.parent(), mode);
+    let args = post_upgrade_desktop_app_args_with_package(
+        target_version,
+        app_path.parent(),
+        mode,
+        effective_package,
+    );
     let environment = desktop_companion_environment(mode);
     let parent_lock_data_dir = get_bifrost_dir().map_err(|error| {
         restore_desktop_after_failed_companion(
@@ -715,14 +880,63 @@ pub(super) fn finish_already_latest_upgrade_steps(
     )
 }
 
+#[cfg(test)]
 pub(super) fn finish_installed_upgrade(
     restart_executable: &Path,
     latest_version: &str,
     behavior: UpgradeBehavior,
 ) -> Result<(), BifrostError> {
+    finish_installed_upgrade_with_package(restart_executable, latest_version, behavior, None)
+}
+
+pub(super) fn finalize_installed_cli_upgrade(
+    restart_executable: &Path,
+    target_version: &str,
+    behavior: UpgradeBehavior,
+    is_node_package_manager: bool,
+    runtime_is_desktop_owned: bool,
+    finish: impl FnOnce() -> Result<(), BifrostError>,
+) -> Result<(), BifrostError> {
+    let preserve_cli_rollback = runtime_is_desktop_owned
+        && !behavior.restart_proxy
+        && behavior.update_desktop_app
+        && behavior.require_desktop_app_update
+        && !is_node_package_manager;
+    if is_node_package_manager {
+        verify_installed_cli_target_version(restart_executable, target_version)?;
+    } else if preserve_cli_rollback {
+        verify_installed_cli_target_version_keeping_backup(restart_executable, target_version)?;
+    } else {
+        verify_installed_cli_target_version_or_restore(restart_executable, target_version)?;
+    }
+    install_skills_after_upgrade_best_effort(restart_executable);
+    let finish_result = finish();
+    if preserve_cli_rollback {
+        if finish_result.is_ok() {
+            cleanup_binary_backup(restart_executable);
+        } else {
+            restore_binary_backup_best_effort(restart_executable);
+        }
+    }
+    finish_result
+}
+
+pub(super) fn finish_installed_upgrade_with_package(
+    restart_executable: &Path,
+    latest_version: &str,
+    behavior: UpgradeBehavior,
+    prepared_package: Option<&Path>,
+) -> Result<(), BifrostError> {
     finish_installed_upgrade_steps(
         behavior,
-        || update_desktop_companion(restart_executable, latest_version, behavior),
+        || {
+            update_desktop_companion_with_package(
+                restart_executable,
+                latest_version,
+                behavior,
+                prepared_package,
+            )
+        },
         || maybe_restart_running_proxy(restart_executable),
     )
 }

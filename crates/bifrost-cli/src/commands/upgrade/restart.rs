@@ -1361,6 +1361,15 @@ pub(super) fn update_desktop_companion(
     target_version: &str,
     behavior: UpgradeBehavior,
 ) -> Result<(), BifrostError> {
+    update_desktop_companion_with_package(executable, target_version, behavior, None)
+}
+
+pub(super) fn update_desktop_companion_with_package(
+    executable: &Path,
+    target_version: &str,
+    behavior: UpgradeBehavior,
+    prepared_package: Option<&Path>,
+) -> Result<(), BifrostError> {
     // Capture the verified restarted owner once. If it exits after this point,
     // its explicit CLI handoff must still prevent Desktop from taking over.
     let runtime = behavior
@@ -1370,7 +1379,12 @@ pub(super) fn update_desktop_companion(
     if !behavior.update_desktop_app {
         return Ok(());
     }
-    let result = update_desktop_app_with_runtime(executable, target_version, runtime);
+    let result = update_desktop_app_with_runtime_and_package(
+        executable,
+        target_version,
+        runtime,
+        prepared_package,
+    );
     if behavior.require_desktop_app_update {
         result
     } else {

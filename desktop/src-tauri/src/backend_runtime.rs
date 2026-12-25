@@ -366,10 +366,14 @@ fn clear_backend_unavailable_if_healthy_guarded(
         {
             return false;
         }
-        write_desktop_upgrade_terminal_progress(
+        write_desktop_upgrade_terminal_progress_with_target(
             &state.data_dir,
             UpgradePhase::Completed,
             "Desktop app and core update complete",
+            marker
+                .target_version
+                .as_deref()
+                .or(Some(identity.version.as_str())),
             None,
         );
         clear_upgrade_relaunch_marker(&state.data_dir);
@@ -540,6 +544,9 @@ pub(super) fn start_desktop_backend_now(
         .map_err(|_| "failed to read desktop expected proxy port".to_string())?;
 
     let upgrade_relaunch = refresh_upgrade_relaunch(&state);
+    let cleared_handoff_target_version = upgrade_relaunch
+        .as_ref()
+        .and_then(|marker| marker.target_version.clone());
     let (effective_preferred_port, upgrade_relaunch, cleared_cli_handoff) =
         resolve_backend_start_handoff(&state.data_dir, reason, preferred_port, upgrade_relaunch);
     if cleared_cli_handoff {
@@ -578,13 +585,19 @@ pub(super) fn start_desktop_backend_now(
                 format!("desktop backend start succeeded; active_port={port} reason={reason}"),
             );
             if let Some(marker) = upgrade_relaunch.as_ref() {
+                let marker_target = marker
+                    .pending_install
+                    .as_ref()
+                    .map(|pending| pending.target_version.as_str())
+                    .or(marker.target_version.as_deref());
                 if let Some(error) =
                     deferred_desktop_install_version_error(marker, env!("CARGO_PKG_VERSION"))
                 {
-                    write_desktop_upgrade_terminal_progress(
+                    write_desktop_upgrade_terminal_progress_with_target(
                         &state.data_dir,
                         UpgradePhase::Failed,
                         "Desktop app restarted but version verification failed",
+                        marker_target,
                         Some(error.clone()),
                     );
                     append_desktop_bootstrap_log(&state.data_dir, error);
@@ -600,10 +613,11 @@ pub(super) fn start_desktop_backend_now(
                         );
                     }
                 } else {
-                    write_desktop_upgrade_terminal_progress(
+                    write_desktop_upgrade_terminal_progress_with_target(
                         &state.data_dir,
                         UpgradePhase::Completed,
                         "Desktop app and core update complete",
+                        marker_target.or(Some(env!("CARGO_PKG_VERSION"))),
                         None,
                     );
                 }
@@ -616,10 +630,13 @@ pub(super) fn start_desktop_backend_now(
                     "desktop upgrade relaunch marker cleared after managed backend start",
                 );
             } else if cleared_cli_handoff {
-                write_desktop_upgrade_terminal_progress(
+                write_desktop_upgrade_terminal_progress_with_target(
                     &state.data_dir,
                     UpgradePhase::Completed,
                     "Desktop app and core update complete",
+                    cleared_handoff_target_version
+                        .as_deref()
+                        .or(Some(env!("CARGO_PKG_VERSION"))),
                     None,
                 );
             }
@@ -630,10 +647,16 @@ pub(super) fn start_desktop_backend_now(
         Err(error) => {
             let message = error.to_string();
             if let Some(marker) = upgrade_relaunch.as_ref() {
-                write_desktop_upgrade_terminal_progress(
+                let marker_target = marker
+                    .pending_install
+                    .as_ref()
+                    .map(|pending| pending.target_version.as_str())
+                    .or(marker.target_version.as_deref());
+                write_desktop_upgrade_terminal_progress_with_target(
                     &state.data_dir,
                     UpgradePhase::Failed,
                     "Desktop app updated but the new core failed to start",
+                    marker_target,
                     Some(message.clone()),
                 );
                 if marker.rollback.is_some() {

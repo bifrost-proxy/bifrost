@@ -24,7 +24,36 @@ use serde::{Deserialize, Serialize};
 pub const PROGRESS_FILE_NAME: &str = "upgrade-progress.json";
 
 const DESKTOP_UPGRADE_ORIGIN_PREFIX: &str = ".desktop-upgrade-origin-";
+const DETACHED_UPGRADE_EXEC_PREFIX: &str = ".detached-upgrade-exec-";
 const DESKTOP_UPGRADE_ORIGIN_MAX_AGE_SECS: i64 = 30;
+
+/// One-time execution token passed from Admin to its detached upgrade child so
+/// the detached updater proves it was already launched outside the caller's
+/// worker process tree and does not recursively delegate back to Admin.
+pub const DETACHED_UPGRADE_EXEC_TOKEN_ENV: &str = "BIFROST_DETACHED_UPGRADE_EXEC_TOKEN_INTERNAL";
+
+/// Internal marker indicating that a detached CLI-delegated desktop updater
+/// owns shutting down, replacing, and relaunching Desktop without waiting for a
+/// WebView poll loop.
+pub const DETACHED_DESKTOP_UPGRADE_ENV: &str = "BIFROST_DETACHED_DESKTOP_UPGRADE_INTERNAL";
+
+/// Authoritative initiator of a desktop-channel Admin upgrade request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DesktopUpgradeOriginKind {
+    /// Triggered by the live Tauri WebView which polls progress and invokes
+    /// `restart_desktop_after_update`.
+    Webview,
+    /// Delegated by a local CLI process running inside the Bifrost process tree
+    /// where no WebView polling loop may be active.
+    DetachedCli,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct DesktopUpgradeOriginRecord {
+    issued_at: String,
+    kind: DesktopUpgradeOriginKind,
+}
 
 /// Default staleness threshold (seconds). An active progress whose `updated_at`
 /// is older than this is considered an abandoned/crashed upgrade.
@@ -256,70 +285,152 @@ pub fn clear_progress(data_dir: &Path) {
 /// Issue a short-lived, one-time credential proving that a desktop Tauri
 /// command initiated the next Admin upgrade request.
 pub fn issue_desktop_upgrade_origin_token(data_dir: &Path) -> std::io::Result<String> {
+    issue_desktop_upgrade_origin_token_with_kind(data_dir, DesktopUpgradeOriginKind::Webview)
+}
+
+/// Issue a short-lived, one-time credential proving that a local CLI process
+/// with data-dir write authority delegated a desktop-owned upgrade to Admin
+/// without an active WebView polling loop.
+pub fn issue_detached_desktop_upgrade_origin_token(data_dir: &Path) -> std::io::Result<String> {
+    issue_desktop_upgrade_origin_token_with_kind(data_dir, DesktopUpgradeOriginKind::DetachedCli)
+}
+
+fn issue_desktop_upgrade_origin_token_with_kind(
+    data_dir: &Path,
+    kind: DesktopUpgradeOriginKind,
+) -> std::io::Result<String> {
     std::fs::create_dir_all(data_dir)?;
-    clear_expired_desktop_upgrade_origin_tokens(data_dir);
+    clear_expired_scoped_tokens(data_dir, DESKTOP_UPGRADE_ORIGIN_PREFIX);
 
     let token = uuid::Uuid::new_v4().to_string();
-    let path = desktop_upgrade_origin_token_path(data_dir, &token);
-    let mut options = OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    options.mode(0o600);
-    let mut file = options.open(path)?;
-    file.write_all(Utc::now().to_rfc3339().as_bytes())?;
-    file.sync_all()?;
+    let path = scoped_token_path(data_dir, DESKTOP_UPGRADE_ORIGIN_PREFIX, &token);
+    let payload = match kind {
+        DesktopUpgradeOriginKind::Webview => Utc::now().to_rfc3339(),
+        DesktopUpgradeOriginKind::DetachedCli => {
+            serde_json::to_string(&DesktopUpgradeOriginRecord {
+                issued_at: Utc::now().to_rfc3339(),
+                kind,
+            })
+            .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?
+        }
+    };
+    write_one_time_token_file(&path, payload.as_bytes())?;
     Ok(token)
 }
 
 /// Atomically consume a desktop-issued origin credential. Invalid, expired,
 /// or already-consumed credentials are rejected.
 pub fn consume_desktop_upgrade_origin_token(data_dir: &Path, token: &str) -> bool {
-    let Ok(token) = uuid::Uuid::parse_str(token) else {
-        return false;
-    };
-    let token = token.to_string();
-    let path = desktop_upgrade_origin_token_path(data_dir, &token);
+    consume_desktop_upgrade_origin_token_kind(data_dir, token).is_some()
+}
+
+/// Atomically consume a desktop origin credential and return its verified
+/// initiator kind. Plain RFC3339 payloads remain accepted as `Webview` for
+/// backwards compatibility with existing Desktop releases and tests.
+pub fn consume_desktop_upgrade_origin_token_kind(
+    data_dir: &Path,
+    token: &str,
+) -> Option<DesktopUpgradeOriginKind> {
+    let content = consume_scoped_token_content(data_dir, DESKTOP_UPGRADE_ORIGIN_PREFIX, token)?;
+    parse_desktop_upgrade_origin_payload(&content)
+}
+
+/// Issue a short-lived, one-time execution token for a detached upgrade child
+/// spawned by Admin.
+pub fn issue_detached_upgrade_exec_token(data_dir: &Path) -> std::io::Result<String> {
+    std::fs::create_dir_all(data_dir)?;
+    clear_expired_scoped_tokens(data_dir, DETACHED_UPGRADE_EXEC_PREFIX);
+
+    let token = uuid::Uuid::new_v4().to_string();
+    let path = scoped_token_path(data_dir, DETACHED_UPGRADE_EXEC_PREFIX, &token);
+    write_one_time_token_file(&path, Utc::now().to_rfc3339().as_bytes())?;
+    Ok(token)
+}
+
+/// Atomically consume an Admin-issued detached upgrade execution token.
+pub fn consume_detached_upgrade_exec_token(data_dir: &Path, token: &str) -> bool {
+    consume_scoped_token_content(data_dir, DETACHED_UPGRADE_EXEC_PREFIX, token)
+        .and_then(|content| parse_token_timestamp_fresh(&content).then_some(()))
+        .is_some()
+}
+
+fn write_one_time_token_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    options.mode(0o600);
+    let mut file = options.open(path)?;
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    Ok(())
+}
+
+fn consume_scoped_token_content(data_dir: &Path, prefix: &str, token: &str) -> Option<String> {
+    let token = uuid::Uuid::parse_str(token).ok()?.to_string();
+    let path = scoped_token_path(data_dir, prefix, &token);
     let claimed = path.with_extension(format!("claimed-{}", uuid::Uuid::new_v4()));
     if std::fs::rename(&path, &claimed).is_err() {
-        return false;
+        return None;
     }
 
     let content = std::fs::read_to_string(&claimed);
     let _ = std::fs::remove_file(&claimed);
-    let Ok(content) = content else {
-        return false;
-    };
-    let Ok(issued_at) = chrono::DateTime::parse_from_rfc3339(content.trim()) else {
-        return false;
-    };
-    let age = Utc::now().signed_duration_since(issued_at.with_timezone(&Utc));
-    (0..=DESKTOP_UPGRADE_ORIGIN_MAX_AGE_SECS).contains(&age.num_seconds())
+    content.ok()
 }
 
+fn parse_token_timestamp_fresh(raw: &str) -> bool {
+    chrono::DateTime::parse_from_rfc3339(raw.trim())
+        .ok()
+        .is_some_and(|issued_at| {
+            let age = Utc::now().signed_duration_since(issued_at.with_timezone(&Utc));
+            (0..=DESKTOP_UPGRADE_ORIGIN_MAX_AGE_SECS).contains(&age.num_seconds())
+        })
+}
+
+fn parse_desktop_upgrade_origin_payload(content: &str) -> Option<DesktopUpgradeOriginKind> {
+    let trimmed = content.trim();
+    if let Ok(record) = serde_json::from_str::<DesktopUpgradeOriginRecord>(trimmed) {
+        return parse_token_timestamp_fresh(&record.issued_at).then_some(record.kind);
+    }
+    parse_token_timestamp_fresh(trimmed).then_some(DesktopUpgradeOriginKind::Webview)
+}
+
+fn scoped_token_path(data_dir: &Path, prefix: &str, token: &str) -> PathBuf {
+    data_dir.join(format!("{prefix}{token}.json"))
+}
+
+#[cfg(test)]
 fn desktop_upgrade_origin_token_path(data_dir: &Path, token: &str) -> PathBuf {
-    data_dir.join(format!("{DESKTOP_UPGRADE_ORIGIN_PREFIX}{token}.json"))
+    scoped_token_path(data_dir, DESKTOP_UPGRADE_ORIGIN_PREFIX, token)
 }
 
-fn clear_expired_desktop_upgrade_origin_tokens(data_dir: &Path) {
+fn clear_expired_scoped_tokens(data_dir: &Path, prefix: &str) {
     let Ok(entries) = std::fs::read_dir(data_dir) else {
         return;
     };
     for entry in entries.flatten() {
         let name = entry.file_name();
         let name = name.to_string_lossy();
-        if name.starts_with(DESKTOP_UPGRADE_ORIGIN_PREFIX) && name.ends_with(".json") {
+        if name.starts_with(prefix) && name.ends_with(".json") {
             let valid = std::fs::read_to_string(entry.path())
                 .ok()
-                .and_then(|value| chrono::DateTime::parse_from_rfc3339(value.trim()).ok())
-                .is_some_and(|issued_at| {
-                    let age = Utc::now().signed_duration_since(issued_at.with_timezone(&Utc));
-                    (0..=DESKTOP_UPGRADE_ORIGIN_MAX_AGE_SECS).contains(&age.num_seconds())
+                .is_some_and(|value| {
+                    if prefix == DESKTOP_UPGRADE_ORIGIN_PREFIX {
+                        parse_desktop_upgrade_origin_payload(&value).is_some()
+                    } else {
+                        parse_token_timestamp_fresh(&value)
+                    }
                 });
             if !valid {
                 let _ = std::fs::remove_file(entry.path());
             }
         }
     }
+}
+
+#[cfg(test)]
+fn clear_expired_desktop_upgrade_origin_tokens(data_dir: &Path) {
+    clear_expired_scoped_tokens(data_dir, DESKTOP_UPGRADE_ORIGIN_PREFIX);
 }
 
 /// True when an active progress has not advanced within `max_age_secs`,
@@ -462,8 +573,56 @@ mod tests {
             &dir,
             "not-a-valid-token"
         ));
-        assert!(consume_desktop_upgrade_origin_token(&dir, &token));
-        assert!(!consume_desktop_upgrade_origin_token(&dir, &token));
+        assert_eq!(
+            consume_desktop_upgrade_origin_token_kind(&dir, &token),
+            Some(DesktopUpgradeOriginKind::Webview)
+        );
+        assert_eq!(
+            consume_desktop_upgrade_origin_token_kind(&dir, &token),
+            None
+        );
+
+        let detached = issue_detached_desktop_upgrade_origin_token(&dir)
+            .expect("issue detached desktop origin token");
+        assert_eq!(
+            consume_desktop_upgrade_origin_token_kind(&dir, &detached),
+            Some(DesktopUpgradeOriginKind::DetachedCli)
+        );
+        assert_eq!(
+            consume_desktop_upgrade_origin_token_kind(&dir, &detached),
+            None
+        );
+
+        let exec_token = issue_detached_upgrade_exec_token(&dir).expect("issue detached exec");
+        assert!(consume_detached_upgrade_exec_token(&dir, &exec_token));
+        assert!(!consume_detached_upgrade_exec_token(&dir, &exec_token));
+        assert!(!consume_detached_upgrade_exec_token(&dir, "not-a-uuid"));
+
+        let stale_exec = uuid::Uuid::new_v4().to_string();
+        let stale_exec_path = scoped_token_path(&dir, DETACHED_UPGRADE_EXEC_PREFIX, &stale_exec);
+        std::fs::write(
+            &stale_exec_path,
+            (Utc::now() - chrono::Duration::seconds(60)).to_rfc3339(),
+        )
+        .expect("write expired exec token");
+        clear_expired_scoped_tokens(&dir, DETACHED_UPGRADE_EXEC_PREFIX);
+        assert!(!stale_exec_path.exists());
+
+        let stale_detached = uuid::Uuid::new_v4().to_string();
+        let stale_detached_path = desktop_upgrade_origin_token_path(&dir, &stale_detached);
+        std::fs::write(
+            &stale_detached_path,
+            serde_json::to_string(&DesktopUpgradeOriginRecord {
+                issued_at: (Utc::now() - chrono::Duration::seconds(60)).to_rfc3339(),
+                kind: DesktopUpgradeOriginKind::DetachedCli,
+            })
+            .expect("serialize stale detached record"),
+        )
+        .expect("write stale detached origin token");
+        assert_eq!(
+            consume_desktop_upgrade_origin_token_kind(&dir, &stale_detached),
+            None
+        );
         std::fs::remove_dir_all(&dir).ok();
     }
 

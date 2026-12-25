@@ -1050,18 +1050,70 @@ impl Drop for SystemProxyRestoreGuard {
             wait_elapsed_ms = lock_started_at.elapsed().as_millis() as u64,
             "acquired_system_proxy_lock in restore guard"
         );
-        if let Err(e) = restore_runtime_owned_system_proxy(&mut manager, &self.bifrost_dir) {
-            eprintln!("Failed to restore system proxy: {}", e);
-            tracing::warn!(
-                target: "bifrost_cli::shutdown",
-                error = %e,
-                "system proxy restore guard failed to restore proxy"
-            );
-        } else {
+        let restore_result = restore_runtime_owned_system_proxy(&mut manager, &self.bifrost_dir);
+        handle_shutdown_system_proxy_restore_outcome(
+            restore_result,
+            || manager.read_managed_ownership(),
+            None,
+            "restore guard",
+            None,
+        );
+    }
+}
+
+fn handle_shutdown_system_proxy_restore_outcome<T: std::fmt::Debug, F>(
+    result: bifrost_core::Result<T>,
+    read_ownership: F,
+    enabled_flag: Option<&AtomicBool>,
+    context: &'static str,
+    elapsed_ms: Option<u64>,
+) -> bool
+where
+    F: FnOnce() -> bifrost_core::Result<Option<bifrost_core::ManagedSystemProxyOwnership>>,
+{
+    match result {
+        Ok(transition) => {
+            if let Some(flag) = enabled_flag {
+                flag.store(false, Ordering::Release);
+            }
             tracing::info!(
                 target: "bifrost_cli::shutdown",
-                "system proxy restore guard finished with ownership fencing"
+                context,
+                ?elapsed_ms,
+                ?transition,
+                "system proxy shutdown ownership check completed"
             );
+            true
+        }
+        Err(error)
+            if error.is_incomplete_system_proxy_restore()
+                && matches!(read_ownership(), Ok(None)) =>
+        {
+            if let Some(flag) = enabled_flag {
+                flag.store(false, Ordering::Release);
+            }
+            eprintln!(
+                "Warning: System proxy routing disabled with incomplete dormant endpoint restoration during shutdown: {error}"
+            );
+            tracing::warn!(
+                target: "bifrost_cli::shutdown",
+                context,
+                error = %error,
+                ?elapsed_ms,
+                "system proxy routing disabled and active lease retired with incomplete dormant endpoint restoration"
+            );
+            true
+        }
+        Err(error) => {
+            eprintln!("Failed to restore system proxy during shutdown: {error}");
+            tracing::warn!(
+                target: "bifrost_cli::shutdown",
+                context,
+                error = %error,
+                ?elapsed_ms,
+                "failed to restore system proxy"
+            );
+            false
         }
     }
 }
@@ -1170,28 +1222,14 @@ async fn restore_system_proxy_on_shutdown(
         wait_elapsed_ms = lock_started_at.elapsed().as_millis() as u64,
         "acquired_system_proxy_lock"
     );
-    match restore_runtime_owned_system_proxy(&mut manager, bifrost_dir) {
-        Ok(transition) => {
-            enabled_flag.store(false, Ordering::Release);
-            tracing::info!(
-                target: "bifrost_cli::shutdown",
-                context,
-                elapsed_ms = started_at.elapsed().as_millis() as u64,
-                ?transition,
-                "system proxy shutdown ownership check completed"
-            );
-        }
-        Err(error) => {
-            eprintln!("Failed to restore system proxy during shutdown: {error}");
-            tracing::warn!(
-                target: "bifrost_cli::shutdown",
-                context,
-                error = %error,
-                elapsed_ms = started_at.elapsed().as_millis() as u64,
-                "failed to restore system proxy"
-            );
-        }
-    }
+    let restore_result = restore_runtime_owned_system_proxy(&mut manager, bifrost_dir);
+    handle_shutdown_system_proxy_restore_outcome(
+        restore_result,
+        || manager.read_managed_ownership(),
+        Some(enabled_flag.as_ref()),
+        context,
+        Some(started_at.elapsed().as_millis() as u64),
+    );
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -5387,6 +5425,61 @@ mod tests {
             None
         );
         assert!(invalid_profile.is_dir());
+    }
+
+    #[test]
+    fn shutdown_system_proxy_restore_treats_retired_incomplete_restore_as_non_blocking_warning() {
+        let enabled = AtomicBool::new(true);
+        assert!(handle_shutdown_system_proxy_restore_outcome(
+            Ok("restored"),
+            || Ok(None),
+            Some(&enabled),
+            "test-ok",
+            Some(5),
+        ));
+        assert!(!enabled.load(Ordering::Acquire));
+
+        let enabled = AtomicBool::new(true);
+        let incomplete = || -> bifrost_core::Result<&'static str> {
+            Err(bifrost_core::BifrostError::Config(
+                "IncompleteRestore: owned empty/zero dormant proxy fields are disabled".into(),
+            ))
+        };
+        assert!(handle_shutdown_system_proxy_restore_outcome(
+            incomplete(),
+            || Ok(None),
+            Some(&enabled),
+            "test-incomplete-retired",
+            Some(12),
+        ));
+        assert!(
+            !enabled.load(Ordering::Acquire),
+            "retired IncompleteRestore must clear the enabled flag"
+        );
+
+        let enabled = AtomicBool::new(true);
+        assert!(!handle_shutdown_system_proxy_restore_outcome(
+            incomplete(),
+            || Err(bifrost_core::BifrostError::Config(
+                "cannot read lease".into()
+            )),
+            Some(&enabled),
+            "test-incomplete-unconfirmed",
+            None,
+        ));
+        assert!(enabled.load(Ordering::Acquire));
+
+        let enabled = AtomicBool::new(true);
+        assert!(!handle_shutdown_system_proxy_restore_outcome(
+            Err::<&str, _>(bifrost_core::BifrostError::Config(
+                "RequiresAdmin: permission denied".into()
+            )),
+            || Ok(None),
+            Some(&enabled),
+            "test-requires-admin",
+            None,
+        ));
+        assert!(enabled.load(Ordering::Acquire));
     }
 }
 

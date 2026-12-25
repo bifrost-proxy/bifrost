@@ -639,4 +639,70 @@ mod tests {
             None => env::remove_var(bifrost_core::EXTERNAL_CLI_WORKER_ENV),
         }
     }
+
+    #[test]
+    fn handle_upgrade_rejects_local_assets_inside_target_process_tree() {
+        const CHILD_ENV: &str = "BIFROST_TEST_LOCAL_ASSETS_ANCESTOR_CHILD";
+        const TEST_NAME: &str = "commands::upgrade::local_assets::tests::handle_upgrade_rejects_local_assets_inside_target_process_tree";
+
+        if env::var(CHILD_ENV).ok().as_deref() == Some("1") {
+            let assets = PathBuf::from(env::var_os("BIFROST_TEST_ASSETS_DIR").expect("assets"));
+            let error = handle_upgrade(false, Some(assets)).expect_err(
+                "local-assets inline upgrade inside target process tree must fail closed",
+            );
+            assert!(error.to_string().contains("terminate this process"));
+            return;
+        }
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let data_dir = temp.path().join("data");
+        let assets_root = temp.path().join("assets");
+        let app_dir = temp.path().join("no-app");
+        fs::create_dir_all(&data_dir).expect("data dir");
+        fs::create_dir_all(&assets_root).expect("assets dir");
+        let target = get_target_triple().expect("supported target");
+        create_archive(&assets_root, "0.0.181-local.15", target);
+
+        let parent_pid = std::process::id();
+        let mut runtime = RuntimeInfo::new(
+            parent_pid,
+            19999,
+            None,
+            Some("127.0.0.1".to_string()),
+            RuntimeStartMode::Daemon,
+        );
+        runtime.started_at_ms = None;
+        fs::write(
+            data_dir.join("runtime.json"),
+            serde_json::to_string_pretty(&runtime).expect("encode runtime"),
+        )
+        .expect("write runtime");
+
+        let status = Command::new(env::current_exe().expect("test exe"))
+            .args(["--exact", TEST_NAME, "--nocapture"])
+            .env(CHILD_ENV, "1")
+            .env("BIFROST_TEST_ASSETS_DIR", &assets_root)
+            .env("BIFROST_DATA_DIR", &data_dir)
+            .env("BIFROST_APP_INSTALL_DIR", &app_dir)
+            .env_remove(bifrost_core::EXTERNAL_CLI_WORKER_ENV)
+            .status()
+            .expect("spawn child");
+        assert!(status.success(), "child local-assets tree check failed");
+
+        // Must STILL fail closed when BIFROST_EXTERNAL_CLI_WORKER=1 is also set
+        // inside the live target process tree (ancestry check takes precedence).
+        let worker_status = Command::new(env::current_exe().expect("test exe"))
+            .args(["--exact", TEST_NAME, "--nocapture"])
+            .env(CHILD_ENV, "1")
+            .env("BIFROST_TEST_ASSETS_DIR", &assets_root)
+            .env("BIFROST_DATA_DIR", &data_dir)
+            .env("BIFROST_APP_INSTALL_DIR", &app_dir)
+            .env(bifrost_core::EXTERNAL_CLI_WORKER_ENV, "1")
+            .status()
+            .expect("spawn child with EXTERNAL_CLI_WORKER_ENV");
+        assert!(
+            worker_status.success(),
+            "child local-assets tree check with worker env failed"
+        );
+    }
 }
