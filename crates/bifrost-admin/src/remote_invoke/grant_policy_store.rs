@@ -7,7 +7,7 @@ use serde_json::Value;
 
 use bifrost_core::{BifrostError, Result};
 
-use super::types::{AutomationScope, FileAccessScope, GrantScope};
+use super::types::{write_private_file_atomic, AutomationScope, FileAccessScope, GrantScope};
 
 const GRANT_POLICY_STORE_FILE: &str = "remote_invoke_grant_policy.json";
 const GRANT_POLICY_STORE_VERSION: u32 = 1;
@@ -150,22 +150,9 @@ impl GrantPolicyStore {
     }
 
     fn write_store_file(&self, file: &GrantPolicyStoreFile) -> Result<()> {
-        if let Some(parent) = self.file_path.parent() {
-            std::fs::create_dir_all(parent).map_err(|e| {
-                BifrostError::Io(std::io::Error::other(format!(
-                    "mkdir {}: {e}",
-                    parent.display()
-                )))
-            })?;
-        }
         let content = serde_json::to_string_pretty(file)
             .map_err(|e| BifrostError::Config(format!("serialize grant policy store: {e}")))?;
-        std::fs::write(&self.file_path, content).map_err(|e| {
-            BifrostError::Io(std::io::Error::other(format!(
-                "write {}: {e}",
-                self.file_path.display()
-            )))
-        })?;
+        write_private_file_atomic(&self.file_path, content.as_bytes())?;
         Ok(())
     }
 

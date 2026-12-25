@@ -9,6 +9,8 @@ use serde::{Deserialize, Serialize};
 
 use bifrost_core::{BifrostError, Result};
 
+use super::types::{persist_or_load_private_key_32, write_private_file_atomic};
+
 const GRANT_CRYPTO_STORE_FILE: &str = "remote_invoke_grant_crypto.json";
 const GRANT_CRYPTO_STORE_KEY_FILE: &str = "remote_invoke_grant_crypto.key";
 const GRANT_CRYPTO_STORE_VERSION: u32 = 1;
@@ -19,6 +21,8 @@ pub struct StoredGrantCryptoMaterial {
     pub shared_secret: Vec<u8>,
     pub caller_ephemeral_pub: String,
     pub client_ephemeral_pub: String,
+    pub caller_long_term_fp: String,
+    pub peer_binding_fp: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -34,6 +38,10 @@ struct PersistedGrantCryptoEntry {
     caller_ephemeral_pub: String,
     client_ephemeral_pub: String,
     shared_secret_encrypted: String,
+    #[serde(default)]
+    caller_long_term_fp: String,
+    #[serde(default)]
+    peer_binding_fp: String,
     updated_at: u64,
 }
 
@@ -77,6 +85,8 @@ impl GrantCryptoStore {
                     shared_secret: self.decrypt_secret(&entry.shared_secret_encrypted)?,
                     caller_ephemeral_pub: entry.caller_ephemeral_pub,
                     client_ephemeral_pub: entry.client_ephemeral_pub,
+                    caller_long_term_fp: entry.caller_long_term_fp,
+                    peer_binding_fp: entry.peer_binding_fp,
                 },
             );
         }
@@ -102,6 +112,8 @@ impl GrantCryptoStore {
             existing.caller_ephemeral_pub = material.caller_ephemeral_pub.clone();
             existing.client_ephemeral_pub = material.client_ephemeral_pub.clone();
             existing.shared_secret_encrypted = encrypted_secret;
+            existing.caller_long_term_fp = material.caller_long_term_fp.clone();
+            existing.peer_binding_fp = material.peer_binding_fp.clone();
             existing.updated_at = updated_at;
         } else {
             file.entries.push(PersistedGrantCryptoEntry {
@@ -110,6 +122,8 @@ impl GrantCryptoStore {
                 caller_ephemeral_pub: material.caller_ephemeral_pub.clone(),
                 client_ephemeral_pub: material.client_ephemeral_pub.clone(),
                 shared_secret_encrypted: encrypted_secret,
+                caller_long_term_fp: material.caller_long_term_fp.clone(),
+                peer_binding_fp: material.peer_binding_fp.clone(),
                 updated_at,
             });
         }
@@ -185,13 +199,7 @@ impl GrantCryptoStore {
         }
         let content = serde_json::to_string_pretty(file)
             .map_err(|e| BifrostError::Config(format!("serialize grant crypto store: {e}")))?;
-        std::fs::write(&self.file_path, content).map_err(|e| {
-            BifrostError::Io(std::io::Error::other(format!(
-                "write {}: {e}",
-                self.file_path.display()
-            )))
-        })?;
-        harden_private_file(&self.file_path)?;
+        write_private_file_atomic(&self.file_path, content.as_bytes())?;
         Ok(())
     }
 
@@ -241,15 +249,7 @@ impl GrantCryptoStore {
         SystemRandom::new().fill(&mut key).map_err(|_| {
             BifrostError::Config("generate grant crypto store key failed".to_string())
         })?;
-        let encoded = base64::engine::general_purpose::STANDARD.encode(key);
-        std::fs::write(&self.key_path, format!("{encoded}\n")).map_err(|e| {
-            BifrostError::Io(std::io::Error::other(format!(
-                "write {}: {e}",
-                self.key_path.display()
-            )))
-        })?;
-        harden_private_file(&self.key_path)?;
-        Ok(key)
+        persist_or_load_private_key_32(&self.key_path, key)
     }
 
     fn reset_store_files(&self) -> Result<()> {
@@ -395,6 +395,8 @@ mod tests {
             shared_secret: vec![7u8; 32],
             caller_ephemeral_pub: "caller-ephemeral".to_string(),
             client_ephemeral_pub: "client-ephemeral".to_string(),
+            caller_long_term_fp: "sha256:caller-fp".to_string(),
+            peer_binding_fp: "ssh-fp".to_string(),
         };
 
         store
@@ -408,6 +410,8 @@ mod tests {
                     shared_secret: vec![9u8; 32],
                     caller_ephemeral_pub: "other-caller".to_string(),
                     client_ephemeral_pub: "other-client".to_string(),
+                    caller_long_term_fp: String::new(),
+                    peer_binding_fp: String::new(),
                 },
             )
             .expect("persist other relay grant crypto");

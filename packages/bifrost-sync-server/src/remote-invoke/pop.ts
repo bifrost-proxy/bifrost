@@ -62,11 +62,11 @@ export async function verifyPoP(
   if (opts.expectedCallerPubkeyFp && opts.expectedCallerPubkeyFp !== callerPubkeyFp) {
     throw new Error('caller_pubkey_mismatch');
   }
-  if (!(await markNonce(callerPubkeyFp, body.nonce.toLowerCase(), new Date().toISOString()))) {
-    throw new Error('replay_detected');
-  }
 
   const signature = decodeBase64Strict(body.signature, 'signature');
+  if (signature.length !== 64) {
+    throw new Error('signature_invalid');
+  }
   let key: crypto.KeyObject;
   try {
     key = crypto.createPublicKey({
@@ -78,9 +78,14 @@ export async function verifyPoP(
     throw new Error('invalid_caller_pubkey');
   }
 
+  // F-12: verify cryptographic signature BEFORE recording the nonce so
+  // unauthenticated / tampered requests cannot pollute the nonce table.
   const payload = Buffer.from(canonicalJson(body), 'utf8');
   if (!crypto.verify(null, payload, key, signature)) {
     throw new Error('signature_invalid');
+  }
+  if (!(await markNonce(callerPubkeyFp, body.nonce.toLowerCase(), new Date().toISOString()))) {
+    throw new Error('replay_detected');
   }
   return { callerPubkey: body.caller_pubkey, callerPubkeyFp };
 }

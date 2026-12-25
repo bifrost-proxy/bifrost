@@ -147,6 +147,8 @@ export interface GrantDecisionRequest {
   computer_use?: AutomationScope;
   browser_use?: AutomationScope;
   client_ephemeral_pub?: string;
+  client_long_term_pubkey?: string;
+  client_ephemeral_sig?: string;
 }
 
 export interface UpdateGrantRequest {
@@ -245,6 +247,8 @@ export interface GrantSummary {
   computer_use?: AutomationScope;
   browser_use?: AutomationScope;
   client_ephemeral_pub?: string;
+  client_long_term_pubkey?: string;
+  client_ephemeral_sig?: string;
 }
 
 export interface GrantSessionResponse {
@@ -295,6 +299,13 @@ export interface SshChallengeResponse {
   expires_at: number;
 }
 
+export interface SshAuthProof {
+  challenge_id: string;
+  challenge: string;
+  timestamp: number;
+  signature: string;
+}
+
 export interface SshCallerInfo {
   fingerprint?: string;
   caller_pubkey?: string;
@@ -302,6 +313,8 @@ export interface SshCallerInfo {
   username?: string;
   platform?: string;
   user_agent?: string;
+  caller_ephemeral_sig?: string;
+  ssh_auth_proof?: SshAuthProof;
 }
 
 export interface SshConnectRequest {
@@ -309,7 +322,10 @@ export interface SshConnectRequest {
   challenge_id: string;
   signature: string;
   timestamp: number;
+  caller_pubkey?: string;
   caller_ephemeral_pub?: string;
+  caller_ephemeral_sig?: string;
+  ssh_auth_proof?: SshAuthProof;
   caller_info?: SshCallerInfo;
 }
 
@@ -332,6 +348,8 @@ export interface SshConnectResultRequest {
   file_access?: FileAccessScope;
   caller_ephemeral_pub?: string;
   client_ephemeral_pub?: string;
+  client_long_term_pubkey?: string;
+  client_ephemeral_sig?: string;
 }
 
 export interface ClientRegistrationChallengeRequest {

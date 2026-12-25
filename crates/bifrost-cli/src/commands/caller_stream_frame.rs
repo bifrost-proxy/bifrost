@@ -179,6 +179,22 @@ impl<W: Write, E: Write> CallerStreamState<W, E> {
     pub fn stderr_head(&self) -> u64 {
         self.stderr_head
     }
+    /// Current rolling lowercase-hex SHA-256 over all stdout bytes ingested so far.
+    pub fn stdout_sha256_hex(&self) -> String {
+        hex_digest(&self.stdout_hash)
+    }
+    /// Write authenticated stderr text received via `exit_encrypted` when no
+    /// separate stderr stream frames were emitted.
+    pub fn write_exit_stderr(&mut self, text: &str) -> io::Result<()> {
+        if text.is_empty() || self.stderr_head > 0 {
+            return Ok(());
+        }
+        let bytes = text.as_bytes();
+        self.stderr_hash.update(bytes);
+        self.stderr_sink.write_all(bytes)?;
+        self.stderr_head = self.stderr_head.saturating_add(bytes.len() as u64);
+        self.stderr_sink.flush()
+    }
     /// Whether a terminal Done or Error has been observed.
     #[allow(dead_code)] // Public API for future external callers.
     pub fn is_terminal(&self) -> bool {
@@ -364,6 +380,7 @@ fn hex_digest(ctx: &Context) -> String {
 /// other shape (including `envelope_json`, `ciphertext`, plain strings) is
 /// ignored. This guarantees zero risk of mis-parsing an older envelope as a
 /// new frame during the transition period.
+#[cfg(test)]
 pub fn parse_stream_frame_from_sse_data(data: &str) -> Option<StreamFrame> {
     let v: serde_json::Value = serde_json::from_str(data).ok()?;
     // PR#6a-followup: the relay forwards stream_frame as

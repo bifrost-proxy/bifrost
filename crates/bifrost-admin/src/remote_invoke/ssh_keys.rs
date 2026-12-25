@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 
 use bifrost_core::{BifrostError, Result};
 
-use super::types::{CallerInfo, GrantMode, SshDeviceRoute};
+use super::types::{persist_or_load_private_key_32, CallerInfo, GrantMode, SshDeviceRoute};
 
 const SSH_KEYS_DB_FILE: &str = "remote_invoke_ssh_keys.db";
 const SSH_KEYS_ENCRYPTION_KEY_FILE: &str = "remote_invoke_ssh_keys.key";
@@ -441,15 +441,7 @@ impl EncryptionKeyProvider {
         SystemRandom::new().fill(&mut key).map_err(|_| {
             BifrostError::Config("generate ssh key encryption key failed".to_string())
         })?;
-        let encoded = base64::engine::general_purpose::STANDARD.encode(key);
-        std::fs::write(&self.key_path, encoded).map_err(|e| {
-            BifrostError::Io(std::io::Error::other(format!(
-                "write {}: {e}",
-                self.key_path.display()
-            )))
-        })?;
-        harden_private_file(&self.key_path)?;
-        Ok(key)
+        persist_or_load_private_key_32(&self.key_path, key)
     }
 
     fn encrypt(&self, plaintext: &[u8]) -> Result<String> {
