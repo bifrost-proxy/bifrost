@@ -499,6 +499,55 @@ pub(crate) fn test_clear_worker_session_queued(session_key: &str) {
     QUEUED_WORKER_SESSIONS.remove(session_key);
 }
 
+#[cfg(test)]
+pub(crate) struct TestLiveGuideGuard {
+    session_key: String,
+}
+
+#[cfg(test)]
+impl Drop for TestLiveGuideGuard {
+    fn drop(&mut self) {
+        ACTIVE_WORKER_SESSIONS.remove(&self.session_key);
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn test_register_accepting_live_guide(
+    session_key: &str,
+) -> (TestLiveGuideGuard, tokio::sync::mpsc::Receiver<String>) {
+    let (guide_tx, mut guide_rx) = tokio::sync::mpsc::channel(4);
+    let (model_tx, _model_rx) = tokio::sync::mpsc::channel(1);
+    let (stop_tx, _stop_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (seen_tx, seen_rx) = tokio::sync::mpsc::channel(4);
+    ACTIVE_WORKER_SESSIONS.insert(
+        session_key.to_string(),
+        ExternalCliWorkerControlHandle {
+            pid: 1,
+            stop_tx,
+            guide_tx,
+            model_tx,
+        },
+    );
+    tokio::spawn(async move {
+        while let Some(req) = guide_rx.recv().await {
+            let _ = seen_tx.send(req.message.clone()).await;
+            let _ = req.ack_tx.send(ExternalCliGuideResult {
+                guide_id: req.guide_id,
+                accepted: true,
+                thread_id: Some("thr_test_steer".to_string()),
+                turn_id: Some("turn_test_steer".to_string()),
+                reason: None,
+            });
+        }
+    });
+    (
+        TestLiveGuideGuard {
+            session_key: session_key.to_string(),
+        },
+        seen_rx,
+    )
+}
+
 pub async fn request_worker_session_guide(
     session_key: &str,
     guide_id: String,

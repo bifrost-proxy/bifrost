@@ -840,6 +840,7 @@ pub struct FeishuProgressCardSession {
     message_history: Vec<ProgressCardMessageInfo>,
     turn_message_start: usize,
     last_activity_at: Instant,
+    heartbeat_active: bool,
 }
 
 impl FeishuProgressCardSession {
@@ -863,6 +864,7 @@ impl FeishuProgressCardSession {
             message_history: Vec::new(),
             turn_message_start: 0,
             last_activity_at: Instant::now(),
+            heartbeat_active: false,
         }
     }
 
@@ -1671,14 +1673,33 @@ impl ImAgentProgressRegistry {
         Self::default()
     }
 
-    fn register_feishu_session(
+    async fn register_feishu_session(
         &self,
         session_key: &str,
         session: Arc<Mutex<FeishuProgressCardSession>>,
     ) {
         self.sessions
             .insert(session_key.to_string(), Arc::clone(&session));
-        self.spawn_feishu_heartbeat(session_key.to_string(), session);
+        self.ensure_feishu_heartbeat(session_key, session).await;
+    }
+
+    async fn ensure_feishu_heartbeat(
+        &self,
+        session_key: &str,
+        session: Arc<Mutex<FeishuProgressCardSession>>,
+    ) {
+        let should_spawn = {
+            let mut guard = session.lock().await;
+            if guard.heartbeat_active || guard.heartbeat_wait(Instant::now()).is_none() {
+                false
+            } else {
+                guard.heartbeat_active = true;
+                true
+            }
+        };
+        if should_spawn {
+            self.spawn_feishu_heartbeat(session_key.to_string(), session);
+        }
     }
 
     fn spawn_feishu_heartbeat(
@@ -1694,11 +1715,16 @@ impl ImAgentProgressRegistry {
                     .map(|entry| Arc::ptr_eq(entry.value(), &session))
                     .unwrap_or(false);
                 if !is_current {
+                    session.lock().await.heartbeat_active = false;
                     return;
                 }
                 let wait = {
-                    let guard = session.lock().await;
-                    guard.heartbeat_wait(Instant::now())
+                    let mut guard = session.lock().await;
+                    let wait = guard.heartbeat_wait(Instant::now());
+                    if wait.is_none() {
+                        guard.heartbeat_active = false;
+                    }
+                    wait
                 };
                 let Some(wait) = wait else {
                     return;
@@ -1712,6 +1738,7 @@ impl ImAgentProgressRegistry {
                     .map(|entry| Arc::ptr_eq(entry.value(), &session))
                     .unwrap_or(false);
                 if !is_current {
+                    session.lock().await.heartbeat_active = false;
                     return;
                 }
                 let result = session
@@ -1731,6 +1758,7 @@ impl ImAgentProgressRegistry {
                         || error_text.contains("streaming mode is closed")
                         || error_text.contains("card streaming timeout")
                     {
+                        session.lock().await.heartbeat_active = false;
                         return;
                     }
                 }
@@ -1796,7 +1824,8 @@ impl ImAgentProgressRegistry {
         );
         session.start().await?;
         let session = Arc::new(Mutex::new(session));
-        self.register_feishu_session(session_key, Arc::clone(&session));
+        self.register_feishu_session(session_key, Arc::clone(&session))
+            .await;
         Ok(session)
     }
 
@@ -1819,7 +1848,8 @@ impl ImAgentProgressRegistry {
         );
         session.start().await?;
         let session = Arc::new(Mutex::new(session));
-        self.register_feishu_session(session_key, Arc::clone(&session));
+        self.register_feishu_session(session_key, Arc::clone(&session))
+            .await;
         Ok(session)
     }
 
@@ -4468,6 +4498,9 @@ fn is_markdown_structural_line(line: &str) -> bool {
     };
     !prefix.is_empty() && prefix.chars().all(|ch| ch.is_ascii_digit()) && !rest.trim().is_empty()
 }
+
+mod rollover;
+pub use rollover::ForceRolloverOptions;
 
 #[cfg(test)]
 pub(crate) mod tests;
