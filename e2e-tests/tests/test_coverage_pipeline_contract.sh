@@ -278,7 +278,8 @@ while IFS= read -r proxy_shell_test; do
   [[ -f "e2e-tests/tests/$proxy_shell_test" ]]
 done <"$proxy_coverage_shell_manifest"
 manifest_filtered_shell_tests="$(
-  BIFROST_E2E_SHELL_TESTS="$(paste -sd, "$proxy_coverage_shell_manifest")" \
+  BIFROST_E2E_SHARD_INDEX=0 BIFROST_E2E_SHARD_TOTAL=0 BIFROST_E2E_CAPABILITY_SHARDS=0 \
+    BIFROST_E2E_SHELL_TESTS="$(paste -sd, "$proxy_coverage_shell_manifest")" \
     bash "$runner" --ci --full-shell --skip-rules --skip-runner --skip-ui \
     --skip-build --list-shell-tests
 )"
@@ -316,7 +317,8 @@ grep -Fq 'SKIP_FRONTEND_BUILD=1 cargo test -p bifrost-admin im_help_ --lib' \
   "$im_online_notification"
 proxy_filter='test_trustworthy_traffic_metrics.sh,test_socks5_tls_rules.sh'
 filtered_shell_tests="$(
-  BIFROST_E2E_SHELL_TESTS="$proxy_filter" bash "$runner" \
+  BIFROST_E2E_SHARD_INDEX=0 BIFROST_E2E_SHARD_TOTAL=0 BIFROST_E2E_CAPABILITY_SHARDS=0 \
+    BIFROST_E2E_SHELL_TESTS="$proxy_filter" bash "$runner" \
     --ci --full-shell --skip-rules --skip-runner --skip-ui --skip-build \
     --list-shell-tests
 )"

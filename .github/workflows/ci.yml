@@ -448,7 +448,7 @@ jobs:
       RUSTFLAGS: "-C link-arg=-fuse-ld=lld"
       BIFROST_E2E_RULE_JOBS: "4"
       BIFROST_E2E_SHELL_JOBS: "4"
-      BIFROST_E2E_RUNNER_JOBS: "8"
+      BIFROST_E2E_RUNNER_JOBS: "2"
     steps:
       - uses: actions/checkout@v4
         with:
