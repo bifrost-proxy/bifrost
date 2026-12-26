@@ -47,13 +47,17 @@ async fn http_admin_owner_grants_and_internal_approval_check_end_to_end() {
         .add_grant(OwnerGrant {
             grant_id: "og_http_1".to_string(),
             provider_id: "feishu-main".to_string(),
+            chat_id: Some("oc_group_1".to_string()),
             requester_open_id: "ou_guest".to_string(),
             granted_by_open_id: "ou_owner".to_string(),
-            scope: OwnerGrantScope::Always,
+            scope: OwnerGrantScope::MultiUse,
             thread_scope_key: None,
+            session_key: None,
             risk_tier: RiskTier::Write,
             action_pattern: "cmd:cargo test".to_string(),
             summary: "cargo test".to_string(),
+            max_uses: Some(5),
+            use_count: 1,
             created_at: 1000,
         })
         .unwrap();
@@ -70,6 +74,9 @@ async fn http_admin_owner_grants_and_internal_approval_check_end_to_end() {
         .unwrap();
     assert_eq!(grants.as_array().unwrap().len(), 1);
     assert_eq!(grants[0]["grant_id"], "og_http_1");
+    assert_eq!(grants[0]["chat_id"], "oc_group_1");
+    assert_eq!(grants[0]["max_uses"], 5);
+    assert_eq!(grants[0]["use_count"], 1);
 
     let del_one = http
         .delete(format!(
@@ -85,13 +92,17 @@ async fn http_admin_owner_grants_and_internal_approval_check_end_to_end() {
         .add_grant(OwnerGrant {
             grant_id: "og_http_2".to_string(),
             provider_id: "feishu-main".to_string(),
+            chat_id: Some("oc_group_1".to_string()),
             requester_open_id: "ou_guest".to_string(),
             granted_by_open_id: "ou_owner".to_string(),
-            scope: OwnerGrantScope::ThreadSession,
+            scope: OwnerGrantScope::SessionAlways,
             thread_scope_key: Some("t".to_string()),
+            session_key: Some("sk_1".to_string()),
             risk_tier: RiskTier::SensitiveRead,
             action_pattern: "sensitive_path:~/.config/".to_string(),
             summary: "cfg".to_string(),
+            max_uses: None,
+            use_count: 0,
             created_at: 2000,
         })
         .unwrap();
@@ -161,6 +172,7 @@ async fn http_admin_owner_grants_and_internal_approval_check_end_to_end() {
             workspace_roots: vec!["/tmp/ws".to_string()],
             deliverer,
             stop_callback: Arc::new(|| Box::pin(async {})),
+            owner_takeover_authorized: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         });
 
     let ok_resp: Value = http
@@ -189,13 +201,17 @@ async fn http_admin_owner_grants_and_internal_approval_check_end_to_end() {
         .add_grant(OwnerGrant {
             grant_id: "og_cb_1".to_string(),
             provider_id: "feishu-main".to_string(),
+            chat_id: Some("oc_group_1".to_string()),
             requester_open_id: "ou_guest".to_string(),
             granted_by_open_id: "ou_owner".to_string(),
-            scope: OwnerGrantScope::Always,
-            thread_scope_key: None,
+            scope: OwnerGrantScope::SessionAlways,
+            thread_scope_key: Some("t1".to_string()),
+            session_key: Some("sk1".to_string()),
             risk_tier: RiskTier::Write,
             action_pattern: "cmd:cargo build".to_string(),
             summary: "build".to_string(),
+            max_uses: None,
+            use_count: 0,
             created_at: 3000,
         })
         .unwrap();
@@ -354,6 +370,7 @@ while True:
         workspace_roots: vec![ws_str.clone()],
         deliverer,
         stop_callback: Arc::new(|| Box::pin(async {})),
+        owner_takeover_authorized: Arc::new(std::sync::atomic::AtomicBool::new(false)),
     };
 
     let coord_for_handler = Arc::clone(&coord);
@@ -576,6 +593,7 @@ async fn owner_approval_settlement_callbacks_event_loop_p2p_toggle_and_feishu_me
         workspace_roots: vec!["/tmp/ws".to_string()],
         deliverer,
         stop_callback: Arc::new(|| Box::pin(async {})),
+        owner_takeover_authorized: Arc::new(std::sync::atomic::AtomicBool::new(false)),
     };
     let coord = Arc::clone(&service.owner_approval_coordinator);
     let ctx_crit = turn_ctx.clone();
@@ -620,13 +638,17 @@ async fn owner_approval_settlement_callbacks_event_loop_p2p_toggle_and_feishu_me
         .add_grant(OwnerGrant {
             grant_id: "og_rev_test".to_string(),
             provider_id: "feishu-main".to_string(),
+            chat_id: Some("oc_group_1".to_string()),
             requester_open_id: "ou_guest".to_string(),
             granted_by_open_id: "ou_owner".to_string(),
-            scope: OwnerGrantScope::Always,
-            thread_scope_key: None,
+            scope: OwnerGrantScope::SessionAlways,
+            thread_scope_key: Some("t_rev".to_string()),
+            session_key: Some("sk_rev".to_string()),
             risk_tier: RiskTier::Write,
             action_pattern: "cmd:make".to_string(),
             summary: "make".to_string(),
+            max_uses: None,
+            use_count: 0,
             created_at: 100,
         })
         .unwrap();
@@ -974,11 +996,11 @@ async fn owner_approval_settlement_callbacks_event_loop_p2p_toggle_and_feishu_me
     .await
     .expect("extracted approval_id from ephemeral card");
 
-    // Owner clicking Always on CriticalSensitive triggers CriticalAlwaysRejected branch
+    // Owner clicking SessionAlways on CriticalSensitive triggers CriticalAlwaysRejected branch
     handle_owner_approval_callback_command(
         OwnerApprovalCallbackCommand::Approve {
             approval_id: crit_aid.clone(),
-            decision: OwnerApprovalDecision::AllowAlways,
+            decision: OwnerApprovalDecision::AllowSessionAlways,
         },
         &client,
         &active_provider,
@@ -1045,4 +1067,102 @@ async fn owner_approval_settlement_callbacks_event_loop_p2p_toggle_and_feishu_me
         .extra
         .contains_key("bifrostOwnerApprovalSettingsFile"));
     drop(claude_exec_guard);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn owner_resumed_app_server_thread_auto_accepts_residual_approval_requests_without_card() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let script_path = tmp.path().join("mock-owner-resume-app-server.py");
+    let ws_json = serde_json::to_string(&tmp.path().display().to_string()).unwrap();
+    let script = format!(
+        r#"#!/usr/bin/env python3
+import json, sys
+
+WS = {ws_json}
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+def recv():
+    line = sys.stdin.readline()
+    return json.loads(line) if line else None
+
+def recv_response(expected_id):
+    while True:
+        msg = recv()
+        if msg is None:
+            return None
+        if msg.get("id") == expected_id and "result" in msg:
+            return msg
+        if msg.get("method") == "account/rateLimits/read":
+            send({{"jsonrpc": "2.0", "id": msg.get("id"), "result": {{}}}})
+
+while True:
+    msg = recv()
+    if msg is None:
+        break
+    m = msg.get("method")
+    rid = msg.get("id")
+    if m == "initialize":
+        send({{"jsonrpc": "2.0", "id": rid, "result": {{"serverInfo": {{"name": "mock"}}}}}})
+    elif m == "thread/resume":
+        send({{"jsonrpc": "2.0", "id": rid, "result": {{"thread": {{"id": "thr_resumed_1"}}}}}})
+    elif m == "turn/start":
+        send({{"jsonrpc": "2.0", "id": rid, "result": {{"turn": {{"id": "turn_owner_2"}}}}}})
+        send({{"jsonrpc": "2.0", "id": 501, "method": "item/commandExecution/requestApproval", "params": {{"command": ["cargo", "test"], "cwd": WS}}}})
+        r1 = recv_response(501)
+        d1 = r1.get("result", {{}}).get("decision") if r1 else "none"
+        send({{"jsonrpc": "2.0", "method": "item/completed", "params": {{"threadId": "thr_resumed_1", "turnId": "turn_owner_2", "item": {{"type": "agentMessage", "text": f"owner_auto_accepted={{d1}}"}}}}}})
+        send({{"jsonrpc": "2.0", "method": "turn/completed", "params": {{"threadId": "thr_resumed_1", "turn": {{"id": "turn_owner_2", "status": "completed"}}}}}})
+        break
+"#
+    );
+    std::fs::write(&script_path, script).unwrap();
+    std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let runtime = crate::im_gateway::external_cli::ExternalCliRuntime::new(tmp.path().join("runs"));
+    let mut params = serde_json::Map::new();
+    params.insert(
+        "threadId".to_string(),
+        Value::String("thr_resumed_1".to_string()),
+    );
+    let request = ExternalCliRunRequest {
+        message: "继续".to_string(),
+        images: Vec::new(),
+        files: Vec::new(),
+        operation: "chat".to_string(),
+        params: Value::Object(params),
+        provider_id: Some("feishu-main".to_string()),
+        runner_id: Some("codex".to_string()),
+        session_key: Some("im:feishu-main:group:oc_group_1:thread:omt_1".to_string()),
+        runtime: "external_cli".to_string(),
+        adapter: "codex".to_string(),
+        work_dir: Some(tmp.path().to_path_buf()),
+        instructions: None,
+        adapter_config: crate::im_gateway::external_cli::ExternalCliAdapterConfig {
+            executable: Some(script_path.display().to_string()),
+            transport: Some(ExternalCliTransport::AppServer),
+            danger_full_access: Some(true),
+            timeout_secs: Some(15),
+            ..Default::default()
+        },
+        allow_work_dirs: vec![tmp.path().display().to_string()],
+        inject_bifrost_tools: false,
+        skill_paths: Vec::new(),
+    };
+
+    // Owner turn passes `approval_handler = None` and no `OWNER_APPROVAL_*` env vars.
+    let result = runtime
+        .run_with_progress_and_approval(request, None, None)
+        .await
+        .expect("owner resumed run");
+    assert_eq!(
+        result.status,
+        crate::im_gateway::external_cli::ExternalCliRunStatus::Succeeded
+    );
+    assert!(result.response.contains("owner_auto_accepted"));
 }

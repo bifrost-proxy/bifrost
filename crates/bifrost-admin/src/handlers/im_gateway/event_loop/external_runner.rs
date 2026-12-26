@@ -1164,6 +1164,14 @@ pub(in crate::handlers::im_gateway) fn resolve_external_cli_delivery_mode(
     settings.delivery_mode
 }
 
+pub(in crate::handlers::im_gateway) fn should_inject_manager_runtime_context(
+    provider: &ImProviderConfig,
+    event: &ImEvent,
+) -> bool {
+    provider.is_manager_mode()
+        && !crate::im_gateway::owner_auth::is_non_owner_group_event(provider, event)
+}
+
 pub(super) fn is_im_progress_card_external_adapter(adapter: &str) -> bool {
     matches!(
         adapter,
@@ -1586,6 +1594,25 @@ pub(super) async fn run_external_cli_agent_chat(
             Some(&settings.adapter),
             Some(&effective.runner_id),
         );
+        if let Some(coordinator) = ctx.owner_approval {
+            let thread_scope_key = crate::im_gateway::owner_auth::build_thread_scope_key(
+                &ctx.provider.id,
+                ctx.event,
+                &input.session_key,
+            );
+            if let Err(error) = coordinator.grant_store().revoke_session_grants(
+                &ctx.provider.id,
+                &input.session_key,
+                Some(&thread_scope_key),
+            ) {
+                warn!(
+                    provider_id = %ctx.provider.id,
+                    session_key = %input.session_key,
+                    error = %error,
+                    "failed to revoke Owner session grants on session reset"
+                );
+            }
+        }
         if input.reset_group_context {
             if let Err(error) = ctx.group_context_store.advance_context_baseline(ctx.event) {
                 warn!(
@@ -1885,11 +1912,27 @@ pub(super) async fn run_external_cli_agent_chat(
         );
         let default_target_work_dir =
             effective_agent_work_dir_for_provider(&ctx.agent_config_store.load(), ctx.provider);
-        let manager_runtime_block = if ctx.provider.is_manager_mode() {
+        let allow_manager_context =
+            should_inject_manager_runtime_context(ctx.provider, &current_event);
+        let manager_runtime_block = if allow_manager_context {
             ctx.manager_context.and_then(|mctx| {
+                let current_group_chat_id =
+                    (current_event.source.chat_type.as_deref() == Some("group")).then(|| {
+                        current_event
+                            .source
+                            .chat_id
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|v| !v.is_empty())
+                    });
                 let priority_worker = current_priority_worker_task_id
                     .as_deref()
                     .and_then(|task_id| mctx.manager_store.get_task(task_id).ok().flatten())
+                    .filter(|task| match current_group_chat_id {
+                        Some(Some(cid)) => manager::manager_task_belongs_to_group_chat(task, cid),
+                        Some(None) => false,
+                        None => true,
+                    })
                     .or_else(|| {
                         resolve_worker_anchor_for_event(
                             Some(mctx),
@@ -1959,7 +2002,7 @@ pub(super) async fn run_external_cli_agent_chat(
             )
             .await;
         }
-        if ctx.provider.is_manager_mode() {
+        if allow_manager_context {
             if let Some(mctx) = ctx.manager_context {
                 match crate::im_gateway::ensure_manager_workspace(&mctx.data_dir, ctx.provider) {
                     Ok(ws_path) => {
@@ -1996,6 +2039,9 @@ pub(super) async fn run_external_cli_agent_chat(
                 );
             }
         } else {
+            // Non-owner group turns (or non-manager providers) never receive Owner's
+            // `manager_workspace` in `work_dir` or `allow_work_dirs`; they keep the
+            // normal project `work_dir` so troubleshooting & CR work seamlessly.
             apply_session_bound_work_dir(
                 &mut request,
                 session_work_dir.as_deref(),
@@ -2313,6 +2359,36 @@ pub(super) async fn run_external_cli_agent_chat(
             .provider_store
             .get(&ctx.provider.id)
             .unwrap_or_else(|| ctx.provider.clone());
+        if let Some(coordinator) = ctx.owner_approval {
+            if latest_provider_for_auth.provider_type == ImProviderType::Feishu
+                && latest_provider_for_auth.owner_auth_enabled
+                && crate::im_gateway::owner_auth::resolve_caller_role(
+                    &latest_provider_for_auth,
+                    current_event.source.user_id.as_deref(),
+                ) == crate::im_gateway::owner_auth::CallerRole::Owner
+            {
+                if let Some(owner_open_id) = latest_provider_for_auth
+                    .owner_open_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|v| !v.is_empty())
+                {
+                    let tsk = crate::im_gateway::owner_auth::build_thread_scope_key(
+                        &latest_provider_for_auth.id,
+                        &current_event,
+                        &input.session_key,
+                    );
+                    coordinator
+                        .promote_session_by_owner_message(
+                            &latest_provider_for_auth.id,
+                            &input.session_key,
+                            &tsk,
+                            owner_open_id,
+                        )
+                        .await;
+                }
+            }
+        }
         let non_owner_enforcement = owner_approval::prepare_non_owner_turn_enforcement(
             &mut request,
             ctx.client,

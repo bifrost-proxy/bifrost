@@ -525,12 +525,11 @@ pub(crate) async fn check_owner_approval(
 ) -> Result<(u16, serde_json::Value), String> {
     let worker = ensure_worker_from_controller().await?;
     let value = worker
-        .request_with_id(
+        .request_with_id_unbounded(
             uuid::Uuid::new_v4().to_string(),
             None,
             "im.owner_approval_check",
             serde_json::json!({ "bearerToken": bearer_token, "input": input }),
-            Some(Duration::from_secs(360)),
         )
         .await?;
     let status = value
@@ -543,6 +542,29 @@ pub(crate) async fn check_owner_approval(
         .cloned()
         .unwrap_or(serde_json::Value::Null);
     Ok((status, body))
+}
+
+#[cfg_attr(test, allow(dead_code))]
+pub(crate) async fn promote_owner_approval_session(
+    provider_id: &str,
+    session_key: &str,
+    thread_scope_key: &str,
+    owner_open_id: &str,
+) -> Result<crate::im_gateway::owner_auth::OwnerTakeoverPromoteOutcome, String> {
+    let worker = ensure_worker_from_controller().await?;
+    let value = worker
+        .request(
+            "im.owner_approval_promote",
+            serde_json::json!({
+                "providerId": provider_id,
+                "sessionKey": session_key,
+                "threadScopeKey": thread_scope_key,
+                "ownerOpenId": owner_open_id,
+            }),
+            Some(Duration::from_secs(WORKER_REQUEST_TIMEOUT_SECS)),
+        )
+        .await?;
+    serde_json::from_value(value).map_err(|error| format!("parse promote outcome: {error}"))
 }
 
 async fn reconcile_runtime(last_signature: &mut Option<String>) -> Result<(), String> {
@@ -783,6 +805,7 @@ pub fn run_im_gateway_worker_stdio(_admin_host: &str, admin_port: u16) -> Result
                 "im.owner_grants_revoke".to_string(),
                 "im.owner_grants_clear".to_string(),
                 "im.owner_approval_check".to_string(),
+                "im.owner_approval_promote".to_string(),
             ],
             move |frame, context| {
                 let service = service.clone();
@@ -988,6 +1011,39 @@ async fn handle_worker_frame(
                         "status": captured.status,
                         "body": body,
                     }))
+                }
+                "im.owner_approval_promote" => {
+                    let provider_id = request
+                        .payload
+                        .get("providerId")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or_default();
+                    let session_key = request
+                        .payload
+                        .get("sessionKey")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or_default();
+                    let thread_scope_key = request
+                        .payload
+                        .get("threadScopeKey")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or_default();
+                    let owner_open_id = request
+                        .payload
+                        .get("ownerOpenId")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or_default();
+                    let outcome = service
+                        .owner_approval_coordinator
+                        .promote_session_by_owner_message(
+                            provider_id,
+                            session_key,
+                            thread_scope_key,
+                            owner_open_id,
+                        )
+                        .await;
+                    serde_json::to_value(outcome)
+                        .map_err(|error| format!("serialize promote outcome: {error}"))
                 }
                 other => Err(format!("unsupported IM Gateway worker operation '{other}'")),
             };
@@ -2174,13 +2230,17 @@ done
             .add_grant(crate::im_gateway::owner_auth::OwnerGrant {
                 grant_id: "og_w1".to_string(),
                 provider_id: "feishu-main".to_string(),
+                chat_id: Some("oc_group_1".to_string()),
                 requester_open_id: "ou_guest".to_string(),
                 granted_by_open_id: "ou_owner".to_string(),
-                scope: crate::im_gateway::owner_auth::OwnerGrantScope::Always,
-                thread_scope_key: None,
+                scope: crate::im_gateway::owner_auth::OwnerGrantScope::SessionAlways,
+                thread_scope_key: Some("feishu:feishu-main:oc_group_1:session:sk_1".to_string()),
+                session_key: Some("sk_1".to_string()),
                 risk_tier: crate::im_gateway::owner_auth::RiskTier::Write,
                 action_pattern: "cmd:cargo test".to_string(),
                 summary: "cargo test".to_string(),
+                max_uses: None,
+                use_count: 0,
                 created_at: 1000,
             })
             .unwrap();
@@ -2207,6 +2267,16 @@ done
                 serde_json::json!({
                     "bearerToken": "invalid",
                     "input": { "toolName": "Read", "paths": ["README.md"] }
+                }),
+            ),
+            (
+                "og-promote",
+                "im.owner_approval_promote",
+                serde_json::json!({
+                    "providerId": "feishu-main",
+                    "sessionKey": "sk_1",
+                    "threadScopeKey": "feishu:feishu-main:oc_group_1:session:sk_1",
+                    "ownerOpenId": "ou_owner"
                 }),
             ),
         ] {
@@ -2255,7 +2325,7 @@ done
                 admin_port: 9900,
             });
             let mock_script = r#"
-printf '{"type":"hello","hello":{"protocolVersion":1,"workerKind":"im_gateway","workerInstanceId":"im-owner-test","pid":%s,"buildVersion":"test","startupToken":"%s","capabilities":["im.owner_grants_list","im.owner_grants_revoke","im.owner_grants_clear","im.owner_approval_check"]}}\n' "$$" "$BIFROST_WORKER_STARTUP_TOKEN"
+printf '{"type":"hello","hello":{"protocolVersion":1,"workerKind":"im_gateway","workerInstanceId":"im-owner-test","pid":%s,"buildVersion":"test","startupToken":"%s","capabilities":["im.owner_grants_list","im.owner_grants_revoke","im.owner_grants_clear","im.owner_approval_check","im.owner_approval_promote"]}}\n' "$$" "$BIFROST_WORKER_STARTUP_TOKEN"
 printf '{"type":"ready","worker_instance_id":"im-owner-test"}\n'
 while IFS= read -r line; do
   case "$line" in
@@ -2264,6 +2334,9 @@ while IFS= read -r line; do
       case "$line" in
         *'"operation":"im.owner_approval_check"'*)
           printf '{"type":"response","response":{"requestId":"%s","ok":true,"cancelled":false,"payload":{"status":200,"body":{"allowed":true}},"error":null}}\n' "$request_id"
+          ;;
+        *'"operation":"im.owner_approval_promote"'*)
+          printf '{"type":"response","response":{"requestId":"%s","ok":true,"cancelled":false,"payload":{"promotedTurns":1,"releasedApprovals":1},"error":null}}\n' "$request_id"
           ;;
         *)
           printf '{"type":"response","response":{"requestId":"%s","ok":true,"cancelled":false,"payload":{"success":true},"error":null}}\n' "$request_id"
@@ -2308,6 +2381,16 @@ done
             .unwrap();
             assert_eq!(status, 200);
             assert_eq!(body["allowed"], true);
+            let promoted = promote_owner_approval_session(
+                "feishu-main",
+                "sk_1",
+                "feishu:feishu-main:oc_1:session:sk_1",
+                "ou_owner",
+            )
+            .await
+            .unwrap();
+            assert_eq!(promoted.promoted_turns, 1);
+            assert_eq!(promoted.released_approvals, 1);
 
             let _ = supervisor
                 .unregister(IM_GATEWAY_WORKER_KEY, Duration::from_secs(1))

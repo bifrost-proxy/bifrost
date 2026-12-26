@@ -1351,6 +1351,7 @@ impl FeishuProgressCardSession {
         if self.handle.is_none() {
             return Ok(());
         }
+        redact_progress_snapshot_if_needed(&self.provider, &mut self.snapshot);
         if self.compact_card_mode {
             let card = build_feishu_compact_progress_card(&self.snapshot, true);
             let card_hash = compact_card_hash(&self.snapshot, true);
@@ -1974,9 +1975,11 @@ impl ImAgentProgressRegistry {
             for event in events {
                 guard.snapshot.apply_event(event);
             }
+            let provider_clone = guard.provider.clone();
+            redact_progress_snapshot_if_needed(&provider_clone, &mut guard.snapshot);
             (
                 Arc::clone(&guard.feishu),
-                guard.provider.clone(),
+                provider_clone,
                 progress_image_base_dir(&guard.snapshot),
                 guard.snapshot.clone(),
             )
@@ -1989,6 +1992,7 @@ impl ImAgentProgressRegistry {
             base_dir.as_deref(),
         )
         .await;
+        redact_progress_snapshot_if_needed(&provider, &mut rendered_snapshot);
         let mut session = session.lock().await;
         apply_rendered_progress_markdown(
             &mut session.snapshot,
@@ -2019,22 +2023,30 @@ impl ImAgentProgressRegistry {
             return markdown.to_string();
         };
         let session = Arc::clone(session.value());
-        let (feishu, provider, session_base_dir) = {
+        let (feishu, provider, session_base_dir, restrict_local) = {
             let guard = session.lock().await;
             (
                 Arc::clone(&guard.feishu),
                 guard.provider.clone(),
                 progress_image_base_dir(&guard.snapshot),
+                is_non_owner_group_progress_card(&guard.provider, &guard.snapshot),
             )
         };
         let effective_base_dir = base_dir
             .map(std::path::Path::to_path_buf)
             .or(session_base_dir);
-        feishu_markdown::render_markdown_images(
+        let policy = feishu_markdown::MarkdownImagePolicy {
+            restrict_local_to_workspace: restrict_local,
+            allowed_local_roots: effective_base_dir.iter().cloned().collect(),
+            #[cfg(test)]
+            allow_loopback_remote_for_test: false,
+        };
+        feishu_markdown::render_markdown_images_with_policy(
             &feishu,
             &provider,
             markdown,
             effective_base_dir.as_deref(),
+            &policy,
         )
         .await
     }
@@ -2144,27 +2156,46 @@ impl ImAgentProgressRegistry {
         }
         let session = self.sessions.get(session_key)?;
         let session = Arc::clone(session.value());
-        let (feishu, provider, base_dir) = {
+        let (feishu, provider, base_dir, restrict_local) = {
             let guard = session.lock().await;
             (
                 Arc::clone(&guard.feishu),
                 guard.provider.clone(),
                 progress_image_base_dir(&guard.snapshot),
+                is_non_owner_group_progress_card(&guard.provider, &guard.snapshot),
             )
         };
+        let policy = feishu_markdown::MarkdownImagePolicy {
+            restrict_local_to_workspace: restrict_local,
+            allowed_local_roots: base_dir.iter().cloned().collect(),
+            #[cfg(test)]
+            allow_loopback_remote_for_test: false,
+        };
         let output = match output {
-            Some(output) => Some(
-                feishu_markdown::render_markdown_images(
-                    &feishu,
-                    &provider,
-                    &output,
-                    base_dir.as_deref(),
+            Some(output) => {
+                let safe_output = if restrict_local {
+                    let extras: Vec<&str> = provider.secret_ref.as_deref().into_iter().collect();
+                    crate::im_gateway::owner_auth::redact_outbound_credentials(&output, &extras)
+                        .into_owned()
+                } else {
+                    output
+                };
+                Some(
+                    feishu_markdown::render_markdown_images_with_policy(
+                        &feishu,
+                        &provider,
+                        &safe_output,
+                        base_dir.as_deref(),
+                        &policy,
+                    )
+                    .await,
                 )
-                .await,
-            ),
+            }
             None => None,
         };
         let mut guard = session.lock().await;
+        let guard_provider = guard.provider.clone();
+        redact_progress_snapshot_if_needed(&guard_provider, &mut guard.snapshot);
         let result = guard.finish(output, failed).await;
         if let Err(error) = result {
             warn!(
@@ -2261,27 +2292,117 @@ fn progress_image_base_dir(snapshot: &ImAgentProgressSnapshot) -> Option<std::pa
         .map(std::path::PathBuf::from)
 }
 
+pub(crate) fn is_non_owner_group_progress_card(
+    provider: &ImProviderConfig,
+    snapshot: &ImAgentProgressSnapshot,
+) -> bool {
+    if provider.provider_type != super::types::ImProviderType::Feishu
+        || !provider.owner_auth_enabled
+    {
+        return false;
+    }
+    let Some(ctx) = snapshot.action_context.as_ref() else {
+        return snapshot.session_key.contains(":group:");
+    };
+    if ctx.chat_type != "group" {
+        return false;
+    }
+    crate::im_gateway::owner_auth::resolve_caller_role(provider, Some(ctx.user_id.as_str()))
+        == crate::im_gateway::owner_auth::CallerRole::NonOwner
+}
+
+pub(crate) fn redact_progress_snapshot_if_needed(
+    provider: &ImProviderConfig,
+    snapshot: &mut ImAgentProgressSnapshot,
+) {
+    if !is_non_owner_group_progress_card(provider, snapshot) {
+        return;
+    }
+    let extras: Vec<&str> = provider.secret_ref.as_deref().into_iter().collect();
+    let redact_in_place = |field: &mut String| {
+        if let std::borrow::Cow::Owned(redacted) =
+            crate::im_gateway::owner_auth::redact_outbound_credentials(field, &extras)
+        {
+            *field = redacted;
+        }
+    };
+    redact_in_place(&mut snapshot.output);
+    if let Some(plan) = snapshot.proposed_plan.as_mut() {
+        redact_in_place(plan);
+    }
+    if let Some(thought) = snapshot.last_thought.as_mut() {
+        redact_in_place(thought);
+    }
+    if let Some(notice) = snapshot.activity_notice.as_mut() {
+        redact_in_place(notice);
+    }
+    if let Some(tool) = snapshot.latest_tool.as_mut() {
+        if let Some(args) = tool.arguments.as_mut() {
+            redact_in_place(args);
+        }
+        if let Some(preview) = tool.result_preview.as_mut() {
+            redact_in_place(preview);
+        }
+    }
+    for item in &mut snapshot.timeline {
+        redact_in_place(&mut item.title);
+        redact_in_place(&mut item.summary);
+        redact_in_place(&mut item.detail);
+    }
+    for log in &mut snapshot.tool_calls {
+        redact_in_place(&mut log.arguments);
+        redact_in_place(&mut log.result);
+    }
+}
+
 async fn render_progress_snapshot_images(
     feishu: &FeishuProvider,
     provider: &ImProviderConfig,
     snapshot: &mut ImAgentProgressSnapshot,
     base_dir: Option<&std::path::Path>,
 ) {
-    snapshot.output =
-        feishu_markdown::render_markdown_images(feishu, provider, &snapshot.output, base_dir).await;
+    let policy = feishu_markdown::MarkdownImagePolicy {
+        restrict_local_to_workspace: is_non_owner_group_progress_card(provider, snapshot),
+        allowed_local_roots: base_dir.iter().map(|p| p.to_path_buf()).collect(),
+        #[cfg(test)]
+        allow_loopback_remote_for_test: false,
+    };
+    snapshot.output = feishu_markdown::render_markdown_images_with_policy(
+        feishu,
+        provider,
+        &snapshot.output,
+        base_dir,
+        &policy,
+    )
+    .await;
     if let Some(plan) = snapshot.proposed_plan.as_mut() {
-        *plan = feishu_markdown::render_markdown_images(feishu, provider, plan, base_dir).await;
+        *plan = feishu_markdown::render_markdown_images_with_policy(
+            feishu, provider, plan, base_dir, &policy,
+        )
+        .await;
     }
     if let Some(last_thought) = snapshot.last_thought.as_mut() {
-        *last_thought =
-            feishu_markdown::render_markdown_images(feishu, provider, last_thought, base_dir).await;
+        *last_thought = feishu_markdown::render_markdown_images_with_policy(
+            feishu,
+            provider,
+            last_thought,
+            base_dir,
+            &policy,
+        )
+        .await;
     }
     for item in &mut snapshot.timeline {
         if item.kind != ProgressTimelineKind::Thinking {
             continue;
         }
-        item.detail =
-            feishu_markdown::render_markdown_images(feishu, provider, &item.detail, base_dir).await;
+        item.detail = feishu_markdown::render_markdown_images_with_policy(
+            feishu,
+            provider,
+            &item.detail,
+            base_dir,
+            &policy,
+        )
+        .await;
         item.summary = truncate_one_line(&item.detail, 120);
     }
 }

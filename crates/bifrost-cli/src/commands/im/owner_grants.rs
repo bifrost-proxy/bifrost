@@ -10,7 +10,7 @@ use super::{api_url, http_delete, http_get, DEFAULT_IM_PROVIDER_ID};
 
 const OWNER_APPROVAL_URL_ENV: &str = "BIFROST_OWNER_APPROVAL_URL";
 const OWNER_APPROVAL_TOKEN_ENV: &str = "BIFROST_OWNER_APPROVAL_TOKEN";
-const HOOK_HTTP_TIMEOUT_SECS: u64 = 360;
+const HOOK_HTTP_CONNECT_TIMEOUT_SECS: u64 = 10;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct OwnerGrantsListArgs {
@@ -237,6 +237,17 @@ pub(super) fn parse_owner_grants_clear_args(args: &[String]) -> Result<OwnerGran
     Ok(OwnerGrantsClearArgs { provider_id, json })
 }
 
+fn format_grant_scope_cell(grant: &Value) -> String {
+    let scope = grant["scope"].as_str().unwrap_or("-");
+    if scope == "multi_use" {
+        if let Some(max_uses) = grant["max_uses"].as_u64() {
+            let used = grant["use_count"].as_u64().unwrap_or(0);
+            return format!("multi_use({used}/{max_uses})");
+        }
+    }
+    scope.to_string()
+}
+
 fn print_owner_grants_table(provider_id: &str, resp: &Value) {
     let empty = vec![];
     let grants = resp.as_array().unwrap_or(&empty);
@@ -248,20 +259,22 @@ fn print_owner_grants_table(provider_id: &str, resp: &Value) {
         return;
     }
     println!(
-        "{:<16} {:<24} {:<15} {:<16} {}",
+        "{:<16} {:<20} {:<22} {:<18} {:<16} {}",
         "GRANT_ID".bold(),
+        "CHAT_ID".bold(),
         "REQUESTER".bold(),
         "SCOPE".bold(),
         "RISK".bold(),
         "PATTERN".bold()
     );
-    println!("{}", "─".repeat(92));
+    println!("{}", "─".repeat(114));
     for grant in grants {
         println!(
-            "{:<16} {:<24} {:<15} {:<16} {}",
+            "{:<16} {:<20} {:<22} {:<18} {:<16} {}",
             grant["grant_id"].as_str().unwrap_or("-"),
+            grant["chat_id"].as_str().unwrap_or("-"),
             grant["requester_open_id"].as_str().unwrap_or("-"),
-            grant["scope"].as_str().unwrap_or("-"),
+            format_grant_scope_cell(grant),
             grant["risk_tier"].as_str().unwrap_or("-"),
             grant["action_pattern"].as_str().unwrap_or("-"),
         );
@@ -294,6 +307,18 @@ pub(super) fn handle_im_owner_approval_hook() -> Result<()> {
     );
     match outcome {
         HookOutcome::Allow => Ok(()),
+        HookOutcome::Skip { reason } => {
+            let skip_json = build_pretooluse_skip_json(&reason);
+            println!("{skip_json}");
+            eprintln!("Bifrost Owner Authorization skipped tool call (turn continues): {reason}");
+            std::process::exit(2);
+        }
+        HookOutcome::DenyAndStop { reason } => {
+            let stop_json = build_pretooluse_deny_and_stop_json(&reason);
+            println!("{stop_json}");
+            eprintln!("Bifrost Owner Authorization denied tool call and stopped turn: {reason}");
+            std::process::exit(2);
+        }
         HookOutcome::Deny { reason } => {
             let deny_json = build_pretooluse_deny_json(&reason);
             println!("{deny_json}");
@@ -306,11 +331,36 @@ pub(super) fn handle_im_owner_approval_hook() -> Result<()> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum HookOutcome {
     Allow,
+    Skip { reason: String },
     Deny { reason: String },
+    DenyAndStop { reason: String },
 }
 
 pub(super) fn build_pretooluse_deny_json(reason: &str) -> Value {
     json!({
+        "hookSpecificOutput": {
+            "hookEventName": "PreToolUse",
+            "permissionDecision": "deny",
+            "permissionDecisionReason": reason,
+        }
+    })
+}
+
+pub(super) fn build_pretooluse_skip_json(reason: &str) -> Value {
+    json!({
+        "continue": true,
+        "hookSpecificOutput": {
+            "hookEventName": "PreToolUse",
+            "permissionDecision": "deny",
+            "permissionDecisionReason": reason,
+        }
+    })
+}
+
+pub(super) fn build_pretooluse_deny_and_stop_json(reason: &str) -> Value {
+    json!({
+        "continue": false,
+        "stopReason": reason,
         "hookSpecificOutput": {
             "hookEventName": "PreToolUse",
             "permissionDecision": "deny",
@@ -407,8 +457,10 @@ pub(super) fn evaluate_pretooluse_hook(raw_stdin: &str, url: &str, token: &str) 
     }
 
     let payload = extract_hook_check_payload(raw_stdin);
+    // No total request/read timeout: Owner approval waits indefinitely by default
+    // until Owner decides or the turn is stopped/cancelled.
     let agent = ureq::AgentBuilder::new()
-        .timeout(Duration::from_secs(HOOK_HTTP_TIMEOUT_SECS))
+        .timeout_connect(Duration::from_secs(HOOK_HTTP_CONNECT_TIMEOUT_SECS))
         .build();
     let response = match agent
         .post(url)
@@ -447,6 +499,24 @@ pub(super) fn evaluate_pretooluse_hook(raw_stdin: &str, url: &str, token: &str) 
     };
     if parsed.get("allowed").and_then(Value::as_bool) == Some(true) {
         HookOutcome::Allow
+    } else if parsed.get("stopTurn").and_then(Value::as_bool) == Some(true)
+        || parsed.get("decision").and_then(Value::as_str) == Some("deny_and_stop")
+    {
+        let reason = parsed
+            .get("reason")
+            .and_then(Value::as_str)
+            .unwrap_or("Owner denied this action and stopped the running turn.")
+            .to_string();
+        HookOutcome::DenyAndStop { reason }
+    } else if parsed.get("skipped").and_then(Value::as_bool) == Some(true)
+        || parsed.get("decision").and_then(Value::as_str) == Some("skip")
+    {
+        let reason = parsed
+            .get("reason")
+            .and_then(Value::as_str)
+            .unwrap_or("该风险操作已被跳过，请在不执行该动作的前提下继续完成剩余分析或回复。")
+            .to_string();
+        HookOutcome::Skip { reason }
     } else {
         let reason = parsed
             .get("reason")
@@ -563,6 +633,19 @@ mod tests {
             deny["hookSpecificOutput"]["permissionDecisionReason"],
             "Owner denied"
         );
+
+        let skip = build_pretooluse_skip_json("skipped guidance");
+        assert_eq!(skip["continue"], true);
+        assert_eq!(skip["hookSpecificOutput"]["permissionDecision"], "deny");
+        assert_eq!(
+            skip["hookSpecificOutput"]["permissionDecisionReason"],
+            "skipped guidance"
+        );
+
+        let stop = build_pretooluse_deny_and_stop_json("stopped");
+        assert_eq!(stop["continue"], false);
+        assert_eq!(stop["stopReason"], "stopped");
+        assert_eq!(stop["hookSpecificOutput"]["permissionDecision"], "deny");
     }
 
     #[tokio::test]
@@ -618,6 +701,40 @@ mod tests {
                 "riskTier": "public_read",
                 "actionPattern": "read_tool:read",
                 "reason": "ok"
+            })))
+            .mount(&server)
+            .await;
+
+        Mock::given(method("POST"))
+            .and(path(
+                "/_bifrost/api/im-gateway/internal/owner-approval/check",
+            ))
+            .and(header("authorization", "Bearer tok_skip"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "decision": "skip",
+                "allowed": false,
+                "skipped": true,
+                "stopTurn": false,
+                "riskTier": "write",
+                "actionPattern": "cmd:cargo test",
+                "reason": "该风险操作已被跳过，请在不执行该动作的前提下继续完成剩余分析或回复。"
+            })))
+            .mount(&server)
+            .await;
+
+        Mock::given(method("POST"))
+            .and(path(
+                "/_bifrost/api/im-gateway/internal/owner-approval/check",
+            ))
+            .and(header("authorization", "Bearer tok_stop"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "decision": "deny_and_stop",
+                "allowed": false,
+                "skipped": false,
+                "stopTurn": true,
+                "riskTier": "critical_sensitive",
+                "actionPattern": "critical_path:~/.ssh/",
+                "reason": "Owner stopped turn"
             })))
             .mount(&server)
             .await;
@@ -707,6 +824,33 @@ mod tests {
                 "tok_deny",
             );
             assert!(matches!(deny, HookOutcome::Deny { .. }));
+
+            let skip = evaluate_pretooluse_hook(
+                r#"{"tool_name":"Bash","tool_input":{"command":"cargo test"}}"#,
+                &check_url,
+                "tok_skip",
+            );
+            assert!(matches!(skip, HookOutcome::Skip { .. }));
+
+            let stop = evaluate_pretooluse_hook(
+                r#"{"tool_name":"Read","tool_input":{"file_path":"~/.ssh/id_rsa"}}"#,
+                &check_url,
+                "tok_stop",
+            );
+            assert!(matches!(stop, HookOutcome::DenyAndStop { .. }));
+
+            assert_eq!(
+                format_grant_scope_cell(&json!({
+                    "scope": "multi_use",
+                    "use_count": 2,
+                    "max_uses": 5
+                })),
+                "multi_use(2/5)"
+            );
+            assert_eq!(
+                format_grant_scope_cell(&json!({ "scope": "session_always" })),
+                "session_always"
+            );
 
             // Fail closed on missing token or unreachable URL
             assert!(matches!(

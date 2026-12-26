@@ -96,7 +96,42 @@ export const OwnerGrantsSection: React.FC<OwnerGrantsSectionProps> = ({
     }
   };
 
+  const renderScopeTag = (record: ImOwnerGrant) => {
+    switch (record.scope) {
+      case "multi_use":
+        return (
+          <Tag color="purple">
+            {t("imGateway.ownerGrants.scopeMultiUse", {
+              used: record.use_count ?? 0,
+              max: record.max_uses ?? 0,
+            })}
+          </Tag>
+        );
+      case "session_always":
+        return (
+          <Tag color="cyan">{t("imGateway.ownerGrants.scopeSessionAlways")}</Tag>
+        );
+      case "always":
+        return <Tag color="blue">{t("imGateway.ownerGrants.scopeAlways")}</Tag>;
+      default:
+        return <Tag color="cyan">{t("imGateway.ownerGrants.scopeThread")}</Tag>;
+    }
+  };
+
   const columns: ColumnsType<ImOwnerGrant> = [
+    {
+      title: t("imGateway.ownerGrants.colChat"),
+      dataIndex: "chat_id",
+      key: "chat_id",
+      render: (value?: string) =>
+        value ? (
+          <Text code ellipsis={{ tooltip: value }} style={{ maxWidth: 160 }}>
+            {value}
+          </Text>
+        ) : (
+          <Text type="secondary">-</Text>
+        ),
+    },
     {
       title: t("imGateway.ownerGrants.colRequester"),
       dataIndex: "requester_open_id",
@@ -107,12 +142,8 @@ export const OwnerGrantsSection: React.FC<OwnerGrantsSectionProps> = ({
       title: t("imGateway.ownerGrants.colScope"),
       dataIndex: "scope",
       key: "scope",
-      render: (scope: ImOwnerGrant["scope"]) =>
-        scope === "always" ? (
-          <Tag color="blue">{t("imGateway.ownerGrants.scopeAlways")}</Tag>
-        ) : (
-          <Tag color="cyan">{t("imGateway.ownerGrants.scopeThread")}</Tag>
-        ),
+      render: (_: ImOwnerGrant["scope"], record: ImOwnerGrant) =>
+        renderScopeTag(record),
     },
     {
       title: t("imGateway.ownerGrants.colRisk"),

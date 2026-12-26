@@ -120,17 +120,33 @@ pub(super) fn format_effective_im_runner(
     format!("当前 Runner：`{}`", effective.runner_id)
 }
 
+#[cfg(test)]
 pub(super) fn format_effective_im_work_dir(
     group_context_store: &ImGroupContextStore,
     session_key: &str,
     agent_config: &crate::im_gateway::agent::ImAgentConfig,
+) -> String {
+    format_effective_im_work_dir_for_caller(group_context_store, session_key, agent_config, false)
+}
+
+pub(super) fn format_effective_im_work_dir_for_caller(
+    group_context_store: &ImGroupContextStore,
+    session_key: &str,
+    agent_config: &crate::im_gateway::agent::ImAgentConfig,
+    sanitize_for_non_owner: bool,
 ) -> String {
     let work_dir = group_context_store
         .work_dir_by_session(session_key)
         .ok()
         .flatten()
         .unwrap_or_else(|| agent_config.resolve_work_dir());
-    format!("当前线程工作目录：\n`{}`", work_dir.display())
+    let rendered = work_dir.display().to_string();
+    let display = if sanitize_for_non_owner {
+        crate::im_gateway::owner_auth::sanitize_display_work_dir_for_non_owner(&rendered)
+    } else {
+        rendered
+    };
+    format!("当前线程工作目录：\n`{display}`")
 }
 
 pub(super) fn resolve_im_runner_selection(

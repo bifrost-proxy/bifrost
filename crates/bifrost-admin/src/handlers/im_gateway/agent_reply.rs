@@ -14,6 +14,18 @@ pub(super) struct AgentReplyLocalImage {
     pub(super) path: PathBuf,
 }
 
+pub(super) fn maybe_redact_outbound_reply_for_event<'a>(
+    provider: &ImProviderConfig,
+    event: &ImEvent,
+    text: &'a str,
+) -> std::borrow::Cow<'a, str> {
+    if !crate::im_gateway::owner_auth::is_non_owner_group_event(provider, event) {
+        return std::borrow::Cow::Borrowed(text);
+    }
+    let extras: Vec<&str> = provider.secret_ref.as_deref().into_iter().collect();
+    crate::im_gateway::owner_auth::redact_outbound_credentials(text, &extras)
+}
+
 /// Convert agent Markdown before it is placed into a Feishu card.
 ///
 /// Local image references such as `![chart](./chart.png)` or `![chart](/tmp/chart.png)`
@@ -26,8 +38,24 @@ pub(super) async fn render_agent_markdown_for_feishu(
     markdown: &str,
     base_dir: Option<&Path>,
 ) -> String {
-    crate::im_gateway::progress_card::feishu_markdown::render_markdown_images(
-        feishu, provider, markdown, base_dir,
+    render_agent_markdown_for_feishu_with_policy(feishu, provider, markdown, base_dir, false).await
+}
+
+pub(super) async fn render_agent_markdown_for_feishu_with_policy(
+    feishu: &crate::im_gateway::feishu::FeishuProvider,
+    provider: &ImProviderConfig,
+    markdown: &str,
+    base_dir: Option<&Path>,
+    restrict_local_to_workspace: bool,
+) -> String {
+    let policy = crate::im_gateway::progress_card::feishu_markdown::MarkdownImagePolicy {
+        restrict_local_to_workspace,
+        allowed_local_roots: base_dir.iter().map(|p| p.to_path_buf()).collect(),
+        #[cfg(test)]
+        allow_loopback_remote_for_test: false,
+    };
+    crate::im_gateway::progress_card::feishu_markdown::render_markdown_images_with_policy(
+        feishu, provider, markdown, base_dir, &policy,
     )
     .await
 }
@@ -280,6 +308,8 @@ pub(super) async fn send_agent_ephemeral_or_reply(
     message_log_store: &Arc<ImMessageLogStore>,
     follow_up_ctx: Option<FollowUpContext>,
 ) -> Option<String> {
+    let redacted_reply = maybe_redact_outbound_reply_for_event(provider, event, reply_text);
+    let reply_text = redacted_reply.as_ref();
     if provider.provider_type == ImProviderType::Feishu
         && event.source.chat_type.as_deref() == Some("group")
     {
@@ -428,7 +458,8 @@ async fn send_feishu_doc_comment_reply_if_applicable(
         return None;
     }
     let feishu = client.feishu()?;
-    let trimmed = reply_text.trim();
+    let redacted_reply = maybe_redact_outbound_reply_for_event(provider, event, reply_text);
+    let trimmed = redacted_reply.trim();
     if trimmed.is_empty() {
         return Some(None);
     }
@@ -660,7 +691,8 @@ pub(super) async fn send_manager_natural_reply_with_receipt(
     ) else {
         return AgentReplyReceipt::default();
     };
-    let text_to_send = reply_text.trim().to_string();
+    let redacted_reply = maybe_redact_outbound_reply_for_event(provider, event, reply_text);
+    let text_to_send = redacted_reply.trim().to_string();
     let mut receipt = AgentReplyReceipt::default();
     if !text_to_send.is_empty() {
         let thread_reply_msg_id =
@@ -830,10 +862,19 @@ async fn send_agent_reply_with_title_and_base_dir_receipt(
             thread_id: None,
         };
     }
+    let redacted_reply = maybe_redact_outbound_reply_for_event(provider, event, reply_text);
+    let reply_text = redacted_reply.as_ref();
+    let non_owner_group = crate::im_gateway::owner_auth::is_non_owner_group_event(provider, event);
     let image_base_dir = agent_reply_base_dir(provider, work_dir);
     let reply_text_for_card = if let Some(feishu) = client.feishu() {
-        render_agent_markdown_for_feishu(&feishu, provider, reply_text, image_base_dir.as_deref())
-            .await
+        render_agent_markdown_for_feishu_with_policy(
+            &feishu,
+            provider,
+            reply_text,
+            image_base_dir.as_deref(),
+            non_owner_group,
+        )
+        .await
     } else {
         reply_text.to_string()
     };

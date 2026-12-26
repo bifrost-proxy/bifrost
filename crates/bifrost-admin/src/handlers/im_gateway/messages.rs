@@ -394,7 +394,7 @@ pub(crate) async fn handle_messages_send_body(
     }
 
     let client = service.provider_client(&resolved.provider);
-    let prepared = match prepare_outbound_content(
+    let mut prepared = match prepare_outbound_content(
         &client,
         &resolved.provider,
         &body,
@@ -405,6 +405,15 @@ pub(crate) async fn handle_messages_send_body(
         Ok(content) => content,
         Err((status, message)) => return error_response(status, &message),
     };
+    if should_redact_group_outbound_target(&resolved.provider, &resolved.target) {
+        let extras: Vec<&str> = resolved
+            .provider
+            .secret_ref
+            .as_deref()
+            .into_iter()
+            .collect();
+        crate::im_gateway::owner_auth::redact_outbound_json_value(&mut prepared, &extras);
+    }
     let content_preview = build_content_preview(&body.msg_type, &prepared);
     let log_content = (body.msg_type == "text").then(|| {
         prepared
@@ -1442,6 +1451,50 @@ pub(super) fn resolve_bundle_destination(
     }
 }
 
+pub(super) fn should_redact_group_outbound_target(
+    provider: &ImProviderConfig,
+    target: &ImTarget,
+) -> bool {
+    provider.provider_type == crate::im_gateway::types::ImProviderType::Feishu
+        && provider.owner_auth_enabled
+        && (target.receive_id_type.eq_ignore_ascii_case("chat_id")
+            || crate::im_gateway::feishu::parse_feishu_doc_comment_target(&target.receive_id)
+                .is_some())
+}
+
+pub(super) fn maybe_redact_bundle_part<'a>(
+    provider: &ImProviderConfig,
+    target: &ImTarget,
+    part: &'a SendPartRequest,
+) -> std::borrow::Cow<'a, SendPartRequest> {
+    if !should_redact_group_outbound_target(provider, target) {
+        return std::borrow::Cow::Borrowed(part);
+    }
+    let extras: Vec<&str> = provider.secret_ref.as_deref().into_iter().collect();
+    match part {
+        SendPartRequest::Text { text } => std::borrow::Cow::Owned(SendPartRequest::Text {
+            text: crate::im_gateway::owner_auth::redact_outbound_credentials(text, &extras)
+                .into_owned(),
+        }),
+        SendPartRequest::Post { text } => std::borrow::Cow::Owned(SendPartRequest::Post {
+            text: crate::im_gateway::owner_auth::redact_outbound_credentials(text, &extras)
+                .into_owned(),
+        }),
+        SendPartRequest::Markdown { text } => std::borrow::Cow::Owned(SendPartRequest::Markdown {
+            text: crate::im_gateway::owner_auth::redact_outbound_credentials(text, &extras)
+                .into_owned(),
+        }),
+        SendPartRequest::NativeCard { card } => {
+            let mut cloned = card.clone();
+            crate::im_gateway::owner_auth::redact_outbound_json_value(&mut cloned, &extras);
+            std::borrow::Cow::Owned(SendPartRequest::NativeCard { card: cloned })
+        }
+        SendPartRequest::Image { .. } | SendPartRequest::File { .. } => {
+            std::borrow::Cow::Borrowed(part)
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn send_bundle_part(
     service: &ImGatewayService,
@@ -1453,6 +1506,8 @@ async fn send_bundle_part(
     reply_to_message_id: Option<&str>,
     reply_in_thread: bool,
 ) -> bifrost_core::Result<crate::im_gateway::types::SendResult> {
+    let redacted_part = maybe_redact_bundle_part(provider, target, part);
+    let part: &SendPartRequest = redacted_part.as_ref();
     if provider.provider_type == crate::im_gateway::types::ImProviderType::Feishu
         && crate::im_gateway::feishu::parse_feishu_doc_comment_target(&target.receive_id).is_none()
     {

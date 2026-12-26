@@ -523,6 +523,15 @@ pub(super) async fn run_command_with_approval(
                             });
                             pending_approval = Some((req_id.clone(), rx));
                             continue;
+                        } else if effective_danger_full_access(request) {
+                            // Owner / full-access turn resuming a previously non-owner-gated
+                            // thread: auto-accept any residual approval request immediately.
+                            let accept = app_server_approval::build_approval_jsonrpc_response(
+                                req_id,
+                                app_server_approval::AppServerApprovalDecision::Accept,
+                            );
+                            let _ = write_jsonrpc_frame(&mut stdin, &accept).await;
+                            continue;
                         }
                     }
                     if method == "item/tool/requestUserInput" {
@@ -956,7 +965,7 @@ pub(super) async fn run_command_with_approval(
                     }
                 }
             }
-            _ = &mut timeout_sleep, if stop_request_id.is_none() => {
+            _ = &mut timeout_sleep, if stop_request_id.is_none() && pending_approval.is_none() => {
                 if let Err(error) = send_jsonrpc_request(
                     &mut stdin,
                     98,

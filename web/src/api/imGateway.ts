@@ -464,7 +464,11 @@ export async function createFeishuSetupProvider(
   return post(`${BASE}/providers/feishu-setup/${encodeURIComponent(sessionId)}/provider`, data);
 }
 
-export type OwnerGrantScope = "thread_session" | "always";
+export type OwnerGrantScope =
+  | "multi_use"
+  | "session_always"
+  | "thread_session"
+  | "always";
 export type OwnerGrantRiskTier =
   | "public_read"
   | "write"
@@ -474,13 +478,17 @@ export type OwnerGrantRiskTier =
 export interface ImOwnerGrant {
   grant_id: string;
   provider_id: string;
+  chat_id?: string;
   requester_open_id: string;
   granted_by_open_id: string;
   scope: OwnerGrantScope;
   thread_scope_key?: string;
+  session_key?: string;
   risk_tier: OwnerGrantRiskTier;
   action_pattern: string;
   summary: string;
+  max_uses?: number;
+  use_count?: number;
   created_at: number;
 }
 

@@ -3253,6 +3253,29 @@ pub(super) fn resolve_manager_cli_prefix(
     format!("{data_dir_prefix}{bin}{port_flags}")
 }
 
+/// Returns true only when `task` explicitly belongs to the given group `chat_id`.
+/// Prevents group messages from cross-binding Owner P2P workers or workers from
+/// other group chats via `wt_xxx` task IDs or quoted message anchors.
+pub(super) fn manager_task_belongs_to_group_chat(task: &ManagerTask, chat_id: &str) -> bool {
+    let chat_id = chat_id.trim();
+    if chat_id.is_empty() {
+        return false;
+    }
+    if task.im_receive_id_type.as_deref() == Some("chat_id")
+        && task.im_receive_id.as_deref().map(str::trim) == Some(chat_id)
+        && task.parent_session_key.contains(":group:")
+    {
+        return true;
+    }
+    if let Some((_, after_group)) = task.parent_session_key.split_once(":group:") {
+        let bound_chat = after_group.split(':').next().unwrap_or(after_group).trim();
+        if bound_chat == chat_id {
+            return true;
+        }
+    }
+    false
+}
+
 pub(crate) fn format_manager_im_send_hints(
     ack_content_flag: &str,
     is_windows: bool,

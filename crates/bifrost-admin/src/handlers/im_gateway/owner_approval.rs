@@ -1,6 +1,7 @@
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 
 use chrono::{Local, TimeZone};
 use hyper::{body::Incoming, Method, Request, Response, StatusCode};
@@ -12,21 +13,29 @@ use crate::im_gateway::external_cli::{
     ExternalCliRunRequest, ExternalCliTransport, CLAUDE_CODE_ADAPTER, TRAEX_ADAPTER,
 };
 use crate::im_gateway::feishu::card_action::{
-    build_feishu_signed_button_value, FeishuChoiceCardBinding, FEISHU_CHOICE_CARD_TTL,
+    build_feishu_signed_button_value, FeishuChoiceCardBinding,
 };
 use crate::im_gateway::owner_auth::{
     build_thread_scope_key, coordinator::OwnerApprovalCardSettlement,
-    requires_owner_authorization_gate, ActionClassificationInput, ActiveTurnApprovalContext,
-    ApprovalCheckResponse, ApprovalDeliveryOutcome, OwnerApprovalCardDeliverer,
-    OwnerApprovalCoordinator, OwnerApprovalDecision, OwnerApprovalPrompt,
-    OwnerApprovalResolveOutcome, RiskTier, TurnApprovalLease, OWNER_APPROVAL_TOKEN_ENV,
-    OWNER_APPROVAL_TURN_ID_ENV, OWNER_APPROVAL_URL_ENV,
+    is_owner_control_command_blocking_takeover, is_pure_owner_continue_ack,
+    requires_owner_authorization_gate, resolve_caller_role, ActionClassificationInput,
+    ActiveTurnApprovalContext, ApprovalCheckResponse, ApprovalDeliveryOutcome, CallerRole,
+    OwnerApprovalCardDeliverer, OwnerApprovalCoordinator, OwnerApprovalDecision,
+    OwnerApprovalPrompt, OwnerApprovalResolveOutcome, RiskTier, TurnApprovalLease,
+    OWNER_APPROVAL_TOKEN_ENV, OWNER_APPROVAL_TURN_ID_ENV, OWNER_APPROVAL_URL_ENV,
 };
 
 use super::*;
 
 const NON_SENSITIVE_GROUP_DM_NOTICE: &str =
     "🔒 该操作涉及敏感数据读/写，已私聊发送授权卡片给设备 Owner 确认，请稍候。";
+/// Approval cards default to unlimited wait, so signed callback buttons use a
+/// long 30-day TTL rather than expiring while the Owner is away.
+const OWNER_APPROVAL_CARD_TTL: Duration = Duration::from_secs(30 * 24 * 60 * 60);
+/// Claude Code PreToolUse command hooks default to a 60s timeout unless
+/// `timeout` (seconds) is explicitly specified; set 24h so human approval does
+/// not prematurely time out.
+const CLAUDE_PRETOOLUSE_HOOK_TIMEOUT_SECS: u64 = 24 * 60 * 60;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum OwnerApprovalCallbackCommand {
@@ -117,7 +126,7 @@ pub(super) fn format_owner_approval_summary(
     ];
     if prompt.classification.risk_tier == RiskTier::CriticalSensitive {
         lines.push(
-            "- **安全限制**：高危敏感操作仅支持「允许本次」，不提供「始终允许」持久化授权。"
+            "- **安全限制**：高危敏感操作仅支持「允许本次」「跳过此步」或「拒绝并停止」，不提供多次或会话持续授权。"
                 .to_string(),
         );
     }
@@ -139,24 +148,24 @@ pub(super) fn build_owner_approval_card(
         chat_type: chat_type_for_binding.to_string(),
         user_id: prompt.owner_open_id.clone(),
     };
-    let expires_at_ms = now_ms_val.saturating_add(FEISHU_CHOICE_CARD_TTL.as_millis() as u64);
+    let expires_at_ms = now_ms_val.saturating_add(OWNER_APPROVAL_CARD_TTL.as_millis() as u64);
     let aid = &prompt.approval_id;
 
     let mut button_specs: Vec<(&str, String, &str)> =
         vec![("允许本次", format!("/owner_approve {aid} once"), "primary")];
     if prompt.classification.risk_tier.allows_persistent_grant() {
         button_specs.push((
-            "本话题始终允许",
-            format!("/owner_approve {aid} thread"),
+            "允许 5 次",
+            format!("/owner_approve {aid} multi:5"),
             "default",
         ));
         button_specs.push((
-            "始终允许",
-            format!("/owner_approve {aid} always"),
+            "本会话始终有效",
+            format!("/owner_approve {aid} session"),
             "default",
         ));
     }
-    button_specs.push(("拒绝", format!("/owner_approve {aid} deny"), "danger_text"));
+    button_specs.push(("跳过此步", format!("/owner_approve {aid} skip"), "default"));
     button_specs.push((
         "拒绝并停止",
         format!("/owner_approve {aid} deny_stop"),
@@ -250,7 +259,7 @@ pub(super) fn build_settled_owner_approval_card(
     };
     let expires_at_ms = settlement
         .resolved_at_ms
-        .saturating_add(FEISHU_CHOICE_CARD_TTL.as_millis() as u64);
+        .saturating_add(OWNER_APPROVAL_CARD_TTL.as_millis() as u64);
 
     let mut follow_buttons: Vec<(&str, String, &str)> = Vec::new();
     if let Some(grant_id) = settlement.grant_id.as_deref() {
@@ -718,7 +727,7 @@ pub(super) async fn handle_owner_approval_callback_command(
                         client,
                         &latest_provider,
                         expected_owner,
-                        "⚠️ 高危敏感操作不允许授予持久化授权，请仅使用「允许本次」或「拒绝」。",
+                        "⚠️ 高危敏感操作不允许授予多次或会话持续授权，请仅使用「允许本次」「跳过此步」或「拒绝并停止」。",
                         message_log_store,
                     )
                     .await;
@@ -854,6 +863,79 @@ impl Drop for NonOwnerTurnEnforcement {
     }
 }
 
+/// When the verified Owner sends a normal (non-control) message in the same
+/// chat/thread as an active or pending non-owner turn, promote the turn to
+/// Owner-authorized and release any suspended approval cards.
+///
+/// Returns `true` when the message was a pure continue/confirmation ack on an
+/// active session that released at least one pending approval — callers should
+/// complete the inbound event immediately without queuing a duplicate turn.
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn handle_owner_in_thread_takeover_if_applicable(
+    provider: &ImProviderConfig,
+    provider_store: &Arc<ImProviderStore>,
+    event: &ImEvent,
+    session_key: &str,
+    message_text: &str,
+    session_is_active: bool,
+    coordinator: Option<&Arc<OwnerApprovalCoordinator>>,
+) -> bool {
+    let latest_provider = provider_store
+        .get(&provider.id)
+        .unwrap_or_else(|| provider.clone());
+    if latest_provider.provider_type != ImProviderType::Feishu
+        || !latest_provider.owner_auth_enabled
+    {
+        return false;
+    }
+    if resolve_caller_role(&latest_provider, event.source.user_id.as_deref()) != CallerRole::Owner {
+        return false;
+    }
+    if is_owner_control_command_blocking_takeover(message_text) {
+        return false;
+    }
+    let Some(owner_open_id) = latest_provider
+        .owner_open_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+    else {
+        return false;
+    };
+    let thread_scope_key = build_thread_scope_key(&latest_provider.id, event, session_key);
+
+    let outcome = if let Some(coord) = coordinator {
+        coord
+            .promote_session_by_owner_message(
+                &latest_provider.id,
+                session_key,
+                &thread_scope_key,
+                owner_open_id,
+            )
+            .await
+    } else {
+        #[cfg(not(test))]
+        if use_isolated_im_gateway_owner_auth() {
+            crate::worker_runtime::im_gateway::promote_owner_approval_session(
+                &latest_provider.id,
+                session_key,
+                &thread_scope_key,
+                owner_open_id,
+            )
+            .await
+            .unwrap_or_default()
+        } else {
+            Default::default()
+        }
+        #[cfg(test)]
+        {
+            Default::default()
+        }
+    };
+
+    session_is_active && outcome.released_approvals > 0 && is_pure_owner_continue_ack(message_text)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn prepare_non_owner_turn_enforcement(
     request: &mut ExternalCliRunRequest,
@@ -867,6 +949,18 @@ pub(super) fn prepare_non_owner_turn_enforcement(
     proxy_port: Option<u16>,
 ) -> Option<NonOwnerTurnEnforcement> {
     if !requires_owner_authorization_gate(provider, event) {
+        // Defense-in-depth (Scenario B): ensure zero non-owner approval env vars
+        // or PreToolUse hook settings ever leak into an Owner turn.
+        request.adapter_config.env.remove(OWNER_APPROVAL_URL_ENV);
+        request.adapter_config.env.remove(OWNER_APPROVAL_TOKEN_ENV);
+        request
+            .adapter_config
+            .env
+            .remove(OWNER_APPROVAL_TURN_ID_ENV);
+        request
+            .adapter_config
+            .extra
+            .remove("bifrostOwnerApprovalSettingsFile");
         return None;
     }
 
@@ -938,6 +1032,7 @@ pub(super) fn prepare_non_owner_turn_enforcement(
         workspace_roots: workspace_roots.clone(),
         deliverer,
         stop_callback,
+        owner_takeover_authorized: Arc::new(AtomicBool::new(false)),
     };
 
     let lease = coordinator.register_turn(turn_ctx.clone());
@@ -985,6 +1080,8 @@ pub(super) fn prepare_non_owner_turn_enforcement(
                         AppServerApprovalDecision::Accept
                     } else if res.stop_turn {
                         AppServerApprovalDecision::DeclineAndStop
+                    } else if res.skipped || res.decision == "skip" {
+                        AppServerApprovalDecision::Skip
                     } else {
                         AppServerApprovalDecision::Decline
                     }
@@ -1042,7 +1139,8 @@ fn write_claude_pretooluse_hook_settings_file() -> Option<PathBuf> {
                     "hooks": [
                         {
                             "type": "command",
-                            "command": hook_cmd
+                            "command": hook_cmd,
+                            "timeout": CLAUDE_PRETOOLUSE_HOOK_TIMEOUT_SECS
                         }
                     ]
                 }

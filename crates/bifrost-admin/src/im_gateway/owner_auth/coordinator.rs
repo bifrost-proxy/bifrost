@@ -1,5 +1,6 @@
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -15,11 +16,13 @@ use super::{
     OwnerApprovalDecision, OwnerGrant, OwnerGrantScope, RiskTier,
 };
 
-pub const DEFAULT_OWNER_APPROVAL_TIMEOUT_SECS: u64 = 300;
 pub const OWNER_APPROVAL_TIMEOUT_ENV: &str = "BIFROST_OWNER_APPROVAL_TIMEOUT_SECS";
 pub const OWNER_APPROVAL_URL_ENV: &str = "BIFROST_OWNER_APPROVAL_URL";
 pub const OWNER_APPROVAL_TOKEN_ENV: &str = "BIFROST_OWNER_APPROVAL_TOKEN";
 pub const OWNER_APPROVAL_TURN_ID_ENV: &str = "BIFROST_OWNER_APPROVAL_TURN_ID";
+pub const SKIP_ACTION_FEEDBACK_REASON: &str =
+    "该风险操作已被跳过，请在不执行该动作的前提下继续完成剩余分析或回复。";
+pub const OWNER_TAKEOVER_SETTLEMENT_LABEL: &str = "✅ 主人已在会话中发消息继续（自动切换为已授权）";
 
 const MAX_SETTLED_APPROVAL_RECORDS: usize = 512;
 
@@ -96,6 +99,17 @@ pub struct ActiveTurnApprovalContext {
     pub workspace_roots: Vec<String>,
     pub deliverer: Arc<dyn OwnerApprovalCardDeliverer>,
     pub stop_callback: TurnStopCallback,
+    /// Shared atomic flag flipped to `true` when the Owner sends a normal
+    /// continuation message in the same chat/thread while this turn is active.
+    pub owner_takeover_authorized: Arc<AtomicBool>,
+}
+
+/// Summary returned when an Owner message promotes an active non-owner session.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OwnerTakeoverPromoteOutcome {
+    pub promoted_turns: usize,
+    pub released_approvals: usize,
 }
 
 /// Result returned to `app_server` or the internal PreToolUse HTTP endpoint.
@@ -104,6 +118,8 @@ pub struct ActiveTurnApprovalContext {
 pub struct ApprovalCheckResponse {
     pub decision: String,
     pub allowed: bool,
+    #[serde(default)]
+    pub skipped: bool,
     pub stop_turn: bool,
     pub risk_tier: RiskTier,
     pub action_pattern: String,
@@ -149,6 +165,7 @@ struct PendingOwnerApproval {
     card_message_id: Option<String>,
     card_is_ephemeral: bool,
     summary_markdown: String,
+    deliverer: Arc<dyn OwnerApprovalCardDeliverer>,
     stop_callback: TurnStopCallback,
     tx: oneshot::Sender<OwnerApprovalResolution>,
 }
@@ -187,22 +204,42 @@ impl Drop for TurnApprovalLease {
     }
 }
 
+/// RAII guard removing a pending approval entry if `evaluate_and_wait` is
+/// dropped/cancelled (e.g. client HTTP disconnect or task abort) before settlement.
+struct PendingApprovalCleanupGuard<'a> {
+    pending: &'a DashMap<String, PendingOwnerApproval>,
+    approval_id: String,
+}
+
+impl Drop for PendingApprovalCleanupGuard<'_> {
+    fn drop(&mut self) {
+        self.pending.remove(&self.approval_id);
+    }
+}
+
 /// Central coordinator bridging `app_server`, `PreToolUse` hooks, Feishu approval
-/// cards, callback verification, timeouts, instant stop, and grant persistence.
+/// cards, callback verification, optional timeouts, instant stop, and grant persistence.
 pub struct OwnerApprovalCoordinator {
     grant_store: Arc<ImOwnerGrantStore>,
     active_turns_by_token_hash: DashMap<String, ActiveTurnApprovalContext>,
     pending_approvals: DashMap<String, PendingOwnerApproval>,
     settled_stop_info: DashMap<String, SettledApprovalStopInfo>,
-    default_timeout: Duration,
+    default_timeout: Option<Duration>,
 }
 
 impl OwnerApprovalCoordinator {
     pub fn new(grant_store: Arc<ImOwnerGrantStore>) -> Self {
-        Self::with_timeout(grant_store, resolved_approval_timeout())
+        Self::with_optional_timeout(grant_store, resolved_approval_timeout())
     }
 
     pub fn with_timeout(grant_store: Arc<ImOwnerGrantStore>, default_timeout: Duration) -> Self {
+        Self::with_optional_timeout(grant_store, Some(default_timeout))
+    }
+
+    pub fn with_optional_timeout(
+        grant_store: Arc<ImOwnerGrantStore>,
+        default_timeout: Option<Duration>,
+    ) -> Self {
         Self {
             grant_store,
             active_turns_by_token_hash: DashMap::new(),
@@ -210,6 +247,14 @@ impl OwnerApprovalCoordinator {
             settled_stop_info: DashMap::new(),
             default_timeout,
         }
+    }
+
+    pub fn timeout(&self) -> Option<Duration> {
+        self.default_timeout
+    }
+
+    pub fn pending_count(&self) -> usize {
+        self.pending_approvals.len()
     }
 
     pub fn grant_store(&self) -> &Arc<ImOwnerGrantStore> {
@@ -271,6 +316,93 @@ impl OwnerApprovalCoordinator {
         }
     }
 
+    /// Promote all active non-owner turns and auto-release all pending approvals
+    /// matching `(provider_id, session_key | thread_scope_key)` when the verified
+    /// Owner sends a continuation message in the same chat/thread.
+    pub async fn promote_session_by_owner_message(
+        &self,
+        provider_id: &str,
+        session_key: &str,
+        thread_scope_key: &str,
+        owner_open_id: &str,
+    ) -> OwnerTakeoverPromoteOutcome {
+        let owner = owner_open_id.trim();
+        if owner.is_empty() {
+            return OwnerTakeoverPromoteOutcome::default();
+        }
+        let session_key = session_key.trim();
+        let thread_scope_key = thread_scope_key.trim();
+
+        let matches_scope = |entry_session: &str, entry_thread: &str| {
+            (!session_key.is_empty() && entry_session == session_key)
+                || (!thread_scope_key.is_empty() && entry_thread == thread_scope_key)
+        };
+
+        let mut promoted_turns = 0usize;
+        for entry in self.active_turns_by_token_hash.iter() {
+            let ctx = entry.value();
+            if ctx.provider_id == provider_id
+                && ctx.owner_open_id.as_deref().map(str::trim) == Some(owner)
+                && matches_scope(&ctx.session_key, &ctx.thread_scope_key)
+            {
+                ctx.owner_takeover_authorized.store(true, Ordering::SeqCst);
+                promoted_turns += 1;
+            }
+        }
+
+        let matching_approval_ids: Vec<String> = self
+            .pending_approvals
+            .iter()
+            .filter(|entry| {
+                let p = entry.value();
+                p.provider_id == provider_id
+                    && p.owner_open_id.trim() == owner
+                    && matches_scope(&p.session_key, &p.thread_scope_key)
+            })
+            .map(|entry| entry.key().clone())
+            .collect();
+
+        let mut released_approvals = 0usize;
+        for approval_id in matching_approval_ids {
+            if let Some((_, pending)) = self.pending_approvals.remove(&approval_id) {
+                let settlement = OwnerApprovalCardSettlement {
+                    provider_id: pending.provider_id,
+                    owner_open_id: pending.owner_open_id,
+                    approval_id: approval_id.clone(),
+                    source_chat_id: pending.source_chat_id,
+                    card_message_id: pending.card_message_id,
+                    card_is_ephemeral: pending.card_is_ephemeral,
+                    summary_markdown: pending.summary_markdown,
+                    decision_label: OWNER_TAKEOVER_SETTLEMENT_LABEL.to_string(),
+                    resolved_at_ms: now_ms(),
+                    grant_id: None,
+                    include_stop_button: false,
+                };
+                let _ = pending.tx.send(OwnerApprovalResolution {
+                    decision: OwnerApprovalDecision::AllowOnce,
+                    grant_id: None,
+                });
+                pending.deliverer.settle_approval_card(settlement).await;
+                released_approvals += 1;
+            }
+        }
+
+        if promoted_turns > 0 || released_approvals > 0 {
+            info!(
+                provider_id,
+                session_key,
+                promoted_turns,
+                released_approvals,
+                "Owner message in chat promoted active non-owner session to authorized"
+            );
+        }
+
+        OwnerTakeoverPromoteOutcome {
+            promoted_turns,
+            released_approvals,
+        }
+    }
+
     /// Classify an action, check existing grants, and suspend waiting for Owner
     /// approval when required. Fails closed on missing owner, delivery failure,
     /// cancellation, or timeout.
@@ -284,10 +416,32 @@ impl OwnerApprovalCoordinator {
         }
         let classification = classify_action(&input);
 
+        if context.owner_takeover_authorized.load(Ordering::SeqCst) {
+            info!(
+                provider_id = %context.provider_id,
+                session_key = %context.session_key,
+                risk_tier = %classification.risk_tier.as_str(),
+                pattern = %classification.action_pattern,
+                "auto-allowed action because Owner promoted this active turn via chat message"
+            );
+            return ApprovalCheckResponse {
+                decision: "allow".to_string(),
+                allowed: true,
+                skipped: false,
+                stop_turn: false,
+                risk_tier: classification.risk_tier,
+                action_pattern: classification.action_pattern,
+                reason: "Owner authorized this turn by continuing in chat.".to_string(),
+                approval_id: None,
+                grant_id: None,
+            };
+        }
+
         if !classification.risk_tier.requires_approval() {
             return ApprovalCheckResponse {
                 decision: "allow".to_string(),
                 allowed: true,
+                skipped: false,
                 stop_turn: false,
                 risk_tier: classification.risk_tier,
                 action_pattern: classification.action_pattern,
@@ -297,16 +451,22 @@ impl OwnerApprovalCoordinator {
             };
         }
 
-        if let Some(grant) = self.grant_store.find_matching_grant(
+        if let Some(grant) = self.grant_store.try_consume_matching_grant(
             &context.provider_id,
+            context.source_chat_id.as_deref(),
             &context.requester_open_id,
+            &context.session_key,
             &context.thread_scope_key,
             classification.risk_tier,
             &classification.action_pattern,
         ) {
             info!(
                 provider_id = %context.provider_id,
+                chat_id = ?context.source_chat_id,
                 grant_id = %grant.grant_id,
+                scope = %grant.scope.as_str(),
+                use_count = grant.use_count,
+                max_uses = ?grant.max_uses,
                 risk_tier = %classification.risk_tier.as_str(),
                 pattern = %classification.action_pattern,
                 "auto-allowed non-owner action via matching Owner grant"
@@ -314,6 +474,7 @@ impl OwnerApprovalCoordinator {
             return ApprovalCheckResponse {
                 decision: "allow".to_string(),
                 allowed: true,
+                skipped: false,
                 stop_turn: false,
                 risk_tier: classification.risk_tier,
                 action_pattern: classification.action_pattern,
@@ -339,6 +500,7 @@ impl OwnerApprovalCoordinator {
             return ApprovalCheckResponse {
                 decision: "deny".to_string(),
                 allowed: false,
+                skipped: false,
                 stop_turn: false,
                 risk_tier: classification.risk_tier,
                 action_pattern: classification.action_pattern,
@@ -379,10 +541,16 @@ impl OwnerApprovalCoordinator {
                 card_message_id: None,
                 card_is_ephemeral: false,
                 summary_markdown: String::new(),
+                deliverer: Arc::clone(&context.deliverer),
                 stop_callback: Arc::clone(&context.stop_callback),
                 tx,
             },
         );
+
+        let _cleanup_guard = PendingApprovalCleanupGuard {
+            pending: &self.pending_approvals,
+            approval_id: approval_id.clone(),
+        };
 
         let delivery = match context.deliverer.deliver_approval_card(prompt).await {
             Ok(outcome) => outcome,
@@ -397,6 +565,7 @@ impl OwnerApprovalCoordinator {
                 return ApprovalCheckResponse {
                     decision: "deny".to_string(),
                     allowed: false,
+                    skipped: false,
                     stop_turn: false,
                     risk_tier: classification.risk_tier,
                     action_pattern: classification.action_pattern,
@@ -415,23 +584,41 @@ impl OwnerApprovalCoordinator {
             entry.summary_markdown = delivery.summary_markdown.clone();
         }
 
-        match tokio::time::timeout(self.default_timeout, rx).await {
+        let wait_outcome = match self.default_timeout {
+            None => Ok(rx.await),
+            Some(limit) => tokio::time::timeout(limit, rx).await,
+        };
+
+        match wait_outcome {
             Ok(Ok(resolution)) => match resolution.decision {
                 OwnerApprovalDecision::AllowOnce
-                | OwnerApprovalDecision::AllowThreadSession
-                | OwnerApprovalDecision::AllowAlways => ApprovalCheckResponse {
+                | OwnerApprovalDecision::AllowMultiUse(_)
+                | OwnerApprovalDecision::AllowSessionAlways => ApprovalCheckResponse {
                     decision: "allow".to_string(),
                     allowed: true,
+                    skipped: false,
                     stop_turn: false,
                     risk_tier: classification.risk_tier,
                     action_pattern: classification.action_pattern,
-                    reason: resolution.decision.display_zh().to_string(),
+                    reason: resolution.decision.display_zh(),
                     approval_id: Some(approval_id),
                     grant_id: resolution.grant_id,
+                },
+                OwnerApprovalDecision::Skip => ApprovalCheckResponse {
+                    decision: "skip".to_string(),
+                    allowed: false,
+                    skipped: true,
+                    stop_turn: false,
+                    risk_tier: classification.risk_tier,
+                    action_pattern: classification.action_pattern,
+                    reason: SKIP_ACTION_FEEDBACK_REASON.to_string(),
+                    approval_id: Some(approval_id),
+                    grant_id: None,
                 },
                 OwnerApprovalDecision::Deny => ApprovalCheckResponse {
                     decision: "deny".to_string(),
                     allowed: false,
+                    skipped: false,
                     stop_turn: false,
                     risk_tier: classification.risk_tier,
                     action_pattern: classification.action_pattern,
@@ -442,6 +629,7 @@ impl OwnerApprovalCoordinator {
                 OwnerApprovalDecision::DenyAndStop => ApprovalCheckResponse {
                     decision: "deny_and_stop".to_string(),
                     allowed: false,
+                    skipped: false,
                     stop_turn: true,
                     risk_tier: classification.risk_tier,
                     action_pattern: classification.action_pattern,
@@ -455,6 +643,7 @@ impl OwnerApprovalCoordinator {
                 ApprovalCheckResponse {
                     decision: "deny".to_string(),
                     allowed: false,
+                    skipped: false,
                     stop_turn: false,
                     risk_tier: classification.risk_tier,
                     action_pattern: classification.action_pattern,
@@ -465,6 +654,7 @@ impl OwnerApprovalCoordinator {
                 }
             }
             Err(_) => {
+                let timeout_secs = self.default_timeout.map(|d| d.as_secs()).unwrap_or(0);
                 let removed = self.pending_approvals.remove(&approval_id);
                 let (card_message_id, card_is_ephemeral, summary_markdown) = removed
                     .map(|(_, p)| (p.card_message_id, p.card_is_ephemeral, p.summary_markdown))
@@ -492,12 +682,12 @@ impl OwnerApprovalCoordinator {
                 ApprovalCheckResponse {
                     decision: "deny".to_string(),
                     allowed: false,
+                    skipped: false,
                     stop_turn: false,
                     risk_tier: classification.risk_tier,
                     action_pattern: classification.action_pattern,
                     reason: format!(
-                        "Owner approval timed out after {}s; action denied (fail-closed).",
-                        self.default_timeout.as_secs()
+                        "Owner approval timed out after {timeout_secs}s; action denied (fail-closed)."
                     ),
                     approval_id: Some(approval_id),
                     grant_id: None,
@@ -529,10 +719,8 @@ impl OwnerApprovalCoordinator {
             if pending.provider_id != provider_id || pending.owner_open_id != operator {
                 return OwnerApprovalResolveOutcome::UnauthorizedOperator;
             }
-            if matches!(
-                decision,
-                OwnerApprovalDecision::AllowAlways | OwnerApprovalDecision::AllowThreadSession
-            ) && !pending.classification.risk_tier.allows_persistent_grant()
+            if decision.is_persistent_grant()
+                && !pending.classification.risk_tier.allows_persistent_grant()
             {
                 return OwnerApprovalResolveOutcome::CriticalAlwaysRejected;
             }
@@ -543,40 +731,69 @@ impl OwnerApprovalCoordinator {
         };
 
         let mut created_grant_id = None;
-        if matches!(
-            decision,
-            OwnerApprovalDecision::AllowThreadSession | OwnerApprovalDecision::AllowAlways
-        ) {
-            let scope = match decision {
-                OwnerApprovalDecision::AllowThreadSession => OwnerGrantScope::ThreadSession,
-                OwnerApprovalDecision::AllowAlways => OwnerGrantScope::Always,
-                _ => unreachable!(),
-            };
-            let grant = OwnerGrant {
-                grant_id: format!("og_{}", &uuid::Uuid::new_v4().simple().to_string()[..10]),
-                provider_id: pending.provider_id.clone(),
-                requester_open_id: pending.requester_open_id.clone(),
-                granted_by_open_id: operator.to_string(),
-                scope,
-                thread_scope_key: (scope == OwnerGrantScope::ThreadSession)
-                    .then(|| pending.thread_scope_key.clone()),
-                risk_tier: pending.classification.risk_tier,
-                action_pattern: pending.classification.action_pattern.clone(),
-                summary: pending.classification.redacted_preview.clone(),
-                created_at: now_ms(),
-            };
-            match self.grant_store.add_grant(grant) {
-                Ok(saved) => {
-                    created_grant_id = Some(saved.grant_id);
-                }
-                Err(error) => {
-                    warn!(
-                        approval_id,
-                        error = %error,
-                        "failed to persist Owner grant; continuing with one-time approval"
-                    );
+        match decision {
+            OwnerApprovalDecision::AllowMultiUse(max_uses) if max_uses > 1 => {
+                let grant = OwnerGrant {
+                    grant_id: format!("og_{}", &uuid::Uuid::new_v4().simple().to_string()[..10]),
+                    provider_id: pending.provider_id.clone(),
+                    chat_id: pending.source_chat_id.clone(),
+                    requester_open_id: pending.requester_open_id.clone(),
+                    granted_by_open_id: operator.to_string(),
+                    scope: OwnerGrantScope::MultiUse,
+                    thread_scope_key: None,
+                    session_key: None,
+                    risk_tier: pending.classification.risk_tier,
+                    action_pattern: pending.classification.action_pattern.clone(),
+                    summary: pending.classification.redacted_preview.clone(),
+                    max_uses: Some(max_uses),
+                    // Current triggering action consumes use #1 of `max_uses`.
+                    use_count: 1,
+                    created_at: now_ms(),
+                };
+                match self.grant_store.add_grant(grant) {
+                    Ok(saved) => {
+                        created_grant_id = Some(saved.grant_id);
+                    }
+                    Err(error) => {
+                        warn!(
+                            approval_id,
+                            error = %error,
+                            "failed to persist MultiUse Owner grant; continuing with one-time approval"
+                        );
+                    }
                 }
             }
+            OwnerApprovalDecision::AllowSessionAlways => {
+                let grant = OwnerGrant {
+                    grant_id: format!("og_{}", &uuid::Uuid::new_v4().simple().to_string()[..10]),
+                    provider_id: pending.provider_id.clone(),
+                    chat_id: pending.source_chat_id.clone(),
+                    requester_open_id: pending.requester_open_id.clone(),
+                    granted_by_open_id: operator.to_string(),
+                    scope: OwnerGrantScope::SessionAlways,
+                    thread_scope_key: Some(pending.thread_scope_key.clone()),
+                    session_key: Some(pending.session_key.clone()),
+                    risk_tier: pending.classification.risk_tier,
+                    action_pattern: pending.classification.action_pattern.clone(),
+                    summary: pending.classification.redacted_preview.clone(),
+                    max_uses: None,
+                    use_count: 0,
+                    created_at: now_ms(),
+                };
+                match self.grant_store.add_grant(grant) {
+                    Ok(saved) => {
+                        created_grant_id = Some(saved.grant_id);
+                    }
+                    Err(error) => {
+                        warn!(
+                            approval_id,
+                            error = %error,
+                            "failed to persist SessionAlways Owner grant; continuing with one-time approval"
+                        );
+                    }
+                }
+            }
+            _ => {}
         }
 
         self.remember_settled_stop_info(
@@ -604,8 +821,9 @@ impl OwnerApprovalCoordinator {
                 "{} {}",
                 match decision {
                     OwnerApprovalDecision::AllowOnce
-                    | OwnerApprovalDecision::AllowThreadSession
-                    | OwnerApprovalDecision::AllowAlways => "✅",
+                    | OwnerApprovalDecision::AllowMultiUse(_)
+                    | OwnerApprovalDecision::AllowSessionAlways => "✅",
+                    OwnerApprovalDecision::Skip => "⏭️",
                     OwnerApprovalDecision::Deny => "⛔",
                     OwnerApprovalDecision::DenyAndStop => "🛑",
                 },
@@ -673,14 +891,14 @@ impl OwnerApprovalCoordinator {
     }
 }
 
-fn resolved_approval_timeout() -> Duration {
-    let secs = std::env::var(OWNER_APPROVAL_TIMEOUT_ENV)
-        .ok()
-        .and_then(|v| v.trim().parse::<u64>().ok())
-        .filter(|v| *v > 0)
-        .map(|v| v.min(3600))
-        .unwrap_or(DEFAULT_OWNER_APPROVAL_TIMEOUT_SECS);
-    Duration::from_secs(secs)
+pub(crate) fn parse_approval_timeout_env_value(raw: Option<&str>) -> Option<Duration> {
+    raw.and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|secs| *secs > 0)
+        .map(Duration::from_secs)
+}
+
+fn resolved_approval_timeout() -> Option<Duration> {
+    parse_approval_timeout_env_value(std::env::var(OWNER_APPROVAL_TIMEOUT_ENV).ok().as_deref())
 }
 
 fn generate_ephemeral_token() -> String {
