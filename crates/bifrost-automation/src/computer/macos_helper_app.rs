@@ -377,6 +377,7 @@ struct HelperRuntimeState {
     visible: bool,
     cursor_target: Option<(f64, f64)>,
     cursor_current: Option<(f64, f64)>,
+    cursor_visible: bool,
     dragging: bool,
     ripple: Option<ClickRipple>,
     shutdown_requested: bool,
@@ -390,6 +391,7 @@ impl HelperRuntimeState {
             visible: false,
             cursor_target: None,
             cursor_current: None,
+            cursor_visible: false,
             dragging: false,
             ripple: None,
             shutdown_requested: false,
@@ -422,6 +424,7 @@ unsafe impl Send for OverlayController {}
 
 static MAIN_OVERLAY_CONTROLLER: Mutex<Option<OverlayController>> = Mutex::new(None);
 
+mod cursor;
 mod rpc;
 use rpc::handle_helper_rpc_request;
 #[cfg(test)]
@@ -535,19 +538,13 @@ unsafe fn create_display_overlay_window(
         msg_void_id(root_layer, get_sel("setShadowColor:"), cyan_cg);
     }
 
-    if scoped {
-        return Some(DisplayOverlayWindow {
-            display: display.clone(),
-            window: win,
-            outer_layer: root_layer,
-            inner_layer: std::ptr::null_mut(),
-            cursor_layer: std::ptr::null_mut(),
-            ripple_layer: std::ptr::null_mut(),
-        });
-    }
-
-    // Inner subtle violet-blue shimmer frame inset 4pt.
-    let inner_layer = msg_id0(layer_cls, get_sel("layer"));
+    // Keep the arrow and click feedback on scoped windows too. Only
+    // display-wide overlays have an inner frame and status pill.
+    let inner_layer = if scoped {
+        std::ptr::null_mut()
+    } else {
+        msg_id0(layer_cls, get_sel("layer"))
+    };
     if !inner_layer.is_null() {
         let inset_rect = NSRect {
             origin: NSPoint { x: 4.0, y: 4.0 },
@@ -567,7 +564,7 @@ unsafe fn create_display_overlay_window(
     }
 
     // Top-center translucent status pill on the main display.
-    if include_pill {
+    if include_pill && !scoped {
         let pill_w = 450.0_f64.min((aw - 32.0).max(260.0));
         let pill_h = 36.0;
         let pill_x = (aw - pill_w) * 0.5;
@@ -749,12 +746,10 @@ extern "C" fn overlay_timer_tick(_self: ObjcId, _cmd: ObjcSel, _timer: ObjcId) {
     };
 
     // If local physical Esc abort fired, immediately hide overlay.
-    let (visible, target, cursor_pos, ripple, shutdown, phase_secs) = {
+    let (visible, target, mut cursor_pos, mut ripple, shutdown, phase_secs) = {
         let mut st = ctrl.state.lock();
         if st.visible && (ctrl.abort.is_aborted() || !ctrl.abort.is_takeover_active()) {
-            st.visible = false;
-            st.dragging = false;
-            st.ripple = None;
+            st.hide();
         }
         if st.visible {
             if let Some(target) = st.cursor_target {
@@ -820,10 +815,12 @@ extern "C" fn overlay_timer_tick(_self: ObjcId, _cmd: ObjcSel, _timer: ObjcId) {
                         return;
                     }
                     if latest.is_none() {
-                        state.visible = false;
+                        state.hide();
                         return;
                     }
-                    state.target.clone_from(&latest);
+                    state.track_window(latest.clone());
+                    cursor_pos = state.cursor_current;
+                    ripple = state.ripple.clone();
                     target = latest;
                 }
             }
@@ -869,6 +866,7 @@ extern "C" fn overlay_timer_tick(_self: ObjcId, _cmd: ObjcSel, _timer: ObjcId) {
             make_cg_color(color_cls, ir, ig, ib, ia)
         };
 
+        let mut cursor_visible = false;
         for w in &ctrl.windows {
             if !ctrl.was_visible || restack {
                 if let Some(target) = &ctrl.target {
@@ -897,6 +895,7 @@ extern "C" fn overlay_timer_tick(_self: ObjcId, _cmd: ObjcSel, _timer: ObjcId) {
                 if let Some((cx, cy)) = cursor_pos {
                     if let Some((lx, ly)) = cg_point_to_display_local(cx, cy, &w.display) {
                         msg_void_bool(w.cursor_layer, get_sel("setHidden:"), false);
+                        cursor_visible |= !msg_id0(w.cursor_layer, get_sel("path")).is_null();
                         msg_void_point(
                             w.cursor_layer,
                             get_sel("setPosition:"),
@@ -954,6 +953,11 @@ extern "C" fn overlay_timer_tick(_self: ObjcId, _cmd: ObjcSel, _timer: ObjcId) {
             }
         }
 
+        let mut state = ctrl.state.lock();
+        if state.target == ctrl.target && state.visible {
+            state.cursor_visible = cursor_visible;
+        }
+        drop(state);
         if !tx_cls.is_null() {
             msg_void0(tx_cls, get_sel("commit"));
         }

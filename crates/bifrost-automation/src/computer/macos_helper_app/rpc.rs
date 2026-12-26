@@ -1,6 +1,6 @@
 use super::*;
 
-fn extract_xy(params: &Value) -> Option<(f64, f64)> {
+pub(super) fn extract_xy(params: &Value) -> Option<(f64, f64)> {
     let x = params.get("x").and_then(Value::as_f64)?;
     let y = params.get("y").and_then(Value::as_f64)?;
     (x.is_finite() && y.is_finite()).then_some((x, y))
@@ -49,11 +49,12 @@ pub(super) fn handle_helper_rpc_request(
 
     match req.method.as_str() {
         "ping" => {
-            let (visible, window_id) = {
+            let (visible, window_id, cursor_visible) = {
                 let s = state.lock();
                 (
                     s.visible,
                     s.target.as_ref().filter(|_| s.visible).map(|b| b.id),
+                    s.visible && s.cursor_visible,
                 )
             };
             HelperRpcResponse::ok(json!({
@@ -64,6 +65,7 @@ pub(super) fn handle_helper_rpc_request(
                 "automation_permission": macos_probe_automation_permission(false),
                 "overlay_visible": visible,
                 "overlay_window_id": window_id,
+                "overlay_cursor_visible": cursor_visible,
                 "aborted": abort.is_aborted(),
             }))
         }
@@ -134,9 +136,7 @@ pub(super) fn handle_helper_rpc_request(
         }
         "overlay.hide" => {
             let mut guard = state.lock();
-            guard.visible = false;
-            guard.dragging = false;
-            guard.ripple = None;
+            guard.hide();
             HelperRpcResponse::ok(json!({ "visible": false }))
         }
         "overlay.cursor_move" => {
@@ -237,6 +237,18 @@ pub(super) fn handle_helper_rpc_request(
                 );
             }
             let destination = window_target::route(op, &args, target);
+            // Untargeted keyboard events go to the active app. Use its
+            // front window for feedback only, never to change input routing.
+            let marker = target.or_else(|| {
+                if !cursor::keyboard_input(op)
+                    || args.get("app").is_some()
+                    || args.get("bundle_id").is_some()
+                {
+                    return None;
+                }
+                let active = computer.backend.frontmost_app().ok()??;
+                windows.iter().find(|w| w.pid == active.pid)
+            });
             let moving = matches!(op, "mouse_move" | "hover");
             if (moving || op == "scroll") && destination.is_some() {
                 // The resolver also supplies the exact window for app-only requests.
@@ -249,32 +261,7 @@ pub(super) fn handle_helper_rpc_request(
                 abort.mark_takeover_active(15_000);
                 let mut guard = state.lock();
                 guard.visible = true;
-                let frame = target.map(window_target::frame);
-                if guard.target != frame {
-                    guard.cursor_target = None;
-                    guard.cursor_current = None;
-                    guard.ripple = None;
-                    guard.target = frame;
-                }
-                if let Some((x, y)) = extract_xy(&args).filter(|_| !moving) {
-                    guard.cursor_target = Some((x, y));
-                    if guard.cursor_current.is_none() {
-                        guard.cursor_current = Some((x, y));
-                    }
-                    if op == "click" {
-                        let btn = args
-                            .get("button")
-                            .and_then(Value::as_str)
-                            .unwrap_or("left")
-                            .to_string();
-                        guard.ripple = Some(ClickRipple {
-                            x,
-                            y,
-                            button: btn,
-                            started_at: Instant::now(),
-                        });
-                    }
-                }
+                guard.track_window(marker.map(window_target::frame));
             }
 
             let mut scoped;
@@ -299,17 +286,7 @@ pub(super) fn handle_helper_rpc_request(
                 computer.execute_command(op, &args, AutomationScope::Control, &cfg)
             }) {
                 Ok(val) => {
-                    if let Some(point) = val
-                        .get("moved")
-                        .or_else(|| val.get("scrolled"))
-                        .and_then(extract_xy)
-                    {
-                        let mut guard = state.lock();
-                        if guard.target == target.map(window_target::frame) {
-                            guard.cursor_target = Some(point);
-                            guard.cursor_current.get_or_insert(point);
-                        }
-                    }
+                    cursor::after_input(state, computer, marker, op, &args, &val);
                     HelperRpcResponse::ok(val)
                 }
                 Err(err) => HelperRpcResponse::err(encode_helper_error(&err)),
