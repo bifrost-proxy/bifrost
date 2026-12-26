@@ -123,6 +123,8 @@ class SchedulingTests(unittest.TestCase):
             "build-linux-armv7",
             "build-linux-musl-x86",
             "build-linux-musl-aarch64",
+            "build-cli-macos-aarch64",
+            "build-cli-macos-x86_64",
             "build-cli-windows-x86_64",
             "build-cli-windows-aarch64",
             "bundle-desktop-macos-x86_64",
@@ -191,3 +193,42 @@ class SchedulingTests(unittest.TestCase):
                         f"job {job} defines duplicate case-insensitive env keys: {seen.get(lower)} and {key}",
                     )
                     seen[lower] = key
+
+    def test_regular_ci_skips_moss_runtime_build_and_packaging(self):
+        self.assertNotIn("moss-runtime-build", JOBS)
+        self.assertNotIn("moss-published-initialization", JOBS)
+        for forbidden in (
+            "moss_changed",
+            "build-moss-release-runtime.sh",
+            "verify-moss-release-runtime.sh",
+            "test-package-moss-release-runtime.sh",
+            "test_moss_published_initializer.py",
+            "test_asr_moss_release_contract.sh",
+            "scripts/asr/*",
+            "moss-runtime-release.yml",
+        ):
+            with self.subTest(forbidden=forbidden):
+                self.assertNotIn(forbidden, WORKFLOW)
+
+        self.assertIn(
+            "    if: needs.fmt.outputs.full_matrix == 'true'\n",
+            JOBS["build-cli-macos-aarch64"],
+        )
+
+        self.assertIn("release-contract", JOBS)
+        release_contract = JOBS["release-contract"]
+        self.assertNotIn("MOSS Runtime", release_contract)
+        for retained in (
+            "test_release_version_tag.py",
+            "test-macos-release-core-payload.sh",
+            "test_im_gateway_long_reply_delivery_regression.sh",
+            "test_upgrade_tls_trust_e2e.sh",
+        ):
+            with self.subTest(retained=retained):
+                self.assertIn(retained, release_contract)
+
+        moss_release_workflow = (ROOT / ".github/workflows/moss-runtime-release.yml").read_text()
+        self.assertIn("moss-runtime-v*", moss_release_workflow)
+        self.assertIn("workflow_dispatch:", moss_release_workflow)
+        self.assertIn("bash scripts/ci/build-moss-release-runtime.sh", moss_release_workflow)
+        self.assertIn("bash scripts/ci/verify-moss-release-runtime.sh", moss_release_workflow)

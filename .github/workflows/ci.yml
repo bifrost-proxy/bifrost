@@ -54,7 +54,6 @@ jobs:
     permissions:
       contents: read
     outputs:
-      moss_changed: ${{ steps.paths.outputs.moss_changed }}
       full_matrix: ${{ steps.paths.outputs.full_matrix }}
       ui_changed: ${{ steps.paths.outputs.ui_changed }}
       windows_changed: ${{ steps.paths.outputs.windows_changed }}
@@ -85,9 +84,10 @@ jobs:
           else
             python3 scripts/ci/preflight_checks.py --bounded-modules
           fi
-      - name: Check release recovery, artifacts and npm replay
+      - name: Check release recovery, artifacts, CI scheduling and npm replay
         run: |
           python3 -m unittest discover -s scripts/ci/tests -p 'test_release*.py'
+          python3 -m unittest discover -s scripts/ci/tests -p test_ci_scheduling.py
           node --test scripts/ci/tests/npm-registry.test.mjs
       - name: Classify changed paths and CI tier
         id: paths
@@ -105,13 +105,11 @@ jobs:
               echo "ui_changed=true"
               echo "windows_changed=true"
               echo "macos_changed=true"
-              echo "moss_changed=false"
             } >> "$GITHUB_OUTPUT"
             exit 0
           fi
 
           git diff --name-only "$BASE_SHA" "$HEAD_SHA" > "$RUNNER_TEMP/changed-files"
-          moss_changed=false
           ui_changed=false
           windows_changed=false
           macos_changed=false
@@ -125,12 +123,6 @@ jobs:
 
           while IFS= read -r path; do
             case "$path" in
-              scripts/asr/*|scripts/ci/*moss*runtime.*|e2e-tests/tests/test_moss_published_initializer.py|.github/workflows/moss-runtime-release.yml|.github/workflows/release.yml)
-                moss_changed=true
-                macos_changed=true
-                ;;
-            esac
-            case "$path" in
               web/*|crates/bifrost-admin/*|e2e-tests/*|scripts/ci/run-ui-critical.sh|scripts/run_all_e2e.sh|.github/workflows/ci.yml|package.json|pnpm-lock.yaml)
                 ui_changed=true
                 ;;
@@ -141,7 +133,7 @@ jobs:
                 ;;
             esac
             case "$path" in
-              desktop/*|crates/bifrost-asr/*|crates/bifrost-automation/*|crates/bifrost-cli/src/commands/upgrade*|crates/bifrost-cli/src/commands/app*|crates/bifrost-cli/src/commands/restart/macos*|crates/bifrost-cli/src/commands/tray*|crates/bifrost-core/src/upgrade*|scripts/asr/*|scripts/ci/*moss*|scripts/ci/*macos*|.github/workflows/moss-runtime-release.yml|.github/workflows/release.yml)
+              desktop/*|crates/bifrost-asr/*|crates/bifrost-automation/*|crates/bifrost-cli/src/commands/upgrade*|crates/bifrost-cli/src/commands/app*|crates/bifrost-cli/src/commands/restart/macos*|crates/bifrost-cli/src/commands/tray*|crates/bifrost-core/src/upgrade*|scripts/ci/*macos*|.github/workflows/release.yml)
                 macos_changed=true
                 ;;
             esac
@@ -152,9 +144,8 @@ jobs:
             echo "ui_changed=$ui_changed"
             echo "windows_changed=$windows_changed"
             echo "macos_changed=$macos_changed"
-            echo "moss_changed=$moss_changed"
           } >> "$GITHUB_OUTPUT"
-          echo "CI tier: full_matrix=$full_matrix ui_changed=$ui_changed windows_changed=$windows_changed macos_changed=$macos_changed moss_changed=$moss_changed"
+          echo "CI tier: full_matrix=$full_matrix ui_changed=$ui_changed windows_changed=$windows_changed macos_changed=$macos_changed"
       - name: E2E shell CI coverage guard
         shell: bash
         run: bash scripts/ci/check-e2e-shell-ci-coverage.sh
@@ -236,92 +227,8 @@ jobs:
           if-no-files-found: error
           retention-days: 1
 
-  moss-runtime-build:
-    name: Build MOSS Runtime Without Publishing (ARM64)
-    needs: [fmt]
-    if: needs.fmt.outputs.moss_changed == 'true'
-    runs-on: macos-15
-    timeout-minutes: 30
-    permissions:
-      contents: read
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-          persist-credentials: false
-      - name: Confirm Apple Silicon runner
-        shell: bash
-        run: test "$(uname -sm)" = "Darwin arm64"
-      - name: Build and validate actual runtime archive
-        shell: bash
-        run: |
-          set -euo pipefail
-          mkdir -p dist
-          version="$(tr -d '[:space:]' < scripts/asr/moss-runtime-version.txt)"
-          bash scripts/ci/build-moss-release-runtime.sh "$version" "$PWD/dist" 2>&1 | tee dist/build.log
-          bash scripts/ci/verify-moss-release-runtime.sh \
-            "$PWD/dist/moss-joint-runtime-v${version}-aarch64-apple-darwin.zip" \
-            scripts/asr/moss-mlx-requirements.txt --transcription-smoke 2>&1 | tee dist/verification.log
-      - name: Verify exact published security-fix runtime
-        shell: bash
-        env:
-          PUBLISHED_RUNTIME_VERSION: "1.0.1"
-          PUBLISHED_RUNTIME_SHA256: "9db27af0d22d332280a7bff6a317a876991547a01d9cba60f35c3a60f63db17b"
-        run: |
-          set -euo pipefail
-          mkdir -p published-runtime
-          asset="moss-joint-runtime-v${PUBLISHED_RUNTIME_VERSION}-aarch64-apple-darwin.zip"
-          url="https://github.com/bifrost-proxy/bifrost/releases/download/moss-runtime-v${PUBLISHED_RUNTIME_VERSION}"
-          curl --fail --location --retry 3 --output "published-runtime/$asset" "$url/$asset"
-          curl --fail --location --retry 3 --output "published-runtime/$asset.sha256" "$url/$asset.sha256"
-          printf '%s  %s\n' "$PUBLISHED_RUNTIME_SHA256" "published-runtime/$asset" | shasum -a 256 --check
-          # The immutable published 1.0.1 archive predates the candidate dependency lock.
-          git show 22f053ac714d5545432ad076fbc5961cd4e3a9de:scripts/asr/moss-mlx-requirements.txt > published-runtime/requirements.txt
-          bash scripts/ci/verify-moss-release-runtime.sh \
-            "$PWD/published-runtime/$asset" published-runtime/requirements.txt \
-            --transcription-smoke 2>&1 | tee dist/published-runtime-verification.log
-      - name: Preserve runtime build and verification evidence
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: moss-runtime-build-only-${{ github.sha }}
-          path: |
-            dist/*.zip
-            dist/*.sha256
-            dist/*.log
-          if-no-files-found: warn
-          retention-days: 3
-
-  moss-published-initialization:
-    name: Initialize and Upgrade Published MOSS Runtime (ARM64)
-    needs: [fmt, moss-runtime-build, build-cli-macos-aarch64]
-    if: needs.fmt.outputs.moss_changed == 'true'
-    runs-on: macos-15
-    timeout-minutes: 30
-    permissions:
-      contents: read
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-      - uses: actions/download-artifact@v4
-        with:
-          name: bifrost-release-aarch64-apple-darwin
-          path: initializer-bin
-      - uses: actions/download-artifact@v4
-        with:
-          name: moss-runtime-build-only-${{ github.sha }}
-          path: candidate-runtime
-      - name: Check candidate clean install and real 1.0.1 runtime upgrade
-        shell: bash
-        run: |
-          chmod +x initializer-bin/bifrost
-          version="$(tr -d '[:space:]' < scripts/asr/moss-runtime-version.txt)"
-          python3 e2e-tests/tests/test_moss_published_initializer.py initializer-bin/bifrost \
-            "candidate-runtime/moss-joint-runtime-v${version}-aarch64-apple-darwin.zip"
-
   release-contract:
-    name: MOSS Runtime Release Contract (macOS) and native regressions
+    name: macOS Release Contract and Native Regressions
     needs: [fmt, build-web]
     if: needs.fmt.outputs.macos_changed == 'true'
     runs-on: macos-15
@@ -330,9 +237,6 @@ jobs:
       SKIP_FRONTEND_BUILD: "1"
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: "22"
       - name: Download prebuilt web frontend
         uses: actions/download-artifact@v4
         with:
@@ -340,12 +244,6 @@ jobs:
           path: web/dist
       - name: Check Bifrost release tag selection with mixed runtime tags
         run: python3 -m unittest discover -s scripts/ci/tests -p test_release_version_tag.py
-      - name: Validate MOSS release and initializer contract
-        shell: bash
-        run: bash e2e-tests/tests/test_asr_moss_release_contract.sh
-      - name: Exercise shared MOSS release packager
-        shell: bash
-        run: bash scripts/ci/test-package-moss-release-runtime.sh
       - name: Verify macOS core release payload stays lightweight
         shell: bash
         run: bash scripts/ci/test-macos-release-core-payload.sh
@@ -1031,7 +929,7 @@ jobs:
   build-cli-macos-aarch64:
     name: Build macOS CLI (aarch64-apple-darwin)
     needs: [fmt, build-web]
-    if: needs.fmt.outputs.full_matrix == 'true' || needs.fmt.outputs.moss_changed == 'true'
+    if: needs.fmt.outputs.full_matrix == 'true'
     runs-on: macos-15
     timeout-minutes: 60
     env:

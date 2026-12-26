@@ -255,7 +255,12 @@ require(core_guard_test_path.is_file(), "macOS core package guard fixture is mis
 require("Verify macOS CLI core package stays lightweight" in release, "release does not gate the macOS CLI core package")
 require('check-macos-release-core-payload.sh "${APP_PATH}"' in release, "release does not gate the macOS desktop app bundle")
 require('check-macos-release-core-payload.sh "${DMG_PATH}"' in release, "release does not inspect the final macOS DMG")
-require("MOSS Runtime Release Contract (macOS)" in ci, "PR CI does not gate the independent MOSS runtime workflow")
+require("moss-runtime-build" not in ci, "PR CI must not compile or build MOSS runtime")
+require("moss-published-initialization" not in ci, "PR CI must not run MOSS runtime initialization")
+require("moss_changed" not in ci, "PR CI must not trigger macOS builds on MOSS runtime changes")
+require("build-moss-release-runtime.sh" not in ci, "PR CI must not invoke the MOSS runtime builder")
+require("verify-moss-release-runtime.sh" not in ci, "PR CI must not verify MOSS runtime builds")
+require("MOSS Runtime Release Contract (macOS)" not in ci, "PR CI release-contract job should not be named for MOSS runtime")
 require("stable_bifrost_release_version" in version_check, "version check does not reject independent resource release tags")
 require("GITHUB_RELEASES_API_LIST_URL" in version_check, "version check cannot recover from a polluted Latest release")
 require("GITHUB_RELEASES_MAX_PAGES" not in version_check, "published release fallback still has a fixed page cap")
@@ -264,7 +269,7 @@ require(
     "fetch_with_retry(&client, GITHUB_TAGS_API_URL)" not in version_check,
     "version check can still upgrade to an unpublished raw tag",
 )
-require("test-package-moss-release-runtime.sh" in ci, "PR CI does not execute the shared MOSS packager")
+require("test-package-moss-release-runtime.sh" not in ci, "PR CI must not execute the MOSS runtime packager")
 require("test-macos-release-core-payload.sh" in ci, "PR CI does not exercise the macOS core package guard")
 require(ci.count("Verify macOS CLI binary stays lightweight") == 2, "PR CI does not gate both macOS CLI architectures")
 require(ci.count('check-macos-release-core-payload.sh "${DMG_PATH}"') >= 1, "PR CI does not inspect its actual macOS DMG")
