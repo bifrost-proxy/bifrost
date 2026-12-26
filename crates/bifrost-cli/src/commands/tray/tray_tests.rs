@@ -879,13 +879,24 @@
     #[test]
     fn test_tray_start_service_clears_inherited_external_worker_marker() {
         let mut command = Command::new("bifrost");
-        command.env(EXTERNAL_CLI_WORKER_ENV, "leaked-worker-role");
+        command
+            .env(EXTERNAL_CLI_WORKER_ENV, "leaked-worker-role")
+            .env(crate::commands::start::DESKTOP_CORE_ENV, "1")
+            .env(crate::commands::start::DESKTOP_STARTUP_SESSION_ENV, "sess");
 
         configure_service_start_environment(&mut command, ".bifrost-e2e-tray");
 
         let env = command.get_envs().collect::<Vec<_>>();
         assert!(env.iter().any(|(key, value)| {
             *key == std::ffi::OsStr::new(EXTERNAL_CLI_WORKER_ENV) && value.is_none()
+        }));
+        assert!(env.iter().any(|(key, value)| {
+            *key == std::ffi::OsStr::new(crate::commands::start::DESKTOP_CORE_ENV)
+                && value.is_none()
+        }));
+        assert!(env.iter().any(|(key, value)| {
+            *key == std::ffi::OsStr::new(crate::commands::start::DESKTOP_STARTUP_SESSION_ENV)
+                && value.is_none()
         }));
         assert!(env.iter().any(|(key, value)| {
             *key == std::ffi::OsStr::new("BIFROST_DATA_DIR")

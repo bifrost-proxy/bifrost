@@ -1,12 +1,13 @@
 use super::{
     build_cli_install_status, check_unified_version_for_channel, check_version,
-    desktop_core_env_enabled, desktop_version_check_uses_standalone_cli, effective_upgrade_channel,
+    current_core_is_desktop_owned, desktop_core_env_enabled,
+    desktop_version_check_uses_standalone_cli, effective_upgrade_channel, get_overview,
     install_binary_atomically, install_cli_from_current_exe, merge_companion_update,
-    normalize_progress, parse_upgrade_channel, resolve_detached_upgrade_program,
-    spawn_upgrade_process, start_upgrade, upgrade_process_args, upgrade_process_environment,
-    upgrade_request_plan, upgrade_start_lock, validate_upgrade_request_channel,
-    validated_desktop_upgrade_origin, validated_webview_upgrade_origin, CliInstallRequest,
-    StatusCode, UpgradeChannel,
+    normalize_progress, parse_upgrade_channel, read_matching_runtime_start_mode,
+    resolve_core_desktop_ownership, resolve_detached_upgrade_program, spawn_upgrade_process,
+    start_upgrade, upgrade_process_args, upgrade_process_environment, upgrade_request_plan,
+    upgrade_start_lock, validate_upgrade_request_channel, validated_desktop_upgrade_origin,
+    validated_webview_upgrade_origin, CliInstallRequest, StatusCode, UpgradeChannel,
 };
 use bifrost_core::upgrade_progress::{
     consume_detached_upgrade_exec_token, issue_desktop_upgrade_origin_token,
@@ -73,6 +74,7 @@ async fn desktop_unified_version_check_executes_both_runtime_owner_paths() {
         .env_remove("BIFROST_APP_INSTALL_DIR")
         .env_remove("BIFROST_INSTALL_DIR")
         .env_remove(super::DESKTOP_CORE_ENV)
+        .env_remove(super::DETACHED_DAEMON_CHILD_ENV)
         .status()
         .expect("spawn isolated desktop version owner test");
         assert!(
@@ -298,6 +300,7 @@ async fn admin_upgrade_claims_once_and_pins_the_cached_target() {
                 ])
                 .env(CHILD_ENV, "1")
                 .env_remove(super::DESKTOP_CORE_ENV)
+                .env_remove(super::DETACHED_DAEMON_CHILD_ENV)
                 .status()
                 .expect("spawn isolated Admin handler test");
         assert!(status.success(), "isolated Admin handler test failed");
@@ -655,4 +658,189 @@ fn install_binary_atomically_skips_when_source_is_target() {
     );
 
     let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn core_desktop_ownership_reconciles_runtime_json_and_detached_daemon_env() {
+    assert!(resolve_core_desktop_ownership(true, false, Some("desktop")));
+    assert!(resolve_core_desktop_ownership(true, false, None));
+    assert!(resolve_core_desktop_ownership(true, false, Some("unknown")));
+    assert!(!resolve_core_desktop_ownership(false, false, None));
+    assert!(resolve_core_desktop_ownership(
+        false,
+        false,
+        Some("desktop")
+    ));
+
+    // Detached daemon child or explicit daemon/foreground runtime.json must
+    // override a leaked BIFROST_DESKTOP_CORE=1 so CLI delegation never hits 409.
+    assert!(!resolve_core_desktop_ownership(true, true, None));
+    assert!(!resolve_core_desktop_ownership(true, true, Some("daemon")));
+    assert!(!resolve_core_desktop_ownership(true, true, Some("desktop")));
+    assert!(!resolve_core_desktop_ownership(true, false, Some("daemon")));
+    assert!(!resolve_core_desktop_ownership(
+        true,
+        false,
+        Some("foreground")
+    ));
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    assert_eq!(
+        read_matching_runtime_start_mode(dir.path(), 100, 9900, Some(10_000)),
+        None
+    );
+
+    std::fs::write(dir.path().join("runtime.json"), "{invalid-json").expect("write invalid");
+    assert_eq!(
+        read_matching_runtime_start_mode(dir.path(), 100, 9900, Some(10_000)),
+        None
+    );
+
+    std::fs::write(
+        dir.path().join("runtime.json"),
+        r#"{"pid":100,"port":9900,"started_at_ms":10000,"runtime_start_mode":"Daemon"}"#,
+    )
+    .expect("write runtime");
+    assert_eq!(
+        read_matching_runtime_start_mode(dir.path(), 100, 9900, Some(10_500)).as_deref(),
+        Some("daemon")
+    );
+    assert_eq!(
+        read_matching_runtime_start_mode(dir.path(), 101, 9900, Some(10_000)),
+        None
+    );
+    assert_eq!(
+        read_matching_runtime_start_mode(dir.path(), 100, 9901, Some(10_000)),
+        None
+    );
+    assert_eq!(
+        read_matching_runtime_start_mode(dir.path(), 100, 9900, Some(20_000)),
+        None
+    );
+
+    // Legacy `start_mode` alias is also honored.
+    std::fs::write(
+        dir.path().join("runtime.json"),
+        r#"{"pid":100,"port":9900,"start_mode":"desktop"}"#,
+    )
+    .expect("write legacy runtime");
+    assert_eq!(
+        read_matching_runtime_start_mode(dir.path(), 100, 9900, Some(10_000)).as_deref(),
+        Some("desktop")
+    );
+}
+
+#[tokio::test]
+async fn admin_upgrade_avoids_409_deadlock_on_leaked_desktop_env_and_enforces_desktop_token() {
+    use http_body_util::BodyExt;
+
+    const CHILD_ENV: &str = "BIFROST_TEST_ADMIN_UPGRADE_OWNERSHIP_CONSISTENCY_CHILD";
+    const TEST_NAME: &str = "handlers::system::tests::admin_upgrade_avoids_409_deadlock_on_leaked_desktop_env_and_enforces_desktop_token";
+    if std::env::var(CHILD_ENV).ok().as_deref() != Some("1") {
+        let status =
+            std::process::Command::new(std::env::current_exe().expect("current test executable"))
+                .args(["--exact", TEST_NAME, "--nocapture"])
+                .env(CHILD_ENV, "1")
+                .env_remove(super::DESKTOP_CORE_ENV)
+                .env_remove(super::DETACHED_DAEMON_CHILD_ENV)
+                .status()
+                .expect("spawn isolated ownership consistency test");
+        assert!(
+            status.success(),
+            "isolated ownership consistency test failed"
+        );
+        return;
+    }
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    std::env::set_var("BIFROST_DATA_DIR", dir.path());
+    std::env::set_var(super::DESKTOP_CORE_ENV, "1");
+    std::env::remove_var(super::DETACHED_DAEMON_CHILD_ENV);
+    std::fs::write(
+        dir.path().join("version_cache.json"),
+        serde_json::json!({
+            "latest_version": "999.0.0",
+            "release_highlights": ["ownership consistency test"],
+            "checked_at": Utc::now(),
+        })
+        .to_string(),
+    )
+    .expect("write version cache");
+
+    let pid = std::process::id();
+    let port = 19991;
+    let state = Arc::new(crate::state::AdminState::new(port));
+
+    // 1. Daemon runtime with leaked BIFROST_DESKTOP_CORE=1 must be treated as CLI-owned.
+    std::fs::write(
+        dir.path().join("runtime.json"),
+        serde_json::json!({
+            "pid": pid,
+            "port": port,
+            "runtime_start_mode": "daemon",
+        })
+        .to_string(),
+    )
+    .expect("write daemon runtime");
+    assert!(!current_core_is_desktop_owned(dir.path(), pid, port));
+
+    let overview_resp = get_overview(state.clone()).await;
+    let overview_bytes = overview_resp
+        .into_body()
+        .collect()
+        .await
+        .expect("collect overview")
+        .to_bytes();
+    let overview_json: serde_json::Value =
+        serde_json::from_slice(&overview_bytes).expect("parse overview");
+    assert_eq!(overview_json["server"]["desktop_owned"], false);
+
+    let accepted = start_upgrade(state.clone(), Some("channel=cli"), None).await;
+    assert_eq!(
+        accepted.status(),
+        StatusCode::ACCEPTED,
+        "daemon runtime with leaked BIFROST_DESKTOP_CORE=1 must accept channel=cli without 409 deadlock"
+    );
+    let progress = bifrost_core::upgrade_progress::read_progress(dir.path());
+    assert_eq!(progress.source.as_deref(), Some("admin"));
+
+    // Reset progress before checking genuine Desktop-owned runtime.
+    bifrost_core::upgrade_progress::write_progress(dir.path(), &UpgradeProgress::idle());
+
+    // 2. Genuine Desktop-owned runtime must still strictly require channel=desktop + valid token.
+    std::fs::write(
+        dir.path().join("runtime.json"),
+        serde_json::json!({
+            "pid": pid,
+            "port": port,
+            "runtime_start_mode": "desktop",
+        })
+        .to_string(),
+    )
+    .expect("write desktop runtime");
+    assert!(current_core_is_desktop_owned(dir.path(), pid, port));
+
+    let desktop_overview = get_overview(state.clone()).await;
+    let desktop_overview_bytes = desktop_overview
+        .into_body()
+        .collect()
+        .await
+        .expect("collect desktop overview")
+        .to_bytes();
+    let desktop_overview_json: serde_json::Value =
+        serde_json::from_slice(&desktop_overview_bytes).expect("parse desktop overview");
+    assert_eq!(desktop_overview_json["server"]["desktop_owned"], true);
+
+    let rejected_cli = start_upgrade(state.clone(), Some("channel=cli"), None).await;
+    assert_eq!(rejected_cli.status(), StatusCode::CONFLICT);
+    let rejected_missing_token = start_upgrade(state.clone(), Some("channel=desktop"), None).await;
+    assert_eq!(rejected_missing_token.status(), StatusCode::CONFLICT);
+
+    let token =
+        issue_detached_desktop_upgrade_origin_token(dir.path()).expect("issue detached token");
+    let accepted_desktop =
+        start_upgrade(state, Some("channel=desktop"), Some(token.as_str())).await;
+    assert_eq!(accepted_desktop.status(), StatusCode::ACCEPTED);
+    let progress = bifrost_core::upgrade_progress::read_progress(dir.path());
+    assert_eq!(progress.source.as_deref(), Some("desktop"));
 }

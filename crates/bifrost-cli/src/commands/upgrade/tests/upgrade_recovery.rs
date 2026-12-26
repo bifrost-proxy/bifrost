@@ -809,4 +809,127 @@ fn prepare_desktop_package_and_relaunch_marker_cover_live_runtime_and_download()
     assert_eq!(parsed["old_core_pid"], pid);
     cleanup_relaunch_marker_if_unchanged(&data_dir, &payload);
     assert!(!data_dir.join("desktop-upgrade-relaunch.json").exists());
+
+    // Background (Admin-delegated) upgrade on a CLI-owned daemon must ALSO
+    // pre-download the Desktop package before mutating CLI/restarting daemon.
+    let bg_listener = TcpListener::bind("127.0.0.1:0").expect("bind bg download mock");
+    let bg_port = bg_listener.local_addr().expect("bg port").port();
+    let bg_server = thread::spawn(move || {
+        let (mut stream, _) = bg_listener.accept().expect("accept bg download");
+        let mut buf = [0_u8; 2048];
+        let _ = stream.read(&mut buf);
+        let body = b"fake-bg-dmg-bytes";
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        );
+        stream.write_all(resp.as_bytes()).expect("write bg header");
+        stream.write_all(body).expect("write bg body");
+    });
+    env::set_var(
+        "BIFROST_APP_UPGRADE_TEST_URL",
+        format!("http://127.0.0.1:{bg_port}/bifrost-desktop.dmg"),
+    );
+    let bg_prepared =
+        prepare_desktop_package_before_cli_mutation("99.0.1", UpgradeBehavior::background(), false)
+            .expect("background prepare downloads package for CLI-owned daemon")
+            .expect("background prepared desktop package");
+    bg_server.join().expect("join bg download mock");
+    assert!(bg_prepared.path().is_file());
+    drop(bg_prepared);
+}
+
+#[cfg(unix)]
+#[test]
+fn deferred_app_managed_cli_restart_rolls_back_on_desktop_failure_and_commits_on_success() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let target = temp.path().join("bifrost");
+    let backup = binary_backup_path(&target);
+
+    // 1. Desktop install failure before reaching target restores CLI backup without restarting proxy.
+    fs::write(&backup, "#!/bin/sh\necho 'bifrost 0.0.217'\n").expect("write old backup");
+    fs::write(&target, "#!/bin/sh\necho 'bifrost 0.0.218'\n").expect("write new cli");
+    fs::set_permissions(&backup, fs::Permissions::from_mode(0o755)).expect("chmod backup");
+    fs::set_permissions(&target, fs::Permissions::from_mode(0o755)).expect("chmod target");
+    let deferred = DeferredAppManagedCliRestart::new_for_test(target.clone(), true, true);
+    deferred.rollback_after_desktop_failure(false);
+    assert!(fs::read_to_string(&target).unwrap().contains("0.0.217"));
+    assert!(!backup.exists());
+
+    // 2. Desktop failure AFTER reaching target keeps new CLI and cleans up backup.
+    fs::write(&backup, "#!/bin/sh\necho 'bifrost 0.0.217'\n").expect("write old backup");
+    fs::write(&target, "#!/bin/sh\necho 'bifrost 0.0.218'\n").expect("write new cli");
+    let deferred = DeferredAppManagedCliRestart::new_for_test(target.clone(), true, true);
+    deferred.rollback_after_desktop_failure(true);
+    assert!(fs::read_to_string(&target).unwrap().contains("0.0.218"));
+    assert!(!backup.exists());
+
+    // 3. No-backup rollback is a safe no-op.
+    let no_backup = DeferredAppManagedCliRestart::new_for_test(target.clone(), false, true);
+    no_backup.rollback_after_desktop_failure(false);
+    assert!(fs::read_to_string(&target).unwrap().contains("0.0.218"));
+
+    // 4. Commit cleans backup and invokes restart_proxy only when should_restart_proxy is true.
+    fs::write(&backup, "#!/bin/sh\necho 'bifrost 0.0.217'\n").expect("write old backup");
+    let restarted = std::cell::Cell::new(false);
+    let deferred = DeferredAppManagedCliRestart::new_for_test(target.clone(), true, true);
+    deferred
+        .commit_with(|exe| {
+            assert_eq!(exe, target.as_path());
+            restarted.set(true);
+            Ok(())
+        })
+        .expect("commit with restart");
+    assert!(restarted.get());
+    assert!(!backup.exists());
+
+    let skipped = std::cell::Cell::new(false);
+    let desktop_owned_deferred =
+        DeferredAppManagedCliRestart::new_for_test(target.clone(), false, false);
+    desktop_owned_deferred
+        .commit_with(|_| {
+            skipped.set(true);
+            Ok(())
+        })
+        .expect("commit without restart");
+    assert!(!skipped.get());
+
+    // 5. Exercise verify_and_defer_app_managed_cli_upgrade across backup/no-backup/npm branches.
+    fs::write(&backup, "#!/bin/sh\necho 'bifrost 0.0.217'\n").expect("write old backup");
+    fs::write(
+        &target,
+        "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo 'bifrost 0.0.218'; fi\nexit 0\n",
+    )
+    .expect("write new cli");
+    fs::set_permissions(&target, fs::Permissions::from_mode(0o755)).expect("chmod target");
+    let with_backup =
+        verify_and_defer_app_managed_cli_upgrade(target.clone(), "0.0.218", false, true)
+            .expect("verify with backup");
+    assert!(with_backup.has_backup);
+    assert!(with_backup.should_restart_proxy);
+    assert!(
+        backup.exists(),
+        "backup must stay until Desktop install succeeds"
+    );
+    fs::remove_file(&backup).expect("remove backup");
+
+    let without_backup =
+        verify_and_defer_app_managed_cli_upgrade(target.clone(), "0.0.218", false, false)
+            .expect("verify without backup");
+    assert!(!without_backup.has_backup);
+
+    let npm_deferred =
+        verify_and_defer_app_managed_cli_upgrade(target.clone(), "0.0.218", true, true)
+            .expect("verify npm deferred");
+    assert!(!npm_deferred.has_backup);
+
+    // 6. Exercise handle_app_managed_upgrade_before_desktop_install on current version (already-latest path).
+    let already_latest =
+        handle_app_managed_upgrade_before_desktop_install(env!("CARGO_PKG_VERSION").to_string())
+            .expect("already-latest deferred upgrade");
+    if let Some(deferred) = already_latest {
+        assert!(!deferred.has_backup);
+    }
 }

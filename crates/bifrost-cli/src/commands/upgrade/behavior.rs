@@ -25,6 +25,7 @@ impl UpgradeBehavior {
             update_desktop_app: true,
             require_desktop_app_update: true,
             restart_proxy: true,
+            defer_restart_for_app_install: false,
             expected_cli_port: None,
         }
     }
@@ -35,6 +36,7 @@ impl UpgradeBehavior {
             update_desktop_app: !skip_app,
             require_desktop_app_update: false,
             restart_proxy: !skip_restart,
+            defer_restart_for_app_install: false,
             expected_cli_port: None,
         }
     }
@@ -61,5 +63,12 @@ pub(super) fn app_managed_upgrade_behavior() -> UpgradeBehavior {
     // serves the previous in-memory version. The App entrypoint must converge
     // that stale runtime just like the Admin background updater does.
     behavior.restart_if_already_latest = true;
+    behavior
+}
+
+#[cfg(not(windows))]
+pub(super) fn app_managed_deferred_upgrade_behavior() -> UpgradeBehavior {
+    let mut behavior = app_managed_upgrade_behavior();
+    behavior.defer_restart_for_app_install = true;
     behavior
 }

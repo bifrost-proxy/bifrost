@@ -42,6 +42,8 @@ use version_companion::{
 const DESKTOP_INSTALL_SKILL_TIMEOUT: Duration = Duration::from_secs(20);
 const UPGRADE_VERSION_CHECK_TIMEOUT: Duration = Duration::from_secs(40);
 const DESKTOP_CORE_ENV: &str = "BIFROST_DESKTOP_CORE";
+const DESKTOP_STARTUP_SESSION_ENV: &str = "BIFROST_DESKTOP_STARTUP_SESSION_ID";
+const DETACHED_DAEMON_CHILD_ENV: &str = "BIFROST_DETACHED_DAEMON_CHILD";
 const DESKTOP_UPGRADE_HANDOFF_ENV: &str = "BIFROST_DESKTOP_UPGRADE_HANDOFF";
 const WEBVIEW_UPGRADE_ORIGIN_ENV: &str = "BIFROST_WEBVIEW_UPGRADE_ORIGIN_INTERNAL";
 const DESKTOP_UPGRADE_ORIGIN_HEADER: &str = "x-bifrost-desktop-upgrade-origin";
@@ -246,7 +248,8 @@ async fn get_overview(state: SharedAdminState) -> Response<BoxBody> {
         },
         "server": {
             "port": state.port(),
-            "admin_url": format!("http://127.0.0.1:{}/_bifrost/", state.port())
+            "admin_url": format!("http://127.0.0.1:{}/_bifrost/", state.port()),
+            "desktop_owned": current_core_is_desktop_owned(&data_dir(), std::process::id(), state.port())
         },
         "pending_authorizations": pending_count
     });
@@ -288,12 +291,9 @@ async fn start_upgrade(
     // file and launch competing installers/restarts.
     let _start_guard = upgrade_start_lock().lock().await;
     let dir = data_dir();
-    let (requested_channel, channel, running_proxy) = upgrade_request_plan(
-        query,
-        desktop_core_env_enabled(std::env::var_os(DESKTOP_CORE_ENV)),
-        std::process::id(),
-        state.port(),
-    );
+    let desktop_owned = current_core_is_desktop_owned(&dir, std::process::id(), state.port());
+    let (requested_channel, channel, running_proxy) =
+        upgrade_request_plan(query, desktop_owned, std::process::id(), state.port());
     let desktop_origin =
         validated_desktop_upgrade_origin(&dir, requested_channel, desktop_origin_token);
     if let Err(message) =
@@ -710,8 +710,10 @@ async fn check_unified_version_for_channel(
             check_version_for_channel(state, false, UpgradeChannel::Desktop).await
         }
         UpgradeChannel::Desktop => {
-            if desktop_version_check_uses_standalone_cli(desktop_core_env_enabled(
-                std::env::var_os(DESKTOP_CORE_ENV),
+            if desktop_version_check_uses_standalone_cli(current_core_is_desktop_owned(
+                &data_dir(),
+                std::process::id(),
+                state.port(),
             )) {
                 let standalone_cli_version =
                     tokio::task::spawn_blocking(standalone_cli_version_for_version_check)
@@ -768,6 +770,79 @@ fn parse_upgrade_channel(query: Option<&str>) -> UpgradeChannel {
     } else {
         UpgradeChannel::Cli
     }
+}
+
+#[derive(Debug, Deserialize)]
+struct RecordedRuntimeOwnership {
+    pid: u32,
+    port: u16,
+    #[serde(default)]
+    started_at_ms: Option<u64>,
+    #[serde(rename = "runtime_start_mode", alias = "start_mode", default)]
+    start_mode: Option<String>,
+}
+
+fn read_matching_runtime_start_mode(
+    data_dir: &Path,
+    pid: u32,
+    port: u16,
+    current_started_at_ms: Option<u64>,
+) -> Option<String> {
+    let content = fs::read_to_string(data_dir.join("runtime.json")).ok()?;
+    let recorded: RecordedRuntimeOwnership = serde_json::from_str(&content).ok()?;
+    if recorded.pid != pid || recorded.port != port {
+        return None;
+    }
+    if matches!(
+        bifrost_core::start_times_match(recorded.started_at_ms, current_started_at_ms),
+        bifrost_core::StartTimeMatch::Mismatch { .. }
+    ) {
+        return None;
+    }
+    recorded
+        .start_mode
+        .map(|mode| mode.trim().to_ascii_lowercase())
+        .filter(|mode| !mode.is_empty())
+}
+
+fn resolve_core_desktop_ownership(
+    desktop_core_env: bool,
+    detached_daemon_env: bool,
+    recorded_start_mode: Option<&str>,
+) -> bool {
+    if detached_daemon_env {
+        if desktop_core_env {
+            warn!("[SYSTEM] ignoring leaked BIFROST_DESKTOP_CORE=1 inside detached daemon child");
+        }
+        return false;
+    }
+    match recorded_start_mode {
+        Some("desktop") => true,
+        Some("daemon" | "foreground") => {
+            if desktop_core_env {
+                warn!(
+                    recorded_start_mode = recorded_start_mode.unwrap_or_default(),
+                    "[SYSTEM] BIFROST_DESKTOP_CORE=1 drifted from runtime.json; treating core as CLI-owned"
+                );
+            }
+            false
+        }
+        _ => desktop_core_env,
+    }
+}
+
+fn current_core_is_desktop_owned(data_dir: &Path, pid: u32, port: u16) -> bool {
+    let recorded_start_mode = read_matching_runtime_start_mode(
+        data_dir,
+        pid,
+        port,
+        bifrost_core::current_process_start_time_ms(),
+    );
+    resolve_core_desktop_ownership(
+        desktop_core_env_enabled(std::env::var_os(DESKTOP_CORE_ENV)),
+        desktop_core_env_enabled(std::env::var_os(DETACHED_DAEMON_CHILD_ENV)),
+        recorded_start_mode.as_deref(),
+    )
 }
 
 fn desktop_core_env_enabled(value: Option<std::ffi::OsString>) -> bool {
@@ -923,7 +998,9 @@ fn spawn_upgrade_process(
             running_proxy,
             effective_app_dir,
         ))
-        .env_remove(EXTERNAL_CLI_WORKER_ENV);
+        .env_remove(EXTERNAL_CLI_WORKER_ENV)
+        .env_remove(DESKTOP_CORE_ENV)
+        .env_remove(DESKTOP_STARTUP_SESSION_ENV);
     for (key, value) in
         upgrade_process_environment(channel, desktop_origin, detached_exec_token.as_deref())
     {

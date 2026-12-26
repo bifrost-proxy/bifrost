@@ -162,7 +162,10 @@ pub fn launch_tray_helper(
 }
 
 fn configure_tray_helper_environment(command: &mut Command) {
-    command.env_remove(EXTERNAL_CLI_WORKER_ENV);
+    command
+        .env_remove(EXTERNAL_CLI_WORKER_ENV)
+        .env_remove(crate::commands::start::DESKTOP_CORE_ENV)
+        .env_remove(crate::commands::start::DESKTOP_STARTUP_SESSION_ENV);
 }
 
 fn existing_tray_helper_pid(data_dir: &Path) -> Option<u32> {
@@ -444,10 +447,20 @@ mod tests {
         let mut command = Command::new("bifrost");
         command.env(EXTERNAL_CLI_WORKER_ENV, "leaked-worker-role");
 
+        command
+            .env(crate::commands::start::DESKTOP_CORE_ENV, "1")
+            .env(crate::commands::start::DESKTOP_STARTUP_SESSION_ENV, "sess");
         configure_tray_helper_environment(&mut command);
 
         assert!(command.get_envs().any(|(key, value)| {
             key == std::ffi::OsStr::new(EXTERNAL_CLI_WORKER_ENV) && value.is_none()
+        }));
+        assert!(command.get_envs().any(|(key, value)| {
+            key == std::ffi::OsStr::new(crate::commands::start::DESKTOP_CORE_ENV) && value.is_none()
+        }));
+        assert!(command.get_envs().any(|(key, value)| {
+            key == std::ffi::OsStr::new(crate::commands::start::DESKTOP_STARTUP_SESSION_ENV)
+                && value.is_none()
         }));
     }
 

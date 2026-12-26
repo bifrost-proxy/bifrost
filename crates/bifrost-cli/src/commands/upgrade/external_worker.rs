@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use super::process_tree::{
-    collect_current_ancestry_snapshot, detect_ancestor_self_termination_risk, ProcessTreeTarget,
+    collect_current_ancestry_snapshot, resolve_self_termination_risk, ProcessTreeTarget,
     SelfTerminationRisk,
 };
 use crate::config::get_bifrost_dir;
@@ -42,14 +42,13 @@ pub(crate) fn detect_self_termination_risk(
     data_dir: &Path,
     target_desktop_app_path: Option<&Path>,
 ) -> Option<SelfTerminationRisk> {
-    if let Some((self_pid, snapshot)) = collect_current_ancestry_snapshot() {
-        let target = build_process_tree_target(data_dir, target_desktop_app_path);
-        if let Some(risk) = detect_ancestor_self_termination_risk(self_pid, &snapshot, &target) {
-            return Some(risk);
-        }
-    }
-
-    is_external_cli_worker().then_some(SelfTerminationRisk::ExternalWorkerEnv)
+    let target = build_process_tree_target(data_dir, target_desktop_app_path);
+    let snapshot = collect_current_ancestry_snapshot();
+    resolve_self_termination_risk(
+        snapshot.as_ref().map(|(pid, nodes)| (*pid, nodes)),
+        &target,
+        is_external_cli_worker(),
+    )
 }
 
 fn build_process_tree_target(
@@ -134,19 +133,49 @@ fn delegate_upgrade_with(
     classify_admin_upgrade_response(status, &body).map_err(BifrostError::Config)
 }
 
+fn probe_admin_desktop_owned(port: u16) -> Option<bool> {
+    let url = format!("http://127.0.0.1:{port}/_bifrost/api/system/overview");
+    let response = bifrost_core::direct_ureq_agent_builder()
+        .timeout(Duration::from_secs(2))
+        .build()
+        .get(&url)
+        .call()
+        .ok()?;
+    let value = response.into_json::<serde_json::Value>().ok()?;
+    value
+        .get("server")
+        .and_then(|server| server.get("desktop_owned"))
+        .and_then(|flag| flag.as_bool())
+}
+
+fn runtime_requests_desktop_channel(
+    runtime: &RuntimeInfo,
+    probe_desktop_owned: impl FnOnce(u16) -> Option<bool>,
+) -> bool {
+    match runtime.start_mode {
+        RuntimeStartMode::Desktop => true,
+        RuntimeStartMode::Unknown => probe_desktop_owned(runtime.port).unwrap_or(false),
+        RuntimeStartMode::Daemon | RuntimeStartMode::Foreground => false,
+    }
+}
+
 fn request_admin_upgrade(runtime: &RuntimeInfo) -> Result<(u16, String), String> {
-    let (channel, desktop_origin_token) = if runtime.start_mode == RuntimeStartMode::Desktop {
-        let data_dir = get_bifrost_dir()
-            .map_err(|error| format!("failed to resolve the Bifrost data directory: {error}"))?;
-        let token =
-            bifrost_core::upgrade_progress::issue_detached_desktop_upgrade_origin_token(&data_dir)
+    let (channel, desktop_origin_token) =
+        if runtime_requests_desktop_channel(runtime, probe_admin_desktop_owned) {
+            let data_dir = get_bifrost_dir().map_err(|error| {
+                format!("failed to resolve the Bifrost data directory: {error}")
+            })?;
+            let token =
+                bifrost_core::upgrade_progress::issue_detached_desktop_upgrade_origin_token(
+                    &data_dir,
+                )
                 .map_err(|error| {
                     format!("failed to authorize the detached desktop upgrade handoff: {error}")
                 })?;
-        ("desktop", Some(token))
-    } else {
-        ("cli", None)
-    };
+            ("desktop", Some(token))
+        } else {
+            ("cli", None)
+        };
     let url = format!(
         "http://127.0.0.1:{}/_bifrost/api/system/upgrade?channel={channel}",
         runtime.port
@@ -598,5 +627,99 @@ mod tests {
         );
         let error = request_admin_upgrade(&runtime).expect_err("closed port must fail");
         assert!(error.contains("POST http://127.0.0.1:"));
+    }
+
+    #[test]
+    fn unknown_runtime_start_mode_probes_admin_overview_desktop_owned_flag() {
+        let desktop_rt = RuntimeInfo::new(1, 9900, None, None, RuntimeStartMode::Desktop);
+        assert!(runtime_requests_desktop_channel(&desktop_rt, |_| {
+            panic!("desktop runtime should not probe overview")
+        }));
+
+        let daemon_rt = RuntimeInfo::new(1, 9900, None, None, RuntimeStartMode::Daemon);
+        assert!(!runtime_requests_desktop_channel(&daemon_rt, |_| {
+            panic!("daemon runtime should not probe overview")
+        }));
+
+        let fg_rt = RuntimeInfo::new(1, 9900, None, None, RuntimeStartMode::Foreground);
+        assert!(!runtime_requests_desktop_channel(&fg_rt, |_| {
+            panic!("foreground runtime should not probe overview")
+        }));
+
+        let unknown_rt = RuntimeInfo::new(1, 9900, None, None, RuntimeStartMode::Unknown);
+        assert!(runtime_requests_desktop_channel(&unknown_rt, |_| Some(
+            true
+        )));
+        assert!(!runtime_requests_desktop_channel(&unknown_rt, |_| Some(
+            false
+        )));
+        assert!(!runtime_requests_desktop_channel(&unknown_rt, |_| None));
+
+        // Verify live HTTP probe against a mock overview server.
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock overview");
+        let port = listener.local_addr().expect("addr").port();
+        let server = std::thread::spawn(move || {
+            for desktop_owned in [true, false] {
+                let (mut stream, _) = listener.accept().expect("accept overview");
+                let mut buf = [0_u8; 2048];
+                let _ = stream.read(&mut buf);
+                let body =
+                    format!(r#"{{"server":{{"port":{port},"desktop_owned":{desktop_owned}}}}}"#);
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                stream.write_all(resp.as_bytes()).expect("write overview");
+            }
+        });
+        assert_eq!(probe_admin_desktop_owned(port), Some(true));
+        assert_eq!(probe_admin_desktop_owned(port), Some(false));
+        server.join().expect("join mock overview");
+    }
+
+    #[test]
+    fn stale_external_worker_env_is_ignored_when_detached_and_offline_but_triggers_when_live() {
+        const CHILD_ENV: &str = "BIFROST_TEST_STALE_WORKER_ENV_OFFLINE_CHILD";
+        const TEST_NAME: &str =
+            "commands::upgrade::external_worker::tests::stale_external_worker_env_is_ignored_when_detached_and_offline_but_triggers_when_live";
+
+        if std::env::var(CHILD_ENV).ok().as_deref() == Some("1") {
+            let data_dir = get_bifrost_dir().expect("child data dir");
+            // 1. Offline target (no live runtime.json / pid) + clean ancestry => None.
+            assert_eq!(
+                detect_self_termination_risk(&data_dir, None),
+                None,
+                "stale BIFROST_EXTERNAL_CLI_WORKER must be ignored when detached and target is offline"
+            );
+
+            // 2. Live target runtime present => ExternalWorkerEnv must still trigger delegation.
+            let mut runtime = RuntimeInfo::new(
+                std::process::id(),
+                19888,
+                None,
+                Some("127.0.0.1".to_string()),
+                RuntimeStartMode::Daemon,
+            );
+            runtime.started_at_ms = None;
+            write_runtime_info(&runtime).expect("write live runtime");
+            assert_eq!(
+                detect_self_termination_risk(&data_dir, None),
+                Some(SelfTerminationRisk::ExternalWorkerEnv),
+                "BIFROST_EXTERNAL_CLI_WORKER must still trigger delegation when target runtime is live"
+            );
+            return;
+        }
+
+        let temp_dir = tempfile::tempdir().expect("temp data dir");
+        let status =
+            std::process::Command::new(std::env::current_exe().expect("current test executable"))
+                .args(["--exact", TEST_NAME, "--nocapture"])
+                .env(CHILD_ENV, "1")
+                .env("BIFROST_DATA_DIR", temp_dir.path())
+                .env("BIFROST_APP_INSTALL_DIR", temp_dir.path().join("no-app"))
+                .env(EXTERNAL_CLI_WORKER_ENV, "1")
+                .status()
+                .expect("spawn isolated stale worker env test");
+        assert!(status.success(), "isolated stale worker env test failed");
     }
 }

@@ -94,8 +94,8 @@ where
 #[cfg(target_os = "macos")]
 const SYSTEM_PROXY_DISABLE_LAUNCHD_INSTALL_ENV: &str =
     "BIFROST_SYSTEM_PROXY_DISABLE_LAUNCHD_INSTALL";
-const DESKTOP_CORE_ENV: &str = "BIFROST_DESKTOP_CORE";
-const DESKTOP_STARTUP_SESSION_ENV: &str = "BIFROST_DESKTOP_STARTUP_SESSION_ID";
+pub(crate) const DESKTOP_CORE_ENV: &str = "BIFROST_DESKTOP_CORE";
+pub(crate) const DESKTOP_STARTUP_SESSION_ENV: &str = "BIFROST_DESKTOP_STARTUP_SESSION_ID";
 pub(crate) const DETACHED_DAEMON_CHILD_ENV: &str = "BIFROST_DETACHED_DAEMON_CHILD";
 const RULES_FILESYSTEM_FALLBACK_SCAN_INTERVAL: Duration = Duration::from_secs(30);
 const RULES_FILESYSTEM_DEBOUNCE_DELAY: Duration = Duration::from_millis(150);
@@ -121,7 +121,14 @@ pub fn is_detached_daemon_child_process() -> bool {
 }
 
 fn is_desktop_core_process() -> bool {
-    env_flag_enabled(std::env::var_os(DESKTOP_CORE_ENV))
+    !is_detached_daemon_child_process() && env_flag_enabled(std::env::var_os(DESKTOP_CORE_ENV))
+}
+
+fn clear_stale_desktop_core_env_for_detached_daemon_child() {
+    if is_detached_daemon_child_process() {
+        std::env::remove_var(DESKTOP_CORE_ENV);
+        std::env::remove_var(DESKTOP_STARTUP_SESSION_ENV);
+    }
 }
 
 fn foreground_runtime_start_mode() -> RuntimeStartMode {
@@ -1272,6 +1279,7 @@ pub fn run_start(
     let no_system_proxy = no_system_proxy || (listeners.enabled() && !system_proxy);
     let no_tray = no_tray || listeners.enabled();
     let skip_cert_check = skip_cert_check || listeners.enabled();
+    clear_stale_desktop_core_env_for_detached_daemon_child();
     let bifrost_dir = get_bifrost_dir()?;
     set_data_dir(bifrost_dir.clone());
     let automatic_recovery = automatic_proxy_recovery_launch();
@@ -2974,6 +2982,8 @@ pub(super) use daemon_launch::spawn_detached_daemon;
 fn configure_detached_daemon_environment(command: &mut std::process::Command, data_dir: &Path) {
     command
         .env_remove(EXTERNAL_CLI_WORKER_ENV)
+        .env_remove(DESKTOP_CORE_ENV)
+        .env_remove(DESKTOP_STARTUP_SESSION_ENV)
         .env(DETACHED_DAEMON_CHILD_ENV, "1")
         .env("BIFROST_DATA_DIR", data_dir);
 }
@@ -2981,6 +2991,8 @@ fn configure_detached_daemon_environment(command: &mut std::process::Command, da
 #[cfg(unix)]
 fn clear_external_cli_worker_marker_for_forked_daemon() {
     std::env::remove_var(EXTERNAL_CLI_WORKER_ENV);
+    std::env::remove_var(DESKTOP_CORE_ENV);
+    std::env::remove_var(DESKTOP_STARTUP_SESSION_ENV);
 }
 
 #[cfg(any(unix, windows))]
@@ -4711,13 +4723,22 @@ mod tests {
     fn detached_daemon_command_clears_inherited_external_worker_marker() {
         let temp_dir = tempfile::tempdir().expect("temp dir");
         let mut command = std::process::Command::new("bifrost");
-        command.env(EXTERNAL_CLI_WORKER_ENV, "leaked-worker-role");
+        command
+            .env(EXTERNAL_CLI_WORKER_ENV, "leaked-worker-role")
+            .env(DESKTOP_CORE_ENV, "1")
+            .env(DESKTOP_STARTUP_SESSION_ENV, "stale-session");
 
         configure_detached_daemon_environment(&mut command, temp_dir.path());
 
         let env = command.get_envs().collect::<Vec<_>>();
         assert!(env.iter().any(|(key, value)| {
             *key == std::ffi::OsStr::new(EXTERNAL_CLI_WORKER_ENV) && value.is_none()
+        }));
+        assert!(env.iter().any(|(key, value)| {
+            *key == std::ffi::OsStr::new(DESKTOP_CORE_ENV) && value.is_none()
+        }));
+        assert!(env.iter().any(|(key, value)| {
+            *key == std::ffi::OsStr::new(DESKTOP_STARTUP_SESSION_ENV) && value.is_none()
         }));
         assert!(env.iter().any(|(key, value)| {
             *key == std::ffi::OsStr::new(DETACHED_DAEMON_CHILD_ENV)
@@ -4736,10 +4757,41 @@ mod tests {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let _worker_marker = ScopedEnvVar::set(EXTERNAL_CLI_WORKER_ENV, "leaked-worker-role");
+        let _desktop_marker = ScopedEnvVar::set(DESKTOP_CORE_ENV, "1");
+        let _session_marker = ScopedEnvVar::set(DESKTOP_STARTUP_SESSION_ENV, "stale-session");
 
         clear_external_cli_worker_marker_for_forked_daemon();
 
         assert!(std::env::var_os(EXTERNAL_CLI_WORKER_ENV).is_none());
+        assert!(std::env::var_os(DESKTOP_CORE_ENV).is_none());
+        assert!(std::env::var_os(DESKTOP_STARTUP_SESSION_ENV).is_none());
+    }
+
+    #[test]
+    fn detached_daemon_child_clears_stale_desktop_core_env_and_never_reports_desktop_core() {
+        let _guard = data_dir_test_lock();
+        let _desktop = ScopedEnvVar::set(DESKTOP_CORE_ENV, "1");
+        let _session = ScopedEnvVar::set(DESKTOP_STARTUP_SESSION_ENV, "sess-123");
+        let _detached = ScopedEnvVar::set(DETACHED_DAEMON_CHILD_ENV, "1");
+
+        assert!(!is_desktop_core_process());
+        assert_eq!(foreground_runtime_start_mode(), RuntimeStartMode::Daemon);
+
+        clear_stale_desktop_core_env_for_detached_daemon_child();
+        assert!(std::env::var_os(DESKTOP_CORE_ENV).is_none());
+        assert!(std::env::var_os(DESKTOP_STARTUP_SESSION_ENV).is_none());
+
+        // Non-detached Desktop core launch preserves BIFROST_DESKTOP_CORE=1.
+        std::env::remove_var(DETACHED_DAEMON_CHILD_ENV);
+        std::env::set_var(DESKTOP_CORE_ENV, "1");
+        std::env::set_var(DESKTOP_STARTUP_SESSION_ENV, "sess-456");
+        clear_stale_desktop_core_env_for_detached_daemon_child();
+        assert!(is_desktop_core_process());
+        assert_eq!(foreground_runtime_start_mode(), RuntimeStartMode::Desktop);
+        assert_eq!(
+            std::env::var(DESKTOP_STARTUP_SESSION_ENV).as_deref(),
+            Ok("sess-456")
+        );
     }
 
     #[cfg(any(unix, windows))]
