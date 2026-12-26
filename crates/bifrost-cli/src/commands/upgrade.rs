@@ -185,7 +185,7 @@ pub(crate) struct DeferredAppManagedCliRestart {
 }
 
 impl DeferredAppManagedCliRestart {
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(crate) fn new_for_test(
         restart_executable: PathBuf,
         has_backup: bool,
@@ -198,7 +198,7 @@ impl DeferredAppManagedCliRestart {
         }
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "macos"))]
     pub(crate) fn has_backup_for_test(&self) -> bool {
         self.has_backup
     }
