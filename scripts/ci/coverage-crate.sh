@@ -28,18 +28,47 @@ if [[ $# -lt 1 ]]; then
   exit 2
 fi
 
-CRATE="$1"; shift
+CRATE="$1"
+shift
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    --html)        FORMAT="html"; shift ;;
-    --json)        FORMAT="json"; shift ;;
-    --lcov)        FORMAT="lcov"; shift ;;
-    --text)        FORMAT="text"; shift ;;
-    --fail-under)  FAIL_UNDER="$2"; shift 2 ;;
-    *) echo "Unknown option $1" >&2; exit 2 ;;
+    --html)
+      FORMAT="html"
+      shift
+      ;;
+    --json)
+      FORMAT="json"
+      shift
+      ;;
+    --lcov)
+      FORMAT="lcov"
+      shift
+      ;;
+    --text)
+      FORMAT="text"
+      shift
+      ;;
+    --fail-under)
+      FAIL_UNDER="$2"
+      shift 2
+      ;;
+    *)
+      echo "Unknown option $1" >&2
+      exit 2
+      ;;
   esac
 done
+
+# Never let a global sccache wrapper collide with llvm-cov instrumentation, and
+# isolate test traffic from any host proxy (e.g. local Bifrost on port 9900).
+unset RUSTC_WRAPPER CARGO_BUILD_RUSTC_WRAPPER RUSTC_WORKSPACE_WRAPPER
+unset HTTP_PROXY HTTPS_PROXY ALL_PROXY http_proxy https_proxy all_proxy
+export NO_PROXY='*'
+export no_proxy='*'
+export BIFROST_DISABLE_TRAY="${BIFROST_DISABLE_TRAY:-1}"
+export BIFROST_SYNC_DISABLE_AUTO_LOGIN_PROMPT="${BIFROST_SYNC_DISABLE_AUTO_LOGIN_PROMPT:-1}"
+export SKIP_FRONTEND_BUILD="${SKIP_FRONTEND_BUILD:-1}"
 
 if ! command -v cargo-llvm-cov &>/dev/null; then
   cargo install cargo-llvm-cov
@@ -71,4 +100,4 @@ if [[ "$FORMAT" == "json" && -f "$OUT_DIR/summary.json" ]]; then
   cat "$OUT_DIR/summary.json"
 fi
 
-exit $RC
+exit "$RC"

@@ -5,6 +5,11 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 cd "$ROOT_DIR"
 
+# Isolate local CI runs from ambient host proxies (e.g. Bifrost on port 9900).
+unset HTTP_PROXY HTTPS_PROXY ALL_PROXY http_proxy https_proxy all_proxy
+export BIFROST_DISABLE_TRAY="${BIFROST_DISABLE_TRAY:-1}"
+export BIFROST_SYNC_DISABLE_AUTO_LOGIN_PROMPT="${BIFROST_SYNC_DISABLE_AUTO_LOGIN_PROMPT:-1}"
+
 RED='\033[0;31m'
 GREEN='\033[0;32m'
 YELLOW='\033[1;33m'
@@ -198,6 +203,7 @@ if [[ "$SKIP_E2E" -eq 0 ]]; then
 fi
 
 if [[ "$SKIP_STATIC" -eq 0 ]]; then
+  run_step "Bounded modules & Windows /tmp guard" python3 scripts/ci/preflight_checks.py || HAD_FAILURE=1
   run_step "E2E shell CI coverage guard" bash scripts/ci/check-e2e-shell-ci-coverage.sh || HAD_FAILURE=1
   run_step "cargo fmt (workspace)" cargo fmt --all -- --check || HAD_FAILURE=1
   run_step "cargo fmt (desktop)" cargo fmt --manifest-path desktop/src-tauri/Cargo.toml --all -- --check || HAD_FAILURE=1
@@ -207,7 +213,7 @@ if [[ "$SKIP_STATIC" -eq 0 ]]; then
     register_result "Changed production Rust coverage (90%)" "SKIP"
   fi
   run_step "cargo clippy" cargo clippy --workspace --all-targets --all-features -- -D warnings || HAD_FAILURE=1
-  run_step "cargo test (workspace)" cargo test --workspace --all-features || HAD_FAILURE=1
+  run_step "cargo test (workspace)" env NO_PROXY='*' no_proxy='*' cargo test --workspace --all-features || HAD_FAILURE=1
   if [[ "$SKIP_DEPS_AUDIT" -eq 0 ]]; then
     run_step "Rust dependency audit" bash scripts/ci/rust-dependency-audit.sh || HAD_FAILURE=1
   else

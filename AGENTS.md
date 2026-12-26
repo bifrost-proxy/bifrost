@@ -549,6 +549,14 @@ let verbose_logging = matches!(log_level.as_str(), "debug" | "trace");
 
 如果涉及新的需求需要修改数据库表，请直接修改表协议，我们不考虑对旧数据兼容，当协议更新版本时，直接删除旧版本数据库，重建数据即可。
 
+## 快速本地开发与推前预检（DevX）
+
+- **推前 5 秒预检（`make preflight`）**：执行 `cargo fmt`（及触碰 `desktop/` 时的 desktop fmt）、`scripts/ci/sync-cargo-lockfiles.sh --check`、与 `test_upgrade_restart_e2e.sh` 同源的 `<= 1500` 行受控模块检查、Shell 语法检查、`check-e2e-shell-ci-coverage.sh`，以及变更 Rust 测试文件的 Windows 硬编码 `"/tmp/..."` 静态检查。完整扫描可运行 `make preflight PREFLIGHT_ARGS="--all"`。
+- **极速本地测试（`make test-fast`）**：检测到 `cargo-nextest` 时优先使用 `cargo nextest run`（未安装时自动回退 `cargo test`）；当 `web/` 无未提交或分支 diff 时自动注入 `SKIP_FRONTEND_BUILD=1`；自动清理 `HTTP(S)_PROXY`/`ALL_PROXY` 并设置 `NO_PROXY=*`，避免本机 9900 端口 Bifrost 或 VPN 引起测试 `ECONNRESET`。聚焦单个 crate 可用 `make test-fast TEST_FAST_ARGS="-p bifrost-core"`。
+- **后端迭代跳过前端构建**：仅改 Rust 时使用 `SKIP_FRONTEND_BUILD=1`（或 `make build-backend` / `make test-fast`），避免 `crates/bifrost-admin/build.rs` 反复触发 Vite 构建。
+- **推荐本地加速工具**：安装 `cargo-nextest`（并行进程测试）与可选全局 `RUSTC_WRAPPER=sccache`（`scripts/ci/coverage-*.py|.sh` 会在 `cargo llvm-cov` 插桩前自动 `unset RUSTC_WRAPPER CARGO_BUILD_RUSTC_WRAPPER`，无需手工关闭）。仓库 `.cargo/config.toml` 已为 macOS 开启安全的 `split-debuginfo=unpacked`。
+- **PR CI 分层**：普通 PR 运行快速核心门禁（单次 `build-web` 产物复用、4 分片 Linux Shell E2E 及路径过滤的 UI/Windows/macOS 检查）；如需在 PR 阶段跑完整跨架构与发布打包矩阵，给 PR 打上 `ci:full-matrix` 标签即可（`main` push 与 `workflow_dispatch` 始终跑完整矩阵）。
+
 ## 本地 CI 验证要求（按需执行）
 
 **只有变更路由选中 Rust/E2E 仓库级验证时，才根据修改范围选择性执行本地 CI；它成本很高，必须在其他适用验证之后执行。** 脚本位于 `scripts/ci/local-ci.sh`。前端、Skill、独立脚本、纯 UI、文档和流程变更使用自身工具，不进入该脚本。

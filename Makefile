@@ -1,4 +1,4 @@
-.PHONY: all build build-release clean test lint fmt install-deps dev help setup build-cli \
+.PHONY: all build build-release clean test test-fast preflight lint fmt install-deps dev help setup build-cli \
         coverage coverage-unit coverage-e2e coverage-html coverage-json coverage-crate \
 	coverage-gate coverage-diff coverage-changed
 
@@ -53,9 +53,20 @@ clean:
 	cargo clean
 	rm -rf web/dist web/node_modules
 
+# Fast (<5s) pre-push static/contract guardrails (fmt, lockfiles, <=1500 bounded
+# modules, shell syntax, E2E shell CI coverage, Windows /tmp test pitfalls)
+preflight:
+	bash scripts/ci/preflight.sh $(PREFLIGHT_ARGS)
+
 # Run all tests
 test:
 	cargo test --workspace
+
+# Fast local Rust tests: prefers cargo-nextest when installed, defaults
+# SKIP_FRONTEND_BUILD=1 when web/ has no diff, and isolates proxy env vars.
+# Pass focused args via TEST_FAST_ARGS="-p bifrost-core".
+test-fast:
+	bash scripts/ci/test-fast.sh $(TEST_FAST_ARGS)
 
 # Run tests with verbose output
 test-verbose:
@@ -163,7 +174,9 @@ help:
 	@echo "  run-release    Run proxy server in release mode (CLI)"
 	@echo "  dev            Development mode with frontend hot reload"
 	@echo "  clean          Clean all build artifacts"
+	@echo "  preflight      Fast (<5s) pre-push guardrails (fmt/lockfiles/limits/shell/Win)"
 	@echo "  test           Run all tests"
+	@echo "  test-fast      Run tests via cargo-nextest (auto SKIP_FRONTEND_BUILD=1 if web/ clean)"
 	@echo "  test-verbose   Run tests with verbose output"
 	@echo "  coverage       Run unified unit + integration coverage gate (90% line gate)"
 	@echo "  coverage-unit  Unit + integration coverage only"
@@ -182,4 +195,7 @@ help:
 	@echo "  help           Show this help message"
 	@echo ""
 	@echo "Environment variables:"
-	@echo "  SKIP_FRONTEND_BUILD=1  Skip frontend build during cargo build"
+	@echo "  SKIP_FRONTEND_BUILD=1  Skip frontend build during cargo build (auto in test-fast)"
+	@echo "  PREFLIGHT_ARGS         Extra flags for make preflight (e.g. --all)"
+	@echo "  TEST_FAST_ARGS         Extra cargo/nextest args for make test-fast (e.g. -p bifrost-core)"
+	@echo "  RUSTC_WRAPPER=sccache  Optional global compiler cache (auto-unset during llvm-cov)"
