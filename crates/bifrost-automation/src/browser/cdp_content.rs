@@ -1487,9 +1487,10 @@ mod tests {
         assert!(EXTRACT_CONTENT_BODY_JS.contains("mainOnly"));
         assert!(EXTRACT_CONTENT_BODY_JS.contains("renderTable"));
 
-        let params = build_browser_download_behavior_params("/tmp/my-downloads");
+        let sample_dl = dir.path().join("my-downloads").display().to_string();
+        let params = build_browser_download_behavior_params(&sample_dl);
         assert_eq!(params["behavior"], "allowAndName");
-        assert_eq!(params["downloadPath"], "/tmp/my-downloads");
+        assert_eq!(params["downloadPath"], sample_dl);
         assert_eq!(params["eventsEnabled"], true);
         assert!(DOWNLOAD_CROSS_PROCESS_REPL_HINT.contains("bifrost repl"));
 
