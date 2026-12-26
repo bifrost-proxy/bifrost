@@ -1090,6 +1090,18 @@ pub async fn handle_remote_setup(args: &RemoteSetupArgs) -> Result<()> {
     handle_remote_setup_in(&bifrost_storage::data_dir(), args).await
 }
 
+fn request_missing_helper_permissions(
+    items: &[bifrost_automation::permissions::PermissionItem],
+    mut open: impl FnMut(&str) -> Result<()>,
+) -> Result<()> {
+    for item in items {
+        if item.state != PermissionState::Granted && item.settings_url.is_some() {
+            open(&item.id)?;
+        }
+    }
+    Ok(())
+}
+
 pub async fn handle_remote_setup_in(data_dir: &Path, args: &RemoteSetupArgs) -> Result<()> {
     let mgr = AutomationManager::new(data_dir.to_path_buf(), None);
     if args.dismiss || args.reset_onboarding {
@@ -1115,12 +1127,20 @@ pub async fn handle_remote_setup_in(data_dir: &Path, args: &RemoteSetupArgs) -> 
         mgr.set_codex_compat_bridge(false, &exe)
             .map_err(|e| BifrostError::Config(e.to_string()))?;
     }
-    if args.install_helper {
-        let exe = std::env::current_exe().unwrap_or_else(|_| std::path::PathBuf::from("bifrost"));
-        bifrost_automation::computer::helper_protocol::install_cua_helper_app(data_dir, &exe)
-            .map_err(|e| BifrostError::Config(e.to_string()))?;
-    }
-    if args.launch_helper {
+    // One fresh helper per setup invocation, even when several grants are missing.
+    let authorize = cfg!(target_os = "macos")
+        && args.open
+        && std::env::var("BIFROST_AUTOMATION_DRY_RUN_OPEN").as_deref() != Ok("1");
+    if args.install_helper || authorize {
+        let exe = std::env::current_exe().map_err(|e| BifrostError::Config(e.to_string()))?;
+        use bifrost_automation::computer::helper_protocol;
+        if args.launch_helper || authorize {
+            helper_protocol::reinstall_and_launch_cua_helper(data_dir, &exe)
+        } else {
+            helper_protocol::install_cua_helper_app(data_dir, &exe)
+        }
+        .map_err(|e| BifrostError::Config(e.to_string()))?;
+    } else if args.launch_helper {
         bifrost_automation::computer::helper_protocol::launch_cua_helper_app(data_dir)
             .map_err(|e| BifrostError::Config(e.to_string()))?;
     }
@@ -1143,12 +1163,15 @@ pub async fn handle_remote_setup_in(data_dir: &Path, args: &RemoteSetupArgs) -> 
     }
 
     let mut report = mgr.status_report().await;
-    if args.open {
-        for item in &report.permissions.items {
-            if item.state != PermissionState::Granted && item.settings_url.is_some() {
-                let _ = mgr.open_permission_settings(&item.id);
-            }
-        }
+    if authorize {
+        request_missing_helper_permissions(&report.permissions.items, |id| {
+            bifrost_automation::computer::helper_protocol::open_cua_helper_permission_settings(
+                data_dir, id,
+            )
+            .map(|_| ())
+            .map_err(|e| BifrostError::Config(e.to_string()))
+        })?;
+        report = mgr.status_report().await;
     }
     if args.launch_browser && !report.browser.connected {
         let _ = mgr
@@ -1298,12 +1321,15 @@ pub fn format_doctor_report(report: &bifrost_automation::AutomationStatusReport)
         }
     }
     lines.push(String::new());
+    if report.permissions.computer_use_supported && !report.permissions.computer_use_ready {
+        lines.push("  Computer Use: Helper permissions are not ready.".to_string());
+    }
     if report.should_prompt_onboarding {
         lines.push(
             "  Tip: Run `bifrost remote setup --open --launch-browser` to grant OS permissions and launch the managed browser."
                 .to_string(),
         );
-    } else {
+    } else if !report.permissions.computer_use_supported || report.permissions.computer_use_ready {
         lines.push("  Status: Ready for Computer Use & Browser Use.".to_string());
     }
     lines.push(String::new());
@@ -1336,7 +1362,7 @@ pub fn print_startup_automation_hint(data_dir: &Path) {
     if cfg.onboarding.dismissed {
         return;
     }
-    let perms = bifrost_automation::permissions::probe_permissions();
+    let perms = bifrost_automation::permissions::permissions_for_data_dir(data_dir);
     if let Some(hint) = format_startup_automation_hint(&cfg, &perms) {
         println!("{hint}");
     }

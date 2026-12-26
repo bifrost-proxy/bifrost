@@ -1,10 +1,9 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import { useLocation } from "react-router-dom";
 import {
   Alert,
   Button,
   Divider,
-  List,
   Modal,
   Space,
   Steps,
@@ -14,39 +13,22 @@ import {
   theme,
 } from "antd";
 import {
-  CheckCircleOutlined,
   CopyOutlined,
   DesktopOutlined,
   FolderOpenOutlined,
   GlobalOutlined,
   ReloadOutlined,
-  SettingOutlined,
   ThunderboltOutlined,
-  WarningOutlined,
 } from "@ant-design/icons";
 import {
-  getAutomationStatus,
-  getCuaHelperStatus,
-  installCuaHelperApp,
   installLocalBrowserExtension,
-  launchCuaHelperApp,
-  openAutomationPermission,
   openBrowserExtensionDir,
   runLocalBrowserCommand,
   setCodexCompatBridge,
   updateAutomationConfig,
-  type AutomationStatusReport,
-  type CuaHelperStatus,
-  type PermissionState,
-  type PermissionTarget,
 } from "../api/remoteInvoke";
-import {
-  PERMISSION_REFRESH_POLL_INTERVAL_MS,
-  PERMISSION_REFRESH_POLL_MAX_ATTEMPTS,
-  formatPermissionOpenFeedback,
-  getHelperPermissionItems,
-  isPermissionGranted,
-} from "../utils/automationPermissions";
+import { useAutomationPermissions } from "../hooks/useAutomationPermissions";
+import ComputerUsePermissions from "./ComputerUsePermissions";
 import { copyToClipboard } from "../utils/clipboard";
 import LocalAgentsMcpSection from "./LocalAgentsMcpSection";
 
@@ -54,59 +36,24 @@ const { Text, Paragraph } = Typography;
 
 const SESSION_SUPPRESS_KEY = "bifrost.automationOnboarding.sessionDismissed";
 
-function permissionTag(state: PermissionState) {
-  switch (state) {
-    case "granted":
-      return (
-        <Tag color="success" icon={<CheckCircleOutlined />}>
-          Granted
-        </Tag>
-      );
-    case "denied":
-      return (
-        <Tag color="error" icon={<WarningOutlined />}>
-          Missing
-        </Tag>
-      );
-    case "unknown":
-      return <Tag color="warning">Check</Tag>;
-    default:
-      return <Tag>N/A</Tag>;
-  }
-}
-
 export default function AutomationOnboardingModal() {
   const location = useLocation();
   const { token } = theme.useToken();
   const [open, setOpen] = useState(false);
-  const [report, setReport] = useState<AutomationStatusReport | null>(null);
-  const [helperStatus, setHelperStatus] = useState<CuaHelperStatus | null>(null);
+  const permissions = useAutomationPermissions(open);
+  const { report, refreshStatusOnly } = permissions;
   const [loading, setLoading] = useState(false);
   const [busyAction, setBusyAction] = useState<string | null>(null);
-  const permPollCleanupRef = useRef<(() => void) | null>(null);
-  const mountedRef = useRef(true);
-  const openRef = useRef(false);
 
   const isAuthPage =
     location.pathname.startsWith("/login") ||
     location.pathname.startsWith("/sync-login");
 
-  const fetchStatusSilent = useCallback(async () => {
-    const [data, helper] = await Promise.all([
-      getAutomationStatus(),
-      getCuaHelperStatus().catch(() => null),
-    ]);
-    const resolvedHelper = helper ?? data.cua_helper ?? null;
-    setReport(data);
-    setHelperStatus(resolvedHelper);
-    return { data, helper: resolvedHelper };
-  }, []);
-
   const fetchStatus = useCallback(
     async (autoOpen: boolean) => {
       setLoading(true);
       try {
-        const { data } = await fetchStatusSilent();
+        const data = await refreshStatusOnly();
         if (autoOpen && data.should_prompt_onboarding) {
           setOpen(true);
         }
@@ -119,84 +66,8 @@ export default function AutomationOnboardingModal() {
         setLoading(false);
       }
     },
-    [fetchStatusSilent],
+    [refreshStatusOnly],
   );
-
-  const stopPermissionRefreshPoll = useCallback(() => {
-    permPollCleanupRef.current?.();
-    permPollCleanupRef.current = null;
-  }, []);
-
-  const startPermissionRefreshPoll = useCallback(
-    (permissionId: string, target: PermissionTarget) => {
-      stopPermissionRefreshPoll();
-      let cancelled = false;
-      let inFlight = false;
-      let attempts = 0;
-
-      const stop = () => {
-        if (cancelled) return;
-        cancelled = true;
-        window.clearInterval(timer);
-        window.removeEventListener("focus", onFocus);
-        if (permPollCleanupRef.current === stop) {
-          permPollCleanupRef.current = null;
-        }
-      };
-
-      const checkOnce = async (countAttempt: boolean) => {
-        if (cancelled || inFlight) return;
-        if (countAttempt) {
-          attempts += 1;
-        }
-        inFlight = true;
-        try {
-          const { data, helper } = await fetchStatusSilent();
-          if (
-            !cancelled &&
-            isPermissionGranted(data, helper, permissionId, target)
-          ) {
-            stop();
-            return;
-          }
-        } catch {
-          // Silent background poll; explicit re-check surfaces errors.
-        } finally {
-          inFlight = false;
-        }
-        if (attempts >= PERMISSION_REFRESH_POLL_MAX_ATTEMPTS) {
-          stop();
-        }
-      };
-
-      const onFocus = () => {
-        void checkOnce(false);
-      };
-
-      const timer = window.setInterval(() => {
-        void checkOnce(true);
-      }, PERMISSION_REFRESH_POLL_INTERVAL_MS);
-
-      window.addEventListener("focus", onFocus);
-      permPollCleanupRef.current = stop;
-    },
-    [fetchStatusSilent, stopPermissionRefreshPoll],
-  );
-
-  useEffect(() => {
-    mountedRef.current = true;
-    return () => {
-      mountedRef.current = false;
-      stopPermissionRefreshPoll();
-    };
-  }, [stopPermissionRefreshPoll]);
-
-  useEffect(() => {
-    openRef.current = open;
-    if (!open) {
-      stopPermissionRefreshPoll();
-    }
-  }, [open, stopPermissionRefreshPoll]);
 
   useEffect(() => {
     if (
@@ -227,56 +98,6 @@ export default function AutomationOnboardingModal() {
       message.error(err instanceof Error ? err.message : "Operation failed");
     } finally {
       setBusyAction(null);
-    }
-  };
-
-  const handleOpenPermission = async (
-    permissionId: string,
-    target: PermissionTarget = "local",
-  ) => {
-    const busyKey =
-      target === "helper" ? `helper-perm:${permissionId}` : `perm:${permissionId}`;
-    setBusyAction(busyKey);
-    try {
-      await openAutomationPermission(permissionId, target);
-      let grantedNow = false;
-      try {
-        const latest = await fetchStatusSilent();
-        grantedNow = isPermissionGranted(
-          latest.data,
-          latest.helper,
-          permissionId,
-          target,
-        );
-      } catch {
-        // Keep going so bounded background poll can pick up status.
-      }
-      if (!mountedRef.current) {
-        return;
-      }
-      const feedback = formatPermissionOpenFeedback(
-        permissionId,
-        target,
-        grantedNow,
-      );
-      if (feedback.kind === "success") {
-        message.success(feedback.text);
-      } else {
-        message.info(feedback.text);
-      }
-      if (grantedNow || !openRef.current) {
-        stopPermissionRefreshPoll();
-      } else {
-        startPermissionRefreshPoll(permissionId, target);
-      }
-    } catch (err) {
-      if (mountedRef.current) {
-        message.error(err instanceof Error ? err.message : "Operation failed");
-      }
-    } finally {
-      if (mountedRef.current) {
-        setBusyAction(null);
-      }
     }
   };
 
@@ -354,7 +175,9 @@ export default function AutomationOnboardingModal() {
         items={[
           {
             title: "OS Permissions",
-            status: report.permissions.computer_use_ready ? "finish" : "process",
+            status: report.permissions.computer_use_ready
+              ? "finish"
+              : "process",
           },
           {
             title: "Browser Extension / CDP",
@@ -369,16 +192,6 @@ export default function AutomationOnboardingModal() {
           },
         ]}
       />
-
-      {report.permissions.carrier.warning && (
-        <Alert
-          type="warning"
-          showIcon
-          style={{ marginBottom: 12 }}
-          message={`Running via ${report.permissions.carrier.display_name}`}
-          description={report.permissions.carrier.warning}
-        />
-      )}
 
       <div
         style={{
@@ -398,157 +211,7 @@ export default function AutomationOnboardingModal() {
             <Tag color="warning">Action Needed</Tag>
           )}
         </Space>
-        <List
-          size="small"
-          dataSource={report.permissions.items}
-          renderItem={(item) => (
-            <List.Item
-              data-testid={`onboarding-permission-item-${item.id}`}
-              actions={
-                item.settings_url
-                  ? [
-                      <Button
-                        key="open"
-                        size="small"
-                        data-testid={`onboarding-authorize-${item.id}`}
-                        icon={<SettingOutlined />}
-                        loading={busyAction === `perm:${item.id}`}
-                        onClick={() => void handleOpenPermission(item.id, "local")}
-                      >
-                        Authorize
-                      </Button>,
-                    ]
-                  : []
-              }
-            >
-              <List.Item.Meta
-                title={
-                  <Space size={6}>
-                    <Text>{item.title}</Text>
-                    {permissionTag(item.state)}
-                  </Space>
-                }
-                description={
-                  <Text type="secondary" style={{ fontSize: 12 }}>
-                    {item.guidance}
-                  </Text>
-                }
-              />
-            </List.Item>
-          )}
-        />
-
-        {report.permissions.platform === "macos" && (
-          <div
-            data-testid="onboarding-cua-helper-card"
-            style={{
-              marginTop: 10,
-              padding: 10,
-              borderRadius: token.borderRadius,
-              border: `1px solid ${token.colorBorderSecondary}`,
-              background: token.colorBgContainer,
-            }}
-          >
-            <Space
-              style={{
-                width: "100%",
-                justifyContent: "space-between",
-                marginBottom: 4,
-              }}
-              wrap
-            >
-              <Space size={6} wrap>
-                <Text strong style={{ fontSize: 13 }}>
-                  Bifrost Computer Use.app Helper (TCC + Overlay)
-                </Text>
-                {helperStatus?.installed ? (
-                  <Tag color="success">Installed</Tag>
-                ) : (
-                  <Tag>Not Installed</Tag>
-                )}
-                {helperStatus?.running ? (
-                  <Tag color="processing">Running</Tag>
-                ) : (
-                  <Tag>Stopped</Tag>
-                )}
-                {helperStatus?.accessibility_trusted &&
-                helperStatus?.screen_recording_granted ? (
-                  <Tag color="success" icon={<CheckCircleOutlined />}>
-                    TCC Ready
-                  </Tag>
-                ) : (
-                  <Tag color="warning">TCC Needed</Tag>
-                )}
-              </Space>
-              <Button
-                size="small"
-                type="primary"
-                ghost
-                icon={<ThunderboltOutlined />}
-                loading={busyAction === "install-helper"}
-                onClick={() =>
-                  void runAction("install-helper", async () => {
-                    await installCuaHelperApp();
-                    await launchCuaHelperApp();
-                    message.success(
-                      "Installed and launched Bifrost Computer Use.app helper.",
-                    );
-                  })
-                }
-              >
-                Install &amp; Launch Helper App
-              </Button>
-            </Space>
-            <Text type="secondary" style={{ fontSize: 12, display: "block" }}>
-              Installing <Text code>Bifrost Computer Use.app</Text> provides a
-              stable signed macOS TCC identity independent of Terminal and
-              enables the full-screen glowing takeover border + virtual cursor.
-            </Text>
-            <div
-              data-testid="onboarding-helper-tcc-list"
-              style={{
-                display: "flex",
-                flexDirection: "column",
-                gap: 6,
-                marginTop: 8,
-              }}
-            >
-              {getHelperPermissionItems(helperStatus).map((entry) => (
-                <div
-                  key={`onboarding-helper-tcc-${entry.id}`}
-                  data-testid={`onboarding-helper-tcc-${entry.id}`}
-                  style={{
-                    display: "flex",
-                    alignItems: "center",
-                    justifyContent: "space-between",
-                    flexWrap: "wrap",
-                    gap: 8,
-                    padding: "4px 8px",
-                    borderRadius: token.borderRadiusSM,
-                    background: token.colorBgElevated,
-                    border: `1px solid ${token.colorBorderSecondary}`,
-                  }}
-                >
-                  <Space size={6}>
-                    <Text style={{ fontSize: 12 }}>{entry.label}</Text>
-                    {permissionTag(entry.state)}
-                  </Space>
-                  {helperStatus?.running && (
-                    <Button
-                      size="small"
-                      data-testid={`onboarding-helper-authorize-${entry.id}`}
-                      icon={<SettingOutlined />}
-                      loading={busyAction === `helper-perm:${entry.id}`}
-                      onClick={() => void handleOpenPermission(entry.id, "helper")}
-                    >
-                      Authorize
-                    </Button>
-                  )}
-                </div>
-              ))}
-            </div>
-          </div>
-        )}
+        <ComputerUsePermissions prefix="onboarding" controller={permissions} />
       </div>
 
       <Divider style={{ margin: "12px 0" }} />
@@ -573,7 +236,8 @@ export default function AutomationOnboardingModal() {
             <Text strong>Step 2 · Browser Use (Extension Bridge / CDP)</Text>
             {report.browser.connected ? (
               <Tag color="success">
-                Connected ({report.browser.connection_mode} · {report.browser.open_tabs} tabs)
+                Connected ({report.browser.connection_mode} ·{" "}
+                {report.browser.open_tabs} tabs)
               </Tag>
             ) : (
               <Tag color="warning">Not Connected</Tag>
@@ -602,8 +266,9 @@ export default function AutomationOnboardingModal() {
             description={
               <Space direction="vertical" size={6} style={{ width: "100%" }}>
                 <Text style={{ fontSize: 12 }}>
-                  Reuse your existing Codex browser extension with zero new plugins. Bifrost
-                  transparently multiplexes Native Messaging so Codex continues to work.
+                  Reuse your existing Codex browser extension with zero new
+                  plugins. Bifrost transparently multiplexes Native Messaging so
+                  Codex continues to work.
                 </Text>
                 <Space wrap>
                   <Button
@@ -629,7 +294,9 @@ export default function AutomationOnboardingModal() {
                       onClick={() =>
                         void runAction("codex-off", async () => {
                           await setCodexCompatBridge(false);
-                          message.info("Restored original Codex Native Messaging manifest.");
+                          message.info(
+                            "Restored original Codex Native Messaging manifest.",
+                          );
                         })
                       }
                     >
@@ -671,7 +338,9 @@ export default function AutomationOnboardingModal() {
                   onClick={() =>
                     void runAction("install-ext", async () => {
                       await installLocalBrowserExtension();
-                      message.success("Extracted extension & registered Native Messaging Host.");
+                      message.success(
+                        "Extracted extension & registered Native Messaging Host.",
+                      );
                     })
                   }
                 >
@@ -703,7 +372,10 @@ export default function AutomationOnboardingModal() {
                 </Button>
               </Space>
             </Space>
-            <Paragraph type="secondary" style={{ fontSize: 12, marginBottom: 4 }}>
+            <Paragraph
+              type="secondary"
+              style={{ fontSize: 12, marginBottom: 4 }}
+            >
               1. Open <Text code>chrome://extensions</Text> (or{" "}
               <Text code>edge://extensions</Text>) and turn ON{" "}
               <Text strong>Developer mode</Text>.
@@ -716,14 +388,23 @@ export default function AutomationOnboardingModal() {
             {!ext.codex_extension_installed && (
               <Text type="secondary" style={{ fontSize: 11 }}>
                 Or install the published Codex extension from{" "}
-                <a href={ext.chrome_store_codex_url} target="_blank" rel="noreferrer">
+                <a
+                  href={ext.chrome_store_codex_url}
+                  target="_blank"
+                  rel="noreferrer"
+                >
                   Chrome Web Store
                 </a>{" "}
                 /{" "}
-                <a href={ext.edge_addons_codex_url} target="_blank" rel="noreferrer">
+                <a
+                  href={ext.edge_addons_codex_url}
+                  target="_blank"
+                  rel="noreferrer"
+                >
                   Edge Add-ons
                 </a>
-                , or toggle <Text code>chrome://inspect/#remote-debugging</Text>.
+                , or toggle <Text code>chrome://inspect/#remote-debugging</Text>
+                .
               </Text>
             )}
           </div>

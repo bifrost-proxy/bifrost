@@ -16,12 +16,12 @@ use crate::computer::helper_protocol::{
 };
 use crate::computer::macos_capture::{active_displays, DisplayBounds};
 use crate::computer::macos_overlay::HUD_TEXT;
-use crate::computer::{macos_objc, ComputerService};
+use crate::computer::{macos_objc, window_target, ComputerService};
 use crate::config::{AutomationConfig, AutomationError, Result};
 use crate::permissions::{
     macos_has_screen_recording_permission, macos_is_accessibility_trusted,
-    macos_probe_automation_permission, open_system_permission_settings,
-    request_system_permission_consent,
+    macos_probe_automation_permission, request_system_permission_consent,
+    require_permission_settings_url,
 };
 use crate::policy::{AbortSwitch, AppApprovalStore, AutomationScope};
 
@@ -373,6 +373,7 @@ struct ClickRipple {
 
 #[derive(Debug)]
 struct HelperRuntimeState {
+    target: Option<DisplayBounds>,
     visible: bool,
     cursor_target: Option<(f64, f64)>,
     cursor_current: Option<(f64, f64)>,
@@ -385,6 +386,7 @@ struct HelperRuntimeState {
 impl HelperRuntimeState {
     fn new() -> Self {
         Self {
+            target: None,
             visible: false,
             cursor_target: None,
             cursor_current: None,
@@ -406,6 +408,8 @@ struct DisplayOverlayWindow {
 }
 
 struct OverlayController {
+    target: Option<DisplayBounds>,
+    last_tracking: Instant,
     app: ObjcId,
     windows: Vec<DisplayOverlayWindow>,
     state: Arc<Mutex<HelperRuntimeState>>,
@@ -418,205 +422,10 @@ unsafe impl Send for OverlayController {}
 
 static MAIN_OVERLAY_CONTROLLER: Mutex<Option<OverlayController>> = Mutex::new(None);
 
-fn extract_xy(params: &Value) -> Option<(f64, f64)> {
-    let x = params.get("x").and_then(Value::as_f64)?;
-    let y = params.get("y").and_then(Value::as_f64)?;
-    (x.is_finite() && y.is_finite()).then_some((x, y))
-}
-
-fn handle_helper_rpc_request(
-    req: HelperRpcRequest,
-    expected_token: &str,
-    state: &Arc<Mutex<HelperRuntimeState>>,
-    computer: &Arc<ComputerService>,
-    abort: &AbortSwitch,
-    data_dir: &Path,
-) -> HelperRpcResponse {
-    if req.token != expected_token {
-        return HelperRpcResponse::err("unauthorized: invalid CUA helper token");
-    }
-
-    match req.method.as_str() {
-        "ping" => {
-            let visible = state.lock().visible;
-            HelperRpcResponse::ok(json!({
-                "bundle_id": CUA_HELPER_BUNDLE_ID,
-                "pid": std::process::id(),
-                "accessibility_trusted": macos_is_accessibility_trusted(),
-                "screen_recording_granted": macos_has_screen_recording_permission(),
-                "automation_permission": macos_probe_automation_permission(false),
-                "overlay_visible": visible,
-                "aborted": abort.is_aborted(),
-            }))
-        }
-        "permissions.request" | "permissions.open" => {
-            let Some(permission_id) = req
-                .params
-                .get("permission_id")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            else {
-                return HelperRpcResponse::err(format!(
-                    "invalid_argument: {} requires 'permission_id'",
-                    req.method
-                ));
-            };
-            let result = if req.method == "permissions.request" {
-                request_system_permission_consent(permission_id).map(|()| None)
-            } else {
-                open_system_permission_settings(permission_id).map(Some)
-            };
-            match result {
-                Ok(opened_url) => {
-                    let mut payload = json!({
-                        "permission_id": permission_id,
-                        "accessibility_trusted": macos_is_accessibility_trusted(),
-                        "screen_recording_granted": macos_has_screen_recording_permission(),
-                        "automation_permission": macos_probe_automation_permission(false),
-                    });
-                    if let Some(url) = opened_url {
-                        payload["opened_url"] = json!(url);
-                    }
-                    HelperRpcResponse::ok(payload)
-                }
-                Err(err) => HelperRpcResponse::err(encode_helper_error(&err)),
-            }
-        }
-        "overlay.show" => {
-            abort.mark_takeover_active(15_000);
-            state.lock().visible = true;
-            HelperRpcResponse::ok(json!({ "visible": true }))
-        }
-        "overlay.hide" => {
-            let mut guard = state.lock();
-            guard.visible = false;
-            guard.dragging = false;
-            guard.ripple = None;
-            HelperRpcResponse::ok(json!({ "visible": false }))
-        }
-        "overlay.cursor_move" => {
-            if let Some((x, y)) = extract_xy(&req.params) {
-                abort.mark_takeover_active(15_000);
-                let mut guard = state.lock();
-                guard.visible = true;
-                guard.dragging = false;
-                guard.cursor_target = Some((x, y));
-                if guard.cursor_current.is_none() {
-                    guard.cursor_current = Some((x, y));
-                }
-                HelperRpcResponse::ok(json!({ "x": x, "y": y }))
-            } else {
-                HelperRpcResponse::err(
-                    "invalid_argument: overlay.cursor_move requires numeric x, y",
-                )
-            }
-        }
-        "overlay.cursor_click" => {
-            if let Some((x, y)) = extract_xy(&req.params) {
-                let button = req
-                    .params
-                    .get("button")
-                    .and_then(Value::as_str)
-                    .unwrap_or("left")
-                    .to_string();
-                abort.mark_takeover_active(15_000);
-                let mut guard = state.lock();
-                guard.visible = true;
-                guard.dragging = false;
-                guard.cursor_target = Some((x, y));
-                if guard.cursor_current.is_none() {
-                    guard.cursor_current = Some((x, y));
-                }
-                guard.ripple = Some(ClickRipple {
-                    x,
-                    y,
-                    button,
-                    started_at: Instant::now(),
-                });
-                HelperRpcResponse::ok(json!({ "x": x, "y": y }))
-            } else {
-                HelperRpcResponse::err(
-                    "invalid_argument: overlay.cursor_click requires numeric x, y",
-                )
-            }
-        }
-        "overlay.cursor_drag" => {
-            if let Some((x, y)) = extract_xy(&req.params) {
-                abort.mark_takeover_active(15_000);
-                let mut guard = state.lock();
-                guard.visible = true;
-                guard.dragging = true;
-                guard.cursor_target = Some((x, y));
-                if guard.cursor_current.is_none() {
-                    guard.cursor_current = Some((x, y));
-                }
-                HelperRpcResponse::ok(json!({ "x": x, "y": y }))
-            } else {
-                HelperRpcResponse::err(
-                    "invalid_argument: overlay.cursor_drag requires numeric x, y",
-                )
-            }
-        }
-        "cua.execute" => {
-            let Some(op) = req.params.get("op").and_then(Value::as_str) else {
-                return HelperRpcResponse::err("invalid_argument: cua.execute requires 'op'");
-            };
-            let args = req.params.get("args").cloned().unwrap_or_else(|| json!({}));
-            let cfg: AutomationConfig = req
-                .params
-                .get("config")
-                .and_then(|v| serde_json::from_value(v.clone()).ok())
-                .unwrap_or_else(|| AutomationConfig::load(data_dir).unwrap_or_default());
-
-            if !matches!(op, "status" | "abort" | "apps" | "windows") {
-                abort.mark_takeover_active(15_000);
-                let mut guard = state.lock();
-                guard.visible = true;
-                if let Some((x, y)) = extract_xy(&args) {
-                    guard.cursor_target = Some((x, y));
-                    if guard.cursor_current.is_none() {
-                        guard.cursor_current = Some((x, y));
-                    }
-                    if op == "click" {
-                        let btn = args
-                            .get("button")
-                            .and_then(Value::as_str)
-                            .unwrap_or("left")
-                            .to_string();
-                        guard.ripple = Some(ClickRipple {
-                            x,
-                            y,
-                            button: btn,
-                            started_at: Instant::now(),
-                        });
-                    }
-                }
-            }
-
-            match computer.execute_command(op, &args, AutomationScope::Control, &cfg) {
-                Ok(val) => HelperRpcResponse::ok(val),
-                Err(err) => HelperRpcResponse::err(encode_helper_error(&err)),
-            }
-        }
-        "abort.poll" => HelperRpcResponse::ok(json!({
-            "aborted": abort.is_aborted(),
-            "status": abort.status(),
-        })),
-        "abort.reset" => {
-            abort.reset();
-            HelperRpcResponse::ok(json!({
-                "aborted": false,
-                "status": abort.status(),
-            }))
-        }
-        "shutdown" => {
-            state.lock().shutdown_requested = true;
-            HelperRpcResponse::ok(json!({ "stopping": true }))
-        }
-        other => HelperRpcResponse::err(format!("invalid_argument: unknown method '{other}'")),
-    }
-}
+mod rpc;
+use rpc::handle_helper_rpc_request;
+#[cfg(test)]
+use rpc::reset_missing_permission;
 
 unsafe fn build_cursor_arrow_path() -> CGPathRef {
     let path = CGPathCreateMutable();
@@ -669,7 +478,12 @@ unsafe fn create_display_overlay_window(
     }
 
     msg_void_bool(win, get_sel("setReleasedWhenClosed:"), false);
-    msg_void_isize(win, get_sel("setLevel:"), NS_STATUS_WINDOW_LEVEL);
+    // Never animate between frames when the target moves or is hidden.
+    msg_void_isize(win, get_sel("setAnimationBehavior:"), 2);
+    let scoped = display.index == 0;
+    if !scoped {
+        msg_void_isize(win, get_sel("setLevel:"), NS_STATUS_WINDOW_LEVEL);
+    }
     msg_void_bool(win, get_sel("setIgnoresMouseEvents:"), true);
     msg_void_bool(win, get_sel("setOpaque:"), false);
     msg_void_bool(win, get_sel("setHasShadow:"), false);
@@ -677,8 +491,11 @@ unsafe fn create_display_overlay_window(
     if !clear.is_null() {
         msg_void_id(win, get_sel("setBackgroundColor:"), clear);
     }
-    let behavior = NS_WINDOW_COLLECTION_BEHAVIOR_CAN_JOIN_ALL_SPACES
-        | NS_WINDOW_COLLECTION_BEHAVIOR_STATIONARY
+    let behavior = if scoped {
+        0
+    } else {
+        NS_WINDOW_COLLECTION_BEHAVIOR_CAN_JOIN_ALL_SPACES
+    } | NS_WINDOW_COLLECTION_BEHAVIOR_STATIONARY
         | NS_WINDOW_COLLECTION_BEHAVIOR_IGNORES_CYCLE
         | NS_WINDOW_COLLECTION_BEHAVIOR_FULL_SCREEN_AUXILIARY;
     msg_void_usize(win, get_sel("setCollectionBehavior:"), behavior);
@@ -693,11 +510,17 @@ unsafe fn create_display_overlay_window(
         return None;
     }
 
-    // Outer full-screen glowing cyan border layer.
-    msg_void_f64(root_layer, get_sel("setBorderWidth:"), 5.0);
-    msg_void_f64(root_layer, get_sel("setCornerRadius:"), 10.0);
-    msg_void_f64(root_layer, get_sel("setShadowRadius:"), 18.0);
-    msg_void_f32(root_layer, get_sel("setShadowOpacity:"), 0.9);
+    // A targeted action gets one narrow luminous edge. Keep the title bar,
+    // window controls and content unobstructed, even on compact windows.
+    let (line, corner, glow, opacity) = if scoped {
+        (2.0, 14.0, 5.0, 0.78)
+    } else {
+        (5.0, 10.0, 18.0, 0.9)
+    };
+    msg_void_f64(root_layer, get_sel("setBorderWidth:"), line);
+    msg_void_f64(root_layer, get_sel("setCornerRadius:"), corner);
+    msg_void_f64(root_layer, get_sel("setShadowRadius:"), glow);
+    msg_void_f32(root_layer, get_sel("setShadowOpacity:"), opacity);
     msg_void_size(
         root_layer,
         get_sel("setShadowOffset:"),
@@ -710,6 +533,17 @@ unsafe fn create_display_overlay_window(
     if !cyan_cg.is_null() {
         msg_void_id(root_layer, get_sel("setBorderColor:"), cyan_cg);
         msg_void_id(root_layer, get_sel("setShadowColor:"), cyan_cg);
+    }
+
+    if scoped {
+        return Some(DisplayOverlayWindow {
+            display: display.clone(),
+            window: win,
+            outer_layer: root_layer,
+            inner_layer: std::ptr::null_mut(),
+            cursor_layer: std::ptr::null_mut(),
+            ripple_layer: std::ptr::null_mut(),
+        });
     }
 
     // Inner subtle violet-blue shimmer frame inset 4pt.
@@ -915,10 +749,9 @@ extern "C" fn overlay_timer_tick(_self: ObjcId, _cmd: ObjcSel, _timer: ObjcId) {
     };
 
     // If local physical Esc abort fired, immediately hide overlay.
-    let aborted = ctrl.abort.is_aborted();
-    let (visible, cursor_pos, ripple, shutdown, phase_secs) = {
+    let (visible, target, cursor_pos, ripple, shutdown, phase_secs) = {
         let mut st = ctrl.state.lock();
-        if aborted && st.visible {
+        if st.visible && (ctrl.abort.is_aborted() || !ctrl.abort.is_takeover_active()) {
             st.visible = false;
             st.dragging = false;
             st.ripple = None;
@@ -939,6 +772,7 @@ extern "C" fn overlay_timer_tick(_self: ObjcId, _cmd: ObjcSel, _timer: ObjcId) {
         }
         (
             st.visible,
+            st.target.clone(),
             st.cursor_current,
             st.ripple.clone(),
             st.shutdown_requested,
@@ -966,6 +800,56 @@ extern "C" fn overlay_timer_tick(_self: ObjcId, _cmd: ObjcSel, _timer: ObjcId) {
             return;
         }
 
+        let mut target = target;
+        let mut restack = false;
+        if let Some(bounds) = &target {
+            if ctrl.last_tracking.elapsed() >= Duration::from_millis(200) {
+                ctrl.last_tracking = Instant::now();
+                if let Ok(windows) = super::macos_capture::list_on_screen_windows_checked() {
+                    // Activating or clicking the target can bring it above the
+                    // marker. Reorder only when they are no longer adjacent.
+                    let latest = windows
+                        .iter()
+                        .position(|w| w.id == u64::from(bounds.id))
+                        .map(|index| {
+                            restack = index == 0 || windows[index - 1].pid != std::process::id();
+                            window_target::frame(&windows[index])
+                        });
+                    let mut state = ctrl.state.lock();
+                    if state.target != target {
+                        return;
+                    }
+                    if latest.is_none() {
+                        state.visible = false;
+                        return;
+                    }
+                    state.target.clone_from(&latest);
+                    target = latest;
+                }
+            }
+        }
+        if ctrl.target != target {
+            for old in ctrl.windows.drain(..) {
+                msg_void0(old.window, get_sel("close"));
+                msg_void0(old.window, get_sel("release"));
+            }
+            let displays = active_displays();
+            let height = displays
+                .iter()
+                .find(|d| d.is_main)
+                .map_or(900., |d| d.height);
+            let frames = target
+                .as_ref()
+                .map(std::slice::from_ref)
+                .unwrap_or(&displays);
+            ctrl.windows = frames
+                .iter()
+                .enumerate()
+                .filter_map(|(i, d)| create_display_overlay_window(d, height, d.is_main || i == 0))
+                .collect();
+            ctrl.target = target;
+            ctrl.was_visible = false;
+        }
         let tx_cls = get_class("CATransaction");
         let color_cls = get_class("NSColor");
         if !tx_cls.is_null() {
@@ -986,8 +870,20 @@ extern "C" fn overlay_timer_tick(_self: ObjcId, _cmd: ObjcSel, _timer: ObjcId) {
         };
 
         for w in &ctrl.windows {
-            if !ctrl.was_visible {
-                msg_void0(w.window, get_sel("orderFrontRegardless"));
+            if !ctrl.was_visible || restack {
+                if let Some(target) = &ctrl.target {
+                    // Keep the marker immediately above its window, behind the user's work.
+                    let order: extern "C" fn(ObjcId, ObjcSel, isize, isize) =
+                        std::mem::transmute(objc_msgSend as *const c_void);
+                    order(
+                        w.window,
+                        get_sel("orderWindow:relativeTo:"),
+                        1,
+                        target.id as isize,
+                    );
+                } else {
+                    msg_void0(w.window, get_sel("orderFrontRegardless"));
+                }
             }
             if !outer_cg.is_null() {
                 msg_void_id(w.outer_layer, get_sel("setBorderColor:"), outer_cg);
@@ -1131,6 +1027,7 @@ pub fn run_macos_cua_helper_app(data_dir: &Path) -> Result<()> {
     write_cua_helper_endpoint(data_dir, &endpoint)?;
     let _cleanup_guard = EndpointFileGuard(data_dir.to_path_buf());
 
+    super::macos_overlay::HELPER_OWNS_OVERLAY.store(true, Ordering::Relaxed);
     let abort_switch = AbortSwitch::new();
     macos_objc::ensure_escape_listener(&abort_switch);
 
@@ -1183,7 +1080,13 @@ pub fn run_macos_cua_helper_app(data_dir: &Path) -> Result<()> {
                                 let resp =
                                     match serde_json::from_str::<HelperRpcRequest>(line.trim()) {
                                         Ok(req) => handle_helper_rpc_request(
-                                            req, &tok, &st, &comp, &ab, &dd,
+                                            req,
+                                            &tok,
+                                            &st,
+                                            &comp,
+                                            &ab,
+                                            &dd,
+                                            Some(&writer),
                                         ),
                                         Err(err) => HelperRpcResponse::err(format!(
                                             "invalid_argument: {err}"
@@ -1247,6 +1150,8 @@ pub fn run_macos_cua_helper_app(data_dir: &Path) -> Result<()> {
 
         *MAIN_OVERLAY_CONTROLLER.lock() = Some(OverlayController {
             app,
+            target: None,
+            last_tracking: Instant::now(),
             windows,
             state: state.clone(),
             abort: abort_switch.clone(),
@@ -1295,6 +1200,33 @@ pub fn run_macos_cua_helper_app(data_dir: &Path) -> Result<()> {
 mod tests {
     use super::*;
     use tempfile::tempdir;
+
+    #[test]
+    fn reset_is_scoped_to_the_requested_missing_helper_service() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let tool = dir.path().join("tccutil");
+        for id in ["accessibility", "screen_recording"] {
+            reset_missing_permission(id, true, false, &tool).unwrap();
+            reset_missing_permission(id, false, true, &tool).unwrap();
+        }
+        reset_missing_permission("automation", false, false, &tool).unwrap();
+        reset_missing_permission("invalid", false, false, &tool).unwrap();
+        std::fs::write(&tool, "#!/bin/sh\necho \"$@\" >> \"$0.log\"\n").unwrap();
+        std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o700)).unwrap();
+        for id in ["accessibility", "screen_recording"] {
+            reset_missing_permission(id, false, false, &tool).unwrap();
+        }
+        assert_eq!(std::fs::read_to_string(dir.path().join("tccutil.log")).unwrap(),
+            "reset Accessibility com.bifrost.computer-use\nreset ScreenCapture com.bifrost.computer-use\n");
+        assert!(reset_missing_permission(
+            "accessibility",
+            false,
+            false,
+            Path::new("/usr/bin/false")
+        )
+        .is_err());
+    }
 
     #[test]
     fn coordinate_and_animation_math_work_for_single_and_multi_display() {
@@ -1361,7 +1293,10 @@ mod tests {
     fn rpc_dispatcher_handles_auth_overlay_abort_and_shutdown_without_gui() {
         let dir = tempdir().unwrap();
         let abort = AbortSwitch::new();
-        let computer = Arc::new(ComputerService::with_default_backend(abort.clone()));
+        let computer = Arc::new(ComputerService::new(
+            Arc::new(crate::computer::test_backend::MinimalBackend::new()),
+            abort.clone(),
+        ));
         let state = Arc::new(Mutex::new(HelperRuntimeState::new()));
         let tok = "test-tok";
         let call = |token: &str, method: &str, params: Value| {
@@ -1376,6 +1311,7 @@ mod tests {
                 &computer,
                 &abort,
                 dir.path(),
+                None,
             )
         };
 
@@ -1455,6 +1391,29 @@ mod tests {
         assert!(call(tok, "overlay.hide", json!({})).ok);
         assert!(!state.lock().visible);
 
+        assert!(!call("bad", "inputs.release", json!({})).ok);
+        assert_eq!(
+            call(tok, "inputs.release", json!({})).result.unwrap()["released"],
+            true
+        );
+        assert!(!call(tok, "cua.execute", json!({"op":"apps","approvals":42})).ok);
+        let mut cfg = AutomationConfig::default();
+        cfg.computer_use.enabled = true;
+        cfg.computer_use.require_app_approval = true;
+        let request = |approvals: Value| {
+            call(
+                tok,
+                "cua.execute",
+                json!({"op":"windows","args":{"app":"BifrostTestOnly"},"config":cfg,"approvals":approvals}),
+            )
+        };
+        let mut decisions = crate::policy::AppApprovalsSnapshot::default();
+        assert!(!request(json!(decisions)).ok);
+        decisions.session.push("BifrostTestOnly".into());
+        let allowed = request(json!(decisions));
+        assert!(allowed.ok, "{:?}", allowed.error);
+        decisions.denied.push("BifrostTestOnly".into());
+        assert!(!request(json!(decisions)).ok);
         abort.trigger("esc");
         assert_eq!(
             call(tok, "abort.poll", json!({})).result.unwrap()["aborted"],
@@ -1466,6 +1425,13 @@ mod tests {
         );
 
         assert!(call(tok, "cua.execute", json!({"op": "status", "args": {}})).ok);
+        let stale = call(
+            tok,
+            "cua.execute",
+            json!({"op":"click", "args":{"window_id":u64::MAX}}),
+        );
+        assert!(!stale.ok);
+        assert!(stale.error.unwrap().contains("no longer visible"));
         assert!(!call(tok, "cua.execute", json!({})).ok);
         assert!(!call(tok, "unknown.method", json!({})).ok);
 

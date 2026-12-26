@@ -22,6 +22,7 @@ import {
 import type { CSSProperties } from "react";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef } from "react";
 import { useI18n } from "../../i18n";
+import { sharePendingStreams } from "../../services/pendingStreams";
 import { usePendingAuthStore } from "../../stores/usePendingAuthStore";
 import { usePendingIpTlsStore } from "../../stores/usePendingIpTlsStore";
 import { usePairingRequestStore } from "../../stores/usePairingRequestStore";
@@ -176,15 +177,31 @@ export default function AppLayout() {
   );
 
   useEffect(() => {
-    fetchPendingList();
-    startSSE();
+    const refresh = () => {
+      void fetchPendingList();
+      void fetchIpTlsPendingList();
+    };
+    refresh();
+    const release = sharePendingStreams((notify) => {
+      const unsubscribeAuth = usePendingAuthStore.subscribe((next, prev) => {
+        if (next.pendingList !== prev.pendingList) notify();
+      });
+      const unsubscribeTls = usePendingIpTlsStore.subscribe((next, prev) => {
+        if (next.pendingList !== prev.pendingList) notify();
+      });
+      startSSE();
+      startIpTlsSSE();
+      return () => {
+        unsubscribeAuth();
+        unsubscribeTls();
+        stopSSE();
+        stopIpTlsSSE();
+      };
+    }, refresh);
     requestNotificationPermission();
-    fetchIpTlsPendingList();
-    startIpTlsSSE();
     startPairingPolling();
     return () => {
-      stopSSE();
-      stopIpTlsSSE();
+      release();
       stopPairingPolling();
     };
   }, [fetchPendingList, startSSE, stopSSE, requestNotificationPermission, fetchIpTlsPendingList, startIpTlsSSE, stopIpTlsSSE, startPairingPolling, stopPairingPolling]);

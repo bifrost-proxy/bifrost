@@ -68,8 +68,14 @@ pub(crate) fn build_compact_permissions(report: &PermissionsReport, verbose: boo
 impl ComputerService {
     pub(crate) fn exec_status(&self, args: &Value, cfg: &ComputerUseConfig) -> Result<Value> {
         let verbose = opt_bool(args, "verbose").unwrap_or(false);
-        let perms = self.permissions_report();
-        let abort = self.abort_switch.status();
+        let helper = self
+            .data_dir
+            .as_deref()
+            .map(helper_protocol::probe_cua_helper_status);
+        let perms = crate::permissions::permissions_for_helper(
+            helper.as_ref().filter(|_| cfg!(target_os = "macos")),
+        );
+        let abort = self.abort_status();
         let screen_locked = self.backend.is_screen_locked();
         let frontmost = self.backend.frontmost_app().ok().flatten();
         let (displays, displays_error) = match self.backend.list_displays() {
@@ -116,8 +122,7 @@ impl ComputerService {
                 json!(self.approvals.list_denied()),
             );
         }
-        if let Some(dir) = self.data_dir.as_deref() {
-            let helper = helper_protocol::probe_cua_helper_status(dir);
+        if let Some(helper) = helper {
             if verbose {
                 report.insert("helper".to_string(), json!(helper));
             } else {
@@ -346,12 +351,6 @@ impl ComputerService {
             }
         }
 
-        let mut cleaned_up_inputs = false;
-        if !all_ok && had_held_state_op {
-            self.backend.on_takeover_end();
-            cleaned_up_inputs = true;
-        }
-
         let skipped_indices: Vec<usize> = if results.len() < total {
             (results.len()..total).collect()
         } else {
@@ -371,8 +370,13 @@ impl ComputerService {
         if !skipped_indices.is_empty() {
             out["skipped_indices"] = json!(skipped_indices);
         }
-        if cleaned_up_inputs {
-            out["cleaned_up_inputs"] = json!(true);
+        if !all_ok && had_held_state_op {
+            // Keep the completed step receipts even if cleanup cannot be confirmed.
+            let cleanup = self.release_inputs();
+            out["cleaned_up_inputs"] = json!(cleanup.is_ok());
+            if let Err(err) = cleanup {
+                out["cleanup_error"] = json!(err.to_string());
+            }
         }
         Ok(out)
     }

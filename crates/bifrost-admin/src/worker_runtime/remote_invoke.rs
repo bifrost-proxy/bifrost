@@ -293,6 +293,18 @@ where
     proxy_admin_request_with_client(req, path, client).await
 }
 
+// Only for the fixed plain HTTP loopback worker below. Reading native TLS
+// roots synchronously on every poll can stall the proxy runtime on macOS.
+// Never follow a redirect with the worker token.
+fn loopback_worker_client() -> reqwest::Result<reqwest::Client> {
+    bifrost_core::direct_reqwest_client_builder()
+        .tls_built_in_root_certs(false)
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(Duration::from_secs(3))
+        .timeout(Duration::from_secs(120))
+        .build()
+}
+
 async fn proxy_admin_request_with_client<B>(
     req: Request<B>,
     path: &str,
@@ -325,11 +337,7 @@ where
     };
 
     let url = format!("http://127.0.0.1:{}{}", client.http_port, path_and_query);
-    let http = match bifrost_core::direct_reqwest_client_builder()
-        .connect_timeout(Duration::from_secs(3))
-        .timeout(Duration::from_secs(120))
-        .build()
-    {
+    let http = match loopback_worker_client() {
         Ok(client) => client,
         Err(error) => {
             return error_response(
@@ -1362,5 +1370,39 @@ done
         )
         .await;
         assert_eq!(unhealthy.status(), StatusCode::SERVICE_UNAVAILABLE);
+    }
+
+    #[tokio::test]
+    async fn loopback_worker_does_not_forward_tokens_to_redirects() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            drop(listener);
+            let service = service_fn(move |req: Request<Incoming>| async move {
+                assert_eq!(req.headers()["x-bifrost-worker-token"], "test-only");
+                Ok::<_, std::convert::Infallible>(
+                    Response::builder()
+                        .status(StatusCode::TEMPORARY_REDIRECT)
+                        .header("location", format!("http://{addr}/unexpected"))
+                        .body(http_body_util::Empty::<Bytes>::new())
+                        .unwrap(),
+                )
+            });
+            http1::Builder::new()
+                .keep_alive(false)
+                .serve_connection(TokioIo::new(stream), service)
+                .await
+                .unwrap();
+        });
+        let response = loopback_worker_client()
+            .unwrap()
+            .get(format!("http://{addr}/status"))
+            .header("x-bifrost-worker-token", "test-only")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::TEMPORARY_REDIRECT);
+        server.await.unwrap();
     }
 }

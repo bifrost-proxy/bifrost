@@ -519,6 +519,8 @@ fn spawn_fallback_notification() {
         });
 }
 
+pub(super) static HELPER_OWNS_OVERLAY: AtomicBool = AtomicBool::new(false);
+
 /// Shows or hides the persistent native macOS takeover overlay.
 ///
 /// Prefers delegating to the running `Bifrost Computer Use.app` helper (full-screen glowing
@@ -528,7 +530,7 @@ fn spawn_fallback_notification() {
 /// Strictly a no-op under `cfg!(test)` or when `BIFROST_DISABLE_TAKEOVER_OVERLAY=1`.
 /// Never invokes AppKit `NSWindow` APIs off the main thread.
 pub fn show_takeover_hud(active: bool) {
-    if is_overlay_disabled() {
+    if HELPER_OWNS_OVERLAY.load(Ordering::Relaxed) || is_overlay_disabled() {
         return;
     }
     if active {

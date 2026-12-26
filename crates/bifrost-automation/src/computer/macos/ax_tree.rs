@@ -1,0 +1,183 @@
+//! Bounded AX document lookup and snapshot traversal.
+use super::*;
+
+pub(super) fn ax_element_doc_text(element: AXUIElementRef, max_chars: usize) -> Option<String> {
+    ax_string_attr(element, "AXValue")
+        .and_then(|s| truncate_document_text(&s, max_chars))
+        .or_else(|| {
+            ax_string_attr(element, "AXDocument")
+                .and_then(|s| truncate_document_text(&s, max_chars))
+        })
+}
+
+pub(super) fn find_document_text_in_tree(
+    element: AXUIElementRef,
+    depth: usize,
+    visited: &mut usize,
+    visited_refs: &mut HashSet<OwnedAxRef>,
+    max_chars: usize,
+) -> Option<String> {
+    if element.is_null() || depth > 10 || *visited >= 400 {
+        return None;
+    }
+    // SAFETY: Retaining valid non-null AXUIElementRef to break cyclic AX trees (e.g. Chromium).
+    if !visited_refs.insert(unsafe { OwnedAxRef::retain(element) }) {
+        return None;
+    }
+    *visited += 1;
+    if let Some(role) = ax_string_attr(element, "AXRole") {
+        if depth > 0 && role == "AXApplication" {
+            return None;
+        }
+        if matches!(role.as_str(), "AXTextArea" | "AXWebArea") {
+            if let Some(text) = ax_element_doc_text(element, max_chars) {
+                return Some(text);
+            }
+        }
+    }
+    let children_raw = ax_copy_attr(element, "AXChildren")?;
+    // SAFETY: Owned CFArray of AXUIElementRef children.
+    let children: CFArray<CFType> = unsafe { CFArray::wrap_under_create_rule(children_raw.cast()) };
+    for child in children.iter() {
+        if let Some(found) = find_document_text_in_tree(
+            child.as_CFTypeRef() as AXUIElementRef,
+            depth + 1,
+            visited,
+            visited_refs,
+            max_chars,
+        ) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+fn non_empty(s: &Option<String>) -> bool {
+    s.as_deref().is_some_and(|v| !v.trim().is_empty())
+}
+
+pub(super) fn walk_ax(element: AXUIElementRef, depth: usize, state: &mut AxWalkState) {
+    if element.is_null() {
+        return;
+    }
+    if depth > state.max_depth {
+        state.truncated_by_depth = true;
+        state.omitted_nodes = state.omitted_nodes.saturating_add(1);
+        return;
+    }
+    if state.elements.len() >= state.max_nodes {
+        state.truncated_by_nodes = true;
+        state.omitted_nodes = state.omitted_nodes.saturating_add(1);
+        return;
+    }
+    // SAFETY: Retain element inside `visited` (keyed by CFHash + CFEqual) to prevent cyclic
+    // or self-referential AXChildren loops (such as Chromium/Edge AXApplication self-loops).
+    if !state.visited.insert(unsafe { OwnedAxRef::retain(element) }) {
+        return;
+    }
+
+    let role = ax_string_attr(element, "AXRole").unwrap_or_else(|| "AXUnknown".to_string());
+    // Chromium/Edge can expose nested AXApplication proxies inside AXChildren even when their
+    // underlying CF references differ; an AXApplication is only valid as the depth-0 root.
+    if depth > 0 && role == "AXApplication" {
+        return;
+    }
+    let is_app_root = depth == 0 && role == "AXApplication";
+    let subrole = ax_string_attr(element, "AXSubrole");
+    let title = ax_string_attr(element, "AXTitle");
+    let desc = ax_string_attr(element, "AXDescription");
+    let value = ax_string_attr(element, "AXValue");
+    let placeholder = ax_string_attr(element, "AXPlaceholderValue");
+    let selected_text = ax_string_attr(element, "AXSelectedText");
+    let mut focused = ax_bool_attr(element, "AXFocused").unwrap_or(false);
+    let disabled = ax_bool_attr(element, "AXEnabled").is_some_and(|e| !e);
+    let selected = ax_bool_attr(element, "AXSelected").unwrap_or(false);
+    let expanded = ax_bool_attr(element, "AXExpanded");
+    let name = title.or_else(|| desc.clone());
+    let actions = ax_actions(element);
+    let bounds = ax_bounds(element);
+
+    let matches_focused_root = state
+        .focused_ref
+        .is_some_and(|f| unsafe { CFEqual(element.cast(), f) != 0 });
+    if matches_focused_root {
+        focused = true;
+    }
+
+    let interesting = focused
+        || !actions.is_empty()
+        || non_empty(&name)
+        || non_empty(&value)
+        || non_empty(&placeholder)
+        || non_empty(&selected_text)
+        || depth <= 1;
+
+    if interesting {
+        let index = state.elements.len() + 1;
+        if (matches_focused_root || focused) && state.focused_index.is_none() {
+            state.focused_index = Some(index);
+        }
+        // SAFETY: Retaining valid non-null AXUIElementRef for native AX actions.
+        state.handles.push(unsafe { OwnedAxRef::retain(element) });
+        state.elements.push(AxElement {
+            index,
+            depth,
+            role,
+            subrole,
+            name,
+            value,
+            placeholder,
+            description: desc,
+            focused,
+            disabled,
+            selected,
+            expanded,
+            selected_text,
+            actions,
+            bounds,
+            backend_id: None,
+            frame_id: None,
+        });
+    }
+
+    if let Some(children_raw) = ax_copy_attr(element, "AXChildren") {
+        // SAFETY: Owned CFArray of AXUIElementRef.
+        let children: CFArray<CFType> =
+            unsafe { CFArray::wrap_under_create_rule(children_raw.cast()) };
+        if !children.is_empty() {
+            if depth >= state.max_depth {
+                state.truncated_by_depth = true;
+                state.omitted_nodes = state.omitted_nodes.saturating_add(children.len() as usize);
+                return;
+            }
+            for (idx, child) in children.iter().enumerate() {
+                if state.elements.len() >= state.max_nodes {
+                    state.truncated_by_nodes = true;
+                    state.omitted_nodes = state
+                        .omitted_nodes
+                        .saturating_add((children.len() as usize).saturating_sub(idx));
+                    break;
+                }
+                walk_ax(child.as_CFTypeRef() as AXUIElementRef, depth + 1, state);
+            }
+        }
+    }
+    if is_app_root && state.elements.len() < state.max_nodes && depth < state.max_depth {
+        if let Some(windows_raw) = ax_copy_attr(element, "AXWindows") {
+            // SAFETY: Owned CFArray of AXUIElementRef windows; visited set deduplicates any
+            // windows already traversed via AXChildren.
+            let windows: CFArray<CFType> =
+                unsafe { CFArray::wrap_under_create_rule(windows_raw.cast()) };
+            for (idx, win) in windows.iter().enumerate() {
+                if state.elements.len() >= state.max_nodes {
+                    state.truncated_by_nodes = true;
+                    state.omitted_nodes = state
+                        .omitted_nodes
+                        .saturating_add((windows.len() as usize).saturating_sub(idx));
+                    break;
+                }
+                walk_ax(win.as_CFTypeRef() as AXUIElementRef, depth + 1, state);
+            }
+        }
+    }
+}

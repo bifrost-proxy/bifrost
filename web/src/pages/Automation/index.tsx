@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import {
   Alert,
   Button,
@@ -7,7 +7,6 @@ import {
   Divider,
   Input,
   InputNumber,
-  List,
   Row,
   Space,
   Switch,
@@ -17,78 +16,39 @@ import {
   theme,
 } from "antd";
 import {
-  CheckCircleOutlined,
   DesktopOutlined,
   GlobalOutlined,
   ReloadOutlined,
-  SettingOutlined,
   StopOutlined,
-  ThunderboltOutlined,
   WarningOutlined,
 } from "@ant-design/icons";
 import {
-  getAutomationStatus,
-  getCuaHelperStatus,
-  installCuaHelperApp,
-  launchCuaHelperApp,
-  openAutomationPermission,
   runLocalBrowserCommand,
   setAutomationAbort,
   setAutomationAppApproval,
   updateAutomationConfig,
   type AppApprovalDecision,
   type AutomationConfig,
-  type AutomationStatusReport,
-  type CuaHelperStatus,
-  type PermissionState,
-  type PermissionTarget,
 } from "../../api/remoteInvoke";
 import LocalAgentsMcpSection from "../../components/LocalAgentsMcpSection";
-import {
-  PERMISSION_REFRESH_POLL_INTERVAL_MS,
-  PERMISSION_REFRESH_POLL_MAX_ATTEMPTS,
-  formatPermissionOpenFeedback,
-  getHelperPermissionItems,
-  isPermissionGranted,
-} from "../../utils/automationPermissions";
+import { useAutomationPermissions } from "../../hooks/useAutomationPermissions";
+import ComputerUsePermissions from "../../components/ComputerUsePermissions";
 
 const { Text } = Typography;
 
-function renderPermissionTag(state: PermissionState) {
-  switch (state) {
-    case "granted":
-      return (
-        <Tag color="success" icon={<CheckCircleOutlined />}>
-          Granted
-        </Tag>
-      );
-    case "denied":
-      return (
-        <Tag color="error" icon={<WarningOutlined />}>
-          Missing
-        </Tag>
-      );
-    case "unknown":
-      return <Tag color="warning">Check</Tag>;
-    default:
-      return <Tag>N/A</Tag>;
-  }
-}
-
 export default function AutomationPanel() {
   const { token } = theme.useToken();
-  const [report, setReport] = useState<AutomationStatusReport | null>(null);
-  const [helperStatus, setHelperStatus] = useState<CuaHelperStatus | null>(null);
+  const permissions = useAutomationPermissions(true);
+  const { report, refreshStatusOnly } = permissions;
   const [loading, setLoading] = useState(false);
   const [saving, setSaving] = useState(false);
   const [launching, setLaunching] = useState(false);
-  const [helperBusy, setHelperBusy] = useState(false);
-  const [openingPerm, setOpeningPerm] = useState<string | null>(null);
   const [allowedAppsText, setAllowedAppsText] = useState("");
   const [blockedAppsText, setBlockedAppsText] = useState("");
   const [maxActionsPerMinute, setMaxActionsPerMinute] = useState<number>(120);
   const [settleMs, setSettleMs] = useState<number>(250);
-  const [blockHighRiskShortcuts, setBlockHighRiskShortcuts] = useState<boolean>(true);
+  const [blockHighRiskShortcuts, setBlockHighRiskShortcuts] =
+    useState<boolean>(true);
   const [requireAppApproval, setRequireAppApproval] = useState<boolean>(false);
   const [enableEscapeAbort, setEnableEscapeAbort] = useState<boolean>(true);
   const [allowedOriginsText, setAllowedOriginsText] = useState("");
@@ -96,15 +56,15 @@ export default function AutomationPanel() {
   const [managedPort, setManagedPort] = useState<number>(9222);
   const [approvalAppInput, setApprovalAppInput] = useState("");
   const [updatingApproval, setUpdatingApproval] = useState(false);
-  const permPollCleanupRef = useRef<(() => void) | null>(null);
-  const mountedRef = useRef(true);
 
   const syncForm = (cfg: AutomationConfig) => {
     setAllowedAppsText(cfg.computer_use.allowed_apps.join(", "));
     setBlockedAppsText(cfg.computer_use.blocked_apps.join(", "));
     setMaxActionsPerMinute(cfg.computer_use.max_actions_per_minute ?? 120);
     setSettleMs(cfg.computer_use.settle_ms ?? 250);
-    setBlockHighRiskShortcuts(cfg.computer_use.block_high_risk_shortcuts ?? true);
+    setBlockHighRiskShortcuts(
+      cfg.computer_use.block_high_risk_shortcuts ?? true,
+    );
     setRequireAppApproval(cfg.computer_use.require_app_approval ?? false);
     setEnableEscapeAbort(cfg.computer_use.enable_escape_abort ?? true);
     setAllowedOriginsText(cfg.browser_use.allowed_origins.join(", "));
@@ -112,21 +72,10 @@ export default function AutomationPanel() {
     setManagedPort(cfg.browser_use.managed_cdp_port);
   };
 
-  const refreshStatusOnly = useCallback(async () => {
-    const [data, helper] = await Promise.all([
-      getAutomationStatus(),
-      getCuaHelperStatus().catch(() => null),
-    ]);
-    const resolvedHelper = helper ?? data.cua_helper ?? null;
-    setReport(data);
-    setHelperStatus(resolvedHelper);
-    return { data, helper: resolvedHelper };
-  }, []);
-
   const refresh = useCallback(async () => {
     setLoading(true);
     try {
-      const { data } = await refreshStatusOnly();
+      const data = await refreshStatusOnly();
       syncForm(data.config);
     } catch (err) {
       message.error(
@@ -137,108 +86,24 @@ export default function AutomationPanel() {
     }
   }, [refreshStatusOnly]);
 
-  const stopPermissionRefreshPoll = useCallback(() => {
-    permPollCleanupRef.current?.();
-    permPollCleanupRef.current = null;
-  }, []);
-
-  const startPermissionRefreshPoll = useCallback(
-    (permissionId: string, target: PermissionTarget) => {
-      stopPermissionRefreshPoll();
-      let cancelled = false;
-      let inFlight = false;
-      let attempts = 0;
-
-      const stop = () => {
-        if (cancelled) return;
-        cancelled = true;
-        window.clearInterval(timer);
-        window.removeEventListener("focus", onFocus);
-        if (permPollCleanupRef.current === stop) {
-          permPollCleanupRef.current = null;
-        }
-      };
-
-      const checkOnce = async (countAttempt: boolean) => {
-        if (cancelled || inFlight) return;
-        if (countAttempt) {
-          attempts += 1;
-        }
-        inFlight = true;
-        try {
-          const { data, helper } = await refreshStatusOnly();
-          if (
-            !cancelled &&
-            isPermissionGranted(data, helper, permissionId, target)
-          ) {
-            stop();
-            return;
-          }
-        } catch {
-          // Silent background poll; explicit refresh surfaces errors.
-        } finally {
-          inFlight = false;
-        }
-        if (attempts >= PERMISSION_REFRESH_POLL_MAX_ATTEMPTS) {
-          stop();
-        }
-      };
-
-      const onFocus = () => {
-        void checkOnce(false);
-      };
-
-      const timer = window.setInterval(() => {
-        void checkOnce(true);
-      }, PERMISSION_REFRESH_POLL_INTERVAL_MS);
-
-      window.addEventListener("focus", onFocus);
-      permPollCleanupRef.current = stop;
-    },
-    [refreshStatusOnly, stopPermissionRefreshPoll],
-  );
-
   useEffect(() => {
     void refresh();
   }, [refresh]);
 
-  useEffect(() => {
-    mountedRef.current = true;
-    return () => {
-      mountedRef.current = false;
-      stopPermissionRefreshPoll();
-    };
-  }, [stopPermissionRefreshPoll]);
-
   const pendingApprovals = report?.approvals?.pending ?? [];
   const shouldPollLiveStatus = Boolean(
     report?.config.computer_use.require_app_approval ||
-      report?.abort.takeover_active ||
-      pendingApprovals.length > 0,
+    report?.abort.takeover_active ||
+    pendingApprovals.length > 0,
   );
 
   useEffect(() => {
     if (!shouldPollLiveStatus) return;
-    let cancelled = false;
     const timer = window.setInterval(() => {
-      void getAutomationStatus()
-        .then((data) => {
-          if (!cancelled) {
-            setReport(data);
-            if (data.cua_helper) {
-              setHelperStatus(data.cua_helper);
-            }
-          }
-        })
-        .catch(() => {
-          // Silent background poll; explicit refresh surfaces errors.
-        });
+      void refreshStatusOnly().catch(() => {});
     }, 4000);
-    return () => {
-      cancelled = true;
-      window.clearInterval(timer);
-    };
-  }, [shouldPollLiveStatus]);
+    return () => window.clearInterval(timer);
+  }, [shouldPollLiveStatus, refreshStatusOnly]);
 
   const saveConfig = async (next: AutomationConfig) => {
     setSaving(true);
@@ -268,7 +133,10 @@ export default function AutomationPanel() {
         ...report.config.computer_use,
         allowed_apps: splitList(allowedAppsText),
         blocked_apps: splitList(blockedAppsText),
-        max_actions_per_minute: Math.max(0, Math.floor(maxActionsPerMinute || 0)),
+        max_actions_per_minute: Math.max(
+          0,
+          Math.floor(maxActionsPerMinute || 0),
+        ),
         settle_ms: Math.max(0, Math.floor(settleMs || 0)),
         block_high_risk_shortcuts: blockHighRiskShortcuts,
         require_app_approval: requireAppApproval,
@@ -284,48 +152,6 @@ export default function AutomationPanel() {
     await saveConfig(next);
   };
 
-  const handleOpenPerm = async (
-    id: string,
-    target: PermissionTarget = "local",
-  ) => {
-    const busyKey = target === "helper" ? `helper:${id}` : id;
-    setOpeningPerm(busyKey);
-    try {
-      await openAutomationPermission(id, target);
-      let grantedNow = false;
-      try {
-        const latest = await refreshStatusOnly();
-        grantedNow = isPermissionGranted(latest.data, latest.helper, id, target);
-      } catch {
-        // Keep going and allow short background poll to pick up status.
-      }
-      if (!mountedRef.current) {
-        return;
-      }
-      const feedback = formatPermissionOpenFeedback(id, target, grantedNow);
-      if (feedback.kind === "success") {
-        message.success(feedback.text);
-      } else {
-        message.info(feedback.text);
-      }
-      if (grantedNow) {
-        stopPermissionRefreshPoll();
-      } else {
-        startPermissionRefreshPoll(id, target);
-      }
-    } catch (err) {
-      if (mountedRef.current) {
-        message.error(
-          err instanceof Error ? err.message : "Failed to open system settings",
-        );
-      }
-    } finally {
-      if (mountedRef.current) {
-        setOpeningPerm(null);
-      }
-    }
-  };
-
   const handleToggleAbort = async () => {
     if (!report) return;
     try {
@@ -334,7 +160,9 @@ export default function AutomationPanel() {
         message.success("Automation kill-switch reset.");
       } else {
         await setAutomationAbort({ reason: "stopped from WebUI" });
-        message.warning("Emergency kill-switch activated. All remote automation blocked.");
+        message.warning(
+          "Emergency kill-switch activated. All remote automation blocked.",
+        );
       }
       await refresh();
     } catch (err) {
@@ -354,26 +182,6 @@ export default function AutomationPanel() {
       );
     } finally {
       setLaunching(false);
-    }
-  };
-
-  const handleInstallAndLaunchHelper = async () => {
-    setHelperBusy(true);
-    try {
-      await installCuaHelperApp();
-      await launchCuaHelperApp();
-      message.success(
-        "Installed and launched Bifrost Computer Use.app helper.",
-      );
-      await refresh();
-    } catch (err) {
-      message.error(
-        err instanceof Error
-          ? err.message
-          : "Failed to install or launch Computer Use helper app",
-      );
-    } finally {
-      setHelperBusy(false);
     }
   };
 
@@ -492,9 +300,14 @@ export default function AutomationPanel() {
           data-testid="automation-pending-approvals"
           message={`Pending App Approval Requests (${pendingApprovals.length})`}
           description={
-            <Space direction="vertical" size={8} style={{ width: "100%", marginTop: 4 }}>
+            <Space
+              direction="vertical"
+              size={8}
+              style={{ width: "100%", marginTop: 4 }}
+            >
               <Text type="secondary" style={{ fontSize: 12 }}>
-                A remote Computer Use call requested access to the following application(s). Choose an approval decision below:
+                A remote Computer Use call requested access to the following
+                application(s). Choose an approval decision below:
               </Text>
               {pendingApprovals.map((app) => (
                 <div
@@ -531,7 +344,9 @@ export default function AutomationPanel() {
                     <Button
                       size="small"
                       loading={updatingApproval}
-                      onClick={() => void handleApprovalDecision(app, "session")}
+                      onClick={() =>
+                        void handleApprovalDecision(app, "session")
+                      }
                     >
                       Approve Session
                     </Button>
@@ -576,7 +391,12 @@ export default function AutomationPanel() {
               {report.permissions.computer_use_ready ? (
                 <Tag color="success">Permissions Ready</Tag>
               ) : (
-                <Tag color="warning">Needs Permissions</Tag>
+                <Tag color="warning">
+                  {report.permissions.platform === "macos" &&
+                  !report.cua_helper?.running
+                    ? "Helper required"
+                    : "Needs Permissions"}
+                </Tag>
               )}
             </Space>
             <Switch
@@ -585,169 +405,25 @@ export default function AutomationPanel() {
               onChange={(checked) =>
                 void saveConfig({
                   ...report.config,
-                  computer_use: { ...report.config.computer_use, enabled: checked },
+                  computer_use: {
+                    ...report.config.computer_use,
+                    enabled: checked,
+                  },
                 })
               }
             />
           </Space>
 
-          <List
-            size="small"
-            dataSource={report.permissions.items}
-            renderItem={(item) => (
-              <List.Item
-                data-testid={`automation-permission-item-${item.id}`}
-                actions={
-                  item.settings_url
-                    ? [
-                        <Button
-                          key="open"
-                          size="small"
-                          data-testid={`automation-authorize-${item.id}`}
-                          icon={<SettingOutlined />}
-                          loading={openingPerm === item.id}
-                          onClick={() => void handleOpenPerm(item.id, "local")}
-                        >
-                          Authorize
-                        </Button>,
-                      ]
-                    : []
-                }
-              >
-                <List.Item.Meta
-                  title={
-                    <Space size={6}>
-                      <Text>{item.title}</Text>
-                      {renderPermissionTag(item.state)}
-                    </Space>
-                  }
-                  description={
-                    <Text type="secondary" style={{ fontSize: 12 }}>
-                      {item.guidance}
-                    </Text>
-                  }
-                />
-              </List.Item>
-            )}
+          <ComputerUsePermissions
+            prefix="automation"
+            controller={permissions}
           />
 
-          {report.permissions.platform === "macos" && (
-            <Card
-              size="small"
-              data-testid="automation-cua-helper-card"
-              title={
-                <Space wrap size={6}>
-                  <Text strong style={{ fontSize: 12 }}>
-                    Bifrost Computer Use.app Helper (TCC + Overlay)
-                  </Text>
-                  {helperStatus?.installed ? (
-                    <Tag color="success" style={{ marginInlineEnd: 0 }}>
-                      Installed
-                    </Tag>
-                  ) : (
-                    <Tag style={{ marginInlineEnd: 0 }}>Not Installed</Tag>
-                  )}
-                  {helperStatus?.running ? (
-                    <Tag color="processing" style={{ marginInlineEnd: 0 }}>
-                      Running
-                    </Tag>
-                  ) : (
-                    <Tag style={{ marginInlineEnd: 0 }}>Stopped</Tag>
-                  )}
-                  {helperStatus?.accessibility_trusted &&
-                  helperStatus?.screen_recording_granted ? (
-                    <Tag
-                      color="success"
-                      icon={<CheckCircleOutlined />}
-                      style={{ marginInlineEnd: 0 }}
-                    >
-                      TCC Ready
-                    </Tag>
-                  ) : (
-                    <Tag color="warning" style={{ marginInlineEnd: 0 }}>
-                      TCC Needed
-                    </Tag>
-                  )}
-                </Space>
-              }
-              style={{
-                marginTop: 8,
-                background: token.colorFillAlter,
-                borderColor: token.colorBorderSecondary,
-              }}
-              styles={{ body: { padding: 10 } }}
-            >
-              <Space direction="vertical" size={8} style={{ width: "100%" }}>
-                <Text type="secondary" style={{ fontSize: 12 }}>
-                  Installing <Text code>Bifrost Computer Use.app</Text> gives
-                  Bifrost a stable signed macOS TCC identity independent of
-                  Terminal and enables the full-screen glowing takeover border +
-                  virtual cursor overlay.
-                </Text>
-                <div
-                  data-testid="automation-helper-tcc-list"
-                  style={{
-                    display: "flex",
-                    flexDirection: "column",
-                    gap: 6,
-                  }}
-                >
-                  {getHelperPermissionItems(helperStatus).map((entry) => (
-                    <div
-                      key={`helper-tcc-${entry.id}`}
-                      data-testid={`automation-helper-tcc-${entry.id}`}
-                      style={{
-                        display: "flex",
-                        alignItems: "center",
-                        justifyContent: "space-between",
-                        flexWrap: "wrap",
-                        gap: 8,
-                        padding: "4px 8px",
-                        borderRadius: token.borderRadiusSM,
-                        background: token.colorBgContainer,
-                        border: `1px solid ${token.colorBorderSecondary}`,
-                      }}
-                    >
-                      <Space size={6}>
-                        <Text style={{ fontSize: 12 }}>{entry.label}</Text>
-                        {renderPermissionTag(entry.state)}
-                      </Space>
-                      {helperStatus?.running && (
-                        <Button
-                          size="small"
-                          data-testid={`automation-helper-authorize-${entry.id}`}
-                          icon={<SettingOutlined />}
-                          loading={openingPerm === `helper:${entry.id}`}
-                          onClick={() => void handleOpenPerm(entry.id, "helper")}
-                        >
-                          Authorize
-                        </Button>
-                      )}
-                    </div>
-                  ))}
-                </div>
-                <Space wrap size={8}>
-                  <Button
-                    size="small"
-                    type="primary"
-                    ghost
-                    icon={<ThunderboltOutlined />}
-                    loading={helperBusy}
-                    onClick={() => void handleInstallAndLaunchHelper()}
-                  >
-                    Install &amp; Launch Helper App
-                  </Button>
-                  {helperStatus?.app_path && (
-                    <Text type="secondary" style={{ fontSize: 11 }}>
-                      Bundle: {helperStatus.bundle_id}
-                    </Text>
-                  )}
-                </Space>
-              </Space>
-            </Card>
-          )}
-
-          <Space direction="vertical" size={8} style={{ width: "100%", marginTop: 8 }}>
+          <Space
+            direction="vertical"
+            size={8}
+            style={{ width: "100%", marginTop: 8 }}
+          >
             <div>
               <Text type="secondary" style={{ fontSize: 12 }}>
                 Allowed Apps (comma-separated, empty = allow all non-blocked)
@@ -924,7 +600,10 @@ export default function AutomationPanel() {
                 </Space>
 
                 <div>
-                  <Text type="secondary" style={{ fontSize: 11, display: "block", marginBottom: 4 }}>
+                  <Text
+                    type="secondary"
+                    style={{ fontSize: 11, display: "block", marginBottom: 4 }}
+                  >
                     Always Approved
                   </Text>
                   <Space wrap size={[4, 4]}>
@@ -951,7 +630,10 @@ export default function AutomationPanel() {
                 </div>
 
                 <div>
-                  <Text type="secondary" style={{ fontSize: 11, display: "block", marginBottom: 4 }}>
+                  <Text
+                    type="secondary"
+                    style={{ fontSize: 11, display: "block", marginBottom: 4 }}
+                  >
                     Session Approved
                   </Text>
                   <Space wrap size={[4, 4]}>
@@ -978,7 +660,10 @@ export default function AutomationPanel() {
                 </div>
 
                 <div>
-                  <Text type="secondary" style={{ fontSize: 11, display: "block", marginBottom: 4 }}>
+                  <Text
+                    type="secondary"
+                    style={{ fontSize: 11, display: "block", marginBottom: 4 }}
+                  >
                     Denied
                   </Text>
                   <Space wrap size={[4, 4]}>
@@ -1033,7 +718,10 @@ export default function AutomationPanel() {
               onChange={(checked) =>
                 void saveConfig({
                   ...report.config,
-                  browser_use: { ...report.config.browser_use, enabled: checked },
+                  browser_use: {
+                    ...report.config.browser_use,
+                    enabled: checked,
+                  },
                 })
               }
             />
@@ -1053,7 +741,9 @@ export default function AutomationPanel() {
               <Text type="secondary" style={{ fontSize: 12 }}>
                 Browsers:{" "}
                 {report.browser.installed_browsers.length > 0
-                  ? report.browser.installed_browsers.map((b) => b.name).join(", ")
+                  ? report.browser.installed_browsers
+                      .map((b) => b.name)
+                      .join(", ")
                   : "None detected"}
               </Text>
             </Space>
@@ -1068,7 +758,7 @@ export default function AutomationPanel() {
                 placeholder="http://127.0.0.1:9222"
               />
             </div>
-            <Space wrap>
+            <Space>
               <Text type="secondary" style={{ fontSize: 12 }}>
                 Managed CDP Port:
               </Text>
@@ -1108,8 +798,8 @@ export default function AutomationPanel() {
               />
             </div>
             <Text type="secondary" style={{ fontSize: 11 }}>
-              Mode: {report.browser.connection_mode || "http_cdp"} · Managed Profile:{" "}
-              {report.browser.managed_profile_dir}
+              Mode: {report.browser.connection_mode || "http_cdp"} · Managed
+              Profile: {report.browser.managed_profile_dir}
             </Text>
             {!report.browser.connected && report.browser.setup_guidance && (
               <Alert
@@ -1133,7 +823,7 @@ export default function AutomationPanel() {
 
       <Divider style={{ margin: "12px 0" }} />
 
-      <Space wrap style={{ width: "100%", justifyContent: "space-between" }}>
+      <Space style={{ width: "100%", justifyContent: "space-between" }}>
         <Space>
           <Text type="secondary" style={{ fontSize: 12 }}>
             Startup Onboarding Prompt:

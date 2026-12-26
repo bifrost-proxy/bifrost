@@ -141,7 +141,8 @@ async function flushMicrotasks() {
   });
 }
 
-describe.each(["light", "dark"] as const)("AutomationPanel (%s)", (appearance) => {
+const appearances = ["light", "dark"] as const;
+describe.each(appearances)("AutomationPanel (%s)", (appearance) => {
   let container: HTMLDivElement;
   let root: Root;
 
@@ -200,8 +201,12 @@ describe.each(["light", "dark"] as const)("AutomationPanel (%s)", (appearance) =
   }
 
   it("refreshes immediately and polls briefly after Authorize until Automation becomes Granted", async () => {
-    const initialHelper = buildHelperStatus({ automation_permission: "unknown" });
-    const grantedHelper = buildHelperStatus({ automation_permission: "granted" });
+    const initialHelper = buildHelperStatus({
+      automation_permission: "unknown",
+    });
+    const grantedHelper = buildHelperStatus({
+      automation_permission: "granted",
+    });
 
     vi.mocked(remoteInvokeApi.getAutomationStatus)
       .mockResolvedValueOnce(buildStatusReport("unknown", initialHelper))
@@ -214,7 +219,7 @@ describe.each(["light", "dark"] as const)("AutomationPanel (%s)", (appearance) =
     vi.mocked(remoteInvokeApi.openAutomationPermission).mockResolvedValue({
       success: true,
       permission_id: "automation",
-      target: "local",
+      target: "helper",
       opened_url:
         "x-apple.systempreferences:com.apple.preference.security?Privacy_Automation",
     });
@@ -236,7 +241,7 @@ describe.each(["light", "dark"] as const)("AutomationPanel (%s)", (appearance) =
 
     expect(remoteInvokeApi.openAutomationPermission).toHaveBeenCalledWith(
       "automation",
-      "local",
+      "helper",
     );
     // Initial load + immediate post-Authorize refresh.
     expect(remoteInvokeApi.getAutomationStatus).toHaveBeenCalledTimes(2);
@@ -288,20 +293,20 @@ describe.each(["light", "dark"] as const)("AutomationPanel (%s)", (appearance) =
     await renderPanel();
 
     const helperAx = container.querySelector(
-      '[data-testid="automation-helper-tcc-accessibility"]',
+      '[data-testid="automation-permission-item-accessibility"]',
     )!;
     const helperSr = container.querySelector(
-      '[data-testid="automation-helper-tcc-screen_recording"]',
+      '[data-testid="automation-permission-item-screen_recording"]',
     )!;
     const helperAuto = container.querySelector(
-      '[data-testid="automation-helper-tcc-automation"]',
+      '[data-testid="automation-permission-item-automation"]',
     )!;
     expect(helperAx.textContent).toContain("Granted");
     expect(helperSr.textContent).toContain("Missing");
     expect(helperAuto.textContent).toContain("Missing");
 
     const helperAuthBtn = container.querySelector<HTMLButtonElement>(
-      '[data-testid="automation-helper-authorize-automation"]',
+      '[data-testid="automation-authorize-automation"]',
     )!;
     await act(async () => {
       helperAuthBtn.click();
@@ -322,9 +327,145 @@ describe.each(["light", "dark"] as const)("AutomationPanel (%s)", (appearance) =
     expect(remoteInvokeApi.getAutomationStatus).toHaveBeenCalledTimes(2);
   });
 
+  it.each(["accessibility", "screen_recording"] as const)(
+    "authorizes the active helper for %s and rechecks after a long visit to Settings",
+    async (id) => {
+      const snapshot = (granted: boolean) => {
+        const data = buildStatusReport(
+          "unknown",
+          buildHelperStatus({
+            accessibility_trusted: id !== "accessibility" || granted,
+            screen_recording_granted: id !== "screen_recording" || granted,
+          }),
+        );
+        data.permissions.carrier.display_name = "Bifrost Computer Use.app";
+        data.permissions.items.find((item) => item.id === id)!.state = granted
+          ? "granted"
+          : "denied";
+        data.permissions.computer_use_ready = granted;
+        return data;
+      };
+      vi.mocked(remoteInvokeApi.getAutomationStatus).mockResolvedValue(
+        snapshot(false),
+      );
+      let complete!: () => void;
+      vi.mocked(remoteInvokeApi.openAutomationPermission).mockImplementation(
+        () =>
+          new Promise((resolve) => {
+            complete = () =>
+              resolve({
+                success: true,
+                permission_id: id,
+                target: "helper",
+                opened_url: "x-apple.systempreferences:",
+              });
+          }),
+      );
+      await renderPanel();
+      const button = container.querySelector<HTMLButtonElement>(
+        `[data-testid="automation-authorize-${id}"]`,
+      )!;
+      expect(button.textContent).toContain("Authorize");
+      await act(async () => {
+        button.click();
+      });
+      const other = container.querySelector<HTMLButtonElement>(
+        '[data-testid="automation-authorize-automation"]',
+      )!;
+      expect(other.disabled).toBe(true);
+      await act(async () => complete());
+      expect(other.disabled).toBe(false);
+      expect(remoteInvokeApi.openAutomationPermission).toHaveBeenCalledWith(
+        id,
+        "helper",
+      );
+      expect(container.textContent).toContain("Waiting for");
+      expect(container.textContent).toContain("Needs Permissions");
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(15000);
+      });
+      expect(container.textContent).toContain("Waiting for");
+      vi.mocked(remoteInvokeApi.getAutomationStatus).mockResolvedValue(
+        snapshot(true),
+      );
+      await act(async () => {
+        window.dispatchEvent(new Event("focus"));
+      });
+      expect(container.textContent).not.toContain("Waiting for");
+      expect(container.textContent).toContain("Permissions Ready");
+      expect(button.textContent).toContain("Open Settings");
+      expect(remoteInvokeApi.getCuaHelperStatus).not.toHaveBeenCalled();
+      const stopped = buildStatusReport(
+        "unknown",
+        buildHelperStatus({ running: false }),
+      );
+      stopped.permissions.computer_use_ready = false;
+      stopped.permissions.items.find((item) => item.id === id)!.state =
+        "denied";
+      vi.mocked(remoteInvokeApi.getAutomationStatus).mockResolvedValue(stopped);
+      await act(async () => {
+        document.dispatchEvent(new Event("visibilitychange"));
+      });
+      expect(container.textContent).toContain("Launch Helper");
+      expect(container.textContent).not.toContain("Terminal");
+      expect(container.textContent).not.toContain("Bifrost.app");
+      expect(
+        container.querySelector('[data-testid^="automation-authorize-"]'),
+      ).toBeNull();
+      expect(container.textContent).not.toContain("Permissions Ready");
+    },
+  );
+
+  it.each([true, false])(
+    "starts a stopped helper without a second grant path (installed=%s)",
+    async (installed) => {
+      const stopped = buildHelperStatus({ installed, running: false });
+      const live = buildHelperStatus();
+      const mismatch = buildStatusReport("unknown", live);
+      mismatch.permissions.computer_use_ready = false;
+      mismatch.permissions.items[0].state = "denied";
+      vi.mocked(remoteInvokeApi.getAutomationStatus)
+        .mockResolvedValueOnce(buildStatusReport("unknown", stopped))
+        .mockResolvedValueOnce(mismatch);
+      vi.mocked(remoteInvokeApi.installCuaHelperApp).mockResolvedValue({
+        success: true,
+        data: stopped,
+      });
+      vi.mocked(remoteInvokeApi.launchCuaHelperApp).mockResolvedValue({
+        success: true,
+        data: live,
+      });
+      await renderPanel();
+      expect(
+        container.querySelector('[data-testid^="automation-authorize-"]'),
+      ).toBeNull();
+      const button = container.querySelector<HTMLButtonElement>(
+        '[data-testid="automation-cua-helper-card"] button',
+      )!;
+      await act(async () => {
+        button.click();
+      });
+      await flushMicrotasks();
+      expect(remoteInvokeApi.installCuaHelperApp).toHaveBeenCalledTimes(
+        installed ? 0 : 1,
+      );
+      expect(remoteInvokeApi.launchCuaHelperApp).toHaveBeenCalledTimes(1);
+      expect(container.textContent).toContain("Permissions Ready");
+      expect(container.textContent).not.toContain("Bifrost.app");
+      expect(
+        container.querySelectorAll('[data-testid^="automation-authorize-"]'),
+      ).toHaveLength(3);
+      expect(remoteInvokeApi.openAutomationPermission).not.toHaveBeenCalled();
+    },
+  );
+
   it("preserves unsaved form edits during post-Authorize refresh and refreshes on window focus", async () => {
-    const initialHelper = buildHelperStatus({ automation_permission: "unknown" });
-    const grantedHelper = buildHelperStatus({ automation_permission: "granted" });
+    const initialHelper = buildHelperStatus({
+      automation_permission: "unknown",
+    });
+    const grantedHelper = buildHelperStatus({
+      automation_permission: "granted",
+    });
 
     vi.mocked(remoteInvokeApi.getAutomationStatus)
       .mockResolvedValueOnce(buildStatusReport("unknown", initialHelper))
@@ -337,7 +478,7 @@ describe.each(["light", "dark"] as const)("AutomationPanel (%s)", (appearance) =
     vi.mocked(remoteInvokeApi.openAutomationPermission).mockResolvedValue({
       success: true,
       permission_id: "automation",
-      target: "local",
+      target: "helper",
       opened_url:
         "x-apple.systempreferences:com.apple.preference.security?Privacy_Automation",
     });

@@ -628,6 +628,9 @@ impl BrowserService {
             ));
         }
 
+        #[cfg(any(target_os = "macos", test))]
+        crate::computer::ComputerService::check_browser_abort(&self.abort_switch, data_dir).await?;
+        #[cfg(not(any(target_os = "macos", test)))]
         self.abort_switch.check()?;
 
         match op {

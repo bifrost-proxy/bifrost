@@ -2,7 +2,7 @@ use clap::{Args, Subcommand};
 
 #[derive(Args, Clone, Debug, Default)]
 pub struct RemoteSetupArgs {
-    /// Automatically open macOS System Settings panes for any missing permissions
+    /// Reinstall and launch the macOS helper, then request only its missing permissions
     #[arg(long)]
     pub open: bool,
     /// Launch or verify the Bifrost-managed browser profile with CDP enabled

@@ -1,3 +1,5 @@
+mod permission_jobs;
+
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -38,6 +40,18 @@ fn shared_automation_manager_for_dir(
     manager
 }
 
+// Helper RPC, signing and Launch Services are synchronous. Never run them
+// on an async worker shared with the proxy or other admin connections.
+async fn blocking<T: Send + 'static>(
+    f: impl FnOnce() -> Result<T, AutomationError> + Send + 'static,
+) -> Result<T, AutomationError> {
+    tokio::task::spawn_blocking(f).await.unwrap_or_else(|e| {
+        Err(AutomationError::ComputerUse(format!(
+            "Helper task failed: {e}"
+        )))
+    })
+}
+
 pub async fn handle_remote_automation(
     req: Request<Incoming>,
     sub_path: &str,
@@ -74,37 +88,14 @@ pub async fn handle_remote_automation_with_manager(
             }
         }
         (&Method::POST, "/permissions/open") => {
-            #[derive(Deserialize)]
-            struct OpenPermBody {
-                permission_id: String,
-                #[serde(default)]
-                target: Option<String>,
-            }
-            let body: OpenPermBody = match read_json_body(req).await {
+            let body = match read_json_body(req).await {
                 Ok(v) => v,
                 Err(resp) => return resp,
             };
-            let mgr = manager.clone();
-            let permission_id = body.permission_id.clone();
-            let target = body.target.clone();
-            let result = tokio::task::spawn_blocking(move || {
-                mgr.open_permission_settings_for_target(&permission_id, target.as_deref())
-            })
-            .await
-            .unwrap_or_else(|e| {
-                Err(AutomationError::ComputerUse(format!(
-                    "permission task failed: {e}"
-                )))
-            });
-            match result {
-                Ok(url) => json_response(&json!({
-                    "success": true,
-                    "permission_id": body.permission_id,
-                    "target": body.target.as_deref().unwrap_or("local"),
-                    "opened_url": url,
-                })),
-                Err(e) => automation_error_response(&e),
-            }
+            permission_jobs::open(manager, body).await
+        }
+        (&Method::GET, "/permissions/result") => {
+            permission_jobs::result(manager.data_dir(), req.uri().query().unwrap_or_default())
         }
         (&Method::POST, "/abort") => {
             #[derive(Deserialize, Default)]
@@ -117,12 +108,19 @@ pub async fn handle_remote_automation_with_manager(
                 Ok(v) => v,
                 Err(resp) => return resp,
             };
-            let status = if body.reset {
-                manager.reset_abort()
-            } else {
-                manager.trigger_abort(body.reason.unwrap_or_else(|| "stopped via UI".to_string()))
-            };
-            json_response(&status)
+            match blocking(move || {
+                Ok(if body.reset {
+                    manager.reset_abort()
+                } else {
+                    manager
+                        .trigger_abort(body.reason.unwrap_or_else(|| "stopped via UI".to_string()))
+                })
+            })
+            .await
+            {
+                Ok(status) => json_response(&status),
+                Err(e) => automation_error_response(&e),
+            }
         }
         (&Method::POST, "/approvals") => {
             #[derive(Deserialize)]
@@ -185,7 +183,11 @@ pub async fn handle_remote_automation_with_manager(
             } else {
                 body.args
             };
-            match manager.execute_computer(&body.command, &args, AutomationScope::Control) {
+            match blocking(move || {
+                manager.execute_computer(&body.command, &args, AutomationScope::Control)
+            })
+            .await
+            {
                 Ok(data) => json_response(&json!({ "success": true, "data": data })),
                 Err(e) => automation_error_response(&e),
             }
@@ -267,26 +269,35 @@ pub async fn handle_remote_automation_with_manager(
             json_response(&docs)
         }
         (&Method::GET, "/helper/status") => {
-            let status = bifrost_automation::computer::helper_protocol::probe_cua_helper_status(
-                manager.data_dir(),
-            );
-            json_response(&status)
-        }
-        (&Method::POST, "/helper/install") => {
-            let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("bifrost"));
-            match bifrost_automation::computer::helper_protocol::install_cua_helper_app(
-                manager.data_dir(),
-                &exe,
-            ) {
-                Ok(data) => json_response(&json!({ "success": true, "data": data })),
+            match blocking(move || {
+                Ok(
+                    bifrost_automation::computer::helper_protocol::probe_cua_helper_status(
+                        manager.data_dir(),
+                    ),
+                )
+            })
+            .await
+            {
+                Ok(status) => json_response(&status),
                 Err(e) => automation_error_response(&e),
             }
         }
-        (&Method::POST, "/helper/launch") => {
-            match bifrost_automation::computer::helper_protocol::launch_cua_helper_app(
-                manager.data_dir(),
-            ) {
-                Ok(data) => json_response(&json!({ "success": true, "data": data })),
+        (&Method::POST, "/helper/install" | "/helper/launch") => {
+            let install = sub == "/helper/install";
+            match blocking(move || {
+                use bifrost_automation::computer::helper_protocol;
+                if install {
+                    helper_protocol::install_cua_helper_app(
+                        manager.data_dir(),
+                        &std::env::current_exe()?,
+                    )
+                } else {
+                    helper_protocol::launch_cua_helper_app(manager.data_dir())
+                }
+            })
+            .await
+            {
+                Ok(data) => json_response(&json!({"success":true,"data":data})),
                 Err(e) => automation_error_response(&e),
             }
         }
@@ -368,6 +379,7 @@ pub async fn handle_remote_automation_with_manager(
             | "/status"
             | "/config"
             | "/permissions/open"
+            | "/permissions/result"
             | "/abort"
             | "/approvals"
             | "/computer"
@@ -463,7 +475,7 @@ mod tests {
     ) -> (StatusCode, Value) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let path_owned = sub_path.to_string();
+        let path_owned = sub_path.split('?').next().unwrap().to_string();
 
         tokio::spawn(async move {
             if let Ok((stream, _)) = listener.accept().await {
@@ -494,7 +506,7 @@ mod tests {
 
         let req = Request::builder()
             .method(method)
-            .uri("/")
+            .uri(sub_path)
             .header("host", "127.0.0.1")
             .header("content-type", "application/json")
             .body(Full::new(raw_body))
@@ -541,6 +553,69 @@ mod tests {
         }
     }
 
+    #[tokio::test(flavor = "current_thread")]
+    async fn failed_blocking_work_cannot_take_down_the_admin_worker() {
+        let err = blocking::<()>(|| panic!("simulated helper worker panic"))
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("Helper task failed"));
+        assert_eq!(blocking(|| Ok(42)).await.unwrap(), 42);
+    }
+
+    #[tokio::test]
+    async fn background_permission_jobs_are_scoped_and_return_results() {
+        let _lock = TEST_ENV_LOCK.lock().await;
+        let _dry = ScopedEnvVar::set("BIFROST_AUTOMATION_DRY_RUN_OPEN", "1");
+        let tmp = tempdir().unwrap();
+        let mgr = Arc::new(AutomationManager::new(tmp.path().into(), None));
+        let path = "/automation/permissions/open";
+        let (method, _) = send_test_req(
+            mgr.clone(),
+            Method::POST,
+            "/automation/permissions/result",
+            None,
+        )
+        .await;
+        assert_eq!(method, StatusCode::METHOD_NOT_ALLOWED);
+        let invalid = json!({"background":true,"permission_id":"invalid"});
+        assert_eq!(
+            send_test_req(mgr.clone(), Method::POST, path, Some(invalid))
+                .await
+                .0,
+            StatusCode::BAD_REQUEST
+        );
+        for only in [false, true] {
+            let req =
+                json!({"background":true,"permission_id":"accessibility","settings_only":only});
+            let (status, body) = send_test_req(mgr.clone(), Method::POST, path, Some(req)).await;
+            assert_eq!(status, StatusCode::ACCEPTED);
+            let result = format!(
+                "/automation/permissions/result?request_id={}",
+                body["request_id"].as_str().unwrap()
+            );
+            let (status, complete) =
+                tokio::time::timeout(std::time::Duration::from_secs(3), async {
+                    loop {
+                        let response = send_test_req(mgr.clone(), Method::GET, &result, None).await;
+                        if response.0 != StatusCode::ACCEPTED {
+                            break response;
+                        }
+                        tokio::task::yield_now().await;
+                    }
+                })
+                .await
+                .unwrap();
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(complete["success"], true);
+            assert_eq!(complete["permission_id"], "accessibility");
+            let other = Arc::new(AutomationManager::new(tmp.path().join("other"), None));
+            assert_eq!(
+                send_test_req(other, Method::GET, &result, None).await.0,
+                StatusCode::NOT_FOUND
+            );
+        }
+    }
+
     #[tokio::test]
     async fn automation_admin_endpoints_work_end_to_end() {
         let _env_lock = TEST_ENV_LOCK.lock().await;
@@ -572,7 +647,12 @@ mod tests {
         };
         assert_eq!(opened.0, StatusCode::OK);
         assert_eq!(opened.1["success"], true);
-        assert_eq!(opened.1["target"], "local");
+        let expected_target = if cfg!(target_os = "macos") {
+            "helper"
+        } else {
+            "local"
+        };
+        assert_eq!(opened.1["target"], expected_target);
 
         let opened_auto = {
             let _dry = ScopedEnvVar::set("BIFROST_AUTOMATION_DRY_RUN_OPEN", "1");
@@ -585,7 +665,7 @@ mod tests {
             .await
         };
         assert_eq!(opened_auto.0, StatusCode::OK);
-        assert_eq!(opened_auto.1["target"], "local");
+        assert_eq!(opened_auto.1["target"], expected_target);
 
         let (st_helper_missing, _) = send_test_req(
             mgr.clone(),

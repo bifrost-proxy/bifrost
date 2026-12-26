@@ -1,4 +1,6 @@
-use std::io::{BufRead, BufReader, Write};
+use std::io::Write;
+#[cfg(test)]
+use std::io::{BufRead, BufReader};
 use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -17,6 +19,20 @@ const CONNECT_TIMEOUT: Duration = Duration::from_millis(300);
 const WRITE_TIMEOUT: Duration = Duration::from_millis(500);
 const OVERLAY_READ_TIMEOUT: Duration = Duration::from_millis(300);
 const CUA_READ_TIMEOUT: Duration = Duration::from_secs(15);
+// A triple click can hold for 3 x 5s, then settle for another 10s.
+// Preserve the normal transport budget on top of the operation itself.
+fn rpc_deadline(method: &str, params: &Value) -> Duration {
+    if method != "cua.execute" {
+        return CUA_READ_TIMEOUT;
+    }
+    let wait = params["args"]["wait_for_approval_ms"]
+        .as_u64()
+        .or_else(|| params["config"]["computer_use"]["approval_wait_timeout_ms"].as_u64())
+        .unwrap_or_default()
+        .min(60_000);
+    CUA_READ_TIMEOUT + Duration::from_secs(25) + Duration::from_millis(wait)
+}
+
 const PERMISSION_READ_TIMEOUT: Duration = Duration::from_secs(30);
 
 fn default_unknown_permission_state() -> PermissionState {
@@ -127,6 +143,8 @@ pub fn render_helper_info_plist(version: &str) -> String {
   <string>Bifrost Computer Use</string>
   <key>CFBundleExecutable</key>
   <string>{CUA_HELPER_EXECUTABLE_NAME}</string>
+  <key>CFBundleIconFile</key>
+  <string>bifrost.icns</string>
   <key>CFBundleIdentifier</key>
   <string>{CUA_HELPER_BUNDLE_ID}</string>
   <key>CFBundleInfoDictionaryVersion</key>
@@ -191,13 +209,12 @@ fn bundled_helper_from_exe(exe: &Path) -> Option<PathBuf> {
 }
 
 pub fn cua_helper_search_paths(data_dir: &Path) -> Vec<PathBuf> {
-    let mut out = Vec::new();
+    let mut out = vec![data_dir.join("helpers").join(CUA_HELPER_APP_NAME)];
     if let Ok(exe) = std::env::current_exe() {
         if let Some(bundled) = bundled_helper_from_exe(&exe) {
             out.push(bundled);
         }
     }
-    out.push(data_dir.join("helpers").join(CUA_HELPER_APP_NAME));
     if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
         out.push(home.join("Applications").join(CUA_HELPER_APP_NAME));
     }
@@ -270,6 +287,10 @@ pub fn install_cua_helper_app_in(
     let resources_dir = app_path.join("Contents").join("Resources");
     std::fs::create_dir_all(&macos_dir)?;
     std::fs::create_dir_all(&resources_dir)?;
+    std::fs::write(
+        resources_dir.join("bifrost.icns"),
+        include_bytes!("../../../../assets/bifrost.icns"),
+    )?;
 
     let exe_dst = macos_dir.join(CUA_HELPER_EXECUTABLE_NAME);
     std::fs::copy(bifrost_exe, &exe_dst)?;
@@ -301,7 +322,33 @@ pub fn install_cua_helper_app_in(
 }
 
 pub fn install_cua_helper_app(data_dir: &Path, bifrost_exe: &Path) -> Result<CuaHelperStatus> {
-    install_cua_helper_app_in(data_dir, bifrost_exe, None, false)
+    super::helper_install::replace(data_dir, bifrost_exe, false)
+}
+
+/// Stage, sign and launch a fresh managed copy, rolling back on launch failure.
+pub fn reinstall_and_launch_cua_helper(
+    data_dir: &Path,
+    bifrost_exe: &Path,
+) -> Result<CuaHelperStatus> {
+    super::helper_install::replace(data_dir, bifrost_exe, true)
+}
+
+#[cfg(any(test, target_os = "macos"))]
+fn wait_for_helper(data_dir: &Path, timeout: Duration) -> Result<CuaHelperStatus> {
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        let status = probe_cua_helper_status(data_dir);
+        if status.running {
+            return Ok(status);
+        }
+        if std::time::Instant::now() >= deadline {
+            return Err(AutomationError::ComputerUse(
+                "Bifrost Computer Use.app did not start. Check macOS Privacy & Security and retry."
+                    .into(),
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
 }
 
 pub fn launch_cua_helper_app(data_dir: &Path) -> Result<CuaHelperStatus> {
@@ -326,6 +373,7 @@ pub fn launch_cua_helper_app(data_dir: &Path) -> Result<CuaHelperStatus> {
         use std::process::{Command, Stdio};
 
         let status = Command::new("open")
+            .arg("-n")
             .arg("-g")
             .arg("-a")
             .arg(&app_path)
@@ -344,15 +392,7 @@ pub fn launch_cua_helper_app(data_dir: &Path) -> Result<CuaHelperStatus> {
             )));
         }
 
-        for _ in 0..20 {
-            if let Some(client) = CuaHelperClient::connect(data_dir) {
-                if client.ping().is_ok() {
-                    break;
-                }
-            }
-            std::thread::sleep(Duration::from_millis(100));
-        }
-        Ok(probe_cua_helper_status_with_path(data_dir, Some(app_path)))
+        wait_for_helper(data_dir, Duration::from_secs(5))
     }
     #[cfg(not(target_os = "macos"))]
     {
@@ -393,6 +433,16 @@ impl CuaHelperClient {
         params: Value,
         read_timeout: Duration,
     ) -> Result<Value> {
+        self.call_inner(method, params, read_timeout, None)
+    }
+
+    fn call_inner(
+        &self,
+        method: &str,
+        params: Value,
+        read_timeout: Duration,
+        approve: Option<&super::approval_channel::Check<'_>>,
+    ) -> Result<Value> {
         let addr = SocketAddr::from(([127, 0, 0, 1], self.endpoint.port));
         let mut stream = TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT).map_err(|err| {
             AutomationError::ComputerUse(format!(
@@ -413,16 +463,7 @@ impl CuaHelperClient {
         stream.write_all(wire.as_bytes())?;
         stream.flush()?;
 
-        let mut reader = BufReader::new(stream);
-        let mut line = String::new();
-        let bytes = reader.read_line(&mut line)?;
-        if bytes == 0 {
-            return Err(AutomationError::ComputerUse(
-                "CUA helper closed connection before replying".to_string(),
-            ));
-        }
-
-        let resp: HelperRpcResponse = serde_json::from_str(line.trim())?;
+        let resp = super::approval_channel::read_reply(stream, approve)?;
         if resp.ok {
             Ok(resp.result.unwrap_or(Value::Null))
         } else {
@@ -433,7 +474,8 @@ impl CuaHelperClient {
     }
 
     pub fn call(&self, method: &str, params: Value) -> Result<Value> {
-        self.call_with_timeout(method, params, CUA_READ_TIMEOUT)
+        let deadline = rpc_deadline(method, &params);
+        self.call_with_timeout(method, params, deadline)
     }
 
     pub fn call_overlay(&self, method: &str, params: Value) -> Result<Value> {
@@ -503,7 +545,7 @@ impl CuaHelperClient {
     pub fn open_permission_settings(&self, permission_id: &str) -> Result<Value> {
         self.call_with_timeout(
             "permissions.open",
-            json!({ "permission_id": permission_id }),
+            json!({ "permission_id": permission_id, "fresh_process": true }),
             PERMISSION_READ_TIMEOUT,
         )
     }
@@ -558,6 +600,16 @@ pub fn decode_helper_error(raw: &str) -> AutomationError {
     }
 }
 
+// Endpoint fields are a startup snapshot. Revoked or missing grants must
+// never be restored from it when interpreting a live permission check.
+fn live_required_permissions(ping: &Value) -> (bool, bool) {
+    let granted = |key: &str| ping.get(key).and_then(Value::as_bool) == Some(true);
+    (
+        granted("accessibility_trusted"),
+        granted("screen_recording_granted"),
+    )
+}
+
 pub fn probe_cua_helper_status_with_path(
     data_dir: &Path,
     installed_path: Option<PathBuf>,
@@ -580,14 +632,7 @@ pub fn probe_cua_helper_status_with_path(
                 .and_then(Value::as_u64)
                 .map(|v| v as u32)
                 .or(Some(client.endpoint.pid));
-            let ax = ping
-                .get("accessibility_trusted")
-                .and_then(Value::as_bool)
-                .unwrap_or(client.endpoint.accessibility_trusted);
-            let sr = ping
-                .get("screen_recording_granted")
-                .and_then(Value::as_bool)
-                .unwrap_or(client.endpoint.screen_recording_granted);
+            let (ax, sr) = live_required_permissions(&ping);
             let automation_permission = ping
                 .get("automation_permission")
                 .cloned()
@@ -644,6 +689,14 @@ pub fn try_request_cua_helper_permission_consent(data_dir: &Path, permission_id:
 /// `Bifrost Computer Use.app` helper so the consent dialog and System Settings entry
 /// bind to `com.bifrost.computer-use`.
 pub fn open_cua_helper_permission_settings(data_dir: &Path, permission_id: &str) -> Result<String> {
+    open_permission_with_launch(data_dir, permission_id, launch_cua_helper_app)
+}
+
+fn open_permission_with_launch(
+    data_dir: &Path,
+    permission_id: &str,
+    launch: impl FnOnce(&Path) -> Result<CuaHelperStatus>,
+) -> Result<String> {
     let url = require_permission_settings_url(permission_id)?;
     let client = CuaHelperClient::connect(data_dir).ok_or_else(|| {
         AutomationError::NotFound(format!(
@@ -651,6 +704,19 @@ pub fn open_cua_helper_permission_settings(data_dir: &Path, permission_id: &str)
         ))
     })?;
     let resp = client.open_permission_settings(permission_id)?;
+    if resp.get("restart_for_consent") == Some(&Value::Bool(true)) {
+        // The fresh process must only request consent. Calling permissions.open
+        // again would delete the newly registered entry.
+        super::helper_install::stop_previous(data_dir)?;
+        launch(data_dir)?;
+        CuaHelperClient::connect(data_dir)
+            .ok_or_else(|| {
+                AutomationError::ComputerUse(
+                    "Helper exited before permission registration. Launch it and retry.".into(),
+                )
+            })?
+            .request_permission_consent(permission_id)?;
+    }
     Ok(resp
         .get("opened_url")
         .and_then(Value::as_str)
@@ -658,72 +724,36 @@ pub fn open_cua_helper_permission_settings(data_dir: &Path, permission_id: &str)
         .to_string())
 }
 
-/// Decides whether `op` should be delegated to the running `Bifrost Computer Use.app` helper
-/// when the local process lacks required macOS TCC permissions that the helper holds.
-pub fn should_delegate_to_helper(
-    op: &str,
-    args: &Value,
-    local_accessibility: bool,
-    local_screen_recording: bool,
-    helper_accessibility: bool,
-    helper_screen_recording: bool,
-) -> bool {
-    if matches!(
-        op,
-        "status" | "abort" | "batch" | "approve_app" | "deny_app" | "clear_app_approval"
-    ) {
-        return false;
-    }
-    if op == "screenshot" {
-        return !local_screen_recording && helper_screen_recording;
-    }
-    if op == "state" {
-        let wants_shot = args
-            .get("include_screenshot")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
-        let needs_ax = !local_accessibility && helper_accessibility;
-        let needs_sr = wants_shot && !local_screen_recording && helper_screen_recording;
-        return needs_ax || needs_sr;
-    }
-    !local_accessibility && helper_accessibility
-}
-
-/// Attempts macOS TCC delegation to `Bifrost Computer Use.app` if local permissions are missing
-/// and a trusted helper instance is reachable at `data_dir`.
-#[cfg(target_os = "macos")]
-pub fn try_delegate_cua_to_helper(
+/// The host handles policy, abort, approval, status and batch orchestration.
+/// Native operations always run under the helper's identity, irrespective
+/// of any existing grants the terminal or desktop may have.
+#[cfg(any(target_os = "macos", test))]
+pub(super) fn execute_on_helper(
     data_dir: &Path,
     op: &str,
     args: &Value,
     config: &AutomationConfig,
-) -> Option<Result<Value>> {
-    if cfg!(test) {
-        return None;
-    }
-    let local_ax = crate::permissions::macos_is_accessibility_trusted();
-    let local_sr = crate::permissions::macos_has_screen_recording_permission();
-    if local_ax && local_sr {
-        return None;
-    }
-    let client = CuaHelperClient::connect(data_dir)?;
-    let ping = client.ping().ok();
-    let helper_ax = ping
-        .as_ref()
-        .and_then(|v| v.get("accessibility_trusted"))
-        .and_then(Value::as_bool)
-        .unwrap_or(client.endpoint.accessibility_trusted);
-    let helper_sr = ping
-        .as_ref()
-        .and_then(|v| v.get("screen_recording_granted"))
-        .and_then(Value::as_bool)
-        .unwrap_or(client.endpoint.screen_recording_granted);
-
-    if should_delegate_to_helper(op, args, local_ax, local_sr, helper_ax, helper_sr) {
-        Some(client.execute_cua_with_config(op, args, config))
-    } else {
-        None
-    }
+    host: &super::ComputerService,
+) -> Result<Value> {
+    let client = CuaHelperClient::connect(data_dir).ok_or_else(|| {
+        AutomationError::PermissionDenied(
+            "Bifrost Computer Use.app is not running. Run `bifrost remote setup --open`.".into(),
+        )
+    })?;
+    let params = json!({"op":op,"args":args,"config":config,
+        "approvals":host.approvals.snapshot(),"live_approval":true});
+    let timeout = rpc_deadline("cua.execute", &params);
+    let cfg = &config.computer_use;
+    let wait_ms = super::ComputerService::approval_wait_ms(args, cfg);
+    client.call_inner(
+        "cua.execute",
+        params,
+        timeout,
+        Some(&|app, bundle| {
+            host.abort_switch.check()?;
+            host.enforce_app_and_approval(cfg, app, bundle, wait_ms)
+        }),
+    )
 }
 
 #[cfg(test)]
@@ -736,7 +766,8 @@ mod tests {
 
     fn spawn_mock_helper_server(
         token: String,
-    ) -> (u16, Arc<AtomicBool>, std::thread::JoinHandle<()>) {
+        restart: bool,
+    ) -> (u16, Arc<AtomicBool>, std::thread::JoinHandle<Vec<String>>) {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock helper");
         let port = listener.local_addr().unwrap().port();
         listener.set_nonblocking(true).unwrap();
@@ -744,6 +775,7 @@ mod tests {
         let stop_bg = stop.clone();
 
         let handle = std::thread::spawn(move || {
+            let mut consent = Vec::new();
             let mut aborted = false;
             while !stop_bg.load(Ordering::SeqCst) {
                 match listener.accept() {
@@ -768,6 +800,10 @@ mod tests {
                                     "aborted": aborted,
                                 })),
                                 "permissions.request" => {
+                                    consent.push(format!(
+                                        "request:{}",
+                                        req.params["permission_id"].as_str().unwrap_or_default()
+                                    ));
                                     let perm_id = req
                                         .params
                                         .get("permission_id")
@@ -784,6 +820,11 @@ mod tests {
                                             HelperRpcResponse::err(encode_helper_error(&err))
                                         }
                                     }
+                                }
+                                "permissions.open" if restart => {
+                                    consent.push("reset".to_string());
+                                    assert_eq!(req.params["fresh_process"], true);
+                                    HelperRpcResponse::ok(json!({"restart_for_consent":true}))
                                 }
                                 "permissions.open" => {
                                     let perm_id = req
@@ -813,7 +854,10 @@ mod tests {
                                 "cua.execute" => {
                                     let op =
                                         req.params.get("op").and_then(Value::as_str).unwrap_or("");
-                                    if op == "fail_perm" {
+                                    if op == "abort" {
+                                        aborted = true;
+                                        HelperRpcResponse::ok(json!({"aborted": true}))
+                                    } else if op == "fail_perm" {
                                         HelperRpcResponse::err(encode_helper_error(
                                             &AutomationError::PermissionDenied("no ax".into()),
                                         ))
@@ -824,12 +868,17 @@ mod tests {
                                         }))
                                     }
                                 }
+                                "inputs.release" => {
+                                    HelperRpcResponse::ok(json!({"released": !restart}))
+                                }
                                 "abort.poll" => {
-                                    HelperRpcResponse::ok(json!({ "aborted": aborted }))
+                                    HelperRpcResponse::ok(json!({ "aborted": aborted, "status":{
+                                        "aborted":aborted, "reason":"Escape", "escape_listener_active":true
+                                    }}))
                                 }
                                 "abort.reset" => {
-                                    aborted = false;
-                                    HelperRpcResponse::ok(json!({ "aborted": false }))
+                                    aborted = restart;
+                                    HelperRpcResponse::ok(json!({ "aborted": aborted }))
                                 }
                                 "shutdown" => {
                                     stop_bg.store(true, Ordering::SeqCst);
@@ -852,6 +901,7 @@ mod tests {
                     Err(_) => break,
                 }
             }
+            consent
         });
         (port, stop, handle)
     }
@@ -879,6 +929,11 @@ mod tests {
 
         let plist = std::fs::read_to_string(app_dir.join("Contents/Info.plist")).unwrap();
         assert!(plist.contains(CUA_HELPER_BUNDLE_ID));
+        assert!(plist.contains("<key>CFBundleIconFile</key>\n  <string>bifrost.icns</string>"));
+        assert_eq!(
+            std::fs::read(app_dir.join("Contents/Resources/bifrost.icns")).unwrap(),
+            include_bytes!("../../../../assets/bifrost.icns").as_slice()
+        );
         assert!(plist.contains(CUA_HELPER_EXECUTABLE_NAME));
         assert!(plist.contains("<key>LSUIElement</key>"));
         assert!(plist.contains("<true/>"));
@@ -941,10 +996,190 @@ mod tests {
     }
 
     #[test]
+    fn missing_or_malformed_ping_grants_are_not_trusted() {
+        assert_eq!(live_required_permissions(&json!({})), (false, false));
+        assert_eq!(
+            live_required_permissions(&json!({
+                "accessibility_trusted": "true", "screen_recording_granted": true,
+            })),
+            (false, true)
+        );
+        assert_eq!(
+            live_required_permissions(&json!({
+                "accessibility_trusted": true, "screen_recording_granted": false,
+            })),
+            (true, false)
+        );
+    }
+
+    #[test]
+    fn consent_after_reset_uses_the_new_endpoint_and_never_resets_twice() {
+        for available in [true, false] {
+            let dir = tempdir().unwrap();
+            let token = "old".to_string();
+            let (port, _, handle) = spawn_mock_helper_server(token.clone(), true);
+            let endpoint = CuaHelperEndpoint {
+                port,
+                token,
+                pid: 4242,
+                bundle_id: CUA_HELPER_BUNDLE_ID.into(),
+                accessibility_trusted: false,
+                screen_recording_granted: true,
+                automation_permission: PermissionState::Unknown,
+            };
+            let path = write_cua_helper_endpoint(dir.path(), &endpoint).unwrap();
+            let cleanup = std::thread::spawn(move || {
+                assert_eq!(handle.join().unwrap(), ["reset"]);
+                std::fs::remove_file(path).unwrap();
+            });
+            let (next, stop, server) = spawn_mock_helper_server("fresh".into(), true);
+            let answer = open_permission_with_launch(dir.path(), "accessibility", |data| {
+                assert!(read_cua_helper_endpoint(data).is_none());
+                if available {
+                    write_cua_helper_endpoint(
+                        data,
+                        &CuaHelperEndpoint {
+                            port: next,
+                            token: "fresh".into(),
+                            pid: 4243,
+                            ..endpoint
+                        },
+                    )?;
+                }
+                Ok(probe_cua_helper_status(data))
+            });
+            cleanup.join().unwrap();
+            stop.store(true, Ordering::SeqCst);
+            let calls = server.join().unwrap();
+            if available {
+                assert_eq!(calls, ["request:accessibility"]);
+                assert!(answer.unwrap().contains("Privacy_Accessibility"));
+            } else {
+                assert!(calls.is_empty());
+                assert!(answer
+                    .unwrap_err()
+                    .to_string()
+                    .contains("before permission registration"));
+            }
+        }
+    }
+
+    #[test]
+    fn replacement_waits_for_authenticated_shutdown_and_endpoint_cleanup() {
+        let dir = tempdir().unwrap();
+        let token = "replace-helper".to_string();
+        let (port, _, handle) = spawn_mock_helper_server(token.clone(), false);
+        let path = write_cua_helper_endpoint(
+            dir.path(),
+            &CuaHelperEndpoint {
+                port,
+                token,
+                pid: 4242,
+                bundle_id: CUA_HELPER_BUNDLE_ID.into(),
+                accessibility_trusted: false,
+                screen_recording_granted: true,
+                automation_permission: PermissionState::Unknown,
+            },
+        )
+        .unwrap();
+        let cleanup = std::thread::spawn(move || {
+            handle.join().unwrap();
+            std::fs::remove_file(path).unwrap();
+        });
+        crate::computer::helper_install::stop_previous(dir.path()).unwrap();
+        assert!(read_cua_helper_endpoint(dir.path()).is_none());
+        cleanup.join().unwrap();
+    }
+
+    #[tokio::test]
+    async fn host_polls_native_escape_and_requires_reset_and_release_acknowledgements() {
+        for fail in [false, true] {
+            let data = tempdir().unwrap();
+            let token = "abort-test".to_string();
+            let (port, stop, server) = spawn_mock_helper_server(token.clone(), fail);
+            write_cua_helper_endpoint(
+                data.path(),
+                &CuaHelperEndpoint {
+                    token,
+                    port,
+                    pid: 4242,
+                    bundle_id: CUA_HELPER_BUNDLE_ID.into(),
+                    accessibility_trusted: true,
+                    screen_recording_granted: true,
+                    automation_permission: PermissionState::Unknown,
+                },
+            )
+            .unwrap();
+            let host = crate::AutomationManager::new(data.path().into(), None);
+            let cli = CuaHelperClient::connect(data.path()).unwrap();
+            let mut settings = host.config();
+            settings.browser_use.enabled = true;
+            host.update_config(settings).unwrap();
+            cli.execute_cua("abort", &json!({})).unwrap();
+            // No UI poll before this browser command. Navigation must stop before CDP connects.
+            let scope = crate::policy::AutomationScope::Control;
+            assert!(matches!(
+                host.execute_browser("navigate", &json!({"url":"about:blank"}), scope)
+                    .await,
+                Err(AutomationError::Aborted(_))
+            ));
+            assert!(host.computer.abort_switch.is_aborted());
+            let status = host.abort_status();
+            assert!(status.aborted && status.escape_listener_active);
+            assert_eq!(status.reason.as_deref(), Some("Escape"));
+            assert_eq!(host.reset_abort().aborted, fail);
+            assert!(host.trigger_abort("local").aborted);
+            assert!(cli.poll_abort().unwrap());
+            let mut cfg = AutomationConfig::default();
+            cfg.computer_use.enabled = true;
+            let service = crate::computer::ComputerService::new(
+                Arc::new(crate::computer::test_backend::MinimalBackend::new()),
+                crate::policy::AbortSwitch::new(),
+            )
+            .with_data_dir(data.path().into());
+            let report = service
+                .execute_command(
+                    "batch",
+                    &json!({"steps":[
+                        {"command":"key_down","args":{"app":"Notes","key":"a","settle":false}},
+                        {"command":"invalid","args":{"app":"Notes"}}
+                    ]}),
+                    crate::policy::AutomationScope::Control,
+                    &cfg,
+                )
+                .unwrap();
+            assert_eq!(report["ok"], false);
+            assert_eq!(report["cleaned_up_inputs"], !fail);
+            assert_eq!(report.get("cleanup_error").is_some(), fail);
+            assert_eq!(report["completed"], 1, "{report}");
+            stop.store(true, Ordering::SeqCst);
+            server.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn native_rpc_budget_allows_maximum_hold_settle_and_approval_wait() {
+        let params = json!({"op":"click","args":{"click_count":3,"duration_ms":5000,"settle_ms":10000},
+            "config":{"computer_use":{"approval_wait_timeout_ms":20000}}});
+        assert_eq!(
+            rpc_deadline("cua.execute", &params),
+            Duration::from_secs(60)
+        );
+        assert_eq!(
+            rpc_deadline(
+                "cua.execute",
+                &json!({"args":{"wait_for_approval_ms":u64::MAX}})
+            ),
+            Duration::from_secs(100)
+        );
+        assert_eq!(rpc_deadline("ping", &params), CUA_READ_TIMEOUT);
+    }
+
+    #[test]
     fn client_rpc_roundtrip_token_validation_and_probe_status() {
         let dir = tempdir().unwrap();
         let token = "secret-helper-token".to_string();
-        let (port, stop, handle) = spawn_mock_helper_server(token.clone());
+        let (port, stop, handle) = spawn_mock_helper_server(token.clone(), false);
 
         let ep = CuaHelperEndpoint {
             port,
@@ -968,6 +1203,19 @@ mod tests {
         let client = CuaHelperClient::connect(dir.path()).expect("connect to mock helper");
         assert_eq!(client.endpoint().port, port);
 
+        for op in ["state", "screenshot", "click"] {
+            let result = execute_on_helper(
+                dir.path(),
+                op,
+                &json!({"include_screenshot": true}),
+                &AutomationConfig::default(),
+                &crate::computer::ComputerService::with_default_backend(
+                    crate::policy::AbortSwitch::new(),
+                ),
+            )
+            .unwrap();
+            assert_eq!(result["op"], op);
+        }
         let ping = client.ping().expect("ping");
         assert_eq!(ping["pid"], 4242);
         assert_eq!(ping["accessibility_trusted"], true);
@@ -997,7 +1245,7 @@ mod tests {
         assert_eq!(client.reset_abort().unwrap()["aborted"], false);
 
         // Probe status detects live running helper including automation permission.
-        let live_status = probe_cua_helper_status(dir.path());
+        let live_status = wait_for_helper(dir.path(), Duration::ZERO).unwrap();
         assert!(live_status.running);
         assert_eq!(live_status.pid, Some(4242));
         assert!(live_status.accessibility_trusted);
@@ -1014,6 +1262,11 @@ mod tests {
             dir.path(),
             "bogus"
         ));
+        assert!(
+            open_cua_helper_permission_settings(dir.path(), "screen_recording")
+                .unwrap()
+                .ends_with("Privacy_ScreenCapture")
+        );
         let opened_auto = open_cua_helper_permission_settings(dir.path(), "automation")
             .expect("forward automation permission");
         assert!(opened_auto.contains("Privacy_Automation"));
@@ -1056,6 +1309,8 @@ mod tests {
             open_cua_helper_permission_settings(dir.path(), "automation"),
             Err(AutomationError::NotFound(_))
         ));
+        let err = wait_for_helper(dir.path(), Duration::from_millis(1)).unwrap_err();
+        assert!(err.to_string().contains("did not start"));
         let stopped_status = probe_cua_helper_status(dir.path());
         assert!(!stopped_status.running);
         assert_eq!(
@@ -1104,74 +1359,21 @@ mod tests {
             );
         }
 
-        // Control/meta ops never delegate.
-        assert!(!should_delegate_to_helper(
-            "status",
-            &json!({}),
-            false,
-            false,
-            true,
-            true
-        ));
-        assert!(!should_delegate_to_helper(
-            "batch",
-            &json!({}),
-            false,
-            false,
-            true,
-            true
-        ));
-        // Screenshot delegates only when local lacks SR and helper has SR.
-        assert!(should_delegate_to_helper(
-            "screenshot",
-            &json!({}),
-            true,
-            false,
-            false,
-            true
-        ));
-        assert!(!should_delegate_to_helper(
-            "screenshot",
-            &json!({}),
-            false,
-            true,
-            true,
-            true
-        ));
-        // State with include_screenshot delegates if either AX or SR is missing locally.
-        assert!(should_delegate_to_helper(
-            "state",
-            &json!({"include_screenshot": true}),
-            true,
-            false,
-            false,
-            true
-        ));
-        assert!(!should_delegate_to_helper(
-            "state",
-            &json!({"include_screenshot": false}),
-            true,
-            false,
-            false,
-            true
-        ));
-        // Click delegates when local lacks AX and helper has AX.
-        assert!(should_delegate_to_helper(
-            "click",
-            &json!({}),
-            false,
-            true,
-            true,
-            false
-        ));
-        assert!(!should_delegate_to_helper(
-            "click",
-            &json!({}),
-            true,
-            false,
-            true,
-            true
-        ));
+        let dir = tempdir().unwrap();
+        for op in ["state", "click", "screenshot"] {
+            assert!(matches!(
+                execute_on_helper(
+                    dir.path(),
+                    op,
+                    &json!({}),
+                    &AutomationConfig::default(),
+                    &crate::computer::ComputerService::with_default_backend(
+                        crate::policy::AbortSwitch::new()
+                    )
+                ),
+                Err(AutomationError::PermissionDenied(_))
+            ));
+        }
     }
 
     #[test]
@@ -1218,7 +1420,7 @@ mod tests {
         std::fs::write(&fake_exe, b"#!/bin/sh\n").unwrap();
         install_cua_helper_app_in(dir.path(), &fake_exe, None, true).unwrap();
         let tok = "live-launch-tok".to_string();
-        let (port, stop, handle) = spawn_mock_helper_server(tok.clone());
+        let (port, stop, handle) = spawn_mock_helper_server(tok.clone(), false);
         write_cua_helper_endpoint(
             dir.path(),
             &CuaHelperEndpoint {

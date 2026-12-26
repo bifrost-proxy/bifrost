@@ -37,6 +37,7 @@ export async function getAdminCsrfToken(): Promise<string> {
   inFlight = fetch(buildApiUrl('/security/csrf'), {
     method: 'GET',
     cache: 'no-store',
+    signal: AbortSignal.timeout(10000),
     headers: buildCsrfFetchHeaders(),
   })
     .then(async (response) => {

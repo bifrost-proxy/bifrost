@@ -208,6 +208,119 @@ describe.each(["light", "dark"] as const)(
       await flushMicrotasks();
     }
 
+    it("targets the helper from the primary Accessibility row", async () => {
+      const data = buildReport(
+        "unknown",
+        buildHelper({ accessibility_trusted: false }),
+      );
+      data.permissions.carrier.display_name = "Bifrost Computer Use.app";
+      vi.mocked(remoteInvokeApi.getAutomationStatus).mockResolvedValue(data);
+      vi.mocked(remoteInvokeApi.openAutomationPermission).mockResolvedValue({
+        success: true,
+        permission_id: "accessibility",
+        target: "helper",
+        opened_url: "x-apple.systempreferences:",
+      });
+      await renderModal();
+      const button = document.body.querySelector<HTMLButtonElement>(
+        '[data-testid="onboarding-authorize-accessibility"]',
+      )!;
+      await act(async () => {
+        button.click();
+      });
+      expect(remoteInvokeApi.openAutomationPermission).toHaveBeenCalledWith(
+        "accessibility",
+        "helper",
+      );
+      expect(button.title).toContain("Accessibility");
+      expect(button.textContent).toContain("Open Settings");
+      await act(async () => {
+        button.click();
+      });
+      expect(remoteInvokeApi.openAutomationPermission).toHaveBeenLastCalledWith(
+        "accessibility",
+        "helper",
+        true,
+      );
+      expect(remoteInvokeApi.installCuaHelperApp).not.toHaveBeenCalled();
+      expect(document.body.textContent).toContain("Waiting for Accessibility");
+      const details = document.body.querySelector<HTMLDetailsElement>(
+        '[data-testid="onboarding-cua-helper-card"] details',
+      );
+      expect(details?.open).toBe(false);
+      expect(details?.textContent).toContain(data.cua_helper?.app_path);
+    });
+
+    it.each(["resume", "failure", "expired", "already-granted"])(
+      "handles a Helper exit after Screen Recording without reinstalling (%s)",
+      async (scenario) => {
+        const helper = buildHelper({
+          screen_recording_granted: scenario === "already-granted",
+        });
+        const stopped = buildHelper({
+          running: false,
+          screen_recording_granted: false,
+        });
+        const status = vi.mocked(remoteInvokeApi.getAutomationStatus);
+        status.mockResolvedValue(buildReport("unknown", helper));
+        const launch = vi.mocked(remoteInvokeApi.launchCuaHelperApp);
+        if (scenario === "failure")
+          launch.mockRejectedValueOnce(new Error("start failed"));
+        else
+          launch.mockImplementation(async () => {
+            const fresh = buildHelper();
+            status.mockResolvedValue(buildReport("unknown", fresh));
+            return { success: true, data: fresh };
+          });
+        vi.mocked(remoteInvokeApi.openAutomationPermission).mockResolvedValue({
+          success: true,
+          permission_id: "screen_recording",
+          target: "helper",
+          opened_url: "x-apple.systempreferences:",
+        });
+        await renderModal();
+        const button = () =>
+          document.body.querySelector<HTMLButtonElement>(
+            '[data-testid="onboarding-authorize-screen_recording"]',
+          );
+        await act(async () => {
+          button()!.click();
+        });
+        await flushMicrotasks();
+        if (scenario === "expired") vi.setSystemTime(Date.now() + 125_000);
+        if (scenario === "resume") {
+          await act(async () => {
+            await vi.advanceTimersByTimeAsync(15_000);
+          });
+        }
+        status.mockResolvedValue(buildReport("unknown", stopped));
+        if (scenario === "resume") {
+          await act(async () => {
+            await vi.advanceTimersByTimeAsync(
+              PERMISSION_REFRESH_POLL_INTERVAL_MS,
+            );
+          });
+          expect(launch).toHaveBeenCalledTimes(1);
+        }
+        for (let i = 0; i < 2; i++) {
+          await act(async () => {
+            window.dispatchEvent(new Event("focus"));
+          });
+          await flushMicrotasks();
+        }
+        expect(launch).toHaveBeenCalledTimes(
+          ["resume", "failure"].includes(scenario) ? 1 : 0,
+        );
+        expect(remoteInvokeApi.installCuaHelperApp).not.toHaveBeenCalled();
+        expect(remoteInvokeApi.openAutomationPermission).toHaveBeenCalledTimes(
+          1,
+        );
+        if (scenario === "resume")
+          expect(button()?.textContent).toContain("Open Settings");
+        else expect(document.body.textContent).toContain("Launch Helper");
+      },
+    );
+
     it("polls permission state after Authorize and supports helper TCC forwarding", async () => {
       const initialHelper = buildHelper({ automation_permission: "unknown" });
       const grantedHelper = buildHelper({ automation_permission: "granted" });
@@ -215,10 +328,8 @@ describe.each(["light", "dark"] as const)(
       vi.mocked(remoteInvokeApi.getAutomationStatus)
         .mockResolvedValueOnce(buildReport("unknown", initialHelper))
         .mockResolvedValueOnce(buildReport("unknown", initialHelper))
-        .mockResolvedValueOnce(buildReport("granted", initialHelper))
         .mockResolvedValueOnce(buildReport("granted", grantedHelper));
       vi.mocked(remoteInvokeApi.getCuaHelperStatus)
-        .mockResolvedValueOnce(initialHelper)
         .mockResolvedValueOnce(initialHelper)
         .mockResolvedValueOnce(initialHelper)
         .mockResolvedValueOnce(grantedHelper);
@@ -246,7 +357,7 @@ describe.each(["light", "dark"] as const)(
 
       expect(remoteInvokeApi.openAutomationPermission).toHaveBeenCalledWith(
         "automation",
-        "local",
+        "helper",
       );
 
       await act(async () => {
@@ -256,25 +367,13 @@ describe.each(["light", "dark"] as const)(
 
       expect(autoRow.textContent).toContain("Granted");
 
-      // Helper TCC card displays all 3 states and forwards helper Authorize clicks.
-      const helperAutoRow = document.body.querySelector(
-        '[data-testid="onboarding-helper-tcc-automation"]',
-      )!;
-      expect(helperAutoRow.textContent).toContain("Check");
-
-      const helperAuthBtn = document.body.querySelector<HTMLButtonElement>(
-        '[data-testid="onboarding-helper-authorize-automation"]',
-      )!;
-      await act(async () => {
-        helperAuthBtn.click();
-      });
-      await flushMicrotasks();
-
-      expect(remoteInvokeApi.openAutomationPermission).toHaveBeenLastCalledWith(
-        "automation",
-        "helper",
-      );
-      expect(helperAutoRow.textContent).toContain("Granted");
+      expect(
+        document.body.querySelectorAll(
+          '[data-testid^="onboarding-permission-item-"]',
+        ),
+      ).toHaveLength(3);
+      expect(document.body.textContent).not.toContain("iTerm.app");
+      expect(remoteInvokeApi.openAutomationPermission).toHaveBeenCalledTimes(1);
     });
 
     it("shows Local Coding Agents MCP section and one-click registration inside onboarding modal", async () => {

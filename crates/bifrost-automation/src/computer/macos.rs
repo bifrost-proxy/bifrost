@@ -1,3 +1,7 @@
+mod ax_tree;
+use ax_tree::{ax_element_doc_text, find_document_text_in_tree, walk_ax};
+mod chromium;
+
 use std::collections::HashSet;
 use std::ffi::c_void;
 use std::hash::{Hash, Hasher};
@@ -48,7 +52,7 @@ pub(crate) struct CGSize {
 }
 
 #[repr(C)]
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 struct CFRangeC {
     location: isize,
     length: isize,
@@ -117,6 +121,26 @@ impl MacOsComputerBackend {
             ax_handles: Mutex::new(Vec::new()),
             active_drag: Mutex::new(None),
             held_keys: Mutex::new(Vec::new()),
+        }
+    }
+
+    // Never retry timeouts, stale references, or permission failures as
+    // physical clicks. Only explicit "unsupported" results permit fallback.
+    fn press_result(rc: i32) -> Result<bool> {
+        match rc {
+            0 => Ok(true),
+            -25206 | -25208 => Ok(false),
+            _ => {
+                let (code, label, hint, retryable) = classify_macos_ax_error(rc);
+                Err(AutomationError::coded(
+                    code,
+                    "computer_use",
+                    format!("AXPress failed ({label}, AXError={rc})"),
+                    hint,
+                    retryable,
+                    None,
+                ))
+            }
         }
     }
 
@@ -319,12 +343,20 @@ extern "C" {
     ) -> CGEventRef;
     fn CGEventSetFlags(event: CGEventRef, flags: u64);
     fn CGEventSetIntegerValueField(event: CGEventRef, field: u32, value: i64);
+    fn CGEventPostToPid(pid: i32, event: CGEventRef);
+    fn CGEventSetLocation(event: CGEventRef, location: CGPoint);
     fn CGEventPost(tap: u32, event: CGEventRef);
 }
 
 #[link(name = "ApplicationServices", kind = "framework")]
 extern "C" {
     pub(crate) fn AXUIElementCreateApplication(pid: i32) -> AXUIElementRef;
+    fn AXUIElementCopyElementAtPosition(
+        app: AXUIElementRef,
+        x: f32,
+        y: f32,
+        element: *mut AXUIElementRef,
+    ) -> i32;
     fn AXUIElementCreateSystemWide() -> AXUIElementRef;
     fn AXUIElementCopyAttributeValue(
         element: AXUIElementRef,
@@ -408,6 +440,25 @@ fn ax_extract_value<T: Default>(element: AXUIElementRef, attr: &str, value_type:
     ok.then_some(out)
 }
 
+fn ax_set_range(element: AXUIElementRef, range: CFRangeC) -> i32 {
+    // SAFETY: Creates owned AXValueRef for CFRange, sets AXSelectedTextRange, and releases it.
+    unsafe {
+        let ax_val = AXValueCreate(K_AX_VALUE_CFRANGE_TYPE, (&range as *const CFRangeC).cast());
+        if ax_val.is_null() {
+            -25200
+        } else {
+            let attr = CFString::new("AXSelectedTextRange");
+            let rc = AXUIElementSetAttributeValue(
+                element,
+                attr.as_concrete_TypeRef() as CFTypeRef,
+                ax_val as CFTypeRef,
+            );
+            CFRelease(ax_val.cast());
+            rc
+        }
+    }
+}
+
 pub(crate) fn ax_bounds(element: AXUIElementRef) -> Option<AxRect> {
     let pt: CGPoint = ax_extract_value(element, "AXPosition", K_AX_VALUE_CGPOINT_TYPE)?;
     let sz: CGSize = ax_extract_value(element, "AXSize", K_AX_VALUE_CGSIZE_TYPE)?;
@@ -457,57 +508,6 @@ pub(crate) fn ax_perform_str_action_rc(element: AXUIElementRef, action: &str) ->
     unsafe { AXUIElementPerformAction(element, cf_action.as_concrete_TypeRef() as CFTypeRef) }
 }
 
-fn ax_element_doc_text(element: AXUIElementRef, max_chars: usize) -> Option<String> {
-    ax_string_attr(element, "AXValue")
-        .and_then(|s| truncate_document_text(&s, max_chars))
-        .or_else(|| {
-            ax_string_attr(element, "AXDocument")
-                .and_then(|s| truncate_document_text(&s, max_chars))
-        })
-}
-
-fn find_document_text_in_tree(
-    element: AXUIElementRef,
-    depth: usize,
-    visited: &mut usize,
-    visited_refs: &mut HashSet<OwnedAxRef>,
-    max_chars: usize,
-) -> Option<String> {
-    if element.is_null() || depth > 10 || *visited >= 400 {
-        return None;
-    }
-    // SAFETY: Retaining valid non-null AXUIElementRef to break cyclic AX trees (e.g. Chromium).
-    if !visited_refs.insert(unsafe { OwnedAxRef::retain(element) }) {
-        return None;
-    }
-    *visited += 1;
-    if let Some(role) = ax_string_attr(element, "AXRole") {
-        if depth > 0 && role == "AXApplication" {
-            return None;
-        }
-        if matches!(role.as_str(), "AXTextArea" | "AXWebArea") {
-            if let Some(text) = ax_element_doc_text(element, max_chars) {
-                return Some(text);
-            }
-        }
-    }
-    let children_raw = ax_copy_attr(element, "AXChildren")?;
-    // SAFETY: Owned CFArray of AXUIElementRef children.
-    let children: CFArray<CFType> = unsafe { CFArray::wrap_under_create_rule(children_raw.cast()) };
-    for child in children.iter() {
-        if let Some(found) = find_document_text_in_tree(
-            child.as_CFTypeRef() as AXUIElementRef,
-            depth + 1,
-            visited,
-            visited_refs,
-            max_chars,
-        ) {
-            return Some(found);
-        }
-    }
-    None
-}
-
 struct AxWalkState {
     max_depth: usize,
     max_nodes: usize,
@@ -519,136 +519,6 @@ struct AxWalkState {
     truncated_by_nodes: bool,
     truncated_by_depth: bool,
     omitted_nodes: usize,
-}
-
-fn non_empty(s: &Option<String>) -> bool {
-    s.as_deref().is_some_and(|v| !v.trim().is_empty())
-}
-
-fn walk_ax(element: AXUIElementRef, depth: usize, state: &mut AxWalkState) {
-    if element.is_null() {
-        return;
-    }
-    if depth > state.max_depth {
-        state.truncated_by_depth = true;
-        state.omitted_nodes = state.omitted_nodes.saturating_add(1);
-        return;
-    }
-    if state.elements.len() >= state.max_nodes {
-        state.truncated_by_nodes = true;
-        state.omitted_nodes = state.omitted_nodes.saturating_add(1);
-        return;
-    }
-    // SAFETY: Retain element inside `visited` (keyed by CFHash + CFEqual) to prevent cyclic
-    // or self-referential AXChildren loops (such as Chromium/Edge AXApplication self-loops).
-    if !state.visited.insert(unsafe { OwnedAxRef::retain(element) }) {
-        return;
-    }
-
-    let role = ax_string_attr(element, "AXRole").unwrap_or_else(|| "AXUnknown".to_string());
-    // Chromium/Edge can expose nested AXApplication proxies inside AXChildren even when their
-    // underlying CF references differ; an AXApplication is only valid as the depth-0 root.
-    if depth > 0 && role == "AXApplication" {
-        return;
-    }
-    let is_app_root = depth == 0 && role == "AXApplication";
-    let subrole = ax_string_attr(element, "AXSubrole");
-    let title = ax_string_attr(element, "AXTitle");
-    let desc = ax_string_attr(element, "AXDescription");
-    let value = ax_string_attr(element, "AXValue");
-    let placeholder = ax_string_attr(element, "AXPlaceholderValue");
-    let selected_text = ax_string_attr(element, "AXSelectedText");
-    let mut focused = ax_bool_attr(element, "AXFocused").unwrap_or(false);
-    let disabled = ax_bool_attr(element, "AXEnabled").is_some_and(|e| !e);
-    let selected = ax_bool_attr(element, "AXSelected").unwrap_or(false);
-    let expanded = ax_bool_attr(element, "AXExpanded");
-    let name = title.or_else(|| desc.clone());
-    let actions = ax_actions(element);
-    let bounds = ax_bounds(element);
-
-    let matches_focused_root = state
-        .focused_ref
-        .is_some_and(|f| unsafe { CFEqual(element.cast(), f) != 0 });
-    if matches_focused_root {
-        focused = true;
-    }
-
-    let interesting = focused
-        || !actions.is_empty()
-        || non_empty(&name)
-        || non_empty(&value)
-        || non_empty(&placeholder)
-        || non_empty(&selected_text)
-        || depth <= 1;
-
-    if interesting {
-        let index = state.elements.len() + 1;
-        if (matches_focused_root || focused) && state.focused_index.is_none() {
-            state.focused_index = Some(index);
-        }
-        // SAFETY: Retaining valid non-null AXUIElementRef for native AX actions.
-        state.handles.push(unsafe { OwnedAxRef::retain(element) });
-        state.elements.push(AxElement {
-            index,
-            depth,
-            role,
-            subrole,
-            name,
-            value,
-            placeholder,
-            description: desc,
-            focused,
-            disabled,
-            selected,
-            expanded,
-            selected_text,
-            actions,
-            bounds,
-            backend_id: None,
-            frame_id: None,
-        });
-    }
-
-    if let Some(children_raw) = ax_copy_attr(element, "AXChildren") {
-        // SAFETY: Owned CFArray of AXUIElementRef.
-        let children: CFArray<CFType> =
-            unsafe { CFArray::wrap_under_create_rule(children_raw.cast()) };
-        if !children.is_empty() {
-            if depth >= state.max_depth {
-                state.truncated_by_depth = true;
-                state.omitted_nodes = state.omitted_nodes.saturating_add(children.len() as usize);
-                return;
-            }
-            for (idx, child) in children.iter().enumerate() {
-                if state.elements.len() >= state.max_nodes {
-                    state.truncated_by_nodes = true;
-                    state.omitted_nodes = state
-                        .omitted_nodes
-                        .saturating_add((children.len() as usize).saturating_sub(idx));
-                    break;
-                }
-                walk_ax(child.as_CFTypeRef() as AXUIElementRef, depth + 1, state);
-            }
-        }
-    }
-    if is_app_root && state.elements.len() < state.max_nodes && depth < state.max_depth {
-        if let Some(windows_raw) = ax_copy_attr(element, "AXWindows") {
-            // SAFETY: Owned CFArray of AXUIElementRef windows; visited set deduplicates any
-            // windows already traversed via AXChildren.
-            let windows: CFArray<CFType> =
-                unsafe { CFArray::wrap_under_create_rule(windows_raw.cast()) };
-            for (idx, win) in windows.iter().enumerate() {
-                if state.elements.len() >= state.max_nodes {
-                    state.truncated_by_nodes = true;
-                    state.omitted_nodes = state
-                        .omitted_nodes
-                        .saturating_add((windows.len() as usize).saturating_sub(idx));
-                    break;
-                }
-                walk_ax(win.as_CFTypeRef() as AXUIElementRef, depth + 1, state);
-            }
-        }
-    }
 }
 
 pub(crate) fn modifier_flags_from_modifiers(m: Modifiers) -> u64 {
@@ -676,7 +546,11 @@ fn post_and_release(event: CGEventRef) -> Result<()> {
     }
     // SAFETY: Non-null CGEventRef created by CoreGraphics, posted then released once.
     unsafe {
-        CGEventPost(K_CG_HID_EVENT_TAP, event);
+        if let Some(pid) = super::window_target::destination() {
+            CGEventPostToPid(pid, event);
+        } else {
+            CGEventPost(K_CG_HID_EVENT_TAP, event);
+        }
         CFRelease(event.cast());
     }
     Ok(())
@@ -739,7 +613,10 @@ impl ComputerBackend for MacOsComputerBackend {
     }
 
     fn list_windows(&self) -> Result<Vec<WindowSummary>> {
-        macos_capture::list_on_screen_windows_checked()
+        let mut windows = macos_capture::list_on_screen_windows_checked()?;
+        // Window-scoped markers are normal-level, click-through windows.
+        windows.retain(|w| w.pid != std::process::id());
+        Ok(windows)
     }
 
     fn frontmost_app(&self) -> Result<Option<AppSummary>> {
@@ -969,12 +846,29 @@ impl ComputerBackend for MacOsComputerBackend {
         })
     }
 
+    // A plain coordinate click can often be delivered directly to an AX control.
+    // Never retry an ambiguous timeout: the target may already have acted.
+    fn ax_press_at(&self, pid: i32, x: f64, y: f64) -> Result<bool> {
+        require_accessibility()?;
+        // SAFETY: OwnedAxRef releases both Create/Copy results, including early returns.
+        let app = OwnedAxRef(unsafe { AXUIElementCreateApplication(pid) });
+        let mut raw = std::ptr::null_mut();
+        if app.0.is_null()
+            || unsafe { AXUIElementCopyElementAtPosition(app.0, x as f32, y as f32, &mut raw) } != 0
+            || raw.is_null()
+        {
+            return Ok(false);
+        }
+        let element = OwnedAxRef(raw);
+        Self::press_result(ax_perform_str_action_rc(element.0, "AXPress"))
+    }
+
     fn ax_press(&self, element_index: usize) -> Result<bool> {
         require_accessibility()?;
         let Some(handle) = self.get_retained_handle(element_index) else {
             return Ok(false);
         };
-        Ok(ax_perform_str_action_rc(handle.0, "AXPress") == 0)
+        Self::press_result(ax_perform_str_action_rc(handle.0, "AXPress"))
     }
 
     fn ax_perform_action(&self, element_index: usize, action: &str) -> Result<bool> {
@@ -1093,22 +987,7 @@ impl ComputerBackend for MacOsComputerBackend {
             location: loc as isize,
             length: len as isize,
         };
-        // SAFETY: Creates owned AXValueRef for CFRange, sets AXSelectedTextRange, and releases it.
-        let rc = unsafe {
-            let ax_val = AXValueCreate(K_AX_VALUE_CFRANGE_TYPE, (&range as *const CFRangeC).cast());
-            if ax_val.is_null() {
-                -25200
-            } else {
-                let attr = CFString::new("AXSelectedTextRange");
-                let rc = AXUIElementSetAttributeValue(
-                    handle.0,
-                    attr.as_concrete_TypeRef() as CFTypeRef,
-                    ax_val as CFTypeRef,
-                );
-                CFRelease(ax_val.cast());
-                rc
-            }
-        };
+        let rc = ax_set_range(handle.0, range);
         if rc == 0 {
             return Ok(true);
         }
@@ -1245,6 +1124,12 @@ impl ComputerBackend for MacOsComputerBackend {
 
     fn type_text(&self, text: &str) -> Result<()> {
         require_accessibility()?;
+        if let Some((pid, window)) = super::window_target::chromium_target() {
+            if chromium::insert(pid, window, text)? {
+                return Ok(());
+            }
+            chromium::ensure_foreground(pid, window)?;
+        }
         for ch in text.chars() {
             let mut buf = [0u16; 2];
             let units = ch.encode_utf16(&mut buf);
@@ -1271,6 +1156,9 @@ impl ComputerBackend for MacOsComputerBackend {
                 chord.dom_key
             ))
         })?;
+        if let Some((pid, window)) = super::window_target::chromium_target() {
+            chromium::ensure_foreground(pid, window)?;
+        }
         let flags = modifier_flags_from_modifiers(chord.modifiers);
         if matches!(action, KeyAction::Press | KeyAction::Down) {
             post_key_event(keycode, true, flags, None)?;
@@ -1318,6 +1206,12 @@ impl ComputerBackend for MacOsComputerBackend {
             ScrollDirection::Right => (0, -delta),
         };
         let ev = unsafe { CGEventCreateScrollWheelEvent(std::ptr::null_mut(), cg_unit, 2, v, h) };
+        if let (Some(px), Some(py)) = (x, y) {
+            if !ev.is_null() {
+                // A process-directed mouse move does not relocate the physical pointer.
+                unsafe { CGEventSetLocation(ev, CGPoint { x: px, y: py }) };
+            }
+        }
         post_and_release(ev)
     }
 
