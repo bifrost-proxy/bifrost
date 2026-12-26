@@ -11,7 +11,7 @@ Bifrost Remote Invoke 当前已支持只读诊断（`query.readonly`）、受控
 ### 用户目标验证清单
 
 - **必须实现**
-  1. **权限体检与启动引导**：检测 macOS TCC 系统权限（Accessibility 辅助功能、Screen Recording 屏幕录制、Automation 自动化）、识别运行载体（`Bifrost.app` vs 终端宿主）、检测已安装浏览器与 CDP 连接状态，提供一键打开系统隐私设置、启动向导弹窗/CLI 提示与 `bifrost remote setup` / `bifrost remote doctor`。
+  1. **权限体检与启动引导**：检测 macOS TCC 系统权限（Accessibility 辅助功能、Screen Recording 屏幕录制、Automation 自动化）、统一由 `Bifrost Computer Use.app` 请求和报告权限、检测已安装浏览器与 CDP 连接状态，提供一键打开系统隐私设置、启动向导弹窗/CLI 提示与 `bifrost remote setup` / `bifrost remote doctor`。
   2. **专用 Computer Use 引擎（`crates/bifrost-automation`）**：一期完整实现 macOS 原生能力（`AXUIElement` 窗口/元素无障碍树 + Diff、屏幕/窗口截图、`CGEvent` 点击/输入/快捷键/滚动/拖拽/粘贴 + App 黑白名单策略 + 紧急中止标记），Windows / Linux 提供完整 trait 骨架与明确平台提示。
   3. **专用 Browser Use 引擎（`crates/bifrost-automation`）**：一期基于原生 Rust WebSocket CDP 实现，支持接管已开启远程调试端口的 Chrome/Edge 以及拉起/复用 `~/.bifrost/browser-profile/` 持久化受管浏览器（可选继承 Bifrost 代理），支持 Tab 管理、导航、`Accessibility.getFullAXTree` 索引化与 Diff、截图、点击/输入/设值/按键/滚动、JS 执行与原始 CDP 发送。
   4. **Remote Invoke 正交权限与 E2E 执行链路**：在 `crates/bifrost-admin` 中扩展正交权限 `ComputerUseScope` / `BrowserUseScope`（`none | observe | control`）与 `CommandKind::ComputerUse` / `CommandKind::BrowserUse`，支持 Target 本地策略持久化、观测/控制分级鉴权、审计日志与 Admin API。
@@ -52,7 +52,7 @@ crates/bifrost-automation/src/
 │   ├── mod.rs             # ComputerBackend trait、ComputerService（策略+Diff+紧急停止+分发）
 │   ├── macos.rs           # macOS 原生实现（AXIsProcessTrusted、CGPreflightScreenCaptureAccess、CGEvent、AXUIElement、screencapture）
 │   ├── helper_protocol.rs # Bifrost Computer Use.app 安装/签名/启动/探测与本机受保护 JSON-RPC 桥接协议
-│   ├── macos_helper_app.rs# macOS Bifrost Computer Use.app 载体主循环（独立 TCC 身份 + 全屏发光接管边框与虚拟光标）
+│   ├── macos_helper_app.rs# macOS Bifrost Computer Use.app 载体主循环（独立 TCC 身份 + 目标窗口或全屏发光边框与虚拟光标）
 │   └── stub.rs            # Windows/Linux trait 骨架与明确平台提示
 ├── browser/
 │   ├── mod.rs             # BrowserService（受管浏览器启动/发现、Tab 会话、AX Diff 缓存、Origin 白名单）
@@ -80,12 +80,24 @@ crates/bifrost-automation/src/
 3. **Target 本地 Admin API（`/api/remote-invoke/automation/*`）**：
    - `GET /api/remote-invoke/automation/status`：返回系统权限体检报告（macOS 通过 `AXIsProcessTrusted`、`CGPreflightScreenCaptureAccess` 与 CoreServices `AEDeterminePermissionToAutomateTarget(..., com.apple.systemevents, askUserIfNeeded=false)` 实时探测三项 TCC 状态）、运行载体、Helper TCC 状态（含 `cua_helper.automation_permission`）、浏览器就绪状态、当前配置、每应用持久化审批快照（`approvals: { always, session, denied, pending }`）、是否应显示引导弹窗、紧急中止与接管状态。
    - `GET /api/remote-invoke/automation/config` / `PUT /api/remote-invoke/automation/config`：读写本机自动化策略（含 `browser_use.origin_policies` 与 `browser_use.download_dir`）与引导状态。
-   - `POST /api/remote-invoke/automation/permissions/open`：支持 `{ permission_id, target?: "local" | "helper" }`，在打开对应系统隐私设置页前触发对应 macOS 原生授权/注册（`accessibility` 调用 `AXIsProcessTrustedWithOptions({ kAXTrustedCheckOptionPrompt: true })`、`screen_recording` 调用 `CGRequestScreenCaptureAccess()` 并执行一次 1x1 `CGWindowListCreateImage` 探针后立即 `CGImageRelease` 以在 macOS 15/26 写入系统设置列表、`automation` 调用 `AEDeterminePermissionToAutomateTarget(..., askUserIfNeeded=true)` 并在 `-600 procNotFound` 时后台静默拉起 `com.apple.systemevents` 重试）；同时 `desktop/src-tauri/Info.plist` 声明 `NSAppleEventsUsageDescription` 与 `NSScreenCaptureUsageDescription` 供 Tauri v2 自动合入 `Bifrost.app/Contents/Info.plist`；当 `Bifrost Computer Use.app` 载体运行中时，默认打开设置还会先向载体最佳努力转发 `permissions.request` RPC，`target="helper"` 则直接转发 `permissions.open` RPC 到载体进程。
+   - macOS 的 CLI、桌面端、WebUI 和 `computer status` 共用运行中 Helper 的实时权限快照。辅助功能和屏幕录制都通过才就绪，自动化为可选权限。Helper 离线时显示启动引导，忽略启动时缓存的授权和宿主权限。宿主仍执行作用域、策略和审批检查，原生操作交给 Helper。
+   - `POST /api/remote-invoke/automation/permissions/open` 接受 `permission_id` 与可选的 `target`。macOS 将默认目标、旧版 `local` / `carrier` 和 `helper` 统一发给 Helper。已授权时只打开设置。点击缺失项的 `Authorize` 后，先在临时目录生成并签名新副本，通过认证 RPC 停止旧进程，替换数据目录下的受管副本并启动。启动失败时恢复旧文件。新进程复查后只请求仍缺失的所选项。`bifrost remote setup --open` 每次重装一次并逐项请求缺失权限。为避免临时签名变化后旧记录仍显示开启，新 Helper 在显式请求缺失项之前，通过 `tccutil reset` 仅移除 `com.bifrost.computer-use` 对应的 Accessibility 或 ScreenCapture 记录。重置按 bundle ID 生效，可能影响同 ID 的其他副本。已授权项、自动化、主程序及被动探测不重置，最终授权仍由用户确认。
+   - WebUI 提交 `background: true` 时，服务返回 HTTP 202 和 `request_id`。使用 `GET /api/remote-invoke/automation/permissions/result?request_id=…` 查询，同一数据目录中正在执行的相同操作共用任务，冲突操作返回 409。签名、Helper 启动与权限探测都在线程池运行。浏览器各标签页通过 Web Locks 共享两路待处理通知，其他标签只接收刷新信号并自行鉴权读取；不可用时使用定时查询，避免耗尽 HTTP 连接。
+   - 清除旧记录后，重新启动同一签名的 Helper，由新进程执行 `permissions.request`，不再次清除记录。首次请求仅显示系统确认框，不主动将设置页置顶。需要手动进入时，按钮切换为 `Open Settings`，发送 `settings_only: true`，只定位到隐私面板。确认框由系统管理，不能根据请求返回值推断用户是否允许。
+   - Helper 通过 `AXIsProcessTrustedWithOptions` 请求辅助功能，在后台请求录屏并合并同时等待的请求。设置页与引导弹窗共享 `ComputerUsePermissions` 和 `useAutomationPermissions`，请求后立即刷新、短轮询并在窗口聚焦或恢复可见时复查。打开设置不代表授权成功。用户主动请求缺失的录屏权限后，页面最多等待两分钟。若 macOS 在应用授权时退出 Helper，页面只会重新启动现有副本一次，不重装或再次重置。超时、未安装和只打开已有权限设置时不自动重启。
+   - 桌面发布脚本与 CLI 安装时，在签名前将主应用的 `assets/bifrost.icns` 写入 Helper 的 `Contents/Resources`，并在 `Info.plist` 设置 `CFBundleIconFile`，保留 `com.bifrost.computer-use` 标识。
+   - macOS 协作输入。传入精确应用名或 bundle ID 时，Helper 按可见窗口层序定位目标。目标窗口仅显示 2 pt 的可穿透浅蓝边线和 5 pt 柔光，不覆盖文字横幅、图标或虚拟指针。边线跟踪移动、关闭与 Esc 中止，15 秒无活动后隐藏。未指定目标时沿用桌面模式。
+   - 控件优先使用辅助功能操作，普通坐标点击尝试目标进程的 AX 命中测试。一般应用的按键、输入、悬停和滚动按 PID 投递，避免主动激活应用或移动系统指针。进程级按键由该应用的当前响应控件处理，系统不回报是否消费事件，不能确认时不重复发送。控件明确不支持点击或赋值时自动激活目标，拖拽、长按、显式禁用 AX、分段按键等使用前台模式，会占用系统输入。
+   - 在已识别的 Chrome、Chromium、Edge 和 Brave 窗口中，后台键盘事件可能被浏览器忽略。指定目标的 `type_text` 优先对当前窗口内聚焦的普通文本框按 UTF-16 选区写入，回读内容并恢复光标。控件不支持后台写入或请求 `press_key` 时，先确认目标进程已到前台且聚焦窗口匹配，再向该进程投递按键。窗口不匹配或写入结果不确定时报告错误，不重放。
+   - 管理接口转发到本机 Worker 时只使用固定环回 HTTP 地址，禁用重定向和本机根证书加载，避免频繁轮询同步读取系统钥匙串。远程 HTTPS 连接仍沿用原有信任配置。
+   - 宿主按作用域和应用策略检查后，将当前会话、长期批准和拒绝列表随已认证的 `cua.execute` 请求发往 Helper。Helper 用本次请求的审批结果复核目标，拒绝优先。若命中测试发现未审批的应用，支持 `live_approval` 的 Helper 在同一条连接中把实际应用名和标识发给宿主。宿主登记待审批项并按配置等待，只有收到明确许可且未急停时才能继续本次输入，拒绝、超时或断线均停止。请求之间共享窗口快照、速率限制和急停状态，审批快照不写盘。原生操作的读取超时在 15 秒通信预算上预留最长 15 秒连续点击、10 秒稳定等待和最多 60 秒审批等待。
+   - 后台 `mouse_move` 和 `hover` 按目标进程和窗口记录最近一次成功移动的逻辑坐标。首次相对移动以实体鼠标位置为起点，后续相对移动按窗口累加。省略坐标的后台滚动沿用该窗口上次移动或滚动的位置。浮层使用实际执行坐标，关闭窗口后在下一次后台移动时清理缓存，急停清理时清空。
+   - 主机通过 `abort.poll` 合并 Helper 的 Esc 中止状态，并写入计算机、浏览器与 REPL 共用的急停开关。浏览器操作前异步查询 Helper，无需等待管理页刷新。重置时要求在线 Helper 确认 `abort.reset`。批量操作在按键按下或开始拖拽后发生错误时，通过 `inputs.release` 让持有输入的进程清理。清理未获确认时保留各步结果并返回 `cleaned_up_inputs: false` 和 `cleanup_error`。
    - `POST /api/remote-invoke/automation/abort`：触发/重置紧急中止开关，立即阻断正在进行的远端操控。
    - `POST /api/remote-invoke/automation/approvals`：设置每应用审批决策（`{ "app": "<name|bundle_id>", "decision": "always" | "session" | "deny" | "clear" }`），并转发至 `approve_app` / `deny_app` / `clear_app_approval`，自动从 `approvals.pending` 清除待审条目。
    - `POST /api/remote-invoke/automation/computer` / `POST /api/remote-invoke/automation/browser`：供本机 WebUI 自检、本机 CLI `--local` 与 MCP 本地模式调用。
    - `POST /api/remote-invoke/automation/repl` / `GET /api/remote-invoke/automation/repl/docs`：执行持久化 JS REPL 会话与按需获取 REPL API 文档。
-   - `GET /api/remote-invoke/automation/helper/status` / `POST /api/remote-invoke/automation/helper/install` / `POST /api/remote-invoke/automation/helper/launch`：探测、一键安装签名并启动 macOS `Bifrost Computer Use.app` 载体（独立 TCC 身份 + 全屏发光接管边框与虚拟光标）。
+   - `GET /api/remote-invoke/automation/helper/status` / `POST /api/remote-invoke/automation/helper/install` / `POST /api/remote-invoke/automation/helper/launch`：探测、一键安装签名并启动 macOS `Bifrost Computer Use.app` 载体（独立 TCC 身份 + 目标窗口或全屏发光边框与虚拟光标）。
    - `GET /api/remote-invoke/automation/agents` / `POST /api/remote-invoke/automation/agents/register` / `POST /api/remote-invoke/automation/agents/uninstall`：探测本机已安装 Coding Agents（Codex、TraeX、TRAE IDE、TRAE CN、Claude Code、Cursor、OpenCode）的 Bifrost MCP 注册状态，并提供一键幂等注册与卸载。
    - `POST /api/remote-invoke/automation/extension/install` / `codex-compat` / `open-dir`：内置 MV3 本地扩展释放、Native Messaging Host 注册与 Codex 扩展协议兼容桥接管理。
 
@@ -165,9 +177,9 @@ crates/bifrost-automation/src/
 工具箱中的 `/automation` 和 `/remote-invoke` 是同级页面。Computer Use 与 Browser Use 是本机能力，无需登录 Sync 或启用 Remote Invoke 即可配置。远程调用仍受本机策略和调用方授权的双重限制。保留现有 `/api/remote-invoke/automation/*` 接口与存储格式。
 
 - `web/src/api/remoteInvoke.ts`：扩展 `ComputerUseScope`、`BrowserUseScope`、`PermissionTarget`、`AppApprovalsSnapshot`（含 `pending?: string[]`）、`BrowserOriginPolicy`、`ComputerUseConfig`、`BrowserUseConfig`（含 `origin_policies` 与 `download_dir`）、`AbortStatus`、`CuaHelperStatus`（含 `automation_permission`）、`AgentMcpStatus`、`AutomationReplRequest`、`AutomationStatusReport.approvals`、`AutomationStatusReport.local_agents` 与 `setAutomationAppApproval`、`openAutomationPermission(id, target?)`、`getCuaHelperStatus`、`installCuaHelperApp`、`launchCuaHelperApp`、`runAutomationRepl`、`getAutomationAgents`、`registerAutomationAgents`、`uninstallAutomationAgents` 等自动化 API。
-- `web/src/pages/Automation/index.tsx`：独立的 Computer Use & Browser Use 配置与权限体检面板（含接管态醒目告警横幅、**`Bifrost Computer Use.app` Helper (TCC + Overlay) 状态卡（展示 Accessibility / Screen Recording / Automation 三项 TCC 实时状态，运行中支持逐项转发授权）与一键 `Install & Launch Helper App` 按钮**、点击 `Authorize` 后立即刷新并短轮询（同时监听窗口回到焦点）自动收敛徽章到 `Granted` 且不覆盖未保存表单、**实时 `Pending App Approval Requests` 双主题警告卡片（支持一键 `Approve Always` / `Approve Session` / `Deny` 并即时刷新）**、在开启 `require_app_approval` 或 `takeover_active` 时每 4 秒静默轮询 `getAutomationStatus()` 不覆盖未保存表单、Esc 监听状态徽章、一键打开系统设置、刷新体检、紧急停止开关、App 放行/阻止列表、Per-App Approvals 管理卡片、速率限制/稳定等待/高危快捷键/按应用审批/物理 Esc 策略控件、受管浏览器启动与探测），严格遵守亮/暗双主题 Ant Design token 与 CSS 变量。
+- `web/src/pages/Automation/index.tsx`：独立的 Computer Use & Browser Use 配置与权限体检面板（含接管态醒目告警横幅、Helper 权限列表和安装启动按钮、点击 `Authorize` 后立即刷新并短轮询（同时监听窗口回到焦点）自动收敛徽章到 `Granted` 且不覆盖未保存表单、**实时 `Pending App Approval Requests` 双主题警告卡片（支持一键 `Approve Always` / `Approve Session` / `Deny` 并即时刷新）**、在开启 `require_app_approval` 或 `takeover_active` 时每 4 秒静默轮询 `getAutomationStatus()` 不覆盖未保存表单、Esc 监听状态徽章、一键打开系统设置、刷新体检、紧急停止开关、App 放行/阻止列表、Per-App Approvals 管理卡片、速率限制/稳定等待/高危快捷键/按应用审批/物理 Esc 策略控件、受管浏览器启动与探测），严格遵守亮/暗双主题 Ant Design token 与 CSS 变量。
 - `web/src/components/LocalAgentsMcpSection.tsx`：独立的 `Local Coding Agents (MCP)` 状态与一键 `Register to Local Agents` 组件（同时嵌入 `AutomationPanel` 与 `AutomationOnboardingModal`），展示已探测本机 Agent 的 MCP 注册状态与配置路径，支持全量一键注册与单 Agent 注册/移除，严格使用 Ant Design token 兼容亮/暗双主题并配齐双主题 Vitest 单元测试。
-- `web/src/components/AutomationOnboardingModal.tsx`：首次启动/权限未就绪时的非阻塞引导弹窗，在 Step 1 中内置 **`Bifrost Computer Use.app` Helper (TCC + Overlay)** 状态行（含 Accessibility / Screen Recording / Automation 三项 TCC 状态与运行态逐项授权转发）与一键安装启动按钮，并集成 `LocalAgentsMcpSection` 支持一键注册本机 Agent MCP，支持点击 `Authorize` 后立即刷新并短轮询自动更新状态、暂不提醒/不再提示，严格双主题兼容。
+- `web/src/components/AutomationOnboardingModal.tsx` 在引导第一步复用同一份 Helper 体检与授权组件，支持暂不提醒、不再提示和本机 Agent MCP 注册。
 - `web/src/pages/Settings/tabs/RemoteInvokeTab.tsx` 与配对审批组件：仅在配对审批和 Grant 编辑时配置各调用方的 `computer_use` 与 `browser_use` 访问级别。Remote Invoke 通过链接引导用户前往独立配置页。
 
 ### 2.6 P2 延期规划（明确边界）
@@ -176,7 +188,7 @@ crates/bifrost-automation/src/
 
 1. **Windows / Linux 原生 Computer Use 后端**：当前保留 `ComputerBackend` trait 抽象与 `stub.rs` 明确平台错误提示，后续分别基于 Windows UI Automation + `SendInput` 与 Linux AT-SPI2 + X11/Wayland 补齐原生实现。
 
-> 注：macOS 独立签名 `Bifrost Computer Use.app` TCC 载体 + 全屏发光接管边框/虚拟光标覆盖层，以及持久化跨调用 QuickJS JavaScript REPL（支持 `computer.*` + `browser.*` + `emitImage()` + MCP `--mode repl`）已在本期完成落地。
+> 注：macOS 独立签名 `Bifrost Computer Use.app` TCC 载体 + 目标窗口或全屏发光边框/虚拟光标覆盖层，以及持久化跨调用 QuickJS JavaScript REPL（支持 `computer.*` + `browser.*` + `emitImage()` + MCP `--mode repl`）已在本期完成落地。
 
 ---
 

@@ -10,6 +10,7 @@ async function fulfillJson(route: Route, body: unknown) {
 
 async function mockRedesignApis(page: Page, options?: { syncEnabled?: boolean }) {
   const syncEnabled = options?.syncEnabled ?? false;
+  let helperAccessibility = false;
   await page.route("**/_bifrost/api/**", async (route) => {
     const url = new URL(route.request().url());
     const apiPath = url.pathname.replace(/^\/_bifrost\/api/, "");
@@ -288,11 +289,22 @@ async function mockRedesignApis(page: Page, options?: { syncEnabled?: boolean })
       });
       return;
     }
+    if (apiPath === "/remote-invoke/automation/permissions/open") {
+      const request = route.request().postDataJSON();
+      helperAccessibility =
+        request.target === "helper" && request.permission_id === "accessibility";
+      await fulfillJson(route, {
+        ...request,
+        success: helperAccessibility,
+        opened_url: "x-apple.systempreferences:",
+      });
+      return;
+    }
     if (apiPath === "/remote-invoke/automation/status") {
       await fulfillJson(route, {
         permissions: {
           platform: "macos",
-          carrier: { kind: "desktop_app", display_name: "Bifrost", executable_path: "/usr/local/bin/bifrost" },
+          carrier: { kind: "desktop_app", display_name: "Bifrost.app", executable_path: "/usr/local/bin/bifrost" },
           computer_use_supported: true,
           computer_use_ready: false,
           items: [],
@@ -305,7 +317,18 @@ async function mockRedesignApis(page: Page, options?: { syncEnabled?: boolean })
         },
         abort: { aborted: false },
         approvals: { always: [], session: [], denied: [], pending: [] },
-        cua_helper: { installed: false, app_path: "", bundle_id: "", signed: false, running: false, pid: null, accessibility_trusted: false, screen_recording_granted: false, automation_permission: "unknown", overlay_available: false },
+        cua_helper: {
+          installed: true,
+          app_path: "Bifrost Computer Use.app",
+          bundle_id: "com.bifrost.computer-use",
+          signed: true,
+          running: true,
+          pid: helperAccessibility ? 102 : 101,
+          accessibility_trusted: helperAccessibility,
+          screen_recording_granted: true,
+          automation_permission: "unknown",
+          overlay_available: true,
+        },
         local_agents: [],
         should_prompt_onboarding: false,
       });
@@ -488,6 +511,8 @@ for (const colorScheme of ["light", "dark"] as const) {
   test(`local automation is independent of Remote Invoke (${colorScheme})`, async ({
     page,
   }) => {
+    // Keep physical device discovery from opening a certificate prompt over the test.
+    await page.routeWebSocket("**/_bifrost/api/push**", () => {});
     await mockRedesignApis(page, { syncEnabled: false });
     await page.emulateMedia({ colorScheme });
     await page.setViewportSize({ width: 1440, height: 900 });
@@ -518,6 +543,17 @@ for (const colorScheme of ["light", "dark"] as const) {
     ).toBeVisible();
     await expect(page.getByTestId("settings-remote-invoke-tab")).toHaveCount(0);
     await panel.getByPlaceholder("e.g. Safari, com.google.*").fill("Safari");
+    await expect(panel).not.toContainText("Bifrost.app");
+    await expect(panel.getByText("Bifrost Computer Use.app")).toHaveCount(1);
+    await expect(panel.getByTestId(/^automation-permission-item-/)).toHaveCount(3);
+    await expect(panel.getByTestId("automation-authorize-screen_recording")).toHaveText(
+      "Open Settings",
+    );
+    const access = panel.getByTestId("automation-authorize-accessibility");
+    await expect(access).toHaveText("Authorize");
+    await access.click();
+    await expect(access).toHaveText("Open Settings");
+    await expect(panel).toContainText("Permissions Ready");
     await panel
       .getByPlaceholder("http://127.0.0.1:9222")
       .fill("http://localhost:9223");

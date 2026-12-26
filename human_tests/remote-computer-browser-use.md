@@ -32,7 +32,7 @@
   1. 执行 `BIFROST_DATA_DIR=./.bifrost-human-test-automation ./target/debug/bifrost remote doctor`
   2. 执行 `BIFROST_DATA_DIR=./.bifrost-human-test-automation ./target/debug/bifrost remote doctor --json`
 - **预期结果**：
-  - 文本输出包含 `Bifrost Remote Automation Doctor`、当前平台、运行载体（`cli_terminal` 或 `desktop_app`）、Computer Use 权限项与 Browser Use (CDP) 区块。
+  - 文本输出包含 `Bifrost Remote Automation Doctor`、当前平台、授权对象（macOS 为 `Bifrost Computer Use.app`）、Computer Use 权限项与 Browser Use (CDP) 区块。
   - JSON 输出为合法 JSON，包含 `permissions.platform`、`permissions.carrier`、`permissions.items`、`browser.endpoint`、`browser.installed_browsers`、`should_prompt_onboarding` 字段。
 
 ### TC-RCB-02：权限引导与配置持久化（`bifrost remote setup`）
@@ -285,26 +285,6 @@
   - 全部 25+ 组故障注入与黑箱探测用例 100% 通过；所有 CLI/MCP/Admin/Relay 错误均以紧凑结构化 JSON 透传（含稳定 `error_code` 与 `hint`，无 `Error: Config error:` 双重包装），且单轮会话回包 Token 较改造前大幅瘦身。
 
 
-### TC-RCB-17：macOS Automation / Accessibility TCC 实时探测、Helper 权限状态暴露与 WebUI 授权后自动刷新回归
-- **原 Bug 复现背景**：
-  - `probe_permissions()` 此前对 macOS `automation` 固定返回 `PermissionState::Unknown`，即使用户已授权也持续展示黄色 `Check` 徽章。
-  - `open_system_permission_settings("automation")` / `("accessibility")` 此前只打开系统设置 URL，未先调用 `AEDeterminePermissionToAutomateTarget(..., askUserIfNeeded=true)` 或 `AXIsProcessTrustedWithOptions({ kAXTrustedCheckOptionPrompt: true })`，导致应用不出现在系统设置 → 隐私与安全性 → 自动化列表中；WebUI 点击 `Authorize` 后也不会自动刷新/轮询状态。
-- **操作步骤**：
-  1. 校验 `desktop/src-tauri/Info.plist`（`plutil -lint desktop/src-tauri/Info.plist`）包含 `NSAppleEventsUsageDescription` 与 `NSScreenCaptureUsageDescription`，确保 Tauri v2 打包 `Bifrost.app` 时自动合入 TCC 描述。
-  2. 在隔离临时数据目录执行 `BIFROST_DATA_DIR=./.bifrost-human-test-automation ./target/debug/bifrost remote doctor --json`，检查 `permissions.items` 中 `id == "automation"` 的 `state` 字段以及 `cua_helper.automation_permission` 字段。
-  3. 使用隔离临时数据目录与空闲端口（非 9900，启用 `BIFROST_DISABLE_TRAY=1 BIFROST_SYNC_DISABLE_AUTO_LOGIN_PROMPT=1 BIFROST_DISABLE_AUTOMATION_PROMPT=1 BIFROST_AUTOMATION_DRY_RUN_OPEN=1 --no-system-proxy`）启动临时 Bifrost 实例，依次调用：
-     - `GET /_bifrost/api/remote-invoke/automation/status`
-     - `GET /_bifrost/api/remote-invoke/automation/helper/status`
-     - `POST /_bifrost/api/remote-invoke/automation/permissions/open`（依次传入 `{"permission_id":"automation"}`、`{"permission_id":"screen_recording"}`、`{"permission_id":"accessibility","target":"local"}`、`{"permission_id":"automation","target":"helper"}` 与 `{"permission_id":"automation","target":"invalid"}`，并在运行模拟 Helper 时确认默认请求自动先向 Helper 转发 `permissions.request`、显式 `target: "helper"` 转发 `permissions.open`）
-  4. 验证前端 `AutomationPanel` 与 `AutomationOnboardingModal` 在亮色（Light）与暗色（Dark）双主题下的渲染与交互：
-     - 点击 `Authorize` 后立即刷新并在未立即授权时按有界短轮询自动收敛徽章到 `Granted` 后提前停止轮询，不覆盖未保存表单。
-     - Helper 卡片清晰展示 `Accessibility`、`Screen Recording`、`Automation` 三项 TCC 状态，并在 Helper 运行时支持点击各行 `Authorize` 转发 `target: "helper"` 请求。
-- **预期结果**：
-  - `desktop/src-tauri/Info.plist` 通过 plist 语法校验并完整声明两项 macOS TCC 用途说明。
-  - macOS 下 `bifrost remote doctor --json` 与 `GET /automation/status` 返回真实 `AEDeterminePermissionToAutomateTarget` 探测结果（System Events 运行且已授权时返回 `"granted"`，未运行时被动探测返回 `"unknown"` 不误拉起进程），且 `GET /automation/helper/status` 与 `cua_helper` 包含 `automation_permission` 字段；Screen Recording 授权路径执行 `CGRequestScreenCaptureAccess` + 1x1 `CGWindowListCreateImage` 探针后立即释放图像。
-  - `POST /permissions/open` 对 `local` 返回 HTTP 200（含 `target: "local"` 与对应 `opened_url`，运行中 Helper 自动收到 `permissions.request`），对未运行 Helper 时的 `target: "helper"` 返回 HTTP 404（运行中时转发 `permissions.open` 并返回 200），对非法 `target` 返回 HTTP 400。
-  - WebUI 亮/暗双主题均由 Ant Design token 驱动，无硬编码色值，点击 `Authorize` 后徽章自动收敛且 Helper 三项 TCC 状态及转发交互全部正常。
-
 ### TC-RCB-18：Browser Use CodexCompat 协议修复与全量 BUA 工具回归验证
 - **原 Bug 复现背景**：
   - 旧版 CodexCompat 协议实现在 `attach` 中误传 `networkPolicy: { "rules": [] }`（应为 `{ "constraints": [] }`）且吞掉 `attach` 失败错误导致后续 `executeCdp` 全报 `Debugger unattached`；`executeCdp` 与 `activateTab` 误传 `params`（应为 `commandParams`）；既有用户标签页未先调用 `claimUserTab`；`closeTab` 误发 `finalizeTabs { tabIds }`（单标签页关闭应发 `executeCdp("Page.close", commandParams: {})`，`finalizeTabs` 应传 `keep` 数组并轮换 `turn_id`）；`open_tab` 未对 `createTab` 返回的 `about:blank` 导航；未解析 Codex `onCDPEvent` 通知；未回复独立模式心跳 `ping`；扩展通道下 `scroll` 触发 10s `mouseWheel` 超时、`upload_file` 触发 `-32000 Not allowed`。
@@ -381,3 +361,31 @@
 
 1. 终止本次测试派生的临时 Bifrost 实例、临时本地 HTML 服务和临时 Chromium 进程（仅按记录 PID 清理，严禁 `pkill -f bifrost`）。
 2. 删除临时目录 `./.bifrost-human-test-automation`。
+
+### TC-RCB-21：macOS Helper 单一授权、状态刷新、重装与图标回归
+
+仅使用临时数据目录与隔离端口。真实用户的 Helper 只读检查，无需改变本机授权。重装和模拟授权使用独立测试进程。
+
+1. 以独立的 macOS 应用包启动本地服务，从工具箱打开 Computer Use & Browser Use。未连接 Helper 时只提供安装或启动入口，不显示主应用授权。运行 `bifrost remote doctor` 和 `bifrost remote doctor --json`，核对 TC-RCB-01 的字段。
+2. 在临时目录中只读连接运行中的 Helper。比对 CLI、`GET /_bifrost/api/remote-invoke/automation/status` 和浏览器中的三项权限。仅出现一组 Helper 权限，部分授权时每行状态与实时探测一致，辅助功能与屏幕录制均授权后才显示就绪。
+3. 在另一隔离目录启动 CLI 服务，使用带令牌的模拟 Helper 和拦截系统打开操作的测试启动器。初始只缺辅助功能。点已授权录屏的 `Open Settings`，确认 PID 不变。点辅助功能的 `Authorize`，确认旧进程退出、旧包标记文件消失，新进程只收到辅助功能请求。模拟授权后页面自动变为就绪，且没有主程序授权入口。
+4. 对相同测试启动器执行 `bifrost remote setup --open --json`，将测试启动器切换为新进程只缺屏幕录制。验证只替换一次，且只请求缺失项。
+5. 对 CLI 安装包与 `scripts/package-cua-helper-app.sh` 生成的包运行 `plutil -lint`、`codesign --verify --deep --strict`。按 `CFBundleIconFile` 取出资源，与 `assets/bifrost.icns` 和主应用图标逐字节比较。确认包标识为 `com.bifrost.computer-use`。
+
+6. 使用 `reset_is_scoped_to_the_requested_missing_helper_service` 的临时工具记录参数，验证缺失授权只重置 `com.bifrost.computer-use` 的指定项，已授权、自动化和 dry run 均不重置。经用户同意才在真机移除指定旧记录，再由用户在设置开启。确认另一个权限与主程序权限不受影响。
+
+7. 在临时实例请求缺失的录屏权限。让测试进程在接受请求后模拟 macOS 退出，确认授权页只调用一次 launch，恢复的进程就绪且无重复安装、重置或授权。对已授权的 Open Settings、启动错误和等待超时分别验证没有反复拉起。
+
+8. 用独立目录、单个 Tokio 工作线程及环回端口启动 CLI。测试 Helper 仅模拟 RPC，记录重置请求并要求换进程后再请求录屏，等待 5 秒后应答并退出。用同一 Chromium 上下文依次打开四个管理页，确认总共两条待处理通知连接，每次管理接口均返回 200。授权应立即返回 202，重复请求共用任务，冲突请求返回 409。并发查询两类状态并连续转发本地 HTTP 请求和刷新管理页，均不应超时。检查授权只清理一次，使用新进程请求一次，系统设置未额外弹出。单独验证“打开设置”仅导航、不重置，以及界面能从权限变更引起的退出中恢复。不要改动真实系统授权或代理设置。
+9. 在 macOS 上保持上述 5 秒慢授权，在单线程 CLI 上并发请求 6 次自动化状态，持续检查代理转发和管理接口各 36 次。用 sample 仅采样此测试进程，确认管理转发路径没有同步加载系统信任证书，且授权任务及时返回 202。
+
+### TC-RCB-22：macOS 协作输入与目标窗口标识
+
+1. 在已登录的 macOS 上执行 `BIFROST_TEST_MACOS_OVERLAY=1 cargo test -p bifrost-cli --test macos_window_overlay`。确认独立 AppKit 窗口仅有 2 pt 可穿透的细发光边缘，关闭按钮、标题与内容可见，没有横幅、图标或额外指针。移动后标识跟随，窗口切到前台后光边仍可见，窗口关闭后标识消失。无操作 15 秒或按 Esc 应结束标识。
+2. 使用临时目录启动 CLI 与已授权的本次构建 Helper。准备带输入框和按钮的测试应用，另开空白前台窗口，记录前台 PID 和光标。用 `computer state --app <测试应用> --disable-diff` 获取控件，按相同 app 分别执行 `set-value`、`type-text`、`click --element-index <按钮索引>` 及普通坐标点击。确认测试应用内容和按钮回调、标识仅在目标窗口上、前台保持、光标未被移动，空白窗口未收到输入。
+3. 对同一测试应用用 `--no-ax-press` 或不支持 AXPress 的控件验证自动前台回退，确认只触发一次。重复 `targeted_input_activates_only_for_unsupported_controls` 验证后台路径不激活应用，失败回退只激活一次。对过期窗口 ID 请求应返回错误。锁屏时禁止发送真实输入，解锁并核对 Helper 授权后再验证。
+4. Chrome 后台输入回归。macOS 登录且终端具有辅助功能和录屏权限时，用独立临时用户目录通过 `open -gn -a "<Google Chrome for Testing.app 路径>" --args --user-data-dir="<临时目录>" --no-first-run --no-default-browser-check --force-renderer-accessibility --app="file://$PWD/crates/bifrost-cli/tests/fixtures/chromium-typing.html"` 打开测试页。保持其他应用在前台，执行 `BIFROST_TEST_CHROMIUM_PID=<测试浏览器主进程 PID> BIFROST_TEST_CHROMIUM_FOREGROUND=1 cargo test -p bifrost-automation --lib chrome_fixture`。验证只替换选中的表情，后续输入留在 Z 之前，页面拒绝的字符返回错误且不回放，前台不变。自定义按键处理区只在明确启用前台测试时接管，收到一次 a、b、右方向键并返回原应用。每次重跑先重开测试页，结束后关闭测试浏览器并清理临时目录。
+
+5. 在单线程临时 CLI 上使用带令牌的模拟 Helper，不向真实桌面发按键。开启逐应用审批，依次给测试应用会话批准、长期批准、拒绝，确认前两次 RPC 带上对应决定，拒绝时返回 403。模拟 Helper 按下 Esc，核对管理状态与 `computer status`，分别通过命令和管理页中止、重置，确认两端恢复。先对获准目标执行 `key_down`，下一步访问未批准目标，验证只收到一次 `inputs.release`，清理后保留首步成功回执。让三次长按点击的 RPC 延迟 16 秒，检查等待期间配置可读、调用只成功一次。结束后删除临时数据。
+6. 沿用单线程 CLI 和带令牌的模拟 Helper。让 Helper 在执行过程中通过原连接发送新的命中应用，设置 6 秒审批等待。请求保持挂起时，从管理状态读取新增的待审批项，依次测试会话允许和拒绝。前者只收到一次许可且原操作成功，后者返回 403 且不发送许可。确认两项均移出待审批列表。
+7. 模拟 Helper 检测到 Esc，先不刷新状态，直接调用只读的 Browser Use profiles。应返回 409 和 ABORTED。清除模拟 Helper 的急停标志，宿主仍应拒绝操作。通过管理接口明确复位后再查询，应返回 200。用后台移动 RPC 用例核对两个窗口省略滚动坐标时分别沿用自己的光标，显式滚动更新对应窗口的位置。

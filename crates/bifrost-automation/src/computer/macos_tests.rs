@@ -158,3 +158,22 @@ fn owned_ax_ref_and_walk_ax_deduplicate_cyclic_elements() {
     let _ = backend.screenshot_with_options(None, Some(999), false, 320, &[]);
     let _ = backend.screenshot_with_format(None, Some(999), false, ScreenshotFormat::Png, 320, &[]);
 }
+
+#[test]
+fn ax_press_falls_back_only_on_explicit_unsupported_action() {
+    assert!(MacOsComputerBackend::press_result(0).unwrap());
+    for rc in [-25206, -25208] {
+        assert!(!MacOsComputerBackend::press_result(rc).unwrap());
+    }
+    for rc in [-25204, -25202, -25211, -1] {
+        assert!(MacOsComputerBackend::press_result(rc).is_err());
+    }
+    // A point outside any display cannot have an actionable element in this test process.
+    let backend = MacOsComputerBackend::new();
+    let hit = backend.ax_press_at(std::process::id() as i32, -1_000_000., -1_000_000.);
+    if macos_is_accessibility_trusted() {
+        assert!(!hit.unwrap());
+    } else {
+        assert!(hit.is_err());
+    }
+}

@@ -12,89 +12,23 @@ use crate::config::{AutomationConfig, AutomationError, Result};
 use crate::keymap::{parse_key_chord, KeyChord, Modifiers};
 use crate::policy::{AbortSwitch, AppApprovalStore, AutomationScope};
 
-/// Minimal backend that relies on all default `ComputerBackend` trait methods.
-struct MinimalBackend {
-    calls: Mutex<Vec<String>>,
-}
+use super::test_backend::MinimalBackend;
 
-impl MinimalBackend {
-    fn new() -> Self {
-        Self {
-            calls: Mutex::new(Vec::new()),
-        }
-    }
-}
-
-impl ComputerBackend for MinimalBackend {
-    fn list_apps(&self) -> Result<Vec<AppSummary>> {
-        Ok(vec![])
-    }
-    fn list_windows(&self) -> Result<Vec<WindowSummary>> {
-        Ok(vec![])
-    }
-    fn activate_app(&self, _app: &str) -> Result<()> {
-        Ok(())
-    }
-    fn get_ax_tree(
-        &self,
-        _app: Option<&str>,
-        _pid: Option<u32>,
-        _opts: AxQueryOptions,
-    ) -> Result<AxSnapshot> {
-        Ok(AxSnapshot::default())
-    }
-    fn screenshot(
-        &self,
-        _window_id: Option<u64>,
-        _max_width: u32,
-        _blocked_window_ids: &[u64],
-    ) -> Result<ScreenshotOutput> {
-        Ok(ScreenshotOutput {
-            mime_type: "image/png".into(),
-            data_base64: "AAAA".into(),
-            ..ScreenshotOutput::default()
-        })
-    }
-    fn click(&self, x: f64, y: f64, b: MouseButton, n: u32) -> Result<()> {
-        self.calls.lock().push(format!("click:{x},{y},{b:?},{n}"));
-        Ok(())
-    }
-    fn type_text(&self, t: &str) -> Result<()> {
-        self.calls.lock().push(format!("type:{t}"));
-        Ok(())
-    }
-    fn press_key(&self, c: &KeyChord) -> Result<()> {
-        self.calls.lock().push(format!("press:{}", c.dom_key));
-        Ok(())
-    }
-    fn scroll(&self, _x: Option<f64>, _y: Option<f64>, _d: ScrollDirection, _n: i32) -> Result<()> {
-        Ok(())
-    }
-    fn drag(&self, fx: f64, fy: f64, tx: f64, ty: f64) -> Result<()> {
-        self.calls.lock().push(format!("drag:{fx},{fy}->{tx},{ty}"));
-        Ok(())
-    }
-    fn paste(&self, t: &str) -> Result<()> {
-        self.calls.lock().push(format!("paste:{t}"));
-        Ok(())
-    }
-}
-
-struct CovMockBackend {
-    calls: Mutex<Vec<String>>,
-    windows: RwLock<Vec<WindowSummary>>,
+pub(super) struct CovMockBackend {
+    pub(super) calls: Mutex<Vec<String>>,
+    pub(super) windows: RwLock<Vec<WindowSummary>>,
     displays: RwLock<Vec<DisplayBounds>>,
     frontmost: RwLock<Option<AppSummary>>,
     ax_flags: RwLock<[bool; 4]>,
     include_bounds: RwLock<bool>,
     snapshot_counter: Mutex<usize>,
     empty_shot_dims: RwLock<bool>,
-    cursor: RwLock<(f64, f64)>,
+    pub(super) cursor: RwLock<(f64, f64)>,
     window_poll_shift: Mutex<usize>,
 }
 
 impl CovMockBackend {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         Self {
             calls: Mutex::new(Vec::new()),
             windows: RwLock::new(vec![
@@ -435,6 +369,11 @@ impl ComputerBackend for CovMockBackend {
             markdown.is_some()
         ));
         Ok(())
+    }
+    #[cfg(target_os = "macos")]
+    fn ax_press_at(&self, pid: i32, _x: f64, _y: f64) -> Result<bool> {
+        assert_eq!(pid, 100);
+        Ok(self.ax_flags.read()[0])
     }
     fn ax_press(&self, idx: usize) -> Result<bool> {
         self.record(format!("ax_press:{idx}"));
@@ -1463,4 +1402,46 @@ fn interactive_approval_wait_unblocks_on_approve_and_fails_on_deny_or_abort() {
         Err(AutomationError::Aborted(_))
     ));
     h3.join().unwrap();
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn targeted_input_activates_only_for_unsupported_controls() {
+    let mock = Arc::new(CovMockBackend::new());
+    let svc = ComputerService::new(mock.clone(), AbortSwitch::new());
+    let cfg = fast_cfg();
+    obs(&svc, "state", json!({"app":"Notes"}), &cfg).unwrap();
+    let args = json!({"app":"Notes","element_index":1,"value":"test"});
+    let at = json!({"app":"Notes","x":30,"y":40});
+    let target = super::window_target::Destination {
+        pid: 100,
+        chromium_window: None,
+    };
+    super::window_target::with_destination(Some(target), || {
+        *mock.ax_flags.write() = [true; 4];
+        for (op, input) in [
+            ("click", args.clone()),
+            ("click", at.clone()),
+            ("set_value", args.clone()),
+            ("type_text", json!({"app":"Notes","text":"test"})),
+            ("press_key", json!({"app":"Notes","key":"Enter"})),
+        ] {
+            ctrl(&svc, op, input, &cfg).unwrap();
+        }
+        assert!(!mock.calls.lock().iter().any(|s| s.starts_with("activate:")));
+        *mock.ax_flags.write() = [false; 4];
+        for (op, input) in [("click", args.clone()), ("click", at), ("set_value", args)] {
+            mock.calls.lock().clear();
+            ctrl(&svc, op, input, &cfg).unwrap();
+            assert_eq!(
+                mock.calls
+                    .lock()
+                    .iter()
+                    .filter(|s| *s == "activate:Notes")
+                    .count(),
+                1
+            );
+            assert_eq!(super::window_target::destination(), Some(100));
+        }
+    });
 }

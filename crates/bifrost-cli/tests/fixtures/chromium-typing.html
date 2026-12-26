@@ -1,0 +1,24 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Bifrost AX input fixture</title>
+<input id="field" value="A😊Z" autofocus>
+<button id="keys">Key handler</button>
+<output id="events"></output>
+<script>
+  const field = document.querySelector("#field");
+  const keys = document.querySelector("#keys");
+  const events = document.querySelector("#events");
+  window.onload = () => {
+    field.focus();
+    field.setSelectionRange(1, 3);
+  };
+  field.oninput = () => {
+    if (field.value.includes("~")) field.value = field.value.replace("~", "");
+  };
+  keys.onclick = () => keys.focus();
+  const log = [];
+  keys.onkeydown = (event) => {
+    log.push(event.key);
+    events.textContent = log.join("|");
+  };
+</script>

@@ -30,6 +30,7 @@ HELPER_APP_PATH="${OUTPUT_DIR}/${HELPER_APP_NAME}"
 
 mkdir -p "${HELPER_APP_PATH}/Contents/MacOS" "${HELPER_APP_PATH}/Contents/Resources"
 
+cp -f "${REPO_ROOT}/assets/bifrost.icns" "${HELPER_APP_PATH}/Contents/Resources/bifrost.icns"
 cp -f "${BIFROST_BIN}" "${HELPER_APP_PATH}/Contents/MacOS/${HELPER_EXECUTABLE_NAME}"
 chmod 755 "${HELPER_APP_PATH}/Contents/MacOS/${HELPER_EXECUTABLE_NAME}"
 
@@ -44,6 +45,8 @@ cat > "${HELPER_APP_PATH}/Contents/Info.plist" <<EOF
   <string>Bifrost Computer Use</string>
   <key>CFBundleExecutable</key>
   <string>${HELPER_EXECUTABLE_NAME}</string>
+  <key>CFBundleIconFile</key>
+  <string>bifrost.icns</string>
   <key>CFBundleIdentifier</key>
   <string>${HELPER_BUNDLE_ID}</string>
   <key>CFBundleInfoDictionaryVersion</key>

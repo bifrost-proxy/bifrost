@@ -16,6 +16,7 @@ rquickjs = { version = "0.9", features = ["futures", "macro"] }
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
+tempfile = { workspace = true }
 tokio = { workspace = true }
 tokio-tungstenite = "0.26"
 toml_edit = { workspace = true }
@@ -32,6 +33,3 @@ core-foundation-sys = "0.8"
 
 [target.'cfg(target_os = "windows")'.dependencies]
 winreg = "0.50"
-
-[dev-dependencies]
-tempfile = { workspace = true }

@@ -508,19 +508,46 @@ export async function updateAutomationConfig(
   return put<AutomationConfig>("/remote-invoke/automation/config", config);
 }
 
-export async function openAutomationPermission(
-  permissionId: string,
-  target?: PermissionTarget,
-): Promise<{
+interface PermissionOpenResult {
   success: boolean;
   permission_id: string;
   target?: PermissionTarget;
   opened_url: string;
-}> {
-  return post("/remote-invoke/automation/permissions/open", {
+  error?: string;
+}
+
+type PermissionResponse =
+  | PermissionOpenResult
+  | { pending: true; request_id: string };
+
+export async function openAutomationPermission(
+  permissionId: string,
+  target?: PermissionTarget,
+  settingsOnly = false,
+): Promise<PermissionOpenResult> {
+  const path = "/remote-invoke/automation/permissions";
+  let result = await post<PermissionResponse>(path + "/open", {
     permission_id: permissionId,
     ...(target ? { target } : {}),
+    background: true,
+    settings_only: settingsOnly,
   });
+  const deadline = Date.now() + 60000;
+  while ("pending" in result) {
+    if (Date.now() >= deadline) {
+      throw new Error(
+        "Permission check timed out. Check the macOS dialog and refresh.",
+      );
+    }
+    await new Promise((resolve) => window.setTimeout(resolve, 500));
+    result = await get<PermissionResponse>(path + "/result", {
+      params: { request_id: result.request_id },
+      timeout: 5000,
+    });
+  }
+  if (!result.success)
+    throw new Error(result.error || "Permission request failed");
+  return result;
 }
 
 export async function setAutomationAbort(payload: {

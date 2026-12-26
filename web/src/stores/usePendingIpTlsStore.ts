@@ -91,8 +91,11 @@ export const usePendingIpTlsStore = create<PendingIpTlsState>((set, get) => ({
 
     const es = new EventSource(url);
 
+    let reconnect = false;
     es.onopen = () => {
       set({ isConnected: true });
+      if (reconnect) void get().fetchPendingList();
+      reconnect = true;
     };
 
     es.onmessage = (event) => {
@@ -137,14 +140,9 @@ export const usePendingIpTlsStore = create<PendingIpTlsState>((set, get) => ({
       }
     };
 
-    es.onerror = () => {
-      set({ isConnected: false });
-      es.close();
-      set({ eventSource: null });
-      setTimeout(() => {
-        get().startSSE();
-      }, 5000);
-    };
+    // Native EventSource reconnects automatically. A detached retry timer
+    // could resurrect streams after this tab releases its lock.
+    es.onerror = () => set({ isConnected: false });
 
     set({ eventSource: es });
   },

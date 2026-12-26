@@ -45,9 +45,7 @@ export function getHelperPermissionItems(
     {
       id: "automation",
       label: "Automation",
-      state: running
-        ? (helper?.automation_permission ?? "unknown")
-        : "unknown",
+      state: running ? (helper?.automation_permission ?? "unknown") : "unknown",
     },
   ];
 }
@@ -107,7 +105,7 @@ export function formatPermissionOpenFeedback(
   if (target === "helper") {
     return {
       kind: "info",
-      text: `Requested ${label} permission for Bifrost Computer Use.app and opened System Settings. Status will refresh automatically.`,
+      text: `Requested ${label} permission for Bifrost Computer Use.app. Check the macOS prompt. Status will refresh automatically.`,
     };
   }
 

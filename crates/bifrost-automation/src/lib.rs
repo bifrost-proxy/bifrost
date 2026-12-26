@@ -22,7 +22,7 @@ use serde_json::Value;
 use crate::browser::{BrowserService, BrowserStatusReport};
 use crate::computer::{ComputerBackend, ComputerService};
 use crate::config::{AutomationConfig, Result};
-use crate::permissions::{open_system_permission_settings, probe_permissions, PermissionsReport};
+use crate::permissions::{open_system_permission_settings, PermissionsReport};
 use crate::policy::{
     AbortStatus, AbortSwitch, AppApprovalStore, AppApprovalsSnapshot, ApprovalDecision,
     AutomationScope,
@@ -59,7 +59,6 @@ pub struct AutomationManager {
     data_dir: PathBuf,
     proxy_port: Option<u16>,
     config: Arc<RwLock<AutomationConfig>>,
-    abort_switch: AbortSwitch,
     approvals: AppApprovalStore,
     computer: Arc<ComputerService>,
     browser: Arc<BrowserService>,
@@ -93,7 +92,6 @@ impl AutomationManager {
             data_dir,
             proxy_port,
             config,
-            abort_switch,
             approvals,
             computer,
             browser,
@@ -128,7 +126,6 @@ impl AutomationManager {
             data_dir,
             proxy_port,
             config,
-            abort_switch,
             approvals,
             computer,
             browser,
@@ -163,18 +160,17 @@ impl AutomationManager {
     }
 
     pub fn abort_status(&self) -> AbortStatus {
-        self.abort_switch.status()
+        self.computer.abort_status()
     }
 
     pub fn trigger_abort(&self, reason: impl Into<String>) -> AbortStatus {
-        self.abort_switch.trigger(reason);
-        self.computer.on_abort();
-        self.abort_switch.status()
+        self.computer.trigger_abort(&reason.into());
+        self.computer.abort_status()
     }
 
     pub fn reset_abort(&self) -> AbortStatus {
-        self.abort_switch.reset();
-        self.abort_switch.status()
+        self.computer.reset_abort();
+        self.computer.abort_status()
     }
 
     pub fn approvals_snapshot(&self) -> AppApprovalsSnapshot {
@@ -195,6 +191,20 @@ impl AutomationManager {
         self.approvals.snapshot()
     }
 
+    /// Only navigate to the privacy pane. Do not reinstall or request consent.
+    pub fn open_permission_pane(&self, permission_id: &str) -> Result<String> {
+        let url = permissions::require_permission_settings_url(permission_id)?;
+        if std::env::var("BIFROST_AUTOMATION_DRY_RUN_OPEN").as_deref() != Ok("1") {
+            #[cfg(target_os = "macos")]
+            permissions::open_macos_settings_url(url)?;
+            #[cfg(not(target_os = "macos"))]
+            return Err(config::AutomationError::Unsupported(
+                "Requires macOS".into(),
+            ));
+        }
+        Ok(url.into())
+    }
+
     pub fn open_permission_settings(&self, permission_id: &str) -> Result<String> {
         self.open_permission_settings_for_target(permission_id, None)
     }
@@ -206,23 +216,21 @@ impl AutomationManager {
     ) -> Result<String> {
         match target.map(str::trim).filter(|s| !s.is_empty()) {
             None | Some("local") | Some("carrier") => {
-                // Best-effort register permission inside the running Bifrost Computer Use.app
-                // helper before running local consent + opening System Settings so both apps
-                // appear automatically in macOS System Settings -> Privacy & Security.
-                let _ = computer::helper_protocol::try_request_cua_helper_permission_consent(
-                    &self.data_dir,
-                    permission_id,
-                );
-                open_system_permission_settings(permission_id)
+                if !cfg!(target_os = "macos") {
+                    return open_system_permission_settings(permission_id);
+                }
+                if std::env::var("BIFROST_AUTOMATION_DRY_RUN_OPEN").as_deref() == Ok("1") {
+                    return Ok(permissions::require_permission_settings_url(permission_id)?.into());
+                }
             }
-            Some("helper") => computer::helper_protocol::open_cua_helper_permission_settings(
-                &self.data_dir,
-                permission_id,
-            ),
-            Some(other) => Err(config::AutomationError::InvalidArgument(format!(
-                "unknown permission target '{other}' (expected 'local' or 'helper')"
-            ))),
+            Some("helper") => {}
+            Some(other) => {
+                return Err(config::AutomationError::InvalidArgument(format!(
+                    "unknown permission target '{other}' (expected 'local' or 'helper')"
+                )))
+            }
         }
+        computer::helper_install::authorize(&self.data_dir, permission_id)
     }
 
     pub fn install_local_extension(&self, bifrost_exe: &Path) -> Result<serde_json::Value> {
@@ -279,9 +287,19 @@ impl AutomationManager {
 
     pub async fn status_report(&self) -> AutomationStatusReport {
         let cfg = self.reload_config();
-        let permissions = probe_permissions();
+        let dir = self.data_dir.clone();
+        let computer = self.computer.clone();
+        let (cua_helper, local_agents, abort) = tokio::task::spawn_blocking(move || {
+            (
+                probe_platform_cua_helper(&dir),
+                agent_mcp::probe_local_agents(),
+                computer.abort_status(),
+            )
+        })
+        .await
+        .unwrap_or_else(|_| (None, Vec::new(), self.computer.abort_switch.status()));
+        let permissions = permissions::permissions_for_helper(cua_helper.as_ref());
         let browser = self.browser.status(&cfg, &self.data_dir).await;
-        let abort = self.abort_switch.status();
         let needs_computer_perm = cfg.computer_use.enabled
             && permissions.computer_use_supported
             && !permissions.computer_use_ready;
@@ -296,8 +314,6 @@ impl AutomationManager {
             && !cfg.onboarding.dismissed
             && (needs_computer_perm || needs_browser);
 
-        let cua_helper = probe_platform_cua_helper(&self.data_dir);
-
         AutomationStatusReport {
             permissions,
             browser,
@@ -305,7 +321,7 @@ impl AutomationManager {
             abort,
             should_prompt_onboarding,
             approvals: self.approvals.snapshot(),
-            local_agents: agent_mcp::probe_local_agents(),
+            local_agents,
             cua_helper,
         }
     }
@@ -575,7 +591,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn open_permission_settings_forwards_permissions_request_to_running_helper() {
+    async fn open_permission_settings_targets_one_helper_without_local_consent() {
         use std::io::{BufRead, BufReader, Write};
         use std::net::TcpListener;
         use std::sync::Mutex;
@@ -636,23 +652,17 @@ mod tests {
         .unwrap();
 
         let mgr = AutomationManager::new(dir.path().to_path_buf(), None);
-        {
-            let _dry_lock = permissions::DRY_RUN_OPEN_LOCK.lock();
-            let _dry = ScopedEnvVar::set("BIFROST_AUTOMATION_DRY_RUN_OPEN", "1");
-            let url = mgr
-                .open_permission_settings("screen_recording")
-                .expect("open screen_recording with live helper");
-            assert!(url.contains("Privacy_ScreenCapture"));
-        }
-
-        let _ = server.join();
+        let _dry_lock = permissions::DRY_RUN_OPEN_LOCK.lock();
+        let _dry = ScopedEnvVar::set("BIFROST_AUTOMATION_DRY_RUN_OPEN", "1");
+        let url = mgr
+            .open_permission_settings_for_target("accessibility", Some("helper"))
+            .unwrap();
+        assert!(url.contains("Privacy_Accessibility"));
+        server.join().unwrap();
         let recorded = seen.lock().unwrap();
         assert_eq!(
-            recorded.as_slice(),
-            &[(
-                "permissions.request".to_string(),
-                "screen_recording".to_string()
-            )]
+            *recorded,
+            vec![("permissions.open".into(), "accessibility".into())]
         );
     }
 }

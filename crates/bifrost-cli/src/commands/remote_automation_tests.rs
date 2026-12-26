@@ -422,6 +422,12 @@ async fn format_doctor_report_covers_all_permission_states_and_branches() {
     ];
     report.should_prompt_onboarding = false;
 
+    report.permissions.computer_use_supported = true;
+    report.permissions.computer_use_ready = false;
+    let incomplete = format_doctor_report(&report);
+    assert!(incomplete.contains("Helper permissions are not ready"));
+    assert!(!incomplete.contains("Status: Ready"));
+    report.permissions.computer_use_ready = true;
     let text_b = format_doctor_report(&report);
     assert!(!text_b.contains("Notice:"));
     assert!(!text_b.contains("Guidance:"));
@@ -671,6 +677,35 @@ async fn repl_args_builder_and_local_execution_cover_all_modes() {
     handle_local_repl_in(dir.path(), &parsed_close.args)
         .await
         .expect("local repl close");
+}
+
+#[test]
+fn helper_setup_requests_only_missing_actionable_permissions_and_reports_errors() {
+    use PermissionState::{Denied, Granted, Unknown};
+    let item = |id: &str, state, settings_url| PermissionItem {
+        id: id.into(),
+        state,
+        settings_url,
+        title: id.into(),
+        required_for: String::new(),
+        guidance: String::new(),
+    };
+    let items = [
+        item("accessibility", Granted, Some("ax".into())),
+        item("screen_recording", Denied, Some("sr".into())),
+        item("automation", Unknown, Some("ae".into())),
+        item("offline", Unknown, None),
+    ];
+    let mut requests = Vec::new();
+    request_missing_helper_permissions(&items, |id| {
+        requests.push(id.to_string());
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(requests, ["screen_recording", "automation"]);
+    let err = request_missing_helper_permissions(&items, |id| Err(BifrostError::Config(id.into())))
+        .unwrap_err();
+    assert!(err.to_string().contains("screen_recording"));
 }
 
 #[tokio::test]

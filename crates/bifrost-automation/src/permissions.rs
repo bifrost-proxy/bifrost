@@ -186,16 +186,18 @@ pub fn build_permissions_report(
                 id: "accessibility".to_string(),
                 title: "Accessibility (辅助功能)".to_string(),
                 state: accessibility,
-                required_for: "Reading app accessibility trees and dispatching mouse/keyboard actions"
-                    .to_string(),
+                required_for:
+                    "Reading app accessibility trees and dispatching mouse/keyboard actions"
+                        .to_string(),
                 settings_url: Some(
                     "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"
                         .to_string(),
                 ),
-                guidance: format!(
-                    "Enable '{}' in System Settings -> Privacy & Security -> Accessibility.{helper_tip}",
-                    carrier.display_name
-                ),
+                guidance: if accessibility == PermissionState::Granted {
+                    format!("Accessibility is granted to '{}'.", carrier.display_name)
+                } else {
+                    format!("Enable '{}' in System Settings -> Privacy & Security -> Accessibility.{helper_tip}", carrier.display_name)
+                },
             },
             PermissionItem {
                 id: "screen_recording".to_string(),
@@ -206,10 +208,14 @@ pub fn build_permissions_report(
                     "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture"
                         .to_string(),
                 ),
-                guidance: format!(
-                    "Enable '{}' in System Settings -> Privacy & Security -> Screen & System Audio Recording.{helper_tip}",
-                    carrier.display_name
-                ),
+                guidance: if screen_recording == PermissionState::Granted {
+                    format!(
+                        "Screen & System Audio Recording is granted to '{}'.",
+                        carrier.display_name
+                    )
+                } else {
+                    format!("Enable '{}' in System Settings -> Privacy & Security -> Screen & System Audio Recording.{helper_tip}", carrier.display_name)
+                },
             },
             PermissionItem {
                 id: "automation".to_string(),
@@ -250,6 +256,60 @@ pub fn build_permissions_report(
             }],
         }
     }
+}
+
+/// A macOS host never requests TCC for itself. Only the independently
+/// launched helper probes its own process. Other platforms keep local status.
+pub fn permissions_for_data_dir(data_dir: &Path) -> PermissionsReport {
+    permissions_for_helper(crate::probe_platform_cua_helper(data_dir).as_ref())
+}
+
+pub(crate) fn permissions_for_helper(
+    helper: Option<&crate::computer::CuaHelperStatus>,
+) -> PermissionsReport {
+    use crate::computer::helper_protocol::CUA_HELPER_EXECUTABLE_NAME;
+    let Some(helper) = helper else {
+        return probe_permissions();
+    };
+    let executable = Path::new(&helper.app_path)
+        .join("Contents/MacOS")
+        .join(CUA_HELPER_EXECUTABLE_NAME);
+    let mut carrier = detect_carrier_from(&executable, None);
+    if !helper.running {
+        let action = if helper.installed {
+            "--launch-helper"
+        } else {
+            "--install-helper --launch-helper"
+        };
+        carrier.warning = Some(format!(
+            "Run `bifrost remote setup {action} --open` to authorize Bifrost Computer Use.app."
+        ));
+    }
+    let state = |granted| {
+        if helper.running {
+            permission_state_from_bool(granted)
+        } else {
+            PermissionState::Unknown
+        }
+    };
+    let mut report = build_permissions_report(
+        "macos",
+        carrier,
+        state(helper.accessibility_trusted),
+        state(helper.screen_recording_granted),
+        if helper.running {
+            helper.automation_permission
+        } else {
+            PermissionState::Unknown
+        },
+    );
+    if let Some(warning) = &report.carrier.warning {
+        for item in &mut report.items {
+            item.guidance.clone_from(warning);
+            item.settings_url = None;
+        }
+    }
+    report
 }
 
 pub(crate) fn permission_consent_kind(permission_id: &str) -> Option<PermissionConsentKind> {
@@ -358,7 +418,6 @@ where
     Ok(url.to_string())
 }
 
-#[cfg(any(target_os = "macos", test))]
 pub(crate) fn permission_state_from_bool(granted: bool) -> PermissionState {
     if granted {
         PermissionState::Granted
@@ -443,11 +502,36 @@ pub fn request_system_permission_consent(permission_id: &str) -> Result<()> {
 pub(crate) fn request_macos_permission_consent(kind: PermissionConsentKind) {
     let _ = match kind {
         PermissionConsentKind::Accessibility => macos_request_accessibility_permission(),
-        PermissionConsentKind::ScreenRecording => macos_request_screen_recording_permission(),
+        PermissionConsentKind::ScreenRecording => {
+            static BUSY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+            request_screen_consent_once(&BUSY, macos_has_screen_recording_permission(), || {
+                macos_request_screen_recording_permission();
+            });
+            return;
+        }
         PermissionConsentKind::Automation => {
             macos_probe_automation_permission(true) == PermissionState::Granted
         }
     };
+}
+
+/// ScreenCaptureKit may wait on a user dialog for longer than the HTTP/RPC
+/// timeout. Keep registration in this TCC process, off the settings-open path.
+/// Coalesce repeat clicks while a prompt is outstanding.
+#[cfg(any(target_os = "macos", test))]
+fn request_screen_consent_once(
+    busy: &'static std::sync::atomic::AtomicBool,
+    already_granted: bool,
+    request: impl FnOnce() + Send + 'static,
+) -> Option<std::thread::JoinHandle<()>> {
+    use std::sync::atomic::Ordering;
+    if already_granted || busy.swap(true, Ordering::AcqRel) {
+        return None;
+    }
+    Some(std::thread::spawn(move || {
+        request();
+        busy.store(false, Ordering::Release);
+    }))
 }
 
 #[cfg(target_os = "macos")]
@@ -464,7 +548,7 @@ pub(crate) fn check_open_settings_status(
 }
 
 #[cfg(target_os = "macos")]
-fn open_macos_settings_url(url: &str) -> Result<()> {
+pub(crate) fn open_macos_settings_url(url: &str) -> Result<()> {
     let status = std::process::Command::new("open").arg(url).status()?;
     check_open_settings_status(url, status)
 }
@@ -598,7 +682,9 @@ pub fn macos_has_screen_recording_permission() -> bool {
 pub fn macos_request_screen_recording_permission() -> bool {
     // SAFETY: Pure C boolean request in CoreGraphics with no pointer arguments.
     let granted = unsafe { CGRequestScreenCaptureAccess() };
-    let _ = macos_trigger_screen_recording_registration();
+    if !granted {
+        let _ = macos_trigger_screen_recording_registration();
+    }
     granted
 }
 
@@ -771,6 +857,53 @@ mod tests {
         );
         assert!(!linux.computer_use_supported);
         assert!(!linux.computer_use_ready);
+    }
+
+    #[test]
+    fn helper_is_the_only_macos_permission_carrier() {
+        use PermissionState::{Denied, Granted, Unknown};
+        let mut helper = crate::computer::CuaHelperStatus {
+            installed: true,
+            signed: true,
+            running: true,
+            pid: Some(42),
+            app_path: "Bifrost Computer Use.app".into(),
+            bundle_id: "com.bifrost.computer-use".into(),
+            accessibility_trusted: true,
+            screen_recording_granted: true,
+            automation_permission: Granted,
+            overlay_available: true,
+        };
+        let ready = permissions_for_helper(Some(&helper));
+        assert!(ready.computer_use_ready);
+        assert_eq!(ready.carrier.display_name, "Bifrost Computer Use.app");
+        assert!(ready
+            .items
+            .iter()
+            .all(|i| i.state == Granted && i.guidance.contains(&ready.carrier.display_name)));
+        for (ax, sr) in [(false, true), (true, false), (false, false)] {
+            helper.accessibility_trusted = ax;
+            helper.screen_recording_granted = sr;
+            let partial = permissions_for_helper(Some(&helper));
+            assert!(!partial.computer_use_ready);
+            assert_eq!(partial.items[0].state, if ax { Granted } else { Denied });
+            assert_eq!(partial.items[1].state, if sr { Granted } else { Denied });
+        }
+        helper.accessibility_trusted = true;
+        helper.screen_recording_granted = true;
+        helper.running = false;
+        for installed in [true, false] {
+            helper.installed = installed;
+            let stopped = permissions_for_helper(Some(&helper));
+            assert!(!stopped.computer_use_ready);
+            assert!(stopped
+                .items
+                .iter()
+                .all(|i| i.state == Unknown && i.settings_url.is_none()));
+            let hint = stopped.carrier.warning.unwrap();
+            assert_eq!(hint.contains("--install-helper"), !installed);
+            assert!(hint.contains("--launch-helper"));
+        }
     }
 
     #[test]
@@ -1011,6 +1144,25 @@ mod tests {
     }
 
     #[test]
+    fn recording_request_does_not_block_settings_or_duplicate_a_prompt() {
+        use std::sync::atomic::AtomicBool;
+        static BUSY: AtomicBool = AtomicBool::new(false);
+        assert!(request_screen_consent_once(&BUSY, true, || panic!("already granted")).is_none());
+        let (tx, rx) = std::sync::mpsc::channel();
+        let first = request_screen_consent_once(&BUSY, false, move || {
+            rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap();
+        })
+        .unwrap();
+        assert!(request_screen_consent_once(&BUSY, false, || panic!("duplicate")).is_none());
+        tx.send(()).unwrap();
+        first.join().unwrap();
+        request_screen_consent_once(&BUSY, false, || {})
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    #[test]
     fn settings_url_and_dry_run_open_work() {
         let _lock = DRY_RUN_OPEN_LOCK.lock();
         assert!(permission_settings_url("accessibility").unwrap().is_some());
@@ -1042,6 +1194,7 @@ mod tests {
         assert_eq!(std::mem::size_of::<CGRect>(), 32);
 
         if macos_has_screen_recording_permission() {
+            request_macos_permission_consent(PermissionConsentKind::ScreenRecording);
             assert!(macos_trigger_screen_recording_registration());
             assert!(macos_request_screen_recording_permission());
         }

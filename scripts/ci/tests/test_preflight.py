@@ -171,15 +171,38 @@ mod tests {
                 "TEST_FAST_BASE_REF": "HEAD",
             }
         )
-        result = subprocess.run(
-            [BASH, str(TEST_FAST_PATH), "--dry-run", "-p", "bifrost-core"],
-            cwd=ROOT,
-            env=env,
-            text=True,
-            capture_output=True,
-            check=True,
-        )
-        self.assertIn("SKIP_FRONTEND_BUILD=1", result.stdout)
+        # The real checkout may be a PR that changes web/. Exercise both
+        # states in an isolated repository so the assertion is deterministic.
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            runner = root / "scripts/ci/test-fast.sh"
+            runner.parent.mkdir(parents=True)
+            shutil.copyfile(TEST_FAST_PATH, runner)
+            subprocess.run(["git", "init", "-q"], cwd=root, check=True)
+            subprocess.run(
+                [
+                    "git", "-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+                    "-c", "commit.gpgsign=false", "commit", "-qm", "base", "--allow-empty",
+                ],
+                cwd=root,
+                check=True,
+            )
+
+            def dry_run() -> subprocess.CompletedProcess[str]:
+                return subprocess.run(
+                    [BASH, str(runner), "--dry-run", "-p", "bifrost-core"],
+                    cwd=root,
+                    env=env,
+                    text=True,
+                    capture_output=True,
+                    check=True,
+                )
+
+            result = dry_run()
+            self.assertIn("SKIP_FRONTEND_BUILD=1", result.stdout)
+            (root / "web").mkdir()
+            (root / "web/index.ts").write_text("export {};", encoding="utf-8")
+            self.assertIn("SKIP_FRONTEND_BUILD=<unset>", dry_run().stdout)
         self.assertIn("NO_PROXY=*", result.stdout)
         self.assertIn("cargo test -p bifrost-core", result.stdout)
 
