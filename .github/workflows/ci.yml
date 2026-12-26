@@ -344,6 +344,19 @@ jobs:
       # alongside the CLI builds and reuse one native test dependency tree.
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+      - name: Cache sherpa-onnx archive
+        # Stage static sherpa-onnx libraries explicitly so partial rust-cache
+        # restores never leave sherpa-onnx-sys missing libsherpa-onnx-c-api.a.
+        uses: actions/cache@v4
+        with:
+          path: .ci-cache/sherpa-onnx
+          key: sherpa-onnx-${{ hashFiles('Cargo.lock') }}-aarch64-apple-darwin
+          restore-keys: |
+            sherpa-onnx-${{ hashFiles('Cargo.lock') }}-
+            sherpa-onnx-
+      - name: Prepare sherpa-onnx archive
+        shell: bash
+        run: bash scripts/ci/prepare-sherpa-onnx-archive.sh aarch64-apple-darwin static --stage-link-dir
       - name: IM long reply delivery regression
         run: bash e2e-tests/tests/test_im_gateway_long_reply_delivery_regression.sh
       - name: Upgrade TLS trust regression
