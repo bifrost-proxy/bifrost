@@ -118,18 +118,77 @@ fn test_statistics_stay_unchanged_when_record_disappears_before_update() {
         "GET".to_string(),
         "https://failed.test/update".to_string(),
     );
-    store.record(record);
+    store.record(record.clone());
 
-    assert!(!store.update_by_id("stats-disappearing-update", |_| {
-        store
-            .write_conn
-            .lock()
-            .execute(
-                "DELETE FROM traffic_records WHERE id = ?1",
-                ["stats-disappearing-update"],
-            )
-            .unwrap();
-    }));
+    store
+        .write_conn
+        .lock()
+        .execute(
+            "DELETE FROM traffic_records WHERE id = ?1",
+            ["stats-disappearing-update"],
+        )
+        .unwrap();
+    assert!(!store.persist_update(&record));
+    assert!(!store.update_by_id("stats-disappearing-update", |_| {}));
+
+    cleanup_test_dir(&dir);
+}
+
+#[test]
+fn test_concurrent_update_by_id_preserves_disjoint_fields() {
+    let dir = create_test_dir();
+    let store = Arc::new(TrafficDbStore::new(dir.clone(), 1_000, 0, None).unwrap());
+
+    for round in 0..40 {
+        let id = format!("concurrent-update-{round}");
+        let mut record = TrafficRecord::new(
+            id.clone(),
+            "GET".to_string(),
+            "https://127.0.0.1/upstream-h3".to_string(),
+        );
+        record.status = 200;
+        store.record(record);
+
+        let barrier = Arc::new(std::sync::Barrier::new(2));
+        let store_a = Arc::clone(&store);
+        let barrier_a = Arc::clone(&barrier);
+        let id_a = id.clone();
+        let thread_a = std::thread::spawn(move || {
+            barrier_a.wait();
+            assert!(store_a.update_by_id(&id_a, |rec| {
+                rec.client_app = Some("test-client".to_string());
+                rec.client_pid = Some(4242);
+                rec.client_path = Some("/usr/bin/test-client".to_string());
+            }));
+        });
+
+        let store_b = Arc::clone(&store);
+        let barrier_b = Arc::clone(&barrier);
+        let id_b = id.clone();
+        let thread_b = std::thread::spawn(move || {
+            barrier_b.wait();
+            assert!(store_b.update_by_id(&id_b, |rec| {
+                rec.download_bytes = 5;
+                rec.response_size = 128;
+                rec.error_message =
+                    Some("Upstream HTTP/3 response ended before completion".to_string());
+            }));
+        });
+
+        thread_a.join().unwrap();
+        thread_b.join().unwrap();
+
+        let saved = store.get_by_id(&id).expect("record must still exist");
+        assert_eq!(saved.client_app.as_deref(), Some("test-client"));
+        assert_eq!(saved.client_pid, Some(4242));
+        assert_eq!(saved.client_path.as_deref(), Some("/usr/bin/test-client"));
+        assert_eq!(saved.download_bytes, 5);
+        assert_eq!(saved.response_size, 128);
+        assert_eq!(
+            saved.error_message.as_deref(),
+            Some("Upstream HTTP/3 response ended before completion")
+        );
+    }
 
     cleanup_test_dir(&dir);
 }

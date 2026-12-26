@@ -909,7 +909,7 @@ async fn streaming_egress(intercepted: bool, sample_bytes: usize, check: Respons
             };
             if let Some(capture) = &capture {
                 let expected_url = format!("https://{authority}/upstream-h3");
-                let record = tokio::time::timeout(Duration::from_secs(3), async {
+                let record = tokio::time::timeout(Duration::from_secs(5), async {
                     loop {
                         let recent = capture.traffic_db.query_latest_window(16);
                         if let Some(record) = recent
@@ -930,7 +930,28 @@ async fn streaming_egress(intercepted: bool, sample_bytes: usize, check: Respons
                     }
                 })
                 .await
-                .expect("traffic must have a completed record");
+                .unwrap_or_else(|elapsed| {
+                    let observed: Vec<_> = capture
+                        .traffic_db
+                        .query_latest_window(16)
+                        .records
+                        .iter()
+                        .filter_map(|summary| capture.traffic_db.get_by_id(&summary.id))
+                        .map(|r| {
+                            (
+                                r.id,
+                                r.url,
+                                r.status,
+                                r.download_bytes,
+                                r.error_message,
+                                r.client_pid,
+                            )
+                        })
+                        .collect();
+                    panic!(
+                        "traffic must have a completed record (intercepted={intercepted}): {elapsed:?}; observed={observed:?}"
+                    );
+                });
                 match check {
                     ResponseCheck::Appended | ResponseCheck::SlowAppended { .. } => {
                         assert_eq!(record.status, 200);

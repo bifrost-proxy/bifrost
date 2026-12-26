@@ -5223,3 +5223,501 @@ async fn feishu_doc_comment_reactions_send_routing_and_merge_forward_hydration()
                 .contains("wt_thread_cb_1")
     }));
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn manager_callback_deduplicates_fallback_after_proactive_im_send_across_outcomes() {
+    use crate::handlers::im_gateway::manager::callbacks::{
+        dispatch_manager_callback_turn, CallbackBucketKey, CallbackRoute, CallbackTurnOutcome,
+        WorkerCallbackNotice,
+    };
+    use http_body_util::BodyExt;
+    use hyper::service::service_fn;
+    use hyper_util::rt::TokioIo;
+
+    let _guard = env_lock().lock().await;
+    std::env::set_var("BIFROST_E2E_ALLOW_FEISHU_LOOPBACK_BASE_URL", "1");
+
+    let temp = tempfile::tempdir().unwrap();
+    let (feishu_url, captured, feishu_task) = spawn_fake_feishu_server().await;
+    let service = Arc::new(ImGatewayService::new(temp.path()));
+    let provider = add_feishu_provider(&service, "feishu-cb-dedup", &feishu_url, None, Some(4));
+
+    // Expose real `handle_messages_send_body` over loopback HTTP so mock runners exercise
+    // the exact `bifrost im send` API + message_log_store persistence path.
+    let admin_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let admin_addr = admin_listener.local_addr().unwrap();
+    let admin_service = Arc::clone(&service);
+    let admin_task = tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = admin_listener.accept().await else {
+                break;
+            };
+            let svc = Arc::clone(&admin_service);
+            tokio::spawn(async move {
+                let io = TokioIo::new(stream);
+                let _ = hyper::server::conn::http1::Builder::new()
+                    .serve_connection(
+                        io,
+                        service_fn(move |req: hyper::Request<hyper::body::Incoming>| {
+                            let svc = Arc::clone(&svc);
+                            async move {
+                                let bytes = req
+                                    .into_body()
+                                    .collect()
+                                    .await
+                                    .map(|c| c.to_bytes())
+                                    .unwrap_or_default();
+                                let body: crate::handlers::im_gateway::messages::SendMessageRequest =
+                                    serde_json::from_slice(&bytes).unwrap();
+                                Ok::<_, hyper::Error>(
+                                    crate::handlers::im_gateway::handle_messages_send_body(
+                                        &svc, body,
+                                    )
+                                    .await,
+                                )
+                            }
+                        }),
+                    )
+                    .await;
+            });
+        }
+    });
+
+    let route = CallbackRoute {
+        im_receive_id_type: Some("chat_id".to_string()),
+        im_receive_id: Some("oc_dedup_chat_001".to_string()),
+        im_reply_to_message_id: None,
+        im_thread_id: None,
+    };
+    let session_key = "im:feishu-cb-dedup:group:oc_dedup_chat_001".to_string();
+    let key = CallbackBucketKey {
+        provider_id: provider.id.clone(),
+        parent_session_key: session_key.clone(),
+        route: route.clone(),
+    };
+    let make_notice = |task_id: &str, summary: &str| WorkerCallbackNotice {
+        task_id: task_id.to_string(),
+        name: format!("Worker {task_id}"),
+        status: ManagerTaskStatus::Completed,
+        runner_id: "mock-mgr".to_string(),
+        work_dir: temp.path().display().to_string(),
+        worktree_branch: None,
+        device_name: None,
+        summary: Some(summary.to_string()),
+        error: None,
+        pending_question: None,
+        progress_card_message_id: None,
+    };
+    let send_py = |target_chat: &str, text: &str, tail: &str| {
+        format!(
+            "import json, sys, urllib.request; \
+             sys.stdin.buffer.read(); \
+             payload = json.dumps({{\
+                 'provider_id': 'feishu-cb-dedup', \
+                 'destination': {{'mode': 'direct', 'receive_id_type': 'chat_id', 'receive_id': '{target_chat}'}}, \
+                 'parts': [{{'type': 'post', 'text': '{text}'}}]\
+             }}).encode(); \
+             req = urllib.request.Request('http://{admin_addr}/messages/send', data=payload, headers={{'content-type': 'application/json'}}); \
+             urllib.request.urlopen(req).read(); \
+             {tail}"
+        )
+    };
+    let count_feishu_sends = || {
+        captured
+            .lock()
+            .iter()
+            .filter(|(path, _)| path.contains("/im/v1/messages"))
+            .map(|(_, body)| body.clone())
+            .collect::<Vec<_>>()
+    };
+
+    // 1) Proactive `im send` in turn + empty final reply -> skip duplicate fallback.
+    captured.lock().clear();
+    configure_mock_runner(
+        &service,
+        &send_py(
+            "oc_dedup_chat_001",
+            "主动发送结果气泡-空回复",
+            "sys.exit(0)",
+        ),
+    );
+    let notice_a = make_notice("wt_cb_a", "summary A");
+    let outcome_a = dispatch_manager_callback_turn(
+        &service,
+        &key,
+        &route,
+        std::slice::from_ref(&notice_a),
+        Duration::from_secs(2),
+    )
+    .await;
+    assert_eq!(outcome_a, CallbackTurnOutcome::Completed);
+    let sent_a = count_feishu_sends();
+    assert_eq!(
+        sent_a.len(),
+        1,
+        "expected only proactive send, got: {sent_a:?}"
+    );
+    assert!(sent_a[0].to_string().contains("主动发送结果气泡-空回复"));
+
+    // 2) Proactive `im send` in turn + runner error -> skip duplicate fallback.
+    captured.lock().clear();
+    configure_mock_runner(
+        &service,
+        &send_py(
+            "oc_dedup_chat_001",
+            "主动发送结果气泡-runner失败",
+            "sys.exit(1)",
+        ),
+    );
+    let notice_b = make_notice("wt_cb_b", "summary B");
+    let outcome_b = dispatch_manager_callback_turn(
+        &service,
+        &key,
+        &route,
+        std::slice::from_ref(&notice_b),
+        Duration::from_secs(2),
+    )
+    .await;
+    assert_eq!(outcome_b, CallbackTurnOutcome::Completed);
+    let sent_b = count_feishu_sends();
+    assert_eq!(
+        sent_b.len(),
+        1,
+        "expected only proactive send on error, got: {sent_b:?}"
+    );
+    assert!(sent_b[0]
+        .to_string()
+        .contains("主动发送结果气泡-runner失败"));
+
+    // 3) Proactive `im send` in turn + runner preempted (Stopped) -> skip retry & fallback.
+    captured.lock().clear();
+    let sentinel = temp.path().join("sent_before_preempt.flag");
+    configure_mock_runner(
+        &service,
+        &send_py(
+            "oc_dedup_chat_001",
+            "主动发送结果气泡-被抢占",
+            &format!(
+                "open({:?}, 'w').write('ok'); import time; time.sleep(15)",
+                sentinel.display().to_string()
+            ),
+        ),
+    );
+    let notice_c = make_notice("wt_cb_c", "summary C");
+    let svc_c = Arc::clone(&service);
+    let key_c = key.clone();
+    let route_c = route.clone();
+    let handle_c = tokio::spawn(async move {
+        dispatch_manager_callback_turn(
+            &svc_c,
+            &key_c,
+            &route_c,
+            std::slice::from_ref(&notice_c),
+            Duration::from_secs(2),
+        )
+        .await
+    });
+    for _ in 0..200 {
+        if sentinel.exists() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(
+        sentinel.exists(),
+        "mock runner did not finish proactive im send"
+    );
+    let mut stopped = false;
+    for _ in 0..100 {
+        if crate::handlers::im_gateway::request_agent_stop_with_runs_root(
+            &service.agent_session_manager,
+            &session_key,
+            &crate::im_gateway::external_cli::default_runs_root(),
+        )
+        .await
+        .unwrap_or(false)
+        {
+            stopped = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(stopped, "failed to preempt active callback runner");
+    let outcome_c = handle_c.await.unwrap();
+    assert_eq!(outcome_c, CallbackTurnOutcome::Completed);
+    let sent_c = count_feishu_sends();
+    assert_eq!(
+        sent_c.len(),
+        1,
+        "expected only proactive send on preemption, got: {sent_c:?}"
+    );
+    assert!(sent_c[0].to_string().contains("主动发送结果气泡-被抢占"));
+
+    // 3b) No proactive send + runner preempted (Stopped) -> returns Preempted for retry/fallback.
+    captured.lock().clear();
+    let sentinel_no_send = temp.path().join("preempt_without_send.flag");
+    configure_mock_runner(
+        &service,
+        &format!(
+            "import sys, time; sys.stdin.buffer.read(); open({:?}, 'w').write('ok'); time.sleep(15)",
+            sentinel_no_send.display().to_string()
+        ),
+    );
+    let notice_c2 = make_notice("wt_cb_c2", "summary C2");
+    let svc_c2 = Arc::clone(&service);
+    let key_c2 = key.clone();
+    let route_c2 = route.clone();
+    let handle_c2 = tokio::spawn(async move {
+        dispatch_manager_callback_turn(
+            &svc_c2,
+            &key_c2,
+            &route_c2,
+            std::slice::from_ref(&notice_c2),
+            Duration::from_secs(2),
+        )
+        .await
+    });
+    for _ in 0..200 {
+        if sentinel_no_send.exists() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(sentinel_no_send.exists());
+    let mut stopped_c2 = false;
+    for _ in 0..100 {
+        if crate::handlers::im_gateway::request_agent_stop_with_runs_root(
+            &service.agent_session_manager,
+            &session_key,
+            &crate::im_gateway::external_cli::default_runs_root(),
+        )
+        .await
+        .unwrap_or(false)
+        {
+            stopped_c2 = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(stopped_c2);
+    assert_eq!(handle_c2.await.unwrap(), CallbackTurnOutcome::Preempted);
+    assert!(count_feishu_sends().is_empty());
+
+    // 4) No proactive send + empty reply -> still delivers fallback notice.
+    captured.lock().clear();
+    configure_mock_runner(&service, "import sys; sys.stdin.buffer.read(); sys.exit(0)");
+    let notice_d = make_notice("wt_cb_d", "无主动发送空回复兜底");
+    let outcome_d = dispatch_manager_callback_turn(
+        &service,
+        &key,
+        &route,
+        std::slice::from_ref(&notice_d),
+        Duration::from_secs(2),
+    )
+    .await;
+    assert_eq!(outcome_d, CallbackTurnOutcome::Completed);
+    let sent_d = count_feishu_sends();
+    assert_eq!(sent_d.len(), 1, "expected fallback send, got: {sent_d:?}");
+    assert!(sent_d[0].to_string().contains("wt_cb_d"));
+    assert!(sent_d[0].to_string().contains("无主动发送空回复兜底"));
+
+    // 5) No proactive send + runner error -> still delivers fallback notice.
+    captured.lock().clear();
+    configure_mock_runner(&service, "import sys; sys.stdin.buffer.read(); sys.exit(1)");
+    let notice_e = make_notice("wt_cb_e", "无主动发送出错兜底");
+    let outcome_e = dispatch_manager_callback_turn(
+        &service,
+        &key,
+        &route,
+        std::slice::from_ref(&notice_e),
+        Duration::from_secs(2),
+    )
+    .await;
+    assert_eq!(outcome_e, CallbackTurnOutcome::Completed);
+    let sent_e = count_feishu_sends();
+    assert_eq!(
+        sent_e.len(),
+        1,
+        "expected fallback send on error, got: {sent_e:?}"
+    );
+    assert!(sent_e[0].to_string().contains("wt_cb_e"));
+    assert!(sent_e[0].to_string().contains("无主动发送出错兜底"));
+
+    // 6) Previous turn's outbound message + outbound to ANOTHER chat sharing the same 8-char prefix
+    //    must NOT suppress fallback for `oc_dedup_chat_001`.
+    captured.lock().clear();
+    configure_mock_runner(
+        &service,
+        &send_py("oc_dedup_chat_002", "发给另一个会话的消息", "sys.exit(0)"),
+    );
+    let notice_f = make_notice("wt_cb_f", "跨会话与旧消息不误抑制");
+    let outcome_f = dispatch_manager_callback_turn(
+        &service,
+        &key,
+        &route,
+        std::slice::from_ref(&notice_f),
+        Duration::from_secs(2),
+    )
+    .await;
+    assert_eq!(outcome_f, CallbackTurnOutcome::Completed);
+    let sent_f = count_feishu_sends();
+    assert_eq!(
+        sent_f.len(),
+        2,
+        "expected send to other chat AND fallback to target chat, got: {sent_f:?}"
+    );
+    assert!(sent_f
+        .iter()
+        .any(|m| m.to_string().contains("发给另一个会话的消息")));
+    assert!(sent_f
+        .iter()
+        .any(|m| m.to_string().contains("wt_cb_f")
+            && m.to_string().contains("跨会话与旧消息不误抑制")));
+
+    // 7) Runner spawn error (`Err(error)` branch) without proactive send -> delivers fallback.
+    captured.lock().clear();
+    {
+        let mut ext = service.external_cli_config_store.load();
+        ext.default_runner_id = "mock-mgr".to_string();
+        ext.runners.insert(
+            "mock-mgr".to_string(),
+            ExternalCliAgentSettings {
+                enabled: true,
+                adapter: "custom".to_string(),
+                instructions: None,
+                adapter_config: ExternalCliAdapterConfig {
+                    executable: Some("/nonexistent-bifrost-callback-runner".to_string()),
+                    args: vec![],
+                    timeout_secs: Some(5),
+                    ..Default::default()
+                },
+                inject_bifrost_tools: false,
+                skill_paths: Vec::new(),
+                delivery_mode: ExternalCliDeliveryMode::FinalReply,
+            },
+        );
+        service.external_cli_config_store.save(ext).unwrap();
+    }
+    let notice_g = make_notice("wt_cb_g", "runner启动报错兜底");
+    let outcome_g = dispatch_manager_callback_turn(
+        &service,
+        &key,
+        &route,
+        std::slice::from_ref(&notice_g),
+        Duration::from_secs(2),
+    )
+    .await;
+    assert_eq!(outcome_g, CallbackTurnOutcome::Completed);
+    let sent_g = count_feishu_sends();
+    assert_eq!(
+        sent_g.len(),
+        1,
+        "expected fallback on runner spawn error, got: {sent_g:?}"
+    );
+    assert!(sent_g[0].to_string().contains("wt_cb_g"));
+
+    // 8) Repeated preemption through `ManagerCallbackDispatcher::enqueue_task_event`
+    //    retries `MAX_PREEMPT_RETRIES` times and sends fallback when no proactive send occurred.
+    captured.lock().clear();
+    std::env::set_var("BIFROST_MANAGER_CALLBACK_DEBOUNCE_MS", "20");
+    let preempt_counter = temp.path().join("preempt_runs.log");
+    configure_mock_runner(
+        &service,
+        &format!(
+            "import sys, time; sys.stdin.buffer.read(); open({:?}, 'a').write('x\\n'); time.sleep(15)",
+            preempt_counter.display().to_string()
+        ),
+    );
+    let now = now_ms();
+    let preempt_task = ManagerTask {
+        task_id: "wt_cb_preempt_repeat".to_string(),
+        provider_id: provider.id.clone(),
+        parent_session_key: session_key.clone(),
+        worker_session_key: "mgr-worker:feishu-cb-dedup:wt_cb_preempt_repeat".to_string(),
+        name: "Repeated Preempt Task".to_string(),
+        role: ManagerTaskRole::Worker,
+        depth: 1,
+        runner_id: "mock-mgr".to_string(),
+        adapter: "mock".to_string(),
+        model: None,
+        reasoning_effort: None,
+        prompt: "work".to_string(),
+        work_dir: temp.path().display().to_string(),
+        source_repo_dir: None,
+        worktree_path: None,
+        worktree_branch: None,
+        device_selector: None,
+        device_name: None,
+        remote_call_id: None,
+        status: ManagerTaskStatus::Completed,
+        im_receive_id_type: Some("chat_id".to_string()),
+        im_receive_id: Some("oc_dedup_chat_001".to_string()),
+        im_reply_to_message_id: None,
+        im_thread_id: None,
+        progress_card_message_id: None,
+        show_progress_card: false,
+        notify_parent: true,
+        pending_question: None,
+        latest_run_id: None,
+        summary: Some("多次被抢占最终兜底".to_string()),
+        error: None,
+        last_event_summary: None,
+        adopted_external_session_id: None,
+        created_at: now,
+        updated_at: now,
+        started_at: Some(now),
+        finished_at: Some(now),
+    };
+    service
+        .manager_callbacks
+        .enqueue_task_event(Arc::clone(&service), &preempt_task)
+        .await;
+    let mut preempted_attempts = 0usize;
+    for _ in 0..3 {
+        let target_runs = preempted_attempts + 1;
+        for _ in 0..200 {
+            let count = std::fs::read_to_string(&preempt_counter)
+                .map(|s| s.lines().count())
+                .unwrap_or(0);
+            if count >= target_runs {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let mut stopped = false;
+        for _ in 0..100 {
+            if crate::handlers::im_gateway::request_agent_stop_with_runs_root(
+                &service.agent_session_manager,
+                &session_key,
+                &crate::im_gateway::external_cli::default_runs_root(),
+            )
+            .await
+            .unwrap_or(false)
+            {
+                stopped = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(stopped, "failed to preempt attempt {target_runs}");
+        preempted_attempts = target_runs;
+    }
+    for _ in 0..200 {
+        if !count_feishu_sends().is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    std::env::remove_var("BIFROST_MANAGER_CALLBACK_DEBOUNCE_MS");
+    let sent_h = count_feishu_sends();
+    assert_eq!(
+        sent_h.len(),
+        1,
+        "expected repeated preemption fallback notice, got: {sent_h:?}"
+    );
+    assert!(sent_h[0].to_string().contains("wt_cb_preempt_repeat"));
+    assert!(sent_h[0].to_string().contains("多次被抢占最终兜底"));
+
+    admin_task.abort();
+    feishu_task.abort();
+}

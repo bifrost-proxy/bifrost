@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -113,12 +113,36 @@ impl CallbackRoute {
     }
 }
 
+#[derive(Debug, Clone)]
+pub(super) struct OutboundTurnBaseline {
+    pub(super) started_at_ms: u64,
+    pub(super) existing_ids_at_start: HashSet<String>,
+}
+
+impl OutboundTurnBaseline {
+    pub(super) fn capture(service: &ImGatewayService, provider_id: &str) -> Self {
+        let started_at_ms = now_ms();
+        let existing_ids_at_start = service
+            .message_log_store
+            .list_by_provider(provider_id)
+            .into_iter()
+            .filter(|log| log.timestamp >= started_at_ms)
+            .map(|log| log.id)
+            .collect();
+        Self {
+            started_at_ms,
+            existing_ids_at_start,
+        }
+    }
+}
+
 struct PendingCallbackBucket {
     route: CallbackRoute,
     notices: Vec<WorkerCallbackNotice>,
     draining: bool,
     last_enqueued_at: Instant,
     preempt_retries: u8,
+    first_dispatch_baseline: Option<OutboundTurnBaseline>,
 }
 
 #[derive(Default)]
@@ -171,6 +195,7 @@ impl ManagerCallbackDispatcher {
                     draining: false,
                     last_enqueued_at: Instant::now(),
                     preempt_retries: 0,
+                    first_dispatch_baseline: None,
                 });
             upsert_coalesced_notice(&mut entry.notices, notice);
             entry.last_enqueued_at = Instant::now();
@@ -261,10 +286,16 @@ impl ManagerCallbackDispatcher {
                 let notices = std::mem::take(&mut bucket.notices);
                 let route = bucket.route.clone();
                 let preempt_retries = bucket.preempt_retries;
-                (route, notices, preempt_retries)
+                let baseline = bucket
+                    .first_dispatch_baseline
+                    .get_or_insert_with(|| {
+                        OutboundTurnBaseline::capture(&service, &key.provider_id)
+                    })
+                    .clone();
+                (route, notices, preempt_retries, baseline)
             };
 
-            let (route, notices, preempt_retries) = drained;
+            let (route, notices, preempt_retries, first_dispatch_baseline) = drained;
             let outcome =
                 dispatch_manager_callback_turn(&service, &key, &route, &notices, wait_budget).await;
 
@@ -273,6 +304,7 @@ impl ManagerCallbackDispatcher {
                     let mut guard = self.buckets.lock().await;
                     if let Some(bucket) = guard.get_mut(&key) {
                         bucket.preempt_retries = 0;
+                        bucket.first_dispatch_baseline = None;
                         if bucket.notices.is_empty() {
                             guard.remove(&key);
                             return;
@@ -301,6 +333,7 @@ impl ManagerCallbackDispatcher {
                                     draining: true,
                                     last_enqueued_at: Instant::now(),
                                     preempt_retries: 0,
+                                    first_dispatch_baseline: Some(first_dispatch_baseline.clone()),
                                 });
                         let existing = std::mem::take(&mut entry.notices);
                         for notice in notices {
@@ -315,28 +348,38 @@ impl ManagerCallbackDispatcher {
                         tokio::time::sleep(Duration::from_millis(CALLBACK_BUSY_POLL_INTERVAL_MS))
                             .await;
                     } else {
-                        warn!(
-                            provider_id = %key.provider_id,
-                            session_key = %key.parent_session_key,
-                            count = notices.len(),
-                            "manager callback turn preempted repeatedly; sending direct fallback notice"
-                        );
                         if let Some(provider) = service.provider_store.get(&key.provider_id) {
-                            let fallback = format_fallback_user_notice(&notices);
-                            deliver_manager_callback_to_im(
+                            if let Some(fallback) = resolve_callback_fallback_notice(
                                 &service,
                                 &provider,
                                 &route,
                                 &key.parent_session_key,
                                 &notices,
-                                &fallback,
-                                false,
-                            )
-                            .await;
+                                &first_dispatch_baseline,
+                                "repeated preemption",
+                            ) {
+                                warn!(
+                                    provider_id = %key.provider_id,
+                                    session_key = %key.parent_session_key,
+                                    count = notices.len(),
+                                    "manager callback turn preempted repeatedly; sending direct fallback notice"
+                                );
+                                deliver_manager_callback_to_im(
+                                    &service,
+                                    &provider,
+                                    &route,
+                                    &key.parent_session_key,
+                                    &notices,
+                                    &fallback,
+                                    false,
+                                )
+                                .await;
+                            }
                         }
                         let mut guard = self.buckets.lock().await;
                         if let Some(bucket) = guard.get_mut(&key) {
                             bucket.preempt_retries = 0;
+                            bucket.first_dispatch_baseline = None;
                             if bucket.notices.is_empty() {
                                 guard.remove(&key);
                                 return;
@@ -709,6 +752,11 @@ pub(super) async fn dispatch_manager_callback_turn(
         let runtime = crate::im_gateway::external_cli::ExternalCliRuntime::new(
             crate::im_gateway::external_cli::default_runs_root(),
         );
+        let turn_baseline = if is_callback_turn {
+            Some(OutboundTurnBaseline::capture(service, &provider.id))
+        } else {
+            None
+        };
         let result = if is_callback_turn {
             match tokio::time::timeout(
                 callback_timeout_duration(),
@@ -728,7 +776,24 @@ pub(super) async fn dispatch_manager_callback_turn(
 
         if let Ok(ref run_result) = result {
             if is_callback_turn && matches!(run_result.status, ExternalCliRunStatus::Stopped) {
-                outcome = CallbackTurnOutcome::Preempted;
+                if turn_baseline.as_ref().is_some_and(|baseline| {
+                    has_proactive_outbound_since(
+                        service,
+                        &provider,
+                        &current_route,
+                        &key.parent_session_key,
+                        baseline,
+                    )
+                }) {
+                    info!(
+                        provider_id = %provider.id,
+                        session_key = %key.parent_session_key,
+                        "manager callback turn was preempted after proactive outbound send; skipping retry and fallback notice"
+                    );
+                    outcome = CallbackTurnOutcome::Completed;
+                } else {
+                    outcome = CallbackTurnOutcome::Preempted;
+                }
                 break;
             }
         }
@@ -740,8 +805,30 @@ pub(super) async fn dispatch_manager_callback_turn(
         let reply_text = match result {
             Ok(run_result) => {
                 let text = run_result.response.trim().to_string();
-                let effective_reply = if text.is_empty() && is_callback_turn {
-                    format_fallback_user_notice(notices)
+                let run_failed = matches!(
+                    run_result.status,
+                    ExternalCliRunStatus::Failed | ExternalCliRunStatus::TimedOut
+                );
+                let effective_reply = if is_callback_turn && (text.is_empty() || run_failed) {
+                    let reason = if run_failed {
+                        "runner non-success status"
+                    } else {
+                        "empty final reply"
+                    };
+                    turn_baseline
+                        .as_ref()
+                        .and_then(|baseline| {
+                            resolve_callback_fallback_notice(
+                                service,
+                                &provider,
+                                &current_route,
+                                &key.parent_session_key,
+                                notices,
+                                baseline,
+                                reason,
+                            )
+                        })
+                        .unwrap_or_default()
                 } else {
                     text
                 };
@@ -777,10 +864,23 @@ pub(super) async fn dispatch_manager_callback_turn(
                     provider_id = %provider.id,
                     session_key = %key.parent_session_key,
                     error = %error,
-                    "manager callback runner execution failed; falling back to direct notice"
+                    "manager callback runner execution failed"
                 );
                 if is_callback_turn {
-                    format_fallback_user_notice(notices)
+                    turn_baseline
+                        .as_ref()
+                        .and_then(|baseline| {
+                            resolve_callback_fallback_notice(
+                                service,
+                                &provider,
+                                &current_route,
+                                &key.parent_session_key,
+                                notices,
+                                baseline,
+                                "runner execution failed",
+                            )
+                        })
+                        .unwrap_or_default()
                 } else {
                     String::new()
                 }
@@ -851,6 +951,150 @@ pub(super) async fn dispatch_manager_callback_turn(
     }
     service.agent_session_manager.return_session(session);
     outcome
+}
+
+fn callback_expected_receive_ids(
+    provider: &ImProviderConfig,
+    route: &CallbackRoute,
+    parent_session_key: &str,
+) -> (Vec<String>, bool) {
+    let is_group_session = parent_session_key.contains(":group:");
+    let route_receive_id = route
+        .im_receive_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|v| !v.is_empty());
+    let owner_open_id = provider
+        .owner_open_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|v| !v.is_empty());
+
+    let mut expected = Vec::new();
+    let mut allow_owner_alias = false;
+
+    if let Some(rid) = route_receive_id {
+        expected.push(rid.to_string());
+    }
+
+    if let Some(owner) = owner_open_id {
+        let include_owner = match route_receive_id {
+            None => true,
+            Some(rid) if rid == owner => true,
+            Some(rid) if !is_group_session => {
+                let is_different_direct_open_id = route.im_receive_id_type.as_deref()
+                    == Some("open_id")
+                    || rid.starts_with("ou_");
+                let session_points_to_other_open_id = parent_session_key
+                    .rsplit(':')
+                    .next()
+                    .is_some_and(|seg| seg.starts_with("ou_") && seg != owner);
+                !is_different_direct_open_id && !session_points_to_other_open_id
+            }
+            _ => false,
+        };
+        if include_owner {
+            allow_owner_alias = true;
+            if !expected.iter().any(|id| id == owner) {
+                expected.push(owner.to_string());
+            }
+        }
+    }
+
+    (expected, allow_owner_alias)
+}
+
+fn is_proactive_outbound_log(log: &ImMessageLog) -> bool {
+    if log.direction != MessageDirection::Outbound || log.status != MessageStatus::Success {
+        return false;
+    }
+    if let Some(msg_type) = log.msg_type.as_deref().map(str::trim) {
+        let lower = msg_type.to_ascii_lowercase();
+        if lower == "ephemeral_interactive" || lower.contains("progress") {
+            return false;
+        }
+    }
+    if let Some(trigger) = log.trigger.as_deref().map(str::trim) {
+        let lower = trigger.to_ascii_lowercase();
+        if lower == "online"
+            || lower == "feishu_group_permission"
+            || lower == "group_context"
+            || lower == "websocket"
+            || lower == "agent_continuation"
+            || lower.starts_with("welcome_")
+            || lower.starts_with("schedule:")
+            || lower.contains("progress")
+        {
+            return false;
+        }
+    }
+    true
+}
+
+pub(super) fn has_proactive_outbound_since(
+    service: &ImGatewayService,
+    provider: &ImProviderConfig,
+    route: &CallbackRoute,
+    parent_session_key: &str,
+    baseline: &OutboundTurnBaseline,
+) -> bool {
+    let (expected_ids, allow_owner_alias) =
+        callback_expected_receive_ids(provider, route, parent_session_key);
+    if expected_ids.is_empty() {
+        return false;
+    }
+    service
+        .message_log_store
+        .list_by_provider(&provider.id)
+        .into_iter()
+        .any(|log| {
+            if log.timestamp < baseline.started_at_ms
+                || baseline.existing_ids_at_start.contains(&log.id)
+                || !is_proactive_outbound_log(&log)
+            {
+                return false;
+            }
+            let Some(target_id) = log
+                .target_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+            else {
+                return false;
+            };
+            if expected_ids.iter().any(|id| id == target_id) {
+                return true;
+            }
+            if allow_owner_alias && matches!(target_id, "__owner__" | "owner") {
+                return true;
+            }
+            service.target_store.get(target_id).is_some_and(|target| {
+                target.provider_id == provider.id
+                    && expected_ids.iter().any(|id| id == target.receive_id.trim())
+            })
+        })
+}
+
+pub(super) fn resolve_callback_fallback_notice(
+    service: &ImGatewayService,
+    provider: &ImProviderConfig,
+    route: &CallbackRoute,
+    parent_session_key: &str,
+    notices: &[WorkerCallbackNotice],
+    baseline: &OutboundTurnBaseline,
+    reason: &str,
+) -> Option<String> {
+    if has_proactive_outbound_since(service, provider, route, parent_session_key, baseline) {
+        info!(
+            provider_id = %provider.id,
+            session_key = %parent_session_key,
+            reason,
+            "skipping duplicate callback fallback notice because proactive outbound message was already sent in this turn"
+        );
+        None
+    } else {
+        Some(format_fallback_user_notice(notices))
+    }
 }
 
 fn format_fallback_user_notice(notices: &[WorkerCallbackNotice]) -> String {
@@ -1686,5 +1930,350 @@ mod tests {
         .await;
 
         server.abort();
+    }
+
+    #[test]
+    fn proactive_outbound_detection_matches_session_scope_filters_noise_and_refreshes_across_stores(
+    ) {
+        let temp = tempfile::tempdir().unwrap();
+        let service = ImGatewayService::new(temp.path());
+        // Simulate a separate `im_gateway` auxiliary worker writing to the same on-disk store.
+        let writer_store = ImMessageLogStore::new(temp.path());
+
+        let mut provider = crate::handlers::im_gateway::tests::test_provider();
+        provider.id = "feishu-dedup".to_string();
+        provider.owner_open_id = Some("ou_owner_1".to_string());
+        service.provider_store.add(provider.clone()).unwrap();
+        service
+            .target_store
+            .add(ImTarget {
+                id: "tgt_group_1".to_string(),
+                provider_id: provider.id.clone(),
+                display_name: "Group 1".to_string(),
+                receive_id_type: "chat_id".to_string(),
+                receive_id: "oc_group_alpha_001".to_string(),
+                default_msg_type: "text".to_string(),
+                enabled: true,
+                created_at: 0,
+                updated_at: 0,
+            })
+            .unwrap();
+
+        let make_log = |id: &str,
+                        provider_id: &str,
+                        direction: MessageDirection,
+                        status: MessageStatus,
+                        timestamp: u64,
+                        target_id: Option<&str>,
+                        msg_type: Option<&str>,
+                        trigger: Option<&str>| ImMessageLog {
+            id: id.to_string(),
+            provider_id: provider_id.to_string(),
+            direction,
+            status,
+            timestamp,
+            target_id: target_id.map(str::to_string),
+            target_name: None,
+            message_id: Some(format!("om_{id}")),
+            msg_type: msg_type.map(str::to_string),
+            content_preview: Some("body".to_string()),
+            content: Some("body".to_string()),
+            trigger: trigger.map(str::to_string),
+            error: None,
+            sender_open_id: None,
+            event_id: None,
+            reaction_added: None,
+        };
+
+        let p2p_route = CallbackRoute {
+            im_receive_id_type: Some("chat_id".to_string()),
+            im_receive_id: Some("oc_p2p_owner".to_string()),
+            im_reply_to_message_id: None,
+            im_thread_id: None,
+        };
+        let group_route = CallbackRoute {
+            im_receive_id_type: Some("chat_id".to_string()),
+            im_receive_id: Some("oc_group_alpha_001".to_string()),
+            im_reply_to_message_id: None,
+            im_thread_id: None,
+        };
+        let other_dm_route = CallbackRoute {
+            im_receive_id_type: Some("open_id".to_string()),
+            im_receive_id: Some("ou_other_user".to_string()),
+            im_reply_to_message_id: None,
+            im_thread_id: None,
+        };
+        let empty_route = CallbackRoute::default();
+        let mut no_owner_provider = provider.clone();
+        no_owner_provider.owner_open_id = None;
+        let base_ts = 10_000u64;
+        let baseline = OutboundTurnBaseline {
+            started_at_ms: base_ts,
+            existing_ids_at_start: HashSet::from(["same_ms_existing".to_string()]),
+        };
+
+        // Empty expected IDs never match.
+        assert!(!has_proactive_outbound_since(
+            &service,
+            &no_owner_provider,
+            &empty_route,
+            "im:feishu-dedup:direct:unknown",
+            &baseline,
+        ));
+
+        // Seed pre-turn message, same-ms pre-existing message, noise messages, failed send,
+        // inbound message, other provider, and another chat sharing the same 8-char prefix.
+        for log in [
+            make_log(
+                "old_msg",
+                &provider.id,
+                MessageDirection::Outbound,
+                MessageStatus::Success,
+                base_ts - 1,
+                Some("oc_p2p_owner"),
+                Some("post"),
+                Some("api"),
+            ),
+            make_log(
+                "same_ms_existing",
+                &provider.id,
+                MessageDirection::Outbound,
+                MessageStatus::Success,
+                base_ts,
+                Some("oc_p2p_owner"),
+                Some("post"),
+                Some("manager_callback"),
+            ),
+            make_log(
+                "inbound_msg",
+                &provider.id,
+                MessageDirection::Inbound,
+                MessageStatus::Success,
+                base_ts + 5,
+                Some("oc_p2p_owner"),
+                Some("text"),
+                Some("websocket"),
+            ),
+            make_log(
+                "failed_msg",
+                &provider.id,
+                MessageDirection::Outbound,
+                MessageStatus::Failed,
+                base_ts + 5,
+                Some("oc_p2p_owner"),
+                Some("post"),
+                Some("api"),
+            ),
+            make_log(
+                "ephemeral_noise",
+                &provider.id,
+                MessageDirection::Outbound,
+                MessageStatus::Success,
+                base_ts + 5,
+                Some("oc_p2p_owner"),
+                Some("ephemeral_interactive"),
+                Some("agent"),
+            ),
+            make_log(
+                "progress_type_noise",
+                &provider.id,
+                MessageDirection::Outbound,
+                MessageStatus::Success,
+                base_ts + 5,
+                Some("oc_p2p_owner"),
+                Some("progress_card"),
+                Some("agent"),
+            ),
+            make_log(
+                "progress_trigger_noise",
+                &provider.id,
+                MessageDirection::Outbound,
+                MessageStatus::Success,
+                base_ts + 5,
+                Some("oc_p2p_owner"),
+                Some("interactive"),
+                Some("worker_progress_update"),
+            ),
+            make_log(
+                "schedule_noise",
+                &provider.id,
+                MessageDirection::Outbound,
+                MessageStatus::Success,
+                base_ts + 5,
+                Some("oc_p2p_owner"),
+                Some("post"),
+                Some("schedule:cron_1"),
+            ),
+            make_log(
+                "welcome_noise",
+                &provider.id,
+                MessageDirection::Outbound,
+                MessageStatus::Success,
+                base_ts + 5,
+                Some("oc_p2p_owner"),
+                Some("interactive"),
+                Some("welcome_p2p"),
+            ),
+            make_log(
+                "online_noise",
+                &provider.id,
+                MessageDirection::Outbound,
+                MessageStatus::Success,
+                base_ts + 5,
+                Some("oc_p2p_owner"),
+                Some("text"),
+                Some("online"),
+            ),
+            make_log(
+                "empty_target",
+                &provider.id,
+                MessageDirection::Outbound,
+                MessageStatus::Success,
+                base_ts + 5,
+                Some("   "),
+                Some("post"),
+                Some("api"),
+            ),
+            make_log(
+                "other_provider",
+                "feishu-other",
+                MessageDirection::Outbound,
+                MessageStatus::Success,
+                base_ts + 5,
+                Some("oc_p2p_owner"),
+                Some("post"),
+                Some("api"),
+            ),
+            make_log(
+                "other_group_same_prefix",
+                &provider.id,
+                MessageDirection::Outbound,
+                MessageStatus::Success,
+                base_ts + 5,
+                Some("oc_group_alpha_002"),
+                Some("post"),
+                Some("api:bundle-1"),
+            ),
+        ] {
+            writer_store.add(log).unwrap();
+        }
+
+        let sample_notices = vec![WorkerCallbackNotice {
+            task_id: "wt_dedup_1".to_string(),
+            name: "Dedup".to_string(),
+            status: ManagerTaskStatus::Completed,
+            runner_id: "codex".to_string(),
+            work_dir: "/tmp".to_string(),
+            worktree_branch: None,
+            device_name: None,
+            summary: Some("Done".to_string()),
+            error: None,
+            pending_question: None,
+            progress_card_message_id: None,
+        }];
+        assert!(!has_proactive_outbound_since(
+            &service,
+            &provider,
+            &p2p_route,
+            "im:feishu-dedup:direct:ou_owner_1",
+            &baseline,
+        ));
+        assert!(!has_proactive_outbound_since(
+            &service,
+            &provider,
+            &group_route,
+            "im:feishu-dedup:group:oc_group_alpha_001",
+            &baseline,
+        ));
+        assert!(resolve_callback_fallback_notice(
+            &service,
+            &provider,
+            &p2p_route,
+            "im:feishu-dedup:direct:ou_owner_1",
+            &sample_notices,
+            &baseline,
+            "empty final reply",
+        )
+        .is_some());
+
+        // Owner alias (`__owner__`) matches owner's P2P DM, but NOT a group chat or another user's DM.
+        writer_store
+            .add(make_log(
+                "owner_send",
+                &provider.id,
+                MessageDirection::Outbound,
+                MessageStatus::Success,
+                base_ts + 10,
+                Some("__owner__"),
+                Some("post"),
+                Some("api"),
+            ))
+            .unwrap();
+        assert!(has_proactive_outbound_since(
+            &service,
+            &provider,
+            &p2p_route,
+            "im:feishu-dedup:direct:ou_owner_1",
+            &baseline,
+        ));
+        assert!(has_proactive_outbound_since(
+            &service,
+            &provider,
+            &empty_route,
+            "im:feishu-dedup:direct:ou_owner_1",
+            &baseline,
+        ));
+        assert!(resolve_callback_fallback_notice(
+            &service,
+            &provider,
+            &p2p_route,
+            "im:feishu-dedup:direct:ou_owner_1",
+            &sample_notices,
+            &baseline,
+            "empty final reply",
+        )
+        .is_none());
+        assert!(!has_proactive_outbound_since(
+            &service,
+            &provider,
+            &group_route,
+            "im:feishu-dedup:group:oc_group_alpha_001",
+            &baseline,
+        ));
+        assert!(!has_proactive_outbound_since(
+            &service,
+            &provider,
+            &other_dm_route,
+            "im:feishu-dedup:direct:ou_other_user",
+            &baseline,
+        ));
+        assert!(!has_proactive_outbound_since(
+            &service,
+            &provider,
+            &p2p_route,
+            "im:feishu-dedup:direct:ou_other_user",
+            &baseline,
+        ));
+
+        // Legacy target_store target ID resolves to group's receive_id (`oc_group_alpha_001`).
+        writer_store
+            .add(make_log(
+                "target_id_send",
+                &provider.id,
+                MessageDirection::Outbound,
+                MessageStatus::Success,
+                base_ts + 15,
+                Some("tgt_group_1"),
+                Some("text"),
+                Some("api"),
+            ))
+            .unwrap();
+        assert!(has_proactive_outbound_since(
+            &service,
+            &provider,
+            &group_route,
+            "im:feishu-dedup:group:oc_group_alpha_001",
+            &baseline,
+        ));
     }
 }
