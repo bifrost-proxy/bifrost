@@ -160,6 +160,39 @@ class CoverageChangedTests(unittest.TestCase):
             self.assertFalse(profile.exists())
             self.assertTrue(artifact.exists())
 
+    def test_sanitized_coverage_env_strips_sccache_and_proxies(self) -> None:
+        dirty = {
+            "PATH": "/usr/bin",
+            "RUSTC_WRAPPER": "sccache",
+            "CARGO_BUILD_RUSTC_WRAPPER": "sccache",
+            "RUSTC_WORKSPACE_WRAPPER": "sccache",
+            "HTTP_PROXY": "http://127.0.0.1:9900",
+            "HTTPS_PROXY": "http://127.0.0.1:9900",
+            "ALL_PROXY": "socks5://127.0.0.1:9900",
+            "http_proxy": "http://127.0.0.1:9900",
+            "https_proxy": "http://127.0.0.1:9900",
+            "all_proxy": "socks5://127.0.0.1:9900",
+        }
+        clean = coverage_changed.sanitized_coverage_env(
+            dirty, jobs=4, target_dir=Path("/tmp/cov-target")
+        )
+        for removed in (
+            "RUSTC_WRAPPER",
+            "CARGO_BUILD_RUSTC_WRAPPER",
+            "RUSTC_WORKSPACE_WRAPPER",
+            "HTTP_PROXY",
+            "HTTPS_PROXY",
+            "ALL_PROXY",
+            "http_proxy",
+            "https_proxy",
+            "all_proxy",
+        ):
+            self.assertNotIn(removed, clean)
+        self.assertEqual(clean["NO_PROXY"], "*")
+        self.assertEqual(clean["no_proxy"], "*")
+        self.assertEqual(clean["SKIP_FRONTEND_BUILD"], "1")
+        self.assertEqual(clean["PATH"], "/usr/bin")
+
 
 if __name__ == "__main__":
     unittest.main()

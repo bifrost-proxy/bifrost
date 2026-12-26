@@ -1,5 +1,6 @@
 target
-.cargo/
+.cargo/*
+!.cargo/config.toml
 .trae/documents
 node_modules
 site/node_modules

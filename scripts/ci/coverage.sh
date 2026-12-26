@@ -43,18 +43,61 @@ usage() {
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    --html)       FORMAT="html"; shift ;;
-    --lcov)       FORMAT="lcov"; shift ;;
-    --json)       FORMAT="json"; shift ;;
-    --fail-under) FAIL_UNDER="$2"; shift 2 ;;
-    --open)       FORMAT="html"; OPEN_REPORT=1; shift ;;
-    --output-dir) OUTPUT_DIR="$2"; shift 2 ;;
-    -p|--package) PACKAGE="$2"; shift 2 ;;
-    -h|--help)    usage; exit 0 ;;
-    --)           shift; EXTRA_ARGS+=("$@"); break ;;
-    *)            echo -e "${RED}Unknown option: $1${NC}" >&2; usage; exit 1 ;;
+    --html)
+      FORMAT="html"
+      shift
+      ;;
+    --lcov)
+      FORMAT="lcov"
+      shift
+      ;;
+    --json)
+      FORMAT="json"
+      shift
+      ;;
+    --fail-under)
+      FAIL_UNDER="$2"
+      shift 2
+      ;;
+    --open)
+      FORMAT="html"
+      OPEN_REPORT=1
+      shift
+      ;;
+    --output-dir)
+      OUTPUT_DIR="$2"
+      shift 2
+      ;;
+    -p | --package)
+      PACKAGE="$2"
+      shift 2
+      ;;
+    -h | --help)
+      usage
+      exit 0
+      ;;
+    --)
+      shift
+      EXTRA_ARGS+=("$@")
+      break
+      ;;
+    *)
+      echo -e "${RED}Unknown option: $1${NC}" >&2
+      usage
+      exit 1
+      ;;
   esac
 done
+
+# Never let a global sccache wrapper collide with llvm-cov instrumentation, and
+# isolate test traffic from any host proxy (e.g. local Bifrost on port 9900).
+unset RUSTC_WRAPPER CARGO_BUILD_RUSTC_WRAPPER RUSTC_WORKSPACE_WRAPPER
+unset HTTP_PROXY HTTPS_PROXY ALL_PROXY http_proxy https_proxy all_proxy
+export NO_PROXY='*'
+export no_proxy='*'
+export BIFROST_DISABLE_TRAY="${BIFROST_DISABLE_TRAY:-1}"
+export BIFROST_SYNC_DISABLE_AUTO_LOGIN_PROMPT="${BIFROST_SYNC_DISABLE_AUTO_LOGIN_PROMPT:-1}"
+export SKIP_FRONTEND_BUILD="${SKIP_FRONTEND_BUILD:-1}"
 
 ensure_cargo_llvm_cov() {
   if ! command -v cargo-llvm-cov &>/dev/null; then
@@ -98,8 +141,7 @@ build_command() {
     json)
       cmd+=(--json --summary-only)
       ;;
-    text)
-      ;;
+    text) ;;
   esac
 
   if [[ ${#EXTRA_ARGS[@]} -gt 0 ]]; then

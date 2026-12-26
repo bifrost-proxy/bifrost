@@ -34,15 +34,15 @@ read_array() {
 }
 
 read_array all_tests < <(
-  find "$TEST_DIR" -maxdepth 1 -type f -name 'test_*.sh' -print \
-    | xargs -n1 basename \
-    | sort
+  find "$TEST_DIR" -maxdepth 1 -type f -name 'test_*.sh' -print |
+    sed 's#.*/##' |
+    sort
 )
 
 read_array selected_tests < <(
-  bash "$RUNNER" --ci --full-shell --skip-rules --skip-runner --skip-ui --skip-build --list-shell-tests \
-    | sed '/^[[:space:]]*$/d' \
-    | sort
+  bash "$RUNNER" --ci --full-shell --skip-rules --skip-runner --skip-ui --skip-build --list-shell-tests |
+    sed '/^[[:space:]]*$/d' |
+    sort
 )
 
 read_array skipped_tests < <(

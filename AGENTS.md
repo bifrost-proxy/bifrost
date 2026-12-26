@@ -549,6 +549,48 @@ let verbose_logging = matches!(log_level.as_str(), "debug" | "trace");
 
 如果涉及新的需求需要修改数据库表，请直接修改表协议，我们不考虑对旧数据兼容，当协议更新版本时，直接删除旧版本数据库，重建数据即可。
 
+## 本地提速工具链与开发/Push 门禁
+
+新机器或新开 `git worktree` 启动开发/Agent 任务时，默认按本节配置并执行，避免每个 worktree 从零冷编译或把低级错误拖到远端 CI 才暴露。
+
+### 1. 推荐本机提速软件安装与配置
+
+- **`sccache`（跨 worktree 共享 Rust 编译缓存）**：
+  ```bash
+  brew install sccache   # 或 cargo install sccache
+  ```
+  在 `~/.cargo/config.toml` 配置全局包装器，并在 shell profile 中设置 `export SCCACHE_CACHE_SIZE="30G"`：
+  ```toml
+  [build]
+  rustc-wrapper = "sccache"
+  ```
+  `make coverage-changed` 与 `scripts/ci/coverage-*.sh` 会在 `cargo llvm-cov` 插桩前自动 `unset RUSTC_WRAPPER CARGO_BUILD_RUSTC_WRAPPER`，无需手工关闭。
+- **`cargo-nextest`（并行进程单测提速）**：
+  ```bash
+  brew install cargo-nextest   # 或 cargo install cargo-nextest
+  ```
+  配合 `make test-fast` 自动优先使用 `cargo nextest run`（未安装时自动回退 `cargo test`）。
+- **`cargo-llvm-cov`（本地增量 90% 覆盖率门禁）**：
+  ```bash
+  cargo install cargo-llvm-cov && rustup component add llvm-tools-preview
+  ```
+- **仓库内置加速与跳过前端编译**：
+  - 仓库 `.cargo/config.toml` 已为 macOS 开启安全的 `split-debuginfo=unpacked`（不强制外部链接器，兼容 Linux/Windows 与交叉编译）。
+  - 未修改 `web/` 时，后端编译/测试默认携带 `SKIP_FRONTEND_BUILD=1`（`make test-fast` / `make build-backend` 自动生效），避免 `crates/bifrost-admin/build.rs` 反复触发 Vite 构建。
+
+### 2. 标准提效验证顺序（Push 前必做）
+
+1. **5 秒静态预检**：`make preflight`（完整扫描用 `make preflight PREFLIGHT_ARGS="--all"`），本地快速拦截 `cargo fmt`（触碰 `desktop/` 时含 desktop fmt）、`Cargo.lock` 同步、与 `test_upgrade_restart_e2e.sh` 同源的 `<= 1500` 行受控模块红线、Shell 语法、`check-e2e-shell-ci-coverage.sh` 以及变更 Rust 测试中的 Windows 硬编码 `"/tmp/..."` 路径坑。
+2. **极速定向单测**：`make test-fast`（或按受影响 crate 定向执行 `make test-fast TEST_FAST_ARGS="-p <crate>"` / `SKIP_FRONTEND_BUILD=1 cargo nextest run -p <crate>`）。
+3. **增量覆盖率门禁（仅改动生产 Rust 时）**：`make coverage-changed`（确保新增/修改生产 Rust 行覆盖率 `>= 90%`）。
+4. **及时清理废弃 worktree**：任务合入或结束后及时运行 `git worktree remove <path>` 或 `bifrost agent archive --cleanup-worktree`，回收动辄数十 GB 的旧 `target/` 产物。
+
+### 3. 本机环境隔离与跨平台/CI 红线
+
+- **隔离本机代理与 VPN TUN**：`make test-fast`、`scripts/ci/coverage-*.py|.sh` 与 `scripts/ci/local-ci.sh` 会自动清理 `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY` 并为 Rust 单测注入 `NO_PROXY=*`；手工执行测试时也应显式清理代理变量，避免本机 `9900` 端口 Bifrost 或 VPN 引发虚假 `ECONNRESET`。
+- **跨平台测试红线**：Rust 测试临时路径一律使用 `std::env::temp_dir()` 或 `tempfile::tempdir()`，禁止在非 `#[cfg(unix)]` 测试中硬编码 `"/tmp/..."`（有意构造模拟字符串可加 `// windows-pitfall-ok`）；Windows `cmd.exe` 测试脚本注意首行 `@echo off` 与 UTF-8 编码。
+- **PR CI 分层约定**：普通 PR 默认跑快速核心门禁（单次 `build-web` 产物复用、Linux 4 分片 Shell E2E 及路径过滤的 UI/Windows/macOS 检查）；如需在 PR 阶段跑完整跨架构与发布打包矩阵，给 PR 添加 `ci:full-matrix` 标签即可，`main` push 与 Release 始终自动跑全量矩阵。
+
 ## 本地 CI 验证要求（按需执行）
 
 **只有变更路由选中 Rust/E2E 仓库级验证时，才根据修改范围选择性执行本地 CI；它成本很高，必须在其他适用验证之后执行。** 脚本位于 `scripts/ci/local-ci.sh`。前端、Skill、独立脚本、纯 UI、文档和流程变更使用自身工具，不进入该脚本。

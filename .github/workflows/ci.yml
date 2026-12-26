@@ -8,6 +8,7 @@ on:
       - "**.rs"
       - "**/Cargo.toml"
       - "**/Cargo.lock"
+      - ".cargo/**"
       - "Cross.toml"
       - "desktop/**"
       - "scripts/**"
@@ -23,6 +24,7 @@ on:
       - "**.rs"
       - "**/Cargo.toml"
       - "**/Cargo.lock"
+      - ".cargo/**"
       - "Cross.toml"
       - "desktop/**"
       - "scripts/**"
@@ -52,7 +54,11 @@ jobs:
     permissions:
       contents: read
     outputs:
-      moss_changed: ${{ steps.paths.outputs.changed }}
+      moss_changed: ${{ steps.paths.outputs.moss_changed }}
+      full_matrix: ${{ steps.paths.outputs.full_matrix }}
+      ui_changed: ${{ steps.paths.outputs.ui_changed }}
+      windows_changed: ${{ steps.paths.outputs.windows_changed }}
+      macos_changed: ${{ steps.paths.outputs.macos_changed }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -66,28 +72,89 @@ jobs:
         run: bash scripts/ci/sync-cargo-lockfiles.sh --check
       - name: Exercise real version-bump and dependency-retention regression
         run: python3 -m unittest discover -s scripts/ci/tests -p test_cargo_lockfile_sync.py
+      - name: Check preflight guardrails and fast test runner unit tests
+        run: python3 -m unittest discover -s scripts/ci/tests -p test_preflight.py
+      - name: Check bounded modules and Windows Rust test pitfalls
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          if [[ "$EVENT_NAME" == "pull_request" && -n "$BASE_REF" ]]; then
+            python3 scripts/ci/preflight_checks.py --committed --base-ref "origin/${BASE_REF}"
+          else
+            python3 scripts/ci/preflight_checks.py --bounded-modules
+          fi
       - name: Check release recovery, artifacts and npm replay
         run: |
           python3 -m unittest discover -s scripts/ci/tests -p 'test_release*.py'
           node --test scripts/ci/tests/npm-registry.test.mjs
-      - name: Select runtime build inputs
-        if: github.event_name == 'pull_request'
+      - name: Classify changed paths and CI tier
         id: paths
         shell: bash
         env:
+          EVENT_NAME: ${{ github.event_name }}
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          HAS_FULL_MATRIX_LABEL: ${{ contains(github.event.pull_request.labels.*.name, 'ci:full-matrix') }}
         run: |
           set -euo pipefail
-          git diff --name-only "$BASE_SHA" "$HEAD_SHA" > "$RUNNER_TEMP/moss-runtime-changed-files"
-          changed=false
+          if [[ "$EVENT_NAME" != "pull_request" ]]; then
+            {
+              echo "full_matrix=true"
+              echo "ui_changed=true"
+              echo "windows_changed=true"
+              echo "macos_changed=true"
+              echo "moss_changed=false"
+            } >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          git diff --name-only "$BASE_SHA" "$HEAD_SHA" > "$RUNNER_TEMP/changed-files"
+          moss_changed=false
+          ui_changed=false
+          windows_changed=false
+          macos_changed=false
+          full_matrix=false
+          if [[ "$HAS_FULL_MATRIX_LABEL" == "true" ]]; then
+            full_matrix=true
+            ui_changed=true
+            windows_changed=true
+            macos_changed=true
+          fi
+
           while IFS= read -r path; do
             case "$path" in
-              scripts/asr/*|scripts/ci/*moss*runtime.*|e2e-tests/tests/test_moss_published_initializer.py|.github/workflows/ci.yml|.github/workflows/*release.yml)
-                changed=true ;;
+              scripts/asr/*|scripts/ci/*moss*runtime.*|e2e-tests/tests/test_moss_published_initializer.py|.github/workflows/moss-runtime-release.yml|.github/workflows/release.yml)
+                moss_changed=true
+                macos_changed=true
+                ;;
             esac
-          done < "$RUNNER_TEMP/moss-runtime-changed-files"
-          echo "changed=$changed" >> "$GITHUB_OUTPUT"
+            case "$path" in
+              web/*|crates/bifrost-admin/*|e2e-tests/*|scripts/ci/run-ui-critical.sh|scripts/run_all_e2e.sh|.github/workflows/ci.yml|package.json|pnpm-lock.yaml)
+                ui_changed=true
+                ;;
+            esac
+            case "$path" in
+              *.rs|Cargo.toml|Cargo.lock|crates/*|desktop/*|.cargo/*|.github/workflows/ci.yml)
+                windows_changed=true
+                ;;
+            esac
+            case "$path" in
+              desktop/*|crates/bifrost-asr/*|crates/bifrost-automation/*|crates/bifrost-cli/src/commands/upgrade*|crates/bifrost-cli/src/commands/app*|crates/bifrost-cli/src/commands/restart/macos*|crates/bifrost-cli/src/commands/tray*|crates/bifrost-core/src/upgrade*|scripts/asr/*|scripts/ci/*moss*|scripts/ci/*macos*|.github/workflows/moss-runtime-release.yml|.github/workflows/release.yml)
+                macos_changed=true
+                ;;
+            esac
+          done < "$RUNNER_TEMP/changed-files"
+
+          {
+            echo "full_matrix=$full_matrix"
+            echo "ui_changed=$ui_changed"
+            echo "windows_changed=$windows_changed"
+            echo "macos_changed=$macos_changed"
+            echo "moss_changed=$moss_changed"
+          } >> "$GITHUB_OUTPUT"
+          echo "CI tier: full_matrix=$full_matrix ui_changed=$ui_changed windows_changed=$windows_changed macos_changed=$macos_changed moss_changed=$moss_changed"
       - name: E2E shell CI coverage guard
         shell: bash
         run: bash scripts/ci/check-e2e-shell-ci-coverage.sh
@@ -99,6 +166,13 @@ jobs:
           BIFROST_E2E_SHELL_JOBS=2
           bash scripts/run_all_e2e.sh --ci --full-shell --skip-rules
           --skip-runner --skip-ui --skip-build --shard 1/3
+          --check-shell-shard-balance
+      - name: Linux Shell 4-shard balance guard
+        shell: bash
+        run: >-
+          BIFROST_E2E_SHELL_JOBS=4
+          bash scripts/run_all_e2e.sh --ci --full-shell --skip-rules
+          --skip-runner --skip-ui --skip-build --shard 1/4
           --check-shell-shard-balance
       - name: Install Shell quality tools
         shell: bash
@@ -122,9 +196,39 @@ jobs:
       - run: cargo fmt --all -- --check
       - run: cargo fmt --manifest-path desktop/src-tauri/Cargo.toml --all -- --check
 
+  build-web:
+    name: Build Web Frontend
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "pnpm"
+          cache-dependency-path: web/pnpm-lock.yaml
+      - name: Install frontend dependencies
+        run: pnpm install --frozen-lockfile
+        working-directory: web
+      - name: Build web frontend once
+        run: pnpm run build
+        working-directory: web
+      - name: Upload built web frontend
+        uses: actions/upload-artifact@v4
+        with:
+          name: web-dist
+          path: web/dist
+          if-no-files-found: error
+          retention-days: 1
+
   moss-runtime-build:
     name: Build MOSS Runtime Without Publishing (ARM64)
-    needs: fmt
+    needs: [fmt]
     if: needs.fmt.outputs.moss_changed == 'true'
     runs-on: macos-15
     timeout-minutes: 30
@@ -208,10 +312,22 @@ jobs:
 
   release-contract:
     name: MOSS Runtime Release Contract (macOS) and native regressions
+    needs: [fmt, build-web]
+    if: needs.fmt.outputs.macos_changed == 'true'
     runs-on: macos-15
     timeout-minutes: 60
+    env:
+      SKIP_FRONTEND_BUILD: "1"
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Download prebuilt web frontend
+        uses: actions/download-artifact@v4
+        with:
+          name: web-dist
+          path: web/dist
       - name: Check Bifrost release tag selection with mixed runtime tags
         run: python3 -m unittest discover -s scripts/ci/tests -p test_release_version_tag.py
       - name: Validate MOSS release and initializer contract
@@ -226,17 +342,21 @@ jobs:
 
       # These two scripts run cargo test without the release CLI. Start them
       # alongside the CLI builds and reuse one native test dependency tree.
-      - uses: pnpm/action-setup@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: "22"
-          cache: pnpm
-          cache-dependency-path: web/pnpm-lock.yaml
-      - name: Install frontend dependencies
-        run: pnpm install --frozen-lockfile
-        working-directory: web
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+      - name: Cache sherpa-onnx archive
+        # Stage static sherpa-onnx libraries explicitly so partial rust-cache
+        # restores never leave sherpa-onnx-sys missing libsherpa-onnx-c-api.a.
+        uses: actions/cache@v4
+        with:
+          path: .ci-cache/sherpa-onnx
+          key: sherpa-onnx-${{ hashFiles('Cargo.lock') }}-aarch64-apple-darwin
+          restore-keys: |
+            sherpa-onnx-${{ hashFiles('Cargo.lock') }}-
+            sherpa-onnx-
+      - name: Prepare sherpa-onnx archive
+        shell: bash
+        run: bash scripts/ci/prepare-sherpa-onnx-archive.sh aarch64-apple-darwin static --stage-link-dir
       - name: IM long reply delivery regression
         run: bash e2e-tests/tests/test_im_gateway_long_reply_delivery_regression.sh
       - name: Upgrade TLS trust regression
@@ -244,18 +364,17 @@ jobs:
 
   clippy:
     name: Rust Clippy Check
+    needs: [build-web]
     runs-on: ubuntu-latest
+    env:
+      SKIP_FRONTEND_BUILD: "1"
     steps:
       - uses: actions/checkout@v4
-      - uses: pnpm/action-setup@v4
-      - uses: actions/setup-node@v4
+      - name: Download prebuilt web frontend
+        uses: actions/download-artifact@v4
         with:
-          node-version: "22"
-          cache: "pnpm"
-          cache-dependency-path: web/pnpm-lock.yaml
-      - name: Install frontend dependencies
-        run: pnpm install --frozen-lockfile
-        working-directory: web
+          name: web-dist
+          path: web/dist
       - name: Read project Rust version
         id: rust_version
         run: |
@@ -280,50 +399,71 @@ jobs:
       - uses: dtolnay/rust-toolchain@nightly
       - uses: Swatinem/rust-cache@v2
       - name: Install dependency audit tools
-        run: |
-          cargo install --locked cargo-deny --version 0.19.6
-          cargo install --locked cargo-udeps --version 0.1.61
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-deny@0.19.6,cargo-udeps@0.1.61
       - name: Rust dependency audit
         shell: bash
         run: bash scripts/ci/rust-dependency-audit.sh
 
   test:
     name: Unit & Integration Tests
+    needs: [build-web]
     runs-on: ubuntu-latest
+    env:
+      SKIP_FRONTEND_BUILD: "1"
+      RUSTFLAGS: "-C link-arg=-fuse-ld=lld"
+      BIFROST_DISABLE_TRAY: "1"
+      BIFROST_SYNC_DISABLE_AUTO_LOGIN_PROMPT: "1"
+      NO_PROXY: "*"
     steps:
       - uses: actions/checkout@v4
-      - uses: pnpm/action-setup@v4
-      - uses: actions/setup-node@v4
+      - name: Download prebuilt web frontend
+        uses: actions/download-artifact@v4
         with:
-          node-version: "22"
-          cache: "pnpm"
-          cache-dependency-path: web/pnpm-lock.yaml
-      - name: Install frontend dependencies
-        run: pnpm install --frozen-lockfile
-        working-directory: web
+          name: web-dist
+          path: web/dist
+      - name: Install lld linker
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes --no-install-recommends lld
       - uses: dtolnay/rust-toolchain@stable
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@nextest
       - uses: Swatinem/rust-cache@v2
         with:
           save-if: ${{ true }}
       - name: Unit and integration tests
-        run: cargo test --workspace --all-features
+        run: |
+          cargo nextest run --workspace --all-features --no-fail-fast
+          cargo test --workspace --all-features --doc
 
   coverage:
     name: Coverage (Unit + Proxy E2E) & 90% Gate
+    needs: [build-web]
     runs-on: ubuntu-latest
+    env:
+      SKIP_FRONTEND_BUILD: "1"
+      BIFROST_PREBUILT_WEB_DIST: "1"
+      RUSTFLAGS: "-C link-arg=-fuse-ld=lld"
+      BIFROST_E2E_RULE_JOBS: "4"
+      BIFROST_E2E_SHELL_JOBS: "4"
+      BIFROST_E2E_RUNNER_JOBS: "2"
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
+      - name: Download prebuilt web frontend
+        uses: actions/download-artifact@v4
+        with:
+          name: web-dist
+          path: web/dist
       - uses: pnpm/action-setup@v4
       - uses: actions/setup-node@v4
         with:
           node-version: "22"
           cache: "pnpm"
-          cache-dependency-path: web/pnpm-lock.yaml
-      - name: Install frontend dependencies
-        run: pnpm install --frozen-lockfile
-        working-directory: web
+          cache-dependency-path: packages/bifrost-sync-server/pnpm-lock.yaml
       - name: Install sync-server dependencies
         run: pnpm install --frozen-lockfile
         working-directory: packages/bifrost-sync-server
@@ -341,6 +481,12 @@ jobs:
               install --yes --no-install-recommends ffmpeg
           fi
           ffmpeg -version
+      - name: Install lld linker
+        run: |
+          if ! command -v ld.lld >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install --yes --no-install-recommends lld
+          fi
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: llvm-tools-preview
@@ -385,31 +531,43 @@ jobs:
 
   build-linux-x86:
     name: Linux Build (x86_64)
+    needs: [build-web]
     runs-on: ubuntu-latest
+    env:
+      SKIP_FRONTEND_BUILD: "1"
+      RUSTFLAGS: "-C link-arg=-fuse-ld=lld"
     steps:
       - uses: actions/checkout@v4
-      - uses: pnpm/action-setup@v4
-      - uses: actions/setup-node@v4
+      - name: Download prebuilt web frontend
+        uses: actions/download-artifact@v4
         with:
-          node-version: "22"
-          cache: "pnpm"
-          cache-dependency-path: web/pnpm-lock.yaml
-      - name: Install frontend dependencies
-        run: pnpm install --frozen-lockfile
-        working-directory: web
+          name: web-dist
+          path: web/dist
+      - name: Install lld linker
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes --no-install-recommends lld
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: x86_64-unknown-linux-gnu
       - uses: Swatinem/rust-cache@v2
         with:
           key: linux-x86_64
-      - name: Build Linux workspace
-        run: cargo build --workspace --release --target x86_64-unknown-linux-gnu
+          save-if: ${{ true }}
+      - name: Build Linux release binaries
+        run: cargo build --release --target x86_64-unknown-linux-gnu --bin bifrost --bin bifrost-e2e
       - name: Upload release binary
         uses: actions/upload-artifact@v4
         with:
           name: bifrost-release-linux
           path: target/x86_64-unknown-linux-gnu/release/bifrost
+          if-no-files-found: error
+          retention-days: 1
+      - name: Upload E2E runner binary
+        uses: actions/upload-artifact@v4
+        with:
+          name: bifrost-e2e-release-linux
+          path: target/x86_64-unknown-linux-gnu/release/bifrost-e2e
           if-no-files-found: error
           retention-days: 1
 
@@ -428,17 +586,6 @@ jobs:
       PYTHONIOENCODING: utf-8
     steps:
       - uses: actions/checkout@v4
-      - uses: pnpm/action-setup@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: "22"
-          cache: "pnpm"
-          cache-dependency-path: web/pnpm-lock.yaml
-      - name: Install frontend dependencies
-        run: pnpm install --frozen-lockfile
-        working-directory: web
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
       - name: Download release binary
         uses: actions/download-artifact@v4
         with:
@@ -476,16 +623,23 @@ jobs:
           include-hidden-files: true
 
   e2e-shell:
-    name: E2E Shell (Linux)
+    name: E2E Shell (Linux, shard ${{ matrix.shard }}/4)
     needs: [build-linux-x86]
     runs-on: ubuntu-latest
     timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4]
     env:
       BIFROST_DATA_DIR: ${{ github.workspace }}/.bifrost-e2e-ci
       BIFROST_E2E_REPORT_DIR: ${{ github.workspace }}/.e2e-reports
       BIFROST_E2E_SHELL_JOBS: "4"
+      BIFROST_E2E_SHARD_INDEX: ${{ matrix.shard }}
+      BIFROST_E2E_SHARD_TOTAL: "4"
       BIFROST_E2E_RETRY_FAILED_ONCE: "1"
       BIFROST_E2E_HTTP_RETRIES: "2"
+      RUSTFLAGS: "-C link-arg=-fuse-ld=lld"
       # Unit/Integration and Coverage both execute the HTTP/3 Rust integration
       # test. Shell E2E keeps the real proxy scenarios without rebuilding the
       # full test-only dependency graph from a cold cache.
@@ -499,7 +653,9 @@ jobs:
         with:
           node-version: "22"
           cache: "pnpm"
-          cache-dependency-path: web/pnpm-lock.yaml
+          cache-dependency-path: |
+            web/pnpm-lock.yaml
+            packages/bifrost-sync-server/pnpm-lock.yaml
       - name: Install frontend dependencies
         run: pnpm install --frozen-lockfile
         working-directory: web
@@ -521,6 +677,9 @@ jobs:
         working-directory: packages/bifrost-sync-server
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: e2e-shell-linux
+          save-if: ${{ matrix.shard == 1 }}
       - name: Download release binary
         uses: actions/download-artifact@v4
         with:
@@ -539,15 +698,24 @@ jobs:
               install --yes --no-install-recommends ffmpeg
           fi
           ffmpeg -version
+      - name: Install lld linker
+        run: |
+          if ! command -v ld.lld >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install --yes --no-install-recommends lld
+          fi
       - name: Build test-enabled native Weixin E2E binary
+        if: matrix.shard == 1
         run: SKIP_FRONTEND_BUILD=1 cargo build --bin bifrost
       - name: Native Weixin provider E2E
+        if: matrix.shard == 1
         shell: bash
         env:
           BIFROST_BIN: ${{ github.workspace }}/target/debug/bifrost
           SKIP_BUILD: "true"
         run: bash e2e-tests/tests/test_weixin_provider_e2e.sh
       - name: IM live model progress card E2E
+        if: matrix.shard == 1
         shell: bash
         env:
           BIFROST_BIN: ${{ github.workspace }}/target/debug/bifrost
@@ -574,7 +742,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: e2e-shell-logs-linux
+          name: e2e-shell-logs-linux-shard-${{ matrix.shard }}-of-4
           path: |
             ${{ github.workspace }}/.e2e-reports/
             ${{ github.workspace }}/.bifrost-e2e-ci/
@@ -584,6 +752,7 @@ jobs:
 
   e2e-runner:
     name: E2E Runner (Linux)
+    needs: [build-linux-x86]
     runs-on: ubuntu-latest
     timeout-minutes: 60
     env:
@@ -592,6 +761,8 @@ jobs:
       BIFROST_E2E_RUNNER_JOBS: "8"
       BIFROST_E2E_RETRY_FAILED_ONCE: "1"
       BIFROST_E2E_HTTP_RETRIES: "2"
+      BIFROST_BIN: ${{ github.workspace }}/target/release/bifrost
+      BIFROST_E2E_BIN: ${{ github.workspace }}/target/release/bifrost-e2e
       TIMEOUT: "90"
       PYTHONIOENCODING: utf-8
     steps:
@@ -601,12 +772,19 @@ jobs:
         with:
           node-version: "22"
           cache: "pnpm"
-          cache-dependency-path: web/pnpm-lock.yaml
-      - name: Install frontend dependencies
-        run: pnpm install --frozen-lockfile
-        working-directory: web
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+          cache-dependency-path: packages/bifrost-sync-server/pnpm-lock.yaml
+      - name: Download release binary
+        uses: actions/download-artifact@v4
+        with:
+          name: bifrost-release-linux
+          path: target/release
+      - name: Download E2E runner binary
+        uses: actions/download-artifact@v4
+        with:
+          name: bifrost-e2e-release-linux
+          path: target/release
+      - name: Make binaries executable
+        run: chmod +x target/release/bifrost target/release/bifrost-e2e
       - name: E2E runner tests
         shell: bash
         run: bash scripts/ci/run-e2e-runner.sh
@@ -638,6 +816,8 @@ jobs:
 
   e2e-ui:
     name: E2E UI (Playwright)
+    needs: [fmt, build-web, build-linux-x86]
+    if: needs.fmt.outputs.ui_changed == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 60
     env:
@@ -645,6 +825,7 @@ jobs:
       BIFROST_E2E_REPORT_DIR: ${{ github.workspace }}/.e2e-reports/ui
       BIFROST_SYNC_DISABLE_AUTO_LOGIN_PROMPT: "1"
       BIFROST_DISABLE_TRAY: "1"
+      BIFROST_UI_TEST_PREBUILT_BINARY: ${{ github.workspace }}/target/release/bifrost
     steps:
       - uses: actions/checkout@v4
       - uses: pnpm/action-setup@v4
@@ -656,20 +837,35 @@ jobs:
       - name: Install frontend dependencies
         run: pnpm install --frozen-lockfile
         working-directory: web
+      - name: Cache Playwright browsers
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/ms-playwright
+          key: ${{ runner.os }}-playwright-${{ hashFiles('web/pnpm-lock.yaml') }}
+          restore-keys: |
+            ${{ runner.os }}-playwright-
       - name: Install Playwright Chromium
         run: pnpm exec playwright install --with-deps chromium-headless-shell
         working-directory: web
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - name: Download prebuilt web frontend
+        uses: actions/download-artifact@v4
         with:
-          save-if: ${{ true }}
+          name: web-dist
+          path: web/dist
+      - name: Download release binary
+        uses: actions/download-artifact@v4
+        with:
+          name: bifrost-release-linux
+          path: target/release
+      - name: Make binary executable
+        run: chmod +x target/release/bifrost
       - name: Run critical Playwright capability matrix through unified E2E entrypoint
         shell: bash
         env:
           BIFROST_UI_TEST_PROFILE: critical
         run: >-
           bash scripts/run_all_e2e.sh --ci --skip-rules --skip-shell
-          --skip-runner
+          --skip-runner --skip-build
       - name: Upload Playwright diagnostics
         if: always()
         uses: actions/upload-artifact@v4
@@ -684,9 +880,11 @@ jobs:
           if-no-files-found: ignore
           include-hidden-files: true
 
-  # Give the critical CLI builds a head start and avoid cross builds on invalid PRs.
+  # Cross-arch & release packaging matrix: runs on main push, workflow_dispatch,
+  # or PRs labeled `ci:full-matrix`.
   build-linux-aarch64:
     needs: [fmt]
+    if: needs.fmt.outputs.full_matrix == 'true'
     name: Linux Build (aarch64)
     runs-on: ubuntu-latest
     steps:
@@ -720,6 +918,7 @@ jobs:
 
   build-linux-armv7:
     needs: [fmt]
+    if: needs.fmt.outputs.full_matrix == 'true'
     name: Linux Build (armv7)
     runs-on: ubuntu-latest
     steps:
@@ -728,7 +927,9 @@ jobs:
         with:
           targets: armv7-unknown-linux-gnueabihf
       - name: Install cross
-        run: cargo install cross --git https://github.com/cross-rs/cross
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cross
       - uses: Swatinem/rust-cache@v2
         with:
           key: linux-armv7
@@ -751,6 +952,7 @@ jobs:
 
   build-linux-musl-x86:
     needs: [fmt]
+    if: needs.fmt.outputs.full_matrix == 'true'
     name: Linux Build (x86_64-musl)
     runs-on: ubuntu-latest
     steps:
@@ -784,6 +986,7 @@ jobs:
 
   build-linux-musl-aarch64:
     needs: [fmt]
+    if: needs.fmt.outputs.full_matrix == 'true'
     name: Linux Build (aarch64-musl)
     runs-on: ubuntu-latest
     steps:
@@ -817,21 +1020,20 @@ jobs:
 
   build-cli-macos-aarch64:
     name: Build macOS CLI (aarch64-apple-darwin)
+    needs: [fmt, build-web]
+    if: needs.fmt.outputs.full_matrix == 'true' || needs.fmt.outputs.moss_changed == 'true'
     runs-on: macos-15
     timeout-minutes: 60
     env:
       CLI_ARTIFACT: bifrost-release-aarch64-apple-darwin
+      SKIP_FRONTEND_BUILD: "1"
     steps: &macos-arm-cli-steps
       - uses: actions/checkout@v4
-      - uses: pnpm/action-setup@v4
-      - uses: actions/setup-node@v4
+      - name: Download prebuilt web frontend
+        uses: actions/download-artifact@v4
         with:
-          node-version: "22"
-          cache: "pnpm"
-          cache-dependency-path: web/pnpm-lock.yaml
-      - name: Install frontend dependencies
-        run: pnpm install --frozen-lockfile
-        working-directory: web
+          name: web-dist
+          path: web/dist
       - name: Install Rust toolchain with retry
         shell: bash
         run: |
@@ -892,19 +1094,29 @@ jobs:
   # The opt-in build must never be used by a bundle or native proxy test.
   build-macos-proxy-fixture:
     name: Build macOS proxy test fixture
+    needs: [build-web]
+    if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'ci:full-matrix')
     runs-on: macos-15
     timeout-minutes: 60
     env:
       BIFROST_BUILD_PROXY_TEST_IO: "1"
       CLI_ARTIFACT: bifrost-proxy-test-io-aarch64-apple-darwin
+      SKIP_FRONTEND_BUILD: "1"
     steps: *macos-arm-cli-steps
 
   build-cli-macos-x86_64:
     name: Build macOS CLI (x86_64-apple-darwin)
+    needs: [build-web]
+    if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'ci:full-matrix')
     runs-on: macos-15
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
+      - name: Download prebuilt web frontend
+        uses: actions/download-artifact@v4
+        with:
+          name: web-dist
+          path: web/dist
       - name: Install Rust toolchain with retry
         shell: bash
         run: |
@@ -951,6 +1163,7 @@ jobs:
   e2e-macos-shell:
     name: E2E Shell (aarch64-apple-darwin, ${{ matrix.capability }})
     needs: [build-cli-macos-aarch64]
+    if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'ci:full-matrix')
     runs-on: macos-15
     timeout-minutes: 60
     strategy:
@@ -1070,6 +1283,7 @@ jobs:
   e2e-macos-proxy:
     name: E2E Shell (aarch64-apple-darwin, ${{ matrix.capability }})
     needs: [build-cli-macos-aarch64, build-macos-proxy-fixture]
+    if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'ci:full-matrix')
     runs-on: macos-15
     timeout-minutes: 60
     strategy:
@@ -1083,6 +1297,7 @@ jobs:
   e2e-macos-runner:
     name: E2E Rules and Runner (aarch64-apple-darwin)
     needs: [build-cli-macos-aarch64]
+    if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'ci:full-matrix')
     runs-on: macos-15
     timeout-minutes: 60
     env:
@@ -1091,6 +1306,7 @@ jobs:
       BIFROST_E2E_RUNNER_JOBS: "8"
       BIFROST_E2E_RETRY_FAILED_ONCE: "1"
       BIFROST_E2E_HTTP_RETRIES: "2"
+      SKIP_FRONTEND_BUILD: "1"
       TIMEOUT: "90"
       PYTHONIOENCODING: utf-8
     steps:
@@ -1100,10 +1316,12 @@ jobs:
         with:
           node-version: "22"
           cache: "pnpm"
-          cache-dependency-path: web/pnpm-lock.yaml
-      - name: Install frontend dependencies
-        run: pnpm install --frozen-lockfile
-        working-directory: web
+          cache-dependency-path: packages/bifrost-sync-server/pnpm-lock.yaml
+      - name: Download prebuilt web frontend
+        uses: actions/download-artifact@v4
+        with:
+          name: web-dist
+          path: web/dist
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
@@ -1183,6 +1401,7 @@ jobs:
   bundle-desktop-macos-x86_64:
     name: Bundle macOS (${{ matrix.target }})
     needs: [build-cli-macos-x86_64]
+    if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'ci:full-matrix')
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     strategy:
@@ -1322,6 +1541,7 @@ jobs:
   bundle-desktop-macos-aarch64:
     name: Bundle macOS (${{ matrix.target }})
     needs: [build-cli-macos-aarch64]
+    if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'ci:full-matrix')
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     strategy:
@@ -1334,8 +1554,12 @@ jobs:
 
   build-cli-windows-x86_64:
     name: Build Windows CLI (${{ matrix.target }})
+    needs: [build-web]
+    if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'ci:full-matrix')
     runs-on: ${{ matrix.os }}
     timeout-minutes: 90
+    env:
+      SKIP_FRONTEND_BUILD: "1"
     strategy:
       fail-fast: false
       matrix:
@@ -1345,19 +1569,11 @@ jobs:
             upgrade: false
     steps: &windows-cli-steps
       - uses: actions/checkout@v4
-      - uses: pnpm/action-setup@v4
-      - uses: actions/setup-node@v4
+      - name: Download prebuilt web frontend
+        uses: actions/download-artifact@v4
         with:
-          node-version: "22"
-          cache: "pnpm"
-          cache-dependency-path: |
-            pnpm-lock.yaml
-            web/pnpm-lock.yaml
-      - name: Install root dependencies
-        run: pnpm install --frozen-lockfile
-      - name: Install frontend dependencies
-        run: pnpm install --frozen-lockfile
-        working-directory: web
+          name: web-dist
+          path: web/dist
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
@@ -1399,8 +1615,12 @@ jobs:
 
   build-cli-windows-aarch64:
     name: Build Windows CLI (${{ matrix.target }})
+    needs: [build-web]
+    if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'ci:full-matrix')
     runs-on: ${{ matrix.os }}
     timeout-minutes: 90
+    env:
+      SKIP_FRONTEND_BUILD: "1"
     strategy:
       fail-fast: false
       matrix:
@@ -1412,8 +1632,12 @@ jobs:
 
   build-windows-upgrade-fixture:
     name: Build Windows upgrade fixture
+    needs: [build-web]
+    if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'ci:full-matrix')
     runs-on: windows-latest
     timeout-minutes: 90
+    env:
+      SKIP_FRONTEND_BUILD: "1"
     strategy:
       matrix:
         include:
@@ -1424,6 +1648,7 @@ jobs:
   build-desktop-windows-x86_64:
     name: Build Windows (${{ matrix.target }})
     needs: [build-cli-windows-x86_64]
+    if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'ci:full-matrix')
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     strategy:
@@ -1470,6 +1695,7 @@ jobs:
   build-desktop-windows-aarch64:
     name: Build Windows (${{ matrix.target }})
     needs: [build-cli-windows-aarch64]
+    if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'ci:full-matrix')
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     strategy:
@@ -1483,6 +1709,7 @@ jobs:
   e2e-windows-shell:
     name: E2E Shell (x86_64-pc-windows-msvc)
     needs: [build-cli-windows-x86_64, build-windows-upgrade-fixture]
+    if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'ci:full-matrix')
     runs-on: windows-latest
     timeout-minutes: 30
     env:
@@ -1541,6 +1768,7 @@ jobs:
   e2e-windows-rules:
     name: E2E Rules (${{ matrix.target }}, shard ${{ matrix.rule_shard }})
     needs: [build-cli-windows-x86_64]
+    if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'ci:full-matrix')
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     strategy:
@@ -1637,6 +1865,7 @@ jobs:
   e2e-windows-runner-x86_64:
     name: E2E Runner (${{ matrix.target }})
     needs: [build-cli-windows-x86_64]
+    if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'ci:full-matrix')
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     strategy:
@@ -1652,6 +1881,7 @@ jobs:
       BIFROST_E2E_RUNNER_JOBS: ${{ matrix.runner_jobs }}
       BIFROST_E2E_RETRY_FAILED_ONCE: "1"
       BIFROST_E2E_HTTP_RETRIES: "2"
+      SKIP_FRONTEND_BUILD: "1"
       TIMEOUT: "90"
       PYTHONIOENCODING: utf-8
     steps: &windows-runner-steps
@@ -1661,10 +1891,12 @@ jobs:
         with:
           node-version: "22"
           cache: "pnpm"
-          cache-dependency-path: web/pnpm-lock.yaml
-      - name: Install frontend dependencies
-        run: pnpm install --frozen-lockfile
-        working-directory: web
+          cache-dependency-path: packages/bifrost-sync-server/pnpm-lock.yaml
+      - name: Download prebuilt web frontend
+        uses: actions/download-artifact@v4
+        with:
+          name: web-dist
+          path: web/dist
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rust-src
@@ -1717,6 +1949,7 @@ jobs:
   e2e-windows-runner-aarch64:
     name: E2E Runner (${{ matrix.target }})
     needs: [build-cli-windows-aarch64]
+    if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'ci:full-matrix')
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     strategy:
@@ -1731,39 +1964,40 @@ jobs:
 
   test-windows-tray:
     name: Windows Unit Tests (x86_64)
+    needs: [fmt, build-web]
+    if: needs.fmt.outputs.windows_changed == 'true'
     runs-on: windows-latest
     timeout-minutes: 60
+    env:
+      SKIP_FRONTEND_BUILD: "1"
+      BIFROST_DISABLE_TRAY: "1"
+      BIFROST_SYNC_DISABLE_AUTO_LOGIN_PROMPT: "1"
+      NO_PROXY: "*"
     steps:
       - uses: actions/checkout@v4
-      - uses: pnpm/action-setup@v4
-      - uses: actions/setup-node@v4
+      - name: Download prebuilt web frontend
+        uses: actions/download-artifact@v4
         with:
-          node-version: "22"
-          cache: "pnpm"
-          cache-dependency-path: |
-            pnpm-lock.yaml
-            web/pnpm-lock.yaml
-      - name: Install root dependencies
-        run: pnpm install --frozen-lockfile
-      - name: Install frontend dependencies
-        run: pnpm install --frozen-lockfile
-        working-directory: web
+          name: web-dist
+          path: web/dist
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: x86_64-pc-windows-msvc
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@nextest
       - uses: Swatinem/rust-cache@v2
         with:
           key: test-windows
-          save-if: ${{ false }}
+          save-if: ${{ true }}
       - name: Run Windows unit tests
         # This intentionally verifies Windows can compile/test the workspace
         # without ASR native runtime assets; bifrost-asr full local engines are
         # target-gated to macOS aarch64 and must stay unavailable here.
         shell: bash
         env:
-          # libtest runs each test on a fresh thread. The full Clap command tree
-          # needs the same stack budget as the Windows CLI entrypoint.
+          # libtest/nextest runs each test on a fresh thread/process. The full
+          # Clap command tree needs the same stack budget as the Windows CLI.
           RUST_MIN_STACK: "8388608"
         run: |
-          cargo test --workspace --all-features --target x86_64-pc-windows-msvc -- --skip test_https_interception_websocket_applies_request_and_response_header_rules
-          cargo test -p bifrost-tests --test https_proxy_test --all-features --target x86_64-pc-windows-msvc test_https_interception_websocket_applies_request_and_response_header_rules -- --test-threads=1
+          cargo nextest run --workspace --all-features --target x86_64-pc-windows-msvc --no-fail-fast -E 'not test(test_https_interception_websocket_applies_request_and_response_header_rules)'
+          cargo nextest run -p bifrost-tests --test https_proxy_test --all-features --target x86_64-pc-windows-msvc -j 1 -E 'test(test_https_interception_websocket_applies_request_and_response_header_rules)'

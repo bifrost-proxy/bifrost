@@ -84,6 +84,43 @@ struct AuxiliaryWorkerInvocation {
     admin_port: Option<u16>,
 }
 
+fn lookup_process_start_time_ms(system: &System, pid: u32) -> Option<u64> {
+    bifrost_core::get_process_start_time_ms(pid).or_else(|| {
+        system
+            .process(Pid::from_u32(pid))
+            .map(|process| process.start_time().saturating_mul(1_000))
+            .filter(|started_ms| *started_ms > 0)
+    })
+}
+
+fn resolve_live_parent_pid_with(
+    child_pid: u32,
+    raw_parent_pid: Option<u32>,
+    visited: &HashSet<u32>,
+    check_windows_pid_reuse: bool,
+    mut start_time_ms: impl FnMut(u32) -> Option<u64>,
+) -> Option<u32> {
+    let parent_pid = raw_parent_pid.filter(|p| *p != 0)?;
+    if check_windows_pid_reuse {
+        // Windows never reparents orphaned processes when a parent exits, and
+        // aggressively recycles PIDs under high spawn churn (such as nextest).
+        // If the OS-reported parent PID already appears lower in the live
+        // ancestry chain or now belongs to a strictly younger process, the
+        // original parent has exited and this PID was recycled.
+        if visited.contains(&parent_pid) {
+            return None;
+        }
+        if let (Some(child_ms), Some(parent_ms)) =
+            (start_time_ms(child_pid), start_time_ms(parent_pid))
+        {
+            if parent_ms > child_ms {
+                return None;
+            }
+        }
+    }
+    Some(parent_pid)
+}
+
 pub(crate) fn collect_current_ancestry_snapshot() -> Option<(u32, HashMap<u32, ProcessNode>)> {
     let self_pid = sysinfo::get_current_pid().ok()?;
     let mut system = System::new();
@@ -108,7 +145,13 @@ pub(crate) fn collect_current_ancestry_snapshot() -> Option<(u32, HashMap<u32, P
         let Some(process) = system.process(pid) else {
             break;
         };
-        let parent_pid = process.parent().map(Pid::as_u32).filter(|p| *p != 0);
+        let parent_pid = resolve_live_parent_pid_with(
+            pid_u32,
+            process.parent().map(Pid::as_u32),
+            &visited,
+            cfg!(windows),
+            |target_pid| lookup_process_start_time_ms(&system, target_pid),
+        );
         let exe = process.exe().map(Path::to_path_buf);
         let cmd = process
             .cmd()
@@ -127,7 +170,7 @@ pub(crate) fn collect_current_ancestry_snapshot() -> Option<(u32, HashMap<u32, P
                 env_runs_root,
             },
         );
-        cursor = process.parent();
+        cursor = parent_pid.map(Pid::from_u32);
     }
 
     Some((self_pid.as_u32(), nodes))
@@ -959,6 +1002,49 @@ mod tests {
             inspection.complete_chain,
             "live OS ancestry snapshot should terminate cleanly at root"
         );
+    }
+
+    #[test]
+    fn windows_live_parent_resolution_ignores_recycled_and_cyclic_pids() {
+        let visited = HashSet::from([100, 200]);
+
+        assert_eq!(
+            resolve_live_parent_pid_with(200, Some(0), &visited, true, |_| None),
+            None
+        );
+        assert_eq!(
+            resolve_live_parent_pid_with(200, Some(100), &visited, true, |_| Some(50)),
+            None
+        );
+        assert_eq!(
+            resolve_live_parent_pid_with(200, Some(300), &visited, true, |pid| match pid {
+                200 => Some(1_000),
+                300 => Some(2_000),
+                _ => None,
+            }),
+            None
+        );
+        assert_eq!(
+            resolve_live_parent_pid_with(200, Some(300), &visited, true, |pid| match pid {
+                200 => Some(2_000),
+                300 => Some(1_000),
+                _ => None,
+            }),
+            Some(300)
+        );
+        assert_eq!(
+            resolve_live_parent_pid_with(200, Some(300), &visited, true, |_| None),
+            Some(300)
+        );
+        assert_eq!(
+            resolve_live_parent_pid_with(200, Some(100), &visited, false, |_| None),
+            Some(100)
+        );
+
+        let mut system = System::new();
+        system.refresh_processes_specifics(ProcessesToUpdate::All, ProcessRefreshKind::new());
+        let current_pid = std::process::id();
+        assert!(lookup_process_start_time_ms(&system, current_pid).is_some());
     }
 
     #[test]

@@ -194,6 +194,11 @@ ensure_tooling() {
   fi
 }
 
+# Never let a global sccache wrapper collide with llvm-cov instrumentation, and
+# isolate coverage runs from ambient host proxies (e.g. Bifrost on port 9900).
+unset RUSTC_WRAPPER CARGO_BUILD_RUSTC_WRAPPER RUSTC_WORKSPACE_WRAPPER
+unset HTTP_PROXY HTTPS_PROXY ALL_PROXY http_proxy https_proxy all_proxy
+
 # Constrain parallelism so instrumented linking does not exhaust threads/memory.
 export CARGO_BUILD_JOBS="$JOBS"
 export RAYON_NUM_THREADS="$JOBS"
@@ -374,7 +379,8 @@ main() {
 
   # 2. Unit + integration tests, keep raw profiles (--no-report).
   step "Running unit + integration tests with instrumentation"
-  cargo llvm-cov "${SCOPE_ARGS[@]}" --all-features --no-report --jobs "$JOBS"
+  NO_PROXY='*' no_proxy='*' \
+    cargo llvm-cov "${SCOPE_ARGS[@]}" --all-features --no-report --jobs "$JOBS"
   # A lifecycle test may intentionally terminate an instrumented child before
   # LLVM flushes its profile header. Quarantine only those corrupt child
   # profiles before the first report; valid test profiles remain mandatory, so
@@ -396,7 +402,11 @@ main() {
     snapshot_profiles "$unit_profiles"
 
     step "Building E2E binaries with llvm-cov instrumentation"
-    pnpm --dir web build
+    if [[ "${BIFROST_PREBUILT_WEB_DIST:-0}" == "1" && -f "$ROOT_DIR/web/dist/index.html" ]]; then
+      echo -e "${BLUE}Using prebuilt web/dist for instrumented E2E binary${NC}"
+    else
+      pnpm --dir web build
+    fi
     eval "$(cargo llvm-cov show-env --sh)"
     export CARGO_TARGET_DIR="$PROFILE_ROOT"
     export CARGO_LLVM_COV_TARGET_DIR="$PROFILE_ROOT"

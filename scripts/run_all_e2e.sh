@@ -1023,8 +1023,7 @@ collect_all_shell_tests() {
     done
   elif [[ "$SHELL_MODE" == "full" ]]; then
     while IFS= read -r script_path; do
-      local name
-      name="$(basename "$script_path")"
+      local name="${script_path##*/}"
       if [[ "$MODE" == "ci" ]] && is_skipped_in_ci "$name"; then
         continue
       fi
@@ -1850,38 +1849,43 @@ if [[ "$RUN_RUNNER" -eq 1 ]]; then
 fi
 
 if [[ "$RUN_UI" -eq 1 ]]; then
-  header "Building frontend assets for Playwright E2E"
-  if run_and_capture \
-    "build:ui-frontend" \
-    "$PNPM_BIN" --dir web run build; then
+  ui_backend_binary="$BIFROST_UI_TEST_TARGET_DIR/debug/bifrost"
+  if is_windows; then ui_backend_binary="${ui_backend_binary}.exe"; fi
+
+  if [[ "$SKIP_RELEASE_BUILD" -eq 1 && -n "${BIFROST_UI_TEST_PREBUILT_BINARY:-}" && -x "${BIFROST_UI_TEST_PREBUILT_BINARY}" && -f "$ROOT_DIR/web/dist/index.html" ]]; then
+    log_info "Skipping UI frontend and debug backend rebuild: using pre-built binary at $BIFROST_UI_TEST_PREBUILT_BINARY and pre-built web/dist"
+    ui_backend_binary="$BIFROST_UI_TEST_PREBUILT_BINARY"
     ui_build_ok=1
   else
-    ui_build_ok=0
-  fi
-
-  header "Building debug bifrost for Playwright E2E"
-  if [[ "$ui_build_ok" -eq 1 ]]; then
+    header "Building frontend assets for Playwright E2E"
     if run_and_capture \
-      "build:ui-debug-bifrost" \
-      env SKIP_FRONTEND_BUILD=1 CARGO_TARGET_DIR="$BIFROST_UI_TEST_TARGET_DIR" "$CARGO_BIN" build --bin bifrost; then
+      "build:ui-frontend" \
+      "$PNPM_BIN" --dir web run build; then
       ui_build_ok=1
     else
       ui_build_ok=0
     fi
-  else
-    ui_build_ok=0
-    skip_suite "build:ui-debug-bifrost" "ui frontend build failed"
+
+    header "Building debug bifrost for Playwright E2E"
+    if [[ "$ui_build_ok" -eq 1 ]]; then
+      if run_and_capture \
+        "build:ui-debug-bifrost" \
+        env SKIP_FRONTEND_BUILD=1 CARGO_TARGET_DIR="$BIFROST_UI_TEST_TARGET_DIR" "$CARGO_BIN" build --bin bifrost; then
+        ui_build_ok=1
+      else
+        ui_build_ok=0
+      fi
+    else
+      ui_build_ok=0
+      skip_suite "build:ui-debug-bifrost" "ui frontend build failed"
+    fi
   fi
 
   header "Running Playwright UI E2E suite"
   if [[ "$ui_build_ok" -eq 1 ]]; then
     if [[ "${BIFROST_UI_TEST_PROFILE:-full}" == "critical" ]]; then
-      ui_backend_binary="$BIFROST_UI_TEST_TARGET_DIR/debug/bifrost"
-      if is_windows; then ui_backend_binary="${ui_backend_binary}.exe"; fi
       run_and_capture "ui:playwright-critical" env BIFROST_UI_TEST_PREBUILT_BINARY="$ui_backend_binary" BIFROST_UI_TEST_SERVE_BUILT_FRONTEND=1 bash scripts/ci/run-ui-critical.sh
     else
-      ui_backend_binary="$BIFROST_UI_TEST_TARGET_DIR/debug/bifrost"
-      if is_windows; then ui_backend_binary="${ui_backend_binary}.exe"; fi
       run_and_capture "ui:playwright" env BIFROST_UI_TEST_PREBUILT_BINARY="$ui_backend_binary" BIFROST_UI_TEST_SERVE_BUILT_FRONTEND=1 "$PNPM_BIN" --dir web run test:ui
     fi
   else
