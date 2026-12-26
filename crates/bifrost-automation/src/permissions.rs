@@ -873,6 +873,7 @@ mod tests {
             screen_recording_granted: true,
             automation_permission: Granted,
             overlay_available: true,
+            screencapturekit_available: true,
         };
         let ready = permissions_for_helper(Some(&helper));
         assert!(ready.computer_use_ready);

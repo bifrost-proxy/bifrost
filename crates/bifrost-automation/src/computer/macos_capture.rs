@@ -1,4 +1,3 @@
-#[cfg(target_os = "macos")]
 use std::collections::HashSet;
 #[cfg(target_os = "macos")]
 use std::ffi::c_void;
@@ -6,6 +5,8 @@ use std::ffi::c_void;
 use std::path::Path;
 #[cfg(target_os = "macos")]
 use std::process::{Command, Stdio};
+#[cfg(any(target_os = "macos", test))]
+use std::sync::atomic::{AtomicBool, Ordering};
 
 #[cfg(target_os = "macos")]
 use base64::Engine;
@@ -175,6 +176,115 @@ pub(crate) fn ensure_fallback_allowed_with_blocked_windows(
         ));
     }
     Ok(())
+}
+
+#[cfg(any(target_os = "macos", test))]
+static RUNNING_IN_CUA_HELPER: AtomicBool = AtomicBool::new(false);
+
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn set_running_in_cua_helper(val: bool) {
+    RUNNING_IN_CUA_HELPER.store(val, Ordering::SeqCst);
+}
+
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn is_running_in_cua_helper() -> bool {
+    RUNNING_IN_CUA_HELPER.load(Ordering::SeqCst)
+}
+
+/// Computes target ScreenCaptureKit pixel dimensions from logical point dimensions,
+/// native Retina scale factors, and optional `max_width` bounding box (`0` = native).
+pub fn compute_sck_target_pixel_size(
+    logical_w: f64,
+    logical_h: f64,
+    scale_x: f64,
+    scale_y: f64,
+    max_width: u32,
+) -> (u32, u32) {
+    let lw = if logical_w.is_finite() && logical_w > 0.0 {
+        logical_w
+    } else {
+        1.0
+    };
+    let lh = if logical_h.is_finite() && logical_h > 0.0 {
+        logical_h
+    } else {
+        1.0
+    };
+    let sx = if scale_x.is_finite() && scale_x > 0.0 {
+        scale_x.clamp(0.25, 4.0)
+    } else {
+        1.0
+    };
+    let sy = if scale_y.is_finite() && scale_y > 0.0 {
+        scale_y.clamp(0.25, 4.0)
+    } else {
+        1.0
+    };
+    let raw_w = (lw * sx).round().max(1.0);
+    let raw_h = (lh * sy).round().max(1.0);
+    if max_width > 0 && (raw_w > max_width as f64 || raw_h > max_width as f64) {
+        let ratio = (max_width as f64) / raw_w.max(raw_h);
+        let tw = (raw_w * ratio).round().max(1.0) as u32;
+        let th = (raw_h * ratio).round().max(1.0) as u32;
+        (tw, th)
+    } else {
+        (raw_w as u32, raw_h as u32)
+    }
+}
+
+/// Returns any blocked window IDs that were NOT excluded by `SCContentFilter` so the caller
+/// can apply fail-closed in-memory redaction (or deny the capture if bounds are incomplete).
+pub fn find_unexcluded_blocked_window_ids(
+    blocked_window_ids: &[u64],
+    excluded_ids: &HashSet<u64>,
+) -> Vec<u64> {
+    let mut seen = HashSet::new();
+    let mut missing = Vec::new();
+    for &wid in blocked_window_ids {
+        if !excluded_ids.contains(&wid) && seen.insert(wid) {
+            missing.push(wid);
+        }
+    }
+    missing
+}
+
+/// Merges default sensitive blocked apps with caller-supplied blocked apps (case-insensitive dedup).
+pub fn merge_blocked_apps(default_apps: &[String], extra_apps: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for raw in default_apps.iter().chain(extra_apps.iter()) {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let key = trimmed.to_ascii_lowercase();
+        if seen.insert(key) {
+            out.push(trimmed.to_string());
+        }
+    }
+    out
+}
+
+/// Formats `capture_method` telemetry accurately, prefixing `helper_` for non-fallback captures
+/// served by `Bifrost Computer Use.app`.
+pub fn format_capture_method(base_method: &str, via_helper: bool) -> String {
+    if !via_helper || base_method.starts_with("helper_") || base_method.ends_with("_fallback") {
+        base_method.to_string()
+    } else {
+        format!("helper_{base_method}")
+    }
+}
+
+/// Determines whether a helper capture RPC error may safely fall back to local capture.
+/// Security, abort, and caller-validation errors MUST fail closed and never fall back.
+pub fn is_helper_capture_fallback_allowed(err: &AutomationError) -> bool {
+    !matches!(
+        err,
+        AutomationError::PolicyDenied(_)
+            | AutomationError::Aborted(_)
+            | AutomationError::InvalidArgument(_)
+            | AutomationError::NotFound(_)
+    )
 }
 
 /// Computes clamped CoreGraphics bitmap-space `(x, cg_y, w, h)` rectangles (bottom-left origin)
@@ -385,7 +495,7 @@ pub(crate) fn is_window_blocked(cfg: &ComputerUseConfig, w: &WindowSummary) -> b
 }
 
 #[cfg(target_os = "macos")]
-mod cg {
+pub(crate) mod cg {
     use super::{c_void, CFTypeRef};
 
     #[repr(C)]
@@ -642,7 +752,11 @@ pub fn active_displays() -> Vec<DisplayBounds> {
 }
 
 #[cfg(target_os = "macos")]
-fn encode_cgimage(image: CGImageRef, max_width: u32, format: ScreenshotFormat) -> Option<Vec<u8>> {
+pub(crate) fn encode_cgimage(
+    image: CGImageRef,
+    max_width: u32,
+    format: ScreenshotFormat,
+) -> Option<Vec<u8>> {
     if image.is_null() {
         return None;
     }
@@ -700,7 +814,7 @@ fn encode_cgimage(image: CGImageRef, max_width: u32, format: ScreenshotFormat) -
 }
 
 #[cfg(target_os = "macos")]
-fn create_rgba_bitmap_ctx(w: usize, h: usize) -> Option<CGContextRef> {
+pub(crate) fn create_rgba_bitmap_ctx(w: usize, h: usize) -> Option<CGContextRef> {
     let bpr = w.checked_mul(4).filter(|_| w > 0 && h > 0)?;
     // SAFETY: Creates a managed RGBA8 CoreGraphics bitmap context and releases its colorspace.
     unsafe {
@@ -723,7 +837,7 @@ fn create_rgba_bitmap_ctx(w: usize, h: usize) -> Option<CGContextRef> {
 }
 
 #[cfg(target_os = "macos")]
-fn redact_and_encode_cgimage(
+pub(crate) fn redact_and_encode_cgimage(
     img: CGImageRef,
     rects: &[(f64, f64, f64, f64)],
     max_width: u32,
@@ -756,7 +870,7 @@ fn redact_and_encode_cgimage(
 }
 
 #[cfg(target_os = "macos")]
-fn collect_blocked_windows(
+pub(crate) fn collect_blocked_windows(
     blocked_window_ids: &[u64],
     windows: &[WindowSummary],
     logical_width: f64,
@@ -992,6 +1106,43 @@ pub fn capture_screenshot_with_format(
     blocked_window_ids: &[u64],
     windows: &[WindowSummary],
 ) -> Result<ScreenshotOutput> {
+    let default_blocked: Vec<String> = crate::config::DEFAULT_SENSITIVE_BLOCKED_APPS
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect();
+    capture_screenshot_with_context(
+        window_id,
+        display_index,
+        all_displays,
+        format,
+        max_width,
+        blocked_window_ids,
+        &default_blocked,
+        windows,
+        is_running_in_cua_helper(),
+    )
+}
+
+#[cfg(target_os = "macos")]
+#[allow(clippy::too_many_arguments)]
+pub fn capture_screenshot_with_context(
+    window_id: Option<u64>,
+    display_index: Option<usize>,
+    all_displays: bool,
+    format: ScreenshotFormat,
+    max_width: u32,
+    blocked_window_ids: &[u64],
+    blocked_apps: &[String],
+    windows: &[WindowSummary],
+    via_helper: bool,
+) -> Result<ScreenshotOutput> {
+    if let Some(wid) = window_id {
+        if blocked_window_ids.contains(&wid) {
+            return Err(AutomationError::PolicyDenied(format!(
+                "target window {wid} belongs to a blocked application"
+            )));
+        }
+    }
     if !macos_has_screen_recording_permission() {
         return Err(AutomationError::PermissionDenied(
             "macOS Screen Recording permission is required. Open System Settings -> Privacy & Security -> Screen & System Audio Recording, or run `bifrost remote setup --install-helper --launch-helper --open` (and check `bifrost computer status`).".to_string(),
@@ -1016,27 +1167,59 @@ pub fn capture_screenshot_with_format(
             (disp_x, disp_y, disp_w, disp_h, None)
         };
 
-    // Fast native path for single-display captures: `CGDisplayCreateImage` runs in ~20-40ms on
-    // macOS 15+/26 (avoiding the ~1s WindowServer pixel-readback stall on `CGWindowListCreateImage`
-    // and subprocess overhead of `screencapture`) while still redacting blocked windows in memory.
+    // 1. Primary path: Native ScreenCaptureKit (warm SCStream cache for repeat unfiltered
+    //    captures, or SCScreenshotManager with SCContentFilter excludingWindows /
+    //    desktopIndependentWindow). Eliminates the ~1.06s `/usr/sbin/screencapture` stall.
+    let sck_result = if let Some(wid) = window_id {
+        crate::computer::macos_sck::try_sck_window_capture(
+            wid,
+            &displays,
+            windows,
+            max_width,
+            blocked_window_ids,
+            format,
+        )
+    } else if use_union {
+        crate::computer::macos_sck::try_sck_all_displays_capture(
+            &displays,
+            (disp_x, disp_y, disp_w, disp_h),
+            max_width,
+            blocked_window_ids,
+            blocked_apps,
+            windows,
+            format,
+        )
+    } else {
+        resolve_target_display(&displays, resolved_display_index).and_then(|d| {
+            crate::computer::macos_sck::try_sck_display_capture(
+                d,
+                max_width,
+                blocked_window_ids,
+                blocked_apps,
+                windows,
+                format,
+            )
+        })
+    };
+
+    // 2. Graceful fallback chain when ScreenCaptureKit is unavailable or fails (older macOS,
+    //    locked screen, or unsupported window): CGDisplayCreateImage -> CGWindowList -> screencapture.
     let explicit_rect = resolved_display_index.is_some() || use_union;
-    let fast_display_bytes = (window_id.is_none() && !use_union)
+    let (bytes, capture_method): (Vec<u8>, &'static str) = if let Some(sck) = sck_result {
+        let method = if sck.from_stream { "sck_stream" } else { "sck" };
+        (sck.bytes, method)
+    } else if let Some(in_mem) = (window_id.is_none() && !use_union)
         .then(|| resolve_target_display(&displays, resolved_display_index))
         .flatten()
-        .and_then(|d| try_cgdisplay_capture(d, max_width, blocked_window_ids, windows, format));
-
-    let (bytes, capture_method): (Vec<u8>, &'static str) = if let Some(in_mem) = fast_display_bytes
+        .and_then(|d| try_cgdisplay_capture(d, max_width, blocked_window_ids, windows, format))
     {
         (
             downscale_image_with_sips(in_mem, max_width, format),
             "cgdisplay",
         )
     } else if let Some(wid) = window_id {
-        // For window captures, prefer Apple's ScreenCaptureKit-backed `screencapture -l` (~95ms
-        // when unlocked) and fall back to CoreGraphics window capture if `screencapture` fails
-        // (e.g. locked screen or offscreen window).
         match screencapture_sck_window_bytes(wid, max_width, format) {
-            Ok(out) => (out, "screencapture_sck"),
+            Ok(out) => (out, "screencapture_fallback"),
             Err(sc_err) => match try_cgimage_capture(
                 Some(wid),
                 display_rect,
@@ -1121,8 +1304,10 @@ pub fn capture_screenshot_with_format(
     };
     let redacted_window_count =
         (window_id.is_none() && !blocked_window_ids.is_empty()).then_some(blocked_window_ids.len());
-    let reported_method =
-        (capture_method.ends_with("_fallback")).then(|| capture_method.to_string());
+    let reported_method = Some(format_capture_method(
+        capture_method,
+        via_helper || is_running_in_cua_helper(),
+    ));
 
     Ok(ScreenshotOutput {
         mime_type: format.mime_type().to_string(),

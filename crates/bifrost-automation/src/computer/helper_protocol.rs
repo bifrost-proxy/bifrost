@@ -8,6 +8,8 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
+use crate::computer::image_meta::{ScreenshotFormat, ScreenshotOutput};
+use crate::computer::macos_capture::is_helper_capture_fallback_allowed;
 use crate::config::{AutomationConfig, AutomationError, Result};
 use crate::permissions::{require_permission_settings_url, PermissionState};
 
@@ -64,6 +66,32 @@ pub struct CuaHelperStatus {
     #[serde(default = "default_unknown_permission_state")]
     pub automation_permission: PermissionState,
     pub overlay_available: bool,
+    #[serde(default)]
+    pub screencapturekit_available: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct HelperCaptureRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window_id: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bundle_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_index: Option<usize>,
+    #[serde(default)]
+    pub all_displays: bool,
+    #[serde(default)]
+    pub format: ScreenshotFormat,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_width: Option<u32>,
+    #[serde(default)]
+    pub blocked_window_ids: Vec<u64>,
+    #[serde(default)]
+    pub blocked_apps: Vec<String>,
+    #[serde(default)]
+    pub strict_app_window: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -550,6 +578,15 @@ impl CuaHelperClient {
         )
     }
 
+    pub fn capture_capabilities(&self) -> Result<Value> {
+        self.call_overlay("capture.capabilities", json!({}))
+    }
+
+    pub fn capture_screenshot(&self, req: &HelperCaptureRequest) -> Result<ScreenshotOutput> {
+        let val = self.call("capture.screenshot", serde_json::to_value(req)?)?;
+        serde_json::from_value(val).map_err(AutomationError::from)
+    }
+
     pub fn shutdown(&self) -> Result<Value> {
         self.call_overlay("shutdown", json!({}))
     }
@@ -638,6 +675,10 @@ pub fn probe_cua_helper_status_with_path(
                 .cloned()
                 .and_then(|v| serde_json::from_value::<PermissionState>(v).ok())
                 .unwrap_or(client.endpoint.automation_permission);
+            let screencapturekit_available = ping
+                .get("screencapturekit_available")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
             return CuaHelperStatus {
                 installed,
                 app_path,
@@ -649,6 +690,7 @@ pub fn probe_cua_helper_status_with_path(
                 screen_recording_granted: sr,
                 automation_permission,
                 overlay_available: true,
+                screencapturekit_available,
             };
         }
     }
@@ -664,6 +706,7 @@ pub fn probe_cua_helper_status_with_path(
         screen_recording_granted: false,
         automation_permission: PermissionState::Unknown,
         overlay_available: false,
+        screencapturekit_available: false,
     }
 }
 
@@ -756,6 +799,57 @@ pub(super) fn execute_on_helper(
     )
 }
 
+/// Attempts fast native ScreenCaptureKit capture through the live `Bifrost Computer Use.app`
+/// helper (`capture.screenshot` RPC).
+///
+/// - Returns `Some(Ok(shot))` when the helper captured the screenshot.
+/// - Returns `Some(Err(err))` immediately (fail-closed) for policy, abort, argument, or
+///   not-found errors so blocked-app/abort guardrails can never be bypassed by fallback.
+/// - Returns `None` when the helper is unavailable, lacks Screen Recording permission, or
+///   returned a transient/unsupported error so the caller can gracefully fall back locally.
+pub fn try_capture_screenshot_via_helper_inner(
+    data_dir: &Path,
+    req: &HelperCaptureRequest,
+) -> Option<Result<ScreenshotOutput>> {
+    let endpoint = read_cua_helper_endpoint(data_dir)?;
+    if endpoint.port == 0 || endpoint.token.is_empty() {
+        return None;
+    }
+    let client = CuaHelperClient::from_endpoint(endpoint);
+    if !client.endpoint.screen_recording_granted {
+        // Endpoint snapshot predates a live TCC grant; probe once via ping.
+        let ping = client.ping().ok()?;
+        let live_sr = ping
+            .get("screen_recording_granted")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        if !live_sr {
+            return None;
+        }
+    }
+    match client.capture_screenshot(req) {
+        Ok(shot) => Some(Ok(shot)),
+        Err(err) => {
+            if !is_helper_capture_fallback_allowed(&err) {
+                Some(Err(err))
+            } else {
+                None
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub fn try_capture_screenshot_via_helper(
+    data_dir: &Path,
+    req: &HelperCaptureRequest,
+) -> Option<Result<ScreenshotOutput>> {
+    if cfg!(test) {
+        return None;
+    }
+    try_capture_screenshot_via_helper_inner(data_dir, req)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -798,7 +892,83 @@ mod tests {
                                     "automation_permission": "granted",
                                     "overlay_visible": true,
                                     "aborted": aborted,
+                                    "screencapturekit_available": true,
+                                    "capture_rpc_supported": true,
                                 })),
+                                "capture.capabilities" => HelperRpcResponse::ok(json!({
+                                    "available": true,
+                                    "screenshot_manager_available": true,
+                                    "stream_available": true,
+                                    "screen_recording_granted": true,
+                                    "screen_locked": false,
+                                })),
+                                "capture.screenshot" => {
+                                    if aborted {
+                                        HelperRpcResponse::err(encode_helper_error(
+                                            &AutomationError::Aborted("esc".into()),
+                                        ))
+                                    } else if let Ok(cap_req) =
+                                        serde_json::from_value::<HelperCaptureRequest>(req.params)
+                                    {
+                                        if cap_req.window_id.is_some_and(|w| {
+                                            cap_req.blocked_window_ids.contains(&w)
+                                        }) || cap_req.app.as_deref() == Some("1Password")
+                                        {
+                                            HelperRpcResponse::err(encode_helper_error(
+                                                &AutomationError::PolicyDenied(
+                                                    "blocked sensitive application".into(),
+                                                ),
+                                            ))
+                                        } else if cap_req.app.as_deref() == Some("MissingApp")
+                                            && cap_req.strict_app_window
+                                        {
+                                            HelperRpcResponse::err(encode_helper_error(
+                                                &AutomationError::NotFound(
+                                                    "no on-screen window".into(),
+                                                ),
+                                            ))
+                                        } else if cap_req.app.as_deref() == Some("ForceFallback") {
+                                            HelperRpcResponse::err(encode_helper_error(
+                                                &AutomationError::Unsupported(
+                                                    "sck unavailable".into(),
+                                                ),
+                                            ))
+                                        } else {
+                                            let method = if cap_req.display_index == Some(2) {
+                                                "helper_sck_stream"
+                                            } else {
+                                                "helper_sck"
+                                            };
+                                            let shot = ScreenshotOutput {
+                                                mime_type: cap_req.format.mime_type().to_string(),
+                                                data_base64: "AAAA".to_string(),
+                                                width: Some(1920),
+                                                height: Some(1080),
+                                                logical_width: Some(960.0),
+                                                logical_height: Some(540.0),
+                                                scale_x: Some(2.0),
+                                                scale_y: Some(2.0),
+                                                device_pixel_ratio: Some(2.0),
+                                                origin_x: Some(0.0),
+                                                origin_y: Some(0.0),
+                                                window_id: cap_req.window_id,
+                                                display_index: cap_req.display_index,
+                                                app: cap_req.app.clone(),
+                                                coordinate_space: Some("image".to_string()),
+                                                capture_method: Some(method.to_string()),
+                                                redacted_window_count: (!cap_req
+                                                    .blocked_window_ids
+                                                    .is_empty())
+                                                .then_some(cap_req.blocked_window_ids.len()),
+                                            };
+                                            HelperRpcResponse::ok(
+                                                serde_json::to_value(shot).unwrap(),
+                                            )
+                                        }
+                                    } else {
+                                        HelperRpcResponse::err("invalid_argument: bad capture req")
+                                    }
+                                }
                                 "permissions.request" => {
                                     consent.push(format!(
                                         "request:{}",
@@ -1473,5 +1643,197 @@ mod tests {
                 assert!(is_helper_bundle_signed(&bundle));
             }
         }
+    }
+
+    #[test]
+    fn helper_capture_request_serialization_rpc_and_fail_closed_routing() {
+        let dir = tempdir().unwrap();
+        let token = "cap-secret-token".to_string();
+        let (port, stop, handle) = spawn_mock_helper_server(token.clone(), false);
+
+        // Serialization defaults & full roundtrip.
+        let default_req: HelperCaptureRequest = serde_json::from_value(json!({})).unwrap();
+        assert_eq!(default_req.format, ScreenshotFormat::Jpeg);
+        assert!(!default_req.all_displays);
+        assert_eq!(default_req.max_width, None);
+        assert!(default_req.blocked_window_ids.is_empty());
+
+        let full_req = HelperCaptureRequest {
+            window_id: Some(77),
+            app: Some("Notes".into()),
+            bundle_id: Some("com.apple.Notes".into()),
+            display_index: Some(1),
+            all_displays: false,
+            format: ScreenshotFormat::Png,
+            max_width: Some(1920),
+            blocked_window_ids: vec![500],
+            blocked_apps: vec!["1Password".into()],
+            strict_app_window: true,
+        };
+        let encoded = serde_json::to_value(&full_req).unwrap();
+        let decoded: HelperCaptureRequest = serde_json::from_value(encoded).unwrap();
+        assert_eq!(decoded, full_req);
+
+        // Missing endpoint returns None cleanly.
+        assert!(try_capture_screenshot_via_helper_inner(dir.path(), &default_req).is_none());
+
+        let ep = CuaHelperEndpoint {
+            port,
+            token: token.clone(),
+            pid: 4242,
+            bundle_id: CUA_HELPER_BUNDLE_ID.to_string(),
+            accessibility_trusted: true,
+            screen_recording_granted: true,
+            automation_permission: PermissionState::Granted,
+        };
+        write_cua_helper_endpoint(dir.path(), &ep).unwrap();
+
+        let status = probe_cua_helper_status(dir.path());
+        assert!(status.running);
+        assert!(status.screencapturekit_available);
+
+        // Legacy CuaHelperStatus without screencapturekit_available deserializes as false.
+        let legacy_status: CuaHelperStatus = serde_json::from_value(json!({
+            "installed": true,
+            "app_path": dir.path().join(CUA_HELPER_APP_NAME).display().to_string(),
+            "bundle_id": CUA_HELPER_BUNDLE_ID,
+            "signed": true,
+            "running": false,
+            "pid": null,
+            "accessibility_trusted": false,
+            "screen_recording_granted": false,
+            "overlay_available": false,
+        }))
+        .unwrap();
+        assert!(!legacy_status.screencapturekit_available);
+
+        let client = CuaHelperClient::connect(dir.path()).unwrap();
+        let caps = client.capture_capabilities().unwrap();
+        assert_eq!(caps["available"], true);
+        assert_eq!(caps["screenshot_manager_available"], true);
+        assert_eq!(caps["stream_available"], true);
+
+        // Single-shot helper SCK capture preserves Retina coordinates and telemetry.
+        let shot = try_capture_screenshot_via_helper_inner(dir.path(), &full_req)
+            .expect("helper handled")
+            .expect("shot ok");
+        assert_eq!(shot.mime_type, "image/png");
+        assert_eq!(shot.capture_method.as_deref(), Some("helper_sck"));
+        assert_eq!(shot.width, Some(1920));
+        assert_eq!(shot.height, Some(1080));
+        assert_eq!(shot.logical_width, Some(960.0));
+        assert_eq!(shot.scale_x, Some(2.0));
+        assert_eq!(shot.redacted_window_count, Some(1));
+
+        // Stream-cached helper SCK capture surfaces helper_sck_stream telemetry.
+        let stream_req = HelperCaptureRequest {
+            display_index: Some(2),
+            ..Default::default()
+        };
+        let stream_shot = try_capture_screenshot_via_helper_inner(dir.path(), &stream_req)
+            .expect("helper handled")
+            .expect("stream shot ok");
+        assert_eq!(
+            stream_shot.capture_method.as_deref(),
+            Some("helper_sck_stream")
+        );
+
+        // Fail-closed: PolicyDenied and NotFound propagate directly without falling back.
+        let blocked_req = HelperCaptureRequest {
+            window_id: Some(500),
+            blocked_window_ids: vec![500],
+            ..Default::default()
+        };
+        assert!(matches!(
+            try_capture_screenshot_via_helper_inner(dir.path(), &blocked_req),
+            Some(Err(AutomationError::PolicyDenied(_)))
+        ));
+
+        let missing_req = HelperCaptureRequest {
+            app: Some("MissingApp".into()),
+            strict_app_window: true,
+            ..Default::default()
+        };
+        assert!(matches!(
+            try_capture_screenshot_via_helper_inner(dir.path(), &missing_req),
+            Some(Err(AutomationError::NotFound(_)))
+        ));
+
+        // Graceful fallback: Unsupported returns None so caller falls back locally.
+        let fallback_req = HelperCaptureRequest {
+            app: Some("ForceFallback".into()),
+            ..Default::default()
+        };
+        assert!(try_capture_screenshot_via_helper_inner(dir.path(), &fallback_req).is_none());
+
+        // Endpoint with screen_recording_granted=false re-checks live ping and succeeds.
+        write_cua_helper_endpoint(
+            dir.path(),
+            &CuaHelperEndpoint {
+                screen_recording_granted: false,
+                ..ep
+            },
+        )
+        .unwrap();
+        let rechecked = try_capture_screenshot_via_helper_inner(dir.path(), &default_req)
+            .expect("live ping upgraded")
+            .expect("shot ok");
+        assert_eq!(rechecked.capture_method.as_deref(), Some("helper_sck"));
+
+        // Invalid endpoint (port=0 / empty token) returns None without connecting.
+        write_cua_helper_endpoint(
+            dir.path(),
+            &CuaHelperEndpoint {
+                port: 0,
+                token: String::new(),
+                pid: 1,
+                bundle_id: CUA_HELPER_BUNDLE_ID.to_string(),
+                accessibility_trusted: false,
+                screen_recording_granted: false,
+                automation_permission: PermissionState::Unknown,
+            },
+        )
+        .unwrap();
+        assert!(try_capture_screenshot_via_helper_inner(dir.path(), &default_req).is_none());
+
+        // Helper whose live ping reports screen_recording_granted=false returns None (graceful fallback).
+        let no_sr_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let no_sr_port = no_sr_listener.local_addr().unwrap().port();
+        let no_sr_thread = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = no_sr_listener.accept() {
+                let mut line = String::new();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let _ = reader.read_line(&mut line);
+                let resp = HelperRpcResponse::ok(json!({
+                    "bundle_id": CUA_HELPER_BUNDLE_ID,
+                    "pid": 4243,
+                    "accessibility_trusted": true,
+                    "screen_recording_granted": false,
+                    "screencapturekit_available": true,
+                }));
+                let mut out = serde_json::to_string(&resp).unwrap();
+                out.push('\n');
+                let _ = stream.write_all(out.as_bytes());
+                let _ = stream.flush();
+            }
+        });
+        write_cua_helper_endpoint(
+            dir.path(),
+            &CuaHelperEndpoint {
+                port: no_sr_port,
+                token: "no-sr-tok".to_string(),
+                pid: 4243,
+                bundle_id: CUA_HELPER_BUNDLE_ID.to_string(),
+                accessibility_trusted: true,
+                screen_recording_granted: false,
+                automation_permission: PermissionState::Unknown,
+            },
+        )
+        .unwrap();
+        assert!(try_capture_screenshot_via_helper_inner(dir.path(), &default_req).is_none());
+        let _ = no_sr_thread.join();
+
+        stop.store(true, Ordering::SeqCst);
+        let _ = handle.join();
     }
 }
