@@ -2383,3 +2383,1048 @@ async fn external_runner_reset_reports_stop_control_failure() {
         .as_deref()
         .is_some_and(|content| content.contains("重置会话前停止当前 Runner 失败"))));
 }
+
+async fn spawn_feishu_thread_history_server(
+    thread_items_json: String,
+    single_messages: std::collections::HashMap<String, String>,
+) -> (String, tokio::task::JoinHandle<()>) {
+    let single_messages = Arc::new(single_messages);
+    let thread_items_json = Arc::new(thread_items_json);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let task = tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = listener.accept().await else {
+                break;
+            };
+            let single_messages = Arc::clone(&single_messages);
+            let thread_items_json = Arc::clone(&thread_items_json);
+            tokio::spawn(async move {
+                let service = hyper::service::service_fn(
+                    move |request: hyper::Request<hyper::body::Incoming>| {
+                        let single_messages = Arc::clone(&single_messages);
+                        let thread_items_json = Arc::clone(&thread_items_json);
+                        async move {
+                            let path = request.uri().path();
+                            let (content_type, body) = if path
+                                .ends_with("/auth/v3/tenant_access_token/internal")
+                            {
+                                (
+                                    "application/json",
+                                    bytes::Bytes::from_static(
+                                        br#"{"code":0,"tenant_access_token":"token","expire":7200}"#,
+                                    ),
+                                )
+                            } else if path.ends_with("/bot/v3/info") {
+                                (
+                                    "application/json",
+                                    bytes::Bytes::from_static(
+                                        br#"{"code":0,"bot":{"open_id":"ou_bot","app_name":"Bifrost"}}"#,
+                                    ),
+                                )
+                            } else if path.ends_with("/resources/img_root_1") {
+                                ("image/png", bytes::Bytes::from_static(b"root-image-bytes"))
+                            } else if path.ends_with("/im/v1/messages") {
+                                (
+                                    "application/json",
+                                    bytes::Bytes::from(thread_items_json.as_str().to_owned()),
+                                )
+                            } else if let Some(msg_id) = path.rsplit("/im/v1/messages/").next() {
+                                if let Some(payload) = single_messages.get(msg_id) {
+                                    ("application/json", bytes::Bytes::from(payload.clone()))
+                                } else {
+                                    (
+                                        "application/json",
+                                        bytes::Bytes::from_static(
+                                            br#"{"code":404,"msg":"not found"}"#,
+                                        ),
+                                    )
+                                }
+                            } else {
+                                (
+                                    "application/json",
+                                    bytes::Bytes::from_static(
+                                        br#"{"code":0,"data":{"name":"Engineering"}}"#,
+                                    ),
+                                )
+                            };
+                            Ok::<_, hyper::Error>(
+                                hyper::Response::builder()
+                                    .header("Content-Type", content_type)
+                                    .body(http_body_util::Full::new(body))
+                                    .unwrap(),
+                            )
+                        }
+                    },
+                );
+                let _ = hyper::server::conn::http1::Builder::new()
+                    .serve_connection(hyper_util::rt::TokioIo::new(stream), service)
+                    .await;
+            });
+        }
+    });
+    (format!("http://{address}"), task)
+}
+
+#[tokio::test]
+async fn bare_mention_in_new_unanchored_feishu_thread_hydrates_full_history_and_root_attachments() {
+    let temp = tempfile::tempdir().unwrap();
+    let store = ImGroupContextStore::new(temp.path());
+    let thread_response = serde_json::json!({
+        "code": 0,
+        "data": {
+            "has_more": false,
+            "items": [
+                {
+                    "message_id": "om_root_img",
+                    "chat_id": "oc_group",
+                    "msg_type": "post",
+                    "sender": {"id": "ou_alice", "sender_type": "user"},
+                    "body": {
+                        "content": serde_json::json!({
+                            "title": "线上报错",
+                            "content": [
+                                [{"tag": "text", "text": "帮看下这个报错截图"}],
+                                [{"tag": "img", "image_key": "img_root_1"}]
+                            ]
+                        }).to_string()
+                    },
+                    "create_time": "100"
+                },
+                {
+                    "message_id": "om_reply_1",
+                    "chat_id": "oc_group",
+                    "msg_type": "text",
+                    "sender": {"id": "ou_bob", "sender_type": "user"},
+                    "body": {"content": r#"{"text":"应该是数据库超时导致的"}"#},
+                    "create_time": "200"
+                },
+                {
+                    "message_id": "om_reply_2",
+                    "chat_id": "oc_group",
+                    "msg_type": "text",
+                    "sender": {"id": "ou_carol", "sender_type": "user"},
+                    "body": {"content": r#"{"text":"而且昨天刚改过连接池参数"}"#},
+                    "create_time": "300"
+                },
+                {
+                    "message_id": "om_bare_trigger",
+                    "chat_id": "oc_group",
+                    "msg_type": "text",
+                    "sender": {"id": "ou_dave", "sender_type": "user"},
+                    "mentions": [{"key": "@_user_1", "id": "ou_bot", "id_type": "open_id", "name": "Bifrost"}],
+                    "body": {"content": r#"{"text":"@_user_1"}"#},
+                    "create_time": "400"
+                }
+            ]
+        }
+    })
+    .to_string();
+    let (base_url, server) =
+        spawn_feishu_thread_history_server(thread_response, Default::default()).await;
+    let client =
+        ImProviderClient::Feishu(Arc::new(crate::im_gateway::feishu::FeishuProvider::new()));
+    let mut provider = recorder_test_provider();
+    provider.id = "feishu-bare-new-thread".to_string();
+    provider.base_url = Some(base_url);
+
+    let mut event = group_test_event(&provider.id, "om_bare_trigger", "@_user_1", true, 400);
+    let msg = event.message.as_mut().unwrap();
+    msg.thread_id = Some("omt_bare_1".to_string());
+    msg.root_id = Some("om_root_img".to_string());
+    msg.parent_id = Some("om_root_img".to_string());
+
+    let dispatch = prepare_group_inbound_dispatch(&client, &provider, &event, &store, false)
+        .await
+        .unwrap()
+        .expect("bare mention in new unanchored thread must dispatch");
+    assert!(!dispatch.message_text.trim().is_empty());
+    assert!(dispatch.message_text.contains("帮看下这个报错截图"));
+    assert!(dispatch.message_text.contains("应该是数据库超时导致的"));
+    assert!(dispatch.message_text.contains("而且昨天刚改过连接池参数"));
+    assert!(dispatch
+        .message_text
+        .contains(crate::im_gateway::group_context::FEISHU_THREAD_BARE_MENTION_INSTRUCTION));
+    assert!(!dispatch.message_text.contains("@_user_1"));
+    assert_eq!(dispatch.referenced_images.len(), 1);
+    assert_eq!(dispatch.referenced_images[0].file_key, "img_root_1");
+
+    let binding = store
+        .feishu_thread_binding(&provider.id, "oc_group", "omt_bare_1")
+        .unwrap()
+        .expect("thread binding created");
+    assert!(!binding.initial_message.trim().is_empty());
+    assert!(binding.initial_message.contains("应该是数据库超时导致的"));
+
+    // Also verify new thread with explicit request still includes intervening thread replies
+    let mut explicit = group_test_event(
+        &provider.id,
+        "om_explicit_trigger",
+        "@_user_1 帮我排查连接池配置",
+        true,
+        500,
+    );
+    let emsg = explicit.message.as_mut().unwrap();
+    emsg.thread_id = Some("omt_explicit_2".to_string());
+    emsg.root_id = Some("om_root_img".to_string());
+    emsg.parent_id = Some("om_root_img".to_string());
+    let explicit_dispatch =
+        prepare_group_inbound_dispatch(&client, &provider, &explicit, &store, false)
+            .await
+            .unwrap()
+            .expect("explicit request in new thread must dispatch");
+    assert!(explicit_dispatch
+        .message_text
+        .contains("应该是数据库超时导致的"));
+    assert!(explicit_dispatch
+        .message_text
+        .contains("帮我排查连接池配置"));
+    server.abort();
+}
+
+#[tokio::test]
+async fn bare_mention_in_new_anchored_feishu_thread_never_produces_empty_message() {
+    let temp = tempfile::tempdir().unwrap();
+    let store = ImGroupContextStore::new(temp.path());
+    let thread_response = serde_json::json!({
+        "code": 0,
+        "data": {
+            "has_more": false,
+            "items": [
+                {
+                    "message_id": "om_anchor_root",
+                    "chat_id": "oc_group",
+                    "msg_type": "text",
+                    "sender": {"id": "cli_bot", "sender_type": "app"},
+                    "body": {"content": r#"{"text":"已完成 PR 分析报告"}"#},
+                    "create_time": "100"
+                },
+                {
+                    "message_id": "om_anchor_reply",
+                    "chat_id": "oc_group",
+                    "msg_type": "text",
+                    "sender": {"id": "ou_bob", "sender_type": "user"},
+                    "body": {"content": r#"{"text":"我觉得第 2 个问题也要顺便修掉"}"#},
+                    "create_time": "200"
+                }
+            ]
+        }
+    })
+    .to_string();
+    let (base_url, server) =
+        spawn_feishu_thread_history_server(thread_response, Default::default()).await;
+    let client =
+        ImProviderClient::Feishu(Arc::new(crate::im_gateway::feishu::FeishuProvider::new()));
+    let mut provider = recorder_test_provider();
+    provider.id = "feishu-bare-anchored-thread".to_string();
+    provider.base_url = Some(base_url);
+
+    // 1. Ready anchor with bare @bot
+    store
+        .upsert_feishu_message_anchor(
+            &crate::im_gateway::group_context::FeishuMessageAnchor {
+                provider_id: provider.id.clone(),
+                chat_id: "oc_group".to_string(),
+                message_id: "om_anchor_root".to_string(),
+                source_session_key: "source-session".to_string(),
+                run_id: Some("run-1".to_string()),
+                runner_id: "Codex".to_string(),
+                adapter: "codex".to_string(),
+                transport: "app_server".to_string(),
+                external_thread_id: Some("ext-thread-1".to_string()),
+                external_turn_id: Some("ext-turn-1".to_string()),
+                checkpoint_thread_id: None,
+                status: "ready".to_string(),
+            },
+            1,
+        )
+        .unwrap();
+    let mut bare_ready = group_test_event(&provider.id, "om_bare_ready", "@_user_1", true, 300);
+    let msg = bare_ready.message.as_mut().unwrap();
+    msg.thread_id = Some("omt_anchor_ready".to_string());
+    msg.root_id = Some("om_anchor_root".to_string());
+    msg.parent_id = Some("om_anchor_root".to_string());
+
+    let dispatch = prepare_group_inbound_dispatch(&client, &provider, &bare_ready, &store, false)
+        .await
+        .unwrap()
+        .expect("bare mention in anchored ready thread must dispatch");
+    assert!(!dispatch.message_text.trim().is_empty());
+    assert!(dispatch.message_text.contains("已完成 PR 分析报告"));
+    assert!(dispatch
+        .message_text
+        .contains("我觉得第 2 个问题也要顺便修掉"));
+    assert!(dispatch
+        .message_text
+        .contains(crate::im_gateway::group_context::FEISHU_THREAD_BARE_MENTION_INSTRUCTION));
+    assert_eq!(
+        dispatch.thread_anchor_message_id.as_deref(),
+        Some("om_anchor_root")
+    );
+
+    // 2. Pending anchor with bare @bot sets BOTH message_text and fallback_message non-empty
+    store
+        .upsert_feishu_message_anchor(
+            &crate::im_gateway::group_context::FeishuMessageAnchor {
+                provider_id: provider.id.clone(),
+                chat_id: "oc_group".to_string(),
+                message_id: "om_anchor_pending".to_string(),
+                source_session_key: "source-session".to_string(),
+                run_id: Some("run-2".to_string()),
+                runner_id: "Traex".to_string(),
+                adapter: crate::im_gateway::external_cli::TRAEX_ADAPTER.to_string(),
+                transport: "app_server".to_string(),
+                external_thread_id: Some("traex-1".to_string()),
+                external_turn_id: None,
+                checkpoint_thread_id: None,
+                status: "pending".to_string(),
+            },
+            2,
+        )
+        .unwrap();
+    let mut bare_pending = group_test_event(&provider.id, "om_bare_pending", "@_user_1", true, 301);
+    let pmsg = bare_pending.message.as_mut().unwrap();
+    pmsg.thread_id = Some("omt_anchor_pending".to_string());
+    pmsg.root_id = Some("om_anchor_pending".to_string());
+    pmsg.parent_id = None; // even without parent_id, thread_id/root_id triggers AgentTrigger
+
+    let pending_dispatch =
+        prepare_group_inbound_dispatch(&client, &provider, &bare_pending, &store, false)
+            .await
+            .unwrap()
+            .expect("bare mention in pending anchored thread must dispatch");
+    assert!(!pending_dispatch.message_text.trim().is_empty());
+    let fallback = pending_dispatch
+        .thread_fallback_message
+        .as_deref()
+        .expect("pending anchor fallback");
+    assert!(!fallback.trim().is_empty());
+    assert!(fallback.contains("我觉得第 2 个问题也要顺便修掉"));
+    server.abort();
+}
+
+#[tokio::test]
+async fn bare_mention_in_already_bound_thread_and_fallback_read_full_thread_context() {
+    let temp = tempfile::tempdir().unwrap();
+    let store = ImGroupContextStore::new(temp.path());
+    let provider_id = "feishu-bound-bare-mention";
+    let topic_session = crate::im_gateway::group_context::build_group_thread_session_key(
+        provider_id,
+        "oc_group",
+        "omt_bound",
+    );
+    store
+        .claim_feishu_thread_binding(
+            &crate::im_gateway::group_context::FeishuThreadBinding {
+                provider_id: provider_id.to_string(),
+                chat_id: "oc_group".to_string(),
+                feishu_thread_id: "omt_bound".to_string(),
+                root_message_id: "om_root".to_string(),
+                derived_session_key: topic_session.clone(),
+                source_kind: "message_context".to_string(),
+                source_message_id: "om_root".to_string(),
+                source_adapter: None,
+                source_thread_id: None,
+                source_turn_id: None,
+                trigger_message_id: "om_first".to_string(),
+                initial_message: "first turn".to_string(),
+                fallback_message: None,
+                initial_event_json: None,
+                state: "ready".to_string(),
+            },
+            1,
+        )
+        .unwrap();
+
+    // 1. Thread list API works -> returns root + intervening human replies
+    let thread_response = serde_json::json!({
+        "code": 0,
+        "data": {
+            "has_more": false,
+            "items": [
+                {
+                    "message_id": "om_root",
+                    "chat_id": "oc_group",
+                    "msg_type": "text",
+                    "sender": {"id": "ou_alice", "sender_type": "user"},
+                    "body": {"content": r#"{"text":"原话题：发布 0.0.219"}"#},
+                    "create_time": "10"
+                },
+                {
+                    "message_id": "om_human_between",
+                    "chat_id": "oc_group",
+                    "msg_type": "text",
+                    "sender": {"id": "ou_bob", "sender_type": "user"},
+                    "body": {"content": r#"{"text":"我们改主意了，先只修 hotfix"}"#},
+                    "create_time": "20"
+                }
+            ]
+        }
+    })
+    .to_string();
+    let (base_url, server) =
+        spawn_feishu_thread_history_server(thread_response, Default::default()).await;
+    let client =
+        ImProviderClient::Feishu(Arc::new(crate::im_gateway::feishu::FeishuProvider::new()));
+    let mut provider = recorder_test_provider();
+    provider.id = provider_id.to_string();
+    provider.base_url = Some(base_url);
+
+    // Ambient human message in bound thread gets recorded locally without dispatching
+    let mut ambient =
+        group_test_event(provider_id, "om_local_ambient", "本地记录的讨论", false, 25);
+    let amsg = ambient.message.as_mut().unwrap();
+    amsg.thread_id = Some("omt_bound".to_string());
+    amsg.root_id = Some("om_root".to_string());
+    amsg.parent_id = Some("om_root".to_string());
+    assert!(matches!(
+        prepare_group_inbound_dispatch(&client, &provider, &ambient, &store, false)
+            .await
+            .unwrap(),
+        GroupInboundDispatch::Ambient
+    ));
+
+    // Bare @bot in already-bound thread hydrates full thread via Feishu API
+    let mut bare_followup = group_test_event(provider_id, "om_bare_2", "@_user_1", true, 30);
+    let fmsg = bare_followup.message.as_mut().unwrap();
+    fmsg.thread_id = Some("omt_bound".to_string());
+    fmsg.root_id = Some("om_root".to_string());
+    fmsg.parent_id = Some("om_root".to_string());
+    let dispatch =
+        prepare_group_inbound_dispatch(&client, &provider, &bare_followup, &store, false)
+            .await
+            .unwrap()
+            .expect("bare mention in bound thread must dispatch");
+    assert_eq!(dispatch.session_key, topic_session);
+    assert!(dispatch.message_text.contains("原话题：发布 0.0.219"));
+    assert!(dispatch
+        .message_text
+        .contains("我们改主意了，先只修 hotfix"));
+    assert!(dispatch
+        .message_text
+        .contains(crate::im_gateway::group_context::FEISHU_THREAD_BARE_MENTION_INSTRUCTION));
+    server.abort();
+
+    // 2. When thread list API returns permission error, degrades cleanly to fetch_message(root) + local ledger
+    let mut singles = std::collections::HashMap::new();
+    singles.insert(
+        "om_root".to_string(),
+        r#"{"code":0,"data":{"items":[{"message_id":"om_root","chat_id":"oc_group","msg_type":"text","sender":{"id":"ou_alice","sender_type":"user"},"body":{"content":"{\"text\":\"降级读取的根消息\"}"},"create_time":"10"}]}}"#
+            .to_string(),
+    );
+    let (fallback_url, fallback_server) = spawn_feishu_thread_history_server(
+        r#"{"code":230027,"msg":"Lack of necessary permissions"}"#.to_string(),
+        singles,
+    )
+    .await;
+    provider.base_url = Some(fallback_url);
+
+    let mut bare_fallback = group_test_event(provider_id, "om_bare_3", "@_user_1", true, 40);
+    let bmsg = bare_fallback.message.as_mut().unwrap();
+    bmsg.thread_id = Some("omt_bound".to_string());
+    bmsg.root_id = Some("om_root".to_string());
+    bmsg.parent_id = Some("om_root".to_string());
+    let degraded =
+        prepare_group_inbound_dispatch(&client, &provider, &bare_fallback, &store, false)
+            .await
+            .unwrap()
+            .expect("degraded fallback must still dispatch with non-empty context");
+    assert!(degraded.message_text.contains("降级读取的根消息"));
+    assert!(degraded.message_text.contains("本地记录的讨论"));
+    assert!(degraded
+        .message_text
+        .contains(crate::im_gateway::group_context::FEISHU_THREAD_BARE_MENTION_INSTRUCTION));
+    fallback_server.abort();
+
+    // 3. Even with completely unreachable endpoint and empty thread ledger, bound bare @bot never produces empty string
+    let temp_empty = tempfile::tempdir().unwrap();
+    let empty_store = ImGroupContextStore::new(temp_empty.path());
+    empty_store
+        .claim_feishu_thread_binding(
+            &crate::im_gateway::group_context::FeishuThreadBinding {
+                provider_id: provider_id.to_string(),
+                chat_id: "oc_group".to_string(),
+                feishu_thread_id: "omt_offline".to_string(),
+                root_message_id: "om_root".to_string(),
+                derived_session_key: topic_session,
+                source_kind: "message_context".to_string(),
+                source_message_id: "om_root".to_string(),
+                source_adapter: None,
+                source_thread_id: None,
+                source_turn_id: None,
+                trigger_message_id: "om_first".to_string(),
+                initial_message: String::new(),
+                fallback_message: None,
+                initial_event_json: None,
+                state: "ready".to_string(),
+            },
+            1,
+        )
+        .unwrap();
+    provider.base_url = Some("http://127.0.0.1:9".to_string());
+    let mut offline_bare = group_test_event(provider_id, "om_bare_offline", "@_user_1", true, 50);
+    let omsg = offline_bare.message.as_mut().unwrap();
+    omsg.thread_id = Some("omt_offline".to_string());
+    omsg.root_id = Some("om_root".to_string());
+    omsg.parent_id = Some("om_root".to_string());
+    let offline_dispatch =
+        prepare_group_inbound_dispatch(&client, &provider, &offline_bare, &empty_store, false)
+            .await
+            .unwrap()
+            .expect("offline bound bare mention must still produce non-empty instruction");
+    assert!(offline_dispatch.message_text.contains(
+        crate::im_gateway::group_context::FEISHU_THREAD_BARE_MENTION_NO_CONTEXT_INSTRUCTION
+    ));
+}
+
+#[tokio::test]
+async fn thread_history_rejects_cross_chat_messages_in_both_list_and_root_fallback() {
+    let temp = tempfile::tempdir().unwrap();
+    let store = ImGroupContextStore::new(temp.path());
+    let client =
+        ImProviderClient::Feishu(Arc::new(crate::im_gateway::feishu::FeishuProvider::new()));
+    let mut provider = recorder_test_provider();
+    provider.id = "feishu-thread-cross-chat".to_string();
+
+    // 1. Cross-chat item inside thread list response
+    let leaked_list = serde_json::json!({
+        "code": 0,
+        "data": {
+            "has_more": false,
+            "items": [
+                {
+                    "message_id": "om_leak",
+                    "chat_id": "oc_other_group",
+                    "msg_type": "text",
+                    "sender": {"id": "ou_other", "sender_type": "user"},
+                    "body": {"content": r#"{"text":"secret"}"#}
+                }
+            ]
+        }
+    })
+    .to_string();
+    let (url1, server1) = spawn_feishu_thread_history_server(leaked_list, Default::default()).await;
+    provider.base_url = Some(url1);
+    let mut event = group_test_event(&provider.id, "om_trig_leak", "@_user_1", true, 10);
+    let msg = event.message.as_mut().unwrap();
+    msg.thread_id = Some("omt_leak".to_string());
+    msg.root_id = Some("om_leak".to_string());
+    msg.parent_id = Some("om_leak".to_string());
+    let err = match prepare_group_inbound_dispatch(&client, &provider, &event, &store, false).await
+    {
+        Err(error) => error,
+        Ok(_) => panic!("cross-chat thread messages must be rejected"),
+    };
+    assert!(err.contains("不属于当前群聊"));
+    server1.abort();
+
+    // 2. Thread list omits root, and single root fetch returns cross-chat message
+    let list_without_root = serde_json::json!({
+        "code": 0,
+        "data": {
+            "has_more": false,
+            "items": [
+                {
+                    "message_id": "om_child",
+                    "chat_id": "oc_group",
+                    "msg_type": "text",
+                    "sender": {"id": "ou_u", "sender_type": "user"},
+                    "body": {"content": r#"{"text":"child"}"#}
+                }
+            ]
+        }
+    })
+    .to_string();
+    let mut singles = std::collections::HashMap::new();
+    singles.insert(
+        "om_missing_root".to_string(),
+        r#"{"code":0,"data":{"items":[{"message_id":"om_missing_root","chat_id":"oc_other_group","msg_type":"text","sender":{"id":"ou_x","sender_type":"user"},"body":{"content":"{\"text\":\"secret root\"}"}}]}}"#
+            .to_string(),
+    );
+    let (url2, server2) = spawn_feishu_thread_history_server(list_without_root, singles).await;
+    provider.base_url = Some(url2);
+    let mut event2 = group_test_event(&provider.id, "om_trig_leak2", "@_user_1", true, 11);
+    let msg2 = event2.message.as_mut().unwrap();
+    msg2.thread_id = Some("omt_leak_2".to_string());
+    msg2.root_id = Some("om_missing_root".to_string());
+    msg2.parent_id = Some("om_missing_root".to_string());
+    let err2 =
+        match prepare_group_inbound_dispatch(&client, &provider, &event2, &store, false).await {
+            Err(error) => error,
+            Ok(_) => panic!("cross-chat root message must be rejected"),
+        };
+    assert!(err2.contains("不属于当前群聊"));
+    server2.abort();
+}
+
+#[tokio::test]
+async fn non_thread_group_bare_mention_uses_recent_ambient_context_and_preserves_explicit_help() {
+    let temp = tempfile::tempdir().unwrap();
+    let store = ImGroupContextStore::new(temp.path());
+    let client =
+        ImProviderClient::Feishu(Arc::new(crate::im_gateway::feishu::FeishuProvider::new()));
+    let mut provider = recorder_test_provider();
+    provider.id = "feishu-group-bare-ambient".to_string();
+    provider.base_url = Some("http://127.0.0.1:9".to_string());
+
+    // 1. Zero ambient messages -> bare @bot keeps /help command
+    let bare_empty = group_test_event(&provider.id, "m0", "@_user_1", true, 1);
+    let help_dispatch =
+        prepare_group_inbound_dispatch(&client, &provider, &bare_empty, &store, false)
+            .await
+            .unwrap()
+            .expect("bare mention without context returns /help");
+    assert_eq!(help_dispatch.message_text, "/help");
+
+    // 2. Ambient messages arrive -> explicit @bot /help still stays /help
+    let ambient = group_test_event(
+        &provider.id,
+        "m1",
+        "部署脚本在 macOS 上报错退出 1",
+        false,
+        2,
+    );
+    assert!(matches!(
+        prepare_group_inbound_dispatch(&client, &provider, &ambient, &store, false)
+            .await
+            .unwrap(),
+        GroupInboundDispatch::Ambient
+    ));
+    let explicit_help = group_test_event(&provider.id, "m2", "@_user_1 /help", true, 3);
+    let explicit_help_dispatch =
+        prepare_group_inbound_dispatch(&client, &provider, &explicit_help, &store, false)
+            .await
+            .unwrap()
+            .expect("explicit /help must stay /help");
+    assert_eq!(explicit_help_dispatch.message_text, "/help");
+
+    // 3. Bare @bot with unassigned ambient messages -> upgrades to AgentTrigger with group context
+    let bare_with_ctx = group_test_event(&provider.id, "m3", "@_user_1", true, 4);
+    let ctx_dispatch =
+        prepare_group_inbound_dispatch(&client, &provider, &bare_with_ctx, &store, false)
+            .await
+            .unwrap()
+            .expect("bare mention with ambient context must dispatch to Agent");
+    assert!(ctx_dispatch
+        .message_text
+        .contains("部署脚本在 macOS 上报错退出 1"));
+    assert!(ctx_dispatch
+        .message_text
+        .contains(crate::im_gateway::group_context::FEISHU_GROUP_BARE_MENTION_INSTRUCTION));
+    assert!(ctx_dispatch.group_turn_id.is_some());
+}
+
+#[tokio::test]
+async fn worker_anchor_bare_mention_in_thread_hydrates_full_thread_context() {
+    let temp = tempfile::tempdir().unwrap();
+    let store = ImGroupContextStore::new(temp.path());
+    let session_manager = ImAgentSessionManager::new(300);
+    let thread_response = serde_json::json!({
+        "code": 0,
+        "data": {
+            "has_more": false,
+            "items": [
+                {
+                    "message_id": "om_worker_card",
+                    "chat_id": "oc_group",
+                    "msg_type": "text",
+                    "sender": {"id": "cli_bot", "sender_type": "app"},
+                    "body": {"content": r#"{"text":"Worker wt_1 正在跑测试"}"#},
+                    "create_time": "10"
+                },
+                {
+                    "message_id": "om_worker_note",
+                    "chat_id": "oc_group",
+                    "msg_type": "text",
+                    "sender": {"id": "ou_alice", "sender_type": "user"},
+                    "body": {"content": r#"{"text":"顺便也检查下 Windows 编译"}"#},
+                    "create_time": "20"
+                }
+            ]
+        }
+    })
+    .to_string();
+    let (base_url, server) =
+        spawn_feishu_thread_history_server(thread_response, Default::default()).await;
+    let client =
+        ImProviderClient::Feishu(Arc::new(crate::im_gateway::feishu::FeishuProvider::new()));
+    let mut provider = recorder_test_provider();
+    provider.id = "feishu-worker-bare".to_string();
+    provider.base_url = Some(base_url);
+
+    let anchor = crate::im_gateway::ManagerWorkerAnchor {
+        provider_id: provider.id.clone(),
+        message_id: "om_worker_card".to_string(),
+        task_id: "wt_1".to_string(),
+        chat_id: "oc_group".to_string(),
+        worker_session_key: "worker-session".to_string(),
+        manager_session_key: "manager-session".to_string(),
+        kind: "progress_card".to_string(),
+        created_at: 1,
+    };
+    let task = crate::im_gateway::ManagerTask {
+        task_id: "wt_1".to_string(),
+        provider_id: provider.id.clone(),
+        parent_session_key: "manager-session".to_string(),
+        worker_session_key: "worker-session".to_string(),
+        name: "fix".to_string(),
+        role: crate::im_gateway::ManagerTaskRole::Worker,
+        depth: 1,
+        runner_id: "Codex".to_string(),
+        adapter: "codex".to_string(),
+        model: None,
+        reasoning_effort: None,
+        prompt: "p".to_string(),
+        work_dir: "/tmp".to_string(),
+        source_repo_dir: None,
+        worktree_path: None,
+        worktree_branch: None,
+        device_selector: None,
+        device_name: None,
+        remote_call_id: None,
+        status: crate::im_gateway::ManagerTaskStatus::Running,
+        im_receive_id_type: None,
+        im_receive_id: None,
+        im_reply_to_message_id: None,
+        im_thread_id: None,
+        progress_card_message_id: Some("om_worker_card".to_string()),
+        show_progress_card: true,
+        notify_parent: true,
+        pending_question: None,
+        latest_run_id: None,
+        summary: None,
+        error: None,
+        last_event_summary: None,
+        adopted_external_session_id: None,
+        created_at: 1,
+        updated_at: 1,
+        started_at: None,
+        finished_at: None,
+    };
+
+    let mut bare = group_test_event(&provider.id, "om_worker_bare", "@_user_1", true, 30);
+    let msg = bare.message.as_mut().unwrap();
+    msg.thread_id = Some("omt_worker_1".to_string());
+    msg.root_id = Some("om_worker_card".to_string());
+    msg.parent_id = Some("om_worker_card".to_string());
+
+    let dispatch = prepare_group_worker_anchor_dispatch(
+        &client,
+        &provider,
+        &bare,
+        &store,
+        &session_manager,
+        &anchor,
+        &task,
+    )
+    .await
+    .expect("worker anchor bare mention must dispatch with thread context");
+    assert_eq!(dispatch.priority_worker_task_id.as_deref(), Some("wt_1"));
+    assert!(dispatch.message_text.contains("Worker wt_1 正在跑测试"));
+    assert!(dispatch.message_text.contains("顺便也检查下 Windows 编译"));
+    assert!(dispatch
+        .message_text
+        .contains(crate::im_gateway::group_context::FEISHU_THREAD_BARE_MENTION_INSTRUCTION));
+
+    // Human mention under worker card stays ambient and gets recorded locally
+    let mut human_mention = group_test_event(
+        &provider.id,
+        "om_worker_human",
+        "@_user_2 帮看一眼",
+        false,
+        31,
+    );
+    let hmsg = human_mention.message.as_mut().unwrap();
+    hmsg.mentions.push(crate::im_gateway::types::ImMention {
+        key: "@_user_2".to_string(),
+        open_id: Some("ou_human".to_string()),
+        name: Some("Alice".to_string()),
+        tenant_key: None,
+        is_bot: false,
+    });
+    hmsg.thread_id = Some("omt_worker_1".to_string());
+    hmsg.root_id = Some("om_worker_card".to_string());
+    assert!(matches!(
+        prepare_group_worker_anchor_dispatch(
+            &client,
+            &provider,
+            &human_mention,
+            &store,
+            &session_manager,
+            &anchor,
+            &task,
+        )
+        .await,
+        GroupInboundDispatch::Ambient
+    ));
+
+    // Non-thread direct reply with bare @bot under worker card produces non-empty fallback
+    let mut direct_reply = group_test_event(&provider.id, "om_worker_reply", "@_user_1", true, 32);
+    direct_reply.message.as_mut().unwrap().parent_id = Some("om_worker_card".to_string());
+    let direct_dispatch = prepare_group_worker_anchor_dispatch(
+        &client,
+        &provider,
+        &direct_reply,
+        &store,
+        &session_manager,
+        &anchor,
+        &task,
+    )
+    .await
+    .expect("direct worker reply bare mention must dispatch");
+    assert!(direct_dispatch.message_text.contains(
+        crate::im_gateway::group_context::FEISHU_THREAD_BARE_MENTION_NO_CONTEXT_INSTRUCTION
+    ));
+    server.abort();
+
+    // Cross-chat leak in worker thread history falls back cleanly without leaking cross-chat content
+    let cross_chat_list = serde_json::json!({
+        "code": 0,
+        "data": {
+            "has_more": false,
+            "items": [{
+                "message_id": "om_leak",
+                "chat_id": "oc_other_group",
+                "msg_type": "text",
+                "sender": {"id": "ou_x", "sender_type": "user"},
+                "body": {"content": r#"{"text":"cross-chat secret"}"#}
+            }]
+        }
+    })
+    .to_string();
+    let (leak_url, leak_server) =
+        spawn_feishu_thread_history_server(cross_chat_list, Default::default()).await;
+    provider.base_url = Some(leak_url);
+    let safe_dispatch = prepare_group_worker_anchor_dispatch(
+        &client,
+        &provider,
+        &bare,
+        &store,
+        &session_manager,
+        &anchor,
+        &task,
+    )
+    .await
+    .expect("worker bare mention falls back safely on cross-chat rejection");
+    assert!(!safe_dispatch.message_text.contains("cross-chat secret"));
+    assert!(safe_dispatch.message_text.contains(
+        crate::im_gateway::group_context::FEISHU_THREAD_BARE_MENTION_NO_CONTEXT_INSTRUCTION
+    ));
+    leak_server.abort();
+}
+
+#[tokio::test]
+async fn thread_hydration_and_route_helpers_cover_missing_root_recovery_and_error_branches() {
+    let temp = tempfile::tempdir().unwrap();
+    let store = ImGroupContextStore::new(temp.path());
+    let mut provider = recorder_test_provider();
+    provider.id = "feishu-edge-coverage".to_string();
+
+    // 1. group_dispatch_session_key & resolve_route_agent_message_text
+    let mut thread_evt = group_test_event(&provider.id, "m_key", "@_user_1", true, 1);
+    thread_evt.message.as_mut().unwrap().thread_id = Some("omt_k".to_string());
+    thread_evt.message.as_mut().unwrap().root_id = Some("om_r".to_string());
+    assert_eq!(
+        group_dispatch_session_key(&provider, &thread_evt).as_deref(),
+        Some("im:feishu-edge-coverage:group:oc_group:thread:omt_k")
+    );
+    provider.agent_config = Some(crate::im_gateway::types::ImProviderAgentConfig {
+        mode: Some(crate::im_gateway::types::ImProviderAgentMode::Direct),
+        ..Default::default()
+    });
+    assert_eq!(
+        group_dispatch_session_key(&provider, &thread_evt).as_deref(),
+        Some("im:feishu-edge-coverage:direct:group:oc_group:thread:omt_k")
+    );
+    provider.agent_config = None;
+
+    let mut prepared = PreparedInboundDispatch {
+        message_text: "hydrated thread prompt".to_string(),
+        session_key: "s".to_string(),
+        group_turn_id: None,
+        reset_group_context: false,
+        direct_reply: None,
+        thread_anchor_message_id: None,
+        thread_fallback_message: None,
+        referenced_images: Vec::new(),
+        referenced_files: Vec::new(),
+        attachment_notices: Vec::new(),
+        priority_worker_task_id: None,
+    };
+    assert_eq!(
+        resolve_route_agent_message_text(true, &provider, &thread_evt, &prepared, "").as_deref(),
+        Some("hydrated thread prompt")
+    );
+    prepared.message_text = "   ".to_string();
+    assert_eq!(
+        resolve_route_agent_message_text(true, &provider, &thread_evt, &prepared, "@_user_1"),
+        None
+    );
+
+    // 2. Recovering a legacy binding whose initial_message was empty yields non-empty prompt
+    store
+        .claim_feishu_thread_binding(
+            &crate::im_gateway::group_context::FeishuThreadBinding {
+                provider_id: provider.id.clone(),
+                chat_id: "oc_group".to_string(),
+                feishu_thread_id: "omt_legacy_empty".to_string(),
+                root_message_id: "om_r".to_string(),
+                derived_session_key: "derived-legacy".to_string(),
+                source_kind: "local_checkpoint".to_string(),
+                source_message_id: "om_r".to_string(),
+                source_adapter: Some("codex".to_string()),
+                source_thread_id: Some("t".to_string()),
+                source_turn_id: Some("u".to_string()),
+                trigger_message_id: "om_legacy_trig".to_string(),
+                initial_message: String::new(),
+                fallback_message: None,
+                initial_event_json: None,
+                state: "recovering".to_string(),
+            },
+            1,
+        )
+        .unwrap();
+    let client =
+        ImProviderClient::Feishu(Arc::new(crate::im_gateway::feishu::FeishuProvider::new()));
+    let mut legacy_evt = group_test_event(&provider.id, "om_legacy_trig", "@_user_1", true, 2);
+    legacy_evt.message.as_mut().unwrap().thread_id = Some("omt_legacy_empty".to_string());
+    legacy_evt.message.as_mut().unwrap().root_id = Some("om_r".to_string());
+    let recovered = prepare_group_inbound_dispatch(&client, &provider, &legacy_evt, &store, false)
+        .await
+        .unwrap()
+        .expect("legacy empty initial_message recovery must dispatch");
+    assert!(recovered.message_text.contains(
+        crate::im_gateway::group_context::FEISHU_THREAD_BARE_MENTION_NO_CONTEXT_INSTRUCTION
+    ));
+
+    // 3. Thread list omits root -> fetches same-chat root (with image) and prepends it
+    let child_only_list = serde_json::json!({
+        "code": 0,
+        "data": {
+            "has_more": false,
+            "items": [{
+                "message_id": "om_child_1",
+                "chat_id": "oc_group",
+                "msg_type": "text",
+                "sender": {"id": "ou_bob", "sender_type": "user"},
+                "body": {"content": r#"{"text":"子回复内容"}"#},
+                "create_time": "200"
+            }]
+        }
+    })
+    .to_string();
+    let mut singles = std::collections::HashMap::new();
+    singles.insert(
+        "om_missing_root_ok".to_string(),
+        r#"{"code":0,"data":{"items":[{"message_id":"om_missing_root_ok","chat_id":"oc_group","msg_type":"image","sender":{"id":"ou_alice","sender_type":"user"},"body":{"content":"{\"image_key\":\"img_root_1\"}"},"create_time":"100"}]}}"#
+            .to_string(),
+    );
+    let (ok_url, ok_server) = spawn_feishu_thread_history_server(child_only_list, singles).await;
+    provider.base_url = Some(ok_url);
+    let mut prepend_evt = group_test_event(&provider.id, "om_trig_prepend", "@_user_1", true, 3);
+    prepend_evt.message.as_mut().unwrap().thread_id = Some("omt_prepend".to_string());
+    prepend_evt.message.as_mut().unwrap().root_id = Some("om_missing_root_ok".to_string());
+    let prepend_dispatch =
+        prepare_group_inbound_dispatch(&client, &provider, &prepend_evt, &store, false)
+            .await
+            .unwrap()
+            .expect("missing root must be fetched and prepended");
+    assert!(prepend_dispatch.message_text.contains("[图片]"));
+    assert!(prepend_dispatch.message_text.contains("子回复内容"));
+    assert_eq!(prepend_dispatch.referenced_images.len(), 1);
+    ok_server.abort();
+
+    // 4. Thread list returns only trigger message & missing root fetch fails -> surfaces error
+    let self_only_list = serde_json::json!({
+        "code": 0,
+        "data": {
+            "has_more": false,
+            "items": [{
+                "message_id": "om_only_self",
+                "chat_id": "oc_group",
+                "msg_type": "text",
+                "sender": {"id": "ou_bob", "sender_type": "user"},
+                "body": {"content": r#"{"text":"@_user_1"}"#}
+            }]
+        }
+    })
+    .to_string();
+    let (self_url, self_server) =
+        spawn_feishu_thread_history_server(self_only_list, Default::default()).await;
+    provider.base_url = Some(self_url);
+    let mut self_evt = group_test_event(&provider.id, "om_only_self", "@_user_1", true, 4);
+    self_evt.message.as_mut().unwrap().thread_id = Some("omt_self_only".to_string());
+    self_evt.message.as_mut().unwrap().root_id = Some("om_gone_root".to_string());
+    assert!(
+        prepare_group_inbound_dispatch(&client, &provider, &self_evt, &store, false)
+            .await
+            .is_err()
+    );
+    self_server.abort();
+
+    // 5. Thread list fails -> root fetch returns cross-chat message -> rejects cross-chat
+    let mut cross_singles = std::collections::HashMap::new();
+    cross_singles.insert(
+        "om_cross_fb".to_string(),
+        r#"{"code":0,"data":{"items":[{"message_id":"om_cross_fb","chat_id":"oc_other","msg_type":"text","sender":{"id":"ou_x","sender_type":"user"},"body":{"content":"{\"text\":\"secret\"}"}}]}}"#
+            .to_string(),
+    );
+    let (fb_url, fb_server) = spawn_feishu_thread_history_server(
+        r#"{"code":230027,"msg":"no scope"}"#.to_string(),
+        cross_singles,
+    )
+    .await;
+    provider.base_url = Some(fb_url);
+    let mut fb_evt = group_test_event(&provider.id, "om_fb_trig", "@_user_1", true, 5);
+    fb_evt.message.as_mut().unwrap().thread_id = Some("omt_fb_cross".to_string());
+    fb_evt.message.as_mut().unwrap().root_id = Some("om_cross_fb".to_string());
+    let fb_err =
+        match prepare_group_inbound_dispatch(&client, &provider, &fb_evt, &store, false).await {
+            Err(error) => error,
+            Ok(_) => panic!("cross-chat fallback root must be rejected"),
+        };
+    assert!(fb_err.contains("不属于当前群聊"));
+    fb_server.abort();
+
+    // 6. Both list & root fail with empty local ledger and require_root=true -> surfaces error
+    provider.base_url = Some("http://127.0.0.1:9".to_string());
+    let mut err_evt = group_test_event(&provider.id, "om_all_fail", "@_user_1", true, 6);
+    err_evt.message.as_mut().unwrap().thread_id = Some("omt_all_fail".to_string());
+    err_evt.message.as_mut().unwrap().root_id = Some("om_unreachable_root".to_string());
+    assert!(
+        prepare_group_inbound_dispatch(&client, &provider, &err_evt, &store, false)
+            .await
+            .is_err()
+    );
+
+    // 7. Non-Feishu client in hydrate_feishu_thread_history covers both require_root true & false
+    let non_feishu =
+        ImProviderClient::Weixin(Arc::new(crate::im_gateway::weixin::WeixinProvider::new()));
+    assert!(hydrate_feishu_thread_history(
+        &non_feishu,
+        &provider,
+        &store,
+        "oc_group",
+        "omt_wx",
+        "om_r",
+        None,
+        10,
+        true,
+    )
+    .await
+    .is_err());
+    let local_only = hydrate_feishu_thread_history(
+        &non_feishu,
+        &provider,
+        &store,
+        "oc_group",
+        "omt_wx",
+        "om_r",
+        None,
+        10,
+        false,
+    )
+    .await
+    .expect("non-feishu optional hydration falls back to local entries");
+    assert!(local_only.entries.is_empty());
+}

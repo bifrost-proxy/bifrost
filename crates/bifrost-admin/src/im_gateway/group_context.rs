@@ -12,9 +12,18 @@ use super::types::{ImEvent, ImEventMessage, ImMention, ImProviderType};
 const STORE_FILENAME: &str = "im_group_context.db";
 pub const MAX_INLINE_GROUP_MESSAGES: usize = 200;
 pub const MAX_INLINE_GROUP_CONTEXT_BYTES: usize = 64 * 1024;
+pub const MAX_FEISHU_THREAD_PROMPT_CHARS: usize = 32_000;
 const CHAT_NAME_LOOKUP_BACKOFF_MS: u64 = 60_000;
 const QUOTED_MESSAGE_MISSING_PROMPT: &str =
     "本轮主要处理对象来自一条被引用消息，但该消息不在当前机器人的本地群消息账本中。";
+pub const FEISHU_THREAD_BARE_MENTION_INSTRUCTION: &str =
+    "用户在话题中仅 @ 了你（未附加额外文字）；请阅读上述完整话题消息，自主判断并决定需要执行的操作或回复内容。";
+pub const FEISHU_THREAD_BARE_MENTION_NO_CONTEXT_INSTRUCTION: &str =
+    "用户在话题中仅 @ 了你（未附加额外文字）；请结合当前话题上下文自主判断并决定如何协助或回复。";
+pub const FEISHU_GROUP_BARE_MENTION_INSTRUCTION: &str =
+    "用户在群聊中仅 @ 了你（未附加额外文字）；请阅读上述群聊上下文，自主判断并决定需要协助处理或回应的内容。";
+pub const FEISHU_GROUP_BARE_MENTION_NO_CONTEXT_INSTRUCTION: &str =
+    "用户在群聊中仅 @ 了你（未附加额外文字）；请简短问候并询问需要什么协助。";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GroupMessageDisposition {
@@ -137,6 +146,53 @@ pub struct FeishuMessageAnchor {
     pub external_turn_id: Option<String>,
     pub checkpoint_thread_id: Option<String>,
     pub status: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FeishuThreadHistoryEntry {
+    pub message_id: String,
+    pub sender_id: String,
+    pub sender_name: Option<String>,
+    pub sender_type: Option<String>,
+    pub text: String,
+    pub mentions: Vec<ImMention>,
+    pub image_count: usize,
+    pub file_names: Vec<String>,
+    pub extra_attachment_count: usize,
+}
+
+impl FeishuThreadHistoryEntry {
+    pub fn from_fetched(message: &super::feishu::FeishuFetchedMessage) -> Self {
+        Self {
+            message_id: message.message_id.clone(),
+            sender_id: message.sender_id.clone(),
+            sender_name: None,
+            sender_type: message.sender_type.clone(),
+            text: message.text.clone(),
+            mentions: message.mentions.clone(),
+            image_count: message.images.len(),
+            file_names: message
+                .files
+                .iter()
+                .map(|file| file.name.clone().unwrap_or_else(|| file.file_key.clone()))
+                .collect(),
+            extra_attachment_count: 0,
+        }
+    }
+
+    pub fn from_group_record(record: &GroupMessageRecord) -> Self {
+        Self {
+            message_id: record.message_id.clone(),
+            sender_id: record.sender_open_id.clone(),
+            sender_name: record.sender_name.clone(),
+            sender_type: record.sender_type.clone(),
+            text: record.text.clone(),
+            mentions: record.mentions.clone(),
+            image_count: 0,
+            file_names: Vec::new(),
+            extra_attachment_count: record.attachment_count,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1181,6 +1237,109 @@ impl ImGroupContextStore {
             .map_err(|error| format!("count group messages: {error}"))
     }
 
+    pub fn message_by_id(
+        &self,
+        provider_id: &str,
+        chat_id: &str,
+        message_id: &str,
+    ) -> Result<Option<GroupMessageRecord>, String> {
+        let connection = self.connection.lock();
+        connection
+            .query_row(
+                "SELECT seq, provider_id, chat_id, message_id, create_time,
+                        sender_open_id, sender_name, sender_type, message_type, text,
+                        mentions_json, root_id, parent_id, thread_id, attachment_count
+                 FROM im_group_messages
+                 WHERE provider_id = ?1 AND chat_id = ?2 AND message_id = ?3",
+                params![provider_id, chat_id, message_id],
+                decode_group_message_record,
+            )
+            .optional()
+            .map_err(|error| format!("load group message by id: {error}"))
+    }
+
+    pub fn thread_messages(
+        &self,
+        provider_id: &str,
+        chat_id: &str,
+        thread_id: &str,
+        limit: usize,
+    ) -> Result<Vec<GroupMessageRecord>, String> {
+        let limit = limit.max(1) as i64;
+        let connection = self.connection.lock();
+        let mut statement = connection
+            .prepare(
+                "SELECT seq, provider_id, chat_id, message_id, create_time,
+                        sender_open_id, sender_name, sender_type, message_type, text,
+                        mentions_json, root_id, parent_id, thread_id, attachment_count
+                 FROM im_group_messages
+                 WHERE provider_id = ?1 AND chat_id = ?2 AND thread_id = ?3
+                 ORDER BY create_time DESC, seq DESC
+                 LIMIT ?4",
+            )
+            .map_err(|error| format!("prepare thread messages query: {error}"))?;
+        let rows = statement
+            .query_map(
+                params![provider_id, chat_id, thread_id, limit],
+                decode_group_message_record,
+            )
+            .map_err(|error| format!("query thread messages: {error}"))?;
+        let mut messages = rows
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|error| format!("decode thread messages: {error}"))?;
+        messages.reverse();
+        Ok(messages)
+    }
+
+    pub fn has_unassigned_ambient_messages(
+        &self,
+        provider_id: &str,
+        chat_id: &str,
+    ) -> Result<bool, String> {
+        let connection = self.connection.lock();
+        let last_assigned_seq = connection
+            .query_row(
+                "SELECT last_assigned_seq FROM im_group_bindings
+                 WHERE provider_id = ?1 AND chat_id = ?2",
+                params![provider_id, chat_id],
+                |row| row.get::<_, u64>(0),
+            )
+            .optional()
+            .map_err(|error| format!("read group cursor for ambient check: {error}"))?
+            .unwrap_or(0);
+        let mut statement = connection
+            .prepare(
+                "SELECT seq, provider_id, chat_id, message_id, create_time,
+                        sender_open_id, sender_name, sender_type, message_type, text,
+                        mentions_json, root_id, parent_id, thread_id, attachment_count
+                 FROM im_group_messages
+                 WHERE provider_id = ?1 AND chat_id = ?2 AND seq > ?3
+                   AND (thread_id IS NULL OR thread_id = '')
+                   AND source != 'feishu_message_api'
+                 ORDER BY seq ASC
+                 LIMIT ?4",
+            )
+            .map_err(|error| format!("prepare ambient check query: {error}"))?;
+        let rows = statement
+            .query_map(
+                params![
+                    provider_id,
+                    chat_id,
+                    last_assigned_seq,
+                    MAX_INLINE_GROUP_MESSAGES as i64
+                ],
+                decode_group_message_record,
+            )
+            .map_err(|error| format!("query ambient check: {error}"))?;
+        for row in rows {
+            let record = row.map_err(|error| format!("decode ambient check record: {error}"))?;
+            if compact_background_line(&record).is_some() {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     pub fn created_feishu_group(
         &self,
         provider_id: &str,
@@ -1423,11 +1582,188 @@ pub fn build_feishu_thread_prompt(
 ) -> String {
     let root_sender = feishu_sender_at(root_sender_id, root_sender_name);
     let current_sender = feishu_sender_at(current_sender_id, current_sender_name);
-    format!(
-        "话题根消息（仅作为上下文）：\n{root_sender}：{}\n\n当前用户消息：\n{current_sender}：{}",
-        root_text.trim(),
-        current_text.trim(),
+    let current_trimmed = current_text.trim();
+    if current_trimmed.is_empty() {
+        format!(
+            "话题根消息（仅作为上下文）：\n{root_sender}：{}\n\n当前触发用户：{current_sender}\n{FEISHU_THREAD_BARE_MENTION_INSTRUCTION}",
+            root_text.trim(),
+        )
+    } else {
+        format!(
+            "话题根消息（仅作为上下文）：\n{root_sender}：{}\n\n当前用户消息：\n{current_sender}：{current_trimmed}",
+            root_text.trim(),
+        )
+    }
+}
+
+pub fn build_feishu_thread_history_prompt(
+    entries: &[FeishuThreadHistoryEntry],
+    truncated_upstream: bool,
+    current_sender_id: &str,
+    current_sender_name: Option<&str>,
+    current_text: &str,
+) -> String {
+    build_feishu_thread_history_prompt_with_budget(
+        entries,
+        truncated_upstream,
+        current_sender_id,
+        current_sender_name,
+        current_text,
+        MAX_FEISHU_THREAD_PROMPT_CHARS,
     )
+}
+
+pub fn build_feishu_thread_history_prompt_with_budget(
+    entries: &[FeishuThreadHistoryEntry],
+    truncated_upstream: bool,
+    current_sender_id: &str,
+    current_sender_name: Option<&str>,
+    current_text: &str,
+    max_history_chars: usize,
+) -> String {
+    let current_sender = feishu_sender_at(current_sender_id, current_sender_name);
+    let current_trimmed = current_text.trim();
+    if entries.is_empty() {
+        return if current_trimmed.is_empty() {
+            format!(
+                "当前触发用户：{current_sender}\n{FEISHU_THREAD_BARE_MENTION_NO_CONTEXT_INSTRUCTION}"
+            )
+        } else {
+            format!("当前用户消息：\n{current_sender}：{current_trimmed}")
+        };
+    }
+
+    if entries.len() == 1 && !truncated_upstream && !current_trimmed.is_empty() {
+        let root = &entries[0];
+        let root_body = format_thread_history_entry_body(root);
+        let root_body = bifrost_core::text::truncate_chars_with_ellipsis(
+            &root_body,
+            max_history_chars.max(128),
+        );
+        return build_feishu_thread_prompt(
+            &root.sender_id,
+            root.sender_name.as_deref(),
+            &root_body,
+            current_sender_id,
+            current_sender_name,
+            current_trimmed,
+        );
+    }
+
+    let formatted_lines: Vec<String> = entries
+        .iter()
+        .map(|entry| {
+            let sender = feishu_sender_at(&entry.sender_id, entry.sender_name.as_deref());
+            let role = if entry.sender_type.as_deref() == Some("app") {
+                " (bot)"
+            } else {
+                ""
+            };
+            format!(
+                "- {sender}{role}：{}",
+                format_thread_history_entry_body(entry)
+            )
+        })
+        .collect();
+
+    let budget = max_history_chars.max(256);
+    let total_chars: usize = formatted_lines
+        .iter()
+        .map(|line| line.chars().count() + 1)
+        .sum();
+    let (selected_lines, omitted_middle, shown_count) = if total_chars <= budget {
+        let count = formatted_lines.len();
+        (formatted_lines, false, count)
+    } else if formatted_lines.len() == 1 {
+        let single = bifrost_core::text::truncate_chars_with_ellipsis(&formatted_lines[0], budget);
+        (vec![single], true, 1)
+    } else {
+        let marker = "...（话题中间部分历史消息因长度上限已省略）...";
+        let marker_chars = marker.chars().count() + 2;
+        let root_budget = (budget / 3)
+            .max(128)
+            .min(budget.saturating_sub(marker_chars));
+        let root_line =
+            bifrost_core::text::truncate_chars_with_ellipsis(&formatted_lines[0], root_budget);
+        let mut remaining = budget.saturating_sub(root_line.chars().count() + marker_chars);
+        let mut tail_rev = Vec::new();
+        for line in formatted_lines[1..].iter().rev() {
+            let line_chars = line.chars().count() + 1;
+            if line_chars <= remaining {
+                remaining = remaining.saturating_sub(line_chars);
+                tail_rev.push(line.clone());
+            } else {
+                if tail_rev.is_empty() && remaining > 16 {
+                    tail_rev.push(bifrost_core::text::truncate_chars_with_ellipsis(
+                        line,
+                        remaining.saturating_sub(1),
+                    ));
+                }
+                break;
+            }
+        }
+        tail_rev.reverse();
+        let shown = 1 + tail_rev.len();
+        let mut out = Vec::with_capacity(tail_rev.len() + 2);
+        out.push(root_line);
+        out.push(marker.to_string());
+        out.extend(tail_rev);
+        (out, true, shown)
+    };
+
+    let header = if truncated_upstream || omitted_middle {
+        format!(
+            "以下是当前话题的消息记录（按时间顺序，共展示 {shown_count} 条，部分更早/中间消息因上限已截取）：\n{}",
+            selected_lines.join("\n")
+        )
+    } else {
+        format!(
+            "以下是当前话题的完整消息记录（按时间顺序，共 {shown_count} 条）：\n{}",
+            selected_lines.join("\n")
+        )
+    };
+    let footer = if current_trimmed.is_empty() {
+        format!("当前触发用户：{current_sender}\n{FEISHU_THREAD_BARE_MENTION_INSTRUCTION}")
+    } else {
+        format!("当前用户消息：\n{current_sender}：{current_trimmed}")
+    };
+    format!("{header}\n\n{footer}")
+}
+
+fn format_thread_history_entry_body(entry: &FeishuThreadHistoryEntry) -> String {
+    let mut parts = Vec::new();
+    let rendered = render_message_mentions(entry.text.trim(), &entry.mentions);
+    if !rendered.is_empty() {
+        parts.push(rendered);
+    }
+    if entry.image_count == 1 {
+        parts.push("[图片]".to_string());
+    } else if entry.image_count > 1 {
+        parts.push(format!("[图片 {} 张]", entry.image_count));
+    }
+    for name in &entry.file_names {
+        parts.push(format!("[文件 {name}]"));
+    }
+    if entry.image_count == 0 && entry.file_names.is_empty() && entry.extra_attachment_count > 0 {
+        parts.push(format!("[附件 {} 个]", entry.extra_attachment_count));
+    }
+    if parts.is_empty() {
+        "[无文本内容]".to_string()
+    } else {
+        parts.join(" ")
+    }
+}
+
+pub fn is_bare_bot_mention(
+    message: &ImEventMessage,
+    bot_identity: Option<&FeishuBotIdentity>,
+) -> bool {
+    message_mentions_current_bot(message, bot_identity)
+        && strip_current_bot_mentions(&message.text, &message.mentions, bot_identity)
+            .trim()
+            .is_empty()
+        && message.images.is_empty()
+        && message.files.is_empty()
 }
 
 pub fn classify_group_message(
@@ -1482,12 +1818,22 @@ pub fn classify_group_message(
                     command_prefix: None,
                 };
             }
-            if message
+            let has_reply_or_thread_context = message
                 .parent_id
                 .as_deref()
                 .map(str::trim)
                 .is_some_and(|value| !value.is_empty())
-            {
+                || message
+                    .thread_id
+                    .as_deref()
+                    .map(str::trim)
+                    .is_some_and(|value| !value.is_empty())
+                || message
+                    .root_id
+                    .as_deref()
+                    .map(str::trim)
+                    .is_some_and(|value| !value.is_empty());
+            if has_reply_or_thread_context {
                 return GroupMessageDisposition::AgentTrigger {
                     kind: GroupTriggerKind::Mention,
                     active_request: String::new(),
@@ -2062,6 +2408,18 @@ fn build_compact_group_prompt(
         ));
     }
     match quoted_message {
+        QuotedGroupMessage::None if active_request.is_empty() && !background.is_empty() => {
+            sections.push(format!(
+                "当前触发用户：{}\n{FEISHU_GROUP_BARE_MENTION_INSTRUCTION}",
+                trigger.sender_at
+            ));
+        }
+        QuotedGroupMessage::None if active_request.is_empty() => {
+            sections.push(format!(
+                "当前触发用户：{}\n{FEISHU_GROUP_BARE_MENTION_NO_CONTEXT_INSTRUCTION}",
+                trigger.sender_at
+            ));
+        }
         QuotedGroupMessage::None if !background.is_empty() => {
             sections.push(format!("当前消息：\n{current}"));
         }

@@ -1859,3 +1859,287 @@ fn main_group_turn_excludes_topic_messages() {
     assert_eq!(turn.message_count, 1);
     assert!(!turn.prompt.contains("topic background"));
 }
+
+#[test]
+fn bare_mention_in_thread_or_root_triggers_agent_and_bare_mention_helper_distinguishes_help() {
+    let bot = FeishuBotIdentity {
+        open_id: "ou_bot".to_string(),
+        name: Some("Bifrost".to_string()),
+    };
+    let mut thread_bare = group_event("t1", "c1", "u1", "@_user_1", vec![bot_mention()], 1);
+    thread_bare.message.as_mut().unwrap().thread_id = Some("omt_1".to_string());
+    assert_eq!(
+        classify_group_message(thread_bare.message.as_ref().unwrap(), Some(&bot), false),
+        GroupMessageDisposition::AgentTrigger {
+            kind: GroupTriggerKind::Mention,
+            active_request: String::new(),
+            command_prefix: None,
+        }
+    );
+    assert!(is_bare_bot_mention(
+        thread_bare.message.as_ref().unwrap(),
+        Some(&bot)
+    ));
+
+    let mut root_bare = group_event("t2", "c1", "u1", "@_user_1", vec![bot_mention()], 2);
+    root_bare.message.as_mut().unwrap().root_id = Some("om_root".to_string());
+    assert_eq!(
+        classify_group_message(root_bare.message.as_ref().unwrap(), Some(&bot), false),
+        GroupMessageDisposition::AgentTrigger {
+            kind: GroupTriggerKind::Mention,
+            active_request: String::new(),
+            command_prefix: None,
+        }
+    );
+
+    let explicit_help = group_event("t3", "c1", "u1", "@_user_1 /help", vec![bot_mention()], 3);
+    assert!(!is_bare_bot_mention(
+        explicit_help.message.as_ref().unwrap(),
+        Some(&bot)
+    ));
+}
+
+#[test]
+fn thread_prompt_builders_cover_bare_mention_full_history_and_budget_truncation() {
+    let bare_root_only = build_feishu_thread_prompt(
+        "ou_root",
+        Some("Alice"),
+        "根问题",
+        "ou_u",
+        Some("Bob"),
+        "  ",
+    );
+    assert!(bare_root_only.contains("根问题"));
+    assert!(bare_root_only.contains(FEISHU_THREAD_BARE_MENTION_INSTRUCTION));
+
+    let empty_bare = build_feishu_thread_history_prompt(&[], false, "ou_u", Some("Bob"), "");
+    assert!(empty_bare.contains(FEISHU_THREAD_BARE_MENTION_NO_CONTEXT_INSTRUCTION));
+    let empty_explicit =
+        build_feishu_thread_history_prompt(&[], false, "ou_u", Some("Bob"), "请看下");
+    assert!(empty_explicit.contains("请看下"));
+
+    let entries = vec![
+        FeishuThreadHistoryEntry {
+            message_id: "m1".to_string(),
+            sender_id: "ou_alice".to_string(),
+            sender_name: Some("Alice".to_string()),
+            sender_type: Some("user".to_string()),
+            text: "线上接口 500 了".to_string(),
+            mentions: Vec::new(),
+            image_count: 1,
+            file_names: vec!["stack.log".to_string()],
+            extra_attachment_count: 0,
+        },
+        FeishuThreadHistoryEntry {
+            message_id: "m2".to_string(),
+            sender_id: "cli_bot".to_string(),
+            sender_name: None,
+            sender_type: Some("app".to_string()),
+            text: "初步定位是超时".to_string(),
+            mentions: Vec::new(),
+            image_count: 2,
+            file_names: Vec::new(),
+            extra_attachment_count: 0,
+        },
+        FeishuThreadHistoryEntry {
+            message_id: "m3".to_string(),
+            sender_id: "ou_bob".to_string(),
+            sender_name: None,
+            sender_type: Some("user".to_string()),
+            text: String::new(),
+            mentions: Vec::new(),
+            image_count: 0,
+            file_names: Vec::new(),
+            extra_attachment_count: 2,
+        },
+        FeishuThreadHistoryEntry {
+            message_id: "m4".to_string(),
+            sender_id: "ou_carol".to_string(),
+            sender_name: None,
+            sender_type: Some("user".to_string()),
+            text: String::new(),
+            mentions: Vec::new(),
+            image_count: 0,
+            file_names: Vec::new(),
+            extra_attachment_count: 0,
+        },
+    ];
+    let full = build_feishu_thread_history_prompt(&entries, false, "ou_u", Some("Dave"), "");
+    assert!(full.contains("完整消息记录（按时间顺序，共 4 条）"));
+    assert!(full.contains("线上接口 500 了 [图片] [文件 stack.log]"));
+    assert!(full.contains("(bot)：初步定位是超时 [图片 2 张]"));
+    assert!(full.contains("[附件 2 个]"));
+    assert!(full.contains("[无文本内容]"));
+    assert!(full.contains(FEISHU_THREAD_BARE_MENTION_INSTRUCTION));
+
+    let single_explicit = build_feishu_thread_history_prompt(
+        &entries[..1],
+        false,
+        "ou_u",
+        Some("Dave"),
+        "帮我修一下",
+    );
+    assert!(single_explicit.contains("话题根消息（仅作为上下文）"));
+    assert!(single_explicit.contains("帮我修一下"));
+
+    // Budget truncation keeps root + omission marker + most recent entries
+    let big_entries: Vec<FeishuThreadHistoryEntry> = (0..10)
+        .map(|i| FeishuThreadHistoryEntry {
+            message_id: format!("big_{i}"),
+            sender_id: format!("ou_{i}"),
+            sender_name: None,
+            sender_type: Some("user".to_string()),
+            text: format!("msg-{i}-{}", "x".repeat(120)),
+            mentions: Vec::new(),
+            image_count: 0,
+            file_names: Vec::new(),
+            extra_attachment_count: 0,
+        })
+        .collect();
+    let truncated = build_feishu_thread_history_prompt_with_budget(
+        &big_entries,
+        false,
+        "ou_u",
+        None,
+        "总结",
+        400,
+    );
+    assert!(truncated.contains("msg-0-"));
+    assert!(truncated.contains("话题中间部分历史消息因长度上限已省略"));
+    assert!(truncated.contains("msg-9-"));
+    assert!(truncated.contains("总结"));
+
+    let single_huge_entry = FeishuThreadHistoryEntry {
+        message_id: "huge_0".to_string(),
+        sender_id: "ou_0".to_string(),
+        sender_name: None,
+        sender_type: Some("user".to_string()),
+        text: "超".repeat(400),
+        mentions: Vec::new(),
+        image_count: 0,
+        file_names: Vec::new(),
+        extra_attachment_count: 0,
+    };
+    let single_huge = build_feishu_thread_history_prompt_with_budget(
+        std::slice::from_ref(&single_huge_entry),
+        false,
+        "ou_u",
+        None,
+        "",
+        256,
+    );
+    assert!(single_huge.contains("部分更早/中间消息因上限已截取"));
+    assert!(single_huge.contains(FEISHU_THREAD_BARE_MENTION_INSTRUCTION));
+
+    let pair_huge = build_feishu_thread_history_prompt_with_budget(
+        &[
+            single_huge_entry,
+            FeishuThreadHistoryEntry {
+                message_id: "huge_1".to_string(),
+                sender_id: "ou_1".to_string(),
+                sender_name: None,
+                sender_type: Some("user".to_string()),
+                text: format!("TAIL-{}", "尾".repeat(400)),
+                mentions: Vec::new(),
+                image_count: 0,
+                file_names: Vec::new(),
+                extra_attachment_count: 0,
+            },
+        ],
+        false,
+        "ou_u",
+        None,
+        "",
+        300,
+    );
+    assert!(pair_huge.contains("话题中间部分历史消息因长度上限已省略"));
+    assert!(pair_huge.contains("TAIL-"));
+}
+
+#[test]
+fn store_thread_queries_and_bare_group_prompt_handle_ambient_and_empty_context() {
+    let temp = tempfile::tempdir().unwrap();
+    let store = ImGroupContextStore::new(temp.path());
+
+    assert!(!store
+        .has_unassigned_ambient_messages("feishu-main", "oc_chat")
+        .unwrap());
+    // System command alone does not count as ambient conversation
+    let status_cmd = group_event("cmd1", "oc_chat", "u1", "/status", Vec::new(), 1);
+    store.record_event(&status_cmd, "event").unwrap();
+    assert!(!store
+        .has_unassigned_ambient_messages("feishu-main", "oc_chat")
+        .unwrap());
+
+    // Thread messages are queryable in chronological order and do not affect main group ambient check
+    let mut root = group_event("om_root", "oc_chat", "u1", "话题根", Vec::new(), 10);
+    root.message.as_mut().unwrap().create_time = Some(100);
+    store.record_event(&root, "event").unwrap();
+    let mut t1 = group_event("om_t1", "oc_chat", "u2", "回复1", Vec::new(), 11);
+    t1.message.as_mut().unwrap().thread_id = Some("omt_a".to_string());
+    t1.message.as_mut().unwrap().root_id = Some("om_root".to_string());
+    t1.message.as_mut().unwrap().create_time = Some(200);
+    let mut t2 = group_event("om_t2", "oc_chat", "u3", "回复2", Vec::new(), 12);
+    t2.message.as_mut().unwrap().thread_id = Some("omt_a".to_string());
+    t2.message.as_mut().unwrap().root_id = Some("om_root".to_string());
+    t2.message.as_mut().unwrap().create_time = Some(300);
+    store.record_event(&t2, "event").unwrap();
+    store.record_event(&t1, "event").unwrap();
+
+    let fetched_root = store
+        .message_by_id("feishu-main", "oc_chat", "om_root")
+        .unwrap()
+        .expect("root message exists");
+    assert_eq!(fetched_root.text, "话题根");
+    let thread_msgs = store
+        .thread_messages("feishu-main", "oc_chat", "omt_a", 10)
+        .unwrap();
+    assert_eq!(
+        thread_msgs
+            .iter()
+            .map(|m| m.message_id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["om_t1", "om_t2"]
+    );
+
+    // Real ambient message in group activates unassigned ambient detection
+    assert!(store
+        .has_unassigned_ambient_messages("feishu-main", "oc_chat")
+        .unwrap());
+    let bare_trigger = group_event(
+        "m_bare",
+        "oc_chat",
+        "u4",
+        "@_user_1",
+        vec![bot_mention()],
+        20,
+    );
+    store.record_event(&bare_trigger, "event").unwrap();
+    let turn_with_bg = store
+        .prepare_turn(&bare_trigger, GroupTriggerKind::Mention, "")
+        .unwrap();
+    assert!(turn_with_bg.prompt.contains("话题根"));
+    assert!(turn_with_bg
+        .prompt
+        .contains(FEISHU_GROUP_BARE_MENTION_INSTRUCTION));
+    assert!(!store
+        .has_unassigned_ambient_messages("feishu-main", "oc_chat")
+        .unwrap());
+
+    // Bare trigger with zero background still produces non-empty greeting instruction
+    let bare_zero = group_event(
+        "m_bare_zero",
+        "oc_chat",
+        "u4",
+        "@_user_1",
+        vec![bot_mention()],
+        21,
+    );
+    store.record_event(&bare_zero, "event").unwrap();
+    let turn_zero = store
+        .prepare_turn(&bare_zero, GroupTriggerKind::Mention, "")
+        .unwrap();
+    assert!(turn_zero
+        .prompt
+        .contains(FEISHU_GROUP_BARE_MENTION_NO_CONTEXT_INSTRUCTION));
+}
