@@ -556,6 +556,7 @@ dependencies = [
  "tracing",
  "url",
  "uuid",
+ "winreg 0.50.0",
 ]
 
 [[package]]

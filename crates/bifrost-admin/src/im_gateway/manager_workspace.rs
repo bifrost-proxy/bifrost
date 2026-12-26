@@ -176,7 +176,8 @@ pub fn ensure_manager_workspace(
         )
     })?;
 
-    write_if_absent(&workspace_path.join("AGENTS.md"), DEFAULT_AGENTS_MD)?;
+    let default_agents_md = render_default_agents_md(cfg!(windows));
+    write_if_absent(&workspace_path.join("AGENTS.md"), &default_agents_md)?;
     write_if_absent(&workspace_path.join("MEMORY.md"), DEFAULT_MEMORY_MD)?;
     write_if_absent(&workspace_path.join("USER.md"), DEFAULT_USER_MD)?;
 
@@ -247,6 +248,19 @@ pub fn inspect_manager_workspace(
         files,
         active_task_count,
         total_task_count,
+    }
+}
+
+pub(crate) fn render_default_agents_md(is_windows: bool) -> String {
+    if is_windows {
+        DEFAULT_AGENTS_MD
+            .replace(
+                "--post \"<short ack>\"",
+                "--post '<short ack>' (or `--post-file <path>` on Windows PowerShell so backticks are not escaped)",
+            )
+            .replace("--post \"<concise reply>\"", "--post '<concise reply>'")
+    } else {
+        DEFAULT_AGENTS_MD.to_string()
     }
 }
 
@@ -365,5 +379,18 @@ mod tests {
             fallback,
             temp.path().join("agent-manager").join("feishu-custom")
         );
+    }
+
+    #[test]
+    fn render_default_agents_md_uses_powershell_safe_single_quotes_on_windows() {
+        let win = render_default_agents_md(true);
+        assert!(win.contains("--post '<short ack>'"));
+        assert!(win.contains("--post '<concise reply>'"));
+        assert!(win.contains("--post-file <path>"));
+        assert!(!win.contains("--post \""));
+
+        let unix = render_default_agents_md(false);
+        assert!(unix.contains("--post \"<short ack>\""));
+        assert!(unix.contains("--post \"<concise reply>\""));
     }
 }

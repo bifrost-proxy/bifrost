@@ -213,6 +213,28 @@ return {
 };
 "#;
 
+pub(crate) const DOWNLOAD_CROSS_PROCESS_REPL_HINT: &str = "Custom download_dir is persisted across CLI invocations and replayed on reconnect, while Chromium may reset CDP download behavior if a standalone CDP connection closes. For multi-step download workflows (configure directory -> click -> wait for completion), prefer `bifrost repl` to keep one persistent CDP session.";
+
+pub(crate) fn normalize_download_dir_path(path_str: &str) -> String {
+    let trimmed = path_str.trim();
+    let path = Path::new(trimmed);
+    if path.is_absolute() {
+        trimmed.to_string()
+    } else if let Ok(cwd) = std::env::current_dir() {
+        cwd.join(path).display().to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+pub(crate) fn build_browser_download_behavior_params(download_path: &str) -> Value {
+    json!({
+        "behavior": "allowAndName",
+        "downloadPath": download_path,
+        "eventsEnabled": true
+    })
+}
+
 impl CdpSession {
     /// Navigates backward (`delta = -1`) or forward (`delta = 1`) in tab history.
     pub async fn navigate_history(&mut self, forward: bool) -> Result<Value> {
@@ -631,6 +653,58 @@ impl CdpSession {
         }
     }
 
+    /// Applies browser-level `Browser.setDownloadBehavior` (falling back to `Page.setDownloadBehavior`)
+    /// on this CDP session and records applied/warning diagnostics.
+    pub(crate) async fn apply_download_behavior(&mut self, path_str: &str) -> Result<()> {
+        let normalized = normalize_download_dir_path(path_str);
+        std::fs::create_dir_all(&normalized)?;
+        self.configured_download_dir = Some(normalized.clone());
+        let browser_res = self
+            .send_browser_command(
+                "Browser.setDownloadBehavior",
+                build_browser_download_behavior_params(&normalized),
+            )
+            .await;
+        match browser_res {
+            Ok(_) => {
+                self.download_dir_applied = Some(true);
+                self.download_dir_warning = None;
+                Ok(())
+            }
+            Err(err) => {
+                if self.is_broken() {
+                    return Err(err);
+                }
+                let page_res = self
+                    .send_command(
+                        "Page.setDownloadBehavior",
+                        json!({
+                            "behavior": "allow",
+                            "downloadPath": normalized
+                        }),
+                    )
+                    .await;
+                match page_res {
+                    Ok(_) => {
+                        self.download_dir_applied = Some(true);
+                        self.download_dir_warning = None;
+                        Ok(())
+                    }
+                    Err(err2) => {
+                        if self.is_broken() {
+                            return Err(err2);
+                        }
+                        self.download_dir_applied = Some(false);
+                        self.download_dir_warning = Some(format!(
+                            "custom download_dir '{normalized}' could not be applied via CDP (Browser.setDownloadBehavior: {err}; Page.setDownloadBehavior: {err2}); falling back to browser default download directory"
+                        ));
+                        Ok(())
+                    }
+                }
+            }
+        }
+    }
+
     /// Configures download behavior (when `download_dir` is provided), optionally waits for
     /// in-progress downloads to settle, and returns tracked downloads with resolved `local_path`.
     pub async fn manage_downloads(
@@ -660,53 +734,7 @@ impl CdpSession {
         };
 
         if let Some(path_str) = dir_to_configure {
-            std::fs::create_dir_all(path_str)?;
-            self.configured_download_dir = Some(path_str.to_string());
-            let browser_res = self
-                .send_browser_command(
-                    "Browser.setDownloadBehavior",
-                    json!({
-                        "behavior": "allowAndName",
-                        "downloadPath": path_str,
-                        "eventsEnabled": true
-                    }),
-                )
-                .await;
-            match browser_res {
-                Ok(_) => {
-                    self.download_dir_applied = Some(true);
-                    self.download_dir_warning = None;
-                }
-                Err(err) => {
-                    if self.is_broken() {
-                        return Err(err);
-                    }
-                    let page_res = self
-                        .send_command(
-                            "Page.setDownloadBehavior",
-                            json!({
-                                "behavior": "allow",
-                                "downloadPath": path_str
-                            }),
-                        )
-                        .await;
-                    match page_res {
-                        Ok(_) => {
-                            self.download_dir_applied = Some(true);
-                            self.download_dir_warning = None;
-                        }
-                        Err(err2) => {
-                            if self.is_broken() {
-                                return Err(err2);
-                            }
-                            self.download_dir_applied = Some(false);
-                            self.download_dir_warning = Some(format!(
-                                "custom download_dir '{path_str}' could not be applied via CDP (Browser.setDownloadBehavior: {err}; Page.setDownloadBehavior: {err2}); falling back to browser default download directory"
-                            ));
-                        }
-                    }
-                }
-            }
+            self.apply_download_behavior(path_str).await?;
         }
 
         let _ = self.drain_events(Duration::from_millis(20)).await;
@@ -805,6 +833,7 @@ impl CdpSession {
             "download_dir_applied": applied,
             "download_dir_effective": effective_dir,
             "downloads": downloads,
+            "hint": DOWNLOAD_CROSS_PROCESS_REPL_HINT,
         });
         if let Some(warning) = self.download_dir_warning.as_deref() {
             resp["warning"] = json!(warning);
@@ -1457,5 +1486,17 @@ mod tests {
         assert!(ACTIONABILITY_FN_JS.contains("elementFromPoint"));
         assert!(EXTRACT_CONTENT_BODY_JS.contains("mainOnly"));
         assert!(EXTRACT_CONTENT_BODY_JS.contains("renderTable"));
+
+        let params = build_browser_download_behavior_params("/tmp/my-downloads");
+        assert_eq!(params["behavior"], "allowAndName");
+        assert_eq!(params["downloadPath"], "/tmp/my-downloads");
+        assert_eq!(params["eventsEnabled"], true);
+        assert!(DOWNLOAD_CROSS_PROCESS_REPL_HINT.contains("bifrost repl"));
+
+        let abs = normalize_download_dir_path(base);
+        assert_eq!(abs, base);
+        let rel = normalize_download_dir_path("relative-downloads-subdir");
+        assert!(Path::new(&rel).is_absolute());
+        assert!(rel.ends_with("relative-downloads-subdir"));
     }
 }

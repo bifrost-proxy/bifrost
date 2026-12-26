@@ -25,7 +25,7 @@ mod service_tests;
 
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
@@ -85,6 +85,54 @@ pub struct BrowserStatusReport {
     pub managed_profile_dir: String,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct PersistedDownloadDirs {
+    #[serde(default)]
+    default_dir: Option<String>,
+    #[serde(default)]
+    tabs: HashMap<String, String>,
+}
+
+pub(crate) fn download_dir_state_path(data_dir: &Path) -> PathBuf {
+    data_dir.join("run").join("browser-download-dir.json")
+}
+
+fn load_persisted_download_dirs(data_dir: &Path) -> PersistedDownloadDirs {
+    let path = download_dir_state_path(data_dir);
+    std::fs::read_to_string(&path)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<PersistedDownloadDirs>(&raw).ok())
+        .unwrap_or_default()
+}
+
+fn save_persisted_download_dir(data_dir: &Path, tab_id: &str, download_dir: &str) {
+    let mut state = load_persisted_download_dirs(data_dir);
+    state.default_dir = Some(download_dir.to_string());
+    state
+        .tabs
+        .insert(tab_id.to_string(), download_dir.to_string());
+    let path = download_dir_state_path(data_dir);
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Ok(raw) = serde_json::to_string_pretty(&state) {
+        let _ = std::fs::write(&path, raw);
+    }
+}
+
+fn remove_persisted_tab_download_dir(data_dir: &Path, tab_id: &str) {
+    let path = download_dir_state_path(data_dir);
+    if !path.exists() {
+        return;
+    }
+    let mut state = load_persisted_download_dirs(data_dir);
+    if state.tabs.remove(tab_id).is_some() {
+        if let Ok(raw) = serde_json::to_string_pretty(&state) {
+            let _ = std::fs::write(&path, raw);
+        }
+    }
+}
+
 pub struct BrowserService {
     http: CdpHttpClient,
     abort_switch: AbortSwitch,
@@ -116,6 +164,22 @@ impl BrowserService {
 
     fn session_pool_key(endpoint: &str, tab_id: &str) -> String {
         format!("{endpoint}\0{tab_id}")
+    }
+
+    pub(crate) fn resolve_persisted_download_dir(
+        &self,
+        data_dir: &Path,
+        tab_id: &str,
+    ) -> Option<String> {
+        if let Some(dir) = self.configured_download_dirs.read().get(tab_id).cloned() {
+            return Some(dir);
+        }
+        let persisted = load_persisted_download_dirs(data_dir);
+        persisted
+            .tabs
+            .get(tab_id)
+            .cloned()
+            .or(persisted.default_dir)
     }
 
     pub(crate) async fn remove_tab_sessions(&self, endpoint: &str, tab_id: &str) {
@@ -662,6 +726,7 @@ impl BrowserService {
                 let closed = self.close_tab_any(&endpoint, data_dir, tab_id).await?;
                 self.claimed_tabs.write().remove(tab_id);
                 self.tab_snapshots.write().remove(tab_id);
+                remove_persisted_tab_download_dir(data_dir, tab_id);
                 self.remove_tab_sessions(&endpoint, tab_id).await;
                 Ok(closed)
             }
@@ -688,23 +753,25 @@ impl BrowserService {
                 let op_owned = op.to_string();
                 let tab_id = target.id.clone();
                 let mut args_owned = args.clone();
+                let mut replay_download_dir: Option<String> = None;
                 if op == "downloads" {
                     let explicit_dir = args_owned
                         .get("download_dir")
                         .and_then(Value::as_str)
                         .map(str::trim)
                         .filter(|s| !s.is_empty())
-                        .map(str::to_string);
+                        .map(cdp_content::normalize_download_dir_path);
                     if let Some(dir_str) = explicit_dir {
                         self.configured_download_dirs
                             .write()
-                            .insert(tab_id.clone(), dir_str);
+                            .insert(tab_id.clone(), dir_str.clone());
+                        save_persisted_download_dir(data_dir, &tab_id, &dir_str);
+                        if let Some(obj) = args_owned.as_object_mut() {
+                            obj.insert("download_dir".to_string(), json!(dir_str));
+                        }
                     } else {
                         let cached = self
-                            .configured_download_dirs
-                            .read()
-                            .get(&tab_id)
-                            .cloned()
+                            .resolve_persisted_download_dir(data_dir, &tab_id)
                             .or_else(|| {
                                 config
                                     .browser_use
@@ -712,7 +779,7 @@ impl BrowserService {
                                     .as_deref()
                                     .map(str::trim)
                                     .filter(|s| !s.is_empty())
-                                    .map(str::to_string)
+                                    .map(cdp_content::normalize_download_dir_path)
                             });
                         if let Some(fallback_dir) = cached {
                             if let Some(obj) = args_owned.as_object_mut() {
@@ -723,6 +790,8 @@ impl BrowserService {
                             }
                         }
                     }
+                } else {
+                    replay_download_dir = self.resolve_persisted_download_dir(data_dir, &tab_id);
                 }
                 // For `handle_dialog` in CodexCompat mode, dispatch directly without redundant
                 // `attach`/`claimUserTab` probes that trigger `executeScript` cleanup deadlocks.
@@ -737,7 +806,25 @@ impl BrowserService {
                         let tid = tab_id.clone();
                         let a = args_owned.clone();
                         let idx = indices.clone();
+                        let replay_dir = replay_download_dir.clone();
                         Box::pin(async move {
+                            if let Some(ref dir_str) = replay_dir {
+                                if session.configured_download_dir.as_deref()
+                                    != Some(dir_str.as_str())
+                                {
+                                    if let Err(err) = session.apply_download_behavior(dir_str).await
+                                    {
+                                        if session.is_broken() {
+                                            return Err(err);
+                                        }
+                                        tracing::warn!(
+                                            download_dir = %dir_str,
+                                            error = %err,
+                                            "failed to replay persisted browser download_dir before command"
+                                        );
+                                    }
+                                }
+                            }
                             dispatch_tab_command(session, &op_s, &tid, &a, &idx).await
                         })
                     },

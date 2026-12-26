@@ -3213,6 +3213,25 @@ pub(super) fn resolve_manager_cli_prefix(
     format!("{data_dir_prefix}{bin}{port_flags}")
 }
 
+pub(crate) fn format_manager_im_send_hints(
+    ack_content_flag: &str,
+    is_windows: bool,
+) -> (String, String, &'static str) {
+    if is_windows {
+        (
+            format!("{ack_content_flag} '<short ack of current task>'"),
+            format!("{ack_content_flag} '<short reply for this topic>'"),
+            " (Windows PowerShell: always wrap inline `--post`/`--text` in single quotes `'...'` or pass `--post-file <PATH>` so backticks are not escaped)",
+        )
+    } else {
+        (
+            format!("{ack_content_flag} \"<short ack of what you're doing>\""),
+            format!("{ack_content_flag} \"<short reply for this topic>\""),
+            "",
+        )
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn render_manager_runtime_context(
     service_data_dir: &Path,
@@ -3350,6 +3369,8 @@ pub(super) fn render_manager_runtime_context(
     } else {
         "--post"
     };
+    let (first_ack_content_arg, topic_reply_content_arg, powershell_post_tip) =
+        format_manager_im_send_hints(ack_content_flag, cfg!(windows));
     let is_feishu_p2p = provider.provider_type == ImProviderType::Feishu
         && !is_doc_comment_route
         && !session_key.contains(":group:")
@@ -3362,12 +3383,12 @@ pub(super) fn render_manager_runtime_context(
             "- Your own replies automatically render as native Feishu `post` rich-text Markdown bubbles (adaptive bubble width with bold, inline code, lists, and links). Keep them concise, human, and scannable.".to_string()
         },
         format!(
-            "- Immediate first-ack rule (avoid silent waiting): whenever a user request requires running commands, reading logs/files, inspecting tasks, or spawning background Workers (anything beyond an instant 1-second greeting/simple answer), understand the user's intent first and IMMEDIATELY send a brief 1-line acknowledgment via `{cli_prefix} im send --provider '{}'{} {ack_content_flag} \"<short ack of what you're doing>\" --format json` BEFORE doing the heavy work, so the user immediately sees you are working on it instead of staring at an empty chat.",
+            "- Immediate first-ack rule (avoid silent waiting): whenever a user request requires running commands, reading logs/files, inspecting tasks, or spawning background Workers (anything beyond an instant 1-second greeting/simple answer), understand the user's intent first and IMMEDIATELY send a brief 1-line acknowledgment via `{cli_prefix} im send --provider '{}'{} {first_ack_content_arg} --format json` BEFORE doing the heavy work, so the user immediately sees you are working on it instead of staring at an empty chat.{powershell_post_tip}",
             provider.id, route_flags
         ),
         "- Only background Workers render interactive Feishu progress cards because Workers carry detailed execution telemetry; you can autonomously choose `--text`, `--post` (adaptive Markdown bubble), `--markdown`/`--card-json` (adaptive-width Feishu card), `--file`, or `--image` via `bifrost im send` whenever needed.".to_string(),
         format!(
-            "- Multi-message & multi-topic reply rule: when the user sends multiple consecutive messages, asks 2+ distinct questions, or combines an action (like spawning a worker or sending a file) with other questions, do NOT wait to dump everything into one giant final wall of text. Reply to each distinct topic or completed milestone immediately as its own short bubble via `{cli_prefix} im send --provider '{}'{} {ack_content_flag} \"<short reply for this topic>\" --format json`, and use your final response only for the remaining point or a brief wrap-up without repeating what you already sent.",
+            "- Multi-message & multi-topic reply rule: when the user sends multiple consecutive messages, asks 2+ distinct questions, or combines an action (like spawning a worker or sending a file) with other questions, do NOT wait to dump everything into one giant final wall of text. Reply to each distinct topic or completed milestone immediately as its own short bubble via `{cli_prefix} im send --provider '{}'{} {topic_reply_content_arg} --format json`, and use your final response only for the remaining point or a brief wrap-up without repeating what you already sent.",
             provider.id, route_flags
         ),
         "- If you need a structured decision from the user, you may either ask in chat or use `AskUserQuestion` (Bifrost renders it as an interactive Feishu Choice Card and resumes your turn automatically once the user selects an option or replies).".to_string(),
@@ -3624,6 +3645,17 @@ mod tests {
         assert!(rendered.contains("cargo test"));
         // Thread reply should NOT inject P2P follow-ups prompt
         assert!(!rendered.contains("agent followups set"));
+
+        let (win_ack, win_topic, win_tip) = format_manager_im_send_hints("--post", true);
+        assert_eq!(win_ack, "--post '<short ack of current task>'");
+        assert_eq!(win_topic, "--post '<short reply for this topic>'");
+        assert!(win_tip.contains("PowerShell"));
+        assert!(win_tip.contains("--post-file"));
+
+        let (unix_ack, unix_topic, unix_tip) = format_manager_im_send_hints("--post", false);
+        assert_eq!(unix_ack, "--post \"<short ack of what you're doing>\"");
+        assert_eq!(unix_topic, "--post \"<short reply for this topic>\"");
+        assert!(unix_tip.is_empty());
 
         // Feishu P2P without thread MUST inject smart follow-ups guidance & CLI templates
         let p2p_rendered = render_manager_runtime_context(

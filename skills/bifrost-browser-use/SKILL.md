@@ -29,8 +29,8 @@ bifrost install-mcp
 1. **先查 `tabs` 并优先复用已有已登录标签页**
    - 执行任何浏览器任务前，先运行 `bifrost browser tabs`（或在 REPL 中调用 `browser.tabs()`）查看当前打开的页面。
    - 若目标站点已登录并打开，优先通过 `--tab-id` 直接复用或先 `claim-tab <tab_id>` 认领，避免盲目新开未登录浏览器或重复登录。
-2. **多步交互首选持久化 JS REPL（`bifrost repl` / MCP `automation_repl`）**
-   - 需要连续执行“查标签 → 读状态 → 点击/输入 → 等待响应 → 截图”时，使用 `bifrost repl --session <name> --code '...'` 或 MCP `automation_repl`，在单次调用内完成多步编排与 `try/catch` 重试，跨轮保留变量与会话上下文。
+2. **多步交互与文件下载首选持久化 JS REPL（`bifrost repl` / MCP `automation_repl`）**
+   - 需要连续执行“查标签 → 读状态 → 点击/输入 → 等待响应 → 截图”或“设置下载目录 → 点击下载链接 → 等待下载完成（`browser.downloads({ download_dir, wait_ms })`）”时，优先使用 `bifrost repl --session <name> --code '...'` 或 MCP `automation_repl`，在单个长连接 CDP 会话内完成编排与 `try/catch` 重试，避免跨 CLI 短连接进程切换时浏览器重置 CDP 下载行为或丢失下载进度事件。
    - 随时按需查阅 API：`bifrost repl --docs browser` 或 MCP `automation_docs({ topic: "browser" })`。
 3. **优先用结构化 AX 树与正文提取，减少盲目坐标点击**
    - 用 `bifrost browser state --query "<关键词>"` 定位 `element_index`，或使用 `--selector "<css>"`（原生穿透 Shadow DOM 与同源 iframe，AX 状态同时穿透跨进程 OOPIF iframe，自带可操作性与遮挡校验）。
@@ -69,6 +69,7 @@ bifrost browser set-value --tab-id <tab_id> --selector "#q" --value "bifrost"
 bifrost browser type-text "hello" --tab-id <tab_id> --selector "#q"
 bifrost browser select-option --tab-id <tab_id> --selector "#env" --value "prod"
 bifrost browser upload-file --tab-id <tab_id> --selector "input[type=file]" --files ./demo.png
+bifrost browser downloads --tab-id <tab_id> --download-dir ./downloads --wait-ms 5000  # 跨 CLI 进程会自动持久化并重放浏览器级下载目录；多步触发+监听下载完成推荐改用 `bifrost repl`
 bifrost browser wait-for --tab-id <tab_id> --selector "#done" --timeout-ms 5000
 bifrost browser wait-for-response --tab-id <tab_id> --url-pattern "/api/" --status 200 --include-body
 bifrost browser handle-dialog --tab-id <tab_id> [--dismiss] [--prompt-text "ok"]

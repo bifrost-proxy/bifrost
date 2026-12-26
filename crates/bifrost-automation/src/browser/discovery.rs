@@ -398,10 +398,37 @@ pub(crate) fn discover_devtools_active_ports_in(
 /// (`DevToolsActivePort`) provides a zero-plugin, standard CDP alternative.
 pub fn detect_codex_extension_host() -> bool {
     let dirs = candidate_user_data_dirs();
-    detect_codex_extension_host_in(&dirs)
+    detect_codex_extension_host_in_with_registry(
+        &dirs,
+        crate::browser::extension::default_native_host_registry(),
+    )
 }
 
+#[cfg(test)]
 pub(crate) fn detect_codex_extension_host_in(dirs: &[(&str, PathBuf)]) -> bool {
+    detect_codex_extension_host_in_with_registry(dirs, None)
+}
+
+pub(crate) fn detect_codex_extension_host_in_with_registry(
+    dirs: &[(&str, PathBuf)],
+    registry: Option<&dyn crate::browser::extension::NativeHostRegistry>,
+) -> bool {
+    if let Some(reg) = registry {
+        for browser in ["chrome", "edge"] {
+            if let Some(subkey) = crate::browser::extension::windows_native_host_registry_subkey(
+                browser,
+                crate::browser::extension::CODEX_NATIVE_HOST_NAME,
+            ) {
+                if let Ok(Some(path_str)) = reg.read_default_value(&subkey) {
+                    let clean = path_str.trim().trim_matches('"').trim();
+                    if !clean.is_empty() && Path::new(clean).is_file() {
+                        return true;
+                    }
+                }
+            }
+        }
+        return false;
+    }
     for (_, dir) in dirs {
         let manifest = dir
             .join("NativeMessagingHosts")

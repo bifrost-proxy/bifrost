@@ -441,3 +441,170 @@ async fn browser_service_pooled_sessions_events_and_all_bua_commands() {
         );
     }
 }
+
+#[tokio::test]
+async fn browser_downloads_persists_and_replays_browser_download_behavior_across_processes() {
+    use futures_util::{SinkExt, StreamExt};
+    use tokio::net::TcpListener;
+    use tokio_tungstenite::{accept_async, tungstenite::Message};
+
+    let data_dir = tempdir().unwrap();
+    let dl_dir = data_dir.path().join("custom-downloads");
+    let expected_dl = dl_dir.display().to_string();
+
+    let recorded_methods: std::sync::Arc<parking_lot::Mutex<Vec<(String, Value)>>> =
+        std::sync::Arc::new(parking_lot::Mutex::new(Vec::new()));
+    let recorded_srv = recorded_methods.clone();
+
+    let ws_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ws_port = ws_listener.local_addr().unwrap().port();
+    let ws_url = format!("ws://127.0.0.1:{ws_port}/devtools/browser/dl-test");
+
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = ws_listener.accept().await {
+            let log = recorded_srv.clone();
+            tokio::spawn(async move {
+                let mut ws = accept_async(stream).await.unwrap();
+                while let Some(Ok(Message::Text(txt))) = ws.next().await {
+                    let req: Value = serde_json::from_str(&txt).unwrap();
+                    let id = req["id"].as_u64().unwrap();
+                    let method = req["method"].as_str().unwrap_or("").to_string();
+                    let params = req["params"].clone();
+                    log.lock().push((method.clone(), params.clone()));
+
+                    let reply = match method.as_str() {
+                        "Target.getTargets" => json!({
+                            "id": id,
+                            "result": {
+                                "targetInfos": [{
+                                    "targetId": "tab-dl-1",
+                                    "type": "page",
+                                    "title": "Download Page",
+                                    "url": "https://example.com/files"
+                                }]
+                            }
+                        }),
+                        "Target.attachToTarget" => json!({
+                            "id": id,
+                            "result": { "sessionId": "sid-dl" }
+                        }),
+                        "Target.closeTarget" => json!({
+                            "id": id,
+                            "result": { "success": true }
+                        }),
+                        "Browser.setDownloadBehavior" => json!({
+                            "id": id,
+                            "result": {}
+                        }),
+                        "Runtime.evaluate" => json!({
+                            "id": id,
+                            "result": { "result": { "value": "clicked-ok" } }
+                        }),
+                        _ => json!({ "id": id, "result": {} }),
+                    };
+                    let _ = ws.send(Message::Text(reply.to_string().into())).await;
+                }
+            });
+        }
+    });
+
+    let cfg = AutomationConfig::default();
+
+    // Process 1: configure custom download directory via `downloads --download-dir`.
+    let proc1 = BrowserService::new(AbortSwitch::new());
+    let dl1 = proc1
+        .execute_command(
+            "downloads",
+            &json!({
+                "endpoint": ws_url,
+                "tab_id": "tab-dl-1",
+                "download_dir": expected_dl,
+            }),
+            AutomationScope::Control,
+            &cfg,
+            data_dir.path(),
+            None,
+        )
+        .await
+        .expect("proc1 downloads");
+    assert_eq!(dl1["download_dir"], expected_dl);
+    assert_eq!(dl1["download_dir_applied"], true);
+    assert_eq!(dl1["download_dir_effective"], expected_dl);
+    assert!(dl1["hint"]
+        .as_str()
+        .is_some_and(|h| h.contains("bifrost repl")));
+    assert!(download_dir_state_path(data_dir.path()).exists());
+    drop(proc1);
+
+    // Clear recorded CDP calls before simulating Process 2 (fresh BrowserService, no pooled session).
+    recorded_methods.lock().clear();
+
+    // Process 2: separate CLI process runs `eval` (e.g. clicking download link) -> must auto-replay
+    // `Browser.setDownloadBehavior` with `allowAndName` + `eventsEnabled: true` BEFORE running `eval`!
+    let proc2 = BrowserService::new(AbortSwitch::new());
+    let eval_res = proc2
+        .execute_command(
+            "eval",
+            &json!({
+                "endpoint": ws_url,
+                "tab_id": "tab-dl-1",
+                "expression": "document.querySelector('#dl').click()",
+            }),
+            AutomationScope::Control,
+            &cfg,
+            data_dir.path(),
+            None,
+        )
+        .await
+        .expect("proc2 eval");
+    assert_eq!(eval_res["result"], "clicked-ok");
+
+    let calls = recorded_methods.lock().clone();
+    let set_dl_pos = calls
+        .iter()
+        .position(|(m, _)| m == "Browser.setDownloadBehavior")
+        .expect("Process 2 must replay Browser.setDownloadBehavior on fresh CDP session");
+    let eval_pos = calls
+        .iter()
+        .position(|(m, _)| m == "Runtime.evaluate")
+        .expect("Process 2 must run Runtime.evaluate");
+    assert!(
+        set_dl_pos < eval_pos,
+        "Browser.setDownloadBehavior must be replayed BEFORE the download-triggering action"
+    );
+    assert_eq!(calls[set_dl_pos].1["behavior"], "allowAndName");
+    assert_eq!(calls[set_dl_pos].1["downloadPath"], expected_dl);
+    assert_eq!(calls[set_dl_pos].1["eventsEnabled"], true);
+    drop(proc2);
+
+    // Process 3: calling `downloads` WITHOUT --download-dir still recalls the persisted directory,
+    // and `close_tab` cleans up the per-tab persisted entry.
+    let proc3 = BrowserService::new(AbortSwitch::new());
+    let dl3 = proc3
+        .execute_command(
+            "downloads",
+            &json!({ "endpoint": ws_url, "tab_id": "tab-dl-1" }),
+            AutomationScope::Control,
+            &cfg,
+            data_dir.path(),
+            None,
+        )
+        .await
+        .expect("proc3 downloads");
+    assert_eq!(dl3["download_dir"], expected_dl);
+    assert_eq!(dl3["download_dir_applied"], true);
+
+    proc3
+        .execute_command(
+            "close_tab",
+            &json!({ "endpoint": ws_url, "tab_id": "tab-dl-1" }),
+            AutomationScope::Control,
+            &cfg,
+            data_dir.path(),
+            None,
+        )
+        .await
+        .expect("close_tab");
+    let after_close = load_persisted_download_dirs(data_dir.path());
+    assert!(!after_close.tabs.contains_key("tab-dl-1"));
+}

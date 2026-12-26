@@ -94,6 +94,26 @@ fn render_im_agent_outbound_context_with_manager(
     readiness: OutboundReadiness,
     manager_context: Option<&str>,
 ) -> String {
+    render_im_agent_outbound_context_with_manager_for_platform(
+        provider,
+        event,
+        target,
+        capabilities,
+        readiness,
+        manager_context,
+        cfg!(windows),
+    )
+}
+
+fn render_im_agent_outbound_context_with_manager_for_platform(
+    provider: &ImProviderConfig,
+    event: &ImEvent,
+    target: Option<&AgentReplyTargetRef>,
+    capabilities: &ImChannelCapabilities,
+    readiness: OutboundReadiness,
+    manager_context: Option<&str>,
+    is_windows: bool,
+) -> String {
     let provider_id = safe_route_value(&provider.id);
     let receive_id_type = target.and_then(|target| safe_route_value(&target.receive_id_type));
     let receive_id = target.and_then(|target| safe_route_value(&target.receive_id));
@@ -162,11 +182,23 @@ fn render_im_agent_outbound_context_with_manager(
         lines.push("- none".to_string());
     }
 
+    let post_form_line = if is_windows {
+        "- rich post bubble (Feishu native post with Markdown): --post '<MARKDOWN>' or --post-file <PATH> (PowerShell: always use single quotes or --post-file so Markdown backticks are not escaped)".to_string()
+    } else {
+        "- rich post bubble (Feishu native post with Markdown): --post <MARKDOWN> or --post-file <PATH>".to_string()
+    };
+    let markdown_form_line = if is_windows {
+        "- Markdown (interactive card): --markdown '<MARKDOWN>' or --markdown-file <PATH>"
+            .to_string()
+    } else {
+        "- Markdown (interactive card): --markdown <MARKDOWN> or --markdown-file <PATH>".to_string()
+    };
+
     lines.extend([
         "Bifrost IM send forms supported by the CLI (the runtime capabilities above decide what this provider can actually deliver):".to_string(),
         "- text: --text <TEXT>".to_string(),
-        "- rich post bubble (Feishu native post with Markdown): --post <MARKDOWN> or --post-file <PATH>".to_string(),
-        "- Markdown (interactive card): --markdown <MARKDOWN> or --markdown-file <PATH>".to_string(),
+        post_form_line,
+        markdown_form_line,
         "- image: --image/--image-file <PATH> or --image-key <KEY>".to_string(),
         "- file: --file <PATH> or --file-key <KEY>".to_string(),
         "- native card: --card-file <PATH> or --card-json <JSON>".to_string(),
@@ -558,5 +590,40 @@ mod tests {
         );
         assert!(context.contains("inconsistent runtime route"));
         assert!(!context.contains("bifrost im send --provider"));
+    }
+
+    #[test]
+    fn windows_outbound_context_uses_powershell_safe_single_quotes_for_post_and_markdown() {
+        let provider = provider(ImProviderType::Feishu);
+        let event = test_event(ImProviderType::Feishu, "p2p");
+        let capabilities =
+            crate::im_gateway::feishu::FeishuProvider::new().channel_capabilities(&provider);
+        let target = agent_reply_target_ref(&provider, &event).expect("target");
+
+        let win_ctx = render_im_agent_outbound_context_with_manager_for_platform(
+            &provider,
+            &event,
+            Some(&target),
+            &capabilities,
+            OutboundReadiness::Ready,
+            None,
+            true,
+        );
+        assert!(win_ctx.contains("--post '<MARKDOWN>' or --post-file <PATH>"));
+        assert!(win_ctx.contains("PowerShell: always use single quotes or --post-file"));
+        assert!(win_ctx.contains("--markdown '<MARKDOWN>' or --markdown-file <PATH>"));
+        assert!(!win_ctx.contains("--post \""));
+
+        let unix_ctx = render_im_agent_outbound_context_with_manager_for_platform(
+            &provider,
+            &event,
+            Some(&target),
+            &capabilities,
+            OutboundReadiness::Ready,
+            None,
+            false,
+        );
+        assert!(unix_ctx.contains("--post <MARKDOWN> or --post-file <PATH>"));
+        assert!(!unix_ctx.contains("PowerShell:"));
     }
 }

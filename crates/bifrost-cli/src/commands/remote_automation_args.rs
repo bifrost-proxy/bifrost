@@ -959,8 +959,12 @@ pub struct BrowserWaitForResponseArgs {
 
 #[derive(Args, Clone, Debug)]
 pub struct BrowserDownloadsArgs {
+    /// Custom download directory applied via browser-level CDP `Browser.setDownloadBehavior`
+    /// (persisted across CLI calls and replayed on reconnect; for multi-step download + wait
+    /// workflows without CDP session resets, prefer `bifrost repl`)
     #[arg(long)]
     pub download_dir: Option<String>,
+    /// Wait up to N milliseconds for in-progress downloads to complete
     #[arg(long)]
     pub wait_ms: Option<u64>,
     #[arg(long)]
@@ -1060,7 +1064,7 @@ pub enum RemoteBrowserAction {
     State(Box<BrowserStateArgs>),
     /// Extract readable Markdown page content from a tab
     ExtractContent(Box<BrowserExtractContentArgs>),
-    /// Configure download behavior and list/wait for browser downloads
+    /// Configure browser-level download behavior and list/wait for downloads (prefer `bifrost repl` for multi-step download + completion monitoring)
     Downloads(Box<BrowserDownloadsArgs>),
     /// Inspect, set, or clear browser cookies
     Cookies(Box<BrowserCookiesArgs>),

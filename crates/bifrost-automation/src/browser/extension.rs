@@ -52,10 +52,16 @@ pub struct BridgeEndpointFile {
     pub pid: u32,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct CodexBackupRecord {
+    #[serde(default)]
     pub original_manifests: HashMap<String, String>,
+    #[serde(default)]
     pub upstream_host_path: Option<String>,
+    /// Windows HKCU Native Messaging Host `(Default)` registry values captured prior to enabling
+    /// Codex compat mode (`Some(path)` restores the previous value; `None` deletes the key on restore).
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub original_registry_values: HashMap<String, Option<String>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -178,18 +184,180 @@ pub fn native_messaging_host_dirs() -> Vec<(String, PathBuf)> {
     {
         let local = std::env::var_os("LOCALAPPDATA")
             .map(PathBuf::from)
-            .unwrap_or_else(|| home.join("AppData/Local"));
+            .unwrap_or_else(|| home.join("AppData").join("Local"));
         vec![
             (
                 "chrome".to_string(),
-                local.join("Google/Chrome/User Data/NativeMessagingHosts"),
+                local
+                    .join("Google")
+                    .join("Chrome")
+                    .join("User Data")
+                    .join("NativeMessagingHosts"),
             ),
             (
                 "edge".to_string(),
-                local.join("Microsoft/Edge/User Data/NativeMessagingHosts"),
+                local
+                    .join("Microsoft")
+                    .join("Edge")
+                    .join("User Data")
+                    .join("NativeMessagingHosts"),
             ),
         ]
     }
+}
+
+/// Abstraction over Windows HKCU Native Messaging Host registry operations.
+/// On Windows, `WindowsHkcuRegistry` uses `winreg` against `HKEY_CURRENT_USER`; on all platforms,
+/// unit tests can inject a mock registry store to exercise registration, verification, error
+/// propagation, Codex compat switching, and restoration deterministically.
+pub trait NativeHostRegistry: Send + Sync {
+    fn read_default_value(&self, subkey: &str) -> Result<Option<String>>;
+    fn write_default_value(&self, subkey: &str, value: &str) -> Result<()>;
+    fn delete_key(&self, subkey: &str) -> Result<bool>;
+}
+
+/// Maps a Chromium browser key (`"edge"`, `"chrome"`) and Native Messaging Host name to its
+/// Windows `HKCU` registry subkey path. Returns `None` for non-Windows/test override keys.
+pub fn windows_native_host_registry_subkey(browser: &str, host_name: &str) -> Option<String> {
+    let vendor_prefix = match browser.to_ascii_lowercase().as_str() {
+        "edge" => r"Software\Microsoft\Edge\NativeMessagingHosts",
+        "chrome" => r"Software\Google\Chrome\NativeMessagingHosts",
+        _ => return None,
+    };
+    Some(format!(r"{vendor_prefix}\{host_name}"))
+}
+
+pub(crate) fn normalize_registry_manifest_path(path: &Path) -> String {
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else if let Ok(cwd) = std::env::current_dir() {
+        cwd.join(path)
+    } else {
+        path.to_path_buf()
+    };
+    abs.display().to_string()
+}
+
+pub(crate) fn paths_equivalent_for_registry(reg_value: &str, expected: &Path) -> bool {
+    let reg_trimmed = reg_value.trim().trim_matches('"').trim();
+    if reg_trimmed.is_empty() {
+        return false;
+    }
+    let expected_norm = normalize_registry_manifest_path(expected).replace('/', "\\");
+    let reg_norm = reg_trimmed.replace('/', "\\");
+    reg_norm.eq_ignore_ascii_case(&expected_norm)
+}
+
+#[cfg(target_os = "windows")]
+pub struct WindowsHkcuRegistry;
+
+#[cfg(target_os = "windows")]
+impl NativeHostRegistry for WindowsHkcuRegistry {
+    fn read_default_value(&self, subkey: &str) -> Result<Option<String>> {
+        use winreg::enums::{HKEY_CURRENT_USER, KEY_READ};
+        use winreg::RegKey;
+        let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+        match hkcu.open_subkey_with_flags(subkey, KEY_READ) {
+            Ok(key) => match key.get_value::<String, _>("") {
+                Ok(val) => Ok(Some(val)),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+                Err(e) => Err(AutomationError::Io(e)),
+            },
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(AutomationError::Io(e)),
+        }
+    }
+
+    fn write_default_value(&self, subkey: &str, value: &str) -> Result<()> {
+        use winreg::enums::HKEY_CURRENT_USER;
+        use winreg::RegKey;
+        let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+        let (key, _) = hkcu.create_subkey(subkey)?;
+        key.set_value("", &value)?;
+        Ok(())
+    }
+
+    fn delete_key(&self, subkey: &str) -> Result<bool> {
+        use winreg::enums::HKEY_CURRENT_USER;
+        use winreg::RegKey;
+        let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+        match hkcu.delete_subkey_all(subkey) {
+            Ok(()) => Ok(true),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(AutomationError::Io(e)),
+        }
+    }
+}
+
+pub(crate) fn default_native_host_registry() -> Option<&'static dyn NativeHostRegistry> {
+    #[cfg(target_os = "windows")]
+    {
+        Some(&WindowsHkcuRegistry)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        None
+    }
+}
+
+fn write_and_verify_registry_manifest(
+    registry: &dyn NativeHostRegistry,
+    subkey: &str,
+    manifest_path: &Path,
+) -> Result<()> {
+    let abs_path = normalize_registry_manifest_path(manifest_path);
+    registry
+        .write_default_value(subkey, &abs_path)
+        .map_err(|err| {
+            AutomationError::BrowserCdp(format!(
+                "failed to register Windows Native Messaging Host key HKCU\\{subkey} -> '{abs_path}': {err}"
+            ))
+        })?;
+    let verified = registry.read_default_value(subkey).map_err(|err| {
+        AutomationError::BrowserCdp(format!(
+            "failed to verify Windows Native Messaging Host key HKCU\\{subkey}: {err}"
+        ))
+    })?;
+    if !verified
+        .as_deref()
+        .is_some_and(|v| paths_equivalent_for_registry(v, manifest_path))
+    {
+        return Err(AutomationError::BrowserCdp(format!(
+            "Windows Native Messaging Host registry verification failed for HKCU\\{subkey}: expected '{abs_path}', got {verified:?}"
+        )));
+    }
+    Ok(())
+}
+
+fn is_native_host_registered_for_browser(
+    browser: &str,
+    dir: &Path,
+    host_name: &str,
+    expected_marker: Option<&str>,
+    registry: Option<&dyn NativeHostRegistry>,
+) -> bool {
+    let file = dir.join(format!("{host_name}.json"));
+    if !file.is_file() {
+        return false;
+    }
+    if let Some(marker) = expected_marker {
+        let matches_marker = std::fs::read_to_string(&file)
+            .map(|raw| raw.contains(marker))
+            .unwrap_or(false);
+        if !matches_marker {
+            return false;
+        }
+    }
+    if let (Some(reg), Some(subkey)) = (
+        registry,
+        windows_native_host_registry_subkey(browser, host_name),
+    ) {
+        return matches!(
+            reg.read_default_value(&subkey),
+            Ok(Some(val)) if paths_equivalent_for_registry(&val, &file)
+        );
+    }
+    true
 }
 
 /// Checks if the published Codex/ChatGPT Chrome extension is present in any Chromium profile.
@@ -281,6 +449,20 @@ pub fn install_bifrost_native_host_in(
     bifrost_exe: &Path,
     host_dirs: &[(String, PathBuf)],
 ) -> Result<Vec<PathBuf>> {
+    install_bifrost_native_host_in_with_registry(
+        data_dir,
+        bifrost_exe,
+        host_dirs,
+        default_native_host_registry(),
+    )
+}
+
+pub fn install_bifrost_native_host_in_with_registry(
+    data_dir: &Path,
+    bifrost_exe: &Path,
+    host_dirs: &[(String, PathBuf)],
+    registry: Option<&dyn NativeHostRegistry>,
+) -> Result<Vec<PathBuf>> {
     let launcher = write_host_launcher_script(data_dir, bifrost_exe, false)?;
     let manifest = json!({
         "name": BIFROST_NATIVE_HOST_NAME,
@@ -293,7 +475,7 @@ pub fn install_bifrost_native_host_in(
     });
     let raw = serde_json::to_string_pretty(&manifest)?;
     let mut written = Vec::new();
-    for (_, dir) in host_dirs {
+    for (browser, dir) in host_dirs {
         if let Some(parent) = dir.parent() {
             if !parent.exists() {
                 continue;
@@ -302,36 +484,99 @@ pub fn install_bifrost_native_host_in(
         std::fs::create_dir_all(dir)?;
         let file = dir.join(format!("{BIFROST_NATIVE_HOST_NAME}.json"));
         std::fs::write(&file, &raw)?;
+        if let (Some(reg), Some(subkey)) = (
+            registry,
+            windows_native_host_registry_subkey(browser, BIFROST_NATIVE_HOST_NAME),
+        ) {
+            write_and_verify_registry_manifest(reg, &subkey, &file)?;
+        }
         written.push(file);
     }
     Ok(written)
 }
 
+/// Removes Bifrost's Native Messaging Host manifests (and, on Windows, the corresponding
+/// `HKCU\Software\...\NativeMessagingHosts\com.bifrost.browserhost` registry keys).
+pub fn uninstall_bifrost_native_host_in(host_dirs: &[(String, PathBuf)]) -> Result<usize> {
+    uninstall_bifrost_native_host_in_with_registry(host_dirs, default_native_host_registry())
+}
+
+pub fn uninstall_bifrost_native_host_in_with_registry(
+    host_dirs: &[(String, PathBuf)],
+    registry: Option<&dyn NativeHostRegistry>,
+) -> Result<usize> {
+    let mut removed = 0usize;
+    for (browser, dir) in host_dirs {
+        let file = dir.join(format!("{BIFROST_NATIVE_HOST_NAME}.json"));
+        if file.exists() {
+            std::fs::remove_file(&file)?;
+            removed += 1;
+        }
+        if let (Some(reg), Some(subkey)) = (
+            registry,
+            windows_native_host_registry_subkey(browser, BIFROST_NATIVE_HOST_NAME),
+        ) {
+            if reg.delete_key(&subkey)? {
+                removed += 1;
+            }
+        }
+    }
+    Ok(removed)
+}
+
+fn manifest_file_is_bifrost_codex_compat(path: &Path) -> bool {
+    std::fs::read_to_string(path)
+        .map(|raw| raw.contains("bifrost-codex-browser-host"))
+        .unwrap_or(false)
+}
+
+fn extract_manifest_host_path(path: &Path) -> Option<String> {
+    let raw = std::fs::read_to_string(path).ok()?;
+    if raw.contains("bifrost-codex-browser-host") {
+        return None;
+    }
+    let parsed: Value = serde_json::from_str(&raw).ok()?;
+    parsed
+        .get("path")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
 /// Enables transparent Codex Chrome extension compatibility by backing up any existing
 /// `com.openai.codexextension.json` (preserving the original `ChatGPT for Chrome` path for
-/// live multiplexing) and registering Bifrost's `--codex-compat` launcher.
+/// live multiplexing and Windows HKCU registry entries) and registering Bifrost's `--codex-compat` launcher.
 pub fn enable_codex_compat_bridge_in(
     data_dir: &Path,
     bifrost_exe: &Path,
     host_dirs: &[(String, PathBuf)],
 ) -> Result<Vec<PathBuf>> {
+    enable_codex_compat_bridge_in_with_registry(
+        data_dir,
+        bifrost_exe,
+        host_dirs,
+        default_native_host_registry(),
+    )
+}
+
+pub fn enable_codex_compat_bridge_in_with_registry(
+    data_dir: &Path,
+    bifrost_exe: &Path,
+    host_dirs: &[(String, PathBuf)],
+    registry: Option<&dyn NativeHostRegistry>,
+) -> Result<Vec<PathBuf>> {
     let launcher = write_host_launcher_script(data_dir, bifrost_exe, true)?;
     let backup_path = codex_backup_file_path(data_dir);
     let mut backup = if backup_path.exists() {
         serde_json::from_str::<CodexBackupRecord>(&std::fs::read_to_string(&backup_path)?)
-            .unwrap_or(CodexBackupRecord {
-                original_manifests: HashMap::new(),
-                upstream_host_path: None,
-            })
+            .unwrap_or_default()
     } else {
-        CodexBackupRecord {
-            original_manifests: HashMap::new(),
-            upstream_host_path: None,
-        }
+        CodexBackupRecord::default()
     };
 
     let mut written = Vec::new();
-    for (_, dir) in host_dirs {
+    for (browser, dir) in host_dirs {
         if let Some(parent) = dir.parent() {
             if !parent.exists() {
                 continue;
@@ -353,6 +598,37 @@ pub fn enable_codex_compat_bridge_in(
             }
         }
 
+        let reg_subkey = registry
+            .and_then(|_| windows_native_host_registry_subkey(browser, CODEX_NATIVE_HOST_NAME));
+        if let (Some(reg), Some(subkey)) = (registry, reg_subkey.as_deref()) {
+            if !backup.original_registry_values.contains_key(subkey) {
+                let existing_reg = reg.read_default_value(subkey)?;
+                match existing_reg {
+                    Some(prev_path) => {
+                        let prev_clean = prev_path.trim().trim_matches('"');
+                        let prev_is_bifrost = paths_equivalent_for_registry(&prev_path, &file)
+                            && manifest_file_is_bifrost_codex_compat(&file);
+                        if !prev_is_bifrost
+                            && !manifest_file_is_bifrost_codex_compat(Path::new(prev_clean))
+                        {
+                            if backup.upstream_host_path.is_none() {
+                                backup.upstream_host_path =
+                                    extract_manifest_host_path(Path::new(prev_clean));
+                            }
+                            backup
+                                .original_registry_values
+                                .insert(subkey.to_string(), Some(prev_path));
+                        }
+                    }
+                    None => {
+                        backup
+                            .original_registry_values
+                            .insert(subkey.to_string(), None);
+                    }
+                }
+            }
+        }
+
         let manifest = json!({
             "name": CODEX_NATIVE_HOST_NAME,
             "description": "Bifrost transparent Codex Browser Extension Native Messaging Bridge",
@@ -364,6 +640,9 @@ pub fn enable_codex_compat_bridge_in(
                 .collect::<Vec<_>>()
         });
         std::fs::write(&file, serde_json::to_string_pretty(&manifest)?)?;
+        if let (Some(reg), Some(subkey)) = (registry, reg_subkey.as_deref()) {
+            write_and_verify_registry_manifest(reg, subkey, &file)?;
+        }
         written.push(file);
     }
 
@@ -374,14 +653,23 @@ pub fn enable_codex_compat_bridge_in(
     Ok(written)
 }
 
-/// Restores original `com.openai.codexextension.json` manifests from backup (or removes
-/// Bifrost's compat manifest if no prior Codex manifest existed).
+/// Restores original `com.openai.codexextension.json` manifests (and Windows HKCU registry keys)
+/// from backup, or removes Bifrost's compat manifest and registry entry if no prior Codex host existed.
 pub fn restore_codex_native_host_in(
     data_dir: &Path,
     host_dirs: &[(String, PathBuf)],
 ) -> Result<usize> {
+    restore_codex_native_host_in_with_registry(data_dir, host_dirs, default_native_host_registry())
+}
+
+pub fn restore_codex_native_host_in_with_registry(
+    data_dir: &Path,
+    host_dirs: &[(String, PathBuf)],
+    registry: Option<&dyn NativeHostRegistry>,
+) -> Result<usize> {
     let backup_path = codex_backup_file_path(data_dir);
     let mut restored = 0usize;
+    let mut handled_registry_subkeys: HashSet<String> = HashSet::new();
     if backup_path.exists() {
         if let Ok(raw) = std::fs::read_to_string(&backup_path) {
             if let Ok(backup) = serde_json::from_str::<CodexBackupRecord>(&raw) {
@@ -393,16 +681,51 @@ pub fn restore_codex_native_host_in(
                     std::fs::write(&p, content)?;
                     restored += 1;
                 }
+                if let Some(reg) = registry {
+                    for (subkey, original_val) in backup.original_registry_values {
+                        handled_registry_subkeys.insert(subkey.clone());
+                        match original_val {
+                            Some(prev_path) => {
+                                reg.write_default_value(&subkey, &prev_path)?;
+                                restored += 1;
+                            }
+                            None => {
+                                if reg.delete_key(&subkey)? {
+                                    restored += 1;
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
         let _ = std::fs::remove_file(&backup_path);
     }
-    for (_, dir) in host_dirs {
+    for (browser, dir) in host_dirs {
         let file = dir.join(format!("{CODEX_NATIVE_HOST_NAME}.json"));
+        let mut removed_bifrost_manifest = false;
         if let Ok(raw) = std::fs::read_to_string(&file) {
             if raw.contains("bifrost-codex-browser-host") {
                 let _ = std::fs::remove_file(&file);
+                removed_bifrost_manifest = true;
                 restored += 1;
+            }
+        }
+        if let (Some(reg), Some(subkey)) = (
+            registry,
+            windows_native_host_registry_subkey(browser, CODEX_NATIVE_HOST_NAME),
+        ) {
+            if !handled_registry_subkeys.contains(&subkey) {
+                if let Some(cur_val) = reg.read_default_value(&subkey)? {
+                    let cur_clean = cur_val.trim().trim_matches('"');
+                    let points_to_bifrost = (removed_bifrost_manifest
+                        && paths_equivalent_for_registry(&cur_val, &file))
+                        || (!file.exists() && paths_equivalent_for_registry(&cur_val, &file))
+                        || manifest_file_is_bifrost_codex_compat(Path::new(cur_clean));
+                    if points_to_bifrost && reg.delete_key(&subkey)? {
+                        restored += 1;
+                    }
+                }
             }
         }
     }
@@ -759,23 +1082,52 @@ pub(crate) fn is_codex_close_race_error(err: &AutomationError) -> bool {
 
 pub async fn probe_extension_bridge_status(data_dir: &Path) -> ExtensionBridgeStatus {
     let host_dirs = native_messaging_host_dirs();
-    probe_extension_bridge_status_with_dirs(data_dir, &host_dirs).await
+    probe_extension_bridge_status_with_dirs_and_registry(
+        data_dir,
+        &host_dirs,
+        default_native_host_registry(),
+    )
+    .await
 }
 
+#[cfg(test)]
 pub(crate) async fn probe_extension_bridge_status_with_dirs(
     data_dir: &Path,
     host_dirs: &[(String, PathBuf)],
 ) -> ExtensionBridgeStatus {
+    probe_extension_bridge_status_with_dirs_and_registry(
+        data_dir,
+        host_dirs,
+        default_native_host_registry(),
+    )
+    .await
+}
+
+pub(crate) async fn probe_extension_bridge_status_with_dirs_and_registry(
+    data_dir: &Path,
+    host_dirs: &[(String, PathBuf)],
+    registry: Option<&dyn NativeHostRegistry>,
+) -> ExtensionBridgeStatus {
     let ext_dir = bifrost_extension_dir(data_dir);
     let bifrost_extension_extracted =
         ext_dir.join("manifest.json").exists() && ext_dir.join("background.js").exists();
-    let bifrost_native_host_registered = host_dirs
-        .iter()
-        .any(|(_, d)| d.join(format!("{BIFROST_NATIVE_HOST_NAME}.json")).exists());
-    let codex_compat_enabled = host_dirs.iter().any(|(_, d)| {
-        std::fs::read_to_string(d.join(format!("{CODEX_NATIVE_HOST_NAME}.json")))
-            .map(|s| s.contains("bifrost-codex-browser-host"))
-            .unwrap_or(false)
+    let bifrost_native_host_registered = host_dirs.iter().any(|(browser, dir)| {
+        is_native_host_registered_for_browser(
+            browser,
+            dir,
+            BIFROST_NATIVE_HOST_NAME,
+            None,
+            registry,
+        )
+    });
+    let codex_compat_enabled = host_dirs.iter().any(|(browser, dir)| {
+        is_native_host_registered_for_browser(
+            browser,
+            dir,
+            CODEX_NATIVE_HOST_NAME,
+            Some("bifrost-codex-browser-host"),
+            registry,
+        )
     });
     let codex_backup_exists = codex_backup_file_path(data_dir).exists();
 
@@ -1211,25 +1563,33 @@ mod tests {
         let fake_exe = Path::new("/usr/local/bin/bifrost");
         let host_dirs = vec![("chrome".to_string(), host_dir.clone())];
         let written =
-            install_bifrost_native_host_in(dir.path(), fake_exe, &host_dirs).expect("install");
+            install_bifrost_native_host_in_with_registry(dir.path(), fake_exe, &host_dirs, None)
+                .expect("install");
         assert_eq!(written.len(), 1);
         let raw_bifrost = std::fs::read_to_string(&written[0]).unwrap();
         assert!(raw_bifrost.contains(BIFROST_EXTENSION_ID));
 
         let compat_written =
-            enable_codex_compat_bridge_in(dir.path(), fake_exe, &host_dirs).expect("compat");
+            enable_codex_compat_bridge_in_with_registry(dir.path(), fake_exe, &host_dirs, None)
+                .expect("compat");
         assert_eq!(compat_written.len(), 1);
         assert!(std::fs::read_to_string(&codex_manifest)
             .unwrap()
             .contains("bifrost-codex-browser-host"));
         assert!(codex_backup_file_path(dir.path()).exists());
 
-        let restored = restore_codex_native_host_in(dir.path(), &host_dirs).expect("restore");
+        let restored = restore_codex_native_host_in_with_registry(dir.path(), &host_dirs, None)
+            .expect("restore");
         assert!(restored >= 1);
         assert_eq!(
             std::fs::read_to_string(&codex_manifest).unwrap(),
             original_codex
         );
+
+        let removed_bifrost =
+            uninstall_bifrost_native_host_in_with_registry(&host_dirs, None).expect("uninstall");
+        assert_eq!(removed_bifrost, 1);
+        assert!(!written[0].exists());
 
         // Verify Codex extension profile scanner.
         let ext_profile = browser_root
