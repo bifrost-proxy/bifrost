@@ -196,6 +196,8 @@ async fn oopif_interactive_loop_actionability_network_viewport_pdf_history_tabs_
                                     "links": [],
                                     "truncated": false
                                 }}}})
+                            } else if expr.contains("pointerdown") {
+                                json!({ "id": id, "result": { "result": { "value": { "found": true, "tag": "button" } } } })
                             } else if expr.contains("elementFromPoint") {
                                 if expr.contains("#occluded") {
                                     json!({ "id": id, "result": { "result": { "value": {
@@ -329,7 +331,9 @@ async fn oopif_interactive_loop_actionability_network_viewport_pdf_history_tabs_
     };
 
     // 1. OOPIF full interactive loop: state -> shifted bounds -> click / hover / type_text / set_value / select_option / upload_file -> navigate detaches OOPIF!
-    let st = obs("state", json!({})).await.unwrap();
+    let st = obs("state", json!({"include_snapshot": true}))
+        .await
+        .unwrap();
     let els = st["snapshot"]["elements"].as_array().unwrap();
     assert_eq!(els.len(), 5);
     assert_eq!(els[1]["frame_id"], "oopif:oopif-42");
@@ -624,7 +628,9 @@ async fn oopif_interactive_loop_actionability_network_viewport_pdf_history_tabs_
     .await
     .unwrap();
     assert_eq!(batch_stop["ok"], false);
-    assert_eq!(batch_stop["completed"], 1);
+    assert_eq!(batch_stop["completed"], 0);
+    assert_eq!(batch_stop["failed_index"], 0);
+    assert_eq!(batch_stop["skipped_indices"], json!([1]));
 
     let batch_cont = ctl(
         "batch",
@@ -639,7 +645,8 @@ async fn oopif_interactive_loop_actionability_network_viewport_pdf_history_tabs_
     .await
     .unwrap();
     assert_eq!(batch_cont["ok"], false);
-    assert_eq!(batch_cont["completed"], 2);
+    assert_eq!(batch_cont["completed"], 1);
+    assert_eq!(batch_cont["results"].as_array().unwrap().len(), 2);
     assert_eq!(batch_cont["results"][0]["ok"], false);
     assert_eq!(batch_cont["results"][1]["ok"], true);
 

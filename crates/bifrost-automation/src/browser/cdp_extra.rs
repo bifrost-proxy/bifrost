@@ -5,13 +5,13 @@ use std::time::{Duration, Instant};
 use base64::Engine as _;
 use serde_json::{json, Value};
 
-use crate::ax::AxElement;
+use crate::ax::{truncate_inline, AxElement};
 use crate::browser::cdp::{quad_center, quad_rect, CdpSession, OopifSessionInfo};
 use crate::browser::cdp_actions::{
     is_interactive_ax_role, parse_cdp_ax_nodes, MAX_BOUNDS_ELEMENTS,
 };
 use crate::browser::cdp_dom::VIEWPORT_RECT_DEEP_JS;
-use crate::browser::discovery::{parse_history_scope, query_browser_history};
+use crate::browser::discovery::{parse_history_scope, query_browser_history_with_warnings};
 use crate::browser::extension::{
     normalize_extension_tabs, BridgeProtocolMode, ExtensionBridgeClient,
 };
@@ -143,8 +143,12 @@ pub(crate) async fn dispatch_extra_tab_command(
             res["tab_id"] = json!(tab_id);
             if scope == "all" {
                 let query = args.get("query").and_then(Value::as_str);
+                let (hist, warnings) = query_browser_history_with_warnings(query, limit);
                 res["scope"] = json!("all");
-                res["browser_history"] = json!(query_browser_history(query, limit));
+                res["browser_history"] = json!(hist);
+                if !warnings.is_empty() {
+                    res["warnings"] = json!(warnings);
+                }
             }
             Ok(res)
         }
@@ -583,9 +587,53 @@ impl CdpSession {
             }
             let now = Instant::now();
             if now >= deadline {
-                return Err(AutomationError::BrowserCdp(format!(
-                    "wait_for_response timed out after {clamped_timeout}ms (url_pattern='{pattern}', status={status:?})"
-                )));
+                let recent: Vec<Value> = self
+                    .network_responses()
+                    .iter()
+                    .rev()
+                    .take(5)
+                    .map(|r| {
+                        json!({
+                            "status": r.status,
+                            "url": truncate_inline(&r.url, 120),
+                        })
+                    })
+                    .collect();
+                let failed: Vec<Value> = self
+                    .events
+                    .network_failed
+                    .iter()
+                    .rev()
+                    .take(3)
+                    .map(|(id, reason)| json!({ "request_id": id, "error": reason }))
+                    .collect();
+                let mut details = json!({
+                    "url_pattern": pattern,
+                    "status": status,
+                    "observed_count": self.network_responses().len(),
+                    "recent_responses": recent,
+                    "event_stream_supported": self.event_stream_supported,
+                });
+                if !failed.is_empty() {
+                    details["failed_requests"] = json!(failed);
+                }
+                let hint = if !self.event_stream_supported {
+                    "Current browser bridge mode does not push CDP network events; use Direct CDP (`bifrost browser launch`) or Bifrost unpacked extension."
+                } else if self.network_responses().is_empty() {
+                    "No network responses were observed before timeout; trigger the request after attaching or check if the request fired."
+                } else {
+                    "Compare `details.recent_responses` against `url_pattern`/`status` and retry with the exact pattern or larger `timeout_ms`."
+                };
+                return Err(AutomationError::coded(
+                    "RESPONSE_TIMEOUT",
+                    "timeout",
+                    format!(
+                        "wait_for_response timed out after {clamped_timeout}ms (url_pattern='{pattern}', status={status:?})"
+                    ),
+                    hint,
+                    true,
+                    Some(details),
+                ));
             }
             let step = (deadline - now).min(Duration::from_millis(50));
             if self.is_extension_transport() {
@@ -599,10 +647,25 @@ impl CdpSession {
         let mut body: Value = Value::Null;
         let mut base64_encoded = false;
         let mut body_error: Option<String> = None;
+        let mut body_truncated = false;
+        let mut body_total_chars: Option<usize> = None;
         if include_body && !matched.request_id.is_empty() {
             let (fetched_body, fetched_b64, fetched_err) =
                 Box::pin(self.fetch_response_body_until(&matched.request_id, deadline)).await?;
-            body = fetched_body;
+            if let Some(s) = fetched_body.as_str() {
+                const MAX_BODY_CHARS: usize = 32_768;
+                let total_chars = s.chars().count();
+                if total_chars > MAX_BODY_CHARS {
+                    let clipped: String = s.chars().take(MAX_BODY_CHARS).collect();
+                    body = Value::String(clipped);
+                    body_truncated = true;
+                    body_total_chars = Some(total_chars);
+                } else {
+                    body = fetched_body;
+                }
+            } else {
+                body = fetched_body;
+            }
             base64_encoded = fetched_b64;
             body_error = fetched_err;
         }
@@ -614,6 +677,12 @@ impl CdpSession {
             "base64_encoded": base64_encoded,
             "elapsed_ms": start.elapsed().as_millis() as u64,
         });
+        if body_truncated {
+            out["body_truncated"] = json!(true);
+            if let Some(tc) = body_total_chars {
+                out["body_total_chars"] = json!(tc);
+            }
+        }
         if let Some(err) = body_error {
             out["body_error"] = json!(err);
         }
@@ -767,14 +836,22 @@ impl CdpSession {
             .await?;
         }
 
-        Ok(json!({
+        let mut out = json!({
             "reset": reset,
             "width": width,
             "height": height,
             "device_scale_factor": device_scale_factor,
             "mobile": mobile,
             "color_scheme": color_scheme,
-        }))
+        });
+        if let Some((aw, ah, adpr)) = self.read_viewport_metrics().await {
+            out["actual"] = json!({
+                "width": aw,
+                "height": ah,
+                "device_pixel_ratio": adpr,
+            });
+        }
+        Ok(out)
     }
 
     /// Renders the current page to PDF via `Page.printToPDF`.
@@ -841,17 +918,24 @@ impl CdpSession {
             .and_then(Value::as_array)
             .cloned()
             .unwrap_or_default();
-        let entries = if raw_entries.len() > clamped_limit {
-            let start = raw_entries.len() - clamped_limit;
+        let total_entries = raw_entries.len();
+        let truncated = total_entries > clamped_limit;
+        let entries = if truncated {
+            let start = total_entries - clamped_limit;
             current_index = (current_index - start as i64).max(0);
             raw_entries[start..].to_vec()
         } else {
             raw_entries
         };
-        Ok(json!({
+        let mut out = json!({
             "current_index": current_index,
             "entries": entries,
-        }))
+        });
+        if truncated {
+            out["truncated"] = json!(true);
+            out["total_entries"] = json!(total_entries);
+        }
+        Ok(out)
     }
 }
 
@@ -885,8 +969,10 @@ impl BrowserService {
             .filter(|s| !s.is_empty());
         let total = steps.len();
         let mut results = Vec::with_capacity(total);
+        let mut completed = 0usize;
         let mut all_ok = true;
         let mut stopped_on_error = false;
+        let mut failed_index: Option<usize> = None;
         for (idx, (cmd, mut step_args)) in steps.into_iter().enumerate() {
             if let Some(obj) = step_args.as_object_mut() {
                 if let Some(ep) = inherited_endpoint {
@@ -915,35 +1001,60 @@ impl BrowserService {
             )
             .await
             {
-                Ok(res) => results.push(json!({
-                    "index": idx,
-                    "command": cmd,
-                    "ok": true,
-                    "result": res,
-                })),
-                Err(err) => {
-                    all_ok = false;
+                Ok(res) => {
+                    completed += 1;
                     results.push(json!({
                         "index": idx,
                         "command": cmd,
-                        "ok": false,
-                        "error": err.to_string(),
+                        "ok": true,
+                        "result": res,
                     }));
-                    if stop_on_error {
+                }
+                Err(err) => {
+                    all_ok = false;
+                    if failed_index.is_none() {
+                        failed_index = Some(idx);
+                    }
+                    let is_aborted = err.is_aborted();
+                    let structured = err.to_structured();
+                    let mut entry = json!({
+                        "index": idx,
+                        "command": cmd,
+                        "ok": false,
+                        "error_code": structured.error_code,
+                        "error": structured.message,
+                    });
+                    if let Some(hint) = structured.hint {
+                        entry["hint"] = json!(hint);
+                    }
+                    results.push(entry);
+                    if stop_on_error || is_aborted {
                         stopped_on_error = true;
                         break;
                     }
                 }
             }
         }
-        Ok(json!({
+        let skipped_indices: Vec<usize> = if results.len() < total {
+            (results.len()..total).collect()
+        } else {
+            Vec::new()
+        };
+        let mut out = json!({
             "ok": all_ok,
-            "completed": results.len(),
+            "completed": completed,
             "total": total,
             "stop_on_error": stop_on_error,
             "stopped_on_error": stopped_on_error,
             "results": results,
-        }))
+        });
+        if let Some(fi) = failed_index {
+            out["failed_index"] = json!(fi);
+        }
+        if !skipped_indices.is_empty() {
+            out["skipped_indices"] = json!(skipped_indices);
+        }
+        Ok(out)
     }
 
     pub(crate) async fn exec_finalize_tabs(
@@ -982,8 +1093,9 @@ impl BrowserService {
             };
             if let Ok(res) = client.call("finalizeTabs", call_params).await {
                 let closed = res.get("closed").cloned().unwrap_or_else(|| json!(claimed));
+                let errors = res.get("errors").cloned().unwrap_or_else(|| json!([]));
                 let count = closed.as_array().map(|a| a.len()).unwrap_or(claimed.len());
-                return Ok(json!({ "closed": closed, "errors": [], "count": count }));
+                return Ok(json!({ "closed": closed, "errors": errors, "count": count }));
             }
         }
         let mut closed = Vec::new();

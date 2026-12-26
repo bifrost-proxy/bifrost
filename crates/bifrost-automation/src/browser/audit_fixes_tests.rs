@@ -470,7 +470,7 @@ async fn bug03_bug04_bug05_detached_retry_state_diff_omits_snapshot_and_hidden_d
         .await
         .unwrap();
     assert_eq!(st1["is_diff"], false);
-    assert!(st1.get("snapshot").is_some());
+    assert!(st1.get("snapshot").is_none());
 
     let st2 = service
         .execute_command(
@@ -491,8 +491,8 @@ async fn bug03_bug04_bug05_detached_retry_state_diff_omits_snapshot_and_hidden_d
     let st1_bytes = serde_json::to_string(&st1).unwrap().len();
     let st2_bytes = serde_json::to_string(&st2).unwrap().len();
     assert!(
-        st2_bytes < st1_bytes / 2,
-        "diff state ({st2_bytes} B) should be substantially smaller than full state ({st1_bytes} B)"
+        st2_bytes < st1_bytes,
+        "diff state ({st2_bytes} B) should be smaller than compact full state ({st1_bytes} B)"
     );
 
     let st3 = service
@@ -1100,7 +1100,7 @@ async fn bug10_bug11_bug12_bug14_oopif_live_offset_ws_scroll_fallback_force_dom_
     let st = service
         .execute_command(
             "state",
-            &json!({ "endpoint": endpoint, "tab_id": "t-torture" }),
+            &json!({ "endpoint": endpoint, "tab_id": "t-torture", "include_snapshot": true }),
             AutomationScope::Observe,
             &cfg,
             dir.path(),

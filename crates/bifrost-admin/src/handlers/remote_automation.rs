@@ -430,17 +430,19 @@ async fn read_optional_json_body<T: serde::de::DeserializeOwned + Default>(
 }
 
 fn automation_error_response(err: &AutomationError) -> Response<BoxBody> {
-    let status = match err {
-        AutomationError::InvalidArgument(_) => StatusCode::BAD_REQUEST,
-        AutomationError::PermissionDenied(_) | AutomationError::PolicyDenied(_) => {
-            StatusCode::FORBIDDEN
-        }
-        AutomationError::NotFound(_) => StatusCode::NOT_FOUND,
-        AutomationError::Aborted(_) => StatusCode::CONFLICT,
-        AutomationError::Unsupported(_) => StatusCode::NOT_IMPLEMENTED,
-        _ => StatusCode::INTERNAL_SERVER_ERROR,
-    };
-    error_response(status, &err.to_string())
+    let structured = err.to_structured();
+    let status = StatusCode::from_u16(structured.http_status_code())
+        .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+    let mut body = structured.to_json_value();
+    if let Some(obj) = body.as_object_mut() {
+        obj.insert("success".to_string(), json!(false));
+        obj.insert("error".to_string(), json!(structured.message));
+    }
+    Response::builder()
+        .status(status)
+        .header("Content-Type", "application/json")
+        .body(crate::handlers::full_body(body.to_string()))
+        .unwrap()
 }
 
 #[cfg(test)]

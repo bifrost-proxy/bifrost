@@ -111,7 +111,7 @@ pub fn parse_cdp_ax_tree(
     title: Option<String>,
     url: Option<String>,
 ) -> AxSnapshot {
-    let elements = parse_cdp_ax_nodes(nodes, None, DEFAULT_AX_MAX_NODES, 1);
+    let (elements, omitted) = parse_cdp_ax_nodes_with_stats(nodes, None, DEFAULT_AX_MAX_NODES, 1);
     let focused_element = elements.iter().find(|e| e.focused).map(|e| e.index);
     AxSnapshot {
         title,
@@ -119,6 +119,11 @@ pub fn parse_cdp_ax_tree(
         app: None,
         focused_element,
         elements,
+        truncated: omitted > 0,
+        truncated_reason: (omitted > 0).then(|| "max_nodes".to_string()),
+        omitted_nodes: (omitted > 0).then_some(omitted),
+        bounds_omitted: None,
+        skipped_frames: Vec::new(),
     }
 }
 
@@ -128,6 +133,15 @@ pub fn parse_cdp_ax_nodes(
     max_nodes: usize,
     start_index: usize,
 ) -> Vec<AxElement> {
+    parse_cdp_ax_nodes_with_stats(nodes, frame_id, max_nodes, start_index).0
+}
+
+pub fn parse_cdp_ax_nodes_with_stats(
+    nodes: &[Value],
+    frame_id: Option<&str>,
+    max_nodes: usize,
+    start_index: usize,
+) -> (Vec<AxElement>, usize) {
     let mut depth_by_id: HashMap<String, usize> = HashMap::new();
     let mut seen: HashSet<String> = HashSet::new();
     if let Some(first_id) = nodes
@@ -151,10 +165,8 @@ pub fn parse_cdp_ax_nodes(
     }
 
     let mut elements = Vec::new();
+    let mut omitted = 0usize;
     for node in nodes {
-        if elements.len() >= max_nodes {
-            break;
-        }
         if node
             .get("ignored")
             .and_then(Value::as_bool)
@@ -182,6 +194,10 @@ pub fn parse_cdp_ax_nodes(
         if is_noise {
             continue;
         }
+        if elements.len() >= max_nodes {
+            omitted = omitted.saturating_add(1);
+            continue;
+        }
         elements.push(AxElement {
             index: start_index + elements.len(),
             depth: *depth_by_id.get(node_id).unwrap_or(&0),
@@ -205,5 +221,5 @@ pub fn parse_cdp_ax_nodes(
             frame_id: frame_id.map(str::to_string),
         });
     }
-    elements
+    (elements, omitted)
 }

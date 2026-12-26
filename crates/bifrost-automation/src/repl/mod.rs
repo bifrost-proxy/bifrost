@@ -1,8 +1,14 @@
 pub mod docs;
+mod rewrite;
 #[cfg(test)]
 mod tests;
 
 pub use docs::render_repl_docs;
+use rewrite::code_contains_await;
+#[cfg(test)]
+pub(crate) use rewrite::rewrite_top_level_lexical_declarations;
+#[cfg(not(test))]
+use rewrite::rewrite_top_level_lexical_declarations;
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -111,7 +117,9 @@ struct EvalContextState {
     browser_scope: AutomationScope,
     default_endpoint: Option<String>,
     logs: Vec<String>,
+    dropped_logs: usize,
     images: Vec<ReplImage>,
+    dropped_images: usize,
     deadline_epoch_ms: u64,
 }
 
@@ -122,7 +130,9 @@ impl Default for EvalContextState {
             browser_scope: AutomationScope::None,
             default_endpoint: None,
             logs: Vec::new(),
+            dropped_logs: 0,
             images: Vec::new(),
+            dropped_images: 0,
             deadline_epoch_ms: 0,
         }
     }
@@ -140,7 +150,9 @@ struct ReplEvalRequest {
 struct ReplEvalOutcome {
     value: Value,
     logs: Vec<String>,
+    dropped_logs: usize,
     images: Vec<ReplImage>,
+    dropped_images: usize,
     duration_ms: u64,
 }
 
@@ -308,7 +320,7 @@ impl ReplManager {
 
         if let Some(code_str) = code {
             self.services.abort_switch.check()?;
-            let (tx, is_first_call) = self.acquire_session(&session_id, reset, tokio_handle)?;
+            let (tx, _is_first_call) = self.acquire_session(&session_id, reset, tokio_handle)?;
             let (reply_tx, reply_rx) = oneshot::channel();
             let req = ReplEvalRequest {
                 code: code_str,
@@ -328,7 +340,7 @@ impl ReplManager {
             })??;
             let eval_count = self.record_eval_completed(&session_id);
 
-            let want_docs = include_docs_opt.unwrap_or(is_first_call) || docs_topic.is_some();
+            let want_docs = include_docs_opt.unwrap_or(false) || docs_topic.is_some();
             let mut resp = json!({
                 "session_id": session_id,
                 "eval_count": eval_count,
@@ -337,6 +349,13 @@ impl ReplManager {
                 "images": outcome.images,
                 "duration_ms": outcome.duration_ms,
             });
+            if outcome.dropped_logs > 0 {
+                resp["logs_truncated"] = json!(true);
+                resp["dropped_logs"] = json!(outcome.dropped_logs);
+            }
+            if outcome.dropped_images > 0 {
+                resp["images_dropped"] = json!(outcome.dropped_images);
+            }
             if want_docs {
                 resp["api_docs"] = json!(render_repl_docs(
                     docs_topic.as_deref(),
@@ -348,23 +367,16 @@ impl ReplManager {
         }
 
         // No code provided: handle `reset: true` and/or `docs_topic: Some(...)`.
-        let is_first_call = if reset {
-            let (_, first) = self.acquire_session(&session_id, true, tokio_handle)?;
-            first
-        } else {
-            let sessions = self.sessions.lock();
-            sessions
-                .get(&session_id)
-                .map(|h| h.eval_count == 0)
-                .unwrap_or(true)
-        };
+        if reset {
+            let _ = self.acquire_session(&session_id, true, tokio_handle)?;
+        }
         let eval_count = self
             .sessions
             .lock()
             .get(&session_id)
             .map(|h| h.eval_count)
             .unwrap_or(0);
-        let want_docs = include_docs_opt.unwrap_or(is_first_call) || docs_topic.is_some();
+        let want_docs = include_docs_opt.unwrap_or(false) || docs_topic.is_some();
         let mut resp = json!({
             "session_id": session_id,
             "eval_count": eval_count,
@@ -682,6 +694,7 @@ fn install_host_bindings<'js>(
         let func = Function::new(ctx.clone(), move |level: String, msg: String| {
             let mut state = st.borrow_mut();
             if state.logs.len() >= MAX_LOGS_PER_EVAL {
+                state.dropped_logs = state.dropped_logs.saturating_add(1);
                 return;
             }
             let truncated = truncate_chars(&msg, MAX_LOG_LINE_CHARS);
@@ -703,7 +716,11 @@ fn install_host_bindings<'js>(
         let st = eval_state.clone();
         let func = Function::new(ctx.clone(), move |mime: String, b64: String| -> bool {
             let mut state = st.borrow_mut();
-            if b64.trim().is_empty() || state.images.len() >= MAX_IMAGES_PER_EVAL {
+            if b64.trim().is_empty() {
+                return false;
+            }
+            if state.images.len() >= MAX_IMAGES_PER_EVAL {
+                state.dropped_images = state.dropped_images.saturating_add(1);
                 return false;
             }
             let mime_type = if mime.trim().is_empty() {
@@ -752,8 +769,45 @@ fn install_host_bindings<'js>(
 
 struct JsEvalFailure {
     kind: Option<String>,
+    error_code: Option<String>,
+    hint: Option<String>,
+    details: Option<Value>,
+    stack: Option<String>,
     message: String,
     is_syntax_error: bool,
+}
+
+fn attach_repl_diag_details(
+    base: Option<Value>,
+    stack: Option<&str>,
+    logs: &[String],
+    images_count: usize,
+    duration_ms: u64,
+) -> Option<Value> {
+    let mut map = match base {
+        Some(Value::Object(m)) => m,
+        _ => serde_json::Map::new(),
+    };
+    if let Some(st) = stack.map(str::trim).filter(|s| !s.is_empty()) {
+        map.insert("stack".to_string(), json!(st));
+    }
+    if !logs.is_empty() {
+        const MAX_FAILURE_LOGS: usize = 10;
+        let skip = logs.len().saturating_sub(MAX_FAILURE_LOGS);
+        let tail: Vec<String> = logs[skip..]
+            .iter()
+            .map(|l| truncate_chars(l, 200))
+            .collect();
+        map.insert("logs".to_string(), json!(tail));
+        if skip > 0 {
+            map.insert("logs_omitted".to_string(), json!(skip));
+        }
+    }
+    if images_count > 0 {
+        map.insert("images_emitted".to_string(), json!(images_count));
+    }
+    map.insert("duration_ms".to_string(), json!(duration_ms));
+    Some(Value::Object(map))
 }
 
 fn execute_eval_in_context(
@@ -774,7 +828,9 @@ fn execute_eval_in_context(
         st.browser_scope = req.browser_scope;
         st.default_endpoint = req.default_endpoint.clone();
         st.logs.clear();
+        st.dropped_logs = 0;
         st.images.clear();
+        st.dropped_images = 0;
         st.deadline_epoch_ms = deadline_ms;
     }
 
@@ -782,25 +838,45 @@ fn execute_eval_in_context(
     let eval_res = context.with(|ctx| eval_user_code(&ctx, &req.code));
     interrupt.disarm();
 
-    let (logs, mut images) = {
+    let (logs, dropped_logs, mut images, dropped_images) = {
         let mut st = eval_state.borrow_mut();
         st.deadline_epoch_ms = 0;
-        (std::mem::take(&mut st.logs), std::mem::take(&mut st.images))
+        (
+            std::mem::take(&mut st.logs),
+            st.dropped_logs,
+            std::mem::take(&mut st.images),
+            st.dropped_images,
+        )
     };
+    let duration_ms = started.elapsed().as_millis() as u64;
 
     if interrupt.aborted.load(Ordering::SeqCst) || abort_switch.is_aborted() {
         let reason = abort_switch
             .status()
             .reason
             .unwrap_or_else(|| "stopped by local user".to_string());
-        return Err(AutomationError::Aborted(reason));
+        if logs.is_empty() && images.is_empty() {
+            return Err(AutomationError::Aborted(reason));
+        }
+        return Err(AutomationError::coded(
+            "ABORTED",
+            "aborted",
+            reason,
+            "Reset the emergency kill-switch via `computer abort --reset` before retrying.",
+            false,
+            attach_repl_diag_details(None, None, &logs, images.len(), duration_ms),
+        ));
     }
 
     if interrupt.timed_out.load(Ordering::SeqCst) {
-        return Err(AutomationError::ComputerUse(format!(
-            "repl execution timed out after {}ms",
-            req.timeout_ms
-        )));
+        return Err(AutomationError::coded(
+            "REPL_TIMEOUT",
+            "timeout",
+            format!("repl execution timed out after {}ms", req.timeout_ms),
+            "Reduce loop/wait work or pass a larger `timeout_ms` (up to 120000).",
+            true,
+            attach_repl_diag_details(None, None, &logs, images.len(), duration_ms),
+        ));
     }
 
     match eval_res {
@@ -809,18 +885,27 @@ fn execute_eval_in_context(
             Ok(ReplEvalOutcome {
                 value,
                 logs,
+                dropped_logs,
                 images,
-                duration_ms: started.elapsed().as_millis() as u64,
+                dropped_images,
+                duration_ms,
             })
         }
         Err(failure) => {
             warn!(kind = ?failure.kind, error = %failure.message, "REPL eval failed");
-            Err(map_js_failure_to_automation_error(failure))
+            Err(map_js_failure_to_automation_error(
+                *failure,
+                &logs,
+                images.len(),
+                duration_ms,
+            ))
         }
     }
 }
 
-fn eval_user_code<'js>(ctx: &Ctx<'js>, code: &str) -> std::result::Result<Value, JsEvalFailure> {
+type JsEvalResult<T> = std::result::Result<T, Box<JsEvalFailure>>;
+
+fn eval_user_code<'js>(ctx: &Ctx<'js>, code: &str) -> JsEvalResult<Value> {
     let prepared = rewrite_top_level_lexical_declarations(code);
     let mut sync_opts = EvalOptions::default();
     sync_opts.strict = false;
@@ -833,21 +918,30 @@ fn eval_user_code<'js>(ctx: &Ctx<'js>, code: &str) -> std::result::Result<Value,
         Err(QjsError::Exception) => {
             let failure = extract_js_exception(ctx).unwrap_or(JsEvalFailure {
                 kind: None,
+                error_code: None,
+                hint: None,
+                details: None,
+                stack: None,
                 message: "JavaScript exception".to_string(),
                 is_syntax_error: false,
             });
             if failure.is_syntax_error && code_contains_await(&prepared) {
-                eval_top_level_await(ctx, &prepared).map_err(annotate_redeclaration_hint)?
+                eval_top_level_await(ctx, &prepared)
+                    .map_err(|f| Box::new(annotate_redeclaration_hint(*f)))?
             } else {
-                return Err(annotate_redeclaration_hint(failure));
+                return Err(Box::new(annotate_redeclaration_hint(failure)));
             }
         }
         Err(e) => {
-            return Err(JsEvalFailure {
+            return Err(Box::new(JsEvalFailure {
                 kind: None,
+                error_code: None,
+                hint: None,
+                details: None,
+                stack: None,
                 message: e.to_string(),
                 is_syntax_error: false,
-            });
+            }));
         }
     };
 
@@ -861,363 +955,25 @@ fn annotate_redeclaration_hint(mut failure: JsEvalFailure) -> JsEvalFailure {
             .to_ascii_lowercase()
             .contains("redeclaration")
     {
-        failure.message.push_str(
-            " (Hint: persistent REPL sessions retain bindings across turns; reuse the existing binding, wrap temporary declarations in `{ ... }`, or pass `reset: true` to clear the session.)",
-        );
+        let hint = "persistent REPL sessions retain bindings across turns; reuse the existing binding, wrap temporary declarations in `{ ... }`, or pass `reset: true` to clear the session.";
+        failure.message.push_str(&format!(" (Hint: {hint})"));
+        failure.hint = Some(hint.to_string());
     }
     failure
 }
 
-/// Rewrites top-level statement-starting `const`/`let` declarations to `var` so multi-turn
-/// scripts in a persistent QuickJS REPL can redeclare names like `const tab = ...` across turns
-/// (matching Node.js REPL / DevTools Console ergonomics) while preserving block-scoped
-/// `const`/`let` inside `{ ... }`, functions, `for (let ...)`, strings, comments, and regexes.
-pub(crate) fn rewrite_top_level_lexical_declarations(code: &str) -> String {
-    let bytes = code.as_bytes();
-    let len = bytes.len();
-    let mut out = String::with_capacity(len);
-    let mut i = 0usize;
-    let mut brace_depth = 0usize;
-    let mut paren_depth = 0usize;
-    let mut bracket_depth = 0usize;
-    let mut template_brace_depths: Vec<usize> = Vec::new();
-    let mut in_template = false;
-    let mut at_stmt_start = true;
-    let mut prev_non_ws: Option<u8> = None;
-
-    while i < len {
-        let b = bytes[i];
-
-        if in_template {
-            if b == b'\\' && i + 1 < len {
-                let start = i;
-                i += 2;
-                while i < len && !code.is_char_boundary(i) {
-                    i += 1;
-                }
-                out.push_str(&code[start..i]);
-                continue;
-            }
-            if b == b'`' {
-                out.push('`');
-                i += 1;
-                in_template = false;
-                prev_non_ws = Some(b'`');
-                continue;
-            }
-            if b == b'$' && i + 1 < len && bytes[i + 1] == b'{' {
-                out.push_str("${");
-                i += 2;
-                template_brace_depths.push(brace_depth);
-                brace_depth += 1;
-                in_template = false;
-                at_stmt_start = false;
-                prev_non_ws = Some(b'{');
-                continue;
-            }
-            let ch = code[i..].chars().next().unwrap();
-            out.push(ch);
-            i += ch.len_utf8();
-            continue;
-        }
-
-        // Single-line comment
-        if b == b'/' && i + 1 < len && bytes[i + 1] == b'/' {
-            let start = i;
-            i += 2;
-            while i < len && bytes[i] != b'\n' {
-                i += 1;
-            }
-            out.push_str(&code[start..i]);
-            continue;
-        }
-        // Block comment
-        if b == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
-            let start = i;
-            i += 2;
-            while i + 1 < len && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
-                i += 1;
-            }
-            if i + 1 < len {
-                i += 2;
-            } else {
-                i = len;
-            }
-            out.push_str(&code[start..i]);
-            continue;
-        }
-        // Quoted string literal
-        if b == b'\'' || b == b'"' {
-            let quote = b;
-            let start = i;
-            i += 1;
-            while i < len {
-                if bytes[i] == b'\\' && i + 1 < len {
-                    i += 2;
-                    while i < len && !code.is_char_boundary(i) {
-                        i += 1;
-                    }
-                    continue;
-                }
-                if bytes[i] == quote {
-                    i += 1;
-                    break;
-                }
-                let ch = code[i..].chars().next().unwrap();
-                i += ch.len_utf8();
-            }
-            out.push_str(&code[start..i]);
-            at_stmt_start = false;
-            prev_non_ws = Some(quote);
-            continue;
-        }
-        // Template literal start
-        if b == b'`' {
-            out.push('`');
-            i += 1;
-            in_template = true;
-            at_stmt_start = false;
-            prev_non_ws = Some(b'`');
-            continue;
-        }
-        // Single-line regex literal after expression-leading punctuation
-        if b == b'/'
-            && matches!(
-                prev_non_ws,
-                None | Some(
-                    b'=' | b'('
-                        | b','
-                        | b':'
-                        | b'['
-                        | b'!'
-                        | b'&'
-                        | b'|'
-                        | b'?'
-                        | b'{'
-                        | b'}'
-                        | b';'
-                        | b'\n'
-                )
-            )
-        {
-            if let Some(end_idx) = scan_single_line_regex(code, i) {
-                out.push_str(&code[i..end_idx]);
-                i = end_idx;
-                at_stmt_start = false;
-                prev_non_ws = Some(b'/');
-                continue;
-            }
-        }
-
-        // Whitespace
-        if b.is_ascii_whitespace() {
-            out.push(b as char);
-            i += 1;
-            if b == b'\n'
-                && brace_depth == 0
-                && paren_depth == 0
-                && bracket_depth == 0
-                && prev_non_ws != Some(b'.')
-            {
-                at_stmt_start = true;
-            }
-            continue;
-        }
-
-        // Delimiters & nesting
-        match b {
-            b'{' => {
-                brace_depth += 1;
-                at_stmt_start = false;
-                prev_non_ws = Some(b);
-                out.push('{');
-                i += 1;
-                continue;
-            }
-            b'}' => {
-                brace_depth = brace_depth.saturating_sub(1);
-                out.push('}');
-                i += 1;
-                if template_brace_depths.last().copied() == Some(brace_depth) {
-                    template_brace_depths.pop();
-                    in_template = true;
-                } else if brace_depth == 0 && paren_depth == 0 && bracket_depth == 0 {
-                    at_stmt_start = true;
-                }
-                prev_non_ws = Some(b);
-                continue;
-            }
-            b'(' => {
-                paren_depth += 1;
-                at_stmt_start = false;
-                prev_non_ws = Some(b);
-                out.push('(');
-                i += 1;
-                continue;
-            }
-            b')' => {
-                paren_depth = paren_depth.saturating_sub(1);
-                at_stmt_start = false;
-                prev_non_ws = Some(b);
-                out.push(')');
-                i += 1;
-                continue;
-            }
-            b'[' => {
-                bracket_depth += 1;
-                at_stmt_start = false;
-                prev_non_ws = Some(b);
-                out.push('[');
-                i += 1;
-                continue;
-            }
-            b']' => {
-                bracket_depth = bracket_depth.saturating_sub(1);
-                at_stmt_start = false;
-                prev_non_ws = Some(b);
-                out.push(']');
-                i += 1;
-                continue;
-            }
-            b';' => {
-                if brace_depth == 0 && paren_depth == 0 && bracket_depth == 0 {
-                    at_stmt_start = true;
-                }
-                prev_non_ws = Some(b);
-                out.push(';');
-                i += 1;
-                continue;
-            }
-            _ => {}
-        }
-
-        // Identifiers / keywords
-        if is_js_ident_start_byte(b) {
-            let start = i;
-            let ch = code[i..].chars().next().unwrap();
-            i += ch.len_utf8();
-            while i < len {
-                let next_ch = code[i..].chars().next().unwrap();
-                if next_ch.is_ascii() {
-                    if !is_js_ident_byte(bytes[i]) {
-                        break;
-                    }
-                    i += 1;
-                } else if next_ch.is_alphanumeric() {
-                    i += next_ch.len_utf8();
-                } else {
-                    break;
-                }
-            }
-            let ident = &code[start..i];
-            let is_top_level = brace_depth == 0 && paren_depth == 0 && bracket_depth == 0;
-            if is_top_level
-                && at_stmt_start
-                && prev_non_ws != Some(b'.')
-                && (ident == "const" || ident == "let")
-                && next_token_starts_binding(code, i)
-            {
-                out.push_str("var");
-            } else {
-                out.push_str(ident);
-            }
-            at_stmt_start = false;
-            prev_non_ws = Some(b'a');
-            continue;
-        }
-
-        let ch = code[i..].chars().next().unwrap();
-        out.push(ch);
-        i += ch.len_utf8();
-        at_stmt_start = false;
-        prev_non_ws = if ch.is_ascii() { Some(b) } else { Some(b'a') };
-    }
-
-    out
-}
-
-fn is_js_ident_start_byte(b: u8) -> bool {
-    b.is_ascii_alphabetic() || b == b'_' || b == b'$' || b >= 0x80
-}
-
-fn next_token_starts_binding(code: &str, mut idx: usize) -> bool {
-    let bytes = code.as_bytes();
-    let len = bytes.len();
-    while idx < len {
-        if bytes[idx].is_ascii_whitespace() {
-            idx += 1;
-        } else if bytes[idx] == b'/' && idx + 1 < len && bytes[idx + 1] == b'/' {
-            idx += 2;
-            while idx < len && bytes[idx] != b'\n' {
-                idx += 1;
-            }
-        } else if bytes[idx] == b'/' && idx + 1 < len && bytes[idx + 1] == b'*' {
-            idx += 2;
-            while idx + 1 < len && !(bytes[idx] == b'*' && bytes[idx + 1] == b'/') {
-                idx += 1;
-            }
-            idx = (idx + 2).min(len);
-        } else {
-            break;
-        }
-    }
-    if idx >= len {
-        return false;
-    }
-    let next = bytes[idx];
-    next == b'{' || next == b'[' || is_js_ident_start_byte(next)
-}
-
-fn scan_single_line_regex(code: &str, start: usize) -> Option<usize> {
-    let bytes = code.as_bytes();
-    let len = bytes.len();
-    let mut i = start + 1;
-    let mut in_class = false;
-    while i < len {
-        let b = bytes[i];
-        if b == b'\n' || b == b'\r' {
-            return None;
-        }
-        if b == b'\\' && i + 1 < len {
-            i += 2;
-            continue;
-        }
-        if b == b'[' {
-            in_class = true;
-            i += 1;
-            continue;
-        }
-        if b == b']' {
-            in_class = false;
-            i += 1;
-            continue;
-        }
-        if b == b'/' && !in_class {
-            i += 1;
-            while i < len && bytes[i].is_ascii_alphabetic() {
-                i += 1;
-            }
-            return Some(i);
-        }
-        let ch = code[i..].chars().next().unwrap();
-        i += ch.len_utf8();
-    }
-    None
-}
-
-fn eval_top_level_await<'js>(
-    ctx: &Ctx<'js>,
-    code: &str,
-) -> std::result::Result<JsValue<'js>, JsEvalFailure> {
+fn eval_top_level_await<'js>(ctx: &Ctx<'js>, code: &str) -> JsEvalResult<JsValue<'js>> {
     let mut async_opts = EvalOptions::default();
     async_opts.strict = false;
     async_opts.promise = true;
 
     let promise: Promise<'js> = ctx
         .eval_with_options(code, async_opts)
-        .map_err(|e| qjs_err_to_failure(ctx, e))?;
+        .map_err(|e| Box::new(qjs_err_to_failure(ctx, e)))?;
 
-    let resolved: JsValue<'js> = promise.finish().map_err(|e| qjs_err_to_failure(ctx, e))?;
+    let resolved: JsValue<'js> = promise
+        .finish()
+        .map_err(|e| Box::new(qjs_err_to_failure(ctx, e)))?;
 
     // QuickJS JS_EVAL_FLAG_ASYNC resolves global scripts to `{ value: <completion> }`.
     if let Some(obj) = resolved.as_object() {
@@ -1231,12 +987,11 @@ fn eval_top_level_await<'js>(
     resolve_maybe_promise(ctx, resolved)
 }
 
-fn resolve_maybe_promise<'js>(
-    ctx: &Ctx<'js>,
-    val: JsValue<'js>,
-) -> std::result::Result<JsValue<'js>, JsEvalFailure> {
+fn resolve_maybe_promise<'js>(ctx: &Ctx<'js>, val: JsValue<'js>) -> JsEvalResult<JsValue<'js>> {
     if let Some(promise) = val.as_promise().cloned() {
-        let resolved: JsValue<'js> = promise.finish().map_err(|e| qjs_err_to_failure(ctx, e))?;
+        let resolved: JsValue<'js> = promise
+            .finish()
+            .map_err(|e| Box::new(qjs_err_to_failure(ctx, e)))?;
         return Ok(resolved);
     }
 
@@ -1248,20 +1003,47 @@ fn qjs_err_to_failure(ctx: &Ctx<'_>, err: QjsError) -> JsEvalFailure {
     match err {
         QjsError::Exception => extract_js_exception(ctx).unwrap_or(JsEvalFailure {
             kind: None,
+            error_code: None,
+            hint: None,
+            details: None,
+            stack: None,
             message: "JavaScript exception".to_string(),
             is_syntax_error: false,
         }),
         QjsError::WouldBlock => JsEvalFailure {
             kind: None,
+            error_code: Some("REPL_RUNTIME_ERROR".to_string()),
+            hint: Some("Ensure async promises resolve before returning.".to_string()),
+            details: None,
+            stack: None,
             message: "promise remained pending without settling".to_string(),
             is_syntax_error: false,
         },
         other => JsEvalFailure {
             kind: None,
+            error_code: None,
+            hint: None,
+            details: None,
+            stack: None,
             message: other.to_string(),
             is_syntax_error: false,
         },
     }
+}
+
+fn filter_repl_stack(raw_stack: &str) -> Option<String> {
+    let lines: Vec<&str> = raw_stack
+        .lines()
+        .map(str::trim)
+        .filter(|l| {
+            !l.is_empty()
+                && !l.contains("unwrapHost")
+                && !l.contains("computerCall")
+                && !l.contains("browserCall")
+        })
+        .take(5)
+        .collect();
+    (!lines.is_empty()).then(|| lines.join("\n"))
 }
 
 fn extract_js_exception(ctx: &Ctx<'_>) -> Option<JsEvalFailure> {
@@ -1273,18 +1055,40 @@ fn extract_js_exception(ctx: &Ctx<'_>) -> Option<JsEvalFailure> {
         let name = obj.get::<_, String>("name").ok().unwrap_or_default();
         let msg = obj.get::<_, String>("message").ok().unwrap_or_default();
         let code = obj.get::<_, String>("code").ok().filter(|s| !s.is_empty());
+        let error_code = obj
+            .get::<_, String>("error_code")
+            .ok()
+            .filter(|s| !s.is_empty());
+        let hint = obj.get::<_, String>("hint").ok().filter(|s| !s.is_empty());
+        let details = obj
+            .get::<_, JsValue<'_>>("details")
+            .ok()
+            .filter(|v| !v.is_undefined() && !v.is_null())
+            .and_then(|v| ctx.json_stringify(v).ok().flatten())
+            .and_then(|s| s.to_string().ok())
+            .and_then(|raw| serde_json::from_str::<Value>(&raw).ok());
+        let stack = obj
+            .get::<_, String>("stack")
+            .ok()
+            .and_then(|s| filter_repl_stack(&s));
         let is_syntax_error = name == "SyntaxError";
         let message = if !name.is_empty() && !msg.is_empty() {
             format!("{name}: {msg}")
         } else if !msg.is_empty() {
             msg
         } else if let Ok(Some(json_str)) = ctx.json_stringify(exc.clone()) {
-            json_str.to_string().unwrap_or_else(|_| format!("{exc:?}"))
+            json_str
+                .to_string()
+                .unwrap_or_else(|_| "JavaScript exception".to_string())
         } else {
-            format!("{exc:?}")
+            "JavaScript exception".to_string()
         };
         return Some(JsEvalFailure {
             kind: code,
+            error_code,
+            hint,
+            details,
+            stack,
             message,
             is_syntax_error,
         });
@@ -1295,15 +1099,16 @@ fn extract_js_exception(ctx: &Ctx<'_>) -> Option<JsEvalFailure> {
         .unwrap_or_else(|| "JavaScript exception".to_string());
     Some(JsEvalFailure {
         kind: None,
+        error_code: None,
+        hint: None,
+        details: None,
+        stack: None,
         message,
         is_syntax_error: false,
     })
 }
 
-fn js_value_to_json<'js>(
-    ctx: &Ctx<'js>,
-    val: JsValue<'js>,
-) -> std::result::Result<Value, JsEvalFailure> {
+fn js_value_to_json<'js>(ctx: &Ctx<'js>, val: JsValue<'js>) -> JsEvalResult<Value> {
     if val.is_undefined() || val.is_null() {
         return Ok(Value::Null);
     }
@@ -1322,49 +1127,37 @@ fn js_value_to_json<'js>(
         return s
             .to_string()
             .map(Value::String)
-            .map_err(|e| qjs_err_to_failure(ctx, e));
+            .map_err(|e| Box::new(qjs_err_to_failure(ctx, e)));
     }
     match ctx.json_stringify(val.clone()) {
         Ok(Some(json_str)) => {
             let raw = json_str
                 .to_string()
-                .map_err(|e| qjs_err_to_failure(ctx, e))?;
-            serde_json::from_str(&raw).map_err(|e| JsEvalFailure {
-                kind: None,
-                message: format!("serialize repl result failed: {e}"),
-                is_syntax_error: false,
+                .map_err(|e| Box::new(qjs_err_to_failure(ctx, e)))?;
+            serde_json::from_str(&raw).map_err(|e| {
+                Box::new(JsEvalFailure {
+                    kind: None,
+                    error_code: Some("JSON_ERROR".to_string()),
+                    hint: Some("Return JSON-serializable values from the REPL script.".to_string()),
+                    details: None,
+                    stack: None,
+                    message: format!("serialize repl result failed: {e}"),
+                    is_syntax_error: false,
+                })
             })
         }
         Ok(None) => Ok(Value::Null),
         Err(_) => {
-            // Circular object or BigInt: fall back to string representation.
+            // Circular object or BigInt: fall back to JS String(val) rather than Rust Debug.
             let _ = ctx.catch();
-            Ok(Value::String(format!("{val:?}")))
+            let js_str = ctx
+                .globals()
+                .get::<_, Function<'js>>("String")
+                .and_then(|f| f.call::<_, String>((val,)))
+                .unwrap_or_else(|_| "[Unserializable JS value]".to_string());
+            Ok(Value::String(js_str))
         }
     }
-}
-
-fn code_contains_await(code: &str) -> bool {
-    let bytes = code.as_bytes();
-    let needle = b"await";
-    if bytes.len() < needle.len() {
-        return false;
-    }
-    for i in 0..=(bytes.len() - needle.len()) {
-        if &bytes[i..i + needle.len()] == needle {
-            let prev_ok = i == 0 || !is_js_ident_byte(bytes[i - 1]);
-            let next_ok =
-                i + needle.len() == bytes.len() || !is_js_ident_byte(bytes[i + needle.len()]);
-            if prev_ok && next_ok {
-                return true;
-            }
-        }
-    }
-    false
-}
-
-fn is_js_ident_byte(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || b == b'_' || b == b'$'
 }
 
 fn lift_screenshot_from_value(value: &mut Value, images: &mut Vec<ReplImage>) {
@@ -1442,6 +1235,7 @@ fn host_err_json(kind: &str, message: &str) -> String {
 }
 
 fn automation_err_to_host_json(err: &AutomationError) -> String {
+    let structured = err.to_structured();
     let kind = match err {
         AutomationError::PolicyDenied(_) => "policy_denied",
         AutomationError::PermissionDenied(_) => "permission_denied",
@@ -1450,14 +1244,57 @@ fn automation_err_to_host_json(err: &AutomationError) -> String {
         AutomationError::BrowserCdp(_) => "browser_cdp",
         AutomationError::Unsupported(_) => "unsupported",
         AutomationError::NotFound(_) => "not_found",
+        AutomationError::Structured(_) => structured.kind.as_str(),
         AutomationError::ComputerUse(_) | AutomationError::Io(_) | AutomationError::Json(_) => {
             "execution_error"
         }
     };
-    host_err_json(kind, &err.to_string())
+    json!({
+        "__bifrost_err": structured.message,
+        "__bifrost_err_kind": kind,
+        "__bifrost_err_code": structured.error_code,
+        "__bifrost_err_hint": structured.hint,
+        "__bifrost_err_details": structured.details,
+    })
+    .to_string()
 }
 
-fn map_js_failure_to_automation_error(failure: JsEvalFailure) -> AutomationError {
+fn map_js_failure_to_automation_error(
+    failure: JsEvalFailure,
+    logs: &[String],
+    images_count: usize,
+    duration_ms: u64,
+) -> AutomationError {
+    let details = attach_repl_diag_details(
+        failure.details,
+        failure.stack.as_deref(),
+        logs,
+        images_count,
+        duration_ms,
+    );
+    if let Some(code) = failure.error_code {
+        let kind = failure
+            .kind
+            .unwrap_or_else(|| "execution_error".to_string());
+        let hint = failure.hint.unwrap_or_else(|| {
+            "Inspect `details.logs` / `details.stack` or wrap host calls in `try/catch`."
+                .to_string()
+        });
+        return AutomationError::coded(code, kind, failure.message, hint, false, details);
+    }
+    if failure.is_syntax_error {
+        let hint = failure
+            .hint
+            .unwrap_or_else(|| "Fix the JavaScript syntax error and retry.".to_string());
+        return AutomationError::coded(
+            "REPL_SYNTAX_ERROR",
+            "invalid_argument",
+            failure.message,
+            hint,
+            false,
+            details,
+        );
+    }
     match failure.kind.as_deref() {
         Some("policy_denied") => AutomationError::PolicyDenied(failure.message),
         Some("permission_denied") => AutomationError::PermissionDenied(failure.message),
@@ -1466,7 +1303,16 @@ fn map_js_failure_to_automation_error(failure: JsEvalFailure) -> AutomationError
         Some("browser_cdp") => AutomationError::BrowserCdp(failure.message),
         Some("unsupported") => AutomationError::Unsupported(failure.message),
         Some("not_found") => AutomationError::NotFound(failure.message),
-        _ => AutomationError::ComputerUse(failure.message),
+        _ => AutomationError::coded(
+            "REPL_RUNTIME_ERROR",
+            "repl_runtime",
+            failure.message,
+            failure.hint.unwrap_or_else(|| {
+                "Inspect `details.stack` and `details.logs` to fix the script error.".to_string()
+            }),
+            false,
+            details,
+        ),
     }
 }
 

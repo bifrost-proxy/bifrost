@@ -13,6 +13,7 @@ use tokio::sync::{oneshot, Notify};
 use tracing::{debug, info, warn};
 
 use crate::config::{AutomationError, Result};
+use crate::error::StructuredAutomationError;
 use crate::policy::AutomationScope;
 use crate::AutomationManager;
 
@@ -56,6 +57,8 @@ pub struct LocalHostResponse {
     pub error_kind: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_detail: Option<StructuredAutomationError>,
 }
 
 impl LocalHostResponse {
@@ -65,6 +68,7 @@ impl LocalHostResponse {
             result: Some(result),
             error_kind: None,
             error: None,
+            error_detail: None,
         }
     }
 
@@ -74,10 +78,12 @@ impl LocalHostResponse {
             result: None,
             error_kind: None,
             error: Some(message.into()),
+            error_detail: None,
         }
     }
 
     pub fn from_automation_error(err: &AutomationError) -> Self {
+        let structured = err.to_structured();
         let (kind, msg) = match err {
             AutomationError::PermissionDenied(m) => ("permission_denied", m.clone()),
             AutomationError::PolicyDenied(m) => ("policy_denied", m.clone()),
@@ -89,16 +95,43 @@ impl LocalHostResponse {
             AutomationError::NotFound(m) => ("not_found", m.clone()),
             AutomationError::Io(e) => ("io", e.to_string()),
             AutomationError::Json(e) => ("json", e.to_string()),
+            AutomationError::Structured(_) => ("structured", structured.message.clone()),
         };
         Self {
             ok: false,
             result: None,
             error_kind: Some(kind.to_string()),
             error: Some(msg),
+            error_detail: Some(structured),
         }
     }
 
     fn into_automation_error(self, fallback_method: &str) -> AutomationError {
+        if self.error_kind.as_deref() == Some("structured") {
+            if let Some(detail) = self.error_detail {
+                return AutomationError::from_structured(detail);
+            }
+        }
+        if let Some(detail) = self.error_detail {
+            if detail.details.is_some()
+                || matches!(
+                    detail.error_code.as_str(),
+                    "REPL_RUNTIME_ERROR"
+                        | "REPL_SYNTAX_ERROR"
+                        | "REPL_TIMEOUT"
+                        | "WAIT_TIMEOUT"
+                        | "RESPONSE_TIMEOUT"
+                        | "ELEMENT_OCCLUDED"
+                        | "STALE_ELEMENT_REF"
+                        | "AX_ACTION_FAILED"
+                        | "AX_ACTION_UNSUPPORTED"
+                        | "AX_ATTRIBUTE_UNSUPPORTED"
+                        | "COOKIE_REJECTED"
+                )
+            {
+                return AutomationError::from_structured(detail);
+            }
+        }
         let msg = self
             .error
             .unwrap_or_else(|| format!("local automation host '{fallback_method}' failed"));
@@ -111,6 +144,7 @@ impl LocalHostResponse {
             Some("browser_cdp") => AutomationError::BrowserCdp(msg),
             Some("computer_use") => AutomationError::ComputerUse(msg),
             Some("not_found") => AutomationError::NotFound(msg),
+            Some("json") => AutomationError::InvalidArgument(format!("json error: {msg}")),
             _ => AutomationError::Io(std::io::Error::other(msg)),
         }
     }
@@ -749,6 +783,7 @@ mod tests {
                     backend_id: None,
                     frame_id: None,
                 }],
+                ..Default::default()
             })
         }
         fn screenshot(
@@ -851,9 +886,32 @@ mod tests {
         assert_eq!(clk["clicked"]["method"], "ax_press");
         assert_eq!(backend.clicks.lock().as_slice(), &["ax_press:1"]);
 
-        // 3. Browser claim-tab & release-tab persist across separate client calls!
+        // 3. Browser claim-tab & release-tab persist across separate client calls (with tab existence check)!
+        let cdp_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let cdp_port = cdp_listener.local_addr().unwrap().port();
+        let cdp_task = tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            for _ in 0..4 {
+                let Ok((mut sock, _)) = cdp_listener.accept().await else {
+                    break;
+                };
+                let mut buf = [0u8; 1024];
+                let _ = sock.read(&mut buf).await;
+                let body = r#"[{"id":"tab-42","type":"page","title":"T42","url":"https://example.com","webSocketDebuggerUrl":"ws://127.0.0.1:1/devtools/page/tab-42"}]"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+        let mock_ep = format!("http://127.0.0.1:{cdp_port}");
         let claimed = client
-            .execute_browser("claim_tab", &json!({ "tab_id": "tab-42" }))
+            .execute_browser(
+                "claim_tab",
+                &json!({ "tab_id": "tab-42", "endpoint": mock_ep }),
+            )
             .await
             .unwrap();
         assert_eq!(claimed["claimed"], true);
@@ -862,6 +920,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(released["was_claimed"], true);
+        cdp_task.abort();
 
         // 4. repl_docs, error responses across all domains, invalid JSON / EOF frames, & unknown method.
         let docs = client

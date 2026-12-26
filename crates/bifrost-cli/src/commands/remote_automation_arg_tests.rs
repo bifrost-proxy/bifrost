@@ -464,7 +464,7 @@ async fn format_doctor_report_and_startup_hint_work() {
         dir.path(),
         &RemoteComputerArgs {
             local: true,
-            action: RemoteComputerAction::Status,
+            action: RemoteComputerAction::Status { verbose: false },
         },
     )
     .await
@@ -474,7 +474,7 @@ async fn format_doctor_report_and_startup_hint_work() {
         &RemoteBrowserArgs {
             local: true,
             endpoint: None,
-            action: RemoteBrowserAction::Status,
+            action: RemoteBrowserAction::Status { verbose: false },
         },
     )
     .await

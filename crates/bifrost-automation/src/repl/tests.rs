@@ -102,6 +102,7 @@ impl ComputerBackend for ReplMockComputerBackend {
                 backend_id: None,
                 frame_id: None,
             }],
+            ..Default::default()
         })
     }
 
@@ -360,8 +361,17 @@ async fn repl_persists_state_isolates_sessions_and_handles_reset_and_close() {
     assert_eq!(r1["session_id"], "default");
     assert_eq!(r1["eval_count"], 1);
     assert_eq!(r1["value"], 30);
-    // First call auto-injects api_docs.
-    assert!(r1["api_docs"]
+    // First call omits api_docs by default (opt-in via include_docs: true).
+    assert!(r1.get("api_docs").is_none());
+    let r1_docs = mgr
+        .execute_repl(
+            &json!({ "code": "1", "include_docs": true }),
+            AutomationScope::Observe,
+            AutomationScope::None,
+        )
+        .await
+        .unwrap();
+    assert!(r1_docs["api_docs"]
         .as_str()
         .unwrap()
         .contains("Bifrost Automation JS REPL"));
@@ -377,7 +387,7 @@ async fn repl_persists_state_isolates_sessions_and_handles_reset_and_close() {
         )
         .await
         .unwrap();
-    assert_eq!(r2["eval_count"], 2);
+    assert_eq!(r2["eval_count"], 3);
     assert_eq!(r2["value"], 68);
     assert!(r2.get("api_docs").is_none());
 
@@ -412,7 +422,7 @@ async fn repl_persists_state_isolates_sessions_and_handles_reset_and_close() {
         .unwrap();
     assert_eq!(r_reset["eval_count"], 1);
     assert_eq!(r_reset["value"], true);
-    assert!(r_reset.get("api_docs").is_some());
+    assert!(r_reset.get("api_docs").is_none());
 
     // Reset without code succeeds and sets reset=true.
     let r_reset_only = mgr
@@ -425,7 +435,7 @@ async fn repl_persists_state_isolates_sessions_and_handles_reset_and_close() {
         .unwrap();
     assert_eq!(r_reset_only["reset"], true);
     assert_eq!(r_reset_only["eval_count"], 0);
-    assert!(r_reset_only.get("api_docs").is_some());
+    assert!(r_reset_only.get("api_docs").is_none());
 
     // Close session.
     let r_close = mgr
@@ -503,9 +513,10 @@ async fn repl_enforces_orthogonal_scopes_and_try_catch_error_handling() {
         )
         .await
         .unwrap_err();
-    assert!(matches!(uncaught, AutomationError::PolicyDenied(_)));
+    assert_eq!(uncaught.error_code(), "POLICY_DENIED");
+    assert_eq!(uncaught.kind(), "policy_denied");
 
-    // Uncaught InvalidArgument propagates as AutomationError::InvalidArgument.
+    // Uncaught InvalidArgument propagates with INVALID_ARGUMENT error_code.
     let bad_arg = mgr
         .execute_repl(
             &json!({
@@ -517,7 +528,8 @@ async fn repl_enforces_orthogonal_scopes_and_try_catch_error_handling() {
         )
         .await
         .unwrap_err();
-    assert!(matches!(bad_arg, AutomationError::InvalidArgument(_)));
+    assert_eq!(bad_arg.error_code(), "INVALID_ARGUMENT");
+    assert_eq!(bad_arg.kind(), "invalid_argument");
 }
 
 #[tokio::test]
@@ -736,7 +748,7 @@ async fn repl_interrupts_infinite_loops_on_timeout_and_abort_switch() {
         )
         .await
         .unwrap_err();
-    assert!(matches!(stack_err, AutomationError::ComputerUse(_)));
+    assert_eq!(stack_err.error_code(), "REPL_RUNTIME_ERROR");
 }
 
 #[tokio::test]
@@ -1105,11 +1117,20 @@ async fn repl_covers_helper_edge_cases_exceptions_and_browser_screenshot_lifting
     ] {
         let parsed: Value = serde_json::from_str(&automation_err_to_host_json(&err)).unwrap();
         assert_eq!(parsed["__bifrost_err_kind"], kind);
-        let mapped = map_js_failure_to_automation_error(JsEvalFailure {
-            kind: Some(kind.to_string()),
-            message: "msg".into(),
-            is_syntax_error: false,
-        });
+        let mapped = map_js_failure_to_automation_error(
+            JsEvalFailure {
+                kind: Some(kind.to_string()),
+                error_code: None,
+                hint: None,
+                details: None,
+                stack: None,
+                message: "msg".into(),
+                is_syntax_error: false,
+            },
+            &[],
+            0,
+            1,
+        );
         assert!(!mapped.to_string().is_empty());
     }
 

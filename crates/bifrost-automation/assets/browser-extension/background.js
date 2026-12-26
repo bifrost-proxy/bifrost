@@ -143,6 +143,7 @@ async function dispatchMethod(method, params) {
     case "finalizeTabs": {
       const rawIds = Array.isArray(params?.tabIds) ? params.tabIds : [];
       const closed = [];
+      const errors = [];
       for (const raw of rawIds) {
         const tabId = Number(raw);
         if (!Number.isInteger(tabId)) continue;
@@ -151,10 +152,17 @@ async function dispatchMethod(method, params) {
           attachedTabs.delete(tabId);
         }
         tabEventBuffers.delete(tabId);
-        await chrome.tabs.remove(tabId).catch(() => {});
-        closed.push(String(tabId));
+        try {
+          await chrome.tabs.remove(tabId);
+          closed.push(String(tabId));
+        } catch (err) {
+          errors.push({
+            tab_id: String(tabId),
+            error: err instanceof Error ? err.message : String(err),
+          });
+        }
       }
-      return { closed, count: closed.length };
+      return { closed, errors, count: closed.length };
     }
     case "activateTab": {
       const tabId = Number(params?.tabId);

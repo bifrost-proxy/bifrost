@@ -38,16 +38,30 @@ function isNoise(node, tag) {
   return NOISE_ROLES.has(role);
 }
 const headings = [];
+let totalHeadings = 0;
 const links = [];
+let totalLinks = 0;
+let skippedIframes = 0;
 const seenLinks = new Set();
 const mdParts = [];
 const textParts = [];
+function isHiddenNode(node) {
+  if (!node || node.nodeType !== 1) return false;
+  if (node.hidden || node.getAttribute?.('aria-hidden') === 'true') return true;
+  const view = (node.ownerDocument && node.ownerDocument.defaultView) || window;
+  if (view && typeof view.getComputedStyle === 'function') {
+    const st = view.getComputedStyle(node);
+    if (st && (st.display === 'none' || st.visibility === 'hidden')) return true;
+  }
+  return false;
+}
 function inlineText(node) {
   if (!node) return '';
   if (node.nodeType === 3) return (node.nodeValue || '').replace(/\s+/g, ' ');
   if (node.nodeType !== 1) return '';
   const tag = (node.tagName || '').toUpperCase();
-  if (SKIP.has(tag) || isNoise(node, tag) || node.hidden || node.getAttribute?.('aria-hidden') === 'true') return '';
+  if (tag === 'IFRAME') { skippedIframes++; return ''; }
+  if (SKIP.has(tag) || isNoise(node, tag) || isHiddenNode(node)) return '';
   let out = '';
   const children = node.shadowRoot ? node.shadowRoot.childNodes : node.childNodes;
   for (let i = 0; i < children.length; i++) out += inlineText(children[i]);
@@ -112,7 +126,8 @@ function walk(node) {
   }
   if (node.nodeType !== 1) return;
   const tag = (node.tagName || '').toUpperCase();
-  if (SKIP.has(tag) || isNoise(node, tag) || node.hidden || node.getAttribute?.('aria-hidden') === 'true') return;
+  if (tag === 'IFRAME') { skippedIframes++; return; }
+  if (SKIP.has(tag) || isNoise(node, tag) || isHiddenNode(node)) return;
   if (tag === 'TABLE') {
     renderTable(node);
     return;
@@ -121,6 +136,7 @@ function walk(node) {
     const level = Number(tag.slice(1));
     const t = inlineText(node).trim();
     if (t) {
+      totalHeadings++;
       if (headings.length < 100) headings.push(t);
       mdParts.push('\n\n' + '#'.repeat(level) + ' ' + t + '\n\n');
       textParts.push('\n' + t + '\n');
@@ -146,11 +162,12 @@ function walk(node) {
   if (tag === 'A') {
     const t = inlineText(node).trim();
     const href = node.href || node.getAttribute?.('href') || '';
-    if (href && links.length < 200) {
+    if (href) {
       const key = t + '\0' + href;
       if (!seenLinks.has(key)) {
         seenLinks.add(key);
-        links.push({ text: t, href });
+        totalLinks++;
+        if (links.length < 200) links.push({ text: t, href });
       }
     }
     if (t && href) mdParts.push('[' + t + '](' + href + ')');
@@ -185,8 +202,13 @@ return {
   url: location.href || '',
   markdown: rawMd.slice(0, maxChars),
   text: rawText.slice(0, maxChars),
+  total_markdown_chars: rawMd.length,
+  total_text_chars: rawText.length,
   headings,
+  total_headings: totalHeadings,
   links,
+  total_links: totalLinks,
+  skipped_iframes: skippedIframes,
   truncated,
 };
 "#;
@@ -294,7 +316,7 @@ impl CdpSession {
             .send_browser_command("Target.activateTarget", json!({ "targetId": target_id }))
             .await
         {
-            if self.is_broken() {
+            if self.is_broken() || bring_err.is_some() {
                 return Err(err);
             }
         }
@@ -307,7 +329,7 @@ impl CdpSession {
         selector: Option<&str>,
         max_chars: usize,
     ) -> Result<Value> {
-        self.extract_content_with_options(selector, max_chars, false)
+        self.extract_content_with_format(selector, max_chars, false, "markdown")
             .await
     }
 
@@ -319,6 +341,27 @@ impl CdpSession {
         max_chars: usize,
         full_page: bool,
     ) -> Result<Value> {
+        self.extract_content_with_format(selector, max_chars, full_page, "markdown")
+            .await
+    }
+
+    pub async fn extract_content_with_format(
+        &mut self,
+        selector: Option<&str>,
+        max_chars: usize,
+        full_page: bool,
+        format: &str,
+    ) -> Result<Value> {
+        let fmt = match format.trim().to_ascii_lowercase().as_str() {
+            "" | "markdown" | "md" => "markdown",
+            "text" | "txt" => "text",
+            "both" | "all" => "both",
+            other => {
+                return Err(AutomationError::InvalidArgument(format!(
+                    "unsupported extract_content format '{other}' (expected 'markdown', 'text', or 'both')"
+                )));
+            }
+        };
         let clamped_max = max_chars.clamp(100, 200_000);
         let trimmed_sel = selector.map(str::trim).filter(|s| !s.is_empty());
         let root_sel_json = match trimmed_sel {
@@ -336,15 +379,62 @@ impl CdpSession {
                 selector.unwrap_or("")
             )));
         }
-        Ok(json!({
+        let truncated = val
+            .get("truncated")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let headings = val.get("headings").cloned().unwrap_or_else(|| json!([]));
+        let links = val.get("links").cloned().unwrap_or_else(|| json!([]));
+        let mut out = json!({
             "title": val.get("title").and_then(Value::as_str).unwrap_or_default(),
             "url": val.get("url").and_then(Value::as_str).unwrap_or_default(),
-            "markdown": val.get("markdown").and_then(Value::as_str).unwrap_or_default(),
-            "text": val.get("text").and_then(Value::as_str).unwrap_or_default(),
-            "headings": val.get("headings").cloned().unwrap_or_else(|| json!([])),
-            "links": val.get("links").cloned().unwrap_or_else(|| json!([])),
-            "truncated": val.get("truncated").and_then(Value::as_bool).unwrap_or(false),
-        }))
+            "headings": headings,
+            "links": links,
+            "truncated": truncated,
+        });
+        if fmt == "markdown" || fmt == "both" {
+            out["markdown"] = json!(val
+                .get("markdown")
+                .and_then(Value::as_str)
+                .unwrap_or_default());
+        }
+        if fmt == "text" || fmt == "both" {
+            out["text"] = json!(val.get("text").and_then(Value::as_str).unwrap_or_default());
+        }
+        if truncated {
+            let total_chars = if fmt == "text" {
+                val.get("total_text_chars").and_then(Value::as_u64)
+            } else {
+                val.get("total_markdown_chars").and_then(Value::as_u64)
+            };
+            if let Some(tc) = total_chars {
+                out["total_chars"] = json!(tc);
+            }
+            out["hint"] = json!(
+                "Content was truncated; pass --selector to target a subtree or increase --max-chars."
+            );
+        }
+        let total_headings = val
+            .get("total_headings")
+            .and_then(Value::as_u64)
+            .unwrap_or(0) as usize;
+        let returned_headings = out["headings"].as_array().map(|a| a.len()).unwrap_or(0);
+        if total_headings > returned_headings {
+            out["omitted_headings"] = json!(total_headings - returned_headings);
+        }
+        let total_links = val.get("total_links").and_then(Value::as_u64).unwrap_or(0) as usize;
+        let returned_links = out["links"].as_array().map(|a| a.len()).unwrap_or(0);
+        if total_links > returned_links {
+            out["omitted_links"] = json!(total_links - returned_links);
+        }
+        let skipped_iframes = val
+            .get("skipped_iframes")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        if skipped_iframes > 0 {
+            out["skipped_iframes"] = json!(skipped_iframes);
+        }
+        Ok(out)
     }
 
     /// Playwright-style bounded actionability check before interactive mutations.
@@ -400,7 +490,26 @@ impl CdpSession {
                         }
                         res.pointer("/result/value").cloned().unwrap_or(Value::Null)
                     }
-                    Err(_) if !self.is_broken() => return Ok(()),
+                    Err(e) if !self.is_broken() => {
+                        let lower = e.to_string().to_ascii_lowercase();
+                        if lower.contains("could not find node")
+                            || lower.contains("no node with given id")
+                            || lower.contains("does not belong to the document")
+                        {
+                            return Err(AutomationError::coded(
+                                "STALE_ELEMENT_REF",
+                                "not_found",
+                                format!("cached element (backendNodeId={node_id}) is no longer attached to the DOM"),
+                                "DOM changed since last snapshot; call `browser state` to refresh `element_index`.",
+                                true,
+                                Some(json!({ "backend_node_id": node_id })),
+                            ));
+                        }
+                        if lower.contains("missing objectid") {
+                            return Ok(());
+                        }
+                        return Err(e);
+                    }
                     Err(e) => return Err(e),
                 }
             } else {
@@ -409,7 +518,7 @@ impl CdpSession {
                     "(() => {{\
                         {DEEP_QUERY_SELECTOR_JS}\
                         const el = querySelectorDeep(document, {sel_json});\
-                        if (!el) return {{ ok: false, ready: false, found: false, occluded: false, reason: 'element not found' }};\
+                        if (!el) return {{ ok: false, ready: false, found: false, occluded: false, cross_origin_iframes: querySelectorDeep.lastSkippedCrossOriginFrames || 0, reason: 'element not found' }};\
                         return ({ACTIONABILITY_FN_JS}).call(el);\
                     }})()"
                 );
@@ -463,10 +572,54 @@ impl CdpSession {
             let now = Instant::now();
             if now >= deadline {
                 if !parsed.found {
+                    if parsed.reason.contains("disconnected") {
+                        return Err(AutomationError::coded(
+                            "STALE_ELEMENT_REF",
+                            "not_found",
+                            "target element is disconnected from the DOM",
+                            "DOM changed since last snapshot; call `browser state` to refresh `element_index`.",
+                            true,
+                            None,
+                        ));
+                    }
+                    if parsed.cross_origin_iframes > 0 {
+                        let count = parsed.cross_origin_iframes;
+                        let target_desc = sel.unwrap_or("target");
+                        return Err(AutomationError::coded(
+                            "ELEMENT_NOT_FOUND",
+                            "not_found",
+                            format!(
+                                "no element matched CSS selector '{target_desc}' ({count} cross-origin iframe(s) could not be searched by selector)"
+                            ),
+                            "Call `browser state` to inspect OOPIF elements and target them by `element_index`.",
+                            true,
+                            Some(json!({
+                                "selector": sel,
+                                "cross_origin_iframes": count
+                            })),
+                        ));
+                    }
                     return Err(AutomationError::NotFound(format!(
                         "element not actionable (not found): {}",
                         parsed.reason
                     )));
+                }
+                if parsed.occluded {
+                    let details = parsed
+                        .occluded_by
+                        .as_deref()
+                        .map(|by| json!({ "occluded_by": by, "selector": sel }));
+                    return Err(AutomationError::coded(
+                        "ELEMENT_OCCLUDED",
+                        "browser_cdp",
+                        format!(
+                            "element is not actionable after {clamped_timeout}ms: {}",
+                            parsed.reason
+                        ),
+                        "Dismiss the blocking overlay/modal or retry with `--force` / `force: true`.",
+                        true,
+                        details,
+                    ));
                 }
                 return Err(AutomationError::BrowserCdp(format!(
                     "element is not actionable after {clamped_timeout}ms: {}",
@@ -507,7 +660,7 @@ impl CdpSession {
         };
 
         if let Some(path_str) = dir_to_configure {
-            let _ = std::fs::create_dir_all(path_str);
+            std::fs::create_dir_all(path_str)?;
             self.configured_download_dir = Some(path_str.to_string());
             let browser_res = self
                 .send_browser_command(
@@ -713,10 +866,21 @@ impl CdpSession {
                     }
                 }
                 let res = self.send_command("Network.setCookie", params).await?;
+                let ok = res.get("success").and_then(Value::as_bool).unwrap_or(true);
+                if !ok {
+                    return Err(AutomationError::coded(
+                        "COOKIE_REJECTED",
+                        "browser_cdp",
+                        format!("browser rejected cookie '{name}' (Network.setCookie returned success=false)"),
+                        "Verify `url`/`domain`, `secure`, and `same_site` attributes match the target origin.",
+                        false,
+                        Some(json!({ "name": name })),
+                    ));
+                }
                 Ok(json!({
                     "action": "set",
                     "name": name,
-                    "success": res.get("success").and_then(Value::as_bool).unwrap_or(true),
+                    "success": true,
                 }))
             }
             "clear" => {
@@ -948,29 +1112,52 @@ impl CdpSession {
                 })?;
                 let key_json = serde_json::to_string(key)?;
                 let val_json = serde_json::to_string(value)?;
-                self.eval_js(&format!(
-                    "(() => {{ {store_expr}.setItem({key_json}, {val_json}); return true; }})()"
-                ))
-                .await?;
-                Ok(json!({ "kind": kind, "action": "set", "key": key, "ok": true }))
+                let meta = self
+                    .eval_js(&format!(
+                        "(() => {{ const existed = {store_expr}.getItem({key_json}) !== null; {store_expr}.setItem({key_json}, {val_json}); return {{ existed, count: {store_expr}.length }}; }})()"
+                    ))
+                    .await?;
+                Ok(json!({
+                    "kind": kind,
+                    "action": "set",
+                    "key": key,
+                    "value_len": value.chars().count(),
+                    "existed": meta.get("existed").and_then(Value::as_bool).unwrap_or(false),
+                    "count": meta.get("count").and_then(Value::as_u64).unwrap_or(0),
+                    "ok": true,
+                }))
             }
             "remove" => {
                 let key = args.get("key").and_then(Value::as_str).ok_or_else(|| {
                     AutomationError::InvalidArgument("storage remove requires 'key'".to_string())
                 })?;
                 let key_json = serde_json::to_string(key)?;
-                self.eval_js(&format!(
-                    "(() => {{ {store_expr}.removeItem({key_json}); return true; }})()"
-                ))
-                .await?;
-                Ok(json!({ "kind": kind, "action": "remove", "key": key, "ok": true }))
+                let meta = self
+                    .eval_js(&format!(
+                        "(() => {{ const existed = {store_expr}.getItem({key_json}) !== null; {store_expr}.removeItem({key_json}); return {{ existed, count: {store_expr}.length }}; }})()"
+                    ))
+                    .await?;
+                Ok(json!({
+                    "kind": kind,
+                    "action": "remove",
+                    "key": key,
+                    "existed": meta.get("existed").and_then(Value::as_bool).unwrap_or(false),
+                    "count": meta.get("count").and_then(Value::as_u64).unwrap_or(0),
+                    "ok": true,
+                }))
             }
             "clear" => {
-                self.eval_js(&format!(
-                    "(() => {{ {store_expr}.clear(); return true; }})()"
-                ))
-                .await?;
-                Ok(json!({ "kind": kind, "action": "clear", "ok": true }))
+                let meta = self
+                    .eval_js(&format!(
+                        "(() => {{ const cleared = {store_expr}.length; {store_expr}.clear(); return {{ cleared_count: cleared, count: {store_expr}.length }}; }})()"
+                    ))
+                    .await?;
+                Ok(json!({
+                    "kind": kind,
+                    "action": "clear",
+                    "cleared_count": meta.get("cleared_count").and_then(Value::as_u64).unwrap_or(0),
+                    "ok": true,
+                }))
             }
             other => Err(AutomationError::InvalidArgument(format!(
                 "unsupported storage action '{other}' (expected get, set, remove, or clear)"
@@ -984,6 +1171,8 @@ pub(crate) struct ActionabilityProbe {
     pub ready: bool,
     pub found: bool,
     pub occluded: bool,
+    pub occluded_by: Option<String>,
+    pub cross_origin_iframes: usize,
     pub reason: String,
     pub pos: Option<(f64, f64)>,
 }
@@ -1001,6 +1190,8 @@ fn parse_actionability_probe(probe: &Value) -> ActionabilityProbe {
             ready: false,
             found: false,
             occluded: false,
+            occluded_by: None,
+            cross_origin_iframes: 0,
             reason: "element not found".to_string(),
             pos: None,
         };
@@ -1010,6 +1201,8 @@ fn parse_actionability_probe(probe: &Value) -> ActionabilityProbe {
             ready: true,
             found: true,
             occluded: false,
+            occluded_by: None,
+            cross_origin_iframes: 0,
             reason: String::new(),
             pos: None,
         };
@@ -1018,6 +1211,16 @@ fn parse_actionability_probe(probe: &Value) -> ActionabilityProbe {
         .get("occluded")
         .and_then(Value::as_bool)
         .unwrap_or(false);
+    let occluded_by = obj
+        .get("occluded_by")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let cross_origin_iframes = obj
+        .get("cross_origin_iframes")
+        .and_then(Value::as_u64)
+        .unwrap_or(0) as usize;
     let pos = match (
         obj.get("x").and_then(Value::as_f64),
         obj.get("y").and_then(Value::as_f64),
@@ -1034,6 +1237,8 @@ fn parse_actionability_probe(probe: &Value) -> ActionabilityProbe {
             ready: !occluded,
             found: true,
             occluded,
+            occluded_by,
+            cross_origin_iframes,
             reason: if occluded {
                 "element is occluded".to_string()
             } else {
@@ -1058,6 +1263,8 @@ fn parse_actionability_probe(probe: &Value) -> ActionabilityProbe {
         ready,
         found,
         occluded,
+        occluded_by,
+        cross_origin_iframes,
         reason,
         pos,
     }

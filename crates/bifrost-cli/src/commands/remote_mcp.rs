@@ -89,12 +89,21 @@ impl LocalMcpExecutor {
     }
 }
 
+fn map_remote_mcp_err(err: BifrostError) -> String {
+    if let BifrostError::Config(ref raw) = err {
+        if bifrost_automation::error::StructuredAutomationError::from_json_str(raw).is_some() {
+            return raw.clone();
+        }
+    }
+    err.to_string()
+}
+
 impl McpExecutor for LocalMcpExecutor {
     fn execute_computer<'a>(&'a self, op: &'a str, args: &'a Value) -> McpExecFuture<'a> {
         let res = self
             .0
             .execute_computer(op, args, AutomationScope::Control)
-            .map_err(|e| e.to_string());
+            .map_err(|e| e.to_structured().to_compact_json());
         Box::pin(async move { res })
     }
 
@@ -103,7 +112,7 @@ impl McpExecutor for LocalMcpExecutor {
             self.0
                 .execute_browser(op, args, AutomationScope::Control)
                 .await
-                .map_err(|e| e.to_string())
+                .map_err(|e| e.to_structured().to_compact_json())
         })
     }
 
@@ -112,7 +121,7 @@ impl McpExecutor for LocalMcpExecutor {
             self.0
                 .execute_repl(args, AutomationScope::Control, AutomationScope::Control)
                 .await
-                .map_err(|e| e.to_string())
+                .map_err(|e| e.to_structured().to_compact_json())
         })
     }
 
@@ -150,7 +159,7 @@ impl McpExecutor for RemoteMcpExecutor {
         Box::pin(async move {
             execute_remote_automation_json(&self.0, CommandKind::ComputerUse, op, args)
                 .await
-                .map_err(|e| e.to_string())
+                .map_err(map_remote_mcp_err)
         })
     }
 
@@ -158,7 +167,7 @@ impl McpExecutor for RemoteMcpExecutor {
         Box::pin(async move {
             execute_remote_automation_json(&self.0, CommandKind::BrowserUse, op, args)
                 .await
-                .map_err(|e| e.to_string())
+                .map_err(map_remote_mcp_err)
         })
     }
 
@@ -166,7 +175,7 @@ impl McpExecutor for RemoteMcpExecutor {
         Box::pin(async move {
             execute_remote_automation_json(&self.0, CommandKind::BrowserUse, "repl", args)
                 .await
-                .map_err(|e| e.to_string())
+                .map_err(map_remote_mcp_err)
         })
     }
 
@@ -174,7 +183,7 @@ impl McpExecutor for RemoteMcpExecutor {
         Box::pin(async move {
             execute_remote_automation_json(&self.0, CommandKind::BrowserUse, "repl_docs", args)
                 .await
-                .map_err(|e| e.to_string())
+                .map_err(map_remote_mcp_err)
         })
     }
 }
@@ -281,7 +290,7 @@ impl McpExecutor for UnifiedMcpExecutor {
             Box::pin(async move {
                 execute_remote_automation_json(&remote, CommandKind::ComputerUse, op, args)
                     .await
-                    .map_err(|e| e.to_string())
+                    .map_err(map_remote_mcp_err)
             })
         } else {
             self.local.execute_computer(op, args)
@@ -298,7 +307,7 @@ impl McpExecutor for UnifiedMcpExecutor {
             Box::pin(async move {
                 execute_remote_automation_json(&remote, CommandKind::BrowserUse, op, args)
                     .await
-                    .map_err(|e| e.to_string())
+                    .map_err(map_remote_mcp_err)
             })
         } else {
             self.local.execute_browser(op, args)
@@ -314,7 +323,7 @@ impl McpExecutor for UnifiedMcpExecutor {
             Box::pin(async move {
                 execute_remote_automation_json(&remote, CommandKind::BrowserUse, "repl", args)
                     .await
-                    .map_err(|e| e.to_string())
+                    .map_err(map_remote_mcp_err)
             })
         } else {
             self.local.execute_repl(args)
@@ -330,7 +339,7 @@ impl McpExecutor for UnifiedMcpExecutor {
             Box::pin(async move {
                 execute_remote_automation_json(&remote, CommandKind::BrowserUse, "repl_docs", args)
                     .await
-                    .map_err(|e| e.to_string())
+                    .map_err(map_remote_mcp_err)
             })
         } else {
             self.local.execute_repl_docs(args)
@@ -447,6 +456,7 @@ fn repl_mcp_tools_schema() -> Vec<Value> {
                 ("reset", "boolean"),
                 ("close", "boolean"),
                 ("timeout_ms", "integer"),
+                ("include_docs", "boolean"),
                 ("endpoint", "string"),
             ],
             &[],
@@ -489,16 +499,10 @@ fn build_tool_schemas(specs: &[ToolSpec<'_>]) -> Vec<Value> {
                 );
             }
             map.entry("device".to_string()).or_insert_with(|| {
-                json!({
-                    "type": "string",
-                    "description": "Optional target device: omit or 'local' for this machine, or a paired remote device name / client ID prefix from list_devices"
-                })
+                json!({ "type": "string", "description": "Target device ('local' or remote name/id)" })
             });
             map.entry("target".to_string()).or_insert_with(|| {
-                json!({
-                    "type": "string",
-                    "description": "Alias for 'device' to select the local machine ('local') or a paired remote device"
-                })
+                json!({ "type": "string", "description": "Alias for 'device'" })
             });
             let mut input_schema = json!({ "type": "object", "properties": Value::Object(map) });
             if !req.is_empty() {
@@ -520,7 +524,7 @@ fn computer_mcp_tools_schema() -> Vec<Value> {
     const WIN_ACT: &[&str] = &["minimize", "fullscreen", "close"];
 
     build_tool_schemas(&[
-        ("computer_status", "Check Computer Use OS permission readiness (Accessibility, Screen Recording), carrier app, approvals, and abort status.", &[], &[], &[]),
+        ("computer_status", "Check Computer Use OS permission readiness (Accessibility, Screen Recording), carrier app, approvals, and abort status.", &[], &[("verbose", "boolean")], &[]),
         ("computer_apps", "List running desktop applications, optionally including installed applications.", &[], &[("include_installed", "boolean")], &[]),
         ("computer_windows", "List visible desktop windows, optionally filtered by app name.", &[], &[("app", "string")], &[]),
         ("computer_state", "Capture structured Accessibility tree (AX Tree with diff, optional query/depth/node limits, optional document text) and optional PNG screenshot.", &[], &[("app", "string"), ("pid", "integer"), ("disable_diff", "boolean"), ("include_screenshot", "boolean"), ("include_document_text", "boolean"), ("include_snapshot", "boolean"), ("window_id", "integer"), ("query", "string"), ("max_depth", "integer"), ("max_nodes", "integer")], &[]),
@@ -543,7 +547,7 @@ fn computer_mcp_tools_schema() -> Vec<Value> {
         ("computer_drag_start", "Begin a staged mouse drag by pressing and holding at (x, y).", &["x", "y"], &[("x", "number"), ("y", "number"), ("modifiers", "array:string")], &[("coordinate_space", COORD)]),
         ("computer_drag_move", "Continue an active staged mouse drag toward (x, y) with optional step interpolation.", &["x", "y"], &[("x", "number"), ("y", "number"), ("steps", "integer"), ("duration_ms", "integer"), ("modifiers", "array:string")], &[("coordinate_space", COORD)]),
         ("computer_drag_end", "Finish an active staged mouse drag by releasing at (x, y).", &["x", "y"], &[("x", "number"), ("y", "number"), ("modifiers", "array:string")], &[("coordinate_space", COORD)]),
-        ("computer_clipboard_get", "Read current desktop clipboard contents (plain text, HTML, Markdown, and available types).", &[], &[], &[]),
+        ("computer_clipboard_get", "Read current desktop clipboard contents (plain text + types by default; pass include_rich=true for HTML/Markdown).", &[], &[("include_rich", "boolean"), ("max_chars", "integer")], &[]),
         ("computer_clipboard_set", "Write plain text (and optional HTML/Markdown) to the desktop clipboard.", &["text"], &[("text", "string"), ("html", "string"), ("markdown", "string")], &[]),
         ("computer_paste", "Paste plain text, HTML, or Markdown via clipboard while preserving previous multi-type clipboard contents.", &["text"], &[("text", "string"), ("app", "string"), ("html", "string"), ("markdown", "string")], &[]),
         ("computer_batch", "Execute multiple Computer Use operations sequentially in a single round trip.", &["steps"], &[("steps", "array:object"), ("stop_on_error", "boolean")], &[]),
@@ -563,9 +567,10 @@ fn browser_mcp_tools_schema() -> Vec<Value> {
     const STORAGE_ACT: &[&str] = &["get", "set", "remove", "clear"];
     const COLOR_SCHEME: &[&str] = &["light", "dark"];
     const HISTORY_SCOPE: &[&str] = &["tab", "browser", "all"];
+    const EXTRACT_FMT: &[&str] = &["markdown", "text", "both"];
 
     build_tool_schemas(&[
-        ("browser_status", "Check Browser Use CDP connectivity, installed Chromium browsers, and open tab count.", &[], &[], &[]),
+        ("browser_status", "Check Browser Use CDP connectivity, installed Chromium browsers, and open tab count.", &[], &[("verbose", "boolean")], &[]),
         ("browser_launch", "Launch or attach to the Bifrost-managed persistent Chromium browser profile.", &[], &[("url", "string")], &[]),
         ("browser_tabs", "List open browser page tabs, optionally filtered to tabs claimed by the current session.", &[], &[("claimed_only", "boolean")], &[]),
         ("browser_profiles", "Discover local Chromium browser profiles available on the machine.", &[], &[], &[]),
@@ -581,9 +586,9 @@ fn browser_mcp_tools_schema() -> Vec<Value> {
         ("browser_history", "Inspect navigation history for the active/specified tab (scope='tab'), Chromium/Edge browser-wide History DB (scope='browser', no CDP needed), or both (scope='all').", &[], &[("query", "string"), ("limit", "integer"), ("tab_id", "string")], &[("scope", HISTORY_SCOPE)]),
         ("browser_reload", "Reload the active or specified browser tab with optional cache bypass and load wait.", &[], &[("ignore_cache", "boolean"), ("tab_id", "string")], &[("wait_until", WAIT_UNTIL)]),
         ("browser_set_viewport", "Configure or reset viewport width/height, DPR, mobile emulation, and light/dark color scheme.", &[], &[("width", "integer"), ("height", "integer"), ("device_scale_factor", "number"), ("mobile", "boolean"), ("reset", "boolean"), ("tab_id", "string")], &[("color_scheme", COLOR_SCHEME)]),
-        ("browser_print_pdf", "Render the active or specified browser tab to a base64 PDF document.", &[], &[("landscape", "boolean"), ("print_background", "boolean"), ("paper_width", "number"), ("paper_height", "number"), ("tab_id", "string")], &[]),
+        ("browser_print_pdf", "Render the active or specified browser tab to a PDF file (saves to disk and returns path + byte_length to avoid context bloat).", &[], &[("landscape", "boolean"), ("print_background", "boolean"), ("paper_width", "number"), ("paper_height", "number"), ("output", "string"), ("inline_base64", "boolean"), ("tab_id", "string")], &[]),
         ("browser_state", "Capture structured page Accessibility tree (with element_index, bounds, iframe/OOPIF & Shadow DOM traversal, diff, query/depth/node limits) and optional PNG screenshot.", &[], &[("tab_id", "string"), ("disable_diff", "boolean"), ("include_screenshot", "boolean"), ("include_snapshot", "boolean"), ("query", "string"), ("max_depth", "integer"), ("max_nodes", "integer")], &[]),
-        ("browser_extract_content", "Extract clean readable Markdown content (with Readability main-content filtering by default, disable via full_page=true, plus Markdown tables) from the page or a matching CSS selector.", &[], &[("selector", "string"), ("max_chars", "integer"), ("full_page", "boolean"), ("tab_id", "string")], &[]),
+        ("browser_extract_content", "Extract clean readable Markdown content (Readability main-content by default; full_page=true for whole doc; format=markdown|text|both).", &[], &[("selector", "string"), ("max_chars", "integer"), ("full_page", "boolean"), ("tab_id", "string")], &[("format", EXTRACT_FMT)]),
         ("browser_downloads", "Configure download directory and list or wait for disk-verified browser downloads.", &[], &[("download_dir", "string"), ("wait_ms", "integer"), ("tab_id", "string")], &[]),
         ("browser_cookies", "Read, set, or clear browser cookies (clear scopes by name/url/domain, or requires explicit all=true to clear all browser cookies).", &[], &[("name", "string"), ("value", "string"), ("url", "string"), ("domain", "string"), ("all", "boolean"), ("tab_id", "string")], &[("action", COOKIE_ACT)]),
         ("browser_storage", "Inspect, set, remove, or clear localStorage or sessionStorage entries in a browser tab.", &[], &[("key", "string"), ("value", "string"), ("tab_id", "string")], &[("kind", STORAGE_KIND), ("action", STORAGE_ACT)]),
@@ -607,19 +612,110 @@ fn browser_mcp_tools_schema() -> Vec<Value> {
     ])
 }
 
+pub const MAX_MCP_TEXT_BYTES: usize = 32_768;
+
+fn truncate_mcp_text_block(text: String) -> String {
+    if text.len() <= MAX_MCP_TEXT_BYTES {
+        return text;
+    }
+    let total_bytes = text.len();
+    let head_budget = 24_576usize.min(total_bytes);
+    let tail_budget = 6_144usize.min(total_bytes.saturating_sub(head_budget));
+    let mut head_end = head_budget;
+    while head_end > 0 && !text.is_char_boundary(head_end) {
+        head_end -= 1;
+    }
+    let mut tail_start = total_bytes.saturating_sub(tail_budget);
+    while tail_start < total_bytes && !text.is_char_boundary(tail_start) {
+        tail_start += 1;
+    }
+    let omitted = tail_start.saturating_sub(head_end);
+    format!(
+        "{}\n...[truncated {omitted} of {total_bytes} bytes; pass --query/--selector/--max-chars or output path to avoid truncation]...\n{}",
+        &text[..head_end],
+        &text[tail_start..]
+    )
+}
+
+fn offload_mcp_pdf_artifact(
+    obj: &mut serde_json::Map<String, Value>,
+    output_path: Option<&str>,
+    inline_base64: bool,
+) {
+    if inline_base64 {
+        return;
+    }
+    let is_pdf = obj
+        .get("mime_type")
+        .and_then(Value::as_str)
+        .is_some_and(|m| m.eq_ignore_ascii_case("application/pdf"));
+    if !is_pdf {
+        return;
+    }
+    let Some(b64) = obj
+        .get("data_base64")
+        .and_then(Value::as_str)
+        .map(str::to_string)
+    else {
+        return;
+    };
+    use base64::Engine as _;
+    let Ok(raw) = base64::engine::general_purpose::STANDARD.decode(b64.trim()) else {
+        return;
+    };
+    let dest = match output_path.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(p) => std::path::PathBuf::from(p),
+        None => std::env::temp_dir().join(format!("bifrost-pdf-{}.pdf", uuid::Uuid::new_v4())),
+    };
+    if let Some(parent) = dest.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    match std::fs::write(&dest, &raw) {
+        Ok(()) => {
+            obj.remove("data_base64");
+            obj.insert("saved_to".to_string(), json!(dest.display().to_string()));
+            obj.insert("byte_length".to_string(), json!(raw.len()));
+        }
+        Err(e) => {
+            obj.remove("data_base64");
+            obj.insert("byte_length".to_string(), json!(raw.len()));
+            obj.insert(
+                "offload_error".to_string(),
+                json!(format!(
+                    "failed to write PDF to '{}': {e}; pass a writable `output` path or `inline_base64: true`",
+                    dest.display()
+                )),
+            );
+        }
+    }
+}
+
 /// Converts a tool JSON payload into MCP `content` blocks, lifting embedded base64
 /// image screenshots (top-level `data_base64`, `screenshot.data_base64`, and
 /// `images[].data_base64` emitted by `emitImage()` in the JS REPL) into native MCP
-/// `image` blocks so multimodal models see them directly without token bloat.
+/// `image` blocks, offloading PDF base64 payloads to disk, and enforcing compact JSON
+/// with a global 32 KiB text cap so multimodal models stay within token budgets.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn format_mcp_tool_content(value: Value) -> Vec<Value> {
-    format_mcp_tool_content_with_options(value, false)
+    format_mcp_tool_content_with_pdf(value, false, None, false)
 }
 
-pub fn format_mcp_tool_content_with_options(mut value: Value, keep_snapshot: bool) -> Vec<Value> {
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn format_mcp_tool_content_with_options(value: Value, keep_snapshot: bool) -> Vec<Value> {
+    format_mcp_tool_content_with_pdf(value, keep_snapshot, None, false)
+}
+
+pub(crate) fn format_mcp_tool_content_with_pdf(
+    mut value: Value,
+    keep_snapshot: bool,
+    pdf_output_path: Option<&str>,
+    pdf_inline_base64: bool,
+) -> Vec<Value> {
     let mut blocks = Vec::new();
     let mut images: Vec<(String, String)> = Vec::new();
 
     if let Some(obj) = value.as_object_mut() {
+        offload_mcp_pdf_artifact(obj, pdf_output_path, pdf_inline_base64);
         let top_is_image = obj
             .get("mime_type")
             .and_then(Value::as_str)
@@ -686,11 +782,11 @@ pub fn format_mcp_tool_content_with_options(mut value: Value, keep_snapshot: boo
                 obj.remove("snapshot");
             }
         }
-        blocks.push(json!({ "type": "text", "text": ax_text }));
+        blocks.push(json!({ "type": "text", "text": truncate_mcp_text_block(ax_text) }));
     }
 
-    let summary = serde_json::to_string_pretty(&value).unwrap_or_else(|_| "{}".to_string());
-    blocks.push(json!({ "type": "text", "text": summary }));
+    let summary = serde_json::to_string(&value).unwrap_or_else(|_| "{}".to_string());
+    blocks.push(json!({ "type": "text", "text": truncate_mcp_text_block(summary) }));
 
     for (mime, data) in images {
         blocks.push(json!({
@@ -717,6 +813,11 @@ pub(crate) fn extract_device_override(arguments: &mut Value) -> Option<String> {
 }
 
 pub fn enrich_mcp_error_guidance(tool_name: &str, err: String) -> String {
+    if let Some(structured) =
+        bifrost_automation::error::StructuredAutomationError::from_json_str(&err)
+    {
+        return structured.to_compact_json();
+    }
     if err.contains("Next step:") {
         return err;
     }
@@ -860,26 +961,39 @@ pub async fn handle_mcp_request_with_mode(
                 .get("include_snapshot")
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
+            let pdf_output = arguments
+                .get("output")
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            let pdf_inline = arguments
+                .get("inline_base64")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
             match result {
-                Ok(val) => Some(json!({
-                    "jsonrpc": "2.0",
-                    "id": id,
-                    "result": {
-                        "content": if keep_snapshot {
-                            format_mcp_tool_content_with_options(val, true)
-                        } else {
-                            format_mcp_tool_content(val)
-                        },
-                        "isError": false
-                    }
-                })),
+                Ok(val) => {
+                    let is_batch_failure = matches!(name, "computer_batch" | "browser_batch")
+                        && val.get("ok").and_then(Value::as_bool) == Some(false);
+                    Some(json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {
+                            "content": format_mcp_tool_content_with_pdf(
+                                val,
+                                keep_snapshot,
+                                pdf_output.as_deref(),
+                                pdf_inline,
+                            ),
+                            "isError": is_batch_failure
+                        }
+                    }))
+                }
                 Err(err) => {
                     let enriched = enrich_mcp_error_guidance(name, err);
                     Some(json!({
                         "jsonrpc": "2.0",
                         "id": id,
                         "result": {
-                            "content": [{ "type": "text", "text": enriched }],
+                            "content": [{ "type": "text", "text": truncate_mcp_text_block(enriched) }],
                             "isError": true
                         }
                     }))

@@ -176,6 +176,15 @@ pub(crate) const BOOTSTRAP_JS: &str = r#"
       if (parsed.__bifrost_err_kind) {
         err.code = parsed.__bifrost_err_kind;
       }
+      if (parsed.__bifrost_err_code) {
+        err.error_code = parsed.__bifrost_err_code;
+      }
+      if (parsed.__bifrost_err_hint) {
+        err.hint = parsed.__bifrost_err_hint;
+      }
+      if (parsed.__bifrost_err_details !== undefined && parsed.__bifrost_err_details !== null) {
+        err.details = parsed.__bifrost_err_details;
+      }
       throw err;
     }
     return parsed;

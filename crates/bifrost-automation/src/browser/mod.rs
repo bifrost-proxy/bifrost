@@ -3,7 +3,10 @@ pub mod cdp_actions;
 pub(crate) mod cdp_ax;
 pub mod cdp_content;
 pub(crate) mod cdp_dom;
+pub(crate) mod cdp_events;
 pub mod cdp_extra;
+pub(crate) mod cdp_forms;
+pub(crate) mod cdp_observability;
 pub mod discovery;
 pub mod extension;
 
@@ -42,8 +45,8 @@ use crate::browser::cdp_extra::{ResolvedElementRef, DEFAULT_HISTORY_LIMIT};
 use crate::browser::discovery::{
     build_managed_launch_args, detect_codex_extension_host, detect_installed_browsers,
     discover_browser_profiles, discover_devtools_active_ports, normalize_cdp_endpoint,
-    parse_history_scope, query_browser_history, select_browser_executable, CdpHttpClient,
-    CdpTargetInfo, DevToolsActivePortInfo, InstalledBrowser,
+    parse_history_scope, select_browser_executable, CdpHttpClient, CdpTargetInfo,
+    DevToolsActivePortInfo, InstalledBrowser,
 };
 use crate::browser::extension::{
     annotate_codex_dialog_error, is_codex_close_race_error, is_codex_dialog_cleanup_error,
@@ -499,10 +502,21 @@ impl BrowserService {
 
         if op == "status" {
             let override_ep = args.get("endpoint").and_then(Value::as_str);
-            return Ok(serde_json::to_value(
-                self.status_for_endpoint(config, data_dir, override_ep)
-                    .await,
-            )?);
+            let verbose = args
+                .get("verbose")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let report = self
+                .status_for_endpoint(config, data_dir, override_ep)
+                .await;
+            let mut claimed: Vec<String> = self.claimed_tabs.read().iter().cloned().collect();
+            claimed.sort();
+            return cdp_observability::build_compact_browser_status(
+                &report,
+                &claimed,
+                config.browser_use.headless,
+                verbose,
+            );
         }
 
         if !config.browser_use.enabled {
@@ -523,43 +537,16 @@ impl BrowserService {
                     .filter(|&v| v > 0)
                     .unwrap_or(DEFAULT_HISTORY_LIMIT);
                 let query = args.get("query").and_then(Value::as_str);
-                return Ok(json!({
+                let (entries, warnings) =
+                    crate::browser::discovery::query_browser_history_with_warnings(query, limit);
+                let mut out = json!({
                     "scope": "browser",
-                    "browser_history": query_browser_history(query, limit),
-                }));
-            }
-            "claim_tab" => {
-                let tab_id = args
-                    .get("tab_id")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .ok_or_else(|| {
-                        AutomationError::InvalidArgument(
-                            "claim_tab requires non-empty 'tab_id'".to_string(),
-                        )
-                    })?;
-                let use_extension = args
-                    .get("endpoint")
-                    .and_then(Value::as_str)
-                    .map(|s| s.trim().starts_with(EXTENSION_ENDPOINT_PREFIX))
-                    .unwrap_or_else(|| config.browser_use.cdp_endpoint.is_none());
-                if use_extension {
-                    if let Some(client) = ExtensionBridgeClient::load_from(data_dir) {
-                        if client.mode == BridgeProtocolMode::CodexCompat && client.ping().await {
-                            let numeric_id: i64 = tab_id.parse().map_err(|_| {
-                                AutomationError::InvalidArgument(format!(
-                                    "invalid extension tab_id '{tab_id}'"
-                                ))
-                            })?;
-                            client
-                                .call("claimUserTab", json!({ "tabId": numeric_id }))
-                                .await?;
-                        }
-                    }
+                    "browser_history": entries,
+                });
+                if !warnings.is_empty() {
+                    out["warnings"] = json!(warnings);
                 }
-                self.claimed_tabs.write().insert(tab_id.to_string());
-                return Ok(json!({ "tab_id": tab_id, "claimed": true }));
+                return Ok(out);
             }
             "release_tab" => {
                 let tab_id = args
@@ -589,6 +576,43 @@ impl BrowserService {
         debug!(op = %op, endpoint = %endpoint, "executing browser use operation");
 
         match op {
+            "claim_tab" => {
+                let tab_id = args
+                    .get("tab_id")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        AutomationError::InvalidArgument(
+                            "claim_tab requires non-empty 'tab_id'".to_string(),
+                        )
+                    })?;
+                let tabs = self.list_tabs_any(&endpoint, data_dir).await?;
+                let matched_tab = tabs.into_iter().find(|t| t.id == tab_id).ok_or_else(|| {
+                    AutomationError::NotFound(format!("tab '{tab_id}' not found"))
+                })?;
+                if endpoint.starts_with(EXTENSION_ENDPOINT_PREFIX) {
+                    if let Some(client) = ExtensionBridgeClient::load_from(data_dir) {
+                        if client.mode == BridgeProtocolMode::CodexCompat && client.ping().await {
+                            let numeric_id: i64 = tab_id.parse().map_err(|_| {
+                                AutomationError::InvalidArgument(format!(
+                                    "invalid extension tab_id '{tab_id}'"
+                                ))
+                            })?;
+                            client
+                                .call("claimUserTab", json!({ "tabId": numeric_id }))
+                                .await?;
+                        }
+                    }
+                }
+                self.claimed_tabs.write().insert(tab_id.to_string());
+                Ok(json!({
+                    "tab_id": tab_id,
+                    "url": matched_tab.url,
+                    "title": matched_tab.title,
+                    "claimed": true,
+                }))
+            }
             "launch" => {
                 let url = args.get("url").and_then(Value::as_str);
                 Box::pin(self.launch_managed_browser(config, data_dir, proxy_port, url)).await
@@ -635,10 +659,11 @@ impl BrowserService {
                 let tab_id = args.get("tab_id").and_then(Value::as_str).ok_or_else(|| {
                     AutomationError::InvalidArgument("close_tab requires 'tab_id'".to_string())
                 })?;
+                let closed = self.close_tab_any(&endpoint, data_dir, tab_id).await?;
                 self.claimed_tabs.write().remove(tab_id);
                 self.tab_snapshots.write().remove(tab_id);
                 self.remove_tab_sessions(&endpoint, tab_id).await;
-                self.close_tab_any(&endpoint, data_dir, tab_id).await
+                Ok(closed)
             }
             "finalize_tabs" => Box::pin(self.exec_finalize_tabs(&endpoint, data_dir)).await,
             "state" => Box::pin(self.exec_state(&endpoint, data_dir, args, config)).await,
@@ -814,7 +839,7 @@ impl BrowserService {
         };
 
         let include_snapshot = args.get("include_snapshot").and_then(Value::as_bool);
-        let emit_snapshot = include_snapshot.unwrap_or(!is_diff);
+        let emit_snapshot = include_snapshot.unwrap_or(false);
         let mut payload = json!({
             "tab_id": target.id,
             "title": target.title,
@@ -825,8 +850,28 @@ impl BrowserService {
             "focused_element": view_snapshot.focused_element,
             "pending_dialog": pending_dialog,
             "console_error_count": console_error_count,
-            "screenshot": screenshot,
         });
+        if let Some(shot) = screenshot {
+            payload["screenshot"] = serde_json::to_value(shot)?;
+        }
+        if view_snapshot.truncated {
+            payload["truncated"] = json!(true);
+            if let Some(ref reason) = view_snapshot.truncated_reason {
+                payload["truncated_reason"] = json!(reason);
+            }
+            if let Some(omitted) = view_snapshot.omitted_nodes {
+                payload["omitted_nodes"] = json!(omitted);
+            }
+            payload["hint"] = json!(
+                "AX tree was truncated; pass --query, --max-depth, or --max-nodes to narrow scope."
+            );
+        }
+        if let Some(bo) = view_snapshot.bounds_omitted {
+            payload["bounds_omitted"] = json!(bo);
+        }
+        if !view_snapshot.skipped_frames.is_empty() {
+            payload["skipped_frames"] = json!(view_snapshot.skipped_frames);
+        }
         if emit_snapshot {
             payload["snapshot"] = serde_json::to_value(view_snapshot)?;
         }

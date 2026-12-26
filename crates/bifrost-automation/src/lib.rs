@@ -3,8 +3,11 @@ pub mod ax;
 pub mod browser;
 pub mod computer;
 pub mod config;
+pub mod error;
 pub mod keymap;
 pub mod local_host;
+#[cfg(test)]
+mod observability_tests;
 pub mod permissions;
 pub mod policy;
 pub mod repl;

@@ -116,6 +116,9 @@ fn owned_ax_ref_and_walk_ax_deduplicate_cyclic_elements() {
         elements: Vec::new(),
         handles: Vec::new(),
         visited: HashSet::new(),
+        truncated_by_nodes: false,
+        truncated_by_depth: false,
+        omitted_nodes: 0,
     };
     walk_ax(std::ptr::null_mut(), 0, &mut walk_state);
     assert!(walk_state.elements.is_empty());

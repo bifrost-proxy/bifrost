@@ -261,6 +261,28 @@
   - macOS 下安装流程创建并签名 `Bifrost Computer Use.app` 载体包（解耦终端 TCC 身份并支持全屏发光接管边框与虚拟光标）；Admin API 错误方法返回 HTTP 405。
   - WebUI `AutomationPanel` 与 `AutomationOnboardingModal` 在亮/暗双主题下均使用 Ant Design token 渲染，状态标签对比度清晰，点击 `Install & Launch Helper App` 后完成安装启动并自动刷新状态。
 
+### TC-RCB-17：CUA/BUA/REPL/MCP 异常保真度、反黑箱状态透出与紧凑 Token 契约回归验证
+- **操作步骤**：
+  1. **CUA 防吞错与紧凑状态**：
+     - 执行 `bifrost computer status` 与 `bifrost computer status --verbose`，对比响应体积（默认紧凑视图不含 `local_agents` 与重复审批数组）。
+     - 执行 `bifrost computer state --app NonExistentAppXYZ999` 与 `bifrost computer window-manage --window-id 99999999 --focus`，确认返回非零退出码与结构化 JSON 错误（`APP_NOT_FOUND` / `WINDOW_NOT_FOUND` / `SCREEN_LOCKED`），不回退前台窗口。
+     - 执行 `bifrost computer batch --steps '[{"command":"status"},{"command":"activate","args":{"app":"NonExistentAppXYZ999"}},{"command":"apps"}]'`，验证非零退出码、stderr 返回 `BATCH_PARTIAL_FAILURE` 且 stdout 包含 `failed_index: 1`、`completed: 1`、`skipped_indices: [2]`。
+  2. **BUA 反黑箱、防吞错与故障诊断**：
+     - 在隔离 Chrome 与本地测试页上验证：
+       - `bifrost browser --endpoint $EP status` 默认紧凑视图（含 `headless`，不含商店 URL/`local_agents`）。
+       - `navigate` 重定向页返回最终 `url`、`redirected_from` 与 `title`。
+       - `state` 默认省略冗长 `snapshot`（`--include-snapshot` 按需返回）；`extract-content` 默认仅返回 `markdown` 且过滤 `display:none` 隐藏文本（`--format text|both` 按需切换）。
+       - `scroll --selector "#does-not-exist"` 返回 `ELEMENT_NOT_FOUND`（exit 4）；合法滚动返回 `scroll_x`/`scroll_y`/`at_top`/`at_bottom`。
+       - `click --selector "#occluded-btn"` 返回 `ELEMENT_OCCLUDED` + `occluded_by` + `--force` 自救提示；`type-text --selector "#disabled-input"` 返回 `ELEMENT_DISABLED`；`claim-tab nonexistent` 返回 `TAB_NOT_FOUND`；跨域 iframe 未命中时在 `details.cross_origin_iframes` 显式透出。
+       - `wait-for --selector "#hidden-div" --timeout-ms 400` 返回 `WAIT_TIMEOUT`（exit 5）并注明 `selector_found: true, selector_visible: false`；`wait-for-response` 超时返回 `RESPONSE_TIMEOUT` 与 `recent_requests`。
+       - `screenshot --output ...` 返回 `coordinate_space: "css_viewport"`、`device_pixel_ratio`、`logical_width`/`logical_height`；`eval` 抛错返回紧凑 `JS_EVAL_ERROR`（无 `objectId`/`scriptId`）；`batch` 中途失败返回非零退出码且 `completed` 仅计成功步。
+  3. **REPL 与 MCP 保真度及 Token 护栏**：
+     - `bifrost repl --code "browser.tabs().tabs.length"` 首轮默认不注入 `api_docs`（传 `--include-docs` 按需注入）；运行时异常返回 `REPL_RUNTIME_ERROR` 并保留最多 10 条前置 `logs` 与最多 5 帧 `stack`；语法错返回 `REPL_SYNTAX_ERROR`（exit 2）。
+     - 通过 MCP stdio 调用 `browser_print_pdf` 验证 PDF 自动落盘仅返回 `saved_to` + `byte_length`（不再把 raw Base64 塞入文本块）；调用失败的 `browser_batch` 验证 `isError: true`；对点击后自移除元素复用旧 `element_index` 验证返回 `STALE_ELEMENT_REF` 与重刷 `state` 引导。
+- **预期结果**：
+  - 全部 25+ 组故障注入与黑箱探测用例 100% 通过；所有 CLI/MCP/Admin/Relay 错误均以紧凑结构化 JSON 透传（含稳定 `error_code` 与 `hint`，无 `Error: Config error:` 双重包装），且单轮会话回包 Token 较改造前大幅瘦身。
+
+
 ### TC-RCB-17：macOS Automation / Accessibility TCC 实时探测、Helper 权限状态暴露与 WebUI 授权后自动刷新回归
 - **原 Bug 复现背景**：
   - `probe_permissions()` 此前对 macOS `automation` 固定返回 `PermissionState::Unknown`，即使用户已授权也持续展示黄色 `Check` 徽章。

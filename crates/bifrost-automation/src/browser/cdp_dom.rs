@@ -4,6 +4,7 @@
 /// `contentDocument` trees (safely ignoring cross-origin `SecurityError`).
 pub(crate) const DEEP_QUERY_SELECTOR_JS: &str = r#"function querySelectorDeep(root, sel) {
   if (!root || typeof root.querySelector !== 'function') return null;
+  querySelectorDeep.lastSkippedCrossOriginFrames = 0;
   const direct = root.querySelector(sel);
   if (direct) return direct;
   const queue = [];
@@ -27,7 +28,10 @@ pub(crate) const DEEP_QUERY_SELECTOR_JS: &str = r#"function querySelectorDeep(ro
         try {
           const doc = el.contentDocument;
           if (doc) enqueue(doc);
-        } catch (_) {}
+          else querySelectorDeep.lastSkippedCrossOriginFrames++;
+        } catch (_) {
+          querySelectorDeep.lastSkippedCrossOriginFrames++;
+        }
       }
     }
   };
@@ -299,6 +303,7 @@ pub(crate) const ACTIONABILITY_FN_JS: &str = r#"function() {
   const cx = x + r.width / 2;
   const cy = y + r.height / 2;
   let occluded = false;
+  let occludedBy = null;
   if (doc && typeof doc.elementFromPoint === 'function') {
     const hit = doc.elementFromPoint(cx, cy);
     if (hit && hit !== el && !(el.contains && el.contains(hit)) && !(hit.contains && hit.contains(el))) {
@@ -325,6 +330,15 @@ pub(crate) const ACTIONABILITY_FN_JS: &str = r#"function() {
         }
       }
       occluded = !sameShadow;
+      if (occluded) {
+        const ht = (hit.tagName || '').toLowerCase();
+        const hid = hit.id ? ('#' + hit.id) : '';
+        const hcls = typeof hit.className === 'string' && hit.className.trim()
+          ? ('.' + hit.className.trim().split(/\s+/).slice(0, 2).join('.'))
+          : '';
+        const htxt = ((hit.innerText || hit.textContent || '').replace(/\s+/g, ' ').trim()).slice(0, 32);
+        occludedBy = ht + hid + hcls + (htxt ? (' "' + htxt + '"') : '');
+      }
     }
   }
   return {
@@ -332,7 +346,8 @@ pub(crate) const ACTIONABILITY_FN_JS: &str = r#"function() {
     ready: !occluded,
     found: true,
     occluded,
-    reason: occluded ? 'element is occluded by another element' : '',
+    occluded_by: occludedBy,
+    reason: occluded ? (occludedBy ? ('element is occluded by ' + occludedBy) : 'element is occluded by another element') : '',
     cx,
     cy,
     x,
@@ -372,11 +387,32 @@ pub(crate) const READ_SCROLL_POS_AT_POINT_JS: &str = r#"function(px, py) {
       ((el.scrollHeight > el.clientHeight) && st && /(auto|scroll|overlay)/.test(st.overflowY || '')) ||
       ((el.scrollWidth > el.clientWidth) && st && /(auto|scroll|overlay)/.test(st.overflowX || ''))
     ) {
-      return { scroll_pos_x: el.scrollLeft, scroll_pos_y: el.scrollTop };
+      const maxX = Math.max(0, el.scrollWidth - el.clientWidth);
+      const maxY = Math.max(0, el.scrollHeight - el.clientHeight);
+      return {
+        scroll_pos_x: el.scrollLeft,
+        scroll_pos_y: el.scrollTop,
+        max_scroll_x: maxX,
+        max_scroll_y: maxY,
+        at_top: el.scrollTop <= 1,
+        at_bottom: el.scrollTop >= maxY - 1,
+      };
     }
     el = el.parentElement;
   }
-  return { scroll_pos_x: window.scrollX || 0, scroll_pos_y: window.scrollY || 0 };
+  const se = document.scrollingElement || document.documentElement || document.body;
+  const sx = window.scrollX || (se ? se.scrollLeft : 0) || 0;
+  const sy = window.scrollY || (se ? se.scrollTop : 0) || 0;
+  const maxX = se ? Math.max(0, (se.scrollWidth || 0) - (window.innerWidth || se.clientWidth || 0)) : 0;
+  const maxY = se ? Math.max(0, (se.scrollHeight || 0) - (window.innerHeight || se.clientHeight || 0)) : 0;
+  return {
+    scroll_pos_x: sx,
+    scroll_pos_y: sy,
+    max_scroll_x: maxX,
+    max_scroll_y: maxY,
+    at_top: sy <= 1,
+    at_bottom: sy >= maxY - 1,
+  };
 }"#;
 
 pub(crate) const WAIT_FOR_SELECTOR_VISIBLE_JS: &str = r#"function(sel) {

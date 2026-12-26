@@ -521,11 +521,20 @@ pub fn encode_helper_error(err: &AutomationError) -> String {
         AutomationError::InvalidArgument(m) => format!("invalid_argument:{m}"),
         AutomationError::NotFound(m) => format!("not_found:{m}"),
         AutomationError::Unsupported(m) => format!("unsupported:{m}"),
-        other => other.to_string(),
+        AutomationError::BrowserCdp(m) => format!("browser_cdp:{m}"),
+        AutomationError::Io(e) => format!("io:{e}"),
+        AutomationError::Json(e) => format!("json:{e}"),
+        AutomationError::Structured(s) => format!("structured:{}", s.to_compact_json()),
+        AutomationError::ComputerUse(m) => m.clone(),
     }
 }
 
 pub fn decode_helper_error(raw: &str) -> AutomationError {
+    if let Some(json_str) = raw.strip_prefix("structured:") {
+        if let Some(parsed) = crate::error::StructuredAutomationError::from_json_str(json_str) {
+            return AutomationError::from_structured(parsed);
+        }
+    }
     if let Some(m) = raw.strip_prefix("permission_denied:") {
         AutomationError::PermissionDenied(m.to_string())
     } else if let Some(m) = raw.strip_prefix("policy_denied:") {
@@ -538,6 +547,12 @@ pub fn decode_helper_error(raw: &str) -> AutomationError {
         AutomationError::NotFound(m.to_string())
     } else if let Some(m) = raw.strip_prefix("unsupported:") {
         AutomationError::Unsupported(m.to_string())
+    } else if let Some(m) = raw.strip_prefix("browser_cdp:") {
+        AutomationError::BrowserCdp(m.to_string())
+    } else if let Some(m) = raw.strip_prefix("io:") {
+        AutomationError::Io(std::io::Error::other(m))
+    } else if let Some(m) = raw.strip_prefix("json:") {
+        AutomationError::InvalidArgument(format!("json error: {m}"))
     } else {
         AutomationError::ComputerUse(raw.to_string())
     }
@@ -1231,7 +1246,7 @@ mod tests {
         let status = svc
             .execute_command(
                 "status",
-                &json!({}),
+                &json!({ "verbose": true }),
                 AutomationScope::Observe,
                 &AutomationConfig::default(),
             )

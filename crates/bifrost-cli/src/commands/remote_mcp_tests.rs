@@ -504,10 +504,13 @@ async fn mcp_protocol_initialize_list_call_and_image_blocks() {
     .await
     .unwrap();
     assert_eq!(devices_call["result"]["isError"], false);
-    assert!(devices_call["result"]["content"][0]["text"]
-        .as_str()
-        .unwrap()
-        .contains("\"default_target\": \"local\""));
+    let devices_json: Value = serde_json::from_str(
+        devices_call["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap(),
+    )
+    .expect("compact json");
+    assert_eq!(devices_json["default_target"], "local");
 
     let call = handle_mcp_request(
         &json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"computer_status","arguments":{}}}),
@@ -909,10 +912,13 @@ async fn mcp_repl_mode_cross_device_routing_and_self_healing_errors() {
     .await
     .unwrap();
     assert_eq!(unified_devices["result"]["isError"], false);
-    assert!(unified_devices["result"]["content"][0]["text"]
-        .as_str()
-        .unwrap()
-        .contains("\"default_target\": \"remote-box\""));
+    let unified_json: Value = serde_json::from_str(
+        unified_devices["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap(),
+    )
+    .expect("compact json");
+    assert_eq!(unified_json["default_target"], "remote-box");
 
     // Exercise UnifiedMcpExecutor direct trait methods (local & remote branches) + default McpExecutor methods.
     let unified_local = UnifiedMcpExecutor::new(
@@ -1102,4 +1108,153 @@ fn bug11_bug13_bug17_mcp_schemas_expose_selector_and_locked_screen_guidance_is_a
         !locked.contains("--install-helper"),
         "locked screen guidance must not suggest installing helper: {locked}"
     );
+}
+
+#[tokio::test]
+async fn mcp_observability_pdf_offload_32kb_cap_batch_is_error_and_structured_errors() {
+    use base64::Engine as _;
+
+    // 1. PDF base64 is offloaded to disk by default (OBS-P0-09), keeping MCP text tiny!
+    let dir = tempdir().unwrap();
+    let pdf_out = dir.path().join("out.pdf");
+    let raw_pdf = b"%PDF-1.4\nhello pdf bytes\n%%EOF";
+    let b64 = base64::engine::general_purpose::STANDARD.encode(raw_pdf);
+    let blocks = format_mcp_tool_content_with_pdf(
+        json!({
+            "tab_id": "t1",
+            "mime_type": "application/pdf",
+            "data_base64": b64,
+            "byte_length": raw_pdf.len(),
+        }),
+        false,
+        Some(pdf_out.to_str().unwrap()),
+        false,
+    );
+    assert_eq!(blocks.len(), 1);
+    let txt = blocks[0]["text"].as_str().unwrap();
+    assert!(
+        !txt.contains("data_base64"),
+        "must not dump PDF base64 into MCP text"
+    );
+    let parsed: Value = serde_json::from_str(txt).unwrap();
+    assert_eq!(parsed["saved_to"], pdf_out.display().to_string());
+    assert_eq!(parsed["byte_length"], raw_pdf.len());
+    assert_eq!(std::fs::read(&pdf_out).unwrap(), raw_pdf);
+
+    // 2. Global 32 KiB text cap truncates oversized payloads with explicit hint (OBS-P0-09).
+    let huge = "x".repeat(60_000);
+    let cap_blocks = format_mcp_tool_content(json!({ "result": huge }));
+    let cap_txt = cap_blocks[0]["text"].as_str().unwrap();
+    assert!(cap_txt.len() <= MAX_MCP_TEXT_BYTES + 256);
+    assert!(cap_txt.contains("truncated"));
+
+    // 3. Batch partial failure (`ok: false`) sets MCP `isError: true` (OBS-P0-05).
+    struct BatchFailExec;
+    impl McpExecutor for BatchFailExec {
+        fn execute_computer<'a>(&'a self, _: &'a str, _: &'a Value) -> McpExecFuture<'a> {
+            Box::pin(async {
+                Ok(json!({
+                    "ok": false,
+                    "total": 2,
+                    "completed": 1,
+                    "failed_index": 1,
+                    "results": [{"index": 0, "ok": true}, {"index": 1, "ok": false, "error_code": "APP_NOT_FOUND"}]
+                }))
+            })
+        }
+        fn execute_browser<'a>(&'a self, _: &'a str, _: &'a Value) -> McpExecFuture<'a> {
+            Box::pin(async {
+                Ok(
+                    json!({ "ok": false, "total": 2, "completed": 0, "failed_index": 0, "skipped_indices": [1], "results": [] }),
+                )
+            })
+        }
+        fn execute_repl<'a>(&'a self, _: &'a Value) -> McpExecFuture<'a> {
+            Box::pin(async { Ok(json!({})) })
+        }
+        fn execute_repl_docs<'a>(&'a self, _: &'a Value) -> McpExecFuture<'a> {
+            Box::pin(async { Ok(json!({})) })
+        }
+    }
+
+    let c_batch = handle_mcp_request(
+        &json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"computer_batch","arguments":{"steps":[]}}}),
+        &BatchFailExec,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(c_batch["result"]["isError"], true);
+
+    let b_batch = handle_mcp_request(
+        &json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"browser_batch","arguments":{"steps":[]}}}),
+        &BatchFailExec,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(b_batch["result"]["isError"], true);
+
+    // 4. Structured error JSON passes through enrich_mcp_error_guidance losslessly (OBS-P0-07).
+    let local_exec = LocalMcpExecutor(AutomationManager::new(dir.path().to_path_buf(), None));
+    let err_call = handle_mcp_request(
+        &json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"automation_repl","arguments":{"code":"const x = ;"}}}),
+        &local_exec,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(err_call["result"]["isError"], true);
+    let err_text = err_call["result"]["content"][0]["text"].as_str().unwrap();
+    let err_s = bifrost_automation::error::StructuredAutomationError::from_json_str(err_text)
+        .expect("structured JSON error");
+    assert_eq!(err_s.error_code, "REPL_SYNTAX_ERROR");
+    assert!(err_s.hint.is_some());
+
+    // 5. PDF offload edge cases: inline_base64=true, invalid base64, unwritable output path,
+    // and multi-byte UTF-8 boundary truncation (OBS-P0-09).
+    let sample_pdf_b64 = base64::engine::general_purpose::STANDARD.encode(b"%PDF-1.4\n%%EOF\n");
+    let inline_blocks = format_mcp_tool_content_with_pdf(
+        json!({ "mime_type": "application/pdf", "data_base64": sample_pdf_b64 }),
+        false,
+        None,
+        true,
+    );
+    assert!(inline_blocks[0]["text"]
+        .as_str()
+        .unwrap()
+        .contains(&sample_pdf_b64));
+
+    let bad_b64_blocks = format_mcp_tool_content_with_pdf(
+        json!({ "mime_type": "application/pdf", "data_base64": "!!!not-base64!!!" }),
+        false,
+        None,
+        false,
+    );
+    assert!(bad_b64_blocks[0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("not-base64"));
+
+    // Directory path cannot be written as a file -> surfaces offload_error and strips base64.
+    let dir_path_str = dir.path().to_string_lossy().to_string();
+    let err_offload_blocks = format_mcp_tool_content_with_pdf(
+        json!({ "mime_type": "application/pdf", "data_base64": sample_pdf_b64 }),
+        false,
+        Some(&dir_path_str),
+        false,
+    );
+    let err_offload_json: Value =
+        serde_json::from_str(err_offload_blocks[0]["text"].as_str().unwrap()).unwrap();
+    assert!(err_offload_json.get("data_base64").is_none());
+    assert!(err_offload_json["offload_error"]
+        .as_str()
+        .unwrap()
+        .contains("failed to write PDF"));
+
+    let multibyte = "中文测试字符".repeat(5_000);
+    let mb_blocks = format_mcp_tool_content(json!({ "text": multibyte }));
+    let mb_text = mb_blocks[0]["text"].as_str().unwrap();
+    assert!(mb_text.len() <= MAX_MCP_TEXT_BYTES + 256);
+    assert!(mb_text.contains("...[truncated"));
 }

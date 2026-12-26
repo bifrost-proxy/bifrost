@@ -271,9 +271,12 @@ async fn browser_service_pooled_sessions_events_and_all_bua_commands() {
     let tabs = obs("tabs", json!({})).await.unwrap();
     assert_eq!(tabs["tabs"][0]["id"], "tab-1");
 
-    let state = obs("state", json!({"include_screenshot": true}))
-        .await
-        .unwrap();
+    let state = obs(
+        "state",
+        json!({"include_screenshot": true, "include_snapshot": true}),
+    )
+    .await
+    .unwrap();
     assert_eq!(state["is_diff"], false);
     assert_eq!(state["element_count"], 4);
     assert_eq!(state["focused_element"], 2);
@@ -283,9 +286,12 @@ async fn browser_service_pooled_sessions_events_and_all_bua_commands() {
     assert_eq!(state["screenshot"]["width"], 800);
     assert_eq!(state["screenshot"]["height"], 600);
 
-    let queried = obs("state", json!({"query": "iframe submit"}))
-        .await
-        .unwrap();
+    let queried = obs(
+        "state",
+        json!({"query": "iframe submit", "include_snapshot": true}),
+    )
+    .await
+    .unwrap();
     assert_eq!(queried["element_count"], 1);
     assert_eq!(queried["snapshot"]["elements"][0]["index"], 4);
 

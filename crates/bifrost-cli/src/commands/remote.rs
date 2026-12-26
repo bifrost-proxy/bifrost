@@ -3292,6 +3292,9 @@ pub(crate) async fn execute_remote_automation_json(
                     .filter(|s| !s.is_empty())
             })
             .unwrap_or("remote automation command failed");
+        if bifrost_automation::error::StructuredAutomationError::from_json_str(detail).is_some() {
+            return Err(BifrostError::Config(detail.to_string()));
+        }
         return Err(BifrostError::Config(format!(
             "remote {prefix}.{op} failed (exit {}): {detail}",
             result.exit_code

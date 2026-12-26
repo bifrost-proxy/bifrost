@@ -139,6 +139,9 @@ pub struct LocalReplArgs {
     /// Return on-demand API documentation instead of evaluating code
     #[arg(long, value_parser = ["all", "computer", "browser", "examples"])]
     pub docs: Option<String>,
+    /// Include inline API docs alongside eval output
+    #[arg(long)]
+    pub include_docs: bool,
     /// Optional explicit CDP HTTP endpoint override (e.g. http://127.0.0.1:9222)
     #[arg(long)]
     pub endpoint: Option<String>,
@@ -155,6 +158,7 @@ impl From<&LocalReplArgs> for RemoteReplArgs {
             close: args.close,
             timeout_ms: args.timeout_ms,
             docs: args.docs.clone(),
+            include_docs: args.include_docs,
             endpoint: args.endpoint.clone(),
         }
     }
@@ -186,6 +190,9 @@ pub struct RemoteReplArgs {
     /// Return on-demand API documentation instead of evaluating code
     #[arg(long, value_parser = ["all", "computer", "browser", "examples"])]
     pub docs: Option<String>,
+    /// Include inline API docs alongside eval output
+    #[arg(long)]
+    pub include_docs: bool,
     /// Optional explicit CDP HTTP endpoint override (e.g. http://127.0.0.1:9222)
     #[arg(long)]
     pub endpoint: Option<String>,
@@ -528,7 +535,11 @@ pub struct ComputerPasteArgs {
 #[derive(Subcommand, Clone, Debug)]
 pub enum RemoteComputerAction {
     /// Check Computer Use readiness, OS permissions, and abort status
-    Status,
+    Status {
+        /// Include verbose diagnostics (full permission guidance, local agents, helper details)
+        #[arg(long)]
+        verbose: bool,
+    },
     /// List visible (and optionally installed) desktop applications
     Apps {
         /// Include installed applications in addition to running apps
@@ -884,6 +895,9 @@ pub struct BrowserExtractContentArgs {
     /// Extract full page content instead of Readability main-content filtering
     #[arg(long)]
     pub full_page: bool,
+    /// Output format: markdown (default) | text | both
+    #[arg(long, value_parser = ["markdown", "text", "both"])]
+    pub format: Option<String>,
     #[arg(long)]
     pub tab_id: Option<String>,
 }
@@ -989,7 +1003,11 @@ pub struct BrowserStorageArgs {
 #[derive(Subcommand, Clone, Debug)]
 pub enum RemoteBrowserAction {
     /// Check Browser Use CDP connectivity, installed browsers, and tab count
-    Status,
+    Status {
+        /// Include verbose diagnostics (installed browsers, store URLs, local agents)
+        #[arg(long)]
+        verbose: bool,
+    },
     /// Launch or attach to the Bifrost-managed persistent browser profile
     Launch {
         #[arg(long)]

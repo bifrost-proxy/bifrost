@@ -1,9 +1,8 @@
 use std::collections::{HashMap, VecDeque};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 use futures_util::{SinkExt, StreamExt};
-use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tokio::net::TcpStream;
 use tokio_tungstenite::{connect_async, tungstenite::Message, MaybeTlsStream, WebSocketStream};
@@ -14,12 +13,16 @@ pub(crate) use crate::browser::cdp_dom::{
     DEEP_ELEMENT_FROM_POINT_JS, DOM_CLICK_ELEMENT_JS, READ_SCROLL_POS_AT_POINT_JS,
     SCROLL_DOM_AT_POINT_JS,
 };
+pub(crate) use crate::browser::cdp_events::CdpEventStore;
+pub use crate::browser::cdp_events::{
+    normalize_console_level, ConsoleEvent, DialogEvent, DownloadEvent, NetworkResponseEvent,
+    OopifSessionInfo, MAX_EVENT_BUFFER,
+};
 use crate::browser::extension::ExtensionBridgeClient;
 use crate::computer::{MouseButton, ScreenshotOutput};
 use crate::config::{AutomationError, Result};
 use crate::keymap::KeyChord;
 
-pub const MAX_EVENT_BUFFER: usize = 200;
 const DEFAULT_NAVIGATE_TIMEOUT_MS: u64 = 15_000;
 const MIN_NAVIGATE_TIMEOUT_MS: u64 = 500;
 const MAX_NAVIGATE_TIMEOUT_MS: u64 = 60_000;
@@ -29,418 +32,6 @@ pub(crate) fn mouse_button_dom_code(button: MouseButton) -> u8 {
         MouseButton::Left => 0,
         MouseButton::Middle => 1,
         MouseButton::Right => 2,
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ConsoleEvent {
-    pub level: String,
-    pub text: String,
-    pub timestamp_ms: u64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub url: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub line: Option<u64>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct DialogEvent {
-    pub dialog_type: String,
-    pub message: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub default_prompt: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub url: Option<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct DownloadEvent {
-    pub guid: String,
-    pub url: String,
-    pub suggested_filename: String,
-    pub state: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct NetworkResponseEvent {
-    pub request_id: String,
-    pub url: String,
-    pub status: u16,
-    pub mime_type: String,
-    pub timestamp_ms: u64,
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub struct OopifSessionInfo {
-    pub session_id: String,
-    pub offset_x: f64,
-    pub offset_y: f64,
-}
-
-#[derive(Debug, Default)]
-pub(crate) struct CdpEventStore {
-    pub(crate) console_messages: VecDeque<ConsoleEvent>,
-    pub(crate) pending_dialog: Option<DialogEvent>,
-    pub(crate) downloads: VecDeque<DownloadEvent>,
-    pub(crate) network_responses: VecDeque<NetworkResponseEvent>,
-    pub(crate) network_finished: VecDeque<String>,
-    pub(crate) network_failed: VecDeque<(String, String)>,
-    pub(crate) load_event_seq: u64,
-    pub(crate) page_load_seq: u64,
-}
-
-impl CdpEventStore {
-    pub(crate) fn record(&mut self, method: &str, params: &Value) {
-        match method {
-            "Runtime.consoleAPICalled" => {
-                let raw_level = params.get("type").and_then(Value::as_str).unwrap_or("log");
-                let level = normalize_console_level(raw_level);
-                let text = format_console_args(params.get("args").and_then(Value::as_array));
-                let timestamp_ms = parse_cdp_timestamp_ms(params.get("timestamp"));
-                let url = params
-                    .pointer("/stackTrace/callFrames/0/url")
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_string);
-                let line = params
-                    .pointer("/stackTrace/callFrames/0/lineNumber")
-                    .and_then(Value::as_u64);
-                self.push_console(ConsoleEvent {
-                    level,
-                    text,
-                    timestamp_ms,
-                    url,
-                    line,
-                });
-            }
-            "Log.entryAdded" => {
-                let entry = params.get("entry").unwrap_or(params);
-                let raw_level = entry.get("level").and_then(Value::as_str).unwrap_or("info");
-                let level = normalize_console_level(raw_level);
-                let text = entry
-                    .get("text")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_string();
-                let timestamp_ms = parse_cdp_timestamp_ms(entry.get("timestamp"));
-                let url = entry
-                    .get("url")
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_string);
-                let line = entry.get("lineNumber").and_then(Value::as_u64);
-                self.push_console(ConsoleEvent {
-                    level,
-                    text,
-                    timestamp_ms,
-                    url,
-                    line,
-                });
-            }
-            "Runtime.exceptionThrown" => {
-                let details = params.get("exceptionDetails").unwrap_or(params);
-                let text = details
-                    .pointer("/exception/description")
-                    .and_then(Value::as_str)
-                    .or_else(|| details.pointer("/exception/value").and_then(Value::as_str))
-                    .or_else(|| details.get("text").and_then(Value::as_str))
-                    .unwrap_or("Uncaught exception")
-                    .to_string();
-                let timestamp_ms = parse_cdp_timestamp_ms(params.get("timestamp"));
-                let url = details
-                    .get("url")
-                    .and_then(Value::as_str)
-                    .or_else(|| {
-                        details
-                            .pointer("/stackTrace/callFrames/0/url")
-                            .and_then(Value::as_str)
-                    })
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_string);
-                let line = details
-                    .get("lineNumber")
-                    .and_then(Value::as_u64)
-                    .or_else(|| {
-                        details
-                            .pointer("/stackTrace/callFrames/0/lineNumber")
-                            .and_then(Value::as_u64)
-                    });
-                self.push_console(ConsoleEvent {
-                    level: "error".to_string(),
-                    text,
-                    timestamp_ms,
-                    url,
-                    line,
-                });
-            }
-            "Page.javascriptDialogOpening" => {
-                let dialog_type = params
-                    .get("type")
-                    .and_then(Value::as_str)
-                    .unwrap_or("alert")
-                    .to_string();
-                let message = params
-                    .get("message")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_string();
-                let default_prompt = params
-                    .get("defaultPrompt")
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_string);
-                let url = params
-                    .get("url")
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_string);
-                self.pending_dialog = Some(DialogEvent {
-                    dialog_type,
-                    message,
-                    default_prompt,
-                    url,
-                });
-            }
-            "Page.javascriptDialogClosed" => {
-                self.pending_dialog = None;
-            }
-            "Browser.downloadWillBegin" | "Page.downloadWillBegin" => {
-                let guid = params
-                    .get("guid")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_string();
-                let url = params
-                    .get("url")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_string();
-                let suggested_filename = params
-                    .get("suggestedFilename")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_string();
-                if let Some(existing) = self.downloads.iter_mut().find(|d| d.guid == guid) {
-                    existing.url = url;
-                    existing.suggested_filename = suggested_filename;
-                    existing.state = "inProgress".to_string();
-                } else {
-                    self.push_download(DownloadEvent {
-                        guid,
-                        url,
-                        suggested_filename,
-                        state: "inProgress".to_string(),
-                    });
-                }
-            }
-            "Browser.downloadProgress" | "Page.downloadProgress" => {
-                let guid = params
-                    .get("guid")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_string();
-                let state = params
-                    .get("state")
-                    .and_then(Value::as_str)
-                    .unwrap_or("inProgress")
-                    .to_string();
-                if let Some(existing) = self.downloads.iter_mut().find(|d| d.guid == guid) {
-                    existing.state = state;
-                } else {
-                    self.push_download(DownloadEvent {
-                        guid,
-                        url: String::new(),
-                        suggested_filename: String::new(),
-                        state,
-                    });
-                }
-            }
-            "Network.responseReceived" => {
-                let request_id = params
-                    .get("requestId")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_string();
-                let resp = params.get("response").unwrap_or(params);
-                let url = resp
-                    .get("url")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_string();
-                let status = resp
-                    .get("status")
-                    .and_then(Value::as_u64)
-                    .map(|v| v.min(u16::MAX as u64) as u16)
-                    .unwrap_or(0);
-                let mime_type = resp
-                    .get("mimeType")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_string();
-                let timestamp_ms = parse_cdp_timestamp_ms(params.get("timestamp"));
-                self.push_network_response(NetworkResponseEvent {
-                    request_id,
-                    url,
-                    status,
-                    mime_type,
-                    timestamp_ms,
-                });
-            }
-            "Network.loadingFinished" => {
-                if let Some(request_id) = params
-                    .get("requestId")
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.is_empty())
-                {
-                    self.push_network_finished(request_id.to_string());
-                }
-            }
-            "Network.loadingFailed" => {
-                if let Some(request_id) = params
-                    .get("requestId")
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.is_empty())
-                {
-                    let reason = params
-                        .get("errorText")
-                        .and_then(Value::as_str)
-                        .filter(|s| !s.is_empty())
-                        .unwrap_or("loading failed")
-                        .to_string();
-                    self.push_network_failed(request_id.to_string(), reason);
-                }
-            }
-            "Page.loadEventFired" => {
-                self.load_event_seq = self.load_event_seq.saturating_add(1);
-                self.page_load_seq = self.page_load_seq.saturating_add(1);
-            }
-            "Page.domContentEventFired" => {
-                self.load_event_seq = self.load_event_seq.saturating_add(1);
-            }
-            _ => {}
-        }
-    }
-
-    fn push_console(&mut self, event: ConsoleEvent) {
-        if self.console_messages.len() >= MAX_EVENT_BUFFER {
-            self.console_messages.pop_front();
-        }
-        self.console_messages.push_back(event);
-    }
-
-    fn push_download(&mut self, event: DownloadEvent) {
-        if self.downloads.len() >= MAX_EVENT_BUFFER {
-            self.downloads.pop_front();
-        }
-        self.downloads.push_back(event);
-    }
-
-    fn push_network_response(&mut self, event: NetworkResponseEvent) {
-        if self.network_responses.len() >= MAX_EVENT_BUFFER {
-            self.network_responses.pop_front();
-        }
-        self.network_responses.push_back(event);
-    }
-
-    fn push_network_finished(&mut self, request_id: String) {
-        if self.network_finished.iter().any(|id| id == &request_id) {
-            return;
-        }
-        if self.network_finished.len() >= MAX_EVENT_BUFFER * 2 {
-            self.network_finished.pop_front();
-        }
-        self.network_finished.push_back(request_id);
-    }
-
-    fn push_network_failed(&mut self, request_id: String, error_text: String) {
-        if let Some((_, existing)) = self
-            .network_failed
-            .iter_mut()
-            .find(|(id, _)| id == &request_id)
-        {
-            *existing = error_text;
-            return;
-        }
-        if self.network_failed.len() >= MAX_EVENT_BUFFER * 2 {
-            self.network_failed.pop_front();
-        }
-        self.network_failed.push_back((request_id, error_text));
-    }
-
-    pub(crate) fn is_request_loading_finished(&self, request_id: &str) -> bool {
-        self.network_finished.iter().any(|id| id == request_id)
-    }
-
-    pub(crate) fn request_loading_failed(&self, request_id: &str) -> Option<&str> {
-        self.network_failed
-            .iter()
-            .rev()
-            .find(|(id, _)| id == request_id)
-            .map(|(_, reason)| reason.as_str())
-    }
-
-    pub(crate) fn console_error_count(&self) -> usize {
-        self.console_messages
-            .iter()
-            .filter(|m| m.level == "error")
-            .count()
-    }
-}
-
-pub fn normalize_console_level(raw: &str) -> String {
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "warning" | "warn" => "warn".to_string(),
-        other if !other.is_empty() => other.to_string(),
-        _ => "log".to_string(),
-    }
-}
-
-fn format_console_args(args: Option<&Vec<Value>>) -> String {
-    let Some(items) = args else {
-        return String::new();
-    };
-    items
-        .iter()
-        .map(|arg| {
-            if let Some(v) = arg.get("value") {
-                match v {
-                    Value::String(s) => s.clone(),
-                    Value::Null => "null".to_string(),
-                    other => other.to_string(),
-                }
-            } else if let Some(desc) = arg.get("description").and_then(Value::as_str) {
-                desc.to_string()
-            } else if let Some(unser) = arg.get("unserializableValue").and_then(Value::as_str) {
-                unser.to_string()
-            } else {
-                arg.get("type")
-                    .and_then(Value::as_str)
-                    .unwrap_or("undefined")
-                    .to_string()
-            }
-        })
-        .collect::<Vec<_>>()
-        .join(" ")
-}
-
-fn now_epoch_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0)
-}
-
-fn parse_cdp_timestamp_ms(val: Option<&Value>) -> u64 {
-    let Some(raw) = val.and_then(Value::as_f64) else {
-        return now_epoch_ms();
-    };
-    if !raw.is_finite() || raw <= 0.0 {
-        return now_epoch_ms();
-    }
-    if raw > 1e11 {
-        raw as u64
-    } else {
-        (raw * 1000.0) as u64
     }
 }
 
@@ -458,6 +49,8 @@ pub struct CdpSession {
     session_id: Option<String>,
     domains_enabled: bool,
     transport_broken: bool,
+    pub(crate) event_stream_supported: bool,
+    pub(crate) disabled_domains: Vec<String>,
     pub(crate) events: CdpEventStore,
     pub(crate) oopif_sessions: HashMap<String, OopifSessionInfo>,
     pub(crate) configured_download_dir: Option<String>,
@@ -479,6 +72,8 @@ impl CdpSession {
             session_id: None,
             domains_enabled: false,
             transport_broken: false,
+            event_stream_supported: true,
+            disabled_domains: Vec::new(),
             events: CdpEventStore::default(),
             oopif_sessions: HashMap::new(),
             configured_download_dir: None,
@@ -490,12 +85,16 @@ impl CdpSession {
     /// Creates a CDP session backed by a Chrome/Edge Native Messaging extension bridge
     /// (works for both Bifrost's unpacked extension and the Codex extension compat bridge).
     pub fn from_extension_bridge(client: ExtensionBridgeClient, tab_id: i64) -> Self {
+        let event_stream_supported =
+            client.mode != crate::browser::extension::BridgeProtocolMode::CodexCompat;
         Self {
             transport: CdpTransport::Extension { client, tab_id },
             next_id: 1,
             session_id: None,
             domains_enabled: false,
             transport_broken: false,
+            event_stream_supported,
+            disabled_domains: Vec::new(),
             events: CdpEventStore::default(),
             oopif_sessions: HashMap::new(),
             configured_download_dir: None,
@@ -581,6 +180,10 @@ impl CdpSession {
                 if self.transport_broken {
                     return Err(err);
                 }
+                let domain = method.split('.').next().unwrap_or(method).to_string();
+                if !self.disabled_domains.contains(&domain) {
+                    self.disabled_domains.push(domain);
+                }
             }
         }
         self.domains_enabled = true;
@@ -611,16 +214,27 @@ impl CdpSession {
             transport,
             session_id,
             transport_broken,
+            event_stream_supported,
             events,
             ..
         } = self;
         let ws = match transport {
             CdpTransport::Extension { client, tab_id } => {
-                let Ok(val) = client
+                let val = match client
                     .call("drainEvents", json!({ "tabId": *tab_id }))
                     .await
-                else {
-                    return Ok(0);
+                {
+                    Ok(v) => v,
+                    Err(e) => {
+                        let lower = e.to_string().to_ascii_lowercase();
+                        if lower.contains("unsupported")
+                            || lower.contains("unknown method")
+                            || lower.contains("not implemented")
+                        {
+                            *event_stream_supported = false;
+                        }
+                        return Ok(0);
+                    }
                 };
                 let mut count = 0usize;
                 let items = val
@@ -915,7 +529,7 @@ impl CdpSession {
 
         let frame_id = nav.get("frameId").cloned().unwrap_or(Value::Null);
         let loader_id = nav.get("loaderId").cloned().unwrap_or(Value::Null);
-        let (loaded, ready_state) = self
+        let (loaded, mut ready_state) = self
             .wait_for_load_state(
                 wait_until,
                 timeout_ms,
@@ -925,14 +539,45 @@ impl CdpSession {
             )
             .await;
 
-        Ok(json!({
+        let nav_summary = self.read_page_nav_summary().await;
+        let final_url = nav_summary
+            .as_ref()
+            .map(|(u, _, _)| u.clone())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| url.to_string());
+        let title = nav_summary
+            .as_ref()
+            .map(|(_, t, _)| t.clone())
+            .filter(|s| !s.is_empty());
+        if ready_state.is_none() {
+            ready_state = nav_summary
+                .as_ref()
+                .map(|(_, _, r)| r.clone())
+                .filter(|s| !s.is_empty());
+        }
+        let timed_out = !loaded
+            && !wait_until.trim().eq_ignore_ascii_case("none")
+            && self.events.pending_dialog.is_none();
+
+        let mut out = json!({
             "frameId": frame_id,
             "loaderId": loader_id,
+            "final_url": final_url,
             "ready_state": ready_state,
             "loaded": loaded,
             "dialog": self.events.pending_dialog,
             "console_error_count": self.console_error_count(),
-        }))
+        });
+        if let Some(t) = title {
+            out["title"] = json!(t);
+        }
+        if final_url != url {
+            out["redirected_from"] = json!(url);
+        }
+        if timed_out {
+            out["timed_out"] = json!(true);
+        }
+        Ok(out)
     }
 
     pub(crate) async fn wait_for_load_state(
@@ -1045,6 +690,7 @@ impl CdpSession {
     }
 
     pub async fn capture_screenshot(&mut self, full_page: bool) -> Result<ScreenshotOutput> {
+        let viewport = self.read_viewport_metrics().await;
         let params = if full_page {
             json!({ "format": "png", "captureBeyondViewport": true })
         } else {
@@ -1058,11 +704,36 @@ impl CdpSession {
         let (width, height) = decode_png_dimensions_base64(data)
             .map(|(w, h)| (Some(w), Some(h)))
             .unwrap_or((None, None));
+        let (logical_width, logical_height, dpr, scale_x, scale_y) = match (viewport, width, height)
+        {
+            (Some((lw, lh, dpr)), Some(pw), Some(ph)) if !full_page => (
+                Some(lw),
+                Some(lh),
+                Some(dpr),
+                Some(pw as f64 / lw),
+                Some(ph as f64 / lh),
+            ),
+            (Some((_lw, _lh, dpr)), Some(pw), Some(ph)) => (
+                Some(pw as f64 / dpr),
+                Some(ph as f64 / dpr),
+                Some(dpr),
+                Some(dpr),
+                Some(dpr),
+            ),
+            (Some((lw, lh, dpr)), _, _) => (Some(lw), Some(lh), Some(dpr), Some(dpr), Some(dpr)),
+            _ => (None, None, None, None, None),
+        };
         Ok(ScreenshotOutput {
             mime_type: "image/png".to_string(),
             data_base64: data.to_string(),
             width,
             height,
+            logical_width,
+            logical_height,
+            scale_x,
+            scale_y,
+            device_pixel_ratio: dpr,
+            coordinate_space: Some("css_viewport".to_string()),
             ..Default::default()
         })
     }
@@ -1261,48 +932,88 @@ impl CdpSession {
         Ok(())
     }
 
-    async fn read_scroll_position_at_point(&mut self, x: f64, y: f64) -> Option<(f64, f64)> {
+    async fn read_scroll_metrics_at_point(&mut self, x: f64, y: f64) -> Option<Value> {
         let sx = if x.is_finite() { x } else { 0.0 };
         let sy = if y.is_finite() { y } else { 0.0 };
         let expr = format!(
             "(() => {{ {DEEP_ELEMENT_FROM_POINT_JS} return ({READ_SCROLL_POS_AT_POINT_JS})({sx}, {sy}); }})()"
         );
         let val = self.eval_js(&expr).await.ok()?;
-        let px = val.get("scroll_pos_x").and_then(Value::as_f64)?;
-        let py = val.get("scroll_pos_y").and_then(Value::as_f64)?;
-        Some((px, py))
+        val.get("scroll_pos_x").and_then(Value::as_f64)?;
+        val.get("scroll_pos_y").and_then(Value::as_f64)?;
+        Some(val)
     }
 
     pub async fn scroll(&mut self, x: f64, y: f64, delta_x: f64, delta_y: f64) -> Result<()> {
-        // Chrome/Edge `chrome.debugger.sendCommand` stalls indefinitely on `mouseWheel`
-        // compositor ACKs for unfocused/background windows on macOS, triggering a 10s CDP timeout
-        // and forced debugger detach. Scroll the nearest scrollable container under (x, y) or
-        // the viewport directly over extension transport.
+        let _ = self.scroll_with_feedback(x, y, delta_x, delta_y).await?;
+        Ok(())
+    }
+
+    pub async fn scroll_with_feedback(
+        &mut self,
+        x: f64,
+        y: f64,
+        delta_x: f64,
+        delta_y: f64,
+    ) -> Result<Value> {
+        let before = self.read_scroll_metrics_at_point(x, y).await;
+        let mut method = "cdp_wheel";
         if self.is_extension_transport() {
-            return self.scroll_dom_at_point(x, y, delta_x, delta_y).await;
-        }
-        let before = self.read_scroll_position_at_point(x, y).await;
-        self.send_command(
-            "Input.dispatchMouseEvent",
-            json!({
-                "type": "mouseWheel",
-                "x": x,
-                "y": y,
-                "deltaX": delta_x,
-                "deltaY": delta_y
-            }),
-        )
-        .await?;
-        // Headless Chrome (--headless=new) can silently drop compositor `mouseWheel` events with
-        // 0px delta; fall back to DOM `scrollBy` when the scroll position did not change.
-        if let Some((bx, by)) = before {
-            if let Some((ax, ay)) = self.read_scroll_position_at_point(x, y).await {
-                if (ax - bx).abs() < 0.5 && (ay - by).abs() < 0.5 {
-                    self.scroll_dom_at_point(x, y, delta_x, delta_y).await?;
+            self.scroll_dom_at_point(x, y, delta_x, delta_y).await?;
+            method = "dom_fallback";
+        } else {
+            self.send_command(
+                "Input.dispatchMouseEvent",
+                json!({
+                    "type": "mouseWheel",
+                    "x": x,
+                    "y": y,
+                    "deltaX": delta_x,
+                    "deltaY": delta_y
+                }),
+            )
+            .await?;
+            // Headless Chrome (--headless=new) can silently drop compositor `mouseWheel` events
+            // with 0px delta; fall back to DOM `scrollBy` when the scroll position did not change.
+            if let Some(ref b) = before {
+                let bx = b["scroll_pos_x"].as_f64().unwrap_or(0.0);
+                let by = b["scroll_pos_y"].as_f64().unwrap_or(0.0);
+                if let Some(after_wheel) = self.read_scroll_metrics_at_point(x, y).await {
+                    let ax = after_wheel["scroll_pos_x"].as_f64().unwrap_or(0.0);
+                    let ay = after_wheel["scroll_pos_y"].as_f64().unwrap_or(0.0);
+                    if (ax - bx).abs() < 0.5 && (ay - by).abs() < 0.5 {
+                        self.scroll_dom_at_point(x, y, delta_x, delta_y).await?;
+                        method = "dom_fallback";
+                    }
                 }
             }
         }
-        Ok(())
+        let after = self.read_scroll_metrics_at_point(x, y).await;
+        let mut scrolled = json!({ "x": x, "y": y, "delta_x": delta_x, "delta_y": delta_y });
+        if method != "cdp_wheel" {
+            scrolled["method"] = json!(method);
+        }
+        if let Some(ref a) = after {
+            let sx = a["scroll_pos_x"].as_f64().unwrap_or(0.0);
+            let sy = a["scroll_pos_y"].as_f64().unwrap_or(0.0);
+            scrolled["scroll_x"] = json!(sx);
+            scrolled["scroll_y"] = json!(sy);
+            if let Some(max_y) = a.get("max_scroll_y").and_then(Value::as_f64) {
+                scrolled["max_scroll_y"] = json!(max_y);
+            }
+            if let Some(at_top) = a.get("at_top").and_then(Value::as_bool) {
+                scrolled["at_top"] = json!(at_top);
+            }
+            if let Some(at_bottom) = a.get("at_bottom").and_then(Value::as_bool) {
+                scrolled["at_bottom"] = json!(at_bottom);
+            }
+            if let Some(ref b) = before {
+                let bx = b["scroll_pos_x"].as_f64().unwrap_or(0.0);
+                let by = b["scroll_pos_y"].as_f64().unwrap_or(0.0);
+                scrolled["moved"] = json!((sx - bx).abs() >= 0.5 || (sy - by).abs() >= 0.5);
+            }
+        }
+        Ok(scrolled)
     }
 
     pub async fn eval_js(&mut self, expression: &str) -> Result<Value> {
@@ -1317,14 +1028,29 @@ impl CdpSession {
             )
             .await?;
         if let Some(exc) = res.get("exceptionDetails") {
-            return Err(AutomationError::BrowserCdp(format!(
-                "JavaScript exception: {exc}"
-            )));
+            return Err(crate::browser::cdp_observability::format_cdp_js_exception(
+                "JavaScript exception",
+                exc,
+            ));
         }
-        Ok(res
-            .pointer("/result/value")
-            .cloned()
-            .unwrap_or_else(|| res.get("result").cloned().unwrap_or(Value::Null)))
+        if let Some(val) = res.pointer("/result/value") {
+            return Ok(val.clone());
+        }
+        if let Some(remote) = res.get("result") {
+            let ty = remote.get("type").and_then(Value::as_str).unwrap_or("");
+            if ty == "undefined" {
+                return Ok(Value::Null);
+            }
+            if remote.get("objectId").is_some() {
+                return Ok(json!({
+                    "unserializable": true,
+                    "type": ty,
+                    "description": remote.get("description").and_then(Value::as_str).unwrap_or(ty),
+                }));
+            }
+            return Ok(remote.clone());
+        }
+        Ok(Value::Null)
     }
 }
 

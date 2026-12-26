@@ -597,6 +597,65 @@ pub(crate) fn filter_and_sort_history_entries(
     entries
 }
 
+fn read_history_sqlite_with_bin_checked(
+    sqlite_bin: &str,
+    history_path: &Path,
+    browser: &str,
+    profile: &str,
+    fetch_limit: usize,
+) -> (Vec<BrowserHistoryEntry>, Option<String>) {
+    let tmp_path =
+        std::env::temp_dir().join(format!("bifrost-hist-{}.sqlite", uuid::Uuid::new_v4()));
+    if let Err(e) = std::fs::copy(history_path, &tmp_path) {
+        return (
+            Vec::new(),
+            Some(format!(
+                "{browser}/{profile}: failed to copy History DB ({e})"
+            )),
+        );
+    }
+    let _guard = TempFileGuard(tmp_path.clone());
+    let sql = format!(
+        "SELECT url, title, visit_count, last_visit_time FROM urls ORDER BY last_visit_time DESC LIMIT {};",
+        fetch_limit.clamp(1, MAX_HISTORY_FETCH_ROWS)
+    );
+    let output = match std::process::Command::new(sqlite_bin)
+        .arg("-json")
+        .arg(&tmp_path)
+        .arg(&sql)
+        .output()
+    {
+        Ok(o) => o,
+        Err(e) => {
+            return (
+                Vec::new(),
+                Some(format!(
+                    "{browser}/{profile}: failed to invoke '{sqlite_bin}' ({e})"
+                )),
+            );
+        }
+    };
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        return (
+            Vec::new(),
+            Some(format!(
+                "{browser}/{profile}: sqlite3 query failed ({})",
+                if stderr.is_empty() {
+                    output.status.to_string()
+                } else {
+                    stderr.chars().take(120).collect()
+                }
+            )),
+        );
+    }
+    (
+        parse_history_sqlite_json(&String::from_utf8_lossy(&output.stdout), browser, profile),
+        None,
+    )
+}
+
+#[cfg(test)]
 fn read_history_sqlite_with_bin(
     sqlite_bin: &str,
     history_path: &Path,
@@ -604,44 +663,20 @@ fn read_history_sqlite_with_bin(
     profile: &str,
     fetch_limit: usize,
 ) -> Vec<BrowserHistoryEntry> {
-    let tmp_path =
-        std::env::temp_dir().join(format!("bifrost-hist-{}.sqlite", uuid::Uuid::new_v4()));
-    if std::fs::copy(history_path, &tmp_path).is_err() {
-        return Vec::new();
-    }
-    let _guard = TempFileGuard(tmp_path.clone());
-    let sql = format!(
-        "SELECT url, title, visit_count, last_visit_time FROM urls ORDER BY last_visit_time DESC LIMIT {};",
-        fetch_limit.clamp(1, MAX_HISTORY_FETCH_ROWS)
-    );
-    let Ok(output) = std::process::Command::new(sqlite_bin)
-        .arg("-json")
-        .arg(&tmp_path)
-        .arg(&sql)
-        .output()
-    else {
-        return Vec::new();
-    };
-    if !output.status.success() {
-        return Vec::new();
-    }
-    parse_history_sqlite_json(&String::from_utf8_lossy(&output.stdout), browser, profile)
+    read_history_sqlite_with_bin_checked(sqlite_bin, history_path, browser, profile, fetch_limit).0
 }
 
-/// Queries Chromium/Edge `History` SQLite databases across `Default` and `Profile *`
-/// subdirectories under the supplied `(browser_name, user_data_dir)` roots.
-/// Copies each `History` file to a short-lived temp file before reading so a running
-/// browser's SQLite lock is never contended, and filters `query` in Rust with zero SQL injection risk.
-pub fn query_browser_history_in(
+pub fn query_browser_history_in_with_warnings(
     roots: &[(String, PathBuf)],
     query: Option<&str>,
     limit: usize,
-) -> Vec<BrowserHistoryEntry> {
+) -> (Vec<BrowserHistoryEntry>, Vec<String>) {
     let clamped_limit = limit.clamp(1, MAX_HISTORY_LIMIT);
     let fetch_limit = clamped_limit
         .saturating_mul(4)
         .clamp(1, MAX_HISTORY_FETCH_ROWS);
     let mut entries = Vec::new();
+    let mut warnings = Vec::new();
     for (browser, root) in roots {
         let Ok(read_dir) = std::fs::read_dir(root) else {
             continue;
@@ -661,25 +696,53 @@ pub fn query_browser_history_in(
             if !history_path.is_file() {
                 continue;
             }
-            entries.extend(read_history_sqlite_with_bin(
+            let (rows, warn) = read_history_sqlite_with_bin_checked(
                 "sqlite3",
                 &history_path,
                 browser,
                 &profile_name,
                 fetch_limit,
-            ));
+            );
+            entries.extend(rows);
+            if let Some(w) = warn {
+                if warnings.len() < 5 {
+                    warnings.push(w);
+                }
+            }
         }
     }
-    filter_and_sort_history_entries(entries, query, clamped_limit)
+    (
+        filter_and_sort_history_entries(entries, query, clamped_limit),
+        warnings,
+    )
 }
 
-/// Queries Chromium/Edge browser-wide navigation history across all known local user-data directories.
-pub fn query_browser_history(query: Option<&str>, limit: usize) -> Vec<BrowserHistoryEntry> {
+/// Queries Chromium/Edge `History` SQLite databases across `Default` and `Profile *`
+/// subdirectories under the supplied `(browser_name, user_data_dir)` roots.
+/// Copies each `History` file to a short-lived temp file before reading so a running
+/// browser's SQLite lock is never contended, and filters `query` in Rust with zero SQL injection risk.
+pub fn query_browser_history_in(
+    roots: &[(String, PathBuf)],
+    query: Option<&str>,
+    limit: usize,
+) -> Vec<BrowserHistoryEntry> {
+    query_browser_history_in_with_warnings(roots, query, limit).0
+}
+
+pub fn query_browser_history_with_warnings(
+    query: Option<&str>,
+    limit: usize,
+) -> (Vec<BrowserHistoryEntry>, Vec<String>) {
     let roots: Vec<(String, PathBuf)> = candidate_user_data_dirs()
         .into_iter()
         .map(|(name, dir)| (name.to_string(), dir))
         .collect();
-    query_browser_history_in(&roots, query, limit)
+    query_browser_history_in_with_warnings(&roots, query, limit)
+}
+
+/// Queries Chromium/Edge browser-wide navigation history across all known local user-data directories.
+pub fn query_browser_history(query: Option<&str>, limit: usize) -> Vec<BrowserHistoryEntry> {
+    query_browser_history_with_warnings(query, limit).0
 }
 
 #[cfg(test)]

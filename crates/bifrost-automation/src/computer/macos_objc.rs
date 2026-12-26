@@ -800,7 +800,27 @@ pub fn ensure_escape_listener(abort: &AbortSwitch) {
     });
 }
 
+pub const DEFAULT_CLIPBOARD_MAX_CHARS: usize = 8_000;
+
+fn truncate_clipboard_str(s: &str, max_chars: usize) -> (String, bool, usize) {
+    let total = s.chars().count();
+    if max_chars == 0 || total <= max_chars {
+        return (s.to_string(), false, total);
+    }
+    let out: String = s.chars().take(max_chars).collect();
+    (out, true, total)
+}
+
+#[cfg(test)]
 pub(crate) fn summarize_saved_pasteboard(saved: &SavedPasteboard) -> Value {
+    summarize_saved_pasteboard_with_options(saved, true, 0)
+}
+
+pub(crate) fn summarize_saved_pasteboard_with_options(
+    saved: &SavedPasteboard,
+    include_rich: bool,
+    max_chars: usize,
+) -> Value {
     let mut types: Vec<String> = Vec::new();
     let mut text: Option<String> = None;
     let mut html: Option<String> = None;
@@ -813,39 +833,83 @@ pub(crate) fn summarize_saved_pasteboard(saved: &SavedPasteboard) -> Value {
             }
             if text.is_none() && (ty == "public.utf8-plain-text" || ty == "NSStringPboardType") {
                 text = Some(String::from_utf8_lossy(bytes).into_owned());
-            } else if html.is_none() && ty == "public.html" {
+            } else if include_rich && html.is_none() && ty == "public.html" {
                 html = Some(String::from_utf8_lossy(bytes).into_owned());
-            } else if markdown.is_none() && ty == "net.daringfireball.markdown" {
+            } else if include_rich && markdown.is_none() && ty == "net.daringfireball.markdown" {
                 markdown = Some(String::from_utf8_lossy(bytes).into_owned());
             }
         }
     }
 
-    json!({
-        "text": text.unwrap_or_default(),
-        "html": html,
-        "markdown": markdown,
+    let raw_text = text.unwrap_or_default();
+    let (clipped_text, mut truncated, total_chars) = truncate_clipboard_str(&raw_text, max_chars);
+    let mut out = json!({
+        "text": clipped_text,
         "types": types,
-    })
+    });
+    if include_rich {
+        if let Some(h) = html {
+            let (ch, ht, _) = truncate_clipboard_str(&h, max_chars);
+            truncated |= ht;
+            out["html"] = json!(ch);
+        } else {
+            out["html"] = Value::Null;
+        }
+        if let Some(m) = markdown {
+            let (cm, mt, _) = truncate_clipboard_str(&m, max_chars);
+            truncated |= mt;
+            out["markdown"] = json!(cm);
+        } else {
+            out["markdown"] = Value::Null;
+        }
+    }
+    if truncated {
+        out["truncated"] = json!(true);
+        out["total_chars"] = json!(total_chars);
+    }
+    out
 }
 
-pub fn read_pasteboard_summary() -> Result<Value> {
+pub fn read_pasteboard_summary_with_options(include_rich: bool, max_chars: usize) -> Result<Value> {
     if let Some(saved) = save_pasteboard() {
-        return Ok(summarize_saved_pasteboard(&saved));
+        return Ok(summarize_saved_pasteboard_with_options(
+            &saved,
+            include_rich,
+            max_chars,
+        ));
     }
     let output = Command::new("pbpaste").output()?;
-    let text = String::from_utf8_lossy(&output.stdout).into_owned();
-    let types = if text.is_empty() {
+    if !output.status.success() {
+        return Err(crate::config::AutomationError::ComputerUse(format!(
+            "pbpaste failed with exit {}",
+            output.status
+        )));
+    }
+    let raw_text = String::from_utf8_lossy(&output.stdout).into_owned();
+    let (clipped, truncated, total_chars) = truncate_clipboard_str(&raw_text, max_chars);
+    let types = if raw_text.is_empty() {
         Vec::<&str>::new()
     } else {
         vec!["public.utf8-plain-text"]
     };
-    Ok(json!({
-        "text": text,
-        "html": Value::Null,
-        "markdown": Value::Null,
+    let mut out = json!({
+        "text": clipped,
         "types": types,
-    }))
+        "method": "pbpaste_fallback",
+    });
+    if include_rich {
+        out["html"] = Value::Null;
+        out["markdown"] = Value::Null;
+    }
+    if truncated {
+        out["truncated"] = json!(true);
+        out["total_chars"] = json!(total_chars);
+    }
+    Ok(out)
+}
+
+pub fn read_pasteboard_summary() -> Result<Value> {
+    read_pasteboard_summary_with_options(false, DEFAULT_CLIPBOARD_MAX_CHARS)
 }
 
 pub fn write_pasteboard_with_fallback(
@@ -867,18 +931,21 @@ pub fn paste_with_clipboard_restore<F>(
     html: Option<&str>,
     markdown: Option<&str>,
     trigger_paste: F,
-) -> crate::config::Result<()>
+) -> crate::config::Result<bool>
 where
     F: FnOnce() -> crate::config::Result<()>,
 {
     let saved_pb = save_pasteboard();
     if write_pasteboard_rich(text, html, markdown) {
         let res = trigger_paste();
-        if let Some(ref original) = saved_pb {
+        let restored = if let Some(ref original) = saved_pb {
             std::thread::sleep(Duration::from_millis(80));
-            let _ = restore_pasteboard(original);
-        }
-        return res;
+            restore_pasteboard(original)
+        } else {
+            false
+        };
+        res?;
+        return Ok(restored);
     }
 
     let prev = Command::new("pbpaste")
@@ -888,11 +955,14 @@ where
         .map(|o| o.stdout);
     write_pbcopy(text.as_bytes())?;
     let res = trigger_paste();
-    if let Some(orig) = prev {
+    let restored = if let Some(orig) = prev {
         std::thread::sleep(Duration::from_millis(80));
-        let _ = write_pbcopy(&orig);
-    }
-    res
+        write_pbcopy(&orig).is_ok()
+    } else {
+        false
+    };
+    res?;
+    Ok(restored)
 }
 
 fn write_pbcopy(bytes: &[u8]) -> crate::config::Result<()> {
@@ -900,7 +970,12 @@ fn write_pbcopy(bytes: &[u8]) -> crate::config::Result<()> {
     if let Some(mut stdin) = copy.stdin.take() {
         stdin.write_all(bytes)?;
     }
-    let _ = copy.wait();
+    let status = copy.wait()?;
+    if !status.success() {
+        return Err(crate::config::AutomationError::ComputerUse(format!(
+            "pbcopy failed with exit {status}"
+        )));
+    }
     Ok(())
 }
 

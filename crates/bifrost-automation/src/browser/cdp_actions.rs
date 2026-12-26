@@ -1,8 +1,6 @@
 use std::collections::HashSet;
-use std::path::Path;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
-use base64::Engine as _;
 use serde_json::{json, Value};
 
 use crate::ax::AxSnapshot;
@@ -10,7 +8,8 @@ use crate::browser::cdp::{
     mouse_button_dom_code, normalize_console_level, quad_rect, CdpSession, DOM_CLICK_ELEMENT_JS,
 };
 pub use crate::browser::cdp_ax::{
-    collect_child_frame_ids, is_interactive_ax_role, parse_cdp_ax_nodes, parse_cdp_ax_tree,
+    collect_child_frame_ids, is_interactive_ax_role, parse_cdp_ax_nodes,
+    parse_cdp_ax_nodes_with_stats, parse_cdp_ax_tree,
 };
 use crate::browser::cdp_content::{
     query_selector_deep_expr, DEEP_QUERY_SELECTOR_JS, DEFAULT_ACTION_TIMEOUT_MS,
@@ -18,7 +17,6 @@ use crate::browser::cdp_content::{
 };
 use crate::browser::cdp_dom::{
     DEEP_ELEMENT_FROM_POINT_JS, DOM_DRAG_FALLBACK_JS, VIEWPORT_RECT_DEEP_JS,
-    WAIT_FOR_SELECTOR_VISIBLE_JS,
 };
 use crate::browser::cdp_extra::{dispatch_extra_tab_command, ResolvedElementRef};
 use crate::computer::MouseButton;
@@ -53,84 +51,6 @@ pub(crate) struct ResolvedTabIndices {
     pub to_element: Option<ResolvedElementRef>,
 }
 
-const MODERN_SET_VALUE_JS: &str = r#"function(v) {
-  const el = this;
-  if (!el) throw new Error('target element is null');
-  const doc = el.ownerDocument || document;
-  const win = (doc && doc.defaultView) || window;
-  if (typeof el.scrollIntoView === 'function') el.scrollIntoView({ block: 'center', inline: 'center' });
-  if (typeof el.focus === 'function') el.focus();
-  if (el.isContentEditable) {
-    const sel = win.getSelection ? win.getSelection() : null;
-    if (sel && doc.createRange) { const r = doc.createRange(); r.selectNodeContents(el); sel.removeAllRanges(); sel.addRange(r); }
-    let ok = false;
-    try { ok = doc.execCommand('insertText', false, v); } catch (_) {}
-    if (!ok) {
-      el.textContent = v;
-      try { el.dispatchEvent(new (win.InputEvent || InputEvent)('input', { bubbles: true, composed: true, data: v, inputType: 'insertText' })); }
-      catch (_) { el.dispatchEvent(new (win.Event || Event)('input', { bubbles: true, composed: true })); }
-    }
-    el.dispatchEvent(new (win.Event || Event)('change', { bubbles: true, composed: true }));
-    return { kind: 'contenteditable', value: el.textContent ?? '' };
-  }
-  const tag = (el.tagName || '').toUpperCase();
-  if (tag === 'SELECT') {
-    const opts = Array.from(el.options || []);
-    const m = opts.find(o => o.value === v) || opts.find(o => (o.textContent || '').trim() === v);
-    if (!m) throw new Error('no matching <option> for value: ' + v);
-    el.value = m.value;
-    el.dispatchEvent(new (win.Event || Event)('input', { bubbles: true, composed: true }));
-    el.dispatchEvent(new (win.Event || Event)('change', { bubbles: true, composed: true }));
-    return { kind: 'select', value: el.value, label: (m.textContent || '').trim() };
-  }
-  const proto = tag === 'TEXTAREA' ? win.HTMLTextAreaElement?.prototype : tag === 'INPUT' ? win.HTMLInputElement?.prototype : null;
-  const desc = proto ? Object.getOwnPropertyDescriptor(proto, 'value') : null;
-  if (desc && typeof desc.set === 'function') desc.set.call(el, v); else el.value = v;
-  el.dispatchEvent(new (win.Event || Event)('input', { bubbles: true, composed: true }));
-  el.dispatchEvent(new (win.Event || Event)('change', { bubbles: true, composed: true }));
-  return { kind: tag === 'TEXTAREA' ? 'textarea' : tag === 'INPUT' ? 'input' : 'generic', value: el.value };
-}"#;
-
-const SELECT_OPTION_JS: &str = r#"function(value, label, index) {
-  const el = this;
-  if (!el) throw new Error('target element is null');
-  const tag = (el.tagName || '').toUpperCase();
-  if (tag !== 'SELECT') throw new Error('target element is not a <select> (got ' + tag + ')');
-  if (typeof el.focus === 'function') el.focus();
-  const opts = Array.from(el.options || []);
-  let idx = -1;
-  if (value !== null && value !== undefined) idx = opts.findIndex(o => o.value === value);
-  else if (label !== null && label !== undefined) idx = opts.findIndex(o => (o.textContent || '').trim() === label || o.label === label);
-  else if (index !== null && index !== undefined && index >= 0 && index < opts.length) idx = index;
-  if (idx < 0 || idx >= opts.length) throw new Error('no matching <option> found in <select>');
-  const m = opts[idx];
-  el.selectedIndex = idx;
-  el.value = m.value;
-  el.dispatchEvent(new Event('input', { bubbles: true, composed: true }));
-  el.dispatchEvent(new Event('change', { bubbles: true, composed: true }));
-  return { selected_value: m.value, selected_label: (m.textContent || '').trim(), selected_index: idx };
-}"#;
-
-// Chrome Native Messaging caps host -> extension messages at 1 MiB; bounding total raw upload
-// bytes to 512 KiB guarantees base64 + JSON framing stays safely below the 1 MiB wire limit.
-const MAX_EXTENSION_UPLOAD_TOTAL_BYTES: u64 = 512 * 1024;
-
-const EXTENSION_UPLOAD_FILES_JS: &str = r#"function(entries) {
-  const el = this;
-  if (!el) throw new Error('target file input is null');
-  const dt = new DataTransfer();
-  for (const item of entries) {
-    const bin = atob(item.b64);
-    const bytes = new Uint8Array(bin.length);
-    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
-    dt.items.add(new File([bytes], item.name, { type: item.mime || 'application/octet-stream' }));
-  }
-  el.files = dt.files;
-  el.dispatchEvent(new Event('input', { bubbles: true, composed: true }));
-  el.dispatchEvent(new Event('change', { bubbles: true, composed: true }));
-  return el.files.length;
-}"#;
-
 pub(crate) async fn dispatch_tab_command(
     session: &mut CdpSession,
     op: &str,
@@ -149,7 +69,19 @@ pub(crate) async fn dispatch_tab_command(
             let nav = session
                 .navigate(url, wait_until, opt_u64(args, "timeout_ms", 15_000))
                 .await?;
-            Ok(json!({ "tab_id": tab_id, "url": url, "result": nav }))
+            let final_url = nav
+                .get("final_url")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(url);
+            let mut out = json!({ "tab_id": tab_id, "url": final_url, "result": nav });
+            if let Some(title) = nav.get("title").and_then(Value::as_str) {
+                out["title"] = json!(title);
+            }
+            if final_url != url {
+                out["redirected_from"] = json!(url);
+            }
+            Ok(out)
         }
         "back" => {
             let mut res = session.navigate_history(false).await?;
@@ -178,6 +110,12 @@ pub(crate) async fn dispatch_tab_command(
                     opt_u64(args, "timeout_ms", 15_000),
                 )
                 .await?;
+            if let Some((u, title, _)) = session.read_page_nav_summary().await {
+                res["url"] = json!(u);
+                if !title.is_empty() {
+                    res["title"] = json!(title);
+                }
+            }
             res["tab_id"] = json!(tab_id);
             Ok(res)
         }
@@ -189,8 +127,12 @@ pub(crate) async fn dispatch_tab_command(
                 .map(|v| v as usize)
                 .unwrap_or(DEFAULT_EXTRACT_MAX_CHARS);
             let full_page = opt_bool(args, "full_page", false);
+            let format = args
+                .get("format")
+                .and_then(Value::as_str)
+                .unwrap_or("markdown");
             let mut res = session
-                .extract_content_with_options(selector, max_chars, full_page)
+                .extract_content_with_format(selector, max_chars, full_page, format)
                 .await?;
             res["tab_id"] = json!(tab_id);
             Ok(res)
@@ -201,6 +143,23 @@ pub(crate) async fn dispatch_tab_command(
                 .await?,
         )?),
         "click" => {
+            let button = match args
+                .get("button")
+                .and_then(Value::as_str)
+                .unwrap_or("left")
+                .trim()
+                .to_ascii_lowercase()
+                .as_str()
+            {
+                "left" | "l" => MouseButton::Left,
+                "right" | "r" => MouseButton::Right,
+                "middle" | "m" => MouseButton::Middle,
+                other => {
+                    return Err(AutomationError::InvalidArgument(format!(
+                        "invalid mouse button '{other}' (expected 'left', 'right', or 'middle')"
+                    )));
+                }
+            };
             maybe_wait_actionable(session, indices.element.as_ref(), selector, args).await?;
             let (x, y) = resolve_point_from_args(
                 session,
@@ -211,11 +170,6 @@ pub(crate) async fn dispatch_tab_command(
                 "y",
             )
             .await?;
-            let button = match args.get("button").and_then(Value::as_str).unwrap_or("left") {
-                "right" | "r" => MouseButton::Right,
-                "middle" | "m" => MouseButton::Middle,
-                _ => MouseButton::Left,
-            };
             let click_count = opt_u64(args, "click_count", 1).clamp(1, 3) as u32;
             let force = opt_bool(args, "force", false);
             let method = Box::pin(session.click_target(
@@ -228,6 +182,7 @@ pub(crate) async fn dispatch_tab_command(
                 force,
             ))
             .await?;
+            let _ = session.drain_events(Duration::from_millis(10)).await;
             let mut clicked = json!({
                 "x": x,
                 "y": y,
@@ -238,10 +193,20 @@ pub(crate) async fn dispatch_tab_command(
             if method == "dom_fallback" {
                 clicked["visibility_state"] = json!("hidden");
             }
-            Ok(json!({
+            if let Some(idx) = args.get("element_index").and_then(Value::as_u64) {
+                clicked["element_index"] = json!(idx);
+            }
+            if let Some(sel) = selector {
+                clicked["selector"] = json!(sel);
+            }
+            let mut out = json!({
                 "tab_id": tab_id,
                 "clicked": clicked
-            }))
+            });
+            if let Some(dlg) = session.pending_dialog() {
+                out["pending_dialog"] = json!(dlg);
+            }
+            Ok(out)
         }
         "hover" => {
             maybe_wait_actionable(session, indices.element.as_ref(), selector, args).await?;
@@ -254,8 +219,12 @@ pub(crate) async fn dispatch_tab_command(
                 "y",
             )
             .await?;
-            Box::pin(session.hover_point(x, y)).await?;
-            Ok(json!({ "tab_id": tab_id, "hovered": { "x": x, "y": y } }))
+            let method = Box::pin(session.hover_point_with_method(x, y)).await?;
+            let mut hovered = json!({ "x": x, "y": y });
+            if method != "cdp_input" {
+                hovered["method"] = json!(method);
+            }
+            Ok(json!({ "tab_id": tab_id, "hovered": hovered }))
         }
         "drag" => {
             let from_selector = opt_trimmed_str(args, "from_selector");
@@ -306,6 +275,9 @@ pub(crate) async fn dispatch_tab_command(
         }
         "type_text" => {
             let text = require_str(args, "type_text", "text")?;
+            if indices.element.is_some() || selector.is_some() {
+                maybe_wait_actionable(session, indices.element.as_ref(), selector, args).await?;
+            }
             if let Some(target) = indices.element.as_ref() {
                 let (oopif_sid, _) = session.oopif_context(Some(target));
                 session
@@ -315,7 +287,11 @@ pub(crate) async fn dispatch_tab_command(
                 session.focus_selector(sel).await?;
             }
             session.insert_text(text).await?;
-            Ok(json!({ "tab_id": tab_id, "typed_chars": text.chars().count() }))
+            let mut out = json!({ "tab_id": tab_id, "typed_chars": text.chars().count() });
+            if let Some(focused) = session.read_focused_element_preview().await {
+                out["focused"] = focused;
+            }
+            Ok(out)
         }
         "set_value" => {
             let value = require_str(args, "set_value", "value")?;
@@ -399,11 +375,15 @@ pub(crate) async fn dispatch_tab_command(
                     oopif_sid.as_deref(),
                 )
                 .await?;
-            Ok(json!({
+            let mut out = json!({
                 "tab_id": tab_id,
                 "uploaded_count": res["uploaded_count"],
                 "files": res["files"],
-            }))
+            });
+            if let Some(method) = res.get("method") {
+                out["method"] = method.clone();
+            }
+            Ok(out)
         }
         "press_key" => {
             let key = require_str(args, "press_key", "key")?;
@@ -417,19 +397,34 @@ pub(crate) async fn dispatch_tab_command(
                 session.focus_selector(sel).await?;
             }
             session.press_key(&chord).await?;
-            Ok(json!({ "tab_id": tab_id, "pressed": key }))
+            let _ = session.drain_events(Duration::from_millis(10)).await;
+            let mut out = json!({ "tab_id": tab_id, "pressed": key });
+            if let Some(focused) = session.read_focused_element_preview().await {
+                out["focused"] = focused;
+            }
+            if let Some(dlg) = session.pending_dialog() {
+                out["pending_dialog"] = json!(dlg);
+            }
+            Ok(out)
         }
         "scroll" => {
-            let (x, y) = resolve_point_from_args(
-                session,
-                indices.element.as_ref(),
-                args,
-                "selector",
-                "x",
-                "y",
-            )
-            .await
-            .unwrap_or((300.0, 300.0));
+            let has_explicit_target = indices.element.is_some()
+                || selector.is_some()
+                || args.get("x").is_some_and(|v| !v.is_null())
+                || args.get("y").is_some_and(|v| !v.is_null());
+            let (x, y) = if has_explicit_target {
+                resolve_point_from_args(
+                    session,
+                    indices.element.as_ref(),
+                    args,
+                    "selector",
+                    "x",
+                    "y",
+                )
+                .await?
+            } else {
+                (300.0, 300.0)
+            };
             let amount = args
                 .get("amount")
                 .and_then(Value::as_f64)
@@ -439,18 +434,24 @@ pub(crate) async fn dispatch_tab_command(
                 .get("direction")
                 .and_then(Value::as_str)
                 .unwrap_or("down")
+                .trim()
                 .to_ascii_lowercase()
                 .as_str()
             {
                 "up" | "u" => (0.0, -amount),
+                "down" | "d" => (0.0, amount),
                 "left" | "l" => (-amount, 0.0),
                 "right" | "r" => (amount, 0.0),
-                _ => (0.0, amount),
+                other => {
+                    return Err(AutomationError::InvalidArgument(format!(
+                        "invalid scroll direction '{other}' (expected 'up', 'down', 'left', or 'right')"
+                    )));
+                }
             };
-            session.scroll(x, y, dx, dy).await?;
+            let scrolled = session.scroll_with_feedback(x, y, dx, dy).await?;
             Ok(json!({
                 "tab_id": tab_id,
-                "scrolled": { "x": x, "y": y, "delta_x": dx, "delta_y": dy }
+                "scrolled": scrolled,
             }))
         }
         "handle_dialog" => {
@@ -509,12 +510,22 @@ pub(crate) async fn dispatch_tab_command(
             if clear {
                 session.clear_console();
             }
-            Ok(json!({
+            let mut out = json!({
                 "tab_id": tab_id,
                 "messages": messages,
                 "pending_dialog": pending_dialog,
                 "downloads": downloads,
-            }))
+            });
+            if !session.event_stream_supported {
+                out["event_stream_supported"] = json!(false);
+                out["warning"] = json!(
+                    "Current browser bridge mode does not push CDP console/network events; use Direct CDP (`bifrost browser launch`) or Bifrost unpacked extension for live console capture."
+                );
+            }
+            if !session.disabled_domains.is_empty() {
+                out["disabled_domains"] = json!(session.disabled_domains);
+            }
+            Ok(out)
         }
         "downloads" => {
             let download_dir = opt_trimmed_str(args, "download_dir");
@@ -665,7 +676,9 @@ impl CdpSession {
             .map(Vec::as_slice)
             .unwrap_or(&[]);
 
-        let mut elements = parse_cdp_ax_nodes(main_nodes, None, max_nodes, 1);
+        let (mut elements, mut omitted_nodes) =
+            parse_cdp_ax_nodes_with_stats(main_nodes, None, max_nodes, 1);
+        let mut skipped_frames: Vec<String> = Vec::new();
 
         if elements.len() < max_nodes {
             let mut known_frame_ids = HashSet::new();
@@ -677,9 +690,13 @@ impl CdpSession {
                 {
                     known_frame_ids.insert(root_id.to_string());
                 }
-                for fid in collect_child_frame_ids(&frame_tree) {
+                let child_fids = collect_child_frame_ids(&frame_tree);
+                for fid in child_fids {
                     known_frame_ids.insert(fid.clone());
                     if elements.len() >= max_nodes {
+                        if skipped_frames.len() < 5 {
+                            skipped_frames.push(format!("{fid}:max_nodes"));
+                        }
                         break;
                     }
                     let remaining = max_nodes - elements.len();
@@ -697,14 +714,21 @@ impl CdpSession {
                                 .and_then(Value::as_array)
                                 .map(Vec::as_slice)
                                 .unwrap_or(&[]);
-                            elements.extend(parse_cdp_ax_nodes(
+                            let (parsed, om) = parse_cdp_ax_nodes_with_stats(
                                 nodes,
                                 Some(&fid),
                                 remaining,
                                 next_idx,
-                            ));
+                            );
+                            omitted_nodes = omitted_nodes.saturating_add(om);
+                            elements.extend(parsed);
                         }
-                        Err(_) if !self.is_broken() => continue,
+                        Err(_) if !self.is_broken() => {
+                            if skipped_frames.len() < 5 {
+                                skipped_frames.push(format!("{fid}:ax_unavailable"));
+                            }
+                            continue;
+                        }
                         Err(e) => return Err(e),
                     }
                 }
@@ -725,12 +749,10 @@ impl CdpSession {
             }
         }
 
+        let mut bounds_omitted = 0usize;
         if opts.include_bounds {
             let mut fetched = 0usize;
             for el in &mut elements {
-                if fetched >= MAX_BOUNDS_ELEMENTS {
-                    break;
-                }
                 if el.bounds.is_some()
                     || el
                         .frame_id
@@ -746,6 +768,10 @@ impl CdpSession {
                 else {
                     continue;
                 };
+                if fetched >= MAX_BOUNDS_ELEMENTS {
+                    bounds_omitted = bounds_omitted.saturating_add(1);
+                    continue;
+                }
                 fetched += 1;
                 match self
                     .send_command("DOM.getBoxModel", json!({ "backendNodeId": node_id }))
@@ -771,12 +797,18 @@ impl CdpSession {
         }
 
         let focused_element = elements.iter().find(|e| e.focused).map(|e| e.index);
+        let truncated = omitted_nodes > 0;
         Ok(AxSnapshot {
             title,
             url,
             app: None,
             focused_element,
             elements,
+            truncated,
+            truncated_reason: truncated.then(|| "max_nodes".to_string()),
+            omitted_nodes: (omitted_nodes > 0).then_some(omitted_nodes),
+            bounds_omitted: (bounds_omitted > 0).then_some(bounds_omitted),
+            skipped_frames,
         })
     }
 
@@ -897,116 +929,6 @@ impl CdpSession {
         Ok(())
     }
 
-    pub async fn set_backend_node_value(
-        &mut self,
-        backend_node_id: i64,
-        value: &str,
-    ) -> Result<Value> {
-        self.set_element_value(Some(backend_node_id), None, value)
-            .await
-    }
-
-    pub async fn set_selector_value(&mut self, selector: &str, value: &str) -> Result<Value> {
-        self.set_element_value(None, Some(selector), value).await
-    }
-
-    pub async fn set_element_value(
-        &mut self,
-        backend_node_id: Option<i64>,
-        selector: Option<&str>,
-        value: &str,
-    ) -> Result<Value> {
-        self.set_element_value_in_session(backend_node_id, selector, value, None)
-            .await
-    }
-
-    pub(crate) async fn set_element_value_in_session(
-        &mut self,
-        backend_node_id: Option<i64>,
-        selector: Option<&str>,
-        value: &str,
-        oopif_session_id: Option<&str>,
-    ) -> Result<Value> {
-        let object_id = self
-            .resolve_target_object_id_in_session(backend_node_id, selector, oopif_session_id)
-            .await?;
-        let res = self
-            .send_scoped_command(
-                oopif_session_id,
-                "Runtime.callFunctionOn",
-                json!({
-                    "objectId": object_id,
-                    "functionDeclaration": MODERN_SET_VALUE_JS,
-                    "arguments": [{ "value": value }],
-                    "returnByValue": true
-                }),
-            )
-            .await?;
-        if let Some(exc) = res.get("exceptionDetails") {
-            return Err(AutomationError::BrowserCdp(format!(
-                "set_value failed: {exc}"
-            )));
-        }
-        Ok(res
-            .pointer("/result/value")
-            .cloned()
-            .unwrap_or_else(|| json!({ "kind": "unknown" })))
-    }
-
-    pub async fn select_option(
-        &mut self,
-        backend_node_id: Option<i64>,
-        selector: Option<&str>,
-        value: Option<&str>,
-        label: Option<&str>,
-        index: Option<usize>,
-    ) -> Result<Value> {
-        self.select_option_in_session(backend_node_id, selector, value, label, index, None)
-            .await
-    }
-
-    pub(crate) async fn select_option_in_session(
-        &mut self,
-        backend_node_id: Option<i64>,
-        selector: Option<&str>,
-        value: Option<&str>,
-        label: Option<&str>,
-        index: Option<usize>,
-        oopif_session_id: Option<&str>,
-    ) -> Result<Value> {
-        if value.is_none() && label.is_none() && index.is_none() {
-            return Err(AutomationError::InvalidArgument(
-                "select_option requires one of 'value', 'label', or 'index'".to_string(),
-            ));
-        }
-        let object_id = self
-            .resolve_target_object_id_in_session(backend_node_id, selector, oopif_session_id)
-            .await?;
-        let res = self
-            .send_scoped_command(
-                oopif_session_id,
-                "Runtime.callFunctionOn",
-                json!({
-                    "objectId": object_id,
-                    "functionDeclaration": SELECT_OPTION_JS,
-                    "arguments": [{ "value": value }, { "value": label }, { "value": index }],
-                    "returnByValue": true
-                }),
-            )
-            .await?;
-        if let Some(exc) = res.get("exceptionDetails") {
-            return Err(AutomationError::BrowserCdp(format!(
-                "select_option failed: {exc}"
-            )));
-        }
-        let val = res.pointer("/result/value").cloned().unwrap_or(Value::Null);
-        Ok(json!({
-            "selected_value": val.get("selected_value").cloned().unwrap_or(Value::Null),
-            "selected_label": val.get("selected_label").cloned().unwrap_or(Value::Null),
-            "selected_index": val.get("selected_index").cloned().unwrap_or(Value::Null),
-        }))
-    }
-
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn click_target(
         &mut self,
@@ -1023,11 +945,17 @@ impl CdpSession {
         // When `force` is requested on a concrete DOM target, dispatch directly on the element
         // so occluding overlays do not intercept a coordinate pointer click.
         if force && (target.is_some() || selector.is_some()) {
-            if let Ok(None) = self
+            match self
                 .try_dom_click_element(target, selector, x, y, btn_code, count)
                 .await
             {
-                return Ok("dom_force");
+                Ok(None) => return Ok("dom_force"),
+                Ok(Some(reason)) => {
+                    return Err(AutomationError::NotFound(format!(
+                        "force click failed: {reason}"
+                    )));
+                }
+                Err(err) => return Err(err),
             }
         }
         if self.ensure_visible_for_mouse_input().await? {
@@ -1136,13 +1064,18 @@ impl CdpSession {
     }
 
     pub async fn hover_point(&mut self, x: f64, y: f64) -> Result<()> {
+        let _ = self.hover_point_with_method(x, y).await?;
+        Ok(())
+    }
+
+    pub(crate) async fn hover_point_with_method(&mut self, x: f64, y: f64) -> Result<&'static str> {
         if self.ensure_visible_for_mouse_input().await? {
             self.send_command(
                 "Input.dispatchMouseEvent",
                 json!({ "type": "mouseMoved", "x": x, "y": y }),
             )
             .await?;
-            return Ok(());
+            return Ok("cdp_input");
         }
         let sx = if x.is_finite() { x } else { 0.0 };
         let sy = if y.is_finite() { y } else { 0.0 };
@@ -1160,8 +1093,13 @@ impl CdpSession {
                 return true;\
             }})()"
         );
-        self.eval_js(&expr).await?;
-        Ok(())
+        let ok = self.eval_js(&expr).await?.as_bool() == Some(true);
+        if !ok {
+            return Err(AutomationError::NotFound(format!(
+                "tab is hidden and DOM hover fallback found no element at ({sx}, {sy})"
+            )));
+        }
+        Ok("dom_fallback")
     }
 
     pub async fn drag_points(
@@ -1209,17 +1147,29 @@ impl CdpSession {
                     tokio::time::sleep(Duration::from_millis(step_delay_ms)).await;
                 }
                 let t = f64::from(i) / f64::from(clamped_steps);
-                self.send_command(
-                    "Input.dispatchMouseEvent",
-                    json!({
-                        "type": "mouseMoved",
-                        "x": from_x + (to_x - from_x) * t,
-                        "y": from_y + (to_y - from_y) * t,
-                        "button": "left",
-                        "buttons": 1
-                    }),
-                )
-                .await?;
+                let cur_x = from_x + (to_x - from_x) * t;
+                let cur_y = from_y + (to_y - from_y) * t;
+                if let Err(err) = self
+                    .send_command(
+                        "Input.dispatchMouseEvent",
+                        json!({
+                            "type": "mouseMoved",
+                            "x": cur_x,
+                            "y": cur_y,
+                            "button": "left",
+                            "buttons": 1
+                        }),
+                    )
+                    .await
+                {
+                    let _ = self
+                        .send_command(
+                            "Input.dispatchMouseEvent",
+                            json!({ "type": "mouseReleased", "x": cur_x, "y": cur_y, "button": "left", "clickCount": 1, "buttons": 0 }),
+                        )
+                        .await;
+                    return Err(err);
+                }
             }
             self.send_command(
                 "Input.dispatchMouseEvent",
@@ -1257,114 +1207,6 @@ impl CdpSession {
         Ok("dom_fallback")
     }
 
-    pub async fn upload_files(
-        &mut self,
-        backend_node_id: Option<i64>,
-        selector: Option<&str>,
-        files: &[String],
-    ) -> Result<Value> {
-        self.upload_files_in_session(backend_node_id, selector, files, None)
-            .await
-    }
-
-    pub(crate) async fn upload_files_in_session(
-        &mut self,
-        backend_node_id: Option<i64>,
-        selector: Option<&str>,
-        files: &[String],
-        oopif_session_id: Option<&str>,
-    ) -> Result<Value> {
-        if files.is_empty() {
-            return Err(AutomationError::InvalidArgument(
-                "upload_file requires a non-empty 'files' array".to_string(),
-            ));
-        }
-        self.enable_default_domains().await?;
-        let mut resolved_object_id: Option<String> = None;
-        let cdp_res = if let Some(node_id) = backend_node_id {
-            self.send_scoped_command(
-                oopif_session_id,
-                "DOM.setFileInputFiles",
-                json!({ "files": files, "backendNodeId": node_id }),
-            )
-            .await
-        } else if let Some(sel) = selector.map(str::trim).filter(|s| !s.is_empty()) {
-            let object_id = self.resolve_selector_object_id(sel).await?;
-            resolved_object_id = Some(object_id.clone());
-            self.send_command(
-                "DOM.setFileInputFiles",
-                json!({ "files": files, "objectId": object_id }),
-            )
-            .await
-        } else {
-            return Err(AutomationError::InvalidArgument(
-                "upload_file requires either 'element_index' or 'selector'".to_string(),
-            ));
-        };
-
-        if let Err(err) = cdp_res {
-            let not_allowed = err.to_string().to_ascii_lowercase().contains("not allowed");
-            if !self.is_extension_transport() || !not_allowed {
-                return Err(err);
-            }
-            // Chromium blocks `DOM.setFileInputFiles` over `chrome.debugger.sendCommand`
-            // with `-32000 Not allowed`; fall back to constructing a real `FileList` via
-            // `DataTransfer` inside the target `<input type="file">`.
-            let object_id = match resolved_object_id {
-                Some(oid) => oid,
-                None => {
-                    self.resolve_target_object_id_in_session(
-                        backend_node_id,
-                        selector,
-                        oopif_session_id,
-                    )
-                    .await?
-                }
-            };
-            let mut entries = Vec::with_capacity(files.len());
-            let mut total_bytes: u64 = 0;
-            for raw_path in files {
-                let path = Path::new(raw_path);
-                let meta = std::fs::metadata(path)?;
-                total_bytes = total_bytes.saturating_add(meta.len());
-                if total_bytes > MAX_EXTENSION_UPLOAD_TOTAL_BYTES {
-                    return Err(AutomationError::InvalidArgument(format!(
-                        "upload_file total size exceeds extension native messaging limit ({} bytes)",
-                        MAX_EXTENSION_UPLOAD_TOTAL_BYTES
-                    )));
-                }
-                let bytes = std::fs::read(path)?;
-                let name = path
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .unwrap_or("upload.bin");
-                entries.push(json!({
-                    "name": name,
-                    "mime": "application/octet-stream",
-                    "b64": base64::engine::general_purpose::STANDARD.encode(&bytes),
-                }));
-            }
-            let res = self
-                .send_scoped_command(
-                    oopif_session_id,
-                    "Runtime.callFunctionOn",
-                    json!({
-                        "objectId": object_id,
-                        "functionDeclaration": EXTENSION_UPLOAD_FILES_JS,
-                        "arguments": [{ "value": entries }],
-                        "returnByValue": true
-                    }),
-                )
-                .await?;
-            if let Some(exc) = res.get("exceptionDetails") {
-                return Err(AutomationError::BrowserCdp(format!(
-                    "upload_file DataTransfer fallback failed: {exc}"
-                )));
-            }
-        }
-        Ok(json!({ "uploaded_count": files.len(), "files": files }))
-    }
-
     pub async fn handle_dialog(
         &mut self,
         accept: bool,
@@ -1379,99 +1221,5 @@ impl CdpSession {
             .await?;
         let handled = self.take_pending_dialog();
         Ok(json!({ "accepted": accept, "prompt_text": prompt_text, "dialog": handled }))
-    }
-
-    pub async fn wait_for(
-        &mut self,
-        selector: Option<&str>,
-        text: Option<&str>,
-        network_idle: bool,
-        timeout_ms: u64,
-        interval_ms: u64,
-    ) -> Result<Value> {
-        let sel = selector.map(str::trim).filter(|s| !s.is_empty());
-        let txt = text.filter(|s| !s.is_empty());
-        if sel.is_none() && txt.is_none() && !network_idle {
-            return Err(AutomationError::InvalidArgument(
-                "wait_for requires at least one of 'selector', 'text', or 'network_idle'"
-                    .to_string(),
-            ));
-        }
-        let clamped_timeout = if timeout_ms == 0 {
-            10_000
-        } else {
-            timeout_ms.clamp(100, 60_000)
-        };
-        let clamped_interval = if interval_ms == 0 {
-            150
-        } else {
-            interval_ms.clamp(20, 5_000)
-        };
-
-        let start = Instant::now();
-        let deadline = start + Duration::from_millis(clamped_timeout);
-        let mut last_resource_count: Option<u64> = None;
-        let mut stable_ticks: u32 = 0;
-
-        loop {
-            let mut sel_ok = true;
-            if let Some(selector_str) = sel {
-                let sel_json = serde_json::to_string(selector_str)?;
-                let expr = format!(
-                    "(() => {{ {DEEP_QUERY_SELECTOR_JS} return ({WAIT_FOR_SELECTOR_VISIBLE_JS})({sel_json}); }})()"
-                );
-                let val = self.eval_js(&expr).await?;
-                sel_ok = val.as_bool() == Some(true)
-                    || (val.get("found").and_then(Value::as_bool) == Some(true)
-                        && val.get("visible").and_then(Value::as_bool) == Some(true));
-            }
-            let mut text_ok = true;
-            if sel_ok {
-                if let Some(needle) = txt {
-                    let needle_json = serde_json::to_string(needle)?;
-                    let expr = format!(
-                        "Boolean(document.body && ((document.body.innerText || document.body.textContent || '').includes({needle_json})))"
-                    );
-                    text_ok = self.eval_js(&expr).await?.as_bool() == Some(true);
-                }
-            }
-            let mut idle_ok = true;
-            if sel_ok && text_ok && network_idle {
-                let val = self
-                    .eval_js("(() => ({ ready: document.readyState === 'complete', count: (window.performance && performance.getEntriesByType) ? performance.getEntriesByType('resource').length : 0 }))()")
-                    .await?;
-                let ready = val.get("ready").and_then(Value::as_bool).unwrap_or(true);
-                let count = val.get("count").and_then(Value::as_u64).unwrap_or(0);
-                if ready {
-                    if last_resource_count == Some(count) {
-                        stable_ticks += 1;
-                    } else {
-                        last_resource_count = Some(count);
-                        stable_ticks = 0;
-                    }
-                    idle_ok = stable_ticks >= 1;
-                } else {
-                    stable_ticks = 0;
-                    idle_ok = false;
-                }
-            }
-
-            if sel_ok && text_ok && idle_ok {
-                return Ok(json!({
-                    "matched": true,
-                    "elapsed_ms": start.elapsed().as_millis() as u64,
-                    "selector": sel,
-                    "text": txt,
-                    "network_idle": network_idle,
-                }));
-            }
-            let now = Instant::now();
-            if now >= deadline {
-                return Err(AutomationError::BrowserCdp(format!(
-                    "wait_for timed out after {clamped_timeout}ms (selector={sel:?}, text={txt:?}, network_idle={network_idle})"
-                )));
-            }
-            tokio::time::sleep((deadline - now).min(Duration::from_millis(clamped_interval))).await;
-        }
     }
 }

@@ -45,11 +45,11 @@ bifrost install-mcp
 
 ```bash
 # 观察与只读诊断
-bifrost browser status
+bifrost browser status [--verbose]
 bifrost browser tabs [--claimed-only]
-bifrost browser state [--tab-id <id>] [--query <text>] [--include-screenshot]
-bifrost browser extract-content [--tab-id <id>] [--selector <css>] [--max-chars 8000] [--full-page]
-bifrost browser screenshot [--tab-id <id>] [--full-page] [--output page.png]  # 输出 PNG；传 --output 时写文件并省略 stdout 中的 raw data_base64
+bifrost browser state [--tab-id <id>] [--query <text>] [--include-screenshot] [--include-snapshot]
+bifrost browser extract-content [--tab-id <id>] [--selector <css>] [--max-chars 8000] [--full-page] [--format markdown|text|both]
+bifrost browser screenshot [--tab-id <id>] [--full-page] [--output page.png]  # 输出 PNG + DPR/logical 视口元数据；传 --output 时写文件并省略 stdout 中的 raw data_base64
 bifrost browser console [--tab-id <id>] [--level error] [--clear]
 bifrost browser history --scope tab|browser|all [--query <text>] [--limit 20]
 
