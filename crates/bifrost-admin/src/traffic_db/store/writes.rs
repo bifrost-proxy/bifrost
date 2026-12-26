@@ -343,30 +343,35 @@ impl TrafficDbStore {
         F: FnOnce(&mut TrafficRecord),
     {
         // 注意：recent_cache 只保存 summary，不保存完整 TrafficRecord。
-        // update 必须以 DB 为准，否则会出现“用精简结构覆盖写回导致字段丢失”的风险。
-        if let Some(mut record) = self.get_by_id_from_db(id) {
+        // update 必须以 DB 为准，并在 write_conn 锁内原子完成读-改-写，避免并发 update
+        //（例如后台客户端进程归因与流结束错误写入）互相用旧快照覆盖字段。
+        let updated_record = {
+            let mut conn = self.write_conn.lock();
+            let Some(mut record) = Self::get_by_id_from_conn(&conn, id) else {
+                return false;
+            };
             updater(&mut record);
-            if !self.persist_update(&record) {
+            if !self.persist_update_locked(&mut conn, &record) {
                 return false;
             }
-            {
-                let mut cache = self.recent_cache.write();
-                if Self::should_keep_in_cache(&record) {
-                    cache.put(
-                        record.id.clone(),
-                        TrafficSummaryCompact::from_record(&record),
-                    );
-                } else {
-                    cache.pop(&record.id);
-                }
-            }
-            if self.tx.receiver_count() > 0 {
-                let _ = self.tx.send(TrafficStoreEvent::Updated(record));
-            }
-            return true;
-        }
+            record
+        };
 
-        false
+        {
+            let mut cache = self.recent_cache.write();
+            if Self::should_keep_in_cache(&updated_record) {
+                cache.put(
+                    updated_record.id.clone(),
+                    TrafficSummaryCompact::from_record(&updated_record),
+                );
+            } else {
+                cache.pop(&updated_record.id);
+            }
+        }
+        if self.tx.receiver_count() > 0 {
+            let _ = self.tx.send(TrafficStoreEvent::Updated(updated_record));
+        }
+        true
     }
 
     pub(super) fn should_keep_in_cache(record: &TrafficRecord) -> bool {
@@ -379,8 +384,13 @@ impl TrafficDbStore {
         record.socket_status.as_ref().is_some_and(|s| s.is_open)
     }
 
+    #[cfg(test)]
     pub(super) fn persist_update(&self, record: &TrafficRecord) -> bool {
         let mut conn = self.write_conn.lock();
+        self.persist_update_locked(&mut conn, record)
+    }
+
+    fn persist_update_locked(&self, conn: &mut Connection, record: &TrafficRecord) -> bool {
         let upload_bytes = trusted_upload_bytes(record);
         let download_bytes = trusted_download_bytes(record);
         let flags = encode_flags(record);

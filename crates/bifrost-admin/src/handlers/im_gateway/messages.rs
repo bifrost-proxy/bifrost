@@ -492,7 +492,7 @@ pub(crate) async fn handle_messages_send_body(
         direction: MessageDirection::Outbound,
         status,
         timestamp: now_ms(),
-        target_id: Some(resolved.log_target_id),
+        target_id: Some(resolved.target.receive_id.clone()),
         target_name: Some(resolved.log_target_name),
         message_id,
         msg_type: Some(log_msg_type),
@@ -1078,7 +1078,7 @@ pub(super) async fn handle_message_bundle_send(
                 MessageStatus::Failed
             },
             timestamp: now_ms(),
-            target_id: Some(log_target_id.clone()),
+            target_id: Some(target.receive_id.clone()),
             target_name: Some(log_target_name.clone()),
             message_id: message_id.clone(),
             msg_type: Some(delivered_kind.clone()),

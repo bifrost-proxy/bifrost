@@ -432,27 +432,31 @@ impl TrafficDbStore {
 
     pub(super) fn get_by_id_from_db(&self, id: &str) -> Option<TrafficRecord> {
         let conn = self.read_pool.acquire();
+        Self::get_by_id_from_conn(&conn, id)
+    }
+
+    pub(super) fn get_by_id_from_conn(conn: &Connection, id: &str) -> Option<TrafficRecord> {
         conn.query_row(
-                "SELECT sequence, id, timestamp, host, method, status, protocol, url, path, \
-                 content_type, request_content_type, request_size, response_size, upload_bytes, download_bytes, duration_ms, \
-                 listener_port, client_ip, client_app, client_pid, client_path, account_name, flags, frame_count, \
-                 last_frame_id, socket_is_open, socket_send_count, socket_receive_count, \
-                 socket_send_bytes, socket_receive_bytes, socket_frame_count, \
-                 devtools_client_req_id \
-                 FROM traffic_records WHERE id = ?",
-                [id],
-                |row| {
-                    // Keep the outer SQLite cursor open so both reads share its
-                    // snapshot. A stream can finish between reading the byte
-                    // counters and fetching the error from the details table.
-                    let mut record = Self::row_to_record_core(row)?;
-                    Self::load_record_details(&conn, id, &mut record);
-                    Ok(record)
-                },
-            )
-            .optional()
-            .ok()
-            .flatten()
+            "SELECT sequence, id, timestamp, host, method, status, protocol, url, path, \
+             content_type, request_content_type, request_size, response_size, upload_bytes, download_bytes, duration_ms, \
+             listener_port, client_ip, client_app, client_pid, client_path, account_name, flags, frame_count, \
+             last_frame_id, socket_is_open, socket_send_count, socket_receive_count, \
+             socket_send_bytes, socket_receive_bytes, socket_frame_count, \
+             devtools_client_req_id \
+             FROM traffic_records WHERE id = ?",
+            [id],
+            |row| {
+                // Keep the outer SQLite cursor open so both reads share its
+                // snapshot. A stream can finish between reading the byte
+                // counters and fetching the error from the details table.
+                let mut record = Self::row_to_record_core(row)?;
+                Self::load_record_details(conn, id, &mut record);
+                Ok(record)
+            },
+        )
+        .optional()
+        .ok()
+        .flatten()
     }
 
     pub fn get_by_ids(&self, ids: &[&str]) -> Vec<TrafficSummaryCompact> {
