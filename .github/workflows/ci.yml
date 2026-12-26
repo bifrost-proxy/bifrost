@@ -403,7 +403,6 @@ jobs:
       BIFROST_DISABLE_TRAY: "1"
       BIFROST_SYNC_DISABLE_AUTO_LOGIN_PROMPT: "1"
       NO_PROXY: "*"
-      no_proxy: "*"
     steps:
       - uses: actions/checkout@v4
       - name: Download prebuilt web frontend
@@ -1961,7 +1960,6 @@ jobs:
       BIFROST_DISABLE_TRAY: "1"
       BIFROST_SYNC_DISABLE_AUTO_LOGIN_PROMPT: "1"
       NO_PROXY: "*"
-      no_proxy: "*"
     steps:
       - uses: actions/checkout@v4
       - name: Download prebuilt web frontend

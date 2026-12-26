@@ -119,3 +119,22 @@ class SchedulingTests(unittest.TestCase):
                     "full_matrix == 'true'" in body or "ci:full-matrix" in body,
                     f"{job} should be tiered to main/workflow_dispatch/ci:full-matrix",
                 )
+
+    def test_no_case_insensitive_duplicate_env_keys(self):
+        # GitHub Actions rejects workflows where an env: mapping defines two keys
+        # differing only in case (e.g. NO_PROXY and no_proxy).
+        for job, body in JOBS.items():
+            for match in re.finditer(r"^( +)env:(?: &[\w-]+)?\n((?:\1  .*\n)+)", body, re.MULTILINE):
+                seen = {}
+                for line in match.group(2).splitlines():
+                    key_match = re.match(r"^ +([A-Za-z_][A-Za-z0-9_]*)\s*:", line)
+                    if not key_match:
+                        continue
+                    key = key_match.group(1)
+                    lower = key.lower()
+                    self.assertNotIn(
+                        lower,
+                        seen,
+                        f"job {job} defines duplicate case-insensitive env keys: {seen.get(lower)} and {key}",
+                    )
+                    seen[lower] = key
