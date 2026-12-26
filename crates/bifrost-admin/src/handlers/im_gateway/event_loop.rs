@@ -549,10 +549,59 @@ pub(super) fn resolve_worker_anchor_for_event(
     if candidates.is_empty() {
         return None;
     }
-    mctx.manager_store
+    let (anchor, task) = mctx
+        .manager_store
         .resolve_worker_anchor(provider_id, &candidates)
         .ok()
-        .flatten()
+        .flatten()?;
+    if event.source.chat_type.as_deref() == Some("group") {
+        let current_chat_id = event
+            .source
+            .chat_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|v| !v.is_empty())?;
+        if !manager::manager_task_belongs_to_group_chat(&task, current_chat_id) {
+            return None;
+        }
+    }
+    Some((anchor, task))
+}
+
+pub(super) fn maybe_revoke_owner_session_grants_for_command(
+    owner_approval: Option<&Arc<crate::im_gateway::OwnerApprovalCoordinator>>,
+    provider_id: &str,
+    event: &ImEvent,
+    session_key: &str,
+    command_text: &str,
+) {
+    let is_session_reset = matches!(command_text.trim(), "/clear" | "/reset")
+        || matches!(
+            crate::im_gateway::external_cli::parse_external_cli_resume_slash_command(command_text),
+            Some(Ok(
+                crate::im_gateway::external_cli::ExternalCliResumeSlashCommand::New
+            ))
+        );
+    if !is_session_reset {
+        return;
+    }
+    let Some(coordinator) = owner_approval else {
+        return;
+    };
+    let thread_scope_key =
+        crate::im_gateway::owner_auth::build_thread_scope_key(provider_id, event, session_key);
+    if let Err(error) = coordinator.grant_store().revoke_session_grants(
+        provider_id,
+        session_key,
+        Some(&thread_scope_key),
+    ) {
+        warn!(
+            provider_id,
+            session_key,
+            error = %error,
+            "failed to revoke Owner session grants on session reset command"
+        );
+    }
 }
 
 pub(super) fn extract_worker_task_ids_from_text(text: &str) -> Vec<String> {
@@ -1543,6 +1592,14 @@ pub(super) async fn run_event_loop_with_options(
         };
         if inbound_dispatch.priority_worker_task_id.is_none() && provider.is_manager_mode() {
             if let Some(mctx) = options.manager_context.as_ref() {
+                let current_group_chat_id = is_group_event.then(|| {
+                    event
+                        .source
+                        .chat_id
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|v| !v.is_empty())
+                });
                 let matched_ids: Vec<String> =
                     extract_worker_task_ids_from_text(&inbound_dispatch.message_text)
                         .into_iter()
@@ -1551,7 +1608,18 @@ pub(super) async fn run_event_loop_with_options(
                                 .get_task(tid)
                                 .ok()
                                 .flatten()
-                                .is_some_and(|t| t.provider_id == provider.id)
+                                .is_some_and(|t| {
+                                    if t.provider_id != provider.id {
+                                        return false;
+                                    }
+                                    match current_group_chat_id {
+                                        Some(Some(cid)) => {
+                                            manager::manager_task_belongs_to_group_chat(&t, cid)
+                                        }
+                                        Some(None) => false,
+                                        None => true,
+                                    }
+                                })
                         })
                         .collect();
                 if matched_ids.len() == 1 {
@@ -1657,8 +1725,28 @@ pub(super) async fn run_event_loop_with_options(
                             continue;
                         }
 
+                        // ── Owner in-thread takeover: promote active/pending non-owner approvals ──
+                        let session_active = agent_session_manager.is_session_active(&session_key);
+                        if owner_approval::handle_owner_in_thread_takeover_if_applicable(
+                            &provider,
+                            &provider_store,
+                            &event,
+                            &session_key,
+                            &agent_message,
+                            session_active,
+                            options.owner_approval.as_ref(),
+                        )
+                        .await
+                        {
+                            if let Some(turn_id) = inbound_dispatch.group_turn_id.as_deref() {
+                                let _ = group_context_store.mark_turn_completed(turn_id, now_ms());
+                            }
+                            pending_completion.complete();
+                            continue;
+                        }
+
                         // ── Guide/Queue mode: check if session is busy ──
-                        if agent_session_manager.is_session_active(&session_key) {
+                        if session_active {
                             handle_busy_message(
                                 &agent_message,
                                 &session_key,
@@ -1716,6 +1804,13 @@ pub(super) async fn run_event_loop_with_options(
                         )
                         .await
                         {
+                            maybe_revoke_owner_session_grants_for_command(
+                                options.owner_approval.as_ref(),
+                                &provider.id,
+                                &event,
+                                &session_key,
+                                &agent_message,
+                            );
                             external_runner::finalize_current_feishu_thread_binding(
                                 &group_context_store,
                                 &provider.id,
@@ -1845,8 +1940,28 @@ pub(super) async fn run_event_loop_with_options(
                     continue;
                 }
 
+                // ── Owner in-thread takeover: promote active/pending non-owner approvals ──
+                let session_active = agent_session_manager.is_session_active(&session_key);
+                if owner_approval::handle_owner_in_thread_takeover_if_applicable(
+                    &provider,
+                    &provider_store,
+                    &event,
+                    &session_key,
+                    &message_text,
+                    session_active,
+                    options.owner_approval.as_ref(),
+                )
+                .await
+                {
+                    if let Some(turn_id) = inbound_dispatch.group_turn_id.as_deref() {
+                        let _ = group_context_store.mark_turn_completed(turn_id, now_ms());
+                    }
+                    pending_completion.complete();
+                    continue;
+                }
+
                 // ── Guide/Queue mode: check if session is busy ──
-                if agent_session_manager.is_session_active(&session_key) {
+                if session_active {
                     handle_busy_message(
                         &message_text,
                         &session_key,
@@ -1897,6 +2012,13 @@ pub(super) async fn run_event_loop_with_options(
                 )
                 .await
                 {
+                    maybe_revoke_owner_session_grants_for_command(
+                        options.owner_approval.as_ref(),
+                        &provider.id,
+                        &event,
+                        &session_key,
+                        &message_text,
+                    );
                     external_runner::finalize_current_feishu_thread_binding(
                         &group_context_store,
                         &provider.id,
@@ -2971,6 +3093,8 @@ pub(super) async fn prepare_group_inbound_dispatch(
     }
 }
 
+#[cfg(test)]
+pub(super) use external_runner::should_inject_manager_runtime_context;
 mod external_runner;
 use external_runner::*;
 mod session_dispatch;

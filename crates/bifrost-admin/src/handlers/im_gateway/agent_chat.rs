@@ -280,10 +280,12 @@ pub(super) async fn handle_im_new_group_command(
     }
 
     if trimmed == "/status" {
-        let detail = ctx.agent_session_manager.get_session_detail(session_key);
+        let non_owner_group =
+            crate::im_gateway::owner_auth::is_non_owner_group_event(ctx.provider, ctx.event);
+        let mut detail = ctx.agent_session_manager.get_session_detail(session_key);
         let runner_id_override = ctx.group_context_store.runner_id_by_session(session_key).ok().flatten();
         let status_context = resolve_im_status_runtime_context(agent_config, &ctx.external_cli_config_store.load(), &ctx.provider.id, session_key, runner_id_override.as_deref());
-        let default_work_dir = ctx
+        let raw_default_work_dir = ctx
             .group_context_store
             .work_dir_by_session(session_key)
             .ok()
@@ -291,6 +293,18 @@ pub(super) async fn handle_im_new_group_command(
             .unwrap_or_else(|| agent_config.resolve_work_dir())
             .display()
             .to_string();
+        let default_work_dir = if non_owner_group {
+            if let Some(d) = detail.as_mut() {
+                d.work_dir = d.work_dir.as_deref().map(
+                    crate::im_gateway::owner_auth::sanitize_display_work_dir_for_non_owner,
+                );
+            }
+            crate::im_gateway::owner_auth::sanitize_display_work_dir_for_non_owner(
+                &raw_default_work_dir,
+            )
+        } else {
+            raw_default_work_dir
+        };
         let device_name = current_device_name();
         let reply = build_im_status_text(
             detail.as_ref(),
@@ -327,10 +341,13 @@ pub(super) async fn handle_im_new_group_command(
     }
 
     if trimmed == "/pwd" {
-        let reply = format_effective_im_work_dir(
+        let non_owner_group =
+            crate::im_gateway::owner_auth::is_non_owner_group_event(ctx.provider, ctx.event);
+        let reply = format_effective_im_work_dir_for_caller(
             ctx.group_context_store,
             session_key,
             agent_config,
+            non_owner_group,
         );
         send_agent_reply(
             ctx.client,
@@ -1166,6 +1183,15 @@ pub(super) fn inbound_message_preview(
 
     // /status — show session status or busy indicator
     if trimmed == "/status" {
+        let non_owner_group =
+            crate::im_gateway::owner_auth::is_non_owner_group_event(provider, event);
+        let sanitized_default_work_dir = ctx.default_work_dir.as_deref().map(|dir| {
+            if non_owner_group {
+                crate::im_gateway::owner_auth::sanitize_display_work_dir_for_non_owner(dir)
+            } else {
+                dir.to_string()
+            }
+        });
         let runner_id_override = ctx.group_context_store.runner_id_by_session(session_key).ok().flatten();
         let mut status_context = resolve_im_status_runtime_context(ctx.agent_config, &ctx.external_cli_config_store.load(), &ctx.provider.id, session_key, runner_id_override.as_deref());
         fill_missing_status_context(&mut status_context, &ctx.status_context);
@@ -1173,20 +1199,30 @@ pub(super) fn inbound_message_preview(
         let queue_info = format_status_queue_info(queue_items.len());
         let device_name = current_device_name();
         // Try to get session detail from idle sessions
-        if let Some(detail) = agent_session_manager.get_session_detail(session_key) {
+        if let Some(mut detail) = agent_session_manager.get_session_detail(session_key) {
+            if non_owner_group {
+                detail.work_dir = detail.work_dir.as_deref().map(
+                    crate::im_gateway::owner_auth::sanitize_display_work_dir_for_non_owner,
+                );
+            }
             let reply = build_im_status_text(
                 Some(&detail),
                 &status_context,
-                ctx.default_work_dir.as_deref(),
+                sanitized_default_work_dir.as_deref(),
                 &ImStatusChannelContext { provider, device_name: &device_name, session_key, queue_info: &queue_info, status: "Ready" },
             );
             send_agent_ephemeral_or_reply(client, provider, event, &reply, message_log_store, Some(FollowUpContext::Status)).await;
         } else if let Some(mut status) = agent_session_manager.get_active_turn_status(session_key) {
+            if non_owner_group {
+                status.work_dir = status.work_dir.as_deref().map(
+                    crate::im_gateway::owner_auth::sanitize_display_work_dir_for_non_owner,
+                );
+            }
             status.pending_guide_messages = merge_pending_guide_messages(
                 &status.pending_guide_messages,
                 queue_manager.guide_status(session_key),
             );
-            let reply = build_active_im_status_text(&status, &status_context, ctx.default_work_dir.as_deref(), &ImStatusChannelContext { provider, device_name: &device_name, session_key, queue_info: &queue_info, status: "Running" });
+            let reply = build_active_im_status_text(&status, &status_context, sanitized_default_work_dir.as_deref(), &ImStatusChannelContext { provider, device_name: &device_name, session_key, queue_info: &queue_info, status: "Running" });
             send_agent_ephemeral_or_reply(client, provider, event, &reply, message_log_store, Some(FollowUpContext::Status)).await;
         } else {
             // Session is currently being processed (taken out of the pool)
@@ -1194,7 +1230,7 @@ pub(super) fn inbound_message_preview(
             let mut reply = build_im_status_text(
                 None,
                 &status_context,
-                ctx.default_work_dir.as_deref(),
+                sanitized_default_work_dir.as_deref(),
                 &ImStatusChannelContext {
                     provider,
                     device_name: &device_name,
@@ -1219,10 +1255,13 @@ pub(super) fn inbound_message_preview(
     }
 
     if trimmed == "/pwd" {
-        let reply = format_effective_im_work_dir(
+        let non_owner_group =
+            crate::im_gateway::owner_auth::is_non_owner_group_event(provider, event);
+        let reply = format_effective_im_work_dir_for_caller(
             ctx.group_context_store,
             session_key,
             ctx.agent_config,
+            non_owner_group,
         );
         send_agent_reply(client, provider, event, &reply, message_log_store).await;
         return;

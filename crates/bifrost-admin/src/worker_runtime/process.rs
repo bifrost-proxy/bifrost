@@ -594,6 +594,20 @@ impl ManagedWorker {
         .await
     }
 
+    /// Dispatch a worker request with no upper execution deadline (e.g. waiting
+    /// for interactive human Owner approval). Still fails closed immediately if
+    /// the worker exits, crashes, or the request is cancelled.
+    pub async fn request_with_id_unbounded(
+        &self,
+        request_id: String,
+        job_id: Option<String>,
+        operation: impl Into<String>,
+        payload: serde_json::Value,
+    ) -> Result<serde_json::Value, String> {
+        self.request_with_id_dispatch(request_id, job_id, operation.into(), payload, None, false)
+            .await
+    }
+
     async fn request_with_id_inner(
         &self,
         request_id: String,
@@ -601,6 +615,27 @@ impl ManagedWorker {
         operation: String,
         payload: serde_json::Value,
         timeout_override: Option<Duration>,
+        control_lane: bool,
+    ) -> Result<serde_json::Value, String> {
+        let effective_timeout = Some(timeout_override.unwrap_or(self.request_timeout));
+        self.request_with_id_dispatch(
+            request_id,
+            job_id,
+            operation,
+            payload,
+            effective_timeout,
+            control_lane,
+        )
+        .await
+    }
+
+    async fn request_with_id_dispatch(
+        &self,
+        request_id: String,
+        job_id: Option<String>,
+        operation: String,
+        payload: serde_json::Value,
+        effective_timeout: Option<Duration>,
         control_lane: bool,
     ) -> Result<serde_json::Value, String> {
         let (cancel_tx, mut cancel_rx) = watch::channel(false);
@@ -720,12 +755,12 @@ impl ManagedWorker {
         }
 
         jobs::mark_running(&request_id);
-        let timeout = timeout_override.unwrap_or(self.request_timeout);
         let job_id_for_cancel = job_id.clone();
         let request = WorkerRequest {
             request_id: request_id.clone(),
             job_id,
-            deadline_unix_ms: Some(now_ms().saturating_add(timeout.as_millis() as u64)),
+            deadline_unix_ms: effective_timeout
+                .map(|timeout| now_ms().saturating_add(timeout.as_millis() as u64)),
             operation,
             payload,
         };
@@ -767,7 +802,11 @@ impl ManagedWorker {
                 .await;
         }
 
-        let response = match tokio::time::timeout(timeout, receiver).await {
+        let wait_result = match effective_timeout {
+            Some(timeout) => tokio::time::timeout(timeout, receiver).await,
+            None => Ok(receiver.await),
+        };
+        let response = match wait_result {
             Ok(Ok(response)) => response,
             Ok(Err(_)) => {
                 let error = "worker response channel closed".to_string();
@@ -782,7 +821,10 @@ impl ManagedWorker {
                         job_id: job_id_for_cancel,
                     })
                     .await;
-                let error = format!("worker request '{request_id}' timed out after {timeout:?}");
+                let error = format!(
+                    "worker request '{request_id}' timed out after {:?}",
+                    effective_timeout.unwrap_or_default()
+                );
                 jobs::mark_failed(&request_id, error.clone());
                 return Err(error);
             }

@@ -93,23 +93,28 @@ describe("OwnerGrantsSection", () => {
   it("renders active grants, revokes a single grant, and clears all grants", async () => {
     const sampleGrants: imGatewayApi.ImOwnerGrant[] = [
       {
-        grant_id: "og_thread_1",
+        grant_id: "og_multi_1",
         provider_id: "feishu-main",
+        chat_id: "oc_group_a",
         requester_open_id: "ou_guest_1",
         granted_by_open_id: "ou_owner_1",
-        scope: "thread_session",
-        thread_scope_key: "feishu:feishu-main:oc_1:thread:omt_1",
+        scope: "multi_use",
+        max_uses: 5,
+        use_count: 2,
         risk_tier: "write",
         action_pattern: "cmd:cargo test",
         summary: "cargo test",
         created_at: 1_710_000_000_000,
       },
       {
-        grant_id: "og_always_2",
+        grant_id: "og_session_2",
         provider_id: "feishu-main",
+        chat_id: "oc_group_b",
         requester_open_id: "ou_guest_2",
         granted_by_open_id: "ou_owner_1",
-        scope: "always",
+        scope: "session_always",
+        session_key: "im:feishu-main:group:oc_group_b",
+        thread_scope_key: "feishu:feishu-main:oc_group_b:session:im:feishu-main:group:oc_group_b",
         risk_tier: "sensitive_read",
         action_pattern: "sensitive_path:~/.config/",
         summary: "read config",
@@ -135,12 +140,14 @@ describe("OwnerGrantsSection", () => {
     });
     await flush();
 
+    expect(container.textContent).toContain("oc_group_a");
     expect(container.textContent).toContain("ou_guest_1");
+    expect(container.textContent).toContain("2/5");
     expect(container.textContent).toContain("cmd:cargo test");
     expect(container.textContent).toContain("sensitive_path:~/.config/");
 
     const revokeBtn = container.querySelector(
-      '[data-testid="owner-grant-revoke-og_thread_1"]',
+      '[data-testid="owner-grant-revoke-og_multi_1"]',
     ) as HTMLButtonElement;
     expect(revokeBtn).not.toBeNull();
     await act(async () => {
@@ -158,7 +165,7 @@ describe("OwnerGrantsSection", () => {
 
     expect(imGatewayApi.revokeOwnerGrant).toHaveBeenCalledWith(
       "feishu-main",
-      "og_thread_1",
+      "og_multi_1",
     );
 
     const clearBtn = container.querySelector(

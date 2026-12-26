@@ -9,12 +9,12 @@ use tracing::{debug, warn};
 
 use crate::im_gateway::owner_auth::{
     ActionClassificationInput, ApprovalCheckResponse, OWNER_APPROVAL_TOKEN_ENV,
-    OWNER_APPROVAL_URL_ENV,
+    OWNER_APPROVAL_URL_ENV, SKIP_ACTION_FEEDBACK_REASON,
 };
 
 use super::ExternalCliRunRequest;
 
-const HTTP_APPROVAL_TIMEOUT_SECS: u64 = 360;
+const HTTP_APPROVAL_CONNECT_TIMEOUT_SECS: u64 = 10;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AppServerApprovalRequest {
@@ -47,6 +47,8 @@ impl AppServerApprovalRequest {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AppServerApprovalDecision {
     Accept,
+    /// Skip this risky action and let the Agent continue the remaining analysis/reply.
+    Skip,
     Decline,
     DeclineAndStop,
 }
@@ -208,17 +210,32 @@ pub(super) fn build_approval_jsonrpc_response(
     req_id: &Value,
     decision: AppServerApprovalDecision,
 ) -> Value {
-    let decision_str = match decision {
-        AppServerApprovalDecision::Accept => "accept",
-        AppServerApprovalDecision::Decline | AppServerApprovalDecision::DeclineAndStop => "decline",
-    };
-    serde_json::json!({
-        "jsonrpc": "2.0",
-        "id": req_id,
-        "result": {
-            "decision": decision_str
+    match decision {
+        AppServerApprovalDecision::Accept => serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {
+                "decision": "accept"
+            }
+        }),
+        AppServerApprovalDecision::Skip => serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {
+                "decision": "decline",
+                "reason": SKIP_ACTION_FEEDBACK_REASON
+            }
+        }),
+        AppServerApprovalDecision::Decline | AppServerApprovalDecision::DeclineAndStop => {
+            serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "result": {
+                    "decision": "decline"
+                }
+            })
         }
-    })
+    }
 }
 
 /// Resolve the effective approval handler for an app-server run:
@@ -258,9 +275,11 @@ pub fn build_http_approval_handler(
     bearer_token: String,
     workspace_roots: Vec<String>,
 ) -> AppServerApprovalHandler {
+    // No total request timeout: Owner approval waits indefinitely by default
+    // until Owner clicks a card button or the turn is explicitly stopped/cancelled.
     let client = reqwest::Client::builder()
         .no_proxy()
-        .timeout(Duration::from_secs(HTTP_APPROVAL_TIMEOUT_SECS))
+        .connect_timeout(Duration::from_secs(HTTP_APPROVAL_CONNECT_TIMEOUT_SECS))
         .build()
         .unwrap_or_else(|_| reqwest::Client::new());
     Arc::new(move |req: AppServerApprovalRequest| {
@@ -298,6 +317,9 @@ pub fn build_http_approval_handler(
             match resp.json::<ApprovalCheckResponse>().await {
                 Ok(body) if body.allowed => AppServerApprovalDecision::Accept,
                 Ok(body) if body.stop_turn => AppServerApprovalDecision::DeclineAndStop,
+                Ok(body) if body.skipped || body.decision == "skip" => {
+                    AppServerApprovalDecision::Skip
+                }
                 Ok(_) => AppServerApprovalDecision::Decline,
                 Err(error) => {
                     warn!(error = %error, "failed to parse owner-approval HTTP response; failing closed");
@@ -367,6 +389,20 @@ mod tests {
                 AppServerApprovalDecision::Accept
             )["result"]["decision"],
             "accept"
+        );
+        assert_eq!(
+            build_approval_jsonrpc_response(
+                &serde_json::json!(42),
+                AppServerApprovalDecision::Skip
+            )["result"]["decision"],
+            "decline"
+        );
+        assert_eq!(
+            build_approval_jsonrpc_response(
+                &serde_json::json!(42),
+                AppServerApprovalDecision::Skip
+            )["result"]["reason"],
+            SKIP_ACTION_FEEDBACK_REASON
         );
         assert_eq!(
             build_approval_jsonrpc_response(
@@ -449,6 +485,19 @@ mod tests {
                                         })
                                         .to_string(),
                                     ),
+                                    "Bearer skip" => (
+                                        StatusCode::OK,
+                                        serde_json::json!({
+                                            "decision": "skip",
+                                            "allowed": false,
+                                            "skipped": true,
+                                            "stopTurn": false,
+                                            "riskTier": "write",
+                                            "actionPattern": "cmd:x",
+                                            "reason": SKIP_ACTION_FEEDBACK_REASON
+                                        })
+                                        .to_string(),
+                                    ),
                                     "Bearer stop" => (
                                         StatusCode::OK,
                                         serde_json::json!({
@@ -527,6 +576,12 @@ mod tests {
         assert_eq!(
             (h_deny)(sample_req()).await,
             AppServerApprovalDecision::Decline
+        );
+
+        let h_skip = build_http_approval_handler(url.clone(), "skip".to_string(), Vec::new());
+        assert_eq!(
+            (h_skip)(sample_req()).await,
+            AppServerApprovalDecision::Skip
         );
 
         let h_stop = build_http_approval_handler(url.clone(), "stop".to_string(), Vec::new());
