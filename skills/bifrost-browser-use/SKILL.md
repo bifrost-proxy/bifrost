@@ -48,7 +48,7 @@ bifrost browser status
 bifrost browser tabs [--claimed-only]
 bifrost browser state [--tab-id <id>] [--query <text>] [--include-screenshot]
 bifrost browser extract-content [--tab-id <id>] [--selector <css>] [--max-chars 8000] [--full-page]
-bifrost browser screenshot [--tab-id <id>] [--full-page] [--output page.png]
+bifrost browser screenshot [--tab-id <id>] [--full-page] [--output page.png]  # 输出 PNG；传 --output 时写文件并省略 stdout 中的 raw data_base64
 bifrost browser console [--tab-id <id>] [--level error] [--clear]
 bifrost browser history --scope tab|browser|all [--query <text>] [--limit 20]
 

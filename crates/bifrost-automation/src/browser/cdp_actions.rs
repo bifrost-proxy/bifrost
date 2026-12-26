@@ -6,7 +6,9 @@ use base64::Engine as _;
 use serde_json::{json, Value};
 
 use crate::ax::{AxElement, AxSnapshot};
-use crate::browser::cdp::{normalize_console_level, quad_rect, CdpSession};
+use crate::browser::cdp::{
+    mouse_button_dom_code, normalize_console_level, quad_rect, CdpSession, DOM_CLICK_ELEMENT_JS,
+};
 use crate::browser::cdp_content::{
     query_selector_deep_expr, DEEP_QUERY_SELECTOR_JS, DEFAULT_ACTION_TIMEOUT_MS,
     DEFAULT_EXTRACT_MAX_CHARS,
@@ -206,10 +208,28 @@ pub(crate) async fn dispatch_tab_command(
                 _ => MouseButton::Left,
             };
             let click_count = opt_u64(args, "click_count", 1).clamp(1, 3) as u32;
-            session.click_point(x, y, button, click_count).await?;
+            let method = Box::pin(session.click_target(
+                indices.element.as_ref(),
+                selector,
+                x,
+                y,
+                button,
+                click_count,
+            ))
+            .await?;
+            let mut clicked = json!({
+                "x": x,
+                "y": y,
+                "button": button,
+                "click_count": click_count,
+                "method": method,
+            });
+            if method == "dom_fallback" {
+                clicked["visibility_state"] = json!("hidden");
+            }
             Ok(json!({
                 "tab_id": tab_id,
-                "clicked": { "x": x, "y": y, "button": button, "click_count": click_count }
+                "clicked": clicked
             }))
         }
         "hover" => {
@@ -223,7 +243,7 @@ pub(crate) async fn dispatch_tab_command(
                 "y",
             )
             .await?;
-            session.hover_point(x, y).await?;
+            Box::pin(session.hover_point(x, y)).await?;
             Ok(json!({ "tab_id": tab_id, "hovered": { "x": x, "y": y } }))
         }
         "drag" => {
@@ -499,7 +519,7 @@ pub(crate) async fn dispatch_tab_command(
             Ok(json!({ "tab_id": tab_id, "method": method, "result": result }))
         }
         "set_viewport" | "print_pdf" | "wait_for_response" | "history" => {
-            dispatch_extra_tab_command(session, op, tab_id, args).await
+            Box::pin(dispatch_extra_tab_command(session, op, tab_id, args)).await
         }
         other => Err(AutomationError::InvalidArgument(format!(
             "unknown browser_use command '{other}'"
@@ -952,12 +972,123 @@ impl CdpSession {
         }))
     }
 
+    pub(crate) async fn click_target(
+        &mut self,
+        target: Option<&ResolvedElementRef>,
+        selector: Option<&str>,
+        x: f64,
+        y: f64,
+        button: MouseButton,
+        click_count: u32,
+    ) -> Result<&'static str> {
+        if self.ensure_visible_for_mouse_input().await? {
+            self.dispatch_cdp_mouse_click(x, y, button, click_count)
+                .await?;
+            return Ok("cdp_input");
+        }
+
+        let btn_code = mouse_button_dom_code(button);
+        let count = click_count.max(1);
+        if let Some(el_ref) = target {
+            let (oopif_sid, offset) = self.oopif_context(Some(el_ref));
+            let local_x = x - offset.0;
+            let local_y = y - offset.1;
+            let object_id = self
+                .resolve_backend_node_object_id_in_session(
+                    el_ref.backend_node_id,
+                    oopif_sid.as_deref(),
+                )
+                .await?;
+            let res = self
+                .send_scoped_command(
+                    oopif_sid.as_deref(),
+                    "Runtime.callFunctionOn",
+                    json!({
+                        "objectId": object_id,
+                        "functionDeclaration": DOM_CLICK_ELEMENT_JS,
+                        "arguments": [
+                            { "value": local_x },
+                            { "value": local_y },
+                            { "value": btn_code },
+                            { "value": count }
+                        ],
+                        "returnByValue": true
+                    }),
+                )
+                .await?;
+            if let Some(exc) = res.get("exceptionDetails") {
+                return Err(AutomationError::BrowserCdp(format!(
+                    "DOM click fallback threw exception: {exc}"
+                )));
+            }
+            if res.pointer("/result/value/found").and_then(Value::as_bool) != Some(true) {
+                let reason = res
+                    .pointer("/result/value/reason")
+                    .and_then(Value::as_str)
+                    .unwrap_or("element could not be clicked");
+                return Err(AutomationError::BrowserCdp(format!(
+                    "tab is hidden (visibilityState='hidden') and DOM click fallback failed: {reason}"
+                )));
+            }
+            return Ok("dom_fallback");
+        }
+
+        if let Some(sel) = selector.map(str::trim).filter(|s| !s.is_empty()) {
+            let sel_json = serde_json::to_string(sel)?;
+            let sx = if x.is_finite() { x } else { 0.0 };
+            let sy = if y.is_finite() { y } else { 0.0 };
+            let expr = format!(
+                "(() => {{\
+                    {DEEP_QUERY_SELECTOR_JS}\
+                    const el = querySelectorDeep(document, {sel_json});\
+                    if (!el) return {{ found: false, reason: 'selector not found' }};\
+                    return ({DOM_CLICK_ELEMENT_JS}).call(el, {sx}, {sy}, {btn_code}, {count});\
+                }})()"
+            );
+            let val = self.eval_js(&expr).await?;
+            if val.get("found").and_then(Value::as_bool) != Some(true) {
+                let reason = val
+                    .get("reason")
+                    .and_then(Value::as_str)
+                    .unwrap_or("selector not found");
+                return Err(AutomationError::BrowserCdp(format!(
+                    "tab is hidden (visibilityState='hidden') and DOM click fallback for '{sel}' failed: {reason}"
+                )));
+            }
+            return Ok("dom_fallback");
+        }
+
+        self.dispatch_dom_click_at_point(x, y, button, click_count)
+            .await?;
+        Ok("dom_fallback")
+    }
+
     pub async fn hover_point(&mut self, x: f64, y: f64) -> Result<()> {
-        self.send_command(
-            "Input.dispatchMouseEvent",
-            json!({ "type": "mouseMoved", "x": x, "y": y }),
-        )
-        .await?;
+        if self.ensure_visible_for_mouse_input().await? {
+            self.send_command(
+                "Input.dispatchMouseEvent",
+                json!({ "type": "mouseMoved", "x": x, "y": y }),
+            )
+            .await?;
+            return Ok(());
+        }
+        let sx = if x.is_finite() { x } else { 0.0 };
+        let sy = if y.is_finite() { y } else { 0.0 };
+        let expr = format!(
+            "(() => {{\
+                const el = document.elementFromPoint ? document.elementFromPoint({sx}, {sy}) : null;\
+                if (!el) return false;\
+                const init = {{ bubbles: true, cancelable: true, composed: true, view: window, clientX: {sx}, clientY: {sy} }};\
+                if (typeof PointerEvent === 'function') {{\
+                    el.dispatchEvent(new PointerEvent('pointerover', Object.assign({{ pointerId: 1, pointerType: 'mouse', isPrimary: true }}, init)));\
+                    el.dispatchEvent(new PointerEvent('pointermove', Object.assign({{ pointerId: 1, pointerType: 'mouse', isPrimary: true }}, init)));\
+                }}\
+                el.dispatchEvent(new MouseEvent('mouseover', init));\
+                el.dispatchEvent(new MouseEvent('mousemove', init));\
+                return true;\
+            }})()"
+        );
+        self.eval_js(&expr).await?;
         Ok(())
     }
 

@@ -268,6 +268,17 @@ pub(crate) fn build_trigger_json(
     Ok(None)
 }
 
+fn resolve_check_script_file_path(path: &std::path::Path) -> String {
+    let raw = path.display().to_string();
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || path.is_absolute() || trimmed.starts_with('~') {
+        return trimmed.to_string();
+    }
+    std::env::current_dir()
+        .map(|cwd| cwd.join(path).display().to_string())
+        .unwrap_or_else(|_| trimmed.to_string())
+}
+
 pub(crate) fn build_upsert_payload(
     args: &AgentScheduleUpsertArgs,
     base_now_ms: u64,
@@ -296,6 +307,20 @@ pub(crate) fn build_upsert_payload(
             "a trigger is required: pass one of --cron, --every, --at, or --in".to_string(),
         )
     })?;
+
+    if args.check_cmd.is_some() && args.check_script_file.is_some() {
+        return Err(BifrostError::Config(
+            "specify only one of --check-cmd or --check-script-file".to_string(),
+        ));
+    }
+    if args.check_timeout_secs.is_some()
+        && args.check_cmd.is_none()
+        && args.check_script_file.is_none()
+    {
+        return Err(BifrostError::Config(
+            "--check-timeout-secs requires --check-cmd or --check-script-file".to_string(),
+        ));
+    }
 
     let mut body = json!({
         "name": args.name,
@@ -345,6 +370,31 @@ pub(crate) fn build_upsert_payload(
     if let Some(cwd) = &args.cwd {
         body["workDir"] = json!(cwd.display().to_string());
     }
+    if let Some(cmd) = &args.check_cmd {
+        if cmd.trim().is_empty() {
+            return Err(BifrostError::Config(
+                "--check-cmd cannot be empty".to_string(),
+            ));
+        }
+        body["checkCmd"] = json!(cmd);
+    }
+    if let Some(path) = &args.check_script_file {
+        let resolved = resolve_check_script_file_path(path);
+        if resolved.is_empty() {
+            return Err(BifrostError::Config(
+                "--check-script-file cannot be empty".to_string(),
+            ));
+        }
+        body["checkScriptFile"] = json!(resolved);
+    }
+    if let Some(secs) = args.check_timeout_secs {
+        if secs == 0 {
+            return Err(BifrostError::Config(
+                "--check-timeout-secs must be greater than 0".to_string(),
+            ));
+        }
+        body["checkTimeoutSecs"] = json!(secs);
+    }
     if let Some(secs) = args.timeout_secs {
         body["timeoutMs"] = json!(secs.saturating_mul(1_000));
     }
@@ -367,6 +417,99 @@ pub(crate) fn build_upsert_payload(
         body["idempotencyKey"] = json!(v);
     }
     Ok(body)
+}
+
+pub(crate) fn build_update_patch(
+    args: &AgentScheduleUpdateArgs,
+    base_now_ms: u64,
+) -> Result<Value> {
+    if args.clear_check
+        && (args.check_cmd.is_some()
+            || args.check_script_file.is_some()
+            || args.check_timeout_secs.is_some())
+    {
+        return Err(BifrostError::Config(
+            "cannot combine --clear-check with --check-cmd, --check-script-file, or --check-timeout-secs"
+                .to_string(),
+        ));
+    }
+    if args.check_cmd.is_some() && args.check_script_file.is_some() {
+        return Err(BifrostError::Config(
+            "specify only one of --check-cmd or --check-script-file".to_string(),
+        ));
+    }
+
+    let mut patch = json!({});
+    if let Some(v) = &args.name {
+        patch["name"] = json!(v);
+    }
+    if let Some(v) = &args.prompt {
+        patch["prompt"] = json!(v);
+    }
+    if let Some(trigger) = build_trigger_json(
+        args.cron.as_deref(),
+        args.timezone.as_deref(),
+        args.every.as_deref(),
+        args.at.as_deref(),
+        args.delay_in.as_deref(),
+        base_now_ms,
+    )? {
+        patch["trigger"] = trigger;
+    }
+    if let Some(v) = &args.session_mode {
+        patch["sessionMode"] = json!(v);
+    }
+    if let Some(v) = &args.delivery {
+        patch["deliveryMode"] = json!(v);
+    }
+    if let Some(v) = &args.misfire {
+        patch["misfirePolicy"] = json!(v);
+    }
+    if let Some(v) = &args.runner {
+        patch["runnerId"] = json!(v);
+    }
+    if let Some(v) = &args.model {
+        patch["model"] = json!(v);
+    }
+    if let Some(v) = &args.effort {
+        patch["reasoningEffort"] = json!(v);
+    }
+    if args.clear_check {
+        patch["clearCheck"] = json!(true);
+    }
+    if let Some(cmd) = &args.check_cmd {
+        if cmd.trim().is_empty() {
+            patch["clearCheck"] = json!(true);
+        } else {
+            patch["checkCmd"] = json!(cmd);
+        }
+    }
+    if let Some(path) = &args.check_script_file {
+        let resolved = resolve_check_script_file_path(path);
+        if resolved.is_empty() {
+            patch["clearCheck"] = json!(true);
+        } else {
+            patch["checkScriptFile"] = json!(resolved);
+        }
+    }
+    if let Some(secs) = args.check_timeout_secs {
+        if secs == 0 {
+            return Err(BifrostError::Config(
+                "--check-timeout-secs must be greater than 0".to_string(),
+            ));
+        }
+        patch["checkTimeoutSecs"] = json!(secs);
+    }
+    if let Some(secs) = args.timeout_secs {
+        patch["timeout_ms"] = json!(secs.saturating_mul(1_000));
+    }
+    if let Some(v) = args.max_runs {
+        patch["maxRuns"] = json!(v);
+    }
+    if let Some(v) = args.max_failures {
+        patch["maxConsecutiveFailures"] = json!(v);
+    }
+    Ok(patch)
 }
 
 pub fn handle_agent_schedule_command(
@@ -442,6 +585,15 @@ pub fn handle_agent_schedule_command(
                     "✓".bright_green(),
                     resp["schedule"]["name"].as_str().unwrap_or("-")
                 );
+                if let Some(pf) = resp["schedule"]["manager"]["preflight"].as_object() {
+                    if let Some(cmd) = pf
+                        .get("script_text")
+                        .or_else(|| pf.get("script_file"))
+                        .and_then(Value::as_str)
+                    {
+                        println!("  Preflight: {cmd}");
+                    }
+                }
                 if let Some(times) = resp["upcoming_run_times"].as_array() {
                     println!("  Upcoming runs ({}): {:?}", times.len(), times);
                 }
@@ -491,80 +643,21 @@ pub fn handle_agent_schedule_command(
             Ok(())
         }
         AgentScheduleCommands::Update(args) => {
-            let AgentScheduleUpdateArgs {
-                id,
-                name,
-                prompt,
-                cron,
-                timezone,
-                every,
-                at,
-                delay_in,
-                session_mode,
-                delivery,
-                misfire,
-                runner,
-                model,
-                effort,
-                timeout_secs,
-                max_runs,
-                max_failures,
-                json: raw_json,
-            } = *args;
-            let mut patch = json!({});
-            if let Some(v) = name {
-                patch["name"] = json!(v);
-            }
-            if let Some(v) = prompt {
-                patch["prompt"] = json!(v);
-            }
-            if let Some(trigger) = build_trigger_json(
-                cron.as_deref(),
-                timezone.as_deref(),
-                every.as_deref(),
-                at.as_deref(),
-                delay_in.as_deref(),
-                now_ms(),
-            )? {
-                patch["trigger"] = trigger;
-            }
-            if let Some(v) = session_mode {
-                patch["sessionMode"] = json!(v);
-            }
-            if let Some(v) = delivery {
-                patch["deliveryMode"] = json!(v);
-            }
-            if let Some(v) = misfire {
-                patch["misfirePolicy"] = json!(v);
-            }
-            if let Some(v) = runner {
-                patch["runnerId"] = json!(v);
-            }
-            if let Some(v) = model {
-                patch["model"] = json!(v);
-            }
-            if let Some(v) = effort {
-                patch["reasoningEffort"] = json!(v);
-            }
-            if let Some(secs) = timeout_secs {
-                patch["timeout_ms"] = json!(secs.saturating_mul(1_000));
-            }
-            if let Some(v) = max_runs {
-                patch["maxRuns"] = json!(v);
-            }
-            if let Some(v) = max_failures {
-                patch["maxConsecutiveFailures"] = json!(v);
-            }
+            let patch = build_update_patch(&args, now_ms())?;
             let resp = http_patch_json(
-                &schedule_url(host, port, &format!("/{}", urlencoding::encode(&id))),
+                &schedule_url(host, port, &format!("/{}", urlencoding::encode(&args.id))),
                 &patch,
                 None,
                 "update manager schedule",
             )?;
-            if raw_json {
+            if args.json {
                 print_json(&resp);
             } else {
-                println!("{} Schedule '{}' updated.", "✓".bright_green(), id.cyan());
+                println!(
+                    "{} Schedule '{}' updated.",
+                    "✓".bright_green(),
+                    args.id.cyan()
+                );
             }
             Ok(())
         }
@@ -729,6 +822,9 @@ mod tests {
             model: Some("gpt-5".to_string()),
             effort: Some("low".to_string()),
             cwd: Some(std::path::PathBuf::from("/tmp/repo")),
+            check_cmd: Some("python3 check.py --gate".to_string()),
+            check_script_file: None,
+            check_timeout_secs: Some(45),
             timeout_secs: Some(120),
             max_runs: Some(3),
             expires_at: Some("1900000000000".to_string()),
@@ -747,6 +843,8 @@ mod tests {
         assert_eq!(payload["deliveryMode"], "auto");
         assert_eq!(payload["misfirePolicy"], "coalesce_one");
         assert_eq!(payload["misfireGraceMs"], 1_800_000);
+        assert_eq!(payload["checkCmd"], "python3 check.py --gate");
+        assert_eq!(payload["checkTimeoutSecs"], 45);
         assert_eq!(payload["timeoutMs"], 120_000);
         assert_eq!(payload["maxRuns"], 3);
         assert_eq!(payload["maxConsecutiveFailures"], 4);
@@ -862,7 +960,15 @@ mod tests {
                     })
                 } else if first_line.contains("/preview") {
                     json!({
-                        "schedule": {"id": "s1", "name": "Digest", "enabled": true},
+                        "schedule": {
+                            "id": "s1",
+                            "name": "Digest",
+                            "enabled": true,
+                            "manager": {
+                                "prompt": "Run check",
+                                "preflight": { "script_text": "echo NO_ACTION", "timeout_ms": 60000 }
+                            }
+                        },
                         "upcoming_run_times": [1800000000000u64, 1800000060000u64]
                     })
                 } else if first_line.contains("/run") {
@@ -912,6 +1018,9 @@ mod tests {
             model: None,
             effort: None,
             cwd: None,
+            check_cmd: None,
+            check_script_file: None,
+            check_timeout_secs: None,
             timeout_secs: None,
             max_runs: None,
             expires_at: None,
@@ -974,6 +1083,10 @@ mod tests {
                     runner: Some("codex".to_string()),
                     model: Some("gpt-5".to_string()),
                     effort: Some("low".to_string()),
+                    check_cmd: Some("echo NO_ACTION".to_string()),
+                    check_script_file: None,
+                    check_timeout_secs: Some(30),
+                    clear_check: false,
                     timeout_secs: Some(60),
                     max_runs: Some(5),
                     max_failures: Some(3),
@@ -1051,5 +1164,158 @@ mod tests {
             },
         );
         let _ = server.join();
+    }
+
+    #[test]
+    fn build_upsert_and_update_preflight_flags_cover_valid_clear_and_error_cases() {
+        let base_now = 1_750_000_000_000u64;
+        let base_upsert = || AgentScheduleUpsertArgs {
+            name: "MR Tracker".to_string(),
+            prompt: Some("Process updates".to_string()),
+            prompt_file: None,
+            cron: None,
+            timezone: None,
+            every: Some("5m".to_string()),
+            at: None,
+            delay_in: None,
+            provider: Some("feishu-main".to_string()),
+            target: None,
+            target_mode: None,
+            parent_session: None,
+            session_mode: None,
+            keep_isolated_session: false,
+            delivery: Some("auto".to_string()),
+            misfire: None,
+            misfire_grace: None,
+            concurrency: None,
+            runner: None,
+            model: None,
+            effort: None,
+            cwd: None,
+            check_cmd: None,
+            check_script_file: None,
+            check_timeout_secs: None,
+            timeout_secs: None,
+            max_runs: None,
+            expires_at: None,
+            max_failures: None,
+            retry_max: None,
+            retry_delay_ms: None,
+            idempotency_key: None,
+            disabled: false,
+            json: true,
+        };
+
+        // Script file with relative path resolves to an absolute path.
+        let mut with_file = base_upsert();
+        with_file.check_script_file = Some(std::path::PathBuf::from("scripts/check.sh"));
+        with_file.check_timeout_secs = Some(30);
+        let payload = build_upsert_payload(&with_file, base_now).unwrap();
+        let file_str = payload["checkScriptFile"].as_str().unwrap();
+        assert!(file_str.ends_with("scripts/check.sh") || file_str.ends_with("scripts\\check.sh"));
+        assert_eq!(payload["checkTimeoutSecs"], 30);
+
+        // Home-relative ~ path is preserved as-is.
+        let mut with_tilde = base_upsert();
+        with_tilde.check_script_file = Some(std::path::PathBuf::from("~/scripts/check.sh"));
+        let tilde_payload = build_upsert_payload(&with_tilde, base_now).unwrap();
+        assert_eq!(tilde_payload["checkScriptFile"], "~/scripts/check.sh");
+
+        // Error cases for upsert.
+        let mut both = base_upsert();
+        both.check_cmd = Some("echo NO_ACTION".to_string());
+        both.check_script_file = Some(std::path::PathBuf::from("/tmp/check.sh"));
+        assert!(build_upsert_payload(&both, base_now).is_err());
+
+        let mut timeout_only = base_upsert();
+        timeout_only.check_timeout_secs = Some(30);
+        assert!(build_upsert_payload(&timeout_only, base_now).is_err());
+
+        let mut empty_cmd = base_upsert();
+        empty_cmd.check_cmd = Some("   ".to_string());
+        assert!(build_upsert_payload(&empty_cmd, base_now).is_err());
+
+        let mut empty_file = base_upsert();
+        empty_file.check_script_file = Some(std::path::PathBuf::from(""));
+        assert!(build_upsert_payload(&empty_file, base_now).is_err());
+
+        let mut zero_timeout = base_upsert();
+        zero_timeout.check_cmd = Some("echo NO_ACTION".to_string());
+        zero_timeout.check_timeout_secs = Some(0);
+        assert!(build_upsert_payload(&zero_timeout, base_now).is_err());
+
+        // Update patch builder cases.
+        let base_update = || AgentScheduleUpdateArgs {
+            id: "sched-1".to_string(),
+            name: None,
+            prompt: None,
+            cron: None,
+            timezone: None,
+            every: None,
+            at: None,
+            delay_in: None,
+            session_mode: None,
+            delivery: None,
+            misfire: None,
+            runner: None,
+            model: None,
+            effort: None,
+            check_cmd: None,
+            check_script_file: None,
+            check_timeout_secs: None,
+            clear_check: false,
+            timeout_secs: None,
+            max_runs: None,
+            max_failures: None,
+            json: true,
+        };
+
+        let mut clear = base_update();
+        clear.clear_check = true;
+        assert_eq!(
+            build_update_patch(&clear, base_now).unwrap()["clearCheck"],
+            true
+        );
+
+        let mut empty_clear = base_update();
+        empty_clear.check_cmd = Some("".to_string());
+        assert_eq!(
+            build_update_patch(&empty_clear, base_now).unwrap()["clearCheck"],
+            true
+        );
+
+        let mut empty_file_clear = base_update();
+        empty_file_clear.check_script_file = Some(std::path::PathBuf::from(""));
+        assert_eq!(
+            build_update_patch(&empty_file_clear, base_now).unwrap()["clearCheck"],
+            true
+        );
+
+        let abs_gate = std::env::temp_dir().join("gate.sh");
+        let mut set_file = base_update();
+        set_file.check_script_file = Some(abs_gate.clone());
+        set_file.check_timeout_secs = Some(90);
+        set_file.delivery = Some("on_failure_only".to_string());
+        let file_patch = build_update_patch(&set_file, base_now).unwrap();
+        assert_eq!(
+            file_patch["checkScriptFile"],
+            abs_gate.display().to_string()
+        );
+        assert_eq!(file_patch["checkTimeoutSecs"], 90);
+        assert_eq!(file_patch["deliveryMode"], "on_failure_only");
+
+        let mut bad_clear_combo = base_update();
+        bad_clear_combo.clear_check = true;
+        bad_clear_combo.check_cmd = Some("echo hi".to_string());
+        assert!(build_update_patch(&bad_clear_combo, base_now).is_err());
+
+        let mut bad_both = base_update();
+        bad_both.check_cmd = Some("echo hi".to_string());
+        bad_both.check_script_file = Some(std::path::PathBuf::from("/tmp/gate.sh"));
+        assert!(build_update_patch(&bad_both, base_now).is_err());
+
+        let mut bad_zero_timeout = base_update();
+        bad_zero_timeout.check_timeout_secs = Some(0);
+        assert!(build_update_patch(&bad_zero_timeout, base_now).is_err());
     }
 }

@@ -1305,6 +1305,123 @@ pub(super) async fn send_schedule_run_notification(
             .await;
         return;
     }
+
+    if schedule.task_type == crate::im_gateway::types::ScheduleTaskType::Script {
+        let delivery_mode = schedule
+            .script
+            .delivery_mode
+            .unwrap_or(crate::im_gateway::ManagerScheduleDeliveryMode::Always);
+        if delivery_mode == crate::im_gateway::ManagerScheduleDeliveryMode::Silent {
+            task_run.delivery_status = Some("silent_policy".to_string());
+            let _ = service.run_store.update(task_run.clone());
+            return;
+        }
+        if matches!(
+            delivery_mode,
+            crate::im_gateway::ManagerScheduleDeliveryMode::Auto
+                | crate::im_gateway::ManagerScheduleDeliveryMode::OnFailureOnly
+        ) {
+            let stdout = task_run.stdout_preview.as_deref().unwrap_or("").trim();
+            if task_run.status == crate::im_gateway::types::TaskRunStatus::Success
+                && delivery_mode == crate::im_gateway::ManagerScheduleDeliveryMode::OnFailureOnly
+            {
+                info!(
+                    schedule_id = %schedule.id,
+                    run_id = %task_run.run_id,
+                    "script schedule succeeded under delivery=on_failure_only; suppressing IM notification"
+                );
+                task_run.delivery_status =
+                    Some(crate::im_gateway::DELIVERY_STATUS_SILENT_ON_SUCCESS.to_string());
+                let _ = service.run_store.update(task_run.clone());
+                return;
+            }
+            if task_run.status == crate::im_gateway::types::TaskRunStatus::Success
+                && crate::im_gateway::is_no_action_response(stdout)
+            {
+                info!(
+                    schedule_id = %schedule.id,
+                    run_id = %task_run.run_id,
+                    "script schedule completed with empty/NO_ACTION stdout under delivery=auto; suppressing IM notification"
+                );
+                task_run.delivery_status = Some("silent_no_action".to_string());
+                let _ = service.run_store.update(task_run.clone());
+                return;
+            }
+            let (target, provider) = resolve_schedule_message_target(service, schedule);
+            let (Some(provider), Some(target)) = (provider, target) else {
+                return;
+            };
+            let msg = if task_run.status == crate::im_gateway::types::TaskRunStatus::Success {
+                truncate_str(stdout, schedule.max_output_bytes.min(4096) as usize)
+            } else {
+                let err_detail = task_run
+                    .error
+                    .as_deref()
+                    .or(task_run.stderr_preview.as_deref())
+                    .or(task_run.stdout_preview.as_deref())
+                    .unwrap_or("unknown execution error");
+                format!(
+                    "⚠️ 定时脚本 **{}** (`{}`) 执行失败（状态：`{:?}`）：\n{}",
+                    schedule.name,
+                    schedule.id,
+                    task_run.status,
+                    truncate_str(err_detail.trim(), 1000)
+                )
+            };
+            let client = service.provider_client(&provider);
+            let (send_result, msg_type) = match (provider.provider_type, client.feishu()) {
+                (ImProviderType::Feishu, Some(feishu)) => {
+                    let uuid = uuid::Uuid::new_v4().to_string();
+                    (
+                        feishu
+                            .send_post_markdown(&provider, &target, &msg, Some(&uuid))
+                            .await,
+                        "post".to_string(),
+                    )
+                }
+                _ => (
+                    client.send_text(&provider, &target, &msg).await,
+                    outbound_log_msg_type(&provider, "text"),
+                ),
+            };
+            let (status, message_id, error_msg) = match &send_result {
+                Ok(r) => (MessageStatus::Success, r.message_id.clone(), None),
+                Err(e) => (MessageStatus::Failed, None, Some(e.to_string())),
+            };
+            task_run.delivery_status = Some(
+                if send_result.is_ok() {
+                    "delivered"
+                } else {
+                    "failed"
+                }
+                .to_string(),
+            );
+            let _ = service.run_store.update(task_run.clone());
+            let log = ImMessageLog {
+                id: uuid_short(),
+                provider_id: provider.id.clone(),
+                direction: MessageDirection::Outbound,
+                status,
+                timestamp: now_ms(),
+                target_id: Some(target.id),
+                target_name: Some(target.display_name),
+                message_id,
+                msg_type: Some(msg_type),
+                content_preview: Some(truncate_str(&msg, 200)),
+                content: Some(msg),
+                trigger: Some(format!("schedule:{}", schedule.id)),
+                error: error_msg,
+                sender_open_id: None,
+                event_id: None,
+                reaction_added: None,
+            };
+            if let Err(e) = service.message_log_store.add(log) {
+                error!(error = %e, "failed to store schedule outbound message log");
+            }
+            return;
+        }
+    }
+
     let (target, provider) = resolve_schedule_message_target(service, schedule);
     let Some(provider) = provider else {
         return;
@@ -1339,6 +1456,15 @@ pub(super) async fn send_schedule_run_notification(
         Ok(r) => (MessageStatus::Success, r.message_id.clone(), None),
         Err(e) => (MessageStatus::Failed, None, Some(e.to_string())),
     };
+    task_run.delivery_status = Some(
+        if send_result.is_ok() {
+            "delivered"
+        } else {
+            "failed"
+        }
+        .to_string(),
+    );
+    let _ = service.run_store.update(task_run.clone());
     let log = ImMessageLog {
         id: uuid_short(),
         provider_id: provider.id.clone(),

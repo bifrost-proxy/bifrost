@@ -401,6 +401,7 @@ assert_recent_call_metadata() {
     local expected_policy_id="$2"
     local expected_exec_mode="$3"
     local label_prefix="$4"
+    local expected_stdout_digest="${5:-}"
     local call_json
 
     for _ in $(seq 1 20); do
@@ -422,11 +423,14 @@ assert_recent_call_metadata() {
     assert_equals "$expected_policy_id" "$policy_id" "${label_prefix}: Recent Calls should record policy_id" || return 1
     assert_equals "$expected_exec_mode" "$exec_mode" "${label_prefix}: Recent Calls should record exec_mode" || return 1
 
-    if [[ "$stdout_digest" =~ ^[0-9a-f]{40}$ ]]; then
+    if [[ "$stdout_digest" =~ ^[0-9a-f]{64}$ ]]; then
         _log_pass "${label_prefix}: Recent Calls should record stdout_digest"
     else
-        _log_fail "${label_prefix}: Recent Calls should record stdout_digest" "40-char sha1" "$stdout_digest"
+        _log_fail "${label_prefix}: Recent Calls should record stdout_digest" "64-char sha256" "$stdout_digest"
         return 1
+    fi
+    if [[ -n "$expected_stdout_digest" ]]; then
+        assert_equals "$expected_stdout_digest" "$stdout_digest" "${label_prefix}: Recent Calls stdout_digest should match streamed stdout sha256" || return 1
     fi
 }
 
@@ -472,7 +476,9 @@ run_shell_text_streaming_case() {
         return 1
     fi
     assert_body_contains "shell-oneshell-two" "$shell_output" "shell_text command should preserve streamed stdout content" || return 1
-    assert_recent_call_metadata "$prev_started_at" "stream-shell" "shell_text" "shell_text" || return 1
+    local expected_shell_digest
+    expected_shell_digest="$($PYTHON_BIN -c 'import hashlib; print(hashlib.sha256(b"shell-oneshell-two").hexdigest())')"
+    assert_recent_call_metadata "$prev_started_at" "stream-shell" "shell_text" "shell_text" "$expected_shell_digest" || return 1
 
     rm -f "$shell_log"
 }
@@ -519,7 +525,9 @@ run_argv_streaming_case() {
         return 1
     fi
     assert_equals "argv-oneargv-two" "$argv_output" "argv_exec command should preserve full stdout" || return 1
-    assert_recent_call_metadata "$prev_started_at" "stream-argv" "argv_exec" "argv_exec" || return 1
+    local expected_argv_digest
+    expected_argv_digest="$($PYTHON_BIN -c 'import hashlib; print(hashlib.sha256(b"argv-oneargv-two").hexdigest())')"
+    assert_recent_call_metadata "$prev_started_at" "stream-argv" "argv_exec" "argv_exec" "$expected_argv_digest" || return 1
 
     rm -f "$argv_log"
 }

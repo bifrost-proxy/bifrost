@@ -9,10 +9,10 @@
 ## Agent Manager 定时唤醒任务（推荐）
 
 - 在 Agent Manager 模式下，统一使用 `bifrost agent schedule` 管理定时唤醒管家的任务（支持一次性 `--at <RFC3339|ms>` / `--in <15m|2h|1d>`、周期 `--cron <EXPR> --timezone <IANA_TZ>` 与固定间隔 `--every <15m|60000>`）：
-  - 预览：`bifrost agent schedule preview "<NAME>" --provider <ID> --target <DEST> --target-mode <MODE> (--cron ... --timezone ... | --every ... | --at ... | --in ...) --prompt "<INSTRUCTIONS>" --json`
+  - 预览：`bifrost agent schedule preview "<NAME>" --provider <ID> --target <DEST> --target-mode <MODE> (--cron ... --timezone ... | --every ... | --at ... | --in ...) --prompt "<INSTRUCTIONS>" [--check-cmd "<CMD>" | --check-script-file <PATH>] [--check-timeout-secs <N>] --json`
   - 创建：把 `preview` 替换为 `add`，并携带稳定的 `--idempotency-key <KEY>`。
-  - 运维：`bifrost agent schedule list | get <ID> | update <ID> | pause <ID> | resume <ID> | run <ID> | logs <ID> | delete <ID>`。
-- 成本与降噪建议：高频巡检优先 `--session-mode isolated_manager --delivery auto --effort low`（无异常直接回复 `NO_ACTION` 静默）；依赖对话上下文的提醒使用默认 `--session-mode manager_session`；连续失败自动熔断后用 `resume` 一键复位恢复。
+  - 运维：`bifrost agent schedule list | get <ID> | update <ID> [--check-cmd "<CMD>" | --check-script-file <PATH> | --clear-check] [--check-timeout-secs <N>] | pause <ID> | resume <ID> | run <ID> | logs <ID> | delete <ID>`。
+- 成本与降噪建议：周期巡检优先配合 `--check-cmd "<CMD>"` 零 Token 前置脚本门控（退出码 0 且 stdout 为空或 `NO_ACTION` 时直接短路，不触发模型、不发消息、消耗 0 Token；有变更输出时自动注入 `[Preflight Check Output]` 唤醒模型）；未配前置门控的高频巡检优先 `--session-mode isolated_manager --delivery auto --effort low`（无异常直接回复 `NO_ACTION` 静默，也可用 `--delivery on_failure_only` 仅在失败/超时时告警）；纯脚本告警任务可用 `bifrost im schedule add ... --script "<CMD>" --delivery <auto|on_failure_only|always|silent>` 实现全链路零 Token 静默/直发/仅失败告警。连续失败自动熔断后用 `resume` 一键复位恢复。
 - 安全边界：后台 Worker 禁止创建或修改 Manager 定时任务；单 Provider 受活跃任务配额与最小间隔护栏保护。
 
 ## 传统 IM 定时任务（Direct / Script）

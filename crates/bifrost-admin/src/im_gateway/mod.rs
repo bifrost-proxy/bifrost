@@ -38,9 +38,13 @@ pub use group_context::ImGroupContextStore;
 pub use manager_schedule_types::{
     is_no_action_response, schedule_max_per_provider, schedule_min_interval_ms,
     scheduler_max_concurrent_runs, ManagerScheduleDeliveryMode, ManagerScheduleSessionMode,
-    ScheduleManagerTask, ScheduleMisfirePolicy, DEFAULT_MANAGER_SCHEDULE_MAX_FAILURES,
-    DEFAULT_MANAGER_SCHEDULE_MAX_PER_PROVIDER, DEFAULT_MANAGER_SCHEDULE_MIN_INTERVAL_MS,
-    DEFAULT_MISFIRE_GRACE_MS, DEFAULT_ONCE_MISFIRE_GRACE_MS, DEFAULT_SCHEDULER_MAX_CONCURRENT_RUNS,
+    ScheduleManagerTask, ScheduleMisfirePolicy, SchedulePreflightCheck,
+    DEFAULT_MANAGER_SCHEDULE_MAX_FAILURES, DEFAULT_MANAGER_SCHEDULE_MAX_PER_PROVIDER,
+    DEFAULT_MANAGER_SCHEDULE_MIN_INTERVAL_MS, DEFAULT_MISFIRE_GRACE_MS,
+    DEFAULT_ONCE_MISFIRE_GRACE_MS, DEFAULT_PREFLIGHT_CHECK_TIMEOUT_MS,
+    DEFAULT_PREFLIGHT_MAX_OUTPUT_BYTES, DEFAULT_SCHEDULER_MAX_CONCURRENT_RUNS,
+    DELIVERY_STATUS_PREFLIGHT_NO_CHANGE, DELIVERY_STATUS_SILENT_ON_SUCCESS,
+    MAX_PREFLIGHT_CHECK_TIMEOUT_MS,
 };
 pub use manager_store::{
     ImManagerStore, ManagerTask, ManagerTaskEvent, ManagerTaskFilter, ManagerTaskRole,

@@ -200,24 +200,65 @@ async fn handle_local_computer_and_browser_cover_status_abort_and_errors() {
 fn write_screenshot_if_present_handles_missing_valid_and_invalid_base64() {
     let dir = tempdir().unwrap();
     let noop_path = dir.path().join("noop.png");
-    write_screenshot_if_present(&json!({"width": 10}), noop_path.to_str().unwrap())
+    let mut noop_val = json!({"width": 10});
+    write_screenshot_if_present(&mut noop_val, noop_path.to_str().unwrap())
         .expect("missing data_base64 is noop");
     assert!(!noop_path.exists());
+    assert!(noop_val.get("saved_to").is_none());
 
     let ok_path = dir.path().join("ok.png");
-    write_screenshot_if_present(&json!({"data_base64": "AQID"}), ok_path.to_str().unwrap())
+    let mut ok_val = json!({
+        "mime_type": "image/png",
+        "width": 120,
+        "height": 80,
+        "data_base64": "AQID"
+    });
+    write_screenshot_if_present(&mut ok_val, ok_path.to_str().unwrap())
         .expect("valid base64 writes file");
     assert_eq!(std::fs::read(&ok_path).unwrap(), vec![1, 2, 3]);
+    assert!(
+        ok_val.get("data_base64").is_none(),
+        "data_base64 must be omitted from stdout JSON when --output is set"
+    );
+    assert_eq!(ok_val["saved_to"], ok_path.to_str().unwrap());
+    assert_eq!(ok_val["byte_length"], 3);
+    assert_eq!(ok_val["width"], 120);
+    assert_eq!(ok_val["height"], 80);
+    assert_eq!(ok_val["mime_type"], "image/png");
 
     let bad_path = dir.path().join("bad.png");
-    let err = write_screenshot_if_present(
-        &json!({"data_base64": "!!!not-base64!!!"}),
-        bad_path.to_str().unwrap(),
-    );
+    let mut bad_val = json!({"data_base64": "!!!not-base64!!!"});
+    let err = write_screenshot_if_present(&mut bad_val, bad_path.to_str().unwrap());
     assert!(err.is_err());
 
-    // PrintPdf --output writes decoded PDF bytes and rejects invalid base64.
+    // Browser screenshot --output writes decoded PNG bytes and strips data_base64.
+    let browser_shot_path = dir.path().join("page.png");
+    let mut browser_shot_val = json!({
+        "mime_type": "image/png",
+        "width": 640,
+        "height": 480,
+        "data_base64": "AQIDBA=="
+    });
+    write_browser_action_output_if_present(
+        &RemoteBrowserAction::Screenshot(Box::new(BrowserScreenshotArgs {
+            tab_id: None,
+            full_page: false,
+            output: Some(browser_shot_path.to_str().unwrap().to_string()),
+        })),
+        &mut browser_shot_val,
+    )
+    .expect("valid browser screenshot writes file");
+    assert_eq!(std::fs::read(&browser_shot_path).unwrap(), vec![1, 2, 3, 4]);
+    assert!(browser_shot_val.get("data_base64").is_none());
+    assert_eq!(
+        browser_shot_val["saved_to"],
+        browser_shot_path.to_str().unwrap()
+    );
+    assert_eq!(browser_shot_val["byte_length"], 4);
+
+    // PrintPdf --output writes decoded PDF bytes, strips data_base64, and rejects invalid base64.
     let pdf_path = dir.path().join("out.pdf");
+    let mut pdf_val = json!({"mime_type": "application/pdf", "data_base64": "JVBERi0xLjQK"});
     write_browser_action_output_if_present(
         &RemoteBrowserAction::PrintPdf(Box::new(BrowserPrintPdfArgs {
             landscape: true,
@@ -227,11 +268,16 @@ fn write_screenshot_if_present_handles_missing_valid_and_invalid_base64() {
             output: Some(pdf_path.to_str().unwrap().to_string()),
             tab_id: None,
         })),
-        &json!({"mime_type": "application/pdf", "data_base64": "JVBERi0xLjQK"}),
+        &mut pdf_val,
     )
     .expect("valid pdf base64 writes file");
     assert_eq!(std::fs::read(&pdf_path).unwrap(), b"%PDF-1.4\n");
+    assert!(pdf_val.get("data_base64").is_none());
+    assert_eq!(pdf_val["saved_to"], pdf_path.to_str().unwrap());
+    assert_eq!(pdf_val["byte_length"], 9);
+    assert_eq!(pdf_val["mime_type"], "application/pdf");
 
+    let mut bad_pdf_val = json!({"data_base64": "!!!invalid!!!"});
     let bad_pdf_err = write_browser_action_output_if_present(
         &RemoteBrowserAction::PrintPdf(Box::new(BrowserPrintPdfArgs {
             landscape: false,
@@ -241,21 +287,24 @@ fn write_screenshot_if_present_handles_missing_valid_and_invalid_base64() {
             output: Some(dir.path().join("bad.pdf").to_str().unwrap().to_string()),
             tab_id: None,
         })),
-        &json!({"data_base64": "!!!invalid!!!"}),
+        &mut bad_pdf_val,
     );
     assert!(bad_pdf_err.is_err());
 
-    // Screenshot without --output and non-output actions are no-ops.
+    // Screenshot without --output preserves data_base64, and non-output actions are no-ops.
+    let mut inline_shot = json!({"data_base64": "AQID"});
     write_browser_action_output_if_present(
         &RemoteBrowserAction::Screenshot(Box::new(BrowserScreenshotArgs {
             tab_id: None,
             full_page: false,
             output: None,
         })),
-        &json!({"data_base64": "AQID"}),
+        &mut inline_shot,
     )
     .expect("screenshot without output is noop");
-    write_browser_action_output_if_present(&RemoteBrowserAction::Status, &json!({}))
+    assert_eq!(inline_shot["data_base64"], "AQID");
+    let mut status_val = json!({});
+    write_browser_action_output_if_present(&RemoteBrowserAction::Status, &mut status_val)
         .expect("status action is noop");
 }
 
@@ -785,6 +834,286 @@ async fn handle_install_mcp_and_setup_install_agents_are_isolated() {
     report.local_agents.clear();
     let empty_agents_doc = format_doctor_report(&report);
     assert!(empty_agents_doc.contains("None detected"));
+}
+
+#[tokio::test]
+async fn local_cli_handlers_persist_repl_and_browser_state_through_local_host() {
+    let _lock = CLI_ENV_LOCK.lock().await;
+    let dir = tempdir().unwrap();
+
+    // Verify invocation parser and spawn heuristics.
+    let parsed_host = parse_local_automation_host_invocation_with_default(
+        [
+            "bifrost",
+            bifrost_automation::local_host::LOCAL_AUTOMATION_HOST_SUBCOMMAND,
+            "--data-dir",
+            "/tmp/custom-dir",
+            "--idle-ttl-secs",
+            "45",
+        ],
+        dir.path(),
+    );
+    assert_eq!(
+        parsed_host,
+        Some((PathBuf::from("/tmp/custom-dir"), Some(45)))
+    );
+    let parsed_eq = parse_local_automation_host_invocation_with_default(
+        [
+            "bifrost",
+            bifrost_automation::local_host::LOCAL_AUTOMATION_HOST_SUBCOMMAND,
+            "--data-dir=/tmp/eq-dir",
+            "--idle-ttl-secs=90",
+        ],
+        dir.path(),
+    );
+    assert_eq!(parsed_eq, Some((PathBuf::from("/tmp/eq-dir"), Some(90))));
+    assert!(parse_local_automation_host_invocation_with_default(
+        ["bifrost", "repl", "--docs", "all"],
+        dir.path()
+    )
+    .is_none());
+
+    assert!(!repl_should_spawn_host("repl_docs", &json!({})));
+    assert!(!repl_should_spawn_host("repl", &json!({ "close": true })));
+    assert!(repl_should_spawn_host("repl", &json!({ "code": "1+1" })));
+    assert!(!computer_should_spawn_host("status", &json!({})));
+    assert!(!computer_should_spawn_host(
+        "abort",
+        &json!({ "reset": true })
+    ));
+    assert!(computer_should_spawn_host("state", &json!({})));
+    assert!(computer_should_spawn_host(
+        "abort",
+        &json!({ "reset": false })
+    ));
+    assert!(!browser_should_spawn_host("status", &json!({})));
+    assert!(!browser_should_spawn_host(
+        "history",
+        &json!({ "scope": "browser" })
+    ));
+    assert!(browser_should_spawn_host(
+        "claim_tab",
+        &json!({ "tab_id": "t1" })
+    ));
+    assert!(browser_should_spawn_host("state", &json!({})));
+    assert!(browser_should_spawn_host(
+        "history",
+        &json!({ "scope": "tab" })
+    ));
+
+    // Verify detached host command builder sets subcommand + --data-dir.
+    let host_cmd = build_local_automation_host_command(Path::new("/usr/bin/bifrost"), dir.path());
+    let argv: Vec<String> = host_cmd
+        .get_args()
+        .map(|a| a.to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(
+        argv,
+        vec![
+            bifrost_automation::local_host::LOCAL_AUTOMATION_HOST_SUBCOMMAND.to_string(),
+            "--data-dir".to_string(),
+            dir.path().display().to_string(),
+        ]
+    );
+    assert!(!should_auto_spawn_local_host());
+
+    // Start an in-process local automation host server on `dir` so execute_local_*_in exercises
+    // the exact loopback TCP RPC path used across separate CLI invocations.
+    let mgr = std::sync::Arc::new(AutomationManager::new(dir.path().to_path_buf(), None));
+    let host = bifrost_automation::local_host::start_local_automation_host(
+        mgr,
+        std::time::Duration::from_secs(30),
+    )
+    .await
+    .expect("start local host");
+
+    // 1. REPL --docs executes instantaneously without disturbing sessions.
+    let docs_res = execute_local_repl_in(
+        dir.path(),
+        &RemoteReplArgs {
+            local: true,
+            code: None,
+            file: None,
+            session: "cli-s1".into(),
+            reset: false,
+            close: false,
+            timeout_ms: 5_000,
+            docs: Some("browser".into()),
+            endpoint: None,
+        },
+    )
+    .await
+    .expect("repl --docs");
+    assert_eq!(docs_res["topic"], "browser");
+
+    // 2. Two separate execute_local_repl_in calls preserve globalThis and increment eval_count!
+    let turn1 = execute_local_repl_in(
+        dir.path(),
+        &RemoteReplArgs {
+            local: true,
+            code: Some("globalThis.cliVal = 'hello'; cliVal".into()),
+            file: None,
+            session: "cli-s1".into(),
+            reset: false,
+            close: false,
+            timeout_ms: 5_000,
+            docs: None,
+            endpoint: None,
+        },
+    )
+    .await
+    .expect("repl turn 1");
+    assert_eq!(turn1["value"], "hello");
+    assert_eq!(turn1["eval_count"], 1);
+
+    let turn2 = execute_local_repl_in(
+        dir.path(),
+        &RemoteReplArgs {
+            local: true,
+            code: Some("globalThis.cliVal + '-world'".into()),
+            file: None,
+            session: "cli-s1".into(),
+            reset: false,
+            close: false,
+            timeout_ms: 5_000,
+            docs: None,
+            endpoint: None,
+        },
+    )
+    .await
+    .expect("repl turn 2");
+    assert_eq!(turn2["value"], "hello-world");
+    assert_eq!(turn2["eval_count"], 2);
+
+    // 3. Two separate execute_local_browser_in calls persist claim-tab -> release-tab!
+    let claim = execute_local_browser_in(
+        dir.path(),
+        &RemoteBrowserArgs {
+            local: true,
+            endpoint: None,
+            action: RemoteBrowserAction::ClaimTab {
+                tab_id: "tab-99".into(),
+            },
+        },
+    )
+    .await
+    .expect("claim-tab");
+    assert_eq!(claim["claimed"], true);
+
+    let release = execute_local_browser_in(
+        dir.path(),
+        &RemoteBrowserArgs {
+            local: true,
+            endpoint: None,
+            action: RemoteBrowserAction::ReleaseTab {
+                tab_id: "tab-99".into(),
+            },
+        },
+    )
+    .await
+    .expect("release-tab");
+    assert_eq!(release["was_claimed"], true);
+
+    // 4. Computer status & abort persist across separate execute_local_computer_in calls!
+    let abort_on = execute_local_computer_in(
+        dir.path(),
+        &RemoteComputerArgs {
+            local: true,
+            action: RemoteComputerAction::Abort {
+                reset: false,
+                reason: Some("cli-persist-check".into()),
+            },
+        },
+    )
+    .await
+    .expect("abort trigger");
+    assert_eq!(abort_on["aborted"], true);
+
+    let comp_status = execute_local_computer_in(
+        dir.path(),
+        &RemoteComputerArgs {
+            local: true,
+            action: RemoteComputerAction::Status,
+        },
+    )
+    .await
+    .expect("computer status via host");
+    assert_eq!(comp_status["abort"]["aborted"], true);
+    assert!(comp_status["local_agents"].is_object());
+
+    let abort_off = execute_local_computer_in(
+        dir.path(),
+        &RemoteComputerArgs {
+            local: true,
+            action: RemoteComputerAction::Abort {
+                reset: true,
+                reason: None,
+            },
+        },
+    )
+    .await
+    .expect("abort reset");
+    assert_eq!(abort_off["aborted"], false);
+
+    // 5. Closing the last REPL session cleanly shuts down the host because no state remains!
+    let close_res = execute_local_repl_in(
+        dir.path(),
+        &RemoteReplArgs {
+            local: true,
+            code: None,
+            file: None,
+            session: "cli-s1".into(),
+            reset: false,
+            close: true,
+            timeout_ms: 5_000,
+            docs: None,
+            endpoint: None,
+        },
+    )
+    .await
+    .expect("repl --close");
+    assert_eq!(close_res["closed"], true);
+
+    tokio::time::timeout(std::time::Duration::from_secs(2), host.shutdown())
+        .await
+        .expect("host shutdown completes cleanly");
+
+    // In-process override bypasses local host lookup cleanly.
+    let _in_proc = ScopedEnvVar::set(
+        bifrost_automation::local_host::LOCAL_AUTOMATION_IN_PROCESS_ENV,
+        "1",
+    );
+    assert!(resolve_local_host_client(dir.path(), true)
+        .await
+        .unwrap()
+        .is_none());
+
+    // run_local_automation_host_from_args returns None for normal CLI commands and Some(0) for
+    // a short-TTL hidden host invocation on a background thread.
+    assert_eq!(
+        run_local_automation_host_from_args(["bifrost", "status"], dir.path()),
+        None
+    );
+    let prev_data_dir = bifrost_storage::data_dir();
+    let host_dir = tempdir().unwrap();
+    let host_dir_path = host_dir.path().to_path_buf();
+    let exit_code = tokio::task::spawn_blocking(move || {
+        run_local_automation_host_from_args(
+            [
+                "bifrost",
+                bifrost_automation::local_host::LOCAL_AUTOMATION_HOST_SUBCOMMAND,
+                "--data-dir",
+                host_dir_path.to_str().unwrap(),
+                "--idle-ttl-secs",
+                "1",
+            ],
+            &host_dir_path,
+        )
+    })
+    .await
+    .unwrap();
+    bifrost_storage::set_data_dir(prev_data_dir);
+    assert_eq!(exit_code, Some(0));
 }
 
 #[tokio::test]

@@ -69,7 +69,7 @@ bifrost mcp --mode full --target <client-id前缀或设备名>
 
 ## 单步桌面自动化（`remote computer`）
 
-- **观察（`observe`）**：`status`、`apps [--include-installed]`、`windows [--app]`、`state [--app --pid --window-id --query --max-depth --max-nodes --include-screenshot --include-document-text --disable-diff]`、`screenshot [--app --window-id --display-index --all-displays --output]`、`clipboard-get`。
+- **观察（`observe`）**：`status`、`apps [--include-installed]`、`windows [--app]`、`state [--app --pid --window-id --query --max-depth --max-nodes --include-screenshot --include-document-text --disable-diff]`、`screenshot [--app --window-id --display-index 1 --all-displays --format jpeg|png --output]`、`clipboard-get`。
 - **控制（`control`）**：
   - 应用与窗口：`activate <app>`、`launch-app <app>`、`window-manage [--window-id --app --focus --x --y --width --height --action minimize|fullscreen|close]`。
   - 元素与指针：优先通过 `state` 的 `--element-index` 操作，再考虑屏幕坐标（支持 `--coordinate-space logical|image`）：`click [--element-index|--x --y --button --click-count --no-ax-press --modifiers --duration-ms]`、`set-value`、`perform-action`、`perform-secondary-action`、`select-text`、`mouse-move`、`scroll`、`drag`、`drag-start`/`drag-move`/`drag-end`。

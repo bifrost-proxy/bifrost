@@ -493,33 +493,105 @@ impl CdpSession {
 
         let mut body: Value = Value::Null;
         let mut base64_encoded = false;
+        let mut body_error: Option<String> = None;
         if include_body && !matched.request_id.is_empty() {
-            match self
-                .send_command(
-                    "Network.getResponseBody",
-                    json!({ "requestId": matched.request_id }),
-                )
-                .await
-            {
-                Ok(res) => {
-                    body = res.get("body").cloned().unwrap_or(Value::Null);
-                    base64_encoded = res
-                        .get("base64Encoded")
-                        .and_then(Value::as_bool)
-                        .unwrap_or(false);
-                }
-                Err(e) if self.is_broken() => return Err(e),
-                Err(_) => {}
-            }
+            let (fetched_body, fetched_b64, fetched_err) =
+                Box::pin(self.fetch_response_body_until(&matched.request_id, deadline)).await?;
+            body = fetched_body;
+            base64_encoded = fetched_b64;
+            body_error = fetched_err;
         }
 
-        Ok(json!({
+        let mut out = json!({
             "matched": true,
             "response": matched,
             "body": body,
             "base64_encoded": base64_encoded,
             "elapsed_ms": start.elapsed().as_millis() as u64,
-        }))
+        });
+        if let Some(err) = body_error {
+            out["body_error"] = json!(err);
+        }
+        Ok(out)
+    }
+
+    async fn fetch_response_body_until(
+        &mut self,
+        request_id: &str,
+        deadline: Instant,
+    ) -> Result<(Value, bool, Option<String>)> {
+        // Give any already-in-flight `Network.loadingFinished` / `Network.loadingFailed`
+        // frames right behind `Network.responseReceived` a brief chance to land before querying.
+        if !self.is_request_loading_finished(request_id)
+            && self.request_loading_failed(request_id).is_none()
+        {
+            let now = Instant::now();
+            if now < deadline {
+                let probe_wait = (deadline - now).min(Duration::from_millis(15));
+                if self.is_extension_transport() {
+                    let _ = self.drain_events(Duration::ZERO).await;
+                } else {
+                    self.drain_events(probe_wait).await?;
+                }
+            }
+        }
+
+        let mut post_finish_retries: u8 = 0;
+
+        let last_error = loop {
+            if let Some(fail_reason) = self.request_loading_failed(request_id) {
+                return Ok((
+                    Value::Null,
+                    false,
+                    Some(format!("request loading failed: {fail_reason}")),
+                ));
+            }
+
+            let finished_before_call = self.is_request_loading_finished(request_id);
+            match self
+                .send_command(
+                    "Network.getResponseBody",
+                    json!({ "requestId": request_id }),
+                )
+                .await
+            {
+                Ok(res) => {
+                    let body = res.get("body").cloned().unwrap_or(Value::Null);
+                    let base64_encoded = res
+                        .get("base64Encoded")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    return Ok((body, base64_encoded, None));
+                }
+                Err(e) if self.is_broken() => return Err(e),
+                Err(e) => {
+                    let err_text = e.to_string();
+                    let retryable = is_retryable_response_body_error(&err_text);
+                    if !retryable {
+                        break Some(err_text);
+                    }
+                    if finished_before_call || self.is_request_loading_finished(request_id) {
+                        post_finish_retries = post_finish_retries.saturating_add(1);
+                        if post_finish_retries >= 3 {
+                            break Some(err_text);
+                        }
+                    }
+                    let now = Instant::now();
+                    if now >= deadline {
+                        break Some(err_text);
+                    }
+                    let step = (deadline - now).min(Duration::from_millis(50));
+                    if self.is_extension_transport() {
+                        tokio::time::sleep(step).await;
+                        let _ = self.drain_events(Duration::ZERO).await;
+                    } else {
+                        self.drain_events(step).await?;
+                    }
+                }
+            }
+        };
+
+        Ok((Value::Null, false, last_error))
     }
 
     /// Configures viewport metrics (`Emulation.setDeviceMetricsOverride` / `clearDeviceMetricsOverride`)
@@ -676,6 +748,14 @@ impl CdpSession {
             "entries": entries,
         }))
     }
+}
+
+pub(crate) fn is_retryable_response_body_error(err_text: &str) -> bool {
+    let lower = err_text.to_ascii_lowercase();
+    lower.contains("no data found for resource")
+        || lower.contains("no resource with given identifier")
+        || lower.contains("not finished loading")
+        || lower.contains("body is not available")
 }
 
 impl BrowserService {
@@ -1101,17 +1181,17 @@ mod tests {
         let svc = BrowserService::new(AbortSwitch::new());
         let obs = |op: &'static str, args: Value| {
             let (s, c, p) = (&svc, &cfg, dir.path());
-            async move {
+            Box::pin(async move {
                 s.execute_command(op, &args, AutomationScope::Observe, c, p, None)
                     .await
-            }
+            })
         };
         let ctl = |op: &'static str, args: Value| {
             let (s, c, p) = (&svc, &cfg, dir.path());
-            async move {
+            Box::pin(async move {
                 s.execute_command(op, &args, AutomationScope::Control, c, p, None)
                     .await
-            }
+            })
         };
 
         // 1. OOPIF full interactive loop: state -> shifted bounds -> click / hover / type_text / set_value / select_option / upload_file -> navigate detaches OOPIF!
@@ -1436,5 +1516,603 @@ mod tests {
         assert!(obs("batch", json!({"steps": [{"command": "tabs"}]}))
             .await
             .is_err());
+    }
+
+    #[tokio::test]
+    async fn wait_for_response_waits_for_loading_finished_and_handles_loading_failed() {
+        use futures_util::{SinkExt, StreamExt};
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::sync::Arc;
+        use tempfile::tempdir;
+        use tokio::net::TcpListener;
+        use tokio_tungstenite::tungstenite::Message;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let ws_endpoint = format!("ws://{addr}/devtools/browser/body-wait");
+
+        let finished_sent = Arc::new(AtomicBool::new(false));
+        let finished_srv = finished_sent.clone();
+        let body_attempts = Arc::new(AtomicUsize::new(0));
+        let body_attempts_srv = body_attempts.clone();
+
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let finished_flag = finished_srv.clone();
+                let attempts = body_attempts_srv.clone();
+                tokio::spawn(async move {
+                    let Ok(mut ws) = tokio_tungstenite::accept_async(stream).await else {
+                        return;
+                    };
+                    while let Some(Ok(Message::Text(raw))) = ws.next().await {
+                        let Ok(req) = serde_json::from_str::<Value>(&raw) else {
+                            continue;
+                        };
+                        let id = req["id"].as_u64().unwrap_or(0);
+                        let method = req["method"].as_str().unwrap_or("");
+                        let params = req.get("params").cloned().unwrap_or_else(|| json!({}));
+
+                        let reply = match method {
+                            "Target.getTargets" => json!({
+                                "id": id,
+                                "result": {
+                                    "targetInfos": [{
+                                        "targetId": "tab-1",
+                                        "type": "page",
+                                        "title": "Body Wait Test",
+                                        "url": "https://example.com/"
+                                    }]
+                                }
+                            }),
+                            "Target.attachToTarget" => {
+                                json!({ "id": id, "result": { "sessionId": "sid-1" } })
+                            }
+                            "Network.enable" => {
+                                // Emit responseReceived BEFORE loadingFinished (exact Chromium sequence)
+                                // plus a second request that fails loading and a third whose body stays unavailable after finishing.
+                                for ev in [
+                                    json!({
+                                        "method": "Network.responseReceived",
+                                        "sessionId": "sid-1",
+                                        "params": {
+                                            "requestId": "req-stream",
+                                            "timestamp": 1700000001.0,
+                                            "response": {
+                                                "url": "https://example.com/api/stream",
+                                                "status": 200,
+                                                "mimeType": "application/json"
+                                            }
+                                        }
+                                    }),
+                                    json!({
+                                        "method": "Network.responseReceived",
+                                        "sessionId": "sid-1",
+                                        "params": {
+                                            "requestId": "req-fail",
+                                            "timestamp": 1700000002.0,
+                                            "response": {
+                                                "url": "https://example.com/api/fail",
+                                                "status": 500,
+                                                "mimeType": "application/json"
+                                            }
+                                        }
+                                    }),
+                                    json!({
+                                        "method": "Network.loadingFailed",
+                                        "sessionId": "sid-1",
+                                        "params": {
+                                            "requestId": "req-fail",
+                                            "errorText": "net::ERR_CONNECTION_RESET"
+                                        }
+                                    }),
+                                    json!({
+                                        "method": "Network.responseReceived",
+                                        "sessionId": "sid-1",
+                                        "params": {
+                                            "requestId": "req-empty-finished",
+                                            "timestamp": 1700000003.0,
+                                            "response": {
+                                                "url": "https://example.com/api/empty",
+                                                "status": 204,
+                                                "mimeType": "text/plain"
+                                            }
+                                        }
+                                    }),
+                                    json!({
+                                        "method": "Network.loadingFinished",
+                                        "sessionId": "sid-1",
+                                        "params": { "requestId": "req-empty-finished" }
+                                    }),
+                                ] {
+                                    let _ = ws.send(Message::Text(ev.to_string().into())).await;
+                                }
+                                json!({ "id": id, "result": {} })
+                            }
+                            "Network.getResponseBody" => {
+                                let req_id = params["requestId"].as_str().unwrap_or("");
+                                if req_id == "req-stream" {
+                                    let n = attempts.fetch_add(1, Ordering::SeqCst);
+                                    if !finished_flag.load(Ordering::SeqCst) {
+                                        // Simulate Chromium rejecting body read before loadingFinished,
+                                        // then delivering loadingFinished shortly after.
+                                        if n >= 1 {
+                                            finished_flag.store(true, Ordering::SeqCst);
+                                            let _ = ws
+                                                .send(Message::Text(
+                                                    json!({
+                                                        "method": "Network.loadingFinished",
+                                                        "sessionId": "sid-1",
+                                                        "params": { "requestId": "req-stream" }
+                                                    })
+                                                    .to_string()
+                                                    .into(),
+                                                ))
+                                                .await;
+                                        }
+                                        json!({
+                                            "id": id,
+                                            "error": {
+                                                "code": -32000,
+                                                "message": "No data found for resource with given identifier"
+                                            }
+                                        })
+                                    } else {
+                                        json!({
+                                            "id": id,
+                                            "result": {
+                                                "body": "{\"items\":[1,2,3]}",
+                                                "base64Encoded": false
+                                            }
+                                        })
+                                    }
+                                } else {
+                                    json!({
+                                        "id": id,
+                                        "error": {
+                                            "code": -32000,
+                                            "message": "No data found for resource with given identifier"
+                                        }
+                                    })
+                                }
+                            }
+                            _ => json!({ "id": id, "result": {} }),
+                        };
+                        let _ = ws.send(Message::Text(reply.to_string().into())).await;
+                    }
+                });
+            }
+        });
+
+        let dir = tempdir().unwrap();
+        let mut cfg = AutomationConfig::default();
+        cfg.browser_use.cdp_endpoint = Some(ws_endpoint);
+        let svc = BrowserService::new(AbortSwitch::new());
+
+        // 1. responseReceived -> getResponseBody not ready -> loadingFinished -> getResponseBody returns JSON body!
+        let ok_res = svc
+            .execute_command(
+                "wait_for_response",
+                &json!({
+                    "url_pattern": "/api/stream",
+                    "status": 200,
+                    "include_body": true,
+                    "timeout_ms": 2000
+                }),
+                AutomationScope::Observe,
+                &cfg,
+                dir.path(),
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(ok_res["matched"], true);
+        assert_eq!(ok_res["body"], "{\"items\":[1,2,3]}");
+        assert_eq!(ok_res["base64_encoded"], false);
+        assert!(ok_res.get("body_error").is_none());
+        assert!(body_attempts.load(Ordering::SeqCst) >= 3);
+
+        // 2. loadingFailed surfaces clear diagnostic body_error instead of silent null.
+        let fail_res = svc
+            .execute_command(
+                "wait_for_response",
+                &json!({
+                    "url_pattern": "/api/fail",
+                    "include_body": true,
+                    "timeout_ms": 500
+                }),
+                AutomationScope::Observe,
+                &cfg,
+                dir.path(),
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(fail_res["body"].is_null());
+        assert!(fail_res["body_error"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("ERR_CONNECTION_RESET"));
+
+        // 3. loadingFinished already seen but body genuinely unavailable stops after bounded retries and sets body_error.
+        let empty_res = svc
+            .execute_command(
+                "wait_for_response",
+                &json!({
+                    "url_pattern": "/api/empty",
+                    "include_body": true,
+                    "timeout_ms": 2000
+                }),
+                AutomationScope::Observe,
+                &cfg,
+                dir.path(),
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(empty_res["body"].is_null());
+        assert!(empty_res["body_error"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("No data found for resource"));
+    }
+
+    #[tokio::test]
+    async fn click_handles_background_tab_activation_and_hidden_tab_dom_fallback() {
+        use futures_util::{SinkExt, StreamExt};
+        use std::sync::atomic::{AtomicU8, Ordering};
+        use std::sync::Arc;
+        use tempfile::tempdir;
+        use tokio::net::TcpListener;
+        use tokio_tungstenite::tungstenite::Message;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let ws_endpoint = format!("ws://{addr}/devtools/browser/hidden-click");
+
+        // Mode 0: hidden -> becomes visible on Page.bringToFront (normal background tab)
+        // Mode 1: permanently hidden even after Page.bringToFront (locked screen / minimized window)
+        // Mode 2: permanently hidden + no DOM element at coordinates
+        let mode = Arc::new(AtomicU8::new(0));
+        let mode_srv = mode.clone();
+        let visibility_visible = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let vis_srv = visibility_visible.clone();
+        let methods = Arc::new(parking_lot::Mutex::new(Vec::<String>::new()));
+        let methods_srv = methods.clone();
+
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let m = mode_srv.clone();
+                let vis = vis_srv.clone();
+                let rec = methods_srv.clone();
+                tokio::spawn(async move {
+                    let Ok(mut ws) = tokio_tungstenite::accept_async(stream).await else {
+                        return;
+                    };
+                    while let Some(Ok(Message::Text(raw))) = ws.next().await {
+                        let Ok(req) = serde_json::from_str::<Value>(&raw) else {
+                            continue;
+                        };
+                        let id = req["id"].as_u64().unwrap_or(0);
+                        let method = req["method"].as_str().unwrap_or("");
+                        let params = req.get("params").cloned().unwrap_or_else(|| json!({}));
+                        rec.lock().push(method.to_string());
+
+                        let reply = match method {
+                            "Target.getTargets" => json!({
+                                "id": id,
+                                "result": {
+                                    "targetInfos": [{
+                                        "targetId": "tab-bg",
+                                        "type": "page",
+                                        "title": "Hidden Tab",
+                                        "url": "https://example.com/"
+                                    }]
+                                }
+                            }),
+                            "Target.attachToTarget" => {
+                                json!({ "id": id, "result": { "sessionId": "sid-bg" } })
+                            }
+                            "Page.bringToFront" => {
+                                if m.load(Ordering::SeqCst) == 0 {
+                                    vis.store(true, Ordering::SeqCst);
+                                }
+                                json!({ "id": id, "result": {} })
+                            }
+                            "Accessibility.getFullAXTree" => json!({
+                                "id": id,
+                                "result": {
+                                    "nodes": [{
+                                        "nodeId": "n1",
+                                        "role": { "value": "button" },
+                                        "name": { "value": "Submit" },
+                                        "backendDOMNodeId": 77,
+                                        "childIds": []
+                                    }]
+                                }
+                            }),
+                            "Page.getFrameTree" => json!({
+                                "id": id,
+                                "result": { "frameTree": { "frame": { "id": "root" }, "childFrames": [] } }
+                            }),
+                            "DOM.resolveNode" => json!({
+                                "id": id,
+                                "result": { "object": { "objectId": "obj-77" } }
+                            }),
+                            "DOM.getBoxModel" => json!({
+                                "id": id,
+                                "result": {
+                                    "model": {
+                                        "content": [10.0, 20.0, 90.0, 20.0, 90.0, 60.0, 10.0, 60.0]
+                                    }
+                                }
+                            }),
+                            "Runtime.callFunctionOn" => {
+                                let decl = params["functionDeclaration"].as_str().unwrap_or("");
+                                if decl.contains("el.click") {
+                                    if m.load(Ordering::SeqCst) == 3 {
+                                        json!({
+                                            "id": id,
+                                            "result": { "exceptionDetails": { "text": "click exploded" } }
+                                        })
+                                    } else if m.load(Ordering::SeqCst) == 4 {
+                                        json!({
+                                            "id": id,
+                                            "result": { "result": { "value": { "found": false, "reason": "detached" } } }
+                                        })
+                                    } else {
+                                        json!({
+                                            "id": id,
+                                            "result": { "result": { "value": { "found": true, "tag": "button" } } }
+                                        })
+                                    }
+                                } else {
+                                    json!({
+                                        "id": id,
+                                        "result": {
+                                            "result": {
+                                                "value": {
+                                                    "ok": true, "ready": true, "found": true, "occluded": false,
+                                                    "cx": 50.0, "cy": 40.0, "x": 10.0, "y": 20.0, "width": 80.0, "height": 40.0
+                                                }
+                                            }
+                                        }
+                                    })
+                                }
+                            }
+                            "Runtime.evaluate" => {
+                                let expr = params["expression"].as_str().unwrap_or("");
+                                if expr == "document.visibilityState" {
+                                    let state = if vis.load(Ordering::SeqCst) {
+                                        "visible"
+                                    } else {
+                                        "hidden"
+                                    };
+                                    json!({ "id": id, "result": { "result": { "value": state } } })
+                                } else if expr.contains("deepElementFromPoint") {
+                                    if m.load(Ordering::SeqCst) == 2 {
+                                        json!({
+                                            "id": id,
+                                            "result": { "result": { "value": { "found": false, "reason": "no DOM element at coordinates" } } }
+                                        })
+                                    } else {
+                                        json!({
+                                            "id": id,
+                                            "result": { "result": { "value": { "found": true, "tag": "button" } } }
+                                        })
+                                    }
+                                } else if expr.contains("el.click") {
+                                    if m.load(Ordering::SeqCst) == 2 {
+                                        json!({
+                                            "id": id,
+                                            "result": { "result": { "value": { "found": false, "reason": "selector not found" } } }
+                                        })
+                                    } else {
+                                        json!({
+                                            "id": id,
+                                            "result": { "result": { "value": { "found": true, "tag": "button" } } }
+                                        })
+                                    }
+                                } else if expr.contains("getBoundingClientRect")
+                                    && expr.contains("ok:")
+                                {
+                                    json!({
+                                        "id": id,
+                                        "result": {
+                                            "result": {
+                                                "value": {
+                                                    "ok": true, "ready": true, "found": true, "occluded": false,
+                                                    "cx": 50.0, "cy": 40.0, "x": 10.0, "y": 20.0, "width": 80.0, "height": 40.0
+                                                }
+                                            }
+                                        }
+                                    })
+                                } else if expr.contains("getBoundingClientRect") {
+                                    json!({
+                                        "id": id,
+                                        "result": { "result": { "value": { "found": true, "x": 50.0, "y": 40.0 } } }
+                                    })
+                                } else {
+                                    json!({ "id": id, "result": { "result": { "value": true } } })
+                                }
+                            }
+                            _ => json!({ "id": id, "result": {} }),
+                        };
+                        let _ = ws.send(Message::Text(reply.to_string().into())).await;
+                    }
+                });
+            }
+        });
+
+        let dir = tempdir().unwrap();
+        let mut cfg = AutomationConfig::default();
+        cfg.browser_use.cdp_endpoint = Some(ws_endpoint);
+        let svc = BrowserService::new(AbortSwitch::new());
+
+        // Capture AX state so element_index 1 resolves to backend_node_id 77.
+        svc.execute_command(
+            "state",
+            &json!({}),
+            AutomationScope::Observe,
+            &cfg,
+            dir.path(),
+            None,
+        )
+        .await
+        .unwrap();
+
+        // 1. Background tab awakens via Page.bringToFront -> dispatches trusted cdp_input click!
+        methods.lock().clear();
+        let bg_res = svc
+            .execute_command(
+                "click",
+                &json!({ "x": 50.0, "y": 40.0 }),
+                AutomationScope::Control,
+                &cfg,
+                dir.path(),
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(bg_res["clicked"]["method"], "cdp_input");
+        {
+            let recorded = methods.lock();
+            assert!(recorded.iter().any(|m| m == "Page.bringToFront"));
+            assert!(recorded.iter().any(|m| m == "Input.dispatchMouseEvent"));
+        }
+
+        // 2. Permanently hidden tab (screen locked / minimized): element_index, selector, point click, and hover
+        //    use DOM fallback without stalling on Input.dispatchMouseEvent!
+        mode.store(1, Ordering::SeqCst);
+        visibility_visible.store(false, Ordering::SeqCst);
+        methods.lock().clear();
+
+        let by_idx = svc
+            .execute_command(
+                "click",
+                &json!({ "element_index": 1 }),
+                AutomationScope::Control,
+                &cfg,
+                dir.path(),
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(by_idx["clicked"]["method"], "dom_fallback");
+        assert_eq!(by_idx["clicked"]["visibility_state"], "hidden");
+
+        let by_sel = svc
+            .execute_command(
+                "click",
+                &json!({ "selector": "#submit", "button": "right" }),
+                AutomationScope::Control,
+                &cfg,
+                dir.path(),
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(by_sel["clicked"]["method"], "dom_fallback");
+
+        let by_pt = svc
+            .execute_command(
+                "click",
+                &json!({ "x": 50.0, "y": 40.0, "button": "middle", "click_count": 2 }),
+                AutomationScope::Control,
+                &cfg,
+                dir.path(),
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(by_pt["clicked"]["method"], "dom_fallback");
+
+        svc.execute_command(
+            "hover",
+            &json!({ "x": 50.0, "y": 40.0 }),
+            AutomationScope::Control,
+            &cfg,
+            dir.path(),
+            None,
+        )
+        .await
+        .unwrap();
+
+        {
+            let recorded = methods.lock();
+            assert!(
+                !recorded.iter().any(|m| m == "Input.dispatchMouseEvent"),
+                "permanently hidden tab must not stall on Input.dispatchMouseEvent"
+            );
+        }
+
+        // 3. Permanently hidden tab error paths: missing element at (x, y), selector missing,
+        //    callFunctionOn exception, callFunctionOn found=false, plus direct CdpSession::click_point fallback.
+        mode.store(2, Ordering::SeqCst);
+        let err = svc
+            .execute_command(
+                "click",
+                &json!({ "x": 5.0, "y": 5.0 }),
+                AutomationScope::Control,
+                &cfg,
+                dir.path(),
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("visibilityState='hidden'"));
+
+        let sel_err = svc
+            .execute_command(
+                "click",
+                &json!({ "selector": "#missing", "auto_wait": false }),
+                AutomationScope::Control,
+                &cfg,
+                dir.path(),
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert!(sel_err.to_string().contains("selector not found"));
+
+        mode.store(3, Ordering::SeqCst);
+        let exc_err = svc
+            .execute_command(
+                "click",
+                &json!({ "element_index": 1, "auto_wait": false }),
+                AutomationScope::Control,
+                &cfg,
+                dir.path(),
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert!(exc_err
+            .to_string()
+            .contains("DOM click fallback threw exception"));
+
+        mode.store(4, Ordering::SeqCst);
+        let nf_err = svc
+            .execute_command(
+                "click",
+                &json!({ "element_index": 1, "auto_wait": false }),
+                AutomationScope::Control,
+                &cfg,
+                dir.path(),
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert!(nf_err.to_string().contains("detached"));
+
+        mode.store(1, Ordering::SeqCst);
+        let mut direct_session =
+            CdpSession::connect(cfg.browser_use.cdp_endpoint.as_deref().unwrap())
+                .await
+                .unwrap();
+        direct_session.attach_to_target("tab-bg").await.unwrap();
+        direct_session
+            .click_point(50.0, 40.0, crate::computer::MouseButton::Left, 1)
+            .await
+            .unwrap();
     }
 }

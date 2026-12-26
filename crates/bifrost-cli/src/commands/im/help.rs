@@ -54,6 +54,8 @@ fn im_option_takes_value(value: &str) -> bool {
                 | "--regex"
                 | "--script-file"
                 | "--script"
+                | "--delivery"
+                | "--delivery-mode"
                 | "--reply"
                 | "--timeout-ms"
                 | "--target-mode"
@@ -63,6 +65,8 @@ fn im_option_takes_value(value: &str) -> bool {
                 | "--retry-delay-ms"
                 | "--cron"
                 | "--every"
+                | "--at"
+                | "--in"
                 | "--timezone"
                 | "--agent-prompt"
                 | "--agent-prompt-file"
@@ -136,7 +140,7 @@ pub(super) fn print_im_context_help(args: &[String]) {
             )
         }
         ("schedule", Some("preview" | "add" | "update")) => println!(
-            "Usage: bifrost im schedule {} <ID> [OPTIONS]",
+            "Usage: bifrost im schedule {} <ID> [--provider <ID>] [--target <ID>] [--cron <EXPR>|--every <DUR>|--at <TS>|--in <DUR>] [--script <CMD>|--script-file <PATH>] [--delivery <always|auto|on_failure_only|silent>] [OPTIONS]",
             action.unwrap_or_default()
         ),
         ("schedule", _) => println!(

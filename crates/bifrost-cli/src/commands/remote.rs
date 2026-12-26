@@ -1330,6 +1330,7 @@ fn is_stale_remote_grant_error(err: &BifrostError) -> bool {
 
 fn is_stale_grant_crypto_error_msg(message: &str) -> bool {
     message.contains("missing grant shared secret")
+        || message.contains("not found locally; re-authorization required")
 }
 
 fn is_stale_grant_crypto_error(result: &CallResult) -> bool {
@@ -13305,6 +13306,16 @@ mod coverage_boost_v3 {
             duration_ms: None,
             cancelled: false,
         }));
+        assert!(is_stale_grant_crypto_error_msg(
+            "grant g-123 not found locally; re-authorization required"
+        ));
+        assert!(is_stale_grant_crypto_error_msg(
+            "Network error: unauthenticated exit event from relay (refusing plaintext fallback): grant g-123 not found locally; re-authorization required"
+        ));
+        assert!(!is_stale_grant_crypto_error_msg(
+            "Network error: unauthenticated exit event from relay (refusing plaintext fallback): missing exit_encrypted"
+        ));
+        assert!(!is_stale_grant_crypto_error_msg("connection refused"));
 
         let transport = OpenCallTransportContext {
             client_instance_id: "client-edge".to_string(),

@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
 use tracing::{info, warn};
@@ -10,13 +11,16 @@ use crate::im_gateway::external_cli::{
 };
 use crate::im_gateway::manager_schedule_types::{
     is_no_action_response, ManagerScheduleDeliveryMode, ManagerScheduleSessionMode,
-    ScheduleManagerTask,
+    ScheduleManagerTask, DELIVERY_STATUS_PREFLIGHT_NO_CHANGE, DELIVERY_STATUS_SILENT_ON_SUCCESS,
 };
 use crate::im_gateway::manager_workspace::ensure_manager_workspace;
+use crate::im_gateway::task_executor::{
+    sha1_hex, truncate_preview, ImTaskExecutor, MatchContext, ScriptExecutionError,
+};
 use crate::im_gateway::types::{
-    ImEvent, ImEventMessage, ImEventSource, ImMessageLog, ImProviderConfig, ImProviderType,
-    ImSchedule, ImTarget, ImTaskRun, MessageDirection, MessageStatus, ScheduleTaskType,
-    TaskRunStatus, TriggerSource,
+    script_task_input_preview, ImEvent, ImEventMessage, ImEventSource, ImMessageLog,
+    ImProviderConfig, ImProviderType, ImSchedule, ImTarget, ImTaskRun, MessageDirection,
+    MessageStatus, ScheduleTaskType, TaskRunStatus, TriggerSource,
 };
 
 use super::super::schedules::{
@@ -146,6 +150,145 @@ pub(crate) async fn execute_manager_schedule_once(
 
     let base_agent_config = service.agent_config_store.load();
     let provider_agent_config = effective_agent_config_for_provider(&base_agent_config, &provider);
+    let workspace_dir = ensure_manager_workspace(&service.data_dir, &provider)
+        .unwrap_or_else(|_| provider_agent_config.resolve_work_dir());
+    let default_target_dir = manager_task
+        .work_dir
+        .as_deref()
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .map(std::path::PathBuf::from)
+        .or_else(|| effective_agent_work_dir_for_provider(&base_agent_config, &provider));
+
+    // Zero-token preflight check gate: execute OS script before acquiring the Manager session
+    // or invoking any LLM runner. When exit code is 0 and stdout is empty / NO_ACTION, short-circuit
+    // cleanly with 0 tokens consumed and 0 IM notifications sent.
+    let mut preflight_output: Option<String> = None;
+    if let Some(preflight) = manager_task.preflight.as_ref().filter(|pf| !pf.is_empty()) {
+        let default_preflight_cwd = manager_task
+            .work_dir
+            .as_deref()
+            .map(str::trim)
+            .filter(|v| !v.is_empty() && std::path::Path::new(v).exists())
+            .map(ToString::to_string)
+            .unwrap_or_else(|| workspace_dir.display().to_string());
+        let preflight_script = preflight.to_task_script(Some(default_preflight_cwd));
+        let mut extra_env = BTreeMap::new();
+        extra_env.insert("BIFROST_SCHEDULE_ID".to_string(), schedule.id.clone());
+        extra_env.insert("BIFROST_SCHEDULE_NAME".to_string(), schedule.name.clone());
+        extra_env.insert(
+            "BIFROST_MANAGER_WORKSPACE".to_string(),
+            workspace_dir.display().to_string(),
+        );
+        run.input_preview = Some(format!(
+            "[Preflight Check]\n{}",
+            script_task_input_preview(&preflight_script)
+        ));
+
+        let timeout_ms = preflight.effective_timeout_ms();
+        let max_output_bytes = preflight.effective_max_output_bytes(schedule.max_output_bytes);
+        let match_ctx = MatchContext::default();
+        match ImTaskExecutor::execute_raw(
+            &preflight_script,
+            &provider.id,
+            trigger_source,
+            timeout_ms,
+            max_output_bytes,
+            &match_ctx,
+            &extra_env,
+        )
+        .await
+        {
+            Ok(pf_res) if pf_res.exit_code == 0 => {
+                let trimmed = pf_res.stdout.trim();
+                if is_no_action_response(trimmed) {
+                    let ended = now_ms();
+                    run.runner_id = None;
+                    run.status = TaskRunStatus::Success;
+                    run.exit_code = Some(0);
+                    run.delivery_status = Some(DELIVERY_STATUS_PREFLIGHT_NO_CHANGE.to_string());
+                    run.stdout_preview = Some("NO_ACTION (preflight skipped LLM)".to_string());
+                    run.stderr_preview = truncate_preview(&pf_res.stderr, 4096);
+                    run.stdout_digest =
+                        (!pf_res.stdout.is_empty()).then(|| sha1_hex(&pf_res.stdout));
+                    run.stderr_digest =
+                        (!pf_res.stderr.is_empty()).then(|| sha1_hex(&pf_res.stderr));
+                    run.ended_at = Some(ended);
+                    run.duration_ms = Some(ended.saturating_sub(run.started_at));
+                    info!(
+                        schedule_id = %schedule.id,
+                        run_id = %run.run_id,
+                        duration_ms = pf_res.duration_ms,
+                        "manager schedule preflight returned no change; skipped LLM invocation (0 tokens)"
+                    );
+                    return run;
+                }
+                preflight_output = Some(trimmed.to_string());
+            }
+            Ok(pf_res) => {
+                let ended = now_ms();
+                run.runner_id = None;
+                run.status = TaskRunStatus::Failed;
+                run.exit_code = Some(pf_res.exit_code);
+                run.stdout_preview = truncate_preview(&pf_res.stdout, 4096);
+                run.stderr_preview = truncate_preview(&pf_res.stderr, 4096);
+                run.stdout_digest = (!pf_res.stdout.is_empty()).then(|| sha1_hex(&pf_res.stdout));
+                run.stderr_digest = (!pf_res.stderr.is_empty()).then(|| sha1_hex(&pf_res.stderr));
+                let detail_source = if !pf_res.stderr.trim().is_empty() {
+                    pf_res.stderr.trim()
+                } else {
+                    pf_res.stdout.trim()
+                };
+                let detail = truncate_str(detail_source, 500);
+                run.error = Some(if detail.is_empty() {
+                    format!("preflight check failed with exit code {}", pf_res.exit_code)
+                } else {
+                    format!(
+                        "preflight check failed with exit code {}: {}",
+                        pf_res.exit_code, detail
+                    )
+                });
+                run.ended_at = Some(ended);
+                run.duration_ms = Some(ended.saturating_sub(run.started_at));
+                warn!(
+                    schedule_id = %schedule.id,
+                    run_id = %run.run_id,
+                    exit_code = pf_res.exit_code,
+                    "manager schedule preflight failed; skipping LLM invocation"
+                );
+                return run;
+            }
+            Err(ScriptExecutionError::Timeout { timeout_ms, .. }) => {
+                let ended = now_ms();
+                run.runner_id = None;
+                run.status = TaskRunStatus::Timeout;
+                run.error = Some(format!("preflight check timed out after {timeout_ms}ms"));
+                run.ended_at = Some(ended);
+                run.duration_ms = Some(ended.saturating_sub(run.started_at));
+                warn!(
+                    schedule_id = %schedule.id,
+                    run_id = %run.run_id,
+                    timeout_ms,
+                    "manager schedule preflight timed out; skipping LLM invocation"
+                );
+                return run;
+            }
+            Err(
+                ScriptExecutionError::Preparation(error) | ScriptExecutionError::Execution(error),
+            ) => {
+                run.runner_id = None;
+                finish_failed_run(&mut run, format!("preflight check error: {error}"));
+                warn!(
+                    schedule_id = %schedule.id,
+                    run_id = %run.run_id,
+                    error = %error,
+                    "manager schedule preflight errored; skipping LLM invocation"
+                );
+                return run;
+            }
+        }
+    }
+
     let canonical_manager_session =
         resolve_canonical_manager_session_key(service, &provider, &target, manager_task);
     let exec_session_key = match manager_task.session_mode {
@@ -194,9 +337,6 @@ pub(crate) async fn execute_manager_schedule_once(
     }
     run.runner_id = Some(effective.runner_id.clone());
 
-    let workspace_dir = ensure_manager_workspace(&service.data_dir, &provider)
-        .unwrap_or_else(|_| provider_agent_config.resolve_work_dir());
-
     let wakeup_prompt = format_manager_schedule_wakeup_prompt(
         schedule,
         manager_task,
@@ -204,6 +344,7 @@ pub(crate) async fn execute_manager_schedule_once(
         misfired,
         scheduled_for_at,
         now,
+        preflight_output.as_deref(),
     );
     run.input_preview = Some(wakeup_prompt.clone());
 
@@ -258,14 +399,6 @@ pub(crate) async fn execute_manager_schedule_once(
     {
         settings.adapter_config.reasoning_effort = Some(effort.to_string());
     }
-
-    let default_target_dir = manager_task
-        .work_dir
-        .as_deref()
-        .map(str::trim)
-        .filter(|v| !v.is_empty())
-        .map(std::path::PathBuf::from)
-        .or_else(|| effective_agent_work_dir_for_provider(&base_agent_config, &provider));
 
     let mut request = run_request_from_settings(
         wakeup_prompt.clone(),
@@ -499,6 +632,11 @@ pub(crate) async fn deliver_manager_schedule_result(
     schedule: &ImSchedule,
     task_run: &mut ImTaskRun,
 ) {
+    if task_run.delivery_status.as_deref() == Some(DELIVERY_STATUS_PREFLIGHT_NO_CHANGE) {
+        let _ = service.run_store.update(task_run.clone());
+        return;
+    }
+
     let delivery_mode = schedule
         .manager
         .as_ref()
@@ -507,6 +645,19 @@ pub(crate) async fn deliver_manager_schedule_result(
 
     if delivery_mode == ManagerScheduleDeliveryMode::Silent {
         task_run.delivery_status = Some("silent_policy".to_string());
+        let _ = service.run_store.update(task_run.clone());
+        return;
+    }
+
+    if task_run.status == TaskRunStatus::Success
+        && delivery_mode == ManagerScheduleDeliveryMode::OnFailureOnly
+    {
+        info!(
+            schedule_id = %schedule.id,
+            run_id = %task_run.run_id,
+            "manager schedule succeeded under delivery=on_failure_only; suppressing IM notification"
+        );
+        task_run.delivery_status = Some(DELIVERY_STATUS_SILENT_ON_SUCCESS.to_string());
         let _ = service.run_store.update(task_run.clone());
         return;
     }
@@ -725,6 +876,7 @@ pub(crate) fn format_manager_schedule_wakeup_prompt(
     misfired: bool,
     scheduled_for_at: Option<u64>,
     fired_at: u64,
+    preflight_output: Option<&str>,
 ) -> String {
     let mut lines = vec![
         "[Bifrost Manager Scheduled Wakeup]".to_string(),
@@ -764,14 +916,36 @@ pub(crate) fn format_manager_schedule_wakeup_prompt(
             ManagerScheduleDeliveryMode::Always => {
                 "- Delivery policy is `always`: write a concise, actionable Markdown update for the user (delivered automatically as your final reply).".to_string()
             }
+            ManagerScheduleDeliveryMode::OnFailureOnly => {
+                "- Delivery policy is `on_failure_only`: your normal final reply is recorded in schedule run history without posting to IM; notifications are only sent automatically if this run fails or times out.".to_string()
+            }
             ManagerScheduleDeliveryMode::Silent => {
                 "- Delivery policy is `silent`: your final reply is recorded only in schedule run history. Only call `bifrost im send` if you discover an urgent issue that explicitly warrants interrupting the user.".to_string()
             }
         },
-        String::new(),
-        "Scheduled Task Instructions:".to_string(),
-        manager_task.prompt.trim().to_string(),
-        "[End Bifrost Manager Scheduled Wakeup]".to_string(),
     ]);
+    if let Some(pf_output) = preflight_output
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        lines.push(
+            "- A zero-token preflight check script already ran and produced actionable output below under `[Preflight Check Output]`. Consume it directly without re-running the check script unless fresh verification is explicitly required."
+                .to_string(),
+        );
+        lines.push(String::new());
+        lines.push("[Preflight Check Output]".to_string());
+        lines.push(pf_output.to_string());
+        lines.push(String::new());
+        lines.push("[Scheduled Task Instructions]".to_string());
+        lines.push(manager_task.prompt.trim().to_string());
+        lines.push("[End Bifrost Manager Scheduled Wakeup]".to_string());
+    } else {
+        lines.extend([
+            String::new(),
+            "Scheduled Task Instructions:".to_string(),
+            manager_task.prompt.trim().to_string(),
+            "[End Bifrost Manager Scheduled Wakeup]".to_string(),
+        ]);
+    }
     lines.join("\n")
 }

@@ -25,9 +25,10 @@ use tracing::{debug, info};
 pub use helper_protocol::{CuaHelperClient, CuaHelperEndpoint, CuaHelperStatus};
 
 pub use macos_capture::{
-    compute_redaction_rects, read_image_dimensions, scan_installed_apps_in, union_display_bounds,
-    AppSummary, AxQueryOptions, DisplayBounds, KeyAction, MouseButton, ScreenshotFrame,
-    ScreenshotOutput, ScrollDirection, ScrollUnit, WindowSummary,
+    compute_redaction_rects, read_image_dimensions, resolve_app_primary_window,
+    scan_installed_apps_in, union_display_bounds, AppSummary, AxQueryOptions, DisplayBounds,
+    KeyAction, MouseButton, ScreenshotFormat, ScreenshotFrame, ScreenshotOutput, ScrollDirection,
+    ScrollUnit, WindowSummary,
 };
 use macos_capture::{
     opt_bool, opt_f64, opt_str, opt_u64, parse_drag_points, parse_modifiers, req_idx, req_str,
@@ -156,6 +157,23 @@ pub trait ComputerBackend: Send + Sync {
         blocked_window_ids: &[u64],
     ) -> Result<ScreenshotOutput> {
         self.screenshot_with_display(window_id, display_index, max_width, blocked_window_ids)
+    }
+    fn screenshot_with_format(
+        &self,
+        window_id: Option<u64>,
+        display_index: Option<usize>,
+        all_displays: bool,
+        _format: ScreenshotFormat,
+        max_width: u32,
+        blocked_window_ids: &[u64],
+    ) -> Result<ScreenshotOutput> {
+        self.screenshot_with_options(
+            window_id,
+            display_index,
+            all_displays,
+            max_width,
+            blocked_window_ids,
+        )
     }
     fn click_with_options(
         &self,
@@ -374,6 +392,12 @@ impl ComputerService {
         self.backend.on_takeover_end();
     }
 
+    pub fn has_persistent_state(&self) -> bool {
+        self.last_snapshot.read().is_some()
+            || self.last_screenshot_frame.read().is_some()
+            || self.abort_switch.is_aborted()
+    }
+
     pub fn permissions_report(&self) -> PermissionsReport {
         probe_permissions()
     }
@@ -475,7 +499,7 @@ impl ComputerService {
             "window_manage" => self.exec_window_manage(args, cfg, target),
             "state" => self.exec_state(args, cfg, target.app),
             "screenshot" => {
-                let shot = self.capture_screenshot(args, cfg)?;
+                let shot = self.capture_screenshot(args, cfg, true)?;
                 Ok(serde_json::to_value(shot)?)
             }
             "click" => self.exec_click(args, cfg, target),
@@ -794,7 +818,7 @@ impl ComputerService {
             res
         };
         let screenshot = if opt_bool(args, "include_screenshot").unwrap_or(false) {
-            Some(self.capture_screenshot(args, cfg)?)
+            Some(self.capture_screenshot(args, cfg, false)?)
         } else {
             None
         };
@@ -1265,10 +1289,18 @@ impl ComputerService {
         &self,
         args: &Value,
         cfg: &ComputerUseConfig,
+        strict_app_window: bool,
     ) -> Result<ScreenshotOutput> {
-        let wid = opt_u64(args, "window_id");
+        let explicit_wid = opt_u64(args, "window_id");
         let display_index = opt_u64(args, "display_index").map(|v| v as usize);
         let all_displays = opt_bool(args, "all_displays").unwrap_or(false);
+        let format = ScreenshotFormat::parse(opt_str(args, "format"))?;
+        let app_target = opt_str(args, "app")
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let bundle_target = opt_str(args, "bundle_id")
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
         let wait_ms = Self::approval_wait_ms(args, cfg);
         let windows = self.backend.list_windows().unwrap_or_default();
         let blocked: Vec<u64> = windows
@@ -1276,8 +1308,30 @@ impl ComputerService {
             .filter(|w| macos_capture::is_window_blocked(cfg, w))
             .map(|w| w.id)
             .collect();
+
+        let wid = if let Some(id) = explicit_wid {
+            Some(id)
+        } else if display_index.is_none()
+            && !all_displays
+            && (app_target.is_some() || bundle_target.is_some())
+        {
+            if let Some(win) = resolve_app_primary_window(&windows, app_target, bundle_target) {
+                Some(win.id)
+            } else if strict_app_window {
+                let label = app_target.or(bundle_target).unwrap_or("");
+                return Err(AutomationError::NotFound(format!(
+                    "no on-screen window found for app '{label}'"
+                )));
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let resolved_window = wid.and_then(|id| windows.iter().find(|w| w.id == id));
         if let Some(id) = wid {
-            if let Some(w) = windows.iter().find(|w| w.id == id) {
+            if let Some(w) = resolved_window {
                 self.enforce_app_and_approval(cfg, Some(&w.app), w.bundle_id.as_deref(), wait_ms)?;
             }
             if blocked.contains(&id) {
@@ -1286,13 +1340,20 @@ impl ComputerService {
                 )));
             }
         }
-        let shot = self.backend.screenshot_with_options(
+        let mut shot = self.backend.screenshot_with_format(
             wid,
             display_index,
             all_displays,
+            format,
             cfg.max_screenshot_width,
             &blocked,
         )?;
+        if shot.window_id.is_none() {
+            shot.window_id = wid;
+        }
+        if shot.app.is_none() {
+            shot.app = resolved_window.map(|w| w.app.clone());
+        }
         if let Some(frame) = ScreenshotFrame::from_output(&shot) {
             *self.last_screenshot_frame.write() = Some(frame);
         }

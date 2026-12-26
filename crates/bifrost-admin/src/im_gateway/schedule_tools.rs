@@ -43,6 +43,9 @@ pub fn normalize_schedule(schedule: &mut ImSchedule) -> Result<(), String> {
                 .take()
                 .map(|value| value.trim().to_string())
                 .filter(|value| !value.is_empty());
+            if let Some(preflight) = manager.preflight.as_mut() {
+                preflight.normalize();
+            }
         }
         if schedule.max_consecutive_failures.is_none() {
             schedule.max_consecutive_failures = Some(DEFAULT_MANAGER_SCHEDULE_MAX_FAILURES);

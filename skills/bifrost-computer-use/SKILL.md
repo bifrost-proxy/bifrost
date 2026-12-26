@@ -47,7 +47,8 @@ bifrost computer status
 bifrost computer apps [--include-installed]
 bifrost computer windows [--app <App>]
 bifrost computer state --app <App> [--query <text>] [--max-depth 6] [--include-screenshot] [--include-document-text]
-bifrost computer screenshot [--app <App> | --window-id <id> | --display-index 0 | --all-displays] [--output shot.png]
+bifrost computer screenshot [--app <App> | --window-id <id> | --display-index 1 | --all-displays] [--format jpeg|png] [--output shot.jpg]
+# 注：--display-index 为 1-based（主屏为 1，详见 `bifrost computer status`）；默认格式为 image/jpeg，传 `--output *.png` 或 `--format png` 输出 PNG；指定 `--output` 时自动写文件并省略 stdout 中的 raw `data_base64`。
 bifrost computer clipboard-get
 
 # 应用、窗口与元素交互

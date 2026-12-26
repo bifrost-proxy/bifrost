@@ -650,9 +650,22 @@ fn windows_filtering_state_diff_screenshot_and_approvals_branches() {
     assert_eq!(s3["is_diff"], false);
     assert!(s3["screenshot"].is_object());
 
-    // Screenshot with window_id found & allowed, and window_id not found, and empty screenshot dims.
+    // Screenshot with window_id found & allowed, --app window resolution, format validation, and empty dims.
     obs(&svc, "screenshot", json!({"window_id": 10}), &cfg).unwrap();
     obs(&svc, "screenshot", json!({"window_id": 999}), &cfg).unwrap();
+    let app_shot = obs(
+        &svc,
+        "screenshot",
+        json!({"app": "Safari", "format": "png"}),
+        &cfg,
+    )
+    .unwrap();
+    assert_eq!(app_shot["window_id"], 20);
+    let missing_app_shot =
+        obs(&svc, "screenshot", json!({"app": "NoSuchWindowApp"}), &cfg).unwrap_err();
+    assert!(matches!(missing_app_shot, AutomationError::NotFound(_)));
+    let bad_fmt_shot = obs(&svc, "screenshot", json!({"format": "bmp"}), &cfg).unwrap_err();
+    assert!(matches!(bad_fmt_shot, AutomationError::InvalidArgument(_)));
     *mock.empty_shot_dims.write() = true;
     obs(&svc, "screenshot", json!({}), &cfg).unwrap();
     *mock.empty_shot_dims.write() = false;

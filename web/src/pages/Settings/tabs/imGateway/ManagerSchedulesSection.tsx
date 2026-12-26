@@ -208,6 +208,11 @@ export default function ManagerSchedulesSection({
       maxRuns: schedule.max_runs,
       maxConsecutiveFailures: schedule.max_consecutive_failures ?? 5,
       timeoutSecs: Math.max(5, Math.round((schedule.timeout_ms || 300000) / 1000)),
+      checkCmd: schedule.manager?.preflight?.script_text || "",
+      checkScriptFile: schedule.manager?.preflight?.script_file || "",
+      checkTimeoutSecs: schedule.manager?.preflight?.timeout_ms
+        ? Math.max(1, Math.round(schedule.manager.preflight.timeout_ms / 1000))
+        : undefined,
     });
     setModalOpen(true);
   };
@@ -249,8 +254,15 @@ export default function ManagerSchedulesSection({
       const trigger = buildTriggerFromForm(values);
       setSubmitting(true);
 
+      const trimmedCheckCmd = String(values.checkCmd || "").trim();
+      const trimmedCheckFile = String(values.checkScriptFile || "").trim();
+      const checkTimeoutSecs =
+        typeof values.checkTimeoutSecs === "number" && values.checkTimeoutSecs > 0
+          ? values.checkTimeoutSecs
+          : undefined;
+
       if (editingSchedule) {
-        await imGatewayApi.updateManagerSchedule(editingSchedule.id, {
+        const patchPayload: Record<string, unknown> = {
           name: values.name,
           prompt: values.prompt,
           trigger,
@@ -263,7 +275,17 @@ export default function ManagerSchedulesSection({
           maxRuns: values.maxRuns ?? null,
           maxConsecutiveFailures: values.maxConsecutiveFailures ?? null,
           timeout_ms: Number(values.timeoutSecs || 300) * 1000,
-        });
+        };
+        if (trimmedCheckCmd) {
+          patchPayload.checkCmd = trimmedCheckCmd;
+          if (checkTimeoutSecs) patchPayload.checkTimeoutSecs = checkTimeoutSecs;
+        } else if (trimmedCheckFile) {
+          patchPayload.checkScriptFile = trimmedCheckFile;
+          if (checkTimeoutSecs) patchPayload.checkTimeoutSecs = checkTimeoutSecs;
+        } else if (editingSchedule.manager?.preflight) {
+          patchPayload.clearCheck = true;
+        }
+        await imGatewayApi.updateManagerSchedule(editingSchedule.id, patchPayload);
         message.success(t("imGateway.managerSchedules.updated"));
         setModalOpen(false);
         await loadSchedules(true);
@@ -283,6 +305,8 @@ export default function ManagerSchedulesSection({
         reasoningEffort: values.reasoningEffort || undefined,
         maxRuns: values.maxRuns || undefined,
         maxConsecutiveFailures: values.maxConsecutiveFailures,
+        checkCmd: trimmedCheckCmd || undefined,
+        checkTimeoutSecs: trimmedCheckCmd ? checkTimeoutSecs : undefined,
         timeoutMs: Number(values.timeoutSecs || 300) * 1000,
         idempotencyKey: `webui:${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
       };
@@ -310,6 +334,14 @@ export default function ManagerSchedulesSection({
                 {preview.schedule.manager?.session_mode || "manager_session"} ·{" "}
                 {preview.schedule.manager?.delivery_mode || "auto"}
               </Descriptions.Item>
+              {preview.schedule.manager?.preflight && (
+                <Descriptions.Item label="Preflight Check">
+                  <Text code style={{ fontSize: 12 }}>
+                    {preview.schedule.manager.preflight.script_text ||
+                      preview.schedule.manager.preflight.script_file}
+                  </Text>
+                </Descriptions.Item>
+              )}
               <Descriptions.Item label="Upcoming Runs">
                 {(preview.upcoming_run_times || [])
                   .map((ts) => formatTimestamp(ts))
@@ -393,6 +425,7 @@ export default function ManagerSchedulesSection({
             {record.manager?.session_mode === "isolated_manager" && (
               <Tag color="purple">isolated</Tag>
             )}
+            {record.manager?.preflight && <Tag color="cyan">preflight</Tag>}
             <Tag>{record.manager?.delivery_mode || "auto"}</Tag>
           </Space>
           <Text type="secondary" style={{ fontSize: 12 }}>
@@ -684,6 +717,33 @@ export default function ManagerSchedulesSection({
 
           <Space size={12} style={{ display: "flex" }}>
             <Form.Item
+              name="checkCmd"
+              label={t("imGateway.managerSchedules.preflightCmdLabel")}
+              extra={
+                editingSchedule?.manager?.preflight?.script_file
+                  ? `Active script file: ${editingSchedule.manager.preflight.script_file}`
+                  : undefined
+              }
+              style={{ flex: 3 }}
+            >
+              <Input
+                placeholder={t("imGateway.managerSchedules.preflightCmdPlaceholder")}
+              />
+            </Form.Item>
+            <Form.Item
+              name="checkTimeoutSecs"
+              label={t("imGateway.managerSchedules.preflightTimeoutLabel")}
+              style={{ flex: 1 }}
+            >
+              <InputNumber min={1} max={600} placeholder="60" style={{ width: "100%" }} />
+            </Form.Item>
+          </Space>
+          <Form.Item name="checkScriptFile" hidden>
+            <Input />
+          </Form.Item>
+
+          <Space size={12} style={{ display: "flex" }}>
+            <Form.Item
               name="sessionMode"
               label={t("imGateway.managerSchedules.sessionModeLabel")}
               style={{ flex: 1 }}
@@ -715,6 +775,10 @@ export default function ManagerSchedulesSection({
                   {
                     value: "always",
                     label: t("imGateway.managerSchedules.deliveryAlways"),
+                  },
+                  {
+                    value: "on_failure_only",
+                    label: t("imGateway.managerSchedules.deliveryOnFailureOnly"),
                   },
                   {
                     value: "silent",
@@ -827,6 +891,21 @@ export default function ManagerSchedulesSection({
               <Descriptions.Item label="Next Run">
                 {formatTimestamp(detailSchedule.next_run_at)}
               </Descriptions.Item>
+              {detailSchedule.manager?.preflight && (
+                <Descriptions.Item label="Preflight Check">
+                  <Space direction="vertical" size={2}>
+                    <Text code style={{ fontSize: 12, whiteSpace: "pre-wrap" }}>
+                      {detailSchedule.manager.preflight.script_text ||
+                        detailSchedule.manager.preflight.script_file}
+                    </Text>
+                    {detailSchedule.manager.preflight.timeout_ms && (
+                      <Text type="secondary" style={{ fontSize: 11 }}>
+                        timeout: {Math.round(detailSchedule.manager.preflight.timeout_ms / 1000)}s
+                      </Text>
+                    )}
+                  </Space>
+                </Descriptions.Item>
+              )}
               <Descriptions.Item label="Prompt">
                 <Text style={{ whiteSpace: "pre-wrap" }}>
                   {detailSchedule.manager?.prompt || "-"}

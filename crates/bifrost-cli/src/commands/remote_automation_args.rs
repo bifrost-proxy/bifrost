@@ -245,15 +245,22 @@ pub struct ComputerStateArgs {
 
 #[derive(Args, Clone, Debug)]
 pub struct ComputerScreenshotArgs {
+    /// Capture a specific window ID (from `bifrost computer windows`)
     #[arg(long)]
     pub window_id: Option<u64>,
+    /// Resolve and capture the primary on-screen window of this app (name or bundle ID)
     #[arg(long)]
     pub app: Option<String>,
+    /// 1-based display index from `bifrost computer status` (e.g. 1 for main display)
     #[arg(long)]
     pub display_index: Option<usize>,
     /// Capture all connected displays into a stitched virtual desktop screenshot
     #[arg(long)]
     pub all_displays: bool,
+    /// Output image format: jpeg (default) or png (auto-inferred as png when --output ends with .png)
+    #[arg(long, value_parser = ["jpeg", "jpg", "png"])]
+    pub format: Option<String>,
+    /// Write decoded image bytes to file path and omit raw data_base64 from stdout JSON
     #[arg(long)]
     pub output: Option<String>,
 }
@@ -532,7 +539,7 @@ pub enum RemoteComputerAction {
     },
     /// Capture structured Accessibility (AX) tree (with diff) and optional screenshot
     State(Box<ComputerStateArgs>),
-    /// Capture desktop, app, or window screenshot as base64 PNG
+    /// Capture desktop, app, or window screenshot (JPEG by default; PNG via --format png or --output *.png)
     Screenshot(Box<ComputerScreenshotArgs>),
     /// Bring a desktop application to the foreground
     Activate { app: String },
@@ -650,6 +657,7 @@ pub struct BrowserScreenshotArgs {
     pub tab_id: Option<String>,
     #[arg(long)]
     pub full_page: bool,
+    /// Write decoded PNG bytes to file path and omit raw data_base64 from stdout JSON
     #[arg(long)]
     pub output: Option<String>,
 }
@@ -903,7 +911,7 @@ pub struct BrowserPrintPdfArgs {
     pub paper_width: Option<f64>,
     #[arg(long)]
     pub paper_height: Option<f64>,
-    /// Write decoded PDF bytes to a local file path
+    /// Write decoded PDF bytes to a local file path and omit raw data_base64 from stdout JSON
     #[arg(long)]
     pub output: Option<String>,
     #[arg(long)]

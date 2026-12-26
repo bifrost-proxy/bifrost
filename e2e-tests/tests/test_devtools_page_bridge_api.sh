@@ -1726,9 +1726,9 @@ await adminContext.addInitScript(() => {
 await adminContext.grantPermissions(['clipboard-read', 'clipboard-write'], { origin: `http://127.0.0.1:${proxyPort}` });
 const adminPage = await adminContext.newPage();
 await adminPage.goto(webui, { waitUntil: 'load' });
-const devtoolsNavItem = adminPage.locator('[data-testid="app-sidebar-nav-item"][data-nav-label="DevTools"]').first();
+const toolboxNavItem = adminPage.locator('[data-testid="app-sidebar-nav-item"][data-nav-key="/toolbox"]').first();
 try {
-  await devtoolsNavItem.waitFor({ state: 'visible', timeout: 10000 });
+  await toolboxNavItem.waitFor({ state: 'visible', timeout: 10000 });
 } catch (error) {
   const navDebugState = await adminPage.evaluate(() => ({
     url: window.location.href,
@@ -1740,20 +1740,23 @@ try {
     })),
     bodyText: document.body?.textContent?.slice(0, 500) || '',
   }));
-  throw new Error(`AV-CDP-10 failed: DevTools sidebar entry did not become visible ${JSON.stringify(navDebugState)} ${error.message}`);
+  throw new Error(`AV-CDP-10 failed: Toolbox sidebar entry did not become visible ${JSON.stringify(navDebugState)} ${error.message}`);
 }
-let navLabels = await adminPage
-  .locator('[data-testid="app-sidebar-nav-item"]')
-  .evaluateAll((items) => items.map((item) => item.getAttribute('data-nav-label')));
-if (navLabels.length === 0) {
-  navLabels = await adminPage.locator('aside, nav, [class*="sidebar"]').first().locator('text=/Network|Replay|Rules|Scripts|DevTools|Values|Settings/').allTextContents();
+await toolboxNavItem.click();
+await adminPage.getByTestId('toolbox-page').waitFor({ state: 'visible', timeout: 10000 });
+const proxyDebugGroup = adminPage.getByTestId('toolbox-group-proxy-debug');
+await proxyDebugGroup.waitFor({ state: 'visible', timeout: 10000 });
+const proxyDebugCardIds = await proxyDebugGroup
+  .locator('[data-testid^="toolbox-card-"]')
+  .evaluateAll((items) => items.map((item) => item.getAttribute('data-testid')));
+const scriptsCardIndex = proxyDebugCardIds.indexOf('toolbox-card-scripts');
+const devtoolsCardIndex = proxyDebugCardIds.indexOf('toolbox-card-devtools');
+if (scriptsCardIndex === -1 || devtoolsCardIndex === -1 || devtoolsCardIndex <= scriptsCardIndex) {
+  throw new Error(`AV-CDP-10 failed: DevTools Toolbox entry must appear after Scripts in Proxy & Debug (${proxyDebugCardIds.join(' > ')})`);
 }
-const scriptsNavIndex = navLabels.indexOf('Scripts');
-const devtoolsNavIndex = navLabels.indexOf('DevTools');
-if (scriptsNavIndex === -1 || devtoolsNavIndex === -1 || devtoolsNavIndex <= scriptsNavIndex) {
-  throw new Error(`AV-CDP-10 failed: DevTools sidebar entry must appear after Scripts (${navLabels.join(' > ')})`);
-}
-await devtoolsNavItem.click();
+const devtoolsCard = adminPage.getByTestId('toolbox-card-devtools');
+await devtoolsCard.click();
+await adminPage.getByTestId('toolbox-breadcrumb').waitFor({ state: 'visible', timeout: 8000 });
 await adminPage.getByTestId('devtools-page-list').waitFor({ timeout: 8000 });
 await adminPage.getByPlaceholder('Search online pages').fill('av-cdp-control');
 const primaryCard = adminPage.getByTestId('devtools-page-card').filter({ hasText: 'Bifrost DevTools Basic' });

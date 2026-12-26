@@ -996,8 +996,17 @@ pub(super) fn apply_schedule_patch(schedule: &mut ImSchedule, patch: &serde_json
         }
     }
     if let Some(script) = patch.get("script") {
-        if let Ok(s) = serde_json::from_value(script.clone()) {
-            schedule.script = s;
+        apply_schedule_script_patch(&mut schedule.script, script);
+    } else if schedule.task_type == crate::im_gateway::types::ScheduleTaskType::Script {
+        if let Some(delivery) = patch
+            .get("delivery_mode")
+            .or_else(|| patch.get("deliveryMode"))
+        {
+            if delivery.is_null() {
+                schedule.script.delivery_mode = None;
+            } else if let Ok(mode) = serde_json::from_value(delivery.clone()) {
+                schedule.script.delivery_mode = Some(mode);
+            }
         }
     }
     if let Some(agent) = patch.get("agent") {
@@ -1146,6 +1155,154 @@ fn apply_schedule_manager_patch(
             manager.conversation_ref = None;
         } else if let Ok(r) = serde_json::from_value(conv.clone()) {
             manager.conversation_ref = Some(r);
+        }
+    }
+
+    let clear_requested = patch
+        .get("clear_check")
+        .or_else(|| patch.get("clearCheck"))
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    if clear_requested {
+        manager.preflight = None;
+    }
+
+    if let Some(preflight) = patch.get("preflight") {
+        if preflight.is_null() {
+            manager.preflight = None;
+        } else if let Ok(parsed) = serde_json::from_value::<
+            crate::im_gateway::manager_schedule_types::SchedulePreflightCheck,
+        >(preflight.clone())
+        {
+            manager.preflight = Some(parsed);
+        }
+    }
+
+    let cmd_patch = patch.get("check_cmd").or_else(|| patch.get("checkCmd"));
+    let file_patch = patch
+        .get("check_script_file")
+        .or_else(|| patch.get("checkScriptFile"));
+    let cwd_patch = patch.get("check_cwd").or_else(|| patch.get("checkCwd"));
+    let timeout_ms_patch = patch
+        .get("check_timeout_ms")
+        .or_else(|| patch.get("checkTimeoutMs"));
+    let timeout_secs_patch = patch
+        .get("check_timeout_secs")
+        .or_else(|| patch.get("checkTimeoutSecs"));
+    let max_output_patch = patch
+        .get("check_max_output_bytes")
+        .or_else(|| patch.get("checkMaxOutputBytes"));
+
+    let has_non_empty_cmd = cmd_patch
+        .and_then(|v| v.as_str())
+        .is_some_and(|v| !v.trim().is_empty());
+    let has_non_empty_file = file_patch
+        .and_then(|v| v.as_str())
+        .is_some_and(|v| !v.trim().is_empty());
+
+    if let Some(cmd_val) = cmd_patch {
+        if cmd_val.is_null() || cmd_val.as_str().is_some_and(|s| s.trim().is_empty()) {
+            if let Some(pf) = manager.preflight.as_mut() {
+                pf.script_text = None;
+                if pf.is_empty() && !has_non_empty_file {
+                    manager.preflight = None;
+                }
+            }
+        } else if let Some(cmd) = cmd_val.as_str() {
+            let pf = manager.preflight.get_or_insert_with(Default::default);
+            pf.script_text = Some(cmd.to_string());
+            if !has_non_empty_file {
+                pf.script_file = None;
+            }
+        }
+    }
+
+    if let Some(file_val) = file_patch {
+        if file_val.is_null() || file_val.as_str().is_some_and(|s| s.trim().is_empty()) {
+            if let Some(pf) = manager.preflight.as_mut() {
+                pf.script_file = None;
+                if pf.is_empty() && !has_non_empty_cmd {
+                    manager.preflight = None;
+                }
+            }
+        } else if let Some(file) = file_val.as_str() {
+            let pf = manager.preflight.get_or_insert_with(Default::default);
+            pf.script_file = Some(file.to_string());
+            if !has_non_empty_cmd {
+                pf.script_text = None;
+            }
+        }
+    }
+
+    if let Some(cwd_val) = cwd_patch {
+        if cwd_val.is_null() || cwd_val.as_str().is_some_and(|s| s.trim().is_empty()) {
+            if let Some(pf) = manager.preflight.as_mut() {
+                pf.cwd = None;
+            }
+        } else if let Some(cwd) = cwd_val.as_str() {
+            let pf = manager.preflight.get_or_insert_with(Default::default);
+            pf.cwd = Some(cwd.to_string());
+        }
+    }
+
+    if let Some(ms_val) = timeout_ms_patch {
+        if ms_val.is_null() {
+            if let Some(pf) = manager.preflight.as_mut() {
+                pf.timeout_ms = None;
+            }
+        } else if let Some(ms) = ms_val.as_u64() {
+            let pf = manager.preflight.get_or_insert_with(Default::default);
+            pf.timeout_ms = Some(ms);
+        }
+    } else if let Some(secs_val) = timeout_secs_patch {
+        if secs_val.is_null() {
+            if let Some(pf) = manager.preflight.as_mut() {
+                pf.timeout_ms = None;
+            }
+        } else if let Some(secs) = secs_val.as_u64() {
+            let pf = manager.preflight.get_or_insert_with(Default::default);
+            pf.timeout_ms = Some(secs.saturating_mul(1_000));
+        }
+    }
+
+    if let Some(max_val) = max_output_patch {
+        if max_val.is_null() {
+            if let Some(pf) = manager.preflight.as_mut() {
+                pf.max_output_bytes = None;
+            }
+        } else if let Some(bytes) = max_val.as_u64() {
+            let pf = manager.preflight.get_or_insert_with(Default::default);
+            pf.max_output_bytes = Some(bytes);
+        }
+    }
+}
+
+fn apply_schedule_script_patch(
+    script: &mut crate::im_gateway::types::TaskScript,
+    patch: &serde_json::Value,
+) {
+    let Some(obj) = patch.as_object() else {
+        return;
+    };
+    if let Some(v) = obj.get("script_text").or_else(|| obj.get("scriptText")) {
+        script.script_text = optional_string_patch(Some(v));
+    }
+    if let Some(v) = obj.get("script_file").or_else(|| obj.get("scriptFile")) {
+        script.script_file = optional_string_patch(Some(v));
+    }
+    if let Some(v) = obj.get("cwd") {
+        script.cwd = optional_string_patch(Some(v));
+    }
+    if let Some(env_val) = obj.get("env") {
+        if let Ok(env) = serde_json::from_value(env_val.clone()) {
+            script.env = env;
+        }
+    }
+    if let Some(delivery) = obj.get("delivery_mode").or_else(|| obj.get("deliveryMode")) {
+        if delivery.is_null() {
+            script.delivery_mode = None;
+        } else if let Ok(mode) = serde_json::from_value(delivery.clone()) {
+            script.delivery_mode = Some(mode);
         }
     }
 }
