@@ -33,6 +33,7 @@ use super::*;
 
 pub(crate) mod callbacks;
 pub(crate) mod devices;
+pub(crate) mod followups;
 #[cfg(test)]
 mod http_tests;
 pub(crate) mod progress_card;
@@ -326,6 +327,15 @@ pub(super) async fn handle_manager(
     if let Some(sched_rest) = rest.strip_prefix("/schedules") {
         return Box::pin(schedules::handle_manager_schedules(
             req, service, sched_rest,
+        ))
+        .await;
+    }
+
+    if let Some(followups_rest) = rest.strip_prefix("/followups") {
+        return Box::pin(followups::handle_manager_followups(
+            req,
+            service,
+            followups_rest,
         ))
         .await;
     }
@@ -3340,6 +3350,10 @@ pub(super) fn render_manager_runtime_context(
     } else {
         "--post"
     };
+    let is_feishu_p2p = provider.provider_type == ImProviderType::Feishu
+        && !is_doc_comment_route
+        && !session_key.contains(":group:")
+        && thread_id.map(str::trim).filter(|v| !v.is_empty()).is_none();
     lines.extend([
         "Manager Reply Style (Feishu/IM):".to_string(),
         if is_doc_comment_route {
@@ -3357,6 +3371,14 @@ pub(super) fn render_manager_runtime_context(
             provider.id, route_flags
         ),
         "- If you need a structured decision from the user, you may either ask in chat or use `AskUserQuestion` (Bifrost renders it as an interactive Feishu Choice Card and resumes your turn automatically once the user selects an option or replies).".to_string(),
+    ]);
+    if is_feishu_p2p {
+        lines.push(format!(
+            "- Smart follow-up bubbles (Feishu P2P): before finishing any substantive reply (especially after reporting progress, spawning/finishing Workers, or completing an investigation), proactively call `{cli_prefix} agent followups set --provider '{}' --session '{}' \"<Q1>\" \"<Q2>\" \"<Q3>\" --json` to attach 3 concise, natural-language next-step questions tightly tailored to this conversation and recent tasks (<= 24 chars each, directly actionable when clicked). Lightweight greetings or 1-second acks may skip this call — Bifrost will automatically generate 3 dynamic task-aware suggestions as fallback.",
+            provider.id, session_key
+        ));
+    }
+    lines.extend([
         "Agent Manager Control Plane CLI (delegate heavy/parallel work asynchronously without blocking this IM turn):".to_string(),
         format!(
             "- Spawn worker (always pass a concise natural-language `--name`, e.g. \"修复飞书卡片标题\", because it is rendered at the top of the Worker's Feishu progress card): {cli_prefix} agent spawn \"<PROMPT>\" --name \"<CONCISE_NATURAL_TITLE>\" --provider '{}' --parent-session '{}'{} [--cwd \"<ABS_PATH>\"] [--runner <RUNNER>] [--model <MODEL>] [--effort <low|medium|high|xhigh>] [--worktree] [--branch <BRANCH>] [--device <REMOTE_DEVICE>] --json",
@@ -3369,6 +3391,18 @@ pub(super) fn render_manager_runtime_context(
         format!("- Discover / adopt local CLI sessions: {cli_prefix} agent sessions --json | {cli_prefix} agent adopt <SESSION_ID> --adapter <codex|traex|claude-code>"),
         format!("- Devices: {cli_prefix} agent devices --json | direct control via `{cli_prefix} remote --client-id <ID> ...`"),
     ]);
+    if is_feishu_p2p {
+        lines.extend([
+            format!(
+                "- Set smart follow-up suggestions (Feishu P2P): {cli_prefix} agent followups set --provider '{}' --session '{}' \"<Q1>\" \"<Q2>\" \"<Q3>\" --json",
+                provider.id, session_key
+            ),
+            format!(
+                "- Inspect recent tasks & dynamic follow-up recommendations: {cli_prefix} agent followups recommend --provider '{}' --session '{}' --json",
+                provider.id, session_key
+            ),
+        ]);
+    }
 
     let schedule_store = crate::im_gateway::ImScheduleStore::new(service_data_dir);
     lines.extend(schedules::render_manager_schedules_context(
@@ -3587,6 +3621,64 @@ mod tests {
         assert!(rendered.contains("Priority Task ID: wt_prio1"));
         assert!(rendered.contains("feat/refactor"));
         assert!(rendered.contains("cargo test"));
+        // Thread reply should NOT inject P2P follow-ups prompt
+        assert!(!rendered.contains("agent followups set"));
+
+        // Feishu P2P without thread MUST inject smart follow-ups guidance & CLI templates
+        let p2p_rendered = render_manager_runtime_context(
+            temp.path(),
+            Some(19900),
+            &store,
+            &provider,
+            "feishu-mgr:ou_owner",
+            Some(("open_id", "ou_owner")),
+            None,
+            None,
+            Some(Path::new("/tmp/default-repo")),
+            None,
+        )
+        .expect("p2p manager context");
+        assert!(p2p_rendered.contains(
+            "agent followups set --provider 'feishu-mgr' --session 'feishu-mgr:ou_owner'"
+        ));
+        assert!(p2p_rendered.contains(
+            "agent followups recommend --provider 'feishu-mgr' --session 'feishu-mgr:ou_owner'"
+        ));
+        assert!(p2p_rendered.contains("Smart follow-up bubbles (Feishu P2P)"));
+
+        // Feishu group session MUST NOT inject smart follow-ups CLI templates
+        let group_rendered = render_manager_runtime_context(
+            temp.path(),
+            Some(19900),
+            &store,
+            &provider,
+            "im:feishu-mgr:group:oc_team",
+            Some(("chat_id", "oc_team")),
+            None,
+            None,
+            None,
+            None,
+        )
+        .expect("group manager context");
+        assert!(!group_rendered.contains("agent followups set"));
+
+        // Weixin provider MUST NOT inject Feishu P2P follow-ups templates
+        let mut weixin_provider = provider.clone();
+        weixin_provider.provider_type = ImProviderType::Weixin;
+        let weixin_rendered = render_manager_runtime_context(
+            temp.path(),
+            Some(19900),
+            &store,
+            &weixin_provider,
+            "weixin-mgr:wx_user",
+            Some(("user_id", "wx_user")),
+            None,
+            None,
+            None,
+            None,
+        )
+        .expect("weixin manager context");
+        assert!(!weixin_rendered.contains("agent followups set"));
 
         let mut direct_provider = provider.clone();
         direct_provider.agent_config = Some(ImProviderAgentConfig {

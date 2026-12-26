@@ -910,6 +910,175 @@ pub(crate) fn handle_agent_workspaces(
     Ok(())
 }
 
+pub(crate) fn collect_followup_suggestions(items: &[String], positional: &[String]) -> Vec<String> {
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for raw in items.iter().chain(positional.iter()) {
+        let cleaned = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+        if cleaned.is_empty() {
+            continue;
+        }
+        if seen.insert(cleaned.clone()) {
+            out.push(cleaned);
+            if out.len() >= 3 {
+                break;
+            }
+        }
+    }
+    out
+}
+
+pub(crate) fn handle_agent_followups(
+    host: &str,
+    port: u16,
+    action: crate::cli::AgentFollowupsCommands,
+) -> Result<()> {
+    use crate::cli::AgentFollowupsCommands;
+    match action {
+        AgentFollowupsCommands::Set {
+            provider,
+            session,
+            items,
+            suggestions,
+            ttl_secs,
+            json,
+        } => handle_agent_followups_set(
+            host,
+            port,
+            &provider,
+            &session,
+            &items,
+            &suggestions,
+            ttl_secs,
+            json,
+        ),
+        AgentFollowupsCommands::Recommend {
+            provider,
+            session,
+            limit,
+            json,
+        } => handle_agent_followups_recommend(host, port, &provider, session, limit, json),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn handle_agent_followups_set(
+    host: &str,
+    port: u16,
+    provider: &str,
+    session: &str,
+    items: &[String],
+    positional: &[String],
+    ttl_secs: Option<u64>,
+    raw_json: bool,
+) -> Result<()> {
+    let provider = provider.trim();
+    let session = session.trim();
+    if provider.is_empty() {
+        return Err(BifrostError::Config(
+            "--provider cannot be empty".to_string(),
+        ));
+    }
+    if session.is_empty() {
+        return Err(BifrostError::Config(
+            "--session cannot be empty".to_string(),
+        ));
+    }
+    let suggestions = collect_followup_suggestions(items, positional);
+    if suggestions.is_empty() {
+        return Err(BifrostError::Config(
+            "at least one non-empty follow-up suggestion is required (pass positional items or --item)".to_string(),
+        ));
+    }
+    let mut payload = json!({
+        "providerId": provider,
+        "sessionKey": session,
+        "suggestions": suggestions,
+    });
+    if let Some(ttl) = ttl_secs {
+        payload["ttlSecs"] = json!(ttl);
+    }
+    let value = http_post_json(
+        &manager_url(host, port, "/followups"),
+        &payload,
+        "set smart follow-up suggestions",
+    )?;
+    if raw_json {
+        print_json(&value);
+        return Ok(());
+    }
+    let saved = value["suggestions"].as_array().cloned().unwrap_or_default();
+    println!(
+        "{} Registered {} follow-up suggestion(s) for {}/{} (ttl={}s):",
+        "✓".bright_green(),
+        saved.len(),
+        provider.bright_cyan(),
+        session,
+        value["ttlSecs"].as_u64().unwrap_or(300)
+    );
+    for (idx, item) in saved.iter().enumerate() {
+        println!("  {}. {}", idx + 1, item.as_str().unwrap_or("-"));
+    }
+    Ok(())
+}
+
+pub(crate) fn handle_agent_followups_recommend(
+    host: &str,
+    port: u16,
+    provider: &str,
+    session: Option<String>,
+    limit: Option<usize>,
+    raw_json: bool,
+) -> Result<()> {
+    let provider = provider.trim();
+    if provider.is_empty() {
+        return Err(BifrostError::Config(
+            "--provider cannot be empty".to_string(),
+        ));
+    }
+    let mut query = vec![format!("provider_id={}", urlencoding::encode(provider))];
+    if let Some(sk) = session.as_deref().map(str::trim).filter(|v| !v.is_empty()) {
+        query.push(format!("session_key={}", urlencoding::encode(sk)));
+    }
+    if let Some(n) = limit {
+        query.push(format!("limit={n}"));
+    }
+    let path = format!("/followups/recommend?{}", query.join("&"));
+    let value = http_get_json(
+        &manager_url(host, port, &path),
+        "recommend smart follow-up suggestions",
+    )?;
+    if raw_json {
+        print_json(&value);
+        return Ok(());
+    }
+    println!(
+        "Provider: {} (tasks: {} needs_input, {} running, {} failed, {} completed | {} active schedules)",
+        value["providerId"]
+            .as_str()
+            .unwrap_or(provider)
+            .bright_cyan()
+            .bold(),
+        value["taskCounts"]["needsInput"].as_u64().unwrap_or(0),
+        value["taskCounts"]["running"].as_u64().unwrap_or(0),
+        value["taskCounts"]["failed"].as_u64().unwrap_or(0),
+        value["taskCounts"]["completed"].as_u64().unwrap_or(0),
+        value["activeSchedules"]
+            .as_array()
+            .map(Vec::len)
+            .unwrap_or(0),
+    );
+    let suggested = value["suggestedFollowUps"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    println!("Suggested follow-ups:");
+    for (idx, item) in suggested.iter().enumerate() {
+        println!("  {}. {}", idx + 1, item.as_str().unwrap_or("-"));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1473,6 +1642,212 @@ mod tests {
             handle_agent_command("127.0.0.1", port, cmd).expect("dispatch command");
         }
 
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn followups_cli_parsing_normalization_and_http_round_trips() {
+        use crate::cli::{AgentCommands, AgentFollowupsCommands, Cli, Commands};
+        use crate::commands::agent::handle_agent_command;
+        use clap::Parser;
+
+        // 1. Positional + --item + --ttl-secs + --json parsing
+        let cli = Cli::try_parse_from([
+            "bifrost",
+            "agent",
+            "followups",
+            "set",
+            "--provider",
+            "feishu-main",
+            "--session",
+            "feishu-main:ou_owner",
+            "--item",
+            "问题1",
+            "问题2",
+            "问题3",
+            "--ttl-secs",
+            "180",
+            "--json",
+        ])
+        .expect("parse followups set");
+        let Commands::Agent {
+            action:
+                AgentCommands::Followups {
+                    action:
+                        AgentFollowupsCommands::Set {
+                            provider,
+                            session,
+                            items,
+                            suggestions,
+                            ttl_secs,
+                            json,
+                        },
+                },
+        } = cli.command.expect("command")
+        else {
+            panic!("expected AgentCommands::Followups::Set");
+        };
+        assert_eq!(provider, "feishu-main");
+        assert_eq!(session, "feishu-main:ou_owner");
+        assert_eq!(items, vec!["问题1"]);
+        assert_eq!(suggestions, vec!["问题2", "问题3"]);
+        assert_eq!(ttl_secs, Some(180));
+        assert!(json);
+
+        // 2. Recommend parsing
+        let cli = Cli::try_parse_from([
+            "bifrost",
+            "agent",
+            "followups",
+            "recommend",
+            "--provider",
+            "feishu-main",
+            "--session",
+            "feishu-main:ou_owner",
+            "--limit",
+            "5",
+            "--json",
+        ])
+        .expect("parse followups recommend");
+        let Commands::Agent {
+            action:
+                AgentCommands::Followups {
+                    action:
+                        AgentFollowupsCommands::Recommend {
+                            provider,
+                            session,
+                            limit,
+                            json,
+                        },
+                },
+        } = cli.command.expect("command")
+        else {
+            panic!("expected AgentCommands::Followups::Recommend");
+        };
+        assert_eq!(provider, "feishu-main");
+        assert_eq!(session.as_deref(), Some("feishu-main:ou_owner"));
+        assert_eq!(limit, Some(5));
+        assert!(json);
+
+        // 3. Deduplication & max-3 normalization helper
+        assert_eq!(
+            collect_followup_suggestions(
+                &["  Q1\n ".into(), "".into()],
+                &["Q1".into(), "Q2".into(), "Q3".into(), "Q4".into()]
+            ),
+            vec!["Q1", "Q2", "Q3"]
+        );
+
+        // 4. Client-side empty validation errors
+        assert!(handle_agent_followups_set(
+            "127.0.0.1",
+            1,
+            "",
+            "s",
+            &["Q1".into()],
+            &[],
+            None,
+            false
+        )
+        .is_err());
+        assert!(handle_agent_followups_set(
+            "127.0.0.1",
+            1,
+            "p",
+            " ",
+            &["Q1".into()],
+            &[],
+            None,
+            false
+        )
+        .is_err());
+        assert!(handle_agent_followups_set(
+            "127.0.0.1",
+            1,
+            "p",
+            "s",
+            &["  ".into()],
+            &[],
+            None,
+            false
+        )
+        .is_err());
+        assert!(handle_agent_followups_recommend("127.0.0.1", 1, " ", None, None, false).is_err());
+
+        // 5. Mock HTTP round-trips (human + json + AgentCommands::Followups dispatch)
+        let set_resp = json!({
+            "ok": true,
+            "providerId": "feishu-main",
+            "sessionKey": "feishu-main:ou_owner",
+            "suggestions": ["查看进展", "分析日志", "继续优化"],
+            "ttlSecs": 180,
+            "createdAt": 1000,
+            "expiresAt": 181000
+        })
+        .to_string();
+        let rec_resp = json!({
+            "providerId": "feishu-main",
+            "sessionKey": "feishu-main:ou_owner",
+            "recentTasks": [],
+            "taskCounts": { "needsInput": 0, "running": 1, "failed": 0, "completed": 0 },
+            "activeSchedules": [],
+            "suggestedFollowUps": ["查看「构建」的最新进展", "停止「构建」", "查看当前工作区与运行状态"]
+        })
+        .to_string();
+        let (port, handle) = spawn_mock_manager_http_server(vec![
+            (200, set_resp.clone()),
+            (200, set_resp),
+            (200, rec_resp.clone()),
+            (200, rec_resp),
+        ]);
+        handle_agent_followups_set(
+            "127.0.0.1",
+            port,
+            "feishu-main",
+            "feishu-main:ou_owner",
+            &["查看进展".into()],
+            &["分析日志".into(), "继续优化".into()],
+            Some(180),
+            false,
+        )
+        .unwrap();
+        handle_agent_command(
+            "127.0.0.1",
+            port,
+            AgentCommands::Followups {
+                action: AgentFollowupsCommands::Set {
+                    provider: "feishu-main".into(),
+                    session: "feishu-main:ou_owner".into(),
+                    items: vec![],
+                    suggestions: vec!["查看进展".into()],
+                    ttl_secs: None,
+                    json: true,
+                },
+            },
+        )
+        .unwrap();
+        handle_agent_followups_recommend(
+            "127.0.0.1",
+            port,
+            "feishu-main",
+            Some("feishu-main:ou_owner".into()),
+            Some(5),
+            false,
+        )
+        .unwrap();
+        handle_agent_command(
+            "127.0.0.1",
+            port,
+            AgentCommands::Followups {
+                action: AgentFollowupsCommands::Recommend {
+                    provider: "feishu-main".into(),
+                    session: None,
+                    limit: None,
+                    json: true,
+                },
+            },
+        )
+        .unwrap();
         handle.join().unwrap();
     }
 }

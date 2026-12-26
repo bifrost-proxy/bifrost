@@ -115,6 +115,17 @@ Bifrost 现有 IM Gateway 将每条 IM 会话 1:1 透传给单个 External Runne
 - Dispatcher 按 `(provider_id, parent_session_key)` 做短窗口防抖合并（默认 800ms），避免多个并发 Worker 同时完成刷屏。
 - 回调构造结构化的 `[Bifrost Manager Worker Event Notification]` 输入并触发 Manager Session 执行一轮汇总与决策，最终回复自动送达原 IM 会话；回调自身显式标记为系统回流且禁止触发递归回调。
 
+### 5. 智能跟随推荐（Smart Follow-up Suggestions）
+
+- **跨进程一致的待消费队列**：`im_manager.db` 新增 `im_manager_pending_followups(provider_id, session_key, suggestions_json, created_at, expires_at)` 表（SQLite WAL + `BEGIN IMMEDIATE` 原子 take），使主进程 `/_bifrost/api/im-gateway/manager/followups*` 控制面写入与 `im_gateway` auxiliary-worker 回复/回调消费完全一致、零状态分裂。
+- **控制面与 CLI**：
+  - `POST /_bifrost/api/im-gateway/manager/followups` / `bifrost agent followups set --provider <P> --session <S> "<Q1>" "<Q2>" "<Q3>" [--ttl-secs <SECS>] --json`：为本轮回复注册 1~3 条去重、截断、带 TTL（默认 300s）的一次性跟随问题。
+  - `GET /_bifrost/api/im-gateway/manager/followups/recommend` / `bifrost agent followups recommend --provider <P> [--session <S>] [--limit <N>] --json`：返回最近任务摘要、活跃定时任务摘要及后端动态生成的 3 条候选推荐问题。
+  - `bifrost im send ... --follow-up "<Q>"`：支持主动发送的独立飞书私聊气泡附带最多 3 条跟随问题（群聊/话题/非飞书安全忽略）。
+- **防串轮与动态兜底**：
+  - 每次 Manager 普通对话轮次与 Worker 回调轮次开始前清空当前 `(provider_id, session_key)` 的残留待消费推荐，避免旧轮次串轮。
+  - 飞书私聊最终回复发出后优先原子消费 Manager 注册的推荐；未注册或已过期时，按 `needs_input` → `running` → `failed` → `completed` → 活跃定时任务 → 自然中文默认推荐的优先级动态合成 3 条简洁（≤ 28 字符）可点击后续问题，全面替代静态三句模板；群聊、话题回复与云文档评论不触发 `push_follow_up`。
+
 ---
 
 ## 技术细节

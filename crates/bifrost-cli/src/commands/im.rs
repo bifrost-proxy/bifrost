@@ -1183,7 +1183,7 @@ fn handle_im_send(host: &str, port: u16, args: &[String]) -> Result<()> {
 }
 #[rustfmt::skip] enum ImSendPartArg { Text(String), Post(String), PostFile(String), Markdown(String), MarkdownFile(String), ImageFile(String), ImageKey(String), File(String), FileKey(String), CardFile(String), CardJson(String) }
 #[derive(Default)]
-#[rustfmt::skip] struct ImSendArgs { provider: Option<String>, bot_id: Option<String>, bot_name: Option<String>, target: Option<String>, chat_id: Option<String>, receive_id_type: Option<String>, receive_id: Option<String>, reply_to: Option<String>, reply_in_thread: bool, owner: bool, parts: Vec<ImSendPartArg>, card_title: Option<String>, card_text: Option<String>, card_image_file: Option<String>, card_image_key: Option<String>, card_image_alt: Option<String>, image_type: Option<String>, idempotency_key: Option<String>, output_format: String, help: bool }
+#[rustfmt::skip] struct ImSendArgs { provider: Option<String>, bot_id: Option<String>, bot_name: Option<String>, target: Option<String>, chat_id: Option<String>, receive_id_type: Option<String>, receive_id: Option<String>, reply_to: Option<String>, reply_in_thread: bool, owner: bool, parts: Vec<ImSendPartArg>, follow_ups: Vec<String>, card_title: Option<String>, card_text: Option<String>, card_image_file: Option<String>, card_image_key: Option<String>, card_image_alt: Option<String>, image_type: Option<String>, idempotency_key: Option<String>, output_format: String, help: bool }
 impl std::fmt::Debug for ImSendArgs {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
@@ -1263,6 +1263,19 @@ fn parse_send_args(args: &[String]) -> Result<ImSendArgs> {
             "--card-image-key" => parsed.card_image_key = Some(next_send_arg(args, &mut i)?),
             "--card-image-alt" => parsed.card_image_alt = Some(next_send_arg(args, &mut i)?),
             "--image-type" => parsed.image_type = Some(next_send_arg(args, &mut i)?),
+            "--follow-up" => {
+                let item = next_send_arg(args, &mut i)?;
+                let cleaned = item.split_whitespace().collect::<Vec<_>>().join(" ");
+                if !cleaned.is_empty()
+                    && parsed.follow_ups.len() < 3
+                    && !parsed
+                        .follow_ups
+                        .iter()
+                        .any(|existing| existing == &cleaned)
+                {
+                    parsed.follow_ups.push(cleaned);
+                }
+            }
             "--idempotency-key" => parsed.idempotency_key = Some(next_send_arg(args, &mut i)?),
             "--format" => parsed.output_format = next_send_arg(args, &mut i)?,
             value if value.starts_with('-') => {
@@ -1366,6 +1379,9 @@ fn build_send_body(provider_id: &str, args: &ImSendArgs, parts: Vec<Value>) -> R
     }
     if let Some(key) = &args.idempotency_key {
         body["idempotency_key"] = json!(key);
+    }
+    if !args.follow_ups.is_empty() {
+        body["follow_ups"] = json!(args.follow_ups);
     }
     Ok(body)
 }
@@ -1668,6 +1684,7 @@ fn print_im_send_help() {
     println!("    --bot-id <APP_ID>               Resolve Feishu provider by bot App ID");
     println!("    --bot-name <NAME>               Resolve exact name; reject ambiguity");
     println!("    --idempotency-key <KEY>         Stable bundle idempotency key");
+    println!("    --follow-up <TEXT>              Attach Feishu P2P follow-up bubble (repeatable, max 3)");
     println!("    --format human|json|json-pretty");
 }
 

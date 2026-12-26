@@ -1081,6 +1081,41 @@ fn api_url_builds_expected_prefix() {
 }
 
 #[test]
+fn parse_send_args_supports_repeatable_follow_up_dedup_and_cap() {
+    let args = parse_send_args(&[
+        "--provider".into(),
+        "feishu-main".into(),
+        "--post".into(),
+        "已处理完成".into(),
+        "--follow-up".into(),
+        "  查看改动摘要 ".into(),
+        "--follow-up".into(),
+        "查看改动摘要".into(),
+        "--follow-up".into(),
+        "运行回归测试".into(),
+        "--follow-up".into(),
+        "查看 CI 状态".into(),
+        "--follow-up".into(),
+        "第四条忽略".into(),
+    ])
+    .expect("parse send args with follow-up");
+    assert_eq!(
+        args.follow_ups,
+        vec!["查看改动摘要", "运行回归测试", "查看 CI 状态"]
+    );
+    let body = build_send_body(
+        "feishu-main",
+        &args,
+        vec![json!({"type": "post", "text": "ok"})],
+    )
+    .expect("build send body");
+    assert_eq!(
+        body["follow_ups"],
+        json!(["查看改动摘要", "运行回归测试", "查看 CI 状态"])
+    );
+}
+
+#[test]
 fn guess_image_mime_type_recognizes_common_extensions() {
     assert_eq!(guess_image_mime_type("photo.png"), Some("image/png"));
     assert_eq!(guess_image_mime_type("photo.jpg"), Some("image/jpeg"));

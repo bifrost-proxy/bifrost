@@ -149,6 +149,8 @@ pub(crate) struct SendMessageRequest {
     pub(super) reply_in_thread: bool,
     #[serde(default)]
     pub(super) idempotency_key: Option<String>,
+    #[serde(default, alias = "followUps")]
+    pub(super) follow_ups: Vec<String>,
 }
 
 #[derive(Clone, Debug, Deserialize, serde::Serialize)]
@@ -506,12 +508,73 @@ pub(crate) async fn handle_messages_send_body(
         error!(error = %e, "failed to store outbound message log");
     }
 
+    if let Ok(send_result) = &result {
+        push_send_follow_ups_best_effort(
+            &client,
+            &resolved.provider,
+            &resolved.target,
+            body.reply_in_thread,
+            send_result.message_id.as_deref(),
+            &body.follow_ups,
+        )
+        .await;
+    }
+
     match result {
         Ok(result) => json_response(&result),
         Err(e) => error_response(
             StatusCode::INTERNAL_SERVER_ERROR,
             &format!("Failed to send message: {e}"),
         ),
+    }
+}
+
+async fn push_send_follow_ups_best_effort(
+    client: &ImProviderClient,
+    provider: &ImProviderConfig,
+    target: &ImTarget,
+    reply_in_thread: bool,
+    message_id: Option<&str>,
+    raw_follow_ups: &[String],
+) {
+    if raw_follow_ups.is_empty()
+        || reply_in_thread
+        || provider.provider_type != crate::im_gateway::types::ImProviderType::Feishu
+        || crate::im_gateway::feishu::parse_feishu_doc_comment_target(&target.receive_id).is_some()
+    {
+        return;
+    }
+    let Some(msg_id) = message_id
+        .map(str::trim)
+        .filter(|value| !value.is_empty() && !value.starts_with("dry-run-"))
+    else {
+        return;
+    };
+    let suggestions = manager::followups::normalize_manual_follow_ups(raw_follow_ups);
+    if suggestions.is_empty() {
+        return;
+    }
+    let Some(feishu) = client.feishu() else {
+        return;
+    };
+    if target.receive_id_type.eq_ignore_ascii_case("chat_id") {
+        if let Ok(info) = feishu.fetch_chat_info(provider, &target.receive_id).await {
+            if info
+                .chat_mode
+                .as_deref()
+                .is_some_and(|mode| !mode.eq_ignore_ascii_case("p2p"))
+            {
+                return;
+            }
+        }
+    }
+    if let Err(error) = feishu.push_follow_up(provider, msg_id, &suggestions).await {
+        debug!(
+            provider_id = %provider.id,
+            message_id = msg_id,
+            error = %error,
+            "best-effort Feishu push_follow_up on im send failed; ignoring"
+        );
     }
 }
 
@@ -1045,6 +1108,21 @@ pub(super) async fn handle_message_bundle_send(
             error,
         });
     }
+
+    let last_success_message_id = receipts
+        .iter()
+        .rev()
+        .find(|receipt| receipt.status == "success")
+        .and_then(|receipt| receipt.message_id.as_deref());
+    push_send_follow_ups_best_effort(
+        &client,
+        &provider,
+        &target,
+        body.reply_in_thread,
+        last_success_message_id,
+        &body.follow_ups,
+    )
+    .await;
 
     let success_count = receipts
         .iter()
