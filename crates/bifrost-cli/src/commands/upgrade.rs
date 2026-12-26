@@ -1,5 +1,8 @@
 mod behavior;
 use behavior::*;
+pub(crate) use behavior::{
+    handle_app_managed_upgrade_before_desktop_install, DeferredAppManagedCliRestart,
+};
 mod desktop_companion;
 pub(crate) mod external_worker;
 mod install_method;
@@ -164,71 +167,6 @@ pub(crate) struct RunningProxyHint {
 impl RunningProxyHint {
     pub(crate) fn from_parts(pid: Option<u32>, port: Option<u16>) -> Option<Self> {
         pid.zip(port).map(|(pid, port)| Self { pid, port })
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct UpgradeBehavior {
-    restart_if_already_latest: bool,
-    update_desktop_app: bool,
-    require_desktop_app_update: bool,
-    restart_proxy: bool,
-    defer_restart_for_app_install: bool,
-    expected_cli_port: Option<u16>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct DeferredAppManagedCliRestart {
-    restart_executable: PathBuf,
-    has_backup: bool,
-    should_restart_proxy: bool,
-}
-
-impl DeferredAppManagedCliRestart {
-    #[cfg(all(test, unix))]
-    pub(crate) fn new_for_test(
-        restart_executable: PathBuf,
-        has_backup: bool,
-        should_restart_proxy: bool,
-    ) -> Self {
-        Self {
-            restart_executable,
-            has_backup,
-            should_restart_proxy,
-        }
-    }
-
-    #[cfg(all(test, target_os = "macos"))]
-    pub(crate) fn has_backup_for_test(&self) -> bool {
-        self.has_backup
-    }
-
-    pub(crate) fn commit_and_restart_proxy(self) -> Result<(), BifrostError> {
-        self.commit_with(maybe_restart_running_proxy)
-    }
-
-    pub(crate) fn commit_with(
-        self,
-        restart_proxy: impl FnOnce(&Path) -> Result<(), BifrostError>,
-    ) -> Result<(), BifrostError> {
-        if self.has_backup {
-            cleanup_binary_backup(&self.restart_executable);
-        }
-        if self.should_restart_proxy {
-            restart_proxy(&self.restart_executable)?;
-        }
-        Ok(())
-    }
-
-    pub(crate) fn rollback_after_desktop_failure(self, desktop_reached_target: bool) {
-        if !self.has_backup {
-            return;
-        }
-        if desktop_reached_target {
-            cleanup_binary_backup(&self.restart_executable);
-        } else {
-            restore_binary_backup_best_effort(&self.restart_executable);
-        }
     }
 }
 
@@ -1271,23 +1209,6 @@ pub(crate) fn handle_app_managed_upgrade(target_version: String) -> Result<(), B
     handle_upgrade_inner(app_managed_upgrade_behavior(), Some(target_version)).map(|_| ())
 }
 
-pub(crate) fn handle_app_managed_upgrade_before_desktop_install(
-    target_version: String,
-) -> Result<Option<DeferredAppManagedCliRestart>, BifrostError> {
-    #[cfg(not(windows))]
-    {
-        handle_upgrade_inner(
-            app_managed_deferred_upgrade_behavior(),
-            Some(target_version),
-        )
-    }
-    #[cfg(windows)]
-    {
-        handle_app_managed_upgrade(target_version)?;
-        Ok(None)
-    }
-}
-
 fn env_flag(name: &str) -> bool {
     env::var(name)
         .map(|value| matches!(value.as_str(), "1" | "true" | "yes"))
@@ -1300,28 +1221,6 @@ fn companion_target_without_cli_upgrade<'a>(current: &'a str, discovered: &'a st
     } else {
         current
     }
-}
-
-fn verify_and_defer_app_managed_cli_upgrade(
-    restart_executable: PathBuf,
-    target_version: &str,
-    is_node_package_manager: bool,
-    should_restart_proxy: bool,
-) -> Result<DeferredAppManagedCliRestart, BifrostError> {
-    let keep_backup = !is_node_package_manager && binary_backup_path(&restart_executable).exists();
-    if is_node_package_manager {
-        verify_installed_cli_target_version(&restart_executable, target_version)?;
-    } else if keep_backup {
-        verify_installed_cli_target_version_keeping_backup(&restart_executable, target_version)?;
-    } else {
-        verify_installed_cli_target_version_or_restore(&restart_executable, target_version)?;
-    }
-    install_skills_after_upgrade_best_effort(&restart_executable);
-    Ok(DeferredAppManagedCliRestart {
-        restart_executable,
-        has_backup: keep_backup,
-        should_restart_proxy,
-    })
 }
 
 fn handle_upgrade_inner(
@@ -1426,16 +1325,7 @@ fn handle_upgrade_inner(
             .bold()
         );
         if behavior.defer_restart_for_app_install {
-            let install_method = detect_install_method();
-            let restart_executable = match restart_executable_for_install_method(&install_method) {
-                Ok(executable) => executable,
-                Err(_) => return Ok(None),
-            };
-            return Ok(Some(DeferredAppManagedCliRestart {
-                restart_executable,
-                has_backup: false,
-                should_restart_proxy: behavior.restart_if_already_latest && behavior.restart_proxy,
-            }));
+            return Ok(defer_already_latest_app_managed_cli_restart(behavior));
         }
         // A fallback source can legitimately know only an older release. The
         // CLI is already newer in that case, so companion convergence must use
