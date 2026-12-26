@@ -134,6 +134,16 @@ pub struct AxSnapshot {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub focused_element: Option<usize>,
     pub elements: Vec<AxElement>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub truncated: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub truncated_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub omitted_nodes: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bounds_omitted: Option<usize>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub skipped_frames: Vec<String>,
 }
 
 impl AxSnapshot {
@@ -187,6 +197,11 @@ impl AxSnapshot {
             app: self.app.clone(),
             focused_element: self.focused_element,
             elements,
+            truncated: self.truncated,
+            truncated_reason: self.truncated_reason.clone(),
+            omitted_nodes: self.omitted_nodes,
+            bounds_omitted: self.bounds_omitted,
+            skipped_frames: self.skipped_frames.clone(),
         }
     }
 
@@ -272,7 +287,7 @@ impl AxSnapshot {
     }
 }
 
-fn truncate_inline(input: &str, max_chars: usize) -> String {
+pub fn truncate_inline(input: &str, max_chars: usize) -> String {
     let cleaned = input.replace(['\r', '\n', '\t'], " ");
     let mut chars = cleaned.chars();
     let collected: String = chars.by_ref().take(max_chars).collect();
@@ -328,6 +343,7 @@ mod tests {
             app: None,
             focused_element: Some(1),
             elements: vec![el],
+            ..Default::default()
         };
         let rendered = snap.render_full();
         assert!(rendered.contains("Title: Demo"));
@@ -360,6 +376,7 @@ mod tests {
                 sample_el(3, "link", "Docs", None),
                 sample_el(4, "link", "Pricing", None),
             ],
+            ..Default::default()
         };
         let (unchanged, is_diff) = prev.render_diff(Some(&prev));
         assert!(is_diff);

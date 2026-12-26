@@ -72,3 +72,58 @@ pub(super) fn app_managed_deferred_upgrade_behavior() -> UpgradeBehavior {
     behavior.defer_restart_for_app_install = true;
     behavior
 }
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct DeferredAppManagedCliRestart {
+    pub(super) restart_executable: PathBuf,
+    pub(super) has_backup: bool,
+    pub(super) should_restart_proxy: bool,
+}
+
+impl DeferredAppManagedCliRestart {
+    #[cfg(all(test, unix))]
+    pub(crate) fn new_for_test(
+        restart_executable: PathBuf,
+        has_backup: bool,
+        should_restart_proxy: bool,
+    ) -> Self {
+        Self {
+            restart_executable,
+            has_backup,
+            should_restart_proxy,
+        }
+    }
+
+    #[cfg(all(test, target_os = "macos"))]
+    pub(crate) fn has_backup_for_test(&self) -> bool {
+        self.has_backup
+    }
+
+    pub(crate) fn commit_and_restart_proxy(self) -> Result<(), BifrostError> {
+        self.commit_with(maybe_restart_running_proxy)
+    }
+
+    pub(crate) fn commit_with(
+        self,
+        restart_proxy: impl FnOnce(&Path) -> Result<(), BifrostError>,
+    ) -> Result<(), BifrostError> {
+        if self.has_backup {
+            cleanup_binary_backup(&self.restart_executable);
+        }
+        if self.should_restart_proxy {
+            restart_proxy(&self.restart_executable)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn rollback_after_desktop_failure(self, desktop_reached_target: bool) {
+        if !self.has_backup {
+            return;
+        }
+        if desktop_reached_target {
+            cleanup_binary_backup(&self.restart_executable);
+        } else {
+            restore_binary_backup_best_effort(&self.restart_executable);
+        }
+    }
+}

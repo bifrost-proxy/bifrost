@@ -1,7 +1,10 @@
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use thiserror::Error;
+
+use crate::error::{classify_automation_error, StructuredAutomationError};
 
 const AUTOMATION_CONFIG_FILE: &str = "automation.json";
 pub const DEFAULT_MANAGED_CDP_PORT: u16 = 9222;
@@ -36,6 +39,60 @@ pub enum AutomationError {
     ComputerUse(String),
     #[error("not found: {0}")]
     NotFound(String),
+    #[error("{}", .0.message)]
+    Structured(Box<StructuredAutomationError>),
+}
+
+impl AutomationError {
+    pub fn coded(
+        error_code: impl Into<String>,
+        kind: impl Into<String>,
+        message: impl Into<String>,
+        hint: impl Into<String>,
+        retryable: bool,
+        details: Option<Value>,
+    ) -> Self {
+        Self::Structured(Box::new(StructuredAutomationError::new(
+            error_code,
+            kind,
+            retryable,
+            message,
+            Some(hint.into()),
+            details,
+        )))
+    }
+
+    pub fn from_structured(structured: StructuredAutomationError) -> Self {
+        Self::Structured(Box::new(structured))
+    }
+
+    pub fn to_structured(&self) -> StructuredAutomationError {
+        classify_automation_error(self)
+    }
+
+    pub fn error_code(&self) -> String {
+        self.to_structured().error_code
+    }
+
+    pub fn kind(&self) -> String {
+        self.to_structured().kind
+    }
+
+    pub fn exit_code(&self) -> i32 {
+        self.to_structured().exit_code()
+    }
+
+    pub fn http_status_code(&self) -> u16 {
+        self.to_structured().http_status_code()
+    }
+
+    pub fn is_aborted(&self) -> bool {
+        match self {
+            Self::Aborted(_) => true,
+            Self::Structured(s) => s.error_code == "ABORTED" || s.kind == "aborted",
+            _ => false,
+        }
+    }
 }
 
 pub type Result<T> = std::result::Result<T, AutomationError>;

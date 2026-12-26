@@ -1,7 +1,6 @@
 use std::collections::HashSet;
 use std::ffi::c_void;
 use std::hash::{Hash, Hasher};
-use std::process::Command;
 use std::time::Duration;
 
 use core_foundation::array::CFArray;
@@ -15,36 +14,37 @@ use serde_json::{json, Value};
 
 use crate::ax::{AxElement, AxRect, AxSnapshot};
 use crate::computer::macos_overlay::{
-    activate_open_command_args, compute_utf16_selection_range_with_mode, interpolate_drag_path,
-    scroll_unit_and_delta, truncate_document_text,
+    compute_utf16_selection_range_with_mode, interpolate_drag_path, scroll_unit_and_delta,
+    truncate_document_text,
 };
 use crate::computer::{
-    macos_capture, macos_objc, AppSummary, AxQueryOptions, ComputerBackend, DisplayBounds,
-    KeyAction, MouseButton, ScreenshotFormat, ScreenshotOutput, ScrollDirection, ScrollUnit,
-    WindowSummary,
+    macos_capture, macos_objc, macos_window, AppSummary, AxQueryOptions, ComputerBackend,
+    DisplayBounds, KeyAction, MouseButton, ScreenshotFormat, ScreenshotOutput, ScrollDirection,
+    ScrollUnit, WindowSummary,
 };
 use crate::config::{AutomationError, Result};
+use crate::error::classify_macos_ax_error;
 use crate::keymap::{KeyChord, Modifiers};
 use crate::permissions::macos_is_accessibility_trusted;
 use crate::policy::AbortSwitch;
 
 type CGEventRef = *mut c_void;
 type CGEventSourceRef = *mut c_void;
-type AXUIElementRef = *mut c_void;
+pub(crate) type AXUIElementRef = *mut c_void;
 type AXValueRef = *mut c_void;
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default)]
-struct CGPoint {
-    x: f64,
-    y: f64,
+pub(crate) struct CGPoint {
+    pub(crate) x: f64,
+    pub(crate) y: f64,
 }
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default)]
-struct CGSize {
-    width: f64,
-    height: f64,
+pub(crate) struct CGSize {
+    pub(crate) width: f64,
+    pub(crate) height: f64,
 }
 
 #[repr(C)]
@@ -108,6 +108,7 @@ impl Drop for OwnedAxRef {
 pub struct MacOsComputerBackend {
     ax_handles: Mutex<Vec<OwnedAxRef>>,
     active_drag: Mutex<Option<(f64, f64)>>,
+    held_keys: Mutex<Vec<(u16, u64)>>,
 }
 
 impl MacOsComputerBackend {
@@ -115,6 +116,43 @@ impl MacOsComputerBackend {
         Self {
             ax_handles: Mutex::new(Vec::new()),
             active_drag: Mutex::new(None),
+            held_keys: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn record_key_down(&self, keycode: u16, flags: u64) {
+        let mut guard = self.held_keys.lock();
+        if !guard.iter().any(|(kc, _)| *kc == keycode) {
+            guard.push((keycode, flags));
+        }
+    }
+
+    fn record_key_up(&self, keycode: u16) {
+        self.held_keys.lock().retain(|(kc, _)| *kc != keycode);
+    }
+
+    fn drain_held_keys(&self) -> Vec<(u16, u64)> {
+        std::mem::take(&mut *self.held_keys.lock())
+    }
+
+    fn release_tracked_inputs_with(
+        &self,
+        mut on_key_up: impl FnMut(u16, u64),
+        mut on_mouse_up: impl FnMut(f64, f64),
+    ) {
+        let held = self.drain_held_keys();
+        let drag = self.active_drag.lock().take();
+        for (keycode, flags) in held {
+            on_key_up(keycode, flags);
+        }
+        if let Some((lx, ly)) = drag {
+            on_mouse_up(lx, ly);
+        }
+    }
+
+    fn release_prior_drag_with(&self, mut on_mouse_up: impl FnMut(f64, f64)) {
+        if let Some((px, py)) = self.active_drag.lock().take() {
+            on_mouse_up(px, py);
         }
     }
 
@@ -123,20 +161,33 @@ impl MacOsComputerBackend {
         app: Option<&str>,
         pid: Option<u32>,
         auto_launch: bool,
-    ) -> Option<AXUIElementRef> {
-        let mut resolved_pid = pid.or_else(|| app.and_then(|a| self.resolve_app_pid(a)));
+    ) -> Result<AXUIElementRef> {
+        let explicit_app = app.map(str::trim).filter(|s| !s.is_empty());
+        let mut resolved_pid = pid.or_else(|| explicit_app.and_then(|a| self.resolve_app_pid(a)));
         if resolved_pid.is_none() && auto_launch {
-            if let Some(target_app) = app {
-                if self.activate_app(target_app).is_ok() {
-                    for _ in 0..15 {
-                        std::thread::sleep(Duration::from_millis(100));
-                        resolved_pid = self.resolve_app_pid(target_app);
-                        if resolved_pid.is_some() {
-                            break;
-                        }
+            if let Some(target_app) = explicit_app {
+                self.activate_app(target_app)?;
+                for _ in 0..15 {
+                    std::thread::sleep(Duration::from_millis(100));
+                    resolved_pid = self.resolve_app_pid(target_app);
+                    if resolved_pid.is_some() {
+                        break;
                     }
                 }
             }
+        }
+        if resolved_pid.is_none() && (explicit_app.is_some() || pid.is_some()) {
+            let label = explicit_app
+                .map(str::to_string)
+                .unwrap_or_else(|| format!("pid {}", pid.unwrap_or(0)));
+            return Err(AutomationError::coded(
+                "APP_NOT_FOUND",
+                "not_found",
+                format!("target application '{label}' is not running or could not be resolved"),
+                "Call `computer apps --include-installed` to check exact app name or bundle ID.",
+                false,
+                Some(json!({ "app": explicit_app, "pid": pid })),
+            ));
         }
         let root = if let Some(p) = resolved_pid {
             // SAFETY: Creates owned AXUIElementRef for target PID.
@@ -149,10 +200,24 @@ impl MacOsComputerBackend {
             match focused_app {
                 Some(el) => el as AXUIElementRef,
                 None => macos_objc::frontmost_application()
-                    .map(|fm| unsafe { AXUIElementCreateApplication(fm.pid as i32) })?,
+                    .map(|fm| unsafe { AXUIElementCreateApplication(fm.pid as i32) })
+                    .ok_or_else(|| {
+                        AutomationError::NotFound(
+                            "no focused or frontmost application available for AX tree".to_string(),
+                        )
+                    })?,
             }
         };
-        (!root.is_null()).then_some(root)
+        if root.is_null() {
+            return Err(AutomationError::ComputerUse(
+                "failed to create AXUIElementRef for target application".to_string(),
+            ));
+        }
+        Ok(root)
+    }
+
+    pub(crate) fn resolve_app_pid_pub(&self, app: &str) -> Option<u32> {
+        self.resolve_app_pid(app)
     }
 
     fn get_retained_handle(&self, element_index: usize) -> Option<OwnedAxRef> {
@@ -199,8 +264,8 @@ impl Default for MacOsComputerBackend {
 }
 
 const K_CG_HID_EVENT_TAP: u32 = 0;
-const K_AX_VALUE_CGPOINT_TYPE: i32 = 1;
-const K_AX_VALUE_CGSIZE_TYPE: i32 = 2;
+pub(crate) const K_AX_VALUE_CGPOINT_TYPE: i32 = 1;
+pub(crate) const K_AX_VALUE_CGSIZE_TYPE: i32 = 2;
 const K_AX_VALUE_CFRANGE_TYPE: i32 = 4;
 
 const K_CG_EVENT_LEFT_MOUSE_DOWN: u32 = 1;
@@ -259,26 +324,26 @@ extern "C" {
 
 #[link(name = "ApplicationServices", kind = "framework")]
 extern "C" {
-    fn AXUIElementCreateApplication(pid: i32) -> AXUIElementRef;
+    pub(crate) fn AXUIElementCreateApplication(pid: i32) -> AXUIElementRef;
     fn AXUIElementCreateSystemWide() -> AXUIElementRef;
     fn AXUIElementCopyAttributeValue(
         element: AXUIElementRef,
         attribute: CFTypeRef,
         value: *mut CFTypeRef,
     ) -> i32;
-    fn AXUIElementSetAttributeValue(
+    pub(crate) fn AXUIElementSetAttributeValue(
         element: AXUIElementRef,
         attribute: CFTypeRef,
         value: CFTypeRef,
     ) -> i32;
     fn AXUIElementPerformAction(element: AXUIElementRef, action: CFTypeRef) -> i32;
     fn AXUIElementCopyActionNames(element: AXUIElementRef, names: *mut CFTypeRef) -> i32;
-    fn AXValueCreate(value_type: i32, value_ptr: *const c_void) -> AXValueRef;
+    pub(crate) fn AXValueCreate(value_type: i32, value_ptr: *const c_void) -> AXValueRef;
     fn AXValueGetValue(value: AXValueRef, value_type: i32, value_ptr: *mut c_void) -> bool;
-    fn _AXUIElementGetWindow(element: AXUIElementRef, wid: *mut u32) -> i32;
+    pub(crate) fn _AXUIElementGetWindow(element: AXUIElementRef, wid: *mut u32) -> i32;
 }
 
-fn require_accessibility() -> Result<()> {
+pub(crate) fn require_accessibility() -> Result<()> {
     if !macos_is_accessibility_trusted() {
         return Err(AutomationError::PermissionDenied(
             "macOS Accessibility permission is required. Open System Settings -> Privacy & Security -> Accessibility, or run `bifrost remote setup --install-helper --launch-helper --open` (and check `bifrost computer status`).".to_string(),
@@ -287,7 +352,7 @@ fn require_accessibility() -> Result<()> {
     Ok(())
 }
 
-fn ax_copy_attr(element: AXUIElementRef, attr: &str) -> Option<CFTypeRef> {
+pub(crate) fn ax_copy_attr(element: AXUIElementRef, attr: &str) -> Option<CFTypeRef> {
     let cf_attr = CFString::new(attr);
     let mut out: CFTypeRef = std::ptr::null();
     // SAFETY: Valid AXUIElementRef and CFStringRef; caller owns non-null output.
@@ -301,7 +366,7 @@ fn ax_copy_attr(element: AXUIElementRef, attr: &str) -> Option<CFTypeRef> {
     (rc == 0 && !out.is_null()).then_some(out)
 }
 
-fn ax_string_attr(element: AXUIElementRef, attr: &str) -> Option<String> {
+pub(crate) fn ax_string_attr(element: AXUIElementRef, attr: &str) -> Option<String> {
     let raw = ax_copy_attr(element, attr)?;
     // SAFETY: Ownership transferred from AXUIElementCopyAttributeValue (Create rule).
     let cf = unsafe { CFType::wrap_under_create_rule(raw) };
@@ -343,7 +408,7 @@ fn ax_extract_value<T: Default>(element: AXUIElementRef, attr: &str, value_type:
     ok.then_some(out)
 }
 
-fn ax_bounds(element: AXUIElementRef) -> Option<AxRect> {
+pub(crate) fn ax_bounds(element: AXUIElementRef) -> Option<AxRect> {
     let pt: CGPoint = ax_extract_value(element, "AXPosition", K_AX_VALUE_CGPOINT_TYPE)?;
     let sz: CGSize = ax_extract_value(element, "AXSize", K_AX_VALUE_CGSIZE_TYPE)?;
     (sz.width > 0.0 && sz.height > 0.0).then_some(AxRect {
@@ -365,7 +430,7 @@ fn ax_actions(element: AXUIElementRef) -> Vec<String> {
     arr.iter().map(|s| s.to_string()).collect()
 }
 
-fn ax_set_bool_attr(element: AXUIElementRef, attr: &str, value: bool) {
+pub(crate) fn ax_set_bool_attr_rc(element: AXUIElementRef, attr: &str, value: bool) -> i32 {
     let cf_attr = CFString::new(attr);
     let cf_val = if value {
         CFBoolean::true_value()
@@ -374,18 +439,22 @@ fn ax_set_bool_attr(element: AXUIElementRef, attr: &str, value: bool) {
     };
     // SAFETY: Valid AXUIElementRef and CoreFoundation string/boolean references.
     unsafe {
-        let _ = AXUIElementSetAttributeValue(
+        AXUIElementSetAttributeValue(
             element,
             cf_attr.as_concrete_TypeRef() as CFTypeRef,
             cf_val.as_concrete_TypeRef() as CFTypeRef,
-        );
+        )
     }
 }
 
-fn ax_perform_str_action(element: AXUIElementRef, action: &str) -> bool {
+fn ax_set_bool_attr(element: AXUIElementRef, attr: &str, value: bool) {
+    let _ = ax_set_bool_attr_rc(element, attr, value);
+}
+
+pub(crate) fn ax_perform_str_action_rc(element: AXUIElementRef, action: &str) -> i32 {
     let cf_action = CFString::new(action);
     // SAFETY: Valid AXUIElementRef and CFStringRef action.
-    unsafe { AXUIElementPerformAction(element, cf_action.as_concrete_TypeRef() as CFTypeRef) == 0 }
+    unsafe { AXUIElementPerformAction(element, cf_action.as_concrete_TypeRef() as CFTypeRef) }
 }
 
 fn ax_element_doc_text(element: AXUIElementRef, max_chars: usize) -> Option<String> {
@@ -447,6 +516,9 @@ struct AxWalkState {
     elements: Vec<AxElement>,
     handles: Vec<OwnedAxRef>,
     visited: HashSet<OwnedAxRef>,
+    truncated_by_nodes: bool,
+    truncated_by_depth: bool,
+    omitted_nodes: usize,
 }
 
 fn non_empty(s: &Option<String>) -> bool {
@@ -454,7 +526,17 @@ fn non_empty(s: &Option<String>) -> bool {
 }
 
 fn walk_ax(element: AXUIElementRef, depth: usize, state: &mut AxWalkState) {
-    if element.is_null() || depth > state.max_depth || state.elements.len() >= state.max_nodes {
+    if element.is_null() {
+        return;
+    }
+    if depth > state.max_depth {
+        state.truncated_by_depth = true;
+        state.omitted_nodes = state.omitted_nodes.saturating_add(1);
+        return;
+    }
+    if state.elements.len() >= state.max_nodes {
+        state.truncated_by_nodes = true;
+        state.omitted_nodes = state.omitted_nodes.saturating_add(1);
         return;
     }
     // SAFETY: Retain element inside `visited` (keyed by CFHash + CFEqual) to prevent cyclic
@@ -527,29 +609,40 @@ fn walk_ax(element: AXUIElementRef, depth: usize, state: &mut AxWalkState) {
         });
     }
 
-    if depth == state.max_depth || state.elements.len() >= state.max_nodes {
-        return;
-    }
-
     if let Some(children_raw) = ax_copy_attr(element, "AXChildren") {
         // SAFETY: Owned CFArray of AXUIElementRef.
         let children: CFArray<CFType> =
             unsafe { CFArray::wrap_under_create_rule(children_raw.cast()) };
-        for child in children.iter() {
-            if state.elements.len() >= state.max_nodes {
-                break;
+        if !children.is_empty() {
+            if depth >= state.max_depth {
+                state.truncated_by_depth = true;
+                state.omitted_nodes = state.omitted_nodes.saturating_add(children.len() as usize);
+                return;
             }
-            walk_ax(child.as_CFTypeRef() as AXUIElementRef, depth + 1, state);
+            for (idx, child) in children.iter().enumerate() {
+                if state.elements.len() >= state.max_nodes {
+                    state.truncated_by_nodes = true;
+                    state.omitted_nodes = state
+                        .omitted_nodes
+                        .saturating_add((children.len() as usize).saturating_sub(idx));
+                    break;
+                }
+                walk_ax(child.as_CFTypeRef() as AXUIElementRef, depth + 1, state);
+            }
         }
     }
-    if is_app_root && state.elements.len() < state.max_nodes {
+    if is_app_root && state.elements.len() < state.max_nodes && depth < state.max_depth {
         if let Some(windows_raw) = ax_copy_attr(element, "AXWindows") {
             // SAFETY: Owned CFArray of AXUIElementRef windows; visited set deduplicates any
             // windows already traversed via AXChildren.
             let windows: CFArray<CFType> =
                 unsafe { CFArray::wrap_under_create_rule(windows_raw.cast()) };
-            for win in windows.iter() {
+            for (idx, win) in windows.iter().enumerate() {
                 if state.elements.len() >= state.max_nodes {
+                    state.truncated_by_nodes = true;
+                    state.omitted_nodes = state
+                        .omitted_nodes
+                        .saturating_add((windows.len() as usize).saturating_sub(idx));
                     break;
                 }
                 walk_ax(win.as_CFTypeRef() as AXUIElementRef, depth + 1, state);
@@ -646,7 +739,7 @@ impl ComputerBackend for MacOsComputerBackend {
     }
 
     fn list_windows(&self) -> Result<Vec<WindowSummary>> {
-        Ok(macos_capture::list_on_screen_windows())
+        macos_capture::list_on_screen_windows_checked()
     }
 
     fn frontmost_app(&self) -> Result<Option<AppSummary>> {
@@ -678,7 +771,7 @@ impl ComputerBackend for MacOsComputerBackend {
         if !macos_is_accessibility_trusted() {
             return Ok((false, String::new()));
         }
-        let Some(root) = self.resolve_ax_root(None, None, false) else {
+        let Ok(root) = self.resolve_ax_root(None, None, false) else {
             return Ok((false, String::new()));
         };
         let app_busy = ax_bool_attr(root, "AXBusy").unwrap_or(false);
@@ -714,9 +807,7 @@ impl ComputerBackend for MacOsComputerBackend {
     ) -> Result<Option<String>> {
         require_accessibility()?;
         let limit = max_chars.clamp(1, 100_000);
-        let Some(root) = self.resolve_ax_root(app, pid, false) else {
-            return Ok(None);
-        };
+        let root = self.resolve_ax_root(app, pid, false)?;
         if let Some(focused_raw) = ax_copy_attr(root, "AXFocusedUIElement") {
             let text = ax_element_doc_text(focused_raw as AXUIElementRef, limit);
             // SAFETY: Releases owned AXFocusedUIElement reference.
@@ -757,36 +848,30 @@ impl ComputerBackend for MacOsComputerBackend {
     }
 
     fn on_takeover_end(&self) {
-        if let Some((lx, ly)) = self.active_drag.lock().take() {
-            if macos_is_accessibility_trusted() {
-                let _ = post_mouse_event(
-                    K_CG_EVENT_LEFT_MOUSE_UP,
-                    CGPoint { x: lx, y: ly },
-                    0,
-                    0,
-                    None,
-                );
-            }
-        }
+        let trusted = macos_is_accessibility_trusted();
+        self.release_tracked_inputs_with(
+            |keycode, flags| {
+                if trusted {
+                    let _ = post_key_event(keycode, false, flags, None);
+                }
+            },
+            |lx, ly| {
+                if trusted {
+                    let _ = post_mouse_event(
+                        K_CG_EVENT_LEFT_MOUSE_UP,
+                        CGPoint { x: lx, y: ly },
+                        0,
+                        0,
+                        None,
+                    );
+                }
+            },
+        );
         macos_objc::end_takeover_session();
     }
 
     fn activate_app(&self, app: &str) -> Result<()> {
-        if macos_objc::activate_running_application(app) {
-            return Ok(());
-        }
-        let mut last_status = None;
-        for (flag, arg) in activate_open_command_args(app) {
-            let status = Command::new("open").args([flag, arg]).status()?;
-            if status.success() {
-                return Ok(());
-            }
-            last_status = Some(status);
-        }
-        Err(AutomationError::ComputerUse(format!(
-            "failed to activate application '{app}': exit {:?}",
-            last_status
-        )))
+        macos_window::activate_app_macos(app)
     }
 
     fn manage_window(
@@ -813,152 +898,9 @@ impl ComputerBackend for MacOsComputerBackend {
         height: Option<f64>,
         action: Option<&str>,
     ) -> Result<Value> {
-        require_accessibility()?;
-
-        let windows = self.list_windows().unwrap_or_default();
-        let matched_summary = window_id.and_then(|wid| windows.iter().find(|w| w.id == wid));
-        let target_pid = matched_summary
-            .map(|w| w.pid)
-            .or_else(|| app.and_then(|a| self.resolve_app_pid(a)))
-            .or_else(|| macos_objc::frontmost_application().map(|a| a.pid))
-            .ok_or_else(|| {
-                AutomationError::NotFound(format!(
-                    "no running application found for window_manage (window_id={window_id:?}, app={app:?})"
-                ))
-            })?;
-
-        // SAFETY: Creates owned AXUIElementRef for target PID; released before returning.
-        let app_ref = unsafe { AXUIElementCreateApplication(target_pid as i32) };
-        if app_ref.is_null() {
-            return Err(AutomationError::ComputerUse(format!(
-                "failed to create AXUIElement for pid {target_pid}"
-            )));
-        }
-
-        let Some(ax_windows_raw) = ax_copy_attr(app_ref, "AXWindows") else {
-            unsafe { CFRelease(app_ref.cast()) };
-            return Err(AutomationError::NotFound(format!(
-                "application pid {target_pid} exposes no AXWindows"
-            )));
-        };
-        // SAFETY: Owned CFArray of AXUIElementRef windows.
-        let ax_windows: CFArray<CFType> =
-            unsafe { CFArray::wrap_under_create_rule(ax_windows_raw.cast()) };
-
-        let mut selected: Option<(AXUIElementRef, Option<u64>)> = None;
-        if let Some(target_wid) = window_id {
-            for win in ax_windows.iter() {
-                let win_ref = win.as_CFTypeRef() as AXUIElementRef;
-                let mut wnum: u32 = 0;
-                // SAFETY: Private Apple SPI returning CGWindowID for an AXUIElement window.
-                if unsafe { _AXUIElementGetWindow(win_ref, &mut wnum) } == 0
-                    && wnum as u64 == target_wid
-                {
-                    selected = Some((win_ref, Some(target_wid)));
-                    break;
-                }
-            }
-            if selected.is_none() {
-                if let Some(summary) = matched_summary {
-                    for win in ax_windows.iter() {
-                        let win_ref = win.as_CFTypeRef() as AXUIElementRef;
-                        if ax_string_attr(win_ref, "AXTitle").as_deref() == Some(&summary.title) {
-                            selected = Some((win_ref, Some(target_wid)));
-                            break;
-                        }
-                    }
-                }
-            }
-        }
-        if selected.is_none() {
-            if let Some(first) = ax_windows.iter().next() {
-                let win_ref = first.as_CFTypeRef() as AXUIElementRef;
-                let mut wnum: u32 = 0;
-                let wid = (unsafe { _AXUIElementGetWindow(win_ref, &mut wnum) } == 0)
-                    .then_some(wnum as u64);
-                selected = Some((win_ref, wid));
-            }
-        }
-
-        let Some((win_ref, resolved_wid)) = selected else {
-            drop(ax_windows);
-            unsafe { CFRelease(app_ref.cast()) };
-            return Err(AutomationError::NotFound(format!(
-                "no matching AX window found for pid {target_pid}"
-            )));
-        };
-
-        if focus {
-            let _ = macos_objc::activate_running_application_by_pid(target_pid);
-            let _ = ax_perform_str_action(win_ref, "AXRaise");
-            ax_set_bool_attr(win_ref, "AXMain", true);
-        }
-
-        if let (Some(px), Some(py)) = (x, y) {
-            let pt = CGPoint { x: px, y: py };
-            // SAFETY: Creates owned AXValueRef for CGPoint, sets AXPosition, then releases it.
-            unsafe {
-                let val = AXValueCreate(K_AX_VALUE_CGPOINT_TYPE, (&pt as *const CGPoint).cast());
-                if !val.is_null() {
-                    let attr = CFString::new("AXPosition");
-                    let _ = AXUIElementSetAttributeValue(
-                        win_ref,
-                        attr.as_concrete_TypeRef() as CFTypeRef,
-                        val as CFTypeRef,
-                    );
-                    CFRelease(val.cast());
-                }
-            }
-        }
-
-        if let (Some(w), Some(h)) = (width, height) {
-            let sz = CGSize {
-                width: w,
-                height: h,
-            };
-            // SAFETY: Creates owned AXValueRef for CGSize, sets AXSize, then releases it.
-            unsafe {
-                let val = AXValueCreate(K_AX_VALUE_CGSIZE_TYPE, (&sz as *const CGSize).cast());
-                if !val.is_null() {
-                    let attr = CFString::new("AXSize");
-                    let _ = AXUIElementSetAttributeValue(
-                        win_ref,
-                        attr.as_concrete_TypeRef() as CFTypeRef,
-                        val as CFTypeRef,
-                    );
-                    CFRelease(val.cast());
-                }
-            }
-        }
-
-        match action {
-            Some("minimize") => ax_set_bool_attr(win_ref, "AXMinimized", true),
-            Some("fullscreen") => ax_set_bool_attr(win_ref, "AXFullScreen", true),
-            Some("close") => {
-                if let Some(btn_raw) = ax_copy_attr(win_ref, "AXCloseButton") {
-                    let _ = ax_perform_str_action(btn_raw as AXUIElementRef, "AXPress");
-                    // SAFETY: Releases owned AXCloseButton reference.
-                    unsafe { CFRelease(btn_raw) };
-                }
-            }
-            _ => {}
-        }
-
-        let updated_bounds = ax_bounds(win_ref);
-        let title = ax_string_attr(win_ref, "AXTitle");
-        drop(ax_windows);
-        unsafe { CFRelease(app_ref.cast()) };
-
-        Ok(json!({
-            "window": {
-                "window_id": resolved_wid.or(window_id),
-                "pid": target_pid,
-                "title": title,
-                "focused": focus,
-                "action": action,
-                "bounds": updated_bounds,
-            }
-        }))
+        macos_window::manage_window_with_action_macos(
+            self, window_id, app, focus, x, y, width, height, action,
+        )
     }
 
     fn get_ax_tree(
@@ -969,12 +911,12 @@ impl ComputerBackend for MacOsComputerBackend {
     ) -> Result<AxSnapshot> {
         require_accessibility()?;
 
-        let Some(root) = self.resolve_ax_root(app, pid, opts.auto_launch) else {
-            self.ax_handles.lock().clear();
-            return Ok(AxSnapshot {
-                app: app.map(str::to_string),
-                ..Default::default()
-            });
+        let root = match self.resolve_ax_root(app, pid, opts.auto_launch) {
+            Ok(r) => r,
+            Err(e) => {
+                self.ax_handles.lock().clear();
+                return Err(e);
+            }
         };
 
         // Best-effort enable full accessibility tree for Chromium/Electron/Feishu/VSCode/Slack.
@@ -991,6 +933,9 @@ impl ComputerBackend for MacOsComputerBackend {
             elements: Vec::new(),
             handles: Vec::new(),
             visited: HashSet::new(),
+            truncated_by_nodes: false,
+            truncated_by_depth: false,
+            omitted_nodes: 0,
         };
         walk_ax(root, 0, &mut walk_state);
 
@@ -999,6 +944,16 @@ impl ComputerBackend for MacOsComputerBackend {
         }
         unsafe { CFRelease(root.cast()) };
 
+        let truncated = walk_state.truncated_by_nodes || walk_state.truncated_by_depth;
+        let truncated_reason = if walk_state.truncated_by_nodes {
+            Some("max_nodes".to_string())
+        } else if walk_state.truncated_by_depth {
+            Some("max_depth".to_string())
+        } else {
+            None
+        };
+        let omitted_nodes = (walk_state.omitted_nodes > 0).then_some(walk_state.omitted_nodes);
+
         *self.ax_handles.lock() = walk_state.handles;
         Ok(AxSnapshot {
             title: app_title.clone(),
@@ -1006,19 +961,54 @@ impl ComputerBackend for MacOsComputerBackend {
             app: app_title,
             focused_element: walk_state.focused_index,
             elements: walk_state.elements,
+            truncated,
+            truncated_reason,
+            omitted_nodes,
+            bounds_omitted: None,
+            skipped_frames: Vec::new(),
         })
     }
 
     fn ax_press(&self, element_index: usize) -> Result<bool> {
-        self.ax_perform_action(element_index, "AXPress")
+        require_accessibility()?;
+        let Some(handle) = self.get_retained_handle(element_index) else {
+            return Ok(false);
+        };
+        Ok(ax_perform_str_action_rc(handle.0, "AXPress") == 0)
     }
 
     fn ax_perform_action(&self, element_index: usize, action: &str) -> Result<bool> {
         require_accessibility()?;
         let Some(handle) = self.get_retained_handle(element_index) else {
-            return Ok(false);
+            return Err(AutomationError::coded(
+                "STALE_ELEMENT_REF",
+                "not_found",
+                format!("no retained AX handle for element_index {element_index}"),
+                "Call `computer state` to refresh `element_index` before invoking AX actions.",
+                true,
+                Some(json!({ "element_index": element_index, "action": action })),
+            ));
         };
-        Ok(ax_perform_str_action(handle.0, action))
+        let rc = ax_perform_str_action_rc(handle.0, action);
+        if rc == 0 {
+            return Ok(true);
+        }
+        let (code, label, hint, retryable) = classify_macos_ax_error(rc);
+        Err(AutomationError::coded(
+            code,
+            "computer_use",
+            format!(
+                "AX action '{action}' failed on element_index {element_index} ({label}, AXError={rc})"
+            ),
+            hint,
+            retryable,
+            Some(json!({
+                "element_index": element_index,
+                "action": action,
+                "ax_error": rc,
+                "ax_label": label
+            })),
+        ))
     }
 
     fn ax_set_value(&self, element_index: usize, value: &str) -> Result<bool> {
@@ -1062,9 +1052,25 @@ impl ComputerBackend for MacOsComputerBackend {
     ) -> Result<bool> {
         require_accessibility()?;
         let Some(handle) = self.get_retained_handle(element_index) else {
-            return Ok(false);
+            return Err(AutomationError::coded(
+                "STALE_ELEMENT_REF",
+                "not_found",
+                format!("no retained AX handle for element_index {element_index}"),
+                "Call `computer state` to refresh `element_index`.",
+                true,
+                Some(json!({ "element_index": element_index })),
+            ));
         };
-        let current = ax_string_attr(handle.0, "AXValue").unwrap_or_default();
+        let Some(current) = ax_string_attr(handle.0, "AXValue") else {
+            return Err(AutomationError::coded(
+                "AX_ATTRIBUTE_UNSUPPORTED",
+                "computer_use",
+                format!("element_index {element_index} does not expose readable AXValue text"),
+                "Verify the target is a text field/area via `computer state`.",
+                false,
+                Some(json!({ "element_index": element_index })),
+            ));
+        };
         let Some((loc, len)) = compute_utf16_selection_range_with_mode(
             &current,
             text,
@@ -1074,27 +1080,49 @@ impl ComputerBackend for MacOsComputerBackend {
             length,
             selection_type,
         ) else {
-            return Ok(false);
+            return Err(AutomationError::coded(
+                "ELEMENT_NOT_FOUND",
+                "not_found",
+                format!("requested text/range was not found inside element_index {element_index}"),
+                "Inspect the element's current `value` via `computer state` and adjust text/start/length.",
+                false,
+                Some(json!({ "element_index": element_index, "value_len": current.chars().count() })),
+            ));
         };
         let range = CFRangeC {
             location: loc as isize,
             length: len as isize,
         };
         // SAFETY: Creates owned AXValueRef for CFRange, sets AXSelectedTextRange, and releases it.
-        Ok(unsafe {
+        let rc = unsafe {
             let ax_val = AXValueCreate(K_AX_VALUE_CFRANGE_TYPE, (&range as *const CFRangeC).cast());
             if ax_val.is_null() {
-                return Ok(false);
+                -25200
+            } else {
+                let attr = CFString::new("AXSelectedTextRange");
+                let rc = AXUIElementSetAttributeValue(
+                    handle.0,
+                    attr.as_concrete_TypeRef() as CFTypeRef,
+                    ax_val as CFTypeRef,
+                );
+                CFRelease(ax_val.cast());
+                rc
             }
-            let attr = CFString::new("AXSelectedTextRange");
-            let rc = AXUIElementSetAttributeValue(
-                handle.0,
-                attr.as_concrete_TypeRef() as CFTypeRef,
-                ax_val as CFTypeRef,
-            );
-            CFRelease(ax_val.cast());
-            rc == 0
-        })
+        };
+        if rc == 0 {
+            return Ok(true);
+        }
+        let (code, label, hint, retryable) = classify_macos_ax_error(rc);
+        Err(AutomationError::coded(
+            code,
+            "computer_use",
+            format!(
+                "AXSelectedTextRange failed on element_index {element_index} ({label}, AXError={rc})"
+            ),
+            hint,
+            retryable,
+            Some(json!({ "element_index": element_index, "ax_error": rc, "ax_label": label })),
+        ))
     }
 
     fn screenshot(
@@ -1149,7 +1177,7 @@ impl ComputerBackend for MacOsComputerBackend {
         max_width: u32,
         blocked_window_ids: &[u64],
     ) -> Result<ScreenshotOutput> {
-        let windows = self.list_windows().unwrap_or_default();
+        let windows = self.list_windows()?;
         macos_capture::capture_screenshot_with_format(
             window_id,
             display_index,
@@ -1246,12 +1274,16 @@ impl ComputerBackend for MacOsComputerBackend {
         let flags = modifier_flags_from_modifiers(chord.modifiers);
         if matches!(action, KeyAction::Press | KeyAction::Down) {
             post_key_event(keycode, true, flags, None)?;
+            if action == KeyAction::Down {
+                self.record_key_down(keycode, flags);
+            }
         }
         if action == KeyAction::Press && duration_ms > 0 {
             std::thread::sleep(Duration::from_millis(duration_ms.min(5_000)));
         }
         if matches!(action, KeyAction::Press | KeyAction::Up) {
             post_key_event(keycode, false, flags, None)?;
+            self.record_key_up(keycode);
         }
         Ok(())
     }
@@ -1345,6 +1377,15 @@ impl ComputerBackend for MacOsComputerBackend {
     fn drag_start(&self, x: f64, y: f64, modifiers: Modifiers) -> Result<()> {
         require_accessibility()?;
         let flags = modifier_flags_from_modifiers(modifiers);
+        self.release_prior_drag_with(|px, py| {
+            let _ = post_mouse_event(
+                K_CG_EVENT_LEFT_MOUSE_UP,
+                CGPoint { x: px, y: py },
+                0,
+                0,
+                None,
+            );
+        });
         let pt = CGPoint { x, y };
         post_mouse_event(K_CG_EVENT_MOUSE_MOVED, pt, 0, flags, None)?;
         post_mouse_event(K_CG_EVENT_LEFT_MOUSE_DOWN, pt, 0, flags, None)?;
@@ -1411,6 +1452,10 @@ impl ComputerBackend for MacOsComputerBackend {
         macos_objc::read_pasteboard_summary()
     }
 
+    fn clipboard_get_with_options(&self, include_rich: bool, max_chars: usize) -> Result<Value> {
+        macos_objc::read_pasteboard_summary_with_options(include_rich, max_chars)
+    }
+
     fn clipboard_set(&self, text: &str, html: Option<&str>, markdown: Option<&str>) -> Result<()> {
         macos_objc::write_pasteboard_with_fallback(text, html, markdown)
     }
@@ -1420,6 +1465,16 @@ impl ComputerBackend for MacOsComputerBackend {
     }
 
     fn paste_rich(&self, text: &str, html: Option<&str>, markdown: Option<&str>) -> Result<()> {
+        let _ = self.paste_rich_with_restore_status(text, html, markdown)?;
+        Ok(())
+    }
+
+    fn paste_rich_with_restore_status(
+        &self,
+        text: &str,
+        html: Option<&str>,
+        markdown: Option<&str>,
+    ) -> Result<bool> {
         require_accessibility()?;
         let chord = crate::keymap::parse_key_chord("Super+v")?;
         macos_objc::paste_with_clipboard_restore(text, html, markdown, || self.press_key(&chord))
@@ -1427,128 +1482,5 @@ impl ComputerBackend for MacOsComputerBackend {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn macos_window_and_app_listing_succeeds_safely() {
-        let backend = MacOsComputerBackend::new();
-        let windows = backend.list_windows().expect("list_windows");
-        let apps = backend.list_apps().expect("list_apps");
-        assert!(apps.len() <= windows.len());
-        let displays = backend.list_displays().expect("list_displays");
-        assert!(!displays.is_empty());
-        let (cx, cy) = backend.cursor_position().expect("cursor_position");
-        assert!(cx.is_finite() && cy.is_finite());
-        let _ = backend.frontmost_app().expect("frontmost");
-        let _ = backend.is_screen_locked();
-        let _ = backend.list_installed_apps().expect("installed_apps");
-        let _ = backend.ui_busy_and_signature().expect("ui_busy");
-        let sw = AbortSwitch::new();
-        backend.on_takeover_start(&sw);
-        backend.on_takeover_end();
-        assert_eq!(
-            truncate_document_text("hello world", 5).as_deref(),
-            Some("hello")
-        );
-        assert_eq!(truncate_document_text("   ", 5), None);
-        assert_eq!(truncate_document_text("hello", 0), None);
-    }
-
-    #[test]
-    fn macos_modifier_flags_maps_all_modifiers() {
-        let chord = crate::keymap::parse_key_chord("Ctrl+Alt+Shift+Super+c").unwrap();
-        assert_eq!(
-            modifier_flags_from_modifiers(chord.modifiers),
-            K_CG_EVENT_FLAG_MASK_CONTROL
-                | K_CG_EVENT_FLAG_MASK_ALTERNATE
-                | K_CG_EVENT_FLAG_MASK_SHIFT
-                | K_CG_EVENT_FLAG_MASK_COMMAND
-        );
-    }
-
-    #[test]
-    fn owned_ax_ref_and_walk_ax_deduplicate_cyclic_elements() {
-        let pid = std::process::id() as i32;
-        // SAFETY: Creating valid owned CoreFoundation AXUIElementRefs for current process + system-wide.
-        let raw_a = unsafe { AXUIElementCreateApplication(pid) };
-        let raw_b = unsafe { AXUIElementCreateApplication(pid) };
-        let raw_sys = unsafe { AXUIElementCreateSystemWide() };
-        assert!(!raw_a.is_null() && !raw_b.is_null() && !raw_sys.is_null());
-
-        let ref_a = OwnedAxRef(raw_a);
-        let ref_b = OwnedAxRef(raw_b);
-        let ref_sys = OwnedAxRef(raw_sys);
-
-        // Two independently created AXUIElementRefs for the same PID must hash and compare equal.
-        assert_eq!(ref_a, ref_b);
-        assert_ne!(ref_a, ref_sys);
-        let null_a = OwnedAxRef(std::ptr::null_mut());
-        let null_b = OwnedAxRef(std::ptr::null_mut());
-        assert_eq!(null_a, null_b);
-        assert_ne!(null_a, ref_a);
-        assert_ne!(ref_a, null_a);
-
-        let mut set = HashSet::new();
-        assert!(set.insert(OwnedAxRef(std::ptr::null_mut())));
-        assert!(set.insert(unsafe { OwnedAxRef::retain(ref_a.0) }));
-        assert!(
-            !set.insert(unsafe { OwnedAxRef::retain(ref_b.0) }),
-            "CFEqual AXUIElementRef must be deduplicated in HashSet"
-        );
-        assert!(set.insert(unsafe { OwnedAxRef::retain(ref_sys.0) }));
-        assert_eq!(set.len(), 3);
-
-        // walk_ax ignores null and skips already-visited elements (breaking self-loops).
-        let mut walk_state = AxWalkState {
-            max_depth: 3,
-            max_nodes: 50,
-            focused_ref: None,
-            focused_index: None,
-            elements: Vec::new(),
-            handles: Vec::new(),
-            visited: HashSet::new(),
-        };
-        walk_ax(std::ptr::null_mut(), 0, &mut walk_state);
-        assert!(walk_state.elements.is_empty());
-
-        walk_ax(ref_a.0, 0, &mut walk_state);
-        let count_after_first = walk_state.elements.len();
-        assert!(count_after_first >= 1);
-        // Re-entering with a distinct CF handle for the same AXApplication must be skipped.
-        walk_ax(ref_b.0, 1, &mut walk_state);
-        assert_eq!(walk_state.elements.len(), count_after_first);
-
-        // find_document_text_in_tree also skips already-visited refs without incrementing visit count.
-        let mut doc_visited_count = 0usize;
-        let mut doc_visited_refs = HashSet::new();
-        doc_visited_refs.insert(unsafe { OwnedAxRef::retain(ref_a.0) });
-        assert_eq!(
-            find_document_text_in_tree(
-                ref_b.0,
-                0,
-                &mut doc_visited_count,
-                &mut doc_visited_refs,
-                256
-            ),
-            None
-        );
-        assert_eq!(doc_visited_count, 0);
-        assert_eq!(
-            find_document_text_in_tree(
-                std::ptr::null_mut(),
-                0,
-                &mut doc_visited_count,
-                &mut doc_visited_refs,
-                256
-            ),
-            None
-        );
-
-        // Exercise screenshot_with_options & screenshot_with_format dispatch safely (passes with or without Screen Recording permission).
-        let backend = MacOsComputerBackend::new();
-        let _ = backend.screenshot_with_options(None, Some(999), false, 320, &[]);
-        let _ =
-            backend.screenshot_with_format(None, Some(999), false, ScreenshotFormat::Png, 320, &[]);
-    }
-}
+#[path = "macos_tests.rs"]
+mod tests;

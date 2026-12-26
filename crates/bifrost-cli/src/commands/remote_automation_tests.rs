@@ -102,7 +102,7 @@ async fn handle_local_computer_and_browser_cover_status_abort_and_errors() {
         dir.path(),
         &RemoteComputerArgs {
             local: true,
-            action: RemoteComputerAction::Status,
+            action: RemoteComputerAction::Status { verbose: false },
         },
     )
     .await
@@ -161,7 +161,7 @@ async fn handle_local_computer_and_browser_cover_status_abort_and_errors() {
         &RemoteBrowserArgs {
             local: true,
             endpoint: None,
-            action: RemoteBrowserAction::Status,
+            action: RemoteBrowserAction::Status { verbose: false },
         },
     )
     .await
@@ -304,8 +304,11 @@ fn write_screenshot_if_present_handles_missing_valid_and_invalid_base64() {
     .expect("screenshot without output is noop");
     assert_eq!(inline_shot["data_base64"], "AQID");
     let mut status_val = json!({});
-    write_browser_action_output_if_present(&RemoteBrowserAction::Status, &mut status_val)
-        .expect("status action is noop");
+    write_browser_action_output_if_present(
+        &RemoteBrowserAction::Status { verbose: false },
+        &mut status_val,
+    )
+    .expect("status action is noop");
 }
 
 #[tokio::test]
@@ -821,6 +824,7 @@ async fn handle_install_mcp_and_setup_install_agents_are_isolated() {
         close: false,
         timeout_ms: 5000,
         docs: None,
+        include_docs: false,
         endpoint: None,
     };
     assert!(RemoteReplArgs::from(&local_repl).local);
@@ -939,6 +943,7 @@ async fn local_cli_handlers_persist_repl_and_browser_state_through_local_host() 
             close: false,
             timeout_ms: 5_000,
             docs: Some("browser".into()),
+            include_docs: false,
             endpoint: None,
         },
     )
@@ -958,6 +963,7 @@ async fn local_cli_handlers_persist_repl_and_browser_state_through_local_host() 
             close: false,
             timeout_ms: 5_000,
             docs: None,
+            include_docs: false,
             endpoint: None,
         },
     )
@@ -965,6 +971,7 @@ async fn local_cli_handlers_persist_repl_and_browser_state_through_local_host() 
     .expect("repl turn 1");
     assert_eq!(turn1["value"], "hello");
     assert_eq!(turn1["eval_count"], 1);
+    assert!(turn1.get("api_docs").is_none());
 
     let turn2 = execute_local_repl_in(
         dir.path(),
@@ -977,6 +984,7 @@ async fn local_cli_handlers_persist_repl_and_browser_state_through_local_host() 
             close: false,
             timeout_ms: 5_000,
             docs: None,
+            include_docs: false,
             endpoint: None,
         },
     )
@@ -985,12 +993,33 @@ async fn local_cli_handlers_persist_repl_and_browser_state_through_local_host() 
     assert_eq!(turn2["value"], "hello-world");
     assert_eq!(turn2["eval_count"], 2);
 
-    // 3. Two separate execute_local_browser_in calls persist claim-tab -> release-tab!
+    // 3. Two separate execute_local_browser_in calls persist claim-tab -> release-tab against a live CDP tab!
+    let cdp_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let cdp_port = cdp_listener.local_addr().unwrap().port();
+    let cdp_task = tokio::spawn(async move {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        for _ in 0..4 {
+            let Ok((mut sock, _)) = cdp_listener.accept().await else {
+                break;
+            };
+            let mut buf = [0u8; 1024];
+            let _ = sock.read(&mut buf).await;
+            let body = r#"[{"id":"tab-99","type":"page","title":"Demo","url":"https://example.com","webSocketDebuggerUrl":"ws://127.0.0.1:1/devtools/page/tab-99"}]"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = sock.write_all(resp.as_bytes()).await;
+        }
+    });
+    let mock_ep = Some(format!("http://127.0.0.1:{cdp_port}"));
+
     let claim = execute_local_browser_in(
         dir.path(),
         &RemoteBrowserArgs {
             local: true,
-            endpoint: None,
+            endpoint: mock_ep.clone(),
             action: RemoteBrowserAction::ClaimTab {
                 tab_id: "tab-99".into(),
             },
@@ -999,6 +1028,20 @@ async fn local_cli_handlers_persist_repl_and_browser_state_through_local_host() 
     .await
     .expect("claim-tab");
     assert_eq!(claim["claimed"], true);
+
+    // Nonexistent tab is rejected by claim-tab (OBS-P1-08).
+    assert!(execute_local_browser_in(
+        dir.path(),
+        &RemoteBrowserArgs {
+            local: true,
+            endpoint: mock_ep,
+            action: RemoteBrowserAction::ClaimTab {
+                tab_id: "ghost-tab".into(),
+            },
+        },
+    )
+    .await
+    .is_err());
 
     let release = execute_local_browser_in(
         dir.path(),
@@ -1013,6 +1056,7 @@ async fn local_cli_handlers_persist_repl_and_browser_state_through_local_host() 
     .await
     .expect("release-tab");
     assert_eq!(release["was_claimed"], true);
+    cdp_task.abort();
 
     // 4. Computer status & abort persist across separate execute_local_computer_in calls!
     let abort_on = execute_local_computer_in(
@@ -1029,15 +1073,27 @@ async fn local_cli_handlers_persist_repl_and_browser_state_through_local_host() 
     .expect("abort trigger");
     assert_eq!(abort_on["aborted"], true);
 
+    let comp_status_compact = execute_local_computer_in(
+        dir.path(),
+        &RemoteComputerArgs {
+            local: true,
+            action: RemoteComputerAction::Status { verbose: false },
+        },
+    )
+    .await
+    .expect("compact computer status via host");
+    assert_eq!(comp_status_compact["abort"]["aborted"], true);
+    assert!(comp_status_compact.get("local_agents").is_none());
+
     let comp_status = execute_local_computer_in(
         dir.path(),
         &RemoteComputerArgs {
             local: true,
-            action: RemoteComputerAction::Status,
+            action: RemoteComputerAction::Status { verbose: true },
         },
     )
     .await
-    .expect("computer status via host");
+    .expect("verbose computer status via host");
     assert_eq!(comp_status["abort"]["aborted"], true);
     assert!(comp_status["local_agents"].is_object());
 
@@ -1067,6 +1123,7 @@ async fn local_cli_handlers_persist_repl_and_browser_state_through_local_host() 
             close: true,
             timeout_ms: 5_000,
             docs: None,
+            include_docs: false,
             endpoint: None,
         },
     )
@@ -1135,7 +1192,7 @@ async fn top_level_local_first_handlers_run_locally_and_error_on_missing_remote_
                 target: None,
                 remote: false,
                 local: false,
-                action: RemoteComputerAction::Status,
+                action: RemoteComputerAction::Status { verbose: false },
             },
             relay.clone(),
         )
@@ -1147,7 +1204,7 @@ async fn top_level_local_first_handlers_run_locally_and_error_on_missing_remote_
                 target: None,
                 remote: false,
                 local: false,
-                action: RemoteBrowserAction::Status,
+                action: RemoteBrowserAction::Status { verbose: false },
             },
             relay.clone(),
         )
@@ -1165,6 +1222,7 @@ async fn top_level_local_first_handlers_run_locally_and_error_on_missing_remote_
                 close: false,
                 timeout_ms: 5000,
                 docs: Some("browser".into()),
+                include_docs: false,
                 endpoint: None,
             },
             relay.clone(),
@@ -1176,7 +1234,7 @@ async fn top_level_local_first_handlers_run_locally_and_error_on_missing_remote_
                 target: Some("nonexistent-device".into()),
                 remote: false,
                 local: false,
-                action: RemoteComputerAction::Status,
+                action: RemoteComputerAction::Status { verbose: false },
             },
             relay.clone(),
         )
@@ -1188,7 +1246,7 @@ async fn top_level_local_first_handlers_run_locally_and_error_on_missing_remote_
                 target: Some("nonexistent-device".into()),
                 remote: false,
                 local: false,
-                action: RemoteBrowserAction::Status,
+                action: RemoteBrowserAction::Status { verbose: false },
             },
             relay.clone(),
         )
@@ -1206,6 +1264,7 @@ async fn top_level_local_first_handlers_run_locally_and_error_on_missing_remote_
                 close: false,
                 timeout_ms: 5000,
                 docs: None,
+                include_docs: false,
                 endpoint: None,
             },
             relay,
@@ -1214,4 +1273,72 @@ async fn top_level_local_first_handlers_run_locally_and_error_on_missing_remote_
     })
     .join()
     .expect("top-level handler thread panicked");
+}
+
+#[tokio::test]
+async fn batch_failure_error_and_repl_include_docs_and_format_args_work() {
+    let ok_none = batch_failure_error(
+        "browser",
+        &json!({ "ok": true, "completed": 1, "total": 1 }),
+    );
+    assert!(ok_none.is_none());
+
+    let fail_err = batch_failure_error(
+        "computer",
+        &json!({
+            "ok": false,
+            "completed": 1,
+            "total": 3,
+            "failed_index": 1,
+            "skipped_indices": [2]
+        }),
+    )
+    .expect("failed batch produces non-zero error");
+    let raw = match fail_err {
+        bifrost_core::BifrostError::Config(s) => s,
+        other => panic!("unexpected error variant: {other:?}"),
+    };
+    let parsed = bifrost_automation::error::StructuredAutomationError::from_json_str(&raw)
+        .expect("structured batch error json");
+    assert_eq!(parsed.error_code, "BATCH_PARTIAL_FAILURE");
+    assert_eq!(parsed.details.as_ref().unwrap()["failed_index"], 1);
+    assert_eq!(
+        parsed.details.as_ref().unwrap()["skipped_indices"],
+        json!([2])
+    );
+
+    let (op, payload) = build_repl_remote_args(&RemoteReplArgs {
+        code: Some("1+1".into()),
+        file: None,
+        session: "s1".into(),
+        reset: false,
+        close: false,
+        timeout_ms: 5000,
+        docs: None,
+        include_docs: true,
+        endpoint: None,
+        local: true,
+    })
+    .unwrap();
+    assert_eq!(op, "repl");
+    assert_eq!(payload["include_docs"], true);
+
+    let (b_op, b_args) = build_browser_remote_args(
+        &RemoteBrowserAction::ExtractContent(Box::new(BrowserExtractContentArgs {
+            tab_id: None,
+            selector: None,
+            max_chars: Some(4000),
+            full_page: false,
+            format: Some("both".into()),
+        })),
+        None,
+    )
+    .unwrap();
+    assert_eq!(b_op, "extract_content");
+    assert_eq!(b_args["format"], "both");
+
+    let (c_op, c_args) =
+        build_computer_remote_args(&RemoteComputerAction::Status { verbose: true });
+    assert_eq!(c_op, "status");
+    assert_eq!(c_args["verbose"], true);
 }

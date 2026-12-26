@@ -417,11 +417,14 @@ struct TokenCacheKey {
 // Feishu Provider
 // ---------------------------------------------------------------------------
 
+type ChatMemberCacheKey = (String, String, String);
+
 pub struct FeishuProvider {
     http: reqwest::Client,
     token_cache: RwLock<HashMap<TokenCacheKey, TokenCache>>,
     bot_identity_cache: RwLock<HashMap<TokenCacheKey, FeishuBotIdentity>>,
     chat_info_cache: RwLock<HashMap<(String, String), (FeishuChatInfo, u64)>>,
+    chat_member_cache: RwLock<HashMap<ChatMemberCacheKey, (bool, u64)>>,
     message_cache: RwLock<HashMap<(String, String), (FeishuFetchedMessage, u64)>>,
 }
 
@@ -440,6 +443,7 @@ impl FeishuProvider {
             token_cache: RwLock::new(HashMap::new()),
             bot_identity_cache: RwLock::new(HashMap::new()),
             chat_info_cache: RwLock::new(HashMap::new()),
+            chat_member_cache: RwLock::new(HashMap::new()),
             message_cache: RwLock::new(HashMap::new()),
         }
     }
@@ -5860,6 +5864,7 @@ mod tests {
             app_id: Some("cli_test".to_string()),
             secret_ref: None,
             owner_open_id: None,
+            owner_auth_enabled: true,
             event_connection_enabled: true,
             event_types: Vec::new(),
             agent_config: None,

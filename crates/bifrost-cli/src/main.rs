@@ -976,6 +976,14 @@ fn run_cli_main_with_parser(parse_cli: impl FnOnce() -> Cli) {
     };
 
     if let Err(e) = result {
+        if let BifrostError::Config(ref raw) = e {
+            if let Some(structured) =
+                bifrost_automation::error::StructuredAutomationError::from_json_str(raw)
+            {
+                eprintln!("{raw}");
+                std::process::exit(structured.exit_code());
+            }
+        }
         eprintln!("Error: {}", e);
         std::process::exit(1);
     }

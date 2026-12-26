@@ -261,6 +261,28 @@
   - macOS 下安装流程创建并签名 `Bifrost Computer Use.app` 载体包（解耦终端 TCC 身份并支持全屏发光接管边框与虚拟光标）；Admin API 错误方法返回 HTTP 405。
   - WebUI `AutomationPanel` 与 `AutomationOnboardingModal` 在亮/暗双主题下均使用 Ant Design token 渲染，状态标签对比度清晰，点击 `Install & Launch Helper App` 后完成安装启动并自动刷新状态。
 
+### TC-RCB-17：CUA/BUA/REPL/MCP 异常保真度、反黑箱状态透出与紧凑 Token 契约回归验证
+- **操作步骤**：
+  1. **CUA 防吞错与紧凑状态**：
+     - 执行 `bifrost computer status` 与 `bifrost computer status --verbose`，对比响应体积（默认紧凑视图不含 `local_agents` 与重复审批数组）。
+     - 执行 `bifrost computer state --app NonExistentAppXYZ999` 与 `bifrost computer window-manage --window-id 99999999 --focus`，确认返回非零退出码与结构化 JSON 错误（`APP_NOT_FOUND` / `WINDOW_NOT_FOUND` / `SCREEN_LOCKED`），不回退前台窗口。
+     - 执行 `bifrost computer batch --steps '[{"command":"status"},{"command":"activate","args":{"app":"NonExistentAppXYZ999"}},{"command":"apps"}]'`，验证非零退出码、stderr 返回 `BATCH_PARTIAL_FAILURE` 且 stdout 包含 `failed_index: 1`、`completed: 1`、`skipped_indices: [2]`。
+  2. **BUA 反黑箱、防吞错与故障诊断**：
+     - 在隔离 Chrome 与本地测试页上验证：
+       - `bifrost browser --endpoint $EP status` 默认紧凑视图（含 `headless`，不含商店 URL/`local_agents`）。
+       - `navigate` 重定向页返回最终 `url`、`redirected_from` 与 `title`。
+       - `state` 默认省略冗长 `snapshot`（`--include-snapshot` 按需返回）；`extract-content` 默认仅返回 `markdown` 且过滤 `display:none` 隐藏文本（`--format text|both` 按需切换）。
+       - `scroll --selector "#does-not-exist"` 返回 `ELEMENT_NOT_FOUND`（exit 4）；合法滚动返回 `scroll_x`/`scroll_y`/`at_top`/`at_bottom`。
+       - `click --selector "#occluded-btn"` 返回 `ELEMENT_OCCLUDED` + `occluded_by` + `--force` 自救提示；`type-text --selector "#disabled-input"` 返回 `ELEMENT_DISABLED`；`claim-tab nonexistent` 返回 `TAB_NOT_FOUND`；跨域 iframe 未命中时在 `details.cross_origin_iframes` 显式透出。
+       - `wait-for --selector "#hidden-div" --timeout-ms 400` 返回 `WAIT_TIMEOUT`（exit 5）并注明 `selector_found: true, selector_visible: false`；`wait-for-response` 超时返回 `RESPONSE_TIMEOUT` 与 `recent_requests`。
+       - `screenshot --output ...` 返回 `coordinate_space: "css_viewport"`、`device_pixel_ratio`、`logical_width`/`logical_height`；`eval` 抛错返回紧凑 `JS_EVAL_ERROR`（无 `objectId`/`scriptId`）；`batch` 中途失败返回非零退出码且 `completed` 仅计成功步。
+  3. **REPL 与 MCP 保真度及 Token 护栏**：
+     - `bifrost repl --code "browser.tabs().tabs.length"` 首轮默认不注入 `api_docs`（传 `--include-docs` 按需注入）；运行时异常返回 `REPL_RUNTIME_ERROR` 并保留最多 10 条前置 `logs` 与最多 5 帧 `stack`；语法错返回 `REPL_SYNTAX_ERROR`（exit 2）。
+     - 通过 MCP stdio 调用 `browser_print_pdf` 验证 PDF 自动落盘仅返回 `saved_to` + `byte_length`（不再把 raw Base64 塞入文本块）；调用失败的 `browser_batch` 验证 `isError: true`；对点击后自移除元素复用旧 `element_index` 验证返回 `STALE_ELEMENT_REF` 与重刷 `state` 引导。
+- **预期结果**：
+  - 全部 25+ 组故障注入与黑箱探测用例 100% 通过；所有 CLI/MCP/Admin/Relay 错误均以紧凑结构化 JSON 透传（含稳定 `error_code` 与 `hint`，无 `Error: Config error:` 双重包装），且单轮会话回包 Token 较改造前大幅瘦身。
+
+
 ### TC-RCB-17：macOS Automation / Accessibility TCC 实时探测、Helper 权限状态暴露与 WebUI 授权后自动刷新回归
 - **原 Bug 复现背景**：
   - `probe_permissions()` 此前对 macOS `automation` 固定返回 `PermissionState::Unknown`，即使用户已授权也持续展示黄色 `Check` 徽章。
@@ -338,6 +360,20 @@
   - `bifrost mcp --mode repl` 的 `tools/list` 精确暴露 5 个工具（所有自动化工具含可选 `device` 与 `target` 参数），`list_devices` 返回本机就绪态与远端列表，异常路径附带可执行自愈指引。
   - `install-skill --with-mcp` 将三套技能完整写入 6 个标准 Agent skills 目录并同步完成 MCP 注册。
   - Admin API `/agents` 读写准确，WebUI 双主题 Vitest 单测全部通过。
+
+### TC-RCB-20：CUA / BUA / REPL / MCP 0.0.218 审计与全场景极限压测缺陷全量回归验证（BUG-01..BUG-17 与高危热键策略）
+- **原 Bug 复现背景**：
+  - 审计缺陷 `BUG-01`..`BUG-09`：`CodexCompat` 下 `handle-dialog` / `close-tab` 重复发送 `attach`/`claimUserTab` 触发扩展 `executeScript` 清理死锁（BUG-01）；`cookies --action clear` 缺少 `--name` 时忽略 `--url`/`--domain` 误调 `Network.clearBrowserCookies({})`（BUG-02）；`"Detached while handling command."` / `"Target closed"` 未触发扩展会话重附着重试（BUG-03）；`state` diff 仍返回完整 `snapshot` 且 MCP `format_mcp_tool_content` 重复输出 `ax_text` + 冗余 `snapshot`（BUG-04）；`browser drag` 在隐藏/锁屏页缺少 DOM/HTML5 拖拽兜底（BUG-05）；`downloads --download-dir` 扩展模式静默失效且二次查询遗忘目录（BUG-06）；`querySelectorDeep` 不穿透同源 `iframe.contentDocument`（BUG-07）；macOS 15+/26 截屏走 `CGWindowListCreateImage` 触发 ~1s WindowServer 像素读取卡顿（BUG-08）；QuickJS 持久 REPL 跨轮顶层 `const`/`let` 重声明报 `SyntaxError`（BUG-09）；`policy.rs:74` 高危热键注释与 `Shift+Cmd+Delete` 实现不一致。
+  - 高密度压测新发现缺陷 `BUG-10`..`BUG-17`：跨域 OOPIF 与三层 `Shadow -> iframe -> Shadow` 通过 `--element-index` 点击时未在 `scrollIntoView` 后重测父 iframe 实时视口偏移或未沿 `win.parent` 累计同源 iframe 偏移（BUG-10）；Direct CDP headless `scroll` 被 compositor 静默丢弃且 CLI/MCP 缺少 `--selector`（BUG-11）；遮挡按钮 `click --force` 仍发坐标点击被遮罩层截获（BUG-12）；`browser press-key` CLI/MCP 缺少 `--selector`（BUG-13）；`browser batch` 未向子步骤透传顶层 `endpoint`/`tab_id`（BUG-14）；`computer batch` 缺少顶层 `ok` 布尔字段（BUG-15）；CUA `key_down`/`drag_start` 急停释放不完整（BUG-16）；锁屏时 MCP 误提示 `--install-helper`（BUG-17）。
+- **操作步骤**：
+  1. 在隔离独立 Headless Chrome（Direct CDP）与隔离临时数据目录（`CodexCompat` 真实 Edge，不触碰 9900 端口与已有用户标签页）使用新编译 `./target/debug/bifrost` 执行全量无破坏压测：
+     - **Track 1（Direct CDP 39 子命令 + 20 轮持久 REPL 压测）**：三层嵌套 `Shadow -> iframe -> Shadow`（`--selector` + `--element-index`）、跨源 OOPIF（`set-value`/`type-text`/`click` 屏下自动滚入）、遮挡按钮 `click` 拒控与 `click --force` 直达 DOM 点击、Direct CDP 容器/窗口 `scroll --selector`、`press-key --selector`、多文件上传、HTML5 Kanban 拖拽重排、并发 `wait-for-response --include-body`、全部 4 类真实弹窗（`alert` / `confirm` accept & dismiss / `prompt`）、自定义 `--download-dir` 磁盘校验、`cookies` 护栏、`storage`、`set-viewport`、`screenshot`/`print-pdf`、`console`、12 步 `batch`（含 `--endpoint` 继承与 `stop-on-error`）、原始 `cdp`、20 轮持久 REPL 压测（含 `const`/`let` 重声明、`await`、`try/catch`、`emitImage`、`--reset`/`--close`）。
+     - **Track 2（`CodexCompat` 真实 Edge + 10 轮极速压测）**：复杂 SPA + Shadow/同源 iframe + 隐藏页 hover/drag DOM 兜底 + 多文件 DataTransfer 上传 + `wait-for-response` + `downloads` 降级诊断 + 10 轮连续 `openTab -> state -> diff -> eval -> closeTab` 压测，并核验 `before_ids == after_ids`。
+     - **Track 3（MCP 双模式全矩阵）**：`--mode repl` 5 工具与 4 类文档 + `emitImage` 原生 `ImageContent` 提升；`--mode full` 校验全部 73 个工具 Schema 合法性并逐一调用所有 `browser_*` 与安全 `computer_*` 工具，核验 `state` diff 无重复 `ax_text`/无冗余 `snapshot` 及锁屏解锁引导文案。
+     - **Track 4（CUA 31 子命令活体校验 + 代码审计）**：10 个观测/治理子命令（含 macOS 26 `computer screenshot` 亚 60ms 与 `computer batch` 顶层 `ok` 字段、敏感 App 策略拒控）+ 21 个交互/剪贴板子命令锁屏 fail-closed 护栏 + 持键急停释放单测。
+  2. 清理临时 Headless Chrome、临时测试标签页（核验 `before_tabs == after_tabs`）、临时下载文件、临时目录并终止仅由本次测试派生的临时 `__automation-host` 进程。
+- **预期结果**：
+  - Track 1（64/64）、Track 2（11/11，含 10/10 极速压测）、Track 3（68/68，含 73 工具全 Schema 校验）、Track 4（18/18，含 21/21 锁屏护栏与 `~50–60 ms` macOS 26 截屏）全部 **100% 通过（161/161，0 失败）**；9900 端口守护进程与 101 个预存用户标签页零变动。
 
 ## 清理步骤
 

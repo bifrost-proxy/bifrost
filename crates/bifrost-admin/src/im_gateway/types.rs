@@ -184,6 +184,10 @@ pub struct ImProviderAgentConfig {
     pub user_instructions: Option<String>,
 }
 
+pub fn default_owner_auth_enabled() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ImProviderConfig {
     pub id: String,
@@ -197,10 +201,17 @@ pub struct ImProviderConfig {
     pub app_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub secret_ref: Option<String>,
-    /// The open_id of the bot owner. When set, only messages from this user are processed;
-    /// messages from other users are rejected. Also used as the default send target.
+    /// The open_id of the bot owner. When set and `owner_auth_enabled` is true,
+    /// P2P messages from non-owners are rejected and group/thread write or
+    /// sensitive-read actions require Owner approval. Also used as the default
+    /// send target.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub owner_open_id: Option<String>,
+    /// Enable Owner authorization gating (P2P owner boundary + group/thread
+    /// tiered sensitive-read/write approval). Defaults to `true` for both new
+    /// and existing configs.
+    #[serde(default = "default_owner_auth_enabled")]
+    pub owner_auth_enabled: bool,
     #[serde(default)]
     pub event_connection_enabled: bool,
     #[serde(default)]
@@ -1330,6 +1341,7 @@ mod tests {
             app_id: None,
             secret_ref: None,
             owner_open_id: None,
+            owner_auth_enabled: true,
             event_connection_enabled: false,
             event_types: Vec::new(),
             agent_config: None,

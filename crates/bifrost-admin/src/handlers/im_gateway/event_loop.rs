@@ -28,6 +28,7 @@ pub(super) struct EventLoopManagerContext {
 pub(super) struct EventLoopOptions {
     pub(super) send_online_notification: bool,
     pub(super) manager_context: Option<EventLoopManagerContext>,
+    pub(super) owner_approval: Option<Arc<crate::im_gateway::OwnerApprovalCoordinator>>,
 }
 
 impl Default for EventLoopOptions {
@@ -35,6 +36,7 @@ impl Default for EventLoopOptions {
         Self {
             send_online_notification: true,
             manager_context: None,
+            owner_approval: None,
         }
     }
 }
@@ -950,6 +952,30 @@ pub(super) async fn run_event_loop_with_options(
         // P0-3: Auto-delete ephemeral choice card once clicked.
         feishu_ux::cleanup_ephemeral_card_if_needed(&client, &provider, &event).await;
 
+        // Intercept Owner authorization approval/revoke/stop card callbacks
+        // BEFORE session mailbox dispatch so decisions resolve suspended turns immediately.
+        if let Some(owner_cmd) = event
+            .message
+            .as_ref()
+            .and_then(|msg| owner_approval::parse_owner_approval_command(&msg.text))
+        {
+            if !dedup_key.is_empty() {
+                dedup.record(&dedup_key);
+            }
+            owner_approval::handle_owner_approval_callback_command(
+                owner_cmd,
+                &client,
+                &provider,
+                &provider_store,
+                &event,
+                options.owner_approval.as_ref(),
+                &message_log_store,
+            )
+            .await;
+            pending_completion.complete();
+            continue;
+        }
+
         // P0-1: Intercept `/task_stop <task_id>` from Worker progress card buttons.
         if let Some(task_id) = event
             .message
@@ -1277,45 +1303,47 @@ pub(super) async fn run_event_loop_with_options(
             && !is_group_event
             && !is_doc_comment_event
         {
-            let latest_owner_open_id = provider_store
+            let latest_provider = provider_store
                 .get(&event.provider_id)
-                .map(|latest| latest.owner_open_id)
-                .unwrap_or_else(|| provider.owner_open_id.clone());
-            if let Some(owner_id) = latest_owner_open_id
-                .as_deref()
-                .map(str::trim)
-                .filter(|value| !value.is_empty())
-            {
-                let sender_id = event.source.user_id.as_deref().map(str::trim).unwrap_or("");
-                if sender_id != owner_id {
-                    info!(
-                        provider_id = %event.provider_id,
-                        event_id = %event.event_id,
-                        sender_open_id = %sender_id,
-                        owner_open_id = %owner_id,
-                        "rejecting message from non-owner user"
-                    );
-                    let log = ImMessageLog {
-                        id: uuid_short(),
-                        provider_id: event.provider_id.clone(),
-                        direction: MessageDirection::Inbound,
-                        status: MessageStatus::Rejected,
-                        timestamp: now_ms(),
-                        target_id: None,
-                        target_name: None,
-                        message_id: event.source.message_id.clone(),
-                        msg_type: event.message.as_ref().and_then(|m| m.raw_type.clone()),
-                        content_preview: event.message.as_ref().map(inbound_message_preview),
-                        content: event.message.as_ref().map(|message| message.text.clone()),
-                        trigger: Some("websocket".to_string()),
-                        error: Some(format!("rejected: sender {} is not owner", sender_id)),
-                        sender_open_id: Some(sender_id.to_string()),
-                        event_id: Some(event.event_id.clone()),
-                        reaction_added: None,
-                    };
-                    let _ = message_log_store.add(log);
-                    pending_completion.complete();
-                    continue;
+                .unwrap_or_else(|| provider.clone());
+            if latest_provider.owner_auth_enabled {
+                if let Some(owner_id) = latest_provider
+                    .owner_open_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty())
+                {
+                    let sender_id = event.source.user_id.as_deref().map(str::trim).unwrap_or("");
+                    if sender_id != owner_id {
+                        info!(
+                            provider_id = %event.provider_id,
+                            event_id = %event.event_id,
+                            sender_open_id = %sender_id,
+                            owner_open_id = %owner_id,
+                            "rejecting message from non-owner user"
+                        );
+                        let log = ImMessageLog {
+                            id: uuid_short(),
+                            provider_id: event.provider_id.clone(),
+                            direction: MessageDirection::Inbound,
+                            status: MessageStatus::Rejected,
+                            timestamp: now_ms(),
+                            target_id: None,
+                            target_name: None,
+                            message_id: event.source.message_id.clone(),
+                            msg_type: event.message.as_ref().and_then(|m| m.raw_type.clone()),
+                            content_preview: event.message.as_ref().map(inbound_message_preview),
+                            content: event.message.as_ref().map(|message| message.text.clone()),
+                            trigger: Some("websocket".to_string()),
+                            error: Some(format!("rejected: sender {} is not owner", sender_id)),
+                            sender_open_id: Some(sender_id.to_string()),
+                            event_id: Some(event.event_id.clone()),
+                            reaction_added: None,
+                        };
+                        let _ = message_log_store.add(log);
+                        pending_completion.complete();
+                        continue;
+                    }
                 }
             }
         }
@@ -1655,6 +1683,7 @@ pub(super) async fn run_event_loop_with_options(
                                 event_store: Arc::clone(&event_store),
                                 group_context_store: Arc::clone(&group_context_store),
                                 manager_context: options.manager_context.clone(),
+                                owner_approval: options.owner_approval.clone(),
                             },
                             ExternalCliChatInput {
                                 message_text: agent_message,
@@ -1834,6 +1863,7 @@ pub(super) async fn run_event_loop_with_options(
                         event_store: Arc::clone(&event_store),
                         group_context_store: Arc::clone(&group_context_store),
                         manager_context: options.manager_context.clone(),
+                        owner_approval: options.owner_approval.clone(),
                     },
                     ExternalCliChatInput {
                         message_text,
@@ -1926,6 +1956,7 @@ pub(super) async fn run_event_loop_with_options(
                         event_store: Arc::clone(&event_store),
                         group_context_store: Arc::clone(&group_context_store),
                         manager_context: options.manager_context.clone(),
+                        owner_approval: options.owner_approval.clone(),
                     },
                     ExternalCliChatInput {
                         message_text,
@@ -2173,6 +2204,7 @@ struct ExternalCliChatContext<'a> {
     event_store: &'a Arc<ImEventStore>,
     group_context_store: &'a Arc<ImGroupContextStore>,
     manager_context: Option<&'a EventLoopManagerContext>,
+    owner_approval: Option<&'a Arc<crate::im_gateway::OwnerApprovalCoordinator>>,
 }
 
 struct ExternalCliChatInput {

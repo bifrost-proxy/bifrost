@@ -1118,9 +1118,13 @@ async fn request_registered_worker_run_stop(runs_root: &Path, session_key: &str)
 }
 
 mod app_server;
+mod app_server_approval;
 pub use app_server::{
     format_user_input_answer_guide, parse_user_input_request_event, AppServerUserInputOption,
     AppServerUserInputPrompt,
+};
+pub use app_server_approval::{
+    AppServerApprovalDecision, AppServerApprovalHandler, AppServerApprovalRequest,
 };
 mod command_spec;
 mod live_guide;
@@ -1362,6 +1366,12 @@ pub fn thread_derivation_capability_for_request(
     app_server::resolved_transport(request)
         .map(|transport| thread_derivation_capability(&request.adapter, transport))
         .unwrap_or_default()
+}
+
+pub fn resolved_transport_for_request(
+    request: &ExternalCliRunRequest,
+) -> Result<ExternalCliTransport, String> {
+    app_server::resolved_transport(request)
 }
 
 pub fn resolved_transport_name_for_request(
@@ -2427,6 +2437,16 @@ impl ExternalCliRuntime {
         request: ExternalCliRunRequest,
         progress_tx: Option<mpsc::Sender<ExternalCliProgressEvent>>,
     ) -> Result<ExternalCliRunResult, String> {
+        self.run_with_progress_and_approval(request, progress_tx, None)
+            .await
+    }
+
+    pub async fn run_with_progress_and_approval(
+        &self,
+        request: ExternalCliRunRequest,
+        progress_tx: Option<mpsc::Sender<ExternalCliProgressEvent>>,
+        approval_handler: Option<AppServerApprovalHandler>,
+    ) -> Result<ExternalCliRunResult, String> {
         validate_supported_adapter(&request.adapter)?;
         if crate::worker_runtime::im_gateway::is_im_gateway_worker_process() {
             if !crate::worker_runtime::im_broker::client_configured() {
@@ -2474,7 +2494,12 @@ impl ExternalCliRuntime {
         });
 
         let result = self
-            .run_with_progress_inner(request, Some(registry_progress_tx), Some(&registry_id))
+            .run_with_progress_inner(
+                request,
+                Some(registry_progress_tx),
+                Some(&registry_id),
+                approval_handler,
+            )
             .await;
         let _ = progress_forwarder.await;
         match &result {
@@ -2513,13 +2538,18 @@ impl ExternalCliRuntime {
         request: ExternalCliRunRequest,
         progress_tx: Option<mpsc::Sender<ExternalCliProgressEvent>>,
         registry_id: Option<&str>,
+        approval_handler: Option<AppServerApprovalHandler>,
     ) -> Result<ExternalCliRunResult, String> {
         if should_run_external_cli_in_current_process() {
             if let Some(registry_id) = registry_id {
                 crate::worker_runtime::mark_worker_job_running(registry_id);
             }
             return self
-                .run_in_current_process_with_progress(request, progress_tx)
+                .run_in_current_process_with_progress_and_approval(
+                    request,
+                    progress_tx,
+                    approval_handler,
+                )
                 .await;
         }
         if crate::worker_runtime::global_worker_supervisor()
@@ -2844,6 +2874,16 @@ impl ExternalCliRuntime {
         request: ExternalCliRunRequest,
         progress_tx: Option<mpsc::Sender<ExternalCliProgressEvent>>,
     ) -> Result<ExternalCliRunResult, String> {
+        self.run_in_current_process_with_progress_and_approval(request, progress_tx, None)
+            .await
+    }
+
+    pub(crate) async fn run_in_current_process_with_progress_and_approval(
+        &self,
+        request: ExternalCliRunRequest,
+        progress_tx: Option<mpsc::Sender<ExternalCliProgressEvent>>,
+        approval_handler: Option<AppServerApprovalHandler>,
+    ) -> Result<ExternalCliRunResult, String> {
         validate_supported_adapter(&request.adapter)?;
         validate_run_request(&request)?;
         validate_work_dir(&request)?;
@@ -2915,13 +2955,14 @@ impl ExternalCliRuntime {
             command_started_at = Some(now_ms());
             let command_output = match external_cli_transport {
                 ExternalCliTransport::AppServer => {
-                    app_server::run_command(
+                    app_server::run_command_with_approval(
                         &run_id,
                         session_key_for_stop.as_deref(),
                         &request,
                         prompt.clone(),
                         stop_marker_path.clone(),
                         progress_tx,
+                        approval_handler,
                     )
                     .await?
                 }
@@ -5175,7 +5216,12 @@ fn command_snapshot(request: &ExternalCliRunRequest, spec: &CommandSpec) -> Comm
         executable: spec.executable.clone(),
         arg_count: spec.args.len(),
         arg_flags: persisted_arg_flags(&spec.args),
-        env_keys: spec.env.keys().cloned().collect(),
+        env_keys: spec
+            .env
+            .keys()
+            .filter(|k| k.as_str() != crate::im_gateway::owner_auth::OWNER_APPROVAL_TOKEN_ENV)
+            .cloned()
+            .collect(),
         work_dir: spec
             .work_dir
             .as_ref()

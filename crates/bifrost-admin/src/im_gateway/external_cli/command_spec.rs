@@ -139,6 +139,16 @@ fn append_claude_code_config_args(args: &mut Vec<String>, config: &ExternalCliAd
             generated.push(effort.to_string());
         }
     }
+    if let Some(settings_file) = config
+        .extra
+        .get("bifrostOwnerApprovalSettingsFile")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        generated.push("--settings".to_string());
+        generated.push(settings_file.to_string());
+    }
     append_repeatable_codex_pairs(&mut generated, "--add-dir", &config.add_dirs);
     insert_codex_args_before_stdin(args, generated);
 }
@@ -574,4 +584,50 @@ fn ensure_codex_last_message_arg(args: &mut Vec<String>, last_message_path: &Pat
     };
     args.insert(insert_at, last_message_path.display().to_string());
     args.insert(insert_at, "--output-last-message".to_string());
+}
+
+#[cfg(test)]
+mod owner_approval_settings_tests {
+    use super::*;
+
+    #[test]
+    fn claude_code_command_spec_emits_owner_approval_settings_flag() {
+        let mut config = ExternalCliAdapterConfig {
+            danger_full_access: Some(false),
+            ..Default::default()
+        };
+        config.extra.insert(
+            "bifrostOwnerApprovalSettingsFile".to_string(),
+            serde_json::json!("/tmp/pretooluse-hook.json"),
+        );
+        let req = ExternalCliRunRequest {
+            message: "hi".to_string(),
+            images: Vec::new(),
+            files: Vec::new(),
+            operation: "chat".to_string(),
+            params: serde_json::Value::Null,
+            provider_id: None,
+            runner_id: None,
+            session_key: None,
+            runtime: "external_cli".to_string(),
+            adapter: CLAUDE_CODE_ADAPTER.to_string(),
+            work_dir: None,
+            instructions: None,
+            adapter_config: config,
+            allow_work_dirs: Vec::new(),
+            inject_bifrost_tools: false,
+            skill_paths: Vec::new(),
+        };
+        let spec = build_command_spec(&req, Path::new("/tmp/last.md")).unwrap();
+        let idx = spec
+            .args
+            .iter()
+            .position(|a| a == "--settings")
+            .expect("--settings flag");
+        assert_eq!(spec.args[idx + 1], "/tmp/pretooluse-hook.json");
+        assert!(!spec
+            .args
+            .iter()
+            .any(|a| a == "--dangerously-skip-permissions"));
+    }
 }

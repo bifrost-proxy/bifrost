@@ -288,21 +288,30 @@ pub fn parse_batch_steps(raw: &str, domain: &str) -> Result<Value> {
 pub fn build_computer_remote_args(action: &RemoteComputerAction) -> (String, Value) {
     use RemoteComputerAction as A;
     match action {
-        A::Status => ("status".into(), json!({})),
+        A::Status { verbose } => {
+            let mut payload = json!({});
+            if *verbose {
+                payload["verbose"] = json!(true);
+            }
+            ("status".into(), payload)
+        }
         A::Apps { include_installed } => (
             "apps".into(),
             json!({ "include_installed": include_installed }),
         ),
         A::Windows { app } => ("windows".into(), json!({ "app": app })),
-        A::State(a) => (
-            "state".into(),
-            json!({
+        A::State(a) => {
+            let mut payload = json!({
                 "app": a.app, "pid": a.pid, "disable_diff": a.disable_diff,
                 "include_screenshot": a.include_screenshot, "window_id": a.window_id,
                 "query": a.query, "max_depth": a.max_depth, "max_nodes": a.max_nodes,
                 "include_document_text": a.include_document_text,
-            }),
-        ),
+            });
+            if a.include_snapshot {
+                payload["include_snapshot"] = json!(true);
+            }
+            ("state".into(), payload)
+        }
         A::Screenshot(a) => {
             let inferred_format = a.format.clone().or_else(|| {
                 a.output
@@ -447,7 +456,13 @@ pub fn build_browser_remote_args(
 ) -> Result<(String, Value)> {
     use RemoteBrowserAction as B;
     let (op, mut payload) = match action {
-        B::Status => ("status".into(), json!({})),
+        B::Status { verbose } => {
+            let mut payload = json!({});
+            if *verbose {
+                payload["verbose"] = json!(true);
+            }
+            ("status".into(), payload)
+        }
         B::Launch { url } => ("launch".into(), json!({ "url": url })),
         B::Tabs { claimed_only } => ("tabs".into(), json!({ "claimed_only": claimed_only })),
         B::Profiles => ("profiles".into(), json!({})),
@@ -492,20 +507,26 @@ pub fn build_browser_remote_args(
                 "tab_id": a.tab_id,
             }),
         ),
-        B::State(a) => (
-            "state".into(),
-            json!({
+        B::State(a) => {
+            let mut payload = json!({
                 "tab_id": a.tab_id, "disable_diff": a.disable_diff, "include_screenshot": a.include_screenshot,
                 "query": a.query, "max_depth": a.max_depth, "max_nodes": a.max_nodes,
-            }),
-        ),
-        B::ExtractContent(a) => (
-            "extract_content".into(),
-            json!({
+            });
+            if a.include_snapshot {
+                payload["include_snapshot"] = json!(true);
+            }
+            ("state".into(), payload)
+        }
+        B::ExtractContent(a) => {
+            let mut p = json!({
                 "selector": a.selector, "max_chars": a.max_chars,
                 "full_page": a.full_page, "tab_id": a.tab_id,
-            }),
-        ),
+            });
+            if let Some(fmt) = a.format.as_deref() {
+                p["format"] = json!(fmt);
+            }
+            ("extract_content".into(), p)
+        }
         B::Downloads(a) => (
             "downloads".into(),
             json!({ "download_dir": a.download_dir, "wait_ms": a.wait_ms, "tab_id": a.tab_id }),
@@ -514,7 +535,7 @@ pub fn build_browser_remote_args(
             "cookies".into(),
             json!({
                 "action": a.action, "name": a.name, "value": a.value,
-                "url": a.url, "domain": a.domain, "tab_id": a.tab_id,
+                "url": a.url, "domain": a.domain, "all": a.all, "tab_id": a.tab_id,
             }),
         ),
         B::Storage(a) => (
@@ -601,15 +622,16 @@ pub fn build_browser_remote_args(
             key,
             tab_id,
             element_index,
+            selector,
         } => (
             "press_key".into(),
-            json!({ "key": key, "tab_id": tab_id, "element_index": element_index }),
+            json!({ "key": key, "tab_id": tab_id, "element_index": element_index, "selector": selector }),
         ),
         B::Scroll(a) => (
             "scroll".into(),
             json!({
                 "direction": a.direction, "amount": a.amount, "tab_id": a.tab_id,
-                "element_index": a.element_index, "x": a.x, "y": a.y,
+                "element_index": a.element_index, "selector": a.selector, "x": a.x, "y": a.y,
             }),
         ),
         B::Eval { expression, tab_id } => (
@@ -691,10 +713,43 @@ pub(crate) fn build_repl_remote_args_with_reader<R: std::io::Read>(
     if let Some(src) = code {
         payload["code"] = json!(src);
     }
+    if args.include_docs {
+        payload["include_docs"] = json!(true);
+    }
     if let Some(ep) = args.endpoint.as_deref() {
         payload["endpoint"] = json!(ep);
     }
     Ok(("repl".into(), payload))
+}
+
+fn map_automation_err(err: bifrost_automation::config::AutomationError) -> BifrostError {
+    BifrostError::Config(err.to_structured().to_compact_json())
+}
+
+fn batch_failure_error(domain: &str, result: &Value) -> Option<BifrostError> {
+    if result.get("ok").and_then(Value::as_bool) != Some(false) {
+        return None;
+    }
+    let completed = result.get("completed").and_then(Value::as_u64).unwrap_or(0);
+    let total = result.get("total").and_then(Value::as_u64).unwrap_or(0);
+    let failed_index = result.get("failed_index").and_then(Value::as_u64);
+    let err = bifrost_automation::error::StructuredAutomationError::new(
+        "BATCH_PARTIAL_FAILURE",
+        domain,
+        true,
+        format!("{domain} batch failed ({completed}/{total} steps succeeded)"),
+        Some(
+            "Inspect stdout `results` and `skipped_indices` to resume from the failed step."
+                .to_string(),
+        ),
+        Some(json!({
+            "completed": completed,
+            "total": total,
+            "failed_index": failed_index,
+            "skipped_indices": result.get("skipped_indices").cloned().unwrap_or_else(|| json!([])),
+        })),
+    );
+    Some(BifrostError::Config(err.to_compact_json()))
 }
 
 pub async fn handle_local_repl(args: &RemoteReplArgs) -> Result<()> {
@@ -718,13 +773,13 @@ pub(crate) async fn execute_local_repl_in(data_dir: &Path, args: &RemoteReplArgs
         return client
             .execute_repl(&payload)
             .await
-            .map_err(|e| BifrostError::Config(e.to_string()));
+            .map_err(map_automation_err);
     }
 
     let mgr = AutomationManager::new(data_dir.to_path_buf(), None);
     mgr.execute_repl(&payload, AutomationScope::Control, AutomationScope::Control)
         .await
-        .map_err(|e| BifrostError::Config(e.to_string()))
+        .map_err(map_automation_err)
 }
 
 pub async fn handle_local_repl_in(data_dir: &Path, args: &RemoteReplArgs) -> Result<()> {
@@ -766,14 +821,14 @@ pub(crate) async fn execute_local_computer_in(
         client
             .execute_computer(&op, &payload)
             .await
-            .map_err(|e| BifrostError::Config(e.to_string()))?
+            .map_err(map_automation_err)?
     } else {
         let mgr = AutomationManager::new(data_dir.to_path_buf(), None);
         mgr.execute_computer(&op, &payload, AutomationScope::Control)
-            .map_err(|e| BifrostError::Config(e.to_string()))?
+            .map_err(map_automation_err)?
     };
 
-    if matches!(args.action, RemoteComputerAction::Status) {
+    if matches!(args.action, RemoteComputerAction::Status { verbose: true }) {
         if let Some(obj) = result.as_object_mut() {
             obj.insert(
                 "local_agents".to_string(),
@@ -798,6 +853,11 @@ pub async fn handle_local_computer_in(data_dir: &Path, args: &RemoteComputerArgs
         serde_json::to_string_pretty(&result)
             .map_err(|e| BifrostError::Config(format!("format json: {e}")))?
     );
+    if matches!(args.action, RemoteComputerAction::Batch(_)) {
+        if let Some(err) = batch_failure_error("computer_use", &result) {
+            return Err(err);
+        }
+    }
     Ok(())
 }
 
@@ -816,15 +876,15 @@ pub(crate) async fn execute_local_browser_in(
         client
             .execute_browser(&op, &payload)
             .await
-            .map_err(|e| BifrostError::Config(e.to_string()))?
+            .map_err(map_automation_err)?
     } else {
         let mgr = AutomationManager::new(data_dir.to_path_buf(), None);
         mgr.execute_browser(&op, &payload, AutomationScope::Control)
             .await
-            .map_err(|e| BifrostError::Config(e.to_string()))?
+            .map_err(map_automation_err)?
     };
 
-    if matches!(args.action, RemoteBrowserAction::Status) {
+    if matches!(args.action, RemoteBrowserAction::Status { verbose: true }) {
         if let Some(obj) = result.as_object_mut() {
             obj.insert(
                 "local_agents".to_string(),
@@ -844,6 +904,11 @@ pub async fn handle_local_browser_in(data_dir: &Path, args: &RemoteBrowserArgs) 
         serde_json::to_string_pretty(&result)
             .map_err(|e| BifrostError::Config(format!("format json: {e}")))?
     );
+    if matches!(args.action, RemoteBrowserAction::Batch(_)) {
+        if let Some(err) = batch_failure_error("browser_use", &result) {
+            return Err(err);
+        }
+    }
     Ok(())
 }
 

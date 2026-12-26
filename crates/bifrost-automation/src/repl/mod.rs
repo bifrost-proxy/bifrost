@@ -1,8 +1,14 @@
 pub mod docs;
+mod rewrite;
 #[cfg(test)]
 mod tests;
 
 pub use docs::render_repl_docs;
+use rewrite::code_contains_await;
+#[cfg(test)]
+pub(crate) use rewrite::rewrite_top_level_lexical_declarations;
+#[cfg(not(test))]
+use rewrite::rewrite_top_level_lexical_declarations;
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -111,7 +117,9 @@ struct EvalContextState {
     browser_scope: AutomationScope,
     default_endpoint: Option<String>,
     logs: Vec<String>,
+    dropped_logs: usize,
     images: Vec<ReplImage>,
+    dropped_images: usize,
     deadline_epoch_ms: u64,
 }
 
@@ -122,7 +130,9 @@ impl Default for EvalContextState {
             browser_scope: AutomationScope::None,
             default_endpoint: None,
             logs: Vec::new(),
+            dropped_logs: 0,
             images: Vec::new(),
+            dropped_images: 0,
             deadline_epoch_ms: 0,
         }
     }
@@ -140,7 +150,9 @@ struct ReplEvalRequest {
 struct ReplEvalOutcome {
     value: Value,
     logs: Vec<String>,
+    dropped_logs: usize,
     images: Vec<ReplImage>,
+    dropped_images: usize,
     duration_ms: u64,
 }
 
@@ -308,7 +320,7 @@ impl ReplManager {
 
         if let Some(code_str) = code {
             self.services.abort_switch.check()?;
-            let (tx, is_first_call) = self.acquire_session(&session_id, reset, tokio_handle)?;
+            let (tx, _is_first_call) = self.acquire_session(&session_id, reset, tokio_handle)?;
             let (reply_tx, reply_rx) = oneshot::channel();
             let req = ReplEvalRequest {
                 code: code_str,
@@ -328,7 +340,7 @@ impl ReplManager {
             })??;
             let eval_count = self.record_eval_completed(&session_id);
 
-            let want_docs = include_docs_opt.unwrap_or(is_first_call) || docs_topic.is_some();
+            let want_docs = include_docs_opt.unwrap_or(false) || docs_topic.is_some();
             let mut resp = json!({
                 "session_id": session_id,
                 "eval_count": eval_count,
@@ -337,6 +349,13 @@ impl ReplManager {
                 "images": outcome.images,
                 "duration_ms": outcome.duration_ms,
             });
+            if outcome.dropped_logs > 0 {
+                resp["logs_truncated"] = json!(true);
+                resp["dropped_logs"] = json!(outcome.dropped_logs);
+            }
+            if outcome.dropped_images > 0 {
+                resp["images_dropped"] = json!(outcome.dropped_images);
+            }
             if want_docs {
                 resp["api_docs"] = json!(render_repl_docs(
                     docs_topic.as_deref(),
@@ -348,23 +367,16 @@ impl ReplManager {
         }
 
         // No code provided: handle `reset: true` and/or `docs_topic: Some(...)`.
-        let is_first_call = if reset {
-            let (_, first) = self.acquire_session(&session_id, true, tokio_handle)?;
-            first
-        } else {
-            let sessions = self.sessions.lock();
-            sessions
-                .get(&session_id)
-                .map(|h| h.eval_count == 0)
-                .unwrap_or(true)
-        };
+        if reset {
+            let _ = self.acquire_session(&session_id, true, tokio_handle)?;
+        }
         let eval_count = self
             .sessions
             .lock()
             .get(&session_id)
             .map(|h| h.eval_count)
             .unwrap_or(0);
-        let want_docs = include_docs_opt.unwrap_or(is_first_call) || docs_topic.is_some();
+        let want_docs = include_docs_opt.unwrap_or(false) || docs_topic.is_some();
         let mut resp = json!({
             "session_id": session_id,
             "eval_count": eval_count,
@@ -682,6 +694,7 @@ fn install_host_bindings<'js>(
         let func = Function::new(ctx.clone(), move |level: String, msg: String| {
             let mut state = st.borrow_mut();
             if state.logs.len() >= MAX_LOGS_PER_EVAL {
+                state.dropped_logs = state.dropped_logs.saturating_add(1);
                 return;
             }
             let truncated = truncate_chars(&msg, MAX_LOG_LINE_CHARS);
@@ -703,7 +716,11 @@ fn install_host_bindings<'js>(
         let st = eval_state.clone();
         let func = Function::new(ctx.clone(), move |mime: String, b64: String| -> bool {
             let mut state = st.borrow_mut();
-            if b64.trim().is_empty() || state.images.len() >= MAX_IMAGES_PER_EVAL {
+            if b64.trim().is_empty() {
+                return false;
+            }
+            if state.images.len() >= MAX_IMAGES_PER_EVAL {
+                state.dropped_images = state.dropped_images.saturating_add(1);
                 return false;
             }
             let mime_type = if mime.trim().is_empty() {
@@ -752,8 +769,45 @@ fn install_host_bindings<'js>(
 
 struct JsEvalFailure {
     kind: Option<String>,
+    error_code: Option<String>,
+    hint: Option<String>,
+    details: Option<Value>,
+    stack: Option<String>,
     message: String,
     is_syntax_error: bool,
+}
+
+fn attach_repl_diag_details(
+    base: Option<Value>,
+    stack: Option<&str>,
+    logs: &[String],
+    images_count: usize,
+    duration_ms: u64,
+) -> Option<Value> {
+    let mut map = match base {
+        Some(Value::Object(m)) => m,
+        _ => serde_json::Map::new(),
+    };
+    if let Some(st) = stack.map(str::trim).filter(|s| !s.is_empty()) {
+        map.insert("stack".to_string(), json!(st));
+    }
+    if !logs.is_empty() {
+        const MAX_FAILURE_LOGS: usize = 10;
+        let skip = logs.len().saturating_sub(MAX_FAILURE_LOGS);
+        let tail: Vec<String> = logs[skip..]
+            .iter()
+            .map(|l| truncate_chars(l, 200))
+            .collect();
+        map.insert("logs".to_string(), json!(tail));
+        if skip > 0 {
+            map.insert("logs_omitted".to_string(), json!(skip));
+        }
+    }
+    if images_count > 0 {
+        map.insert("images_emitted".to_string(), json!(images_count));
+    }
+    map.insert("duration_ms".to_string(), json!(duration_ms));
+    Some(Value::Object(map))
 }
 
 fn execute_eval_in_context(
@@ -774,7 +828,9 @@ fn execute_eval_in_context(
         st.browser_scope = req.browser_scope;
         st.default_endpoint = req.default_endpoint.clone();
         st.logs.clear();
+        st.dropped_logs = 0;
         st.images.clear();
+        st.dropped_images = 0;
         st.deadline_epoch_ms = deadline_ms;
     }
 
@@ -782,25 +838,45 @@ fn execute_eval_in_context(
     let eval_res = context.with(|ctx| eval_user_code(&ctx, &req.code));
     interrupt.disarm();
 
-    let (logs, mut images) = {
+    let (logs, dropped_logs, mut images, dropped_images) = {
         let mut st = eval_state.borrow_mut();
         st.deadline_epoch_ms = 0;
-        (std::mem::take(&mut st.logs), std::mem::take(&mut st.images))
+        (
+            std::mem::take(&mut st.logs),
+            st.dropped_logs,
+            std::mem::take(&mut st.images),
+            st.dropped_images,
+        )
     };
+    let duration_ms = started.elapsed().as_millis() as u64;
 
     if interrupt.aborted.load(Ordering::SeqCst) || abort_switch.is_aborted() {
         let reason = abort_switch
             .status()
             .reason
             .unwrap_or_else(|| "stopped by local user".to_string());
-        return Err(AutomationError::Aborted(reason));
+        if logs.is_empty() && images.is_empty() {
+            return Err(AutomationError::Aborted(reason));
+        }
+        return Err(AutomationError::coded(
+            "ABORTED",
+            "aborted",
+            reason,
+            "Reset the emergency kill-switch via `computer abort --reset` before retrying.",
+            false,
+            attach_repl_diag_details(None, None, &logs, images.len(), duration_ms),
+        ));
     }
 
     if interrupt.timed_out.load(Ordering::SeqCst) {
-        return Err(AutomationError::ComputerUse(format!(
-            "repl execution timed out after {}ms",
-            req.timeout_ms
-        )));
+        return Err(AutomationError::coded(
+            "REPL_TIMEOUT",
+            "timeout",
+            format!("repl execution timed out after {}ms", req.timeout_ms),
+            "Reduce loop/wait work or pass a larger `timeout_ms` (up to 120000).",
+            true,
+            attach_repl_diag_details(None, None, &logs, images.len(), duration_ms),
+        ));
     }
 
     match eval_res {
@@ -809,63 +885,95 @@ fn execute_eval_in_context(
             Ok(ReplEvalOutcome {
                 value,
                 logs,
+                dropped_logs,
                 images,
-                duration_ms: started.elapsed().as_millis() as u64,
+                dropped_images,
+                duration_ms,
             })
         }
         Err(failure) => {
             warn!(kind = ?failure.kind, error = %failure.message, "REPL eval failed");
-            Err(map_js_failure_to_automation_error(failure))
+            Err(map_js_failure_to_automation_error(
+                *failure,
+                &logs,
+                images.len(),
+                duration_ms,
+            ))
         }
     }
 }
 
-fn eval_user_code<'js>(ctx: &Ctx<'js>, code: &str) -> std::result::Result<Value, JsEvalFailure> {
+type JsEvalResult<T> = std::result::Result<T, Box<JsEvalFailure>>;
+
+fn eval_user_code<'js>(ctx: &Ctx<'js>, code: &str) -> JsEvalResult<Value> {
+    let prepared = rewrite_top_level_lexical_declarations(code);
     let mut sync_opts = EvalOptions::default();
     sync_opts.strict = false;
 
     let first_attempt: std::result::Result<JsValue<'js>, QjsError> =
-        ctx.eval_with_options(code, sync_opts);
+        ctx.eval_with_options(prepared.as_str(), sync_opts);
 
     let final_val = match first_attempt {
         Ok(val) => resolve_maybe_promise(ctx, val)?,
         Err(QjsError::Exception) => {
             let failure = extract_js_exception(ctx).unwrap_or(JsEvalFailure {
                 kind: None,
+                error_code: None,
+                hint: None,
+                details: None,
+                stack: None,
                 message: "JavaScript exception".to_string(),
                 is_syntax_error: false,
             });
-            if failure.is_syntax_error && code_contains_await(code) {
-                eval_top_level_await(ctx, code)?
+            if failure.is_syntax_error && code_contains_await(&prepared) {
+                eval_top_level_await(ctx, &prepared)
+                    .map_err(|f| Box::new(annotate_redeclaration_hint(*f)))?
             } else {
-                return Err(failure);
+                return Err(Box::new(annotate_redeclaration_hint(failure)));
             }
         }
         Err(e) => {
-            return Err(JsEvalFailure {
+            return Err(Box::new(JsEvalFailure {
                 kind: None,
+                error_code: None,
+                hint: None,
+                details: None,
+                stack: None,
                 message: e.to_string(),
                 is_syntax_error: false,
-            });
+            }));
         }
     };
 
     js_value_to_json(ctx, final_val)
 }
 
-fn eval_top_level_await<'js>(
-    ctx: &Ctx<'js>,
-    code: &str,
-) -> std::result::Result<JsValue<'js>, JsEvalFailure> {
+fn annotate_redeclaration_hint(mut failure: JsEvalFailure) -> JsEvalFailure {
+    if failure.is_syntax_error
+        && failure
+            .message
+            .to_ascii_lowercase()
+            .contains("redeclaration")
+    {
+        let hint = "persistent REPL sessions retain bindings across turns; reuse the existing binding, wrap temporary declarations in `{ ... }`, or pass `reset: true` to clear the session.";
+        failure.message.push_str(&format!(" (Hint: {hint})"));
+        failure.hint = Some(hint.to_string());
+    }
+    failure
+}
+
+fn eval_top_level_await<'js>(ctx: &Ctx<'js>, code: &str) -> JsEvalResult<JsValue<'js>> {
     let mut async_opts = EvalOptions::default();
     async_opts.strict = false;
     async_opts.promise = true;
 
     let promise: Promise<'js> = ctx
         .eval_with_options(code, async_opts)
-        .map_err(|e| qjs_err_to_failure(ctx, e))?;
+        .map_err(|e| Box::new(qjs_err_to_failure(ctx, e)))?;
 
-    let resolved: JsValue<'js> = promise.finish().map_err(|e| qjs_err_to_failure(ctx, e))?;
+    let resolved: JsValue<'js> = promise
+        .finish()
+        .map_err(|e| Box::new(qjs_err_to_failure(ctx, e)))?;
 
     // QuickJS JS_EVAL_FLAG_ASYNC resolves global scripts to `{ value: <completion> }`.
     if let Some(obj) = resolved.as_object() {
@@ -879,12 +987,11 @@ fn eval_top_level_await<'js>(
     resolve_maybe_promise(ctx, resolved)
 }
 
-fn resolve_maybe_promise<'js>(
-    ctx: &Ctx<'js>,
-    val: JsValue<'js>,
-) -> std::result::Result<JsValue<'js>, JsEvalFailure> {
+fn resolve_maybe_promise<'js>(ctx: &Ctx<'js>, val: JsValue<'js>) -> JsEvalResult<JsValue<'js>> {
     if let Some(promise) = val.as_promise().cloned() {
-        let resolved: JsValue<'js> = promise.finish().map_err(|e| qjs_err_to_failure(ctx, e))?;
+        let resolved: JsValue<'js> = promise
+            .finish()
+            .map_err(|e| Box::new(qjs_err_to_failure(ctx, e)))?;
         return Ok(resolved);
     }
 
@@ -896,20 +1003,47 @@ fn qjs_err_to_failure(ctx: &Ctx<'_>, err: QjsError) -> JsEvalFailure {
     match err {
         QjsError::Exception => extract_js_exception(ctx).unwrap_or(JsEvalFailure {
             kind: None,
+            error_code: None,
+            hint: None,
+            details: None,
+            stack: None,
             message: "JavaScript exception".to_string(),
             is_syntax_error: false,
         }),
         QjsError::WouldBlock => JsEvalFailure {
             kind: None,
+            error_code: Some("REPL_RUNTIME_ERROR".to_string()),
+            hint: Some("Ensure async promises resolve before returning.".to_string()),
+            details: None,
+            stack: None,
             message: "promise remained pending without settling".to_string(),
             is_syntax_error: false,
         },
         other => JsEvalFailure {
             kind: None,
+            error_code: None,
+            hint: None,
+            details: None,
+            stack: None,
             message: other.to_string(),
             is_syntax_error: false,
         },
     }
+}
+
+fn filter_repl_stack(raw_stack: &str) -> Option<String> {
+    let lines: Vec<&str> = raw_stack
+        .lines()
+        .map(str::trim)
+        .filter(|l| {
+            !l.is_empty()
+                && !l.contains("unwrapHost")
+                && !l.contains("computerCall")
+                && !l.contains("browserCall")
+        })
+        .take(5)
+        .collect();
+    (!lines.is_empty()).then(|| lines.join("\n"))
 }
 
 fn extract_js_exception(ctx: &Ctx<'_>) -> Option<JsEvalFailure> {
@@ -921,18 +1055,40 @@ fn extract_js_exception(ctx: &Ctx<'_>) -> Option<JsEvalFailure> {
         let name = obj.get::<_, String>("name").ok().unwrap_or_default();
         let msg = obj.get::<_, String>("message").ok().unwrap_or_default();
         let code = obj.get::<_, String>("code").ok().filter(|s| !s.is_empty());
+        let error_code = obj
+            .get::<_, String>("error_code")
+            .ok()
+            .filter(|s| !s.is_empty());
+        let hint = obj.get::<_, String>("hint").ok().filter(|s| !s.is_empty());
+        let details = obj
+            .get::<_, JsValue<'_>>("details")
+            .ok()
+            .filter(|v| !v.is_undefined() && !v.is_null())
+            .and_then(|v| ctx.json_stringify(v).ok().flatten())
+            .and_then(|s| s.to_string().ok())
+            .and_then(|raw| serde_json::from_str::<Value>(&raw).ok());
+        let stack = obj
+            .get::<_, String>("stack")
+            .ok()
+            .and_then(|s| filter_repl_stack(&s));
         let is_syntax_error = name == "SyntaxError";
         let message = if !name.is_empty() && !msg.is_empty() {
             format!("{name}: {msg}")
         } else if !msg.is_empty() {
             msg
         } else if let Ok(Some(json_str)) = ctx.json_stringify(exc.clone()) {
-            json_str.to_string().unwrap_or_else(|_| format!("{exc:?}"))
+            json_str
+                .to_string()
+                .unwrap_or_else(|_| "JavaScript exception".to_string())
         } else {
-            format!("{exc:?}")
+            "JavaScript exception".to_string()
         };
         return Some(JsEvalFailure {
             kind: code,
+            error_code,
+            hint,
+            details,
+            stack,
             message,
             is_syntax_error,
         });
@@ -943,15 +1099,16 @@ fn extract_js_exception(ctx: &Ctx<'_>) -> Option<JsEvalFailure> {
         .unwrap_or_else(|| "JavaScript exception".to_string());
     Some(JsEvalFailure {
         kind: None,
+        error_code: None,
+        hint: None,
+        details: None,
+        stack: None,
         message,
         is_syntax_error: false,
     })
 }
 
-fn js_value_to_json<'js>(
-    ctx: &Ctx<'js>,
-    val: JsValue<'js>,
-) -> std::result::Result<Value, JsEvalFailure> {
+fn js_value_to_json<'js>(ctx: &Ctx<'js>, val: JsValue<'js>) -> JsEvalResult<Value> {
     if val.is_undefined() || val.is_null() {
         return Ok(Value::Null);
     }
@@ -970,49 +1127,37 @@ fn js_value_to_json<'js>(
         return s
             .to_string()
             .map(Value::String)
-            .map_err(|e| qjs_err_to_failure(ctx, e));
+            .map_err(|e| Box::new(qjs_err_to_failure(ctx, e)));
     }
     match ctx.json_stringify(val.clone()) {
         Ok(Some(json_str)) => {
             let raw = json_str
                 .to_string()
-                .map_err(|e| qjs_err_to_failure(ctx, e))?;
-            serde_json::from_str(&raw).map_err(|e| JsEvalFailure {
-                kind: None,
-                message: format!("serialize repl result failed: {e}"),
-                is_syntax_error: false,
+                .map_err(|e| Box::new(qjs_err_to_failure(ctx, e)))?;
+            serde_json::from_str(&raw).map_err(|e| {
+                Box::new(JsEvalFailure {
+                    kind: None,
+                    error_code: Some("JSON_ERROR".to_string()),
+                    hint: Some("Return JSON-serializable values from the REPL script.".to_string()),
+                    details: None,
+                    stack: None,
+                    message: format!("serialize repl result failed: {e}"),
+                    is_syntax_error: false,
+                })
             })
         }
         Ok(None) => Ok(Value::Null),
         Err(_) => {
-            // Circular object or BigInt: fall back to string representation.
+            // Circular object or BigInt: fall back to JS String(val) rather than Rust Debug.
             let _ = ctx.catch();
-            Ok(Value::String(format!("{val:?}")))
+            let js_str = ctx
+                .globals()
+                .get::<_, Function<'js>>("String")
+                .and_then(|f| f.call::<_, String>((val,)))
+                .unwrap_or_else(|_| "[Unserializable JS value]".to_string());
+            Ok(Value::String(js_str))
         }
     }
-}
-
-fn code_contains_await(code: &str) -> bool {
-    let bytes = code.as_bytes();
-    let needle = b"await";
-    if bytes.len() < needle.len() {
-        return false;
-    }
-    for i in 0..=(bytes.len() - needle.len()) {
-        if &bytes[i..i + needle.len()] == needle {
-            let prev_ok = i == 0 || !is_js_ident_byte(bytes[i - 1]);
-            let next_ok =
-                i + needle.len() == bytes.len() || !is_js_ident_byte(bytes[i + needle.len()]);
-            if prev_ok && next_ok {
-                return true;
-            }
-        }
-    }
-    false
-}
-
-fn is_js_ident_byte(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || b == b'_' || b == b'$'
 }
 
 fn lift_screenshot_from_value(value: &mut Value, images: &mut Vec<ReplImage>) {
@@ -1090,6 +1235,7 @@ fn host_err_json(kind: &str, message: &str) -> String {
 }
 
 fn automation_err_to_host_json(err: &AutomationError) -> String {
+    let structured = err.to_structured();
     let kind = match err {
         AutomationError::PolicyDenied(_) => "policy_denied",
         AutomationError::PermissionDenied(_) => "permission_denied",
@@ -1098,14 +1244,57 @@ fn automation_err_to_host_json(err: &AutomationError) -> String {
         AutomationError::BrowserCdp(_) => "browser_cdp",
         AutomationError::Unsupported(_) => "unsupported",
         AutomationError::NotFound(_) => "not_found",
+        AutomationError::Structured(_) => structured.kind.as_str(),
         AutomationError::ComputerUse(_) | AutomationError::Io(_) | AutomationError::Json(_) => {
             "execution_error"
         }
     };
-    host_err_json(kind, &err.to_string())
+    json!({
+        "__bifrost_err": structured.message,
+        "__bifrost_err_kind": kind,
+        "__bifrost_err_code": structured.error_code,
+        "__bifrost_err_hint": structured.hint,
+        "__bifrost_err_details": structured.details,
+    })
+    .to_string()
 }
 
-fn map_js_failure_to_automation_error(failure: JsEvalFailure) -> AutomationError {
+fn map_js_failure_to_automation_error(
+    failure: JsEvalFailure,
+    logs: &[String],
+    images_count: usize,
+    duration_ms: u64,
+) -> AutomationError {
+    let details = attach_repl_diag_details(
+        failure.details,
+        failure.stack.as_deref(),
+        logs,
+        images_count,
+        duration_ms,
+    );
+    if let Some(code) = failure.error_code {
+        let kind = failure
+            .kind
+            .unwrap_or_else(|| "execution_error".to_string());
+        let hint = failure.hint.unwrap_or_else(|| {
+            "Inspect `details.logs` / `details.stack` or wrap host calls in `try/catch`."
+                .to_string()
+        });
+        return AutomationError::coded(code, kind, failure.message, hint, false, details);
+    }
+    if failure.is_syntax_error {
+        let hint = failure
+            .hint
+            .unwrap_or_else(|| "Fix the JavaScript syntax error and retry.".to_string());
+        return AutomationError::coded(
+            "REPL_SYNTAX_ERROR",
+            "invalid_argument",
+            failure.message,
+            hint,
+            false,
+            details,
+        );
+    }
     match failure.kind.as_deref() {
         Some("policy_denied") => AutomationError::PolicyDenied(failure.message),
         Some("permission_denied") => AutomationError::PermissionDenied(failure.message),
@@ -1114,7 +1303,16 @@ fn map_js_failure_to_automation_error(failure: JsEvalFailure) -> AutomationError
         Some("browser_cdp") => AutomationError::BrowserCdp(failure.message),
         Some("unsupported") => AutomationError::Unsupported(failure.message),
         Some("not_found") => AutomationError::NotFound(failure.message),
-        _ => AutomationError::ComputerUse(failure.message),
+        _ => AutomationError::coded(
+            "REPL_RUNTIME_ERROR",
+            "repl_runtime",
+            failure.message,
+            failure.hint.unwrap_or_else(|| {
+                "Inspect `details.stack` and `details.logs` to fix the script error.".to_string()
+            }),
+            false,
+            details,
+        ),
     }
 }
 

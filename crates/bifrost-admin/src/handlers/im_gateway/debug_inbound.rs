@@ -498,6 +498,7 @@ fn ensure_mock_event_sink(
         manager_store: Arc::clone(&service.manager_store),
         service: Some(Arc::clone(service)),
     };
+    let owner_approval = Arc::clone(&service.owner_approval_coordinator);
     tokio::spawn(async move {
         run_event_loop_with_options(
             rx,
@@ -521,6 +522,7 @@ fn ensure_mock_event_sink(
             EventLoopOptions {
                 send_online_notification: false,
                 manager_context: Some(manager_context),
+                owner_approval: Some(owner_approval),
             },
         )
         .await;
@@ -568,6 +570,7 @@ mod tests {
             app_id: Some("app".to_string()),
             secret_ref: Some("secret".to_string()),
             owner_open_id: None,
+            owner_auth_enabled: true,
             event_connection_enabled: true,
             event_types: Vec::new(),
             agent_config: None,

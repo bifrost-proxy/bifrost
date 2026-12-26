@@ -263,6 +263,7 @@ impl ComputerBackend for CovMockBackend {
                     "e3",
                 ),
             ],
+            ..Default::default()
         })
     }
     fn screenshot(
@@ -293,6 +294,7 @@ impl ComputerBackend for CovMockBackend {
             display_index: None,
             app: Some("Notes".into()),
             coordinate_space: Some("image".into()),
+            ..ScreenshotOutput::default()
         })
     }
     fn screenshot_with_display(
@@ -635,10 +637,25 @@ fn windows_filtering_state_diff_screenshot_and_approvals_branches() {
     // then disable_diff: true.
     let s1 = obs(&svc, "state", json!({"pid": 100}), &cfg).unwrap();
     assert_eq!(s1["is_diff"], false);
-    assert!(s1["screenshot"].is_null());
+    assert!(s1.get("snapshot").is_none());
+    assert!(s1.get("screenshot").is_none());
 
     let s2 = obs(&svc, "state", json!({"pid": 100, "query": "   "}), &cfg).unwrap();
     assert_eq!(s2["is_diff"], true);
+    assert!(
+        s2.get("snapshot").is_none(),
+        "diff state must omit bulky snapshot by default"
+    );
+
+    let s2_explicit = obs(
+        &svc,
+        "state",
+        json!({"pid": 100, "include_snapshot": true}),
+        &cfg,
+    )
+    .unwrap();
+    assert_eq!(s2_explicit["is_diff"], true);
+    assert!(s2_explicit.get("snapshot").is_some());
 
     let s3 = obs(
         &svc,
@@ -758,7 +775,7 @@ fn click_set_value_actions_select_text_and_unknown_command_branches() {
         ("r", "right", 1),
         ("middle", "middle", 1),
         ("m", "middle", 2),
-        ("other", "left", 5),
+        ("l", "left", 5),
     ] {
         let res = ctrl(
             &svc,
@@ -770,6 +787,15 @@ fn click_set_value_actions_select_text_and_unknown_command_branches() {
         assert_eq!(res["clicked"]["button"], expected_btn);
         assert_eq!(res["clicked"]["click_count"], count.min(3));
     }
+    assert!(matches!(
+        ctrl(
+            &svc,
+            "click",
+            json!({"x": 100, "y": 100, "button": "other"}),
+            &cfg
+        ),
+        Err(AutomationError::InvalidArgument(_))
+    ));
 
     // Populate AX state with bounds=None to test no-bounds error paths on click & set_value fallback.
     *mock.include_bounds.write() = false;
@@ -986,10 +1012,12 @@ fn p0_p1_launch_window_manage_displays_smart_coords_scroll_move_approvals_and_ad
     let svc = ComputerService::with_approvals(mock.clone(), abort.clone(), approvals);
     let mut cfg = fast_cfg();
 
-    // Status exposes displays and approvals snapshot.
+    // Compact status omits empty approvals; verbose status includes full approvals snapshot.
     let st = obs(&svc, "status", json!({}), &cfg).unwrap();
     assert_eq!(st["displays"].as_array().unwrap().len(), 2);
-    assert_eq!(st["approvals"]["always"], json!([]));
+    assert!(st.get("approvals").is_none());
+    let st_verbose = obs(&svc, "status", json!({"verbose": true}), &cfg).unwrap();
+    assert_eq!(st_verbose["approvals"]["always"], json!([]));
 
     // launch_app: validation, policy enforcement, and success.
     assert!(matches!(

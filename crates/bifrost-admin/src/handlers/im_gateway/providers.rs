@@ -121,6 +121,27 @@ pub(super) async fn handle_providers(
         if let Some(id) = extract_segment_before(id_and_rest, "/weixin-login/complete") {
             return handle_provider_weixin_login_complete(req, service, id).await;
         }
+        // Check for /:id/owner-grants and /:id/owner-grants/:grant_id
+        if let Some((id, tail)) = id_and_rest.split_once("/owner-grants") {
+            if !id.is_empty() && !id.contains('/') {
+                let tail = tail.trim_end_matches('/');
+                if tail.is_empty() {
+                    return owner_approval::handle_provider_owner_grants(req, service, id, None)
+                        .await;
+                }
+                if let Some(grant_id) = tail.strip_prefix('/') {
+                    if !grant_id.is_empty() && !grant_id.contains('/') {
+                        return owner_approval::handle_provider_owner_grants(
+                            req,
+                            service,
+                            id,
+                            Some(grant_id),
+                        )
+                        .await;
+                    }
+                }
+            }
+        }
         // Check for /:id/messages
         if let Some(id) = extract_segment_before(id_and_rest, "/messages") {
             return handle_provider_messages(req, service, id).await;
@@ -344,6 +365,7 @@ mod tests {
             app_id: None,
             secret_ref: None,
             owner_open_id: None,
+            owner_auth_enabled: true,
             event_connection_enabled: false,
             event_types: Vec::new(),
             agent_config: None,

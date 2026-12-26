@@ -21,6 +21,7 @@ export interface ImProviderConfig {
   app_id?: string;
   secret_configured?: boolean;
   owner_open_id?: string;
+  owner_auth_enabled?: boolean;
   event_connection_enabled: boolean;
   event_types: string[];
   agent_config?: {
@@ -460,6 +461,53 @@ export async function createFeishuSetupProvider(
   data: Partial<ImProviderConfig>,
 ): Promise<{ success: boolean; provider: ImProviderConfig }> {
   return post(`${BASE}/providers/feishu-setup/${encodeURIComponent(sessionId)}/provider`, data);
+}
+
+export type OwnerGrantScope = "thread_session" | "always";
+export type OwnerGrantRiskTier =
+  | "public_read"
+  | "write"
+  | "sensitive_read"
+  | "critical_sensitive";
+
+export interface ImOwnerGrant {
+  grant_id: string;
+  provider_id: string;
+  requester_open_id: string;
+  granted_by_open_id: string;
+  scope: OwnerGrantScope;
+  thread_scope_key?: string;
+  risk_tier: OwnerGrantRiskTier;
+  action_pattern: string;
+  summary: string;
+  created_at: number;
+}
+
+export function effectiveOwnerAuthEnabled(
+  provider?: Pick<ImProviderConfig, "owner_auth_enabled">,
+): boolean {
+  return provider?.owner_auth_enabled !== false;
+}
+
+export async function listOwnerGrants(
+  providerId: string,
+): Promise<ImOwnerGrant[]> {
+  return get(`${BASE}/providers/${encodeURIComponent(providerId)}/owner-grants`);
+}
+
+export async function revokeOwnerGrant(
+  providerId: string,
+  grantId: string,
+): Promise<{ success: boolean }> {
+  return del(
+    `${BASE}/providers/${encodeURIComponent(providerId)}/owner-grants/${encodeURIComponent(grantId)}`,
+  );
+}
+
+export async function clearOwnerGrants(
+  providerId: string,
+): Promise<{ success: boolean; removed: number }> {
+  return del(`${BASE}/providers/${encodeURIComponent(providerId)}/owner-grants`);
 }
 
 export async function getProviderPolicy(

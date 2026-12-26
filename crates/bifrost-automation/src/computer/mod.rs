@@ -1,6 +1,7 @@
 #[cfg(test)]
 mod coverage_tests;
 pub mod helper_protocol;
+mod image_meta;
 #[cfg(target_os = "macos")]
 mod macos;
 mod macos_capture;
@@ -10,10 +11,12 @@ pub mod macos_helper_app;
 mod macos_objc;
 #[cfg(target_os = "macos")]
 mod macos_overlay;
+#[cfg(target_os = "macos")]
+mod macos_window;
+mod service_ops;
 #[cfg(any(not(target_os = "macos"), test))]
 mod stub;
 
-use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -33,15 +36,15 @@ pub use macos_capture::{
 use macos_capture::{
     opt_bool, opt_f64, opt_str, opt_u64, parse_drag_points, parse_modifiers, req_idx, req_str,
 };
+use service_ops::compact_element_summary;
 
-use crate::ax::{AxElement, AxSnapshot};
+use crate::ax::{truncate_inline, AxElement, AxSnapshot};
 use crate::config::{AutomationConfig, AutomationError, ComputerUseConfig, Result};
 use crate::keymap::{parse_key_chord, KeyChord, Modifiers};
 use crate::permissions::{probe_permissions, PermissionsReport};
 use crate::policy::{
     computer_action_tier, enforce_app_policy, enforce_high_risk_shortcut, enforce_scope,
-    AbortSwitch, ActionRateLimiter, ActionTier, AppApprovalStore, ApprovalDecision,
-    AutomationScope,
+    AbortSwitch, ActionRateLimiter, ActionTier, AppApprovalStore, AutomationScope,
 };
 
 fn unsupported_op(op: &str) -> AutomationError {
@@ -249,6 +252,9 @@ pub trait ComputerBackend: Send + Sync {
     fn clipboard_get(&self) -> Result<Value> {
         Err(unsupported_op("clipboard_get"))
     }
+    fn clipboard_get_with_options(&self, _include_rich: bool, _max_chars: usize) -> Result<Value> {
+        self.clipboard_get()
+    }
     fn clipboard_set(&self, _t: &str, _h: Option<&str>, _m: Option<&str>) -> Result<()> {
         Err(unsupported_op("clipboard_set"))
     }
@@ -278,6 +284,15 @@ pub trait ComputerBackend: Send + Sync {
     fn paste_rich(&self, text: &str, _html: Option<&str>, _markdown: Option<&str>) -> Result<()> {
         self.paste(text)
     }
+    fn paste_rich_with_restore_status(
+        &self,
+        text: &str,
+        html: Option<&str>,
+        markdown: Option<&str>,
+    ) -> Result<bool> {
+        self.paste_rich(text, html, markdown)?;
+        Ok(true)
+    }
     fn ensure_escape_listener(&self, _abort: &AbortSwitch) {}
     fn on_takeover_start(&self, _abort: &AbortSwitch) {}
     fn on_takeover_end(&self) {}
@@ -297,9 +312,9 @@ pub fn default_computer_backend() -> Arc<dyn ComputerBackend> {
 type UiSettleSignature = (Option<u32>, Vec<(u64, i64, i64, i64, i64)>, String);
 
 #[derive(Clone, Copy)]
-struct Target<'a> {
-    app: Option<&'a str>,
-    bundle: Option<&'a str>,
+pub(crate) struct Target<'a> {
+    pub(crate) app: Option<&'a str>,
+    pub(crate) bundle: Option<&'a str>,
 }
 
 impl Target<'_> {
@@ -309,13 +324,13 @@ impl Target<'_> {
 }
 
 pub struct ComputerService {
-    backend: Arc<dyn ComputerBackend>,
-    abort_switch: AbortSwitch,
+    pub(crate) backend: Arc<dyn ComputerBackend>,
+    pub(crate) abort_switch: AbortSwitch,
     last_snapshot: RwLock<Option<AxSnapshot>>,
     last_screenshot_frame: RwLock<Option<ScreenshotFrame>>,
     rate_limiter: ActionRateLimiter,
-    approvals: AppApprovalStore,
-    data_dir: Option<PathBuf>,
+    pub(crate) approvals: AppApprovalStore,
+    pub(crate) data_dir: Option<PathBuf>,
 }
 
 impl ComputerService {
@@ -424,20 +439,7 @@ impl ComputerService {
             return Ok(serde_json::to_value(self.abort_switch.status())?);
         }
         if op == "status" {
-            let mut report = json!({
-                "enabled": cfg.enabled,
-                "abort": self.abort_switch.status(),
-                "permissions": self.permissions_report(),
-                "screen_locked": self.backend.is_screen_locked(),
-                "displays": self.backend.list_displays().unwrap_or_default(),
-                "approved_apps": self.approvals.list_approved(),
-                "denied_apps": self.approvals.list_denied(),
-                "approvals": self.approvals.snapshot(),
-            });
-            if let Some(dir) = self.data_dir.as_deref() {
-                report["helper"] = json!(helper_protocol::probe_cua_helper_status(dir));
-            }
-            return Ok(report);
+            return self.exec_status(args, cfg);
         }
 
         self.abort_switch.check()?;
@@ -485,16 +487,30 @@ impl ComputerService {
                 let app = req_str(args, "app", "activate")?;
                 self.backend.activate_app(app)?;
                 self.settle_after_control(args, cfg)?;
-                Ok(json!({ "activated": app }))
+                let mut out = json!({ "activated": app });
+                if let Some(fm) = self.frontmost_app_summary() {
+                    out["frontmost_app"] = fm;
+                }
+                Ok(out)
             }
             "launch_app" => {
                 let app = req_str(args, "app", "launch_app")?.trim();
                 if app.is_empty() {
                     return Err(invalid_arg("launch_app requires non-empty 'app'"));
                 }
+                let already_running = self.backend.list_apps().ok().is_some_and(|apps| {
+                    let needle = app.to_ascii_lowercase();
+                    apps.iter().any(|a| {
+                        a.name.eq_ignore_ascii_case(&needle) || a.id.eq_ignore_ascii_case(&needle)
+                    })
+                });
                 self.backend.activate_app(app)?;
                 self.settle_after_control(args, cfg)?;
-                Ok(json!({ "launched": app }))
+                let mut out = json!({ "launched": app, "already_running": already_running });
+                if let Some(fm) = self.frontmost_app_summary() {
+                    out["frontmost_app"] = fm;
+                }
+                Ok(out)
             }
             "window_manage" => self.exec_window_manage(args, cfg, target),
             "state" => self.exec_state(args, cfg, target.app),
@@ -511,192 +527,56 @@ impl ComputerService {
             "select_text" => self.exec_select_text(args, cfg, target),
             "type_text" => {
                 let text = req_str(args, "text", "type_text")?;
-                self.activate_opt(target.app);
+                self.activate_opt(target.app)?;
                 self.backend.type_text(text)?;
                 self.settle_after_control(args, cfg)?;
-                Ok(json!({ "typed_chars": text.chars().count() }))
+                let mut out = json!({
+                    "typed_chars": text.chars().count(),
+                    "text_preview": truncate_inline(text, 80),
+                });
+                if let Some(fm) = self.frontmost_app_summary() {
+                    out["frontmost_app"] = fm;
+                }
+                Ok(out)
             }
             "press_key" | "key_down" | "key_up" => self.exec_key(op, args, cfg, target.app),
             "scroll" => self.exec_scroll(args, cfg, target),
             "drag" => self.exec_drag(args, cfg, target),
             "drag_start" | "drag_move" | "drag_end" => self.exec_drag_stage(op, args, cfg, target),
-            "clipboard_get" => self.backend.clipboard_get(),
+            "clipboard_get" => {
+                let include_rich = opt_bool(args, "include_rich").unwrap_or(false);
+                let max_chars = opt_u64(args, "max_chars")
+                    .map(|v| (v as usize).clamp(100, 100_000))
+                    .unwrap_or(8_000);
+                self.backend
+                    .clipboard_get_with_options(include_rich, max_chars)
+            }
             "clipboard_set" => self.exec_clipboard_set(args),
             "paste" => {
                 let text = req_str(args, "text", "paste")?;
                 let (html, md) = (opt_str(args, "html"), opt_str(args, "markdown"));
-                self.activate_opt(target.app);
-                self.backend.paste_rich(text, html, md)?;
+                self.activate_opt(target.app)?;
+                let restored = self
+                    .backend
+                    .paste_rich_with_restore_status(text, html, md)?;
                 self.settle_after_control(args, cfg)?;
-                Ok(
-                    json!({ "pasted_chars": text.chars().count(), "has_html": html.is_some(), "has_markdown": md.is_some() }),
-                )
+                let mut out = json!({
+                    "pasted_chars": text.chars().count(),
+                    "has_html": html.is_some(),
+                    "has_markdown": md.is_some(),
+                });
+                if !restored {
+                    out["clipboard_restored"] = json!(false);
+                }
+                if let Some(fm) = self.frontmost_app_summary() {
+                    out["frontmost_app"] = fm;
+                }
+                Ok(out)
             }
             other => Err(invalid_arg(format!(
                 "unknown computer_use command '{other}'"
             ))),
         }
-    }
-
-    fn exec_approval(
-        &self,
-        op: &str,
-        args: &Value,
-        cfg: &ComputerUseConfig,
-        t: Target<'_>,
-    ) -> Result<Value> {
-        if !cfg.enabled {
-            return Err(AutomationError::PolicyDenied(
-                "computer use is disabled on target device".into(),
-            ));
-        }
-        let primary = t
-            .app
-            .or(t.bundle)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .ok_or_else(|| {
-                AutomationError::InvalidArgument(format!("{op} requires 'app' or 'bundle_id'"))
-            })?;
-        let mut resp = json!({});
-        match op {
-            "approve_app" => {
-                let mode_str = opt_str(args, "mode")
-                    .unwrap_or("session")
-                    .to_ascii_lowercase();
-                let decision = match mode_str.as_str() {
-                    "always" => ApprovalDecision::Always,
-                    "session" => ApprovalDecision::Session,
-                    other => {
-                        return Err(AutomationError::InvalidArgument(format!(
-                            "invalid approve_app mode '{other}' (expected 'always' or 'session')"
-                        )))
-                    }
-                };
-                for v in [t.app, t.bundle].into_iter().flatten() {
-                    self.approvals.set_decision(v, decision);
-                }
-                resp["approved"] = json!(primary);
-                resp["mode"] = json!(mode_str);
-            }
-            "deny_app" => {
-                for v in [t.app, t.bundle].into_iter().flatten() {
-                    self.approvals.deny(v);
-                }
-                resp["denied"] = json!(primary);
-            }
-            _ => {
-                for v in [t.app, t.bundle].into_iter().flatten() {
-                    self.approvals.clear(v);
-                }
-                resp["cleared"] = json!(primary);
-            }
-        }
-        resp["approved_apps"] = json!(self.approvals.list_approved());
-        resp["denied_apps"] = json!(self.approvals.list_denied());
-        resp["approvals"] = json!(self.approvals.snapshot());
-        Ok(resp)
-    }
-
-    fn exec_apps(&self, args: &Value) -> Result<Value> {
-        let mut apps = self.backend.list_apps()?;
-        if opt_bool(args, "include_installed").unwrap_or(false) {
-            let mut seen_ids: HashSet<String> = apps
-                .iter()
-                .map(|a| a.id.trim().to_ascii_lowercase())
-                .filter(|s| !s.is_empty())
-                .collect();
-            let mut seen_names: HashSet<String> = apps
-                .iter()
-                .map(|a| a.name.trim().to_ascii_lowercase())
-                .filter(|s| !s.is_empty())
-                .collect();
-            for installed in self.backend.list_installed_apps().unwrap_or_default() {
-                let id_key = installed.id.trim().to_ascii_lowercase();
-                let name_key = installed.name.trim().to_ascii_lowercase();
-                let dup_id = !id_key.is_empty() && seen_ids.contains(&id_key);
-                let dup_name = !name_key.is_empty() && seen_names.contains(&name_key);
-                if dup_id || dup_name {
-                    continue;
-                }
-                if !id_key.is_empty() {
-                    seen_ids.insert(id_key);
-                }
-                if !name_key.is_empty() {
-                    seen_names.insert(name_key);
-                }
-                apps.push(AppSummary {
-                    id: installed.id,
-                    name: installed.name,
-                    pid: 0,
-                    active: false,
-                });
-            }
-        }
-        Ok(json!({ "apps": apps }))
-    }
-
-    fn exec_batch(
-        &self,
-        args: &Value,
-        scope: AutomationScope,
-        config: &AutomationConfig,
-    ) -> Result<Value> {
-        if !config.computer_use.enabled {
-            return Err(AutomationError::PolicyDenied(
-                "computer use is disabled on target device".into(),
-            ));
-        }
-        let steps = args
-            .get("steps")
-            .and_then(Value::as_array)
-            .ok_or_else(|| invalid_arg("batch requires 'steps' array"))?;
-        if steps.len() > 50 {
-            return Err(invalid_arg("batch supports at most 50 steps"));
-        }
-        let mut parsed_steps: Vec<(&str, &Value)> = Vec::with_capacity(steps.len());
-        for (idx, step) in steps.iter().enumerate() {
-            let cmd = step
-                .get("command")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .ok_or_else(|| {
-                    invalid_arg(format!("batch step {idx} requires non-empty 'command'"))
-                })?;
-            if cmd.eq_ignore_ascii_case("batch") {
-                return Err(invalid_arg("nested 'batch' commands are not allowed"));
-            }
-            parsed_steps.push((cmd, step));
-        }
-
-        let stop_on_error = opt_bool(args, "stop_on_error").unwrap_or(true);
-        let empty_args = json!({});
-        let total = parsed_steps.len();
-        let mut completed = 0usize;
-        let mut stopped_on_error = false;
-        let mut results = Vec::with_capacity(total);
-        for (index, (cmd, step)) in parsed_steps.into_iter().enumerate() {
-            let step_args = step.get("args").unwrap_or(&empty_args);
-            match self.execute_command(cmd, step_args, scope, config) {
-                Ok(val) => {
-                    completed += 1;
-                    results
-                        .push(json!({ "index": index, "command": cmd, "ok": true, "result": val }));
-                }
-                Err(err) => {
-                    let is_aborted = matches!(err, AutomationError::Aborted(_));
-                    results.push(json!({ "index": index, "command": cmd, "ok": false, "error": err.to_string() }));
-                    if stop_on_error || is_aborted {
-                        stopped_on_error = true;
-                        break;
-                    }
-                }
-            }
-        }
-        Ok(
-            json!({ "total": total, "completed": completed, "stopped_on_error": stopped_on_error, "results": results }),
-        )
     }
 
     fn exec_window_manage(
@@ -757,26 +637,6 @@ impl ComputerService {
         Ok(res)
     }
 
-    fn exec_windows(&self, app_filter: Option<&str>) -> Result<Value> {
-        let windows = self.backend.list_windows()?;
-        let filtered: Vec<WindowSummary> = match app_filter {
-            Some(f) => {
-                let n = f.to_ascii_lowercase();
-                windows
-                    .into_iter()
-                    .filter(|w| {
-                        w.app.to_ascii_lowercase().contains(&n)
-                            || w.bundle_id
-                                .as_deref()
-                                .is_some_and(|b| b.to_ascii_lowercase().contains(&n))
-                    })
-                    .collect()
-            }
-            None => windows,
-        };
-        Ok(json!({ "windows": filtered }))
-    }
-
     fn exec_state(
         &self,
         args: &Value,
@@ -798,7 +658,13 @@ impl ComputerService {
             .filter(|s| !s.is_empty());
         let disable_diff = opt_bool(args, "disable_diff").unwrap_or(false);
         let full = self.backend.get_ax_tree(app, pid, opts)?;
-        let (total, focused) = (full.elements.len(), full.focused_element);
+        let (total, focused, truncated, truncated_reason, omitted_nodes) = (
+            full.elements.len(),
+            full.focused_element,
+            full.truncated,
+            full.truncated_reason.clone(),
+            full.omitted_nodes,
+        );
 
         let (returned, ax_text, is_diff) = {
             let mut guard = self.last_snapshot.write();
@@ -822,10 +688,32 @@ impl ComputerService {
         } else {
             None
         };
+        let emit_snapshot = opt_bool(args, "include_snapshot").unwrap_or(false);
         let mut payload = json!({
-            "ax_text": ax_text, "is_diff": is_diff, "element_count": returned.elements.len(),
-            "total_element_count": total, "focused_element": focused, "snapshot": returned, "screenshot": screenshot,
+            "ax_text": ax_text,
+            "is_diff": is_diff,
+            "element_count": returned.elements.len(),
+            "total_element_count": total,
+            "focused_element": focused,
         });
+        if let Some(shot) = screenshot {
+            payload["screenshot"] = json!(shot);
+        }
+        if truncated {
+            payload["truncated"] = json!(true);
+            if let Some(reason) = truncated_reason {
+                payload["truncated_reason"] = json!(reason);
+            }
+            if let Some(omitted) = omitted_nodes {
+                payload["omitted_nodes"] = json!(omitted);
+            }
+            payload["hint"] = json!(
+                "AX tree was truncated; pass --query, --max-depth, or --max-nodes to narrow scope."
+            );
+        }
+        if emit_snapshot {
+            payload["snapshot"] = json!(returned);
+        }
         if opt_bool(args, "include_document_text").unwrap_or(false) {
             let max_chars = opt_u64(args, "document_max_chars")
                 .map(|v| (v as usize).clamp(1, 100_000))
@@ -837,15 +725,28 @@ impl ComputerService {
     }
 
     fn exec_click(&self, args: &Value, cfg: &ComputerUseConfig, t: Target<'_>) -> Result<Value> {
-        let btn = match opt_str(args, "button").unwrap_or("left") {
+        let btn = match opt_str(args, "button")
+            .unwrap_or("left")
+            .trim()
+            .to_ascii_lowercase()
+            .as_str()
+        {
+            "left" | "l" => MouseButton::Left,
             "right" | "r" => MouseButton::Right,
             "middle" | "m" => MouseButton::Middle,
-            _ => MouseButton::Left,
+            other => {
+                return Err(invalid_arg(format!(
+                    "invalid mouse button '{other}' (expected 'left', 'right', or 'middle')"
+                )));
+            }
         };
         let count = opt_u64(args, "click_count").unwrap_or(1).clamp(1, 3) as u32;
         let modifiers = parse_modifiers(args.get("modifiers"))?;
         let duration_ms = opt_u64(args, "duration_ms").unwrap_or(0).min(5_000);
-        let has_xy = args.get("x").is_some() || args.get("y").is_some();
+        let has_xy = args.get("x").is_some_and(|v| !v.is_null())
+            || args.get("y").is_some_and(|v| !v.is_null());
+        let mut fallback_from: Option<&'static str> = None;
+        let mut target_summary: Option<Value> = None;
         if let Some(idx) = opt_u64(args, "element_index").map(|v| v as usize) {
             if !has_xy
                 && btn == MouseButton::Left
@@ -854,32 +755,60 @@ impl ComputerService {
                 && modifiers == Modifiers::default()
                 && opt_bool(args, "prefer_ax").unwrap_or(true)
             {
-                let _ = self.prepare_element(idx, args, cfg, t)?;
+                let el = self.prepare_element(idx, args, cfg, t)?;
+                let summary = compact_element_summary(&el);
                 if self.backend.ax_press(idx)? {
                     self.settle_after_control(args, cfg)?;
                     info!(
                         element_index = idx,
                         "computer click dispatched via ax_press"
                     );
-                    return Ok(
-                        json!({ "clicked": { "element_index": idx, "method": "ax_press" } }),
-                    );
+                    return Ok(json!({
+                        "clicked": {
+                            "element_index": idx,
+                            "target": summary,
+                            "method": "ax_press"
+                        }
+                    }));
                 }
+                fallback_from = Some("ax_press");
+                target_summary = Some(summary);
+            } else {
+                let el = self.lookup_element(idx)?;
+                target_summary = Some(compact_element_summary(&el));
             }
         }
+        let coord_space = if args.get("element_index").is_some_and(|v| !v.is_null()) {
+            "logical"
+        } else {
+            self.effective_coordinate_space(args)
+        };
         let (x, y) = self.resolve_coordinates(args)?;
         if t.is_omitted() {
             self.enforce_point_policy(args, cfg, x, y)?;
         }
-        self.activate_opt(t.app);
+        self.activate_opt(t.app)?;
         self.notify_cursor_click(x, y, btn);
         self.backend
             .click_with_options(x, y, btn, count, modifiers, duration_ms)?;
         self.settle_after_control(args, cfg)?;
         info!(x, y, ?btn, count, duration_ms, "computer click dispatched");
-        Ok(
-            json!({ "clicked": { "x": x, "y": y, "button": btn, "click_count": count, "duration_ms": duration_ms, "method": "coordinate" } }),
-        )
+        let mut clicked = json!({
+            "x": x,
+            "y": y,
+            "button": btn,
+            "click_count": count,
+            "duration_ms": duration_ms,
+            "method": "coordinate",
+            "coordinate_space": coord_space,
+        });
+        if let Some(summary) = target_summary {
+            clicked["target"] = summary;
+        }
+        if let Some(from) = fallback_from {
+            clicked["fallback_from"] = json!(from);
+        }
+        Ok(json!({ "clicked": clicked }))
     }
 
     fn exec_mouse_move(
@@ -889,6 +818,12 @@ impl ComputerService {
         t: Target<'_>,
     ) -> Result<Value> {
         let is_relative = opt_bool(args, "relative").unwrap_or(false);
+        let coord_space = if is_relative || args.get("element_index").is_some_and(|v| !v.is_null())
+        {
+            "logical"
+        } else {
+            self.effective_coordinate_space(args)
+        };
         let (x, y) = if is_relative {
             let (dx, dy) = (opt_f64(args, "dx"), opt_f64(args, "dy"));
             if dx.is_none() && dy.is_none() {
@@ -904,11 +839,13 @@ impl ComputerService {
         if t.is_omitted() {
             self.enforce_point_policy(args, cfg, x, y)?;
         }
-        self.activate_opt(t.app);
+        self.activate_opt(t.app)?;
         self.notify_cursor_move(x, y);
         self.backend.mouse_move(x, y)?;
         self.settle_after_control(args, cfg)?;
-        Ok(json!({ "moved": { "x": x, "y": y, "relative": is_relative } }))
+        Ok(json!({
+            "moved": { "x": x, "y": y, "relative": is_relative, "coordinate_space": coord_space }
+        }))
     }
 
     fn exec_set_value(
@@ -920,8 +857,9 @@ impl ComputerService {
         let idx = req_idx(args, "set_value")?;
         let val = req_str(args, "value", "set_value")?;
         let el = self.prepare_element(idx, args, cfg, t)?;
-        let method = if self.backend.ax_set_value(idx, val)? {
-            "ax_set_value"
+        let summary = compact_element_summary(&el);
+        let (method, fallback_from) = if self.backend.ax_set_value(idx, val)? {
+            ("ax_set_value", None)
         } else {
             let b = el.bounds.as_ref().ok_or_else(|| {
                 AutomationError::InvalidArgument(format!(
@@ -932,12 +870,20 @@ impl ComputerService {
             self.backend.click(cx, cy, MouseButton::Left, 1)?;
             self.backend.press_key(&parse_key_chord("Super+a")?)?;
             self.backend.paste(val)?;
-            "click_paste_fallback"
+            ("click_paste_fallback", Some("ax_set_value"))
         };
         self.settle_after_control(args, cfg)?;
-        Ok(
-            json!({ "set_value": { "element_index": idx, "method": method, "chars": val.chars().count() } }),
-        )
+        let mut inner = json!({
+            "element_index": idx,
+            "target": summary,
+            "method": method,
+            "chars": val.chars().count(),
+            "value_preview": truncate_inline(val, 80),
+        });
+        if let Some(from) = fallback_from {
+            inner["fallback_from"] = json!(from);
+        }
+        Ok(json!({ "set_value": inner }))
     }
 
     fn exec_action(
@@ -957,14 +903,20 @@ impl ComputerService {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .unwrap_or(def);
-        let _ = self.prepare_element(idx, args, cfg, t)?;
+        let el = self.prepare_element(idx, args, cfg, t)?;
         if !self.backend.ax_perform_action(idx, action)? {
             return Err(AutomationError::ComputerUse(format!(
                 "AX action '{action}' failed on element_index {idx}"
             )));
         }
         self.settle_after_control(args, cfg)?;
-        Ok(json!({ "performed": { "element_index": idx, "action": action } }))
+        Ok(json!({
+            "performed": {
+                "element_index": idx,
+                "target": compact_element_summary(&el),
+                "action": action
+            }
+        }))
     }
 
     fn exec_select_text(
@@ -993,7 +945,7 @@ impl ComputerService {
                 )));
             }
         }
-        let _ = self.prepare_element(idx, args, cfg, t)?;
+        let el = self.prepare_element(idx, args, cfg, t)?;
         if !self.backend.ax_select_text_with_mode(
             idx,
             text,
@@ -1008,9 +960,16 @@ impl ComputerService {
             )));
         }
         self.settle_after_control(args, cfg)?;
-        Ok(
-            json!({ "selected_text": { "element_index": idx, "text": text, "start": start, "length": length, "selection_type": selection_type.unwrap_or("select") } }),
-        )
+        Ok(json!({
+            "selected_text": {
+                "element_index": idx,
+                "target": compact_element_summary(&el),
+                "text": text,
+                "start": start,
+                "length": length,
+                "selection_type": selection_type.unwrap_or("select")
+            }
+        }))
     }
 
     fn exec_key(
@@ -1040,25 +999,35 @@ impl ComputerService {
             enforce_high_risk_shortcut(cfg, &chord)?;
         }
         let duration_ms = opt_u64(args, "duration_ms").unwrap_or(0).min(5_000);
-        self.activate_opt(app);
+        self.activate_opt(app)?;
         self.backend
             .press_key_with_options(&chord, duration_ms, action)?;
         if op == "press_key" {
             self.settle_after_control(args, cfg)?;
         }
-        Ok(json!({ "pressed": key, "action": action, "duration_ms": duration_ms }))
+        let mut out = json!({ "pressed": key, "action": action, "duration_ms": duration_ms });
+        if let Some(fm) = self.frontmost_app_summary() {
+            out["frontmost_app"] = fm;
+        }
+        Ok(out)
     }
 
     fn exec_scroll(&self, args: &Value, cfg: &ComputerUseConfig, t: Target<'_>) -> Result<Value> {
         let dir = match opt_str(args, "direction")
             .unwrap_or("down")
+            .trim()
             .to_ascii_lowercase()
             .as_str()
         {
             "up" | "u" => ScrollDirection::Up,
+            "down" | "d" => ScrollDirection::Down,
             "left" | "l" => ScrollDirection::Left,
             "right" | "r" => ScrollDirection::Right,
-            _ => ScrollDirection::Down,
+            other => {
+                return Err(invalid_arg(format!(
+                    "invalid scroll direction '{other}' (expected 'up', 'down', 'left', or 'right')"
+                )));
+            }
         };
         let pages = opt_f64(args, "pages");
         let mut unit = match opt_str(args, "unit") {
@@ -1088,9 +1057,9 @@ impl ComputerService {
                 .and_then(Value::as_i64)
                 .unwrap_or(if unit == ScrollUnit::Page { 1 } else { 5 }) as i32
         };
-        let coords = if args.get("element_index").is_some()
-            || args.get("x").is_some()
-            || args.get("y").is_some()
+        let coords = if args.get("element_index").is_some_and(|v| !v.is_null())
+            || args.get("x").is_some_and(|v| !v.is_null())
+            || args.get("y").is_some_and(|v| !v.is_null())
         {
             let pt = self.resolve_coordinates(args)?;
             if t.is_omitted() {
@@ -1100,6 +1069,7 @@ impl ComputerService {
         } else {
             None
         };
+        self.activate_opt(t.app)?;
         self.backend.scroll_with_unit(
             coords.map(|c| c.0),
             coords.map(|c| c.1),
@@ -1107,7 +1077,13 @@ impl ComputerService {
             amount,
             unit,
         )?;
-        Ok(json!({ "scrolled": { "direction": dir, "amount": amount, "unit": unit } }))
+        self.settle_after_control(args, cfg)?;
+        let mut scrolled = json!({ "direction": dir, "amount": amount, "unit": unit });
+        if let Some((px, py)) = coords {
+            scrolled["x"] = json!(px);
+            scrolled["y"] = json!(py);
+        }
+        Ok(json!({ "scrolled": scrolled }))
     }
 
     fn exec_drag(&self, args: &Value, cfg: &ComputerUseConfig, t: Target<'_>) -> Result<Value> {
@@ -1124,7 +1100,7 @@ impl ComputerService {
         let duration_ms = opt_u64(args, "duration_ms").unwrap_or(250).min(10_000);
         let steps = opt_u64(args, "steps").unwrap_or(12).clamp(2, 120) as usize;
         let mods = parse_modifiers(args.get("modifiers"))?;
-        self.activate_opt(t.app);
+        self.activate_opt(t.app)?;
         let (first, last) = (pts[0], pts[pts.len() - 1]);
         self.notify_cursor_drag(first.0, first.1);
         self.backend
@@ -1132,7 +1108,14 @@ impl ComputerService {
         self.notify_cursor_move(last.0, last.1);
         self.settle_after_control(args, cfg)?;
         Ok(json!({
-            "dragged": { "from": [first.0, first.1], "to": [last.0, last.1], "waypoints": pts.len(), "steps": steps, "duration_ms": duration_ms }
+            "dragged": {
+                "from": [first.0, first.1],
+                "to": [last.0, last.1],
+                "waypoints": pts.len(),
+                "steps": steps,
+                "duration_ms": duration_ms,
+                "coordinate_space": space
+            }
         }))
     }
 
@@ -1150,7 +1133,7 @@ impl ComputerService {
         let mods = parse_modifiers(args.get("modifiers"))?;
         match op {
             "drag_start" => {
-                self.activate_opt(t.app);
+                self.activate_opt(t.app)?;
                 self.notify_cursor_drag(x, y);
                 self.backend.drag_start(x, y, mods)?;
                 Ok(json!({ "drag_started": { "x": x, "y": y } }))
@@ -1183,10 +1166,11 @@ impl ComputerService {
         )
     }
 
-    fn activate_opt(&self, app: Option<&str>) {
-        if let Some(a) = app {
-            let _ = self.backend.activate_app(a);
+    fn activate_opt(&self, app: Option<&str>) -> Result<()> {
+        if let Some(a) = app.map(str::trim).filter(|s| !s.is_empty()) {
+            self.backend.activate_app(a)?;
         }
+        Ok(())
     }
 
     fn prepare_element(
@@ -1203,7 +1187,7 @@ impl ComputerService {
                 self.enforce_point_policy(args, cfg, cx, cy)?;
             }
         }
-        self.activate_opt(t.app);
+        self.activate_opt(t.app)?;
         Ok(el)
     }
 
@@ -1274,13 +1258,12 @@ impl ComputerService {
         y: f64,
     ) -> Result<()> {
         let wait_ms = Self::approval_wait_ms(args, cfg);
-        if let Ok(windows) = self.backend.list_windows() {
-            if let Some(w) = windows
-                .iter()
-                .find(|w| x >= w.x && x <= w.x + w.width && y >= w.y && y <= w.y + w.height)
-            {
-                self.enforce_app_and_approval(cfg, Some(&w.app), w.bundle_id.as_deref(), wait_ms)?;
-            }
+        let windows = self.backend.list_windows()?;
+        if let Some(w) = windows
+            .iter()
+            .find(|w| x >= w.x && x <= w.x + w.width && y >= w.y && y <= w.y + w.height)
+        {
+            self.enforce_app_and_approval(cfg, Some(&w.app), w.bundle_id.as_deref(), wait_ms)?;
         }
         Ok(())
     }
@@ -1302,7 +1285,7 @@ impl ComputerService {
             .map(str::trim)
             .filter(|s| !s.is_empty());
         let wait_ms = Self::approval_wait_ms(args, cfg);
-        let windows = self.backend.list_windows().unwrap_or_default();
+        let windows = self.backend.list_windows()?;
         let blocked: Vec<u64> = windows
             .iter()
             .filter(|w| macos_capture::is_window_blocked(cfg, w))

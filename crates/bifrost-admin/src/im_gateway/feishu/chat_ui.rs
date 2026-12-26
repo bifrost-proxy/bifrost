@@ -264,6 +264,117 @@ impl FeishuProvider {
         Ok(info)
     }
 
+    /// Check whether `open_id` is a member of `chat_id` via
+    /// `GET /open-apis/im/v1/chats/:chat_id/members?member_id_type=open_id`
+    /// with bounded TTL caching (300s).
+    pub async fn is_user_in_chat(
+        &self,
+        config: &ImProviderConfig,
+        chat_id: &str,
+        open_id: &str,
+    ) -> Result<bool> {
+        const MEMBER_CACHE_TTL_SECS: u64 = 300;
+        const MEMBER_CACHE_MAX_ENTRIES: usize = 2048;
+        const MAX_MEMBER_PAGES: usize = 10;
+
+        let chat_id = chat_id.trim();
+        let open_id = open_id.trim();
+        if chat_id.is_empty() || open_id.is_empty() {
+            return Err(BifrostError::Config(
+                "is_user_in_chat requires non-empty chat_id and open_id".to_string(),
+            ));
+        }
+
+        let now = current_timestamp_secs();
+        let scope = format!(
+            "{}|{}",
+            Self::base_url(config),
+            config.app_id.as_deref().unwrap_or_default()
+        );
+        let cache_key = (scope, chat_id.to_string(), open_id.to_string());
+        {
+            let cache = self.chat_member_cache.read();
+            if let Some((present, expires_at)) = cache.get(&cache_key) {
+                if now < *expires_at {
+                    return Ok(*present);
+                }
+            }
+        }
+
+        let base_url = Self::base_url(config);
+        let app_secret = config.secret_ref.as_deref().unwrap_or_default();
+        let token = self.get_tenant_token(config, app_secret).await?;
+        let mut page_token: Option<String> = None;
+        let mut found = false;
+
+        for _ in 0..MAX_MEMBER_PAGES {
+            let mut url = format!(
+                "{base_url}/im/v1/chats/{}/members?member_id_type=open_id&page_size=100",
+                urlencoding::encode(chat_id)
+            );
+            if let Some(ref pt) = page_token {
+                url.push_str(&format!("&page_token={}", urlencoding::encode(pt)));
+            }
+            let resp = self
+                .http
+                .get(&url)
+                .header("Authorization", format!("Bearer {token}"))
+                .send()
+                .await
+                .map_err(|error| {
+                    BifrostError::Network(format!(
+                        "feishu list_chat_members request failed: {error}"
+                    ))
+                })?;
+            let body: Value = resp.json().await.map_err(|error| {
+                BifrostError::Network(format!(
+                    "feishu list_chat_members response parse failed: {error}"
+                ))
+            })?;
+            check_api_code("list_chat_members", &body)?;
+            if let Some(items) = body.pointer("/data/items").and_then(Value::as_array) {
+                if items.iter().any(|item| {
+                    item.get("member_id").and_then(Value::as_str).map(str::trim) == Some(open_id)
+                }) {
+                    found = true;
+                    break;
+                }
+            }
+            let has_more = body
+                .pointer("/data/has_more")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let next_token = body
+                .pointer("/data/page_token")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+                .map(ToString::to_string);
+            if !has_more || next_token.is_none() {
+                break;
+            }
+            page_token = next_token;
+        }
+
+        {
+            let mut cache = self.chat_member_cache.write();
+            if cache.len() >= MEMBER_CACHE_MAX_ENTRIES {
+                cache.retain(|_, (_, exp)| *exp > now);
+                if cache.len() >= MEMBER_CACHE_MAX_ENTRIES {
+                    if let Some(first_key) = cache.keys().next().cloned() {
+                        cache.remove(&first_key);
+                    }
+                }
+            }
+            cache.insert(
+                cache_key,
+                (found, now.saturating_add(MEMBER_CACHE_TTL_SECS)),
+            );
+        }
+
+        Ok(found)
+    }
+
     /// Push 1..=3 clickable P2P follow-up suggestion bubbles onto a bot-sent
     /// message (`POST /open-apis/im/v1/messages/:message_id/push_follow_up`).
     ///

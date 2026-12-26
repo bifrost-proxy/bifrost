@@ -317,6 +317,28 @@ fn builds_computer_and_browser_remote_args() {
 
     let (_, ec_default) = parse_browser("extract-content");
     assert_eq!(ec_default["full_page"], false);
+
+    // BUG-02 & BUG-04 CLI flags: `--all` on cookies and `--include-snapshot` on browser/computer state.
+    let (_, ck_default) = parse_browser("cookies --action clear");
+    assert_eq!(ck_default["all"], false);
+    let (_, ck_all) = parse_browser("cookies --action clear --all");
+    assert_eq!(ck_all["all"], true);
+    let (_, bst_default) = parse_browser("state --tab-id t1");
+    assert!(bst_default.get("include_snapshot").is_none());
+    let (_, bst_snap) = parse_browser("state --tab-id t1 --include-snapshot");
+    assert_eq!(bst_snap["include_snapshot"], true);
+    let (_, cst_default) = parse_computer("state --app Notes");
+    assert!(cst_default.get("include_snapshot").is_none());
+    let (_, cst_snap) = parse_computer("state --app Notes --include-snapshot");
+    assert_eq!(cst_snap["include_snapshot"], true);
+    // BUG-11 & BUG-13 CLI flags: `--selector` on browser press-key and scroll.
+    let (_, pk_sel) = parse_browser("press-key Enter --selector #key-input --tab-id t1");
+    assert_eq!(pk_sel["key"], "Enter");
+    assert_eq!(pk_sel["selector"], "#key-input");
+    let (_, sc_sel) = parse_browser("scroll --selector #scroll-box --direction right --amount 150");
+    assert_eq!(sc_sel["selector"], "#scroll-box");
+    assert_eq!(sc_sel["direction"], "right");
+    assert_eq!(sc_sel["amount"], 150.0);
     let (_, pdf_default) = parse_browser("print-pdf");
     assert_eq!(pdf_default["print_background"], true);
     let (_, hist_default) = parse_browser("history");
@@ -442,7 +464,7 @@ async fn format_doctor_report_and_startup_hint_work() {
         dir.path(),
         &RemoteComputerArgs {
             local: true,
-            action: RemoteComputerAction::Status,
+            action: RemoteComputerAction::Status { verbose: false },
         },
     )
     .await
@@ -452,7 +474,7 @@ async fn format_doctor_report_and_startup_hint_work() {
         &RemoteBrowserArgs {
             local: true,
             endpoint: None,
-            action: RemoteBrowserAction::Status,
+            action: RemoteBrowserAction::Status { verbose: false },
         },
     )
     .await

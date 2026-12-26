@@ -11,9 +11,11 @@ use serde_json::{json, Value};
 use tracing::debug;
 
 mod help;
+mod owner_grants;
 mod schedule;
 
 use help::{is_im_context_help_request, print_im_context_help};
+use owner_grants::{handle_im_owner_approval_hook, handle_im_owner_grants};
 use schedule::handle_im_schedule;
 
 use bifrost_core::{text::truncate_chars_with_suffix, Result};
@@ -38,6 +40,8 @@ pub fn handle_im_command(host: &str, port: u16, args: &[String]) -> Result<()> {
         "send" => handle_im_send(host, port, &args[1..]),
         "route" => handle_im_route(host, port, &args[1..]),
         "schedule" => handle_im_schedule(host, port, &args[1..]),
+        "owner-grants" => handle_im_owner_grants(host, port, &args[1..]),
+        "owner-approval-hook" => handle_im_owner_approval_hook(),
         "history" => handle_im_history(host, port, &args[1..]),
         "messages" => handle_im_messages(host, port, &args[1..]),
         "help" | "--help" | "-h" => {
@@ -160,6 +164,7 @@ struct ProviderAddArgs {
     display_name: Option<String>,
     enabled: Option<bool>,
     owner_open_id: Option<String>,
+    owner_auth_enabled: Option<bool>,
     event_connection_enabled: Option<bool>,
     runner: Option<String>,
     mode: Option<String>,
@@ -214,6 +219,9 @@ impl ProviderAddArgs {
         if let Some(value) = self.owner_open_id {
             body["owner_open_id"] = json!(value);
         }
+        if let Some(value) = self.owner_auth_enabled {
+            body["owner_auth_enabled"] = json!(value);
+        }
         if let Some(value) = self.event_connection_enabled {
             body["event_connection_enabled"] = json!(value);
         }
@@ -260,6 +268,7 @@ fn parse_provider_add_args(name: &str, args: &[String]) -> Result<ProviderAddArg
         display_name: None,
         enabled: None,
         owner_open_id: None,
+        owner_auth_enabled: None,
         event_connection_enabled: None,
         runner: None,
         mode: None,
@@ -306,6 +315,17 @@ fn parse_provider_add_args(name: &str, args: &[String]) -> Result<ProviderAddArg
             "--owner-open-id" => {
                 i += 1;
                 parsed.owner_open_id = args.get(i).cloned();
+            }
+            "--owner-auth-enabled" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    let flag = v.parse::<bool>().map_err(|_| {
+                        bifrost_core::BifrostError::Config(format!(
+                            "invalid --owner-auth-enabled '{v}': expected true or false"
+                        ))
+                    })?;
+                    parsed.owner_auth_enabled = Some(flag);
+                }
             }
             "--enable-long-connection" => {
                 i += 1;
@@ -388,6 +408,9 @@ fn build_setup_provider_body(
     }
     if let Some(owner_open_id) = args.owner_open_id.as_deref() {
         body["owner_open_id"] = json!(owner_open_id);
+    }
+    if let Some(owner_auth_enabled) = args.owner_auth_enabled {
+        body["owner_auth_enabled"] = json!(owner_auth_enabled);
     }
 
     body
@@ -789,6 +812,23 @@ fn parse_provider_update_args(args: &[String]) -> Result<Value> {
                 i += 1;
                 if let Some(v) = args.get(i) {
                     body["enabled"] = json!(v.parse::<bool>().unwrap_or(true));
+                }
+            }
+            "--owner-open-id" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    body["owner_open_id"] = json!(v);
+                }
+            }
+            "--owner-auth-enabled" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    let flag = v.parse::<bool>().map_err(|_| {
+                        bifrost_core::BifrostError::Config(format!(
+                            "invalid --owner-auth-enabled '{v}': expected true or false"
+                        ))
+                    })?;
+                    body["owner_auth_enabled"] = json!(flag);
                 }
             }
             "--mode" => {
@@ -2439,8 +2479,9 @@ fn print_im_help() {
     println!("    target      Manage message targets (groups, users)");
     println!("    send        Send a message to a target");
     println!("    route       Manage event routes (message → script)");
-    println!("    schedule    Manage scheduled tasks");
-    println!("    history     View event and task run history");
+    println!("    schedule      Manage scheduled tasks");
+    println!("    owner-grants  List, revoke, or clear Owner authorization grants");
+    println!("    history       View event and task run history");
     println!("    messages    View and manage message logs (inbound/outbound)");
     println!();
     println!("{}", "EXAMPLES:".bright_yellow());

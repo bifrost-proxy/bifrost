@@ -204,6 +204,7 @@ pub(super) struct ExternalCliChatTaskContext {
     pub(super) event_store: Arc<ImEventStore>,
     pub(super) group_context_store: Arc<ImGroupContextStore>,
     pub(super) manager_context: Option<EventLoopManagerContext>,
+    pub(super) owner_approval: Option<Arc<crate::im_gateway::OwnerApprovalCoordinator>>,
 }
 
 pub(super) fn spawn_external_cli_agent_chat(
@@ -250,6 +251,7 @@ pub(super) fn spawn_external_cli_agent_chat(
                 event_store: &ctx.event_store,
                 group_context_store: &ctx.group_context_store,
                 manager_context: ctx.manager_context.as_ref(),
+                owner_approval: ctx.owner_approval.as_ref(),
             },
             input,
         )

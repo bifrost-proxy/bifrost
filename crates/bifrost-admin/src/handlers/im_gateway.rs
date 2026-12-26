@@ -49,6 +49,9 @@ mod event_loop;
 mod feishu_group_permission;
 pub(crate) mod manager;
 mod messages;
+mod owner_approval;
+#[cfg(test)]
+mod owner_approval_tests;
 mod providers;
 pub(crate) mod schedules;
 mod service;
@@ -78,6 +81,7 @@ pub(crate) use messages::{
     handle_messages_send_body, handle_messages_upload_body, SendMessageRequest,
     UploadMessageMetadata, UploadMessageRequest,
 };
+pub(crate) use owner_approval::evaluate_internal_owner_approval_check_local;
 use providers::*;
 use schedules::*;
 use service::{
@@ -266,6 +270,12 @@ pub async fn handle_im_gateway(
     }
     if let Some(rest) = sub.strip_prefix("/schedules") {
         return Box::pin(schedules::handle_schedules(req, &service, rest)).await;
+    }
+    if sub == "/internal/owner-approval/check" || sub == "/internal/owner-approval/check/" {
+        return Box::pin(owner_approval::handle_internal_owner_approval_check(
+            req, &service,
+        ))
+        .await;
     }
     if let Some(rest) = sub.strip_prefix("/history") {
         return utils::handle_history(&req, &service, rest);

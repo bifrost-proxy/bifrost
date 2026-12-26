@@ -412,7 +412,18 @@ impl RemoteInvokeExecutor {
                 })
             }
             Err(e) => {
-                let stderr = e.to_string();
+                let (exit_code, stderr) = match &e {
+                    BifrostError::Config(raw) => {
+                        if let Some(structured) =
+                            bifrost_automation::error::StructuredAutomationError::from_json_str(raw)
+                        {
+                            (structured.exit_code(), raw.clone())
+                        } else {
+                            (-1, e.to_string())
+                        }
+                    }
+                    _ => (-1, e.to_string()),
+                };
                 log_executor(
                     command.kind,
                     ExecutorEvent::Failed {
@@ -421,7 +432,7 @@ impl RemoteInvokeExecutor {
                     },
                 );
                 Ok(RemoteInvokeResponse {
-                    exit_code: -1,
+                    exit_code,
                     stdout: None,
                     stderr: Some(stderr.clone()),
                     stdout_digest: None,
@@ -574,7 +585,7 @@ impl RemoteInvokeExecutor {
             "repl" => manager
                 .execute_repl(&args, command.computer_use, command.browser_use)
                 .await
-                .map_err(|e| BifrostError::Config(e.to_string()))?,
+                .map_err(|e| BifrostError::Config(e.to_structured().to_compact_json()))?,
             "repl_docs" => manager.repl_docs(
                 args.get("topic").and_then(serde_json::Value::as_str),
                 command.computer_use,
@@ -588,7 +599,7 @@ impl RemoteInvokeExecutor {
                     .map_err(|e| {
                         BifrostError::Config(format!("computer_use task join error: {e}"))
                     })?
-                    .map_err(|e| BifrostError::Config(e.to_string()))?
+                    .map_err(|e| BifrostError::Config(e.to_structured().to_compact_json()))?
             }
         };
         serde_json::to_string(&value)
@@ -607,7 +618,7 @@ impl RemoteInvokeExecutor {
             "repl" => manager
                 .execute_repl(&args, command.computer_use, command.browser_use)
                 .await
-                .map_err(|e| BifrostError::Config(e.to_string()))?,
+                .map_err(|e| BifrostError::Config(e.to_structured().to_compact_json()))?,
             "repl_docs" => manager.repl_docs(
                 args.get("topic").and_then(serde_json::Value::as_str),
                 command.computer_use,
@@ -616,7 +627,7 @@ impl RemoteInvokeExecutor {
             _ => manager
                 .execute_browser(&command.command, &args, command.browser_use)
                 .await
-                .map_err(|e| BifrostError::Config(e.to_string()))?,
+                .map_err(|e| BifrostError::Config(e.to_structured().to_compact_json()))?,
         };
         serde_json::to_string(&value)
             .map_err(|e| BifrostError::Config(format!("serialize browser_use response: {e}")))
@@ -6606,12 +6617,13 @@ mod coverage_boost {
         let denied = Box::pin(executor.execute(&computer_click_denied))
             .await
             .expect("returns response");
-        assert_eq!(denied.exit_code, -1);
-        assert!(denied
-            .stderr
-            .as_deref()
-            .unwrap_or("")
-            .contains("does not allow operation"));
+        assert_eq!(denied.exit_code, 3);
+        let denied_json = bifrost_automation::error::StructuredAutomationError::from_json_str(
+            denied.stderr.as_deref().unwrap_or(""),
+        )
+        .expect("structured error json");
+        assert_eq!(denied_json.error_code, "POLICY_DENIED");
+        assert!(denied_json.message.contains("does not allow operation"));
 
         let browser_status = RemoteCommand {
             kind: super::super::types::CommandKind::BrowserUse,
@@ -6638,12 +6650,13 @@ mod coverage_boost {
         let b_denied = Box::pin(executor.execute(&browser_nav_denied))
             .await
             .expect("returns response");
-        assert_eq!(b_denied.exit_code, -1);
-        assert!(b_denied
-            .stderr
-            .as_deref()
-            .unwrap_or("")
-            .contains("does not allow operation"));
+        assert_eq!(b_denied.exit_code, 3);
+        let b_denied_json = bifrost_automation::error::StructuredAutomationError::from_json_str(
+            b_denied.stderr.as_deref().unwrap_or(""),
+        )
+        .expect("structured error json");
+        assert_eq!(b_denied_json.error_code, "POLICY_DENIED");
+        assert!(b_denied_json.message.contains("does not allow operation"));
     }
 
     #[tokio::test]

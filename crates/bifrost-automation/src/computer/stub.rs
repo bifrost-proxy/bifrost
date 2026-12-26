@@ -568,6 +568,7 @@ mod tests {
                     mk_el(1, "AXButton", "New", None),
                     mk_el(2, "AXTextField", "Search", Some("Find notes")),
                 ],
+                ..Default::default()
             })
         }
         fn screenshot(
@@ -593,6 +594,7 @@ mod tests {
                 display_index: None,
                 app: Some("Notes".into()),
                 coordinate_space: Some("image".into()),
+                ..ScreenshotOutput::default()
             })
         }
         fn click(&self, x: f64, y: f64, b: MouseButton, n: u32) -> Result<()> {
@@ -969,7 +971,11 @@ mod tests {
         ));
         ctrl(&svc, "approve_app", json!({"app": "Notes"}), &cfg).unwrap();
         assert_eq!(
-            obs(&svc, "status", json!({}), &cfg).unwrap()["approved_apps"],
+            obs(&svc, "status", json!({}), &cfg).unwrap()["approvals"]["session"],
+            json!(["notes"])
+        );
+        assert_eq!(
+            obs(&svc, "status", json!({"verbose": true}), &cfg).unwrap()["approved_apps"],
             json!(["notes"])
         );
         ctrl(
@@ -1305,6 +1311,7 @@ mod tests {
             &cfg,
         )
         .unwrap();
+        assert_eq!(ok_batch["ok"], true);
         assert_eq!(ok_batch["total"], 3);
         assert_eq!(ok_batch["completed"], 3);
         assert_eq!(ok_batch["stopped_on_error"], false);
@@ -1325,6 +1332,7 @@ mod tests {
             &cfg,
         )
         .unwrap();
+        assert_eq!(stop_batch["ok"], false);
         assert_eq!(stop_batch["total"], 3);
         assert_eq!(stop_batch["completed"], 1);
         assert_eq!(stop_batch["stopped_on_error"], true);

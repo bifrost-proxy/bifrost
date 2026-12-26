@@ -368,6 +368,7 @@ async fn browser_service_ws_devtools_active_port_policy_launch_and_errors() {
                     frame_id: None,
                 },
             ],
+            ..Default::default()
         },
     );
     assert!(service
@@ -1034,7 +1035,9 @@ async fn browser_service_p0_p1_navigation_oopif_shadow_content_actionability_dow
     };
 
     // 1. OOPIF AX tree stitching: failed OOPIF detaches immediately; valid OOPIF stays attached for interaction
-    let state = obs("state", json!({}), &cfg).await.unwrap();
+    let state = obs("state", json!({"include_snapshot": true}), &cfg)
+        .await
+        .unwrap();
     let elements = state["snapshot"]["elements"].as_array().unwrap();
     assert_eq!(elements.len(), 3);
     assert_eq!(elements[1]["frame_id"], "inproc-frame");
@@ -1239,7 +1242,10 @@ async fn browser_service_p0_p1_navigation_oopif_shadow_content_actionability_dow
     .await
     .unwrap();
     assert_eq!(ck_del["deleted"], "theme");
-    let ck_clear = ctl("cookies", json!({"action": "clear"}), &cfg)
+    assert!(ctl("cookies", json!({"action": "clear"}), &cfg)
+        .await
+        .is_err());
+    let ck_clear = ctl("cookies", json!({"action": "clear", "all": true}), &cfg)
         .await
         .unwrap();
     assert_eq!(ck_clear["cleared_all"], true);

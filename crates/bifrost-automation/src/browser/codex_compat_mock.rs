@@ -158,6 +158,13 @@ pub(crate) struct StrictCodexExtensionState {
     pub(crate) force_upload_other_error: bool,
     pub(crate) force_upload_js_exception: bool,
     pub(crate) force_navigate_error_url: Option<String>,
+    pub(crate) dialog_open_tabs: HashSet<i64>,
+    pub(crate) dialog_poisoned_tabs: HashSet<i64>,
+    pub(crate) block_page_close_on_dialog: bool,
+    pub(crate) detach_next_cdp_error: Option<String>,
+    pub(crate) force_page_download_behavior_error: bool,
+    pub(crate) force_hidden_visibility: bool,
+    pub(crate) force_dom_drag_not_found: bool,
     pub(crate) active_tab_id: Option<i64>,
     pub(crate) history_entries: Vec<(i64, String, String)>,
     pub(crate) history_index: usize,
@@ -331,6 +338,16 @@ impl StrictCodexExtensionState {
                 Err(e) => Err(e),
                 Ok((sid, _)) => {
                     let tab_id = params.get("tabId").and_then(Value::as_i64).unwrap_or(-1);
+                    if self.dialog_open_tabs.contains(&tab_id)
+                        || self.dialog_poisoned_tabs.contains(&tab_id)
+                    {
+                        self.dialog_poisoned_tabs.insert(tab_id);
+                        return json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "error": { "code": 1, "message": format!("Tab {tab_id} has an unresponsive page during cleanup. Check for a browser prompt and retry when the page responds.") }
+                        });
+                    }
                     match self.tabs.get(&tab_id).cloned() {
                         None => Err(format!("Browser tab {tab_id} does not exist")),
                         Some(tab) if tab.internal => {
@@ -352,6 +369,16 @@ impl StrictCodexExtensionState {
                 Err(e) => Err(e),
                 Ok((sid, _)) => {
                     let tab_id = params.get("tabId").and_then(Value::as_i64).unwrap_or(-1);
+                    if self.dialog_open_tabs.contains(&tab_id)
+                        || self.dialog_poisoned_tabs.contains(&tab_id)
+                    {
+                        self.dialog_poisoned_tabs.insert(tab_id);
+                        return json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "error": { "code": 1, "message": format!("Tab {tab_id} has an unresponsive page during cleanup. Check for a browser prompt and retry when the page responds.") }
+                        });
+                    }
                     if self.force_attach_error_tab == Some(tab_id) {
                         Err("access denied attaching debugger".to_string())
                     } else {
@@ -494,10 +521,17 @@ impl StrictCodexExtensionState {
                                 "error": { "code": 1, "message": "executeCdp missing commandParams" }
                             });
                         };
-                        if let Err(e) = self.require_owned_tab(&sid, tab_id) {
+                        if self.dialog_poisoned_tabs.contains(&tab_id) {
+                            Err(format!(
+                                "Tab {tab_id} has an unresponsive page during cleanup. Check for a browser prompt and retry when the page responds."
+                            ))
+                        } else if let Err(e) = self.require_owned_tab(&sid, tab_id) {
                             Err(e)
                         } else if !self.attached.contains(&tab_id) {
                             Err("Debugger unattached".to_string())
+                        } else if let Some(detach_err) = self.detach_next_cdp_error.take() {
+                            self.attached.remove(&tab_id);
+                            Err(detach_err)
                         } else {
                             self.cdp_log
                                 .push((tab_id, cdp_method.to_string(), cmd_params.clone()));
@@ -572,6 +606,9 @@ impl StrictCodexExtensionState {
             "Page.close" => {
                 if self.force_close_non_race_error_tab == Some(tab_id) {
                     return Err("permission denied closing pinned tab".to_string());
+                }
+                if self.block_page_close_on_dialog && self.dialog_open_tabs.contains(&tab_id) {
+                    return Err("Page.close blocked by active JavaScript dialog".to_string());
                 }
                 if self.simulate_close_race_tab == Some(tab_id) {
                     self.attached.remove(&tab_id);
@@ -677,6 +714,7 @@ impl StrictCodexExtensionState {
                 Ok(None)
             }
             "Page.handleJavaScriptDialog" => {
+                self.dialog_open_tabs.remove(&tab_id);
                 Self::push_on_cdp_event(
                     in_tx,
                     tab_id,
@@ -771,7 +809,13 @@ impl StrictCodexExtensionState {
             "Browser.setDownloadBehavior" => {
                 Err("Browser.setDownloadBehavior is not allowed on tab target".to_string())
             }
-            "Page.setDownloadBehavior" => Ok(None),
+            "Page.setDownloadBehavior" => {
+                if self.force_page_download_behavior_error {
+                    Err("Page.setDownloadBehavior is not allowed in extension debugger".to_string())
+                } else {
+                    Ok(None)
+                }
+            }
             "Network.getCookies" => Ok(Some(json!({ "cookies": self.cookies }))),
             "Network.setCookie" => {
                 self.cookies.push(json!({
@@ -784,8 +828,15 @@ impl StrictCodexExtensionState {
             }
             "Network.deleteCookies" => {
                 let target_name = params.get("name").and_then(Value::as_str).unwrap_or("");
-                self.cookies
-                    .retain(|c| c.get("name").and_then(Value::as_str) != Some(target_name));
+                let target_domain = params.get("domain").and_then(Value::as_str);
+                self.cookies.retain(|c| {
+                    let name_matches = c.get("name").and_then(Value::as_str) == Some(target_name);
+                    let domain_matches = match target_domain {
+                        Some(td) => c.get("domain").and_then(Value::as_str) == Some(td),
+                        None => true,
+                    };
+                    !(name_matches && domain_matches)
+                });
                 Ok(None)
             }
             "Network.clearBrowserCookies" => {
@@ -839,6 +890,12 @@ impl StrictCodexExtensionState {
                 }
             }
             "Runtime.evaluate" => {
+                if self.dialog_open_tabs.contains(&tab_id) {
+                    self.dialog_poisoned_tabs.insert(tab_id);
+                    return Err(format!(
+                        "Tab {tab_id} has an unresponsive page during cleanup. Check for a browser prompt and retry when the page responds."
+                    ));
+                }
                 let expr = params
                     .get("expression")
                     .and_then(Value::as_str)
@@ -851,8 +908,25 @@ impl StrictCodexExtensionState {
                     Ok(Some(json!({
                         "result": { "type": "object", "objectId": "obj-sel-501" }
                     })))
+                } else if expr == "document.visibilityState" {
+                    let vis = if self.force_hidden_visibility {
+                        "hidden"
+                    } else {
+                        "visible"
+                    };
+                    Ok(Some(json!({ "result": { "value": vis } })))
                 } else if expr == "document.readyState" {
                     Ok(Some(json!({ "result": { "value": "complete" } })))
+                } else if expr.contains("dragstart") && expr.contains("dragover") {
+                    if self.force_dom_drag_not_found {
+                        Ok(Some(json!({
+                            "result": { "value": { "ok": false, "reason": "source element not found" } }
+                        })))
+                    } else {
+                        Ok(Some(json!({
+                            "result": { "value": { "ok": true, "src_tag": "div", "dst_tag": "div", "draggable": true } }
+                        })))
+                    }
                 } else if expr.contains("const rootSelector =") {
                     Ok(Some(json!({
                         "result": {

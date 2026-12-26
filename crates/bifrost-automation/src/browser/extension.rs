@@ -1,4 +1,4 @@
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -14,6 +14,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::oneshot;
 use tracing::{debug, info, warn};
 
+use crate::browser::cdp::is_extension_session_broken_error_msg;
 use crate::browser::discovery::CdpTargetInfo;
 use crate::config::{AutomationError, Result};
 
@@ -687,6 +688,15 @@ impl ExtensionBridgeClient {
         self.call("ping", json!({})).await.is_ok()
     }
 
+    /// Queries the local native host's attachment table without sending an extension RPC.
+    pub(crate) async fn is_tab_attached(&self, tab_id: i64) -> bool {
+        self.call("isAttached", json!({ "tabId": tab_id }))
+            .await
+            .ok()
+            .and_then(|v| v.get("attached").and_then(Value::as_bool))
+            .unwrap_or(false)
+    }
+
     /// Ensures a tab is owned by the Codex session and has the Chrome debugger attached.
     /// Pre-existing user tabs are automatically claimed via `claimUserTab` before retrying `attach`.
     pub(crate) async fn ensure_codex_attached(&self, tab_id: i64) -> Result<()> {
@@ -711,6 +721,30 @@ pub(crate) fn is_codex_unowned_tab_error(err: &AutomationError) -> bool {
     msg.contains("not part of browser session")
         || msg.contains("not owned")
         || msg.contains("unowned")
+}
+
+pub(crate) fn is_codex_not_attached_error(err: &AutomationError) -> bool {
+    let msg = err.to_string().to_ascii_lowercase();
+    is_codex_unowned_tab_error(err)
+        || msg.contains("debugger unattached")
+        || msg.contains("debugger is not attached")
+        || msg.contains("chrome_debugger_detached")
+}
+
+pub(crate) fn is_codex_dialog_cleanup_error(err: &AutomationError) -> bool {
+    let msg = err.to_string().to_ascii_lowercase();
+    msg.contains("unresponsive page during cleanup") || msg.contains("check for a browser prompt")
+}
+
+pub(crate) fn annotate_codex_dialog_error(op: &str, err: AutomationError) -> AutomationError {
+    let lower = err.to_string().to_ascii_lowercase();
+    if is_codex_dialog_cleanup_error(&err) || (op == "handle_dialog" && lower.contains("timed out"))
+    {
+        return AutomationError::BrowserCdp(format!(
+            "{err}. Recovery: a modal JavaScript dialog (alert/confirm/prompt) blocked the Codex extension bridge; dismiss the prompt directly in Chrome/Edge or switch to Bifrost's unpacked extension (`bifrost remote setup --install-extension`) / direct CDP (`bifrost browser launch`)."
+        ));
+    }
+    err
 }
 
 pub(crate) fn is_codex_close_race_error(err: &AutomationError) -> bool {
@@ -885,6 +919,7 @@ where
         Arc::new(Mutex::new(HashMap::new()));
     let event_buffers: Arc<Mutex<HashMap<i64, VecDeque<Value>>>> =
         Arc::new(Mutex::new(HashMap::new()));
+    let attached_tabs: Arc<Mutex<HashSet<i64>>> = Arc::new(Mutex::new(HashSet::new()));
     let stdout_lock: Arc<Mutex<W>> = Arc::new(Mutex::new(stdout));
     let next_req_id = Arc::new(AtomicU64::new(1));
 
@@ -997,6 +1032,7 @@ where
                 let expected_token = token.clone();
                 let pending_c = pending.clone();
                 let events_c = event_buffers.clone();
+                let attached_c = attached_tabs.clone();
                 let stdout_c = stdout_lock.clone();
                 let seq_c = next_req_id.clone();
                 let sid = session_id.clone();
@@ -1022,6 +1058,19 @@ where
                     let op = req.get("op").and_then(Value::as_str).unwrap_or("");
                     let params = req.get("params").cloned().unwrap_or_else(|| json!({}));
                     let wire_id = format!("bifrost:{}", seq_c.fetch_add(1, Ordering::SeqCst));
+
+                    if op == "isAttached" {
+                        let tab_id = params.get("tabId").and_then(Value::as_i64).unwrap_or(0);
+                        let attached = attached_c.lock().contains(&tab_id);
+                        let reply = json!({
+                            "jsonrpc": "2.0",
+                            "id": wire_id,
+                            "result": { "attached": attached },
+                        });
+                        let _ = write_half.write_all(format!("{reply}\n").as_bytes()).await;
+                        let _ = write_half.flush().await;
+                        return;
+                    }
 
                     if op == "drainEvents" {
                         let tab_id = params.get("tabId").and_then(Value::as_i64).unwrap_or(0);
@@ -1063,24 +1112,38 @@ where
                             json!({"error": format!("extension timed out handling '{op}'")})
                         }
                     };
-                    let has_err = reply.get("error").is_some_and(|v| !v.is_null());
-                    if !has_err {
-                        if matches!(op, "closeTab" | "detach") {
+                    let err_val = reply.get("error").filter(|v| !v.is_null());
+                    if err_val.is_none() {
+                        if matches!(op, "attach" | "executeCdp") {
                             if let Some(tab_id) = params.get("tabId").and_then(Value::as_i64) {
+                                attached_c.lock().insert(tab_id);
+                            }
+                        } else if matches!(op, "closeTab" | "detach") {
+                            if let Some(tab_id) = params.get("tabId").and_then(Value::as_i64) {
+                                attached_c.lock().remove(&tab_id);
                                 events_c.lock().remove(&tab_id);
                             }
                         } else if op == "finalizeTabs" && mode == BridgeProtocolMode::CodexCompat {
-                            let keep_ids: std::collections::HashSet<i64> = params
+                            let keep_ids: HashSet<i64> = params
                                 .get("keep")
                                 .and_then(Value::as_array)
                                 .into_iter()
                                 .flatten()
                                 .filter_map(|entry| entry.get("tabId").and_then(Value::as_i64))
                                 .collect();
+                            attached_c.lock().clear();
                             events_c.lock().retain(|tab_id, _| keep_ids.contains(tab_id));
                             let mut guard = turn_id_c.lock();
                             if *guard == tid {
                                 *guard = uuid::Uuid::new_v4().to_string();
+                            }
+                        }
+                    } else if matches!(op, "executeCdp" | "closeTab" | "attach") {
+                        if let (Some(tab_id), Some(err_v)) =
+                            (params.get("tabId").and_then(Value::as_i64), err_val)
+                        {
+                            if is_extension_session_broken_error_msg(&err_v.to_string()) {
+                                attached_c.lock().remove(&tab_id);
                             }
                         }
                     }
