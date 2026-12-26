@@ -695,3 +695,291 @@ fn feishu_forward_excerpt_never_restores_a_deleted_child() {
         "private excerpt"
     );
 }
+
+#[tokio::test]
+async fn fetch_thread_messages_paginates_deduplicates_and_hydrates_cards_and_forwards() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let list_calls = Arc::new(AtomicUsize::new(0));
+    let server_list_calls = Arc::clone(&list_calls);
+    let task = tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = listener.accept().await else {
+                break;
+            };
+            let list_calls = Arc::clone(&server_list_calls);
+            tokio::spawn(async move {
+                let service = service_fn(move |request: Request<Incoming>| {
+                    let list_calls = Arc::clone(&list_calls);
+                    async move {
+                        let path = request.uri().path();
+                        let query = request.uri().query().unwrap_or_default();
+                        let body = if path.ends_with("/auth/v3/tenant_access_token/internal") {
+                            r#"{"code":0,"tenant_access_token":"token","expire":7200}"#.to_string()
+                        } else if path.ends_with("/im/v1/messages") {
+                            assert!(query.contains("container_id_type=thread"));
+                            assert!(query.contains("container_id=omt_thread_1"));
+                            assert!(query.contains("sort_type=ByCreateTimeAsc"));
+                            let page = list_calls.fetch_add(1, Ordering::SeqCst);
+                            if page == 0 {
+                                assert!(!query.contains("page_token="));
+                                serde_json::json!({
+                                    "code": 0,
+                                    "data": {
+                                        "has_more": true,
+                                        "page_token": "tok_page_2",
+                                        "items": [
+                                            {
+                                                "message_id": "om_root",
+                                                "chat_id": "oc_group",
+                                                "msg_type": "text",
+                                                "sender": {"id": "ou_alice", "sender_type": "user"},
+                                                "body": {"content": r#"{"text":"需求背景：修复话题空消息"}"#},
+                                                "create_time": "100"
+                                            },
+                                            {
+                                                "message_id": "om_cardkit",
+                                                "chat_id": "oc_group",
+                                                "msg_type": "interactive",
+                                                "sender": {"id": "cli_bot", "sender_type": "app"},
+                                                "body": {"content": r#"{"card_id":"AAq9_thread"}"#},
+                                                "create_time": "200"
+                                            },
+                                            {
+                                                "message_id": "om_mf",
+                                                "chat_id": "oc_group",
+                                                "msg_type": "merge_forward",
+                                                "sender": {"id": "ou_bob", "sender_type": "user"},
+                                                "body": {"content": "Merged and Forwarded Message"},
+                                                "create_time": "300"
+                                            },
+                                            {
+                                                "message_id": "om_deleted",
+                                                "chat_id": "oc_group",
+                                                "msg_type": "text",
+                                                "deleted": true,
+                                                "sender": {"id": "ou_carol", "sender_type": "user"},
+                                                "body": {"content": ""},
+                                                "create_time": "350"
+                                            },
+                                            {
+                                                "chat_id": "oc_group",
+                                                "msg_type": "text",
+                                                "body": {"content": r#"{"text":"missing id skipped"}"#}
+                                            }
+                                        ]
+                                    }
+                                })
+                                .to_string()
+                            } else {
+                                assert!(query.contains("page_token=tok_page_2"));
+                                serde_json::json!({
+                                    "code": 0,
+                                    "data": {
+                                        "has_more": false,
+                                        "items": [
+                                            {
+                                                "message_id": "om_root",
+                                                "chat_id": "oc_group",
+                                                "msg_type": "text",
+                                                "sender": {"id": "ou_alice", "sender_type": "user"},
+                                                "body": {"content": r#"{"text":"duplicate ignored"}"#},
+                                                "create_time": "100"
+                                            },
+                                            {
+                                                "message_id": "om_file",
+                                                "chat_id": "oc_group",
+                                                "msg_type": "file",
+                                                "sender": {"id": "ou_dave", "sender_type": "user"},
+                                                "body": {"content": r#"{"file_key":"file_v3_1","file_name":"error.log","file_size":99}"#},
+                                                "create_time": "400"
+                                            },
+                                            {
+                                                "message_id": "om_mention",
+                                                "chat_id": "oc_group",
+                                                "msg_type": "text",
+                                                "sender": {"id": "ou_eve", "sender_type": "user"},
+                                                "mentions": [{"key": "@_user_1", "id": "ou_alice", "id_type": "open_id", "name": "Alice"}],
+                                                "body": {"content": r#"{"text":"@_user_1 看下日志"}"#},
+                                                "create_time": "500"
+                                            }
+                                        ]
+                                    }
+                                })
+                                .to_string()
+                            }
+                        } else if path.ends_with("/im/v1/messages/om_cardkit") {
+                            if query.contains("card_msg_content_type") {
+                                r#"{"code":0,"data":{"items":[{"message_id":"om_cardkit","chat_id":"oc_group","msg_type":"interactive","sender":{"id":"cli_bot","sender_type":"app"},"body":{"content":"{\"card_id\":\"AAq9_thread\"}"},"create_time":"200"}]}}"#.to_string()
+                            } else {
+                                r#"{"code":0,"data":{"items":[{"message_id":"om_cardkit","chat_id":"oc_group","msg_type":"interactive","sender":{"id":"cli_bot","sender_type":"app"},"body":{"content":"{\"schema\":\"2.0\",\"body\":{\"elements\":[{\"tag\":\"markdown\",\"content\":\"卡片展开内容\"}]}}"},"create_time":"200"}]}}"#.to_string()
+                            }
+                        } else if path.ends_with("/im/v1/messages/om_mf") {
+                            r#"{"code":0,"data":{"items":[{"message_id":"om_mf","chat_id":"oc_group","msg_type":"merge_forward","sender":{"id":"ou_bob","sender_type":"user"},"body":{"content":"Merged and Forwarded Message"},"create_time":"300"},{"message_id":"om_mf_child","upper_message_id":"om_mf","chat_id":"oc_group","msg_type":"text","sender":{"id":"ou_bob","sender_type":"user"},"body":{"content":"{\"text\":\"合并转发子消息\"}"},"create_time":"290"}]}}"#.to_string()
+                        } else {
+                            r#"{"code":404,"msg":"unexpected"}"#.to_string()
+                        };
+                        Ok::<_, hyper::Error>(
+                            Response::builder()
+                                .status(StatusCode::OK)
+                                .header("Content-Type", "application/json")
+                                .body(Full::new(Bytes::from(body)))
+                                .unwrap(),
+                        )
+                    }
+                });
+                let _ = http1::Builder::new()
+                    .serve_connection(TokioIo::new(stream), service)
+                    .await;
+            });
+        }
+    });
+
+    let result = FeishuProvider::new()
+        .fetch_thread_messages(
+            &config(format!("http://{address}/open-apis")),
+            "omt_thread_1",
+            DEFAULT_THREAD_FETCH_MAX_MESSAGES,
+        )
+        .await
+        .expect("fetch thread messages across pages");
+    assert_eq!(list_calls.load(Ordering::SeqCst), 2);
+    assert!(!result.truncated);
+    let ids: Vec<&str> = result
+        .messages
+        .iter()
+        .map(|m| m.message_id.as_str())
+        .collect();
+    assert_eq!(
+        ids,
+        vec![
+            "om_root",
+            "om_cardkit",
+            "om_mf",
+            "om_deleted",
+            "om_file",
+            "om_mention"
+        ]
+    );
+    assert_eq!(result.messages[0].text, "需求背景：修复话题空消息");
+    assert_eq!(result.messages[1].text, "卡片展开内容");
+    assert!(result.messages[2].text.contains("合并转发子消息"));
+    assert_eq!(result.messages[3].text, "[已撤回/删除的消息]");
+    assert_eq!(result.messages[4].files.len(), 1);
+    assert_eq!(
+        result.messages[4].files[0].name.as_deref(),
+        Some("error.log")
+    );
+    assert_eq!(result.messages[5].mentions.len(), 1);
+    task.abort();
+}
+
+#[tokio::test]
+async fn fetch_thread_messages_enforces_limits_truncation_hydration_fallback_and_errors() {
+    let provider = FeishuProvider::new();
+    let closed = config("http://127.0.0.1:9/open-apis".to_string());
+    assert!(provider
+        .fetch_thread_messages(&closed, "   ", 10)
+        .await
+        .expect_err("blank thread id must fail")
+        .to_string()
+        .contains("thread_id is empty"));
+
+    for (body, expected) in [
+        ("not-json", "response parse failed"),
+        (
+            r#"{"code":230027,"msg":"Lack of necessary permissions"}"#,
+            "im:message.group_msg",
+        ),
+        (r#"{"code":77,"msg":"thread error"}"#, "code=77"),
+        (
+            r#"{"code":0,"data":{"name":"missing-items"}}"#,
+            "missing data.items",
+        ),
+    ] {
+        let body = Box::leak(body.to_string().into_boxed_str());
+        let (base_url, task) = spawn_message_api(body).await;
+        let error = provider
+            .fetch_thread_messages(&config(base_url), "omt_err", 10)
+            .await
+            .expect_err("error fixture must fail")
+            .to_string();
+        assert!(error.contains(expected), "unexpected error: {error}");
+        task.abort();
+    }
+
+    // Truncation by max_messages limit and hydration resilience (chat mismatch & failure)
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let task = tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let service = service_fn(move |request: Request<Incoming>| async move {
+                    let path = request.uri().path();
+                    let body = if path.ends_with("/auth/v3/tenant_access_token/internal") {
+                        r#"{"code":0,"tenant_access_token":"token","expire":7200}"#
+                    } else if path.ends_with("/im/v1/messages") {
+                        r#"{"code":0,"data":{"has_more":true,"page_token":"p2","items":[{"message_id":"om_mismatch","chat_id":"oc_group","msg_type":"merge_forward","body":{"content":"Merged"}},{"message_id":"om_fail_hydrate","chat_id":"oc_group","msg_type":"interactive","body":{"content":"{\"card_id\":\"c1\"}"}},{"message_id":"om_over_limit","chat_id":"oc_group","msg_type":"text","body":{"content":"{\"text\":\"overflow\"}"}}]}}"#
+                    } else if path.ends_with("/im/v1/messages/om_mismatch") {
+                        r#"{"code":0,"data":{"items":[{"message_id":"om_mismatch","chat_id":"oc_other","msg_type":"merge_forward","body":{"content":"Merged"}}]}}"#
+                    } else {
+                        r#"{"code":500,"msg":"hydrate failed"}"#
+                    };
+                    Ok::<_, hyper::Error>(
+                        Response::builder()
+                            .status(StatusCode::OK)
+                            .header("Content-Type", "application/json")
+                            .body(Full::new(Bytes::from_static(body.as_bytes())))
+                            .unwrap(),
+                    )
+                });
+                let _ = http1::Builder::new()
+                    .serve_connection(TokioIo::new(stream), service)
+                    .await;
+            });
+        }
+    });
+    let truncated = provider
+        .fetch_thread_messages(&config(format!("http://{address}/open-apis")), "omt_cap", 2)
+        .await
+        .expect("fetch capped thread messages");
+    assert!(truncated.truncated);
+    assert_eq!(truncated.messages.len(), 2);
+    assert_eq!(truncated.messages[0].message_id, "om_mismatch");
+    assert_eq!(truncated.messages[1].message_id, "om_fail_hydrate");
+    task.abort();
+
+    // Closed server after cached token triggers thread list request network error
+    let token_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let token_addr = token_listener.local_addr().unwrap();
+    let token_task = tokio::spawn(async move {
+        if let Ok((stream, _)) = token_listener.accept().await {
+            let service = service_fn(|_: Request<Incoming>| async move {
+                Ok::<_, hyper::Error>(Response::new(Full::new(Bytes::from_static(
+                    br#"{"code":0,"tenant_access_token":"cached_tok","expire":7200}"#,
+                ))))
+            });
+            let _ = http1::Builder::new()
+                .serve_connection(TokioIo::new(stream), service)
+                .await;
+        }
+    });
+    let mut cfg = config(format!("http://{token_addr}/open-apis"));
+    cfg.app_id = Some("cli_net_err".to_string());
+    let _ = provider.fetch_thread_messages(&cfg, "omt_net", 10).await;
+    token_task.abort();
+    let net_err = provider
+        .fetch_thread_messages(&cfg, "omt_net", 10)
+        .await
+        .expect_err("closed endpoint after cached token must fail")
+        .to_string();
+    assert!(
+        net_err.contains("thread messages request failed")
+            || net_err.contains("token request failed")
+    );
+}

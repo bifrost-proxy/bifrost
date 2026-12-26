@@ -1286,3 +1286,104 @@ async fn feishu_thread_reply_falls_back_to_root_id_when_child_message_id_fails()
 
     server.abort();
 }
+
+#[tokio::test]
+async fn busy_thread_bare_mention_sends_non_empty_guide_and_empty_guide_is_guarded() {
+    let temp = tempfile::tempdir().unwrap();
+    let _data_dir_guard = EnvGuard::set_data_dir(temp.path());
+    let service = crate::handlers::im_gateway::ImGatewayService::new(temp.path());
+    let mut provider = test_provider();
+    provider.base_url = Some("http://127.0.0.1:9/open-apis".to_string());
+    let client = ImProviderClient::Feishu(Arc::clone(service.connection_manager.feishu_provider()));
+    let agent_config = service.agent_config_store.load();
+    let session_key = crate::im_gateway::group_context::build_group_thread_session_key(
+        &provider.id,
+        "oc_busy_thread",
+        "omt_busy",
+    );
+
+    // 1. Defensive guard on empty guide text prevents "guide message cannot be empty"
+    let empty_event = busy_thread_event("om_empty_guide", Some("omt_busy"), Some("om_root"), "", 1);
+    handle_busy_guide_command(
+        "   ",
+        &session_key,
+        &BusyMessageContext {
+            queue_manager: &service.queue_manager,
+            client: &client,
+            provider: &provider,
+            event: &empty_event,
+            message_log_store: &service.message_log_store,
+            agent_session_manager: &service.agent_session_manager,
+            progress_registry: &service.progress_registry,
+            external_cli_config_store: &service.external_cli_config_store,
+            agent_config: &agent_config,
+            group_context_store: &service.group_context_store,
+            group_turn_id: None,
+            default_mode: BusyMessageDefaultMode::ExternalGuide,
+            status_context: Default::default(),
+            default_work_dir: None,
+        },
+    )
+    .await;
+    assert!(service.queue_manager.queue_status(&session_key).is_empty());
+
+    // 2. Hydrated bare @bot thread prompt delivers cleanly as a non-empty live guide
+    let mut active =
+        crate::im_gateway::external_cli::install_test_active_guide_session(&session_key);
+    service
+        .queue_manager
+        .set_active_turn_thread_id(&session_key, Some("omt_busy"));
+    let bare_event = busy_thread_event(
+        "om_bare_busy",
+        Some("omt_busy"),
+        Some("om_root"),
+        "@_user_1",
+        2,
+    );
+    let prompt = crate::im_gateway::group_context::build_feishu_thread_history_prompt(
+        &[crate::im_gateway::group_context::FeishuThreadHistoryEntry {
+            message_id: "om_root".to_string(),
+            sender_id: "ou_alice".to_string(),
+            sender_name: Some("Alice".to_string()),
+            sender_type: Some("user".to_string()),
+            text: "请帮我检查这个报错".to_string(),
+            mentions: Vec::new(),
+            image_count: 0,
+            file_names: Vec::new(),
+            extra_attachment_count: 0,
+        }],
+        false,
+        "ou_bob",
+        Some("Bob"),
+        "",
+    );
+    let guide_responder = tokio::spawn(async move { active.respond_next(true).await });
+    handle_busy_message(
+        &prompt,
+        &session_key,
+        BusyMessageContext {
+            queue_manager: &service.queue_manager,
+            client: &client,
+            provider: &provider,
+            event: &bare_event,
+            message_log_store: &service.message_log_store,
+            agent_session_manager: &service.agent_session_manager,
+            progress_registry: &service.progress_registry,
+            external_cli_config_store: &service.external_cli_config_store,
+            agent_config: &agent_config,
+            group_context_store: &service.group_context_store,
+            group_turn_id: None,
+            default_mode: BusyMessageDefaultMode::ExternalGuide,
+            status_context: Default::default(),
+            default_work_dir: None,
+        },
+    )
+    .await;
+    let (_guide_id, delivered) = guide_responder
+        .await
+        .expect("join active guide session")
+        .expect("active guide session received non-empty hydrated prompt");
+    assert!(delivered.contains("请帮我检查这个报错"));
+    assert!(delivered
+        .contains(crate::im_gateway::group_context::FEISHU_THREAD_BARE_MENTION_INSTRUCTION));
+}

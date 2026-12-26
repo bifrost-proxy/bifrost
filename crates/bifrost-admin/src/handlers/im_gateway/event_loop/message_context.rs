@@ -66,6 +66,231 @@ pub(super) async fn hydrate_quote(
     (images, files, notices)
 }
 
+pub(super) struct HydratedFeishuThreadContext {
+    pub(super) entries: Vec<crate::im_gateway::group_context::FeishuThreadHistoryEntry>,
+    pub(super) truncated: bool,
+    pub(super) root_resources: Option<ReferencedGroupAttachments>,
+}
+
+fn local_thread_history_entries(
+    store: &ImGroupContextStore,
+    provider_id: &str,
+    chat_id: &str,
+    thread_id: &str,
+    root_message_id: &str,
+    current_message_id: Option<&str>,
+) -> Vec<crate::im_gateway::group_context::FeishuThreadHistoryEntry> {
+    use crate::im_gateway::group_context::FeishuThreadHistoryEntry;
+    let mut entries = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    if let Ok(Some(root)) = store.message_by_id(provider_id, chat_id, root_message_id) {
+        if Some(root.message_id.as_str()) != current_message_id
+            && seen.insert(root.message_id.clone())
+        {
+            entries.push(FeishuThreadHistoryEntry::from_group_record(&root));
+        }
+    }
+    if let Ok(records) = store.thread_messages(
+        provider_id,
+        chat_id,
+        thread_id,
+        crate::im_gateway::feishu::DEFAULT_THREAD_FETCH_MAX_MESSAGES,
+    ) {
+        for record in records {
+            if Some(record.message_id.as_str()) == current_message_id {
+                continue;
+            }
+            if seen.insert(record.message_id.clone()) {
+                entries.push(FeishuThreadHistoryEntry::from_group_record(&record));
+            }
+        }
+    }
+    entries
+}
+
+fn capture_root_resources(
+    store: &ImGroupContextStore,
+    provider_id: &str,
+    chat_id: &str,
+    root: &crate::im_gateway::feishu::FeishuFetchedMessage,
+    received_at: u64,
+) -> Result<Option<ReferencedGroupAttachments>, String> {
+    if root.images.is_empty() && root.files.is_empty() {
+        return Ok(None);
+    }
+    store.record_fetched_message(provider_id, chat_id, root, received_at)?;
+    Ok(Some(ReferencedGroupAttachments {
+        message_id: root.message_id.clone(),
+        images: root.images.clone(),
+        files: root.files.clone(),
+    }))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn hydrate_feishu_thread_history(
+    client: &ImProviderClient,
+    provider: &ImProviderConfig,
+    store: &ImGroupContextStore,
+    chat_id: &str,
+    thread_id: &str,
+    root_message_id: &str,
+    current_message_id: Option<&str>,
+    received_at: u64,
+    require_root_on_failure: bool,
+) -> Result<HydratedFeishuThreadContext, String> {
+    use crate::im_gateway::group_context::FeishuThreadHistoryEntry;
+
+    let Some(feishu) = client.feishu() else {
+        if require_root_on_failure {
+            return Err("Feishu topic root messages require a Feishu provider".to_string());
+        }
+        return Ok(HydratedFeishuThreadContext {
+            entries: local_thread_history_entries(
+                store,
+                &provider.id,
+                chat_id,
+                thread_id,
+                root_message_id,
+                current_message_id,
+            ),
+            truncated: false,
+            root_resources: None,
+        });
+    };
+
+    match feishu
+        .fetch_thread_messages(
+            provider,
+            thread_id,
+            crate::im_gateway::feishu::DEFAULT_THREAD_FETCH_MAX_MESSAGES,
+        )
+        .await
+    {
+        Ok(fetched) if !fetched.messages.is_empty() => {
+            if fetched
+                .messages
+                .iter()
+                .any(|msg| !msg.chat_id.is_empty() && msg.chat_id != chat_id)
+            {
+                return Err("话题消息不属于当前群聊，已拒绝读取以避免跨群泄露。".to_string());
+            }
+            let mut entries = Vec::with_capacity(fetched.messages.len());
+            let mut has_root = false;
+            let mut root_resources = None;
+            for msg in &fetched.messages {
+                if msg.message_id == root_message_id {
+                    has_root = true;
+                    root_resources =
+                        capture_root_resources(store, &provider.id, chat_id, msg, received_at)?;
+                }
+                if Some(msg.message_id.as_str()) != current_message_id {
+                    entries.push(FeishuThreadHistoryEntry::from_fetched(msg));
+                }
+            }
+            if !has_root {
+                match feishu.fetch_message(provider, root_message_id).await {
+                    Ok(root) => {
+                        if root.chat_id != chat_id {
+                            return Err(
+                                "话题根消息不属于当前群聊，已拒绝读取以避免跨群泄露。".to_string()
+                            );
+                        }
+                        root_resources = capture_root_resources(
+                            store,
+                            &provider.id,
+                            chat_id,
+                            &root,
+                            received_at,
+                        )?;
+                        if Some(root.message_id.as_str()) != current_message_id {
+                            entries.insert(0, FeishuThreadHistoryEntry::from_fetched(&root));
+                        }
+                    }
+                    Err(error) => {
+                        warn!(
+                            provider_id = %provider.id,
+                            thread_id = %thread_id,
+                            root_message_id = %root_message_id,
+                            error = %error,
+                            "failed to fetch missing Feishu thread root message"
+                        );
+                        if entries.is_empty() && require_root_on_failure {
+                            return Err(error.to_string());
+                        }
+                    }
+                }
+            }
+            Ok(HydratedFeishuThreadContext {
+                entries,
+                truncated: fetched.truncated,
+                root_resources,
+            })
+        }
+        other => {
+            if let Err(error) = other {
+                warn!(
+                    provider_id = %provider.id,
+                    thread_id = %thread_id,
+                    error = %error,
+                    "failed to list Feishu thread messages; falling back to root message and local ledger"
+                );
+            }
+            let mut entries = Vec::new();
+            let mut seen = std::collections::HashSet::new();
+            let mut root_resources = None;
+            let mut root_error = None;
+            match feishu.fetch_message(provider, root_message_id).await {
+                Ok(root) => {
+                    if root.chat_id != chat_id {
+                        return Err(
+                            "话题根消息不属于当前群聊，已拒绝读取以避免跨群泄露。".to_string()
+                        );
+                    }
+                    root_resources =
+                        capture_root_resources(store, &provider.id, chat_id, &root, received_at)?;
+                    if Some(root.message_id.as_str()) != current_message_id
+                        && seen.insert(root.message_id.clone())
+                    {
+                        entries.push(FeishuThreadHistoryEntry::from_fetched(&root));
+                    }
+                }
+                Err(error) => {
+                    warn!(
+                        provider_id = %provider.id,
+                        thread_id = %thread_id,
+                        root_message_id = %root_message_id,
+                        error = %error,
+                        "failed to fetch Feishu thread root message"
+                    );
+                    root_error = Some(error.to_string());
+                }
+            }
+            for local in local_thread_history_entries(
+                store,
+                &provider.id,
+                chat_id,
+                thread_id,
+                root_message_id,
+                current_message_id,
+            ) {
+                if seen.insert(local.message_id.clone()) {
+                    entries.push(local);
+                }
+            }
+            if entries.is_empty() {
+                if let Some(error) = root_error.filter(|_| require_root_on_failure) {
+                    return Err(error);
+                }
+            }
+            Ok(HydratedFeishuThreadContext {
+                entries,
+                truncated: false,
+                root_resources,
+            })
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(in crate::handlers::im_gateway) async fn resolve_p2p_quoted_message_and_tasks(
     client: &ImProviderClient,

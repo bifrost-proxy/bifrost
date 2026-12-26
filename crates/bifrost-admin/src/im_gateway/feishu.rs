@@ -31,7 +31,9 @@ use message_content::extract_feishu_message_text;
 pub(super) use message_content::parse_feishu_message_attachments;
 use message_content::{decode_content, parse_message};
 mod message_read;
-pub use message_read::FeishuFetchedMessage;
+pub use message_read::{
+    FeishuFetchedMessage, FeishuFetchedThreadMessages, DEFAULT_THREAD_FETCH_MAX_MESSAGES,
+};
 mod chat_ui;
 #[cfg(test)]
 pub(crate) use chat_ui::{

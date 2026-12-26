@@ -276,6 +276,62 @@ pub(super) async fn prepare_feishu_doc_comment_dispatch(
     })
 }
 
+pub(super) fn group_dispatch_session_key(
+    provider: &ImProviderConfig,
+    event: &ImEvent,
+) -> Option<String> {
+    let chat_id = event.source.chat_id.as_deref()?;
+    let base = if let Some((thread_id, _)) =
+        crate::im_gateway::group_context::feishu_thread_parts(event)
+    {
+        crate::im_gateway::group_context::build_group_thread_session_key(
+            &event.provider_id,
+            chat_id,
+            thread_id,
+        )
+    } else {
+        crate::im_gateway::group_context::build_group_session_key(&event.provider_id, chat_id)
+    };
+    Some(if provider.is_manager_mode() {
+        base
+    } else if let Some(rest) = base.strip_prefix("im:") {
+        if let Some((pid, suffix)) = rest.split_once(':') {
+            format!("im:{pid}:direct:{suffix}")
+        } else {
+            base
+        }
+    } else {
+        base
+    })
+}
+
+pub(super) fn resolve_route_agent_message_text(
+    is_group_event: bool,
+    provider: &ImProviderConfig,
+    event: &ImEvent,
+    inbound_dispatch: &PreparedInboundDispatch,
+    raw_message_text: &str,
+) -> Option<String> {
+    let has_attachments = event
+        .message
+        .as_ref()
+        .is_some_and(|message| !message.images.is_empty() || !message.files.is_empty());
+    let message_text = if is_group_event || provider.provider_type == ImProviderType::Feishu {
+        inbound_dispatch.message_text.clone()
+    } else {
+        event
+            .message
+            .as_ref()
+            .map(agent_message_text)
+            .unwrap_or_else(|| raw_message_text.to_string())
+    };
+    if message_text.trim().is_empty() && !has_attachments {
+        None
+    } else {
+        Some(message_text)
+    }
+}
+
 pub(super) fn session_key_for_provider_event(
     provider: &ImProviderConfig,
     event: &ImEvent,
@@ -307,6 +363,7 @@ pub(super) async fn prepare_group_worker_anchor_dispatch(
         return GroupInboundDispatch::Ambient;
     };
     if msg.mentions.is_empty() {
+        let _ = group_context_store.record_event(event, "worker_card_thread");
         return GroupInboundDispatch::Ambient;
     }
     let bot_identity = match client.feishu() {
@@ -326,6 +383,7 @@ pub(super) async fn prepare_group_worker_anchor_dispatch(
         ) {
             GroupInboundDispatch::AddressedElsewhere
         } else {
+            let _ = group_context_store.record_event(event, "worker_card_thread");
             GroupInboundDispatch::Ambient
         };
     }
@@ -335,7 +393,7 @@ pub(super) async fn prepare_group_worker_anchor_dispatch(
     ) {
         return GroupInboundDispatch::AddressedElsewhere;
     }
-    let rendered_text = match disposition {
+    let mut rendered_text = match disposition {
         crate::im_gateway::group_context::GroupMessageDisposition::AgentTrigger {
             active_request,
             ..
@@ -350,6 +408,56 @@ pub(super) async fn prepare_group_worker_anchor_dispatch(
         _ => agent_message_text(msg),
     };
     let _ = group_context_store.record_event(event, "worker_card_thread");
+    if rendered_text.trim().is_empty() {
+        let sender_id = event.source.user_id.as_deref().unwrap_or("unknown");
+        let sender_name = event.source.user_name.as_deref();
+        rendered_text = if let (Some(chat_id), Some((thread_id, root_message_id))) = (
+            event.source.chat_id.as_deref(),
+            crate::im_gateway::group_context::feishu_thread_parts(event),
+        ) {
+            match hydrate_feishu_thread_history(
+                client,
+                provider,
+                group_context_store,
+                chat_id,
+                thread_id,
+                root_message_id,
+                event.source.message_id.as_deref(),
+                event.received_at,
+                false,
+            )
+            .await
+            {
+                Ok(hydrated) => {
+                    crate::im_gateway::group_context::build_feishu_thread_history_prompt(
+                        &hydrated.entries,
+                        hydrated.truncated,
+                        sender_id,
+                        sender_name,
+                        "",
+                    )
+                }
+                Err(error) => {
+                    warn!(error = %error, "rejected Feishu worker-thread history hydration");
+                    crate::im_gateway::group_context::build_feishu_thread_history_prompt(
+                        &[],
+                        false,
+                        sender_id,
+                        sender_name,
+                        "",
+                    )
+                }
+            }
+        } else {
+            crate::im_gateway::group_context::build_feishu_thread_history_prompt(
+                &[],
+                false,
+                sender_id,
+                sender_name,
+                "",
+            )
+        };
+    }
     GroupInboundDispatch::Dispatch(Box::new(PreparedInboundDispatch {
         message_text: rendered_text,
         session_key: worker_anchor.manager_session_key.clone(),
@@ -445,10 +553,10 @@ pub(super) fn extract_worker_task_ids_from_text(text: &str) -> Vec<String> {
 
 mod feishu_ux;
 mod message_context;
-use message_context::hydrate_quote;
 #[cfg(test)]
 pub(super) use message_context::resolve_p2p_quoted_message_and_tasks;
 pub(super) use message_context::{expand_inbound, prepare_p2p_dispatch};
+use message_context::{hydrate_feishu_thread_history, hydrate_quote};
 
 impl EventDedup {
     pub(super) fn new() -> Self {
@@ -1268,19 +1376,7 @@ pub(super) async fn run_event_loop_with_options(
                     }
                 }
             } else {
-                let group_session_key =
-                    if provider.is_manager_mode() {
-                        event.source.chat_id.as_deref().map(|chat_id| {
-                            crate::im_gateway::group_context::build_group_session_key(
-                                &event.provider_id,
-                                chat_id,
-                            )
-                        })
-                    } else {
-                        event.source.chat_id.as_deref().map(|chat_id| {
-                            format!("im:{}:direct:group:{chat_id}", event.provider_id)
-                        })
-                    };
+                let group_session_key = group_dispatch_session_key(&provider, &event);
                 let session_busy = group_session_key
                     .as_deref()
                     .is_some_and(|key| agent_session_manager.is_session_active(key));
@@ -1432,6 +1528,7 @@ pub(super) async fn run_event_loop_with_options(
                     if !msg.text.trim().is_empty()
                         || !msg.images.is_empty()
                         || !msg.files.is_empty()
+                        || !inbound_dispatch.message_text.trim().is_empty()
                     {
                         let session_key = inbound_dispatch.session_key.clone();
                         let agent_message = inbound_dispatch.message_text.clone();
@@ -1611,24 +1708,16 @@ pub(super) async fn run_event_loop_with_options(
             }
             ImRouteAction::AgentChat { .. } => {
                 let raw_message_text = route_match.message_text.as_deref().unwrap_or("");
-                let has_attachments = event
-                    .message
-                    .as_ref()
-                    .is_some_and(|message| !message.images.is_empty() || !message.files.is_empty());
-                if raw_message_text.trim().is_empty() && !has_attachments {
+                let Some(message_text) = resolve_route_agent_message_text(
+                    is_group_event,
+                    &provider,
+                    &event,
+                    &inbound_dispatch,
+                    raw_message_text,
+                ) else {
                     pending_completion.complete();
                     continue;
-                }
-                let message_text =
-                    if is_group_event || provider.provider_type == ImProviderType::Feishu {
-                        inbound_dispatch.message_text.clone()
-                    } else {
-                        event
-                            .message
-                            .as_ref()
-                            .map(agent_message_text)
-                            .unwrap_or_else(|| raw_message_text.to_string())
-                    };
+                };
                 let session_key = inbound_dispatch.session_key.clone();
                 let agent_config =
                     effective_agent_config_for_provider(&agent_config_store.load(), &provider);
@@ -1772,24 +1861,16 @@ pub(super) async fn run_event_loop_with_options(
                 ..
             } => {
                 let raw_message_text = route_match.message_text.as_deref().unwrap_or("");
-                let has_attachments = event
-                    .message
-                    .as_ref()
-                    .is_some_and(|message| !message.images.is_empty() || !message.files.is_empty());
-                if raw_message_text.trim().is_empty() && !has_attachments {
+                let Some(message_text) = resolve_route_agent_message_text(
+                    is_group_event,
+                    &provider,
+                    &event,
+                    &inbound_dispatch,
+                    raw_message_text,
+                ) else {
                     pending_completion.complete();
                     continue;
-                }
-                let message_text =
-                    if is_group_event || provider.provider_type == ImProviderType::Feishu {
-                        inbound_dispatch.message_text.clone()
-                    } else {
-                        event
-                            .message
-                            .as_ref()
-                            .map(agent_message_text)
-                            .unwrap_or_else(|| raw_message_text.to_string())
-                    };
+                };
                 let session_key = inbound_dispatch.session_key.clone();
 
                 if matches!(message_text.trim(), "/q" | "/pwd")
@@ -2275,6 +2356,7 @@ pub(super) async fn prepare_group_inbound_dispatch(
                 && matches!(binding.state.as_str(), "recovering" | "initializing")
         });
         if message.mentions.is_empty() && !synthetic_startup_recovery {
+            let _ = store.record_event(event, "event");
             return Ok(GroupInboundDispatch::Ambient);
         }
         let bot_identity = if !message.mentions.is_empty() {
@@ -2296,6 +2378,7 @@ pub(super) async fn prepare_group_inbound_dispatch(
                 if matches!(disposition, GroupMessageDisposition::AddressedElsewhere) {
                     GroupInboundDispatch::AddressedElsewhere
                 } else {
+                    let _ = store.record_event(event, "event");
                     GroupInboundDispatch::Ambient
                 },
             );
@@ -2304,15 +2387,27 @@ pub(super) async fn prepare_group_inbound_dispatch(
             return Ok(GroupInboundDispatch::AddressedElsewhere);
         }
         let topic_command = topic_command_dispatch(&disposition, message);
+        let current_sender_id = event.source.user_id.as_deref().unwrap_or("unknown");
+        let current_sender_name = event.source.user_name.as_deref();
+        let current_message_id = event.source.message_id.as_deref();
         if let Some(binding) = binding {
             store.record_event(event, "event")?;
-            let recovering = event.source.message_id.as_deref()
-                == Some(binding.trigger_message_id.as_str())
+            let recovering = current_message_id == Some(binding.trigger_message_id.as_str())
                 && matches!(
                     binding.state.as_str(),
                     "waiting_source" | "initializing" | "recovering"
                 );
             let mut initial_message = binding.initial_message.clone();
+            if recovering && initial_message.trim().is_empty() {
+                initial_message =
+                    crate::im_gateway::group_context::build_feishu_thread_history_prompt(
+                        &[],
+                        false,
+                        current_sender_id,
+                        current_sender_name,
+                        "",
+                    );
+            }
             let resources = if recovering && binding.source_kind == "message_context" {
                 store.referenced_attachments_for_trigger(
                     &event.provider_id,
@@ -2323,22 +2418,47 @@ pub(super) async fn prepare_group_inbound_dispatch(
             };
             let (referenced_images, referenced_files, attachment_notices) =
                 hydrate_quote(client, provider, resources, &mut initial_message).await;
-            return Ok(GroupInboundDispatch::Dispatch(Box::new(
-                PreparedInboundDispatch {
-                    message_text: if recovering {
-                        initial_message
-                    } else if let Some((command, _)) = topic_command.as_ref() {
-                        command.clone()
-                    } else if let GroupMessageDisposition::AgentTrigger { active_request, .. } =
-                        &disposition
-                    {
+            let message_text = if recovering {
+                initial_message
+            } else if let Some((command, _)) = topic_command.as_ref() {
+                command.clone()
+            } else {
+                let rendered = match &disposition {
+                    GroupMessageDisposition::AgentTrigger { active_request, .. } => {
                         crate::im_gateway::group_context::render_message_mentions(
                             active_request,
                             &message.mentions,
                         )
-                    } else {
-                        agent_message_text(message)
-                    },
+                    }
+                    _ => agent_message_text(message),
+                };
+                if rendered.trim().is_empty() {
+                    let hydrated = hydrate_feishu_thread_history(
+                        client,
+                        provider,
+                        store,
+                        chat_id,
+                        thread_id,
+                        root_message_id,
+                        current_message_id,
+                        event.received_at,
+                        false,
+                    )
+                    .await?;
+                    crate::im_gateway::group_context::build_feishu_thread_history_prompt(
+                        &hydrated.entries,
+                        hydrated.truncated,
+                        current_sender_id,
+                        current_sender_name,
+                        "",
+                    )
+                } else {
+                    rendered
+                }
+            };
+            return Ok(GroupInboundDispatch::Dispatch(Box::new(
+                PreparedInboundDispatch {
+                    message_text,
                     session_key: binding.derived_session_key,
                     group_turn_id: None,
                     reset_group_context: topic_command
@@ -2408,32 +2528,43 @@ pub(super) async fn prepare_group_inbound_dispatch(
             source_thread_id,
             source_turn_id,
         ) = if let Some(anchor) = anchor.as_ref() {
-            let fallback_message = if anchor.status == "pending" {
-                let feishu = client.feishu().ok_or_else(|| {
-                    "Feishu topic root messages require a Feishu provider".to_string()
-                })?;
-                let root = feishu
-                    .fetch_message(provider, root_message_id)
-                    .await
-                    .map_err(|error| error.to_string())?;
-                if root.chat_id != chat_id {
-                    return Err("话题根消息不属于当前群聊，已拒绝读取以避免跨群泄露。".to_string());
-                }
-                Some(
-                    crate::im_gateway::group_context::build_feishu_thread_prompt(
-                        &root.sender_id,
-                        None,
-                        &root.text,
-                        event.source.user_id.as_deref().unwrap_or("unknown"),
-                        event.source.user_name.as_deref(),
-                        &active_request,
-                    ),
-                )
+            let bare_mention = active_request.trim().is_empty();
+            let require_root = anchor.status == "pending" && !bare_mention;
+            let hydrated = hydrate_feishu_thread_history(
+                client,
+                provider,
+                store,
+                chat_id,
+                thread_id,
+                root_message_id,
+                current_message_id,
+                event.received_at,
+                require_root,
+            )
+            .await?;
+            let has_intervening_replies = hydrated
+                .entries
+                .iter()
+                .any(|entry| entry.message_id != root_message_id);
+            let hydrated_prompt =
+                crate::im_gateway::group_context::build_feishu_thread_history_prompt(
+                    &hydrated.entries,
+                    hydrated.truncated,
+                    current_sender_id,
+                    current_sender_name,
+                    &active_request,
+                );
+            if bare_mention {
+                resources = hydrated.root_resources;
+            }
+            let message_text = if bare_mention || has_intervening_replies {
+                hydrated_prompt.clone()
             } else {
-                None
+                active_request
             };
+            let fallback_message = (anchor.status == "pending").then_some(hydrated_prompt);
             (
-                active_request,
+                message_text,
                 fallback_message,
                 "local_checkpoint".to_string(),
                 Some(anchor.adapter.clone()),
@@ -2444,38 +2575,25 @@ pub(super) async fn prepare_group_inbound_dispatch(
                 anchor.external_turn_id.clone(),
             )
         } else {
-            let feishu = client.feishu().ok_or_else(|| {
-                "Feishu topic root messages require a Feishu provider".to_string()
-            })?;
-            let root = feishu
-                .fetch_message(provider, root_message_id)
-                .await
-                .map_err(|error| error.to_string())?;
-            if root.chat_id != chat_id {
-                return Err("话题根消息不属于当前群聊，已拒绝读取以避免跨群泄露。".to_string());
-            }
-            if !root.images.is_empty() || !root.files.is_empty() {
-                store.record_fetched_message(
-                    &event.provider_id,
-                    chat_id,
-                    &root,
-                    event.received_at,
-                )?;
-                resources = Some(
-                    crate::im_gateway::group_context::ReferencedGroupAttachments {
-                        message_id: root.message_id,
-                        images: root.images,
-                        files: root.files,
-                    },
-                );
-            }
+            let hydrated = hydrate_feishu_thread_history(
+                client,
+                provider,
+                store,
+                chat_id,
+                thread_id,
+                root_message_id,
+                current_message_id,
+                event.received_at,
+                true,
+            )
+            .await?;
+            resources = hydrated.root_resources;
             (
-                crate::im_gateway::group_context::build_feishu_thread_prompt(
-                    &root.sender_id,
-                    None,
-                    &root.text,
-                    event.source.user_id.as_deref().unwrap_or("unknown"),
-                    event.source.user_name.as_deref(),
+                crate::im_gateway::group_context::build_feishu_thread_history_prompt(
+                    &hydrated.entries,
+                    hydrated.truncated,
+                    current_sender_id,
+                    current_sender_name,
                     &active_request,
                 ),
                 None,
@@ -2560,9 +2678,21 @@ pub(super) async fn prepare_group_inbound_dispatch(
     } else {
         None
     };
-    let disposition = classify_group_message(message, bot_identity.as_ref(), session_busy);
+    let mut disposition = classify_group_message(message, bot_identity.as_ref(), session_busy);
     if matches!(disposition, GroupMessageDisposition::AddressedElsewhere) {
         return Ok(GroupInboundDispatch::AddressedElsewhere);
+    }
+    if matches!(
+        &disposition,
+        GroupMessageDisposition::SystemCommand { command, .. } if command == "/help"
+    ) && crate::im_gateway::group_context::is_bare_bot_mention(message, bot_identity.as_ref())
+        && store.has_unassigned_ambient_messages(&event.provider_id, chat_id)?
+    {
+        disposition = GroupMessageDisposition::AgentTrigger {
+            kind: crate::im_gateway::group_context::GroupTriggerKind::Mention,
+            active_request: String::new(),
+            command_prefix: None,
+        };
     }
     // Only the addressed bot resolves a referenced message. Every provider may
     // run on a different machine, so the Feishu message API is authoritative;

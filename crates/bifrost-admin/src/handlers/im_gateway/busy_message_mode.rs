@@ -209,6 +209,19 @@ async fn handle_busy_guide_command_with_attachments(
     images: Vec<bifrost_agent::ChatImageInput>,
     files: Vec<crate::im_gateway::external_cli::ExternalCliFileInput>,
 ) {
+    let guide_text = guide_text.trim();
+    if guide_text.is_empty() && images.is_empty() && files.is_empty() {
+        release_busy_group_turn(ctx, "guide message is empty");
+        send_agent_reply(
+            ctx.client,
+            ctx.provider,
+            ctx.event,
+            "用法: /g <引导内容>",
+            ctx.message_log_store,
+        )
+        .await;
+        return;
+    }
     if should_isolate_cross_thread_busy_message(ctx.queue_manager, session_key, ctx.event) {
         info!(session_key = %session_key, "busy guide arrived from a different Feishu thread; queueing separately");
         return queue_busy_guide_with_attachments(
