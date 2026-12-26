@@ -9,6 +9,7 @@ export type ToolboxToolId =
   | "devtools"
   | "policy"
   | "remote-invoke"
+  | "automation"
   | "ai"
   | "asr";
 
@@ -37,6 +38,7 @@ export const TOOLBOX_ROUTE_PREFIXES = [
   "/devtools",
   "/policy",
   "/remote-invoke",
+  "/automation",
   "/ai",
 ] as const;
 
@@ -106,6 +108,14 @@ export const TOOLBOX_GROUPS: ToolboxGroup[] = [
         descriptionKey: "toolbox.tool.remoteInvoke.description",
         tag: "RELAY",
         accent: "blue",
+      },
+      {
+        id: "automation",
+        to: "/automation",
+        titleKey: "toolbox.tool.automation.title",
+        descriptionKey: "toolbox.tool.automation.description",
+        tag: "LOCAL",
+        accent: "amber",
       },
       {
         id: "ai",

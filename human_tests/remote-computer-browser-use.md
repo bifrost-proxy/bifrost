@@ -2,13 +2,13 @@
 
 ## 功能模块说明
 
-验证 Bifrost Remote Invoke 新增的专用 **Computer Use** 与 **Browser Use (Native CDP)** 能力，包括：
+验证 Bifrost 本机及远程调用可用的 **Computer Use** 与 **Browser Use (Native CDP)** 能力，包括：
 - 启动权限体检（macOS Accessibility / Screen Recording / Automation + 载体识别）与一键系统设置深链（dry-run 验证）
 - CLI `bifrost remote doctor`、`bifrost remote setup`、`bifrost remote computer --local`、`bifrost remote browser --local`
 - 标准 stdio MCP Server (`bifrost remote mcp`) 的 `initialize`、`tools/list`、`tools/call`（含截图 `image` block）
 - 原生 Rust CDP 客户端连接真实 Chromium/Chrome/Edge 进程完成导航、AX 树提取与 Diff、截图、DOM 点击/设值/JS 执行
 - 本地 Admin API (`/api/remote-invoke/automation/*`) 状态、配置持久化、紧急中止开关（AbortSwitch）与策略拒绝边界
-- WebUI `Settings → Remote Invoke` 中的 `Computer Use & Browser Use` 面板与启动引导弹窗在亮色/暗色双主题下可读性与交互验证
+- WebUI `工具箱 → 桌面与浏览器自动化` 中的 `Computer Use & Browser Use` 面板与启动引导弹窗在亮色/暗色双主题下可读性与交互验证
 
 ## 前置条件
 
@@ -91,13 +91,15 @@
   - 触发紧急中止后，后续 `/computer` 调用返回 HTTP 409 Conflict（`automation aborted`）。
   - 重置中止开关后恢复 `aborted: false`。
 
-### TC-RCB-07：WebUI 启动引导与 Settings → Remote Invoke 双主题检查
+### TC-RCB-07：工具箱独立自动化入口与远程授权（亮色、暗色）
 - **操作步骤**：
-  1. 访问运行中的临时实例 WebUI `http://127.0.0.1:<PORT>/_bifrost/settings?tab=remote-invoke`（及生产构建静态产物校验）。
-  2. 分别检查亮色（Light）与暗色（Dark）主题下的 `AutomationPanel` 与 `AutomationOnboardingModal`。
+  1. 在浏览器打开 `/_bifrost/toolbox`，分别使用亮色和暗色主题。未登录 Sync 时点击「桌面与浏览器自动化」（Computer Use & Browser Use），刷新详情页并通过面包屑返回。
+  2. 在有配对记录的测试环境中，打开旧链接 `/_bifrost/settings?tab=remote-invoke`。编辑设备授权，检查两项权限后取消。点击页面顶部的本机自动化链接。
+  3. 使用未完成首次引导的测试配置打开页面，检查引导弹窗和浏览器扩展接入选项。关闭弹窗后检查桌面和浏览器配置。
 - **预期结果**：
-  - 所有背景/边框/文本颜色均由 Ant Design token / CSS 变量驱动，无硬编码亮/暗背景色。
-  - 页面正确展示 Computer Use 权限项、Browser Use (CDP) 连接状态、Browser Extension Bridge（Install Local Extension / Open Folder / Copy Path / Enable Codex Bridge）、Emergency Stop 按钮、App 白名单/黑名单输入框以及 Grant 编辑器中的 Computer Use / Browser Use 下拉选择器。
+  - 两张卡片同级，`/_bifrost/automation` 可直接打开。工具箱保持选中，页面显示应用权限、应用名单、Browser Use (CDP) 连接状态、紧急停止和保存按钮。窄屏下操作按钮可见。
+  - 旧链接仍进入 Remote Invoke，Grant 编辑器保留 Computer Use / Browser Use 授权下拉框。页面不再嵌入本机配置，顶部链接进入同一独立页面。
+  - 启动引导独立展示系统权限和 Browser Extension Bridge，亮暗主题下状态标签与控件清晰可读。
 
 ### TC-RCB-08：内置本地扩展一键释放与 Codex 扩展协议兼容桥验证
 - **操作步骤**：
@@ -114,7 +116,7 @@
   2. 验证高危快捷键拦截：`bifrost remote computer --local press-key Super+q`；验证会话级应用审批开关开启后的 `approve-app` / `deny-app` 流程。
   3. 验证新增 CLI 子命令参数解析与原生 AX 动作路由：`set-value`、`perform-action`、`perform-secondary-action`、`select-text`、`key-down`、`key-up`、`click --coordinate-space image --no-ax-press`、`drag --steps 8 --duration-ms 200 --coordinate-space logical`、`paste "hello" --html "<b>hello</b>" --markdown "**hello**"`。
   4. 通过管道向 `bifrost remote mcp` 发送 `tools/list`，确认返回所有新增 `computer_*` 与 `browser_*` 工具；向 `bifrost remote mcp --target <CLIENT_ID>`（或已连接的远端目标）发送 `tools/call` (`computer_screenshot`)，验证远端调用通过 Relay 返回原生 MCP `image` 内容块且不向 stdout 输出杂散文本。
-  5. 检查 WebUI `Settings → Remote Invoke` 中 `AutomationPanel` 的 Rate Limit、Post-Action Settle、Block High-Risk Shortcuts、Require Per-App Approval、Physical Esc Emergency Abort 控件及 `takeover_active` 告警横幅在亮/暗主题下可读且可持久化保存。
+  5. 检查 WebUI `工具箱 → 桌面与浏览器自动化` 中 `AutomationPanel` 的 Rate Limit、Post-Action Settle、Block High-Risk Shortcuts、Require Per-App Approval、Physical Esc Emergency Abort 控件及 `takeover_active` 告警横幅在亮/暗主题下可读且可持久化保存。
 - **预期结果**：
   - `Super+q` 被 `block_high_risk_shortcuts` 策略拒绝并返回明确错误信息；`deny-app` 立即拦截后续目标应用操作。
   - 截图包含完整坐标映射元数据，CLI 与 MCP 工具清单覆盖全部 P0/P1 CUA 动作。
@@ -156,7 +158,7 @@
      - `bifrost remote computer --local deny-app Mail`
      - `bifrost remote computer --local clear-app-approval Mail`
      - 调用 `POST /_bifrost/api/remote-invoke/automation/approvals` 依次传入 `decision` 为 `always`、`session`、`deny`、`clear`、非法值（预期 HTTP 400），并对 `GET /_bifrost/api/remote-invoke/automation/approvals` 验证 HTTP 405。
-  3. 在浏览器打开 `http://127.0.0.1:<PORT>/_bifrost/settings?tab=remote-invoke`，在亮色（Light）与暗色（Dark）双主题下操作 `Per-App Approvals (Always / Session / Deny)` 卡片：输入应用名分别点击 `Approve Always`、`Approve Session`、`Deny`，再点击标签右侧关闭按钮清除对应决策。
+  3. 在浏览器打开 `http://127.0.0.1:<PORT>/_bifrost/automation`，在亮色（Light）与暗色（Dark）双主题下操作 `Per-App Approvals (Always / Session / Deny)` 卡片：输入应用名分别点击 `Approve Always`、`Approve Session`、`Deny`，再点击标签右侧关闭按钮清除对应决策。
 - **预期结果**：
   - 所有新增 CUA CLI 子命令与标志正确解析并分发至对应后端 op；`display0.png` 为合法 PNG 且与分屏敏感应用遮挡策略协同工作。
   - `GET /_bifrost/api/remote-invoke/automation/status` 中 `approvals` 精确反映 `always`、`session`、`denied` 数组；重启后 `always` 与 `denied` 仍保持持久化，`session` 自动清空。
@@ -195,7 +197,7 @@
      - 分段拖拽闭环：`bifrost remote computer --local drag-start --x 200 --y 200 --coordinate-space logical` → `drag-move --x 260 --y 240 --steps 6 --duration-ms 120` → `drag-end --x 320 --y 280`
      - 多步批处理：`bifrost remote computer --local batch --steps '[{"command":"status","args":{}},{"command":"clipboard_get","args":{}}]'` 及带 `--continue-on-error` 与非法 JSON `--steps "{bad"` 拒绝校验
   2. 验证实时 Pending App Approval WebUI 交互流：
-     - 在 WebUI `http://127.0.0.1:<PORT>/_bifrost/settings?tab=remote-invoke` 开启 `Require Per-App Approval`，保持页面打开不手动点击刷新。
+     - 在 WebUI `http://127.0.0.1:<PORT>/_bifrost/automation` 开启 `Require Per-App Approval`，保持页面打开不手动点击刷新。
      - 通过 API 或 CLI 触发对未批准应用的控制操作：`POST /_bifrost/api/remote-invoke/automation/computer`（`{"command":"activate","args":{"app":"TextEdit"}}`），观察返回 HTTP 403 且 `GET /_bifrost/api/remote-invoke/automation/status` 中 `approvals.pending` 包含 `"textedit"`。
      - 等待 WebUI 4 秒自动轮询出现 `Pending App Approval Requests` 警示卡片，分别在亮色（Light）与暗色（Dark）主题下检查对比度，然后点击该行 `Approve Session` / `Approve Always` / `Deny` 按钮。
   3. 核对主动 Esc 吞噬与原生桌面接管 HUD 状态：操控期间确认 `abort.takeover_active == true`，触发物理 `Esc` 后立即进入 `aborted: true` 且不向目标窗口透传 `Esc` 键。
@@ -255,7 +257,7 @@
      - `POST /_bifrost/api/remote-invoke/automation/helper/launch`
      - `POST /_bifrost/api/remote-invoke/automation/helper/status`（预期 HTTP 405）与 `GET /_bifrost/api/remote-invoke/automation/helper/install`（预期 HTTP 405）。
   3. 检查快速入口识别：`argv[0]` 为 `BifrostComputerUse` 或 `bifrost __cua-helper [--data-dir <PATH>]` 在 clap 解析前即分流至 macOS helper 主循环（非 macOS 返回明确不支持错误并退出码 1）。
-  4. 在浏览器打开 `http://127.0.0.1:<PORT>/_bifrost/settings?tab=remote-invoke` 与首次启动引导弹窗，在亮色（Light）和暗色（Dark）双主题下检查 `Bifrost Computer Use.app Helper (TCC + Overlay)` 卡片的 `Installed / Running / TCC Ready` 状态标签与一键 `Install & Launch Helper App` 按钮。
+  4. 在浏览器打开 `http://127.0.0.1:<PORT>/_bifrost/automation` 与首次启动引导弹窗，在亮色（Light）和暗色（Dark）双主题下检查 `Bifrost Computer Use.app Helper (TCC + Overlay)` 卡片的 `Installed / Running / TCC Ready` 状态标签与一键 `Install & Launch Helper App` 按钮。
 - **预期结果**：
   - `GET /helper/status` 返回完整状态 JSON（`installed`、`app_path`、`bundle_id`、`signed`、`running`、`accessibility_trusted`、`screen_recording_granted`、`overlay_available`）。
   - macOS 下安装流程创建并签名 `Bifrost Computer Use.app` 载体包（解耦终端 TCC 身份并支持全屏发光接管边框与虚拟光标）；Admin API 错误方法返回 HTTP 405。

@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import { isToolboxRoute, TOOLBOX_GROUPS } from "./toolboxData";
 
 describe("Toolbox catalog and route matching", () => {
-  it("groups all 8 tools under Proxy & Debugging and Remote & AI Automation", () => {
+  it("groups all 9 tools under Proxy & Debugging and Remote & AI Automation", () => {
     expect(TOOLBOX_GROUPS.map((group) => group.id)).toEqual([
       "proxy-debug",
       "remote-ai",
@@ -16,6 +16,7 @@ describe("Toolbox catalog and route matching", () => {
     ]);
     expect(TOOLBOX_GROUPS[1].tools.map((tool) => tool.to)).toEqual([
       "/remote-invoke",
+      "/automation",
       "/ai",
       "/ai/asr",
     ]);
@@ -36,6 +37,7 @@ describe("Toolbox catalog and route matching", () => {
       "/devtools/page-123",
       "/policy",
       "/remote-invoke",
+      "/automation",
       "/ai",
       "/ai/manager",
       "/ai/channels",
@@ -57,6 +59,7 @@ describe("Toolbox catalog and route matching", () => {
       "/settings",
       "/notifications",
       "/values-other",
+      "/automation-other",
     ]) {
       expect(isToolboxRoute(path), path).toBe(false);
     }

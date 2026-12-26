@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState, type CSSProperties } from "react";
+import { Link } from "react-router-dom";
 import {
   Alert,
   Badge,
@@ -108,7 +109,6 @@ import { usePairingRequestStore } from "../../../stores/usePairingRequestStore";
 import PairingRequestModal from "../../../components/PairingRequestModal";
 import type { SyncStatus } from "../../../api/sync";
 import { selectedShellPolicies } from "./shellGrant";
-import AutomationPanel from "./AutomationPanel";
 import type { PairingRequest } from "../../../api/remoteInvoke";
 import {
   getPowerStatus,
@@ -1829,12 +1829,15 @@ export default function RemoteInvokeTab({
             showIcon
             type="info"
             message={t("remoteInvoke.intro.title")}
-            description={t("remoteInvoke.intro.description")}
+            description={
+              <>
+                {t("remoteInvoke.intro.description")}{" "}
+                <Link to="/automation">
+                  {t("remoteInvoke.intro.automationLink")}
+                </Link>
+              </>
+            }
           />
-        </Col>
-
-        <Col xs={24}>
-          <AutomationPanel />
         </Col>
 
         <Col xs={24} md={12} style={{ display: "flex" }}>

@@ -1,6 +1,6 @@
 # Remote Computer Use & Browser Use 设计方案
 
-> 状态：已实现 | 更新时间：2026-12-25
+> 状态：已实现 | 更新时间：2026-12-26
 
 ## 1. 背景与目标
 
@@ -16,7 +16,7 @@ Bifrost Remote Invoke 当前已支持只读诊断（`query.readonly`）、受控
   3. **专用 Browser Use 引擎（`crates/bifrost-automation`）**：一期基于原生 Rust WebSocket CDP 实现，支持接管已开启远程调试端口的 Chrome/Edge 以及拉起/复用 `~/.bifrost/browser-profile/` 持久化受管浏览器（可选继承 Bifrost 代理），支持 Tab 管理、导航、`Accessibility.getFullAXTree` 索引化与 Diff、截图、点击/输入/设值/按键/滚动、JS 执行与原始 CDP 发送。
   4. **Remote Invoke 正交权限与 E2E 执行链路**：在 `crates/bifrost-admin` 中扩展正交权限 `ComputerUseScope` / `BrowserUseScope`（`none | observe | control`）与 `CommandKind::ComputerUse` / `CommandKind::BrowserUse`，支持 Target 本地策略持久化、观测/控制分级鉴权、审计日志与 Admin API。
   5. **Caller 侧 CLI + MCP 双入口**：提供 `bifrost remote computer ...`、`bifrost remote browser ...`、`bifrost remote setup`、`bifrost remote doctor` 以及标准 stdio JSON-RPC 2.0 MCP Server（`bifrost remote mcp`），直接返回文本与 `ImageContent` 截图供 Codex / Claude Code / TraeX 调用。
-  6. **WebUI 设置页与启动引导（双主题）**：在 `Settings → Remote Invoke` 增加自动化权限体检、App 策略与 Browser 接入管理，在配对审批/Grant 编辑支持配置 `computer_use` 与 `browser_use` 权限；首次启动且未完成引导时展示非阻塞引导弹窗（支持亮/暗主题与不再提示）。
+  6. **WebUI 设置页与启动引导（双主题）**：在 `工具箱 → 桌面与浏览器自动化` 管理本机系统权限、应用策略与浏览器连接，在配对审批/Grant 编辑支持配置 `computer_use` 与 `browser_use` 权限；首次启动且未完成引导时展示非阻塞引导弹窗（支持亮/暗主题与不再提示）。
 - **必须不破坏**
   - 现有 `query.readonly`、`shell.exec`、`file`、`power.mgmt`、`im.gateway` 远程调用与 Relay 协议完全向后兼容。
   - 现有代理主流程、系统代理、托盘与自动化测试护栏不受阻塞（支持 `BIFROST_DISABLE_AUTOMATION_PROMPT=1` 禁用启动提示）。
@@ -160,13 +160,15 @@ crates/bifrost-automation/src/
    - **每源站细粒度能力策略（Per-Origin Capability Policy）**：`BrowserUseConfig.origin_policies` 支持按源站模式（精确源站、`*.example.com` 或 `*`）独立开关 `allow_read`、`allow_write`、`allow_upload`、`allow_download`、`allow_raw_cdp`、`allow_cookies`，按首条命中规则执行最小权限隔离。
    - **持久 CDP 会话池与完整交互原语**：复用 Tab 级 CDP WebSocket 会话，持续支持 `console`、`handle_dialog`、`hover`、`drag`、`select_option`、`upload_file`、`wait_for`、`eval`、`cdp` 与 React/`contenteditable` 兼容 `set_value`。
 
-### 2.5 WebUI 启动引导与设置页（`web/`）
+### 2.5 WebUI 启动引导与自动化页面（`web/`）
+
+工具箱中的 `/automation` 和 `/remote-invoke` 是同级页面。Computer Use 与 Browser Use 是本机能力，无需登录 Sync 或启用 Remote Invoke 即可配置。远程调用仍受本机策略和调用方授权的双重限制。保留现有 `/api/remote-invoke/automation/*` 接口与存储格式。
 
 - `web/src/api/remoteInvoke.ts`：扩展 `ComputerUseScope`、`BrowserUseScope`、`PermissionTarget`、`AppApprovalsSnapshot`（含 `pending?: string[]`）、`BrowserOriginPolicy`、`ComputerUseConfig`、`BrowserUseConfig`（含 `origin_policies` 与 `download_dir`）、`AbortStatus`、`CuaHelperStatus`（含 `automation_permission`）、`AgentMcpStatus`、`AutomationReplRequest`、`AutomationStatusReport.approvals`、`AutomationStatusReport.local_agents` 与 `setAutomationAppApproval`、`openAutomationPermission(id, target?)`、`getCuaHelperStatus`、`installCuaHelperApp`、`launchCuaHelperApp`、`runAutomationRepl`、`getAutomationAgents`、`registerAutomationAgents`、`uninstallAutomationAgents` 等自动化 API。
-- `web/src/pages/Settings/tabs/AutomationPanel.tsx`：独立的 Computer Use & Browser Use 配置与权限体检面板（含接管态醒目告警横幅、**`Bifrost Computer Use.app` Helper (TCC + Overlay) 状态卡（展示 Accessibility / Screen Recording / Automation 三项 TCC 实时状态，运行中支持逐项转发授权）与一键 `Install & Launch Helper App` 按钮**、点击 `Authorize` 后立即刷新并短轮询（同时监听窗口回到焦点）自动收敛徽章到 `Granted` 且不覆盖未保存表单、**实时 `Pending App Approval Requests` 双主题警告卡片（支持一键 `Approve Always` / `Approve Session` / `Deny` 并即时刷新）**、在开启 `require_app_approval` 或 `takeover_active` 时每 4 秒静默轮询 `getAutomationStatus()` 不覆盖未保存表单、Esc 监听状态徽章、一键打开系统设置、刷新体检、紧急停止开关、App 放行/阻止列表、Per-App Approvals 管理卡片、速率限制/稳定等待/高危快捷键/按应用审批/物理 Esc 策略控件、受管浏览器启动与探测），严格遵守亮/暗双主题 Ant Design token 与 CSS 变量。
+- `web/src/pages/Automation/index.tsx`：独立的 Computer Use & Browser Use 配置与权限体检面板（含接管态醒目告警横幅、**`Bifrost Computer Use.app` Helper (TCC + Overlay) 状态卡（展示 Accessibility / Screen Recording / Automation 三项 TCC 实时状态，运行中支持逐项转发授权）与一键 `Install & Launch Helper App` 按钮**、点击 `Authorize` 后立即刷新并短轮询（同时监听窗口回到焦点）自动收敛徽章到 `Granted` 且不覆盖未保存表单、**实时 `Pending App Approval Requests` 双主题警告卡片（支持一键 `Approve Always` / `Approve Session` / `Deny` 并即时刷新）**、在开启 `require_app_approval` 或 `takeover_active` 时每 4 秒静默轮询 `getAutomationStatus()` 不覆盖未保存表单、Esc 监听状态徽章、一键打开系统设置、刷新体检、紧急停止开关、App 放行/阻止列表、Per-App Approvals 管理卡片、速率限制/稳定等待/高危快捷键/按应用审批/物理 Esc 策略控件、受管浏览器启动与探测），严格遵守亮/暗双主题 Ant Design token 与 CSS 变量。
 - `web/src/components/LocalAgentsMcpSection.tsx`：独立的 `Local Coding Agents (MCP)` 状态与一键 `Register to Local Agents` 组件（同时嵌入 `AutomationPanel` 与 `AutomationOnboardingModal`），展示已探测本机 Agent 的 MCP 注册状态与配置路径，支持全量一键注册与单 Agent 注册/移除，严格使用 Ant Design token 兼容亮/暗双主题并配齐双主题 Vitest 单元测试。
 - `web/src/components/AutomationOnboardingModal.tsx`：首次启动/权限未就绪时的非阻塞引导弹窗，在 Step 1 中内置 **`Bifrost Computer Use.app` Helper (TCC + Overlay)** 状态行（含 Accessibility / Screen Recording / Automation 三项 TCC 状态与运行态逐项授权转发）与一键安装启动按钮，并集成 `LocalAgentsMcpSection` 支持一键注册本机 Agent MCP，支持点击 `Authorize` 后立即刷新并短轮询自动更新状态、暂不提醒/不再提示，严格双主题兼容。
-- `web/src/pages/Settings/tabs/RemoteInvokeTab.tsx` 与配对审批组件：挂接 `AutomationPanel` 并在 Grant 审批/编辑中支持配置 `computer_use` 与 `browser_use` 权限。
+- `web/src/pages/Settings/tabs/RemoteInvokeTab.tsx` 与配对审批组件：仅在配对审批和 Grant 编辑时配置各调用方的 `computer_use` 与 `browser_use` 访问级别。Remote Invoke 通过链接引导用户前往独立配置页。
 
 ### 2.6 P2 延期规划（明确边界）
 
