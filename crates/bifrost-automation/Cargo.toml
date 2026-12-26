@@ -3,7 +3,7 @@ name = "bifrost-automation"
 version.workspace = true
 edition.workspace = true
 authors.workspace = true
-license.workspace = true
+license-file.workspace = true
 description = "Cross-platform Computer Use and Browser Use (CDP) automation engine with OS permission onboarding for Bifrost"
 
 [dependencies]

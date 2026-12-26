@@ -3,7 +3,7 @@ name = "bifrost-proxy"
 version.workspace = true
 edition.workspace = true
 authors.workspace = true
-license.workspace = true
+license-file.workspace = true
 description = "HTTP/HTTPS proxy server for Bifrost"
 
 [features]

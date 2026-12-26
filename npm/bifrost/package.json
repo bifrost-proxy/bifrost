@@ -2,7 +2,7 @@
   "name": "@bifrost-proxy/bifrost",
   "version": "0.0.0",
   "description": "High-performance HTTP/HTTPS/SOCKS5 proxy server written in Rust",
-  "license": "MIT",
+  "license": "SEE LICENSE IN LICENSE",
   "repository": {
     "type": "git",
     "url": "https://github.com/bifrost-proxy/bifrost"
@@ -39,7 +39,8 @@
     "lib/install-source.js",
     "lib/platform.js",
     "install.js",
-    "README.md"
+    "README.md",
+    "LICENSE"
   ],
   "optionalDependencies": {
     "@bifrost-proxy/bifrost-linux-x64": "0.0.0",

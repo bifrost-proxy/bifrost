@@ -2,7 +2,7 @@
   "name": "@bifrost-proxy/bifrost-darwin-x64",
   "version": "0.0.0",
   "description": "Bifrost CLI binary for macOS x64 (Intel)",
-  "license": "MIT",
+  "license": "SEE LICENSE IN LICENSE",
   "repository": {
     "type": "git",
     "url": "https://github.com/bifrost-proxy/bifrost"
@@ -32,6 +32,7 @@
   ],
   "files": [
     "bin/bifrost",
-    "README.md"
+    "README.md",
+    "LICENSE"
   ]
 }

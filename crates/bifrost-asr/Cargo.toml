@@ -3,7 +3,7 @@ name = "bifrost-asr"
 version.workspace = true
 edition.workspace = true
 authors.workspace = true
-license.workspace = true
+license-file.workspace = true
 description = "ASR pipeline, platform, and native engine boundary for Bifrost"
 
 [features]

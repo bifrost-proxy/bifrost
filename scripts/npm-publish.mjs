@@ -282,8 +282,9 @@ async function publishLocal() {
 
   for (const p of PLATFORMS) {
     copyFileSync(join(ROOT, "README.md"), join(NPM_DIR, p.npmPkg, "README.md"));
+    copyFileSync(join(ROOT, "LICENSE"), join(NPM_DIR, p.npmPkg, "LICENSE"));
   }
-  console.log("  ✅ Copied root README.md into all platform packages");
+  console.log("  ✅ Copied root README.md and LICENSE into all platform packages");
 
   console.log("\n3️⃣  Publishing current platform package...\n");
   console.log(`  📦 Publishing @bifrost-proxy/${localPlatform.npmPkg}...`);
@@ -309,7 +310,8 @@ async function publishLocal() {
 
   console.log("\n5️⃣  Publishing main package...\n");
   copyFileSync(join(ROOT, "README.md"), join(NPM_DIR, "bifrost", "README.md"));
-  console.log("  ✅ Copied root README.md into main package");
+  copyFileSync(join(ROOT, "LICENSE"), join(NPM_DIR, "bifrost", "LICENSE"));
+  console.log("  ✅ Copied root README.md and LICENSE into main package");
   if (!DRY_RUN) {
     console.log(`  ⏳ Waiting ${PUBLISH_INTERVAL_MS / 1000}s for platform packages to propagate...`);
     await sleep(PUBLISH_INTERVAL_MS);
@@ -372,8 +374,9 @@ async function publishCI() {
 
   for (const p of PLATFORMS) {
     copyFileSync(join(ROOT, "README.md"), join(NPM_DIR, p.npmPkg, "README.md"));
+    copyFileSync(join(ROOT, "LICENSE"), join(NPM_DIR, p.npmPkg, "LICENSE"));
   }
-  console.log("  ✅ Copied root README.md into all platform packages");
+  console.log("  ✅ Copied root README.md and LICENSE into all platform packages");
 
   console.log("\n3️⃣  Publishing platform packages...\n");
   const failedPlatforms = [];
@@ -401,7 +404,8 @@ async function publishCI() {
 
   console.log("\n4️⃣  Publishing main package...\n");
   copyFileSync(join(ROOT, "README.md"), join(NPM_DIR, "bifrost", "README.md"));
-  console.log("  ✅ Copied root README.md into main package");
+  copyFileSync(join(ROOT, "LICENSE"), join(NPM_DIR, "bifrost", "LICENSE"));
+  console.log("  ✅ Copied root README.md and LICENSE into main package");
   if (!DRY_RUN) {
     console.log(`  ⏳ Waiting ${PUBLISH_INTERVAL_MS / 1000}s for platform packages to propagate...`);
     await sleep(PUBLISH_INTERVAL_MS);

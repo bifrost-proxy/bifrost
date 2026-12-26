@@ -8,7 +8,7 @@
   <a href="https://github.com/bifrost-proxy/bifrost/actions"><img src="https://github.com/bifrost-proxy/bifrost/workflows/CI/badge.svg" alt="CI Status"></a>
   <a href="https://github.com/bifrost-proxy/bifrost/releases"><img src="https://img.shields.io/github/v/release/bifrost-proxy/bifrost" alt="Release"></a>
   <a href="https://github.com/bifrost-proxy/bifrost/releases"><img src="https://img.shields.io/github/downloads/bifrost-proxy/bifrost/total" alt="Downloads"></a>
-  <a href="https://github.com/bifrost-proxy/bifrost/blob/main/LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue.svg" alt="License"></a>
+  <a href="https://github.com/bifrost-proxy/bifrost/blob/main/LICENSE"><img src="https://img.shields.io/badge/license-MITNC--1.1-blue.svg" alt="License"></a>
 </p>
 
 > Language: **English** | [中文](README.md)
@@ -172,3 +172,7 @@ Traffic list/search defaults to newest request time first (`timestamp DESC, sequ
 - Breakpoint user guide: [`docs-en/breakpoint.md`](docs-en/breakpoint.md)
 - Project structure and modules: [`docs-en/architecture.md`](docs-en/architecture.md)
 - Agent Skill installation guide: [`docs-en/agent-skill.md`](docs-en/agent-skill.md)
+
+## License
+
+This project is licensed under the **MIT + No Capture License (MITNC-1.1)** (`SPDX-License-Identifier: LicenseRef-MITNC-1.1`). See [`LICENSE`](LICENSE) for the full text.

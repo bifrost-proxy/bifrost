@@ -3,7 +3,7 @@ name = "bifrost-power"
 version.workspace = true
 edition.workspace = true
 authors.workspace = true
-license.workspace = true
+license-file.workspace = true
 description = "Power management (keep-awake) for Bifrost — macOS IOKit assertion based, stubs on other platforms"
 
 [dependencies]
