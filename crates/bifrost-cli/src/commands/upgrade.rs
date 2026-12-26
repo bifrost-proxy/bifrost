@@ -1,4 +1,5 @@
 mod behavior;
+pub(crate) use behavior::DeferredAppManagedCliRestart;
 use behavior::*;
 mod desktop_companion;
 pub(crate) mod external_worker;
@@ -7,6 +8,7 @@ mod integrity;
 mod local_assets;
 mod manual;
 pub(crate) mod process_tree;
+mod target;
 mod tuning;
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 pub(crate) use desktop_companion::DESKTOP_UPGRADE_SHUTDOWN_ARG;
@@ -20,6 +22,7 @@ use install_method::*;
 use integrity::{verify_release_archive_checksum, ReleaseChecksums};
 use local_assets::*;
 use manual::upgrade_manual;
+use target::*;
 use tuning::DownloadTuning;
 #[cfg(test)]
 use tuning::{parse_positive_u64, parse_positive_usize};
@@ -177,61 +180,6 @@ struct UpgradeBehavior {
     expected_cli_port: Option<u16>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct DeferredAppManagedCliRestart {
-    restart_executable: PathBuf,
-    has_backup: bool,
-    should_restart_proxy: bool,
-}
-
-impl DeferredAppManagedCliRestart {
-    #[cfg(all(test, unix))]
-    pub(crate) fn new_for_test(
-        restart_executable: PathBuf,
-        has_backup: bool,
-        should_restart_proxy: bool,
-    ) -> Self {
-        Self {
-            restart_executable,
-            has_backup,
-            should_restart_proxy,
-        }
-    }
-
-    #[cfg(all(test, target_os = "macos"))]
-    pub(crate) fn has_backup_for_test(&self) -> bool {
-        self.has_backup
-    }
-
-    pub(crate) fn commit_and_restart_proxy(self) -> Result<(), BifrostError> {
-        self.commit_with(maybe_restart_running_proxy)
-    }
-
-    pub(crate) fn commit_with(
-        self,
-        restart_proxy: impl FnOnce(&Path) -> Result<(), BifrostError>,
-    ) -> Result<(), BifrostError> {
-        if self.has_backup {
-            cleanup_binary_backup(&self.restart_executable);
-        }
-        if self.should_restart_proxy {
-            restart_proxy(&self.restart_executable)?;
-        }
-        Ok(())
-    }
-
-    pub(crate) fn rollback_after_desktop_failure(self, desktop_reached_target: bool) {
-        if !self.has_backup {
-            return;
-        }
-        if desktop_reached_target {
-            cleanup_binary_backup(&self.restart_executable);
-        } else {
-            restore_binary_backup_best_effort(&self.restart_executable);
-        }
-    }
-}
-
 #[derive(Debug)]
 struct TimedCommandOutput {
     status: TimedCommandStatus,
@@ -286,157 +234,6 @@ fn mark_desktop_handoff_scheduled() {
 #[cfg_attr(not(windows), allow(dead_code))]
 fn mark_deferred_install_scheduled() {
     DEFERRED_INSTALL_SCHEDULED.store(true, Ordering::SeqCst);
-}
-
-fn get_target_triple() -> Option<&'static str> {
-    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-    {
-        Some("aarch64-apple-darwin")
-    }
-    #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
-    {
-        Some("x86_64-apple-darwin")
-    }
-    #[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "musl"))]
-    {
-        Some("x86_64-unknown-linux-musl")
-    }
-    #[cfg(all(target_os = "linux", target_arch = "x86_64", not(target_env = "musl")))]
-    {
-        if should_use_musl_fallback() {
-            Some("x86_64-unknown-linux-musl")
-        } else {
-            Some("x86_64-unknown-linux-gnu")
-        }
-    }
-    #[cfg(all(target_os = "linux", target_arch = "aarch64", target_env = "musl"))]
-    {
-        Some("aarch64-unknown-linux-musl")
-    }
-    #[cfg(all(target_os = "linux", target_arch = "aarch64", not(target_env = "musl")))]
-    {
-        if should_use_musl_fallback() {
-            Some("aarch64-unknown-linux-musl")
-        } else {
-            Some("aarch64-unknown-linux-gnu")
-        }
-    }
-    #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
-    {
-        Some("x86_64-pc-windows-msvc")
-    }
-    #[cfg(all(target_os = "windows", target_arch = "aarch64"))]
-    {
-        Some("aarch64-pc-windows-msvc")
-    }
-    #[cfg(not(any(
-        all(target_os = "macos", target_arch = "aarch64"),
-        all(target_os = "macos", target_arch = "x86_64"),
-        all(target_os = "linux", target_arch = "x86_64"),
-        all(target_os = "linux", target_arch = "aarch64"),
-        all(target_os = "windows", target_arch = "x86_64"),
-        all(target_os = "windows", target_arch = "aarch64"),
-    )))]
-    {
-        None
-    }
-}
-
-#[cfg(any(
-    test,
-    all(
-        target_os = "linux",
-        any(target_arch = "x86_64", target_arch = "aarch64"),
-        not(target_env = "musl")
-    )
-))]
-const MIN_GLIBC_VERSION: (u32, u32) = (2, 39);
-
-#[cfg(any(
-    test,
-    all(
-        target_os = "linux",
-        any(target_arch = "x86_64", target_arch = "aarch64"),
-        not(target_env = "musl")
-    )
-))]
-fn glibc_requires_musl_fallback(version: Option<(u32, u32)>) -> bool {
-    match version {
-        Some(version) => version < MIN_GLIBC_VERSION,
-        None => true,
-    }
-}
-
-#[cfg(all(
-    target_os = "linux",
-    any(target_arch = "x86_64", target_arch = "aarch64"),
-    not(target_env = "musl")
-))]
-fn should_use_musl_fallback() -> bool {
-    glibc_requires_musl_fallback(detect_glibc_version())
-}
-
-#[cfg(all(
-    target_os = "linux",
-    any(target_arch = "x86_64", target_arch = "aarch64"),
-    not(target_env = "musl")
-))]
-fn detect_glibc_version() -> Option<(u32, u32)> {
-    let output = Command::new("ldd").arg("--version").output().ok()?;
-
-    let text = String::from_utf8_lossy(&output.stdout).to_string()
-        + &String::from_utf8_lossy(&output.stderr);
-
-    if !text.to_lowercase().contains("glibc") && !text.to_lowercase().contains("gnu libc") {
-        return None;
-    }
-
-    let first_line = text.lines().next()?;
-    let version_str = first_line.split_whitespace().rfind(|word| {
-        let parts: Vec<&str> = word.split('.').collect();
-        parts.len() == 2 && parts[0].parse::<u32>().is_ok() && parts[1].parse::<u32>().is_ok()
-    })?;
-
-    let parts: Vec<&str> = version_str.split('.').collect();
-    let major = parts[0].parse::<u32>().ok()?;
-    let minor = parts[1].parse::<u32>().ok()?;
-    Some((major, minor))
-}
-
-#[cfg(target_os = "macos")]
-fn clear_quarantine_attr(path: &Path) {
-    use tracing::debug;
-    for flag in ["-c", "-d com.apple.quarantine", "-d com.apple.provenance"] {
-        let args: Vec<&str> = flag.split_whitespace().collect();
-        let result = Command::new("xattr").args(&args).arg(path).output();
-        match result {
-            Ok(output) if !output.status.success() => {
-                debug!(
-                    flag,
-                    path = %path.display(),
-                    stderr = %String::from_utf8_lossy(&output.stderr).trim(),
-                    "xattr removal returned non-zero (may be absent, safe to ignore)"
-                );
-            }
-            Err(e) => {
-                debug!(
-                    flag,
-                    path = %path.display(),
-                    error = %e,
-                    "failed to run xattr command"
-                );
-            }
-            _ => {}
-        }
-    }
-}
-
-fn get_musl_fallback_triple(target: &str) -> Option<String> {
-    match target {
-        "x86_64-unknown-linux-gnu" => Some("x86_64-unknown-linux-musl".to_string()),
-        "aarch64-unknown-linux-gnu" => Some("aarch64-unknown-linux-musl".to_string()),
-        _ => None,
-    }
 }
 
 fn command_status_with_timeout(
