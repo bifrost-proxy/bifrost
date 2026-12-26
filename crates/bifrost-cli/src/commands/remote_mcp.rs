@@ -599,8 +599,8 @@ fn browser_mcp_tools_schema() -> Vec<Value> {
         ("browser_wait_for", "Wait for a CSS selector, text content, or network idle condition in a browser tab.", &[], &[("tab_id", "string"), ("selector", "string"), ("text", "string"), ("network_idle", "boolean"), ("timeout_ms", "integer")], &[]),
         ("browser_wait_for_response", "Wait for a matching HTTP network response in a browser tab, optionally returning the response body.", &["url_pattern"], &[("url_pattern", "string"), ("status", "integer"), ("include_body", "boolean"), ("timeout_ms", "integer"), ("tab_id", "string")], &[]),
         ("browser_console", "Read captured browser console and page error messages, optionally filtered by level or cleared.", &[], &[("tab_id", "string"), ("level", "string"), ("clear", "boolean")], &[]),
-        ("browser_press_key", "Dispatch a key chord (e.g. Return, Tab, Super+a) to a tab.", &["key"], &[("key", "string"), ("tab_id", "string"), ("element_index", "integer")], &[]),
-        ("browser_scroll", "Scroll a browser tab.", &[], &[("amount", "number"), ("tab_id", "string"), ("element_index", "integer"), ("x", "number"), ("y", "number")], &[("direction", DIR)]),
+        ("browser_press_key", "Dispatch a key chord (e.g. Return, Tab, Super+a) to a tab.", &["key"], &[("key", "string"), ("tab_id", "string"), ("element_index", "integer"), ("selector", "string")], &[]),
+        ("browser_scroll", "Scroll a browser tab.", &[], &[("amount", "number"), ("tab_id", "string"), ("element_index", "integer"), ("selector", "string"), ("x", "number"), ("y", "number")], &[("direction", DIR)]),
         ("browser_eval", "Evaluate JavaScript inside the browser tab.", &["expression"], &[("expression", "string"), ("tab_id", "string")], &[]),
         ("browser_batch", "Execute multiple Browser Use operations sequentially in a single round trip.", &["steps"], &[("steps", "array:object"), ("stop_on_error", "boolean"), ("tab_id", "string")], &[]),
         ("browser_cdp", "Send a raw Chrome DevTools Protocol command to the tab.", &["method"], &[("method", "string"), ("params", "object"), ("tab_id", "string")], &[]),
@@ -727,6 +727,11 @@ pub fn enrich_mcp_error_guidance(tool_name: &str, err: String) -> String {
     {
         return format!(
             "{err}\nNext step: Call `list_devices` to inspect local readiness and paired remote devices, pass `device: \"local\"` to run locally, or run `bifrost remote conn up <pair-code>` to pair a remote device."
+        );
+    }
+    if lower.contains("screen is locked") {
+        return format!(
+            "{err}\nNext step: Unlock the macOS screen before running interactive Computer Use actions (read-only observe tools such as `computer_status`, `computer_apps`, `computer_windows`, `computer_state`, and `computer_screenshot` work while locked)."
         );
     }
     if lower.contains("accessibility permission")

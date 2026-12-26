@@ -18,6 +18,7 @@ use crate::browser::cdp_content::{
 };
 use crate::browser::cdp_dom::{
     DEEP_ELEMENT_FROM_POINT_JS, DOM_DRAG_FALLBACK_JS, VIEWPORT_RECT_DEEP_JS,
+    WAIT_FOR_SELECTOR_VISIBLE_JS,
 };
 use crate::browser::cdp_extra::{dispatch_extra_tab_command, ResolvedElementRef};
 use crate::computer::MouseButton;
@@ -216,6 +217,7 @@ pub(crate) async fn dispatch_tab_command(
                 _ => MouseButton::Left,
             };
             let click_count = opt_u64(args, "click_count", 1).clamp(1, 3) as u32;
+            let force = opt_bool(args, "force", false);
             let method = Box::pin(session.click_target(
                 indices.element.as_ref(),
                 selector,
@@ -223,6 +225,7 @@ pub(crate) async fn dispatch_tab_command(
                 y,
                 button,
                 click_count,
+                force,
             ))
             .await?;
             let mut clicked = json!({
@@ -611,7 +614,12 @@ async fn resolve_point_from_args(
     if let Some(t) = target {
         let (oopif_sid, offset) = session.oopif_context(Some(t));
         return session
-            .resolve_backend_node_center_in_session(t.backend_node_id, oopif_sid.as_deref(), offset)
+            .resolve_backend_node_center_in_session(
+                t.backend_node_id,
+                oopif_sid.as_deref(),
+                t.oopif_target_id(),
+                offset,
+            )
             .await;
     }
     if let Some(sel) = opt_trimmed_str(args, sel_key) {
@@ -999,6 +1007,7 @@ impl CdpSession {
         }))
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn click_target(
         &mut self,
         target: Option<&ResolvedElementRef>,
@@ -1007,15 +1016,56 @@ impl CdpSession {
         y: f64,
         button: MouseButton,
         click_count: u32,
+        force: bool,
     ) -> Result<&'static str> {
+        let btn_code = mouse_button_dom_code(button);
+        let count = click_count.max(1);
+        // When `force` is requested on a concrete DOM target, dispatch directly on the element
+        // so occluding overlays do not intercept a coordinate pointer click.
+        if force && (target.is_some() || selector.is_some()) {
+            if let Ok(None) = self
+                .try_dom_click_element(target, selector, x, y, btn_code, count)
+                .await
+            {
+                return Ok("dom_force");
+            }
+        }
         if self.ensure_visible_for_mouse_input().await? {
             self.dispatch_cdp_mouse_click(x, y, button, click_count)
                 .await?;
             return Ok("cdp_input");
         }
 
-        let btn_code = mouse_button_dom_code(button);
-        let count = click_count.max(1);
+        if target.is_some() || selector.is_some() {
+            match self
+                .try_dom_click_element(target, selector, x, y, btn_code, count)
+                .await
+            {
+                Ok(None) => return Ok("dom_fallback"),
+                Ok(Some(reason)) => {
+                    return Err(AutomationError::BrowserCdp(format!(
+                        "tab is hidden (visibilityState='hidden') and DOM click fallback failed: {reason}"
+                    )));
+                }
+                Err(err) => return Err(err),
+            }
+        }
+
+        self.dispatch_dom_click_at_point(x, y, button, click_count)
+            .await?;
+        Ok("dom_fallback")
+    }
+
+    /// Returns `Ok(None)` when the target element was clicked, or `Ok(Some(reason))` if not found.
+    async fn try_dom_click_element(
+        &mut self,
+        target: Option<&ResolvedElementRef>,
+        selector: Option<&str>,
+        x: f64,
+        y: f64,
+        btn_code: u8,
+        count: u32,
+    ) -> Result<Option<String>> {
         if let Some(el_ref) = target {
             let (oopif_sid, offset) = self.oopif_context(Some(el_ref));
             let local_x = x - offset.0;
@@ -1048,16 +1098,15 @@ impl CdpSession {
                     "DOM click fallback threw exception: {exc}"
                 )));
             }
-            if res.pointer("/result/value/found").and_then(Value::as_bool) != Some(true) {
-                let reason = res
-                    .pointer("/result/value/reason")
-                    .and_then(Value::as_str)
-                    .unwrap_or("element could not be clicked");
-                return Err(AutomationError::BrowserCdp(format!(
-                    "tab is hidden (visibilityState='hidden') and DOM click fallback failed: {reason}"
-                )));
+            if res.pointer("/result/value/found").and_then(Value::as_bool) == Some(true) {
+                return Ok(None);
             }
-            return Ok("dom_fallback");
+            let reason = res
+                .pointer("/result/value/reason")
+                .and_then(Value::as_str)
+                .unwrap_or("element could not be clicked")
+                .to_string();
+            return Ok(Some(reason));
         }
 
         if let Some(sel) = selector.map(str::trim).filter(|s| !s.is_empty()) {
@@ -1073,21 +1122,17 @@ impl CdpSession {
                 }})()"
             );
             let val = self.eval_js(&expr).await?;
-            if val.get("found").and_then(Value::as_bool) != Some(true) {
-                let reason = val
-                    .get("reason")
-                    .and_then(Value::as_str)
-                    .unwrap_or("selector not found");
-                return Err(AutomationError::BrowserCdp(format!(
-                    "tab is hidden (visibilityState='hidden') and DOM click fallback for '{sel}' failed: {reason}"
-                )));
+            if val.get("found").and_then(Value::as_bool) == Some(true) {
+                return Ok(None);
             }
-            return Ok("dom_fallback");
+            let reason = val
+                .get("reason")
+                .and_then(Value::as_str)
+                .unwrap_or("selector not found")
+                .to_string();
+            return Ok(Some(reason));
         }
-
-        self.dispatch_dom_click_at_point(x, y, button, click_count)
-            .await?;
-        Ok("dom_fallback")
+        Ok(Some("target element not found".to_string()))
     }
 
     pub async fn hover_point(&mut self, x: f64, y: f64) -> Result<()> {
@@ -1197,11 +1242,7 @@ impl CdpSession {
         let stx = if to_x.is_finite() { to_x } else { 0.0 };
         let sty = if to_y.is_finite() { to_y } else { 0.0 };
         let expr = format!(
-            "(() => {{\
-                {DEEP_QUERY_SELECTOR_JS}\
-                {DEEP_ELEMENT_FROM_POINT_JS}\
-                return ({DOM_DRAG_FALLBACK_JS})({from_sel_json}, {to_sel_json}, {sfx}, {sfy}, {stx}, {sty});\
-            }})()"
+            "(() => {{ {DEEP_QUERY_SELECTOR_JS} {DEEP_ELEMENT_FROM_POINT_JS} return ({DOM_DRAG_FALLBACK_JS})({from_sel_json}, {to_sel_json}, {sfx}, {sfy}, {stx}, {sty}); }})()"
         );
         let val = self.eval_js(&expr).await?;
         if val.get("ok").and_then(Value::as_bool) != Some(true) {
@@ -1377,16 +1418,7 @@ impl CdpSession {
             if let Some(selector_str) = sel {
                 let sel_json = serde_json::to_string(selector_str)?;
                 let expr = format!(
-                    "(() => {{\
-                        {DEEP_QUERY_SELECTOR_JS}\
-                        const el = querySelectorDeep(document, {sel_json});\
-                        if (!el) return {{ found: false, visible: false }};\
-                        const view = (el.ownerDocument && el.ownerDocument.defaultView) || window;\
-                        const style = view && typeof view.getComputedStyle === 'function' ? view.getComputedStyle(el) : null;\
-                        const rect = el.getBoundingClientRect ? el.getBoundingClientRect() : {{ width: 1, height: 1 }};\
-                        const visible = (!style || (style.display !== 'none' && style.visibility !== 'hidden' && parseFloat(style.opacity || '1') > 0)) && (rect.width > 0 || rect.height > 0);\
-                        return {{ found: true, visible: visible }};\
-                    }})()"
+                    "(() => {{ {DEEP_QUERY_SELECTOR_JS} return ({WAIT_FOR_SELECTOR_VISIBLE_JS})({sel_json}); }})()"
                 );
                 let val = self.eval_js(&expr).await?;
                 sel_ok = val.as_bool() == Some(true)

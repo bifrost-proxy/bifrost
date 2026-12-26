@@ -935,3 +935,251 @@ fn bug07_and_bug05_dom_js_pierces_shadow_dom_and_same_origin_iframes_and_dispatc
         ]
     );
 }
+
+#[tokio::test]
+async fn bug10_bug11_bug12_bug14_oopif_live_offset_ws_scroll_fallback_force_dom_click_and_batch_endpoint_propagation(
+) {
+    use futures_util::{SinkExt, StreamExt};
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::Arc;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+    use tokio_tungstenite::tungstenite::Message;
+
+    let http_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let http_addr = http_listener.local_addr().unwrap();
+    let ws_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ws_addr = ws_listener.local_addr().unwrap();
+    let ws_url = format!("ws://127.0.0.1:{}/devtools/page/t-torture", ws_addr.port());
+    let dom_scroll_calls = Arc::new(AtomicUsize::new(0));
+    let dom_click_calls = Arc::new(AtomicUsize::new(0));
+    let mouse_clicks = Arc::new(parking_lot::Mutex::new(Vec::<(f64, f64)>::new()));
+    let sc_c = Arc::clone(&dom_scroll_calls);
+    let dc_c = Arc::clone(&dom_click_calls);
+    let mc_c = Arc::clone(&mouse_clicks);
+
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = ws_listener.accept().await {
+            let sc = Arc::clone(&sc_c);
+            let dc = Arc::clone(&dc_c);
+            let mc = Arc::clone(&mc_c);
+            tokio::spawn(async move {
+                let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+                while let Some(Ok(Message::Text(txt))) = ws.next().await {
+                    let req: Value = serde_json::from_str(&txt).unwrap();
+                    let id = req["id"].as_u64().unwrap();
+                    let method = req["method"].as_str().unwrap();
+                    let sid = req.get("sessionId").and_then(Value::as_str);
+                    let params = req.get("params").cloned().unwrap_or_else(|| json!({}));
+                    let result = match method {
+                        "Page.getFrameTree" => json!({
+                            "frameTree": { "frame": { "id": "main" }, "childFrames": [] }
+                        }),
+                        "Accessibility.getFullAXTree" if sid == Some("oopif-sid-1") => json!({
+                            "nodes": [{
+                                "nodeId": "o1",
+                                "backendDOMNodeId": 901,
+                                "role": { "value": "button" },
+                                "name": { "value": "OOPIF Go" }
+                            }]
+                        }),
+                        "Accessibility.getFullAXTree" => json!({
+                            "nodes": [
+                                { "nodeId": "1", "role": { "value": "RootWebArea" }, "name": { "value": "Main" }, "childIds": ["2"] },
+                                { "nodeId": "2", "backendDOMNodeId": 101, "role": { "value": "button" }, "name": { "value": "Main Btn" } }
+                            ]
+                        }),
+                        "Target.getTargets" => json!({
+                            "targetInfos": [{ "targetId": "oopif-target-1", "type": "iframe" }]
+                        }),
+                        "Target.attachToTarget" => json!({ "sessionId": "oopif-sid-1" }),
+                        "DOM.getFrameOwner" => json!({ "backendNodeId": 500 }),
+                        "DOM.resolveNode" => {
+                            let bid = params
+                                .get("backendNodeId")
+                                .and_then(Value::as_i64)
+                                .unwrap_or(0);
+                            json!({ "object": { "objectId": format!("obj-{bid}") } })
+                        }
+                        "Runtime.callFunctionOn" => {
+                            let fn_decl = params
+                                .get("functionDeclaration")
+                                .and_then(Value::as_str)
+                                .unwrap_or("");
+                            if fn_decl.contains("oopif_x") {
+                                json!({ "result": { "value": { "oopif_x": 120.0, "oopif_y": 240.0 } } })
+                            } else if fn_decl.contains("center_x") {
+                                json!({ "result": { "value": { "center_x": 30.0, "center_y": 15.0 } } })
+                            } else if fn_decl.contains("elementFromPoint") {
+                                json!({ "result": { "value": { "ok": true, "ready": true, "found": true, "occluded": false, "x": 30.0, "y": 15.0 } } })
+                            } else {
+                                json!({ "result": { "value": { "found": true, "tag": "button" } } })
+                            }
+                        }
+                        "Input.dispatchMouseEvent" => {
+                            if params.get("type").and_then(Value::as_str) == Some("mousePressed") {
+                                mc.lock().push((
+                                    params["x"].as_f64().unwrap_or(0.0),
+                                    params["y"].as_f64().unwrap_or(0.0),
+                                ));
+                            }
+                            json!({})
+                        }
+                        "Runtime.evaluate" => {
+                            let expr = params
+                                .get("expression")
+                                .and_then(Value::as_str)
+                                .unwrap_or("");
+                            if expr.contains("scroll_pos_x") {
+                                // Simulate headless Chrome mouseWheel leaving scroll position unchanged at (0, 0).
+                                json!({ "result": { "value": { "scroll_pos_x": 0.0, "scroll_pos_y": 0.0 } } })
+                            } else if expr.contains("scrollBy") {
+                                sc.fetch_add(1, Ordering::SeqCst);
+                                json!({ "result": { "value": true } })
+                            } else if expr.contains("pointerdown") && expr.contains("mousedown") {
+                                dc.fetch_add(1, Ordering::SeqCst);
+                                json!({ "result": { "value": { "found": true, "tag": "button" } } })
+                            } else if expr.contains("getBoundingClientRect")
+                                && expr.contains("scrollIntoView")
+                            {
+                                json!({ "result": { "value": { "x": 80.0, "y": 90.0, "width": 60.0, "height": 20.0 } } })
+                            } else if expr == "document.visibilityState" {
+                                json!({ "result": { "value": "visible" } })
+                            } else {
+                                json!({ "result": { "value": 99 } })
+                            }
+                        }
+                        _ => json!({}),
+                    };
+                    let _ = ws
+                        .send(Message::Text(
+                            json!({ "id": id, "result": result }).to_string().into(),
+                        ))
+                        .await;
+                }
+            });
+        }
+    });
+
+    tokio::spawn(async move {
+        while let Ok((mut sock, _)) = http_listener.accept().await {
+            let ws_url = ws_url.clone();
+            tokio::spawn(async move {
+                let mut buf = [0u8; 2048];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let path = req
+                    .lines()
+                    .next()
+                    .unwrap_or("")
+                    .split_whitespace()
+                    .nth(1)
+                    .unwrap_or("/");
+                let body = if path.starts_with("/json/version") {
+                    json!({ "Browser": "MockChrome/135", "webSocketDebuggerUrl": ws_url })
+                        .to_string()
+                } else {
+                    json!([{ "id": "t-torture", "type": "page", "title": "Main", "url": "http://127.0.0.1/", "webSocketDebuggerUrl": ws_url }]).to_string()
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    let endpoint = format!("http://127.0.0.1:{}", http_addr.port());
+    let dir = tempdir().unwrap();
+    let cfg = AutomationConfig::default(); // NOTE: cdp_endpoint intentionally None!
+    let service = BrowserService::new(AbortSwitch::new());
+
+    // BUG-10: Capture state with OOPIF, then click OOPIF button -> live offset (120, 240) + center (30, 15) = (150, 255)!
+    let st = service
+        .execute_command(
+            "state",
+            &json!({ "endpoint": endpoint, "tab_id": "t-torture" }),
+            AutomationScope::Observe,
+            &cfg,
+            dir.path(),
+            None,
+        )
+        .await
+        .unwrap();
+    let oopif_idx = st["snapshot"]["elements"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["name"] == "OOPIF Go")
+        .unwrap()["index"]
+        .as_u64()
+        .unwrap();
+    let oopif_click = service
+        .execute_command(
+            "click",
+            &json!({ "endpoint": endpoint, "tab_id": "t-torture", "element_index": oopif_idx }),
+            AutomationScope::Control,
+            &cfg,
+            dir.path(),
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(oopif_click["clicked"]["x"], 150.0);
+    assert_eq!(oopif_click["clicked"]["y"], 255.0);
+    assert_eq!(*mouse_clicks.lock(), vec![(150.0, 255.0)]);
+
+    // BUG-12: click --force on selector dispatches DOM_CLICK_ELEMENT_JS directly (`dom_force`)!
+    let forced = service
+        .execute_command(
+            "click",
+            &json!({ "endpoint": endpoint, "tab_id": "t-torture", "selector": "#covered", "force": true }),
+            AutomationScope::Control,
+            &cfg,
+            dir.path(),
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(forced["clicked"]["method"], "dom_force");
+    assert_eq!(dom_click_calls.load(Ordering::SeqCst), 1);
+
+    // BUG-11: Direct CDP scroll triggers DOM scrollBy fallback when headless mouseWheel leaves position unchanged!
+    service
+        .execute_command(
+            "scroll",
+            &json!({ "endpoint": endpoint, "tab_id": "t-torture", "selector": "#box", "direction": "down", "amount": 200 }),
+            AutomationScope::Control,
+            &cfg,
+            dir.path(),
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(dom_scroll_calls.load(Ordering::SeqCst), 1);
+
+    // BUG-14: batch propagates top-level `endpoint` and `tab_id` into sub-steps automatically!
+    let batch = service
+        .execute_command(
+            "batch",
+            &json!({
+                "endpoint": endpoint,
+                "tab_id": "t-torture",
+                "steps": [
+                    { "command": "eval", "args": { "expression": "1+1" } },
+                    { "command": "eval", "args": { "expression": "2+2" } }
+                ]
+            }),
+            AutomationScope::Control,
+            &cfg,
+            dir.path(),
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(batch["ok"], true);
+    assert_eq!(batch["completed"], 2);
+    assert_eq!(batch["stopped_on_error"], false);
+}

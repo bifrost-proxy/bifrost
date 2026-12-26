@@ -674,6 +674,7 @@ impl ComputerService {
         let empty_args = json!({});
         let total = parsed_steps.len();
         let mut completed = 0usize;
+        let mut all_ok = true;
         let mut stopped_on_error = false;
         let mut results = Vec::with_capacity(total);
         for (index, (cmd, step)) in parsed_steps.into_iter().enumerate() {
@@ -685,6 +686,7 @@ impl ComputerService {
                         .push(json!({ "index": index, "command": cmd, "ok": true, "result": val }));
                 }
                 Err(err) => {
+                    all_ok = false;
                     let is_aborted = matches!(err, AutomationError::Aborted(_));
                     results.push(json!({ "index": index, "command": cmd, "ok": false, "error": err.to_string() }));
                     if stop_on_error || is_aborted {
@@ -694,9 +696,13 @@ impl ComputerService {
                 }
             }
         }
-        Ok(
-            json!({ "total": total, "completed": completed, "stopped_on_error": stopped_on_error, "results": results }),
-        )
+        Ok(json!({
+            "ok": all_ok,
+            "total": total,
+            "completed": completed,
+            "stopped_on_error": stopped_on_error,
+            "results": results,
+        }))
     }
 
     fn exec_window_manage(

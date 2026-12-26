@@ -835,6 +835,8 @@ pub struct BrowserScrollArgs {
     #[arg(long)]
     pub element_index: Option<usize>,
     #[arg(long)]
+    pub selector: Option<String>,
+    #[arg(long)]
     pub x: Option<f64>,
     #[arg(long)]
     pub y: Option<f64>,
@@ -1077,6 +1079,8 @@ pub enum RemoteBrowserAction {
         tab_id: Option<String>,
         #[arg(long)]
         element_index: Option<usize>,
+        #[arg(long)]
+        selector: Option<String>,
     },
     /// Scroll inside a browser tab
     Scroll(Box<BrowserScrollArgs>),

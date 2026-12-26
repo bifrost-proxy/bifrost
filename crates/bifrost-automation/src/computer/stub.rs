@@ -1305,6 +1305,7 @@ mod tests {
             &cfg,
         )
         .unwrap();
+        assert_eq!(ok_batch["ok"], true);
         assert_eq!(ok_batch["total"], 3);
         assert_eq!(ok_batch["completed"], 3);
         assert_eq!(ok_batch["stopped_on_error"], false);
@@ -1325,6 +1326,7 @@ mod tests {
             &cfg,
         )
         .unwrap();
+        assert_eq!(stop_batch["ok"], false);
         assert_eq!(stop_batch["total"], 3);
         assert_eq!(stop_batch["completed"], 1);
         assert_eq!(stop_batch["stopped_on_error"], true);

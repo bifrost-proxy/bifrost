@@ -10,7 +10,10 @@ use tokio_tungstenite::{connect_async, tungstenite::Message, MaybeTlsStream, Web
 
 use crate::ax::AxRect;
 pub use crate::browser::cdp_actions::parse_cdp_ax_tree;
-pub(crate) use crate::browser::cdp_dom::{DEEP_ELEMENT_FROM_POINT_JS, DOM_CLICK_ELEMENT_JS};
+pub(crate) use crate::browser::cdp_dom::{
+    DEEP_ELEMENT_FROM_POINT_JS, DOM_CLICK_ELEMENT_JS, READ_SCROLL_POS_AT_POINT_JS,
+    SCROLL_DOM_AT_POINT_JS,
+};
 use crate::browser::extension::ExtensionBridgeClient;
 use crate::computer::{MouseButton, ScreenshotOutput};
 use crate::config::{AutomationError, Result};
@@ -1068,7 +1071,7 @@ impl CdpSession {
         &mut self,
         backend_node_id: i64,
     ) -> Result<(f64, f64)> {
-        self.resolve_backend_node_center_in_session(backend_node_id, None, (0.0, 0.0))
+        self.resolve_backend_node_center_in_session(backend_node_id, None, None, (0.0, 0.0))
             .await
     }
 
@@ -1240,38 +1243,45 @@ impl CdpSession {
         Ok(())
     }
 
+    async fn scroll_dom_at_point(
+        &mut self,
+        x: f64,
+        y: f64,
+        delta_x: f64,
+        delta_y: f64,
+    ) -> Result<()> {
+        let sx = if x.is_finite() { x } else { 0.0 };
+        let sy = if y.is_finite() { y } else { 0.0 };
+        let sdx = if delta_x.is_finite() { delta_x } else { 0.0 };
+        let sdy = if delta_y.is_finite() { delta_y } else { 0.0 };
+        let expr = format!(
+            "(() => {{ {DEEP_ELEMENT_FROM_POINT_JS} return ({SCROLL_DOM_AT_POINT_JS})({sx}, {sy}, {sdx}, {sdy}); }})()"
+        );
+        self.eval_js(&expr).await?;
+        Ok(())
+    }
+
+    async fn read_scroll_position_at_point(&mut self, x: f64, y: f64) -> Option<(f64, f64)> {
+        let sx = if x.is_finite() { x } else { 0.0 };
+        let sy = if y.is_finite() { y } else { 0.0 };
+        let expr = format!(
+            "(() => {{ {DEEP_ELEMENT_FROM_POINT_JS} return ({READ_SCROLL_POS_AT_POINT_JS})({sx}, {sy}); }})()"
+        );
+        let val = self.eval_js(&expr).await.ok()?;
+        let px = val.get("scroll_pos_x").and_then(Value::as_f64)?;
+        let py = val.get("scroll_pos_y").and_then(Value::as_f64)?;
+        Some((px, py))
+    }
+
     pub async fn scroll(&mut self, x: f64, y: f64, delta_x: f64, delta_y: f64) -> Result<()> {
         // Chrome/Edge `chrome.debugger.sendCommand` stalls indefinitely on `mouseWheel`
         // compositor ACKs for unfocused/background windows on macOS, triggering a 10s CDP timeout
         // and forced debugger detach. Scroll the nearest scrollable container under (x, y) or
         // the viewport directly over extension transport.
         if self.is_extension_transport() {
-            let sx = if x.is_finite() { x } else { 0.0 };
-            let sy = if y.is_finite() { y } else { 0.0 };
-            let sdx = if delta_x.is_finite() { delta_x } else { 0.0 };
-            let sdy = if delta_y.is_finite() { delta_y } else { 0.0 };
-            let expr = format!(
-                "(() => {{\
-                    const x = {sx}, y = {sy}, dx = {sdx}, dy = {sdy};\
-                    let el = document.elementFromPoint ? document.elementFromPoint(x, y) : null;\
-                    while (el && el !== document.body && el !== document.documentElement) {{\
-                        const st = window.getComputedStyle ? window.getComputedStyle(el) : null;\
-                        const canY = dy !== 0 && el.scrollHeight > el.clientHeight && st && /(auto|scroll|overlay)/.test(st.overflowY || '');\
-                        const canX = dx !== 0 && el.scrollWidth > el.clientWidth && st && /(auto|scroll|overlay)/.test(st.overflowX || '');\
-                        if (canY || canX) {{\
-                            const bx = el.scrollLeft, by = el.scrollTop;\
-                            el.scrollBy({{ left: dx, top: dy, behavior: 'instant' }});\
-                            if (el.scrollLeft !== bx || el.scrollTop !== by) return true;\
-                        }}\
-                        el = el.parentElement;\
-                    }}\
-                    window.scrollBy({{ left: dx, top: dy, behavior: 'instant' }});\
-                    return true;\
-                }})()"
-            );
-            self.eval_js(&expr).await?;
-            return Ok(());
+            return self.scroll_dom_at_point(x, y, delta_x, delta_y).await;
         }
+        let before = self.read_scroll_position_at_point(x, y).await;
         self.send_command(
             "Input.dispatchMouseEvent",
             json!({
@@ -1283,6 +1293,15 @@ impl CdpSession {
             }),
         )
         .await?;
+        // Headless Chrome (--headless=new) can silently drop compositor `mouseWheel` events with
+        // 0px delta; fall back to DOM `scrollBy` when the scroll position did not change.
+        if let Some((bx, by)) = before {
+            if let Some((ax, ay)) = self.read_scroll_position_at_point(x, y).await {
+                if (ax - bx).abs() < 0.5 && (ay - by).abs() < 0.5 {
+                    self.scroll_dom_at_point(x, y, delta_x, delta_y).await?;
+                }
+            }
+        }
         Ok(())
     }
 

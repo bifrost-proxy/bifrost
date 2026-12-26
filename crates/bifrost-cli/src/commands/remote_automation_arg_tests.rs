@@ -331,6 +331,14 @@ fn builds_computer_and_browser_remote_args() {
     assert!(cst_default.get("include_snapshot").is_none());
     let (_, cst_snap) = parse_computer("state --app Notes --include-snapshot");
     assert_eq!(cst_snap["include_snapshot"], true);
+    // BUG-11 & BUG-13 CLI flags: `--selector` on browser press-key and scroll.
+    let (_, pk_sel) = parse_browser("press-key Enter --selector #key-input --tab-id t1");
+    assert_eq!(pk_sel["key"], "Enter");
+    assert_eq!(pk_sel["selector"], "#key-input");
+    let (_, sc_sel) = parse_browser("scroll --selector #scroll-box --direction right --amount 150");
+    assert_eq!(sc_sel["selector"], "#scroll-box");
+    assert_eq!(sc_sel["direction"], "right");
+    assert_eq!(sc_sel["amount"], 150.0);
     let (_, pdf_default) = parse_browser("print-pdf");
     assert_eq!(pdf_default["print_background"], true);
     let (_, hist_default) = parse_browser("history");

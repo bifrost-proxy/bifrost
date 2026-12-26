@@ -53,7 +53,7 @@ pub(crate) const VIEWPORT_RECT_DEEP_JS: &str = r#"function scrollElementIntoView
   const frames = [];
   let win = el.ownerDocument && el.ownerDocument.defaultView;
   let depth = 0;
-  while (win && win !== window && depth < 16) {
+  while (win && win.parent && win !== win.parent && depth < 16) {
     let frame = null;
     try { frame = win.frameElement; } catch (_) { break; }
     if (!frame) break;
@@ -76,7 +76,7 @@ function getViewportRectDeep(el) {
   let offY = 0;
   let win = el.ownerDocument && el.ownerDocument.defaultView;
   let depth = 0;
-  while (win && win !== window && depth < 16) {
+  while (win && win.parent && win !== win.parent && depth < 16) {
     let frame = null;
     try { frame = win.frameElement; } catch (_) { break; }
     if (!frame || typeof frame.getBoundingClientRect !== 'function') break;
@@ -340,4 +340,51 @@ pub(crate) const ACTIONABILITY_FN_JS: &str = r#"function() {
     width: r.width,
     height: r.height,
   };
+}"#;
+
+pub(crate) const SCROLL_DOM_AT_POINT_JS: &str = r#"function(px, py, dx, dy) {
+  const hit = deepElementFromPoint(document, px, py);
+  let el = hit ? hit.el : null;
+  const doc = (el && el.ownerDocument) || document;
+  const win = (doc && doc.defaultView) || window;
+  while (el && el !== doc.body && el !== doc.documentElement) {
+    const st = win && win.getComputedStyle ? win.getComputedStyle(el) : null;
+    const canY = dy !== 0 && el.scrollHeight > el.clientHeight && st && /(auto|scroll|overlay)/.test(st.overflowY || '');
+    const canX = dx !== 0 && el.scrollWidth > el.clientWidth && st && /(auto|scroll|overlay)/.test(st.overflowX || '');
+    if (canY || canX) {
+      const bx = el.scrollLeft, by = el.scrollTop;
+      el.scrollBy({ left: dx, top: dy, behavior: 'instant' });
+      if (el.scrollLeft !== bx || el.scrollTop !== by) return true;
+    }
+    el = el.parentElement;
+  }
+  win.scrollBy({ left: dx, top: dy, behavior: 'instant' });
+  return true;
+}"#;
+
+pub(crate) const READ_SCROLL_POS_AT_POINT_JS: &str = r#"function(px, py) {
+  const hit = deepElementFromPoint(document, px, py);
+  let el = hit ? hit.el : null;
+  while (el && el !== document.body && el !== document.documentElement) {
+    const win = (el.ownerDocument && el.ownerDocument.defaultView) || window;
+    const st = win && win.getComputedStyle ? win.getComputedStyle(el) : null;
+    if (
+      ((el.scrollHeight > el.clientHeight) && st && /(auto|scroll|overlay)/.test(st.overflowY || '')) ||
+      ((el.scrollWidth > el.clientWidth) && st && /(auto|scroll|overlay)/.test(st.overflowX || ''))
+    ) {
+      return { scroll_pos_x: el.scrollLeft, scroll_pos_y: el.scrollTop };
+    }
+    el = el.parentElement;
+  }
+  return { scroll_pos_x: window.scrollX || 0, scroll_pos_y: window.scrollY || 0 };
+}"#;
+
+pub(crate) const WAIT_FOR_SELECTOR_VISIBLE_JS: &str = r#"function(sel) {
+  const el = querySelectorDeep(document, sel);
+  if (!el) return { found: false, visible: false };
+  const view = (el.ownerDocument && el.ownerDocument.defaultView) || window;
+  const style = view && typeof view.getComputedStyle === 'function' ? view.getComputedStyle(el) : null;
+  const rect = el.getBoundingClientRect ? el.getBoundingClientRect() : { width: 1, height: 1 };
+  const visible = (!style || (style.display !== 'none' && style.visibility !== 'hidden' && parseFloat(style.opacity || '1') > 0)) && (rect.width > 0 || rect.height > 0);
+  return { found: true, visible: visible };
 }"#;

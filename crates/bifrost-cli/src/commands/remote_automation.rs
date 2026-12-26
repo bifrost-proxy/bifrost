@@ -607,15 +607,16 @@ pub fn build_browser_remote_args(
             key,
             tab_id,
             element_index,
+            selector,
         } => (
             "press_key".into(),
-            json!({ "key": key, "tab_id": tab_id, "element_index": element_index }),
+            json!({ "key": key, "tab_id": tab_id, "element_index": element_index, "selector": selector }),
         ),
         B::Scroll(a) => (
             "scroll".into(),
             json!({
                 "direction": a.direction, "amount": a.amount, "tab_id": a.tab_id,
-                "element_index": a.element_index, "x": a.x, "y": a.y,
+                "element_index": a.element_index, "selector": a.selector, "x": a.x, "y": a.y,
             }),
         ),
         B::Eval { expression, tab_id } => (

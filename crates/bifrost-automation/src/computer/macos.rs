@@ -108,6 +108,7 @@ impl Drop for OwnedAxRef {
 pub struct MacOsComputerBackend {
     ax_handles: Mutex<Vec<OwnedAxRef>>,
     active_drag: Mutex<Option<(f64, f64)>>,
+    held_keys: Mutex<Vec<(u16, u64)>>,
 }
 
 impl MacOsComputerBackend {
@@ -115,6 +116,43 @@ impl MacOsComputerBackend {
         Self {
             ax_handles: Mutex::new(Vec::new()),
             active_drag: Mutex::new(None),
+            held_keys: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn record_key_down(&self, keycode: u16, flags: u64) {
+        let mut guard = self.held_keys.lock();
+        if !guard.iter().any(|(kc, _)| *kc == keycode) {
+            guard.push((keycode, flags));
+        }
+    }
+
+    fn record_key_up(&self, keycode: u16) {
+        self.held_keys.lock().retain(|(kc, _)| *kc != keycode);
+    }
+
+    fn drain_held_keys(&self) -> Vec<(u16, u64)> {
+        std::mem::take(&mut *self.held_keys.lock())
+    }
+
+    fn release_tracked_inputs_with(
+        &self,
+        mut on_key_up: impl FnMut(u16, u64),
+        mut on_mouse_up: impl FnMut(f64, f64),
+    ) {
+        let held = self.drain_held_keys();
+        let drag = self.active_drag.lock().take();
+        for (keycode, flags) in held {
+            on_key_up(keycode, flags);
+        }
+        if let Some((lx, ly)) = drag {
+            on_mouse_up(lx, ly);
+        }
+    }
+
+    fn release_prior_drag_with(&self, mut on_mouse_up: impl FnMut(f64, f64)) {
+        if let Some((px, py)) = self.active_drag.lock().take() {
+            on_mouse_up(px, py);
         }
     }
 
@@ -757,17 +795,25 @@ impl ComputerBackend for MacOsComputerBackend {
     }
 
     fn on_takeover_end(&self) {
-        if let Some((lx, ly)) = self.active_drag.lock().take() {
-            if macos_is_accessibility_trusted() {
-                let _ = post_mouse_event(
-                    K_CG_EVENT_LEFT_MOUSE_UP,
-                    CGPoint { x: lx, y: ly },
-                    0,
-                    0,
-                    None,
-                );
-            }
-        }
+        let trusted = macos_is_accessibility_trusted();
+        self.release_tracked_inputs_with(
+            |keycode, flags| {
+                if trusted {
+                    let _ = post_key_event(keycode, false, flags, None);
+                }
+            },
+            |lx, ly| {
+                if trusted {
+                    let _ = post_mouse_event(
+                        K_CG_EVENT_LEFT_MOUSE_UP,
+                        CGPoint { x: lx, y: ly },
+                        0,
+                        0,
+                        None,
+                    );
+                }
+            },
+        );
         macos_objc::end_takeover_session();
     }
 
@@ -1246,12 +1292,16 @@ impl ComputerBackend for MacOsComputerBackend {
         let flags = modifier_flags_from_modifiers(chord.modifiers);
         if matches!(action, KeyAction::Press | KeyAction::Down) {
             post_key_event(keycode, true, flags, None)?;
+            if action == KeyAction::Down {
+                self.record_key_down(keycode, flags);
+            }
         }
         if action == KeyAction::Press && duration_ms > 0 {
             std::thread::sleep(Duration::from_millis(duration_ms.min(5_000)));
         }
         if matches!(action, KeyAction::Press | KeyAction::Up) {
             post_key_event(keycode, false, flags, None)?;
+            self.record_key_up(keycode);
         }
         Ok(())
     }
@@ -1345,6 +1395,15 @@ impl ComputerBackend for MacOsComputerBackend {
     fn drag_start(&self, x: f64, y: f64, modifiers: Modifiers) -> Result<()> {
         require_accessibility()?;
         let flags = modifier_flags_from_modifiers(modifiers);
+        self.release_prior_drag_with(|px, py| {
+            let _ = post_mouse_event(
+                K_CG_EVENT_LEFT_MOUSE_UP,
+                CGPoint { x: px, y: py },
+                0,
+                0,
+                None,
+            );
+        });
         let pt = CGPoint { x, y };
         post_mouse_event(K_CG_EVENT_MOUSE_MOVED, pt, 0, flags, None)?;
         post_mouse_event(K_CG_EVENT_LEFT_MOUSE_DOWN, pt, 0, flags, None)?;
@@ -1427,128 +1486,5 @@ impl ComputerBackend for MacOsComputerBackend {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn macos_window_and_app_listing_succeeds_safely() {
-        let backend = MacOsComputerBackend::new();
-        let windows = backend.list_windows().expect("list_windows");
-        let apps = backend.list_apps().expect("list_apps");
-        assert!(apps.len() <= windows.len());
-        let displays = backend.list_displays().expect("list_displays");
-        assert!(!displays.is_empty());
-        let (cx, cy) = backend.cursor_position().expect("cursor_position");
-        assert!(cx.is_finite() && cy.is_finite());
-        let _ = backend.frontmost_app().expect("frontmost");
-        let _ = backend.is_screen_locked();
-        let _ = backend.list_installed_apps().expect("installed_apps");
-        let _ = backend.ui_busy_and_signature().expect("ui_busy");
-        let sw = AbortSwitch::new();
-        backend.on_takeover_start(&sw);
-        backend.on_takeover_end();
-        assert_eq!(
-            truncate_document_text("hello world", 5).as_deref(),
-            Some("hello")
-        );
-        assert_eq!(truncate_document_text("   ", 5), None);
-        assert_eq!(truncate_document_text("hello", 0), None);
-    }
-
-    #[test]
-    fn macos_modifier_flags_maps_all_modifiers() {
-        let chord = crate::keymap::parse_key_chord("Ctrl+Alt+Shift+Super+c").unwrap();
-        assert_eq!(
-            modifier_flags_from_modifiers(chord.modifiers),
-            K_CG_EVENT_FLAG_MASK_CONTROL
-                | K_CG_EVENT_FLAG_MASK_ALTERNATE
-                | K_CG_EVENT_FLAG_MASK_SHIFT
-                | K_CG_EVENT_FLAG_MASK_COMMAND
-        );
-    }
-
-    #[test]
-    fn owned_ax_ref_and_walk_ax_deduplicate_cyclic_elements() {
-        let pid = std::process::id() as i32;
-        // SAFETY: Creating valid owned CoreFoundation AXUIElementRefs for current process + system-wide.
-        let raw_a = unsafe { AXUIElementCreateApplication(pid) };
-        let raw_b = unsafe { AXUIElementCreateApplication(pid) };
-        let raw_sys = unsafe { AXUIElementCreateSystemWide() };
-        assert!(!raw_a.is_null() && !raw_b.is_null() && !raw_sys.is_null());
-
-        let ref_a = OwnedAxRef(raw_a);
-        let ref_b = OwnedAxRef(raw_b);
-        let ref_sys = OwnedAxRef(raw_sys);
-
-        // Two independently created AXUIElementRefs for the same PID must hash and compare equal.
-        assert_eq!(ref_a, ref_b);
-        assert_ne!(ref_a, ref_sys);
-        let null_a = OwnedAxRef(std::ptr::null_mut());
-        let null_b = OwnedAxRef(std::ptr::null_mut());
-        assert_eq!(null_a, null_b);
-        assert_ne!(null_a, ref_a);
-        assert_ne!(ref_a, null_a);
-
-        let mut set = HashSet::new();
-        assert!(set.insert(OwnedAxRef(std::ptr::null_mut())));
-        assert!(set.insert(unsafe { OwnedAxRef::retain(ref_a.0) }));
-        assert!(
-            !set.insert(unsafe { OwnedAxRef::retain(ref_b.0) }),
-            "CFEqual AXUIElementRef must be deduplicated in HashSet"
-        );
-        assert!(set.insert(unsafe { OwnedAxRef::retain(ref_sys.0) }));
-        assert_eq!(set.len(), 3);
-
-        // walk_ax ignores null and skips already-visited elements (breaking self-loops).
-        let mut walk_state = AxWalkState {
-            max_depth: 3,
-            max_nodes: 50,
-            focused_ref: None,
-            focused_index: None,
-            elements: Vec::new(),
-            handles: Vec::new(),
-            visited: HashSet::new(),
-        };
-        walk_ax(std::ptr::null_mut(), 0, &mut walk_state);
-        assert!(walk_state.elements.is_empty());
-
-        walk_ax(ref_a.0, 0, &mut walk_state);
-        let count_after_first = walk_state.elements.len();
-        assert!(count_after_first >= 1);
-        // Re-entering with a distinct CF handle for the same AXApplication must be skipped.
-        walk_ax(ref_b.0, 1, &mut walk_state);
-        assert_eq!(walk_state.elements.len(), count_after_first);
-
-        // find_document_text_in_tree also skips already-visited refs without incrementing visit count.
-        let mut doc_visited_count = 0usize;
-        let mut doc_visited_refs = HashSet::new();
-        doc_visited_refs.insert(unsafe { OwnedAxRef::retain(ref_a.0) });
-        assert_eq!(
-            find_document_text_in_tree(
-                ref_b.0,
-                0,
-                &mut doc_visited_count,
-                &mut doc_visited_refs,
-                256
-            ),
-            None
-        );
-        assert_eq!(doc_visited_count, 0);
-        assert_eq!(
-            find_document_text_in_tree(
-                std::ptr::null_mut(),
-                0,
-                &mut doc_visited_count,
-                &mut doc_visited_refs,
-                256
-            ),
-            None
-        );
-
-        // Exercise screenshot_with_options & screenshot_with_format dispatch safely (passes with or without Screen Recording permission).
-        let backend = MacOsComputerBackend::new();
-        let _ = backend.screenshot_with_options(None, Some(999), false, 320, &[]);
-        let _ =
-            backend.screenshot_with_format(None, Some(999), false, ScreenshotFormat::Png, 320, &[]);
-    }
-}
+#[path = "macos_tests.rs"]
+mod tests;

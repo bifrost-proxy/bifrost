@@ -1077,3 +1077,29 @@ async fn bug04_mcp_handle_request_honors_include_snapshot_flag() {
         true
     );
 }
+
+#[test]
+fn bug11_bug13_bug17_mcp_schemas_expose_selector_and_locked_screen_guidance_is_accurate() {
+    let tools = mcp_tools_schema_for_mode("full");
+    let tools_arr = tools.as_array().expect("tools array");
+    for tool_name in ["browser_press_key", "browser_scroll"] {
+        let tool = tools_arr
+            .iter()
+            .find(|t| t["name"] == tool_name)
+            .expect("tool present");
+        assert_eq!(
+            tool["inputSchema"]["properties"]["selector"]["type"], "string",
+            "{tool_name} must accept selector"
+        );
+    }
+
+    let locked = enrich_mcp_error_guidance(
+        "computer_click",
+        "permission denied: macOS screen is locked; unlock device before Computer Use".to_string(),
+    );
+    assert!(locked.contains("Unlock the macOS screen"));
+    assert!(
+        !locked.contains("--install-helper"),
+        "locked screen guidance must not suggest installing helper: {locked}"
+    );
+}
