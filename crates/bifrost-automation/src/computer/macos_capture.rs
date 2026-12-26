@@ -350,6 +350,21 @@ pub(crate) fn resolve_display_rect(
     Ok((0.0, 0.0, 1.0, 1.0, None))
 }
 
+/// Resolves the target `DisplayBounds` for a single-display screenshot request.
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn resolve_target_display(
+    displays: &[DisplayBounds],
+    resolved_display_index: Option<usize>,
+) -> Option<&DisplayBounds> {
+    match resolved_display_index {
+        Some(idx) => displays.iter().find(|d| d.index == idx),
+        None => displays
+            .iter()
+            .find(|d| d.is_main)
+            .or_else(|| displays.first()),
+    }
+}
+
 /// Resolves the target display rectangle `(x, y, width, height, resolved_display_index)`,
 /// returning the multi-display union rectangle when `display_index` is `None`,
 /// `all_displays` is `true`, and more than one display is active.
@@ -731,6 +746,7 @@ mod cg {
         pub fn CGMainDisplayID() -> u32;
         pub fn CGGetActiveDisplayList(max: u32, displays: *mut u32, count: *mut u32) -> i32;
         pub fn CGDisplayBounds(display: u32) -> CGRect;
+        pub fn CGDisplayCreateImage(display: u32) -> CGImageRef;
         pub fn CGWindowListCopyWindowInfo(option: u32, relative_to_window: u32) -> CFTypeRef;
         pub fn CGWindowListCreateImage(b: CGRect, opt: u32, wid: u32, img_opt: u32) -> CGImageRef;
         pub fn CGWindowListCreateImageFromArray(
@@ -1013,6 +1029,97 @@ fn create_rgba_bitmap_ctx(w: usize, h: usize) -> Option<CGContextRef> {
 }
 
 #[cfg(target_os = "macos")]
+fn redact_and_encode_cgimage(
+    img: CGImageRef,
+    rects: &[(f64, f64, f64, f64)],
+    max_width: u32,
+    format: ScreenshotFormat,
+) -> Option<Vec<u8>> {
+    if img.is_null() {
+        return None;
+    }
+    if rects.is_empty() {
+        return encode_cgimage(img, max_width, format);
+    }
+    // SAFETY: Valid non-null CGImageRef; every allocated CG object is released before returning.
+    unsafe {
+        let (w, h) = (CGImageGetWidth(img), CGImageGetHeight(img));
+        let ctx = create_rgba_bitmap_ctx(w, h)?;
+        CGContextDrawImage(ctx, CGRect::new(0.0, 0.0, w as f64, h as f64), img);
+        CGContextSetRGBFillColor(ctx, 0.0, 0.0, 0.0, 1.0);
+        for &(x, y, rw, rh) in rects {
+            CGContextFillRect(ctx, CGRect::new(x, y, rw, rh));
+        }
+        let redacted = CGBitmapContextCreateImage(ctx);
+        CGContextRelease(ctx);
+        if redacted.is_null() {
+            return None;
+        }
+        let out = encode_cgimage(redacted, max_width, format);
+        CGImageRelease(redacted);
+        out
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn collect_blocked_windows(
+    blocked_window_ids: &[u64],
+    windows: &[WindowSummary],
+    logical_width: f64,
+    logical_height: f64,
+) -> Option<Vec<WindowSummary>> {
+    if blocked_window_ids.is_empty() {
+        return Some(Vec::new());
+    }
+    let blocked_set: HashSet<u64> = blocked_window_ids.iter().copied().collect();
+    let found: Vec<WindowSummary> = windows
+        .iter()
+        .filter(|w| blocked_set.contains(&w.id))
+        .cloned()
+        .collect();
+    (found.len() == blocked_set.len() && logical_width > 0.0 && logical_height > 0.0)
+        .then_some(found)
+}
+
+/// Fast single-display CoreGraphics capture (`CGDisplayCreateImage`) avoiding macOS 15+/26's
+/// ~1s WindowServer pixel-readback stall on legacy `CGWindowListCreateImage`, while redacting
+/// blocked sensitive windows in memory (fail-closed if blocked metadata is incomplete).
+#[cfg(target_os = "macos")]
+fn try_cgdisplay_capture(
+    display: &DisplayBounds,
+    max_width: u32,
+    blocked_window_ids: &[u64],
+    windows: &[WindowSummary],
+    format: ScreenshotFormat,
+) -> Option<Vec<u8>> {
+    let blocked_wins =
+        collect_blocked_windows(blocked_window_ids, windows, display.width, display.height)?;
+    // SAFETY: CoreGraphics display image capture; returned CGImageRef is always released.
+    let img = unsafe { CGDisplayCreateImage(display.id) };
+    if img.is_null() {
+        return None;
+    }
+    let out = if blocked_wins.is_empty() {
+        encode_cgimage(img, max_width, format)
+    } else {
+        let (img_w, img_h) = unsafe { (CGImageGetWidth(img) as u32, CGImageGetHeight(img) as u32) };
+        let rects = compute_redaction_rects(
+            display.x,
+            display.y,
+            img_w as f64 / display.width,
+            img_h as f64 / display.height,
+            img_w,
+            img_h,
+            &blocked_wins,
+        );
+        redact_and_encode_cgimage(img, &rects, max_width, format)
+    };
+    // SAFETY: Non-null CGImageRef owned by this function.
+    unsafe { CGImageRelease(img) };
+    out
+}
+
+#[cfg(target_os = "macos")]
 fn redact_blocked_windows_image(
     image_bytes: &[u8],
     rects: &[(f64, f64, f64, f64)],
@@ -1045,24 +1152,8 @@ fn redact_blocked_windows_image(
         if img.is_null() {
             return None;
         }
-        let (w, h) = (CGImageGetWidth(img), CGImageGetHeight(img));
-        let Some(ctx) = create_rgba_bitmap_ctx(w, h) else {
-            CGImageRelease(img);
-            return None;
-        };
-        CGContextDrawImage(ctx, CGRect::new(0.0, 0.0, w as f64, h as f64), img);
+        let out = redact_and_encode_cgimage(img, rects, 0, format);
         CGImageRelease(img);
-        CGContextSetRGBFillColor(ctx, 0.0, 0.0, 0.0, 1.0);
-        for &(x, y, rw, rh) in rects {
-            CGContextFillRect(ctx, CGRect::new(x, y, rw, rh));
-        }
-        let redacted = CGBitmapContextCreateImage(ctx);
-        CGContextRelease(ctx);
-        if redacted.is_null() {
-            return None;
-        }
-        let out = encode_cgimage(redacted, 0, format);
-        CGImageRelease(redacted);
         out
     }
 }
@@ -1231,10 +1322,36 @@ pub fn capture_screenshot_with_format(
             (disp_x, disp_y, disp_w, disp_h, None)
         };
 
-    // Prefer in-memory CoreGraphics + ImageIO capture for window-scoped, display-scoped,
-    // multi-display union, or excluded-window shots; fall back to `screencapture` when allowed.
+    // Fast native path for single-display captures: `CGDisplayCreateImage` runs in ~20-40ms on
+    // macOS 15+/26 (avoiding the ~1s WindowServer pixel-readback stall on `CGWindowListCreateImage`
+    // and subprocess overhead of `screencapture`) while still redacting blocked windows in memory.
     let explicit_rect = resolved_display_index.is_some() || use_union;
-    let bytes = if window_id.is_some() || !blocked_window_ids.is_empty() || explicit_rect {
+    let fast_display_bytes = (window_id.is_none() && !use_union)
+        .then(|| resolve_target_display(&displays, resolved_display_index))
+        .flatten()
+        .and_then(|d| try_cgdisplay_capture(d, max_width, blocked_window_ids, windows, format));
+
+    let bytes = if let Some(in_mem) = fast_display_bytes {
+        downscale_image_with_sips(in_mem, max_width, format)
+    } else if let Some(wid) = window_id {
+        // For window captures, prefer Apple's ScreenCaptureKit-backed `screencapture -l` (~95ms
+        // when unlocked) and fall back to CoreGraphics window capture if `screencapture` fails
+        // (e.g. locked screen or offscreen window).
+        match screencapture_sck_window_bytes(wid, max_width, format) {
+            Ok(out) => out,
+            Err(sc_err) => match try_cgimage_capture(
+                Some(wid),
+                display_rect,
+                explicit_rect,
+                max_width,
+                blocked_window_ids,
+                format,
+            ) {
+                Some(in_mem) => downscale_image_with_sips(in_mem, max_width, format),
+                None => return Err(sc_err),
+            },
+        }
+    } else if !blocked_window_ids.is_empty() || explicit_rect {
         if let Some(in_mem) = try_cgimage_capture(
             window_id,
             display_rect,
@@ -1244,8 +1361,6 @@ pub fn capture_screenshot_with_format(
             format,
         ) {
             downscale_image_with_sips(in_mem, max_width, format)
-        } else if let Some(wid) = window_id {
-            screencapture_sck_window_bytes(wid, max_width, format)?
         } else {
             let union_rect = use_union.then_some((disp_x, disp_y, disp_w, disp_h));
             let raw = capture_via_screencapture(
@@ -1256,29 +1371,25 @@ pub fn capture_screenshot_with_format(
                 format,
             )?;
             if !blocked_window_ids.is_empty() {
-                let blocked_set: HashSet<u64> = blocked_window_ids.iter().copied().collect();
-                let blocked_wins: Vec<WindowSummary> = windows
-                    .iter()
-                    .filter(|w| blocked_set.contains(&w.id))
-                    .cloned()
-                    .collect();
-                let redacted = (blocked_wins.len() == blocked_set.len()
-                    && logical_width > 0.0
-                    && logical_height > 0.0)
-                    .then(|| read_image_dimensions(&raw))
-                    .flatten()
-                    .and_then(|(w, h)| {
-                        let rects = compute_redaction_rects(
-                            origin_x,
-                            origin_y,
-                            w as f64 / logical_width,
-                            h as f64 / logical_height,
-                            w,
-                            h,
-                            &blocked_wins,
-                        );
-                        redact_blocked_windows_image(&raw, &rects, format)
-                    });
+                let redacted = collect_blocked_windows(
+                    blocked_window_ids,
+                    windows,
+                    logical_width,
+                    logical_height,
+                )
+                .and_then(|blocked_wins| {
+                    let (w, h) = read_image_dimensions(&raw)?;
+                    let rects = compute_redaction_rects(
+                        origin_x,
+                        origin_y,
+                        w as f64 / logical_width,
+                        h as f64 / logical_height,
+                        w,
+                        h,
+                        &blocked_wins,
+                    );
+                    redact_blocked_windows_image(&raw, &rects, format)
+                });
                 if let Some(out) = redacted {
                     out
                 } else {
@@ -1372,338 +1483,5 @@ fn capture_via_screencapture(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn mk_win(id: u64, x: f64, y: f64, width: f64, height: f64) -> WindowSummary {
-        WindowSummary {
-            id,
-            app: "1Password".into(),
-            bundle_id: Some("com.1password.1password".into()),
-            pid: 1,
-            title: "Vault".into(),
-            x,
-            y,
-            width,
-            height,
-        }
-    }
-
-    #[test]
-    fn screenshot_frame_maps_image_to_logical_points() {
-        let shot = ScreenshotOutput {
-            mime_type: "image/jpeg".into(),
-            width: Some(1920),
-            height: Some(1080),
-            logical_width: Some(960.0),
-            logical_height: Some(540.0),
-            scale_x: Some(2.0),
-            scale_y: Some(2.0),
-            origin_x: Some(10.0),
-            origin_y: Some(20.0),
-            ..Default::default()
-        };
-        let frame = ScreenshotFrame::from_output(&shot).expect("frame");
-        assert_eq!(frame.map_image_point(100.0, 200.0), (60.0, 120.0));
-    }
-
-    #[test]
-    fn fallback_guard_blocks_split_screen_blocked_windows() {
-        let err = ensure_fallback_allowed_with_blocked_windows(None, &[999]).unwrap_err();
-        assert!(matches!(err, AutomationError::PolicyDenied(_)));
-        assert!(err
-            .to_string()
-            .contains("sensitive blocked app window is visible on screen"));
-        assert!(ensure_fallback_allowed_with_blocked_windows(None, &[]).is_ok());
-        assert!(ensure_fallback_allowed_with_blocked_windows(Some(101), &[999]).is_ok());
-    }
-
-    #[test]
-    fn multi_display_bounds_resolution_handles_negative_secondary_screen() {
-        let mk = |id, index, x, y, width, height, is_main| DisplayBounds {
-            id,
-            index,
-            x,
-            y,
-            width,
-            height,
-            is_main,
-        };
-        let d = vec![
-            mk(1, 1, 0.0, 0.0, 1512.0, 982.0, true),
-            mk(2, 2, -1920.0, -100.0, 1920.0, 1080.0, false),
-        ];
-        assert_eq!(
-            resolve_display_rect(&d, None).unwrap(),
-            (0.0, 0.0, 1512.0, 982.0, None)
-        );
-        assert_eq!(
-            resolve_display_rect(&d, Some(2)).unwrap(),
-            (-1920.0, -100.0, 1920.0, 1080.0, Some(2))
-        );
-        assert!(matches!(
-            resolve_display_rect(&d, Some(0)),
-            Err(AutomationError::InvalidArgument(_))
-        ));
-        assert!(matches!(
-            resolve_display_rect(&d, Some(3)),
-            Err(AutomationError::InvalidArgument(_))
-        ));
-        assert_eq!(
-            resolve_display_rect(&[], None).unwrap(),
-            (0.0, 0.0, 1.0, 1.0, None)
-        );
-        assert_eq!(
-            union_display_bounds(&d),
-            Some((-1920.0, -100.0, 3432.0, 1082.0))
-        );
-        assert_eq!(
-            resolve_display_rect_with_options(&d, None, true).unwrap(),
-            (-1920.0, -100.0, 3432.0, 1082.0, None)
-        );
-        assert_eq!(
-            resolve_display_rect_with_options(&d, Some(2), true).unwrap(),
-            (-1920.0, -100.0, 1920.0, 1080.0, Some(2))
-        );
-        assert_eq!(
-            resolve_display_rect_with_options(&d[..1], None, true).unwrap(),
-            (0.0, 0.0, 1512.0, 982.0, None)
-        );
-        assert_eq!(union_display_bounds(&[]), None);
-
-        let shot = ScreenshotOutput {
-            mime_type: "image/jpeg".into(),
-            width: Some(1920),
-            height: Some(1080),
-            logical_width: Some(1920.0),
-            logical_height: Some(1080.0),
-            scale_x: Some(1.0),
-            scale_y: Some(1.0),
-            origin_x: Some(-1920.0),
-            origin_y: Some(-100.0),
-            display_index: Some(2),
-            ..Default::default()
-        };
-        assert_eq!(
-            ScreenshotFrame::from_output(&shot)
-                .unwrap()
-                .map_image_point(100.0, 200.0),
-            (-1820.0, 100.0)
-        );
-    }
-
-    #[test]
-    fn compute_redaction_rects_covers_overlap_retina_negative_origin_and_offscreen() {
-        // 1x scale: full overlap, partial top-left & bottom-right overlap, off-screen, zero-size.
-        let wins = vec![
-            mk_win(1, 10.0, 20.0, 100.0, 50.0),
-            mk_win(2, -50.0, -20.0, 150.0, 120.0),
-            mk_win(3, 950.0, 750.0, 200.0, 100.0),
-            mk_win(4, 1200.0, 0.0, 100.0, 100.0),
-            mk_win(5, -300.0, 10.0, 100.0, 100.0),
-            mk_win(6, 50.0, 50.0, 0.0, 40.0),
-        ];
-        assert_eq!(
-            compute_redaction_rects(0.0, 0.0, 1.0, 1.0, 1000, 800, &wins),
-            vec![
-                (10.0, 730.0, 100.0, 50.0),
-                (0.0, 700.0, 100.0, 100.0),
-                (950.0, 0.0, 50.0, 50.0),
-            ]
-        );
-
-        // Full-image cover clamps cleanly to the entire bitmap.
-        let cover = vec![mk_win(7, -100.0, -100.0, 2000.0, 2000.0)];
-        assert_eq!(
-            compute_redaction_rects(0.0, 0.0, 1.0, 1.0, 1000, 800, &cover),
-            vec![(0.0, 0.0, 1000.0, 800.0)]
-        );
-
-        // Retina 2x scale.
-        assert_eq!(
-            compute_redaction_rects(0.0, 0.0, 2.0, 2.0, 2000, 1600, &wins[..1]),
-            vec![(20.0, 1460.0, 200.0, 100.0)]
-        );
-
-        // Negative display origin.
-        let neg_win = vec![mk_win(8, -1820.0, 0.0, 300.0, 200.0)];
-        assert_eq!(
-            compute_redaction_rects(-1920.0, -100.0, 1.0, 1.0, 1920, 1080, &neg_win),
-            vec![(100.0, 780.0, 300.0, 200.0)]
-        );
-
-        // Invalid dimensions or scale yield empty result.
-        assert!(compute_redaction_rects(0.0, 0.0, 0.0, 1.0, 1000, 800, &wins).is_empty());
-        assert!(compute_redaction_rects(0.0, 0.0, 1.0, 1.0, 0, 800, &wins).is_empty());
-    }
-
-    #[cfg(target_os = "macos")]
-    #[test]
-    fn main_display_bounds_and_active_displays_return_positive_dimensions() {
-        let (_, _, w, h) = main_display_bounds();
-        assert!(w > 0.0 && h > 0.0);
-        let displays = active_displays();
-        assert!(!displays.is_empty());
-        assert_eq!(displays[0].index, 1);
-        assert!(displays.iter().all(|d| d.width > 0.0 && d.height > 0.0));
-        assert!(displays.iter().any(|d| d.is_main));
-    }
-
-    #[test]
-    fn screenshot_format_parsing_and_app_primary_window_resolution() {
-        assert_eq!(
-            ScreenshotFormat::parse(None).unwrap(),
-            ScreenshotFormat::Jpeg
-        );
-        assert_eq!(
-            ScreenshotFormat::parse(Some("  ")).unwrap(),
-            ScreenshotFormat::Jpeg
-        );
-        assert_eq!(
-            ScreenshotFormat::parse(Some("jpg")).unwrap(),
-            ScreenshotFormat::Jpeg
-        );
-        assert_eq!(
-            ScreenshotFormat::parse(Some("image/jpeg")).unwrap(),
-            ScreenshotFormat::Jpeg
-        );
-        assert_eq!(
-            ScreenshotFormat::parse(Some("PNG")).unwrap(),
-            ScreenshotFormat::Png
-        );
-        assert_eq!(
-            ScreenshotFormat::parse(Some("image/png")).unwrap(),
-            ScreenshotFormat::Png
-        );
-        assert!(ScreenshotFormat::parse(Some("webp")).is_err());
-        assert_eq!(ScreenshotFormat::Jpeg.mime_type(), "image/jpeg");
-        assert_eq!(ScreenshotFormat::Png.mime_type(), "image/png");
-
-        let windows = vec![
-            WindowSummary {
-                id: 1,
-                app: "Microsoft Edge".into(),
-                bundle_id: Some("com.microsoft.edgemac".into()),
-                pid: 10,
-                title: "Helper".into(),
-                x: 0.0,
-                y: 0.0,
-                width: 10.0,
-                height: 10.0,
-            },
-            WindowSummary {
-                id: 2,
-                app: "Microsoft Edge Helper".into(),
-                bundle_id: Some("com.microsoft.edgemac.helper".into()),
-                pid: 11,
-                title: "Overlay".into(),
-                x: 0.0,
-                y: 0.0,
-                width: 800.0,
-                height: 600.0,
-            },
-            WindowSummary {
-                id: 3,
-                app: "Microsoft Edge".into(),
-                bundle_id: Some("com.microsoft.edgemac".into()),
-                pid: 10,
-                title: "Main Window".into(),
-                x: 20.0,
-                y: 30.0,
-                width: 1200.0,
-                height: 900.0,
-            },
-        ];
-
-        // Prefers exact app name + substantial window over tiny exact match and substring match.
-        assert_eq!(
-            resolve_app_primary_window(&windows, Some("Microsoft Edge"), None).map(|w| w.id),
-            Some(3)
-        );
-        // Substring match resolves cleanly when exact match does not exist.
-        assert_eq!(
-            resolve_app_primary_window(&windows, Some("edge"), None).map(|w| w.id),
-            Some(2)
-        );
-        // Bundle ID exact match resolves substantial window.
-        assert_eq!(
-            resolve_app_primary_window(&windows, None, Some("com.microsoft.edgemac")).map(|w| w.id),
-            Some(3)
-        );
-        // Tiny-only exact match and tiny-only substring match still resolve when no substantial window exists.
-        assert_eq!(
-            resolve_app_primary_window(&windows[..1], Some("Microsoft Edge"), None).map(|w| w.id),
-            Some(1)
-        );
-        assert_eq!(
-            resolve_app_primary_window(&windows[..1], Some("edge"), None).map(|w| w.id),
-            Some(1)
-        );
-        assert!(resolve_app_primary_window(&windows, Some("NonExistent"), None).is_none());
-        assert!(resolve_app_primary_window(&windows, None, None).is_none());
-    }
-
-    #[cfg(target_os = "macos")]
-    #[test]
-    fn redact_blocked_windows_image_supports_jpeg_and_png_and_rejects_invalid_bytes() {
-        assert!(
-            redact_blocked_windows_image(&[], &[(0.0, 0.0, 4.0, 4.0)], ScreenshotFormat::Jpeg)
-                .is_none()
-        );
-        assert!(redact_blocked_windows_image(
-            b"not-an-image",
-            &[(0.0, 0.0, 4.0, 4.0)],
-            ScreenshotFormat::Jpeg
-        )
-        .is_none());
-        let (sample_jpeg, sample_png) = unsafe {
-            let ctx = create_rgba_bitmap_ctx(16, 16).expect("ctx");
-            CGContextSetRGBFillColor(ctx, 1.0, 1.0, 1.0, 1.0);
-            CGContextFillRect(ctx, CGRect::new(0.0, 0.0, 16.0, 16.0));
-            let img = CGBitmapContextCreateImage(ctx);
-            CGContextRelease(ctx);
-            let jpeg = encode_cgimage(img, 0, ScreenshotFormat::Jpeg).expect("encode jpeg");
-            let png = encode_cgimage(img, 0, ScreenshotFormat::Png).expect("encode png");
-            CGImageRelease(img);
-            (jpeg, png)
-        };
-        assert!(sample_png.starts_with(b"\x89PNG\r\n\x1a\n"));
-        assert_eq!(read_image_dimensions(&sample_png), Some((16, 16)));
-        assert_eq!(
-            redact_blocked_windows_image(&sample_jpeg, &[], ScreenshotFormat::Jpeg).as_deref(),
-            Some(sample_jpeg.as_slice())
-        );
-        let redacted = redact_blocked_windows_image(
-            &sample_jpeg,
-            &[(0.0, 0.0, 8.0, 8.0)],
-            ScreenshotFormat::Jpeg,
-        )
-        .expect("redacted jpeg");
-        assert_eq!(read_image_dimensions(&redacted), Some((16, 16)));
-        assert_ne!(redacted, sample_jpeg);
-
-        let redacted_png = redact_blocked_windows_image(
-            &sample_png,
-            &[(0.0, 0.0, 8.0, 8.0)],
-            ScreenshotFormat::Png,
-        )
-        .expect("redacted png");
-        assert!(redacted_png.starts_with(b"\x89PNG\r\n\x1a\n"));
-        assert_eq!(read_image_dimensions(&redacted_png), Some((16, 16)));
-        assert_ne!(redacted_png, sample_png);
-
-        assert_eq!(
-            downscale_image_with_sips(sample_jpeg.clone(), 0, ScreenshotFormat::Jpeg),
-            sample_jpeg
-        );
-        assert_eq!(
-            downscale_image_with_sips(sample_jpeg.clone(), 32, ScreenshotFormat::Jpeg),
-            sample_jpeg
-        );
-        let resized_jpg = downscale_image_with_sips(sample_jpeg, 8, ScreenshotFormat::Jpeg);
-        assert_eq!(read_image_dimensions(&resized_jpg), Some((8, 8)));
-        let resized_png = downscale_image_with_sips(sample_png, 8, ScreenshotFormat::Png);
-        assert!(resized_png.starts_with(b"\x89PNG\r\n\x1a\n"));
-        assert_eq!(read_image_dimensions(&resized_png), Some((8, 8)));
-    }
-}
+#[path = "macos_capture_tests.rs"]
+mod tests;

@@ -339,6 +339,27 @@
   - `install-skill --with-mcp` 将三套技能完整写入 6 个标准 Agent skills 目录并同步完成 MCP 注册。
   - Admin API `/agents` 读写准确，WebUI 双主题 Vitest 单测全部通过。
 
+### TC-RCB-20：CUA / BUA / REPL / MCP 0.0.218 审计缺陷全量回归验证（BUG-01..BUG-09 与高危热键策略）
+- **原 Bug 复现背景**：
+  - `CodexCompat` 下 `handle-dialog` / `close-tab` 重复发送 `attach`/`claimUserTab` 触发扩展 `executeScript` 清理死锁（BUG-01）；`cookies --action clear` 缺少 `--name` 时忽略 `--url`/`--domain` 误调 `Network.clearBrowserCookies({})`（BUG-02）；`"Detached while handling command."` / `"Target closed"` 未触发扩展会话重附着重试（BUG-03）；`state` diff 仍返回完整 `snapshot` 且 MCP `format_mcp_tool_content` 重复输出 `ax_text` + 冗余 `snapshot`（BUG-04）；`browser drag` 在隐藏/锁屏页缺少 DOM/HTML5 拖拽兜底（BUG-05）；`downloads --download-dir` 扩展模式静默失效且二次查询遗忘目录（BUG-06）；`querySelectorDeep` 不穿透同源 `iframe.contentDocument`（BUG-07）；macOS 15+/26 截屏走 `CGWindowListCreateImage` 触发 ~1s WindowServer 像素读取卡顿（BUG-08）；QuickJS 持久 REPL 跨轮顶层 `const`/`let` 重声明报 `SyntaxError`（BUG-09）；`policy.rs:74` 高危热键注释与 `Shift+Cmd+Delete` 实现不一致。
+- **操作步骤**：
+  1. 在隔离临时数据目录（复用只读复制的 `browser-host.json`，不触碰 9900 端口与已有用户标签页）使用新编译 `./target/debug/bifrost` 执行真实 macOS 26 桌面与本地 `127.0.0.1` 临时标签页无破坏验证：
+     - `computer screenshot --output ...`（默认 JPEG、`--display-index 1`、`--format png`，验证合法魔数与亚 80ms 延迟）
+     - `computer state --app Finder` 连续两次（验证第 2 次 `is_diff: true` 默认省略 `snapshot`，体积压缩 >99%）
+     - `browser open-tab http://127.0.0.1:<PORT>/` 后连续两次 `browser state --tab-id <TAB>` 与第三次 `--include-snapshot`；以及 `bifrost mcp --mode full` 调用 `browser_state` 全量 vs diff（验证 block 1 不重复 `ax_text` 且默认剥离 `snapshot`）
+     - `browser cookies --action set` 后测试无作用域 `cookies --action clear`（预期被拒并提示 `--all`），再测试 `cookies --action clear --url http://127.0.0.1:<PORT>/`（预期仅清除该 URL 下 Cookie，`cleared_all: false`）
+     - `browser drag --from-selector "#drag-src" --to-selector "#drag-dst"`（隐藏/锁屏 Tab 下验证亚 200ms 返回 `method: "dom_fallback", visibility_state: "hidden"`，且页面收到 `pointerdown -> mousedown -> dragstart -> dragenter -> dragover -> drop -> dragend -> mouseup` 全序列）
+     - `browser click --selector "#iframe-btn"`（同源 iframe 内按钮）与 `--selector "#shadow-btn"`（Shadow DOM 按钮）
+     - `browser downloads --download-dir <TMP>` 触发临时下载后，不传 `--download-dir` 二次执行 `browser downloads --wait-ms 3000`（验证保留 `download_dir`、返回 `download_dir_applied` / `download_dir_effective` / `warning` 并在降级目录下磁盘校验 `exists: true`）
+     - `bifrost repl --session audit-const` 连续两轮顶层声明 `const x = ...; let y = ...; const { a } = ...` 并连续 3 轮快速执行 `openTab -> state -> state(diff) -> eval -> closeTab`
+     - `cargo test -p bifrost-automation audit_fixes_tests` 验证 `CodexCompat` 模态弹窗打开时 `handle_dialog` 与 `close_tab` 零冗余 `attach`/`claimUserTab`/`Runtime.evaluate` 且自动恢复关闭。
+  2. 清理临时测试标签页（核验 `before_tabs == after_tabs`）、临时下载文件、临时目录并终止仅由本次测试派生的临时 `__automation-host` 进程。
+- **预期结果**：
+  - macOS 26 桌面 `computer screenshot` 中位延迟从 `~1,065 ms` 降至 **`~50–65 ms`**（16x–20x 提速）且敏感窗口内存打码保持 fail-closed。
+  - `state` diff 省略 `snapshot`（CUA/BUA 体积压缩 94%–99.8%），MCP `browser_state` diff 不再重复发送 `ax_text` 或冗余 `snapshot`。
+  - 无作用域 `cookies --action clear` 默认报错要求 `--url`/`--domain`/`--name` 或 `--all`，按 `--url` 清除精确删除目标 Cookie。
+  - 隐藏页 `drag` 亚 200ms 完成并完整触发指针 + HTML5 DnD 事件；`--selector` 成功穿透同源 `iframe` 与 Shadow DOM 点击；`downloads` 二次调用保留目录并明确上报扩展降级路径与磁盘校验结果；REPL 跨轮顶层 `const`/`let` 重声明与 3 轮快速 BUA 脚本全部通过；原有 101 个用户标签页零变动。
+
 ## 清理步骤
 
 1. 终止本次测试派生的临时 Bifrost 实例、临时本地 HTML 服务和临时 Chromium 进程（仅按记录 PID 清理，严禁 `pkill -f bifrost`）。

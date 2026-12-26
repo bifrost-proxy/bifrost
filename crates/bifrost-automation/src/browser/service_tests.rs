@@ -1239,7 +1239,10 @@ async fn browser_service_p0_p1_navigation_oopif_shadow_content_actionability_dow
     .await
     .unwrap();
     assert_eq!(ck_del["deleted"], "theme");
-    let ck_clear = ctl("cookies", json!({"action": "clear"}), &cfg)
+    assert!(ctl("cookies", json!({"action": "clear"}), &cfg)
+        .await
+        .is_err());
+    let ck_clear = ctl("cookies", json!({"action": "clear", "all": true}), &cfg)
         .await
         .unwrap();
     assert_eq!(ck_clear["cleared_all"], true);

@@ -241,6 +241,9 @@ pub struct ComputerStateArgs {
     /// Include extracted full document text from text/web areas when available
     #[arg(long)]
     pub include_document_text: bool,
+    /// Include structured `snapshot` element array even when `is_diff` is true
+    #[arg(long)]
+    pub include_snapshot: bool,
 }
 
 #[derive(Args, Clone, Debug)]
@@ -649,6 +652,9 @@ pub struct BrowserStateArgs {
     pub max_depth: Option<usize>,
     #[arg(long)]
     pub max_nodes: Option<usize>,
+    /// Include structured `snapshot` element array even when `is_diff` is true
+    #[arg(long)]
+    pub include_snapshot: bool,
 }
 
 #[derive(Args, Clone, Debug)]
@@ -957,6 +963,9 @@ pub struct BrowserCookiesArgs {
     pub url: Option<String>,
     #[arg(long)]
     pub domain: Option<String>,
+    /// Required opt-in flag when clearing ALL browser cookies without --name, --url, or --domain
+    #[arg(long)]
+    pub all: bool,
     #[arg(long)]
     pub tab_id: Option<String>,
 }

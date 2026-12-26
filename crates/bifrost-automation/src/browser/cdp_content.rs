@@ -1,9 +1,13 @@
-use std::path::Path;
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
 use crate::browser::cdp::CdpSession;
+pub(crate) use crate::browser::cdp_dom::{
+    query_selector_deep_expr, ACTIONABILITY_FN_JS, DEEP_QUERY_SELECTOR_JS,
+};
 use crate::config::{AutomationError, Result};
 
 pub const DEFAULT_EXTRACT_MAX_CHARS: usize = 20_000;
@@ -11,102 +15,6 @@ pub const DEFAULT_ACTION_TIMEOUT_MS: u64 = 1_500;
 const ACTIONABILITY_POLL_MS: u64 = 100;
 const ANIMATION_SETTLE_POLL_MS: u64 = 50;
 const ANIMATION_SETTLE_THRESHOLD_PX: f64 = 1.5;
-
-/// Recursive Shadow DOM piercing `querySelectorDeep(root, sel)` helper.
-/// Uses `root.querySelector(sel)` first (preserving native `SyntaxError` on invalid selectors),
-/// then BFS-traverses any open `el.shadowRoot` trees when the light DOM query returns null.
-pub(crate) const DEEP_QUERY_SELECTOR_JS: &str = r#"function querySelectorDeep(root, sel) {
-  if (!root || typeof root.querySelector !== 'function') return null;
-  const direct = root.querySelector(sel);
-  if (direct) return direct;
-  const queue = [];
-  const scan = (r) => {
-    if (!r || typeof r.querySelectorAll !== 'function') return;
-    const all = r.querySelectorAll('*');
-    for (let i = 0; i < all.length; i++) {
-      if (all[i].shadowRoot) queue.push(all[i].shadowRoot);
-    }
-  };
-  scan(root);
-  while (queue.length > 0) {
-    const sr = queue.shift();
-    const hit = sr.querySelector(sel);
-    if (hit) return hit;
-    scan(sr);
-  }
-  return null;
-}"#;
-
-pub(crate) fn query_selector_deep_expr(selector_json: &str) -> String {
-    format!("(() => {{ {DEEP_QUERY_SELECTOR_JS} return querySelectorDeep(document, {selector_json}); }})()")
-}
-
-pub(crate) const ACTIONABILITY_FN_JS: &str = r#"function() {
-  const el = this;
-  if (!el || el.isConnected === false) {
-    return { ok: false, ready: false, found: false, occluded: false, reason: 'element is disconnected' };
-  }
-  if (el.disabled || (typeof el.getAttribute === 'function' && el.getAttribute('aria-disabled') === 'true')) {
-    return { ok: false, ready: false, found: true, occluded: false, reason: 'element is disabled' };
-  }
-  if (typeof el.scrollIntoView === 'function') el.scrollIntoView({ block: 'center', inline: 'center' });
-  const style = window.getComputedStyle ? window.getComputedStyle(el) : null;
-  if (style && (style.display === 'none' || style.visibility === 'hidden')) {
-    return { ok: false, ready: false, found: true, occluded: false, reason: 'element is hidden' };
-  }
-  const r = typeof el.getBoundingClientRect === 'function'
-    ? el.getBoundingClientRect()
-    : { left: 0, top: 0, width: 1, height: 1 };
-  if (!(r.width > 0 && r.height > 0)) {
-    return { ok: false, ready: false, found: true, occluded: false, reason: 'element has zero bounding rect' };
-  }
-  const x = typeof r.left === 'number' ? r.left : (r.x || 0);
-  const y = typeof r.top === 'number' ? r.top : (r.y || 0);
-  const cx = x + r.width / 2;
-  const cy = y + r.height / 2;
-  let occluded = false;
-  if (typeof document.elementFromPoint === 'function') {
-    const hit = document.elementFromPoint(cx, cy);
-    if (hit && hit !== el && !(el.contains && el.contains(hit)) && !(hit.contains && hit.contains(el))) {
-      let sameShadow = false;
-      let cur = el;
-      while (cur) {
-        const root = typeof cur.getRootNode === 'function' ? cur.getRootNode() : null;
-        if (root && root.host) {
-          const host = root.host;
-          if (hit === host || (hit.contains && hit.contains(host)) || (host.contains && host.contains(hit))) {
-            sameShadow = true;
-            break;
-          }
-          if (typeof root.elementFromPoint === 'function') {
-            const innerHit = root.elementFromPoint(cx, cy);
-            if (innerHit && (innerHit === el || (el.contains && el.contains(innerHit)) || (innerHit.contains && innerHit.contains(el)))) {
-              sameShadow = true;
-              break;
-            }
-          }
-          cur = host;
-        } else {
-          break;
-        }
-      }
-      occluded = !sameShadow;
-    }
-  }
-  return {
-    ok: !occluded,
-    ready: !occluded,
-    found: true,
-    occluded,
-    reason: occluded ? 'element is occluded by another element' : '',
-    cx,
-    cy,
-    x,
-    y,
-    width: r.width,
-    height: r.height,
-  };
-}"#;
 
 pub(crate) const EXTRACT_CONTENT_BODY_JS: &str = r#"
 let root = null;
@@ -577,9 +485,30 @@ impl CdpSession {
         download_dir: Option<&str>,
         wait_ms: u64,
     ) -> Result<Value> {
-        let dir = download_dir.map(str::trim).filter(|s| !s.is_empty());
-        if let Some(path_str) = dir {
+        self.manage_downloads_with_fallback(download_dir, None, wait_ms)
+            .await
+    }
+
+    pub(crate) async fn manage_downloads_with_fallback(
+        &mut self,
+        download_dir: Option<&str>,
+        fallback_dir: Option<&str>,
+        wait_ms: u64,
+    ) -> Result<Value> {
+        let explicit = download_dir.map(str::trim).filter(|s| !s.is_empty());
+        let fallback = fallback_dir.map(str::trim).filter(|s| !s.is_empty());
+
+        let dir_to_configure = if let Some(path_str) = explicit {
+            Some(path_str)
+        } else if self.configured_download_dir.is_none() {
+            fallback
+        } else {
+            None
+        };
+
+        if let Some(path_str) = dir_to_configure {
             let _ = std::fs::create_dir_all(path_str);
+            self.configured_download_dir = Some(path_str.to_string());
             let browser_res = self
                 .send_browser_command(
                     "Browser.setDownloadBehavior",
@@ -590,22 +519,38 @@ impl CdpSession {
                     }),
                 )
                 .await;
-            if let Err(err) = browser_res {
-                if self.is_broken() {
-                    return Err(err);
+            match browser_res {
+                Ok(_) => {
+                    self.download_dir_applied = Some(true);
+                    self.download_dir_warning = None;
                 }
-                let page_res = self
-                    .send_command(
-                        "Page.setDownloadBehavior",
-                        json!({
-                            "behavior": "allow",
-                            "downloadPath": path_str
-                        }),
-                    )
-                    .await;
-                if let Err(err2) = page_res {
+                Err(err) => {
                     if self.is_broken() {
-                        return Err(err2);
+                        return Err(err);
+                    }
+                    let page_res = self
+                        .send_command(
+                            "Page.setDownloadBehavior",
+                            json!({
+                                "behavior": "allow",
+                                "downloadPath": path_str
+                            }),
+                        )
+                        .await;
+                    match page_res {
+                        Ok(_) => {
+                            self.download_dir_applied = Some(true);
+                            self.download_dir_warning = None;
+                        }
+                        Err(err2) => {
+                            if self.is_broken() {
+                                return Err(err2);
+                            }
+                            self.download_dir_applied = Some(false);
+                            self.download_dir_warning = Some(format!(
+                                "custom download_dir '{path_str}' could not be applied via CDP (Browser.setDownloadBehavior: {err}; Page.setDownloadBehavior: {err2}); falling back to browser default download directory"
+                            ));
+                        }
                     }
                 }
             }
@@ -629,11 +574,48 @@ impl CdpSession {
             }
         }
 
+        let configured_dir = self.configured_download_dir.clone();
+        let default_dir = detect_default_download_dir();
+        let mut applied = self.download_dir_applied.unwrap_or(true);
+        let mut fell_back_to_default = false;
+        let is_ext = self.is_extension_transport();
+
         let downloads: Vec<Value> = self
             .downloads()
             .iter()
             .map(|d| {
-                let resolved = dir.map(|base| resolve_download_local_path(base, d));
+                let resolved = match (configured_dir.as_deref(), default_dir.as_deref(), applied) {
+                    (Some(req), Some(def), false) => {
+                        let from_def = resolve_download_local_path(def, d);
+                        if from_def.exists || req == def {
+                            Some(from_def)
+                        } else {
+                            let from_req = resolve_download_local_path(req, d);
+                            if from_req.exists {
+                                Some(from_req)
+                            } else {
+                                Some(from_def)
+                            }
+                        }
+                    }
+                    (Some(req), Some(def), true) => {
+                        let from_req = resolve_download_local_path(req, d);
+                        if !from_req.exists && is_ext && req != def {
+                            let from_def = resolve_download_local_path(def, d);
+                            if from_def.exists {
+                                fell_back_to_default = true;
+                                Some(from_def)
+                            } else {
+                                Some(from_req)
+                            }
+                        } else {
+                            Some(from_req)
+                        }
+                    }
+                    (Some(req), None, _) => Some(resolve_download_local_path(req, d)),
+                    (None, Some(def), _) => Some(resolve_download_local_path(def, d)),
+                    (None, None, _) => None,
+                };
                 json!({
                     "guid": d.guid,
                     "url": d.url,
@@ -646,10 +628,35 @@ impl CdpSession {
             })
             .collect();
 
-        Ok(json!({
-            "download_dir": dir,
+        if fell_back_to_default {
+            applied = false;
+            self.download_dir_applied = Some(false);
+            if self.download_dir_warning.is_none() {
+                self.download_dir_warning = Some(format!(
+                    "custom download_dir '{}' was not honored by the browser extension debugger; download was detected in default directory '{}'",
+                    configured_dir.as_deref().unwrap_or_default(),
+                    default_dir.as_deref().unwrap_or_default(),
+                ));
+            }
+        }
+
+        let effective_dir = if !applied {
+            default_dir.clone().or_else(|| configured_dir.clone())
+        } else {
+            configured_dir.clone().or_else(|| default_dir.clone())
+        };
+        let reported_dir = configured_dir.or(default_dir);
+
+        let mut resp = json!({
+            "download_dir": reported_dir,
+            "download_dir_applied": applied,
+            "download_dir_effective": effective_dir,
             "downloads": downloads,
-        }))
+        });
+        if let Some(warning) = self.download_dir_warning.as_deref() {
+            resp["warning"] = json!(warning);
+        }
+        Ok(resp)
     }
 
     /// Reads, sets, or clears browser cookies via CDP `Network.*` commands.
@@ -713,23 +720,159 @@ impl CdpSession {
                 }))
             }
             "clear" => {
-                if let Some(name) = args
+                let name = args
                     .get("name")
                     .and_then(Value::as_str)
-                    .filter(|s| !s.is_empty())
-                {
-                    let mut params = json!({ "name": name });
-                    for key in ["url", "domain", "path"] {
-                        if let Some(v) = args.get(key).and_then(Value::as_str) {
-                            params[key] = json!(v);
-                        }
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let url = args
+                    .get("url")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let urls: Vec<String> = args
+                    .get("urls")
+                    .and_then(Value::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let domain = args
+                    .get("domain")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let path = args
+                    .get("path")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let clear_all = args.get("all").and_then(Value::as_bool).unwrap_or(false);
+
+                if let Some(cookie_name) = name {
+                    let mut params = json!({ "name": cookie_name });
+                    if let Some(v) = url {
+                        params["url"] = json!(v);
+                    }
+                    if let Some(v) = domain {
+                        params["domain"] = json!(v);
+                    }
+                    if let Some(v) = path {
+                        params["path"] = json!(v);
                     }
                     self.send_command("Network.deleteCookies", params).await?;
-                    Ok(json!({ "action": "clear", "deleted": name }))
-                } else {
+                    return Ok(json!({
+                        "action": "clear",
+                        "cleared_all": false,
+                        "deleted": cookie_name,
+                        "deleted_count": 1,
+                    }));
+                }
+
+                if url.is_some() || !urls.is_empty() || domain.is_some() {
+                    let query_urls: Vec<String> = if !urls.is_empty() {
+                        urls.clone()
+                    } else if let Some(u) = url {
+                        vec![u.to_string()]
+                    } else {
+                        let clean = domain.unwrap_or_default().trim_start_matches('.');
+                        vec![format!("https://{clean}/"), format!("http://{clean}/")]
+                    };
+                    let res = self
+                        .send_command("Network.getCookies", json!({ "urls": query_urls }))
+                        .await?;
+                    let listed = res
+                        .get("cookies")
+                        .and_then(Value::as_array)
+                        .cloned()
+                        .unwrap_or_default();
+                    let mut seen = HashSet::new();
+                    let mut deleted_names = Vec::new();
+                    for cookie in listed {
+                        let Some(cname) = cookie
+                            .get("name")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        else {
+                            continue;
+                        };
+                        let cdom = cookie
+                            .get("domain")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty());
+                        let cpath = cookie
+                            .get("path")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty());
+                        if let Some(target_dom) = domain {
+                            if !cdom.is_some_and(|d| cookie_matches_domain(d, target_dom)) {
+                                continue;
+                            }
+                        }
+                        if url.is_some() || !urls.is_empty() {
+                            if let Some(d) = cdom {
+                                let matches_any_url =
+                                    query_urls.iter().any(|qu| cookie_matches_url_host(d, qu));
+                                if !matches_any_url {
+                                    continue;
+                                }
+                            }
+                        }
+                        if let Some(target_path) = path {
+                            if cpath != Some(target_path) {
+                                continue;
+                            }
+                        }
+                        let dedup_key = (
+                            cname.to_string(),
+                            cdom.unwrap_or_default().to_ascii_lowercase(),
+                            cpath.unwrap_or_default().to_string(),
+                        );
+                        if !seen.insert(dedup_key) {
+                            continue;
+                        }
+                        let mut del_params = json!({ "name": cname });
+                        if let Some(d) = cdom {
+                            del_params["domain"] = json!(d);
+                        } else if let Some(u) = url.or_else(|| urls.first().map(String::as_str)) {
+                            del_params["url"] = json!(u);
+                        } else if let Some(d) = domain {
+                            del_params["domain"] = json!(d);
+                        }
+                        if let Some(p) = cpath.or(path) {
+                            del_params["path"] = json!(p);
+                        }
+                        self.send_command("Network.deleteCookies", del_params)
+                            .await?;
+                        deleted_names.push(cname.to_string());
+                    }
+                    return Ok(json!({
+                        "action": "clear",
+                        "cleared_all": false,
+                        "deleted_count": deleted_names.len(),
+                        "deleted_names": deleted_names,
+                        "url": url,
+                        "domain": domain,
+                    }));
+                }
+
+                if clear_all {
                     self.send_command("Network.clearBrowserCookies", json!({}))
                         .await?;
                     Ok(json!({ "action": "clear", "cleared_all": true }))
+                } else {
+                    Err(AutomationError::InvalidArgument(
+                        "cookies clear without 'name', 'url', or 'domain' would delete ALL cookies across the entire browser; pass --url, --domain, or --name to scope deletion, or pass explicit --all (JSON: \"all\": true) to confirm clearing all browser cookies"
+                            .to_string(),
+                    ))
                 }
             }
             other => Err(AutomationError::InvalidArgument(format!(
@@ -917,6 +1060,51 @@ fn parse_actionability_probe(probe: &Value) -> ActionabilityProbe {
         occluded,
         reason,
         pos,
+    }
+}
+
+pub(crate) fn cookie_matches_domain(cookie_domain: &str, target_domain: &str) -> bool {
+    let c = cookie_domain
+        .trim()
+        .trim_start_matches('.')
+        .to_ascii_lowercase();
+    let t = target_domain
+        .trim()
+        .trim_start_matches('.')
+        .to_ascii_lowercase();
+    !c.is_empty() && !t.is_empty() && (c == t || c.ends_with(&format!(".{t}")))
+}
+
+pub(crate) fn cookie_matches_url_host(cookie_domain: &str, url_str: &str) -> bool {
+    let Ok(parsed) = url::Url::parse(url_str) else {
+        return true;
+    };
+    let Some(host) = parsed.host_str() else {
+        return true;
+    };
+    let h = host.trim().to_ascii_lowercase();
+    let c = cookie_domain
+        .trim()
+        .trim_start_matches('.')
+        .to_ascii_lowercase();
+    !c.is_empty() && (h == c || h.ends_with(&format!(".{c}")))
+}
+
+pub(crate) fn detect_default_download_dir() -> Option<String> {
+    if let Ok(override_dir) = std::env::var("BIFROST_BROWSER_DEFAULT_DOWNLOAD_DIR") {
+        let trimmed = override_dir.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed.to_string());
+        }
+    }
+    let home = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(PathBuf::from)?;
+    let downloads = home.join("Downloads");
+    if downloads.is_dir() {
+        Some(downloads.display().to_string())
+    } else {
+        None
     }
 }
 

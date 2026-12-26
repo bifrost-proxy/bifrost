@@ -294,15 +294,18 @@ pub fn build_computer_remote_args(action: &RemoteComputerAction) -> (String, Val
             json!({ "include_installed": include_installed }),
         ),
         A::Windows { app } => ("windows".into(), json!({ "app": app })),
-        A::State(a) => (
-            "state".into(),
-            json!({
+        A::State(a) => {
+            let mut payload = json!({
                 "app": a.app, "pid": a.pid, "disable_diff": a.disable_diff,
                 "include_screenshot": a.include_screenshot, "window_id": a.window_id,
                 "query": a.query, "max_depth": a.max_depth, "max_nodes": a.max_nodes,
                 "include_document_text": a.include_document_text,
-            }),
-        ),
+            });
+            if a.include_snapshot {
+                payload["include_snapshot"] = json!(true);
+            }
+            ("state".into(), payload)
+        }
         A::Screenshot(a) => {
             let inferred_format = a.format.clone().or_else(|| {
                 a.output
@@ -492,13 +495,16 @@ pub fn build_browser_remote_args(
                 "tab_id": a.tab_id,
             }),
         ),
-        B::State(a) => (
-            "state".into(),
-            json!({
+        B::State(a) => {
+            let mut payload = json!({
                 "tab_id": a.tab_id, "disable_diff": a.disable_diff, "include_screenshot": a.include_screenshot,
                 "query": a.query, "max_depth": a.max_depth, "max_nodes": a.max_nodes,
-            }),
-        ),
+            });
+            if a.include_snapshot {
+                payload["include_snapshot"] = json!(true);
+            }
+            ("state".into(), payload)
+        }
         B::ExtractContent(a) => (
             "extract_content".into(),
             json!({
@@ -514,7 +520,7 @@ pub fn build_browser_remote_args(
             "cookies".into(),
             json!({
                 "action": a.action, "name": a.name, "value": a.value,
-                "url": a.url, "domain": a.domain, "tab_id": a.tab_id,
+                "url": a.url, "domain": a.domain, "all": a.all, "tab_id": a.tab_id,
             }),
         ),
         B::Storage(a) => (

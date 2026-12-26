@@ -71,8 +71,8 @@ pub fn is_high_risk_shortcut(chord: &KeyChord) -> bool {
     {
         return true;
     }
-    // Cmd+Delete (Finder move to trash)
-    if m.meta && (key == "backspace" || key == "delete") && m.shift {
+    // Shift+Cmd+Delete / Shift+Cmd+Backspace (Finder Empty Trash; plain Cmd+Backspace stays allowed for text editing)
+    if m.meta && m.shift && (key == "backspace" || key == "delete") {
         return true;
     }
     false
@@ -795,10 +795,22 @@ mod tests {
         let cmd_q = crate::keymap::parse_key_chord("Super+q").unwrap();
         let cmd_c = crate::keymap::parse_key_chord("Super+c").unwrap();
         let force_quit = crate::keymap::parse_key_chord("Super+Alt+Escape").unwrap();
+        let empty_trash_del = crate::keymap::parse_key_chord("Shift+Super+Delete").unwrap();
+        let empty_trash_bs = crate::keymap::parse_key_chord("Shift+Super+Backspace").unwrap();
+        let plain_cmd_bs = crate::keymap::parse_key_chord("Super+Backspace").unwrap();
+        let lock_screen = crate::keymap::parse_key_chord("Ctrl+Super+q").unwrap();
+        let ctrl_alt_del = crate::keymap::parse_key_chord("Ctrl+Alt+Delete").unwrap();
         assert!(is_high_risk_shortcut(&cmd_q));
         assert!(is_high_risk_shortcut(&force_quit));
+        assert!(is_high_risk_shortcut(&empty_trash_del));
+        assert!(is_high_risk_shortcut(&empty_trash_bs));
+        assert!(is_high_risk_shortcut(&lock_screen));
+        assert!(is_high_risk_shortcut(&ctrl_alt_del));
+        assert!(!is_high_risk_shortcut(&plain_cmd_bs));
         assert!(!is_high_risk_shortcut(&cmd_c));
         assert!(enforce_high_risk_shortcut(&cfg, &cmd_q).is_err());
+        assert!(enforce_high_risk_shortcut(&cfg, &empty_trash_del).is_err());
+        assert!(enforce_high_risk_shortcut(&cfg, &plain_cmd_bs).is_ok());
         assert!(enforce_high_risk_shortcut(&cfg, &cmd_c).is_ok());
 
         let approvals = AppApprovalStore::new();

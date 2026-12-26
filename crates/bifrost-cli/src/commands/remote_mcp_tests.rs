@@ -988,3 +988,92 @@ async fn mcp_repl_mode_cross_device_routing_and_self_healing_errors() {
         existing_browser
     );
 }
+
+#[test]
+fn bug04_mcp_tool_content_deduplicates_ax_text_and_strips_redundant_snapshot_by_default() {
+    let elements: Vec<Value> = (1..=120)
+        .map(|i| {
+            json!({
+                "index": i,
+                "depth": 2,
+                "role": "button",
+                "name": format!("Action Button #{i}"),
+                "bounds": { "x": i * 10, "y": 40, "width": 80, "height": 24 },
+                "backend_id": format!("{}", 1000 + i)
+            })
+        })
+        .collect();
+    let raw_state = json!({
+        "tab_id": "901",
+        "title": "Dashboard",
+        "url": "https://example.com/dashboard",
+        "ax_text": "[no AX changes since last snapshot]",
+        "is_diff": true,
+        "element_count": 120,
+        "focused_element": 1,
+        "snapshot": {
+            "title": "Dashboard",
+            "url": "https://example.com/dashboard",
+            "elements": elements
+        }
+    });
+    let bloated_bytes = serde_json::to_string_pretty(&raw_state).unwrap().len();
+
+    let blocks = format_mcp_tool_content(raw_state.clone());
+    assert_eq!(blocks.len(), 2);
+    assert_eq!(blocks[0]["type"], "text");
+    assert_eq!(blocks[0]["text"], "[no AX changes since last snapshot]");
+
+    let meta_str = blocks[1]["text"].as_str().unwrap();
+    let meta: Value = serde_json::from_str(meta_str).unwrap();
+    assert!(
+        meta.get("ax_text").is_none(),
+        "ax_text must never be duplicated in JSON block 1"
+    );
+    assert!(
+        meta.get("snapshot").is_none(),
+        "redundant snapshot must be stripped in default MCP output"
+    );
+    assert_eq!(meta["is_diff"], true);
+    assert_eq!(meta["element_count"], 120);
+
+    let compact_bytes =
+        blocks[0]["text"].as_str().unwrap().len() + blocks[1]["text"].as_str().unwrap().len();
+    assert!(
+        compact_bytes * 10 < bloated_bytes,
+        "MCP diff content ({compact_bytes} B) must slash bloated payload ({bloated_bytes} B) by >90%"
+    );
+
+    // Explicit `keep_snapshot = true` preserves `snapshot` while still deduplicating `ax_text`.
+    let kept = format_mcp_tool_content_with_options(raw_state, true);
+    assert_eq!(kept.len(), 2);
+    let kept_meta: Value = serde_json::from_str(kept[1]["text"].as_str().unwrap()).unwrap();
+    assert!(kept_meta.get("ax_text").is_none());
+    assert!(kept_meta.get("snapshot").is_some());
+}
+
+#[tokio::test]
+async fn bug04_mcp_handle_request_honors_include_snapshot_flag() {
+    let mock = MockRemoteMcpExecutor::new();
+    let resp = handle_mcp_request_with_mode(
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 99,
+            "method": "tools/call",
+            "params": {
+                "name": "computer_state",
+                "arguments": { "include_snapshot": true }
+            }
+        }),
+        &mock,
+        None,
+        "full",
+    )
+    .await
+    .unwrap();
+    assert_eq!(resp["result"]["isError"], false);
+    assert_eq!(
+        mock.calls.lock().last().unwrap().3["include_snapshot"],
+        true
+    );
+}

@@ -31,7 +31,7 @@ fn scope_note(surface: &str, scope: AutomationScope) -> &'static str {
 fn header_section(computer_scope: AutomationScope, browser_scope: AutomationScope) -> String {
     format!(
         "# Bifrost Automation JS REPL\n\
-         Persistent sandboxed QuickJS session (`let`/`const`/`var`/`function`/`globalThis` survive calls in same `session_id`).\n\
+         Persistent sandboxed QuickJS session (`let`/`const`/`var`/`function`/`globalThis` survive calls in same `session_id`; top-level `const`/`let` may be safely redeclared across turns; wrap temporary `class` declarations in `{{ ... }}` or pass `reset: true`).\n\
          Scopes -> {comp} | {brow}\n\
          Runtime -> 32 MiB mem, 1 MiB stack, `timeout_ms` (default 30000, 100..=120000) & Esc/AbortSwitch interrupt loops immediately.\n\
          Errors -> Host failures throw `Error` (catchable via `try/catch`; `e.code` holds error kind).\n\
@@ -50,7 +50,7 @@ fn computer_section(scope: AutomationScope) -> String {
         return out;
     }
     out.push_str(
-        "Observe: `status()`, `apps(opts?)`, `windows(appOrOpts?)`, `state(appOrOpts?)` (`{app,query,max_depth,max_nodes,disable_diff,include_screenshot}`), `screenshot(opts?)` (`{window_id,display_index,all_displays}`).\n",
+        "Observe: `status()`, `apps(opts?)`, `windows(appOrOpts?)`, `state(appOrOpts?)` (`{app,query,max_depth,max_nodes,disable_diff,include_snapshot,include_screenshot}`), `screenshot(opts?)` (`{window_id,display_index,all_displays}`).\n",
     );
     if scope.allows_control() {
         out.push_str(
@@ -70,7 +70,7 @@ fn browser_section(scope: AutomationScope) -> String {
         return out;
     }
     out.push_str(
-        "Observe: `status(opts?)`, `tabs(opts?)`, `state(opts?)` (`{tab_id,query,disable_diff,include_screenshot}`), `screenshot(opts?)`, `console(opts?)`, `extractContent(opts?)`, `profiles()`, `history(opts?)`, `printPdf(opts?)`, `waitForResponse(opts?)`.\n",
+        "Observe: `status(opts?)`, `tabs(opts?)`, `state(opts?)` (`{tab_id,query,disable_diff,include_snapshot,include_screenshot}`), `screenshot(opts?)`, `console(opts?)`, `extractContent(opts?)`, `profiles()`, `history(opts?)`, `printPdf(opts?)`, `waitForResponse(opts?)`.\n",
     );
     if scope.allows_control() {
         out.push_str(

@@ -10,6 +10,7 @@ use tokio_tungstenite::{connect_async, tungstenite::Message, MaybeTlsStream, Web
 
 use crate::ax::AxRect;
 pub use crate::browser::cdp_actions::parse_cdp_ax_tree;
+pub(crate) use crate::browser::cdp_dom::{DEEP_ELEMENT_FROM_POINT_JS, DOM_CLICK_ELEMENT_JS};
 use crate::browser::extension::ExtensionBridgeClient;
 use crate::computer::{MouseButton, ScreenshotOutput};
 use crate::config::{AutomationError, Result};
@@ -27,56 +28,6 @@ pub(crate) fn mouse_button_dom_code(button: MouseButton) -> u8 {
         MouseButton::Right => 2,
     }
 }
-
-pub(crate) const DOM_CLICK_ELEMENT_JS: &str = r#"function(x, y, buttonCode, clickCount) {
-  const el = this;
-  if (!el) return { found: false, reason: 'target element is null' };
-  if (typeof el.scrollIntoView === 'function') {
-    el.scrollIntoView({ block: 'center', inline: 'center' });
-  }
-  if (typeof el.focus === 'function') {
-    try { el.focus(); } catch (_) {}
-  }
-  const count = Math.max(1, Number(clickCount) || 1);
-  const btn = Number(buttonCode) || 0;
-  const buttons = btn === 0 ? 1 : btn === 2 ? 2 : 4;
-  const mkInit = (detail, curButtons) => ({
-    bubbles: true,
-    cancelable: true,
-    composed: true,
-    view: window,
-    clientX: x,
-    clientY: y,
-    button: btn,
-    buttons: curButtons,
-    detail: detail,
-  });
-  for (let i = 1; i <= count; i++) {
-    if (typeof PointerEvent === 'function') {
-      el.dispatchEvent(new PointerEvent('pointerdown', Object.assign({ pointerId: 1, pointerType: 'mouse', isPrimary: true }, mkInit(i, buttons))));
-    }
-    el.dispatchEvent(new MouseEvent('mousedown', mkInit(i, buttons)));
-    if (typeof PointerEvent === 'function') {
-      el.dispatchEvent(new PointerEvent('pointerup', Object.assign({ pointerId: 1, pointerType: 'mouse', isPrimary: true }, mkInit(i, 0))));
-    }
-    el.dispatchEvent(new MouseEvent('mouseup', mkInit(i, 0)));
-    if (btn === 0) {
-      if (typeof el.click === 'function') {
-        el.click();
-      } else {
-        el.dispatchEvent(new MouseEvent('click', mkInit(i, 0)));
-      }
-      if (i === 2) {
-        el.dispatchEvent(new MouseEvent('dblclick', mkInit(2, 0)));
-      }
-    } else if (btn === 2) {
-      el.dispatchEvent(new MouseEvent('contextmenu', mkInit(i, 0)));
-    } else {
-      el.dispatchEvent(new MouseEvent('auxclick', mkInit(i, 0)));
-    }
-  }
-  return { found: true, tag: (el.tagName || '').toLowerCase() };
-}"#;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ConsoleEvent {
@@ -506,6 +457,9 @@ pub struct CdpSession {
     transport_broken: bool,
     pub(crate) events: CdpEventStore,
     pub(crate) oopif_sessions: HashMap<String, OopifSessionInfo>,
+    pub(crate) configured_download_dir: Option<String>,
+    pub(crate) download_dir_applied: Option<bool>,
+    pub(crate) download_dir_warning: Option<String>,
 }
 
 impl CdpSession {
@@ -524,6 +478,9 @@ impl CdpSession {
             transport_broken: false,
             events: CdpEventStore::default(),
             oopif_sessions: HashMap::new(),
+            configured_download_dir: None,
+            download_dir_applied: None,
+            download_dir_warning: None,
         })
     }
 
@@ -538,6 +495,9 @@ impl CdpSession {
             transport_broken: false,
             events: CdpEventStore::default(),
             oopif_sessions: HashMap::new(),
+            configured_download_dir: None,
+            download_dir_applied: None,
+            download_dir_warning: None,
         }
     }
 
@@ -1224,23 +1184,10 @@ impl CdpSession {
         let count = click_count.max(1);
         let expr = format!(
             "(() => {{\
-                function deepElementFromPoint(root, px, py) {{\
-                    if (!root || typeof root.elementFromPoint !== 'function') return null;\
-                    let hit = root.elementFromPoint(px, py);\
-                    let depth = 0;\
-                    while (hit && hit.shadowRoot && depth < 16) {{\
-                        const inner = typeof hit.shadowRoot.elementFromPoint === 'function'\
-                            ? hit.shadowRoot.elementFromPoint(px, py)\
-                            : null;\
-                        if (!inner || inner === hit) break;\
-                        hit = inner;\
-                        depth++;\
-                    }}\
-                    return hit;\
-                }}\
-                const el = deepElementFromPoint(document, {sx}, {sy});\
-                if (!el) return {{ found: false, reason: 'no DOM element at coordinates' }};\
-                return ({DOM_CLICK_ELEMENT_JS}).call(el, {sx}, {sy}, {btn_code}, {count});\
+                {DEEP_ELEMENT_FROM_POINT_JS}\
+                const found = deepElementFromPoint(document, {sx}, {sy});\
+                if (!found || !found.el) return {{ found: false, reason: 'no DOM element at coordinates' }};\
+                return ({DOM_CLICK_ELEMENT_JS}).call(found.el, found.x, found.y, {btn_code}, {count});\
             }})()"
         );
         let val = self.eval_js(&expr).await?;
@@ -1362,16 +1309,22 @@ impl CdpSession {
     }
 }
 
-fn is_extension_session_broken_error(err: &AutomationError) -> bool {
-    let msg = err.to_string().to_ascii_lowercase();
+pub(crate) fn is_extension_session_broken_error_msg(raw: &str) -> bool {
+    let msg = raw.to_ascii_lowercase();
     msg.contains("debugger unattached")
         || msg.contains("debugger is not attached")
         || msg.contains("chrome_debugger_detached")
+        || msg.contains("detached while handling command")
+        || msg.contains("target closed")
         || msg.contains("not part of browser session")
         || msg.contains("is not active")
         || msg.contains("extension bridge unreachable")
         || msg.contains("extension bridge connect timeout")
         || msg.contains("extension bridge closed without response")
+}
+
+pub(crate) fn is_extension_session_broken_error(err: &AutomationError) -> bool {
+    is_extension_session_broken_error_msg(&err.to_string())
 }
 
 fn record_if_event(
@@ -1470,203 +1423,5 @@ pub fn quad_rect(quad: &[Value]) -> Result<AxRect> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn event_store_captures_console_dialog_download_load_and_bounds_cap() {
-        let mut store = CdpEventStore::default();
-        store.record(
-            "Runtime.consoleAPICalled",
-            &json!({
-                "type": "warning",
-                "args": [{ "value": "deprecated" }, { "value": 42 }],
-                "timestamp": 1700000000000.0,
-                "stackTrace": { "callFrames": [{ "url": "https://a.test/app.js", "lineNumber": 12 }] }
-            }),
-        );
-        store.record(
-            "Log.entryAdded",
-            &json!({
-                "entry": {
-                    "level": "error",
-                    "text": "Failed to load resource",
-                    "timestamp": 1700000001000.0,
-                    "url": "https://a.test/missing.png",
-                    "lineNumber": 0
-                }
-            }),
-        );
-        store.record(
-            "Runtime.exceptionThrown",
-            &json!({
-                "timestamp": 1700000002000.0,
-                "exceptionDetails": {
-                    "text": "Uncaught",
-                    "url": "https://a.test/main.js",
-                    "lineNumber": 88,
-                    "exception": { "description": "TypeError: boom" }
-                }
-            }),
-        );
-        assert_eq!(store.console_messages.len(), 3);
-        assert_eq!(store.console_messages[0].level, "warn");
-        assert_eq!(store.console_messages[0].text, "deprecated 42");
-        assert_eq!(store.console_messages[0].line, Some(12));
-        assert_eq!(store.console_error_count(), 2);
-        assert_eq!(store.console_messages[2].text, "TypeError: boom");
-
-        // Dialog opening & closing
-        store.record(
-            "Page.javascriptDialogOpening",
-            &json!({
-                "type": "prompt",
-                "message": "Enter code",
-                "defaultPrompt": "1234",
-                "url": "https://a.test/"
-            }),
-        );
-        let dlg = store.pending_dialog.as_ref().expect("pending dialog");
-        assert_eq!(dlg.dialog_type, "prompt");
-        assert_eq!(dlg.default_prompt.as_deref(), Some("1234"));
-        store.record("Page.javascriptDialogClosed", &json!({ "result": true }));
-        assert!(store.pending_dialog.is_none());
-
-        // Download lifecycle
-        store.record(
-            "Browser.downloadWillBegin",
-            &json!({
-                "guid": "dl-1",
-                "url": "https://a.test/file.zip",
-                "suggestedFilename": "file.zip"
-            }),
-        );
-        store.record(
-            "Browser.downloadProgress",
-            &json!({ "guid": "dl-1", "state": "completed" }),
-        );
-        assert_eq!(store.downloads.len(), 1);
-        assert_eq!(store.downloads[0].state, "completed");
-        assert_eq!(store.downloads[0].suggested_filename, "file.zip");
-
-        // Load events
-        store.record("Page.domContentEventFired", &json!({}));
-        assert_eq!(store.load_event_seq, 1);
-        assert_eq!(store.page_load_seq, 0);
-        store.record("Page.loadEventFired", &json!({}));
-        assert_eq!(store.load_event_seq, 2);
-        assert_eq!(store.page_load_seq, 1);
-
-        // Network response capture + ring buffer cap at 200
-        store.record(
-            "Network.responseReceived",
-            &json!({
-                "requestId": "req-1",
-                "timestamp": 1700000003000.0,
-                "response": {
-                    "url": "https://a.test/api/items",
-                    "status": 200,
-                    "mimeType": "application/json"
-                }
-            }),
-        );
-        assert_eq!(store.network_responses.len(), 1);
-        assert_eq!(store.network_responses[0].request_id, "req-1");
-        assert_eq!(store.network_responses[0].status, 200);
-        assert_eq!(store.network_responses[0].mime_type, "application/json");
-        for i in 0..(MAX_EVENT_BUFFER + 10) {
-            store.record(
-                "Network.responseReceived",
-                &json!({
-                    "requestId": format!("r-{i}"),
-                    "response": { "url": format!("https://a.test/{i}"), "status": 200, "mimeType": "text/plain" }
-                }),
-            );
-        }
-        assert_eq!(store.network_responses.len(), MAX_EVENT_BUFFER);
-        assert_eq!(
-            store.network_responses.back().unwrap().request_id,
-            format!("r-{}", MAX_EVENT_BUFFER + 9)
-        );
-
-        // Network.loadingFinished and Network.loadingFailed tracking + dedup + cap
-        store.record("Network.loadingFinished", &json!({ "requestId": "req-1" }));
-        store.record("Network.loadingFinished", &json!({ "requestId": "req-1" }));
-        assert!(store.is_request_loading_finished("req-1"));
-        assert!(!store.is_request_loading_finished("req-missing"));
-        assert_eq!(store.network_finished.len(), 1);
-        store.record(
-            "Network.loadingFailed",
-            &json!({ "requestId": "req-err", "errorText": "net::ERR_ABORTED" }),
-        );
-        store.record(
-            "Network.loadingFailed",
-            &json!({ "requestId": "req-err", "errorText": "net::ERR_FAILED" }),
-        );
-        assert_eq!(
-            store.request_loading_failed("req-err"),
-            Some("net::ERR_FAILED")
-        );
-        for i in 0..(MAX_EVENT_BUFFER * 2 + 5) {
-            store.record(
-                "Network.loadingFinished",
-                &json!({ "requestId": format!("fin-{i}") }),
-            );
-            store.record(
-                "Network.loadingFailed",
-                &json!({ "requestId": format!("fail-{i}") }),
-            );
-        }
-        assert_eq!(store.network_finished.len(), MAX_EVENT_BUFFER * 2);
-        assert_eq!(store.network_failed.len(), MAX_EVENT_BUFFER * 2);
-
-        // Ring buffer cap at 200
-        for i in 0..(MAX_EVENT_BUFFER + 25) {
-            store.record(
-                "Runtime.consoleAPICalled",
-                &json!({ "type": "log", "args": [{ "value": format!("msg-{i}") }] }),
-            );
-        }
-        assert_eq!(store.console_messages.len(), MAX_EVENT_BUFFER);
-        assert_eq!(
-            store.console_messages.back().unwrap().text,
-            format!("msg-{}", MAX_EVENT_BUFFER + 24)
-        );
-    }
-
-    #[test]
-    fn decodes_png_ihdr_and_computes_quad_geometry() {
-        let mut png = Vec::new();
-        png.extend_from_slice(b"\x89PNG\r\n\x1a\n");
-        png.extend_from_slice(&13u32.to_be_bytes());
-        png.extend_from_slice(b"IHDR");
-        png.extend_from_slice(&1280u32.to_be_bytes());
-        png.extend_from_slice(&720u32.to_be_bytes());
-        let encoded = base64::engine::general_purpose::STANDARD.encode(&png);
-        assert_eq!(decode_png_dimensions_base64(&encoded), Some((1280, 720)));
-        assert_eq!(decode_png_dimensions_base64("not-a-png"), None);
-
-        let quad = vec![
-            json!(10.0),
-            json!(20.0),
-            json!(110.0),
-            json!(20.0),
-            json!(110.0),
-            json!(60.0),
-            json!(10.0),
-            json!(60.0),
-        ];
-        assert_eq!(quad_center(&quad).unwrap(), (60.0, 40.0));
-        assert_eq!(
-            quad_rect(&quad).unwrap(),
-            AxRect {
-                x: 10.0,
-                y: 20.0,
-                width: 100.0,
-                height: 40.0
-            }
-        );
-        assert!(quad_center(&[json!(1.0)]).is_err());
-        assert!(quad_rect(&[json!(1.0)]).is_err());
-    }
-}
+#[path = "cdp_tests.rs"]
+mod tests;

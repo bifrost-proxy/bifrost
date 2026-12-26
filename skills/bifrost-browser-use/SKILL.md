@@ -33,10 +33,11 @@ bifrost install-mcp
    - 需要连续执行“查标签 → 读状态 → 点击/输入 → 等待响应 → 截图”时，使用 `bifrost repl --session <name> --code '...'` 或 MCP `automation_repl`，在单次调用内完成多步编排与 `try/catch` 重试，跨轮保留变量与会话上下文。
    - 随时按需查阅 API：`bifrost repl --docs browser` 或 MCP `automation_docs({ topic: "browser" })`。
 3. **优先用结构化 AX 树与正文提取，减少盲目坐标点击**
-   - 用 `bifrost browser state --query "<关键词>"` 定位 `element_index`，或使用 `--selector "<css>"`（原生穿透 Shadow DOM 与跨进程 OOPIF iframe，自带可操作性与遮挡校验）。
+   - 用 `bifrost browser state --query "<关键词>"` 定位 `element_index`，或使用 `--selector "<css>"`（原生穿透 Shadow DOM 与同源 iframe，AX 状态同时穿透跨进程 OOPIF iframe，自带可操作性与遮挡校验）。
    - 阅读文章/文档页优先用 `bifrost browser extract-content`（默认 Readability 正文提纯 + Markdown 表格），需要整页再加 `--full-page`。
 4. **破坏性或不可逆操作必须先向用户确认**
    - 涉及提交支付/下单、删除数据、发布内容、发送消息/邮件、修改账号安全配置或清理 Cookie/Storage（`cookies --action clear`、`storage --action clear`）前，先说明目标页面与动作并征得用户确认。
+   - `cookies --action clear` 必须传入 `--url`、`--domain` 或 `--name` 限定删除范围；仅当用户明确要求清空整个浏览器全部 Cookie 时才可传 `--all`（JSON: `"all": true`）。
 5. **任务收尾及时释放标签页**
    - 认领过标签页（`claim-tab`）或临时新开标签页后，完成后调用 `bifrost browser release-tab <tab_id>`（或 `bifrost browser finalize-tabs`）归还控制权，不要误关用户日常标签页。
 

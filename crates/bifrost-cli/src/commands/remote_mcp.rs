@@ -523,7 +523,7 @@ fn computer_mcp_tools_schema() -> Vec<Value> {
         ("computer_status", "Check Computer Use OS permission readiness (Accessibility, Screen Recording), carrier app, approvals, and abort status.", &[], &[], &[]),
         ("computer_apps", "List running desktop applications, optionally including installed applications.", &[], &[("include_installed", "boolean")], &[]),
         ("computer_windows", "List visible desktop windows, optionally filtered by app name.", &[], &[("app", "string")], &[]),
-        ("computer_state", "Capture structured Accessibility tree (AX Tree with diff, optional query/depth/node limits, optional document text) and optional PNG screenshot.", &[], &[("app", "string"), ("pid", "integer"), ("disable_diff", "boolean"), ("include_screenshot", "boolean"), ("include_document_text", "boolean"), ("window_id", "integer"), ("query", "string"), ("max_depth", "integer"), ("max_nodes", "integer")], &[]),
+        ("computer_state", "Capture structured Accessibility tree (AX Tree with diff, optional query/depth/node limits, optional document text) and optional PNG screenshot.", &[], &[("app", "string"), ("pid", "integer"), ("disable_diff", "boolean"), ("include_screenshot", "boolean"), ("include_document_text", "boolean"), ("include_snapshot", "boolean"), ("window_id", "integer"), ("query", "string"), ("max_depth", "integer"), ("max_nodes", "integer")], &[]),
         ("computer_screenshot", "Capture a PNG screenshot of the screen, all displays, a display_index, a specific app, or a window_id (returns coordinate mapping metadata).", &[], &[("window_id", "integer"), ("app", "string"), ("display_index", "integer"), ("all_displays", "boolean")], &[]),
         ("computer_activate", "Bring a desktop application to the foreground by name or bundle ID (auto-launches if installed).", &["app"], &[("app", "string")], &[]),
         ("computer_launch_app", "Launch a desktop application by name or bundle ID.", &["app"], &[("app", "string")], &[]),
@@ -582,10 +582,10 @@ fn browser_mcp_tools_schema() -> Vec<Value> {
         ("browser_reload", "Reload the active or specified browser tab with optional cache bypass and load wait.", &[], &[("ignore_cache", "boolean"), ("tab_id", "string")], &[("wait_until", WAIT_UNTIL)]),
         ("browser_set_viewport", "Configure or reset viewport width/height, DPR, mobile emulation, and light/dark color scheme.", &[], &[("width", "integer"), ("height", "integer"), ("device_scale_factor", "number"), ("mobile", "boolean"), ("reset", "boolean"), ("tab_id", "string")], &[("color_scheme", COLOR_SCHEME)]),
         ("browser_print_pdf", "Render the active or specified browser tab to a base64 PDF document.", &[], &[("landscape", "boolean"), ("print_background", "boolean"), ("paper_width", "number"), ("paper_height", "number"), ("tab_id", "string")], &[]),
-        ("browser_state", "Capture structured page Accessibility tree (with element_index, bounds, iframe/OOPIF & Shadow DOM traversal, diff, query/depth/node limits) and optional PNG screenshot.", &[], &[("tab_id", "string"), ("disable_diff", "boolean"), ("include_screenshot", "boolean"), ("query", "string"), ("max_depth", "integer"), ("max_nodes", "integer")], &[]),
+        ("browser_state", "Capture structured page Accessibility tree (with element_index, bounds, iframe/OOPIF & Shadow DOM traversal, diff, query/depth/node limits) and optional PNG screenshot.", &[], &[("tab_id", "string"), ("disable_diff", "boolean"), ("include_screenshot", "boolean"), ("include_snapshot", "boolean"), ("query", "string"), ("max_depth", "integer"), ("max_nodes", "integer")], &[]),
         ("browser_extract_content", "Extract clean readable Markdown content (with Readability main-content filtering by default, disable via full_page=true, plus Markdown tables) from the page or a matching CSS selector.", &[], &[("selector", "string"), ("max_chars", "integer"), ("full_page", "boolean"), ("tab_id", "string")], &[]),
         ("browser_downloads", "Configure download directory and list or wait for disk-verified browser downloads.", &[], &[("download_dir", "string"), ("wait_ms", "integer"), ("tab_id", "string")], &[]),
-        ("browser_cookies", "Read, set, or clear browser cookies for the tab or specified domain/URL.", &[], &[("name", "string"), ("value", "string"), ("url", "string"), ("domain", "string"), ("tab_id", "string")], &[("action", COOKIE_ACT)]),
+        ("browser_cookies", "Read, set, or clear browser cookies (clear scopes by name/url/domain, or requires explicit all=true to clear all browser cookies).", &[], &[("name", "string"), ("value", "string"), ("url", "string"), ("domain", "string"), ("all", "boolean"), ("tab_id", "string")], &[("action", COOKIE_ACT)]),
         ("browser_storage", "Inspect, set, remove, or clear localStorage or sessionStorage entries in a browser tab.", &[], &[("key", "string"), ("value", "string"), ("tab_id", "string")], &[("kind", STORAGE_KIND), ("action", STORAGE_ACT)]),
         ("browser_screenshot", "Capture a PNG screenshot of a browser tab.", &[], &[("tab_id", "string"), ("full_page", "boolean")], &[]),
         ("browser_click", "Click an AX element_index, CSS selector (with Shadow DOM/OOPIF piercing & actionability wait), or viewport (x, y) coordinate.", &[], &[("tab_id", "string"), ("element_index", "integer"), ("selector", "string"), ("x", "number"), ("y", "number"), ("click_count", "integer"), ("force", "boolean")], &[("button", BTN)]),
@@ -611,7 +611,11 @@ fn browser_mcp_tools_schema() -> Vec<Value> {
 /// image screenshots (top-level `data_base64`, `screenshot.data_base64`, and
 /// `images[].data_base64` emitted by `emitImage()` in the JS REPL) into native MCP
 /// `image` blocks so multimodal models see them directly without token bloat.
-pub fn format_mcp_tool_content(mut value: Value) -> Vec<Value> {
+pub fn format_mcp_tool_content(value: Value) -> Vec<Value> {
+    format_mcp_tool_content_with_options(value, false)
+}
+
+pub fn format_mcp_tool_content_with_options(mut value: Value, keep_snapshot: bool) -> Vec<Value> {
     let mut blocks = Vec::new();
     let mut images: Vec<(String, String)> = Vec::new();
 
@@ -672,7 +676,16 @@ pub fn format_mcp_tool_content(mut value: Value) -> Vec<Value> {
         }
     }
 
-    if let Some(ax_text) = value.get("ax_text").and_then(Value::as_str) {
+    let lifted_ax_text = value
+        .as_object_mut()
+        .and_then(|obj| obj.remove("ax_text"))
+        .and_then(|v| v.as_str().map(str::to_string));
+    if let Some(ax_text) = lifted_ax_text {
+        if !keep_snapshot {
+            if let Some(obj) = value.as_object_mut() {
+                obj.remove("snapshot");
+            }
+        }
         blocks.push(json!({ "type": "text", "text": ax_text }));
     }
 
@@ -838,12 +851,20 @@ pub async fn handle_mcp_request_with_mode(
                 Err(format!("unknown MCP tool '{name}'"))
             };
 
+            let keep_snapshot = arguments
+                .get("include_snapshot")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
             match result {
                 Ok(val) => Some(json!({
                     "jsonrpc": "2.0",
                     "id": id,
                     "result": {
-                        "content": format_mcp_tool_content(val),
+                        "content": if keep_snapshot {
+                            format_mcp_tool_content_with_options(val, true)
+                        } else {
+                            format_mcp_tool_content(val)
+                        },
                         "isError": false
                     }
                 })),

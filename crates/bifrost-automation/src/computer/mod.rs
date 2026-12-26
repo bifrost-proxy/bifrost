@@ -822,10 +822,14 @@ impl ComputerService {
         } else {
             None
         };
+        let emit_snapshot = opt_bool(args, "include_snapshot").unwrap_or(!is_diff);
         let mut payload = json!({
             "ax_text": ax_text, "is_diff": is_diff, "element_count": returned.elements.len(),
-            "total_element_count": total, "focused_element": focused, "snapshot": returned, "screenshot": screenshot,
+            "total_element_count": total, "focused_element": focused, "screenshot": screenshot,
         });
+        if emit_snapshot {
+            payload["snapshot"] = json!(returned);
+        }
         if opt_bool(args, "include_document_text").unwrap_or(false) {
             let max_chars = opt_u64(args, "document_max_chars")
                 .map(|v| (v as usize).clamp(1, 100_000))

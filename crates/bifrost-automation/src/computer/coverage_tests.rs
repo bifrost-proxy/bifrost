@@ -635,10 +635,25 @@ fn windows_filtering_state_diff_screenshot_and_approvals_branches() {
     // then disable_diff: true.
     let s1 = obs(&svc, "state", json!({"pid": 100}), &cfg).unwrap();
     assert_eq!(s1["is_diff"], false);
+    assert!(s1.get("snapshot").is_some());
     assert!(s1["screenshot"].is_null());
 
     let s2 = obs(&svc, "state", json!({"pid": 100, "query": "   "}), &cfg).unwrap();
     assert_eq!(s2["is_diff"], true);
+    assert!(
+        s2.get("snapshot").is_none(),
+        "diff state must omit bulky snapshot by default"
+    );
+
+    let s2_explicit = obs(
+        &svc,
+        "state",
+        json!({"pid": 100, "include_snapshot": true}),
+        &cfg,
+    )
+    .unwrap();
+    assert_eq!(s2_explicit["is_diff"], true);
+    assert!(s2_explicit.get("snapshot").is_some());
 
     let s3 = obs(
         &svc,

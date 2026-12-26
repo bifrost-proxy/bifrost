@@ -1,10 +1,14 @@
 pub mod cdp;
 pub mod cdp_actions;
+pub(crate) mod cdp_ax;
 pub mod cdp_content;
+pub(crate) mod cdp_dom;
 pub mod cdp_extra;
 pub mod discovery;
 pub mod extension;
 
+#[cfg(test)]
+mod audit_fixes_tests;
 #[cfg(test)]
 mod codex_compat_mock;
 #[cfg(test)]
@@ -29,7 +33,7 @@ use serde_json::{json, Value};
 use tracing::{debug, info};
 
 use crate::ax::AxSnapshot;
-use crate::browser::cdp::CdpSession;
+use crate::browser::cdp::{is_extension_session_broken_error, CdpSession};
 use crate::browser::cdp_actions::{
     dispatch_tab_command, AxCaptureOptions, ResolvedTabIndices, DEFAULT_AX_MAX_DEPTH,
     DEFAULT_AX_MAX_NODES,
@@ -42,7 +46,8 @@ use crate::browser::discovery::{
     CdpTargetInfo, DevToolsActivePortInfo, InstalledBrowser,
 };
 use crate::browser::extension::{
-    is_codex_close_race_error, normalize_extension_tabs, probe_extension_bridge_status,
+    annotate_codex_dialog_error, is_codex_close_race_error, is_codex_dialog_cleanup_error,
+    is_codex_not_attached_error, normalize_extension_tabs, probe_extension_bridge_status,
     BridgeProtocolMode, ExtensionBridgeClient, ExtensionBridgeStatus,
 };
 use crate::config::{AutomationConfig, AutomationError, Result};
@@ -83,6 +88,7 @@ pub struct BrowserService {
     managed_child: Mutex<Option<Child>>,
     pub(crate) tab_snapshots: RwLock<HashMap<String, AxSnapshot>>,
     pub(crate) claimed_tabs: RwLock<HashSet<String>>,
+    pub(crate) configured_download_dirs: RwLock<HashMap<String, String>>,
     sessions: tokio::sync::Mutex<HashMap<String, PooledSession>>,
 }
 
@@ -94,12 +100,15 @@ impl BrowserService {
             managed_child: Mutex::new(None),
             tab_snapshots: RwLock::new(HashMap::new()),
             claimed_tabs: RwLock::new(HashSet::new()),
+            configured_download_dirs: RwLock::new(HashMap::new()),
             sessions: tokio::sync::Mutex::new(HashMap::new()),
         }
     }
 
     pub fn has_persistent_state(&self) -> bool {
-        !self.tab_snapshots.read().is_empty() || !self.claimed_tabs.read().is_empty()
+        !self.tab_snapshots.read().is_empty()
+            || !self.claimed_tabs.read().is_empty()
+            || !self.configured_download_dirs.read().is_empty()
     }
 
     fn session_pool_key(endpoint: &str, tab_id: &str) -> String {
@@ -107,6 +116,7 @@ impl BrowserService {
     }
 
     pub(crate) async fn remove_tab_sessions(&self, endpoint: &str, tab_id: &str) {
+        self.configured_download_dirs.write().remove(tab_id);
         let key = Self::session_pool_key(endpoint, tab_id);
         let suffix = format!("\0{tab_id}");
         let mut guard = self.sessions.lock().await;
@@ -119,6 +129,23 @@ impl BrowserService {
         endpoint: &str,
         target: &CdpTargetInfo,
         data_dir: &Path,
+        op: F,
+    ) -> Result<T>
+    where
+        F: for<'a> FnMut(
+            &'a mut CdpSession,
+        ) -> Pin<Box<dyn Future<Output = Result<T>> + Send + 'a>>,
+    {
+        self.with_tab_session_opts(endpoint, target, data_dir, false, op)
+            .await
+    }
+
+    async fn with_tab_session_opts<T, F>(
+        &self,
+        endpoint: &str,
+        target: &CdpTargetInfo,
+        data_dir: &Path,
+        skip_codex_attach: bool,
         mut op: F,
     ) -> Result<T>
     where
@@ -136,7 +163,11 @@ impl BrowserService {
 
         let (mut session, was_cached) = match cached {
             Some(s) => (s, true),
-            None => (self.connect_tab(target, data_dir).await?, false),
+            None => (
+                self.connect_tab_with_options(target, data_dir, skip_codex_attach, false)
+                    .await?,
+                false,
+            ),
         };
 
         match op(&mut session).await {
@@ -154,9 +185,11 @@ impl BrowserService {
             }
             Err(err) => {
                 if session.is_broken() {
-                    if was_cached {
-                        debug!(tab_id = %target.id, "pooled CDP session broken; reconnecting once");
-                        let mut fresh = self.connect_tab(target, data_dir).await?;
+                    if was_cached || session.is_extension_transport() {
+                        debug!(tab_id = %target.id, "CDP session broken; reconnecting once");
+                        let mut fresh = self
+                            .connect_tab_with_options(target, data_dir, false, true)
+                            .await?;
                         let retry = op(&mut fresh).await;
                         if !fresh.is_broken() {
                             self.sessions.lock().await.insert(
@@ -631,27 +664,50 @@ impl BrowserService {
                 let tab_id = target.id.clone();
                 let mut args_owned = args.clone();
                 if op == "downloads" {
-                    let has_explicit = args_owned
+                    let explicit_dir = args_owned
                         .get("download_dir")
                         .and_then(Value::as_str)
                         .map(str::trim)
-                        .is_some_and(|s| !s.is_empty());
-                    if !has_explicit {
-                        if let Some(default_dir) = config
-                            .browser_use
-                            .download_dir
-                            .as_deref()
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                        {
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string);
+                    if let Some(dir_str) = explicit_dir {
+                        self.configured_download_dirs
+                            .write()
+                            .insert(tab_id.clone(), dir_str);
+                    } else {
+                        let cached = self
+                            .configured_download_dirs
+                            .read()
+                            .get(&tab_id)
+                            .cloned()
+                            .or_else(|| {
+                                config
+                                    .browser_use
+                                    .download_dir
+                                    .as_deref()
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                                    .map(str::to_string)
+                            });
+                        if let Some(fallback_dir) = cached {
                             if let Some(obj) = args_owned.as_object_mut() {
-                                obj.insert("download_dir".to_string(), json!(default_dir));
+                                obj.insert(
+                                    "_fallback_download_dir".to_string(),
+                                    json!(fallback_dir),
+                                );
                             }
                         }
                     }
                 }
-                Box::pin(
-                    self.with_tab_session(&endpoint, &target, data_dir, |session| {
+                // For `handle_dialog` in CodexCompat mode, dispatch directly without redundant
+                // `attach`/`claimUserTab` probes that trigger `executeScript` cleanup deadlocks.
+                let skip_codex_attach = op == "handle_dialog";
+                let res = Box::pin(self.with_tab_session_opts(
+                    &endpoint,
+                    &target,
+                    data_dir,
+                    skip_codex_attach,
+                    |session| {
                         let op_s = op_owned.clone();
                         let tid = tab_id.clone();
                         let a = args_owned.clone();
@@ -659,9 +715,14 @@ impl BrowserService {
                         Box::pin(async move {
                             dispatch_tab_command(session, &op_s, &tid, &a, &idx).await
                         })
-                    }),
-                )
-                .await
+                    },
+                ))
+                .await;
+                if op == "handle_dialog" {
+                    res.map_err(|err| annotate_codex_dialog_error("handle_dialog", err))
+                } else {
+                    res
+                }
             }
             other => Err(AutomationError::InvalidArgument(format!(
                 "unknown browser_use command '{other}'"
@@ -752,7 +813,9 @@ impl BrowserService {
             }
         };
 
-        Ok(json!({
+        let include_snapshot = args.get("include_snapshot").and_then(Value::as_bool);
+        let emit_snapshot = include_snapshot.unwrap_or(!is_diff);
+        let mut payload = json!({
             "tab_id": target.id,
             "title": target.title,
             "url": target.url,
@@ -762,9 +825,12 @@ impl BrowserService {
             "focused_element": view_snapshot.focused_element,
             "pending_dialog": pending_dialog,
             "console_error_count": console_error_count,
-            "snapshot": view_snapshot,
             "screenshot": screenshot,
-        }))
+        });
+        if emit_snapshot {
+            payload["snapshot"] = serde_json::to_value(view_snapshot)?;
+        }
+        Ok(payload)
     }
 
     async fn list_tabs_any(&self, endpoint: &str, data_dir: &Path) -> Result<Vec<CdpTargetInfo>> {
@@ -818,36 +884,49 @@ impl BrowserService {
                 .unwrap_or(url)
                 .to_string();
             // OpenAI Codex extension's `createTab` always creates `about:blank` and ignores `url`.
-            // Attach and navigate the new tab via CDP when a concrete non-blank URL was requested.
-            if client.mode == BridgeProtocolMode::CodexCompat
-                && !url.is_empty()
-                && url != "about:blank"
-                && !id.is_empty()
-            {
-                let numeric_id: i64 = id.parse().map_err(|_| {
-                    AutomationError::InvalidArgument(format!("invalid extension tab_id '{id}'"))
-                })?;
-                client.ensure_codex_attached(numeric_id).await?;
-                let nav = client
-                    .call(
-                        "executeCdp",
-                        json!({
+            // Attach and navigate the new tab via CDP when a concrete non-blank URL was requested,
+            // and cache the attached session so subsequent commands avoid redundant `attach` calls.
+            if client.mode == BridgeProtocolMode::CodexCompat && !id.is_empty() {
+                if let Ok(numeric_id) = id.parse::<i64>() {
+                    if !url.is_empty() && url != "about:blank" {
+                        client.ensure_codex_attached(numeric_id).await?;
+                        let nav_params = json!({
                             "tabId": numeric_id,
                             "method": "Page.navigate",
                             "params": { "url": url },
-                        }),
-                    )
-                    .await?;
-                if let Some(err_text) = nav
-                    .get("errorText")
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.is_empty())
-                {
-                    return Err(AutomationError::BrowserCdp(format!(
-                        "Page.navigate failed for '{url}': {err_text}"
+                        });
+                        let nav = match client.call("executeCdp", nav_params.clone()).await {
+                            Ok(v) => v,
+                            Err(err) if is_extension_session_broken_error(&err) => {
+                                client.ensure_codex_attached(numeric_id).await?;
+                                client.call("executeCdp", nav_params).await?
+                            }
+                            Err(err) => return Err(err),
+                        };
+                        if let Some(err_text) = nav
+                            .get("errorText")
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.is_empty())
+                        {
+                            return Err(AutomationError::BrowserCdp(format!(
+                                "Page.navigate failed for '{url}': {err_text}"
+                            )));
+                        }
+                        resolved_url = url.to_string();
+                        let key = Self::session_pool_key(endpoint, &id);
+                        self.sessions.lock().await.insert(
+                            key,
+                            PooledSession {
+                                session: CdpSession::from_extension_bridge(client, numeric_id),
+                                last_used: Instant::now(),
+                            },
+                        );
+                    }
+                } else if !url.is_empty() && url != "about:blank" {
+                    return Err(AutomationError::InvalidArgument(format!(
+                        "invalid extension tab_id '{id}'"
                     )));
                 }
-                resolved_url = url.to_string();
             }
             Ok(CdpTargetInfo {
                 id,
@@ -892,26 +971,7 @@ impl BrowserService {
                 AutomationError::InvalidArgument(format!("invalid extension tab_id '{tab_id}'"))
             })?;
             if client.mode == BridgeProtocolMode::CodexCompat {
-                client.ensure_codex_attached(numeric_id).await?;
-                return match client
-                    .call("closeTab", json!({ "tabId": numeric_id }))
-                    .await
-                {
-                    Ok(val) if val.is_null() || val == json!({}) => Ok(json!({ "closed": tab_id })),
-                    Ok(val) => Ok(val),
-                    Err(err) if is_codex_close_race_error(&err) => {
-                        if let Ok(tabs_val) = client.call("listTabs", json!({})).await {
-                            if !normalize_extension_tabs(&tabs_val)
-                                .iter()
-                                .any(|t| t.id == tab_id)
-                            {
-                                return Ok(json!({ "closed": tab_id }));
-                            }
-                        }
-                        Err(err)
-                    }
-                    Err(err) => Err(err),
-                };
+                return Self::close_codex_tab(&client, tab_id, numeric_id).await;
             }
             client
                 .call("closeTab", json!({ "tabId": numeric_id }))
@@ -923,6 +983,108 @@ impl BrowserService {
         } else {
             self.http.close_tab(endpoint, tab_id).await
         }
+    }
+
+    async fn is_codex_tab_absent(client: &ExtensionBridgeClient, tab_id: &str) -> bool {
+        if let Ok(tabs_val) = client.call("listTabs", json!({})).await {
+            return !normalize_extension_tabs(&tabs_val)
+                .iter()
+                .any(|t| t.id == tab_id);
+        }
+        false
+    }
+
+    async fn close_codex_tab(
+        client: &ExtensionBridgeClient,
+        tab_id: &str,
+        numeric_id: i64,
+    ) -> Result<Value> {
+        let normalize_ok = |val: Value| -> Value {
+            if val.is_null() || val == json!({}) {
+                json!({ "closed": tab_id })
+            } else {
+                val
+            }
+        };
+
+        // 1. Try direct `Page.close` first without calling `attach` (avoids re-entering
+        //    Codex extension `executeScript` cleanup on already-attached or dialog-blocked tabs).
+        let first_err = match client
+            .call("closeTab", json!({ "tabId": numeric_id }))
+            .await
+        {
+            Ok(val) => return Ok(normalize_ok(val)),
+            Err(err) => err,
+        };
+
+        if is_codex_close_race_error(&first_err) && Self::is_codex_tab_absent(client, tab_id).await
+        {
+            return Ok(json!({ "closed": tab_id }));
+        }
+
+        // 2. If the tab simply wasn't attached/owned yet, attach once and retry `closeTab`.
+        let second_err = if is_codex_not_attached_error(&first_err) {
+            client
+                .ensure_codex_attached(numeric_id)
+                .await
+                .map_err(|e| annotate_codex_dialog_error("close_tab", e))?;
+            match client
+                .call("closeTab", json!({ "tabId": numeric_id }))
+                .await
+            {
+                Ok(val) => return Ok(normalize_ok(val)),
+                Err(err) => {
+                    if is_codex_close_race_error(&err)
+                        && Self::is_codex_tab_absent(client, tab_id).await
+                    {
+                        return Ok(json!({ "closed": tab_id }));
+                    }
+                    err
+                }
+            }
+        } else {
+            first_err
+        };
+
+        // 3. If `Page.close` failed because a modal JS dialog / beforeunload blocked the page,
+        //    attempt a direct `Page.handleJavaScriptDialog(accept: false)` (without `attach`) and
+        //    retry `Page.close` once.
+        let lower = second_err.to_string().to_ascii_lowercase();
+        let may_be_dialog_blocked = !lower.contains("permission denied")
+            && !is_codex_dialog_cleanup_error(&second_err)
+            && (lower.contains("dialog")
+                || lower.contains("beforeunload")
+                || lower.contains("timed out")
+                || lower.contains("prompt"));
+        if may_be_dialog_blocked {
+            let dismiss_res = client
+                .call(
+                    "executeCdp",
+                    json!({
+                        "tabId": numeric_id,
+                        "method": "Page.handleJavaScriptDialog",
+                        "params": { "accept": false },
+                    }),
+                )
+                .await;
+            if dismiss_res.is_ok() {
+                match client
+                    .call("closeTab", json!({ "tabId": numeric_id }))
+                    .await
+                {
+                    Ok(val) => return Ok(normalize_ok(val)),
+                    Err(err)
+                        if is_codex_close_race_error(&err)
+                            && Self::is_codex_tab_absent(client, tab_id).await =>
+                    {
+                        return Ok(json!({ "closed": tab_id }));
+                    }
+                    Err(err) => return Err(annotate_codex_dialog_error("close_tab", err)),
+                }
+            }
+        }
+
+        Err(annotate_codex_dialog_error("close_tab", second_err))
     }
 
     async fn select_tab(
@@ -954,7 +1116,19 @@ impl BrowserService {
         Ok(tabs.into_iter().next().unwrap())
     }
 
+    #[cfg(test)]
     async fn connect_tab(&self, target: &CdpTargetInfo, data_dir: &Path) -> Result<CdpSession> {
+        self.connect_tab_with_options(target, data_dir, false, false)
+            .await
+    }
+
+    async fn connect_tab_with_options(
+        &self,
+        target: &CdpTargetInfo,
+        data_dir: &Path,
+        skip_codex_attach: bool,
+        force_attach: bool,
+    ) -> Result<CdpSession> {
         let ws_url = target.ws_debugger_url.as_deref().ok_or_else(|| {
             AutomationError::BrowserCdp(format!("tab '{}' has no webSocketDebuggerUrl", target.id))
         })?;
@@ -968,7 +1142,18 @@ impl BrowserService {
                     target.id
                 ))
             })?;
-            client.ensure_codex_attached(numeric_id).await?;
+            if client.mode == BridgeProtocolMode::CodexCompat {
+                let need_attach = if force_attach {
+                    true
+                } else if skip_codex_attach {
+                    false
+                } else {
+                    !client.is_tab_attached(numeric_id).await
+                };
+                if need_attach {
+                    client.ensure_codex_attached(numeric_id).await?;
+                }
+            }
             return Ok(CdpSession::from_extension_bridge(client, numeric_id));
         }
         let mut session = CdpSession::connect(ws_url).await?;
@@ -1032,447 +1217,5 @@ impl BrowserService {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use base64::Engine as _;
-    use futures_util::{SinkExt, StreamExt};
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::sync::Arc;
-    use tempfile::tempdir;
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    use tokio::net::TcpListener;
-    use tokio_tungstenite::tungstenite::Message;
-
-    fn sample_png_base64(width: u32, height: u32) -> String {
-        let mut png = Vec::new();
-        png.extend_from_slice(b"\x89PNG\r\n\x1a\n");
-        png.extend_from_slice(&13u32.to_be_bytes());
-        png.extend_from_slice(b"IHDR");
-        png.extend_from_slice(&width.to_be_bytes());
-        png.extend_from_slice(&height.to_be_bytes());
-        base64::engine::general_purpose::STANDARD.encode(&png)
-    }
-
-    struct MockCdpState {
-        ws_connections: AtomicUsize,
-        wait_selector_polls: AtomicUsize,
-        wait_text_polls: AtomicUsize,
-        drop_next_ws: AtomicUsize,
-        recorded_methods: parking_lot::Mutex<Vec<String>>,
-    }
-
-    async fn spawn_mock_cdp_server() -> (String, Arc<MockCdpState>, tokio::task::JoinHandle<()>) {
-        let http_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let http_addr = http_listener.local_addr().unwrap();
-        let ws_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let ws_addr = ws_listener.local_addr().unwrap();
-        let ws_url = format!("ws://127.0.0.1:{}/devtools/page/tab-1", ws_addr.port());
-        let state = Arc::new(MockCdpState {
-            ws_connections: AtomicUsize::new(0),
-            wait_selector_polls: AtomicUsize::new(0),
-            wait_text_polls: AtomicUsize::new(0),
-            drop_next_ws: AtomicUsize::new(0),
-            recorded_methods: parking_lot::Mutex::new(Vec::new()),
-        });
-        let ws_state = Arc::clone(&state);
-        let png_b64 = sample_png_base64(800, 600);
-
-        tokio::spawn(async move {
-            while let Ok((stream, _)) = ws_listener.accept().await {
-                let st = Arc::clone(&ws_state);
-                let png = png_b64.clone();
-                tokio::spawn(async move {
-                    st.ws_connections.fetch_add(1, Ordering::SeqCst);
-                    let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
-                    while let Some(Ok(Message::Text(txt))) = ws.next().await {
-                        let req: Value = serde_json::from_str(&txt).unwrap();
-                        let id = req["id"].as_u64().unwrap();
-                        let method = req["method"].as_str().unwrap();
-                        let params = req.get("params").cloned().unwrap_or_else(|| json!({}));
-                        st.recorded_methods.lock().push(method.to_string());
-
-                        if st.drop_next_ws.load(Ordering::SeqCst) > 0
-                            && method == "Runtime.evaluate"
-                        {
-                            st.drop_next_ws.fetch_sub(1, Ordering::SeqCst);
-                            let _ = ws.send(Message::Close(None)).await;
-                            break;
-                        }
-
-                        if method == "Page.navigate" {
-                            for ev in [
-                                json!({
-                                    "method": "Runtime.consoleAPICalled",
-                                    "params": { "type": "error", "args": [{ "value": "nav error" }], "timestamp": 1700000000000.0 }
-                                }),
-                                json!({
-                                    "method": "Browser.downloadWillBegin",
-                                    "params": { "guid": "g-1", "url": "https://example.com/report.csv", "suggestedFilename": "report.csv" }
-                                }),
-                                json!({
-                                    "method": "Browser.downloadProgress",
-                                    "params": { "guid": "g-1", "state": "completed" }
-                                }),
-                                json!({ "method": "Page.loadEventFired", "params": {} }),
-                            ] {
-                                let _ = ws.send(Message::Text(ev.to_string().into())).await;
-                            }
-                        } else if method == "Page.reload" {
-                            let dlg_ev = json!({
-                                "method": "Page.javascriptDialogOpening",
-                                "params": { "type": "confirm", "message": "Leave page?", "url": "https://example.com/demo" }
-                            });
-                            let _ = ws.send(Message::Text(dlg_ev.to_string().into())).await;
-                        }
-
-                        let result = match method {
-                            "Accessibility.getFullAXTree" => {
-                                if params.get("frameId").and_then(Value::as_str) == Some("iframe-1")
-                                {
-                                    json!({
-                                        "nodes": [{
-                                            "nodeId": "f-1",
-                                            "backendDOMNodeId": 201,
-                                            "role": { "value": "button" },
-                                            "name": { "value": "Iframe Submit" }
-                                        }]
-                                    })
-                                } else {
-                                    json!({
-                                        "nodes": [
-                                            { "nodeId": "1", "role": { "value": "RootWebArea" }, "name": { "value": "Mock Page" }, "childIds": ["2", "3"] },
-                                            {
-                                                "nodeId": "2",
-                                                "backendDOMNodeId": 77,
-                                                "role": { "value": "textbox" },
-                                                "name": { "value": "Query" },
-                                                "properties": [
-                                                    { "name": "focused", "value": { "value": true } },
-                                                    { "name": "placeholder", "value": { "value": "Type here" } }
-                                                ]
-                                            },
-                                            {
-                                                "nodeId": "3",
-                                                "backendDOMNodeId": 88,
-                                                "role": { "value": "combobox" },
-                                                "name": { "value": "Country" },
-                                                "properties": [{ "name": "expanded", "value": { "value": false } }]
-                                            }
-                                        ]
-                                    })
-                                }
-                            }
-                            "Page.getFrameTree" => json!({
-                                "frameTree": {
-                                    "frame": { "id": "main-frame" },
-                                    "childFrames": [{ "frame": { "id": "iframe-1" } }]
-                                }
-                            }),
-                            "Page.captureScreenshot" => json!({ "data": png }),
-                            "DOM.getBoxModel" => json!({
-                                "model": {
-                                    "content": [10.0, 20.0, 110.0, 20.0, 110.0, 60.0, 10.0, 60.0],
-                                    "border": [10.0, 20.0, 110.0, 20.0, 110.0, 60.0, 10.0, 60.0]
-                                }
-                            }),
-                            "DOM.resolveNode" => json!({ "object": { "objectId": "obj-77" } }),
-                            "Runtime.callFunctionOn" => {
-                                let fn_decl = params
-                                    .get("functionDeclaration")
-                                    .and_then(Value::as_str)
-                                    .unwrap_or("");
-                                if fn_decl.contains("selected_value") {
-                                    json!({ "result": { "value": { "selected_value": "us", "selected_label": "United States", "selected_index": 1 } } })
-                                } else {
-                                    json!({ "result": { "value": { "kind": "input", "value": "hello" } } })
-                                }
-                            }
-                            "Runtime.evaluate" => {
-                                let expr = params
-                                    .get("expression")
-                                    .and_then(Value::as_str)
-                                    .unwrap_or("");
-                                let by_val = params
-                                    .get("returnByValue")
-                                    .and_then(Value::as_bool)
-                                    .unwrap_or(true);
-                                if !by_val {
-                                    if expr.contains("#missing") {
-                                        json!({ "result": { "type": "object", "subtype": "null", "value": null } })
-                                    } else {
-                                        json!({ "result": { "type": "object", "objectId": "obj-sel-1" } })
-                                    }
-                                } else if expr == "document.readyState" {
-                                    json!({ "result": { "value": "complete" } })
-                                } else if expr.contains("getBoundingClientRect")
-                                    && expr.contains("scrollIntoView")
-                                {
-                                    if expr.contains("#missing") {
-                                        json!({ "result": { "value": null } })
-                                    } else {
-                                        json!({ "result": { "value": { "x": 150.0, "y": 250.0, "width": 80.0, "height": 30.0 } } })
-                                    }
-                                } else if expr.contains("getComputedStyle") {
-                                    if expr.contains("#never") {
-                                        json!({ "result": { "value": { "found": false, "visible": false } } })
-                                    } else {
-                                        let found =
-                                            st.wait_selector_polls.fetch_add(1, Ordering::SeqCst)
-                                                >= 1;
-                                        json!({ "result": { "value": { "found": found, "visible": found } } })
-                                    }
-                                } else if expr.contains("innerText") {
-                                    let found =
-                                        st.wait_text_polls.fetch_add(1, Ordering::SeqCst) >= 1;
-                                    json!({ "result": { "value": found } })
-                                } else if expr.contains("performance.getEntriesByType") {
-                                    json!({ "result": { "value": { "ready": true, "count": 3 } } })
-                                } else {
-                                    json!({ "result": { "value": 42 } })
-                                }
-                            }
-                            "Page.navigate" => json!({ "frameId": "f1", "loaderId": "l1" }),
-                            _ => json!({}),
-                        };
-                        let _ = ws
-                            .send(Message::Text(
-                                json!({ "id": id, "result": result }).to_string().into(),
-                            ))
-                            .await;
-                    }
-                });
-            }
-        });
-
-        let handle = tokio::spawn(async move {
-            while let Ok((mut sock, _)) = http_listener.accept().await {
-                let ws_url = ws_url.clone();
-                tokio::spawn(async move {
-                    let mut buf = [0u8; 4096];
-                    let n = sock.read(&mut buf).await.unwrap_or(0);
-                    let req = String::from_utf8_lossy(&buf[..n]);
-                    let path = req
-                        .lines()
-                        .next()
-                        .unwrap_or("")
-                        .split_whitespace()
-                        .nth(1)
-                        .unwrap_or("/");
-                    let body = if path.starts_with("/json/version") {
-                        json!({ "Browser": "MockChrome/130.0", "Protocol-Version": "1.3", "webSocketDebuggerUrl": ws_url }).to_string()
-                    } else if path.starts_with("/json/list") {
-                        json!([{ "id": "tab-1", "type": "page", "title": "Mock Page", "url": "https://example.com/demo", "webSocketDebuggerUrl": ws_url }]).to_string()
-                    } else if path.starts_with("/json/new") {
-                        json!({ "id": "tab-2", "type": "page", "title": "New Tab", "url": "https://example.com/new", "webSocketDebuggerUrl": ws_url }).to_string()
-                    } else {
-                        "Target is closing".to_string()
-                    };
-                    let resp = format!(
-                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                        body.len(),
-                        body
-                    );
-                    let _ = sock.write_all(resp.as_bytes()).await;
-                });
-            }
-        });
-
-        (
-            format!("http://127.0.0.1:{}", http_addr.port()),
-            state,
-            handle,
-        )
-    }
-
-    #[tokio::test]
-    async fn browser_service_pooled_sessions_events_and_all_bua_commands() {
-        let (endpoint, mock_state, _handle) = spawn_mock_cdp_server().await;
-        let dir = tempdir().unwrap();
-        let mut cfg = AutomationConfig::default();
-        cfg.browser_use.cdp_endpoint = Some(endpoint.clone());
-        let service = BrowserService::new(AbortSwitch::new());
-        let obs = |op: &'static str, args: Value| {
-            let (svc, c, p) = (&service, &cfg, dir.path());
-            async move {
-                svc.execute_command(op, &args, AutomationScope::Observe, c, p, None)
-                    .await
-            }
-        };
-        let ctl = |op: &'static str, args: Value| {
-            let (svc, c, p) = (&service, &cfg, dir.path());
-            async move {
-                svc.execute_command(op, &args, AutomationScope::Control, c, p, None)
-                    .await
-            }
-        };
-
-        let status = obs("status", json!({})).await.unwrap();
-        assert_eq!(status["connected"], true);
-        let tabs = obs("tabs", json!({})).await.unwrap();
-        assert_eq!(tabs["tabs"][0]["id"], "tab-1");
-
-        let state = obs("state", json!({"include_screenshot": true}))
-            .await
-            .unwrap();
-        assert_eq!(state["is_diff"], false);
-        assert_eq!(state["element_count"], 4);
-        assert_eq!(state["focused_element"], 2);
-        assert_eq!(state["snapshot"]["elements"][1]["placeholder"], "Type here");
-        assert!(state["snapshot"]["elements"][1]["bounds"].is_object());
-        assert_eq!(state["snapshot"]["elements"][3]["frame_id"], "iframe-1");
-        assert_eq!(state["screenshot"]["width"], 800);
-        assert_eq!(state["screenshot"]["height"], 600);
-
-        let queried = obs("state", json!({"query": "iframe submit"}))
-            .await
-            .unwrap();
-        assert_eq!(queried["element_count"], 1);
-        assert_eq!(queried["snapshot"]["elements"][0]["index"], 4);
-
-        let nav = ctl(
-            "navigate",
-            json!({"url": "https://example.com/p2", "wait_until": "load"}),
-        )
-        .await
-        .unwrap();
-        assert_eq!(nav["result"]["loaded"], true);
-        assert_eq!(nav["result"]["frameId"], "f1");
-        assert_eq!(nav["result"]["console_error_count"], 1);
-
-        let nav_none = ctl(
-            "navigate",
-            json!({"url": "https://example.com/p3", "wait_until": "none"}),
-        )
-        .await
-        .unwrap();
-        assert_eq!(nav_none["result"]["loaded"], false);
-
-        let con = obs("console", json!({"level": "error", "clear": true}))
-            .await
-            .unwrap();
-        assert_eq!(con["messages"].as_array().unwrap().len(), 2);
-        assert_eq!(con["messages"][0]["text"], "nav error");
-        assert_eq!(con["downloads"][0]["state"], "completed");
-
-        ctl("cdp", json!({"method": "Page.reload", "params": {}}))
-            .await
-            .unwrap();
-        let state_dlg = obs("state", json!({})).await.unwrap();
-        assert_eq!(state_dlg["pending_dialog"]["dialog_type"], "confirm");
-
-        let dlg_res = ctl("handle_dialog", json!({"accept": true})).await.unwrap();
-        assert_eq!(dlg_res["accepted"], true);
-        assert_eq!(dlg_res["dialog"]["dialog_type"], "confirm");
-
-        // All commands so far reused 1 persistent WebSocket session!
-        assert_eq!(mock_state.ws_connections.load(Ordering::SeqCst), 1);
-
-        // Simulate abrupt WS close -> auto-retry reconnects seamlessly once.
-        mock_state.drop_next_ws.store(1, Ordering::SeqCst);
-        let eval = ctl("eval", json!({"expression": "21 * 2"})).await.unwrap();
-        assert_eq!(eval["result"], 42);
-        assert_eq!(mock_state.ws_connections.load(Ordering::SeqCst), 2);
-
-        // Idle TTL eviction: backdate last_used -> next command opens a fresh WS session.
-        {
-            let mut guard = service.sessions.lock().await;
-            for entry in guard.values_mut() {
-                entry.last_used = Instant::now() - SESSION_IDLE_TTL - Duration::from_secs(1);
-            }
-        }
-        ctl("eval", json!({"expression": "1 + 1"})).await.unwrap();
-        assert_eq!(mock_state.ws_connections.load(Ordering::SeqCst), 3);
-
-        // Interactive actions: click, hover, drag, type_text, set_value, select_option, upload_file, press_key, scroll
-        let clicked = ctl("click", json!({"element_index": 2})).await.unwrap();
-        assert_eq!(clicked["clicked"]["x"], 60.0);
-        let sel_click = ctl("click", json!({"selector": "#submit"})).await.unwrap();
-        assert_eq!(sel_click["clicked"]["x"], 150.0);
-        let hovered = ctl("hover", json!({"selector": "#menu"})).await.unwrap();
-        assert_eq!(hovered["hovered"]["x"], 150.0);
-        let dragged = ctl(
-            "drag",
-            json!({"from_element_index": 2, "to_selector": "#drop", "steps": 4, "duration_ms": 0}),
-        )
-        .await
-        .unwrap();
-        assert_eq!(dragged["dragged"]["from_x"], 60.0);
-        assert_eq!(dragged["dragged"]["to_x"], 150.0);
-
-        ctl("type_text", json!({"selector": "#input", "text": "hi"}))
-            .await
-            .unwrap();
-        let sv = ctl("set_value", json!({"selector": "#input", "value": "hello"}))
-            .await
-            .unwrap();
-        assert_eq!(sv["detail"]["kind"], "input");
-        let sel_opt = ctl("select_option", json!({"element_index": 3, "value": "us"}))
-            .await
-            .unwrap();
-        assert_eq!(sel_opt["selected_value"], "us");
-        let uploaded = ctl(
-            "upload_file",
-            json!({"selector": "input[type=file]", "files": ["/tmp/a.txt"]}),
-        )
-        .await
-        .unwrap();
-        assert_eq!(uploaded["uploaded_count"], 1);
-        ctl("press_key", json!({"element_index": 2, "key": "Return"}))
-            .await
-            .unwrap();
-        ctl("scroll", json!({"direction": "down", "amount": 200}))
-            .await
-            .unwrap();
-
-        // wait_for selector + text + network_idle, and timeout error path
-        let wf = ctl(
-            "wait_for",
-            json!({"selector": ".ready", "text": "Loaded", "network_idle": true, "timeout_ms": 2000, "interval_ms": 20}),
-        )
-        .await
-        .unwrap();
-        assert_eq!(wf["matched"], true);
-        assert!(ctl(
-            "wait_for",
-            json!({"selector": "#never", "timeout_ms": 100, "interval_ms": 20})
-        )
-        .await
-        .is_err());
-
-        // open_tab & close_tab evicts pooled session
-        let opened = ctl("open_tab", json!({"url": "https://example.com/new"}))
-            .await
-            .unwrap();
-        assert_eq!(opened["id"], "tab-2");
-        ctl("close_tab", json!({"tab_id": "tab-1"})).await.unwrap();
-        assert!(service.sessions.lock().await.is_empty());
-
-        for op in [
-            "hover",
-            "drag",
-            "select_option",
-            "upload_file",
-            "handle_dialog",
-            "wait_for",
-        ] {
-            assert!(
-                obs(op, json!({})).await.is_err(),
-                "Observe scope must reject {op}"
-            );
-        }
-        for (op, payload) in [
-            ("set_value", json!({"value": "x"})),
-            ("set_value", json!({"selector": "#missing", "value": "x"})),
-            ("select_option", json!({"selector": "select"})),
-            ("upload_file", json!({"selector": "input", "files": []})),
-            ("wait_for", json!({})),
-            ("click", json!({"selector": "#missing"})),
-            ("bogus", json!({})),
-        ] {
-            assert!(
-                ctl(op, payload.clone()).await.is_err(),
-                "expected error for {op} {payload}"
-            );
-        }
-    }
-}
+#[path = "mod_tests.rs"]
+mod tests;

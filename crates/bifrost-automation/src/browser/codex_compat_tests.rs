@@ -492,9 +492,17 @@ async fn strict_codex_compat_exercises_every_bua_tool_zero_errors() {
     )
     .await
     .unwrap();
-    ctl("cookies", json!({"tab_id": tab_id, "action": "clear"}))
+    // Unscoped cookies clear without `all: true` must be rejected to prevent accidental browser-wide wipe.
+    assert!(ctl("cookies", json!({"tab_id": tab_id, "action": "clear"}))
         .await
-        .unwrap();
+        .is_err());
+    let ck_all = ctl(
+        "cookies",
+        json!({"tab_id": tab_id, "action": "clear", "all": true}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(ck_all["cleared_all"], true);
 
     // 15. storage (local & session)
     ctl(

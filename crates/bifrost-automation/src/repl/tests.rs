@@ -1188,3 +1188,120 @@ async fn repl_covers_helper_edge_cases_exceptions_and_browser_screenshot_lifting
     t.await.unwrap();
     assert!(matches!(sleep_aborted, AutomationError::Aborted(_)));
 }
+
+#[tokio::test]
+async fn bug09_repl_allows_multi_turn_top_level_const_and_let_redeclarations_safely() {
+    use crate::repl::rewrite_top_level_lexical_declarations;
+
+    // Lexer preserves strings, comments, template literals, regexes, property names, and nested blocks.
+    let sample = concat!(
+        "const a = \"const x = 1\";\n",
+        "// const y = 2\n",
+        "/* let z = 3 */\n",
+        "let re = /a; const b = 1/g;\n",
+        "const tpl = `let c = ${(() => { const inner = 5; return inner; })()}`;\n",
+        "let obj = { const: 1, let: 2 }; obj.const + obj.let;\n",
+        "for (let i = 0; i < 2; i++) { const loopVal = i; }\n",
+        "const { p } = { p: 9 }; let [q] = [10];"
+    );
+    let rewritten = rewrite_top_level_lexical_declarations(sample);
+    assert!(rewritten.starts_with("var a = \"const x = 1\";"));
+    assert!(rewritten.contains("// const y = 2"));
+    assert!(rewritten.contains("/* let z = 3 */"));
+    assert!(rewritten.contains("var re = /a; const b = 1/g;"));
+    assert!(rewritten.contains("const inner = 5;"));
+    assert!(rewritten.contains("{ const: 1, let: 2 }"));
+    assert!(rewritten.contains("for (let i = 0; i < 2; i++) { const loopVal = i; }"));
+    assert!(rewritten.contains("var { p } = { p: 9 }; var [q] = [10];"));
+
+    // Additional lexer edge cases: escapes, comments before binding, regex classes, EOF, UTF-8 idents.
+    let edge = concat!(
+        "const esc = \"a\\\"b\";\n",
+        "const tplEsc = `x\\`y`;\n",
+        "let // line comment\n commented = 1;\n",
+        "const /* block comment */ blk = 2;\n",
+        "const 名字 = 3;\n",
+        "const re2 = /[a/b]\\/\\d+/gi;\n",
+        "const div = 10 / 2\n / 1;\n",
+        "const unclosedRegex = /abc\n",
+        "const unclosed = /* trailing"
+    );
+    let edge_out = rewrite_top_level_lexical_declarations(edge);
+    assert!(edge_out.contains("var esc = \"a\\\"b\";"));
+    assert!(edge_out.contains("var tplEsc = `x\\`y`;"));
+    assert!(edge_out.contains("var // line comment\n commented = 1;"));
+    assert!(edge_out.contains("var /* block comment */ blk = 2;"));
+    assert!(edge_out.contains("var 名字 = 3;"));
+    assert!(edge_out.contains("var re2 = /[a/b]\\/\\d+/gi;"));
+    assert_eq!(rewrite_top_level_lexical_declarations("let"), "let");
+    assert_eq!(rewrite_top_level_lexical_declarations("let = 1"), "let = 1");
+
+    // End-to-end multi-turn REPL execution with const/let/destructuring/top-level await!
+    let dir = tempdir().unwrap();
+    let mgr = AutomationManager::with_computer_backend(
+        dir.path().to_path_buf(),
+        None,
+        Arc::new(ReplMockComputerBackend::new()),
+    );
+
+    let t1 = mgr
+        .execute_repl(
+            &json!({
+                "session_id": "multi-turn-const",
+                "code": "const tab = { id: 't1' }; let count = 1; const { id } = tab; [id, count]"
+            }),
+            AutomationScope::Observe,
+            AutomationScope::Observe,
+        )
+        .await
+        .unwrap();
+    assert_eq!(t1["value"], json!(["t1", 1]));
+
+    // Turn 2 redeclares `const tab`, `let count`, `const { id }` — must succeed without SyntaxError!
+    let t2 = mgr
+        .execute_repl(
+            &json!({
+                "session_id": "multi-turn-const",
+                "code": "const tab = { id: 't2' }; let count = count + 41; const { id } = tab; [id, count]"
+            }),
+            AutomationScope::Observe,
+            AutomationScope::Observe,
+        )
+        .await
+        .unwrap();
+    assert_eq!(t2["value"], json!(["t2", 42]));
+
+    // Turn 3 with top-level await redeclaring `const tab` also succeeds!
+    let t3 = mgr
+        .execute_repl(
+            &json!({
+                "session_id": "multi-turn-const",
+                "code": "const tab = await Promise.resolve({ id: 't3' }); tab.id"
+            }),
+            AutomationScope::Observe,
+            AutomationScope::Observe,
+        )
+        .await
+        .unwrap();
+    assert_eq!(t3["value"], json!("t3"));
+
+    // Redeclaring `class` across turns still surfaces QuickJS SyntaxError enriched with an actionable hint!
+    mgr.execute_repl(
+        &json!({ "session_id": "multi-turn-const", "code": "class Helper { static v() { return 1; } }" }),
+        AutomationScope::Observe,
+        AutomationScope::Observe,
+    )
+    .await
+    .unwrap();
+    let cls_err = mgr
+        .execute_repl(
+            &json!({ "session_id": "multi-turn-const", "code": "class Helper { static v() { return 2; } }" }),
+            AutomationScope::Observe,
+            AutomationScope::Observe,
+        )
+        .await
+        .unwrap_err();
+    let err_msg = cls_err.to_string();
+    assert!(err_msg.contains("redeclaration"));
+    assert!(err_msg.contains("Hint: persistent REPL sessions"));
+}
