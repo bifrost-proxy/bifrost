@@ -155,39 +155,9 @@ pub(super) enum FollowUpContext {
     NormalReply,
 }
 
+#[cfg(test)]
 pub(super) fn follow_up_suggestions(ctx: FollowUpContext) -> Vec<String> {
-    match ctx {
-        FollowUpContext::Help => vec![
-            "/status".to_string(),
-            "/model".to_string(),
-            "/resume".to_string(),
-        ],
-        FollowUpContext::Status => vec![
-            "/model".to_string(),
-            "/effort".to_string(),
-            "/resume".to_string(),
-        ],
-        FollowUpContext::Welcome => vec![
-            "/status".to_string(),
-            "/model".to_string(),
-            "/help".to_string(),
-        ],
-        FollowUpContext::TaskCompleted { failed: false } => vec![
-            "继续优化一下".to_string(),
-            "/status".to_string(),
-            "/resume new".to_string(),
-        ],
-        FollowUpContext::TaskCompleted { failed: true } => vec![
-            "分析失败原因并重试".to_string(),
-            "/status".to_string(),
-            "/help".to_string(),
-        ],
-        FollowUpContext::NormalReply => vec![
-            "继续展开说明".to_string(),
-            "/status".to_string(),
-            "/model".to_string(),
-        ],
-    }
+    manager::followups::generate_dynamic_follow_up_suggestions(&[], &[], &[], ctx)
 }
 
 /// Best-effort P2P follow-up suggestion bubbles (`push_follow_up`).
@@ -200,10 +170,42 @@ pub(super) async fn push_feishu_follow_up_best_effort(
     message_id: Option<&str>,
     ctx: FollowUpContext,
 ) {
+    push_feishu_smart_follow_up_best_effort(
+        client, provider, event, message_id, None, None, ctx, false,
+    )
+    .await;
+}
+
+/// Best-effort P2P smart follow-up suggestion bubbles (`push_follow_up`).
+///
+/// Priority:
+/// 1. Explicit slash commands (`/help`, `/status`) keep slash-relevant hints.
+/// 2. When `consume_pending` is true and a Manager registered turn-specific
+///    follow-up suggestions via `POST /manager/followups`, atomically consumes
+///    and pushes them.
+/// 3. Otherwise dynamically synthesizes 3 task- and schedule-aware Chinese
+///    follow-up questions from `manager_context`.
+///
+/// Never runs for group chats or doc-comment replies and never blocks or fails
+/// the primary reply.
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn push_feishu_smart_follow_up_best_effort(
+    client: &ImProviderClient,
+    provider: &ImProviderConfig,
+    event: &ImEvent,
+    message_id: Option<&str>,
+    manager_context: Option<&EventLoopManagerContext>,
+    session_key: Option<&str>,
+    ctx: FollowUpContext,
+    consume_pending: bool,
+) {
     if provider.provider_type != ImProviderType::Feishu {
         return;
     }
-    if event.source.chat_type.as_deref() == Some("group") || is_feishu_doc_comment_event(event) {
+    if event.source.chat_type.as_deref() == Some("group")
+        || is_feishu_doc_comment_event(event)
+        || event_thread_reply_context(event).is_some()
+    {
         return;
     }
     let Some(msg_id) = message_id.map(str::trim).filter(|v| !v.is_empty()) else {
@@ -215,7 +217,24 @@ pub(super) async fn push_feishu_follow_up_best_effort(
     let Some(feishu) = client.feishu() else {
         return;
     };
-    let suggestions = follow_up_suggestions(ctx);
+    let owned_schedule_store = manager_context
+        .filter(|mctx| mctx.service.is_none())
+        .map(|mctx| crate::im_gateway::ImScheduleStore::new(&mctx.data_dir));
+    let schedule_store_ref = manager_context
+        .and_then(|mctx| mctx.service.as_ref().map(|svc| svc.schedule_store.as_ref()))
+        .or(owned_schedule_store.as_ref());
+    let suggestions = manager::followups::resolve_smart_follow_ups(
+        manager_context.map(|mctx| mctx.manager_store.as_ref()),
+        schedule_store_ref,
+        &provider.id,
+        session_key,
+        &[],
+        ctx,
+        consume_pending,
+    );
+    if suggestions.is_empty() {
+        return;
+    }
     if let Err(error) = feishu.push_follow_up(provider, msg_id, &suggestions).await {
         debug!(
             provider_id = %provider.id,

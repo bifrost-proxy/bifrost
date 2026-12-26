@@ -330,6 +330,7 @@ impl ManagerCallbackDispatcher {
                                 &key.parent_session_key,
                                 &notices,
                                 &fallback,
+                                false,
                             )
                             .await;
                         }
@@ -557,6 +558,7 @@ pub(super) async fn dispatch_manager_callback_turn(
             &key.parent_session_key,
             notices,
             &fallback,
+            false,
         )
         .await;
         return CallbackTurnOutcome::Completed;
@@ -597,6 +599,7 @@ pub(super) async fn dispatch_manager_callback_turn(
                 &key.parent_session_key,
                 notices,
                 &fallback,
+                false,
             )
             .await;
             return CallbackTurnOutcome::Completed;
@@ -611,6 +614,12 @@ pub(super) async fn dispatch_manager_callback_turn(
     let mut outcome = CallbackTurnOutcome::Completed;
 
     loop {
+        // Clear any leftover pending follow-ups from an earlier turn so suggestions
+        // registered in previous turns can never leak into this callback turn.
+        let _ = service
+            .manager_store
+            .clear_pending_followups(&provider.id, &key.parent_session_key);
+
         let persisted_state = crate::im_gateway::session_state::load_session_state(
             &key.parent_session_key,
             &effective.settings.adapter,
@@ -786,6 +795,7 @@ pub(super) async fn dispatch_manager_callback_turn(
                 &key.parent_session_key,
                 if is_callback_turn { notices } else { &[] },
                 &reply_text,
+                true,
             )
             .await;
         }
@@ -910,13 +920,14 @@ fn callback_markdown_guide_message(notices: &[WorkerCallbackNotice], file_name: 
     lines.join("\n")
 }
 
-async fn deliver_manager_callback_to_im(
+pub(super) async fn deliver_manager_callback_to_im(
     service: &SharedImGatewayService,
     provider: &ImProviderConfig,
     route: &CallbackRoute,
     parent_session_key: &str,
     notices: &[WorkerCallbackNotice],
     text: &str,
+    consume_pending: bool,
 ) {
     let Some(receive_id) = route
         .im_receive_id
@@ -1026,6 +1037,51 @@ async fn deliver_manager_callback_to_im(
                     created_at: now_ms(),
                 },
             );
+        }
+    }
+    let is_group_session = parent_session_key.contains(":group:");
+    let is_thread_reply = route.thread_reply_target().is_some()
+        || route
+            .im_thread_id
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|v| !v.is_empty());
+    let is_doc_comment =
+        crate::im_gateway::feishu::parse_feishu_doc_comment_target(receive_id).is_some();
+    if status == MessageStatus::Success
+        && provider.provider_type == crate::im_gateway::types::ImProviderType::Feishu
+        && !is_group_session
+        && !is_thread_reply
+        && !is_doc_comment
+    {
+        if let (Some(feishu), Some(msg_id)) = (
+            client.feishu(),
+            message_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|v| !v.is_empty() && !v.starts_with("dry-run-")),
+        ) {
+            let suggestions = super::followups::resolve_smart_follow_ups(
+                Some(&service.manager_store),
+                Some(&service.schedule_store),
+                &provider.id,
+                Some(parent_session_key),
+                notices,
+                FollowUpContext::NormalReply,
+                consume_pending,
+            );
+            if !suggestions.is_empty() {
+                if let Err(follow_up_err) =
+                    feishu.push_follow_up(provider, msg_id, &suggestions).await
+                {
+                    tracing::debug!(
+                        provider_id = %provider.id,
+                        message_id = msg_id,
+                        error = %follow_up_err,
+                        "best-effort Feishu push_follow_up on manager callback failed; ignoring"
+                    );
+                }
+            }
         }
     }
     let _ = service.message_log_store.add(ImMessageLog {
@@ -1370,7 +1426,8 @@ mod tests {
         );
         let n1 = vec![notice("wt_ok1", medium_table.clone())];
         let text1 = format_fallback_user_notice(&n1);
-        deliver_manager_callback_to_im(&service, &provider, &route, "im:p:u", &n1, &text1).await;
+        deliver_manager_callback_to_im(&service, &provider, &route, "im:p:u", &n1, &text1, false)
+            .await;
         {
             let recorded = calls.lock().unwrap();
             assert!(!recorded.iter().any(|(_, p, _)| p.ends_with("/im/v1/files")));
@@ -1399,8 +1456,16 @@ mod tests {
             im_reply_to_message_id: Some("om_thread_root".to_string()),
             im_thread_id: Some("omt_1".to_string()),
         };
-        deliver_manager_callback_to_im(&service, &provider, &thread_route, "im:p:u", &n2, &text2)
-            .await;
+        deliver_manager_callback_to_im(
+            &service,
+            &provider,
+            &thread_route,
+            "im:p:u",
+            &n2,
+            &text2,
+            false,
+        )
+        .await;
         {
             let recorded = calls.lock().unwrap();
             let upload = recorded
@@ -1428,7 +1493,10 @@ mod tests {
             notice("wt_m2", "第二份摘要".to_string()),
         ];
         let text3 = format_fallback_user_notice(&multi);
-        deliver_manager_callback_to_im(&service, &provider, &route, "im:p:u", &multi, &text3).await;
+        deliver_manager_callback_to_im(
+            &service, &provider, &route, "im:p:u", &multi, &text3, false,
+        )
+        .await;
         {
             let recorded = calls.lock().unwrap();
             let upload = recorded
@@ -1451,7 +1519,8 @@ mod tests {
         .repeat(120);
         let n4 = vec![notice("wt_upfail", table_overflow)];
         let text4 = format_fallback_user_notice(&n4);
-        deliver_manager_callback_to_im(&service, &provider, &route, "im:p:u", &n4, &text4).await;
+        deliver_manager_callback_to_im(&service, &provider, &route, "im:p:u", &n4, &text4, false)
+            .await;
         {
             let recorded = calls.lock().unwrap();
             assert!(recorded.iter().any(|(_, p, _)| p.ends_with("/im/v1/files")));
@@ -1583,6 +1652,7 @@ mod tests {
             "im:p:u",
             &[],
             "线程回调失败兜底直发",
+            false,
         )
         .await;
         fail_thread_reply.store(false, Ordering::SeqCst);
@@ -1590,14 +1660,30 @@ mod tests {
         // Feishu non-oversize error path in deliver_manager_callback_to_im
         let mut bad_feishu = provider.clone();
         bad_feishu.base_url = Some("http://127.0.0.1:9/open-apis".to_string());
-        deliver_manager_callback_to_im(&service, &bad_feishu, &route, "im:p:u", &[], "err path")
-            .await;
+        deliver_manager_callback_to_im(
+            &service,
+            &bad_feishu,
+            &route,
+            "im:p:u",
+            &[],
+            "err path",
+            false,
+        )
+        .await;
 
         // Non-Feishu provider error path in deliver_manager_callback_to_im
         let mut weixin_provider = provider.clone();
         weixin_provider.provider_type = crate::im_gateway::types::ImProviderType::Weixin;
-        deliver_manager_callback_to_im(&service, &weixin_provider, &route, "im:wx:u", &[], "hello")
-            .await;
+        deliver_manager_callback_to_im(
+            &service,
+            &weixin_provider,
+            &route,
+            "im:wx:u",
+            &[],
+            "hello",
+            false,
+        )
+        .await;
 
         server.abort();
     }

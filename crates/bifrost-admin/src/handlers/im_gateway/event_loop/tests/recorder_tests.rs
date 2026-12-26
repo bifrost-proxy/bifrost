@@ -280,6 +280,7 @@ async fn exercise_external_runner_terminal_notification(
             message_log_store: &message_log_store,
             group_context_store: &group_context_store,
             event: &event,
+            manager_context: None,
         },
         ExternalRunnerProgressFinish {
             session_key: "terminal-notification-session",
@@ -680,6 +681,7 @@ async fn progress_and_terminal_cards_are_both_persisted_as_derivation_anchors() 
             message_log_store: &logs,
             group_context_store: &group_store,
             event: &event,
+            manager_context: None,
         },
         ExternalRunnerProgressFinish {
             session_key: "anchor-session",

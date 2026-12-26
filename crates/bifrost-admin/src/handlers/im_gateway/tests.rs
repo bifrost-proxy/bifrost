@@ -2716,6 +2716,7 @@ pub(super) fn send_message_request_resolves_owner_target_from_provider() {
         parts: Vec::new(),
         reply_to_message_id: None,
         reply_in_thread: false,
+        follow_ups: Vec::new(),
     };
 
     let resolved =
@@ -2748,6 +2749,7 @@ pub(super) fn send_message_request_rejects_owner_without_provider() {
         parts: Vec::new(),
         reply_to_message_id: None,
         reply_in_thread: false,
+        follow_ups: Vec::new(),
     };
 
     let error = resolve_send_message_request(&service, &body)
@@ -2779,6 +2781,7 @@ pub(super) fn send_message_request_accepts_image_key_payload() {
         parts: Vec::new(),
         reply_to_message_id: None,
         reply_in_thread: false,
+        follow_ups: Vec::new(),
     };
 
     let content = normalized_send_content(&body).expect("image content");

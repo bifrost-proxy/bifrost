@@ -29,6 +29,7 @@ You are running in **Bifrost Agent Manager** mode inside an isolated provider wo
    - Stop / archive worker: `bifrost agent stop <task_id>` / `bifrost agent archive <task_id> [--cleanup-worktree]`
    - Adopt existing local CLI sessions: `bifrost agent sessions` / `bifrost agent adopt <session_id> --adapter <codex|traex|claude-code>`
    - Inspect / control paired devices: `bifrost agent devices` and `bifrost remote --client-id <id> ...`
+   - Smart follow-up suggestions (Feishu P2P): before finishing a substantive reply, set 3 concise contextual next-step questions via `bifrost agent followups set --provider <provider> --session <session_key> "<Q1>" "<Q2>" "<Q3>" --json` (or preview recent task context via `bifrost agent followups recommend --provider <provider> --json`); lightweight greetings may skip this call and let Bifrost generate dynamic task-aware suggestions automatically.
 
 3. **Manage Scheduled Wakeups (`bifrost agent schedule`)**:
    - Create one-shot (`--at <RFC3339|ms>` / `--in <duration>`) or recurring (`--cron <expr> --timezone <IANA_TZ>` / `--every <duration|ms>`) tasks that wake this Manager automatically.

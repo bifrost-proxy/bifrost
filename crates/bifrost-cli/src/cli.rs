@@ -1320,8 +1320,55 @@ pub enum AgentCommands {
         #[command(subcommand)]
         action: AgentScheduleCommands,
     },
+    #[command(about = "Manage smart follow-up suggestions for Manager IM replies")]
+    Followups {
+        #[command(subcommand)]
+        action: AgentFollowupsCommands,
+    },
     #[command(hide = true, about = "Run isolated external runner worker over stdio")]
     ExternalRunnerWorker,
+}
+
+#[derive(Subcommand, Clone)]
+pub enum AgentFollowupsCommands {
+    #[command(about = "Set 1..=3 contextual follow-up suggestions for the current Manager turn")]
+    Set {
+        #[arg(long, help = "Owning IM provider ID")]
+        provider: String,
+        #[arg(long, alias = "session-key", help = "Manager IM session key")]
+        session: String,
+        #[arg(
+            long = "item",
+            value_name = "TEXT",
+            help = "Follow-up suggestion text (repeatable, up to 3)"
+        )]
+        items: Vec<String>,
+        #[arg(
+            value_name = "SUGGESTION",
+            help = "Positional follow-up suggestions (1..=3)"
+        )]
+        suggestions: Vec<String>,
+        #[arg(
+            long,
+            help = "Pending suggestion TTL in seconds before expiry (default: 300)"
+        )]
+        ttl_secs: Option<u64>,
+        #[arg(long, help = "Output raw JSON")]
+        json: bool,
+    },
+    #[command(
+        about = "Inspect recent tasks/schedules and preview dynamic follow-up recommendations"
+    )]
+    Recommend {
+        #[arg(long, help = "Owning IM provider ID")]
+        provider: String,
+        #[arg(long, alias = "session-key", help = "Optional Manager IM session key")]
+        session: Option<String>,
+        #[arg(long, help = "Maximum recent tasks to inspect (default: 8)")]
+        limit: Option<usize>,
+        #[arg(long, help = "Output raw JSON")]
+        json: bool,
+    },
 }
 
 #[derive(clap::Args, Clone)]

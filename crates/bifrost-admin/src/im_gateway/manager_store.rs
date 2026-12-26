@@ -180,6 +180,16 @@ pub struct ManagerTaskEvent {
     pub created_at: u64,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PendingManagerFollowUps {
+    pub provider_id: String,
+    pub session_key: String,
+    pub suggestions: Vec<String>,
+    pub created_at: u64,
+    pub expires_at: u64,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct ManagerTaskFilter {
     pub provider_id: Option<String>,
@@ -797,6 +807,142 @@ impl ImManagerStore {
         }
         Ok(events)
     }
+
+    pub fn set_pending_followups(
+        &self,
+        provider_id: &str,
+        session_key: &str,
+        suggestions: &[String],
+        created_at: u64,
+        expires_at: u64,
+    ) -> Result<PendingManagerFollowUps, String> {
+        let provider_id = provider_id.trim();
+        let session_key = session_key.trim();
+        if provider_id.is_empty() || session_key.is_empty() {
+            return Err("provider_id and session_key are required".to_string());
+        }
+        let suggestions_json = serde_json::to_string(suggestions)
+            .map_err(|error| format!("serialize pending followups: {error}"))?;
+        let connection = self.connection.lock();
+        connection
+            .execute(
+                "INSERT INTO im_manager_pending_followups (
+                    provider_id, session_key, suggestions_json, created_at, expires_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5)
+                 ON CONFLICT(provider_id, session_key) DO UPDATE SET
+                    suggestions_json = excluded.suggestions_json,
+                    created_at = excluded.created_at,
+                    expires_at = excluded.expires_at",
+                params![
+                    provider_id,
+                    session_key,
+                    suggestions_json,
+                    created_at as i64,
+                    expires_at as i64
+                ],
+            )
+            .map_err(|error| {
+                format!("upsert pending followups for '{provider_id}/{session_key}': {error}")
+            })?;
+        Ok(PendingManagerFollowUps {
+            provider_id: provider_id.to_string(),
+            session_key: session_key.to_string(),
+            suggestions: suggestions.to_vec(),
+            created_at,
+            expires_at,
+        })
+    }
+
+    pub fn clear_pending_followups(
+        &self,
+        provider_id: &str,
+        session_key: &str,
+    ) -> Result<bool, String> {
+        let provider_id = provider_id.trim();
+        let session_key = session_key.trim();
+        if provider_id.is_empty() || session_key.is_empty() {
+            return Ok(false);
+        }
+        let connection = self.connection.lock();
+        let affected = connection
+            .execute(
+                "DELETE FROM im_manager_pending_followups
+                 WHERE provider_id = ?1 AND session_key = ?2",
+                params![provider_id, session_key],
+            )
+            .map_err(|error| {
+                format!("clear pending followups for '{provider_id}/{session_key}': {error}")
+            })?;
+        Ok(affected > 0)
+    }
+
+    /// Atomically consume (one-shot take) pending follow-up suggestions for
+    /// `(provider_id, session_key)` if present and not expired at `now_ms`.
+    /// Expired or malformed entries are deleted and treated as absent.
+    pub fn take_pending_followups(
+        &self,
+        provider_id: &str,
+        session_key: &str,
+        now_ms: u64,
+    ) -> Result<Option<PendingManagerFollowUps>, String> {
+        let provider_id = provider_id.trim();
+        let session_key = session_key.trim();
+        if provider_id.is_empty() || session_key.is_empty() {
+            return Ok(None);
+        }
+        let mut connection = self.connection.lock();
+        let tx = connection
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(|error| format!("begin take pending followups transaction: {error}"))?;
+        let row = tx
+            .query_row(
+                "SELECT suggestions_json, created_at, expires_at
+                 FROM im_manager_pending_followups
+                 WHERE provider_id = ?1 AND session_key = ?2",
+                params![provider_id, session_key],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, i64>(1)?.max(0) as u64,
+                        row.get::<_, i64>(2)?.max(0) as u64,
+                    ))
+                },
+            )
+            .optional()
+            .map_err(|error| {
+                format!("query pending followups for '{provider_id}/{session_key}': {error}")
+            })?;
+        let Some((suggestions_json, created_at, expires_at)) = row else {
+            tx.commit()
+                .map_err(|error| format!("commit empty take pending followups: {error}"))?;
+            return Ok(None);
+        };
+        tx.execute(
+            "DELETE FROM im_manager_pending_followups
+             WHERE provider_id = ?1 AND session_key = ?2",
+            params![provider_id, session_key],
+        )
+        .map_err(|error| {
+            format!("delete consumed pending followups for '{provider_id}/{session_key}': {error}")
+        })?;
+        tx.commit()
+            .map_err(|error| format!("commit take pending followups: {error}"))?;
+
+        if expires_at <= now_ms {
+            return Ok(None);
+        }
+        let suggestions: Vec<String> = serde_json::from_str(&suggestions_json).unwrap_or_default();
+        if suggestions.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(PendingManagerFollowUps {
+            provider_id: provider_id.to_string(),
+            session_key: session_key.to_string(),
+            suggestions,
+            created_at,
+            expires_at,
+        }))
+    }
 }
 
 const SELECT_TASK_COLUMNS: &str = "SELECT
@@ -939,7 +1085,15 @@ fn init_schema(connection: &Connection) -> Result<(), String> {
                 created_at INTEGER NOT NULL
             );
             CREATE INDEX IF NOT EXISTS idx_im_manager_events_task
-                ON im_manager_task_events(task_id, id DESC);",
+                ON im_manager_task_events(task_id, id DESC);
+            CREATE TABLE IF NOT EXISTS im_manager_pending_followups (
+                provider_id TEXT NOT NULL,
+                session_key TEXT NOT NULL,
+                suggestions_json TEXT NOT NULL,
+                created_at INTEGER NOT NULL,
+                expires_at INTEGER NOT NULL,
+                PRIMARY KEY(provider_id, session_key)
+            );",
         )
         .map_err(|error| format!("initialize im_manager schema: {error}"))?;
     // Idempotent additive migrations for existing im_manager.db instances.
@@ -1158,5 +1312,99 @@ mod tests {
         assert_eq!(ManagerTaskRole::parse("adopted"), ManagerTaskRole::Adopted);
         assert_eq!(ManagerTaskRole::parse("worker"), ManagerTaskRole::Worker);
         assert_eq!(ManagerTaskRole::parse("other"), ManagerTaskRole::Worker);
+    }
+
+    #[test]
+    fn pending_followups_set_overwrite_consume_ttl_clear_and_cross_store_visibility() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let store_main = ImManagerStore::new(temp.path());
+        let store_worker = ImManagerStore::new(temp.path());
+
+        // Validation guards
+        assert!(store_main
+            .set_pending_followups("", "s1", &["Q1".to_string()], 1_000, 2_000)
+            .is_err());
+        assert!(store_main
+            .set_pending_followups("p1", "  ", &["Q1".to_string()], 1_000, 2_000)
+            .is_err());
+        assert!(!store_main.clear_pending_followups("", "s1").unwrap());
+        assert!(store_main
+            .take_pending_followups("p1", "", 1_500)
+            .unwrap()
+            .is_none());
+
+        // Set + overwrite from main process store, then one-shot consume from worker store
+        let first = store_main
+            .set_pending_followups(
+                "feishu-main",
+                "feishu-main:ou_owner",
+                &["旧问题1".to_string(), "旧问题2".to_string()],
+                1_000,
+                10_000,
+            )
+            .unwrap();
+        assert_eq!(first.suggestions, vec!["旧问题1", "旧问题2"]);
+
+        let overwritten = store_main
+            .set_pending_followups(
+                "feishu-main",
+                "feishu-main:ou_owner",
+                &[
+                    "新问题1".to_string(),
+                    "新问题2".to_string(),
+                    "新问题3".to_string(),
+                ],
+                2_000,
+                20_000,
+            )
+            .unwrap();
+        assert_eq!(overwritten.suggestions.len(), 3);
+
+        let consumed = store_worker
+            .take_pending_followups("feishu-main", "feishu-main:ou_owner", 5_000)
+            .unwrap()
+            .expect("worker process should see main process write");
+        assert_eq!(consumed.suggestions, vec!["新问题1", "新问题2", "新问题3"]);
+        // One-shot: second take returns None in both stores
+        assert!(store_main
+            .take_pending_followups("feishu-main", "feishu-main:ou_owner", 5_001)
+            .unwrap()
+            .is_none());
+
+        // TTL expiry returns None and cleans up
+        store_main
+            .set_pending_followups(
+                "feishu-main",
+                "feishu-main:ou_owner",
+                &["过期问题".to_string()],
+                1_000,
+                3_000,
+            )
+            .unwrap();
+        assert!(store_worker
+            .take_pending_followups("feishu-main", "feishu-main:ou_owner", 3_000)
+            .unwrap()
+            .is_none());
+
+        // Clear prevents stale leak across turns
+        store_main
+            .set_pending_followups(
+                "feishu-main",
+                "feishu-main:ou_owner",
+                &["上一轮残留".to_string()],
+                4_000,
+                40_000,
+            )
+            .unwrap();
+        assert!(store_worker
+            .clear_pending_followups("feishu-main", "feishu-main:ou_owner")
+            .unwrap());
+        assert!(!store_worker
+            .clear_pending_followups("feishu-main", "feishu-main:ou_owner")
+            .unwrap());
+        assert!(store_worker
+            .take_pending_followups("feishu-main", "feishu-main:ou_owner", 5_000)
+            .unwrap()
+            .is_none());
     }
 }

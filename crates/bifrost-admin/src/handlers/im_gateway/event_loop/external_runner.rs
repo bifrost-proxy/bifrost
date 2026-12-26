@@ -1331,6 +1331,7 @@ pub(super) struct ExternalRunnerProgressFinishContext<'a> {
     pub(super) message_log_store: &'a Arc<ImMessageLogStore>,
     pub(super) group_context_store: &'a Arc<ImGroupContextStore>,
     pub(super) event: &'a ImEvent,
+    pub(super) manager_context: Option<&'a EventLoopManagerContext>,
 }
 
 pub(super) struct ExternalRunnerProgressFinish<'a> {
@@ -1393,14 +1394,17 @@ pub(super) async fn finish_external_runner_progress_and_notify(
         ctx.message_log_store,
     )
     .await;
-    push_feishu_follow_up_best_effort(
+    push_feishu_smart_follow_up_best_effort(
         ctx.client,
         ctx.provider,
         ctx.event,
         terminal_message_id.as_deref(),
+        ctx.manager_context,
+        Some(finish.session_key),
         FollowUpContext::TaskCompleted {
             failed: finish.failed,
         },
+        true,
     )
     .await;
     if let (Some(message_id), Some(mut anchor)) = (terminal_message_id, finish.anchor) {
@@ -1840,6 +1844,12 @@ pub(super) async fn run_external_cli_agent_chat(
                 }
                 None => break,
             }
+        }
+
+        if let Some(mctx) = ctx.manager_context {
+            let _ = mctx
+                .manager_store
+                .clear_pending_followups(&ctx.provider.id, &input.session_key);
         }
 
         let mut request = crate::im_gateway::external_cli::run_request_from_settings(
@@ -2691,6 +2701,7 @@ pub(super) async fn run_external_cli_agent_chat(
                             message_log_store: ctx.message_log_store,
                             group_context_store: ctx.group_context_store,
                             event: &current_event,
+                            manager_context: ctx.manager_context,
                         },
                         ExternalRunnerProgressFinish {
                             session_key: &input.session_key,
@@ -2764,12 +2775,15 @@ pub(super) async fn run_external_cli_agent_chat(
                                 .upsert_feishu_message_anchor(&anchor, now_ms());
                         }
                     }
-                    push_feishu_follow_up_best_effort(
+                    push_feishu_smart_follow_up_best_effort(
                         ctx.client,
                         ctx.provider,
                         &current_event,
                         latest_reply_message_id.as_deref(),
+                        ctx.manager_context,
+                        Some(&input.session_key),
                         FollowUpContext::NormalReply,
+                        true,
                     )
                     .await;
                 }
@@ -2837,6 +2851,7 @@ pub(super) async fn run_external_cli_agent_chat(
                             message_log_store: ctx.message_log_store,
                             group_context_store: ctx.group_context_store,
                             event: &current_event,
+                            manager_context: ctx.manager_context,
                         },
                         ExternalRunnerProgressFinish {
                             session_key: &input.session_key,
@@ -2857,12 +2872,15 @@ pub(super) async fn run_external_cli_agent_chat(
                         request.work_dir.as_deref(),
                     )
                     .await;
-                    push_feishu_follow_up_best_effort(
+                    push_feishu_smart_follow_up_best_effort(
                         ctx.client,
                         ctx.provider,
                         &current_event,
                         err_msg_id.as_deref(),
+                        ctx.manager_context,
+                        Some(&input.session_key),
                         FollowUpContext::TaskCompleted { failed: true },
+                        true,
                     )
                     .await;
                 } else {
@@ -2875,12 +2893,15 @@ pub(super) async fn run_external_cli_agent_chat(
                         request.work_dir.as_deref(),
                     )
                     .await;
-                    push_feishu_follow_up_best_effort(
+                    push_feishu_smart_follow_up_best_effort(
                         ctx.client,
                         ctx.provider,
                         &current_event,
                         err_msg_id.as_deref(),
+                        ctx.manager_context,
+                        Some(&input.session_key),
                         FollowUpContext::TaskCompleted { failed: true },
+                        true,
                     )
                     .await;
                 }
