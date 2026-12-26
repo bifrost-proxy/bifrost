@@ -22,6 +22,7 @@ pub(crate) struct SpawnCommandArgs {
     pub receive_id_type: Option<String>,
     pub receive_id: Option<String>,
     pub reply_to: Option<String>,
+    pub reply_in_thread: bool,
     pub thread_id: Option<String>,
     pub silent: bool,
     pub no_notify: bool,
@@ -128,6 +129,9 @@ pub(crate) fn build_spawn_payload(args: &SpawnCommandArgs) -> Value {
     }
     if let Some(v) = args.reply_to.as_deref() {
         body["replyToMessageId"] = json!(v);
+    }
+    if args.reply_in_thread {
+        body["replyInThread"] = json!(true);
     }
     if let Some(v) = args.thread_id.as_deref() {
         body["threadId"] = json!(v);
@@ -1154,6 +1158,7 @@ mod tests {
             receive_id_type: Some("chat_id".to_string()),
             receive_id: Some("oc_1".to_string()),
             reply_to: Some("om_1".to_string()),
+            reply_in_thread: true,
             thread_id: Some("omt_1".to_string()),
             silent: true,
             no_notify: true,
@@ -1174,6 +1179,7 @@ mod tests {
         assert_eq!(payload["receiveIdType"], "chat_id");
         assert_eq!(payload["receiveId"], "oc_1");
         assert_eq!(payload["replyToMessageId"], "om_1");
+        assert_eq!(payload["replyInThread"], true);
         assert_eq!(payload["threadId"], "omt_1");
         assert_eq!(payload["silent"], true);
         assert_eq!(payload["notifyParent"], false);
@@ -1315,6 +1321,7 @@ mod tests {
                 receive_id_type: None,
                 receive_id: None,
                 reply_to: None,
+                reply_in_thread: false,
                 thread_id: None,
                 silent: false,
                 no_notify: false,
@@ -1341,6 +1348,7 @@ mod tests {
                 receive_id_type: None,
                 receive_id: None,
                 reply_to: None,
+                reply_in_thread: false,
                 thread_id: None,
                 silent: false,
                 no_notify: false,
@@ -1530,6 +1538,7 @@ mod tests {
                 receive_id_type: None,
                 receive_id: None,
                 reply_to: None,
+                reply_in_thread: false,
                 thread_id: None,
                 silent: true,
                 no_notify: true,

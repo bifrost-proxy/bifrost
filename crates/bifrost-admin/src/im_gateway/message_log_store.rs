@@ -71,6 +71,51 @@ impl ImMessageLogStore {
         })
     }
 
+    /// Look up the latest logged direction for `(provider_id, message_id)` after
+    /// refreshing from disk so cross-process recalls see up-to-date outbound logs.
+    pub fn find_message_direction(
+        &self,
+        provider_id: &str,
+        message_id: &str,
+    ) -> Option<MessageDirection> {
+        let message_id = message_id.trim();
+        if message_id.is_empty() {
+            return None;
+        }
+        self.refresh_from_disk();
+        self.data
+            .read()
+            .messages
+            .iter()
+            .rev()
+            .find(|m| m.provider_id == provider_id && m.message_id.as_deref() == Some(message_id))
+            .map(|m| m.direction)
+    }
+
+    /// Mark any local log entries matching `(provider_id, message_id)` as
+    /// `MessageStatus::Recalled`. Returns `Ok(true)` if at least one existing
+    /// record was updated.
+    pub fn mark_recalled(&self, provider_id: &str, message_id: &str) -> Result<bool> {
+        let message_id = message_id.trim();
+        if message_id.is_empty() {
+            return Ok(false);
+        }
+        let _file_lock = self.acquire_write_lock()?;
+        let mut data = self.data.write();
+        self.refresh_locked(&mut data);
+        let mut updated = false;
+        for entry in &mut data.messages {
+            if entry.provider_id == provider_id && entry.message_id.as_deref() == Some(message_id) {
+                entry.status = MessageStatus::Recalled;
+                updated = true;
+            }
+        }
+        if updated {
+            self.save_locked(&data)?;
+        }
+        Ok(updated)
+    }
+
     pub fn resolve_reference_text(
         &self,
         provider_id: &str,

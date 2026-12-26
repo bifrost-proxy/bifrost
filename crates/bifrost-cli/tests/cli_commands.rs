@@ -2224,3 +2224,36 @@ fn restart_options_default_is_all_none() {
     assert!(o.log_level.is_none());
     assert!(!o.force);
 }
+
+#[test]
+fn im_subcommand_help_outputs_reply_flags_and_local_vs_remote_distinction() {
+    let run_im_help = |args: &[&str]| -> String {
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_bifrost"))
+            .args(args)
+            .output()
+            .expect("run bifrost im help");
+        assert!(out.status.success(), "args={args:?} failed: {:?}", out);
+        String::from_utf8_lossy(&out.stdout).to_string()
+    };
+
+    let send_help = run_im_help(&["im", "send", "--help"]);
+    assert!(send_help.contains("--reply-to"));
+    assert!(send_help.contains("--reply-to-message-id"));
+    assert!(send_help.contains("--reply-in-thread"));
+
+    let history_help = run_im_help(&["im", "history", "messages", "--help"]);
+    assert!(history_help.contains("--chat-id"));
+    assert!(history_help.contains("--thread-id"));
+    assert!(history_help.contains("100"));
+    assert!(history_help.contains("LOCAL"));
+
+    let messages_help = run_im_help(&["im", "messages", "--help"]);
+    assert!(messages_help.contains("LOCAL"));
+    assert!(messages_help.contains("im history messages"));
+
+    let recall_help = run_im_help(&["im", "recall", "--help"]);
+    assert!(recall_help.contains("--allow-non-self"));
+
+    let scopes_help = run_im_help(&["im", "provider", "scopes", "--help"]);
+    assert!(scopes_help.contains("/application/v6/scopes"));
+}

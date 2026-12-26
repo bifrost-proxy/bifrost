@@ -803,6 +803,7 @@ impl ProgressTimelineItem {
 pub struct FeishuProgressCardHandle {
     pub card_id: String,
     pub message_id: Option<String>,
+    pub thread_id: Option<String>,
     pub sequence: u64,
     pub generation: u64,
     pub rendered_title: String,
@@ -837,6 +838,7 @@ impl FeishuProgressCardHandle {
 pub struct ProgressCardMessageInfo {
     pub card_id: String,
     pub message_id: Option<String>,
+    pub thread_id: Option<String>,
 }
 
 pub struct FeishuProgressCardSession {
@@ -1169,6 +1171,7 @@ impl FeishuProgressCardSession {
         self.handle.as_ref().map(|handle| ProgressCardMessageInfo {
             card_id: handle.card_id.clone(),
             message_id: handle.message_id.clone(),
+            thread_id: handle.thread_id.clone(),
         })
     }
 
@@ -1239,6 +1242,7 @@ impl FeishuProgressCardSession {
         self.handle = Some(FeishuProgressCardHandle {
             card_id,
             message_id: send_result.message_id.clone(),
+            thread_id: send_result.thread_id.clone(),
             sequence: 1,
             generation: self.generation,
             rendered_title: header_title(&self.snapshot).to_string(),
@@ -1286,6 +1290,7 @@ impl FeishuProgressCardSession {
                 .card_id
                 .clone(),
             message_id: send_result.message_id.clone(),
+            thread_id: send_result.thread_id.clone(),
         });
         if let Some(handle) = self.handle.as_ref() {
             info!(

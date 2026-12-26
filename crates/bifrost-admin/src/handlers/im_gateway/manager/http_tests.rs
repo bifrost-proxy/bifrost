@@ -672,6 +672,7 @@ async fn manager_spawn_enforces_concurrency_limit_and_dispatches_remote_device()
             im_receive_id_type: None,
             im_receive_id: None,
             im_reply_to_message_id: None,
+            im_reply_in_thread: false,
             im_thread_id: None,
             progress_card_message_id: None,
             show_progress_card: false,
@@ -832,6 +833,7 @@ print(json.dumps({{"type": "assistant_final", "content": "MANAGER_ACK"}}))
             im_receive_id_type: Some("chat_id".to_string()),
             im_receive_id: Some("oc_p2p".to_string()),
             im_reply_to_message_id: None,
+            im_reply_in_thread: false,
             im_thread_id: None,
             progress_card_message_id: Some("om_worker_card_77".to_string()),
             show_progress_card: true,
@@ -1686,6 +1688,7 @@ async fn manager_edge_paths_cover_exec_errors_freeform_answer_direct_mode_and_st
             im_receive_id_type: None,
             im_receive_id: None,
             im_reply_to_message_id: None,
+            im_reply_in_thread: false,
             im_thread_id: None,
             progress_card_message_id: None,
             show_progress_card: false,
@@ -2365,6 +2368,7 @@ async fn manager_callbacks_store_worktree_and_direct_fallback_cover_edge_branche
             im_receive_id_type: Some("chat_id".to_string()),
             im_receive_id: Some("oc_cb".to_string()),
             im_reply_to_message_id: None,
+            im_reply_in_thread: false,
             im_thread_id: None,
             progress_card_message_id: None,
             show_progress_card: false,
@@ -2400,6 +2404,7 @@ async fn manager_callbacks_store_worktree_and_direct_fallback_cover_edge_branche
         im_receive_id_type: Some("chat_id".to_string()),
         im_receive_id: Some("oc_cb".to_string()),
         im_reply_to_message_id: None,
+        im_reply_in_thread: false,
         im_thread_id: None,
     };
     let notice = WorkerCallbackNotice::from_task(&reloaded);
@@ -3047,6 +3052,7 @@ async fn feishu_choice_card_patches_in_place_and_uir_answer_resumes_without_new_
             im_receive_id_type: Some("chat_id".to_string()),
             im_receive_id: Some("oc_uir".to_string()),
             im_reply_to_message_id: None,
+            im_reply_in_thread: false,
             im_thread_id: None,
             progress_card_message_id: None,
             show_progress_card: false,
@@ -3222,6 +3228,7 @@ async fn worker_callback_survives_turn_end_clear_session_and_cross_process_activ
         im_receive_id_type: Some("chat_id".to_string()),
         im_receive_id: Some("oc_zero_loss".to_string()),
         im_reply_to_message_id: None,
+        im_reply_in_thread: false,
         im_thread_id: None,
         progress_card_message_id: None,
         show_progress_card: false,
@@ -5139,6 +5146,7 @@ async fn feishu_doc_comment_reactions_send_routing_and_merge_forward_hydration()
         im_receive_id_type: Some("chat_id".to_string()),
         im_receive_id: Some("oc_p2p".to_string()),
         im_reply_to_message_id: Some("om_thread_leaf_1".to_string()),
+        im_reply_in_thread: true,
         im_thread_id: Some("omt_thread_1".to_string()),
         progress_card_message_id: None,
         show_progress_card: false,
@@ -5175,6 +5183,7 @@ async fn feishu_doc_comment_reactions_send_routing_and_merge_forward_hydration()
         im_receive_id_type: Some("chat_id".to_string()),
         im_receive_id: Some("oc_p2p".to_string()),
         im_reply_to_message_id: Some("om_thread_leaf_1".to_string()),
+        im_reply_in_thread: true,
         im_thread_id: Some("omt_thread_1".to_string()),
     }
     .normalized();
@@ -5304,6 +5313,7 @@ async fn manager_callback_deduplicates_fallback_after_proactive_im_send_across_o
         im_receive_id_type: Some("chat_id".to_string()),
         im_receive_id: Some("oc_dedup_chat_001".to_string()),
         im_reply_to_message_id: None,
+        im_reply_in_thread: false,
         im_thread_id: None,
     };
     let session_key = "im:feishu-cb-dedup:group:oc_dedup_chat_001".to_string();
@@ -5670,6 +5680,7 @@ async fn manager_callback_deduplicates_fallback_after_proactive_im_send_across_o
         im_receive_id_type: Some("chat_id".to_string()),
         im_receive_id: Some("oc_dedup_chat_001".to_string()),
         im_reply_to_message_id: None,
+        im_reply_in_thread: false,
         im_thread_id: None,
         progress_card_message_id: None,
         show_progress_card: false,

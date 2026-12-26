@@ -29,6 +29,7 @@ export interface ImProviderConfig {
     manager_workspace?: string;
     manager_max_concurrency?: number;
     manager_show_worker_progress_card?: boolean;
+    group_reply_in_thread?: boolean;
     runner?: string;
     work_dir?: string;
     base_instructions?: string;
@@ -711,6 +712,12 @@ export function effectiveProviderMode(
   provider: Pick<ImProviderConfig, "agent_config"> | null | undefined,
 ): ImProviderAgentMode {
   return provider?.agent_config?.mode === "direct" ? "direct" : "manager";
+}
+
+export function effectiveGroupReplyInThread(
+  provider: Pick<ImProviderConfig, "agent_config"> | null | undefined,
+): boolean {
+  return provider?.agent_config?.group_reply_in_thread ?? true;
 }
 
 // ─── Agent Manager API ───────────────────────────────────────────────────────

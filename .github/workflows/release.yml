@@ -42,6 +42,7 @@ jobs:
     name: Prepare Release
     permissions:
       contents: write
+      actions: write
     runs-on: ubuntu-latest
     outputs:
       version: ${{ steps.version.outputs.version }}
@@ -164,6 +165,94 @@ jobs:
         id: commit
         run: echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
 
+      - name: Reclaim CI concurrency slots and prune stale PR caches
+        # Best-effort housekeeping so release builds do not queue behind stale
+        # main CI runs or lose 9-platform rust-<target> caches to the 10 GB cap.
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          set +e
+          if [[ "${EVENT_NAME}" == "workflow_dispatch" ]]; then
+            # Allow GitHub a moment to enqueue any ci.yml run triggered by the
+            # atomic version-bump push to main before cancelling stale CI runs.
+            sleep 3
+          fi
+
+          # 1) Cancel in_progress/queued ci.yml runs on main only (never release.yml).
+          for status in in_progress queued waiting pending; do
+            run_ids="$(gh api "repos/${GH_REPO}/actions/workflows/ci.yml/runs?branch=main&status=${status}&per_page=30" \
+              --jq '.workflow_runs[].id' 2>/dev/null || true)"
+            for run_id in ${run_ids}; do
+              echo "Cancelling stale main ci.yml run ${run_id} (${status}) to free release runner slots..."
+              gh api -X POST "repos/${GH_REPO}/actions/runs/${run_id}/cancel" >/dev/null 2>&1 || true
+            done
+          done
+
+          # 2) Prune stale non-main, non-tag PR/branch caches to protect release caches from 10 GB eviction.
+          python3 - <<'PY' || true
+          from datetime import datetime, timedelta, timezone
+          import json
+          import os
+          import subprocess
+
+          repo = os.environ["GH_REPO"]
+          raw = subprocess.check_output(
+              [
+                  "gh",
+                  "api",
+                  f"repos/{repo}/actions/caches?per_page=100&sort=last_accessed_at&direction=asc",
+              ],
+              text=True,
+          )
+          data = json.loads(raw)
+          caches = data.get("actions_caches", [])
+          cutoff = datetime.now(timezone.utc) - timedelta(hours=24)
+          try:
+              usage_raw = subprocess.check_output(
+                  ["gh", "api", f"repos/{repo}/actions/cache/usage"],
+                  text=True,
+              )
+              total_bytes = int(json.loads(usage_raw).get("active_caches_size_in_bytes", 0))
+          except Exception:
+              total_bytes = sum(int(c.get("size_in_bytes", 0)) for c in caches)
+          target_bytes = 6 * 1024 * 1024 * 1024
+          deleted = 0
+
+          for cache in caches:
+              if deleted >= 50:
+                  break
+              ref = cache.get("ref") or ""
+              if ref == "refs/heads/main" or ref.startswith("refs/tags/"):
+                  continue
+              last_accessed = cache.get("last_accessed_at") or ""
+              is_old = False
+              if last_accessed:
+                  try:
+                      ts = datetime.fromisoformat(last_accessed.replace("Z", "+00:00"))
+                      is_old = ts < cutoff
+                  except ValueError:
+                      is_old = False
+              if not is_old and total_bytes <= target_bytes:
+                  continue
+              cache_id = cache.get("id")
+              if not cache_id:
+                  continue
+              res = subprocess.run(
+                  ["gh", "api", "-X", "DELETE", f"repos/{repo}/actions/caches/{cache_id}"],
+                  stdout=subprocess.DEVNULL,
+                  stderr=subprocess.DEVNULL,
+                  check=False,
+              )
+              if res.returncode == 0:
+                  deleted += 1
+                  total_bytes -= int(cache.get("size_in_bytes", 0))
+          print(f"Pruned {deleted} stale non-main/non-tag cache entries.")
+          PY
+          exit 0
+
   frontends:
     name: Frontends (${{ needs.prepare.outputs.tag }} @ ${{ needs.prepare.outputs.sha }})
     needs: prepare
@@ -232,7 +321,7 @@ jobs:
             target: aarch64-unknown-linux-musl
             archive: tar.gz
             cross: true
-          - os: macos-15-intel
+          - os: macos-15
             target: x86_64-apple-darwin
             bundle_ext: dmg
             archive: tar.gz
@@ -249,6 +338,21 @@ jobs:
             bundle_ext: msi
             archive: zip
     steps:
+      - name: Exclude release workspace and toolchain from Windows Defender
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $paths = @(
+            $env:GITHUB_WORKSPACE,
+            $env:CARGO_HOME,
+            $env:RUSTUP_HOME,
+            (Join-Path $env:USERPROFILE '.cargo'),
+            (Join-Path $env:USERPROFILE '.rustup')
+          ) | Where-Object { -not [string]::IsNullOrWhiteSpace($_) } | Select-Object -Unique
+          foreach ($path in $paths) {
+            try { Add-MpPreference -ExclusionPath $path -ErrorAction SilentlyContinue } catch {}
+          }
+
       - uses: actions/checkout@v4
         with:
           ref: ${{ needs.prepare.outputs.sha }}
@@ -268,6 +372,19 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
+
+      - name: Configure bundled rust-lld linker (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $sysroot = (rustc --print sysroot).Trim()
+          $hostTriple = ((rustc -vV | Select-String '^host:').ToString().Split(':')[1]).Trim()
+          $rustLldDir = Join-Path $sysroot "lib\rustlib\$hostTriple\bin"
+          if (-not (Test-Path (Join-Path $rustLldDir 'rust-lld.exe'))) {
+            throw "rust-lld.exe not found in $rustLldDir"
+          }
+          Add-Content -Path $env:GITHUB_PATH -Value $rustLldDir
+          Add-Content -Path $env:GITHUB_ENV -Value "RUSTFLAGS=-C linker=rust-lld -C linker-flavor=lld-link -C link-arg=/STACK:8388608"
 
       - name: Install Rust toolchain with retry
         if: runner.os == 'macOS'
@@ -443,6 +560,7 @@ jobs:
         env:
           BIFROST_VERSION: ${{ needs.prepare.outputs.version }}
           APPLE_SIGNING_IDENTITY: ${{ env.APPLE_SIGNING_IDENTITY }}
+          CARGO_TARGET_DIR: ${{ github.workspace }}/target
         run: pnpm exec tauri build --config desktop/src-tauri/tauri.conf.json --target ${{ matrix.target }}
 
       - name: Build macOS desktop app bundle
@@ -450,6 +568,7 @@ jobs:
         env:
           BIFROST_VERSION: ${{ needs.prepare.outputs.version }}
           APPLE_SIGNING_IDENTITY: ${{ env.APPLE_SIGNING_IDENTITY }}
+          CARGO_TARGET_DIR: ${{ github.workspace }}/target
         run: pnpm exec tauri build --config desktop/src-tauri/tauri.conf.json --target ${{ matrix.target }} --bundles app
 
       - name: Package Bifrost Computer Use helper app
@@ -459,7 +578,7 @@ jobs:
           BIFROST_VERSION: ${{ needs.prepare.outputs.version }}
           APPLE_SIGNING_IDENTITY: ${{ env.APPLE_SIGNING_IDENTITY }}
         run: |
-          APP_PATH=$(find "desktop/src-tauri/target/${{ matrix.target }}/release/bundle/macos" -maxdepth 1 -type d -name "*.app" | head -n 1)
+          APP_PATH=$(find "target/${{ matrix.target }}/release/bundle/macos" -maxdepth 1 -type d -name "*.app" | head -n 1)
           if [[ -z "${APP_PATH}" ]]; then
             echo "macOS app bundle not found"
             exit 1
@@ -476,7 +595,7 @@ jobs:
         if: runner.os == 'macOS'
         shell: bash
         run: |
-          APP_PATH=$(find "desktop/src-tauri/target/${{ matrix.target }}/release/bundle/macos" -maxdepth 1 -type d -name "*.app" | head -n 1)
+          APP_PATH=$(find "target/${{ matrix.target }}/release/bundle/macos" -maxdepth 1 -type d -name "*.app" | head -n 1)
           if [[ -z "${APP_PATH}" ]]; then
             echo "macOS app bundle not found"
             exit 1
@@ -491,7 +610,7 @@ jobs:
         env:
           BIFROST_VERSION: ${{ needs.prepare.outputs.version }}
         run: |
-          APP_PATH=$(find "desktop/src-tauri/target/${{ matrix.target }}/release/bundle/macos" -maxdepth 1 -type d -name "*.app" | head -n 1)
+          APP_PATH=$(find "target/${{ matrix.target }}/release/bundle/macos" -maxdepth 1 -type d -name "*.app" | head -n 1)
           if [[ -z "${APP_PATH}" ]]; then
             echo "macOS app bundle not found"
             exit 1
@@ -500,7 +619,7 @@ jobs:
           bash scripts/ci/check-macos-release-core-payload.sh "${APP_PATH}"
 
           ARCH_SUFFIX=$( [[ "${{ matrix.target }}" == "x86_64-apple-darwin" ]] && echo x64 || echo aarch64 )
-          DMG_PATH="desktop/src-tauri/target/${{ matrix.target }}/release/bundle/dmg/Bifrost_${BIFROST_VERSION}_${ARCH_SUFFIX}.dmg"
+          DMG_PATH="target/${{ matrix.target }}/release/bundle/dmg/Bifrost_${BIFROST_VERSION}_${ARCH_SUFFIX}.dmg"
           bash scripts/package-macos-dmg.sh "${APP_PATH}" "${DMG_PATH}"
           bash scripts/ci/check-macos-release-core-payload.sh "${DMG_PATH}"
 
@@ -512,7 +631,7 @@ jobs:
           TARGET="${{ matrix.target }}"
           EXT="${{ matrix.bundle_ext }}"
           mkdir -p dist
-          BUNDLE_PATH=$(find "desktop/src-tauri/target/${TARGET}/release/bundle" -type f -name "*.${EXT}" | head -n 1)
+          BUNDLE_PATH=$(find "target/${TARGET}/release/bundle" -type f -name "*.${EXT}" | head -n 1)
           if [[ -z "${BUNDLE_PATH}" ]]; then
             echo "Desktop bundle not found for extension ${EXT}"
             exit 1
@@ -529,7 +648,7 @@ jobs:
           $TARGET = "${{ matrix.target }}"
           $EXT = "${{ matrix.bundle_ext }}"
           New-Item -ItemType Directory -Force -Path dist | Out-Null
-          $bundle = Get-ChildItem "desktop/src-tauri/target/$TARGET/release/bundle" -Recurse -Filter "*.$EXT" | Select-Object -First 1
+          $bundle = Get-ChildItem "target/$TARGET/release/bundle" -Recurse -Filter "*.$EXT" | Select-Object -First 1
           if (-not $bundle) {
             Write-Error "Desktop bundle not found for extension $EXT"
             exit 1
@@ -562,6 +681,11 @@ jobs:
           path: |
             dist/${{ env.ASSET }}
             dist/${{ env.ASSET }}.sha256
+
+      - name: Prune desktop bundle outputs before rust-cache save
+        if: matrix.bundle_ext
+        shell: bash
+        run: rm -rf "target/${{ matrix.target }}/release/bundle"
 
   release:
     name: Create Release

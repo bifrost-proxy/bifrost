@@ -5,6 +5,10 @@ passthrough = [
 ]
 
 [target.armv7-unknown-linux-gnueabihf]
+# cross 0.2.5's default :0.2.5 image is Ubuntu 16.04 (libclang 3.8), which is
+# too old for rquickjs-sys/bindgen (clang-sys requires libclang >= 5.0).
+# Pin :main (Ubuntu 20.04, libclang 10) to match release.yml's cross build.
+image = "ghcr.io/cross-rs/armv7-unknown-linux-gnueabihf:main"
 pre-build = [
     "set -eux; sed -i -e 's|http://archive.archive.ubuntu.com/ubuntu|http://archive.ubuntu.com/ubuntu|g' -e 's|http://security.archive.ubuntu.com/ubuntu|http://security.ubuntu.com/ubuntu|g' /etc/apt/sources.list /etc/apt/sources.list.d/*.list 2>/dev/null || true; apt-get -o Acquire::Retries=5 update; apt-get -o Acquire::Retries=5 install -y --no-install-recommends clang libclang-dev || (apt-get -o Acquire::Retries=5 update && apt-get -o Acquire::Retries=5 install -y --fix-missing --no-install-recommends clang libclang-dev)",
 ]

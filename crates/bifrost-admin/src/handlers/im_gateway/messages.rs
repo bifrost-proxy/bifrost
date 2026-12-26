@@ -215,6 +215,8 @@ pub(super) struct SendPartReceipt {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) request_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) thread_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) warning: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) error: Option<String>,
@@ -437,6 +439,7 @@ pub(crate) async fn handle_messages_send_body(
                 return json_response(&crate::im_gateway::types::SendResult {
                     message_id,
                     request_id: Some("idempotent-replay".to_string()),
+                    thread_id: None,
                 });
             }
             Ok(crate::im_gateway::ImOutboxBegin::Send { stable_client_id }) => {
@@ -573,6 +576,14 @@ pub(crate) async fn handle_messages_send_body(
     }
 
     if let Ok(send_result) = &result {
+        maybe_persist_auto_thread_binding_from_send(
+            service,
+            &resolved.provider,
+            &resolved.target,
+            body.reply_to_message_id.as_deref(),
+            body.reply_in_thread,
+            send_result.thread_id.as_deref(),
+        );
         push_send_follow_ups_best_effort(
             &client,
             &resolved.provider,
@@ -591,6 +602,41 @@ pub(crate) async fn handle_messages_send_body(
             &format!("Failed to send message: {e}"),
         ),
     }
+}
+
+fn maybe_persist_auto_thread_binding_from_send(
+    service: &ImGatewayService,
+    provider: &ImProviderConfig,
+    target: &ImTarget,
+    reply_to_message_id: Option<&str>,
+    reply_in_thread: bool,
+    returned_thread_id: Option<&str>,
+) {
+    if !reply_in_thread
+        || provider.provider_type != crate::im_gateway::types::ImProviderType::Feishu
+        || !provider.effective_group_reply_in_thread()
+        || !target.receive_id_type.eq_ignore_ascii_case("chat_id")
+    {
+        return;
+    }
+    let (Some(root_msg_id), Some(feishu_thread_id)) = (
+        reply_to_message_id.map(str::trim).filter(|v| !v.is_empty()),
+        returned_thread_id.map(str::trim).filter(|v| !v.is_empty()),
+    ) else {
+        return;
+    };
+    let _ = persist_auto_thread_binding(
+        &service.group_context_store,
+        &provider.id,
+        &target.receive_id,
+        feishu_thread_id,
+        root_msg_id,
+        None,
+        None,
+        None,
+        None,
+        now_ms(),
+    );
 }
 
 async fn push_send_follow_ups_best_effort(
@@ -1001,6 +1047,7 @@ pub(super) async fn handle_message_bundle_send(
                 status: "failed".to_string(),
                 message_id: None,
                 request_id: None,
+                thread_id: None,
                 warning: None,
                 error: Some(error),
             });
@@ -1020,6 +1067,7 @@ pub(super) async fn handle_message_bundle_send(
                 status: "failed".to_string(),
                 message_id: None,
                 request_id: None,
+                thread_id: None,
                 warning,
                 error: Some(
                     "Weixin provider is connected but not send-ready; send the bot an inbound message first"
@@ -1062,6 +1110,7 @@ pub(super) async fn handle_message_bundle_send(
                         status: "success".to_string(),
                         message_id,
                         request_id: Some("idempotent-replay".to_string()),
+                        thread_id: None,
                         warning,
                         error: None,
                     });
@@ -1078,6 +1127,7 @@ pub(super) async fn handle_message_bundle_send(
                         status: "failed".to_string(),
                         message_id: None,
                         request_id: None,
+                        thread_id: None,
                         warning,
                         error: Some(error.to_string()),
                     });
@@ -1099,8 +1149,16 @@ pub(super) async fn handle_message_bundle_send(
             body.reply_in_thread,
         )
         .await;
-        let (status, message_id, request_id, error) = match send_result {
+        let (status, message_id, request_id, thread_id, error) = match send_result {
             Ok(result) => {
+                maybe_persist_auto_thread_binding_from_send(
+                    service,
+                    &provider,
+                    &target,
+                    normalized_reply_to,
+                    body.reply_in_thread,
+                    result.thread_id.as_deref(),
+                );
                 if let Some(key) = part_key.as_deref() {
                     if let Err(error) = service
                         .outbox_store
@@ -1113,6 +1171,7 @@ pub(super) async fn handle_message_bundle_send(
                             status: "failed".to_string(),
                             message_id: result.message_id,
                             request_id: result.request_id,
+                            thread_id: result.thread_id,
                             warning,
                             error: Some(format!(
                                 "provider acknowledged the part but outbox commit failed: {error}"
@@ -1121,13 +1180,19 @@ pub(super) async fn handle_message_bundle_send(
                         continue;
                     }
                 }
-                ("success", result.message_id, result.request_id, None)
+                (
+                    "success",
+                    result.message_id,
+                    result.request_id,
+                    result.thread_id,
+                    None,
+                )
             }
             Err(error) => {
                 if let Some(key) = part_key.as_deref() {
                     let _ = service.outbox_store.mark_pending(key, &error.to_string());
                 }
-                ("failed", None, None, Some(error.to_string()))
+                ("failed", None, None, None, Some(error.to_string()))
             }
         };
 
@@ -1168,6 +1233,7 @@ pub(super) async fn handle_message_bundle_send(
             status: status.to_string(),
             message_id,
             request_id,
+            thread_id,
             warning,
             error,
         });

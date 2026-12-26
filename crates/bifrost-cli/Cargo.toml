@@ -13,6 +13,7 @@ doctest = false
 [[bin]]
 name = "bifrost"
 path = "src/main.rs"
+test = false
 
 [dependencies]
 bifrost-admin = { path = "../bifrost-admin" }

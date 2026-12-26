@@ -67,15 +67,16 @@ pub(super) struct CallbackBucketKey {
 }
 
 #[derive(Debug, Clone, Default, Hash, PartialEq, Eq)]
-pub(super) struct CallbackRoute {
-    pub(super) im_receive_id_type: Option<String>,
-    pub(super) im_receive_id: Option<String>,
-    pub(super) im_reply_to_message_id: Option<String>,
-    pub(super) im_thread_id: Option<String>,
+pub(in crate::handlers::im_gateway) struct CallbackRoute {
+    pub(in crate::handlers::im_gateway) im_receive_id_type: Option<String>,
+    pub(in crate::handlers::im_gateway) im_receive_id: Option<String>,
+    pub(in crate::handlers::im_gateway) im_reply_to_message_id: Option<String>,
+    pub(in crate::handlers::im_gateway) im_reply_in_thread: bool,
+    pub(in crate::handlers::im_gateway) im_thread_id: Option<String>,
 }
 
 impl CallbackRoute {
-    pub(super) fn normalized(&self) -> Self {
+    pub(in crate::handlers::im_gateway) fn normalized(&self) -> Self {
         let trim_opt = |value: &Option<String>| {
             value
                 .as_deref()
@@ -84,7 +85,8 @@ impl CallbackRoute {
                 .map(ToString::to_string)
         };
         let im_thread_id = trim_opt(&self.im_thread_id);
-        let im_reply_to_message_id = if im_thread_id.is_some() {
+        let im_reply_in_thread = self.im_reply_in_thread || im_thread_id.is_some();
+        let im_reply_to_message_id = if im_reply_in_thread {
             trim_opt(&self.im_reply_to_message_id)
         } else {
             None
@@ -93,16 +95,18 @@ impl CallbackRoute {
             im_receive_id_type: trim_opt(&self.im_receive_id_type),
             im_receive_id: trim_opt(&self.im_receive_id),
             im_reply_to_message_id,
+            im_reply_in_thread,
             im_thread_id,
         }
     }
 
-    pub(super) fn thread_reply_target(&self) -> Option<&str> {
-        let has_thread = self
-            .im_thread_id
-            .as_deref()
-            .map(str::trim)
-            .is_some_and(|v| !v.is_empty());
+    pub(in crate::handlers::im_gateway) fn thread_reply_target(&self) -> Option<&str> {
+        let has_thread = self.im_reply_in_thread
+            || self
+                .im_thread_id
+                .as_deref()
+                .map(str::trim)
+                .is_some_and(|v| !v.is_empty());
         if !has_thread {
             return None;
         }
@@ -176,6 +180,7 @@ impl ManagerCallbackDispatcher {
             im_receive_id_type: task.im_receive_id_type.clone(),
             im_receive_id: task.im_receive_id.clone(),
             im_reply_to_message_id: task.im_reply_to_message_id.clone(),
+            im_reply_in_thread: task.should_reply_in_thread(),
             im_thread_id: task.im_thread_id.clone(),
         }
         .normalized();
@@ -913,9 +918,18 @@ pub(super) async fn dispatch_manager_callback_turn(
                     current_route.im_thread_id = qctx.thread_id.clone();
                     current_route.im_reply_to_message_id =
                         qctx.message_id.clone().or_else(|| qctx.root_id.clone());
+                    current_route.im_reply_in_thread = current_route
+                        .im_thread_id
+                        .as_deref()
+                        .map(str::trim)
+                        .is_some_and(|v| !v.is_empty())
+                        || (provider.effective_group_reply_in_thread()
+                            && key.parent_session_key.contains(":group:")
+                            && current_route.im_reply_to_message_id.is_some());
                 } else {
                     current_route.im_thread_id = None;
                     current_route.im_reply_to_message_id = None;
+                    current_route.im_reply_in_thread = false;
                 }
                 current_priority_worker_id = next_item.context.as_ref().and_then(|ctx| {
                     let event_id = ctx.event_id.as_str();
@@ -1164,7 +1178,7 @@ fn callback_markdown_guide_message(notices: &[WorkerCallbackNotice], file_name: 
     lines.join("\n")
 }
 
-pub(super) async fn deliver_manager_callback_to_im(
+pub(in crate::handlers::im_gateway) async fn deliver_manager_callback_to_im(
     service: &SharedImGatewayService,
     provider: &ImProviderConfig,
     route: &CallbackRoute,
@@ -1232,6 +1246,24 @@ pub(super) async fn deliver_manager_callback_to_im(
                 .await
             {
                 Ok(delivery) => {
+                    if let (Some(root_msg_id), Some(tid)) =
+                        (reply_target, delivery.primary_thread_id())
+                    {
+                        if receive_id_type.eq_ignore_ascii_case("chat_id") {
+                            let _ = super::super::persist_auto_thread_binding(
+                                &service.group_context_store,
+                                &provider.id,
+                                receive_id,
+                                tid,
+                                root_msg_id,
+                                Some(parent_session_key),
+                                None,
+                                None,
+                                None,
+                                now_ms(),
+                            );
+                        }
+                    }
                     let msg_type = if delivery.delivered_as_file() {
                         "file".to_string()
                     } else {
@@ -1435,6 +1467,7 @@ mod tests {
             im_receive_id_type: Some(" chat_id ".to_string()),
             im_receive_id: Some("oc_1".to_string()),
             im_reply_to_message_id: Some("om_a".to_string()),
+            im_reply_in_thread: true,
             im_thread_id: Some("omt_a".to_string()),
         }
         .normalized();
@@ -1442,6 +1475,7 @@ mod tests {
             im_receive_id_type: Some("chat_id".to_string()),
             im_receive_id: Some("oc_1".to_string()),
             im_reply_to_message_id: Some("om_b".to_string()),
+            im_reply_in_thread: true,
             im_thread_id: Some("omt_b".to_string()),
         }
         .normalized();
@@ -1449,6 +1483,7 @@ mod tests {
             im_receive_id_type: Some("chat_id".to_string()),
             im_receive_id: Some("oc_1".to_string()),
             im_reply_to_message_id: Some("om_quote".to_string()),
+            im_reply_in_thread: false,
             im_thread_id: None,
         }
         .normalized();
@@ -1456,6 +1491,7 @@ mod tests {
             im_receive_id_type: Some("chat_id".to_string()),
             im_receive_id: Some("oc_1".to_string()),
             im_reply_to_message_id: None,
+            im_reply_in_thread: false,
             im_thread_id: Some("   ".to_string()),
         }
         .normalized();
@@ -1647,6 +1683,7 @@ mod tests {
             im_receive_id_type: Some("chat_id".to_string()),
             im_receive_id: Some("oc_chat_1".to_string()),
             im_reply_to_message_id: None,
+            im_reply_in_thread: false,
             im_thread_id: None,
         };
         let notice = |id: &str, summary: String| WorkerCallbackNotice {
@@ -1698,6 +1735,7 @@ mod tests {
             im_receive_id_type: Some("chat_id".to_string()),
             im_receive_id: Some("oc_chat_1".to_string()),
             im_reply_to_message_id: Some("om_thread_root".to_string()),
+            im_reply_in_thread: true,
             im_thread_id: Some("omt_1".to_string()),
         };
         deliver_manager_callback_to_im(
@@ -1989,18 +2027,21 @@ mod tests {
             im_receive_id_type: Some("chat_id".to_string()),
             im_receive_id: Some("oc_p2p_owner".to_string()),
             im_reply_to_message_id: None,
+            im_reply_in_thread: false,
             im_thread_id: None,
         };
         let group_route = CallbackRoute {
             im_receive_id_type: Some("chat_id".to_string()),
             im_receive_id: Some("oc_group_alpha_001".to_string()),
             im_reply_to_message_id: None,
+            im_reply_in_thread: false,
             im_thread_id: None,
         };
         let other_dm_route = CallbackRoute {
             im_receive_id_type: Some("open_id".to_string()),
             im_receive_id: Some("ou_other_user".to_string()),
             im_reply_to_message_id: None,
+            im_reply_in_thread: false,
             im_thread_id: None,
         };
         let empty_route = CallbackRoute::default();

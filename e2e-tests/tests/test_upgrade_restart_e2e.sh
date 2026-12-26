@@ -348,7 +348,7 @@ test_macos_daemon_start_uses_exec_child_guard() {
     _log_info "case: macOS and Windows daemon start use exec child guards"
 
     local start_src="${PROJECT_DIR}/crates/bifrost-cli/src/commands/start.rs"
-    local main_src="${PROJECT_DIR}/crates/bifrost-cli/src/main.rs"
+    local main_src="${PROJECT_DIR}/crates/bifrost-cli/src/entrypoint.rs"
     local launch_src="${PROJECT_DIR}/crates/bifrost-cli/src/commands/start/daemon_launch.rs"
     local restart_src="${PROJECT_DIR}/crates/bifrost-cli/src/commands/restart/macos.rs"
 

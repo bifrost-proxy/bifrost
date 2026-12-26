@@ -61,6 +61,10 @@ async fn prepare_group_dispatch_covers_ambient_commands_triggers_and_duplicates(
     let mut provider = recorder_test_provider();
     provider.id = "feishu-group-dispatch".to_string();
     provider.base_url = Some("http://127.0.0.1:9".to_string());
+    provider.agent_config = Some(crate::im_gateway::types::ImProviderAgentConfig {
+        group_reply_in_thread: Some(false),
+        ..Default::default()
+    });
 
     let ambient = group_test_event(&provider.id, "m1", "hello", false, 1);
     assert!(
@@ -1630,6 +1634,10 @@ async fn group_event_loop_uses_group_workdir_for_busy_default_and_route_paths() 
     let mut provider = recorder_test_provider();
     provider.id = "feishu-group-busy-workdir".to_string();
     provider.base_url = Some(base_url);
+    provider.agent_config = Some(crate::im_gateway::types::ImProviderAgentConfig {
+        group_reply_in_thread: Some(false),
+        ..Default::default()
+    });
     service.provider_store.add(provider.clone()).unwrap();
     service
         .route_store
@@ -1754,6 +1762,10 @@ async fn group_event_loop_busy_session_falls_back_to_agent_workdir() {
     let mut provider = recorder_test_provider();
     provider.id = "feishu-group-busy-fallback".to_string();
     provider.base_url = Some(base_url);
+    provider.agent_config = Some(crate::im_gateway::types::ImProviderAgentConfig {
+        group_reply_in_thread: Some(false),
+        ..Default::default()
+    });
     service.provider_store.add(provider.clone()).unwrap();
     let mut agent = service.agent_config_store.load();
     agent.enabled = true;
@@ -1935,6 +1947,10 @@ async fn group_event_loop_routes_concurrent_context_to_the_active_external_sessi
     let mut provider = recorder_test_provider();
     provider.id = "feishu-group-concurrent".to_string();
     provider.base_url = Some("http://127.0.0.1:9".to_string());
+    provider.agent_config = Some(crate::im_gateway::types::ImProviderAgentConfig {
+        group_reply_in_thread: Some(false),
+        ..Default::default()
+    });
     service.provider_store.add(provider.clone()).unwrap();
     let group_a_session =
         crate::im_gateway::group_context::build_group_session_key(&provider.id, "oc_group");
@@ -3097,6 +3113,7 @@ async fn worker_anchor_bare_mention_in_thread_hydrates_full_thread_context() {
         im_receive_id_type: None,
         im_receive_id: None,
         im_reply_to_message_id: None,
+        im_reply_in_thread: false,
         im_thread_id: None,
         progress_card_message_id: Some("om_worker_card".to_string()),
         show_progress_card: true,

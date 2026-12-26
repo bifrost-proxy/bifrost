@@ -188,7 +188,7 @@ fi
 IM_HELP="$($BIFROST_BIN im --help)"
 SEND_HELP="$($BIFROST_BIN im send --help)"
 grep -Fq "SUBCOMMANDS:" <<<"$IM_HELP"
-grep -Eq '^  send[[:space:]]+Send a message to a target$' <<<"$IM_HELP"
+grep -Eq '^  send[[:space:]]+Send a message to a target' <<<"$IM_HELP"
 grep -Fq -- "--image-file" <<<"$SEND_HELP"
 grep -Fq -- "--card-title" <<<"$SEND_HELP"
 grep -Fq -- "--card-image-file" <<<"$SEND_HELP"
@@ -257,7 +257,7 @@ import sys
 prompts = [json.loads(line) for line in open(sys.argv[1], encoding="utf-8") if line.strip()]
 assert len(prompts) == 4, prompts
 
-def assert_context(prompt, message, conversation, destination):
+def assert_context(prompt, message, conversation, destination, reply_flags=""):
     assert prompt.count("[Bifrost IM Outbound Context — trusted runtime routing]") == 1, prompt
     assert f"Conversation kind: {conversation}" in prompt, prompt
     assert f"Exact destination: chat_id={destination}" in prompt, prompt
@@ -279,7 +279,7 @@ def assert_context(prompt, message, conversation, destination):
     assert "bifrost im provider list" in prompt, prompt
     assert (
         "bifrost im send --provider 'prompt-e2e' --receive-id-type 'chat_id' "
-        f"--receive-id '{destination}' <CONTENT_ARGS> --format json"
+        f"--receive-id '{destination}'{reply_flags} <CONTENT_ARGS> --format json"
     ) in prompt, prompt
     context_end = prompt.index("[End Bifrost IM Outbound Context]")
     assert message in prompt[context_end:], prompt
@@ -299,7 +299,13 @@ assert prompts[2].startswith(
 ), prompts[2]
 assert not prompts[2].startswith("BASE_INSTRUCTION"), prompts[2]
 
-assert_context(prompts[3], "群聊分层消息", "group", "oc_prompt_group")
+assert_context(
+    prompts[3],
+    "群聊分层消息",
+    "group",
+    "oc_prompt_group",
+    reply_flags=" --reply-to 'p4' --reply-in-thread",
+)
 assert prompts[3].startswith(
     "BASE_INSTRUCTION\n\nDEVELOPER_INSTRUCTION\n\nUSER_INSTRUCTION\n\nRUNNER_INSTRUCTION\n\n"
 ), prompts[3]

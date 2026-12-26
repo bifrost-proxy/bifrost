@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
+  effectiveGroupReplyInThread,
   effectiveOwnerAuthEnabled,
   effectiveProviderMode,
   selectableRunnerIds,
@@ -39,5 +40,19 @@ describe("effectiveOwnerAuthEnabled", () => {
     expect(effectiveOwnerAuthEnabled({})).toBe(true);
     expect(effectiveOwnerAuthEnabled({ owner_auth_enabled: true })).toBe(true);
     expect(effectiveOwnerAuthEnabled({ owner_auth_enabled: false })).toBe(false);
+  });
+});
+
+describe("effectiveGroupReplyInThread", () => {
+  it("defaults to true unless explicitly disabled", () => {
+    expect(effectiveGroupReplyInThread(undefined)).toBe(true);
+    expect(effectiveGroupReplyInThread({})).toBe(true);
+    expect(effectiveGroupReplyInThread({ agent_config: {} })).toBe(true);
+    expect(effectiveGroupReplyInThread({ agent_config: { group_reply_in_thread: true } })).toBe(
+      true,
+    );
+    expect(effectiveGroupReplyInThread({ agent_config: { group_reply_in_thread: false } })).toBe(
+      false,
+    );
   });
 });

@@ -1385,7 +1385,7 @@ pub(super) async fn finish_external_runner_progress_and_notify(
         }
     }
 
-    let terminal_message_id = send_external_runner_terminal_reply_from_work_dir(
+    let terminal_receipt = send_external_runner_terminal_reply_with_receipt(
         ctx.client,
         ctx.provider,
         ctx.event,
@@ -1400,6 +1400,25 @@ pub(super) async fn finish_external_runner_progress_and_notify(
         ctx.message_log_store,
     )
     .await;
+    let captured_thread_id = terminal_receipt.thread_id.as_deref().or_else(|| {
+        progress_message
+            .as_ref()
+            .and_then(|message| message.thread_id.as_deref())
+    });
+    capture_auto_thread_binding_from_event(
+        ctx.group_context_store,
+        ctx.provider,
+        ctx.event,
+        captured_thread_id,
+        Some(finish.session_key),
+        finish.anchor.as_ref().map(|a| a.runner_id.as_str()),
+        finish.anchor.as_ref().map(|a| a.adapter.as_str()),
+        finish
+            .anchor
+            .as_ref()
+            .and_then(|a| a.external_thread_id.as_deref()),
+    );
+    let terminal_message_id = terminal_receipt.message_id;
     push_feishu_smart_follow_up_best_effort(
         ctx.client,
         ctx.provider,
@@ -1880,9 +1899,9 @@ pub(super) async fn run_external_cli_agent_chat(
                         .map(|(_, task)| task)
                     });
                 let reply_target_ref = agent_reply_target_ref(ctx.provider, &current_event);
-                let thread_context = event_thread_reply_context(&current_event);
-                let thread_id = thread_context.map(|(tid, _)| tid);
-                let thread_reply_to = thread_context.map(|(_, msg_id)| msg_id);
+                let thread_target = resolve_event_thread_reply_target(ctx.provider, &current_event);
+                let thread_id = thread_target.and_then(|target| target.existing_thread_id);
+                let thread_reply_to = thread_target.map(|target| target.reply_to_message_id);
                 manager::render_manager_runtime_context(
                     &mctx.data_dir,
                     mctx.proxy_port,
@@ -2055,10 +2074,8 @@ pub(super) async fn run_external_cli_agent_chat(
                     crate::im_gateway::types::ImProgressPresentation::MutableCard => {
                         if let Some(feishu) = ctx.client.feishu() {
                             let is_feishu_thread =
-                                crate::im_gateway::group_context::feishu_thread_parts(
-                                    &current_event,
-                                )
-                                .is_some();
+                                resolve_event_thread_reply_target(ctx.provider, &current_event)
+                                    .is_some();
                             if ctx
                                 .progress_registry
                                 .rollover_existing_replying_to(
@@ -2152,6 +2169,16 @@ pub(super) async fn run_external_cli_agent_chat(
                                     .message_infos(&input.session_key)
                                     .await
                                 {
+                                    capture_auto_thread_binding_from_event(
+                                        ctx.group_context_store,
+                                        ctx.provider,
+                                        &current_event,
+                                        message_info.thread_id.as_deref(),
+                                        Some(&input.session_key),
+                                        Some(&effective.runner_id),
+                                        Some(&settings.adapter),
+                                        session.external_thread_id.as_deref(),
+                                    );
                                     if let Some(message_id) = message_info.message_id {
                                         let _ = ctx.group_context_store.upsert_feishu_message_anchor(
                                         &crate::im_gateway::group_context::FeishuMessageAnchor {
@@ -2344,8 +2371,9 @@ pub(super) async fn run_external_cli_agent_chat(
                                 .as_deref()
                                 .or(ctx.provider.owner_open_id.as_deref())
                                 .unwrap_or_default();
-                            let thread_reply = event_thread_reply_context(&current_event);
-                            let _ = send_user_input_choice_card(
+                            let thread_reply =
+                                resolve_event_thread_reply_target(ctx.provider, &current_event);
+                            let uir_receipt = send_user_input_choice_card_with_receipt(
                                 ctx.client,
                                 ctx.provider,
                                 chat_id,
@@ -2354,12 +2382,22 @@ pub(super) async fn run_external_cli_agent_chat(
                                 &input.session_key,
                                 None,
                                 None,
-                                thread_reply.map(|(_, msg_id)| msg_id),
+                                thread_reply.map(|t| t.reply_to_message_id),
                                 thread_reply.is_some(),
                                 &prompt,
                                 ctx.message_log_store,
                             )
                             .await;
+                            capture_auto_thread_binding_from_event(
+                                ctx.group_context_store,
+                                ctx.provider,
+                                &current_event,
+                                uir_receipt.as_ref().and_then(|r| r.thread_id.as_deref()),
+                                Some(&input.session_key),
+                                Some(&effective.runner_id),
+                                Some(&settings.adapter),
+                                session.external_thread_id.as_deref(),
+                            );
                         }
                     }
                     if let Some(recorder) = recorder.as_mut() {
@@ -2770,8 +2808,8 @@ pub(super) async fn run_external_cli_agent_chat(
                         } else {
                             reply_text.clone()
                         };
-                        let message_id = if is_manager_natural_chat {
-                            send_manager_natural_reply_from_work_dir(
+                        let receipt = if is_manager_natural_chat {
+                            send_manager_natural_reply_with_receipt(
                                 ctx.client,
                                 ctx.provider,
                                 &current_event,
@@ -2781,7 +2819,7 @@ pub(super) async fn run_external_cli_agent_chat(
                             )
                             .await
                         } else {
-                            send_agent_reply_from_work_dir(
+                            send_agent_reply_from_work_dir_with_receipt(
                                 ctx.client,
                                 ctx.provider,
                                 &current_event,
@@ -2791,6 +2829,21 @@ pub(super) async fn run_external_cli_agent_chat(
                             )
                             .await
                         };
+                        capture_auto_thread_binding_from_event(
+                            ctx.group_context_store,
+                            ctx.provider,
+                            &current_event,
+                            receipt.thread_id.as_deref(),
+                            Some(&input.session_key),
+                            Some(&effective.runner_id),
+                            Some(&settings.adapter),
+                            result
+                                .metadata
+                                .get("threadId")
+                                .map(String::as_str)
+                                .or(session.external_thread_id.as_deref()),
+                        );
+                        let message_id = receipt.message_id;
                         if message_id.is_some() {
                             latest_reply_message_id = message_id.clone();
                         }
@@ -2891,7 +2944,7 @@ pub(super) async fn run_external_cli_agent_chat(
                     )
                     .await;
                 } else if is_manager_natural_chat {
-                    let err_msg_id = send_manager_natural_reply_from_work_dir(
+                    let receipt = send_manager_natural_reply_with_receipt(
                         ctx.client,
                         ctx.provider,
                         &current_event,
@@ -2900,6 +2953,17 @@ pub(super) async fn run_external_cli_agent_chat(
                         request.work_dir.as_deref(),
                     )
                     .await;
+                    capture_auto_thread_binding_from_event(
+                        ctx.group_context_store,
+                        ctx.provider,
+                        &current_event,
+                        receipt.thread_id.as_deref(),
+                        Some(&input.session_key),
+                        Some(&effective.runner_id),
+                        Some(&settings.adapter),
+                        session.external_thread_id.as_deref(),
+                    );
+                    let err_msg_id = receipt.message_id;
                     push_feishu_smart_follow_up_best_effort(
                         ctx.client,
                         ctx.provider,
@@ -2912,7 +2976,7 @@ pub(super) async fn run_external_cli_agent_chat(
                     )
                     .await;
                 } else {
-                    let err_msg_id = send_agent_reply_from_work_dir(
+                    let receipt = send_agent_reply_from_work_dir_with_receipt(
                         ctx.client,
                         ctx.provider,
                         &current_event,
@@ -2921,6 +2985,17 @@ pub(super) async fn run_external_cli_agent_chat(
                         request.work_dir.as_deref(),
                     )
                     .await;
+                    capture_auto_thread_binding_from_event(
+                        ctx.group_context_store,
+                        ctx.provider,
+                        &current_event,
+                        receipt.thread_id.as_deref(),
+                        Some(&input.session_key),
+                        Some(&effective.runner_id),
+                        Some(&settings.adapter),
+                        session.external_thread_id.as_deref(),
+                    );
+                    let err_msg_id = receipt.message_id;
                     push_feishu_smart_follow_up_best_effort(
                         ctx.client,
                         ctx.provider,

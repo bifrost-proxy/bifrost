@@ -167,6 +167,10 @@ pub struct ImProviderAgentConfig {
     /// Whether spawned workers post and update Feishu/IM progress cards (default true).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub manager_show_worker_progress_card: Option<bool>,
+    /// Whether Feishu group `@bot` triggers in the main chat automatically reply inside a newly
+    /// created thread (`reply_in_thread = true`, default true). Set to `false` for pure group mode.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group_reply_in_thread: Option<bool>,
     /// Provider-specific IM runner override. Empty inherits the global Agent runner.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub runner: Option<AgentRunnerMode>,
@@ -182,6 +186,9 @@ pub struct ImProviderAgentConfig {
     /// Provider-specific user instructions override.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub user_instructions: Option<String>,
+    /// Allow explicit `--allow-non-self` message recall override (default false).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allow_non_self_recall: Option<bool>,
 }
 
 pub fn default_owner_auth_enabled() -> bool {
@@ -237,6 +244,13 @@ impl ImProviderConfig {
         self.effective_agent_mode() == ImProviderAgentMode::Manager
     }
 
+    pub fn allows_non_self_recall(&self) -> bool {
+        self.agent_config
+            .as_ref()
+            .and_then(|cfg| cfg.allow_non_self_recall)
+            .unwrap_or(false)
+    }
+
     pub fn effective_manager_max_concurrency(&self) -> usize {
         self.agent_config
             .as_ref()
@@ -249,6 +263,15 @@ impl ImProviderConfig {
         self.agent_config
             .as_ref()
             .and_then(|cfg| cfg.manager_show_worker_progress_card)
+            .unwrap_or(true)
+    }
+
+    /// Whether Feishu group main-chat `@bot` replies default to auto-creating a thread.
+    /// Defaults to `true` when omitted (including legacy persisted configs).
+    pub fn effective_group_reply_in_thread(&self) -> bool {
+        self.agent_config
+            .as_ref()
+            .and_then(|cfg| cfg.group_reply_in_thread)
             .unwrap_or(true)
     }
 }
@@ -1104,6 +1127,7 @@ pub enum MessageStatus {
     Success,
     Failed,
     Rejected,
+    Recalled,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1178,6 +1202,8 @@ pub struct SendResult {
     pub message_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub request_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thread_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

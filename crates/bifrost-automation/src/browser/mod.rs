@@ -432,6 +432,26 @@ impl BrowserService {
         proxy_port: Option<u16>,
         initial_url: Option<&str>,
     ) -> Result<Value> {
+        self.launch_managed_browser_with_poll(
+            config,
+            data_dir,
+            proxy_port,
+            initial_url,
+            30,
+            Duration::from_millis(200),
+        )
+        .await
+    }
+
+    pub(crate) async fn launch_managed_browser_with_poll(
+        &self,
+        config: &AutomationConfig,
+        data_dir: &Path,
+        proxy_port: Option<u16>,
+        initial_url: Option<&str>,
+        max_attempts: usize,
+        poll_interval: Duration,
+    ) -> Result<Value> {
         let endpoint = normalize_cdp_endpoint(
             config.browser_use.cdp_endpoint.as_deref(),
             config.browser_use.managed_cdp_port,
@@ -481,8 +501,8 @@ impl BrowserService {
             })?;
         *self.managed_child.lock() = Some(child);
 
-        for _ in 0..30 {
-            tokio::time::sleep(Duration::from_millis(200)).await;
+        for _ in 0..max_attempts {
+            tokio::time::sleep(poll_interval).await;
             if let Ok(ver) = self.http.probe_version(&endpoint).await {
                 return Ok(json!({
                     "already_running": false,
@@ -493,9 +513,28 @@ impl BrowserService {
             }
         }
 
+        self.terminate_managed_child();
+
         Err(AutomationError::BrowserCdp(format!(
             "managed browser launched but CDP endpoint {endpoint} did not become ready in time"
         )))
+    }
+
+    pub(crate) fn terminate_managed_child(&self) {
+        if let Some(mut child) = self.managed_child.lock().take() {
+            #[cfg(windows)]
+            {
+                let pid = child.id();
+                let _ = Command::new("taskkill")
+                    .args(["/PID", &pid.to_string(), "/T", "/F"])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status();
+            }
+            let _ = child.kill();
+            let _ = child.wait();
+        }
     }
 
     async fn resolve_endpoint(

@@ -166,6 +166,9 @@ mod tests {
                 "HTTP_PROXY": "http://127.0.0.1:9900",
                 "HTTPS_PROXY": "http://127.0.0.1:9900",
                 "BIFROST_TEST_FAST_NO_NEXTEST": "1",
+                # Pin base ref to HEAD so PRs that modify web/ still deterministically
+                # exercise the unchanged-web default SKIP_FRONTEND_BUILD=1 path.
+                "TEST_FAST_BASE_REF": "HEAD",
             }
         )
         result = subprocess.run(

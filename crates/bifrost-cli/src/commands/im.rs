@@ -10,11 +10,20 @@ use qrcode::{render::unicode, QrCode};
 use serde_json::{json, Value};
 use tracing::debug;
 
+mod chat_ops;
 mod help;
+mod message_ops;
 mod owner_grants;
 mod schedule;
 
+use chat_ops::{
+    handle_im_chat, handle_im_history_messages, handle_im_pin, handle_im_provider_scopes,
+};
 use help::{is_im_context_help_request, print_im_context_help};
+use message_ops::{
+    handle_im_edit, handle_im_forward, handle_im_media, handle_im_reaction, handle_im_read,
+    handle_im_recall,
+};
 use owner_grants::{handle_im_owner_approval_hook, handle_im_owner_grants};
 use schedule::handle_im_schedule;
 
@@ -38,6 +47,14 @@ pub fn handle_im_command(host: &str, port: u16, args: &[String]) -> Result<()> {
         "provider" => handle_im_provider(host, port, &args[1..]),
         "target" => handle_im_target(host, port, &args[1..]),
         "send" => handle_im_send(host, port, &args[1..]),
+        "recall" => handle_im_recall(host, port, &args[1..]),
+        "edit" => handle_im_edit(host, port, &args[1..]),
+        "reaction" => handle_im_reaction(host, port, &args[1..]),
+        "read" => handle_im_read(host, port, &args[1..]),
+        "pin" => handle_im_pin(host, port, &args[1..]),
+        "chat" => handle_im_chat(host, port, &args[1..]),
+        "media" => handle_im_media(host, port, &args[1..]),
+        "forward" => handle_im_forward(host, port, &args[1..]),
         "route" => handle_im_route(host, port, &args[1..]),
         "schedule" => handle_im_schedule(host, port, &args[1..]),
         "owner-grants" => handle_im_owner_grants(host, port, &args[1..]),
@@ -148,8 +165,11 @@ fn handle_im_provider(host: &str, port: u16, args: &[String]) -> Result<()> {
             print_provider_capabilities(&resp, format)?;
             Ok(())
         }
+        Some("scopes") => handle_im_provider_scopes(host, port, &args[1..]),
         _ => {
-            eprintln!("Usage: bifrost im provider <list|add|update|delete|status|capabilities>");
+            eprintln!(
+                "Usage: bifrost im provider <list|add|update|delete|status|capabilities|scopes>"
+            );
             Ok(())
         }
     }
@@ -171,6 +191,7 @@ struct ProviderAddArgs {
     manager_workspace: Option<String>,
     manager_max_concurrency: Option<usize>,
     show_worker_progress_card: Option<bool>,
+    group_reply_in_thread: Option<bool>,
     brand: Option<String>,
 }
 
@@ -244,6 +265,9 @@ impl ProviderAddArgs {
                 json!(value),
             );
         }
+        if let Some(value) = self.group_reply_in_thread {
+            agent_cfg.insert("group_reply_in_thread".to_string(), json!(value));
+        }
         if !agent_cfg.is_empty() {
             body["agent_config"] = Value::Object(agent_cfg);
         }
@@ -275,6 +299,7 @@ fn parse_provider_add_args(name: &str, args: &[String]) -> Result<ProviderAddArg
         manager_workspace: None,
         manager_max_concurrency: None,
         show_worker_progress_card: None,
+        group_reply_in_thread: None,
         brand: None,
     };
 
@@ -375,6 +400,17 @@ fn parse_provider_add_args(name: &str, args: &[String]) -> Result<ProviderAddArg
                     parsed.show_worker_progress_card = Some(flag);
                 }
             }
+            "--group-reply-in-thread" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    let flag = v.parse::<bool>().map_err(|_| {
+                        bifrost_core::BifrostError::Config(format!(
+                            "invalid --group-reply-in-thread '{v}': expected true or false"
+                        ))
+                    })?;
+                    parsed.group_reply_in_thread = Some(flag);
+                }
+            }
             "--brand" => {
                 i += 1;
                 parsed.brand = args.get(i).cloned();
@@ -411,6 +447,9 @@ fn build_setup_provider_body(
     }
     if let Some(owner_auth_enabled) = args.owner_auth_enabled {
         body["owner_auth_enabled"] = json!(owner_auth_enabled);
+    }
+    if let Some(group_reply_in_thread) = args.group_reply_in_thread {
+        body["agent_config"]["group_reply_in_thread"] = json!(group_reply_in_thread);
     }
 
     body
@@ -873,6 +912,17 @@ fn parse_provider_update_args(args: &[String]) -> Result<Value> {
                         ))
                     })?;
                     agent_cfg.insert("manager_show_worker_progress_card".to_string(), json!(flag));
+                }
+            }
+            "--group-reply-in-thread" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    let flag = v.parse::<bool>().map_err(|_| {
+                        bifrost_core::BifrostError::Config(format!(
+                            "invalid --group-reply-in-thread '{v}': expected true or false"
+                        ))
+                    })?;
+                    agent_cfg.insert("group_reply_in_thread".to_string(), json!(flag));
                 }
             }
             "--base-url" => {
@@ -1757,9 +1807,18 @@ fn print_im_send_help() {
     println!("    --provider <ID>                 Compatibility form for PROVIDER");
     println!("    --bot-id <APP_ID>               Resolve Feishu provider by bot App ID");
     println!("    --bot-name <NAME>               Resolve exact name; reject ambiguity");
+    println!("    --reply-to <MESSAGE_ID>         Reply to an existing message (alias: --reply-to-message-id)");
+    println!("    --reply-in-thread               Reply inside the target message's thread (use with --reply-to)");
     println!("    --idempotency-key <KEY>         Stable bundle idempotency key");
     println!("    --follow-up <TEXT>              Attach Feishu P2P follow-up bubble (repeatable, max 3)");
     println!("    --format human|json|json-pretty");
+    println!();
+    println!("EXAMPLES:");
+    println!("    bifrost im send feishu-main --chat-id oc_xxx --post '**Deployed**'");
+    println!(
+        "    bifrost im send feishu-main --chat-id oc_xxx --reply-to om_xxx --post 'Received'"
+    );
+    println!("    bifrost im send feishu-main --chat-id oc_xxx --reply-to om_xxx --reply-in-thread --post 'Thread follow-up'");
 }
 
 fn guess_image_mime_type(file_name: &str) -> Option<&'static str> {
@@ -2108,8 +2167,9 @@ fn handle_im_history(host: &str, port: u16, args: &[String]) -> Result<()> {
             print_task_runs(&resp);
             Ok(())
         }
+        Some("messages") => handle_im_history_messages(host, port, &args[1..]),
         _ => {
-            eprintln!("Usage: bifrost im history <events|runs>");
+            eprintln!("Usage: bifrost im history <events|runs|messages>");
             Ok(())
         }
     }
@@ -2485,6 +2545,7 @@ fn print_message_logs(resp: &Value) {
             "success" => "✓".bright_green().to_string(),
             "failed" => "✗".bright_red().to_string(),
             "rejected" => "⊘".bright_red().to_string(),
+            "recalled" => "↩".bright_yellow().to_string(),
             _ => status.to_string(),
         };
 
@@ -2509,14 +2570,30 @@ fn print_im_help() {
     println!("    bifrost im <SUBCOMMAND>");
     println!();
     println!("{}", "SUBCOMMANDS:".bright_yellow());
-    println!("    provider    Manage IM providers (feishu, wechat, webhook)");
-    println!("    target      Manage message targets (groups, users)");
-    println!("    send        Send a message to a target");
-    println!("    route       Manage event routes (message → script)");
+    println!("    provider      Manage IM providers (feishu, wechat, webhook) & inspect scopes");
+    println!("    target        Manage message targets (groups, users)");
+    println!(
+        "    send          Send a message to a target (supports --reply-to / --reply-in-thread)"
+    );
+    println!(
+        "    recall        Recall a bot-sent Feishu message (self-bot safety guard by default)"
+    );
+    println!("    edit          Edit a sent Feishu text/post message or interactive card");
+    println!("    reaction      Add, list, or delete emoji reactions on a Feishu message");
+    println!("    read          Fetch one remote Feishu message (with merge_forward expansion)");
+    println!("    pin           Pin, unpin, or list pinned messages in a Feishu chat");
+    println!("    chat          List bot chats, inspect chat info, or list/check chat members");
+    println!("    media         Download image/file resources from a Feishu message to disk");
+    println!("    forward       Forward a single message, merged messages, or a thread");
+    println!("    route         Manage event routes (message → script)");
     println!("    schedule      Manage scheduled tasks");
     println!("    owner-grants  List, revoke, or clear Owner authorization grants");
-    println!("    history       View event and task run history");
-    println!("    messages    View and manage message logs (inbound/outbound)");
+    println!(
+        "    history       View event/run history or fetch remote Feishu chat/thread messages"
+    );
+    println!(
+        "    messages      View and manage LOCAL gateway message logs (not remote Feishu history)"
+    );
     println!();
     println!("{}", "EXAMPLES:".bright_yellow());
     println!("    bifrost im provider list");
@@ -2536,5 +2613,7 @@ fn print_im_help() {
     println!("    bifrost im messages clear feishu-main");
 }
 
+#[cfg(test)]
+mod ops_tests;
 #[cfg(test)]
 mod tests;

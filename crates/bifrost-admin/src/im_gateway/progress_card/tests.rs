@@ -2692,6 +2692,7 @@ fn progress_update_uuid_stays_short_and_avoids_card_id() {
     let mut handle = FeishuProgressCardHandle {
         card_id: long_card_id.clone(),
         message_id: Some("om_1".to_string()),
+        thread_id: None,
         sequence: 1,
         generation: 3,
         rendered_title: "title".to_string(),
@@ -5050,6 +5051,7 @@ async fn progress_registry_resolves_session_and_initiator_by_feishu_message_id()
     session.message_history.push(ProgressCardMessageInfo {
         card_id: "card_1".to_string(),
         message_id: Some("om_prog_1".to_string()),
+        thread_id: None,
     });
     registry
         .sessions

@@ -4,7 +4,7 @@ use bifrost_automation::config::AutomationConfig;
 use bifrost_automation::permissions::PermissionItem;
 use tempfile::tempdir;
 
-static CLI_ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+use crate::TEST_ENV_LOCK as CLI_ENV_LOCK;
 
 struct ScopedEnvVar {
     key: &'static str,

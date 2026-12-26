@@ -185,9 +185,10 @@ async fn handle_concurrent_event_during_chat_inner(
                 GroupInboundDispatch::AddressedElsewhere => return,
             }
         } else {
-            let session_busy = group_dispatch_session_key(&provider, event)
-                .as_deref()
-                .is_some_and(|key| agent_session_manager.is_session_active(key));
+            let session_busy =
+                group_dispatch_session_key_with_store(&provider, event, group_context_store)
+                    .as_deref()
+                    .is_some_and(|key| agent_session_manager.is_session_active(key));
             match prepare_group_inbound_dispatch(
                 client,
                 &provider,

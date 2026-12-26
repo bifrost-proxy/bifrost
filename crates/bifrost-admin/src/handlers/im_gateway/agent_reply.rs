@@ -368,15 +368,15 @@ pub(super) async fn send_agent_reply(
     send_agent_reply_with_title(client, provider, event, reply_text, message_log_store, None).await;
 }
 
-pub(super) async fn send_agent_reply_from_work_dir(
+pub(super) async fn send_agent_reply_from_work_dir_with_receipt(
     client: &ImProviderClient,
     provider: &ImProviderConfig,
     event: &ImEvent,
     reply_text: &str,
     message_log_store: &Arc<ImMessageLogStore>,
     work_dir: Option<&Path>,
-) -> Option<String> {
-    send_agent_reply_with_title_and_base_dir(
+) -> AgentReplyReceipt {
+    send_agent_reply_with_title_and_base_dir_receipt(
         client,
         provider,
         event,
@@ -386,6 +386,26 @@ pub(super) async fn send_agent_reply_from_work_dir(
         AgentReplyCardKind::Standard { title: None },
     )
     .await
+}
+
+pub(super) async fn send_agent_reply_from_work_dir(
+    client: &ImProviderClient,
+    provider: &ImProviderConfig,
+    event: &ImEvent,
+    reply_text: &str,
+    message_log_store: &Arc<ImMessageLogStore>,
+    work_dir: Option<&Path>,
+) -> Option<String> {
+    send_agent_reply_from_work_dir_with_receipt(
+        client,
+        provider,
+        event,
+        reply_text,
+        message_log_store,
+        work_dir,
+    )
+    .await
+    .message_id
 }
 
 /// Send a concise natural-language reply for Agent Manager mode.
@@ -566,6 +586,7 @@ async fn reply_feishu_card_preserving_header_in_thread_with_fallback(
         .await
 }
 
+#[cfg(test)]
 pub(super) async fn send_manager_natural_reply_from_work_dir(
     client: &ImProviderClient,
     provider: &ImProviderConfig,
@@ -574,6 +595,26 @@ pub(super) async fn send_manager_natural_reply_from_work_dir(
     message_log_store: &Arc<ImMessageLogStore>,
     work_dir: Option<&Path>,
 ) -> Option<String> {
+    send_manager_natural_reply_with_receipt(
+        client,
+        provider,
+        event,
+        reply_text,
+        message_log_store,
+        work_dir,
+    )
+    .await
+    .message_id
+}
+
+pub(super) async fn send_manager_natural_reply_with_receipt(
+    client: &ImProviderClient,
+    provider: &ImProviderConfig,
+    event: &ImEvent,
+    reply_text: &str,
+    message_log_store: &Arc<ImMessageLogStore>,
+    work_dir: Option<&Path>,
+) -> AgentReplyReceipt {
     if let Some(comment_reply_id) = send_feishu_doc_comment_reply_if_applicable(
         client,
         provider,
@@ -583,10 +624,13 @@ pub(super) async fn send_manager_natural_reply_from_work_dir(
     )
     .await
     {
-        return comment_reply_id;
+        return AgentReplyReceipt {
+            message_id: comment_reply_id,
+            thread_id: None,
+        };
     }
     if provider.provider_type != ImProviderType::Feishu {
-        return send_agent_reply_from_work_dir(
+        return send_agent_reply_from_work_dir_with_receipt(
             client,
             provider,
             event,
@@ -597,7 +641,7 @@ pub(super) async fn send_manager_natural_reply_from_work_dir(
         .await;
     }
     let Some(feishu) = client.feishu() else {
-        return send_agent_reply_from_work_dir(
+        return send_agent_reply_from_work_dir_with_receipt(
             client,
             provider,
             event,
@@ -607,21 +651,24 @@ pub(super) async fn send_manager_natural_reply_from_work_dir(
         )
         .await;
     };
-    let reply_target = build_agent_reply_target(
+    let Some(reply_target) = build_agent_reply_target(
         provider,
         event,
         "__manager_reply__",
         "Manager Reply",
         "post",
-    )?;
+    ) else {
+        return AgentReplyReceipt::default();
+    };
     let text_to_send = reply_text.trim().to_string();
-    let mut sent_message_id = None;
+    let mut receipt = AgentReplyReceipt::default();
     if !text_to_send.is_empty() {
-        let thread_reply_msg_id = event_thread_reply_context(event).map(|(_, msg_id)| msg_id);
+        let thread_reply_msg_id =
+            resolve_event_thread_reply_target(provider, event).map(|t| t.reply_to_message_id);
         let fallback_root_id = thread_reply_msg_id
             .and_then(|msg_id| event_thread_reply_fallback_root_id(event, msg_id));
         let guide_message = "📄 回复内容较长（已超过飞书单条消息上限），已将完整 Markdown 作为文档 `reply.md` 发送，请点击上方附件查看完整内容。";
-        let (status, message_id, msg_type, error) = match feishu
+        let (status, message_id, thread_id, msg_type, error) = match feishu
             .send_post_markdown_or_file(
                 provider,
                 &reply_target,
@@ -639,6 +686,7 @@ pub(super) async fn send_manager_natural_reply_from_work_dir(
             Ok(delivery) => (
                 MessageStatus::Success,
                 delivery.primary_message_id().map(ToString::to_string),
+                delivery.primary_thread_id().map(ToString::to_string),
                 if delivery.delivered_as_file() {
                     "file"
                 } else {
@@ -646,9 +694,18 @@ pub(super) async fn send_manager_natural_reply_from_work_dir(
                 },
                 None,
             ),
-            Err(err) => (MessageStatus::Failed, None, "post", Some(err.to_string())),
+            Err(err) => (
+                MessageStatus::Failed,
+                None,
+                None,
+                "post",
+                Some(err.to_string()),
+            ),
         };
-        sent_message_id = message_id.clone();
+        receipt = AgentReplyReceipt {
+            message_id: message_id.clone(),
+            thread_id,
+        };
         let _ = message_log_store.add(ImMessageLog {
             id: uuid_short(),
             provider_id: provider.id.clone(),
@@ -668,7 +725,7 @@ pub(super) async fn send_manager_natural_reply_from_work_dir(
             reaction_added: None,
         });
     }
-    sent_message_id
+    receipt
 }
 
 pub(super) struct ExternalRunnerTerminalReply<'a> {
@@ -678,14 +735,14 @@ pub(super) struct ExternalRunnerTerminalReply<'a> {
     pub(super) work_dir: Option<&'a Path>,
 }
 
-pub(super) async fn send_external_runner_terminal_reply_from_work_dir(
+pub(super) async fn send_external_runner_terminal_reply_with_receipt(
     client: &ImProviderClient,
     provider: &ImProviderConfig,
     event: &ImEvent,
     terminal_reply: ExternalRunnerTerminalReply<'_>,
     message_log_store: &Arc<ImMessageLogStore>,
-) -> Option<String> {
-    send_agent_reply_with_title_and_base_dir(
+) -> AgentReplyReceipt {
+    send_agent_reply_with_title_and_base_dir_receipt(
         client,
         provider,
         event,
@@ -700,6 +757,25 @@ pub(super) async fn send_external_runner_terminal_reply_from_work_dir(
     .await
 }
 
+#[cfg(test)]
+pub(super) async fn send_external_runner_terminal_reply_from_work_dir(
+    client: &ImProviderClient,
+    provider: &ImProviderConfig,
+    event: &ImEvent,
+    terminal_reply: ExternalRunnerTerminalReply<'_>,
+    message_log_store: &Arc<ImMessageLogStore>,
+) -> Option<String> {
+    send_external_runner_terminal_reply_with_receipt(
+        client,
+        provider,
+        event,
+        terminal_reply,
+        message_log_store,
+    )
+    .await
+    .message_id
+}
+
 /// Send an agent reply card. The Feishu provider strips the root title before
 /// delivery, while other providers keep their existing card semantics.
 pub(super) async fn send_agent_reply_with_title(
@@ -710,7 +786,7 @@ pub(super) async fn send_agent_reply_with_title(
     message_log_store: &Arc<ImMessageLogStore>,
     title: Option<&str>,
 ) {
-    send_agent_reply_with_title_and_base_dir(
+    let _ = send_agent_reply_with_title_and_base_dir_receipt(
         client,
         provider,
         event,
@@ -731,7 +807,7 @@ pub(super) fn agent_reply_base_dir(
         .or_else(|| provider_agent_work_dir(provider))
 }
 
-async fn send_agent_reply_with_title_and_base_dir(
+async fn send_agent_reply_with_title_and_base_dir_receipt(
     client: &ImProviderClient,
     provider: &ImProviderConfig,
     event: &ImEvent,
@@ -739,7 +815,7 @@ async fn send_agent_reply_with_title_and_base_dir(
     message_log_store: &Arc<ImMessageLogStore>,
     work_dir: Option<&Path>,
     card_kind: AgentReplyCardKind<'_>,
-) -> Option<String> {
+) -> AgentReplyReceipt {
     if let Some(comment_reply_id) = send_feishu_doc_comment_reply_if_applicable(
         client,
         provider,
@@ -749,7 +825,10 @@ async fn send_agent_reply_with_title_and_base_dir(
     )
     .await
     {
-        return comment_reply_id;
+        return AgentReplyReceipt {
+            message_id: comment_reply_id,
+            thread_id: None,
+        };
     }
     let image_base_dir = agent_reply_base_dir(provider, work_dir);
     let reply_text_for_card = if let Some(feishu) = client.feishu() {
@@ -767,7 +846,7 @@ async fn send_agent_reply_with_title_and_base_dir(
         "interactive",
     ) else {
         error!("no reply target to send agent reply");
-        return None;
+        return AgentReplyReceipt::default();
     };
 
     let converted_text =
@@ -862,17 +941,22 @@ async fn send_agent_reply_with_title_and_base_dir(
                     event_id: Some(event.event_id.clone()),
                     reaction_added: None,
                 });
-                return res.message_id;
+                return AgentReplyReceipt {
+                    message_id: res.message_id,
+                    thread_id: res.thread_id,
+                };
             }
         }
     }
 
-    let thread_reply = event_thread_reply_context(event);
+    let thread_reply = resolve_event_thread_reply_target(provider, event);
     let reply_in_thread = thread_reply.is_some();
     let reply_to_message_id = match card_kind {
-        AgentReplyCardKind::ExternalRunnerTerminal(options) => options.progress_message_id,
+        AgentReplyCardKind::ExternalRunnerTerminal(options) => options
+            .progress_message_id
+            .or_else(|| thread_reply.map(|t| t.reply_to_message_id)),
         AgentReplyCardKind::Standard { .. } => thread_reply
-            .map(|(_, msg_id)| msg_id)
+            .map(|t| t.reply_to_message_id)
             .or(event.source.message_id.as_deref()),
     };
     let fallback_root_id =
@@ -901,6 +985,7 @@ async fn send_agent_reply_with_title_and_base_dir(
             Ok(()) => Ok(crate::im_gateway::types::SendResult {
                 message_id: Some(card_msg_id.to_string()),
                 request_id: None,
+                thread_id: None,
             }),
             Err(error) => {
                 debug!(
@@ -936,7 +1021,7 @@ async fn send_agent_reply_with_title_and_base_dir(
                 }
             }
             (Some(feishu), None) if reply_in_thread => {
-                match thread_reply.map(|(_, msg_id)| msg_id) {
+                match thread_reply.map(|t| t.reply_to_message_id) {
                     Some(message_id) => {
                         reply_feishu_card_preserving_header_in_thread_with_fallback(
                             &feishu, provider, event, message_id, card,
@@ -1002,9 +1087,14 @@ async fn send_agent_reply_with_title_and_base_dir(
         }
     }
 
-    let (status, message_id, error_msg) = match &send_result {
-        Ok(r) => (MessageStatus::Success, r.message_id.clone(), None),
-        Err(e) => (MessageStatus::Failed, None, Some(e.to_string())),
+    let (status, message_id, thread_id, error_msg) = match &send_result {
+        Ok(r) => (
+            MessageStatus::Success,
+            r.message_id.clone(),
+            r.thread_id.clone(),
+            None,
+        ),
+        Err(e) => (MessageStatus::Failed, None, None, Some(e.to_string())),
     };
     let log = ImMessageLog {
         id: uuid_short(),
@@ -1037,7 +1127,10 @@ async fn send_agent_reply_with_title_and_base_dir(
         Err(e) => error!(error = %e, "failed to send agent reply"),
     }
 
-    message_id
+    AgentReplyReceipt {
+        message_id,
+        thread_id,
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1070,6 +1163,7 @@ async fn send_feishu_reply_as_md_file(
     Ok(crate::im_gateway::types::SendResult {
         message_id: delivery.primary_message_id().map(ToString::to_string),
         request_id: None,
+        thread_id: delivery.primary_thread_id().map(ToString::to_string),
     })
 }
 
@@ -1350,14 +1444,14 @@ pub(super) async fn send_agent_reply_with_plan(
         }
     });
 
-    let thread_reply = event_thread_reply_context(event);
+    let thread_reply = resolve_event_thread_reply_target(provider, event);
     let send_result = send_reply_card_with_thread_fallback(
         client,
         provider,
         event,
         &reply_target,
         thread_reply
-            .map(|(_, msg_id)| msg_id)
+            .map(|t| t.reply_to_message_id)
             .or(event.source.message_id.as_deref()),
         thread_reply.is_some(),
         card,

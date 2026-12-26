@@ -1,6 +1,7 @@
 use super::{
-    super::*, fake_external_runner_override_command, fake_external_runner_workdir_command,
-    test_provider, EnvGuard,
+    super::*, fake_external_runner_codex_thread_command, fake_external_runner_override_command,
+    fake_external_runner_prompt_check_command, fake_external_runner_workdir_command, test_provider,
+    EnvGuard,
 };
 
 #[test]
@@ -287,6 +288,7 @@ pub(super) async fn schedule_agent_can_run_selected_external_runner_with_initial
         })
         .expect("add target");
 
+    let (prompt_executable, prompt_args) = fake_external_runner_prompt_check_command();
     let mut external_cli_config =
         crate::im_gateway::external_cli::ExternalCliGatewayConfig::default();
     external_cli_config.runners.insert(
@@ -296,11 +298,8 @@ pub(super) async fn schedule_agent_can_run_selected_external_runner_with_initial
             adapter: "mock".to_string(),
             instructions: None,
             adapter_config: crate::im_gateway::external_cli::ExternalCliAdapterConfig {
-                executable: Some("sh".to_string()),
-                args: vec![
-                    "-c".to_string(),
-                    "input=$(cat); if printf '%s' \"$input\" | grep -q INIT_MARKER && printf '%s' \"$input\" | grep -q TASK_MARKER; then printf '%s\n' '{\"type\":\"assistant_final\",\"content\":\"SCHEDULE_RUNNER_OK\"}'; else printf '%s\n' '{\"type\":\"assistant_final\",\"content\":\"SCHEDULE_RUNNER_MISSING_PROMPT\"}'; fi".to_string(),
-                ],
+                executable: Some(prompt_executable),
+                args: prompt_args,
                 ..Default::default()
             },
             inject_bifrost_tools: false,
@@ -663,6 +662,7 @@ pub(super) async fn schedule_agent_persists_codex_thread_id_for_next_run() {
         })
         .expect("add target");
 
+    let (thread_executable, thread_args) = fake_external_runner_codex_thread_command();
     let mut external_cli_config =
         crate::im_gateway::external_cli::ExternalCliGatewayConfig::default();
     external_cli_config.runners.insert(
@@ -672,11 +672,8 @@ pub(super) async fn schedule_agent_persists_codex_thread_id_for_next_run() {
             adapter: "codex".to_string(),
             instructions: None,
             adapter_config: crate::im_gateway::external_cli::ExternalCliAdapterConfig {
-                executable: Some("sh".to_string()),
-                args: vec![
-                    "-c".to_string(),
-                    "cat >/dev/null; printf '%s\n' '{\"type\":\"thread.started\",\"thread_id\":\"thread-schedule-1\"}' '{\"type\":\"assistant_final\",\"content\":\"THREAD_OK\"}'".to_string(),
-                ],
+                executable: Some(thread_executable),
+                args: thread_args,
                 ..Default::default()
             },
             inject_bifrost_tools: false,

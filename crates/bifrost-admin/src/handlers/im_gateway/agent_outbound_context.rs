@@ -209,20 +209,8 @@ fn render_im_agent_outbound_context_with_manager_for_platform(
         "Destination forms are --owner, --target <ALIAS>, Feishu --chat-id <ID>, or generic --receive-id-type <TYPE> --receive-id <ID>. For this turn, preserve the exact provider and generic destination above.".to_string(),
     ]);
 
-    let thread_reply_flags = event
-        .message
-        .as_ref()
-        .and_then(|m| m.thread_id.as_deref())
-        .map(str::trim)
-        .filter(|tid| !tid.is_empty())
-        .and_then(|_| {
-            event
-                .source
-                .message_id
-                .as_deref()
-                .or_else(|| event.message.as_ref().and_then(|m| m.root_id.as_deref()))
-                .and_then(safe_route_value)
-        })
+    let thread_reply_flags = resolve_event_thread_reply_target(provider, event)
+        .and_then(|target| safe_route_value(target.reply_to_message_id))
         .map(|reply_id| format!(" --reply-to '{reply_id}' --reply-in-thread"))
         .unwrap_or_default();
 
