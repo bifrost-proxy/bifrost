@@ -286,6 +286,7 @@ fn upgrade_behavior_executes_companion_and_runtime_ownership_branches() {
             update_desktop_app: false,
             require_desktop_app_update: false,
             restart_proxy: true,
+            defer_restart_for_app_install: false,
             expected_cli_port: None,
         },
     )

@@ -513,7 +513,9 @@ pub(super) fn prepare_desktop_package_before_cli_mutation(
     behavior: UpgradeBehavior,
     runtime_is_desktop_owned: bool,
 ) -> Result<Option<PreparedDesktopPackage>, BifrostError> {
-    if !runtime_is_desktop_owned || !behavior.update_desktop_app {
+    if (!runtime_is_desktop_owned && !behavior.require_desktop_app_update)
+        || !behavior.update_desktop_app
+    {
         return Ok(None);
     }
     let Some(app_path) = installed_desktop_app_path() else {

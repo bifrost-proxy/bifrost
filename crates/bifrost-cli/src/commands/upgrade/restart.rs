@@ -169,6 +169,8 @@ pub(super) fn maybe_restart_running_proxy(restart_executable: &Path) -> Result<(
         // "restarting"). Strip it so the restart spawns a fresh, properly detached
         // daemon and returns control here.
         .env_remove(crate::commands::start::DETACHED_DAEMON_CHILD_ENV)
+        .env_remove(crate::commands::start::DESKTOP_CORE_ENV)
+        .env_remove(crate::commands::start::DESKTOP_STARTUP_SESSION_ENV)
         .status()
         .map_err(BifrostError::Io)?;
 
@@ -474,7 +476,9 @@ fn schedule_windows_deferred_install_via_staged_binary(
         // so every inherited standard handle is detached from the caller.
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .env_remove(crate::commands::start::DETACHED_DAEMON_CHILD_ENV);
+        .env_remove(crate::commands::start::DETACHED_DAEMON_CHILD_ENV)
+        .env_remove(crate::commands::start::DESKTOP_CORE_ENV)
+        .env_remove(crate::commands::start::DESKTOP_STARTUP_SESSION_ENV);
 
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -1146,7 +1150,9 @@ try {
             // The helper relaunches bifrost with `start -d`; strip the detached-daemon
             // marker so the relaunched proxy detaches properly instead of running in
             // the foreground (see the unix restart path for the full rationale).
-            .env_remove(crate::commands::start::DETACHED_DAEMON_CHILD_ENV);
+            .env_remove(crate::commands::start::DETACHED_DAEMON_CHILD_ENV)
+            .env_remove(crate::commands::start::DESKTOP_CORE_ENV)
+            .env_remove(crate::commands::start::DESKTOP_STARTUP_SESSION_ENV);
 
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;

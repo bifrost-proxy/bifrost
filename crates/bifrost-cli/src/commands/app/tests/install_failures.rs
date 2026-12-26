@@ -923,3 +923,67 @@ fn app_upgrade_converges_stale_cli_when_desktop_is_already_at_target() {
     let failed_progress = bifrost_core::upgrade_progress::read_progress(&data_dir);
     assert_eq!(failed_progress.phase, UpgradePhase::Failed);
 }
+
+#[cfg(target_os = "macos")]
+#[test]
+fn rollback_deferred_cli_restart_restores_cli_when_desktop_is_not_at_target() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let app_path = temp.path().join("Bifrost.app");
+    fs::create_dir_all(app_path.join("Contents")).expect("app contents");
+    fs::write(
+        app_path.join("Contents/Info.plist"),
+        r#"<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict><key>CFBundleShortVersionString</key><string>0.0.217</string></dict></plist>"#,
+    )
+    .expect("write old plist");
+
+    let target = temp.path().join("bifrost");
+    let backup = target.with_extension("backup");
+    fs::write(&backup, "#!/bin/sh\necho 'bifrost 0.0.217'\n").expect("write old backup");
+    fs::write(&target, "#!/bin/sh\necho 'bifrost 0.0.218'\n").expect("write new cli");
+    fs::set_permissions(&backup, fs::Permissions::from_mode(0o755)).expect("chmod backup");
+    fs::set_permissions(&target, fs::Permissions::from_mode(0o755)).expect("chmod target");
+
+    let guard = DeferredCliRollbackGuard {
+        deferred: Some(DeferredAppManagedCliRestart::new_for_test(
+            target.clone(),
+            true,
+            true,
+        )),
+        install_path: &app_path,
+        target_version: "0.0.218",
+    };
+    drop(guard);
+    assert!(
+        fs::read_to_string(&target).unwrap().contains("0.0.217"),
+        "failed .app install must roll back CLI binary to avoid split CLI/Desktop state"
+    );
+    assert!(!backup.exists());
+
+    // Disarming the guard via take() commits without rolling back.
+    fs::write(&backup, "#!/bin/sh\necho 'bifrost 0.0.217'\n").expect("write old backup");
+    fs::write(&target, "#!/bin/sh\necho 'bifrost 0.0.218'\n").expect("write new cli");
+    let guard = DeferredCliRollbackGuard {
+        deferred: Some(DeferredAppManagedCliRestart::new_for_test(
+            target.clone(),
+            true,
+            false,
+        )),
+        install_path: &app_path,
+        target_version: "0.0.218",
+    };
+    let taken = guard.take().expect("taken deferred restart");
+    taken
+        .commit_and_restart_proxy()
+        .expect("commit without proxy restart succeeds");
+    assert!(fs::read_to_string(&target).unwrap().contains("0.0.218"));
+    assert!(!backup.exists());
+
+    // Exercise upgrade_cli_before_desktop_install for direct CLI source on current version.
+    let cli_deferred = upgrade_cli_before_desktop_install("cli", env!("CARGO_PKG_VERSION"))
+        .expect("direct CLI deferred upgrade on current version");
+    if let Some(deferred) = cli_deferred {
+        assert!(!deferred.has_backup_for_test());
+    }
+}

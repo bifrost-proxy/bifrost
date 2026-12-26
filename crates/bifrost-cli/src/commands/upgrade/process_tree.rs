@@ -153,30 +153,121 @@ fn extract_process_env_dirs(environ: &[std::ffi::OsString]) -> (Option<PathBuf>,
     (data_dir, runs_root)
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct AncestorRiskInspection {
+    pub(crate) risk: Option<SelfTerminationRisk>,
+    pub(crate) complete_chain: bool,
+    pub(crate) saw_unscoped_external_runner: bool,
+}
+
+pub(crate) fn resolve_self_termination_risk(
+    ancestry_snapshot: Option<(u32, &HashMap<u32, ProcessNode>)>,
+    target: &ProcessTreeTarget,
+    external_worker_env: bool,
+) -> Option<SelfTerminationRisk> {
+    resolve_self_termination_risk_with_root_policy(
+        ancestry_snapshot,
+        target,
+        external_worker_env,
+        cfg!(unix),
+    )
+}
+
+pub(crate) fn resolve_self_termination_risk_with_root_policy(
+    ancestry_snapshot: Option<(u32, &HashMap<u32, ProcessNode>)>,
+    target: &ProcessTreeTarget,
+    external_worker_env: bool,
+    require_root_termination: bool,
+) -> Option<SelfTerminationRisk> {
+    let Some((self_pid, snapshot)) = ancestry_snapshot else {
+        return external_worker_env.then_some(SelfTerminationRisk::ExternalWorkerEnv);
+    };
+
+    let inspection = inspect_ancestor_self_termination_risk(
+        self_pid,
+        snapshot,
+        target,
+        require_root_termination,
+    );
+    if let Some(risk) = inspection.risk {
+        return Some(risk);
+    }
+
+    if !external_worker_env {
+        return None;
+    }
+
+    // Only ignore a stale BIFROST_EXTERNAL_CLI_WORKER marker when all three
+    // safety preconditions hold simultaneously:
+    // 1. A complete OS ancestry snapshot was collected (not failed, cyclic, or
+    //    truncated).
+    // 2. The ancestry chain contains no target Bifrost core, auxiliary-worker,
+    //    external-runner-worker (including unscoped non-foreign workers), or
+    //    target Desktop process.
+    // 3. No live target Bifrost runtime exists in target data_dir.
+    if inspection.complete_chain
+        && !inspection.saw_unscoped_external_runner
+        && !target.has_live_target_runtime
+    {
+        return None;
+    }
+
+    Some(SelfTerminationRisk::ExternalWorkerEnv)
+}
+
+#[cfg(test)]
 pub(crate) fn detect_ancestor_self_termination_risk(
     self_pid: u32,
     processes: &HashMap<u32, ProcessNode>,
     target: &ProcessTreeTarget,
 ) -> Option<SelfTerminationRisk> {
+    inspect_ancestor_self_termination_risk(self_pid, processes, target, cfg!(unix)).risk
+}
+
+fn inspect_ancestor_self_termination_risk(
+    self_pid: u32,
+    processes: &HashMap<u32, ProcessNode>,
+    target: &ProcessTreeTarget,
+    require_root_termination: bool,
+) -> AncestorRiskInspection {
+    let Some(self_node) = processes.get(&self_pid) else {
+        return AncestorRiskInspection {
+            risk: None,
+            complete_chain: false,
+            saw_unscoped_external_runner: false,
+        };
+    };
+
     let mut visited = HashSet::new();
     visited.insert(self_pid);
-    let mut cursor = processes.get(&self_pid).and_then(|node| node.parent_pid);
+    let mut cursor = self_node.parent_pid;
     let mut unscoped_external_runner_pid: Option<u32> = None;
     let mut saw_foreign_bifrost_scope = false;
+    let mut complete_chain = false;
 
     for _ in 0..MAX_ANCESTOR_WALK_DEPTH {
         let Some(pid) = cursor else {
+            complete_chain = true;
             break;
         };
-        if pid == 0 || !visited.insert(pid) {
+        if pid == 0 {
+            complete_chain = true;
+            break;
+        }
+        if !visited.insert(pid) {
             break;
         }
         let Some(node) = processes.get(&pid) else {
+            complete_chain = !require_root_termination;
             break;
         };
 
         if target.target_core_pids.contains(&node.pid) {
-            return Some(SelfTerminationRisk::TargetCoreAncestor { pid: node.pid });
+            return AncestorRiskInspection {
+                risk: Some(SelfTerminationRisk::TargetCoreAncestor { pid: node.pid }),
+                complete_chain: false,
+                saw_unscoped_external_runner: false,
+            };
         }
 
         if let (Some(app_path), Some(exe)) = (
@@ -184,21 +275,29 @@ pub(crate) fn detect_ancestor_self_termination_risk(
             node.exe.as_deref(),
         ) {
             if exe_belongs_to_desktop_app(exe, app_path) {
-                return Some(SelfTerminationRisk::TargetDesktopAncestor {
-                    pid: node.pid,
-                    exe: exe.to_path_buf(),
-                });
+                return AncestorRiskInspection {
+                    risk: Some(SelfTerminationRisk::TargetDesktopAncestor {
+                        pid: node.pid,
+                        exe: exe.to_path_buf(),
+                    }),
+                    complete_chain: false,
+                    saw_unscoped_external_runner: false,
+                };
             }
         }
 
         if let Some(aux) = parse_auxiliary_worker_invocation(&node.cmd, node.exe.as_deref()) {
             let scoped_dir = aux.data_dir.as_deref().or(node.env_data_dir.as_deref());
             if matches_target_data_dir(scoped_dir, target) {
-                return Some(SelfTerminationRisk::AuxiliaryWorkerAncestor {
-                    pid: node.pid,
-                    kind: aux.kind,
-                    admin_port: aux.admin_port,
-                });
+                return AncestorRiskInspection {
+                    risk: Some(SelfTerminationRisk::AuxiliaryWorkerAncestor {
+                        pid: node.pid,
+                        kind: aux.kind,
+                        admin_port: aux.admin_port,
+                    }),
+                    complete_chain: false,
+                    saw_unscoped_external_runner: false,
+                };
             }
             saw_foreign_bifrost_scope = true;
         }
@@ -206,9 +305,13 @@ pub(crate) fn detect_ancestor_self_termination_risk(
         if is_external_runner_worker_invocation(&node.cmd, node.exe.as_deref()) {
             if let Some(runs_root) = node.env_runs_root.as_deref() {
                 if path_is_within_dir(runs_root, &target.data_dir) {
-                    return Some(SelfTerminationRisk::ExternalRunnerWorkerAncestor {
-                        pid: node.pid,
-                    });
+                    return AncestorRiskInspection {
+                        risk: Some(SelfTerminationRisk::ExternalRunnerWorkerAncestor {
+                            pid: node.pid,
+                        }),
+                        complete_chain: false,
+                        saw_unscoped_external_runner: false,
+                    };
                 }
                 saw_foreign_bifrost_scope = true;
             } else if let Some(scoped_dir) = extract_flag_value(&node.cmd, "--data-dir")
@@ -216,9 +319,13 @@ pub(crate) fn detect_ancestor_self_termination_risk(
                 .or_else(|| node.env_data_dir.clone())
             {
                 if paths_equivalent(&scoped_dir, &target.data_dir) {
-                    return Some(SelfTerminationRisk::ExternalRunnerWorkerAncestor {
-                        pid: node.pid,
-                    });
+                    return AncestorRiskInspection {
+                        risk: Some(SelfTerminationRisk::ExternalRunnerWorkerAncestor {
+                            pid: node.pid,
+                        }),
+                        complete_chain: false,
+                        saw_unscoped_external_runner: false,
+                    };
                 }
                 saw_foreign_bifrost_scope = true;
             } else if unscoped_external_runner_pid.is_none() {
@@ -228,6 +335,9 @@ pub(crate) fn detect_ancestor_self_termination_risk(
 
         cursor = node.parent_pid;
     }
+
+    let saw_unscoped_external_runner =
+        unscoped_external_runner_pid.is_some() && !saw_foreign_bifrost_scope;
 
     // Fallback for an orphaned/reparented external-runner-worker whose
     // environment could not be read: only flag when targeting the default data
@@ -240,11 +350,19 @@ pub(crate) fn detect_ancestor_self_termination_risk(
                 .as_deref()
                 .is_some_and(|default_dir| paths_equivalent(default_dir, &target.data_dir))
         {
-            return Some(SelfTerminationRisk::ExternalRunnerWorkerAncestor { pid });
+            return AncestorRiskInspection {
+                risk: Some(SelfTerminationRisk::ExternalRunnerWorkerAncestor { pid }),
+                complete_chain,
+                saw_unscoped_external_runner,
+            };
         }
     }
 
-    None
+    AncestorRiskInspection {
+        risk: None,
+        complete_chain,
+        saw_unscoped_external_runner,
+    }
 }
 
 fn matches_target_data_dir(scoped_dir: Option<&Path>, target: &ProcessTreeTarget) -> bool {
@@ -825,6 +943,22 @@ mod tests {
             collect_current_ancestry_snapshot().expect("collect live ancestry");
         assert_eq!(self_pid, std::process::id());
         assert!(snapshot.contains_key(&self_pid));
+        let inspection = inspect_ancestor_self_termination_risk(
+            self_pid,
+            &snapshot,
+            &ProcessTreeTarget {
+                data_dir: PathBuf::from("/tmp/bifrost-live-snapshot-check"),
+                default_data_dir: None,
+                target_core_pids: vec![],
+                target_desktop_app_path: None,
+                has_live_target_runtime: false,
+            },
+            cfg!(unix),
+        );
+        assert!(
+            inspection.complete_chain,
+            "live OS ancestry snapshot should terminate cleanly at root"
+        );
     }
 
     #[test]
@@ -917,5 +1051,210 @@ mod tests {
         assert!(SelfTerminationRisk::ExternalRunnerWorkerAncestor { pid: 8 }
             .describe()
             .contains("PID 8"));
+    }
+
+    #[test]
+    fn resolve_self_termination_risk_ignores_stale_worker_env_only_when_all_three_safety_preconditions_hold(
+    ) {
+        let offline_target = ProcessTreeTarget {
+            data_dir: PathBuf::from("/Users/u/.bifrost"),
+            default_data_dir: Some(PathBuf::from("/Users/u/.bifrost")),
+            target_core_pids: vec![],
+            target_desktop_app_path: Some(PathBuf::from("/Applications/Bifrost.app")),
+            has_live_target_runtime: false,
+        };
+        let live_target = ProcessTreeTarget {
+            has_live_target_runtime: true,
+            ..offline_target.clone()
+        };
+
+        let clean_detached_tree = map(vec![
+            node(1, None, Some("/sbin/launchd"), &["launchd"]),
+            node(10, Some(1), Some("/usr/bin/python3"), &["python3"]),
+            node(
+                20,
+                Some(10),
+                Some("/usr/local/bin/bifrost"),
+                &["bifrost", "upgrade"],
+            ),
+        ]);
+
+        // 1. All 3 preconditions met: complete snapshot + no Bifrost ancestor + no live runtime
+        //    => stale BIFROST_EXTERNAL_CLI_WORKER marker is safely ignored.
+        assert_eq!(
+            resolve_self_termination_risk(Some((20, &clean_detached_tree)), &offline_target, true),
+            None
+        );
+
+        // 2. Live target runtime present => MUST still delegate via ExternalWorkerEnv.
+        assert_eq!(
+            resolve_self_termination_risk(Some((20, &clean_detached_tree)), &live_target, true),
+            Some(SelfTerminationRisk::ExternalWorkerEnv)
+        );
+
+        // 3. Snapshot collection failed (None) => fail-closed when env marker is set,
+        //    and None when env marker is unset.
+        assert_eq!(
+            resolve_self_termination_risk(None, &offline_target, true),
+            Some(SelfTerminationRisk::ExternalWorkerEnv)
+        );
+        assert_eq!(
+            resolve_self_termination_risk(None, &offline_target, false),
+            None
+        );
+
+        // 4. Incomplete snapshots (missing self, missing parent on Unix, cycle, depth overflow)
+        //    => MUST fail closed even when target runtime is offline.
+        let empty_tree = HashMap::new();
+        assert_eq!(
+            resolve_self_termination_risk_with_root_policy(
+                Some((20, &empty_tree)),
+                &offline_target,
+                true,
+                true,
+            ),
+            Some(SelfTerminationRisk::ExternalWorkerEnv)
+        );
+
+        let missing_parent_tree = map(vec![
+            node(10, Some(999), Some("/bin/sh"), &["sh"]),
+            node(
+                20,
+                Some(10),
+                Some("/usr/local/bin/bifrost"),
+                &["bifrost", "upgrade"],
+            ),
+        ]);
+        assert_eq!(
+            resolve_self_termination_risk_with_root_policy(
+                Some((20, &missing_parent_tree)),
+                &offline_target,
+                true,
+                true,
+            ),
+            Some(SelfTerminationRisk::ExternalWorkerEnv)
+        );
+        // On Windows (require_root_termination = false), an exited parent PID is normal
+        // for detached processes and still safely allows offline upgrade.
+        assert_eq!(
+            resolve_self_termination_risk_with_root_policy(
+                Some((20, &missing_parent_tree)),
+                &offline_target,
+                true,
+                false,
+            ),
+            None
+        );
+
+        let cyclic_tree = map(vec![
+            node(10, Some(20), Some("/bin/sh"), &["sh"]),
+            node(20, Some(10), Some("/bin/sh"), &["sh"]),
+        ]);
+        assert_eq!(
+            resolve_self_termination_risk_with_root_policy(
+                Some((20, &cyclic_tree)),
+                &offline_target,
+                true,
+                true,
+            ),
+            Some(SelfTerminationRisk::ExternalWorkerEnv)
+        );
+
+        let mut deep_nodes = Vec::new();
+        for pid in 1..=(MAX_ANCESTOR_WALK_DEPTH as u32 + 5) {
+            deep_nodes.push(node(pid + 1, Some(pid), Some("/bin/sh"), &["sh"]));
+        }
+        deep_nodes.push(node(1, None, Some("/sbin/launchd"), &["launchd"]));
+        let deep_tree = map(deep_nodes);
+        assert_eq!(
+            resolve_self_termination_risk_with_root_policy(
+                Some((MAX_ANCESTOR_WALK_DEPTH as u32 + 6, &deep_tree)),
+                &offline_target,
+                true,
+                true,
+            ),
+            Some(SelfTerminationRisk::ExternalWorkerEnv)
+        );
+
+        // 5. Active Bifrost ancestors MUST still be blocked even when target core is offline.
+        let desktop_ancestor_tree = map(vec![
+            node(1, None, Some("/sbin/launchd"), &["launchd"]),
+            node(
+                50,
+                Some(1),
+                Some("/Applications/Bifrost.app/Contents/MacOS/bifrost-desktop"),
+                &["bifrost-desktop"],
+            ),
+            node(
+                60,
+                Some(50),
+                Some("/usr/local/bin/bifrost"),
+                &["bifrost", "upgrade"],
+            ),
+        ]);
+        assert!(matches!(
+            resolve_self_termination_risk(
+                Some((60, &desktop_ancestor_tree)),
+                &offline_target,
+                true,
+            ),
+            Some(SelfTerminationRisk::TargetDesktopAncestor { pid: 50, .. })
+        ));
+
+        let unscoped_worker_tree = map(vec![
+            node(1, None, Some("/sbin/launchd"), &["launchd"]),
+            node(
+                70,
+                Some(1),
+                Some("/usr/local/bin/bifrost"),
+                &["bifrost", "agent", "external-runner-worker"],
+            ),
+            node(
+                80,
+                Some(70),
+                Some("/usr/local/bin/bifrost"),
+                &["bifrost", "upgrade"],
+            ),
+        ]);
+        assert_eq!(
+            resolve_self_termination_risk(Some((80, &unscoped_worker_tree)), &offline_target, true,),
+            Some(SelfTerminationRisk::ExternalWorkerEnv)
+        );
+
+        // 6. Foreign worker ancestor targeting a different data_dir does not block
+        //    offline upgrade of an unrelated data_dir.
+        let mut foreign_worker = node(
+            90,
+            Some(1),
+            Some("/usr/local/bin/bifrost"),
+            &["bifrost", "agent", "external-runner-worker"],
+        );
+        foreign_worker.env_runs_root = Some(PathBuf::from("/tmp/other-bifrost/im-gateway/runs"));
+        let foreign_worker_tree = map(vec![
+            node(1, None, Some("/sbin/launchd"), &["launchd"]),
+            foreign_worker,
+            node(
+                91,
+                Some(90),
+                Some("/usr/local/bin/bifrost"),
+                &["bifrost", "upgrade"],
+            ),
+        ]);
+        assert_eq!(
+            resolve_self_termination_risk(Some((91, &foreign_worker_tree)), &offline_target, true,),
+            None
+        );
+
+        // Zero parent PID terminates cleanly as root.
+        let zero_parent_tree = map(vec![node(10, Some(0), Some("/bin/sh"), &["sh"])]);
+        assert_eq!(
+            resolve_self_termination_risk_with_root_policy(
+                Some((10, &zero_parent_tree)),
+                &offline_target,
+                true,
+                true,
+            ),
+            None
+        );
     }
 }

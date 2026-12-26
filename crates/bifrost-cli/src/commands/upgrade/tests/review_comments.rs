@@ -310,6 +310,11 @@ fn cli_restart_stops_live_process_and_strips_detached_marker() {
     std::env::set_var("BIFROST_DATA_DIR", temp.path());
     ConfigManager::new(temp.path().to_path_buf()).expect("initialize running proxy config");
     std::env::set_var(crate::commands::start::DETACHED_DAEMON_CHILD_ENV, "1");
+    std::env::set_var(crate::commands::start::DESKTOP_CORE_ENV, "1");
+    std::env::set_var(
+        crate::commands::start::DESKTOP_STARTUP_SESSION_ENV,
+        "stale-session",
+    );
 
     let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("reserve restart port");
     let port = listener.local_addr().expect("restart port").port();
@@ -344,7 +349,7 @@ fn cli_restart_stops_live_process_and_strips_detached_marker() {
     let restart = temp.path().join("restart-success");
     std::fs::write(
         &restart,
-        "#!/bin/sh\n[ -z \"$BIFROST_DETACHED_DAEMON_CHILD\" ] || exit 9\nexit 0\n",
+        "#!/bin/sh\n[ -z \"$BIFROST_DETACHED_DAEMON_CHILD\" ] || exit 9\n[ -z \"$BIFROST_DESKTOP_CORE\" ] || exit 10\n[ -z \"$BIFROST_DESKTOP_STARTUP_SESSION_ID\" ] || exit 11\nexit 0\n",
     )
     .expect("write restart helper");
     std::fs::set_permissions(&restart, std::fs::Permissions::from_mode(0o755))

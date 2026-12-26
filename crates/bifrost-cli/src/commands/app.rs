@@ -20,9 +20,10 @@ use crate::cli::AppCommands;
 
 use super::update_check::get_latest_version_fresh_with_diagnostics;
 use super::upgrade::{
-    download_progress_line, handle_app_managed_upgrade, DESKTOP_MANAGED_DEFERRED_STATUS_ENV,
-    DESKTOP_MANAGED_SKIP_APP_ENV, DESKTOP_MANAGED_SKIP_RESTART_ENV, DESKTOP_MANAGED_TARGET_ENV,
-    DESKTOP_UPGRADE_HANDOFF_ENV,
+    download_progress_line, handle_app_managed_upgrade,
+    handle_app_managed_upgrade_before_desktop_install, DeferredAppManagedCliRestart,
+    DESKTOP_MANAGED_DEFERRED_STATUS_ENV, DESKTOP_MANAGED_SKIP_APP_ENV,
+    DESKTOP_MANAGED_SKIP_RESTART_ENV, DESKTOP_MANAGED_TARGET_ENV, DESKTOP_UPGRADE_HANDOFF_ENV,
 };
 #[cfg(test)]
 use super::upgrade_background::{PARENT_UPGRADE_LOCK_OWNER_PID_ENV, PARENT_UPGRADE_LOCK_TOKEN_ENV};
@@ -330,11 +331,19 @@ fn install_or_upgrade_app(request: AppInstallRequest) -> Result<(), BifrostError
         }
     };
 
-    if include_cli {
-        upgrade_cli_if_present(&progress_source, &target_version).inspect_err(|error| {
-            write_app_failed_progress(&target_version, &progress_source, error);
-        })?;
-    }
+    let deferred_cli_guard = DeferredCliRollbackGuard {
+        deferred: if include_cli {
+            upgrade_cli_before_desktop_install(&progress_source, &target_version).inspect_err(
+                |error| {
+                    write_app_failed_progress(&target_version, &progress_source, error);
+                },
+            )?
+        } else {
+            None
+        },
+        install_path: &install_path,
+        target_version: &target_version,
+    };
 
     let desktop_running_before_install = super::upgrade::desktop_app_is_running(&install_path);
     let owned_relaunch_marker = if should_shutdown_running_desktop_before_install(
@@ -419,6 +428,15 @@ fn install_or_upgrade_app(request: AppInstallRequest) -> Result<(), BifrostError
     )?;
     println!("{}", "✓ Desktop app installed successfully.".bright_green());
 
+    if let Some(deferred) = deferred_cli_guard.take() {
+        deferred.commit_and_restart_proxy().inspect_err(|error| {
+            if let Some(payload) = owned_relaunch_marker.as_deref() {
+                super::upgrade::cleanup_relaunch_marker_if_unchanged(&data_dir, payload);
+            }
+            write_app_failed_progress(&target_version, &progress_source, error);
+        })?;
+    }
+
     write_app_progress(
         UpgradePhase::Restarting,
         if desktop_handoff_managed {
@@ -483,6 +501,44 @@ fn install_or_upgrade_app(request: AppInstallRequest) -> Result<(), BifrostError
     );
     println!("{}", "✓ Desktop app is up to date.".bright_green().bold());
     Ok(())
+}
+
+struct DeferredCliRollbackGuard<'a> {
+    deferred: Option<DeferredAppManagedCliRestart>,
+    install_path: &'a Path,
+    target_version: &'a str,
+}
+
+impl DeferredCliRollbackGuard<'_> {
+    fn take(mut self) -> Option<DeferredAppManagedCliRestart> {
+        self.deferred.take()
+    }
+}
+
+impl Drop for DeferredCliRollbackGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(deferred) = self.deferred.take() {
+            deferred.rollback_after_desktop_failure(installed_desktop_app_is_target_version(
+                self.install_path,
+                self.target_version,
+            ));
+        }
+    }
+}
+
+fn upgrade_cli_before_desktop_install(
+    progress_source: &str,
+    target_version: &str,
+) -> Result<Option<DeferredAppManagedCliRestart>, BifrostError> {
+    if progress_source != "desktop" {
+        println!(
+            "{}",
+            "Checking CLI install before desktop app install...".bright_cyan()
+        );
+        return handle_app_managed_upgrade_before_desktop_install(target_version.to_string());
+    }
+    upgrade_cli_if_present(progress_source, target_version)?;
+    Ok(None)
 }
 
 fn upgrade_cli_if_present(progress_source: &str, target_version: &str) -> Result<(), BifrostError> {

@@ -26,6 +26,8 @@ fn worker_command(exe: &Path, role: &str, opts: &RestartOptions) -> Command {
     command
         .arg0(role)
         .arg("restart")
+        .env_remove(crate::commands::start::DESKTOP_CORE_ENV)
+        .env_remove(crate::commands::start::DESKTOP_STARTUP_SESSION_ENV)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
@@ -153,10 +155,14 @@ fn replacement_command(
     let port = start_args.port;
     let mut command = Command::new(&argv[0]);
     crate::process::apply_preserved_runtime_env(&mut command, preserved_env);
-    command.args(&argv[1..]).env(
-        "BIFROST_SYSTEM_PROXY_INTENT_REVISION_INTERNAL",
-        revision.to_string(),
-    );
+    command
+        .args(&argv[1..])
+        .env_remove(crate::commands::start::DESKTOP_CORE_ENV)
+        .env_remove(crate::commands::start::DESKTOP_STARTUP_SESSION_ENV)
+        .env(
+            "BIFROST_SYSTEM_PROXY_INTENT_REVISION_INTERNAL",
+            revision.to_string(),
+        );
     Ok((
         command,
         host.unwrap_or(parsed.host),
@@ -242,6 +248,12 @@ mod tests {
                 "--force"
             ]
         );
+        assert!(command.get_envs().any(|(key, val)| {
+            key == OsStr::new(crate::commands::start::DESKTOP_CORE_ENV) && val.is_none()
+        }));
+        assert!(command.get_envs().any(|(key, val)| {
+            key == OsStr::new(crate::commands::start::DESKTOP_STARTUP_SESSION_ENV) && val.is_none()
+        }));
         assert_eq!(
             command.spawn().unwrap_err().kind(),
             std::io::ErrorKind::NotFound
@@ -286,6 +298,12 @@ mod tests {
             .get_envs()
             .any(|(key, val)| key == "BIFROST_HYSTERIA2_LISTEN"
                 && val == Some(OsStr::new("0.0.0.0:8445"))));
+        assert!(cmd.get_envs().any(|(key, val)| {
+            key == OsStr::new(crate::commands::start::DESKTOP_CORE_ENV) && val.is_none()
+        }));
+        assert!(cmd.get_envs().any(|(key, val)| {
+            key == OsStr::new(crate::commands::start::DESKTOP_STARTUP_SESSION_ENV) && val.is_none()
+        }));
         argv.extend(["--host".into(), "127.0.0.1".into()]);
         assert_eq!(
             replacement_command(&argv, 1, &empty).unwrap().1,

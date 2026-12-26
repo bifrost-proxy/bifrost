@@ -655,6 +655,8 @@ fn run_orphan_work_with_proxy_snapshot(
     #[cfg(not(target_os = "macos"))]
     {
         crate::process::apply_preserved_runtime_env_to_current_process(&preserved_env);
+        std::env::remove_var(super::start::DESKTOP_CORE_ENV);
+        std::env::remove_var(super::start::DESKTOP_STARTUP_SESSION_ENV);
         std::env::set_var(
             "BIFROST_SYSTEM_PROXY_INTENT_REVISION_INTERNAL",
             system_proxy_intent_revision.to_string(),

@@ -4255,6 +4255,8 @@ fn spawn_start(
 fn configure_service_start_environment(command: &mut Command, data_dir: &str) {
     command
         .env_remove(EXTERNAL_CLI_WORKER_ENV)
+        .env_remove(crate::commands::start::DESKTOP_CORE_ENV)
+        .env_remove(crate::commands::start::DESKTOP_STARTUP_SESSION_ENV)
         .env("BIFROST_DATA_DIR", data_dir);
 }
 
@@ -4558,6 +4560,8 @@ fn spawn_self_update(bin: &Path, data_dir: &str, target_version: &str) -> bool {
     cmd.env("BIFROST_DATA_DIR", data_dir)
         .env("BIFROST_SYNC_DISABLE_AUTO_LOGIN_PROMPT", "1")
         .env_remove(EXTERNAL_CLI_WORKER_ENV)
+        .env_remove(crate::commands::start::DESKTOP_CORE_ENV)
+        .env_remove(crate::commands::start::DESKTOP_STARTUP_SESSION_ENV)
         .args([
             "self-update",
             "--target",
