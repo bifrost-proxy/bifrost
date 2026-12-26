@@ -2218,6 +2218,7 @@ mod tests {
             EventLoopOptions {
                 send_online_notification: false,
                 manager_context: Some(mctx.clone()),
+                owner_approval: None,
             },
         ));
         tx.send(p2p_enter_evt).unwrap();
@@ -2660,6 +2661,7 @@ mod tests {
             EventLoopOptions {
                 send_online_notification: false,
                 manager_context: None,
+                owner_approval: None,
             },
         ));
 

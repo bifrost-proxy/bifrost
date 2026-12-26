@@ -228,6 +228,7 @@ async fn spawn_app_server(spec: &CommandSpec) -> std::io::Result<tokio::process:
     spawn_app_server_with_retry(|| command.spawn()).await
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub(super) async fn run_command(
     run_id: &str,
     session_key: Option<&str>,
@@ -235,6 +236,27 @@ pub(super) async fn run_command(
     prompt: String,
     stop_marker_path: PathBuf,
     progress_tx: Option<mpsc::Sender<ExternalCliProgressEvent>>,
+) -> Result<CommandOutput, String> {
+    run_command_with_approval(
+        run_id,
+        session_key,
+        request,
+        prompt,
+        stop_marker_path,
+        progress_tx,
+        None,
+    )
+    .await
+}
+
+pub(super) async fn run_command_with_approval(
+    run_id: &str,
+    session_key: Option<&str>,
+    request: &ExternalCliRunRequest,
+    prompt: String,
+    stop_marker_path: PathBuf,
+    progress_tx: Option<mpsc::Sender<ExternalCliProgressEvent>>,
+    approval_handler: Option<app_server_approval::AppServerApprovalHandler>,
 ) -> Result<CommandOutput, String> {
     let (stdout_path, stderr_path) = external_cli_log_paths(&stop_marker_path);
     validate_app_server_transport(request)?;
@@ -455,8 +477,14 @@ pub(super) async fn run_command(
     let mut turn_has_side_effects = false;
     let mut stop_request_id = None::<u64>;
     let mut stop_deadline = None::<std::pin::Pin<Box<tokio::time::Sleep>>>;
+    let effective_approval_handler =
+        app_server_approval::resolve_effective_approval_handler(request, approval_handler);
     let mut pending_user_input = None::<PendingAppServerUserInput>;
     let mut user_input_deadline = None::<std::pin::Pin<Box<tokio::time::Sleep>>>;
+    let mut pending_approval = None::<(
+        serde_json::Value,
+        oneshot::Receiver<app_server_approval::AppServerApprovalDecision>,
+    )>;
 
     while !terminal {
         tokio::select! {
@@ -472,6 +500,31 @@ pub(super) async fn run_command(
                     frame.get("method").and_then(serde_json::Value::as_str),
                     frame.get("id").filter(|id| !id.is_null()),
                 ) {
+                    if app_server_approval::is_app_server_approval_method(method) {
+                        if let Some(handler) = effective_approval_handler.as_ref() {
+                            if let Some((prev_id, _)) = pending_approval.take() {
+                                let decline = app_server_approval::build_approval_jsonrpc_response(
+                                    &prev_id,
+                                    app_server_approval::AppServerApprovalDecision::Decline,
+                                );
+                                let _ = write_jsonrpc_frame(&mut stdin, &decline).await;
+                            }
+                            let approval_req =
+                                app_server_approval::extract_approval_request_from_frame(
+                                    method,
+                                    &frame,
+                                    request.work_dir.as_deref(),
+                                );
+                            let handler = std::sync::Arc::clone(handler);
+                            let (tx, rx) = oneshot::channel();
+                            tokio::spawn(async move {
+                                let decision = (handler)(approval_req).await;
+                                let _ = tx.send(decision);
+                            });
+                            pending_approval = Some((req_id.clone(), rx));
+                            continue;
+                        }
+                    }
                     if method == "item/tool/requestUserInput" {
                         if let (Some(tx), Some(prompt)) = (
                             progress_tx.as_ref(),
@@ -825,6 +878,39 @@ pub(super) async fn run_command(
                             Some(thread_id.clone()),
                             error,
                         ));
+                    }
+                }
+            }
+            approval_result = async {
+                match pending_approval.as_mut() {
+                    Some((_, rx)) => rx.await,
+                    None => std::future::pending().await,
+                }
+            }, if pending_approval.is_some() => {
+                if let Some((req_id, _)) = pending_approval.take() {
+                    let decision = approval_result
+                        .unwrap_or(app_server_approval::AppServerApprovalDecision::Decline);
+                    let response =
+                        app_server_approval::build_approval_jsonrpc_response(&req_id, decision);
+                    if let Err(error) = write_jsonrpc_frame(&mut stdin, &response).await {
+                        tracing::warn!(
+                            request_id = %req_id,
+                            error = %error,
+                            "failed to write app-server approval decision frame"
+                        );
+                    }
+                    if decision == app_server_approval::AppServerApprovalDecision::DeclineAndStop {
+                        const OWNER_STOP_REQUEST_ID: u64 = 97;
+                        let _ = send_jsonrpc_request(
+                            &mut stdin,
+                            OWNER_STOP_REQUEST_ID,
+                            "turn/interrupt",
+                            serde_json::json!({"threadId": thread_id, "turnId": turn_id}),
+                        )
+                        .await;
+                        status = ExternalCliRunStatus::Stopped;
+                        exit_code = None;
+                        terminal = true;
                     }
                 }
             }

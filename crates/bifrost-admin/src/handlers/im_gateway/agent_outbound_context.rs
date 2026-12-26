@@ -272,6 +272,7 @@ fn render_im_agent_outbound_context_with_manager(
     {
         lines.push(manager_block.to_string());
     }
+    lines.push(crate::im_gateway::owner_auth::render_trusted_caller_context(provider, event));
     lines.extend([
         "After a send, inspect bundle status, every receipt, warnings/errors, and all failed items in partial_success. On failure, preserve the route, report the exact error, and never claim success.".to_string(),
         "[End Bifrost IM Outbound Context]".to_string(),
@@ -364,6 +365,7 @@ mod tests {
             app_id: Some("cli_test_bot".to_string()),
             secret_ref: Some("env:NEVER_RENDER_THIS_SECRET".to_string()),
             owner_open_id: Some("owner-open-id".to_string()),
+            owner_auth_enabled: true,
             event_connection_enabled: false,
             event_types: Vec::new(),
             agent_config: None,

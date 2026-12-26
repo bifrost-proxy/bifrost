@@ -298,6 +298,7 @@ async fn worker_progress_card_helpers_handle_guards_sync_and_answer_rollover() {
         app_id: None,
         secret_ref: None,
         owner_open_id: None,
+        owner_auth_enabled: true,
         event_connection_enabled: false,
         event_types: Vec::new(),
         agent_config: None,

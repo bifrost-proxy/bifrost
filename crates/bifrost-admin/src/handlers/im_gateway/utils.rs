@@ -606,6 +606,7 @@ pub(super) fn sanitize_provider(provider: &ImProviderConfig) -> serde_json::Valu
         "app_id": provider.app_id,
         "secret_configured": provider.secret_ref.is_some(),
         "owner_open_id": provider.owner_open_id,
+        "owner_auth_enabled": provider.owner_auth_enabled,
         "event_connection_enabled": provider.event_connection_enabled,
         "event_types": provider.event_types,
         "agent_config": provider.agent_config,
@@ -677,6 +678,9 @@ pub(super) fn apply_provider_patch(provider: &mut ImProviderConfig, patch: &serd
     }
     if let Some(owner) = patch.get("owner_open_id").and_then(|v| v.as_str()) {
         provider.owner_open_id = Some(owner.to_string());
+    }
+    if let Some(owner_auth_enabled) = patch.get("owner_auth_enabled").and_then(|v| v.as_bool()) {
+        provider.owner_auth_enabled = owner_auth_enabled;
     }
     if let Some(agent_config_value) = patch.get("agent_config") {
         if agent_config_value.is_null() {

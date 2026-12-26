@@ -570,6 +570,7 @@ mod weixin_companion_tests {
             event_store: &service.event_store,
             group_context_store: &service.group_context_store,
             manager_context: None,
+            owner_approval: None,
         };
 
         let deferred = coalesce_weixin_companion_events(&mut ctx, &mut input).await;
@@ -624,6 +625,7 @@ mod weixin_companion_tests {
                 event_store: &service.event_store,
                 group_context_store: &service.group_context_store,
                 manager_context: None,
+                owner_approval: None,
             };
 
             assert!(coalesce_weixin_companion_events(&mut ctx, &mut input)
@@ -649,6 +651,7 @@ mod weixin_companion_tests {
             event_store: &service.event_store,
             group_context_store: &service.group_context_store,
             manager_context: None,
+            owner_approval: None,
         };
         assert!(coalesce_weixin_companion_events(&mut ctx, &mut input)
             .await
@@ -730,6 +733,7 @@ mod weixin_companion_tests {
             event_store: &service.event_store,
             group_context_store: &service.group_context_store,
             manager_context: None,
+            owner_approval: None,
         };
         assert!(coalesce_weixin_companion_events(&mut ctx, &mut input)
             .await
@@ -767,6 +771,7 @@ mod weixin_companion_tests {
             event_store: &service.event_store,
             group_context_store: &service.group_context_store,
             manager_context: None,
+            owner_approval: None,
         };
 
         let deferred = coalesce_weixin_companion_events(&mut ctx, &mut input).await;
@@ -813,6 +818,7 @@ mod weixin_companion_tests {
             event_store: &service.event_store,
             group_context_store: &service.group_context_store,
             manager_context: None,
+            owner_approval: None,
         };
 
         let deferred = coalesce_weixin_companion_events(&mut ctx, &mut input).await;
@@ -2276,6 +2282,24 @@ pub(super) async fn run_external_cli_agent_chat(
         let (external_progress_tx, mut external_progress_rx) = tokio::sync::mpsc::channel(
             crate::im_gateway::external_cli::EXTERNAL_CLI_PROGRESS_CHANNEL_CAPACITY,
         );
+        let latest_provider_for_auth = ctx
+            .provider_store
+            .get(&ctx.provider.id)
+            .unwrap_or_else(|| ctx.provider.clone());
+        let non_owner_enforcement = owner_approval::prepare_non_owner_turn_enforcement(
+            &mut request,
+            ctx.client,
+            &latest_provider_for_auth,
+            &current_event,
+            &input.session_key,
+            ctx.message_log_store,
+            ctx.agent_session_manager,
+            ctx.owner_approval,
+            ctx.manager_context.and_then(|mctx| mctx.proxy_port),
+        );
+        let approval_handler = non_owner_enforcement
+            .as_ref()
+            .and_then(|guard| guard.app_server_approval_handler.clone());
         let request_for_progress = request.clone();
         // Keep the runner control loop independently polled while this task
         // handles a default Guide message (or a legacy inbound /g). Awaiting the
@@ -2284,7 +2308,11 @@ pub(super) async fn run_external_cli_agent_chat(
         let request_for_run = request.clone();
         let mut run_task = tokio::spawn(async move {
             runtime
-                .run_with_progress(request_for_run, Some(external_progress_tx))
+                .run_with_progress_and_approval(
+                    request_for_run,
+                    Some(external_progress_tx),
+                    approval_handler,
+                )
                 .await
         });
         let _run_task_guard = AbortTaskOnDrop(run_task.abort_handle());

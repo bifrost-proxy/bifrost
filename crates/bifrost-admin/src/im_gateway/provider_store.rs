@@ -326,6 +326,7 @@ mod tests {
             app_id: Some("cli_test".to_string()),
             secret_ref: Some("env:TEST_SECRET".to_string()),
             owner_open_id: None,
+            owner_auth_enabled: true,
             event_connection_enabled: false,
             event_types: Vec::new(),
             agent_config: None,

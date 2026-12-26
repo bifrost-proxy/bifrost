@@ -209,6 +209,24 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     diff == 0
 }
 
+pub(crate) fn build_feishu_signed_button_value(
+    binding: &FeishuChoiceCardBinding,
+    command: &str,
+    expires_at_ms: u64,
+    ephemeral: bool,
+    label: Option<&str>,
+    signing_secret: Option<&str>,
+) -> serde_json::Value {
+    build_action_payload_json(
+        binding,
+        command,
+        expires_at_ms,
+        ephemeral,
+        label,
+        signing_secret,
+    )
+}
+
 fn build_action_payload_json(
     binding: &FeishuChoiceCardBinding,
     command: &str,
@@ -451,6 +469,19 @@ fn toast_for_accepted_command(command: &str, label: Option<&str>) -> (&'static s
                 ("success", "已提交选择".to_string())
             }
         }
+        ("/owner_approve", Some(_)) => {
+            let decision = parts.next().unwrap_or_default();
+            match decision {
+                "once" => ("success", "已提交审批：允许本次".to_string()),
+                "thread" => ("success", "已提交审批：本话题始终允许".to_string()),
+                "always" => ("success", "已提交审批：始终允许".to_string()),
+                "deny" => ("info", "已提交审批：拒绝该操作".to_string()),
+                "deny_stop" => ("warning", "已拒绝并发送停止指令".to_string()),
+                _ => ("info", "已提交审批决定".to_string()),
+            }
+        }
+        ("/owner_grant_revoke", Some(_)) => ("info", "正在撤销该授权…".to_string()),
+        ("/owner_session_stop", Some(_)) => ("warning", "已发送立即停止指令".to_string()),
         _ => ("info", "已收到操作指令".to_string()),
     }
 }
@@ -836,10 +867,20 @@ pub(crate) fn is_allowed_choice_command(command: &str) -> bool {
             let valid_index = third.parse::<usize>().is_ok_and(|idx| idx < 20);
             return is_valid_safe_id(argument) && valid_index;
         }
+        if name.eq_ignore_ascii_case("/owner_approve") {
+            let valid_decision = matches!(
+                third.to_ascii_lowercase().as_str(),
+                "once" | "thread" | "always" | "deny" | "deny_stop"
+            );
+            return is_valid_safe_id(argument) && valid_decision;
+        }
         return false;
     }
 
-    if name.eq_ignore_ascii_case("/task_stop") {
+    if name.eq_ignore_ascii_case("/task_stop")
+        || name.eq_ignore_ascii_case("/owner_grant_revoke")
+        || name.eq_ignore_ascii_case("/owner_session_stop")
+    {
         return is_valid_safe_id(argument);
     }
     if name.eq_ignore_ascii_case("/resume") {

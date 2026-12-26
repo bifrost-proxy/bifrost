@@ -3254,6 +3254,7 @@ mod tests {
             app_id: None,
             secret_ref: None,
             owner_open_id: owner_open_id.map(str::to_string),
+            owner_auth_enabled: true,
             event_connection_enabled: false,
             event_types: Vec::new(),
             agent_config: None,
@@ -5587,6 +5588,7 @@ mod coverage_boost {
             app_id: None,
             secret_ref: None,
             owner_open_id: None,
+            owner_auth_enabled: true,
             event_connection_enabled: false,
             event_types: Vec::new(),
             agent_config: Some(ImProviderAgentConfig {

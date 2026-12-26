@@ -489,6 +489,62 @@ pub(crate) async fn run_schedule(
         .map_err(|error| format!("parse IM schedule worker result: {error}"))
 }
 
+#[cfg_attr(test, allow(dead_code))]
+pub(crate) async fn list_owner_grants(provider_id: &str) -> Result<serde_json::Value, String> {
+    let worker = ensure_worker_from_controller().await?;
+    request_provider(&worker, "im.owner_grants_list", provider_id).await
+}
+
+#[cfg_attr(test, allow(dead_code))]
+pub(crate) async fn revoke_owner_grant(
+    provider_id: &str,
+    grant_id: &str,
+) -> Result<serde_json::Value, String> {
+    let worker = ensure_worker_from_controller().await?;
+    worker
+        .request_with_id(
+            uuid::Uuid::new_v4().to_string(),
+            None,
+            "im.owner_grants_revoke",
+            serde_json::json!({ "providerId": provider_id, "grantId": grant_id }),
+            Some(Duration::from_secs(WORKER_REQUEST_TIMEOUT_SECS)),
+        )
+        .await
+}
+
+#[cfg_attr(test, allow(dead_code))]
+pub(crate) async fn clear_owner_grants(provider_id: &str) -> Result<serde_json::Value, String> {
+    let worker = ensure_worker_from_controller().await?;
+    request_provider(&worker, "im.owner_grants_clear", provider_id).await
+}
+
+#[cfg_attr(test, allow(dead_code))]
+pub(crate) async fn check_owner_approval(
+    bearer_token: &str,
+    input: &crate::im_gateway::owner_auth::ActionClassificationInput,
+) -> Result<(u16, serde_json::Value), String> {
+    let worker = ensure_worker_from_controller().await?;
+    let value = worker
+        .request_with_id(
+            uuid::Uuid::new_v4().to_string(),
+            None,
+            "im.owner_approval_check",
+            serde_json::json!({ "bearerToken": bearer_token, "input": input }),
+            Some(Duration::from_secs(360)),
+        )
+        .await?;
+    let status = value
+        .get("status")
+        .and_then(serde_json::Value::as_u64)
+        .and_then(|v| u16::try_from(v).ok())
+        .unwrap_or(200);
+    let body = value
+        .get("body")
+        .cloned()
+        .unwrap_or(serde_json::Value::Null);
+    Ok((status, body))
+}
+
 async fn reconcile_runtime(last_signature: &mut Option<String>) -> Result<(), String> {
     let signature = runtime_signature()?;
     let desired = signature.is_some() || !MANUAL_PROVIDER_LEASES.is_empty();
@@ -723,6 +779,10 @@ pub fn run_im_gateway_worker_stdio(_admin_host: &str, admin_port: u16) -> Result
                 "im.runtime_status".to_string(),
                 "im.run_schedule".to_string(),
                 "im.reload_config".to_string(),
+                "im.owner_grants_list".to_string(),
+                "im.owner_grants_revoke".to_string(),
+                "im.owner_grants_clear".to_string(),
+                "im.owner_approval_check".to_string(),
             ],
             move |frame, context| {
                 let service = service.clone();
@@ -849,6 +909,86 @@ async fn handle_worker_frame(
                     providers: service.connection_manager.list_statuses(),
                 })
                 .map_err(|error| format!("serialize IM Gateway runtime status: {error}")),
+                "im.owner_grants_list" => {
+                    let request = parse_provider_request(request.payload)?;
+                    service
+                        .owner_grant_store
+                        .list_for_provider(&request.provider_id)
+                        .map_err(|error| error.to_string())
+                        .and_then(|grants| {
+                            serde_json::to_value(grants)
+                                .map_err(|error| format!("serialize owner grants: {error}"))
+                        })
+                }
+                "im.owner_grants_revoke" => {
+                    let provider_id = request
+                        .payload
+                        .get("providerId")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or_default();
+                    let grant_id = request
+                        .payload
+                        .get("grantId")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or_default();
+                    service
+                        .owner_grant_store
+                        .revoke_grant(provider_id, grant_id)
+                        .map_err(|error| error.to_string())
+                        .map(|revoked| {
+                            serde_json::json!({
+                                "success": revoked,
+                                "grant_id": grant_id,
+                            })
+                        })
+                }
+                "im.owner_grants_clear" => {
+                    let request = parse_provider_request(request.payload)?;
+                    service
+                        .owner_grant_store
+                        .clear_provider_grants(&request.provider_id)
+                        .map_err(|error| error.to_string())
+                        .map(|removed| {
+                            serde_json::json!({
+                                "success": true,
+                                "removed": removed,
+                            })
+                        })
+                }
+                "im.owner_approval_check" => {
+                    let token = request
+                        .payload
+                        .get("bearerToken")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or_default()
+                        .to_string();
+                    let input: crate::im_gateway::owner_auth::ActionClassificationInput =
+                        serde_json::from_value(
+                            request
+                                .payload
+                                .get("input")
+                                .cloned()
+                                .unwrap_or(serde_json::Value::Null),
+                        )
+                        .map_err(|error| format!("parse owner approval input: {error}"))?;
+                    let resp =
+                        crate::handlers::im_gateway::evaluate_internal_owner_approval_check_local(
+                            &service, &token, input,
+                        )
+                        .await;
+                    let captured = capture_worker_http_response(resp).await?;
+                    let body_bytes = base64::Engine::decode(
+                        &base64::engine::general_purpose::STANDARD,
+                        &captured.body_base64,
+                    )
+                    .unwrap_or_default();
+                    let body: serde_json::Value =
+                        serde_json::from_slice(&body_bytes).unwrap_or(serde_json::Value::Null);
+                    Ok(serde_json::json!({
+                        "status": captured.status,
+                        "body": body,
+                    }))
+                }
                 other => Err(format!("unsupported IM Gateway worker operation '{other}'")),
             };
             let tracked_request_id = request_id.clone();
@@ -1186,6 +1326,7 @@ mod tests {
             app_id: Some("app-id".to_string()),
             secret_ref: Some("secret-ref".to_string()),
             owner_open_id: None,
+            owner_auth_enabled: true,
             event_connection_enabled: false,
             event_types: Vec::new(),
             agent_config: None,
@@ -1571,6 +1712,7 @@ mod tests {
             app_id: None,
             secret_ref: Some("secret".to_string()),
             owner_open_id: None,
+            owner_auth_enabled: true,
             event_connection_enabled: false,
             event_types: Vec::new(),
             agent_config: None,
@@ -1693,6 +1835,7 @@ mod tests {
             app_id: Some("app-id".to_string()),
             secret_ref: Some("secret-ref".to_string()),
             owner_open_id: None,
+            owner_auth_enabled: true,
             event_connection_enabled: false,
             event_types: Vec::new(),
             agent_config: None,
@@ -2018,5 +2161,158 @@ done
             .status(),
             StatusCode::SERVICE_UNAVAILABLE
         );
+    }
+
+    #[tokio::test]
+    async fn worker_dispatch_handles_owner_grants_and_approval_check() {
+        let temp = tempfile::tempdir().unwrap();
+        let service = Arc::new(ImGatewayService::new(temp.path()));
+        let (context, mut output) = WorkerStdioContext::test_context(WorkerKind::ImGateway);
+
+        service
+            .owner_grant_store
+            .add_grant(crate::im_gateway::owner_auth::OwnerGrant {
+                grant_id: "og_w1".to_string(),
+                provider_id: "feishu-main".to_string(),
+                requester_open_id: "ou_guest".to_string(),
+                granted_by_open_id: "ou_owner".to_string(),
+                scope: crate::im_gateway::owner_auth::OwnerGrantScope::Always,
+                thread_scope_key: None,
+                risk_tier: crate::im_gateway::owner_auth::RiskTier::Write,
+                action_pattern: "cmd:cargo test".to_string(),
+                summary: "cargo test".to_string(),
+                created_at: 1000,
+            })
+            .unwrap();
+
+        for (request_id, operation, payload) in [
+            (
+                "og-list",
+                "im.owner_grants_list",
+                serde_json::json!({"providerId": "feishu-main"}),
+            ),
+            (
+                "og-revoke",
+                "im.owner_grants_revoke",
+                serde_json::json!({"providerId": "feishu-main", "grantId": "og_w1"}),
+            ),
+            (
+                "og-clear",
+                "im.owner_grants_clear",
+                serde_json::json!({"providerId": "feishu-main"}),
+            ),
+            (
+                "og-check",
+                "im.owner_approval_check",
+                serde_json::json!({
+                    "bearerToken": "invalid",
+                    "input": { "toolName": "Read", "paths": ["README.md"] }
+                }),
+            ),
+        ] {
+            handle_worker_frame(
+                ParentFrame::Request {
+                    request: WorkerRequest {
+                        request_id: request_id.to_string(),
+                        job_id: None,
+                        deadline_unix_ms: None,
+                        operation: operation.to_string(),
+                        payload,
+                    },
+                },
+                context.clone(),
+                service.clone(),
+            )
+            .await
+            .unwrap();
+            let WorkerFrame::Response { response } = output.recv().await.unwrap() else {
+                panic!("expected worker response");
+            };
+            assert!(
+                response.ok,
+                "request {request_id} failed: {:?}",
+                response.error
+            );
+            if request_id == "og-list" {
+                assert_eq!(response.payload.as_array().unwrap().len(), 1);
+            } else if request_id == "og-revoke" {
+                assert_eq!(response.payload["success"], true);
+            } else if request_id == "og-check" {
+                assert_eq!(response.payload["status"], 401);
+            }
+        }
+
+        // Also cover client helper functions against a minimal mock worker process
+        #[cfg(unix)]
+        {
+            let _guard = LEASE_TEST_LOCK.lock().await;
+            let supervisor = global_worker_supervisor();
+            let _ = supervisor
+                .unregister(IM_GATEWAY_WORKER_KEY, Duration::from_secs(1))
+                .await;
+            *controller_endpoint().write() = Some(ControllerEndpoint {
+                admin_host: "127.0.0.1".to_string(),
+                admin_port: 9900,
+            });
+            let mock_script = r#"
+printf '{"type":"hello","hello":{"protocolVersion":1,"workerKind":"im_gateway","workerInstanceId":"im-owner-test","pid":%s,"buildVersion":"test","startupToken":"%s","capabilities":["im.owner_grants_list","im.owner_grants_revoke","im.owner_grants_clear","im.owner_approval_check"]}}\n' "$$" "$BIFROST_WORKER_STARTUP_TOKEN"
+printf '{"type":"ready","worker_instance_id":"im-owner-test"}\n'
+while IFS= read -r line; do
+  case "$line" in
+    *'"type":"request"'*)
+      request_id=$(printf '%s' "$line" | sed -n 's/.*"requestId":"\([^"]*\)".*/\1/p')
+      case "$line" in
+        *'"operation":"im.owner_approval_check"'*)
+          printf '{"type":"response","response":{"requestId":"%s","ok":true,"cancelled":false,"payload":{"status":200,"body":{"allowed":true}},"error":null}}\n' "$request_id"
+          ;;
+        *)
+          printf '{"type":"response","response":{"requestId":"%s","ok":true,"cancelled":false,"payload":{"success":true},"error":null}}\n' "$request_id"
+          ;;
+      esac
+      ;;
+    *'"type":"shutdown"'*)
+      printf '{"type":"goodbye","worker_instance_id":"im-owner-test","reason":"done"}\n'
+      exit 0
+      ;;
+  esac
+done
+"#;
+            let mut spec = WorkerSpawnSpec::new(
+                IM_GATEWAY_WORKER_KEY,
+                WorkerKind::ImGateway,
+                "/bin/sh",
+                vec!["-c".to_string(), mock_script.to_string()],
+            );
+            spec.startup_timeout = Duration::from_secs(2);
+            spec.request_timeout = Duration::from_secs(2);
+            spec.heartbeat_timeout = Duration::from_secs(10);
+            supervisor.get_or_start(spec).await.unwrap();
+
+            assert_eq!(
+                list_owner_grants("feishu-main").await.unwrap()["success"],
+                true
+            );
+            assert_eq!(
+                revoke_owner_grant("feishu-main", "og_1").await.unwrap()["success"],
+                true
+            );
+            assert_eq!(
+                clear_owner_grants("feishu-main").await.unwrap()["success"],
+                true
+            );
+            let (status, body) = check_owner_approval(
+                "tok",
+                &crate::im_gateway::owner_auth::ActionClassificationInput::default(),
+            )
+            .await
+            .unwrap();
+            assert_eq!(status, 200);
+            assert_eq!(body["allowed"], true);
+
+            let _ = supervisor
+                .unregister(IM_GATEWAY_WORKER_KEY, Duration::from_secs(1))
+                .await;
+            *controller_endpoint().write() = None;
+        }
     }
 }

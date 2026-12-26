@@ -4149,6 +4149,7 @@ mod coverage_boost_v2 {
             app_id: Some("cli_release".to_string()),
             secret_ref: None,
             owner_open_id: None,
+            owner_auth_enabled: true,
             event_connection_enabled: false,
             event_types: Vec::new(),
             agent_config: None,

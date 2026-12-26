@@ -522,6 +522,8 @@ pub struct ImGatewayService {
     pub outbox_store: Arc<crate::im_gateway::ImOutboxStore>,
     pub group_context_store: Arc<ImGroupContextStore>,
     pub feishu_group_permission_store: Arc<crate::im_gateway::FeishuGroupPermissionStore>,
+    pub owner_grant_store: Arc<crate::im_gateway::ImOwnerGrantStore>,
+    pub owner_approval_coordinator: Arc<crate::im_gateway::OwnerApprovalCoordinator>,
     pub manager_store: Arc<crate::im_gateway::ImManagerStore>,
     pub manager_callbacks: Arc<manager::ManagerCallbackDispatcher>,
     pub active_manager_workers: Arc<manager::ActiveManagerWorkers>,
@@ -562,6 +564,10 @@ impl ImGatewayService {
         let schedule_store = Arc::new(ImScheduleStore::new(data_dir));
         let scheduler = Arc::new(ImScheduler::new());
         let target_store = Arc::new(ImTargetStore::new(data_dir));
+        let owner_grant_store = Arc::new(crate::im_gateway::ImOwnerGrantStore::new(data_dir));
+        let owner_approval_coordinator = Arc::new(
+            crate::im_gateway::OwnerApprovalCoordinator::new(Arc::clone(&owner_grant_store)),
+        );
         let manager_store = Arc::new(crate::im_gateway::ImManagerStore::new(data_dir));
         if !crate::worker_runtime::im_gateway::is_im_gateway_worker_process() {
             match manager_store.reconcile_interrupted_tasks(now_ms()) {
@@ -593,6 +599,8 @@ impl ImGatewayService {
             feishu_group_permission_store: Arc::new(
                 crate::im_gateway::FeishuGroupPermissionStore::new(data_dir),
             ),
+            owner_grant_store,
+            owner_approval_coordinator,
             manager_store,
             manager_callbacks: Arc::new(manager::ManagerCallbackDispatcher::new()),
             active_manager_workers: Arc::new(manager::ActiveManagerWorkers::new()),
@@ -677,6 +685,7 @@ impl ImGatewayService {
             manager_store: Arc::clone(&self.manager_store),
             service: None,
         };
+        let owner_approval = Arc::clone(&self.owner_approval_coordinator);
         let task = tokio::spawn(async move {
             run_event_loop_with_options(
                 rx,
@@ -700,6 +709,7 @@ impl ImGatewayService {
                 EventLoopOptions {
                     send_online_notification: true,
                     manager_context: Some(manager_context),
+                    owner_approval: Some(owner_approval),
                 },
             )
             .await;
@@ -1189,6 +1199,7 @@ mod provider_event_connection_tests {
             app_id: Some("app".to_string()),
             secret_ref: Some("secret".to_string()),
             owner_open_id: None,
+            owner_auth_enabled: true,
             event_connection_enabled: true,
             event_types: vec!["message.receive".to_string()],
             agent_config: None,

@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
+  effectiveOwnerAuthEnabled,
   effectiveProviderMode,
   selectableRunnerIds,
   type ExternalCliGatewayConfig,
@@ -29,5 +30,14 @@ describe("effectiveProviderMode", () => {
     expect(effectiveProviderMode({ agent_config: {} })).toBe("manager");
     expect(effectiveProviderMode({ agent_config: { mode: "manager" } })).toBe("manager");
     expect(effectiveProviderMode({ agent_config: { mode: "direct" } })).toBe("direct");
+  });
+});
+
+describe("effectiveOwnerAuthEnabled", () => {
+  it("defaults to true unless explicitly set to false", () => {
+    expect(effectiveOwnerAuthEnabled(undefined)).toBe(true);
+    expect(effectiveOwnerAuthEnabled({})).toBe(true);
+    expect(effectiveOwnerAuthEnabled({ owner_auth_enabled: true })).toBe(true);
+    expect(effectiveOwnerAuthEnabled({ owner_auth_enabled: false })).toBe(false);
   });
 });

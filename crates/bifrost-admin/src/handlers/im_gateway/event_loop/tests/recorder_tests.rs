@@ -758,6 +758,7 @@ async fn exercise_external_runner_control_flow_with_progress(
             event_store: &service.event_store,
             group_context_store: &service.group_context_store,
             manager_context: None,
+            owner_approval: None,
         },
         ExternalCliChatInput {
             message_text: "run the terminal notification test".to_string(),
@@ -870,6 +871,7 @@ async fn external_runner_topic_commands_finalize_the_binding() {
                 event_store: &service.event_store,
                 group_context_store: &service.group_context_store,
                 manager_context: None,
+                owner_approval: None,
             },
             ExternalCliChatInput {
                 message_text: command.to_string(),
@@ -1077,6 +1079,7 @@ for line in sys.stdin:
             event_store: &service.event_store,
             group_context_store: &service.group_context_store,
             manager_context: None,
+            owner_approval: None,
         },
         ExternalCliChatInput {
             message_text: "continue from the card".to_string(),
@@ -1234,6 +1237,7 @@ for line in sys.stdin:
             event_store: &service.event_store,
             group_context_store: &service.group_context_store,
             manager_context: None,
+            owner_approval: None,
         },
         ExternalCliChatInput {
             message_text: "run Traex in this topic".to_string(),

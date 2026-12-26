@@ -12,6 +12,7 @@ pub mod manager_workspace;
 pub mod markdown_converter;
 pub mod message_log_store;
 pub mod outbox_store;
+pub mod owner_auth;
 pub mod progress_card;
 pub mod provider;
 pub mod provider_store;
@@ -58,6 +59,7 @@ pub use manager_workspace::{
 };
 pub use message_log_store::ImMessageLogStore;
 pub use outbox_store::{ImOutboxBegin, ImOutboxStore};
+pub use owner_auth::{ImOwnerGrantStore, OwnerApprovalCoordinator};
 pub use progress_card::{ImAgentProgressRegistry, ImProgressCardCapability};
 pub use provider::ImProvider;
 pub use provider_store::ImProviderStore;

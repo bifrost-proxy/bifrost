@@ -1373,6 +1373,7 @@ async fn group_event_loop_records_ambient_and_releases_turn_when_agent_is_disabl
         EventLoopOptions {
             send_online_notification: false,
             manager_context: None,
+            owner_approval: None,
         },
     ));
     let mut malformed = group_test_event(&provider.id, "malformed", "ignored", false, 0);
@@ -1458,6 +1459,7 @@ async fn event_loop_exit_tolerates_topic_recovery_store_failure() {
         EventLoopOptions {
             send_online_notification: false,
             manager_context: None,
+            owner_approval: None,
         },
     ));
     drop(tx);
@@ -1504,6 +1506,7 @@ async fn new_group_command_event_loop_runs_before_dedup_and_runner_dispatch() {
         EventLoopOptions {
             send_online_notification: false,
             manager_context: None,
+            owner_approval: None,
         },
     ));
     let event = group_test_event(&provider.id, "new-loop", "/new 事件循环群", false, 1);
@@ -1581,6 +1584,7 @@ async fn group_clear_reports_baseline_persistence_failure_after_runtime_reset() 
         EventLoopOptions {
             send_online_notification: false,
             manager_context: None,
+            owner_approval: None,
         },
     ));
     tx.send(group_test_event(
@@ -1713,6 +1717,7 @@ async fn group_event_loop_uses_group_workdir_for_busy_default_and_route_paths() 
         EventLoopOptions {
             send_online_notification: false,
             manager_context: None,
+            owner_approval: None,
         },
     ));
     tx.send(group_test_event(
@@ -1785,6 +1790,7 @@ async fn group_event_loop_busy_session_falls_back_to_agent_workdir() {
         EventLoopOptions {
             send_online_notification: false,
             manager_context: None,
+            owner_approval: None,
         },
     ));
     tx.send(group_test_event(
@@ -1867,6 +1873,7 @@ async fn group_event_loop_status_uses_bound_group_workdir() {
         EventLoopOptions {
             send_online_notification: false,
             manager_context: None,
+            owner_approval: None,
         },
     ));
     tx.send(group_test_event(
@@ -1959,6 +1966,7 @@ async fn group_event_loop_routes_concurrent_context_to_the_active_external_sessi
         EventLoopOptions {
             send_online_notification: false,
             manager_context: None,
+            owner_approval: None,
         },
     ));
     tx.send(group_test_event(
@@ -2243,6 +2251,7 @@ async fn disabled_and_busy_external_runner_paths_preserve_group_queue_state() {
             event_store: &service.event_store,
             group_context_store: &service.group_context_store,
             manager_context: None,
+            owner_approval: None,
         },
         ExternalCliChatInput {
             message_text: "investigate".to_string(),
@@ -2306,6 +2315,7 @@ async fn disabled_and_busy_external_runner_paths_preserve_group_queue_state() {
             event_store: &service.event_store,
             group_context_store: &service.group_context_store,
             manager_context: None,
+            owner_approval: None,
         },
         ExternalCliChatInput {
             message_text: "queued while busy".to_string(),
@@ -2358,6 +2368,7 @@ async fn external_runner_reset_reports_stop_control_failure() {
             event_store: &service.event_store,
             group_context_store: &service.group_context_store,
             manager_context: None,
+            owner_approval: None,
         },
         ExternalCliChatInput {
             message_text: "/clear".to_string(),

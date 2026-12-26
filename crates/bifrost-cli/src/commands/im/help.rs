@@ -31,6 +31,7 @@ fn im_option_takes_value(value: &str) -> bool {
                 | "--display-name"
                 | "--enabled"
                 | "--owner-open-id"
+                | "--owner-auth-enabled"
                 | "--enable-long-connection"
                 | "--runner"
                 | "--agent-runner"
@@ -101,11 +102,23 @@ pub(super) fn print_im_context_help(args: &[String]) {
 
     match (group, action) {
         ("provider", Some("add")) => println!(
-            "Usage: bifrost im provider add <ID> --type <feishu|weixin|wechat> [--app-id <ID>] [--secret <SECRET>] [--display-name <NAME>] [--enabled <BOOL>] [--owner-open-id <ID>] [--enable-long-connection <BOOL>] [--runner <RUNNER>] [--mode <manager|direct>] [--manager-workspace <PATH>] [--manager-max-concurrency <N>] [--show-worker-progress-card <BOOL>] [--brand <BRAND>]"
+            "Usage: bifrost im provider add <ID> --type <feishu|weixin|wechat> [--app-id <ID>] [--secret <SECRET>] [--display-name <NAME>] [--enabled <BOOL>] [--owner-open-id <ID>] [--owner-auth-enabled <BOOL>] [--enable-long-connection <BOOL>] [--runner <RUNNER>] [--mode <manager|direct>] [--manager-workspace <PATH>] [--manager-max-concurrency <N>] [--show-worker-progress-card <BOOL>] [--brand <BRAND>]"
         ),
         ("provider", Some("update")) => println!(
-            "Usage: bifrost im provider update <ID> [--display-name <NAME>] [--enabled <BOOL>] [--enable-long-connection <BOOL>] [--mode <manager|direct>] [--manager-workspace <PATH>] [--manager-max-concurrency <N>] [--show-worker-progress-card <BOOL>]"
+            "Usage: bifrost im provider update <ID> [--display-name <NAME>] [--enabled <BOOL>] [--owner-open-id <ID>] [--owner-auth-enabled <BOOL>] [--enable-long-connection <BOOL>] [--mode <manager|direct>] [--manager-workspace <PATH>] [--manager-max-concurrency <N>] [--show-worker-progress-card <BOOL>]"
         ),
+        ("owner-grants", Some("list")) => {
+            println!("Usage: bifrost im owner-grants list --provider <ID> [--json]")
+        }
+        ("owner-grants", Some("revoke")) => {
+            println!("Usage: bifrost im owner-grants revoke <GRANT_ID> --provider <ID> [--json]")
+        }
+        ("owner-grants", Some("clear")) => {
+            println!("Usage: bifrost im owner-grants clear --provider <ID> [--json]")
+        }
+        ("owner-grants", _) => {
+            println!("Usage: bifrost im owner-grants <list|revoke|clear> --provider <ID> [--json]")
+        }
         ("provider", Some("delete" | "status")) => println!(
             "Usage: bifrost im provider {} <ID>",
             action.unwrap_or_default()

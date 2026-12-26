@@ -60,6 +60,7 @@ import {
   type ImGatewaySectionId,
 } from "./aiSections";
 import { useI18n, type TranslationKey } from "../../../i18n";
+import { OwnerGrantsSection } from "./imGateway/OwnerGrantsSection";
 
 const { Text } = Typography;
 const { useBreakpoint } = Grid;
@@ -629,6 +630,7 @@ function ConnectionsPanel({
     form.setFieldsValue({
       provider_type: "weixin",
       enabled: true,
+      owner_auth_enabled: true,
       event_connection_enabled: true,
       agent_config: {
         mode: "manager",
@@ -649,6 +651,7 @@ function ConnectionsPanel({
     setFeishuAutoConnecting(false);
     form.setFieldsValue({
       ...provider,
+      owner_auth_enabled: imGatewayApi.effectiveOwnerAuthEnabled(provider),
       app_secret: undefined,
       agent_config: {
         mode: imGatewayApi.effectiveProviderMode(provider),
@@ -703,6 +706,7 @@ function ConnectionsPanel({
       id: nextProviderId(nextType, providers),
       provider_type: nextType,
       enabled: true,
+      owner_auth_enabled: true,
       event_connection_enabled: true,
       agent_config: {
         runner: "__inherit__",
@@ -763,6 +767,7 @@ function ConnectionsPanel({
       setCreatedProvider(provider);
       form.setFieldsValue({
         ...provider,
+        owner_auth_enabled: imGatewayApi.effectiveOwnerAuthEnabled(provider),
         app_secret: undefined,
         agent_config: {
           runner: providerRunnerFormValue(provider),
@@ -808,6 +813,9 @@ function ConnectionsPanel({
             enabled: values.enabled,
             app_id: values.app_id,
             owner_open_id: values.owner_open_id,
+            ...(typeof values.owner_auth_enabled === "boolean"
+              ? { owner_auth_enabled: values.owner_auth_enabled }
+              : {}),
             agent_config: values.agent_config,
             ...(appSecret ? { app_secret: appSecret } : {}),
           },
@@ -825,6 +833,9 @@ function ConnectionsPanel({
             display_name: values.display_name,
             enabled: values.enabled,
             owner_open_id: values.owner_open_id,
+            ...(typeof values.owner_auth_enabled === "boolean"
+              ? { owner_auth_enabled: values.owner_auth_enabled }
+              : {}),
             agent_config: values.agent_config,
           },
           true,
@@ -1357,8 +1368,41 @@ function ConnectionsPanel({
                             />
                           ),
                         },
+                        ...(p.provider_type === "feishu"
+                          ? [
+                              {
+                                label: t("imGateway.ownerAuth.label"),
+                                value: (
+                                  <Switch
+                                    size="small"
+                                    checked={imGatewayApi.effectiveOwnerAuthEnabled(p)}
+                                    data-testid={`settings-im-provider-${p.id}-owner-auth-switch-mobile`}
+                                    onChange={(checked) => {
+                                      void imGatewayApi
+                                        .updateProvider(p.id, { owner_auth_enabled: checked })
+                                        .then(() => {
+                                          message.success(t("imGateway.ownerAuth.updated"));
+                                          onRefresh();
+                                        })
+                                        .catch((err) => {
+                                          message.error(
+                                            normalizeApiErrorMessage(
+                                              err,
+                                              t("imGateway.ownerAuth.updateFailed"),
+                                            ),
+                                          );
+                                        });
+                                    }}
+                                  />
+                                ),
+                              },
+                            ]
+                          : []),
                       ]}
                     />
+                    {p.provider_type === "feishu" && (
+                      <OwnerGrantsSection providerId={p.id} />
+                    )}
                   </Card>
                 );
               })}
@@ -1532,6 +1576,49 @@ function ConnectionsPanel({
                             <SecondaryInline>{t("imGateway.field.autoDetectOnConnect")}</SecondaryInline>
                           ),
                         },
+                        ...(p.provider_type === "feishu"
+                          ? [
+                              {
+                                label: t("imGateway.ownerAuth.label"),
+                                value: (
+                                  <Space size={8}>
+                                    <Switch
+                                      size="small"
+                                      checked={imGatewayApi.effectiveOwnerAuthEnabled(p)}
+                                      data-testid={`settings-im-provider-${p.id}-owner-auth-switch`}
+                                      onChange={(checked) => {
+                                        void imGatewayApi
+                                          .updateProvider(p.id, { owner_auth_enabled: checked })
+                                          .then(() => {
+                                            message.success(t("imGateway.ownerAuth.updated"));
+                                            onRefresh();
+                                          })
+                                          .catch((err) => {
+                                            message.error(
+                                              normalizeApiErrorMessage(
+                                                err,
+                                                t("imGateway.ownerAuth.updateFailed"),
+                                              ),
+                                            );
+                                          });
+                                      }}
+                                    />
+                                    <Tag
+                                      color={
+                                        imGatewayApi.effectiveOwnerAuthEnabled(p)
+                                          ? "green"
+                                          : "default"
+                                      }
+                                    >
+                                      {imGatewayApi.effectiveOwnerAuthEnabled(p)
+                                        ? t("imGateway.ownerAuth.badgeEnabled")
+                                        : t("imGateway.ownerAuth.badgeDisabled")}
+                                    </Tag>
+                                  </Space>
+                                ),
+                              },
+                            ]
+                          : []),
                         {
                           label: t("imGateway.field.agentRunner"),
                           value: displayRunnerLabel(p) ? (
@@ -1593,6 +1680,9 @@ function ConnectionsPanel({
                           : []),
                       ]}
                     />
+                    {p.provider_type === "feishu" && (
+                      <OwnerGrantsSection providerId={p.id} />
+                    )}
                   </Card>
                 );
               })}
@@ -1853,6 +1943,16 @@ function ConnectionsPanel({
           <Form.Item name="owner_open_id" label={t("imGateway.field.ownerOpenId")}>
             <Input placeholder={t("imGateway.field.ownerOpenIdPlaceholder")} />
           </Form.Item>
+          {selectedProviderType === "feishu" && (
+            <Form.Item
+              name="owner_auth_enabled"
+              label={t("imGateway.ownerAuth.label")}
+              valuePropName="checked"
+              extra={<Text type="secondary">{t("imGateway.ownerAuth.hint")}</Text>}
+            >
+              <Switch data-testid="settings-im-provider-owner-auth-switch" />
+            </Form.Item>
+          )}
           {editingProvider && (
             <>
               <Form.Item name="app_id" label={t("imGateway.field.appId")}>

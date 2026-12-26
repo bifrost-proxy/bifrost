@@ -347,6 +347,7 @@ async fn lifecycle_event_loop_completes_granted_permission_check() {
         EventLoopOptions {
             send_online_notification: false,
             manager_context: None,
+            owner_approval: None,
         },
     ));
     tx.send(event).unwrap();
@@ -1357,6 +1358,7 @@ pub(super) fn recorder_test_provider() -> ImProviderConfig {
         app_id: Some("app".to_string()),
         secret_ref: Some("secret".to_string()),
         owner_open_id: None,
+        owner_auth_enabled: true,
         event_connection_enabled: true,
         event_types: Vec::new(),
         agent_config: None,
