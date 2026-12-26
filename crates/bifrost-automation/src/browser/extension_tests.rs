@@ -10,14 +10,20 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 
 use crate::browser::cdp::CdpSession;
+use crate::browser::discovery::detect_codex_extension_host_in_with_registry;
 use crate::browser::extension::{
     bifrost_extension_dir, bridge_endpoint_file_path, build_extension_wire_request,
     codex_backup_file_path, detect_codex_extension_installed_in, enable_codex_compat_bridge_in,
-    extract_bifrost_extension, extract_cdp_push_event, install_bifrost_native_host_in,
-    native_messaging_host_dirs, normalize_extension_tabs, probe_extension_bridge_status_with_dirs,
-    read_native_message, restore_codex_native_host_in, run_browser_host_with_io,
+    enable_codex_compat_bridge_in_with_registry, extract_bifrost_extension, extract_cdp_push_event,
+    install_bifrost_native_host_in, install_bifrost_native_host_in_with_registry,
+    native_messaging_host_dirs, normalize_extension_tabs, paths_equivalent_for_registry,
+    probe_extension_bridge_status_with_dirs, probe_extension_bridge_status_with_dirs_and_registry,
+    read_native_message, restore_codex_native_host_in, restore_codex_native_host_in_with_registry,
+    run_browser_host_with_io, uninstall_bifrost_native_host_in,
+    uninstall_bifrost_native_host_in_with_registry, windows_native_host_registry_subkey,
     write_native_message, BridgeEndpointFile, BridgeProtocolMode, CodexBackupRecord,
-    ExtensionBridgeClient, CODEX_EXTENSION_IDS, CODEX_NATIVE_HOST_NAME, MAX_HOST_TAB_EVENTS,
+    ExtensionBridgeClient, NativeHostRegistry, BIFROST_NATIVE_HOST_NAME, CODEX_EXTENSION_IDS,
+    CODEX_NATIVE_HOST_NAME, MAX_HOST_TAB_EVENTS,
 };
 use crate::browser::BrowserService;
 use crate::config::AutomationConfig;
@@ -407,6 +413,7 @@ fn codex_compat_wire_requests_tabs_and_manifest_edge_cases() {
         serde_json::to_string(&CodexBackupRecord {
             original_manifests: originals,
             upstream_host_path: None,
+            original_registry_values: HashMap::new(),
         })
         .unwrap(),
     )
@@ -414,6 +421,7 @@ fn codex_compat_wire_requests_tabs_and_manifest_edge_cases() {
     let restored = restore_codex_native_host_in(dir.path(), &host_dirs).unwrap();
     assert_eq!(restored, 1);
     assert!(nested_manifest.exists());
+    let _ = uninstall_bifrost_native_host_in(&host_dirs).unwrap();
 }
 
 #[tokio::test]
@@ -446,7 +454,7 @@ async fn extension_bridge_client_errors_and_status_branches() {
     let browser_root = status_dir.path().join("chrome-root");
     let host_dir = browser_root.join("NativeMessagingHosts");
     std::fs::create_dir_all(&host_dir).unwrap();
-    let host_dirs = vec![("chrome".to_string(), host_dir.clone())];
+    let host_dirs = vec![("test".to_string(), host_dir.clone())];
 
     // Branch A: not extracted and not registered
     let st_empty = probe_extension_bridge_status_with_dirs(status_dir.path(), &host_dirs).await;
@@ -635,6 +643,7 @@ async fn run_browser_host_with_io_stdout_error_and_codex_multiplexing() {
             serde_json::to_string(&CodexBackupRecord {
                 original_manifests: HashMap::new(),
                 upstream_host_path: Some(upstream_script.display().to_string()),
+                ..Default::default()
             })
             .unwrap(),
         )
@@ -691,6 +700,7 @@ async fn run_browser_host_with_io_stdout_error_and_codex_multiplexing() {
             serde_json::to_string(&CodexBackupRecord {
                 original_manifests: HashMap::new(),
                 upstream_host_path: Some(non_exec.display().to_string()),
+                ..Default::default()
             })
             .unwrap(),
         )
@@ -1290,4 +1300,364 @@ async fn extension_cdp_session_drains_real_events_for_navigate_console_state_dow
         .unwrap();
     assert_eq!(fin["count"], 1);
     assert_eq!(*finalized_tabs.lock(), vec![201]);
+}
+
+#[derive(Default)]
+struct MockNativeHostRegistry {
+    entries: parking_lot::Mutex<HashMap<String, String>>,
+    fail_write_subkey: parking_lot::Mutex<Option<String>>,
+    fail_read_subkey: parking_lot::Mutex<Option<String>>,
+    corrupt_read_value: parking_lot::Mutex<Option<(String, String)>>,
+}
+
+impl MockNativeHostRegistry {
+    fn get(&self, subkey: &str) -> Option<String> {
+        self.entries.lock().get(subkey).cloned()
+    }
+
+    fn set(&self, subkey: &str, value: &str) {
+        self.entries
+            .lock()
+            .insert(subkey.to_string(), value.to_string());
+    }
+
+    fn remove(&self, subkey: &str) {
+        self.entries.lock().remove(subkey);
+    }
+}
+
+impl NativeHostRegistry for MockNativeHostRegistry {
+    fn read_default_value(&self, subkey: &str) -> crate::config::Result<Option<String>> {
+        if self.fail_read_subkey.lock().as_deref() == Some(subkey) {
+            return Err(crate::config::AutomationError::Io(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "mock registry read error",
+            )));
+        }
+        if let Some((target_key, fake_val)) = self.corrupt_read_value.lock().as_ref() {
+            if target_key == subkey {
+                return Ok(Some(fake_val.clone()));
+            }
+        }
+        Ok(self.entries.lock().get(subkey).cloned())
+    }
+
+    fn write_default_value(&self, subkey: &str, value: &str) -> crate::config::Result<()> {
+        if self.fail_write_subkey.lock().as_deref() == Some(subkey) {
+            return Err(crate::config::AutomationError::Io(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "mock registry write error",
+            )));
+        }
+        self.entries
+            .lock()
+            .insert(subkey.to_string(), value.to_string());
+        Ok(())
+    }
+
+    fn delete_key(&self, subkey: &str) -> crate::config::Result<bool> {
+        Ok(self.entries.lock().remove(subkey).is_some())
+    }
+}
+
+#[tokio::test]
+async fn windows_native_host_registry_install_verify_uninstall_and_errors() {
+    assert_eq!(
+        windows_native_host_registry_subkey("edge", BIFROST_NATIVE_HOST_NAME).as_deref(),
+        Some(r"Software\Microsoft\Edge\NativeMessagingHosts\com.bifrost.browserhost")
+    );
+    assert_eq!(
+        windows_native_host_registry_subkey("CHROME", BIFROST_NATIVE_HOST_NAME).as_deref(),
+        Some(r"Software\Google\Chrome\NativeMessagingHosts\com.bifrost.browserhost")
+    );
+    assert_eq!(
+        windows_native_host_registry_subkey("test", BIFROST_NATIVE_HOST_NAME),
+        None
+    );
+
+    let dir = tempdir().unwrap();
+    let chrome_root = dir.path().join("Chrome").join("User Data");
+    let edge_root = dir.path().join("Edge").join("User Data");
+    std::fs::create_dir_all(&chrome_root).unwrap();
+    std::fs::create_dir_all(&edge_root).unwrap();
+    let chrome_hosts = chrome_root.join("NativeMessagingHosts");
+    let edge_hosts = edge_root.join("NativeMessagingHosts");
+    let host_dirs = vec![
+        ("chrome".to_string(), chrome_hosts.clone()),
+        ("edge".to_string(), edge_hosts.clone()),
+    ];
+
+    let chrome_manifest = chrome_hosts.join(format!("{BIFROST_NATIVE_HOST_NAME}.json"));
+    let edge_manifest = edge_hosts.join(format!("{BIFROST_NATIVE_HOST_NAME}.json"));
+    let chrome_key = r"Software\Google\Chrome\NativeMessagingHosts\com.bifrost.browserhost";
+    let edge_key = r"Software\Microsoft\Edge\NativeMessagingHosts\com.bifrost.browserhost";
+
+    assert!(paths_equivalent_for_registry(
+        &format!(
+            "\"{}\"",
+            chrome_manifest.display().to_string().replace('\\', "/")
+        ),
+        &chrome_manifest
+    ));
+    assert!(!paths_equivalent_for_registry("   ", &chrome_manifest));
+    assert!(!paths_equivalent_for_registry(
+        "/wrong/path.json",
+        &chrome_manifest
+    ));
+
+    let reg = MockNativeHostRegistry::default();
+    extract_bifrost_extension(dir.path()).unwrap();
+
+    // Bug regression: writing ONLY JSON manifest without Windows registry keys must NOT report registered!
+    std::fs::create_dir_all(&edge_hosts).unwrap();
+    std::fs::write(&edge_manifest, "{}").unwrap();
+    let st_json_only =
+        probe_extension_bridge_status_with_dirs_and_registry(dir.path(), &host_dirs, Some(&reg))
+            .await;
+    assert!(!st_json_only.bifrost_native_host_registered);
+
+    // Registry pointing to a different/stale path must also report NOT registered!
+    reg.set(edge_key, r"C:\stale\com.bifrost.browserhost.json");
+    let st_wrong_reg =
+        probe_extension_bridge_status_with_dirs_and_registry(dir.path(), &host_dirs, Some(&reg))
+            .await;
+    assert!(!st_wrong_reg.bifrost_native_host_registered);
+
+    // Full install writes both manifests AND both Edge & Chrome HKCU registry keys.
+    let fake_exe = dir.path().join("bifrost.exe");
+    let written =
+        install_bifrost_native_host_in_with_registry(dir.path(), &fake_exe, &host_dirs, Some(&reg))
+            .expect("install with mock registry");
+    assert_eq!(written.len(), 2);
+    assert_eq!(
+        reg.get(chrome_key).as_deref(),
+        Some(chrome_manifest.display().to_string().as_str())
+    );
+    assert_eq!(
+        reg.get(edge_key).as_deref(),
+        Some(edge_manifest.display().to_string().as_str())
+    );
+
+    let st_ok =
+        probe_extension_bridge_status_with_dirs_and_registry(dir.path(), &host_dirs, Some(&reg))
+            .await;
+    assert!(st_ok.bifrost_native_host_registered);
+
+    // Registry key present while manifest JSON files are deleted must report NOT registered!
+    std::fs::remove_file(&chrome_manifest).unwrap();
+    std::fs::remove_file(&edge_manifest).unwrap();
+    let st_reg_only =
+        probe_extension_bridge_status_with_dirs_and_registry(dir.path(), &host_dirs, Some(&reg))
+            .await;
+    assert!(!st_reg_only.bifrost_native_host_registered);
+
+    // Reinstall, then uninstall removes both manifests and both registry keys.
+    install_bifrost_native_host_in_with_registry(dir.path(), &fake_exe, &host_dirs, Some(&reg))
+        .unwrap();
+    let removed = uninstall_bifrost_native_host_in_with_registry(&host_dirs, Some(&reg)).unwrap();
+    assert_eq!(removed, 4); // 2 files + 2 registry keys
+    assert!(!chrome_manifest.exists());
+    assert!(!edge_manifest.exists());
+    assert!(reg.get(chrome_key).is_none());
+    assert!(reg.get(edge_key).is_none());
+
+    // Registry write failure propagates clear error.
+    *reg.fail_write_subkey.lock() = Some(edge_key.to_string());
+    let write_err =
+        install_bifrost_native_host_in_with_registry(dir.path(), &fake_exe, &host_dirs, Some(&reg))
+            .unwrap_err();
+    assert!(write_err.to_string().contains("HKCU\\"));
+    assert!(write_err.to_string().contains("Edge"));
+    *reg.fail_write_subkey.lock() = None;
+
+    // Registry read-back failure propagates error.
+    *reg.fail_read_subkey.lock() = Some(chrome_key.to_string());
+    let read_err =
+        install_bifrost_native_host_in_with_registry(dir.path(), &fake_exe, &host_dirs, Some(&reg))
+            .unwrap_err();
+    assert!(read_err.to_string().contains("failed to verify"));
+    *reg.fail_read_subkey.lock() = None;
+
+    // Registry read-back mismatch propagates verification error.
+    *reg.corrupt_read_value.lock() =
+        Some((edge_key.to_string(), r"C:\wrong\host.json".to_string()));
+    let mismatch_err =
+        install_bifrost_native_host_in_with_registry(dir.path(), &fake_exe, &host_dirs, Some(&reg))
+            .unwrap_err();
+    assert!(mismatch_err.to_string().contains("verification failed"));
+    *reg.corrupt_read_value.lock() = None;
+}
+
+#[tokio::test]
+async fn windows_codex_compat_registry_backup_override_idempotency_and_restore() {
+    let dir = tempdir().unwrap();
+    let chrome_root = dir.path().join("Chrome").join("User Data");
+    let edge_root = dir.path().join("Edge").join("User Data");
+    std::fs::create_dir_all(&chrome_root).unwrap();
+    std::fs::create_dir_all(&edge_root).unwrap();
+    let chrome_hosts = chrome_root.join("NativeMessagingHosts");
+    let edge_hosts = edge_root.join("NativeMessagingHosts");
+    let host_dirs = vec![
+        ("chrome".to_string(), chrome_hosts.clone()),
+        ("edge".to_string(), edge_hosts.clone()),
+    ];
+
+    let chrome_codex_key = r"Software\Google\Chrome\NativeMessagingHosts\com.openai.codexextension";
+    let edge_codex_key = r"Software\Microsoft\Edge\NativeMessagingHosts\com.openai.codexextension";
+
+    // Seed an external Codex manifest referenced ONLY via Edge's Windows registry key.
+    let external_dir = dir.path().join("ExternalCodex");
+    std::fs::create_dir_all(&external_dir).unwrap();
+    let external_codex_manifest = external_dir.join("com.openai.codexextension.json");
+    let upstream_bin = r"C:\Program Files\OpenAI\Codex\codex-host.exe";
+    std::fs::write(
+        &external_codex_manifest,
+        json!({
+            "name": CODEX_NATIVE_HOST_NAME,
+            "path": upstream_bin,
+            "type": "stdio",
+            "allowed_origins": ["chrome-extension://odlomjlbamekndcpllcnffbgeohgkmjh/"]
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let reg = MockNativeHostRegistry::default();
+    assert!(!detect_codex_extension_host_in_with_registry(
+        &[],
+        Some(&reg)
+    ));
+
+    reg.set(
+        edge_codex_key,
+        &external_codex_manifest.display().to_string(),
+    );
+    assert!(detect_codex_extension_host_in_with_registry(
+        &[],
+        Some(&reg)
+    ));
+
+    // Enable Codex compat bridge: backs up Edge's original registry value + upstream_host_path,
+    // records Chrome as None, writes manifests & updates both registry keys.
+    let fake_exe = dir.path().join("bifrost.exe");
+    let written =
+        enable_codex_compat_bridge_in_with_registry(dir.path(), &fake_exe, &host_dirs, Some(&reg))
+            .expect("enable codex compat with registry");
+    assert_eq!(written.len(), 2);
+
+    let chrome_compat_manifest = chrome_hosts.join(format!("{CODEX_NATIVE_HOST_NAME}.json"));
+    let edge_compat_manifest = edge_hosts.join(format!("{CODEX_NATIVE_HOST_NAME}.json"));
+    assert_eq!(
+        reg.get(chrome_codex_key).as_deref(),
+        Some(chrome_compat_manifest.display().to_string().as_str())
+    );
+    assert_eq!(
+        reg.get(edge_codex_key).as_deref(),
+        Some(edge_compat_manifest.display().to_string().as_str())
+    );
+
+    let backup_raw = std::fs::read_to_string(codex_backup_file_path(dir.path())).unwrap();
+    let backup: CodexBackupRecord = serde_json::from_str(&backup_raw).unwrap();
+    assert_eq!(backup.upstream_host_path.as_deref(), Some(upstream_bin));
+    assert_eq!(
+        backup
+            .original_registry_values
+            .get(edge_codex_key)
+            .and_then(|v| v.as_deref()),
+        Some(external_codex_manifest.display().to_string().as_str())
+    );
+    assert_eq!(
+        backup.original_registry_values.get(chrome_codex_key),
+        Some(&None)
+    );
+
+    // Status probe confirms codex_compat_enabled requires BOTH manifest and matching registry key.
+    let st_enabled =
+        probe_extension_bridge_status_with_dirs_and_registry(dir.path(), &host_dirs, Some(&reg))
+            .await;
+    assert!(st_enabled.codex_compat_enabled);
+
+    // Calling enable a second time must be idempotent and NOT clobber backed-up original registry values.
+    enable_codex_compat_bridge_in_with_registry(dir.path(), &fake_exe, &host_dirs, Some(&reg))
+        .unwrap();
+    let backup2: CodexBackupRecord =
+        serde_json::from_str(&std::fs::read_to_string(codex_backup_file_path(dir.path())).unwrap())
+            .unwrap();
+    assert_eq!(
+        backup2
+            .original_registry_values
+            .get(edge_codex_key)
+            .and_then(|v| v.as_deref()),
+        Some(external_codex_manifest.display().to_string().as_str())
+    );
+
+    // Restore: Edge registry key returns to external_codex_manifest; Chrome key is deleted!
+    let restored =
+        restore_codex_native_host_in_with_registry(dir.path(), &host_dirs, Some(&reg)).unwrap();
+    assert!(restored >= 2);
+    assert_eq!(
+        reg.get(edge_codex_key).as_deref(),
+        Some(external_codex_manifest.display().to_string().as_str())
+    );
+    assert!(reg.get(chrome_codex_key).is_none());
+    assert!(!chrome_compat_manifest.exists());
+    assert!(!edge_compat_manifest.exists());
+    assert!(!codex_backup_file_path(dir.path()).exists());
+
+    let st_restored =
+        probe_extension_bridge_status_with_dirs_and_registry(dir.path(), &host_dirs, Some(&reg))
+            .await;
+    assert!(!st_restored.codex_compat_enabled);
+
+    // Fallback cleanup without backup file: removing backup still cleans Bifrost compat registry keys.
+    reg.remove(edge_codex_key);
+    enable_codex_compat_bridge_in_with_registry(dir.path(), &fake_exe, &host_dirs, Some(&reg))
+        .unwrap();
+    std::fs::remove_file(codex_backup_file_path(dir.path())).unwrap();
+    let cleaned =
+        restore_codex_native_host_in_with_registry(dir.path(), &host_dirs, Some(&reg)).unwrap();
+    assert!(cleaned >= 2);
+    assert!(reg.get(chrome_codex_key).is_none());
+    assert!(reg.get(edge_codex_key).is_none());
+
+    // Without backup, restore must NOT touch an existing non-Bifrost Codex manifest or its registry key.
+    let native_codex_file = edge_hosts.join(format!("{CODEX_NATIVE_HOST_NAME}.json"));
+    let native_codex_body = json!({
+        "name": CODEX_NATIVE_HOST_NAME,
+        "path": upstream_bin,
+        "type": "stdio"
+    })
+    .to_string();
+    std::fs::write(&native_codex_file, &native_codex_body).unwrap();
+    reg.set(edge_codex_key, &native_codex_file.display().to_string());
+    let untouched =
+        restore_codex_native_host_in_with_registry(dir.path(), &host_dirs, Some(&reg)).unwrap();
+    assert_eq!(untouched, 0);
+    assert!(native_codex_file.exists());
+    assert_eq!(
+        reg.get(edge_codex_key).as_deref(),
+        Some(native_codex_file.display().to_string().as_str())
+    );
+}
+
+#[cfg(target_os = "windows")]
+#[test]
+fn windows_hkcu_registry_real_roundtrip_on_isolated_test_key() {
+    use crate::browser::extension::WindowsHkcuRegistry;
+    let reg = WindowsHkcuRegistry;
+    let subkey = format!(
+        r"Software\Bifrost\TestNativeMessagingHosts\{}",
+        uuid::Uuid::new_v4()
+    );
+    let expected = r"C:\Temp\com.bifrost.browserhost.json";
+
+    assert_eq!(reg.read_default_value(&subkey).unwrap(), None);
+    reg.write_default_value(&subkey, expected).unwrap();
+    assert_eq!(
+        reg.read_default_value(&subkey).unwrap().as_deref(),
+        Some(expected)
+    );
+    assert!(reg.delete_key(&subkey).unwrap());
+    assert!(!reg.delete_key(&subkey).unwrap());
+    assert_eq!(reg.read_default_value(&subkey).unwrap(), None);
 }

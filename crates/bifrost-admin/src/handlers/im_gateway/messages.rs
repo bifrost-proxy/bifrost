@@ -306,10 +306,74 @@ async fn handle_messages_send_with_delegation(
     handle_messages_send_body(service, body).await
 }
 
+/// Strips disallowed C0 control characters (including `\x07` BEL, `\x08` BS, `\x00` NUL, etc.)
+/// and ASCII DEL (`\x7F`) from outbound IM text while strictly preserving `\n`, `\r`, `\t`,
+/// printable ASCII, Markdown syntax, and all UTF-8 characters (Chinese, Emoji, ZWJ sequences).
+pub(crate) fn sanitize_im_text(input: &str) -> String {
+    input
+        .chars()
+        .filter(|&ch| {
+            !matches!(
+                ch,
+                '\u{0000}'..='\u{0008}'
+                    | '\u{000B}'..='\u{000C}'
+                    | '\u{000E}'..='\u{001F}'
+                    | '\u{007F}'
+            )
+        })
+        .collect()
+}
+
+pub(crate) fn sanitize_send_message_request(body: &mut SendMessageRequest) {
+    for part in &mut body.parts {
+        match part {
+            SendPartRequest::Text { text }
+            | SendPartRequest::Post { text }
+            | SendPartRequest::Markdown { text } => {
+                *text = sanitize_im_text(text);
+            }
+            SendPartRequest::Image { .. }
+            | SendPartRequest::File { .. }
+            | SendPartRequest::NativeCard { .. } => {}
+        }
+    }
+    if let Some(text) = &mut body.text {
+        *text = sanitize_im_text(text);
+    }
+    if body.msg_type == "text" {
+        match &mut body.content {
+            serde_json::Value::String(text) => {
+                *text = sanitize_im_text(text);
+            }
+            serde_json::Value::Object(map) => {
+                if let Some(serde_json::Value::String(text)) = map.get_mut("text") {
+                    *text = sanitize_im_text(text);
+                }
+            }
+            _ => {}
+        }
+    }
+    if let Some(rich_card) = &mut body.rich_card {
+        if let Some(title) = &mut rich_card.title {
+            *title = sanitize_im_text(title);
+        }
+        if let Some(text) = &mut rich_card.text {
+            *text = sanitize_im_text(text);
+        }
+        if let Some(image_alt) = &mut rich_card.image_alt {
+            *image_alt = sanitize_im_text(image_alt);
+        }
+    }
+    for follow_up in &mut body.follow_ups {
+        *follow_up = sanitize_im_text(follow_up);
+    }
+}
+
 pub(crate) async fn handle_messages_send_body(
     service: &ImGatewayService,
-    body: SendMessageRequest,
+    mut body: SendMessageRequest,
 ) -> Response<BoxBody> {
+    sanitize_send_message_request(&mut body);
     if !body.parts.is_empty() || body.destination.is_some() {
         return handle_message_bundle_send(service, body).await;
     }
@@ -1931,6 +1995,127 @@ pub(super) async fn handle_route_resume(
     match service.route_store.update(route) {
         Ok(()) => json_response(&serde_json::json!({"success": true, "enabled": true})),
         Err(e) => error_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
+    }
+}
+
+#[cfg(test)]
+mod sanitize_tests {
+    use super::*;
+
+    #[test]
+    fn sanitize_im_text_strips_c0_controls_and_del_while_preserving_whitespace_utf8_and_markdown() {
+        let dirty = "Hello\x07world\x08!\x00\x01\x0b\x0c\x1b\x7f\n\t第二行\r\n**加粗** `code` 🚀👨‍💻";
+        assert_eq!(
+            sanitize_im_text(dirty),
+            "Helloworld!\n\t第二行\r\n**加粗** `code` 🚀👨‍💻"
+        );
+        assert_eq!(sanitize_im_text("\x07\x08\x00"), "");
+    }
+
+    #[test]
+    fn sanitize_send_message_request_cleans_parts_legacy_text_rich_card_and_follow_ups() {
+        let mut req = SendMessageRequest {
+            provider_id: Some("feishu-main".to_string()),
+            target_id: None,
+            msg_type: "text".to_string(),
+            content: serde_json::json!({ "text": "obj\x07text\nline2" }),
+            text: Some("body\x08text\t🚀".to_string()),
+            card: None,
+            image: None,
+            rich_card: Some(SendRichCardRequest {
+                title: Some("标题\x07".to_string()),
+                text: Some("正文\x08\r\n`md`".to_string()),
+                image_key: None,
+                image: None,
+                image_alt: Some("alt\x00img".to_string()),
+            }),
+            destination: None,
+            parts: vec![
+                SendPartRequest::Text {
+                    text: "plain\x07\x08\n中文".to_string(),
+                },
+                SendPartRequest::Post {
+                    text: "post\x07`a`\x08`b`\n🚀".to_string(),
+                },
+                SendPartRequest::Markdown {
+                    text: "md\x00\x1b\t**ok**".to_string(),
+                },
+                SendPartRequest::Image {
+                    image_key: "img_1".to_string(),
+                },
+            ],
+            reply_to_message_id: None,
+            reply_in_thread: false,
+            idempotency_key: None,
+            follow_ups: vec!["下一步\x07？".to_string()],
+        };
+
+        sanitize_send_message_request(&mut req);
+
+        assert_eq!(req.content, serde_json::json!({ "text": "objtext\nline2" }));
+        assert_eq!(req.text.as_deref(), Some("bodytext\t🚀"));
+        let rc = req.rich_card.as_ref().unwrap();
+        assert_eq!(rc.title.as_deref(), Some("标题"));
+        assert_eq!(rc.text.as_deref(), Some("正文\r\n`md`"));
+        assert_eq!(rc.image_alt.as_deref(), Some("altimg"));
+        assert_eq!(req.follow_ups, vec!["下一步？".to_string()]);
+        match &req.parts[0] {
+            SendPartRequest::Text { text } => assert_eq!(text, "plain\n中文"),
+            other => panic!("unexpected part: {other:?}"),
+        }
+        match &req.parts[1] {
+            SendPartRequest::Post { text } => assert_eq!(text, "post`a``b`\n🚀"),
+            other => panic!("unexpected part: {other:?}"),
+        }
+        match &req.parts[2] {
+            SendPartRequest::Markdown { text } => assert_eq!(text, "md\t**ok**"),
+            other => panic!("unexpected part: {other:?}"),
+        }
+
+        // Also cover direct Value::String content when msg_type == "text".
+        let mut string_content_req = SendMessageRequest {
+            provider_id: Some("feishu-main".to_string()),
+            target_id: None,
+            msg_type: "text".to_string(),
+            content: serde_json::Value::String("raw\x07\x08\nok".to_string()),
+            text: None,
+            card: None,
+            image: None,
+            rich_card: None,
+            destination: None,
+            parts: vec![],
+            reply_to_message_id: None,
+            reply_in_thread: false,
+            idempotency_key: None,
+            follow_ups: vec![],
+        };
+        sanitize_send_message_request(&mut string_content_req);
+        assert_eq!(
+            string_content_req.content,
+            serde_json::Value::String("raw\nok".to_string())
+        );
+
+        // A part containing only disallowed control chars becomes empty and fails validation.
+        let mut only_controls = SendMessageRequest {
+            provider_id: Some("feishu-main".to_string()),
+            target_id: None,
+            msg_type: "interactive".to_string(),
+            content: serde_json::Value::Null,
+            text: None,
+            card: None,
+            image: None,
+            rich_card: None,
+            destination: Some(SendDestinationRequest::Owner),
+            parts: vec![SendPartRequest::Post {
+                text: "\x07\x08\x00".to_string(),
+            }],
+            reply_to_message_id: None,
+            reply_in_thread: false,
+            idempotency_key: None,
+            follow_ups: vec![],
+        };
+        sanitize_send_message_request(&mut only_controls);
+        assert!(validate_send_part(&only_controls.parts[0]).is_err());
     }
 }
 

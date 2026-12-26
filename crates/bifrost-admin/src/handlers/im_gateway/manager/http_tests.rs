@@ -4803,7 +4803,11 @@ async fn feishu_doc_comment_reactions_send_routing_and_merge_forward_hydration()
         None,
     )
     .expect("manager context");
-    assert!(mgr_ctx.contains("--text \"<short ack"));
+    if cfg!(windows) {
+        assert!(mgr_ctx.contains("--text '<short ack"));
+    } else {
+        assert!(mgr_ctx.contains("--text \"<short ack"));
+    }
     assert!(mgr_ctx.contains("--receive-id-type 'open_id' --receive-id 'ou_owner'"));
 
     // 5. `fetch_message` on `merge_forward` extracts ALL child text & card messages!

@@ -2379,3 +2379,82 @@ fn parse_send_args_supports_post_and_post_file_parts() {
         "application/octet-stream"
     );
 }
+
+#[test]
+fn im_send_sanitizes_disallowed_c0_control_chars_and_preserves_whitespace_utf8_markdown() {
+    let dirty = "前缀\x07中段\x08尾段\x00\x0b\x0c\x1b\x7f\n\t**Markdown** `code`\r\n🎉👨‍💻";
+    assert_eq!(
+        sanitize_im_text(dirty),
+        "前缀中段尾段\n\t**Markdown** `code`\r\n🎉👨‍💻"
+    );
+
+    let dir = tempfile::tempdir().unwrap();
+    let post_file = dir.path().join("dirty-post.md");
+    std::fs::write(&post_file, "文件\x07内容\x08\n`ok`").unwrap();
+    let md_file = dir.path().join("dirty.md");
+    std::fs::write(&md_file, "卡片\x00内容\x07\t🚀").unwrap();
+
+    let parsed = parse_send_args(&[
+        "feishu-main".into(),
+        "--chat-id".into(),
+        "oc_1".into(),
+        "--text".into(),
+        "txt\x07\x08\n中文".into(),
+        "--post".into(),
+        "post\x07`a`\x08`b`\r\n🚀".into(),
+        "--post-file".into(),
+        post_file.display().to_string(),
+        "--markdown".into(),
+        "md\x00\x1b\t**bold**".into(),
+        "--markdown-file".into(),
+        md_file.display().to_string(),
+        "--card-title".into(),
+        "卡片\x07标题".into(),
+        "--card-text".into(),
+        "卡片\x08正文\n第二行".into(),
+        "--card-image-key".into(),
+        "img_k".into(),
+        "--card-image-alt".into(),
+        "图\x00注".into(),
+        "--follow-up".into(),
+        "追问\x07建议".into(),
+    ])
+    .expect("parse send args with control chars");
+
+    let caps = json!({
+        "parts": {
+            "text": { "support": "native" },
+            "post": { "support": "native" },
+            "markdown": { "support": "native" },
+            "native_card": { "support": "native" }
+        }
+    });
+    let parts = prepare_send_parts("127.0.0.1", 1, "feishu-main", &parsed, &caps)
+        .expect("prepare sanitized parts");
+    assert_eq!(parts[0], json!({ "type": "text", "text": "txt\n中文" }));
+    assert_eq!(
+        parts[1],
+        json!({ "type": "post", "text": "post`a``b`\r\n🚀" })
+    );
+    assert_eq!(
+        parts[2],
+        json!({ "type": "post", "text": "文件内容\n`ok`" })
+    );
+    assert_eq!(
+        parts[3],
+        json!({ "type": "markdown", "text": "md\t**bold**" })
+    );
+    assert_eq!(
+        parts[4],
+        json!({ "type": "markdown", "text": "卡片内容\t🚀" })
+    );
+    assert_eq!(parts[5]["card"]["header"]["title"]["content"], "卡片标题");
+    assert_eq!(parts[5]["card"]["elements"][0]["alt"]["content"], "图注");
+    assert_eq!(
+        parts[5]["card"]["elements"][1]["content"],
+        "卡片正文\n第二行"
+    );
+
+    let body = build_send_body("feishu-main", &parsed, parts).expect("build send body");
+    assert_eq!(body["follow_ups"], json!(["追问建议"]));
+}

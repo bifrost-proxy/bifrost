@@ -1397,6 +1397,24 @@ fn next_send_arg(args: &[String], index: &mut usize) -> Result<String> {
 }
 #[rustfmt::skip] fn send_config_error<T>(message: impl Into<String>) -> Result<T> { Err(bifrost_core::BifrostError::Config(message.into())) }
 #[rustfmt::skip] fn resolved_provider_id(response: &Value) -> Result<String> { response["provider_id"].as_str().filter(|value| !value.trim().is_empty()).map(str::to_string).ok_or_else(|| bifrost_core::BifrostError::Parse("provider resolve response is missing provider_id".to_string())) }
+/// Strips disallowed C0 control characters (including `\x07` BEL, `\x08` BS, `\x00` NUL, etc.)
+/// and ASCII DEL (`\x7F`) from outbound IM text while strictly preserving `\n`, `\r`, `\t`,
+/// printable ASCII, Markdown syntax, and all UTF-8 characters (Chinese, Emoji, ZWJ sequences).
+fn sanitize_im_text(input: &str) -> String {
+    input
+        .chars()
+        .filter(|&ch| {
+            !matches!(
+                ch,
+                '\u{0000}'..='\u{0008}'
+                    | '\u{000B}'..='\u{000C}'
+                    | '\u{000E}'..='\u{001F}'
+                    | '\u{007F}'
+            )
+        })
+        .collect()
+}
+
 fn build_send_body(provider_id: &str, args: &ImSendArgs, parts: Vec<Value>) -> Result<Value> {
     let destination = if let Some(target_id) = &args.target {
         json!({ "mode": "target", "target_id": target_id })
@@ -1421,7 +1439,12 @@ fn build_send_body(provider_id: &str, args: &ImSendArgs, parts: Vec<Value>) -> R
         body["idempotency_key"] = json!(key);
     }
     if !args.follow_ups.is_empty() {
-        body["follow_ups"] = json!(args.follow_ups);
+        let cleaned_follow_ups: Vec<String> = args
+            .follow_ups
+            .iter()
+            .map(|item| sanitize_im_text(item))
+            .collect();
+        body["follow_ups"] = json!(cleaned_follow_ups);
     }
     Ok(body)
 }
@@ -1444,15 +1467,21 @@ fn prepare_send_parts(
         };
         ensure_send_capability(capabilities, kind)?;
         let value = match part {
-            ImSendPartArg::Text(text) => scalar_send_part("text", "text", text.as_str()),
-            ImSendPartArg::Post(text) => scalar_send_part("post", "text", text.as_str()),
-            ImSendPartArg::PostFile(path) => {
-                scalar_send_part("post", "text", read_text_send_file(path, "post Markdown")?)
+            ImSendPartArg::Text(text) => scalar_send_part("text", "text", sanitize_im_text(text)),
+            ImSendPartArg::Post(text) => scalar_send_part("post", "text", sanitize_im_text(text)),
+            ImSendPartArg::PostFile(path) => scalar_send_part(
+                "post",
+                "text",
+                sanitize_im_text(&read_text_send_file(path, "post Markdown")?),
+            ),
+            ImSendPartArg::Markdown(text) => {
+                scalar_send_part("markdown", "text", sanitize_im_text(text))
             }
-            ImSendPartArg::Markdown(text) => scalar_send_part("markdown", "text", text.as_str()),
-            ImSendPartArg::MarkdownFile(path) => {
-                scalar_send_part("markdown", "text", read_text_send_file(path, "Markdown")?)
-            }
+            ImSendPartArg::MarkdownFile(path) => scalar_send_part(
+                "markdown",
+                "text",
+                sanitize_im_text(&read_text_send_file(path, "Markdown")?),
+            ),
             ImSendPartArg::ImageFile(path) => scalar_send_part(
                 "image",
                 "image_key",
@@ -1495,17 +1524,19 @@ fn prepare_send_parts(
         };
         let mut elements = Vec::new();
         if let Some(image_key) = image_key {
-            elements.push(card_image_element(
-                image_key,
-                args.card_image_alt.as_deref().unwrap_or("image"),
-            ));
+            let clean_alt = args
+                .card_image_alt
+                .as_deref()
+                .map(sanitize_im_text)
+                .unwrap_or_else(|| "image".to_string());
+            elements.push(card_image_element(image_key, &clean_alt));
         }
         if let Some(text) = &args.card_text {
-            elements.push(json!({ "tag": "markdown", "content": text }));
+            elements.push(json!({ "tag": "markdown", "content": sanitize_im_text(text) }));
         }
         let mut card = json!({ "config": { "wide_screen_mode": true }, "elements": elements });
         if let Some(title) = &args.card_title {
-            card["header"] = card_header(title);
+            card["header"] = card_header(&sanitize_im_text(title));
         }
         parts.push(json!({ "type": "native_card", "card": card }));
     }
@@ -1709,6 +1740,9 @@ fn print_im_send_help() {
     println!("CONTENT (repeatable, sent in argument order):");
     println!("    --text <TEXT>");
     println!("    --post <MARKDOWN> | --post-file <PATH>");
+    println!(
+        "      (Windows PowerShell: wrap inline --post/--markdown in single quotes '...' or use --post-file so backticks are not escaped)"
+    );
     println!("    --markdown <MARKDOWN> | --markdown-file <PATH>");
     println!("    --image <PATH> | --image-file <PATH> | --image-key <KEY>");
     println!("    --file <PATH> | --file-key <KEY>");
