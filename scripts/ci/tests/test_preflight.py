@@ -134,6 +134,29 @@ fn runs_on_windows_too() {
         self.assertEqual(len(violations), 1)
         self.assertIn("breaks-windows", violations[0])
 
+    def test_windows_pitfall_only_lines_ignores_preexisting_untouched_lines(self) -> None:
+        source = """
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn old_test() {
+        let legacy = "/tmp/preexisting-line";
+        assert!(!legacy.is_empty());
+    }
+
+    #[test]
+    fn new_test() {
+        let fresh = "/tmp/newly-added-line";
+        assert!(!fresh.is_empty());
+    }
+}
+"""
+        violations = preflight_checks.scan_rust_file_for_windows_pitfalls(
+            "crates/demo/src/lib.rs", source, only_lines={11, 12, 13}
+        )
+        self.assertEqual(len(violations), 1)
+        self.assertIn("newly-added-line", violations[0])
+
     @unittest.skipUnless(BASH, "bash is required")
     def test_test_fast_dry_run_sanitizes_env_and_respects_nextest_fallback(self) -> None:
         env = dict(os.environ)

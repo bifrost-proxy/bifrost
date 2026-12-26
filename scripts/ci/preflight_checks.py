@@ -142,10 +142,14 @@ def resolve_base_ref(repo_root: Path, explicit: str | None) -> str | None:
     return None
 
 
-def changed_rust_files(
+HUNK_HEADER_RE = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@")
+
+
+def changed_rust_lines(
     repo_root: Path, base_ref: str | None, *, committed: bool
-) -> list[str]:
-    paths: set[str] = set()
+) -> dict[str, set[int] | None]:
+    """Return {rel_path: set_of_added_line_numbers_or_None_for_whole_file}."""
+    selected: dict[str, set[int] | None] = {}
     if base_ref:
         mb = _git(repo_root, "merge-base", base_ref, "HEAD")
         diff_base = mb.stdout.strip() if mb.returncode == 0 and mb.stdout.strip() else base_ref
@@ -153,7 +157,7 @@ def changed_rust_files(
         diff = _git(
             repo_root,
             "diff",
-            "--name-only",
+            "-U0",
             "--diff-filter=AM",
             revision,
             "--",
@@ -161,7 +165,23 @@ def changed_rust_files(
             "desktop/src-tauri/src/**/*.rs",
         )
         if diff.returncode == 0:
-            paths.update(p for p in diff.stdout.splitlines() if p.endswith(".rs"))
+            current_file: str | None = None
+            for line in diff.stdout.splitlines():
+                if line.startswith("+++ b/"):
+                    candidate = line[6:]
+                    if candidate.endswith(".rs"):
+                        current_file = candidate
+                        selected.setdefault(current_file, set())
+                    else:
+                        current_file = None
+                elif current_file is not None and line.startswith("@@ "):
+                    match = HUNK_HEADER_RE.match(line)
+                    if match:
+                        start = int(match.group(1))
+                        count = int(match.group(2)) if match.group(2) is not None else 1
+                        lines_set = selected[current_file]
+                        if lines_set is not None and count > 0:
+                            lines_set.update(range(start, start + count))
     if not committed:
         untracked = _git(
             repo_root,
@@ -173,8 +193,10 @@ def changed_rust_files(
             "desktop/src-tauri/src/**/*.rs",
         )
         if untracked.returncode == 0:
-            paths.update(p for p in untracked.stdout.splitlines() if p.endswith(".rs"))
-    return sorted(paths)
+            for path in untracked.stdout.splitlines():
+                if path.endswith(".rs"):
+                    selected[path] = None
+    return dict(sorted(selected.items()))
 
 
 def strip_line_comment_and_count_braces(line: str) -> tuple[str, int, int]:
@@ -243,7 +265,9 @@ def is_rust_test_file(rel_path: str) -> bool:
     return bool(RUST_TEST_FILE_RE.match(rel_path.replace("\\", "/")))
 
 
-def scan_rust_file_for_windows_pitfalls(rel_path: str, source: str) -> list[str]:
+def scan_rust_file_for_windows_pitfalls(
+    rel_path: str, source: str, *, only_lines: set[int] | None = None
+) -> list[str]:
     """Return violations for hardcoded Unix /tmp literals in cross-platform Rust tests."""
     whole_file_is_test = is_rust_test_file(rel_path)
     violations: list[str] = []
@@ -292,7 +316,8 @@ def scan_rust_file_for_windows_pitfalls(rel_path: str, source: str) -> list[str]
         in_unix_scope = bool(unix_depths) or opening_unix_block or pending_unix
 
         if (
-            in_test_scope
+            (only_lines is None or line_no in only_lines)
+            and in_test_scope
             and not in_unix_scope
             and not has_opt_out
             and HARDCODED_TMP_LITERAL_RE.search(code)
@@ -324,20 +349,24 @@ def check_windows_pitfalls(
     explicit_files: Sequence[str] | None = None,
 ) -> tuple[int, list[str]]:
     if explicit_files is not None:
-        files = [f for f in explicit_files if f.endswith(".rs")]
+        file_lines: dict[str, set[int] | None] = {
+            f: None for f in explicit_files if f.endswith(".rs")
+        }
     else:
         resolved_base = resolve_base_ref(repo_root, base_ref)
-        files = changed_rust_files(repo_root, resolved_base, committed=committed)
+        file_lines = changed_rust_lines(repo_root, resolved_base, committed=committed)
 
     violations: list[str] = []
     checked = 0
-    for rel_path in files:
+    for rel_path, only_lines in file_lines.items():
         full_path = repo_root / rel_path
         if not full_path.is_file():
             continue
         checked += 1
         source = full_path.read_text(encoding="utf-8", errors="replace")
-        violations.extend(scan_rust_file_for_windows_pitfalls(rel_path, source))
+        violations.extend(
+            scan_rust_file_for_windows_pitfalls(rel_path, source, only_lines=only_lines)
+        )
     return checked, violations
 
 
