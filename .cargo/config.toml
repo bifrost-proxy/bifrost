@@ -1,0 +1,11 @@
+# Safe macOS debug/test linking speedup: avoids slow dsymutil pass on every
+# test binary while preserving full DWARF debug info.
+# External linkers (mold/lld) are intentionally not forced here so all local
+# developer machines and Windows/cross-compilation environments work out of
+# the box.
+
+[target.aarch64-apple-darwin]
+rustflags = ["-C", "split-debuginfo=unpacked"]
+
+[target.x86_64-apple-darwin]
+rustflags = ["-C", "split-debuginfo=unpacked"]

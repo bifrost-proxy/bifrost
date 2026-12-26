@@ -147,6 +147,10 @@ impl CurlCommand {
         if let Some(ref proxy) = self.proxy {
             args.push("-x".to_string());
             args.push(proxy.clone());
+            // Explicit proxy requests must not be bypassed by ambient NO_PROXY=*
+            // set to isolate local developer test suites from host proxies.
+            args.push("--noproxy".to_string());
+            args.push(String::new());
         }
 
         if let Some(ref proxy_user) = self.proxy_user {
@@ -200,7 +204,11 @@ impl CurlCommand {
     pub async fn execute(&self) -> Result<CurlResult, std::io::Error> {
         let args = self.build_args();
 
-        let output = Command::new("curl")
+        let mut command = Command::new("curl");
+        if self.proxy.is_some() {
+            command.env_remove("NO_PROXY").env_remove("no_proxy");
+        }
+        let output = command
             .args(&args)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -375,9 +383,17 @@ mod tests {
         let args = cmd.build_args();
         assert!(args.contains(&"-x".to_string()));
         assert!(args.contains(&"http://127.0.0.1:8080".to_string()));
+        let noproxy_idx = args
+            .iter()
+            .position(|arg| arg == "--noproxy")
+            .expect("proxied curl command should pass --noproxy");
+        assert_eq!(args.get(noproxy_idx + 1).map(String::as_str), Some(""));
         assert!(args.contains(&"-X".to_string()));
         assert!(args.contains(&"POST".to_string()));
         assert!(args.contains(&"-k".to_string()));
+
+        let direct = CurlCommand::new("http://127.0.0.1:8080/health").build_args();
+        assert!(!direct.iter().any(|arg| arg == "--noproxy"));
     }
 
     #[tokio::test]

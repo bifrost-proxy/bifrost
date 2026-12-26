@@ -267,6 +267,48 @@ def clear_profiles(target_dir: Path) -> int:
     return removed
 
 
+PROXY_ENV_VARS = (
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "ALL_PROXY",
+    "http_proxy",
+    "https_proxy",
+    "all_proxy",
+)
+RUSTC_WRAPPER_ENV_VARS = (
+    "RUSTC_WRAPPER",
+    "CARGO_BUILD_RUSTC_WRAPPER",
+    "RUSTC_WORKSPACE_WRAPPER",
+)
+
+
+def sanitized_coverage_env(
+    base_env: dict[str, str], *, jobs: int, target_dir: Path
+) -> dict[str, str]:
+    """Build a clean coverage environment free of sccache wrappers and ambient proxies."""
+    env = dict(base_env)
+    for var in RUSTC_WRAPPER_ENV_VARS:
+        env.pop(var, None)
+    for var in PROXY_ENV_VARS:
+        env.pop(var, None)
+    env.update(
+        {
+            "BIFROST_DISABLE_TRAY": "1",
+            "BIFROST_SYNC_DISABLE_AUTO_LOGIN_PROMPT": "1",
+            "CARGO_BUILD_JOBS": str(jobs),
+            "CARGO_INCREMENTAL": "0",
+            "CARGO_LLVM_COV_BUILD_DIR": str(target_dir),
+            "CARGO_LLVM_COV_TARGET_DIR": str(target_dir),
+            "CARGO_TARGET_DIR": str(target_dir),
+            "NO_PROXY": "*",
+            "no_proxy": "*",
+            "RAYON_NUM_THREADS": str(jobs),
+            "SKIP_FRONTEND_BUILD": "1",
+        }
+    )
+    return env
+
+
 def print_command(command: Sequence[str]) -> None:
     import shlex
 
@@ -377,19 +419,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         if removed:
             print(f"Reset {removed} stale coverage profile(s); kept compiled artifacts.")
 
-        env = os.environ.copy()
-        env.update(
-            {
-                "BIFROST_DISABLE_TRAY": "1",
-                "BIFROST_SYNC_DISABLE_AUTO_LOGIN_PROMPT": "1",
-                "CARGO_BUILD_JOBS": str(args.jobs),
-                "CARGO_INCREMENTAL": "0",
-                "CARGO_LLVM_COV_BUILD_DIR": str(target_dir),
-                "CARGO_LLVM_COV_TARGET_DIR": str(target_dir),
-                "CARGO_TARGET_DIR": str(target_dir),
-                "RAYON_NUM_THREADS": str(args.jobs),
-                "SKIP_FRONTEND_BUILD": "1",
-            }
+        env = sanitized_coverage_env(
+            dict(os.environ), jobs=args.jobs, target_dir=target_dir
         )
         collected = run(command, cwd=repo_root, env=env, capture_output=False)
         if collected.returncode != 0:

@@ -108,7 +108,8 @@ class ProxyFixtureBuildContractTests(unittest.TestCase):
         self.assertIn("steps: &macos-arm-cli-steps", release)
         self.assertIn("name: ${{ env.CLI_ARTIFACT }}", release)
         self.assertIn("steps: *macos-arm-cli-steps", fixture)
-        self.assertNotIn("needs:", fixture)
+        self.assertIn("needs: [build-web]", fixture)
+        self.assertNotIn("build-cli-macos-aarch64", fixture)
         self.assertEqual(source.count("build-macos-proxy-fixture"), 2)
         self.assertIn("needs: [build-cli-macos-aarch64, build-macos-proxy-fixture]", source)
         download = source.split("- name: Download fixture-only proxy test binary", 1)[1]
