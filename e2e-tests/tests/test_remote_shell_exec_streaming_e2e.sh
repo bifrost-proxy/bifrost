@@ -422,10 +422,10 @@ assert_recent_call_metadata() {
     assert_equals "$expected_policy_id" "$policy_id" "${label_prefix}: Recent Calls should record policy_id" || return 1
     assert_equals "$expected_exec_mode" "$exec_mode" "${label_prefix}: Recent Calls should record exec_mode" || return 1
 
-    if [[ "$stdout_digest" =~ ^[0-9a-f]{40}$ ]]; then
+    if [[ "$stdout_digest" =~ ^[0-9a-f]{64}$ ]]; then
         _log_pass "${label_prefix}: Recent Calls should record stdout_digest"
     else
-        _log_fail "${label_prefix}: Recent Calls should record stdout_digest" "40-char sha1" "$stdout_digest"
+        _log_fail "${label_prefix}: Recent Calls should record stdout_digest" "64-char sha256" "$stdout_digest"
         return 1
     fi
 }
