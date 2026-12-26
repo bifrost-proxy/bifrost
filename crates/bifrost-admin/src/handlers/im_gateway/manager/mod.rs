@@ -173,6 +173,8 @@ struct SpawnTaskRequest {
     receive_id: Option<String>,
     #[serde(default)]
     reply_to_message_id: Option<String>,
+    #[serde(default, alias = "reply_in_thread")]
+    reply_in_thread: bool,
     #[serde(default)]
     thread_id: Option<String>,
     #[serde(default)]
@@ -955,6 +957,37 @@ async fn handle_spawn_task(
         .map(|value| truncate_worker_title_text(value, 64))
         .unwrap_or_else(|| default_task_name(&prompt));
 
+    let normalized_reply_to = body
+        .reply_to_message_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .map(ToString::to_string);
+    let mut resolved_thread_id = body
+        .thread_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .map(ToString::to_string);
+    let im_reply_in_thread = body.reply_in_thread
+        || resolved_thread_id.is_some()
+        || (normalized_reply_to.is_some() && resolved_parent_session.contains(":thread:"));
+    if resolved_thread_id.is_none() && im_reply_in_thread {
+        if let (Some(chat_id), Some(root_msg_id)) = (
+            im_receive_id
+                .as_deref()
+                .filter(|_| im_receive_id_type.as_deref() == Some("chat_id")),
+            normalized_reply_to.as_deref(),
+        ) {
+            if let Ok(Some(binding)) = service
+                .group_context_store
+                .feishu_thread_binding_by_root_message(&provider_id, chat_id, root_msg_id)
+            {
+                resolved_thread_id = Some(binding.feishu_thread_id);
+            }
+        }
+    }
+
     let mut task = ManagerTask {
         task_id: task_id.clone(),
         provider_id: provider_id.clone(),
@@ -978,8 +1011,9 @@ async fn handle_spawn_task(
         status: ManagerTaskStatus::Running,
         im_receive_id_type,
         im_receive_id,
-        im_reply_to_message_id: body.reply_to_message_id.clone(),
-        im_thread_id: body.thread_id.clone(),
+        im_reply_to_message_id: normalized_reply_to,
+        im_reply_in_thread,
+        im_thread_id: resolved_thread_id,
         progress_card_message_id: None,
         show_progress_card,
         notify_parent,
@@ -1254,17 +1288,13 @@ async fn execute_local_worker_task(
                                     "**Worker 需要你的确认 · {} (`{}`)**",
                                     task.name, task.task_id
                                 );
-                                let reply_in_thread = task
-                                    .im_thread_id
-                                    .as_deref()
-                                    .map(str::trim)
-                                    .is_some_and(|v| !v.is_empty());
+                                let reply_in_thread = task.should_reply_in_thread();
                                 let reply_to_message_id = task
                                     .im_reply_to_message_id
                                     .as_deref()
                                     .map(str::trim)
                                     .filter(|v| !v.is_empty());
-                                let card_msg_id = send_user_input_choice_card(
+                                let receipt = send_user_input_choice_card_with_receipt(
                                     &client,
                                     &provider,
                                     chat_id,
@@ -1279,7 +1309,14 @@ async fn execute_local_worker_task(
                                     &service.message_log_store,
                                 )
                                 .await;
+                                let card_msg_id = receipt.as_ref().and_then(|r| r.message_id.clone());
                                 let now = now_ms();
+                                progress_card::capture_worker_card_thread_binding(
+                                    &service,
+                                    &provider,
+                                    &task,
+                                    receipt.as_ref().and_then(|r| r.thread_id.as_deref()),
+                                );
                                 let pending_q = PendingWorkerQuestion {
                                     question: prompt.question.clone(),
                                     options: prompt.options.iter().map(|o| o.label.clone()).collect(),
@@ -2691,11 +2728,7 @@ async fn handle_task_ask(
                     updated_at: 0,
                 };
                 let client = service.provider_client(&provider);
-                let reply_in_thread = task
-                    .im_thread_id
-                    .as_deref()
-                    .map(str::trim)
-                    .is_some_and(|v| !v.is_empty());
+                let reply_in_thread = task.should_reply_in_thread();
                 let reply_to_message_id = task
                     .im_reply_to_message_id
                     .as_deref()
@@ -2729,6 +2762,12 @@ async fn handle_task_ask(
                         .await
                 };
                 if let Ok(result) = send_res {
+                    progress_card::capture_worker_card_thread_binding(
+                        service,
+                        &provider,
+                        &task,
+                        result.thread_id.as_deref(),
+                    );
                     if let Some(msg_id) = result.message_id {
                         choice_card_message_id = Some(msg_id.clone());
                         let _ = service
@@ -3048,6 +3087,7 @@ async fn handle_adopt_task(
             .map(|_| "open_id".to_string()),
         im_receive_id: provider.as_ref().and_then(|p| p.owner_open_id.clone()),
         im_reply_to_message_id: None,
+        im_reply_in_thread: false,
         im_thread_id: None,
         progress_card_message_id: None,
         show_progress_card: provider
@@ -3343,6 +3383,12 @@ pub(super) fn render_manager_runtime_context(
         if let Some(tid) = thread_id.map(str::trim).filter(|v| !v.is_empty()) {
             flags.push_str(&format!(" --thread-id '{tid}'"));
         }
+        if thread_reply_to
+            .map(str::trim)
+            .is_some_and(|v| !v.is_empty())
+        {
+            flags.push_str(" --reply-in-thread");
+        }
         flags
     };
     let ack_content_flag = if is_doc_comment_route {
@@ -3574,6 +3620,7 @@ mod tests {
             im_receive_id_type: Some("chat_id".to_string()),
             im_receive_id: Some("oc_chat".to_string()),
             im_reply_to_message_id: None,
+            im_reply_in_thread: false,
             im_thread_id: None,
             progress_card_message_id: Some("om_card_1".to_string()),
             show_progress_card: true,
@@ -3728,6 +3775,7 @@ mod tests {
             im_receive_id_type: None,
             im_receive_id: None,
             im_reply_to_message_id: None,
+            im_reply_in_thread: false,
             im_thread_id: None,
             progress_card_message_id: None,
             show_progress_card: true,

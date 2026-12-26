@@ -80,6 +80,44 @@ class Assets(unittest.TestCase):
         self.assertLess(WORKFLOW.index("release_assets.py"), WORKFLOW.index("action-gh-release"))
         self.assertNotIn("Download checksums", WORKFLOW)
 
+    def test_release_phase1_speedup_contracts(self):
+        # 1) x86_64-apple-darwin cross-compiles on Apple Silicon macos-15 (no slow macos-15-intel).
+        self.assertNotIn("macos-15-intel", WORKFLOW)
+        self.assertRegex(
+            WORKFLOW,
+            r"- os: macos-15\n\s+target: x86_64-apple-darwin",
+        )
+        self.assertIn("bash scripts/validate-macos-desktop-architectures.sh", WORKFLOW)
+
+        # 2) prepare job has actions: write and tolerant CI slot reclamation + stale PR cache pruning.
+        prepare_section = WORKFLOW.split("\n  frontends:\n")[0]
+        self.assertIn("actions: write", prepare_section)
+        self.assertIn("actions/workflows/ci.yml/runs?branch=main", prepare_section)
+        self.assertNotIn("actions/workflows/release.yml/runs", prepare_section)
+        self.assertIn("actions/caches?per_page=100", prepare_section)
+        self.assertIn('ref == "refs/heads/main" or ref.startswith("refs/tags/")', prepare_section)
+
+        # 3) Desktop builds share CARGO_TARGET_DIR with CLI and every bundle lookup uses target/ (not desktop/src-tauri/target).
+        self.assertEqual(
+            WORKFLOW.count("CARGO_TARGET_DIR: ${{ github.workspace }}/target"),
+            2,
+        )
+        self.assertNotIn("desktop/src-tauri/target", WORKFLOW)
+        self.assertIn('target/${{ matrix.target }}/release/bundle/macos', WORKFLOW)
+        self.assertIn('target/${TARGET}/release/bundle', WORKFLOW)
+        self.assertIn('target/$TARGET/release/bundle', WORKFLOW)
+        sidecar_script = (HERE.parents[1] / "scripts/prepare-tauri-sidecar.mjs").read_text()
+        self.assertIn("CARGO_TARGET_DIR", sidecar_script)
+
+        # 4) Fine-grained [profile.release] overrides + Windows release rust-lld & Defender exclusions.
+        cargo_toml = (HERE.parents[1] / "Cargo.toml").read_text()
+        self.assertIn("[profile.release.package.bifrost-admin]", cargo_toml)
+        self.assertIn("[profile.release.package.bifrost-cli]", cargo_toml)
+        self.assertNotIn("[profile.release.package.bifrost-proxy]", cargo_toml)
+        self.assertIn("Add-MpPreference -ExclusionPath", WORKFLOW)
+        self.assertIn("-C linker=rust-lld -C linker-flavor=lld-link -C link-arg=/STACK:8388608", WORKFLOW)
+        self.assertNotIn("ci-release", WORKFLOW)
+
 
 class Recovery(unittest.TestCase):
     def setUp(self):

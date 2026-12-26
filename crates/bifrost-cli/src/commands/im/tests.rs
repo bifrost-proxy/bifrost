@@ -2270,6 +2270,8 @@ fn provider_add_and_update_parse_manager_mode_and_workspace_options() {
             "6".into(),
             "--show-worker-progress-card".into(),
             "false".into(),
+            "--group-reply-in-thread".into(),
+            "false".into(),
         ],
     )
     .expect("parse add args")
@@ -2281,6 +2283,7 @@ fn provider_add_and_update_parse_manager_mode_and_workspace_options() {
         added["agent_config"]["manager_show_worker_progress_card"],
         false
     );
+    assert_eq!(added["agent_config"]["group_reply_in_thread"], false);
 
     assert!(parse_provider_add_args("bad", &["--mode".into(), "bogus".into()]).is_err());
     assert!(
@@ -2292,6 +2295,10 @@ fn provider_add_and_update_parse_manager_mode_and_workspace_options() {
         &["--show-worker-progress-card".into(), "maybe".into()]
     )
     .is_err());
+    assert!(
+        parse_provider_add_args("bad", &["--group-reply-in-thread".into(), "maybe".into()])
+            .is_err()
+    );
 
     let updated = parse_provider_update_args(&[
         "--mode".into(),
@@ -2302,6 +2309,8 @@ fn provider_add_and_update_parse_manager_mode_and_workspace_options() {
         "8".into(),
         "--show-worker-progress-card".into(),
         "true".into(),
+        "--group-reply-in-thread".into(),
+        "false".into(),
     ])
     .expect("parse update args");
     assert_eq!(updated["agent_config"]["mode"], "direct");
@@ -2311,12 +2320,27 @@ fn provider_add_and_update_parse_manager_mode_and_workspace_options() {
         updated["agent_config"]["manager_show_worker_progress_card"],
         true
     );
+    assert_eq!(updated["agent_config"]["group_reply_in_thread"], false);
 
     assert!(parse_provider_update_args(&["--mode".into(), "invalid".into()]).is_err());
     assert!(parse_provider_update_args(&["--manager-max-concurrency".into(), "x".into()]).is_err());
     assert!(
         parse_provider_update_args(&["--show-worker-progress-card".into(), "x".into()]).is_err()
     );
+    assert!(parse_provider_update_args(&["--group-reply-in-thread".into(), "x".into()]).is_err());
+
+    let setup_args = parse_provider_add_args(
+        "feishu-setup-pure",
+        &[
+            "--type".into(),
+            "feishu".into(),
+            "--group-reply-in-thread".into(),
+            "false".into(),
+        ],
+    )
+    .expect("parse setup args");
+    let setup_body = build_setup_provider_body(&setup_args, "feishu", "Codex");
+    assert_eq!(setup_body["agent_config"]["group_reply_in_thread"], false);
 
     print_provider_list(&serde_json::json!([
         {

@@ -272,3 +272,18 @@ fn traffic_search_help_lists_listener_port_filter() {
         "traffic search help should list proxy-port alias"
     );
 }
+
+#[test]
+fn im_help_lists_feishu_p0_p1_subcommands() {
+    let help = run_help(&["im"]);
+    for sub in &[
+        "provider", "send", "recall", "edit", "reaction", "read", "pin", "chat", "media",
+        "forward", "history", "messages",
+    ] {
+        assert!(help.contains(sub), "im help should list '{sub}'");
+    }
+    assert!(
+        help.contains("LOCAL gateway message logs"),
+        "im help should distinguish local messages log from remote history"
+    );
+}

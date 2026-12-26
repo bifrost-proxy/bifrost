@@ -116,6 +116,13 @@ pub fn detect_installed_browsers() -> Vec<InstalledBrowser> {
         .collect()
 }
 
+fn looks_like_explicit_executable_path(pref: &str) -> bool {
+    Path::new(pref).is_absolute()
+        || pref.contains('/')
+        || pref.contains('\\')
+        || pref.starts_with('.')
+}
+
 pub fn select_browser_executable(
     preferred: &str,
     installed: &[InstalledBrowser],
@@ -124,6 +131,11 @@ pub fn select_browser_executable(
     if !pref.is_empty() && pref != "auto" {
         if Path::new(pref).exists() {
             return Ok(PathBuf::from(pref));
+        }
+        if looks_like_explicit_executable_path(pref) {
+            return Err(AutomationError::NotFound(format!(
+                "configured preferred_browser executable does not exist: {pref}"
+            )));
         }
         let lower = pref.to_ascii_lowercase();
         if let Some(found) = installed.iter().find(|b| {
@@ -773,6 +785,14 @@ mod tests {
             PathBuf::from("/opt/edge")
         );
         assert!(select_browser_executable("auto", &[]).is_err());
+        assert!(
+            select_browser_executable("/nonexistent/bifrost-test-browser-bin", &installed).is_err()
+        );
+        assert!(
+            select_browser_executable(r"C:\nonexistent\bifrost-test-browser.exe", &installed)
+                .is_err()
+        );
+        assert!(select_browser_executable("./nonexistent-browser-bin", &installed).is_err());
 
         let args = build_managed_launch_args(
             9333,

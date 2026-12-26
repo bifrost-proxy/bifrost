@@ -516,6 +516,7 @@ function ConnectionsPanel({
           manager_workspace?: string;
           manager_max_concurrency?: number;
           manager_show_worker_progress_card?: boolean;
+          group_reply_in_thread?: boolean;
           work_dir?: string;
           runner?: string;
           base_instructions?: string;
@@ -534,6 +535,10 @@ function ConnectionsPanel({
       typeof agentConfig?.manager_show_worker_progress_card === "boolean"
         ? agentConfig.manager_show_worker_progress_card
         : undefined;
+    const groupReplyInThread =
+      typeof agentConfig?.group_reply_in_thread === "boolean"
+        ? agentConfig.group_reply_in_thread
+        : undefined;
     const workDir = agentConfig?.work_dir?.trim();
     const runnerValue = agentConfig?.runner;
     const runner = runnerValue === "__inherit__" ? undefined : runnerValue;
@@ -545,6 +550,7 @@ function ConnectionsPanel({
         managerWorkspace ||
         managerMaxConcurrency !== undefined ||
         managerShowCard !== undefined ||
+        groupReplyInThread !== undefined ||
         runner ||
         workDir ||
         baseInstructions ||
@@ -558,6 +564,9 @@ function ConnectionsPanel({
           manager_workspace: managerWorkspace || null,
           manager_max_concurrency: managerMaxConcurrency ?? null,
           manager_show_worker_progress_card: managerShowCard ?? true,
+          ...(groupReplyInThread !== undefined
+            ? { group_reply_in_thread: groupReplyInThread }
+            : {}),
           runner: runner || null,
           work_dir: workDir || null,
           base_instructions: baseInstructions || null,
@@ -578,6 +587,9 @@ function ConnectionsPanel({
           : {}),
         ...(managerShowCard !== undefined
           ? { manager_show_worker_progress_card: managerShowCard }
+          : {}),
+        ...(groupReplyInThread !== undefined
+          ? { group_reply_in_thread: groupReplyInThread }
           : {}),
         ...(runner ? { runner } : {}),
         ...(workDir ? { work_dir: workDir } : {}),
@@ -636,6 +648,7 @@ function ConnectionsPanel({
         mode: "manager",
         manager_max_concurrency: 4,
         manager_show_worker_progress_card: true,
+        group_reply_in_thread: true,
         runner: "__inherit__",
       },
     });
@@ -659,6 +672,7 @@ function ConnectionsPanel({
         manager_max_concurrency: provider.agent_config?.manager_max_concurrency ?? 4,
         manager_show_worker_progress_card:
           provider.agent_config?.manager_show_worker_progress_card ?? true,
+        group_reply_in_thread: imGatewayApi.effectiveGroupReplyInThread(provider),
         runner: providerRunnerFormValue(provider),
         work_dir: provider.agent_config?.work_dir,
         base_instructions: provider.agent_config?.base_instructions,
@@ -709,6 +723,7 @@ function ConnectionsPanel({
       owner_auth_enabled: true,
       event_connection_enabled: true,
       agent_config: {
+        group_reply_in_thread: true,
         runner: "__inherit__",
       },
     });
@@ -770,6 +785,12 @@ function ConnectionsPanel({
         owner_auth_enabled: imGatewayApi.effectiveOwnerAuthEnabled(provider),
         app_secret: undefined,
         agent_config: {
+          mode: imGatewayApi.effectiveProviderMode(provider),
+          manager_workspace: provider.agent_config?.manager_workspace,
+          manager_max_concurrency: provider.agent_config?.manager_max_concurrency ?? 4,
+          manager_show_worker_progress_card:
+            provider.agent_config?.manager_show_worker_progress_card ?? true,
+          group_reply_in_thread: imGatewayApi.effectiveGroupReplyInThread(provider),
           runner: providerRunnerFormValue(provider),
           work_dir: provider.agent_config?.work_dir,
           base_instructions: provider.agent_config?.base_instructions,
@@ -1629,6 +1650,62 @@ function ConnectionsPanel({
                             <SecondaryInline>{t("imGateway.field.globalDefault")}</SecondaryInline>
                           ),
                         },
+                        ...(p.provider_type === "feishu"
+                          ? [
+                              {
+                                label: t("imGateway.groupReplyInThread.label"),
+                                value: (
+                                  <Space size={8}>
+                                    <Tag
+                                      color={
+                                        imGatewayApi.effectiveGroupReplyInThread(p)
+                                          ? "blue"
+                                          : "default"
+                                      }
+                                    >
+                                      {imGatewayApi.effectiveGroupReplyInThread(p)
+                                        ? t("imGateway.groupReplyInThread.threadMode")
+                                        : t("imGateway.groupReplyInThread.pureGroupMode")}
+                                    </Tag>
+                                    <Tooltip title={t("imGateway.groupReplyInThread.hint")}>
+                                      <Switch
+                                        size="small"
+                                        checked={imGatewayApi.effectiveGroupReplyInThread(p)}
+                                        data-testid={`settings-im-provider-group-thread-switch-${p.id}`}
+                                        onChange={(checked) => {
+                                          void imGatewayApi
+                                            .updateProvider(p.id, {
+                                              agent_config: {
+                                                ...p.agent_config,
+                                                group_reply_in_thread: checked,
+                                              },
+                                            })
+                                            .then(() => {
+                                              message.success(
+                                                t("imGateway.groupReplyInThread.switched", {
+                                                  mode: checked
+                                                    ? t("imGateway.groupReplyInThread.threadMode")
+                                                    : t("imGateway.groupReplyInThread.pureGroupMode"),
+                                                }),
+                                              );
+                                              onRefresh();
+                                            })
+                                            .catch((err) => {
+                                              message.error(
+                                                normalizeApiErrorMessage(
+                                                  err,
+                                                  t("imGateway.groupReplyInThread.switchFailed"),
+                                                ),
+                                              );
+                                            });
+                                        }}
+                                      />
+                                    </Tooltip>
+                                  </Space>
+                                ),
+                              },
+                            ]
+                          : []),
                         {
                           label: t("imGateway.field.agentWorkDir"),
                           value: p.agent_config?.work_dir ? (
@@ -2037,6 +2114,20 @@ function ConnectionsPanel({
           >
             <Switch />
           </Form.Item>
+          {selectedProviderType === "feishu" && (
+            <Form.Item
+              name={["agent_config", "group_reply_in_thread"]}
+              label={t("imGateway.groupReplyInThread.label")}
+              valuePropName="checked"
+              extra={
+                <Text type="secondary">
+                  {t("imGateway.groupReplyInThread.hint")}
+                </Text>
+              }
+            >
+              <Switch data-testid="settings-im-provider-group-reply-in-thread-switch" />
+            </Form.Item>
+          )}
           <Form.Item
             name={["agent_config", "runner"]}
             label={t("imGateway.field.agentRunner")}

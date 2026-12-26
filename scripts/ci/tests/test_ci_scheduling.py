@@ -21,10 +21,12 @@ class SchedulingTests(unittest.TestCase):
         self.assertEqual(dependencies("build-web"), set())
         self.assertIn("name: web-dist", JOBS["build-web"])
         self.assertIn("path: web/dist", JOBS["build-web"])
+        self.assertIn("name: web-dist-desktop", JOBS["build-web"])
+        self.assertIn("path: web/dist-desktop", JOBS["build-web"])
         alias_anchors = {
             "build-macos-proxy-fixture": "steps: *macos-arm-cli-steps",
             "build-cli-windows-aarch64": "steps: *windows-cli-steps",
-            "build-windows-upgrade-fixture": "steps: *windows-cli-steps",
+            "build-desktop-windows-aarch64": "steps: *windows-desktop-steps",
         }
         for job in (
             "clippy",
@@ -39,28 +41,34 @@ class SchedulingTests(unittest.TestCase):
             "build-cli-macos-x86_64",
             "build-cli-windows-x86_64",
             "build-cli-windows-aarch64",
-            "build-windows-upgrade-fixture",
         ):
             with self.subTest(job=job):
                 self.assertIn("build-web", dependencies(job))
                 expected_steps = alias_anchors.get(job, "name: web-dist")
                 self.assertIn(expected_steps, JOBS[job])
+        for desktop_win_job in ("build-desktop-windows-x86_64", "build-desktop-windows-aarch64"):
+            with self.subTest(job=desktop_win_job):
+                self.assertIn("build-web", dependencies(desktop_win_job))
+                expected_steps = alias_anchors.get(desktop_win_job, "name: web-dist-desktop")
+                self.assertIn(expected_steps, JOBS[desktop_win_job])
+                self.assertNotIn("pnpm/action-setup", JOBS[desktop_win_job])
         for no_vite_job in ("clippy", "test", "build-linux-x86", "test-windows-tray"):
             with self.subTest(no_vite_job=no_vite_job):
                 self.assertIn('SKIP_FRONTEND_BUILD: "1"', JOBS[no_vite_job])
                 self.assertNotIn("pnpm/action-setup", JOBS[no_vite_job])
 
     def test_only_fixture_consumers_wait_for_test_builds(self):
-        for fixture, consumer in (
-            ("build-macos-proxy-fixture", "e2e-macos-proxy"),
-            ("build-windows-upgrade-fixture", "e2e-windows-shell"),
-        ):
-            self.assertEqual(dependencies(fixture), {"build-web"})
-            self.assertEqual([key for key in JOBS if fixture in dependencies(key)], [consumer])
-        self.assertEqual(dependencies("e2e-windows-shell"),
-                         {"build-cli-windows-x86_64", "build-windows-upgrade-fixture"})
-        self.assertIn("upgrade: true", JOBS["build-windows-upgrade-fixture"])
-        self.assertIn("steps: *windows-cli-steps", JOBS["build-windows-upgrade-fixture"])
+        self.assertEqual(dependencies("build-macos-proxy-fixture"), {"build-web"})
+        self.assertEqual(
+            [key for key in JOBS if "build-macos-proxy-fixture" in dependencies(key)],
+            ["e2e-macos-proxy"],
+        )
+        # Windows upgrade target fixture is built inline in build-cli-windows-x86_64
+        # reusing the warm target/ directory instead of a separate cold 40m job.
+        self.assertNotIn("build-windows-upgrade-fixture", JOBS)
+        self.assertEqual(dependencies("e2e-windows-shell"), {"build-cli-windows-x86_64"})
+        self.assertIn("build_upgrade_fixture: true", JOBS["build-cli-windows-x86_64"])
+        self.assertIn("build_upgrade_fixture: false", JOBS["build-cli-windows-aarch64"])
         self.assertIn('BIFROST_VERSION="$target_version"', JOBS["build-cli-windows-x86_64"])
         self.assertIn("bifrost-upgrade-target-x86_64-pc-windows-msvc", JOBS["e2e-windows-shell"])
 
@@ -69,9 +77,16 @@ class SchedulingTests(unittest.TestCase):
             self.assertEqual(dependencies(f"bundle-desktop-macos-{arch}"),
                              {f"build-cli-macos-{arch}"})
             self.assertIn(f"target: {arch}-apple-darwin", JOBS[f"bundle-desktop-macos-{arch}"])
-            for name in ("build-desktop-windows", "e2e-windows-runner"):
-                self.assertEqual(dependencies(f"{name}-{arch}"), {f"build-cli-windows-{arch}"})
-                self.assertIn(f"target: {arch}-pc-windows-msvc", JOBS[f"{name}-{arch}"])
+            self.assertEqual(
+                dependencies(f"build-desktop-windows-{arch}"),
+                {"build-web", f"build-cli-windows-{arch}"},
+            )
+            self.assertIn(f"target: {arch}-pc-windows-msvc", JOBS[f"build-desktop-windows-{arch}"])
+            self.assertEqual(
+                dependencies(f"e2e-windows-runner-{arch}"),
+                {f"build-cli-windows-{arch}"},
+            )
+            self.assertIn(f"target: {arch}-pc-windows-msvc", JOBS[f"e2e-windows-runner-{arch}"])
         for name in ("e2e-macos-shell", "e2e-macos-runner"):
             self.assertEqual(dependencies(name), {"build-cli-macos-aarch64"})
         self.assertEqual(dependencies("e2e-windows-rules"), {"build-cli-windows-x86_64"})
@@ -108,8 +123,8 @@ class SchedulingTests(unittest.TestCase):
             "build-linux-armv7",
             "build-linux-musl-x86",
             "build-linux-musl-aarch64",
+            "build-cli-windows-x86_64",
             "build-cli-windows-aarch64",
-            "build-windows-upgrade-fixture",
             "bundle-desktop-macos-x86_64",
             "bundle-desktop-macos-aarch64",
         ):
@@ -119,6 +134,44 @@ class SchedulingTests(unittest.TestCase):
                     "full_matrix == 'true'" in body or "ci:full-matrix" in body,
                     f"{job} should be tiered to main/workflow_dispatch/ci:full-matrix",
                 )
+
+    def test_windows_ci_uses_lld_ci_release_defender_exclusions_and_prebuilt_e2e(self):
+        cargo_toml = (ROOT / "Cargo.toml").read_text()
+        self.assertIn("[profile.ci-release]", cargo_toml)
+        release_workflow = (ROOT / ".github/workflows/release.yml").read_text()
+        self.assertNotIn("ci-release", release_workflow)
+
+        for job in (
+            "build-cli-windows-x86_64",
+            "build-cli-windows-aarch64",
+            "build-desktop-windows-x86_64",
+            "build-desktop-windows-aarch64",
+            "test-windows-tray",
+        ):
+            with self.subTest(job=job):
+                self.assertIn("-C linker=rust-lld -C linker-flavor=lld-link", JOBS[job])
+                self.assertIn("/STACK:8388608", JOBS[job])
+                self.assertIn("RUSTC_WRAPPER: sccache", JOBS[job])
+                self.assertIn('SCCACHE_GHA_ENABLED: "true"', JOBS[job])
+
+        self.assertIn("--profile ci-release", JOBS["build-cli-windows-x86_64"])
+        self.assertIn("target/${{ matrix.target }}/ci-release/bifrost.exe", JOBS["build-cli-windows-x86_64"])
+        self.assertIn("target/${{ matrix.target }}/ci-release/bifrost-e2e.exe", JOBS["build-cli-windows-x86_64"])
+        self.assertIn("BIFROST_E2E_BIN:", JOBS["e2e-windows-runner-x86_64"])
+        self.assertIn("name: bifrost-e2e-release-${{ matrix.target }}", JOBS["e2e-windows-runner-x86_64"])
+        self.assertNotIn("dtolnay/rust-toolchain", JOBS["e2e-windows-runner-x86_64"])
+        self.assertNotIn("dtolnay/rust-toolchain", JOBS["e2e-windows-rules"])
+
+        for job in (
+            "build-cli-windows-x86_64",
+            "build-desktop-windows-x86_64",
+            "e2e-windows-shell",
+            "e2e-windows-rules",
+            "e2e-windows-runner-x86_64",
+            "test-windows-tray",
+        ):
+            with self.subTest(defender_job=job):
+                self.assertIn("Add-MpPreference -ExclusionPath", JOBS[job])
 
     def test_no_case_insensitive_duplicate_env_keys(self):
         # GitHub Actions rejects workflows where an env: mapping defines two keys

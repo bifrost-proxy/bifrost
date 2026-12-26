@@ -218,11 +218,21 @@ jobs:
       - name: Build web frontend once
         run: pnpm run build
         working-directory: web
+      - name: Build desktop frontend once
+        run: pnpm run build:desktop
+        working-directory: web
       - name: Upload built web frontend
         uses: actions/upload-artifact@v4
         with:
           name: web-dist
           path: web/dist
+          if-no-files-found: error
+          retention-days: 1
+      - name: Upload built desktop frontend
+        uses: actions/upload-artifact@v4
+        with:
+          name: web-dist-desktop
+          path: web/dist-desktop
           if-no-files-found: error
           retention-days: 1
 
@@ -1560,14 +1570,32 @@ jobs:
     timeout-minutes: 90
     env:
       SKIP_FRONTEND_BUILD: "1"
+      RUSTFLAGS: "-C linker=rust-lld -C linker-flavor=lld-link -C link-arg=/STACK:8388608"
+      CARGO_INCREMENTAL: "0"
+      RUSTC_WRAPPER: sccache
+      SCCACHE_GHA_ENABLED: "true"
     strategy:
       fail-fast: false
       matrix:
         include:
           - os: windows-latest
             target: x86_64-pc-windows-msvc
-            upgrade: false
+            build_upgrade_fixture: true
     steps: &windows-cli-steps
+      - name: Exclude CI workspace and toolchain from Windows Defender
+        shell: powershell
+        run: |
+          $paths = @(
+            $env:GITHUB_WORKSPACE,
+            $env:CARGO_HOME,
+            $env:RUSTUP_HOME,
+            $env:SCCACHE_DIR,
+            (Join-Path $env:USERPROFILE '.cargo'),
+            (Join-Path $env:USERPROFILE '.rustup')
+          ) | Where-Object { -not [string]::IsNullOrWhiteSpace($_) } | Select-Object -Unique
+          foreach ($path in $paths) {
+            try { Add-MpPreference -ExclusionPath $path -ErrorAction SilentlyContinue } catch {}
+          }
       - uses: actions/checkout@v4
       - name: Download prebuilt web frontend
         uses: actions/download-artifact@v4
@@ -1577,24 +1605,41 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
+      - name: Configure bundled rust-lld linker
+        shell: powershell
+        run: |
+          $sysroot = (rustc --print sysroot).Trim()
+          $hostTriple = ((rustc -vV | Select-String '^host:').ToString().Split(':')[1]).Trim()
+          $rustLldDir = Join-Path $sysroot "lib\rustlib\$hostTriple\bin"
+          if (-not (Test-Path (Join-Path $rustLldDir 'rust-lld.exe'))) {
+            throw "rust-lld.exe not found in $rustLldDir"
+          }
+          Add-Content -Path $env:GITHUB_PATH -Value $rustLldDir
+      - name: Setup sccache
+        uses: mozilla-actions/sccache-action@v0.0.11
       - uses: Swatinem/rust-cache@v2
         with:
-          shared-key: ${{ matrix.upgrade && 'build-windows-upgrade-fixture' || 'build-cli-windows' }}
-          key: cli-build-${{ matrix.target }}
+          shared-key: build-cli-windows-ci-release
+          key: cli-build-ci-release-${{ matrix.target }}
           save-if: ${{ true }}
-      - name: Build CLI
-        if: matrix.upgrade != true
-        run: cargo build -p bifrost-cli --release --target ${{ matrix.target }}
+      - name: Build CLI and E2E runner
+        run: cargo build --profile ci-release --target ${{ matrix.target }} --bin bifrost --bin bifrost-e2e
       - name: Upload release binary
-        if: matrix.upgrade != true
         uses: actions/upload-artifact@v4
         with:
           name: bifrost-release-${{ matrix.target }}
-          path: target/${{ matrix.target }}/release/bifrost.exe
+          path: target/${{ matrix.target }}/ci-release/bifrost.exe
+          if-no-files-found: error
+          retention-days: 1
+      - name: Upload E2E runner binary
+        uses: actions/upload-artifact@v4
+        with:
+          name: bifrost-e2e-release-${{ matrix.target }}
+          path: target/${{ matrix.target }}/ci-release/bifrost-e2e.exe
           if-no-files-found: error
           retention-days: 1
       - name: Build pinned upgrade target fixture
-        if: matrix.upgrade == true
+        if: matrix.build_upgrade_fixture == true
         shell: bash
         run: |
           workspace_version="$(sed -nE 's/^version = "([0-9]+\.[0-9]+\.)([0-9]+)"/\1\2/p' Cargo.toml | head -n1)"
@@ -1603,13 +1648,13 @@ jobs:
             exit 1
           fi
           target_version="${workspace_version%.*}.$((${workspace_version##*.} + 1))"
-          BIFROST_VERSION="$target_version" cargo build -p bifrost-cli --release --target "${{ matrix.target }}"
+          BIFROST_VERSION="$target_version" cargo build -p bifrost-cli --profile ci-release --target "${{ matrix.target }}"
       - name: Upload pinned upgrade target fixture
-        if: matrix.upgrade == true
+        if: matrix.build_upgrade_fixture == true
         uses: actions/upload-artifact@v4
         with:
           name: bifrost-upgrade-target-${{ matrix.target }}
-          path: target/${{ matrix.target }}/release/bifrost.exe
+          path: target/${{ matrix.target }}/ci-release/bifrost.exe
           if-no-files-found: error
           retention-days: 1
 
@@ -1621,36 +1666,31 @@ jobs:
     timeout-minutes: 90
     env:
       SKIP_FRONTEND_BUILD: "1"
+      RUSTFLAGS: "-C linker=rust-lld -C linker-flavor=lld-link -C link-arg=/STACK:8388608"
+      CARGO_INCREMENTAL: "0"
+      RUSTC_WRAPPER: sccache
+      SCCACHE_GHA_ENABLED: "true"
     strategy:
       fail-fast: false
       matrix:
         include:
           - os: windows-11-arm
             target: aarch64-pc-windows-msvc
-            upgrade: false
-    steps: *windows-cli-steps
-
-  build-windows-upgrade-fixture:
-    name: Build Windows upgrade fixture
-    needs: [build-web]
-    if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'ci:full-matrix')
-    runs-on: windows-latest
-    timeout-minutes: 90
-    env:
-      SKIP_FRONTEND_BUILD: "1"
-    strategy:
-      matrix:
-        include:
-          - target: x86_64-pc-windows-msvc
-            upgrade: true
+            build_upgrade_fixture: false
     steps: *windows-cli-steps
 
   build-desktop-windows-x86_64:
     name: Build Windows (${{ matrix.target }})
-    needs: [build-cli-windows-x86_64]
+    needs: [build-web, build-cli-windows-x86_64]
     if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'ci:full-matrix')
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
+    env:
+      RUSTFLAGS: "-C linker=rust-lld -C linker-flavor=lld-link -C link-arg=/STACK:8388608"
+      CARGO_PROFILE_DEV_DEBUG: "line-tables-only"
+      CARGO_INCREMENTAL: "0"
+      RUSTC_WRAPPER: sccache
+      SCCACHE_GHA_ENABLED: "true"
     strategy:
       fail-fast: false
       matrix:
@@ -1658,35 +1698,62 @@ jobs:
           - os: windows-latest
             target: x86_64-pc-windows-msvc
     steps: &windows-desktop-steps
+      - name: Exclude CI workspace and toolchain from Windows Defender
+        shell: powershell
+        run: |
+          $paths = @(
+            $env:GITHUB_WORKSPACE,
+            $env:CARGO_HOME,
+            $env:RUSTUP_HOME,
+            $env:SCCACHE_DIR,
+            (Join-Path $env:USERPROFILE '.cargo'),
+            (Join-Path $env:USERPROFILE '.rustup')
+          ) | Where-Object { -not [string]::IsNullOrWhiteSpace($_) } | Select-Object -Unique
+          foreach ($path in $paths) {
+            try { Add-MpPreference -ExclusionPath $path -ErrorAction SilentlyContinue } catch {}
+          }
       - uses: actions/checkout@v4
-      - uses: pnpm/action-setup@v4
       - uses: actions/setup-node@v4
         with:
           node-version: "22"
-          cache: "pnpm"
-          cache-dependency-path: |
-            pnpm-lock.yaml
-            web/pnpm-lock.yaml
-      - name: Install root dependencies
-        run: pnpm install --frozen-lockfile
-      - name: Install frontend dependencies
-        run: pnpm install --frozen-lockfile
-        working-directory: web
+      - name: Download prebuilt desktop frontend
+        uses: actions/download-artifact@v4
+        with:
+          name: web-dist-desktop
+          path: web/dist-desktop
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
+      - name: Configure bundled rust-lld linker and slim dev debuginfo
+        shell: powershell
+        run: |
+          $sysroot = (rustc --print sysroot).Trim()
+          $hostTriple = ((rustc -vV | Select-String '^host:').ToString().Split(':')[1]).Trim()
+          $rustLldDir = Join-Path $sysroot "lib\rustlib\$hostTriple\bin"
+          if (-not (Test-Path (Join-Path $rustLldDir 'rust-lld.exe'))) {
+            throw "rust-lld.exe not found in $rustLldDir"
+          }
+          Add-Content -Path $env:GITHUB_PATH -Value $rustLldDir
+
+          $cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $env:USERPROFILE '.cargo' }
+          New-Item -ItemType Directory -Force -Path $cargoHome | Out-Null
+          $configPath = Join-Path $cargoHome 'config.toml'
+          $existing = if (Test-Path $configPath) { Get-Content -Path $configPath -Raw } else { '' }
+          if ($existing -notmatch '\[profile\.dev\.package\."\*"]') {
+            Add-Content -Path $configPath -Value "`n[profile.dev]`ndebug = `"line-tables-only`"`n`n[profile.dev.package.`"*`"]`ndebug = 0`n" -Encoding Ascii
+          }
+      - name: Setup sccache
+        uses: mozilla-actions/sccache-action@v0.0.11
       - uses: Swatinem/rust-cache@v2
         with:
-          shared-key: build-desktop-windows
-          key: desktop-windows-${{ matrix.target }}
+          shared-key: build-desktop-windows-lld-v1
+          key: desktop-windows-lld-v1-${{ matrix.target }}
           save-if: ${{ true }}
       - name: Download CLI binary
         uses: actions/download-artifact@v4
         with:
           name: bifrost-release-${{ matrix.target }}
           path: target/${{ matrix.target }}/release
-      - name: Build desktop frontend
-        run: pnpm --dir web run build:desktop
       - name: Prepare desktop sidecar
         run: node scripts/prepare-tauri-sidecar.mjs release ${{ matrix.target }}
       - name: Check desktop client
@@ -1694,10 +1761,16 @@ jobs:
 
   build-desktop-windows-aarch64:
     name: Build Windows (${{ matrix.target }})
-    needs: [build-cli-windows-aarch64]
+    needs: [build-web, build-cli-windows-aarch64]
     if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'ci:full-matrix')
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
+    env:
+      RUSTFLAGS: "-C linker=rust-lld -C linker-flavor=lld-link -C link-arg=/STACK:8388608"
+      CARGO_PROFILE_DEV_DEBUG: "line-tables-only"
+      CARGO_INCREMENTAL: "0"
+      RUSTC_WRAPPER: sccache
+      SCCACHE_GHA_ENABLED: "true"
     strategy:
       fail-fast: false
       matrix:
@@ -1708,7 +1781,7 @@ jobs:
 
   e2e-windows-shell:
     name: E2E Shell (x86_64-pc-windows-msvc)
-    needs: [build-cli-windows-x86_64, build-windows-upgrade-fixture]
+    needs: [build-cli-windows-x86_64]
     if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'ci:full-matrix')
     runs-on: windows-latest
     timeout-minutes: 30
@@ -1718,6 +1791,19 @@ jobs:
       BIFROST_SYNC_DISABLE_AUTO_LOGIN_PROMPT: "1"
       PYTHONIOENCODING: utf-8
     steps:
+      - name: Exclude CI workspace from Windows Defender
+        shell: powershell
+        run: |
+          $paths = @(
+            $env:GITHUB_WORKSPACE,
+            $env:CARGO_HOME,
+            $env:RUSTUP_HOME,
+            (Join-Path $env:USERPROFILE '.cargo'),
+            (Join-Path $env:USERPROFILE '.rustup')
+          ) | Where-Object { -not [string]::IsNullOrWhiteSpace($_) } | Select-Object -Unique
+          foreach ($path in $paths) {
+            try { Add-MpPreference -ExclusionPath $path -ErrorAction SilentlyContinue } catch {}
+          }
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - name: Download current PR binary
@@ -1810,14 +1896,23 @@ jobs:
       TIMEOUT: "90"
       PYTHONIOENCODING: utf-8
     steps:
+      - name: Exclude CI workspace from Windows Defender
+        shell: powershell
+        run: |
+          $paths = @(
+            $env:GITHUB_WORKSPACE,
+            $env:CARGO_HOME,
+            $env:RUSTUP_HOME,
+            (Join-Path $env:USERPROFILE '.cargo'),
+            (Join-Path $env:USERPROFILE '.rustup')
+          ) | Where-Object { -not [string]::IsNullOrWhiteSpace($_) } | Select-Object -Unique
+          foreach ($path in $paths) {
+            try { Add-MpPreference -ExclusionPath $path -ErrorAction SilentlyContinue } catch {}
+          }
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
           node-version: "22"
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-        with:
-          key: e2e-${{ matrix.target }}
       - name: Install jq
         shell: powershell
         run: choco install jq -y
@@ -1881,10 +1976,25 @@ jobs:
       BIFROST_E2E_RUNNER_JOBS: ${{ matrix.runner_jobs }}
       BIFROST_E2E_RETRY_FAILED_ONCE: "1"
       BIFROST_E2E_HTTP_RETRIES: "2"
+      BIFROST_BIN: ${{ github.workspace }}/target/release/bifrost.exe
+      BIFROST_E2E_BIN: ${{ github.workspace }}/target/release/bifrost-e2e.exe
       SKIP_FRONTEND_BUILD: "1"
       TIMEOUT: "90"
       PYTHONIOENCODING: utf-8
     steps: &windows-runner-steps
+      - name: Exclude CI workspace from Windows Defender
+        shell: powershell
+        run: |
+          $paths = @(
+            $env:GITHUB_WORKSPACE,
+            $env:CARGO_HOME,
+            $env:RUSTUP_HOME,
+            (Join-Path $env:USERPROFILE '.cargo'),
+            (Join-Path $env:USERPROFILE '.rustup')
+          ) | Where-Object { -not [string]::IsNullOrWhiteSpace($_) } | Select-Object -Unique
+          foreach ($path in $paths) {
+            try { Add-MpPreference -ExclusionPath $path -ErrorAction SilentlyContinue } catch {}
+          }
       - uses: actions/checkout@v4
       - uses: pnpm/action-setup@v4
       - uses: actions/setup-node@v4
@@ -1892,22 +2002,15 @@ jobs:
           node-version: "22"
           cache: "pnpm"
           cache-dependency-path: packages/bifrost-sync-server/pnpm-lock.yaml
-      - name: Download prebuilt web frontend
-        uses: actions/download-artifact@v4
-        with:
-          name: web-dist
-          path: web/dist
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: rust-src
-      - uses: Swatinem/rust-cache@v2
-        with:
-          shared-key: e2e-windows-runner
-          key: e2e-${{ matrix.target }}
       - name: Download release binary
         uses: actions/download-artifact@v4
         with:
           name: bifrost-release-${{ matrix.target }}
+          path: target/release
+      - name: Download E2E runner binary
+        uses: actions/download-artifact@v4
+        with:
+          name: bifrost-e2e-release-${{ matrix.target }}
           path: target/release
       - name: Tray startup smoke test
         timeout-minutes: 10
@@ -1970,10 +2073,29 @@ jobs:
     timeout-minutes: 60
     env:
       SKIP_FRONTEND_BUILD: "1"
+      RUSTFLAGS: "-C linker=rust-lld -C linker-flavor=lld-link -C link-arg=/STACK:8388608"
+      CARGO_PROFILE_DEV_DEBUG: "line-tables-only"
+      CARGO_INCREMENTAL: "0"
+      RUSTC_WRAPPER: sccache
+      SCCACHE_GHA_ENABLED: "true"
       BIFROST_DISABLE_TRAY: "1"
       BIFROST_SYNC_DISABLE_AUTO_LOGIN_PROMPT: "1"
       NO_PROXY: "*"
     steps:
+      - name: Exclude CI workspace and toolchain from Windows Defender
+        shell: powershell
+        run: |
+          $paths = @(
+            $env:GITHUB_WORKSPACE,
+            $env:CARGO_HOME,
+            $env:RUSTUP_HOME,
+            $env:SCCACHE_DIR,
+            (Join-Path $env:USERPROFILE '.cargo'),
+            (Join-Path $env:USERPROFILE '.rustup')
+          ) | Where-Object { -not [string]::IsNullOrWhiteSpace($_) } | Select-Object -Unique
+          foreach ($path in $paths) {
+            try { Add-MpPreference -ExclusionPath $path -ErrorAction SilentlyContinue } catch {}
+          }
       - uses: actions/checkout@v4
       - name: Download prebuilt web frontend
         uses: actions/download-artifact@v4
@@ -1983,11 +2105,31 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: x86_64-pc-windows-msvc
+      - name: Configure bundled rust-lld linker and slim dev debuginfo
+        shell: powershell
+        run: |
+          $sysroot = (rustc --print sysroot).Trim()
+          $hostTriple = ((rustc -vV | Select-String '^host:').ToString().Split(':')[1]).Trim()
+          $rustLldDir = Join-Path $sysroot "lib\rustlib\$hostTriple\bin"
+          if (-not (Test-Path (Join-Path $rustLldDir 'rust-lld.exe'))) {
+            throw "rust-lld.exe not found in $rustLldDir"
+          }
+          Add-Content -Path $env:GITHUB_PATH -Value $rustLldDir
+
+          $cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $env:USERPROFILE '.cargo' }
+          New-Item -ItemType Directory -Force -Path $cargoHome | Out-Null
+          $configPath = Join-Path $cargoHome 'config.toml'
+          $existing = if (Test-Path $configPath) { Get-Content -Path $configPath -Raw } else { '' }
+          if ($existing -notmatch '\[profile\.dev\.package\."\*"]') {
+            Add-Content -Path $configPath -Value "`n[profile.dev]`ndebug = `"line-tables-only`"`n`n[profile.dev.package.`"*`"]`ndebug = 0`n" -Encoding Ascii
+          }
+      - name: Setup sccache
+        uses: mozilla-actions/sccache-action@v0.0.11
       - name: Install cargo-nextest
         uses: taiki-e/install-action@nextest
       - uses: Swatinem/rust-cache@v2
         with:
-          key: test-windows
+          key: test-windows-lld-v1
           save-if: ${{ true }}
       - name: Run Windows unit tests
         # This intentionally verifies Windows can compile/test the workspace

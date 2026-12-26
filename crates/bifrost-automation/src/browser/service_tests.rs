@@ -701,11 +701,28 @@ async fn browser_service_ws_devtools_active_port_policy_launch_and_errors() {
             .unwrap();
         assert_eq!(launched["already_running"], false);
         assert_eq!(launched["browser"], "MockLaunched/1.0");
-        let child_opt = service.managed_child.lock().take();
-        if let Some(mut child) = child_opt {
-            let _ = child.kill();
-            let _ = child.wait();
-        }
+        service.terminate_managed_child();
+        assert!(service.managed_child.lock().is_none());
+
+        // Timeout path: spawned child must be terminated and reaped instead of leaked.
+        let dead_probe = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let unused_port = dead_probe.local_addr().unwrap().port();
+        drop(dead_probe);
+        auto_cfg.browser_use.managed_cdp_port = unused_port;
+        auto_cfg.browser_use.cdp_endpoint = None;
+        let timeout_err = service
+            .launch_managed_browser_with_poll(
+                &auto_cfg,
+                dir.path(),
+                None,
+                None,
+                1,
+                Duration::from_millis(10),
+            )
+            .await
+            .expect_err("launch should fail when CDP never becomes ready");
+        assert!(timeout_err.to_string().contains("did not become ready"));
+        assert!(service.managed_child.lock().is_none());
     }
 }
 

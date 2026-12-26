@@ -723,6 +723,13 @@ pub(super) fn apply_provider_patch(provider: &mut ImProviderConfig, patch: &serd
                     agent_config.manager_show_worker_progress_card = Some(value);
                 }
             }
+            if let Some(group_thread_value) = agent_config_obj.get("group_reply_in_thread") {
+                if group_thread_value.is_null() {
+                    agent_config.group_reply_in_thread = None;
+                } else if let Some(value) = group_thread_value.as_bool() {
+                    agent_config.group_reply_in_thread = Some(value);
+                }
+            }
             if let Some(runner_value) = agent_config_obj.get("runner") {
                 if runner_value.is_null() {
                     agent_config.runner = None;
@@ -892,6 +899,7 @@ pub(super) fn normalize_provider_agent_config(provider: &mut ImProviderConfig) {
         && agent_config.manager_workspace.is_none()
         && agent_config.manager_max_concurrency.is_none()
         && agent_config.manager_show_worker_progress_card.is_none()
+        && agent_config.group_reply_in_thread.is_none()
         && agent_config.work_dir.is_none()
         && agent_config.runner.is_none()
         && agent_config.base_instructions.is_none()

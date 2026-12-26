@@ -659,6 +659,7 @@ mod tests {
             im_receive_id_type: Some("open_id".to_string()),
             im_receive_id: Some("ou_owner".to_string()),
             im_reply_to_message_id: None,
+            im_reply_in_thread: false,
             im_thread_id: None,
             progress_card_message_id: None,
             show_progress_card: true,
@@ -1337,6 +1338,7 @@ mod tests {
             im_receive_id_type: Some("open_id".to_string()),
             im_receive_id: Some("ou_owner".to_string()),
             im_reply_to_message_id: None,
+            im_reply_in_thread: false,
             im_thread_id: None,
         };
         let cb_notice = WorkerCallbackNotice::from_task(&sample_task(
@@ -1372,6 +1374,7 @@ mod tests {
             im_receive_id_type: Some("chat_id".to_string()),
             im_receive_id: Some("oc_group_chat".to_string()),
             im_reply_to_message_id: None,
+            im_reply_in_thread: false,
             im_thread_id: None,
         };
         super::super::callbacks::deliver_manager_callback_to_im(

@@ -1,6 +1,7 @@
 #![cfg(unix)]
 
-use super::{commands::upgrade_acceptance_fixture, run_cli_main_with_parser, Cli, Parser};
+use crate::{cli::Cli, commands::upgrade_acceptance_fixture, entrypoint::run_cli_main_with_parser};
+use clap::Parser;
 use ring::digest::{digest, SHA256};
 use std::io::{self, BufRead, BufReader, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener};

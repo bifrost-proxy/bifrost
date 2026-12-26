@@ -371,6 +371,7 @@ fn sample_task(
         im_receive_id_type: Some("chat_id".to_string()),
         im_receive_id: Some("oc_chat".to_string()),
         im_reply_to_message_id: reply_to.map(ToString::to_string),
+        im_reply_in_thread: thread_id.map(str::trim).is_some_and(|v| !v.is_empty()),
         im_thread_id: thread_id.map(ToString::to_string),
         progress_card_message_id: card_id.map(ToString::to_string),
         show_progress_card: true,

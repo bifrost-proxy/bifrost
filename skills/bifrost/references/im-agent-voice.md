@@ -3,8 +3,14 @@
 ## 飞书 / Lark 与微信 IM Gateway
 
 - 用 `im provider` 完成交互授权，非交互配置显式指定 `--runner`。
-- 用 `im provider capabilities <ID>` 查询支持的消息类型，`im target` 管理收件人，`im route` 配置事件路由。
-- `im send` 省略目的地时会发给 owner；发送前确认授权与收件人，发送后核对逐项回执，`partial_success` 仅代表部分成功。
+- 用 `im provider capabilities <ID>` 查询支持的消息类型，`im provider scopes <ID>` 自检飞书应用已授/未授权限，`im target` 管理收件人，`im route` 配置事件路由。
+- `im send` 省略目的地时会发给 owner；支持 `--reply-to <MESSAGE_ID>`（别名 `--reply-to-message-id`）与 `--reply-in-thread` 引用/话题回复；发送前确认授权与收件人，发送后核对逐项回执，`partial_success` 仅代表部分成功。
+- 飞书消息生命周期与协同子命令（统一支持 `--provider <ID>` 缺省推导单一启用飞书 provider 与 `--format human|json|json-pretty`）：
+  - 撤回：`bifrost im recall <MESSAGE_ID>`（默认仅允许撤回本机器人发出的消息，非自身消息被拒绝；仅在明确授权且 provider 配置启用 `allow_non_self_recall` 时才允许 `--allow-non-self`）。
+  - 原地编辑：`bifrost im edit <MESSAGE_ID> (--text <TEXT> | --post <MD> | --post-file <PATH> | --card-file <PATH> | --card-json <JSON>)`。
+  - 表情回复：`bifrost im reaction add <MESSAGE_ID> --emoji <EMOJI>`、`list <MESSAGE_ID> [--emoji <EMOJI>] [--self-only]`、`delete <MESSAGE_ID> (--reaction-id <RID> | --emoji <EMOJI>)`。
+  - 远端读取与历史：`bifrost im read <MESSAGE_ID> [--expand-forward]` 与 `bifrost im history messages (--chat-id <ID> | --thread-id <ID>) [--limit 20] [--since <RFC3339|unix>] [--until <RFC3339|unix>] [--sort asc|desc]`（`--limit` 硬上限 100；注意 `bifrost im messages list` 仅查本地网关日志库）。
+  - 群协同与附件：`bifrost im pin <add|delete|list>`、`bifrost im chat <list|info|members>`（`members` 支持 `--contains <OPEN_ID>`）、`bifrost im media download <MESSAGE_ID> --file-key <KEY> --type <image|file> --out <PATH>`（只写本地文件不输出二进制到 stdout）、`bifrost im forward (<MESSAGE_ID> | --merge <ID1> <ID2>... | --thread <THREAD_ID>) (--owner | --target <ALIAS> | --chat-id <ID> | --receive-id-type <T> --receive-id <ID>)`。
 
 ## Agent Manager 定时唤醒任务（推荐）
 

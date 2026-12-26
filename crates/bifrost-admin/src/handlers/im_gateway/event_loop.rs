@@ -278,6 +278,40 @@ pub(super) async fn prepare_feishu_doc_comment_dispatch(
     })
 }
 
+pub(super) fn group_dispatch_session_key_with_store(
+    provider: &ImProviderConfig,
+    event: &ImEvent,
+    store: &ImGroupContextStore,
+) -> Option<String> {
+    let chat_id = event.source.chat_id.as_deref()?;
+    let base = if let Some((thread_id, _)) =
+        crate::im_gateway::group_context::feishu_thread_parts(event)
+    {
+        if let Ok(Some(binding)) =
+            store.feishu_thread_binding(&event.provider_id, chat_id, thread_id)
+        {
+            binding.derived_session_key
+        } else {
+            crate::im_gateway::group_context::build_group_thread_session_key(
+                &event.provider_id,
+                chat_id,
+                thread_id,
+            )
+        }
+    } else if is_feishu_group_auto_thread_event(provider, event) {
+        let root_msg_id = event.source.message_id.as_deref()?;
+        crate::im_gateway::group_context::build_group_auto_thread_session_key(
+            &event.provider_id,
+            chat_id,
+            root_msg_id,
+        )
+    } else {
+        crate::im_gateway::group_context::build_group_session_key(&event.provider_id, chat_id)
+    };
+    Some(apply_provider_mode_session_key_prefix(provider, base))
+}
+
+#[cfg(test)]
 pub(super) fn group_dispatch_session_key(
     provider: &ImProviderConfig,
     event: &ImEvent,
@@ -291,20 +325,17 @@ pub(super) fn group_dispatch_session_key(
             chat_id,
             thread_id,
         )
+    } else if is_feishu_group_auto_thread_event(provider, event) {
+        let root_msg_id = event.source.message_id.as_deref()?;
+        crate::im_gateway::group_context::build_group_auto_thread_session_key(
+            &event.provider_id,
+            chat_id,
+            root_msg_id,
+        )
     } else {
         crate::im_gateway::group_context::build_group_session_key(&event.provider_id, chat_id)
     };
-    Some(if provider.is_manager_mode() {
-        base
-    } else if let Some(rest) = base.strip_prefix("im:") {
-        if let Some((pid, suffix)) = rest.split_once(':') {
-            format!("im:{pid}:direct:{suffix}")
-        } else {
-            base
-        }
-    } else {
-        base
-    })
+    Some(apply_provider_mode_session_key_prefix(provider, base))
 }
 
 pub(super) fn resolve_route_agent_message_text(
@@ -904,6 +935,18 @@ pub(super) async fn run_event_loop_with_options(
             continue;
         }
 
+        if super::chat_ops::handle_feishu_lifecycle_sync_event(
+            &client,
+            &provider,
+            &event,
+            &event_store,
+            &group_context_store,
+            &message_log_store,
+        ) {
+            pending_completion.complete();
+            continue;
+        }
+
         // P0-4: Refresh persistent `p2p_chat_id` cache and backfill `bot.menu` events.
         feishu_ux::refresh_or_backfill_p2p_chat_id(&mut event, &provider, &group_context_store);
 
@@ -920,7 +963,10 @@ pub(super) async fn run_event_loop_with_options(
                 message_id = ?event.source.message_id,
                 "dropping duplicate event"
             );
-            if session_mailboxes.contains(&session_key_for_provider_event(&provider, &event)) {
+            let dedup_mailbox_key =
+                group_dispatch_session_key_with_store(&provider, &event, &group_context_store)
+                    .unwrap_or_else(|| session_key_for_provider_event(&provider, &event));
+            if session_mailboxes.contains(&dedup_mailbox_key) {
                 pending_completion.defer();
             } else {
                 pending_completion.complete();
@@ -1270,6 +1316,13 @@ pub(super) async fn run_event_loop_with_options(
         let mailbox_session_key = matched_worker_anchor
             .as_ref()
             .map(|(anchor, _)| anchor.manager_session_key.clone())
+            .or_else(|| {
+                if crate::im_gateway::group_context::is_feishu_group_event(&event) {
+                    group_dispatch_session_key_with_store(&provider, &event, &group_context_store)
+                } else {
+                    None
+                }
+            })
             .unwrap_or_else(|| session_key_for_provider_event(&provider, &event));
         let dispatch_result = session_mailboxes.dispatch_for_session(&mailbox_session_key, event);
         let Some(mut event) = dispatch_result.unrouted_event else {
@@ -1404,7 +1457,8 @@ pub(super) async fn run_event_loop_with_options(
                     }
                 }
             } else {
-                let group_session_key = group_dispatch_session_key(&provider, &event);
+                let group_session_key =
+                    group_dispatch_session_key_with_store(&provider, &event, &group_context_store);
                 let session_busy = group_session_key
                     .as_deref()
                     .is_some_and(|key| agent_session_manager.is_session_active(key));
@@ -1458,12 +1512,14 @@ pub(super) async fn run_event_loop_with_options(
                             error = %error,
                             "failed to prepare Feishu group agent turn"
                         );
-                        send_agent_reply(
+                        send_agent_reply_and_capture_auto_thread(
                             &client,
                             &provider,
                             &event,
                             &format!("无法准备本次群聊上下文：{error}"),
                             &message_log_store,
+                            &group_context_store,
+                            None,
                         )
                         .await;
                         pending_completion.complete();
@@ -1524,10 +1580,28 @@ pub(super) async fn run_event_loop_with_options(
         acknowledge_and_log_inbound_event(&client, &provider, &event, &message_log_store).await;
         if !inbound_dispatch.attachment_notices.is_empty() {
             let notice = attachment_notice_message(&inbound_dispatch.attachment_notices);
-            send_agent_reply(&client, &provider, &event, &notice, &message_log_store).await;
+            send_agent_reply_and_capture_auto_thread(
+                &client,
+                &provider,
+                &event,
+                &notice,
+                &message_log_store,
+                &group_context_store,
+                Some(&inbound_dispatch.session_key),
+            )
+            .await;
         }
         if let Some(reply) = inbound_dispatch.direct_reply.as_deref() {
-            send_agent_reply(&client, &provider, &event, reply, &message_log_store).await;
+            send_agent_reply_and_capture_auto_thread(
+                &client,
+                &provider,
+                &event,
+                reply,
+                &message_log_store,
+                &group_context_store,
+                Some(&inbound_dispatch.session_key),
+            )
+            .await;
             if let Some(turn_id) = inbound_dispatch.group_turn_id.as_deref() {
                 if let Err(error) = group_context_store.mark_turn_completed(turn_id, now_ms()) {
                     warn!(turn_id = %turn_id, error = %error, "failed to complete unavailable quoted-message turn");
@@ -2853,12 +2927,25 @@ pub(super) async fn prepare_group_inbound_dispatch(
                 .ok_or_else(|| "group event is missing message_id".to_string())?;
             let resources =
                 store.referenced_attachments_for_trigger(&event.provider_id, trigger_message_id)?;
+            let auto_thread_session_key =
+                is_feishu_group_auto_thread_event(provider, event).then(|| {
+                    crate::im_gateway::group_context::build_group_auto_thread_session_key(
+                        &event.provider_id,
+                        chat_id,
+                        trigger_message_id,
+                    )
+                });
             let prepared = match existing_turn {
                 Some(mut existing) => {
                     existing.duplicate = true;
                     existing
                 }
-                None => store.prepare_turn(event, kind, &active_request)?,
+                None => store.prepare_turn_with_session_key(
+                    event,
+                    kind,
+                    &active_request,
+                    auto_thread_session_key.as_deref(),
+                )?,
             };
             store.mark_turn_dispatched(&prepared.turn_id, now_ms())?;
             let mut message_text = prepared.delivery_message(command_prefix);

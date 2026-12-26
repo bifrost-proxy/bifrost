@@ -101,6 +101,10 @@ pub(super) async fn handle_providers(
         if let Some(id) = extract_segment_before(id_and_rest, "/capabilities") {
             return handle_provider_capabilities(&req, service, id);
         }
+        // Check for /:id/scopes
+        if let Some(id) = extract_segment_before(id_and_rest, "/scopes") {
+            return super::chat_ops::handle_provider_scopes(&req, service, id).await;
+        }
         // Check for /:id/connect
         if let Some(id) = extract_segment_before(id_and_rest, "/connect") {
             return handle_provider_connect(req, service, id).await;

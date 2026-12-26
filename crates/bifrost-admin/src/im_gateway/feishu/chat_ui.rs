@@ -493,6 +493,7 @@ impl FeishuProvider {
         Ok(SendResult {
             message_id,
             request_id,
+            thread_id: None,
         })
     }
 
@@ -1074,6 +1075,19 @@ impl FeishuMarkdownDelivery {
                 .as_ref()
                 .and_then(|res| res.message_id.as_deref())
                 .or(file_result.message_id.as_deref()),
+        }
+    }
+
+    pub(crate) fn primary_thread_id(&self) -> Option<&str> {
+        match self {
+            Self::Inline(res) | Self::EmergencyFallback(res) => res.thread_id.as_deref(),
+            Self::MarkdownFile {
+                file_result,
+                notice_result,
+            } => notice_result
+                .as_ref()
+                .and_then(|res| res.thread_id.as_deref())
+                .or(file_result.thread_id.as_deref()),
         }
     }
 

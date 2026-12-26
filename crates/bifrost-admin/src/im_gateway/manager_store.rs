@@ -129,6 +129,8 @@ pub struct ManagerTask {
     pub im_receive_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub im_reply_to_message_id: Option<String>,
+    #[serde(default)]
+    pub im_reply_in_thread: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub im_thread_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -153,6 +155,19 @@ pub struct ManagerTask {
     pub started_at: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub finished_at: Option<u64>,
+}
+
+impl ManagerTask {
+    /// Whether outbound IM messages for this worker (progress cards, choice cards, callbacks)
+    /// should reply inside a Feishu thread (`reply_in_thread = true`).
+    pub fn should_reply_in_thread(&self) -> bool {
+        self.im_reply_in_thread
+            || self
+                .im_thread_id
+                .as_deref()
+                .map(str::trim)
+                .is_some_and(|v| !v.is_empty())
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -245,7 +260,7 @@ impl ImManagerStore {
                     source_repo_dir, worktree_path, worktree_branch,
                     device_selector, device_name, remote_call_id,
                     status, im_receive_id_type, im_receive_id,
-                    im_reply_to_message_id, im_thread_id, progress_card_message_id,
+                    im_reply_to_message_id, im_reply_in_thread, im_thread_id, progress_card_message_id,
                     show_progress_card, notify_parent, pending_question_json,
                     latest_run_id, summary, error, last_event_summary,
                     adopted_external_session_id,
@@ -256,11 +271,11 @@ impl ImManagerStore {
                     ?14, ?15, ?16,
                     ?17, ?18, ?19,
                     ?20, ?21, ?22,
-                    ?23, ?24, ?25,
-                    ?26, ?27, ?28,
-                    ?29, ?30, ?31, ?32,
-                    ?33,
-                    ?34, ?35, ?36, ?37
+                    ?23, ?24, ?25, ?26,
+                    ?27, ?28, ?29,
+                    ?30, ?31, ?32, ?33,
+                    ?34,
+                    ?35, ?36, ?37, ?38
                 )",
                 params![
                     task.task_id,
@@ -286,6 +301,7 @@ impl ImManagerStore {
                     task.im_receive_id_type,
                     task.im_receive_id,
                     task.im_reply_to_message_id,
+                    if task.im_reply_in_thread { 1i64 } else { 0i64 },
                     task.im_thread_id,
                     task.progress_card_message_id,
                     if task.show_progress_card { 1i64 } else { 0i64 },
@@ -511,6 +527,28 @@ impl ImManagerStore {
                 params![task_id.trim(), message_id.trim(), updated_at as i64],
             )
             .map_err(|error| format!("set progress_card_message_id for '{task_id}': {error}"))?;
+        Ok(())
+    }
+
+    pub fn set_im_thread_id(
+        &self,
+        task_id: &str,
+        thread_id: &str,
+        updated_at: u64,
+    ) -> Result<(), String> {
+        let trimmed = thread_id.trim();
+        if trimmed.is_empty() {
+            return Ok(());
+        }
+        let connection = self.connection.lock();
+        connection
+            .execute(
+                "UPDATE im_manager_tasks
+                 SET im_thread_id = ?2, im_reply_in_thread = 1, updated_at = ?3
+                 WHERE task_id = ?1",
+                params![task_id.trim(), trimmed, updated_at as i64],
+            )
+            .map_err(|error| format!("set im_thread_id for '{task_id}': {error}"))?;
         Ok(())
     }
 
@@ -951,7 +989,7 @@ const SELECT_TASK_COLUMNS: &str = "SELECT
     source_repo_dir, worktree_path, worktree_branch,
     device_selector, device_name, remote_call_id,
     status, im_receive_id_type, im_receive_id,
-    im_reply_to_message_id, im_thread_id, progress_card_message_id,
+    im_reply_to_message_id, im_reply_in_thread, im_thread_id, progress_card_message_id,
     show_progress_card, notify_parent, pending_question_json,
     latest_run_id, summary, error, last_event_summary,
     adopted_external_session_id,
@@ -960,7 +998,7 @@ const SELECT_TASK_COLUMNS: &str = "SELECT
 fn row_to_task(row: &rusqlite::Row<'_>) -> rusqlite::Result<ManagerTask> {
     let role_str: String = row.get(5)?;
     let status_str: String = row.get(19)?;
-    let pending_json: Option<String> = row.get(27)?;
+    let pending_json: Option<String> = row.get(28)?;
     let pending_question = pending_json
         .as_deref()
         .and_then(|raw| serde_json::from_str::<PendingWorkerQuestion>(raw).ok());
@@ -988,20 +1026,21 @@ fn row_to_task(row: &rusqlite::Row<'_>) -> rusqlite::Result<ManagerTask> {
         im_receive_id_type: row.get(20)?,
         im_receive_id: row.get(21)?,
         im_reply_to_message_id: row.get(22)?,
-        im_thread_id: row.get(23)?,
-        progress_card_message_id: row.get(24)?,
-        show_progress_card: row.get::<_, i64>(25)? != 0,
-        notify_parent: row.get::<_, i64>(26)? != 0,
+        im_reply_in_thread: row.get::<_, i64>(23)? != 0,
+        im_thread_id: row.get(24)?,
+        progress_card_message_id: row.get(25)?,
+        show_progress_card: row.get::<_, i64>(26)? != 0,
+        notify_parent: row.get::<_, i64>(27)? != 0,
         pending_question,
-        latest_run_id: row.get(28)?,
-        summary: row.get(29)?,
-        error: row.get(30)?,
-        last_event_summary: row.get(31)?,
-        adopted_external_session_id: row.get(32)?,
-        created_at: row.get::<_, i64>(33)?.max(0) as u64,
-        updated_at: row.get::<_, i64>(34)?.max(0) as u64,
-        started_at: row.get::<_, Option<i64>>(35)?.map(|v| v.max(0) as u64),
-        finished_at: row.get::<_, Option<i64>>(36)?.map(|v| v.max(0) as u64),
+        latest_run_id: row.get(29)?,
+        summary: row.get(30)?,
+        error: row.get(31)?,
+        last_event_summary: row.get(32)?,
+        adopted_external_session_id: row.get(33)?,
+        created_at: row.get::<_, i64>(34)?.max(0) as u64,
+        updated_at: row.get::<_, i64>(35)?.max(0) as u64,
+        started_at: row.get::<_, Option<i64>>(36)?.map(|v| v.max(0) as u64),
+        finished_at: row.get::<_, Option<i64>>(37)?.map(|v| v.max(0) as u64),
     })
 }
 
@@ -1044,6 +1083,7 @@ fn init_schema(connection: &Connection) -> Result<(), String> {
                 im_receive_id_type TEXT,
                 im_receive_id TEXT,
                 im_reply_to_message_id TEXT,
+                im_reply_in_thread INTEGER NOT NULL DEFAULT 0,
                 im_thread_id TEXT,
                 progress_card_message_id TEXT,
                 show_progress_card INTEGER NOT NULL DEFAULT 1,
@@ -1102,6 +1142,10 @@ fn init_schema(connection: &Connection) -> Result<(), String> {
         "ALTER TABLE im_manager_tasks ADD COLUMN reasoning_effort TEXT",
         [],
     );
+    let _ = connection.execute(
+        "ALTER TABLE im_manager_tasks ADD COLUMN im_reply_in_thread INTEGER NOT NULL DEFAULT 0",
+        [],
+    );
     Ok(())
 }
 
@@ -1145,6 +1189,7 @@ mod tests {
             im_receive_id_type: Some("chat_id".to_string()),
             im_receive_id: Some("oc_chat".to_string()),
             im_reply_to_message_id: None,
+            im_reply_in_thread: false,
             im_thread_id: None,
             progress_card_message_id: None,
             show_progress_card: true,

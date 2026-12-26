@@ -44,10 +44,13 @@ mod agent_reply;
 mod agent_reply_target;
 mod busy_message_mode;
 mod chat_gateway;
+mod chat_ops;
 mod debug_inbound;
 mod event_loop;
+mod feishu_auto_thread;
 mod feishu_group_permission;
 pub(crate) mod manager;
+mod message_ops;
 mod messages;
 mod owner_approval;
 #[cfg(test)]
@@ -74,6 +77,7 @@ use agent_reply::*;
 use agent_reply_target::*;
 use busy_message_mode::*;
 use event_loop::*;
+use feishu_auto_thread::*;
 use feishu_group_permission::*;
 #[allow(unused_imports)]
 use messages::*;
@@ -253,6 +257,9 @@ pub async fn handle_im_gateway(
     if sub == "/messages/upload" || sub == "/messages/upload/" {
         return Box::pin(messages::handle_messages_upload(req, &service)).await;
     }
+    if let Some(rest) = sub.strip_prefix("/messages") {
+        return Box::pin(message_ops::handle_message_ops(req, &service, rest)).await;
+    }
     if let Some(rest) = sub.strip_prefix("/routes") {
         return Box::pin(messages::handle_routes(req, &service, rest)).await;
     }
@@ -261,6 +268,16 @@ pub async fn handle_im_gateway(
     }
     if let Some(rest) = sub.strip_prefix("/manager") {
         return Box::pin(manager::handle_manager(req, &service, rest)).await;
+    }
+    if sub == "/chats" || sub.starts_with("/chats/") {
+        let rest = sub.strip_prefix("/chats").unwrap_or("");
+        return Box::pin(chat_ops::handle_chats(req, &service, rest)).await;
+    }
+    if let Some(rest) = sub.strip_prefix("/threads") {
+        return Box::pin(chat_ops::handle_threads(req, &service, rest)).await;
+    }
+    if let Some(rest) = sub.strip_prefix("/pins") {
+        return Box::pin(chat_ops::handle_pins(req, &service, rest)).await;
     }
     if let Some(rest) = sub.strip_prefix("/chat") {
         return Box::pin(chat_gateway::handle_chat_gateway(req, &service, rest)).await;

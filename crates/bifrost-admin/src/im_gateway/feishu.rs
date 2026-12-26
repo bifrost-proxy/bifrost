@@ -32,7 +32,23 @@ pub(super) use message_content::parse_feishu_message_attachments;
 use message_content::{decode_content, parse_message};
 mod message_read;
 pub use message_read::{
-    FeishuFetchedMessage, FeishuFetchedThreadMessages, DEFAULT_THREAD_FETCH_MAX_MESSAGES,
+    FeishuContainerMessagesPage, FeishuContainerMessagesQuery, FeishuFetchedMessage,
+    FeishuFetchedThreadMessages, DEFAULT_CONTAINER_FETCH_LIMIT, DEFAULT_THREAD_FETCH_MAX_MESSAGES,
+    MAX_CONTAINER_FETCH_LIMIT,
+};
+mod message_ops;
+pub(crate) use message_ops::is_self_bot_reaction;
+pub use message_ops::{
+    classify_feishu_recall_error, format_feishu_edit_error, translate_feishu_patch_card_error,
+    FeishuEditResult, FeishuReactionItem, FeishuReactionListPage, FeishuRecallErrorKind,
+    FeishuRecallFailure, CHAT_UPDATED_EVENT_TYPE, MESSAGE_REACTION_DELETED_EVENT_TYPE,
+    MESSAGE_RECALLED_EVENT_TYPE,
+};
+mod chat_ops;
+pub use chat_ops::{
+    FeishuApplicationScopes, FeishuChatListPage, FeishuChatMember, FeishuChatMemberListPage,
+    FeishuChatSummary, FeishuScopeItem, DEFAULT_CHAT_LIST_PAGE_SIZE, DEFAULT_CHAT_MEMBERS_LIMIT,
+    MAX_CHAT_LIST_PAGE_SIZE, MAX_CHAT_MEMBERS_LIMIT,
 };
 mod chat_ui;
 #[cfg(test)]
@@ -759,6 +775,7 @@ impl FeishuProvider {
         #[derive(Deserialize)]
         struct SendResponseData {
             message_id: Option<String>,
+            thread_id: Option<String>,
         }
 
         debug!(
@@ -804,11 +821,20 @@ impl FeishuProvider {
             }
         }
 
-        let message_id = body.data.and_then(|d| d.message_id);
+        let (message_id, thread_id) = match body.data {
+            Some(d) => (
+                d.message_id,
+                d.thread_id
+                    .map(|tid| tid.trim().to_string())
+                    .filter(|tid| !tid.is_empty()),
+            ),
+            None => (None, None),
+        };
 
         Ok(SendResult {
             message_id,
             request_id,
+            thread_id,
         })
     }
 
@@ -835,6 +861,7 @@ impl FeishuProvider {
         #[derive(Deserialize)]
         struct ReplyResponseData {
             message_id: Option<String>,
+            thread_id: Option<String>,
         }
 
         debug!(message_id, msg_type, "replying to feishu message");
@@ -873,9 +900,20 @@ impl FeishuProvider {
             )));
         }
 
+        let (message_id, thread_id) = match body.data {
+            Some(data) => (
+                data.message_id,
+                data.thread_id
+                    .map(|tid| tid.trim().to_string())
+                    .filter(|tid| !tid.is_empty()),
+            ),
+            None => (None, None),
+        };
+
         Ok(SendResult {
-            message_id: body.data.and_then(|data| data.message_id),
+            message_id,
             request_id,
+            thread_id,
         })
     }
 }
@@ -2102,43 +2140,9 @@ impl FeishuProvider {
 
     /// Recall a bot-sent message, best-effort used when moving the active progress card.
     pub async fn recall_message(&self, config: &ImProviderConfig, message_id: &str) -> Result<()> {
-        let base_url = Self::base_url(config);
-        let app_secret = config.secret_ref.as_deref().unwrap_or_default();
-        let token = self.get_tenant_token(config, app_secret).await?;
-        let url = format!("{}/im/v1/messages/{}", base_url, message_id);
-
-        #[derive(Deserialize)]
-        struct RecallResponse {
-            code: Option<i64>,
-            msg: Option<String>,
-        }
-
-        let resp = self
-            .http
-            .delete(&url)
-            .header("Authorization", format!("Bearer {}", token))
-            .send()
+        self.recall_message_detailed(config, message_id)
             .await
-            .map_err(|e| {
-                bifrost_core::BifrostError::Network(format!(
-                    "feishu recall message request failed: {}",
-                    e
-                ))
-            })?;
-        let body: RecallResponse = resp.json().await.map_err(|e| {
-            bifrost_core::BifrostError::Network(format!(
-                "feishu recall message response parse failed: {}",
-                e
-            ))
-        })?;
-        if body.code.unwrap_or(0) != 0 {
-            return Err(bifrost_core::BifrostError::Network(format!(
-                "feishu recall message failed: code={}, msg={}",
-                body.code.unwrap_or(0),
-                body.msg.unwrap_or_default()
-            )));
-        }
-        Ok(())
+            .map_err(|failure| bifrost_core::BifrostError::Network(failure.message))
     }
 
     /// Fetch the bot owner's open_id from the Feishu Application Info API.
@@ -2761,6 +2765,7 @@ impl FeishuProvider {
                 return Ok(SendResult {
                     message_id: reply_id,
                     request_id: None,
+                    thread_id: None,
                 });
             }
             if code != 1069302 {
@@ -2834,6 +2839,7 @@ impl FeishuProvider {
         Ok(SendResult {
             message_id: created_id,
             request_id: None,
+            thread_id: None,
         })
     }
 
@@ -4027,6 +4033,20 @@ pub fn normalize_feishu_event(raw: &serde_json::Value, provider_id: &str) -> Opt
                 received_at: current_timestamp_ms(),
                 raw_digest: Some(format!("sha256:{}", hex_encode(digest_value.as_ref()))),
             });
+        }
+        "im.message.reaction.deleted_v1" => {
+            return message_ops::normalize_reaction_deleted_event(
+                raw,
+                header,
+                event_id,
+                provider_id,
+            );
+        }
+        "im.message.recalled_v1" => {
+            return message_ops::normalize_recalled_event(raw, header, event_id, provider_id);
+        }
+        "im.chat.updated_v1" => {
+            return message_ops::normalize_chat_updated_event(raw, header, event_id, provider_id);
         }
         "drive.notice.comment_add_v1" => {
             let event = raw.get("event")?;

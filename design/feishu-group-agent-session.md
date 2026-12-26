@@ -12,7 +12,7 @@
 
 ## 会话和增量区间
 
-- 群聊 Session Key：`im:{provider_id}:group:{chat_id}`。
+- 群聊 Session Key：纯群模式（`group_reply_in_thread = false`）使用 `im:{provider_id}:group:{chat_id}`；默认群聊 @ 自动建话题模式（`group_reply_in_thread = true`，缺省默认）在群主界面触发时使用按根消息隔离的 `im:{provider_id}:group:{chat_id}:thread:root:{om_root}`，并在首条 `reply_in_thread=true` 回复后自动落库 `FeishuThreadBinding` 衔接后续话题续聊，详见 `design/feishu-group-auto-thread.md`。
 - 同一个飞书群加入多个机器人时，每个机器人对应独立 Provider，因此即使 `chat_id` 相同，也由 `provider_id` 隔离 Session、上下文游标、Runner 和工作目录。
 - 单聊 Session Key 保持原兼容格式 `{provider_id}:{user_id}`，同一 Provider 下不同私聊用户也各自隔离。
 - 第一条群消息创建逻辑会话和消息账本，但不启动 Runner。

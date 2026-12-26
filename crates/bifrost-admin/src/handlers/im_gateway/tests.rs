@@ -355,6 +355,50 @@ pub(super) fn fake_external_runner_override_command() -> (String, Vec<String>) {
     }
 }
 
+pub(super) fn fake_external_runner_prompt_check_command() -> (String, Vec<String>) {
+    if cfg!(windows) {
+        (
+            "powershell.exe".to_string(),
+            vec![
+                "-NoProfile".to_string(),
+                "-NonInteractive".to_string(),
+                "-Command".to_string(),
+                "$inputText = [Console]::In.ReadToEnd(); if ($inputText.Contains('INIT_MARKER') -and $inputText.Contains('TASK_MARKER')) { [Console]::Out.WriteLine('{\"type\":\"assistant_final\",\"content\":\"SCHEDULE_RUNNER_OK\"}') } else { [Console]::Out.WriteLine('{\"type\":\"assistant_final\",\"content\":\"SCHEDULE_RUNNER_MISSING_PROMPT\"}') }".to_string(),
+            ],
+        )
+    } else {
+        (
+            "sh".to_string(),
+            vec![
+                "-c".to_string(),
+                "input=$(cat); if printf '%s' \"$input\" | grep -q INIT_MARKER && printf '%s' \"$input\" | grep -q TASK_MARKER; then printf '%s\n' '{\"type\":\"assistant_final\",\"content\":\"SCHEDULE_RUNNER_OK\"}'; else printf '%s\n' '{\"type\":\"assistant_final\",\"content\":\"SCHEDULE_RUNNER_MISSING_PROMPT\"}'; fi".to_string(),
+            ],
+        )
+    }
+}
+
+pub(super) fn fake_external_runner_codex_thread_command() -> (String, Vec<String>) {
+    if cfg!(windows) {
+        (
+            "powershell.exe".to_string(),
+            vec![
+                "-NoProfile".to_string(),
+                "-NonInteractive".to_string(),
+                "-Command".to_string(),
+                "$null = [Console]::In.ReadToEnd(); [Console]::Out.WriteLine('{\"type\":\"thread.started\",\"thread_id\":\"thread-schedule-1\"}'); [Console]::Out.WriteLine('{\"type\":\"assistant_final\",\"content\":\"THREAD_OK\"}'); exit 0 #".to_string(),
+            ],
+        )
+    } else {
+        (
+            "sh".to_string(),
+            vec![
+                "-c".to_string(),
+                "cat >/dev/null; printf '%s\n' '{\"type\":\"thread.started\",\"thread_id\":\"thread-schedule-1\"}' '{\"type\":\"assistant_final\",\"content\":\"THREAD_OK\"}'".to_string(),
+            ],
+        )
+    }
+}
+
 #[test]
 pub(super) fn online_notification_message_uses_provider_work_dir_override() {
     let mut provider = test_provider();
@@ -4318,6 +4362,8 @@ pub(super) async fn outbound_bundle_uploads_binary_assets_and_sends_ordered_feis
     provider_server.abort();
 }
 
+mod feishu_auto_thread_tests;
+mod message_ops_tests;
 mod provider_agent_tests;
 mod status_query_tests;
 mod thread_query_tests;
@@ -4960,6 +5006,7 @@ pub(super) async fn concurrent_external_events_cover_active_and_queued_sessions(
     provider.base_url = Some("http://127.0.0.1:9".to_string());
     provider.agent_config = Some(ImProviderAgentConfig {
         runner: Some(bifrost_agent::AgentRunnerMode::Custom("web".to_string())),
+        group_reply_in_thread: Some(false),
         work_dir: None,
         base_instructions: None,
         developer_instructions: None,

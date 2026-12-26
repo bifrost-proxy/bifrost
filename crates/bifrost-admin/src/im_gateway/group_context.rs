@@ -430,6 +430,48 @@ impl ImGroupContextStore {
             .map_err(|error| format!("load Feishu thread binding: {error}"))
     }
 
+    pub fn feishu_thread_binding_by_root_message(
+        &self,
+        provider_id: &str,
+        chat_id: &str,
+        root_message_id: &str,
+    ) -> Result<Option<FeishuThreadBinding>, String> {
+        let connection = self.connection.lock();
+        connection
+            .query_row(
+                "SELECT provider_id, chat_id, feishu_thread_id, root_message_id,
+                    derived_session_key, source_kind, source_message_id, source_adapter,
+                    source_thread_id, source_turn_id, trigger_message_id, initial_message,
+                    fallback_message, initial_event_json, state
+             FROM im_feishu_thread_bindings
+             WHERE provider_id = ?1 AND chat_id = ?2 AND root_message_id = ?3
+             ORDER BY updated_at DESC
+             LIMIT 1",
+                params![provider_id, chat_id, root_message_id],
+                |row| {
+                    Ok(FeishuThreadBinding {
+                        provider_id: row.get(0)?,
+                        chat_id: row.get(1)?,
+                        feishu_thread_id: row.get(2)?,
+                        root_message_id: row.get(3)?,
+                        derived_session_key: row.get(4)?,
+                        source_kind: row.get(5)?,
+                        source_message_id: row.get(6)?,
+                        source_adapter: row.get(7)?,
+                        source_thread_id: row.get(8)?,
+                        source_turn_id: row.get(9)?,
+                        trigger_message_id: row.get(10)?,
+                        initial_message: row.get(11)?,
+                        fallback_message: row.get(12)?,
+                        initial_event_json: row.get(13)?,
+                        state: row.get(14)?,
+                    })
+                },
+            )
+            .optional()
+            .map_err(|error| format!("load Feishu thread binding by root message: {error}"))
+    }
+
     pub fn update_feishu_thread_binding_state(
         &self,
         provider_id: &str,
@@ -706,6 +748,16 @@ impl ImGroupContextStore {
         kind: GroupTriggerKind,
         active_request: &str,
     ) -> Result<PreparedGroupTurn, String> {
+        self.prepare_turn_with_session_key(event, kind, active_request, None)
+    }
+
+    pub fn prepare_turn_with_session_key(
+        &self,
+        event: &ImEvent,
+        kind: GroupTriggerKind,
+        active_request: &str,
+        session_key_override: Option<&str>,
+    ) -> Result<PreparedGroupTurn, String> {
         let (chat_id, trigger_message_id, _) = group_event_parts(event)?;
         let mut connection = self.connection.lock();
         let transaction = connection
@@ -723,7 +775,11 @@ impl ImGroupContextStore {
             });
         }
         ensure_binding(&transaction, &event.provider_id, chat_id, event.received_at)?;
-        let session_key = build_group_session_key(&event.provider_id, chat_id);
+        let session_key = session_key_override
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(ToString::to_string)
+            .unwrap_or_else(|| build_group_session_key(&event.provider_id, chat_id));
         let (last_assigned_seq, chat_name) = transaction
             .query_row(
                 "SELECT last_assigned_seq, chat_name FROM im_group_bindings WHERE provider_id = ?1 AND chat_id = ?2",
@@ -785,9 +841,9 @@ impl ImGroupContextStore {
             .query_row(
                 "SELECT EXISTS(
                     SELECT 1 FROM im_group_turns
-                    WHERE provider_id = ?1 AND chat_id = ?2
+                    WHERE provider_id = ?1 AND chat_id = ?2 AND session_key = ?3
                  )",
-                params![event.provider_id, chat_id],
+                params![event.provider_id, chat_id, session_key],
                 |row| row.get::<_, bool>(0),
             )
             .map_err(|error| format!("check prior group turns: {error}"))?;
@@ -1003,17 +1059,18 @@ impl ImGroupContextStore {
         session_key: &str,
         work_dir: &str,
     ) -> Result<bool, String> {
+        let canonical = canonical_group_session_key(session_key);
         let connection = self.connection.lock();
         let group_changed = connection
             .execute(
                 "UPDATE im_group_bindings SET work_dir = ?2, updated_at = ?3 WHERE session_key = ?1",
-                params![session_key, work_dir.trim(), now_ms()],
+                params![canonical, work_dir.trim(), now_ms()],
             )
             .map_err(|error| format!("persist group work directory: {error}"))?;
         let topic_changed = connection
             .execute(
                 "UPDATE im_feishu_thread_bindings SET work_dir = ?2, updated_at = ?3 WHERE derived_session_key = ?1",
-                params![session_key, work_dir.trim(), now_ms()],
+                params![canonical, work_dir.trim(), now_ms()],
             )
             .map_err(|error| format!("persist Feishu topic work directory: {error}"))?;
         Ok(group_changed > 0 || topic_changed > 0)
@@ -1084,11 +1141,12 @@ impl ImGroupContextStore {
     }
 
     pub fn work_dir_by_session(&self, session_key: &str) -> Result<Option<PathBuf>, String> {
+        let canonical = canonical_group_session_key(session_key);
         let connection = self.connection.lock();
         let group_value = connection
             .query_row(
                 "SELECT work_dir FROM im_group_bindings WHERE session_key = ?1",
-                params![session_key],
+                params![canonical],
                 |row| row.get::<_, Option<String>>(0),
             )
             .optional()
@@ -1097,15 +1155,30 @@ impl ImGroupContextStore {
         if let Some(group_value) = group_value {
             return Ok(Some(PathBuf::from(group_value)));
         }
-        connection
+        let topic_value = connection
             .query_row(
                 "SELECT work_dir FROM im_feishu_thread_bindings WHERE derived_session_key = ?1",
-                params![session_key],
+                params![canonical],
                 |row| row.get::<_, Option<String>>(0),
             )
             .optional()
-            .map(|value| value.flatten().map(PathBuf::from))
-            .map_err(|error| format!("read Feishu topic work directory: {error}"))
+            .map_err(|error| format!("read Feishu topic work directory: {error}"))?
+            .flatten();
+        if let Some(topic_value) = topic_value {
+            return Ok(Some(PathBuf::from(topic_value)));
+        }
+        if let Some(parent_key) = parent_group_session_key(&canonical) {
+            return connection
+                .query_row(
+                    "SELECT work_dir FROM im_group_bindings WHERE session_key = ?1",
+                    params![parent_key],
+                    |row| row.get::<_, Option<String>>(0),
+                )
+                .optional()
+                .map(|value| value.flatten().map(PathBuf::from))
+                .map_err(|error| format!("read parent group work directory: {error}"));
+        }
+        Ok(None)
     }
 
     pub fn set_runner_id_by_session(
@@ -1113,28 +1186,30 @@ impl ImGroupContextStore {
         session_key: &str,
         runner_id: &str,
     ) -> Result<bool, String> {
+        let canonical = canonical_group_session_key(session_key);
         let connection = self.connection.lock();
         let group_changed = connection
             .execute(
                 "UPDATE im_group_bindings SET runner_id = ?2, updated_at = ?3 WHERE session_key = ?1",
-                params![session_key, runner_id.trim(), now_ms()],
+                params![canonical, runner_id.trim(), now_ms()],
             )
             .map_err(|error| format!("persist group runner: {error}"))?;
         let topic_changed = connection
             .execute(
                 "UPDATE im_feishu_thread_bindings SET runner_id = ?2, updated_at = ?3 WHERE derived_session_key = ?1",
-                params![session_key, runner_id.trim(), now_ms()],
+                params![canonical, runner_id.trim(), now_ms()],
             )
             .map_err(|error| format!("persist Feishu topic runner: {error}"))?;
         Ok(group_changed > 0 || topic_changed > 0)
     }
 
     pub fn runner_id_by_session(&self, session_key: &str) -> Result<Option<String>, String> {
+        let canonical = canonical_group_session_key(session_key);
         let connection = self.connection.lock();
         let group_runner = connection
             .query_row(
                 "SELECT runner_id FROM im_group_bindings WHERE session_key = ?1",
-                params![session_key],
+                params![canonical],
                 |row| row.get::<_, Option<String>>(0),
             )
             .optional()
@@ -1143,28 +1218,44 @@ impl ImGroupContextStore {
         if group_runner.is_some() {
             return Ok(group_runner);
         }
-        connection
+        let topic_runner = connection
             .query_row(
                 "SELECT runner_id FROM im_feishu_thread_bindings WHERE derived_session_key = ?1",
-                params![session_key],
+                params![canonical],
                 |row| row.get::<_, Option<String>>(0),
             )
             .optional()
             .map(|value| value.flatten())
-            .map_err(|error| format!("read Feishu topic runner: {error}"))
+            .map_err(|error| format!("read Feishu topic runner: {error}"))?;
+        if topic_runner.is_some() {
+            return Ok(topic_runner);
+        }
+        if let Some(parent_key) = parent_group_session_key(&canonical) {
+            return connection
+                .query_row(
+                    "SELECT runner_id FROM im_group_bindings WHERE session_key = ?1",
+                    params![parent_key],
+                    |row| row.get::<_, Option<String>>(0),
+                )
+                .optional()
+                .map(|value| value.flatten())
+                .map_err(|error| format!("read parent group runner: {error}"));
+        }
+        Ok(None)
     }
 
     pub fn binding_by_session(
         &self,
         session_key: &str,
     ) -> Result<Option<GroupSessionBinding>, String> {
+        let canonical = canonical_group_session_key(session_key);
         let connection = self.connection.lock();
         let group_binding = connection
             .query_row(
                 "SELECT provider_id, chat_id, chat_name
                  FROM im_group_bindings
                  WHERE session_key = ?1",
-                params![session_key],
+                params![canonical],
                 |row| {
                     Ok(GroupSessionBinding {
                         provider_id: row.get(0)?,
@@ -1178,14 +1269,14 @@ impl ImGroupContextStore {
         if group_binding.is_some() {
             return Ok(group_binding);
         }
-        connection
+        let topic_binding = connection
             .query_row(
                 "SELECT topic.provider_id, topic.chat_id, groups.chat_name
                  FROM im_feishu_thread_bindings topic
                  LEFT JOIN im_group_bindings groups
                    ON groups.provider_id = topic.provider_id AND groups.chat_id = topic.chat_id
                  WHERE topic.derived_session_key = ?1",
-                params![session_key],
+                params![canonical],
                 |row| {
                     Ok(GroupSessionBinding {
                         provider_id: row.get(0)?,
@@ -1195,7 +1286,29 @@ impl ImGroupContextStore {
                 },
             )
             .optional()
-            .map_err(|error| format!("read Feishu topic session binding: {error}"))
+            .map_err(|error| format!("read Feishu topic session binding: {error}"))?;
+        if topic_binding.is_some() {
+            return Ok(topic_binding);
+        }
+        if let Some(parent_key) = parent_group_session_key(&canonical) {
+            return connection
+                .query_row(
+                    "SELECT provider_id, chat_id, chat_name
+                     FROM im_group_bindings
+                     WHERE session_key = ?1",
+                    params![parent_key],
+                    |row| {
+                        Ok(GroupSessionBinding {
+                            provider_id: row.get(0)?,
+                            chat_id: row.get(1)?,
+                            chat_name: row.get(2)?,
+                        })
+                    },
+                )
+                .optional()
+                .map_err(|error| format!("read parent group session binding: {error}"));
+        }
+        Ok(None)
     }
 
     pub fn initialize_feishu_thread_session_settings(
@@ -1553,6 +1666,34 @@ pub fn build_group_thread_session_key(provider_id: &str, chat_id: &str, thread_i
         build_group_session_key(provider_id, chat_id),
         thread_id.trim()
     )
+}
+
+pub fn build_group_auto_thread_session_key(
+    provider_id: &str,
+    chat_id: &str,
+    root_message_id: &str,
+) -> String {
+    format!(
+        "{}:thread:root:{}",
+        build_group_session_key(provider_id, chat_id),
+        root_message_id.trim()
+    )
+}
+
+pub fn canonical_group_session_key(session_key: &str) -> String {
+    let trimmed = session_key.trim();
+    if let Some(rest) = trimmed.strip_prefix("im:") {
+        if let Some((pid, suffix)) = rest.split_once(":direct:") {
+            return format!("im:{pid}:{suffix}");
+        }
+    }
+    trimmed.to_string()
+}
+
+pub fn parent_group_session_key(session_key: &str) -> Option<String> {
+    let canonical = canonical_group_session_key(session_key);
+    let (parent, _) = canonical.split_once(":thread:")?;
+    parent.contains(":group:").then(|| parent.to_string())
 }
 
 pub fn feishu_thread_parts(event: &ImEvent) -> Option<(&str, &str)> {

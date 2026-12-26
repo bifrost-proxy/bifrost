@@ -31,6 +31,23 @@ license = "MIT"
 # release workflow also runs platform strip as a best-effort compatibility guard.
 strip = "symbols"
 
+[profile.release.package.bifrost-admin]
+# Control-plane monolith; opt-level = 2 cuts LLVM backend compile time without
+# affecting hot data-plane crates (bifrost-proxy/bifrost-core/bifrost-tls stay opt-level = 3).
+opt-level = 2
+
+[profile.release.package.bifrost-cli]
+opt-level = 2
+
+[profile.ci-release]
+# Fast CI-only release profile for non-release test/E2E builds (e.g. Windows CI).
+# Formal releases (.github/workflows/release.yml) continue using [profile.release].
+inherits = "release"
+opt-level = 2
+codegen-units = 256
+strip = "none"
+debug = false
+
 [workspace.dependencies]
 thiserror = "2.0"
 tracing = "0.1"

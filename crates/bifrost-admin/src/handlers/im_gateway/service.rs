@@ -444,6 +444,7 @@ fn capture_feishu_card_dry_run(
         .map(|_| crate::im_gateway::types::SendResult {
             message_id: Some(message_id),
             request_id: None,
+            thread_id: None,
         })
         .map_err(bifrost_core::BifrostError::Config),
     )

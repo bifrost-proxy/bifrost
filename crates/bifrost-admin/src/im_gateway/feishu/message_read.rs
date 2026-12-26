@@ -2,7 +2,7 @@ use super::message_content::field;
 use super::*;
 use serde_json::{json, Value};
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct FeishuFetchedMessage {
     pub message_id: String,
     pub chat_id: String,
@@ -24,12 +24,34 @@ pub struct FeishuFetchedThreadMessages {
     pub truncated: bool,
 }
 
+#[derive(Clone, Debug, Default)]
+pub struct FeishuContainerMessagesQuery<'a> {
+    pub container_id_type: &'a str,
+    pub container_id: &'a str,
+    pub start_time: Option<&'a str>,
+    pub end_time: Option<&'a str>,
+    pub sort_type: Option<&'a str>,
+    pub limit: Option<usize>,
+    pub page_token: Option<&'a str>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct FeishuContainerMessagesPage {
+    pub container_id_type: String,
+    pub container_id: String,
+    pub messages: Vec<FeishuFetchedMessage>,
+    pub has_more: bool,
+    pub page_token: Option<String>,
+    pub truncated: bool,
+}
+
 const MESSAGE_CACHE_TTL_SECS: u64 = 60;
 const MESSAGE_CACHE_MAX_ENTRIES: usize = 512;
 pub const DEFAULT_THREAD_FETCH_MAX_MESSAGES: usize = 100;
-const MAX_THREAD_FETCH_MESSAGES: usize = 100;
-const THREAD_FETCH_PAGE_SIZE: usize = 50;
-const MAX_THREAD_FETCH_PAGES: usize = 4;
+pub const DEFAULT_CONTAINER_FETCH_LIMIT: usize = 20;
+pub const MAX_CONTAINER_FETCH_LIMIT: usize = 100;
+const CONTAINER_FETCH_PAGE_SIZE: usize = 50;
+const MAX_CONTAINER_FETCH_PAGES: usize = 4;
 const MAX_THREAD_ITEM_HYDRATIONS: usize = 5;
 
 impl FeishuProvider {
@@ -86,6 +108,16 @@ impl FeishuProvider {
         config: &ImProviderConfig,
         message_id: &str,
     ) -> Result<FeishuFetchedMessage> {
+        self.fetch_message_with_options(config, message_id, true)
+            .await
+    }
+
+    pub async fn fetch_message_with_options(
+        &self,
+        config: &ImProviderConfig,
+        message_id: &str,
+        expand_forward: bool,
+    ) -> Result<FeishuFetchedMessage> {
         let message_id = message_id.trim();
         let mut items = self
             .fetch_message_with_card_format(config, message_id, true)
@@ -124,7 +156,7 @@ impl FeishuProvider {
                 Err(error) => warn!(%message_id,%error,"Feishu card presentation unavailable"),
             }
         }
-        parse_items(message_id, &items)
+        parse_items_with_options(message_id, &items, expand_forward)
     }
 
     async fn fetch_message_with_card_format(
@@ -185,55 +217,90 @@ impl FeishuProvider {
             .unwrap_or_default())
     }
 
-    /// Fetch bounded chronological messages inside a Feishu thread
-    /// (`GET /open-apis/im/v1/messages?container_id_type=thread&container_id=<thread_id>`).
-    pub async fn fetch_thread_messages(
+    /// Fetch bounded messages inside a Feishu chat or thread
+    /// (`GET /open-apis/im/v1/messages?container_id_type=chat|thread&container_id=<id>`).
+    pub async fn fetch_container_messages(
         &self,
         config: &ImProviderConfig,
-        thread_id: &str,
-        max_messages: usize,
-    ) -> Result<FeishuFetchedThreadMessages> {
-        let thread_id = thread_id.trim();
-        if thread_id.is_empty() {
-            return Err(bifrost_core::BifrostError::Config(
-                "Feishu thread_id is empty".to_string(),
-            ));
+        query: &FeishuContainerMessagesQuery<'_>,
+    ) -> Result<FeishuContainerMessagesPage> {
+        let container_id_type = query.container_id_type.trim();
+        if !matches!(container_id_type, "chat" | "thread") {
+            return Err(bifrost_core::BifrostError::Config(format!(
+                "Feishu container_id_type must be 'chat' or 'thread', got '{container_id_type}'"
+            )));
         }
-        let limit = max_messages.clamp(1, MAX_THREAD_FETCH_MESSAGES);
+        let container_id = query.container_id.trim();
+        if container_id.is_empty() {
+            return Err(bifrost_core::BifrostError::Config(format!(
+                "Feishu {container_id_type}_id is empty"
+            )));
+        }
+        let requested_limit = query.limit.unwrap_or(DEFAULT_CONTAINER_FETCH_LIMIT);
+        if requested_limit == 0 || requested_limit > MAX_CONTAINER_FETCH_LIMIT {
+            return Err(bifrost_core::BifrostError::Config(format!(
+                "limit must be between 1 and {MAX_CONTAINER_FETCH_LIMIT}, got {requested_limit}"
+            )));
+        }
+        let sort_type = match query.sort_type.map(str::trim).filter(|s| !s.is_empty()) {
+            None => "ByCreateTimeAsc",
+            Some("ByCreateTimeAsc" | "asc") => "ByCreateTimeAsc",
+            Some("ByCreateTimeDesc" | "desc") => "ByCreateTimeDesc",
+            Some(other) => {
+                return Err(bifrost_core::BifrostError::Config(format!(
+                    "sort_type must be ByCreateTimeAsc/asc or ByCreateTimeDesc/desc, got '{other}'"
+                )));
+            }
+        };
+
         let base_url = Self::base_url(config);
         let app_secret = config.secret_ref.as_deref().unwrap_or_default();
         let token = self.get_tenant_token(config, app_secret).await?;
 
         let mut messages = Vec::new();
         let mut seen_ids = std::collections::HashSet::new();
-        let mut page_token: Option<String> = None;
+        let mut page_token = query
+            .page_token
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        let mut has_more = false;
         let mut truncated = false;
         let mut hydrated_count = 0usize;
 
-        for page in 0..MAX_THREAD_FETCH_PAGES {
-            let remaining = limit.saturating_sub(messages.len());
-            let page_size = remaining.min(THREAD_FETCH_PAGE_SIZE).to_string();
+        for page in 0..MAX_CONTAINER_FETCH_PAGES {
+            let remaining = requested_limit.saturating_sub(messages.len());
+            if remaining == 0 {
+                break;
+            }
+            let page_size = remaining.min(CONTAINER_FETCH_PAGE_SIZE).to_string();
             let mut request = self
                 .http
                 .get(format!("{base_url}/im/v1/messages"))
                 .header("Authorization", format!("Bearer {token}"))
                 .query(&[
-                    ("container_id_type", "thread"),
-                    ("container_id", thread_id),
-                    ("sort_type", "ByCreateTimeAsc"),
+                    ("container_id_type", container_id_type),
+                    ("container_id", container_id),
+                    ("sort_type", sort_type),
                     ("page_size", page_size.as_str()),
                 ]);
+            if let Some(start) = query.start_time.map(str::trim).filter(|s| !s.is_empty()) {
+                request = request.query(&[("start_time", start)]);
+            }
+            if let Some(end) = query.end_time.map(str::trim).filter(|s| !s.is_empty()) {
+                request = request.query(&[("end_time", end)]);
+            }
             if let Some(ref pt) = page_token {
                 request = request.query(&[("page_token", pt.as_str())]);
             }
             let response = request.send().await.map_err(|error| {
                 bifrost_core::BifrostError::Network(format!(
-                    "fetch Feishu thread messages request failed: {error}"
+                    "fetch Feishu {container_id_type} messages request failed: {error}"
                 ))
             })?;
             let value: Value = response.json().await.map_err(|error| {
                 bifrost_core::BifrostError::Network(format!(
-                    "fetch Feishu thread messages response parse failed: {error}"
+                    "fetch Feishu {container_id_type} messages response parse failed: {error}"
                 ))
             })?;
             let code = value
@@ -248,20 +315,20 @@ impl FeishuProvider {
                     ));
                 }
                 return Err(bifrost_core::BifrostError::Network(format!(
-                    "fetch Feishu thread messages failed: code={code}, msg={message}"
+                    "fetch Feishu {container_id_type} messages failed: code={code}, msg={message}"
                 )));
             }
             let items = value
                 .pointer("/data/items")
                 .and_then(Value::as_array)
                 .ok_or_else(|| {
-                    bifrost_core::BifrostError::Network(
-                        "fetch Feishu thread messages response missing data.items".to_string(),
-                    )
+                    bifrost_core::BifrostError::Network(format!(
+                        "fetch Feishu {container_id_type} messages response missing data.items"
+                    ))
                 })?;
 
             for item in items {
-                if messages.len() >= limit {
+                if messages.len() >= requested_limit {
                     truncated = true;
                     break;
                 }
@@ -271,7 +338,7 @@ impl FeishuProvider {
                 if !seen_ids.insert(message_id.to_string()) {
                     continue;
                 }
-                let mut parsed = parse_single_item(message_id, item, &[]);
+                let mut parsed = parse_single_item(message_id, item, &[], true);
                 let needs_hydration = item["deleted"] != true
                     && hydrated_count < MAX_THREAD_ITEM_HYDRATIONS
                     && (parsed.msg_type == "merge_forward"
@@ -287,40 +354,77 @@ impl FeishuProvider {
                             parsed = expanded;
                         }
                         Ok(_) => {
-                            warn!(%message_id, "Feishu thread item hydration chat_id mismatch");
+                            warn!(%message_id, "Feishu container item hydration chat_id mismatch");
                         }
                         Err(error) => {
-                            warn!(%message_id, %error, "Feishu thread item hydration failed");
+                            warn!(%message_id, %error, "Feishu container item hydration failed");
                         }
                     }
                 }
                 messages.push(parsed);
             }
 
-            let has_more = value
+            has_more = value
                 .pointer("/data/has_more")
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
-            let next_token = value
+            page_token = value
                 .pointer("/data/page_token")
                 .and_then(Value::as_str)
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(ToString::to_string);
-            if !has_more || next_token.is_none() {
+            if !has_more || page_token.is_none() {
                 break;
             }
-            if messages.len() >= limit || page + 1 >= MAX_THREAD_FETCH_PAGES {
+            if messages.len() >= requested_limit || page + 1 >= MAX_CONTAINER_FETCH_PAGES {
                 truncated = true;
                 break;
             }
-            page_token = next_token;
         }
 
-        messages.sort_by_key(|m| m.create_time.unwrap_or(u64::MAX));
-        Ok(FeishuFetchedThreadMessages {
+        if sort_type == "ByCreateTimeDesc" {
+            messages.sort_by_key(|m| std::cmp::Reverse(m.create_time.unwrap_or(0)));
+        } else {
+            messages.sort_by_key(|m| m.create_time.unwrap_or(u64::MAX));
+        }
+
+        Ok(FeishuContainerMessagesPage {
+            container_id_type: container_id_type.to_string(),
+            container_id: container_id.to_string(),
             messages,
+            has_more,
+            page_token,
             truncated,
+        })
+    }
+
+    /// Fetch bounded chronological messages inside a Feishu thread
+    /// (`GET /open-apis/im/v1/messages?container_id_type=thread&container_id=<thread_id>`).
+    pub async fn fetch_thread_messages(
+        &self,
+        config: &ImProviderConfig,
+        thread_id: &str,
+        max_messages: usize,
+    ) -> Result<FeishuFetchedThreadMessages> {
+        let limit = max_messages.clamp(1, MAX_CONTAINER_FETCH_LIMIT);
+        let page = self
+            .fetch_container_messages(
+                config,
+                &FeishuContainerMessagesQuery {
+                    container_id_type: "thread",
+                    container_id: thread_id,
+                    start_time: None,
+                    end_time: None,
+                    sort_type: Some("ByCreateTimeAsc"),
+                    limit: Some(limit),
+                    page_token: None,
+                },
+            )
+            .await?;
+        Ok(FeishuFetchedThreadMessages {
+            messages: page.messages,
+            truncated: page.truncated,
         })
     }
 }
@@ -329,7 +433,16 @@ fn is_card(item: &Value) -> bool {
     matches!(field(item, "msg_type"), Some("interactive" | "card"))
 }
 
+#[cfg(test)]
 pub(super) fn parse_items(message_id: &str, items: &[Value]) -> Result<FeishuFetchedMessage> {
+    parse_items_with_options(message_id, items, true)
+}
+
+pub(super) fn parse_items_with_options(
+    message_id: &str,
+    items: &[Value],
+    expand_forward: bool,
+) -> Result<FeishuFetchedMessage> {
     let item = items
         .iter()
         .find(|v| field(v, "message_id") == Some(message_id))
@@ -338,10 +451,15 @@ pub(super) fn parse_items(message_id: &str, items: &[Value]) -> Result<FeishuFet
                 "Feishu referenced message not found: {message_id}"
             ))
         })?;
-    Ok(parse_single_item(message_id, item, items))
+    Ok(parse_single_item(message_id, item, items, expand_forward))
 }
 
-fn parse_single_item(message_id: &str, item: &Value, items: &[Value]) -> FeishuFetchedMessage {
+fn parse_single_item(
+    message_id: &str,
+    item: &Value,
+    items: &[Value],
+    expand_forward: bool,
+) -> FeishuFetchedMessage {
     let mut raw_content = decode_content(&item["body"]["content"]);
     let msg_type = field(item, "msg_type").unwrap_or("unknown").to_owned();
     let mentions = parse_feishu_mentions(item.get("mentions"));
@@ -355,7 +473,7 @@ fn parse_single_item(message_id: &str, item: &Value, items: &[Value]) -> FeishuF
             text: "[已撤回/删除的消息]".into(),
             ..Default::default()
         }
-    } else if msg_type == "merge_forward" {
+    } else if msg_type == "merge_forward" && expand_forward {
         let (mut text, children) = forwarded_messages(message_id, field(item, "chat_id"), items);
         // Some clients forward an excerpt on the envelope with blank text children.
         if items.iter().all(|item| item["deleted"] != true)
@@ -377,6 +495,11 @@ fn parse_single_item(message_id: &str, item: &Value, items: &[Value]) -> FeishuF
             text,
             images,
             files,
+        }
+    } else if msg_type == "merge_forward" {
+        message_content::Parsed {
+            text: "[合并转发消息（未展开）]".into(),
+            ..Default::default()
         }
     } else {
         parse_message(&msg_type, &raw_content, &mentions)

@@ -954,8 +954,8 @@ previous runtime settings."
         action: crate::commands::keepawake::KeepAwakeAction,
     },
     #[command(
-        about = "Manage IM Gateway (providers, targets, routes, schedules)",
-        long_about = "Manage IM Gateway for sending messages, routing events to scripts, and scheduling tasks.\n\nSUBCOMMANDS:\n  provider    Manage IM providers (feishu, wechat, webhook)\n  target      Manage message targets (groups, users)\n  send        Send a message to a target\n  route       Manage event routes (message → script)\n  schedule    Manage scheduled tasks\n  history     View event and task run history"
+        about = "Manage IM Gateway (providers, messages, reactions, chats, routes, schedules)",
+        long_about = "Manage IM Gateway for sending/editing/recalling messages, reading remote Feishu history, managing reactions/pins/chats/media/forwards, routing events to scripts, and scheduling tasks.\n\nSUBCOMMANDS:\n  provider      Manage IM providers (feishu, wechat, webhook) & inspect scopes\n  target        Manage message targets (groups, users)\n  send          Send a message to a target (supports --reply-to / --reply-in-thread)\n  recall        Recall a bot-sent Feishu message (self-bot safety guard by default)\n  edit          Edit a sent Feishu text/post message or interactive card\n  reaction      Add, list, or delete emoji reactions on a Feishu message\n  read          Fetch one remote Feishu message (with merge_forward expansion)\n  pin           Pin, unpin, or list pinned messages in a Feishu chat\n  chat          List bot chats, inspect chat info, or list/check chat members\n  media         Download image/file resources from a Feishu message to disk\n  forward       Forward a single message, merged messages, or a thread\n  route         Manage event routes (message → script)\n  schedule      Manage scheduled tasks\n  owner-grants  List, revoke, or clear Owner authorization grants\n  history       View event/run history or fetch remote Feishu chat/thread messages\n  messages      View and manage LOCAL gateway message logs (not remote Feishu history)"
     )]
     Im {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
@@ -1098,6 +1098,11 @@ pub enum AgentCommands {
         receive_id: Option<String>,
         #[arg(long, help = "IM message ID to reply to")]
         reply_to: Option<String>,
+        #[arg(
+            long,
+            help = "Reply inside a Feishu thread (creates a new thread when replying to a group main-chat message)"
+        )]
+        reply_in_thread: bool,
         #[arg(long, help = "IM thread ID to bind worker progress card to")]
         thread_id: Option<String>,
         #[arg(long, help = "Do not post a Feishu/IM progress card for this worker")]

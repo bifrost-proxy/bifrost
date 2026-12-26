@@ -374,6 +374,7 @@ async fn worker_progress_card_helpers_handle_guards_sync_and_answer_rollover() {
         &crate::im_gateway::progress_card::ProgressCardMessageInfo {
             card_id: "card_x".to_string(),
             message_id: Some("   ".to_string()),
+            thread_id: None,
         },
     );
     super::super::progress_card::sync_worker_progress_card_message_info(
@@ -382,6 +383,7 @@ async fn worker_progress_card_helpers_handle_guards_sync_and_answer_rollover() {
         &crate::im_gateway::progress_card::ProgressCardMessageInfo {
             card_id: "card_1".to_string(),
             message_id: Some("om_sync_1".to_string()),
+            thread_id: None,
         },
     );
     assert!(service
@@ -395,6 +397,7 @@ async fn worker_progress_card_helpers_handle_guards_sync_and_answer_rollover() {
         &crate::im_gateway::progress_card::ProgressCardMessageInfo {
             card_id: "card_2".to_string(),
             message_id: Some("om_sync_2".to_string()),
+            thread_id: None,
         },
     );
     assert_eq!(

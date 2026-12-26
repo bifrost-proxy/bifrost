@@ -1,9 +1,33 @@
 use super::*;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
 use tempfile::TempDir;
 
-static INSTALL_SKILL_ENV_LOCK: Mutex<()> = Mutex::new(());
+struct ScopedEnvVar {
+    key: &'static str,
+    previous: Option<std::ffi::OsString>,
+}
+
+impl ScopedEnvVar {
+    fn set(key: &'static str, value: impl AsRef<std::ffi::OsStr>) -> Self {
+        let previous = std::env::var_os(key);
+        std::env::set_var(key, value);
+        Self { key, previous }
+    }
+}
+
+impl Drop for ScopedEnvVar {
+    fn drop(&mut self) {
+        if let Some(prev) = &self.previous {
+            std::env::set_var(self.key, prev);
+        } else {
+            std::env::remove_var(self.key);
+        }
+    }
+}
+
+fn lock_env() -> tokio::sync::MutexGuard<'static, ()> {
+    crate::TEST_ENV_LOCK.blocking_lock()
+}
 
 #[test]
 fn embedded_skill_manifest_includes_unified_and_dedicated_automation_skills() {
@@ -290,13 +314,11 @@ fn extract_remote_skill_entries_validates_tree_completeness_and_safety() {
 
 #[test]
 fn install_skill_releases_all_three_skills_prunes_stale_cleans_legacy_and_registers_mcp() {
-    let _guard = INSTALL_SKILL_ENV_LOCK.lock().unwrap();
-    let old_src = std::env::var_os("BIFROST_INSTALL_SKILL_SOURCE");
-    let old_home = std::env::var_os(bifrost_automation::agent_mcp::AGENT_HOME_DIR_ENV);
-    std::env::set_var("BIFROST_INSTALL_SKILL_SOURCE", "embedded");
+    let _guard = lock_env();
+    let _src_guard = ScopedEnvVar::set("BIFROST_INSTALL_SKILL_SOURCE", "embedded");
 
     let temp_dir = TempDir::new().unwrap();
-    std::env::set_var(
+    let _home_guard = ScopedEnvVar::set(
         bifrost_automation::agent_mcp::AGENT_HOME_DIR_ENV,
         temp_dir.path().as_os_str(),
     );
@@ -317,24 +339,14 @@ fn install_skill_releases_all_three_skills_prunes_stale_cleans_legacy_and_regist
     )
     .unwrap();
 
-    let result = handle_install_skill_with_options(
+    handle_install_skill_with_options(
         Some("universal".to_string()),
         Some(primary_dir.clone()),
         false,
         true,
         true,
-    );
-
-    match old_src {
-        Some(v) => std::env::set_var("BIFROST_INSTALL_SKILL_SOURCE", v),
-        None => std::env::remove_var("BIFROST_INSTALL_SKILL_SOURCE"),
-    }
-    match old_home {
-        Some(v) => std::env::set_var(bifrost_automation::agent_mcp::AGENT_HOME_DIR_ENV, v),
-        None => std::env::remove_var(bifrost_automation::agent_mcp::AGENT_HOME_DIR_ENV),
-    }
-
-    result.unwrap();
+    )
+    .unwrap();
 
     let entry = fs::read_to_string(primary_dir.join("SKILL.md")).unwrap();
     assert!(entry.contains("name: \"bifrost\""));
@@ -386,18 +398,11 @@ fn cleanup_legacy_remote_preserves_unrelated_user_directory() {
 
 #[test]
 fn download_skill_bundle_uses_embedded_when_requested() {
-    let _guard = INSTALL_SKILL_ENV_LOCK.lock().unwrap();
-    let old = std::env::var("BIFROST_INSTALL_SKILL_SOURCE").ok();
-    std::env::set_var("BIFROST_INSTALL_SKILL_SOURCE", "embedded");
+    let _guard = lock_env();
+    let _src = ScopedEnvVar::set("BIFROST_INSTALL_SKILL_SOURCE", "embedded");
 
     let bundle = download_skill_bundle().unwrap();
     assert!(!bundle.files.is_empty());
-
-    if let Some(old) = old {
-        std::env::set_var("BIFROST_INSTALL_SKILL_SOURCE", old);
-    } else {
-        std::env::remove_var("BIFROST_INSTALL_SKILL_SOURCE");
-    }
 }
 
 #[test]
@@ -584,12 +589,9 @@ fn fetch_remote_skill_bundle_sends_user_agent_retries_stale_token_and_classifies
 
 #[test]
 fn github_api_token_from_env_prefers_github_token_and_ignores_blank() {
-    let _guard = INSTALL_SKILL_ENV_LOCK.lock().unwrap();
-    let old_github = std::env::var_os("GITHUB_TOKEN");
-    let old_gh = std::env::var_os("GH_TOKEN");
-
-    std::env::set_var("GITHUB_TOKEN", "  ");
-    std::env::set_var("GH_TOKEN", "gh_tok_123");
+    let _guard = lock_env();
+    let _github = ScopedEnvVar::set("GITHUB_TOKEN", "  ");
+    let _gh = ScopedEnvVar::set("GH_TOKEN", "gh_tok_123");
     assert_eq!(github_api_token_from_env().as_deref(), Some("gh_tok_123"));
 
     std::env::set_var("GITHUB_TOKEN", "github_tok_456");
@@ -601,35 +603,18 @@ fn github_api_token_from_env_prefers_github_token_and_ignores_blank() {
     std::env::remove_var("GITHUB_TOKEN");
     std::env::remove_var("GH_TOKEN");
     assert_eq!(github_api_token_from_env(), None);
-
-    match old_github {
-        Some(v) => std::env::set_var("GITHUB_TOKEN", v),
-        None => std::env::remove_var("GITHUB_TOKEN"),
-    }
-    match old_gh {
-        Some(v) => std::env::set_var("GH_TOKEN", v),
-        None => std::env::remove_var("GH_TOKEN"),
-    }
 }
 
 #[test]
 fn handle_install_skill_reports_each_target_write_failure() {
-    let _guard = INSTALL_SKILL_ENV_LOCK.lock().unwrap();
-    let old = std::env::var("BIFROST_INSTALL_SKILL_SOURCE").ok();
-    std::env::set_var("BIFROST_INSTALL_SKILL_SOURCE", "embedded");
+    let _guard = lock_env();
+    let _src = ScopedEnvVar::set("BIFROST_INSTALL_SKILL_SOURCE", "embedded");
 
     let temp_dir = TempDir::new().unwrap();
     let invalid_target = temp_dir.path().join("not-a-directory");
     std::fs::write(&invalid_target, "file blocks create_dir_all").unwrap();
 
     let result = handle_install_skill(Some("all".to_string()), Some(invalid_target), false, true);
-
-    if let Some(old) = old {
-        std::env::set_var("BIFROST_INSTALL_SKILL_SOURCE", old);
-    } else {
-        std::env::remove_var("BIFROST_INSTALL_SKILL_SOURCE");
-    }
-
     assert!(result.is_ok());
 }
 

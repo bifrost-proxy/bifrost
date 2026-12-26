@@ -5,9 +5,10 @@ const profile = process.argv[2] === 'release' ? 'release' : 'debug';
 const target = process.argv[3];
 const binaryName = process.platform === 'win32' ? 'bifrost.exe' : 'bifrost';
 const targetBinaryName = target?.includes('windows') ? 'bifrost.exe' : 'bifrost';
+const targetDir = process.env.CARGO_TARGET_DIR || join(process.cwd(), 'target');
 const source = target
-  ? join(process.cwd(), 'target', target, profile, targetBinaryName)
-  : join(process.cwd(), 'target', profile, binaryName);
+  ? join(targetDir, target, profile, targetBinaryName)
+  : join(targetDir, profile, binaryName);
 const destinationDir = join(process.cwd(), 'desktop', 'src-tauri', 'resources', 'bin');
 const destination = join(destinationDir, binaryName);
 

@@ -40,6 +40,7 @@ fn im_option_takes_value(value: &str) -> bool {
                 | "--manager-workspace"
                 | "--manager-max-concurrency"
                 | "--show-worker-progress-card"
+                | "--group-reply-in-thread"
                 | "--brand"
                 | "--provider"
                 | "--receive-id-type"
@@ -93,6 +94,24 @@ fn im_option_takes_value(value: &str) -> bool {
                 | "--direction"
                 | "--source"
                 | "--format"
+                | "--emoji"
+                | "--reaction-id"
+                | "--thread-id"
+                | "--limit"
+                | "--since"
+                | "--until"
+                | "--sort"
+                | "--page-token"
+                | "--page-size"
+                | "--contains"
+                | "--file-key"
+                | "--out"
+                | "--thread"
+                | "--text"
+                | "--post"
+                | "--post-file"
+                | "--card-file"
+                | "--card-json"
         )
 }
 
@@ -102,10 +121,10 @@ pub(super) fn print_im_context_help(args: &[String]) {
 
     match (group, action) {
         ("provider", Some("add")) => println!(
-            "Usage: bifrost im provider add <ID> --type <feishu|weixin|wechat> [--app-id <ID>] [--secret <SECRET>] [--display-name <NAME>] [--enabled <BOOL>] [--owner-open-id <ID>] [--owner-auth-enabled <BOOL>] [--enable-long-connection <BOOL>] [--runner <RUNNER>] [--mode <manager|direct>] [--manager-workspace <PATH>] [--manager-max-concurrency <N>] [--show-worker-progress-card <BOOL>] [--brand <BRAND>]"
+            "Usage: bifrost im provider add <ID> --type <feishu|weixin|wechat> [--app-id <ID>] [--secret <SECRET>] [--display-name <NAME>] [--enabled <BOOL>] [--owner-open-id <ID>] [--owner-auth-enabled <BOOL>] [--enable-long-connection <BOOL>] [--runner <RUNNER>] [--mode <manager|direct>] [--manager-workspace <PATH>] [--manager-max-concurrency <N>] [--show-worker-progress-card <BOOL>] [--group-reply-in-thread <BOOL>] [--brand <BRAND>]"
         ),
         ("provider", Some("update")) => println!(
-            "Usage: bifrost im provider update <ID> [--display-name <NAME>] [--enabled <BOOL>] [--owner-open-id <ID>] [--owner-auth-enabled <BOOL>] [--enable-long-connection <BOOL>] [--mode <manager|direct>] [--manager-workspace <PATH>] [--manager-max-concurrency <N>] [--show-worker-progress-card <BOOL>]"
+            "Usage: bifrost im provider update <ID> [--display-name <NAME>] [--enabled <BOOL>] [--owner-open-id <ID>] [--owner-auth-enabled <BOOL>] [--enable-long-connection <BOOL>] [--mode <manager|direct>] [--manager-workspace <PATH>] [--manager-max-concurrency <N>] [--show-worker-progress-card <BOOL>] [--group-reply-in-thread <BOOL>]"
         ),
         ("owner-grants", Some("list")) => {
             println!("Usage: bifrost im owner-grants list --provider <ID> [--json]")
@@ -126,10 +145,60 @@ pub(super) fn print_im_context_help(args: &[String]) {
         ("provider", Some("capabilities")) => println!(
             "Usage: bifrost im provider capabilities <ID> [--format human|json|json-pretty]"
         ),
+        ("provider", Some("scopes")) => println!(
+            "Usage: bifrost im provider scopes <PROVIDER_ID> [--format human|json|json-pretty]\n\nLists granted and ungranted Feishu application permission scopes via GET /application/v6/scopes."
+        ),
         ("provider", _) => println!(
-            "Usage: bifrost im provider <list|add|update|delete|status|capabilities>"
+            "Usage: bifrost im provider <list|add|update|delete|status|capabilities|scopes>"
         ),
         ("send", _) => print_im_send_help(),
+        ("recall", _) => println!(
+            "Usage: bifrost im recall <MESSAGE_ID> [--provider <ID>] [--allow-non-self] [--format human|json|json-pretty]\n\nRecalls a Feishu message. By default only self-sent bot messages are allowed; non-self messages are rejected unless --allow-non-self is passed AND enabled in provider config."
+        ),
+        ("edit", _) => println!(
+            "Usage: bifrost im edit <MESSAGE_ID> (--text <TEXT> | --post <MARKDOWN> | --post-file <PATH> | --card-file <PATH> | --card-json <JSON>) [--provider <ID>] [--format human|json|json-pretty]\n\nEdits a previously sent text/post message (PUT /im/v1/messages/:id, max 20 edits) or patches an interactive card (PATCH /im/v1/messages/:id)."
+        ),
+        ("reaction", Some("add")) => println!(
+            "Usage: bifrost im reaction add <MESSAGE_ID> --emoji <EMOJI> [--provider <ID>] [--format human|json|json-pretty]"
+        ),
+        ("reaction", Some("list")) => println!(
+            "Usage: bifrost im reaction list <MESSAGE_ID> [--emoji <EMOJI>] [--self-only] [--page-size <N>] [--page-token <TOKEN>] [--provider <ID>] [--format human|json|json-pretty]"
+        ),
+        ("reaction", Some("delete")) => println!(
+            "Usage: bifrost im reaction delete <MESSAGE_ID> (--reaction-id <RID> | --emoji <EMOJI>) [--provider <ID>] [--format human|json|json-pretty]"
+        ),
+        ("reaction", _) => println!(
+            "Usage: bifrost im reaction <add|list|delete> <MESSAGE_ID> [OPTIONS]"
+        ),
+        ("read", _) => println!(
+            "Usage: bifrost im read <MESSAGE_ID> [--expand-forward | --no-expand-forward] [--provider <ID>] [--format human|json|json-pretty]\n\nFetches a single message from Feishu OpenAPI (including interactive card text and merge_forward expansion)."
+        ),
+        ("pin", Some("add")) => println!(
+            "Usage: bifrost im pin add <MESSAGE_ID> [--provider <ID>] [--format human|json|json-pretty]"
+        ),
+        ("pin", Some("delete")) => println!(
+            "Usage: bifrost im pin delete <MESSAGE_ID> [--provider <ID>] [--format human|json|json-pretty]"
+        ),
+        ("pin", Some("list")) => println!(
+            "Usage: bifrost im pin list --chat-id <CHAT_ID> [--page-size <N>] [--page-token <TOKEN>] [--provider <ID>] [--format human|json|json-pretty]"
+        ),
+        ("pin", _) => println!("Usage: bifrost im pin <add|delete|list> [OPTIONS]"),
+        ("chat", Some("list")) => println!(
+            "Usage: bifrost im chat list [--page-size <N>] [--page-token <TOKEN>] [--provider <ID>] [--format human|json|json-pretty]"
+        ),
+        ("chat", Some("info")) => println!(
+            "Usage: bifrost im chat info <CHAT_ID> [--provider <ID>] [--format human|json|json-pretty]"
+        ),
+        ("chat", Some("members")) => println!(
+            "Usage: bifrost im chat members <CHAT_ID> [--limit <N>] [--contains <OPEN_ID>] [--page-token <TOKEN>] [--provider <ID>] [--format human|json|json-pretty]"
+        ),
+        ("chat", _) => println!("Usage: bifrost im chat <list|info|members> [OPTIONS]"),
+        ("media", Some("download")) | ("media", _) => println!(
+            "Usage: bifrost im media download <MESSAGE_ID> --file-key <KEY> --type <image|file> --out <LOCAL_PATH> [--provider <ID>] [--format human|json|json-pretty]\n\nDownloads message image/file attachments directly to --out (binary bytes are never written to stdout)."
+        ),
+        ("forward", _) => println!(
+            "Usage:\n  bifrost im forward <MESSAGE_ID> <DESTINATION> [--provider <ID>] [--format human|json|json-pretty]\n  bifrost im forward --merge <MSG_ID_1> <MSG_ID_2>... <DESTINATION> [--provider <ID>] [--format human|json|json-pretty]\n  bifrost im forward --thread <THREAD_ID> <DESTINATION> [--provider <ID>] [--format human|json|json-pretty]\n\nDESTINATION (choose exactly one):\n  --owner | --target <ALIAS> | --chat-id <CHAT_ID> | --receive-id-type <TYPE> --receive-id <ID>"
+        ),
         ("target", Some("add")) => println!(
             "Usage: bifrost im target add <ID> [--provider <ID>] --receive-id-type <TYPE> --receive-id <ID> [--display-name <NAME>] [--msg-type <TYPE>]"
         ),
@@ -159,14 +228,21 @@ pub(super) fn print_im_context_help(args: &[String]) {
         ("schedule", _) => println!(
             "Usage: bifrost im schedule <list|preview|add|update|pause|resume|run|logs|delete>"
         ),
-        ("history", _) => println!("Usage: bifrost im history <events|runs>"),
+        ("history", Some("messages")) => println!(
+            "Usage: bifrost im history messages (--chat-id <CHAT_ID> | --thread-id <THREAD_ID>) [--limit <1..100>] [--since <RFC3339|unix>] [--until <RFC3339|unix>] [--sort asc|desc] [--page-token <TOKEN>] [--provider <ID>] [--format human|json|json-pretty]\n\nFetches remote chat or thread history directly from Feishu OpenAPI (default limit: 20, hard max: 100).\nNote: Use 'bifrost im messages list' to inspect LOCAL gateway SQLite/JSON message logs instead."
+        ),
+        ("history", _) => println!(
+            "Usage: bifrost im history <events|runs|messages>\n\n  events    Local IM Gateway event log\n  runs      Local IM Gateway scheduled/route task runs\n  messages  Fetch remote Feishu chat/thread message history via OpenAPI (distinct from local 'bifrost im messages list')"
+        ),
         ("messages", Some("list")) => println!(
-            "Usage: bifrost im messages list [--provider <ID>] [--direction inbound|outbound] [--source user|bot]"
+            "Usage: bifrost im messages list [--provider <ID>] [--direction inbound|outbound] [--source user|bot]\n\nReads LOCAL Bifrost gateway message logs (inbound/outbound records stored locally).\nNote: To fetch remote Feishu chat/thread history from OpenAPI, use 'bifrost im history messages'."
         ),
         ("messages", Some("clear")) => {
             println!("Usage: bifrost im messages clear <provider-id>")
         }
-        ("messages", _) => println!("Usage: bifrost im messages <list|clear>"),
+        ("messages", _) => println!(
+            "Usage: bifrost im messages <list|clear>\n\nManages LOCAL Bifrost gateway message logs (for remote Feishu OpenAPI history, use 'bifrost im history messages')."
+        ),
         _ => print_im_help(),
     }
 }

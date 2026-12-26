@@ -113,11 +113,7 @@ pub(super) fn format_worker_card_terminal_body(
 ///   the task was bound to a thread without an explicit trigger message ID).
 /// - Otherwise keep `reply_in_thread = false` and preserve any explicit `im_reply_to_message_id`.
 pub(super) fn resolve_worker_card_thread_routing(task: &ManagerTask) -> (Option<String>, bool) {
-    let reply_in_thread = task
-        .im_thread_id
-        .as_deref()
-        .map(str::trim)
-        .is_some_and(|v| !v.is_empty());
+    let reply_in_thread = task.should_reply_in_thread();
     let explicit_reply_to = task
         .im_reply_to_message_id
         .as_deref()
@@ -187,11 +183,54 @@ pub(super) fn persist_worker_progress_card_binding(
     }
 }
 
+pub(super) fn capture_worker_card_thread_binding(
+    service: &ImGatewayService,
+    provider: &ImProviderConfig,
+    task: &ManagerTask,
+    thread_id: Option<&str>,
+) {
+    if !task.should_reply_in_thread() {
+        return;
+    }
+    let Some(tid) = thread_id.map(str::trim).filter(|v| !v.is_empty()) else {
+        return;
+    };
+    let now = now_ms();
+    let _ = service
+        .manager_store
+        .set_im_thread_id(&task.task_id, tid, now);
+    if let (Some(chat_id), Some(root_msg_id)) = (
+        task.im_receive_id
+            .as_deref()
+            .filter(|_| task.im_receive_id_type.as_deref() == Some("chat_id")),
+        task.im_reply_to_message_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|v| !v.is_empty()),
+    ) {
+        let _ = super::super::persist_auto_thread_binding(
+            &service.group_context_store,
+            &provider.id,
+            chat_id,
+            tid,
+            root_msg_id,
+            Some(&task.parent_session_key),
+            Some(&task.runner_id),
+            Some(&task.adapter),
+            None,
+            now,
+        );
+    }
+}
+
 pub(super) fn sync_worker_progress_card_message_info(
     service: &ImGatewayService,
     task: &ManagerTask,
     info: &ProgressCardMessageInfo,
 ) {
+    if let Some(provider) = service.provider_store.get(&task.provider_id) {
+        capture_worker_card_thread_binding(service, &provider, task, info.thread_id.as_deref());
+    }
     let Some(new_msg_id) = info
         .message_id
         .as_deref()
@@ -329,6 +368,14 @@ pub(super) async fn start_worker_feishu_progress_card(
     match start_result {
         Ok(session) => {
             let info = session.lock().await.message_info();
+            if let Some(item) = info.as_ref() {
+                capture_worker_card_thread_binding(
+                    service,
+                    provider,
+                    task,
+                    item.thread_id.as_deref(),
+                );
+            }
             info.and_then(|item| item.message_id)
         }
         Err(error) => {
@@ -343,7 +390,7 @@ pub(super) async fn start_worker_feishu_progress_card(
     }
 }
 
-pub(super) async fn start_and_bind_worker_progress_card(
+pub(in crate::handlers::im_gateway) async fn start_and_bind_worker_progress_card(
     service: &ImGatewayService,
     provider: &ImProviderConfig,
     task: &mut ManagerTask,

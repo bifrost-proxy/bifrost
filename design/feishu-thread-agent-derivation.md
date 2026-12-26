@@ -59,7 +59,7 @@ Traex 的 `thread/fork` 没有 `lastTurnId`。每轮终态、源会话开始下�
 
 显式 mention 门禁避免任何普通话题回复让 Agent Loop 自动重跑或立即进入 Guide；命令优先规则则避免把 `@当前 Bot /status`、`@当前 Bot /q ... @某人` 等控制或排队输入误判为“从卡片新开 Agent 线程”。被当前 Bot 接受的命令事件仍写入群消息账本以便审计，但不写入 `im_feishu_thread_bindings`。
 
-输出卡片在话题内调用飞书 reply API 并设置 `reply_in_thread=true`。已有话题下的回复保持在该话题；普通群消息行为不变。
+输出卡片在话题内调用飞书 reply API 并设置 `reply_in_thread=true`。已有话题下的回复始终保持在该话题；群主界面被 `@` 时默认自动以 `reply_in_thread=true` 创建话题并自动落库 `FeishuThreadBinding`（可通过 `agent_config.group_reply_in_thread = false` 切回纯群模式），详见 `design/feishu-group-auto-thread.md`。
 
 ## 失败与恢复
 

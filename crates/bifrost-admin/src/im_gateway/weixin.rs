@@ -480,6 +480,7 @@ impl WeixinProvider {
                 .get("request_id")
                 .and_then(|value| value.as_str())
                 .map(str::to_string),
+            thread_id: None,
         })
     }
 
@@ -1459,6 +1460,7 @@ impl WeixinProvider {
                 .get("request_id")
                 .and_then(|v| v.as_str())
                 .map(str::to_string),
+            thread_id: None,
         })
     }
 
@@ -1507,6 +1509,7 @@ impl WeixinProvider {
         Ok(SendResult {
             message_id: first_message_id,
             request_id: first_request_id,
+            thread_id: None,
         })
     }
 
@@ -1833,6 +1836,7 @@ impl WeixinProvider {
                 .get("request_id")
                 .and_then(|value| value.as_str())
                 .map(str::to_string),
+            thread_id: None,
         })
     }
 

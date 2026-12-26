@@ -339,13 +339,13 @@ pub(super) async fn send_feishu_choice_card(
     ) else {
         return false;
     };
-    let thread_reply = event_thread_reply_context(event);
+    let thread_reply = resolve_event_thread_reply_target(provider, event);
     let result = client
         .send_reply_card_with_thread(
             provider,
             &target,
             thread_reply
-                .map(|(_, msg_id)| msg_id)
+                .map(|t| t.reply_to_message_id)
                 .or(event.source.message_id.as_deref()),
             thread_reply.is_some(),
             card,
@@ -490,6 +490,7 @@ pub(super) fn format_user_input_choice_markdown(
     lines.join("\n")
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn send_user_input_choice_card(
     client: &ImProviderClient,
@@ -505,6 +506,39 @@ pub(super) async fn send_user_input_choice_card(
     prompt: &crate::im_gateway::external_cli::AppServerUserInputPrompt,
     message_log_store: &Arc<ImMessageLogStore>,
 ) -> Option<String> {
+    send_user_input_choice_card_with_receipt(
+        client,
+        provider,
+        chat_id,
+        chat_type,
+        user_id,
+        session_key,
+        task_id,
+        title_prefix,
+        reply_to_message_id,
+        reply_in_thread,
+        prompt,
+        message_log_store,
+    )
+    .await
+    .and_then(|receipt| receipt.message_id)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn send_user_input_choice_card_with_receipt(
+    client: &ImProviderClient,
+    provider: &ImProviderConfig,
+    chat_id: &str,
+    chat_type: &str,
+    user_id: &str,
+    session_key: &str,
+    task_id: Option<String>,
+    title_prefix: Option<&str>,
+    reply_to_message_id: Option<&str>,
+    reply_in_thread: bool,
+    prompt: &crate::im_gateway::external_cli::AppServerUserInputPrompt,
+    message_log_store: &Arc<ImMessageLogStore>,
+) -> Option<AgentReplyReceipt> {
     if provider.provider_type != ImProviderType::Feishu {
         return None;
     }
@@ -593,6 +627,7 @@ pub(super) async fn send_user_input_choice_card(
             .await
     };
     let card_message_id = send_res.as_ref().ok().and_then(|r| r.message_id.clone());
+    let card_thread_id = send_res.as_ref().ok().and_then(|r| r.thread_id.clone());
     let (status, error) = match &send_res {
         Ok(_) => (MessageStatus::Success, None),
         Err(err) => (MessageStatus::Failed, Some(err.to_string())),
@@ -627,7 +662,10 @@ pub(super) async fn send_user_input_choice_card(
             created_at_ms: now_ms(),
         },
     );
-    card_message_id
+    Some(AgentReplyReceipt {
+        message_id: card_message_id,
+        thread_id: card_thread_id,
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
