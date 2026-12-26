@@ -348,6 +348,7 @@ jobs:
           cp "target/${{ matrix.target }}/release/bifrost" "dist/${ARCHIVE_NAME}/"
           strip "dist/${ARCHIVE_NAME}/bifrost" 2>/dev/null || true
           cp README.md "dist/${ARCHIVE_NAME}/" 2>/dev/null || true
+          cp LICENSE "dist/${ARCHIVE_NAME}/" 2>/dev/null || true
           cd dist
           tar -czvf "${ARCHIVE_NAME}.tar.gz" "${ARCHIVE_NAME}"
           tar -cJvf "${ARCHIVE_NAME}.tar.xz" "${ARCHIVE_NAME}"
@@ -370,6 +371,7 @@ jobs:
           New-Item -ItemType Directory -Force -Path "dist/${ARCHIVE_NAME}"
           Copy-Item "target/${{ matrix.target }}/release/bifrost.exe" "dist/${ARCHIVE_NAME}/"
           Copy-Item "README.md" "dist/${ARCHIVE_NAME}/" -ErrorAction SilentlyContinue
+          Copy-Item "LICENSE" "dist/${ARCHIVE_NAME}/" -ErrorAction SilentlyContinue
           Compress-Archive -Path "dist/${ARCHIVE_NAME}" -DestinationPath "dist/${ARCHIVE_NAME}.zip"
 
       - name: Generate checksum
@@ -752,7 +754,8 @@ jobs:
             desc "High-performance HTTP/HTTPS/SOCKS5 proxy server written in Rust"
             homepage "https://github.com/bifrost-proxy/bifrost"
             version "${version}"
-            license "MIT"
+            # MIT + No Capture License (MITNC-1.1); see LICENSE in repository root
+            license :cannot_represent
 
             on_macos do
               on_intel do

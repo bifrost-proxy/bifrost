@@ -35,6 +35,7 @@ packages/bifrost-sync-server/dist/*
 npm/*/bin/
 !npm/bifrost/bin/
 npm/bifrost/README.md
+npm/*/LICENSE
 .codex-tmp/
 .codex-tasks/
 .codex-status-check.py

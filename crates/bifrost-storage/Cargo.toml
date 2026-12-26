@@ -3,7 +3,7 @@ name = "bifrost-storage"
 version.workspace = true
 edition.workspace = true
 authors.workspace = true
-license.workspace = true
+license-file.workspace = true
 description = "Configuration and storage management for Bifrost proxy"
 
 [dependencies]

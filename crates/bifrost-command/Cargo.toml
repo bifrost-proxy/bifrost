@@ -3,7 +3,7 @@ name = "bifrost-command"
 version.workspace = true
 edition.workspace = true
 authors.workspace = true
-license.workspace = true
+license-file.workspace = true
 description = "Shared canonical command types for Bifrost CLI and admin"
 
 [lib]

@@ -3,7 +3,7 @@ name = "bifrost-core"
 version.workspace = true
 edition.workspace = true
 authors.workspace = true
-license.workspace = true
+license-file.workspace = true
 description = "Core types and utilities for Bifrost proxy"
 
 [dependencies]
