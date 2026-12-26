@@ -3,13 +3,13 @@ import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { ConfigProvider, theme } from "antd";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import * as remoteInvokeApi from "../../../api/remoteInvoke";
-import { PERMISSION_REFRESH_POLL_INTERVAL_MS } from "../../../utils/automationPermissions";
-import AutomationPanel from "./AutomationPanel";
+import * as remoteInvokeApi from "../../api/remoteInvoke";
+import { PERMISSION_REFRESH_POLL_INTERVAL_MS } from "../../utils/automationPermissions";
+import AutomationPanel from "./index";
 
-vi.mock("../../../api/remoteInvoke", async () => {
-  const actual = await vi.importActual<typeof import("../../../api/remoteInvoke")>(
-    "../../../api/remoteInvoke",
+vi.mock("../../api/remoteInvoke", async () => {
+  const actual = await vi.importActual<typeof import("../../api/remoteInvoke")>(
+    "../../api/remoteInvoke",
   );
   return {
     ...actual,

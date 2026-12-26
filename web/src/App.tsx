@@ -24,6 +24,7 @@ import Activity from "./pages/Activity";
 import Observe from "./pages/Observe";
 import Toolbox from "./pages/Toolbox";
 import PolicyCenter from "./pages/Policy";
+import AutomationPanel from "./pages/Automation";
 import RemoteInvokePage from "./pages/RemoteInvoke";
 import Settings from "./pages/Settings";
 import SyncLogin from "./pages/SyncLogin";
@@ -380,6 +381,18 @@ function AppRoutes() {
                 padded
               >
                 <RemoteInvokePage />
+              </ToolboxToolLayout>
+            }
+          />
+          <Route
+            path="automation"
+            element={
+              <ToolboxToolLayout
+                titleKey="toolbox.tool.automation.title"
+                scroll
+                padded
+              >
+                <AutomationPanel />
               </ToolboxToolLayout>
             }
           />

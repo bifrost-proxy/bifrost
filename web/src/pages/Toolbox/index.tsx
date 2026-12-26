@@ -5,6 +5,7 @@ import {
   BugOutlined,
   CodeOutlined,
   DatabaseOutlined,
+  DesktopOutlined,
   RobotOutlined,
   SoundOutlined,
   ThunderboltOutlined,
@@ -29,6 +30,7 @@ const TOOL_ICONS: Record<ToolboxToolId, ReactNode> = {
   devtools: <BugOutlined />,
   policy: <BranchesOutlined />,
   "remote-invoke": <ApiOutlined />,
+  automation: <DesktopOutlined />,
   ai: <RobotOutlined />,
   asr: <SoundOutlined />,
 };
@@ -118,7 +120,7 @@ export default function Toolbox() {
                   </span>
                 </div>
 
-                <div className={styles.grid}>
+                <div className={styles.grid} data-group={group.id}>
                   {group.tools.map((tool) => (
                     <ToolboxCard
                       key={tool.id}

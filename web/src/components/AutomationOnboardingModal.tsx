@@ -320,7 +320,7 @@ export default function AutomationOnboardingModal() {
   return (
     <Modal
       open={open}
-      title="Remote Computer Use & Browser Use Setup"
+      title="Computer Use & Browser Use Setup"
       onCancel={handleDismissLater}
       width={680}
       footer={

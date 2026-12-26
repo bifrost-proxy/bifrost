@@ -14,6 +14,10 @@ async function mockRedesignApis(page: Page, options?: { syncEnabled?: boolean })
     const url = new URL(route.request().url());
     const apiPath = url.pathname.replace(/^\/_bifrost\/api/, "");
 
+    if (apiPath === "/security/csrf") {
+      await fulfillJson(route, { csrf_token: "test-csrf-token" });
+      return;
+    }
     if (apiPath === "/auth/status") {
       await fulfillJson(route, { auth_required: false });
       return;
@@ -245,7 +249,16 @@ async function mockRedesignApis(page: Page, options?: { syncEnabled?: boolean })
       return;
     }
     if (apiPath === "/syntax") {
-      await fulfillJson(route, { protocols: [], aliases: {}, template_variables: [] });
+      await fulfillJson(route, {
+        protocols: [],
+        protocol_aliases: {},
+        filter_specs: [],
+        template_variables: [],
+      });
+      return;
+    }
+    if (apiPath === "/proxy/address") {
+      await fulfillJson(route, { port: 9900, local_ips: [], addresses: [] });
       return;
     }
     if (apiPath === "/proxy/system") {
@@ -403,7 +416,7 @@ test("6-tab sidebar, Toolbox hub with ion hover, Observe views, and slim 5-tab S
   await expect(notifyBtn).toBeVisible();
   await expect(notifyBtn).toContainText("3");
 
-  // Toolbox groups and 8 cards
+  // Toolbox groups and 9 cards
   await expect(page.getByTestId("toolbox-group-proxy-debug")).toBeVisible();
   await expect(page.getByTestId("toolbox-group-remote-ai")).toBeVisible();
   for (const id of [
@@ -413,6 +426,7 @@ test("6-tab sidebar, Toolbox hub with ion hover, Observe views, and slim 5-tab S
     "devtools",
     "policy",
     "remote-invoke",
+    "automation",
     "ai",
     "asr",
   ]) {
@@ -469,3 +483,70 @@ test("6-tab sidebar, Toolbox hub with ion hover, Observe views, and slim 5-tab S
   await page.goto("/_bifrost/rules");
   await expect(page.getByTestId("rules-view-switcher")).toBeVisible();
 });
+
+for (const colorScheme of ["light", "dark"] as const) {
+  test(`local automation is independent of Remote Invoke (${colorScheme})`, async ({
+    page,
+  }) => {
+    await mockRedesignApis(page, { syncEnabled: false });
+    await page.emulateMedia({ colorScheme });
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await page.goto("/_bifrost/toolbox");
+    const group = page.getByTestId("toolbox-group-remote-ai");
+    const card = group.getByTestId("toolbox-card-automation");
+    await expect(card).toContainText("Computer Use & Browser Use");
+    await card.click();
+    await expect(page).toHaveURL(/\/_bifrost\/automation$/);
+    await expect(page.getByTestId("toolbox-breadcrumb-current")).toHaveText(
+      "Computer Use & Browser Use",
+    );
+    await expect(
+      page.locator(
+        '[data-testid="app-sidebar-nav-item"][data-nav-label="Toolbox"]',
+      ),
+    ).toHaveAttribute("aria-current", "page");
+    const panel = page.getByTestId("automation-panel");
+    await expect(
+      panel.getByText("Computer Use", { exact: true }),
+    ).toBeVisible();
+    await expect(panel.getByText("Browser Use (CDP)")).toBeVisible();
+    await expect(
+      panel.getByRole("button", { name: "Emergency Stop" }),
+    ).toBeVisible();
+    await expect(
+      panel.getByRole("button", { name: "Save Automation Policy" }),
+    ).toBeVisible();
+    await expect(page.getByTestId("settings-remote-invoke-tab")).toHaveCount(0);
+    await panel.getByPlaceholder("e.g. Safari, com.google.*").fill("Safari");
+    await panel
+      .getByPlaceholder("http://127.0.0.1:9222")
+      .fill("http://localhost:9223");
+    const saved = page.waitForRequest(
+      (req) =>
+        new URL(req.url()).pathname.endsWith("/automation/config") &&
+        req.method() === "PUT",
+    );
+    await panel.getByRole("button", { name: "Save Automation Policy" }).click();
+    expect((await saved).postDataJSON()).toMatchObject({
+      computer_use: { allowed_apps: ["Safari"] },
+      browser_use: { cdp_endpoint: "http://localhost:9223" },
+    });
+
+    await page.getByTestId("toolbox-back-link").click();
+    await group.getByTestId("toolbox-card-remote-invoke").click();
+    await expect(
+      page.getByTestId("settings-remote-invoke-grants-card"),
+    ).toBeVisible();
+    await expect(panel).toHaveCount(0);
+    await page
+      .getByRole("link", { name: "Configure Computer Use & Browser Use" })
+      .click();
+    await expect(panel).toBeVisible();
+    await page.setViewportSize({ width: 390, height: 844 });
+    await page.reload();
+    await expect(panel).toBeVisible();
+    await expect(
+      panel.getByRole("button", { name: "Emergency Stop" }),
+    ).toBeInViewport({ ratio: 1 });
+  });
+}

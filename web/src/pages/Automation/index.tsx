@@ -42,15 +42,15 @@ import {
   type CuaHelperStatus,
   type PermissionState,
   type PermissionTarget,
-} from "../../../api/remoteInvoke";
-import LocalAgentsMcpSection from "../../../components/LocalAgentsMcpSection";
+} from "../../api/remoteInvoke";
+import LocalAgentsMcpSection from "../../components/LocalAgentsMcpSection";
 import {
   PERMISSION_REFRESH_POLL_INTERVAL_MS,
   PERMISSION_REFRESH_POLL_MAX_ATTEMPTS,
   formatPermissionOpenFeedback,
   getHelperPermissionItems,
   isPermissionGranted,
-} from "../../../utils/automationPermissions";
+} from "../../utils/automationPermissions";
 
 const { Text } = Typography;
 
@@ -424,42 +424,43 @@ export default function AutomationPanel() {
   return (
     <Card
       size="small"
-      data-testid="settings-remote-invoke-automation-panel"
+      data-testid="automation-panel"
+      styles={{ title: { whiteSpace: "normal", paddingBlock: 8 } }}
       title={
-        <Space wrap size={6}>
-          <DesktopOutlined />
-          <span>Computer Use &amp; Browser Use</span>
-          {report.abort.aborted && <Tag color="error">ABORTED</Tag>}
-          {report.abort.takeover_active && !report.abort.aborted && (
-            <Tag color="warning" icon={<WarningOutlined />}>
-              TAKEOVER ACTIVE
-            </Tag>
-          )}
-          {report.abort.escape_listener_active ? (
-            <Tag color="processing">Esc Abort Armed</Tag>
-          ) : (
-            <Tag>Esc Listener Idle</Tag>
-          )}
-        </Space>
-      }
-      extra={
-        <Space>
-          <Button
-            size="small"
-            danger={!report.abort.aborted}
-            icon={<StopOutlined />}
-            onClick={() => void handleToggleAbort()}
-          >
-            {report.abort.aborted ? "Resume Automation" : "Emergency Stop"}
-          </Button>
-          <Button
-            size="small"
-            icon={<ReloadOutlined />}
-            loading={loading}
-            onClick={() => void refresh()}
-          >
-            Refresh
-          </Button>
+        <Space wrap style={{ width: "100%", justifyContent: "space-between" }}>
+          <Space wrap size={6}>
+            <DesktopOutlined />
+            <span>Computer Use &amp; Browser Use</span>
+            {report.abort.aborted && <Tag color="error">ABORTED</Tag>}
+            {report.abort.takeover_active && !report.abort.aborted && (
+              <Tag color="warning" icon={<WarningOutlined />}>
+                TAKEOVER ACTIVE
+              </Tag>
+            )}
+            {report.abort.escape_listener_active ? (
+              <Tag color="processing">Esc Abort Armed</Tag>
+            ) : (
+              <Tag>Esc Listener Idle</Tag>
+            )}
+          </Space>
+          <Space wrap>
+            <Button
+              size="small"
+              danger={!report.abort.aborted}
+              icon={<StopOutlined />}
+              onClick={() => void handleToggleAbort()}
+            >
+              {report.abort.aborted ? "Resume Automation" : "Emergency Stop"}
+            </Button>
+            <Button
+              size="small"
+              icon={<ReloadOutlined />}
+              loading={loading}
+              onClick={() => void refresh()}
+            >
+              Refresh
+            </Button>
+          </Space>
         </Space>
       }
       style={{
@@ -1067,7 +1068,7 @@ export default function AutomationPanel() {
                 placeholder="http://127.0.0.1:9222"
               />
             </div>
-            <Space>
+            <Space wrap>
               <Text type="secondary" style={{ fontSize: 12 }}>
                 Managed CDP Port:
               </Text>
@@ -1132,7 +1133,7 @@ export default function AutomationPanel() {
 
       <Divider style={{ margin: "12px 0" }} />
 
-      <Space style={{ width: "100%", justifyContent: "space-between" }}>
+      <Space wrap style={{ width: "100%", justifyContent: "space-between" }}>
         <Space>
           <Text type="secondary" style={{ fontSize: 12 }}>
             Startup Onboarding Prompt:
