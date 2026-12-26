@@ -6,6 +6,7 @@ use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
 use super::desktop_companion;
 
 pub(crate) const MAX_ANCESTOR_WALK_DEPTH: usize = 256;
+const PARENT_START_TIME_TOLERANCE_MS: u64 = 1_000;
 const EXTERNAL_CLI_WORKER_BOOTSTRAP_RUNS_ROOT_ENV: &str =
     "BIFROST_EXTERNAL_CLI_WORKER_BOOTSTRAP_RUNS_ROOT";
 
@@ -13,6 +14,7 @@ const EXTERNAL_CLI_WORKER_BOOTSTRAP_RUNS_ROOT_ENV: &str =
 pub(crate) struct ProcessNode {
     pub(crate) pid: u32,
     pub(crate) parent_pid: Option<u32>,
+    pub(crate) started_at_ms: Option<u64>,
     pub(crate) exe: Option<PathBuf>,
     pub(crate) cmd: Vec<String>,
     pub(crate) env_data_dir: Option<PathBuf>,
@@ -152,6 +154,7 @@ pub(crate) fn collect_current_ancestry_snapshot() -> Option<(u32, HashMap<u32, P
             cfg!(windows),
             |target_pid| lookup_process_start_time_ms(&system, target_pid),
         );
+        let started_at_ms = lookup_process_start_time_ms(&system, pid_u32);
         let exe = process.exe().map(Path::to_path_buf);
         let cmd = process
             .cmd()
@@ -164,6 +167,7 @@ pub(crate) fn collect_current_ancestry_snapshot() -> Option<(u32, HashMap<u32, P
             ProcessNode {
                 pid: pid_u32,
                 parent_pid,
+                started_at_ms,
                 exe,
                 cmd,
                 env_data_dir,
@@ -267,6 +271,17 @@ pub(crate) fn detect_ancestor_self_termination_risk(
     inspect_ancestor_self_termination_risk(self_pid, processes, target, cfg!(unix)).risk
 }
 
+fn candidate_parent_is_reused_pid(
+    oldest_ancestor_started_at_ms: Option<u64>,
+    parent_started_at_ms: Option<u64>,
+) -> bool {
+    let (Some(oldest_ms), Some(parent_ms)) = (oldest_ancestor_started_at_ms, parent_started_at_ms)
+    else {
+        return false;
+    };
+    parent_ms > oldest_ms.saturating_add(PARENT_START_TIME_TOLERANCE_MS)
+}
+
 fn inspect_ancestor_self_termination_risk(
     self_pid: u32,
     processes: &HashMap<u32, ProcessNode>,
@@ -284,6 +299,7 @@ fn inspect_ancestor_self_termination_risk(
     let mut visited = HashSet::new();
     visited.insert(self_pid);
     let mut cursor = self_node.parent_pid;
+    let mut oldest_ancestor_started_at_ms = self_node.started_at_ms;
     let mut unscoped_external_runner_pid: Option<u32> = None;
     let mut saw_foreign_bifrost_scope = false;
     let mut complete_chain = false;
@@ -304,6 +320,19 @@ fn inspect_ancestor_self_termination_risk(
             complete_chain = !require_root_termination;
             break;
         };
+        if candidate_parent_is_reused_pid(oldest_ancestor_started_at_ms, node.started_at_ms) {
+            // On Windows, exiting parents leave stale InheritedFromUniqueProcessId
+            // values that can later be recycled by younger processes (even forming
+            // apparent cycles back through services.exe / wininit.exe). Stop before
+            // inspecting an unrelated younger process and treat this as reaching
+            // the top of the live ancestor chain on Windows.
+            complete_chain = !require_root_termination;
+            break;
+        }
+        if let Some(node_ms) = node.started_at_ms {
+            let updated = oldest_ancestor_started_at_ms.map_or(node_ms, |prev| prev.min(node_ms));
+            oldest_ancestor_started_at_ms = Some(updated);
+        }
 
         if target.target_core_pids.contains(&node.pid) {
             return AncestorRiskInspection {
@@ -585,11 +614,50 @@ mod tests {
         ProcessNode {
             pid,
             parent_pid,
+            started_at_ms: None,
             exe: exe.map(PathBuf::from),
             cmd: cmd.iter().map(|s| (*s).to_string()).collect(),
             env_data_dir: None,
             env_runs_root: None,
         }
+    }
+
+    fn node_with_start(
+        pid: u32,
+        parent_pid: Option<u32>,
+        started_at_ms: Option<u64>,
+        exe: Option<&str>,
+        cmd: &[&str],
+    ) -> ProcessNode {
+        ProcessNode {
+            started_at_ms,
+            ..node(pid, parent_pid, exe, cmd)
+        }
+    }
+
+    fn debug_ancestry_chain(self_pid: u32, snapshot: &HashMap<u32, ProcessNode>) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut seen = HashSet::new();
+        let mut cursor = Some(self_pid);
+        for _ in 0..=MAX_ANCESTOR_WALK_DEPTH {
+            let Some(pid) = cursor else {
+                break;
+            };
+            if !seen.insert(pid) {
+                out.push(format!("{pid}:<cycle>"));
+                break;
+            }
+            let Some(n) = snapshot.get(&pid) else {
+                out.push(format!("{pid}:<missing>"));
+                break;
+            };
+            out.push(format!(
+                "pid={} ppid={:?} start={:?} exe={:?}",
+                n.pid, n.parent_pid, n.started_at_ms, n.exe
+            ));
+            cursor = n.parent_pid;
+        }
+        out
     }
 
     fn map(nodes: Vec<ProcessNode>) -> HashMap<u32, ProcessNode> {
@@ -1000,7 +1068,8 @@ mod tests {
         );
         assert!(
             inspection.complete_chain,
-            "live OS ancestry snapshot should terminate cleanly at root"
+            "live OS ancestry snapshot should terminate cleanly at root; self_pid={self_pid} chain={:?}",
+            debug_ancestry_chain(self_pid, &snapshot)
         );
     }
 
@@ -1341,6 +1410,158 @@ mod tests {
                 true,
             ),
             None
+        );
+    }
+
+    #[test]
+    fn missing_parent_and_reused_parent_pid_terminate_cleanly_on_windows_but_fail_closed_on_unix() {
+        let offline_target = ProcessTreeTarget {
+            data_dir: PathBuf::from(r"C:\Users\u\.bifrost"),
+            default_data_dir: Some(PathBuf::from(r"C:\Users\u\.bifrost")),
+            target_core_pids: vec![560],
+            target_desktop_app_path: Some(PathBuf::from(
+                r"C:\Users\u\AppData\Local\Bifrost\bifrost-desktop.exe",
+            )),
+            has_live_target_runtime: false,
+        };
+
+        // 1. Exited parent PID absent from process table: clean root on Windows,
+        //    incomplete (fail-closed) on Unix.
+        let exited_parent_tree = map(vec![
+            node_with_start(
+                7000,
+                Some(6000),
+                Some(500_000),
+                Some(r"C:\cargo-nextest.exe"),
+                &["cargo-nextest.exe"],
+            ),
+            node_with_start(
+                8000,
+                Some(7000),
+                Some(510_000),
+                Some(r"C:\bifrost.exe"),
+                &["bifrost.exe", "upgrade"],
+            ),
+        ]);
+        assert_eq!(
+            resolve_self_termination_risk_with_root_policy(
+                Some((8000, &exited_parent_tree)),
+                &offline_target,
+                true,
+                false,
+            ),
+            None
+        );
+        assert_eq!(
+            resolve_self_termination_risk_with_root_policy(
+                Some((8000, &exited_parent_tree)),
+                &offline_target,
+                true,
+                true,
+            ),
+            Some(SelfTerminationRisk::ExternalWorkerEnv)
+        );
+
+        // 2. Windows PID reuse cycle: wininit.exe (unreadable start_time = None) points to
+        //    exited boot smss.exe PID 560, which was later reused by a younger descendant
+        //    of services.exe (and even matches target_core_pids). Monotonic oldest_ancestor
+        //    timestamp stops cleanly before PID 560 without entering the cycle or flagging
+        //    the unrelated younger process.
+        let reused_pid_cycle_tree = map(vec![
+            node_with_start(
+                560,
+                Some(700),
+                Some(600_000),
+                Some(r"C:\Users\u\.local\bin\bifrost.exe"),
+                &["bifrost.exe", "start"],
+            ),
+            node_with_start(
+                620,
+                Some(560),
+                None,
+                Some(r"C:\Windows\System32\wininit.exe"),
+                &["wininit.exe"],
+            ),
+            node_with_start(
+                700,
+                Some(620),
+                Some(2_000),
+                Some(r"C:\Windows\System32\services.exe"),
+                &["services.exe"],
+            ),
+            node_with_start(
+                4000,
+                Some(700),
+                Some(500_000),
+                Some(r"C:\actions-runner\Runner.Worker.exe"),
+                &["Runner.Worker.exe"],
+            ),
+            node_with_start(
+                8000,
+                Some(4000),
+                Some(700_000),
+                Some(r"C:\bifrost.exe"),
+                &["bifrost.exe", "upgrade"],
+            ),
+        ]);
+        assert_eq!(
+            resolve_self_termination_risk_with_root_policy(
+                Some((8000, &reused_pid_cycle_tree)),
+                &offline_target,
+                true,
+                false,
+            ),
+            None
+        );
+        assert_eq!(
+            resolve_self_termination_risk_with_root_policy(
+                Some((8000, &reused_pid_cycle_tree)),
+                &offline_target,
+                true,
+                true,
+            ),
+            Some(SelfTerminationRisk::ExternalWorkerEnv)
+        );
+
+        // 3. Even on Windows (require_root_termination = false), an unverified cycle,
+        //    missing self_pid, and depth truncation remain strictly fail-closed.
+        let unverified_cycle = map(vec![
+            node(10, Some(20), Some("a.exe"), &["a.exe"]),
+            node(20, Some(10), Some("b.exe"), &["b.exe"]),
+        ]);
+        assert_eq!(
+            resolve_self_termination_risk_with_root_policy(
+                Some((20, &unverified_cycle)),
+                &offline_target,
+                true,
+                false,
+            ),
+            Some(SelfTerminationRisk::ExternalWorkerEnv)
+        );
+        let empty = HashMap::new();
+        assert_eq!(
+            resolve_self_termination_risk_with_root_policy(
+                Some((20, &empty)),
+                &offline_target,
+                true,
+                false,
+            ),
+            Some(SelfTerminationRisk::ExternalWorkerEnv)
+        );
+        let mut deep_nodes = Vec::new();
+        for pid in 1..=(MAX_ANCESTOR_WALK_DEPTH as u32 + 5) {
+            deep_nodes.push(node(pid + 1, Some(pid), Some("sh.exe"), &["sh.exe"]));
+        }
+        deep_nodes.push(node(1, None, Some("System"), &["System"]));
+        let deep_tree = map(deep_nodes);
+        assert_eq!(
+            resolve_self_termination_risk_with_root_policy(
+                Some((MAX_ANCESTOR_WALK_DEPTH as u32 + 6, &deep_tree)),
+                &offline_target,
+                true,
+                false,
+            ),
+            Some(SelfTerminationRisk::ExternalWorkerEnv)
         );
     }
 }
