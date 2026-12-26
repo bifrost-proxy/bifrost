@@ -21,7 +21,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.0.217"
+version = "0.0.218"
 edition = "2021"
 authors = ["EdenLiu <hxfdarling@icloud.com>"]
 license = "MIT"

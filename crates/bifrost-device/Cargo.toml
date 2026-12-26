@@ -1,6 +1,6 @@
 [package]
 name = "bifrost-device"
-version = "0.0.217"
+version = "0.0.218"
 edition = "2021"
 description = "Mobile device trust helpers for Bifrost"
 
