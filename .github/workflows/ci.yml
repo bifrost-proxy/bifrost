@@ -718,7 +718,7 @@ jobs:
     name: E2E Private Network and sing-box profiles (Linux)
     needs: [build-linux-x86]
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 25
     permissions:
       contents: read
     steps:
