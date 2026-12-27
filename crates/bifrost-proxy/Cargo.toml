@@ -65,6 +65,7 @@ h3-quinn = "0.0.10"
 boringtun = { version = "0.7.1", default-features = false }
 netstack-smoltcp = "0.2.5"
 parking_lot = "0.12"
+etherparse = "0.16"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
@@ -79,7 +80,6 @@ windows = { version = "0.58", features = [
 ] }
 
 [dev-dependencies]
-etherparse = "0.16"
 rcgen.workspace = true
 bifrost-admin = { path = "../bifrost-admin", features = ["test-support"] }
 tokio = { version = "1", features = ["test-util"] }

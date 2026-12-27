@@ -5,6 +5,7 @@ use std::{
     collections::BTreeMap,
     net::{IpAddr, SocketAddr},
     sync::atomic::{AtomicU64, Ordering::Relaxed},
+    time::{Duration, Instant},
 };
 use tokio::sync::watch;
 mod export;
@@ -24,6 +25,79 @@ fn now() -> u64 {
         .as_secs()
 }
 
+// The exported profile sends a persistent keepalive every 25 seconds.
+// A 90-second window tolerates several missed keepalives. Use monotonic
+// time for freshness; wall time is used only for display.
+const WIREGUARD_FRESHNESS: Duration = Duration::from_secs(90);
+
+#[derive(Default)]
+struct WireguardStatus {
+    generation: u64,
+    active: bool,
+    last: Option<(SocketAddr, u64, Instant)>,
+    last_handshake: Option<u64>,
+    rtt: Option<(u32, Instant)>,
+    reconnects: u64,
+    endpoint_changes: u64,
+}
+
+#[derive(Debug, Serialize)]
+pub struct WireguardStatusView {
+    pub online: bool,
+    pub last: Option<u64>,
+    pub ip: Option<IpAddr>,
+    pub last_handshake: Option<u64>,
+    pub handshake_rtt_ms: Option<u32>,
+    pub reconnects: u64,
+    pub endpoint_changes: u64,
+}
+
+/// A generation-fenced observation handle owned by one WireGuard worker.
+/// Rule downloads and transmitted bytes do not prove peer liveness.
+pub struct WireguardPresence {
+    status: Arc<Mutex<WireguardStatus>>,
+    generation: u64,
+}
+impl WireguardPresence {
+    pub fn handshake(&self, rtt_ms: Option<u32>) {
+        let mut status = self.status.lock();
+        if status.generation == self.generation {
+            status.last_handshake = Some(now());
+            status.rtt = rtt_ms.map(|rtt| (rtt, Instant::now()));
+        }
+    }
+    pub fn authenticated(&self, peer: SocketAddr) {
+        let mut status = self.status.lock();
+        if status.generation != self.generation {
+            return;
+        }
+        let observed = Instant::now();
+        if let Some((old, _, last)) = status.last {
+            if !status.active || observed.saturating_duration_since(last) >= WIREGUARD_FRESHNESS {
+                status.reconnects = status.reconnects.saturating_add(1);
+                status.rtt = None;
+            }
+            if old != peer {
+                status.endpoint_changes = status.endpoint_changes.saturating_add(1);
+            }
+        }
+        status.active = true;
+        status.last = Some((peer, now(), observed));
+    }
+    pub fn disconnected(&self) {
+        let mut status = self.status.lock();
+        if status.generation == self.generation {
+            status.active = false;
+            status.rtt = None;
+        }
+    }
+}
+impl Drop for WireguardPresence {
+    fn drop(&mut self) {
+        self.disconnected();
+    }
+}
+
 #[derive(Clone)]
 pub struct Account {
     pub id: String,
@@ -32,6 +106,7 @@ pub struct Account {
     pub rules_only: bool,
     revoked: watch::Sender<bool>,
     traffic: Arc<Traffic>,
+    wireguard: Arc<Mutex<WireguardStatus>>,
 }
 impl Account {
     fn new(id: String, secret: String, address: Option<IpAddr>) -> Self {
@@ -42,12 +117,43 @@ impl Account {
             rules_only: false,
             revoked: watch::channel(false).0,
             traffic: Default::default(),
+            wireguard: Default::default(),
         }
     }
     pub fn connect(&self, peer: SocketAddr) -> Connection {
         *self.traffic.last.lock() = Some((peer.ip(), now()));
         self.traffic.active.fetch_add(1, Relaxed);
         Connection(self.traffic.clone())
+    }
+    pub fn wireguard_session(&self) -> WireguardPresence {
+        let mut status = self.wireguard.lock();
+        status.generation = status.generation.wrapping_add(1);
+        status.active = false;
+        status.rtt = None;
+        WireguardPresence {
+            status: self.wireguard.clone(),
+            generation: status.generation,
+        }
+    }
+    pub fn wireguard_status(&self) -> WireguardStatusView {
+        let status = self.wireguard.lock();
+        let online = !self.is_revoked()
+            && status.active
+            && status
+                .last
+                .is_some_and(|(_, _, at)| at.elapsed() < WIREGUARD_FRESHNESS);
+        WireguardStatusView {
+            online,
+            last: status.last.map(|(_, at, _)| at),
+            ip: status.last.map(|(peer, _, _)| peer.ip()),
+            last_handshake: status.last_handshake,
+            handshake_rtt_ms: status
+                .rtt
+                .filter(|(_, at)| online && at.elapsed() < WIREGUARD_FRESHNESS)
+                .map(|(rtt, _)| rtt),
+            reconnects: status.reconnects,
+            endpoint_changes: status.endpoint_changes,
+        }
     }
     pub fn is_revoked(&self) -> bool {
         *self.revoked.borrow()
@@ -268,6 +374,48 @@ impl Devices {
             .map(|r| r.name.clone())
     }
 
+    /// Resolve one private DNS label without revealing credentials. An
+    /// administrator-provided name is accepted only when unambiguous; the
+    /// stable UUID label is independent of display-name changes.
+    pub fn private_dns_lookup(&self, label: &str) -> Option<(String, std::net::Ipv4Addr)> {
+        let state = self.state.read();
+        let listener = state.listeners.get("wireguard")?;
+        if state.broken
+            || !matches!(
+                listener.endpoint,
+                Endpoint::Wireguard {
+                    private_network: true,
+                    ..
+                }
+            )
+        {
+            return None;
+        }
+        let mut matches = state.store.rows.iter().filter_map(|(id, record)| {
+            if record.protocol != "wireguard"
+                || !record.enabled
+                || record.target == "deny"
+                || !listener.accepts(record)
+                || listener.has_startup(id)
+            {
+                return None;
+            }
+            let IpAddr::V4(ip) = record.address? else {
+                return None;
+            };
+            if ip.octets()[..3] != [10, 77, 0] || !(2..=254).contains(&ip.octets()[3]) {
+                return None;
+            }
+            let stable = label
+                .strip_prefix("device-")
+                .is_some_and(|value| value == id);
+            let by_name = !label.starts_with("device-") && record.name.eq_ignore_ascii_case(label);
+            (stable || by_name).then(|| (id.clone(), ip))
+        });
+        let first = matches.next()?;
+        matches.next().is_none().then_some(first)
+    }
+
     pub fn target(&self, protocol: &str, user: &str) -> Option<String> {
         let state = self.state.read();
         state
@@ -314,6 +462,12 @@ enum Command {
     },
     Export {
         id: String,
+        host: String,
+    },
+    /// Explicitly select the two managed credentials for a single client profile.
+    ExportMixed {
+        id: String,
+        private_id: String,
         host: String,
     },
 }
@@ -383,16 +537,19 @@ impl State {
                        available: bool,
                        export_blocked: Option<&str>| {
             let t = &a.traffic;
-            let (ip, last) = t.last.lock().unzip();
-            let active = t.active.load(Relaxed);
-            let online = active > 0
-                && (protocol != "wireguard"
-                    || last.is_some_and(|at| now().saturating_sub(at) < 180));
-            rows.push(json!({"id":a.id,"protocol":protocol,"name":name,"managed":managed,"target":target,"enabled":enabled,"available":available,"export_blocked":export_blocked,"ip":ip,"last":last,"online":online,"up":t.up.load(Relaxed),"down":t.down.load(Relaxed)}));
+            let wg = (protocol == "wireguard").then(|| a.wireguard_status());
+            let (ip, last, online) = match &wg {
+                Some(status) => (status.ip, status.last, status.online && enabled),
+                None => {
+                    let (ip, last) = t.last.lock().unzip();
+                    (ip, last, t.active.load(Relaxed) > 0)
+                }
+            };
+            rows.push(json!({"id":a.id,"protocol":protocol,"name":name,"managed":managed,"target":target,"enabled":enabled,"available":available,"export_blocked":export_blocked,"ip":ip,"last":last,"online":online,"up":t.up.load(Relaxed),"down":t.down.load(Relaxed),"private_ip":a.address,"wireguard_status":wg}));
         };
         for (p, l) in &self.listeners {
             listeners.push(
-                json!({"protocol":p,"host":l.default_host(local_ips),"port":l.port,"supported":self.listener(p).is_ok()}),
+                json!({"protocol":p,"host":l.default_host(local_ips),"port":l.port,"supported":self.listener(p).is_ok(),"private_network":matches!(&l.endpoint, Endpoint::Wireguard { private_network: true, .. })}),
             );
             for a in &l.bootstrap {
                 let b = doc
@@ -538,6 +695,40 @@ impl Center {
                     return Err("Device unavailable".into());
                 }
                 return export::profile(&id, &record, l, &host, None);
+            }
+            Command::ExportMixed {
+                id,
+                private_id,
+                host,
+            } => {
+                let r = next.rows.get(&id).ok_or("Unknown proxy device")?;
+                let device = next.rows.get(&private_id).ok_or("Unknown private device")?;
+                let l = state.listener(&r.protocol)?;
+                // The private endpoint does not need a separate TUIC rules-only
+                // listener: the existing authenticated proxy handles rule fetch.
+                let private_listener = state
+                    .listeners
+                    .get("wireguard")
+                    .ok_or("WireGuard unavailable")?;
+                if !r.enabled
+                    || !device.enabled
+                    || l.has_startup(&id)
+                    || private_listener.has_startup(&private_id)
+                    || !l.accepts(r)
+                    || !private_listener.accepts(device)
+                    || r.target == "deny"
+                    || device.target == "deny"
+                {
+                    return Err("Device unavailable".into());
+                }
+                return export::profile_with_private(
+                    &id,
+                    r,
+                    l,
+                    &host,
+                    None,
+                    Some((&private_id, device, private_listener)),
+                );
             }
             Command::Export { id, host } => {
                 let r = next.rows.get(&id).ok_or("Unknown device")?;

@@ -291,6 +291,88 @@ impl Network {
         ))
     }
 
+    /// The reserved gateway address offers a non-recursive, ACL-filtered
+    /// private DNS service over an already authenticated WireGuard session.
+    /// Unrecognized or unauthorized names never reach public DNS.
+    pub(super) fn dns_reply(
+        &self,
+        source: &Account,
+        packet: &[u8],
+        policies: &Center,
+    ) -> Option<Vec<u8>> {
+        use hickory_resolver::proto::{
+            op::{Message, MessageType, OpCode, ResponseCode},
+            rr::{rdata::A, DNSClass, RData, Record, RecordType},
+        };
+        let parsed = parse(packet)?;
+        let t = parsed.tuple;
+        if t.dst != Ipv4Addr::new(10, 77, 0, 1)
+            || t.proto != 17
+            || t.dport != 53
+            || source.is_revoked()
+            || source.address != Some(t.src.into())
+            || policies.view().broken
+            || policies
+                .devices
+                .target("wireguard", &source.id)
+                .as_deref()
+                .is_none_or(|target| target == "deny")
+            || packet.len() > 28 + 512
+        {
+            return None;
+        }
+        let request = Message::from_vec(&packet[28..]).ok()?;
+        if request.metadata.message_type != MessageType::Query
+            || request.metadata.op_code != OpCode::Query
+            || request.queries.len() != 1
+        {
+            return None;
+        }
+        let query = &request.queries[0];
+        let name = query.name().to_ascii().to_ascii_lowercase();
+        let label = name.strip_suffix(".bifrost.internal.").filter(|s| {
+            !s.is_empty()
+                && s.len() <= 63
+                && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        });
+        let target = label
+            .and_then(|label| policies.devices.private_dns_lookup(label))
+            .filter(|(id, _)| {
+                id == &source.id
+                    || self
+                        .rules
+                        .iter()
+                        .any(|rule| rule.from == source.id && rule.to == *id)
+            });
+        let mut response = Message::response(request.metadata.id, request.metadata.op_code);
+        response.metadata.authoritative = true;
+        response.metadata.recursion_desired = request.metadata.recursion_desired;
+        response.queries = request.queries.clone();
+        if query.query_class() != DNSClass::IN {
+            response.metadata.response_code = ResponseCode::Refused;
+        } else if let Some((_, ip)) = target {
+            if query.query_type() == RecordType::A {
+                response.add_answer(Record::from_rdata(
+                    query.name().clone(),
+                    15,
+                    RData::A(A(ip)),
+                ));
+            }
+        } else {
+            response.metadata.response_code = ResponseCode::NXDomain;
+        }
+        let payload = response.to_vec().ok()?;
+        if payload.len() > 512 || source.is_revoked() {
+            return None;
+        }
+        let mut bytes = Vec::new();
+        etherparse::PacketBuilder::ipv4(t.dst.octets(), t.src.octets(), 64)
+            .udp(t.dport, t.sport)
+            .write(&mut bytes, &payload)
+            .ok()?;
+        Some(bytes)
+    }
+
     /// Return true for *all* private destinations, including denied, offline,
     /// or malformed packets. Never fall through to the regular proxy.
     pub(super) fn consume(&self, source: &Account, packet: &[u8], policies: &Center) -> bool {

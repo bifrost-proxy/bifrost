@@ -3,7 +3,7 @@
 use super::{invalid, Flows, Routes, Session, MAX_FLOWS};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use boringtun::{
-    noise::{Tunn, TunnResult},
+    noise::{errors::WireGuardError, Tunn, TunnResult},
     x25519::{PublicKey, StaticSecret},
 };
 use futures_util::{SinkExt, StreamExt};
@@ -77,6 +77,7 @@ struct Peer {
     account: bifrost_admin::policy::devices::Account,
     ingress: tokio::sync::watch::Sender<Option<SocketAddr>>,
     connected: Option<(SocketAddr, bifrost_admin::policy::devices::Connection)>,
+    presence: bifrost_admin::policy::devices::WireguardPresence,
     allowed: Vec<IpAddr>,
     user: String,
     private_network: Option<Arc<private_network::Network>>,
@@ -252,6 +253,7 @@ impl Listener {
                             private_network: self.private_network.clone(),
                             account: account.clone(),
                             connected: None,
+                            presence: account.wireguard_session(),
                             ingress: tokio::sync::watch::channel(None).0,
                         };
                         let (tx, rx) = mpsc::channel(512);
@@ -344,18 +346,51 @@ impl Peer {
                 TunnResult::WriteToNetwork(bytes) => {
                     // An authenticated handshake response can change the destination.
                     // A stateless cookie challenge must never move the current peer.
-                    if bytes.first() == Some(&2) {
+                    if input.first() == Some(&1) && bytes.first() == Some(&2) {
+                        self.presence.handshake(None);
+                        self.received(addr, input.len());
+                        *peer = Some(addr);
+                    } else if input.first() == Some(&2) && bytes.first() == Some(&4) {
+                        // Authenticated response to a locally initiated handshake.
+                        // Only this direction yields a measured BoringTun RTT.
+                        self.presence.authenticated(addr);
+                        self.presence.handshake(self.tunnel.stats().4);
                         self.received(addr, input.len());
                         *peer = Some(addr);
                     }
                     self.socket.send_to(bytes, addr).await?;
                     input = &[];
                 }
+                TunnResult::Done if input.len() == 32 && input.starts_with(&[4, 0, 0, 0]) => {
+                    // BoringTun returns Done for encrypted empty data only after
+                    // successful AEAD decryption and replay validation. A cookie
+                    // reply or the empty-input queue drain can also return Done;
+                    // neither is peer-liveness evidence.
+                    self.presence.authenticated(addr);
+                    self.received(addr, input.len());
+                    *peer = Some(addr);
+                    break;
+                }
                 TunnResult::WriteToTunnelV4(pkt, src)
                     if self.allowed.contains(&IpAddr::V4(src)) =>
                 {
                     *peer = Some(addr);
+                    self.presence.authenticated(addr);
                     self.received(addr, pkt.len());
+                    if let Some(reply) = self
+                        .private_network
+                        .as_ref()
+                        .and_then(|network| network.dns_reply(&self.account, pkt, policies))
+                    {
+                        if !self.account.is_revoked() {
+                            if let TunnResult::WriteToNetwork(bytes) =
+                                self.tunnel.encapsulate(&reply, out)
+                            {
+                                let _ = self.socket.try_send_to(bytes, addr);
+                            }
+                        }
+                        break;
+                    }
                     if !self
                         .private_network
                         .as_ref()
@@ -369,6 +404,7 @@ impl Peer {
                     if self.allowed.contains(&IpAddr::V6(src)) =>
                 {
                     *peer = Some(addr);
+                    self.presence.authenticated(addr);
                     self.received(addr, pkt.len());
                     if !self
                         .private_network
@@ -443,10 +479,14 @@ impl Peer {
                     }
                 }
                 _ = tick.tick() => {
-                    if let TunnResult::WriteToNetwork(bytes) = self.tunnel.update_timers(&mut out) {
-                        if let Some(addr) = peer {
-                            let _ = self.socket.send_to(bytes, addr).await;
+                    match self.tunnel.update_timers(&mut out) {
+                        TunnResult::WriteToNetwork(bytes) => {
+                            if let Some(addr) = peer {
+                                let _ = self.socket.send_to(bytes, addr).await;
+                            }
                         }
+                        TunnResult::Err(WireGuardError::ConnectionExpired) => self.presence.disconnected(),
+                        _ => {}
                     }
                 }
             }
@@ -622,9 +662,33 @@ mod udp_tunnel_tests {
             };
             let server = Listener::bind("127.0.0.1:0".parse().unwrap(), &read).await.unwrap();
             let addr = server.local_addr().unwrap();
-            let routes = Routes { inspection:None, rules:Arc::new(NoOpRulesResolver), dns:Arc::default(), policies };
+            let routes = Routes { inspection:None, rules:Arc::new(NoOpRulesResolver), dns:Arc::default(), policies:policies.clone() };
             let task = tokio::spawn(server.serve(routes));
             let mut a = Client::pair(addr, [41;32], 3).await;
+            let account = policies.devices.accounts("wireguard").into_iter().find(|account| account.id == MESH_A).unwrap();
+            // Pair sends authenticated empty session confirmation; no app data required.
+            timeout(Duration::from_secs(1), async {
+                while !account.wireguard_status().online {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            }).await.unwrap();
+            assert_eq!(account.wireguard_status().handshake_rtt_ms, None);
+            // NAT roaming is accepted only after authenticated data from the new socket.
+            let moved = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            moved.connect(addr).await.unwrap();
+            let mut out = vec![0; 65536];
+            let keepalive = network(a.tunnel.encapsulate(&[], &mut out));
+            moved.send(&keepalive).await.unwrap();
+            timeout(Duration::from_secs(1), async {
+                while account.wireguard_status().endpoint_changes != 1 {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            }).await.unwrap();
+            // Replay from old endpoint cannot move the authenticated endpoint.
+            a.socket.send(&keepalive).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            assert_eq!(account.wireguard_status().endpoint_changes, 1);
+            a.socket = moved;
             let mut b = Client::pair(addr, [42;32], 4).await;
             let mut c = Client::pair(addr, [43;32], 5).await;
             // A wrong port, ungranted initiator, forged source, and an
@@ -653,6 +717,26 @@ mod udp_tunnel_tests {
             PacketBuilder::ipv4(B, A, 64).tcp(7455, 3333, 8, 8192).syn().ack(6).write(&mut synack, &[]).unwrap();
             b.send(&synack).await;
             assert_eq!(a.recv().await[33] & 0x12, 0x12);
+
+            // Dynamic private DNS answers only authorized peers, without recursion.
+            use hickory_resolver::proto::{op::{Message, OpCode, Query, ResponseCode}, rr::{Name, RecordType}};
+            let mut query = Message::query();
+            query.metadata.id = 42;
+            query.metadata.op_code = OpCode::Query;
+            query.add_query(Query::query(Name::from_ascii(format!("device-{MESH_B}.bifrost.internal.")).unwrap(), RecordType::A));
+            let bytes = query.to_vec().unwrap();
+            a.send(&udp_packet(A, [10,77,0,1], 33000, 53, &bytes)).await;
+            let reply = a.recv().await;
+            let response = Message::from_vec(&reply[28..]).unwrap();
+            assert_eq!(response.metadata.id, 42);
+            assert_eq!(response.metadata.response_code, ResponseCode::NoError);
+            assert_eq!(response.answers.len(), 1);
+            assert!(!response.metadata.recursion_available);
+            c.send(&udp_packet(C, [10,77,0,1], 33000, 53, &bytes)).await;
+            let reply = c.recv().await;
+            let response = Message::from_vec(&reply[28..]).unwrap();
+            assert_eq!(response.metadata.response_code, ResponseCode::NXDomain);
+            assert!(response.answers.is_empty());
 
             // Ordinary internet destinations are still handled by the proxy.
             let echo = UdpSocket::bind("127.0.0.1:0").await.unwrap();

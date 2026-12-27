@@ -77,9 +77,69 @@ fn private_network_wireguard_export_precedes_private_direct() {
     );
     let after = apply(&center, export).unwrap();
     assert_eq!(
-        after["config"]["route"]["rules"][0],
+        after["config"]["route"]["rules"][1],
         json!({"ip_cidr":["10.77.0.0/24"],"action":"route","outbound":"gateway"})
     );
+}
+
+#[test]
+fn mixed_profile_keeps_internet_gateway_and_private_route_separate() {
+    let dir = tempfile::tempdir().unwrap();
+    let center = setup(dir.path());
+    center.publish(0, super::super::tests::fixture()).unwrap();
+    for protocol in ["hysteria2", "wireguard"] {
+        apply(
+            &center,
+            json!({"action":"create","name":protocol,"target":"auto","protocol":protocol}),
+        )
+        .unwrap();
+    }
+    let proxy = center.devices.accounts("hysteria2").pop().unwrap();
+    let private = center.devices.accounts("wireguard").pop().unwrap();
+    let export =
+        json!({"action":"export_mixed","id":proxy.id,"private_id":private.id,"host":"vpn.test"});
+    assert!(apply(&center, export.clone()).is_err());
+    center.devices.attach(
+        "wireguard",
+        8001,
+        Endpoint::Wireguard {
+            public_key: "public".into(),
+            reserved: vec![[10, 77, 0, 2].into()],
+            private_network: true,
+        },
+        vec![],
+    );
+    let profile = apply(&center, export.clone()).unwrap();
+    let cfg = &profile["config"];
+    assert_eq!(
+        cfg["route"]["rules"][1],
+        json!({"ip_cidr":["10.77.0.0/24"],"action":"route","outbound":"private-network"})
+    );
+    assert_eq!(cfg["dns"]["rules"][0]["server"], "private-dns");
+    assert_eq!(cfg["dns"]["servers"][4]["detour"], "private-network");
+    assert_eq!(cfg["route"]["rules"][2]["action"], "reject");
+    assert_eq!(cfg["route"]["final"], "DIRECT");
+    assert_eq!(cfg["outbounds"][1]["type"], "hysteria2");
+    assert_eq!(cfg["outbounds"][1]["password"], proxy.secret);
+    assert_eq!(cfg["http_clients"][0]["detour"], "gateway");
+    assert_eq!(
+        cfg["endpoints"][0]["peers"][0]["allowed_ips"],
+        json!(["10.77.0.0/24"])
+    );
+    assert_eq!(cfg["endpoints"][0]["peers"][0]["port"], 8001);
+    assert_eq!(cfg["endpoints"][0]["private_key"], private.secret);
+    assert_eq!(cfg["endpoints"][0]["system"], false);
+    assert!(apply(
+        &center,
+        json!({"action":"export_mixed","id":proxy.id,"private_id":proxy.id,"host":"vpn.test"})
+    )
+    .is_err());
+    apply(
+        &center,
+        json!({"action":"enable","id":private.id,"enabled":false}),
+    )
+    .unwrap();
+    assert!(apply(&center, export).is_err());
 }
 
 #[tokio::test]
@@ -130,6 +190,11 @@ async fn five_protocol_lifecycle() {
         }
         let connection = account.connect("127.0.0.1:443".parse().unwrap());
         connection.record(20, 50);
+        let _presence = (protocol == "wireguard").then(|| {
+            let presence = account.wireguard_session();
+            presence.authenticated("127.0.0.1:443".parse().unwrap());
+            presence
+        });
         let list = request(&center, Method::GET, String::new(), StatusCode::OK).await;
         let row = list["rows"].as_array().unwrap().last().unwrap();
         assert_eq!(row["online"], true);
@@ -771,4 +836,50 @@ fn export_rejects_unresolvable_local_hosts_and_preserves_tls_sni_for_lan_ip() {
     )
     .unwrap_err();
     assert!(startup_err.contains(".local, .invalid, or localhost"));
+}
+
+#[test]
+fn wireguard_presence_requires_fresh_authenticated_input_and_generation() {
+    let account = Account::new("peer".into(), "secret".into(), Some([10, 77, 0, 3].into()));
+    let endpoint: SocketAddr = "192.0.2.1:1234".parse().unwrap();
+    // Metered traffic from rule feeds or outgoing packets cannot mark a peer online.
+    let traffic = account.connect(endpoint);
+    traffic.record(0, 100);
+    assert!(!account.wireguard_status().online);
+    let first = account.wireguard_session();
+    first.handshake(None);
+    assert!(!account.wireguard_status().online);
+    first.authenticated(endpoint);
+    let view = account.wireguard_status();
+    assert!(view.online);
+    assert_eq!(view.ip, Some(endpoint.ip()));
+    assert_eq!(view.handshake_rtt_ms, None);
+    assert_eq!(view.reconnects, 0);
+    first.handshake(Some(15));
+    assert_eq!(account.wireguard_status().handshake_rtt_ms, Some(15));
+    // Force expiry without sleeping or changing wall-clock time.
+    account.wireguard.lock().last.as_mut().unwrap().2 = Instant::now() - WIREGUARD_FRESHNESS;
+    traffic.record(0, 100);
+    assert!(!account.wireguard_status().online);
+    assert_eq!(account.wireguard_status().handshake_rtt_ms, None);
+    first.authenticated(endpoint);
+    assert_eq!(account.wireguard_status().reconnects, 1);
+    assert_eq!(account.wireguard_status().handshake_rtt_ms, None);
+    let second = account.wireguard_session();
+    assert!(!account.wireguard_status().online);
+    let moved: SocketAddr = "198.51.100.1:1235".parse().unwrap();
+    second.authenticated(moved);
+    first.authenticated(endpoint);
+    drop(first);
+    let view = account.wireguard_status();
+    assert!(view.online);
+    assert_eq!(view.ip, Some(moved.ip()));
+    assert_eq!(view.reconnects, 2);
+    assert_eq!(view.endpoint_changes, 1);
+    second.disconnected();
+    assert!(!account.wireguard_status().online);
+    second.authenticated(moved);
+    assert!(account.wireguard_status().online);
+    account.revoked.send_replace(true);
+    assert!(!account.wireguard_status().online);
 }

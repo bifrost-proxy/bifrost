@@ -61,12 +61,50 @@ pub(super) fn is_unresolvable_sing_box_host(host: &str) -> bool {
         || normalized.ends_with(".localhost")
 }
 
+fn private_routes(config: &mut Value, endpoint: &str) {
+    config["dns"]["servers"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({
+            "type":"udp","tag":"private-dns","server":"10.77.0.1","server_port":53,"detour":endpoint
+        }));
+    config["dns"]["rules"].as_array_mut().unwrap().insert(0, json!({
+        "domain_suffix":["bifrost.internal"],"action":"route","server":"private-dns","disable_cache":true
+    }));
+    let rules = config["route"]["rules"].as_array_mut().unwrap();
+    rules.insert(
+        0,
+        json!({"domain_suffix":["bifrost.internal"],"action":"reject"}),
+    );
+    rules.insert(
+        0,
+        json!({"ip_cidr":["10.77.0.0/24"],"action":"route","outbound":endpoint}),
+    );
+    rules.insert(
+        0,
+        json!({"domain_suffix":["bifrost.internal"],"action":"resolve","server":"private-dns"}),
+    );
+}
+
 pub(super) fn profile(
     id: &str,
     r: &Record,
     l: &Listener,
     host: &str,
     tuic: Option<&Listener>,
+) -> Result<Value, String> {
+    profile_with_private(id, r, l, host, tuic, None)
+}
+
+/// A single sing-box TUN with independent internet and private-plane credentials.
+/// The private endpoint has no default route and never replaces the rule feed.
+pub(super) fn profile_with_private(
+    id: &str,
+    r: &Record,
+    l: &Listener,
+    host: &str,
+    tuic: Option<&Listener>,
+    private: Option<(&str, &Record, &Listener)>,
 ) -> Result<Value, String> {
     let host = host.trim();
     if !host_valid(host) && host.parse::<IpAddr>().is_err()
@@ -124,13 +162,35 @@ pub(super) fn profile(
             config["dns"]["strategy"] = json!("ipv4_only");
             if *private_network {
                 // A local-private rule would otherwise bypass the virtual network.
-                config["route"]["rules"].as_array_mut().unwrap().insert(
-                    0,
-                    json!({"ip_cidr":["10.77.0.0/24"],"action":"route","outbound":"gateway"}),
-                );
+                private_routes(&mut config, "gateway");
             }
         }
         Endpoint::ReadOnly => return Err("Unsupported listener".into()),
+    }
+    if let Some((private_id, device, listener)) = private {
+        if r.protocol == "wireguard" || device.protocol != "wireguard" || !device.enabled {
+            return Err(
+                "A mixed profile needs a proxy account and an enabled WireGuard account".into(),
+            );
+        }
+        let Endpoint::Wireguard {
+            public_key,
+            private_network: true,
+            ..
+        } = &listener.endpoint
+        else {
+            return Err("Private network is not enabled".into());
+        };
+        let address = device.address.ok_or("Missing private address")?;
+        config["experimental"]["cache_file"]["cache_id"] =
+            json!(format!("bifrost-{}-{id}-private-{private_id}", r.protocol));
+        config["endpoints"] = json!([{
+            "type":"wireguard","tag":"private-network","system":false,"mtu":1280,
+            "address":[format!("{address}/32")],"private_key":device.secret,
+            "peers":[{"address":host,"port":listener.port,"public_key":public_key,
+                "allowed_ips":["10.77.0.0/24"],"persistent_keepalive_interval":25}]
+        }]);
+        private_routes(&mut config, "private-network");
     }
     config["outbounds"].as_array_mut().unwrap().push(out);
     config["route"]["rule_set"]=json!(["gateway","local","tcp","fakeip","ipv4"].map(|rule|json!({

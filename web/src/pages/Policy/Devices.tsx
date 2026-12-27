@@ -27,6 +27,7 @@ import {
   devices,
   changeDevice,
   exportDevice,
+  exportMixedDevice,
   profileFile,
   suggestedDeviceHosts,
   type Accounts,
@@ -65,11 +66,13 @@ function ImportProfile({
   host,
   localIps,
   revision,
+  privateDevices,
 }: {
   row: Device;
   host: string;
   localIps: string[];
   revision: number;
+  privateDevices: Device[];
 }) {
   const { locale } = useI18n();
   const l = (en: string, zh: string) => (locale === "zh-CN" ? zh : en);
@@ -79,6 +82,7 @@ function ImportProfile({
   );
   const [initialAutoServer] = useState(() => candidates[0] ?? "");
   const [server, setServer] = useState(initialAutoServer);
+  const [privateId, setPrivateId] = useState<string>();
   const [profile, setProfile] = useState<Profile>();
   const [loading, setLoading] = useState(false);
   const [frame, setFrame] = useState(0);
@@ -102,7 +106,9 @@ function ImportProfile({
       setError("");
       setProfile(undefined);
       try {
-        const nextProfile = await exportDevice(revision, row, trimmed);
+        const nextProfile = await (privateId
+          ? exportMixedDevice(revision, row.id, privateId, trimmed)
+          : exportDevice(revision, row, trimmed));
         if (exportSeq.current !== requestId) return;
         setProfile(nextProfile);
         setFrame(0);
@@ -117,7 +123,7 @@ function ImportProfile({
         }
       }
     },
-    [revision, row],
+    [revision, row, privateId],
   );
   useEffect(() => {
     if (!initialAutoServer) return;
@@ -164,6 +170,31 @@ function ImportProfile({
             "仅规则更新使用 TUIC，代理流量使用 WireGuard。",
           )}
         </Typography.Text>
+      )}
+      {row.managed && row.protocol !== "wireguard" && privateDevices.length > 0 && (
+        <Flex vertical gap={6}>
+          <Typography.Text strong>{l("Private network (optional)", "私有网络（可选）")}</Typography.Text>
+          <Select
+            aria-label={l("Private network account", "私有网络账号")}
+            allowClear
+            value={privateId}
+            placeholder={l("Internet proxy only", "仅互联网代理")}
+            options={privateDevices.map((device) => ({
+              value: device.id,
+              label: `${device.name} · ${device.private_ip ?? device.id.slice(0, 8)}`,
+            }))}
+            onChange={(value) => {
+              exportSeq.current++;
+              setPrivateId(value);
+              setProfile(undefined);
+              setError("");
+              setLoading(false);
+            }}
+          />
+          <Typography.Text type="secondary">
+            {l("Select only the WireGuard credentials assigned to this same device. Generate again to export both credentials; the private path does not replace the internet exit.", "仅选择分配给同一台设备的 WireGuard 账号。重新生成后配置包含两套凭据，私网不会替换互联网出口。")}
+          </Typography.Text>
+        </Flex>
       )}
       <Space.Compact block>
         <Input
@@ -536,6 +567,11 @@ export default function Devices({ nodes }: { nodes: string[] }) {
                 >
                   {r.ip || "—"}
                 </Typography.Text>
+                {r.private_ip && <Typography.Text copyable type="secondary">{l("Private IP", "私网 IP")}: {r.private_ip}</Typography.Text>}
+                {r.wireguard_status && <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+                  {l("Handshake RTT", "握手延迟")}: {r.wireguard_status.handshake_rtt_ms == null ? l("Unknown", "未知") : `${r.wireguard_status.handshake_rtt_ms} ms`}
+                  {" · "}{l("Reconnects", "重连")}: {r.wireguard_status.reconnects}
+                </Typography.Text>}
               </Flex>
             ),
           },
@@ -719,6 +755,9 @@ export default function Devices({ nodes }: { nodes: string[] }) {
             host={source?.host ?? ""}
             localIps={data?.local_ips ?? []}
             revision={current.revision}
+            privateDevices={listeners.some((listener) => listener.protocol === "wireguard" && listener.private_network)
+              ? (data?.rows ?? []).filter((row) => row.managed && row.protocol === "wireguard" && row.enabled && row.available && !row.export_blocked)
+              : []}
           />
         )}
       </Modal>

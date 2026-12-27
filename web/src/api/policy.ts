@@ -128,6 +128,15 @@ export interface Device {
   ip: string | null;
   up: number;
   down: number;
+  private_ip?: string | null;
+  wireguard_status?: {
+    online: boolean;
+    last: number | null;
+    last_handshake: number | null;
+    handshake_rtt_ms: number | null;
+    reconnects: number;
+    endpoint_changes: number;
+  } | null;
 }
 export interface Accounts {
   revision: number;
@@ -137,6 +146,7 @@ export interface Accounts {
     host: string;
     port: number;
     supported: boolean;
+    private_network?: boolean;
   }[];
   rows: Device[];
 }
@@ -179,6 +189,14 @@ export const exportDevice = (
     id,
     host,
   });
+export const exportMixedDevice = (
+  revision: number,
+  id: string,
+  privateId: string,
+  host: string,
+) => post<Profile>(devicesPath, {
+  action: "export_mixed", revision, id, private_id: privateId, host,
+});
 export function profileFile(profile: Profile, format: "bpf" | "json") {
   return format === "json"
     ? new Blob([JSON.stringify(profile.config, null, 2)], {

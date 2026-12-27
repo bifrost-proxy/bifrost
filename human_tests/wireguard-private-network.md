@@ -20,3 +20,24 @@ The local encrypted-packet test is
 account lifecycle tests are in `bifrost-admin`. They are not substitutes for
 OS, phone, public-WAN or SG testing. Record actual results, hardware, configs
 (redacted), and commit for every run.
+
+## Mixed profile, DNS, and status (candidate)
+
+- Export one managed HY2/TUIC proxy account plus the WG account actually
+  assigned to the same device; the original public route and rule feed must
+  be unchanged and only the private CIDR reaches its WG endpoint.
+- Verify SFI on iPhone / SFM on macOS / matching sing-box CLI release imports
+  the configuration without editing the client. Test a system-level WG
+  interface on a Mac accepting Sill TCP7455; a userspace outbound alone is
+  not sufficient evidence that macOS applications accept inbound traffic.
+- Resolve the allowed device's stable name and unique simple label to its
+  private address. Test unknown, duplicate, disabled, and denied names, AAAA
+  and malformed requests, public DNS packet capture and no direct fallback.
+- Send authenticated empty keepalives, roam the UDP endpoint, replay an old
+  encrypted datagram, idle beyond freshness, rotate/revoke a credential and
+  re-establish with the new credential. Verify last authenticated RX and
+  reconnect counters; unknown handshake RTT must display as unknown.
+- Test actual private application connections and normal public routes after
+  Wi-Fi/cellular or LAN changes, suspend/resume and gateway restart. Record
+  timings and observed failures; no simulated result substitutes for Apple
+  client or SG WAN acceptance.

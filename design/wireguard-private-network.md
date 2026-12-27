@@ -52,3 +52,40 @@ not overlap the managed address pool. For immediate containment, replace the ACL
 - Profile export and account rotation regression.
 - Real operating-system WireGuard clients, Sill pairing, public WAN and
   sleep/roaming are separate acceptance steps; do not claim them based on unit tests.
+
+## Compatibility extension under review
+
+The mixed-profile export accepts an explicitly selected managed internet
+proxy account and a separate managed WG credential assigned to the same
+physical client. Its public proxy and remote rule-feed continue to use the
+existing gateway. A userspace WireGuard endpoint carries only the private
+CIDR; this works through one configured sing-box TUN rather than two system
+VPNs. The two credentials remain independent and are not silently matched
+by device name. A standard HY2/TUIC-only proxy client does not yet obtain
+a WireGuard virtual address or an authorized L4-to-overlay bridge.
+
+The private gateway reserves 10.77.0.1:53 for authenticated, nonrecursive
+IPv4 UDP DNS. Stable names use device-<account-uuid>.bifrost.internal;
+an unambiguous simple ASCII display name can also resolve. Only the
+authenticated owner or a source with at least one explicit destination
+ACL grant may look up a device. Name resolution is not port authorization.
+Unknown, ambiguous, and ungranted names are not forwarded to public DNS.
+Exports put private DNS before FakeIP/general DNS and intercept unresolved
+private domains rather than allowing public/direct fallback. Answers have
+a brief TTL; server ACL/revocation still applies after DNS caching.
+TCP DNS, IPv6 private names, and a real client compatibility matrix are
+not yet verified.
+
+The device API separates the assigned private IP from the observed public
+peer IP. WireGuard liveness uses the last authenticated inbound packet or
+keepalive and monotonic freshness, not outbound bytes or rules-only TUIC
+downloads. A missing passive handshake RTT is unknown, not zero. Reconnect
+and endpoint-change counters indicate authenticated traffic resuming;
+they do not prove the destination application is reachable.
+
+Multi-gateway HA is a separate implementation stage. See
+`design/wireguard-private-ha.md` for the proposed topology, ownership/fencing
+and tests. Replicating an independent gateway without authoritative identity
+and policy state is not HA. Real SFM/SFI, system interface inbound service
+reachability, multi-gateway failover, hot ACL updates, and all-protocol
+private destination containment remain acceptance requirements.
