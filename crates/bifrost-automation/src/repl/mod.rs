@@ -14,17 +14,20 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use parking_lot::{Mutex, RwLock};
 use rquickjs::context::EvalOptions;
-use rquickjs::{Context, Ctx, Error as QjsError, Function, Promise, Runtime, Value as JsValue};
+use rquickjs::{
+    AsyncContext, AsyncRuntime, Ctx, Error as QjsError, Function, JobError, Promise,
+    Value as JsValue,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tokio::runtime::Handle as TokioHandle;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, Notify};
 use tracing::{debug, warn};
 
 use crate::browser::BrowserService;
@@ -45,6 +48,8 @@ const MAX_STACK_SIZE_BYTES: usize = 1024 * 1024;
 const MAX_LOG_LINE_CHARS: usize = 4_096;
 const MAX_SESSION_ID_LEN: usize = 128;
 const SLEEP_SLICE_MS: u64 = 50;
+const ABORT_POLL_MS: u64 = 20;
+const IDLE_DRAIN_TIMEOUT_MS: u64 = 50;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ReplImage {
@@ -112,6 +117,65 @@ impl InterruptControl {
     }
 }
 
+struct EvalCancellation {
+    cancelled: AtomicBool,
+    notify: Notify,
+}
+
+impl EvalCancellation {
+    fn new() -> Self {
+        Self {
+            cancelled: AtomicBool::new(false),
+            notify: Notify::new(),
+        }
+    }
+
+    fn cancel(&self) {
+        self.cancelled.store(true, Ordering::SeqCst);
+        self.notify.notify_waiters();
+    }
+
+    fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::SeqCst)
+    }
+
+    async fn notified(&self) {
+        if self.is_cancelled() {
+            return;
+        }
+        let fut = self.notify.notified();
+        tokio::pin!(fut);
+        fut.as_mut().enable();
+        if self.is_cancelled() {
+            return;
+        }
+        fut.await;
+    }
+}
+
+struct InFlightGuard {
+    counter: Arc<AtomicUsize>,
+    idle_notify: Arc<Notify>,
+}
+
+impl InFlightGuard {
+    fn enter(counter: &Arc<AtomicUsize>, idle_notify: &Arc<Notify>) -> Self {
+        counter.fetch_add(1, Ordering::SeqCst);
+        Self {
+            counter: counter.clone(),
+            idle_notify: idle_notify.clone(),
+        }
+    }
+}
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        if self.counter.fetch_sub(1, Ordering::SeqCst) == 1 {
+            self.idle_notify.notify_waiters();
+        }
+    }
+}
+
 struct EvalContextState {
     computer_scope: AutomationScope,
     browser_scope: AutomationScope,
@@ -121,6 +185,7 @@ struct EvalContextState {
     images: Vec<ReplImage>,
     dropped_images: usize,
     deadline_epoch_ms: u64,
+    eval_cancel: Arc<EvalCancellation>,
 }
 
 impl Default for EvalContextState {
@@ -134,6 +199,7 @@ impl Default for EvalContextState {
             images: Vec::new(),
             dropped_images: 0,
             deadline_epoch_ms: 0,
+            eval_cancel: Arc::new(EvalCancellation::new()),
         }
     }
 }
@@ -458,42 +524,57 @@ fn spawn_repl_session_thread(
 }
 
 struct ReplWorkerRuntime {
-    _runtime: Runtime,
-    context: Context,
+    runtime: AsyncRuntime,
+    context: AsyncContext,
     eval_state: Rc<RefCell<EvalContextState>>,
     interrupt: Arc<InterruptControl>,
+    in_flight_async: Arc<AtomicUsize>,
+    idle_notify: Arc<Notify>,
 }
 
-fn init_repl_runtime(
+async fn init_repl_runtime(
     services: &Arc<ReplHostServices>,
     tokio_handle: &TokioHandle,
 ) -> Result<ReplWorkerRuntime> {
-    let runtime = Runtime::new()
+    let runtime = AsyncRuntime::new()
         .map_err(|e| AutomationError::ComputerUse(format!("quickjs runtime init failed: {e}")))?;
-    runtime.set_memory_limit(MEMORY_LIMIT_BYTES);
-    runtime.set_max_stack_size(MAX_STACK_SIZE_BYTES);
+    runtime.set_memory_limit(MEMORY_LIMIT_BYTES).await;
+    runtime.set_max_stack_size(MAX_STACK_SIZE_BYTES).await;
 
     let interrupt = Arc::new(InterruptControl::new(services.abort_switch.clone()));
     let interrupt_cb = interrupt.clone();
-    runtime.set_interrupt_handler(Some(Box::new(move || interrupt_cb.should_interrupt())));
+    runtime
+        .set_interrupt_handler(Some(Box::new(move || interrupt_cb.should_interrupt())))
+        .await;
 
-    let context = Context::full(&runtime)
+    let context = AsyncContext::full(&runtime)
+        .await
         .map_err(|e| AutomationError::ComputerUse(format!("quickjs context init failed: {e}")))?;
     let eval_state = Rc::new(RefCell::new(EvalContextState::default()));
-    context.with(|ctx| {
-        install_host_bindings(
-            &ctx,
-            eval_state.clone(),
-            services.clone(),
-            tokio_handle.clone(),
-            interrupt.clone(),
-        )
-    })?;
+    let in_flight_async = Arc::new(AtomicUsize::new(0));
+    let idle_notify = Arc::new(Notify::new());
+
+    context
+        .with(|ctx| {
+            install_host_bindings(
+                &ctx,
+                eval_state.clone(),
+                services.clone(),
+                tokio_handle.clone(),
+                interrupt.clone(),
+                in_flight_async.clone(),
+                idle_notify.clone(),
+            )
+        })
+        .await?;
+
     Ok(ReplWorkerRuntime {
-        _runtime: runtime,
+        runtime,
         context,
         eval_state,
         interrupt,
+        in_flight_async,
+        idle_notify,
     })
 }
 
@@ -504,29 +585,75 @@ fn run_repl_worker_loop(
     mut rx: mpsc::Receiver<ReplEvalRequest>,
     ready_tx: std::sync::mpsc::SyncSender<Result<()>>,
 ) {
-    let worker = match init_repl_runtime(&services, &tokio_handle) {
-        Ok(parts) => parts,
+    let local_rt = match tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(rt) => rt,
         Err(e) => {
-            let _ = ready_tx.send(Err(e));
+            let _ = ready_tx.send(Err(AutomationError::ComputerUse(format!(
+                "repl local tokio runtime init failed: {e}"
+            ))));
             return;
         }
     };
 
-    let _ = ready_tx.send(Ok(()));
-    debug!(session_id = %session_id, "REPL worker thread initialized");
+    let local_set = tokio::task::LocalSet::new();
+    local_set.block_on(&local_rt, async move {
+        let worker = match init_repl_runtime(&services, &tokio_handle).await {
+            Ok(parts) => parts,
+            Err(e) => {
+                let _ = ready_tx.send(Err(e));
+                return;
+            }
+        };
 
-    while let Some(req) = rx.blocking_recv() {
-        let outcome = execute_eval_in_context(
-            &worker.context,
-            &worker.eval_state,
-            &worker.interrupt,
-            &services.abort_switch,
-            &req,
-        );
-        let _ = req.reply.send(outcome);
+        let _ = ready_tx.send(Ok(()));
+        debug!(session_id = %session_id, "REPL async worker thread initialized");
+
+        while let Some(req) = rx.recv().await {
+            let outcome = execute_eval_in_context(&worker, &services.abort_switch, &req).await;
+            let _ = req.reply.send(outcome);
+        }
+
+        debug!(session_id = %session_id, "REPL async worker thread exiting");
+    });
+}
+
+fn inject_default_endpoint(args: &mut Value, default_ep: Option<&str>) {
+    if let Some(ep) = default_ep {
+        if let Some(obj) = args.as_object_mut() {
+            let has_ep = obj
+                .get("endpoint")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .is_some_and(|s| !s.is_empty());
+            if !has_ep {
+                obj.insert("endpoint".to_string(), json!(ep));
+            }
+        }
     }
+}
 
-    debug!(session_id = %session_id, "REPL worker thread exiting");
+async fn wait_for_abort(intr: &InterruptControl) {
+    loop {
+        if intr.abort_switch.is_aborted() {
+            intr.aborted.store(true, Ordering::SeqCst);
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(ABORT_POLL_MS)).await;
+    }
+}
+
+async fn wait_for_deadline(deadline_ms: u64, intr: &InterruptControl) {
+    if deadline_ms == 0 {
+        std::future::pending::<()>().await;
+    }
+    let remaining = deadline_ms.saturating_sub(now_epoch_ms());
+    if remaining > 0 {
+        tokio::time::sleep(Duration::from_millis(remaining)).await;
+    }
+    intr.timed_out.store(true, Ordering::SeqCst);
 }
 
 fn install_host_bindings<'js>(
@@ -535,10 +662,12 @@ fn install_host_bindings<'js>(
     services: Arc<ReplHostServices>,
     tokio_handle: TokioHandle,
     interrupt: Arc<InterruptControl>,
+    in_flight_async: Arc<AtomicUsize>,
+    idle_notify: Arc<Notify>,
 ) -> Result<()> {
     let globals = ctx.globals();
 
-    // __bifrost_computer(op, argsJson)
+    // __bifrost_computer(op, argsJson) - synchronous (backward compatible)
     {
         let st = eval_state.clone();
         let svc = services.clone();
@@ -572,11 +701,81 @@ fn install_host_bindings<'js>(
             .map_err(|e| AutomationError::ComputerUse(format!("set __bifrost_computer: {e}")))?;
     }
 
-    // __bifrost_browser(op, argsJson)
+    // __bifrost_computer_async(op, argsJson) -> Promise<Option<String>>
     {
         let st = eval_state.clone();
         let svc = services.clone();
-        let handle = tokio_handle;
+        let handle = tokio_handle.clone();
+        let intr = interrupt.clone();
+        let in_flight = in_flight_async.clone();
+        let idle = idle_notify.clone();
+        let func = Function::new(
+            ctx.clone(),
+            move |ctx: Ctx<'js>, op: String, args_json: String| -> rquickjs::Result<Promise<'js>> {
+                if let Some(err_json) = check_interrupt_host_error(&intr) {
+                    return Promise::wrap_future(&ctx, async move { Some(err_json) });
+                }
+                let args: Value = match serde_json::from_str(&args_json) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        let msg = host_err_json(
+                            "invalid_argument",
+                            &format!("invalid computer args JSON: {e}"),
+                        );
+                        return Promise::wrap_future(&ctx, async move { Some(msg) });
+                    }
+                };
+                let (scope, deadline_ms, eval_cancel) = {
+                    let s = st.borrow();
+                    (s.computer_scope, s.deadline_epoch_ms, s.eval_cancel.clone())
+                };
+                let guard = InFlightGuard::enter(&in_flight, &idle);
+                let svc = svc.clone();
+                let intr = intr.clone();
+                let (tx, rx) = oneshot::channel::<Option<String>>();
+
+                handle.spawn(async move {
+                    let cfg = svc.reload_config();
+                    let remaining_ms = deadline_ms.saturating_sub(now_epoch_ms()).max(50);
+                    let mut blocking = tokio::task::spawn_blocking(move || {
+                        svc.computer.execute_command(&op, &args, scope, &cfg)
+                    });
+                    let out = tokio::select! {
+                        biased;
+                        _ = eval_cancel.notified() => None,
+                        _ = wait_for_abort(&intr) => {
+                            Some(host_err_json("aborted", "automation aborted"))
+                        }
+                        res = &mut blocking => match res {
+                            Ok(Ok(val)) => Some(serde_json::to_string(&val).unwrap_or_else(|_| "null".to_string())),
+                            Ok(Err(err)) => Some(automation_err_to_host_json(&err)),
+                            Err(join_err) => Some(host_err_json("execution_error", &format!("computer task failed: {join_err}"))),
+                        },
+                        _ = tokio::time::sleep(Duration::from_millis(remaining_ms)) => {
+                            intr.timed_out.store(true, Ordering::SeqCst);
+                            Some(host_err_json("timeout", "repl computer call timed out"))
+                        }
+                    };
+                    let _ = tx.send(out);
+                });
+
+                Promise::wrap_future(&ctx, async move {
+                    let _guard = guard;
+                    rx.await.ok().flatten()
+                })
+            },
+        )
+        .map_err(|e| AutomationError::ComputerUse(format!("bind __bifrost_computer_async: {e}")))?;
+        globals.set("__bifrost_computer_async", func).map_err(|e| {
+            AutomationError::ComputerUse(format!("set __bifrost_computer_async: {e}"))
+        })?;
+    }
+
+    // __bifrost_browser(op, argsJson) - synchronous (backward compatible)
+    {
+        let st = eval_state.clone();
+        let svc = services.clone();
+        let handle = tokio_handle.clone();
         let intr = interrupt.clone();
         let func = Function::new(
             ctx.clone(),
@@ -601,42 +800,45 @@ fn install_host_bindings<'js>(
                         s.deadline_epoch_ms,
                     )
                 };
-                if let Some(ep) = default_ep {
-                    if let Some(obj) = args.as_object_mut() {
-                        let has_ep = obj
-                            .get("endpoint")
-                            .and_then(Value::as_str)
-                            .map(str::trim)
-                            .is_some_and(|s| !s.is_empty());
-                        if !has_ep {
-                            obj.insert("endpoint".to_string(), json!(ep));
-                        }
-                    }
-                }
+                inject_default_endpoint(&mut args, default_ep.as_deref());
                 let cfg = svc.reload_config();
                 let remaining_ms = deadline_ms.saturating_sub(now_epoch_ms()).max(50);
-                let res = handle.block_on(async {
-                    match tokio::time::timeout(
+
+                // Dispatch on the shared Tokio runtime via std::sync::mpsc so calling
+                // synchronous `browser.*` from inside the REPL's local Tokio thread never
+                // invokes nested `Handle::block_on`.
+                let (tx, rx) = std::sync::mpsc::sync_channel::<Result<Value>>(1);
+                let svc_spawn = svc.clone();
+                let intr_spawn = intr.clone();
+                handle.spawn(async move {
+                    let res = match tokio::time::timeout(
                         Duration::from_millis(remaining_ms),
-                        svc.browser.execute_command(
+                        svc_spawn.browser.execute_command(
                             &op,
                             &args,
                             scope,
                             &cfg,
-                            &svc.data_dir,
-                            svc.proxy_port,
+                            &svc_spawn.data_dir,
+                            svc_spawn.proxy_port,
                         ),
                     )
                     .await
                     {
                         Ok(r) => r,
                         Err(_) => {
-                            intr.timed_out.store(true, Ordering::SeqCst);
+                            intr_spawn.timed_out.store(true, Ordering::SeqCst);
                             Err(AutomationError::ComputerUse(
                                 "repl browser call timed out".to_string(),
                             ))
                         }
-                    }
+                    };
+                    let _ = tx.send(res);
+                });
+
+                let res = rx.recv().unwrap_or_else(|_| {
+                    Err(AutomationError::ComputerUse(
+                        "repl browser worker channel closed".to_string(),
+                    ))
                 });
                 match res {
                     Ok(val) => serde_json::to_string(&val).unwrap_or_else(|_| "null".to_string()),
@@ -650,7 +852,87 @@ fn install_host_bindings<'js>(
             .map_err(|e| AutomationError::ComputerUse(format!("set __bifrost_browser: {e}")))?;
     }
 
-    // __bifrost_sleep(ms)
+    // __bifrost_browser_async(op, argsJson) -> Promise<Option<String>>
+    {
+        let st = eval_state.clone();
+        let svc = services.clone();
+        let handle = tokio_handle.clone();
+        let intr = interrupt.clone();
+        let in_flight = in_flight_async.clone();
+        let idle = idle_notify.clone();
+        let func = Function::new(
+            ctx.clone(),
+            move |ctx: Ctx<'js>, op: String, args_json: String| -> rquickjs::Result<Promise<'js>> {
+                if let Some(err_json) = check_interrupt_host_error(&intr) {
+                    return Promise::wrap_future(&ctx, async move { Some(err_json) });
+                }
+                let mut args: Value = match serde_json::from_str(&args_json) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        let msg = host_err_json(
+                            "invalid_argument",
+                            &format!("invalid browser args JSON: {e}"),
+                        );
+                        return Promise::wrap_future(&ctx, async move { Some(msg) });
+                    }
+                };
+                let (scope, default_ep, deadline_ms, eval_cancel) = {
+                    let s = st.borrow();
+                    (
+                        s.browser_scope,
+                        s.default_endpoint.clone(),
+                        s.deadline_epoch_ms,
+                        s.eval_cancel.clone(),
+                    )
+                };
+                inject_default_endpoint(&mut args, default_ep.as_deref());
+                let guard = InFlightGuard::enter(&in_flight, &idle);
+                let svc = svc.clone();
+                let intr = intr.clone();
+                let (tx, rx) = oneshot::channel::<Option<String>>();
+
+                handle.spawn(async move {
+                    let cfg = svc.reload_config();
+                    let remaining_ms = deadline_ms.saturating_sub(now_epoch_ms()).max(50);
+                    let exec_fut = svc.browser.execute_command(
+                        &op,
+                        &args,
+                        scope,
+                        &cfg,
+                        &svc.data_dir,
+                        svc.proxy_port,
+                    );
+                    let out = tokio::select! {
+                        biased;
+                        _ = eval_cancel.notified() => None,
+                        _ = wait_for_abort(&intr) => {
+                            Some(host_err_json("aborted", "automation aborted"))
+                        }
+                        res = exec_fut => match res {
+                            Ok(val) => Some(serde_json::to_string(&val).unwrap_or_else(|_| "null".to_string())),
+                            Err(err) => Some(automation_err_to_host_json(&err)),
+                        },
+                        _ = tokio::time::sleep(Duration::from_millis(remaining_ms)) => {
+                            intr.timed_out.store(true, Ordering::SeqCst);
+                            Some(host_err_json("timeout", "repl browser call timed out"))
+                        }
+                    };
+                    let _ = tx.send(out);
+                });
+
+                Promise::wrap_future(&ctx, async move {
+                    let _guard = guard;
+                    rx.await.ok().flatten()
+                })
+            },
+        )
+        .map_err(|e| AutomationError::ComputerUse(format!("bind __bifrost_browser_async: {e}")))?;
+        globals.set("__bifrost_browser_async", func).map_err(|e| {
+            AutomationError::ComputerUse(format!("set __bifrost_browser_async: {e}"))
+        })?;
+    }
+
+    // __bifrost_sleep(ms) - synchronous (backward compatible)
     {
         let st = eval_state.clone();
         let intr = interrupt.clone();
@@ -686,6 +968,64 @@ fn install_host_bindings<'js>(
         globals
             .set("__bifrost_sleep", func)
             .map_err(|e| AutomationError::ComputerUse(format!("set __bifrost_sleep: {e}")))?;
+    }
+
+    // __bifrost_sleep_async(ms) -> Promise<Option<String>>
+    {
+        let st = eval_state.clone();
+        let handle = tokio_handle;
+        let intr = interrupt;
+        let in_flight = in_flight_async;
+        let idle = idle_notify;
+        let func = Function::new(
+            ctx.clone(),
+            move |ctx: Ctx<'js>, ms: f64| -> rquickjs::Result<Promise<'js>> {
+                if let Some(err_json) = check_interrupt_host_error(&intr) {
+                    return Promise::wrap_future(&ctx, async move { Some(err_json) });
+                }
+                let requested = if ms.is_finite() && ms > 0.0 {
+                    (ms as u64).min(MAX_TIMEOUT_MS)
+                } else {
+                    0
+                };
+                if requested == 0 {
+                    return Promise::wrap_future(&ctx, async move { Some("null".to_string()) });
+                }
+                let (deadline_ms, eval_cancel) = {
+                    let s = st.borrow();
+                    (s.deadline_epoch_ms, s.eval_cancel.clone())
+                };
+                let guard = InFlightGuard::enter(&in_flight, &idle);
+                let intr = intr.clone();
+                let (tx, rx) = oneshot::channel::<Option<String>>();
+
+                handle.spawn(async move {
+                    let out = tokio::select! {
+                        biased;
+                        _ = eval_cancel.notified() => None,
+                        _ = wait_for_abort(&intr) => {
+                            Some(host_err_json("aborted", "automation aborted during sleep"))
+                        }
+                        _ = wait_for_deadline(deadline_ms, &intr) => {
+                            Some(host_err_json("timeout", "repl execution timed out during sleep"))
+                        }
+                        _ = tokio::time::sleep(Duration::from_millis(requested)) => {
+                            Some("null".to_string())
+                        }
+                    };
+                    let _ = tx.send(out);
+                });
+
+                Promise::wrap_future(&ctx, async move {
+                    let _guard = guard;
+                    rx.await.ok().flatten()
+                })
+            },
+        )
+        .map_err(|e| AutomationError::ComputerUse(format!("bind __bifrost_sleep_async: {e}")))?;
+        globals
+            .set("__bifrost_sleep_async", func)
+            .map_err(|e| AutomationError::ComputerUse(format!("set __bifrost_sleep_async: {e}")))?;
     }
 
     // __bifrost_log(level, msg)
@@ -777,6 +1117,34 @@ struct JsEvalFailure {
     is_syntax_error: bool,
 }
 
+impl JsEvalFailure {
+    fn plain(message: impl Into<String>) -> Self {
+        Self {
+            kind: None,
+            error_code: None,
+            hint: None,
+            details: None,
+            stack: None,
+            message: message.into(),
+            is_syntax_error: false,
+        }
+    }
+
+    fn aborted() -> Self {
+        Self {
+            kind: Some("aborted".to_string()),
+            ..Self::plain("automation aborted")
+        }
+    }
+
+    fn timed_out() -> Self {
+        Self {
+            kind: Some("timeout".to_string()),
+            ..Self::plain("repl execution timed out")
+        }
+    }
+}
+
 fn attach_repl_diag_details(
     base: Option<Value>,
     stack: Option<&str>,
@@ -810,10 +1178,8 @@ fn attach_repl_diag_details(
     Some(Value::Object(map))
 }
 
-fn execute_eval_in_context(
-    context: &Context,
-    eval_state: &Rc<RefCell<EvalContextState>>,
-    interrupt: &Arc<InterruptControl>,
+async fn execute_eval_in_context(
+    worker: &ReplWorkerRuntime,
     abort_switch: &AbortSwitch,
     req: &ReplEvalRequest,
 ) -> Result<ReplEvalOutcome> {
@@ -821,9 +1187,10 @@ fn execute_eval_in_context(
 
     let started = Instant::now();
     let deadline_ms = now_epoch_ms().saturating_add(req.timeout_ms);
+    let eval_cancel = Arc::new(EvalCancellation::new());
 
     {
-        let mut st = eval_state.borrow_mut();
+        let mut st = worker.eval_state.borrow_mut();
         st.computer_scope = req.computer_scope;
         st.browser_scope = req.browser_scope;
         st.default_endpoint = req.default_endpoint.clone();
@@ -832,14 +1199,56 @@ fn execute_eval_in_context(
         st.images.clear();
         st.dropped_images = 0;
         st.deadline_epoch_ms = deadline_ms;
+        st.eval_cancel = eval_cancel.clone();
     }
 
-    interrupt.arm(deadline_ms);
-    let eval_res = context.with(|ctx| eval_user_code(&ctx, &req.code));
-    interrupt.disarm();
+    worker.interrupt.arm(deadline_ms);
+
+    let code = req.code.clone();
+    let in_flight = worker.in_flight_async.clone();
+    let idle_notify = worker.idle_notify.clone();
+    let interrupt = worker.interrupt.clone();
+    let cancel_for_eval = eval_cancel.clone();
+
+    let raw_res = worker
+        .context
+        .async_with(async move |ctx| {
+            eval_user_code(
+                &ctx,
+                &code,
+                &in_flight,
+                &idle_notify,
+                &interrupt,
+                &cancel_for_eval,
+                deadline_ms,
+            )
+            .await
+        })
+        .await;
+
+    // Cancel any leftover async host calls (e.g. losing branches of Promise.race or
+    // timed-out awaits) and drain settled wrapper futures cleanly before the next turn.
+    eval_cancel.cancel();
+    worker.interrupt.disarm();
+    let _ = tokio::time::timeout(
+        Duration::from_millis(IDLE_DRAIN_TIMEOUT_MS),
+        worker.runtime.idle(),
+    )
+    .await;
+
+    let eval_res: JsEvalResult<Value> = match raw_res {
+        Ok(res) => res,
+        Err(job_err) => {
+            let failure = worker
+                .context
+                .with(|ctx| job_error_to_failure(&ctx, job_err))
+                .await;
+            Err(Box::new(failure))
+        }
+    };
 
     let (logs, dropped_logs, mut images, dropped_images) = {
-        let mut st = eval_state.borrow_mut();
+        let mut st = worker.eval_state.borrow_mut();
         st.deadline_epoch_ms = 0;
         (
             std::mem::take(&mut st.logs),
@@ -850,7 +1259,7 @@ fn execute_eval_in_context(
     };
     let duration_ms = started.elapsed().as_millis() as u64;
 
-    if interrupt.aborted.load(Ordering::SeqCst) || abort_switch.is_aborted() {
+    if worker.interrupt.aborted.load(Ordering::SeqCst) || abort_switch.is_aborted() {
         let reason = abort_switch
             .status()
             .reason
@@ -868,7 +1277,7 @@ fn execute_eval_in_context(
         ));
     }
 
-    if interrupt.timed_out.load(Ordering::SeqCst) {
+    if worker.interrupt.timed_out.load(Ordering::SeqCst) {
         return Err(AutomationError::coded(
             "REPL_TIMEOUT",
             "timeout",
@@ -905,7 +1314,15 @@ fn execute_eval_in_context(
 
 type JsEvalResult<T> = std::result::Result<T, Box<JsEvalFailure>>;
 
-fn eval_user_code<'js>(ctx: &Ctx<'js>, code: &str) -> JsEvalResult<Value> {
+async fn eval_user_code<'js>(
+    ctx: &Ctx<'js>,
+    code: &str,
+    in_flight_async: &Arc<AtomicUsize>,
+    idle_notify: &Arc<Notify>,
+    interrupt: &Arc<InterruptControl>,
+    eval_cancel: &Arc<EvalCancellation>,
+    deadline_ms: u64,
+) -> JsEvalResult<Value> {
     let prepared = rewrite_top_level_lexical_declarations(code);
     let mut sync_opts = EvalOptions::default();
     sync_opts.strict = false;
@@ -914,7 +1331,18 @@ fn eval_user_code<'js>(ctx: &Ctx<'js>, code: &str) -> JsEvalResult<Value> {
         ctx.eval_with_options(prepared.as_str(), sync_opts);
 
     let final_val = match first_attempt {
-        Ok(val) => resolve_maybe_promise(ctx, val)?,
+        Ok(val) => {
+            resolve_maybe_promise(
+                ctx,
+                val,
+                in_flight_async,
+                idle_notify,
+                interrupt,
+                eval_cancel,
+                deadline_ms,
+            )
+            .await?
+        }
         Err(QjsError::Exception) => {
             let failure = extract_js_exception(ctx).unwrap_or(JsEvalFailure {
                 kind: None,
@@ -926,8 +1354,17 @@ fn eval_user_code<'js>(ctx: &Ctx<'js>, code: &str) -> JsEvalResult<Value> {
                 is_syntax_error: false,
             });
             if failure.is_syntax_error && code_contains_await(&prepared) {
-                eval_top_level_await(ctx, &prepared)
-                    .map_err(|f| Box::new(annotate_redeclaration_hint(*f)))?
+                eval_top_level_await(
+                    ctx,
+                    &prepared,
+                    in_flight_async,
+                    idle_notify,
+                    interrupt,
+                    eval_cancel,
+                    deadline_ms,
+                )
+                .await
+                .map_err(|f| Box::new(annotate_redeclaration_hint(*f)))?
             } else {
                 return Err(Box::new(annotate_redeclaration_hint(failure)));
             }
@@ -962,7 +1399,15 @@ fn annotate_redeclaration_hint(mut failure: JsEvalFailure) -> JsEvalFailure {
     failure
 }
 
-fn eval_top_level_await<'js>(ctx: &Ctx<'js>, code: &str) -> JsEvalResult<JsValue<'js>> {
+async fn eval_top_level_await<'js>(
+    ctx: &Ctx<'js>,
+    code: &str,
+    in_flight_async: &Arc<AtomicUsize>,
+    idle_notify: &Arc<Notify>,
+    interrupt: &Arc<InterruptControl>,
+    eval_cancel: &Arc<EvalCancellation>,
+    deadline_ms: u64,
+) -> JsEvalResult<JsValue<'js>> {
     let mut async_opts = EvalOptions::default();
     async_opts.strict = false;
     async_opts.promise = true;
@@ -971,32 +1416,150 @@ fn eval_top_level_await<'js>(ctx: &Ctx<'js>, code: &str) -> JsEvalResult<JsValue
         .eval_with_options(code, async_opts)
         .map_err(|e| Box::new(qjs_err_to_failure(ctx, e)))?;
 
-    let resolved: JsValue<'js> = promise
-        .finish()
-        .map_err(|e| Box::new(qjs_err_to_failure(ctx, e)))?;
+    let resolved = await_promise(
+        ctx,
+        promise,
+        in_flight_async,
+        idle_notify,
+        interrupt,
+        eval_cancel,
+        deadline_ms,
+    )
+    .await?;
 
     // QuickJS JS_EVAL_FLAG_ASYNC resolves global scripts to `{ value: <completion> }`.
-    if let Some(obj) = resolved.as_object() {
-        if obj.contains_key("value").unwrap_or(false) {
-            if let Ok(inner) = obj.get::<_, JsValue<'js>>("value") {
-                return resolve_maybe_promise(ctx, inner);
+    let unwrapped = resolved
+        .as_object()
+        .filter(|obj| obj.contains_key("value").unwrap_or(false))
+        .and_then(|obj| obj.get::<_, JsValue<'js>>("value").ok())
+        .unwrap_or(resolved);
+
+    resolve_maybe_promise(
+        ctx,
+        unwrapped,
+        in_flight_async,
+        idle_notify,
+        interrupt,
+        eval_cancel,
+        deadline_ms,
+    )
+    .await
+}
+
+fn drain_js_jobs<'js>(ctx: &Ctx<'js>) -> JsEvalResult<()> {
+    ctx.drain_jobs()
+        .map_err(|job_err| Box::new(job_error_to_failure(ctx, job_err)))
+}
+
+async fn resolve_maybe_promise<'js>(
+    ctx: &Ctx<'js>,
+    val: JsValue<'js>,
+    in_flight_async: &Arc<AtomicUsize>,
+    idle_notify: &Arc<Notify>,
+    interrupt: &Arc<InterruptControl>,
+    eval_cancel: &Arc<EvalCancellation>,
+    deadline_ms: u64,
+) -> JsEvalResult<JsValue<'js>> {
+    if let Some(promise) = val.as_promise().cloned() {
+        return await_promise(
+            ctx,
+            promise,
+            in_flight_async,
+            idle_notify,
+            interrupt,
+            eval_cancel,
+            deadline_ms,
+        )
+        .await;
+    }
+
+    drain_js_jobs(ctx)?;
+    Ok(val)
+}
+
+async fn await_promise<'js>(
+    ctx: &Ctx<'js>,
+    promise: Promise<'js>,
+    in_flight_async: &Arc<AtomicUsize>,
+    idle_notify: &Arc<Notify>,
+    interrupt: &Arc<InterruptControl>,
+    eval_cancel: &Arc<EvalCancellation>,
+    deadline_ms: u64,
+) -> JsEvalResult<JsValue<'js>> {
+    drain_js_jobs(ctx)?;
+    if let Some(res) = promise.result::<JsValue<'js>>() {
+        return res.map_err(|e| Box::new(qjs_err_to_failure(ctx, e)));
+    }
+
+    let mut promise_fut = promise.clone().into_future::<JsValue<'js>>();
+
+    loop {
+        if interrupt.abort_switch.is_aborted() {
+            interrupt.aborted.store(true, Ordering::SeqCst);
+            eval_cancel.cancel();
+            return Err(Box::new(JsEvalFailure::aborted()));
+        }
+        if deadline_ms > 0 && now_epoch_ms() >= deadline_ms {
+            interrupt.timed_out.store(true, Ordering::SeqCst);
+            eval_cancel.cancel();
+            return Err(Box::new(JsEvalFailure::timed_out()));
+        }
+
+        // If no host async ops are in flight, yield twice to let QuickJS flush any
+        // newly-ready spawner futures and microtasks. If the promise is still pending
+        // with zero in-flight host ops, fail fast rather than hanging until timeout.
+        if in_flight_async.load(Ordering::SeqCst) == 0 {
+            for _ in 0..4 {
+                tokio::select! {
+                    biased;
+                    res = &mut promise_fut => {
+                        return res.map_err(|e| Box::new(qjs_err_to_failure(ctx, e)));
+                    }
+                    _ = tokio::task::yield_now() => {}
+                }
+                drain_js_jobs(ctx)?;
+                if in_flight_async.load(Ordering::SeqCst) > 0 {
+                    break;
+                }
+            }
+            if in_flight_async.load(Ordering::SeqCst) == 0 {
+                return Err(Box::new(qjs_err_to_failure(ctx, QjsError::WouldBlock)));
+            }
+        }
+
+        let notified = idle_notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        if in_flight_async.load(Ordering::SeqCst) == 0 {
+            continue;
+        }
+
+        tokio::select! {
+            biased;
+            res = &mut promise_fut => {
+                return res.map_err(|e| Box::new(qjs_err_to_failure(ctx, e)));
+            }
+            _ = wait_for_abort(interrupt) => {
+                eval_cancel.cancel();
+                return Err(Box::new(JsEvalFailure::aborted()));
+            }
+            _ = wait_for_deadline(deadline_ms, interrupt) => {
+                eval_cancel.cancel();
+                return Err(Box::new(JsEvalFailure::timed_out()));
+            }
+            _ = notified => {
+                // In-flight async ops hit 0; loop to drain microtasks or detect stuck promise.
             }
         }
     }
-
-    resolve_maybe_promise(ctx, resolved)
 }
 
-fn resolve_maybe_promise<'js>(ctx: &Ctx<'js>, val: JsValue<'js>) -> JsEvalResult<JsValue<'js>> {
-    if let Some(promise) = val.as_promise().cloned() {
-        let resolved: JsValue<'js> = promise
-            .finish()
-            .map_err(|e| Box::new(qjs_err_to_failure(ctx, e)))?;
-        return Ok(resolved);
-    }
-
-    while ctx.execute_pending_job() {}
-    Ok(val)
+fn job_error_to_failure(ctx: &Ctx<'_>, job_err: JobError) -> JsEvalFailure {
+    let fallback = job_err.to_string();
+    job_err
+        .into_value(ctx)
+        .map(|val| js_value_to_failure(ctx, val))
+        .unwrap_or_else(|_| JsEvalFailure::plain(fallback))
 }
 
 fn qjs_err_to_failure(ctx: &Ctx<'_>, err: QjsError) -> JsEvalFailure {
@@ -1051,6 +1614,10 @@ fn extract_js_exception(ctx: &Ctx<'_>) -> Option<JsEvalFailure> {
     if exc.is_undefined() || exc.is_null() {
         return None;
     }
+    Some(js_value_to_failure(ctx, exc))
+}
+
+fn js_value_to_failure<'js>(ctx: &Ctx<'js>, exc: JsValue<'js>) -> JsEvalFailure {
     if let Some(obj) = exc.as_object() {
         let name = obj.get::<_, String>("name").ok().unwrap_or_default();
         let msg = obj.get::<_, String>("message").ok().unwrap_or_default();
@@ -1083,7 +1650,7 @@ fn extract_js_exception(ctx: &Ctx<'_>) -> Option<JsEvalFailure> {
         } else {
             "JavaScript exception".to_string()
         };
-        return Some(JsEvalFailure {
+        return JsEvalFailure {
             kind: code,
             error_code,
             hint,
@@ -1091,13 +1658,13 @@ fn extract_js_exception(ctx: &Ctx<'_>) -> Option<JsEvalFailure> {
             stack,
             message,
             is_syntax_error,
-        });
+        };
     }
     let message = exc
         .into_string()
         .and_then(|s| s.to_string().ok())
         .unwrap_or_else(|| "JavaScript exception".to_string());
-    Some(JsEvalFailure {
+    JsEvalFailure {
         kind: None,
         error_code: None,
         hint: None,
@@ -1105,7 +1672,7 @@ fn extract_js_exception(ctx: &Ctx<'_>) -> Option<JsEvalFailure> {
         stack: None,
         message,
         is_syntax_error: false,
-    })
+    }
 }
 
 fn js_value_to_json<'js>(ctx: &Ctx<'js>, val: JsValue<'js>) -> JsEvalResult<Value> {

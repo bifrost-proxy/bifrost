@@ -12,7 +12,7 @@ dirs = { workspace = true }
 futures-util = "0.3"
 parking_lot = { workspace = true }
 reqwest = { workspace = true }
-rquickjs = { version = "0.9", features = ["futures", "macro"] }
+rquickjs = { version = "0.15", features = ["futures", "macro"] }
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
@@ -24,8 +24,6 @@ tracing = { workspace = true }
 url = { workspace = true }
 uuid = { workspace = true }
 
-[target.'cfg(any(target_arch = "arm", all(target_arch = "aarch64", target_os = "windows")))'.dependencies]
-rquickjs = { version = "0.9", features = ["futures", "macro", "bindgen"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 core-foundation = "0.10"

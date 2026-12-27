@@ -448,7 +448,7 @@ fn repl_mcp_tools_schema() -> Vec<Value> {
     build_tool_schemas(&[
         (
             "automation_repl",
-            "Execute JavaScript in a persistent Computer Use + Browser Use VM session (globals: computer.*, browser.*, sleep(), emitImage(), console.log). Works directly on local Chrome/Edge & desktop without proxy/Relay, or pass 'device' / 'target' for a paired remote device.",
+            "Execute JavaScript in a persistent async QuickJS Computer Use + Browser Use VM session (globals: computer.*, computer.async.*, browser.*, browser.async.*, sleep(), asyncSleep(), parallel(), emitImage(), console.log). Supports top-level await and concurrent multi-tab Promise.all. Works directly on local Chrome/Edge & desktop without proxy/Relay, or pass 'device' / 'target' for a paired remote device.",
             &[],
             &[
                 ("code", "string"),
