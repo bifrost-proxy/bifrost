@@ -33,6 +33,7 @@ fn shared_automation_manager_for_dir(
         return manager.clone();
     }
     let manager = Arc::new(AutomationManager::new(dir.clone(), proxy_port));
+    manager.retain_cua_helper();
     if guard.len() >= MAX_CACHED_MANAGERS {
         guard.remove(0);
     }

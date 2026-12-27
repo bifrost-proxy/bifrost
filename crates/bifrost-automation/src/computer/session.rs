@@ -30,6 +30,7 @@ impl ComputerService {
             rate_limiter: self.rate_limiter.clone(),
             cursors: self.cursors.clone(),
             approvals,
+            helper_owner: Default::default(),
             data_dir: None,
         }
     }

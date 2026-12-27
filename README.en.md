@@ -156,6 +156,8 @@ Traffic list/search defaults to newest request time first (`timestamp DESC, sequ
 
 On macOS, Computer Use marks the target window with a thin glow and a virtual pointer. When the Helper locates all three window controls, a small teal indicator appears over them. It disappears as either pointer approaches. The indicator does not start a screen sharing session.
 
+When the last host using a data directory exits, the Helper allows about 3 seconds for a restart. A standalone CLI launch with no host times out after 5 idle minutes. Pending operations get time to finish. Run `bifrost remote setup --launch-helper` to restart it. To update an older Helper, run `bifrost remote setup --install-helper --launch-helper`. macOS may ask for permission again.
+
 Hovering over a hidden tab dispatches DOM events without bringing it forward. When the result contains `status: "partial"` and `hovered.css_hover: "unsupported"`, activate that tab explicitly and hover again to open menus driven by CSS `:hover`.
 
 Dragging in a hidden tab also dispatches only DOM events. When you receive `status: "partial"` and `dragged.native_drag: "unsupported"`, check whether the page already handled the events. Activate the tab explicitly for native actions such as moving a slider or selecting text.
