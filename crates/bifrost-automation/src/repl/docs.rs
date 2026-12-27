@@ -74,7 +74,7 @@ fn browser_section(scope: AutomationScope) -> String {
     );
     if scope.allows_control() {
         out.push_str(
-            "Control: `launch(opts?)`, `openTab(url,opts?)`, `closeTab(tabId)`, `activateTab(tabId)`, `navigate(url,opts?)`, `back/forward/reload(opts?)`, `click(opts)` (`{element_index}` or `{selector}` or `{x,y}`), `hover(opts)`, `drag(opts)`, `typeText(text,opts?)`, `setValue(opts)`, `selectOption(opts)`, `uploadFile(opts)`, `pressKey(key,opts?)`, `scroll(opts)`, `handleDialog(opts)`, `waitFor(opts)`, `downloads(opts?)`, `cookies(opts)`, `storage(opts)`, `setViewport(opts)`, `claimTab/releaseTab(tabId)`, `finalizeTabs()`, `eval(expr,opts?)`, `cdp(method,params?,opts?)`, `batch(steps,opts?)`, `call(op,args)`.\n",
+            "Control: `launch(opts?)`, `openTab(url,opts?)`, `closeTab(tabId)`, `activateTab(tabId)`, `navigate(url,opts?)`, `back/forward/reload(opts?)`, `click(opts)` (`{element_index}` or `{selector}` or `{x,y}`), `hover(opts)`, `drag(opts)`, `typeText(text,opts?)`, `setValue(opts)`, `selectText({selector|element_index,text,prefix?,suffix?,selection_type?})`, `selectOption(opts)`, `uploadFile(opts)`, `pressKey(key,opts?)`, `scroll(opts)`, `handleDialog(opts)`, `waitFor(opts)`, `downloads(opts?)`, `cookies(opts)`, `storage(opts)`, `setViewport(opts)`, `claimTab/releaseTab(tabId)`, `finalizeTabs()`, `eval(expr,opts?)`, `cdp(method,params?,opts?)`, `batch(steps,opts?)`, `call(op,args)`.\n",
         );
     } else {
         out.push_str("Control methods require `browser_use=control`.\n");
@@ -309,6 +309,7 @@ pub(crate) const BOOTSTRAP_JS: &str = r#"
     hover: function (opts) { return browserCall('hover', opts || {}); },
     drag: function (opts) { return browserCall('drag', opts || {}); },
     typeText: function (text, opts) { return browserCall('type_text', strOrObj(text, 'text', opts)); },
+    selectText: function (opts) { return browserCall('select_text', opts || {}); },
     setValue: function (opts) { return browserCall('set_value', opts || {}); },
     selectOption: function (opts) { return browserCall('select_option', opts || {}); },
     uploadFile: function (opts) { return browserCall('upload_file', opts || {}); },

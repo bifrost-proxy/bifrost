@@ -561,6 +561,11 @@ pub fn build_browser_remote_args(
             "type_text".into(),
             json!({ "text": a.text, "tab_id": a.tab_id, "element_index": a.element_index, "selector": a.selector }),
         ),
+        B::SelectText(a) => (
+            "select_text".into(),
+            json!({"element_index":a.element_index,"selector":a.selector,"text":a.text,
+                "prefix":a.prefix,"suffix":a.suffix,"selection_type":a.selection_type,"tab_id":a.tab_id}),
+        ),
         B::SetValue(a) => (
             "set_value".into(),
             json!({

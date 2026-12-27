@@ -1849,7 +1849,7 @@ mod tests {
         let (w, h) = (16usize, 12usize);
         let bpr = w * 4;
         let mut pixels = vec![0u8; bpr * h];
-        for px in pixels.chunks_exact_mut(4) {
+        for px in pixels.as_chunks_mut::<4>().0 {
             px[0] = 240; // B
             px[1] = 160; // G
             px[2] = 40; // R

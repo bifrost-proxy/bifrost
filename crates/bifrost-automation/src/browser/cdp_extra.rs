@@ -1062,14 +1062,26 @@ impl BrowserService {
         endpoint: &str,
         data_dir: &Path,
     ) -> Result<Value> {
-        let mut claimed: Vec<String> = self.claimed_tabs.write().drain().collect();
+        let mut claimed = Vec::new();
+        let mut released = Vec::new();
+        for ((_, id), origin) in self
+            .claimed_tabs
+            .write()
+            .extract_if(|(ep, _), _| ep == endpoint)
+        {
+            match origin {
+                super::TabOrigin::User => released.push(id),
+                super::TabOrigin::Temporary => claimed.push(id),
+            }
+        }
         claimed.sort();
-        for tid in &claimed {
+        released.sort();
+        for tid in claimed.iter().chain(&released) {
             self.tab_snapshots.write().remove(tid);
             self.remove_tab_sessions(endpoint, tid).await;
         }
         if claimed.is_empty() {
-            return Ok(json!({ "closed": [], "errors": [], "count": 0 }));
+            return Ok(json!({ "closed": [], "released": released, "errors": [], "count": 0 }));
         }
         if endpoint.starts_with(EXTENSION_ENDPOINT_PREFIX) {
             let client = ExtensionBridgeClient::load_from(data_dir).ok_or_else(|| {
@@ -1085,7 +1097,13 @@ impl BrowserService {
                         .filter(|id| !claimed_set.contains(id))
                         .map(|id| json!({ "tabId": id, "status": "handoff" }))
                         .collect(),
-                    Err(_) => Vec::new(),
+                    // Never finalize with an unknown keep list. Fall back to
+                    // closing only the tabs we explicitly created.
+                    Err(_) => {
+                        return self
+                            .close_temporary_tabs(endpoint, data_dir, claimed, released)
+                            .await
+                    }
                 };
                 json!({ "tabIds": numeric_ids, "keep": keep })
             } else {
@@ -1095,9 +1113,22 @@ impl BrowserService {
                 let closed = res.get("closed").cloned().unwrap_or_else(|| json!(claimed));
                 let errors = res.get("errors").cloned().unwrap_or_else(|| json!([]));
                 let count = closed.as_array().map(|a| a.len()).unwrap_or(claimed.len());
-                return Ok(json!({ "closed": closed, "errors": errors, "count": count }));
+                return Ok(
+                    json!({ "closed": closed, "released": released, "errors": errors, "count": count }),
+                );
             }
         }
+        self.close_temporary_tabs(endpoint, data_dir, claimed, released)
+            .await
+    }
+
+    async fn close_temporary_tabs(
+        &self,
+        endpoint: &str,
+        data_dir: &Path,
+        claimed: Vec<String>,
+        released: Vec<String>,
+    ) -> Result<Value> {
         let mut closed = Vec::new();
         let mut errors = Vec::new();
         for tid in claimed {
@@ -1108,6 +1139,7 @@ impl BrowserService {
         }
         Ok(json!({
             "count": closed.len(),
+            "released": released,
             "closed": closed,
             "errors": errors,
         }))

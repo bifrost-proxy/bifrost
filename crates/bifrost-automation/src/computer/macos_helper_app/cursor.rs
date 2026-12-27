@@ -3,6 +3,11 @@ use super::*;
 use crate::computer::WindowSummary;
 
 impl HelperRuntimeState {
+    pub(super) fn show(&mut self) {
+        self.revision = self.revision.wrapping_add(1);
+        self.visible = true;
+    }
+
     pub(super) fn hide(&mut self) {
         self.visible = false;
         self.dragging = false;
@@ -180,7 +185,7 @@ mod tests {
         };
         // Keyboard-only sessions have an indicator even without AX geometry.
         assert_eq!(
-            send("type_text", json!({"text":"sample"})),
+            send("type_text", json!({"text":"sample","app":null})),
             Some((574., 8.))
         );
         assert_eq!(state.lock().target.as_ref().unwrap().id, 10);

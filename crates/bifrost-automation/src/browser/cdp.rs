@@ -10,7 +10,7 @@ use tokio_tungstenite::{connect_async, tungstenite::Message, MaybeTlsStream, Web
 use crate::ax::AxRect;
 pub use crate::browser::cdp_actions::parse_cdp_ax_tree;
 pub(crate) use crate::browser::cdp_dom::{
-    DEEP_ELEMENT_FROM_POINT_JS, DOM_CLICK_ELEMENT_JS, READ_SCROLL_POS_AT_POINT_JS,
+    DEEP_ELEMENT_FROM_POINT_JS, DOM_CLICK_ELEMENT_JS, READ_SCROLL_POS_AT_POINT_JS, SCROLL_CHAIN_JS,
     SCROLL_DOM_AT_POINT_JS,
 };
 pub(crate) use crate::browser::cdp_events::CdpEventStore;
@@ -399,7 +399,17 @@ impl CdpSession {
                             }
                             return Ok(parsed.get("result").cloned().unwrap_or(Value::Null));
                         }
-                        record_if_event(events, target_sid, &parsed);
+                        // A modal dialog suspends the triggering input response.
+                        // Yield to handle_dialog. The late reply has its own ID.
+                        if record_if_event(events, target_sid, &parsed)
+                            && parsed["method"] == "Page.javascriptDialogOpening"
+                        {
+                            match method {
+                                "Input.dispatchMouseEvent" | "Input.dispatchKeyEvent" => return Ok(json!({})),
+                                "Runtime.evaluate" | "Runtime.callFunctionOn" => return Err(AutomationError::BrowserCdp("JavaScript dialog opened; use handle_dialog before resuming".into())),
+                                _ => {}
+                            }
+                        }
                     }
                     *transport_broken = true;
                     Err(AutomationError::BrowserCdp(format!(
@@ -758,7 +768,7 @@ impl CdpSession {
         button: MouseButton,
         click_count: u32,
     ) -> Result<()> {
-        if Box::pin(self.ensure_visible_for_mouse_input()).await? {
+        if !Box::pin(self.is_document_hidden()).await? {
             Box::pin(self.dispatch_cdp_mouse_click(x, y, button, click_count)).await
         } else {
             Box::pin(self.dispatch_dom_click_at_point(x, y, button, click_count))
@@ -785,6 +795,9 @@ impl CdpSession {
         )
         .await?;
         for count in 1..=click_count.max(1) {
+            if self.pending_dialog().is_some() {
+                break;
+            }
             self.send_command(
                 "Input.dispatchMouseEvent",
                 json!({
@@ -796,6 +809,9 @@ impl CdpSession {
                 }),
             )
             .await?;
+            if self.pending_dialog().is_some() {
+                break;
+            }
             self.send_command(
                 "Input.dispatchMouseEvent",
                 json!({
@@ -818,31 +834,6 @@ impl CdpSession {
             Err(err) if self.transport_broken => Err(err),
             Err(_) => Ok(false),
         }
-    }
-
-    /// Ensures the target page is visible before sending compositor-backed `Input.dispatchMouseEvent`.
-    /// When a tab is backgrounded (`visibilityState === "hidden"`), calls `Page.bringToFront` once
-    /// and re-checks visibility briefly so Chromium resumes the compositor instead of stalling ~5s
-    /// and silently dropping mouse clicks. Returns `Ok(false)` if the page remains hidden (e.g.
-    /// screen locked or minimized browser window) so callers can use a DOM event fallback.
-    pub(crate) async fn ensure_visible_for_mouse_input(&mut self) -> Result<bool> {
-        if !self.is_document_hidden().await? {
-            return Ok(true);
-        }
-        if let Err(err) = self.send_command("Page.bringToFront", json!({})).await {
-            if self.transport_broken {
-                return Err(err);
-            }
-        }
-        for attempt in 0..3 {
-            if !self.is_document_hidden().await? {
-                return Ok(true);
-            }
-            if attempt < 2 {
-                tokio::time::sleep(Duration::from_millis(40)).await;
-            }
-        }
-        Ok(false)
     }
 
     pub(crate) async fn dispatch_dom_click_at_point(
@@ -899,6 +890,9 @@ impl CdpSession {
         }
         self.send_command("Input.dispatchKeyEvent", down_params)
             .await?;
+        if self.pending_dialog().is_some() {
+            return Ok(());
+        }
         self.send_command(
             "Input.dispatchKeyEvent",
             json!({
@@ -926,7 +920,7 @@ impl CdpSession {
         let sdx = if delta_x.is_finite() { delta_x } else { 0.0 };
         let sdy = if delta_y.is_finite() { delta_y } else { 0.0 };
         let expr = format!(
-            "(() => {{ {DEEP_ELEMENT_FROM_POINT_JS} return ({SCROLL_DOM_AT_POINT_JS})({sx}, {sy}, {sdx}, {sdy}); }})()"
+            "(() => {{ {DEEP_ELEMENT_FROM_POINT_JS} {SCROLL_CHAIN_JS} return ({SCROLL_DOM_AT_POINT_JS})({sx}, {sy}, {sdx}, {sdy}); }})()"
         );
         self.eval_js(&expr).await?;
         Ok(())
@@ -936,7 +930,7 @@ impl CdpSession {
         let sx = if x.is_finite() { x } else { 0.0 };
         let sy = if y.is_finite() { y } else { 0.0 };
         let expr = format!(
-            "(() => {{ {DEEP_ELEMENT_FROM_POINT_JS} return ({READ_SCROLL_POS_AT_POINT_JS})({sx}, {sy}); }})()"
+            "(() => {{ {DEEP_ELEMENT_FROM_POINT_JS} {SCROLL_CHAIN_JS} return ({READ_SCROLL_POS_AT_POINT_JS})({sx}, {sy}); }})()"
         );
         let val = self.eval_js(&expr).await.ok()?;
         val.get("scroll_pos_x").and_then(Value::as_f64)?;
@@ -956,9 +950,14 @@ impl CdpSession {
         delta_x: f64,
         delta_y: f64,
     ) -> Result<Value> {
+        fn moved(before: &Value, after: &Value) -> bool {
+            ["chain_x", "chain_y", "scroll_pos_x", "scroll_pos_y"]
+                .iter()
+                .any(|&key| before[key] != after[key])
+        }
         let before = self.read_scroll_metrics_at_point(x, y).await;
         let mut method = "cdp_wheel";
-        if self.is_extension_transport() {
+        if self.is_extension_transport() || self.is_document_hidden().await? {
             self.scroll_dom_at_point(x, y, delta_x, delta_y).await?;
             method = "dom_fallback";
         } else {
@@ -973,15 +972,18 @@ impl CdpSession {
                 }),
             )
             .await?;
-            // Headless Chrome (--headless=new) can silently drop compositor `mouseWheel` events
-            // with 0px delta; fall back to DOM `scrollBy` when the scroll position did not change.
+            // The compositor acknowledges input before the next paint. An
+            // immediate fallback applies the delta twice on a responsive tab.
             if let Some(ref b) = before {
-                let bx = b["scroll_pos_x"].as_f64().unwrap_or(0.0);
-                let by = b["scroll_pos_y"].as_f64().unwrap_or(0.0);
-                if let Some(after_wheel) = self.read_scroll_metrics_at_point(x, y).await {
-                    let ax = after_wheel["scroll_pos_x"].as_f64().unwrap_or(0.0);
-                    let ay = after_wheel["scroll_pos_y"].as_f64().unwrap_or(0.0);
-                    if (ax - bx).abs() < 0.5 && (ay - by).abs() < 0.5 {
+                for attempt in 0..4 {
+                    tokio::time::sleep(Duration::from_millis(24)).await;
+                    let Some(a) = self.read_scroll_metrics_at_point(x, y).await else {
+                        break;
+                    };
+                    if moved(b, &a) {
+                        break;
+                    }
+                    if attempt == 3 {
                         self.scroll_dom_at_point(x, y, delta_x, delta_y).await?;
                         method = "dom_fallback";
                     }
@@ -1008,9 +1010,7 @@ impl CdpSession {
                 scrolled["at_bottom"] = json!(at_bottom);
             }
             if let Some(ref b) = before {
-                let bx = b["scroll_pos_x"].as_f64().unwrap_or(0.0);
-                let by = b["scroll_pos_y"].as_f64().unwrap_or(0.0);
-                scrolled["moved"] = json!((sx - bx).abs() >= 0.5 || (sy - by).abs() >= 0.5);
+                scrolled["moved"] = json!(moved(b, a));
             }
         }
         Ok(scrolled)

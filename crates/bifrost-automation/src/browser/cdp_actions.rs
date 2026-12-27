@@ -172,7 +172,7 @@ pub(crate) async fn dispatch_tab_command(
             .await?;
             let click_count = opt_u64(args, "click_count", 1).clamp(1, 3) as u32;
             let force = opt_bool(args, "force", false);
-            let method = Box::pin(session.click_target(
+            let click = Box::pin(session.click_target(
                 indices.element.as_ref(),
                 selector,
                 x,
@@ -181,7 +181,14 @@ pub(crate) async fn dispatch_tab_command(
                 click_count,
                 force,
             ))
-            .await?;
+            .await;
+            let method = match click {
+                Ok(method) => method,
+                Err(_) if session.pending_dialog().is_some() => {
+                    return Ok(json!({"tab_id":tab_id,"pending_dialog":session.pending_dialog()}))
+                }
+                Err(err) => return Err(err),
+            };
             let _ = session.drain_events(Duration::from_millis(10)).await;
             let mut clicked = json!({
                 "x": x,
@@ -293,6 +300,30 @@ pub(crate) async fn dispatch_tab_command(
             }
             Ok(out)
         }
+        "select_text" => {
+            let text = require_str(args, op, "text")?;
+            let mode = args["selection_type"].as_str().unwrap_or("select");
+            if text.is_empty()
+                || indices.element.is_some() == selector.is_some()
+                || !matches!(mode, "select" | "cursor_before" | "cursor_after")
+            {
+                return Err(AutomationError::InvalidArgument(
+                    "select_text requires one selector or element_index, nonempty text and selection_type select, cursor_before or cursor_after".into()));
+            }
+            maybe_wait_actionable(session, indices.element.as_ref(), selector, args).await?;
+            let (sid, _) = session.oopif_context(indices.element.as_ref());
+            let options = json!({"text":text,"mode":mode,"prefix":args["prefix"].as_str().unwrap_or_default(),
+                "suffix":args["suffix"].as_str().unwrap_or_default()});
+            let detail = session
+                .select_text_in_session(
+                    indices.element.as_ref().map(|e| e.backend_node_id),
+                    selector,
+                    options,
+                    sid.as_deref(),
+                )
+                .await?;
+            Ok(json!({"tab_id":tab_id,"selection_type":mode,"detail":detail}))
+        }
         "set_value" => {
             let value = require_str(args, "set_value", "value")?;
             if indices.element.is_none() && selector.is_none() {
@@ -399,11 +430,10 @@ pub(crate) async fn dispatch_tab_command(
             session.press_key(&chord).await?;
             let _ = session.drain_events(Duration::from_millis(10)).await;
             let mut out = json!({ "tab_id": tab_id, "pressed": key });
-            if let Some(focused) = session.read_focused_element_preview().await {
-                out["focused"] = focused;
-            }
             if let Some(dlg) = session.pending_dialog() {
                 out["pending_dialog"] = json!(dlg);
+            } else if let Some(focused) = session.read_focused_element_preview().await {
+                out["focused"] = focused;
             }
             Ok(out)
         }
@@ -958,7 +988,7 @@ impl CdpSession {
                 Err(err) => return Err(err),
             }
         }
-        if self.ensure_visible_for_mouse_input().await? {
+        if !self.is_document_hidden().await? {
             self.dispatch_cdp_mouse_click(x, y, button, click_count)
                 .await?;
             return Ok("cdp_input");
@@ -1069,7 +1099,7 @@ impl CdpSession {
     }
 
     pub(crate) async fn hover_point_with_method(&mut self, x: f64, y: f64) -> Result<&'static str> {
-        if self.ensure_visible_for_mouse_input().await? {
+        if !self.is_document_hidden().await? {
             self.send_command(
                 "Input.dispatchMouseEvent",
                 json!({ "type": "mouseMoved", "x": x, "y": y }),
@@ -1129,7 +1159,7 @@ impl CdpSession {
         steps: u32,
         duration_ms: u64,
     ) -> Result<&'static str> {
-        if self.ensure_visible_for_mouse_input().await? {
+        if !self.is_document_hidden().await? {
             let clamped_steps = steps.clamp(1, 100);
             let step_delay_ms = duration_ms.min(10_000) / u64::from(clamped_steps);
             self.send_command(
@@ -1217,9 +1247,10 @@ impl CdpSession {
         if let Some(text) = prompt_text {
             params["promptText"] = json!(text);
         }
+        let pending = self.pending_dialog().cloned();
         self.send_command("Page.handleJavaScriptDialog", params)
             .await?;
-        let handled = self.take_pending_dialog();
+        let handled = self.take_pending_dialog().or(pending);
         Ok(json!({ "accepted": accept, "prompt_text": prompt_text, "dialog": handled }))
     }
 }

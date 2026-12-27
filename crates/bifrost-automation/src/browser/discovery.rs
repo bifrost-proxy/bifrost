@@ -176,6 +176,10 @@ pub fn build_managed_launch_args(
     if headless {
         args.push("--headless=new".to_string());
         args.push("--disable-gpu".to_string());
+        // A locked macOS session can stop the display clock. Headless Chrome
+        // otherwise waits indefinitely for a frame on input and screenshots.
+        #[cfg(target_os = "macos")]
+        args.push("--disable-frame-rate-limit".to_string());
     }
     args.push(initial_url.unwrap_or("about:blank").to_string());
     args
@@ -831,6 +835,14 @@ mod tests {
         assert!(args.contains(&"--remote-debugging-port=9333".to_string()));
         assert!(args.contains(&"--proxy-server=http://127.0.0.1:9900".to_string()));
         assert!(args.contains(&"--headless=new".to_string()));
+        assert_eq!(
+            args.iter().any(|arg| arg == "--disable-frame-rate-limit"),
+            cfg!(target_os = "macos")
+        );
+        let visible = build_managed_launch_args(9333, Path::new("test"), None, false, None);
+        assert!(!visible
+            .iter()
+            .any(|arg| arg == "--disable-frame-rate-limit"));
         assert_eq!(args.last().map(String::as_str), Some("https://example.com"));
 
         assert_eq!(

@@ -264,7 +264,8 @@ pub(super) fn handle_helper_rpc_request(
         }
         "overlay.show" => {
             abort.mark_takeover_active(15_000);
-            state.lock().visible = true;
+            let mut guard = state.lock();
+            guard.show();
             HelperRpcResponse::ok(json!({ "visible": true }))
         }
         "overlay.hide" => {
@@ -277,7 +278,7 @@ pub(super) fn handle_helper_rpc_request(
             if let Some((x, y)) = extract_xy(&req.params) {
                 abort.mark_takeover_active(15_000);
                 let mut guard = state.lock();
-                guard.visible = true;
+                guard.show();
                 guard.dragging = false;
                 guard.cursor_target = Some((x, y));
                 if guard.cursor_current.is_none() {
@@ -300,7 +301,7 @@ pub(super) fn handle_helper_rpc_request(
                     .to_string();
                 abort.mark_takeover_active(15_000);
                 let mut guard = state.lock();
-                guard.visible = true;
+                guard.show();
                 guard.dragging = false;
                 guard.cursor_target = Some((x, y));
                 if guard.cursor_current.is_none() {
@@ -323,7 +324,7 @@ pub(super) fn handle_helper_rpc_request(
             if let Some((x, y)) = extract_xy(&req.params) {
                 abort.mark_takeover_active(15_000);
                 let mut guard = state.lock();
-                guard.visible = true;
+                guard.show();
                 guard.dragging = true;
                 guard.cursor_target = Some((x, y));
                 if guard.cursor_current.is_none() {
@@ -375,8 +376,8 @@ pub(super) fn handle_helper_rpc_request(
             // front window for feedback only, never to change input routing.
             let marker = target.or_else(|| {
                 if !cursor::keyboard_input(op)
-                    || args.get("app").is_some()
-                    || args.get("bundle_id").is_some()
+                    || crate::computer::opt_str(&args, "app").is_some()
+                    || crate::computer::opt_str(&args, "bundle_id").is_some()
                 {
                     return None;
                 }
@@ -391,13 +392,6 @@ pub(super) fn handle_helper_rpc_request(
                     windows.iter().any(|w| w.pid as i32 == pid && w.id == id)
                 });
             }
-            if !matches!(op, "status" | "abort" | "apps" | "windows") {
-                abort.mark_takeover_active(15_000);
-                let mut guard = state.lock();
-                guard.visible = true;
-                guard.track_window(marker.map(window_target::frame));
-            }
-
             let mut scoped;
             let computer = if let Some(snapshot) = req.params.get("approvals") {
                 let Ok(decisions) = serde_json::from_value(snapshot.clone()) else {
@@ -416,6 +410,19 @@ pub(super) fn handle_helper_rpc_request(
             } else {
                 computer.as_ref()
             };
+            // Only retire feedback started by this request. A delayed failure
+            // must not hide a newer request's window, even for the same target.
+            let started = if !matches!(op, "status" | "abort" | "apps" | "windows") {
+                let mut guard = state.lock();
+                let frame = marker.map(window_target::frame);
+                let new_marker = !guard.visible || guard.target != frame;
+                guard.show();
+                guard.track_window(frame);
+                abort.mark_takeover_active(15_000);
+                new_marker.then_some(guard.revision)
+            } else {
+                None
+            };
             match window_target::with_destination(destination, || {
                 computer.execute_command(op, &args, AutomationScope::Control, &cfg)
             }) {
@@ -423,7 +430,18 @@ pub(super) fn handle_helper_rpc_request(
                     cursor::after_input(state, computer, marker, op, &args, &val);
                     HelperRpcResponse::ok(val)
                 }
-                Err(err) => HelperRpcResponse::err(encode_helper_error(&err)),
+                Err(err) => {
+                    if let Some(revision) = started {
+                        let mut guard = state.lock();
+                        if guard.revision == revision
+                            && crate::policy::computer_action_tier(op)
+                                == crate::policy::ActionTier::Control
+                        {
+                            guard.hide();
+                        }
+                    }
+                    HelperRpcResponse::err(encode_helper_error(&err))
+                }
             }
         }
         "inputs.release" => {
@@ -469,6 +487,21 @@ mod tests {
         let state = Arc::new(Mutex::new(HelperRuntimeState::new()));
         let mut cfg = AutomationConfig::default();
         cfg.computer_use.settle_ms = 0;
+        let rejected = handle_helper_rpc_request(
+            HelperRpcRequest {
+                token: "test".into(),
+                method: "cua.execute".into(),
+                params: json!({"op":"hover","args":{"app":"Notes"},"config":cfg}),
+            },
+            "test",
+            &state,
+            &computer,
+            &abort,
+            dir.path(),
+            None,
+        );
+        assert!(!rejected.ok);
+        assert!(!state.lock().visible);
         let send = |op: &str, args: Value, expected: (f64, f64)| {
             // Simulate independent physical mouse activity between every RPC.
             *backend.cursor.write() = (80.0, 50.0);

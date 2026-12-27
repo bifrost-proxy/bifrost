@@ -9,6 +9,10 @@ use crate::config::{AutomationError, Result};
 const MODERN_SET_VALUE_JS: &str = r#"function(v) {
   const el = this;
   if (!el) throw new Error('target element is null');
+  if (el.disabled || el.readOnly || el.matches(':disabled,[aria-readonly=true],[aria-disabled=true]'))
+    throw new Error('target is disabled or read-only');
+  if (!el.isContentEditable && !el.matches('textarea,select,input:not([type=file],[type=checkbox],[type=radio],[type=button],[type=submit],[type=reset],[type=image],[type=hidden])'))
+    throw new Error('target is not editable');
   const doc = el.ownerDocument || document;
   const win = (doc && doc.defaultView) || window;
   if (typeof el.scrollIntoView === 'function') el.scrollIntoView({ block: 'center', inline: 'center' });
@@ -30,7 +34,7 @@ const MODERN_SET_VALUE_JS: &str = r#"function(v) {
   if (tag === 'SELECT') {
     const opts = Array.from(el.options || []);
     const m = opts.find(o => o.value === v) || opts.find(o => (o.textContent || '').trim() === v);
-    if (!m) throw new Error('no matching <option> for value: ' + v);
+    if (!m || m.matches(':disabled')) throw new Error('no enabled matching option');
     el.value = m.value;
     el.dispatchEvent(new (win.Event || Event)('input', { bubbles: true, composed: true }));
     el.dispatchEvent(new (win.Event || Event)('change', { bubbles: true, composed: true }));
@@ -42,6 +46,51 @@ const MODERN_SET_VALUE_JS: &str = r#"function(v) {
   el.dispatchEvent(new (win.Event || Event)('input', { bubbles: true, composed: true }));
   el.dispatchEvent(new (win.Event || Event)('change', { bubbles: true, composed: true }));
   return { kind: tag === 'TEXTAREA' ? 'textarea' : tag === 'INPUT' ? 'input' : 'generic', value: el.value };
+}"#;
+
+// All offsets stay in the browser's native UTF-16 units, including astral
+// characters. Never return text from the control to the caller.
+const SELECT_TEXT_JS: &str = r#"function({text,prefix,suffix,mode}) {
+  const el = this, doc = el.ownerDocument;
+  const rich = el.isContentEditable;
+  if (el.matches(':disabled,[readonly],[aria-readonly=true],[aria-disabled=true]') ||
+      (!rich && (!el.matches('input,textarea') || el.type === 'password' || el.selectionStart == null)))
+    throw new Error('target must be an editable non-password text field');
+  const value = rich ? el.textContent : el.value;
+  const needle = prefix + text + suffix;
+  const index = value.indexOf(needle);
+  if (index < 0) throw new Error('text not found in target');
+  if (value.indexOf(needle, index+1) >= 0) throw new Error('ambiguous text, specify prefix or suffix');
+  const pos = index + prefix.length;
+  const start = mode === 'cursor_after' ? pos + text.length : pos;
+  const end = mode === 'cursor_before' ? pos : pos + text.length;
+  el.focus();
+  if (!el.isConnected || el.getRootNode().activeElement !== el ||
+      (rich ? el.textContent : el.value) !== value)
+    throw new Error('target changed while focusing');
+  if (!rich) {
+    el.setSelectionRange(start,end);
+  } else {
+    const walker = doc.createTreeWalker(el, doc.defaultView.NodeFilter.SHOW_TEXT);
+    const range = doc.createRange();
+    let offset = 0, found = false;
+    for (let node=walker.nextNode(); node; node=walker.nextNode()) {
+      const next = offset + node.length;
+      if (!found && start <= next) {
+        range.setStart(node,start-offset);
+        found = true;
+      }
+      if (end <= next) {
+        range.setEnd(node,end-offset);
+        const selection = doc.getSelection();
+        selection.removeAllRanges();
+        selection.addRange(range);
+        break;
+      }
+      offset = next;
+    }
+  }
+  return {start,end};
 }"#;
 
 const SELECT_OPTION_JS: &str = r#"function(value, label, index) {
@@ -57,6 +106,7 @@ const SELECT_OPTION_JS: &str = r#"function(value, label, index) {
   else if (index !== null && index !== undefined && index >= 0 && index < opts.length) idx = index;
   if (idx < 0 || idx >= opts.length) throw new Error('no matching <option> found in <select>');
   const m = opts[idx];
+  if (el.matches(':disabled,[aria-disabled=true]') || m.matches(':disabled')) throw new Error('disabled option');
   el.selectedIndex = idx;
   el.value = m.value;
   el.dispatchEvent(new Event('input', { bubbles: true, composed: true }));
@@ -94,6 +144,37 @@ impl CdpSession {
 
     pub async fn set_selector_value(&mut self, selector: &str, value: &str) -> Result<Value> {
         self.set_element_value(None, Some(selector), value).await
+    }
+
+    pub(crate) async fn select_text_in_session(
+        &mut self,
+        backend: Option<i64>,
+        selector: Option<&str>,
+        options: Value,
+        sid: Option<&str>,
+    ) -> Result<Value> {
+        let id = self
+            .resolve_target_object_id_in_session(backend, selector, sid)
+            .await?;
+        let res = self
+            .send_scoped_command(
+                sid,
+                "Runtime.callFunctionOn",
+                json!({
+                    "objectId":id, "functionDeclaration": SELECT_TEXT_JS,
+                    "arguments":[{"value":options}], "returnByValue":true
+                }),
+            )
+            .await?;
+        if let Some(exc) = res.get("exceptionDetails") {
+            return Err(crate::browser::cdp_observability::format_cdp_js_exception(
+                "select_text failed",
+                exc,
+            ));
+        }
+        res.pointer("/result/value")
+            .cloned()
+            .ok_or_else(|| AutomationError::BrowserCdp("missing selection result".into()))
     }
 
     pub async fn set_element_value(

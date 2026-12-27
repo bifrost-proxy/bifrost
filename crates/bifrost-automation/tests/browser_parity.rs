@@ -1,0 +1,199 @@
+//! Set BIFROST_TEST_CHROMIUM to a full Chrome / Chromium binary to run.
+//! Uses an ephemeral profile and loopback site, never attaches to a user tab.
+use bifrost_automation::{
+    browser::{discovery::build_managed_launch_args, BrowserService},
+    config::AutomationConfig,
+    policy::{AbortSwitch, AutomationScope},
+};
+use serde_json::{json, Value};
+use std::{
+    process::{Child, Command, Stdio},
+    time::Duration,
+};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::TcpListener,
+};
+
+struct Browser(Child);
+impl Drop for Browser {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+#[tokio::test]
+async fn chromium_background_input_dialog_and_tab_ownership() {
+    let Some(binary) = std::env::var_os("BIFROST_TEST_CHROMIUM") else {
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let mut buf = [0; 4096];
+                if stream.read(&mut buf).await.unwrap_or(0) == 0 {
+                    return;
+                }
+                let _ = stream
+                    .write_all(
+                        br#"HTTP/1.0 200 OK
+Content-Type: text/html; charset=utf-8
+Connection: close
+
+<!doctype html><title>Parity</title>
+<input id="field"><input readonly id="locked" value="fixed">
+<button id="count" onclick="this.textContent=1+Number(this.textContent)">0</button>
+<button id="ask" onclick="this.textContent=prompt('Name')">Name</button>
+<div contenteditable id="rich">prefix <b>word</b> suffix</div>
+<iframe id="frame" style="position:absolute;top:190px;left:0;height:90px" srcdoc="<body>small</body>"></iframe>
+<div style="height:1600px"></div>"#,
+                    )
+                    .await;
+            });
+        }
+    });
+    let profile = dir.path().join("chrome");
+    let mut browser = Browser(
+        Command::new(binary)
+            .args(["--disable-sync", "--disable-extensions"])
+            .args(build_managed_launch_args(0, &profile, None, true, None))
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    let mut cfg = AutomationConfig::default();
+    cfg.browser_use.cdp_endpoint = Some(
+        tokio::time::timeout(Duration::from_secs(12), async {
+            loop {
+                assert!(
+                    browser.0.try_wait().unwrap().is_none(),
+                    "Chromium exited early"
+                );
+                if let Some(port) = std::fs::read_to_string(profile.join("DevToolsActivePort"))
+                    .ok()
+                    .and_then(|s| s.lines().next()?.parse::<u16>().ok())
+                {
+                    break format!("http://127.0.0.1:{port}");
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("DevToolsActivePort"),
+    );
+    let svc = BrowserService::new(AbortSwitch::new());
+    let run = |op: &'static str, args: Value| {
+        let (svc, cfg, dir) = (&svc, &cfg, dir.path());
+        async move {
+            svc.execute_command(op, &args, AutomationScope::Control, cfg, dir, None)
+                .await
+        }
+    };
+    let tabs = run("tabs", json!({})).await.unwrap();
+    let id = tabs["tabs"][0]["id"].as_str().unwrap();
+    let action = |op, mut args: Value| {
+        args["tab_id"] = json!(id);
+        run(op, args)
+    };
+    let read = |js: &'static str| async move {
+        action("eval", json!({"expression":js})).await.unwrap()["result"].clone()
+    };
+    action("navigate", json!({"url":url})).await.unwrap();
+    action("claim_tab", json!({})).await.unwrap();
+    for selector in ["#locked", "#count"] {
+        assert!(
+            action("set_value", json!({"selector":selector,"value":"bad"}))
+                .await
+                .is_err()
+        );
+    }
+    assert_eq!(read("locked.value").await, "fixed");
+    action(
+        "set_value",
+        json!({"selector":"#field","value":"甲 CUA 乙 CUA 丙"}),
+    )
+    .await
+    .unwrap();
+    assert!(
+        action("select_text", json!({"selector":"#field","text":"CUA"}))
+            .await
+            .is_err()
+    );
+    action(
+        "select_text",
+        json!({"selector":"#field","text":"CUA","prefix":"乙 ","suffix":" 丙"}),
+    )
+    .await
+    .unwrap();
+    action("type_text", json!({"text":"✅"})).await.unwrap();
+    assert_eq!(read("field.value").await, "甲 CUA 乙 ✅ 丙");
+    action(
+        "select_text",
+        json!({"selector":"#rich","text":"word","selection_type":"cursor_after"}),
+    )
+    .await
+    .unwrap();
+    action("type_text", json!({"text":"!"})).await.unwrap();
+    assert_eq!(read("rich.textContent").await, "prefix word! suffix");
+    let click = action("click", json!({"selector":"#ask"}));
+    let result = tokio::time::timeout(Duration::from_secs(4), click)
+        .await
+        .expect("click blocked by dialog")
+        .unwrap();
+    assert_eq!(result["pending_dialog"]["message"], "Name");
+    tokio::time::timeout(Duration::from_secs(3), async {
+        let modal = action("state", json!({"include_screenshot":true}))
+            .await
+            .unwrap();
+        assert_eq!(modal["pending_dialog"]["message"], "Name");
+        assert!(action("click", json!({"selector":"#count"})).await.is_err());
+    })
+    .await
+    .expect("pending dialog blocked observation or further input");
+    action(
+        "handle_dialog",
+        json!({"accept":true,"prompt_text":"accepted"}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(read("ask.innerText").await, "accepted");
+    let wheel = json!({"x":50,"y":210,"direction":"down","amount":100});
+    action("scroll", wheel.clone()).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert_eq!(read("scrollY").await, 100);
+    read("scrollTo(0,0)").await;
+    let temp = run("open_tab", json!({"url":url})).await.unwrap();
+    run("activate_tab", json!({"tab_id":temp["id"]}))
+        .await
+        .unwrap();
+    assert_eq!(read("document.visibilityState").await, "hidden");
+    for op in ["hover", "click"] {
+        action(op, json!({"selector":"#count"})).await.unwrap();
+        assert_eq!(read("document.visibilityState").await, "hidden");
+    }
+    assert_eq!(read("count.innerText").await, "1");
+    read("frame.contentDocument.body.style.height='800px'").await;
+    let result = action("scroll", wheel.clone()).await.unwrap();
+    assert_eq!(result["scrolled"]["moved"], true);
+    assert_eq!(
+        read("[frame.contentWindow.scrollY, scrollY]").await,
+        json!([100, 0])
+    );
+    read("frame.contentDocument.body.style.height='auto'").await;
+    action("scroll", wheel).await.unwrap();
+    assert_eq!(
+        read("[scrollY,document.visibilityState]").await,
+        json!([100, "hidden"])
+    );
+    let shot = action("screenshot", json!({})).await.unwrap();
+    assert!(shot["data_base64"].as_str().unwrap().len() > 100);
+    assert_eq!(read("document.visibilityState").await, "hidden");
+    let fin = run("finalize_tabs", json!({})).await.unwrap();
+    assert_eq!(fin["closed"], json!([temp["id"]]));
+    assert_eq!(fin["released"], json!([id]));
+    assert_eq!(read("field.value").await, "甲 CUA 乙 ✅ 丙");
+}

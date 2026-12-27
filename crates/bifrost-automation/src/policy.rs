@@ -560,8 +560,8 @@ pub fn enforce_origin_capability(cfg: &BrowserUseConfig, target_url: &str, op: &
         "downloads" => rule.allow_download,
         "cdp" => rule.allow_raw_cdp,
         "cookies" | "storage" => rule.allow_cookies,
-        "click" | "hover" | "drag" | "type_text" | "set_value" | "select_option" | "press_key"
-        | "scroll" | "handle_dialog" | "eval" => rule.allow_write,
+        "click" | "hover" | "drag" | "type_text" | "select_text" | "set_value"
+        | "select_option" | "press_key" | "scroll" | "handle_dialog" | "eval" => rule.allow_write,
         _ => true,
     };
     if !allowed {
@@ -674,6 +674,7 @@ mod tests {
         assert_eq!(computer_action_tier("screenshot"), ActionTier::Observe);
         assert_eq!(computer_action_tier("click"), ActionTier::Control);
         assert_eq!(browser_action_tier("tabs"), ActionTier::Observe);
+        assert_eq!(browser_action_tier("select_text"), ActionTier::Control);
         assert_eq!(browser_action_tier("state"), ActionTier::Observe);
         assert_eq!(browser_action_tier("navigate"), ActionTier::Control);
 
@@ -966,6 +967,7 @@ mod tests {
             "drag",
             "type_text",
             "set_value",
+            "select_text",
             "select_option",
             "press_key",
             "scroll",

@@ -373,6 +373,7 @@ struct ClickRipple {
 
 #[derive(Debug)]
 struct HelperRuntimeState {
+    revision: u64,
     target: Option<DisplayBounds>,
     visible: bool,
     cursor_target: Option<(f64, f64)>,
@@ -387,6 +388,7 @@ struct HelperRuntimeState {
 impl HelperRuntimeState {
     fn new() -> Self {
         Self {
+            revision: 0,
             target: None,
             visible: false,
             cursor_target: None,

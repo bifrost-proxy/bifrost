@@ -712,6 +712,28 @@ pub struct BrowserTypeTextArgs {
 }
 
 #[derive(Args, Clone, Debug)]
+pub struct BrowserSelectTextArgs {
+    #[arg(
+        long,
+        required_unless_present = "selector",
+        conflicts_with = "selector"
+    )]
+    pub element_index: Option<usize>,
+    #[arg(long)]
+    pub selector: Option<String>,
+    #[arg(long)]
+    pub text: String,
+    #[arg(long)]
+    pub prefix: Option<String>,
+    #[arg(long)]
+    pub suffix: Option<String>,
+    #[arg(long, value_parser=["select","cursor_before","cursor_after"])]
+    pub selection_type: Option<String>,
+    #[arg(long)]
+    pub tab_id: Option<String>,
+}
+
+#[derive(Args, Clone, Debug)]
 pub struct BrowserSetValueArgs {
     #[arg(long, required_unless_present = "selector")]
     pub element_index: Option<usize>,
@@ -1029,7 +1051,7 @@ pub enum RemoteBrowserAction {
     ClaimTab { tab_id: String },
     /// Release a previously claimed browser tab
     ReleaseTab { tab_id: String },
-    /// Close or release all tabs claimed by the current automation session
+    /// Close temporary tabs and release claimed user tabs without closing them
     FinalizeTabs,
     /// Open a new browser tab
     OpenTab {
@@ -1078,6 +1100,8 @@ pub enum RemoteBrowserAction {
     TypeText(Box<BrowserTypeTextArgs>),
     /// Replace the value of an editable element by AX index or CSS selector
     SetValue(Box<BrowserSetValueArgs>),
+    /// Select an unambiguous text match or place the caret beside it in an editable field
+    SelectText(Box<BrowserSelectTextArgs>),
     /// Move the pointer over an element index, CSS selector, or coordinate
     Hover(Box<BrowserHoverArgs>),
     /// Drag from a source element/selector/coordinate to a destination
