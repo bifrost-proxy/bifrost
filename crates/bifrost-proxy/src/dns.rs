@@ -1004,16 +1004,19 @@ mod private_reservation_tests {
         let dns = DnsResolver::new(false)
             .with_private_policies(center.clone())
             .with_timeout(Duration::from_secs(2));
+        // RFC 6761 forbids forwarding .invalid queries; use absolute
+        // synthetic names under example.com with only our loopback resolver.
         let first = dns
-            .resolve("first.invalid", &servers)
+            .resolve("first.mesh-fixture.example.com.", &servers)
             .await
             .unwrap()
             .unwrap();
         assert!(is_private_overlay_host(&first.to_string()));
+        assert!(hits.load(Ordering::SeqCst) > 0, "fixture was not queried");
         center.reserve_private_network_namespace().unwrap();
         let before = hits.load(Ordering::SeqCst);
         let error = dns
-            .resolve("fresh-alias.invalid", &servers)
+            .resolve("fresh-alias.mesh-fixture.example.com.", &servers)
             .await
             .unwrap_err();
         assert!(error.to_string().contains("private overlay"), "{error}");
