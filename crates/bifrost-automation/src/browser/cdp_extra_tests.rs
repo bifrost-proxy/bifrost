@@ -1057,6 +1057,10 @@ async fn click_handles_background_tab_activation_and_hidden_tab_dom_fallback() {
                                     "hidden"
                                 };
                                 json!({ "id": id, "result": { "result": { "value": state } } })
+                            } else if expr.contains("new view.MouseEvent('mousemove'") {
+                                assert!(expr.contains("deepElementFromPoint(document,"));
+                                assert!(expr.contains("clientX: hit.x, clientY: hit.y"));
+                                json!({ "id": id, "result": { "result": { "value": m.load(Ordering::SeqCst) != 2 } } })
                             } else if expr.contains("deepElementFromPoint") {
                                 if m.load(Ordering::SeqCst) == 2 {
                                     json!({
@@ -1252,6 +1256,20 @@ async fn click_handles_background_tab_activation_and_hidden_tab_dom_fallback() {
         .await
         .unwrap_err();
     assert!(err.to_string().contains("visibilityState='hidden'"));
+    let hover_err = svc
+        .execute_command(
+            "hover",
+            &json!({"x":5.0,"y":5.0}),
+            AutomationScope::Control,
+            &cfg,
+            dir.path(),
+            None,
+        )
+        .await
+        .unwrap_err();
+    assert!(hover_err
+        .to_string()
+        .contains("DOM hover fallback found no element"));
 
     let sel_err = svc
         .execute_command(

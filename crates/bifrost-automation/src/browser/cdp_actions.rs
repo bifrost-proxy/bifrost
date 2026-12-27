@@ -1111,15 +1111,18 @@ impl CdpSession {
         let sy = if y.is_finite() { y } else { 0.0 };
         let expr = format!(
             "(() => {{\
-                const el = document.elementFromPoint ? document.elementFromPoint({sx}, {sy}) : null;\
-                if (!el) return false;\
-                const init = {{ bubbles: true, cancelable: true, composed: true, view: window, clientX: {sx}, clientY: {sy} }};\
-                if (typeof PointerEvent === 'function') {{\
-                    el.dispatchEvent(new PointerEvent('pointerover', Object.assign({{ pointerId: 1, pointerType: 'mouse', isPrimary: true }}, init)));\
-                    el.dispatchEvent(new PointerEvent('pointermove', Object.assign({{ pointerId: 1, pointerType: 'mouse', isPrimary: true }}, init)));\
+                {DEEP_ELEMENT_FROM_POINT_JS}\
+                const hit = deepElementFromPoint(document, {sx}, {sy});\
+                if (!hit) return false;\
+                const el = hit.el, view = el.ownerDocument.defaultView;\
+                const init = {{ bubbles: true, cancelable: true, composed: true, view, clientX: hit.x, clientY: hit.y }};\
+                if (typeof view.PointerEvent === 'function') {{\
+                    const pointer = {{ ...init, pointerId: 1, pointerType: 'mouse', isPrimary: true }};\
+                    el.dispatchEvent(new view.PointerEvent('pointerover', pointer));\
+                    el.dispatchEvent(new view.PointerEvent('pointermove', pointer));\
                 }}\
-                el.dispatchEvent(new MouseEvent('mouseover', init));\
-                el.dispatchEvent(new MouseEvent('mousemove', init));\
+                el.dispatchEvent(new view.MouseEvent('mouseover', init));\
+                el.dispatchEvent(new view.MouseEvent('mousemove', init));\
                 return true;\
             }})()"
         );

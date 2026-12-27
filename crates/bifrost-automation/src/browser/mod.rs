@@ -1012,15 +1012,23 @@ impl BrowserService {
         let (view_snapshot, ax_text, is_diff) = {
             let mut cache = self.tab_snapshots.write();
             let prev = cache.get(&target.id).cloned();
-            if pending_dialog.is_none() {
+            // A modal prevents fresh AX capture. Keep the same page's tree
+            // visible so incremental clients retain the correct diff baseline.
+            let snapshot = if pending_dialog.is_some() {
+                prev.as_ref()
+                    .filter(|s| s.url.as_deref() == Some(&target.url))
+                    .cloned()
+                    .unwrap_or(snapshot)
+            } else {
                 cache.insert(target.id.clone(), snapshot.clone());
-            }
+                snapshot
+            };
             if let Some(q) = query.as_deref() {
                 let filtered = snapshot.filter_query(q);
                 let text = filtered.render_full();
                 (filtered, text, false)
             } else {
-                let (text, diffed) = if disable_diff {
+                let (text, diffed) = if disable_diff || pending_dialog.is_some() {
                     (snapshot.render_full(), false)
                 } else {
                     snapshot.render_diff(prev.as_ref())

@@ -139,6 +139,10 @@ Connection: close
     .unwrap();
     action("type_text", json!({"text":"!"})).await.unwrap();
     assert_eq!(read("rich.textContent").await, "prefix word! suffix");
+    let before = action("state", json!({"include_snapshot":true}))
+        .await
+        .unwrap();
+    assert!(before["element_count"].as_u64().unwrap() > 0);
     let click = action("click", json!({"selector":"#ask"}));
     let result = tokio::time::timeout(Duration::from_secs(4), click)
         .await
@@ -146,10 +150,17 @@ Connection: close
         .unwrap();
     assert_eq!(result["pending_dialog"]["message"], "Name");
     tokio::time::timeout(Duration::from_secs(3), async {
-        let modal = action("state", json!({"include_screenshot":true}))
-            .await
-            .unwrap();
+        let modal = action(
+            "state",
+            json!({"include_screenshot":true,"include_snapshot":true}),
+        )
+        .await
+        .unwrap();
         assert_eq!(modal["pending_dialog"]["message"], "Name");
+        assert_eq!(modal["is_diff"], false);
+        assert_eq!(modal["snapshot"], before["snapshot"]);
+        assert_eq!(modal["ax_text"], before["ax_text"]);
+        assert!(modal.get("screenshot").is_none());
         assert!(action("click", json!({"selector":"#count"})).await.is_err());
     })
     .await
@@ -176,6 +187,33 @@ Connection: close
         assert_eq!(read("document.visibilityState").await, "hidden");
     }
     assert_eq!(read("count.innerText").await, "1");
+    // Hover inside an open shadow root within an iframe. Verify both
+    // the event's realm and the coordinates seen by the actual descendant.
+    read(
+        r#"(() => {
+      const doc = frame.contentDocument;
+      const host = doc.body.appendChild(doc.createElement('div'));
+      host.style = 'position:fixed;inset:0';
+      const root = host.attachShadow({mode:'open'});
+      root.innerHTML = '<button style="position:fixed;inset:0">deep</button>';
+      window.moves = [];
+      for (const name of ['pointermove', 'mousemove']) {
+        root.firstChild.addEventListener(name, e => moves.push([name, e.clientX, e.clientY,
+          e.view === doc.defaultView, e instanceof doc.defaultView.MouseEvent]));
+      }
+    })()"#,
+    )
+    .await;
+    action("hover", json!({"x":50,"y":210})).await.unwrap();
+    assert_eq!(
+        read("moves").await,
+        json!([
+            ["pointermove", 48, 18, true, true],
+            ["mousemove", 48, 18, true, true]
+        ])
+    );
+    assert_eq!(read("document.visibilityState").await, "hidden");
+    read("frame.contentDocument.body.lastElementChild.remove()").await;
     read("frame.contentDocument.body.style.height='800px'").await;
     let result = action("scroll", wheel.clone()).await.unwrap();
     assert_eq!(result["scrolled"]["moved"], true);
