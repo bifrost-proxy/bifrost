@@ -890,16 +890,24 @@ test("new credential appears in private network grants and groups without a work
   await expect(page.getByTestId("accounts-credentials-panel").getByText("New WG tablet", { exact: true })).toBeVisible();
   await page.getByTestId("accounts-subtab-switch").getByText("Private Network", { exact: true }).click();
   const panel = page.getByTestId("private-network-panel");
+  const expectNewAccountOption = async (label: string) => {
+    const combo = panel.getByRole("combobox", { name: label });
+    await combo.click();
+    await expect(combo).toHaveAttribute("aria-expanded", "true");
+    // Ant Design retains the preceding dropdown during its exit transition.
+    // Wait for one active matching option before requiring visibility.
+    const option = page.locator(".ant-select-dropdown:not(.ant-select-dropdown-hidden) .ant-select-item-option-content:visible")
+      .filter({ hasText: "New WG tablet" });
+    await expect(option).toHaveCount(1);
+    await expect(option).toBeVisible();
+    await combo.press("Escape");
+    await expect(combo).toHaveAttribute("aria-expanded", "false");
+  };
   await panel.getByRole("button", { name: "Add group" }).click();
-  await panel.getByRole("combobox", { name: "Choose member devices" }).click();
-  await expect(page.locator(".ant-select-item-option-content:visible").filter({ hasText: "New WG tablet" })).toBeVisible();
-  await page.keyboard.press("Escape");
+  await expectNewAccountOption("Choose member devices");
   await panel.getByRole("button", { name: "Add grant" }).click();
-  await panel.getByRole("combobox", { name: "Source device" }).click();
-  await expect(page.locator(".ant-select-item-option-content:visible").filter({ hasText: "New WG tablet" })).toBeVisible();
-  await page.keyboard.press("Escape");
-  await panel.getByRole("combobox", { name: "Destination device" }).click();
-  await expect(page.locator(".ant-select-item-option-content:visible").filter({ hasText: "New WG tablet" })).toBeVisible();
+  await expectNewAccountOption("Source device");
+  await expectNewAccountOption("Destination device");
   expect(pageErrors).toEqual([]);
 });
 
