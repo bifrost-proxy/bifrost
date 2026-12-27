@@ -19,6 +19,7 @@ use crate::browser::cdp_dom::{
     DEEP_ELEMENT_FROM_POINT_JS, DOM_DRAG_FALLBACK_JS, VIEWPORT_RECT_DEEP_JS,
 };
 use crate::browser::cdp_extra::{dispatch_extra_tab_command, ResolvedElementRef};
+use crate::browser::cdp_forms::SelectOptionRequest;
 use crate::computer::MouseButton;
 use crate::config::{AutomationError, Result};
 use crate::keymap::parse_key_chord;
@@ -160,16 +161,22 @@ pub(crate) async fn dispatch_tab_command(
                     )));
                 }
             };
-            maybe_wait_actionable(session, indices.element.as_ref(), selector, args).await?;
-            let (x, y) = resolve_point_from_args(
-                session,
-                indices.element.as_ref(),
-                args,
-                "selector",
-                "x",
-                "y",
-            )
-            .await?;
+            let probed_point =
+                maybe_wait_actionable(session, indices.element.as_ref(), selector, args).await?;
+            let (x, y) = match probed_point {
+                Some(pt) => pt,
+                None => {
+                    resolve_point_from_args(
+                        session,
+                        indices.element.as_ref(),
+                        args,
+                        "selector",
+                        "x",
+                        "y",
+                    )
+                    .await?
+                }
+            };
             let click_count = opt_u64(args, "click_count", 1).clamp(1, 3) as u32;
             let force = opt_bool(args, "force", false);
             let click = Box::pin(session.click_target(
@@ -216,16 +223,22 @@ pub(crate) async fn dispatch_tab_command(
             Ok(out)
         }
         "hover" => {
-            maybe_wait_actionable(session, indices.element.as_ref(), selector, args).await?;
-            let (x, y) = resolve_point_from_args(
-                session,
-                indices.element.as_ref(),
-                args,
-                "selector",
-                "x",
-                "y",
-            )
-            .await?;
+            let probed_point =
+                maybe_wait_actionable(session, indices.element.as_ref(), selector, args).await?;
+            let (x, y) = match probed_point {
+                Some(pt) => pt,
+                None => {
+                    resolve_point_from_args(
+                        session,
+                        indices.element.as_ref(),
+                        args,
+                        "selector",
+                        "x",
+                        "y",
+                    )
+                    .await?
+                }
+            };
             let method = Box::pin(session.hover_point_with_method(x, y)).await?;
             // A hidden renderer can defer compositor input until activation.
             // DOM events reach handlers but cannot establish CSS :hover.
@@ -376,29 +389,79 @@ pub(crate) async fn dispatch_tab_command(
                 .get("index")
                 .and_then(Value::as_u64)
                 .map(|v| v as usize);
-            if opt_val.is_none() && opt_label.is_none() && opt_index.is_none() {
+            let values: Vec<String> = args
+                .get("values")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_string)
+                        .collect()
+                })
+                .unwrap_or_default();
+            let labels: Vec<String> = args
+                .get("labels")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_string)
+                        .collect()
+                })
+                .unwrap_or_default();
+            let indices_arg: Vec<usize> = args
+                .get("indices")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_u64)
+                        .map(|v| v as usize)
+                        .collect()
+                })
+                .unwrap_or_default();
+            let additive = opt_bool(args, "additive", false);
+            let req = SelectOptionRequest {
+                value: opt_val,
+                label: opt_label,
+                index: opt_index,
+                values,
+                labels,
+                indices: indices_arg,
+                additive,
+            };
+            if !req.has_selection() {
                 return Err(AutomationError::InvalidArgument(
-                    "select_option requires one of 'value', 'label', or 'index'".to_string(),
+                    "select_option requires one of 'value', 'label', 'index', 'values', 'labels', or 'indices'".to_string(),
                 ));
             }
-            maybe_wait_actionable(session, indices.element.as_ref(), selector, args).await?;
+            let _ =
+                maybe_wait_actionable(session, indices.element.as_ref(), selector, args).await?;
             let (oopif_sid, _) = session.oopif_context(indices.element.as_ref());
             let res = session
-                .select_option_in_session(
+                .select_options_in_session(
                     indices.element.as_ref().map(|t| t.backend_node_id),
                     selector,
-                    opt_val,
-                    opt_label,
-                    opt_index,
+                    req,
                     oopif_sid.as_deref(),
                 )
                 .await?;
-            Ok(json!({
+            let mut out = json!({
                 "tab_id": tab_id,
                 "selected_value": res["selected_value"],
                 "selected_label": res["selected_label"],
                 "selected_index": res["selected_index"],
-            }))
+            });
+            for key in [
+                "selected_values",
+                "selected_labels",
+                "selected_indices",
+                "multiple",
+            ] {
+                if let Some(v) = res.get(key) {
+                    out[key] = v.clone();
+                }
+            }
+            Ok(out)
         }
         "upload_file" => {
             let files: Vec<String> = if let Some(arr) = args.get("files").and_then(Value::as_array)
@@ -638,25 +701,36 @@ async fn maybe_wait_actionable(
     target: Option<&ResolvedElementRef>,
     selector: Option<&str>,
     args: &Value,
-) -> Result<()> {
+) -> Result<Option<(f64, f64)>> {
     if !opt_bool(args, "auto_wait", true) {
-        return Ok(());
+        return Ok(None);
     }
     if target.is_none() && selector.is_none() {
-        return Ok(());
+        return Ok(None);
     }
     let timeout_ms = opt_u64(args, "action_timeout_ms", DEFAULT_ACTION_TIMEOUT_MS);
     let force = opt_bool(args, "force", false);
-    let (oopif_sid, _) = session.oopif_context(target);
-    session
-        .ensure_actionable_with_options(
+    let (oopif_sid, offset) = session.oopif_context(target);
+    let probed = session
+        .ensure_actionable_point_with_options(
             target.map(|t| t.backend_node_id),
             selector,
             timeout_ms,
             force,
             oopif_sid.as_deref(),
         )
-        .await
+        .await?;
+    let Some((cx, cy)) = probed else {
+        return Ok(None);
+    };
+    let final_offset = match (
+        oopif_sid.as_deref(),
+        target.and_then(|t| t.oopif_target_id()),
+    ) {
+        (Some(_), Some(tid)) => session.refresh_oopif_offset(tid, false).await,
+        _ => offset,
+    };
+    Ok(Some((cx + final_offset.0, cy + final_offset.1)))
 }
 
 async fn resolve_point_from_args(
@@ -961,7 +1035,7 @@ impl CdpSession {
                 "Runtime.callFunctionOn",
                 json!({
                     "objectId": object_id,
-                    "functionDeclaration": "function() { if (typeof this.scrollIntoView === 'function') this.scrollIntoView({ block: 'center', inline: 'center' }); if (typeof this.focus === 'function') this.focus(); }",
+                    "functionDeclaration": "function() { const el = (this && this.nodeType === 3) ? this.parentElement : this; if (!el) return; if (typeof el.scrollIntoView === 'function') el.scrollIntoView({ block: 'center', inline: 'center' }); if (typeof el.focus === 'function') el.focus(); }",
                     "returnByValue": true
                 }),
             )

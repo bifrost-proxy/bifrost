@@ -56,6 +56,10 @@ fn non_empty(s: &Option<String>) -> bool {
     s.as_deref().is_some_and(|v| !v.trim().is_empty())
 }
 
+pub(crate) fn should_skip_ax_subtree(role: &str, include_menu_bar: bool) -> bool {
+    !include_menu_bar && matches!(role, "AXMenuBar" | "AXMenuBarItem")
+}
+
 pub(super) fn walk_ax(element: AXUIElementRef, depth: usize, state: &mut AxWalkState) {
     if element.is_null() {
         return;
@@ -80,6 +84,9 @@ pub(super) fn walk_ax(element: AXUIElementRef, depth: usize, state: &mut AxWalkS
     // Chromium/Edge can expose nested AXApplication proxies inside AXChildren even when their
     // underlying CF references differ; an AXApplication is only valid as the depth-0 root.
     if depth > 0 && role == "AXApplication" {
+        return;
+    }
+    if should_skip_ax_subtree(&role, state.include_menu_bar) {
         return;
     }
     let is_app_root = depth == 0 && role == "AXApplication";

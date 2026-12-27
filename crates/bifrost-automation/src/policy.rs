@@ -306,6 +306,23 @@ impl AppApprovalStore {
         candidates.iter().any(|c| denied.contains(c))
     }
 
+    pub fn is_denied(&self, app_name: Option<&str>, bundle_id: Option<&str>) -> bool {
+        let candidates = Self::normalize_candidates(app_name, bundle_id);
+        !candidates.is_empty() && self.is_any_denied(&candidates)
+    }
+
+    pub fn is_approved(&self, app_name: Option<&str>, bundle_id: Option<&str>) -> bool {
+        let candidates = Self::normalize_candidates(app_name, bundle_id);
+        if candidates.is_empty() {
+            return false;
+        }
+        let always = self.always.read();
+        let session = self.session.read();
+        candidates
+            .iter()
+            .any(|c| always.contains(c) || session.contains(c))
+    }
+
     pub fn check(
         &self,
         cfg: &ComputerUseConfig,

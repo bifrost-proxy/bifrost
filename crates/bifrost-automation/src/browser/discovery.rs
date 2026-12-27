@@ -17,10 +17,21 @@ pub struct InstalledBrowser {
 pub struct CdpVersionInfo {
     #[serde(rename = "Browser", default)]
     pub browser: String,
+    #[serde(rename = "User-Agent", default)]
+    pub user_agent: String,
     #[serde(rename = "Protocol-Version", default)]
     pub protocol_version: String,
     #[serde(rename = "webSocketDebuggerUrl", default)]
     pub ws_debugger_url: Option<String>,
+}
+
+pub fn is_headless_signature(browser: Option<&str>, user_agent: Option<&str>) -> bool {
+    browser
+        .map(|s| s.to_ascii_lowercase().contains("headless"))
+        .unwrap_or(false)
+        || user_agent
+            .map(|s| s.to_ascii_lowercase().contains("headless"))
+            .unwrap_or(false)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

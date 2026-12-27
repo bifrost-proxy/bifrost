@@ -161,6 +161,17 @@ fn resolve_primary_key(token: &str, modifiers: Modifiers) -> Result<KeyChord> {
             "comma" | "," => (",", "Comma", 188, Some(43), Some(",")),
             "slash" | "/" => ("/", "Slash", 191, Some(44), Some("/")),
             "plus" => ("+", "Equal", 187, Some(24), Some("+")),
+            "super" | "super_l" | "cmd" | "command" | "meta" | "meta_l" => {
+                ("Meta", "MetaLeft", 91, Some(55), None)
+            }
+            "super_r" | "meta_r" => ("Meta", "MetaRight", 92, Some(54), None),
+            "shift" | "shift_l" => ("Shift", "ShiftLeft", 16, Some(56), None),
+            "shift_r" => ("Shift", "ShiftRight", 16, Some(60), None),
+            "ctrl" | "control" | "control_l" => ("Control", "ControlLeft", 17, Some(59), None),
+            "control_r" => ("Control", "ControlRight", 17, Some(62), None),
+            "alt" | "option" | "alt_l" => ("Alt", "AltLeft", 18, Some(58), None),
+            "alt_r" | "option_r" => ("Alt", "AltRight", 18, Some(61), None),
+            "capslock" | "caps_lock" => ("CapsLock", "CapsLock", 20, Some(57), None),
             _ => {
                 let mut chars = token.chars();
                 if let (Some(ch), None) = (chars.next(), chars.next()) {
@@ -382,6 +393,32 @@ mod tests {
         for ch in ('a'..='z').chain('0'..='9') {
             let chord = parse_key_chord(&ch.to_string()).expect("alnum");
             assert!(chord.mac_keycode.is_some());
+        }
+    }
+
+    #[test]
+    fn parses_standalone_modifier_keys() {
+        for (raw, dom_key, dom_code, mac_kc) in [
+            ("Super", "Meta", "MetaLeft", 55),
+            ("Meta", "Meta", "MetaLeft", 55),
+            ("Command", "Meta", "MetaLeft", 55),
+            ("Super_R", "Meta", "MetaRight", 54),
+            ("Shift", "Shift", "ShiftLeft", 56),
+            ("Shift_R", "Shift", "ShiftRight", 60),
+            ("Control", "Control", "ControlLeft", 59),
+            ("Ctrl", "Control", "ControlLeft", 59),
+            ("Control_R", "Control", "ControlRight", 62),
+            ("Alt", "Alt", "AltLeft", 58),
+            ("Option", "Alt", "AltLeft", 58),
+            ("Alt_R", "Alt", "AltRight", 61),
+            ("CapsLock", "CapsLock", "CapsLock", 57),
+        ] {
+            let chord = parse_key_chord(raw).unwrap_or_else(|e| panic!("modifier {raw}: {e}"));
+            assert_eq!(chord.dom_key, dom_key);
+            assert_eq!(chord.dom_code, dom_code);
+            assert_eq!(chord.mac_keycode, Some(mac_kc));
+            assert_eq!(chord.modifiers, Modifiers::default());
+            assert!(chord.text.is_none());
         }
     }
 

@@ -136,6 +136,84 @@ pub fn parse_cdp_ax_nodes(
     parse_cdp_ax_nodes_with_stats(nodes, frame_id, max_nodes, start_index).0
 }
 
+fn normalize_ws(input: &str) -> String {
+    input.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn is_self_labeling_parent_role(role: &str) -> bool {
+    is_interactive_ax_role(role) || role.eq_ignore_ascii_case("heading")
+}
+
+fn is_static_text_leaf(node: &Value, node_by_id: &HashMap<&str, &Value>) -> bool {
+    let Some(children) = node.get("childIds").and_then(Value::as_array) else {
+        return true;
+    };
+    children.iter().filter_map(Value::as_str).all(|cid| {
+        let Some(child) = node_by_id.get(cid) else {
+            return true;
+        };
+        if child
+            .get("ignored")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+        {
+            return true;
+        }
+        matches!(
+            ax_value_str(child, "role").as_deref(),
+            Some("InlineTextBox" | "LineBreak" | "none")
+        )
+    })
+}
+
+fn is_redundant_leaf_static_text(
+    node_id: &str,
+    node: &Value,
+    name: Option<&str>,
+    parent_by_id: &HashMap<&str, &str>,
+    node_by_id: &HashMap<&str, &Value>,
+) -> bool {
+    if !is_static_text_leaf(node, node_by_id) {
+        return false;
+    }
+    let Some(st_raw) = name else {
+        return true;
+    };
+    let st_norm = normalize_ws(st_raw);
+    if st_norm.is_empty() {
+        return true;
+    }
+    let mut cur = node_id;
+    for _ in 0..5 {
+        let Some(&pid) = parent_by_id.get(cur) else {
+            break;
+        };
+        let Some(&parent) = node_by_id.get(pid) else {
+            break;
+        };
+        let ignored = parent
+            .get("ignored")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        if !ignored {
+            let prole = ax_value_str(parent, "role").unwrap_or_else(|| "generic".to_string());
+            if is_self_labeling_parent_role(&prole) {
+                if let Some(pname) = ax_value_str(parent, "name") {
+                    if normalize_ws(&pname).contains(&st_norm) {
+                        return true;
+                    }
+                }
+                return false;
+            }
+            if !matches!(prole.as_str(), "none" | "generic" | "presentation") {
+                return false;
+            }
+        }
+        cur = pid;
+    }
+    false
+}
+
 pub fn parse_cdp_ax_nodes_with_stats(
     nodes: &[Value],
     frame_id: Option<&str>,
@@ -143,6 +221,8 @@ pub fn parse_cdp_ax_nodes_with_stats(
     start_index: usize,
 ) -> (Vec<AxElement>, usize) {
     let mut depth_by_id: HashMap<String, usize> = HashMap::new();
+    let mut parent_by_id: HashMap<&str, &str> = HashMap::new();
+    let mut node_by_id: HashMap<&str, &Value> = HashMap::with_capacity(nodes.len());
     let mut seen: HashSet<String> = HashSet::new();
     if let Some(first_id) = nodes
         .first()
@@ -154,12 +234,17 @@ pub fn parse_cdp_ax_nodes_with_stats(
         let Some(node_id) = node.get("nodeId").and_then(Value::as_str) else {
             continue;
         };
+        node_by_id.entry(node_id).or_insert(node);
+        if let Some(pid) = node.get("parentId").and_then(Value::as_str) {
+            parent_by_id.entry(node_id).or_insert(pid);
+        }
         let parent_depth = *depth_by_id.get(node_id).unwrap_or(&0);
         if let Some(children) = node.get("childIds").and_then(Value::as_array) {
             for cid in children.iter().filter_map(Value::as_str) {
                 depth_by_id
                     .entry(cid.to_string())
                     .or_insert(parent_depth + 1);
+                parent_by_id.entry(cid).or_insert(node_id);
             }
         }
     }
@@ -181,17 +266,38 @@ pub fn parse_cdp_ax_nodes_with_stats(
             continue;
         }
         let role = ax_value_str(node, "role").unwrap_or_else(|| "generic".to_string());
+        if role == "InlineTextBox" {
+            continue;
+        }
         let name = ax_value_str(node, "name");
         let value = ax_value_str(node, "value");
         let placeholder =
             ax_prop_str(node, "placeholder").or_else(|| ax_value_str(node, "placeholder"));
-        let is_noise = matches!(
-            role.as_str(),
-            "none" | "generic" | "InlineTextBox" | "LineBreak"
-        ) && name.is_none()
+        let is_noise = matches!(role.as_str(), "none" | "generic" | "LineBreak")
+            && name.is_none()
             && value.is_none()
             && placeholder.is_none();
         if is_noise {
+            continue;
+        }
+        let focused = ax_prop_bool(node, "focused");
+        let disabled = ax_prop_bool(node, "disabled");
+        let selected = ax_prop_bool(node, "selected") || ax_prop_bool(node, "checked");
+        let expanded = ax_prop_opt_bool(node, "expanded");
+        if role == "StaticText"
+            && value.is_none()
+            && placeholder.is_none()
+            && !focused
+            && !selected
+            && expanded.is_none()
+            && is_redundant_leaf_static_text(
+                node_id,
+                node,
+                name.as_deref(),
+                &parent_by_id,
+                &node_by_id,
+            )
+        {
             continue;
         }
         if elements.len() >= max_nodes {
@@ -207,10 +313,10 @@ pub fn parse_cdp_ax_nodes_with_stats(
             value,
             placeholder,
             description: ax_value_str(node, "description"),
-            focused: ax_prop_bool(node, "focused"),
-            disabled: ax_prop_bool(node, "disabled"),
-            selected: ax_prop_bool(node, "selected") || ax_prop_bool(node, "checked"),
-            expanded: ax_prop_opt_bool(node, "expanded"),
+            focused,
+            disabled,
+            selected,
+            expanded,
             selected_text: ax_prop_str(node, "selectedText"),
             actions: Vec::new(),
             bounds: None,

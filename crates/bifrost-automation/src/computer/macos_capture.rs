@@ -29,8 +29,9 @@ use serde_json::Value;
 #[cfg(target_os = "macos")]
 pub(crate) use crate::computer::image_meta::default_installed_app_dirs;
 pub use crate::computer::image_meta::{
-    read_image_dimensions, scan_installed_apps_in, AppSummary, ScreenshotFormat, ScreenshotFrame,
-    ScreenshotOutput, WindowSummary,
+    compute_crop_pixel_rect, effective_screenshot_max_width, parse_capture_region,
+    read_image_dimensions, scan_installed_apps_in, AppSummary, CaptureRegion, ScreenshotFormat,
+    ScreenshotFrame, ScreenshotOutput, WindowSummary,
 };
 use crate::config::{AutomationError, ComputerUseConfig, Result};
 use crate::keymap::Modifiers;
@@ -102,6 +103,9 @@ pub struct AxQueryOptions {
     pub max_nodes: usize,
     #[serde(default)]
     pub auto_launch: bool,
+    /// When false (default), collapsed top-level AXMenuBar subtrees are skipped to cut AX bloat.
+    #[serde(default)]
+    pub include_menu_bar: bool,
 }
 
 impl Default for AxQueryOptions {
@@ -110,6 +114,7 @@ impl Default for AxQueryOptions {
             max_depth: 16,
             max_nodes: 1200,
             auto_launch: false,
+            include_menu_bar: false,
         }
     }
 }
@@ -558,6 +563,7 @@ pub(crate) mod cg {
         ) -> CGImageRef;
         pub fn CGImageGetWidth(image: CGImageRef) -> usize;
         pub fn CGImageGetHeight(image: CGImageRef) -> usize;
+        pub fn CGImageCreateWithImageInRect(image: CGImageRef, rect: CGRect) -> CGImageRef;
         pub fn CGImageRelease(image: CGImageRef);
         pub fn CGColorSpaceCreateDeviceRGB() -> CGColorSpaceRef;
         pub fn CGColorSpaceRelease(space: CGColorSpaceRef);
@@ -1390,3 +1396,84 @@ fn capture_via_screencapture(
 #[cfg(test)]
 #[path = "macos_capture_tests.rs"]
 mod tests;
+
+/// Crops an already captured `ScreenshotOutput` to `region` (in logical screen coordinates)
+/// and updates its pixel/origin/logical metadata so subsequent `image`-space clicks stay aligned.
+pub fn crop_screenshot_output(
+    mut shot: ScreenshotOutput,
+    region: CaptureRegion,
+    format: ScreenshotFormat,
+) -> Result<ScreenshotOutput> {
+    let crop = compute_crop_pixel_rect(&shot, region)?;
+    #[cfg(target_os = "macos")]
+    {
+        let raw = base64::engine::general_purpose::STANDARD
+            .decode(shot.data_base64.as_bytes())
+            .map_err(|e| {
+                AutomationError::ComputerUse(format!("decode screenshot for crop: {e}"))
+            })?;
+        let cropped_bytes = unsafe {
+            let cf_data = CFDataCreate(kCFAllocatorDefault, raw.as_ptr(), raw.len() as isize);
+            if cf_data.is_null() {
+                None
+            } else {
+                let isrc = CGImageSourceCreateWithData(cf_data, std::ptr::null());
+                CFRelease(cf_data.cast());
+                if isrc.is_null() {
+                    None
+                } else {
+                    let img = CGImageSourceCreateImageAtIndex(isrc, 0, std::ptr::null());
+                    CFRelease(isrc.cast());
+                    if img.is_null() {
+                        None
+                    } else {
+                        let sub = CGImageCreateWithImageInRect(
+                            img,
+                            CGRect::new(
+                                crop.px as f64,
+                                crop.py as f64,
+                                crop.pw as f64,
+                                crop.ph as f64,
+                            ),
+                        );
+                        CGImageRelease(img);
+                        if sub.is_null() {
+                            None
+                        } else {
+                            let encoded = encode_cgimage(sub, 0, format);
+                            CGImageRelease(sub);
+                            encoded
+                        }
+                    }
+                }
+            }
+        }
+        .ok_or_else(|| {
+            AutomationError::ComputerUse("failed to crop screenshot image via CoreGraphics".into())
+        })?;
+        shot.data_base64 = base64::engine::general_purpose::STANDARD.encode(&cropped_bytes);
+        shot.mime_type = format.mime_type().to_string();
+        shot.width = Some(crop.pw);
+        shot.height = Some(crop.ph);
+        shot.origin_x = Some(crop.origin_x);
+        shot.origin_y = Some(crop.origin_y);
+        shot.logical_width = Some(crop.logical_width);
+        shot.logical_height = Some(crop.logical_height);
+        shot.scale_x = Some(crop.pw as f64 / crop.logical_width.max(1.0));
+        shot.scale_y = Some(crop.ph as f64 / crop.logical_height.max(1.0));
+        Ok(shot)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = format;
+        shot.width = Some(crop.pw);
+        shot.height = Some(crop.ph);
+        shot.origin_x = Some(crop.origin_x);
+        shot.origin_y = Some(crop.origin_y);
+        shot.logical_width = Some(crop.logical_width);
+        shot.logical_height = Some(crop.logical_height);
+        shot.scale_x = Some(crop.pw as f64 / crop.logical_width.max(1.0));
+        shot.scale_y = Some(crop.ph as f64 / crop.logical_height.max(1.0));
+        Ok(shot)
+    }
+}

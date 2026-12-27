@@ -84,11 +84,10 @@ pub(crate) fn build_compact_browser_status(
     headless: bool,
     verbose: bool,
 ) -> Result<Value> {
-    let headless = report
-        .browser_version
-        .as_deref()
-        .is_some_and(|v| v.starts_with("HeadlessChrome/"))
-        || headless;
+    let headless = crate::browser::discovery::is_headless_signature(
+        report.browser_version.as_deref(),
+        report.user_agent.as_deref(),
+    ) || headless;
     if verbose {
         let mut val = serde_json::to_value(report)?;
         if let Some(obj) = val.as_object_mut() {

@@ -599,7 +599,7 @@ fn browser_mcp_tools_schema() -> Vec<Value> {
         ("browser_set_value", "Replace the value of an editable DOM input (including React/contenteditable) by element_index or CSS selector and dispatch input/change events.", &["value"], &[("element_index", "integer"), ("selector", "string"), ("value", "string"), ("tab_id", "string"), ("force", "boolean")], &[]),
         ("browser_hover", "Move the pointer over an element_index, CSS selector, or viewport (x, y) coordinate.", &[], &[("tab_id", "string"), ("element_index", "integer"), ("selector", "string"), ("x", "number"), ("y", "number"), ("force", "boolean")], &[]),
         ("browser_drag", "Drag from a source element/selector/coordinate to a target element/selector/coordinate.", &[], &[("tab_id", "string"), ("from_element_index", "integer"), ("from_selector", "string"), ("from_x", "number"), ("from_y", "number"), ("to_element_index", "integer"), ("to_selector", "string"), ("to_x", "number"), ("to_y", "number"), ("steps", "integer"), ("duration_ms", "integer")], &[]),
-        ("browser_select_option", "Select an option in a <select> control by value, label, or option index.", &[], &[("tab_id", "string"), ("element_index", "integer"), ("selector", "string"), ("value", "string"), ("label", "string"), ("index", "integer"), ("force", "boolean")], &[]),
+        ("browser_select_option", "Select one or more options in a <select> (including <select multiple>) by value/label/index or values/labels/indices.", &[], &[("tab_id", "string"), ("element_index", "integer"), ("selector", "string"), ("value", "string"), ("label", "string"), ("index", "integer"), ("values", "array:string"), ("labels", "array:string"), ("indices", "array:integer"), ("additive", "boolean"), ("force", "boolean")], &[]),
         ("browser_upload_file", "Attach one or more local file paths to an <input type='file'> by element_index or CSS selector.", &["files"], &[("tab_id", "string"), ("element_index", "integer"), ("selector", "string"), ("files", "array:string")], &[]),
         ("browser_handle_dialog", "Accept or dismiss an active JavaScript alert/confirm/prompt dialog.", &[], &[("tab_id", "string"), ("accept", "boolean"), ("prompt_text", "string")], &[]),
         ("browser_wait_for", "Wait for a CSS selector, text content, or network idle condition in a browser tab.", &[], &[("tab_id", "string"), ("selector", "string"), ("text", "string"), ("network_idle", "boolean"), ("timeout_ms", "integer")], &[]),
@@ -834,6 +834,15 @@ pub fn enrich_mcp_error_guidance(tool_name: &str, err: String) -> String {
     if lower.contains("screen is locked") {
         return format!(
             "{err}\nNext step: Unlock the macOS screen before running interactive Computer Use actions (read-only observe tools such as `computer_status`, `computer_apps`, `computer_windows`, `computer_state`, and `computer_screenshot` work while locked)."
+        );
+    }
+    if lower.contains("computer use.app is not running") || lower.contains("helper is not running")
+    {
+        if err.contains("bifrost remote setup --launch-helper --open") {
+            return err;
+        }
+        return format!(
+            "{err}\nNext step: Run `bifrost remote setup --launch-helper --open` (or check `bifrost remote doctor`) to start Bifrost Computer Use.app."
         );
     }
     if lower.contains("accessibility permission")

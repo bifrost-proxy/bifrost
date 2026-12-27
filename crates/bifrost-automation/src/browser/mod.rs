@@ -63,9 +63,9 @@ use crate::policy::{
 pub(crate) const EXTENSION_ENDPOINT_PREFIX: &str = "extension://";
 const SESSION_IDLE_TTL: Duration = Duration::from_secs(120);
 
-struct PooledSession {
-    session: CdpSession,
-    last_used: Instant,
+pub(crate) struct PooledSession {
+    pub(crate) session: CdpSession,
+    pub(crate) last_used: Instant,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -77,6 +77,8 @@ pub struct BrowserStatusReport {
     pub connection_mode: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub browser_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user_agent: Option<String>,
     pub open_tabs: usize,
     pub installed_browsers: Vec<InstalledBrowser>,
     pub devtools_active_ports: Vec<DevToolsActivePortInfo>,
@@ -142,18 +144,21 @@ enum TabOrigin {
 
 pub struct BrowserService {
     http: CdpHttpClient,
-    abort_switch: AbortSwitch,
+    pub(crate) abort_switch: AbortSwitch,
     managed_child: Mutex<Option<Child>>,
     pub(crate) tab_snapshots: RwLock<HashMap<String, AxSnapshot>>,
     // A claim grants control, not permission to discard an existing page.
     claimed_tabs: RwLock<HashMap<(String, String), TabOrigin>>,
     pub(crate) configured_download_dirs: RwLock<HashMap<String, String>>,
-    sessions: tokio::sync::Mutex<HashMap<String, PooledSession>>,
+    pub(crate) sessions: tokio::sync::Mutex<HashMap<String, PooledSession>>,
     /// Per-tab async locks keyed by `session_pool_key(endpoint, tab_id)`.
     /// Independent tabs acquire disjoint locks and execute CDP calls concurrently,
     /// while concurrent calls targeting the same tab serialize cleanly and reuse
     /// the pooled `CdpSession` instead of opening racing connections.
     tab_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    network_broadcasters: Mutex<
+        HashMap<String, tokio::sync::broadcast::Sender<crate::browser::cdp::NetworkResponseEvent>>,
+    >,
 }
 
 impl BrowserService {
@@ -167,10 +172,11 @@ impl BrowserService {
             configured_download_dirs: RwLock::new(HashMap::new()),
             sessions: tokio::sync::Mutex::new(HashMap::new()),
             tab_locks: Mutex::new(HashMap::new()),
+            network_broadcasters: Mutex::new(HashMap::new()),
         }
     }
 
-    fn tab_lock_for(&self, key: &str) -> Arc<tokio::sync::Mutex<()>> {
+    pub(crate) fn tab_lock_for(&self, key: &str) -> Arc<tokio::sync::Mutex<()>> {
         let mut locks = self.tab_locks.lock();
         locks
             .entry(key.to_string())
@@ -193,8 +199,25 @@ impl BrowserService {
             .collect()
     }
 
-    fn session_pool_key(endpoint: &str, tab_id: &str) -> String {
+    pub(crate) fn session_pool_key(endpoint: &str, tab_id: &str) -> String {
         format!("{endpoint}\0{tab_id}")
+    }
+
+    pub(crate) fn network_broadcaster_for(
+        &self,
+        key: &str,
+    ) -> tokio::sync::broadcast::Sender<crate::browser::cdp::NetworkResponseEvent> {
+        let mut map = self.network_broadcasters.lock();
+        map.entry(key.to_string())
+            .or_insert_with(|| tokio::sync::broadcast::channel(128).0)
+            .clone()
+    }
+
+    pub(crate) fn subscribe_network_responses(
+        &self,
+        key: &str,
+    ) -> tokio::sync::broadcast::Receiver<crate::browser::cdp::NetworkResponseEvent> {
+        self.network_broadcaster_for(key).subscribe()
     }
 
     pub(crate) fn resolve_persisted_download_dir(
@@ -225,9 +248,12 @@ impl BrowserService {
         let mut locks = self.tab_locks.lock();
         locks.remove(&key);
         locks.retain(|k, _| !k.ends_with(&suffix));
+        let mut bcast = self.network_broadcasters.lock();
+        bcast.remove(&key);
+        bcast.retain(|k, _| !k.ends_with(&suffix));
     }
 
-    async fn with_tab_session<T, F>(
+    pub(crate) async fn with_tab_session<T, F>(
         &self,
         endpoint: &str,
         target: &CdpTargetInfo,
@@ -274,6 +300,9 @@ impl BrowserService {
                 false,
             ),
         };
+        session
+            .events
+            .set_network_broadcaster(self.network_broadcaster_for(&key));
 
         match op(&mut session).await {
             Ok(val) => {
@@ -295,6 +324,9 @@ impl BrowserService {
                         let mut fresh = self
                             .connect_tab_with_options(target, data_dir, false, true)
                             .await?;
+                        fresh
+                            .events
+                            .set_network_broadcaster(self.network_broadcaster_for(&key));
                         let retry = op(&mut fresh).await;
                         if !fresh.is_broken() {
                             self.sessions.lock().await.insert(
@@ -361,6 +393,7 @@ impl BrowserService {
         let mut connected = false;
         let mut connection_mode = "disconnected".to_string();
         let mut browser_version = None;
+        let mut user_agent = None;
         let mut open_tabs = 0usize;
 
         if endpoint_override.is_none()
@@ -386,10 +419,11 @@ impl BrowserService {
 
         if !connected && (endpoint.starts_with("ws://") || endpoint.starts_with("wss://")) {
             if let Ok(mut session) = CdpSession::connect(&endpoint).await {
-                if let Ok(ver) = session.browser_version().await {
+                if let Ok((ver, ua)) = session.browser_version_info().await {
                     connected = true;
                     connection_mode = "devtools_active_port".to_string();
                     browser_version = Some(ver);
+                    user_agent = (!ua.is_empty()).then_some(ua);
                     open_tabs = session
                         .list_page_targets(&endpoint)
                         .await
@@ -402,6 +436,7 @@ impl BrowserService {
                 connected = true;
                 connection_mode = "http_cdp".to_string();
                 browser_version = Some(ver.browser);
+                user_agent = (!ver.user_agent.is_empty()).then_some(ver.user_agent);
                 open_tabs = self
                     .http
                     .list_tabs(&endpoint)
@@ -415,6 +450,7 @@ impl BrowserService {
                         connected = true;
                         connection_mode = "http_cdp".to_string();
                         browser_version = Some(ver.browser);
+                        user_agent = (!ver.user_agent.is_empty()).then_some(ver.user_agent);
                         open_tabs = self
                             .http
                             .list_tabs(&endpoint)
@@ -424,11 +460,12 @@ impl BrowserService {
                         break;
                     }
                     if let Ok(mut session) = CdpSession::connect(&port_info.ws_url).await {
-                        if let Ok(ver) = session.browser_version().await {
+                        if let Ok((ver, ua)) = session.browser_version_info().await {
                             endpoint = port_info.ws_url.clone();
                             connected = true;
                             connection_mode = "devtools_active_port".to_string();
                             browser_version = Some(ver);
+                            user_agent = (!ua.is_empty()).then_some(ua);
                             open_tabs = session
                                 .list_page_targets(&endpoint)
                                 .await
@@ -453,6 +490,7 @@ impl BrowserService {
             connected,
             connection_mode,
             browser_version,
+            user_agent,
             open_tabs,
             installed_browsers: installed,
             devtools_active_ports: active_ports,
@@ -794,6 +832,7 @@ impl BrowserService {
                         let is_claimed = claimed_set.contains(&t.id);
                         let mut val = serde_json::to_value(&t).unwrap_or_else(|_| json!({}));
                         if let Some(obj) = val.as_object_mut() {
+                            obj.insert("tab_id".to_string(), json!(t.id));
                             obj.insert("claimed".to_string(), json!(is_claimed));
                         }
                         val
@@ -814,8 +853,10 @@ impl BrowserService {
                         .write()
                         .insert((endpoint, tab.id.clone()), TabOrigin::Temporary);
                 }
+                let tab_id = tab.id.clone();
                 let mut val = serde_json::to_value(tab)?;
                 if let Some(obj) = val.as_object_mut() {
+                    obj.insert("tab_id".to_string(), json!(tab_id));
                     obj.insert("claimed".to_string(), json!(claim));
                 }
                 Ok(val)
@@ -851,6 +892,12 @@ impl BrowserService {
                 if op != "navigate" {
                     enforce_origin_policy(&config.browser_use, &target.url)?;
                     enforce_origin_capability(&config.browser_use, &target.url, op)?;
+                }
+                if op == "wait_for_response" {
+                    return Box::pin(
+                        self.exec_wait_for_response(&endpoint, &target, data_dir, args),
+                    )
+                    .await;
                 }
                 let indices = self.resolve_tab_indices(&target.id, args)?;
                 let op_owned = op.to_string();

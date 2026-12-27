@@ -25,6 +25,7 @@ impl ComputerService {
             backend: self.backend.clone(),
             abort_switch: self.abort_switch.clone(),
             last_snapshot: self.last_snapshot.clone(),
+            snapshot_baselines: self.snapshot_baselines.clone(),
             last_screenshot_frame: self.last_screenshot_frame.clone(),
             rate_limiter: self.rate_limiter.clone(),
             cursors: self.cursors.clone(),

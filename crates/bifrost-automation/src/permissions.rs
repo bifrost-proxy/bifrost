@@ -332,7 +332,19 @@ pub(crate) fn ae_status_to_permission_state(status: i32) -> PermissionState {
 }
 
 #[cfg(any(target_os = "macos", test))]
-pub(crate) fn probe_automation_permission_with<FProbe, FLaunch, FSleep>(
+const AUTOMATION_CACHE_NONE: u8 = 0;
+#[cfg(any(target_os = "macos", test))]
+const AUTOMATION_CACHE_GRANTED: u8 = 1;
+#[cfg(any(target_os = "macos", test))]
+const AUTOMATION_CACHE_DENIED: u8 = 2;
+
+#[cfg(target_os = "macos")]
+static LAST_AUTOMATION_PERMISSION: std::sync::atomic::AtomicU8 =
+    std::sync::atomic::AtomicU8::new(AUTOMATION_CACHE_NONE);
+
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn probe_automation_permission_cached_with<FProbe, FLaunch, FSleep>(
+    cache: &std::sync::atomic::AtomicU8,
     ask_user_if_needed: bool,
     mut probe: FProbe,
     mut launch_target: FLaunch,
@@ -343,22 +355,72 @@ where
     FLaunch: FnMut() -> bool,
     FSleep: FnMut(),
 {
+    use std::sync::atomic::Ordering;
     let status = probe(ask_user_if_needed);
-    if status != AE_PROC_NOT_FOUND || !ask_user_if_needed {
-        return ae_status_to_permission_state(status);
-    }
-    if !launch_target() {
-        return PermissionState::Unknown;
-    }
-    let mut retry_status = status;
-    for _ in 0..10 {
-        retry_status = probe(true);
-        if retry_status != AE_PROC_NOT_FOUND {
-            break;
+    let final_status = if status == AE_PROC_NOT_FOUND && ask_user_if_needed {
+        if !launch_target() {
+            status
+        } else {
+            let mut retry_status = status;
+            for _ in 0..10 {
+                retry_status = probe(true);
+                if retry_status != AE_PROC_NOT_FOUND {
+                    break;
+                }
+                sleep_step();
+            }
+            retry_status
         }
-        sleep_step();
+    } else {
+        status
+    };
+
+    let state = ae_status_to_permission_state(final_status);
+    match state {
+        PermissionState::Granted => {
+            cache.store(AUTOMATION_CACHE_GRANTED, Ordering::Relaxed);
+            PermissionState::Granted
+        }
+        PermissionState::Denied => {
+            cache.store(AUTOMATION_CACHE_DENIED, Ordering::Relaxed);
+            PermissionState::Denied
+        }
+        other => {
+            // macOS auto-quits idle System Events.app after ~5 minutes, causing passive
+            // `AEDeterminePermissionToAutomateTarget(..., ask=false)` to return procNotFound (-600).
+            // Retain the last definitive state observed in this process instead of flapping.
+            if final_status == AE_PROC_NOT_FOUND && !ask_user_if_needed {
+                match cache.load(Ordering::Relaxed) {
+                    AUTOMATION_CACHE_GRANTED => return PermissionState::Granted,
+                    AUTOMATION_CACHE_DENIED => return PermissionState::Denied,
+                    _ => {}
+                }
+            }
+            other
+        }
     }
-    ae_status_to_permission_state(retry_status)
+}
+
+#[cfg(test)]
+pub(crate) fn probe_automation_permission_with<FProbe, FLaunch, FSleep>(
+    ask_user_if_needed: bool,
+    probe: FProbe,
+    launch_target: FLaunch,
+    sleep_step: FSleep,
+) -> PermissionState
+where
+    FProbe: FnMut(bool) -> i32,
+    FLaunch: FnMut() -> bool,
+    FSleep: FnMut(),
+{
+    let local_cache = std::sync::atomic::AtomicU8::new(AUTOMATION_CACHE_NONE);
+    probe_automation_permission_cached_with(
+        &local_cache,
+        ask_user_if_needed,
+        probe,
+        launch_target,
+        sleep_step,
+    )
 }
 
 #[cfg(any(target_os = "macos", test))]
@@ -752,7 +814,8 @@ pub(crate) fn macos_ae_determine_permission_for_bundle(
 
 #[cfg(target_os = "macos")]
 pub fn macos_probe_automation_permission(ask_user_if_needed: bool) -> PermissionState {
-    probe_automation_permission_with(
+    probe_automation_permission_cached_with(
+        &LAST_AUTOMATION_PERMISSION,
         ask_user_if_needed,
         |ask| macos_ae_determine_permission_for_bundle(SYSTEM_EVENTS_BUNDLE_ID, ask),
         || launch_system_events_with(run_quiet_command),
@@ -767,6 +830,78 @@ pub(crate) static DRY_RUN_OPEN_LOCK: parking_lot::Mutex<()> = parking_lot::Mutex
 mod tests {
     use super::*;
     use std::path::PathBuf;
+
+    #[test]
+    fn cached_automation_probe_prevents_flapping_when_system_events_idles_out() {
+        let cache = std::sync::atomic::AtomicU8::new(AUTOMATION_CACHE_NONE);
+        // First passive probe observes Granted while System Events is running.
+        assert_eq!(
+            probe_automation_permission_cached_with(&cache, false, |_| AE_NO_ERR, || false, || {}),
+            PermissionState::Granted
+        );
+        // When System Events auto-quits, passive probe returns procNotFound (-600)
+        // and must stay Granted rather than flapping to Unknown.
+        assert_eq!(
+            probe_automation_permission_cached_with(
+                &cache,
+                false,
+                |_| AE_PROC_NOT_FOUND,
+                || false,
+                || {}
+            ),
+            PermissionState::Granted
+        );
+        // If permission is later explicitly revoked, cache updates to Denied.
+        assert_eq!(
+            probe_automation_permission_cached_with(
+                &cache,
+                false,
+                |_| AE_ERR_EVENT_NOT_PERMITTED,
+                || false,
+                || {}
+            ),
+            PermissionState::Denied
+        );
+        assert_eq!(
+            probe_automation_permission_cached_with(
+                &cache,
+                false,
+                |_| AE_PROC_NOT_FOUND,
+                || false,
+                || {}
+            ),
+            PermissionState::Denied
+        );
+        let fresh = std::sync::atomic::AtomicU8::new(AUTOMATION_CACHE_NONE);
+        assert_eq!(
+            probe_automation_permission_cached_with(
+                &fresh,
+                true,
+                |_| AE_PROC_NOT_FOUND,
+                || false,
+                || {}
+            ),
+            PermissionState::Unknown
+        );
+        let mut calls = 0;
+        assert_eq!(
+            probe_automation_permission_cached_with(
+                &fresh,
+                true,
+                |_| {
+                    calls += 1;
+                    if calls < 3 {
+                        AE_PROC_NOT_FOUND
+                    } else {
+                        AE_NO_ERR
+                    }
+                },
+                || true,
+                || {}
+            ),
+            PermissionState::Granted
+        );
+    }
 
     #[test]
     fn carrier_detection_distinguishes_app_and_cli() {

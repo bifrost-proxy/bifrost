@@ -61,6 +61,7 @@ pub(crate) struct CdpEventStore {
     pub(crate) network_failed: VecDeque<(String, String)>,
     pub(crate) load_event_seq: u64,
     pub(crate) page_load_seq: u64,
+    pub(crate) network_tx: Option<tokio::sync::broadcast::Sender<NetworkResponseEvent>>,
 }
 
 impl CdpEventStore {
@@ -309,7 +310,17 @@ impl CdpEventStore {
         self.downloads.push_back(event);
     }
 
+    pub(crate) fn set_network_broadcaster(
+        &mut self,
+        tx: tokio::sync::broadcast::Sender<NetworkResponseEvent>,
+    ) {
+        self.network_tx = Some(tx);
+    }
+
     fn push_network_response(&mut self, event: NetworkResponseEvent) {
+        if let Some(ref tx) = self.network_tx {
+            let _ = tx.send(event.clone());
+        }
         if self.network_responses.len() >= MAX_EVENT_BUFFER {
             self.network_responses.pop_front();
         }

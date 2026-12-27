@@ -111,6 +111,7 @@ fn owned_ax_ref_and_walk_ax_deduplicate_cyclic_elements() {
     let mut walk_state = AxWalkState {
         max_depth: 3,
         max_nodes: 50,
+        include_menu_bar: false,
         focused_ref: None,
         focused_index: None,
         elements: Vec::new(),
@@ -185,4 +186,149 @@ fn ax_press_falls_back_only_on_explicit_unsupported_action() {
     } else {
         assert!(hit.is_err());
     }
+}
+
+#[test]
+fn macos_modifier_helpers_and_menu_bar_pruning_behave_accurately() {
+    assert_eq!(standalone_modifier_flag(55), K_CG_EVENT_FLAG_MASK_COMMAND);
+    assert_eq!(standalone_modifier_flag(54), K_CG_EVENT_FLAG_MASK_COMMAND);
+    assert_eq!(standalone_modifier_flag(56), K_CG_EVENT_FLAG_MASK_SHIFT);
+    assert_eq!(standalone_modifier_flag(60), K_CG_EVENT_FLAG_MASK_SHIFT);
+    assert_eq!(standalone_modifier_flag(58), K_CG_EVENT_FLAG_MASK_ALTERNATE);
+    assert_eq!(standalone_modifier_flag(61), K_CG_EVENT_FLAG_MASK_ALTERNATE);
+    assert_eq!(standalone_modifier_flag(59), K_CG_EVENT_FLAG_MASK_CONTROL);
+    assert_eq!(standalone_modifier_flag(62), K_CG_EVENT_FLAG_MASK_CONTROL);
+    assert_eq!(standalone_modifier_flag(0), 0);
+
+    let all_mods = Modifiers {
+        ctrl: true,
+        alt: true,
+        shift: true,
+        meta: true,
+    };
+    assert_eq!(
+        modifier_keycodes_from_modifiers(all_mods),
+        vec![59, 58, 56, 55]
+    );
+    assert!(modifier_keycodes_from_modifiers(Modifiers::default()).is_empty());
+
+    assert!(ax_tree::should_skip_ax_subtree("AXMenuBar", false));
+    assert!(ax_tree::should_skip_ax_subtree("AXMenuBarItem", false));
+    assert!(!ax_tree::should_skip_ax_subtree("AXMenuBar", true));
+    assert!(!ax_tree::should_skip_ax_subtree("AXMenuBarItem", true));
+    assert!(!ax_tree::should_skip_ax_subtree("AXWindow", false));
+    assert!(!ax_tree::should_skip_ax_subtree("AXMenu", false));
+}
+
+#[test]
+fn plan_key_events_and_synthetic_event_stamping_prevent_sticky_modifiers_and_self_abort() {
+    // Super+s Press: keyDown with Command, keyUp with 0, then Command keyUp with 0.
+    let chord = crate::keymap::parse_key_chord("Super+s").unwrap();
+    let (down, ups) = plan_key_events(
+        chord.mac_keycode.unwrap(),
+        chord.modifiers,
+        KeyAction::Press,
+    );
+    assert_eq!(down, Some((1, true, K_CG_EVENT_FLAG_MASK_COMMAND)));
+    assert_eq!(ups, vec![(1, false, 0), (55, false, 0)]);
+
+    // Standalone key-down / key-up Super (P2-4).
+    let super_chord = crate::keymap::parse_key_chord("Super").unwrap();
+    let (d_down, d_ups) = plan_key_events(
+        super_chord.mac_keycode.unwrap(),
+        super_chord.modifiers,
+        KeyAction::Down,
+    );
+    assert_eq!(d_down, Some((55, true, K_CG_EVENT_FLAG_MASK_COMMAND)));
+    assert!(d_ups.is_empty());
+
+    let (u_down, u_ups) = plan_key_events(
+        super_chord.mac_keycode.unwrap(),
+        super_chord.modifiers,
+        KeyAction::Up,
+    );
+    assert!(u_down.is_none());
+    assert_eq!(u_ups, vec![(55, false, 0)]);
+
+    // Plain Escape Press has zero flags and no extra modifier releases.
+    let esc = crate::keymap::parse_key_chord("Escape").unwrap();
+    let (e_down, e_ups) =
+        plan_key_events(esc.mac_keycode.unwrap(), esc.modifiers, KeyAction::Press);
+    assert_eq!(e_down, Some((53, true, 0)));
+    assert_eq!(e_ups, vec![(53, false, 0)]);
+
+    // Exercise private CGEventSource + synthetic event stamping on an unposted CGEvent.
+    #[link(name = "CoreGraphics", kind = "framework")]
+    extern "C" {
+        fn CGEventGetFlags(event: CGEventRef) -> u64;
+        fn CGEventGetIntegerValueField(event: CGEventRef, field: u32) -> i64;
+    }
+    unsafe {
+        let key_ev = build_key_event(53, true, 0, Some(&[b'x' as u16]));
+        assert!(!key_ev.is_null());
+        assert_eq!(CGEventGetFlags(key_ev), 0);
+        assert_eq!(
+            CGEventGetIntegerValueField(key_ev, macos_objc::K_CG_EVENT_SOURCE_USER_DATA),
+            macos_objc::BIFROST_SYNTHETIC_EVENT_USER_DATA
+        );
+        CFRelease(key_ev.cast());
+
+        let mouse_ev = build_mouse_event(
+            K_CG_EVENT_LEFT_MOUSE_DOWN,
+            CGPoint { x: 100.0, y: 200.0 },
+            0,
+            K_CG_EVENT_FLAG_MASK_SHIFT,
+            Some(1),
+        );
+        assert!(!mouse_ev.is_null());
+        assert_eq!(CGEventGetFlags(mouse_ev), K_CG_EVENT_FLAG_MASK_SHIFT);
+        assert_eq!(
+            CGEventGetIntegerValueField(mouse_ev, macos_objc::K_CG_EVENT_SOURCE_USER_DATA),
+            macos_objc::BIFROST_SYNTHETIC_EVENT_USER_DATA
+        );
+        CFRelease(mouse_ev.cast());
+
+        let scroll_ev = build_scroll_event(1, -3, 0);
+        assert!(!scroll_ev.is_null());
+        assert_eq!(CGEventGetFlags(scroll_ev), 0);
+        assert_eq!(
+            CGEventGetIntegerValueField(scroll_ev, macos_objc::K_CG_EVENT_SOURCE_USER_DATA),
+            macos_objc::BIFROST_SYNTHETIC_EVENT_USER_DATA
+        );
+        CFRelease(scroll_ev.cast());
+    }
+}
+
+#[test]
+fn input_cleanup_guard_always_releases_modifiers_and_restores_cursor() {
+    let mut released = false;
+    let mut restored = None;
+    {
+        let _guard = InputCleanupGuard::with_hooks(
+            Some((123.0, 456.0)),
+            Modifiers {
+                meta: true,
+                ..Modifiers::default()
+            },
+            |_| released = true,
+            |x, y| restored = Some((x, y)),
+        );
+    }
+    assert!(released);
+    assert_eq!(restored, Some((123.0, 456.0)));
+
+    let mut released_none = false;
+    let mut restored_none = None;
+    {
+        let _guard = InputCleanupGuard::with_hooks(
+            Some((10.0, 20.0)),
+            Modifiers::default(),
+            |_| released_none = true,
+            |x, y| restored_none = Some((x, y)),
+        );
+    }
+    assert!(!released_none);
+    assert_eq!(restored_none, Some((10.0, 20.0)));
+
+    let _noop = input_cleanup_guard(None, Modifiers::default());
 }

@@ -265,6 +265,12 @@ enum RemoteRenderMode {
         format: OutputFormat,
         no_color: bool,
     },
+    /// Decode a base64 artifact (`data_base64`) from JSON stdout to a local file
+    /// and print the stripped JSON summary (with `saved_to` and `byte_length`).
+    Base64Output {
+        output_path: String,
+        kind: &'static str,
+    },
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -2941,6 +2947,19 @@ fn build_remote_command_checked(
         RemoteCommands::Automation(crate::cli::RemoteAutomationCommands::Computer(args)) => {
             let (op, payload) =
                 crate::commands::remote_automation::build_computer_remote_args(&args.action);
+            let render = match &args.action {
+                crate::commands::remote_automation::RemoteComputerAction::Screenshot(shot_args) => {
+                    if let Some(output_path) = shot_args.output.clone() {
+                        RemoteRenderMode::Base64Output {
+                            output_path,
+                            kind: "screenshot",
+                        }
+                    } else {
+                        RemoteRenderMode::Raw
+                    }
+                }
+                _ => RemoteRenderMode::Raw,
+            };
             Ok(BuiltRemoteCommand {
                 kind: CommandKind::ComputerUse,
                 label: format!("computer.{op}"),
@@ -2948,7 +2967,7 @@ fn build_remote_command_checked(
                 args_json: Some(payload.to_string()),
                 query: None,
                 shell_exec: None,
-                render: RemoteRenderMode::Raw,
+                render,
                 streaming_prefs: None,
             })
         }
@@ -2957,6 +2976,29 @@ fn build_remote_command_checked(
                 &args.action,
                 args.endpoint.as_deref(),
             )?;
+            let render = match &args.action {
+                crate::commands::remote_automation::RemoteBrowserAction::Screenshot(shot_args) => {
+                    if let Some(output_path) = shot_args.output.clone() {
+                        RemoteRenderMode::Base64Output {
+                            output_path,
+                            kind: "screenshot",
+                        }
+                    } else {
+                        RemoteRenderMode::Raw
+                    }
+                }
+                crate::commands::remote_automation::RemoteBrowserAction::PrintPdf(pdf_args) => {
+                    if let Some(output_path) = pdf_args.output.clone() {
+                        RemoteRenderMode::Base64Output {
+                            output_path,
+                            kind: "PDF",
+                        }
+                    } else {
+                        RemoteRenderMode::Raw
+                    }
+                }
+                _ => RemoteRenderMode::Raw,
+            };
             Ok(BuiltRemoteCommand {
                 kind: CommandKind::BrowserUse,
                 label: format!("browser.{op}"),
@@ -2964,7 +3006,7 @@ fn build_remote_command_checked(
                 args_json: Some(payload.to_string()),
                 query: None,
                 shell_exec: None,
-                render: RemoteRenderMode::Raw,
+                render,
                 streaming_prefs: None,
             })
         }
@@ -5175,14 +5217,33 @@ fn get_username() -> String {
         .unwrap_or_else(|_| "unknown".into())
 }
 
+fn render_remote_base64_output(
+    stdout: &str,
+    output_path: &str,
+    kind: &str,
+) -> bifrost_core::Result<()> {
+    let mut parsed: Value = serde_json::from_str(stdout)
+        .map_err(|e| BifrostError::Config(format!("parse remote {kind} JSON: {e}")))?;
+    crate::commands::remote_automation::write_base64_output_if_present(
+        &mut parsed,
+        output_path,
+        kind,
+    )?;
+    let rendered = serde_json::to_string_pretty(&parsed)
+        .map_err(|e| BifrostError::Config(format!("format remote {kind} JSON: {e}")))?;
+    crate::commands::remote_automation::write_stdout_line_ignoring_broken_pipe(&rendered)
+}
+
 fn print_remote_result(command: &BuiltRemoteCommand, result: &CallResult) {
     if let Some(ref stdout) = result.stdout {
         if !stdout.is_empty() {
             match &command.render {
                 RemoteRenderMode::Raw => {
-                    print!("{stdout}");
+                    use std::io::Write;
+                    let mut out = std::io::stdout().lock();
+                    let _ = out.write_all(stdout.as_bytes());
                     if !stdout.ends_with('\n') {
-                        println!();
+                        let _ = out.write_all(b"\n");
                     }
                 }
                 // Capture mode is consumed programmatically by the caller
@@ -5213,6 +5274,15 @@ fn print_remote_result(command: &BuiltRemoteCommand, result: &CallResult) {
                         eprintln!(
                             "{}",
                             format!("✗ Failed to render remote traffic detail: {}", error)
+                                .bright_red()
+                        );
+                    }
+                }
+                RemoteRenderMode::Base64Output { output_path, kind } => {
+                    if let Err(error) = render_remote_base64_output(stdout, output_path, kind) {
+                        eprintln!(
+                            "{}",
+                            format!("✗ Failed to write remote {kind} output to '{output_path}': {error}")
                                 .bright_red()
                         );
                     }
@@ -14196,5 +14266,201 @@ mod coverage_boost_v3 {
             &exit_aad,
         )
         .expect("enc grace exit")
+    }
+
+    #[test]
+    fn remote_screenshot_and_pdf_with_output_use_base64_output_render_and_write_file() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let shot_path = dir.path().join("remote_shot.png");
+        let shot_path_str = shot_path.to_string_lossy().to_string();
+
+        let comp_cmd = build_remote_command(&RemoteCommands::Automation(
+            crate::cli::RemoteAutomationCommands::Computer(Box::new(
+                crate::commands::remote_automation::RemoteComputerArgs {
+                    local: false,
+                    action: crate::commands::remote_automation::RemoteComputerAction::Screenshot(
+                        Box::new(crate::commands::remote_automation::ComputerScreenshotArgs {
+                            window_id: None,
+                            app: None,
+                            display_index: Some(1),
+                            all_displays: false,
+                            format: Some("png".into()),
+                            region: None,
+                            max_width: None,
+                            output: Some(shot_path_str.clone()),
+                        }),
+                    ),
+                },
+            )),
+        ));
+        assert!(!should_stream_remote_render(&comp_cmd.render));
+        assert!(matches!(
+            comp_cmd.render,
+            RemoteRenderMode::Base64Output {
+                kind: "screenshot",
+                ..
+            }
+        ));
+
+        let payload = serde_json::json!({
+            "mime_type": "image/png",
+            "data_base64": "iVBORw0KGgo=",
+            "width": 100,
+            "height": 80,
+        })
+        .to_string();
+        render_remote_base64_output(&payload, &shot_path_str, "screenshot")
+            .expect("write remote screenshot output");
+        assert_eq!(
+            std::fs::read(&shot_path).expect("read written screenshot"),
+            vec![0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a]
+        );
+
+        let browser_cmd = build_remote_command(&RemoteCommands::Automation(
+            crate::cli::RemoteAutomationCommands::Browser(Box::new(
+                crate::commands::remote_automation::RemoteBrowserArgs {
+                    local: false,
+                    endpoint: None,
+                    action: crate::commands::remote_automation::RemoteBrowserAction::Screenshot(
+                        Box::new(crate::commands::remote_automation::BrowserScreenshotArgs {
+                            tab_id: None,
+                            full_page: false,
+                            output: Some(shot_path_str.clone()),
+                        }),
+                    ),
+                },
+            )),
+        ));
+        assert!(matches!(
+            browser_cmd.render,
+            RemoteRenderMode::Base64Output {
+                kind: "screenshot",
+                ..
+            }
+        ));
+
+        let pdf_cmd = build_remote_command(&RemoteCommands::Automation(
+            crate::cli::RemoteAutomationCommands::Browser(Box::new(
+                crate::commands::remote_automation::RemoteBrowserArgs {
+                    local: false,
+                    endpoint: None,
+                    action: crate::commands::remote_automation::RemoteBrowserAction::PrintPdf(
+                        Box::new(crate::commands::remote_automation::BrowserPrintPdfArgs {
+                            landscape: false,
+                            no_background: false,
+                            paper_width: None,
+                            paper_height: None,
+                            output: Some(dir.path().join("page.pdf").to_string_lossy().to_string()),
+                            tab_id: None,
+                        }),
+                    ),
+                },
+            )),
+        ));
+        assert!(matches!(
+            pdf_cmd.render,
+            RemoteRenderMode::Base64Output { kind: "PDF", .. }
+        ));
+
+        let comp_raw = build_remote_command(&RemoteCommands::Automation(
+            crate::cli::RemoteAutomationCommands::Computer(Box::new(
+                crate::commands::remote_automation::RemoteComputerArgs {
+                    local: false,
+                    action: crate::commands::remote_automation::RemoteComputerAction::Screenshot(
+                        Box::new(crate::commands::remote_automation::ComputerScreenshotArgs {
+                            window_id: None,
+                            app: None,
+                            display_index: None,
+                            all_displays: false,
+                            format: None,
+                            region: None,
+                            max_width: None,
+                            output: None,
+                        }),
+                    ),
+                },
+            )),
+        ));
+        assert!(matches!(comp_raw.render, RemoteRenderMode::Raw));
+
+        let comp_status = build_remote_command(&RemoteCommands::Automation(
+            crate::cli::RemoteAutomationCommands::Computer(Box::new(
+                crate::commands::remote_automation::RemoteComputerArgs {
+                    local: false,
+                    action: crate::commands::remote_automation::RemoteComputerAction::Status {
+                        verbose: false,
+                    },
+                },
+            )),
+        ));
+        assert!(matches!(comp_status.render, RemoteRenderMode::Raw));
+
+        let browser_raw = build_remote_command(&RemoteCommands::Automation(
+            crate::cli::RemoteAutomationCommands::Browser(Box::new(
+                crate::commands::remote_automation::RemoteBrowserArgs {
+                    local: false,
+                    endpoint: None,
+                    action: crate::commands::remote_automation::RemoteBrowserAction::Screenshot(
+                        Box::new(crate::commands::remote_automation::BrowserScreenshotArgs {
+                            tab_id: None,
+                            full_page: false,
+                            output: None,
+                        }),
+                    ),
+                },
+            )),
+        ));
+        assert!(matches!(browser_raw.render, RemoteRenderMode::Raw));
+
+        let pdf_raw = build_remote_command(&RemoteCommands::Automation(
+            crate::cli::RemoteAutomationCommands::Browser(Box::new(
+                crate::commands::remote_automation::RemoteBrowserArgs {
+                    local: false,
+                    endpoint: None,
+                    action: crate::commands::remote_automation::RemoteBrowserAction::PrintPdf(
+                        Box::new(crate::commands::remote_automation::BrowserPrintPdfArgs {
+                            landscape: false,
+                            no_background: false,
+                            paper_width: None,
+                            paper_height: None,
+                            output: None,
+                            tab_id: None,
+                        }),
+                    ),
+                },
+            )),
+        ));
+        assert!(matches!(pdf_raw.render, RemoteRenderMode::Raw));
+
+        let browser_tabs = build_remote_command(&RemoteCommands::Automation(
+            crate::cli::RemoteAutomationCommands::Browser(Box::new(
+                crate::commands::remote_automation::RemoteBrowserArgs {
+                    local: false,
+                    endpoint: None,
+                    action: crate::commands::remote_automation::RemoteBrowserAction::Tabs {
+                        claimed_only: false,
+                    },
+                },
+            )),
+        ));
+        assert!(matches!(browser_tabs.render, RemoteRenderMode::Raw));
+
+        let ok_call = CallResult {
+            exit_code: 0,
+            stdout: Some(payload),
+            stderr: None,
+            duration_ms: Some(0),
+            cancelled: false,
+        };
+        print_remote_result(&comp_cmd, &ok_call);
+        let bad_call = CallResult {
+            exit_code: 0,
+            stdout: Some("not-json".to_string()),
+            stderr: None,
+            duration_ms: Some(0),
+            cancelled: false,
+        };
+        print_remote_result(&comp_cmd, &bad_call);
+        print_remote_result(&comp_raw, &bad_call);
     }
 }

@@ -959,10 +959,76 @@ impl StreamSlot {
     }
 }
 
+/// Filters `blocked_window_ids` to windows whose bounds intersect `display`, plus any
+/// blocked ID absent from `windows` (fail-closed) so blocked windows on other displays
+/// never disable warm SCK streaming on an unrelated display.
+pub(crate) fn filter_blocked_window_ids_for_display(
+    display: &DisplayBounds,
+    blocked_window_ids: &[u64],
+    windows: &[WindowSummary],
+) -> Vec<u64> {
+    let mut out = Vec::new();
+    let d_right = display.x + display.width;
+    let d_bottom = display.y + display.height;
+    for &wid in blocked_window_ids {
+        let keep = match windows.iter().find(|w| w.id == wid) {
+            Some(w) => {
+                let w_right = w.x + w.width;
+                let w_bottom = w.y + w.height;
+                w.width > 0.0
+                    && w.height > 0.0
+                    && w.x < d_right
+                    && w_right > display.x
+                    && w.y < d_bottom
+                    && w_bottom > display.y
+            }
+            // Fail-closed: keep unknown blocked IDs so we never skip exclusion on missing metadata.
+            None => true,
+        };
+        if keep && !out.contains(&wid) {
+            out.push(wid);
+        }
+    }
+    out.sort_unstable();
+    out
+}
+
+pub(crate) fn warm_stream_key_matches(
+    a: (u32, u32, u32, &[u64]),
+    b: (u32, u32, u32, &[u64]),
+) -> bool {
+    a.0 == b.0 && a.1 == b.1 && a.2 == b.2 && a.3 == b.3
+}
+
+pub(crate) fn record_and_check_warm_repeat(
+    last: &mut Option<(u32, u32, u32, Vec<u64>, Instant)>,
+    display_id: u32,
+    pixel_w: u32,
+    pixel_h: u32,
+    excluded_window_ids: &[u64],
+    now: Instant,
+) -> bool {
+    let is_repeat = last.as_ref().is_some_and(|(d, w, h, ex, ts)| {
+        warm_stream_key_matches(
+            (*d, *w, *h, ex.as_slice()),
+            (display_id, pixel_w, pixel_h, excluded_window_ids),
+        ) && now.saturating_duration_since(*ts) <= WARM_STREAM_REPEAT_WINDOW
+    });
+    *last = Some((
+        display_id,
+        pixel_w,
+        pixel_h,
+        excluded_window_ids.to_vec(),
+        now,
+    ));
+    is_repeat
+}
+
 struct ActiveWarmStream {
     display_id: u32,
     pixel_w: u32,
     pixel_h: u32,
+    excluded_window_ids: Vec<u64>,
     stream: OwnedObjcId,
     _delegate: OwnedObjcId,
     slot: Arc<StreamSlot>,
@@ -971,7 +1037,7 @@ struct ActiveWarmStream {
 
 struct WarmStreamManager {
     active: Option<ActiveWarmStream>,
-    last_single_display: Option<(u32, u32, u32, Instant)>,
+    last_single_display: Option<(u32, u32, u32, Vec<u64>, Instant)>,
     reaper_started: bool,
 }
 
@@ -1324,6 +1390,7 @@ fn try_capture_from_warm_stream(
     display_id: u32,
     pixel_w: u32,
     pixel_h: u32,
+    excluded_window_ids: &[u64],
     format: ScreenshotFormat,
 ) -> Option<SckCaptureBytes> {
     if macos_objc::is_screen_locked() {
@@ -1334,8 +1401,15 @@ fn try_capture_from_warm_stream(
     let slot = {
         let mut mgr = WARM_STREAM_MGR.lock();
         let active = mgr.active.as_mut()?;
-        if active.display_id != display_id || active.pixel_w != pixel_w || active.pixel_h != pixel_h
-        {
+        if !warm_stream_key_matches(
+            (
+                active.display_id,
+                active.pixel_w,
+                active.pixel_h,
+                active.excluded_window_ids.as_slice(),
+            ),
+            (display_id, pixel_w, pixel_h, excluded_window_ids),
+        ) {
             return None;
         }
         active.last_used_at = Instant::now();
@@ -1361,7 +1435,13 @@ fn try_capture_from_warm_stream(
     })
 }
 
-fn maybe_warm_stream_after_repeat(display_id: u32, pixel_w: u32, pixel_h: u32) {
+fn maybe_warm_stream_after_repeat(
+    display_id: u32,
+    pixel_w: u32,
+    pixel_h: u32,
+    excluded_window_ids: Vec<u64>,
+    blocked_apps: Vec<String>,
+) {
     if cfg!(test) || !load_dynamic_symbols().caps.stream_available || macos_objc::is_screen_locked()
     {
         return;
@@ -1369,22 +1449,26 @@ fn maybe_warm_stream_after_repeat(display_id: u32, pixel_w: u32, pixel_h: u32) {
     let should_start = {
         let mut mgr = WARM_STREAM_MGR.lock();
         if let Some(ref active) = mgr.active {
-            if active.display_id == display_id
-                && active.pixel_w == pixel_w
-                && active.pixel_h == pixel_h
-            {
+            if warm_stream_key_matches(
+                (
+                    active.display_id,
+                    active.pixel_w,
+                    active.pixel_h,
+                    active.excluded_window_ids.as_slice(),
+                ),
+                (display_id, pixel_w, pixel_h, excluded_window_ids.as_slice()),
+            ) {
                 return;
             }
         }
-        let now = Instant::now();
-        let is_repeat = mgr.last_single_display.is_some_and(|(d, w, h, ts)| {
-            d == display_id
-                && w == pixel_w
-                && h == pixel_h
-                && ts.elapsed() <= WARM_STREAM_REPEAT_WINDOW
-        });
-        mgr.last_single_display = Some((display_id, pixel_w, pixel_h, now));
-        is_repeat
+        record_and_check_warm_repeat(
+            &mut mgr.last_single_display,
+            display_id,
+            pixel_w,
+            pixel_h,
+            &excluded_window_ids,
+            Instant::now(),
+        )
     };
     if !should_start {
         return;
@@ -1405,10 +1489,19 @@ fn maybe_warm_stream_after_repeat(display_id: u32, pixel_w: u32, pixel_h: u32) {
                 let Some(sc_disp) = find_sc_display(content.0, display_id) else {
                     return;
                 };
-                let Some((empty_arr, _)) = build_excluded_sc_windows(content.0, &[], &[]) else {
+                let Some((excluded_arr, found_excluded)) =
+                    build_excluded_sc_windows(content.0, &excluded_window_ids, &blocked_apps)
+                else {
                     return;
                 };
-                let Some(filter) = build_display_filter(sc_disp, empty_arr.0) else {
+                // Fail-closed: only warm an SCStream if every blocked window on this display
+                // was confirmed excluded by SCContentFilter.
+                if !find_unexcluded_blocked_window_ids(&excluded_window_ids, &found_excluded)
+                    .is_empty()
+                {
+                    return;
+                }
+                let Some(filter) = build_display_filter(sc_disp, excluded_arr.0) else {
                     return;
                 };
                 let Some(cfg) = build_stream_config(pixel_w, pixel_h, false, true) else {
@@ -1425,6 +1518,7 @@ fn maybe_warm_stream_after_repeat(display_id: u32, pixel_w: u32, pixel_h: u32) {
                                 display_id,
                                 pixel_w,
                                 pixel_h,
+                                excluded_window_ids,
                                 stream,
                                 _delegate: delegate,
                                 slot,
@@ -1435,6 +1529,7 @@ fn maybe_warm_stream_after_repeat(display_id: u32, pixel_w: u32, pixel_h: u32) {
                                 display_id,
                                 pixel_w,
                                 pixel_h,
+                                excluded_window_ids,
                                 stream,
                                 _delegate: delegate,
                                 slot,
@@ -1592,10 +1687,12 @@ pub(crate) fn try_sck_display_capture(
     let (target_w, target_h) =
         compute_sck_target_pixel_size(display.width, display.height, sx, sy, max_width);
 
-    if !blocked_window_ids.is_empty() {
-        // Never serve or retain an unfiltered warm stream while any blocked window is visible.
-        invalidate_warm_stream();
-    } else if let Some(hit) = try_capture_from_warm_stream(display.id, target_w, target_h, format) {
+    let display_blocked_ids =
+        filter_blocked_window_ids_for_display(display, blocked_window_ids, windows);
+
+    if let Some(hit) =
+        try_capture_from_warm_stream(display.id, target_w, target_h, &display_blocked_ids, format)
+    {
         return Some(hit);
     }
 
@@ -1603,7 +1700,7 @@ pub(crate) fn try_sck_display_capture(
         display,
         target_w,
         target_h,
-        blocked_window_ids,
+        &display_blocked_ids,
         blocked_apps,
         windows,
     )?;
@@ -1614,8 +1711,16 @@ pub(crate) fn try_sck_display_capture(
         redact_and_encode_cgimage(cg_img.0, &rects, max_width, format)?
     };
 
-    if blocked_window_ids.is_empty() {
-        maybe_warm_stream_after_repeat(display.id, target_w, target_h);
+    if rects.is_empty() {
+        maybe_warm_stream_after_repeat(
+            display.id,
+            target_w,
+            target_h,
+            display_blocked_ids,
+            blocked_apps.to_vec(),
+        );
+    } else {
+        invalidate_warm_stream();
     }
 
     Some(SckCaptureBytes {
@@ -1899,6 +2004,114 @@ mod tests {
         }
 
         // AsyncSlot timeout & completion semantics.
+        // Display-scoped blocked-window filtering keeps intersecting & unknown IDs,
+        // while excluding sensitive windows that live exclusively on another display.
+        let disp1 = DisplayBounds {
+            id: 1,
+            index: 1,
+            x: 0.0,
+            y: 0.0,
+            width: 1920.0,
+            height: 1080.0,
+            is_main: true,
+        };
+        let disp2 = DisplayBounds {
+            id: 2,
+            index: 2,
+            x: 1920.0,
+            y: 0.0,
+            width: 1920.0,
+            height: 1080.0,
+            is_main: false,
+        };
+        let wins = vec![
+            WindowSummary {
+                id: 101,
+                app: "Passwords".into(),
+                bundle_id: Some("com.apple.Passwords".into()),
+                pid: 10,
+                title: "".into(),
+                x: 100.0,
+                y: 100.0,
+                width: 400.0,
+                height: 300.0,
+            },
+            WindowSummary {
+                id: 202,
+                app: "1Password".into(),
+                bundle_id: Some("com.1password.1password".into()),
+                pid: 11,
+                title: "".into(),
+                x: 1850.0,
+                y: 100.0,
+                width: 200.0,
+                height: 200.0,
+            },
+        ];
+        assert_eq!(
+            filter_blocked_window_ids_for_display(&disp1, &[101, 202], &wins),
+            vec![101, 202]
+        );
+        assert_eq!(
+            filter_blocked_window_ids_for_display(&disp2, &[101], &wins),
+            Vec::<u64>::new()
+        );
+        assert_eq!(
+            filter_blocked_window_ids_for_display(&disp2, &[101, 202, 999], &wins),
+            vec![202, 999]
+        );
+
+        assert!(warm_stream_key_matches(
+            (1, 1920, 1080, &[101]),
+            (1, 1920, 1080, &[101])
+        ));
+        assert!(!warm_stream_key_matches(
+            (1, 1920, 1080, &[101]),
+            (1, 1920, 1080, &[101, 202])
+        ));
+        let mut last_repeat = None;
+        let t0 = Instant::now();
+        assert!(!record_and_check_warm_repeat(
+            &mut last_repeat,
+            1,
+            1920,
+            1080,
+            &[101],
+            t0
+        ));
+        assert!(record_and_check_warm_repeat(
+            &mut last_repeat,
+            1,
+            1920,
+            1080,
+            &[101],
+            t0 + Duration::from_secs(1)
+        ));
+        assert!(!record_and_check_warm_repeat(
+            &mut last_repeat,
+            1,
+            1920,
+            1080,
+            &[],
+            t0 + Duration::from_secs(2)
+        ));
+
+        // Exercise display-scoped warm-stream lookup/miss on an unmatched display id safely.
+        let fake_disp = DisplayBounds {
+            id: u32::MAX,
+            index: 99,
+            x: 90_000.0,
+            y: 90_000.0,
+            width: 800.0,
+            height: 600.0,
+            is_main: false,
+        };
+        assert!(
+            try_capture_from_warm_stream(u32::MAX, 800, 600, &[], ScreenshotFormat::Jpeg).is_none()
+        );
+        let _ =
+            try_sck_display_capture(&fake_disp, 800, &[101], &[], &wins, ScreenshotFormat::Jpeg);
+
         let slot = AsyncSlot::<u32>::new();
         assert!(slot.wait_timeout(Duration::from_millis(5)).is_err());
         slot.complete(Ok(42));

@@ -121,6 +121,24 @@ impl AxElement {
             self.frame_id.as_deref().unwrap_or("")
         )
     }
+
+    /// Semantic state signature excluding transient 1-based `index` so inserting or removing
+    /// an early node does not mark every shifted sibling as modified and force a full fallback.
+    fn diff_state_signature(&self) -> String {
+        format!(
+            "{}|{}|{}|{}|{}|{}|{}|{:?}|{}|{}",
+            self.role,
+            self.name.as_deref().map(str::trim).unwrap_or(""),
+            self.value.as_deref().map(str::trim).unwrap_or(""),
+            self.placeholder.as_deref().map(str::trim).unwrap_or(""),
+            self.focused,
+            self.disabled,
+            self.selected,
+            self.expanded,
+            self.frame_id.as_deref().unwrap_or(""),
+            self.actions.join(","),
+        )
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -236,29 +254,34 @@ impl AxSnapshot {
             return (self.render_full(), false);
         }
 
-        let prev_map: BTreeMap<String, String> = prev
-            .elements
-            .iter()
-            .map(|e| (e.diff_key(), e.render_line()))
-            .collect();
-        let curr_map: BTreeMap<String, String> = self
-            .elements
-            .iter()
-            .map(|e| (e.diff_key(), e.render_line()))
-            .collect();
+        let build_map = |elements: &[AxElement]| -> BTreeMap<String, (String, String)> {
+            let mut counts: std::collections::HashMap<String, usize> =
+                std::collections::HashMap::new();
+            let mut map = BTreeMap::new();
+            for e in elements {
+                let base = e.diff_key();
+                let occ = counts.entry(base.clone()).or_insert(0);
+                let key = format!("{base}#{occ}");
+                *occ += 1;
+                map.insert(key, (e.diff_state_signature(), e.render_line()));
+            }
+            map
+        };
+        let prev_map = build_map(&prev.elements);
+        let curr_map = build_map(&self.elements);
 
         let mut removed = Vec::new();
         let mut added_or_changed = Vec::new();
 
-        for (k, line) in &prev_map {
+        for (k, (_, line)) in &prev_map {
             if !curr_map.contains_key(k) {
                 removed.push(format!("- {line}"));
             }
         }
-        for (k, line) in &curr_map {
+        for (k, (sig, line)) in &curr_map {
             match prev_map.get(k) {
                 None => added_or_changed.push(format!("+ {line}")),
-                Some(old_line) if old_line != line => {
+                Some((old_sig, _)) if old_sig != sig => {
                     added_or_changed.push(format!("~ {line}"));
                 }
                 _ => {}
@@ -393,6 +416,89 @@ mod tests {
         let (full, is_diff) = switched.render_diff(Some(&prev));
         assert!(!is_diff);
         assert!(full.contains("URL: https://other.example.com"));
+    }
+
+    #[test]
+    fn render_diff_ignores_pure_index_shift_when_early_node_inserted() {
+        let prev_elements: Vec<AxElement> = (1..=10)
+            .map(|i| {
+                let mut el = sample_el(i, "link", &format!("Item {i}"), None);
+                el.backend_id = Some(format!("dom-{i}"));
+                el
+            })
+            .collect();
+        let prev = AxSnapshot {
+            title: Some("Wiki".to_string()),
+            url: Some("https://en.wikipedia.org/wiki/Rust".to_string()),
+            elements: prev_elements,
+            ..Default::default()
+        };
+        let mut curr_elements = vec![{
+            let mut banner = sample_el(1, "button", "New Banner", None);
+            banner.backend_id = Some("dom-banner".to_string());
+            banner
+        }];
+        for i in 1..=10 {
+            let mut el = sample_el(i + 1, "link", &format!("Item {i}"), None);
+            el.backend_id = Some(format!("dom-{i}"));
+            curr_elements.push(el);
+        }
+        let curr = AxSnapshot {
+            title: Some("Wiki".to_string()),
+            url: Some("https://en.wikipedia.org/wiki/Rust".to_string()),
+            elements: curr_elements,
+            ..Default::default()
+        };
+
+        let (diff, is_diff) = curr.render_diff(Some(&prev));
+        assert!(is_diff, "inserting one early node must stay compact diff");
+        assert!(diff.contains("+   [1] button \"New Banner\""));
+        assert!(
+            !diff.contains("~ "),
+            "shifted unchanged elements must not be flagged as modified: {diff}"
+        );
+    }
+
+    #[test]
+    fn render_diff_handles_unnamed_duplicates_and_early_insertion() {
+        let mut base_els = Vec::new();
+        for i in 1..=12 {
+            let mut e = sample_el(i, "AXStaticText", "", Some("row"));
+            e.backend_id = None;
+            e.name = if i % 3 == 0 {
+                None
+            } else {
+                Some(format!("item-{i}"))
+            };
+            base_els.push(e);
+        }
+        let mut next_els = Vec::new();
+        let mut inserted = sample_el(1, "AXMenuButton", "已编辑", None);
+        inserted.backend_id = None;
+        next_els.push(inserted);
+        for mut e in base_els.clone() {
+            e.index += 1;
+            next_els.push(e);
+        }
+        let base_tree = AxSnapshot {
+            app: Some("TextEdit".into()),
+            title: Some("doc.txt".into()),
+            elements: base_els,
+            ..AxSnapshot::default()
+        };
+        let next_tree = AxSnapshot {
+            app: Some("TextEdit".into()),
+            title: Some("doc.txt".into()),
+            elements: next_els,
+            ..AxSnapshot::default()
+        };
+        let (shifted_diff, shifted_is_diff) = next_tree.render_diff(Some(&base_tree));
+        assert!(
+            shifted_is_diff,
+            "single early insertion should stay compact diff: {shifted_diff}"
+        );
+        assert!(shifted_diff.contains("+   [1] AXMenuButton \"已编辑\""));
+        assert!(!shifted_diff.contains("~ "));
     }
 
     #[test]
