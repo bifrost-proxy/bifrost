@@ -9,6 +9,7 @@ on:
       - "**/Cargo.toml"
       - "**/Cargo.lock"
       - ".cargo/**"
+      - ".config/**"
       - "Cross.toml"
       - "desktop/**"
       - "scripts/**"
@@ -25,6 +26,7 @@ on:
       - "**/Cargo.toml"
       - "**/Cargo.lock"
       - ".cargo/**"
+      - ".config/**"
       - "Cross.toml"
       - "desktop/**"
       - "scripts/**"
@@ -37,20 +39,21 @@ on:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
   CARGO_HTTP_MULTIPLEXING: "false"
   CARGO_HTTP_TIMEOUT: "120"
   CARGO_NET_RETRY: "10"
   RUST_BACKTRACE: 1
 
 jobs:
-  fmt:
-    name: Lockfiles, formatting and CI contracts
+  classify:
+    name: Classify changed paths
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 10
     permissions:
       contents: read
     outputs:
@@ -58,6 +61,98 @@ jobs:
       ui_changed: ${{ steps.paths.outputs.ui_changed }}
       windows_changed: ${{ steps.paths.outputs.windows_changed }}
       macos_changed: ${{ steps.paths.outputs.macos_changed }}
+      rust_changed: ${{ steps.paths.outputs.rust_changed }}
+      deps_changed: ${{ steps.paths.outputs.deps_changed }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Classify changed paths and CI tier
+        id: paths
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          HAS_FULL_MATRIX_LABEL: ${{ contains(github.event.pull_request.labels.*.name, 'ci:full-matrix') }}
+        run: |
+          set -euo pipefail
+          if [[ "$EVENT_NAME" != "pull_request" ]]; then
+            {
+              echo "full_matrix=true"
+              echo "ui_changed=true"
+              echo "windows_changed=true"
+              echo "macos_changed=true"
+              echo "rust_changed=true"
+              echo "deps_changed=true"
+            } >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          git diff --name-only "$BASE_SHA" "$HEAD_SHA" > "$RUNNER_TEMP/changed-files"
+          ui_changed=false
+          windows_changed=false
+          macos_changed=false
+          rust_changed=false
+          deps_changed=false
+          full_matrix=false
+          if [[ "$HAS_FULL_MATRIX_LABEL" == "true" ]]; then
+            full_matrix=true
+            ui_changed=true
+            windows_changed=true
+            macos_changed=true
+            rust_changed=true
+            deps_changed=true
+          fi
+
+          while IFS= read -r path; do
+            [[ -n "$path" ]] || continue
+            case "$path" in
+              web/*) ;;
+              *)
+                rust_changed=true
+                ;;
+            esac
+            case "$path" in
+              Cargo.toml|*/Cargo.toml|Cargo.lock|*/Cargo.lock|crates/*.rs|tests/*.rs|.github/workflows/ci.yml|scripts/ci/rust-dependency-audit.sh)
+                deps_changed=true
+                ;;
+            esac
+            case "$path" in
+              web/*|crates/bifrost-admin/*|e2e-tests/*|scripts/ci/run-ui-critical.sh|scripts/run_all_e2e.sh|.github/workflows/ci.yml|package.json|pnpm-lock.yaml)
+                ui_changed=true
+                ;;
+            esac
+            case "$path" in
+              *.rs|Cargo.toml|*/Cargo.toml|Cargo.lock|*/Cargo.lock|crates/*|desktop/*|.cargo/*|.config/*|.github/workflows/ci.yml)
+                windows_changed=true
+                ;;
+            esac
+            case "$path" in
+              desktop/*|crates/bifrost-asr/*|crates/bifrost-automation/*|crates/bifrost-cli/src/commands/upgrade*|crates/bifrost-cli/src/commands/app*|crates/bifrost-cli/src/commands/restart/macos*|crates/bifrost-cli/src/commands/tray*|crates/bifrost-core/src/upgrade*|scripts/ci/*macos*|.github/workflows/release.yml)
+                macos_changed=true
+                ;;
+            esac
+          done < "$RUNNER_TEMP/changed-files"
+
+          {
+            echo "full_matrix=$full_matrix"
+            echo "ui_changed=$ui_changed"
+            echo "windows_changed=$windows_changed"
+            echo "macos_changed=$macos_changed"
+            echo "rust_changed=$rust_changed"
+            echo "deps_changed=$deps_changed"
+          } >> "$GITHUB_OUTPUT"
+          echo "CI tier: full_matrix=$full_matrix ui_changed=$ui_changed windows_changed=$windows_changed macos_changed=$macos_changed rust_changed=$rust_changed deps_changed=$deps_changed"
+
+  fmt:
+    name: Lockfiles, formatting and CI contracts
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      actions: write
     steps:
       - uses: actions/checkout@v4
         with:
@@ -84,68 +179,10 @@ jobs:
           else
             python3 scripts/ci/preflight_checks.py --bounded-modules
           fi
-      - name: Check release recovery, artifacts, CI scheduling and npm replay
+      - name: Check CI contracts, coverage tooling, release recovery, and npm replay
         run: |
-          python3 -m unittest discover -s scripts/ci/tests -p 'test_release*.py'
-          python3 -m unittest discover -s scripts/ci/tests -p test_ci_scheduling.py
+          python3 -m unittest discover -s scripts/ci/tests -p 'test_*.py' -v
           node --test scripts/ci/tests/npm-registry.test.mjs
-      - name: Classify changed paths and CI tier
-        id: paths
-        shell: bash
-        env:
-          EVENT_NAME: ${{ github.event_name }}
-          BASE_SHA: ${{ github.event.pull_request.base.sha }}
-          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-          HAS_FULL_MATRIX_LABEL: ${{ contains(github.event.pull_request.labels.*.name, 'ci:full-matrix') }}
-        run: |
-          set -euo pipefail
-          if [[ "$EVENT_NAME" != "pull_request" ]]; then
-            {
-              echo "full_matrix=true"
-              echo "ui_changed=true"
-              echo "windows_changed=true"
-              echo "macos_changed=true"
-            } >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-
-          git diff --name-only "$BASE_SHA" "$HEAD_SHA" > "$RUNNER_TEMP/changed-files"
-          ui_changed=false
-          windows_changed=false
-          macos_changed=false
-          full_matrix=false
-          if [[ "$HAS_FULL_MATRIX_LABEL" == "true" ]]; then
-            full_matrix=true
-            ui_changed=true
-            windows_changed=true
-            macos_changed=true
-          fi
-
-          while IFS= read -r path; do
-            case "$path" in
-              web/*|crates/bifrost-admin/*|e2e-tests/*|scripts/ci/run-ui-critical.sh|scripts/run_all_e2e.sh|.github/workflows/ci.yml|package.json|pnpm-lock.yaml)
-                ui_changed=true
-                ;;
-            esac
-            case "$path" in
-              *.rs|Cargo.toml|Cargo.lock|crates/*|desktop/*|.cargo/*|.github/workflows/ci.yml)
-                windows_changed=true
-                ;;
-            esac
-            case "$path" in
-              desktop/*|crates/bifrost-asr/*|crates/bifrost-automation/*|crates/bifrost-cli/src/commands/upgrade*|crates/bifrost-cli/src/commands/app*|crates/bifrost-cli/src/commands/restart/macos*|crates/bifrost-cli/src/commands/tray*|crates/bifrost-core/src/upgrade*|scripts/ci/*macos*|.github/workflows/release.yml)
-                macos_changed=true
-                ;;
-            esac
-          done < "$RUNNER_TEMP/changed-files"
-
-          {
-            echo "full_matrix=$full_matrix"
-            echo "ui_changed=$ui_changed"
-            echo "windows_changed=$windows_changed"
-            echo "macos_changed=$macos_changed"
-          } >> "$GITHUB_OUTPUT"
-          echo "CI tier: full_matrix=$full_matrix ui_changed=$ui_changed windows_changed=$windows_changed macos_changed=$macos_changed"
       - name: E2E shell CI coverage guard
         shell: bash
         run: bash scripts/ci/check-e2e-shell-ci-coverage.sh
@@ -186,6 +223,82 @@ jobs:
         run: python3 scripts/ci/check-e2e-capabilities.py
       - run: cargo fmt --all -- --check
       - run: cargo fmt --manifest-path desktop/src-tauri/Cargo.toml --all -- --check
+      - name: Prune stale PR caches to protect the 10 GB quota
+        if: github.ref == 'refs/heads/main' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository)
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          CURRENT_REF: ${{ github.ref }}
+        run: |
+          set +e
+          python3 - <<'PY' || true
+          from datetime import datetime, timedelta, timezone
+          import json
+          import os
+          import subprocess
+
+          repo = os.environ["GH_REPO"]
+          current_ref = os.environ.get("CURRENT_REF", "")
+          caches = []
+          for page in range(1, 6):
+              raw = subprocess.check_output(
+                  [
+                      "gh",
+                      "api",
+                      f"repos/{repo}/actions/caches?per_page=100&page={page}&sort=last_accessed_at&direction=asc",
+                  ],
+                  text=True,
+              )
+              batch = json.loads(raw).get("actions_caches", [])
+              if not batch:
+                  break
+              caches.extend(batch)
+              if len(batch) < 100:
+                  break
+          cutoff = datetime.now(timezone.utc) - timedelta(hours=24)
+          try:
+              usage_raw = subprocess.check_output(
+                  ["gh", "api", f"repos/{repo}/actions/cache/usage"],
+                  text=True,
+              )
+              total_bytes = int(json.loads(usage_raw).get("active_caches_size_in_bytes", 0))
+          except Exception:
+              total_bytes = sum(int(c.get("size_in_bytes", 0)) for c in caches)
+          target_bytes = 4 * 1024 * 1024 * 1024
+          deleted = 0
+
+          for cache in caches:
+              if deleted >= 150:
+                  break
+              ref = cache.get("ref") or ""
+              if ref == "refs/heads/main" or ref.startswith("refs/tags/") or (current_ref and ref == current_ref):
+                  continue
+              last_accessed = cache.get("last_accessed_at") or ""
+              is_old = False
+              if last_accessed:
+                  try:
+                      ts = datetime.fromisoformat(last_accessed.replace("Z", "+00:00"))
+                      is_old = ts < cutoff
+                  except ValueError:
+                      is_old = False
+              if not is_old and total_bytes <= target_bytes:
+                  continue
+              cache_id = cache.get("id")
+              if not cache_id:
+                  continue
+              res = subprocess.run(
+                  ["gh", "api", "-X", "DELETE", f"repos/{repo}/actions/caches/{cache_id}"],
+                  stdout=subprocess.DEVNULL,
+                  stderr=subprocess.DEVNULL,
+                  check=False,
+              )
+              if res.returncode == 0:
+                  deleted += 1
+                  total_bytes -= int(cache.get("size_in_bytes", 0))
+          print(f"Pruned {deleted} stale non-main/non-tag cache entries.")
+          PY
+          exit 0
 
   build-web:
     name: Build Web Frontend
@@ -206,12 +319,27 @@ jobs:
       - name: Install frontend dependencies
         run: pnpm install --frozen-lockfile
         working-directory: web
-      - name: Build web frontend once
-        run: pnpm run build
+      - name: Typecheck frontend once
+        run: pnpm exec tsc -b
         working-directory: web
-      - name: Build desktop frontend once
-        run: pnpm run build:desktop
+      - name: Build web frontend (and desktop frontend in parallel for full matrix)
+        shell: bash
         working-directory: web
+        env:
+          BUILD_DESKTOP: ${{ github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'ci:full-matrix') }}
+        run: |
+          if [[ "$BUILD_DESKTOP" == "true" ]]; then
+            pnpm run build:vite &
+            pid_web=$!
+            pnpm run build:desktop:vite &
+            pid_desktop=$!
+            rc=0
+            wait "$pid_web" || rc=$?
+            wait "$pid_desktop" || rc=$?
+            exit "$rc"
+          else
+            pnpm run build:vite
+          fi
       - name: Upload built web frontend
         uses: actions/upload-artifact@v4
         with:
@@ -220,6 +348,7 @@ jobs:
           if-no-files-found: error
           retention-days: 1
       - name: Upload built desktop frontend
+        if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'ci:full-matrix')
         uses: actions/upload-artifact@v4
         with:
           name: web-dist-desktop
@@ -228,61 +357,31 @@ jobs:
           retention-days: 1
 
   release-contract:
-    name: macOS Release Contract and Native Regressions
-    needs: [fmt, build-web]
-    if: needs.fmt.outputs.macos_changed == 'true'
+    name: macOS Release Contract
+    needs: [classify]
+    if: needs.classify.outputs.macos_changed == 'true'
     runs-on: macos-15
-    timeout-minutes: 60
+    timeout-minutes: 15
     env:
       SKIP_FRONTEND_BUILD: "1"
     steps:
       - uses: actions/checkout@v4
-      - name: Download prebuilt web frontend
-        uses: actions/download-artifact@v4
-        with:
-          name: web-dist
-          path: web/dist
       - name: Check Bifrost release tag selection with mixed runtime tags
         run: python3 -m unittest discover -s scripts/ci/tests -p test_release_version_tag.py
       - name: Verify macOS core release payload stays lightweight
         shell: bash
         run: bash scripts/ci/test-macos-release-core-payload.sh
 
-      # These two scripts run cargo test without the release CLI. Start them
-      # alongside the CLI builds and reuse one native test dependency tree.
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-      - name: Cache sherpa-onnx archive
-        # Stage static sherpa-onnx libraries explicitly so partial rust-cache
-        # restores never leave sherpa-onnx-sys missing libsherpa-onnx-c-api.a.
-        uses: actions/cache@v4
-        with:
-          path: .ci-cache/sherpa-onnx
-          key: sherpa-onnx-${{ hashFiles('Cargo.lock') }}-aarch64-apple-darwin
-          restore-keys: |
-            sherpa-onnx-${{ hashFiles('Cargo.lock') }}-
-            sherpa-onnx-
-      - name: Prepare sherpa-onnx archive
-        shell: bash
-        run: bash scripts/ci/prepare-sherpa-onnx-archive.sh aarch64-apple-darwin static --stage-link-dir
-      - name: IM long reply delivery regression
-        run: bash e2e-tests/tests/test_im_gateway_long_reply_delivery_regression.sh
-      - name: Upgrade TLS trust regression
-        run: bash e2e-tests/tests/test_upgrade_tls_trust_e2e.sh
-
   clippy:
     name: Rust Clippy Check
-    needs: [build-web]
+    needs: [classify]
+    if: needs.classify.outputs.rust_changed == 'true'
     runs-on: ubuntu-latest
     env:
       SKIP_FRONTEND_BUILD: "1"
+      CARGO_PROFILE_DEV_DEBUG: "line-tables-only"
     steps:
       - uses: actions/checkout@v4
-      - name: Download prebuilt web frontend
-        uses: actions/download-artifact@v4
-        with:
-          name: web-dist
-          path: web/dist
       - name: Read project Rust version
         id: rust_version
         run: |
@@ -296,63 +395,148 @@ jobs:
         with:
           toolchain: ${{ steps.rust_version.outputs.version }}
           components: clippy
+      - name: Configure slim dev debuginfo for dependencies
+        shell: bash
+        run: |
+          cargo_home="${CARGO_HOME:-$HOME/.cargo}"
+          mkdir -p "$cargo_home"
+          config_path="$cargo_home/config.toml"
+          if ! grep -Fq '[profile.dev.package."*"]' "$config_path" 2>/dev/null; then
+            cat >> "$config_path" <<'EOF'
+
+          [profile.dev]
+          debug = "line-tables-only"
+
+          [profile.dev.package."*"]
+          debug = 0
+          EOF
+          fi
       - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo clippy --workspace --all-targets --all-features -- -D warnings
 
   dependency-audit:
     name: Rust Dependency Audit
+    needs: [classify]
+    if: needs.classify.outputs.rust_changed == 'true'
     runs-on: ubuntu-latest
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "line-tables-only"
+      # Keep cargo-udeps capped at 2 jobs to prevent ubuntu-latest 16 GB OOM (#614).
+      CARGO_UDEPS_JOBS: "2"
+      SKIP_UDEPS: ${{ needs.classify.outputs.deps_changed != 'true' && '1' || '0' }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@nightly
+        if: needs.classify.outputs.deps_changed == 'true'
+      - name: Configure slim dev debuginfo for dependencies
+        if: needs.classify.outputs.deps_changed == 'true'
+        shell: bash
+        run: |
+          cargo_home="${CARGO_HOME:-$HOME/.cargo}"
+          mkdir -p "$cargo_home"
+          config_path="$cargo_home/config.toml"
+          if ! grep -Fq '[profile.dev.package."*"]' "$config_path" 2>/dev/null; then
+            cat >> "$config_path" <<'EOF'
+
+          [profile.dev]
+          debug = "line-tables-only"
+
+          [profile.dev.package."*"]
+          debug = 0
+          EOF
+          fi
       - uses: Swatinem/rust-cache@v2
-      - name: Install dependency audit tools
+        if: needs.classify.outputs.deps_changed == 'true'
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Install cargo-deny
         uses: taiki-e/install-action@v2
         with:
-          tool: cargo-deny@0.19.6,cargo-udeps@0.1.61
+          tool: cargo-deny@0.19.6
+      - name: Install cargo-udeps
+        if: needs.classify.outputs.deps_changed == 'true'
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-udeps@0.1.61
       - name: Rust dependency audit
         shell: bash
         run: bash scripts/ci/rust-dependency-audit.sh
 
   test:
     name: Unit & Integration Tests
-    needs: [build-web]
+    needs: [classify]
+    if: needs.classify.outputs.rust_changed == 'true'
     runs-on: ubuntu-latest
     env:
       SKIP_FRONTEND_BUILD: "1"
+      CARGO_PROFILE_DEV_DEBUG: "line-tables-only"
       RUSTFLAGS: "-C link-arg=-fuse-ld=lld"
       BIFROST_DISABLE_TRAY: "1"
       BIFROST_SYNC_DISABLE_AUTO_LOGIN_PROMPT: "1"
       NO_PROXY: "*"
     steps:
       - uses: actions/checkout@v4
-      - name: Download prebuilt web frontend
-        uses: actions/download-artifact@v4
-        with:
-          name: web-dist
-          path: web/dist
       - name: Install lld linker
         run: |
           sudo apt-get update
           sudo apt-get install --yes --no-install-recommends lld
       - uses: dtolnay/rust-toolchain@stable
+      - name: Configure slim dev debuginfo for dependencies
+        shell: bash
+        run: |
+          cargo_home="${CARGO_HOME:-$HOME/.cargo}"
+          mkdir -p "$cargo_home"
+          config_path="$cargo_home/config.toml"
+          if ! grep -Fq '[profile.dev.package."*"]' "$config_path" 2>/dev/null; then
+            cat >> "$config_path" <<'EOF'
+
+          [profile.dev]
+          debug = "line-tables-only"
+
+          [profile.dev.package."*"]
+          debug = 0
+          EOF
+          fi
       - name: Install cargo-nextest
         uses: taiki-e/install-action@nextest
       - uses: Swatinem/rust-cache@v2
         with:
-          save-if: ${{ true }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Unit and integration tests
         run: |
           cargo nextest run --workspace --all-features --no-fail-fast
           cargo test --workspace --all-features --doc
+      - name: Upgrade TLS trust regression
+        shell: bash
+        env:
+          BIFROST_UPGRADE_TLS_USE_NEXTEST: "1"
+        run: bash e2e-tests/tests/test_upgrade_tls_trust_e2e.sh
+      - name: Build test-enabled native Weixin E2E binary
+        run: SKIP_FRONTEND_BUILD=1 cargo build --workspace --all-features --bin bifrost
+      - name: Native Weixin provider E2E
+        shell: bash
+        env:
+          BIFROST_BIN: ${{ github.workspace }}/target/debug/bifrost
+          SKIP_BUILD: "true"
+        run: bash e2e-tests/tests/test_weixin_provider_e2e.sh
+      - name: IM live model progress card E2E
+        shell: bash
+        env:
+          BIFROST_BIN: ${{ github.workspace }}/target/debug/bifrost
+          SKIP_BUILD: "true"
+        run: bash e2e-tests/tests/test_im_gateway_live_model_switch.sh
 
   coverage:
     name: Coverage (Unit + Proxy E2E) & 90% Gate
-    needs: [build-web]
+    needs: [classify]
+    if: needs.classify.outputs.rust_changed == 'true'
     runs-on: ubuntu-latest
     env:
       SKIP_FRONTEND_BUILD: "1"
       BIFROST_PREBUILT_WEB_DIST: "1"
+      CARGO_PROFILE_DEV_DEBUG: "line-tables-only"
       RUSTFLAGS: "-C link-arg=-fuse-ld=lld"
       BIFROST_E2E_RULE_JOBS: "4"
       BIFROST_E2E_SHELL_JOBS: "4"
@@ -361,11 +545,6 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
-      - name: Download prebuilt web frontend
-        uses: actions/download-artifact@v4
-        with:
-          name: web-dist
-          path: web/dist
       - uses: pnpm/action-setup@v4
       - uses: actions/setup-node@v4
         with:
@@ -398,20 +577,36 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: llvm-tools-preview
+      - name: Configure slim dev debuginfo for dependencies
+        shell: bash
+        run: |
+          cargo_home="${CARGO_HOME:-$HOME/.cargo}"
+          mkdir -p "$cargo_home"
+          config_path="$cargo_home/config.toml"
+          if ! grep -Fq '[profile.dev.package."*"]' "$config_path" 2>/dev/null; then
+            cat >> "$config_path" <<'EOF'
+
+          [profile.dev]
+          debug = "line-tables-only"
+
+          [profile.dev.package."*"]
+          debug = 0
+          EOF
+          fi
       - uses: Swatinem/rust-cache@v2
         with:
-          save-if: ${{ true }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@nextest
       - name: Install cargo-llvm-cov
         uses: taiki-e/install-action@cargo-llvm-cov
-      - name: Coverage tooling unit tests
-        run: python3 -m unittest discover -s scripts/ci/tests -p 'test_*.py' -v
       - name: Collect unit + proxy E2E coverage and enforce gate
         # Per-crate floors + workspace floor live in
         # scripts/ci/coverage-thresholds.toml. The gate fails the job if any
         # crate drops below its ratcheted floor (goal: 90%).
         run: >-
           bash scripts/ci/coverage-all.sh --with-e2e --e2e-suite proxy
-          --json --lcov --gate --gaps
+          --json --lcov --skip-layer-reports --gate --gaps
       - name: Changed production Rust line coverage (90%)
         if: github.event_name == 'pull_request'
         env:
@@ -460,22 +655,22 @@ jobs:
           targets: x86_64-unknown-linux-gnu
       - uses: Swatinem/rust-cache@v2
         with:
-          key: linux-x86_64
-          save-if: ${{ true }}
-      - name: Build Linux release binaries
-        run: cargo build --release --target x86_64-unknown-linux-gnu --bin bifrost --bin bifrost-e2e
+          key: linux-x86_64-ci-release
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Build Linux CI binaries
+        run: cargo build --profile ci-release --target x86_64-unknown-linux-gnu --bin bifrost --bin bifrost-e2e
       - name: Upload release binary
         uses: actions/upload-artifact@v4
         with:
           name: bifrost-release-linux
-          path: target/x86_64-unknown-linux-gnu/release/bifrost
+          path: target/x86_64-unknown-linux-gnu/ci-release/bifrost
           if-no-files-found: error
           retention-days: 1
       - name: Upload E2E runner binary
         uses: actions/upload-artifact@v4
         with:
           name: bifrost-e2e-release-linux
-          path: target/x86_64-unknown-linux-gnu/release/bifrost-e2e
+          path: target/x86_64-unknown-linux-gnu/ci-release/bifrost-e2e
           if-no-files-found: error
           retention-days: 1
 
@@ -547,7 +742,6 @@ jobs:
       BIFROST_E2E_SHARD_TOTAL: "4"
       BIFROST_E2E_RETRY_FAILED_ONCE: "1"
       BIFROST_E2E_HTTP_RETRIES: "2"
-      RUSTFLAGS: "-C link-arg=-fuse-ld=lld"
       # Unit/Integration and Coverage both execute the HTTP/3 Rust integration
       # test. Shell E2E keeps the real proxy scenarios without rebuilding the
       # full test-only dependency graph from a cold cache.
@@ -583,11 +777,6 @@ jobs:
       - name: Build sync-server (TypeScript -> dist/cli.js)
         run: pnpm run build
         working-directory: packages/bifrost-sync-server
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-        with:
-          shared-key: e2e-shell-linux
-          save-if: ${{ matrix.shard == 1 }}
       - name: Download release binary
         uses: actions/download-artifact@v4
         with:
@@ -606,29 +795,6 @@ jobs:
               install --yes --no-install-recommends ffmpeg
           fi
           ffmpeg -version
-      - name: Install lld linker
-        run: |
-          if ! command -v ld.lld >/dev/null 2>&1; then
-            sudo apt-get update
-            sudo apt-get install --yes --no-install-recommends lld
-          fi
-      - name: Build test-enabled native Weixin E2E binary
-        if: matrix.shard == 1
-        run: SKIP_FRONTEND_BUILD=1 cargo build --bin bifrost
-      - name: Native Weixin provider E2E
-        if: matrix.shard == 1
-        shell: bash
-        env:
-          BIFROST_BIN: ${{ github.workspace }}/target/debug/bifrost
-          SKIP_BUILD: "true"
-        run: bash e2e-tests/tests/test_weixin_provider_e2e.sh
-      - name: IM live model progress card E2E
-        if: matrix.shard == 1
-        shell: bash
-        env:
-          BIFROST_BIN: ${{ github.workspace }}/target/debug/bifrost
-          SKIP_BUILD: "true"
-        run: bash e2e-tests/tests/test_im_gateway_live_model_switch.sh
       - name: E2E shell tests
         shell: bash
         run: bash scripts/ci/run-e2e-shell.sh
@@ -723,17 +889,22 @@ jobs:
           include-hidden-files: true
 
   e2e-ui:
-    name: E2E UI (Playwright)
-    needs: [fmt, build-web, build-linux-x86]
-    if: needs.fmt.outputs.ui_changed == 'true'
+    name: E2E UI (Playwright) (shard ${{ matrix.shard }}/2)
+    needs: [classify, build-web, build-linux-x86]
+    if: needs.classify.outputs.ui_changed == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2]
     env:
       BIFROST_DATA_DIR: ${{ github.workspace }}/.bifrost-ui-test
       BIFROST_E2E_REPORT_DIR: ${{ github.workspace }}/.e2e-reports/ui
       BIFROST_SYNC_DISABLE_AUTO_LOGIN_PROMPT: "1"
       BIFROST_DISABLE_TRAY: "1"
       BIFROST_UI_TEST_PREBUILT_BINARY: ${{ github.workspace }}/target/release/bifrost
+      BIFROST_UI_TEST_SHARD: ${{ matrix.shard }}/2
     steps:
       - uses: actions/checkout@v4
       - uses: pnpm/action-setup@v4
@@ -778,7 +949,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: e2e-ui-playwright-report-linux
+          name: e2e-ui-playwright-report-linux-shard-${{ matrix.shard }}-of-2
           path: |
             ${{ github.workspace }}/.e2e-reports/ui/
             ${{ github.workspace }}/web/playwright-report/
@@ -791,8 +962,8 @@ jobs:
   # Cross-arch & release packaging matrix: runs on main push, workflow_dispatch,
   # or PRs labeled `ci:full-matrix`.
   build-linux-aarch64:
-    needs: [fmt]
-    if: needs.fmt.outputs.full_matrix == 'true'
+    needs: [classify]
+    if: needs.classify.outputs.full_matrix == 'true'
     name: Linux Build (aarch64)
     runs-on: ubuntu-latest
     steps:
@@ -807,6 +978,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: linux-aarch64
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Build Linux CLI (aarch64)
         env:
           SKIP_FRONTEND_BUILD: "1"
@@ -815,7 +987,7 @@ jobs:
         run: |
           for attempt in 1 2 3; do
             echo "cross build attempt ${attempt}/3"
-            if cross build -p bifrost-cli --release --target aarch64-unknown-linux-gnu; then
+            if cross build -p bifrost-cli --profile ci-release --target aarch64-unknown-linux-gnu; then
               exit 0
             fi
             if [ "$attempt" = "3" ]; then
@@ -825,8 +997,8 @@ jobs:
           done
 
   build-linux-armv7:
-    needs: [fmt]
-    if: needs.fmt.outputs.full_matrix == 'true'
+    needs: [classify]
+    if: needs.classify.outputs.full_matrix == 'true'
     name: Linux Build (armv7)
     runs-on: ubuntu-latest
     steps:
@@ -841,6 +1013,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: linux-armv7
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Build Linux CLI (armv7)
         env:
           SKIP_FRONTEND_BUILD: "1"
@@ -849,7 +1022,7 @@ jobs:
         run: |
           for attempt in 1 2 3; do
             echo "cross build attempt ${attempt}/3"
-            if cross build -p bifrost-cli --release --target armv7-unknown-linux-gnueabihf; then
+            if cross build -p bifrost-cli --profile ci-release --target armv7-unknown-linux-gnueabihf; then
               exit 0
             fi
             if [ "$attempt" = "3" ]; then
@@ -859,8 +1032,8 @@ jobs:
           done
 
   build-linux-musl-x86:
-    needs: [fmt]
-    if: needs.fmt.outputs.full_matrix == 'true'
+    needs: [classify]
+    if: needs.classify.outputs.full_matrix == 'true'
     name: Linux Build (x86_64-musl)
     runs-on: ubuntu-latest
     steps:
@@ -875,6 +1048,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: linux-musl-x86_64
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Build Linux CLI (x86_64-musl)
         env:
           SKIP_FRONTEND_BUILD: "1"
@@ -883,7 +1057,7 @@ jobs:
         run: |
           for attempt in 1 2 3; do
             echo "cross build attempt ${attempt}/3"
-            if cross build -p bifrost-cli --release --target x86_64-unknown-linux-musl; then
+            if cross build -p bifrost-cli --profile ci-release --target x86_64-unknown-linux-musl; then
               exit 0
             fi
             if [ "$attempt" = "3" ]; then
@@ -893,8 +1067,8 @@ jobs:
           done
 
   build-linux-musl-aarch64:
-    needs: [fmt]
-    if: needs.fmt.outputs.full_matrix == 'true'
+    needs: [classify]
+    if: needs.classify.outputs.full_matrix == 'true'
     name: Linux Build (aarch64-musl)
     runs-on: ubuntu-latest
     steps:
@@ -909,6 +1083,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: linux-musl-aarch64
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Build Linux CLI (aarch64-musl)
         env:
           SKIP_FRONTEND_BUILD: "1"
@@ -917,7 +1092,7 @@ jobs:
         run: |
           for attempt in 1 2 3; do
             echo "cross build attempt ${attempt}/3"
-            if cross build -p bifrost-cli --release --target aarch64-unknown-linux-musl; then
+            if cross build -p bifrost-cli --profile ci-release --target aarch64-unknown-linux-musl; then
               exit 0
             fi
             if [ "$attempt" = "3" ]; then
@@ -928,8 +1103,8 @@ jobs:
 
   build-cli-macos-aarch64:
     name: Build macOS CLI (aarch64-apple-darwin)
-    needs: [fmt, build-web]
-    if: needs.fmt.outputs.full_matrix == 'true'
+    needs: [classify, build-web]
+    if: needs.classify.outputs.full_matrix == 'true'
     runs-on: macos-15
     timeout-minutes: 60
     env:
@@ -969,8 +1144,8 @@ jobs:
           done
       - uses: Swatinem/rust-cache@v2
         with:
-          key: cli-build-aarch64-apple-darwin
-          save-if: ${{ true }}
+          key: cli-build-ci-release-aarch64-apple-darwin
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Cache sherpa-onnx archive
         # ASR native runtime assets are supported only on Apple Silicon macOS.
         # Windows/Linux CI must not fetch or bundle sherpa/qwen ASR artifacts.
@@ -986,16 +1161,16 @@ jobs:
         shell: bash
         run: bash scripts/ci/prepare-sherpa-onnx-archive.sh aarch64-apple-darwin
       - name: Build CLI
-        run: cargo build -p bifrost-cli --release --target aarch64-apple-darwin
+        run: cargo build -p bifrost-cli --profile ci-release --target aarch64-apple-darwin
       - name: Verify macOS CLI binary stays lightweight
         if: env.BIFROST_BUILD_PROXY_TEST_IO != '1'
         shell: bash
-        run: bash scripts/ci/check-macos-release-core-payload.sh target/aarch64-apple-darwin/release/bifrost
+        run: bash scripts/ci/check-macos-release-core-payload.sh target/aarch64-apple-darwin/ci-release/bifrost
       - name: Upload macOS ARM64 CLI
         uses: actions/upload-artifact@v4
         with:
           name: ${{ env.CLI_ARTIFACT }}
-          path: target/aarch64-apple-darwin/release/bifrost
+          path: target/aarch64-apple-darwin/ci-release/bifrost
           if-no-files-found: error
           retention-days: 1
 
@@ -1052,20 +1227,20 @@ jobs:
           done
       - uses: Swatinem/rust-cache@v2
         with:
-          key: cli-build-x86_64-apple-darwin
-          save-if: ${{ true }}
+          key: cli-build-ci-release-x86_64-apple-darwin
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Build CLI
         env:
           SKIP_FRONTEND_BUILD: "1"
-        run: cargo build -p bifrost-cli --release --target x86_64-apple-darwin
+        run: cargo build -p bifrost-cli --profile ci-release --target x86_64-apple-darwin
       - name: Verify macOS CLI binary stays lightweight
         shell: bash
-        run: bash scripts/ci/check-macos-release-core-payload.sh target/x86_64-apple-darwin/release/bifrost
+        run: bash scripts/ci/check-macos-release-core-payload.sh target/x86_64-apple-darwin/ci-release/bifrost
       - name: Upload release binary
         uses: actions/upload-artifact@v4
         with:
           name: bifrost-release-x86_64-apple-darwin
-          path: target/x86_64-apple-darwin/release/bifrost
+          path: target/x86_64-apple-darwin/ci-release/bifrost
           retention-days: 1
 
   e2e-macos-shell:
@@ -1134,6 +1309,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: e2e-aarch64-apple-darwin
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Download release binary
         uses: actions/download-artifact@v4
         with:
@@ -1234,6 +1410,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: e2e-aarch64-apple-darwin
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Cache sherpa-onnx archive
         # Tray smoke tests on macOS arm64 can coexist with ASR assets, but the
         # ASR runtime remains unsupported and unprepared on Windows/Linux jobs.
@@ -1271,6 +1448,10 @@ jobs:
           BIFROST_BIN: ${{ github.workspace }}/target/release/bifrost
           SKIP_BUILD: "true"
         run: bash e2e-tests/tests/test_cli_tray_startup_ci.sh
+      - name: Upgrade TLS trust regression
+        if: "!cancelled() && steps.ready.outcome == 'success'"
+        shell: bash
+        run: bash e2e-tests/tests/test_upgrade_tls_trust_e2e.sh
       - name: E2E runner tests
         if: "!cancelled() && steps.ready.outcome == 'success'"
         env:
@@ -1308,7 +1489,7 @@ jobs:
   # Keep the pre-split cache namespaces for matching target/toolchain pairs.
   bundle-desktop-macos-x86_64:
     name: Bundle macOS (${{ matrix.target }})
-    needs: [build-cli-macos-x86_64]
+    needs: [build-web, build-cli-macos-x86_64]
     if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'ci:full-matrix')
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
@@ -1325,14 +1506,14 @@ jobs:
         with:
           node-version: "22"
           cache: "pnpm"
-          cache-dependency-path: |
-            pnpm-lock.yaml
-            web/pnpm-lock.yaml
+          cache-dependency-path: pnpm-lock.yaml
       - name: Install root dependencies
         run: pnpm install --frozen-lockfile
-      - name: Install frontend dependencies
-        run: pnpm install --frozen-lockfile
-        working-directory: web
+      - name: Download prebuilt desktop frontend
+        uses: actions/download-artifact@v4
+        with:
+          name: web-dist-desktop
+          path: web/dist-desktop
       - name: Install Rust toolchain with retry
         shell: bash
         run: |
@@ -1362,6 +1543,7 @@ jobs:
         with:
           shared-key: bundle-desktop-macos
           key: desktop-bundle-${{ matrix.target }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Download workspace binaries
         uses: actions/download-artifact@v4
         with:
@@ -1369,8 +1551,6 @@ jobs:
           path: target/${{ matrix.target }}/release
       - name: Make binary executable
         run: chmod +x target/${{ matrix.target }}/release/bifrost
-      - name: Build desktop frontend
-        run: pnpm --dir web run build:desktop
       - name: Prepare desktop sidecar
         run: node scripts/prepare-tauri-sidecar.mjs release ${{ matrix.target }}
       - name: Test desktop traffic detail window
@@ -1448,7 +1628,7 @@ jobs:
 
   bundle-desktop-macos-aarch64:
     name: Bundle macOS (${{ matrix.target }})
-    needs: [build-cli-macos-aarch64]
+    needs: [build-web, build-cli-macos-aarch64]
     if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'ci:full-matrix')
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
@@ -1470,8 +1650,6 @@ jobs:
       SKIP_FRONTEND_BUILD: "1"
       RUSTFLAGS: "-C linker=rust-lld -C linker-flavor=lld-link -C link-arg=/STACK:8388608"
       CARGO_INCREMENTAL: "0"
-      RUSTC_WRAPPER: sccache
-      SCCACHE_GHA_ENABLED: "true"
     strategy:
       fail-fast: false
       matrix:
@@ -1487,7 +1665,6 @@ jobs:
             $env:GITHUB_WORKSPACE,
             $env:CARGO_HOME,
             $env:RUSTUP_HOME,
-            $env:SCCACHE_DIR,
             (Join-Path $env:USERPROFILE '.cargo'),
             (Join-Path $env:USERPROFILE '.rustup')
           ) | Where-Object { -not [string]::IsNullOrWhiteSpace($_) } | Select-Object -Unique
@@ -1513,13 +1690,11 @@ jobs:
             throw "rust-lld.exe not found in $rustLldDir"
           }
           Add-Content -Path $env:GITHUB_PATH -Value $rustLldDir
-      - name: Setup sccache
-        uses: mozilla-actions/sccache-action@v0.0.11
       - uses: Swatinem/rust-cache@v2
         with:
           shared-key: build-cli-windows-ci-release
           key: cli-build-ci-release-${{ matrix.target }}
-          save-if: ${{ true }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Build CLI and E2E runner
         run: cargo build --profile ci-release --target ${{ matrix.target }} --bin bifrost --bin bifrost-e2e
       - name: Upload release binary
@@ -1546,7 +1721,7 @@ jobs:
             exit 1
           fi
           target_version="${workspace_version%.*}.$((${workspace_version##*.} + 1))"
-          BIFROST_VERSION="$target_version" cargo build -p bifrost-cli --profile ci-release --target "${{ matrix.target }}"
+          BIFROST_UPGRADE_FIXTURE_VERSION="$target_version" cargo build -p bifrost-cli --profile ci-release --target "${{ matrix.target }}"
       - name: Upload pinned upgrade target fixture
         if: matrix.build_upgrade_fixture == true
         uses: actions/upload-artifact@v4
@@ -1566,8 +1741,6 @@ jobs:
       SKIP_FRONTEND_BUILD: "1"
       RUSTFLAGS: "-C linker=rust-lld -C linker-flavor=lld-link -C link-arg=/STACK:8388608"
       CARGO_INCREMENTAL: "0"
-      RUSTC_WRAPPER: sccache
-      SCCACHE_GHA_ENABLED: "true"
     strategy:
       fail-fast: false
       matrix:
@@ -1587,8 +1760,6 @@ jobs:
       RUSTFLAGS: "-C linker=rust-lld -C linker-flavor=lld-link -C link-arg=/STACK:8388608"
       CARGO_PROFILE_DEV_DEBUG: "line-tables-only"
       CARGO_INCREMENTAL: "0"
-      RUSTC_WRAPPER: sccache
-      SCCACHE_GHA_ENABLED: "true"
     strategy:
       fail-fast: false
       matrix:
@@ -1603,7 +1774,6 @@ jobs:
             $env:GITHUB_WORKSPACE,
             $env:CARGO_HOME,
             $env:RUSTUP_HOME,
-            $env:SCCACHE_DIR,
             (Join-Path $env:USERPROFILE '.cargo'),
             (Join-Path $env:USERPROFILE '.rustup')
           ) | Where-Object { -not [string]::IsNullOrWhiteSpace($_) } | Select-Object -Unique
@@ -1640,13 +1810,11 @@ jobs:
           if ($existing -notmatch '\[profile\.dev\.package\."\*"]') {
             Add-Content -Path $configPath -Value "`n[profile.dev]`ndebug = `"line-tables-only`"`n`n[profile.dev.package.`"*`"]`ndebug = 0`n" -Encoding Ascii
           }
-      - name: Setup sccache
-        uses: mozilla-actions/sccache-action@v0.0.11
       - uses: Swatinem/rust-cache@v2
         with:
           shared-key: build-desktop-windows-lld-v1
           key: desktop-windows-lld-v1-${{ matrix.target }}
-          save-if: ${{ true }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Download CLI binary
         uses: actions/download-artifact@v4
         with:
@@ -1667,8 +1835,6 @@ jobs:
       RUSTFLAGS: "-C linker=rust-lld -C linker-flavor=lld-link -C link-arg=/STACK:8388608"
       CARGO_PROFILE_DEV_DEBUG: "line-tables-only"
       CARGO_INCREMENTAL: "0"
-      RUSTC_WRAPPER: sccache
-      SCCACHE_GHA_ENABLED: "true"
     strategy:
       fail-fast: false
       matrix:
@@ -1965,8 +2131,8 @@ jobs:
 
   test-windows-tray:
     name: Windows Unit Tests (x86_64)
-    needs: [fmt, build-web]
-    if: needs.fmt.outputs.windows_changed == 'true'
+    needs: [classify]
+    if: needs.classify.outputs.windows_changed == 'true' && needs.classify.outputs.rust_changed == 'true'
     runs-on: windows-latest
     timeout-minutes: 60
     env:
@@ -1974,8 +2140,6 @@ jobs:
       RUSTFLAGS: "-C linker=rust-lld -C linker-flavor=lld-link -C link-arg=/STACK:8388608"
       CARGO_PROFILE_DEV_DEBUG: "line-tables-only"
       CARGO_INCREMENTAL: "0"
-      RUSTC_WRAPPER: sccache
-      SCCACHE_GHA_ENABLED: "true"
       BIFROST_DISABLE_TRAY: "1"
       BIFROST_SYNC_DISABLE_AUTO_LOGIN_PROMPT: "1"
       NO_PROXY: "*"
@@ -1987,7 +2151,6 @@ jobs:
             $env:GITHUB_WORKSPACE,
             $env:CARGO_HOME,
             $env:RUSTUP_HOME,
-            $env:SCCACHE_DIR,
             (Join-Path $env:USERPROFILE '.cargo'),
             (Join-Path $env:USERPROFILE '.rustup')
           ) | Where-Object { -not [string]::IsNullOrWhiteSpace($_) } | Select-Object -Unique
@@ -1995,11 +2158,6 @@ jobs:
             try { Add-MpPreference -ExclusionPath $path -ErrorAction SilentlyContinue } catch {}
           }
       - uses: actions/checkout@v4
-      - name: Download prebuilt web frontend
-        uses: actions/download-artifact@v4
-        with:
-          name: web-dist
-          path: web/dist
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: x86_64-pc-windows-msvc
@@ -2021,23 +2179,22 @@ jobs:
           if ($existing -notmatch '\[profile\.dev\.package\."\*"]') {
             Add-Content -Path $configPath -Value "`n[profile.dev]`ndebug = `"line-tables-only`"`n`n[profile.dev.package.`"*`"]`ndebug = 0`n" -Encoding Ascii
           }
-      - name: Setup sccache
-        uses: mozilla-actions/sccache-action@v0.0.11
       - name: Install cargo-nextest
         uses: taiki-e/install-action@nextest
       - uses: Swatinem/rust-cache@v2
         with:
           key: test-windows-lld-v1
-          save-if: ${{ true }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Run Windows unit tests
         # This intentionally verifies Windows can compile/test the workspace
         # without ASR native runtime assets; bifrost-asr full local engines are
         # target-gated to macOS aarch64 and must stay unavailable here.
+        # Exclusive execution of the Windows HTTPS/WebSocket header-rule test is
+        # configured in .config/nextest.toml so a single workspace invocation
+        # keeps feature unification intact without a second cascade rebuild.
         shell: bash
         env:
           # libtest/nextest runs each test on a fresh thread/process. The full
           # Clap command tree needs the same stack budget as the Windows CLI.
           RUST_MIN_STACK: "8388608"
-        run: |
-          cargo nextest run --workspace --all-features --target x86_64-pc-windows-msvc --no-fail-fast -E 'not test(test_https_interception_websocket_applies_request_and_response_header_rules)'
-          cargo nextest run -p bifrost-tests --test https_proxy_test --all-features --target x86_64-pc-windows-msvc -j 1 -E 'test(test_https_interception_websocket_applies_request_and_response_header_rules)'
+        run: cargo nextest run --workspace --all-features --target x86_64-pc-windows-msvc --no-fail-fast

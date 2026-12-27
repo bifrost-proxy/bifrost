@@ -28,14 +28,12 @@ class SchedulingTests(unittest.TestCase):
             "build-cli-windows-aarch64": "steps: *windows-cli-steps",
             "build-desktop-windows-aarch64": "steps: *windows-desktop-steps",
         }
+        self.assertEqual(JOBS["build-web"].count("pnpm exec tsc -b"), 1)
+        self.assertIn("pnpm run build:vite", JOBS["build-web"])
+        self.assertIn("pnpm run build:desktop:vite", JOBS["build-web"])
         for job in (
-            "clippy",
-            "test",
-            "coverage",
             "build-linux-x86",
             "e2e-ui",
-            "test-windows-tray",
-            "release-contract",
             "build-cli-macos-aarch64",
             "build-macos-proxy-fixture",
             "build-cli-macos-x86_64",
@@ -46,6 +44,17 @@ class SchedulingTests(unittest.TestCase):
                 self.assertIn("build-web", dependencies(job))
                 expected_steps = alias_anchors.get(job, "name: web-dist")
                 self.assertIn(expected_steps, JOBS[job])
+        for placeholder_job in (
+            "clippy",
+            "test",
+            "coverage",
+            "test-windows-tray",
+            "release-contract",
+        ):
+            with self.subTest(placeholder_job=placeholder_job):
+                self.assertNotIn("build-web", dependencies(placeholder_job))
+                self.assertNotIn("name: web-dist", JOBS[placeholder_job])
+                self.assertIn('SKIP_FRONTEND_BUILD: "1"', JOBS[placeholder_job])
         for desktop_win_job in ("build-desktop-windows-x86_64", "build-desktop-windows-aarch64"):
             with self.subTest(job=desktop_win_job):
                 self.assertIn("build-web", dependencies(desktop_win_job))
@@ -69,14 +78,15 @@ class SchedulingTests(unittest.TestCase):
         self.assertEqual(dependencies("e2e-windows-shell"), {"build-cli-windows-x86_64"})
         self.assertIn("build_upgrade_fixture: true", JOBS["build-cli-windows-x86_64"])
         self.assertIn("build_upgrade_fixture: false", JOBS["build-cli-windows-aarch64"])
-        self.assertIn('BIFROST_VERSION="$target_version"', JOBS["build-cli-windows-x86_64"])
+        self.assertIn('BIFROST_UPGRADE_FIXTURE_VERSION="$target_version"', JOBS["build-cli-windows-x86_64"])
         self.assertIn("bifrost-upgrade-target-x86_64-pc-windows-msvc", JOBS["e2e-windows-shell"])
 
     def test_native_consumers_wait_only_for_matching_target(self):
         for arch in ("x86_64", "aarch64"):
             self.assertEqual(dependencies(f"bundle-desktop-macos-{arch}"),
-                             {f"build-cli-macos-{arch}"})
+                             {"build-web", f"build-cli-macos-{arch}"})
             self.assertIn(f"target: {arch}-apple-darwin", JOBS[f"bundle-desktop-macos-{arch}"])
+            self.assertNotIn("pnpm --dir web run build:desktop", JOBS[f"bundle-desktop-macos-{arch}"])
             self.assertEqual(
                 dependencies(f"build-desktop-windows-{arch}"),
                 {"build-web", f"build-cli-windows-{arch}"},
@@ -87,22 +97,32 @@ class SchedulingTests(unittest.TestCase):
                 {f"build-cli-windows-{arch}"},
             )
             self.assertIn(f"target: {arch}-pc-windows-msvc", JOBS[f"e2e-windows-runner-{arch}"])
+        self.assertIn("name: web-dist-desktop", JOBS["bundle-desktop-macos-x86_64"])
         for name in ("e2e-macos-shell", "e2e-macos-runner"):
             self.assertEqual(dependencies(name), {"build-cli-macos-aarch64"})
         self.assertEqual(dependencies("e2e-windows-rules"), {"build-cli-windows-x86_64"})
 
     def test_platform_suites_keep_their_coverage_and_linux_sharding(self):
         self.assertNotIn("build-e2e", JOBS)
-        self.assertIn("target/x86_64-unknown-linux-gnu/release/bifrost", JOBS["build-linux-x86"])
-        self.assertIn("target/x86_64-unknown-linux-gnu/release/bifrost-e2e", JOBS["build-linux-x86"])
+        self.assertIn("--profile ci-release", JOBS["build-linux-x86"])
+        self.assertIn("target/x86_64-unknown-linux-gnu/ci-release/bifrost", JOBS["build-linux-x86"])
+        self.assertIn("target/x86_64-unknown-linux-gnu/ci-release/bifrost-e2e", JOBS["build-linux-x86"])
         for name in ("e2e-shell", "e2e-rules", "e2e-runner"):
             self.assertEqual(dependencies(name), {"build-linux-x86"})
             self.assertIn("name: bifrost-release-linux", JOBS[name])
         self.assertIn("name: bifrost-e2e-release-linux", JOBS["e2e-runner"])
         self.assertIn("shard: [1, 2, 3, 4]", JOBS["e2e-shell"])
         self.assertIn('BIFROST_E2E_SHARD_TOTAL: "4"', JOBS["e2e-shell"])
+        self.assertNotIn("dtolnay/rust-toolchain", JOBS["e2e-shell"])
+        self.assertNotIn("Swatinem/rust-cache", JOBS["e2e-shell"])
+        self.assertIn("test_upgrade_tls_trust_e2e.sh", JOBS["test"])
+        self.assertIn("test_weixin_provider_e2e.sh", JOBS["test"])
+        self.assertIn("test_im_gateway_live_model_switch.sh", JOBS["test"])
+        self.assertIn("shard: [1, 2]", JOBS["e2e-ui"])
+        self.assertIn("BIFROST_UI_TEST_SHARD: ${{ matrix.shard }}/2", JOBS["e2e-ui"])
         self.assertIn("BIFROST_UI_TEST_PREBUILT_BINARY", JOBS["e2e-ui"])
         self.assertIn("--skip-build", JOBS["e2e-ui"])
+        self.assertIn("test_upgrade_tls_trust_e2e.sh", JOBS["e2e-macos-runner"])
         self.assertEqual(re.findall(r'rule_shard_index: "(\d+)"\s+rule_shard_total: "(\d+)"',
                                     JOBS["e2e-windows-rules"]), [("1", "2"), ("2", "2")])
         mac = JOBS["e2e-macos-runner"]
@@ -153,8 +173,8 @@ class SchedulingTests(unittest.TestCase):
             with self.subTest(job=job):
                 self.assertIn("-C linker=rust-lld -C linker-flavor=lld-link", JOBS[job])
                 self.assertIn("/STACK:8388608", JOBS[job])
-                self.assertIn("RUSTC_WRAPPER: sccache", JOBS[job])
-                self.assertIn('SCCACHE_GHA_ENABLED: "true"', JOBS[job])
+                self.assertNotIn("RUSTC_WRAPPER: sccache", JOBS[job])
+                self.assertNotIn('SCCACHE_GHA_ENABLED', JOBS[job])
 
         self.assertIn("--profile ci-release", JOBS["build-cli-windows-x86_64"])
         self.assertIn("target/${{ matrix.target }}/ci-release/bifrost.exe", JOBS["build-cli-windows-x86_64"])
@@ -211,18 +231,18 @@ class SchedulingTests(unittest.TestCase):
                 self.assertNotIn(forbidden, WORKFLOW)
 
         self.assertIn(
-            "    if: needs.fmt.outputs.full_matrix == 'true'\n",
+            "    if: needs.classify.outputs.full_matrix == 'true'\n",
             JOBS["build-cli-macos-aarch64"],
         )
 
         self.assertIn("release-contract", JOBS)
         release_contract = JOBS["release-contract"]
         self.assertNotIn("MOSS Runtime", release_contract)
+        self.assertNotIn("dtolnay/rust-toolchain", release_contract)
+        self.assertNotIn("Swatinem/rust-cache", release_contract)
         for retained in (
             "test_release_version_tag.py",
             "test-macos-release-core-payload.sh",
-            "test_im_gateway_long_reply_delivery_regression.sh",
-            "test_upgrade_tls_trust_e2e.sh",
         ):
             with self.subTest(retained=retained):
                 self.assertIn(retained, release_contract)
@@ -232,3 +252,36 @@ class SchedulingTests(unittest.TestCase):
         self.assertIn("workflow_dispatch:", moss_release_workflow)
         self.assertIn("bash scripts/ci/build-moss-release-runtime.sh", moss_release_workflow)
         self.assertIn("bash scripts/ci/verify-moss-release-runtime.sh", moss_release_workflow)
+
+    def test_cache_storm_governance_and_single_windows_nextest_invocation(self):
+        self.assertIn(
+            "cancel-in-progress: ${{ github.event_name == 'pull_request' }}",
+            WORKFLOW,
+        )
+        self.assertNotIn("save-if: ${{ true }}", WORKFLOW)
+        self.assertIn("save-if: ${{ github.ref == 'refs/heads/main' }}", WORKFLOW)
+        self.assertEqual(JOBS["test-windows-tray"].count("cargo nextest run"), 1)
+        nextest_cfg = (ROOT / ".config/nextest.toml").read_text()
+        self.assertIn("serial-https-ws", nextest_cfg)
+        self.assertIn(
+            "test_https_interception_websocket_applies_request_and_response_header_rules",
+            nextest_cfg,
+        )
+
+    def test_phase2_ci_speedup_contracts(self):
+        cargo_toml = (ROOT / "Cargo.toml").read_text()
+        self.assertIn("[profile.ci-release.package.bifrost-e2e]", cargo_toml)
+        self.assertRegex(
+            cargo_toml,
+            r"\[profile\.ci-release\.package\.bifrost-e2e\](?:\n#[^\n]*)*\nopt-level = 1",
+        )
+        self.assertIn("classify", JOBS)
+        for output in ("rust_changed", "deps_changed", "ui_changed", "windows_changed", "macos_changed", "full_matrix"):
+            self.assertIn(f"{output}:", JOBS["classify"])
+        for job in ("clippy", "test", "coverage", "dependency-audit"):
+            self.assertIn("classify", dependencies(job))
+            self.assertIn("needs.classify.outputs.rust_changed == 'true'", JOBS[job])
+        self.assertIn('CARGO_UDEPS_JOBS: "2"', JOBS["dependency-audit"])
+        self.assertIn("needs.classify.outputs.deps_changed == 'true'", JOBS["dependency-audit"])
+        self.assertIn("taiki-e/install-action@nextest", JOBS["coverage"])
+        self.assertIn("--skip-layer-reports", JOBS["coverage"])

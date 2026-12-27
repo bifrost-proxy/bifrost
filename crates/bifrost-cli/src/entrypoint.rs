@@ -254,7 +254,13 @@ pub fn run_cli_main() {
     run_cli_main_with_parser(Cli::parse);
 }
 
+fn sync_admin_runtime_version() {
+    bifrost_admin::set_runtime_version(env!("CARGO_PKG_VERSION"));
+}
+
 pub(crate) fn run_cli_main_with_parser(parse_cli: impl FnOnce() -> Cli) {
+    sync_admin_runtime_version();
+
     #[cfg(target_os = "macos")]
     if bifrost_core::system_proxy::run_macos_proxy_restore_helper() {
         return;
@@ -1368,5 +1374,11 @@ mod tests {
                 .expect_err("Windows-only command must fail closed on other hosts");
             assert!(error.to_string().contains("only available on Windows"));
         }
+    }
+
+    #[test]
+    fn sync_admin_runtime_version_propagates_cli_package_version() {
+        super::sync_admin_runtime_version();
+        assert_eq!(bifrost_admin::runtime_version(), env!("CARGO_PKG_VERSION"));
     }
 }

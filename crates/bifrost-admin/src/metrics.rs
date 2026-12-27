@@ -1,7 +1,7 @@
 use std::collections::VecDeque;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use parking_lot::{Mutex, RwLock};
@@ -762,13 +762,36 @@ fn overview_system() -> System {
     )
 }
 
+static RUNTIME_VERSION: OnceLock<&'static str> = OnceLock::new();
+
+pub fn set_runtime_version(version: &'static str) {
+    let trimmed = version.trim();
+    if !trimmed.is_empty() {
+        let _ = RUNTIME_VERSION.set(trimmed);
+    }
+}
+
+pub fn runtime_version() -> &'static str {
+    resolve_runtime_version(RUNTIME_VERSION.get().copied(), env!("CARGO_PKG_VERSION"))
+}
+
+fn resolve_runtime_version(
+    override_version: Option<&'static str>,
+    fallback: &'static str,
+) -> &'static str {
+    override_version
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .unwrap_or(fallback)
+}
+
 impl SystemInfo {
     pub fn new(start_time: u64) -> Self {
         let now = chrono::Utc::now().timestamp() as u64;
         let system = overview_system();
         let storage = current_storage_info(std::env::current_dir().ok().as_deref());
         Self {
-            version: env!("CARGO_PKG_VERSION").to_string(),
+            version: runtime_version().to_string(),
             data_dir_fingerprint: bifrost_storage::data_dir_fingerprint(),
             device_name: System::host_name().unwrap_or_else(|| "unknown".to_string()),
             os: std::env::consts::OS.to_string(),
@@ -1117,5 +1140,21 @@ mod tests {
         assert_eq!(after.active_connections, 0);
         assert_eq!(after.https_proxy.active_connections, 0);
         assert_eq!(after.shadowsocks.active_connections, 0);
+    }
+
+    #[test]
+    fn test_runtime_version_prefers_non_empty_override_and_falls_back_to_crate_version() {
+        assert_eq!(resolve_runtime_version(Some("0.0.999"), "0.0.1"), "0.0.999");
+        assert_eq!(
+            resolve_runtime_version(Some("  0.0.999  "), "0.0.1"),
+            "0.0.999"
+        );
+        assert_eq!(resolve_runtime_version(Some("   "), "0.0.1"), "0.0.1");
+        assert_eq!(resolve_runtime_version(None, "0.0.1"), "0.0.1");
+
+        set_runtime_version("   ");
+        set_runtime_version(env!("CARGO_PKG_VERSION"));
+        assert_eq!(runtime_version(), env!("CARGO_PKG_VERSION"));
+        assert_eq!(SystemInfo::new(0).version, env!("CARGO_PKG_VERSION"));
     }
 }

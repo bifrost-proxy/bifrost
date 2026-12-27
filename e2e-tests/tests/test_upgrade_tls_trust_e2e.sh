@@ -158,10 +158,20 @@ fi
 
 echo "Test mirror: $MIRROR_URL"
 cd "$PROJECT_DIR"
-env -u BIFROST_GITHUB_UNSAFE_SSL -u BIFROST_UPGRADE_UNSAFE_SSL -u BIFROST_UNSAFE_SSL \
-    UPGRADE_TLS_FIXTURE_MIRROR="$MIRROR_URL" \
-    UPGRADE_TLS_FIXTURE_MANIFEST="$TMP_DIR/fixture-checksums.txt" \
-    UPGRADE_TLS_FIXTURE_CA="$TMP_DIR/ca.pem" \
-    cargo test --locked -p bifrost-cli --lib \
-    commands::upgrade::integrity::tests::mirrored_release_archive_transport_with_independent_trust_fixture \
-    -- --exact --ignored --nocapture
+if [[ "${BIFROST_UPGRADE_TLS_USE_NEXTEST:-0}" == "1" ]] && command -v cargo-nextest >/dev/null 2>&1; then
+    env -u BIFROST_GITHUB_UNSAFE_SSL -u BIFROST_UPGRADE_UNSAFE_SSL -u BIFROST_UNSAFE_SSL \
+        UPGRADE_TLS_FIXTURE_MIRROR="$MIRROR_URL" \
+        UPGRADE_TLS_FIXTURE_MANIFEST="$TMP_DIR/fixture-checksums.txt" \
+        UPGRADE_TLS_FIXTURE_CA="$TMP_DIR/ca.pem" \
+        cargo nextest run --locked --workspace --all-features --run-ignored only \
+        -E 'package(bifrost-cli) and test(=commands::upgrade::integrity::tests::mirrored_release_archive_transport_with_independent_trust_fixture)' \
+        --no-capture
+else
+    env -u BIFROST_GITHUB_UNSAFE_SSL -u BIFROST_UPGRADE_UNSAFE_SSL -u BIFROST_UNSAFE_SSL \
+        UPGRADE_TLS_FIXTURE_MIRROR="$MIRROR_URL" \
+        UPGRADE_TLS_FIXTURE_MANIFEST="$TMP_DIR/fixture-checksums.txt" \
+        UPGRADE_TLS_FIXTURE_CA="$TMP_DIR/ca.pem" \
+        cargo test --locked -p bifrost-cli --lib \
+        commands::upgrade::integrity::tests::mirrored_release_archive_transport_with_independent_trust_fixture \
+        -- --exact --ignored --nocapture
+fi

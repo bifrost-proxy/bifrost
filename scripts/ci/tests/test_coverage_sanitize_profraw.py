@@ -66,5 +66,31 @@ class CoverageProfileSanitizerTests(unittest.TestCase):
             self.assertEqual(result["quarantined"], 0)
 
 
+    def test_large_batch_isolates_corrupt_profile_via_merge_and_bisect(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            for idx in range(40):
+                name = f"profile-{idx:02d}-invalid.profraw" if idx == 23 else f"profile-{idx:02d}.profraw"
+                (root / name).write_bytes(b"data")
+            tool = root / "llvm-profdata"
+            tool.write_text(
+                "#!/bin/sh\n"
+                'for arg in "$@"; do\n'
+                '  case "$arg" in *invalid*) exit 1;; esac\n'
+                "done\n"
+                "exit 0\n",
+                encoding="utf-8",
+            )
+            tool.chmod(tool.stat().st_mode | stat.S_IXUSR)
+
+            result = MODULE.sanitize(root, str(tool))
+
+            self.assertEqual(result["checked"], 40)
+            self.assertEqual(result["quarantined"], 1)
+            self.assertEqual(result["invalid_profiles"], ["profile-23-invalid.profraw"])
+            self.assertTrue((root / "corrupt" / "profile-23-invalid.profraw").exists())
+            self.assertTrue((root / "profile-00.profraw").exists())
+
+
 if __name__ == "__main__":
     unittest.main()

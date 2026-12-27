@@ -40,6 +40,9 @@
 #   --lcov             Also write OUTPUT_DIR/lcov.info
 #   --html             Also write HTML report to OUTPUT_DIR/html
 #   --text             Print text table to stdout
+#   --skip-layer-reports
+#                      Skip unmerged unit-integration.json / e2e.json and
+#                      redundant text table when --text / --fail-under are unset
 #   --with-e2e         Also run E2E suites and merge their coverage
 #   --e2e-suite NAME   Limit E2E to rules, shell, runner, or the lightweight
 #                      proxy coverage set (requires --with-e2e)
@@ -75,6 +78,7 @@ WANT_JSON=1
 WANT_LCOV=0
 WANT_HTML=0
 WANT_TEXT=0
+SKIP_LAYER_REPORTS=0
 WITH_E2E=0
 RUN_GATE=0
 GATE_GAPS=0
@@ -110,6 +114,10 @@ while [[ $# -gt 0 ]]; do
       ;;
     --text)
       WANT_TEXT=1
+      shift
+      ;;
+    --skip-layer-reports)
+      SKIP_LAYER_REPORTS=1
       shift
       ;;
     --with-e2e)
@@ -229,15 +237,9 @@ fi
 snapshot_profiles() {
   local destination="$1"
   mkdir -p "$destination"
-  local profile
-  local found=0
-  shopt -s nullglob
-  for profile in "$PROFILE_ROOT"/*.profraw; do
-    mv "$profile" "$destination/"
-    found=1
-  done
-  shopt -u nullglob
-  if [[ "$found" -ne 1 ]]; then
+  local moved
+  moved="$(python3 -c 'import pathlib, shutil, sys; src, dst = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2]); files = list(src.glob("*.profraw")); [shutil.move(str(p), str(dst / p.name)) for p in files]; print(len(files))' "$PROFILE_ROOT" "$destination")"
+  if [[ "${moved:-0}" -lt 1 ]]; then
     echo -e "${RED}No coverage profiles were produced${NC}" >&2
     return 1
   fi
@@ -245,12 +247,17 @@ snapshot_profiles() {
 
 restore_profiles() {
   local source_dir="$1"
-  local profile
-  shopt -s nullglob
-  for profile in "$source_dir"/*.profraw; do
-    cp "$profile" "$PROFILE_ROOT/"
-  done
-  shopt -u nullglob
+  python3 -c 'import os, pathlib, shutil, sys
+src, dst = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2])
+for p in src.glob("*.profraw"):
+    target = dst / p.name
+    if target.exists():
+        target.unlink()
+    try:
+        os.link(p, target)
+    except OSError:
+        shutil.copy2(p, target)
+' "$source_dir" "$PROFILE_ROOT"
 }
 
 sanitize_profiles() {
@@ -377,17 +384,45 @@ main() {
   step "Resetting previous coverage profile data"
   cargo llvm-cov clean --workspace
 
+  # Ensure web/dist/index.html exists BEFORE the first instrumented build so
+  # bifrost-admin/build.rs does not create web/dist mid-build (which would bump
+  # web/dist's mtime past the build-script timestamp and force a full rebuild
+  # of bifrost-admin when step 3 builds the E2E binaries).
+  if [[ "${BIFROST_PREBUILT_WEB_DIST:-0}" == "1" && ! -f "$ROOT_DIR/web/dist/index.html" ]]; then
+    mkdir -p "$ROOT_DIR/web/dist"
+    printf '<!DOCTYPE html><html><head><title>Bifrost Admin</title></head><body><h1>Frontend not built</h1></body></html>
+' >"$ROOT_DIR/web/dist/index.html"
+  fi
+
   # 2. Unit + integration tests, keep raw profiles (--no-report).
   step "Running unit + integration tests with instrumentation"
-  NO_PROXY='*' no_proxy='*' \
-    cargo llvm-cov "${SCOPE_ARGS[@]}" --all-features --no-report --jobs "$JOBS"
+  if [[ "${BIFROST_COVERAGE_NO_NEXTEST:-0}" != "1" ]] && command -v cargo-nextest >/dev/null 2>&1; then
+    echo -e "${BLUE}Runner   :${NC} cargo-nextest (pooled %16m llvm-cov profiles)"
+    (
+      eval "$(cargo llvm-cov show-env --sh)"
+      export CARGO_TARGET_DIR="$PROFILE_ROOT"
+      export CARGO_LLVM_COV_TARGET_DIR="$PROFILE_ROOT"
+      export CARGO_LLVM_COV_BUILD_DIR="$PROFILE_ROOT"
+      # Pool profiles per binary (%16m) instead of per-PID (%p) so 9,500+
+      # nextest child processes write ~120 pooled files (~300 MB) instead of
+      # 10,000+ raw files (~25 GB).
+      export LLVM_PROFILE_FILE="$PROFILE_ROOT/bifrost-unit-%16m.profraw"
+      NO_PROXY='*' no_proxy='*' \
+        cargo nextest run "${SCOPE_ARGS[@]}" --all-features \
+        --build-jobs "$JOBS" --test-threads "$JOBS" --no-fail-fast
+    )
+  else
+    echo -e "${BLUE}Runner   :${NC} cargo-llvm-cov test"
+    NO_PROXY='*' no_proxy='*' \
+      cargo llvm-cov "${SCOPE_ARGS[@]}" --all-features --no-report --jobs "$JOBS"
+  fi
   # A lifecycle test may intentionally terminate an instrumented child before
   # LLVM flushes its profile header. Quarantine only those corrupt child
   # profiles before the first report; valid test profiles remain mandatory, so
   # an all-corrupt run still fails closed in cargo llvm-cov report.
   sanitize_profiles "$PROFILE_ROOT" "unit-integration-profile-sanitizer.json"
 
-  if [[ "$WANT_JSON" -eq 1 ]]; then
+  if [[ "$WANT_JSON" -eq 1 && "$SKIP_LAYER_REPORTS" -ne 1 ]]; then
     cargo llvm-cov report --json --output-path "$OUTPUT_DIR/unit-integration.json"
     echo -e "${GREEN}Unit+integration JSON : $OUTPUT_DIR/unit-integration.json${NC}"
   fi
@@ -412,7 +447,7 @@ main() {
     export CARGO_LLVM_COV_TARGET_DIR="$PROFILE_ROOT"
     export CARGO_LLVM_COV_BUILD_DIR="$PROFILE_ROOT"
     export LLVM_PROFILE_FILE="$PROFILE_ROOT/bifrost-e2e-%p-%16m.profraw"
-    cargo build --bin bifrost --bin bifrost-e2e --jobs "$JOBS"
+    cargo build --workspace --all-features --bin bifrost --bin bifrost-e2e --jobs "$JOBS"
     export BIFROST_BIN="$PROFILE_ROOT/debug/bifrost"
     export BIFROST_E2E_BIN="$PROFILE_ROOT/debug/bifrost-e2e"
     mkdir -p target/release
@@ -429,7 +464,7 @@ main() {
     snapshot_profiles "$e2e_profiles"
     sanitize_profiles "$e2e_profiles" "e2e-profile-sanitizer.json"
     restore_profiles "$e2e_profiles"
-    if [[ "$WANT_JSON" -eq 1 ]]; then
+    if [[ "$WANT_JSON" -eq 1 && "$SKIP_LAYER_REPORTS" -ne 1 ]]; then
       cargo llvm-cov report --json --output-path "$OUTPUT_DIR/e2e.json"
       echo -e "${GREEN}E2E JSON : $OUTPUT_DIR/e2e.json${NC}"
     fi
@@ -456,7 +491,7 @@ main() {
       echo -e "${RED}llvm-cov hard floor (--fail-under) not met${NC}"
       exit 1
     }
-  else
+  elif [[ "$WANT_TEXT" -eq 1 || "$SKIP_LAYER_REPORTS" -ne 1 ]]; then
     cargo llvm-cov report || {
       echo -e "${RED}llvm-cov report failed${NC}"
       exit 1

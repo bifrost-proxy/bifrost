@@ -15,6 +15,15 @@ require_command() {
 
 require_command cargo
 require_command cargo-deny
+
+echo "==> Checking duplicate Rust dependencies with cargo-deny"
+cargo deny check bans --hide-inclusion-graph
+
+if [[ "${SKIP_UDEPS:-0}" == "1" ]]; then
+  echo "==> Skipping cargo-udeps (SKIP_UDEPS=1; no Cargo manifest/lockfile or crate Rust changes)"
+  exit 0
+fi
+
 require_command cargo-udeps
 require_command rustup
 
@@ -23,9 +32,6 @@ if ! rustup toolchain list | grep -q '^nightly'; then
   echo "hint: rustup toolchain install nightly --profile minimal" >&2
   exit 1
 fi
-
-echo "==> Checking duplicate Rust dependencies with cargo-deny"
-cargo deny check bans --hide-inclusion-graph
 
 echo "==> Checking unused Rust dependencies with cargo-udeps"
 nightly_rustc="$(rustup which --toolchain nightly rustc)"
