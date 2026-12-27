@@ -118,7 +118,7 @@ def run(folder, binary, sb, admin_bin):
         folders = [folder / "g0", folder / "g1"]
         for f in folders:
             f.mkdir(mode=0o700)
-        base, src, dst, _, receiver = seed(folders[0], sb, allowed[0])
+        base, src, dst, _, receiver = seed(folders[0], sb, [allowed[0]], [allowed[0]])
         shutil.copytree(folders[0] / "data", folders[1] / "data")
         source_key = json.loads((folders[0] / "data/devices.json").read_text())["rows"][src]["secret"]
         ports = {allowed[0], denied[0]}

@@ -11,6 +11,7 @@ mod etcd;
 mod ha_config;
 #[cfg(target_os = "linux")]
 mod ha_runtime;
+mod reject_rst;
 use bifrost_admin::policy::{
     devices::{
         Account, PrivateIdentity, PrivateNetworkPolicy, PrivateNetworkPolicySpec, PrivateRule,
@@ -19,6 +20,8 @@ use bifrost_admin::policy::{
 };
 pub(crate) use bridge_registry::{BridgeProtocol, BridgeRegistration};
 use parking_lot::Mutex;
+use reject_rst::tcp_reject_reset;
+pub(super) use reject_rst::ConsumeOutcome;
 use serde::Deserialize;
 use std::{
     collections::HashMap,
@@ -820,6 +823,7 @@ impl Network {
     #[cfg(test)]
     pub(super) fn consume(&self, source: &Account, packet: &[u8], policies: &Center) -> bool {
         self.consume_member(source, packet, policies, &None)
+            .is_consumed()
     }
     pub(super) fn consume_member(
         &self,
@@ -827,59 +831,70 @@ impl Network {
         packet: &[u8],
         policies: &Center,
         member: &Option<MemberStamp>,
-    ) -> bool {
+    ) -> ConsumeOutcome {
         if !reserved_destination(packet)
             || (self.dynamic && !policies.devices.private_network_reserved())
         {
-            return false;
-        }
-        let policy = self.snapshot(policies);
-        if !policy.enabled || policies.view().broken {
-            return true;
+            return ConsumeOutcome::NotPrivate;
         }
         let Some(parsed) = parse(packet) else {
-            return true;
+            return ConsumeOutcome::Consumed;
         };
         let t = parsed.tuple;
         if source.is_revoked() || source.address != Some(t.src.into()) || t.src == t.dst {
-            return true;
+            return ConsumeOutcome::Consumed;
         }
+        let policy = self.snapshot(policies);
         if t.dst == bridge_registry::GATEWAY {
             // The gateway IP is a terminal private namespace, not an ordinary
             // proxy target. DNS replies are handled separately before consume.
-            if self.private_bridge_enabled() {
+            if policy.enabled && !policies.view().broken && self.private_bridge_enabled() {
                 self.bridge_response(source, packet, &parsed, policies, policy.revision);
             }
-            return true;
+            return ConsumeOutcome::Consumed;
+        }
+        if policies
+            .devices
+            .target("wireguard", &source.id)
+            .as_deref()
+            .is_none_or(|target| target == "deny")
+        {
+            return ConsumeOutcome::Consumed;
+        }
+        let reject = || {
+            tcp_reject_reset(packet, &parsed)
+                .map_or(ConsumeOutcome::Consumed, ConsumeOutcome::RejectedTcp)
+        };
+        if !policy.enabled || policies.view().broken {
+            return reject();
         }
         let now = Instant::now();
         let mut state = self.state.lock();
         // A snapshot fetched before the registry lock may be outdated.
         // Do not let a stale admission reap newly authorized flow entries.
         if !self.policy_valid(policies, policy.revision) {
-            return true;
+            return reject();
         }
-        let (Some(from), Some(to)) = (state.online.get(&t.src), state.online.get(&t.dst)) else {
-            return true;
+        let Some(from) = state
+            .online
+            .get(&t.src)
+            .filter(|p| p.account.id == source.id && !p.account.is_revoked())
+        else {
+            return ConsumeOutcome::Consumed;
         };
-        if from.account.id != source.id || from.account.is_revoked() || to.account.is_revoked() {
-            return true;
-        }
+        let Some(to) = state.online.get(&t.dst).filter(|p| !p.account.is_revoked()) else {
+            return reject();
+        };
         let from_generation = from.generation;
         let to_generation = to.generation;
         let dest_id = to.account.id.clone();
         if policies
             .devices
-            .target("wireguard", &source.id)
+            .target("wireguard", &dest_id)
             .as_deref()
             .is_none_or(|target| target == "deny")
-            || policies
-                .devices
-                .target("wireguard", &dest_id)
-                .as_deref()
-                .is_none_or(|target| target == "deny")
         {
-            return true;
+            return reject();
         }
         let sender = to.sender.clone();
         let permitted = policy.allows(&source.id, &dest_id, t.proto, t.dport);
@@ -900,10 +915,10 @@ impl Network {
             .is_some_and(|f| valid(f, to_generation, from_generation));
         // A new TCP association can only start with an authorized SYN.
         if !existing_forward && !existing_reverse && !(permitted && (t.proto == 17 || parsed.syn)) {
-            return true;
+            return reject();
         }
         if existing_reverse && parsed.syn && !permitted {
-            return true;
+            return reject();
         }
         if !existing_forward && !existing_reverse {
             state.flows.retain(|key, flow| {
@@ -919,11 +934,11 @@ impl Network {
                     .count()
                     >= MAX_FLOWS_PER_PEER
             {
-                return true;
+                return reject();
             }
         }
         if source.is_revoked() {
-            return true;
+            return ConsumeOutcome::Consumed;
         }
         // Reverse traffic retains the initiating stamp; it must never mint
         // authority again on lease reacquisition or epoch change.
@@ -935,10 +950,10 @@ impl Network {
             self.mint_flow(&source.id, t.src, &dest_id, t.dst)
         };
         let Some(ha) = ha else {
-            return true;
+            return ConsumeOutcome::Consumed;
         };
         if !self.member_matches_flow(member, &ha) {
-            return true;
+            return ConsumeOutcome::Consumed;
         }
         let mut bytes = packet.to_vec();
         bytes[8] -= 1;
@@ -996,7 +1011,7 @@ impl Network {
                 );
             }
         }
-        true
+        ConsumeOutcome::Consumed
     }
 
     /// Recheck queued data after revocation or peer replacement, before encryption.

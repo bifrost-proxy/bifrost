@@ -196,7 +196,11 @@ def source_record(protocol, name, key, address=None):
                 feed_secret=secrets.token_hex(32) if address else None)
 
 
-def seed(folder, sb, forward_tcp, forward_udp, reverse_tcp, reverse_udp):
+def seed(folder, sb, forward_tcp, forward_udp=None, reverse_tcp=(), reverse_udp=()):
+    forward_tcp = [forward_tcp] if isinstance(forward_tcp, int) else list(forward_tcp)
+    forward_udp = list(forward_tcp) if forward_udp is None else list(forward_udp)
+    reverse_tcp = list(reverse_tcp)
+    reverse_udp = list(reverse_udp)
     env = listeners(sb)
     server, bootstrap, a, b = pair(sb), pair(sb), pair(sb), pair(sb)
     env.update(BIFROST_WIREGUARD_PRIVATE_KEY=server[0],
@@ -219,12 +223,12 @@ def seed(folder, sb, forward_tcp, forward_udp, reverse_tcp, reverse_udp):
                             private_namespace_reserved=True))
     assert len(forward_tcp) + len(forward_udp) <= 128
     assert len(reverse_tcp) + len(reverse_udp) <= 128
-    env["BIFROST_WIREGUARD_PRIVATE_NETWORK_ACL"] = json.dumps({
-        "rules": [
-            {"from": a_id, "to": b_id, "tcp": forward_tcp, "udp": forward_udp},
-            {"from": b_id, "to": a_id, "tcp": reverse_tcp, "udp": reverse_udp},
-        ],
-    })
+    rules = []
+    if forward_tcp or forward_udp:
+        rules.append({"from": a_id, "to": b_id, "tcp": forward_tcp, "udp": forward_udp})
+    if reverse_tcp or reverse_udp:
+        rules.append({"from": b_id, "to": a_id, "tcp": reverse_tcp, "udp": reverse_udp})
+    env["BIFROST_WIREGUARD_PRIVATE_NETWORK_ACL"] = json.dumps({"rules": rules})
     receiver = {
         "type": "wireguard", "tag": "private-peer", "system": False,
         "address": [B_IP + "/32"], "private_key": b[0], "mtu": 1280,

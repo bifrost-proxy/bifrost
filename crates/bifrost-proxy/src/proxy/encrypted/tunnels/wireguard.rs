@@ -522,9 +522,13 @@ impl Peer {
                         );
                         break;
                     }
-                    if !self.private_network.as_ref().is_some_and(|network| {
-                        network.consume_member(&self.account, pkt, policies, &self.ha_member)
-                    }) {
+                    let outcome = self.private_network.as_ref().map_or(
+                        private_network::ConsumeOutcome::NotPrivate,
+                        |network| {
+                            network.consume_member(&self.account, pkt, policies, &self.ha_member)
+                        },
+                    );
+                    if !outcome.is_consumed() {
                         if let Some(network) =
                             self.private_network.as_ref().filter(|n| n.ha_enabled())
                         {
@@ -534,6 +538,8 @@ impl Peer {
                         } else {
                             let _ = tx.try_send(pkt.to_vec());
                         }
+                    } else if let private_network::ConsumeOutcome::RejectedTcp(rst) = outcome {
+                        self.send_private_reply(&rst, addr, out);
                     }
                     break;
                 }
@@ -544,7 +550,9 @@ impl Peer {
                     self.presence.authenticated(addr);
                     self.received(addr, pkt.len());
                     if !self.private_network.as_ref().is_some_and(|network| {
-                        network.consume_member(&self.account, pkt, policies, &self.ha_member)
+                        network
+                            .consume_member(&self.account, pkt, policies, &self.ha_member)
+                            .is_consumed()
                     }) {
                         if let Some(network) =
                             self.private_network.as_ref().filter(|n| n.ha_enabled())
@@ -562,6 +570,21 @@ impl Peer {
             }
         }
         Ok(())
+    }
+
+    fn send_private_reply(&mut self, reply: &[u8], addr: SocketAddr, out: &mut [u8]) {
+        let mut emit = || {
+            if self.tunnel.time_since_last_handshake().is_some() {
+                if let TunnResult::WriteToNetwork(bytes) = self.tunnel.encapsulate(reply, out) {
+                    let _ = self.socket.try_send_to(bytes, addr);
+                }
+            }
+        };
+        if let Some(network) = self.private_network.clone().filter(|n| n.ha_enabled()) {
+            let _ = network.with_member(&self.ha_member, &self.account, emit);
+        } else {
+            emit();
+        }
     }
 
     async fn transport(
@@ -876,6 +899,19 @@ mod udp_tunnel_tests {
             PacketBuilder::ipv4(B, A, 64).tcp(7455, 3333, 8, 8192).syn().ack(6).write(&mut synack, &[]).unwrap();
             b.send(&synack).await;
             assert_eq!(a.recv().await[33] & 0x12, 0x12);
+            // A denied TCP SYN must return an immediate RST|ACK to the sender so
+            // client TCP stacks do not keep retransmitting SYNs across policy flips.
+            let mut denied_syn = Vec::new();
+            PacketBuilder::ipv4(A, B, 64).tcp(3334, 7456, 42, 8192).syn().write(&mut denied_syn, &[]).unwrap();
+            a.send(&denied_syn).await;
+            let rst = a.recv().await;
+            assert_eq!(&rst[12..16], &B);
+            assert_eq!(&rst[16..20], &A);
+            assert_eq!(u16::from_be_bytes([rst[20], rst[21]]), 7456);
+            assert_eq!(u16::from_be_bytes([rst[22], rst[23]]), 3334);
+            assert_eq!(rst[33] & 0x14, 0x14);
+            assert_eq!(u32::from_be_bytes([rst[28], rst[29], rst[30], rst[31]]), 43);
+            assert!(timeout(Duration::from_millis(100), b.recv()).await.is_err());
 
             // Dynamic private DNS answers only authorized peers, without recursion.
             use hickory_resolver::proto::{op::{Message, OpCode, Query, ResponseCode}, rr::{Name, RecordType}};
