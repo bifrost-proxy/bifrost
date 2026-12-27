@@ -1309,6 +1309,50 @@ async fn private_network_policy_route_cas_and_local_cors() {
     assert!(enabled.starts_with("HTTP/1.1 200"), "{enabled}");
     assert!(enabled.contains("\"revision\":2"));
     assert!(enabled.contains("\"effective\":true"));
+    let service_get=send("GET /_bifrost/api/policy/private-services HTTP/1.1\r\nHost: 127.0.0.1:9900\r\nOrigin: tauri://localhost\r\nConnection: close\r\n\r\n".into()).await;
+    assert!(service_get.starts_with("HTTP/1.1 200"));
+    assert!(service_get.contains("\"available\":true"));
+    assert!(service_get.contains("\"records\":[]"));
+    assert!(service_get
+        .to_ascii_lowercase()
+        .contains("cache-control: no-store"));
+    let service_body = r#"{"action":"publish","device_id":"00000000-0000-0000-0000-000000000001","service":"sill","transport":"tcp","port":7455,"ttl_seconds":60}"#;
+    let service_post = |origin: &str, csrf_header: &str| {
+        format!("POST /_bifrost/api/policy/private-services HTTP/1.1\r\nHost: 127.0.0.1:9900\r\nOrigin: {origin}\r\n{csrf_header}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{service_body}",service_body.len())
+    };
+    assert!(send(service_post("https://evil.example", &csrf))
+        .await
+        .starts_with("HTTP/1.1 403"));
+    assert!(send(service_post("tauri://localhost", ""))
+        .await
+        .starts_with("HTTP/1.1 403"));
+    assert!(send(service_post("tauri://localhost", &csrf))
+        .await
+        .starts_with("HTTP/1.1 400"));
+    let create_body = r#"{"revision":2,"action":"create","name":"Synthetic service owner","protocol":"wireguard","target":"auto"}"#;
+    let creation=send(format!("POST /_bifrost/api/policy/devices HTTP/1.1\r\nHost: 127.0.0.1:9900\r\nOrigin: tauri://localhost\r\n{csrf}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{create_body}",create_body.len())).await;
+    assert!(
+        creation.starts_with("HTTP/1.1 200"),
+        "managed fixture create failed"
+    );
+    let owner = state
+        .policies
+        .devices
+        .accounts("wireguard")
+        .into_iter()
+        .next()
+        .unwrap()
+        .id;
+    let send_service = |body: String| {
+        format!("POST /_bifrost/api/policy/private-services HTTP/1.1\r\nHost: 127.0.0.1:9900\r\nOrigin: tauri://localhost\r\n{csrf}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len())
+    };
+    let approved=send(send_service(serde_json::json!({"action":"publish","device_id":owner,"service":"sill","transport":"tcp","port":7455,"ttl_seconds":60}).to_string())).await;
+    assert!(approved.starts_with("HTTP/1.1 200"));
+    assert!(approved.contains("\"service\":\"sill\""));
+    assert!(approved.contains("\"port\":7455"));
+    let removed=send(send_service(serde_json::json!({"action":"withdraw","device_id":owner,"service":"sill","transport":"tcp","port":7455}).to_string())).await;
+    assert!(removed.starts_with("HTTP/1.1 200"));
+    assert!(removed.contains("\"records\":[]"));
     let conflict = send(post("tauri://localhost", &csrf)).await;
     assert!(conflict.starts_with("HTTP/1.1 409"), "{conflict}");
     state.policies.devices.detach("wireguard");

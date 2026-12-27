@@ -116,6 +116,20 @@ impl State {
         Some((member, ip))
     }
 
+    pub(super) fn canonical_service_identity(&self, id: &str) -> Option<PrivateIdentity> {
+        let (device, ip) = self.canonical(id)?;
+        Some(PrivateIdentity {
+            protocol: "wireguard".into(),
+            source_id: id.into(),
+            canonical_id: id.into(),
+            ip,
+            source_generation: device.account.revoked.clone(),
+            canonical_generation: device.account.revoked.clone(),
+            source_listener: device.listener.epoch.clone(),
+            canonical_listener: device.listener.epoch.clone(),
+        })
+    }
+
     fn association<'a>(&'a self, protocol: &str, source_id: &'a str) -> Option<Association<'a>> {
         let source = self.member(protocol, source_id)?;
         let canonical_id = if protocol == "wireguard" {

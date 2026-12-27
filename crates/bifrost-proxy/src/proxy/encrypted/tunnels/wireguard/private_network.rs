@@ -18,6 +18,7 @@ mod slot;
 use bifrost_admin::policy::{
     devices::{
         Account, PrivateIdentity, PrivateNetworkPolicy, PrivateNetworkPolicySpec, PrivateRule,
+        PrivateServiceTransport,
     },
     Center,
 };
@@ -672,6 +673,146 @@ impl Network {
         ))
     }
 
+    /// Direct authenticated WireGuard only. Build and immediately send
+    /// exact service SRV records while the identity/ACL guard is held; no
+    /// cross-protocol queued directory responses or public DNS recursion.
+    pub(super) fn service_dns_reply(
+        &self,
+        source: &Account,
+        packet: &[u8],
+        policies: &Center,
+        send: impl FnOnce(&[u8]),
+    ) -> bool {
+        use hickory_resolver::proto::{
+            op::{Message, MessageType, OpCode, ResponseCode},
+            rr::{rdata::SRV, DNSClass, Name, RData, Record, RecordType},
+        };
+        // Avoid parsing ordinary forwarded traffic twice.
+        if !self.dynamic
+            || self.ha_enabled
+            || packet.len() < 28
+            || packet.len() > 28 + 512
+            || packet[0] != 0x45
+            || packet[9] != 17
+            || packet[16..20] != [10, 77, 0, 1]
+            || packet[22..24] != [0, 53]
+        {
+            return false;
+        }
+        let Some(parsed) = parse(packet) else {
+            return false;
+        };
+        let t = parsed.tuple;
+        if t.dst != Ipv4Addr::new(10, 77, 0, 1) || t.proto != 17 || t.dport != 53 {
+            return false;
+        }
+        let Ok(request) = Message::from_vec(&packet[28..]) else {
+            return false;
+        };
+        if request.metadata.message_type != MessageType::Query
+            || request.metadata.op_code != OpCode::Query
+            || request.queries.len() != 1
+        {
+            return false;
+        }
+        let query = &request.queries[0];
+        if query.query_type() != RecordType::SRV {
+            return false;
+        }
+        let name = query.name().to_ascii().to_ascii_lowercase();
+        let Some(label) = name.strip_suffix(".services.bifrost.internal.") else {
+            return false;
+        };
+        let Some((service, transport)) = label
+            .strip_prefix('_')
+            .and_then(|label| label.rsplit_once("._"))
+        else {
+            return false;
+        };
+        let transport = match transport {
+            "tcp" => PrivateServiceTransport::Tcp,
+            "udp" => PrivateServiceTransport::Udp,
+            _ => return false,
+        };
+        let policy = self.snapshot(policies);
+        if !policy.enabled
+            || source.address != Some(t.src.into())
+            || source.is_revoked()
+            || query.query_class() != DNSClass::IN
+            || !self.take_dns_budget(&source.id)
+        {
+            return true;
+        }
+        let _ = policies.with_private_service_records(
+            policy.revision,
+            source,
+            service,
+            transport,
+            |records| {
+                let mut response = Message::response(request.metadata.id, request.metadata.op_code);
+                response.metadata.authoritative = true;
+                response.metadata.recursion_desired = request.metadata.recursion_desired;
+                response.queries = request.queries.clone();
+                if records.is_empty() {
+                    response.metadata.response_code = ResponseCode::NXDomain;
+                }
+                for record in records {
+                    let Ok(target) =
+                        Name::from_ascii(format!("device-{}.bifrost.internal.", record.device_id))
+                    else {
+                        return;
+                    };
+                    response.add_answer(Record::from_rdata(
+                        query.name().clone(),
+                        u32::from(record.ttl_seconds.min(5)),
+                        RData::SRV(SRV::new(0, 0, record.port, target)),
+                    ));
+                }
+                let Ok(payload) = response.to_vec() else {
+                    return;
+                };
+                if payload.len() > 512 {
+                    return;
+                }
+                let mut bytes = Vec::new();
+                if etherparse::PacketBuilder::ipv4(t.dst.octets(), t.src.octets(), 64)
+                    .udp(t.dport, t.sport)
+                    .write(&mut bytes, &payload)
+                    .is_ok()
+                {
+                    send(&bytes);
+                }
+            },
+        );
+        // Never fall through for a recognized directory query.
+        true
+    }
+
+    fn take_dns_budget(&self, canonical_id: &str) -> bool {
+        let now = Instant::now();
+        let mut state = self.state.lock();
+        if !state.dns_limits.contains_key(canonical_id) {
+            state.dns_limits.retain(|_, (last, _)| {
+                now.saturating_duration_since(*last) < Duration::from_secs(60)
+            });
+            if state.dns_limits.len() >= 1024 {
+                return false;
+            }
+        }
+        let limit = state
+            .dns_limits
+            .entry(canonical_id.to_owned())
+            .or_insert((now, 0));
+        if now.saturating_duration_since(limit.0) >= Duration::from_secs(1) {
+            *limit = (now, 0);
+        }
+        if limit.1 >= self.dns_rate {
+            return false;
+        }
+        limit.1 += 1;
+        true
+    }
+
     /// The reserved gateway address offers a non-recursive, ACL-filtered
     /// private DNS service over an already authenticated WireGuard session.
     /// Unrecognized or unauthorized names never reach public DNS.
@@ -764,28 +905,8 @@ impl Network {
         {
             return None;
         }
-        {
-            let now = Instant::now();
-            let mut state = self.state.lock();
-            if !state.dns_limits.contains_key(canonical_id) {
-                state.dns_limits.retain(|_, (last, _)| {
-                    now.saturating_duration_since(*last) < Duration::from_secs(60)
-                });
-                if state.dns_limits.len() >= 1024 {
-                    return None;
-                }
-            }
-            let limit = state
-                .dns_limits
-                .entry(canonical_id.to_owned())
-                .or_insert((now, 0));
-            if now.saturating_duration_since(limit.0) >= Duration::from_secs(1) {
-                *limit = (now, 0);
-            }
-            if limit.1 >= self.dns_rate {
-                return None;
-            }
-            limit.1 += 1;
+        if !self.take_dns_budget(canonical_id) {
+            return None;
         }
         let request = Message::from_vec(query_bytes).ok()?;
         if request.metadata.message_type != MessageType::Query
@@ -1229,6 +1350,141 @@ mod tests {
             .set_private_network_policy(policy.revision, proposed)
             .is_err());
         assert!(!center.devices.private_network_reserved());
+    }
+
+    #[test]
+    fn service_dns_only_lists_current_explicit_port_authorizations() {
+        use bifrost_admin::policy::devices::{Endpoint, PrivateServiceTransport};
+        use hickory_resolver::proto::{
+            op::{Message, ResponseCode},
+            rr::RData,
+        };
+        const A_ID: &str = "00000000-0000-0000-0000-000000000001";
+        const B_ID: &str = "00000000-0000-0000-0000-000000000002";
+        let dir = tempfile::tempdir().unwrap();
+        let row = |ip: [u8; 4]| serde_json::json!({"protocol":"wireguard","name":"fixture","target":"auto","enabled":true,"secret":"test","feed_secret":null,"address":Ipv4Addr::from(ip).to_string()});
+        std::fs::write(
+            dir.path().join("devices.json"),
+            serde_json::to_vec(
+                &serde_json::json!({"revision":1,"rows":{(A_ID):row(A),(B_ID):row(B)}}),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let center = Center::open(dir.path());
+        let acl = serde_json::json!({"rules":[{"from":A_ID,"to":B_ID,"tcp":[7455]}]}).to_string();
+        let network = Network::production(Some(&acl), None).unwrap();
+        network.initialize(&center).unwrap();
+        center.devices.attach(
+            "wireguard",
+            51820,
+            Endpoint::Wireguard {
+                public_key: "test".into(),
+                reserved: vec![],
+                private_network: true,
+            },
+            vec![],
+        );
+        let accounts = center.devices.accounts("wireguard");
+        let a = accounts.iter().find(|a| a.id == A_ID).unwrap();
+        let b = accounts.iter().find(|a| a.id == B_ID).unwrap();
+        let make_query = |name: &str, typ: u8, src: [u8; 4]| {
+            let mut query = vec![0, 1, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0];
+            for label in name.split('.') {
+                query.push(label.len() as u8);
+                query.extend_from_slice(label.as_bytes());
+            }
+            query.extend_from_slice(&[0, 0, typ, 0, 1]);
+            let mut packet = Vec::new();
+            PacketBuilder::ipv4(src, [10, 77, 0, 1], 64)
+                .udp(1234, 53)
+                .write(&mut packet, &query)
+                .unwrap();
+            packet
+        };
+        let query = make_query("_sill._tcp.services.bifrost.internal", 33, A);
+        let resolve = |source: &Account, packet: &[u8]| {
+            let mut reply = None;
+            assert!(
+                network.service_dns_reply(source, packet, &center, |packet| {
+                    reply = Some(Message::from_vec(&packet[28..]).unwrap());
+                })
+            );
+            reply
+        };
+        let unknown = resolve(a, &query).unwrap();
+        assert_eq!(unknown.metadata.response_code, ResponseCode::NXDomain);
+        center
+            .approve_private_service(
+                B_ID.into(),
+                "sill".into(),
+                PrivateServiceTransport::Tcp,
+                443,
+                60,
+            )
+            .unwrap();
+        assert_eq!(
+            resolve(a, &query).unwrap().to_vec().unwrap(),
+            unknown.to_vec().unwrap()
+        );
+        center
+            .approve_private_service(
+                B_ID.into(),
+                "sill".into(),
+                PrivateServiceTransport::Tcp,
+                7455,
+                60,
+            )
+            .unwrap();
+        center
+            .approve_private_service(
+                B_ID.into(),
+                "sill".into(),
+                PrivateServiceTransport::Udp,
+                7455,
+                60,
+            )
+            .unwrap();
+        let answer = resolve(a, &query).unwrap();
+        assert_eq!(answer.answers.len(), 1);
+        assert!(matches!(&answer.answers[0].data,RData::SRV(srv) if srv.port()==7455));
+        let wrong = make_query("_sill._udp.services.bifrost.internal", 33, A);
+        assert_eq!(
+            resolve(a, &wrong).unwrap().metadata.response_code,
+            ResponseCode::NXDomain
+        );
+        assert!(resolve(b, &query).is_none());
+        let self_query = make_query("_sill._tcp.services.bifrost.internal", 33, B);
+        assert_eq!(
+            resolve(b, &self_query).unwrap().metadata.response_code,
+            ResponseCode::NXDomain
+        );
+        let policy = network.snapshot(&center);
+        let bridge = network
+            .private_dns_payload(A_ID, &query[28..], &center, policy.revision)
+            .unwrap();
+        assert_eq!(
+            Message::from_vec(&bridge).unwrap().metadata.response_code,
+            ResponseCode::NXDomain
+        );
+        let ordinary = make_query(&format!("device-{B_ID}.bifrost.internal"), 1, A);
+        assert!(
+            !network.service_dns_reply(a, &ordinary, &center, |_| panic!(
+                "ordinary A misclassified"
+            ))
+        );
+        assert!(network.dns_reply(a, &ordinary, &center).is_some());
+        let mut deny = policy.spec();
+        deny.rules.clear();
+        center
+            .set_private_network_policy(policy.revision, deny)
+            .unwrap();
+        assert_eq!(
+            resolve(a, &query).unwrap().to_vec().unwrap(),
+            unknown.to_vec().unwrap()
+        );
+        center.devices.detach("wireguard");
+        assert!(resolve(a, &query).is_none());
     }
 
     #[tokio::test]

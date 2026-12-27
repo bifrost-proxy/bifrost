@@ -499,6 +499,22 @@ impl Peer {
                     if !self.member_valid() {
                         return Err(io::ErrorKind::PermissionDenied.into());
                     }
+                    // WriteToTunnelV4 has just selected an authenticated
+                    // BoringTun session; send immediately under the guard,
+                    // not through a separate queue.
+                    if self.private_network.as_ref().is_some_and(|network| {
+                        network.service_dns_reply(&self.account, pkt, policies, |reply| {
+                            if self.tunnel.time_since_last_handshake().is_some() {
+                                if let TunnResult::WriteToNetwork(bytes) =
+                                    self.tunnel.encapsulate(reply, out)
+                                {
+                                    let _ = self.socket.try_send_to(bytes, addr);
+                                }
+                            }
+                        })
+                    }) {
+                        break;
+                    }
                     if let Some((revision, reply)) = self
                         .private_network
                         .as_ref()
