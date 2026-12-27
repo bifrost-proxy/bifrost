@@ -98,7 +98,10 @@ impl Devices {
         key: &[u8; 32],
     ) -> Option<PrivateHaProjection> {
         let state = self.state.read();
-        if state.broken || !self.private_network_reserved() {
+        if state.broken
+            || !self.private_network_reserved()
+            || state.store.rows.values().any(|r| r.private_only)
+        {
             return None;
         }
         let listener = state.listeners.get("wireguard")?;
@@ -206,6 +209,7 @@ mod tests {
                     secret: "SHOULD_NEVER_EXPORT_1".into(),
                     feed_secret: Some("SHOULD_NEVER_EXPORT_2".into()),
                     address: Some(IpAddr::from([10, 77, 0, 2])),
+                    private_only: false,
                 },
             );
         }

@@ -1338,3 +1338,181 @@ fn pure_wireguard_namespace_reservation_persists_without_binding() {
         .reserve_private_network_namespace()
         .is_err());
 }
+
+#[test]
+fn private_only_static_scope_and_address_lifecycle() {
+    let dir = tempfile::tempdir().unwrap();
+    let center = Center::open(dir.path());
+    let create = |name| json!({"action":"create_private_wireguard","name":name});
+    assert!(apply(&center, create("A")).is_err());
+    center
+        .seed_private_network_policy(
+            Some(PrivateNetworkPolicySpec {
+                enabled: true,
+                ..Default::default()
+            }),
+            false,
+        )
+        .unwrap();
+    center.devices.set_private_policy_runtime(true);
+    center.devices.attach(
+        "wireguard",
+        8000,
+        Endpoint::Wireguard {
+            public_key: STANDARD.encode([11; 32]),
+            reserved: vec![[10, 77, 0, 2].into()],
+            private_network: true,
+        },
+        vec![],
+    );
+    let first = apply(&center, create("A")).unwrap();
+    let id = first["rows"][0]["id"].as_str().unwrap().to_owned();
+    let first_profile = apply(
+        &center,
+        json!({"action":"export_private_wireguard","id":id,"host":"127.0.0.1"}),
+    )
+    .unwrap();
+    // These are offline serialization fixtures, not endpoint probes.
+    for host in ["192.168.1.1", "10.12.0.1", "172.16.0.1", "fd00::1", "::1"] {
+        assert!(apply(
+            &center,
+            json!({"action":"export_private_wireguard","id":id,"host":host})
+        )
+        .is_ok());
+    }
+    for host in [
+        "192.0.2.1",
+        "2001:db8::1",
+        "0.0.0.0",
+        "::",
+        "169.254.1.1",
+        "fe80::1",
+        "224.0.0.1",
+        "ff02::1",
+        "100.64.1.1",
+        "10.77.0.1",
+        "::ffff:192.168.1.1",
+        "gateway.example",
+    ] {
+        assert!(apply(
+            &center,
+            json!({"action":"export_private_wireguard","id":id,"host":host})
+        )
+        .is_err());
+    }
+    let before = center.devices.accounts("wireguard").pop().unwrap();
+    assert!(before.private_only());
+    assert_eq!(before.address, Some([10, 77, 0, 3].into()));
+    assert_eq!(
+        first_profile["config"]["endpoints"][0]["peers"][0]["allowed_ips"],
+        json!(["10.77.0.0/24"])
+    );
+    assert!(first_profile["config"].get("http_clients").is_none());
+    assert!(first_profile["config"].get("outbounds").is_none());
+    assert!(apply(
+        &center,
+        json!({"action":"export","id":id,"host":"127.0.0.1"})
+    )
+    .is_err());
+    assert!(apply(
+        &center,
+        json!({"action":"edit","id":id,"name":"A","target":"direct"})
+    )
+    .is_err());
+    assert!(center.devices.accounts("tuic").is_empty());
+    apply(&center, create("B")).unwrap();
+    let b = center
+        .devices
+        .accounts("wireguard")
+        .into_iter()
+        .find(|a| a.id != id)
+        .unwrap();
+    assert_ne!(before.address, b.address);
+    assert!(before.secret != b.secret);
+    apply(&center, json!({"action":"rotate","id":id})).unwrap();
+    assert!(before.is_revoked());
+    let rotated = center
+        .devices
+        .accounts("wireguard")
+        .into_iter()
+        .find(|a| a.id == id)
+        .unwrap();
+    assert!(rotated.private_only() && rotated.secret != before.secret);
+    assert_eq!(rotated.address, before.address);
+    apply(&center, json!({"action":"enable","id":id,"enabled":false})).unwrap();
+    assert!(rotated.is_revoked());
+    assert!(apply(
+        &center,
+        json!({"action":"export_private_wireguard","id":id,"host":"127.0.0.1"})
+    )
+    .is_err());
+    drop(center);
+    let reopened = Center::open(dir.path());
+    let state = reopened.devices.state.read();
+    assert!(!state.broken);
+    assert_eq!(state.store.rows[&id].address, before.address);
+    assert!(state.store.rows[&id]
+        .secret
+        .starts_with(PRIVATE_ONLY_KEY_PREFIX));
+    assert!(STANDARD.decode(&state.store.rows[&id].secret).is_err());
+    assert!(state.store.rows[&id].feed_secret.is_none());
+}
+
+#[test]
+fn private_only_invalid_tag_flag_and_duplicate_public_identity_fail_closed() {
+    let id = "00000000-0000-0000-0000-000000000001";
+    let other = "00000000-0000-0000-0000-000000000002";
+    let raw = [42u8; 32];
+    let mut equivalent = raw;
+    equivalent[0] ^= 1;
+    let key = STANDARD.encode(raw);
+    for (flag, secret, feed, duplicate, reserved) in [
+        (true, key.clone(), None, false, true),
+        (
+            false,
+            format!("{PRIVATE_ONLY_KEY_PREFIX}{key}"),
+            None,
+            false,
+            true,
+        ),
+        (
+            true,
+            format!("{PRIVATE_ONLY_KEY_PREFIX}{key}"),
+            Some("fixture"),
+            false,
+            true,
+        ),
+        (
+            true,
+            format!("{PRIVATE_ONLY_KEY_PREFIX}{key}"),
+            None,
+            true,
+            true,
+        ),
+        (
+            true,
+            format!("{PRIVATE_ONLY_KEY_PREFIX}{key}"),
+            None,
+            false,
+            false,
+        ),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut rows = json!({(id):{"protocol":"wireguard","name":"A","target":"auto","enabled":true,"secret":secret,"address":"10.77.0.3","private_only":flag,"feed_secret":feed}});
+        if duplicate {
+            rows[other] = json!({"protocol":"wireguard","name":"B","target":"auto","enabled":true,"secret":STANDARD.encode(equivalent),"address":"10.77.0.4","feed_secret":null});
+        }
+        std::fs::write(
+            dir.path().join("devices.json"),
+            serde_json::to_vec(
+                &json!({"revision":1,"private_namespace_reserved":reserved,"rows":rows}),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let center = Center::open(dir.path());
+        assert!(center.devices.state.read().broken);
+        assert!(center.devices.private_network_reserved());
+        assert!(center.devices_api(None).is_err());
+    }
+}
