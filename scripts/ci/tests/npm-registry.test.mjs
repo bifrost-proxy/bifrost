@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { alreadyPublished } from "../npm-registry.mjs";
+import { parsePublishConcurrency, runWithConcurrency } from "../../npm-publish.mjs";
 
 test("resume skips identical npm tarballs only", async (t) => {
   const dir = mkdtempSync(join(tmpdir(), "bifrost-npm-"));
@@ -21,4 +22,25 @@ test("resume skips identical npm tarballs only", async (t) => {
   assert.equal(await alreadyPublished(dir, request), true);
   writeFileSync(join(dir, "README.md"), "changed");
   await assert.rejects(alreadyPublished(dir, request), /differs/);
+});
+
+test("npm publish concurrency clamps input and bounds in-flight workers", async () => {
+  assert.equal(parsePublishConcurrency(undefined, 9), 3);
+  assert.equal(parsePublishConcurrency("0", 9), 3);
+  assert.equal(parsePublishConcurrency("bad", 9), 3);
+  assert.equal(parsePublishConcurrency("2", 9), 2);
+  assert.equal(parsePublishConcurrency("99", 9), 9);
+
+  let active = 0;
+  let peak = 0;
+  const items = [1, 2, 3, 4, 5, 6, 7];
+  const results = await runWithConcurrency(items, 3, async (item) => {
+    active += 1;
+    peak = Math.max(peak, active);
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    active -= 1;
+    return item * 10;
+  });
+  assert.equal(peak, 3);
+  assert.deepEqual(results, [10, 20, 30, 40, 50, 60, 70]);
 });

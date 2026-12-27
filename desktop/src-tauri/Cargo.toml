@@ -13,7 +13,18 @@ tauri-build = { version = "2", features = [] }
 tauri = { version = "2.11.1", features = ["image-png", "macos-private-api", "unstable"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-reqwest = { version = "0.12", features = ["blocking", "json"] }
+reqwest = { version = "0.12", default-features = false, features = [
+  "blocking",
+  "charset",
+  "http2",
+  "json",
+  "multipart",
+  "rustls-tls",
+  "rustls-tls-native-roots",
+  "socks",
+  "stream",
+  "system-proxy",
+] }
 open = "5.3.5"
 bifrost-tls = { path = "../../crates/bifrost-tls" }
 bifrost-core = { path = "../../crates/bifrost-core" }
@@ -42,6 +53,15 @@ objc2-app-kit = { version = "0.3", features = [
 objc2-quartz-core = { version = "0.3", features = ["CALayer"] }
 
 [workspace]
+
+[profile.release]
+# Match root Cargo.toml [profile.release] so desktop builds sharing
+# CARGO_TARGET_DIR reuse CLI-compiled rlibs instead of recompiling them.
+strip = "symbols"
+lto = "off"
+
+[profile.release.package.bifrost-desktop]
+opt-level = "z"
 
 [patch.crates-io]
 sysproxy = { path = "../../vendor/sysproxy" }

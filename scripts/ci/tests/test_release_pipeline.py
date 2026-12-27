@@ -74,7 +74,7 @@ class Assets(unittest.TestCase):
         self.assertCountEqual(re.findall(r"target: (\S+)\n +bundle_ext:", WORKFLOW),
                               assets.MAC + assets.WINDOWS)
         self.assertEqual(WORKFLOW.count("cargo build -p bifrost-cli"), 1)
-        self.assertEqual(WORKFLOW.count("pnpm --dir web run build:desktop"), 1)
+        self.assertEqual(WORKFLOW.count("pnpm run build:desktop:vite"), 1)
         self.assertIn("node scripts/prepare-tauri-sidecar.mjs release", WORKFLOW)
         self.assertIn("git push --atomic", WORKFLOW)
         self.assertLess(WORKFLOW.index("release_assets.py"), WORKFLOW.index("action-gh-release"))
@@ -117,6 +117,64 @@ class Assets(unittest.TestCase):
         self.assertIn("Add-MpPreference -ExclusionPath", WORKFLOW)
         self.assertIn("-C linker=rust-lld -C linker-flavor=lld-link -C link-arg=/STACK:8388608", WORKFLOW)
         self.assertNotIn("ci-release", WORKFLOW)
+
+
+
+    def test_release_phase2_speedup_contracts(self):
+        # 1) Root and desktop [profile.release] stay aligned with lto = "off" and control-plane opt-level = "z".
+        cargo_toml = (HERE.parents[1] / "Cargo.toml").read_text()
+        desktop_toml = (HERE.parents[1] / "desktop/src-tauri/Cargo.toml").read_text()
+        self.assertIn('lto = "off"', cargo_toml)
+        self.assertIn('strip = "symbols"', cargo_toml)
+        self.assertIn("[profile.release.package.bifrost-automation]", cargo_toml)
+        for pkg in ("bifrost-admin", "bifrost-cli", "bifrost-automation"):
+            self.assertRegex(
+                cargo_toml,
+                rf"\[profile\.release\.package\.{re.escape(pkg)}\](?:\n#[^\n]*)*\nopt-level = \"z\"",
+            )
+        for hot_pkg in ("bifrost-proxy", "bifrost-core", "bifrost-tls", "bifrost-storage"):
+            self.assertNotIn(f"[profile.release.package.{hot_pkg}]", cargo_toml)
+
+        self.assertIn("[profile.release]", desktop_toml)
+        self.assertIn('strip = "symbols"', desktop_toml)
+        self.assertIn('lto = "off"', desktop_toml)
+        self.assertIn("[profile.release.package.bifrost-desktop]", desktop_toml)
+        self.assertIn('reqwest = { version = "0.12", default-features = false', desktop_toml)
+        self.assertIn('"rustls-tls"', desktop_toml)
+
+        # 2) Windows desktop bundle builds MSI only (skipping unused NSIS makensis).
+        self.assertIn(
+            "pnpm exec tauri build --config desktop/src-tauri/tauri.conf.json --target ${{ matrix.target }} --bundles msi",
+            WORKFLOW,
+        )
+
+        # 3) Frontends run tsc -b once then build web and desktop Vite bundles in parallel.
+        frontends_section = WORKFLOW.split("\n  frontends:\n")[1].split("\n  build:\n")[0]
+        self.assertEqual(frontends_section.count("pnpm exec tsc -b"), 1)
+        self.assertIn("pnpm run build:vite &", frontends_section)
+        self.assertIn("pnpm run build:desktop:vite &", frontends_section)
+        web_pkg = (HERE.parents[1] / "web/package.json").read_text()
+        self.assertIn('"build:vite":', web_pkg)
+        self.assertIn('"build:desktop:vite":', web_pkg)
+
+        # 4) Cache hygiene: explicit CARGO_INCREMENTAL=0, single root rust-cache target, staged sherpa link dir, 4 GiB pruning.
+        self.assertIn('CARGO_INCREMENTAL: "0"', WORKFLOW)
+        self.assertNotIn("desktop/src-tauri ->", WORKFLOW)
+        self.assertIn(
+            "bash scripts/ci/prepare-sherpa-onnx-archive.sh ${{ matrix.target }} static --stage-link-dir",
+            WORKFLOW,
+        )
+        prepare_section = WORKFLOW.split("\n  frontends:\n")[0]
+        self.assertIn("target_bytes = 4 * 1024 * 1024 * 1024", prepare_section)
+        self.assertIn("for page in range(1, 6):", prepare_section)
+
+        # 5) Unix packaging uses multi-threaded xz -T0 in parallel with tar.gz.
+        self.assertIn("xz -T0 -c >", WORKFLOW)
+
+        # 6) npm publish uses bounded parallel workers for platform packages before main package.
+        npm_publish_ci = (HERE.parents[1] / "scripts/npm-publish.mjs").read_text().split("async function publishCI()")[1]
+        self.assertIn("runWithConcurrency(PLATFORMS", npm_publish_ci)
+        self.assertLess(npm_publish_ci.index("runWithConcurrency(PLATFORMS"), npm_publish_ci.index("Publishing main package"))
 
 
 class Recovery(unittest.TestCase):
