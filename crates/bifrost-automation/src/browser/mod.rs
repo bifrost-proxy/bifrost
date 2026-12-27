@@ -28,6 +28,7 @@ use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::process::{Child, Command, Stdio};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use parking_lot::{Mutex, RwLock};
@@ -148,6 +149,11 @@ pub struct BrowserService {
     claimed_tabs: RwLock<HashMap<(String, String), TabOrigin>>,
     pub(crate) configured_download_dirs: RwLock<HashMap<String, String>>,
     sessions: tokio::sync::Mutex<HashMap<String, PooledSession>>,
+    /// Per-tab async locks keyed by `session_pool_key(endpoint, tab_id)`.
+    /// Independent tabs acquire disjoint locks and execute CDP calls concurrently,
+    /// while concurrent calls targeting the same tab serialize cleanly and reuse
+    /// the pooled `CdpSession` instead of opening racing connections.
+    tab_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
 }
 
 impl BrowserService {
@@ -160,7 +166,16 @@ impl BrowserService {
             claimed_tabs: RwLock::new(HashMap::new()),
             configured_download_dirs: RwLock::new(HashMap::new()),
             sessions: tokio::sync::Mutex::new(HashMap::new()),
+            tab_locks: Mutex::new(HashMap::new()),
         }
+    }
+
+    fn tab_lock_for(&self, key: &str) -> Arc<tokio::sync::Mutex<()>> {
+        let mut locks = self.tab_locks.lock();
+        locks
+            .entry(key.to_string())
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+            .clone()
     }
 
     pub fn has_persistent_state(&self) -> bool {
@@ -202,9 +217,14 @@ impl BrowserService {
         self.configured_download_dirs.write().remove(tab_id);
         let key = Self::session_pool_key(endpoint, tab_id);
         let suffix = format!("\0{tab_id}");
-        let mut guard = self.sessions.lock().await;
-        guard.remove(&key);
-        guard.retain(|k, _| !k.ends_with(&suffix));
+        {
+            let mut guard = self.sessions.lock().await;
+            guard.remove(&key);
+            guard.retain(|k, _| !k.ends_with(&suffix));
+        }
+        let mut locks = self.tab_locks.lock();
+        locks.remove(&key);
+        locks.retain(|k, _| !k.ends_with(&suffix));
     }
 
     async fn with_tab_session<T, F>(
@@ -237,6 +257,8 @@ impl BrowserService {
         ) -> Pin<Box<dyn Future<Output = Result<T>> + Send + 'a>>,
     {
         let key = Self::session_pool_key(endpoint, &target.id);
+        let tab_lock = self.tab_lock_for(&key);
+        let _tab_guard = tab_lock.lock().await;
         let cached = {
             let mut guard = self.sessions.lock().await;
             let now = Instant::now();

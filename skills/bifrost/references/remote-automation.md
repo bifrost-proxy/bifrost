@@ -42,7 +42,7 @@ bifrost remote repl --docs all
 bifrost remote repl --session demo --code 'const s = browser.state(); emitImage(browser.screenshot()); s.url'
 ```
 
-- 内置全局对象与函数：`computer.*`、`browser.*`、`sleep(ms)`、`emitImage(...)`。
+- 内置全局对象与函数：同步 `computer.*` / `browser.*` / `sleep(ms)`，异步并发 `computer.async.*` / `browser.async.*` / `asyncSleep(ms)`（`sleep.async(ms)`）/ `parallel(tasks)`（支持顶层 `await` 与多标签 `Promise.all`），以及 `emitImage(...)`。
 - 常用参数：
   - `--code '<js>'` / `--file <path>`（两者互斥，均省略时从 stdin 读取）
   - `--session <id>`（默认 `default`，多任务隔离）、`--reset`（重置 VM）、`--close`（释放会话）

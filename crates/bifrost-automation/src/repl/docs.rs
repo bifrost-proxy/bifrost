@@ -33,10 +33,10 @@ fn header_section(computer_scope: AutomationScope, browser_scope: AutomationScop
         "# Bifrost Automation JS REPL\n\
          Persistent sandboxed QuickJS session (`let`/`const`/`var`/`function`/`globalThis` survive calls in same `session_id`; top-level `const`/`let` may be safely redeclared across turns; wrap temporary `class` declarations in `{{ ... }}` or pass `reset: true`).\n\
          Scopes -> {comp} | {brow}\n\
-         Runtime -> 32 MiB mem, 1 MiB stack, `timeout_ms` (default 30000, 100..=120000) & Esc/AbortSwitch interrupt loops immediately.\n\
-         Errors -> Host failures throw `Error` (catchable via `try/catch`; `e.code` holds error kind).\n\
-         Async -> Promises and top-level `await` resolve automatically; returning a screenshot lifts it into `images` and omits `data_base64` from `value`.\n\
-         Globals -> `sleep(ms)` (abort-aware), `emitImage(shot)` (up to 8/call), `console.log|info|warn|error(...)`, `help(topic?)` (`all|computer|browser|examples`).\n",
+         Runtime -> 32 MiB mem, 1 MiB stack, `timeout_ms` (default 30000, 100..=120000) & Esc/AbortSwitch interrupt loops/awaits immediately.\n\
+         Errors -> Host failures throw/reject `Error` (catchable via `try/catch`; `e.code` holds error kind).\n\
+         Async -> Promises & top-level `await` resolve automatically; returning a screenshot lifts it into `images` and omits `data_base64` from `value`. Use `browser.async.*`, `computer.async.*`, `asyncSleep(ms)` (`sleep.async(ms)`), and `parallel(tasks)` with `Promise.all`/`allSettled`/`race` for true concurrent multi-tab & desktop+browser I/O; sync `browser.*`, `computer.*`, and `sleep(ms)` stay blocking for backward compatibility.\n\
+         Globals -> `sleep(ms)`, `asyncSleep(ms)`, `parallel(tasks)`, `emitImage(shot)` (up to 8/call), `console.log|info|warn|error(...)`, `help(topic?)` (`all|computer|browser|examples`).\n",
         comp = scope_note("computer", computer_scope),
         brow = scope_note("browser", browser_scope),
     )
@@ -59,6 +59,9 @@ fn computer_section(scope: AutomationScope) -> String {
     } else {
         out.push_str("Control methods require `computer_use=control`.\n");
     }
+    out.push_str(
+        "Async mirror: `computer.async.*` returns Promises running concurrently on Tokio.\n",
+    );
     out
 }
 
@@ -79,6 +82,7 @@ fn browser_section(scope: AutomationScope) -> String {
     } else {
         out.push_str("Control methods require `browser_use=control`.\n");
     }
+    out.push_str("Async mirror: `browser.async.*` returns Promises running concurrently across independent tabs.\n");
     out
 }
 
@@ -96,16 +100,17 @@ fn examples_section() -> &'static str {
      if (found) { browser.click({ element_index: found.index }); emitImage(browser.screenshot()); }\n\
      ({ clicked: !!found });\n\
      ```\n\
-     2) Desktop app state check with `try/catch` fallback:\n\
+     2) Concurrent multi-tab reads + desktop query via `Promise.all`:\n\
      ```js\n\
-     const wins = computer.windows('Notes').windows || [];\n\
-     if (!wins.length) computer.launchApp('Notes');\n\
-     try { computer.click({ x: 120, y: 120 }); } catch (e) { console.warn(e.code, e.message); }\n\
-     computer.state({ app: 'Notes', max_depth: 6 }).element_count;\n\
+     const [t1, t2, apps] = await Promise.all([\n\
+       browser.async.extractContent({ tab_id: id1 }),\n\
+       browser.async.extractContent({ tab_id: id2 }),\n\
+       computer.async.apps(),\n\
+     ]);\n\
+     ({ titles: [t1.title, t2.title], appCount: apps.apps.length });\n\
      ```\n\
      3) Persistent session helper across turns:\n\
      ```js\n\
-     // Turn 1: define helper & state\n\
      function snapTab(id) { const s = browser.screenshot({ tab_id: id }); emitImage(s); return s.width; }\n\
      let activeTab = browser.tabs().tabs[0]?.id;\n\
      // Turn 2: reuse `activeTab` and `snapTab(activeTab)` directly\n\
@@ -190,6 +195,11 @@ pub(crate) const BOOTSTRAP_JS: &str = r#"
     return parsed;
   }
 
+  function unwrapHostAsync(raw) {
+    if (raw === undefined || raw === null) return undefined;
+    return unwrapHost(raw);
+  }
+
   function formatArg(v) {
     if (typeof v === 'string') return v;
     if (v instanceof Error) return v.stack || v.message || String(v);
@@ -216,10 +226,26 @@ pub(crate) const BOOTSTRAP_JS: &str = r#"
     error: function () { logWith('error', arguments); },
   };
 
+  globalThis.asyncSleep = function (ms) {
+    const n = Number(ms);
+    if (!Number.isFinite(n) || n <= 0) return Promise.resolve();
+    return __bifrost_sleep_async(n).then(unwrapHostAsync);
+  };
+
   globalThis.sleep = function (ms) {
     const n = Number(ms);
     if (!Number.isFinite(n) || n <= 0) return;
     unwrapHost(__bifrost_sleep(n));
+  };
+  globalThis.sleep.async = globalThis.asyncSleep;
+
+  globalThis.parallel = function (tasks) {
+    if (!Array.isArray(tasks)) {
+      throw new TypeError('parallel(tasks) requires an array of promises or functions');
+    }
+    return Promise.all(tasks.map(function (task) {
+      return typeof task === 'function' ? task() : task;
+    }));
   };
 
   globalThis.emitImage = function (shot) {
@@ -236,109 +262,127 @@ pub(crate) const BOOTSTRAP_JS: &str = r#"
     return __bifrost_help(topic == null ? 'all' : String(topic));
   };
 
+  function buildComputerApi(invoke) {
+    return {
+      call: invoke,
+      status: function () { return invoke('status', {}); },
+      apps: function (opts) { return invoke('apps', opts || {}); },
+      windows: function (opts) { return invoke('windows', strOrObj(opts, 'app')); },
+      activate: function (app) { return invoke('activate', strOrObj(app, 'app')); },
+      launchApp: function (app) { return invoke('launch_app', strOrObj(app, 'app')); },
+      state: function (opts) { return invoke('state', strOrObj(opts, 'app')); },
+      screenshot: function (opts) { return invoke('screenshot', opts || {}); },
+      click: function (opts, y) {
+        if (typeof opts === 'number' && typeof y === 'number') {
+          return invoke('click', { x: opts, y: y });
+        }
+        return invoke('click', opts || {});
+      },
+      mouseMove: function (opts) { return invoke('mouse_move', opts || {}); },
+      setValue: function (opts) { return invoke('set_value', opts || {}); },
+      performAction: function (opts) { return invoke('perform_action', opts || {}); },
+      performSecondaryAction: function (opts) { return invoke('perform_secondary_action', opts || {}); },
+      selectText: function (opts) { return invoke('select_text', opts || {}); },
+      typeText: function (text, opts) { return invoke('type_text', strOrObj(text, 'text', opts)); },
+      pressKey: function (key, opts) { return invoke('press_key', strOrObj(key, 'key', opts)); },
+      keyDown: function (key, opts) { return invoke('key_down', strOrObj(key, 'key', opts)); },
+      keyUp: function (key, opts) { return invoke('key_up', strOrObj(key, 'key', opts)); },
+      scroll: function (opts) { return invoke('scroll', opts || {}); },
+      drag: function (opts) { return invoke('drag', opts || {}); },
+      dragStart: function (opts) { return invoke('drag_start', opts || {}); },
+      dragMove: function (opts) { return invoke('drag_move', opts || {}); },
+      dragEnd: function (opts) { return invoke('drag_end', opts || {}); },
+      paste: function (text, opts) { return invoke('paste', strOrObj(text, 'text', opts)); },
+      clipboardGet: function () { return invoke('clipboard_get', {}); },
+      clipboardSet: function (text, opts) { return invoke('clipboard_set', strOrObj(text, 'text', opts)); },
+      windowManage: function (opts) { return invoke('window_manage', opts || {}); },
+      approveApp: function (app, mode) {
+        if (app && typeof app === 'object') return invoke('approve_app', app);
+        const opts = typeof mode === 'string' ? { mode: mode } : mode;
+        return invoke('approve_app', strOrObj(app, 'app', opts));
+      },
+      denyApp: function (app) { return invoke('deny_app', strOrObj(app, 'app')); },
+      clearAppApproval: function (app) { return invoke('clear_app_approval', strOrObj(app, 'app')); },
+      abort: function (opts) { return invoke('abort', strOrObj(opts, 'reason')); },
+      batch: function (steps, opts) {
+        if (Array.isArray(steps)) return invoke('batch', mergeArgs({ steps: steps }, opts));
+        return invoke('batch', steps || {});
+      },
+    };
+  }
+
   function computerCall(op, args) {
     return unwrapHost(__bifrost_computer(String(op), JSON.stringify(args || {})));
   }
 
-  globalThis.computer = {
-    call: computerCall,
-    status: function () { return computerCall('status', {}); },
-    apps: function (opts) { return computerCall('apps', opts || {}); },
-    windows: function (opts) { return computerCall('windows', strOrObj(opts, 'app')); },
-    activate: function (app) { return computerCall('activate', strOrObj(app, 'app')); },
-    launchApp: function (app) { return computerCall('launch_app', strOrObj(app, 'app')); },
-    state: function (opts) { return computerCall('state', strOrObj(opts, 'app')); },
-    screenshot: function (opts) { return computerCall('screenshot', opts || {}); },
-    click: function (opts, y) {
-      if (typeof opts === 'number' && typeof y === 'number') {
-        return computerCall('click', { x: opts, y: y });
-      }
-      return computerCall('click', opts || {});
-    },
-    mouseMove: function (opts) { return computerCall('mouse_move', opts || {}); },
-    setValue: function (opts) { return computerCall('set_value', opts || {}); },
-    performAction: function (opts) { return computerCall('perform_action', opts || {}); },
-    performSecondaryAction: function (opts) { return computerCall('perform_secondary_action', opts || {}); },
-    selectText: function (opts) { return computerCall('select_text', opts || {}); },
-    typeText: function (text, opts) { return computerCall('type_text', strOrObj(text, 'text', opts)); },
-    pressKey: function (key, opts) { return computerCall('press_key', strOrObj(key, 'key', opts)); },
-    keyDown: function (key, opts) { return computerCall('key_down', strOrObj(key, 'key', opts)); },
-    keyUp: function (key, opts) { return computerCall('key_up', strOrObj(key, 'key', opts)); },
-    scroll: function (opts) { return computerCall('scroll', opts || {}); },
-    drag: function (opts) { return computerCall('drag', opts || {}); },
-    dragStart: function (opts) { return computerCall('drag_start', opts || {}); },
-    dragMove: function (opts) { return computerCall('drag_move', opts || {}); },
-    dragEnd: function (opts) { return computerCall('drag_end', opts || {}); },
-    paste: function (text, opts) { return computerCall('paste', strOrObj(text, 'text', opts)); },
-    clipboardGet: function () { return computerCall('clipboard_get', {}); },
-    clipboardSet: function (text, opts) { return computerCall('clipboard_set', strOrObj(text, 'text', opts)); },
-    windowManage: function (opts) { return computerCall('window_manage', opts || {}); },
-    approveApp: function (app, mode) {
-      if (app && typeof app === 'object') return computerCall('approve_app', app);
-      const opts = typeof mode === 'string' ? { mode: mode } : mode;
-      return computerCall('approve_app', strOrObj(app, 'app', opts));
-    },
-    denyApp: function (app) { return computerCall('deny_app', strOrObj(app, 'app')); },
-    clearAppApproval: function (app) { return computerCall('clear_app_approval', strOrObj(app, 'app')); },
-    abort: function (opts) { return computerCall('abort', strOrObj(opts, 'reason')); },
-    batch: function (steps, opts) {
-      if (Array.isArray(steps)) return computerCall('batch', mergeArgs({ steps: steps }, opts));
-      return computerCall('batch', steps || {});
-    },
-  };
+  function computerCallAsync(op, args) {
+    return __bifrost_computer_async(String(op), JSON.stringify(args || {})).then(unwrapHostAsync);
+  }
+
+  globalThis.computer = buildComputerApi(computerCall);
+  globalThis.computer.async = buildComputerApi(computerCallAsync);
+
+  function buildBrowserApi(invoke) {
+    return {
+      call: invoke,
+      status: function (opts) { return invoke('status', opts || {}); },
+      launch: function (opts) { return invoke('launch', strOrObj(opts, 'url')); },
+      tabs: function (opts) { return invoke('tabs', opts || {}); },
+      openTab: function (url, opts) { return invoke('open_tab', strOrObj(url, 'url', opts)); },
+      closeTab: function (tabId) { return invoke('close_tab', strOrObj(tabId, 'tab_id')); },
+      activateTab: function (tabId) { return invoke('activate_tab', strOrObj(tabId, 'tab_id')); },
+      navigate: function (url, opts) { return invoke('navigate', strOrObj(url, 'url', opts)); },
+      back: function (opts) { return invoke('back', opts || {}); },
+      forward: function (opts) { return invoke('forward', opts || {}); },
+      reload: function (opts) { return invoke('reload', opts || {}); },
+      state: function (opts) { return invoke('state', opts || {}); },
+      screenshot: function (opts) { return invoke('screenshot', opts || {}); },
+      click: function (opts) { return invoke('click', opts || {}); },
+      hover: function (opts) { return invoke('hover', opts || {}); },
+      drag: function (opts) { return invoke('drag', opts || {}); },
+      typeText: function (text, opts) { return invoke('type_text', strOrObj(text, 'text', opts)); },
+      selectText: function (opts) { return invoke('select_text', opts || {}); },
+      setValue: function (opts) { return invoke('set_value', opts || {}); },
+      selectOption: function (opts) { return invoke('select_option', opts || {}); },
+      uploadFile: function (opts) { return invoke('upload_file', opts || {}); },
+      pressKey: function (key, opts) { return invoke('press_key', strOrObj(key, 'key', opts)); },
+      scroll: function (opts) { return invoke('scroll', opts || {}); },
+      handleDialog: function (opts) { return invoke('handle_dialog', opts || {}); },
+      waitFor: function (opts) { return invoke('wait_for', opts || {}); },
+      waitForResponse: function (opts) { return invoke('wait_for_response', opts || {}); },
+      console: function (opts) { return invoke('console', opts || {}); },
+      extractContent: function (opts) { return invoke('extract_content', opts || {}); },
+      downloads: function (opts) { return invoke('downloads', opts || {}); },
+      cookies: function (opts) { return invoke('cookies', opts || {}); },
+      storage: function (opts) { return invoke('storage', opts || {}); },
+      setViewport: function (opts) { return invoke('set_viewport', opts || {}); },
+      printPdf: function (opts) { return invoke('print_pdf', opts || {}); },
+      profiles: function () { return invoke('profiles', {}); },
+      claimTab: function (tabId) { return invoke('claim_tab', strOrObj(tabId, 'tab_id')); },
+      releaseTab: function (tabId) { return invoke('release_tab', strOrObj(tabId, 'tab_id')); },
+      finalizeTabs: function () { return invoke('finalize_tabs', {}); },
+      history: function (opts) { return invoke('history', opts || {}); },
+      eval: function (expression, opts) { return invoke('eval', strOrObj(expression, 'expression', opts)); },
+      cdp: function (method, params, opts) {
+        if (method && typeof method === 'object') return invoke('cdp', method);
+        return invoke('cdp', mergeArgs({ method: method, params: params || {} }, opts));
+      },
+      batch: function (steps, opts) {
+        if (Array.isArray(steps)) return invoke('batch', mergeArgs({ steps: steps }, opts));
+        return invoke('batch', steps || {});
+      },
+    };
+  }
 
   function browserCall(op, args) {
     return unwrapHost(__bifrost_browser(String(op), JSON.stringify(args || {})));
   }
 
-  globalThis.browser = {
-    call: browserCall,
-    status: function (opts) { return browserCall('status', opts || {}); },
-    launch: function (opts) { return browserCall('launch', strOrObj(opts, 'url')); },
-    tabs: function (opts) { return browserCall('tabs', opts || {}); },
-    openTab: function (url, opts) { return browserCall('open_tab', strOrObj(url, 'url', opts)); },
-    closeTab: function (tabId) { return browserCall('close_tab', strOrObj(tabId, 'tab_id')); },
-    activateTab: function (tabId) { return browserCall('activate_tab', strOrObj(tabId, 'tab_id')); },
-    navigate: function (url, opts) { return browserCall('navigate', strOrObj(url, 'url', opts)); },
-    back: function (opts) { return browserCall('back', opts || {}); },
-    forward: function (opts) { return browserCall('forward', opts || {}); },
-    reload: function (opts) { return browserCall('reload', opts || {}); },
-    state: function (opts) { return browserCall('state', opts || {}); },
-    screenshot: function (opts) { return browserCall('screenshot', opts || {}); },
-    click: function (opts) { return browserCall('click', opts || {}); },
-    hover: function (opts) { return browserCall('hover', opts || {}); },
-    drag: function (opts) { return browserCall('drag', opts || {}); },
-    typeText: function (text, opts) { return browserCall('type_text', strOrObj(text, 'text', opts)); },
-    selectText: function (opts) { return browserCall('select_text', opts || {}); },
-    setValue: function (opts) { return browserCall('set_value', opts || {}); },
-    selectOption: function (opts) { return browserCall('select_option', opts || {}); },
-    uploadFile: function (opts) { return browserCall('upload_file', opts || {}); },
-    pressKey: function (key, opts) { return browserCall('press_key', strOrObj(key, 'key', opts)); },
-    scroll: function (opts) { return browserCall('scroll', opts || {}); },
-    handleDialog: function (opts) { return browserCall('handle_dialog', opts || {}); },
-    waitFor: function (opts) { return browserCall('wait_for', opts || {}); },
-    waitForResponse: function (opts) { return browserCall('wait_for_response', opts || {}); },
-    console: function (opts) { return browserCall('console', opts || {}); },
-    extractContent: function (opts) { return browserCall('extract_content', opts || {}); },
-    downloads: function (opts) { return browserCall('downloads', opts || {}); },
-    cookies: function (opts) { return browserCall('cookies', opts || {}); },
-    storage: function (opts) { return browserCall('storage', opts || {}); },
-    setViewport: function (opts) { return browserCall('set_viewport', opts || {}); },
-    printPdf: function (opts) { return browserCall('print_pdf', opts || {}); },
-    profiles: function () { return browserCall('profiles', {}); },
-    claimTab: function (tabId) { return browserCall('claim_tab', strOrObj(tabId, 'tab_id')); },
-    releaseTab: function (tabId) { return browserCall('release_tab', strOrObj(tabId, 'tab_id')); },
-    finalizeTabs: function () { return browserCall('finalize_tabs', {}); },
-    history: function (opts) { return browserCall('history', opts || {}); },
-    eval: function (expression, opts) { return browserCall('eval', strOrObj(expression, 'expression', opts)); },
-    cdp: function (method, params, opts) {
-      if (method && typeof method === 'object') return browserCall('cdp', method);
-      return browserCall('cdp', mergeArgs({ method: method, params: params || {} }, opts));
-    },
-    batch: function (steps, opts) {
-      if (Array.isArray(steps)) return browserCall('batch', mergeArgs({ steps: steps }, opts));
-      return browserCall('batch', steps || {});
-    },
-  };
+  function browserCallAsync(op, args) {
+    return __bifrost_browser_async(String(op), JSON.stringify(args || {})).then(unwrapHostAsync);
+  }
+
+  globalThis.browser = buildBrowserApi(browserCall);
+  globalThis.browser.async = buildBrowserApi(browserCallAsync);
 })();
 "#;
