@@ -1019,4 +1019,40 @@ mod tests {
             .2 = STANDARD.encode(b"corrupted JSON");
         assert!(admin.read().is_err());
     }
+
+    #[test]
+    fn tls_transport_uses_dynamic_token_provider_and_rejects_unknown_paths() {
+        use rustls::pki_types::PrivatePkcs8KeyDer;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let generated = rcgen::generate_simple_self_signed(vec!["127.0.0.1".into()]).unwrap();
+        let ca = CertificateDer::from(generated.cert.der().to_vec());
+        let cert = CertificateDer::from(generated.cert.der().to_vec());
+        let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(
+            generated.signing_key.serialize_der(),
+        ));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_ref = Arc::clone(&calls);
+        let transport = TlsEtcdTransport::new(
+            "https://127.0.0.1:2379",
+            vec![ca],
+            vec![cert],
+            key,
+            "static-token".into(),
+            1,
+            Duration::from_secs(1),
+        )
+        .unwrap()
+        .with_token_provider(move || {
+            calls_ref.fetch_add(1, Ordering::SeqCst);
+            Err(FenceError::Unavailable)
+        });
+        assert_eq!(
+            transport.post("/v3/unexpected", json!({})),
+            Err(FenceError::InvalidMetadata)
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        assert_eq!(transport.post(TXN, json!({})), Err(FenceError::Unavailable));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
 }

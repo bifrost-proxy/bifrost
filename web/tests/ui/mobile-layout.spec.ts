@@ -253,6 +253,7 @@ test("mobile More exposes every workspace and keeps both editor panes usable", a
   await checkBottom(page);
   await page.getByTestId("mobile-nav").locator('[data-nav-key="/rules"]').tap();
   await expect(panes).toBeVisible();
+  await expect(page).toHaveURL(/\/_bifrost\/rules\?rule=/);
   await panes.getByText("List", { exact: true }).tap();
   await expect(panes.getByRole("radio", { name: "List" })).toBeChecked();
   await expect(page.getByTestId("rules-list")).toBeVisible();
