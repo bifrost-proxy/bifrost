@@ -133,6 +133,13 @@ impl AutomationManager {
         }
     }
 
+    /// A persistent admin host owns the Helper across requests, including
+    /// permission prompts. One-shot CLI setup uses the standalone grace period.
+    pub fn retain_cua_helper(&self) {
+        #[cfg(any(target_os = "macos", test))]
+        self.computer.retain_helper();
+    }
+
     pub fn data_dir(&self) -> &Path {
         &self.data_dir
     }

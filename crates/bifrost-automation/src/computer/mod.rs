@@ -2,6 +2,8 @@ mod approval_channel;
 #[cfg(test)]
 mod coverage_tests;
 pub(crate) mod helper_install;
+#[cfg(any(target_os = "macos", test))]
+mod helper_lifetime;
 pub mod helper_protocol;
 mod image_meta;
 #[cfg(target_os = "macos")]
@@ -362,6 +364,8 @@ impl Target<'_> {
 }
 
 pub struct ComputerService {
+    #[cfg(any(target_os = "macos", test))]
+    helper_owner: std::sync::OnceLock<std::fs::File>,
     #[cfg(target_os = "macos")]
     approval_stream: Option<std::net::TcpStream>,
     pub(crate) backend: Arc<dyn ComputerBackend>,
@@ -396,6 +400,8 @@ impl ComputerService {
             #[cfg(any(target_os = "macos", test))]
             cursors: Arc::default(),
             approvals,
+            #[cfg(any(target_os = "macos", test))]
+            helper_owner: Default::default(),
             data_dir: None,
         }
     }
@@ -409,7 +415,25 @@ impl ComputerService {
         Self::with_approvals(backend, abort_switch, approvals).with_data_dir(data_dir)
     }
 
+    #[cfg(any(target_os = "macos", test))]
+    pub(crate) fn retain_helper(&self) {
+        if let Some(dir) = self
+            .data_dir
+            .as_deref()
+            .filter(|_| self.helper_owner.get().is_none())
+        {
+            match helper_lifetime::acquire(dir) {
+                Ok(lease) => {
+                    let _ = self.helper_owner.set(lease);
+                }
+                Err(err) => tracing::warn!(%err, "Cannot retain the CUA helper"),
+            }
+        }
+    }
+
     pub fn with_data_dir(mut self, data_dir: PathBuf) -> Self {
+        #[cfg(any(target_os = "macos", test))]
+        self.helper_owner.take();
         #[cfg(target_os = "macos")]
         if !cfg!(test) {
             macos_overlay::set_active_data_dir(&data_dir);

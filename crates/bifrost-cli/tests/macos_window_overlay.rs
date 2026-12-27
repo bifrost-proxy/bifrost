@@ -6,6 +6,9 @@ use std::time::{Duration, Instant};
 use bifrost_automation::computer::CuaHelperClient;
 use serde_json::json;
 
+// The AppKit tests share one WindowServer session, even with isolated data dirs.
+static APPKIT: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 struct TestProcess(Child);
 
 impl Drop for TestProcess {
@@ -34,6 +37,7 @@ fn native_marker_tracks_target_and_disappears_when_it_closes() {
     if std::env::var("BIFROST_TEST_MACOS_OVERLAY").as_deref() != Ok("1") {
         return;
     }
+    let _session = APPKIT.lock().unwrap_or_else(|e| e.into_inner());
     let dir = tempfile::tempdir().unwrap();
     let data = dir.path();
     let fixture = data.join("fixture.swift");
@@ -91,15 +95,16 @@ app.run()
     let initial = wait_for(|| window(pid));
     // Rendering must not depend on whether this test executable has AX access.
     let _ = client.execute_cua("state", &json!({"pid":pid,"max_depth":1}));
-    let marker = wait_for(|| window(helper.0.id()));
-    // WindowServer can scale windows while locked. In an active session
-    // the border must have the exact frame of the controlled window.
-    if !observer.is_screen_locked() {
-        assert_eq!(
-            (marker.x, marker.y, marker.width, marker.height),
-            (initial.x, initial.y, initial.width, initial.height)
-        );
-    }
+    // WindowServer can briefly report the marker offscreen during order-in
+    // and can scale windows while locked. Wait for the full frame, not just a PID.
+    let locked = observer.is_screen_locked();
+    let marker = wait_for(|| {
+        window(helper.0.id()).filter(|w| {
+            locked
+                || (w.x, w.y, w.width, w.height)
+                    == (initial.x, initial.y, initial.width, initial.height)
+        })
+    });
     assert_eq!(client.ping().unwrap()["overlay_window_id"], initial.id);
     assert!(marker.width <= 340.);
     assert!(marker.height <= 140.);
@@ -155,6 +160,7 @@ fn native_controls_yield_to_virtual_pointer() {
     if std::env::var("BIFROST_TEST_MACOS_CONTROLS").as_deref() != Ok("1") {
         return;
     }
+    let _session = APPKIT.lock().unwrap_or_else(|e| e.into_inner());
     let dir = tempfile::tempdir().unwrap();
     let data = dir.path();
     let fixture = data.join("titled.swift");
@@ -224,4 +230,95 @@ app.run()
     assert_eq!(client.ping().unwrap()["overlay_controls_visible"], false);
     client.shutdown().unwrap();
     assert!(wait_for(|| helper.0.try_wait().unwrap()).success());
+}
+
+// Spawned as a separate process so SIGKILL skips all Rust destructors.
+#[test]
+fn lifetime_owner_fixture() {
+    let Some(dir) = std::env::var_os("BIFROST_TEST_CUA_OWNER_DIR") else {
+        return;
+    };
+    let dir = std::path::PathBuf::from(dir);
+    let manager = bifrost_automation::AutomationManager::new(dir.clone(), None);
+    manager.retain_cua_helper();
+    std::fs::write(dir.join("owner-ready"), b"ready").unwrap();
+    std::thread::sleep(Duration::from_secs(30));
+    drop(manager);
+}
+
+#[test]
+fn native_helper_exits_on_last_owner_loss() {
+    // Unlike the window tests this also works on a locked desktop.
+    if std::env::var("BIFROST_TEST_MACOS_LIFETIME").as_deref() != Ok("1")
+        && std::env::var("BIFROST_TEST_MACOS_OVERLAY").as_deref() != Ok("1")
+    {
+        return;
+    }
+    use bifrost_automation::computer::helper_protocol::cua_helper_endpoint_path;
+    use bifrost_automation::AutomationManager;
+
+    let _session = APPKIT.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path();
+    let launch = || {
+        TestProcess(
+            Command::new(env!("CARGO_BIN_EXE_bifrost"))
+                .env("BIFROST_DISABLE_ESC_TAP", "1")
+                .env("BIFROST_AUTOMATION_DRY_RUN_OPEN", "1")
+                .env("BIFROST_DATA_DIR", data)
+                .arg("__cua-helper")
+                .arg("--data-dir")
+                .arg(data)
+                .spawn()
+                .unwrap(),
+        )
+    };
+    let manager = AutomationManager::new(data.into(), None);
+    manager.retain_cua_helper();
+    let mut helper = launch();
+    let client = wait_for(|| CuaHelperClient::connect(data));
+    assert_eq!(client.ping().unwrap()["pid"], helper.0.id());
+    let mut duplicate = launch();
+    assert!(!wait_for(|| duplicate.0.try_wait().unwrap()).success());
+    let mut peer = TestProcess(
+        Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "lifetime_owner_fixture"])
+            .env("BIFROST_TEST_CUA_OWNER_DIR", data)
+            .spawn()
+            .unwrap(),
+    );
+    wait_for(|| data.join("owner-ready").exists().then_some(()));
+    drop(manager);
+    std::thread::sleep(Duration::from_secs(4));
+    assert_eq!(
+        CuaHelperClient::connect(data).unwrap().ping().unwrap()["pid"],
+        helper.0.id()
+    );
+    peer.0.kill().unwrap();
+    peer.0.wait().unwrap();
+    assert!(wait_for(|| helper.0.try_wait().unwrap()).success());
+    assert!(!cua_helper_endpoint_path(data).exists());
+
+    let manager = AutomationManager::new(data.into(), None);
+    manager.retain_cua_helper();
+    let mut restarted = launch();
+    let client = wait_for(|| CuaHelperClient::connect(data));
+    // A client that disconnected mid-request must not extend the deadline.
+    let connect = || std::net::TcpStream::connect(("127.0.0.1", client.endpoint().port)).unwrap();
+    let mut incomplete = connect();
+    std::io::Write::write_all(&mut incomplete, b"{").unwrap();
+    incomplete.shutdown(std::net::Shutdown::Write).unwrap();
+    let mut response = String::new();
+    incomplete
+        .set_read_timeout(Some(Duration::from_secs(3)))
+        .unwrap();
+    std::io::Read::read_to_string(&mut incomplete, &mut response).unwrap();
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&response).unwrap()["ok"],
+        false
+    );
+    let _silent_client = connect();
+    drop(manager);
+    assert!(wait_for(|| restarted.0.try_wait().unwrap()).success());
+    assert!(!cua_helper_endpoint_path(data).exists());
 }

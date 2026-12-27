@@ -403,3 +403,10 @@
 5. 用只处理测试数据目录的模拟 Helper 延迟授权回执 5 秒，拦截系统设置跳转。重复请求复用同一任务，不同权限并发请求返回冲突。挂起期间持续核验管理接口与代理转发的响应和正文。结束后清理临时实例，不修改实际系统权限。
 6. 解锁的 macOS 测试机上，使用获准的临时 Helper。准备一个含原生 NSScrollView、可记录实际偏移的独立窗口，另一个带空输入框的应用保持前台。向目标窗口移动虚拟指针并省略滚动坐标，下滚 4 行。在文档足够长时应移动约 64 点。将窗口向右移动 80 点、向上移动 50 点，上滚 3 行，检查落点也移动了同样的距离，偏移回到约 16 点。随后相对移动光标，检查边框和光标随窗口移动，窗口截图只含目标内容。前台应用、实体指针和输入框保持不变。关闭目标窗口后，旧 ID 的移动、点击、输入请求均应被拒绝。可另用 `BIFROST_TEST_APPKIT_SCROLL=1 cargo test -p bifrost-automation --lib native_scroll_area` 核验真实滚动条和错误窗口拒绝路径。
 7. 解锁后用有辅助功能权限的测试实例执行 `BIFROST_TEST_MACOS_CONTROLS=1 BIFROST_TEST_MACOS_OVERLAY=1 cargo test -p bifrost-cli --test macos_window_overlay -- --test-threads=1`。分别用亮色和深色测试标准标题栏，核对左上角青绿色胶囊、虚拟光标和细发光边框。在前台保留独立空白输入框，确认提示不激活目标。把虚拟光标移到关闭按钮附近，或将忽略点击的测试窗口按钮移到静止的实体鼠标下，核对胶囊隐藏、原按钮可见，离开后恢复。无标题栏时不显示胶囊，移窗后标记跟随，关闭后消失。
+
+### TC-RCB-24 macOS Helper 随宿主退出
+
+1. 用已编译的 CLI 在全新 `.bifrost-e2e-lifetime-*` 数据目录，以 `start --host 127.0.0.1 -p <空闲端口> --no-system-proxy --skip-cert-check` 启动。访问 `/_bifrost/api/remote-invoke/automation/helper/status`，再以同一数据目录启动测试二进制 `__cua-helper --data-dir <目录>`。禁用 Esc 监听，不请求授权。核对管理状态对应测试 PID，通过该代理请求本机 HTTP 测试服务。
+2. 分别对测试 CLI 正常发送 SIGINT 和模拟崩溃。确认最后一个宿主消失后，Helper 在约 3 秒后以状态 0 退出，`run/cua-helper.json` 消失。另在退出后立即用同一目录重启宿主，并访问上述接口。等待 4 秒后 PID 应保持不变，退出新宿主后应自动回收。
+3. 执行 `BIFROST_TEST_MACOS_LIFETIME=1 cargo test -p bifrost-cli --test macos_window_overlay native_helper_exits_on_last_owner_loss`。重复启动应被拒绝，第一个宿主正常退出后第二个宿主仍可使用原 Helper，第二个宿主意外退出后不留进程，随后同目录可再次启动和退出。
+4. 在另一独立目录单独运行测试 Helper，确认在授权等待期持续运行，约 5 分钟空闲后正常退出且连接文件清除。检查未遗留本用例的进程，清理临时目录。不要操作已有安装、用户授权或系统代理。

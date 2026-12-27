@@ -783,6 +783,7 @@ pub(super) fn execute_on_helper(
             "Bifrost Computer Use.app is not running. Run `bifrost remote setup --open`.".into(),
         )
     })?;
+    host.retain_helper();
     let params = json!({"op":op,"args":args,"config":config,
         "approvals":host.approvals.snapshot(),"live_approval":true});
     let timeout = rpc_deadline("cua.execute", &params);

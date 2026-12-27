@@ -998,11 +998,15 @@ unsafe fn register_timer_target_class() -> ObjcClass {
     cls
 }
 
-struct EndpointFileGuard(PathBuf);
+struct EndpointFileGuard(PathBuf, String);
 
 impl Drop for EndpointFileGuard {
     fn drop(&mut self) {
-        remove_cua_helper_endpoint(&self.0);
+        if super::helper_protocol::read_cua_helper_endpoint(&self.0)
+            .is_some_and(|e| e.token == self.1)
+        {
+            remove_cua_helper_endpoint(&self.0);
+        }
     }
 }
 
@@ -1019,6 +1023,7 @@ pub fn run_macos_cua_helper_app(data_dir: &Path) -> Result<()> {
         ));
     }
 
+    let lifetime = super::helper_lifetime::Lifetime::start(data_dir)?;
     set_running_in_cua_helper(true);
     let listener = TcpListener::bind("127.0.0.1:0")?;
     let port = listener.local_addr()?.port();
@@ -1062,9 +1067,24 @@ pub fn run_macos_cua_helper_app(data_dir: &Path) -> Result<()> {
                 pid = std::process::id(),
                 "Bifrost Computer Use helper RPC server listening"
             );
+            let mut lifetime = lifetime;
+            let mut next_check = Instant::now();
             while !srv_stop.load(Ordering::SeqCst) {
+                let now = Instant::now();
+                if now >= next_check {
+                    next_check = now + Duration::from_millis(250);
+                    match lifetime.expired(now) {
+                        Ok(false) => {}
+                        Ok(true) => break,
+                        Err(err) => {
+                            warn!(%err, "CUA owner probe failed");
+                            break;
+                        }
+                    }
+                }
                 match listener.accept() {
                     Ok((stream, _)) => {
+                        let activity = lifetime.activity();
                         let tok = token.clone();
                         let st = srv_state.clone();
                         let comp = srv_computer.clone();
@@ -1084,21 +1104,26 @@ pub fn run_macos_cua_helper_app(data_dir: &Path) -> Result<()> {
                                 if reader.read_line(&mut line).unwrap_or(0) == 0 {
                                     return;
                                 }
-                                let resp =
-                                    match serde_json::from_str::<HelperRpcRequest>(line.trim()) {
-                                        Ok(req) => handle_helper_rpc_request(
-                                            req,
-                                            &tok,
-                                            &st,
-                                            &comp,
-                                            &ab,
-                                            &dd,
-                                            Some(&writer),
-                                        ),
-                                        Err(err) => HelperRpcResponse::err(format!(
-                                            "invalid_argument: {err}"
-                                        )),
-                                    };
+                                let request = serde_json::from_str::<HelperRpcRequest>(line.trim());
+                                let _active = request
+                                    .as_ref()
+                                    .ok()
+                                    .filter(|req| req.token == tok)
+                                    .and_then(|req| activity.begin(&req.method));
+                                let resp = match request {
+                                    Ok(req) => handle_helper_rpc_request(
+                                        req,
+                                        &tok,
+                                        &st,
+                                        &comp,
+                                        &ab,
+                                        &dd,
+                                        Some(&writer),
+                                    ),
+                                    Err(err) => {
+                                        HelperRpcResponse::err(format!("invalid_argument: {err}"))
+                                    }
+                                };
                                 if let Ok(mut out) = serde_json::to_string(&resp) {
                                     out.push('\n');
                                     let _ = writer.write_all(out.as_bytes());
@@ -1118,7 +1143,10 @@ pub fn run_macos_cua_helper_app(data_dir: &Path) -> Result<()> {
                     }
                 }
             }
+            srv_abort.trigger("CUA helper exiting");
+            srv_state.lock().shutdown_requested = true;
             debug!("Bifrost Computer Use helper RPC server stopped");
+            lifetime
         })?;
 
     // SAFETY: Main-thread AppKit NSApplication initialization, window setup, and runloop.
@@ -1196,7 +1224,7 @@ pub fn run_macos_cua_helper_app(data_dir: &Path) -> Result<()> {
         }
 
         write_cua_helper_endpoint(data_dir, &endpoint)?;
-        let _cleanup_guard = EndpointFileGuard(data_dir.to_path_buf());
+        let _cleanup_guard = EndpointFileGuard(data_dir.to_path_buf(), endpoint.token);
 
         msg_void0(app, get_sel("run"));
         *MAIN_OVERLAY_CONTROLLER.lock() = None;
