@@ -381,7 +381,7 @@
 
 ### TC-RCB-22：macOS 协作输入与目标窗口标识
 
-1. 在已登录的 macOS 上执行 `BIFROST_TEST_MACOS_OVERLAY=1 cargo test -p bifrost-cli --test macos_window_overlay`。确认独立 AppKit 窗口仅有 2 pt 可穿透的细发光边缘，关闭按钮、标题与内容可见，只读观察时没有横幅、图标或额外指针。移动后标识跟随，窗口切到前台后光边仍可见，窗口关闭后标识消失。无操作 15 秒或按 Esc 应结束标识。
+1. 在已登录的 macOS 上执行 `BIFROST_TEST_MACOS_OVERLAY=1 cargo test -p bifrost-cli --test macos_window_overlay`。确认无标题栏 AppKit 窗口仅有 2 pt 可穿透的细发光边缘。标准标题栏窗口的标记按 TC-RCB-23 第 7 步检查。移动后标识跟随，窗口切到前台后光边仍可见，窗口关闭后标识消失。无操作 15 秒或按 Esc 应结束标识。
 2. 使用临时目录启动 CLI 与已授权的本次构建 Helper。准备带输入框和按钮的测试应用，另开空白前台窗口，记录前台 PID 和光标。用 `computer state --app <测试应用> --disable-diff` 获取控件，按相同 app 分别执行 `set-value`、`type-text`、`click --element-index <按钮索引>` 及普通坐标点击。确认测试应用内容和按钮回调、标识仅在目标窗口上、前台保持、光标未被移动，空白窗口未收到输入。
 3. 对同一测试应用用 `--no-ax-press` 或不支持 AXPress 的控件验证自动前台回退，确认只触发一次。重复 `targeted_input_activates_only_for_unsupported_controls` 验证后台路径不激活应用，失败回退只激活一次。对过期窗口 ID 请求应返回错误。锁屏时禁止发送真实输入，解锁并核对 Helper 授权后再验证。
 4. Chrome 后台输入回归。macOS 登录且终端具有辅助功能和录屏权限时，用独立临时用户目录通过 `open -gn -a "<Google Chrome for Testing.app 路径>" --args --user-data-dir="<临时目录>" --no-first-run --no-default-browser-check --force-renderer-accessibility --app="file://$PWD/crates/bifrost-cli/tests/fixtures/chromium-typing.html"` 打开测试页。保持其他应用在前台，执行 `BIFROST_TEST_CHROMIUM_PID=<测试浏览器主进程 PID> BIFROST_TEST_CHROMIUM_FOREGROUND=1 cargo test -p bifrost-automation --lib chrome_fixture`。验证只替换选中的表情，后续输入留在 Z 之前，页面拒绝的字符返回错误且不回放，前台不变。自定义按键处理区只在明确启用前台测试时接管，收到一次 a、b、右方向键并返回原应用。每次重跑先重开测试页，结束后关闭测试浏览器并清理临时目录。
@@ -396,8 +396,9 @@
 准备独立临时数据目录。启动仅绑定回环的单线程 CLI，禁用系统代理、托盘和全局按键监听。使用独立 Chromium 配置和本地静态页，禁止借用个人标签。把完整 Chromium 可执行路径赋给 `BIFROST_TEST_CHROMIUM`，运行 `cargo test -p bifrost-automation --test browser_parity`，并通过实际 CLI、HTTP 或 MCP 核对以下结果。
 
 1. 创建含相同文本、只读输入框、按钮及富文本的页面。CLI、REPL、MCP 分别选中或替换“甲 CUA 乙 CUA 丙”的第二区段，使用前缀“乙 ”及后缀“ 丙”。不带上下文应拒绝，不能改动只读控件。用表情及富文本核对前后插入位置和实际内容。
-2. 点击弹出 prompt 的按钮，要求 4 秒内返回弹窗信息。在未回答时读取状态并再次点击，确认快速拒绝新输入，显式回答后能读到正确结果，页面仍可操作。
-3. 新建并激活临时标签。对原页面执行后台填值、点击、悬停、滚动和截图。核对目标页保持隐藏，活动页不变，点击仅一次。分别检查同源内框能滚动和无法滚动时的内外层位移，前台单次滚动也不能重复生效。认领原页面后收尾，核对临时页关闭且原页面内容保留。另运行 `cargo test -p bifrost-automation --lib codex_compat`，通过受控扩展协议核对仅借用用户页时收尾会解除调试连接、释放租约、保留页面，且新轮次可以重新操作。模拟列表读取失败及条目缺失 ID，重试前不能误关其他页或报告释放成功。
+2. 点击弹出 prompt 的按钮，要求 4 秒内返回弹窗信息。先记录触发前的完整 AX 树。在未回答时读取状态，确认返回同页上次完整 AX 树、非增量且无旧截图，并再次点击，确认快速拒绝新输入，显式回答后能读到正确结果，页面仍可操作。
+3. 新建并激活临时标签。对原页面执行后台填值、点击、悬停、滚动和截图。核对目标页保持隐藏，活动页不变，点击仅一次。在同源内框的开放 Shadow Root 中检查悬停事件送达实际按钮，事件坐标与所属文档正确。分别检查同源内框能滚动和无法滚动时的内外层位移，前台单次滚动也不能重复生效。认领原页面后收尾，核对临时页关闭且原页面内容保留。另运行 `cargo test -p bifrost-automation --lib codex_compat`，通过受控扩展协议核对仅借用用户页时收尾会解除调试连接、释放租约、保留页面，且新轮次可以重新操作。模拟列表读取失败及条目缺失 ID，重试前不能误关其他页或报告释放成功。
 4. 用测试 Helper 查看双主题授权页，每个权限只列一次。发送无坐标悬停和不存在的窗口 ID，确认拒绝后没有新浮层。用独立原生测试窗口复测 TC-RCB-22 的虚拟光标浮层，禁止向桌面注入事件。三轮中止及恢复后，同时读取管理状态、转发本地代理请求并重复访问失效窗口，检查无挂起。
 5. 用只处理测试数据目录的模拟 Helper 延迟授权回执 5 秒，拦截系统设置跳转。重复请求复用同一任务，不同权限并发请求返回冲突。挂起期间持续核验管理接口与代理转发的响应和正文。结束后清理临时实例，不修改实际系统权限。
 6. 解锁的 macOS 测试机上，使用获准的临时 Helper。准备一个含原生 NSScrollView、可记录实际偏移的独立窗口，另一个带空输入框的应用保持前台。向目标窗口移动虚拟指针并省略滚动坐标，下滚 4 行。在文档足够长时应移动约 64 点。将窗口向右移动 80 点、向上移动 50 点，上滚 3 行，检查落点也移动了同样的距离，偏移回到约 16 点。随后相对移动光标，检查边框和光标随窗口移动，窗口截图只含目标内容。前台应用、实体指针和输入框保持不变。关闭目标窗口后，旧 ID 的移动、点击、输入请求均应被拒绝。可另用 `BIFROST_TEST_APPKIT_SCROLL=1 cargo test -p bifrost-automation --lib native_scroll_area` 核验真实滚动条和错误窗口拒绝路径。
+7. 解锁后用有辅助功能权限的测试实例执行 `BIFROST_TEST_MACOS_CONTROLS=1 BIFROST_TEST_MACOS_OVERLAY=1 cargo test -p bifrost-cli --test macos_window_overlay -- --test-threads=1`。分别用亮色和深色测试标准标题栏，核对左上角青绿色胶囊、虚拟光标和细发光边框。在前台保留独立空白输入框，确认提示不激活目标。把虚拟光标移到关闭按钮附近，或将忽略点击的测试窗口按钮移到静止的实体鼠标下，核对胶囊隐藏、原按钮可见，离开后恢复。无标题栏时不显示胶囊，移窗后标记跟随，关闭后消失。

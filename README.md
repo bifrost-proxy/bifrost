@@ -195,6 +195,8 @@ bifrost remote browser --local status
 bifrost remote mcp
 ```
 
+macOS 的 Computer Use 由 Helper 在目标窗口显示细发光边框和虚拟光标。识别到左上角三个标准按钮时，按钮位置会显示 Bifrost 青绿色胶囊。实体或虚拟光标靠近时，胶囊会让出按钮。这是本地操作提示，不会启动屏幕共享。
+
 **在浏览器中局部编辑文本**
 
 假设测试页的 `#field` 内容为“甲 CUA 乙 CUA 丙”。从 `bifrost browser tabs` 获取目标页 ID 并赋给 `TAB_ID`，用相邻文本定位第二个 CUA，再向当前选区输入。

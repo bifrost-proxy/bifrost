@@ -154,6 +154,8 @@ bifrost rule add local-dev --content "example.com host://127.0.0.1:3000"
 
 Traffic list/search defaults to newest request time first (`timestamp DESC, sequence DESC`); list `--direction forward` explicitly uses ascending order. `--path` is a literal substring filter, not a glob. Search `--limit` defaults to 50, explicit `--max-results` overrides it, and `--max-scan` independently limits scans. For filter-only automation, use `bifrost search --req-json '$.user.id=42' --format json` to avoid the terminal TUI. JSONPath roots/arrays, case-insensitive header equality, time windows, and output formats are detailed in the [CLI reference](docs-en/cli.md).
 
+On macOS, Computer Use marks the target window with a thin glow and a virtual pointer. When the Helper locates all three window controls, a small teal indicator appears over them. It disappears as either pointer approaches. The indicator does not start a screen sharing session.
+
 **Edit selected text in a browser tab**
 
 For a field containing “甲 CUA 乙 CUA 丙”, set `TAB_ID` to the target ID from `bifrost browser tabs`. Use the surrounding text to select only the second occurrence, then type into the selection.

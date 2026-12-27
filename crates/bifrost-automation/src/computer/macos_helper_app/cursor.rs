@@ -18,6 +18,7 @@ impl HelperRuntimeState {
         self.cursor_target = None;
         self.cursor_current = None;
         self.cursor_visible = false;
+        self.controls_visible = false;
         self.ripple = None;
     }
 
@@ -25,6 +26,7 @@ impl HelperRuntimeState {
         if self.target == frame {
             return;
         }
+        self.controls_visible = false;
         if let (Some(old), Some(new)) = (&self.target, &frame) {
             if old.id == new.id {
                 // Keep the pointer relative to a moving window. A switch to
@@ -150,6 +152,23 @@ pub(super) fn after_input(
             });
         }
     }
+}
+
+pub(super) unsafe fn build_cursor_arrow_path() -> CGPathRef {
+    let path = CGPathCreateMutable();
+    if path.is_null() {
+        return std::ptr::null_mut();
+    }
+    // Classic crisp pointer arrow with tip at (0, 0) in AppKit (+y up) coordinates.
+    CGPathMoveToPoint(path, std::ptr::null(), 0.0, 0.0);
+    CGPathAddLineToPoint(path, std::ptr::null(), 0.0, -21.0);
+    CGPathAddLineToPoint(path, std::ptr::null(), 5.2, -16.2);
+    CGPathAddLineToPoint(path, std::ptr::null(), 8.8, -23.5);
+    CGPathAddLineToPoint(path, std::ptr::null(), 11.8, -22.1);
+    CGPathAddLineToPoint(path, std::ptr::null(), 8.3, -14.8);
+    CGPathAddLineToPoint(path, std::ptr::null(), 15.0, -14.8);
+    CGPathCloseSubpath(path);
+    path
 }
 
 #[cfg(test)]

@@ -379,6 +379,7 @@ struct HelperRuntimeState {
     cursor_target: Option<(f64, f64)>,
     cursor_current: Option<(f64, f64)>,
     cursor_visible: bool,
+    controls_visible: bool,
     dragging: bool,
     ripple: Option<ClickRipple>,
     shutdown_requested: bool,
@@ -394,6 +395,7 @@ impl HelperRuntimeState {
             cursor_target: None,
             cursor_current: None,
             cursor_visible: false,
+            controls_visible: false,
             dragging: false,
             ripple: None,
             shutdown_requested: false,
@@ -409,6 +411,7 @@ struct DisplayOverlayWindow {
     inner_layer: ObjcId,
     cursor_layer: ObjcId,
     ripple_layer: ObjcId,
+    controls: Option<badge::Controls>,
 }
 
 struct OverlayController {
@@ -426,28 +429,12 @@ unsafe impl Send for OverlayController {}
 
 static MAIN_OVERLAY_CONTROLLER: Mutex<Option<OverlayController>> = Mutex::new(None);
 
+mod badge;
 mod cursor;
 mod rpc;
 use rpc::handle_helper_rpc_request;
 #[cfg(test)]
 use rpc::reset_missing_permission;
-
-unsafe fn build_cursor_arrow_path() -> CGPathRef {
-    let path = CGPathCreateMutable();
-    if path.is_null() {
-        return std::ptr::null_mut();
-    }
-    // Classic crisp pointer arrow with tip at (0, 0) in AppKit (+y up) coordinates.
-    CGPathMoveToPoint(path, std::ptr::null(), 0.0, 0.0);
-    CGPathAddLineToPoint(path, std::ptr::null(), 0.0, -21.0);
-    CGPathAddLineToPoint(path, std::ptr::null(), 5.2, -16.2);
-    CGPathAddLineToPoint(path, std::ptr::null(), 8.8, -23.5);
-    CGPathAddLineToPoint(path, std::ptr::null(), 11.8, -22.1);
-    CGPathAddLineToPoint(path, std::ptr::null(), 8.3, -14.8);
-    CGPathAddLineToPoint(path, std::ptr::null(), 15.0, -14.8);
-    CGPathCloseSubpath(path);
-    path
-}
 
 unsafe fn create_display_overlay_window(
     display: &DisplayBounds,
@@ -659,7 +646,7 @@ unsafe fn create_display_overlay_window(
     // Animated virtual vector cursor layer (hidden until cursor coordinate arrives).
     let cursor_layer = msg_id0(shape_cls, get_sel("layer"));
     if !cursor_layer.is_null() {
-        let arrow_path = build_cursor_arrow_path();
+        let arrow_path = cursor::build_cursor_arrow_path();
         if !arrow_path.is_null() {
             msg_void_id(cursor_layer, get_sel("setPath:"), arrow_path);
             CGPathRelease(arrow_path);
@@ -697,6 +684,7 @@ unsafe fn create_display_overlay_window(
         inner_layer,
         cursor_layer,
         ripple_layer,
+        controls: scoped.then(badge::Controls::default),
     })
 }
 
@@ -813,7 +801,13 @@ extern "C" fn overlay_timer_tick(_self: ObjcId, _cmd: ObjcSel, _timer: ObjcId) {
                         .position(|w| w.id == u64::from(bounds.id))
                         .map(|index| {
                             restack = index == 0 || windows[index - 1].pid != std::process::id();
-                            window_target::frame(&windows[index])
+                            let window = &windows[index];
+                            if let Some(overlay) = ctrl.windows.first_mut() {
+                                if let Some(controls) = &mut overlay.controls {
+                                    controls.probe(window.pid, bounds);
+                                }
+                            }
+                            window_target::frame(window)
                         });
                     let mut state = ctrl.state.lock();
                     if state.target != target {
@@ -872,7 +866,11 @@ extern "C" fn overlay_timer_tick(_self: ObjcId, _cmd: ObjcSel, _timer: ObjcId) {
         };
 
         let mut cursor_visible = false;
-        for w in &ctrl.windows {
+        let mut controls_visible = false;
+        for w in &mut ctrl.windows {
+            if let Some(controls) = &mut w.controls {
+                controls_visible = controls.draw(w.window, &w.display, cursor_pos);
+            }
             if !ctrl.was_visible || restack {
                 if let Some(target) = &ctrl.target {
                     // Keep the marker immediately above its window, behind the user's work.
@@ -961,6 +959,7 @@ extern "C" fn overlay_timer_tick(_self: ObjcId, _cmd: ObjcSel, _timer: ObjcId) {
         let mut state = ctrl.state.lock();
         if state.target == ctrl.target && state.visible {
             state.cursor_visible = cursor_visible;
+            state.controls_visible = controls_visible;
         }
         drop(state);
         if !tx_cls.is_null() {

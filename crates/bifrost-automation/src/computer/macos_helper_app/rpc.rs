@@ -148,12 +148,13 @@ pub(super) fn handle_helper_rpc_request(
 
     match req.method.as_str() {
         "ping" => {
-            let (visible, window_id, cursor_visible) = {
+            let (visible, window_id, cursor_visible, controls_visible) = {
                 let s = state.lock();
                 (
                     s.visible,
                     s.target.as_ref().filter(|_| s.visible).map(|b| b.id),
                     s.visible && s.cursor_visible,
+                    s.visible && s.controls_visible,
                 )
             };
             let sck = macos_sck::probe_sck_capabilities();
@@ -166,6 +167,7 @@ pub(super) fn handle_helper_rpc_request(
                 "overlay_visible": visible,
                 "overlay_window_id": window_id,
                 "overlay_cursor_visible": cursor_visible,
+                "overlay_controls_visible": controls_visible,
                 "aborted": abort.is_aborted(),
                 "screencapturekit_available": sck.available,
                 "screencapturekit_screenshot_manager": sck.screenshot_manager_available,
