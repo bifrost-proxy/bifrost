@@ -74,6 +74,7 @@ impl ComputerService {
                 .map(|v| (v as usize).clamp(10, 3000))
                 .unwrap_or(1200),
             auto_launch: opt_bool(args, "auto_launch").unwrap_or(app.is_some()),
+            include_menu_bar: opt_bool(args, "include_menu_bar").unwrap_or(false),
         };
         let query = opt_str(args, "query")
             .map(str::trim)
@@ -88,8 +89,11 @@ impl ComputerService {
             full.omitted_nodes,
         );
 
+        let cache_key = snapshot_cache_key(app, pid, full.app.as_deref());
         let (returned, ax_text, is_diff) = {
-            let mut guard = self.last_snapshot.write();
+            let mut baselines = self.snapshot_baselines.write();
+            let mut last_guard = self.last_snapshot.write();
+            let prev = baselines.get(&cache_key).or(last_guard.as_ref());
             let res = if let Some(q) = query {
                 let filtered = full.filter_query(q);
                 let text = filtered.render_full();
@@ -98,11 +102,18 @@ impl ComputerService {
                 let (text, diff) = if disable_diff {
                     (full.render_full(), false)
                 } else {
-                    full.render_diff(guard.as_ref())
+                    full.render_diff(prev)
                 };
                 (full.clone(), text, diff)
             };
-            *guard = Some(full);
+            if baselines.len() >= SNAPSHOT_BASELINE_CAPACITY && !baselines.contains_key(&cache_key)
+            {
+                if let Some(evict_key) = baselines.keys().next().cloned() {
+                    baselines.remove(&evict_key);
+                }
+            }
+            baselines.insert(cache_key, full.clone());
+            *last_guard = Some(full);
             res
         };
         let screenshot = if opt_bool(args, "include_screenshot").unwrap_or(false) {
@@ -144,5 +155,484 @@ impl ComputerService {
             payload["document_text"] = json!(doc);
         }
         Ok(payload)
+    }
+}
+
+pub(super) const SNAPSHOT_BASELINE_CAPACITY: usize = 16;
+
+pub(super) fn snapshot_cache_key(
+    requested_app: Option<&str>,
+    pid: Option<u32>,
+    snapshot_app: Option<&str>,
+) -> String {
+    if let Some(p) = pid {
+        return format!("pid:{p}");
+    }
+    if let Some(name) = snapshot_app.map(str::trim).filter(|s| !s.is_empty()) {
+        return format!("app:{}", name.to_ascii_lowercase());
+    }
+    if let Some(name) = requested_app.map(str::trim).filter(|s| !s.is_empty()) {
+        return format!("app:{}", name.to_ascii_lowercase());
+    }
+    "frontmost".to_string()
+}
+
+/// Resolves localized or short app names (e.g. `"密码"` -> `com.apple.Passwords`) against
+/// running windows, running apps, and installed app bundles so policy & approval checks
+/// always inspect canonical bundle identifiers alongside raw user input.
+pub(super) fn resolve_target_policy_identities(
+    backend: &dyn ComputerBackend,
+    t: Target<'_>,
+) -> Vec<(Option<String>, Option<String>)> {
+    let app_needle = t
+        .app
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_lowercase);
+    let bundle_needle = t
+        .bundle
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_lowercase);
+    let matches_pair = |name: &str, bundle: Option<&str>| -> bool {
+        let name_l = name.trim().to_ascii_lowercase();
+        let bundle_l = bundle.map(|b| b.trim().to_ascii_lowercase());
+        app_needle.as_deref().is_some_and(|n| {
+            (!name_l.is_empty() && name_l.contains(n))
+                || bundle_l
+                    .as_deref()
+                    .is_some_and(|b| !b.is_empty() && b.contains(n))
+        }) || bundle_needle.as_deref().is_some_and(|n| {
+            bundle_l
+                .as_deref()
+                .is_some_and(|b| !b.is_empty() && b.contains(n))
+        })
+    };
+
+    let mut resolved: Vec<(Option<String>, Option<String>)> = Vec::new();
+    let push_unique = |list: &mut Vec<(Option<String>, Option<String>)>,
+                       name: Option<String>,
+                       bundle: Option<String>| {
+        let pair = (name, bundle);
+        if !list.contains(&pair) {
+            list.push(pair);
+        }
+    };
+
+    if let Ok(windows) = backend.list_windows() {
+        for w in windows {
+            if matches_pair(&w.app, w.bundle_id.as_deref()) {
+                push_unique(&mut resolved, Some(w.app), w.bundle_id);
+            }
+        }
+    }
+    if let Ok(apps) = backend.list_apps() {
+        for a in apps {
+            let bid = (!a.id.trim().is_empty()).then_some(a.id);
+            if matches_pair(&a.name, bid.as_deref()) {
+                push_unique(&mut resolved, Some(a.name), bid);
+            }
+        }
+    }
+    if resolved.is_empty() {
+        if let Ok(installed) = backend.list_installed_apps() {
+            for a in installed {
+                let bid = (!a.id.trim().is_empty()).then_some(a.id);
+                if matches_pair(&a.name, bid.as_deref()) {
+                    push_unique(&mut resolved, Some(a.name), bid);
+                }
+            }
+        }
+    }
+    resolved
+}
+
+#[cfg(test)]
+mod cua_regression_tests {
+    use super::*;
+    use crate::ax::AxRect;
+    use parking_lot::Mutex;
+
+    struct TestComputerBackend {
+        apps: Mutex<Vec<AppSummary>>,
+        windows: Mutex<Vec<WindowSummary>>,
+        snapshot: Mutex<AxSnapshot>,
+    }
+
+    impl TestComputerBackend {
+        fn new() -> Self {
+            Self {
+                apps: Mutex::new(Vec::new()),
+                windows: Mutex::new(Vec::new()),
+                snapshot: Mutex::new(AxSnapshot::default()),
+            }
+        }
+    }
+
+    impl ComputerBackend for TestComputerBackend {
+        fn list_apps(&self) -> Result<Vec<AppSummary>> {
+            Ok(self.apps.lock().clone())
+        }
+        fn list_windows(&self) -> Result<Vec<WindowSummary>> {
+            Ok(self.windows.lock().clone())
+        }
+        fn activate_app(&self, _app: &str) -> Result<()> {
+            Ok(())
+        }
+        fn get_ax_tree(
+            &self,
+            _app: Option<&str>,
+            _pid: Option<u32>,
+            _opts: AxQueryOptions,
+        ) -> Result<AxSnapshot> {
+            Ok(self.snapshot.lock().clone())
+        }
+        fn screenshot(
+            &self,
+            _window_id: Option<u64>,
+            _max_width: u32,
+            _blocked_window_ids: &[u64],
+        ) -> Result<ScreenshotOutput> {
+            Ok(ScreenshotOutput::default())
+        }
+        fn click(&self, _x: f64, _y: f64, _b: MouseButton, _n: u32) -> Result<()> {
+            Ok(())
+        }
+        fn type_text(&self, _t: &str) -> Result<()> {
+            Ok(())
+        }
+        fn press_key(&self, _c: &KeyChord) -> Result<()> {
+            Ok(())
+        }
+        fn scroll(
+            &self,
+            _x: Option<f64>,
+            _y: Option<f64>,
+            _d: ScrollDirection,
+            _n: i32,
+        ) -> Result<()> {
+            Ok(())
+        }
+        fn drag(&self, _fx: f64, _fy: f64, _tx: f64, _ty: f64) -> Result<()> {
+            Ok(())
+        }
+        fn paste(&self, _t: &str) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn localized_app_name_cannot_bypass_sensitive_or_denied_policy() {
+        let backend = Arc::new(TestComputerBackend::new());
+        backend.windows.lock().push(WindowSummary {
+            id: 777,
+            app: "密码".to_string(),
+            bundle_id: Some("com.apple.Passwords".to_string()),
+            pid: 9001,
+            title: "密码".to_string(),
+            x: 0.0,
+            y: 0.0,
+            width: 500.0,
+            height: 400.0,
+        });
+        backend.windows.lock().push(WindowSummary {
+            id: 778,
+            app: "计算器".to_string(),
+            bundle_id: Some("com.apple.calculator".to_string()),
+            pid: 9002,
+            title: "计算器".to_string(),
+            x: 500.0,
+            y: 0.0,
+            width: 240.0,
+            height: 400.0,
+        });
+
+        let svc = ComputerService::new(backend, AbortSwitch::new());
+        let cfg = AutomationConfig::default();
+
+        // P0-3: localized Chinese name "密码" resolves to com.apple.Passwords and is blocked.
+        let err = svc
+            .execute_command(
+                "state",
+                &json!({ "app": "密码" }),
+                AutomationScope::Observe,
+                &cfg,
+            )
+            .expect_err("localized sensitive app name must be blocked");
+        assert!(matches!(err, AutomationError::PolicyDenied(_)));
+
+        // P0-3: deny-app on bundle ID also blocks localized display name "计算器".
+        svc.approvals.deny("com.apple.calculator");
+        let err = svc
+            .execute_command(
+                "state",
+                &json!({ "app": "计算器" }),
+                AutomationScope::Observe,
+                &cfg,
+            )
+            .expect_err("denied bundle_id must block localized app name");
+        assert!(matches!(err, AutomationError::PolicyDenied(_)));
+
+        // Approving canonical bundle ID allows localized display name when require_app_approval=true.
+        svc.approvals.clear("com.apple.calculator");
+        svc.approvals.approve("com.apple.calculator");
+        let mut strict_cfg = cfg.clone();
+        strict_cfg.computer_use.require_app_approval = true;
+        svc.execute_command(
+            "state",
+            &json!({ "app": "计算器" }),
+            AutomationScope::Observe,
+            &strict_cfg,
+        )
+        .expect("approved canonical bundle should allow localized app name");
+
+        assert_eq!(snapshot_cache_key(None, Some(42), None), "pid:42");
+        assert_eq!(snapshot_cache_key(Some("Notes"), None, None), "app:notes");
+        assert_eq!(snapshot_cache_key(None, None, None), "frontmost");
+    }
+
+    #[test]
+    fn pid_scoped_windowless_sensitive_app_is_blocked_via_list_apps() {
+        let backend = Arc::new(TestComputerBackend::new());
+        backend.apps.lock().push(AppSummary {
+            id: "com.apple.Passwords".to_string(),
+            name: "密码".to_string(),
+            pid: 9999,
+            active: false,
+        });
+        let svc = ComputerService::new(backend, AbortSwitch::new());
+        let cfg = AutomationConfig::default();
+        let err = svc
+            .execute_command(
+                "state",
+                &json!({ "pid": 9999 }),
+                AutomationScope::Observe,
+                &cfg,
+            )
+            .expect_err("windowless sensitive app targeted by pid must be blocked");
+        assert!(matches!(err, AutomationError::PolicyDenied(_)));
+    }
+
+    #[test]
+    fn per_target_ax_diff_cache_survives_switching_between_apps() {
+        let backend = Arc::new(TestComputerBackend::new());
+        let svc = ComputerService::new(backend.clone(), AbortSwitch::new());
+        let cfg = AutomationConfig::default();
+
+        let make_snap = |app: &str, val: &str| AxSnapshot {
+            app: Some(app.to_string()),
+            title: Some(app.to_string()),
+            elements: vec![
+                AxElement {
+                    index: 1,
+                    depth: 0,
+                    role: "AXWindow".into(),
+                    subrole: None,
+                    name: Some(app.to_string()),
+                    value: None,
+                    placeholder: None,
+                    description: None,
+                    focused: false,
+                    disabled: false,
+                    selected: false,
+                    expanded: None,
+                    selected_text: None,
+                    actions: vec![],
+                    bounds: Some(AxRect {
+                        x: 0.0,
+                        y: 0.0,
+                        width: 400.0,
+                        height: 300.0,
+                    }),
+                    backend_id: None,
+                    frame_id: None,
+                },
+                AxElement {
+                    index: 2,
+                    depth: 1,
+                    role: "AXStaticText".into(),
+                    subrole: None,
+                    name: Some("Display".into()),
+                    value: Some(val.to_string()),
+                    placeholder: None,
+                    description: None,
+                    focused: false,
+                    disabled: false,
+                    selected: false,
+                    expanded: None,
+                    selected_text: None,
+                    actions: vec![],
+                    bounds: None,
+                    backend_id: None,
+                    frame_id: None,
+                },
+                AxElement {
+                    index: 3,
+                    depth: 1,
+                    role: "AXButton".into(),
+                    subrole: None,
+                    name: Some("OK".into()),
+                    value: None,
+                    placeholder: None,
+                    description: None,
+                    focused: false,
+                    disabled: false,
+                    selected: false,
+                    expanded: None,
+                    selected_text: None,
+                    actions: vec!["AXPress".into()],
+                    bounds: None,
+                    backend_id: None,
+                    frame_id: None,
+                },
+            ],
+            ..Default::default()
+        };
+
+        *backend.snapshot.lock() = make_snap("Finder", "1 file");
+        let r1 = svc
+            .execute_command(
+                "state",
+                &json!({ "app": "Finder" }),
+                AutomationScope::Observe,
+                &cfg,
+            )
+            .unwrap();
+        assert_eq!(r1["is_diff"], false);
+
+        // Interleave a completely different app (TextEdit).
+        *backend.snapshot.lock() = make_snap("TextEdit", "hello");
+        let r2 = svc
+            .execute_command(
+                "state",
+                &json!({ "app": "TextEdit" }),
+                AutomationScope::Observe,
+                &cfg,
+            )
+            .unwrap();
+        assert_eq!(r2["is_diff"], false);
+
+        // Returning to Finder must diff against Finder's cached baseline, not TextEdit's.
+        *backend.snapshot.lock() = make_snap("Finder", "2 files");
+        let r3 = svc
+            .execute_command(
+                "state",
+                &json!({ "app": "Finder" }),
+                AutomationScope::Observe,
+                &cfg,
+            )
+            .unwrap();
+        assert_eq!(r3["is_diff"], true);
+        assert!(r3["ax_text"].as_str().unwrap().contains("2 files"));
+    }
+
+    #[test]
+    fn scroll_does_not_leak_screenshot_frame_across_sessions() {
+        let backend = Arc::new(TestComputerBackend::new());
+        let svc = ComputerService::new(backend, AbortSwitch::new());
+        let cfg = AutomationConfig::default();
+
+        // Session A takes an all_displays screenshot (which has scale != 1 or origin != 0).
+        *svc.last_screenshot_frame.write() = Some(CachedScreenshotFrame {
+            frame: ScreenshotFrame {
+                origin_x: -906.0,
+                origin_y: 0.0,
+                logical_width: 4746.0,
+                logical_height: 1080.0,
+                image_width: 1920,
+                image_height: 437,
+                scale_x: 1920.0 / 4746.0,
+                scale_y: 437.0 / 1080.0,
+                window_id: None,
+                app: None,
+            },
+            captured_at: std::time::Instant::now(),
+            session_id: Some("session-a".to_string()),
+        });
+
+        // Session B scrolls without taking a screenshot -> must stay in logical space!
+        let res_b = svc
+            .execute_command(
+                "scroll",
+                &json!({
+                    "x": 1100.0,
+                    "y": 350.0,
+                    "direction": "down",
+                    "settle": false,
+                    "_session_id": "session-b",
+                }),
+                AutomationScope::Control,
+                &cfg,
+            )
+            .unwrap();
+        assert_eq!(res_b["scrolled"]["coordinate_space"], "logical");
+        assert_eq!(res_b["scrolled"]["x"], 1100.0);
+        assert_eq!(res_b["scrolled"]["y"], 350.0);
+
+        // Session A itself still auto-maps image coordinates within TTL.
+        let res_a = svc
+            .execute_command(
+                "scroll",
+                &json!({
+                    "x": 100.0,
+                    "y": 100.0,
+                    "direction": "down",
+                    "settle": false,
+                    "_session_id": "session-a",
+                }),
+                AutomationScope::Control,
+                &cfg,
+            )
+            .unwrap();
+        assert_eq!(res_a["scrolled"]["coordinate_space"], "image");
+        assert!(res_a["scrolled"]["x"].as_f64().unwrap() < 0.0);
+
+        // Clearing session-a removes its frame cleanly.
+        svc.clear_session_screenshot_frame("session-a");
+        assert!(svc.last_screenshot_frame.read().is_none());
+
+        // Expired frame (older than SCREENSHOT_FRAME_AUTO_TTL) falls back to logical space.
+        *svc.last_screenshot_frame.write() = Some(CachedScreenshotFrame {
+            frame: ScreenshotFrame {
+                origin_x: -906.0,
+                origin_y: 0.0,
+                logical_width: 4746.0,
+                logical_height: 1080.0,
+                image_width: 1920,
+                image_height: 437,
+                scale_x: 1920.0 / 4746.0,
+                scale_y: 437.0 / 1080.0,
+                window_id: None,
+                app: None,
+            },
+            captured_at: std::time::Instant::now() - Duration::from_secs(120),
+            session_id: None,
+        });
+        let res_stale = svc
+            .execute_command(
+                "scroll",
+                &json!({ "x": 300.0, "y": 200.0, "direction": "down", "settle": false }),
+                AutomationScope::Control,
+                &cfg,
+            )
+            .unwrap();
+        assert_eq!(res_stale["scrolled"]["coordinate_space"], "logical");
+
+        // Evict oldest baseline when snapshot_baselines exceeds SNAPSHOT_BASELINE_CAPACITY.
+        for i in 0..=SNAPSHOT_BASELINE_CAPACITY {
+            let app_name = format!("App{i}");
+            let _ = svc
+                .execute_command(
+                    "state",
+                    &json!({ "app": app_name }),
+                    AutomationScope::Observe,
+                    &cfg,
+                )
+                .unwrap();
+        }
+        assert!(svc.snapshot_baselines.read().len() <= SNAPSHOT_BASELINE_CAPACITY);
+
+        // Policy empty-candidate is_approved returns false safely.
+        assert!(!svc.approvals.is_approved(None, None));
     }
 }

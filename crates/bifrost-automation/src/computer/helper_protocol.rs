@@ -379,6 +379,62 @@ fn wait_for_helper(data_dir: &Path, timeout: Duration) -> Result<CuaHelperStatus
     }
 }
 
+/// Returns true when an already-running helper should be restarted on `--launch-helper`:
+/// either Accessibility or Screen Recording is still denied (macOS caches TCC per-PID),
+/// or the running helper's version differs from `current_version`.
+pub(crate) fn should_restart_running_helper(ping: &Value, current_version: &str) -> bool {
+    let ax_ok = ping
+        .get("accessibility_trusted")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let sr_ok = ping
+        .get("screen_recording_granted")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    if !ax_ok || !sr_ok {
+        return true;
+    }
+    match ping
+        .get("version")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(ver) => ver != current_version.trim(),
+        None => true,
+    }
+}
+
+/// Refreshes or restarts `Bifrost Computer Use.app` after a `bifrost upgrade` completes.
+/// - If a managed copy exists under `data_dir/helpers/`, reinstalls it from `bifrost_exe`
+///   (and relaunches if a helper was previously running).
+/// - If no managed copy exists but a bundled helper is running, stops and relaunches it
+///   without creating a duplicate bundle under `data_dir/helpers/`.
+/// - If no helper is installed or running, returns `Ok(None)`.
+pub fn refresh_cua_helper_after_upgrade(
+    data_dir: &Path,
+    bifrost_exe: &Path,
+) -> Result<Option<CuaHelperStatus>> {
+    let managed = data_dir.join("helpers").join(CUA_HELPER_APP_NAME);
+    let managed_installed = is_valid_helper_bundle(&managed);
+    let status = probe_cua_helper_status(data_dir);
+    if managed_installed {
+        let updated = if status.running {
+            reinstall_and_launch_cua_helper(data_dir, bifrost_exe)?
+        } else {
+            install_cua_helper_app(data_dir, bifrost_exe)?
+        };
+        return Ok(Some(updated));
+    }
+    if status.running {
+        if !(cfg!(test) || std::env::var("BIFROST_AUTOMATION_DRY_RUN_OPEN").as_deref() == Ok("1")) {
+            let _ = super::helper_install::stop_previous(data_dir);
+        }
+        return Ok(Some(launch_cua_helper_app(data_dir)?));
+    }
+    Ok(None)
+}
+
 pub fn launch_cua_helper_app(data_dir: &Path) -> Result<CuaHelperStatus> {
     let app_path = find_installed_cua_helper_app(data_dir).ok_or_else(|| {
         AutomationError::NotFound(format!(
@@ -387,8 +443,18 @@ pub fn launch_cua_helper_app(data_dir: &Path) -> Result<CuaHelperStatus> {
     })?;
 
     if let Some(client) = CuaHelperClient::connect(data_dir) {
-        if client.ping().is_ok() {
-            return Ok(probe_cua_helper_status_with_path(data_dir, Some(app_path)));
+        if let Ok(ping) = client.ping() {
+            if !should_restart_running_helper(&ping, env!("CARGO_PKG_VERSION")) {
+                return Ok(probe_cua_helper_status_with_path(data_dir, Some(app_path)));
+            }
+            if cfg!(test) || std::env::var("BIFROST_AUTOMATION_DRY_RUN_OPEN").as_deref() == Ok("1")
+            {
+                return Ok(probe_cua_helper_status_with_path(data_dir, Some(app_path)));
+            }
+            // macOS caches TCC grants per-PID (notably CGPreflightScreenCaptureAccess), and an
+            // older helper binary stays resident after upgrade. Restart cleanly so the new PID
+            // observes freshly toggled permissions and matches the current Bifrost version.
+            let _ = super::helper_install::stop_previous(data_dir);
         }
     }
 
@@ -743,7 +809,7 @@ fn open_permission_with_launch(
     let url = require_permission_settings_url(permission_id)?;
     let client = CuaHelperClient::connect(data_dir).ok_or_else(|| {
         AutomationError::NotFound(format!(
-            "{CUA_HELPER_APP_NAME} helper is not running; install and launch it first"
+            "{CUA_HELPER_APP_NAME} helper is not running. Run `bifrost remote setup --launch-helper --open`."
         ))
     })?;
     let resp = client.open_permission_settings(permission_id)?;
@@ -780,7 +846,8 @@ pub(super) fn execute_on_helper(
 ) -> Result<Value> {
     let client = CuaHelperClient::connect(data_dir).ok_or_else(|| {
         AutomationError::PermissionDenied(
-            "Bifrost Computer Use.app is not running. Run `bifrost remote setup --open`.".into(),
+            "Bifrost Computer Use.app is not running. Run `bifrost remote setup --launch-helper --open`."
+                .into(),
         )
     })?;
     let params = json!({"op":op,"args":args,"config":config,
@@ -1835,5 +1902,157 @@ mod tests {
 
         stop.store(true, Ordering::SeqCst);
         let _ = handle.join();
+    }
+
+    #[test]
+    fn should_restart_running_helper_checks_permissions_and_version() {
+        assert!(!should_restart_running_helper(
+            &json!({
+                "accessibility_trusted": true,
+                "screen_recording_granted": true,
+                "version": "0.0.222",
+            }),
+            "0.0.222"
+        ));
+        // Missing Screen Recording or Accessibility triggers restart to refresh per-PID TCC cache.
+        assert!(should_restart_running_helper(
+            &json!({
+                "accessibility_trusted": true,
+                "screen_recording_granted": false,
+                "version": "0.0.222",
+            }),
+            "0.0.222"
+        ));
+        assert!(should_restart_running_helper(
+            &json!({
+                "accessibility_trusted": false,
+                "screen_recording_granted": true,
+                "version": "0.0.222",
+            }),
+            "0.0.222"
+        ));
+        // Older or missing version triggers restart after upgrade.
+        assert!(should_restart_running_helper(
+            &json!({
+                "accessibility_trusted": true,
+                "screen_recording_granted": true,
+                "version": "0.0.221",
+            }),
+            "0.0.222"
+        ));
+        assert!(should_restart_running_helper(
+            &json!({
+                "accessibility_trusted": true,
+                "screen_recording_granted": true,
+            }),
+            "0.0.222"
+        ));
+    }
+
+    #[test]
+    fn refresh_cua_helper_after_upgrade_noop_when_absent_and_updates_managed_bundle() {
+        let dir = tempfile::tempdir().unwrap();
+        let exe = dir.path().join("bifrost");
+        #[cfg(target_os = "macos")]
+        std::fs::copy("/usr/bin/true", &exe).unwrap();
+        #[cfg(not(target_os = "macos"))]
+        std::fs::write(&exe, b"exe").unwrap();
+
+        // Not installed and not running -> Ok(None) without creating any bundle.
+        assert!(refresh_cua_helper_after_upgrade(dir.path(), &exe)
+            .unwrap()
+            .is_none());
+        assert!(!dir
+            .path()
+            .join("helpers")
+            .join(CUA_HELPER_APP_NAME)
+            .exists());
+
+        // When managed copy exists, upgrade refreshes it in place.
+        let _ = install_cua_helper_app(dir.path(), &exe).unwrap();
+        let updated = refresh_cua_helper_after_upgrade(dir.path(), &exe)
+            .unwrap()
+            .expect("managed helper should be refreshed");
+        assert!(updated.installed);
+
+        let spawn_mock_ping = |pid: u32, sr_granted: bool, ver: &'static str| {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let stop = Arc::new(AtomicBool::new(false));
+            let stop_c = stop.clone();
+            let handle = std::thread::spawn(move || {
+                while !stop_c.load(Ordering::SeqCst) {
+                    match listener.accept() {
+                        Ok((mut stream, _)) => {
+                            let _ = stream.set_nonblocking(false);
+                            let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
+                            let mut line = String::new();
+                            let mut reader = BufReader::new(stream.try_clone().unwrap());
+                            if reader.read_line(&mut line).unwrap_or(0) > 0 {
+                                let resp = HelperRpcResponse::ok(json!({
+                                    "bundle_id": CUA_HELPER_BUNDLE_ID,
+                                    "version": ver,
+                                    "pid": pid,
+                                    "accessibility_trusted": true,
+                                    "screen_recording_granted": sr_granted,
+                                }));
+                                let mut out = serde_json::to_string(&resp).unwrap();
+                                out.push('\n');
+                                let _ = stream.write_all(out.as_bytes());
+                                let _ = stream.flush();
+                            }
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                            std::thread::sleep(Duration::from_millis(2));
+                        }
+                        Err(_) => break,
+                    }
+                }
+            });
+            (port, stop, handle)
+        };
+
+        // Exercise launch_cua_helper_app against live mock helper (healthy vs denied).
+        for (sr_granted, ver) in [(true, env!("CARGO_PKG_VERSION")), (false, "0.0.1")] {
+            let (port, stop, srv) = spawn_mock_ping(9876, sr_granted, ver);
+            write_cua_helper_endpoint(
+                dir.path(),
+                &CuaHelperEndpoint {
+                    port,
+                    token: "launch-tok".into(),
+                    pid: 9876,
+                    bundle_id: CUA_HELPER_BUNDLE_ID.into(),
+                    accessibility_trusted: true,
+                    screen_recording_granted: sr_granted,
+                    automation_permission: PermissionState::Granted,
+                },
+            )
+            .unwrap();
+            let st = launch_cua_helper_app(dir.path()).unwrap();
+            assert!(st.installed);
+            stop.store(true, Ordering::SeqCst);
+            let _ = srv.join();
+        }
+
+        // Also cover refresh_cua_helper_after_upgrade when helper is running from a non-managed bundle.
+        std::fs::remove_dir_all(dir.path().join("helpers").join(CUA_HELPER_APP_NAME)).unwrap();
+        let (port, stop, srv) = spawn_mock_ping(9877, true, env!("CARGO_PKG_VERSION"));
+        write_cua_helper_endpoint(
+            dir.path(),
+            &CuaHelperEndpoint {
+                port,
+                token: "non-managed-tok".into(),
+                pid: 9877,
+                bundle_id: CUA_HELPER_BUNDLE_ID.into(),
+                accessibility_trusted: true,
+                screen_recording_granted: true,
+                automation_permission: PermissionState::Granted,
+            },
+        )
+        .unwrap();
+        let _ = refresh_cua_helper_after_upgrade(dir.path(), &exe);
+        stop.store(true, Ordering::SeqCst);
+        let _ = srv.join();
     }
 }

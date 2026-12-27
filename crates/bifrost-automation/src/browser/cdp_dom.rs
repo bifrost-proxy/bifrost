@@ -52,7 +52,8 @@ pub(crate) const DEEP_QUERY_SELECTOR_JS: &str = r#"function querySelectorDeep(ro
 
 /// Accumulates ancestor same-origin iframe offsets (including border & padding) so elements
 /// inside nested iframes resolve to accurate top-level viewport coordinates.
-pub(crate) const VIEWPORT_RECT_DEEP_JS: &str = r#"function scrollElementIntoViewDeep(el) {
+pub(crate) const VIEWPORT_RECT_DEEP_JS: &str = r#"function scrollElementIntoViewDeep(node) {
+  const el = (node && node.nodeType === 3) ? node.parentElement : node;
   if (!el) return;
   const frames = [];
   let win = el.ownerDocument && el.ownerDocument.defaultView;
@@ -74,7 +75,11 @@ pub(crate) const VIEWPORT_RECT_DEEP_JS: &str = r#"function scrollElementIntoView
     el.scrollIntoView({ block: 'center', inline: 'center' });
   }
 }
-function getViewportRectDeep(el) {
+function getViewportRectDeep(node) {
+  const el = (node && node.nodeType === 3) ? node.parentElement : node;
+  if (!el || typeof el.getBoundingClientRect !== 'function') {
+    return { left: 0, top: 0, width: 0, height: 0 };
+  }
   const r = el.getBoundingClientRect();
   let offX = 0;
   let offY = 0;
@@ -145,7 +150,7 @@ pub(crate) fn query_selector_deep_expr(selector_json: &str) -> String {
 }
 
 pub(crate) const DOM_CLICK_ELEMENT_JS: &str = r#"function(x, y, buttonCode, clickCount) {
-  const el = this;
+  const el = (this && this.nodeType === 3) ? this.parentElement : this;
   if (!el) return { found: false, reason: 'target element is null' };
   const doc = el.ownerDocument || document;
   const win = (doc && doc.defaultView) || window;
@@ -278,16 +283,34 @@ pub(crate) const DOM_DRAG_FALLBACK_JS: &str = r#"function(fromSel, toSel, fx, fy
 }"#;
 
 pub(crate) const ACTIONABILITY_FN_JS: &str = r#"function() {
-  const el = this;
+  const el = (this && this.nodeType === 3) ? this.parentElement : this;
   if (!el || el.isConnected === false) {
     return { ok: false, ready: false, found: false, occluded: false, reason: 'element is disconnected' };
   }
   if (el.disabled || (typeof el.getAttribute === 'function' && el.getAttribute('aria-disabled') === 'true')) {
     return { ok: false, ready: false, found: true, occluded: false, reason: 'element is disabled' };
   }
-  if (typeof el.scrollIntoView === 'function') el.scrollIntoView({ block: 'center', inline: 'center' });
   const doc = el.ownerDocument || document;
   const win = (doc && doc.defaultView) || window;
+  {
+    const frames = [];
+    let w = win;
+    let d = 0;
+    while (w && w.parent && w !== w.parent && d < 16) {
+      let frame = null;
+      try { frame = w.frameElement; } catch (_) { break; }
+      if (!frame) break;
+      frames.push(frame);
+      w = w.parent;
+      d++;
+    }
+    for (let i = frames.length - 1; i >= 0; i--) {
+      if (typeof frames[i].scrollIntoView === 'function') {
+        try { frames[i].scrollIntoView({ block: 'center', inline: 'center' }); } catch (_) {}
+      }
+    }
+  }
+  if (typeof el.scrollIntoView === 'function') el.scrollIntoView({ block: 'center', inline: 'center' });
   const style = win && typeof win.getComputedStyle === 'function' ? win.getComputedStyle(el) : null;
   if (style && (style.display === 'none' || style.visibility === 'hidden')) {
     return { ok: false, ready: false, found: true, occluded: false, reason: 'element is hidden' };
@@ -300,47 +323,121 @@ pub(crate) const ACTIONABILITY_FN_JS: &str = r#"function() {
   }
   const x = typeof r.left === 'number' ? r.left : (r.x || 0);
   const y = typeof r.top === 'number' ? r.top : (r.y || 0);
-  const cx = x + r.width / 2;
-  const cy = y + r.height / 2;
+  let hitX = x + r.width / 2;
+  let hitY = y + r.height / 2;
   let occluded = false;
   let occludedBy = null;
-  if (doc && typeof doc.elementFromPoint === 'function') {
-    const hit = doc.elementFromPoint(cx, cy);
-    if (hit && hit !== el && !(el.contains && el.contains(hit)) && !(hit.contains && hit.contains(el))) {
-      let sameShadow = false;
-      let cur = el;
-      while (cur) {
-        const root = typeof cur.getRootNode === 'function' ? cur.getRootNode() : null;
-        if (root && root.host) {
-          const host = root.host;
-          if (hit === host || (hit.contains && hit.contains(host)) || (host.contains && host.contains(hit))) {
+
+  const describeHit = (hit) => {
+    const ht = (hit.tagName || '').toLowerCase();
+    const hid = hit.id ? ('#' + hit.id) : '';
+    const hcls = typeof hit.className === 'string' && hit.className.trim()
+      ? ('.' + hit.className.trim().split(/\s+/).slice(0, 2).join('.'))
+      : '';
+    const htxt = ((hit.innerText || hit.textContent || '').replace(/\s+/g, ' ').trim()).slice(0, 32);
+    return ht + hid + hcls + (htxt ? (' "' + htxt + '"') : '');
+  };
+
+  const probePoint = (px, py) => {
+    const hit = doc.elementFromPoint(px, py);
+    if (!hit || hit === el || (el.contains && el.contains(hit)) || (hit.contains && hit.contains(el))) {
+      return { occluded: false, by: null };
+    }
+    let sameShadow = false;
+    let cur = el;
+    while (cur) {
+      const root = typeof cur.getRootNode === 'function' ? cur.getRootNode() : null;
+      if (root && root.host) {
+        const host = root.host;
+        if (hit === host || (hit.contains && hit.contains(host)) || (host.contains && host.contains(hit))) {
+          sameShadow = true;
+          break;
+        }
+        if (typeof root.elementFromPoint === 'function') {
+          const innerHit = root.elementFromPoint(px, py);
+          if (innerHit && (innerHit === el || (el.contains && el.contains(innerHit)) || (innerHit.contains && innerHit.contains(el)))) {
             sameShadow = true;
             break;
           }
-          if (typeof root.elementFromPoint === 'function') {
-            const innerHit = root.elementFromPoint(cx, cy);
-            if (innerHit && (innerHit === el || (el.contains && el.contains(innerHit)) || (innerHit.contains && innerHit.contains(el)))) {
-              sameShadow = true;
-              break;
-            }
-          }
-          cur = host;
-        } else {
-          break;
         }
-      }
-      occluded = !sameShadow;
-      if (occluded) {
-        const ht = (hit.tagName || '').toLowerCase();
-        const hid = hit.id ? ('#' + hit.id) : '';
-        const hcls = typeof hit.className === 'string' && hit.className.trim()
-          ? ('.' + hit.className.trim().split(/\s+/).slice(0, 2).join('.'))
-          : '';
-        const htxt = ((hit.innerText || hit.textContent || '').replace(/\s+/g, ' ').trim()).slice(0, 32);
-        occludedBy = ht + hid + hcls + (htxt ? (' "' + htxt + '"') : '');
+        cur = host;
+      } else {
+        break;
       }
     }
+    return sameShadow ? { occluded: false, by: null } : { occluded: true, by: describeHit(hit) };
+  };
+
+  if (doc && typeof doc.elementFromPoint === 'function') {
+    const vw = (win && typeof win.innerWidth === 'number' && win.innerWidth > 0) ? win.innerWidth : 0;
+    const vh = (win && typeof win.innerHeight === 'number' && win.innerHeight > 0) ? win.innerHeight : 0;
+    let vx0 = x, vy0 = y, vx1 = x + r.width, vy1 = y + r.height;
+    if (vw > 0 && vh > 0) {
+      const cx0 = Math.max(vx0, 0), cy0 = Math.max(vy0, 0);
+      const cx1 = Math.min(vx1, vw), cy1 = Math.min(vy1, vh);
+      if (cx1 - cx0 >= 1 && cy1 - cy0 >= 1) {
+        vx0 = cx0; vy0 = cy0; vx1 = cx1; vy1 = cy1;
+      }
+    }
+    const vwBox = vx1 - vx0;
+    const vhBox = vy1 - vy0;
+    const fractions = [
+      [0.5, 0.5],
+      [0.15, 0.15],
+      [0.85, 0.15],
+      [0.15, 0.85],
+      [0.85, 0.85],
+      [0.15, 0.5],
+      [0.85, 0.5],
+      [0.5, 0.15],
+      [0.5, 0.85],
+    ];
+    let foundClear = false;
+    let firstBy = null;
+    for (let i = 0; i < fractions.length; i++) {
+      const px = vx0 + vwBox * fractions[i][0];
+      const py = vy0 + vhBox * fractions[i][1];
+      if (vw > 0 && vh > 0 && (px < 0 || py < 0 || px >= vw || py >= vh)) {
+        continue;
+      }
+      const res = probePoint(px, py);
+      if (!res.occluded) {
+        hitX = px;
+        hitY = py;
+        foundClear = true;
+        break;
+      }
+      if (!firstBy && res.by) firstBy = res.by;
+    }
+    if (!foundClear) {
+      occluded = true;
+      occludedBy = firstBy;
+    }
   }
+
+  let offX = 0;
+  let offY = 0;
+  {
+    let w = win;
+    let d = 0;
+    while (w && w.parent && w !== w.parent && d < 16) {
+      let frame = null;
+      try { frame = w.frameElement; } catch (_) { break; }
+      if (!frame || typeof frame.getBoundingClientRect !== 'function') break;
+      const fr = frame.getBoundingClientRect();
+      const fwin = frame.ownerDocument && frame.ownerDocument.defaultView;
+      const cs = fwin && typeof fwin.getComputedStyle === 'function' ? fwin.getComputedStyle(frame) : null;
+      const bl = cs ? (parseFloat(cs.borderLeftWidth) || 0) : 0;
+      const bt = cs ? (parseFloat(cs.borderTopWidth) || 0) : 0;
+      const pl = cs ? (parseFloat(cs.paddingLeft) || 0) : 0;
+      const pt = cs ? (parseFloat(cs.paddingTop) || 0) : 0;
+      offX += fr.left + bl + pl;
+      offY += fr.top + bt + pt;
+      w = w.parent;
+      d++;
+    }
+  }
+
   return {
     ok: !occluded,
     ready: !occluded,
@@ -348,8 +445,10 @@ pub(crate) const ACTIONABILITY_FN_JS: &str = r#"function() {
     occluded,
     occluded_by: occludedBy,
     reason: occluded ? (occludedBy ? ('element is occluded by ' + occludedBy) : 'element is occluded by another element') : '',
-    cx,
-    cy,
+    cx: hitX,
+    cy: hitY,
+    click_x: hitX + offX,
+    click_y: hitY + offY,
     x,
     y,
     width: r.width,

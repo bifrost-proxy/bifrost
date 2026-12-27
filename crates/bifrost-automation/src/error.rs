@@ -85,6 +85,7 @@ impl StructuredAutomationError {
         match self.error_code.as_str() {
             "INVALID_ARGUMENT" | "REPL_SYNTAX_ERROR" => 2,
             "SCREEN_LOCKED"
+            | "HELPER_NOT_RUNNING"
             | "ACCESSIBILITY_DENIED"
             | "SCREEN_RECORDING_DENIED"
             | "PERMISSION_DENIED"
@@ -99,7 +100,7 @@ impl StructuredAutomationError {
             "ABORTED" => 6,
             _ => match self.kind.as_str() {
                 "invalid_argument" => 2,
-                "permission_denied" | "policy_denied" => 3,
+                "permission_denied" | "policy_denied" | "screen_locked" | "helper_not_running" => 3,
                 "not_found" => 4,
                 "timeout" => 5,
                 "aborted" => 6,
@@ -134,7 +135,8 @@ impl StructuredAutomationError {
             "CDP_TRANSPORT_ERROR" | "BRIDGE_DISCONNECTED" => 502,
             _ => match self.kind.as_str() {
                 "invalid_argument" => 400,
-                "permission_denied" | "policy_denied" => 403,
+                "permission_denied" | "policy_denied" | "screen_locked" => 403,
+                "helper_not_running" => 503,
                 "not_found" => 404,
                 "timeout" => 408,
                 "aborted" => 409,
@@ -272,35 +274,45 @@ pub fn classify_automation_error(err: &AutomationError) -> StructuredAutomationE
             )
         }
         AutomationError::PermissionDenied(_) => {
-            let (code, hint) = if lower.contains("screen is locked") {
+            let (code, kind, retryable, hint) = if lower.contains("screen is locked") {
                 (
                     "SCREEN_LOCKED",
+                    "screen_locked",
+                    true,
                     "Unlock the macOS screen before running interactive Computer Use actions (read-only observe commands work while locked).",
+                )
+            } else if lower.contains("computer use.app is not running")
+                || lower.contains("helper is not running")
+            {
+                (
+                    "HELPER_NOT_RUNNING",
+                    "helper_not_running",
+                    true,
+                    "Run `bifrost remote setup --launch-helper --open` (or check `bifrost remote doctor`) to launch Bifrost Computer Use.app.",
                 )
             } else if lower.contains("screen recording") {
                 (
                     "SCREEN_RECORDING_DENIED",
+                    "permission_denied",
+                    false,
                     "Grant Screen Recording permission in System Settings or run `bifrost remote setup --install-helper --launch-helper --open`.",
                 )
             } else if lower.contains("accessibility") {
                 (
                     "ACCESSIBILITY_DENIED",
+                    "permission_denied",
+                    false,
                     "Grant Accessibility permission in System Settings or run `bifrost remote setup --install-helper --launch-helper --open`.",
                 )
             } else {
                 (
                     "PERMISSION_DENIED",
+                    "permission_denied",
+                    false,
                     "Check local OS permissions via `bifrost computer status` or `bifrost remote doctor`.",
                 )
             };
-            StructuredAutomationError::new(
-                code,
-                "permission_denied",
-                false,
-                msg,
-                Some(hint.to_string()),
-                None,
-            )
+            StructuredAutomationError::new(code, kind, retryable, msg, Some(hint.to_string()), None)
         }
         AutomationError::PolicyDenied(_) => {
             let (code, retryable, hint) = if lower.contains("per-app approval") {
@@ -375,6 +387,21 @@ pub fn classify_automation_error(err: &AutomationError) -> StructuredAutomationE
             )
         }
         AutomationError::NotFound(_) => {
+            if lower.contains("computer use.app is not running")
+                || lower.contains("helper is not running")
+            {
+                return StructuredAutomationError::new(
+                    "HELPER_NOT_RUNNING",
+                    "not_found",
+                    true,
+                    msg,
+                    Some(
+                        "Run `bifrost remote setup --launch-helper --open` (or check `bifrost remote doctor`) to launch Bifrost Computer Use.app."
+                            .to_string(),
+                    ),
+                    None,
+                );
+            }
             let (code, hint) = if lower.contains("element is disconnected")
                 || lower.contains("element_index")
             {
@@ -828,5 +855,49 @@ mod tests {
         assert_eq!(s.details.as_ref().unwrap()["occluded_by"], "div#modal");
         assert_eq!(StructuredAutomationError::from_json_str("not json"), None);
         assert_eq!(StructuredAutomationError::from_json_str("{}"), None);
+    }
+
+    #[test]
+    fn screen_locked_and_helper_not_running_have_distinct_semantic_codes_and_guidance() {
+        let locked = AutomationError::PermissionDenied(
+            "macOS screen is locked; unlock device before Computer Use".into(),
+        )
+        .to_structured();
+        assert_eq!(locked.error_code, "SCREEN_LOCKED");
+        assert_eq!(locked.kind, "screen_locked");
+        assert!(locked.retryable);
+        assert_eq!(locked.exit_code(), 3);
+        assert_eq!(locked.http_status_code(), 403);
+
+        let cases = [
+            (
+                AutomationError::PermissionDenied(
+                    "Bifrost Computer Use.app is not running. Run `bifrost remote setup --launch-helper --open`."
+                        .into(),
+                ),
+                "helper_not_running",
+                503,
+            ),
+            (
+                AutomationError::NotFound(
+                    "Bifrost Computer Use.app helper is not running. Run `bifrost remote setup --launch-helper --open`."
+                        .into(),
+                ),
+                "not_found",
+                404,
+            ),
+        ];
+        for (raw, expected_kind, expected_http) in cases {
+            let s = raw.to_structured();
+            assert_eq!(s.error_code, "HELPER_NOT_RUNNING");
+            assert_eq!(s.kind, expected_kind);
+            assert!(s.retryable);
+            assert_eq!(s.exit_code(), 3);
+            assert_eq!(s.http_status_code(), expected_http);
+            assert!(s
+                .hint
+                .as_deref()
+                .is_some_and(|h| h.contains("bifrost remote setup --launch-helper --open")));
+        }
     }
 }

@@ -27,6 +27,21 @@ const DEFAULT_NAVIGATE_TIMEOUT_MS: u64 = 15_000;
 const MIN_NAVIGATE_TIMEOUT_MS: u64 = 500;
 const MAX_NAVIGATE_TIMEOUT_MS: u64 = 60_000;
 
+pub(crate) fn cdp_editing_commands(chord: &KeyChord) -> Option<&'static [&'static str]> {
+    if chord.modifiers.alt || (chord.modifiers.meta == chord.modifiers.ctrl) {
+        return None;
+    }
+    match (chord.dom_code.as_str(), chord.modifiers.shift) {
+        ("KeyA", false) => Some(&["selectAll"]),
+        ("KeyC", false) => Some(&["copy"]),
+        ("KeyV", false) => Some(&["paste"]),
+        ("KeyX", false) => Some(&["cut"]),
+        ("KeyZ", false) => Some(&["undo"]),
+        ("KeyZ", true) | ("KeyY", false) => Some(&["redo"]),
+        _ => None,
+    }
+}
+
 pub(crate) fn mouse_button_dom_code(button: MouseButton) -> u8 {
     match button {
         MouseButton::Left => 0,
@@ -426,14 +441,25 @@ impl CdpSession {
 
     /// Queries browser-level CDP version (`Browser.getVersion`).
     pub async fn browser_version(&mut self) -> Result<String> {
+        Ok(self.browser_version_info().await?.0)
+    }
+
+    /// Queries `(product, userAgent)` from browser-level CDP `Browser.getVersion`.
+    pub async fn browser_version_info(&mut self) -> Result<(String, String)> {
         let res = self
             .send_browser_command("Browser.getVersion", json!({}))
             .await?;
-        Ok(res
+        let product = res
             .get("product")
             .and_then(Value::as_str)
             .unwrap_or("Chromium")
-            .to_string())
+            .to_string();
+        let user_agent = res
+            .get("userAgent")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        Ok((product, user_agent))
     }
 
     /// Lists open page targets over a browser-level CDP WebSocket (`DevToolsActivePort`).
@@ -887,6 +913,9 @@ impl CdpSession {
         if let Some(text) = &chord.text {
             down_params["text"] = json!(text);
             down_params["unmodifiedText"] = json!(text);
+        }
+        if let Some(commands) = cdp_editing_commands(chord) {
+            down_params["commands"] = json!(commands);
         }
         self.send_command("Input.dispatchKeyEvent", down_params)
             .await?;

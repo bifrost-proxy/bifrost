@@ -455,7 +455,7 @@ impl CdpSession {
         {
             if let Some(obj_id) = resolved.pointer("/object/objectId").and_then(Value::as_str) {
                 let fn_decl = format!(
-                    "function() {{ {VIEWPORT_RECT_DEEP_JS} scrollElementIntoViewDeep(this); const r = getViewportRectDeep(this); if (!(r.width > 0 || r.height > 0)) return null; return {{ center_x: r.left + r.width / 2, center_y: r.top + r.height / 2 }}; }}"
+                    "function() {{ {VIEWPORT_RECT_DEEP_JS} const el = (this && this.nodeType === 3) ? this.parentElement : this; if (!el) return null; scrollElementIntoViewDeep(el); const r = getViewportRectDeep(el); if (!(r.width > 0 || r.height > 0)) return null; return {{ center_x: r.left + r.width / 2, center_y: r.top + r.height / 2 }}; }}"
                 );
                 if let Ok(call_res) = self
                     .send_scoped_command(
@@ -551,99 +551,80 @@ impl CdpSession {
             })
     }
 
-    /// Waits for a buffered or newly arriving `Network.responseReceived` matching `url_pattern`
-    /// (and optional HTTP `status`), optionally fetching the response body via `Network.getResponseBody`.
-    pub async fn wait_for_response(
-        &mut self,
-        url_pattern: &str,
+    pub(crate) fn find_matching_network_response(
+        &self,
+        pattern: &str,
         status: Option<u16>,
-        include_body: bool,
-        timeout_ms: u64,
-    ) -> Result<Value> {
-        let pattern = url_pattern.trim();
-        if pattern.is_empty() {
-            return Err(AutomationError::InvalidArgument(
-                "wait_for_response requires non-empty 'url_pattern'".to_string(),
-            ));
+    ) -> Option<crate::browser::cdp::NetworkResponseEvent> {
+        self.network_responses()
+            .iter()
+            .rev()
+            .find(|r| matches_network_response(r, pattern, status))
+            .cloned()
+    }
+
+    pub(crate) fn build_wait_for_response_timeout_error(
+        &self,
+        pattern: &str,
+        status: Option<u16>,
+        clamped_timeout: u64,
+    ) -> AutomationError {
+        let recent: Vec<Value> = self
+            .network_responses()
+            .iter()
+            .rev()
+            .take(5)
+            .map(|r| {
+                json!({
+                    "status": r.status,
+                    "url": truncate_inline(&r.url, 120),
+                })
+            })
+            .collect();
+        let failed: Vec<Value> = self
+            .events
+            .network_failed
+            .iter()
+            .rev()
+            .take(3)
+            .map(|(id, reason)| json!({ "request_id": id, "error": reason }))
+            .collect();
+        let mut details = json!({
+            "url_pattern": pattern,
+            "status": status,
+            "observed_count": self.network_responses().len(),
+            "recent_responses": recent,
+            "event_stream_supported": self.event_stream_supported,
+        });
+        if !failed.is_empty() {
+            details["failed_requests"] = json!(failed);
         }
-        self.enable_default_domains().await?;
-        let clamped_timeout = if timeout_ms == 0 {
-            10_000
+        let hint = if !self.event_stream_supported {
+            "Current browser bridge mode does not push CDP network events; use Direct CDP (`bifrost browser launch`) or Bifrost unpacked extension."
+        } else if self.network_responses().is_empty() {
+            "No network responses were observed before timeout; trigger the request after attaching or check if the request fired."
         } else {
-            timeout_ms.clamp(50, 60_000)
+            "Compare `details.recent_responses` against `url_pattern`/`status` and retry with the exact pattern or larger `timeout_ms`."
         };
-        let start = Instant::now();
-        let deadline = start + Duration::from_millis(clamped_timeout);
+        AutomationError::coded(
+            "RESPONSE_TIMEOUT",
+            "timeout",
+            format!(
+                "wait_for_response timed out after {clamped_timeout}ms (url_pattern='{pattern}', status={status:?})"
+            ),
+            hint,
+            true,
+            Some(details),
+        )
+    }
 
-        let matched = loop {
-            if let Some(found) = self
-                .network_responses()
-                .iter()
-                .rev()
-                .find(|r| r.url.contains(pattern) && status.map(|s| r.status == s).unwrap_or(true))
-                .cloned()
-            {
-                break found;
-            }
-            let now = Instant::now();
-            if now >= deadline {
-                let recent: Vec<Value> = self
-                    .network_responses()
-                    .iter()
-                    .rev()
-                    .take(5)
-                    .map(|r| {
-                        json!({
-                            "status": r.status,
-                            "url": truncate_inline(&r.url, 120),
-                        })
-                    })
-                    .collect();
-                let failed: Vec<Value> = self
-                    .events
-                    .network_failed
-                    .iter()
-                    .rev()
-                    .take(3)
-                    .map(|(id, reason)| json!({ "request_id": id, "error": reason }))
-                    .collect();
-                let mut details = json!({
-                    "url_pattern": pattern,
-                    "status": status,
-                    "observed_count": self.network_responses().len(),
-                    "recent_responses": recent,
-                    "event_stream_supported": self.event_stream_supported,
-                });
-                if !failed.is_empty() {
-                    details["failed_requests"] = json!(failed);
-                }
-                let hint = if !self.event_stream_supported {
-                    "Current browser bridge mode does not push CDP network events; use Direct CDP (`bifrost browser launch`) or Bifrost unpacked extension."
-                } else if self.network_responses().is_empty() {
-                    "No network responses were observed before timeout; trigger the request after attaching or check if the request fired."
-                } else {
-                    "Compare `details.recent_responses` against `url_pattern`/`status` and retry with the exact pattern or larger `timeout_ms`."
-                };
-                return Err(AutomationError::coded(
-                    "RESPONSE_TIMEOUT",
-                    "timeout",
-                    format!(
-                        "wait_for_response timed out after {clamped_timeout}ms (url_pattern='{pattern}', status={status:?})"
-                    ),
-                    hint,
-                    true,
-                    Some(details),
-                ));
-            }
-            let step = (deadline - now).min(Duration::from_millis(50));
-            if self.is_extension_transport() {
-                tokio::time::sleep(step).await;
-                let _ = self.drain_events(Duration::ZERO).await;
-            } else {
-                self.drain_events(step).await?;
-            }
-        };
-
+    pub(crate) async fn finalize_wait_for_response(
+        &mut self,
+        matched: crate::browser::cdp::NetworkResponseEvent,
+        include_body: bool,
+        start: Instant,
+        deadline: Instant,
+    ) -> Result<Value> {
         let mut body: Value = Value::Null;
         let mut base64_encoded = false;
         let mut body_error: Option<String> = None;
@@ -669,24 +650,60 @@ impl CdpSession {
             base64_encoded = fetched_b64;
             body_error = fetched_err;
         }
+        Ok(build_wait_for_response_output(
+            matched,
+            body,
+            base64_encoded,
+            body_truncated,
+            body_total_chars,
+            body_error,
+            start,
+        ))
+    }
 
-        let mut out = json!({
-            "matched": true,
-            "response": matched,
-            "body": body,
-            "base64_encoded": base64_encoded,
-            "elapsed_ms": start.elapsed().as_millis() as u64,
-        });
-        if body_truncated {
-            out["body_truncated"] = json!(true);
-            if let Some(tc) = body_total_chars {
-                out["body_total_chars"] = json!(tc);
+    /// Waits for a buffered or newly arriving `Network.responseReceived` matching `url_pattern`
+    /// (and optional HTTP `status`), optionally fetching the response body via `Network.getResponseBody`.
+    pub async fn wait_for_response(
+        &mut self,
+        url_pattern: &str,
+        status: Option<u16>,
+        include_body: bool,
+        timeout_ms: u64,
+    ) -> Result<Value> {
+        let pattern = url_pattern.trim();
+        if pattern.is_empty() {
+            return Err(AutomationError::InvalidArgument(
+                "wait_for_response requires non-empty 'url_pattern'".to_string(),
+            ));
+        }
+        self.enable_default_domains().await?;
+        let clamped_timeout = clamp_wait_response_timeout_ms(timeout_ms);
+        let start = Instant::now();
+        let deadline = start + Duration::from_millis(clamped_timeout);
+
+        let matched = loop {
+            if let Some(found) = self.find_matching_network_response(pattern, status) {
+                break found;
             }
-        }
-        if let Some(err) = body_error {
-            out["body_error"] = json!(err);
-        }
-        Ok(out)
+            let now = Instant::now();
+            if now >= deadline {
+                return Err(self.build_wait_for_response_timeout_error(
+                    pattern,
+                    status,
+                    clamped_timeout,
+                ));
+            }
+            let step = (deadline - now).min(Duration::from_millis(50));
+            if self.is_extension_transport() {
+                tokio::time::sleep(step).await;
+                let _ = self.drain_events(Duration::ZERO).await;
+            } else {
+                self.drain_events(step).await?;
+            }
+        };
+
+        self.finalize_wait_for_response(matched, include_body, start, deadline)
+            .await
     }
 
     async fn fetch_response_body_until(
@@ -1192,6 +1209,230 @@ impl BrowserService {
             "closed": closed,
             "errors": errors,
         }))
+    }
+}
+
+pub(crate) fn matches_network_response(
+    ev: &crate::browser::cdp::NetworkResponseEvent,
+    pattern: &str,
+    status: Option<u16>,
+) -> bool {
+    ev.url.contains(pattern) && status.map(|s| ev.status == s).unwrap_or(true)
+}
+
+pub(crate) fn clamp_wait_response_timeout_ms(timeout_ms: u64) -> u64 {
+    if timeout_ms == 0 {
+        10_000
+    } else {
+        timeout_ms.clamp(50, 60_000)
+    }
+}
+
+pub(crate) fn parse_wait_for_response_args(
+    args: &Value,
+) -> Result<(String, Option<u16>, bool, u64)> {
+    let url_pattern = args
+        .get("url_pattern")
+        .or_else(|| args.get("url"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            AutomationError::InvalidArgument(
+                "wait_for_response requires non-empty 'url_pattern'".to_string(),
+            )
+        })?
+        .to_string();
+    let status = args
+        .get("status")
+        .and_then(Value::as_u64)
+        .map(|s| s.min(u16::MAX as u64) as u16);
+    let include_body = args
+        .get("include_body")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let timeout_ms = args
+        .get("timeout_ms")
+        .and_then(Value::as_u64)
+        .unwrap_or(10_000);
+    Ok((
+        url_pattern,
+        status,
+        include_body,
+        clamp_wait_response_timeout_ms(timeout_ms),
+    ))
+}
+
+pub(crate) fn build_wait_for_response_output(
+    matched: crate::browser::cdp::NetworkResponseEvent,
+    body: Value,
+    base64_encoded: bool,
+    body_truncated: bool,
+    body_total_chars: Option<usize>,
+    body_error: Option<String>,
+    start: Instant,
+) -> Value {
+    let mut out = json!({
+        "matched": true,
+        "response": matched,
+        "body": body,
+        "base64_encoded": base64_encoded,
+        "elapsed_ms": start.elapsed().as_millis() as u64,
+    });
+    if body_truncated {
+        out["body_truncated"] = json!(true);
+        if let Some(tc) = body_total_chars {
+            out["body_total_chars"] = json!(tc);
+        }
+    }
+    if let Some(err) = body_error {
+        out["body_error"] = json!(err);
+    }
+    out
+}
+
+impl super::BrowserService {
+    /// Lock-free concurrent `wait_for_response`: acquires the per-tab session lock only for
+    /// short domain-enable, buffered-check, drain slices, and optional body fetch so concurrent
+    /// commands (e.g. `Promise.all([waitForResponse, click])`) on the same tab never deadlock.
+    pub(crate) async fn exec_wait_for_response(
+        &self,
+        endpoint: &str,
+        target: &crate::browser::discovery::CdpTargetInfo,
+        data_dir: &std::path::Path,
+        args: &Value,
+    ) -> Result<Value> {
+        let (pattern, status, include_body, clamped_timeout) = parse_wait_for_response_args(args)?;
+        let key = Self::session_pool_key(endpoint, &target.id);
+        let mut rx = self.subscribe_network_responses(&key);
+        let start = Instant::now();
+        let deadline = start + Duration::from_millis(clamped_timeout);
+
+        let initial_match = self
+            .with_tab_session(endpoint, target, data_dir, |session| {
+                let pat = pattern.clone();
+                Box::pin(async move {
+                    session.enable_default_domains().await?;
+                    Ok(session.find_matching_network_response(&pat, status))
+                })
+            })
+            .await?;
+
+        let matched = if let Some(found) = initial_match {
+            found
+        } else {
+            let tab_lock = self.tab_lock_for(&key);
+            loop {
+                self.abort_switch.check()?;
+                let now = Instant::now();
+                if now >= deadline {
+                    return self
+                        .with_tab_session(endpoint, target, data_dir, |session| {
+                            let pat = pattern.clone();
+                            Box::pin(async move {
+                                Err(session.build_wait_for_response_timeout_error(
+                                    &pat,
+                                    status,
+                                    clamped_timeout,
+                                ))
+                            })
+                        })
+                        .await;
+                }
+
+                let wait_step = (deadline - now).min(Duration::from_millis(25));
+                let mut broadcast_hit = None;
+                tokio::select! {
+                    biased;
+                    recv = rx.recv() => {
+                        match recv {
+                            Ok(ev) if matches_network_response(&ev, &pattern, status) => {
+                                broadcast_hit = Some(ev);
+                            }
+                            Ok(_) => continue,
+                            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                            Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                                rx = self.subscribe_network_responses(&key);
+                            }
+                        }
+                    }
+                    _ = tokio::time::sleep(wait_step) => {}
+                }
+                if let Some(found) = broadcast_hit {
+                    break found;
+                }
+
+                let Ok(tab_guard) = tab_lock.try_lock() else {
+                    continue;
+                };
+                let poll_now = Instant::now();
+                if poll_now >= deadline {
+                    drop(tab_guard);
+                    continue;
+                }
+                let drain_step = (deadline - poll_now).min(Duration::from_millis(15));
+                let cached = {
+                    let mut guard = self.sessions.lock().await;
+                    guard.remove(&key).map(|entry| entry.session)
+                };
+                let Some(mut session) = cached else {
+                    drop(tab_guard);
+                    let recheck = self
+                        .with_tab_session(endpoint, target, data_dir, |session| {
+                            let pat = pattern.clone();
+                            Box::pin(async move {
+                                session.enable_default_domains().await?;
+                                Ok(session.find_matching_network_response(&pat, status))
+                            })
+                        })
+                        .await?;
+                    if let Some(found) = recheck {
+                        break found;
+                    }
+                    continue;
+                };
+
+                let drain_res = if session.is_extension_transport() {
+                    let _ = session.drain_events(Duration::ZERO).await;
+                    Ok(())
+                } else {
+                    session.drain_events(drain_step).await.map(|_| ())
+                };
+                let found = session.find_matching_network_response(&pattern, status);
+                if !session.is_broken() {
+                    self.sessions.lock().await.insert(
+                        key.clone(),
+                        super::PooledSession {
+                            session,
+                            last_used: Instant::now(),
+                        },
+                    );
+                }
+                drop(tab_guard);
+
+                drain_res?;
+                if let Some(ev) = found {
+                    break ev;
+                }
+            }
+        };
+
+        let mut res = if include_body && !matched.request_id.is_empty() {
+            let matched_clone = matched.clone();
+            self.with_tab_session(endpoint, target, data_dir, |session| {
+                let m = matched_clone.clone();
+                Box::pin(async move {
+                    session
+                        .finalize_wait_for_response(m, true, start, deadline)
+                        .await
+                })
+            })
+            .await?
+        } else {
+            build_wait_for_response_output(matched, Value::Null, false, false, None, None, start)
+        };
+        res["tab_id"] = json!(target.id);
+        Ok(res)
     }
 }
 

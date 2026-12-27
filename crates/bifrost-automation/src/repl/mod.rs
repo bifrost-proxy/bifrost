@@ -4,11 +4,11 @@ mod rewrite;
 mod tests;
 
 pub use docs::render_repl_docs;
-use rewrite::code_contains_await;
 #[cfg(test)]
 pub(crate) use rewrite::rewrite_top_level_lexical_declarations;
 #[cfg(not(test))]
 use rewrite::rewrite_top_level_lexical_declarations;
+use rewrite::{code_contains_await, code_has_top_level_await};
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -533,6 +533,7 @@ struct ReplWorkerRuntime {
 }
 
 async fn init_repl_runtime(
+    session_id: &str,
     services: &Arc<ReplHostServices>,
     tokio_handle: &TokioHandle,
 ) -> Result<ReplWorkerRuntime> {
@@ -558,6 +559,7 @@ async fn init_repl_runtime(
         .with(|ctx| {
             install_host_bindings(
                 &ctx,
+                session_id.to_string(),
                 eval_state.clone(),
                 services.clone(),
                 tokio_handle.clone(),
@@ -600,7 +602,10 @@ fn run_repl_worker_loop(
 
     let local_set = tokio::task::LocalSet::new();
     local_set.block_on(&local_rt, async move {
-        let worker = match init_repl_runtime(&services, &tokio_handle).await {
+        services
+            .computer
+            .clear_session_screenshot_frame(&session_id);
+        let worker = match init_repl_runtime(&session_id, &services, &tokio_handle).await {
             Ok(parts) => parts,
             Err(e) => {
                 let _ = ready_tx.send(Err(e));
@@ -616,6 +621,9 @@ fn run_repl_worker_loop(
             let _ = req.reply.send(outcome);
         }
 
+        services
+            .computer
+            .clear_session_screenshot_frame(&session_id);
         debug!(session_id = %session_id, "REPL async worker thread exiting");
     });
 }
@@ -656,8 +664,17 @@ async fn wait_for_deadline(deadline_ms: u64, intr: &InterruptControl) {
     intr.timed_out.store(true, Ordering::SeqCst);
 }
 
+fn inject_repl_session_id(args: &mut Value, session_id: &str) {
+    if let Some(obj) = args.as_object_mut() {
+        obj.entry("_session_id".to_string())
+            .or_insert_with(|| json!(session_id));
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn install_host_bindings<'js>(
     ctx: &Ctx<'js>,
+    session_id: String,
     eval_state: Rc<RefCell<EvalContextState>>,
     services: Arc<ReplHostServices>,
     tokio_handle: TokioHandle,
@@ -672,13 +689,14 @@ fn install_host_bindings<'js>(
         let st = eval_state.clone();
         let svc = services.clone();
         let intr = interrupt.clone();
+        let sid = session_id.clone();
         let func = Function::new(
             ctx.clone(),
             move |op: String, args_json: String| -> String {
                 if let Some(err_json) = check_interrupt_host_error(&intr) {
                     return err_json;
                 }
-                let args: Value = match serde_json::from_str(&args_json) {
+                let mut args: Value = match serde_json::from_str(&args_json) {
                     Ok(v) => v,
                     Err(e) => {
                         return host_err_json(
@@ -687,6 +705,7 @@ fn install_host_bindings<'js>(
                         );
                     }
                 };
+                inject_repl_session_id(&mut args, &sid);
                 let scope = st.borrow().computer_scope;
                 let cfg = svc.reload_config();
                 match svc.computer.execute_command(&op, &args, scope, &cfg) {
@@ -709,13 +728,14 @@ fn install_host_bindings<'js>(
         let intr = interrupt.clone();
         let in_flight = in_flight_async.clone();
         let idle = idle_notify.clone();
+        let sid = session_id.clone();
         let func = Function::new(
             ctx.clone(),
             move |ctx: Ctx<'js>, op: String, args_json: String| -> rquickjs::Result<Promise<'js>> {
                 if let Some(err_json) = check_interrupt_host_error(&intr) {
                     return Promise::wrap_future(&ctx, async move { Some(err_json) });
                 }
-                let args: Value = match serde_json::from_str(&args_json) {
+                let mut args: Value = match serde_json::from_str(&args_json) {
                     Ok(v) => v,
                     Err(e) => {
                         let msg = host_err_json(
@@ -725,6 +745,7 @@ fn install_host_bindings<'js>(
                         return Promise::wrap_future(&ctx, async move { Some(msg) });
                     }
                 };
+                inject_repl_session_id(&mut args, &sid);
                 let (scope, deadline_ms, eval_cancel) = {
                     let s = st.borrow();
                     (s.computer_scope, s.deadline_epoch_ms, s.eval_cancel.clone())
@@ -1324,6 +1345,20 @@ async fn eval_user_code<'js>(
     deadline_ms: u64,
 ) -> JsEvalResult<Value> {
     let prepared = rewrite_top_level_lexical_declarations(code);
+    if code_has_top_level_await(&prepared) {
+        let final_val = eval_top_level_await(
+            ctx,
+            &prepared,
+            in_flight_async,
+            idle_notify,
+            interrupt,
+            eval_cancel,
+            deadline_ms,
+        )
+        .await
+        .map_err(|f| Box::new(annotate_redeclaration_hint(*f)))?;
+        return js_value_to_json(ctx, final_val);
+    }
     let mut sync_opts = EvalOptions::default();
     sync_opts.strict = false;
 
@@ -1805,12 +1840,12 @@ fn automation_err_to_host_json(err: &AutomationError) -> String {
     let structured = err.to_structured();
     let kind = match err {
         AutomationError::PolicyDenied(_) => "policy_denied",
-        AutomationError::PermissionDenied(_) => "permission_denied",
+        AutomationError::PermissionDenied(_) => structured.kind.as_str(),
         AutomationError::Aborted(_) => "aborted",
         AutomationError::InvalidArgument(_) => "invalid_argument",
         AutomationError::BrowserCdp(_) => "browser_cdp",
         AutomationError::Unsupported(_) => "unsupported",
-        AutomationError::NotFound(_) => "not_found",
+        AutomationError::NotFound(_) => structured.kind.as_str(),
         AutomationError::Structured(_) => structured.kind.as_str(),
         AutomationError::ComputerUse(_) | AutomationError::Io(_) | AutomationError::Json(_) => {
             "execution_error"

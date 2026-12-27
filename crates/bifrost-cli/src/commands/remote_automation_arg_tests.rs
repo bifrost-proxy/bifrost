@@ -488,3 +488,56 @@ async fn format_doctor_report_and_startup_hint_work() {
     .await
     .expect("local browser status");
 }
+
+#[test]
+fn build_computer_remote_args_forwards_region_max_width_menu_bar_and_scroll_space() {
+    let (op, state_payload) =
+        build_computer_remote_args(&RemoteComputerAction::State(Box::new(ComputerStateArgs {
+            app: Some("Calculator".into()),
+            pid: None,
+            disable_diff: false,
+            include_screenshot: false,
+            window_id: None,
+            query: None,
+            max_depth: None,
+            max_nodes: None,
+            include_document_text: false,
+            include_snapshot: false,
+            include_menu_bar: true,
+        })));
+    assert_eq!(op, "state");
+    assert_eq!(state_payload["include_menu_bar"], true);
+
+    let (op, shot_payload) = build_computer_remote_args(&RemoteComputerAction::Screenshot(
+        Box::new(ComputerScreenshotArgs {
+            window_id: None,
+            app: None,
+            display_index: Some(1),
+            all_displays: false,
+            format: Some("png".into()),
+            region: Some("10,20,300,200".into()),
+            max_width: Some(2560),
+            output: Some("out.png".into()),
+        }),
+    ));
+    assert_eq!(op, "screenshot");
+    assert_eq!(shot_payload["region"], "10,20,300,200");
+    assert_eq!(shot_payload["max_width"], 2560);
+
+    let (op, scroll_payload) = build_computer_remote_args(&RemoteComputerAction::Scroll(Box::new(
+        ComputerScrollArgs {
+            direction: "down".into(),
+            amount: 4,
+            element_index: None,
+            x: Some(1100.0),
+            y: Some(350.0),
+            unit: Some("line".into()),
+            pages: None,
+            coordinate_space: Some("logical".into()),
+            app: Some("TextEdit".into()),
+        },
+    )));
+    assert_eq!(op, "scroll");
+    assert_eq!(scroll_payload["coordinate_space"], "logical");
+    assert_eq!(scroll_payload["app"], "TextEdit");
+}

@@ -4,7 +4,6 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use serde::{Deserialize, Serialize};
-#[cfg(target_os = "macos")]
 use serde_json::Value;
 
 use crate::config::{AutomationError, Result};
@@ -329,4 +328,310 @@ pub(crate) fn default_installed_app_dirs() -> Vec<PathBuf> {
         dirs.push(PathBuf::from(home).join("Applications"));
     }
     dirs
+}
+
+/// Logical screen rectangle used to crop a captured screenshot.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct CaptureRegion {
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+}
+
+impl CaptureRegion {
+    pub fn validate(self) -> crate::config::Result<Self> {
+        if !self.x.is_finite()
+            || !self.y.is_finite()
+            || !self.width.is_finite()
+            || !self.height.is_finite()
+            || self.width <= 0.0
+            || self.height <= 0.0
+        {
+            return Err(crate::config::AutomationError::InvalidArgument(
+                "screenshot 'region' requires finite x, y and positive width, height".to_string(),
+            ));
+        }
+        Ok(self)
+    }
+
+    pub fn parse_csv(raw: &str) -> crate::config::Result<Self> {
+        let parts: Vec<&str> = raw.split(',').map(str::trim).collect();
+        if parts.len() != 4 {
+            return Err(crate::config::AutomationError::InvalidArgument(format!(
+                "invalid screenshot region '{raw}' (expected 'x,y,width,height')"
+            )));
+        }
+        let parse_num = |s: &str| {
+            s.parse::<f64>().map_err(|_| {
+                crate::config::AutomationError::InvalidArgument(format!(
+                    "invalid number '{s}' in screenshot region '{raw}'"
+                ))
+            })
+        };
+        Self {
+            x: parse_num(parts[0])?,
+            y: parse_num(parts[1])?,
+            width: parse_num(parts[2])?,
+            height: parse_num(parts[3])?,
+        }
+        .validate()
+    }
+}
+
+/// Parses optional `region` (or `crop` alias) from screenshot JSON arguments.
+pub fn parse_capture_region(args: &Value) -> crate::config::Result<Option<CaptureRegion>> {
+    let raw = match args.get("region").or_else(|| args.get("crop")) {
+        None | Some(Value::Null) => return Ok(None),
+        Some(v) => v,
+    };
+    if let Some(s) = raw.as_str() {
+        let trimmed = s.trim();
+        if trimmed.is_empty() {
+            return Ok(None);
+        }
+        return Ok(Some(CaptureRegion::parse_csv(trimmed)?));
+    }
+    if let Some(obj) = raw.as_object() {
+        let get = |k: &str| {
+            obj.get(k).and_then(Value::as_f64).ok_or_else(|| {
+                crate::config::AutomationError::InvalidArgument(format!(
+                    "screenshot 'region.{k}' must be a finite number"
+                ))
+            })
+        };
+        return Ok(Some(
+            CaptureRegion {
+                x: get("x")?,
+                y: get("y")?,
+                width: get("width")?,
+                height: get("height")?,
+            }
+            .validate()?,
+        ));
+    }
+    Err(crate::config::AutomationError::InvalidArgument(
+        "screenshot 'region' must be an object {x, y, width, height} or 'x,y,width,height' string"
+            .to_string(),
+    ))
+}
+
+/// Pixel crop rectangle plus resulting logical origin and size after clamping to captured image.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ComputedCropRect {
+    pub px: u32,
+    pub py: u32,
+    pub pw: u32,
+    pub ph: u32,
+    pub origin_x: f64,
+    pub origin_y: f64,
+    pub logical_width: f64,
+    pub logical_height: f64,
+}
+
+/// Maps a logical `CaptureRegion` into clamped pixel coordinates for `shot`.
+pub fn compute_crop_pixel_rect(
+    shot: &ScreenshotOutput,
+    region: CaptureRegion,
+) -> crate::config::Result<ComputedCropRect> {
+    let region = region.validate()?;
+    let (img_w, img_h) = match (shot.width, shot.height) {
+        (Some(w), Some(h)) if w > 0 && h > 0 => (w, h),
+        _ => {
+            return Err(crate::config::AutomationError::ComputerUse(
+                "cannot crop screenshot without known pixel dimensions".to_string(),
+            ));
+        }
+    };
+    let origin_x = shot.origin_x.unwrap_or(0.0);
+    let origin_y = shot.origin_y.unwrap_or(0.0);
+    let scale_x = shot
+        .scale_x
+        .filter(|s| s.is_finite() && *s > 0.0)
+        .or_else(|| {
+            shot.logical_width
+                .filter(|w| w.is_finite() && *w > 0.0)
+                .map(|w| img_w as f64 / w)
+        })
+        .unwrap_or(1.0);
+    let scale_y = shot
+        .scale_y
+        .filter(|s| s.is_finite() && *s > 0.0)
+        .or_else(|| {
+            shot.logical_height
+                .filter(|h| h.is_finite() && *h > 0.0)
+                .map(|h| img_h as f64 / h)
+        })
+        .unwrap_or(1.0);
+
+    let x0 = ((region.x - origin_x) * scale_x)
+        .floor()
+        .clamp(0.0, img_w as f64) as u32;
+    let y0 = ((region.y - origin_y) * scale_y)
+        .floor()
+        .clamp(0.0, img_h as f64) as u32;
+    let x1 = ((region.x + region.width - origin_x) * scale_x)
+        .ceil()
+        .clamp(0.0, img_w as f64) as u32;
+    let y1 = ((region.y + region.height - origin_y) * scale_y)
+        .ceil()
+        .clamp(0.0, img_h as f64) as u32;
+
+    if x1 <= x0 || y1 <= y0 {
+        return Err(crate::config::AutomationError::InvalidArgument(format!(
+            "screenshot region ({}, {}, {}x{}) does not intersect captured image bounds",
+            region.x, region.y, region.width, region.height
+        )));
+    }
+    let pw = x1 - x0;
+    let ph = y1 - y0;
+    Ok(ComputedCropRect {
+        px: x0,
+        py: y0,
+        pw,
+        ph,
+        origin_x: origin_x + (x0 as f64 / scale_x),
+        origin_y: origin_y + (y0 as f64 / scale_y),
+        logical_width: pw as f64 / scale_x,
+        logical_height: ph as f64 / scale_y,
+    })
+}
+
+/// Computes effective max pixel width for a screenshot request.
+/// Multi-display (`all_displays`) defaults to up to 3840px when no explicit override is given
+/// so dual-1080p desktops retain legible 1:1 text instead of 0.5x downscaling.
+pub fn effective_screenshot_max_width(
+    requested_max_width: Option<u32>,
+    cfg_max_width: u32,
+    all_displays: bool,
+) -> u32 {
+    if let Some(req) = requested_max_width {
+        return req.clamp(320, 7680);
+    }
+    if all_displays {
+        cfg_max_width.saturating_mul(2).clamp(2560, 3840)
+    } else {
+        cfg_max_width
+    }
+}
+
+#[cfg(test)]
+mod region_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn parses_valid_and_rejects_invalid_capture_regions() {
+        assert_eq!(parse_capture_region(&json!({})).unwrap(), None);
+        assert_eq!(
+            parse_capture_region(&json!({ "region": "10,20,300,400" })).unwrap(),
+            Some(CaptureRegion {
+                x: 10.0,
+                y: 20.0,
+                width: 300.0,
+                height: 400.0,
+            })
+        );
+        assert_eq!(
+            parse_capture_region(
+                &json!({ "crop": { "x": -100, "y": 0, "width": 200, "height": 150 } })
+            )
+            .unwrap(),
+            Some(CaptureRegion {
+                x: -100.0,
+                y: 0.0,
+                width: 200.0,
+                height: 150.0,
+            })
+        );
+        assert_eq!(
+            parse_capture_region(&json!({ "region": "   " })).unwrap(),
+            None
+        );
+        assert!(parse_capture_region(&json!({ "region": "1,2,3" })).is_err());
+        assert!(parse_capture_region(&json!({ "region": "abc,2,3,4" })).is_err());
+        assert!(parse_capture_region(&json!({ "region": "1,2,0,10" })).is_err());
+        assert!(parse_capture_region(&json!({ "region": { "x": 1 } })).is_err());
+        assert!(parse_capture_region(&json!({ "region": 42 })).is_err());
+    }
+
+    #[test]
+    fn computes_crop_pixel_rect_and_all_displays_max_width() {
+        let shot = ScreenshotOutput {
+            mime_type: "image/png".into(),
+            data_base64: String::new(),
+            width: Some(1920),
+            height: Some(1080),
+            window_id: None,
+            app: None,
+            display_index: Some(2),
+            origin_x: Some(1920.0),
+            origin_y: Some(0.0),
+            logical_width: Some(1920.0),
+            logical_height: Some(1080.0),
+            scale_x: Some(1.0),
+            scale_y: Some(1.0),
+            capture_method: None,
+            redacted_window_count: None,
+            ..ScreenshotOutput::default()
+        };
+        let crop = compute_crop_pixel_rect(
+            &shot,
+            CaptureRegion {
+                x: 2020.0,
+                y: 100.0,
+                width: 400.0,
+                height: 300.0,
+            },
+        )
+        .unwrap();
+        assert_eq!((crop.px, crop.py, crop.pw, crop.ph), (100, 100, 400, 300));
+        assert_eq!(crop.origin_x, 2020.0);
+        assert_eq!(crop.origin_y, 100.0);
+        assert_eq!(crop.logical_width, 400.0);
+        assert_eq!(crop.logical_height, 300.0);
+
+        // Non-intersecting region is rejected.
+        assert!(compute_crop_pixel_rect(
+            &shot,
+            CaptureRegion {
+                x: 0.0,
+                y: 0.0,
+                width: 100.0,
+                height: 100.0,
+            }
+        )
+        .is_err());
+
+        let mut no_dim = shot.clone();
+        no_dim.width = None;
+        assert!(compute_crop_pixel_rect(
+            &no_dim,
+            CaptureRegion {
+                x: 1920.0,
+                y: 0.0,
+                width: 100.0,
+                height: 100.0
+            }
+        )
+        .is_err());
+        let mut no_scale = shot.clone();
+        no_scale.scale_x = None;
+        no_scale.scale_y = None;
+        let derived = compute_crop_pixel_rect(
+            &no_scale,
+            CaptureRegion {
+                x: 1920.0,
+                y: 0.0,
+                width: 200.0,
+                height: 100.0,
+            },
+        )
+        .unwrap();
+        assert_eq!((derived.pw, derived.ph), (200, 100));
+
+        assert_eq!(effective_screenshot_max_width(None, 1920, false), 1920);
+        assert_eq!(effective_screenshot_max_width(None, 1920, true), 3840);
+        assert_eq!(effective_screenshot_max_width(Some(1280), 1920, true), 1280);
+    }
 }

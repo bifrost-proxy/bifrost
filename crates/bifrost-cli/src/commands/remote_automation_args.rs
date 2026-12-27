@@ -251,6 +251,9 @@ pub struct ComputerStateArgs {
     /// Include structured `snapshot` element array even when `is_diff` is true
     #[arg(long)]
     pub include_snapshot: bool,
+    /// Include collapsed top-level AXMenuBar subtrees (skipped by default to cut AX noise)
+    #[arg(long)]
+    pub include_menu_bar: bool,
 }
 
 #[derive(Args, Clone, Debug)]
@@ -270,6 +273,12 @@ pub struct ComputerScreenshotArgs {
     /// Output image format: jpeg (default) or png (auto-inferred as png when --output ends with .png)
     #[arg(long, value_parser = ["jpeg", "jpg", "png"])]
     pub format: Option<String>,
+    /// Crop captured screenshot to a logical screen region: x,y,width,height
+    #[arg(long, allow_hyphen_values = true)]
+    pub region: Option<String>,
+    /// Override maximum output image width in pixels (default: 1920 single display, up to 3840 for --all-displays)
+    #[arg(long)]
+    pub max_width: Option<u32>,
     /// Write decoded image bytes to file path and omit raw data_base64 from stdout JSON
     #[arg(long)]
     pub output: Option<String>,
@@ -431,6 +440,12 @@ pub struct ComputerScrollArgs {
     /// Number of pages to scroll when using page unit
     #[arg(long)]
     pub pages: Option<f64>,
+    /// Coordinate space for --x/--y: logical | image
+    #[arg(long, value_parser = ["logical", "image"])]
+    pub coordinate_space: Option<String>,
+    /// Target application name or bundle ID
+    #[arg(long)]
+    pub app: Option<String>,
 }
 
 #[derive(Args, Clone, Debug)]

@@ -48,6 +48,8 @@ const K_CG_EVENT_KEY_DOWN: u32 = 10;
 const K_CG_EVENT_TAP_DISABLED_BY_TIMEOUT: u32 = 0xFFFF_FFFE;
 const K_CG_EVENT_TAP_DISABLED_BY_USER_INPUT: u32 = 0xFFFF_FFFF;
 const K_CG_KEYBOARD_EVENT_KEYCODE: u32 = 9;
+pub(crate) const K_CG_EVENT_SOURCE_USER_DATA: u32 = 42;
+pub(crate) const BIFROST_SYNTHETIC_EVENT_USER_DATA: i64 = 0x4249_4652_4F53_5431;
 const MAC_KEYCODE_ESCAPE: i64 = 53;
 const CTRL_OPT_CMD_MASK: u64 = 0x0004_0000 | 0x0008_0000 | 0x0010_0000;
 
@@ -688,7 +690,15 @@ static ESCAPE_TAP_SWALLOWS: AtomicBool = AtomicBool::new(false);
 static ESCAPE_TAP_PORT: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
 static ACTIVE_ABORT: RwLock<Option<AbortSwitch>> = RwLock::new(None);
 
-pub(crate) fn should_trigger_escape_abort(keycode: i64, flags: u64, takeover_active: bool) -> bool {
+pub(crate) fn should_trigger_escape_abort(
+    keycode: i64,
+    flags: u64,
+    user_data: i64,
+    takeover_active: bool,
+) -> bool {
+    if user_data == BIFROST_SYNTHETIC_EVENT_USER_DATA {
+        return false;
+    }
     keycode == MAC_KEYCODE_ESCAPE
         && (takeover_active || (flags & CTRL_OPT_CMD_MASK) == CTRL_OPT_CMD_MASK)
 }
@@ -712,15 +722,21 @@ extern "C" fn escape_tap_callback(
 
     if event_type == K_CG_EVENT_KEY_DOWN && !event.is_null() {
         // SAFETY: Valid CGEventRef supplied by CoreGraphics event tap callback.
-        let (keycode, flags) = unsafe {
+        let (keycode, flags, user_data) = unsafe {
             (
                 CGEventGetIntegerValueField(event, K_CG_KEYBOARD_EVENT_KEYCODE),
                 CGEventGetFlags(event),
+                CGEventGetIntegerValueField(event, K_CG_EVENT_SOURCE_USER_DATA),
             )
         };
         if keycode == MAC_KEYCODE_ESCAPE {
             if let Some(abort) = ACTIVE_ABORT.read().clone() {
-                if should_trigger_escape_abort(keycode, flags, abort.is_takeover_active()) {
+                if should_trigger_escape_abort(
+                    keycode,
+                    flags,
+                    user_data,
+                    abort.is_takeover_active(),
+                ) {
                     abort.trigger("physical Escape key pressed");
                     end_takeover_session();
                     if ESCAPE_TAP_SWALLOWS.load(Ordering::SeqCst) {
@@ -1120,15 +1136,34 @@ mod tests {
         begin_takeover_session(&sw);
         end_takeover_session();
 
-        // Escape interception triggers on physical Esc during takeover or Ctrl+Opt+Cmd+Esc.
-        assert!(should_trigger_escape_abort(MAC_KEYCODE_ESCAPE, 0, true));
-        assert!(!should_trigger_escape_abort(MAC_KEYCODE_ESCAPE, 0, false));
+        // Escape interception triggers on physical Esc during takeover or Ctrl+Opt+Cmd+Esc,
+        // while ignoring synthetic Escape events injected by Bifrost itself.
+        assert!(should_trigger_escape_abort(MAC_KEYCODE_ESCAPE, 0, 0, true));
+        assert!(!should_trigger_escape_abort(
+            MAC_KEYCODE_ESCAPE,
+            0,
+            0,
+            false
+        ));
         assert!(should_trigger_escape_abort(
             MAC_KEYCODE_ESCAPE,
             CTRL_OPT_CMD_MASK,
+            0,
             false
         ));
-        assert!(!should_trigger_escape_abort(0, CTRL_OPT_CMD_MASK, true));
+        assert!(!should_trigger_escape_abort(0, CTRL_OPT_CMD_MASK, 0, true));
+        assert!(!should_trigger_escape_abort(
+            MAC_KEYCODE_ESCAPE,
+            0,
+            BIFROST_SYNTHETIC_EVENT_USER_DATA,
+            true
+        ));
+        assert!(!should_trigger_escape_abort(
+            MAC_KEYCODE_ESCAPE,
+            CTRL_OPT_CMD_MASK,
+            BIFROST_SYNTHETIC_EVENT_USER_DATA,
+            false
+        ));
 
         // Pasteboard summary extracts plain text, rich formats, and deduplicated UTIs.
         let saved = SavedPasteboard {

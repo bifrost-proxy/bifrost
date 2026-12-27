@@ -138,6 +138,57 @@ struct EffectiveTimeouts {
     capped_by_policy: bool,
 }
 
+/// RAII guard that reaps the spawned Unix process group (`kill(-pgid, SIGKILL)`)
+/// when dropped while still armed (e.g. caller Ctrl-C cancellation or timeout).
+struct ShellProcessGroupGuard {
+    #[cfg(unix)]
+    pgid: Option<i32>,
+}
+
+impl ShellProcessGroupGuard {
+    fn new(child_pid: Option<u32>) -> Self {
+        #[cfg(unix)]
+        {
+            let pgid = child_pid
+                .and_then(|p| i32::try_from(p).ok())
+                .filter(|&p| p > 0);
+            Self { pgid }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = child_pid;
+            Self {}
+        }
+    }
+
+    fn disarm(&mut self) {
+        #[cfg(unix)]
+        {
+            self.pgid = None;
+        }
+    }
+
+    fn kill_now(&mut self) {
+        #[cfg(unix)]
+        if let Some(pgid) = self.pgid.take() {
+            extern "C" {
+                fn kill(pid: i32, sig: i32) -> i32;
+            }
+            const SIGKILL: i32 = 9;
+            // SAFETY: Negative PID targets the dedicated process group created via process_group(0).
+            unsafe {
+                let _ = kill(-pgid, SIGKILL);
+            }
+        }
+    }
+}
+
+impl Drop for ShellProcessGroupGuard {
+    fn drop(&mut self) {
+        self.kill_now();
+    }
+}
+
 fn effective_timeouts(
     command_timeout_ms: Option<u64>,
     policy_cap_ms: Option<u64>,
@@ -1782,6 +1833,7 @@ impl RemoteInvokeExecutor {
                 return Ok(());
             }
         };
+        let mut pg_guard = ShellProcessGroupGuard::new(child.id());
         let mut stdout_reader = match child.stdout.take() {
             Some(r) => r,
             None => {
@@ -1916,6 +1968,7 @@ impl RemoteInvokeExecutor {
                 wait_result = child.wait(), if exit_status.is_none() => {
                     match wait_result {
                         Ok(status) => {
+                            pg_guard.disarm();
                             exit_status = Some(status);
                             if !stdout_open && !stderr_open { break; }
                         }
@@ -2142,6 +2195,7 @@ impl RemoteInvokeExecutor {
         let mut child = process
             .spawn()
             .map_err(|e| BifrostError::Network(format!("spawn shell.exec failed: {}", e)))?;
+        let mut pg_guard = ShellProcessGroupGuard::new(child.id());
         if let Some(mut stdin_rx) = stdin_rx {
             if let Some(mut child_stdin) = child.stdin.take() {
                 tokio::spawn(async move {
@@ -2241,6 +2295,7 @@ impl RemoteInvokeExecutor {
                     // actual process output, not from our own tick.
                 }
                 wait_result = child.wait(), if exit_status.is_none() => {
+                    pg_guard.disarm();
                     exit_status = Some(wait_result.map_err(|e| {
                         BifrostError::Network(format!("wait shell.exec failed: {}", e))
                     })?);
@@ -2649,6 +2704,12 @@ impl RemoteInvokeExecutor {
             }
         }
         process.envs(spec.env);
+        #[cfg(unix)]
+        {
+            // Place shell.exec child into its own process group so cancelling or timing out
+            // can SIGKILL the entire subprocess tree rather than only the direct `sh` shell.
+            process.process_group(0);
+        }
         Ok(process)
     }
 
@@ -6585,6 +6646,50 @@ mod coverage_boost {
                 .decode(content)
                 .expect("decode content"),
             b"hello ppe remote\n"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn shell_process_group_guard_reaps_child_subprocesses_on_drop() {
+        let mut cmd = TokioCommand::new("sh");
+        cmd.args(["-c", "sleep 30 & echo $!; wait"]);
+        cmd.stdout(Stdio::piped());
+        cmd.stderr(Stdio::null());
+        cmd.stdin(Stdio::null());
+        cmd.process_group(0);
+        let mut child = cmd.spawn().expect("spawn sh");
+        let guard = ShellProcessGroupGuard::new(child.id());
+
+        let mut stdout = child.stdout.take().expect("stdout");
+        let mut buf = [0u8; 64];
+        let n = tokio::io::AsyncReadExt::read(&mut stdout, &mut buf)
+            .await
+            .expect("read child pid");
+        let bg_pid: i32 = String::from_utf8_lossy(&buf[..n])
+            .trim()
+            .parse()
+            .expect("parse background sleep pid");
+
+        // Dropping the armed guard simulates remote Ctrl-C cancellation and must SIGKILL
+        // both `sh` and its background `sleep 30` child in the process group.
+        drop(guard);
+        let _ = child.wait().await;
+
+        extern "C" {
+            fn kill(pid: i32, sig: i32) -> i32;
+        }
+        let mut gone = false;
+        for _ in 0..40 {
+            if unsafe { kill(bg_pid, 0) } != 0 {
+                gone = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(
+            gone,
+            "background child pid {bg_pid} should be reaped when process group guard drops"
         );
     }
 

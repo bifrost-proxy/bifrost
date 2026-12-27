@@ -307,6 +307,7 @@ const K_CG_EVENT_FLAG_MASK_CONTROL: u64 = 0x0004_0000;
 const K_CG_EVENT_FLAG_MASK_ALTERNATE: u64 = 0x0008_0000;
 const K_CG_EVENT_FLAG_MASK_COMMAND: u64 = 0x0010_0000;
 const K_CG_MOUSE_EVENT_CLICK_STATE: u32 = 1;
+const K_CG_EVENT_SOURCE_STATE_PRIVATE: i32 = -1;
 
 #[link(name = "CoreFoundation", kind = "framework")]
 extern "C" {
@@ -317,8 +318,11 @@ extern "C" {
 
 #[link(name = "CoreGraphics", kind = "framework")]
 extern "C" {
+    fn CGEventSourceCreate(state_id: i32) -> CGEventSourceRef;
     fn CGEventCreate(source: CGEventSourceRef) -> CGEventRef;
     fn CGEventGetLocation(event: CGEventRef) -> CGPoint;
+    fn CGWarpMouseCursorPosition(new_cursor_position: CGPoint) -> i32;
+    fn CGAssociateMouseAndMouseCursorPosition(connected: bool) -> i32;
     fn CGEventCreateMouseEvent(
         source: CGEventSourceRef,
         mouse_type: u32,
@@ -517,6 +521,7 @@ pub(crate) fn ax_perform_str_action_rc(element: AXUIElementRef, action: &str) ->
 struct AxWalkState {
     max_depth: usize,
     max_nodes: usize,
+    include_menu_bar: bool,
     focused_ref: Option<CFTypeRef>,
     focused_index: Option<usize>,
     elements: Vec<AxElement>,
@@ -562,6 +567,210 @@ fn post_and_release(event: CGEventRef) -> Result<()> {
     Ok(())
 }
 
+pub(crate) fn standalone_modifier_flag(keycode: u16) -> u64 {
+    match keycode {
+        54 | 55 => K_CG_EVENT_FLAG_MASK_COMMAND,
+        56 | 60 => K_CG_EVENT_FLAG_MASK_SHIFT,
+        58 | 61 => K_CG_EVENT_FLAG_MASK_ALTERNATE,
+        59 | 62 => K_CG_EVENT_FLAG_MASK_CONTROL,
+        _ => 0,
+    }
+}
+
+pub(crate) fn modifier_keycodes_from_modifiers(m: Modifiers) -> Vec<u16> {
+    let mut keys = Vec::new();
+    if m.ctrl {
+        keys.push(59);
+    }
+    if m.alt {
+        keys.push(58);
+    }
+    if m.shift {
+        keys.push(56);
+    }
+    if m.meta {
+        keys.push(55);
+    }
+    keys
+}
+
+/// Plans the exact `(keycode, key_down, flags)` sequence for a key action.
+/// - `Press` with modifiers releases the key with `flags = 0` and appends reverse-order
+///   modifier key-up events with `flags = 0` so macOS HID modifier flags never stick.
+/// - `Down` on a standalone modifier includes that modifier's flag; `Up` always clears flags.
+pub(crate) type PlannedKeyEvent = (u16, bool, u64);
+
+pub(crate) fn plan_key_events(
+    keycode: u16,
+    modifiers: Modifiers,
+    action: KeyAction,
+) -> (Option<PlannedKeyEvent>, Vec<PlannedKeyEvent>) {
+    let mod_flags = modifier_flags_from_modifiers(modifiers);
+    let standalone = standalone_modifier_flag(keycode);
+    let down = matches!(action, KeyAction::Press | KeyAction::Down).then_some((
+        keycode,
+        true,
+        mod_flags | standalone,
+    ));
+    let mut up = Vec::new();
+    if matches!(action, KeyAction::Press | KeyAction::Up) {
+        let up_flags = if action == KeyAction::Press || standalone != 0 {
+            0
+        } else {
+            mod_flags
+        };
+        up.push((keycode, false, up_flags));
+        if action == KeyAction::Press && mod_flags != 0 {
+            for kc in modifier_keycodes_from_modifiers(modifiers)
+                .into_iter()
+                .rev()
+            {
+                up.push((kc, false, 0));
+            }
+        }
+    }
+    (down, up)
+}
+
+pub(crate) unsafe fn with_private_source<T>(f: impl FnOnce(CGEventSourceRef) -> T) -> T {
+    let src = CGEventSourceCreate(K_CG_EVENT_SOURCE_STATE_PRIVATE);
+    let out = f(src);
+    if !src.is_null() {
+        CFRelease(src.cast());
+    }
+    out
+}
+
+pub(crate) unsafe fn stamp_synthetic_event(ev: CGEventRef, flags: u64) {
+    if !ev.is_null() {
+        CGEventSetFlags(ev, flags);
+        CGEventSetIntegerValueField(
+            ev,
+            macos_objc::K_CG_EVENT_SOURCE_USER_DATA,
+            macos_objc::BIFROST_SYNTHETIC_EVENT_USER_DATA,
+        );
+    }
+}
+
+pub(crate) struct InputCleanupGuard<FMods: FnOnce(Modifiers), FCursor: FnOnce(f64, f64)> {
+    saved_cursor: Option<(f64, f64)>,
+    modifiers: Modifiers,
+    release_mods: Option<FMods>,
+    restore_cursor: Option<FCursor>,
+}
+
+impl<FMods: FnOnce(Modifiers), FCursor: FnOnce(f64, f64)> InputCleanupGuard<FMods, FCursor> {
+    pub(crate) fn with_hooks(
+        saved_cursor: Option<(f64, f64)>,
+        modifiers: Modifiers,
+        release_mods: FMods,
+        restore_cursor: FCursor,
+    ) -> Self {
+        Self {
+            saved_cursor,
+            modifiers,
+            release_mods: Some(release_mods),
+            restore_cursor: Some(restore_cursor),
+        }
+    }
+}
+
+impl<FMods: FnOnce(Modifiers), FCursor: FnOnce(f64, f64)> Drop
+    for InputCleanupGuard<FMods, FCursor>
+{
+    fn drop(&mut self) {
+        if modifier_flags_from_modifiers(self.modifiers) != 0 {
+            if let Some(f) = self.release_mods.take() {
+                f(self.modifiers);
+            }
+        }
+        if let Some((ox, oy)) = self.saved_cursor.take() {
+            if let Some(f) = self.restore_cursor.take() {
+                f(ox, oy);
+            }
+        }
+    }
+}
+
+type DefaultInputCleanupGuard = InputCleanupGuard<fn(Modifiers), fn(f64, f64)>;
+
+fn input_cleanup_guard(
+    saved_cursor: Option<(f64, f64)>,
+    modifiers: Modifiers,
+) -> DefaultInputCleanupGuard {
+    InputCleanupGuard::with_hooks(
+        saved_cursor,
+        modifiers,
+        release_modifiers,
+        restore_physical_cursor,
+    )
+}
+
+fn release_modifiers(m: Modifiers) {
+    for kc in modifier_keycodes_from_modifiers(m).into_iter().rev() {
+        let _ = post_key_event(kc, false, 0, None);
+    }
+}
+
+fn restore_physical_cursor(x: f64, y: f64) {
+    // SAFETY: Warps cursor back to user's prior position and keeps mouse association active.
+    unsafe {
+        let _ = CGWarpMouseCursorPosition(CGPoint { x, y });
+        let _ = CGAssociateMouseAndMouseCursorPosition(true);
+    }
+}
+
+pub(crate) fn build_mouse_event(
+    event_type: u32,
+    pt: CGPoint,
+    btn: u32,
+    flags: u64,
+    click_state: Option<i64>,
+) -> CGEventRef {
+    // SAFETY: Private CGEventSource isolates synthetic events from global HID modifier state.
+    unsafe {
+        with_private_source(|src| {
+            let ev = CGEventCreateMouseEvent(src, event_type, pt, btn);
+            stamp_synthetic_event(ev, flags);
+            if let (false, Some(state)) = (ev.is_null(), click_state) {
+                CGEventSetIntegerValueField(ev, K_CG_MOUSE_EVENT_CLICK_STATE, state);
+            }
+            ev
+        })
+    }
+}
+
+pub(crate) fn build_key_event(
+    keycode: u16,
+    key_down: bool,
+    flags: u64,
+    unicode: Option<&[u16]>,
+) -> CGEventRef {
+    // SAFETY: Private CGEventSource prevents inheriting or leaking global HID modifier flags,
+    // and synthetic user-data tag distinguishes injected Escape keys from physical presses.
+    unsafe {
+        with_private_source(|src| {
+            let ev = CGEventCreateKeyboardEvent(src, keycode, key_down);
+            stamp_synthetic_event(ev, flags);
+            if let (false, Some(units)) = (ev.is_null(), unicode) {
+                CGEventKeyboardSetUnicodeString(ev, units.len(), units.as_ptr());
+            }
+            ev
+        })
+    }
+}
+
+pub(crate) fn build_scroll_event(cg_unit: u32, v: i32, h: i32) -> CGEventRef {
+    // SAFETY: Private CGEventSource ensures scroll events carry zero stale modifier flags.
+    unsafe {
+        with_private_source(|src| {
+            let ev = CGEventCreateScrollWheelEvent(src, cg_unit, 2, v, h);
+            stamp_synthetic_event(ev, 0);
+            ev
+        })
+    }
+}
+
 fn post_mouse_event(
     event_type: u32,
     pt: CGPoint,
@@ -569,31 +778,11 @@ fn post_mouse_event(
     flags: u64,
     click_state: Option<i64>,
 ) -> Result<()> {
-    // SAFETY: CoreGraphics mouse event creation with optional flags/click state.
-    let ev = unsafe { CGEventCreateMouseEvent(std::ptr::null_mut(), event_type, pt, btn) };
-    if !ev.is_null() {
-        if flags != 0 {
-            unsafe { CGEventSetFlags(ev, flags) };
-        }
-        if let Some(state) = click_state {
-            unsafe { CGEventSetIntegerValueField(ev, K_CG_MOUSE_EVENT_CLICK_STATE, state) };
-        }
-    }
-    post_and_release(ev)
+    post_and_release(build_mouse_event(event_type, pt, btn, flags, click_state))
 }
 
 fn post_key_event(keycode: u16, key_down: bool, flags: u64, unicode: Option<&[u16]>) -> Result<()> {
-    // SAFETY: CoreGraphics keyboard event creation with optional flags/unicode payload.
-    let ev = unsafe { CGEventCreateKeyboardEvent(std::ptr::null_mut(), keycode, key_down) };
-    if !ev.is_null() {
-        if flags != 0 {
-            unsafe { CGEventSetFlags(ev, flags) };
-        }
-        if let Some(units) = unicode {
-            unsafe { CGEventKeyboardSetUnicodeString(ev, units.len(), units.as_ptr()) };
-        }
-    }
-    post_and_release(ev)
+    post_and_release(build_key_event(keycode, key_down, flags, unicode))
 }
 
 impl ComputerBackend for MacOsComputerBackend {
@@ -733,9 +922,9 @@ impl ComputerBackend for MacOsComputerBackend {
     fn on_takeover_end(&self) {
         let trusted = macos_is_accessibility_trusted();
         self.release_tracked_inputs_with(
-            |keycode, flags| {
+            |keycode, _flags| {
                 if trusted {
-                    let _ = post_key_event(keycode, false, flags, None);
+                    let _ = post_key_event(keycode, false, 0, None);
                 }
             },
             |lx, ly| {
@@ -811,6 +1000,7 @@ impl ComputerBackend for MacOsComputerBackend {
         let mut walk_state = AxWalkState {
             max_depth: opts.max_depth.clamp(1, 32),
             max_nodes: opts.max_nodes.clamp(10, 3000),
+            include_menu_bar: opts.include_menu_bar,
             focused_ref,
             focused_index: None,
             elements: Vec::new(),
@@ -1120,6 +1310,11 @@ impl ComputerBackend for MacOsComputerBackend {
         };
         let flags = modifier_flags_from_modifiers(modifiers);
         let hold_ms = duration_ms.min(5_000);
+        let saved_cursor = super::window_target::destination()
+            .is_none()
+            .then(|| self.cursor_position().ok())
+            .flatten();
+        let _cleanup = input_cleanup_guard(saved_cursor, modifiers);
         post_mouse_event(K_CG_EVENT_MOUSE_MOVED, pt, 0, flags, None)?;
         for step in 1..=click_count.max(1) {
             post_mouse_event(down_ty, pt, btn, flags, Some(step as i64))?;
@@ -1189,18 +1384,20 @@ impl ComputerBackend for MacOsComputerBackend {
         if let Some((pid, window)) = super::window_target::chromium_target() {
             chromium::ensure_foreground(pid, window)?;
         }
-        let flags = modifier_flags_from_modifiers(chord.modifiers);
-        if matches!(action, KeyAction::Press | KeyAction::Down) {
-            post_key_event(keycode, true, flags, None)?;
+        let (down_ev, up_evs) = plan_key_events(keycode, chord.modifiers, action);
+        if let Some((kc, is_down, fl)) = down_ev {
+            post_key_event(kc, is_down, fl, None)?;
             if action == KeyAction::Down {
-                self.record_key_down(keycode, flags);
+                self.record_key_down(kc, fl);
             }
         }
         if action == KeyAction::Press && duration_ms > 0 {
             std::thread::sleep(Duration::from_millis(duration_ms.min(5_000)));
         }
-        if matches!(action, KeyAction::Press | KeyAction::Up) {
-            post_key_event(keycode, false, flags, None)?;
+        if !up_evs.is_empty() {
+            for (kc, is_down, fl) in up_evs {
+                post_key_event(kc, is_down, fl, None)?;
+            }
             self.record_key_up(keycode);
         }
         Ok(())
@@ -1225,6 +1422,11 @@ impl ComputerBackend for MacOsComputerBackend {
         unit: ScrollUnit,
     ) -> Result<()> {
         require_accessibility()?;
+        let saved_cursor =
+            (x.is_some() && y.is_some() && super::window_target::destination().is_none())
+                .then(|| self.cursor_position().ok())
+                .flatten();
+        let _cleanup = input_cleanup_guard(saved_cursor, Modifiers::default());
         if let (Some(px), Some(py)) = (x, y) {
             if let Some(target) = super::window_target::target_window() {
                 if scroll::try_scroll(target, (px, py), direction, amount, unit)? {
@@ -1240,7 +1442,7 @@ impl ComputerBackend for MacOsComputerBackend {
             ScrollDirection::Left => (0, delta),
             ScrollDirection::Right => (0, -delta),
         };
-        let ev = unsafe { CGEventCreateScrollWheelEvent(std::ptr::null_mut(), cg_unit, 2, v, h) };
+        let ev = build_scroll_event(cg_unit, v, h);
         if let (Some(px), Some(py)) = (x, y) {
             if !ev.is_null() {
                 // A process-directed mouse move does not relocate the physical pointer.
@@ -1280,6 +1482,7 @@ impl ComputerBackend for MacOsComputerBackend {
         let clamped_steps = steps.clamp(2, 120);
         let points = interpolate_drag_path(path, clamped_steps);
         let flags = modifier_flags_from_modifiers(modifiers);
+        let _cleanup = input_cleanup_guard(None, modifiers);
         let step_delay = Duration::from_millis(duration_ms.min(10_000) / clamped_steps as u64);
 
         let mut last = CGPoint {
@@ -1367,6 +1570,7 @@ impl ComputerBackend for MacOsComputerBackend {
     fn drag_end(&self, x: f64, y: f64, modifiers: Modifiers) -> Result<()> {
         require_accessibility()?;
         let flags = modifier_flags_from_modifiers(modifiers);
+        let _cleanup = input_cleanup_guard(None, modifiers);
         let prev = self.active_drag.lock().take();
         let pt = CGPoint { x, y };
         if let Some((px, py)) = prev {

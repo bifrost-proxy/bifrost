@@ -7,7 +7,7 @@ use crate::browser::cdp::CdpSession;
 use crate::config::{AutomationError, Result};
 
 const MODERN_SET_VALUE_JS: &str = r#"function(v) {
-  const el = this;
+  const el = (this && this.nodeType === 3) ? this.parentElement : this;
   if (!el) throw new Error('target element is null');
   if (el.disabled || el.readOnly || el.matches(':disabled,[aria-readonly=true],[aria-disabled=true]'))
     throw new Error('target is disabled or read-only');
@@ -51,73 +51,132 @@ const MODERN_SET_VALUE_JS: &str = r#"function(v) {
 // All offsets stay in the browser's native UTF-16 units, including astral
 // characters. Never return text from the control to the caller.
 const SELECT_TEXT_JS: &str = r#"function({text,prefix,suffix,mode}) {
-  const el = this, doc = el.ownerDocument;
-  const rich = el.isContentEditable;
-  if (el.matches(':disabled,[readonly],[aria-readonly=true],[aria-disabled=true]') ||
-      (!rich && (!el.matches('input,textarea') || el.type === 'password' || el.selectionStart == null)))
-    throw new Error('target must be an editable non-password text field');
-  const value = rich ? el.textContent : el.value;
+  const el = (this && this.nodeType === 3) ? this.parentElement : this;
+  if (!el) throw new Error('target element is null');
+  const doc = el.ownerDocument || document;
+  const win = (doc && doc.defaultView) || window;
+  const isFormInput = Boolean(el.matches && el.matches('input,textarea'));
+  const rich = Boolean(el.isContentEditable);
+  if (isFormInput) {
+    if (el.type === 'password' ||
+        el.matches(':disabled,[readonly],[aria-readonly=true],[aria-disabled=true]') ||
+        el.selectionStart == null) {
+      throw new Error('target must be an editable non-password text field');
+    }
+  } else if (rich) {
+    if (el.matches && el.matches(':disabled,[readonly],[aria-readonly=true],[aria-disabled=true]')) {
+      throw new Error('target must be an editable non-password text field');
+    }
+  } else if (el.matches && el.matches(':disabled,[aria-disabled=true]')) {
+    throw new Error('target element is disabled');
+  }
+  const value = isFormInput ? (el.value || '') : (el.textContent || '');
   const needle = prefix + text + suffix;
   const index = value.indexOf(needle);
   if (index < 0) throw new Error('text not found in target');
-  if (value.indexOf(needle, index+1) >= 0) throw new Error('ambiguous text, specify prefix or suffix');
+  if (value.indexOf(needle, index + 1) >= 0) throw new Error('ambiguous text, specify prefix or suffix');
   const pos = index + prefix.length;
   const start = mode === 'cursor_after' ? pos + text.length : pos;
   const end = mode === 'cursor_before' ? pos : pos + text.length;
-  el.focus();
-  if (!el.isConnected || el.getRootNode().activeElement !== el ||
-      (rich ? el.textContent : el.value) !== value)
-    throw new Error('target changed while focusing');
-  if (!rich) {
-    el.setSelectionRange(start,end);
+  if (isFormInput || rich) {
+    el.focus();
+    if (!el.isConnected || el.getRootNode().activeElement !== el ||
+        (isFormInput ? el.value : el.textContent) !== value) {
+      throw new Error('target changed while focusing');
+    }
+  } else if (!el.isConnected) {
+    throw new Error('target element is disconnected');
+  }
+  if (isFormInput) {
+    el.setSelectionRange(start, end);
   } else {
-    const walker = doc.createTreeWalker(el, doc.defaultView.NodeFilter.SHOW_TEXT);
+    const walker = doc.createTreeWalker(el, (win.NodeFilter || NodeFilter).SHOW_TEXT);
     const range = doc.createRange();
     let offset = 0, found = false;
-    for (let node=walker.nextNode(); node; node=walker.nextNode()) {
+    for (let node = walker.nextNode(); node; node = walker.nextNode()) {
       const next = offset + node.length;
       if (!found && start <= next) {
-        range.setStart(node,start-offset);
+        range.setStart(node, start - offset);
         found = true;
       }
       if (end <= next) {
-        range.setEnd(node,end-offset);
-        const selection = doc.getSelection();
+        range.setEnd(node, end - offset);
+        const selection = (win.getSelection ? win.getSelection() : doc.getSelection());
         selection.removeAllRanges();
         selection.addRange(range);
         break;
       }
       offset = next;
     }
+    if (!found) throw new Error('text range could not be resolved in target');
   }
-  return {start,end};
+  return { start, end };
 }"#;
 
-const SELECT_OPTION_JS: &str = r#"function(value, label, index) {
-  const el = this;
+const SELECT_OPTION_JS: &str = r#"function(req) {
+  const el = (this && this.nodeType === 3) ? this.parentElement : this;
   if (!el) throw new Error('target element is null');
   const tag = (el.tagName || '').toUpperCase();
   if (tag !== 'SELECT') throw new Error('target element is not a <select> (got ' + tag + ')');
+  if (el.matches(':disabled,[aria-disabled=true]')) throw new Error('disabled option');
   if (typeof el.focus === 'function') el.focus();
   const opts = Array.from(el.options || []);
-  let idx = -1;
-  if (value !== null && value !== undefined) idx = opts.findIndex(o => o.value === value);
-  else if (label !== null && label !== undefined) idx = opts.findIndex(o => (o.textContent || '').trim() === label || o.label === label);
-  else if (index !== null && index !== undefined && index >= 0 && index < opts.length) idx = index;
-  if (idx < 0 || idx >= opts.length) throw new Error('no matching <option> found in <select>');
-  const m = opts[idx];
-  if (el.matches(':disabled,[aria-disabled=true]') || m.matches(':disabled')) throw new Error('disabled option');
-  el.selectedIndex = idx;
-  el.value = m.value;
+  const values = Array.isArray(req && req.values) ? req.values : [];
+  const labels = Array.isArray(req && req.labels) ? req.labels : [];
+  const indices = Array.isArray(req && req.indices) ? req.indices : [];
+  const isMultiArgs = values.length > 0 || labels.length > 0 || indices.length > 0;
+  const additive = Boolean(req && req.additive);
+  const matchedIndices = [];
+  const pushUnique = (idx) => {
+    if (idx < 0 || idx >= opts.length) throw new Error('no matching <option> found in <select>');
+    if (opts[idx].matches(':disabled')) throw new Error('disabled option');
+    if (!matchedIndices.includes(idx)) matchedIndices.push(idx);
+  };
+  if (isMultiArgs) {
+    for (const v of values) pushUnique(opts.findIndex(o => o.value === v));
+    for (const l of labels) pushUnique(opts.findIndex(o => (o.textContent || '').trim() === l || o.label === l));
+    for (const i of indices) pushUnique((typeof i === 'number' && i >= 0 && i < opts.length) ? i : -1);
+  } else {
+    let idx = -1;
+    if (req && req.value !== null && req.value !== undefined) idx = opts.findIndex(o => o.value === req.value);
+    else if (req && req.label !== null && req.label !== undefined) idx = opts.findIndex(o => (o.textContent || '').trim() === req.label || o.label === req.label);
+    else if (req && req.index !== null && req.index !== undefined && req.index >= 0 && req.index < opts.length) idx = req.index;
+    pushUnique(idx);
+  }
+  if (matchedIndices.length > 1 && !el.multiple) {
+    throw new Error('target <select> does not support multiple selection');
+  }
+  if (el.multiple) {
+    if (!additive) {
+      for (const o of opts) o.selected = false;
+    }
+    for (const idx of matchedIndices) {
+      opts[idx].selected = true;
+    }
+  } else {
+    const idx = matchedIndices[0];
+    el.selectedIndex = idx;
+    el.value = opts[idx].value;
+  }
   el.dispatchEvent(new Event('input', { bubbles: true, composed: true }));
   el.dispatchEvent(new Event('change', { bubbles: true, composed: true }));
-  return { selected_value: m.value, selected_label: (m.textContent || '').trim(), selected_index: idx };
+  const selectedOpts = opts.map((o, i) => ({ o, i })).filter(x => x.o.selected);
+  const first = selectedOpts[0] || { o: opts[matchedIndices[0]], i: matchedIndices[0] };
+  return {
+    selected_value: first.o.value,
+    selected_label: (first.o.textContent || '').trim(),
+    selected_index: first.i,
+    selected_values: selectedOpts.map(x => x.o.value),
+    selected_labels: selectedOpts.map(x => (x.o.textContent || '').trim()),
+    selected_indices: selectedOpts.map(x => x.i),
+    multiple: Boolean(el.multiple),
+  };
 }"#;
 
 const MAX_EXTENSION_UPLOAD_TOTAL_BYTES: u64 = 512 * 1024;
 
 const EXTENSION_UPLOAD_FILES_JS: &str = r#"function(entries) {
-  const el = this;
+  const el = (this && this.nodeType === 3) ? this.parentElement : this;
   if (!el) throw new Error('target file input is null');
   const dt = new DataTransfer();
   for (const item of entries) {
@@ -131,6 +190,28 @@ const EXTENSION_UPLOAD_FILES_JS: &str = r#"function(entries) {
   el.dispatchEvent(new Event('change', { bubbles: true, composed: true }));
   return el.files.length;
 }"#;
+
+#[derive(Debug, Clone, Default)]
+pub(crate) struct SelectOptionRequest<'a> {
+    pub value: Option<&'a str>,
+    pub label: Option<&'a str>,
+    pub index: Option<usize>,
+    pub values: Vec<String>,
+    pub labels: Vec<String>,
+    pub indices: Vec<usize>,
+    pub additive: bool,
+}
+
+impl SelectOptionRequest<'_> {
+    pub(crate) fn has_selection(&self) -> bool {
+        self.value.is_some()
+            || self.label.is_some()
+            || self.index.is_some()
+            || !self.values.is_empty()
+            || !self.labels.is_empty()
+            || !self.indices.is_empty()
+    }
+}
 
 impl CdpSession {
     pub async fn set_backend_node_value(
@@ -242,14 +323,44 @@ impl CdpSession {
         index: Option<usize>,
         oopif_session_id: Option<&str>,
     ) -> Result<Value> {
-        if value.is_none() && label.is_none() && index.is_none() {
+        self.select_options_in_session(
+            backend_node_id,
+            selector,
+            SelectOptionRequest {
+                value,
+                label,
+                index,
+                ..Default::default()
+            },
+            oopif_session_id,
+        )
+        .await
+    }
+
+    pub(crate) async fn select_options_in_session(
+        &mut self,
+        backend_node_id: Option<i64>,
+        selector: Option<&str>,
+        req: SelectOptionRequest<'_>,
+        oopif_session_id: Option<&str>,
+    ) -> Result<Value> {
+        if !req.has_selection() {
             return Err(AutomationError::InvalidArgument(
-                "select_option requires one of 'value', 'label', or 'index'".to_string(),
+                "select_option requires one of 'value', 'label', 'index', 'values', 'labels', or 'indices'".to_string(),
             ));
         }
         let object_id = self
             .resolve_target_object_id_in_session(backend_node_id, selector, oopif_session_id)
             .await?;
+        let req_payload = json!({
+            "value": req.value,
+            "label": req.label,
+            "index": req.index,
+            "values": req.values,
+            "labels": req.labels,
+            "indices": req.indices,
+            "additive": req.additive,
+        });
         let res = self
             .send_scoped_command(
                 oopif_session_id,
@@ -257,7 +368,7 @@ impl CdpSession {
                 json!({
                     "objectId": object_id,
                     "functionDeclaration": SELECT_OPTION_JS,
-                    "arguments": [{ "value": value }, { "value": label }, { "value": index }],
+                    "arguments": [{ "value": req_payload }],
                     "returnByValue": true
                 }),
             )
@@ -269,11 +380,22 @@ impl CdpSession {
             ));
         }
         let val = res.pointer("/result/value").cloned().unwrap_or(Value::Null);
-        Ok(json!({
+        let mut out = json!({
             "selected_value": val.get("selected_value").cloned().unwrap_or(Value::Null),
             "selected_label": val.get("selected_label").cloned().unwrap_or(Value::Null),
             "selected_index": val.get("selected_index").cloned().unwrap_or(Value::Null),
-        }))
+        });
+        for key in [
+            "selected_values",
+            "selected_labels",
+            "selected_indices",
+            "multiple",
+        ] {
+            if let Some(v) = val.get(key) {
+                out[key] = v.clone();
+            }
+        }
+        Ok(out)
     }
 
     pub async fn upload_files(

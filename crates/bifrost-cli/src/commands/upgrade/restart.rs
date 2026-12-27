@@ -82,7 +82,50 @@ pub(super) fn prepare_running_proxy_marker_with(
     Ok(())
 }
 
+#[cfg(any(target_os = "macos", test))]
+pub(super) fn format_cua_helper_upgrade_notice(
+    outcome: bifrost_automation::config::Result<
+        Option<bifrost_automation::computer::CuaHelperStatus>,
+    >,
+) -> Option<String> {
+    match outcome {
+        Ok(Some(status)) => {
+            let state = if status.running {
+                "restarted"
+            } else {
+                "refreshed"
+            };
+            Some(format!(
+                "✓ Bifrost Computer Use helper {state} with the new version."
+            ))
+        }
+        Ok(None) => None,
+        Err(err) => Some(format!(
+            "⚠ Binary upgraded, but refreshing Bifrost Computer Use.app failed: {err} (run `bifrost remote setup --install-helper --launch-helper --open`)"
+        )),
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn maybe_refresh_cua_helper_after_upgrade(restart_executable: &Path) {
+    if cfg!(test) {
+        return;
+    }
+    if let Ok(data_dir) = get_bifrost_dir() {
+        let outcome =
+            bifrost_automation::computer::helper_protocol::refresh_cua_helper_after_upgrade(
+                &data_dir,
+                restart_executable,
+            );
+        if let Some(msg) = format_cua_helper_upgrade_notice(outcome) {
+            println!("{msg}");
+        }
+    }
+}
+
 pub(super) fn maybe_restart_running_proxy(restart_executable: &Path) -> Result<(), BifrostError> {
+    #[cfg(target_os = "macos")]
+    maybe_refresh_cua_helper_after_upgrade(restart_executable);
     let runtime_info = read_runtime_info();
     if !cli_owns_runtime_restart(runtime_info.as_ref()) {
         println!(

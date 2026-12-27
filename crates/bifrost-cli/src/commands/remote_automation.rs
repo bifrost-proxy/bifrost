@@ -310,6 +310,9 @@ pub fn build_computer_remote_args(action: &RemoteComputerAction) -> (String, Val
             if a.include_snapshot {
                 payload["include_snapshot"] = json!(true);
             }
+            if a.include_menu_bar {
+                payload["include_menu_bar"] = json!(true);
+            }
             ("state".into(), payload)
         }
         A::Screenshot(a) => {
@@ -329,6 +332,12 @@ pub fn build_computer_remote_args(action: &RemoteComputerAction) -> (String, Val
             });
             if let Some(fmt) = inferred_format {
                 payload["format"] = json!(fmt);
+            }
+            if let Some(reg) = a.region.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                payload["region"] = json!(reg);
+            }
+            if let Some(mw) = a.max_width {
+                payload["max_width"] = json!(mw);
             }
             ("screenshot".into(), payload)
         }
@@ -391,6 +400,7 @@ pub fn build_computer_remote_args(action: &RemoteComputerAction) -> (String, Val
             json!({
                 "direction": a.direction, "amount": a.amount, "element_index": a.element_index,
                 "x": a.x, "y": a.y, "unit": a.unit, "pages": a.pages,
+                "coordinate_space": a.coordinate_space, "app": a.app,
             }),
         ),
         A::Drag(a) => (
@@ -851,13 +861,21 @@ pub(crate) async fn execute_local_computer_in(
     Ok(result)
 }
 
+pub(crate) fn write_stdout_line_ignoring_broken_pipe(line: &str) -> Result<()> {
+    use std::io::Write;
+    let mut out = std::io::stdout().lock();
+    match writeln!(out, "{line}") {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::BrokenPipe => Ok(()),
+        Err(err) => Err(BifrostError::Io(err)),
+    }
+}
+
 pub async fn handle_local_computer_in(data_dir: &Path, args: &RemoteComputerArgs) -> Result<()> {
     let result = execute_local_computer_in(data_dir, args).await?;
-    println!(
-        "{}",
-        serde_json::to_string_pretty(&result)
-            .map_err(|e| BifrostError::Config(format!("format json: {e}")))?
-    );
+    let rendered = serde_json::to_string_pretty(&result)
+        .map_err(|e| BifrostError::Config(format!("format json: {e}")))?;
+    write_stdout_line_ignoring_broken_pipe(&rendered)?;
     if matches!(args.action, RemoteComputerAction::Batch(_)) {
         if let Some(err) = batch_failure_error("computer_use", &result) {
             return Err(err);
@@ -904,11 +922,9 @@ pub(crate) async fn execute_local_browser_in(
 
 pub async fn handle_local_browser_in(data_dir: &Path, args: &RemoteBrowserArgs) -> Result<()> {
     let result = execute_local_browser_in(data_dir, args).await?;
-    println!(
-        "{}",
-        serde_json::to_string_pretty(&result)
-            .map_err(|e| BifrostError::Config(format!("format json: {e}")))?
-    );
+    let rendered = serde_json::to_string_pretty(&result)
+        .map_err(|e| BifrostError::Config(format!("format json: {e}")))?;
+    write_stdout_line_ignoring_broken_pipe(&rendered)?;
     if matches!(args.action, RemoteBrowserAction::Batch(_)) {
         if let Some(err) = batch_failure_error("browser_use", &result) {
             return Err(err);
@@ -1070,11 +1086,15 @@ fn write_browser_action_output_if_present(
     Ok(())
 }
 
-fn write_screenshot_if_present(result: &mut Value, path: &str) -> Result<()> {
+pub(crate) fn write_screenshot_if_present(result: &mut Value, path: &str) -> Result<()> {
     write_base64_output_if_present(result, path, "screenshot")
 }
 
-fn write_base64_output_if_present(result: &mut Value, path: &str, kind: &str) -> Result<()> {
+pub(crate) fn write_base64_output_if_present(
+    result: &mut Value,
+    path: &str,
+    kind: &str,
+) -> Result<()> {
     use base64::Engine;
     if let Some(b64) = result.get("data_base64").and_then(Value::as_str) {
         let raw = base64::engine::general_purpose::STANDARD

@@ -160,6 +160,7 @@ pub(super) fn handle_helper_rpc_request(
             let sck = macos_sck::probe_sck_capabilities();
             HelperRpcResponse::ok(json!({
                 "bundle_id": CUA_HELPER_BUNDLE_ID,
+                "version": env!("CARGO_PKG_VERSION"),
                 "pid": std::process::id(),
                 "accessibility_trusted": macos_is_accessibility_trusted(),
                 "screen_recording_granted": macos_has_screen_recording_permission(),

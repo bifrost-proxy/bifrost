@@ -1259,3 +1259,21 @@ async fn mcp_observability_pdf_offload_32kb_cap_batch_is_error_and_structured_er
     assert!(mb_text.len() <= MAX_MCP_TEXT_BYTES + 256);
     assert!(mb_text.contains("...[truncated"));
 }
+
+#[test]
+fn annotate_mcp_error_surfaces_launch_helper_guidance_for_helper_not_running() {
+    let bare = enrich_mcp_error_guidance(
+        "computer_state",
+        "Bifrost Computer Use.app is not running".to_string(),
+    );
+    assert!(
+        bare.contains("bifrost remote setup --launch-helper --open"),
+        "expected unified launch-helper guidance, got: {bare}"
+    );
+    let already = enrich_mcp_error_guidance(
+        "computer_click",
+        "Bifrost Computer Use.app is not running. Run `bifrost remote setup --launch-helper --open`."
+            .to_string(),
+    );
+    assert!(!already.contains("Next step:"));
+}

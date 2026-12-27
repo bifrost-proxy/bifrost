@@ -26,7 +26,8 @@ fn placement(frame: &DisplayBounds, buttons: [AxRect; 3]) -> Option<NSRect> {
         || !(52.0..=78.).contains(&width)
         || x + width + 3. > frame.width
         || top + height >= frame.height
-        || !(a.x + a.width < b.x && b.x + b.width < c.x)
+        || a.x + a.width >= b.x
+        || b.x + b.width >= c.x
         || !buttons.iter().all(|r| {
             (10.0..=16.).contains(&r.width)
                 && (10.0..=16.).contains(&r.height)

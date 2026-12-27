@@ -652,3 +652,25 @@ fn vanished_windows_owner_removes_pending_executable_before_scheduling() {
     assert!(error.to_string().contains("disappeared or changed"));
     assert!(!pending.exists());
 }
+
+#[test]
+fn format_cua_helper_upgrade_notice_covers_restarted_refreshed_none_and_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut status =
+        bifrost_automation::computer::helper_protocol::probe_cua_helper_status(dir.path());
+    status.running = true;
+    assert!(format_cua_helper_upgrade_notice(Ok(Some(status.clone())))
+        .unwrap()
+        .contains("restarted"));
+    status.running = false;
+    assert!(format_cua_helper_upgrade_notice(Ok(Some(status)))
+        .unwrap()
+        .contains("refreshed"));
+    assert!(format_cua_helper_upgrade_notice(Ok(None)).is_none());
+    let err_msg = format_cua_helper_upgrade_notice(Err(
+        bifrost_automation::config::AutomationError::ComputerUse("boom".into()),
+    ))
+    .unwrap();
+    assert!(err_msg.contains("boom"));
+    assert!(err_msg.contains("bifrost remote setup --install-helper --launch-helper --open"));
+}

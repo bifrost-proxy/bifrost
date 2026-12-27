@@ -305,7 +305,21 @@ pub(crate) fn manage_window_with_action_macos(
         _ => {}
     }
 
-    let updated_bounds = ax_bounds(win_ref);
+    let mut updated_bounds = ax_bounds(win_ref);
+    let mut moved: Option<bool> = None;
+    if let (Some(px), Some(py)) = (x, y) {
+        let (final_bounds, did_move, move_warning) =
+            reconcile_window_move_with(px, py, updated_bounds, || {
+                std::thread::sleep(std::time::Duration::from_millis(30));
+                let _ = set_ax_position_point(win_ref, px, py);
+                ax_bounds(win_ref)
+            });
+        updated_bounds = final_bounds;
+        moved = Some(did_move);
+        if let Some(w) = move_warning {
+            warnings.push(w);
+        }
+    }
     let title = ax_string_attr(win_ref, "AXTitle");
     drop(ax_windows);
     unsafe { CFRelease(app_ref.cast()) };
@@ -318,8 +332,121 @@ pub(crate) fn manage_window_with_action_macos(
         "action": action,
         "bounds": updated_bounds,
     });
+    if let Some(m) = moved {
+        win_obj["moved"] = json!(m);
+    }
     if !warnings.is_empty() {
         win_obj["warnings"] = json!(warnings);
     }
     Ok(json!({ "window": win_obj }))
+}
+
+fn set_ax_position_point(win_ref: AXUIElementRef, px: f64, py: f64) -> i32 {
+    let pt = CGPoint { x: px, y: py };
+    // SAFETY: Creates owned AXValueRef for CGPoint, sets AXPosition, then releases it.
+    unsafe {
+        let val = AXValueCreate(K_AX_VALUE_CGPOINT_TYPE, (&pt as *const CGPoint).cast());
+        if val.is_null() {
+            return -25200;
+        }
+        let attr = CFString::new("AXPosition");
+        let rc = AXUIElementSetAttributeValue(
+            win_ref,
+            attr.as_concrete_TypeRef() as CFTypeRef,
+            val as CFTypeRef,
+        );
+        CFRelease(val.cast());
+        rc
+    }
+}
+
+const WINDOW_MOVE_TOLERANCE_PX: f64 = 20.0;
+
+pub(crate) fn window_move_mismatch(
+    requested_x: f64,
+    requested_y: f64,
+    actual: Option<&crate::ax::AxRect>,
+) -> Option<(f64, f64)> {
+    let b = actual?;
+    if (b.x - requested_x).abs() > WINDOW_MOVE_TOLERANCE_PX
+        || (b.y - requested_y).abs() > WINDOW_MOVE_TOLERANCE_PX
+    {
+        Some((b.x, b.y))
+    } else {
+        None
+    }
+}
+
+pub(crate) fn reconcile_window_move_with(
+    px: f64,
+    py: f64,
+    initial_bounds: Option<crate::ax::AxRect>,
+    retry: impl FnOnce() -> Option<crate::ax::AxRect>,
+) -> (Option<crate::ax::AxRect>, bool, Option<String>) {
+    let final_bounds = if window_move_mismatch(px, py, initial_bounds.as_ref()).is_some() {
+        retry()
+    } else {
+        initial_bounds
+    };
+    if let Some((ax, ay)) = window_move_mismatch(px, py, final_bounds.as_ref()) {
+        (
+            final_bounds,
+            false,
+            Some(format!(
+                "AXPosition returned success but window remained at ({ax:.1}, {ay:.1}) instead of requested ({px:.1}, {py:.1}); macOS may have clamped cross-display or cross-Space movement"
+            )),
+        )
+    } else {
+        (final_bounds, true, None)
+    }
+}
+
+#[cfg(test)]
+mod window_move_tests {
+    use super::*;
+    use crate::ax::AxRect;
+
+    #[test]
+    fn detects_clamped_cross_display_window_move() {
+        let landed = AxRect {
+            x: 300.0,
+            y: 155.0,
+            width: 520.0,
+            height: 360.0,
+        };
+        assert_eq!(window_move_mismatch(300.0, 150.0, Some(&landed)), None);
+
+        let clamped = AxRect {
+            x: -694.0,
+            y: 148.0,
+            width: 520.0,
+            height: 360.0,
+        };
+        assert_eq!(
+            window_move_mismatch(300.0, 150.0, Some(&clamped)),
+            Some((-694.0, 148.0))
+        );
+        assert_eq!(window_move_mismatch(300.0, 150.0, None), None);
+
+        // Reconcile: already landed -> no retry.
+        let (_, ok1, warn1) =
+            reconcile_window_move_with(300.0, 150.0, Some(landed.clone()), || {
+                panic!("retry must not run when already landed")
+            });
+        assert!(ok1 && warn1.is_none());
+
+        // Reconcile: clamped initially, retry succeeds.
+        let (b2, ok2, warn2) =
+            reconcile_window_move_with(300.0, 150.0, Some(clamped.clone()), || {
+                Some(landed.clone())
+            });
+        assert!(ok2 && warn2.is_none() && b2 == Some(landed));
+
+        // Reconcile: clamped even after retry -> moved=false + clear warning.
+        assert_ne!(set_ax_position_point(std::ptr::null_mut(), 0.0, 0.0), 0);
+        let (_, ok3, warn3) =
+            reconcile_window_move_with(300.0, 150.0, Some(clamped.clone()), || Some(clamped));
+        assert!(!ok3);
+        assert!(warn3.unwrap().contains("remained at (-694.0, 148.0)"));
+    }
 }

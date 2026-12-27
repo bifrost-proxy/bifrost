@@ -50,11 +50,11 @@ fn computer_section(scope: AutomationScope) -> String {
         return out;
     }
     out.push_str(
-        "Observe: `status()`, `apps(opts?)`, `windows(appOrOpts?)`, `state(appOrOpts?)` (`{app,query,max_depth,max_nodes,disable_diff,include_snapshot,include_screenshot}`), `screenshot(opts?)` (`{window_id,display_index,all_displays}`).\n",
+        "Observe: `status()`, `apps(opts?)`, `windows(appOrOpts?)`, `state(appOrOpts?)` (`{app,query,max_depth,max_nodes,disable_diff,include_snapshot,include_screenshot,include_menu_bar}`), `screenshot(opts?)` (`{window_id,display_index,all_displays,format,max_width,region:{x,y,width,height}}`).\n",
     );
     if scope.allows_control() {
         out.push_str(
-            "Control: `activate(app)`, `launchApp(app)`, `click(opts)` (`{element_index}` or `{x,y,button,click_count,modifiers}`), `mouseMove(opts)`, `setValue({element_index,value})`, `performAction({element_index,action})`, `performSecondaryAction(opts)`, `selectText(opts)`, `typeText(text,opts?)`, `pressKey(key,opts?)`, `keyDown(key,opts?)`, `keyUp(key,opts?)`, `scroll({direction,amount,x,y})`, `drag(opts)`, `dragStart/dragMove/dragEnd(opts)`, `paste(text,opts?)`, `clipboardGet()`, `clipboardSet(text,opts?)`, `windowManage(opts)`, `approveApp(app,mode?)`, `denyApp(app)`, `clearAppApproval(app)`, `abort(opts?)`, `batch(steps,opts?)`, `call(op,args)`.\n",
+            "Control: `activate(app)`, `launchApp(app)`, `click(opts)` (`{element_index}` or `{x,y,button,click_count,modifiers,coordinate_space}`), `mouseMove(opts)`, `setValue({element_index,value})`, `performAction({element_index,action})`, `performSecondaryAction(opts)`, `selectText(opts)`, `typeText(text,opts?)`, `pressKey(key,opts?)`, `keyDown(key,opts?)`, `keyUp(key,opts?)`, `scroll({direction,amount,x,y,coordinate_space,app})`, `drag(opts)`, `dragStart/dragMove/dragEnd(opts)`, `paste(text,opts?)`, `clipboardGet()`, `clipboardSet(text,opts?)`, `windowManage(opts)`, `approveApp(app,mode?)`, `denyApp(app)`, `clearAppApproval(app)`, `abort(opts?)`, `batch(steps,opts?)`, `call(op,args)`.\n",
         );
     } else {
         out.push_str("Control methods require `computer_use=control`.\n");
@@ -77,7 +77,7 @@ fn browser_section(scope: AutomationScope) -> String {
     );
     if scope.allows_control() {
         out.push_str(
-            "Control: `launch(opts?)`, `openTab(url,opts?)`, `closeTab(tabId)`, `activateTab(tabId)`, `navigate(url,opts?)`, `back/forward/reload(opts?)`, `click(opts)` (`{element_index}` or `{selector}` or `{x,y}`), `hover(opts)`, `drag(opts)`, `typeText(text,opts?)`, `setValue(opts)`, `selectText({selector|element_index,text,prefix?,suffix?,selection_type?})`, `selectOption(opts)`, `uploadFile(opts)`, `pressKey(key,opts?)`, `scroll(opts)`, `handleDialog(opts)`, `waitFor(opts)`, `downloads(opts?)`, `cookies(opts)`, `storage(opts)`, `setViewport(opts)`, `claimTab/releaseTab(tabId)`, `finalizeTabs()`, `eval(expr,opts?)`, `cdp(method,params?,opts?)`, `batch(steps,opts?)`, `call(op,args)`.\n",
+            "Control: `launch(opts?)`, `openTab(url,opts?)` (returns `{id,tab_id,...}`), `closeTab(tabId)`, `activateTab(tabId)`, `navigate(url,opts?)`, `back/forward/reload(opts?)`, `click(opts)` (`{element_index}` or `{selector}` or `{x,y}`), `hover(opts)`, `drag({from_element_index|from_selector|from_x,from_y,to_element_index|to_selector|to_x,to_y,steps?,duration_ms?})`, `typeText(text,opts?)`, `setValue(opts)`, `selectText({selector|element_index,text,prefix?,suffix?,selection_type?})`, `selectOption({element_index|selector,value|label|index|values|labels|indices,additive?})`, `uploadFile(opts)`, `pressKey(key,opts?)`, `scroll(opts)`, `handleDialog(opts)`, `waitFor(opts)`, `downloads(opts?)`, `cookies({action:\"get\"|\"set\"|\"clear\",url?,name?,value?,domain?,path?,all?})`, `storage({storage_type|kind:\"local\"|\"session\",action:\"get\"|\"set\"|\"remove\"|\"clear\",key?,value?})`, `setViewport(opts)`, `claimTab/releaseTab(tabId)`, `finalizeTabs()`, `eval(expr,opts?)`, `cdp(method,params?,opts?)`, `batch(steps,opts?)`, `call(op,args)`.\n",
         );
     } else {
         out.push_str("Control methods require `browser_use=control`.\n");

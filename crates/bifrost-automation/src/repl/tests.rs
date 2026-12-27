@@ -2052,3 +2052,142 @@ async fn repl_async_edge_branches_errors_cancellation_and_sync_browser_timeout()
     );
     mgr.reset_abort();
 }
+
+#[test]
+fn top_level_await_detector_handles_long_scripts_arrows_comments_and_non_strict_calls() {
+    use super::rewrite::code_has_top_level_await;
+
+    // Must NOT misclassify await inside comments, strings, templates, regexes, property names, or nested functions.
+    for sync_case in [
+        "const x = 1; // await (foo())",
+        "/* await Promise.resolve(1) */ const y = 2;",
+        r#"const s = "await (async () => {})()";"#,
+        "const t = `await ${1 + 2}`;",
+        "const rx = e => /await\\(/i.test(e);",
+        "const obj = { await: 1 }; obj.await;",
+        "(async () => { const a = await Promise.resolve(1); return a; })();",
+        "const f = async () => await Promise.resolve(1); f();",
+        "async function run() { return await Promise.resolve(2); } run();",
+        "class Runner { async go() { return await Promise.resolve(3); } }",
+        "const svc = { async ping() { return await Promise.resolve(4); } };",
+        "function await() { return 9; } var x = 1;",
+    ] {
+        assert!(
+            !code_has_top_level_await(sync_case),
+            "expected NO top-level await for: {sync_case}"
+        );
+    }
+
+    // MUST detect real top-level await including non-strict `await (...)` IIFE pattern from run_torture.js.
+    for async_case in [
+        "const v = await Promise.resolve(1); v;",
+        "const waitRes = await (async () => { const [x] = await Promise.all([1]); return x; })(); waitRes;",
+        "const checks = []; function check(n, fn) { checks.push(n); }\nif (true) { const r = await (Promise.resolve(7)); checks.push(r); }",
+        "for (let i = 0; i < 1; i++) { await (Promise.resolve(i)); }",
+        "try { await [1, 2]; } catch (e) {}",
+        "const s = `val=${await (Promise.resolve(9))}`;",
+        "for await (const item of items) { console.log(item); }",
+    ] {
+        assert!(
+            code_has_top_level_await(async_case),
+            "expected top-level await for: {async_case}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn repl_executes_long_script_with_trailing_top_level_await_iife_and_complete_docs() {
+    let (_dir, mgr, _backend) = make_test_manager();
+
+    // Verify P1-4: long script with sync declarations, arrow regex, comments, and trailing `const x = await (async () => ...)();`
+    let long_script = r#"
+        const items = [];
+        function add(name, fn) {
+          items.push({ name, out: fn() });
+        }
+        // Arrow regex with flags must not confuse lexical scanner
+        add("regex", () => ["Shadow Click"].some(s => /Shadow Click/i.test(s)));
+        /* Block comment mentioning await (not real) */
+        const meta = { await: "ok" };
+        add("prop", () => meta.await);
+
+        const waitRes = await (async () => {
+          await asyncSleep(15);
+          const vals = await Promise.all([Promise.resolve(20), Promise.resolve(22)]);
+          return vals[0] + vals[1];
+        })();
+        const idx = items.length;
+        ({ count: idx, waitRes, items });
+    "#;
+
+    let res = eval_obs(&mgr, "tla-long", long_script).await.unwrap();
+    assert_eq!(res["value"]["count"], 2);
+    assert_eq!(res["value"]["waitRes"], 42);
+    assert_eq!(res["value"]["items"][0]["out"], true);
+    assert_eq!(res["value"]["items"][1]["out"], "ok");
+
+    // Persistent top-level bindings survive into Turn 2 even after a top-level await turn.
+    let turn2 = eval_obs(&mgr, "tla-long", "waitRes + items.length")
+        .await
+        .unwrap();
+    assert_eq!(turn2["value"], 44);
+
+    // Verify P2-5: render_repl_docs includes full drag, cookies, storage, and multi-select selectOption parameters.
+    let docs = render_repl_docs(
+        Some("browser"),
+        AutomationScope::Control,
+        AutomationScope::Control,
+    );
+    for expected in [
+        "from_selector",
+        "to_selector",
+        "from_x",
+        "to_y",
+        "values|labels|indices",
+        "additive?",
+        r#"cookies({action:"get"|"set"|"clear""#,
+        r#"storage({storage_type|kind:"local"|"session""#,
+        "tab_id",
+    ] {
+        assert!(
+            docs.contains(expected),
+            "browser REPL docs missing '{expected}':\n{docs}"
+        );
+    }
+}
+
+#[test]
+fn top_level_await_detector_covers_escapes_unicode_concise_arrows_and_comments() {
+    use super::rewrite::code_has_top_level_await;
+
+    // Escaped quotes, escaped backtick in template, unicode identifiers, comments before `:` in object key
+    let tricky_sync = r#"
+        const s1 = "escaped \" await \\\" quote";
+        const t1 = `escaped \` await \\\` ${1 + 2}`;
+        const 变量α = 1;
+        const obj = { await /* c */ : 1, b: 2 };
+        const f1 = async () => "await"
+        const f2 = async () => `await`
+        const f3 = async () => /await/i
+        const f4 = async () => (await Promise.resolve(1))
+        const f5 = async () => [await Promise.resolve(2)]
+        const f6 = async () => !await Promise.resolve(false)
+        const f7 = async () =>
+          1 +
+          await Promise.resolve(3)
+        const x = 1;
+    "#;
+    assert!(!code_has_top_level_await(tricky_sync));
+
+    // After a newline-terminated concise arrow, a subsequent top-level `await` IS detected.
+    let after_concise =
+        "const f = async () => await Promise.resolve(1)\nconst v = await (Promise.resolve(2));";
+    assert!(code_has_top_level_await(after_concise));
+
+    // Object key with line comment before colon is still a key, not top-level await.
+    assert!(!code_has_top_level_await(
+        "const o = { await // comment\n : 1 };"
+    ));
+    // Empty/EOF after `await` in object literal returns true (not followed by `:`).
+    assert!(code_has_top_level_await("const o = { await"));
+}

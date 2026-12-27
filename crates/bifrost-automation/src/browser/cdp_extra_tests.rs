@@ -1331,3 +1331,519 @@ async fn click_handles_background_tab_activation_and_hidden_tab_dom_fallback() {
         .await
         .unwrap();
 }
+
+#[tokio::test]
+async fn same_tab_wait_for_response_runs_concurrently_with_click_without_deadlock() {
+    use crate::browser::BrowserService;
+    use crate::config::AutomationConfig;
+    use crate::policy::{AbortSwitch, AutomationScope};
+    use futures_util::{SinkExt, StreamExt};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use tempfile::tempdir;
+    use tokio::net::TcpListener;
+    use tokio_tungstenite::tungstenite::Message;
+
+    let click_count = Arc::new(AtomicUsize::new(0));
+    let click_srv = click_count.clone();
+    let ws_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ws_endpoint = format!(
+        "ws://127.0.0.1:{}/devtools/browser/concurrent",
+        ws_listener.local_addr().unwrap().port()
+    );
+
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = ws_listener.accept().await {
+            let click_srv = click_srv.clone();
+            tokio::spawn(async move {
+                let Ok(mut ws) = tokio_tungstenite::accept_async(stream).await else {
+                    return;
+                };
+                while let Some(Ok(Message::Text(txt))) = ws.next().await {
+                    let req: Value = serde_json::from_str(&txt).unwrap();
+                    let id = req["id"].as_u64().unwrap();
+                    let method = req["method"].as_str().unwrap_or("");
+                    let params = &req["params"];
+                    let sid = req.get("sessionId").and_then(Value::as_str);
+
+                    let result = match method {
+                        "Browser.getVersion" => json!({
+                            "product": "Chrome/152.0.0.0",
+                            "userAgent": "Mozilla/5.0 HeadlessChrome/152.0.0.0"
+                        }),
+                        "Target.getTargets" => json!({
+                            "targetInfos": [
+                                { "targetId": "tab-conc", "type": "page", "title": "Conc", "url": "https://example.com/" }
+                            ]
+                        }),
+                        "Target.attachToTarget" => json!({ "sessionId": "sid-conc" }),
+                        "Target.createTarget" => json!({ "targetId": "tab-new" }),
+                        "Runtime.evaluate" => {
+                            let expr = params["expression"].as_str().unwrap_or("");
+                            if expr.contains("visibilityState") {
+                                json!({ "result": { "value": false } })
+                            } else if expr.contains("sessionStorage.getItem") {
+                                json!({ "result": { "value": "sess-val" } })
+                            } else if expr.contains("ACTIONABILITY_FN_JS")
+                                || expr.contains("elementFromPoint")
+                            {
+                                json!({
+                                    "result": {
+                                        "value": {
+                                            "ok": true, "ready": true, "found": true, "occluded": false,
+                                            "x": 16.0, "y": 300.0, "cx": 40.0, "cy": 306.0,
+                                            "click_x": 40.0, "click_y": 306.0,
+                                            "width": 160.0, "height": 40.0
+                                        }
+                                    }
+                                })
+                            } else {
+                                json!({ "result": { "value": {} } })
+                            }
+                        }
+                        "Input.dispatchMouseEvent" => {
+                            if params["type"] == "mouseReleased" {
+                                click_srv.fetch_add(1, Ordering::SeqCst);
+                                // Emit a non-matching response followed by the matching response.
+                                let noise_ev = json!({
+                                    "method": "Network.responseReceived",
+                                    "sessionId": sid.unwrap_or("sid-conc"),
+                                    "params": {
+                                        "requestId": "req-noise",
+                                        "response": { "url": "https://example.com/static.css", "status": 200, "mimeType": "text/css" }
+                                    }
+                                });
+                                let _ = ws.send(Message::Text(noise_ev.to_string().into())).await;
+                                let hit_ev = json!({
+                                    "method": "Network.responseReceived",
+                                    "sessionId": sid.unwrap_or("sid-conc"),
+                                    "params": {
+                                        "requestId": "req-ping",
+                                        "response": { "url": "https://example.com/api/ping", "status": 200, "mimeType": "application/json" }
+                                    }
+                                });
+                                let _ = ws.send(Message::Text(hit_ev.to_string().into())).await;
+                                let fin_ev = json!({
+                                    "method": "Network.loadingFinished",
+                                    "sessionId": sid.unwrap_or("sid-conc"),
+                                    "params": { "requestId": "req-ping" }
+                                });
+                                let _ = ws.send(Message::Text(fin_ev.to_string().into())).await;
+                            }
+                            json!({})
+                        }
+                        "Network.getResponseBody" => json!({
+                            "body": "{\"status\":\"pong-ok\"}",
+                            "base64Encoded": false
+                        }),
+                        "Accessibility.getFullAXTree" => json!({
+                            "nodes": [
+                                { "nodeId": "n1", "backendDOMNodeId": 101, "role": { "value": "button" }, "name": { "value": "Ping" } }
+                            ]
+                        }),
+                        "Page.getFrameTree" => json!({
+                            "frameTree": { "frame": { "id": "main" }, "childFrames": [] }
+                        }),
+                        "Runtime.callFunctionOn" => {
+                            let fn_decl = params["functionDeclaration"].as_str().unwrap_or("");
+                            if fn_decl.contains("selected_value") {
+                                let req_arg = &params["arguments"][0]["value"];
+                                json!({
+                                    "result": {
+                                        "value": {
+                                            "selected_value": "a",
+                                            "selected_label": "Alpha",
+                                            "selected_index": 0,
+                                            "selected_values": req_arg["values"],
+                                            "selected_labels": req_arg["labels"],
+                                            "selected_indices": req_arg["indices"],
+                                            "multiple": true
+                                        }
+                                    }
+                                })
+                            } else {
+                                json!({ "result": { "value": {} } })
+                            }
+                        }
+                        "DOM.resolveNode" => json!({ "object": { "objectId": "obj-sel" } }),
+                        _ => json!({}),
+                    };
+                    let _ = ws
+                        .send(Message::Text(
+                            json!({ "id": id, "result": result }).to_string().into(),
+                        ))
+                        .await;
+                }
+            });
+        }
+    });
+
+    let dir = tempdir().unwrap();
+    let svc = Arc::new(BrowserService::new(AbortSwitch::new()));
+    let mut cfg = AutomationConfig::default();
+    cfg.browser_use.cdp_endpoint = Some(ws_endpoint);
+
+    // 1. Verify status detects HeadlessChrome from ws:// Browser.getVersion userAgent
+    let status = svc
+        .execute_command(
+            "status",
+            &json!({}),
+            AutomationScope::Observe,
+            &cfg,
+            dir.path(),
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(status["headless"], true);
+
+    // 2. Verify tabs & open_tab expose both `id` and `tab_id`
+    let tabs = svc
+        .execute_command(
+            "tabs",
+            &json!({}),
+            AutomationScope::Observe,
+            &cfg,
+            dir.path(),
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(tabs["tabs"][0]["id"], "tab-conc");
+    assert_eq!(tabs["tabs"][0]["tab_id"], "tab-conc");
+    let opened = svc
+        .execute_command(
+            "open_tab",
+            &json!({ "url": "https://example.com/" }),
+            AutomationScope::Control,
+            &cfg,
+            dir.path(),
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(opened["id"], "tab-new");
+    assert_eq!(opened["tab_id"], "tab-new");
+
+    // 3. Concurrent wait_for_response + click on the SAME tab must finish without deadlock!
+    let t0 = Instant::now();
+    let svc_w = svc.clone();
+    let cfg_w = cfg.clone();
+    let dir_w = dir.path().to_path_buf();
+    let wait_fut = async move {
+        svc_w
+            .execute_command(
+                "wait_for_response",
+                &json!({
+                    "tab_id": "tab-conc",
+                    "url_pattern": "/api/ping",
+                    "status": 200,
+                    "include_body": true,
+                    "timeout_ms": 3000
+                }),
+                AutomationScope::Observe,
+                &cfg_w,
+                &dir_w,
+                None,
+            )
+            .await
+    };
+    let svc_c = svc.clone();
+    let cfg_c = cfg.clone();
+    let dir_c = dir.path().to_path_buf();
+    let click_fut = async move {
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        svc_c
+            .execute_command(
+                "click",
+                &json!({ "tab_id": "tab-conc", "x": 20.0, "y": 30.0 }),
+                AutomationScope::Control,
+                &cfg_c,
+                &dir_c,
+                None,
+            )
+            .await
+    };
+    let (wait_res, click_res) = tokio::join!(wait_fut, click_fut);
+    let elapsed = t0.elapsed();
+    let wait_val = wait_res.expect("concurrent wait_for_response must succeed");
+    click_res.expect("concurrent click must succeed");
+    assert_eq!(click_count.load(Ordering::SeqCst), 1);
+    assert_eq!(wait_val["matched"], true);
+    assert_eq!(wait_val["tab_id"], "tab-conc");
+    assert!(wait_val["body"].as_str().unwrap().contains("pong-ok"));
+    assert!(
+        elapsed < Duration::from_millis(1500),
+        "concurrent wait_for_response + click took too long ({elapsed:?}), possible lock contention"
+    );
+
+    // 4. Subsequent buffered match without include_body succeeds immediately.
+    let buf_hit = svc
+        .execute_command(
+            "wait_for_response",
+            &json!({ "tab_id": "tab-conc", "url_pattern": "/api/ping", "include_body": false, "timeout_ms": 0 }),
+            AutomationScope::Observe,
+            &cfg,
+            dir.path(),
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(buf_hit["matched"], true);
+    assert!(buf_hit["body"].is_null());
+
+    // 5. Timeout returns structured RESPONSE_TIMEOUT; invalid pattern returns InvalidArgument.
+    let timeout_err = svc
+        .execute_command(
+            "wait_for_response",
+            &json!({ "tab_id": "tab-conc", "url_pattern": "/never-matches", "timeout_ms": 60 }),
+            AutomationScope::Observe,
+            &cfg,
+            dir.path(),
+            None,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(timeout_err.error_code(), "RESPONSE_TIMEOUT");
+    assert!(parse_wait_for_response_args(&json!({ "url_pattern": "   " })).is_err());
+
+    // 6. Probed unoccluded click_x/click_y overrides center on partially covered element.
+    let probed_click = svc
+        .execute_command(
+            "click",
+            &json!({ "tab_id": "tab-conc", "selector": "#covered-btn" }),
+            AutomationScope::Control,
+            &cfg,
+            dir.path(),
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(probed_click["clicked"]["x"], 40.0);
+    assert_eq!(probed_click["clicked"]["y"], 306.0);
+
+    let probed_hover = svc
+        .execute_command(
+            "hover",
+            &json!({ "tab_id": "tab-conc", "selector": "#covered-btn" }),
+            AutomationScope::Control,
+            &cfg,
+            dir.path(),
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(probed_hover["hovered"]["x"], 40.0);
+    assert_eq!(probed_hover["hovered"]["y"], 306.0);
+
+    // 7. disable_diff: true updates baseline so immediate disable_diff: false returns is_diff: true.
+    let s_full = svc
+        .execute_command(
+            "state",
+            &json!({ "tab_id": "tab-conc", "disable_diff": true, "include_bounds": false }),
+            AutomationScope::Observe,
+            &cfg,
+            dir.path(),
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(s_full["is_diff"], false);
+    let s_diff = svc
+        .execute_command(
+            "state",
+            &json!({ "tab_id": "tab-conc", "disable_diff": false, "include_bounds": false }),
+            AutomationScope::Observe,
+            &cfg,
+            dir.path(),
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(s_diff["is_diff"], true);
+
+    // 8. select_option multi-select (values, labels, indices, additive) + storage_type alias.
+    let multi = svc
+        .execute_command(
+            "select_option",
+            &json!({
+                "tab_id": "tab-conc",
+                "element_index": 1,
+                "values": ["a", "b"],
+                "labels": ["Alpha", "Beta"],
+                "indices": [0, 1],
+                "additive": true
+            }),
+            AutomationScope::Control,
+            &cfg,
+            dir.path(),
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(multi["selected_values"], json!(["a", "b"]));
+    assert_eq!(multi["selected_labels"], json!(["Alpha", "Beta"]));
+    assert_eq!(multi["selected_indices"], json!([0, 1]));
+    assert_eq!(multi["multiple"], true);
+
+    let stg = svc
+        .execute_command(
+            "storage",
+            &json!({ "tab_id": "tab-conc", "storage_type": "session", "action": "get", "key": "k1" }),
+            AutomationScope::Control,
+            &cfg,
+            dir.path(),
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(stg["kind"], "session");
+    assert_eq!(stg["value"], "sess-val");
+}
+
+#[tokio::test]
+async fn wait_for_response_covers_evicted_session_body_truncation_failed_requests_and_actionable_helpers(
+) {
+    use crate::browser::cdp_forms::SelectOptionRequest;
+    use crate::browser::BrowserService;
+    use crate::config::AutomationConfig;
+    use crate::policy::{AbortSwitch, AutomationScope};
+    use futures_util::{SinkExt, StreamExt};
+    use std::sync::Arc;
+    use tempfile::tempdir;
+    use tokio::net::TcpListener;
+    use tokio_tungstenite::tungstenite::Message;
+
+    let ws_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ws_endpoint = format!(
+        "ws://127.0.0.1:{}/devtools/browser/cov-extra",
+        ws_listener.local_addr().unwrap().port()
+    );
+    let big_body = "x".repeat(33_000);
+    let big_body_srv = big_body.clone();
+
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = ws_listener.accept().await {
+            let big_body_srv = big_body_srv.clone();
+            tokio::spawn(async move {
+                let Ok(mut ws) = tokio_tungstenite::accept_async(stream).await else {
+                    return;
+                };
+                while let Some(Ok(Message::Text(txt))) = ws.next().await {
+                    let req: Value = serde_json::from_str(&txt).unwrap();
+                    let id = req["id"].as_u64().unwrap();
+                    let method = req["method"].as_str().unwrap_or("");
+                    let sid = req.get("sessionId").and_then(Value::as_str);
+                    let result = match method {
+                        "Target.getTargets" => json!({
+                            "targetInfos": [
+                                { "targetId": "tab-cov", "type": "page", "title": "Cov", "url": "https://example.com/" }
+                            ]
+                        }),
+                        "Target.attachToTarget" => json!({ "sessionId": "sid-cov" }),
+                        "Network.enable" => {
+                            let failed_ev = json!({
+                                "method": "Network.loadingFailed",
+                                "sessionId": sid.unwrap_or("sid-cov"),
+                                "params": { "requestId": "req-fail", "errorText": "net::ERR_FAILED" }
+                            });
+                            let _ = ws.send(Message::Text(failed_ev.to_string().into())).await;
+                            let big_ev = json!({
+                                "method": "Network.responseReceived",
+                                "sessionId": sid.unwrap_or("sid-cov"),
+                                "params": {
+                                    "requestId": "req-big",
+                                    "response": { "url": "https://example.com/api/big", "status": 200, "mimeType": "text/plain" }
+                                }
+                            });
+                            let _ = ws.send(Message::Text(big_ev.to_string().into())).await;
+                            let fin_ev = json!({
+                                "method": "Network.loadingFinished",
+                                "sessionId": sid.unwrap_or("sid-cov"),
+                                "params": { "requestId": "req-big" }
+                            });
+                            let _ = ws.send(Message::Text(fin_ev.to_string().into())).await;
+                            json!({})
+                        }
+                        "Network.getResponseBody" => json!({
+                            "body": big_body_srv,
+                            "base64Encoded": false
+                        }),
+                        "Runtime.evaluate" => json!({
+                            "result": {
+                                "value": {
+                                    "ok": true, "ready": true, "found": true, "occluded": false,
+                                    "x": 10.0, "y": 20.0, "click_x": 15.0, "click_y": 25.0
+                                }
+                            }
+                        }),
+                        _ => json!({}),
+                    };
+                    let _ = ws
+                        .send(Message::Text(
+                            json!({ "id": id, "result": result }).to_string().into(),
+                        ))
+                        .await;
+                }
+            });
+        }
+    });
+
+    let dir = tempdir().unwrap();
+    let svc = Arc::new(BrowserService::new(AbortSwitch::new()));
+    let mut cfg = AutomationConfig::default();
+    cfg.browser_use.cdp_endpoint = Some(ws_endpoint.clone());
+
+    // 1. Direct CdpSession ensure_actionable + select_options_in_session empty error + body truncation + failed_requests timeout
+    let mut direct = CdpSession::connect(&ws_endpoint).await.unwrap();
+    direct.attach_to_target("tab-cov").await.unwrap();
+    direct.ensure_actionable(None, None, 100).await.unwrap();
+    direct
+        .ensure_actionable(None, Some("#btn"), 100)
+        .await
+        .unwrap();
+    assert!(direct
+        .select_options_in_session(None, Some("select"), SelectOptionRequest::default(), None)
+        .await
+        .is_err());
+
+    let big = direct
+        .wait_for_response("/api/big", Some(200), true, 1000)
+        .await
+        .unwrap();
+    assert_eq!(big["body_truncated"], true);
+    assert_eq!(big["body_total_chars"], 33_000);
+
+    let to_err = direct
+        .wait_for_response("/api/missing", None, false, 60)
+        .await
+        .unwrap_err();
+    let to_struct = to_err.to_structured();
+    assert_eq!(to_struct.error_code, "RESPONSE_TIMEOUT");
+    assert!(to_struct
+        .details
+        .as_ref()
+        .and_then(|d| d.get("failed_requests"))
+        .is_some());
+
+    // 2. Evict cached session during exec_wait_for_response poll loop to exercise reconnect recheck path.
+    let svc_ev = svc.clone();
+    let cfg_ev = cfg.clone();
+    let dir_ev = dir.path().to_path_buf();
+    let wait_ev = tokio::spawn(async move {
+        svc_ev
+            .execute_command(
+                "wait_for_response",
+                &json!({ "tab_id": "tab-cov", "url_pattern": "/api/never", "timeout_ms": 120 }),
+                AutomationScope::Observe,
+                &cfg_ev,
+                &dir_ev,
+                None,
+            )
+            .await
+    });
+    tokio::time::sleep(Duration::from_millis(15)).await;
+    svc.sessions.lock().await.clear();
+    let ev_res = wait_ev.await.unwrap();
+    assert!(ev_res.is_err());
+}

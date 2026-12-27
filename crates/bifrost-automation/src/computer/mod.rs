@@ -48,7 +48,8 @@ pub use macos_capture::{
     WindowSummary,
 };
 use macos_capture::{
-    opt_bool, opt_f64, opt_str, opt_u64, parse_drag_points, parse_modifiers, req_idx, req_str,
+    crop_screenshot_output, effective_screenshot_max_width, opt_bool, opt_f64, opt_str, opt_u64,
+    parse_capture_region, parse_drag_points, parse_modifiers, req_idx, req_str,
 };
 use service_ops::compact_element_summary;
 
@@ -361,13 +362,23 @@ impl Target<'_> {
     }
 }
 
+const SCREENSHOT_FRAME_AUTO_TTL: Duration = Duration::from_secs(60);
+
+#[derive(Debug, Clone)]
+pub(crate) struct CachedScreenshotFrame {
+    pub(crate) frame: ScreenshotFrame,
+    pub(crate) captured_at: std::time::Instant,
+    pub(crate) session_id: Option<String>,
+}
+
 pub struct ComputerService {
     #[cfg(target_os = "macos")]
     approval_stream: Option<std::net::TcpStream>,
     pub(crate) backend: Arc<dyn ComputerBackend>,
     pub(crate) abort_switch: AbortSwitch,
     last_snapshot: Arc<RwLock<Option<AxSnapshot>>>,
-    last_screenshot_frame: Arc<RwLock<Option<ScreenshotFrame>>>,
+    snapshot_baselines: Arc<RwLock<std::collections::HashMap<String, AxSnapshot>>>,
+    last_screenshot_frame: Arc<RwLock<Option<CachedScreenshotFrame>>>,
     rate_limiter: Arc<ActionRateLimiter>,
     #[cfg(any(target_os = "macos", test))]
     cursors: Arc<parking_lot::Mutex<session::BackgroundCursors>>,
@@ -391,6 +402,7 @@ impl ComputerService {
             backend,
             abort_switch,
             last_snapshot: Arc::default(),
+            snapshot_baselines: Arc::default(),
             last_screenshot_frame: Arc::default(),
             rate_limiter: Arc::default(),
             #[cfg(any(target_os = "macos", test))]
@@ -461,6 +473,13 @@ impl ComputerService {
             || self.abort_switch.is_aborted()
     }
 
+    pub fn clear_session_screenshot_frame(&self, session_id: &str) {
+        let mut guard = self.last_screenshot_frame.write();
+        if guard.as_ref().and_then(|c| c.session_id.as_deref()) == Some(session_id) {
+            *guard = None;
+        }
+    }
+
     pub fn permissions_report(&self) -> PermissionsReport {
         self.data_dir
             .as_deref()
@@ -505,16 +524,16 @@ impl ComputerService {
         }
 
         self.enforce_request_policy(op, args, cfg, target)?;
+        if tier == ActionTier::Control && self.backend.is_screen_locked() {
+            return Err(AutomationError::PermissionDenied(
+                "macOS screen is locked; unlock device before Computer Use".into(),
+            ));
+        }
         #[cfg(all(target_os = "macos", not(test)))]
         if let Some(dir) = self.data_dir.as_deref() {
             return helper_protocol::execute_on_helper(dir, op, args, config, self);
         }
         if tier == ActionTier::Control {
-            if self.backend.is_screen_locked() {
-                return Err(AutomationError::PermissionDenied(
-                    "macOS screen is locked; unlock device before Computer Use".into(),
-                ));
-            }
             self.rate_limiter
                 .check_and_record(cfg.max_actions_per_minute)?;
             if cfg.enable_escape_abort {
@@ -1048,7 +1067,13 @@ impl ComputerService {
                 .insert(key, window_target::to_local(point));
         }
         self.settle_after_control(args, cfg)?;
-        let mut scrolled = json!({ "direction": dir, "amount": amount, "unit": unit });
+        let used_space = self.effective_coordinate_space(args);
+        let mut scrolled = json!({
+            "direction": dir,
+            "amount": amount,
+            "unit": unit,
+            "coordinate_space": used_space,
+        });
         if let Some((px, py)) = coords {
             scrolled["x"] = json!(px);
             scrolled["y"] = json!(py);
@@ -1203,6 +1228,26 @@ impl ComputerService {
     ) -> Result<()> {
         let wait_ms = Self::approval_wait_ms(args, cfg);
         if !t.is_omitted() {
+            enforce_app_policy(cfg, t.app, t.bundle)?;
+            let resolved = window_ops::resolve_target_policy_identities(self.backend.as_ref(), t);
+            let mut any_resolved_approved = false;
+            for (resolved_app, resolved_bundle) in &resolved {
+                let effective_app = resolved_app.as_deref().or(t.app);
+                let effective_bundle = resolved_bundle.as_deref().or(t.bundle);
+                enforce_app_policy(cfg, effective_app, effective_bundle)?;
+                if self.approvals.is_denied(effective_app, effective_bundle) {
+                    return Err(AutomationError::PolicyDenied(format!(
+                        "target app '{}' was explicitly denied by local approval policy",
+                        effective_app.or(effective_bundle).unwrap_or("unknown")
+                    )));
+                }
+                if self.approvals.is_approved(effective_app, effective_bundle) {
+                    any_resolved_approved = true;
+                }
+            }
+            if any_resolved_approved && !self.approvals.is_denied(t.app, t.bundle) {
+                return Ok(());
+            }
             return self.enforce_app_and_approval(cfg, t.app, t.bundle, wait_ms);
         }
         if matches!(op, "apps" | "windows") {
@@ -1230,9 +1275,25 @@ impl ComputerService {
             let wid = opt_u64(args, "window_id")?;
             return windows.into_iter().find(|w| w.id == wid);
         }
-        if op == "state" {
-            let pid = opt_u64(args, "pid")? as u32;
-            return windows.into_iter().find(|w| w.pid == pid);
+        if let Some(pid) = opt_u64(args, "pid").map(|v| v as u32) {
+            if let Some(w) = windows.into_iter().find(|w| w.pid == pid) {
+                return Some(w);
+            }
+            if let Ok(apps) = self.backend.list_apps() {
+                if let Some(a) = apps.into_iter().find(|a| a.pid == pid) {
+                    return Some(WindowSummary {
+                        id: 0,
+                        app: a.name,
+                        bundle_id: Some(a.id),
+                        pid: a.pid,
+                        title: String::new(),
+                        x: 0.0,
+                        y: 0.0,
+                        width: 0.0,
+                        height: 0.0,
+                    });
+                }
+            }
         }
         None
     }
@@ -1265,6 +1326,13 @@ impl ComputerService {
         let display_index = opt_u64(args, "display_index").map(|v| v as usize);
         let all_displays = opt_bool(args, "all_displays").unwrap_or(false);
         let format = ScreenshotFormat::parse(opt_str(args, "format"))?;
+        let region = parse_capture_region(args)?;
+        let requested_max_width = opt_u64(args, "max_width").map(|v| v as u32);
+        let max_width = effective_screenshot_max_width(
+            requested_max_width,
+            cfg.max_screenshot_width,
+            all_displays,
+        );
         let app_target = opt_str(args, "app")
             .map(str::trim)
             .filter(|s| !s.is_empty());
@@ -1320,7 +1388,7 @@ impl ComputerService {
                     display_index,
                     all_displays,
                     format,
-                    max_width: Some(cfg.max_screenshot_width),
+                    max_width: Some(max_width),
                     blocked_window_ids: blocked.clone(),
                     blocked_apps: cfg.blocked_apps.clone(),
                     strict_app_window,
@@ -1345,7 +1413,7 @@ impl ComputerService {
                 display_index,
                 all_displays,
                 format,
-                cfg.max_screenshot_width,
+                max_width,
                 &blocked,
                 &cfg.blocked_apps,
             )?,
@@ -1356,8 +1424,19 @@ impl ComputerService {
         if shot.app.is_none() {
             shot.app = resolved_window.map(|w| w.app.clone());
         }
+        if let Some(reg) = region {
+            shot = crop_screenshot_output(shot, reg, format)?;
+        }
         if let Some(frame) = ScreenshotFrame::from_output(&shot) {
-            *self.last_screenshot_frame.write() = Some(frame);
+            let session_id = opt_str(args, "_session_id")
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            *self.last_screenshot_frame.write() = Some(CachedScreenshotFrame {
+                frame,
+                captured_at: std::time::Instant::now(),
+                session_id,
+            });
         }
         Ok(shot)
     }
@@ -1436,11 +1515,21 @@ impl ComputerService {
         if let Some(explicit) = opt_str(args, "coordinate_space") {
             return explicit;
         }
-        if self.last_screenshot_frame.read().is_some() {
-            "image"
-        } else {
-            "logical"
+        let req_session = opt_str(args, "_session_id")
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let guard = self.last_screenshot_frame.read();
+        if let Some(cached) = guard.as_ref() {
+            let same_session = match (req_session, cached.session_id.as_deref()) {
+                (Some(a), Some(b)) => a == b,
+                (None, None) => true,
+                _ => false,
+            };
+            if same_session && cached.captured_at.elapsed() <= SCREENSHOT_FRAME_AUTO_TTL {
+                return "image";
+            }
         }
+        "logical"
     }
 
     fn lookup_element(&self, idx: usize) -> Result<AxElement> {
@@ -1462,7 +1551,7 @@ impl ComputerService {
                 .last_screenshot_frame
                 .read()
                 .as_ref()
-                .map(|f| f.map_image_point(x, y))
+                .map(|c| c.frame.map_image_point(x, y))
                 .ok_or_else(|| invalid_arg("coordinate_space 'image' requires a prior screenshot")),
             other => Err(invalid_arg(format!("invalid coordinate_space '{other}'"))),
         }
