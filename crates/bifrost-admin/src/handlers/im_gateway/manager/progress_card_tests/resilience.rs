@@ -302,6 +302,7 @@ async fn worker_progress_card_helpers_handle_guards_sync_and_answer_rollover() {
         event_connection_enabled: false,
         event_types: Vec::new(),
         agent_config: None,
+        group_thread_auto_follow: None,
         created_at: now_ms(),
         updated_at: now_ms(),
     };

@@ -56,6 +56,7 @@ fn provider(id: &str) -> ImProviderConfig {
         event_connection_enabled: true,
         event_types: Vec::new(),
         agent_config: None,
+        group_thread_auto_follow: None,
         created_at: 1,
         updated_at: 1,
     }

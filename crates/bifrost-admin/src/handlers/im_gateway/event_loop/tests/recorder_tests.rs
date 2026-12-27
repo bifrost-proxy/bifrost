@@ -777,6 +777,8 @@ async fn exercise_external_runner_control_flow_with_progress(
             thread_anchor_message_id: None,
             thread_fallback_message: None,
             priority_worker_task_id: None,
+            suppress_reactions: false,
+            passive_auto_follow: false,
         },
     )
     .await;
@@ -825,6 +827,9 @@ async fn external_runner_topic_commands_finalize_the_binding() {
                 fallback_message: None,
                 initial_event_json: None,
                 state: "initializing".to_string(),
+                auto_follow: None,
+                last_bot_active_at: None,
+                last_observed_seq: 0,
             },
             1,
         )
@@ -888,6 +893,8 @@ async fn external_runner_topic_commands_finalize_the_binding() {
                 thread_anchor_message_id: None,
                 thread_fallback_message: None,
                 priority_worker_task_id: None,
+                suppress_reactions: false,
+                passive_auto_follow: false,
             },
         )
         .await;
@@ -1056,6 +1063,9 @@ for line in sys.stdin:
                 fallback_message: None,
                 initial_event_json: Some(serde_json::to_string(&event).unwrap()),
                 state: "initializing".to_string(),
+                auto_follow: None,
+                last_bot_active_at: None,
+                last_observed_seq: 0,
             },
             2,
         )
@@ -1098,6 +1108,8 @@ for line in sys.stdin:
             thread_anchor_message_id: Some("source-card".to_string()),
             thread_fallback_message: None,
             priority_worker_task_id: None,
+            suppress_reactions: false,
+            passive_auto_follow: false,
         },
     )
     .await;
@@ -1214,6 +1226,9 @@ for line in sys.stdin:
                 fallback_message: None,
                 initial_event_json: Some(serde_json::to_string(&event).unwrap()),
                 state: "initializing".to_string(),
+                auto_follow: None,
+                last_bot_active_at: None,
+                last_observed_seq: 0,
             },
             2,
         )
@@ -1256,6 +1271,8 @@ for line in sys.stdin:
             thread_anchor_message_id: None,
             thread_fallback_message: None,
             priority_worker_task_id: None,
+            suppress_reactions: false,
+            passive_auto_follow: false,
         },
     )
     .await;

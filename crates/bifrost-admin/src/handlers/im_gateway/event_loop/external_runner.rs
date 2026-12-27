@@ -235,6 +235,8 @@ mod weixin_companion_tests {
             thread_anchor_message_id: None,
             thread_fallback_message: None,
             priority_worker_task_id: None,
+            suppress_reactions: false,
+            passive_auto_follow: false,
         }
     }
 
@@ -1978,6 +1980,16 @@ pub(super) async fn run_external_cli_agent_chat(
                 settings.instructions.as_deref(),
                 Some(&outbound_context),
             );
+        if input.passive_auto_follow {
+            let override_block =
+                super::super::thread_auto_follow::PASSIVE_OBSERVATION_INSTRUCTIONS_OVERRIDE;
+            request.instructions = Some(match request.instructions.take() {
+                Some(existing) if !existing.trim().is_empty() => {
+                    format!("{existing}\n\n{override_block}")
+                }
+                _ => override_block.to_string(),
+            });
+        }
         let latest_persisted_state = crate::im_gateway::session_state::load_session_state(
             &input.session_key,
             &settings.adapter,
@@ -2100,10 +2112,12 @@ pub(super) async fn run_external_cli_agent_chat(
         let mut progress_runner_metadata = std::collections::BTreeMap::new();
         let mut progress_tx_for_finish = None;
         let mut progress_task = None;
-        if matches!(
-            delivery_mode,
-            crate::im_gateway::external_cli::ExternalCliDeliveryMode::ProgressCard
-        ) {
+        if !input.passive_auto_follow
+            && matches!(
+                delivery_mode,
+                crate::im_gateway::external_cli::ExternalCliDeliveryMode::ProgressCard
+            )
+        {
             if let Some(progress_target) = build_agent_reply_target(
                 ctx.provider,
                 &current_event,
@@ -2321,7 +2335,7 @@ pub(super) async fn run_external_cli_agent_chat(
                     }
                 }
             }
-        } else if is_manager_natural_chat && !progress_enabled {
+        } else if is_manager_natural_chat && !progress_enabled && !input.suppress_reactions {
             if let (Some(feishu), Some(msg_id)) = (
                 ctx.client.feishu(),
                 current_event
@@ -2867,11 +2881,23 @@ pub(super) async fn run_external_cli_agent_chat(
                             .responses
                             .iter()
                             .map(|s| s.trim().to_string())
-                            .filter(|s| !s.is_empty())
+                            .filter(|s| !s.is_empty() && !should_suppress_no_action_reply(s))
                             .collect()
+                    } else if should_suppress_no_action_reply(&result.response) {
+                        Vec::new()
                     } else {
                         vec![result.response.trim().to_string()]
                     };
+                    let suppressed_no_action = responses_to_send.is_empty();
+                    if suppressed_no_action && input.passive_auto_follow {
+                        super::super::thread_auto_follow::record_thread_auto_follow_log(
+                            ctx.message_log_store,
+                            &ctx.provider.id,
+                            &current_event,
+                            super::super::thread_auto_follow::TRIGGER_THREAD_AUTO_IGNORED,
+                            "manager_no_action",
+                        );
+                    }
                     let mut latest_reply_message_id: Option<String> = None;
                     for (idx, reply_text) in responses_to_send.iter().enumerate() {
                         let reply = if matches!(
@@ -2932,17 +2958,44 @@ pub(super) async fn run_external_cli_agent_chat(
                                 .upsert_feishu_message_anchor(&anchor, now_ms());
                         }
                     }
-                    push_feishu_smart_follow_up_best_effort(
-                        ctx.client,
-                        ctx.provider,
-                        &current_event,
-                        latest_reply_message_id.as_deref(),
-                        ctx.manager_context,
-                        Some(&input.session_key),
-                        FollowUpContext::NormalReply,
-                        true,
-                    )
-                    .await;
+                    if !suppressed_no_action {
+                        if input.passive_auto_follow && input.suppress_reactions {
+                            super::super::thread_auto_follow::record_thread_auto_follow_log(
+                                ctx.message_log_store,
+                                &ctx.provider.id,
+                                &current_event,
+                                super::super::thread_auto_follow::TRIGGER_THREAD_AUTO_REPLY,
+                                "direct_no_action_reply",
+                            );
+                        }
+                        if let (Some(chat_id), Some((thread_id, _))) = (
+                            current_event.source.chat_id.as_deref(),
+                            crate::im_gateway::group_context::feishu_thread_parts(&current_event),
+                        ) {
+                            let latest_seq = ctx
+                                .group_context_store
+                                .latest_thread_message_seq(&ctx.provider.id, chat_id, thread_id)
+                                .ok();
+                            let _ = ctx.group_context_store.touch_feishu_thread_bot_active(
+                                &ctx.provider.id,
+                                chat_id,
+                                thread_id,
+                                now_ms(),
+                                latest_seq,
+                            );
+                        }
+                        push_feishu_smart_follow_up_best_effort(
+                            ctx.client,
+                            ctx.provider,
+                            &current_event,
+                            latest_reply_message_id.as_deref(),
+                            ctx.manager_context,
+                            Some(&input.session_key),
+                            FollowUpContext::NormalReply,
+                            true,
+                        )
+                        .await;
+                    }
                 }
             }
             Err(error) => {
@@ -2989,7 +3042,21 @@ pub(super) async fn run_external_cli_agent_chat(
                     &input.session_key,
                     "im_turn_failed",
                 );
-                if progress_enabled {
+                if input.passive_auto_follow {
+                    warn!(
+                        provider_id = %ctx.provider.id,
+                        session_key = %input.session_key,
+                        error = %clean_error,
+                        "passive group thread auto-follow runner failed; staying silent"
+                    );
+                    super::super::thread_auto_follow::record_thread_auto_follow_log(
+                        ctx.message_log_store,
+                        &ctx.provider.id,
+                        &current_event,
+                        super::super::thread_auto_follow::TRIGGER_THREAD_AUTO_IGNORED,
+                        &format!("passive_runner_error: {clean_error}"),
+                    );
+                } else if progress_enabled {
                     if let Some(progress_tx) = progress_tx_for_finish.take() {
                         let _ =
                             progress_tx.send(bifrost_agent::AgentTurnProgressEvent::TurnFailed {

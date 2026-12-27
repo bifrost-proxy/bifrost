@@ -774,6 +774,90 @@ impl ImManagerStore {
         Ok(None)
     }
 
+    /// List all non-archived Worker tasks associated with a Feishu group thread.
+    ///
+    /// Covers both:
+    /// - Progress-card anchor threads (`im_manager_worker_anchors` / `progress_card_message_id`)
+    /// - Workers spawned inside an ordinary activated thread (`im_thread_id`, `im_reply_to_message_id`,
+    ///   or `parent_session_key`).
+    ///
+    /// Strictly enforces provider + group chat isolation so tasks from other chats are never returned.
+    pub fn list_tasks_for_thread(
+        &self,
+        provider_id: &str,
+        chat_id: &str,
+        thread_id: &str,
+        root_message_id: Option<&str>,
+        thread_session_key: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<ManagerTask>, String> {
+        let provider_id = provider_id.trim();
+        let chat_id = chat_id.trim();
+        let thread_id = thread_id.trim();
+        if provider_id.is_empty() || chat_id.is_empty() || thread_id.is_empty() {
+            return Ok(Vec::new());
+        }
+        let root_id = root_message_id
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .unwrap_or("");
+        let session_key = thread_session_key
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .unwrap_or("");
+        let chat_session_fragment = format!(":group:{chat_id}");
+        let limit = limit.clamp(1, 50) as i64;
+
+        let connection = self.connection.lock();
+        let sql = format!(
+            "{SELECT_TASK_COLUMNS}
+             FROM im_manager_tasks
+             WHERE provider_id = ?1
+               AND status != 'archived'
+               AND (
+                   im_thread_id = ?3
+                   OR (?4 != '' AND (im_reply_to_message_id = ?4 OR progress_card_message_id = ?4))
+                   OR (?5 != '' AND parent_session_key = ?5)
+                   OR (?4 != '' AND task_id IN (
+                       SELECT task_id FROM im_manager_worker_anchors
+                       WHERE provider_id = ?1 AND chat_id = ?2 AND message_id = ?4
+                   ))
+               )
+               AND (
+                   im_receive_id = ?2
+                   OR parent_session_key LIKE ?6
+                   OR task_id IN (
+                       SELECT task_id FROM im_manager_worker_anchors
+                       WHERE provider_id = ?1 AND chat_id = ?2
+                   )
+               )
+             ORDER BY
+               CASE WHEN status IN ('running', 'needs_input', 'queued') THEN 0 ELSE 1 END ASC,
+               updated_at DESC
+             LIMIT ?7"
+        );
+        let like_pattern = format!("%{chat_session_fragment}%");
+        let mut stmt = connection
+            .prepare(&sql)
+            .map_err(|error| format!("prepare list_tasks_for_thread: {error}"))?;
+        let rows = stmt
+            .query_map(
+                params![
+                    provider_id,
+                    chat_id,
+                    thread_id,
+                    root_id,
+                    session_key,
+                    like_pattern,
+                    limit
+                ],
+                row_to_task,
+            )
+            .map_err(|error| format!("query list_tasks_for_thread: {error}"))?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|error| format!("decode list_tasks_for_thread: {error}"))
+    }
+
     pub fn append_task_event(
         &self,
         task_id: &str,

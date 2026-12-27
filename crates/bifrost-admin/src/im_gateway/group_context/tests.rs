@@ -1537,6 +1537,9 @@ fn feishu_anchor_and_thread_binding_are_provider_scoped_and_idempotent() {
         fallback_message: Some("root + start".to_string()),
         initial_event_json: None,
         state: "initializing".to_string(),
+        auto_follow: None,
+        last_bot_active_at: None,
+        last_observed_seq: 0,
     };
     assert_eq!(
         store.claim_feishu_thread_binding(&binding, 2).unwrap(),
@@ -1572,6 +1575,9 @@ fn pending_thread_recovery_is_process_safe_and_released_per_loop() {
         fallback_message: None,
         initial_event_json: Some("{}".to_string()),
         state: "initializing".to_string(),
+        auto_follow: None,
+        last_bot_active_at: None,
+        last_observed_seq: 0,
     };
     store.claim_feishu_thread_binding(&binding, 1).unwrap();
 
@@ -1663,6 +1669,9 @@ fn topic_sessions_persist_runner_work_dir_and_resolve_group_metadata() {
         fallback_message: None,
         initial_event_json: None,
         state: "initializing".to_string(),
+        auto_follow: None,
+        last_bot_active_at: None,
+        last_observed_seq: 0,
     };
     store.claim_feishu_thread_binding(&binding, 2).unwrap();
     store
@@ -1749,6 +1758,9 @@ fn topic_binding_state_update_clears_recovery_claim_and_persists_terminal_state(
         fallback_message: None,
         initial_event_json: None,
         state: "initializing".to_string(),
+        auto_follow: None,
+        last_bot_active_at: None,
+        last_observed_seq: 0,
     };
     store.claim_feishu_thread_binding(&binding, 1).unwrap();
     assert_eq!(

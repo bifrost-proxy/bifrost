@@ -711,6 +711,7 @@ impl ImGatewayService {
                     send_online_notification: true,
                     manager_context: Some(manager_context),
                     owner_approval: Some(owner_approval),
+                    thread_triage_evaluator: None,
                 },
             )
             .await;
@@ -1204,6 +1205,7 @@ mod provider_event_connection_tests {
             event_connection_enabled: true,
             event_types: vec!["message.receive".to_string()],
             agent_config: None,
+            group_thread_auto_follow: None,
             created_at: 0,
             updated_at: 0,
         }

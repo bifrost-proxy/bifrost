@@ -3258,6 +3258,7 @@ pub(crate) fn mock_feishu_provider(base_url: &str) -> ImProviderConfig {
         event_connection_enabled: true,
         event_types: Vec::new(),
         agent_config: None,
+        group_thread_auto_follow: None,
         created_at: 0,
         updated_at: 0,
     }
@@ -4775,6 +4776,7 @@ async fn recall_message_sends_delete_with_tenant_token() {
         event_connection_enabled: true,
         event_types: Vec::new(),
         agent_config: None,
+        group_thread_auto_follow: None,
         created_at: 0,
         updated_at: 0,
     };
@@ -5024,6 +5026,7 @@ async fn progress_registry_resolves_session_and_initiator_by_feishu_message_id()
         event_connection_enabled: false,
         event_types: Vec::new(),
         agent_config: None,
+        group_thread_auto_follow: None,
         created_at: 0,
         updated_at: 0,
     };

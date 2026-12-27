@@ -534,6 +534,7 @@ mod tests {
             event_connection_enabled: true,
             event_types: vec!["event-b".to_string(), "event-a".to_string()],
             agent_config: None,
+            group_thread_auto_follow: None,
             created_at: 1,
             updated_at: 2,
         };
@@ -763,6 +764,7 @@ mod tests {
             event_connection_enabled: true,
             event_types: vec!["im.message.receive_v1".to_string()],
             agent_config: None,
+            group_thread_auto_follow: None,
             created_at: 0,
             updated_at: 0,
         };
@@ -815,6 +817,7 @@ mod tests {
             event_connection_enabled: true,
             event_types: vec!["message.receive".to_string()],
             agent_config: None,
+            group_thread_auto_follow: None,
             created_at: 0,
             updated_at: 0,
         };

@@ -1386,6 +1386,7 @@ mod tests {
             event_connection_enabled: false,
             event_types: Vec::new(),
             agent_config: None,
+            group_thread_auto_follow: None,
             created_at: 1,
             updated_at: 1,
         };
@@ -1772,6 +1773,7 @@ mod tests {
             event_connection_enabled: false,
             event_types: Vec::new(),
             agent_config: None,
+            group_thread_auto_follow: None,
             created_at: 0,
             updated_at: 0,
         };
@@ -1895,6 +1897,7 @@ mod tests {
             event_connection_enabled: false,
             event_types: Vec::new(),
             agent_config: None,
+            group_thread_auto_follow: None,
             created_at: 10,
             updated_at: 20,
         };

@@ -257,6 +257,7 @@ fn add_feishu_provider(service: &ImGatewayService, id: &str, base_url: &str) -> 
             manager_show_worker_progress_card: Some(true),
             ..Default::default()
         }),
+        group_thread_auto_follow: None,
         created_at: now_ms(),
         updated_at: now_ms(),
     };

@@ -155,6 +155,9 @@ pub(super) fn persist_auto_thread_binding(
         fallback_message: None,
         initial_event_json: None,
         state: "ready".to_string(),
+        auto_follow: None,
+        last_bot_active_at: Some(now),
+        last_observed_seq: 0,
     };
     match store.claim_feishu_thread_binding(&binding, now) {
         Ok(claimed) => {
@@ -294,6 +297,7 @@ mod tests {
                 group_reply_in_thread: Some(flag),
                 ..Default::default()
             }),
+            group_thread_auto_follow: None,
             created_at: 0,
             updated_at: 0,
         }

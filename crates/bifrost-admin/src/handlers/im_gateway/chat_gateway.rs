@@ -3258,6 +3258,7 @@ mod tests {
             event_connection_enabled: false,
             event_types: Vec::new(),
             agent_config: None,
+            group_thread_auto_follow: None,
             created_at: 0,
             updated_at: 0,
         }
@@ -5599,6 +5600,7 @@ mod coverage_boost {
                 user_instructions: None,
                 ..Default::default()
             }),
+            group_thread_auto_follow: None,
             created_at: 0,
             updated_at: 0,
         };

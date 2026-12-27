@@ -1055,6 +1055,26 @@ async fn handle_spawn_task(
             let _ = start_and_bind_worker_progress_card(service, provider_cfg, &mut task).await;
         }
     }
+    if task.im_receive_id_type.as_deref() == Some("chat_id") {
+        if let (Some(chat_id), Some(thread_id)) = (
+            task.im_receive_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|v| !v.is_empty()),
+            task.im_thread_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|v| !v.is_empty()),
+        ) {
+            let _ = service.group_context_store.touch_feishu_thread_bot_active(
+                &provider_id,
+                chat_id,
+                thread_id,
+                now,
+                None,
+            );
+        }
+    }
 
     launch_worker_execution(
         Arc::clone(service),
@@ -3637,6 +3657,7 @@ mod tests {
             event_connection_enabled: false,
             event_types: Vec::new(),
             agent_config: None,
+            group_thread_auto_follow: None,
             created_at: 0,
             updated_at: 0,
         };

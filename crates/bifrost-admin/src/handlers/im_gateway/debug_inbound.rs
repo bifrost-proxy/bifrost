@@ -523,6 +523,7 @@ fn ensure_mock_event_sink(
                 send_online_notification: false,
                 manager_context: Some(manager_context),
                 owner_approval: Some(owner_approval),
+                thread_triage_evaluator: None,
             },
         )
         .await;
@@ -574,6 +575,7 @@ mod tests {
             event_connection_enabled: true,
             event_types: Vec::new(),
             agent_config: None,
+            group_thread_auto_follow: None,
             created_at: 0,
             updated_at: 0,
         }

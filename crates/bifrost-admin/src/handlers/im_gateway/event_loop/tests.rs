@@ -348,6 +348,7 @@ async fn lifecycle_event_loop_completes_granted_permission_check() {
             send_online_notification: false,
             manager_context: None,
             owner_approval: None,
+            thread_triage_evaluator: None,
         },
     ));
     tx.send(event).unwrap();
@@ -1362,6 +1363,7 @@ pub(super) fn recorder_test_provider() -> ImProviderConfig {
         event_connection_enabled: true,
         event_types: Vec::new(),
         agent_config: None,
+        group_thread_auto_follow: None,
         created_at: 0,
         updated_at: 0,
     }

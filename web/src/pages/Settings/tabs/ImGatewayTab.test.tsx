@@ -19,6 +19,7 @@ vi.mock("../../../api/imGateway", async () => {
     getExternalCliConfig: vi.fn(),
     updateProvider: vi.fn(),
     updateExternalCliConfig: vi.fn(),
+    listOwnerGrants: vi.fn().mockResolvedValue([]),
   };
 });
 
@@ -89,6 +90,7 @@ describe("ImGatewayTab group_reply_in_thread switch", () => {
       },
       channels: {},
     });
+    vi.mocked(imGatewayApi.listOwnerGrants).mockResolvedValue([]);
     vi.mocked(imGatewayApi.getProviderStatus).mockResolvedValue({
       state: "connected",
       reconnect_count: 0,
@@ -138,6 +140,7 @@ describe("ImGatewayTab group_reply_in_thread switch", () => {
         provider_type: "weixin",
         display_name: "Weixin Bot",
         enabled: true,
+        secret_configured: true,
         event_connection_enabled: true,
         event_types: ["message.receive"],
         created_at: 1,
@@ -252,6 +255,153 @@ describe("ImGatewayTab group_reply_in_thread switch", () => {
         agent_config: expect.objectContaining({
           group_reply_in_thread: false,
         }),
+      }),
+    );
+  });
+
+
+  it("defaults Feishu group_thread_auto_follow switch to mention_only, hides it for Weixin, and toggles to auto_selective", async () => {
+    vi.mocked(imGatewayApi.listProviders).mockResolvedValue([
+      {
+        id: "feishu-main",
+        provider_type: "feishu",
+        display_name: "Feishu Bot",
+        enabled: true,
+        app_id: "cli_bot_1",
+        owner_open_id: "ou_owner",
+        event_connection_enabled: true,
+        event_types: ["message.receive"],
+        agent_config: { mode: "manager" },
+        created_at: 1,
+        updated_at: 1,
+      },
+      {
+        id: "weixin-main",
+        provider_type: "weixin",
+        display_name: "Weixin Bot",
+        enabled: true,
+        secret_configured: true,
+        event_connection_enabled: true,
+        event_types: ["message.receive"],
+        created_at: 1,
+        updated_at: 1,
+      },
+    ]);
+
+    await act(async () => {
+      root.render(
+        <MemoryRouter>
+          <ConfigProvider>
+            <ImGatewayTab visibleSections={["connections"]} />
+          </ConfigProvider>
+        </MemoryRouter>,
+      );
+    });
+    await flush();
+
+    const feishuAutoSwitch = container.querySelector<HTMLButtonElement>(
+      '[data-testid="settings-im-provider-group-auto-follow-switch-feishu-main"]',
+    );
+    expect(feishuAutoSwitch).not.toBeNull();
+    expect(feishuAutoSwitch?.getAttribute("aria-checked")).toBe("false");
+
+    expect(
+      container.querySelector(
+        '[data-testid="settings-im-provider-group-auto-follow-switch-weixin-main"]',
+      ),
+    ).toBeNull();
+
+    await act(async () => {
+      feishuAutoSwitch?.click();
+    });
+    await flush();
+
+    expect(imGatewayApi.updateProvider).toHaveBeenCalledWith("feishu-main", {
+      group_thread_auto_follow: {
+        policy: "auto_selective",
+        triage_mode: "lightweight",
+        debounce_ms: 2000,
+        confidence_threshold: 0.7,
+        idle_ttl_hours: 24,
+        allow_non_owner_worker_relay: false,
+      },
+    });
+  });
+
+  it("shows group_thread_auto_follow tuning controls in Feishu edit modal when auto_selective is active", async () => {
+    vi.mocked(imGatewayApi.listProviders).mockResolvedValue([
+      {
+        id: "feishu-main",
+        provider_type: "feishu",
+        display_name: "Feishu Bot",
+        enabled: true,
+        app_id: "cli_bot_1",
+        owner_open_id: "ou_owner",
+        event_connection_enabled: true,
+        event_types: ["message.receive"],
+        agent_config: { mode: "manager" },
+        group_thread_auto_follow: {
+          policy: "auto_selective",
+          triage_mode: "lightweight",
+          debounce_ms: 2500,
+          confidence_threshold: 0.75,
+          idle_ttl_hours: 12,
+          allow_non_owner_worker_relay: false,
+        },
+        created_at: 1,
+        updated_at: 1,
+      },
+    ]);
+
+    await act(async () => {
+      root.render(
+        <MemoryRouter>
+          <ConfigProvider>
+            <ImGatewayTab visibleSections={["connections"]} />
+          </ConfigProvider>
+        </MemoryRouter>,
+      );
+    });
+    await flush();
+
+    const editButtons = Array.from(container.querySelectorAll<HTMLButtonElement>("button")).filter(
+      (btn) => btn.querySelector(".anticon-edit") !== null,
+    );
+    await act(async () => {
+      editButtons[0].click();
+    });
+    await flush();
+
+    const relaySwitch = document.body.querySelector<HTMLButtonElement>(
+      '[data-testid="settings-im-provider-allow-non-owner-relay-switch"]',
+    );
+    expect(relaySwitch).not.toBeNull();
+    expect(relaySwitch?.getAttribute("aria-checked")).toBe("false");
+
+    await act(async () => {
+      relaySwitch?.click();
+    });
+    await flush();
+
+    const okButton = document.body.querySelector<HTMLButtonElement>(
+      ".ant-modal-footer .ant-btn-primary",
+    );
+    await act(async () => {
+      okButton?.click();
+    });
+    await flush();
+
+    expect(imGatewayApi.updateProvider).toHaveBeenCalledWith(
+      "feishu-main",
+      expect.objectContaining({
+        group_thread_auto_follow: {
+          policy: "auto_selective",
+          triage_mode: "lightweight",
+          debounce_ms: 2500,
+          confidence_threshold: 0.75,
+          idle_ttl_hours: 12,
+          allow_non_owner_worker_relay: true,
+        },
       }),
     );
   });

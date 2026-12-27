@@ -25,6 +25,7 @@ fn feishu_provider(owner_open_id: Option<&str>, owner_auth_enabled: bool) -> ImP
         event_connection_enabled: true,
         event_types: vec!["message.receive".to_string()],
         agent_config: None,
+        group_thread_auto_follow: None,
         created_at: 0,
         updated_at: 0,
     }

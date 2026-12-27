@@ -134,6 +134,10 @@ impl SessionMailboxRegistry {
         self.active.contains_key(session_key)
     }
 
+    pub(super) fn is_active(&self, session_key: &str) -> bool {
+        self.active.contains_key(session_key)
+    }
+
     pub(super) fn is_empty(&self) -> bool {
         self.active.is_empty()
     }

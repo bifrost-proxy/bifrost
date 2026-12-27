@@ -11,6 +11,7 @@ import {
   Form,
   Grid,
   Input,
+  InputNumber,
   Modal,
   Popconfirm,
   QRCode,
@@ -421,6 +422,11 @@ function ConnectionsPanel({
     editingProvider?.provider_type ||
     setupProviderType ||
     "feishu";
+  const selectedAutoFollowPolicy =
+    (Form.useWatch(["group_thread_auto_follow", "policy"], form) as
+      | imGatewayApi.GroupThreadAutoFollowPolicy
+      | undefined) ||
+    imGatewayApi.effectiveGroupThreadAutoFollow(editingProvider).policy;
 
   const fetchStatuses = useCallback(async () => {
     const map: Record<string, ConnectionStatus> = {};
@@ -539,6 +545,38 @@ function ConnectionsPanel({
       typeof agentConfig?.group_reply_in_thread === "boolean"
         ? agentConfig.group_reply_in_thread
         : undefined;
+    const autoFollowRaw = values.group_thread_auto_follow as
+      | imGatewayApi.GroupThreadAutoFollowConfig
+      | undefined;
+    const effectiveProviderType = (values.provider_type as string | undefined) || editingProvider?.provider_type || createdProvider?.provider_type;
+    if (effectiveProviderType === "feishu" && autoFollowRaw && typeof autoFollowRaw === "object") {
+      payload.group_thread_auto_follow = {
+        policy:
+          autoFollowRaw.policy === "auto_selective" ? "auto_selective" : "mention_only",
+        triage_mode:
+          autoFollowRaw.triage_mode === "direct_no_action"
+            ? "direct_no_action"
+            : "lightweight",
+        debounce_ms:
+          typeof autoFollowRaw.debounce_ms === "number" &&
+          Number.isFinite(autoFollowRaw.debounce_ms)
+            ? Math.min(30000, Math.max(0, Math.round(autoFollowRaw.debounce_ms)))
+            : 2000,
+        confidence_threshold:
+          typeof autoFollowRaw.confidence_threshold === "number" &&
+          Number.isFinite(autoFollowRaw.confidence_threshold)
+            ? Math.min(1, Math.max(0, Number(autoFollowRaw.confidence_threshold)))
+            : 0.7,
+        idle_ttl_hours:
+          typeof autoFollowRaw.idle_ttl_hours === "number" &&
+          Number.isFinite(autoFollowRaw.idle_ttl_hours)
+            ? Math.min(720, Math.max(1, Math.round(autoFollowRaw.idle_ttl_hours)))
+            : 24,
+        allow_non_owner_worker_relay: Boolean(autoFollowRaw.allow_non_owner_worker_relay),
+      };
+    } else {
+      delete payload.group_thread_auto_follow;
+    }
     const workDir = agentConfig?.work_dir?.trim();
     const runnerValue = agentConfig?.runner;
     const runner = runnerValue === "__inherit__" ? undefined : runnerValue;
@@ -651,6 +689,7 @@ function ConnectionsPanel({
         group_reply_in_thread: true,
         runner: "__inherit__",
       },
+      group_thread_auto_follow: imGatewayApi.effectiveGroupThreadAutoFollow(null),
     });
     setAddModalOpen(true);
   };
@@ -679,6 +718,7 @@ function ConnectionsPanel({
         developer_instructions: provider.agent_config?.developer_instructions,
         user_instructions: provider.agent_config?.user_instructions,
       },
+      group_thread_auto_follow: imGatewayApi.effectiveGroupThreadAutoFollow(provider),
     });
     setAddModalOpen(true);
   };
@@ -726,6 +766,7 @@ function ConnectionsPanel({
         group_reply_in_thread: true,
         runner: "__inherit__",
       },
+      group_thread_auto_follow: imGatewayApi.effectiveGroupThreadAutoFollow(null),
     });
     setCreatedProvider(null);
     setCreateStep(1);
@@ -797,6 +838,7 @@ function ConnectionsPanel({
           developer_instructions: provider.agent_config?.developer_instructions,
           user_instructions: provider.agent_config?.user_instructions,
         },
+        group_thread_auto_follow: imGatewayApi.effectiveGroupThreadAutoFollow(provider),
       });
       setCreateStep(2);
       message.success(t("imGateway.feishu.providerConnected"));
@@ -838,6 +880,9 @@ function ConnectionsPanel({
               ? { owner_auth_enabled: values.owner_auth_enabled }
               : {}),
             agent_config: values.agent_config,
+            ...(editingProvider.provider_type === "feishu" && values.group_thread_auto_follow
+              ? { group_thread_auto_follow: values.group_thread_auto_follow }
+              : {}),
             ...(appSecret ? { app_secret: appSecret } : {}),
           },
           true,
@@ -858,6 +903,9 @@ function ConnectionsPanel({
               ? { owner_auth_enabled: values.owner_auth_enabled }
               : {}),
             agent_config: values.agent_config,
+            ...(createdProvider.provider_type === "feishu" && values.group_thread_auto_follow
+              ? { group_thread_auto_follow: values.group_thread_auto_follow }
+              : {}),
           },
           true,
         );
@@ -1704,6 +1752,66 @@ function ConnectionsPanel({
                                   </Space>
                                 ),
                               },
+                              {
+                                label: t("imGateway.groupThreadAutoFollow.label"),
+                                value: (() => {
+                                  const autoFollow =
+                                    imGatewayApi.effectiveGroupThreadAutoFollow(p);
+                                  const isAuto = autoFollow.policy === "auto_selective";
+                                  return (
+                                    <Space size={8}>
+                                      <Tag color={isAuto ? "green" : "default"}>
+                                        {isAuto
+                                          ? t("imGateway.groupThreadAutoFollow.autoSelective")
+                                          : t("imGateway.groupThreadAutoFollow.mentionOnly")}
+                                      </Tag>
+                                      <Tooltip title={t("imGateway.groupThreadAutoFollow.hint")}>
+                                        <Switch
+                                          size="small"
+                                          checked={isAuto}
+                                          data-testid={`settings-im-provider-group-auto-follow-switch-${p.id}`}
+                                          onChange={(checked) => {
+                                            const nextPolicy = checked
+                                              ? "auto_selective"
+                                              : "mention_only";
+                                            void imGatewayApi
+                                              .updateProvider(p.id, {
+                                                group_thread_auto_follow: {
+                                                  ...autoFollow,
+                                                  policy: nextPolicy,
+                                                },
+                                              })
+                                              .then(() => {
+                                                message.success(
+                                                  t("imGateway.groupThreadAutoFollow.switched", {
+                                                    mode: checked
+                                                      ? t(
+                                                          "imGateway.groupThreadAutoFollow.autoSelective",
+                                                        )
+                                                      : t(
+                                                          "imGateway.groupThreadAutoFollow.mentionOnly",
+                                                        ),
+                                                  }),
+                                                );
+                                                onRefresh();
+                                              })
+                                              .catch((err) => {
+                                                message.error(
+                                                  normalizeApiErrorMessage(
+                                                    err,
+                                                    t(
+                                                      "imGateway.groupThreadAutoFollow.switchFailed",
+                                                    ),
+                                                  ),
+                                                );
+                                              });
+                                          }}
+                                        />
+                                      </Tooltip>
+                                    </Space>
+                                  );
+                                })(),
+                              },
                             ]
                           : []),
                         {
@@ -2127,6 +2235,105 @@ function ConnectionsPanel({
             >
               <Switch data-testid="settings-im-provider-group-reply-in-thread-switch" />
             </Form.Item>
+          )}
+          {selectedProviderType === "feishu" && (
+            <>
+              <Form.Item
+                name={["group_thread_auto_follow", "policy"]}
+                label={t("imGateway.groupThreadAutoFollow.label")}
+                extra={
+                  <Text type="secondary">
+                    {t("imGateway.groupThreadAutoFollow.hint")}
+                  </Text>
+                }
+              >
+                <Select
+                  data-testid="settings-im-provider-group-auto-follow-policy-select"
+                  options={[
+                    {
+                      value: "mention_only",
+                      label: t("imGateway.groupThreadAutoFollow.mentionOnly"),
+                    },
+                    {
+                      value: "auto_selective",
+                      label: t("imGateway.groupThreadAutoFollow.autoSelective"),
+                    },
+                  ]}
+                />
+              </Form.Item>
+              {selectedAutoFollowPolicy === "auto_selective" && (
+                <>
+                  <Form.Item
+                    name={["group_thread_auto_follow", "triage_mode"]}
+                    label={t("imGateway.groupThreadAutoFollow.triageMode")}
+                    extra={
+                      <Text type="secondary">
+                        {t("imGateway.groupThreadAutoFollow.triageModeHint")}
+                      </Text>
+                    }
+                  >
+                    <Select
+                      data-testid="settings-im-provider-group-auto-follow-triage-select"
+                      options={[
+                        {
+                          value: "lightweight",
+                          label: t("imGateway.groupThreadAutoFollow.triageLightweight"),
+                        },
+                        {
+                          value: "direct_no_action",
+                          label: t("imGateway.groupThreadAutoFollow.triageDirectNoAction"),
+                        },
+                      ]}
+                    />
+                  </Form.Item>
+                  <Form.Item
+                    name={["group_thread_auto_follow", "debounce_ms"]}
+                    label={t("imGateway.groupThreadAutoFollow.debounceMs")}
+                    extra={
+                      <Text type="secondary">
+                        {t("imGateway.groupThreadAutoFollow.debounceMsHint")}
+                      </Text>
+                    }
+                  >
+                    <InputNumber min={0} max={30000} step={500} style={{ width: "100%" }} />
+                  </Form.Item>
+                  <Form.Item
+                    name={["group_thread_auto_follow", "confidence_threshold"]}
+                    label={t("imGateway.groupThreadAutoFollow.confidenceThreshold")}
+                    extra={
+                      <Text type="secondary">
+                        {t("imGateway.groupThreadAutoFollow.confidenceThresholdHint")}
+                      </Text>
+                    }
+                  >
+                    <InputNumber min={0} max={1} step={0.05} style={{ width: "100%" }} />
+                  </Form.Item>
+                  <Form.Item
+                    name={["group_thread_auto_follow", "idle_ttl_hours"]}
+                    label={t("imGateway.groupThreadAutoFollow.idleTtlHours")}
+                    extra={
+                      <Text type="secondary">
+                        {t("imGateway.groupThreadAutoFollow.idleTtlHoursHint")}
+                      </Text>
+                    }
+                  >
+                    <InputNumber min={1} max={720} step={1} style={{ width: "100%" }} />
+                  </Form.Item>
+                  <Form.Item
+                    name={["group_thread_auto_follow", "allow_non_owner_worker_relay"]}
+                    label={t("imGateway.groupThreadAutoFollow.allowNonOwnerWorkerRelay")}
+                    valuePropName="checked"
+                    extra={
+                      <Text type="secondary">
+                        {t("imGateway.groupThreadAutoFollow.allowNonOwnerWorkerRelayHint")}
+                      </Text>
+                    }
+                  >
+                    <Switch data-testid="settings-im-provider-allow-non-owner-relay-switch" />
+                  </Form.Item>
+                </>
+              )}
+            </>
           )}
           <Form.Item
             name={["agent_config", "runner"]}

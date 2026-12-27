@@ -58,6 +58,7 @@ mod owner_approval_tests;
 mod providers;
 pub(crate) mod schedules;
 mod service;
+mod thread_auto_follow;
 mod utils;
 
 #[cfg(test)]

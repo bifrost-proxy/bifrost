@@ -193,6 +193,7 @@ fn make_feishu_provider(id: &str, base_url: &str, mode: ImProviderAgentMode) -> 
             mode: Some(mode),
             ..Default::default()
         }),
+        group_thread_auto_follow: None,
         created_at: 1,
         updated_at: 1,
     }
@@ -2119,6 +2120,7 @@ sys.stdout.buffer.write((json.dumps({"type": "assistant_final", "content": "ok"}
         event_connection_enabled: false,
         event_types: Vec::new(),
         agent_config: None,
+        group_thread_auto_follow: None,
         created_at: 1,
         updated_at: 1,
     };
