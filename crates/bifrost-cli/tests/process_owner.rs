@@ -103,13 +103,13 @@ async fn service_follows_its_explicit_owner_and_removes_its_markers() {
         .env("BIFROST_DATA_DIR", data.path())
         .env("BIFROST_E2E_OWNER_PID", host.id().unwrap().to_string())
         .env("BIFROST_SYNC_DISABLE_AUTO_LOGIN_PROMPT", "1")
+        .env("BIFROST_DISABLE_TRAY", "1")
         .env("BIFROST_SYSTEM_PROXY_DISABLE_LAUNCHD_INSTALL", "1")
         .env_remove("BIFROST_DESKTOP_CORE")
         .env_remove("BIFROST_DETACHED_DAEMON_CHILD")
         .args([
             "start",
             "--no-system-proxy",
-            "--no-tray",
             "--skip-cert-check",
             "--host",
             "127.0.0.1",
