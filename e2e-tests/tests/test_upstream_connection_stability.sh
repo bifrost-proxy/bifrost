@@ -7,18 +7,47 @@ PROJECT_DIR="$(cd "${SCRIPT_DIR}/../.." && pwd)"
 
 source "${PROJECT_DIR}/e2e-tests/test_utils/process.sh"
 
-allocate_port() {
-    python3 - <<'PY'
-import socket
-with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-    sock.bind(("127.0.0.1", 0))
-    print(sock.getsockname()[1])
+allocate_distinct_ports() {
+    python3 - "$1" <<'PY'
+import socket, sys
+count = int(sys.argv[1])
+sockets = []
+try:
+    for _ in range(count):
+        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        sock.bind(("127.0.0.1", 0))
+        sockets.append(sock)
+    print(" ".join(str(sock.getsockname()[1]) for sock in sockets))
+finally:
+    for sock in sockets:
+        sock.close()
 PY
 }
 
-PROXY_PORT="${PROXY_PORT:-$(allocate_port)}"
-UPSTREAM_PORT="${UPSTREAM_PORT:-$(allocate_port)}"
-UNUSED_PORT="${UNUSED_PORT:-$(allocate_port)}"
+allocate_unused_port() {
+    python3 - "$PROXY_PORT" "$UPSTREAM_PORT" <<'PY'
+import socket, sys
+forbidden = {int(x) for x in sys.argv[1:] if x.isdigit()}
+for _ in range(32):
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+    if port in forbidden:
+        continue
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+        if probe.connect_ex(("127.0.0.1", port)) != 0:
+            print(port)
+            raise SystemExit(0)
+raise SystemExit("failed to allocate an unused loopback port")
+PY
+}
+
+if [[ -z "${PROXY_PORT:-}" || -z "${UPSTREAM_PORT:-}" ]]; then
+    read -r _alloc_proxy _alloc_upstream <<<"$(allocate_distinct_ports 2)"
+    PROXY_PORT="${PROXY_PORT:-$_alloc_proxy}"
+    UPSTREAM_PORT="${UPSTREAM_PORT:-$_alloc_upstream}"
+fi
+UNUSED_PORT="${UNUSED_PORT:-}"
 REQUEST_COUNT="${REQUEST_COUNT:-80}"
 CONNECT_REQUEST_COUNT="${CONNECT_REQUEST_COUNT:-40}"
 CONCURRENCY="${CONCURRENCY:-64}"
@@ -166,10 +195,11 @@ run_connect_burst() {
 }
 
 run_non_resource_failure_recovery() {
+    local unused_port="${UNUSED_PORT:-$(allocate_unused_port)}"
     local status
     status="$(curl --noproxy "" -sS --max-time 5 -o /dev/null -w '%{http_code}' \
         -x "http://127.0.0.1:${PROXY_PORT}" \
-        "http://127.0.0.1:${UNUSED_PORT}/expected-refusal")"
+        "http://127.0.0.1:${unused_port}/expected-refusal")"
     if [[ "$status" != "502" ]]; then
         echo "Expected a 502 for the unused upstream port, got ${status}" >&2
         return 1

@@ -247,7 +247,17 @@ snapshot_profiles() {
 
 restore_profiles() {
   local source_dir="$1"
-  python3 -c 'import pathlib, shutil, sys; src, dst = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2]); [shutil.copy2(p, dst / p.name) for p in src.glob("*.profraw")]' "$source_dir" "$PROFILE_ROOT"
+  python3 -c 'import os, pathlib, shutil, sys
+src, dst = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2])
+for p in src.glob("*.profraw"):
+    target = dst / p.name
+    if target.exists():
+        target.unlink()
+    try:
+        os.link(p, target)
+    except OSError:
+        shutil.copy2(p, target)
+' "$source_dir" "$PROFILE_ROOT"
 }
 
 sanitize_profiles() {
@@ -374,13 +384,33 @@ main() {
   step "Resetting previous coverage profile data"
   cargo llvm-cov clean --workspace
 
+  # Ensure web/dist/index.html exists BEFORE the first instrumented build so
+  # bifrost-admin/build.rs does not create web/dist mid-build (which would bump
+  # web/dist's mtime past the build-script timestamp and force a full rebuild
+  # of bifrost-admin when step 3 builds the E2E binaries).
+  if [[ "${BIFROST_PREBUILT_WEB_DIST:-0}" == "1" && ! -f "$ROOT_DIR/web/dist/index.html" ]]; then
+    mkdir -p "$ROOT_DIR/web/dist"
+    printf '<!DOCTYPE html><html><head><title>Bifrost Admin</title></head><body><h1>Frontend not built</h1></body></html>
+' >"$ROOT_DIR/web/dist/index.html"
+  fi
+
   # 2. Unit + integration tests, keep raw profiles (--no-report).
   step "Running unit + integration tests with instrumentation"
   if [[ "${BIFROST_COVERAGE_NO_NEXTEST:-0}" != "1" ]] && command -v cargo-nextest >/dev/null 2>&1; then
-    echo -e "${BLUE}Runner   :${NC} cargo-llvm-cov nextest"
-    NO_PROXY='*' no_proxy='*' \
-      cargo llvm-cov nextest "${SCOPE_ARGS[@]}" --all-features --no-report \
-      --build-jobs "$JOBS" --test-threads "$JOBS" --no-fail-fast
+    echo -e "${BLUE}Runner   :${NC} cargo-nextest (pooled %16m llvm-cov profiles)"
+    (
+      eval "$(cargo llvm-cov show-env --sh)"
+      export CARGO_TARGET_DIR="$PROFILE_ROOT"
+      export CARGO_LLVM_COV_TARGET_DIR="$PROFILE_ROOT"
+      export CARGO_LLVM_COV_BUILD_DIR="$PROFILE_ROOT"
+      # Pool profiles per binary (%16m) instead of per-PID (%p) so 9,500+
+      # nextest child processes write ~120 pooled files (~300 MB) instead of
+      # 10,000+ raw files (~25 GB).
+      export LLVM_PROFILE_FILE="$PROFILE_ROOT/bifrost-unit-%16m.profraw"
+      NO_PROXY='*' no_proxy='*' \
+        cargo nextest run "${SCOPE_ARGS[@]}" --all-features \
+        --build-jobs "$JOBS" --test-threads "$JOBS" --no-fail-fast
+    )
   else
     echo -e "${BLUE}Runner   :${NC} cargo-llvm-cov test"
     NO_PROXY='*' no_proxy='*' \
