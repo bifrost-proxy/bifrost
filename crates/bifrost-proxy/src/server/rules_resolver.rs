@@ -16,6 +16,12 @@ impl NetworkFeatures {
 }
 
 pub trait RulesResolver: Send + Sync {
+    /// Authenticated ingress must not dial the private overlay via ordinary
+    /// sockets. Scoped resolvers opt in where a private network is active.
+    fn private_network_reserved(&self) -> bool {
+        false
+    }
+
     fn network_features(&self) -> NetworkFeatures {
         NetworkFeatures::default()
     }

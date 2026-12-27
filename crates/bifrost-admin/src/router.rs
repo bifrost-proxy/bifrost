@@ -74,8 +74,12 @@ fn query_token(query: Option<&str>) -> Option<String> {
         .filter(|token| !token.trim().is_empty())
 }
 
+fn restricted_device_policy_path(path: &str) -> bool {
+    matches!(path, "/api/policy/devices" | "/api/policy/private-network")
+}
+
 fn should_apply_cors(admin_path: &str) -> bool {
-    !matches!(admin_path, "/share-env/exit" | "/api/policy/devices")
+    admin_path != "/share-env/exit" && !restricted_device_policy_path(admin_path)
 }
 
 fn apply_local_devices_cors<B>(
@@ -237,7 +241,7 @@ impl AdminRouter {
             let mut resp = cors_preflight();
             if admin_path == "/api/rules/share-env/exit" {
                 apply_share_env_exit_cors(&mut resp, origin.as_deref());
-            } else if admin_path == "/api/policy/devices" {
+            } else if restricted_device_policy_path(&admin_path) {
                 apply_local_devices_cors(&mut resp, &req, origin.as_deref(), peer_addr);
             } else if should_apply_cors(&admin_path) {
                 apply_cors_headers(&mut resp, origin.as_deref());
@@ -245,7 +249,7 @@ impl AdminRouter {
             return resp;
         }
 
-        let devices_cors_allowed = admin_path == "/api/policy/devices"
+        let devices_cors_allowed = restricted_device_policy_path(&admin_path)
             && is_local_admin(&req, peer_addr)
             && origin.as_deref().is_some_and(|origin_val| {
                 req.headers()
@@ -377,7 +381,7 @@ impl AdminRouter {
             handle_breakpoint(req, state, push_manager.clone(), path).await
         } else if path.starts_with("/api/capture") {
             handle_capture(req, state, push_manager.clone(), path).await
-        } else if path == "/api/policy/devices" {
+        } else if restricted_device_policy_path(path) {
             let allowed = if is_local_admin(&req, peer_addr) {
                 crate::policy::devices::local_request(&req)
             } else {
@@ -386,7 +390,12 @@ impl AdminRouter {
             if !allowed {
                 return error_response(StatusCode::FORBIDDEN, "Forbidden device account request");
             }
-            crate::policy::devices::handle(req, state.policies.clone()).await
+            if path == "/api/policy/private-network" {
+                crate::policy::devices::handle_private_network_policy(req, state.policies.clone())
+                    .await
+            } else {
+                crate::policy::devices::handle(req, state.policies.clone()).await
+            }
         } else if path == "/api/policy" || path.starts_with("/api/policy/") {
             crate::policy::handle(req, state, path).await
         } else if path.starts_with("/api/rules") {

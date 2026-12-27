@@ -44,6 +44,7 @@ describe("policy editor", () => {
 import {
   changeDevice,
   exportDevice,
+  exportMixedDevice,
   profileFile,
   suggestedDeviceHosts,
 } from "./policy";
@@ -77,6 +78,10 @@ it("exports only the selected account by POST and preserves the binary profile",
     revision: 4,
     id: "abc",
     host: "vpn.example.org",
+  });
+  exportMixedDevice(4, "abc", "wg-abc", "vpn.example.org");
+  expect(post).toHaveBeenCalledWith("/policy/devices", {
+    action: "export_mixed", revision: 4, id: "abc", private_id: "wg-abc", host: "vpn.example.org",
   });
   const profile = { config: { outbounds: [] }, bpf: "AwH/", frames: [] };
   expect(

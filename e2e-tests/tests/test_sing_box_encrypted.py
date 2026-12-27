@@ -86,6 +86,29 @@ def running(directory, command, port, **variables):
                     proc.wait()
 
 
+@contextmanager
+def running_profile(directory, command, port, protocol):
+    """A single fresh-process recovery for the pinned SS 2022 client race.
+
+    sing-box 1.14.11 uses sing-shadowsocks2 5a07ac6276e6:
+    shadowaead_2022/method.go assigns requestSalt after Conn.Write, while
+    concurrent Read may already check the authenticated response. Retain
+    the first-attempt symptom in CI logs and require an actual successful
+    second startup. Never retry ordinary startup failures or data probes.
+    """
+    with ExitStack() as stack:
+        for attempt in range(2):
+            try:
+                log = stack.enter_context(running(directory, command, port))
+            except RuntimeError as exc:
+                if protocol != "ss" or attempt != 0 or "bad request salt" not in str(exc):
+                    raise
+                print("WARN sing-box SS2022 first profile startup: bad request salt; retrying once with a fresh client process", flush=True)
+                continue
+            break
+        yield log
+
+
 def bifrost(directory, binary, port, *args, log_level="info", **env):
     command = [
         binary, "--log-level", log_level, "--log-output", "console,file", "start", "--port", str(port), "--host", HOST, "--access-mode", "local_only",

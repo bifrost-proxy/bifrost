@@ -772,6 +772,10 @@ impl ProxyServer {
         if let Some(cm) = &admin_state.config_manager {
             crate::proxy::encrypted::tunnels::quic_client::register_config_manager(cm);
         }
+        self.dns_resolver = Arc::new(
+            DnsResolver::new(self.config.verbose_logging)
+                .with_private_policies(admin_state.policies.clone()),
+        );
         self.admin_state = Some(Arc::new(admin_state));
         self
     }
@@ -781,6 +785,10 @@ impl ProxyServer {
         if let Some(cm) = &admin_state.config_manager {
             crate::proxy::encrypted::tunnels::quic_client::register_config_manager(cm);
         }
+        self.dns_resolver = Arc::new(
+            DnsResolver::new(self.config.verbose_logging)
+                .with_private_policies(admin_state.policies.clone()),
+        );
         self.admin_state = Some(admin_state);
         self
     }

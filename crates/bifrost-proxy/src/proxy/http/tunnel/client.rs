@@ -42,6 +42,7 @@ struct ClientCacheKey {
     // Pooled socket drivers run on the runtime that established them. Sharing
     // them with another runtime can stall when their owning runtime stops polling.
     runtime_id: tokio::runtime::Id,
+    private_reserved: bool,
     unsafe_ssl: bool,
     dns_servers: Vec<String>,
     pool_partition: String,
@@ -72,6 +73,7 @@ struct UpstreamConcurrencyKey {
 pub(super) struct ProxyDnsResolver {
     dns_servers: Arc<Vec<String>>,
     resolver: Arc<DnsResolver>,
+    private_reserved: bool,
 }
 
 type ResolveAddrs = std::vec::IntoIter<SocketAddr>;
@@ -242,10 +244,11 @@ where
 }
 
 impl ProxyDnsResolver {
-    fn new(dns_servers: Vec<String>) -> Self {
+    fn new(dns_servers: Vec<String>, private_reserved: bool) -> Self {
         Self {
             dns_servers: Arc::new(dns_servers),
-            resolver: Arc::new(DnsResolver::new(false)),
+            resolver: Arc::new(DnsResolver::new(false).with_private_reservation(private_reserved)),
+            private_reserved,
         }
     }
 }
@@ -263,11 +266,12 @@ impl Service<Name> for ProxyDnsResolver {
         let dns_servers = Arc::clone(&self.dns_servers);
         let resolver = Arc::clone(&self.resolver);
         let host = name.as_str().to_string();
+        let private_reserved = self.private_reserved;
 
         Box::pin(async move {
             if dns_servers.is_empty() {
                 let addrs: Vec<SocketAddr> =
-                    tokio::net::lookup_host((host.as_str(), 0)).await?.collect();
+                    crate::dns::guarded_os_addrs(private_reserved, &host, 0).await?;
                 return Ok(addrs.into_iter());
             }
 
@@ -341,6 +345,7 @@ fn build_https_client(
     unsafe_ssl: bool,
     dns_servers: &[String],
     protocol: ClientProtocolPreference,
+    private_reserved: bool,
 ) -> HttpsPooledClient {
     ensure_crypto_provider();
 
@@ -355,7 +360,7 @@ fn build_https_client(
             .with_no_client_auth()
     };
 
-    let resolver = ProxyDnsResolver::new(dns_servers.to_vec());
+    let resolver = ProxyDnsResolver::new(dns_servers.to_vec(), private_reserved);
     let mut http_connector = HttpConnector::new_with_resolver(resolver);
     http_connector.enforce_http(false);
     http_connector.set_nodelay(true);
@@ -392,9 +397,11 @@ fn get_https_client(
     dns_servers: &[String],
     pool_partition: &str,
     protocol: ClientProtocolPreference,
+    private_reserved: bool,
 ) -> Arc<HttpsPooledClient> {
     let key = ClientCacheKey {
         runtime_id: tokio::runtime::Handle::current().id(),
+        private_reserved,
         unsafe_ssl,
         dns_servers: dns_servers.to_vec(),
         pool_partition: pool_partition.to_string(),
@@ -411,6 +418,7 @@ fn get_https_client(
         unsafe_ssl,
         &key.dns_servers,
         key.protocol,
+        key.private_reserved,
     ));
     if let Ok(mut clients) = HTTPS_CLIENTS.lock() {
         return clients.insert_or_get(key, client);
@@ -539,6 +547,7 @@ async fn send_pooled_request_with_protocol(
     dns_servers: &[String],
     pool_partition: &str,
     protocol: ClientProtocolPreference,
+    private_reserved: bool,
 ) -> Result<hyper::Response<BoxBody>, ClientError> {
     let network_attempt = begin_network_attempt().await;
     let permit = get_upstream_limiter(unsafe_ssl, dns_servers, pool_partition)
@@ -550,7 +559,13 @@ async fn send_pooled_request_with_protocol(
         .await
         .expect("global upstream limiter should not be closed");
 
-    let client = get_https_client(unsafe_ssl, dns_servers, pool_partition, protocol);
+    let client = get_https_client(
+        unsafe_ssl,
+        dns_servers,
+        pool_partition,
+        protocol,
+        private_reserved,
+    );
     let response = client.request(request).await;
     drop(global_permit);
 
@@ -574,14 +589,22 @@ pub(super) async fn send_pooled_request(
     unsafe_ssl: bool,
     dns_servers: &[String],
     pool_partition: &str,
+    private_reserved: bool,
 ) -> Result<hyper::Response<BoxBody>, ClientError> {
     let protocol = if should_prefer_http1_upstream(unsafe_ssl, dns_servers, pool_partition) {
         ClientProtocolPreference::Http1Only
     } else {
         ClientProtocolPreference::Auto
     };
-    send_pooled_request_with_protocol(request, unsafe_ssl, dns_servers, pool_partition, protocol)
-        .await
+    send_pooled_request_with_protocol(
+        request,
+        unsafe_ssl,
+        dns_servers,
+        pool_partition,
+        protocol,
+        private_reserved,
+    )
+    .await
 }
 
 pub(super) async fn send_pooled_request_http1_only(
@@ -589,6 +612,7 @@ pub(super) async fn send_pooled_request_http1_only(
     unsafe_ssl: bool,
     dns_servers: &[String],
     pool_partition: &str,
+    private_reserved: bool,
 ) -> Result<hyper::Response<BoxBody>, ClientError> {
     send_pooled_request_with_protocol(
         request,
@@ -596,6 +620,7 @@ pub(super) async fn send_pooled_request_http1_only(
         dns_servers,
         pool_partition,
         ClientProtocolPreference::Http1Only,
+        private_reserved,
     )
     .await
 }
@@ -808,7 +833,7 @@ mod tests {
 
     #[tokio::test]
     async fn custom_http_resolver_must_not_use_the_default_on_failure() {
-        let mut configured = ProxyDnsResolver::new(vec!["invalid-resolver".into()]);
+        let mut configured = ProxyDnsResolver::new(vec!["invalid-resolver".into()], false);
         assert!(configured.call("localhost".parse().unwrap()).await.is_err());
     }
 
@@ -820,6 +845,7 @@ mod tests {
         });
         ClientCacheKey {
             runtime_id: TEST_RUNTIME.handle().id(),
+            private_reserved: false,
             unsafe_ssl: false,
             dns_servers: Vec::new(),
             pool_partition: partition.to_string(),
@@ -913,10 +939,15 @@ mod tests {
                         .uri(first_uri)
                         .body(crate::server::full_body(Bytes::new()))
                         .unwrap();
-                    let response =
-                        send_pooled_request_http1_only(request, false, &[], &first_partition)
-                            .await
-                            .unwrap();
+                    let response = send_pooled_request_http1_only(
+                        request,
+                        false,
+                        &[],
+                        &first_partition,
+                        false,
+                    )
+                    .await
+                    .unwrap();
                     assert_eq!(
                         response.into_body().collect().await.unwrap().to_bytes(),
                         "ok"
@@ -945,7 +976,7 @@ mod tests {
                             .body(crate::server::full_body(Bytes::new()))
                             .unwrap();
                         let response =
-                            send_pooled_request_http1_only(request, false, &[], &partition)
+                            send_pooled_request_http1_only(request, false, &[], &partition, false)
                                 .await
                                 .unwrap();
                         assert_eq!(
@@ -1095,6 +1126,7 @@ mod tests {
             false,
             &[],
             ClientProtocolPreference::Auto,
+            false,
         ));
         let body = UpstreamPermitBody::new(
             http_body_util::Empty::<Bytes>::new(),

@@ -17,6 +17,7 @@ import {
   KeyOutlined,
   LinkOutlined,
   RadarChartOutlined,
+  SafetyCertificateOutlined,
 } from "@ant-design/icons";
 import type { Observed, Policy, Snapshot } from "../../api/policy";
 import { protocols } from "../../api/listeners";
@@ -31,8 +32,9 @@ import {
 import AccountPolicies from "./AccountPolicies";
 import Devices from "./Devices";
 import DualTrackPanel from "./DualTrackPanel";
+import PrivateNetwork from "./PrivateNetwork";
 
-export type AccountsSubTab = "credentials" | "bindings" | "evidence";
+export type AccountsSubTab = "credentials" | "bindings" | "evidence" | "private-network";
 
 interface AccountsWorkspaceProps {
   snap: Snapshot;
@@ -187,6 +189,15 @@ export default function AccountsWorkspace({
                 ),
               },
               {
+                value: "private-network",
+                label: (
+                  <Space size={6}>
+                    <SafetyCertificateOutlined />
+                    <span>{t("policy.privateNetwork.title")}</span>
+                  </Space>
+                ),
+              },
+              {
                 value: "evidence",
                 label: (
                   <Space size={6}>
@@ -200,6 +211,7 @@ export default function AccountsWorkspace({
         </div>
 
         <div className="policy-panel-body">
+          {subTab === "private-network" && <PrivateNetwork />}
           {subTab === "credentials" && (
             <Flex vertical gap={16} data-testid="accounts-credentials-panel">
               <Devices

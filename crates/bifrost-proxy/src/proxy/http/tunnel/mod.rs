@@ -107,7 +107,6 @@ use crate::utils::tee::{
     TeeBodyCaptureOptions,
 };
 use crate::utils::throttle::wrap_throttled_body;
-use crate::utils::upstream_stability::connect_tcp;
 use crate::utils::url::apply_url_rules;
 
 fn websocket_handshake_rejection_category(status_code: u16) -> Option<&'static str> {
@@ -557,8 +556,16 @@ pub(super) async fn send_pooled_request(
     unsafe_ssl: bool,
     dns_servers: &[String],
     pool_partition: &str,
+    private_reserved: bool,
 ) -> std::result::Result<Response<BoxBody>, hyper_util::client::legacy::Error> {
-    client::send_pooled_request(request, unsafe_ssl, dns_servers, pool_partition).await
+    client::send_pooled_request(
+        request,
+        unsafe_ssl,
+        dns_servers,
+        pool_partition,
+        private_reserved,
+    )
+    .await
 }
 
 pub(super) async fn send_pooled_request_http1_only(
@@ -566,8 +573,16 @@ pub(super) async fn send_pooled_request_http1_only(
     unsafe_ssl: bool,
     dns_servers: &[String],
     pool_partition: &str,
+    private_reserved: bool,
 ) -> std::result::Result<Response<BoxBody>, hyper_util::client::legacy::Error> {
-    client::send_pooled_request_http1_only(request, unsafe_ssl, dns_servers, pool_partition).await
+    client::send_pooled_request_http1_only(
+        request,
+        unsafe_ssl,
+        dns_servers,
+        pool_partition,
+        private_reserved,
+    )
+    .await
 }
 
 #[derive(Clone)]
@@ -823,6 +838,10 @@ pub(crate) async fn handle_connect_with_process_state(
 
     let host = authority.host().to_string();
     let port = authority.port_u16().unwrap_or(443);
+    let private_reserved =
+        crate::dns::private_reserved(admin_state.as_deref()) || rules.private_network_reserved();
+    crate::dns::guard_host(private_reserved, &host)
+        .map_err(|e| BifrostError::Network(e.to_string()))?;
 
     if verbose_logging {
         debug!(
@@ -1147,6 +1166,8 @@ pub(crate) async fn handle_connect_with_process_state(
         (host.clone(), port)
     };
 
+    crate::dns::guard_host(private_reserved, &target_host)
+        .map_err(|e| BifrostError::Network(e.to_string()))?;
     let upstream_proxy_rule = if should_use_connect_upstream_proxy(&resolved_rules) {
         resolved_rules.proxy.clone()
     } else {
@@ -1698,14 +1719,17 @@ where
         );
     }
 
-    let target_stream = connect_tcp(format!("{}:{}", original_host, original_port))
-        .await
-        .map_err(|e| {
-            BifrostError::Network(format!(
-                "Failed to connect raw TLS upstream {}:{}: {}",
-                original_host, original_port, e
-            ))
-        })?;
+    let dns = crate::dns::private_reserved(admin_state.as_deref())
+        .then(|| DnsResolver::new(false).with_private_reservation(true));
+    let target_stream =
+        crate::dns::connect_direct(&original_host, original_port, dns.as_ref(), &[])
+            .await
+            .map_err(|e| {
+                BifrostError::Network(format!(
+                    "Failed to connect raw TLS upstream {}:{}: {}",
+                    original_host, original_port, e
+                ))
+            })?;
     if let Err(err) = target_stream.set_nodelay(true) {
         debug!(
             "[{}] Failed to set TCP_NODELAY on raw TLS upstream {}:{}: {}",
@@ -2179,6 +2203,11 @@ pub(crate) async fn handle_decoded_request(
         .unwrap_or_else(|| "/".to_string());
     let query_string = uri.query().map(|q| format!("?{}", q)).unwrap_or_default();
 
+    let private_reserved =
+        crate::dns::private_reserved(admin_state.as_deref()) || rules.private_network_reserved();
+    if crate::dns::guard_host(private_reserved, original_host).is_err() {
+        return Ok(Response::builder().status(403).body(empty_body()).unwrap());
+    }
     let mut original_uri = tls_request_url("https", original_host, original_port, &path);
     match handle_intercepted_rule_share_query(
         &mut req,
@@ -3597,6 +3626,15 @@ pub(crate) async fn handle_decoded_request(
         };
 
     let (mut upstream_parts, upstream_body) = outgoing_req.into_parts();
+    if crate::dns::guard_host(
+        private_reserved,
+        upstream_uri.host().unwrap_or(&actual_target_host),
+    )
+    .is_err()
+        || crate::dns::guard_host(private_reserved, &actual_target_host).is_err()
+    {
+        return Ok(Response::builder().status(403).body(empty_body()).unwrap());
+    }
     upstream_parts.uri = upstream_uri.clone();
     if !breakpoint_host_override {
         upstream_parts.headers.remove(hyper::header::HOST);
@@ -3623,7 +3661,8 @@ pub(crate) async fn handle_decoded_request(
         super::headers_to_pairs(&upstream_parts.headers);
 
     #[cfg(feature = "http3")]
-    let h3_dns_resolver = DnsResolver::new(verbose_logging);
+    let h3_dns_resolver =
+        DnsResolver::new(verbose_logging).with_private_reservation(private_reserved);
 
     #[cfg(feature = "http3")]
     let should_try_http3_upstream = !actual_use_http
@@ -3737,6 +3776,7 @@ pub(crate) async fn handle_decoded_request(
             upstream_unsafe_ssl,
             &resolved_rules.dns_servers,
             &pool_partition,
+            private_reserved,
         )
         .await
         {
@@ -3775,6 +3815,7 @@ pub(crate) async fn handle_decoded_request(
                         upstream_unsafe_ssl,
                         &resolved_rules.dns_servers,
                         &pool_partition,
+                        private_reserved,
                     )
                     .await
                     {
@@ -3825,6 +3866,7 @@ pub(crate) async fn handle_decoded_request(
             upstream_unsafe_ssl,
             &resolved_rules.dns_servers,
             &pool_partition,
+            private_reserved,
         )
         .await
         {
@@ -3863,6 +3905,7 @@ pub(crate) async fn handle_decoded_request(
                         upstream_unsafe_ssl,
                         &resolved_rules.dns_servers,
                         &pool_partition,
+                        private_reserved,
                     )
                     .await
                     {
@@ -3993,6 +4036,7 @@ pub(crate) async fn handle_decoded_request(
                         upstream_unsafe_ssl,
                         &resolved_rules.dns_servers,
                         &pool_partition,
+                        private_reserved,
                     )
                     .await
                     {
@@ -4054,6 +4098,7 @@ pub(crate) async fn handle_decoded_request(
                 upstream_unsafe_ssl,
                 &resolved_rules.dns_servers,
                 &pool_partition,
+                private_reserved,
             )
             .await
             {
@@ -5939,7 +5984,15 @@ async fn handle_intercepted_websocket(
     apply_websocket_request_header_rules(req.headers_mut(), &resolved_rules);
 
     let connect_start = Instant::now();
-    let dns = (!resolved_rules.dns_servers.is_empty()).then(|| DnsResolver::new(verbose_logging));
+    let private_reserved =
+        crate::dns::private_reserved(admin_state.as_deref()) || rules.private_network_reserved();
+    if crate::dns::guard_host(private_reserved, original_host).is_err()
+        || crate::dns::guard_host(private_reserved, &target_host).is_err()
+    {
+        return Ok(Response::builder().status(403).body(empty_body()).unwrap());
+    }
+    let dns = (private_reserved || !resolved_rules.dns_servers.is_empty())
+        .then(|| DnsResolver::new(verbose_logging).with_private_reservation(private_reserved));
     let target_stream = match super::handler::connect_websocket_target(
         &resolved_rules,
         &target_host,
@@ -10376,7 +10429,7 @@ mod coverage_boost_v3 {
             .body(full_body(Bytes::new()))
             .unwrap();
 
-        let resp = send_pooled_request(req, false, &[], "partition-basic")
+        let resp = send_pooled_request(req, false, &[], "partition-basic", false)
             .await
             .expect("send_pooled_request should succeed");
         let (parts, body) = resp.into_parts();
@@ -10402,7 +10455,7 @@ mod coverage_boost_v3 {
             .body(full_body(Bytes::new()))
             .unwrap();
 
-        let resp = send_pooled_request_http1_only(req, false, &[], "partition-http1")
+        let resp = send_pooled_request_http1_only(req, false, &[], "partition-http1", false)
             .await
             .expect("http1_only request should succeed");
         let bytes = resp.into_body().collect().await.unwrap().to_bytes();

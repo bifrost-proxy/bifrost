@@ -8,6 +8,7 @@ import type { Accounts, Profile } from "../../api/policy";
 const devicesMock = vi.fn<() => Promise<Accounts>>();
 const changeDeviceMock = vi.fn();
 const exportDeviceMock = vi.fn();
+const exportMixedDeviceMock = vi.fn();
 
 vi.mock("../../api/policy", async () => {
   const actual = await vi.importActual<typeof import("../../api/policy")>(
@@ -18,6 +19,7 @@ vi.mock("../../api/policy", async () => {
     devices: () => devicesMock(),
     changeDevice: (...args: unknown[]) => changeDeviceMock(...args),
     exportDevice: (...args: unknown[]) => exportDeviceMock(...args),
+    exportMixedDevice: (...args: unknown[]) => exportMixedDeviceMock(...args),
   };
 });
 
@@ -207,6 +209,61 @@ describe.each(["light", "dark"] as const)("Policy Devices (%s)", (appearance) =>
       "Server address cannot use .local, .invalid, or localhost",
     );
     expect(document.body.textContent).not.toContain("Download .bpf");
+  });
+
+  it("offers a private WireGuard endpoint in a mixed HY2 profile without TUIC", async () => {
+    const proxy = { ...baseAccounts.rows[0], protocol: "hysteria2" };
+    const privateDevice = {
+      ...baseAccounts.rows[0],
+      id: "edef7dc7-8da7-446a-9a85-85c46c6fdcb1",
+      protocol: "wireguard",
+      name: "Private Mac",
+      private_ip: "10.77.0.4",
+      available: false,
+      private_endpoint_available: true,
+    };
+    devicesMock.mockResolvedValue({
+      ...baseAccounts,
+      private_ha_mode: true,
+      listeners: [
+        { protocol: "hysteria2", host: "192.168.8.48", port: 8445, supported: true },
+        { protocol: "wireguard", host: "192.168.8.48", port: 51820, supported: true, private_network: true },
+      ],
+      rows: [proxy, privateDevice],
+    });
+    exportDeviceMock.mockResolvedValue(sampleProfile);
+    exportMixedDeviceMock.mockResolvedValue(sampleProfile);
+    await renderDevices();
+    const qrButtons = Array.from(document.querySelectorAll<HTMLButtonElement>("button")).filter(
+      (button) => button.textContent?.includes("QR & files"),
+    );
+    expect(qrButtons).toHaveLength(2);
+    expect(qrButtons[1].disabled).toBe(true);
+    await act(async () => qrButtons[0].click());
+    await flush();
+
+    const input = document.querySelector<HTMLElement>('[aria-label="Private network account"]');
+    expect(input).toBeTruthy();
+    await act(async () => {
+      input!.focus();
+      input!.dispatchEvent(new KeyboardEvent("keydown", {
+        key: "ArrowDown", code: "ArrowDown", keyCode: 40, bubbles: true,
+      }));
+    });
+    await flush();
+    const option = Array.from(document.querySelectorAll<HTMLElement>("[role=option], .ant-select-item-option-content")).find(
+      (item) => item.textContent?.includes("Private Mac") && item.getAttribute("aria-hidden") !== "true",
+    );
+    expect(option).toBeTruthy();
+    await act(async () => option!.click());
+    await flush();
+    const generate = Array.from(document.querySelectorAll<HTMLButtonElement>("button")).find(
+      (button) => button.textContent?.includes("Generate profile"),
+    );
+    await act(async () => generate!.click());
+    await flush();
+    expect(exportMixedDeviceMock).toHaveBeenCalledWith(1, proxy.id, privateDevice.id, "192.168.8.48");
+    expect(document.body.textContent).toContain("Download .bpf");
   });
 
   it("does not auto-export when no default host or LAN IP is available", async () => {

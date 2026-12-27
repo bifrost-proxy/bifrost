@@ -289,6 +289,9 @@ impl ExtraListeners {
             "BIFROST_HYSTERIA2_LISTEN",
             "BIFROST_TUIC_LISTEN",
             "BIFROST_WIREGUARD_LISTEN",
+            "BIFROST_PRIVATE_NETWORK_HA_CONFIG",
+            "BIFROST_PRIVATE_NETWORK_HA_SNAPSHOT_EXPORT",
+            "BIFROST_PRIVATE_NETWORK_HA_READY_LISTEN",
         ]
         .iter()
         .chain(admin_https::SETTINGS.iter())
@@ -315,6 +318,16 @@ impl ExtraListeners {
         quic_tuning: bifrost_storage::VpnQuic,
         read: impl Fn(&str) -> Option<String>,
     ) -> Result<Self> {
+        let ha = read("BIFROST_PRIVATE_NETWORK_HA_CONFIG").is_some();
+        let auxiliary = read("BIFROST_PRIVATE_NETWORK_HA_SNAPSHOT_EXPORT").is_some()
+            || read("BIFROST_PRIVATE_NETWORK_HA_READY_LISTEN").is_some();
+        if (ha
+            && (read("BIFROST_WIREGUARD_LISTEN").is_none()
+                || read("BIFROST_WIREGUARD_PRIVATE_NETWORK_ACL").is_none()))
+            || (auxiliary && !ha)
+        {
+            return Err(BifrostError::Config("Private network HA requires an explicit WireGuard listener, private ACL and HA config".into()));
+        }
         let address = |key: &str| -> Result<Option<SocketAddr>> {
             read(key)
                 .map(|value| {
@@ -505,11 +518,21 @@ impl ExtraListeners {
                 })
             })
         };
+        let private_network = self
+            .wireguard
+            .as_ref()
+            .and_then(|listener| listener.private_network());
+        if let Some(network) = &private_network {
+            // Seeds only if absent. Disabled never-enabled listener remains
+            // ordinary; once enabled/bound, namespace reservation is sticky.
+            network.initialize(&policies)?;
+        }
         let routes = |port| Routes {
             inspection: inspector(port),
             rules: server.rules.clone(),
             dns: server.dns_resolver.clone(),
             policies: policies.clone(),
+            private_network: private_network.clone(),
         };
         for q in self.quic {
             let context = routes(q.endpoint.local_addr()?.port());
@@ -522,6 +545,7 @@ impl ExtraListeners {
         }
         if let Some(ss) = self.shadowsocks {
             let policies = policies.clone();
+            let private_network = private_network.clone();
             register("ss", ss.local_addr()?);
             let inspect = inspector(ss.port()?);
             tasks.push(
@@ -532,6 +556,7 @@ impl ExtraListeners {
                             server.dns_resolver.clone(),
                             policies,
                             inspect,
+                            private_network,
                         )
                         .serve()
                         .await?)
@@ -556,6 +581,7 @@ impl ExtraListeners {
                         policies,
                         server.rules.clone(),
                         server.dns_resolver.clone(),
+                        private_network,
                     )
                     .await?)
                 })

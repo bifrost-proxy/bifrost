@@ -43,7 +43,10 @@ use tokio::{
     time::{sleep, timeout},
 };
 
-use super::routing::{self, DatagramRouter};
+use super::{
+    routing::{self, DatagramRouter},
+    tunnels::wireguard::{bridge::BridgeContext, private_network::Network},
+};
 
 // The encrypted writer retains an unfinished frame after Poll::Pending.
 // Hyper can append more bytes before retrying. Accept exactly the original
@@ -360,6 +363,7 @@ fn decode(
 pub(crate) struct Listener {
     inspection: Option<Arc<super::inspect::Inspector>>,
     policies: Arc<bifrost_admin::policy::Center>,
+    private_network: Option<Arc<Network>>,
     tcp: TcpListener,
     udp: UdpSocket,
     context: SharedContext,
@@ -408,6 +412,7 @@ pub(crate) async fn bind(
     Ok(Listener {
         inspection: None,
         policies: Default::default(),
+        private_network: None,
         tcp,
         udp,
         context: context(ServerType::Server),
@@ -459,8 +464,10 @@ impl Listener {
         dns: Arc<crate::dns::DnsResolver>,
         policies: Arc<bifrost_admin::policy::Center>,
         inspection: Option<Arc<super::inspect::Inspector>>,
+        private_network: Option<Arc<Network>>,
     ) -> Self {
         self.inspection = inspection;
+        self.private_network = private_network;
         self.policies = policies;
         self.dns = dns;
         self.rules = rules;
@@ -543,8 +550,11 @@ impl Listener {
                         replies.retain(|_, state| Arc::strong_count(state) > 1);
                         let state = replies.entry(session).or_default().clone();
                         let Some(account)=active.account(control.user.as_deref().map_or("",ServerUser::name)).ok().cloned() else{continue};
+                        // Capture the canonical identity only from the authenticated
+                        // AEAD account generation for this new UDP association.
+                        let bridge=BridgeContext::capture(server.private_network.as_ref(), &server.policies, "ss", &account);
                         let worker=server.clone();
-                        tasks.spawn(async move{super::device::run(&account,worker.relay_udp(peer,dst,control,state,rx,account.connect(peer))).await});
+                        tasks.spawn(async move{super::device::run(&account,worker.relay_udp(peer,dst,control,state,rx,account.connect(peer),bridge)).await});
                     }
                 }
                 Some(result) = tasks.join_next(), if !tasks.is_empty() => {
@@ -586,6 +596,10 @@ impl Listener {
             ""
         };
         let account = active.account(name)?;
+        // The user key came from the successfully authenticated SS handshake.
+        // Never infer a canonical private identity from the destination or name.
+        let bridge =
+            BridgeContext::capture(self.private_network.as_ref(), &self.policies, "ss", account);
         super::device::run(account, async {
             let mut inbound = super::device::Meter(inbound, account.connect(client));
             if super::device::feed(&dst) {
@@ -602,6 +616,19 @@ impl Listener {
             }
             let rules = routing::scoped(self.rules.clone(), self.policies.clone(), "ss", name);
             let peer = super::inspect::peer(&self.inspection, &rules, "ss", name, client);
+            if rules.private_network_reserved() && routing::is_private_overlay_host(&dst.host()) {
+                let bridge = bridge.as_ref().ok_or(io::ErrorKind::PermissionDenied)?;
+                let outbound = bridge.connect_tcp(&dst).await.map_err(|_| io::ErrorKind::PermissionDenied)?;
+                let permit = outbound.permit_token();
+                let mut inbound = super::private_reply_io::GuardedIo::new(inbound, permit.clone());
+                let mut outbound = super::meter::Stream::new(outbound, peer.as_ref(), &dst.host(), dst.port());
+                let (sent, received) = tokio::select! { biased;
+                    _ = permit.revoked() => return Err(io::ErrorKind::PermissionDenied.into()),
+                    result = copy_encrypted_bidirectional(self.config.method(), &mut inbound, &mut outbound) => result?,
+                };
+                tracing::debug!(protocol = "shadowsocks", uploaded = sent, downloaded = received, "private encrypted relay finished");
+                return Ok(());
+            }
             let (mut outbound, prefix) = match routing::connect(
                 &mut inbound,
                 rules.as_ref(),
@@ -633,6 +660,7 @@ impl Listener {
         .await
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn relay_udp(
         self: Arc<Self>,
         peer: SocketAddr,
@@ -641,6 +669,7 @@ impl Listener {
         replies: Arc<UdpReplies>,
         mut rx: mpsc::Receiver<Vec<u8>>,
         meter: bifrost_admin::policy::devices::Connection,
+        bridge: Option<BridgeContext>,
     ) -> io::Result<()> {
         let mut direct: Option<(Address, UdpSocket, Option<bifrost_admin::usage::Meter>)> = None;
 
@@ -657,20 +686,45 @@ impl Listener {
             control.user.as_deref().map_or("", ServerUser::name),
         );
         let who = control.user.as_deref().map_or("", ServerUser::name);
-        let mut router = DatagramRouter::new().with_peer(super::inspect::peer(
-            &self.inspection,
-            &rules,
-            "ss",
-            who,
-            peer,
-        ));
+        let inspect = super::inspect::peer(&self.inspection, &rules, "ss", who, peer);
+        let mut private =
+            if rules.private_network_reserved() && routing::is_private_overlay_host(&dst.host()) {
+                let bridge = bridge.as_ref().ok_or(io::ErrorKind::PermissionDenied)?;
+                let association = bridge
+                    .open_udp(&dst)
+                    .map_err(|_| io::ErrorKind::PermissionDenied)?;
+                let usage = inspect.as_ref().map(|p| {
+                    p.flow(
+                        &dst.host(),
+                        bifrost_admin::usage::Transport::Udp(dst.port()),
+                    )
+                });
+                Some((association, usage))
+            } else {
+                None
+            };
+        let mut router = DatagramRouter::new().with_peer(inspect);
         control.server_session_id = replies.session_id;
         let mut buf = vec![0; MAXIMUM_UDP_PAYLOAD_SIZE];
         let mut reply = BytesMut::new();
         loop {
             let (address, data) = tokio::select! {
-                Some(payload) = rx.recv() => {
+                payload = rx.recv() => {
+                    let Some(payload) = payload else { return Ok(()) };
                     meter.record(payload.len() as u64,0);
+                    if let Some((association, usage)) = &private {
+                        if !association.permitted() { return Err(io::ErrorKind::PermissionDenied.into()); }
+                        let n = payload.len();
+                        if association.send(payload) {
+                            if let Some(m) = usage { m.add(n as u64, 0); }
+                        }
+                        continue;
+                    }
+                    // If reservation became active after this ordinary association
+                    // was created, do not convert it or fall back to OS sockets.
+                    if rules.private_network_reserved() && routing::is_private_overlay_host(&dst.host()) {
+                        return Err(io::ErrorKind::PermissionDenied.into());
+                    }
                     let Some((target, held)) = router.direct(rules.as_ref(), &self.dns, peer, dst.clone(), &payload).await? else { continue; };
                     if direct.as_ref().is_none_or(|(previous, ..)| *previous != target) {
                         let socket = connected_udp((target.host(), target.port())).await?;
@@ -686,6 +740,16 @@ impl Listener {
                 }
                 Some(packet) = router.replies.recv() => packet,
                 packet = async {
+                    match private.as_mut() {
+                        Some((association, usage)) => {
+                            let data = association.recv().await.ok_or(io::ErrorKind::PermissionDenied)?;
+                            if let Some(m) = usage { m.add(0, data.len() as u64); }
+                            Ok::<_, io::Error>((dst.clone(), data))
+                        }
+                        None => std::future::pending().await,
+                    }
+                } => packet?,
+                packet = async {
                     match &direct {
                         Some((_, socket,meter)) => {
                             let n = socket.recv(&mut buf).await?;
@@ -697,6 +761,17 @@ impl Listener {
                 } => packet?,
                 _ = sleep(UDP_IDLE) => return Ok(()),
             };
+            // The association permit includes the destination generation. A
+            // revoked payload must not leave this encrypted ingress boundary.
+            let private_permit = private
+                .as_ref()
+                .map(|(association, _)| association.permit_token());
+            if private_permit
+                .as_ref()
+                .is_some_and(|permit| !permit.permitted())
+            {
+                return Err(io::ErrorKind::PermissionDenied.into());
+            }
             reply.clear();
             control.packet_id = replies.next_packet.fetch_add(1, Ordering::Relaxed);
             encrypt_server_payload(
@@ -708,7 +783,24 @@ impl Listener {
                 &data,
                 &mut reply,
             );
-            self.udp.send_to(&reply, peer).await?;
+            if let Some(permit) = private_permit {
+                match permit.with_delivery(|| self.udp.try_send_to(&reply, peer)) {
+                    None => return Err(io::ErrorKind::PermissionDenied.into()),
+                    Some(Ok(_)) => {}
+                    Some(Err(err)) if err.kind() == io::ErrorKind::WouldBlock => continue,
+                    Some(Err(err)) => return Err(err),
+                }
+            } else {
+                // Reservation can be latched by a WireGuard listener between
+                // adjacent datagrams; reject a stale ordinary private path.
+                if rules.private_network_reserved()
+                    && (routing::is_private_overlay_host(&dst.host())
+                        || routing::is_private_overlay_host(&address.host()))
+                {
+                    return Err(io::ErrorKind::PermissionDenied.into());
+                }
+                self.udp.send_to(&reply, peer).await?;
+            }
             meter.record(0, data.len() as u64);
         }
     }
@@ -724,6 +816,70 @@ mod tests {
     const KEY_128: &str = "AAECAwQFBgcICQoLDA0ODw==";
     const KEY_256: &str = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=";
     const LOCAL: &str = "127.0.0.1:0";
+
+    #[tokio::test]
+    async fn unbound_private_tcp_and_udp_are_denied_before_ordinary_routing() -> io::Result<()> {
+        let policies = Arc::new(bifrost_admin::policy::Center::default());
+        policies.devices.attach(
+            "wireguard",
+            12345,
+            bifrost_admin::policy::devices::Endpoint::Wireguard {
+                public_key: "fixture".into(),
+                reserved: vec![],
+                private_network: true,
+            },
+            vec![],
+        );
+        let server = Arc::new(
+            bind(LOCAL.parse().unwrap(), "aes-128-gcm", "test", &[])
+                .await?
+                .with_rules(
+                    Arc::new(crate::server::NoOpRulesResolver),
+                    Arc::new(crate::dns::DnsResolver::new(false)),
+                    policies,
+                    None,
+                    None,
+                ),
+        );
+        server.attach()?;
+        let snapshot = server.snapshot()?;
+        // Even a successfully authenticated legacy single-key Shadowsocks
+        // client has no managed private identity. Literal and private names
+        // must produce generic rejection rather than an ordinary dial.
+        for host in ["10.77.0.2", "private-peer.bifrost.internal"] {
+            let outbound = TcpStream::connect(server.tcp.local_addr()?).await?;
+            let (inbound, peer) = server.tcp.accept().await?;
+            let mut proxy = client(outbound, "aes-128-gcm", "test", host, 7455).await?;
+            proxy.write_all(b"cannot route").await?;
+            assert_eq!(
+                timeout(
+                    CONNECT_TIMEOUT,
+                    server.clone().relay_tcp(inbound, snapshot.clone())
+                )
+                .await?
+                .unwrap_err()
+                .kind(),
+                io::ErrorKind::PermissionDenied
+            );
+            let (tx, rx) = mpsc::channel(1);
+            tx.send(b"cannot route".to_vec()).await.unwrap();
+            let account = snapshot.account("")?;
+            let result = server
+                .clone()
+                .relay_udp(
+                    peer,
+                    target(host, 7455)?,
+                    UdpSocketControlData::default(),
+                    Arc::new(UdpReplies::default()),
+                    rx,
+                    account.connect(peer),
+                    None,
+                )
+                .await;
+            assert_eq!(result.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+        }
+        Ok(())
+    }
 
     #[tokio::test]
     async fn response_must_echo_the_request_salt() -> io::Result<()> {

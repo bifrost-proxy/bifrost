@@ -376,6 +376,12 @@ async fn session(
             bifrost_admin::policy::TuicRuleFeed::for_protocol(routes.policies, "wireguard", &user);
         return super::super::device::run(&account, serve_rules(c, feed)).await;
     }
+    ctx.private_bridge = super::wireguard::bridge::BridgeContext::capture(
+        routes.private_network.as_ref(),
+        &routes.policies,
+        auth.protocol(),
+        &account,
+    );
     probe.authenticated(&user, &mut ctx);
     let meter = account.connect(c.remote_address());
     let mut tick = tokio::time::interval(std::time::Duration::from_secs(SAMPLE_INTERVAL_SECS));
@@ -433,7 +439,8 @@ async fn session(
                 (bytes::Bytes::from(data), true)
             }
             data = c.read_datagram() => (data?, false),
-            Some(((id, reliable), (addr, payload))) = flows.rx.recv() => {
+            Some(((id, reliable), (addr, payload, permit))) = flows.rx.recv() => {
+                if permit.as_ref().is_some_and(|permit| !permit.permitted()) { continue; }
                 let payload_len = payload.len() as u64;
                 seq = seq.wrapping_add(1);
                 let size = if reliable { MAX_FRAME } else { c.max_datagram_size().unwrap_or_default() };
@@ -445,8 +452,15 @@ async fn session(
                 };
                 let mut sent_any = false;
                 for pkt in packets {
+                    if permit.as_ref().is_some_and(|permit| !permit.permitted()) { break; }
                     if !reliable {
-                        if let Err(err) = c.send_datagram(pkt.into()) {
+                        let result = if let Some(permit) = &permit {
+                            let Some(result) = permit.with_delivery(|| c.send_datagram(pkt.into())) else { break };
+                            result
+                        } else {
+                            c.send_datagram(pkt.into())
+                        };
+                        if let Err(err) = result {
                             if let Some(h) = &metrics {
                                 h.record_datagram_drop();
                             }
@@ -455,7 +469,7 @@ async fn session(
                             sent_any = true;
                         }
                     } else if streams.len() < MAX_FLOWS {
-                        streams.spawn(send_uni(c.clone(), pkt));
+                        streams.spawn(send_uni(c.clone(), pkt, permit.clone()));
                         sent_any = true;
                     } else if let Some(h) = &metrics {
                         h.record_udp_queue_overflow();
@@ -493,10 +507,48 @@ async fn session(
         }
     }
 }
-async fn send_uni(c: Connection, pkt: Vec<u8>) -> io::Result<()> {
+async fn send_uni(
+    c: Connection,
+    pkt: Vec<u8>,
+    permit: Option<super::wireguard::bridge::BridgePermit>,
+) -> io::Result<()> {
     timeout(HANDSHAKE, async {
-        let mut out = c.open_uni().await?;
-        out.write_all(&pkt).await?;
+        let mut out = if let Some(permit) = &permit {
+            if !permit.permitted() {
+                return Err(io::ErrorKind::PermissionDenied.into());
+            }
+            tokio::select! {
+                biased;
+                _ = permit.revoked() => return Err(io::ErrorKind::PermissionDenied.into()),
+                stream = c.open_uni() => stream?,
+            }
+        } else {
+            c.open_uni().await?
+        };
+        if let Some(permit) = &permit {
+            if !permit.permitted() {
+                let _ = out.reset(0u32.into());
+                return Err(io::ErrorKind::PermissionDenied.into());
+            }
+            let mut out = ResetOnDropSend::new(out);
+            let result = {
+                use tokio::io::AsyncWriteExt;
+                let mut guarded =
+                    super::super::private_reply_io::GuardedIo::new(&mut out, permit.clone());
+                tokio::select! {
+                    biased;
+                    _ = permit.revoked() => Err(io::ErrorKind::PermissionDenied.into()),
+                    result = guarded.write_all(&pkt) => result,
+                }
+            };
+            result?;
+            return match permit.with_delivery(|| out.finish()) {
+                Some(result) => result,
+                None => Err(io::ErrorKind::PermissionDenied.into()),
+            };
+        } else {
+            out.write_all(&pkt).await?;
+        }
         out.finish().map_err(io::Error::other)
     })
     .await?
@@ -510,8 +562,67 @@ async fn tcp(
     metrics: Option<QuicConnectionHandle>,
 ) -> io::Result<()> {
     let dest = timeout(HANDSHAKE, packet::connect(&mut recv, hy)).await??;
-    let stream = tokio::io::join(recv, send);
-    ctx.tcp_metered(stream, dest, hy, metrics).await
+    if ctx.rules.private_network_reserved()
+        && super::super::routing::is_private_overlay_host(&dest.host())
+    {
+        let stream = tokio::io::join(recv, ResetOnDropSend::new(send));
+        ctx.tcp_metered(stream, dest, hy, metrics).await
+    } else {
+        let stream = tokio::io::join(recv, send);
+        ctx.tcp_metered(stream, dest, hy, metrics).await
+    }
+}
+
+// An unfinished private response must reset, rather than let Quinn's
+// Drop implicitly FIN previously buffered bytes.
+struct ResetOnDropSend {
+    inner: SendStream,
+    finished: bool,
+}
+impl ResetOnDropSend {
+    fn new(inner: SendStream) -> Self {
+        Self {
+            inner,
+            finished: false,
+        }
+    }
+    fn finish(&mut self) -> io::Result<()> {
+        self.inner.finish().map_err(io::Error::other)?;
+        self.finished = true;
+        Ok(())
+    }
+}
+impl Drop for ResetOnDropSend {
+    fn drop(&mut self) {
+        if !self.finished {
+            let _ = self.inner.reset(0u32.into());
+        }
+    }
+}
+impl tokio::io::AsyncWrite for ResetOnDropSend {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<io::Result<usize>> {
+        tokio::io::AsyncWrite::poll_write(std::pin::Pin::new(&mut self.inner), cx, buf)
+    }
+    fn poll_flush(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<io::Result<()>> {
+        tokio::io::AsyncWrite::poll_flush(std::pin::Pin::new(&mut self.inner), cx)
+    }
+    fn poll_shutdown(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<io::Result<()>> {
+        let result = tokio::io::AsyncWrite::poll_shutdown(std::pin::Pin::new(&mut self.inner), cx);
+        if matches!(result, std::task::Poll::Ready(Ok(()))) {
+            self.finished = true;
+        }
+        result
+    }
 }
 
 // Rule-only credentials have no path to a relay, datagram handler or resolver.

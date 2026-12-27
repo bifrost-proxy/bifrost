@@ -9,6 +9,7 @@ fn setup(dir: &Path) -> Arc<Center> {
             "wireguard" => Endpoint::Wireguard {
                 public_key: "public".into(),
                 reserved: vec![[10, 77, 0, 2].into()],
+                private_network: false,
             },
             "ss" => Endpoint::Shadowsocks {
                 method: "2022-blake3-aes-128-gcm".into(),
@@ -45,6 +46,240 @@ async fn request(center: &Arc<Center>, method: Method, body: String, status: Sta
 fn apply(c: &Center, mut command: Value) -> Result<Value, String> {
     command["revision"] = json!(c.devices.state.read().store.revision);
     c.devices_api(Some(serde_json::from_value(command).unwrap()))
+}
+
+#[test]
+fn private_network_wireguard_export_precedes_private_direct() {
+    let dir = tempfile::tempdir().unwrap();
+    let center = setup(dir.path());
+    center.publish(0, super::super::tests::fixture()).unwrap();
+    apply(
+        &center,
+        json!({"action":"create","name":"phone","target":"auto","protocol":"wireguard"}),
+    )
+    .unwrap();
+    let account = center.devices.accounts("wireguard").pop().unwrap();
+    let export = json!({"action":"export","id":account.id,"host":"vpn.test"});
+    let before = apply(&center, export.clone()).unwrap();
+    assert_ne!(
+        before["config"]["route"]["rules"][0]["ip_cidr"],
+        json!(["10.77.0.0/24"])
+    );
+    center.devices.attach(
+        "wireguard",
+        8000,
+        Endpoint::Wireguard {
+            public_key: "public".into(),
+            reserved: vec![[10, 77, 0, 2].into()],
+            private_network: true,
+        },
+        vec![("phone".into(), "private-bootstrap".into())],
+    );
+    let after = apply(&center, export).unwrap();
+    assert_eq!(
+        after["config"]["route"]["rules"][1],
+        json!({"ip_cidr":["10.77.0.0/24"],"action":"route","outbound":"gateway"})
+    );
+}
+
+#[test]
+fn mixed_profile_keeps_internet_gateway_and_private_route_separate() {
+    let dir = tempfile::tempdir().unwrap();
+    let center = setup(dir.path());
+    center.publish(0, super::super::tests::fixture()).unwrap();
+    for protocol in ["hysteria2", "wireguard"] {
+        apply(
+            &center,
+            json!({"action":"create","name":protocol,"target":"auto","protocol":protocol}),
+        )
+        .unwrap();
+    }
+    let proxy = center.devices.accounts("hysteria2").pop().unwrap();
+    let private = center.devices.accounts("wireguard").pop().unwrap();
+    let export =
+        json!({"action":"export_mixed","id":proxy.id,"private_id":private.id,"host":"vpn.test"});
+    assert!(apply(&center, export.clone()).is_err());
+    center.devices.attach(
+        "wireguard",
+        8001,
+        Endpoint::Wireguard {
+            public_key: "public".into(),
+            reserved: vec![[10, 77, 0, 2].into()],
+            private_network: true,
+        },
+        vec![],
+    );
+    let profile = apply(&center, export.clone()).unwrap();
+    let cfg = &profile["config"];
+    assert_eq!(
+        cfg["route"]["rules"][1],
+        json!({"ip_cidr":["10.77.0.0/24"],"action":"route","outbound":"private-network"})
+    );
+    assert_eq!(cfg["dns"]["rules"][0]["server"], "private-dns");
+    assert_eq!(cfg["dns"]["servers"][4]["detour"], "private-network");
+    assert_eq!(cfg["route"]["rules"][2]["action"], "reject");
+    assert_eq!(cfg["route"]["final"], "DIRECT");
+    assert_eq!(cfg["outbounds"][1]["type"], "hysteria2");
+    assert_eq!(cfg["outbounds"][1]["password"], proxy.secret);
+    assert_eq!(cfg["http_clients"][0]["detour"], "gateway");
+    assert_eq!(
+        cfg["endpoints"][0]["peers"][0]["allowed_ips"],
+        json!(["10.77.0.0/24"])
+    );
+    assert_eq!(cfg["endpoints"][0]["peers"][0]["port"], 8001);
+    assert_eq!(cfg["endpoints"][0]["private_key"], private.secret);
+    assert_eq!(cfg["endpoints"][0]["system"], false);
+    assert!(apply(
+        &center,
+        json!({"action":"export_mixed","id":proxy.id,"private_id":proxy.id,"host":"vpn.test"})
+    )
+    .is_err());
+    apply(
+        &center,
+        json!({"action":"enable","id":private.id,"enabled":false}),
+    )
+    .unwrap();
+    assert!(apply(&center, export).is_err());
+}
+
+#[test]
+fn private_endpoint_management_and_mixed_export_without_tuic() {
+    let dir = tempfile::tempdir().unwrap();
+    let center = setup(dir.path());
+    center.publish(0, super::super::tests::fixture()).unwrap();
+    center.devices.detach("tuic");
+    center.devices.attach(
+        "wireguard",
+        8001,
+        Endpoint::Wireguard {
+            public_key: "public".into(),
+            reserved: vec![[10, 77, 0, 2].into()],
+            private_network: true,
+        },
+        vec![],
+    );
+    for protocol in ["hysteria2", "wireguard"] {
+        apply(
+            &center,
+            json!({"action":"create","name":protocol,"target":"auto","protocol":protocol}),
+        )
+        .unwrap();
+    }
+    let proxy = center.devices.accounts("hysteria2").pop().unwrap();
+    let private = center.devices.accounts("wireguard").pop().unwrap();
+    let listed = center.devices_api(None).unwrap();
+    let row = listed["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["id"] == private.id)
+        .unwrap();
+    assert_eq!(row["available"], false);
+    assert_eq!(row["private_endpoint_available"], true);
+    assert!(listed["listeners"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|l| { l["protocol"] == "wireguard" && l["supported"].as_bool() == Some(true) }));
+    assert!(apply(
+        &center,
+        json!({"action":"export","id":private.id,"host":"vpn.test"})
+    )
+    .is_err());
+    let mixed =
+        json!({"action":"export_mixed","id":proxy.id,"private_id":private.id,"host":"vpn.test"});
+    let profile = apply(&center, mixed.clone()).unwrap();
+    assert_eq!(profile["config"]["http_clients"][0]["detour"], "gateway");
+    assert_eq!(
+        profile["config"]["endpoints"][0]["private_key"],
+        private.secret
+    );
+    apply(&center, json!({"action":"rotate","id":private.id})).unwrap();
+    let rotated = apply(&center, mixed.clone()).unwrap();
+    assert_ne!(
+        rotated["config"]["endpoints"][0]["private_key"],
+        private.secret
+    );
+    apply(
+        &center,
+        json!({"action":"enable","id":private.id,"enabled":false}),
+    )
+    .unwrap();
+    let listed = center.devices_api(None).unwrap();
+    let row = listed["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["id"] == private.id)
+        .unwrap();
+    assert_eq!(row["private_endpoint_available"], false);
+    assert!(apply(&center, mixed).is_err());
+}
+
+#[test]
+fn private_dns_labels_are_stable_and_ambiguous_names_fail_closed() {
+    let dir = tempfile::tempdir().unwrap();
+    let center = setup(dir.path());
+    center.publish(0, super::super::tests::fixture()).unwrap();
+    center.devices.attach(
+        "wireguard",
+        8001,
+        Endpoint::Wireguard {
+            public_key: "public".into(),
+            reserved: vec![],
+            private_network: true,
+        },
+        vec![],
+    );
+    let create = || {
+        apply(
+            &center,
+            json!({"action":"create","protocol":"wireguard","name":"studio","target":"auto"}),
+        )
+        .unwrap()
+    };
+    create();
+    let first = center.devices.accounts("wireguard").pop().unwrap();
+    assert_eq!(
+        center.devices.private_dns_lookup("studio").unwrap().0,
+        first.id
+    );
+    create();
+    assert!(center.devices.private_dns_lookup("studio").is_none());
+    let stable = format!("device-{}", first.id);
+    let (found, ip) = center.devices.private_dns_lookup(&stable).unwrap();
+    assert_eq!(found, first.id);
+    assert_eq!(Some(IpAddr::V4(ip)), first.address);
+    apply(
+        &center,
+        json!({"action":"edit","id":first.id,"name":"studio-renamed","target":"auto"}),
+    )
+    .unwrap();
+    assert_eq!(
+        center.devices.private_dns_lookup(&stable).unwrap().0,
+        first.id
+    );
+    assert_eq!(
+        center
+            .devices
+            .private_dns_lookup("studio-renamed")
+            .unwrap()
+            .0,
+        first.id
+    );
+    apply(
+        &center,
+        json!({"action":"enable","id":first.id,"enabled":false}),
+    )
+    .unwrap();
+    assert!(center.devices.private_dns_lookup(&stable).is_none());
+    assert!(center
+        .devices
+        .private_dns_lookup("studio-renamed")
+        .is_none());
+    assert!(center.devices.private_dns_lookup("unknown").is_none());
+    center.devices.detach("wireguard");
+    assert!(center.devices.private_dns_lookup("studio").is_none());
 }
 
 #[tokio::test]
@@ -95,6 +330,11 @@ async fn five_protocol_lifecycle() {
         }
         let connection = account.connect("127.0.0.1:443".parse().unwrap());
         connection.record(20, 50);
+        let _presence = (protocol == "wireguard").then(|| {
+            let presence = account.wireguard_session();
+            presence.authenticated("127.0.0.1:443".parse().unwrap());
+            presence
+        });
         let list = request(&center, Method::GET, String::new(), StatusCode::OK).await;
         let row = list["rows"].as_array().unwrap().last().unwrap();
         assert_eq!(row["online"], true);
@@ -127,7 +367,9 @@ async fn five_protocol_lifecycle() {
                 .secret,
             account.secret
         );
+        assert!(!account.is_revoked());
         apply(&center, json!({"action":"rotate","id":id})).unwrap();
+        assert!(account.is_revoked());
         tokio::time::timeout(std::time::Duration::from_secs(1), account.revoked())
             .await
             .unwrap();
@@ -566,6 +808,7 @@ fn default_host_avoids_local_placeholder_and_uses_lan_ips() {
         Endpoint::Wireguard {
             public_key: "public".into(),
             reserved: vec![],
+            private_network: false,
         },
         vec![],
     );
@@ -733,4 +976,365 @@ fn export_rejects_unresolvable_local_hosts_and_preserves_tls_sni_for_lan_ip() {
     )
     .unwrap_err();
     assert!(startup_err.contains(".local, .invalid, or localhost"));
+}
+
+#[test]
+fn wireguard_presence_requires_fresh_authenticated_input_and_generation() {
+    let account = Account::new("peer".into(), "secret".into(), Some([10, 77, 0, 3].into()));
+    let endpoint: SocketAddr = "192.0.2.1:1234".parse().unwrap();
+    // Metered traffic from rule feeds or outgoing packets cannot mark a peer online.
+    let traffic = account.connect(endpoint);
+    traffic.record(0, 100);
+    assert!(!account.wireguard_status().online);
+    let first = account.wireguard_session();
+    first.handshake(None);
+    assert!(!account.wireguard_status().online);
+    first.authenticated(endpoint);
+    let view = account.wireguard_status();
+    assert!(view.online);
+    assert_eq!(view.ip, Some(endpoint.ip()));
+    assert_eq!(view.handshake_rtt_ms, None);
+    assert_eq!(view.reconnects, 0);
+    first.handshake(Some(15));
+    assert_eq!(account.wireguard_status().handshake_rtt_ms, Some(15));
+    // Force expiry without sleeping or changing wall-clock time.
+    account.wireguard.lock().last.as_mut().unwrap().2 = Instant::now() - WIREGUARD_FRESHNESS;
+    traffic.record(0, 100);
+    assert!(!account.wireguard_status().online);
+    assert_eq!(account.wireguard_status().handshake_rtt_ms, None);
+    first.authenticated(endpoint);
+    assert_eq!(account.wireguard_status().reconnects, 1);
+    assert_eq!(account.wireguard_status().handshake_rtt_ms, None);
+    let second = account.wireguard_session();
+    assert!(!account.wireguard_status().online);
+    let moved: SocketAddr = "198.51.100.1:1235".parse().unwrap();
+    second.authenticated(moved);
+    first.authenticated(endpoint);
+    drop(first);
+    let view = account.wireguard_status();
+    assert!(view.online);
+    assert_eq!(view.ip, Some(moved.ip()));
+    assert_eq!(view.reconnects, 2);
+    assert_eq!(view.endpoint_changes, 1);
+    second.disconnected();
+    assert!(!account.wireguard_status().online);
+    second.authenticated(moved);
+    assert!(account.wireguard_status().online);
+    account.revoked.send_replace(true);
+    assert!(!account.wireguard_status().online);
+}
+
+#[tokio::test]
+async fn private_identity_requires_explicit_managed_binding_and_fences_generations() {
+    let dir = tempfile::tempdir().unwrap();
+    let center = setup(dir.path());
+    center.publish(0, super::super::tests::fixture()).unwrap();
+    let enable_private = |center: &Center| {
+        center.devices.attach(
+            "wireguard",
+            8000,
+            Endpoint::Wireguard {
+                public_key: "public".into(),
+                reserved: vec![[10, 77, 0, 2].into()],
+                private_network: true,
+            },
+            vec![("phone".into(), "private-bootstrap".into())],
+        );
+    };
+    enable_private(&center);
+    let create = |center: &Center, protocol: &str| {
+        apply(
+            center,
+            json!({"action":"create","name":"same-name","target":"auto","protocol":protocol}),
+        )
+        .unwrap();
+        center
+            .devices
+            .accounts(protocol)
+            .into_iter()
+            .filter(|a| a.id != "phone" && !a.rules_only)
+            .last()
+            .unwrap()
+    };
+    // A legacy database does not gain grants just because labels match.
+    let legacy: Store = serde_json::from_value(json!({"revision":0,"rows":{}})).unwrap();
+    assert!(legacy.private_bindings.is_empty());
+    let canonical = create(&center, "wireguard");
+    let source = create(&center, "hysteria2");
+    assert!(center
+        .devices
+        .private_identity("hysteria2", &source)
+        .is_none());
+    assert!(center
+        .devices
+        .private_identity("wireguard", &canonical)
+        .is_some());
+    // A managed rule-feed alias still has no canonical private-data identity.
+    let feed = center
+        .devices
+        .accounts("tuic")
+        .into_iter()
+        .find(|a| a.rules_only)
+        .unwrap();
+    assert!(center.devices.private_identity("tuic", &feed).is_none());
+    assert!(center
+        .devices
+        .private_identity("wireguard", &feed)
+        .is_none());
+    let bootstrap = center.devices.accounts("hysteria2").remove(0);
+    assert!(center
+        .devices
+        .private_identity("hysteria2", &bootstrap)
+        .is_none());
+    assert!(apply(
+        &center,
+        json!({"action":"bind_private","id":source.id,"private_id":source.id})
+    )
+    .is_err());
+    assert!(apply(
+        &center,
+        json!({"action":"bind_private","id":bootstrap.id,"private_id":canonical.id})
+    )
+    .is_err());
+    let bind = json!({"action":"bind_private","id":source.id,"private_id":canonical.id});
+    let list = apply(&center, bind.clone()).unwrap();
+    assert!(source.is_revoked());
+    assert_eq!(
+        list["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["id"] == source.id)
+            .unwrap()["private_device_id"],
+        canonical.id
+    );
+    let source = center.devices.accounts("hysteria2").pop().unwrap();
+    assert!(center.devices.private_identity("tuic", &source).is_none());
+    // A fabricated account with the same identifier is not the authenticated
+    // generation and cannot acquire a capability.
+    let fabricated = Account::new(source.id.clone(), source.secret.clone(), None);
+    assert!(center
+        .devices
+        .private_identity("hysteria2", &fabricated)
+        .is_none());
+    let identity = center
+        .devices
+        .private_identity("hysteria2", &source)
+        .unwrap();
+    assert_eq!(identity.device_id(), canonical.id);
+    assert_eq!(IpAddr::V4(identity.address()), canonical.address.unwrap());
+    assert!(center.devices.validate_private_identity(&identity));
+    let proxy_only = apply(
+        &center,
+        json!({"action":"export","id":source.id,"host":"vpn.test"}),
+    )
+    .unwrap();
+    let config = &proxy_only["config"];
+    assert!(config.get("endpoints").is_none());
+    assert_eq!(config["route"]["rules"][1]["outbound"], "gateway");
+    assert_eq!(
+        config["route"]["rules"][1]["ip_cidr"],
+        json!(["10.77.0.0/24"])
+    );
+    assert_eq!(config["dns"]["servers"][4]["detour"], "gateway");
+    // Repeated binding is idempotent: it does not interrupt a live credential.
+    apply(&center, bind).unwrap();
+    assert!(!source.is_revoked());
+    assert!(center.devices.validate_private_identity(&identity));
+
+    // Persistence and migration preserve only explicitly bound UUIDs.
+    let reopened = setup(dir.path());
+    enable_private(&reopened);
+    let persisted_source = reopened.devices.accounts("hysteria2").pop().unwrap();
+    assert_eq!(
+        reopened
+            .devices
+            .private_identity("hysteria2", &persisted_source)
+            .unwrap()
+            .device_id(),
+        canonical.id
+    );
+    assert!(!reopened.devices.validate_private_identity(&identity));
+
+    // Rotating the canonical key revokes all previously issued private grants;
+    // the legitimate independent proxy credential can authenticate again.
+    apply(&center, json!({"action":"rotate","id":canonical.id})).unwrap();
+    tokio::time::timeout(Duration::from_secs(1), identity.revoked())
+        .await
+        .unwrap();
+    assert!(!center.devices.validate_private_identity(&identity));
+    let identity = center
+        .devices
+        .private_identity("hysteria2", &source)
+        .unwrap();
+    // A listener restart cannot resurrect a previous-generation token.
+    center.devices.detach("wireguard");
+    enable_private(&center);
+    assert!(!center.devices.validate_private_identity(&identity));
+    let identity = center
+        .devices
+        .private_identity("hysteria2", &source)
+        .unwrap();
+    apply(
+        &center,
+        json!({"action":"enable","id":canonical.id,"enabled":false}),
+    )
+    .unwrap();
+    assert!(!center.devices.validate_private_identity(&identity));
+    assert!(center
+        .devices
+        .private_identity("hysteria2", &source)
+        .is_none());
+    apply(
+        &center,
+        json!({"action":"enable","id":canonical.id,"enabled":true}),
+    )
+    .unwrap();
+    assert!(!center.devices.validate_private_identity(&identity));
+
+    let identity = center
+        .devices
+        .private_identity("hysteria2", &source)
+        .unwrap();
+    apply(&center, json!({"action":"unbind_private","id":source.id})).unwrap();
+    assert!(source.is_revoked());
+    assert!(!center.devices.validate_private_identity(&identity));
+    let source = center.devices.accounts("hysteria2").pop().unwrap();
+    assert!(center
+        .devices
+        .private_identity("hysteria2", &source)
+        .is_none());
+    apply(
+        &center,
+        json!({"action":"bind_private","id":source.id,"private_id":canonical.id}),
+    )
+    .unwrap();
+    let source = center.devices.accounts("hysteria2").pop().unwrap();
+    let identity = center
+        .devices
+        .private_identity("hysteria2", &source)
+        .unwrap();
+    let address = canonical.address;
+    apply(&center, json!({"action":"delete","id":canonical.id})).unwrap();
+    assert!(!center.devices.validate_private_identity(&identity));
+    let replacement = create(&center, "wireguard");
+    assert_eq!(replacement.address, address);
+    assert_ne!(replacement.id, canonical.id);
+    assert!(center
+        .devices
+        .private_identity("hysteria2", &source)
+        .is_none());
+    assert!(center
+        .devices
+        .state
+        .read()
+        .store
+        .private_bindings
+        .is_empty());
+    // Even after the last binding is deleted and the new process has no
+    // enabled private WG listener, old exported proxy-only profiles cannot
+    // accidentally dial the host LAN's reserved addresses.
+    let reopened = setup(dir.path());
+    assert!(reopened.devices.private_network_reserved());
+}
+
+#[test]
+fn managed_cross_protocol_private_identity_all_supported_ingresses() {
+    let dir = tempfile::tempdir().unwrap();
+    let center = setup(dir.path());
+    center.publish(0, super::super::tests::fixture()).unwrap();
+    center.devices.attach(
+        "wireguard",
+        8000,
+        Endpoint::Wireguard {
+            public_key: "public".into(),
+            reserved: vec![],
+            private_network: true,
+        },
+        vec![],
+    );
+    apply(
+        &center,
+        json!({"action":"create","protocol":"wireguard","name":"mac","target":"auto"}),
+    )
+    .unwrap();
+    let canonical = center.devices.accounts("wireguard").pop().unwrap();
+    for protocol in ["hysteria2", "tuic", "ss", "trojan"] {
+        apply(
+            &center,
+            json!({"action":"create","protocol":protocol,"name":"phone","target":"auto"}),
+        )
+        .unwrap();
+        let source = center
+            .devices
+            .accounts(protocol)
+            .into_iter()
+            .find(|a| a.id != "phone" && !a.rules_only)
+            .unwrap();
+        apply(
+            &center,
+            json!({"action":"bind_private","id":source.id,"private_id":canonical.id}),
+        )
+        .unwrap();
+        let current = center
+            .devices
+            .accounts(protocol)
+            .into_iter()
+            .find(|a| a.id == source.id)
+            .unwrap();
+        let identity = center.devices.private_identity(protocol, &current).unwrap();
+        assert_eq!(identity.device_id(), canonical.id);
+        assert!(center.devices.validate_private_identity(&identity));
+        // A startup identifier collision must never inherit the managed grant.
+        let endpoint = if protocol == "ss" {
+            Endpoint::Shadowsocks {
+                method: "2022-blake3-aes-128-gcm".into(),
+                identity: "identity".into(),
+            }
+        } else {
+            Endpoint::Tls {
+                name: "vpn.test".into(),
+                ca: "certificate".into(),
+            }
+        };
+        center.devices.attach(
+            protocol,
+            8000,
+            endpoint,
+            vec![(current.id.clone(), "replacement".into())],
+        );
+        let bootstrap = center
+            .devices
+            .accounts(protocol)
+            .into_iter()
+            .find(|a| a.id == current.id)
+            .unwrap();
+        assert!(center
+            .devices
+            .private_identity(protocol, &bootstrap)
+            .is_none());
+        assert!(!center.devices.validate_private_identity(&identity));
+    }
+}
+
+#[test]
+fn pure_wireguard_namespace_reservation_persists_without_binding() {
+    let dir = tempfile::tempdir().unwrap();
+    let center = Center::open(dir.path());
+    assert!(!center.devices.private_network_reserved());
+    assert!(center.reserve_private_network_namespace().is_ok());
+    let revision = center.devices.state.read().store.revision;
+    assert_eq!(revision, 1);
+    assert!(center.reserve_private_network_namespace().is_ok());
+    assert_eq!(center.devices.state.read().store.revision, revision);
+    let reopened = Center::open(dir.path());
+    assert!(reopened.devices.private_network_reserved());
+    assert_eq!(reopened.devices.state.read().store.revision, revision);
+    let ephemeral = Center::default();
+    assert!(ephemeral.reserve_private_network_namespace().is_err());
+    assert!(ephemeral.devices.private_network_reserved());
+    std::fs::write(dir.path().join("devices.json"), b"invalid").unwrap();
+    assert!(Center::open(dir.path())
+        .reserve_private_network_namespace()
+        .is_err());
 }

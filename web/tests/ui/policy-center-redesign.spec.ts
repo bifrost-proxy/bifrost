@@ -846,6 +846,71 @@ async function measureElementContrast(
   );
 }
 
+test("VPN private network entry opens the shared access policy workspace", async ({ page }) => {
+  const { pageErrors } = await installPolicyMocks(page);
+  await page.route("**/_bifrost/api/policy/private-network", (route) =>
+    route.fulfill({
+      json: {
+        revision: 7, enabled: true, effective: true, rules: [], groups: [],
+        supported: true, hot_update: true, reserved: true,
+        ha_mode: false, listener_available: true, initialization_required: false,
+      },
+    }),
+  );
+  await page.goto("/_bifrost/policy?view=private-network");
+  await expect(page.getByTestId("accounts-workspace")).toBeVisible();
+  await expect(page.getByTestId("private-network-panel")).toBeVisible();
+  await expect(page.getByTestId("private-network-enable")).toHaveAttribute("aria-checked", "true");
+  await expect(page.getByTestId("private-network-save")).toBeDisabled();
+  expect(pageErrors).toEqual([]);
+});
+
+test("new credential appears in private network grants and groups without a workspace refresh", async ({ page }) => {
+  const { state, pageErrors } = await installPolicyMocks(page);
+  state.accounts.listeners.push({
+    protocol: "wireguard", host: "198.51.100.1", port: 51820, supported: true, private_network: true,
+  });
+  await page.route("**/_bifrost/api/policy/private-network", (route) =>
+    route.fulfill({
+      json: {
+        revision: 7, enabled: true, effective: true, rules: [], groups: [],
+        supported: true, hot_update: true, reserved: true,
+        ha_mode: false, listener_available: true, initialization_required: false,
+      },
+    }),
+  );
+  await page.goto("/_bifrost/policy");
+  await page.getByRole("tab", { name: /Devices & Accounts/ }).click();
+  await page.getByRole("button", { name: /New account$/ }).click();
+  const dialog = page.getByRole("dialog");
+  await dialog.locator("#name").fill("New WG tablet");
+  await dialog.locator("#protocol").click();
+  await page.locator(".ant-select-item-option-content").filter({ hasText: /^WireGuard/i }).click();
+  await dialog.locator(".ant-modal-footer .ant-btn-primary").click();
+  await expect(page.getByTestId("accounts-credentials-panel").getByText("New WG tablet", { exact: true })).toBeVisible();
+  await page.getByTestId("accounts-subtab-switch").getByText("Private Network", { exact: true }).click();
+  const panel = page.getByTestId("private-network-panel");
+  const expectNewAccountOption = async (label: string) => {
+    const combo = panel.getByRole("combobox", { name: label });
+    await combo.click();
+    await expect(combo).toHaveAttribute("aria-expanded", "true");
+    // Ant Design retains the preceding dropdown during its exit transition.
+    // Wait for one active matching option before requiring visibility.
+    const option = page.locator(".ant-select-dropdown:not(.ant-select-dropdown-hidden) .ant-select-item-option-content:visible")
+      .filter({ hasText: "New WG tablet" });
+    await expect(option).toHaveCount(1);
+    await expect(option).toBeVisible();
+    await combo.press("Escape");
+    await expect(combo).toHaveAttribute("aria-expanded", "false");
+  };
+  await panel.getByRole("button", { name: "Add group" }).click();
+  await expectNewAccountOption("Choose member devices");
+  await panel.getByRole("button", { name: "Add grant" }).click();
+  await expectNewAccountOption("Source device");
+  await expectNewAccountOption("Destination device");
+  expect(pageErrors).toEqual([]);
+});
+
 test("two-tab architecture, policy list 1:1 with JSON, left-to-right DAG, independent DNS branch, perspective divergence, empty policy, broken ref repair, and live JSON edits", async ({
   page,
 }) => {

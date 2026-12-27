@@ -80,6 +80,9 @@ impl ListenerRules {
     }
 }
 impl RulesResolver for ListenerRules {
+    fn private_network_reserved(&self) -> bool {
+        self.inner.private_network_reserved()
+    }
     fn network_features(&self) -> crate::server::NetworkFeatures {
         self.inner.network_features()
     }
@@ -209,12 +212,37 @@ type Route = (Option<String>, Vec<String>, crate::SelectionFeedback);
 
 // Match the same scheme and authority as SOCKS, before any local DNS lookup.
 // The client address is untrusted and may also become an HTTP CONNECT authority.
+pub(super) fn is_private_overlay_host(host: &str) -> bool {
+    let normalized = host
+        .trim_matches(['[', ']'])
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    if normalized == "bifrost.internal" || normalized.ends_with(".bifrost.internal") {
+        return true;
+    }
+    match normalized.parse::<std::net::IpAddr>() {
+        Ok(std::net::IpAddr::V4(ip)) => ip.octets()[..3] == [10, 77, 0],
+        Ok(std::net::IpAddr::V6(ip)) => ip
+            .to_ipv4_mapped()
+            .is_some_and(|ip| ip.octets()[..3] == [10, 77, 0]),
+        Err(_) => false,
+    }
+}
+
+fn guard_private_overlay(rules: &dyn RulesResolver, target: &Address) -> io::Result<()> {
+    if rules.private_network_reserved() && is_private_overlay_host(&target.host()) {
+        return Err(ErrorKind::PermissionDenied.into());
+    }
+    Ok(())
+}
+
 fn select_route(
     rules: &dyn RulesResolver,
     target: &mut Address,
     udp: bool,
     hint: Option<&str>,
 ) -> io::Result<Route> {
+    guard_private_overlay(rules, target)?;
     let host = target.host();
     if matches!(target, Address::DomainNameAddress(..))
         && (host.is_empty()
@@ -228,7 +256,9 @@ fn select_route(
     if let Some(name) = hint.filter(|_| accepts_hint(&resolved)) {
         resolved = resolve(rules, name, target.port(), udp);
     }
-    finish_route(target, resolved)
+    let result = finish_route(target, resolved)?;
+    guard_private_overlay(rules, target)?;
+    Ok(result)
 }
 
 fn finish_route(target: &mut Address, resolved: ResolvedRules) -> io::Result<Route> {
@@ -250,6 +280,31 @@ fn finish_route(target: &mut Address, resolved: ResolvedRules) -> io::Result<Rou
     Ok((None, resolved.dns_servers, None))
 }
 
+async fn resolve_without_overlay(
+    dns: &DnsResolver,
+    host: &str,
+    port: u16,
+    servers: &[String],
+) -> io::Result<Vec<SocketAddr>> {
+    let addresses = if servers.is_empty() {
+        tokio::net::lookup_host((host, port))
+            .await?
+            .collect::<Vec<_>>()
+    } else {
+        dns.resolve_addrs(host, port, servers).await?
+    };
+    if addresses
+        .iter()
+        .any(|address| is_private_overlay_host(&address.ip().to_string()))
+    {
+        return Err(ErrorKind::PermissionDenied.into());
+    }
+    if addresses.is_empty() {
+        return Err(ErrorKind::AddrNotAvailable.into());
+    }
+    Ok(addresses)
+}
+
 pub(super) async fn upstream(
     rules: &dyn RulesResolver,
     dns: &DnsResolver,
@@ -259,7 +314,14 @@ pub(super) async fn upstream(
 ) -> io::Result<(Option<String>, crate::SelectionFeedback)> {
     let (proxy, servers, feedback) = select_route(rules, target, udp, hint)?;
     if let Address::DomainNameAddress(name, port) = target {
-        if !servers.is_empty() {
+        if rules.private_network_reserved() && proxy.is_none() {
+            let addresses = timeout(
+                CONNECT_TIMEOUT,
+                resolve_without_overlay(dns, name, *port, &servers),
+            )
+            .await??;
+            *target = Address::SocketAddress(addresses[0]);
+        } else if !servers.is_empty() {
             let ip = timeout(CONNECT_TIMEOUT, dns.resolve(name, &servers))
                 .await?
                 .map_err(io::Error::other)?
@@ -267,6 +329,7 @@ pub(super) async fn upstream(
             *target = Address::SocketAddress(SocketAddr::new(ip, *port));
         }
     }
+    guard_private_overlay(rules, target)?;
     Ok((proxy, feedback))
 }
 
@@ -277,7 +340,7 @@ pub(super) async fn dial(
     hint: Option<&str>,
 ) -> io::Result<proxy_transport::ProxyStream> {
     let route = select_route(rules, &mut target, false, hint)?;
-    dial_route(dns, target, hint, route).await
+    dial_route(dns, target, hint, route, rules.private_network_reserved()).await
 }
 
 async fn dial_route(
@@ -285,6 +348,7 @@ async fn dial_route(
     target: Address,
     hint: Option<&str>,
     (rule, servers, feedback): Route,
+    private_network_reserved: bool,
 ) -> io::Result<proxy_transport::ProxyStream> {
     let started = Instant::now();
     let host = target.host();
@@ -294,6 +358,12 @@ async fn dial_route(
             connect_via_upstream_http_proxy_tunnel(&rule, &host, target.port(), feedback.as_deref())
                 .await
                 .map_err(io::Error::other)
+        }
+        None if private_network_reserved && matches!(&target, Address::DomainNameAddress(..)) => {
+            let addresses = resolve_without_overlay(dns, &host, target.port(), &servers).await?;
+            crate::dns::race_addresses(addresses)
+                .await
+                .map(tokio_util::either::Either::Left)
         }
         None => crate::dns::connect_direct(&host, target.port(), Some(dns), &servers)
             .await
@@ -355,6 +425,7 @@ pub(super) async fn prepare(
     peer: Option<&super::inspect::Peer>,
     wait_for_status: bool,
 ) -> io::Result<Next<Vec<u8>>> {
+    guard_private_overlay(rules, &target)?;
     let mut prefix = Vec::new();
     let port = target.port();
     let standard_port = matches!(port, 80 | 443);
@@ -374,7 +445,12 @@ pub(super) async fn prepare(
         if !accepts_hint(&ip) || ip.name_independent_route {
             let host = target.host();
             let route = finish_route(&mut target, ip)?;
-            let upstream = timeout(CONNECT_TIMEOUT, dial_route(dns, target, None, route)).await??;
+            guard_private_overlay(rules, &target)?;
+            let upstream = timeout(
+                CONNECT_TIMEOUT,
+                dial_route(dns, target, None, route, rules.private_network_reserved()),
+            )
+            .await??;
             return Ok(Next::Relay(
                 super::meter::Stream::new(upstream, peer, &host, port),
                 prefix,
@@ -388,6 +464,12 @@ pub(super) async fn prepare(
     } else {
         None
     };
+    if hint
+        .as_ref()
+        .is_some_and(|(name, _)| rules.private_network_reserved() && is_private_overlay_host(name))
+    {
+        return Err(ErrorKind::PermissionDenied.into());
+    }
     if let (Some(p), Some((name, true))) = (inspect, hint.as_ref()) {
         let tls = prefix.first() == Some(&22);
         if let Some(mut http) = p.select(&target, name, tls).await? {
@@ -470,6 +552,7 @@ impl DatagramRouter {
         mut target: Address,
         data: &[u8],
     ) -> io::Result<Option<(Address, Vec<Vec<u8>>)>> {
+        guard_private_overlay(rules, &target)?;
         if self.h3.forward(&target, data) {
             return Ok(None);
         }
@@ -484,6 +567,11 @@ impl DatagramRouter {
             let Some((name, held, h3_initial)) = self.names.inspect(target.clone(), data) else {
                 return Ok(None);
             };
+            if name.is_some_and(|name| {
+                rules.private_network_reserved() && is_private_overlay_host(name)
+            }) {
+                return Err(ErrorKind::PermissionDenied.into());
+            }
             if h3_initial && inspect {
                 if let (Some(peer), Some(name)) = (&self.peer, name) {
                     if let Some(http) = peer.select(&target, name, true).await? {
@@ -554,9 +642,6 @@ pub(super) fn scoped(
     protocol: &'static str,
     user: &str,
 ) -> std::sync::Arc<dyn RulesResolver> {
-    if user.is_empty() {
-        return base;
-    }
     std::sync::Arc::new(Scoped {
         base,
         policies,
@@ -565,6 +650,9 @@ pub(super) fn scoped(
     })
 }
 impl RulesResolver for Scoped {
+    fn private_network_reserved(&self) -> bool {
+        self.policies.devices.private_network_reserved() || self.base.private_network_reserved()
+    }
     fn network_features(&self) -> crate::server::NetworkFeatures {
         self.base.network_features()
     }
@@ -614,11 +702,22 @@ impl Scoped {
         url: &str,
         resolve: impl FnOnce() -> crate::server::ResolvedRules,
     ) -> crate::server::ResolvedRules {
-        let snapshot = self.policies.view();
         let blocked = || crate::server::ResolvedRules {
             route_unavailable: true,
             ..Default::default()
         };
+        if self.private_network_reserved()
+            && url::Url::parse(url)
+                .ok()
+                .and_then(|url| url.host_str().map(is_private_overlay_host))
+                .unwrap_or(false)
+        {
+            return blocked();
+        }
+        if self.user.is_empty() {
+            return resolve();
+        }
+        let snapshot = self.policies.view();
         if snapshot.broken {
             return blocked();
         }
@@ -687,6 +786,57 @@ mod tests {
     use crate::server::ResolvedRules;
     use std::{collections::HashMap, sync::Arc};
     use tokio::io::AsyncReadExt;
+
+    #[test]
+    fn private_overlay_namespace_reservation() {
+        for host in [
+            "10.77.0.1",
+            "10.77.0.255",
+            "[::ffff:10.77.0.9]",
+            "x.BIFROST.internal.",
+            "bifrost.internal",
+        ] {
+            assert!(is_private_overlay_host(host), "{host}");
+        }
+        for host in [
+            "10.77.1.1",
+            "10.7.0.1",
+            "bifrost.internal.example.org",
+            "notbifrost.internal",
+            "::1",
+        ] {
+            assert!(!is_private_overlay_host(host), "{host}");
+        }
+        let center = Arc::new(bifrost_admin::policy::Center::default());
+        let rules = scoped(
+            Arc::new(crate::server::NoOpRulesResolver),
+            center.clone(),
+            "tuic",
+            "device",
+        );
+        let mut target = address("10.77.0.9", 7455).unwrap();
+        assert!(select_route(rules.as_ref(), &mut target, false, None).is_ok());
+        center.devices.attach(
+            "wireguard",
+            12345,
+            bifrost_admin::policy::devices::Endpoint::Wireguard {
+                public_key: "fixture".into(),
+                reserved: vec![],
+                private_network: true,
+            },
+            vec![],
+        );
+        assert_eq!(
+            select_route(rules.as_ref(), &mut target, false, None)
+                .unwrap_err()
+                .kind(),
+            ErrorKind::PermissionDenied
+        );
+        center.devices.detach("wireguard");
+        assert!(select_route(rules.as_ref(), &mut target, true, None).is_err());
+        let mut normal = address("192.0.2.33", 80).unwrap();
+        assert!(select_route(rules.as_ref(), &mut normal, false, None).is_ok());
+    }
 
     #[tokio::test]
     async fn vpn_inspection_rule_wrappers_preserve_features_and_response_filters() {

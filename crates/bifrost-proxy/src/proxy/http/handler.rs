@@ -1729,6 +1729,16 @@ pub async fn handle_http_request(
         .collect();
     let incoming_cookies: HashMap<String, String> = collect_all_cookies_from_headers(req.headers());
 
+    let private_reserved =
+        crate::dns::private_reserved(admin_state.as_deref()) || rules.private_network_reserved();
+    for candidate in [&url, &ctx.url] {
+        if let Ok(uri) = candidate.parse::<Uri>() {
+            if let Some(host) = uri.host() {
+                crate::dns::guard_host(private_reserved, host)
+                    .map_err(|e| BifrostError::Network(e.to_string()))?;
+            }
+        }
+    }
     let rule_match_url = if ctx.url.is_empty() { &url } else { &ctx.url };
     let mut resolved_rules = rules.resolve_with_context(
         rule_match_url,
@@ -3028,6 +3038,8 @@ pub async fn handle_http_request(
     .parse()
     .map_err(|e| BifrostError::Network(format!("Invalid URI: {}", e)))?;
 
+    crate::dns::guard_host(private_reserved, upstream_uri.host().unwrap_or(&host))
+        .map_err(|e| BifrostError::Network(e.to_string()))?;
     parts.uri = upstream_uri.clone();
     sanitize_upstream_headers(&mut parts.headers);
     if !resolved_rules.res_stream_scripts.is_empty() {
@@ -3197,6 +3209,7 @@ pub async fn handle_http_request(
                 upstream_unsafe_ssl,
                 &resolved_rules.dns_servers,
                 &pool_partition,
+                private_reserved,
             )
             .await
             {
@@ -3226,6 +3239,7 @@ pub async fn handle_http_request(
                             upstream_unsafe_ssl,
                             &resolved_rules.dns_servers,
                             &pool_partition,
+                            private_reserved,
                         )
                         .await
                         {
@@ -3326,6 +3340,7 @@ pub async fn handle_http_request(
                 upstream_unsafe_ssl,
                 &resolved_rules.dns_servers,
                 &pool_partition,
+                private_reserved,
             )
             .await
             {
@@ -3435,6 +3450,7 @@ pub async fn handle_http_request(
                         upstream_unsafe_ssl,
                         &resolved_rules.dns_servers,
                         &pool_partition,
+                        private_reserved,
                     )
                     .await
                     {
@@ -3490,6 +3506,7 @@ pub async fn handle_http_request(
                 upstream_unsafe_ssl,
                 &resolved_rules.dns_servers,
                 &pool_partition,
+                private_reserved,
             )
             .await
             {
@@ -5291,6 +5308,19 @@ async fn handle_http_websocket(
         target_port
     );
 
+    let private_reserved =
+        crate::dns::private_reserved(admin_state.as_deref()) || rules.private_network_reserved();
+    crate::dns::guard_host(private_reserved, &target_host)
+        .map_err(|e| BifrostError::Network(e.to_string()))?;
+    crate::dns::guard_host(private_reserved, &host)
+        .map_err(|e| BifrostError::Network(e.to_string()))?;
+    if let Some(host) = uri.host() {
+        crate::dns::guard_host(private_reserved, host)
+            .map_err(|e| BifrostError::Network(e.to_string()))?;
+    }
+    let scoped_dns = (private_reserved && !dns_resolver.is_some_and(DnsResolver::private_reserved))
+        .then(|| DnsResolver::new(false).with_private_reservation(true));
+    let dns_resolver = scoped_dns.as_ref().or(dns_resolver);
     let connect_start = Instant::now();
     let target_stream =
         connect_websocket_target(&resolved_rules, &target_host, target_port, dns_resolver).await?;

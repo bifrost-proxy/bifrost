@@ -17,6 +17,10 @@ use crate::{ProxyInstance, TestCase};
 // unrelated test's snapshot refresh to overlap `accept` and drop the single
 // background lookup on Linux/Windows.
 pub fn get_all_tests() -> Vec<TestCase> {
+    // These are positive attribution checks for live, identifiable local clients.
+    // Background attribution intentionally skips work when its bounded resolver
+    // is saturated. Run the positive cases apart from unrelated parallel traffic;
+    // saturation and closed-socket behavior have separate resolver tests.
     vec![
         TestCase::standalone(
             "client_process_curl",

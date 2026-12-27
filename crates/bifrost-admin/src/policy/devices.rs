@@ -4,10 +4,20 @@ use base64::{engine::general_purpose::STANDARD, Engine};
 use std::{
     collections::BTreeMap,
     net::{IpAddr, SocketAddr},
-    sync::atomic::{AtomicU64, Ordering::Relaxed},
+    sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed},
+    time::{Duration, Instant},
 };
 use tokio::sync::watch;
 mod export;
+mod private_ha;
+mod private_identity;
+mod private_policy;
+pub use private_ha::{PrivateHaGuard, PrivateHaProjection, PrivateHaRow};
+pub use private_identity::PrivateIdentity;
+pub(crate) use private_policy::handle_private_network_policy;
+pub use private_policy::{
+    PrivateGroup, PrivateNetworkPolicy, PrivateNetworkPolicySpec, PrivateRule,
+};
 
 #[derive(Default)]
 struct Traffic {
@@ -24,6 +34,79 @@ fn now() -> u64 {
         .as_secs()
 }
 
+// The exported profile sends a persistent keepalive every 25 seconds.
+// A 90-second window tolerates several missed keepalives. Use monotonic
+// time for freshness; wall time is used only for display.
+const WIREGUARD_FRESHNESS: Duration = Duration::from_secs(90);
+
+#[derive(Default)]
+struct WireguardStatus {
+    generation: u64,
+    active: bool,
+    last: Option<(SocketAddr, u64, Instant)>,
+    last_handshake: Option<u64>,
+    rtt: Option<(u32, Instant)>,
+    reconnects: u64,
+    endpoint_changes: u64,
+}
+
+#[derive(Debug, Serialize)]
+pub struct WireguardStatusView {
+    pub online: bool,
+    pub last: Option<u64>,
+    pub ip: Option<IpAddr>,
+    pub last_handshake: Option<u64>,
+    pub handshake_rtt_ms: Option<u32>,
+    pub reconnects: u64,
+    pub endpoint_changes: u64,
+}
+
+/// A generation-fenced observation handle owned by one WireGuard worker.
+/// Rule downloads and transmitted bytes do not prove peer liveness.
+pub struct WireguardPresence {
+    status: Arc<Mutex<WireguardStatus>>,
+    generation: u64,
+}
+impl WireguardPresence {
+    pub fn handshake(&self, rtt_ms: Option<u32>) {
+        let mut status = self.status.lock();
+        if status.generation == self.generation {
+            status.last_handshake = Some(now());
+            status.rtt = rtt_ms.map(|rtt| (rtt, Instant::now()));
+        }
+    }
+    pub fn authenticated(&self, peer: SocketAddr) {
+        let mut status = self.status.lock();
+        if status.generation != self.generation {
+            return;
+        }
+        let observed = Instant::now();
+        if let Some((old, _, last)) = status.last {
+            if !status.active || observed.saturating_duration_since(last) >= WIREGUARD_FRESHNESS {
+                status.reconnects = status.reconnects.saturating_add(1);
+                status.rtt = None;
+            }
+            if old != peer {
+                status.endpoint_changes = status.endpoint_changes.saturating_add(1);
+            }
+        }
+        status.active = true;
+        status.last = Some((peer, now(), observed));
+    }
+    pub fn disconnected(&self) {
+        let mut status = self.status.lock();
+        if status.generation == self.generation {
+            status.active = false;
+            status.rtt = None;
+        }
+    }
+}
+impl Drop for WireguardPresence {
+    fn drop(&mut self) {
+        self.disconnected();
+    }
+}
+
 #[derive(Clone)]
 pub struct Account {
     pub id: String,
@@ -32,6 +115,7 @@ pub struct Account {
     pub rules_only: bool,
     revoked: watch::Sender<bool>,
     traffic: Arc<Traffic>,
+    wireguard: Arc<Mutex<WireguardStatus>>,
 }
 impl Account {
     fn new(id: String, secret: String, address: Option<IpAddr>) -> Self {
@@ -42,12 +126,46 @@ impl Account {
             rules_only: false,
             revoked: watch::channel(false).0,
             traffic: Default::default(),
+            wireguard: Default::default(),
         }
     }
     pub fn connect(&self, peer: SocketAddr) -> Connection {
         *self.traffic.last.lock() = Some((peer.ip(), now()));
         self.traffic.active.fetch_add(1, Relaxed);
         Connection(self.traffic.clone())
+    }
+    pub fn wireguard_session(&self) -> WireguardPresence {
+        let mut status = self.wireguard.lock();
+        status.generation = status.generation.wrapping_add(1);
+        status.active = false;
+        status.rtt = None;
+        WireguardPresence {
+            status: self.wireguard.clone(),
+            generation: status.generation,
+        }
+    }
+    pub fn wireguard_status(&self) -> WireguardStatusView {
+        let status = self.wireguard.lock();
+        let online = !self.is_revoked()
+            && status.active
+            && status
+                .last
+                .is_some_and(|(_, _, at)| at.elapsed() < WIREGUARD_FRESHNESS);
+        WireguardStatusView {
+            online,
+            last: status.last.map(|(_, at, _)| at),
+            ip: status.last.map(|(peer, _, _)| peer.ip()),
+            last_handshake: status.last_handshake,
+            handshake_rtt_ms: status
+                .rtt
+                .filter(|(_, at)| online && at.elapsed() < WIREGUARD_FRESHNESS)
+                .map(|(rtt, _)| rtt),
+            reconnects: status.reconnects,
+            endpoint_changes: status.endpoint_changes,
+        }
+    }
+    pub fn is_revoked(&self) -> bool {
+        *self.revoked.borrow()
     }
     pub async fn revoked(&self) {
         let _ = self.revoked.subscribe().wait_for(|b| *b).await;
@@ -81,10 +199,12 @@ pub enum Endpoint {
     Wireguard {
         public_key: String,
         reserved: Vec<IpAddr>,
+        private_network: bool,
     },
     ReadOnly,
 }
 struct Listener {
+    epoch: watch::Sender<bool>,
     port: u16,
     endpoint: Endpoint,
     bootstrap: Vec<Account>,
@@ -159,6 +279,16 @@ struct Record {
 struct Store {
     revision: u64,
     rows: BTreeMap<String, Record>,
+    // Explicit administrator-owned credential UUID -> canonical WireGuard
+    // device UUID. An existing device database has no cross-protocol grants.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    private_bindings: BTreeMap<String, String>,
+    // Old exported proxy-only profiles must never dial the host LAN after
+    // an identity is unbound or the listener is disabled and restarted.
+    #[serde(default)]
+    private_namespace_reserved: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    private_network_policy: Option<PrivateNetworkPolicy>,
 }
 #[derive(Default)]
 struct State {
@@ -166,11 +296,18 @@ struct State {
     broken: bool,
     listeners: BTreeMap<String, Listener>,
     accounts: BTreeMap<String, Account>,
+    private_policy_snapshot: Arc<PrivateNetworkPolicy>,
 }
 #[derive(Default)]
 pub struct Devices {
     state: RwLock<State>,
     changes: watch::Sender<u64>,
+    // Latch the reserved private namespace until process restart. Losing
+    // the WireGuard listener must not cause ordinary proxy fallback.
+    private_network_reserved: AtomicBool,
+    private_ha_mode: AtomicBool,
+    private_policy_runtime: AtomicBool,
+    private_policy_changes: watch::Sender<u64>,
 }
 impl Devices {
     pub(super) fn open(dir: &Path) -> Self {
@@ -182,7 +319,25 @@ impl Devices {
                 .ok()
                 .and_then(|b| serde_json::from_slice::<Store>(&b).ok())
             {
-                Some(store) => {
+                Some(store)
+                    if store
+                        .private_network_policy
+                        .as_ref()
+                        .is_none_or(|p| p.valid_persisted()) =>
+                {
+                    if store.private_namespace_reserved
+                        || !store.private_bindings.is_empty()
+                        || store
+                            .private_network_policy
+                            .as_ref()
+                            .is_some_and(|p| p.enabled)
+                    {
+                        devices.reserve_private_network();
+                    }
+                    if let Some(policy) = &store.private_network_policy {
+                        state.private_policy_snapshot = Arc::new(policy.clone());
+                        devices.private_policy_changes.send_replace(policy.revision);
+                    }
                     for (id, r) in &store.rows {
                         state.accounts.insert(
                             id.clone(),
@@ -191,7 +346,12 @@ impl Devices {
                     }
                     state.store = store;
                 }
-                None => state.broken = true,
+                _ => {
+                    // Corrupted private policy/account storage must never
+                    // reopen a previously reserved namespace as host-LAN.
+                    devices.reserve_private_network();
+                    state.broken = true;
+                }
             },
         }
         drop(state);
@@ -204,21 +364,70 @@ impl Devices {
         endpoint: Endpoint,
         users: Vec<(String, String)>,
     ) {
+        let private_capable = matches!(
+            &endpoint,
+            Endpoint::Wireguard {
+                private_network: true,
+                ..
+            }
+        );
         let bootstrap = users
             .into_iter()
             .map(|(id, s)| Account::new(id, s, None))
             .collect();
-        self.state.write().listeners.insert(
+        let mut state = self.state.write();
+        // A dynamic WG listener is mesh-capable even while disabled. Merely
+        // starting a never-enabled listener must not alter ordinary routing.
+        // Legacy static callers retain their original reservation semantics.
+        if private_capable
+            && (!self.private_policy_runtime()
+                || state.store.private_namespace_reserved
+                || state.private_policy_snapshot.enabled
+                || !state.store.private_bindings.is_empty())
+        {
+            self.reserve_private_network();
+        }
+        if let Some(old) = state.listeners.insert(
             protocol.into(),
             Listener {
+                epoch: watch::channel(false).0,
                 port,
                 endpoint,
                 bootstrap,
             },
-        );
+        ) {
+            old.epoch.send_replace(true);
+        }
     }
+    /// Reserve before encrypted listeners start accepting requests. This is
+    /// intentionally one-way for the lifetime of this Devices instance.
+    pub fn reserve_private_network(&self) {
+        self.private_network_reserved
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    pub fn enable_private_ha_mode(&self) {
+        self.private_ha_mode.store(true, Relaxed);
+    }
+
+    pub fn private_ha_mode(&self) -> bool {
+        self.private_ha_mode.load(Relaxed)
+    }
+
+    pub fn private_network_reserved(&self) -> bool {
+        self.private_network_reserved
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
     pub fn detach(&self, protocol: &str) {
-        self.state.write().listeners.remove(protocol);
+        let mut state = self.state.write();
+        if let Some(old) = state.listeners.remove(protocol) {
+            old.epoch.send_replace(true);
+            if protocol == "wireguard" {
+                self.private_policy_runtime
+                    .store(false, std::sync::atomic::Ordering::Release);
+            }
+        }
     }
     pub fn subscribe(&self) -> watch::Receiver<u64> {
         self.changes.subscribe()
@@ -264,6 +473,57 @@ impl Devices {
             .map(|r| r.name.clone())
     }
 
+    /// Resolve one private DNS label without revealing credentials. An
+    /// administrator-provided name is accepted only when unambiguous; the
+    /// stable UUID label is independent of display-name changes.
+    pub fn private_dns_lookup(&self, label: &str) -> Option<(String, std::net::Ipv4Addr)> {
+        let state = self.state.read();
+        let listener = state.listeners.get("wireguard")?;
+        if state.broken
+            || !matches!(
+                listener.endpoint,
+                Endpoint::Wireguard {
+                    private_network: true,
+                    ..
+                }
+            )
+        {
+            return None;
+        }
+        let mut matches = state.store.rows.iter().filter_map(|(id, record)| {
+            if record.protocol != "wireguard"
+                || !record.enabled
+                || record.target == "deny"
+                || !listener.accepts(record)
+                || listener.has_startup(id)
+            {
+                return None;
+            }
+            let IpAddr::V4(ip) = record.address? else {
+                return None;
+            };
+            if ip.octets()[..3] != [10, 77, 0]
+                || !(2..=254).contains(&ip.octets()[3])
+                || state
+                    .store
+                    .rows
+                    .values()
+                    .filter(|row| row.address == Some(ip.into()))
+                    .count()
+                    != 1
+            {
+                return None;
+            }
+            let stable = label
+                .strip_prefix("device-")
+                .is_some_and(|value| value == id);
+            let by_name = !label.starts_with("device-") && record.name.eq_ignore_ascii_case(label);
+            (stable || by_name).then(|| (id.clone(), ip))
+        });
+        let first = matches.next()?;
+        matches.next().is_none().then_some(first)
+    }
+
     pub fn target(&self, protocol: &str, user: &str) -> Option<String> {
         let state = self.state.read();
         state
@@ -303,6 +563,13 @@ enum Command {
     Delete {
         id: String,
     },
+    BindPrivate {
+        id: String,
+        private_id: String,
+    },
+    UnbindPrivate {
+        id: String,
+    },
     ExportStartup {
         protocol: String,
         id: String,
@@ -310,6 +577,12 @@ enum Command {
     },
     Export {
         id: String,
+        host: String,
+    },
+    /// Explicitly select the two managed credentials for a single client profile.
+    ExportMixed {
+        id: String,
+        private_id: String,
         host: String,
     },
 }
@@ -377,18 +650,22 @@ impl State {
                        enabled: bool,
                        managed: bool,
                        available: bool,
+                       private_endpoint_available: bool,
                        export_blocked: Option<&str>| {
             let t = &a.traffic;
-            let (ip, last) = t.last.lock().unzip();
-            let active = t.active.load(Relaxed);
-            let online = active > 0
-                && (protocol != "wireguard"
-                    || last.is_some_and(|at| now().saturating_sub(at) < 180));
-            rows.push(json!({"id":a.id,"protocol":protocol,"name":name,"managed":managed,"target":target,"enabled":enabled,"available":available,"export_blocked":export_blocked,"ip":ip,"last":last,"online":online,"up":t.up.load(Relaxed),"down":t.down.load(Relaxed)}));
+            let wg = (protocol == "wireguard").then(|| a.wireguard_status());
+            let (ip, last, online) = match &wg {
+                Some(status) => (status.ip, status.last, status.online && enabled),
+                None => {
+                    let (ip, last) = t.last.lock().unzip();
+                    (ip, last, t.active.load(Relaxed) > 0)
+                }
+            };
+            rows.push(json!({"id":a.id,"protocol":protocol,"name":name,"managed":managed,"target":target,"enabled":enabled,"available":available,"private_endpoint_available":private_endpoint_available,"export_blocked":export_blocked,"ip":ip,"last":last,"online":online,"up":t.up.load(Relaxed),"down":t.down.load(Relaxed),"private_ip":a.address,"wireguard_status":wg,"private_device_id":if managed { self.store.private_bindings.get(&a.id) } else { None }}));
         };
         for (p, l) in &self.listeners {
             listeners.push(
-                json!({"protocol":p,"host":l.default_host(local_ips),"port":l.port,"supported":self.listener(p).is_ok()}),
+                json!({"protocol":p,"host":l.default_host(local_ips),"port":l.port,"supported":self.account_listener(p).is_ok(),"private_network":matches!(&l.endpoint, Endpoint::Wireguard { private_network: true, .. })}),
             );
             for a in &l.bootstrap {
                 let b = doc
@@ -404,6 +681,7 @@ impl State {
                     target != "deny",
                     false,
                     true,
+                    false,
                     self.startup_export(doc, p, l, a).err(),
                 );
             }
@@ -411,7 +689,9 @@ impl State {
         for (id, r) in &self.store.rows {
             let listener = self.listener(&r.protocol).ok();
             let available = listener.is_some_and(|l| l.accepts(r));
-            let conflict = listener.is_some_and(|l| l.has_startup(id));
+            let account_listener = self.account_listener(&r.protocol).ok();
+            let conflict = account_listener.is_some_and(|l| l.has_startup(id));
+            let private_endpoint_available = self.private_endpoint(id, r).is_some();
             add(
                 &r.protocol,
                 &self.accounts[id],
@@ -420,11 +700,46 @@ impl State {
                 r.enabled,
                 true,
                 available,
+                private_endpoint_available,
                 conflict.then_some("conflict"),
             );
         }
         json!({"revision":self.store.revision,"local_ips":local_ips,"listeners":listeners,"rows":rows})
     }
+    // Mixed profiles use their authenticated proxy to fetch rules; the
+    // WireGuard device endpoint does not require a separate TUIC listener.
+    fn private_endpoint(&self, id: &str, row: &Record) -> Option<&Listener> {
+        if row.protocol != "wireguard" || !row.enabled || row.target == "deny" {
+            return None;
+        }
+        self.listeners.get("wireguard").filter(|listener| {
+            matches!(
+                &listener.endpoint,
+                Endpoint::Wireguard {
+                    private_network: true,
+                    ..
+                }
+            ) && !listener.has_startup(id)
+                && listener.accepts(row)
+        })
+    }
+
+    fn account_listener(&self, p: &str) -> Result<&Listener, String> {
+        if let Some(listener) = self.listeners.get(p).filter(|listener| {
+            p == "wireguard"
+                && matches!(
+                    &listener.endpoint,
+                    Endpoint::Wireguard {
+                        private_network: true,
+                        ..
+                    }
+                )
+        }) {
+            return Ok(listener);
+        }
+        self.listener(p)
+    }
+
     fn listener(&self, p: &str) -> Result<&Listener, String> {
         if p == "wireguard" && !self.listeners.contains_key("tuic") {
             return Err("WireGuard profiles need TUIC for rule downloads".into());
@@ -436,6 +751,52 @@ impl State {
     }
 }
 impl Center {
+    /// Persist the one-way namespace reservation before the listener is
+    /// allowed to accept private traffic. A later restart without WireGuard
+    /// must not turn old exported private routes into host-LAN routes.
+    pub fn reserve_private_network_namespace(&self) -> Result<(), String> {
+        let _lock = self.writer.lock();
+        let view = self.view();
+        let mut state = self.devices.state.write();
+        // The in-memory guard remains on even if persisting fails.
+        self.devices.reserve_private_network();
+        if state.broken || view.broken {
+            return Err("Damaged account or policy storage".into());
+        }
+        if state.store.private_namespace_reserved {
+            return Ok(());
+        }
+        let parent = self
+            .path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .ok_or("Private network requires persistent account storage")?;
+        let path = parent.join("devices.json");
+        let mut next = state.store.clone();
+        next.private_namespace_reserved = true;
+        next.revision = next.revision.checked_add(1).ok_or("Revision overflow")?;
+        let save = || -> std::io::Result<()> {
+            let mut f = tempfile::NamedTempFile::new_in(parent)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                f.as_file()
+                    .set_permissions(std::fs::Permissions::from_mode(0o600))?;
+            }
+            f.write_all(&serde_json::to_vec(&next)?)?;
+            f.as_file().sync_all()?;
+            f.persist(&path)?;
+            // The new directory entry must survive a crash as well.
+            #[cfg(unix)]
+            std::fs::File::open(parent)?.sync_all()?;
+            Ok(())
+        };
+        save().map_err(|_| "Cannot persist private namespace reservation")?;
+        state.store = next;
+        self.devices.changes.send_replace(state.store.revision);
+        Ok(())
+    }
+
     fn devices_api(&self, request: Option<Change>) -> Result<Value, String> {
         let _lock = self.writer.lock();
         let view = self.view();
@@ -445,7 +806,9 @@ impl Center {
             return Err("Damaged account or policy storage".into());
         }
         let Some(change) = request else {
-            return Ok(state.list(doc));
+            let mut result = state.list(doc);
+            result["private_ha_mode"] = json!(self.devices.private_ha_mode());
+            return Ok(result);
         };
         if change.revision != state.store.revision {
             return Err("Revision conflict. Reload accounts.".into());
@@ -459,7 +822,7 @@ impl Center {
                 target,
             } => {
                 let (name, target) = checked(name, target, doc)?;
-                let l = state.listener(&protocol)?;
+                let l = state.account_listener(&protocol)?;
                 let address = if let Endpoint::Wireguard { reserved, .. } = &l.endpoint {
                     Some(
                         (2..=254)
@@ -490,8 +853,9 @@ impl Center {
             }
             Command::Edit { id, name, target } => {
                 let row = next.rows.get_mut(&id).ok_or("Unknown device")?;
+                let was_denied = row.target == "deny";
                 (row.name, row.target) = checked(name, target, doc)?;
-                refresh = false;
+                refresh = was_denied != (row.target == "deny");
                 id
             }
             Command::Enable { id, enabled } => {
@@ -500,13 +864,38 @@ impl Center {
             }
             Command::Rotate { id } => {
                 let row = next.rows.get_mut(&id).ok_or("Unknown device")?;
-                let l = state.listener(&row.protocol)?;
+                let l = state.account_listener(&row.protocol)?;
                 row.secret = l.generate();
                 row.feed_secret = row.address.map(|_| l.generate());
                 id
             }
             Command::Delete { id } => {
                 next.rows.remove(&id).ok_or("Unknown device")?;
+                // Never transfer a stale grant to a replacement at the same
+                // address or with the same display name.
+                next.private_bindings.remove(&id);
+                next.private_bindings.retain(|_, device| device != &id);
+                id
+            }
+            Command::BindPrivate { id, private_id } => {
+                if self.devices.private_policy_runtime() && !state.store.private_namespace_reserved
+                {
+                    return Err("Private network startup initialization required; restart with an explicit private ACL".into());
+                }
+                if self.devices.private_ha_mode() {
+                    return Err("Private proxy-only binding is unavailable in HA mode; export a mixed WireGuard profile".into());
+                }
+                state.check_private_binding(&id, &private_id)?;
+                refresh = next.private_bindings.get(&id) != Some(&private_id);
+                next.private_bindings.insert(id.clone(), private_id);
+                next.private_namespace_reserved = true;
+                id
+            }
+            Command::UnbindPrivate { id } => {
+                state.check_private_source(&id)?;
+                // Unbinding remains possible while the listener/device is
+                // unavailable. Refreshing the credential revokes old sessions.
+                refresh = next.private_bindings.remove(&id).is_some();
                 id
             }
             Command::ExportStartup { protocol, id, host } => {
@@ -535,18 +924,81 @@ impl Center {
                 }
                 return export::profile(&id, &record, l, &host, None);
             }
+            Command::ExportMixed {
+                id,
+                private_id,
+                host,
+            } => {
+                if self.devices.private_policy_runtime() && !state.private_policy_snapshot.enabled {
+                    return Err("Private network policy is disabled".into());
+                }
+                let r = next.rows.get(&id).ok_or("Unknown proxy device")?;
+                let device = next.rows.get(&private_id).ok_or("Unknown private device")?;
+                let l = state.listener(&r.protocol)?;
+                // The private endpoint does not need a separate TUIC rules-only
+                // listener: the existing authenticated proxy handles rule fetch.
+                let private_listener = state
+                    .private_endpoint(&private_id, device)
+                    .ok_or("Private device unavailable")?;
+                if !r.enabled || l.has_startup(&id) || !l.accepts(r) || r.target == "deny" {
+                    return Err("Device unavailable".into());
+                }
+                return export::profile_with_private(
+                    &id,
+                    r,
+                    l,
+                    &host,
+                    None,
+                    Some((&private_id, device, private_listener)),
+                );
+            }
             Command::Export { id, host } => {
                 let r = next.rows.get(&id).ok_or("Unknown device")?;
                 let l = state.listener(&r.protocol)?;
                 if !r.enabled || l.has_startup(&id) || !l.accepts(r) {
                     return Err("Device unavailable".into());
                 }
+                if let Some(private_id) = state.store.private_bindings.get(&id) {
+                    if self.devices.private_ha_mode() {
+                        return Err("Private proxy-only export is unavailable in HA mode; export a mixed WireGuard profile".into());
+                    }
+                    state.check_private_binding(&id, private_id)?;
+                    return export::profile_bound_private(&id, r, l, &host);
+                }
+                if self.devices.private_policy_runtime() && !self.devices.private_network_reserved()
+                {
+                    if let Endpoint::Wireguard {
+                        public_key,
+                        reserved,
+                        ..
+                    } = &l.endpoint
+                    {
+                        let ordinary_listener = Listener {
+                            epoch: l.epoch.clone(),
+                            port: l.port,
+                            endpoint: Endpoint::Wireguard {
+                                public_key: public_key.clone(),
+                                reserved: reserved.clone(),
+                                private_network: false,
+                            },
+                            bootstrap: Vec::new(),
+                        };
+                        return export::profile(
+                            &id,
+                            r,
+                            &ordinary_listener,
+                            &host,
+                            state.listeners.get("tuic"),
+                        );
+                    }
+                }
                 return export::profile(&id, r, l, &host, state.listeners.get("tuic"));
             }
         };
         next.revision = next.revision.checked_add(1).ok_or("Revision overflow")?;
         let path = self.path.with_file_name("devices.json");
-        let save = || -> std::io::Result<()> {
+        let mut renamed = false;
+        let mut save = || -> std::io::Result<()> {
             let mut f = tempfile::NamedTempFile::new_in(path.parent().unwrap())?;
             #[cfg(unix)]
             {
@@ -557,9 +1009,20 @@ impl Center {
             f.write_all(&serde_json::to_vec(&next)?)?;
             f.as_file().sync_all()?;
             f.persist(&path)?;
+            renamed = true;
+            #[cfg(unix)]
+            std::fs::File::open(path.parent().unwrap())?.sync_all()?;
             Ok(())
         };
-        save().map_err(|_| "Cannot persist accounts")?;
+        // A failure after rename is ambiguous. Keep the current account
+        // snapshot inaccessible and reserved rather than allowing stale
+        // credentials or an old ACL to authorize traffic.
+        if save().is_err() {
+            if renamed {
+                self.invalidate_private_policy_storage(&mut state);
+            }
+            return Err("Cannot persist accounts".into());
+        }
         if refresh {
             let old = state.accounts.remove(&id);
             if let Some(r) = next.rows.get(&id) {
@@ -573,9 +1036,14 @@ impl Center {
                 a.revoked.send_replace(true);
             }
         }
+        if next.private_namespace_reserved {
+            self.devices.reserve_private_network();
+        }
         state.store = next;
         self.devices.changes.send_replace(state.store.revision);
-        Ok(state.list(doc))
+        let mut result = state.list(doc);
+        result["private_ha_mode"] = json!(self.devices.private_ha_mode());
+        Ok(result)
     }
 }
 

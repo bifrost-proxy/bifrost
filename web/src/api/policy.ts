@@ -123,20 +123,33 @@ export interface Device {
   export_blocked: "requires_auto" | "missing_credentials" | "conflict" | null;
   enabled: boolean;
   available: boolean;
+  private_endpoint_available?: boolean;
   online: boolean;
   last: number | null;
   ip: string | null;
   up: number;
   down: number;
+  private_ip?: string | null;
+  private_device_id?: string | null;
+  wireguard_status?: {
+    online: boolean;
+    last: number | null;
+    last_handshake: number | null;
+    handshake_rtt_ms: number | null;
+    reconnects: number;
+    endpoint_changes: number;
+  } | null;
 }
 export interface Accounts {
   revision: number;
+  private_ha_mode?: boolean;
   local_ips?: string[];
   listeners: {
     protocol: string;
     host: string;
     port: number;
     supported: boolean;
+    private_network?: boolean;
   }[];
   rows: Device[];
 }
@@ -179,6 +192,14 @@ export const exportDevice = (
     id,
     host,
   });
+export const exportMixedDevice = (
+  revision: number,
+  id: string,
+  privateId: string,
+  host: string,
+) => post<Profile>(devicesPath, {
+  action: "export_mixed", revision, id, private_id: privateId, host,
+});
 export function profileFile(profile: Profile, format: "bpf" | "json") {
   return format === "json"
     ? new Blob([JSON.stringify(profile.config, null, 2)], {
@@ -188,3 +209,43 @@ export function profileFile(profile: Profile, format: "bpf" | "json") {
         type: "application/octet-stream",
       });
 }
+
+export interface PrivateNetworkRule {
+  from: string;
+  to: string;
+  tcp: number[];
+  udp: number[];
+}
+
+export interface PrivateNetworkGroup {
+  id: string;
+  members: string[];
+  mutual: boolean;
+  tcp: number[];
+  udp: number[];
+}
+
+export interface PrivateNetworkPolicy {
+  enabled: boolean;
+  rules: PrivateNetworkRule[];
+  groups: PrivateNetworkGroup[];
+}
+
+export interface PrivateNetworkSnapshot extends PrivateNetworkPolicy {
+  revision: number;
+  supported: boolean;
+  hot_update: boolean;
+  initialization_required: boolean;
+  effective: boolean;
+  reserved: boolean;
+  ha_mode: boolean;
+  listener_available: boolean;
+}
+
+const privateNetworkPath = "/policy/private-network";
+export const loadPrivateNetwork = () =>
+  get<PrivateNetworkSnapshot>(privateNetworkPath);
+export const applyPrivateNetwork = (
+  revision: number,
+  policy: PrivateNetworkPolicy,
+) => post<PrivateNetworkSnapshot>(privateNetworkPath, { revision, ...policy });

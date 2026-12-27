@@ -293,3 +293,43 @@ Temporarily start with `RUST_LOG=warn,bifrost_proxy::proxy::encrypted=trace,bifr
 - **Proxy status 407**. Check the authentication switch, account status and client password. The Web UI login and proxy credentials are separate.
 - **Certificate validation fails**. Check the protocol, hostname, system clock and CA pin. HTTPS and Trojan pins are distinct. Destination certificate verification is independent.
 - **Rule does not match**. Use uppercase letters, digits and underscores after `?env=`. Match the proxy scheme, host and port in `ENDPOINT`, omitting query parameters. Restart after environment changes. See [Routing rules](./routing.md).
+
+### Experimental WireGuard private device network (opt-in)
+
+Create separate managed WireGuard accounts first. Set the startup environment
+variable `BIFROST_WIREGUARD_PRIVATE_NETWORK_ACL` to enable the private
+10.77.0.0/24 network on the WireGuard listener, e.g.:
+
+```bash
+export BIFROST_WIREGUARD_PRIVATE_NETWORK_ACL='{"rules":[{"from":"00000000-0000-0000-0000-000000000001","to":"00000000-0000-0000-0000-000000000002","tcp":[7455]}]}'
+```
+
+Replace the example UUIDs with actual managed device account IDs. TCP and UDP
+ports are explicit; an empty rule list denies all peer connections. Re-export
+WireGuard profiles to place the private CIDR ahead of private-address DIRECT.
+Mac hosts serving native applications need an OS-level WireGuard interface.
+Keep Sill's pairing and TLS enabled; never expose its service directly.
+This is IPv4 TCP/UDP on the same listener only, not a general-purpose mesh
+with ICMP, subnet routing or direct NAT traversal.
+See [design](https://github.com/bifrost-proxy/bifrost/blob/main/design/wireguard-private-network.md).
+
+
+Private access can use either client mode:
+
+- **Mixed sing-box profile:** select the WireGuard account assigned to the
+  same device when exporting a managed proxy account. Only the private CIDR
+  uses WireGuard; other destinations retain the existing gateway and rules.
+- **Proxy-only private access:** explicitly associate the managed HY2, TUIC,
+  Trojan, or Shadowsocks credential with its actual private WireGuard
+  device identity, then export the proxy account. Private destinations are
+  bridged at the server; direction and target ports are still enforced by
+  the canonical UUID ACL. An association does not make a proxy-only client
+  an inbound-reachable L3 peer or grant any port permission. Unbinding,
+  disabling, or rotating credentials invalidates old authorization.
+
+Use `device-<UUID>.bifrost.internal` or an unambiguous simple ASCII device
+name. Private DNS uses the virtual gateway at `10.77.0.1:53` and does not
+forward to public DNS. Private UDP payloads are currently limited to 1252
+bytes. Verify actual applications and clients before relying on the
+candidate; the multi-gateway control plane is not yet verified HA. Never
+publish the private application's service port directly to the internet.

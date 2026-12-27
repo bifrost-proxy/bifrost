@@ -184,6 +184,61 @@ fn dns_connection(endpoint: DnsServerType) -> Result<(SocketAddr, ConnectionConf
     Ok((addr, config))
 }
 
+// Scope the reservation to the policy authority of this proxy instance.
+pub(crate) fn private_reserved(state: Option<&bifrost_admin::AdminState>) -> bool {
+    state.is_some_and(|state| state.policies.devices.private_network_reserved())
+}
+
+pub(crate) fn is_private_overlay_host(host: &str) -> bool {
+    let normalized = host
+        .trim_matches(['[', ']'])
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    if normalized == "bifrost.internal" || normalized.ends_with(".bifrost.internal") {
+        return true;
+    }
+    match normalized.parse::<IpAddr>() {
+        Ok(IpAddr::V4(ip)) => ip.octets()[..3] == [10, 77, 0],
+        Ok(IpAddr::V6(ip)) => ip
+            .to_ipv4_mapped()
+            .is_some_and(|ip| ip.octets()[..3] == [10, 77, 0]),
+        Err(_) => false,
+    }
+}
+
+pub(crate) fn guard_host(reserved: bool, host: &str) -> std::io::Result<()> {
+    if reserved && is_private_overlay_host(host) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "private overlay requires authenticated ingress",
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn guard_addresses(reserved: bool, addresses: &[SocketAddr]) -> std::io::Result<()> {
+    if !reserved {
+        return Ok(());
+    }
+    for address in addresses {
+        guard_host(reserved, &address.ip().to_string())?;
+    }
+    Ok(())
+}
+
+pub(crate) async fn guarded_os_addrs(
+    reserved: bool,
+    host: &str,
+    port: u16,
+) -> std::io::Result<Vec<SocketAddr>> {
+    guard_host(reserved, host)?;
+    let addresses: Vec<_> = tokio::net::lookup_host((host.trim_matches(['[', ']']), port))
+        .await?
+        .collect();
+    guard_addresses(reserved, &addresses)?;
+    Ok(addresses)
+}
+
 pub(crate) async fn connect_direct(
     host: &str,
     port: u16,
@@ -192,7 +247,12 @@ pub(crate) async fn connect_direct(
 ) -> std::io::Result<tokio::net::TcpStream> {
     use crate::utils::upstream_stability::connect_tcp;
     let host = host.trim_matches(['[', ']']);
+    let reserved = dns.is_some_and(DnsResolver::private_reserved);
+    guard_host(reserved, host)?;
     if servers.is_empty() || host.parse::<IpAddr>().is_ok() {
+        if reserved {
+            return race_addresses(guarded_os_addrs(true, host, port).await?).await;
+        }
         return connect_tcp((host, port)).await;
     }
     let dns = dns.ok_or_else(|| std::io::Error::other("missing configured DNS resolver"))?;
@@ -202,7 +262,9 @@ pub(crate) async fn connect_direct(
 
 // A non-responsive first family must not stall the other. Only the winning
 // TCP socket leaves this function, so no application bytes can be duplicated.
-async fn race_addresses(mut addresses: Vec<SocketAddr>) -> std::io::Result<tokio::net::TcpStream> {
+pub(crate) async fn race_addresses(
+    mut addresses: Vec<SocketAddr>,
+) -> std::io::Result<tokio::net::TcpStream> {
     use crate::utils::upstream_stability::connect_tcp;
     use futures_util::stream::{FuturesUnordered, StreamExt};
     let Some(first) = addresses.first().copied() else {
@@ -242,6 +304,8 @@ pub struct DnsResolver {
     cache: DnsCache,
     timeout: Duration,
     verbose_logging: bool,
+    private_policies: Option<Arc<bifrost_admin::policy::Center>>,
+    private_reserved_snapshot: bool,
 }
 
 impl DnsResolver {
@@ -256,7 +320,30 @@ impl DnsResolver {
             cache: DnsCache::default(),
             timeout: Duration::from_secs(5),
             verbose_logging,
+            private_policies: None,
+            private_reserved_snapshot: false,
         }
+    }
+
+    pub(crate) fn with_private_policies(
+        mut self,
+        policies: Arc<bifrost_admin::policy::Center>,
+    ) -> Self {
+        self.private_policies = Some(policies);
+        self
+    }
+
+    pub(crate) fn with_private_reservation(mut self, reserved: bool) -> Self {
+        self.private_reserved_snapshot = reserved;
+        self
+    }
+
+    pub(crate) fn private_reserved(&self) -> bool {
+        self.private_reserved_snapshot
+            || self
+                .private_policies
+                .as_ref()
+                .is_some_and(|p| p.devices.private_network_reserved())
     }
 
     pub fn with_timeout(mut self, timeout: Duration) -> Self {
@@ -278,6 +365,8 @@ impl DnsResolver {
     }
 
     pub async fn resolve(&self, host: &str, servers: &[String]) -> Result<Option<IpAddr>> {
+        guard_host(self.private_reserved(), host)
+            .map_err(|e| BifrostError::Network(e.to_string()))?;
         if let Ok(ip) = host.parse() {
             return Ok(Some(ip));
         }
@@ -304,14 +393,37 @@ impl DnsResolver {
     }
 
     async fn resolve_all(&self, host: &str, servers: &[String]) -> Result<Vec<IpAddr>> {
+        guard_host(self.private_reserved(), host)
+            .map_err(|e| BifrostError::Network(e.to_string()))?;
         let key = servers.join(",");
+        if self.private_reserved() {
+            for server in servers {
+                if let Ok(endpoint) = DnsServerType::parse(server) {
+                    let (address, _) = dns_connection(endpoint)?;
+                    guard_host(true, &address.ip().to_string())
+                        .map_err(|e| BifrostError::Network(e.to_string()))?;
+                }
+            }
+        }
         if let Some(ips) = self.cache.get_all(host, &key).await {
+            if self.private_reserved() {
+                for ip in &ips {
+                    guard_host(true, &ip.to_string())
+                        .map_err(|e| BifrostError::Network(e.to_string()))?;
+                }
+            }
             return Ok(ips);
         }
         let mut last_error = None;
         for server in key.split(',').map(str::trim).filter(|s| !s.is_empty()) {
             match self.query(host, server).await {
                 Ok((ips, ttl)) => {
+                    if self.private_reserved() {
+                        for ip in &ips {
+                            guard_host(true, &ip.to_string())
+                                .map_err(|e| BifrostError::Network(e.to_string()))?;
+                        }
+                    }
                     if self.verbose_logging {
                         info!(%host,?ips,?ttl,"configured DNS succeeded");
                     }
@@ -346,6 +458,11 @@ impl DnsResolver {
     }
 
     async fn get_or_create_resolver(&self, server_key: &str) -> Result<Arc<TokioResolver>> {
+        if self.private_reserved() {
+            let (address, _) = dns_connection(DnsServerType::parse(server_key)?)?;
+            guard_host(true, &address.ip().to_string())
+                .map_err(|error| BifrostError::Network(error.to_string()))?;
+        }
         if let Some(resolver) = self.custom_resolvers.read().await.get(server_key) {
             return Ok(resolver.clone());
         }
@@ -407,6 +524,8 @@ impl DnsResolver {
 
     #[instrument(skip(self), fields(host = %host))]
     pub async fn resolve_with_system(&self, host: &str) -> Result<IpAddr> {
+        guard_host(self.private_reserved(), host)
+            .map_err(|e| BifrostError::Network(e.to_string()))?;
         if let Ok(ip) = IpAddr::from_str(host) {
             return Ok(ip);
         }
@@ -424,6 +543,12 @@ impl DnsResolver {
                 BifrostError::Network(format!("System DNS lookup failed for {}: {}", host, e))
             })?;
 
+        if self.private_reserved() {
+            for ip in lookup.iter() {
+                guard_host(true, &ip.to_string())
+                    .map_err(|e| BifrostError::Network(e.to_string()))?;
+            }
+        }
         lookup.iter().next().ok_or_else(|| {
             BifrostError::Network(format!(
                 "No IP addresses found for {} using system DNS",
@@ -780,5 +905,181 @@ mod tests {
                 .unwrap();
         }
         assert!(resolver.custom_resolvers.read().await.len() <= 64);
+    }
+}
+
+#[cfg(test)]
+mod private_reservation_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn reservation_blocks_literals_names_and_resolved_aliases() {
+        for host in [
+            "10.77.0.255",
+            "[::ffff:10.77.0.1]",
+            "Node.BIFROST.INTERNAL.",
+            "bifrost.internal",
+        ] {
+            assert!(guard_host(true, host).is_err(), "{host}");
+            assert!(guard_host(false, host).is_ok(), "{host}");
+        }
+        for host in [
+            "127.0.0.1",
+            "::1",
+            "10.77.1.1",
+            "example.org",
+            "notbifrost.internal",
+        ] {
+            assert!(guard_host(true, host).is_ok(), "{host}");
+        }
+        assert!(guard_addresses(
+            true,
+            &[
+                "127.0.0.1:80".parse().unwrap(),
+                "10.77.0.1:80".parse().unwrap()
+            ]
+        )
+        .is_err());
+        let dns = DnsResolver::new(false).with_private_reservation(true);
+        assert!(dns.resolve("x.bifrost.internal", &[]).await.is_err());
+        assert!(dns.resolve_with_system("x.bifrost.internal").await.is_err());
+        assert!(connect_direct("10.77.0.1", 80, Some(&dns), &[])
+            .await
+            .is_err());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        assert!(connect_direct(
+            "127.0.0.1",
+            listener.local_addr().unwrap().port(),
+            Some(&dns),
+            &[]
+        )
+        .await
+        .is_ok());
+    }
+
+    // A real local DNS exchange verifies that freshly received answers,
+    // rather than only pre-populated cache entries, cannot escape reservation.
+    #[tokio::test]
+    async fn reservation_rejects_fresh_dns_alias_answers_over_udp() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let server = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let servers = vec![server.local_addr().unwrap().to_string()];
+        let hits = Arc::new(AtomicUsize::new(0));
+        let observed = hits.clone();
+        let task = tokio::spawn(async move {
+            let mut buffer = [0u8; 4096];
+            while let Ok((size, peer)) = server.recv_from(&mut buffer).await {
+                let query = &buffer[..size];
+                if query.len() < 17 || query[4..6] != [0, 1] {
+                    continue;
+                }
+                // Locate the (uncompressed) question name and type/class.
+                let mut end = 12;
+                while end < query.len() && query[end] != 0 {
+                    end += usize::from(query[end]) + 1;
+                }
+                end += 1;
+                if end + 4 > query.len() {
+                    continue;
+                }
+                let kind = u16::from_be_bytes([query[end], query[end + 1]]);
+                let rdata: &[u8] = match kind {
+                    1 => &[10, 77, 0, 8],
+                    28 => &[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 10, 77, 0, 8],
+                    _ => continue,
+                };
+                observed.fetch_add(1, Ordering::SeqCst);
+                let mut response = vec![query[0], query[1], 0x81, 0x80, 0, 1, 0, 1, 0, 0, 0, 0];
+                response.extend_from_slice(&query[12..end + 4]);
+                response.extend_from_slice(&[0xc0, 0x0c]);
+                response.extend_from_slice(&kind.to_be_bytes());
+                response.extend_from_slice(&[0, 1, 0, 0, 0, 60]);
+                response.extend_from_slice(&(rdata.len() as u16).to_be_bytes());
+                response.extend_from_slice(rdata);
+                server.send_to(&response, peer).await.unwrap();
+            }
+        });
+        let storage = tempfile::tempdir().unwrap();
+        let center = Arc::new(bifrost_admin::policy::Center::open(storage.path()));
+        let dns = DnsResolver::new(false)
+            .with_private_policies(center.clone())
+            .with_timeout(Duration::from_secs(2));
+        // RFC 6761 forbids forwarding .invalid queries; use absolute
+        // synthetic names under example.com with only our loopback resolver.
+        let first = dns
+            .resolve("first.mesh-fixture.example.com.", &servers)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(is_private_overlay_host(&first.to_string()));
+        assert!(hits.load(Ordering::SeqCst) > 0, "fixture was not queried");
+        center.reserve_private_network_namespace().unwrap();
+        let before = hits.load(Ordering::SeqCst);
+        let error = dns
+            .resolve("fresh-alias.mesh-fixture.example.com.", &servers)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("private overlay"), "{error}");
+        assert!(
+            hits.load(Ordering::SeqCst) > before,
+            "fixture did not receive a fresh query"
+        );
+        let before = hits.load(Ordering::SeqCst);
+        assert!(dns
+            .resolve("reserved.bifrost.internal", &servers)
+            .await
+            .is_err());
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            before,
+            "private namespace was queried"
+        );
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn reservation_rechecks_preexisting_cached_dns_and_resolver_after_activation() {
+        let storage = tempfile::tempdir().unwrap();
+        let center = Arc::new(bifrost_admin::policy::Center::open(storage.path()));
+        let dns = DnsResolver::new(false).with_private_policies(center.clone());
+        let servers = vec!["127.0.0.1:53".to_owned()];
+        dns.cache
+            .put("alias.invalid", &servers[0], "10.77.0.8".parse().unwrap())
+            .await;
+        dns.cache
+            .put(
+                "mapped.invalid",
+                &servers[0],
+                "::ffff:10.77.0.9".parse().unwrap(),
+            )
+            .await;
+        dns.cache
+            .put(
+                "ordinary.invalid",
+                &servers[0],
+                "127.0.0.1".parse().unwrap(),
+            )
+            .await;
+        let private_server = "10.77.0.3:53";
+        assert!(dns.get_or_create_resolver(private_server).await.is_ok());
+        assert_eq!(
+            dns.resolve("alias.invalid", &servers).await.unwrap(),
+            Some("10.77.0.8".parse().unwrap())
+        );
+        center.reserve_private_network_namespace().unwrap();
+        for name in ["alias.invalid", "mapped.invalid"] {
+            let error = dns.resolve(name, &servers).await.unwrap_err();
+            assert!(error.to_string().contains("private overlay"), "{error}");
+            assert!(dns.resolve_addrs(name, 443, &servers).await.is_err());
+        }
+        let error = match dns.get_or_create_resolver(private_server).await {
+            Ok(_) => panic!("cached private DNS resolver escaped reservation"),
+            Err(error) => error,
+        };
+        assert!(error.to_string().contains("private overlay"), "{error}");
+        assert_eq!(
+            dns.resolve("ordinary.invalid", &servers).await.unwrap(),
+            Some("127.0.0.1".parse().unwrap())
+        );
     }
 }
