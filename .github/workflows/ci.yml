@@ -423,7 +423,8 @@ jobs:
     runs-on: ubuntu-latest
     env:
       CARGO_PROFILE_DEV_DEBUG: "line-tables-only"
-      CARGO_UDEPS_JOBS: "4"
+      # Keep cargo-udeps capped at 2 jobs to prevent ubuntu-latest 16 GB OOM (#614).
+      CARGO_UDEPS_JOBS: "2"
       SKIP_UDEPS: ${{ needs.classify.outputs.deps_changed != 'true' && '1' || '0' }}
     steps:
       - uses: actions/checkout@v4
