@@ -141,6 +141,7 @@ export interface Device {
 }
 export interface Accounts {
   revision: number;
+  private_ha_mode?: boolean;
   local_ips?: string[];
   listeners: {
     protocol: string;

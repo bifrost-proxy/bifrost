@@ -20,6 +20,7 @@ pub struct PrivateHaGuard {
 }
 pub struct PrivateHaProjection {
     pub revision: u64,
+    pub credential_commitment: [u8; 32],
     pub gateway_public_key: String,
     pub reserved: Vec<IpAddr>,
     pub rows: Vec<PrivateHaRow>,
@@ -27,12 +28,75 @@ pub struct PrivateHaProjection {
     pub guard: PrivateHaGuard,
 }
 
+/// Keyed, domain/network/revision-separated credential commitment. Raw
+/// credentials and unkeyed password hashes never enter exported snapshots.
+fn credential_commitment(
+    state: &State,
+    listener: &Listener,
+    network: u128,
+    key: &[u8; 32],
+) -> Option<[u8; 32]> {
+    use ring::hmac;
+    if network == 0 || *key == [0; 32] {
+        return None;
+    }
+    let key = hmac::Key::new(hmac::HMAC_SHA256, key);
+    let mut ctx = hmac::Context::with_key(&key);
+    fn field(ctx: &mut hmac::Context, bytes: &[u8]) {
+        ctx.update(&(bytes.len() as u64).to_be_bytes());
+        ctx.update(bytes);
+    }
+    field(&mut ctx, b"bifrost/private-ha/credential-commitment/v1");
+    field(&mut ctx, &network.to_be_bytes());
+    field(&mut ctx, &state.store.revision.to_be_bytes());
+    let Endpoint::Wireguard { public_key, .. } = &listener.endpoint else {
+        return None;
+    };
+    field(&mut ctx, public_key.as_bytes());
+    field(&mut ctx, &(state.store.rows.len() as u64).to_be_bytes());
+    for (id, row) in &state.store.rows {
+        field(&mut ctx, id.as_bytes());
+        field(&mut ctx, row.protocol.as_bytes());
+        field(&mut ctx, row.secret.as_bytes());
+        match &row.feed_secret {
+            Some(secret) => {
+                field(&mut ctx, &[1]);
+                field(&mut ctx, secret.as_bytes());
+            }
+            None => field(&mut ctx, &[0]),
+        }
+    }
+    let mut bootstrap = listener.bootstrap.iter().collect::<Vec<_>>();
+    bootstrap.sort_by(|a, b| a.id.cmp(&b.id));
+    if bootstrap.windows(2).any(|w| w[0].id == w[1].id) {
+        return None;
+    }
+    field(&mut ctx, &(bootstrap.len() as u64).to_be_bytes());
+    for account in bootstrap {
+        field(&mut ctx, account.id.as_bytes());
+        field(&mut ctx, account.secret.as_bytes());
+        field(&mut ctx, &[u8::from(account.rules_only)]);
+        match account.address {
+            Some(ip) => {
+                field(&mut ctx, &[1]);
+                field(&mut ctx, ip.to_string().as_bytes());
+            }
+            None => field(&mut ctx, &[0]),
+        }
+    }
+    ctx.sign().as_ref().try_into().ok()
+}
+
 impl Devices {
     /// Capture public device metadata under the store lock. Credential
     /// identity generation is the durable mutation revision of the store:
     /// cluster operators must replicate the exact credential store, never
     /// independently provision copies with matching revision numbers.
-    pub fn private_ha_projection(&self) -> Option<PrivateHaProjection> {
+    pub fn private_ha_projection(
+        &self,
+        network: u128,
+        key: &[u8; 32],
+    ) -> Option<PrivateHaProjection> {
         let state = self.state.read();
         if state.broken || !self.private_network_reserved() {
             return None;
@@ -51,6 +115,7 @@ impl Devices {
         }
         Some(PrivateHaProjection {
             revision: state.store.revision,
+            credential_commitment: credential_commitment(&state, listener, network, key)?,
             gateway_public_key: public_key.clone(),
             reserved: reserved.clone(),
             rows: state
@@ -126,7 +191,7 @@ mod tests {
             reserved: vec![],
             private_network: true,
         };
-        assert!(dev.private_ha_projection().is_none());
+        assert!(dev.private_ha_projection(9, &[7; 32]).is_none());
         dev.attach("wireguard", 1, endpoint(), vec![]);
         {
             let mut state = dev.state.write();
@@ -144,20 +209,64 @@ mod tests {
                 },
             );
         }
-        let first = dev.private_ha_projection().unwrap();
+        let first = dev.private_ha_projection(9, &[7; 32]).unwrap();
         let serialized = serde_json::to_string(&first.rows).unwrap();
         assert!(!serialized.contains("SHOULD_NEVER_EXPORT"));
         assert_eq!(first.revision, 5);
         assert_eq!(dev.with_private_ha_guard(&first.guard, || 42), Some(42));
         dev.attach("wireguard", 1, endpoint(), vec![]);
         assert!(dev.with_private_ha_guard(&first.guard, || ()).is_none());
-        let replacement = dev.private_ha_projection().unwrap();
+        let replacement = dev.private_ha_projection(9, &[7; 32]).unwrap();
         assert_eq!(replacement.rows, first.rows);
+        assert_eq!(
+            replacement.credential_commitment,
+            first.credential_commitment
+        );
+        assert_ne!(
+            dev.private_ha_projection(9, &[8; 32])
+                .unwrap()
+                .credential_commitment,
+            first.credential_commitment
+        );
+        assert_ne!(
+            dev.private_ha_projection(10, &[7; 32])
+                .unwrap()
+                .credential_commitment,
+            first.credential_commitment
+        );
+        assert!(dev.private_ha_projection(9, &[0; 32]).is_none());
+        dev.state
+            .write()
+            .store
+            .rows
+            .values_mut()
+            .next()
+            .unwrap()
+            .secret = "DIVERGENT".into();
+        let divergent = dev.private_ha_projection(9, &[7; 32]).unwrap();
+        assert_eq!(divergent.revision, first.revision);
+        assert_eq!(divergent.rows, first.rows);
+        assert_ne!(divergent.credential_commitment, first.credential_commitment);
+        dev.state
+            .write()
+            .store
+            .rows
+            .values_mut()
+            .next()
+            .unwrap()
+            .feed_secret = Some("DIVERGENT_FEED".into());
+        assert_ne!(
+            dev.private_ha_projection(9, &[7; 32])
+                .unwrap()
+                .credential_commitment,
+            divergent.credential_commitment
+        );
+
         dev.state.write().store.revision += 1;
         assert!(dev
             .with_private_ha_guard(&replacement.guard, || ())
             .is_none());
         dev.detach("wireguard");
-        assert!(dev.private_ha_projection().is_none());
+        assert!(dev.private_ha_projection(9, &[7; 32]).is_none());
     }
 }

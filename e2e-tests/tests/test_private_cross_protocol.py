@@ -6,7 +6,7 @@ an OS tunnel). This fixture proves protocol interoperability; native macOS
 and iOS Network Extension/service reachability remain separate tests.
 """
 import base64
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 import json
 import os
 from pathlib import Path
@@ -104,6 +104,34 @@ def private_probe(socks, destination, echo, udp=False, reject=False):
                 assert read_exact(peer, len(payload)) == payload, "TCP request payload mismatch"
                 peer.sendall(payload)
                 assert read_exact(control, len(payload)) == payload, "TCP reply payload mismatch"
+
+
+@contextmanager
+def diagnosed(label, process):
+    """Print a bounded, sanitized tail on failure, not credentials/configs."""
+    with process as log:
+        try:
+            yield log
+        except BaseException:
+            size = os.fstat(log.fileno()).st_size
+            data = os.pread(log.fileno(), min(size, 16384), max(0, size - 16384))
+            # Do not emit arbitrary log contents, URLs, account identifiers,
+            # or secrets. Preserve only connection/routing clues from known
+            # loopback/private fixture addresses and fixed message types.
+            print(f"FAIL diagnostic: {label}", flush=True)
+            patterns = (
+                "inbound connection", "outbound connection", "packet connection",
+                "inbound DNS packet", "QUIC client authenticated", "QUIC relay closed",
+                "private encrypted relay finished", "PermissionDenied", "permission denied",
+                "Connection reset", "connection reset", "deadline", "timed out",
+                "reject", "failed", "error",
+            )
+            for line in data.decode(errors="replace").splitlines()[-100:]:
+                matched = next((pattern for pattern in patterns if pattern.lower() in line.lower()), None)
+                if matched:
+                    endpoint = next((ip for ip in (B_IP, "10.77.0.1", HOST, "192.0.2.33") if ip in line), "")
+                    print(f"  {matched} {endpoint}".rstrip(), flush=True)
+            raise
 
 
 def write_config(path, config):
@@ -205,7 +233,7 @@ def test_proxy(folder, sb, admin, protocol, identity, canonical, destination, al
     write_config(cfg_path, cfg)
     check_config(sb, cfg_path)
     command = [sb, "run", "-c", cfg_path]
-    with running(folder, command, socks):
+    with diagnosed(f"{protocol} client", running(folder, command, socks)):
         for udp in (False, True):
             private_probe(socks, B_IP, allowed, udp)
             private_probe(socks, destination, allowed, udp)
@@ -217,14 +245,14 @@ def test_proxy(folder, sb, admin, protocol, identity, canonical, destination, al
     # Run the already-exported private-routing profile again. This credential
     # still authenticates for ordinary internet traffic, but must not reach
     # either private destination after its canonical-device binding is removed.
-    with running(folder, command, socks):
+    with diagnosed(f"{protocol} client", running(folder, command, socks)):
         for udp in (False, True):
             private_probe(socks, B_IP, allowed, udp, reject=True)
             public_target = HOST if udp and protocol in ("ss", "trojan") else "192.0.2.33"
             probe(socks, udp, False, "IPv4", False, ipv4_target=public_target)
 
     change("bind_private", id=identity, private_id=canonical)
-    with running(folder, command, socks):
+    with diagnosed(f"{protocol} client", running(folder, command, socks)):
         private_probe(socks, B_IP, allowed)
         change("rotate", id=identity)
         for udp in (False, True):
@@ -236,7 +264,7 @@ def test_proxy(folder, sb, admin, protocol, identity, canonical, destination, al
     cfg["outbounds"] = fresh["outbounds"]
     write_config(cfg_path, cfg)
     check_config(sb, cfg_path)
-    with running(folder, command, socks):
+    with diagnosed(f"{protocol} client", running(folder, command, socks)):
         for udp in (False, True):
             private_probe(socks, B_IP, allowed, udp)
     print("PASS", protocol, "official client, private IP/DNS TCP/UDP, ACL, unbind, rotate, public relay", flush=True)
@@ -253,7 +281,7 @@ def run(folder, binary, sb):
         rules = folder / "rules.txt"
         rules.write_text((ROOT / "e2e-tests/rules/udp_tunnels/loopback.txt").read_text()
                          + f"\n{B_IP} host://{HOST}\n")
-        stack.enter_context(bifrost(folder, binary, admin, "--rules-file", str(rules), **env))
+        stack.enter_context(diagnosed("Bifrost gateway", bifrost(folder, binary, admin, "--rules-file", str(rules), log_level="debug", **env)))
         assert len(api(admin)["listeners"]) == 5
         target = {
             "inbounds": [dict(type="socks", listen=HOST, listen_port=socks)],
@@ -264,10 +292,13 @@ def run(folder, binary, sb):
                 # the receiver itself, ensuring its filter cannot hide a
                 # server ACL failure. No other loopback service is exposed.
                 "rules": [
-                    {"inbound": ["private-peer"], "ip_cidr": [B_IP + "/32"],
-                     "port": [allowed[0], denied[0]], "action": "route-options", "override_address": HOST},
-                    {"inbound": ["private-peer"], "ip_cidr": [B_IP + "/32"],
-                     "port": [allowed[0], denied[0]], "action": "route", "outbound": "echo"},
+                    # sing-box 1.14.11 WireGuard endpoint's NewConnectionEx
+                    # and NewPacketConnectionEx map the endpoint's own IP to
+                    # loopback *before* running routing rules. Match the
+                    # actual routed address and exact synthetic gateway.
+                    {"inbound": ["private-peer"], "source_ip_cidr": ["10.77.0.1/32"],
+                     "ip_cidr": [HOST + "/32"], "port": [allowed[0], denied[0]],
+                     "action": "route", "outbound": "echo"},
                     {"inbound": ["private-peer"], "action": "reject"},
                 ],
                 "final": "private-peer",
@@ -276,7 +307,7 @@ def run(folder, binary, sb):
         config = folder / "receiver.json"
         write_config(config, target)
         check_config(sb, config)
-        stack.enter_context(running(folder, [sb, "run", "-c", config], socks))
+        stack.enter_context(diagnosed("WireGuard receiver", running(folder, [sb, "run", "-c", config], socks)))
         # Establish the real target's authenticated transport with a known
         # public echo before sending any bridge traffic.
         probe(socks, False, False, "IPv4", False, ipv4_target="192.0.2.33")

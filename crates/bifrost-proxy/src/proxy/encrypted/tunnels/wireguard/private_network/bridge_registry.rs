@@ -93,10 +93,10 @@ impl Default for BridgeState {
 
 impl BridgeState {
     fn retire(&mut self, port: u16, generation: u64) {
-        if !self
+        if self
             .entries
             .get(&port)
-            .is_some_and(|entry| entry.generation == generation)
+            .is_none_or(|entry| entry.generation != generation)
         {
             return;
         }
@@ -201,6 +201,23 @@ impl BridgeRegistration {
         permitted
     }
 
+    /// Check the current registry lease, immutable ACL and peer generation
+    /// while holding its state lock. Then lock policy/device state through
+    /// the synchronous enqueue; never await inside the action.
+    pub(crate) fn with_delivery<R>(&self, action: impl FnOnce() -> R) -> Option<R> {
+        let mut state = self.network.state.lock();
+        let permitted = state.bridge.entries.get(&self.port).is_some_and(|entry| {
+            entry.generation == self.generation
+                && entry.valid(&self.network, &state, &self.policies)
+        });
+        if !permitted {
+            state.bridge.retire(self.port, self.generation);
+            return None;
+        }
+        self.policies
+            .with_private_identity_delivery(&self.source, Some(&self.target), action)
+    }
+
     /// The raw transport must emit only this flow's exact assigned tuple.
     /// WouldBlock means bounded WG queue saturation (packet loss); any other
     /// error terminates the transport and must never trigger a direct fallback.
@@ -234,6 +251,7 @@ impl BridgeRegistration {
             .clone();
         sender
             .try_send(Forwarded {
+                ha: None,
                 bytes,
                 origin: ForwardOrigin::Bridge {
                     port: self.port,

@@ -44,6 +44,9 @@ impl BridgeContext {
         account: &Account,
     ) -> Option<Self> {
         let network = network?.clone();
+        if !network.private_bridge_enabled() {
+            return None;
+        }
         let identity = policies.devices.private_identity(protocol, account)?;
         Some(Self {
             network,
@@ -53,7 +56,8 @@ impl BridgeContext {
     }
 
     pub(crate) fn permitted(&self) -> bool {
-        !self.policies.view().broken
+        self.network.private_bridge_enabled()
+            && !self.policies.view().broken
             && self
                 .policies
                 .devices
@@ -255,6 +259,19 @@ impl BridgePermit {
                 .as_ref()
                 .is_none_or(|registration| registration.permit())
     }
+    /// A synchronous client-facing enqueue; bytes already accepted by
+    /// TLS/QUIC/OS buffers cannot be retrospectively recalled.
+    pub(crate) fn with_delivery<R>(&self, action: impl FnOnce() -> R) -> Option<R> {
+        match &self.registration {
+            Some(registration) => registration.with_delivery(action),
+            None => self.context.policies.with_private_identity_delivery(
+                &self.context.identity,
+                None,
+                action,
+            ),
+        }
+    }
+
     pub(crate) async fn revoked(&self) {
         match &self.registration {
             Some(registration) => registration.revoked().await,

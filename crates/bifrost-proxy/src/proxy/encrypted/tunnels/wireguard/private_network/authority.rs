@@ -203,6 +203,26 @@ pub(super) struct FenceStamp {
     destination: DeviceIdentity,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in super::super) struct MemberStamp {
+    network: Id,
+    gateway: Id,
+    epoch: u64,
+    local_generation: u64,
+    version: SnapshotVersion,
+    member: DeviceIdentity,
+}
+
+impl MemberStamp {
+    pub(super) fn matches_flow(&self, stamp: &FenceStamp) -> bool {
+        self.network == stamp.network
+            && self.gateway == stamp.gateway
+            && self.epoch == stamp.epoch
+            && self.local_generation == stamp.local_generation
+            && self.version == stamp.version
+            && (self.member == stamp.source || self.member == stamp.destination)
+    }
+}
 #[derive(Default)]
 struct State {
     snapshot: Option<Snapshot>,
@@ -538,6 +558,39 @@ impl<C: Clock> GatewayFence<C> {
         Some(action())
     }
 
+    fn member_stamp_locked(
+        &self,
+        state: &mut State,
+        member: DeviceIdentity,
+    ) -> Option<MemberStamp> {
+        let lease = state.live(self.clock.now())?;
+        if !state.snapshot.as_ref()?.allows(member) {
+            return None;
+        }
+        Some(MemberStamp {
+            network: self.network.id,
+            gateway: self.gateway,
+            epoch: lease.epoch,
+            local_generation: state.local_generation,
+            version: lease.version,
+            member,
+        })
+    }
+    pub(super) fn member_stamp(&self, member: DeviceIdentity) -> Option<MemberStamp> {
+        let mut state = self.state.lock().ok()?;
+        self.member_stamp_locked(&mut state, member)
+    }
+    pub(super) fn with_member_stamp<R>(
+        &self,
+        stamp: &MemberStamp,
+        action: impl FnOnce() -> R,
+    ) -> Option<R> {
+        let mut state = self.state.lock().ok()?;
+        if self.member_stamp_locked(&mut state, stamp.member).as_ref() != Some(stamp) {
+            return None;
+        }
+        Some(action())
+    }
     /// Authority/member guard for a local private service such as DNS.
     /// The caller must separately authorize and authenticate the requester.
     pub(super) fn with_member<R>(
@@ -650,6 +703,34 @@ mod tests {
 
     fn renew(fence: &GatewayFence<FakeClock>, lease: LeaseGrant) -> Result<(), FenceError> {
         fence.refresh(&|_| Ok(lease))
+    }
+
+    #[test]
+    fn guarded_callbacks_fail_closed_across_epoch_and_member_changes() {
+        let (fence, clock) = setup();
+        assert!(!fence.ready());
+        assert!(fence.with_member(A, || panic!("unleased member")).is_none());
+        renew(&fence, grant(1, 1, GATEWAY)).unwrap();
+        assert!(fence.ready());
+        let stamp = fence.stamp(A, B).unwrap();
+        assert_eq!(fence.with_stamp(&stamp, || 7), Some(7));
+        assert_eq!(fence.with_member(A, || 9), Some(9));
+        let invalid = DeviceIdentity {
+            credential_generation: 2,
+            ..A
+        };
+        assert!(fence
+            .with_member(invalid, || panic!("wrong generation"))
+            .is_none());
+        clock.advance(5_001);
+        assert!(!fence.ready());
+        assert!(fence
+            .with_stamp(&stamp, || panic!("expired stamp"))
+            .is_none());
+        assert!(fence.with_member(A, || panic!("expired member")).is_none());
+        renew(&fence, grant(2, 1, GATEWAY)).unwrap();
+        assert!(fence.ready());
+        assert!(fence.with_stamp(&stamp, || panic!("old epoch")).is_none());
     }
 
     #[test]

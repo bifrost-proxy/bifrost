@@ -454,7 +454,13 @@ async fn session(
                 for pkt in packets {
                     if permit.as_ref().is_some_and(|permit| !permit.permitted()) { break; }
                     if !reliable {
-                        if let Err(err) = c.send_datagram(pkt.into()) {
+                        let result = if let Some(permit) = &permit {
+                            let Some(result) = permit.with_delivery(|| c.send_datagram(pkt.into())) else { break };
+                            result
+                        } else {
+                            c.send_datagram(pkt.into())
+                        };
+                        if let Err(err) = result {
                             if let Some(h) = &metrics {
                                 h.record_datagram_drop();
                             }
@@ -524,18 +530,22 @@ async fn send_uni(
                 let _ = out.reset(0u32.into());
                 return Err(io::ErrorKind::PermissionDenied.into());
             }
-            tokio::select! {
-                biased;
-                _ = permit.revoked() => {
-                    let _ = out.reset(0u32.into());
-                    return Err(io::ErrorKind::PermissionDenied.into());
+            let mut out = ResetOnDropSend::new(out);
+            let result = {
+                use tokio::io::AsyncWriteExt;
+                let mut guarded =
+                    super::super::private_reply_io::GuardedIo::new(&mut out, permit.clone());
+                tokio::select! {
+                    biased;
+                    _ = permit.revoked() => Err(io::ErrorKind::PermissionDenied.into()),
+                    result = guarded.write_all(&pkt) => result,
                 }
-                result = out.write_all(&pkt) => result?,
-            }
-            if !permit.permitted() {
-                let _ = out.reset(0u32.into());
-                return Err(io::ErrorKind::PermissionDenied.into());
-            }
+            };
+            result?;
+            return match permit.with_delivery(|| out.finish()) {
+                Some(result) => result,
+                None => Err(io::ErrorKind::PermissionDenied.into()),
+            };
         } else {
             out.write_all(&pkt).await?;
         }
@@ -552,8 +562,67 @@ async fn tcp(
     metrics: Option<QuicConnectionHandle>,
 ) -> io::Result<()> {
     let dest = timeout(HANDSHAKE, packet::connect(&mut recv, hy)).await??;
-    let stream = tokio::io::join(recv, send);
-    ctx.tcp_metered(stream, dest, hy, metrics).await
+    if ctx.rules.private_network_reserved()
+        && super::super::routing::is_private_overlay_host(&dest.host())
+    {
+        let stream = tokio::io::join(recv, ResetOnDropSend::new(send));
+        ctx.tcp_metered(stream, dest, hy, metrics).await
+    } else {
+        let stream = tokio::io::join(recv, send);
+        ctx.tcp_metered(stream, dest, hy, metrics).await
+    }
+}
+
+// An unfinished private response must reset, rather than let Quinn's
+// Drop implicitly FIN previously buffered bytes.
+struct ResetOnDropSend {
+    inner: SendStream,
+    finished: bool,
+}
+impl ResetOnDropSend {
+    fn new(inner: SendStream) -> Self {
+        Self {
+            inner,
+            finished: false,
+        }
+    }
+    fn finish(&mut self) -> io::Result<()> {
+        self.inner.finish().map_err(io::Error::other)?;
+        self.finished = true;
+        Ok(())
+    }
+}
+impl Drop for ResetOnDropSend {
+    fn drop(&mut self) {
+        if !self.finished {
+            let _ = self.inner.reset(0u32.into());
+        }
+    }
+}
+impl tokio::io::AsyncWrite for ResetOnDropSend {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<io::Result<usize>> {
+        tokio::io::AsyncWrite::poll_write(std::pin::Pin::new(&mut self.inner), cx, buf)
+    }
+    fn poll_flush(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<io::Result<()>> {
+        tokio::io::AsyncWrite::poll_flush(std::pin::Pin::new(&mut self.inner), cx)
+    }
+    fn poll_shutdown(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<io::Result<()>> {
+        let result = tokio::io::AsyncWrite::poll_shutdown(std::pin::Pin::new(&mut self.inner), cx);
+        if matches!(result, std::task::Poll::Ready(Ok(()))) {
+            self.finished = true;
+        }
+        result
+    }
 }
 
 // Rule-only credentials have no path to a relay, datagram handler or resolver.

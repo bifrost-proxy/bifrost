@@ -551,6 +551,15 @@ impl UdpRelay {
 
         let (dest_addr, dest_port, payload_offset) = Self::parse_address(atyp, &data[4..])?;
 
+        let private_reserved = crate::dns::private_reserved(admin_state.as_deref())
+            || rules.as_ref().is_some_and(|r| r.private_network_reserved());
+        let host = match &dest_addr {
+            SocksAddress::IPv4(ip) => ip.to_string(),
+            SocksAddress::IPv6(ip) => ip.to_string(),
+            SocksAddress::DomainName(name) => name.clone(),
+        };
+        crate::dns::guard_host(private_reserved, &host)
+            .map_err(|e| BifrostError::Network(e.to_string()))?;
         let payload = &data[4 + payload_offset..];
 
         let is_quic = Self::is_quic_packet(payload);
@@ -620,9 +629,12 @@ impl UdpRelay {
             SocksAddress::IPv4(ip) => SocketAddr::new((*ip).into(), final_port),
             SocksAddress::IPv6(ip) => SocketAddr::new((*ip).into(), final_port),
             SocksAddress::DomainName(domain) => {
+                crate::dns::guard_host(private_reserved, domain)
+                    .map_err(|e| BifrostError::Network(e.to_string()))?;
                 if dns_servers.is_empty() {
-                    tokio::net::lookup_host((domain.as_str(), final_port))
+                    crate::dns::guarded_os_addrs(private_reserved, domain, final_port)
                         .await?
+                        .into_iter()
                         .next()
                         .ok_or_else(|| BifrostError::Network("No address resolved".into()))?
                 } else {
@@ -638,6 +650,8 @@ impl UdpRelay {
             }
         };
 
+        crate::dns::guard_addresses(private_reserved, &[target_addr])
+            .map_err(|e| BifrostError::Network(e.to_string()))?;
         let ipv6 = target_addr.is_ipv6();
         let key = (src_addr, ipv6);
         let existing = sessions.read().await.get(&key).cloned();

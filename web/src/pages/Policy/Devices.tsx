@@ -440,6 +440,10 @@ export default function Devices({ nodes }: { nodes: string[] }) {
     current && listeners.find((x) => x.protocol === current.row.protocol);
   return (
     <Flex vertical gap={14}>
+      {data?.private_ha_mode && <Alert type="info" showIcon title={l(
+        "HA mode: use a WireGuard private endpoint or a mixed profile; proxy-only private bridging is disabled.",
+        "高可用模式：使用 WireGuard 私网端点或混合配置；仅代理协议的私网桥接已禁用。",
+      )} />}
       <Flex justify="space-between" align="center" wrap gap={12}>
         <div>
           <Typography.Title level={5} style={{ margin: "0 0 3px" }}>
@@ -647,7 +651,7 @@ export default function Devices({ nodes }: { nodes: string[] }) {
                       <Button
                         type="link"
                         size="small"
-                        disabled={busy || !!error}
+                        disabled={busy || !!error || (!!data?.private_ha_mode && !r.private_device_id)}
                         onClick={() => {
                           setBindingId(r.private_device_id ?? undefined);
                           setBinding({ row: r, revision: data!.revision });
@@ -790,6 +794,7 @@ export default function Devices({ nodes }: { nodes: string[] }) {
             value={bindingId}
             placeholder={l("Not associated", "未关联")}
             options={privateMembers.map((device) => ({
+              disabled: !!data?.private_ha_mode,
               value: device.id,
               label: `${device.name} · ${device.private_ip ?? device.id.slice(0, 8)}`,
             }))}

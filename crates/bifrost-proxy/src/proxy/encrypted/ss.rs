@@ -620,6 +620,7 @@ impl Listener {
                 let bridge = bridge.as_ref().ok_or(io::ErrorKind::PermissionDenied)?;
                 let outbound = bridge.connect_tcp(&dst).await.map_err(|_| io::ErrorKind::PermissionDenied)?;
                 let permit = outbound.permit_token();
+                let mut inbound = super::private_reply_io::GuardedIo::new(inbound, permit.clone());
                 let mut outbound = super::meter::Stream::new(outbound, peer.as_ref(), &dst.host(), dst.port());
                 let (sent, received) = tokio::select! { biased;
                     _ = permit.revoked() => return Err(io::ErrorKind::PermissionDenied.into()),
@@ -783,12 +784,11 @@ impl Listener {
                 &mut reply,
             );
             if let Some(permit) = private_permit {
-                if !permit.permitted() {
-                    return Err(io::ErrorKind::PermissionDenied.into());
-                }
-                tokio::select! { biased;
-                    _ = permit.revoked() => return Err(io::ErrorKind::PermissionDenied.into()),
-                    result = self.udp.send_to(&reply, peer) => { result?; }
+                match permit.with_delivery(|| self.udp.try_send_to(&reply, peer)) {
+                    None => return Err(io::ErrorKind::PermissionDenied.into()),
+                    Some(Ok(_)) => {}
+                    Some(Err(err)) if err.kind() == io::ErrorKind::WouldBlock => continue,
+                    Some(Err(err)) => return Err(err),
                 }
             } else {
                 // Reservation can be latched by a WireGuard listener between

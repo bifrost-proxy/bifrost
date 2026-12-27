@@ -297,6 +297,7 @@ pub struct Devices {
     // Latch the reserved private namespace until process restart. Losing
     // the WireGuard listener must not cause ordinary proxy fallback.
     private_network_reserved: AtomicBool,
+    private_ha_mode: AtomicBool,
 }
 impl Devices {
     pub(super) fn open(dir: &Path) -> Self {
@@ -363,6 +364,14 @@ impl Devices {
     /// intentionally one-way for the lifetime of this Devices instance.
     pub fn reserve_private_network(&self) {
         self.private_network_reserved.store(true, Relaxed);
+    }
+
+    pub fn enable_private_ha_mode(&self) {
+        self.private_ha_mode.store(true, Relaxed);
+    }
+
+    pub fn private_ha_mode(&self) -> bool {
+        self.private_ha_mode.load(Relaxed)
     }
 
     pub fn private_network_reserved(&self) -> bool {
@@ -657,6 +666,52 @@ impl State {
     }
 }
 impl Center {
+    /// Persist the one-way namespace reservation before the listener is
+    /// allowed to accept private traffic. A later restart without WireGuard
+    /// must not turn old exported private routes into host-LAN routes.
+    pub fn reserve_private_network_namespace(&self) -> Result<(), String> {
+        let _lock = self.writer.lock();
+        let view = self.view();
+        let mut state = self.devices.state.write();
+        // The in-memory guard remains on even if persisting fails.
+        self.devices.reserve_private_network();
+        if state.broken || view.broken {
+            return Err("Damaged account or policy storage".into());
+        }
+        if state.store.private_namespace_reserved {
+            return Ok(());
+        }
+        let parent = self
+            .path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .ok_or("Private network requires persistent account storage")?;
+        let path = parent.join("devices.json");
+        let mut next = state.store.clone();
+        next.private_namespace_reserved = true;
+        next.revision = next.revision.checked_add(1).ok_or("Revision overflow")?;
+        let save = || -> std::io::Result<()> {
+            let mut f = tempfile::NamedTempFile::new_in(parent)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                f.as_file()
+                    .set_permissions(std::fs::Permissions::from_mode(0o600))?;
+            }
+            f.write_all(&serde_json::to_vec(&next)?)?;
+            f.as_file().sync_all()?;
+            f.persist(&path)?;
+            // The new directory entry must survive a crash as well.
+            #[cfg(unix)]
+            std::fs::File::open(parent)?.sync_all()?;
+            Ok(())
+        };
+        save().map_err(|_| "Cannot persist private namespace reservation")?;
+        state.store = next;
+        self.devices.changes.send_replace(state.store.revision);
+        Ok(())
+    }
+
     fn devices_api(&self, request: Option<Change>) -> Result<Value, String> {
         let _lock = self.writer.lock();
         let view = self.view();
@@ -666,7 +721,9 @@ impl Center {
             return Err("Damaged account or policy storage".into());
         }
         let Some(change) = request else {
-            return Ok(state.list(doc));
+            let mut result = state.list(doc);
+            result["private_ha_mode"] = json!(self.devices.private_ha_mode());
+            return Ok(result);
         };
         if change.revision != state.store.revision {
             return Err("Revision conflict. Reload accounts.".into());
@@ -711,8 +768,9 @@ impl Center {
             }
             Command::Edit { id, name, target } => {
                 let row = next.rows.get_mut(&id).ok_or("Unknown device")?;
+                let was_denied = row.target == "deny";
                 (row.name, row.target) = checked(name, target, doc)?;
-                refresh = false;
+                refresh = was_denied != (row.target == "deny");
                 id
             }
             Command::Enable { id, enabled } => {
@@ -735,6 +793,9 @@ impl Center {
                 id
             }
             Command::BindPrivate { id, private_id } => {
+                if self.devices.private_ha_mode() {
+                    return Err("Private proxy-only binding is unavailable in HA mode; export a mixed WireGuard profile".into());
+                }
                 state.check_private_binding(&id, &private_id)?;
                 refresh = next.private_bindings.get(&id) != Some(&private_id);
                 next.private_bindings.insert(id.clone(), private_id);
@@ -815,6 +876,9 @@ impl Center {
                     return Err("Device unavailable".into());
                 }
                 if let Some(private_id) = state.store.private_bindings.get(&id) {
+                    if self.devices.private_ha_mode() {
+                        return Err("Private proxy-only export is unavailable in HA mode; export a mixed WireGuard profile".into());
+                    }
                     state.check_private_binding(&id, private_id)?;
                     return export::profile_bound_private(&id, r, l, &host);
                 }
@@ -855,7 +919,9 @@ impl Center {
         }
         state.store = next;
         self.devices.changes.send_replace(state.store.revision);
-        Ok(state.list(doc))
+        let mut result = state.list(doc);
+        result["private_ha_mode"] = json!(self.devices.private_ha_mode());
+        Ok(result)
     }
 }
 

@@ -294,9 +294,10 @@ async fn relay_udp(
                     // If authorization expires while the encrypted response is
                     // partially written, close the whole stream; subsequent
                     // frames cannot be appended to a truncated Trojan frame.
+                    let mut guarded = super::private_reply_io::GuardedIo::new(&mut writer, permit.clone());
                     tokio::select! { biased;
                         _ = permit.revoked() => return Err(ErrorKind::PermissionDenied.into()),
-                        result = timeout(HANDSHAKE_TIMEOUT, write_packet(&mut writer, &peer, &data)) => result??,
+                        result = timeout(HANDSHAKE_TIMEOUT, write_packet(&mut guarded, &peer, &data)) => result??,
                     }
                     continue;
                 }
@@ -421,6 +422,7 @@ pub(crate) async fn serve(
                         let bridge=bridge.as_ref().ok_or(ErrorKind::PermissionDenied)?;
                         let outbound=bridge.connect_tcp(&target).await.map_err(|_| ErrorKind::PermissionDenied)?;
                         let permit=outbound.permit_token();
+                        let mut tls=super::private_reply_io::GuardedIo::new(tls, permit.clone());
                         let mut upstream=super::meter::Stream::new(outbound, peer.as_ref(), &target.host(), target.port());
                         let (sent,received)=tokio::select! { biased;
                             _=permit.revoked()=>return Err(ErrorKind::PermissionDenied.into()),

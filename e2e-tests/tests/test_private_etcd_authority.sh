@@ -10,9 +10,12 @@ cleanup() { if [[ -n "$pid" ]]; then kill "$pid" 2>/dev/null || true; wait "$pid
 trap cleanup EXIT
 openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=isolated-ha-test-ca -addext 'basicConstraints=critical,CA:TRUE' -addext 'keyUsage=critical,keyCertSign,cRLSign' -keyout "$fixture/ca.key" -out "$fixture/ca.crt" >/dev/null 2>&1
 openssl req -new -newkey rsa:2048 -nodes -subj /CN=localhost -keyout "$fixture/server.key" -out "$fixture/server.csr" >/dev/null 2>&1
-printf 'subjectAltName=IP:127.0.0.1\nextendedKeyUsage=serverAuth\nkeyUsage=digitalSignature,keyEncipherment\n' > "$fixture/server.ext"
+# etcd's JSON gateway self-dials gRPC over TLS using its server certificate.
+# The disposable cert must support both purposes; the external client uses
+# no CommonName because the gateway rejects ambiguous CN-vs-token auth.
+printf 'subjectAltName=IP:127.0.0.1\nextendedKeyUsage=serverAuth,clientAuth\nkeyUsage=digitalSignature,keyEncipherment\n' > "$fixture/server.ext"
 openssl x509 -req -in "$fixture/server.csr" -CA "$fixture/ca.crt" -CAkey "$fixture/ca.key" -CAcreateserial -days 1 -extfile "$fixture/server.ext" -out "$fixture/server.crt" >/dev/null 2>&1
-openssl req -new -newkey rsa:2048 -nodes -subj /CN=isolated-fixture-client -keyout "$fixture/client.key" -out "$fixture/client.csr" >/dev/null 2>&1
+openssl req -new -newkey rsa:2048 -nodes -subj /O=isolated-fixture-client -keyout "$fixture/client.key" -out "$fixture/client.csr" >/dev/null 2>&1
 printf 'extendedKeyUsage=clientAuth\nkeyUsage=digitalSignature\n' > "$fixture/client.ext"
 openssl x509 -req -in "$fixture/client.csr" -CA "$fixture/ca.crt" -CAkey "$fixture/ca.key" -CAcreateserial -days 1 -extfile "$fixture/client.ext" -out "$fixture/client.crt" >/dev/null 2>&1
 read -r port peer_port < <(python3 - <<'PY'
@@ -34,6 +37,7 @@ for _ in $(seq 1 50); do
     sleep 0.2
 done
 [[ "$ready" == 1 ]] || { echo "isolated etcd not ready" >&2; exit 1; }
+echo "isolated etcd TLS health ready"
 # Dedicated disposable root identity used exclusively inside this test.
 password="$(openssl rand -hex 24)"
 auth_body="$(python3 -c 'import json,sys; print(json.dumps({"name":"root","password":sys.argv[1]}))' "$password")"
@@ -43,9 +47,14 @@ auth_body="$(python3 -c 'import json,sys; print(json.dumps({"name":"root","passw
 "${curl_tls[@]}" -H 'Content-Type: application/json' --data '{}' "$url/v3/auth/enable" >/dev/null
 token="$("${curl_tls[@]}" -H 'Content-Type: application/json' --data "$auth_body" "$url/v3/auth/authenticate" | python3 -c 'import json,sys; print(json.load(sys.stdin)["token"])')"
 unset password auth_body
+echo "isolated etcd token authentication ready"
 cluster_id="$("${curl_tls[@]}" -H "Authorization: $token" -H 'Content-Type: application/json' --data '{}' "$url/v3/maintenance/status" | python3 -c 'import json,sys; print(json.load(sys.stdin)["header"]["cluster_id"])')"
 export BIFROST_HA_TEST_CLUSTER_ID="$cluster_id"
 export BIFROST_HA_TEST_URL="$url" BIFROST_HA_TEST_CA="$fixture/ca.crt" BIFROST_HA_TEST_CERT="$fixture/client.crt" BIFROST_HA_TEST_KEY="$fixture/client.key" BIFROST_HA_TEST_TOKEN="$token"
+printf '%s' "$token" > "$fixture/token"
+export BIFROST_HA_TEST_TOKEN_FILE="$fixture/token"
+openssl rand -out "$fixture/commitment.key" 32
+export BIFROST_HA_TEST_COMMITMENT_KEY_FILE="$fixture/commitment.key"
 if [[ "${BIFROST_HA_TEST_USE_NEXTEST:-0}" == "1" ]]; then
     cargo nextest run --locked --workspace --all-features --run-ignored ignored-only -E 'test(real_etcd_loopback_acquire_drain_failover)'
 else

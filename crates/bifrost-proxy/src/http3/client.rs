@@ -227,6 +227,14 @@ impl Http3Client {
             return Ok(SocketAddr::new(ip, port));
         }
 
+        if dns_resolver.private_reserved() {
+            return crate::dns::guarded_os_addrs(true, host, port)
+                .await
+                .map_err(|e| BifrostError::Network(e.to_string()))?
+                .into_iter()
+                .next()
+                .ok_or_else(|| BifrostError::Network(format!("No addresses found for {host}")));
+        }
         format!("{}:{}", host, port)
             .to_socket_addrs()
             .map_err(|e| {

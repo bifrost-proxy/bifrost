@@ -191,12 +191,33 @@ impl Devices {
     /// Live revalidation is required for both newly created and queued flows:
     /// token validity alone does not prove the destination is still authorized.
     pub fn validate_private_identity(&self, identity: &PrivateIdentity) -> bool {
+        self.state.read().validate_identity(identity)
+    }
+
+    /// Hold the same read lock that account/listener mutation takes for
+    /// writing. The action must be synchronous and must not reenter policy.
+    pub(in crate::policy) fn with_private_identity_delivery<R>(
+        &self,
+        source: &PrivateIdentity,
+        target: Option<&PrivateIdentity>,
+        action: impl FnOnce() -> R,
+    ) -> Option<R> {
+        let state = self.state.read();
+        if !state.validate_identity(source)
+            || target.is_some_and(|target| !state.validate_identity(target))
+        {
+            return None;
+        }
+        Some(action())
+    }
+}
+
+impl State {
+    fn validate_identity(&self, identity: &PrivateIdentity) -> bool {
         if identity.is_revoked() {
             return false;
         }
-        let state = self.state.read();
-        state
-            .association(&identity.protocol, &identity.source_id)
+        self.association(&identity.protocol, &identity.source_id)
             .is_some_and(|assoc| {
                 assoc.canonical_id == identity.canonical_id
                     && assoc.ip == identity.ip

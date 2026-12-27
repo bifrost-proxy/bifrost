@@ -38,7 +38,6 @@ use crate::server::{
 use crate::utils::logging::RequestContext;
 use crate::utils::process_info::{ClientProcess, ClientStream, ConnectionProcessState};
 use crate::utils::tee::store_request_body;
-use crate::utils::upstream_stability::connect_tcp;
 use bifrost_core::{AccessControlConfig, AccessDecision, AccessMode, ClientAccessControl};
 
 use super::super::http::handle_http_request;
@@ -1034,6 +1033,15 @@ impl SocksHandler {
             SocksAddress::DomainName(domain) => domain.clone(),
         };
 
+        let private_reserved = crate::dns::private_reserved(self.admin_state.as_deref())
+            || self
+                .rules
+                .as_ref()
+                .is_some_and(|r| r.private_network_reserved());
+        if let Err(e) = crate::dns::guard_host(private_reserved, &host_str) {
+            self.send_reply(SocksReply::GeneralFailure, None).await?;
+            return Err(BifrostError::Network(e.to_string()));
+        }
         let endpoint = format_connection_endpoint(&host_str, port);
         let url = format!("socks5://{endpoint}");
         let mut upstream_proxy_rule = None;
@@ -1091,6 +1099,10 @@ impl SocksHandler {
             (host_str.clone(), port)
         };
 
+        if let Err(e) = crate::dns::guard_host(private_reserved, &target_host) {
+            self.send_reply(SocksReply::GeneralFailure, None).await?;
+            return Err(BifrostError::Network(e.to_string()));
+        }
         let connect_result: std::result::Result<ProxyStream, (SocksReply, BifrostError)> =
             if let Some(ref proxy_rule) = upstream_proxy_rule {
                 connect_via_upstream_http_proxy_tunnel(
@@ -2077,7 +2089,8 @@ impl SocksHandler {
 
             drop(target_stream);
             target_stream = tokio_util::either::Either::Left(
-                connect_tcp(format!("{}:{}", new_host, new_port)).await?,
+                crate::dns::connect_direct(&new_host, new_port, self.dns_resolver.as_deref(), &[])
+                    .await?,
             );
 
             let modified_request = self.rewrite_http_host(request_data, target_host, &new_host)?;

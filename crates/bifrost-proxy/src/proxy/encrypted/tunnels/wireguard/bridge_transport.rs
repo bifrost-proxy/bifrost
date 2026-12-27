@@ -60,9 +60,11 @@ impl BridgeTuple {
         })
     }
 
+    #[cfg(test)]
     pub(super) fn source(self) -> SocketAddrV4 {
         self.source
     }
+    #[cfg(test)]
     pub(super) fn target(self) -> SocketAddrV4 {
         self.target
     }

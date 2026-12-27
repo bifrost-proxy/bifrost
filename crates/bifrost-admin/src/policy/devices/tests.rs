@@ -1242,3 +1242,25 @@ fn managed_cross_protocol_private_identity_all_supported_ingresses() {
         assert!(!center.devices.validate_private_identity(&identity));
     }
 }
+
+#[test]
+fn pure_wireguard_namespace_reservation_persists_without_binding() {
+    let dir = tempfile::tempdir().unwrap();
+    let center = Center::open(dir.path());
+    assert!(!center.devices.private_network_reserved());
+    assert!(center.reserve_private_network_namespace().is_ok());
+    let revision = center.devices.state.read().store.revision;
+    assert_eq!(revision, 1);
+    assert!(center.reserve_private_network_namespace().is_ok());
+    assert_eq!(center.devices.state.read().store.revision, revision);
+    let reopened = Center::open(dir.path());
+    assert!(reopened.devices.private_network_reserved());
+    assert_eq!(reopened.devices.state.read().store.revision, revision);
+    let ephemeral = Center::default();
+    assert!(ephemeral.reserve_private_network_namespace().is_err());
+    assert!(ephemeral.devices.private_network_reserved());
+    std::fs::write(dir.path().join("devices.json"), b"invalid").unwrap();
+    assert!(Center::open(dir.path())
+        .reserve_private_network_namespace()
+        .is_err());
+}

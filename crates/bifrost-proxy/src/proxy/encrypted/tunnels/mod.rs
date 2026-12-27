@@ -86,20 +86,32 @@ impl Session {
                 Some(bridge) => bridge.connect_tcp(&dest).await,
                 None => Err(io::ErrorKind::PermissionDenied.into()),
             };
+            let upstream = match result {
+                Ok(upstream) => upstream,
+                Err(err) => {
+                    if hy2 {
+                        use tokio::io::AsyncWriteExt;
+                        timeout(HANDSHAKE, async {
+                            stream.write_all(&[1, 0, 0]).await?;
+                            stream.shutdown().await
+                        })
+                        .await??;
+                    }
+                    return Err(err);
+                }
+            };
+            let permit = upstream.permit_token();
+            let mut stream = super::private_reply_io::GuardedIo::new(stream, permit.clone());
             if hy2 {
                 use tokio::io::AsyncWriteExt;
-                timeout(HANDSHAKE, async {
-                    stream.write_all(&[u8::from(result.is_err()), 0, 0]).await?;
-                    if result.is_err() {
-                        stream.shutdown().await
-                    } else {
+                tokio::select! { biased;
+                    _ = permit.revoked() => return Err(io::ErrorKind::PermissionDenied.into()),
+                    result = timeout(HANDSHAKE, async {
+                        stream.write_all(&[0, 0, 0]).await?;
                         stream.flush().await
-                    }
-                })
-                .await??;
+                    }) => result??,
+                }
             }
-            let upstream = result?;
-            let permit = upstream.permit_token();
             let mut upstream =
                 super::meter::Stream::new(upstream, self.peer.as_ref(), &dest.host(), dest.port());
             tokio::select! {

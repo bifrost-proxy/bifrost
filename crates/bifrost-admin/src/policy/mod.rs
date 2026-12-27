@@ -371,12 +371,19 @@ impl Center {
 
     /// Capture policy revision and credential-free device projection while
     /// the policy view is stable. No upstream or device secret material.
-    pub fn private_ha_projection(&self) -> Option<(u64, devices::PrivateHaProjection)> {
+    pub fn private_ha_projection(
+        &self,
+        network: u128,
+        key: &[u8; 32],
+    ) -> Option<(u64, devices::PrivateHaProjection)> {
         let view = self.current.read();
         if view.broken {
             return None;
         }
-        Some((view.revision, self.devices.private_ha_projection()?))
+        Some((
+            view.revision,
+            self.devices.private_ha_projection(network, key)?,
+        ))
     }
 
     /// Short synchronous send gate. Do not re-enter policy/device locks
@@ -392,6 +399,22 @@ impl Center {
             return None;
         }
         self.devices.with_private_ha_guard(device, action)
+    }
+
+    /// Gate a nonblocking transport enqueue on the live policy and device
+    /// generations. Never await or reenter policy/device locks in action.
+    pub fn with_private_identity_delivery<R>(
+        &self,
+        source: &devices::PrivateIdentity,
+        target: Option<&devices::PrivateIdentity>,
+        action: impl FnOnce() -> R,
+    ) -> Option<R> {
+        let view = self.current.read();
+        if view.broken {
+            return None;
+        }
+        self.devices
+            .with_private_identity_delivery(source, target, action)
     }
 
     fn publish(&self, revision: u64, document: Document) -> Result<Arc<View>, String> {

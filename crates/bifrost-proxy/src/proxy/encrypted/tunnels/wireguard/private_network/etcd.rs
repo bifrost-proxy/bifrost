@@ -32,6 +32,7 @@ pub(super) struct TlsEtcdTransport {
     origin: String,
     agent: ureq::Agent,
     token: String,
+    token_provider: Option<Box<dyn Fn() -> Result<String, FenceError> + Send + Sync>>,
     cluster_id: u64,
 }
 impl TlsEtcdTransport {
@@ -93,8 +94,21 @@ impl TlsEtcdTransport {
             origin: url.as_str().trim_end_matches('/').to_string(),
             agent,
             token,
+            token_provider: None,
             cluster_id,
         })
+    }
+    pub(super) fn with_token_provider(
+        mut self,
+        provider: impl Fn() -> Result<String, FenceError> + Send + Sync + 'static,
+    ) -> Self {
+        self.token_provider = Some(Box::new(provider));
+        self
+    }
+}
+impl<T: EtcdTransport> EtcdTransport for Arc<T> {
+    fn post(&self, path: &str, body: Value) -> Result<Value, FenceError> {
+        (**self).post(path, body)
     }
 }
 impl EtcdTransport for TlsEtcdTransport {
@@ -102,10 +116,14 @@ impl EtcdTransport for TlsEtcdTransport {
         if path != TXN && path != GRANT {
             return Err(FenceError::InvalidMetadata);
         }
+        let token = match &self.token_provider {
+            Some(provider) => provider()?,
+            None => self.token.clone(),
+        };
         let response = self
             .agent
             .post(&format!("{}{}", self.origin, path))
-            .set("Authorization", &self.token)
+            .set("Authorization", &token)
             .set("Content-Type", "application/json")
             .send_json(body)
             .map_err(|_| FenceError::Unavailable)?;

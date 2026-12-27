@@ -2,11 +2,15 @@
 //! internet proxy; authorization is tied to managed account identities, not IPs.
 // The fence is exercised independently until a real shared authority is
 // connected to the runtime. Single-gateway operation does not claim HA.
-#[cfg(test)]
+#[cfg(any(test, target_os = "linux"))]
 mod authority;
 mod bridge_registry;
-#[cfg(test)]
+#[cfg(any(test, target_os = "linux"))]
 mod etcd;
+#[cfg(target_os = "linux")]
+mod ha_config;
+#[cfg(target_os = "linux")]
+mod ha_runtime;
 use bifrost_admin::policy::{devices::Account, Center};
 pub(crate) use bridge_registry::{BridgeProtocol, BridgeRegistration};
 use parking_lot::Mutex;
@@ -181,7 +185,17 @@ struct Online {
     sender: mpsc::Sender<Forwarded>,
 }
 
+#[cfg(target_os = "linux")]
+type HaStamp = authority::FenceStamp;
+#[cfg(not(target_os = "linux"))]
+type HaStamp = ();
+#[cfg(target_os = "linux")]
+pub(super) type MemberStamp = authority::MemberStamp;
+#[cfg(not(target_os = "linux"))]
+pub(super) type MemberStamp = ();
+
 struct Flow {
+    ha: Option<HaStamp>,
     from: u64,
     to: u64,
     last: Instant,
@@ -221,11 +235,15 @@ enum ForwardOrigin {
 }
 
 pub(super) struct Forwarded {
+    ha: Option<HaStamp>,
     pub(super) bytes: Vec<u8>,
     origin: ForwardOrigin,
 }
 
 pub(crate) struct Network {
+    #[cfg(target_os = "linux")]
+    ha: Option<ha_runtime::HaNetwork>,
+    ha_enabled: bool,
     rules: Vec<Rule>,
     dns_rate: u16,
     state: Mutex<State>,
@@ -256,6 +274,15 @@ impl Drop for Registration {
 
 impl Network {
     pub(super) fn new(json: &str) -> io::Result<Arc<Self>> {
+        Self::configured(json, None)
+    }
+    pub(super) fn configured(json: &str, ha_json: Option<&str>) -> io::Result<Arc<Self>> {
+        #[cfg(not(target_os = "linux"))]
+        if ha_json.is_some() {
+            return Err(super::invalid());
+        }
+        #[cfg(target_os = "linux")]
+        let ha = ha_json.map(ha_runtime::HaNetwork::new).transpose()?;
         if json.len() > 256 * 1024 {
             return Err(super::invalid());
         }
@@ -275,13 +302,105 @@ impl Network {
         {
             return Err(super::invalid());
         }
+        if ha_json.is_some()
+            && config.rules.iter().any(|r| {
+                uuid::Uuid::parse_str(&r.from)
+                    .ok()
+                    .is_none_or(|u| u.is_nil() || u.to_string() != r.from)
+                    || uuid::Uuid::parse_str(&r.to)
+                        .ok()
+                        .is_none_or(|u| u.is_nil() || u.to_string() != r.to)
+            })
+        {
+            return Err(super::invalid());
+        }
         Ok(Arc::new(Self {
+            #[cfg(target_os = "linux")]
+            ha,
+            ha_enabled: ha_json.is_some(),
             rules: config.rules,
             dns_rate: config.dns_queries_per_second,
             state: Mutex::default(),
         }))
     }
 
+    pub(crate) fn private_bridge_enabled(&self) -> bool {
+        !self.ha_enabled
+    }
+    pub(super) fn ha_enabled(&self) -> bool {
+        self.ha_enabled
+    }
+    pub(super) fn wg_ready(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        if let Some(ha) = &self.ha {
+            return ha.ready();
+        }
+        !self.ha_enabled
+    }
+    #[cfg(target_os = "linux")]
+    pub(super) fn start_ha(
+        &self,
+        center: Arc<Center>,
+        export: Option<&std::path::Path>,
+    ) -> io::Result<Option<ha_runtime::Supervisor>> {
+        self.ha
+            .as_ref()
+            .map(|h| h.start(center, &self.rules, export))
+            .transpose()
+    }
+    pub(super) fn member_stamp(&self, a: &Account) -> Option<Option<MemberStamp>> {
+        #[cfg(target_os = "linux")]
+        if let Some(ha) = &self.ha {
+            return Some(Some(ha.member(&a.id, managed(a.address?)?)?));
+        }
+        let _ = a;
+        (!self.ha_enabled).then_some(None)
+    }
+    pub(super) fn with_member<R>(
+        &self,
+        stamp: &Option<MemberStamp>,
+        a: &Account,
+        action: impl FnOnce() -> R,
+    ) -> Option<R> {
+        if a.is_revoked() {
+            return None;
+        }
+        #[cfg(target_os = "linux")]
+        if let Some(ha) = &self.ha {
+            return ha
+                .with_member(stamp.as_ref()?, || (!a.is_revoked()).then(action))
+                .flatten();
+        }
+        if self.ha_enabled || stamp.is_some() {
+            return None;
+        }
+        Some(action())
+    }
+    fn member_matches_flow(&self, member: &Option<MemberStamp>, stamp: &Option<HaStamp>) -> bool {
+        #[cfg(target_os = "linux")]
+        if self.ha_enabled {
+            return member
+                .as_ref()
+                .zip(stamp.as_ref())
+                .is_some_and(|(m, s)| m.matches_flow(s));
+        }
+        !self.ha_enabled && member.is_none() && stamp.is_none()
+    }
+    fn valid_ha(&self, stamp: &Option<HaStamp>) -> bool {
+        #[cfg(target_os = "linux")]
+        if let Some(ha) = &self.ha {
+            return stamp.as_ref().is_some_and(|s| ha.check(s));
+        }
+        !self.ha_enabled && stamp.is_none()
+    }
+    fn mint_flow(&self, a: &str, src: Ipv4Addr, b: &str, dst: Ipv4Addr) -> Option<Option<HaStamp>> {
+        #[cfg(target_os = "linux")]
+        if let Some(ha) = &self.ha {
+            return Some(Some(ha.mint(a, src, b, dst)?));
+        }
+        let _ = (a, src, b, dst);
+        (!self.ha_enabled).then_some(None)
+    }
     pub(super) fn register(
         self: &Arc<Self>,
         account: &Account,
@@ -455,7 +574,17 @@ impl Network {
 
     /// Return true for *all* private destinations, including denied, offline,
     /// or malformed packets. Never fall through to the regular proxy.
+    #[cfg(test)]
     pub(super) fn consume(&self, source: &Account, packet: &[u8], policies: &Center) -> bool {
+        self.consume_member(source, packet, policies, &None)
+    }
+    pub(super) fn consume_member(
+        &self,
+        source: &Account,
+        packet: &[u8],
+        policies: &Center,
+        member: &Option<MemberStamp>,
+    ) -> bool {
         if !reserved_destination(packet) {
             return false;
         }
@@ -472,7 +601,9 @@ impl Network {
         if t.dst == bridge_registry::GATEWAY {
             // The gateway IP is a terminal private namespace, not an ordinary
             // proxy target. DNS replies are handled separately before consume.
-            self.bridge_response(source, packet, &parsed, policies);
+            if self.private_bridge_enabled() {
+                self.bridge_response(source, packet, &parsed, policies);
+            }
             return true;
         }
         let now = Instant::now();
@@ -485,7 +616,7 @@ impl Network {
         }
         let from_generation = from.generation;
         let to_generation = to.generation;
-        let dest_id = &to.account.id;
+        let dest_id = to.account.id.clone();
         if policies
             .devices
             .target("wireguard", &source.id)
@@ -493,7 +624,7 @@ impl Network {
             .is_none_or(|target| target == "deny")
             || policies
                 .devices
-                .target("wireguard", dest_id)
+                .target("wireguard", &dest_id)
                 .as_deref()
                 .is_none_or(|target| target == "deny")
         {
@@ -502,10 +633,11 @@ impl Network {
         let sender = to.sender.clone();
         let permitted = self.rules.iter().any(|r| {
             r.from == source.id
-                && r.to == *dest_id
+                && r.to == dest_id
                 && (if t.proto == 6 { &r.tcp } else { &r.udp }).contains(&t.dport)
         });
-        let valid = |f: &Flow, a, b| f.from == a && f.to == b && f.live(t, now);
+        let valid =
+            |f: &Flow, a, b| f.from == a && f.to == b && f.live(t, now) && self.valid_ha(&f.ha);
         let existing_forward = state
             .flows
             .get(&t)
@@ -522,7 +654,9 @@ impl Network {
             return true;
         }
         if !existing_forward && !existing_reverse {
-            state.flows.retain(|key, flow| flow.live(*key, now));
+            state
+                .flows
+                .retain(|key, flow| flow.live(*key, now) && self.valid_ha(&flow.ha));
             if state.flows.len() >= MAX_FLOWS
                 || state
                     .flows
@@ -537,24 +671,49 @@ impl Network {
         if source.is_revoked() {
             return true;
         }
+        // Reverse traffic retains the initiating stamp; it must never mint
+        // authority again on lease reacquisition or epoch change.
+        let ha = if existing_reverse {
+            state.flows.get(&t.reverse()).map(|f| f.ha)
+        } else if existing_forward {
+            state.flows.get(&t).map(|f| f.ha)
+        } else {
+            self.mint_flow(&source.id, t.src, &dest_id, t.dst)
+        };
+        let Some(ha) = ha else {
+            return true;
+        };
+        if !self.member_matches_flow(member, &ha) {
+            return true;
+        }
         let mut bytes = packet.to_vec();
         bytes[8] -= 1;
         bytes[10] = 0;
         bytes[11] = 0;
         let sum = checksum(&bytes[..20]);
         bytes[10..12].copy_from_slice(&sum.to_be_bytes());
-        if sender
-            .try_send(Forwarded {
-                bytes,
-                origin: ForwardOrigin::Wireguard {
-                    source: source.clone(),
-                    source_ip: t.src,
-                    source_generation: from_generation,
-                    target_generation: to_generation,
-                },
-            })
-            .is_ok()
-        {
+        let output = Forwarded {
+            ha,
+            bytes,
+            origin: ForwardOrigin::Wireguard {
+                source: source.clone(),
+                source_ip: t.src,
+                source_generation: from_generation,
+                target_generation: to_generation,
+            },
+        };
+        let send = || sender.try_send(output).is_ok();
+        #[cfg(target_os = "linux")]
+        let queued = if let Some(runtime) = &self.ha {
+            ha.as_ref()
+                .and_then(|stamp| runtime.with_send(stamp, send))
+                .unwrap_or(false)
+        } else {
+            send()
+        };
+        #[cfg(not(target_os = "linux"))]
+        let queued = send();
+        if queued {
             let key = if existing_reverse { t.reverse() } else { t };
             if parsed.rst {
                 state.flows.remove(&key);
@@ -569,6 +728,7 @@ impl Network {
                 state.flows.insert(
                     t,
                     Flow {
+                        ha,
                         from: from_generation,
                         to: to_generation,
                         last: now,
@@ -581,19 +741,25 @@ impl Network {
     }
 
     /// Recheck queued data after revocation or peer replacement, before encryption.
-    pub(super) fn still_allowed(
+    pub(super) fn with_forwarded_send<R>(
         &self,
         dest: &Account,
         packet: &Forwarded,
         policies: &Center,
-    ) -> bool {
-        if dest.is_revoked() || policies.view().broken {
-            return false;
+        member: &Option<MemberStamp>,
+        action: impl FnOnce() -> R,
+    ) -> Option<R> {
+        if dest.is_revoked()
+            || policies.view().broken
+            || !self.member_matches_flow(member, &packet.ha)
+        {
+            return None;
         }
         match &packet.origin {
-            ForwardOrigin::Bridge { port, generation } => {
-                self.bridge_still_allowed(dest, &packet.bytes, *port, *generation, policies)
-            }
+            ForwardOrigin::Bridge { port, generation } => (!self.ha_enabled
+                && packet.ha.is_none()
+                && self.bridge_still_allowed(dest, &packet.bytes, *port, *generation, policies))
+            .then(action),
             ForwardOrigin::Wireguard {
                 source,
                 source_ip,
@@ -612,23 +778,52 @@ impl Network {
                         .as_deref()
                         .is_none_or(|target| target == "deny")
                 {
-                    return false;
+                    return None;
                 }
                 let Some(ip) = dest.address.and_then(managed) else {
-                    return false;
+                    return None;
                 };
                 let state = self.state.lock();
-                state
-                    .online
-                    .get(source_ip)
-                    .is_some_and(|p| p.generation == *source_generation && !p.account.is_revoked())
-                    && state.online.get(&ip).is_some_and(|p| {
+                let valid =
+                    state.online.get(source_ip).is_some_and(|p| {
+                        p.generation == *source_generation && !p.account.is_revoked()
+                    }) && state.online.get(&ip).is_some_and(|p| {
                         p.generation == *target_generation
                             && p.account.id == dest.id
                             && !p.account.is_revoked()
-                    })
+                    });
+                if !valid {
+                    return None;
+                }
+                #[cfg(target_os = "linux")]
+                if let Some(ha) = &self.ha {
+                    return ha
+                        .with_send(packet.ha.as_ref()?, || {
+                            if source.is_revoked() || dest.is_revoked() {
+                                None
+                            } else {
+                                Some(action())
+                            }
+                        })
+                        .flatten();
+                }
+                if self.ha_enabled || packet.ha.is_some() {
+                    return None;
+                }
+                Some(action())
             }
         }
+    }
+
+    #[cfg(test)]
+    pub(super) fn still_allowed(
+        &self,
+        dest: &Account,
+        packet: &Forwarded,
+        policies: &Center,
+    ) -> bool {
+        self.with_forwarded_send(dest, packet, policies, &None, || ())
+            .is_some()
     }
 }
 

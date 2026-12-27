@@ -71,6 +71,8 @@ pub(crate) struct Listener {
     allowed: Vec<IpAddr>,
     user: String,
     private_network: Option<Arc<private_network::Network>>,
+    ha_export: Option<std::path::PathBuf>,
+    ha_ready: Option<tokio::net::TcpListener>,
 }
 
 struct Peer {
@@ -83,6 +85,7 @@ struct Peer {
     allowed: Vec<IpAddr>,
     user: String,
     private_network: Option<Arc<private_network::Network>>,
+    ha_member: Option<private_network::MemberStamp>,
 }
 
 fn key(value: &str) -> io::Result<[u8; 32]> {
@@ -138,16 +141,36 @@ impl Listener {
             return Err(invalid());
         }
 
-        let private_network = read("BIFROST_WIREGUARD_PRIVATE_NETWORK_ACL")
+        let acl = read("BIFROST_WIREGUARD_PRIVATE_NETWORK_ACL");
+        let ha = read("BIFROST_PRIVATE_NETWORK_HA_CONFIG");
+        let export = read("BIFROST_PRIVATE_NETWORK_HA_SNAPSHOT_EXPORT");
+        let ready = read("BIFROST_PRIVATE_NETWORK_HA_READY_LISTEN");
+        if ha.is_some() && acl.is_none() || ha.is_none() && (export.is_some() || ready.is_some()) {
+            return Err(invalid());
+        }
+        let private_network = acl
             .as_deref()
-            .map(private_network::Network::new)
-            .transpose()
-            .map_err(|_| {
-                io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "Invalid BIFROST_WIREGUARD_PRIVATE_NETWORK_ACL",
-                )
-            })?;
+            .map(|acl| match ha.as_deref() {
+                Some(ha) => private_network::Network::configured(acl, Some(ha)),
+                None => private_network::Network::new(acl),
+            })
+            .transpose()?;
+        let ha_export = export.map(std::path::PathBuf::from);
+        if ha_export
+            .as_ref()
+            .is_some_and(|p| !p.is_absolute() || p.file_name().is_none())
+        {
+            return Err(invalid());
+        }
+        let ha_ready = if let Some(value) = ready {
+            let address: SocketAddr = value.parse().map_err(|_| invalid())?;
+            if !address.ip().is_loopback() {
+                return Err(invalid());
+            }
+            Some(tokio::net::TcpListener::bind(address).await?)
+        } else {
+            None
+        };
         let socket = UdpSocket::bind(addr).await?;
         // A burst of data ACKs can otherwise crowd out new handshakes.
         let _ = socket2::SockRef::from(&socket).set_recv_buffer_size(1024 * 1024);
@@ -159,6 +182,8 @@ impl Listener {
             allowed,
             user,
             private_network,
+            ha_export,
+            ha_ready,
         })
     }
     pub(crate) async fn serve(self, routes: Routes) -> io::Result<()> {
@@ -168,6 +193,19 @@ impl Listener {
         };
         use std::collections::HashMap;
         let public = PublicKey::from(&self.private);
+        if self.private_network.is_some() {
+            routes
+                .policies
+                .reserve_private_network_namespace()
+                .map_err(io::Error::other)?;
+        }
+        if self
+            .private_network
+            .as_ref()
+            .is_some_and(|n| n.ha_enabled())
+        {
+            routes.policies.devices.enable_private_ha_mode();
+        }
         routes.policies.devices.attach(
             "wireguard",
             self.port()?,
@@ -183,6 +221,15 @@ impl Listener {
                 "WireGuard private network enabled for managed IPv4 accounts (10.77.0.0/24)"
             );
         }
+        #[cfg(target_os = "linux")]
+        let _ha_supervisor = if let Some(network) = &self.private_network {
+            network.start_ha(routes.policies.clone(), self.ha_export.as_deref())?
+        } else {
+            None
+        };
+        #[cfg(not(target_os = "linux"))]
+        let _ = &self.ha_export;
+        let mut readiness_workers = JoinSet::new();
         let limiter = RateLimiter::new(&public, 100);
         let mut reset = tokio::time::interval(Duration::from_secs(1));
         let mut workers = JoinSet::new();
@@ -194,6 +241,15 @@ impl Listener {
         loop {
             let (len, addr) = tokio::select! {
                 r=self.socket.recv_from(&mut buf)=>r?,
+                Some(_)=readiness_workers.join_next()=>{continue;}
+                accepted=async{match &self.ha_ready{Some(l)=>l.accept().await.map(Some),None=>std::future::pending().await}}=>{
+                    if let Ok(Some((socket,_)))=accepted {
+                       if readiness_workers.len()<32 {
+                         if let Some(network)=self.private_network.clone(){readiness_workers.spawn(serve_readiness(socket,network));}
+                       }
+                    }
+                    continue;
+                }
                 _=reset.tick()=>{limiter.reset_count();continue}
                 Some(_)=workers.join_next()=>{
                     senders.retain(|_,tx|!tx.is_closed());
@@ -201,6 +257,9 @@ impl Listener {
                     continue
                 }
             };
+            if self.private_network.as_ref().is_some_and(|n| !n.wg_ready()) {
+                continue;
+            }
             let packet = match limiter.verify_packet(Some(addr.ip()), &buf[..len], &mut challenge) {
                 Ok(p) => p,
                 Err(TunnResult::WriteToNetwork(bytes)) => {
@@ -232,6 +291,13 @@ impl Listener {
                         }) else {
                             continue;
                         };
+                        let ha_member = match &self.private_network {
+                            Some(network) => match network.member_stamp(&account) {
+                                Some(stamp) => stamp,
+                                None => continue,
+                            },
+                            None => None,
+                        };
                         let (allowed, psk) = match account.address {
                             None => (self.allowed.clone(), self.psk),
                             Some(ip) => (vec![ip], None),
@@ -258,6 +324,7 @@ impl Listener {
                             user: account.id.clone(),
                             private_network: self.private_network.clone(),
                             account: account.clone(),
+                            ha_member,
                             connected: None,
                             presence: account.wireguard_session(),
                             ingress: tokio::sync::watch::channel(None).0,
@@ -278,6 +345,19 @@ impl Listener {
             }
         }
     }
+}
+async fn serve_readiness(
+    mut stream: tokio::net::TcpStream,
+    network: Arc<private_network::Network>,
+) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let _=tokio::time::timeout(Duration::from_secs(1),async{
+        let mut buf=[0u8;1024];let n=stream.read(&mut buf).await?;
+        let first=buf[..n].split(|b|*b==b'\n').next().unwrap_or_default();
+        let valid=first==b"GET /ready HTTP/1.0\r"||first==b"GET /ready HTTP/1.1\r";
+        let status=if !valid{"400 Bad Request"}else if network.ha_enabled()&&network.wg_ready(){"200 OK"}else{"503 Service Unavailable"};
+        stream.write_all(format!("HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\nCache-Control: no-store\r\n\r\n").as_bytes()).await
+    }).await;
 }
 type PacketBytes = (Vec<u8>, SocketAddr);
 impl Peer {
@@ -335,6 +415,13 @@ impl Peer {
         }
     }
 
+    fn member_valid(&self) -> bool {
+        self.private_network.as_ref().is_none_or(|network| {
+            network
+                .with_member(&self.ha_member, &self.account, || ())
+                .is_some()
+        })
+    }
     async fn receive(
         &mut self,
         mut input: &[u8],
@@ -346,6 +433,9 @@ impl Peer {
     ) -> io::Result<()> {
         if input.is_empty() {
             return Ok(());
+        }
+        if !self.member_valid() {
+            return Err(io::ErrorKind::PermissionDenied.into());
         }
         loop {
             match self.tunnel.decapsulate(Some(addr.ip()), input, out) {
@@ -364,7 +454,19 @@ impl Peer {
                         self.received(addr, input.len());
                         *peer = Some(addr);
                     }
-                    self.socket.send_to(bytes, addr).await?;
+                    if let Some(network) = self.private_network.as_ref().filter(|n| n.ha_enabled())
+                    {
+                        if network
+                            .with_member(&self.ha_member, &self.account, || {
+                                self.socket.try_send_to(bytes, addr)
+                            })
+                            .is_none()
+                        {
+                            return Err(io::ErrorKind::PermissionDenied.into());
+                        }
+                    } else {
+                        self.socket.send_to(bytes, addr).await?;
+                    }
                     input = &[];
                 }
                 TunnResult::Done if input.len() == 32 && input.starts_with(&[4, 0, 0, 0]) => {
@@ -383,26 +485,41 @@ impl Peer {
                     *peer = Some(addr);
                     self.presence.authenticated(addr);
                     self.received(addr, pkt.len());
+                    if !self.member_valid() {
+                        return Err(io::ErrorKind::PermissionDenied.into());
+                    }
+                    if !self.member_valid() {
+                        return Err(io::ErrorKind::PermissionDenied.into());
+                    }
                     if let Some(reply) = self
                         .private_network
                         .as_ref()
                         .and_then(|network| network.dns_reply(&self.account, pkt, policies))
                     {
-                        if !self.account.is_revoked() {
-                            if let TunnResult::WriteToNetwork(bytes) =
-                                self.tunnel.encapsulate(&reply, out)
-                            {
-                                let _ = self.socket.try_send_to(bytes, addr);
+                        let network = self.private_network.as_ref().unwrap();
+                        network.with_member(&self.ha_member, &self.account, || {
+                            if self.tunnel.time_since_last_handshake().is_some() {
+                                if let TunnResult::WriteToNetwork(bytes) =
+                                    self.tunnel.encapsulate(&reply, out)
+                                {
+                                    let _ = self.socket.try_send_to(bytes, addr);
+                                }
                             }
-                        }
+                        });
                         break;
                     }
-                    if !self
-                        .private_network
-                        .as_ref()
-                        .is_some_and(|network| network.consume(&self.account, pkt, policies))
-                    {
-                        let _ = tx.try_send(pkt.to_vec());
+                    if !self.private_network.as_ref().is_some_and(|network| {
+                        network.consume_member(&self.account, pkt, policies, &self.ha_member)
+                    }) {
+                        if let Some(network) =
+                            self.private_network.as_ref().filter(|n| n.ha_enabled())
+                        {
+                            network.with_member(&self.ha_member, &self.account, || {
+                                tx.try_send(pkt.to_vec())
+                            });
+                        } else {
+                            let _ = tx.try_send(pkt.to_vec());
+                        }
                     }
                     break;
                 }
@@ -412,12 +529,18 @@ impl Peer {
                     *peer = Some(addr);
                     self.presence.authenticated(addr);
                     self.received(addr, pkt.len());
-                    if !self
-                        .private_network
-                        .as_ref()
-                        .is_some_and(|network| network.consume(&self.account, pkt, policies))
-                    {
-                        let _ = tx.try_send(pkt.to_vec());
+                    if !self.private_network.as_ref().is_some_and(|network| {
+                        network.consume_member(&self.account, pkt, policies, &self.ha_member)
+                    }) {
+                        if let Some(network) =
+                            self.private_network.as_ref().filter(|n| n.ha_enabled())
+                        {
+                            network.with_member(&self.ha_member, &self.account, || {
+                                tx.try_send(pkt.to_vec())
+                            });
+                        } else {
+                            let _ = tx.try_send(pkt.to_vec());
+                        }
                     }
                     break;
                 }
@@ -440,6 +563,9 @@ impl Peer {
         let mut tick = tokio::time::interval(Duration::from_millis(250));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
+            if !self.member_valid() {
+                return Err(io::ErrorKind::PermissionDenied.into());
+            }
             tokio::select! {
                 Some((data,addr))=input.recv()=>{
                     if let Err(err) = self.receive(&data, addr, &mut out, &tx, &mut peer, &policies).await {
@@ -450,7 +576,13 @@ impl Peer {
                     let frame = frame?;
                     if let Some(addr) = peer {
                         if let Some((_,stats))=&self.connected{stats.record(0,frame.len() as u64);}
-                        if let TunnResult::WriteToNetwork(bytes) = self.tunnel.encapsulate(&frame, &mut out) {
+                        if let Some(network)=self.private_network.as_ref().filter(|n|n.ha_enabled()){
+                            network.with_member(&self.ha_member,&self.account,||{
+                                if self.tunnel.time_since_last_handshake().is_some(){
+                                    if let TunnResult::WriteToNetwork(bytes)=self.tunnel.encapsulate(&frame,&mut out){let _=self.socket.try_send_to(bytes,addr);}
+                                }
+                            });
+                        }else if let TunnResult::WriteToNetwork(bytes) = self.tunnel.encapsulate(&frame, &mut out) {
                             if let Err(err) = self.socket.send_to(bytes, addr).await {
                                 tracing::debug!(%err, "WireGuard data send failed");
                             }
@@ -471,15 +603,15 @@ impl Peer {
                         // BoringTun queues plaintext if no current session exists.
                         // Drop instead: a later handshake must never deliver queued
                         // data from an account that has since been revoked.
-                        if self.tunnel.time_since_last_handshake().is_some()
-                            && self.private_network.as_ref().is_some_and(|network| network.still_allowed(&self.account, &forwarded, &policies))
-                        {
-                            if let TunnResult::WriteToNetwork(bytes) = self.tunnel.encapsulate(&forwarded.bytes, &mut out) {
-                                if self.socket.try_send_to(bytes, addr).is_ok() {
-                                    if let Some((_, stats)) = &self.connected {
-                                        stats.record(0, forwarded.bytes.len() as u64);
+                        if self.tunnel.time_since_last_handshake().is_some(){
+                            if let Some(network)=&self.private_network{
+                                network.with_forwarded_send(&self.account,&forwarded,&policies,&self.ha_member,||{
+                                    if let TunnResult::WriteToNetwork(bytes)=self.tunnel.encapsulate(&forwarded.bytes,&mut out){
+                                        if self.socket.try_send_to(bytes,addr).is_ok(){
+                                            if let Some((_,stats))=&self.connected{stats.record(0,forwarded.bytes.len() as u64);}
+                                        }
                                     }
-                                }
+                                });
                             }
                         }
                     }
@@ -488,7 +620,9 @@ impl Peer {
                     match self.tunnel.update_timers(&mut out) {
                         TunnResult::WriteToNetwork(bytes) => {
                             if let Some(addr) = peer {
-                                let _ = self.socket.send_to(bytes, addr).await;
+                                if let Some(network)=self.private_network.as_ref().filter(|n|n.ha_enabled()){
+                                    network.with_member(&self.ha_member,&self.account,||self.socket.try_send_to(bytes,addr));
+                                }else{let _=self.socket.send_to(bytes,addr).await;}
                             }
                         }
                         TunnResult::Err(WireGuardError::ConnectionExpired) => self.presence.disconnected(),

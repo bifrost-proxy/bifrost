@@ -510,7 +510,9 @@ impl ExtraListeners {
             .as_ref()
             .and_then(|listener| listener.private_network());
         if private_network.is_some() {
-            policies.devices.reserve_private_network();
+            policies
+                .reserve_private_network_namespace()
+                .map_err(std::io::Error::other)?;
         }
         let routes = |port| Routes {
             inspection: inspector(port),
