@@ -302,7 +302,11 @@ if grep -Fq 'save-if: always()' "$ci_workflow" ||
   echo "rust-cache save-if must use a valid constant boolean expression" >&2
   exit 1
 fi
-grep -Fq 'save-if: ${{ true }}' "$ci_workflow"
+if grep -Fq 'save-if: ${{ true }}' "$ci_workflow"; then
+  echo "rust-cache save-if must not write PR caches unconditionally" >&2
+  exit 1
+fi
+grep -Fq "save-if: \${{ github.ref == 'refs/heads/main' }}" "$ci_workflow"
 grep -Fq 'SKIP_FRONTEND_BUILD=1 cargo build -p bifrost-cli --bin bifrost' \
   "$desktop_traffic_detail"
 grep -Fq 'SKIP_FRONTEND_BUILD=1 cargo test --manifest-path desktop/src-tauri/Cargo.toml traffic_detail' \

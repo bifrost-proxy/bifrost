@@ -28,14 +28,12 @@ class SchedulingTests(unittest.TestCase):
             "build-cli-windows-aarch64": "steps: *windows-cli-steps",
             "build-desktop-windows-aarch64": "steps: *windows-desktop-steps",
         }
+        self.assertEqual(JOBS["build-web"].count("pnpm exec tsc -b"), 1)
+        self.assertIn("pnpm run build:vite", JOBS["build-web"])
+        self.assertIn("pnpm run build:desktop:vite", JOBS["build-web"])
         for job in (
-            "clippy",
-            "test",
-            "coverage",
             "build-linux-x86",
             "e2e-ui",
-            "test-windows-tray",
-            "release-contract",
             "build-cli-macos-aarch64",
             "build-macos-proxy-fixture",
             "build-cli-macos-x86_64",
@@ -46,6 +44,17 @@ class SchedulingTests(unittest.TestCase):
                 self.assertIn("build-web", dependencies(job))
                 expected_steps = alias_anchors.get(job, "name: web-dist")
                 self.assertIn(expected_steps, JOBS[job])
+        for placeholder_job in (
+            "clippy",
+            "test",
+            "coverage",
+            "test-windows-tray",
+            "release-contract",
+        ):
+            with self.subTest(placeholder_job=placeholder_job):
+                self.assertNotIn("build-web", dependencies(placeholder_job))
+                self.assertNotIn("name: web-dist", JOBS[placeholder_job])
+                self.assertIn('SKIP_FRONTEND_BUILD: "1"', JOBS[placeholder_job])
         for desktop_win_job in ("build-desktop-windows-x86_64", "build-desktop-windows-aarch64"):
             with self.subTest(job=desktop_win_job):
                 self.assertIn("build-web", dependencies(desktop_win_job))
@@ -153,8 +162,8 @@ class SchedulingTests(unittest.TestCase):
             with self.subTest(job=job):
                 self.assertIn("-C linker=rust-lld -C linker-flavor=lld-link", JOBS[job])
                 self.assertIn("/STACK:8388608", JOBS[job])
-                self.assertIn("RUSTC_WRAPPER: sccache", JOBS[job])
-                self.assertIn('SCCACHE_GHA_ENABLED: "true"', JOBS[job])
+                self.assertNotIn("RUSTC_WRAPPER: sccache", JOBS[job])
+                self.assertNotIn('SCCACHE_GHA_ENABLED', JOBS[job])
 
         self.assertIn("--profile ci-release", JOBS["build-cli-windows-x86_64"])
         self.assertIn("target/${{ matrix.target }}/ci-release/bifrost.exe", JOBS["build-cli-windows-x86_64"])
@@ -232,3 +241,18 @@ class SchedulingTests(unittest.TestCase):
         self.assertIn("workflow_dispatch:", moss_release_workflow)
         self.assertIn("bash scripts/ci/build-moss-release-runtime.sh", moss_release_workflow)
         self.assertIn("bash scripts/ci/verify-moss-release-runtime.sh", moss_release_workflow)
+
+    def test_cache_storm_governance_and_single_windows_nextest_invocation(self):
+        self.assertIn(
+            "cancel-in-progress: ${{ github.event_name == 'pull_request' }}",
+            WORKFLOW,
+        )
+        self.assertNotIn("save-if: ${{ true }}", WORKFLOW)
+        self.assertIn("save-if: ${{ github.ref == 'refs/heads/main' }}", WORKFLOW)
+        self.assertEqual(JOBS["test-windows-tray"].count("cargo nextest run"), 1)
+        nextest_cfg = (ROOT / ".config/nextest.toml").read_text()
+        self.assertIn("serial-https-ws", nextest_cfg)
+        self.assertIn(
+            "test_https_interception_websocket_applies_request_and_response_header_rules",
+            nextest_cfg,
+        )

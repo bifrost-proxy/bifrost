@@ -40,6 +40,9 @@
 #   --lcov             Also write OUTPUT_DIR/lcov.info
 #   --html             Also write HTML report to OUTPUT_DIR/html
 #   --text             Print text table to stdout
+#   --skip-layer-reports
+#                      Skip unmerged unit-integration.json / e2e.json and
+#                      redundant text table when --text / --fail-under are unset
 #   --with-e2e         Also run E2E suites and merge their coverage
 #   --e2e-suite NAME   Limit E2E to rules, shell, runner, or the lightweight
 #                      proxy coverage set (requires --with-e2e)
@@ -75,6 +78,7 @@ WANT_JSON=1
 WANT_LCOV=0
 WANT_HTML=0
 WANT_TEXT=0
+SKIP_LAYER_REPORTS=0
 WITH_E2E=0
 RUN_GATE=0
 GATE_GAPS=0
@@ -110,6 +114,10 @@ while [[ $# -gt 0 ]]; do
       ;;
     --text)
       WANT_TEXT=1
+      shift
+      ;;
+    --skip-layer-reports)
+      SKIP_LAYER_REPORTS=1
       shift
       ;;
     --with-e2e)
@@ -387,7 +395,7 @@ main() {
   # an all-corrupt run still fails closed in cargo llvm-cov report.
   sanitize_profiles "$PROFILE_ROOT" "unit-integration-profile-sanitizer.json"
 
-  if [[ "$WANT_JSON" -eq 1 ]]; then
+  if [[ "$WANT_JSON" -eq 1 && "$SKIP_LAYER_REPORTS" -ne 1 ]]; then
     cargo llvm-cov report --json --output-path "$OUTPUT_DIR/unit-integration.json"
     echo -e "${GREEN}Unit+integration JSON : $OUTPUT_DIR/unit-integration.json${NC}"
   fi
@@ -412,7 +420,7 @@ main() {
     export CARGO_LLVM_COV_TARGET_DIR="$PROFILE_ROOT"
     export CARGO_LLVM_COV_BUILD_DIR="$PROFILE_ROOT"
     export LLVM_PROFILE_FILE="$PROFILE_ROOT/bifrost-e2e-%p-%16m.profraw"
-    cargo build --bin bifrost --bin bifrost-e2e --jobs "$JOBS"
+    cargo build --workspace --all-features --bin bifrost --bin bifrost-e2e --jobs "$JOBS"
     export BIFROST_BIN="$PROFILE_ROOT/debug/bifrost"
     export BIFROST_E2E_BIN="$PROFILE_ROOT/debug/bifrost-e2e"
     mkdir -p target/release
@@ -429,7 +437,7 @@ main() {
     snapshot_profiles "$e2e_profiles"
     sanitize_profiles "$e2e_profiles" "e2e-profile-sanitizer.json"
     restore_profiles "$e2e_profiles"
-    if [[ "$WANT_JSON" -eq 1 ]]; then
+    if [[ "$WANT_JSON" -eq 1 && "$SKIP_LAYER_REPORTS" -ne 1 ]]; then
       cargo llvm-cov report --json --output-path "$OUTPUT_DIR/e2e.json"
       echo -e "${GREEN}E2E JSON : $OUTPUT_DIR/e2e.json${NC}"
     fi
@@ -456,7 +464,7 @@ main() {
       echo -e "${RED}llvm-cov hard floor (--fail-under) not met${NC}"
       exit 1
     }
-  else
+  elif [[ "$WANT_TEXT" -eq 1 || "$SKIP_LAYER_REPORTS" -ne 1 ]]; then
     cargo llvm-cov report || {
       echo -e "${RED}llvm-cov report failed${NC}"
       exit 1

@@ -35,8 +35,9 @@ mapfile_compat() {
 mapfile_compat shell_files git ls-files '*.sh'
 
 if require_tool shellcheck; then
-  shellcheck --severity=error "${shell_files[@]}"
-  echo "ShellCheck: PASS (${#shell_files[@]} files, severity=error)"
+  shellcheck_jobs="${BIFROST_SHELLCHECK_JOBS:-$(nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 4)}"
+  printf '%s\0' "${shell_files[@]}" | xargs -0 -n 20 -P "$shellcheck_jobs" shellcheck --severity=error
+  echo "ShellCheck: PASS (${#shell_files[@]} files, severity=error, jobs=${shellcheck_jobs})"
 else
   status=$?
   [[ "$status" -eq 2 ]] || exit "$status"

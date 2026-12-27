@@ -1,0 +1,11 @@
+# Keep the Windows HTTPS/WebSocket header-rule regression isolated from sibling
+# tests without launching a second `cargo nextest run -p bifrost-tests`
+# command (which otherwise breaks workspace feature unification and triggers a
+# multi-minute cascade rebuild of workspace crates).
+[test-groups]
+serial-https-ws = { max-threads = 1 }
+
+[[profile.default.overrides]]
+filter = 'package(bifrost-tests) and test(=test_https_interception_websocket_applies_request_and_response_header_rules)'
+test-group = 'serial-https-ws'
+threads-required = 'num-test-threads'
