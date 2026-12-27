@@ -756,8 +756,10 @@ mod tests {
 
     #[test]
     fn bridge_port_space_wrap_exhaustion_and_quarantine_expiry() {
-        let mut bridge = BridgeState::default();
-        bridge.cursor = u16::MAX;
+        let mut bridge = BridgeState {
+            cursor: u16::MAX,
+            ..Default::default()
+        };
         assert_eq!(bridge.allocate_port(), Some(u16::MAX));
         assert_eq!(bridge.allocate_port(), Some(FIRST_PORT));
         let now = Instant::now();

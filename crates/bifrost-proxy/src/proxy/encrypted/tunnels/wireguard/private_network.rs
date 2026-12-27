@@ -847,9 +847,7 @@ impl Network {
                 {
                     return None;
                 }
-                let Some(ip) = dest.address.and_then(managed) else {
-                    return None;
-                };
+                let ip = dest.address.and_then(managed)?;
                 let state = self.state.lock();
                 let valid =
                     state.online.get(source_ip).is_some_and(|p| {

@@ -1069,11 +1069,10 @@ mod private_reservation_tests {
             assert!(error.to_string().contains("private overlay"), "{error}");
             assert!(dns.resolve_addrs(name, 443, &servers).await.is_err());
         }
-        let error = dns
-            .get_or_create_resolver(private_server)
-            .await
-            .err()
-            .expect("cached private DNS resolver escaped reservation");
+        let error = match dns.get_or_create_resolver(private_server).await {
+            Ok(_) => panic!("cached private DNS resolver escaped reservation"),
+            Err(error) => error,
+        };
         assert!(error.to_string().contains("private overlay"), "{error}");
         assert_eq!(
             dns.resolve("ordinary.invalid", &servers).await.unwrap(),
