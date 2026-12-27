@@ -1,4 +1,12 @@
+use std::collections::HashSet;
+
 use super::*;
+use crate::computer::helper_protocol::HelperCaptureRequest;
+use crate::computer::macos_capture::{
+    capture_screenshot_with_context, is_window_blocked, list_on_screen_windows_checked,
+    merge_blocked_apps, resolve_app_primary_window,
+};
+use crate::config::ComputerUseConfig;
 
 pub(super) fn extract_xy(params: &Value) -> Option<(f64, f64)> {
     let x = params.get("x").and_then(Value::as_f64)?;
@@ -34,6 +42,97 @@ pub(super) fn reset_missing_permission(
     Ok(())
 }
 
+fn execute_helper_capture_request(
+    req: &HelperCaptureRequest,
+    data_dir: &Path,
+) -> Result<crate::computer::ScreenshotOutput> {
+    if !macos_has_screen_recording_permission() {
+        return Err(AutomationError::PermissionDenied(
+            "macOS Screen Recording permission is required for Bifrost Computer Use.app"
+                .to_string(),
+        ));
+    }
+
+    let cfg = AutomationConfig::load(data_dir)
+        .map(|c| c.computer_use)
+        .unwrap_or_default();
+    let default_blocked = ComputerUseConfig::default().blocked_apps;
+    let merged_cfg_blocked = merge_blocked_apps(&default_blocked, &cfg.blocked_apps);
+    let merged_blocked_apps = merge_blocked_apps(&merged_cfg_blocked, &req.blocked_apps);
+    let blocked_policy_cfg = ComputerUseConfig {
+        enabled: true,
+        allowed_apps: Vec::new(),
+        blocked_apps: merged_blocked_apps.clone(),
+        ..ComputerUseConfig::default()
+    };
+
+    let windows = list_on_screen_windows_checked()?;
+    let mut blocked_ids_set: HashSet<u64> = req.blocked_window_ids.iter().copied().collect();
+    for w in &windows {
+        if is_window_blocked(&blocked_policy_cfg, w) {
+            blocked_ids_set.insert(w.id);
+        }
+    }
+    let blocked_window_ids: Vec<u64> = blocked_ids_set.iter().copied().collect();
+
+    let app_target = req.app.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    let bundle_target = req
+        .bundle_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let wid = if let Some(id) = req.window_id {
+        Some(id)
+    } else if req.display_index.is_none()
+        && !req.all_displays
+        && (app_target.is_some() || bundle_target.is_some())
+    {
+        if let Some(win) = resolve_app_primary_window(&windows, app_target, bundle_target) {
+            Some(win.id)
+        } else if req.strict_app_window {
+            let label = app_target.or(bundle_target).unwrap_or("");
+            return Err(AutomationError::NotFound(format!(
+                "no on-screen window found for app '{label}'"
+            )));
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    if let Some(id) = wid {
+        if blocked_ids_set.contains(&id) {
+            return Err(AutomationError::PolicyDenied(format!(
+                "target window {id} belongs to a blocked application"
+            )));
+        }
+    }
+
+    let max_width = req.max_width.unwrap_or(cfg.max_screenshot_width);
+    let mut shot = capture_screenshot_with_context(
+        wid,
+        req.display_index,
+        req.all_displays,
+        req.format,
+        max_width,
+        &blocked_window_ids,
+        &merged_blocked_apps,
+        &windows,
+        true,
+    )?;
+    if shot.window_id.is_none() {
+        shot.window_id = wid;
+    }
+    if shot.app.is_none() {
+        shot.app = wid
+            .and_then(|id| windows.iter().find(|w| w.id == id))
+            .map(|w| w.app.clone());
+    }
+    Ok(shot)
+}
+
 pub(super) fn handle_helper_rpc_request(
     req: HelperRpcRequest,
     expected_token: &str,
@@ -57,6 +156,7 @@ pub(super) fn handle_helper_rpc_request(
                     s.visible && s.cursor_visible,
                 )
             };
+            let sck = macos_sck::probe_sck_capabilities();
             HelperRpcResponse::ok(json!({
                 "bundle_id": CUA_HELPER_BUNDLE_ID,
                 "pid": std::process::id(),
@@ -67,7 +167,40 @@ pub(super) fn handle_helper_rpc_request(
                 "overlay_window_id": window_id,
                 "overlay_cursor_visible": cursor_visible,
                 "aborted": abort.is_aborted(),
+                "screencapturekit_available": sck.available,
+                "screencapturekit_screenshot_manager": sck.screenshot_manager_available,
+                "screencapturekit_stream": sck.stream_available,
+                "capture_rpc_supported": true,
             }))
+        }
+        "capture.capabilities" => {
+            let sck = macos_sck::probe_sck_capabilities();
+            HelperRpcResponse::ok(json!({
+                "available": sck.available,
+                "screenshot_manager_available": sck.screenshot_manager_available,
+                "stream_available": sck.stream_available,
+                "screen_recording_granted": macos_has_screen_recording_permission(),
+                "screen_locked": macos_objc::is_screen_locked(),
+            }))
+        }
+        "capture.screenshot" => {
+            if let Err(err) = abort.check() {
+                macos_sck::invalidate_warm_stream();
+                return HelperRpcResponse::err(encode_helper_error(&err));
+            }
+            let cap_req: HelperCaptureRequest = match serde_json::from_value(req.params) {
+                Ok(v) => v,
+                Err(err) => {
+                    return HelperRpcResponse::err(format!("invalid_argument: {err}"));
+                }
+            };
+            match execute_helper_capture_request(&cap_req, data_dir) {
+                Ok(shot) => match serde_json::to_value(shot) {
+                    Ok(v) => HelperRpcResponse::ok(v),
+                    Err(err) => HelperRpcResponse::err(format!("json: {err}")),
+                },
+                Err(err) => HelperRpcResponse::err(encode_helper_error(&err)),
+            }
         }
         "permissions.request" | "permissions.open" => {
             let Some(permission_id) = req
@@ -135,6 +268,7 @@ pub(super) fn handle_helper_rpc_request(
             HelperRpcResponse::ok(json!({ "visible": true }))
         }
         "overlay.hide" => {
+            macos_sck::invalidate_warm_stream();
             let mut guard = state.lock();
             guard.hide();
             HelperRpcResponse::ok(json!({ "visible": false }))
@@ -293,6 +427,7 @@ pub(super) fn handle_helper_rpc_request(
             }
         }
         "inputs.release" => {
+            macos_sck::invalidate_warm_stream();
             computer.on_abort();
             state.lock().dragging = false;
             HelperRpcResponse::ok(json!({"released":true}))
@@ -309,6 +444,7 @@ pub(super) fn handle_helper_rpc_request(
             }))
         }
         "shutdown" => {
+            macos_sck::invalidate_warm_stream();
             state.lock().shutdown_requested = true;
             HelperRpcResponse::ok(json!({ "stopping": true }))
         }

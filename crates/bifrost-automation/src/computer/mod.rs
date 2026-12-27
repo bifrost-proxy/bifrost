@@ -14,6 +14,8 @@ mod macos_objc;
 #[cfg(target_os = "macos")]
 mod macos_overlay;
 #[cfg(target_os = "macos")]
+pub(crate) mod macos_sck;
+#[cfg(target_os = "macos")]
 mod macos_window;
 mod service_ops;
 mod session;
@@ -33,13 +35,17 @@ use parking_lot::RwLock;
 use serde_json::{json, Value};
 use tracing::{debug, info};
 
-pub use helper_protocol::{CuaHelperClient, CuaHelperEndpoint, CuaHelperStatus};
+pub use helper_protocol::{
+    CuaHelperClient, CuaHelperEndpoint, CuaHelperStatus, HelperCaptureRequest,
+};
 
 pub use macos_capture::{
-    compute_redaction_rects, read_image_dimensions, resolve_app_primary_window,
-    scan_installed_apps_in, union_display_bounds, AppSummary, AxQueryOptions, DisplayBounds,
-    KeyAction, MouseButton, ScreenshotFormat, ScreenshotFrame, ScreenshotOutput, ScrollDirection,
-    ScrollUnit, WindowSummary,
+    compute_redaction_rects, compute_sck_target_pixel_size, find_unexcluded_blocked_window_ids,
+    format_capture_method, is_helper_capture_fallback_allowed, merge_blocked_apps,
+    read_image_dimensions, resolve_app_primary_window, scan_installed_apps_in,
+    union_display_bounds, AppSummary, AxQueryOptions, DisplayBounds, KeyAction, MouseButton,
+    ScreenshotFormat, ScreenshotFrame, ScreenshotOutput, ScrollDirection, ScrollUnit,
+    WindowSummary,
 };
 use macos_capture::{
     opt_bool, opt_f64, opt_str, opt_u64, parse_drag_points, parse_modifiers, req_idx, req_str,
@@ -186,6 +192,26 @@ pub trait ComputerBackend: Send + Sync {
             window_id,
             display_index,
             all_displays,
+            max_width,
+            blocked_window_ids,
+        )
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn screenshot_with_context(
+        &self,
+        window_id: Option<u64>,
+        display_index: Option<usize>,
+        all_displays: bool,
+        format: ScreenshotFormat,
+        max_width: u32,
+        blocked_window_ids: &[u64],
+        _blocked_apps: &[String],
+    ) -> Result<ScreenshotOutput> {
+        self.screenshot_with_format(
+            window_id,
+            display_index,
+            all_displays,
+            format,
             max_width,
             blocked_window_ids,
         )
@@ -1280,14 +1306,46 @@ impl ComputerService {
                 )));
             }
         }
-        let mut shot = self.backend.screenshot_with_format(
-            wid,
-            display_index,
-            all_displays,
-            format,
-            cfg.max_screenshot_width,
-            &blocked,
-        )?;
+        #[cfg(target_os = "macos")]
+        let helper_shot = if let Some(dir) = self.data_dir.as_deref() {
+            if !macos_capture::is_running_in_cua_helper() {
+                let helper_req = HelperCaptureRequest {
+                    window_id: wid,
+                    app: app_target.map(str::to_string),
+                    bundle_id: bundle_target.map(str::to_string),
+                    display_index,
+                    all_displays,
+                    format,
+                    max_width: Some(cfg.max_screenshot_width),
+                    blocked_window_ids: blocked.clone(),
+                    blocked_apps: cfg.blocked_apps.clone(),
+                    strict_app_window,
+                };
+                match helper_protocol::try_capture_screenshot_via_helper(dir, &helper_req) {
+                    Some(res) => Some(res?),
+                    None => None,
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        #[cfg(not(target_os = "macos"))]
+        let helper_shot: Option<ScreenshotOutput> = None;
+
+        let mut shot = match helper_shot {
+            Some(s) => s,
+            None => self.backend.screenshot_with_context(
+                wid,
+                display_index,
+                all_displays,
+                format,
+                cfg.max_screenshot_width,
+                &blocked,
+                &cfg.blocked_apps,
+            )?,
+        };
         if shot.window_id.is_none() {
             shot.window_id = wid;
         }

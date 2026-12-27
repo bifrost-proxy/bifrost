@@ -157,6 +157,15 @@ fn owned_ax_ref_and_walk_ax_deduplicate_cyclic_elements() {
     let backend = MacOsComputerBackend::new();
     let _ = backend.screenshot_with_options(None, Some(999), false, 320, &[]);
     let _ = backend.screenshot_with_format(None, Some(999), false, ScreenshotFormat::Png, 320, &[]);
+    let _ = backend.screenshot_with_context(
+        None,
+        Some(999),
+        false,
+        ScreenshotFormat::Png,
+        320,
+        &[],
+        &["1Password".to_string()],
+    );
 }
 
 #[test]

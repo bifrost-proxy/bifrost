@@ -381,3 +381,188 @@ fn redact_blocked_windows_image_and_cgimage_redaction_cover_jpeg_png_and_display
         );
     }
 }
+
+#[test]
+fn sck_pixel_size_scaling_preserves_aspect_ratio_and_handles_edge_cases() {
+    // Retina 2x landscape downscaled to max_width=1920.
+    assert_eq!(
+        compute_sck_target_pixel_size(1512.0, 982.0, 2.0, 2.0, 1920),
+        (1920, 1247)
+    );
+    // Native 1x display already within max_width=1920 stays untouched.
+    assert_eq!(
+        compute_sck_target_pixel_size(1920.0, 1080.0, 1.0, 1.0, 1920),
+        (1920, 1080)
+    );
+    // max_width=0 preserves full Retina pixels.
+    assert_eq!(
+        compute_sck_target_pixel_size(1512.0, 982.0, 2.0, 2.0, 0),
+        (3024, 1964)
+    );
+    // Portrait display bounds height to max_width while preserving aspect ratio.
+    assert_eq!(
+        compute_sck_target_pixel_size(1080.0, 1920.0, 2.0, 2.0, 1920),
+        (1080, 1920)
+    );
+    // Non-finite, zero, and negative inputs clamp safely to >= (1, 1).
+    assert_eq!(
+        compute_sck_target_pixel_size(0.0, -5.0, f64::NAN, 0.0, 1920),
+        (1, 1)
+    );
+}
+
+#[test]
+fn blocked_window_exclusion_verification_merge_and_telemetry_helpers() {
+    let excluded: HashSet<u64> = [101, 202].into_iter().collect();
+    assert!(find_unexcluded_blocked_window_ids(&[101, 202], &excluded).is_empty());
+    assert_eq!(
+        find_unexcluded_blocked_window_ids(&[101, 303, 303, 404], &excluded),
+        vec![303, 404]
+    );
+    assert!(find_unexcluded_blocked_window_ids(&[], &excluded).is_empty());
+
+    let defaults = vec![
+        "1Password".to_string(),
+        "Keychain Access".to_string(),
+        "Passwords".to_string(),
+    ];
+    let extras = vec![
+        "  1password ".to_string(),
+        "".to_string(),
+        "CustomVault".to_string(),
+        "customvault".to_string(),
+    ];
+    assert_eq!(
+        merge_blocked_apps(&defaults, &extras),
+        vec!["1Password", "Keychain Access", "Passwords", "CustomVault"]
+    );
+
+    set_running_in_cua_helper(true);
+    assert!(is_running_in_cua_helper());
+    set_running_in_cua_helper(false);
+    assert!(!is_running_in_cua_helper());
+
+    assert_eq!(format_capture_method("sck", false), "sck");
+    assert_eq!(format_capture_method("sck", true), "helper_sck");
+    assert_eq!(
+        format_capture_method("sck_stream", true),
+        "helper_sck_stream"
+    );
+    assert_eq!(format_capture_method("helper_sck", true), "helper_sck");
+    assert_eq!(format_capture_method("cgdisplay", true), "helper_cgdisplay");
+    assert_eq!(
+        format_capture_method("screencapture_fallback", true),
+        "screencapture_fallback"
+    );
+    assert_eq!(
+        format_capture_method("cgwindowlist_fallback", true),
+        "cgwindowlist_fallback"
+    );
+
+    // Fail-closed security, abort, validation, and not-found errors must NEVER fall back.
+    assert!(!is_helper_capture_fallback_allowed(
+        &AutomationError::PolicyDenied("blocked".into())
+    ));
+    assert!(!is_helper_capture_fallback_allowed(
+        &AutomationError::Aborted("esc".into())
+    ));
+    assert!(!is_helper_capture_fallback_allowed(
+        &AutomationError::InvalidArgument("bad".into())
+    ));
+    assert!(!is_helper_capture_fallback_allowed(
+        &AutomationError::NotFound("no window".into())
+    ));
+    // Transient / permission / unsupported errors may gracefully fall back locally.
+    assert!(is_helper_capture_fallback_allowed(
+        &AutomationError::PermissionDenied("no sr".into())
+    ));
+    assert!(is_helper_capture_fallback_allowed(
+        &AutomationError::Unsupported("old helper".into())
+    ));
+    assert!(is_helper_capture_fallback_allowed(
+        &AutomationError::ComputerUse("disconnect".into())
+    ));
+    assert!(is_helper_capture_fallback_allowed(&AutomationError::Io(
+        std::io::Error::other("eof")
+    )));
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn sck_capabilities_and_fail_closed_capture_invariants_hold() {
+    let caps = crate::computer::macos_sck::probe_sck_capabilities();
+    // On macOS 12.3+ runners ScreenCaptureKit loads dynamically without crashing.
+    assert_eq!(
+        caps.available,
+        caps.screenshot_manager_available || caps.stream_available
+    );
+    // Invalidate warm stream is always safe even when no stream is active.
+    crate::computer::macos_sck::invalidate_warm_stream();
+
+    let displays = active_displays();
+    if let Some(main_d) = displays.first() {
+        // Direct capture_screenshot_with_context must reject a blocked target window fail-closed.
+        let blocked_err = capture_screenshot_with_context(
+            Some(999_999),
+            None,
+            false,
+            ScreenshotFormat::Jpeg,
+            640,
+            &[999_999],
+            &[],
+            &[],
+            false,
+        )
+        .unwrap_err();
+        assert!(matches!(blocked_err, AutomationError::PolicyDenied(_)));
+
+        // Blocked target window must be rejected immediately by SCK window capture.
+        assert!(crate::computer::macos_sck::try_sck_window_capture(
+            999_999,
+            &displays,
+            &[],
+            640,
+            &[999_999],
+            ScreenshotFormat::Jpeg,
+        )
+        .is_none());
+
+        // Missing blocked-window bounds must fail closed in SCK display capture.
+        assert!(crate::computer::macos_sck::try_sck_display_capture(
+            main_d,
+            640,
+            &[999_999],
+            &[],
+            &[],
+            ScreenshotFormat::Jpeg,
+        )
+        .is_none());
+
+        // When Screen Recording permission is granted, live capture returns valid metadata and telemetry.
+        if macos_has_screen_recording_permission() {
+            if let Ok(shot) = capture_screenshot_with_context(
+                None,
+                None,
+                false,
+                ScreenshotFormat::Jpeg,
+                640,
+                &[],
+                &[],
+                &[],
+                true,
+            ) {
+                assert_eq!(shot.mime_type, "image/jpeg");
+                assert_eq!(shot.coordinate_space.as_deref(), Some("image"));
+                assert!(shot.width.unwrap_or(0) > 0);
+                assert!(shot.height.unwrap_or(0) > 0);
+                assert!(shot
+                    .capture_method
+                    .as_deref()
+                    .is_some_and(|m| !m.is_empty()));
+                let frame = ScreenshotFrame::from_output(&shot).expect("valid frame");
+                let (lx, ly) = frame.map_image_point(0.0, 0.0);
+                assert_eq!((lx, ly), (main_d.x, main_d.y));
+            }
+        }
+    }
+}

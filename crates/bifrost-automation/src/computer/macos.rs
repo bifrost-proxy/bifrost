@@ -1068,6 +1068,30 @@ impl ComputerBackend for MacOsComputerBackend {
         )
     }
 
+    fn screenshot_with_context(
+        &self,
+        window_id: Option<u64>,
+        display_index: Option<usize>,
+        all_displays: bool,
+        format: ScreenshotFormat,
+        max_width: u32,
+        blocked_window_ids: &[u64],
+        blocked_apps: &[String],
+    ) -> Result<ScreenshotOutput> {
+        let windows = self.list_windows()?;
+        macos_capture::capture_screenshot_with_context(
+            window_id,
+            display_index,
+            all_displays,
+            format,
+            max_width,
+            blocked_window_ids,
+            blocked_apps,
+            &windows,
+            macos_capture::is_running_in_cua_helper(),
+        )
+    }
+
     fn click(&self, x: f64, y: f64, button: MouseButton, click_count: u32) -> Result<()> {
         self.click_with_options(x, y, button, click_count, Modifiers::default(), 0)
     }

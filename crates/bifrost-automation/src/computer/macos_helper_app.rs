@@ -14,9 +14,9 @@ use crate::computer::helper_protocol::{
     encode_helper_error, remove_cua_helper_endpoint, write_cua_helper_endpoint, CuaHelperEndpoint,
     HelperRpcRequest, HelperRpcResponse, CUA_HELPER_BUNDLE_ID,
 };
-use crate::computer::macos_capture::{active_displays, DisplayBounds};
+use crate::computer::macos_capture::{active_displays, set_running_in_cua_helper, DisplayBounds};
 use crate::computer::macos_overlay::HUD_TEXT;
-use crate::computer::{macos_objc, window_target, ComputerService};
+use crate::computer::{macos_objc, macos_sck, window_target, ComputerService};
 use crate::config::{AutomationConfig, AutomationError, Result};
 use crate::permissions::{
     macos_has_screen_recording_permission, macos_is_accessibility_trusted,
@@ -745,7 +745,10 @@ extern "C" fn overlay_timer_tick(_self: ObjcId, _cmd: ObjcSel, _timer: ObjcId) {
         return;
     };
 
-    // If local physical Esc abort fired, immediately hide overlay.
+    // If local physical Esc abort fired, immediately hide overlay and drop warm stream.
+    if ctrl.abort.is_aborted() {
+        macos_sck::invalidate_warm_stream();
+    }
     let (visible, target, mut cursor_pos, mut ripple, shutdown, phase_secs) = {
         let mut st = ctrl.state.lock();
         if st.visible && (ctrl.abort.is_aborted() || !ctrl.abort.is_takeover_active()) {
@@ -1015,6 +1018,7 @@ pub fn run_macos_cua_helper_app(data_dir: &Path) -> Result<()> {
         ));
     }
 
+    set_running_in_cua_helper(true);
     let listener = TcpListener::bind("127.0.0.1:0")?;
     let port = listener.local_addr()?.port();
     let token = uuid::Uuid::new_v4().to_string();
@@ -1028,8 +1032,6 @@ pub fn run_macos_cua_helper_app(data_dir: &Path) -> Result<()> {
         screen_recording_granted: macos_has_screen_recording_permission(),
         automation_permission: macos_probe_automation_permission(false),
     };
-    write_cua_helper_endpoint(data_dir, &endpoint)?;
-    let _cleanup_guard = EndpointFileGuard(data_dir.to_path_buf());
 
     super::macos_overlay::HELPER_OWNS_OVERLAY.store(true, Ordering::Relaxed);
     let abort_switch = AbortSwitch::new();
@@ -1123,6 +1125,7 @@ pub fn run_macos_cua_helper_app(data_dir: &Path) -> Result<()> {
         let _pool = AutoreleasePool::new();
         let app_cls = get_class("NSApplication");
         if app_cls.is_null() {
+            set_running_in_cua_helper(false);
             stop_server.store(true, Ordering::SeqCst);
             let _ = server_handle.join();
             return Err(AutomationError::ComputerUse(
@@ -1191,10 +1194,15 @@ pub fn run_macos_cua_helper_app(data_dir: &Path) -> Result<()> {
             }
         }
 
+        write_cua_helper_endpoint(data_dir, &endpoint)?;
+        let _cleanup_guard = EndpointFileGuard(data_dir.to_path_buf());
+
         msg_void0(app, get_sel("run"));
         *MAIN_OVERLAY_CONTROLLER.lock() = None;
     }
 
+    macos_sck::invalidate_warm_stream();
+    set_running_in_cua_helper(false);
     stop_server.store(true, Ordering::SeqCst);
     let _ = server_handle.join();
     Ok(())
@@ -1329,6 +1337,15 @@ mod tests {
         let ping_body = ping.result.unwrap();
         assert_eq!(ping_body["bundle_id"], CUA_HELPER_BUNDLE_ID);
         assert!(ping_body["automation_permission"].is_string());
+        assert!(ping_body["screencapturekit_available"].is_boolean());
+        assert_eq!(ping_body["capture_rpc_supported"], true);
+
+        let cap_caps = call(tok, "capture.capabilities", json!({}));
+        assert!(cap_caps.ok);
+        let cap_caps_body = cap_caps.result.unwrap();
+        assert!(cap_caps_body["available"].is_boolean());
+        assert!(cap_caps_body["screen_recording_granted"].is_boolean());
+        assert!(cap_caps_body["screen_locked"].is_boolean());
 
         {
             let _lock = crate::permissions::DRY_RUN_OPEN_LOCK.lock();
@@ -1423,10 +1440,46 @@ mod tests {
             call(tok, "abort.poll", json!({})).result.unwrap()["aborted"],
             true
         );
+        let aborted_cap = call(tok, "capture.screenshot", json!({}));
+        assert!(!aborted_cap.ok);
+        assert!(aborted_cap
+            .error
+            .as_deref()
+            .unwrap_or("")
+            .starts_with("aborted:"));
         assert_eq!(
             call(tok, "abort.reset", json!({})).result.unwrap()["aborted"],
             false
         );
+        assert!(!call(tok, "capture.screenshot", json!({"format": "bmp"})).ok);
+        let blocked_cap = call(
+            tok,
+            "capture.screenshot",
+            json!({"window_id": 999999, "blocked_window_ids": [999999]}),
+        );
+        assert!(!blocked_cap.ok);
+        let blocked_err = blocked_cap.error.as_deref().unwrap_or("");
+        assert!(
+            blocked_err.starts_with("policy_denied:")
+                || blocked_err.starts_with("permission_denied:")
+        );
+        let missing_app_cap = call(
+            tok,
+            "capture.screenshot",
+            json!({"app": "BifrostNonExistentAppXYZ", "strict_app_window": true}),
+        );
+        assert!(!missing_app_cap.ok);
+        let missing_err = missing_app_cap.error.as_deref().unwrap_or("");
+        assert!(
+            missing_err.starts_with("not_found:") || missing_err.starts_with("permission_denied:")
+        );
+        // Non-strict missing app falls back to display capture cleanly (succeeds when SR granted).
+        let _ = call(
+            tok,
+            "capture.screenshot",
+            json!({"app": "BifrostNonExistentAppXYZ", "strict_app_window": false, "max_width": 640}),
+        );
+        let _ = call(tok, "capture.screenshot", json!({"format": "jpeg"}));
 
         assert!(call(tok, "cua.execute", json!({"op": "status", "args": {}})).ok);
         let stale = call(
