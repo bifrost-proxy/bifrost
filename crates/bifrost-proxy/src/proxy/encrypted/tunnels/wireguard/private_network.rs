@@ -1023,10 +1023,8 @@ impl Network {
                 self.bridge_with_send(
                     dest,
                     &packet.bytes,
-                    *port,
-                    *generation,
+                    (*port, *generation, packet.policy_revision),
                     policies,
-                    packet.policy_revision,
                     action,
                 )
             }

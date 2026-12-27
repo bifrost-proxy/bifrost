@@ -273,24 +273,23 @@ impl BridgeRegistration {
                 &self.source,
                 Some(&self.target),
                 || {
-                    sender.try_send(Forwarded {
-                        policy_revision: self.policy_revision,
-                        ha: None,
-                        bytes,
-                        origin: ForwardOrigin::Bridge {
-                            port: self.port,
-                            generation: self.generation,
-                        },
-                    })
+                    sender
+                        .try_send(Forwarded {
+                            policy_revision: self.policy_revision,
+                            ha: None,
+                            bytes,
+                            origin: ForwardOrigin::Bridge {
+                                port: self.port,
+                                generation: self.generation,
+                            },
+                        })
+                        .map_err(|err| match err {
+                            mpsc::error::TrySendError::Full(_) => ErrorKind::WouldBlock,
+                            mpsc::error::TrySendError::Closed(_) => ErrorKind::ConnectionAborted,
+                        })
                 },
             )
-            .ok_or(ErrorKind::PermissionDenied)?
-            .map_err(|err| match err {
-                mpsc::error::TrySendError::Full(_) => io::Error::from(ErrorKind::WouldBlock),
-                mpsc::error::TrySendError::Closed(_) => {
-                    io::Error::from(ErrorKind::ConnectionAborted)
-                }
-            })?;
+            .ok_or(ErrorKind::PermissionDenied)??;
         if let Some(entry) = state.bridge.entries.get_mut(&self.port) {
             entry.started = true;
             entry.last = Instant::now();
@@ -524,20 +523,17 @@ impl Network {
         &self,
         dest: &Account,
         bytes: &[u8],
-        port: u16,
-        generation: u64,
+        stamp: (u16, u64, u64),
         policies: &Center,
-        revision: u64,
         action: impl FnOnce() -> R,
     ) -> Option<R> {
+        let (port, generation, revision) = stamp;
         let packet = parse(bytes)?;
         if !transport_checksum(bytes, packet.tuple) {
             return None;
         }
         let mut state = self.state.lock();
-        let Some(entry) = state.bridge.entries.get(&port) else {
-            return None;
-        };
+        let entry = state.bridge.entries.get(&port)?;
         if entry.generation != generation || entry.policy_revision != revision {
             return None;
         }
