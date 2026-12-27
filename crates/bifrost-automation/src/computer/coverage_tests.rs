@@ -1415,7 +1415,7 @@ fn targeted_input_activates_only_for_unsupported_controls() {
     let at = json!({"app":"Notes","x":30,"y":40});
     let target = super::window_target::Destination {
         pid: 100,
-        chromium_window: None,
+        ..Default::default()
     };
     super::window_target::with_destination(Some(target), || {
         *mock.ax_flags.write() = [true; 4];

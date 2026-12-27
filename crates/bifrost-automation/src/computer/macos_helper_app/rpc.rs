@@ -559,6 +559,14 @@ mod tests {
             .iter()
             .any(|s| s.starts_with("scroll_u:Some(42.0),Some(37.0)")));
         send("scroll", json!({"app":"Notes"}), (100., 200.));
+        {
+            let mut windows = backend.windows.write();
+            windows[0].x += 80.;
+            windows[0].y -= 50.;
+        }
+        send("scroll", json!({"app":"Notes"}), (180., 150.));
+        send("hover", delta.clone(), (184., 149.));
+        send("scroll", json!({"app":"Safari"}), (89., 50.));
         computer.on_abort();
         send("hover", delta, (84., 49.));
     }
