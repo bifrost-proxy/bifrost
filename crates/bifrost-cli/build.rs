@@ -6,8 +6,17 @@ use std::path::{Path, PathBuf};
 
 fn main() {
     println!("cargo:rerun-if-env-changed=BIFROST_VERSION");
+    println!("cargo:rerun-if-env-changed=BIFROST_UPGRADE_FIXTURE_VERSION");
 
-    if let Ok(version) = env::var("BIFROST_VERSION") {
+    if let Some(version) = env::var("BIFROST_UPGRADE_FIXTURE_VERSION")
+        .ok()
+        .filter(|value| !value.trim().is_empty())
+        .or_else(|| {
+            env::var("BIFROST_VERSION")
+                .ok()
+                .filter(|value| !value.trim().is_empty())
+        })
+    {
         println!("cargo:rustc-env=CARGO_PKG_VERSION={version}");
     }
 
