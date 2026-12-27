@@ -11,25 +11,32 @@ use crate::client::DirectClient;
 use crate::{ProxyInstance, TestCase};
 
 pub fn get_all_tests() -> Vec<TestCase> {
+    // These are positive attribution checks for live, identifiable local clients.
+    // Background attribution intentionally skips work when its bounded resolver
+    // is saturated. Run the positive cases apart from unrelated parallel traffic;
+    // saturation and closed-socket behavior have separate resolver tests.
     vec![
         TestCase::standalone(
             "client_process_curl",
             "resolve curl client_app into traffic records",
             "client_process",
             || async move { verify_client_process("curl").await },
-        ),
+        )
+        .serial(),
         TestCase::standalone(
             "client_process_node",
             "resolve node client_app into traffic records",
             "client_process",
             || async move { verify_client_process("node").await },
-        ),
+        )
+        .serial(),
         TestCase::standalone(
             "client_process_python",
             "resolve python client_app into traffic records",
             "client_process",
             || async move { verify_client_process("python").await },
-        ),
+        )
+        .serial(),
     ]
 }
 

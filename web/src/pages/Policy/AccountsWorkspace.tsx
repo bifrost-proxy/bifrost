@@ -19,7 +19,7 @@ import {
   RadarChartOutlined,
   SafetyCertificateOutlined,
 } from "@ant-design/icons";
-import type { Device, Observed, Policy, Snapshot } from "../../api/policy";
+import type { Observed, Policy, Snapshot } from "../../api/policy";
 import { protocols } from "../../api/listeners";
 import { useI18n } from "../../i18n";
 import type { PolicyScope } from "./dag";
@@ -41,7 +41,6 @@ interface AccountsWorkspaceProps {
   doc: Policy;
   dirty: boolean;
   deviceViews: DeviceView[];
-  devices?: Device[];
   observed: Observed | undefined;
   focusedAccountKey: string | null;
   initialSubTab?: AccountsSubTab;
@@ -72,7 +71,6 @@ export default function AccountsWorkspace({
   doc,
   dirty,
   deviceViews,
-  devices = [],
   observed,
   focusedAccountKey,
   initialSubTab = "credentials",
@@ -213,7 +211,7 @@ export default function AccountsWorkspace({
         </div>
 
         <div className="policy-panel-body">
-          {subTab === "private-network" && <PrivateNetwork devices={devices} />}
+          {subTab === "private-network" && <PrivateNetwork />}
           {subTab === "credentials" && (
             <Flex vertical gap={16} data-testid="accounts-credentials-panel">
               <Devices

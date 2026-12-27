@@ -703,6 +703,7 @@ const policy = {
   "privateNetwork.haReadOnly": "多网关模式暂不支持在线更新；当前策略仅可查看。",
   "privateNetwork.noListener": "当前没有可用的 WireGuard 监听器。",
   "privateNetwork.initializeFirst": "首次初始化私网地址空间需在服务启动时完成，避免遗留普通连接绕过授权；后续调整无需重启。",
+  "privateNetwork.devicesUnavailable": "无法刷新设备身份。请重新加载后修改授权；仍可停用已生效的策略。",
   "privateNetwork.unsupported": "当前运行时未启用安全热更新能力。",
   "privateNetwork.groups": "可信设备组",
   "privateNetwork.addGroup": "新增设备组",

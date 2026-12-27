@@ -2,12 +2,14 @@ import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { ConfigProvider, theme } from "antd";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { PrivateNetworkSnapshot } from "../../api/policy";
+import type { Accounts, PrivateNetworkSnapshot } from "../../api/policy";
 
 const load = vi.fn<() => Promise<PrivateNetworkSnapshot>>();
 const apply = vi.fn();
+const accounts = vi.fn<() => Promise<Accounts>>();
 vi.mock("../../api/policy", () => ({
   loadPrivateNetwork: () => load(),
+  devices: () => accounts(),
   applyPrivateNetwork: (...args: unknown[]) => apply(...args),
 }));
 vi.mock("../../api/client", () => ({
@@ -41,14 +43,15 @@ describe.each(["light", "dark"] as const)("private-network policy (%s)", (appear
     await act(async () => {
       root.render(
         <ConfigProvider theme={{ algorithm: appearance === "dark" ? theme.darkAlgorithm : theme.defaultAlgorithm }}>
-          <PrivateNetwork devices={[]} />
+          <PrivateNetwork />
         </ConfigProvider>,
       );
       await Promise.resolve();
     });
   }
   beforeEach(() => {
-    vi.clearAllMocks();
+    vi.resetAllMocks();
+    accounts.mockResolvedValue({ revision: 1, listeners: [], rows: [] });
     vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
     vi.stubGlobal("matchMedia", (query: string) => ({
       matches: false, media: query, addEventListener: vi.fn(), removeEventListener: vi.fn(),
@@ -77,6 +80,43 @@ describe.each(["light", "dark"] as const)("private-network policy (%s)", (appear
     expect(apply).toHaveBeenCalledExactlyOnceWith(4, { enabled: true, rules: [], groups: [] });
     expect(container.textContent).toContain("policy.privateNetwork.active");
     expect(find("private-network-save").disabled).toBe(true);
+  });
+
+  it("blocks grant edits when devices cannot refresh but allows disabling the unchanged policy", async () => {
+    const active = {
+      ...snapshot, enabled: true, effective: true,
+      rules: [{ from: "device-a", to: "device-b", tcp: [5900], udp: [] }],
+      groups: [{ id: "trusted", members: ["device-a", "device-b"], mutual: true, tcp: [443], udp: [] }],
+    };
+    accounts.mockRejectedValueOnce({ status: 503, message: "device lookup unavailable" });
+    apply.mockResolvedValue({ ...active, revision: 5, enabled: false, effective: false });
+    await mount(active);
+    const button = (label: string) => [...container.querySelectorAll<HTMLButtonElement>("button")]
+      .find((el) => el.textContent?.includes(label))!;
+    expect(container.textContent).toContain("device lookup unavailable");
+    expect(container.textContent).toContain("device-a");
+    expect(button("policy.privateNetwork.addGroup").disabled).toBe(true);
+    expect(button("policy.privateNetwork.addRule").disabled).toBe(true);
+    expect(find("private-network-enable").disabled).toBe(false);
+    await click(find("private-network-enable"));
+    await click(find("private-network-save"));
+    expect(apply).toHaveBeenCalledExactlyOnceWith(4, { enabled: false, rules: active.rules, groups: active.groups });
+    expect(find("private-network-enable").disabled).toBe(true);
+    load.mockResolvedValue({ ...active, revision: 5, enabled: false, effective: false });
+    await click(button("policy.privateNetwork.reload"));
+    expect(accounts).toHaveBeenCalledTimes(2);
+    expect(container.textContent).not.toContain("device lookup unavailable");
+    expect(button("policy.privateNetwork.addGroup").disabled).toBe(false);
+    expect(button("policy.privateNetwork.addRule").disabled).toBe(false);
+    expect(find("private-network-enable").disabled).toBe(false);
+  });
+
+  it("does not allow activating a disabled policy while device loading failed", async () => {
+    accounts.mockRejectedValueOnce({ status: 503, message: "device lookup unavailable" });
+    await mount();
+    expect(find("private-network-enable").disabled).toBe(true);
+    expect(find("private-network-save").disabled).toBe(true);
+    expect(apply).not.toHaveBeenCalled();
   });
 
   it("keeps unsupported HA policies read-only", async () => {

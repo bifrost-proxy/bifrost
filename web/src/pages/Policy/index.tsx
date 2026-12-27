@@ -618,7 +618,6 @@ export default function PolicyCenter() {
             doc={doc}
             dirty={dirty}
             deviceViews={deviceViews}
-            devices={accounts?.rows}
             observed={observed}
             focusedAccountKey={focusedAccountKey}
             initialSubTab={accountsSubTab}

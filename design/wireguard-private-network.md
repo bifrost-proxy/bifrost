@@ -2,11 +2,13 @@
 
 The existing WireGuard endpoint terminates each peer's traffic into the TCP/UDP
 proxy. It now optionally routes managed accounts' IPv4 packets to other
-authenticated peers on the same listener. The feature is disabled unless the
-operator sets `BIFROST_WIREGUARD_PRIVATE_NETWORK_ACL` at startup to a JSON object
-with a `rules` array. The fixed 10.77.0.0/24 managed-account allocation is
-reserved for private routing in this mode. The bootstrap account is not a
-managed member. An empty array is a deny-all network.
+authenticated peers on the same listener. A fresh, unreserved store is disabled
+by default. For first initialization, the operator supplies an explicit
+`BIFROST_WIREGUARD_PRIVATE_NETWORK_ACL` startup seed as a JSON object with a
+`rules` array; an empty array reserves the managed private namespace without
+any grants. Subsequent single-gateway startup loads the persisted policy, not
+the environment seed. The managed allocation is reserved for private routing;
+the bootstrap account is not a managed member.
 
 Each rule binds a source account UUID to a destination account UUID and exact
 TCP and/or UDP destination ports. A new TCP flow must begin with a SYN; return
@@ -32,17 +34,29 @@ their independent end-to-end TLS authentication.
 
 The existing managed allocation is reused rather than introducing a second address pool. Account IDs can be read from the authenticated `/_bifrost/api/policy/devices` response; it does not return private keys. When exporting the WireGuard profile, the private CIDR is routed to its
 WireGuard endpoint before private-address DIRECT routing. Server ACLs remain
-authoritative. Existing exports and listeners are unchanged when disabled.
+authoritative. On an unreserved instance, existing exports and listeners remain
+unchanged. After initialization, disabling private grants preserves the reserved
+namespace rather than making it ordinary proxy or direct traffic.
 For a mixed HY2/TUIC + WireGuard profile, import the WireGuard peer's settings
 as a distinct endpoint and route only 10.77.0.0/24 to it before general private
 DIRECT; do not create a second system VPN on iOS. Use an OS-level WireGuard
 interface on a Mac that needs to *accept* connections to local applications.
 The server does not provision the Mac's OS tunnel or grant application permissions.
 
-ACL configuration is restart-scoped; broken policy storage or an explicit account target of deny also blocks private traffic. Normal proxy exit rules do not select the private path. Account disabling/deletion/rotation
-uses the existing account revocation. Use distinct managed device credentials,
-keep the gateway management API restricted, and check that local networks do
-not overlap the managed address pool. For immediate containment, replace the ACL with an explicit empty rule list and restart the candidate. For rollback, stop the scoped instance and start it afresh without the opt-in variable in its actual service environment (a normal restart may preserve the previous WireGuard environment). Re-export affected client profiles and verify the private-CIDR override is absent; existing internet proxy behavior remains the baseline.
+Live ACL configuration for an initialized single gateway uses the revisioned
+management policy below. Broken policy storage or an explicit account target
+of deny also blocks private traffic. Normal proxy exit rules do not select the
+private path. Account disabling/deletion/rotation uses existing account
+revocation. Use distinct managed credentials and restrict the administration
+endpoint. For immediate containment, disable private access through the same
+WebUI/CLI/API policy and confirm the acknowledged effective status and denial
+of private connections. For a deny-all replacement, submit an explicit empty
+rule and group list with the current revision. Removing or changing the
+startup environment variable and restarting does not replace a saved policy.
+The reservation and saved disabled policy survive restart. Verify ordinary
+proxy traffic remains available and never remove client routing safeguards as
+an access-control rollback. For an isolated candidate that must be stopped,
+stop only that candidate. HA policy transitions are coordinated separately.
 
 ## Validation
 - Real BoringTun peers: authenticated TCP SYN/SYN-ACK and UDP reply, wrong port,
@@ -93,8 +107,8 @@ private destination containment remain acceptance requirements.
 Reserved namespace containment: authenticated encrypted ingress now checks
 the private IPv4 pool (including mapped IPv6) and private DNS suffix before
 normal encrypted routing or sniffing, after host rewrite, and before local
-direct dialing of resolved addresses. The reservation latches until process
-restart if the WG listener is lost. This rejects unbridged requests; it
+direct dialing of resolved addresses. After initialization the persisted namespace reservation keeps private
+destinations fail-closed, including listener loss and process restart. This rejects unbridged requests; it
 does not turn HY2/TUIC/Trojan/SS client credentials into overlay identities.
 The remaining unified policy enforcement must cover inspection paths,
 ordinary HTTP/SOCKS ingress and upstream gateway resolution as applicable;

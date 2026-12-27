@@ -703,6 +703,7 @@ const policy = {
   "privateNetwork.haReadOnly": "Live updates are not supported in multi-gateway mode; this policy is read-only.",
   "privateNetwork.noListener": "No capable WireGuard listener is available.",
   "privateNetwork.initializeFirst": "First-time namespace initialization requires startup configuration. Existing unreserved connections cannot be revoked safely; subsequent changes need no restart.",
+  "privateNetwork.devicesUnavailable": "Device identities could not be refreshed. Reload before changing grants; an active policy can still be disabled.",
   "privateNetwork.unsupported": "The current runtime does not support safe live updates.",
   "privateNetwork.groups": "Trusted device groups",
   "privateNetwork.addGroup": "Add group",
