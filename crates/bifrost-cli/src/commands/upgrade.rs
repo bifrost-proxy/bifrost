@@ -1005,6 +1005,7 @@ fn download_and_install(
     );
 
     install_binary_atomically(&new_binary, target_path, version)
+        .map_err(|error| manual::install_error(target_path, error))
 }
 
 pub(crate) fn handle_background_upgrade(
@@ -1244,12 +1245,6 @@ fn handle_upgrade_inner(
     super::upgrade_background::set_target_version(&cache.latest_version);
     print_update_info(current_version, &cache);
 
-    let mut prepared_desktop_package = prepare_desktop_package_before_cli_mutation(
-        &cache.latest_version,
-        behavior,
-        runtime_is_desktop_owned,
-    )?;
-
     let install_method = detect_install_method();
     println!(
         "     {} {}",
@@ -1259,6 +1254,20 @@ fn handle_upgrade_inner(
     println!();
 
     let mut restart_executable = restart_executable_for_install_method(&install_method)?;
+
+    #[cfg(unix)]
+    if matches!(
+        install_method,
+        InstallMethod::Manual(_) | InstallMethod::Script
+    ) {
+        manual::check_install_directory(&restart_executable)?;
+    }
+
+    let mut prepared_desktop_package = prepare_desktop_package_before_cli_mutation(
+        &cache.latest_version,
+        behavior,
+        runtime_is_desktop_owned,
+    )?;
 
     let upgrade_result = match &install_method {
         InstallMethod::Homebrew => {
