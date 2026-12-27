@@ -21,7 +21,6 @@ use std::{
         atomic::{AtomicBool, Ordering},
         Arc, Mutex, OnceLock,
     },
-    time::Duration,
 };
 
 struct Installed {
@@ -402,4 +401,111 @@ fn write_export(path: &Path, bytes: &[u8]) -> io::Result<()> {
     file.persist(path).map_err(|e| e.error)?;
     std::fs::File::open(dir)?.sync_all()?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bifrost_admin::policy::devices::Endpoint;
+    const A: &str = "00000000-0000-0000-0000-000000000001";
+    const B: &str = "00000000-0000-0000-0000-000000000002";
+    fn center(dir: &Path, divergent: bool) -> Arc<Center> {
+        let row = |address: &str, secret: &str| serde_json::json!({"protocol":"wireguard","name":"fixture","target":"auto","enabled":true,"address":address,"secret":secret,"feed_secret":null});
+        let rows = serde_json::json!({(A):row("10.77.0.3",if divergent{"other-secret"}else{"same-secret"}),(B):row("10.77.0.4","target-secret")});
+        std::fs::write(
+            dir.join("devices.json"),
+            serde_json::to_vec(
+                &serde_json::json!({"revision":1,"rows":rows,"private_namespace_reserved":true}),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let center = Arc::new(Center::open(dir));
+        center.reserve_private_network_namespace().unwrap();
+        center.devices.attach(
+            "wireguard",
+            51820,
+            Endpoint::Wireguard {
+                public_key: STANDARD.encode([7; 32]),
+                reserved: vec![],
+                private_network: true,
+            },
+            vec![],
+        );
+        center
+    }
+    #[test]
+    #[ignore = "requires isolated loopback etcd and generated TLS/commitment-key fixture"]
+    fn real_etcd_runtime_gate() {
+        let endpoint = std::env::var("BIFROST_HA_TEST_URL").unwrap();
+        assert_eq!(
+            url::Url::parse(&endpoint).unwrap().host_str(),
+            Some("127.0.0.1")
+        );
+        let network = uuid::Uuid::new_v4();
+        let config = |gateway: uuid::Uuid| {
+            serde_json::json!({
+          "mode":"active_standby","network_id":network.to_string(),"gateway_id":gateway.to_string(),
+          "etcd_origin":endpoint,"etcd_cluster_id":std::env::var("BIFROST_HA_TEST_CLUSTER_ID").unwrap(),
+          "etcd_ca_file":std::env::var("BIFROST_HA_TEST_CA").unwrap(),
+          "etcd_client_cert_file":std::env::var("BIFROST_HA_TEST_CERT").unwrap(),
+          "etcd_client_key_file":std::env::var("BIFROST_HA_TEST_KEY").unwrap(),
+          "etcd_auth_token_file":std::env::var("BIFROST_HA_TEST_TOKEN_FILE").unwrap(),
+          "credential_commitment_key_file":std::env::var("BIFROST_HA_TEST_COMMITMENT_KEY_FILE").unwrap(),
+          "lease_ttl_seconds":12,"renewal_interval_seconds":1,"request_timeout_ms":500}).to_string()
+        };
+        let d0 = tempfile::tempdir().unwrap();
+        let d1 = tempfile::tempdir().unwrap();
+        let d2 = tempfile::tempdir().unwrap();
+        let acl = [Rule {
+            from: A.into(),
+            to: B.into(),
+            tcp: vec![7455],
+            udp: vec![7455],
+        }];
+        let p0 = d0.path().join("snapshot.json");
+        let p1 = d1.path().join("snapshot.json");
+        let p2 = d2.path().join("snapshot.json");
+        let g0 = HaNetwork::new(&config(uuid::Uuid::new_v4())).unwrap();
+        let g1 = HaNetwork::new(&config(uuid::Uuid::new_v4())).unwrap();
+        let divergent = HaNetwork::new(&config(uuid::Uuid::new_v4())).unwrap();
+        let s0 = g0.start(center(d0.path(), false), &acl, Some(&p0)).unwrap();
+        assert!(!g0.ready());
+        let snapshot = std::fs::read(&p0).unwrap();
+        let admin = SnapshotAdmin::new(g0.transport.clone(), network.as_u128()).unwrap();
+        let v = admin.initialize(&snapshot).unwrap();
+        let wait = |f: &dyn Fn() -> bool| {
+            let until = std::time::Instant::now() + std::time::Duration::from_secs(35);
+            while !f() && std::time::Instant::now() < until {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            assert!(f());
+        };
+        wait(&|| g0.ready());
+        let s1 = g1.start(center(d1.path(), false), &acl, Some(&p1)).unwrap();
+        let s2 = divergent
+            .start(center(d2.path(), true), &acl, Some(&p2))
+            .unwrap();
+        assert_eq!(snapshot, std::fs::read(&p1).unwrap());
+        assert_ne!(snapshot, std::fs::read(&p2).unwrap());
+        assert!(!g1.ready() && !divergent.ready());
+        let a = Ipv4Addr::new(10, 77, 0, 3);
+        let b = Ipv4Addr::new(10, 77, 0, 4);
+        let stamp = g0.mint(A, a, B, b).unwrap();
+        let member = g0.member(A, a).unwrap();
+        assert_eq!(g0.with_send(&stamp, || 5), Some(5));
+        drop(s0);
+        assert!(g0.with_send(&stamp, || panic!("stale flow")).is_none());
+        assert!(g0.with_member(&member, || panic!("stale member")).is_none());
+        wait(&|| g1.ready()); // natural expiration; no forced revoke
+        assert!(!g0.ready() && !divergent.ready());
+        let fresh = g1.mint(A, a, B, b).unwrap();
+        assert!(!g1.check(&stamp));
+        assert!(g1.check(&fresh));
+        admin.drain(v).unwrap();
+        wait(&|| !g1.ready());
+        assert!(!g1.check(&fresh));
+        drop(s1);
+        drop(s2);
+    }
 }

@@ -753,4 +753,69 @@ mod tests {
             .open_bridge(center.clone(), &identity, destination, BridgeProtocol::Udp)
             .is_ok());
     }
+
+    #[test]
+    fn bridge_port_space_wrap_exhaustion_and_quarantine_expiry() {
+        let mut bridge = BridgeState::default();
+        bridge.cursor = u16::MAX;
+        assert_eq!(bridge.allocate_port(), Some(u16::MAX));
+        assert_eq!(bridge.allocate_port(), Some(FIRST_PORT));
+        let now = Instant::now();
+        for port in FIRST_PORT..=u16::MAX {
+            bridge.quarantine.insert(port, now + PORT_QUARANTINE);
+        }
+        // Under exhaustion we must reject instead of stealing a recently
+        // retired tuple and admitting its delayed response to another flow.
+        assert_eq!(bridge.allocate_port(), None);
+        bridge.reap(now + PORT_QUARANTINE);
+        assert!(bridge.quarantine.is_empty());
+        bridge.cursor = u16::MAX;
+        assert_eq!(bridge.allocate_port(), Some(u16::MAX));
+    }
+
+    #[test]
+    fn bridge_queue_overflow_is_loss_and_idle_reap_fences_old_packets() {
+        let dir = tempfile::tempdir().unwrap();
+        let (center, network, identity, b, _) = setup(dir.path());
+        let (_breg, mut b_rx) = network.register(&b).unwrap();
+        let presence = b.wireguard_session();
+        presence.authenticated("127.0.0.1:10001".parse().unwrap());
+        let (flow, _incoming) = network
+            .open_bridge(
+                center.clone(),
+                &identity,
+                "10.77.0.3:7455".parse().unwrap(),
+                BridgeProtocol::Udp,
+            )
+            .unwrap();
+        let packet = udp(GW, B_IP, flow.source_port(), 7455, b"queued");
+        for _ in 0..QUEUE {
+            flow.send(packet.clone()).unwrap();
+        }
+        assert_eq!(
+            flow.send(packet.clone()).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        assert!(flow.permit());
+        let mut queued = b_rx.try_recv().unwrap();
+        // Corruption after enqueue is also rejected at the final fence.
+        assert!(network.still_allowed(&b, &queued, &center));
+        *queued.bytes.last_mut().unwrap() ^= 1;
+        assert!(!network.still_allowed(&b, &queued, &center));
+        queued.bytes = vec![0; 10];
+        assert!(!network.still_allowed(&b, &queued, &center));
+        flow.send(packet).unwrap();
+
+        // Reaping an idle UDP association must close its transport and
+        // fence the already queued frames, even if its peer remains online.
+        network
+            .state
+            .lock()
+            .bridge
+            .reap(Instant::now() + Duration::from_secs(61));
+        assert!(!flow.permit());
+        assert!(*flow.stop_receiver().borrow());
+        let pending = b_rx.try_recv().unwrap();
+        assert!(!network.still_allowed(&b, &pending, &center));
+    }
 }

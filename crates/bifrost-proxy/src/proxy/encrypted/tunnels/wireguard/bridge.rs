@@ -119,6 +119,7 @@ impl BridgeContext {
         let application_permit = BridgePermit {
             context: self.clone(),
             registration: Some(registration.clone()),
+            _dns: None,
         };
         let seed = rand::random();
         tokio::spawn(async move {
@@ -153,6 +154,10 @@ impl BridgeContext {
         let (input, app_input) = mpsc::channel::<Vec<u8>>(PACKETS);
         let (app_output, output) = mpsc::channel::<Vec<u8>>(PACKETS);
         if *destination.ip() == GATEWAY && destination.port() == 53 {
+            let lease = self
+                .network
+                .open_dns_association(self.identity.device_id())
+                .ok_or(ErrorKind::WouldBlock)?;
             let context = self.clone();
             let mut app_input = app_input;
             let task = tokio::spawn(async move {
@@ -172,11 +177,14 @@ impl BridgeContext {
                         &payload,
                         &context.policies,
                     ) {
-                        if !context.permitted() {
-                            break;
-                        }
-                        if app_output.try_send(response).is_err() {
-                            continue;
+                        match context.policies.with_private_identity_delivery(
+                            &context.identity,
+                            None,
+                            || app_output.try_send(response),
+                        ) {
+                            None => break,
+                            Some(Ok(())) => {}
+                            Some(Err(_)) => continue,
                         }
                     }
                 }
@@ -188,6 +196,7 @@ impl BridgeContext {
                 permit: BridgePermit {
                     context: self.clone(),
                     registration: None,
+                    _dns: Some(lease),
                 },
             });
         }
@@ -205,6 +214,7 @@ impl BridgeContext {
         let application_permit = BridgePermit {
             context: self.clone(),
             registration: Some(registration.clone()),
+            _dns: None,
         };
         let task = tokio::spawn(async move {
             let packets = PacketIo { incoming, outgoing };
@@ -250,6 +260,7 @@ async fn pump(
 pub(crate) struct BridgePermit {
     context: BridgeContext,
     registration: Option<Arc<BridgeRegistration>>,
+    _dns: Option<Arc<super::private_network::DnsLease>>,
 }
 impl BridgePermit {
     pub(crate) fn permitted(&self) -> bool {

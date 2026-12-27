@@ -10,7 +10,7 @@ use std::{
     collections::{HashMap, HashSet},
     net::Ipv4Addr,
     sync::Mutex,
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 /// UUIDs represented as nonzero u128 values; convert UUIDs at the adapter.
@@ -170,12 +170,15 @@ pub(super) trait Clock {
     /// Monotonic local elapsed time, independent of wall-clock timestamp.
     fn now(&self) -> Duration;
 }
-pub(super) struct MonotonicClock(Instant);
+#[cfg(test)]
+pub(super) struct MonotonicClock(std::time::Instant);
+#[cfg(test)]
 impl Default for MonotonicClock {
     fn default() -> Self {
-        Self(Instant::now())
+        Self(std::time::Instant::now())
     }
 }
+#[cfg(test)]
 impl Clock for MonotonicClock {
     fn now(&self) -> Duration {
         self.0.elapsed()
@@ -593,6 +596,7 @@ impl<C: Clock> GatewayFence<C> {
     }
     /// Authority/member guard for a local private service such as DNS.
     /// The caller must separately authorize and authenticate the requester.
+    #[cfg(test)]
     pub(super) fn with_member<R>(
         &self,
         member: DeviceIdentity,
@@ -609,6 +613,7 @@ impl<C: Clock> GatewayFence<C> {
     /// Check immediately before forwarding/encrypting the exact frame.
     /// This does not authorize a substituted tuple; caller binds the stamp
     /// to a packet/flow and retains the independent ACL/peer checks.
+    #[cfg(test)]
     pub(super) fn still_allowed(&self, stamp: &FenceStamp) -> bool {
         if stamp.network != self.network.id || stamp.gateway != self.gateway {
             return false;
@@ -703,6 +708,35 @@ mod tests {
 
     fn renew(fence: &GatewayFence<FakeClock>, lease: LeaseGrant) -> Result<(), FenceError> {
         fence.refresh(&|_| Ok(lease))
+    }
+
+    #[test]
+    fn member_stamp_cannot_admit_old_session_after_reacquire() {
+        let (fence, clock) = setup();
+        assert!(fence.member_stamp(A).is_none());
+        renew(&fence, grant(1, 1, GATEWAY)).unwrap();
+        let member = fence.member_stamp(A).unwrap();
+        let flow = fence.stamp(A, B).unwrap();
+        assert!(member.matches_flow(&flow));
+        assert_eq!(fence.with_member_stamp(&member, || 42), Some(42));
+        clock.advance(5001);
+        assert!(fence
+            .with_member_stamp(&member, || panic!("expired session"))
+            .is_none());
+        renew(&fence, grant(1, 1, GATEWAY)).unwrap();
+        let new_flow = fence.stamp(A, B).unwrap();
+        assert!(!member.matches_flow(&new_flow));
+        assert!(fence
+            .with_member_stamp(&member, || panic!("old session"))
+            .is_none());
+        let new_member = fence.member_stamp(A).unwrap();
+        assert!(new_member.matches_flow(&new_flow));
+        assert_eq!(fence.with_member_stamp(&new_member, || 42), Some(42));
+        renew(&fence, grant(2, 1, GATEWAY)).unwrap();
+        assert!(!new_member.matches_flow(&fence.stamp(A, B).unwrap()));
+        assert!(fence
+            .with_member_stamp(&new_member, || panic!("old epoch"))
+            .is_none());
     }
 
     #[test]

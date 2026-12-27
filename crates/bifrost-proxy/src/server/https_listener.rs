@@ -289,6 +289,9 @@ impl ExtraListeners {
             "BIFROST_HYSTERIA2_LISTEN",
             "BIFROST_TUIC_LISTEN",
             "BIFROST_WIREGUARD_LISTEN",
+            "BIFROST_PRIVATE_NETWORK_HA_CONFIG",
+            "BIFROST_PRIVATE_NETWORK_HA_SNAPSHOT_EXPORT",
+            "BIFROST_PRIVATE_NETWORK_HA_READY_LISTEN",
         ]
         .iter()
         .chain(admin_https::SETTINGS.iter())
@@ -315,6 +318,16 @@ impl ExtraListeners {
         quic_tuning: bifrost_storage::VpnQuic,
         read: impl Fn(&str) -> Option<String>,
     ) -> Result<Self> {
+        let ha = read("BIFROST_PRIVATE_NETWORK_HA_CONFIG").is_some();
+        let auxiliary = read("BIFROST_PRIVATE_NETWORK_HA_SNAPSHOT_EXPORT").is_some()
+            || read("BIFROST_PRIVATE_NETWORK_HA_READY_LISTEN").is_some();
+        if (ha
+            && (read("BIFROST_WIREGUARD_LISTEN").is_none()
+                || read("BIFROST_WIREGUARD_PRIVATE_NETWORK_ACL").is_none()))
+            || (auxiliary && !ha)
+        {
+            return Err(BifrostError::Config("Private network HA requires an explicit WireGuard listener, private ACL and HA config".into()));
+        }
         let address = |key: &str| -> Result<Option<SocketAddr>> {
             read(key)
                 .map(|value| {

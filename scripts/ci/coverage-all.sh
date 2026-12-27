@@ -457,6 +457,28 @@ main() {
 
     step "Running E2E suites with instrumented binaries"
     run_selected_e2e || e2e_status=$?
+    # Exercise real client/authority paths against the instrumented binaries,
+    # rather than count a separate non-instrumented release test as coverage.
+    if [[ "${BIFROST_COVERAGE_PRIVATE_NETWORK:-0}" == 1 ]]; then
+      step "Running private network interoperability and authority coverage"
+      if ! BIFROST_HA_TEST_USE_NEXTEST=0 bash e2e-tests/fixtures/private_etcd_authority_fixture.sh; then
+        e2e_status=1
+      fi
+      if ! python3 e2e-tests/tests/test_policy_devices.py; then
+        e2e_status=1
+      fi
+      if ! python3 e2e-tests/tests/test_private_cross_protocol.py; then
+        e2e_status=1
+      fi
+      if cargo build --locked -p bifrost-proxy --example private_ha_admin --jobs "$JOBS"; then
+        if ! BIFROST_HA_RUN_TWO_GATEWAYS=1 BIFROST_HA_ADMIN_BIN="$PROFILE_ROOT/debug/examples/private_ha_admin" \
+          bash e2e-tests/fixtures/private_etcd_authority_fixture.sh; then
+          e2e_status=1
+        fi
+      else
+        e2e_status=1
+      fi
+    fi
     cleanup_isolated_e2e_environment
     restore_tool_environment
 

@@ -2,7 +2,7 @@
 # Opt-in; run only with local etcd binary and isolated temporary data.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
-for command in etcd openssl curl python3 cargo; do command -v "$command" >/dev/null || { echo "missing fixture command: $command" >&2; exit 1; }; done
+for command in etcd openssl curl python3; do command -v "$command" >/dev/null || { echo "missing fixture command: $command" >&2; exit 1; }; done
 umask 077
 fixture="$(mktemp -d -t bifrost-ha-etcd.XXXXXXXX)"
 pid=''
@@ -55,9 +55,11 @@ printf '%s' "$token" > "$fixture/token"
 export BIFROST_HA_TEST_TOKEN_FILE="$fixture/token"
 openssl rand -out "$fixture/commitment.key" 32
 export BIFROST_HA_TEST_COMMITMENT_KEY_FILE="$fixture/commitment.key"
-if [[ "${BIFROST_HA_TEST_USE_NEXTEST:-0}" == "1" ]]; then
-    cargo nextest run --locked --workspace --all-features --run-ignored ignored-only -E 'test(real_etcd_loopback_acquire_drain_failover)'
+if [[ "${BIFROST_HA_RUN_TWO_GATEWAYS:-0}" == "1" ]]; then
+    python3 e2e-tests/fixtures/private_ha_two_gateways.py
+elif [[ "${BIFROST_HA_TEST_USE_NEXTEST:-0}" == "1" ]]; then
+    cargo nextest run --locked --workspace --all-features --run-ignored ignored-only -E 'test(real_etcd_loopback_acquire_drain_failover) | test(real_etcd_runtime_gate)'
 else
-    cargo test --locked -p bifrost-proxy --all-features --lib real_etcd_loopback_acquire_drain_failover -- --ignored --nocapture
+    cargo test --locked -p bifrost-proxy --all-features --lib real_etcd_ -- --ignored --nocapture
 fi
 unset BIFROST_HA_TEST_TOKEN token

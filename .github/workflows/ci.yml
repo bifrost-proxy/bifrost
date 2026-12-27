@@ -539,7 +539,7 @@ jobs:
           echo "c94423a71b2fd7ce4f291968ae7d7bc76194ee16b99d2d8a83001f25f64712b4  target/interop/$asset" | sha256sum -c -
           tar -xzf "target/interop/$asset" -C target/interop
           export PATH="$PWD/target/interop/etcd-v3.7.5-linux-amd64:$PATH"
-          bash e2e-tests/tests/test_private_etcd_authority.sh
+          bash e2e-tests/fixtures/private_etcd_authority_fixture.sh
 
   coverage:
     name: Coverage (Unit + Proxy E2E) & 90% Gate
@@ -613,7 +613,25 @@ jobs:
         uses: taiki-e/install-action@nextest
       - name: Install cargo-llvm-cov
         uses: taiki-e/install-action@cargo-llvm-cov
+      - name: Prepare pinned private network interoperability dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p target/interop
+          cd target/interop
+          sing_asset="sing-box-1.14.11-linux-amd64.tar.gz"
+          etcd_asset="etcd-v3.7.5-linux-amd64.tar.gz"
+          curl --fail --location --retry 3 --max-time 120 -o "$sing_asset" "https://github.com/SagerNet/sing-box/releases/download/v1.14.11/$sing_asset"
+          echo "4ee312005becc6cdb9315508f42238d2908eac62cde895d2000aa278ec7feeec  $sing_asset" | sha256sum -c -
+          tar -xzf "$sing_asset"
+          curl --fail --location --retry 3 --max-time 120 -o "$etcd_asset" "https://github.com/etcd-io/etcd/releases/download/v3.7.5/$etcd_asset"
+          echo "c94423a71b2fd7ce4f291968ae7d7bc76194ee16b99d2d8a83001f25f64712b4  $etcd_asset" | sha256sum -c -
+          tar -xzf "$etcd_asset"
+          echo "$PWD/etcd-v3.7.5-linux-amd64" >> "$GITHUB_PATH"
       - name: Collect unit + proxy E2E coverage and enforce gate
+        env:
+          BIFROST_COVERAGE_PRIVATE_NETWORK: "1"
+          SING_BOX_BIN: ${{ github.workspace }}/target/interop/sing-box-1.14.11-linux-amd64/sing-box
         # Per-crate floors + workspace floor live in
         # scripts/ci/coverage-thresholds.toml. The gate fails the job if any
         # crate drops below its ratcheted floor (goal: 90%).
@@ -672,6 +690,15 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Build Linux CI binaries
         run: cargo build --profile ci-release --target x86_64-unknown-linux-gnu --bin bifrost --bin bifrost-e2e
+      - name: Build private network authority operator
+        run: cargo build --locked --profile ci-release --target x86_64-unknown-linux-gnu -p bifrost-proxy --example private_ha_admin
+      - name: Upload private network authority operator
+        uses: actions/upload-artifact@v4
+        with:
+          name: bifrost-private-ha-admin-linux
+          path: target/x86_64-unknown-linux-gnu/ci-release/examples/private_ha_admin
+          if-no-files-found: error
+          retention-days: 1
       - name: Upload release binary
         uses: actions/upload-artifact@v4
         with:
@@ -702,6 +729,10 @@ jobs:
         with:
           name: bifrost-release-linux
           path: target/release
+      - uses: actions/download-artifact@v4
+        with:
+          name: bifrost-private-ha-admin-linux
+          path: target/release
       - name: Verify official sing-box 1.14.11 release artifact
         shell: bash
         run: |
@@ -722,6 +753,22 @@ jobs:
         run: |
           python3 e2e-tests/tests/test_policy_devices.py
           python3 e2e-tests/tests/test_private_cross_protocol.py
+      - name: Two real private network gateways and persistent etcd
+        shell: bash
+        env:
+          BIFROST_BIN: ${{ github.workspace }}/target/release/bifrost
+          SING_BOX_BIN: ${{ github.workspace }}/target/interop/sing-box-1.14.11-linux-amd64/sing-box
+          BIFROST_HA_ADMIN_BIN: ${{ github.workspace }}/target/release/private_ha_admin
+          BIFROST_HA_RUN_TWO_GATEWAYS: "1"
+        run: |
+          set -euo pipefail
+          chmod +x "$BIFROST_HA_ADMIN_BIN"
+          asset="etcd-v3.7.5-linux-amd64.tar.gz"
+          curl --fail --location --retry 3 --max-time 120 -o "target/interop/$asset" "https://github.com/etcd-io/etcd/releases/download/v3.7.5/$asset"
+          echo "c94423a71b2fd7ce4f291968ae7d7bc76194ee16b99d2d8a83001f25f64712b4  target/interop/$asset" | sha256sum -c -
+          tar -xzf "target/interop/$asset" -C target/interop
+          export PATH="$PWD/target/interop/etcd-v3.7.5-linux-amd64:$PATH"
+          bash e2e-tests/fixtures/private_etcd_authority_fixture.sh
 
   e2e-rules:
     name: E2E Rules (Linux)

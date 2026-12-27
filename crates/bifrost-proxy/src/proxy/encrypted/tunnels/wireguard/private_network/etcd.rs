@@ -546,6 +546,13 @@ impl<T: EtcdTransport> SnapshotAdmin<T> {
 
     /// Initial bootstrap only if all keys absent. Lost/corrupt epoch with
     /// existing metadata is an error, never reinitialize it.
+    #[cfg_attr(
+        not(test),
+        allow(
+            dead_code,
+            reason = "Shared with the offline private_ha_admin example, never invoked by the serving gateway"
+        )
+    )]
     pub(super) fn initialize(&self, payload: &[u8]) -> Result<SnapshotVersion, FenceError> {
         let before = rows(&self.transport, &self.keys)?;
         if before.meta.is_some() || before.epoch.is_some() || before.active.is_some() {
@@ -564,6 +571,13 @@ impl<T: EtcdTransport> SnapshotAdmin<T> {
         Ok(meta.version())
     }
     /// Stop renewals; existing owner has until its conservative deadline.
+    #[cfg_attr(
+        not(test),
+        allow(
+            dead_code,
+            reason = "Shared with the offline private_ha_admin example, never invoked by the serving gateway"
+        )
+    )]
     pub(super) fn drain(&self, expected: SnapshotVersion) -> Result<(), FenceError> {
         let before = rows(&self.transport, &self.keys)?;
         let mut meta = read_metadata(&before, self.network)?;
@@ -585,6 +599,13 @@ impl<T: EtcdTransport> SnapshotAdmin<T> {
     /// No active key must remain. Snapshot commit is one CAS against current
     /// metadata, epoch and absence of active lease. It starts a new policy
     /// revision and permits a fresh owner to acquire only that new version.
+    #[cfg_attr(
+        not(test),
+        allow(
+            dead_code,
+            reason = "Shared with the offline private_ha_admin example, never invoked by the serving gateway"
+        )
+    )]
     pub(super) fn publish(
         &self,
         expected: SnapshotVersion,
@@ -610,6 +631,13 @@ impl<T: EtcdTransport> SnapshotAdmin<T> {
         )?;
         Ok(next.version())
     }
+    #[cfg_attr(
+        not(test),
+        allow(
+            dead_code,
+            reason = "Shared with the offline private_ha_admin example, never invoked by the serving gateway"
+        )
+    )]
     fn build(&self, revision: u64, payload: &[u8]) -> Result<Metadata, FenceError> {
         if payload.is_empty() || payload.len() > MAX_SNAPSHOT_BYTES {
             return Err(FenceError::InvalidSnapshot);

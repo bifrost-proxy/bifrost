@@ -47,6 +47,16 @@ struct Config {
     rules: Vec<Rule>,
     #[serde(default = "default_dns_rate")]
     dns_queries_per_second: u16,
+    #[serde(default = "default_dns_associations")]
+    dns_max_associations: usize,
+    #[serde(default = "default_dns_associations_per_device")]
+    dns_max_associations_per_device: usize,
+}
+fn default_dns_associations() -> usize {
+    256
+}
+fn default_dns_associations_per_device() -> usize {
+    8
 }
 fn default_dns_rate() -> u16 {
     64
@@ -218,6 +228,8 @@ struct State {
     online: HashMap<Ipv4Addr, Online>,
     flows: HashMap<Tuple, Flow>,
     dns_limits: HashMap<String, (Instant, u16)>,
+    dns_associations: HashMap<String, usize>,
+    dns_associations_total: usize,
     bridge: bridge_registry::BridgeState,
 }
 
@@ -246,7 +258,28 @@ pub(crate) struct Network {
     ha_enabled: bool,
     rules: Vec<Rule>,
     dns_rate: u16,
+    dns_max_associations: usize,
+    dns_max_associations_per_device: usize,
     state: Mutex<State>,
+}
+
+/// Holds one per-device/global private DNS association slot for the
+/// lifetime of the connection and all pending response permits.
+pub(super) struct DnsLease {
+    network: Arc<Network>,
+    device: String,
+}
+impl Drop for DnsLease {
+    fn drop(&mut self) {
+        let mut state = self.network.state.lock();
+        if let Some(count) = state.dns_associations.get_mut(&self.device) {
+            *count -= 1;
+            if *count == 0 {
+                state.dns_associations.remove(&self.device);
+            }
+            state.dns_associations_total -= 1;
+        }
+    }
 }
 
 pub(super) struct Registration {
@@ -289,6 +322,9 @@ impl Network {
         let config: Config = serde_json::from_str(json).map_err(|_| super::invalid())?;
         if config.dns_queries_per_second == 0
             || config.dns_queries_per_second > 1024
+            || !(1..=512).contains(&config.dns_max_associations)
+            || !(1..=64).contains(&config.dns_max_associations_per_device)
+            || config.dns_max_associations_per_device > config.dns_max_associations
             || config.rules.len() > MAX_RULES
             || config.rules.iter().any(|r| {
                 uuid::Uuid::parse_str(&r.from).is_err()
@@ -320,7 +356,38 @@ impl Network {
             ha_enabled: ha_json.is_some(),
             rules: config.rules,
             dns_rate: config.dns_queries_per_second,
+            dns_max_associations: config.dns_max_associations,
+            dns_max_associations_per_device: config.dns_max_associations_per_device,
             state: Mutex::default(),
+        }))
+    }
+
+    pub(super) fn open_dns_association(
+        self: &Arc<Self>,
+        canonical_id: &str,
+    ) -> Option<Arc<DnsLease>> {
+        if !self.private_bridge_enabled() {
+            return None;
+        }
+        let mut state = self.state.lock();
+        if state.dns_associations_total >= self.dns_max_associations
+            || state
+                .dns_associations
+                .get(canonical_id)
+                .copied()
+                .unwrap_or(0)
+                >= self.dns_max_associations_per_device
+        {
+            return None;
+        }
+        *state
+            .dns_associations
+            .entry(canonical_id.to_owned())
+            .or_default() += 1;
+        state.dns_associations_total += 1;
+        Some(Arc::new(DnsLease {
+            network: self.clone(),
+            device: canonical_id.to_owned(),
         }))
     }
 
@@ -966,6 +1033,34 @@ mod tests {
         packet[16] = 8;
         assert!(!network.consume(a, &packet, &center));
         drop(ar);
+    }
+
+    #[test]
+    fn private_dns_associations_are_bounded_and_release_on_last_permit() {
+        let network = Network::new(
+            r#"{"rules":[],"dns_max_associations":2,"dns_max_associations_per_device":1}"#,
+        )
+        .unwrap();
+        let a = network.open_dns_association("device-a").unwrap();
+        assert!(network.open_dns_association("device-a").is_none());
+        let a_permit = a.clone();
+        drop(a);
+        assert!(network.open_dns_association("device-a").is_none());
+        let b = network.open_dns_association("device-b").unwrap();
+        assert!(network.open_dns_association("device-c").is_none());
+        drop(a_permit);
+        assert!(network.open_dns_association("device-a").is_some());
+        drop(b);
+        assert_eq!(network.state.lock().dns_associations_total, 0);
+        for json in [
+            r#"{"rules":[],"dns_max_associations":0}"#,
+            r#"{"rules":[],"dns_max_associations":513}"#,
+            r#"{"rules":[],"dns_max_associations_per_device":0}"#,
+            r#"{"rules":[],"dns_max_associations_per_device":65}"#,
+            r#"{"rules":[],"dns_max_associations":1,"dns_max_associations_per_device":2}"#,
+        ] {
+            assert!(Network::new(json).is_err());
+        }
     }
 
     #[test]
