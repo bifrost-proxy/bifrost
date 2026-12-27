@@ -3,6 +3,8 @@
 mod backend_runtime;
 #[cfg(target_os = "macos")]
 mod macos_menu;
+#[cfg(target_os = "macos")]
+mod macos_quit;
 mod native_launcher;
 mod open_requests;
 mod runtime_ownership;
@@ -515,6 +517,9 @@ fn main() {
                 upgrade_relaunch_helper: Mutex::new(None),
             });
 
+            #[cfg(target_os = "macos")]
+            macos_quit::install(app.handle());
+
             if upgrade_shutdown_requested {
                 request_desktop_shutdown(app.handle());
                 return Ok(());
@@ -1005,6 +1010,7 @@ fn desktop_backend_env(data_dir: &Path, startup_session_id: &str) -> Vec<(&'stat
     vec![
         ("BIFROST_DATA_DIR", data_dir.to_string_lossy().into_owned()),
         (DESKTOP_CORE_ENV, "1".to_string()),
+        ("BIFROST_DESKTOP_OWNER_PID", std::process::id().to_string()),
         (DESKTOP_STARTUP_SESSION_ENV, startup_session_id.to_string()),
         ("RUST_LOG", desktop_sidecar_rust_log()),
         (SYSTEM_PROXY_DISABLE_LAUNCHD_INSTALL_ENV, "1".to_string()),

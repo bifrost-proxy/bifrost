@@ -432,6 +432,7 @@ pub(super) fn has_runtime_marker(data_dir: &Path) -> bool {
     data_dir.join("bifrost.pid").exists() || data_dir.join("runtime.json").exists()
 }
 
+#[cfg(test)]
 pub(super) fn runtime_markers_belong_to_exited_pid(
     data_dir: &Path,
     exited_pid: u32,

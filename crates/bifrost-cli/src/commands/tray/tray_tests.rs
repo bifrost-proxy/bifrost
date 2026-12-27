@@ -796,6 +796,59 @@
     }
 
     #[test]
+    fn tray_exits_promptly_only_after_both_desktop_and_service_are_gone() {
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .arg("--list").stdout(std::process::Stdio::null()).spawn().unwrap();
+        let owner = crate::process::owner::Owner::parse(&child.id().to_string()).unwrap();
+        child.wait().unwrap();
+        let mut idle = None;
+        assert!(!should_exit_tray(&mut idle, STATE_STOPPED, OP_IDLE, None));
+        assert!(!should_exit_tray(&mut idle, STATE_RUNNING, OP_IDLE, Some(owner)));
+        assert!(!should_exit_tray(&mut idle, STATE_STOPPED, OP_STARTING, Some(owner)));
+        assert!(should_exit_tray(&mut idle, STATE_DISCONNECTED, OP_IDLE, Some(owner)));
+    }
+
+    #[test]
+    fn poll_after_owner_loss_removes_own_tray_marker_and_signals_quit() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .arg("--list").stdout(std::process::Stdio::null()).spawn().unwrap();
+        let owner = crate::process::owner::Owner::parse(&child.id().to_string()).unwrap();
+        child.wait().unwrap();
+        let args = TrayArgs {
+            data_dir: dir.path().to_path_buf(),
+            runtime_file: dir.path().join("runtime.json"),
+            parent_pid: child.id(),
+            admin_url: None,
+            port: None,
+            bifrost_bin: None,
+            start_args: vec![],
+        };
+        let marker = dir.path().join("tray.pid");
+        std::fs::write(&marker, std::process::id().to_string()).unwrap();
+        let quit = AtomicBool::new(false);
+        let snapshot = Arc::new(Mutex::new(load_menu_data_snapshot(
+            &args, ServiceState::Disconnected, false, false,
+        )));
+        thread::scope(|scope| {
+            let (done, rx) = std::sync::mpsc::channel();
+            let worker_quit = &quit;
+            scope.spawn(move || {
+                poll_service_state(worker_quit, &AtomicU8::new(STATE_DISCONNECTED),
+                    &AtomicU8::new(OP_IDLE), &AtomicU8::new(UPGRADE_PERCENT_NONE),
+                    &AtomicBool::new(false), &snapshot, &AtomicU64::new(0), &args, Some(owner));
+                let _ = done.send(());
+            });
+            if rx.recv_timeout(Duration::from_secs(8)).is_err() {
+                quit.store(true, Ordering::Relaxed);
+                panic!("tray did not exit after owner loss");
+            }
+        });
+        assert!(quit.load(Ordering::Relaxed));
+        assert!(!marker.exists());
+    }
+
+    #[test]
     fn test_service_idle_auto_exit_after_timeout_without_restart() {
         let start = Instant::now();
         let mut idle_since = None;

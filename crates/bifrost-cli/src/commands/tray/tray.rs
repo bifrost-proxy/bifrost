@@ -144,6 +144,7 @@ enum DashboardSnapshotUpdate {
 
 pub fn run(args: TrayArgs) -> Result<(), String> {
     init_logging(&args.data_dir);
+    crate::process::owner::label("Bifrost Tray", Some(args.parent_pid));
 
     tracing::info!(
         data_dir = %args.data_dir.display(),
@@ -297,6 +298,7 @@ pub fn run(args: TrayArgs) -> Result<(), String> {
             &poll_data_snapshot,
             &poll_data_generation,
             &poll_args,
+            crate::process::owner::Owner::from_env(crate::process::owner::DESKTOP_OWNER),
         );
     })
     .map_err(|error| format!("failed to spawn tray state poll thread: {error}"))?;
@@ -4684,6 +4686,7 @@ fn poll_service_state(
     menu_data: &Arc<Mutex<MenuDataSnapshot>>,
     menu_data_generation: &AtomicU64,
     args: &TrayArgs,
+    desktop_owner: Option<crate::process::owner::Owner>,
 ) {
     let mut service_idle_since = match state.load(Ordering::Relaxed) {
         STATE_RUNNING => None,
@@ -4725,16 +4728,13 @@ fn poll_service_state(
         );
 
         let current_operation = operation.load(Ordering::Relaxed);
-        if should_auto_exit_for_service_idle(
+        if should_exit_tray(
             &mut service_idle_since,
             new_state,
             current_operation,
-            Instant::now(),
+            desktop_owner,
         ) {
-            tracing::info!(
-                timeout_secs = SERVICE_IDLE_EXIT_TIMEOUT.as_secs(),
-                "service has been stopped without restart; exiting tray helper"
-            );
+            tracing::info!("service no longer active; exiting tray helper");
             remove_own_tray_pid(&args.data_dir);
             quit_flag.store(true, Ordering::Relaxed);
             break;
@@ -4819,6 +4819,20 @@ fn reconcile_upgrade_progress(
             }
         }
     }
+}
+
+fn should_exit_tray(
+    idle_since: &mut Option<Instant>,
+    state: u8,
+    operation: u8,
+    desktop_owner: Option<crate::process::owner::Owner>,
+) -> bool {
+    // A replacement service may already be serving the same data directory.
+    // Preserve normal CLI tray behaviour, including its restart grace period.
+    should_auto_exit_for_service_idle(idle_since, state, operation, Instant::now())
+        || (state != STATE_RUNNING
+            && operation != OP_STARTING
+            && desktop_owner.is_some_and(|owner| owner.gone()))
 }
 
 fn should_auto_exit_for_service_idle(

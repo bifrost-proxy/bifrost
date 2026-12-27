@@ -298,7 +298,7 @@ HTTPServer(("127.0.0.1", port), Handler).serve_forever()
 PY
 MOCK_PID=$!
 
-BIFROST_DATA_DIR="$TARGET_DATA" "$BIFROST_BIN" -H 127.0.0.1 -p "$TARGET_PORT" \
+BIFROST_E2E_OWNER_PID="$$" BIFROST_DATA_DIR="$TARGET_DATA" "$BIFROST_BIN" -H 127.0.0.1 -p "$TARGET_PORT" \
   --log-output file start --daemon --no-system-proxy --no-tray \
   --skip-cert-check --unsafe-ssl >"$TARGET_LOG" 2>&1
 

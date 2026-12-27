@@ -126,6 +126,7 @@ fn is_desktop_core_process() -> bool {
 
 fn clear_stale_desktop_core_env_for_detached_daemon_child() {
     if is_detached_daemon_child_process() {
+        std::env::remove_var(crate::process::owner::DESKTOP_OWNER);
         std::env::remove_var(DESKTOP_CORE_ENV);
         std::env::remove_var(DESKTOP_STARTUP_SESSION_ENV);
     }
@@ -970,6 +971,15 @@ impl ShutdownSignalListener {
 
     async fn wait(&mut self) {
         let _ = tokio::signal::ctrl_c().await;
+    }
+}
+
+impl ShutdownSignalListener {
+    async fn wait_or_owner_exit(&mut self, owner: Option<crate::process::owner::Owner>) {
+        tokio::select! {
+            _ = self.wait() => {},
+            _ = crate::process::owner::wait(owner) => {},
+        }
     }
 }
 
@@ -2391,6 +2401,7 @@ pub fn run_foreground(
             tray_launch_callback();
 
             let mut shutdown_signal = ShutdownSignalListener::install();
+            let owner = crate::process::owner::service(is_desktop_core_process(), detached_daemon_child);
             let mobile_availability_tasks = if detached_daemon_child {
                 Vec::new()
             } else {
@@ -2495,7 +2506,7 @@ pub fn run_foreground(
                         listener_task.abort();
                         return Err(listener_task_error(extra_result));
                     },
-                    _ = shutdown_signal.wait() => {
+                    _ = shutdown_signal.wait_or_owner_exit(owner) => {
                         info!("Received shutdown signal");
                         println!("\nShutting down...");
                         if enable_system_proxy || system_proxy_enabled.load(Ordering::Acquire) {
@@ -2982,6 +2993,7 @@ pub(super) use daemon_launch::spawn_detached_daemon;
 fn configure_detached_daemon_environment(command: &mut std::process::Command, data_dir: &Path) {
     command
         .env_remove(EXTERNAL_CLI_WORKER_ENV)
+        .env_remove(crate::process::owner::DESKTOP_OWNER)
         .env_remove(DESKTOP_CORE_ENV)
         .env_remove(DESKTOP_STARTUP_SESSION_ENV)
         .env(DETACHED_DAEMON_CHILD_ENV, "1")
@@ -2991,6 +3003,7 @@ fn configure_detached_daemon_environment(command: &mut std::process::Command, da
 #[cfg(unix)]
 fn clear_external_cli_worker_marker_for_forked_daemon() {
     std::env::remove_var(EXTERNAL_CLI_WORKER_ENV);
+    std::env::remove_var(crate::process::owner::DESKTOP_OWNER);
     std::env::remove_var(DESKTOP_CORE_ENV);
     std::env::remove_var(DESKTOP_STARTUP_SESSION_ENV);
 }
@@ -3307,8 +3320,9 @@ pub fn run_daemon(
                 // 先安装 shutdown 信号监听，避免初始化阶段收到 SIGTERM 导致直接退出、但无法记录优雅退出日志。
                 // 这也能让 `bifrost stop` 在 daemon 启动早期更可靠。
                 let mut shutdown_signal = ShutdownSignalListener::install();
+                let owner = crate::process::owner::service(false, true);
                 let result: bifrost_core::Result<()> = tokio::select! {
-                    _ = shutdown_signal.wait() => {
+                    _ = shutdown_signal.wait_or_owner_exit(owner) => {
                         // 注意：daemon 场景下 tracing 日志可能写入 rolling file（例如 bifrost.YYYY-MM-DD.log），
                         // 这里同时写到 stdout，确保 stop/测试能在 bifrost.log 中观察到“优雅退出”。
                         info!("Received shutdown signal");
