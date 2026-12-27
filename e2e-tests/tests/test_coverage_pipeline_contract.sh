@@ -69,10 +69,11 @@ while IFS= read -r weixin_loopback_test; do
   grep -Fq 'NO_PROXY=127.0.0.1,localhost' "$weixin_loopback_test"
 done < <(find e2e-tests/tests -type f -name 'test_*.sh' -exec grep -l 'BIFROST_E2E_ALLOW_WEIXIN_LOOPBACK_BASE_URL=1' {} +)
 
-# The shared shell suite intentionally injects a production release binary,
-# which must keep skipping debug-only loopback iLink traffic. Linux CI must
-# therefore build a separate test-enabled binary and run the native flow with
-# that explicit debug path.
+# The shared shell suite intentionally injects a production CI binary,
+# which must keep skipping debug-only loopback iLink/Feishu traffic. Linux CI
+# builds the test-enabled debug binary inside Unit & Integration Tests (reusing
+# warm target/debug) so the 4 e2e-shell shards stay free of Rust toolchains and
+# rust-cache overhead.
 linux_shell_job="$(
   awk '
     /^  e2e-shell:$/ { in_job = 1 }
@@ -80,18 +81,33 @@ linux_shell_job="$(
     in_job { print }
   ' "$ci_workflow"
 )"
-grep -Fq -- '- name: Build test-enabled native Weixin E2E binary' <<<"$linux_shell_job"
-grep -Fq 'run: SKIP_FRONTEND_BUILD=1 cargo build --bin bifrost' <<<"$linux_shell_job"
-grep -Fq -- '- name: Native Weixin provider E2E' <<<"$linux_shell_job"
-grep -Fq 'BIFROST_BIN: ${{ github.workspace }}/target/debug/bifrost' <<<"$linux_shell_job"
-grep -Fq 'run: bash e2e-tests/tests/test_weixin_provider_e2e.sh' <<<"$linux_shell_job"
+if grep -Fq 'Swatinem/rust-cache' <<<"$linux_shell_job" ||
+  grep -Fq 'dtolnay/rust-toolchain' <<<"$linux_shell_job"; then
+  echo "e2e-shell shards must not install Rust toolchain or restore rust-cache" >&2
+  exit 1
+fi
+
+linux_test_job="$(
+  awk '
+    /^  test:$/ { in_job = 1 }
+    in_job && /^  [[:alnum:]_-]+:$/ && $0 != "  test:" { exit }
+    in_job { print }
+  ' "$ci_workflow"
+)"
+grep -Fq -- '- name: Upgrade TLS trust regression' <<<"$linux_test_job"
+grep -Fq 'run: bash e2e-tests/tests/test_upgrade_tls_trust_e2e.sh' <<<"$linux_test_job"
+grep -Fq -- '- name: Build test-enabled native Weixin E2E binary' <<<"$linux_test_job"
+grep -Fq 'run: SKIP_FRONTEND_BUILD=1 cargo build --workspace --all-features --bin bifrost' <<<"$linux_test_job"
+grep -Fq -- '- name: Native Weixin provider E2E' <<<"$linux_test_job"
+grep -Fq 'BIFROST_BIN: ${{ github.workspace }}/target/debug/bifrost' <<<"$linux_test_job"
+grep -Fq 'run: bash e2e-tests/tests/test_weixin_provider_e2e.sh' <<<"$linux_test_job"
 
 live_model_step="$({
   awk '
     /- name: IM live model progress card E2E/ { in_step = 1 }
     in_step && /- name:/ && !/- name: IM live model progress card E2E/ { exit }
     in_step { print }
-  ' <<<"$linux_shell_job"
+  ' <<<"$linux_test_job"
 })"
 grep -Fq -- '- name: IM live model progress card E2E' <<<"$live_model_step"
 grep -Fq 'BIFROST_BIN: ${{ github.workspace }}/target/debug/bifrost' <<<"$live_model_step"
@@ -400,19 +416,29 @@ for shard in 1 2 3; do
     --ci --full-shell --skip-rules --skip-runner --skip-ui --skip-build \
     --shard "$shard/3" --list-shell-tests | sort >"$partition_dir/shard-$shard.txt"
 done
-# Include the actual macOS steps moved ahead of the CLI. A lost or duplicate
-# wrapper must still fail the cross-platform suite equality check.
-sed -n '/^  release-contract:$/,/^  [a-z-]*:$/p' "$ci_workflow" |
-  sed -nE 's#^ +run: bash e2e-tests/tests/(test_(im_gateway_long_reply_delivery_regression|upgrade_tls_trust_e2e)\.sh)$#\1#p' >"$partition_dir/native.txt"
-sort "$partition_dir"/shard-*.txt "$partition_dir/native.txt" >"$partition_dir/combined.txt"
+# Cargo-test wrappers (long_reply and upgrade_tls_trust) are now in
+# SKIP_IN_CI_TESTS and run inside dedicated Rust jobs (test + e2e-macos-runner),
+# so the 3 macOS capability shards must partition all.txt directly.
+sort "$partition_dir"/shard-*.txt >"$partition_dir/combined.txt"
 cmp -s "$partition_dir/all.txt" "$partition_dir/combined.txt"
 [[ "$(uniq -d "$partition_dir/combined.txt" | wc -l | tr -d ' ')" -eq 0 ]]
 grep -Fxq 'test_http3_e2e.sh' "$partition_dir/shard-1.txt"
 grep -Fxq 'test_remote_invoke_e2e.sh' "$partition_dir/shard-2.txt"
 grep -Fxq 'test_group_sync_e2e.sh' "$partition_dir/shard-2.txt"
 grep -Fxq 'test_cli_online_commands_e2e.sh' "$partition_dir/shard-2.txt"
-grep -Fxq 'test_im_gateway_long_reply_delivery_regression.sh' "$partition_dir/native.txt"
-grep -Fxq 'test_upgrade_tls_trust_e2e.sh' "$partition_dir/native.txt"
+macos_runner_job="$(
+  awk '
+    /^  e2e-macos-runner:$/ { in_job = 1 }
+    in_job && /^  [[:alnum:]_-]+:$/ && $0 != "  e2e-macos-runner:" { exit }
+    in_job { print }
+  ' "$ci_workflow"
+)"
+grep -Fq 'run: bash e2e-tests/tests/test_upgrade_tls_trust_e2e.sh' <<<"$macos_runner_job"
+if grep -Fxq 'test_im_gateway_long_reply_delivery_regression.sh' "$partition_dir/all.txt" ||
+  grep -Fxq 'test_upgrade_tls_trust_e2e.sh' "$partition_dir/all.txt"; then
+  echo "cargo-test shell wrappers must stay out of CI shell shards" >&2
+  exit 1
+fi
 grep -Fxq 'test_system_proxy_reconcile_stability.sh' "$partition_dir/shard-3.txt"
 grep -Fxq 'test_stop_restart_shutdown_marker.sh' "$partition_dir/shard-1.txt"
 grep -Fxq 'test_desktop_traffic_detail_window_contract.sh' "$partition_dir/all.txt"

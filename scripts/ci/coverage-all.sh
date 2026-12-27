@@ -237,15 +237,22 @@ fi
 snapshot_profiles() {
   local destination="$1"
   mkdir -p "$destination"
-  local profile
-  local found=0
-  shopt -s nullglob
-  for profile in "$PROFILE_ROOT"/*.profraw; do
-    mv "$profile" "$destination/"
-    found=1
-  done
-  shopt -u nullglob
-  if [[ "$found" -ne 1 ]]; then
+  local moved
+  moved="$(
+    python3 - "$PROFILE_ROOT" "$destination" <<'PY'
+from pathlib import Path
+import shutil
+import sys
+
+src, dst = Path(sys.argv[1]), Path(sys.argv[2])
+count = 0
+for profile in src.glob("*.profraw"):
+    shutil.move(str(profile), str(dst / profile.name))
+    count += 1
+print(count)
+PY
+  )"
+  if [[ "${moved:-0}" -lt 1 ]]; then
     echo -e "${RED}No coverage profiles were produced${NC}" >&2
     return 1
   fi
@@ -253,12 +260,15 @@ snapshot_profiles() {
 
 restore_profiles() {
   local source_dir="$1"
-  local profile
-  shopt -s nullglob
-  for profile in "$source_dir"/*.profraw; do
-    cp "$profile" "$PROFILE_ROOT/"
-  done
-  shopt -u nullglob
+  python3 - "$source_dir" "$PROFILE_ROOT" <<'PY'
+from pathlib import Path
+import shutil
+import sys
+
+src, dst = Path(sys.argv[1]), Path(sys.argv[2])
+for profile in src.glob("*.profraw"):
+    shutil.copy2(profile, dst / profile.name)
+PY
 }
 
 sanitize_profiles() {
@@ -387,8 +397,16 @@ main() {
 
   # 2. Unit + integration tests, keep raw profiles (--no-report).
   step "Running unit + integration tests with instrumentation"
-  NO_PROXY='*' no_proxy='*' \
-    cargo llvm-cov "${SCOPE_ARGS[@]}" --all-features --no-report --jobs "$JOBS"
+  if [[ "${BIFROST_COVERAGE_NO_NEXTEST:-0}" != "1" ]] && command -v cargo-nextest >/dev/null 2>&1; then
+    echo -e "${BLUE}Runner   :${NC} cargo-llvm-cov nextest"
+    NO_PROXY='*' no_proxy='*' \
+      cargo llvm-cov nextest "${SCOPE_ARGS[@]}" --all-features --no-report \
+      --build-jobs "$JOBS" --test-threads "$JOBS" --no-fail-fast
+  else
+    echo -e "${BLUE}Runner   :${NC} cargo-llvm-cov test"
+    NO_PROXY='*' no_proxy='*' \
+      cargo llvm-cov "${SCOPE_ARGS[@]}" --all-features --no-report --jobs "$JOBS"
+  fi
   # A lifecycle test may intentionally terminate an instrumented child before
   # LLVM flushes its profile header. Quarantine only those corrupt child
   # profiles before the first report; valid test profiles remain mandatory, so

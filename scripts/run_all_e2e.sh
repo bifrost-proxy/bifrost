@@ -668,6 +668,13 @@ SKIP_IN_CI_TESTS=(
   # the dedicated unit/integration jobs already covered the Rust paths.
   "test_utf8_safe_preview_e2e.sh"
   "test_im_online_notification_runner_context.sh"
+  # Pure Rust unit regression (`cargo test -p bifrost-admin im_long_reply_delivery`),
+  # already covered by Unit & Integration Tests, Coverage, and Windows Unit Tests.
+  "test_im_gateway_long_reply_delivery_regression.sh"
+  # Invokes `cargo test` for an ignored bifrost-cli test; Linux CI runs it inside
+  # Unit & Integration Tests (reusing warm target/debug with 0s rebuild) and macOS
+  # CI runs it inside e2e-macos-runner so shell E2E shards stay Rust-free.
+  "test_upgrade_tls_trust_e2e.sh"
   # These desktop contract/lifecycle wrappers require either a costly Tauri
   # compile or an interactive macOS WindowServer session. Keep them as explicit
   # local desktop release validation; CI still compiles the production path and
