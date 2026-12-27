@@ -52,6 +52,7 @@ Connection: close
 <iframe id="frame" style="position:absolute;top:190px;left:0;height:90px" srcdoc="<body>small</body>"></iframe>
 <style>#menu {position:absolute;left:364px;top:110px;width:80px;height:40px}
 #menu span {display:none} #menu:hover span {display:block}</style>
+<input id="slider" type="range" value="50" style="position:absolute;left:100px;top:110px;margin:0;width:200px;height:20px">
 <div id="menu">Menu<span>Details</span></div>
 <div style="height:1600px"></div>"#,
                     )
@@ -193,6 +194,12 @@ Connection: close
     assert_eq!(menu["status"], "partial");
     assert_eq!(menu["hovered"]["css_hover"], "unsupported");
     assert_eq!(read("document.visibilityState").await, "hidden");
+    let drag = json!({"from_x":200,"from_y":120,"to_x":270,"to_y":120,"steps":6,"duration_ms":90});
+    let hidden_drag = action("drag", drag.clone()).await.unwrap();
+    assert_eq!(
+        read("[slider.valueAsNumber,document.visibilityState]").await,
+        json!([50, "hidden"])
+    );
     for op in ["hover", "click"] {
         action(op, json!({"selector":"#count"})).await.unwrap();
         assert_eq!(read("document.visibilityState").await, "hidden");
@@ -253,4 +260,10 @@ Connection: close
         read("getComputedStyle(menu.firstElementChild).display").await,
         "block"
     );
+    let visible_drag = action("drag", drag).await.unwrap();
+    assert_eq!(visible_drag["dragged"]["method"], "cdp_input");
+    assert!(visible_drag.get("warning").is_none());
+    assert!(read("slider.valueAsNumber").await.as_u64().unwrap() > 70);
+    assert_eq!(hidden_drag["status"], "partial", "{hidden_drag}");
+    assert_eq!(hidden_drag["dragged"]["native_drag"], "unsupported");
 }

@@ -199,6 +199,8 @@ macOS 的 Computer Use 由 Helper 在目标窗口显示细发光边框和虚拟�
 
 浏览器后台悬停会发送 DOM 事件并保留当前活动页。返回 `status: "partial"` 和 `hovered.css_hover: "unsupported"` 时，仅依赖 CSS `:hover` 的菜单不会展开。若需要这类菜单，请显式激活目标页后再悬停。
 
+后台拖动也只派发 DOM 事件。收到 `status: "partial"` 和 `dragged.native_drag: "unsupported"` 时，先检查网页是否已处理事件。需要拖动原生滑块或选择文字时，请显式激活标签页再操作。
+
 **在浏览器中局部编辑文本**
 
 假设测试页的 `#field` 内容为“甲 CUA 乙 CUA 丙”。从 `bifrost browser tabs` 获取目标页 ID 并赋给 `TAB_ID`，用相邻文本定位第二个 CUA，再向当前选区输入。

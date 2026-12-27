@@ -158,6 +158,8 @@ On macOS, Computer Use marks the target window with a thin glow and a virtual po
 
 Hovering over a hidden tab dispatches DOM events without bringing it forward. When the result contains `status: "partial"` and `hovered.css_hover: "unsupported"`, activate that tab explicitly and hover again to open menus driven by CSS `:hover`.
 
+Dragging in a hidden tab also dispatches only DOM events. When you receive `status: "partial"` and `dragged.native_drag: "unsupported"`, check whether the page already handled the events. Activate the tab explicitly for native actions such as moving a slider or selecting text.
+
 **Edit selected text in a browser tab**
 
 For a field containing “甲 CUA 乙 CUA 丙”, set `TAB_ID` to the target ID from `bifrost browser tabs`. Use the surrounding text to select only the second occurrence, then type into the selection.

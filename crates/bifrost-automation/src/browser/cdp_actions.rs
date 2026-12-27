@@ -280,6 +280,15 @@ pub(crate) async fn dispatch_tab_command(
             });
             if method == "dom_fallback" {
                 dragged["visibility_state"] = json!("hidden");
+                // Synthetic events can run page handlers without performing
+                // default browser actions such as moving a range thumb.
+                dragged["native_drag"] = json!("unsupported");
+                return Ok(json!({
+                    "tab_id": tab_id,
+                    "status": "partial",
+                    "dragged": dragged,
+                    "warning": "Only DOM events were dispatched. Check the result before retrying. Native dragging (e.g. sliders or text selection) requires activating the tab."
+                }));
             }
             Ok(json!({
                 "tab_id": tab_id,

@@ -523,6 +523,8 @@ async fn bug03_bug04_bug05_detached_retry_state_diff_omits_snapshot_and_hidden_d
         .await
         .unwrap();
     assert_eq!(vis_drag["dragged"]["method"], "cdp_input");
+    assert!(vis_drag.get("warning").is_none());
+    assert!(vis_drag["dragged"].get("native_drag").is_none());
     assert!(vis_drag["dragged"].get("visibility_state").is_none());
 
     state.lock().force_hidden_visibility = true;
@@ -540,6 +542,9 @@ async fn bug03_bug04_bug05_detached_retry_state_diff_omits_snapshot_and_hidden_d
         .unwrap();
     assert_eq!(hid_drag["dragged"]["method"], "dom_fallback");
     assert_eq!(hid_drag["dragged"]["visibility_state"], "hidden");
+    assert_eq!(hid_drag["status"], "partial");
+    assert_eq!(hid_drag["dragged"]["native_drag"], "unsupported");
+    assert!(hid_drag["warning"].as_str().unwrap().contains("activating"));
     assert!(
         !state
             .lock()
