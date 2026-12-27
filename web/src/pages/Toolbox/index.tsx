@@ -1,4 +1,4 @@
-import { useCallback, useRef, type PointerEvent, type ReactNode } from "react";
+import { useCallback, type ReactNode } from "react";
 import {
   ApiOutlined,
   BranchesOutlined,
@@ -12,9 +12,11 @@ import {
 } from "@ant-design/icons";
 import { useThemeStore } from "../../stores/useThemeStore";
 import { useI18n } from "../../i18n";
-import PrismBackdropCanvas, {
-  type PrismBackdropHandle,
-} from "./PrismBackdropCanvas";
+import { useOutletContext } from "react-router-dom";
+import {
+  usePrismBackdrop,
+  type PrismRef,
+} from "../../components/PrismBackdrop";
 import ToolboxCard from "./ToolboxCard";
 import {
   TOOLBOX_GROUPS,
@@ -38,31 +40,16 @@ const TOOL_ICONS: Record<ToolboxToolId, ReactNode> = {
 export default function Toolbox() {
   const { t } = useI18n();
   const resolvedTheme = useThemeStore((state) => state.resolvedTheme);
-  const isDark = resolvedTheme === "dark";
-  const pageRef = useRef<HTMLElement | null>(null);
-  const prismRef = useRef<PrismBackdropHandle | null>(null);
+  const windowPrism = useOutletContext<PrismRef | null>();
+  const local = usePrismBackdrop(!windowPrism, resolvedTheme === "dark");
+  const prismRef = windowPrism ?? local.ref;
 
-  const handlePagePointerMove = useCallback(
-    (event: PointerEvent<HTMLElement>) => {
-      const el = pageRef.current;
-      if (!el) return;
-      const rect = el.getBoundingClientRect();
-      if (rect.width <= 0 || rect.height <= 0) return;
-      prismRef.current?.setPointerRatio(
-        (event.clientX - rect.left) / rect.width,
-        (event.clientY - rect.top) / rect.height,
-      );
+  const handleAccentHover = useCallback(
+    (accent: ToolboxAccent) => {
+      prismRef.current?.setAccent(accent);
     },
-    [],
+    [prismRef],
   );
-
-  const handlePagePointerLeave = useCallback(() => {
-    prismRef.current?.resetPointer();
-  }, []);
-
-  const handleAccentHover = useCallback((accent: ToolboxAccent) => {
-    prismRef.current?.setAccent(accent);
-  }, []);
 
   const totalTools = TOOLBOX_GROUPS.reduce(
     (sum, group) => sum + group.tools.length,
@@ -71,20 +58,12 @@ export default function Toolbox() {
 
   return (
     <main
-      ref={pageRef}
       className={styles.page}
       data-theme={resolvedTheme}
       data-testid="toolbox-page"
-      onPointerMove={handlePagePointerMove}
-      onPointerLeave={handlePagePointerLeave}
+      {...local.pointerHandlers}
     >
-      <div className={styles.backdrop} aria-hidden="true">
-        <div className={styles.ambientGrid} />
-      </div>
-
-      <PrismBackdropCanvas ref={prismRef} isDark={isDark} />
-      <div className={styles.vignette} aria-hidden="true" />
-
+      {local.backdrop}
       <div className={styles.scrollArea}>
         <div className={styles.container}>
           <header className={styles.header}>

@@ -38,6 +38,8 @@ import { getDesktopPlatform, isDesktopShell } from "../../runtime";
 import { useThemeStore } from "../../stores/useThemeStore";
 import { useSyncStore } from "../../stores/useSyncStore";
 import RulesDynamicIsland from "../../pages/Rules/RulesDynamicIsland";
+import { usePrismBackdrop } from "../PrismBackdrop";
+import { handleMacWindowMouseDown } from "./macWindowDrag";
 import { getCurrentDesktopWindow } from "../../desktop/tauri";
 import {
   DESKTOP_TOP_DRAG_HEIGHT,
@@ -140,12 +142,13 @@ export default function AppLayout() {
   }, [location.key, location.pathname, navigationType]);
   const desktopEnabled = isDesktopShell();
   const desktopPlatform = getDesktopPlatform();
-  const desktopCustomChrome =
-    desktopEnabled && (desktopPlatform === "macos" || desktopPlatform === "windows");
+  const macWindow = desktopEnabled && desktopPlatform === "macos";
   const showWindowsControls = desktopEnabled && desktopPlatform === "windows";
+  const desktopCustomChrome = macWindow || showWindowsControls;
   const resolvedTheme = useThemeStore((state) => state.resolvedTheme);
   const setThemeMode = useThemeStore((state) => state.setMode);
   const isDark = resolvedTheme === "dark";
+  const prism = usePrismBackdrop(macWindow, isDark);
   const startSyncPolling = useSyncStore((state) => state.startPolling);
   const stopSyncPolling = useSyncStore((state) => state.stopPolling);
 
@@ -311,19 +314,6 @@ export default function AppLayout() {
       fontSize: 12,
       lineHeight: 1,
     },
-    macTopWash: {
-      position: "absolute",
-      top: 0,
-      left: 0,
-      right: 0,
-      height: 124,
-      background:
-        isDark
-          ? "linear-gradient(180deg, rgba(14,19,29,0.84) 0%, rgba(14,19,29,0.44) 52%, rgba(14,19,29,0) 100%)"
-          : "linear-gradient(180deg, rgba(248,250,253,0.96) 0%, rgba(248,250,253,0.72) 52%, rgba(248,250,253,0) 100%)",
-      pointerEvents: "none",
-      zIndex: 1,
-    },
     desktopTopDragRegion: {
       position: "absolute",
       top: 0,
@@ -349,25 +339,26 @@ export default function AppLayout() {
       height: "100%",
       background:
         desktopEnabled
-          ? desktopPlatform === "macos"
-            ? isDark
-              ? "linear-gradient(180deg, rgba(16,22,33,0.76) 0%, rgba(16,22,33,0.68) 72px, rgba(12,18,27,0.72) 100%)"
-              : "linear-gradient(180deg, rgba(249,250,252,0.92) 0%, rgba(249,250,252,0.84) 72px, rgba(255,255,255,0.88) 100%)"
+          ? macWindow
+            ? "transparent"
             : isDark
               ? "linear-gradient(180deg, rgba(12,18,27,0.66) 0%, rgba(12,18,27,0.56) 100%)"
               : "linear-gradient(180deg, rgba(255,255,255,0.58) 0%, rgba(248,250,252,0.5) 100%)"
           : token.colorBgContainer,
-      borderRight: desktopEnabled
-        ? isDark
-          ? "1px solid rgba(148, 163, 184, 0.12)"
-          : "1px solid rgba(255, 255, 255, 0.28)"
-        : `1px solid ${token.colorBorderSecondary}`,
+      borderRight: macWindow
+        ? undefined
+        : desktopEnabled
+          ? isDark
+            ? "1px solid rgba(148, 163, 184, 0.12)"
+            : "1px solid rgba(255, 255, 255, 0.28)"
+          : `1px solid ${token.colorBorderSecondary}`,
       display: "flex",
       flexDirection: "column",
       alignItems: "center",
       paddingTop: desktopCustomChrome ? 0 : 8,
       flexShrink: 0,
-      backdropFilter: desktopEnabled ? "blur(18px) saturate(1.08)" : undefined,
+      backdropFilter:
+        desktopEnabled && !macWindow ? "blur(18px) saturate(1.08)" : undefined,
       cursor: desktopCustomChrome ? "default" : undefined,
       userSelect: desktopCustomChrome ? "none" : undefined,
     },
@@ -438,10 +429,8 @@ export default function AppLayout() {
       paddingTop: desktopCustomChrome ? DESKTOP_TOP_DRAG_HEIGHT : undefined,
       background:
         desktopEnabled
-          ? desktopPlatform === "macos"
-            ? isDark
-              ? "linear-gradient(180deg, rgba(14,20,30,0.58) 0%, rgba(14,20,30,0.18) 88px, transparent 160px), linear-gradient(90deg, rgba(12,18,27,0.28) 0%, rgba(12,18,27,0) 120px), rgba(9,13,20,0.34)"
-              : "linear-gradient(180deg, rgba(249,251,253,0.84) 0%, rgba(249,251,253,0.32) 88px, transparent 160px), linear-gradient(90deg, rgba(246,248,251,0.42) 0%, rgba(246,248,251,0) 120px), rgba(247,249,252,0.34)"
+          ? macWindow
+            ? "transparent"
             : isDark
               ? "linear-gradient(180deg, rgba(10,15,23,0.34) 0%, rgba(10,15,23,0.2) 100%)"
               : "linear-gradient(180deg, rgba(255,255,255,0.28) 0%, rgba(248,250,252,0.18) 100%)"
@@ -501,18 +490,14 @@ export default function AppLayout() {
   return (
     <div
       style={styles.layout}
+      onMouseDown={macWindow ? handleMacWindowMouseDown : undefined}
       className={
         [!desktopEnabled && "web-layout", mobile && "mobile-layout"]
           .filter(Boolean)
           .join(" ") || undefined
       }
     >
-      {desktopEnabled && desktopPlatform === "macos" ? (
-        <>
-          <div style={styles.macTopWash} />
-        </>
-      ) : null}
-      {desktopEnabled ? (
+      {desktopEnabled && !macWindow ? (
         <>
           <div style={styles.desktopAtmosphere} />
           <div style={styles.desktopNoise} />
@@ -568,7 +553,9 @@ export default function AppLayout() {
           </button>
         </div>
       ) : null}
-      <div style={styles.main}>
+      {/* Keep a single canvas behind the title bar, sidebar and routed pages. */}
+      <div style={styles.main} {...prism.pointerHandlers}>
+        {prism.backdrop}
         <MobileDeviceTrustPrompt />
         <AvailabilityCheckNotificationCenter />
         <RulesDynamicIsland
@@ -703,7 +690,7 @@ export default function AppLayout() {
           </div>
         </div>}
         <div ref={content} style={styles.content} className="app-content">
-          <Outlet />
+          <Outlet context={macWindow ? prism.ref : null} />
         </div>
       </div>
       {mobile ? (

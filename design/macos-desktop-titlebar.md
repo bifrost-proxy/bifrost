@@ -15,18 +15,17 @@ Windows Tauri 桌面端同样需要使用 Web UI 自定义 chrome：不能显示
   - 不能使用 `TitleBarStyle::Transparent` 作为最终方案：它只让标题栏透明，但仍保留标题栏布局高度，会形成一条占位色带。
   - 启动 handoff 完成、窗口恢复为主界面时再次设置 `TitleBarStyle::Overlay`，避免 `set_decorations(true)` 回到默认可见标题栏或透明但占位的标题栏。
   - Windows host window 从创建到前端 ready handoff 后都必须保持 `decorations(false)`。handoff 期间禁止无条件 `set_decorations(true)`，否则原生标题栏和菜单栏会重新出现。
-  - 不提供前端 JS 坐标移动或自定义 `start_window_drag` command；拖拽完全交给 Tauri 的 `data-tauri-drag-region` 原生机制。
+  - 不提供前端 JS 坐标移动或自定义 `start_window_drag` command；固定热区使用 Tauri 属性，布局空白通过官方 `startDragging()` 交给系统移动。
   - 本地视觉验证可设置 `BIFROST_DESKTOP_SKIP_CERT_PREFLIGHT=1` 跳过证书信任预检，避免截图和拖拽验证时触发 macOS 系统授权弹窗；生产默认仍执行证书预检。
 - Web UI 层：
   - 当 `isDesktopShell()` 且平台为 `macos` 或 `windows` 时启用自定义 chrome 拖拽区域。
   - 左侧侧栏顶部预留 38px 原生/自定义窗口控制区，避免菜单项压到 macOS traffic lights 或 Windows 自定义控制按钮的视觉节奏。
   - 全局顶部 35px 作为桌面拖拽保留区；内容容器统一从 35px 以下开始，避免透明拖拽层覆盖页面按钮、输入框或筛选栏。
-  - 顶部 35px 放置透明 `data-tauri-drag-region` drag strip，只覆盖真实空白区域；左侧侧栏、窗口控制 spacer、导航项、OpenAPI、主题切换均标记 `data-tauri-drag-region`。
-  - Tauri 的拖拽区需要接收鼠标事件，不能同时作为覆盖层点击穿透到下方控件；因此顶部区域必须布局上留空，而不是叠在页面内容上。
-  - 不再使用额外的左侧全局 wash 覆盖层。真实侧栏和页面内容各自绘制背景，避免绝对定位渐变层越过 50px 主导航并污染二级菜单区域。
-  - 拖拽区域 CSS 设置 `user-select: none` / `-webkit-user-select: none`，避免拖拽时进入文本选择状态。
-  - 不再通过 `screenX/screenY` 手动计算并设置窗口位置，避免 Retina、外接显示器、物理/逻辑像素比例导致窗口跟鼠标不同步。
-  - 暗色/亮色主题沿用现有侧栏和顶部 wash 的 token 分支，保证 overlay 标题栏下方颜色与 UI 一致。
+  - macOS 主布局在侧栏和路由内容后面绘制一层 `PrismBackdrop`。网格、棱镜、光晕和明暗底色共用同一个坐标系。侧栏和内容容器透明，顶部 35px 只约束前景。表格、编辑器等信息区域保留自己的底色。
+  - 工具箱通过 Outlet 复用窗口画布，卡片仍能改变光晕颜色。浏览器、Windows 和 Linux 只在工具箱挂载局部背景。macOS 窗口画布限制到约 30 fps，隐藏时暂停，遵循减少动态效果设置。
+  - 顶条和左上角占位区使用 `data-tauri-drag-region`，保留 Tauri 原生双击处理。窗口背景和标题使用 macOS 专属的冒泡阶段 `mousedown`。只响应未被消费、无修饰键的主键单击，排除固定热区、Portal、交互控件、编辑器、浮层、可选正文和特殊光标。自定义控件可用 `data-tauri-drag-region="false"` 排除整个子树。
+  - 保留正常点击和拖动侧栏按钮、链接、分栏线及规则浮岛的行为。避免在整个根节点使用 `deep`，以免将自定义控件和可选正文当作标题栏。
+  - 使用 [Tauri 窗口定制文档](https://v2.tauri.app/learn/window-customization/)、[Overlay 说明](https://docs.rs/tauri-utils/latest/tauri_utils/enum.TitleBarStyle.html) 和 [2.11.3 的拖拽脚本](https://github.com/tauri-apps/tauri/blob/tauri-v2.11.3/crates/tauri/src/window/scripts/drag.js) 核对窗口装饰、命中与双击行为。
 
 ## 依赖项
 
@@ -40,12 +39,12 @@ Windows Tauri 桌面端同样需要使用 Web UI 自定义 chrome：不能显示
   - `web/src/runtime.test.ts` 验证 macOS 平台归一化，确保 Rust 返回 `macos` / `darwin` 时 Web UI 都进入桌面 macOS 分支。
   - `web/src/runtime.test.ts` 验证 Windows 平台归一化，确保 Rust 返回 `windows` / JS 返回 `win32` 时 Web UI 进入桌面 Windows 分支。
   - `desktop/src-tauri/src/main.rs` 单测验证 Windows 主界面 handoff 保持无边框 decorations。
-  - `pnpm --dir web exec tsc --noEmit --pretty false` 覆盖 Layout 中 `data-tauri-drag-region` 与 CSSProperties 变更。
+  - `pnpm --dir web exec tsc -b --pretty false` 覆盖 Layout 中 `data-tauri-drag-region` 与 CSSProperties 变更。
 - E2E / 真实场景：
   - 使用临时数据目录和 `BIFROST_DESKTOP_SKIP_CERT_PREFLIGHT=1` 启动 macOS 桌面端，观察标题栏已不再出现灰色系统栏。
   - 在 Windows 11 VM 中构建并启动当前桌面端，等待前端 ready handoff 后截图确认没有原生标题栏/菜单栏，底部状态栏完整可见。
-  - 在左侧菜单、顶部 35px 区域拖拽，确认窗口由系统接口跟随鼠标移动，不出现倍速或分辨率比例偏差。
-  - 拖拽导航项、OpenAPI、主题切换等非输入元素，确认可作为拖拽起点；普通点击仍正常响应。
+  - 在侧栏空白、页面标题、卡片间隙、顶部 35px 区域拖拽，确认窗口由系统接口跟随鼠标移动，不出现倍速或分辨率比例偏差。
+  - 点击导航项、OpenAPI、主题切换等交互控件，确认普通点击仍正常响应，拖动控件不移动窗口。
   - 分别切换暗色/亮色主题，并逐页截图 Network、Replay、Rules、Values、Scripts、AI、DevTools、Notify、Settings，确认顶部 35px 保留区一致，且页面控件从保留区下方开始。
 - 回归：
   - 浏览器 CLI Web UI 不启用拖拽 handler，不展示 macOS window control spacer。
@@ -58,7 +57,7 @@ Windows Tauri 桌面端同样需要使用 Web UI 自定义 chrome：不能显示
 
 ## 校验要求
 
-- `pnpm --dir web run test:unit -- src/runtime.test.ts`
+- `pnpm --dir web exec vitest run src/components/Layout src/runtime.test.ts src/desktop/tauri.test.ts src/pages/Toolbox`
 - `pnpm --dir web run build:desktop`
 - `cargo check --manifest-path desktop/src-tauri/Cargo.toml`
 - `cargo fmt --manifest-path desktop/src-tauri/Cargo.toml --all -- --check`

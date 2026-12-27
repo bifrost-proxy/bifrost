@@ -1,0 +1,67 @@
+/* Layer 0-2: Homepage-parity 48px architectural grid + 3D Bifrost Prism canvas + vignette */
+.backdrop {
+  --tb-bg: #f7f8f4;
+  --tb-grid-line: rgba(17, 24, 22, 0.045);
+  --tb-vignette:
+    radial-gradient(
+      circle at 74% 42%,
+      transparent 22%,
+      rgba(247, 248, 244, 0.86) 92%
+    ),
+    linear-gradient(180deg, transparent 74%, #f7f8f4 100%);
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  overflow: hidden;
+  background: var(--tb-bg);
+  z-index: -1;
+}
+
+.backdrop[data-theme="dark"] {
+  --tb-bg: #070c0a;
+  --tb-grid-line: rgba(46, 230, 200, 0.055);
+  --tb-vignette:
+    radial-gradient(
+      circle at 74% 42%,
+      transparent 18%,
+      rgba(7, 12, 10, 0.88) 92%
+    ),
+    linear-gradient(180deg, transparent 74%, #070c0a 100%);
+}
+
+.ambientGrid {
+  position: absolute;
+  inset: 0;
+  background-image:
+    linear-gradient(to right, var(--tb-grid-line) 1px, transparent 1px),
+    linear-gradient(to bottom, var(--tb-grid-line) 1px, transparent 1px);
+  background-size: 48px 48px;
+  mask-image: radial-gradient(
+    ellipse 82% 68% at 50% 18%,
+    #000 30%,
+    transparent 100%
+  );
+  -webkit-mask-image: radial-gradient(
+    ellipse 82% 68% at 50% 18%,
+    #000 30%,
+    transparent 100%
+  );
+}
+
+.prismCanvas {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  display: block;
+  pointer-events: none;
+  z-index: 1;
+}
+
+.vignette {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  background: var(--tb-vignette);
+  z-index: 2;
+}
