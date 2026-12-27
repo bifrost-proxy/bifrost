@@ -376,12 +376,11 @@ async fn session(
             bifrost_admin::policy::TuicRuleFeed::for_protocol(routes.policies, "wireguard", &user);
         return super::super::device::run(&account, serve_rules(c, feed)).await;
     }
-    ctx.private_bridge = super::wireguard::bridge::BridgeContext::capture(
-        routes.private_network.as_ref(),
-        &routes.policies,
-        auth.protocol(),
-        &account,
-    );
+    ctx.private_identity = routes
+        .policies
+        .devices
+        .private_identity(auth.protocol(), &account)
+        .map(|identity| (routes.policies.clone(), identity));
     probe.authenticated(&user, &mut ctx);
     let meter = account.connect(c.remote_address());
     let mut tick = tokio::time::interval(std::time::Duration::from_secs(SAMPLE_INTERVAL_SECS));

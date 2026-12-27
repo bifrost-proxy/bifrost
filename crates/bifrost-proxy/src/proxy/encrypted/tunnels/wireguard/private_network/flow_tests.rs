@@ -1,0 +1,257 @@
+use super::*;
+use bifrost_admin::policy::devices::Endpoint;
+use etherparse::PacketBuilder;
+
+const A: [u8; 4] = [10, 77, 0, 2];
+const B: [u8; 4] = [10, 77, 0, 3];
+const C: [u8; 4] = [10, 77, 0, 4];
+
+fn tcp_packet(
+    from: ([u8; 4], u16),
+    to: ([u8; 4], u16),
+    syn: bool,
+    ack: Option<u32>,
+    fin: bool,
+    payload: &[u8],
+) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    let builder = PacketBuilder::ipv4(from.0, to.0, 64).tcp(from.1, to.1, 100, 4096);
+    let builder = if syn { builder.syn() } else { builder };
+    let builder = if let Some(ack_num) = ack {
+        builder.ack(ack_num)
+    } else {
+        builder
+    };
+    let builder = if fin { builder.fin() } else { builder };
+    builder.write(&mut bytes, payload).unwrap();
+    bytes
+}
+
+fn setup_three_peers() -> (tempfile::TempDir, Arc<Center>, Account, Account, Account) {
+    const A_ID: &str = "00000000-0000-0000-0000-000000000001";
+    const B_ID: &str = "00000000-0000-0000-0000-000000000002";
+    const C_ID: &str = "00000000-0000-0000-0000-000000000003";
+    let dir = tempfile::tempdir().unwrap();
+    let row = |name: &str, ip: [u8; 4]| {
+        serde_json::json!({
+            "protocol": "wireguard",
+            "name": name,
+            "target": "auto",
+            "enabled": true,
+            "secret": "test",
+            "feed_secret": null,
+            "address": Ipv4Addr::from(ip).to_string(),
+        })
+    };
+    std::fs::write(
+        dir.path().join("devices.json"),
+        serde_json::to_vec(&serde_json::json!({
+            "revision": 1,
+            "rows": {
+                (A_ID): row("peer-a", A),
+                (B_ID): row("peer-b", B),
+                (C_ID): row("peer-c", C),
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let center = Arc::new(Center::open(dir.path()));
+    center.devices.attach(
+        "wireguard",
+        51820,
+        Endpoint::Wireguard {
+            public_key: "server".into(),
+            reserved: vec![],
+            private_network: true,
+        },
+        vec![],
+    );
+    let accounts = center.devices.accounts("wireguard");
+    let by_id = |id: &str| accounts.iter().find(|a| a.id == id).unwrap().clone();
+    (dir, center, by_id(A_ID), by_id(B_ID), by_id(C_ID))
+}
+
+#[test]
+fn unconfirmed_tcp_syn_flows_expire_after_short_timeout_and_unblock_healthy_peer() {
+    let (_dir, center, a, b, c) = setup_three_peers();
+    let acl = format!(
+        r#"{{"rules":[{{"from":"{}","to":"{}","tcp":[7455]}},{{"from":"{}","to":"{}","tcp":[7455],"udp":[7455]}}]}}"#,
+        a.id, b.id, a.id, c.id
+    );
+    let network = Network::new(&acl).unwrap();
+    let (_ra, _a_rx) = network.register(&a).unwrap();
+    let (_rb, mut b_rx) = network.register(&b).unwrap();
+    let (_rc, mut c_rx) = network.register(&c).unwrap();
+
+    // Flood MAX_FLOWS_PER_PEER unacknowledged TCP SYNs to silent peer B.
+    for port in 40000..40000 + MAX_FLOWS_PER_PEER as u16 {
+        let syn = tcp_packet((A, port), (B, 7455), true, None, false, &[]);
+        assert!(matches!(
+            network.consume_member(&a, &syn, &center, &None),
+            ConsumeOutcome::Consumed
+        ));
+        assert!(b_rx.try_recv().is_ok());
+    }
+    // Forward SYN retransmission must NOT promote seen_reply to true.
+    let retransmit = tcp_packet((A, 40000), (B, 7455), true, None, false, &[]);
+    assert!(matches!(
+        network.consume_member(&a, &retransmit, &center, &None),
+        ConsumeOutcome::Consumed
+    ));
+    assert!(b_rx.try_recv().is_ok());
+    {
+        let state = network.state.lock();
+        assert_eq!(state.flows.len(), MAX_FLOWS_PER_PEER);
+        for (tuple, flow) in &state.flows {
+            assert!(!flow.seen_reply);
+            assert_eq!(flow.idle(*tuple), TCP_UNCONFIRMED_IDLE);
+        }
+    }
+
+    // Before 30s elapses, the per-peer quota blocks new flows to healthy peer C.
+    let healthy_syn = tcp_packet((A, 50000), (C, 7455), true, None, false, &[]);
+    assert!(matches!(
+        network.consume_member(&a, &healthy_syn, &center, &None),
+        ConsumeOutcome::RejectedTcp(_)
+    ));
+    assert!(c_rx.try_recv().is_err());
+
+    let mut healthy_udp = Vec::new();
+    PacketBuilder::ipv4(A, C, 64)
+        .udp(50001, 7455)
+        .write(&mut healthy_udp, b"ping")
+        .unwrap();
+    assert!(matches!(
+        network.consume_member(&a, &healthy_udp, &center, &None),
+        ConsumeOutcome::Consumed
+    ));
+    assert!(c_rx.try_recv().is_err());
+
+    // After 31s (well under the 7200s established TCP idle timeout), unconfirmed
+    // TCP SYNs expire and release quota for healthy peer C.
+    let expired_at = Instant::now() - Duration::from_secs(31);
+    for flow in network.state.lock().flows.values_mut() {
+        flow.last = expired_at;
+    }
+
+    assert!(matches!(
+        network.consume_member(&a, &healthy_syn, &center, &None),
+        ConsumeOutcome::Consumed
+    ));
+    assert!(c_rx.try_recv().is_ok());
+    assert!(matches!(
+        network.consume_member(&a, &healthy_udp, &center, &None),
+        ConsumeOutcome::Consumed
+    ));
+    assert!(c_rx.try_recv().is_ok());
+    assert_eq!(network.state.lock().flows.len(), 2);
+}
+
+#[test]
+fn replied_tcp_flow_promotes_to_long_idle_timeout_while_fin_and_udp_keep_theirs() {
+    let (_dir, center, a, b, _c) = setup_three_peers();
+    let acl = format!(
+        r#"{{"rules":[{{"from":"{}","to":"{}","tcp":[7455],"udp":[7455]}}]}}"#,
+        a.id, b.id
+    );
+    let network = Network::new(&acl).unwrap();
+    let (_ra, mut a_rx) = network.register(&a).unwrap();
+    let (_rb, mut b_rx) = network.register(&b).unwrap();
+
+    // 1. New TCP SYN starts unconfirmed (30s idle).
+    let syn = tcp_packet((A, 41000), (B, 7455), true, None, false, &[]);
+    assert!(matches!(
+        network.consume_member(&a, &syn, &center, &None),
+        ConsumeOutcome::Consumed
+    ));
+    assert!(b_rx.try_recv().is_ok());
+    let tcp_tuple = Tuple {
+        src: Ipv4Addr::from(A),
+        dst: Ipv4Addr::from(B),
+        sport: 41000,
+        dport: 7455,
+        proto: 6,
+    };
+    {
+        let state = network.state.lock();
+        let flow = state.flows.get(&tcp_tuple).unwrap();
+        assert!(!flow.seen_reply);
+        assert_eq!(flow.idle(tcp_tuple), Duration::from_secs(30));
+    }
+
+    // 2. Reverse SYN-ACK promotes the flow to the 7200s established timeout.
+    let syn_ack = tcp_packet((B, 7455), (A, 41000), true, Some(101), false, &[]);
+    assert!(matches!(
+        network.consume_member(&b, &syn_ack, &center, &None),
+        ConsumeOutcome::Consumed
+    ));
+    assert!(a_rx.try_recv().is_ok());
+    {
+        let state = network.state.lock();
+        let flow = state.flows.get(&tcp_tuple).unwrap();
+        assert!(flow.seen_reply);
+        assert_eq!(flow.idle(tcp_tuple), Duration::from_secs(7200));
+    }
+
+    // 3. Even after 10 minutes idle, the confirmed TCP flow stays live.
+    network.state.lock().flows.get_mut(&tcp_tuple).unwrap().last =
+        Instant::now() - Duration::from_secs(600);
+    let data = tcp_packet((A, 41000), (B, 7455), false, Some(200), false, b"hello");
+    assert!(matches!(
+        network.consume_member(&a, &data, &center, &None),
+        ConsumeOutcome::Consumed
+    ));
+    assert!(b_rx.try_recv().is_ok());
+
+    // 3b. Confirmed TCP flow still expires once past 7200s.
+    {
+        let state = network.state.lock();
+        let flow = state.flows.get(&tcp_tuple).unwrap();
+        assert!(flow.live(tcp_tuple, flow.last + Duration::from_secs(7199)));
+        assert!(!flow.live(tcp_tuple, flow.last + Duration::from_secs(7200)));
+    }
+
+    // 4. Both sides sending FIN reverts idle timeout to 30s even after seen_reply.
+    let fin_a = tcp_packet((A, 41000), (B, 7455), false, Some(200), true, &[]);
+    let fin_b = tcp_packet((B, 7455), (A, 41000), false, Some(106), true, &[]);
+    assert!(matches!(
+        network.consume_member(&a, &fin_a, &center, &None),
+        ConsumeOutcome::Consumed
+    ));
+    assert!(b_rx.try_recv().is_ok());
+    assert!(matches!(
+        network.consume_member(&b, &fin_b, &center, &None),
+        ConsumeOutcome::Consumed
+    ));
+    assert!(a_rx.try_recv().is_ok());
+    {
+        let state = network.state.lock();
+        let flow = state.flows.get(&tcp_tuple).unwrap();
+        assert_eq!(flow.fin, 3);
+        assert_eq!(flow.idle(tcp_tuple), Duration::from_secs(30));
+    }
+
+    // 5. UDP keeps its 60s timeout even before any reverse reply.
+    let mut udp = Vec::new();
+    PacketBuilder::ipv4(A, B, 64)
+        .udp(41001, 7455)
+        .write(&mut udp, b"dgram")
+        .unwrap();
+    assert!(matches!(
+        network.consume_member(&a, &udp, &center, &None),
+        ConsumeOutcome::Consumed
+    ));
+    assert!(b_rx.try_recv().is_ok());
+    let udp_tuple = Tuple {
+        src: Ipv4Addr::from(A),
+        dst: Ipv4Addr::from(B),
+        sport: 41001,
+        dport: 7455,
+        proto: 17,
+    };
+    let state = network.state.lock();
+    let udp_flow = state.flows.get(&udp_tuple).unwrap();
+    assert!(!udp_flow.seen_reply);
+    assert_eq!(udp_flow.idle(udp_tuple), Duration::from_secs(60));
+}

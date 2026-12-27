@@ -45,7 +45,7 @@ use tokio::{
 
 use super::{
     routing::{self, DatagramRouter},
-    tunnels::wireguard::{bridge::BridgeContext, private_network::Network},
+    tunnels::wireguard::{bridge::BridgeContext, private_network::NetworkSlot},
 };
 
 // The encrypted writer retains an unfinished frame after Poll::Pending.
@@ -363,7 +363,7 @@ fn decode(
 pub(crate) struct Listener {
     inspection: Option<Arc<super::inspect::Inspector>>,
     policies: Arc<bifrost_admin::policy::Center>,
-    private_network: Option<Arc<Network>>,
+    private_network: NetworkSlot,
     tcp: TcpListener,
     udp: UdpSocket,
     context: SharedContext,
@@ -412,7 +412,7 @@ pub(crate) async fn bind(
     Ok(Listener {
         inspection: None,
         policies: Default::default(),
-        private_network: None,
+        private_network: NetworkSlot::default(),
         tcp,
         udp,
         context: context(ServerType::Server),
@@ -464,7 +464,7 @@ impl Listener {
         dns: Arc<crate::dns::DnsResolver>,
         policies: Arc<bifrost_admin::policy::Center>,
         inspection: Option<Arc<super::inspect::Inspector>>,
-        private_network: Option<Arc<Network>>,
+        private_network: NetworkSlot,
     ) -> Self {
         self.inspection = inspection;
         self.private_network = private_network;
@@ -552,7 +552,8 @@ impl Listener {
                         let Some(account)=active.account(control.user.as_deref().map_or("",ServerUser::name)).ok().cloned() else{continue};
                         // Capture the canonical identity only from the authenticated
                         // AEAD account generation for this new UDP association.
-                        let bridge=BridgeContext::capture(server.private_network.as_ref(), &server.policies, "ss", &account);
+                        let private_network = server.private_network.current();
+                        let bridge = BridgeContext::capture(private_network.as_ref(), &server.policies, "ss", &account);
                         let worker=server.clone();
                         tasks.spawn(async move{super::device::run(&account,worker.relay_udp(peer,dst,control,state,rx,account.connect(peer),bridge)).await});
                     }
@@ -598,8 +599,12 @@ impl Listener {
         let account = active.account(name)?;
         // The user key came from the successfully authenticated SS handshake.
         // Never infer a canonical private identity from the destination or name.
-        let bridge =
-            BridgeContext::capture(self.private_network.as_ref(), &self.policies, "ss", account);
+        let bridge = BridgeContext::capture(
+            self.private_network.current().as_ref(),
+            &self.policies,
+            "ss",
+            account,
+        );
         super::device::run(account, async {
             let mut inbound = super::device::Meter(inbound, account.connect(client));
             if super::device::feed(&dst) {
@@ -838,7 +843,7 @@ mod tests {
                     Arc::new(crate::dns::DnsResolver::new(false)),
                     policies,
                     None,
-                    None,
+                    NetworkSlot::default(),
                 ),
         );
         server.attach()?;

@@ -250,6 +250,7 @@ type Tasks<'a> = BTreeMap<&'static str, BoxFuture<'a, Result<()>>>;
 pub(super) struct Managed {
     profile: VpnProfile,
     bound: Bound,
+    private_network: wireguard::private_network::NetworkSlot,
     cm: SharedConfigManager,
     control_state: ControlState,
     rx: mpsc::Receiver<ControlRequest>,
@@ -327,6 +328,7 @@ impl ExtraListeners {
         extra.managed = Some(Box::new(Managed {
             profile,
             bound,
+            private_network: wireguard::private_network::NetworkSlot::default(),
             cm,
             control_state,
             rx,
@@ -454,7 +456,12 @@ impl Managed {
             .await?;
         p.config.ports = ports;
         for (name, listener) in staged {
-            tasks.insert(name, listener.serve_bound(server).boxed());
+            tasks.insert(
+                name,
+                listener
+                    .serve_bound(server, self.private_network.clone())
+                    .boxed(),
+            );
             Self::advance_task(tasks, name).await?;
         }
         *state.proxy_certificates.write() = certs;
@@ -559,7 +566,12 @@ impl Managed {
             tasks.remove(canonical_name);
             state.policies.devices.detach(&proto_lower);
         } else if let Some(listener) = staged {
-            tasks.insert(canonical_name, listener.serve_bound(server).boxed());
+            tasks.insert(
+                canonical_name,
+                listener
+                    .serve_bound(server, self.private_network.clone())
+                    .boxed(),
+            );
             Self::advance_task(tasks, canonical_name).await?;
         }
         *state.proxy_certificates.write() = certs;
@@ -574,14 +586,31 @@ impl Managed {
         let mut certs = extra.certificates()?;
         for (name, listener) in std::mem::take(&mut self.bound) {
             certs.extend(listener.certificates()?);
-            tasks.insert(name, listener.serve_bound(server).boxed());
+            tasks.insert(
+                name,
+                listener
+                    .serve_bound(server, self.private_network.clone())
+                    .boxed(),
+            );
         }
         *server
             .admin_state()
             .expect("managed server has admin state")
             .proxy_certificates
             .write() = certs;
-        tasks.insert("static", extra.serve_bound(server).boxed());
+        tasks.insert(
+            "static",
+            extra
+                .serve_bound(server, self.private_network.clone())
+                .boxed(),
+        );
+        // Ensure WireGuard (managed or static) publishes its active PrivateNetwork
+        // into the shared slot before other protocol listeners accept connections.
+        for name in ["WIREGUARD", "static"] {
+            if tasks.contains_key(name) {
+                Self::advance_task(&mut tasks, name).await?;
+            }
+        }
         loop {
             tokio::select! {
                 result = std::future::poll_fn(|cx| {
@@ -921,5 +950,268 @@ mod tests {
             handle.abort();
             let _ = handle.await;
         }
+    }
+
+    #[tokio::test]
+    async fn managed_vpn_shares_active_wireguard_private_network_across_protocols_and_lifecycle() {
+        use bifrost_admin::policy::devices::{PrivateNetworkPolicySpec, PrivateRule};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        crate::ensure_crypto_provider();
+        let dir = tempfile::tempdir().unwrap();
+        let wg_source_id = "00000000-0000-0000-0000-000000000011";
+        let wg_target_id = "00000000-0000-0000-0000-000000000012";
+        let ss_id = "00000000-0000-0000-0000-000000000013";
+        let wg_target_ip = "10.77.0.3";
+        let ss_user_secret = STANDARD.encode([77u8; 32]);
+        std::fs::write(
+            dir.path().join("devices.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "revision": 1,
+                "rows": {
+                    (wg_source_id): {
+                        "protocol": "wireguard",
+                        "name": "wg-source",
+                        "target": "auto",
+                        "enabled": true,
+                        "secret": STANDARD.encode([51u8; 32]),
+                        "feed_secret": null,
+                        "address": "10.77.0.2"
+                    },
+                    (wg_target_id): {
+                        "protocol": "wireguard",
+                        "name": "wg-target",
+                        "target": "auto",
+                        "enabled": true,
+                        "secret": STANDARD.encode([52u8; 32]),
+                        "feed_secret": null,
+                        "address": wg_target_ip
+                    },
+                    (ss_id): {
+                        "protocol": "ss",
+                        "name": "ss-bridge",
+                        "target": "auto",
+                        "enabled": true,
+                        "secret": ss_user_secret,
+                        "feed_secret": null,
+                        "address": null
+                    }
+                },
+                "private_bindings": {
+                    (ss_id): wg_source_id
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let cm = Arc::new(ConfigManager::new(dir.path().into()).unwrap());
+        let p1 = ports();
+        cm.update_config(|c| {
+            c.vpn = Some(VpnConfig {
+                bind: "127.0.0.1".parse().unwrap(),
+                ports: p1,
+                ..Default::default()
+            });
+        })
+        .await
+        .unwrap();
+        let mut state = AdminState::new(19113);
+        state.config_manager = Some(cm.clone());
+        state.policies = Arc::new(bifrost_admin::policy::Center::open(dir.path()));
+        state.policies.reserve_private_network_namespace().unwrap();
+        let state = Arc::new(state);
+
+        let extra = ExtraListeners::bind_profile(dir.path(), None, &state)
+            .await
+            .unwrap()
+            .unwrap();
+        let slot = extra.managed.as_ref().unwrap().private_network.clone();
+        assert!(slot.current().is_none());
+
+        let server = ProxyServer::new(Default::default()).with_admin_state_shared(state.clone());
+        let handle = tokio::spawn(async move { extra.serve(&server).await });
+
+        // Enable non-WireGuard listeners first while WireGuard is still off.
+        update_single(&state, "ss", Some(true), Some(p1.ss_port))
+            .await
+            .unwrap();
+        update_single(&state, "trojan", Some(true), Some(p1.trojan_port))
+            .await
+            .unwrap();
+        update_single(&state, "tuic", Some(true), Some(p1.tuic_port))
+            .await
+            .unwrap();
+        assert!(slot.current().is_none());
+
+        let ss_creds = Credentials::load(dir.path()).unwrap().ss_password;
+        let ss_server_key = ss_creds.split_once(':').unwrap().0.to_string();
+        let ss_client_password = format!("{ss_server_key}:{ss_user_secret}");
+
+        let connect_ss_private = |port: u16, target_ip: &'static str, password: String| async move {
+            let stream = tokio::net::TcpStream::connect(("127.0.0.1", port))
+                .await
+                .unwrap();
+            let mut client = ss::client(
+                stream,
+                "2022-blake3-aes-256-gcm",
+                &password,
+                target_ip,
+                7455,
+            )
+            .await
+            .unwrap();
+            client.write_all(b"hi").await.unwrap();
+            client
+        };
+
+        // Enable WireGuard via update_single: shared slot updates immediately.
+        update_single(&state, "wireguard", Some(true), Some(p1.wireguard_port))
+            .await
+            .unwrap();
+        let net1 = slot
+            .current()
+            .expect("WireGuard enable must populate shared slot");
+
+        let policy_rev = state.policies.private_network_policy().revision;
+        state
+            .policies
+            .set_private_network_policy(
+                policy_rev,
+                PrivateNetworkPolicySpec {
+                    enabled: true,
+                    rules: vec![PrivateRule {
+                        from: wg_source_id.into(),
+                        to: wg_target_id.into(),
+                        tcp: vec![7455],
+                        udp: vec![],
+                    }],
+                    groups: vec![],
+                },
+            )
+            .unwrap();
+
+        let online_target = || {
+            let account = state
+                .policies
+                .devices
+                .accounts("wireguard")
+                .into_iter()
+                .find(|a| a.id == wg_target_id)
+                .unwrap();
+            let presence = account.wireguard_session();
+            presence.authenticated("127.0.0.1:41000".parse().unwrap());
+            (account, presence)
+        };
+        let (wg_target_account, _presence1) = online_target();
+        let ss_account = state
+            .policies
+            .devices
+            .accounts("ss")
+            .into_iter()
+            .find(|a| a.id == ss_id)
+            .expect("ss_id must be in attached ss accounts");
+        assert!(
+            crate::proxy::encrypted::tunnels::wireguard::bridge::BridgeContext::capture(
+                slot.current().as_ref(),
+                &state.policies,
+                "ss",
+                &ss_account,
+            )
+            .is_some(),
+            "BridgeContext::capture must succeed for bound ss account"
+        );
+        let (reg1, mut rx1) = net1.register(&wg_target_account).unwrap();
+
+        // Already-running managed SS listener dynamically reads net1 and delivers TCP SYN.
+        let c1 = connect_ss_private(p1.ss_port, wg_target_ip, ss_client_password.clone()).await;
+        let forwarded1 = tokio::time::timeout(Duration::from_secs(3), rx1.recv())
+            .await
+            .expect("managed SS listener must reach active WireGuard PrivateNetwork")
+            .expect("target peer channel open");
+        assert_eq!(forwarded1.bytes[9], 6);
+        drop(c1);
+        drop(reg1);
+        drop(rx1);
+
+        // Rebind WireGuard port via update_single: slot swaps to a fresh Network instance.
+        let p2 = ports();
+        update_single(&state, "wireguard", None, Some(p2.wireguard_port))
+            .await
+            .unwrap();
+        let net2 = slot
+            .current()
+            .expect("WireGuard rebind must keep shared slot populated");
+        assert!(!Arc::ptr_eq(&net1, &net2));
+        let mut released = false;
+        for _ in 0..40 {
+            if Arc::strong_count(&net1) == 1 {
+                released = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(
+            released,
+            "non-WireGuard listeners must not retain stale PrivateNetwork"
+        );
+        drop(net1);
+
+        // The same managed SS listener now delivers into the rebound net2 instance.
+        let (wg_target_account2, _presence2) = online_target();
+        let (reg2, mut rx2) = net2.register(&wg_target_account2).unwrap();
+        let c2 = connect_ss_private(p1.ss_port, wg_target_ip, ss_client_password.clone()).await;
+        let forwarded2 = tokio::time::timeout(Duration::from_secs(3), rx2.recv())
+            .await
+            .expect("managed SS listener must follow WireGuard port rebind")
+            .expect("target peer channel open");
+        assert_eq!(forwarded2.bytes[9], 6);
+        drop(c2);
+        drop(reg2);
+        drop(rx2);
+
+        // Rebind via RebindAll (Managed::change) also updates the shared slot.
+        let p3 = ports();
+        let current_ports = cm.config().await.vpn.unwrap().ports;
+        let next_ports = VpnPorts {
+            wireguard_port: p3.wireguard_port,
+            ..current_ports
+        };
+        change(&state, current_ports, next_ports).await.unwrap();
+        let net3 = slot
+            .current()
+            .expect("RebindAll must keep shared slot populated");
+        assert!(!Arc::ptr_eq(&net2, &net3));
+        drop(net2);
+
+        // Disable WireGuard: shared slot clears immediately and releases old Network.
+        update_single(&state, "wireguard", Some(false), None)
+            .await
+            .unwrap();
+        assert!(slot.current().is_none());
+        let mut cleared = false;
+        for _ in 0..40 {
+            if Arc::strong_count(&net3) == 1 {
+                cleared = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(
+            cleared,
+            "disabling WireGuard must release active PrivateNetwork"
+        );
+        drop(net3);
+
+        // After WireGuard disable, managed SS listener rejects private bridge connections.
+        let mut c3 = connect_ss_private(p1.ss_port, wg_target_ip, ss_client_password).await;
+        let mut buf = [0u8; 16];
+        let closed = tokio::time::timeout(Duration::from_secs(3), c3.read(&mut buf))
+            .await
+            .expect("rejected private bridge must close promptly");
+        assert!(matches!(closed, Ok(0) | Err(_)));
+
+        handle.abort();
+        let _ = handle.await;
     }
 }

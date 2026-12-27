@@ -844,7 +844,7 @@ mod udp_tunnel_tests {
             let server = Listener::bind("127.0.0.1:0".parse().unwrap(), &read).await.unwrap();
             let private_network = server.private_network().unwrap();
             let addr = server.local_addr().unwrap();
-            let routes = Routes { inspection:None, rules:Arc::new(NoOpRulesResolver), dns:Arc::default(), policies:policies.clone(), private_network:None };
+            let routes = Routes { inspection:None, rules:Arc::new(NoOpRulesResolver), dns:Arc::default(), policies:policies.clone(), private_network:private_network::NetworkSlot::default() };
             let task = tokio::spawn(server.serve(routes));
             let mut a = Client::pair(addr, [41;32], 3).await;
             let account = policies.devices.accounts("wireguard").into_iter().find(|account| account.id == MESH_A).unwrap();
@@ -1033,7 +1033,7 @@ mod udp_tunnel_tests {
                 rules: Arc::new(NoOpRulesResolver),
                 dns: Arc::default(),
                 policies: Arc::default(),
-                private_network: None,
+                private_network: private_network::NetworkSlot::default(),
             };
             let task = tokio::spawn(server.serve(routes));
             let mut client = Tunn::new(

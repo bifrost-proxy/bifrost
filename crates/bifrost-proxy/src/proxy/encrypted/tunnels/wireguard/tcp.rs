@@ -265,7 +265,7 @@ mod tests {
             rules: Arc::new(NoOpRulesResolver),
             dns: Arc::default(),
             policies: Arc::default(),
-            private_network: None,
+            private_network: super::private_network::NetworkSlot::default(),
         };
         let s = routes.session("wireguard", "peer", "127.0.0.1:51820".parse().unwrap());
         let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
