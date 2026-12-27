@@ -381,7 +381,7 @@
 
 ### TC-RCB-22：macOS 协作输入与目标窗口标识
 
-1. 在已登录的 macOS 上执行 `BIFROST_TEST_MACOS_OVERLAY=1 cargo test -p bifrost-cli --test macos_window_overlay`。确认独立 AppKit 窗口仅有 2 pt 可穿透的细发光边缘，关闭按钮、标题与内容可见，没有横幅、图标或额外指针。移动后标识跟随，窗口切到前台后光边仍可见，窗口关闭后标识消失。无操作 15 秒或按 Esc 应结束标识。
+1. 在已登录的 macOS 上执行 `BIFROST_TEST_MACOS_OVERLAY=1 cargo test -p bifrost-cli --test macos_window_overlay`。确认独立 AppKit 窗口仅有 2 pt 可穿透的细发光边缘，关闭按钮、标题与内容可见，只读观察时没有横幅、图标或额外指针。移动后标识跟随，窗口切到前台后光边仍可见，窗口关闭后标识消失。无操作 15 秒或按 Esc 应结束标识。
 2. 使用临时目录启动 CLI 与已授权的本次构建 Helper。准备带输入框和按钮的测试应用，另开空白前台窗口，记录前台 PID 和光标。用 `computer state --app <测试应用> --disable-diff` 获取控件，按相同 app 分别执行 `set-value`、`type-text`、`click --element-index <按钮索引>` 及普通坐标点击。确认测试应用内容和按钮回调、标识仅在目标窗口上、前台保持、光标未被移动，空白窗口未收到输入。
 3. 对同一测试应用用 `--no-ax-press` 或不支持 AXPress 的控件验证自动前台回退，确认只触发一次。重复 `targeted_input_activates_only_for_unsupported_controls` 验证后台路径不激活应用，失败回退只激活一次。对过期窗口 ID 请求应返回错误。锁屏时禁止发送真实输入，解锁并核对 Helper 授权后再验证。
 4. Chrome 后台输入回归。macOS 登录且终端具有辅助功能和录屏权限时，用独立临时用户目录通过 `open -gn -a "<Google Chrome for Testing.app 路径>" --args --user-data-dir="<临时目录>" --no-first-run --no-default-browser-check --force-renderer-accessibility --app="file://$PWD/crates/bifrost-cli/tests/fixtures/chromium-typing.html"` 打开测试页。保持其他应用在前台，执行 `BIFROST_TEST_CHROMIUM_PID=<测试浏览器主进程 PID> BIFROST_TEST_CHROMIUM_FOREGROUND=1 cargo test -p bifrost-automation --lib chrome_fixture`。验证只替换选中的表情，后续输入留在 Z 之前，页面拒绝的字符返回错误且不回放，前台不变。自定义按键处理区只在明确启用前台测试时接管，收到一次 a、b、右方向键并返回原应用。每次重跑先重开测试页，结束后关闭测试浏览器并清理临时目录。
@@ -389,3 +389,4 @@
 5. 在单线程临时 CLI 上使用带令牌的模拟 Helper，不向真实桌面发按键。开启逐应用审批，依次给测试应用会话批准、长期批准、拒绝，确认前两次 RPC 带上对应决定，拒绝时返回 403。模拟 Helper 按下 Esc，核对管理状态与 `computer status`，分别通过命令和管理页中止、重置，确认两端恢复。先对获准目标执行 `key_down`，下一步访问未批准目标，验证只收到一次 `inputs.release`，清理后保留首步成功回执。让三次长按点击的 RPC 延迟 16 秒，检查等待期间配置可读、调用只成功一次。结束后删除临时数据。
 6. 沿用单线程 CLI 和带令牌的模拟 Helper。让 Helper 在执行过程中通过原连接发送新的命中应用，设置 6 秒审批等待。请求保持挂起时，从管理状态读取新增的待审批项，依次测试会话允许和拒绝。前者只收到一次许可且原操作成功，后者返回 403 且不发送许可。确认两项均移出待审批列表。
 7. 模拟 Helper 检测到 Esc，先不刷新状态，直接调用只读的 Browser Use profiles。应返回 409 和 ABORTED。清除模拟 Helper 的急停标志，宿主仍应拒绝操作。通过管理接口明确复位后再查询，应返回 200。用后台移动 RPC 用例核对两个窗口省略滚动坐标时分别沿用自己的光标，显式滚动更新对应窗口的位置。
+8. 虚拟光标回归。运行第 1 步的独立窗口测试，使用真实 Helper 的浮层接口移动、点击、拖动虚拟箭头。核对 `ping.overlay_cursor_visible` 在窗口内为真，移出、隐藏、重新打开和关闭时为假，移回窗口后随窗口移动。该测试只操作独立浮层，锁屏也不投递系统事件。运行 `cargo test -p bifrost-automation --lib macos_helper_app` 验证模拟键盘输入可定位焦点、缺少焦点时保留上次位置或使用窗口右上角、切换窗口和隐藏后清除旧光标与点击光圈。解锁后结合第 2 步目视核对箭头、点击光圈与实体指针相互独立。

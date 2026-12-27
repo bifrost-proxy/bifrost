@@ -103,9 +103,31 @@ app.run()
     assert_eq!(client.ping().unwrap()["overlay_window_id"], initial.id);
     assert!(marker.width <= 340.);
     assert!(marker.height <= 140.);
+    // Overlay RPCs drive real AppKit layers without posting mouse events.
+    let expect_cursor = |visible: bool| {
+        wait_for(|| (client.ping().ok()?["overlay_cursor_visible"] == visible).then_some(()))
+    };
+    expect_cursor(false);
+    let x = initial.x + initial.width * 0.5;
+    let y = initial.y + initial.height * 0.5;
+    client.cursor_move(x, y).unwrap();
+    expect_cursor(true);
+    client.cursor_click(x, y, "left").unwrap();
+    client.cursor_drag(-40000., -40000.).unwrap();
+    expect_cursor(false);
+    client.cursor_move(x, y).unwrap();
+    expect_cursor(true);
+    client.overlay_hide().unwrap();
+    wait_for(|| window(helper.0.id()).is_none().then_some(()));
+    let _ = client.execute_cua("state", &json!({"pid":pid,"max_depth":1}));
+    wait_for(|| window(helper.0.id()));
+    expect_cursor(false);
+    client.cursor_drag(x, y).unwrap();
+    expect_cursor(true);
     std::fs::write(move_signal, "").unwrap();
     let moved = wait_for(|| window(helper.0.id()).filter(|w| w.x != marker.x));
     assert_ne!(moved.y, marker.y);
+    expect_cursor(true);
     assert_eq!(client.ping().unwrap()["overlay_window_id"], initial.id);
     // Raising an unchanged window must not permanently hide its border.
     let raise = data.join("move.raise");
@@ -121,6 +143,7 @@ app.run()
     drop(target);
     wait_for(|| (!client.ping().ok()?["overlay_visible"].as_bool()?).then_some(()));
     wait_for(|| window(helper.0.id()).is_none().then_some(()));
+    expect_cursor(false);
     client.shutdown().unwrap();
     assert!(wait_for(|| helper.0.try_wait().unwrap()).success());
 }
