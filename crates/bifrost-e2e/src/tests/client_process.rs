@@ -10,6 +10,12 @@ use tokio::time::timeout;
 use crate::client::DirectClient;
 use crate::{ProxyInstance, TestCase};
 
+// These tests assert single-request background attribution against the
+// process-global `PROCESS_RESOLVER`, which enforces a 50ms miss-refresh
+// cooldown and rejects snapshots started before connection accept. Running
+// them concurrently with other proxy tests in `bifrost-e2e` allows an
+// unrelated test's snapshot refresh to overlap `accept` and drop the single
+// background lookup on Linux/Windows.
 pub fn get_all_tests() -> Vec<TestCase> {
     vec![
         TestCase::standalone(
@@ -17,19 +23,22 @@ pub fn get_all_tests() -> Vec<TestCase> {
             "resolve curl client_app into traffic records",
             "client_process",
             || async move { verify_client_process("curl").await },
-        ),
+        )
+        .serial(),
         TestCase::standalone(
             "client_process_node",
             "resolve node client_app into traffic records",
             "client_process",
             || async move { verify_client_process("node").await },
-        ),
+        )
+        .serial(),
         TestCase::standalone(
             "client_process_python",
             "resolve python client_app into traffic records",
             "client_process",
             || async move { verify_client_process("python").await },
-        ),
+        )
+        .serial(),
     ]
 }
 
@@ -44,6 +53,13 @@ async fn verify_client_process(kind: &str) -> Result<(), String> {
     let (_proxy, _admin_state) = ProxyInstance::start_with_admin(proxy_port, vec![], false, true)
         .await
         .map_err(|error| format!("Failed to start proxy with admin: {error}"))?;
+
+    if !cfg!(target_os = "macos") {
+        // Ensure any snapshot published by a preceding test has exited the
+        // 50ms `socket_snapshot_miss_refresh_interval` cooldown before this
+        // single-request connection is accepted.
+        tokio::time::sleep(Duration::from_millis(60)).await;
+    }
 
     let proxy_url = format!("http://127.0.0.1:{proxy_port}");
     let marker = format!("/client-process-{kind}");
@@ -285,5 +301,23 @@ impl OriginServer {
         self.handle
             .await
             .map_err(|error| format!("join origin server: {error}"))?
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::get_all_tests;
+
+    #[test]
+    fn client_process_tests_run_serially_to_avoid_global_resolver_cooldown_races() {
+        let tests = get_all_tests();
+        assert_eq!(tests.len(), 3);
+        for test in &tests {
+            assert!(
+                !test.parallel_safe,
+                "{} must be marked serial so concurrent E2E tests cannot trigger PROCESS_RESOLVER miss cooldown",
+                test.name
+            );
+        }
     }
 }
