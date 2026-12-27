@@ -1156,6 +1156,14 @@ impl BrowserService {
                 .collect();
             return client.call("finalizeTabs", json!({ "keep": keep })).await;
         }
+        // Bifrost finalizeTabs closes every supplied ID. Detach borrowed
+        // tabs separately, even when there are no temporary tabs to close.
+        for id in released {
+            let tab_id = id.parse::<i64>().map_err(|_| {
+                AutomationError::BrowserCdp(format!("invalid extension tab_id '{id}'"))
+            })?;
+            client.call("detach", json!({"tabId": tab_id})).await?;
+        }
         if claimed.is_empty() {
             return Ok(json!({}));
         }

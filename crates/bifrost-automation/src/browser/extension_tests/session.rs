@@ -14,12 +14,15 @@ async fn extension_cdp_session_drains_real_events_for_navigate_console_state_dow
     let q_srv = queue.clone();
     let act_srv = activated_tabs.clone();
     let fin_srv = finalized_tabs.clone();
+    let detached = std::sync::Arc::new(parking_lot::Mutex::new(Vec::new()));
+    let detach_srv = detached.clone();
 
     tokio::spawn(async move {
         while let Ok((stream, _)) = listener.accept().await {
             let q = q_srv.clone();
             let act = act_srv.clone();
             let fin = fin_srv.clone();
+            let detach = detach_srv.clone();
             tokio::spawn(async move {
                 let (r, mut w) = stream.into_split();
                 let mut reader = BufReader::new(r);
@@ -33,13 +36,24 @@ async fn extension_cdp_session_drains_real_events_for_navigate_console_state_dow
                 let resp = match op {
                     "ping" => json!({"result": {"ok": true}}),
                     "listTabs" => json!({"result": {"tabs": [
-                        {"id": 201, "title": "Stream Tab", "url": "https://example.com/stream"}
+                        {"id": 201, "title": "Stream Tab", "url": "https://example.com/stream"},
+                        {"id": "malformed", "title": "Invalid id", "url": "https://example.com/bad-id"}
                     ]}}),
                     "activateTab" => {
                         act.lock().push(params["tabId"].as_i64().unwrap_or(0));
                         json!({"result": {"activated": "201", "windowId": 1}})
                     }
                     "createTab" => json!({"result":{"id":202,"url":"about:blank"}}),
+                    "detach" => {
+                        let id = params["tabId"].as_i64().unwrap();
+                        let mut requests = detach.lock();
+                        requests.push(id);
+                        if requests.len() == 1 {
+                            json!({"error":"temporary detach failure"})
+                        } else {
+                            json!({"result":{"detached":id.to_string()}})
+                        }
+                    }
                     "finalizeTabs" => {
                         let ids: Vec<i64> = params["tabIds"]
                             .as_array()
@@ -208,7 +222,43 @@ async fn extension_cdp_session_drains_real_events_for_navigate_console_state_dow
     assert_eq!(wr["matched"], true);
     assert_eq!(wr["response"]["request_id"], "ext-req-1");
 
-    // A claimed user tab must survive finalization alongside a temporary tab.
+    let claim = || async {
+        service
+            .execute_command(
+                "claim_tab",
+                &json!({"tab_id":"201"}),
+                AutomationScope::Control,
+                &cfg,
+                dir.path(),
+                None,
+            )
+            .await
+            .unwrap()
+    };
+    let finalize = || async {
+        service
+            .execute_command(
+                "finalize_tabs",
+                &json!({}),
+                AutomationScope::Control,
+                &cfg,
+                dir.path(),
+                None,
+            )
+            .await
+    };
+
+    // Detach failures must not release local ownership or delete the user page.
+    claim().await;
+    let err = finalize().await.unwrap_err();
+    assert!(err.to_string().contains("temporary detach failure"));
+    let user_only = finalize().await.unwrap();
+    assert_eq!(user_only["released"], json!(["201"]));
+    assert_eq!(user_only["closed"], json!([]));
+    assert_eq!(*detached.lock(), vec![201, 201]);
+    assert!(finalized_tabs.lock().is_empty());
+
+    // With a mixed work set only the temporary tab reaches finalizeTabs.
     service
         .execute_command(
             "open_tab",
@@ -220,10 +270,18 @@ async fn extension_cdp_session_drains_real_events_for_navigate_console_state_dow
         )
         .await
         .unwrap();
+    claim().await;
+    let fin = finalize().await.unwrap();
+    assert_eq!(fin["count"], 1);
+    assert_eq!(fin["released"], json!(["201"]));
+    assert_eq!(*detached.lock(), vec![201, 201, 201]);
+    assert_eq!(*finalized_tabs.lock(), vec![202]);
+
+    // A malformed bridge response must never become a detach for tab zero.
     service
         .execute_command(
             "claim_tab",
-            &json!({"tab_id": "201"}),
+            &json!({"tab_id":"malformed"}),
             AutomationScope::Control,
             &cfg,
             dir.path(),
@@ -231,18 +289,11 @@ async fn extension_cdp_session_drains_real_events_for_navigate_console_state_dow
         )
         .await
         .unwrap();
-    let fin = service
-        .execute_command(
-            "finalize_tabs",
-            &json!({}),
-            AutomationScope::Control,
-            &cfg,
-            dir.path(),
-            None,
-        )
+    assert!(finalize()
         .await
-        .unwrap();
-    assert_eq!(fin["count"], 1);
-    assert_eq!(fin["released"], json!(["201"]));
+        .unwrap_err()
+        .to_string()
+        .contains("invalid extension tab_id"));
+    assert_eq!(*detached.lock(), vec![201, 201, 201]);
     assert_eq!(*finalized_tabs.lock(), vec![202]);
 }
