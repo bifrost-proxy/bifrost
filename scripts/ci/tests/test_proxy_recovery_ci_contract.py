@@ -6,6 +6,7 @@ from pathlib import Path
 import shutil
 import subprocess
 import tempfile
+import tomllib
 import unittest
 
 
@@ -123,6 +124,13 @@ class SystemProxyStabilitySignalTests(unittest.TestCase):
     SCRIPT = ROOT / "e2e-tests/tests/test_system_proxy_reconcile_stability.sh"
     SIGNAL = "system proxy transition verified"
     VERIFICATION_SIGNAL = "system proxy ownership verified without transition"
+
+    def test_stability_enables_debug_for_the_cli_library(self) -> None:
+        # The driver emits read-only inspections at DEBUG under its Rust module path.
+        manifest = tomllib.loads((ROOT / "crates/bifrost-cli/Cargo.toml").read_text())
+        lib = manifest["lib"].get("name", manifest["package"]["name"].replace("-", "_"))
+        target = f"{lib}::commands::start::system_proxy_reconcile"
+        self.assertIn(f'export RUST_LOG="{target}=debug,info"', self.SCRIPT.read_text().splitlines())
 
     def test_stability_uses_current_signal_and_preserves_ownership_and_snapshot_checks(self) -> None:
         source = self.SCRIPT.read_text()
