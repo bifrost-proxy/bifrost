@@ -32,6 +32,7 @@ impl BridgeProtocol {
 }
 
 struct BridgeEntry {
+    policy_revision: u64,
     generation: u64,
     tuple: Tuple,
     source: PrivateIdentity,
@@ -60,7 +61,13 @@ impl BridgeEntry {
             || policies.view().broken
             || !policies.devices.validate_private_identity(&self.source)
             || !policies.devices.validate_private_identity(&self.target)
-            || !network.bridge_acl(&self.source, &self.target, self.tuple)
+            || !network.bridge_acl(
+                policies,
+                self.policy_revision,
+                &self.source,
+                &self.target,
+                self.tuple,
+            )
         {
             return false;
         }
@@ -122,12 +129,15 @@ impl BridgeState {
         }
     }
 
-    fn reap(&mut self, now: Instant) {
+    fn reap(&mut self, now: Instant, revision: u64) {
         self.quarantine.retain(|_, until| *until > now);
         let retired: Vec<_> = self
             .entries
             .iter()
-            .filter_map(|(&port, entry)| entry.expired(now).then_some((port, entry.generation)))
+            .filter_map(|(&port, entry)| {
+                (entry.policy_revision != revision || entry.expired(now))
+                    .then_some((port, entry.generation))
+            })
             .collect();
         for (port, generation) in retired {
             self.retire(port, generation);
@@ -157,6 +167,7 @@ impl BridgeState {
 pub(crate) struct BridgeRegistration {
     network: Arc<Network>,
     policies: Arc<Center>,
+    policy_revision: u64,
     port: u16,
     generation: u64,
     destination: SocketAddrV4,
@@ -183,6 +194,7 @@ impl BridgeRegistration {
             _ = self.source.revoked() => (),
             _ = self.target.revoked() => (),
             _ = stop.wait_for(|stopped| *stopped) => (),
+            _ = self.network.policy_revoked(&self.policies,self.policy_revision)=>(),
         }
     }
 
@@ -214,8 +226,13 @@ impl BridgeRegistration {
             state.bridge.retire(self.port, self.generation);
             return None;
         }
-        self.policies
-            .with_private_identity_delivery(&self.source, Some(&self.target), action)
+        self.network.with_identity(
+            &self.policies,
+            self.policy_revision,
+            &self.source,
+            Some(&self.target),
+            action,
+        )
     }
 
     /// The raw transport must emit only this flow's exact assigned tuple.
@@ -249,15 +266,25 @@ impl BridgeRegistration {
             .ok_or(ErrorKind::ConnectionAborted)?
             .sender
             .clone();
-        sender
-            .try_send(Forwarded {
-                ha: None,
-                bytes,
-                origin: ForwardOrigin::Bridge {
-                    port: self.port,
-                    generation: self.generation,
+        self.network
+            .with_identity(
+                &self.policies,
+                self.policy_revision,
+                &self.source,
+                Some(&self.target),
+                || {
+                    sender.try_send(Forwarded {
+                        policy_revision: self.policy_revision,
+                        ha: None,
+                        bytes,
+                        origin: ForwardOrigin::Bridge {
+                            port: self.port,
+                            generation: self.generation,
+                        },
+                    })
                 },
-            })
+            )
+            .ok_or(ErrorKind::PermissionDenied)?
             .map_err(|err| match err {
                 mpsc::error::TrySendError::Full(_) => io::Error::from(ErrorKind::WouldBlock),
                 mpsc::error::TrySendError::Closed(_) => {
@@ -296,24 +323,32 @@ fn transport_checksum(packet: &[u8], tuple: Tuple) -> bool {
 }
 
 impl Network {
-    fn bridge_acl(&self, source: &PrivateIdentity, target: &PrivateIdentity, tuple: Tuple) -> bool {
-        source.device_id() != target.device_id()
+    fn bridge_acl(
+        &self,
+        policies: &Center,
+        revision: u64,
+        source: &PrivateIdentity,
+        target: &PrivateIdentity,
+        tuple: Tuple,
+    ) -> bool {
+        let p = self.snapshot(policies);
+        self.private_bridge_enabled()
+            && p.enabled
+            && p.revision == revision
+            && source.device_id() != target.device_id()
             && target.address() == tuple.dst
-            && self.rules.iter().any(|rule| {
-                rule.from == source.device_id()
-                    && rule.to == target.device_id()
-                    && (if tuple.proto == 6 {
-                        &rule.tcp
-                    } else {
-                        &rule.udp
-                    })
-                    .contains(&tuple.dport)
-            })
+            && p.allows(
+                source.device_id(),
+                target.device_id(),
+                tuple.proto,
+                tuple.dport,
+            )
     }
 
     /// Opens a flow only after an authenticated managed ingress identity
     /// and its explicit private association have been proved. Only the target
     /// needs to be a live WG peer; an ingress credential is not a routable host.
+    #[cfg(test)]
     pub(crate) fn open_bridge(
         self: &Arc<Self>,
         policies: Arc<Center>,
@@ -321,15 +356,33 @@ impl Network {
         destination: SocketAddrV4,
         protocol: BridgeProtocol,
     ) -> io::Result<(BridgeRegistration, mpsc::Receiver<Vec<u8>>)> {
+        let revision = self.snapshot(&policies).revision;
+        self.open_bridge_at(policies, identity, destination, protocol, revision)
+    }
+    pub(crate) fn open_bridge_at(
+        self: &Arc<Self>,
+        policies: Arc<Center>,
+        identity: &PrivateIdentity,
+        destination: SocketAddrV4,
+        protocol: BridgeProtocol,
+        revision: u64,
+    ) -> io::Result<(BridgeRegistration, mpsc::Receiver<Vec<u8>>)> {
         use io::ErrorKind;
         if destination.port() == 0 || managed(IpAddr::V4(*destination.ip())).is_none() {
             return Err(ErrorKind::InvalidInput.into());
         }
-        if policies.view().broken || !policies.devices.validate_private_identity(identity) {
+        if !self.private_bridge_enabled()
+            || !self.policy_valid(&policies, revision)
+            || policies.view().broken
+            || !policies.devices.validate_private_identity(identity)
+        {
             return Err(ErrorKind::PermissionDenied.into());
         }
         let mut state = self.state.lock();
-        state.bridge.reap(Instant::now());
+        if !self.policy_valid(&policies, revision) {
+            return Err(ErrorKind::PermissionDenied.into());
+        }
+        state.bridge.reap(Instant::now(), revision);
         if state.bridge.entries.len() >= MAX_BRIDGE_FLOWS
             || state
                 .bridge
@@ -361,7 +414,7 @@ impl Network {
             dport: destination.port(),
             proto: protocol.number(),
         };
-        if !self.bridge_acl(identity, &target, tuple)
+        if !self.bridge_acl(&policies, revision, identity, &target, tuple)
             || !policies.devices.validate_private_identity(identity)
             || !policies.devices.validate_private_identity(&target)
         {
@@ -371,25 +424,30 @@ impl Network {
         let generation = state.next;
         let (receiver, rx) = mpsc::channel(BRIDGE_QUEUE);
         let (stop, stopped) = watch::channel(false);
-        state.bridge.entries.insert(
-            port,
-            BridgeEntry {
-                generation,
-                tuple,
-                source: identity.clone(),
-                target: target.clone(),
-                target_generation,
-                receiver,
-                stop,
-                started: false,
-                sent: false,
-                last: Instant::now(),
-            },
-        );
+        self.with_identity(&policies, revision, identity, Some(&target), || {
+            state.bridge.entries.insert(
+                port,
+                BridgeEntry {
+                    policy_revision: revision,
+                    generation,
+                    tuple,
+                    source: identity.clone(),
+                    target: target.clone(),
+                    target_generation,
+                    receiver,
+                    stop,
+                    started: false,
+                    sent: false,
+                    last: Instant::now(),
+                },
+            )
+        })
+        .ok_or(ErrorKind::PermissionDenied)?;
         Ok((
             BridgeRegistration {
                 network: self.clone(),
                 policies,
+                policy_revision: revision,
                 port,
                 generation,
                 destination,
@@ -409,6 +467,7 @@ impl Network {
         bytes: &[u8],
         packet: &Packet,
         policies: &Center,
+        revision: u64,
     ) {
         let t = packet.tuple;
         if t.dst != GATEWAY
@@ -424,6 +483,10 @@ impl Network {
             return;
         };
         let generation = entry.generation;
+        if entry.policy_revision != revision {
+            // An obsolete inbound snapshot must never retire a fresh tuple.
+            return;
+        }
         if !entry.valid(self, &state, policies) {
             state.bridge.retire(t.dport, generation);
             return;
@@ -438,7 +501,16 @@ impl Network {
         {
             return;
         }
-        if entry.receiver.try_send(bytes.to_vec()).is_ok() {
+        if self
+            .with_identity(
+                policies,
+                revision,
+                &entry.source,
+                Some(&entry.target),
+                || entry.receiver.try_send(bytes.to_vec()),
+            )
+            .is_some_and(|r| r.is_ok())
+        {
             if let Some(entry) = state.bridge.entries.get_mut(&t.dport) {
                 entry.last = Instant::now();
             }
@@ -448,30 +520,30 @@ impl Network {
     /// Revalidate the queued packet again in the target WireGuard worker,
     /// immediately before encryption. A replaced port or peer generation can
     /// never legitimize an earlier plaintext packet.
-    pub(super) fn bridge_still_allowed(
+    pub(super) fn bridge_with_send<R>(
         &self,
         dest: &Account,
         bytes: &[u8],
         port: u16,
         generation: u64,
         policies: &Center,
-    ) -> bool {
-        let Some(packet) = parse(bytes) else {
-            return false;
-        };
+        revision: u64,
+        action: impl FnOnce() -> R,
+    ) -> Option<R> {
+        let packet = parse(bytes)?;
         if !transport_checksum(bytes, packet.tuple) {
-            return false;
+            return None;
         }
         let mut state = self.state.lock();
         let Some(entry) = state.bridge.entries.get(&port) else {
-            return false;
+            return None;
         };
-        if entry.generation != generation {
-            return false;
+        if entry.generation != generation || entry.policy_revision != revision {
+            return None;
         }
         if !entry.valid(self, &state, policies) {
             state.bridge.retire(port, generation);
-            return false;
+            return None;
         }
         if entry.tuple != packet.tuple
             || !entry.started
@@ -482,13 +554,24 @@ impl Network {
                 .private_identity("wireguard", dest)
                 .is_none_or(|current| current.device_id() != entry.target.device_id())
         {
-            return false;
+            return None;
         }
-        if let Some(entry) = state.bridge.entries.get_mut(&port) {
-            entry.sent = true;
-            entry.last = Instant::now();
+        let result = self.with_identity(
+            policies,
+            revision,
+            &entry.source,
+            Some(&entry.target),
+            action,
+        );
+        if result.is_some() {
+            if let Some(entry) = state.bridge.entries.get_mut(&port) {
+                entry.sent = true;
+                entry.last = Instant::now();
+            }
+        } else {
+            state.bridge.retire(port, generation);
         }
-        true
+        result
     }
 }
 
@@ -585,6 +668,76 @@ mod tests {
             .write(&mut bytes, body)
             .unwrap();
         bytes
+    }
+
+    #[tokio::test]
+    async fn hot_policy_revision_fences_bridge_and_queued_replies() {
+        let dir = tempfile::tempdir().unwrap();
+        let (center, _legacy, identity, b, _) = setup(dir.path());
+        let config =
+            serde_json::json!({"rules":[{"from":A,"to":B,"tcp":[7455],"udp":[7455]}]}).to_string();
+        let network = Network::production(Some(&config), None).unwrap();
+        network.initialize(&center).unwrap();
+        let (_br, mut b_rx) = network.register(&b).unwrap();
+        let presence = b.wireguard_session();
+        presence.authenticated("127.0.0.1:10001".parse().unwrap());
+        let destination = "10.77.0.3:7455".parse().unwrap();
+        let policy = network.snapshot(&center);
+        let (registration, mut incoming) = network
+            .open_bridge_at(
+                center.clone(),
+                &identity,
+                destination,
+                BridgeProtocol::Udp,
+                policy.revision,
+            )
+            .unwrap();
+        let registration = Arc::new(registration);
+        let port = registration.source_port();
+        let request = udp(GW, B_IP, port, 7455, b"old");
+        registration.send(request).unwrap();
+        let queued = b_rx.try_recv().unwrap();
+        assert!(network.still_allowed(&b, &queued, &center));
+        let reply = udp(B_IP, GW, 7455, port, b"old reply");
+        let spec = policy.spec();
+        let mut deny = spec.clone();
+        deny.rules.clear();
+        let current = center
+            .set_private_network_policy(policy.revision, deny)
+            .unwrap();
+        tokio::time::timeout(Duration::from_millis(100), registration.revoked())
+            .await
+            .unwrap();
+        assert!(registration
+            .with_delivery(|| panic!("stale external response"))
+            .is_none());
+        assert!(!network.still_allowed(&b, &queued, &center));
+        assert!(network.consume(&b, &reply, &center));
+        assert!(incoming.try_recv().is_err());
+        assert!(network
+            .open_bridge_at(
+                center.clone(),
+                &identity,
+                destination,
+                BridgeProtocol::Udp,
+                current.revision
+            )
+            .is_err());
+        let current = center
+            .set_private_network_policy(current.revision, spec)
+            .unwrap();
+        assert!(!network.still_allowed(&b, &queued, &center));
+        let (fresh, _) = network
+            .open_bridge_at(
+                center.clone(),
+                &identity,
+                destination,
+                BridgeProtocol::Udp,
+                current.revision,
+            )
+            .unwrap();
+        assert_ne!(fresh.source_port(), port);
+        assert!(fresh.with_delivery(|| ()).is_some());
     }
 
     #[test]
@@ -769,7 +922,7 @@ mod tests {
         // Under exhaustion we must reject instead of stealing a recently
         // retired tuple and admitting its delayed response to another flow.
         assert_eq!(bridge.allocate_port(), None);
-        bridge.reap(now + PORT_QUARANTINE);
+        bridge.reap(now + PORT_QUARANTINE, 0);
         assert!(bridge.quarantine.is_empty());
         bridge.cursor = u16::MAX;
         assert_eq!(bridge.allocate_port(), Some(u16::MAX));
@@ -814,7 +967,7 @@ mod tests {
             .state
             .lock()
             .bridge
-            .reap(Instant::now() + Duration::from_secs(61));
+            .reap(Instant::now() + Duration::from_secs(61), 0);
         assert!(!flow.permit());
         assert!(*flow.stop_receiver().borrow());
         let pending = b_rx.try_recv().unwrap();

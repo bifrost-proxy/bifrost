@@ -100,7 +100,18 @@ fn key(value: &str) -> io::Result<[u8; 32]> {
     }
     Ok(key)
 }
+struct PrivatePolicyRuntime(Arc<bifrost_admin::policy::Center>);
+impl Drop for PrivatePolicyRuntime {
+    fn drop(&mut self) {
+        self.0.devices.set_private_policy_runtime(false);
+    }
+}
 impl Listener {
+    pub(crate) fn private_network_requires_startup_reservation(&self) -> bool {
+        self.private_network
+            .as_ref()
+            .is_some_and(|network| network.startup_seed_present())
+    }
     pub(crate) fn private_network(&self) -> Option<Arc<private_network::Network>> {
         self.private_network.clone()
     }
@@ -148,13 +159,12 @@ impl Listener {
         if ha.is_some() && acl.is_none() || ha.is_none() && (export.is_some() || ready.is_some()) {
             return Err(invalid());
         }
-        let private_network = acl
-            .as_deref()
-            .map(|acl| match ha.as_deref() {
-                Some(ha) => private_network::Network::configured(acl, Some(ha)),
-                None => private_network::Network::new(acl),
-            })
-            .transpose()?;
+        // Always prepare a private network registry for this listener;
+        // without an enabled stored policy it carries no private traffic.
+        let private_network = Some(private_network::Network::production(
+            acl.as_deref(),
+            ha.as_deref(),
+        )?);
         let ha_export = export.map(std::path::PathBuf::from);
         if ha_export
             .as_ref()
@@ -193,12 +203,13 @@ impl Listener {
         };
         use std::collections::HashMap;
         let public = PublicKey::from(&self.private);
-        if self.private_network.is_some() {
-            routes
-                .policies
-                .reserve_private_network_namespace()
-                .map_err(io::Error::other)?;
+        if let Some(network) = &self.private_network {
+            // Idempotent when serve_bound already seeded before every ingress;
+            // direct listener tests/startup use the same durable entry point.
+            network.initialize(&routes.policies)?;
         }
+        // The runtime marker is cleared on every exit, including cancellation.
+        let _private_runtime = PrivatePolicyRuntime(routes.policies.clone());
         if self
             .private_network
             .as_ref()
@@ -218,7 +229,7 @@ impl Listener {
         );
         if self.private_network.is_some() {
             tracing::info!(
-                "WireGuard private network enabled for managed IPv4 accounts (10.77.0.0/24)"
+                "WireGuard private network runtime ready; admission follows stored policy"
             );
         }
         #[cfg(target_os = "linux")]
@@ -488,24 +499,27 @@ impl Peer {
                     if !self.member_valid() {
                         return Err(io::ErrorKind::PermissionDenied.into());
                     }
-                    if !self.member_valid() {
-                        return Err(io::ErrorKind::PermissionDenied.into());
-                    }
-                    if let Some(reply) = self
+                    if let Some((revision, reply)) = self
                         .private_network
                         .as_ref()
                         .and_then(|network| network.dns_reply(&self.account, pkt, policies))
                     {
                         let network = self.private_network.as_ref().unwrap();
-                        network.with_member(&self.ha_member, &self.account, || {
-                            if self.tunnel.time_since_last_handshake().is_some() {
-                                if let TunnResult::WriteToNetwork(bytes) =
-                                    self.tunnel.encapsulate(&reply, out)
-                                {
-                                    let _ = self.socket.try_send_to(bytes, addr);
+                        network.with_dns_reply(
+                            policies,
+                            revision,
+                            &self.ha_member,
+                            &self.account,
+                            || {
+                                if self.tunnel.time_since_last_handshake().is_some() {
+                                    if let TunnResult::WriteToNetwork(bytes) =
+                                        self.tunnel.encapsulate(&reply, out)
+                                    {
+                                        let _ = self.socket.try_send_to(bytes, addr);
+                                    }
                                 }
-                            }
-                        });
+                            },
+                        );
                         break;
                     }
                     if !self.private_network.as_ref().is_some_and(|network| {

@@ -11,7 +11,12 @@ mod etcd;
 mod ha_config;
 #[cfg(target_os = "linux")]
 mod ha_runtime;
-use bifrost_admin::policy::{devices::Account, Center};
+use bifrost_admin::policy::{
+    devices::{
+        Account, PrivateIdentity, PrivateNetworkPolicy, PrivateNetworkPolicySpec, PrivateRule,
+    },
+    Center,
+};
 pub(crate) use bridge_registry::{BridgeProtocol, BridgeRegistration};
 use parking_lot::Mutex;
 use serde::Deserialize;
@@ -205,6 +210,7 @@ pub(super) type MemberStamp = authority::MemberStamp;
 pub(super) type MemberStamp = ();
 
 struct Flow {
+    policy_revision: u64,
     ha: Option<HaStamp>,
     from: u64,
     to: u64,
@@ -247,6 +253,7 @@ enum ForwardOrigin {
 }
 
 pub(super) struct Forwarded {
+    policy_revision: u64,
     ha: Option<HaStamp>,
     pub(super) bytes: Vec<u8>,
     origin: ForwardOrigin,
@@ -256,6 +263,10 @@ pub(crate) struct Network {
     #[cfg(target_os = "linux")]
     ha: Option<ha_runtime::HaNetwork>,
     ha_enabled: bool,
+    // Static constructor is retained for isolated legacy tests. Production
+    // always seeds/delivers through the durable Center policy.
+    dynamic: bool,
+    seed_enabled: bool,
     rules: Vec<Rule>,
     dns_rate: u16,
     dns_max_associations: usize,
@@ -306,10 +317,24 @@ impl Drop for Registration {
 }
 
 impl Network {
+    #[cfg(test)]
     pub(super) fn new(json: &str) -> io::Result<Arc<Self>> {
-        Self::configured(json, None)
+        Self::build(json, None, false, true)
     }
-    pub(super) fn configured(json: &str, ha_json: Option<&str>) -> io::Result<Arc<Self>> {
+    pub(super) fn production(json: Option<&str>, ha_json: Option<&str>) -> io::Result<Arc<Self>> {
+        Self::build(
+            json.unwrap_or(r#"{"rules":[]}"#),
+            ha_json,
+            true,
+            json.is_some(),
+        )
+    }
+    fn build(
+        json: &str,
+        ha_json: Option<&str>,
+        dynamic: bool,
+        seed_enabled: bool,
+    ) -> io::Result<Arc<Self>> {
         #[cfg(not(target_os = "linux"))]
         if ha_json.is_some() {
             return Err(super::invalid());
@@ -354,6 +379,8 @@ impl Network {
             #[cfg(target_os = "linux")]
             ha,
             ha_enabled: ha_json.is_some(),
+            dynamic,
+            seed_enabled,
             rules: config.rules,
             dns_rate: config.dns_queries_per_second,
             dns_max_associations: config.dns_max_associations,
@@ -362,10 +389,133 @@ impl Network {
         }))
     }
 
+    fn legacy_rules(&self) -> Vec<PrivateRule> {
+        self.rules
+            .iter()
+            .map(|r| {
+                // Legacy ACL accepted repeated ports; canonicalize without
+                // changing allow semantics before strict durable validation.
+                let mut tcp = r.tcp.clone();
+                tcp.sort_unstable();
+                tcp.dedup();
+                let mut udp = r.udp.clone();
+                udp.sort_unstable();
+                udp.dedup();
+                PrivateRule {
+                    from: r.from.clone(),
+                    to: r.to.clone(),
+                    tcp,
+                    udp,
+                }
+            })
+            .collect()
+    }
+    /// Called before any ingress accepts traffic. Even disabled pool is
+    /// durably reserved; environment is a seed, not a subsequent override.
+    pub(crate) fn startup_seed_present(&self) -> bool {
+        self.seed_enabled
+    }
+    pub(crate) fn initialize(&self, policies: &Center) -> io::Result<()> {
+        if self.dynamic {
+            let seed = self.seed_enabled.then(|| PrivateNetworkPolicySpec {
+                enabled: true,
+                rules: self.legacy_rules(),
+                groups: vec![],
+            });
+            policies
+                .seed_private_network_policy(seed, self.ha_enabled)
+                .map_err(io::Error::other)?;
+            policies.devices.set_private_policy_runtime(true);
+        }
+        Ok(())
+    }
+    pub(super) fn snapshot(&self, policies: &Center) -> Arc<PrivateNetworkPolicy> {
+        if self.dynamic {
+            policies.private_network_policy()
+        } else {
+            Arc::new(PrivateNetworkPolicy {
+                revision: 0,
+                enabled: true,
+                rules: self.legacy_rules(),
+                groups: vec![],
+            })
+        }
+    }
+    pub(super) fn policy_valid(&self, policies: &Center, revision: u64) -> bool {
+        let p = self.snapshot(policies);
+        p.enabled && p.revision == revision
+    }
+    pub(super) fn with_policy<R>(
+        &self,
+        policies: &Center,
+        revision: u64,
+        action: impl FnOnce() -> R,
+    ) -> Option<R> {
+        if self.dynamic {
+            policies.with_private_network_policy(revision, action)
+        } else if revision == 0 {
+            Some(action())
+        } else {
+            None
+        }
+    }
+    pub(super) fn with_identity<R>(
+        &self,
+        policies: &Center,
+        revision: u64,
+        source: &PrivateIdentity,
+        target: Option<&PrivateIdentity>,
+        action: impl FnOnce() -> R,
+    ) -> Option<R> {
+        if self.dynamic {
+            policies.with_private_network_identity_delivery(revision, source, target, action)
+        } else if revision == 0 {
+            policies.with_private_identity_delivery(source, target, action)
+        } else {
+            None
+        }
+    }
+    pub(super) async fn policy_revoked(&self, policies: &Center, revision: u64) {
+        if !self.dynamic {
+            std::future::pending::<()>().await;
+            return;
+        }
+        let mut rx = policies.subscribe_private_network_policy();
+        if !self.policy_valid(policies, revision) {
+            return;
+        }
+        // Durability uncertainty can notify the same revision while
+        // invalidating authorization. Observe every transition and recheck
+        // the actual snapshot, not only the numeric watch value.
+        loop {
+            if rx.changed().await.is_err() || !self.policy_valid(policies, revision) {
+                return;
+            }
+        }
+    }
+
+    #[cfg(test)]
     pub(super) fn open_dns_association(
         self: &Arc<Self>,
         canonical_id: &str,
     ) -> Option<Arc<DnsLease>> {
+        self.allocate_dns_association(canonical_id)
+    }
+    pub(super) fn open_dns_association_at(
+        self: &Arc<Self>,
+        canonical_id: &str,
+        policies: &Center,
+        revision: u64,
+    ) -> Option<Arc<DnsLease>> {
+        // Budget reservation does not emit data; recheck at DNS query and
+        // response publication. Don't acquire registry lock under policy lock.
+        if !self.policy_valid(policies, revision) {
+            return None;
+        }
+        let lease = self.allocate_dns_association(canonical_id)?;
+        self.policy_valid(policies, revision).then_some(lease)
+    }
+    fn allocate_dns_association(self: &Arc<Self>, canonical_id: &str) -> Option<Arc<DnsLease>> {
         if !self.private_bridge_enabled() {
             return None;
         }
@@ -517,7 +667,11 @@ impl Network {
         source: &Account,
         packet: &[u8],
         policies: &Center,
-    ) -> Option<Vec<u8>> {
+    ) -> Option<(u64, Vec<u8>)> {
+        let policy = self.snapshot(policies);
+        if !policy.enabled {
+            return None;
+        }
         let parsed = parse(packet)?;
         let t = parsed.tuple;
         if t.dst != Ipv4Addr::new(10, 77, 0, 1)
@@ -535,7 +689,8 @@ impl Network {
         {
             return None;
         }
-        let payload = self.private_dns_payload(&source.id, &packet[28..], policies)?;
+        let payload =
+            self.private_dns_payload(&source.id, &packet[28..], policies, policy.revision)?;
         if source.is_revoked() {
             return None;
         }
@@ -544,7 +699,29 @@ impl Network {
             .udp(t.dport, t.sport)
             .write(&mut bytes, &payload)
             .ok()?;
-        Some(bytes)
+        Some((policy.revision, bytes))
+    }
+
+    pub(super) fn with_dns_reply<R>(
+        &self,
+        policies: &Center,
+        revision: u64,
+        member: &Option<MemberStamp>,
+        source: &Account,
+        action: impl FnOnce() -> R,
+    ) -> Option<R> {
+        if self.ha_enabled {
+            if !self.policy_valid(policies, revision) {
+                return None;
+            }
+            return self.with_member(member, source, action);
+        }
+        if self.dynamic {
+            let identity = policies.devices.private_identity("wireguard", source)?;
+            return self.with_identity(policies, revision, &identity, None, action);
+        }
+        self.with_policy(policies, revision, || (!source.is_revoked()).then(action))
+            .flatten()
     }
 
     /// Caller must have already authenticated and validated the canonical
@@ -554,7 +731,12 @@ impl Network {
         canonical_id: &str,
         query_bytes: &[u8],
         policies: &Center,
+        revision: u64,
     ) -> Option<Vec<u8>> {
+        let policy = self.snapshot(policies);
+        if !policy.enabled || policy.revision != revision {
+            return None;
+        }
         use hickory_resolver::proto::{
             op::{Message, MessageType, OpCode, ResponseCode},
             rr::{rdata::A, DNSClass, RData, Record, RecordType},
@@ -608,13 +790,7 @@ impl Network {
         });
         let target = label
             .and_then(|label| policies.devices.private_dns_lookup(label))
-            .filter(|(id, _)| {
-                id == canonical_id
-                    || self
-                        .rules
-                        .iter()
-                        .any(|rule| rule.from == canonical_id && rule.to == *id)
-            });
+            .filter(|(id, _)| id == canonical_id || policy.visible(canonical_id, id));
         let mut response = Message::response(request.metadata.id, request.metadata.op_code);
         response.metadata.authoritative = true;
         response.metadata.recursion_desired = request.metadata.recursion_desired;
@@ -636,7 +812,7 @@ impl Network {
         if payload.len() > 512 {
             return None;
         }
-        Some(payload)
+        self.policy_valid(policies, revision).then_some(payload)
     }
 
     /// Return true for *all* private destinations, including denied, offline,
@@ -652,10 +828,13 @@ impl Network {
         policies: &Center,
         member: &Option<MemberStamp>,
     ) -> bool {
-        if !reserved_destination(packet) {
+        if !reserved_destination(packet)
+            || (self.dynamic && !policies.devices.private_network_reserved())
+        {
             return false;
         }
-        if policies.view().broken {
+        let policy = self.snapshot(policies);
+        if !policy.enabled || policies.view().broken {
             return true;
         }
         let Some(parsed) = parse(packet) else {
@@ -669,12 +848,17 @@ impl Network {
             // The gateway IP is a terminal private namespace, not an ordinary
             // proxy target. DNS replies are handled separately before consume.
             if self.private_bridge_enabled() {
-                self.bridge_response(source, packet, &parsed, policies);
+                self.bridge_response(source, packet, &parsed, policies, policy.revision);
             }
             return true;
         }
         let now = Instant::now();
         let mut state = self.state.lock();
+        // A snapshot fetched before the registry lock may be outdated.
+        // Do not let a stale admission reap newly authorized flow entries.
+        if !self.policy_valid(policies, policy.revision) {
+            return true;
+        }
         let (Some(from), Some(to)) = (state.online.get(&t.src), state.online.get(&t.dst)) else {
             return true;
         };
@@ -698,13 +882,14 @@ impl Network {
             return true;
         }
         let sender = to.sender.clone();
-        let permitted = self.rules.iter().any(|r| {
-            r.from == source.id
-                && r.to == dest_id
-                && (if t.proto == 6 { &r.tcp } else { &r.udp }).contains(&t.dport)
-        });
-        let valid =
-            |f: &Flow, a, b| f.from == a && f.to == b && f.live(t, now) && self.valid_ha(&f.ha);
+        let permitted = policy.allows(&source.id, &dest_id, t.proto, t.dport);
+        let valid = |f: &Flow, a, b| {
+            f.policy_revision == policy.revision
+                && f.from == a
+                && f.to == b
+                && f.live(t, now)
+                && self.valid_ha(&f.ha)
+        };
         let existing_forward = state
             .flows
             .get(&t)
@@ -721,9 +906,11 @@ impl Network {
             return true;
         }
         if !existing_forward && !existing_reverse {
-            state
-                .flows
-                .retain(|key, flow| flow.live(*key, now) && self.valid_ha(&flow.ha));
+            state.flows.retain(|key, flow| {
+                flow.policy_revision == policy.revision
+                    && flow.live(*key, now)
+                    && self.valid_ha(&flow.ha)
+            });
             if state.flows.len() >= MAX_FLOWS
                 || state
                     .flows
@@ -760,6 +947,7 @@ impl Network {
         let sum = checksum(&bytes[..20]);
         bytes[10..12].copy_from_slice(&sum.to_be_bytes());
         let output = Forwarded {
+            policy_revision: policy.revision,
             ha,
             bytes,
             origin: ForwardOrigin::Wireguard {
@@ -769,17 +957,20 @@ impl Network {
                 target_generation: to_generation,
             },
         };
-        let send = || sender.try_send(output).is_ok();
+        let send = || !source.is_revoked() && sender.try_send(output).is_ok();
         #[cfg(target_os = "linux")]
         let queued = if let Some(runtime) = &self.ha {
             ha.as_ref()
                 .and_then(|stamp| runtime.with_send(stamp, send))
                 .unwrap_or(false)
         } else {
-            send()
+            self.with_policy(policies, policy.revision, send)
+                .unwrap_or(false)
         };
         #[cfg(not(target_os = "linux"))]
-        let queued = send();
+        let queued = self
+            .with_policy(policies, policy.revision, send)
+            .unwrap_or(false);
         if queued {
             let key = if existing_reverse { t.reverse() } else { t };
             if parsed.rst {
@@ -795,6 +986,7 @@ impl Network {
                 state.flows.insert(
                     t,
                     Flow {
+                        policy_revision: policy.revision,
                         ha,
                         from: from_generation,
                         to: to_generation,
@@ -818,15 +1010,26 @@ impl Network {
     ) -> Option<R> {
         if dest.is_revoked()
             || policies.view().broken
+            || !self.policy_valid(policies, packet.policy_revision)
             || !self.member_matches_flow(member, &packet.ha)
         {
             return None;
         }
         match &packet.origin {
-            ForwardOrigin::Bridge { port, generation } => (!self.ha_enabled
-                && packet.ha.is_none()
-                && self.bridge_still_allowed(dest, &packet.bytes, *port, *generation, policies))
-            .then(action),
+            ForwardOrigin::Bridge { port, generation } => {
+                if self.ha_enabled || packet.ha.is_some() {
+                    return None;
+                }
+                self.bridge_with_send(
+                    dest,
+                    &packet.bytes,
+                    *port,
+                    *generation,
+                    policies,
+                    packet.policy_revision,
+                    action,
+                )
+            }
             ForwardOrigin::Wireguard {
                 source,
                 source_ip,
@@ -875,7 +1078,20 @@ impl Network {
                 if self.ha_enabled || packet.ha.is_some() {
                     return None;
                 }
-                Some(action())
+                if self.dynamic {
+                    let from = policies.devices.private_identity("wireguard", source)?;
+                    let to = policies.devices.private_identity("wireguard", dest)?;
+                    self.with_identity(policies, packet.policy_revision, &from, Some(&to), action)
+                } else {
+                    self.with_policy(policies, packet.policy_revision, || {
+                        if source.is_revoked() || dest.is_revoked() {
+                            None
+                        } else {
+                            Some(action())
+                        }
+                    })
+                    .flatten()
+                }
             }
         }
     }
@@ -939,6 +1155,163 @@ mod tests {
         assert!(parse(&mapped).is_none());
         mapped[36] = 8;
         assert!(!reserved_destination(&mapped));
+    }
+
+    #[test]
+    fn unreserved_default_disabled_preserves_ordinary_path() {
+        use bifrost_admin::policy::devices::Endpoint;
+        let dir = tempfile::tempdir().unwrap();
+        let id = "00000000-0000-0000-0000-000000000001";
+        let row = serde_json::json!({"protocol":"wireguard","name":"fixture","target":"auto","enabled":true,"secret":"test","feed_secret":null,"address":Ipv4Addr::from(A).to_string()});
+        std::fs::write(
+            dir.path().join("devices.json"),
+            serde_json::to_vec(&serde_json::json!({"revision":1,"rows":{(id):row}})).unwrap(),
+        )
+        .unwrap();
+        let center = Center::open(dir.path());
+        let network = Network::production(None, None).unwrap();
+        network.initialize(&center).unwrap();
+        center.devices.attach(
+            "wireguard",
+            51820,
+            Endpoint::Wireguard {
+                public_key: "test".into(),
+                reserved: vec![],
+                private_network: true,
+            },
+            vec![],
+        );
+        assert!(!center.devices.private_network_reserved());
+        let a = center
+            .devices
+            .accounts("wireguard")
+            .into_iter()
+            .find(|a| a.id == id)
+            .unwrap();
+        let mut packet = Vec::new();
+        PacketBuilder::ipv4(A, B, 64)
+            .udp(1234, 7455)
+            .write(&mut packet, b"ordinary")
+            .unwrap();
+        assert!(!network.consume(&a, &packet, &center));
+        // Runtime capability alone is not permission to reserve midflight.
+        let policy = network.snapshot(&center);
+        let mut proposed = policy.spec();
+        proposed.enabled = true;
+        assert!(center
+            .set_private_network_policy(policy.revision, proposed)
+            .is_err());
+        assert!(!center.devices.private_network_reserved());
+    }
+
+    #[tokio::test]
+    async fn hot_policy_revision_fences_wg_queues_reverse_and_dns() {
+        use bifrost_admin::policy::devices::Endpoint;
+        const A_ID: &str = "00000000-0000-0000-0000-000000000001";
+        const B_ID: &str = "00000000-0000-0000-0000-000000000002";
+        let dir = tempfile::tempdir().unwrap();
+        let row = |ip: [u8; 4]| serde_json::json!({"protocol":"wireguard","name":"fixture","target":"auto","enabled":true,"secret":"test","feed_secret":null,"address":Ipv4Addr::from(ip).to_string()});
+        std::fs::write(
+            dir.path().join("devices.json"),
+            serde_json::to_vec(
+                &serde_json::json!({"revision":1,"rows":{(A_ID):row(A),(B_ID):row(B)}}),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let center = Center::open(dir.path());
+        let acl = serde_json::json!({"rules":[{"from":A_ID,"to":B_ID,"udp":[7455]}]}).to_string();
+        let network = Network::production(Some(&acl), None).unwrap();
+        network.initialize(&center).unwrap();
+        center.devices.attach(
+            "wireguard",
+            51820,
+            Endpoint::Wireguard {
+                public_key: "test".into(),
+                reserved: vec![],
+                private_network: true,
+            },
+            vec![],
+        );
+        let accounts = center.devices.accounts("wireguard");
+        let a = accounts.iter().find(|a| a.id == A_ID).unwrap();
+        let b = accounts.iter().find(|a| a.id == B_ID).unwrap();
+        let (_ar, mut a_rx) = network.register(a).unwrap();
+        let (_br, mut b_rx) = network.register(b).unwrap();
+        let mut packet = Vec::new();
+        PacketBuilder::ipv4(A, B, 64)
+            .udp(1234, 7455)
+            .write(&mut packet, b"old")
+            .unwrap();
+        let mut reverse = Vec::new();
+        PacketBuilder::ipv4(B, A, 64)
+            .udp(7455, 1234)
+            .write(&mut reverse, b"reply")
+            .unwrap();
+        let policy = network.snapshot(&center);
+        let spec = policy.spec();
+        // Actual wire DNS query to the permitted canonical destination.
+        let domain = format!("device-{B_ID}.bifrost.internal");
+        let mut query = vec![0, 1, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0];
+        for label in domain.split('.') {
+            query.push(label.len() as u8);
+            query.extend_from_slice(label.as_bytes());
+        }
+        query.extend_from_slice(&[0, 0, 1, 0, 1]);
+        let response = network
+            .private_dns_payload(A_ID, &query, &center, policy.revision)
+            .unwrap();
+        assert_eq!(&response[6..8], &[0, 1]);
+        assert!(network.consume(a, &packet, &center));
+        let queued = b_rx.try_recv().unwrap();
+        assert_eq!(queued.policy_revision, policy.revision);
+        assert!(network.still_allowed(b, &queued, &center));
+        assert!(network
+            .with_dns_reply(&center, policy.revision, &None, a, || ())
+            .is_some());
+        // Existing reservation is retained even after disabling; no ordinary
+        // proxy fallback, no reverse state or queued reply resurrection.
+        let mut disabled = spec.clone();
+        disabled.enabled = false;
+        let disabled = center
+            .set_private_network_policy(policy.revision, disabled)
+            .unwrap();
+        assert!(!network.still_allowed(b, &queued, &center));
+        assert!(network
+            .private_dns_payload(A_ID, &query, &center, policy.revision)
+            .is_none());
+
+        assert!(network
+            .with_dns_reply(&center, policy.revision, &None, a, || panic!(
+                "stale DNS response"
+            ))
+            .is_none());
+        assert!(network.consume(a, &packet, &center));
+        assert!(b_rx.try_recv().is_err());
+        assert!(center.devices.private_network_reserved());
+        let current = center
+            .set_private_network_policy(disabled.revision, spec)
+            .unwrap();
+        assert!(current.revision > policy.revision);
+        assert!(network.consume(b, &reverse, &center));
+        assert!(a_rx.try_recv().is_err());
+        assert!(!network.still_allowed(b, &queued, &center));
+        assert!(network.consume(a, &packet, &center));
+        let fresh = b_rx.try_recv().unwrap();
+        assert_eq!(fresh.policy_revision, current.revision);
+        assert!(network.still_allowed(b, &fresh, &center));
+        assert!(network.consume(b, &reverse, &center));
+        assert!(a_rx.try_recv().is_ok());
+        assert!(network
+            .with_dns_reply(&center, current.revision, &None, a, || ())
+            .is_some());
+        // Exact revision watch cancels transports already blocked on I/O.
+        tokio::time::timeout(
+            Duration::from_millis(100),
+            network.policy_revoked(&center, policy.revision),
+        )
+        .await
+        .unwrap();
     }
 
     #[test]

@@ -57,6 +57,7 @@ impl BridgeContext {
 
     pub(crate) fn permitted(&self) -> bool {
         self.network.private_bridge_enabled()
+            && self.network.snapshot(&self.policies).enabled
             && !self.policies.view().broken
             && self
                 .policies
@@ -70,8 +71,8 @@ impl BridgeContext {
 
     /// Resolve only the reserved private namespace. An arbitrary public
     /// hostname is never resolved by this code.
-    fn destination(&self, address: &Address) -> io::Result<SocketAddrV4> {
-        if !self.permitted() {
+    fn destination(&self, address: &Address, revision: u64) -> io::Result<SocketAddrV4> {
+        if !self.permitted() || !self.network.policy_valid(&self.policies, revision) {
             return Err(ErrorKind::PermissionDenied.into());
         }
         let ip = match address {
@@ -102,12 +103,14 @@ impl BridgeContext {
     }
 
     pub(crate) async fn connect_tcp(&self, destination: &Address) -> io::Result<BridgeTcp> {
-        let destination = self.destination(destination)?;
-        let (registration, incoming) = self.network.open_bridge(
+        let revision = self.network.snapshot(&self.policies).revision;
+        let destination = self.destination(destination, revision)?;
+        let (registration, incoming) = self.network.open_bridge_at(
             self.policies.clone(),
             &self.identity,
             destination,
             BridgeProtocol::Tcp,
+            revision,
         )?;
         let tuple = BridgeTuple::new(registration.source_port(), registration.destination())?;
         let (outgoing, packets_out) = mpsc::channel::<Vec<u8>>(PACKETS);
@@ -118,6 +121,7 @@ impl BridgeContext {
         let permit = registration.clone();
         let application_permit = BridgePermit {
             context: self.clone(),
+            revision,
             registration: Some(registration.clone()),
             _dns: None,
         };
@@ -150,13 +154,14 @@ impl BridgeContext {
     }
 
     pub(crate) fn open_udp(&self, destination: &Address) -> io::Result<BridgeDatagram> {
-        let destination = self.destination(destination)?;
+        let revision = self.network.snapshot(&self.policies).revision;
+        let destination = self.destination(destination, revision)?;
         let (input, app_input) = mpsc::channel::<Vec<u8>>(PACKETS);
         let (app_output, output) = mpsc::channel::<Vec<u8>>(PACKETS);
         if *destination.ip() == GATEWAY && destination.port() == 53 {
             let lease = self
                 .network
-                .open_dns_association(self.identity.device_id())
+                .open_dns_association_at(self.identity.device_id(), &self.policies, revision)
                 .ok_or(ErrorKind::WouldBlock)?;
             let context = self.clone();
             let mut app_input = app_input;
@@ -164,20 +169,26 @@ impl BridgeContext {
                 loop {
                     let payload = tokio::select! {
                         _ = context.identity.revoked() => break,
+                        _ = context.network.policy_revoked(&context.policies,revision)=>break,
                         result = tokio::time::timeout(UDP_IDLE, app_input.recv()) => match result {
                             Ok(Some(payload)) => payload,
                             _ => break,
                         },
                     };
-                    if !context.permitted() {
+                    if !context.permitted()
+                        || !context.network.policy_valid(&context.policies, revision)
+                    {
                         break;
                     }
                     if let Some(response) = context.network.private_dns_payload(
                         context.identity.device_id(),
                         &payload,
                         &context.policies,
+                        revision,
                     ) {
-                        match context.policies.with_private_identity_delivery(
+                        match context.network.with_identity(
+                            &context.policies,
+                            revision,
                             &context.identity,
                             None,
                             || app_output.try_send(response),
@@ -195,16 +206,18 @@ impl BridgeContext {
                 task,
                 permit: BridgePermit {
                     context: self.clone(),
+                    revision,
                     registration: None,
                     _dns: Some(lease),
                 },
             });
         }
-        let (registration, incoming) = self.network.open_bridge(
+        let (registration, incoming) = self.network.open_bridge_at(
             self.policies.clone(),
             &self.identity,
             destination,
             BridgeProtocol::Udp,
+            revision,
         )?;
         let tuple = BridgeTuple::new(registration.source_port(), registration.destination())?;
         let (outgoing, packets_out) = mpsc::channel::<Vec<u8>>(PACKETS);
@@ -213,6 +226,7 @@ impl BridgeContext {
         let permit = registration.clone();
         let application_permit = BridgePermit {
             context: self.clone(),
+            revision,
             registration: Some(registration.clone()),
             _dns: None,
         };
@@ -259,12 +273,17 @@ async fn pump(
 #[derive(Clone)]
 pub(crate) struct BridgePermit {
     context: BridgeContext,
+    revision: u64,
     registration: Option<Arc<BridgeRegistration>>,
     _dns: Option<Arc<super::private_network::DnsLease>>,
 }
 impl BridgePermit {
     pub(crate) fn permitted(&self) -> bool {
         self.context.permitted()
+            && self
+                .context
+                .network
+                .policy_valid(&self.context.policies, self.revision)
             && self
                 .registration
                 .as_ref()
@@ -275,7 +294,9 @@ impl BridgePermit {
     pub(crate) fn with_delivery<R>(&self, action: impl FnOnce() -> R) -> Option<R> {
         match &self.registration {
             Some(registration) => registration.with_delivery(action),
-            None => self.context.policies.with_private_identity_delivery(
+            None => self.context.network.with_identity(
+                &self.context.policies,
+                self.revision,
                 &self.context.identity,
                 None,
                 action,
@@ -286,7 +307,12 @@ impl BridgePermit {
     pub(crate) async fn revoked(&self) {
         match &self.registration {
             Some(registration) => registration.revoked().await,
-            None => self.context.revoked().await,
+            None => {
+                tokio::select! {
+                    _=self.context.revoked()=>(),
+                    _=self.context.network.policy_revoked(&self.context.policies,self.revision)=>(),
+                }
+            }
         }
     }
 }
@@ -305,14 +331,10 @@ impl AsyncRead for BridgeTcp {
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
-        if !self.permit.permitted() {
-            return Poll::Ready(Err(ErrorKind::PermissionDenied.into()));
-        }
-        let result = Pin::new(&mut self.inner).poll_read(cx, buf);
-        if !self.permit.permitted() {
-            return Poll::Ready(Err(ErrorKind::PermissionDenied.into()));
-        }
-        result
+        let this = &mut *self;
+        this.permit
+            .with_delivery(|| Pin::new(&mut this.inner).poll_read(cx, buf))
+            .unwrap_or(Poll::Ready(Err(ErrorKind::PermissionDenied.into())))
     }
 }
 impl AsyncWrite for BridgeTcp {
@@ -321,16 +343,16 @@ impl AsyncWrite for BridgeTcp {
         cx: &mut Context<'_>,
         bytes: &[u8],
     ) -> Poll<io::Result<usize>> {
-        if !self.permit.permitted() {
-            return Poll::Ready(Err(ErrorKind::PermissionDenied.into()));
-        }
-        Pin::new(&mut self.inner).poll_write(cx, bytes)
+        let this = &mut *self;
+        this.permit
+            .with_delivery(|| Pin::new(&mut this.inner).poll_write(cx, bytes))
+            .unwrap_or(Poll::Ready(Err(ErrorKind::PermissionDenied.into())))
     }
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        if !self.permit.permitted() {
-            return Poll::Ready(Err(ErrorKind::PermissionDenied.into()));
-        }
-        Pin::new(&mut self.inner).poll_flush(cx)
+        let this = &mut *self;
+        this.permit
+            .with_delivery(|| Pin::new(&mut this.inner).poll_flush(cx))
+            .unwrap_or(Poll::Ready(Err(ErrorKind::PermissionDenied.into())))
     }
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         Pin::new(&mut self.inner).poll_shutdown(cx)
@@ -350,7 +372,11 @@ impl BridgeDatagram {
         } else {
             512
         };
-        payload.len() <= limit && self.permitted() && self.input.try_send(payload).is_ok()
+        payload.len() <= limit
+            && self
+                .permit
+                .with_delivery(|| self.input.try_send(payload).is_ok())
+                .unwrap_or(false)
     }
     pub(crate) fn permitted(&self) -> bool {
         self.permit.permitted()
@@ -359,14 +385,9 @@ impl BridgeDatagram {
         self.permit.clone()
     }
     pub(crate) fn poll_recv(&mut self, cx: &mut Context<'_>) -> Poll<Option<Vec<u8>>> {
-        if !self.permitted() {
-            return Poll::Ready(None);
-        }
-        let packet = self.output.poll_recv(cx);
-        if !self.permitted() {
-            return Poll::Ready(None);
-        }
-        packet
+        self.permit
+            .with_delivery(|| self.output.poll_recv(cx))
+            .unwrap_or(Poll::Ready(None))
     }
     pub(crate) async fn recv(&mut self) -> Option<Vec<u8>> {
         std::future::poll_fn(|cx| self.poll_recv(cx)).await

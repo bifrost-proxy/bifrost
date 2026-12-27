@@ -209,3 +209,43 @@ export function profileFile(profile: Profile, format: "bpf" | "json") {
         type: "application/octet-stream",
       });
 }
+
+export interface PrivateNetworkRule {
+  from: string;
+  to: string;
+  tcp: number[];
+  udp: number[];
+}
+
+export interface PrivateNetworkGroup {
+  id: string;
+  members: string[];
+  mutual: boolean;
+  tcp: number[];
+  udp: number[];
+}
+
+export interface PrivateNetworkPolicy {
+  enabled: boolean;
+  rules: PrivateNetworkRule[];
+  groups: PrivateNetworkGroup[];
+}
+
+export interface PrivateNetworkSnapshot extends PrivateNetworkPolicy {
+  revision: number;
+  supported: boolean;
+  hot_update: boolean;
+  initialization_required: boolean;
+  effective: boolean;
+  reserved: boolean;
+  ha_mode: boolean;
+  listener_available: boolean;
+}
+
+const privateNetworkPath = "/policy/private-network";
+export const loadPrivateNetwork = () =>
+  get<PrivateNetworkSnapshot>(privateNetworkPath);
+export const applyPrivateNetwork = (
+  revision: number,
+  policy: PrivateNetworkPolicy,
+) => post<PrivateNetworkSnapshot>(privateNetworkPath, { revision, ...policy });

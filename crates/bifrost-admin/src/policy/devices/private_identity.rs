@@ -213,7 +213,7 @@ impl Devices {
 }
 
 impl State {
-    fn validate_identity(&self, identity: &PrivateIdentity) -> bool {
+    pub(super) fn validate_identity(&self, identity: &PrivateIdentity) -> bool {
         if identity.is_revoked() {
             return false;
         }

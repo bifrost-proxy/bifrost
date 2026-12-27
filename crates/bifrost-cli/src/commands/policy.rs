@@ -1,9 +1,10 @@
 use super::port::PortApiClient;
-use crate::cli::PolicyCommands;
+use crate::cli::{PolicyCommands, PrivateNetworkCommands};
 use bifrost_core::{BifrostError, Result};
 use serde_json::{json, Value};
 use std::path::Path;
 const API: &str = "/_bifrost/api/policy";
+const PRIVATE_API: &str = "/_bifrost/api/policy/private-network";
 fn read(path: &Path) -> Result<Value> {
     serde_json::from_slice(&std::fs::read(path)?).map_err(|e| BifrostError::Config(e.to_string()))
 }
@@ -29,11 +30,56 @@ fn update(mut doc: Value, kind: &str, entry: Value) -> Result<Value> {
     }
     Ok(doc)
 }
+fn private_network_body(revision: u64, policy: &Value, enabled: Option<bool>) -> Result<Value> {
+    let enabled = enabled
+        .or_else(|| policy["enabled"].as_bool())
+        .ok_or_else(|| {
+            BifrostError::Config("Private network policy needs an enabled boolean".into())
+        })?;
+    let rules = policy
+        .get("rules")
+        .filter(|value| value.is_array())
+        .ok_or_else(|| BifrostError::Config("Private network policy needs a rules array".into()))?;
+    let groups = policy
+        .get("groups")
+        .filter(|value| value.is_array())
+        .ok_or_else(|| {
+            BifrostError::Config("Private network policy needs a groups array".into())
+        })?;
+    Ok(json!({"revision": revision, "enabled": enabled, "rules": rules, "groups": groups}))
+}
+
+fn private_network_run(client: &PortApiClient, action: PrivateNetworkCommands) -> Result<Value> {
+    match action {
+        PrivateNetworkCommands::Show => client.get_json(PRIVATE_API),
+        PrivateNetworkCommands::Apply { file, revision } => client.post_json(
+            PRIVATE_API,
+            &private_network_body(revision, &read(&file)?, None)?,
+        ),
+        PrivateNetworkCommands::Enable { revision }
+        | PrivateNetworkCommands::Disable { revision } => {
+            let enabled = matches!(action, PrivateNetworkCommands::Enable { .. });
+            let current: Value = client.get_json(PRIVATE_API)?;
+            if current["revision"].as_u64() != Some(revision) {
+                return Err(BifrostError::Config(
+                    "Private network policy changed; read the latest revision before updating"
+                        .into(),
+                ));
+            }
+            client.post_json(
+                PRIVATE_API,
+                &private_network_body(revision, &current, Some(enabled))?,
+            )
+        }
+    }
+}
+
 pub fn run(action: PolicyCommands, port: u16) -> Result<()> {
     let client = PortApiClient::new(port);
     let current = || client.get_json::<Value>(API);
     let send = |body: Value| client.post_json::<_, Value>(API, &body);
     let response = match action {
+        PolicyCommands::PrivateNetwork { action } => private_network_run(&client, action)?,
         PolicyCommands::Stats => client.get_json("/_bifrost/api/policy/stats")?,
         PolicyCommands::Show => current()?,
         PolicyCommands::History => {
@@ -78,6 +124,24 @@ pub fn run(action: PolicyCommands, port: u16) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn private_network_replacement_retains_rules_and_group_membership() {
+        let current = json!({"revision": 7, "enabled": true, "rules": [{"from":"a","to":"b","tcp":[443],"udp":[]}], "groups":[{"id":"home","members":["a","b"],"mutual":false,"tcp":[],"udp":[]}], "ha_mode":false});
+        let disabled = private_network_body(7, &current, Some(false)).unwrap();
+        assert_eq!(disabled["revision"], 7);
+        assert_eq!(disabled["enabled"], false);
+        assert_eq!(disabled["rules"], current["rules"]);
+        assert_eq!(disabled["groups"], current["groups"]);
+        assert!(disabled.get("ha_mode").is_none());
+        assert_eq!(
+            private_network_body(7, &current, None).unwrap()["enabled"],
+            true
+        );
+        assert!(private_network_body(7, &json!({}), None).is_err());
+        assert!(private_network_body(7, &json!({"enabled":true}), None).is_err());
+        assert!(private_network_body(7, &json!({"enabled":true,"rules":[]}), None).is_err());
+    }
+
     #[test]
     fn named_updates_do_not_replace_other_protocols() {
         let doc = json!({"bindings":[{"protocol":"ss","user":"phone"}],"nodes":[],"routes":[{"set":"x","group":"a"}]});

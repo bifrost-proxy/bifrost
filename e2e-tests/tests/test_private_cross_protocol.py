@@ -17,6 +17,8 @@ import subprocess
 import tempfile
 import time
 import uuid
+import urllib.error
+import urllib.request
 
 from test_policy_devices import api, listeners, verify_file
 from test_sing_box_encrypted import (
@@ -53,7 +55,7 @@ def address_bytes(host, port):
     return address + port.to_bytes(2, "big")
 
 
-def private_probe(socks, destination, echo, udp=False, reject=False):
+def private_probe(socks, destination, echo, udp=False, reject=False, resolved_ip=B_IP, revoke=None):
     """Require exact round trip at real target; denied requests must not arrive."""
     port, target_tcp, target_udp = echo
     target = target_udp if udp else target_tcp
@@ -94,9 +96,18 @@ def private_probe(socks, destination, echo, udp=False, reject=False):
             # SOCKS can return the original DNS name or its resolved address.
             reply = client.recv(4096)
             assert reply in (bytes(3) + address + payload,
-                             bytes(3) + address_bytes(B_IP, port) + payload), (
+                             bytes(3) + address_bytes(resolved_ip, port) + payload), (
                 "UDP reply address, port or payload mismatch"
             )
+            if revoke is not None:
+                revoke()
+                # Reuse the same association and live flow after the server's
+                # publication ACK; a new payload must never reach the device.
+                try:
+                    client.sendto(bytes(3) + address + b"post-revoke", (HOST, int.from_bytes(bound[4:], "big")))
+                except OSError:
+                    pass  # The proxy may have already closed the association.
+                assert not select.select([target], [], [], 2)[0], "revoked live UDP association delivered data"
         else:
             peer, _ = target.accept()
             with peer:
@@ -104,6 +115,19 @@ def private_probe(socks, destination, echo, udp=False, reject=False):
                 assert read_exact(peer, len(payload)) == payload, "TCP request payload mismatch"
                 peer.sendall(payload)
                 assert read_exact(control, len(payload)) == payload, "TCP reply payload mismatch"
+                if revoke is not None:
+                    revoke()
+                    try:
+                        control.sendall(b"post-revoke")
+                    except OSError:
+                        pass  # A closed client connection is acceptable.
+                    ready = select.select([peer], [], [], 2)[0]
+                    if ready:
+                        try:
+                            after = peer.recv(4096)
+                        except ConnectionResetError:
+                            after = b""
+                        assert after == b"", "revoked live TCP connection delivered data"
 
 
 @contextmanager
@@ -162,7 +186,7 @@ def source_record(protocol, name, key, address=None):
                 feed_secret=secrets.token_hex(32) if address else None)
 
 
-def seed(folder, sb, allowed_port):
+def seed(folder, sb, allowed_port, reverse_port):
     env = listeners(sb)
     server, bootstrap, a, b = pair(sb), pair(sb), pair(sb), pair(sb)
     env.update(BIFROST_WIREGUARD_PRIVATE_KEY=server[0],
@@ -184,7 +208,10 @@ def seed(folder, sb, allowed_port):
                             private_bindings={identity: a_id for identity in ids.values()},
                             private_namespace_reserved=True))
     env["BIFROST_WIREGUARD_PRIVATE_NETWORK_ACL"] = json.dumps({
-        "rules": [{"from": a_id, "to": b_id, "tcp": [allowed_port], "udp": [allowed_port]}],
+        "rules": [
+            {"from": a_id, "to": b_id, "tcp": [allowed_port], "udp": [allowed_port]},
+            {"from": b_id, "to": a_id, "tcp": [reverse_port], "udp": [reverse_port]},
+        ],
     })
     receiver = {
         "type": "wireguard", "tag": "private-peer", "system": False,
@@ -270,23 +297,162 @@ def test_proxy(folder, sb, admin, protocol, identity, canonical, destination, al
     print("PASS", protocol, "official client, private IP/DNS TCP/UDP, ACL, unbind, rotate, public relay", flush=True)
 
 
+def private_policy_api(admin, change=None, conflict=False):
+    url = f"http://{HOST}:{admin}/_bifrost/api/policy/private-network"
+    data = None if change is None else json.dumps(change).encode()
+    req = urllib.request.Request(url, data, {"Content-Type": "application/json"})
+    try:
+        with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(req, timeout=8) as response:
+            assert not conflict, "stale revision unexpectedly applied"
+            assert response.headers["Cache-Control"] == "no-store"
+            return json.load(response)
+    except urllib.error.HTTPError as error:
+        if not conflict:
+            raise
+        assert error.code == 409, f"expected revision conflict, got {error.code}"
+        return None
+
+
+def set_private_enabled(admin, enabled):
+    before = private_policy_api(admin)
+    assert before["hot_update"] and before["listener_available"] and before["reserved"]
+    change = {key: before[key] for key in ("revision", "rules", "groups")}
+    change["enabled"] = enabled
+    result = private_policy_api(admin, change)
+    assert result["revision"] == before["revision"] + 1
+    assert result["enabled"] is enabled and result["effective"] is enabled
+    assert result["rules"] == before["rules"] and result["groups"] == before["groups"]
+    # A writer operating on a stale version cannot undo an acknowledged update.
+    private_policy_api(admin, dict(change, enabled=not enabled), conflict=True)
+    assert private_policy_api(admin)["revision"] == result["revision"]
+
+
+def test_mixed(folder, sb, admin, protocol, identity, canonical, receiver_id,
+               remote_socks, allowed, denied, reverse, reverse_denied):
+    """Real official single profile, both directions; no proxy-only receive claim."""
+    def change(action, **args):
+        return api(admin, action, revision=api(admin)["revision"], **args)
+
+    path = folder / f"mixed-{protocol}.json"
+    socks = free_port()
+    destination = f"device-{receiver_id}.bifrost.internal"
+    origin = f"device-{canonical}.bifrost.internal"
+
+    def exported():
+        bundle = change("export_mixed", id=identity, private_id=canonical, host=HOST)
+        verify_file(bundle)
+        cfg = bundle["config"]
+        endpoint, = cfg["endpoints"]
+        assert endpoint["tag"] == "private-network"
+        assert endpoint["address"] == [A_IP + "/32"]
+        assert endpoint["system"] is False
+        assert endpoint["peers"][0]["allowed_ips"] == ["10.77.0.0/24"]
+        assert cfg["dns"]["rules"][0]["server"] == "private-dns"
+        assert any(d["tag"] == "private-dns" and d["detour"] == "private-network"
+                   for d in cfg["dns"]["servers"])
+        assert cfg["route"]["rules"][1]["ip_cidr"] == ["10.77.0.0/24"]
+        assert cfg["route"]["rules"][1]["outbound"] == "private-network"
+        assert any(out["tag"] == "gateway" for out in cfg["outbounds"])
+        # Check the actual export before adapting the OS TUN for CI.
+        write_config(path, cfg)
+        check_config(sb, path)
+        cfg["inbounds"] = [dict(type="socks", listen=HOST, listen_port=socks)]
+        cfg["route"].update(auto_detect_interface=False, final="gateway")
+        # Incoming WG traffic for the endpoint itself is rewritten to loopback by
+        # sing-box 1.14.11. Expose only our two isolated echo fixtures, including
+        # the denied port so receiver filtering cannot conceal a server ACL bug.
+        cfg["route"]["rules"][:0] = [
+            {"inbound": ["private-network"], "source_ip_cidr": [B_IP + "/32"],
+             "ip_cidr": [HOST + "/32"], "port": [reverse[0], reverse_denied[0]],
+             "action": "route", "outbound": "DIRECT"},
+            {"inbound": ["private-network"], "action": "reject"},
+        ]
+        # Keep original private DNS/resolution/rule feed. Ensure both synthetic
+        # public echo addresses go through the selected encrypted internet gateway.
+        cfg["route"]["rules"].insert(5, {
+            "ip_cidr": [HOST + "/32", "192.0.2.33/32"],
+            "action": "route", "outbound": "gateway",
+        })
+        del cfg["experimental"]
+        write_config(path, cfg)
+        check_config(sb, path)
+        return [sb, "run", "-c", path]
+
+    def public_checks():
+        for udp in (False, True):
+            public = HOST if udp and protocol in ("ss", "trojan") else "192.0.2.33"
+            probe(socks, udp, False, "IPv4", False, ipv4_target=public)
+
+    def private_checks():
+        for udp in (False, True):
+            private_probe(socks, B_IP, allowed, udp)
+            private_probe(socks, destination, allowed, udp)
+            online(admin, canonical)
+            private_probe(remote_socks, A_IP, reverse, udp, resolved_ip=A_IP)
+            private_probe(remote_socks, origin, reverse, udp, resolved_ip=A_IP)
+            private_probe(remote_socks, A_IP, reverse_denied, udp, reject=True, resolved_ip=A_IP)
+            private_probe(socks, B_IP, denied, udp, reject=True)
+
+    command = exported()
+    with diagnosed(f"mixed {protocol} client", running_profile(folder, command, socks, protocol)):
+        public_checks()
+        private_checks()
+        # Actual admin policy publication on live mixed clients, not process
+        # restart or credential rotation. Exercise the current TCP tuple and
+        # fresh reverse/forward attempts, then re-enable and prove recovery.
+        private_probe(socks, B_IP, allowed, revoke=lambda: set_private_enabled(admin, False))
+        for udp in (False, True):
+            private_probe(socks, B_IP, allowed, udp, reject=True)
+            private_probe(remote_socks, A_IP, reverse, udp, reject=True, resolved_ip=A_IP)
+        public_checks()
+        set_private_enabled(admin, True)
+        private_checks()
+        private_probe(remote_socks, A_IP, reverse, udp=True, resolved_ip=A_IP,
+                      revoke=lambda: set_private_enabled(admin, False))
+        public_checks()
+        set_private_enabled(admin, True)
+        private_checks()
+        change("rotate", id=canonical)
+        # Independent WireGuard credential revocation must fence old mixed
+        # private paths in both directions while the still-valid encrypted
+        # proxy credential retains its public egress. No new probes retried.
+        for udp in (False, True):
+            private_probe(socks, B_IP, allowed, udp, reject=True)
+            private_probe(remote_socks, A_IP, reverse, udp, reject=True, resolved_ip=A_IP)
+        public_checks()
+    command = exported()
+    with diagnosed(f"mixed {protocol} rotated client", running_profile(folder, command, socks, protocol)):
+        public_checks()
+        private_checks()
+    print("PASS", protocol, "official mixed profile, bidirectional private TCP/UDP, DNS, live policy revoke/re-enable, WG rotation and public egress", flush=True)
+
+
 def run(folder, binary, sb):
     with ExitStack() as stack:
         allowed, denied = make_echo(stack), make_echo(stack)
-        env, canonical, receiver_id, identities, receiver = seed(folder, sb, allowed[0])
+        reverse, reverse_denied = make_echo(stack), make_echo(stack)
+        env, canonical, receiver_id, identities, receiver = seed(folder, sb, allowed[0], reverse[0])
         admin, socks = free_port(), free_port()
         # Include a host rewrite for the reserved address to make ACL-denial
         # fallback detectable even if normal operating-system routing cannot
         # reach the synthetic 10.77.0.4 network.
         rules = folder / "rules.txt"
         rules.write_text((ROOT / "e2e-tests/rules/udp_tunnels/loopback.txt").read_text()
-                         + f"\n{B_IP} host://{HOST}\n")
-        stack.enter_context(diagnosed("Bifrost gateway", bifrost(folder, binary, admin, "--rules-file", str(rules), log_level="debug", **env)))
+                         + f"\n{B_IP} host://{HOST}\n{A_IP} host://{HOST}\n")
+        gateway = stack.enter_context(ExitStack())
+        gateway.enter_context(diagnosed("Bifrost gateway", bifrost(folder, binary, admin, "--rules-file", str(rules), log_level="debug", **env)))
         assert len(api(admin)["listeners"]) == 5
         target = {
             "inbounds": [dict(type="socks", listen=HOST, listen_port=socks)],
             "endpoints": [receiver],
             "outbounds": [{"type": "direct", "tag": "echo"}],
+            "dns": {
+                "servers": [{"type": "udp", "tag": "private-dns", "server": "10.77.0.1",
+                             "server_port": 53, "detour": "private-peer"}],
+                "rules": [{"domain_suffix": ["bifrost.internal"], "action": "route",
+                           "server": "private-dns", "disable_cache": True}],
+                "strategy": "ipv4_only",
+            },
             "route": {
                 # The deliberately denied fixture port is also reachable by
                 # the receiver itself, ensuring its filter cannot hide a
@@ -296,10 +462,13 @@ def run(folder, binary, sb):
                     # and NewPacketConnectionEx map the endpoint's own IP to
                     # loopback *before* running routing rules. Match the
                     # actual routed address and exact synthetic gateway.
-                    {"inbound": ["private-peer"], "source_ip_cidr": ["10.77.0.1/32"],
+                    {"inbound": ["private-peer"], "source_ip_cidr": ["10.77.0.1/32", A_IP + "/32"],
                      "ip_cidr": [HOST + "/32"], "port": [allowed[0], denied[0]],
                      "action": "route", "outbound": "echo"},
                     {"inbound": ["private-peer"], "action": "reject"},
+                    {"domain_suffix": ["bifrost.internal"], "action": "resolve", "server": "private-dns"},
+                    {"ip_cidr": ["10.77.0.0/24"], "action": "route", "outbound": "private-peer"},
+                    {"domain_suffix": ["bifrost.internal"], "action": "reject"},
                 ],
                 "final": "private-peer",
             },
@@ -307,7 +476,8 @@ def run(folder, binary, sb):
         config = folder / "receiver.json"
         write_config(config, target)
         check_config(sb, config)
-        stack.enter_context(diagnosed("WireGuard receiver", running(folder, [sb, "run", "-c", config], socks)))
+        receiver_process = stack.enter_context(ExitStack())
+        receiver_process.enter_context(diagnosed("WireGuard receiver", running(folder, [sb, "run", "-c", config], socks)))
         # Establish the real target's authenticated transport with a known
         # public echo before sending any bridge traffic.
         probe(socks, False, False, "IPv4", False, ipv4_target="192.0.2.33")
@@ -315,6 +485,29 @@ def run(folder, binary, sb):
         for protocol, identity in identities.items():
             test_proxy(folder, sb, admin, protocol, identity, canonical,
                        f"device-{receiver_id}.bifrost.internal", allowed, denied)
+        for protocol, identity in identities.items():
+            test_mixed(folder, sb, admin, protocol, identity, canonical, receiver_id,
+                       socks, allowed, denied, reverse, reverse_denied)
+        # Stop the isolated processes, restart with the original startup ACL
+        # still present, and prove it cannot silently re-enable saved policy.
+        set_private_enabled(admin, False)
+        saved = private_policy_api(admin)
+        receiver_process.close()
+        gateway.close()
+        gateway.enter_context(diagnosed("Bifrost restart", bifrost(folder, binary, admin, "--rules-file", str(rules), log_level="debug", **env)))
+        deadline = time.monotonic() + 10
+        while True:
+            restarted = private_policy_api(admin)
+            if restarted["hot_update"] and restarted["listener_available"]:
+                break
+            assert time.monotonic() < deadline, "private listener not ready after restart"
+            time.sleep(0.1)
+        assert restarted["revision"] == saved["revision"]
+        assert not restarted["enabled"] and not restarted["effective"] and restarted["reserved"]
+        assert restarted["rules"] == saved["rules"] and restarted["groups"] == saved["groups"]
+        receiver_process.enter_context(diagnosed("WireGuard receiver after restart", running(folder, [sb, "run", "-c", config], socks)))
+        probe(socks, False, False, "IPv4", False, ipv4_target="192.0.2.33")
+        print("PASS private policy disabled state and revision survive gateway restart, startup seed cannot override, public route works", flush=True)
 
 
 if __name__ == "__main__":

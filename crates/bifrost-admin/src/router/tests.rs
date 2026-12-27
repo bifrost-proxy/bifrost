@@ -1181,6 +1181,30 @@ async fn test_policy_devices_allows_authenticated_remote_and_https_admin_only() 
     .await;
     assert!(bad_ct.starts_with("HTTP/1.1 403"), "{bad_ct}");
 
+    // The private policy management route uses the same restricted auth/origin
+    // boundary; it must never regain generic wildcard CORS.
+    for (auth, origin, expected) in [
+        ("", "", "HTTP/1.1 401"),
+        ("bearer", "https://43.160.209.254", "HTTP/1.1 200"),
+        ("bearer", "https://evil.example", "HTTP/1.1 403"),
+    ] {
+        let auth = if auth.is_empty() {
+            String::new()
+        } else {
+            format!("Authorization: Bearer {token}\r\n")
+        };
+        let origin = if origin.is_empty() {
+            String::new()
+        } else {
+            format!("Origin: {origin}\r\n")
+        };
+        let response = send(format!("GET /_bifrost/api/policy/private-network HTTP/1.1\r\nHost: 43.160.209.254\r\n{auth}{origin}Connection: close\r\n\r\n"), remote, false).await;
+        assert!(response.starts_with(expected), "{response}");
+        assert!(!response
+            .to_ascii_lowercase()
+            .contains("access-control-allow-origin"));
+    }
+
     // Dedicated AdminHttps transport in HttpsOnly mode also supports /api/policy/devices.
     db.enable_remote_access(true).unwrap();
     let https_get = send(
@@ -1208,4 +1232,84 @@ async fn test_policy_devices_allows_authenticated_remote_and_https_admin_only() 
         https_post.contains("Unknown device"),
         "expected devices handler to execute after auth/origin checks: {https_post}"
     );
+}
+
+#[tokio::test]
+async fn private_network_policy_route_cas_and_local_cors() {
+    use crate::test_support::TestAdminState;
+    use hyper::server::conn::http1;
+    use hyper::service::service_fn;
+    use hyper_util::rt::TokioIo;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let harness = TestAdminState::builder().build();
+    let state = harness.state();
+    state
+        .policies
+        .seed_private_network_policy(
+            Some(crate::policy::devices::PrivateNetworkPolicySpec::default()),
+            false,
+        )
+        .unwrap();
+    state.policies.devices.set_private_policy_runtime(true);
+    state.policies.devices.attach(
+        "wireguard",
+        51820,
+        crate::policy::devices::Endpoint::Wireguard {
+            public_key: "fixture".into(),
+            reserved: vec![],
+            private_network: true,
+        },
+        vec![],
+    );
+    let send = |request: String| {
+        let state = state.clone();
+        async move {
+            let (mut client, server) = tokio::io::duplex(16384);
+            let service = service_fn(move |req: Request<Incoming>| {
+                let state = state.clone();
+                async move {
+                    Ok::<_, hyper::Error>(
+                        AdminRouter::handle(req, state, None, Some(loopback_peer().unwrap())).await,
+                    )
+                }
+            });
+            let response = async {
+                client.write_all(request.as_bytes()).await.unwrap();
+                let mut response = String::new();
+                client.read_to_string(&mut response).await.unwrap();
+                response
+            };
+            let (served, response) = tokio::join!(
+                http1::Builder::new().serve_connection(TokioIo::new(server), service),
+                response
+            );
+            served.unwrap();
+            response
+        }
+    };
+    let get=send("GET /_bifrost/api/policy/private-network HTTP/1.1\r\nHost: 127.0.0.1:9900\r\nOrigin: tauri://localhost\r\nConnection: close\r\n\r\n".into()).await;
+    assert!(get.starts_with("HTTP/1.1 200"), "{get}");
+    assert!(get.to_ascii_lowercase().contains("cache-control: no-store"));
+    assert!(get
+        .to_ascii_lowercase()
+        .contains("access-control-allow-origin: tauri://localhost"));
+    assert!(get.contains("\"enabled\":false"));
+    let body = r#"{"revision":1,"enabled":true,"rules":[],"groups":[]}"#;
+    let post = |origin: &str| {
+        format!("POST /_bifrost/api/policy/private-network HTTP/1.1\r\nHost: 127.0.0.1:9900\r\nOrigin: {origin}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len())
+    };
+    let forbidden = send(post("https://evil.example")).await;
+    assert!(forbidden.starts_with("HTTP/1.1 403"), "{forbidden}");
+    let enabled = send(post("tauri://localhost")).await;
+    assert!(enabled.starts_with("HTTP/1.1 200"), "{enabled}");
+    assert!(enabled.contains("\"revision\":2"));
+    assert!(enabled.contains("\"effective\":true"));
+    let conflict = send(post("tauri://localhost")).await;
+    assert!(conflict.starts_with("HTTP/1.1 409"), "{conflict}");
+    state.policies.devices.detach("wireguard");
+    let unavailable=send("GET /_bifrost/api/policy/private-network HTTP/1.1\r\nHost: 127.0.0.1:9900\r\nConnection: close\r\n\r\n".into()).await;
+    assert!(unavailable.starts_with("HTTP/1.1 200"), "{unavailable}");
+    assert!(unavailable.contains("\"effective\":false"));
+    assert!(unavailable.contains("\"reserved\":true"));
 }

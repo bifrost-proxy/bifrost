@@ -275,7 +275,11 @@ impl ExtraListeners {
             Some(profile) => profile,
             None => {
                 let Some(cm) = &state.config_manager else {
-                    return Self::bind(dir).await;
+                    let extra = Self::bind(dir).await?;
+                    if let Some(listener) = &extra {
+                        Self::reserve_startup_namespace(state, listener, None)?;
+                    }
+                    return Ok(extra);
                 };
                 let stored = cm.config().await.vpn.unwrap_or_default();
                 VpnProfile::managed_idle(dir, stored)?
@@ -306,6 +310,10 @@ impl ExtraListeners {
                 bound.insert(name, profile.bind(name, port, quic_tuning).await?);
             }
         }
+        // The CLI starts ordinary listeners immediately after bind_profile.
+        // Reservation must be durable before returning; no listener future can
+        // be polled on a non-reserved first private-network startup.
+        Self::reserve_startup_namespace(state, &extra, Some(&bound))?;
         let cm = state
             .config_manager
             .clone()
@@ -324,6 +332,40 @@ impl ExtraListeners {
             rx,
         }));
         Ok(Some(extra))
+    }
+
+    fn reserve_startup_namespace(
+        state: &AdminState,
+        extra: &Self,
+        bound: Option<&Bound>,
+    ) -> Result<()> {
+        let private = |listener: &Self| {
+            listener
+                .wireguard
+                .as_ref()
+                .is_some_and(|wg| wg.private_network_requires_startup_reservation())
+        };
+        if private(extra) || bound.is_some_and(|listeners| listeners.values().any(private)) {
+            state
+                .policies
+                .reserve_private_network_namespace()
+                .map_err(std::io::Error::other)?;
+        }
+        Ok(())
+    }
+
+    fn ensure_live_private_namespace(state: &AdminState, listener: &Self) -> Result<()> {
+        if listener
+            .wireguard
+            .as_ref()
+            .is_some_and(|wg| wg.private_network_requires_startup_reservation())
+            && !state.policies.devices.private_network_reserved()
+        {
+            return Err(BifrostError::Config(
+                "First private network initialization requires startup reservation; restart with the WireGuard ACL configured".into(),
+            ));
+        }
+        Ok(())
     }
 
     pub async fn persist_profile(&self) -> Result<()> {
@@ -401,6 +443,7 @@ impl Managed {
                 .bind(name, port, quic_tuning)
                 .await
                 .map_err(|_| BifrostError::Config(format!("Cannot bind {name} port {port}")))?;
+            ExtraListeners::ensure_live_private_namespace(state, &next)?;
             certs.retain(|c| !c.protocol.eq_ignore_ascii_case(name));
             certs.extend(next.certificates()?);
             staged.insert(name, next);
@@ -483,6 +526,7 @@ impl Managed {
                 .map_err(|_| {
                     BifrostError::Config(format!("Cannot bind {canonical_name} port {next_port}"))
                 })?;
+            ExtraListeners::ensure_live_private_namespace(state, &next)?;
             certs.retain(|c| !c.protocol.eq_ignore_ascii_case(canonical_name));
             certs.extend(next.certificates()?);
             Some(next)
@@ -594,6 +638,63 @@ mod tests {
             wireguard_port: free(),
         }
     }
+    #[tokio::test]
+    async fn startup_preflight_persists_namespace_before_any_listener_is_polled() {
+        for managed in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut state = AdminState::new(0);
+            state.policies = Arc::new(bifrost_admin::policy::Center::open(dir.path()));
+            let key = StaticSecret::from([31; 32]);
+            let peer = StaticSecret::from([41; 32]);
+            let encode = |value: &[u8]| STANDARD.encode(value);
+            let listeners = |private: bool| {
+                let dir = dir.path();
+                let key = encode(&key.to_bytes());
+                let peer = encode(PublicKey::from(&peer).as_bytes());
+                async move {
+                    ExtraListeners::load(dir, |name| match name {
+                        "BIFROST_WIREGUARD_LISTEN" => Some("127.0.0.1:0".into()),
+                        "BIFROST_WIREGUARD_PRIVATE_KEY" => Some(key.clone()),
+                        "BIFROST_WIREGUARD_PEER_PUBLIC_KEY" => Some(peer.clone()),
+                        "BIFROST_WIREGUARD_PEER_IPS" => Some("10.31.0.2".into()),
+                        "BIFROST_WIREGUARD_PRIVATE_NETWORK_ACL" if private => {
+                            Some(r#"{"rules":[]}"#.into())
+                        }
+                        _ => None,
+                    })
+                    .await
+                    .unwrap()
+                }
+            };
+            let ordinary = listeners(false).await;
+            ExtraListeners::reserve_startup_namespace(&state, &ordinary, None).unwrap();
+            assert!(!state.policies.devices.private_network_reserved());
+            drop(ordinary);
+
+            let private_listener = listeners(true).await;
+            assert!(
+                ExtraListeners::ensure_live_private_namespace(&state, &private_listener).is_err()
+            );
+            let empty = ExtraListeners::default();
+            let mut bound = Bound::new();
+            if managed {
+                bound.insert("WIREGUARD", private_listener);
+                ExtraListeners::reserve_startup_namespace(&state, &empty, Some(&bound)).unwrap();
+            } else {
+                ExtraListeners::reserve_startup_namespace(&state, &private_listener, None).unwrap();
+            }
+
+            // No serve() call or accepted packet yet; namespace is already
+            // guarded and another process reopening storage sees the latch.
+            assert!(state.policies.devices.private_network_reserved());
+            let initialized_listener = listeners(true).await;
+            ExtraListeners::ensure_live_private_namespace(&state, &initialized_listener).unwrap();
+            assert!(bifrost_admin::policy::Center::open(dir.path())
+                .devices
+                .private_network_reserved());
+        }
+    }
+
     async fn change(
         state: &AdminState,
         expected: VpnPorts,

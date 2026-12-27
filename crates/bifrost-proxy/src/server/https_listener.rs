@@ -522,10 +522,10 @@ impl ExtraListeners {
             .wireguard
             .as_ref()
             .and_then(|listener| listener.private_network());
-        if private_network.is_some() {
-            policies
-                .reserve_private_network_namespace()
-                .map_err(std::io::Error::other)?;
+        if let Some(network) = &private_network {
+            // Seeds only if absent. Disabled never-enabled listener remains
+            // ordinary; once enabled/bound, namespace reservation is sticky.
+            network.initialize(&policies)?;
         }
         let routes = |port| Routes {
             inspection: inspector(port),

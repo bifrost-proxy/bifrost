@@ -109,3 +109,56 @@ rotation or deletion; identity association is not a port ACL. The
 production cross-protocol TCP/UDP transport must use these tokens and
 recheck both endpoints at delivery. The association alone does not make
 a proxy-only client a reachable private host.
+
+## Live private policy management
+
+The private policy is independent of internet exit selection. A device identity
+is the managed WireGuard account UUID. When a proxy credential is explicitly
+bound to a device, Hysteria2, TUIC, Trojan and Shadowsocks reuse the same private
+authorization rather than maintaining separate port policies. A proxy-only
+client remains an initiating client, not an inbound IP endpoint. A mixed
+profile combines any one of those proxy protocols with a WireGuard endpoint
+on a single system tunnel; accepting a local service requires an OS interface
+that actually delivers incoming packets.
+
+For a capable single-gateway runtime, the authenticated administration endpoint
+`GET /_bifrost/api/policy/private-network` reports the persisted policy,
+revision, listener availability, HA mode, and whether hot updates are supported
+and currently effective. The corresponding POST replaces the complete policy
+with its expected `revision`, `enabled`, `rules`, and `groups`. Account IDs
+must denote managed private identities; group membership alone grants nothing.
+A trusted group can explicitly enable mutual access on a set of TCP/UDP
+destination ports. Other directed grants remain explicit and all other private
+traffic is denied. An empty policy never grants access.
+
+Use the Private Network panel under Devices & Accounts, or
+`bifrost policy private-network show` to view the current revision.
+`bifrost policy private-network apply <file> --revision <revision>` submits a
+complete JSON policy with `enabled`, `rules`, and `groups`.
+`bifrost policy private-network enable --revision <revision>` and
+`disable --revision <revision>` preserve the configured grants, changing only
+whether they are effective. The operator must review a new revision after a
+conflict rather than automatically overwriting it. The WebUI similarly
+separates a local draft from the server's acknowledged effective policy.
+
+The startup ACL environment variable is a backwards-compatible initial seed,
+not an override of an existing persisted policy. Initial namespace reservation
+must occur before the server accepts ordinary connections (an opt-in startup
+seed with no grants is safe); an unreserved live instance cannot guarantee
+revocation of already admitted ordinary flows and rejects first hot activation.
+Once initialized, enable/disable and policy replacements do not require restart.
+Once private namespace
+reservation has been recorded, it remains a fail-closed boundary across
+disablement and restart. Policy replacement is revisioned and durable before
+acknowledgement; all prior private flow authorizations become obsolete, so
+existing connections may need to reconnect. Client profile changes are still
+required if the client did not already route the private CIDR to WireGuard.
+Host firewalls, service bind addresses, and application authentication remain
+independent. The gateway never exposes application ports on the public
+interface merely because a private policy is enabled.
+
+HA configuration is not a single-instance transactional store. Live policy
+mutation is not offered in that mode until the shared authority can publish
+and fence revisions. Read-only status must not be presented as successful hot
+application. This boundary does not remove the existing offline HA operator
+procedure or relax its authorization checks.

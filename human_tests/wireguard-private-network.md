@@ -80,3 +80,38 @@ startup for this specific error. TCP/UDP, ACL, credential and data probes
 are not retried. Record first-attempt reliability separately; an eventual
 test pass does not establish that this client never encounters the race.
 Bifrost's server-side salt-echo regression remains mandatory.
+
+## Live policy and mixed-profile acceptance (new)
+
+Verify on an isolated candidate and test-owned listeners only. Record the
+initial revision and policy using both the WebUI and CLI. Verify first activation
+of a running unreserved instance is rejected without changing its existing
+ordinary flows or status, then initialize the namespace at startup with an
+explicit empty grant list. With the private
+network disabled, demonstrate that the existing public proxy path is unchanged.
+Create two distinct managed private device identities, an explicit directional
+grant for a single test service port, and a group with membership but mutual
+access disabled. Apply; confirm neither membership nor an empty port list causes
+unintended access. Enable, then confirm only the granted direction and port
+can establish a new connection. Explicitly enable the group mutual grant for
+the test service ports and exercise both directions. Revoke the grant while a
+TCP and UDP exchange are active, confirm no further private data is delivered
+under the obsolete revision, and confirm the normal internet proxy remains
+usable. Repeat after process restart; the saved revision and disabled
+namespace boundary must persist. Concurrent WebUI/CLI updates at the same
+revision must produce one success and one conflict, not an implicit overwrite.
+Test unsupported HA controls: mutation must be refused and status remain
+read-only. These are acceptance requirements, not evidence of a completed run.
+
+For each of Hysteria2, TUIC, Trojan and Shadowsocks, select a distinct proxy
+credential and the managed WireGuard identity in one mixed profile. Verify a
+stock client can simultaneously use the public egress and private routes.
+Use independently running test services on separate device identities and
+exercise private IP and DNS both ways, allowed and denied ports, credential
+rotation, and reconnection. The loopback official-client fixture is separate
+from operating-system acceptance: on the actual test Mac, ensure the service
+binds to the private interface; a stock iOS/desktop client must reach it with
+the expected policy, while a disabled VPN or unauthorized device cannot.
+Do not infer Sill reachability from a userspace proxy fixture alone; test Sill
+pairing and actual application connectivity only with the user's authorized
+devices, keeping application authentication and host firewall protections.

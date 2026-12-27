@@ -3571,6 +3571,11 @@ pub struct ImportArgs {
 
 #[derive(Subcommand, Debug, Clone)]
 pub enum PolicyCommands {
+    /// Manage the authenticated private-network policy without restarting the server
+    PrivateNetwork {
+        #[command(subcommand)]
+        action: PrivateNetworkCommands,
+    },
     /// Read per-account decision counters for the active revision
     Stats,
     /// Print the active policy document as JSON
@@ -3607,6 +3612,28 @@ pub enum PolicyCommands {
         #[arg(value_parser=["nodes","sets","groups","routes","bindings","plans","assignments"])]
         kind: String,
         file: PathBuf,
+        #[arg(long)]
+        revision: u64,
+    },
+}
+
+#[derive(Subcommand, Debug, Clone)]
+pub enum PrivateNetworkCommands {
+    /// Read the persisted policy and current listener availability
+    Show,
+    /// Replace the private policy from a JSON document (enabled, rules, groups)
+    Apply {
+        file: PathBuf,
+        #[arg(long)]
+        revision: u64,
+    },
+    /// Enable the existing policy; existing grants remain unchanged
+    Enable {
+        #[arg(long)]
+        revision: u64,
+    },
+    /// Disable private networking while retaining the saved grants
+    Disable {
         #[arg(long)]
         revision: u64,
     },
