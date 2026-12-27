@@ -674,6 +674,40 @@ jobs:
           if-no-files-found: error
           retention-days: 1
 
+  e2e-private-network:
+    name: E2E Private Network and sing-box profiles (Linux)
+    needs: [build-linux-x86]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: bifrost-release-linux
+          path: target/release
+      - name: Verify official sing-box 1.14.11 release artifact
+        shell: bash
+        run: |
+          set -euo pipefail
+          chmod +x target/release/bifrost
+          mkdir -p target/interop
+          cd target/interop
+          asset="sing-box-1.14.11-linux-amd64.tar.gz"
+          curl --fail --location --retry 3 --max-time 120 -o "$asset" "https://github.com/SagerNet/sing-box/releases/download/v1.14.11/$asset"
+          echo "4ee312005becc6cdb9315508f42238d2908eac62cde895d2000aa278ec7feeec  $asset" | sha256sum -c -
+          tar -xzf "$asset"
+          ./sing-box-1.14.11-linux-amd64/sing-box version
+      - name: Real client profile and tunnel interop
+        shell: bash
+        env:
+          BIFROST_BIN: ${{ github.workspace }}/target/release/bifrost
+          SING_BOX_BIN: ${{ github.workspace }}/target/interop/sing-box-1.14.11-linux-amd64/sing-box
+        run: python3 e2e-tests/tests/test_policy_devices.py
+
   e2e-rules:
     name: E2E Rules (Linux)
     needs: [build-linux-x86]

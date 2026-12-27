@@ -166,6 +166,59 @@ def test_existing(folder, sb, admin):
         policy(before["document"], updated["revision"])
 
 
+def test_mixed_profile(folder, sb, admin):
+    """Use real sing-box to validate the combined profile and both paths."""
+    def change(action, **args):
+        return api(admin, action, revision=api(admin)["revision"], **args)
+
+    proxy_id = next(r["id"] for r in change("create", name="mixed-phone",
+        protocol="hysteria2", target="auto")["rows"] if r["managed"] and r["name"] == "mixed-phone")
+    wg_id = next(r["id"] for r in change("create", name="mixed-private",
+        protocol="wireguard", target="auto")["rows"] if r["managed"] and r["name"] == "mixed-private")
+    try:
+        bundle = change("export_mixed", id=proxy_id, private_id=wg_id, host=HOST)
+        verify_file(bundle)
+        cfg = bundle["config"]
+        assert cfg["outbounds"][1]["tag"] == "gateway"
+        assert cfg["endpoints"][0]["tag"] == "private-network"
+        assert cfg["endpoints"][0]["peers"][0]["allowed_ips"] == ["10.77.0.0/24"]
+        assert cfg["dns"]["rules"][0]["server"] == "private-dns"
+        path = folder / "mixed.json"
+        path.write_text(json.dumps(cfg))
+        subprocess.run([sb, "check", "-c", path], cwd=folder, check=True, timeout=15)
+        socks = free_port()
+        cfg["inbounds"] = [dict(type="socks", listen=HOST, listen_port=socks)]
+        cfg["route"].update(auto_detect_interface=False, final="gateway")
+        # Retain private DNS/resolve and CIDR rules. Remove public policy
+        # examples for the loopback public echo fixture.
+        cfg["route"]["rules"] = cfg["route"]["rules"][:3]
+        del cfg["experimental"]
+        path.write_text(json.dumps(cfg))
+        with running(folder, [sb, "run", "-c", path], socks):
+            for udp in (False, True):
+                probe(socks, udp, False, "IPv4", False, ipv4_target="192.0.2.33")
+            # Deny-all ACL: private self-address must not be routed through
+            # the ordinary public proxy. An authenticated WG session should
+            # appear when the internal resolver query is made.
+            hostname = f"device-{wg_id}.bifrost.internal"
+            result = subprocess.run(["curl", "-q", "--noproxy", "", "--proxy",
+                f"socks5h://{HOST}:{socks}", "--max-time", "5", "-fsS",
+                f"http://{hostname}:7455/"], capture_output=True, timeout=8)
+            assert result.returncode != 0, "deny-all private ACL admitted traffic"
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline:
+                row = next(r for r in api(admin)["rows"] if r["id"] == wg_id)
+                if row.get("wireguard_status", {}).get("online"):
+                    break
+                time.sleep(0.1)
+            else:
+                raise AssertionError("Mixed profile did not establish authenticated private endpoint")
+        print("PASS mixed HY2/WireGuard config, internet TCP/UDP and private deny-all", flush=True)
+    finally:
+        change("delete", id=wg_id)
+        change("delete", id=proxy_id)
+
+
 def run(folder, binary, sb):
     admin = free_port()
     rules = ROOT / "e2e-tests/rules/udp_tunnels/loopback.txt"
@@ -175,6 +228,12 @@ def run(folder, binary, sb):
         test_existing(folder, sb, admin)
         for protocol in PROTOCOLS:
             test_protocol(folder, sb, admin, protocol)
+    mesh = folder / "private"
+    mesh.mkdir()
+    env = listeners(sb)
+    env["BIFROST_WIREGUARD_PRIVATE_NETWORK_ACL"] = '{"rules":[]}'
+    with bifrost(mesh, binary, admin, "--rules-file", str(rules), *flags, **env):
+        test_mixed_profile(mesh, sb, admin)
 
 
 if __name__ == "__main__":
