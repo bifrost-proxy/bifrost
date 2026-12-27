@@ -1,0 +1,22 @@
+# Private WireGuard network acceptance
+
+Use a dedicated Bifrost instance and data directory, a separate UDP listener,
+and managed account keys created for this test. Do not connect to an existing
+production account. Keep the administrative endpoint private. The following
+cases are required before promoting a candidate to a live deployment.
+
+| Case | Procedure and expected result |
+| --- | --- |
+| WGPN-01 | With the setting unset, export the profile and confirm that the existing private-address DIRECT rule is unchanged. Enable an empty ACL and confirm the 10.77.0.0/24 gateway route precedes DIRECT, but peer connections are denied. |
+| WGPN-02 | Create independent phone, Mac and ungranted test accounts. Set a single phone-to-Mac TCP 7455 grant (restart candidate). Connect two actual WireGuard interfaces, verify their assigned virtual addresses and a loopback-safe TCP echo bound to the Mac virtual IP. A valid TCP exchange passes both directions; a different port or third device fails. |
+| WGPN-03 | Add an explicit UDP test port, restart, and verify request/reply; send unsolicited reverse traffic and forged source using the automated packet fixture, verify it reaches no peer. |
+| WGPN-04 | During an active authorized connection, disable or rotate the phone account, then verify new traffic stops and old credentials fail. Remove the MAC account and ensure the address cannot be accessed by a later account with a reused IP and different identity. Re-enable with fresh credentials and only approved grants. |
+| WGPN-05 | Stop the Mac tunnel, verify the private destination does not fall back to DIRECT or the proxy, reconnect it after changing network, and repeat authorization and ordinary internet traffic checks. |
+| WGPN-06 | On iPhone SFM, maintain one system VPN profile and route the private CIDR to the WireGuard endpoint; verify Sill paired over local Wi-Fi first, then connects over cellular to the Mac's private address. Confirm screen/control only works for the paired phone. Ensure no public TCP 7455 or other LAN port has been opened. |
+| WGPN-07 | In SG use isolated candidate ports and a dedicated config; verify original service listeners and regular traffic remain unchanged. Exercise disconnect/reconnect, authorization failure, and both private and normal traffic. Rollback by stopping only the candidate. |
+
+The local encrypted-packet test is
+`cargo test -p bifrost-proxy private_network -- --nocapture`; the export and
+account lifecycle tests are in `bifrost-admin`. They are not substitutes for
+OS, phone, public-WAN or SG testing. Record actual results, hardware, configs
+(redacted), and commit for every run.

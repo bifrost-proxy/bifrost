@@ -49,6 +49,9 @@ impl Account {
         self.traffic.active.fetch_add(1, Relaxed);
         Connection(self.traffic.clone())
     }
+    pub fn is_revoked(&self) -> bool {
+        *self.revoked.borrow()
+    }
     pub async fn revoked(&self) {
         let _ = self.revoked.subscribe().wait_for(|b| *b).await;
     }
@@ -81,6 +84,7 @@ pub enum Endpoint {
     Wireguard {
         public_key: String,
         reserved: Vec<IpAddr>,
+        private_network: bool,
     },
     ReadOnly,
 }

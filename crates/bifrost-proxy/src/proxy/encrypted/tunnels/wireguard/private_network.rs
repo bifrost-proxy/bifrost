@@ -1,0 +1,591 @@
+//! Opt-in, IPv4-only device network. Never send private destinations into the
+//! internet proxy; authorization is tied to managed account identities, not IPs.
+use bifrost_admin::policy::{devices::Account, Center};
+use parking_lot::Mutex;
+use serde::Deserialize;
+use std::{
+    collections::HashMap,
+    io,
+    net::{IpAddr, Ipv4Addr},
+    sync::Arc,
+    time::{Duration, Instant},
+};
+use tokio::sync::mpsc;
+
+const MAX_RULES: usize = 1024;
+const MAX_FLOWS: usize = 4096;
+const MAX_FLOWS_PER_PEER: usize = 256;
+const MTU: usize = 1280;
+const QUEUE: usize = 128;
+
+#[derive(Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Rule {
+    from: String,
+    to: String,
+    #[serde(default)]
+    tcp: Vec<u16>,
+    #[serde(default)]
+    udp: Vec<u16>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Config {
+    rules: Vec<Rule>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct Tuple {
+    src: Ipv4Addr,
+    dst: Ipv4Addr,
+    sport: u16,
+    dport: u16,
+    proto: u8,
+}
+impl Tuple {
+    fn reverse(self) -> Self {
+        Self {
+            src: self.dst,
+            dst: self.src,
+            sport: self.dport,
+            dport: self.sport,
+            proto: self.proto,
+        }
+    }
+
+    fn idle(self) -> Duration {
+        Duration::from_secs(if self.proto == 6 { 7200 } else { 60 })
+    }
+}
+
+fn pool(ip: Ipv4Addr) -> bool {
+    ip.octets()[..3] == [10, 77, 0]
+}
+
+fn managed(ip: IpAddr) -> Option<Ipv4Addr> {
+    match ip {
+        IpAddr::V4(ip) if pool(ip) && (2..=254).contains(&ip.octets()[3]) => Some(ip),
+        _ => None,
+    }
+}
+
+fn destination(packet: &[u8]) -> Option<Ipv4Addr> {
+    if packet.len() < 20 || packet[0] >> 4 != 4 {
+        return None;
+    }
+    Some(Ipv4Addr::new(
+        packet[16], packet[17], packet[18], packet[19],
+    ))
+}
+
+fn reserved_destination(packet: &[u8]) -> bool {
+    if destination(packet).is_some_and(pool) {
+        return true;
+    }
+    // Do not let IPv4-mapped private destinations reach an OS dial through
+    // the IPv6 proxy path either.
+    packet.len() >= 40
+        && packet[0] >> 4 == 6
+        && packet[24..34] == [0; 10]
+        && packet[34..36] == [0xff; 2]
+        && pool(Ipv4Addr::new(
+            packet[36], packet[37], packet[38], packet[39],
+        ))
+}
+
+struct Packet {
+    tuple: Tuple,
+    syn: bool,
+    rst: bool,
+    fin: bool,
+}
+fn parse(packet: &[u8]) -> Option<Packet> {
+    let dst = destination(packet)?;
+    // Reject options and fragments: every forwarded datagram must carry its
+    // full transport header. The client endpoint MTU is already bounded.
+    if packet[0] != 0x45
+        || usize::from(u16::from_be_bytes([packet[2], packet[3]])) != packet.len()
+        || packet.len() > MTU
+        || packet[6] & 0xbf != 0
+        || packet[7] != 0
+        || packet[8] <= 1
+        || packet.len() < 28
+        || checksum(&packet[..20]) != 0
+    {
+        return None;
+    }
+    let proto = packet[9];
+    let header = &packet[20..];
+    let (syn, rst, fin) = match proto {
+        6 if header.len() >= 20 => {
+            let offset = usize::from(header[12] >> 4) * 4;
+            if offset < 20 || offset > header.len() {
+                return None;
+            }
+            let flags = header[13];
+            (flags & 0x17 == 0x02, flags & 0x04 != 0, flags & 0x01 != 0)
+        }
+        17 if usize::from(u16::from_be_bytes([header[4], header[5]])) == header.len() => {
+            (false, false, false)
+        }
+        _ => return None,
+    };
+    let src = Ipv4Addr::new(packet[12], packet[13], packet[14], packet[15]);
+    let sport = u16::from_be_bytes([header[0], header[1]]);
+    let dport = u16::from_be_bytes([header[2], header[3]]);
+    if sport == 0 || dport == 0 {
+        return None;
+    }
+    Some(Packet {
+        tuple: Tuple {
+            src,
+            dst,
+            sport,
+            dport,
+            proto,
+        },
+        syn,
+        rst,
+        fin,
+    })
+}
+
+fn checksum(bytes: &[u8]) -> u16 {
+    let mut sum = bytes
+        .chunks_exact(2)
+        .map(|c| u32::from(u16::from_be_bytes([c[0], c[1]])))
+        .sum::<u32>();
+    while sum > 0xffff {
+        sum = (sum & 0xffff) + (sum >> 16);
+    }
+    !(sum as u16)
+}
+
+struct Online {
+    generation: u64,
+    account: Account,
+    sender: mpsc::Sender<Forwarded>,
+}
+
+struct Flow {
+    from: u64,
+    to: u64,
+    last: Instant,
+    fin: u8,
+}
+impl Flow {
+    fn live(&self, tuple: Tuple, now: Instant) -> bool {
+        now.duration_since(self.last)
+            < if self.fin == 3 {
+                Duration::from_secs(30)
+            } else {
+                tuple.idle()
+            }
+    }
+}
+
+#[derive(Default)]
+struct State {
+    next: u64,
+    online: HashMap<Ipv4Addr, Online>,
+    flows: HashMap<Tuple, Flow>,
+}
+
+pub(super) struct Forwarded {
+    pub(super) bytes: Vec<u8>,
+    source: Account,
+    source_ip: Ipv4Addr,
+    generation: u64,
+}
+
+pub(super) struct Network {
+    rules: Vec<Rule>,
+    state: Mutex<State>,
+}
+
+pub(super) struct Registration {
+    network: Arc<Network>,
+    ip: Ipv4Addr,
+    generation: u64,
+}
+
+impl Drop for Registration {
+    fn drop(&mut self) {
+        let mut state = self.network.state.lock();
+        if state
+            .online
+            .get(&self.ip)
+            .is_some_and(|p| p.generation == self.generation)
+        {
+            state.online.remove(&self.ip);
+        }
+        state
+            .flows
+            .retain(|_, f| f.from != self.generation && f.to != self.generation);
+    }
+}
+
+impl Network {
+    pub(super) fn new(json: &str) -> io::Result<Arc<Self>> {
+        if json.len() > 256 * 1024 {
+            return Err(super::invalid());
+        }
+        let config: Config = serde_json::from_str(json).map_err(|_| super::invalid())?;
+        if config.rules.len() > MAX_RULES
+            || config.rules.iter().any(|r| {
+                uuid::Uuid::parse_str(&r.from).is_err()
+                    || uuid::Uuid::parse_str(&r.to).is_err()
+                    || r.from == r.to
+                    || r.tcp.len() + r.udp.len() > 128
+                    || r.tcp.contains(&0)
+                    || r.udp.contains(&0)
+                    || r.tcp.is_empty() && r.udp.is_empty()
+            })
+        {
+            return Err(super::invalid());
+        }
+        Ok(Arc::new(Self {
+            rules: config.rules,
+            state: Mutex::default(),
+        }))
+    }
+
+    pub(super) fn register(
+        self: &Arc<Self>,
+        account: &Account,
+    ) -> Option<(Registration, mpsc::Receiver<Forwarded>)> {
+        let ip = managed(account.address?)?;
+        if account.is_revoked() {
+            return None;
+        }
+        let mut state = self.state.lock();
+        if let Some(old) = state.online.get(&ip) {
+            // A duplicate address must never replace a live identity.
+            if !old.account.is_revoked() && !old.sender.is_closed() {
+                return None;
+            }
+            let old = old.generation;
+            state
+                .flows
+                .retain(|_, flow| flow.from != old && flow.to != old);
+        }
+        state.next = state.next.checked_add(1)?;
+        let generation = state.next;
+        let (sender, receiver) = mpsc::channel(QUEUE);
+        state.online.insert(
+            ip,
+            Online {
+                generation,
+                account: account.clone(),
+                sender,
+            },
+        );
+        Some((
+            Registration {
+                network: self.clone(),
+                ip,
+                generation,
+            },
+            receiver,
+        ))
+    }
+
+    /// Return true for *all* private destinations, including denied, offline,
+    /// or malformed packets. Never fall through to the regular proxy.
+    pub(super) fn consume(&self, source: &Account, packet: &[u8], policies: &Center) -> bool {
+        if !reserved_destination(packet) {
+            return false;
+        }
+        if policies.view().broken {
+            return true;
+        }
+        let Some(parsed) = parse(packet) else {
+            return true;
+        };
+        let t = parsed.tuple;
+        if source.is_revoked() || source.address != Some(t.src.into()) || t.src == t.dst {
+            return true;
+        }
+        let now = Instant::now();
+        let mut state = self.state.lock();
+        let (Some(from), Some(to)) = (state.online.get(&t.src), state.online.get(&t.dst)) else {
+            return true;
+        };
+        if from.account.id != source.id || from.account.is_revoked() || to.account.is_revoked() {
+            return true;
+        }
+        let from_generation = from.generation;
+        let to_generation = to.generation;
+        let dest_id = &to.account.id;
+        if policies
+            .devices
+            .target("wireguard", &source.id)
+            .as_deref()
+            .is_none_or(|target| target == "deny")
+            || policies
+                .devices
+                .target("wireguard", dest_id)
+                .as_deref()
+                .is_none_or(|target| target == "deny")
+        {
+            return true;
+        }
+        let sender = to.sender.clone();
+        let permitted = self.rules.iter().any(|r| {
+            r.from == source.id
+                && r.to == *dest_id
+                && (if t.proto == 6 { &r.tcp } else { &r.udp }).contains(&t.dport)
+        });
+        let valid = |f: &Flow, a, b| f.from == a && f.to == b && f.live(t, now);
+        let existing_forward = state
+            .flows
+            .get(&t)
+            .is_some_and(|f| valid(f, from_generation, to_generation));
+        let existing_reverse = state
+            .flows
+            .get(&t.reverse())
+            .is_some_and(|f| valid(f, to_generation, from_generation));
+        // A new TCP association can only start with an authorized SYN.
+        if !existing_forward && !existing_reverse && !(permitted && (t.proto == 17 || parsed.syn)) {
+            return true;
+        }
+        if existing_reverse && parsed.syn && !permitted {
+            return true;
+        }
+        if !existing_forward && !existing_reverse {
+            state.flows.retain(|key, flow| flow.live(*key, now));
+            if state.flows.len() >= MAX_FLOWS
+                || state
+                    .flows
+                    .values()
+                    .filter(|flow| flow.from == from_generation)
+                    .count()
+                    >= MAX_FLOWS_PER_PEER
+            {
+                return true;
+            }
+        }
+        if source.is_revoked() {
+            return true;
+        }
+        let mut bytes = packet.to_vec();
+        bytes[8] -= 1;
+        bytes[10] = 0;
+        bytes[11] = 0;
+        let sum = checksum(&bytes[..20]);
+        bytes[10..12].copy_from_slice(&sum.to_be_bytes());
+        if sender
+            .try_send(Forwarded {
+                bytes,
+                source: source.clone(),
+                source_ip: t.src,
+                generation: from_generation,
+            })
+            .is_ok()
+        {
+            let key = if existing_reverse { t.reverse() } else { t };
+            if parsed.rst {
+                state.flows.remove(&key);
+            } else if existing_forward || existing_reverse {
+                if let Some(flow) = state.flows.get_mut(&key) {
+                    flow.last = now;
+                    if parsed.fin {
+                        flow.fin |= if existing_reverse { 2 } else { 1 };
+                    }
+                }
+            } else {
+                state.flows.insert(
+                    t,
+                    Flow {
+                        from: from_generation,
+                        to: to_generation,
+                        last: now,
+                        fin: 0,
+                    },
+                );
+            }
+        }
+        true
+    }
+
+    /// Recheck queued data after revocation or peer replacement, before encryption.
+    pub(super) fn still_allowed(
+        &self,
+        dest: &Account,
+        packet: &Forwarded,
+        policies: &Center,
+    ) -> bool {
+        if dest.is_revoked()
+            || packet.source.is_revoked()
+            || policies.view().broken
+            || policies
+                .devices
+                .target("wireguard", &dest.id)
+                .as_deref()
+                .is_none_or(|target| target == "deny")
+            || policies
+                .devices
+                .target("wireguard", &packet.source.id)
+                .as_deref()
+                .is_none_or(|target| target == "deny")
+        {
+            return false;
+        }
+        self.state
+            .lock()
+            .online
+            .get(&packet.source_ip)
+            .is_some_and(|p| p.generation == packet.generation && !p.account.is_revoked())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use etherparse::PacketBuilder;
+
+    const A: [u8; 4] = [10, 77, 0, 2];
+    const B: [u8; 4] = [10, 77, 0, 3];
+
+    #[test]
+    fn packet_checks() {
+        let mut p = Vec::new();
+        PacketBuilder::ipv4(A, B, 64)
+            .tcp(1234, 7455, 10, 8192)
+            .syn()
+            .write(&mut p, &[])
+            .unwrap();
+        let parsed = parse(&p).unwrap();
+        assert_eq!(parsed.tuple.src, Ipv4Addr::from(A));
+        assert_eq!(parsed.tuple.dst, Ipv4Addr::from(B));
+        assert_eq!(parsed.tuple.dport, 7455);
+        assert!(parsed.syn);
+        assert!(pool(destination(&p).unwrap()));
+        let mut udp = Vec::new();
+        PacketBuilder::ipv4(A, B, 64)
+            .udp(1111, 2222)
+            .write(&mut udp, b"data")
+            .unwrap();
+        assert_eq!(parse(&udp).unwrap().tuple.proto, 17);
+        for (index, value) in [(0, 0x46), (3, 0), (6, 0x20), (7, 1), (8, 1), (9, 1)] {
+            let mut invalid = p.clone();
+            invalid[index] = value;
+            assert!(parse(&invalid).is_none());
+        }
+        p[10] ^= 1;
+        assert!(parse(&p[..19]).is_none());
+        assert!(parse(&p).is_none());
+        assert!(managed(IpAddr::from([10, 77, 0, 1])).is_none());
+        assert!(managed(IpAddr::from([10, 77, 0, 254])).is_some());
+        assert!(managed(IpAddr::from([10, 31, 0, 2])).is_none());
+        let mut mapped = vec![0u8; 40];
+        mapped[0] = 0x60;
+        mapped[34..36].copy_from_slice(&[0xff, 0xff]);
+        mapped[36..40].copy_from_slice(&B);
+        assert!(reserved_destination(&mapped));
+        assert!(parse(&mapped).is_none());
+        mapped[36] = 8;
+        assert!(!reserved_destination(&mapped));
+    }
+
+    #[test]
+    fn registered_identity_and_queue_lifetime() {
+        use bifrost_admin::policy::{devices::Endpoint, Center};
+        let dir = tempfile::tempdir().unwrap();
+        let a_id = "00000000-0000-0000-0000-000000000001";
+        let b_id = "00000000-0000-0000-0000-000000000002";
+        let row = |address: [u8; 4]| {
+            serde_json::json!({
+                "protocol":"wireguard", "name":"test", "target":"auto", "enabled":true,
+                "secret":"test", "feed_secret":null, "address":Ipv4Addr::from(address).to_string()
+            })
+        };
+        let rows = HashMap::from([(a_id, row(A)), (b_id, row(B))]);
+        std::fs::write(
+            dir.path().join("devices.json"),
+            serde_json::to_vec(&serde_json::json!({"revision":1,"rows":rows})).unwrap(),
+        )
+        .unwrap();
+        let center = Center::open(dir.path());
+        center.devices.attach(
+            "wireguard",
+            51820,
+            Endpoint::Wireguard {
+                public_key: "test".into(),
+                reserved: vec![],
+                private_network: true,
+            },
+            vec![],
+        );
+        let accounts = center.devices.accounts("wireguard");
+        let a = &accounts[0];
+        let b = &accounts[1];
+        let network = Network::new(
+            &serde_json::json!({"rules":[{"from":a_id,"to":b_id,"udp":[7455]}]}).to_string(),
+        )
+        .unwrap();
+        let (ar, _a_rx) = network.register(a).unwrap();
+        let (br, mut b_rx) = network.register(b).unwrap();
+        assert!(network.register(a).is_none());
+        let mut packet = Vec::new();
+        PacketBuilder::ipv4(A, B, 64)
+            .udp(1234, 7455)
+            .write(&mut packet, b"mesh")
+            .unwrap();
+        assert!(network.consume(a, &packet, &center));
+        let queued = b_rx.try_recv().unwrap();
+        assert!(network.still_allowed(b, &queued, &center));
+        assert_eq!(queued.bytes[8], 63);
+        assert_eq!(checksum(&queued.bytes[..20]), 0);
+        drop(ar);
+        assert!(!network.still_allowed(b, &queued, &center));
+        let (ar, _a_rx) = network.register(a).unwrap();
+        assert!(!network.still_allowed(b, &queued, &center));
+        assert!(network.consume(b, &packet, &center));
+        assert!(b_rx.try_recv().is_err());
+        drop(br);
+        assert!(network.consume(a, &packet, &center)); // offline, never proxy
+        let (_br, mut b_rx) = network.register(b).unwrap();
+        assert!(network.consume(a, &packet, &center));
+        assert!(b_rx.try_recv().is_ok());
+        // Saturate the per-account flow allowance without retaining queue data.
+        for port in 40000..40000 + MAX_FLOWS_PER_PEER as u16 - 1 {
+            let mut packet = Vec::new();
+            PacketBuilder::ipv4(A, B, 64)
+                .udp(port, 7455)
+                .write(&mut packet, b"x")
+                .unwrap();
+            assert!(network.consume(a, &packet, &center));
+            assert!(b_rx.try_recv().is_ok());
+        }
+        let mut extra = Vec::new();
+        PacketBuilder::ipv4(A, B, 64)
+            .udp(49999, 7455)
+            .write(&mut extra, b"x")
+            .unwrap();
+        assert!(network.consume(a, &extra, &center));
+        assert!(b_rx.try_recv().is_err());
+        for flow in network.state.lock().flows.values_mut() {
+            flow.last = Instant::now() - Duration::from_secs(61);
+        }
+        assert!(network.consume(a, &extra, &center));
+        assert!(b_rx.try_recv().is_ok());
+        let deny = Network::new(r#"{"rules":[]}"#).unwrap();
+        let (_da, _a_rx) = deny.register(a).unwrap();
+        let (_db, mut deny_rx) = deny.register(b).unwrap();
+        assert!(deny.consume(a, &packet, &center));
+        assert!(deny_rx.try_recv().is_err());
+        packet[16] = 8;
+        assert!(!network.consume(a, &packet, &center));
+        drop(ar);
+    }
+
+    #[test]
+    fn strict_config() {
+        assert!(Network::new(r#"{"rules":[]}"#).is_ok());
+        assert!(Network::new(r#"{"rules":[],"allow_all":true}"#).is_err());
+        assert!(Network::new(r#"{"rules":[{"from":"*", "to":"*", "tcp":[7455]}]}"#).is_err());
+        assert!(Network::new(r#"{"rules":[{"from":"00000000-0000-0000-0000-000000000001", "to":"00000000-0000-0000-0000-000000000002", "tcp":[0]}]}"#).is_err());
+    }
+}

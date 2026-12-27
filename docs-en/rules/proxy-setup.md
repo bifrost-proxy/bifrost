@@ -293,3 +293,22 @@ Temporarily start with `RUST_LOG=warn,bifrost_proxy::proxy::encrypted=trace,bifr
 - **Proxy status 407**. Check the authentication switch, account status and client password. The Web UI login and proxy credentials are separate.
 - **Certificate validation fails**. Check the protocol, hostname, system clock and CA pin. HTTPS and Trojan pins are distinct. Destination certificate verification is independent.
 - **Rule does not match**. Use uppercase letters, digits and underscores after `?env=`. Match the proxy scheme, host and port in `ENDPOINT`, omitting query parameters. Restart after environment changes. See [Routing rules](./routing.md).
+
+### Experimental WireGuard private device network (opt-in)
+
+Create separate managed WireGuard accounts first. Set the startup environment
+variable `BIFROST_WIREGUARD_PRIVATE_NETWORK_ACL` to enable the private
+10.77.0.0/24 network on the WireGuard listener, e.g.:
+
+```bash
+export BIFROST_WIREGUARD_PRIVATE_NETWORK_ACL='{"rules":[{"from":"00000000-0000-0000-0000-000000000001","to":"00000000-0000-0000-0000-000000000002","tcp":[7455]}]}'
+```
+
+Replace the example UUIDs with actual managed device account IDs. TCP and UDP
+ports are explicit; an empty rule list denies all peer connections. Re-export
+WireGuard profiles to place the private CIDR ahead of private-address DIRECT.
+Mac hosts serving native applications need an OS-level WireGuard interface.
+Keep Sill's pairing and TLS enabled; never expose its service directly.
+This is IPv4 TCP/UDP on the same listener only, not a general-purpose mesh
+with ICMP, subnet routing or direct NAT traversal.
+See [design](../../design/wireguard-private-network.md).

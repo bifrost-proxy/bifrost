@@ -103,7 +103,11 @@ pub(super) fn profile(
             out["method"] = json!(method);
             out["password"] = json!(format!("{identity}:{}", r.secret));
         }
-        Endpoint::Wireguard { public_key, .. } => {
+        Endpoint::Wireguard {
+            public_key,
+            private_network,
+            ..
+        } => {
             // The client loads remote sets before its WireGuard endpoint starts.
             let tuic = tuic.ok_or("TUIC listener unavailable")?;
             let Endpoint::Tls { name, ca } = &tuic.endpoint else {
@@ -118,6 +122,13 @@ pub(super) fn profile(
                 "peers":[{"address":host,"port":l.port,"public_key":public_key,"allowed_ips":["0.0.0.0/0"],"persistent_keepalive_interval":25}]}]);
             config["inbounds"][0]["mtu"] = json!(1280);
             config["dns"]["strategy"] = json!("ipv4_only");
+            if *private_network {
+                // A local-private rule would otherwise bypass the virtual network.
+                config["route"]["rules"].as_array_mut().unwrap().insert(
+                    0,
+                    json!({"ip_cidr":["10.77.0.0/24"],"action":"route","outbound":"gateway"}),
+                );
+            }
         }
         Endpoint::ReadOnly => return Err("Unsupported listener".into()),
     }

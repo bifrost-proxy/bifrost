@@ -9,6 +9,7 @@ fn setup(dir: &Path) -> Arc<Center> {
             "wireguard" => Endpoint::Wireguard {
                 public_key: "public".into(),
                 reserved: vec![[10, 77, 0, 2].into()],
+                private_network: false,
             },
             "ss" => Endpoint::Shadowsocks {
                 method: "2022-blake3-aes-128-gcm".into(),
@@ -45,6 +46,40 @@ async fn request(center: &Arc<Center>, method: Method, body: String, status: Sta
 fn apply(c: &Center, mut command: Value) -> Result<Value, String> {
     command["revision"] = json!(c.devices.state.read().store.revision);
     c.devices_api(Some(serde_json::from_value(command).unwrap()))
+}
+
+#[test]
+fn private_network_wireguard_export_precedes_private_direct() {
+    let dir = tempfile::tempdir().unwrap();
+    let center = setup(dir.path());
+    center.publish(0, super::super::tests::fixture()).unwrap();
+    apply(
+        &center,
+        json!({"action":"create","name":"phone","target":"auto","protocol":"wireguard"}),
+    )
+    .unwrap();
+    let account = center.devices.accounts("wireguard").pop().unwrap();
+    let export = json!({"action":"export","id":account.id,"host":"vpn.test"});
+    let before = apply(&center, export.clone()).unwrap();
+    assert_ne!(
+        before["config"]["route"]["rules"][0]["ip_cidr"],
+        json!(["10.77.0.0/24"])
+    );
+    center.devices.attach(
+        "wireguard",
+        8000,
+        Endpoint::Wireguard {
+            public_key: "public".into(),
+            reserved: vec![[10, 77, 0, 2].into()],
+            private_network: true,
+        },
+        vec![("phone".into(), "private-bootstrap".into())],
+    );
+    let after = apply(&center, export).unwrap();
+    assert_eq!(
+        after["config"]["route"]["rules"][0],
+        json!({"ip_cidr":["10.77.0.0/24"],"action":"route","outbound":"gateway"})
+    );
 }
 
 #[tokio::test]
@@ -127,7 +162,9 @@ async fn five_protocol_lifecycle() {
                 .secret,
             account.secret
         );
+        assert!(!account.is_revoked());
         apply(&center, json!({"action":"rotate","id":id})).unwrap();
+        assert!(account.is_revoked());
         tokio::time::timeout(std::time::Duration::from_secs(1), account.revoked())
             .await
             .unwrap();
@@ -566,6 +603,7 @@ fn default_host_avoids_local_placeholder_and_uses_lan_ips() {
         Endpoint::Wireguard {
             public_key: "public".into(),
             reserved: vec![],
+            private_network: false,
         },
         vec![],
     );
