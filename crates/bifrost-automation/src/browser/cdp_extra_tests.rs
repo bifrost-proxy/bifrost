@@ -1222,17 +1222,24 @@ async fn click_handles_background_tab_activation_and_hidden_tab_dom_fallback() {
         .unwrap();
     assert_eq!(by_pt["clicked"]["method"], "dom_fallback");
 
-    svc.execute_command(
-        "hover",
-        &json!({ "x": 50.0, "y": 40.0 }),
-        AutomationScope::Control,
-        &cfg,
-        dir.path(),
-        None,
-    )
-    .await
-    .unwrap();
+    let background_hover = svc
+        .execute_command(
+            "hover",
+            &json!({ "x": 50.0, "y": 40.0 }),
+            AutomationScope::Control,
+            &cfg,
+            dir.path(),
+            None,
+        )
+        .await
+        .unwrap();
 
+    assert_eq!(background_hover["status"], "partial");
+    assert_eq!(background_hover["hovered"]["css_hover"], "unsupported");
+    assert!(background_hover["warning"]
+        .as_str()
+        .unwrap()
+        .contains("CSS :hover"));
     {
         let recorded = methods.lock();
         assert!(

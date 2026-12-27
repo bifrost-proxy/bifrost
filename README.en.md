@@ -156,6 +156,8 @@ Traffic list/search defaults to newest request time first (`timestamp DESC, sequ
 
 On macOS, Computer Use marks the target window with a thin glow and a virtual pointer. When the Helper locates all three window controls, a small teal indicator appears over them. It disappears as either pointer approaches. The indicator does not start a screen sharing session.
 
+Hovering over a hidden tab dispatches DOM events without bringing it forward. When the result contains `status: "partial"` and `hovered.css_hover: "unsupported"`, activate that tab explicitly and hover again to open menus driven by CSS `:hover`.
+
 **Edit selected text in a browser tab**
 
 For a field containing “甲 CUA 乙 CUA 丙”, set `TAB_ID` to the target ID from `bifrost browser tabs`. Use the surrounding text to select only the second occurrence, then type into the selection.

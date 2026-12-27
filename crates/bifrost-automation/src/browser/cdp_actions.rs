@@ -227,11 +227,17 @@ pub(crate) async fn dispatch_tab_command(
             )
             .await?;
             let method = Box::pin(session.hover_point_with_method(x, y)).await?;
-            let mut hovered = json!({ "x": x, "y": y });
-            if method != "cdp_input" {
-                hovered["method"] = json!(method);
+            // A hidden renderer can defer compositor input until activation.
+            // DOM events reach handlers but cannot establish CSS :hover.
+            if method == "dom_fallback" {
+                return Ok(json!({
+                    "tab_id": tab_id,
+                    "status": "partial",
+                    "hovered": { "x": x, "y": y, "method": method, "css_hover": "unsupported" },
+                    "warning": "Only DOM events were dispatched. CSS :hover is unavailable in a hidden tab. Activate the tab and hover again if the page requires CSS :hover."
+                }));
             }
-            Ok(json!({ "tab_id": tab_id, "hovered": hovered }))
+            Ok(json!({ "tab_id": tab_id, "hovered": { "x": x, "y": y } }))
         }
         "drag" => {
             let from_selector = opt_trimmed_str(args, "from_selector");

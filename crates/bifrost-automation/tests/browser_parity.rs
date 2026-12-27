@@ -50,6 +50,9 @@ Connection: close
 <button id="ask" onclick="this.textContent=prompt('Name')">Name</button>
 <div contenteditable id="rich">prefix <b>word</b> suffix</div>
 <iframe id="frame" style="position:absolute;top:190px;left:0;height:90px" srcdoc="<body>small</body>"></iframe>
+<style>#menu {position:absolute;left:364px;top:110px;width:80px;height:40px}
+#menu span {display:none} #menu:hover span {display:block}</style>
+<div id="menu">Menu<span>Details</span></div>
 <div style="height:1600px"></div>"#,
                     )
                     .await;
@@ -182,6 +185,14 @@ Connection: close
         .await
         .unwrap();
     assert_eq!(read("document.visibilityState").await, "hidden");
+    let menu = action("hover", json!({"selector":"#menu"})).await.unwrap();
+    assert_eq!(
+        read("getComputedStyle(menu.firstElementChild).display").await,
+        "none"
+    );
+    assert_eq!(menu["status"], "partial");
+    assert_eq!(menu["hovered"]["css_hover"], "unsupported");
+    assert_eq!(read("document.visibilityState").await, "hidden");
     for op in ["hover", "click"] {
         action(op, json!({"selector":"#count"})).await.unwrap();
         assert_eq!(read("document.visibilityState").await, "hidden");
@@ -234,4 +245,12 @@ Connection: close
     assert_eq!(fin["closed"], json!([temp["id"]]));
     assert_eq!(fin["released"], json!([id]));
     assert_eq!(read("field.value").await, "甲 CUA 乙 ✅ 丙");
+    action("activate_tab", json!({})).await.unwrap();
+    read("scrollTo(0,0)").await;
+    let active = action("hover", json!({"selector":"#menu"})).await.unwrap();
+    assert!(active.get("warning").is_none());
+    assert_eq!(
+        read("getComputedStyle(menu.firstElementChild).display").await,
+        "block"
+    );
 }
