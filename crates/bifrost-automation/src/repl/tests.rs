@@ -1326,3 +1326,724 @@ async fn bug09_repl_allows_multi_turn_top_level_const_and_let_redeclarations_saf
     assert!(err_msg.contains("redeclaration"));
     assert!(err_msg.contains("Hint: persistent REPL sessions"));
 }
+
+struct DelayedMockComputerBackend {
+    inner: ReplMockComputerBackend,
+    delay: Duration,
+}
+
+impl DelayedMockComputerBackend {
+    fn new(delay: Duration) -> Self {
+        Self {
+            inner: ReplMockComputerBackend::new(),
+            delay,
+        }
+    }
+}
+
+impl ComputerBackend for DelayedMockComputerBackend {
+    fn list_apps(&self) -> Result<Vec<AppSummary>> {
+        std::thread::sleep(self.delay);
+        self.inner.list_apps()
+    }
+
+    fn list_windows(&self) -> Result<Vec<WindowSummary>> {
+        self.inner.list_windows()
+    }
+
+    fn activate_app(&self, app: &str) -> Result<()> {
+        self.inner.activate_app(app)
+    }
+
+    fn get_ax_tree(
+        &self,
+        app: Option<&str>,
+        pid: Option<u32>,
+        opts: AxQueryOptions,
+    ) -> Result<AxSnapshot> {
+        self.inner.get_ax_tree(app, pid, opts)
+    }
+
+    fn screenshot(
+        &self,
+        window_id: Option<u64>,
+        max_width: u32,
+        blocked_window_ids: &[u64],
+    ) -> Result<ScreenshotOutput> {
+        self.inner
+            .screenshot(window_id, max_width, blocked_window_ids)
+    }
+
+    fn click(&self, x: f64, y: f64, button: MouseButton, count: u32) -> Result<()> {
+        self.inner.click(x, y, button, count)
+    }
+
+    fn mouse_move(&self, x: f64, y: f64) -> Result<()> {
+        self.inner.mouse_move(x, y)
+    }
+
+    fn type_text(&self, text: &str) -> Result<()> {
+        self.inner.type_text(text)
+    }
+
+    fn press_key(&self, chord: &KeyChord) -> Result<()> {
+        self.inner.press_key(chord)
+    }
+
+    fn scroll(
+        &self,
+        x: Option<f64>,
+        y: Option<f64>,
+        dir: ScrollDirection,
+        amount: i32,
+    ) -> Result<()> {
+        self.inner.scroll(x, y, dir, amount)
+    }
+
+    fn drag(&self, fx: f64, fy: f64, tx: f64, ty: f64) -> Result<()> {
+        self.inner.drag(fx, fy, tx, ty)
+    }
+
+    fn paste(&self, text: &str) -> Result<()> {
+        self.inner.paste(text)
+    }
+}
+
+struct DelayedCdpTelemetry {
+    max_concurrent_ops: Arc<std::sync::atomic::AtomicUsize>,
+    attach_counts: Arc<Mutex<std::collections::HashMap<String, usize>>>,
+}
+
+async fn spawn_delayed_multi_tab_cdp_server(delay_ms: u64) -> (String, DelayedCdpTelemetry) {
+    use std::collections::HashMap;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let endpoint = format!("ws://127.0.0.1:{port}/devtools/browser/parallel-mock");
+
+    let active_ops = Arc::new(AtomicUsize::new(0));
+    let max_concurrent_ops = Arc::new(AtomicUsize::new(0));
+    let attach_counts = Arc::new(Mutex::new(HashMap::<String, usize>::new()));
+
+    let active_srv = active_ops.clone();
+    let max_srv = max_concurrent_ops.clone();
+    let attach_srv = attach_counts.clone();
+
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let active = active_srv.clone();
+            let max_c = max_srv.clone();
+            let attaches = attach_srv.clone();
+            tokio::spawn(async move {
+                let Ok(mut ws) = tokio_tungstenite::accept_async(stream).await else {
+                    return;
+                };
+                let mut attached_target = String::new();
+                while let Some(Ok(Message::Text(txt))) = ws.next().await {
+                    let req: Value = match serde_json::from_str(&txt) {
+                        Ok(v) => v,
+                        Err(_) => continue,
+                    };
+                    let id = req["id"].as_u64().unwrap_or(0);
+                    let method = req["method"].as_str().unwrap_or("");
+                    let result = match method {
+                        "Browser.getVersion" => json!({ "product": "Chrome/134.0-parallel-mock" }),
+                        "Target.getTargets" => json!({
+                            "targetInfos": [
+                                { "targetId": "tab-1", "type": "page", "title": "Tab One", "url": "https://example.com/1" },
+                                { "targetId": "tab-2", "type": "page", "title": "Tab Two", "url": "https://example.com/2" },
+                                { "targetId": "tab-3", "type": "page", "title": "Tab Three", "url": "https://example.com/3" }
+                            ]
+                        }),
+                        "Target.attachToTarget" => {
+                            let target_id = req["params"]["targetId"]
+                                .as_str()
+                                .unwrap_or("tab-1")
+                                .to_string();
+                            attached_target = target_id.clone();
+                            *attaches.lock().entry(target_id.clone()).or_insert(0) += 1;
+                            json!({ "sessionId": format!("sid-{target_id}") })
+                        }
+                        "Accessibility.getFullAXTree" => {
+                            let cur = active.fetch_add(1, Ordering::SeqCst) + 1;
+                            max_c.fetch_max(cur, Ordering::SeqCst);
+                            tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                            active.fetch_sub(1, Ordering::SeqCst);
+                            json!({
+                                "nodes": [
+                                    {
+                                        "nodeId": "1",
+                                        "backendDOMNodeId": 10,
+                                        "role": { "value": "button" },
+                                        "name": { "value": format!("Action-{}", attached_target) }
+                                    }
+                                ]
+                            })
+                        }
+                        "Runtime.evaluate" => {
+                            let cur = active.fetch_add(1, Ordering::SeqCst) + 1;
+                            max_c.fetch_max(cur, Ordering::SeqCst);
+                            tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                            active.fetch_sub(1, Ordering::SeqCst);
+                            let expr = req["params"]["expression"].as_str().unwrap_or("");
+                            json!({ "result": { "value": format!("{attached_target}:{expr}") } })
+                        }
+                        _ => json!({}),
+                    };
+                    let _ = ws
+                        .send(Message::Text(
+                            json!({ "id": id, "result": result }).to_string().into(),
+                        ))
+                        .await;
+                }
+            });
+        }
+    });
+
+    (
+        endpoint,
+        DelayedCdpTelemetry {
+            max_concurrent_ops,
+            attach_counts,
+        },
+    )
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn repl_async_sleep_and_parallel_prove_true_wall_clock_concurrency() {
+    let (_dir, mgr, _backend) = make_test_manager();
+
+    // 3 x 150ms concurrent asyncSleep via Promise.all must complete in < 300ms (not >= 450ms).
+    let start = Instant::now();
+    let res = eval_obs(
+        &mgr,
+        "par-sleep",
+        r#"
+        await Promise.all([asyncSleep(150), sleep.async(150), asyncSleep(150)]);
+        asyncSleep(0);
+        asyncSleep(-10);
+        asyncSleep(NaN);
+        'done'
+        "#,
+    )
+    .await
+    .unwrap();
+    let elapsed = start.elapsed();
+    assert_eq!(res["value"], "done");
+    assert!(
+        elapsed >= Duration::from_millis(120) && elapsed < Duration::from_millis(320),
+        "expected 3x150ms Promise.all to overlap concurrently, took {elapsed:?}"
+    );
+
+    // `parallel` accepts promises and thunks, and rejects non-arrays with TypeError.
+    let start2 = Instant::now();
+    let par_res = eval_obs(
+        &mgr,
+        "par-sleep",
+        "await parallel([() => asyncSleep(120).then(() => 'a'), asyncSleep(120).then(() => 'b')])",
+    )
+    .await
+    .unwrap();
+    let elapsed2 = start2.elapsed();
+    assert_eq!(par_res["value"], json!(["a", "b"]));
+    assert!(
+        elapsed2 < Duration::from_millis(280),
+        "expected parallel([thunk, promise]) to overlap concurrently, took {elapsed2:?}"
+    );
+
+    let type_err = eval_obs(&mgr, "par-sleep", "parallel('not-an-array')")
+        .await
+        .unwrap_err();
+    assert!(type_err.to_string().contains("TypeError"));
+
+    // Promise.race cancels the losing 5000ms timer promptly instead of stalling eval.
+    let race_start = Instant::now();
+    let race_res = eval_obs(
+        &mgr,
+        "par-sleep",
+        "await Promise.race([asyncSleep(40).then(() => 'winner'), asyncSleep(5000).then(() => 'loser')])",
+    )
+    .await
+    .unwrap();
+    assert_eq!(race_res["value"], "winner");
+    assert!(
+        race_start.elapsed() < Duration::from_millis(400),
+        "Promise.race stalled on losing timer: {:?}",
+        race_start.elapsed()
+    );
+
+    // Chained microtasks + async ops + cross-turn persistence work cleanly after Promise.race.
+    let chain = eval_obs(
+        &mgr,
+        "par-sleep",
+        "const [x, y] = await asyncSleep(20).then(() => Promise.all([Promise.resolve(10), asyncSleep(20).then(() => 32)])); x + y",
+    )
+    .await
+    .unwrap();
+    assert_eq!(chain["value"], 42);
+    let persisted = eval_obs(&mgr, "par-sleep", "x + y").await.unwrap();
+    assert_eq!(persisted["value"], 42);
+
+    // Delayed stuck promise (after an async op resolves) fails fast instead of waiting 30s.
+    let stuck_start = Instant::now();
+    let stuck_err = eval_obs(
+        &mgr,
+        "par-sleep",
+        "await asyncSleep(25).then(() => new Promise(() => {}))",
+    )
+    .await
+    .unwrap_err();
+    assert!(stuck_err.to_string().contains("pending"));
+    assert!(
+        stuck_start.elapsed() < Duration::from_secs(2),
+        "stuck chained promise should fail fast, took {:?}",
+        stuck_start.elapsed()
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn repl_multi_tab_browser_async_and_computer_async_run_in_parallel() {
+    use std::sync::atomic::Ordering;
+
+    let (ws_endpoint, telemetry) = spawn_delayed_multi_tab_cdp_server(150).await;
+    let dir = tempdir().unwrap();
+    let mut cfg = AutomationConfig::default();
+    cfg.computer_use.settle_ms = 0;
+    cfg.save(dir.path()).unwrap();
+    let backend = Arc::new(DelayedMockComputerBackend::new(Duration::from_millis(150)));
+    let mgr = AutomationManager::with_computer_backend(dir.path().to_path_buf(), None, backend);
+
+    // 1. Multi-tab browser.async.state + browser.async.eval across 3 independent tabs
+    //    plus computer.async.apps() — 4 x 150ms operations in parallel!
+    let start = Instant::now();
+    let res = mgr
+        .execute_repl(
+            &json!({
+                "session_id": "par-tabs",
+                "endpoint": ws_endpoint,
+                "code": r#"
+                    const [e1, e2, s3, apps] = await Promise.all([
+                        browser.async.eval('title', { tab_id: 'tab-1' }),
+                        browser.async.eval('title', { tab_id: 'tab-2' }),
+                        browser.async.state({ tab_id: 'tab-3', disable_diff: true, include_snapshot: true }),
+                        computer.async.apps(),
+                    ]);
+                    ({
+                        e1: e1.result,
+                        e2: e2.result,
+                        s3_btn: s3.snapshot.elements[0].name,
+                        app_name: apps.apps[0].name,
+                    })
+                "#
+            }),
+            AutomationScope::Observe,
+            AutomationScope::Control,
+        )
+        .await
+        .unwrap();
+    let elapsed = start.elapsed();
+
+    assert_eq!(res["value"]["e1"], "tab-1:title");
+    assert_eq!(res["value"]["e2"], "tab-2:title");
+    assert_eq!(res["value"]["s3_btn"], "Action-tab-3");
+    assert_eq!(res["value"]["app_name"], "Notes");
+    assert!(
+        telemetry.max_concurrent_ops.load(Ordering::SeqCst) >= 2,
+        "expected >= 2 overlapping CDP calls on independent tabs, got {}",
+        telemetry.max_concurrent_ops.load(Ordering::SeqCst)
+    );
+    assert!(
+        elapsed < Duration::from_millis(420),
+        "expected 4x150ms parallel browser+computer ops to complete < 420ms, took {elapsed:?}"
+    );
+
+    // 2. Concurrent calls targeting the SAME tab serialize cleanly on its per-tab lock
+    //    and reuse the pooled CDP session (no duplicate Target.attachToTarget!).
+    let attaches_before = *telemetry.attach_counts.lock().get("tab-1").unwrap_or(&0);
+    let same_tab = mgr
+        .execute_repl(
+            &json!({
+                "session_id": "par-tabs",
+                "endpoint": ws_endpoint,
+                "code": r#"
+                    const [a, b] = await Promise.all([
+                        browser.async.eval('first', { tab_id: 'tab-1' }),
+                        browser.async.eval('second', { tab_id: 'tab-1' }),
+                    ]);
+                    [a.result, b.result]
+                "#
+            }),
+            AutomationScope::Observe,
+            AutomationScope::Control,
+        )
+        .await
+        .unwrap();
+    assert_eq!(same_tab["value"], json!(["tab-1:first", "tab-1:second"]));
+    let attaches_after = *telemetry.attach_counts.lock().get("tab-1").unwrap_or(&0);
+    assert_eq!(
+        attaches_before, attaches_after,
+        "same-tab concurrent calls should reuse the pooled session without re-attaching"
+    );
+
+    // 3. Promise.allSettled propagates structured host errors alongside fulfilled calls.
+    let settled = mgr
+        .execute_repl(
+            &json!({
+                "session_id": "par-tabs",
+                "endpoint": ws_endpoint,
+                "code": r#"
+                    const results = await Promise.allSettled([
+                        browser.async.eval('ok', { tab_id: 'tab-2' }),
+                        computer.async.click({ x: 1, y: 2 }),
+                        __bifrost_computer_async('status', '{bad').then(r => JSON.parse(r)),
+                        __bifrost_browser_async('status', '{bad').then(r => JSON.parse(r)),
+                    ]);
+                    ({
+                        okStatus: results[0].status,
+                        okVal: results[0].value.result,
+                        deniedStatus: results[1].status,
+                        deniedCode: results[1].reason.code,
+                        badCompErr: results[2].value.__bifrost_err_kind,
+                        badBrowErr: results[3].value.__bifrost_err_kind,
+                    })
+                "#
+            }),
+            AutomationScope::Observe,
+            AutomationScope::Control,
+        )
+        .await
+        .unwrap();
+    assert_eq!(settled["value"]["okStatus"], "fulfilled");
+    assert_eq!(settled["value"]["okVal"], "tab-2:ok");
+    assert_eq!(settled["value"]["deniedStatus"], "rejected");
+    assert_eq!(settled["value"]["deniedCode"], "policy_denied");
+    assert_eq!(settled["value"]["badCompErr"], "invalid_argument");
+    assert_eq!(settled["value"]["badBrowErr"], "invalid_argument");
+
+    // 4. Backward-compatible sync browser.* and computer.* still work in the same session.
+    let sync_res = mgr
+        .execute_repl(
+            &json!({
+                "session_id": "par-tabs",
+                "endpoint": ws_endpoint,
+                "code": "({ tab: browser.eval('sync', { tab_id: 'tab-1' }).result, apps: computer.apps().apps.length })"
+            }),
+            AutomationScope::Observe,
+            AutomationScope::Control,
+        )
+        .await
+        .unwrap();
+    assert_eq!(sync_res["value"]["tab"], "tab-1:sync");
+    assert_eq!(sync_res["value"]["apps"], 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn repl_async_timeout_and_abort_switch_interrupt_awaits_cleanly() {
+    let (slow_ws, _telemetry) = spawn_delayed_multi_tab_cdp_server(5_000).await;
+    let dir = tempdir().unwrap();
+    let mut cfg = AutomationConfig::default();
+    cfg.computer_use.settle_ms = 0;
+    cfg.save(dir.path()).unwrap();
+    let backend = Arc::new(DelayedMockComputerBackend::new(Duration::from_millis(800)));
+    let mgr = Arc::new(AutomationManager::with_computer_backend(
+        dir.path().to_path_buf(),
+        None,
+        backend,
+    ));
+
+    // 1. Timeout interrupts `await asyncSleep(5000)`.
+    let t0 = Instant::now();
+    let sleep_to = mgr
+        .execute_repl(
+            &json!({
+                "session_id": "async-guard",
+                "timeout_ms": 150,
+                "code": "await asyncSleep(5000)"
+            }),
+            AutomationScope::Observe,
+            AutomationScope::Control,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(sleep_to.error_code(), "REPL_TIMEOUT");
+    assert!(t0.elapsed() < Duration::from_secs(2));
+
+    // 2. Timeout interrupts slow `await browser.async.eval(...)`.
+    let t1 = Instant::now();
+    let brow_to = mgr
+        .execute_repl(
+            &json!({
+                "session_id": "async-guard",
+                "endpoint": slow_ws,
+                "timeout_ms": 150,
+                "code": "await browser.async.eval('slow', { tab_id: 'tab-1' })"
+            }),
+            AutomationScope::Observe,
+            AutomationScope::Control,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(brow_to.error_code(), "REPL_TIMEOUT");
+    assert!(t1.elapsed() < Duration::from_secs(2));
+
+    // 3. Timeout interrupts slow `await computer.async.apps()`.
+    let t2 = Instant::now();
+    let comp_to = mgr
+        .execute_repl(
+            &json!({
+                "session_id": "async-guard",
+                "timeout_ms": 150,
+                "code": "await computer.async.apps()"
+            }),
+            AutomationScope::Observe,
+            AutomationScope::Control,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(comp_to.error_code(), "REPL_TIMEOUT");
+    assert!(t2.elapsed() < Duration::from_secs(2));
+
+    // 4. AbortSwitch interrupts `await asyncSleep(5000)` promptly.
+    let abort_trigger = mgr.clone();
+    let trigger_task = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        abort_trigger.trigger_abort("esc during async await");
+    });
+    let t3 = Instant::now();
+    let abort_err = mgr
+        .execute_repl(
+            &json!({
+                "session_id": "async-guard",
+                "timeout_ms": 10_000,
+                "code": "await asyncSleep(5000)"
+            }),
+            AutomationScope::Observe,
+            AutomationScope::Control,
+        )
+        .await
+        .unwrap_err();
+    trigger_task.await.unwrap();
+    assert!(
+        matches!(abort_err, AutomationError::Aborted(ref msg) if msg.contains("esc during async await")),
+        "expected Aborted, got: {abort_err}"
+    );
+    assert!(t3.elapsed() < Duration::from_secs(2));
+
+    // 5. After resetting abort, the same session remains healthy and usable.
+    mgr.reset_abort();
+    let ok = mgr
+        .execute_repl(
+            &json!({
+                "session_id": "async-guard",
+                "code": "await Promise.all([Promise.resolve(1), asyncSleep(10).then(() => 2)])"
+            }),
+            AutomationScope::Observe,
+            AutomationScope::Control,
+        )
+        .await
+        .unwrap();
+    assert_eq!(ok["value"], json!([1, 2]));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn repl_async_edge_branches_errors_cancellation_and_sync_browser_timeout() {
+    // Direct unit check for EvalCancellation when already cancelled before awaiting notified().
+    let cancel = super::EvalCancellation::new();
+    cancel.cancel();
+    assert!(cancel.is_cancelled());
+    tokio::time::timeout(Duration::from_millis(200), cancel.notified())
+        .await
+        .expect("already-cancelled EvalCancellation::notified must return immediately");
+
+    let (slow_ws, _telemetry) = spawn_delayed_multi_tab_cdp_server(5_000).await;
+    let dir = tempdir().unwrap();
+    let mut cfg = AutomationConfig::default();
+    cfg.computer_use.settle_ms = 0;
+    cfg.save(dir.path()).unwrap();
+    let backend = Arc::new(DelayedMockComputerBackend::new(Duration::from_millis(600)));
+    let mgr = Arc::new(AutomationManager::with_computer_backend(
+        dir.path().to_path_buf(),
+        None,
+        backend,
+    ));
+
+    // 1. Direct __bifrost_sleep_async(0 / negative / NaN) + Promise.race losing branch cleanup
+    //    + microtask chaining into an async op when in_flight_async starts at 0.
+    let res = mgr
+        .execute_repl(
+            &json!({
+                "session_id": "async-edges",
+                "code": r#"
+                    const z0 = await __bifrost_sleep_async(0);
+                    const zn = await __bifrost_sleep_async(-5);
+                    const zNaN = await __bifrost_sleep_async(NaN);
+                    const winner = await Promise.race([
+                        asyncSleep(15).then(() => 'fast'),
+                        asyncSleep(5000).then(() => 'slow'),
+                    ]);
+                    const chained = await Promise.resolve().then(() => asyncSleep(15).then(() => 'chained'));
+                    ({ z0, zn, zNaN, winner, chained })
+                "#
+            }),
+            AutomationScope::Observe,
+            AutomationScope::Control,
+        )
+        .await
+        .unwrap();
+    assert_eq!(res["value"]["z0"], "null");
+    assert_eq!(res["value"]["zn"], "null");
+    assert_eq!(res["value"]["zNaN"], "null");
+    assert_eq!(res["value"]["winner"], "fast");
+    assert_eq!(res["value"]["chained"], "chained");
+
+    // 2. browser.async.* surfaces host errors (e.g. scope denied / unknown op) as catchable rejections.
+    let brow_err = mgr
+        .execute_repl(
+            &json!({
+                "session_id": "async-edges",
+                "endpoint": slow_ws,
+                "code": r#"
+                    let caught = null;
+                    try {
+                        await browser.async.call('nonexistent_op', {});
+                    } catch (e) {
+                        caught = { code: e.code || null, msg: e.message };
+                    }
+                    caught
+                "#
+            }),
+            AutomationScope::Observe,
+            AutomationScope::Observe,
+        )
+        .await
+        .unwrap();
+    assert!(
+        brow_err["value"]["msg"].is_string(),
+        "expected error message from browser.async failure: {brow_err}"
+    );
+
+    // 3. Synchronous browser.* timeout branch.
+    let sync_brow_to = mgr
+        .execute_repl(
+            &json!({
+                "session_id": "async-edges",
+                "endpoint": slow_ws,
+                "timeout_ms": 120,
+                "code": "browser.eval('slow', { tab_id: 'tab-1' })"
+            }),
+            AutomationScope::Observe,
+            AutomationScope::Control,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(sync_brow_to.error_code(), "REPL_TIMEOUT");
+
+    // 4. Post-timeout calls to __bifrost_computer_async / __bifrost_browser_async / __bifrost_sleep_async
+    //    inside catch handlers immediately return interrupt errors without spawning new work.
+    let post_to = mgr
+        .execute_repl(
+            &json!({
+                "session_id": "async-edges",
+                "endpoint": slow_ws,
+                "timeout_ms": 120,
+                "code": r#"
+                    try { sleep(500); } catch (_) {}
+                    const r1 = await __bifrost_computer_async('apps', '{}');
+                    const r2 = await __bifrost_browser_async('tabs', '{}');
+                    const r3 = await __bifrost_sleep_async(50);
+                    ({ r1, r2, r3 })
+                "#
+            }),
+            AutomationScope::Observe,
+            AutomationScope::Control,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(post_to.error_code(), "REPL_TIMEOUT");
+
+    // 5. Loop-top deadline check in await_promise when deadline already expired before awaiting a pending promise.
+    let loop_top_to = mgr
+        .execute_repl(
+            &json!({
+                "session_id": "async-edges",
+                "timeout_ms": 100,
+                "code": r#"
+                    const start = Date.now();
+                    while (Date.now() - start < 120) {}
+                    await new Promise(() => {})
+                "#
+            }),
+            AutomationScope::Observe,
+            AutomationScope::Control,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(loop_top_to.error_code(), "REPL_TIMEOUT");
+
+    // 6. AbortSwitch interrupts in-flight browser.async.* and computer.async.* calls.
+    let abort_mgr_b = mgr.clone();
+    let t_b = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        abort_mgr_b.trigger_abort("abort during browser.async");
+    });
+    let err_b = mgr
+        .execute_repl(
+            &json!({
+                "session_id": "async-edges",
+                "endpoint": slow_ws,
+                "timeout_ms": 5_000,
+                "code": "await browser.async.eval('slow', { tab_id: 'tab-1' })"
+            }),
+            AutomationScope::Observe,
+            AutomationScope::Control,
+        )
+        .await
+        .unwrap_err();
+    t_b.await.unwrap();
+    assert!(matches!(err_b, AutomationError::Aborted(_)), "got: {err_b}");
+    mgr.reset_abort();
+
+    let abort_mgr_c = mgr.clone();
+    let t_c = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        abort_mgr_c.trigger_abort("abort during computer.async");
+    });
+    let err_c = mgr
+        .execute_repl(
+            &json!({
+                "session_id": "async-edges",
+                "timeout_ms": 5_000,
+                "code": "await computer.async.apps()"
+            }),
+            AutomationScope::Observe,
+            AutomationScope::Control,
+        )
+        .await
+        .unwrap_err();
+    t_c.await.unwrap();
+    assert!(matches!(err_c, AutomationError::Aborted(_)), "got: {err_c}");
+    mgr.reset_abort();
+
+    // 7. Loop-top abort check in await_promise when abort triggers synchronously before awaiting a pending promise.
+    let err_sync_abort = mgr
+        .execute_repl(
+            &json!({
+                "session_id": "async-edges",
+                "timeout_ms": 5_000,
+                "code": r#"
+                    try { computer.abort('sync before await'); } catch (_) {}
+                    await new Promise(() => {})
+                "#
+            }),
+            AutomationScope::Control,
+            AutomationScope::Control,
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err_sync_abort, AutomationError::Aborted(_)),
+        "expected Aborted, got: {err_sync_abort}"
+    );
+    mgr.reset_abort();
+}
