@@ -1296,16 +1296,20 @@ async fn private_network_policy_route_cas_and_local_cors() {
         .contains("access-control-allow-origin: tauri://localhost"));
     assert!(get.contains("\"enabled\":false"));
     let body = r#"{"revision":1,"enabled":true,"rules":[],"groups":[]}"#;
-    let post = |origin: &str| {
-        format!("POST /_bifrost/api/policy/private-network HTTP/1.1\r\nHost: 127.0.0.1:9900\r\nOrigin: {origin}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len())
+    let csrf = format!("X-Bifrost-CSRF: {}\r\n", state.csrf_token());
+    let post = |origin: &str, csrf_header: &str| {
+        format!("POST /_bifrost/api/policy/private-network HTTP/1.1\r\nHost: 127.0.0.1:9900\r\nOrigin: {origin}\r\n{csrf_header}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len())
     };
-    let forbidden = send(post("https://evil.example")).await;
+    let forbidden = send(post("https://evil.example", &csrf)).await;
     assert!(forbidden.starts_with("HTTP/1.1 403"), "{forbidden}");
-    let enabled = send(post("tauri://localhost")).await;
+    let missing_csrf = send(post("tauri://localhost", "")).await;
+    assert!(missing_csrf.starts_with("HTTP/1.1 403"), "{missing_csrf}");
+    assert!(missing_csrf.contains("Missing or invalid admin CSRF token"));
+    let enabled = send(post("tauri://localhost", &csrf)).await;
     assert!(enabled.starts_with("HTTP/1.1 200"), "{enabled}");
     assert!(enabled.contains("\"revision\":2"));
     assert!(enabled.contains("\"effective\":true"));
-    let conflict = send(post("tauri://localhost")).await;
+    let conflict = send(post("tauri://localhost", &csrf)).await;
     assert!(conflict.starts_with("HTTP/1.1 409"), "{conflict}");
     state.policies.devices.detach("wireguard");
     let unavailable=send("GET /_bifrost/api/policy/private-network HTTP/1.1\r\nHost: 127.0.0.1:9900\r\nConnection: close\r\n\r\n".into()).await;

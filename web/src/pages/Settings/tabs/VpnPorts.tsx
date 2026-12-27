@@ -1,4 +1,5 @@
 import { useEffect, useState } from "react";
+import { Link } from "react-router-dom";
 import {
   Alert,
   Button,
@@ -56,6 +57,11 @@ export default function VpnPorts({ onApplied }: { onApplied: () => void }) {
     <Card
       size="small"
       title={t("settings.access.vpnPorts")}
+      extra={current.mode === "vpn" && (
+        <Link to="/policy?view=private-network" data-testid="vpn-private-network-link">
+          {t("policy.privateNetwork.title")}
+        </Link>
+      )}
       data-testid="vpn-ports"
     >
       <Space direction="vertical" style={{ width: "100%" }} size="middle">

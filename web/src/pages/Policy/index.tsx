@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Link } from "react-router-dom";
+import { Link, useSearchParams } from "react-router-dom";
 import {
   Alert,
   App,
@@ -71,10 +71,20 @@ export default function PolicyCenter() {
   const [accounts, setAccounts] = useState<Accounts>();
   const [observed, setObserved] = useState<Observed>();
   const [liveListeners, setLiveListeners] = useState<SocketInfo[]>();
-  const [workspace, setWorkspace] = useState<WorkspaceKey>("policies");
+  const [searchParams] = useSearchParams();
+  const privateEntry = searchParams.get("view") === "private-network";
+  const [workspace, setWorkspace] = useState<WorkspaceKey>(
+    privateEntry ? "accounts" : "policies",
+  );
   const [activeScope, setActiveScope] = useState<PolicyScope | null>(null);
   const [accountsSubTab, setAccountsSubTab] =
-    useState<AccountsSubTab>("credentials");
+    useState<AccountsSubTab>(privateEntry ? "private-network" : "credentials");
+  useEffect(() => {
+    if (privateEntry) {
+      setWorkspace("accounts");
+      setAccountsSubTab("private-network");
+    }
+  }, [privateEntry]);
   const [focusedAccountKey, setFocusedAccountKey] = useState<string | null>(
     null,
   );

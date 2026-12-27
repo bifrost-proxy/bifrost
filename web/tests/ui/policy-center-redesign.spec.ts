@@ -846,6 +846,25 @@ async function measureElementContrast(
   );
 }
 
+test("VPN private network entry opens the shared access policy workspace", async ({ page }) => {
+  const { pageErrors } = await installPolicyMocks(page);
+  await page.route("**/_bifrost/api/policy/private-network", (route) =>
+    route.fulfill({
+      json: {
+        revision: 7, enabled: true, effective: true, rules: [], groups: [],
+        supported: true, hot_update: true, reserved: true,
+        ha_mode: false, listener_available: true, initialization_required: false,
+      },
+    }),
+  );
+  await page.goto("/_bifrost/policy?view=private-network");
+  await expect(page.getByTestId("accounts-workspace")).toBeVisible();
+  await expect(page.getByTestId("private-network-panel")).toBeVisible();
+  await expect(page.getByTestId("private-network-enable")).toHaveAttribute("aria-checked", "true");
+  await expect(page.getByTestId("private-network-save")).toBeDisabled();
+  expect(pageErrors).toEqual([]);
+});
+
 test("two-tab architecture, policy list 1:1 with JSON, left-to-right DAG, independent DNS branch, perspective divergence, empty policy, broken ref repair, and live JSON edits", async ({
   page,
 }) => {
